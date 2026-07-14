@@ -1,0 +1,44 @@
+# dependencies
+node_modules/
+/.pnp
+.pnp.*
+
+# build outputs
+.next/
+dist/
+build/
+out/
+
+# turborepo
+.turbo/
+
+# prisma generated client
+packages/database/generated/
+
+# testing
+coverage/
+
+# misc
+.DS_Store
+*.pem
+
+# debug
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+.pnpm-debug.log*
+
+# env files (can opt-in for committing if needed)
+.env
+.env.local
+.env.*.local
+
+# vercel
+.vercel
+
+# typescript
+*.tsbuildinfo
+next-env.d.ts
+
+# docker volumes (local dev postgres data, if bind-mounted)
+.docker-data/

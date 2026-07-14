@@ -1,0 +1,463 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ---------------------------------------------------------------------------
+// Auth (better-auth schema shape, plus app-specific fields on User)
+// ---------------------------------------------------------------------------
+
+model User {
+  id               String    @id @default(cuid())
+  username         String    @unique @db.VarChar(32)
+  email            String    @unique @db.VarChar(255)
+  emailVerified    Boolean   @default(false)
+  name             String?
+  image            String?
+  isAdmin          Boolean   @default(false)
+  isBanned         Boolean   @default(false)
+  twoFactorEnabled Boolean   @default(false)
+  createdAt        DateTime  @default(now())
+  updatedAt        DateTime  @updatedAt
+
+  sessions      Session[]
+  accounts      Account[]
+  twoFactor     TwoFactor?
+  members       Member[]
+  apiKeys       APIKey[]
+  tickets       Ticket[]        @relation("TicketAuthor")
+  ticketMessages TicketMessage[] @relation("TicketMsgAuthor")
+  chatMessages  ChatMessage[]   @relation("ChatMsgAuthor")
+  redeemedKeys  RedemptionKey[]
+  pendingPayments PendingPayment[]
+
+  @@map("user")
+}
+
+model Session {
+  id        String   @id @default(cuid())
+  token     String   @unique
+  expiresAt DateTime
+  ipAddress String?
+  userAgent String?
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([userId])
+  @@map("session")
+}
+
+model Account {
+  id                    String    @id @default(cuid())
+  accountId             String
+  providerId            String
+  userId                String
+  user                  User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  accessToken           String?
+  refreshToken          String?
+  idToken               String?
+  accessTokenExpiresAt  DateTime?
+  refreshTokenExpiresAt DateTime?
+  scope                 String?
+  password              String?
+  createdAt             DateTime  @default(now())
+  updatedAt             DateTime  @updatedAt
+
+  @@index([userId])
+  @@map("account")
+}
+
+model Verification {
+  id         String    @id @default(cuid())
+  identifier String
+  value      String    @db.Text
+  expiresAt  DateTime
+  createdAt  DateTime? @default(now())
+  updatedAt  DateTime? @updatedAt
+
+  @@index([identifier])
+  @@map("verification")
+}
+
+model TwoFactor {
+  id                     String    @id @default(cuid())
+  secret                 String
+  backupCodes            String    @db.Text
+  userId                 String    @unique
+  user                   User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  verified               Boolean   @default(true)
+  failedVerificationCount Int      @default(0)
+  lockedUntil            DateTime?
+
+  @@map("two_factor")
+}
+
+// ---------------------------------------------------------------------------
+// Licenses / Servers
+// ---------------------------------------------------------------------------
+
+enum LicenseType {
+  TRIAL
+  BASIC
+  PRO
+  BUSINESS
+  ENTERPRISE
+  LIFETIME
+}
+
+model License {
+  id                String      @id @default(cuid())
+  licenseKey        String      @unique
+  // No persistent ingress secret anymore, and no license key sent by the client either — auth
+  // is a bare POST /auth from the FiveM server, identified purely by its source IP matching
+  // serverIp below (@unique so the lookup is unambiguous). See apps/ingress-api.
+  serverName        String      @default("My New Server")
+  serverIp          String?     @unique
+  bannerUrl         String?
+  licenseType       LicenseType @default(TRIAL)
+  expiresAt         DateTime?   // null = never expires (LIFETIME licenses)
+  isBanned          Boolean     @default(false)
+  banReason         String?
+  configuration     Json        @default("{}") // detection toggles, see /dashboard/server/[id]/configuration
+  ownerId           String
+  createdAt         DateTime    @default(now())
+  updatedAt         DateTime    @updatedAt
+
+  serverInfo    ServerInfo?
+  serverMetrics ServerMetrics[]
+  members       Member[]
+  logs          ServerLog[]
+  bans          Ban[]
+  players       Player[]
+  apiKeys       APIKey[]
+
+  @@index([ownerId])
+  @@map("licenses")
+}
+
+// A one-time code that grants a brand-new License of `licenseType` when redeemed via
+// POST /api/redeem (see /dashboard/redeem). Distinct from License.licenseKey, which is the
+// ongoing per-server credential used for ingress auth.
+model RedemptionKey {
+  id               String      @id @default(cuid())
+  code             String      @unique
+  licenseType      LicenseType
+  durationDays     Int? // null + licenseType LIFETIME => never expires; null otherwise => default duration
+  redeemedAt       DateTime?
+  redeemedByUserId String?
+  redeemedByUser   User?       @relation(fields: [redeemedByUserId], references: [id], onDelete: SetNull)
+  createdAt        DateTime    @default(now())
+
+  @@index([code])
+  @@map("redemption_keys")
+}
+
+model ServerInfo {
+  licenseId    String    @id
+  license      License   @relation(fields: [licenseId], references: [id], onDelete: Cascade)
+  isOnline     Boolean   @default(false)
+  playerCount  Int       @default(0)
+  maxSlots     Int       @default(32)
+  version      String?
+  lastActiveAt DateTime?
+  updatedAt    DateTime  @updatedAt
+
+  @@map("server_infos")
+}
+
+model ServerMetrics {
+  id          String   @id @default(cuid())
+  licenseId   String
+  license     License  @relation(fields: [licenseId], references: [id], onDelete: Cascade)
+  timestamp   DateTime
+  playerCount Int
+  banCount    Int
+  createdAt   DateTime @default(now())
+
+  @@unique([licenseId, timestamp])
+  @@index([licenseId, timestamp])
+  @@map("server_metrics")
+}
+
+model GlobalStats {
+  id            String   @id @default(cuid())
+  timestamp     DateTime @unique
+  onlineServers Int
+  onlinePlayers Int
+  totalServers  Int
+  totalBansToday Int
+  createdAt     DateTime @default(now())
+
+  @@map("global_stats")
+}
+
+// ---------------------------------------------------------------------------
+// Members (server admins with per-server permissions)
+// ---------------------------------------------------------------------------
+
+model Member {
+  id          String   @id @default(cuid())
+  licenseId   String
+  license     License  @relation(fields: [licenseId], references: [id], onDelete: Cascade)
+  userId      String?
+  user        User?    @relation(fields: [userId], references: [id], onDelete: SetNull)
+  displayName String
+  discordId   String?
+  permissions String[] @default([])
+  addedAt     DateTime @default(now())
+
+  @@index([licenseId])
+  @@map("members")
+}
+
+// ---------------------------------------------------------------------------
+// Players / Bans
+// ---------------------------------------------------------------------------
+
+enum IdentifierType {
+  STEAM
+  DISCORD
+  LICENSE
+  HWID
+  IP
+  XBL
+  LIVE
+}
+
+model Player {
+  id             String   @id @default(cuid())
+  licenseId      String
+  license        License  @relation(fields: [licenseId], references: [id], onDelete: Cascade)
+  playerName     String
+  playerLicense  String
+  firstJoin      DateTime @default(now())
+  lastJoin       DateTime @default(now())
+  playTimeMinutes Int     @default(0)
+  isBanned       Boolean  @default(false)
+
+  identifiers PlayerIdentifier[]
+  bans        Ban[]
+
+  @@unique([licenseId, playerLicense])
+  @@index([licenseId, lastJoin])
+  @@index([playerName])
+  @@map("players")
+}
+
+model PlayerIdentifier {
+  id       String         @id @default(cuid())
+  playerId String
+  player   Player         @relation(fields: [playerId], references: [id], onDelete: Cascade)
+  type     IdentifierType
+  value    String
+
+  @@unique([playerId, type, value])
+  @@index([type, value])
+  @@map("player_identifiers")
+}
+
+model Ban {
+  id            String    @id @default(cuid())
+  licenseId     String
+  license       License   @relation(fields: [licenseId], references: [id], onDelete: Cascade)
+  playerId      String
+  player        Player    @relation(fields: [playerId], references: [id], onDelete: Cascade)
+  reason        String
+  detectionType String
+  evidenceUrl   String?
+  bannedBy      String // display name: "Wails Anticheat" for automatic bans, staff username for manual
+  bannedAt      DateTime  @default(now())
+  expiresAt     DateTime?
+
+  @@unique([licenseId, playerId])
+  @@index([licenseId])
+  @@index([expiresAt])
+  @@map("bans")
+}
+
+// ---------------------------------------------------------------------------
+// Logs
+// ---------------------------------------------------------------------------
+
+enum ServerLogSeverity {
+  info
+  warning
+  detection
+  critical
+}
+
+model ServerLog {
+  id         String            @id @default(cuid())
+  licenseId  String
+  license    License           @relation(fields: [licenseId], references: [id], onDelete: Cascade)
+  severity   ServerLogSeverity
+  category   String
+  message    String
+  playerName String?
+  createdAt  DateTime          @default(now())
+
+  @@index([licenseId, createdAt])
+  @@index([licenseId, severity])
+  @@map("server_logs")
+}
+
+// ---------------------------------------------------------------------------
+// Tickets
+// ---------------------------------------------------------------------------
+
+enum TicketStatus {
+  OPEN
+  IN_PROGRESS
+  CLOSED
+}
+
+model Ticket {
+  id        String          @id @default(cuid())
+  title     String
+  status    TicketStatus    @default(OPEN)
+  authorId  String
+  author    User            @relation("TicketAuthor", fields: [authorId], references: [id], onDelete: Cascade)
+  messages  TicketMessage[]
+  createdAt DateTime        @default(now())
+  updatedAt DateTime        @updatedAt
+
+  @@index([authorId])
+  @@index([status, createdAt])
+  @@map("tickets")
+}
+
+model TicketMessage {
+  id        String   @id @default(cuid())
+  ticketId  String
+  ticket    Ticket   @relation(fields: [ticketId], references: [id], onDelete: Cascade)
+  authorId  String
+  author    User     @relation("TicketMsgAuthor", fields: [authorId], references: [id], onDelete: Cascade)
+  isStaff   Boolean  @default(false)
+  content   String   @db.Text
+  createdAt DateTime @default(now())
+
+  @@index([ticketId])
+  @@map("ticket_messages")
+}
+
+// ---------------------------------------------------------------------------
+// Chat
+// ---------------------------------------------------------------------------
+
+model ChatMessage {
+  id        String   @id @default(cuid())
+  authorId  String
+  author    User     @relation("ChatMsgAuthor", fields: [authorId], references: [id], onDelete: Cascade)
+  isStaff   Boolean  @default(false)
+  content   String   @db.Text
+  createdAt DateTime @default(now())
+
+  @@index([createdAt])
+  @@map("chat_messages")
+}
+
+// ---------------------------------------------------------------------------
+// API Keys (customer-facing, for Wails public API access)
+// ---------------------------------------------------------------------------
+
+enum ApiKeyStatus {
+  ACTIVE
+  SUSPENDED
+  EXPIRED
+  CANCELLED
+}
+
+// Every key is now bound to a specific License (was optional/unused before) — its base daily
+// request quota is computed at read time from that license's purchased duration (see
+// apps/server/src/lib/api-key-limits.ts), not stored here, so it can't drift out of sync.
+// paidHourlyLimit/paidPlanExpiresAt reflect a separately-purchased API plan (see
+// apps/server/src/lib/plans.ts's API_PLANS) that raises the quota for 30 days.
+model APIKey {
+  id                String       @id @default(cuid())
+  userId            String
+  user              User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  licenseId         String
+  license           License      @relation(fields: [licenseId], references: [id], onDelete: Cascade)
+  name              String
+  accessKey         String       @unique
+  secretKeyHash     String
+  status            ApiKeyStatus @default(ACTIVE)
+  paidHourlyLimit   Int?
+  paidPlanExpiresAt DateTime?
+  createdAt         DateTime     @default(now())
+  lastUsedAt        DateTime?
+
+  pendingPayments PendingPayment[]
+
+  @@index([userId])
+  @@index([licenseId])
+  @@index([accessKey])
+  @@map("api_keys")
+}
+
+// ---------------------------------------------------------------------------
+// Versions / Shared configurations / Coupons
+// ---------------------------------------------------------------------------
+
+model Version {
+  id        String   @id @default(cuid())
+  version   String   @unique
+  changelog String   @db.Text
+  updatedAt DateTime @default(now()) @updatedAt
+
+  @@map("versions")
+}
+
+enum DiscountType {
+  PERCENTAGE
+  FIXED
+}
+
+model Coupon {
+  id             String       @id @default(cuid())
+  code           String       @unique
+  discountType   DiscountType
+  discountAmount Int
+  isActive       Boolean      @default(true)
+  maxUses        Int?
+  usedCount      Int          @default(0)
+  expiresAt      DateTime?
+  createdAt      DateTime     @default(now())
+
+  @@map("coupons")
+}
+
+// Heleket (crypto-only payment gateway) checkout — see apps/server/src/lib/heleket.ts.
+// Account-bound (ownerId), unlike the old project's anonymous-purchase flow: this codebase
+// already has full better-auth, so there's no need for an anonymous-key-reveal flow.
+model PendingPayment {
+  id                  String   @id @default(cuid())
+  orderId             String   @unique
+  heleketUuid         String?  @unique
+  provider            String?
+  planId              String
+  ownerId             String
+  owner               User     @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+  // Only set for API_PLANS purchases (see apps/server/src/lib/plans.ts) — identifies which
+  // existing APIKey the webhook should raise paidHourlyLimit/paidPlanExpiresAt on. Null for
+  // LICENSE_PLANS purchases, which create a brand-new License instead.
+  apiKeyId            String?
+  apiKey              APIKey?  @relation(fields: [apiKeyId], references: [id], onDelete: SetNull)
+  amount              Int
+  currency            String   @default("EUR")
+  isCompleted         Boolean  @default(false)
+  isFailed            Boolean  @default(false)
+  deliveredLicenseKey String?
+  createdAt           DateTime @default(now())
+  updatedAt           DateTime @updatedAt
+
+  @@index([orderId])
+  @@index([heleketUuid])
+  @@map("pending_payments")
+}

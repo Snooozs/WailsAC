@@ -1,0 +1,233 @@
+import type {
+  Ban as DbBan,
+  License as DbLicense,
+  Member as DbMember,
+  Player as DbPlayer,
+  PlayerIdentifier as DbPlayerIdentifier,
+  ServerInfo as DbServerInfo,
+  ServerLog as DbServerLog,
+  ServerMetrics as DbServerMetrics,
+  Ticket as DbTicket,
+  TicketMessage as DbTicketMessage,
+  ChatMessage as DbChatMessage,
+  APIKey as DbApiKey,
+  Version as DbVersion,
+  Coupon as DbCoupon,
+  User as DbUser,
+  RedemptionKey as DbRedemptionKey,
+} from "@wails/database";
+import type {
+  Ban,
+  License,
+  Member,
+  Player,
+  ServerInfo,
+  ServerLog,
+  ServerMetricPoint,
+  Ticket,
+  TicketMessage,
+  ChatMessage,
+  ApiKey,
+  Version,
+  Coupon,
+  User,
+  RedemptionKey,
+} from "@wails/types";
+import { computeDailyLimit } from "./lib/api-key-limits.js";
+
+export function serializeLicense(license: DbLicense): License {
+  return {
+    id: license.id,
+    licenseKey: license.licenseKey,
+    serverName: license.serverName,
+    serverIp: license.serverIp,
+    bannerUrl: license.bannerUrl,
+    licenseType: license.licenseType,
+    expiresAt: license.expiresAt?.toISOString() ?? null,
+    isBanned: license.isBanned,
+    banReason: license.banReason,
+    createdAt: license.createdAt.toISOString(),
+  };
+}
+
+export function serializeServerInfo(info: DbServerInfo): ServerInfo {
+  return {
+    licenseId: info.licenseId,
+    isOnline: info.isOnline,
+    playerCount: info.playerCount,
+    maxSlots: info.maxSlots,
+    version: info.version ?? "–",
+    lastActiveAt: (info.lastActiveAt ?? info.updatedAt).toISOString(),
+  };
+}
+
+export function serializeServerMetric(metric: DbServerMetrics): ServerMetricPoint {
+  return {
+    timestamp: metric.timestamp.toISOString(),
+    playerCount: metric.playerCount,
+    banCount: metric.banCount,
+  };
+}
+
+export function serializePlayer(
+  player: DbPlayer & { identifiers: DbPlayerIdentifier[] }
+): Player {
+  return {
+    id: player.id,
+    licenseId: player.licenseId,
+    playerName: player.playerName,
+    playerLicense: player.playerLicense,
+    identifiers: player.identifiers.map((i) => ({ type: i.type, value: i.value })),
+    firstJoin: player.firstJoin.toISOString(),
+    lastJoin: player.lastJoin.toISOString(),
+    playTimeMinutes: player.playTimeMinutes,
+    isBanned: player.isBanned,
+  };
+}
+
+export function serializeBan(
+  ban: DbBan & { player: DbPlayer & { identifiers: DbPlayerIdentifier[] } }
+): Ban {
+  return {
+    id: ban.id,
+    licenseId: ban.licenseId,
+    playerId: ban.playerId,
+    playerName: ban.player.playerName,
+    reason: ban.reason,
+    detectionType: ban.detectionType,
+    evidenceUrl: ban.evidenceUrl,
+    bannedAt: ban.bannedAt.toISOString(),
+    expiresAt: ban.expiresAt?.toISOString() ?? null,
+    bannedBy: ban.bannedBy,
+    identifiers: ban.player.identifiers.map((i) => ({ type: i.type, value: i.value })),
+  };
+}
+
+export function serializeLog(log: DbServerLog): ServerLog {
+  return {
+    id: log.id,
+    licenseId: log.licenseId,
+    severity: log.severity,
+    category: log.category,
+    message: log.message,
+    playerName: log.playerName,
+    createdAt: log.createdAt.toISOString(),
+  };
+}
+
+export function serializeMember(member: DbMember): Member {
+  return {
+    id: member.id,
+    licenseId: member.licenseId,
+    displayName: member.displayName,
+    discordId: member.discordId,
+    permissions: member.permissions,
+    addedAt: member.addedAt.toISOString(),
+  };
+}
+
+export function serializeTicket(
+  ticket: DbTicket & {
+    author: DbUser;
+    messages: (DbTicketMessage & { author: DbUser })[];
+  }
+): Ticket {
+  return {
+    id: ticket.id,
+    title: ticket.title,
+    status: ticket.status,
+    authorName: ticket.author.username,
+    createdAt: ticket.createdAt.toISOString(),
+    updatedAt: ticket.updatedAt.toISOString(),
+    messages: ticket.messages.map(serializeTicketMessage),
+  };
+}
+
+export function serializeTicketMessage(
+  message: DbTicketMessage & { author: DbUser }
+): TicketMessage {
+  return {
+    id: message.id,
+    ticketId: message.ticketId,
+    authorName: message.author.username,
+    isStaff: message.isStaff,
+    content: message.content,
+    createdAt: message.createdAt.toISOString(),
+  };
+}
+
+export function serializeChatMessage(
+  message: DbChatMessage & { author: DbUser }
+): ChatMessage {
+  return {
+    id: message.id,
+    authorName: message.author.username,
+    isStaff: message.isStaff,
+    content: message.content,
+    createdAt: message.createdAt.toISOString(),
+  };
+}
+
+export function serializeApiKey(key: DbApiKey & { license: Pick<DbLicense, "expiresAt" | "createdAt"> }): ApiKey {
+  const hasActivePaidPlan = key.paidPlanExpiresAt && key.paidPlanExpiresAt.getTime() > Date.now();
+  return {
+    id: key.id,
+    licenseId: key.licenseId,
+    name: key.name,
+    accessKey: key.accessKey,
+    secretKeyMasked: `wsk_${"•".repeat(24)}`,
+    status: key.status,
+    dailyLimit: computeDailyLimit(key.license),
+    hourlyLimit: hasActivePaidPlan ? key.paidHourlyLimit : null,
+    paidPlanExpiresAt: hasActivePaidPlan ? key.paidPlanExpiresAt!.toISOString() : null,
+    createdAt: key.createdAt.toISOString(),
+    lastUsedAt: key.lastUsedAt?.toISOString() ?? null,
+  };
+}
+
+export function serializeVersion(version: DbVersion): Version {
+  return {
+    id: version.id,
+    version: version.version,
+    changelog: version.changelog,
+    updatedAt: version.updatedAt.toISOString(),
+  };
+}
+
+export function serializeCoupon(coupon: DbCoupon): Coupon {
+  return {
+    id: coupon.id,
+    code: coupon.code,
+    discountType: coupon.discountType,
+    discountAmount: coupon.discountAmount,
+    isActive: coupon.isActive,
+    maxUses: coupon.maxUses,
+    usedCount: coupon.usedCount,
+    expiresAt: coupon.expiresAt?.toISOString() ?? null,
+    createdAt: coupon.createdAt.toISOString(),
+  };
+}
+
+export function serializeRedemptionKey(key: DbRedemptionKey & { redeemedByUser: Pick<DbUser, "username"> | null }): RedemptionKey {
+  return {
+    id: key.id,
+    code: key.code,
+    licenseType: key.licenseType,
+    durationDays: key.durationDays,
+    redeemedAt: key.redeemedAt?.toISOString() ?? null,
+    redeemedByUsername: key.redeemedByUser?.username ?? null,
+    createdAt: key.createdAt.toISOString(),
+  };
+}
+
+export function serializeUser(user: DbUser): User {
+  return {
+    id: user.id,
+    username: user.username,
+    email: user.email,
+    isAdmin: user.isAdmin,
+    isBanned: user.isBanned,
+    totpEnabled: user.twoFactorEnabled,
+    createdAt: user.createdAt.toISOString(),
+  };
+}

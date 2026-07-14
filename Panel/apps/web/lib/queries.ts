@@ -1,0 +1,338 @@
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+
+import * as api from "@/lib/api/client";
+import type { LicenseConfiguration, LicenseType, ServerLog } from "@/lib/types";
+
+export function useLicenses() {
+  return useQuery({ queryKey: ["licenses"], queryFn: api.getLicenses });
+}
+
+export function useLicense(id: string) {
+  return useQuery({ queryKey: ["license", id], queryFn: () => api.getLicense(id) });
+}
+
+export function useUpdateLicenseSettings(id: string) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (settings: { serverName?: string; serverIp?: string }) =>
+      api.updateLicenseSettings(id, settings),
+    onSuccess: (license) => {
+      queryClient.setQueryData(["license", id], license);
+      queryClient.invalidateQueries({ queryKey: ["licenses"] });
+    },
+  });
+}
+
+export function useServerInfo(licenseId: string) {
+  return useQuery({
+    queryKey: ["server-info", licenseId],
+    queryFn: () => api.getServerInfo(licenseId),
+    refetchInterval: 8000,
+  });
+}
+
+export function useServerMetrics(licenseId: string) {
+  return useQuery({ queryKey: ["server-metrics", licenseId], queryFn: () => api.getServerMetrics(licenseId) });
+}
+
+export function useGlobalStats() {
+  return useQuery({ queryKey: ["global-stats"], queryFn: api.getGlobalStats, refetchInterval: 10000 });
+}
+
+export function useConfiguration(licenseId: string) {
+  return useQuery({ queryKey: ["configuration", licenseId], queryFn: () => api.getConfiguration(licenseId) });
+}
+
+export function useUpdateConfiguration(licenseId: string) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (configuration: LicenseConfiguration) => api.updateConfiguration(licenseId, configuration),
+    onSuccess: (configuration) => {
+      queryClient.setQueryData(["configuration", licenseId], configuration);
+    },
+  });
+}
+
+export function usePlayers(licenseId: string, search?: string) {
+  return useQuery({
+    queryKey: ["players", licenseId, search ?? ""],
+    queryFn: () => api.getPlayers(licenseId, search),
+  });
+}
+
+export function usePlayer(id: string) {
+  return useQuery({ queryKey: ["player", id], queryFn: () => api.getPlayer(id) });
+}
+
+export function useLivePlayers(licenseId: string) {
+  return useQuery({
+    queryKey: ["live-players", licenseId],
+    queryFn: () => api.getLivePlayers(licenseId),
+    // Fallback poll for the brief window before the WS connects (or if it drops) — the
+    // players:live WS push (see use-live-channel.ts) is the primary, faster update path.
+    refetchInterval: 5000,
+  });
+}
+
+export function useBans(licenseId: string) {
+  return useQuery({ queryKey: ["bans", licenseId], queryFn: () => api.getBans(licenseId) });
+}
+
+export function useCreateBan(licenseId: string) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (input: { playerId: string; reason: string }) =>
+      api.createBan({ licenseId, ...input }),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["bans", licenseId] });
+      queryClient.invalidateQueries({ queryKey: ["players", licenseId] });
+    },
+  });
+}
+
+export function useDeleteBan(licenseId: string) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (banId: string) => api.deleteBan(banId),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["bans", licenseId] });
+      queryClient.invalidateQueries({ queryKey: ["players", licenseId] });
+    },
+  });
+}
+
+export function useLogs(licenseId: string, severity?: ServerLog["severity"]) {
+  return useQuery({
+    queryKey: ["logs", licenseId, severity ?? "all"],
+    queryFn: () => api.getLogs(licenseId, severity),
+    refetchInterval: 15000,
+  });
+}
+
+export function useExecuteConsoleCommand(licenseId: string) {
+  return useMutation({
+    mutationFn: (command: string) => api.executeConsoleCommand(licenseId, command),
+  });
+}
+
+export function useMembers(licenseId: string) {
+  return useQuery({ queryKey: ["members", licenseId], queryFn: () => api.getMembers(licenseId) });
+}
+
+export function useRemoveMember(licenseId: string) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (memberId: string) => api.removeMember(memberId),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["members", licenseId] }),
+  });
+}
+
+export function useLookupDiscordUser(discordId: string) {
+  return useQuery({
+    queryKey: ["discord-lookup", discordId],
+    queryFn: () => api.lookupDiscordUser(discordId),
+    enabled: discordId.length >= 15,
+    retry: false,
+  });
+}
+
+export function useAddMember(licenseId: string) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (input: { discordId: string; displayName: string }) => api.addMember(licenseId, input),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["members", licenseId] }),
+  });
+}
+
+export function useTickets() {
+  return useQuery({ queryKey: ["tickets"], queryFn: api.getTickets });
+}
+
+export function useTicket(id: string) {
+  return useQuery({ queryKey: ["ticket", id], queryFn: () => api.getTicket(id) });
+}
+
+export function useReplyToTicket(ticketId: string) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (content: string) => api.replyToTicket(ticketId, content),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["ticket", ticketId] });
+      queryClient.invalidateQueries({ queryKey: ["tickets"] });
+    },
+  });
+}
+
+export function useChatMessages() {
+  return useQuery({ queryKey: ["chat-messages"], queryFn: api.getChatMessages, refetchInterval: 5000 });
+}
+
+export function useSendChatMessage() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (content: string) => api.sendChatMessage(content),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["chat-messages"] }),
+  });
+}
+
+export function useApiKeys() {
+  return useQuery({ queryKey: ["api-keys"], queryFn: api.getApiKeys });
+}
+
+export function useCreateApiKey() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ name, licenseId }: { name: string; licenseId: string }) => api.createApiKey(name, licenseId),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["api-keys"] }),
+  });
+}
+
+export function useRevokeApiKey() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (id: string) => api.revokeApiKey(id),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["api-keys"] }),
+  });
+}
+
+export function useVersions() {
+  return useQuery({ queryKey: ["versions"], queryFn: api.getVersions });
+}
+
+export function useCreateVersion() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (input: { version: string; changelog: string }) => api.createVersion(input),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["versions"] }),
+  });
+}
+
+export function usePlans() {
+  return useQuery({ queryKey: ["payment-plans"], queryFn: api.getPlans });
+}
+
+export function useCreateCheckout() {
+  return useMutation({
+    mutationFn: ({ planId, currencyId, apiKeyId }: { planId: string; currencyId: string; apiKeyId?: string }) =>
+      api.createCheckout(planId, currencyId, apiKeyId),
+  });
+}
+
+export function usePaymentStatus(orderId: string | null) {
+  return useQuery({
+    queryKey: ["payment-status", orderId],
+    queryFn: () => api.getPaymentStatus(orderId!),
+    enabled: Boolean(orderId),
+    refetchInterval: (query) => (query.state.data?.status === "pending" ? 4000 : false),
+  });
+}
+
+export function useCoupons() {
+  return useQuery({ queryKey: ["coupons"], queryFn: api.getCoupons });
+}
+
+export function useToggleCoupon() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (id: string) => api.toggleCoupon(id),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["coupons"] }),
+  });
+}
+
+export function useCreateCoupon() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (input: Parameters<typeof api.createCoupon>[0]) => api.createCoupon(input),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["coupons"] }),
+  });
+}
+
+export function useDeleteCoupon() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (id: string) => api.deleteCoupon(id),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["coupons"] }),
+  });
+}
+
+export function useUsers() {
+  return useQuery({ queryKey: ["users"], queryFn: api.getUsers });
+}
+
+export function useToggleUserBan() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (id: string) => api.toggleUserBan(id),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["users"] }),
+  });
+}
+
+export function useToggleUserAdmin() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (id: string) => api.toggleUserAdmin(id),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["users"] }),
+  });
+}
+
+export function useDeleteUser() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (id: string) => api.deleteUser(id),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["users"] }),
+  });
+}
+
+export function useToggleLicenseBan() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ id, banReason }: { id: string; banReason?: string }) => api.toggleLicenseBan(id, banReason),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["licenses"] }),
+  });
+}
+
+export function useResetLicenseIp() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (id: string) => api.resetLicenseIp(id),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["licenses"] }),
+  });
+}
+
+export function useModifyLicenseDuration() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ id, action, unit }: { id: string; action: "add" | "remove"; unit: api.DurationUnit }) =>
+      api.modifyLicenseDuration(id, action, unit),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["licenses"] }),
+  });
+}
+
+export function useRedemptionKeys(search: string) {
+  return useQuery({ queryKey: ["redemption-keys", search], queryFn: () => api.getRedemptionKeys(search) });
+}
+
+export function useSystemMetrics() {
+  return useQuery({ queryKey: ["system-metrics"], queryFn: api.getSystemMetrics, refetchInterval: 2000 });
+}
+
+export function useCreateRedemptionKeys() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (input: { licenseType: LicenseType; durationDays: number | null; count: number }) =>
+      api.createRedemptionKeys(input),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["redemption-keys"] }),
+  });
+}
+
+export function usePublicBans() {
+  return useQuery({ queryKey: ["public-bans"], queryFn: api.getPublicBans });
+}
+
+export function useRedeemCode() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (code: string) => api.redeemCode(code),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["licenses"] }),
+  });
+}

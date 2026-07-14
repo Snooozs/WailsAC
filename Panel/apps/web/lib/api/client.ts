@@ -1,0 +1,446 @@
+import type {
+  ApiKey,
+  Ban,
+  ChatMessage,
+  Coupon,
+  GlobalStats,
+  License,
+  LicenseConfiguration,
+  LicenseType,
+  LivePlayerState,
+  Member,
+  Player,
+  RedemptionKey,
+  ServerInfo,
+  ServerLog,
+  ServerMetricPoint,
+  Ticket,
+  TicketMessage,
+  User,
+  Version,
+} from "@/lib/types";
+
+/**
+ * Single access point for all panel data. Every page reads through these functions instead of
+ * calling fetch directly, so the transport (currently: REST against @wails/server) can change
+ * without touching page code.
+ */
+
+const API_URL = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:3001";
+
+class ApiError extends Error {
+  constructor(
+    public status: number,
+    message: string
+  ) {
+    super(message);
+  }
+}
+
+async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(`${API_URL}/api${path}`, {
+    ...init,
+    credentials: "include",
+    headers: { "Content-Type": "application/json", ...init?.headers },
+  });
+  if (res.status === 204) return undefined as T;
+  if (!res.ok) {
+    const body = await res.json().catch(() => ({}));
+    throw new ApiError(res.status, body.error ?? res.statusText);
+  }
+  return res.json();
+}
+
+// ---------------------------------------------------------------------------
+// Licenses / Servers
+// ---------------------------------------------------------------------------
+
+export async function getLicenses(): Promise<License[]> {
+  return request("/licenses");
+}
+
+export async function getLicense(id: string): Promise<License | null> {
+  try {
+    return await request(`/licenses/${id}`);
+  } catch (e) {
+    if (e instanceof ApiError && e.status === 404) return null;
+    throw e;
+  }
+}
+
+export async function updateLicenseSettings(
+  id: string,
+  settings: { serverName?: string; serverIp?: string }
+): Promise<License> {
+  return request(`/licenses/${id}`, { method: "PATCH", body: JSON.stringify(settings) });
+}
+
+export async function getServerInfo(licenseId: string): Promise<ServerInfo | null> {
+  try {
+    return await request(`/licenses/${licenseId}/info`);
+  } catch (e) {
+    if (e instanceof ApiError && e.status === 404) return null;
+    throw e;
+  }
+}
+
+export async function getServerMetrics(licenseId: string): Promise<ServerMetricPoint[]> {
+  return request(`/licenses/${licenseId}/metrics`);
+}
+
+export async function getGlobalStats(): Promise<GlobalStats> {
+  return request("/stats/global");
+}
+
+export async function getConfiguration(licenseId: string): Promise<LicenseConfiguration> {
+  return request(`/licenses/${licenseId}/configuration`);
+}
+
+export async function updateConfiguration(
+  licenseId: string,
+  configuration: LicenseConfiguration
+): Promise<LicenseConfiguration> {
+  return request(`/licenses/${licenseId}/configuration`, {
+    method: "PATCH",
+    body: JSON.stringify(configuration),
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Players
+// ---------------------------------------------------------------------------
+
+export async function getPlayers(licenseId: string, search?: string): Promise<Player[]> {
+  const qs = search ? `?search=${encodeURIComponent(search)}` : "";
+  return request(`/licenses/${licenseId}/players${qs}`);
+}
+
+export async function getPlayer(id: string): Promise<Player | null> {
+  try {
+    return await request(`/players/${id}`);
+  } catch (e) {
+    if (e instanceof ApiError && e.status === 404) return null;
+    throw e;
+  }
+}
+
+export async function getLivePlayers(licenseId: string): Promise<LivePlayerState[]> {
+  return request(`/licenses/${licenseId}/live-players`);
+}
+
+// ---------------------------------------------------------------------------
+// Multistream (WebRTC signaling) — see lib/webrtc/use-stream-viewer.ts for the receiving side
+// ---------------------------------------------------------------------------
+
+type IceServer = { urls: string[]; username?: string; credential?: string };
+
+export async function requestStream(
+  licenseId: string,
+  playerId: number
+): Promise<{ streamId: string; iceServers: IceServer[] }> {
+  return request(`/licenses/${licenseId}/webrtc/request-stream`, {
+    method: "POST",
+    body: JSON.stringify({ playerId }),
+  });
+}
+
+export async function sendStreamOffer(
+  licenseId: string,
+  playerId: number,
+  streamId: string,
+  offer: RTCSessionDescriptionInit
+): Promise<void> {
+  await request(`/licenses/${licenseId}/webrtc/offer`, {
+    method: "POST",
+    body: JSON.stringify({ playerId, streamId, offer }),
+  });
+}
+
+export async function sendStreamIceCandidate(
+  licenseId: string,
+  playerId: number,
+  streamId: string,
+  candidate: RTCIceCandidateInit
+): Promise<void> {
+  await request(`/licenses/${licenseId}/webrtc/ice-candidate`, {
+    method: "POST",
+    body: JSON.stringify({ playerId, streamId, candidate }),
+  });
+}
+
+export async function stopStream(licenseId: string, playerId: number, streamId: string): Promise<void> {
+  await request(`/licenses/${licenseId}/webrtc/stop-stream`, {
+    method: "POST",
+    body: JSON.stringify({ playerId, streamId }),
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Remote console
+// ---------------------------------------------------------------------------
+
+export async function executeConsoleCommand(licenseId: string, command: string): Promise<void> {
+  await request(`/licenses/${licenseId}/console/execute`, {
+    method: "POST",
+    body: JSON.stringify({ command }),
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Bans
+// ---------------------------------------------------------------------------
+
+export async function getBans(licenseId: string): Promise<Ban[]> {
+  return request(`/licenses/${licenseId}/bans`);
+}
+
+export async function createBan(input: {
+  licenseId: string;
+  playerId: string;
+  reason: string;
+}): Promise<Ban> {
+  return request(`/licenses/${input.licenseId}/bans`, {
+    method: "POST",
+    body: JSON.stringify({ playerId: input.playerId, reason: input.reason }),
+  });
+}
+
+export async function deleteBan(banId: string): Promise<void> {
+  return request(`/bans/${banId}`, { method: "DELETE" });
+}
+
+// ---------------------------------------------------------------------------
+// Logs
+// ---------------------------------------------------------------------------
+
+export async function getLogs(licenseId: string, severity?: ServerLog["severity"]): Promise<ServerLog[]> {
+  const qs = severity ? `?severity=${severity}` : "";
+  return request(`/licenses/${licenseId}/logs${qs}`);
+}
+
+// ---------------------------------------------------------------------------
+// Members (server admins)
+// ---------------------------------------------------------------------------
+
+export async function getMembers(licenseId: string): Promise<Member[]> {
+  return request(`/licenses/${licenseId}/members`);
+}
+
+export async function removeMember(memberId: string): Promise<void> {
+  return request(`/members/${memberId}`, { method: "DELETE" });
+}
+
+export type DiscordUserPreview = { id: string; username: string; displayName: string; avatar: string | null };
+
+export async function lookupDiscordUser(discordId: string): Promise<DiscordUserPreview> {
+  return request(`/discord/lookup/${discordId}`);
+}
+
+export async function addMember(licenseId: string, input: { discordId: string; displayName: string }): Promise<Member> {
+  return request(`/licenses/${licenseId}/members`, { method: "POST", body: JSON.stringify(input) });
+}
+
+// ---------------------------------------------------------------------------
+// Tickets
+// ---------------------------------------------------------------------------
+
+export async function getTickets(): Promise<Ticket[]> {
+  return request("/tickets");
+}
+
+export async function getTicket(id: string): Promise<Ticket | null> {
+  try {
+    return await request(`/tickets/${id}`);
+  } catch (e) {
+    if (e instanceof ApiError && e.status === 404) return null;
+    throw e;
+  }
+}
+
+export async function replyToTicket(ticketId: string, content: string): Promise<TicketMessage> {
+  return request(`/tickets/${ticketId}/messages`, {
+    method: "POST",
+    body: JSON.stringify({ content }),
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Chat
+// ---------------------------------------------------------------------------
+
+export async function getChatMessages(): Promise<ChatMessage[]> {
+  return request("/chat/messages");
+}
+
+export async function sendChatMessage(content: string): Promise<ChatMessage> {
+  return request("/chat/messages", { method: "POST", body: JSON.stringify({ content }) });
+}
+
+// ---------------------------------------------------------------------------
+// API Keys
+// ---------------------------------------------------------------------------
+
+export async function getApiKeys(): Promise<ApiKey[]> {
+  return request("/api-keys");
+}
+
+export async function createApiKey(name: string, licenseId: string): Promise<ApiKey> {
+  return request("/api-keys", { method: "POST", body: JSON.stringify({ name, licenseId }) });
+}
+
+export async function revokeApiKey(id: string): Promise<void> {
+  return request(`/api-keys/${id}`, { method: "DELETE" });
+}
+
+// ---------------------------------------------------------------------------
+// Payments (Heleket)
+// ---------------------------------------------------------------------------
+
+export type LicensePlan = { id: string; label: string; priceEur: number; durationDays: number | null };
+export type ApiPlan = { id: string; label: string; priceEur: number; hourlyLimit: number };
+export type HeleketCurrency = { id: string; label: string; networkLabel: string; toCurrency: string; network: string };
+
+export async function getPlans(): Promise<{ licensePlans: LicensePlan[]; apiPlans: ApiPlan[]; currencies: HeleketCurrency[] }> {
+  return request("/payments/plans");
+}
+
+export type CheckoutResult = {
+  orderId: string;
+  address: string;
+  addressQrCode: string | null;
+  payerAmount: string;
+  payerCurrency: string;
+  expiredAt: string;
+  priceEur: number;
+};
+
+export async function createCheckout(planId: string, currencyId: string, apiKeyId?: string): Promise<CheckoutResult> {
+  return request(`/payments/plans/${planId}/checkout`, {
+    method: "POST",
+    body: JSON.stringify({ currencyId, apiKeyId }),
+  });
+}
+
+export type PaymentStatus = { status: "pending" | "paid" | "failed"; deliveredLicenseKey?: string | null };
+
+export async function getPaymentStatus(orderId: string): Promise<PaymentStatus> {
+  return request(`/payments/${orderId}/status`);
+}
+
+// ---------------------------------------------------------------------------
+// Versions
+// ---------------------------------------------------------------------------
+
+export async function getVersions(): Promise<Version[]> {
+  return request("/versions");
+}
+
+export async function createVersion(input: { version: string; changelog: string }): Promise<Version> {
+  return request("/admin/versions", { method: "POST", body: JSON.stringify(input) });
+}
+
+// ---------------------------------------------------------------------------
+// Coupons (admin)
+// ---------------------------------------------------------------------------
+
+export async function getCoupons(): Promise<Coupon[]> {
+  return request("/admin/coupons");
+}
+
+export async function toggleCoupon(id: string): Promise<void> {
+  return request(`/admin/coupons/${id}/toggle`, { method: "PATCH" });
+}
+
+export async function createCoupon(input: {
+  code: string;
+  discountType: "PERCENTAGE" | "FIXED";
+  discountAmount: number;
+  maxUses: number | null;
+  expiresAt: string | null;
+}): Promise<Coupon> {
+  return request("/admin/coupons", { method: "POST", body: JSON.stringify(input) });
+}
+
+export async function deleteCoupon(id: string): Promise<void> {
+  return request(`/admin/coupons/${id}`, { method: "DELETE" });
+}
+
+// ---------------------------------------------------------------------------
+// Users (admin)
+// ---------------------------------------------------------------------------
+
+export async function getUsers(): Promise<User[]> {
+  return request("/admin/users");
+}
+
+export async function toggleUserBan(id: string): Promise<void> {
+  return request(`/admin/users/${id}/toggle-ban`, { method: "PATCH" });
+}
+
+export async function toggleUserAdmin(id: string): Promise<void> {
+  return request(`/admin/users/${id}/toggle-admin`, { method: "PATCH" });
+}
+
+export async function deleteUser(id: string): Promise<void> {
+  return request(`/admin/users/${id}`, { method: "DELETE" });
+}
+
+// ---------------------------------------------------------------------------
+// Redemption keys (admin)
+// ---------------------------------------------------------------------------
+
+export async function getRedemptionKeys(search: string): Promise<{ keys: RedemptionKey[]; pagination: { totalCount: number; totalPages: number } }> {
+  const query = search ? `?search=${encodeURIComponent(search)}` : "";
+  return request(`/admin/redemption-keys${query}`);
+}
+
+export async function createRedemptionKeys(input: { licenseType: LicenseType; durationDays: number | null; count: number }): Promise<RedemptionKey[]> {
+  return request("/admin/redemption-keys", { method: "POST", body: JSON.stringify(input) });
+}
+
+// ---------------------------------------------------------------------------
+// Licenses (admin actions)
+// ---------------------------------------------------------------------------
+
+export async function toggleLicenseBan(id: string, banReason?: string): Promise<void> {
+  return request(`/admin/licenses/${id}/toggle-ban`, { method: "PATCH", body: JSON.stringify({ banReason }) });
+}
+
+export async function resetLicenseIp(id: string): Promise<void> {
+  return request(`/admin/licenses/${id}/reset-ip`, { method: "POST" });
+}
+
+export type DurationUnit = "week" | "month" | "3months" | "lifetime";
+
+export async function modifyLicenseDuration(id: string, action: "add" | "remove", unit: DurationUnit): Promise<void> {
+  return request(`/admin/licenses/${id}/modify-duration`, { method: "POST", body: JSON.stringify({ action, unit }) });
+}
+
+export type SystemMetrics = {
+  cpu: { percent: number; model: string; cores: number };
+  ram: { percent: number; usedGB: number; totalGB: number };
+  disk: { percent: number; usedGB: number; totalGB: number };
+  network: { inKBs: number; outKBs: number; available: boolean };
+  uptime: number;
+  platform: string;
+};
+
+export async function getSystemMetrics(): Promise<SystemMetrics> {
+  return request("/admin/system-metrics");
+}
+
+// ---------------------------------------------------------------------------
+// Cheaters (public hall of shame)
+// ---------------------------------------------------------------------------
+
+export async function getPublicBans(): Promise<Ban[]> {
+  return request("/public/bans");
+}
+
+// ---------------------------------------------------------------------------
+// Redeem
+// ---------------------------------------------------------------------------
+
+export async function redeemCode(code: string): Promise<License> {
+  return request("/redeem", { method: "POST", body: JSON.stringify({ code }) });
+}

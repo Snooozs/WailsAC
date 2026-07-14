@@ -1,0 +1,24 @@
+import { Router } from "express";
+import { db } from "@wails/database";
+import { getOwnedLicense } from "../lib/license-access.js";
+import { serializeLog } from "../serialize.js";
+
+export const logsRouter = Router();
+
+const VALID_SEVERITIES = new Set(["info", "warning", "detection", "critical"]);
+
+logsRouter.get("/licenses/:id/logs", async (req, res) => {
+  const license = await getOwnedLicense(req.params.id, req.user!);
+  if (!license) return res.status(404).json({ error: "not_found" });
+
+  const severity = typeof req.query.severity === "string" ? req.query.severity : undefined;
+  const logs = await db.serverLog.findMany({
+    where: {
+      licenseId: license.id,
+      ...(severity && VALID_SEVERITIES.has(severity) ? { severity: severity as never } : {}),
+    },
+    orderBy: { createdAt: "desc" },
+    take: 200,
+  });
+  res.json(logs.map(serializeLog));
+});

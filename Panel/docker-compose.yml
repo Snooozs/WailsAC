@@ -1,0 +1,37 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: wails
+      POSTGRES_PASSWORD: wails_dev_password
+      POSTGRES_DB: wails_panel
+    ports:
+      - "55432:5432"
+    volumes:
+      - ./.docker-data/postgres:/var/lib/postgresql/data
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    ports:
+      - "56379:6379"
+    volumes:
+      - ./.docker-data/redis:/data
+
+  coturn:
+    image: coturn/coturn:alpine
+    restart: unless-stopped
+    command:
+      - "-n"
+      - "--log-file=stdout"
+      - "--use-auth-secret"
+      - "--static-auth-secret=wails_turn_dev_secret"
+      - "--realm=wails.local"
+      - "--listening-port=3478"
+      - "--min-port=49160"
+      - "--max-port=49200"
+    ports:
+      - "3478:3478"
+      - "3478:3478/udp"
+      - "49160-49200:49160-49200/udp"

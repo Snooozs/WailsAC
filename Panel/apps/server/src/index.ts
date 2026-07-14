@@ -1,0 +1,70 @@
+import { createServer } from "node:http";
+import express from "express";
+import cors from "cors";
+import { toNodeHandler } from "better-auth/node";
+
+import { auth } from "./auth.js";
+import { requireAdmin, requireAuth } from "./middleware/require-auth.js";
+import { attachRealtimeHub } from "./realtime/hub.js";
+
+import { licensesRouter } from "./routes/licenses.js";
+import { statsRouter } from "./routes/stats.js";
+import { playersRouter } from "./routes/players.js";
+import { livePlayersRouter } from "./routes/live-players.js";
+import { webrtcRouter } from "./routes/webrtc.js";
+import { consoleRouter } from "./routes/console.js";
+import { bansRouter } from "./routes/bans.js";
+import { logsRouter } from "./routes/logs.js";
+import { membersRouter } from "./routes/members.js";
+import { ticketsRouter } from "./routes/tickets.js";
+import { chatRouter } from "./routes/chat.js";
+import { apiKeysRouter } from "./routes/api-keys.js";
+import { versionsRouter } from "./routes/versions.js";
+import { adminRouter } from "./routes/admin.js";
+import { publicRouter } from "./routes/public.js";
+import { redeemRouter } from "./routes/redeem.js";
+import { paymentsRouter, handleHeleketWebhook } from "./routes/payments.js";
+
+const PORT = Number(process.env.PORT ?? 3001);
+const WEB_ORIGIN = process.env.WEB_ORIGIN ?? "http://localhost:3000";
+
+const app = express();
+
+app.use(cors({ origin: WEB_ORIGIN.split(","), credentials: true }));
+
+// better-auth needs the raw (un-parsed) request body — mount before express.json().
+app.all("/api/auth/*splat", toNodeHandler(auth));
+
+// Heleket signs the exact raw request body — same requirement as better-auth above, must be
+// mounted before express.json() so the body never gets JSON-parsed/re-serialized first.
+app.post("/api/payments/webhook/heleket", express.raw({ type: "*/*" }), handleHeleketWebhook);
+
+app.use(express.json());
+
+app.use("/api/public", publicRouter);
+
+app.use("/api", requireAuth, statsRouter);
+app.use("/api", requireAuth, licensesRouter);
+app.use("/api", requireAuth, playersRouter);
+app.use("/api", requireAuth, livePlayersRouter);
+app.use("/api", requireAuth, webrtcRouter);
+app.use("/api", requireAuth, consoleRouter);
+app.use("/api", requireAuth, bansRouter);
+app.use("/api", requireAuth, logsRouter);
+app.use("/api", requireAuth, membersRouter);
+app.use("/api", requireAuth, ticketsRouter);
+app.use("/api", requireAuth, chatRouter);
+app.use("/api", requireAuth, apiKeysRouter);
+app.use("/api", requireAuth, versionsRouter);
+app.use("/api", requireAuth, redeemRouter);
+app.use("/api", requireAuth, paymentsRouter);
+app.use("/api", requireAuth, requireAdmin, adminRouter);
+
+app.get("/healthz", (_req, res) => res.json({ ok: true }));
+
+const server = createServer(app);
+attachRealtimeHub(server);
+
+server.listen(PORT, () => {
+  console.log(`@wails/server listening on http://localhost:${PORT}`);
+});
