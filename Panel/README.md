@@ -24,3 +24,21 @@ npm run dev                 # startet web + server + ingress-api parallel (Turbo
 ```
 
 Details zur Architektur stehen in der Root-`CLAUDE.md` des Repos.
+
+## Ban-Evidence (Video + Screenshot)
+
+Der FiveM-Client hält einen lokalen 30-Sekunden-Ringpuffer mit 360p/15 FPS. Erst bei einem
+serverseitig ausgelösten Ban wird der Clip mitsamt Screenshot hochgeladen und über den vorhandenen
+„Beweis“-Link im Ban-Detail angezeigt. Für Produktion müssen beide Dienste dasselbe starke Secret
+haben; ohne dieses Secret startet die Evidence-Auslieferung im Produktionsmodus absichtlich nicht.
+
+```bash
+# apps/ingress-api/.env und apps/server/.env
+EVIDENCE_INTERNAL_TOKEN=<gleiches-langes-zufallssecret-in-beiden-diensten>
+
+# optional: Pfad für die Dateien auf dem Ingress-Host
+EVIDENCE_STORAGE_DIR=/var/lib/wails/evidence
+
+# optional: öffentlich erreichbare URL der Panel-API, die in Ban-Einträgen gespeichert wird
+PANEL_API_URL=https://panel.example.com
+```

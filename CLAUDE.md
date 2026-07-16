@@ -9,6 +9,14 @@ Diese Datei ist die **einzige** Quelle der Wahrheit für Architektur & Konventio
 > den Verlust des Überblicks. Wenn Panel/Wails so groß werden, dass ein Unterbereich eigene
 > Doku braucht: kurzer Abschnitt hier drin verlinken, keine Parallel-Datei.
 
+> **Regel Nr. 2 (Arbeitsteilung, festgelegt 2026-07-14):** Claude baut **KEINE Detections**.
+> Sämtliche Detection-Logik (Client- wie server-autoritativ: Teleport/Speed/Health/Weapon/
+> Godmode/etc.) schreibt der User selbst. Claudes Aufgabe ist die **Infrastruktur, Architektur
+> und Security-Härtung drumherum** (Auth, Transport, Anti-Tamper, Bypass-Analyse, Panel,
+> Ingress) — nicht das Erkennen einzelner Cheats. Wenn eine Aufgabe auf „schreib eine
+> Detection" hinausläuft: nicht bauen, sondern dem User zurückgeben. Bypass-/Exploit-Analyse
+> des bestehenden Codes ist ausdrücklich erwünscht, nur das eigentliche Detection-Bauen nicht.
+
 ## Projektübersicht
 
 **Wails Anticheat** ist ein kommerzielles FiveM-Anticheat (Client + Server + Web-Dashboard), das
@@ -49,13 +57,29 @@ Git-Log.
 
 ```
 Wails/
+├── fxmanifest.lua       – Resource-Manifest (version-Feld = single source of truth der Version)
+├── web/                 – NUI-Page (ui.html + ui.js), Multistream-WebGL-Trick
 └── stuff/
-    ├── client/      – Client-seitige Detektionslogik
-    ├── server/       – Server-seitige Validierung, Ban-Logik, Auth
-    ├── ui/           – NUI/Web-UI des FiveM-Resource (ehemals separates web/)
-    └── updater/      – Auto-Update-Mechanismus (neu als eigenes Modul, war im alten Projekt nur ein loses version.txt im Root)
+    ├── client/
+    │   ├── client.lua        – gebündelter Client: [1] Native-Invoker (lädt zuerst) + [2] main
+    │   │                       (Session-Token/Config/Report) + [3] WebRTC-NUI-Glue
+    │   └── detections/*.lua   – vom USER geschriebene Detections (Regel Nr. 2), laden nach client.lua
+    └── server/
+        ├── ingress.js        – JS-Layer, liefert die Exports (muss getrennt bleiben)
+        └── server.lua        – gebündelter Server: main (Auth/Heartbeat/Ban) + live-state
+                                (OneSync-Trusted-Reads) + WebRTC-Relay + Remote-Konsole
 Panel/                – Web-Dashboard + Backend, voll funktionsfähiges Monorepo (siehe unten)
 ```
+
+> **Fusion Client/Server in je 1 Datei (Stand 2026-07-15):** Die früher getrennten
+> `stuff/client/{invoker,main,webrtc}.lua` bzw. `stuff/server/{main,live-state,webrtc,console}.lua`
+> sind bewusst zu `client.lua`/`server.lua` zusammengezogen — als eine Obfuskations-/Ladeeinheit
+> mit garantierter Reihenfolge (der Invoker MUSS als erstes im Client-Environment laufen, bevor
+> irgendein Global neu zugewiesen werden kann; ein einziges Chunk macht diese Reihenfolge
+> unumstößlich statt von der fxmanifest-Script-Reihenfolge abhängig). Die Verantwortungs-Blöcke
+> bleiben innerhalb der Datei klar getrennt (`[1/3]`/`[2/3]`/... Header). Neue, vom User
+> geschriebene Detections kommen weiterhin als eigene Dateien nach `stuff/client/detections/`
+> (per fxmanifest-Glob geladen), NICHT in `client.lua` hineingeschrieben.
 
 ### Panel – Monorepo-Struktur (entschieden, implementiert)
 
@@ -84,7 +108,11 @@ Panel/
   `apps/server` oder via Redis-Pub/Sub-Kanal `license:{id}:events` von `apps/ingress-api` –
   Frontend-Hook: `apps/web/lib/use-live-channel.ts`.
 - **Ingress-Auth (v3, seit 2026-07-12 – kein Secret UND kein License-Key mehr):**
-  `server.cfg` braucht nur noch `wails_ingress_url`. Ablauf:
+  Der Ingress-Endpunkt ist **kein Convar mehr** (Stand 2026-07-17) – Kunden bekommen nur die
+  gebuildete/obfuskierte ZIP, `Wails/stuff/server/ingress.js`s `ingressUrl` ist zur Build-Zeit
+  hardcodiert (Kommentar direkt an der Konstante: vor jedem Kunden-Build auf die echte
+  Produktions-URL ändern, sonst zeigt der Build weiter auf `localhost:3002`). `server.cfg`
+  braucht dadurch überhaupt keinen Wails-spezifischen Eintrag mehr. Ablauf:
   1. `POST /auth` (kein License-Key, keine Signatur) — `apps/ingress-api` sucht die passende
      `License` rein über die Absender-IP des Requests (`License.serverIp` ist `@unique`, siehe
      `lib/license-check.ts` → `findLicenseByCallerIp`). Kein Treffer/gebannt/abgelaufen → 403.
@@ -366,9 +394,14 @@ Server naturgemäß kein Äquivalent hat) hat keinen server-autoritativen Gegenc
 
 1. **Client/Server-Trennung strikt einhalten.** Der Client detektiert und meldet, der Server
    validiert und bestraft. Niemals eine Bann-Entscheidung allein auf Client-Aussage treffen.
-2. **Ein Modul, eine Datei, eine Verantwortung.** Neue Detektion → neue Datei in
-   `stuff/client/detections/<name>.lua` (nicht alles in eine `main.lua` wachsen lassen wie im
-   Vorgänger).
+2. **Ein Modul, eine Datei, eine Verantwortung – mit einer bewussten Ausnahme.** Neue Detektion →
+   neue Datei in `stuff/client/detections/<name>.lua` (nicht alles in eine `main.lua` wachsen
+   lassen wie im Vorgänger). Ausnahme (Stand 2026-07-15, oben unter „Verzeichnisstruktur"
+   dokumentiert): Der Anticheat-Kern selbst ist zu `client.lua`/`server.lua` fusioniert, weil die
+   Lade-Reihenfolge (Invoker zuerst) sicherheitskritisch ist und ein einziges Chunk sie garantiert
+   – die Verantwortungs-Blöcke bleiben innerhalb der Datei sauber getrennt. Der Kern wächst NICHT
+   weiter: neue Funktionalität, die kein Detection ist, bekommt trotzdem eine begründete
+   Entscheidung, ob sie in den Kern gehört oder eine eigene Datei rechtfertigt.
 3. **Sicherheitskritische Pfade zentral dokumentieren, nicht nur im Code verstreuen.** Auth-Flow,
    Event-Signierung und Anti-Crack-Logik gehören in einen eigenen Abschnitt dieser Datei, sobald
    implementiert – inkl. der Frage "was passiert bei Manipulation an Schritt X".
@@ -379,6 +412,43 @@ Server naturgemäß kein Äquivalent hat) hat keinen server-autoritativen Gegenc
 5. **Keine stillen Zeitbasis-Annahmen.** Altes Bug-Muster: `GetGameTimer()` ist beim Serverstart
    `0`, das hat den Auth-Flow zeitweise gebrochen. Zeitbasierte Checks immer explizit dokumentieren
    (welche Uhr, welche Toleranz, warum).
+
+## Sicherheitskritische Pfade: Client→Server-Reports (Stand 2026-07-15)
+
+Alle vom Client ausgelösten Events werden als potenziell gefälscht behandelt (das Session-Token ist
+KEINE Vertrauensgrenze – der Client kennt sein eigenes Token). Die Härtung sitzt komplett in
+`stuff/server/server.lua`:
+
+- **Reason-Clamp am Choke-Point.** Jede Ban-Reason wird ausschließlich in `reportAndBanPlayer`
+  (nicht pro Call-Site) über `sanitizeReason` auf Typ, Länge (`MAX_REASON_LENGTH`=256) **und valides
+  UTF-8** (`clampReasonBytes` schneidet keine Multi-Byte-Codepoints an) geklemmt. `json.encode` des
+  Ban-Payloads ist zusätzlich `pcall`-gewrappt – ein Encode-Fehler bricht die Ban-Pipeline nicht
+  hart ab.
+- **detectionType-Validierung dynamisch, nicht hardcodiert.** Ein gemeldeter Typ gilt als bekannt,
+  wenn er in der **vom Panel gelieferten** `detectionConfig` steht (dieselbe Config, die per
+  `wails:init` an den Client geht) – KEINE zweite hartcodierte Kopie der Toggle-Liste mehr, die
+  driften und einen neuen Panel-Typ zum False-Positive-Ban machen würde. Unbekannter Typ mit
+  gültigem Token = gefälschtes Protokoll → `AntiCheatTamper`-Ban. **Ausnahme:** ist `detectionConfig`
+  noch leer (vor dem ersten `connect()`), wird NICHT gebannt (kein False-Positive im Startfenster).
+- **Rate-Limiting pro Event-Klasse.** `allowRequest(src, class)` nutzt getrennte Token-Buckets
+  (`detection`: 12/10s, `webrtc`: 60/10s), damit ein WebRTC-Signaling-Burst (Trickle-ICE) keine
+  Detection-Reports aushungert und umgekehrt. Ein voller Window refillt auf `burst` (keine
+  fraktionale Akkumulation).
+- **Tamper-/Bootstrap-Signale sind unverwerfbar.** `wails:bootstrapCompromised` und
+  `wails:nativeTampered` gehen bewusst durch KEINEN Rate-Bucket (ein garantierter Ban darf nie
+  gedroppt werden – sonst drainiert ein Cheater den Bucket mit billigen Events und unterdrückt den
+  eigenen Ban). Flood-Schutz ist stattdessen `banInProgress[src]` (eine Ban-Pipeline pro Spieler
+  gleichzeitig). Diese Handler bannen mit `dropIfOffline=true`: der Spieler wird auch dann
+  entfernt, wenn der Ingress-Socket gerade unten ist und kein Ban-Record geschrieben werden kann.
+- **Envelope-Forgery im WebRTC-Relay (Panel-Seite).** `handleWebrtcClientEvent`
+  (`apps/ingress-api/src/handlers.ts`) verschachtelt die client-kontrollierte Payload unter `data`
+  statt sie top-level zu spreaden – sonst könnte ein Client `type`/`streamId` setzen oder ein
+  gefälschtes `ban:deleted`/`log:created`/`players:live`-Event forgen, das der Realtime-Channel als
+  echt behandelt. Consumer (`apps/web/lib/webrtc/use-stream-viewer.ts`) liest entsprechend
+  `detail.data.answer` / `detail.data.candidate` / `detail.data.reason`. Offene Härtung (noch nicht
+  gemacht, bewusst): `publishLicenseEvent` nimmt weiter ein flaches Objekt entgegen – ein künftiger
+  Handler, der client-Daten spreadet, könnte die Lücke wieder aufreißen. Ein strukturell sicherer
+  Umbau wäre `publishLicenseEvent(licenseId, type, data)`, das den Envelope selbst baut.
 
 ## Coding-Konventionen (aus dem Altprojekt übernommen, weiterhin gültig)
 

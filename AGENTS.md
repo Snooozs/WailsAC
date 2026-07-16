@@ -1,0 +1,496 @@
+# Wails Anticheat – AGENTS.md
+
+Diese Datei ist die **einzige** Quelle der Wahrheit für Architektur & Konventionen in diesem Repo.
+
+> **Regel Nr. 1 dieses Rewrites:** Es gibt genau eine AGENTS.md pro Repo (diese hier). Keine
+> zusätzlichen AGENTS.md in Unterordnern (`Wails/AGENTS.md`, `Panel/AGENTS.md`, ...), die mit der
+> Zeit von der Realität abdriften. Das alte Projekt hatte drei AGENTS.md-Dateien mit drei
+> widersprüchlichen Beschreibungen derselben Verzeichnisstruktur — das war einer der Gründe für
+> den Verlust des Überblicks. Wenn Panel/Wails so groß werden, dass ein Unterbereich eigene
+> Doku braucht: kurzer Abschnitt hier drin verlinken, keine Parallel-Datei.
+
+> **Regel Nr. 2 (Arbeitsteilung, festgelegt 2026-07-14):** Codex baut **KEINE Detections**.
+> Sämtliche Detection-Logik (Client- wie server-autoritativ: Teleport/Speed/Health/Weapon/
+> Godmode/etc.) schreibt der User selbst. Claudes Aufgabe ist die **Infrastruktur, Architektur
+> und Security-Härtung drumherum** (Auth, Transport, Anti-Tamper, Bypass-Analyse, Panel,
+> Ingress) — nicht das Erkennen einzelner Cheats. Wenn eine Aufgabe auf „schreib eine
+> Detection" hinausläuft: nicht bauen, sondern dem User zurückgeben. Bypass-/Exploit-Analyse
+> des bestehenden Codes ist ausdrücklich erwünscht, nur das eigentliche Detection-Bauen nicht.
+
+## Projektübersicht
+
+**Wails Anticheat** ist ein kommerzielles FiveM-Anticheat (Client + Server + Web-Dashboard), das
+Cheater auf FiveM-Servern erkennt und bannt. Dies ist ein **kompletter Rewrite** eines
+gewachsenen Vorgängerprojekts (`WailsAC`) – Ziel ist eine sauberere, nachvollziehbare Architektur,
+nicht nur ein Feature-Nachbau.
+
+**Umfang des Rewrites: ALLES.** Client (Lua), Server-Auth-Layer (JS) und Panel-Dashboard
+(TypeScript/Next.js/Express/Prisma) werden komplett neu geschrieben. Aus dem Altprojekt
+(`WailsAC`) wird nichts 1:1 übernommen, außer punktuell einzelne Teile, die sich als sinnvoll
+erweisen (z.B. eine Detection-Idee oder eine bewährte API-Struktur) – und auch die werden bewusst
+neu geschrieben statt kopiert, nicht blind rüberkopiert. Der alte Code dient nur als Referenz für
+"was gab es, wie hat es funktioniert", nicht als Bauplan.
+
+- **Plattform**: FiveM (GTA V) – Cfx.re Framework
+- **Sprachen**: Lua 5.4 (Client/Server-Logik), JavaScript/Node (Server-Auth-Layer), TypeScript
+  (Panel-Dashboard)
+- **Obfuscation**: Lua → Luraph, JS → js-confuser (immer erst vor Deploy/Test anwenden, nie den
+  unobfuskierten Stand als "fertig" behandeln)
+- **API/Auth**: eigenes Ingress-Backend + Lizenzserver (siehe Panel)
+
+## Warum Rewrite
+
+Das Vorgängerprojekt (`WailsAC`) ist unübersichtlich geworden:
+- Verzeichnisstruktur driftete von der eigenen Dokumentation ab (drei verschiedene AGENTS.md
+  erzählten drei verschiedene Wahrheiten)
+- Sicherheitskritische Logik (Auth-Handshake, Anti-Crack, Event-Signierung) war über mehrere
+  Dateien mit vielen impliziten Abhängigkeiten verteilt, ohne dass das irgendwo zentral
+  festgehalten war
+- Eigene Krypto (Caesar-Cipher/XOR-Verschlüsselung für Events und Auth-Payloads) statt etablierter
+  Primitiven – funktioniert, ist aber schwer zu auditieren und schwer zu erklären
+
+Der Rewrite soll dieselbe Funktionalität liefern, aber mit klaren Modulgrenzen und einer
+Architektur, die sich aus dem Code + dieser Datei erschließt, ohne archäologische Grabungen im
+Git-Log.
+
+## Aktuelle Verzeichnisstruktur (Skeleton)
+
+```
+Wails/
+├── fxmanifest.lua       – Resource-Manifest (version-Feld = single source of truth der Version)
+├── web/                 – NUI-Page (ui.html + ui.js), Multistream-WebGL-Trick
+└── stuff/
+    ├── client/
+    │   ├── client.lua        – gebündelter Client: [1] Native-Invoker (lädt zuerst) + [2] main
+    │   │                       (Session-Token/Config/Report) + [3] WebRTC-NUI-Glue
+    │   └── detections/*.lua   – vom USER geschriebene Detections (Regel Nr. 2), laden nach client.lua
+    └── server/
+        ├── ingress.js        – JS-Layer, liefert die Exports (muss getrennt bleiben)
+        └── server.lua        – gebündelter Server: main (Auth/Heartbeat/Ban) + live-state
+                                (OneSync-Trusted-Reads) + WebRTC-Relay + Remote-Konsole
+Panel/                – Web-Dashboard + Backend, voll funktionsfähiges Monorepo (siehe unten)
+```
+
+> **Fusion Client/Server in je 1 Datei (Stand 2026-07-15):** Die früher getrennten
+> `stuff/client/{invoker,main,webrtc}.lua` bzw. `stuff/server/{main,live-state,webrtc,console}.lua`
+> sind bewusst zu `client.lua`/`server.lua` zusammengezogen — als eine Obfuskations-/Ladeeinheit
+> mit garantierter Reihenfolge (der Invoker MUSS als erstes im Client-Environment laufen, bevor
+> irgendein Global neu zugewiesen werden kann; ein einziges Chunk macht diese Reihenfolge
+> unumstößlich statt von der fxmanifest-Script-Reihenfolge abhängig). Die Verantwortungs-Blöcke
+> bleiben innerhalb der Datei klar getrennt (`[1/3]`/`[2/3]`/... Header). Neue, vom User
+> geschriebene Detections kommen weiterhin als eigene Dateien nach `stuff/client/detections/`
+> (per fxmanifest-Glob geladen), NICHT in `client.lua` hineingeschrieben.
+
+### Panel – Monorepo-Struktur (entschieden, implementiert)
+
+```
+Panel/
+├── apps/
+│   ├── web/            – Next.js 16 Dashboard (App Router, Turbopack), TypeScript, React 19
+│   ├── server/          – Express + better-auth REST-API fürs Dashboard, WebSocket-Hub
+│   └── ingress-api/     – API-Vertrag für den künftigen FiveM-Client (Wails/), HMAC-Auth
+├── packages/
+│   ├── database/         – Prisma-Schema + Client (PostgreSQL)
+│   ├── types/             – geteilte TS-Types (Frontend + Backend)
+│   └── crypto/             – Passwort-Hashing, HMAC-Signierung, Secret-Verschlüsselung
+├── docker-compose.yml    – Postgres (Port 55432) + Redis (Port 56379) für lokale Entwicklung
+└── package.json           – npm workspaces root, `npm run dev` startet alle drei Apps (Turborepo)
+```
+
+**Tech-Stack-Details:**
+- Web: Tailwind CSS v4 + shadcn/ui (Preset "Nova", Base UI statt Radix – `render`-Prop statt
+  `asChild`, z.B. `<Button nativeButton={false} render={<Link .../>}>`), TanStack Query,
+  react-hook-form + zod, sonner, recharts. Dunkles Theme als Default (schwarz/rot, `--radius: 0`).
+- Server/Ingress: Express 5, Prisma, better-auth (eigenes `password.hash`/`.verify` via
+  `@wails/crypto` statt better-auth-interne Hash-Implementierung zu erraten), Redis (ioredis)
+  für WebSocket-Pub/Sub und Ingress-Replay-Schutz.
+- Realtime: WebSocket-Hub in `apps/server` (`/ws?licenseId=...`), gespeist entweder direkt aus
+  `apps/server` oder via Redis-Pub/Sub-Kanal `license:{id}:events` von `apps/ingress-api` –
+  Frontend-Hook: `apps/web/lib/use-live-channel.ts`.
+- **Ingress-Auth (v3, seit 2026-07-12 – kein Secret UND kein License-Key mehr):**
+  `server.cfg` braucht nur noch `wails_ingress_url`. Ablauf:
+  1. `POST /auth` (kein License-Key, keine Signatur) — `apps/ingress-api` sucht die passende
+     `License` rein über die Absender-IP des Requests (`License.serverIp` ist `@unique`, siehe
+     `lib/license-check.ts` → `findLicenseByCallerIp`). Kein Treffer/gebannt/abgelaufen → 403.
+     Liefert Config + ein Session-Token, 5 Min gültig, in Redis (`ingress:pending-session:<token>`).
+  2. Client öffnet damit `apps/ingress-api`s WebSocket (`/ws?sessionToken=...`) — Token ist
+     single-use (wird beim Connect-Versuch sofort aus Redis gelöscht, Erfolg oder nicht). Die
+     Lizenz wird dabei erneut anhand der IP re-verifiziert (defense in depth).
+  3. Ab da ist der offene Socket selbst die Vertrauensgrenze für die gesamte Verbindung — keine
+     Signatur pro Nachricht mehr nötig. Heartbeat/Players/Bans/Logs/Blacklist laufen als
+     JSON-Messages `{ type, payload }` über den Socket (`apps/ingress-api/src/handlers.ts`),
+     Antwort kommt als `{ type: "<type>:ack", data }` oder `{ type: "error", for, error }`.
+  4. Session endet mit dem Socket — Disconnect heißt: nächster Start braucht neuen `/auth`-Call
+     für ein frisches Token. Kein Sliding-TTL, kein Reconnect mit altem Token.
+  - **Server-Name wird automatisch synchronisiert (2026-07-12):** `POST /auth` akzeptiert
+    optional `serverName` (aus `sv_hostname` des FXServers, siehe `ingress.js`s `authRequest`) und
+    überschreibt `License.serverName` damit, falls abweichend – im Gegensatz zu `serverIp` ist der
+    Name keine Trust-Boundary, nur Anzeige, daher kein manuelles Panel-Pflegen nötig. Läuft bei
+    jedem `/auth`-Call erneut, überschreibt also auch eine im Panel manuell gesetzte Bezeichnung.
+  - IPv4/IPv6-Loopback (`127.0.0.1` und `::1`) werden in `normalizeIp()` als identisch behandelt
+    (lokales Dev/Test: verschiedene Clients auf derselben Maschine lösen `localhost` nicht
+    zwingend gleich auf).
+  - `packages/crypto`s `encryptIngressSecret`/`decryptIngressSecret`/`INGRESS_MASTER_KEY` sind
+    dadurch komplett entfallen (kein dauerhaftes Secret mehr, das ver-/entschlüsselt werden müsste).
+  - **Getestet gegen den echten FiveM-Server** (`C:\Users\Admin\Desktop\FVM\txData\...\resources\Wails`
+    — kein Symlink, manuelles Kopieren nach Code-Änderungen an `Wails/` nötig!). Backend-Seite
+    (ingress-api, HTTP+WS) ist end-to-end verifiziert über `simulate.ts`. Die FiveM-Lua/JS-Seite
+    selbst konnte nur syntax-geprüft werden (`node --check`), nicht tatsächlich durchlaufen —
+  - **Kein lokales Config-File (`stuff/shared/config.lua` bewusst entfernt, 2026-07-12).**
+    Detection-Toggles kommen ausschließlich aus `License.configuration` übers Panel (Antwort auf
+    `/auth`, siehe oben) – `detectionConfig` startet in `main.lua` als leere Tabelle `{}` (nichts
+    aktiv) bis der erste `connect()` durchläuft, kein hartkodierter Default-Stand mehr. Die
+    Resource-Version wird nicht separat gepflegt, sondern per `GetResourceMetadata(resourceName,
+    'version', 0)` direkt aus `fxmanifest.lua`s `version`-Feld gelesen (single source of truth).
+    `HEARTBEAT_INTERVAL_MS` ist eine einfache Konstante in `main.lua`, kein Config-Wert. Kein
+    neues `stuff/shared/config.lua` (oder Äquivalent) ohne Rückfrage wieder einführen.
+  - **Standing rule: nach JEDER Änderung an `Wails/` sofort nach
+    `C:\Users\Admin\Desktop\FVM\txData\FiveMBasicServerCFXDefault_52D040.base\resources\Wails\`
+    synchen** (`fxmanifest.lua` + `stuff/`, z.B. `cp -r Wails/{fxmanifest.lua,stuff}
+    ".../resources/Wails/"`), nicht erst wenn explizit danach gefragt wird — der Ordner dort ist
+    eine reine Kopie, kein Symlink, sonst testet der User versehentlich einen veralteten Stand.
+    Server selbst nicht neu starten/refreshen (bleibt Sache des Users), nur die Dateien
+    bereitstellen und sagen was er ausführen soll.
+    offene Frage, ob FiveMs eingebettete Node-Runtime das globale `WebSocket` (Standard seit
+    Node 22) hat; falls `WebSocket is not defined` im Server-Log auftaucht, braucht
+    `stuff/server/ingress.js` einen handgerollten WS-Client über `net`/`tls`/`crypto` statt.
+  - **Bekannter Bug in FXServers Lua↔JS-Bridge (gefunden 2026-07-12 beim ersten echten Testlauf,
+    zweite/finale Erkenntnis nach weiterem Testen):** ursprünglich dachten wir, nur rejectete
+    JS-Promises würden von `Citizen.Await()` verschluckt (kommt als `nil` zurück statt als
+    Lua-Error). Ein zweiter echter Testlauf zeigte aber: **auch erfolgreich resolvte Promises
+    gehen verloren**, sobald sie über mehrere Ticks hinweg async settlen (HTTP-Request +
+    WebSocket-Handshake) — der komplette Trace auf JS-Seite (console.log direkt in die
+    FXServer-Konsole, umgeht die Bridge komplett) zeigte Auth erfolgreich, WS "open", erste
+    Message empfangen, `resolve(...)` stand unmittelbar bevor — und trotzdem kam in Lua `nil`
+    an. Fazit: **der Promise-Rückgabewert eines JS-Exports ist in dieser FXServer-Version
+    grundsätzlich nicht vertrauenswürdig, sobald async über mehrere Ticks gegangen wird** — nicht
+    nur bei Rejections. Deshalb kompletter Umbau: `stuff/server/ingress.js` gibt aus Exports
+    keinen Promise mehr zurück, der von Lua ge-awaited wird, sondern schickt das Ergebnis per
+    `TriggerEvent('wails:internal:result', requestId, json)` zurück — dasselbe Event-System, das
+    für alles andere in FXServer benutzt wird (RegisterServerEvent/AddEventHandler), nachweislich
+    zuverlässig, anders als das Promise-Marshaling. `stuff/server/main.lua`s `callIngress()`
+    erzeugt pro Call eine `requestId` + ein eigenes `promise.new()`, wartet per `Citizen.Await()`
+    auf dieses EIGENE Promise (nicht das des Exports), das aus dem `AddEventHandler` heraus
+    resolved wird, mit Timeout-Fallback (`{ok=false, error='timeout'}` statt für immer zu hängen).
+    Neue Exports/Handler müssen dieses Muster weiterführen (requestId-Parameter + `deliver()` in
+    JS, `callIngress()` in Lua), nicht zum alten "Promise zurückgeben" Muster zurückfallen.
+- **IP-Pinning**: `License.serverIp` (kein Port, `@unique`) bindet eine Lizenz an genau eine
+  Server-IP, editierbar im Panel auf der Server-Übersichtsseite (`Server-Details`-Karte). Strikt:
+  matcht keine `License.serverIp` die IP des `/auth`-Callers, blockt `apps/ingress-api` mit
+  `no_license_for_ip` (Response enthält `callerIp` – der FiveM-Client printet die IP dann auch,
+  damit man sie im Panel eintragen kann) – kein Auto-Bind beim ersten Request, das muss der Kunde
+  selbst im Panel setzen. Gebannt/abgelaufen → `license_banned`/`license_expired`. `req.ip` wird
+  bewusst NICHT über `trust proxy` aus X-Forwarded-For gelesen (siehe
+  `apps/ingress-api/src/index.ts`) – das würde die IP-Prüfung aushebeln, falls die API direkt
+  exponiert ist. Bei echtem Reverse-Proxy-Deploy: `trust proxy` gezielt auf die Proxy-IP setzen,
+  nie auf `true`.
+- Lokales Setup: `docker compose up -d && npm install && npm run db:migrate && npm run db:seed
+  && npm run dev`. Seed erzeugt `dev@wailsac.eu` / `wailsdev123` (isAdmin) + 3 Test-Lizenzen.
+- **Testdaten ohne echten FiveM-Client:** `npm run simulate --workspace=@wails/ingress-api --
+  <licenseKey>` fährt den kompletten Ingress-Flow gegen die laufende `ingress-api` (Auth,
+  Heartbeat, Player-Sync, 5 Bans mit verschiedenen Detection-Typen, Logs über alle Severities) –
+  nützlich um das Dashboard mit frischen, echten Daten zu befüllen, ohne `Wails/` zu bauen.
+- **Lizenzen einlösen**: `License.expiresAt` ist nullable (`null` = läuft nie ab, für
+  `LicenseType.LIFETIME`). `RedemptionKey` (Code, Lizenztyp, optional `durationDays`) wird per
+  `npm run create-redemption-key --workspace=@wails/database -- <TYPE> [durationDays]` erzeugt
+  und im Panel unter `/dashboard/redeem` (`POST /api/redeem`, einmalig einlösbar) eingelöst –
+  erstellt eine neue `License` fürs eingeloggte Konto, komplett eigenständig (eigener
+  `licenseKey`, eigenes verschlüsseltes Ingress-Secret, eigene IP-Bindung).
+- Bekannter, unkritischer Lint-Hinweis in generiertem shadcn-Code (`hooks/use-mobile.ts`,
+  `react-hooks/set-state-in-effect`) – vendor-generiert, nicht von Hand anfassen.
+
+**Live-Daten-Stand pro Seite:**
+- **Bans, Players (Verlauf), Logs/Console, Configuration:** voll echt – DB-persistiert bzw. live
+  über WebSocket (`log:created`, `ban:created`, `ban:deleted`).
+- **Players (Live-Tab), Map:** ebenfalls echt (seit 2026-07-12) – `Wails/stuff/server/live-state.lua`
+  broadcastet alle 2s Position/Health/Ping/Status jedes verbundenen Spielers rein server-seitig
+  (OneSync macht `GetEntityCoords`/etc. für alle Spieler server-seitig lesbar, kein Client-
+  Roundtrip nötig). Landet über einen neuen WS-Message-Typ `playerState` in Redis
+  (`license:{id}:live-players`, `EX 10` – bewusst kein Postgres, siehe `apps/ingress-api/src/
+  handlers.ts`s `handlePlayerState`) und wird per `players:live`-Event live an den Browser
+  gepusht (`apps/web/lib/use-live-channel.ts`). Map nutzt eine aus dem Altprojekt geerbte
+  Leaflet+`CRS.Simple`-Integration (`apps/web/components/gta-map.tsx`,
+  `apps/web/lib/map/coordinate-utils.ts`) mit den kopierten Tile-Assets
+  (`apps/web/public/map-tiles/{atlas,grid,satelite}`, 318 MB – bewusst als Bild-Assets 1:1
+  übernommen, keine Logik). Getestet: Marker an der Vinewood-Sign-Koordinate landet visuell
+  korrekt auf den Grid-Tiles.
+- **Multistream:** implementiert (seit 2026-07-12), aber **noch nicht gegen einen echten
+  verbundenen Spieler getestet** – höchstes technisches Risiko im ganzen Feature. Video-Quelle:
+  `Wails/web/ui.js`, ein NUI-Page (`ui_page 'web/ui.html'`), die einen reverse-engineered
+  WebGL-Trick nutzt (kein kompiliertes natives Modul, keine externe Resource-Abhängigkeit) –
+  ein WebGL-Context mit `desynchronized: true` plus eine exakte Sequenz von
+  `gl.texParameterf(TEXTURE_2D, TEXTURE_WRAP_T, ...)`-Aufrufen (`CLAMP_TO_EDGE` →
+  `MIRRORED_REPEAT` → `REPEAT` → zurück zu `CLAMP_TO_EDGE`) auf einer Platzhaltertextur bringt
+  FiveMs NUI-Compositor dazu, dieselbe Textur mit dem echten laufenden Spiel-Frame zu befüllen.
+  `canvas.captureStream(24)` liefert daraus einen echten `MediaStream`. Diese exakte Technik
+  stammt aus einem funktionierenden Vorgängerprojekt (Quelle direkt gelesen, nicht geraten) und
+  wurde bewusst nah am Original übernommen – der Rest (Signaling, Server-Relay, React-Player)
+  wurde neu geschrieben. Signaling-Pfad: Browser → `apps/server` (`POST /licenses/:id/webrtc/
+  *`) → Redis-Kanal `license:{id}:downstream` (neu, Gegenrichtung zum bestehenden
+  `license:{id}:events`) → `apps/ingress-api` hält eine `Map<licenseId, WebSocket>` offener
+  FiveM-Verbindungen und pusht dorthin → `ingress.js` leitet unaufgeforderte Nachrichten per
+  `TriggerEvent('wails:push:<type>', ...)` an Lua weiter (Gegenstück zum bestehenden
+  `wails:internal:result`-Pattern) → `Wails/stuff/server/webrtc.lua` routet an den spezifischen
+  Ziel-Spieler (`TriggerClientEvent`, nie Broadcast) → `Wails/stuff/client/webrtc.lua` reicht an
+  die NUI durch. Antwortweg (FiveM → Browser) läuft über den normalen bestehenden
+  `license:{id}:events`-Kanal. TURN: selbst gehosteter coturn (`docker-compose.yml`,
+  Standard-`use-auth-secret`-Schema, HMAC-SHA1-Ephemeral-Credentials in
+  `apps/server/src/lib/turn-credentials.ts`) – Downstream-Kanal und TURN-Credential-Generierung
+  sind Ende-zu-Ende verifiziert (eigenes Testskript, echte coturn-Allocation erfolgreich), der
+  NUI-Teil (`web/ui.js`) konnte nur syntaxgeprüft werden, nicht gegen einen echten Spieler.
+
+**Payments (Heleket, nicht Stripe):** Shop (`/dashboard/shop`) und API-Key-Upgrades laufen über
+Heleket, einen Krypto-only-Payment-Gateway – bewusste Entscheidung gegen Stripe/generische
+Anbieter (alte Vorgabe des Nutzers). `apps/server/src/lib/heleket.ts` übernimmt Signing
+(`md5(base64(body) + apiKey)`), die Slash-Escaping-Eigenheit der Webhook-Signaturprüfung und die
+Währungs-/Netzwerkliste nahezu 1:1 aus dem Altprojekt (externer API-Vertrag, kein Stil-Rewrite
+nötig) – anders als im Altprojekt aber account-gebunden statt anonym, da diese Codebase bereits
+volles better-auth hat. `apps/server/src/lib/plans.ts` definiert `LICENSE_PLANS`
+(monthly/quarterly/lifetime) und `API_PLANS` (3 Stundenlimit-Tiers). Webhook
+(`POST /api/payments/webhook/heleket`) ist mit `express.raw()` **vor** `express.json()`
+gemountet (gleiche Notwendigkeit wie der better-auth-Mount, siehe unten) – bewusst anders als das
+Altprojekt, das seinen Webhook nach einem globalen `express.json()` mountete (dort vermutlich ein
+unbemerkter Bug). Braucht `HELEKET_MERCHANT_UUID`/`HELEKET_API_KEY` in `apps/server/.env`
+(aktuell leer) sowie eine öffentlich erreichbare Callback-URL für echte Tests.
+
+**Remote-Konsole:** `POST /licenses/:id/console/execute` → `wails:push:console:execute` →
+`Wails/stuff/server/console.lua` ruft FXServers echtes `ExecuteCommand`-Native auf (kein
+Output-Capture möglich, dokumentierte Einschränkung). Nutzt denselben generischen
+`license:{id}:downstream`-Push-Kanal, der ursprünglich für Multistream gebaut wurde – unverändert
+wiederverwendet, keine Änderung an `ingress-api`/`ingress.js` nötig.
+
+**Admin-Bereich – Funktionsparität mit dem Altprojekt (2026-07-13):** Redemption-Key-Generierung
+(`/dashboard/admin/redemption-keys`, eigene Seite – die alte "Lizenzen"-Seite im Altprojekt meinte
+Redemption-Keys, nicht License-Datensätze, eine Namenskollision zwischen alt und neu), Nutzer-
+Rollenwechsel + Hard-Delete (mit Selbstschutz-Guards und einer Blockade, falls der Nutzer noch
+Lizenzen besitzt – `License.ownerId` hat keinen echten FK/Cascade), Lizenz-Sperren+Grund/
+IP-Reset/Laufzeit-Anpassung (auf der "Lizenzen"-Tabellenseite, nicht der Karten-basierten
+"Server"-Seite), Coupon- und Versions-Erstellen/Löschen (beide hatten bereits UI-Buttons, die nur
+an einen `toast.info(...)`-Stub gebunden waren), echtes Live-System-Metrics-Panel (`os`-Modul,
+CPU/RAM/Disk/Netzwerk) und ein Quick-Actions-Card auf dem Admin-Dashboard.
+
+**Discord-ID-Einladung:** `apps/server/src/lib/discord.ts` löst eine Discord-Snowflake-ID direkt
+über die Discord-REST-API mit Bot-Token auf (kein discord.js-Client/Gateway nötig für einen
+einzelnen Lookup). Braucht `DISCORD_BOT_TOKEN` in `apps/server/.env` (aktuell leer). Bewusst NICHT
+übernommen: das Altprojekt-Feature "globalen Platzhalter-Account per Discord-ID anlegen" – das
+neue `Member`-Schema erlaubt bereits `userId: null` + `discordId` direkt auf dem Member-Datensatz,
+der Haupt-Anwendungsfall (Server-Einladung ohne bestehenden Account) ist damit schon abgedeckt.
+
+**Stand (2026-07-13): Payment-Integration, echte TOTP-2FA und Remote-Konsolenbefehle sind
+geschlossen** (siehe oben). Was noch aussteht: echte Heleket-/Discord-Bot-Zugangsdaten in
+`apps/server/.env` eintragen, Remote-Konsole live testen, und die client-seitige
+Cheat-Erkennung – siehe direkt darunter, aktuell in einer zweiten Iteration.
+
+**Client-seitige Cheat-Erkennung – erste Iteration verworfen, Native Invoker als Fundament
+gebaut (2026-07-13):** Eine erste Runde mit allen 17 Detection-Typen aus der
+Panel-Konfigurationsseite wurde gebaut, dann vom Nutzer komplett gelöscht ("totarsch") mit der
+Begründung: die Detections verlassen sich auf native Aufrufe (`GetEntityHealth`,
+`GetEntitySpeed`, etc.), die von einem external injizierten Mod-Menü auf Engine-Ebene gehookt
+werden können – dann lügt der native Aufruf auch unsere eigene Erkennung an, über genau den
+Kanal, den wir zur Erkennung nutzen. Berechtigter Einwand.
+
+Recherche im Altprojekt (`WailsAC/Wails/stuff/client/main.lua`) ergab: es gab dort bereits ein
+`Wails.Native`/`Wails.Lua`-System (~62 kuratierte Natives + Lua-Stdlib-Funktionen, in eine
+Tabelle kopiert und per Metatable gegen Überschreiben eingefroren) – aber das schützt nur gegen
+Manipulation **innerhalb derselben Lua-Ressourcenumgebung** (z.B. falls eigener Code später
+versehentlich einen Global überschreibt), nicht gegen das eigentlich beschriebene Problem
+(Engine-Ebene-Hook unterhalb der Lua-VM). Das ist strukturell unmöglich aus reinem Lua zu lösen
+– der gecachte Funktionsverweis ruft am Ende denselben gehookten Dispatch-Pfad auf.
+
+Gebaut: `Wails/stuff/client/invoker.lua` (muss als **erstes** Client-Script laden, siehe
+`fxmanifest.lua`) – snapshotted **alle** globalen Funktionen in `_G` (nicht nur eine kuratierte
+Liste wie im Altprojekt: sämtliche ~1000+ FiveM-Natives + komplette Lua-Stdlib + CitizenFX-
+Framework-Globals) in `Wails.Native`, eingefroren per Metatable gegen Überschreiben einzelner
+Einträge – **und** der `Native`-Slot selbst ist gegen komplettes Ersetzen (`Wails.Native = {}`)
+geschützt (der Rest der `Wails`-Tabelle bleibt bewusst normal mutable, z.B. wird
+`Wails.DetectionConfig` legitim zweimal gesetzt: Platzhalter `{}` beim Laden, dann echte Config
+bei `wails:init` – ein Freeze der ganzen Tabelle hätte das kaputt gemacht). Ausführlich im
+Datei-Header dokumentiert, was das schützt (Same-Environment-Lua-Manipulation) und was **nicht**
+(Engine-Ebene-Native-Hooking eines externen Mod-Menüs – dafür gibt es keine Lua-seitige Lösung,
+der eigentliche Gegenzug ist server-autoritative Prüfung, z.B. über OneSync wie in
+`stuff/server/live-state.lua` bereits genutzt, da der dedizierte Server-Prozess von einem
+client-seitigen Mod-Menü nicht erreichbar ist).
+
+**Härtungsrunde 2 (2026-07-13, gleicher Tag):** Nutzer zeigte einen echten, konkreten
+Mod-Menü-Payload (Ziel: eine andere, fremde Anticheat-Resource namens "ElectronAC"), der u.a.
+`string`/`table`/`math`/`debug` komplett auf `nil` setzt, `setmetatable`/`pairs`/etc. auf No-Ops
+umbiegt, gezielte Natives (`GetEntityHealth` → immer 200, `GetPlayerInvincible` → immer false,
+`GetSelectedPedWeapon` → hartkodierter Hash, etc.) faked, und `TriggerServerEvent` so umwickelt,
+dass Aufrufe mit einem 64-Zeichen-Event-Namen (typisches Muster für Session-Token-artige
+Report-Events) stillschweigend verworfen werden. Zwei konkrete, dadurch aufgedeckte Lücken
+gefixt:
+1. Der Invoker snapshottete bis dahin nur **Funktionen**, keine **Tabellen** – `string = nil`
+   wäre also gar nicht abgefangen worden. Jetzt werden auch Tabellen gesnapshottet: für eine
+   Allowlist bekannter statischer Stdlib-Tabellen (`string`/`table`/`math`/`os`/`debug`/`json`/
+   `utf8`/`coroutine`) wird zusätzlich der Inhalt eingefroren (schützt auch gegen
+   In-Place-Manipulation einzelner Mitglieder wie `string.format = ...`), alles andere (z.B.
+   FiveMs dynamische Proxy-Globals `Entity`/`Player`/`GlobalState`/`LocalPlayer`, die für
+   Live-State-Zugriff Metatables nutzen, keine statischen Daten) bekommt bewusst nur eine reine
+   Referenz – ein Deep-Freeze hätte deren Live-Verhalten kaputt gemacht.
+2. **Der eigentliche Verbraucher-Code hat den Invoker gar nicht genutzt** – `main.lua`s
+   `Wails.Report` rief bare `TriggerServerEvent` auf statt `Wails.Native.TriggerServerEvent`,
+   genau die im gezeigten Payload angegriffene Funktion. Invoker allein schützt nichts, wenn der
+   eigene Code ihn nicht benutzt. Gefixt in `main.lua` (RegisterNetEvent/AddEventHandler/
+   TriggerServerEvent) und `webrtc.lua` (zusätzlich RegisterNUICallback/SendNUIMessage/
+   json.encode/json.decode/pcall) – beide nutzen jetzt durchgängig `Wails.Native.*`.
+
+Zusätzlich ein Bootstrap-Selbstcheck ganz am Anfang von `invoker.lua`: prüft, ob
+`setmetatable`/`pairs`/`next`/`rawget`/`type`/`ipairs` überhaupt noch echte Funktionen sind,
+*bevor* der Snapshot-Loop versucht sie zu benutzen. Das ist die strukturelle Grenze aus Punkt 2
+oben (Wails/AGENTS.md-Abschnitt "WHAT THIS DOES NOT PROTECT AGAINST") – falls die Injection vor
+unserem Code läuft, kann selbst der Invoker sich nicht mehr korrekt aufbauen.
+
+**Bootstrap-Kompromittierung bannt sofort, nicht nur Logging (2026-07-13, gleicher Tag,
+direkt danach):** Nutzer explizit: "nix da mit printen aber, sobald ein spieler detected wird
+direkt bannen" – ein reiner Log-Eintrag im F8-Client-Konsolenfenster erreicht niemanden, der
+tatsächlich reagieren könnte, während der Cheater selbst genau dieses Fenster sieht und es
+ignoriert. `invoker.lua`s Bootstrap-Check feuert bei Fehlschlag jetzt `TriggerServerEvent(
+'wails:bootstrapCompromised', primitiveName)` (bare Global, da der Snapshot an dieser Stelle noch
+gar nicht existiert – es gibt nichts anderes, worüber der Call laufen könnte). Neuer
+Server-Handler in `stuff/server/main.lua` (`wails:bootstrapCompromised`) bannt **ohne
+Session-Token-Prüfung** – es gibt zu diesem Zeitpunkt im Verbindungsaufbau noch kein Token, aber
+das ist unbedenklich, da `source` server-seitig immer die echte auslösende Verbindung ist (ein
+Client kann das nicht gegenüber FXServer fälschen) – kann also nie einen anderen Spieler treffen
+als den, der es tatsächlich ausgelöst hat. Nutzt dieselbe geteilte `reportAndBanPlayer(src,
+detectionType, reason)`-Funktion wie `wails:reportDetection` (aus dessen Body extrahiert, um
+Duplizierung zu vermeiden). Kein Config-Gate über `Wails.IsEnabled` – dieses eine Signal ist so
+eindeutig, dass es immer bannt, nicht optional wie die Gameplay-Detection-Typen.
+
+**Nutzer-Entscheidung (2026-07-13): erstmal bewusst KEINE Detection-Logik.** Auf die Nachfrage,
+wie die Detections jetzt aufgebaut werden sollen, kam die Antwort: "du sollst nur die natives
+saven sodass sie nicht manipuliert werden können, keine detections schreiben. und du sollst uns
+gegen bypass versuche absichern" – der Scope ist also bewusst auf den Invoker/die
+Infrastruktur-Härtung begrenzt, keine Gameplay-Detections (Teleport/SpeedHack/etc.) schreiben,
+bis das explizit wieder angefordert wird.
+
+**Server-autoritative Trusted-State-Foundation (2026-07-13, gleicher Tag, direkt danach):** Auf
+die Nachfrage "wie können wir uns denn gegen [Engine-Ebene-Native-Hooking] schützen" – ehrliche
+Antwort: gar nicht auf Lua-Ebene, ABER die meisten echten Cheats (Teleport/SpeedHack/
+Invincibility/InfiniteAmmo) ändern den *echten* Spielzustand über legitime Native-Calls
+(`SetEntityCoords`/`SetEntityHealth`/etc.), und dieser echte Zustand wird über OneSync repliziert
+– ein client-seitiger Native-Hook kann nur belügen, was der eigene Client über sich selbst
+*abfragt*, nicht was tatsächlich übers Netzwerk an den Server repliziert wird. Nutzer bestätigte
+("ja"): `stuff/server/live-state.lua`s `readPlayerState()` (bisher: Position/Health/Armor/
+Heading/Ping/Status) erweitert um `speed` (`GetEntitySpeed`), `weapon`+`ammo`
+(`GetSelectedPedWeapon`/`GetAmmoInPedWeapon`) und `vehicle` (Model/Speed/Health, falls im
+Fahrzeug) – alles serverseitig über OneSync gelesen, für einen client-seitigen Mod-Menü
+unerreichbar, da anderer Prozess. Die Funktion ist jetzt zusätzlich als `Wails.GetTrustedPlayerState`
+exportiert, damit ein *zukünftiger* serverseitiger Check sie direkt aufrufen kann, ohne über
+die Panel/Redis/ingress-api-Pipeline gehen zu müssen. **Bewusst NICHT gemacht:** keine
+Interpretation/Bewertung dieser Werte (kein "ist das ein Cheat"-Urteil) – nur die vertrauenswürdige
+Lesefunktion selbst, exakt wie beim Client-Invoker nur serverseitig. Bleibt bewusst nicht
+gemacht: Panel/`ingress-api`/Frontend-Typen wurden NICHT angefasst – `livePlayerSchema` in
+`apps/ingress-api/src/handlers.ts` ist nicht `.strict()`, die neuen Felder werden also beim
+Broadcast einfach von Zod stillschweigend rausgefiltert (kein Fehler, aber auch noch keine
+Anzeige im Panel) bis das explizit gewünscht wird. Die eine ehrliche Grenze bleibt bestehen und
+ist nicht lösbar: rein lokaler, nie replizierter Zustand (z.B. `GetGameplayCamRot`, wofür der
+Server naturgemäß kein Äquivalent hat) hat keinen server-autoritativen Gegencheck.
+
+## Architektur-Prinzipien für den Rewrite
+
+1. **Client/Server-Trennung strikt einhalten.** Der Client detektiert und meldet, der Server
+   validiert und bestraft. Niemals eine Bann-Entscheidung allein auf Client-Aussage treffen.
+2. **Ein Modul, eine Datei, eine Verantwortung – mit einer bewussten Ausnahme.** Neue Detektion →
+   neue Datei in `stuff/client/detections/<name>.lua` (nicht alles in eine `main.lua` wachsen
+   lassen wie im Vorgänger). Ausnahme (Stand 2026-07-15, oben unter „Verzeichnisstruktur"
+   dokumentiert): Der Anticheat-Kern selbst ist zu `client.lua`/`server.lua` fusioniert, weil die
+   Lade-Reihenfolge (Invoker zuerst) sicherheitskritisch ist und ein einziges Chunk sie garantiert
+   – die Verantwortungs-Blöcke bleiben innerhalb der Datei sauber getrennt. Der Kern wächst NICHT
+   weiter: neue Funktionalität, die kein Detection ist, bekommt trotzdem eine begründete
+   Entscheidung, ob sie in den Kern gehört oder eine eigene Datei rechtfertigt.
+3. **Sicherheitskritische Pfade zentral dokumentieren, nicht nur im Code verstreuen.** Auth-Flow,
+   Event-Signierung und Anti-Crack-Logik gehören in einen eigenen Abschnitt dieser Datei, sobald
+   implementiert – inkl. der Frage "was passiert bei Manipulation an Schritt X".
+4. **Kryptografie: etablierte Primitiven statt Eigenbau.** Für den Rewrite: HMAC/AES-GCM statt
+   Caesar-Cipher/XOR für Event- und Auth-Payload-Verschlüsselung. Xor/Caesar war im Altprojekt
+   "es hat funktioniert", aber schwer zu begründen und schwer zu auditieren – bei einem Rewrite
+   ist das der richtige Zeitpunkt, das zu beheben.
+5. **Keine stillen Zeitbasis-Annahmen.** Altes Bug-Muster: `GetGameTimer()` ist beim Serverstart
+   `0`, das hat den Auth-Flow zeitweise gebrochen. Zeitbasierte Checks immer explizit dokumentieren
+   (welche Uhr, welche Toleranz, warum).
+
+## Sicherheitskritische Pfade: Client→Server-Reports (Stand 2026-07-15)
+
+Alle vom Client ausgelösten Events werden als potenziell gefälscht behandelt (das Session-Token ist
+KEINE Vertrauensgrenze – der Client kennt sein eigenes Token). Die Härtung sitzt komplett in
+`stuff/server/server.lua`:
+
+- **Reason-Clamp am Choke-Point.** Jede Ban-Reason wird ausschließlich in `reportAndBanPlayer`
+  (nicht pro Call-Site) über `sanitizeReason` auf Typ, Länge (`MAX_REASON_LENGTH`=256) **und valides
+  UTF-8** (`clampReasonBytes` schneidet keine Multi-Byte-Codepoints an) geklemmt. `json.encode` des
+  Ban-Payloads ist zusätzlich `pcall`-gewrappt – ein Encode-Fehler bricht die Ban-Pipeline nicht
+  hart ab.
+- **detectionType-Validierung dynamisch, nicht hardcodiert.** Ein gemeldeter Typ gilt als bekannt,
+  wenn er in der **vom Panel gelieferten** `detectionConfig` steht (dieselbe Config, die per
+  `wails:init` an den Client geht) – KEINE zweite hartcodierte Kopie der Toggle-Liste mehr, die
+  driften und einen neuen Panel-Typ zum False-Positive-Ban machen würde. Unbekannter Typ mit
+  gültigem Token = gefälschtes Protokoll → `AntiCheatTamper`-Ban. **Ausnahme:** ist `detectionConfig`
+  noch leer (vor dem ersten `connect()`), wird NICHT gebannt (kein False-Positive im Startfenster).
+- **Rate-Limiting pro Event-Klasse.** `allowRequest(src, class)` nutzt getrennte Token-Buckets
+  (`detection`: 12/10s, `webrtc`: 60/10s), damit ein WebRTC-Signaling-Burst (Trickle-ICE) keine
+  Detection-Reports aushungert und umgekehrt. Ein voller Window refillt auf `burst` (keine
+  fraktionale Akkumulation).
+- **Tamper-/Bootstrap-Signale sind unverwerfbar.** `wails:bootstrapCompromised` und
+  `wails:nativeTampered` gehen bewusst durch KEINEN Rate-Bucket (ein garantierter Ban darf nie
+  gedroppt werden – sonst drainiert ein Cheater den Bucket mit billigen Events und unterdrückt den
+  eigenen Ban). Flood-Schutz ist stattdessen `banInProgress[src]` (eine Ban-Pipeline pro Spieler
+  gleichzeitig). Diese Handler bannen mit `dropIfOffline=true`: der Spieler wird auch dann
+  entfernt, wenn der Ingress-Socket gerade unten ist und kein Ban-Record geschrieben werden kann.
+- **Envelope-Forgery im WebRTC-Relay (Panel-Seite).** `handleWebrtcClientEvent`
+  (`apps/ingress-api/src/handlers.ts`) verschachtelt die client-kontrollierte Payload unter `data`
+  statt sie top-level zu spreaden – sonst könnte ein Client `type`/`streamId` setzen oder ein
+  gefälschtes `ban:deleted`/`log:created`/`players:live`-Event forgen, das der Realtime-Channel als
+  echt behandelt. Consumer (`apps/web/lib/webrtc/use-stream-viewer.ts`) liest entsprechend
+  `detail.data.answer` / `detail.data.candidate` / `detail.data.reason`. Offene Härtung (noch nicht
+  gemacht, bewusst): `publishLicenseEvent` nimmt weiter ein flaches Objekt entgegen – ein künftiger
+  Handler, der client-Daten spreadet, könnte die Lücke wieder aufreißen. Ein strukturell sicherer
+  Umbau wäre `publishLicenseEvent(licenseId, type, data)`, das den Envelope selbst baut.
+
+## Coding-Konventionen (aus dem Altprojekt übernommen, weiterhin gültig)
+
+- Minimale Kommentare – Code soll durch Naming selbsterklärend sein
+- `pcall()`/`xpcall()` um alles, was extern/unsicher sein könnte
+- `table.concat(parts)` statt wiederholter String-Konkatenation in Lua (O(n²)-Falle)
+- Namespacing: `Wails.*` global, `_*` für private Funktionen, `CAPS_CASE` für Konstanten,
+  `camelCase` für Funktionen/Variablen
+- Keine externen Framework-Abhängigkeiten im Client (nur FiveM-native APIs)
+
+## Was NICHT ändern ohne Rückfrage
+
+- **Kein dauerhaftes Ingress-Secret wieder einführen.** Das alte HMAC-per-Request-Schema
+  (permanentes, AES-256-GCM-verschlüsseltes `License.ingressSecretEncrypted`) wurde bewusst
+  durch das Session-Token+WebSocket-Modell ersetzt (siehe oben) – nicht zurückbauen, ohne
+  Rückfrage. Falls doch mal ein dauerhaftes Secret nötig wird: verschlüsselt, nie gehasht (HMAC
+  braucht den Klartext zurück, ein Passwort-Hash kann das nicht – dieser Fehler wurde in dieser
+  Session schon einmal gemacht und korrigiert).
+- **Session-Token ist single-use.** `apps/ingress-api/src/ws.ts` löscht den Redis-Eintrag sofort
+  beim WS-Connect-Versuch (egal ob er am Ende erfolgreich ist) – kein Wiederverwenden desselben
+  Tokens für eine zweite Verbindung.
+- **better-auth Passwort-Hashing** läuft über `@wails/crypto`s eigenes `hashPassword`/
+  `verifyPassword` (Node-`scrypt`), nicht über betterAuths interne Implementierung – bewusste
+  Entscheidung, damit Seed-Skript und Server dieselbe, selbst kontrollierte Hash-Logik nutzen.
+- **better-auth-Handler vor `express.json()` mounten** (`apps/server/src/index.ts`) – better-auth
+  braucht den rohen Request-Body, `express.json()` würde ihn vorher konsumieren.
+- **IP-Pinning bleibt strikt (kein Auto-Bind).** `apps/ingress-api` blockt Auth-Requests, solange
+  keine `License` mit passender `serverIp` existiert, statt die erstbeste anfragende IP
+  automatisch an irgendeine Lizenz zu binden. Bewusste Entscheidung gegen Auto-Bind (Hijack-Risiko).
+  Auch `trust proxy` in `apps/ingress-api/src/index.ts` bewusst nicht auf `true` setzen, siehe oben.
+- **`License.serverIp` bleibt `@unique`.** Der komplette Auth-Flow hängt daran, dass die
+  IP→Lizenz-Zuordnung eindeutig ist (kein License-Key mehr, der das sonst disambiguieren könnte).
+
+## Build & Obfuscation
+
+- Lua wird mit **Luraph** obfuskiert, JS mit **js-confuser** – beides immer vor Deploy/Test
+  anwenden.
+- **Hinweis für Codex:** Nie darauf hinweisen, dass Code "unobfuskiert" sei – das ist im
+  Entwicklungsstand erwartet und wird vor Produktivbetrieb automatisch obfuskiert.
+
+## Git-Workflow
+
+- Commit-Stil: Englisch, kurz, ohne Scope-Klammern (z.B. `Add speedhack detection`)
+- Sicherheit hat Vorrang vor Features – Reverts bei Sicherheitsbedenken sind normal
+
+## Was dieses Projekt NICHT ist
+
+- Kein Open-Source-Projekt (kommerziell, lizenzpflichtig)
+- Kein Framework wie ESX/QBCore (standalone)

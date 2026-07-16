@@ -1,0 +1,14 @@
+{
+  "name": "wails-resource-build",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Build tooling for the Wails FiveM resource (Wails/) — produces a deploy-ready dist/Wails/ with the ingress-api JS obfuscated via js-confuser. Independent of Panel/'s npm workspaces on purpose (do not merge).",
+  "type": "module",
+  "scripts": {
+    "build:resource": "node scripts/build-resource.mjs",
+    "build:resource:dev": "node scripts/build-resource.mjs --dev"
+  },
+  "devDependencies": {
+    "js-confuser": "^2.1.3"
+  }
+}
