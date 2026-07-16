@@ -1,0 +1,38 @@
+name: CI
+
+# Gitea/Forgejo Actions workflow (git.disroot.org). Requires that instance to have Actions +
+# a runner enabled for this repo — if it doesn't, this file simply never triggers; nothing
+# breaks, but it's not "real" CI until a runner is registered. Verify in the repo's Actions tab.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  panel:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: Panel
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: lts/*
+          cache: npm
+          cache-dependency-path: Panel/package-lock.json
+
+      - run: npm ci
+
+      # Prisma client must exist before any package importing @wails/database type-checks —
+      # doesn't need a live database, just the schema file.
+      - run: npm run generate --workspace=@wails/database
+
+      - run: npm run type-check --workspace=@wails/ingress-api
+      - run: npm run type-check --workspace=@wails/server
+      - run: npx tsc --noEmit --project apps/web/tsconfig.json
+
+      # Fully mocked (ioredis/@wails/database/realtime are vi.mock'd) — no services needed.
+      - run: npm test --workspace=@wails/ingress-api
