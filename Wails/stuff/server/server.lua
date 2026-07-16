@@ -1,0 +1,1467 @@
+-- =============================================================================
+-- Wails Anticheat — SERVER (fused)
+-- Reihenfolge: main → live-state → webrtc → console. Der main-Block MUSS zuerst
+-- laufen (definiert Wails.CallIngress / Wails.Ingress, die alle anderen Blöcke
+-- nutzen). Läuft NACH ingress.js (siehe fxmanifest.lua), das die Exports liefert.
+-- Ehemals: stuff/server/{main,live-state,webrtc,console}.lua.
+-- =============================================================================
+
+Wails = Wails or {}
+
+local resourceName = GetCurrentResourceName()
+local WAILS_VERSION = GetResourceMetadata(resourceName, 'version', 0) -- single source of truth: fxmanifest.lua's version field, not a separate config
+local HEARTBEAT_INTERVAL_MS = 15000
+
+local sessionTokens = {} -- [playerSrc] = token, required on every detection report event
+local clientLiveState = {} -- [playerSrc] = display-only client telemetry; never used for detections
+local pendingEvidenceCaptures = {} -- [playerSrc] = { captureId, promise }; cleared on completion/timeout/drop
+local detectionConfig = {} -- nothing enabled until the Panel says otherwise via connect() below — no local defaults
+
+-- Ban enforcement: a local cache of every banned raw identifier ([identifier] = reason), so a
+-- banned player is rejected at playerConnecting instead of being able to rejoin freely. Sourced
+-- from the Panel (the getBans path), refreshed periodically, and topped up instantly whenever this
+-- server issues a ban so a just-banned player can't reconnect before the next refresh window.
+local bannedIdentifiers = {}
+local BAN_REFRESH_INTERVAL_MS = 60000
+local banListLoaded = false -- true after the first successful ban-list load (a health self-check)
+-- Fail closed: this resource is also the server's admission gate. It only opens after the
+-- Panel connection is authenticated and the current ban list has been fetched.
+local protectionGateOpen = false
+local protectionLockdownAnnounced = false
+local refreshBanList
+
+-- ---------------------------------------------------------------------------
+-- Console output — operator (consumer) view vs. developer view.
+--
+-- DEV = false is the SHIPPING DEFAULT: a clean, branded operator console — a status banner plus
+-- only the events an operator cares about (connect, bans, updates). Flip DEV = true LOCALLY for
+-- the full verbose transport/diagnostic trace. This single flag also switches ingress.js's logging
+-- (pushed to it via wailsSetLogMode at boot), so the whole resource has exactly one switch.
+-- Always ship with DEV = false.
+-- ---------------------------------------------------------------------------
+local DEV = false -- TEMPORARY for native-watch diagnosis, 2026-07-16 — flip back to false before shipping
+
+-- Auto-update on boot: hardcoded switch (customers only get the pre-built zip, no server.cfg knob).
+-- ON by default. Set to false in code to disable. When on, the resource pulls the latest signed
+-- bundle from the Panel at boot, writes its own files, and self-restarts.
+local AUTO_UPDATE = true
+
+local WAILS_TAG = '^5[Wails]^7 '
+
+local function log(msg) print(WAILS_TAG .. msg) end
+local function logOk(msg) print(WAILS_TAG .. '^2' .. msg .. '^7') end
+local function logWarn(msg) print(WAILS_TAG .. '^3' .. msg .. '^7') end
+local function logDev(msg) if DEV then print('^8[Wails:dev]^7 ' .. tostring(msg)) end end
+
+local function truncate(s, n)
+    s = tostring(s)
+    if #s <= n then return s end
+    return s:sub(1, n) .. '...'
+end
+
+local function printConnectedBanner(serverName)
+    local enabled = 0
+    for _, on in pairs(detectionConfig) do
+        if on == true then enabled = enabled + 1 end
+    end
+    local bar = string.rep('=', 46)
+    print('^5' .. bar .. '^7')
+    print(('  ^5WAILS ANTICHEAT^7   v%s   ^2* Protected^7'):format(tostring(WAILS_VERSION)))
+    print(('  Server:     %s'):format(truncate(serverName, 34)))
+    print(('  Detections: ^2%d active^7'):format(enabled))
+    print('^5' .. bar .. '^7')
+end
+
+-- =============================================================================
+-- Dynamisches Intervall für Live-State-Broadcast (abhängig von Spielerzahl)
+-- =============================================================================
+local LIVE_STATE_BASE_INTERVAL_MS = 2000
+local LIVE_STATE_MAX_INTERVAL_MS = 5000
+local LIVE_STATE_MIN_INTERVAL_MS = 1000
+
+local function getLiveStateInterval()
+    local playerCount = #GetPlayers()
+    if playerCount <= 16 then
+        return LIVE_STATE_MIN_INTERVAL_MS
+    elseif playerCount <= 32 then
+        return LIVE_STATE_BASE_INTERVAL_MS
+    elseif playerCount <= 64 then
+        return 3000
+    else
+        return LIVE_STATE_MAX_INTERVAL_MS
+    end
+end
+
+-- ---------------------------------------------------------------------------
+-- Input hardening for client-triggered events
+--
+-- The session token is NOT a trust boundary (the client is handed its own token via wails:init),
+-- so every client-triggered event is treated as potentially forged:
+-- - reasons are length- and UTF-8-clamped at the single ban choke point (reportAndBanPlayer),
+--   so a forged/huge/markup blob can never reach the stored ban record no matter which path
+--   built it;
+-- - a reported detectionType is validated against the Panel-authoritative config the server
+--   itself delivered (detectionConfig), NOT a second hardcoded copy of the toggle list that
+--   would drift and turn a newly-added type into a false-positive ban;
+-- - per-src token buckets cap flooding — one bucket PER EVENT CLASS, so a WebRTC signaling
+--   burst can't drain the budget a detection report needs (and vice versa). The guaranteed-ban
+--   tamper handlers deliberately do NOT draw from a bucket at all (see below).
+-- ---------------------------------------------------------------------------
+local MAX_REASON_LENGTH = 256
+
+-- Byte-truncating a reason can split a multi-byte UTF-8 codepoint and yield invalid UTF-8 that
+-- json.encode may reject (aborting the ban). Trim to at most MAX_REASON_LENGTH bytes without
+-- leaving a dangling partial sequence at the end.
+local function clampReasonBytes(reason)
+    if #reason <= MAX_REASON_LENGTH then return reason end
+    local out = reason:sub(1, MAX_REASON_LENGTH)
+    local i = #out
+    while i > 0 do
+        local b = out:byte(i)
+        if b < 0x80 or b >= 0xC0 then
+            local need = (b < 0x80 and 1) or (b < 0xE0 and 2) or (b < 0xF0 and 3) or 4
+            if (#out - i + 1) < need then
+                out = out:sub(1, i - 1)
+            end
+            break
+        end
+        i = i - 1
+    end
+    return out
+end
+
+--- Guarantees a plain, length-capped, valid-UTF-8 string (never nil/number/table) so a client
+--- can't smuggle a non-string or a huge blob into the stored ban reason.
+local function sanitizeReason(reason)
+    if type(reason) ~= 'string' then return 'Detection' end
+    return clampReasonBytes(reason)
+end
+
+local IDENTIFIER_TYPE_MAP = {
+    steam = 'STEAM',
+    discord = 'DISCORD',
+    license = 'LICENSE',
+    xbl = 'XBL',
+    live = 'LIVE'
+}
+
+-- Prevents duplicate concurrent ban pipelines for one player: [src] = true while a ban round-trip
+-- is in flight. This is what stops a flood of tamper/detection events from spawning dozens of
+-- parallel bans — it replaces the old shared rate-bucket that gated the tamper handlers (which a
+-- cheater could drain to suppress their own ban).
+local banInProgress = {}
+
+-- Per-src, per-class token buckets. A class refills to full BURST once a full WINDOW has elapsed
+-- (no fractional accrual). Separate classes so live WebRTC signaling can't starve detection
+-- reports. Cleared per-src on playerDropped.
+local RATE_LIMITS = {
+    detection = { burst = 12, window = 10000 },
+    webrtc = { burst = 60, window = 10000 }, -- trickle ICE legitimately emits dozens during setup
+    nativewatch = { burst = 60, window = 10000 }, -- ~6/s sustained, margin over the ~4/s client report cadence
+    livestate = { burst = 12, window = 10000 }, -- one display-only snapshot per second
+    -- A max-size capture (8MB / 18KB chunks, see Wails/web/ui.js) is ~456 chunk events plus
+    -- begin+finalize — comfortably below burst so a single capture never gets chunk-dropped
+    -- mid-upload (a dropped chunk desyncs ingress-api's sequential chunkIndex bookkeeping and
+    -- silently corrupts the whole capture). Reviewed 2026-07-17: the old burst=300 was smaller
+    -- than a real max-size capture needs.
+    evidence = { burst = 700, window = 10000 },
+}
+local rateBuckets = {} -- [class] = { [src] = { tokens, lastRefillAt } }
+
+local function allowRequest(src, class)
+    local cfg = RATE_LIMITS[class]
+    local buckets = rateBuckets[class]
+    if not buckets then
+        buckets = {}
+        rateBuckets[class] = buckets
+    end
+    local now = GetGameTimer()
+    local bucket = buckets[src]
+    if not bucket then
+        bucket = { tokens = cfg.burst, lastRefillAt = now }
+        buckets[src] = bucket
+    end
+    if (now - bucket.lastRefillAt) >= cfg.window then
+        bucket.tokens = cfg.burst
+        bucket.lastRefillAt = now
+    end
+    if bucket.tokens <= 0 then return false end
+    bucket.tokens = bucket.tokens - 1
+    return true
+end
+
+local function ingress() return exports[resourceName] end
+
+-- ---------------------------------------------------------------------------
+-- Result delivery from ingress.js (see stuff/server/ingress.js header for why):
+-- exported functions do NOT hand back a promise for Citizen.Await() — that bridge
+-- was confirmed unreliable even for genuinely resolved promises that settle across
+-- tick boundaries (network I/O). Instead every call gets a requestId, and ingress.js
+-- delivers the result via TriggerEvent('wails:internal:result', requestId, json)
+-- once it's ready. This pairs it with a promise.new() so call sites can keep
+-- awaiting synchronously via Citizen.Await(), just on our own promise instead of
+-- the export's.
+-- ---------------------------------------------------------------------------
+local pendingRequests = {} -- [requestId] = promise
+local nextRequestId = 0
+
+local function newRequestId()
+    nextRequestId = nextRequestId + 1
+    return ('r%d'):format(nextRequestId)
+end
+
+--- Calls `exportFn(...args, requestId)`, then waits up to timeoutMs for ingress.js to deliver
+--- a result for that requestId. Always returns a plain { ok, ... } table, never nil — on
+--- timeout, returns { ok = false, error = 'timeout' } itself instead of leaving the caller to
+--- guess what a nil result meant.
+local function callIngress(exportFn, timeoutMs, ...)
+    local requestId = newRequestId()
+
+    -- `...` isn't the last item in the exportFn(...) call below (requestId follows it), and Lua
+    -- truncates a mid-expression `...` to one value — so it has to be captured into a
+    -- table + explicit count first, or multi-arg calls (e.g. heartbeat's 4 args) would silently
+    -- lose everything after the first vararg.
+    local argCount = select('#', ...)
+    local args = { ... }
+    args[argCount + 1] = requestId
+
+    local p = promise.new()
+    pendingRequests[requestId] = p
+    exportFn(table.unpack(args, 1, argCount + 1))
+
+    Citizen.SetTimeout(timeoutMs, function()
+        if pendingRequests[requestId] then
+            pendingRequests[requestId] = nil
+            p:resolve({ ok = false, error = 'timeout waiting for ingress.js result' })
+        end
+    end)
+
+    return Citizen.Await(p)
+end
+
+-- Exposed on the Wails global so later blocks (live-state, webrtc, console) can reuse this exact
+-- requestId/TriggerEvent pattern instead of duplicating it — required per CLAUDE.md.
+Wails.CallIngress = callIngress
+Wails.Ingress = ingress
+
+AddEventHandler('wails:internal:result', function(requestId, resultJson)
+    local p = pendingRequests[requestId]
+    if not p then return end -- already timed out, or a stray/duplicate delivery
+    pendingRequests[requestId] = nil
+    local ok, decoded = pcall(json.decode, resultJson)
+    p:resolve(ok and decoded or { ok = false, error = 'bad result JSON: ' .. tostring(resultJson) })
+end)
+
+local function lockProtectionGate(reason)
+    local wasOpen = protectionGateOpen
+    protectionGateOpen = false
+    -- Log once per lockdown episode (not on every call while already locked) so a flapping
+    -- connection doesn't spam the console, but the operator ALWAYS sees why players got dropped —
+    -- previously `reason` was accepted and silently discarded, making a real outage invisible.
+    if wasOpen or not protectionLockdownAnnounced then
+        protectionLockdownAnnounced = true
+        logWarn('Protection gate closed: ' .. tostring(reason or 'unknown reason'))
+    end
+
+    -- Do not leave already-connected players on an unprotected server. This also handles a
+    -- resource that was started after players had already joined.
+    for _, playerId in ipairs(GetPlayers()) do
+        local src = tonumber(playerId)
+        if src then
+            DropPlayer(src, '[Wails Anticheat] Server protection is temporarily unavailable. Please try again shortly.')
+        end
+    end
+end
+
+local function openProtectionGate()
+    if protectionGateOpen then return end
+    protectionGateOpen = true
+    protectionLockdownAnnounced = false
+    logOk('Anticheat service Started Successfully.')
+end
+
+-- ---------------------------------------------------------------------------
+-- Auth handshake + WebSocket session (see stuff/server/ingress.js) — reconnects
+-- automatically; the heartbeat loop below is what drives reconnect attempts.
+-- ---------------------------------------------------------------------------
+local hasConnectedBefore = false
+local function connect()
+    local result = callIngress(function(version, requestId)
+        ingress():wailsConnect(version, requestId)
+    end, 12000, WAILS_VERSION)
+
+    if not result.ok then
+        logDev('connect failed: ' .. tostring(result.error or 'unknown error'))
+        return false
+    end
+
+    detectionConfig = result.configuration or {}
+    logDev('connected, configuration: ' .. json.encode(detectionConfig))
+    if not hasConnectedBefore then
+        hasConnectedBefore = true
+        printConnectedBanner(result.serverName or '?')
+    else
+        logOk('Reconnected to the license server.')
+    end
+    return true
+end
+
+-- ---------------------------------------------------------------------------
+-- Heartbeat (also drives reconnect: if the socket dropped, reconnect first)
+-- ---------------------------------------------------------------------------
+local function heartbeat()
+    if not ingress():wailsIsConnected() then
+        lockProtectionGate('license server connection lost')
+        if not connect() then return end
+        refreshBanList()
+    elseif not protectionGateOpen then
+        -- A failed heartbeat can leave the WebSocket technically open. Require a fresh ban-list
+        -- response before reopening player access.
+        refreshBanList()
+    end
+
+    local players = GetPlayers()
+    local result = callIngress(
+        function(isOnline, playerCount, maxSlots, version, requestId)
+            ingress():wailsHeartbeat(isOnline, playerCount, maxSlots, version, requestId)
+        end,
+        12000,
+        true,
+        #players,
+        GetConvarInt('sv_maxclients', 32),
+        WAILS_VERSION
+    )
+
+    if not result.ok then
+        logDev('heartbeat failed: ' .. tostring(result.error or 'unknown error'))
+        lockProtectionGate('license server heartbeat failed')
+    end
+end
+
+-- ---------------------------------------------------------------------------
+-- Boot-time self-update (see stuff/server/ingress.js's wailsGetUpdate). If this
+-- resource is behind the Panel's latest version, it pulls a signed bundle;
+-- ingress.js has ALREADY verified the Ed25519 signature (Node crypto, embedded
+-- public key) before handing us the files, so the content delivered here is
+-- trusted — we only write and restart. A resource may write its OWN files, so
+-- SaveResourceFile + a self "ensure" hot-swaps in place, no external tooling.
+--
+-- Runs ONCE at boot only (not per heartbeat), per the decided "update on boot" model.
+--
+-- Operational requirement: the uploaded Version.version MUST equal the `version`
+-- field in the bundle's fxmanifest.lua. Otherwise the freshly-updated resource
+-- still reports the old version on its next boot and would re-pull every start
+-- (update loop).
+-- ---------------------------------------------------------------------------
+local function checkForUpdate()
+    local result = callIngress(function(currentVersion, requestId)
+        ingress():wailsGetUpdate(currentVersion, requestId)
+    end, 30000, WAILS_VERSION)
+
+    if not result.ok then
+        logDev('update check failed: ' .. tostring(result.error or 'unknown error'))
+        return
+    end
+    if result.upToDate then return end
+    if type(result.files) ~= 'table' then
+        logDev('update response missing files, skipping')
+        return
+    end
+
+    logWarn(('Update %s available — downloading...'):format(tostring(result.version)))
+
+    local written = 0
+    for _, f in ipairs(result.files) do
+        if type(f.path) == 'string' and type(f.content) == 'string' then
+            SaveResourceFile(resourceName, f.path, f.content, -1)
+            written = written + 1
+        end
+    end
+
+    logOk(('Update %s applied (%d files) — restarting...'):format(tostring(result.version), written))
+    -- Delay so the current tick unwinds cleanly before the VM is torn down.
+    Citizen.SetTimeout(1500, function()
+        ExecuteCommand(('ensure %s'):format(resourceName))
+    end)
+end
+
+-- Pulls the license's ban list from the Panel (the getBans path) and rebuilds the local
+-- identifier→reason cache checked at playerConnecting. Requires an open ingress socket; a failed
+-- refresh keeps the previous cache rather than wiping it (fail-safe: never accidentally un-ban
+-- everyone because one round-trip failed).
+refreshBanList = function()
+    if not ingress():wailsIsConnected() then
+        lockProtectionGate('license server connection lost')
+        return false
+    end
+
+    local result = callIngress(function(requestId)
+        ingress():wailsFetchBans(requestId)
+    end, 12000)
+
+    if not result.ok or type(result.data) ~= 'table' then
+        logDev('ban list refresh failed: ' .. tostring(result.error or 'no data'))
+        return false
+    end
+
+    local set = {}
+    local count = 0
+    for _, ban in ipairs(result.data) do
+        local reason = ban.reason or 'Banned'
+        if type(ban.identifiers) == 'table' then
+            for _, id in ipairs(ban.identifiers) do
+                if type(id.value) == 'string' then
+                    set[id.value] = reason
+                    count = count + 1
+                end
+            end
+        end
+        if type(ban.playerLicense) == 'string' then
+            set[ban.playerLicense] = reason
+        end
+    end
+
+    bannedIdentifiers = set
+    banListLoaded = true
+    openProtectionGate()
+    logDev(('ban list refreshed: %d banned identifiers'):format(count))
+    return true
+end
+
+CreateThread(function()
+    -- One switch for the whole resource: mirror the DEV flag into ingress.js so its transport
+    -- logging matches this file's. pcall-guarded — a logging toggle must never be able to break boot.
+    pcall(function() ingress():wailsSetLogMode(DEV) end)
+
+    lockProtectionGate('verifying license server connection')
+    log('Connecting to the license server...')
+    local connected = connect()
+    if not connected then
+        lockProtectionGate('license server is unavailable')
+        logWarn('Could not reach the license server yet — retrying in the background.')
+    end
+
+    if connected then
+        refreshBanList() -- prime the ban cache before players can join
+    end
+
+    -- Boot-time self-update — gated by the hardcoded AUTO_UPDATE switch above. It overwrites this
+    -- resource's own files (SaveResourceFile) and then self-restarts. The restart runs on a delay,
+    -- after boot has settled, to avoid a re-entrant `ensure` during initialisation.
+    if connected and AUTO_UPDATE then
+        checkForUpdate()
+    end
+    while true do
+        Wait(HEARTBEAT_INTERVAL_MS)
+        heartbeat()
+    end
+end)
+
+-- Periodic ban-list refresh so the enforcement cache tracks Panel-side bans/unbans over time.
+CreateThread(function()
+    while true do
+        Wait(BAN_REFRESH_INTERVAL_MS)
+        refreshBanList()
+    end
+end)
+
+-- ---------------------------------------------------------------------------
+-- Health / compliance telemetry. Reports this server's version + a map of named self-check
+-- results to the Panel (per-license status + the admin "how many servers healthy" aggregate).
+-- `checks` is an OPEN map: add your own server-side self-checks / auth checks below and each shows
+-- up per-license in the Panel and feeds the "passed all checks" aggregate automatically.
+-- ---------------------------------------------------------------------------
+local HEALTH_REPORT_INTERVAL_MS = 60000
+
+local function buildHealthChecks()
+    return {
+        configLoaded = next(detectionConfig) ~= nil, -- Panel detection config received
+        banListReady = banListLoaded,                 -- ban list successfully loaded from the Panel
+        -- Add further self-checks / auth checks here (boolean values only).
+    }
+end
+
+local function sendHealthReport()
+    if not ingress():wailsIsConnected() then return end
+    local payload = json.encode({ version = WAILS_VERSION, checks = buildHealthChecks() })
+    local result = callIngress(function(p, requestId)
+        ingress():wailsReportHealth(p, requestId)
+    end, 12000, payload)
+    if not result.ok then
+        logDev('health report failed: ' .. tostring(result.error or 'unknown error'))
+    end
+end
+
+CreateThread(function()
+    Wait(5000) -- let the boot connect + first ban refresh settle so the first report is meaningful
+    sendHealthReport()
+    while true do
+        Wait(HEALTH_REPORT_INTERVAL_MS)
+        sendHealthReport()
+    end
+end)
+
+-- ---------------------------------------------------------------------------
+-- Session tokens (client must echo this back on every detection report — cheap
+-- protection against a client directly firing forged "ban" events; the real
+-- security boundary is still server-side validation before punishing anyone)
+-- ---------------------------------------------------------------------------
+-- Seed the PRNG once from a mix of clocks so per-player session tokens aren't a fixed sequence
+-- across restarts. GetGameTimer() is 0 at server start (documented pitfall), so it's deliberately
+-- NOT used here — os.time()/os.clock() vary per boot. The token is defense-in-depth, not the trust
+-- boundary (the real one is server-authoritative `source`), but a seeded PRNG still beats the
+-- default fixed seed.
+math.randomseed(math.floor((os.clock() * 1000000) % 2147483647) + os.time())
+
+local function generateToken()
+    local chars = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789'
+    local parts = {}
+    for i = 1, 32 do
+        local idx = math.random(1, #chars)
+        parts[i] = chars:sub(idx, idx)
+    end
+    return table.concat(parts)
+end
+
+local function sendClientInit(src)
+    if not src or GetPlayerName(src) == nil then return end
+    local token = generateToken()
+    sessionTokens[src] = token
+    TriggerClientEvent('wails:init', src, token, detectionConfig)
+end
+
+-- Ban enforcement at the door: reject a connecting player whose any identifier is in the cached
+-- ban set, so a banned player can't simply rejoin. Uses the FiveM deferral flow (defer → Wait(0)
+-- → done). The cache is primed at boot and refreshed periodically; in the brief window before the
+-- first successful refresh it is empty (fail-open) — acceptable, the server-authoritative Panel
+-- record is the source of truth and the window is seconds.
+AddEventHandler('playerConnecting', function(name, setKickReason, deferrals)
+    local src = source
+    deferrals.defer()
+    Wait(0)
+
+    if not protectionGateOpen or not ingress():wailsIsConnected() then
+        deferrals.done('[Wails Anticheat] This server is temporarily unavailable because its protection service cannot be verified. Please try again shortly.')
+        return
+    end
+
+    for _, id in ipairs(GetPlayerIdentifiers(src)) do
+        local reason = bannedIdentifiers[id]
+        if reason then
+            deferrals.done(('[Wails Anticheat] You are banned from this server.\nReason: %s'):format(reason))
+            return
+        end
+    end
+
+    deferrals.done() -- no matching ban → allow the connection
+end)
+
+-- Fail-closed, not fail-silent: playerConnecting can approve a player while the gate is open, and
+-- the gate can then close (lockProtectionGate) before playerJoining fires for that SAME player —
+-- without this DropPlayer, that player would end up fully connected with sessionTokens[src] never
+-- set, permanently unable to send a valid detection/tamper report (every report handler requires a
+-- matching token) and with no automatic recovery (wails:requestInit is only client-fired once at
+-- boot, never retried). Reviewed 2026-07-17.
+AddEventHandler('playerJoining', function()
+    local src = source
+    if protectionGateOpen and ingress():wailsIsConnected() then
+        sendClientInit(src)
+    else
+        DropPlayer(src, '[Wails Anticheat] Server protection is temporarily unavailable. Please reconnect shortly.')
+    end
+end)
+
+-- Client resource restarts do not cause playerJoining to fire again. Allow the client
+-- to request initialization for its own authoritative source so report channels recover
+-- immediately without requiring a reconnect. Same fail-closed reasoning as playerJoining above:
+-- an already-connected player must never be left silently tokenless just because the gate happened
+-- to be closed at the moment they asked.
+RegisterNetEvent('wails:requestInit')
+AddEventHandler('wails:requestInit', function()
+    local src = source
+    if protectionGateOpen and ingress():wailsIsConnected() then
+        sendClientInit(src)
+    else
+        DropPlayer(src, '[Wails Anticheat] Server protection is temporarily unavailable. Please reconnect shortly.')
+    end
+end)
+
+AddEventHandler('playerDropped', function()
+    local src = source
+    sessionTokens[src] = nil
+    clientLiveState[src] = nil
+    local pendingCapture = pendingEvidenceCaptures[src]
+    pendingEvidenceCaptures[src] = nil
+    if pendingCapture then pendingCapture.promise:resolve(nil) end
+    banInProgress[src] = nil
+    for _, buckets in pairs(rateBuckets) do
+        buckets[src] = nil
+    end
+end)
+
+-- ---------------------------------------------------------------------------
+-- Detection reports from clients / bans
+-- ---------------------------------------------------------------------------
+
+-- Evidence is best-effort and never delays a ban indefinitely. The client keeps the rolling video
+-- locally; only this server-initiated request allows it to upload a clip for the player who is
+-- about to be banned. The final URL is supplied by ingress and stored with the ban record.
+local function requestBanEvidence(src, detectionType, reason)
+    if GetPlayerName(src) == nil then return nil end
+
+    local capture = {
+        captureId = ('%d-%d-%d'):format(src, GetGameTimer(), math.random(100000, 999999)),
+        promise = promise.new(),
+        detectionType = detectionType,
+        reason = reason,
+    }
+    pendingEvidenceCaptures[src] = capture
+    TriggerClientEvent('wails:evidence:capture', src, capture.captureId)
+
+    -- Must stay comfortably longer than the finalize phase's own 15000ms ingress timeout (see
+    -- wails:evidence:upload's 'finalize' branch) plus room for begin+all chunks to land first —
+    -- otherwise this fires before a legitimately-slow-but-successful capture finishes, and
+    -- `pendingEvidenceCaptures[src]` gets cleared out from under EVERY later phase of that
+    -- capture (begin/chunk/finalize all key off this same entry), silently black-holing the
+    -- rest of the upload. Reviewed 2026-07-17: 12000ms was shorter than the 15000ms finalize
+    -- timeout it was supposed to bound.
+    SetTimeout(25000, function()
+        if pendingEvidenceCaptures[src] == capture then
+            pendingEvidenceCaptures[src] = nil
+            capture.promise:resolve(nil)
+        end
+    end)
+
+    return Citizen.Await(capture.promise)
+end
+
+--- Shared by every path that ends in a ban: resolves the player's identifiers, reports the ban
+--- to ingress-api, and drops them on success. `src` is always the real triggering player's
+--- server ID (FXServer sets this from the actual network connection — a client cannot spoof it
+--- to point at someone else), so this is safe to call without any additional verification.
+local function reportAndBanPlayer(src, detectionType, reason, dropIfOffline)
+    reason = sanitizeReason(reason) -- single choke point: every ban path is length/UTF-8 clamped here
+
+    -- Dedupe: only one ban pipeline per player at a time. A flood of tamper/detection events (or a
+    -- malicious client firing the event directly) must not spawn dozens of parallel round-trips.
+    if banInProgress[src] then return end
+    banInProgress[src] = true
+
+    if not ingress():wailsIsConnected() then
+        -- Guaranteed-ban signals (tamper/bootstrap) still remove the player even when the ban
+        -- record can't be stored, so a compromised client is never left connected and unmonitored.
+        if dropIfOffline then
+            DropPlayer(src, ('Wails Anticheat: %s'):format(reason))
+        end
+        banInProgress[src] = nil
+        return
+    end
+
+    -- A missing/failed clip is intentionally non-fatal: the original detection and ban pipeline
+    -- remains authoritative, evidence simply gives staff extra context for manual review. The two
+    -- bootstrap/tamper paths are deliberately exempt: those are guaranteed-ban signals and must
+    -- disconnect immediately instead of waiting for an optional client-side upload.
+    local evidence = nil
+    if detectionType ~= 'AntiCheatTamper' then
+        evidence = requestBanEvidence(src, detectionType, reason)
+    end
+
+    local identifiers = {}
+    for _, id in ipairs(GetPlayerIdentifiers(src)) do
+        local idType = id:match('^(%a+):')
+        local mapped = idType and IDENTIFIER_TYPE_MAP[idType]
+        if mapped then
+            table.insert(identifiers, { type = mapped, value = id })
+        end
+    end
+
+    local encodeOk, payload = pcall(json.encode, {
+        playerLicense = GetPlayerIdentifierByType(src, 'license') or ('unknown:' .. src),
+        playerName = GetPlayerName(src),
+        identifiers = identifiers,
+        reason = reason,
+        detectionType = detectionType,
+        ruleVersion = WAILS_VERSION,
+        evidenceUrl = evidence and evidence.evidenceUrl or nil,
+        evidenceHash = evidence and evidence.evidenceHash or nil,
+    })
+
+    if not encodeOk then
+        logDev('failed to encode ban payload for ' .. tostring(src) .. ': ' .. tostring(payload))
+        if dropIfOffline then
+            DropPlayer(src, ('Wails Anticheat: %s'):format(reason))
+        end
+        banInProgress[src] = nil
+        return
+    end
+
+    local result = callIngress(
+        function(banJson, requestId)
+            ingress():wailsReportBan(banJson, requestId)
+        end,
+        12000,
+        payload
+    )
+
+    if result.ok then
+        -- Cache the ban locally right away so this player is rejected at playerConnecting if they
+        -- try to reconnect before the next periodic ban-list refresh.
+        for _, id in ipairs(GetPlayerIdentifiers(src)) do
+            bannedIdentifiers[id] = reason
+        end
+        local playerName = GetPlayerName(src) or ('#' .. src)
+        log(('^1BANNED^7 %s ^8|^7 %s'):format(playerName, reason))
+        DropPlayer(src, ('Wails Anticheat: %s'):format(reason))
+        -- banInProgress stays set; playerDropped clears it once the drop lands.
+    else
+        logDev('failed to report ban to ingress-api: ' .. tostring(result.error or 'unknown error'))
+        banInProgress[src] = nil -- allow a later signal to retry
+    end
+end
+
+--- A detectionType is "known" iff the Panel-delivered config (the authoritative source, also
+--- echoed to the client at wails:init) contains it. This replaces a second hardcoded copy of the
+--- toggle list, whose drift would turn a newly-added Panel type into a false-positive tamper ban.
+local function isKnownDetectionType(detectionType)
+    return type(detectionType) == 'string' and detectionConfig[detectionType] ~= nil
+end
+
+RegisterServerEvent('wails:reportDetection')
+AddEventHandler('wails:reportDetection', function(token, detectionType, reason)
+    local src = source
+
+    if sessionTokens[src] ~= token then
+        logDev('rejected detection report from ' .. src .. ': bad session token')
+        return
+    end
+
+    if not allowRequest(src, 'detection') then
+        logDev('rate-limited detection report from ' .. src)
+        return
+    end
+
+    if not isKnownDetectionType(detectionType) then
+        -- Can't classify against an empty config (pre-connect, or a server with no detections
+        -- configured) — do NOT ban on that, it would be a false positive during the startup window.
+        if next(detectionConfig) == nil then
+            logDev('ignoring detection report from ' .. src .. ': no detection config loaded yet')
+            return
+        end
+
+        -- Config IS loaded and this type isn't in it: a valid token was used to report a type the
+        -- legit client would never send — forged protocol. Ban via the server-generated
+        -- AntiCheatTamper path; the forged detectionType goes into the reason but is clamped by
+        -- sanitizeReason inside reportAndBanPlayer, so it can't blow up length or smuggle a blob.
+        logDev('banning ' .. src .. ': forged detection report, unknown detectionType ' .. tostring(detectionType))
+        reportAndBanPlayer(
+            src,
+            'AntiCheatTamper',
+            ('Forged detection report: unknown detectionType "%s" sent with a valid session token'):format(tostring(detectionType)),
+            true
+        )
+        return
+    end
+
+    reportAndBanPlayer(src, detectionType, reason)
+end)
+
+-- Fired by the client invoker block when the core Lua environment (setmetatable/pairs/etc.) is
+-- already not behaving like real functions at the very first tick — i.e. something tampered
+-- with this client's Lua environment before our own native invoker could even initialize.
+-- Deliberately no session-token check: this fires before playerJoining's token has even been
+-- issued to this client, by design. Safe without one regardless — `source` is always the real
+-- triggering connection, so this can only ever ban the player who actually sent it, never
+-- someone else. The signal itself (this happening at all, this early) is severe and specific
+-- enough to act on directly, unlike a gameplay detection type — no "is this enabled" gate,
+-- always bans.
+RegisterServerEvent('wails:bootstrapCompromised')
+AddEventHandler('wails:bootstrapCompromised', function(primitiveName)
+    local src = source
+    -- No rate-limit gate: this is a guaranteed-ban signal and must never be droppable. Flood
+    -- protection is reportAndBanPlayer's per-src banInProgress dedupe instead.
+    -- dropIfOffline=true — so a compromised client is removed even if the ingress socket is momentarily down.
+    logDev('bootstrap compromise reported by ' .. src .. ': ' .. tostring(primitiveName))
+    reportAndBanPlayer(
+        src,
+        'AntiCheatTamper',
+        ('Core Lua primitive "%s" was already compromised before the client could initialize'):format(tostring(primitiveName)),
+        true
+    )
+end)
+
+-- Fired by the client invoker block's tamper reporter when a blocked overwrite attempt is
+-- detected AFTER the native snapshot froze: something in this resource's Lua environment tried
+-- to reassign an already-frozen native, a frozen standard-library table member (e.g.
+-- string.format), or the Wails.Native slot itself. A legitimate resource never does this, so an
+-- attempt is high-signal on its own. Like wails:bootstrapCompromised: no session-token check
+-- (this can fire before playerJoining issues a token, and `source` is always the real triggering
+-- connection so it can only ban the actual sender), always bans, no config gate. The client side
+-- throttles these (5s per context|key) so this handler won't be flooded by a tight mutation loop.
+RegisterServerEvent('wails:nativeTampered')
+AddEventHandler('wails:nativeTampered', function(context, key)
+    local src = source
+    -- No rate-limit gate (guaranteed-ban signal, see bootstrapCompromised). The client already
+    -- throttles these 5s per context|key, and banInProgress dedupes the rest; the client-supplied
+    -- context/key are clamped by sanitizeReason inside reportAndBanPlayer.
+    logDev(('native tamper reported by %s: %s "%s"'):format(tostring(src), tostring(context), tostring(key)))
+    reportAndBanPlayer(
+        src,
+        'AntiCheatTamper',
+        ('Attempted in-place overwrite of a frozen native/library member (%s: %s) after snapshot'):format(
+            tostring(context),
+            tostring(key)
+        ),
+        true
+    )
+end)
+
+-- Manual ban from the SERVER CONSOLE: `wailsban <serverId> [reason]`. Runs a connected player
+-- through the exact same pipeline as everything else (records the ban in the Panel with the
+-- player's identifiers, drops them, and caches the identifiers so they can't rejoin). Console-only
+-- (source 0); the `true` restricted flag also blocks clients via ACE. Useful for moderation and
+-- for testing the ban/enforcement loop end to end.
+RegisterCommand('wailsban', function(source, args)
+    if source ~= 0 then return end -- server console only
+
+    local targetId = tonumber(args[1])
+    local targetName = targetId and GetPlayerName(targetId)
+    if not targetName then
+        logWarn('usage: wailsban <serverId> [reason]  — player must be currently connected')
+        return
+    end
+
+    local reason = (#args > 1) and table.concat(args, ' ', 2) or 'Manual ban'
+    reportAndBanPlayer(targetId, 'Manuell', reason, true)
+end, true)
+
+-- ---------------------------------------------------------------------------
+-- Exports for detections/other resources that want to log without banning
+-- ---------------------------------------------------------------------------
+exports('WailsLog', function(severity, category, message, playerName)
+    if not ingress():wailsIsConnected() then return end
+
+    local logsJson = json.encode({
+        {
+            severity = severity,
+            category = category,
+            message = message,
+            playerName = playerName,
+        },
+    })
+
+    local result = callIngress(
+        function(payload, requestId)
+            ingress():wailsReportLogs(payload, requestId)
+        end,
+        12000,
+        logsJson
+    )
+
+    if not result.ok then
+        logDev('failed to report log to ingress-api: ' .. tostring(result.error or 'unknown error'))
+    end
+end)
+
+-- ===========================================================================
+-- Live-state broadcast (ehemals stuff/server/live-state.lua)
+--
+-- Broadcasts a live "who's online right now" snapshot (position, health, ping, status,
+-- weapon/ammo/vehicle/speed) to the Panel every LIVE_STATE_INTERVAL_MS, powering the Players
+-- "Live" tab and the map. Separate from the heartbeat above (aggregate counts only, 15s) and
+-- from the historical roster sync — this is ephemeral, latest-snapshot-only data (Redis + short
+-- TTL on the ingress-api side, never persisted to Postgres).
+--
+-- Runs entirely server-side: OneSync syncs entity state server-side, so GetEntityCoords/etc.
+-- work for any connected player's ped without a client round-trip. Wails.GetTrustedPlayerState
+-- is the server-authoritative counterpart to the client invoker: a hooked client-side native
+-- lies to any client-side check; this reads the identical state server-side (different process,
+-- unreachable from a client-side mod menu). This section only exposes trustworthy reads, it does
+-- not judge or report anything (no ban calls here — deliberately out of scope).
+-- ===========================================================================
+
+--- Reads one player's live, server-authoritative state via OneSync. Returns nil (instead of a
+--- half-filled table) if their ped isn't valid yet. Every native beyond the core set is guarded
+--- with a function-existence check — some documented server natives turned out to be
+--- unregistered server-side (confirmed empirically), so nothing is assumed available without a
+--- guard; an unavailable native just omits that one field instead of failing the whole read.
+local function readPlayerState(playerId)
+    local ped = GetPlayerPed(playerId)
+    if not ped or ped == 0 then return nil end
+
+    local coords = GetEntityCoords(ped)
+
+    -- GetEntityHealth is ~0-200 with 100 being "dead" for peds, not 0 — normalize to 0-100.
+    local health = math.max(0, GetEntityHealth(ped) - 100)
+
+    local status = 'ON_FOOT'
+    local inVehicle = type(IsPedInAnyVehicle) == 'function' and IsPedInAnyVehicle(ped, false)
+    if health <= 0 then
+        status = 'DEAD'
+    elseif type(IsPedSwimming) == 'function' and IsPedSwimming(ped) then
+        status = 'SWIMMING'
+    elseif inVehicle then
+        status = 'IN_VEHICLE'
+    end
+
+    local speed = nil
+    if type(GetEntitySpeed) == 'function' then
+        local ok, result = pcall(GetEntitySpeed, ped)
+        if ok then speed = result end
+    end
+
+    local weapon = nil
+    local ammo = nil
+    if type(GetSelectedPedWeapon) == 'function' then
+        local ok, weaponHash = pcall(GetSelectedPedWeapon, ped)
+        if ok and weaponHash then
+            weapon = tostring(weaponHash)
+            if type(GetAmmoInPedWeapon) == 'function' then
+                local ammoOk, ammoValue = pcall(GetAmmoInPedWeapon, ped, weaponHash)
+                if ammoOk then ammo = ammoValue end
+            end
+        end
+    end
+
+    local vehicle = nil
+    if inVehicle and type(GetVehiclePedIsIn) == 'function' then
+        local ok, vehicleEntity = pcall(GetVehiclePedIsIn, ped, false)
+        if ok and vehicleEntity and vehicleEntity ~= 0 then
+            local modelOk, model = pcall(GetEntityModel, vehicleEntity)
+            local vSpeedOk, vSpeed = pcall(GetEntitySpeed, vehicleEntity)
+            local vHealthOk, vHealth = pcall(GetEntityHealth, vehicleEntity)
+            vehicle = {
+                model = modelOk and tostring(model) or nil,
+                speed = vSpeedOk and vSpeed or nil,
+                health = vHealthOk and vHealth or nil,
+            }
+        end
+    end
+
+    -- The fields below are only for the live Panel view. On some OneSync builds the server-side
+    -- natives return nil/zero even though the same read is valid on the player's client. Prefer the
+    -- authenticated client's display snapshot when it is available; never consume these values in
+    -- detection or ban decisions.
+    local clientState = clientLiveState[tonumber(playerId)]
+    if clientState then
+        if clientState.speed ~= nil then speed = clientState.speed end
+        if clientState.weapon ~= nil then weapon = clientState.weapon end
+        if clientState.ammo ~= nil then ammo = clientState.ammo end
+        if clientState.vehicle ~= nil then vehicle = clientState.vehicle ~= false and clientState.vehicle or nil end
+    end
+
+    return {
+        id = tonumber(playerId),
+        license = GetPlayerIdentifierByType(playerId, 'license') or ('unknown:' .. playerId),
+        name = GetPlayerName(playerId),
+        ping = GetPlayerPing(playerId),
+        health = health,
+        armor = GetPedArmour(ped),
+        heading = GetEntityHeading(ped),
+        position = { x = coords.x, y = coords.y, z = coords.z },
+        status = status,
+        speed = speed,
+        weapon = weapon,
+        ammo = ammo,
+        vehicle = vehicle,
+    }
+end
+
+Wails.GetTrustedPlayerState = readPlayerState
+
+local function broadcastLiveState()
+    local connectedPlayers = GetPlayers()
+    local players = {}
+
+    for _, playerId in ipairs(connectedPlayers) do
+        local ok, state = pcall(readPlayerState, playerId)
+        if ok and state then
+            table.insert(players, state)
+        elseif not ok then
+            -- readPlayerState threw (some native call failed) — logged so a dropped player is
+            -- visible instead of just silently missing from the batch.
+            logDev(('live-state: failed to read player %s: %s'):format(tostring(playerId), tostring(state)))
+        end
+        -- ok and not state means GetPlayerPed was 0 (still spawning) — expected, not logged.
+    end
+
+    local result = Wails.CallIngress(
+        function(playersJson, requestId)
+            Wails.Ingress():wailsSyncLiveState(playersJson, requestId)
+        end,
+        10000,
+        json.encode(players)
+    )
+
+    if not result.ok then
+        logDev('live-state broadcast failed: ' .. tostring(result.error or 'unknown error'))
+    end
+end
+
+-- Live-state loop with dynamic interval
+CreateThread(function()
+    while true do
+        Wait(getLiveStateInterval())
+        if Wails.Ingress and Wails.Ingress():wailsIsConnected() then
+            broadcastLiveState()
+        end
+    end
+end)
+
+-- ===========================================================================
+-- WebRTC relay (ehemals stuff/server/webrtc.lua)
+--
+-- Forwards WebRTC signaling both directions between the Panel and a specific player's NUI.
+-- FiveM -> Panel: request/reply via Wails.CallIngress. Panel -> FiveM: server push
+-- (TriggerEvent('wails:push:<type>', ...) from ingress.js), each targeted at one specific
+-- player (data.playerId), never broadcast.
+-- ===========================================================================
+
+-- Safe JSON decode for all downstream/client payloads: json.decode succeeds on scalars too
+-- (e.g. '5' / 'true' / 'null'), so a subsequent field index like data.streamId would raise
+-- "attempt to index a number value". Return nil unless the payload decodes to a table.
+local function decodeJsonTable(payloadJson)
+    local ok, data = pcall(json.decode, payloadJson)
+    if not ok or type(data) ~= 'table' then return nil end
+    return data
+end
+
+-- NUI -> client -> server evidence relay. Every phase must match a capture the server itself
+-- initiated for this exact source; a client can never upload arbitrary evidence for another
+-- player or attach a clip to a ban of its choosing.
+RegisterServerEvent('wails:evidence:upload')
+AddEventHandler('wails:evidence:upload', function(token, evidenceJson)
+    local src = source
+    if sessionTokens[src] ~= token or not allowRequest(src, 'evidence') then return end
+
+    local data = decodeJsonTable(evidenceJson)
+    local capture = pendingEvidenceCaptures[src]
+    if not data or not capture or data.captureId ~= capture.captureId or type(data.phase) ~= 'string' then return end
+
+    if data.phase == 'begin' then
+        if type(data.mimeType) ~= 'string' or #data.mimeType > 64 then return end
+        local payload = json.encode({
+            captureId = capture.captureId,
+            playerId = src,
+            playerName = GetPlayerName(src) or ('#' .. src),
+            playerLicense = GetPlayerIdentifierByType(src, 'license') or ('unknown:' .. src),
+            detectionType = capture.detectionType,
+            reason = capture.reason,
+            mimeType = data.mimeType,
+        })
+        pcall(function() ingress():wailsEvidenceStart(payload) end)
+    elseif data.phase == 'chunk' then
+        if type(data.chunkIndex) ~= 'number' or data.chunkIndex < 0 or data.chunkIndex ~= math.floor(data.chunkIndex) then return end
+        if type(data.chunkBase64) ~= 'string' or #data.chunkBase64 == 0 or #data.chunkBase64 > 25000 then return end
+        local payload = json.encode({ captureId = capture.captureId, chunkIndex = data.chunkIndex, chunkBase64 = data.chunkBase64 })
+        pcall(function() ingress():wailsEvidenceChunk(payload) end)
+    elseif data.phase == 'finalize' then
+        if type(data.totalChunks) ~= 'number' or data.totalChunks < 0 or data.totalChunks > 512 then return end
+        if type(data.screenshotBase64) ~= 'string' or #data.screenshotBase64 > 550000 then return end
+        local payload = json.encode({
+            captureId = capture.captureId,
+            totalChunks = math.floor(data.totalChunks),
+            screenshotBase64 = data.screenshotBase64,
+        })
+        local result = callIngress(function(payloadJson, requestId)
+            ingress():wailsEvidenceFinalize(payloadJson, requestId)
+        end, 15000, payload)
+
+        pendingEvidenceCaptures[src] = nil
+        if result.ok and result.data and type(result.data.evidenceUrl) == 'string' then
+            capture.promise:resolve({
+                evidenceUrl = result.data.evidenceUrl,
+                evidenceHash = type(result.data.evidenceHash) == 'string' and result.data.evidenceHash or nil,
+            })
+        else
+            logDev('evidence capture failed for ' .. tostring(src) .. ': ' .. tostring(result.error or 'finalize_failed'))
+            capture.promise:resolve(nil)
+        end
+    end
+end)
+
+local function sanitizeClientLiveState(data)
+    if type(data) ~= 'table' then return nil end
+    local state = {}
+    if type(data.speed) == 'number' and data.speed == data.speed and data.speed >= 0 and data.speed <= 1000 then
+        state.speed = data.speed
+    end
+    if type(data.weapon) == 'string' and #data.weapon > 0 and #data.weapon <= 64 then
+        state.weapon = data.weapon
+    end
+    if type(data.ammo) == 'number' and data.ammo == data.ammo and data.ammo >= 0 and data.ammo <= 100000 then
+        state.ammo = math.floor(data.ammo)
+    end
+    if data.vehicle == false then
+        state.vehicle = false
+    elseif type(data.vehicle) == 'table' then
+        local vehicle = {}
+        if type(data.vehicle.model) == 'string' and #data.vehicle.model > 0 and #data.vehicle.model <= 64 then
+            vehicle.model = data.vehicle.model
+        end
+        if type(data.vehicle.speed) == 'number' and data.vehicle.speed == data.vehicle.speed and data.vehicle.speed >= 0 and data.vehicle.speed <= 1000 then
+            vehicle.speed = data.vehicle.speed
+        end
+        if type(data.vehicle.health) == 'number' and data.vehicle.health == data.vehicle.health and data.vehicle.health >= 0 and data.vehicle.health <= 100000 then
+            vehicle.health = math.floor(data.vehicle.health)
+        end
+        if next(vehicle) then state.vehicle = vehicle end
+    end
+    return state
+end
+
+-- Client telemetry is display-only and separately rate-limited. It is never a trusted input for
+-- detections or bans; it only fills live-card fields that some OneSync server builds cannot read.
+RegisterServerEvent('wails:reportLiveState')
+AddEventHandler('wails:reportLiveState', function(token, stateJson)
+    local src = source
+    if sessionTokens[src] ~= token then return end
+    if not allowRequest(src, 'livestate') then return end
+    local state = sanitizeClientLiveState(decodeJsonTable(stateJson))
+    if state then clientLiveState[src] = state end
+end)
+
+local function relayToTargetPlayer(payloadJson, clientEventName)
+    local data = decodeJsonTable(payloadJson)
+    if not data then
+        logDev(('webrtc: bad push payload for %s'):format(clientEventName))
+        return
+    end
+
+    local playerId = tonumber(data.playerId)
+    if not playerId then
+        logDev(('webrtc: push for %s missing a valid playerId'):format(clientEventName))
+        return
+    end
+
+    -- Forward the original payload string unchanged — the decode above is only playerId validation,
+    -- no need to re-serialize the identical table.
+    TriggerClientEvent(clientEventName, playerId, payloadJson)
+end
+
+AddEventHandler('wails:push:webrtc:start_stream_request', function(payloadJson)
+    relayToTargetPlayer(payloadJson, 'wails:webrtc:startStream')
+end)
+
+AddEventHandler('wails:push:webrtc:offer', function(payloadJson)
+    relayToTargetPlayer(payloadJson, 'wails:webrtc:offer')
+end)
+
+AddEventHandler('wails:push:webrtc:ice_candidate_remote', function(payloadJson)
+    relayToTargetPlayer(payloadJson, 'wails:webrtc:iceCandidate')
+end)
+
+AddEventHandler('wails:push:webrtc:stop_stream', function(payloadJson)
+    relayToTargetPlayer(payloadJson, 'wails:webrtc:stopStream')
+end)
+
+RegisterServerEvent('wails:webrtc:clientEvent')
+AddEventHandler('wails:webrtc:clientEvent', function(eventType, dataJson)
+    if not allowRequest(source, 'webrtc') then return end
+
+    local data = decodeJsonTable(dataJson)
+    if not data then
+        logDev(('webrtc: bad client event payload (%s)'):format(tostring(eventType)))
+        return
+    end
+
+    local payload = json.encode({
+        eventType = eventType,
+        streamId = data.streamId,
+        data = data,
+    })
+
+    local result = Wails.CallIngress(
+        function(payloadJson, requestId)
+            Wails.Ingress():wailsSyncWebrtcEvent(payloadJson, requestId)
+        end,
+        10000,
+        payload
+    )
+
+    if not result.ok then
+        logDev(('failed to relay WebRTC client event (%s): %s'):format(tostring(eventType), tostring(result.error or 'unknown error')))
+    end
+end)
+
+-- Panel-initiated ban of a connected player (dashboard Live-Players tab → downstream push, same
+-- generic channel as remote console / WebRTC). The Panel is the trust boundary (owner/admin auth
+-- on the route), so this is safe to act on directly. Target is the live player's FXServer server
+-- id; it runs through the normal pipeline (Panel ban record + drop + local identifier cache so the
+-- player can't rejoin). A stale id (player already left) is a harmless no-op.
+AddEventHandler('wails:push:player:ban', function(payloadJson)
+    local data = decodeJsonTable(payloadJson)
+    if not data then return end
+
+    local serverId = tonumber(data.serverId)
+    if not serverId or GetPlayerName(serverId) == nil then
+        logDev('player:ban push for a non-connected server id: ' .. tostring(data and data.serverId))
+        return
+    end
+
+    local reason = (type(data.reason) == 'string' and #data.reason > 0) and data.reason or 'Manual ban'
+    reportAndBanPlayer(serverId, 'Manuell', reason, true)
+end)
+
+-- ===========================================================================
+-- Native value watcher — Panel-triggered, admin/dev-only diagnostic tool.
+--
+-- Toggled ONLY from the Panel (Live-Players tab), gated there to Wails staff/admin — this server
+-- never starts a watch on its own and a client can never request to be watched. On enable, this
+-- server targets ONE connected player's client (see client.lua's own native-watch section) via
+-- TriggerClientEvent, which runs a large best-effort Is*/Get*(ped) native list locally (client
+-- context has more of these reliably; see client.lua header for why) and reports value CHANGES
+-- back over wails:reportNativeWatch — validated/capped here like any other client-triggered event
+-- (this is a NEW client->server channel, so it gets the same B1/B3-style discipline as detection
+-- reports: session token check, rate limit, and a strict shape/size cap on the reported data).
+--
+-- On top of relaying the client's own reports, this section ALSO runs its own periodic, purely
+-- server-authoritative cross-check for the small subset of natives OneSync makes readable server-
+-- side (see readPlayerState above) — e.g. IsPedInAnyVehicle. If the client's reported value and
+-- this server's own OneSync-read value disagree for >= NATIVE_WATCH_MISMATCH_THRESHOLD_MS, that's
+-- logged as a distinct "mismatch" entry: a client native lying about entity state (the classic
+-- symptom of a client-side native hook) shows up here even though this file can never see the hook
+-- itself. No judgment/ban is made here — same as Wails.GetTrustedPlayerState, this only exposes a
+-- trustworthy signal for a human (or a future Wails.Report-based detection) to act on.
+-- ===========================================================================
+
+local NATIVE_WATCH_CHECK_INTERVAL_MS = 500
+local NATIVE_WATCH_MISMATCH_THRESHOLD_MS = 1000
+local NATIVE_WATCH_MAX_CHANGES_PER_REPORT = 50
+local NATIVE_WATCH_MAX_NATIVE_NAME_LEN = 64
+local NATIVE_WATCH_MAX_STRING_VALUE_LEN = 128
+
+-- [serverId] = true while a watch session is active for that player.
+local nativeWatchActive = {}
+-- [serverId] = { [nativeName] = lastReportedValue } — cache of the client's own latest reports,
+-- read by the cross-check loop below.
+local lastClientReportedValue = {}
+-- [serverId] = { [nativeName] = GetGameTimer() timestamp a disagreement was FIRST observed }.
+local mismatchSince = {}
+-- [serverId] = { [nativeName] = true } once a sustained mismatch has been reported, so it isn't
+-- re-reported every check tick — cleared as soon as the values agree again.
+local mismatchReported = {}
+
+-- The subset of watched natives this server can ALSO read itself via OneSync (single ped arg,
+-- same trust model as readPlayerState). Deliberately small and extensible — only add an entry once
+-- you've confirmed the native is genuinely server-readable under OneSync on this build.
+local CROSS_CHECK_NATIVES = {
+    IsPedInAnyVehicle = function(ped) return IsPedInAnyVehicle(ped, false) end,
+    IsPedSwimming = function(ped) return IsPedSwimming(ped) end,
+}
+
+local function stopNativeWatch(serverId)
+    if nativeWatchActive[serverId] then
+        TriggerClientEvent('wails:nativeWatch:setEnabled', serverId, false)
+    end
+    nativeWatchActive[serverId] = nil
+    lastClientReportedValue[serverId] = nil
+    mismatchSince[serverId] = nil
+    mismatchReported[serverId] = nil
+end
+
+local function startNativeWatch(serverId)
+    nativeWatchActive[serverId] = true
+    lastClientReportedValue[serverId] = {}
+    mismatchSince[serverId] = {}
+    mismatchReported[serverId] = {}
+    TriggerClientEvent('wails:nativeWatch:setEnabled', serverId, true)
+end
+
+local function sendNativeWatchReport(serverId, changes)
+    if not ingress():wailsIsConnected() then return end
+    local payload = json.encode({ serverId = serverId, changes = changes })
+    local result = callIngress(function(p, requestId)
+        ingress():wailsReportNativeWatch(p, requestId)
+    end, 10000, payload)
+    if not result.ok then
+        logDev('native-watch report failed: ' .. tostring(result.error or 'unknown error'))
+    end
+end
+
+local function isSimpleScalar(v)
+    local t = type(v)
+    if t == 'boolean' or t == 'number' or t == 'nil' then return true end
+    if t == 'string' then return #v <= NATIVE_WATCH_MAX_STRING_VALUE_LEN end
+    return false
+end
+
+--- Client-reported change entries are fully client-controlled input on a NEW channel — never
+--- trust the shape/size blindly. Caps the array length, restricts `native` to a short plain
+--- string, and restricts `from`/`to` to simple JSON scalars (no nested tables/huge strings). Drops
+--- individual malformed entries rather than rejecting the whole batch.
+local function sanitizeNativeWatchChanges(changes)
+    if type(changes) ~= 'table' then return nil end
+    local sanitized = {}
+    for i, entry in ipairs(changes) do
+        if i > NATIVE_WATCH_MAX_CHANGES_PER_REPORT then break end
+        if type(entry) == 'table'
+            and type(entry.native) == 'string'
+            and #entry.native > 0 and #entry.native <= NATIVE_WATCH_MAX_NATIVE_NAME_LEN
+            and isSimpleScalar(entry.from)
+            and isSimpleScalar(entry.to) and entry.to ~= nil
+        then
+            table.insert(sanitized, { native = entry.native, from = entry.from, to = entry.to })
+        end
+    end
+    return sanitized
+end
+
+-- Panel -> this server: start/stop watching one connected player. `enabled=false` for a player not
+-- currently watched, or a stale/disconnected serverId, is a harmless no-op either way.
+AddEventHandler('wails:push:player:watchNatives', function(payloadJson)
+    local data = decodeJsonTable(payloadJson)
+    if not data then return end
+
+    local serverId = tonumber(data.serverId)
+    if not serverId then return end
+
+    if data.enabled then
+        if GetPlayerName(serverId) == nil then
+            logDev('watchNatives: target not connected: ' .. tostring(serverId))
+            return
+        end
+        startNativeWatch(serverId)
+        logDev('watchNatives: started for ' .. tostring(serverId))
+    else
+        stopNativeWatch(serverId)
+        logDev('watchNatives: stopped for ' .. tostring(serverId))
+    end
+end)
+
+-- Client -> this server: periodic batch of native value changes from the watched client's own
+-- local loop (see client.lua). Hardened like any other client-triggered event.
+RegisterServerEvent('wails:reportNativeWatch')
+AddEventHandler('wails:reportNativeWatch', function(token, changesJson)
+    local src = source
+
+    if sessionTokens[src] ~= token then
+        logDev('rejected native-watch report from ' .. src .. ': bad session token')
+        return
+    end
+    if not nativeWatchActive[src] then
+        -- Not currently being watched (never started, or already stopped/disconnected) — don't
+        -- trust a client's own claim about whether it should be reporting.
+        logDev('ignoring native-watch report from ' .. src .. ': not currently watched')
+        return
+    end
+    if not allowRequest(src, 'nativewatch') then
+        logDev('rate-limited native-watch report from ' .. src)
+        return
+    end
+
+    local changes = sanitizeNativeWatchChanges(decodeJsonTable(changesJson))
+    if not changes or #changes == 0 then
+        logDev('native-watch report from ' .. src .. ' had no valid changes after sanitizing')
+        return
+    end
+
+    local cache = lastClientReportedValue[src]
+    if cache then
+        for _, entry in ipairs(changes) do
+            cache[entry.native] = entry.to
+        end
+    end
+
+    logDev(('native-watch: relaying %d change(s) from %s'):format(#changes, tostring(src)))
+    sendNativeWatchReport(src, changes)
+end)
+
+AddEventHandler('playerDropped', function()
+    stopNativeWatch(source)
+end)
+
+-- Server-authoritative cross-check loop: compares the watched client's latest self-reported value
+-- against this server's own OneSync read for the natives in CROSS_CHECK_NATIVES, and reports a
+-- sustained (>= NATIVE_WATCH_MISMATCH_THRESHOLD_MS) disagreement exactly once per mismatch episode.
+CreateThread(function()
+    while true do
+        Wait(NATIVE_WATCH_CHECK_INTERVAL_MS)
+        for serverId in pairs(nativeWatchActive) do
+            local ped = GetPlayerPed(serverId)
+            if not ped or ped == 0 or GetPlayerName(serverId) == nil then
+                stopNativeWatch(serverId)
+            else
+                local clientValues = lastClientReportedValue[serverId]
+                local now = GetGameTimer()
+                for nativeName, serverFn in pairs(CROSS_CHECK_NATIVES) do
+                    local clientValue = clientValues and clientValues[nativeName]
+                    if clientValue ~= nil then
+                        local ok, serverValue = pcall(serverFn, ped)
+                        if ok then
+                            if clientValue ~= serverValue then
+                                mismatchSince[serverId] = mismatchSince[serverId] or {}
+                                if not mismatchSince[serverId][nativeName] then
+                                    mismatchSince[serverId][nativeName] = now
+                                elseif not (mismatchReported[serverId] and mismatchReported[serverId][nativeName]) then
+                                    if (now - mismatchSince[serverId][nativeName]) >= NATIVE_WATCH_MISMATCH_THRESHOLD_MS then
+                                        mismatchReported[serverId] = mismatchReported[serverId] or {}
+                                        mismatchReported[serverId][nativeName] = true
+                                        logDev(('native-watch MISMATCH %s for %s: client=%s server=%s'):format(
+                                            nativeName, tostring(serverId), tostring(clientValue), tostring(serverValue)
+                                        ))
+                                        sendNativeWatchReport(serverId, { {
+                                            native = nativeName,
+                                            from = clientValue,
+                                            to = serverValue,
+                                            mismatch = true,
+                                            mismatchDurationMs = now - mismatchSince[serverId][nativeName],
+                                        } })
+                                    end
+                                end
+                            else
+                                -- Values agree again — clear tracking so a NEW sustained mismatch
+                                -- later is reported as its own episode.
+                                if mismatchSince[serverId] then mismatchSince[serverId][nativeName] = nil end
+                                if mismatchReported[serverId] then mismatchReported[serverId][nativeName] = nil end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+end)
+
+-- ===========================================================================
+-- Remote console (ehemals stuff/server/console.lua)
+--
+-- Executes a command sent from the Panel via FXServer's ExecuteCommand native and reports back
+-- a confirmation log entry over the existing log path (Console page). Arrives as a server push
+-- (Panel -> FiveM), same generic downstream channel as WebRTC. ExecuteCommand gives no return
+-- value / captured stdout, so this reports only that the command ran (or didn't), not its output.
+-- ===========================================================================
+
+AddEventHandler('wails:push:console:execute', function(payloadJson)
+    local data = decodeJsonTable(payloadJson)
+    if not data or type(data.command) ~= 'string' then
+        logDev('console: bad execute payload')
+        return
+    end
+
+    log(('Remote console: %s'):format(data.command))
+
+    local execOk, execErr = pcall(function()
+        ExecuteCommand(data.command)
+    end)
+
+    local logsJson = json.encode({
+        {
+            severity = execOk and 'info' or 'warning',
+            category = 'Remote-Konsole',
+            message = execOk and ('Befehl ausgeführt: %s'):format(data.command) or
+                ('Befehl fehlgeschlagen: %s (%s)'):format(data.command, tostring(execErr)),
+        },
+    })
+
+    local result = Wails.CallIngress(
+        function(payload, requestId)
+            Wails.Ingress():wailsReportLogs(payload, requestId)
+        end,
+        10000,
+        logsJson
+    )
+
+    if not result.ok then
+        logDev('failed to report remote-console log: ' .. tostring(result.error or 'unknown error'))
+    end
+end)

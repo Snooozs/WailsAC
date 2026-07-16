@@ -11,16 +11,15 @@
 // Everything else here (WebRTC signaling, NUI<->Lua glue) is written fresh for this project.
 //
 // Talks to stuff/client/webrtc.lua via:
-//   - RegisterNUICallback('webrtc_event', ...) on the Lua side <- fetch('https://<resource>/webrtc_event')
-//   - SendNUIMessage({type, data}) on the Lua side -> window 'message' events here
-
+// - RegisterNUICallback('webrtc_event', ...) on the Lua side <- fetch('https://<resource>/webrtc_event')
+// - SendNUIMessage({type, data}) on the Lua side -> window 'message' events here
 (function () {
   'use strict';
 
-  // ---------------------------------------------------------------------------
+  // =========================================================================
   // GameView: the WebGL hook that turns this NUI page's canvas into a live mirror
   // of the actual rendered game frame.
-  // ---------------------------------------------------------------------------
+  // =========================================================================
 
   const vertexShaderSrc = `
     attribute vec2 a_position;
@@ -52,20 +51,17 @@
   function createTexture(gl) {
     const tex = gl.createTexture();
     const texPixels = new Uint8Array([0, 0, 255, 255]);
-
     gl.bindTexture(gl.TEXTURE_2D, tex);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, texPixels);
     gl.texParameterf(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
     gl.texParameterf(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
     gl.texParameterf(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-
     // The magic hook sequence — this exact order is what makes FiveM's NUI compositor start
     // feeding the real game framebuffer into this texture. Do not "simplify" this sequence.
     gl.texParameterf(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
     gl.texParameterf(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.MIRRORED_REPEAT);
     gl.texParameterf(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.REPEAT);
     gl.texParameterf(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-
     return tex;
   }
 
@@ -73,27 +69,22 @@
     const vertexBuff = gl.createBuffer();
     gl.bindBuffer(gl.ARRAY_BUFFER, vertexBuff);
     gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
-
     const texBuff = gl.createBuffer();
     gl.bindBuffer(gl.ARRAY_BUFFER, texBuff);
     gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([0, 0, 1, 0, 0, 1, 1, 1]), gl.STATIC_DRAW);
-
     return { vertexBuff, texBuff };
   }
 
   function createProgram(gl) {
     const vertexShader = makeShader(gl, gl.VERTEX_SHADER, vertexShaderSrc);
     const fragmentShader = makeShader(gl, gl.FRAGMENT_SHADER, fragmentShaderSrc);
-
     const program = gl.createProgram();
     gl.attachShader(program, vertexShader);
     gl.attachShader(program, fragmentShader);
     gl.linkProgram(program);
     gl.useProgram(program);
-
     const vloc = gl.getAttribLocation(program, 'a_position');
     const tloc = gl.getAttribLocation(program, 'a_texcoord');
-
     return { program, vloc, tloc };
   }
 
@@ -157,93 +148,335 @@
         this.stopContinuousRender();
         isSetup = false;
       },
+      isAlive() {
+        return isSetup && gl && !gl.isContextLost();
+      }
     };
   }
 
-  // ---------------------------------------------------------------------------
+  // =========================================================================
   // Capture: lazily-started canvas + GameView + captureStream(), shared by every
   // concurrent viewer (one game, potentially many spectators).
-  // ---------------------------------------------------------------------------
+  // =========================================================================
 
-  const CAPTURE_FPS = 24;
-
+  // One low-cost capture feeds both the live spectator stream and the local evidence ring buffer.
+  // Keeping this at 360p/15fps makes always-on recording practical without continuously uploading
+  // anything from the player.
+  const CAPTURE_FPS = 15;
+  const CAPTURE_WIDTH = 640;
+  const CAPTURE_HEIGHT = 360;
   let captureCanvas = null;
   let gameView = null;
   let mediaStream = null;
-
   let capturingPromise = null;
+
+  // Health-check: regelmäßig prüfen, ob der WebGL-Hook noch Game-Content liefert
+  let healthCheckInterval = null;
+  let lastHealthCheckOk = false;
 
   function sleep(ms) {
     return new Promise((resolve) => setTimeout(resolve, ms));
   }
 
+  // Reusable offscreen canvas for health-check pixel sampling. `canvas` (captureCanvas) already
+  // has a 'webgl' context bound (see createGameView) — per the Canvas spec, a canvas's context
+  // type is fixed on first successful getContext(), so canvas.getContext('2d') here would ALWAYS
+  // return null, making this health check permanently unable to ever report healthy (fixed
+  // 2026-07-17: it previously always returned false via that null-guard, so startHealthCheck's
+  // setInterval logged a false "capture may be broken" error every 5s forever, healthy or not).
+  // drawImage() can copy a WebGL canvas's rendered pixels into a SEPARATE 2D-context canvas
+  // without touching the WebGL side at all, so only this diagnostic path changes.
+  let healthCheckCanvas = null;
+  const HEALTH_CHECK_SAMPLE_SIZE = 20;
+
+  /** Prüft, ob der Canvas tatsächlich Game-Content enthält (nur schwarzes/blaues Bild) */
+  function checkGameViewHealth(canvas) {
+    try {
+      const w = canvas.width;
+      const h = canvas.height;
+      const sampleX = Math.floor(w * 0.4);
+      const sampleY = Math.floor(h * 0.4);
+
+      if (!healthCheckCanvas) {
+        healthCheckCanvas = document.createElement('canvas');
+        healthCheckCanvas.width = HEALTH_CHECK_SAMPLE_SIZE;
+        healthCheckCanvas.height = HEALTH_CHECK_SAMPLE_SIZE;
+      }
+      const ctx = healthCheckCanvas.getContext('2d');
+      if (!ctx) return false;
+
+      // Copy just the sampled region from the WebGL capture canvas into our 2D-context canvas.
+      ctx.drawImage(canvas, sampleX, sampleY, HEALTH_CHECK_SAMPLE_SIZE, HEALTH_CHECK_SAMPLE_SIZE, 0, 0, HEALTH_CHECK_SAMPLE_SIZE, HEALTH_CHECK_SAMPLE_SIZE);
+      const imageData = ctx.getImageData(0, 0, HEALTH_CHECK_SAMPLE_SIZE, HEALTH_CHECK_SAMPLE_SIZE);
+      const data = imageData.data;
+
+      // Prüfe, ob alle Pixel identisch sind (was auf statisches/leeres Bild hindeutet)
+      const firstPixel = [data[0], data[1], data[2], data[3]];
+      let allSame = true;
+      for (let i = 0; i < data.length; i += 4) {
+        if (data[i] !== firstPixel[0] || data[i+1] !== firstPixel[1] ||
+            data[i+2] !== firstPixel[2] || data[i+3] !== firstPixel[3]) {
+          allSame = false;
+          break;
+        }
+      }
+      // Wenn alle Pixel gleich sind, könnte das ein totes Canvas sein
+      // (außer das Spiel zeigt zufällig eine komplett einfarbige Szene – unwahrscheinlich)
+      if (allSame) {
+        console.warn('[Wails] GameView health check: canvas appears static (all pixels same)');
+        return false;
+      }
+
+      // Prüfe, ob das Bild eher blau ist (Placeholder-Farbe) – das deutet auf Hook-Fehler hin
+      let blueCount = 0;
+      for (let i = 0; i < data.length; i += 4) {
+        if (data[i] < 50 && data[i+1] < 50 && data[i+2] > 200) blueCount++;
+      }
+      if (blueCount > data.length / 4 * 0.5) {
+        console.warn('[Wails] GameView health check: too much blue (placeholder color)');
+        return false;
+      }
+
+      return true;
+    } catch (e) {
+      console.error('[Wails] GameView health check failed:', e);
+      return false;
+    }
+  }
+
+  function startHealthCheck(canvas) {
+    if (healthCheckInterval) clearInterval(healthCheckInterval);
+    healthCheckInterval = setInterval(() => {
+      if (!canvas || !gameView || !gameView.isAlive()) {
+        console.warn('[Wails] GameView health check: context lost or destroyed');
+        lastHealthCheckOk = false;
+        return;
+      }
+      lastHealthCheckOk = checkGameViewHealth(canvas);
+      if (!lastHealthCheckOk) {
+        // Nur warnen, nicht automatisch neu starten – das könnte den Stream unterbrechen
+        // Der Betreiber sieht im Log, dass der Hook nicht mehr funktioniert.
+        console.error('[Wails] GameView health check FAILED — capture may be broken!');
+      }
+    }, 5000);
+  }
+
   /** Sets up the canvas + hook and waits for it to actually start receiving real game frames
-   *  before handing back the MediaStream. The hook doesn't attach instantly — grabbing
-   *  captureStream() immediately after creating the WebGL context produced a black frame in
-   *  first-round real-world testing (the canvas defaults to opaque black until something is
-   *  actually drawn to it, and the very first render tick can land before the hook is live). */
+   * before handing back the MediaStream. The hook doesn't attach instantly — grabbing
+   * captureStream() immediately after creating the WebGL context produced a black frame in
+   * first-round real-world testing (the canvas defaults to opaque black until something is
+   * actually drawn to it, and the very first render tick can land before the hook is live).
+   */
   async function ensureCapturing() {
     if (mediaStream) return mediaStream;
     if (capturingPromise) return capturingPromise;
 
     capturingPromise = (async () => {
-      captureCanvas = document.createElement('canvas');
-      captureCanvas.width = 1280;
-      captureCanvas.height = 720;
+      try {
+        captureCanvas = document.createElement('canvas');
+        captureCanvas.width = CAPTURE_WIDTH;
+        captureCanvas.height = CAPTURE_HEIGHT;
+        gameView = createGameView(captureCanvas);
+        await sleep(500);
+        gameView.startContinuousRender(CAPTURE_FPS);
+        await sleep(150);
 
-      gameView = createGameView(captureCanvas);
-      await sleep(500);
+        // Health-Check starten
+        startHealthCheck(captureCanvas);
 
-      gameView.startContinuousRender(CAPTURE_FPS);
-      await sleep(150);
+        const stream = captureCanvas.captureStream(CAPTURE_FPS);
 
-      const stream = captureCanvas.captureStream(CAPTURE_FPS);
+        // Validate real content actually made it through — a canvas that's still solid black or
+        // solid placeholder-blue produces a tiny/empty encoded blob. Doesn't block the stream
+        // (still returns it either way), just makes a hook failure visible instead of silent.
+        captureCanvas.toBlob(
+          (blob) => {
+            if (!blob || blob.size < 1000) {
+              console.error('[Wails] GameView hook may not be capturing real game content — test blob size:', blob && blob.size);
+              lastHealthCheckOk = false;
+            } else {
+              console.log('[Wails] GameView hook capturing OK, test blob size:', blob.size);
+              lastHealthCheckOk = true;
+            }
+          },
+          'image/webp',
+          0.5
+        );
 
-      // Validate real content actually made it through — a canvas that's still solid black or
-      // solid placeholder-blue produces a tiny/empty encoded blob. Doesn't block the stream
-      // (still returns it either way), just makes a hook failure visible instead of silent.
-      captureCanvas.toBlob(
-        (blob) => {
-          if (!blob || blob.size < 1000) {
-            console.error('[Wails] GameView hook may not be capturing real game content — test blob size:', blob && blob.size);
-          } else {
-            console.log('[Wails] GameView hook capturing OK, test blob size:', blob.size);
-          }
-        },
-        'image/webp',
-        0.5
-      );
-
-      mediaStream = stream;
-      capturingPromise = null;
-      return stream;
+        mediaStream = stream;
+        capturingPromise = null;
+        return stream;
+      } catch (err) {
+        console.error('[Wails] Failed to set up capture:', err);
+        capturingPromise = null;
+        // Fallback: leeren Stream zurückgeben? Besser: Fehler nach oben werfen,
+        // damit der Aufrufer es merkt.
+        throw err;
+      }
     })();
 
     return capturingPromise;
   }
 
+  // =========================================================================
+  // Evidence ring buffer: local-only low-quality recording. No video leaves the
+  // player unless the server explicitly requests a capture for a ban workflow.
+  // =========================================================================
+
+  const EVIDENCE_BUFFER_MS = 30_000;
+  const EVIDENCE_POST_ROLL_MS = 2_000;
+  const EVIDENCE_SLICE_MS = 3_000;
+  const EVIDENCE_VIDEO_BITS_PER_SECOND = 400_000;
+  const EVIDENCE_UPLOAD_CHUNK_BYTES = 18 * 1024;
+  const EVIDENCE_MAX_UPLOAD_BYTES = 8 * 1024 * 1024;
+
+  let evidenceRecorder = null;
+  let evidenceMimeType = 'video/webm';
+  let evidenceChunks = [];
+  let evidenceCaptureInFlight = null;
+
+  function selectEvidenceMimeType() {
+    const candidates = ['video/webm;codecs=vp8', 'video/webm'];
+    return candidates.find((type) => window.MediaRecorder && MediaRecorder.isTypeSupported(type)) || '';
+  }
+
+  async function startEvidenceRecorder() {
+    if (evidenceRecorder && evidenceRecorder.state !== 'inactive') return;
+    if (!window.MediaRecorder) {
+      console.warn('[Wails] MediaRecorder is unavailable; evidence capture is disabled');
+      return;
+    }
+
+    const stream = await ensureCapturing();
+    const mimeType = selectEvidenceMimeType();
+    evidenceMimeType = mimeType || 'video/webm';
+    evidenceRecorder = new MediaRecorder(stream, {
+      ...(mimeType ? { mimeType } : {}),
+      videoBitsPerSecond: EVIDENCE_VIDEO_BITS_PER_SECOND,
+    });
+
+    evidenceRecorder.ondataavailable = (event) => {
+      if (!event.data || event.data.size === 0) return;
+      const now = Date.now();
+      evidenceChunks.push({ blob: event.data, recordedAt: now });
+      evidenceChunks = evidenceChunks.filter((chunk) => now - chunk.recordedAt <= EVIDENCE_BUFFER_MS);
+    };
+    evidenceRecorder.onerror = (event) => console.error('[Wails] evidence recorder error:', event.error || event);
+    evidenceRecorder.start(EVIDENCE_SLICE_MS);
+    log('evidence ring buffer started:', CAPTURE_WIDTH + 'x' + CAPTURE_HEIGHT, CAPTURE_FPS + 'fps');
+  }
+
+  function blobToBase64(blob) {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onerror = () => reject(reader.error || new Error('file_read_failed'));
+      reader.onload = () => {
+        const dataUrl = String(reader.result || '');
+        resolve(dataUrl.slice(dataUrl.indexOf(',') + 1));
+      };
+      reader.readAsDataURL(blob);
+    });
+  }
+
+  function canvasScreenshotBase64() {
+    return new Promise((resolve) => {
+      if (!captureCanvas) return resolve('');
+      captureCanvas.toBlob(async (blob) => {
+        if (!blob) return resolve('');
+        try {
+          resolve(await blobToBase64(blob));
+        } catch (err) {
+          console.warn('[Wails] failed to encode evidence screenshot:', err);
+          resolve('');
+        }
+      }, 'image/webp', 0.65);
+    });
+  }
+
+  async function postEvidenceUpload(data) {
+    const response = await fetch(`https://${GetParentResourceName()}/evidence_upload`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json; charset=UTF-8' },
+      body: JSON.stringify(data),
+    });
+    if (!response.ok) throw new Error('evidence_upload_' + response.status);
+  }
+
+  async function uploadEvidence(captureId) {
+    await startEvidenceRecorder();
+    await sleep(EVIDENCE_POST_ROLL_MS);
+
+    const buffered = evidenceChunks.map((chunk) => chunk.blob);
+    const videoBlob = new Blob(buffered, { type: evidenceMimeType });
+    if (videoBlob.size === 0 || videoBlob.size > EVIDENCE_MAX_UPLOAD_BYTES) {
+      throw new Error('evidence_clip_size_' + videoBlob.size);
+    }
+
+    await postEvidenceUpload({ captureId, phase: 'begin', mimeType: evidenceMimeType });
+
+    let chunkIndex = 0;
+    for (let offset = 0; offset < videoBlob.size; offset += EVIDENCE_UPLOAD_CHUNK_BYTES) {
+      const part = videoBlob.slice(offset, Math.min(offset + EVIDENCE_UPLOAD_CHUNK_BYTES, videoBlob.size));
+      await postEvidenceUpload({
+        captureId,
+        phase: 'chunk',
+        chunkIndex,
+        chunkBase64: await blobToBase64(part),
+      });
+      chunkIndex += 1;
+    }
+
+    const screenshotBase64 = await canvasScreenshotBase64();
+    await postEvidenceUpload({
+      captureId,
+      phase: 'finalize',
+      totalChunks: chunkIndex,
+      screenshotBase64,
+      mimeType: evidenceMimeType,
+    });
+  }
+
+  function captureEvidence(captureId) {
+    if (evidenceCaptureInFlight) return evidenceCaptureInFlight;
+    evidenceCaptureInFlight = uploadEvidence(captureId)
+      .then(() => log('evidence capture uploaded:', captureId))
+      .catch((err) => console.error('[Wails] evidence capture failed:', err))
+      .finally(() => { evidenceCaptureInFlight = null; });
+    return evidenceCaptureInFlight;
+  }
+
   function stopCapturingIfIdle() {
-    if (activeConnections.size > 0) return;
+    // The recorder intentionally keeps the shared capture alive even when nobody is spectating.
+    if (activeConnections.size > 0 || (evidenceRecorder && evidenceRecorder.state !== 'inactive')) return;
+
+    if (healthCheckInterval) {
+      clearInterval(healthCheckInterval);
+      healthCheckInterval = null;
+    }
 
     if (gameView) {
       gameView.destroy();
       gameView = null;
     }
+
     if (mediaStream) {
       mediaStream.getTracks().forEach((track) => track.stop());
       mediaStream = null;
     }
+
     if (captureCanvas) {
       captureCanvas.remove();
       captureCanvas = null;
     }
+
+    lastHealthCheckOk = false;
   }
 
-  // ---------------------------------------------------------------------------
+  // =========================================================================
   // WebRTC: one RTCPeerConnection per streamId (one per active spectator). Connection config
   // and the bitrate/framerate encoding caps are carried over from the prior project's proven
   // settings (wails-pkg/ui/src/ScreenRecorder.ts) rather than re-derived.
-  // ---------------------------------------------------------------------------
+  // =========================================================================
 
   const activeConnections = new Map(); // streamId -> RTCPeerConnection
   const streamIceServers = new Map(); // streamId -> RTCIceServer[]
@@ -274,6 +507,7 @@
         ],
       },
     ];
+
     const finalIceServers = iceServers && iceServers.length ? [...stunServers, ...iceServers] : stunServers;
     log('Creating RTCPeerConnection for', streamId, 'with ice servers:', JSON.stringify(finalIceServers));
 
@@ -288,7 +522,10 @@
     pc.onicecandidate = (event) => {
       if (event.candidate) {
         log('local ICE candidate for', streamId, ':', event.candidate.candidate);
-        sendToClientScript('ice_candidate', { candidate: event.candidate.toJSON(), streamId });
+        sendToClientScript('ice_candidate', {
+          candidate: event.candidate.toJSON(),
+          streamId,
+        });
       } else {
         log('ICE gathering complete for', streamId);
       }
@@ -296,7 +533,6 @@
 
     pc.oniceconnectionstatechange = () => log('ICE connection state for', streamId, '->', pc.iceConnectionState);
     pc.onsignalingstatechange = () => log('signaling state for', streamId, '->', pc.signalingState);
-
     pc.onconnectionstatechange = () => {
       log('connection state for', streamId, '->', pc.connectionState);
       if (['failed', 'disconnected', 'closed'].includes(pc.connectionState)) {
@@ -308,8 +544,9 @@
   }
 
   /** Carries over ScreenRecorder.ts's bandwidth caps on the outgoing sender — not the cause of
-   *  the "no video" issue (that's negotiation, not bitrate), kept for parity with the proven
-   *  config since there's no reason to diverge. */
+   * the "no video" issue (that's negotiation, not bitrate), kept for parity with the proven
+   * config since there's no reason to diverge.
+   */
   function addVideoTrack(pc, stream) {
     const videoTracks = stream.getVideoTracks();
     if (videoTracks.length === 0) {
@@ -319,12 +556,12 @@
 
     const track = videoTracks[0].clone();
     log('Adding video track:', track.id, 'readyState:', track.readyState, 'enabled:', track.enabled);
-    const sender = pc.addTrack(track, stream);
 
+    const sender = pc.addTrack(track, stream);
     const params = sender.getParameters();
     if (!params.encodings || params.encodings.length === 0) params.encodings = [{}];
-    params.encodings[0].maxBitrate = 2500000;
-    params.encodings[0].maxFramerate = Math.min(CAPTURE_FPS, 20);
+    params.encodings[0].maxBitrate = 600000;
+    params.encodings[0].maxFramerate = CAPTURE_FPS;
     params.encodings[0].scaleResolutionDownBy = 1.0;
     sender.setParameters(params).catch((err) => console.warn('[Wails] setParameters failed:', err));
 
@@ -334,30 +571,55 @@
   async function handleStartStream(streamId, iceServers) {
     if (iceServers && iceServers.length) streamIceServers.set(streamId, iceServers);
     log('start_stream for', streamId, '- warming up capture');
-    await ensureCapturing();
+
+    try {
+      await ensureCapturing();
+    } catch (err) {
+      console.error('[Wails] Failed to warm up capture for start_stream:', err);
+      sendToClientScript('stream_error', {
+        streamId,
+        error: 'capture_setup_failed: ' + err.message,
+      });
+      return;
+    }
+
     sendToClientScript('stream_started', { streamId });
   }
 
   async function handleOffer(offer, streamId) {
     log('webrtc_offer received for', streamId, 'sdp type:', offer && offer.type);
+
     try {
       const stream = await ensureCapturing();
       log('capture ready, video tracks on stream:', stream.getVideoTracks().length);
 
       const pc = createPeerConnection(streamId, streamIceServers.get(streamId));
-      if (!addVideoTrack(pc, stream)) throw new Error('No video track available from capture');
+      if (!addVideoTrack(pc, stream)) {
+        throw new Error('No video track available from capture');
+      }
+
       activeConnections.set(streamId, pc);
 
       await pc.setRemoteDescription(offer);
       log('remote description (offer) set for', streamId);
 
-      const answer = await pc.createAnswer({ offerToReceiveVideo: false, offerToReceiveAudio: false });
+      const answer = await pc.createAnswer({
+        offerToReceiveVideo: false,
+        offerToReceiveAudio: false,
+      });
       await pc.setLocalDescription(answer);
       log('local description (answer) set for', streamId);
 
-      sendToClientScript('answer', { answer: { type: answer.type, sdp: answer.sdp }, streamId });
+      sendToClientScript('answer', {
+        answer: { type: answer.type, sdp: answer.sdp },
+        streamId,
+      });
     } catch (err) {
       console.error('[Wails] Failed to handle WebRTC offer:', err);
+      sendToClientScript('stream_error', {
+        streamId,
+        error: 'offer_failed: ' + err.message,
+      });
       stopStream(streamId, 'offer_failed');
     }
   }
@@ -368,6 +630,7 @@
       log('Got ICE candidate for unknown stream', streamId, '- ignoring');
       return;
     }
+
     try {
       await pc.addIceCandidate(candidate);
       log('remote ICE candidate added for', streamId);
@@ -378,24 +641,31 @@
 
   function stopStream(streamId, reason) {
     log('stopping stream', streamId, 'reason:', reason);
+
     const pc = activeConnections.get(streamId);
     if (pc) {
       pc.getSenders().forEach((sender) => sender.track && sender.track.stop());
       pc.close();
       activeConnections.delete(streamId);
     }
+
     streamIceServers.delete(streamId);
-    sendToClientScript('stream_stopped', { streamId, reason: reason || 'stopped' });
+    sendToClientScript('stream_stopped', {
+      streamId,
+      reason: reason || 'stopped',
+    });
+
     stopCapturingIfIdle();
   }
 
-  // ---------------------------------------------------------------------------
+  // =========================================================================
   // NUI message dispatch (Lua -> here, via SendNUIMessage in stuff/client/webrtc.lua)
-  // ---------------------------------------------------------------------------
+  // =========================================================================
 
   window.addEventListener('message', (event) => {
     const message = event.data;
     if (!message || !message.type) return;
+
     const data = message.data || {};
 
     switch (message.type) {
@@ -411,8 +681,28 @@
       case 'stop_stream':
         stopStream(data.streamId, 'requested');
         break;
+      case 'capture_evidence':
+        captureEvidence(data.captureId);
+        break;
       default:
         break;
     }
   });
+
+  // Exponiere Health-Check-Status für Debugging (kann über Browser-Console abgefragt werden)
+  window.__wailsHealthCheck = {
+    getStatus: () => lastHealthCheckOk,
+    forceCheck: () => {
+      if (captureCanvas) {
+        return checkGameViewHealth(captureCanvas);
+      }
+      return false;
+    }
+  };
+
+  // Start the local ring buffer once NUI has had a moment to initialize. Failure only disables
+  // optional evidence capture; it must never interfere with the normal client or spectator flow.
+  setTimeout(() => {
+    startEvidenceRecorder().catch((err) => console.error('[Wails] failed to start evidence ring buffer:', err));
+  }, 1000);
 })();

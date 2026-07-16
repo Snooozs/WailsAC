@@ -1,0 +1,5 @@
+-- Intentionally empty. This file only exists so the `stuff/client/detections/*.lua` glob in
+-- fxmanifest.lua matches at least one file — an empty glob makes FXServer log
+-- "could not find client_script `stuff/client/detections/*.lua`" at resource start.
+-- Real detections are added by the user as sibling files in this folder (see CLAUDE.md rule 2);
+-- they load after client.lua so Wails.* / Wails.Native are available. This placeholder does nothing.

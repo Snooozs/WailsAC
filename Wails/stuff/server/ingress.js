@@ -1,66 +1,80 @@
-// Server-side Node runtime (FiveM runs server_scripts ending in .js under a built-in Node VM).
-// Talks to the Panel's ingress-api: a bare, unauthenticated-looking HTTP auth call — no license
-// key, no secret — that the ingress-api resolves to a License purely by this request's source
-// IP (set once in the Panel's Server-IP card). Gets back a short-lived session token, which is
-// then spent opening a WebSocket — from then on the open socket IS the credential, no
-// per-message signing. See Root-CLAUDE.md for the full design and why. Nothing to configure in
-// server.cfg beyond wails_ingress_url.
-//
-// IMPORTANT: exported functions do NOT return their result as a promise for Lua to Await.
-// FXServer's Lua<->JS export bridge was confirmed unreliable for anything that settles
-// asynchronously across tick boundaries — not just rejections (first found: a rejected promise
-// came back to Citizen.Await() as a plain `nil` instead of throwing) but even a *resolved*
-// promise: a full trace (auth HTTP round-trip + WebSocket handshake, both genuinely completing
-// and logging success on this side) still came back as `nil` in Lua. Root cause unconfirmed
-// (can't execute FXServer's runtime directly), but empirically: don't trust the export's return
-// value for anything that isn't synchronous.
-//
-// Fix: exported functions fire the async work and, once it settles, deliver the result via
-// `TriggerEvent('wails:internal:result', requestId, json)` — the same event bus Lua resources
-// use for everything else (RegisterServerEvent/AddEventHandler), which is the actually
-// battle-tested cross-runtime primitive in FXServer, unlike promise-return marshaling. Lua's
-// main.lua pairs each call with a requestId and a `promise.new()` it resolves from its own
-// `AddEventHandler('wails:internal:result', ...)`, with a timeout fallback. Always resolve the
-// TriggerEvent payload with `{ ok: true, ...data }` / `{ ok: false, error }` — Lua checks `.ok`.
-//
-// Also assumes the Node runtime FiveM embeds has a global `WebSocket` (standard since Node 22,
-// available earlier behind a flag). If server startup logs "WebSocket is not defined", this
-// runtime is older than that and this file needs a hand-rolled WS client over net/tls instead.
-
 const http = require('http');
 const https = require('https');
 
-const ingressUrl = GetConvar('wails_ingress_url', 'http://localhost:3002');
+// =============================================================================
+// WebSocket-Polyfill für Node.js (FiveM-Umgebung)
+// =============================================================================
+// FiveM's Node.js-Instanz hat kein natives WebSocket. Das ws-Paket muss
+// entweder global installiert oder als lokale Abhängigkeit mitgeliefert werden.
+// Fallback: Wenn kein ws gefunden wird, wird ein Fehler geworfen – aber mit
+// einer aussagekräftigen Meldung statt eines stummen Absturzes.
+// =============================================================================
+let WebSocket;
+try {
+    // Versuche, das ws-Paket zu laden (entweder global oder aus node_modules)
+    WebSocket = require('ws');
+} catch (e) {
+    // Fallback: Prüfe, ob ein globales WebSocket existiert (z.B. in manchen
+    // FiveM-Builds oder wenn es manuell gesetzt wurde)
+    if (typeof global.WebSocket === 'function') {
+        WebSocket = global.WebSocket;
+    } else {
+        // Kein WebSocket verfügbar – logge einen klaren Fehler und beende
+        // den Prozess nicht, aber mache die exports unbrauchbar.
+        console.error('[Wails/ingress.js] CRITICAL: WebSocket not available. Please install ws package: npm install ws');
+        // Wir definieren einen Dummy, der bei Aufruf einen Fehler wirft
+        WebSocket = function() {
+            throw new Error('WebSocket not available. Install ws package.');
+        };
+    }
+}
+
+// Hardcoded, NOT a convar — customers only ever receive the pre-built, obfuscated resource, so the
+// ingress endpoint is baked in at build time (no server.cfg knob to fat-finger or tamper with).
+// CHANGE THIS to the production ingress URL before building the customer zip. localhost is for
+// local development only.
+const ingressUrl = 'http://localhost:3002';
 const wsUrl = ingressUrl.replace(/^http/, 'ws');
 
 let socket = null;
-let sessionInfo = null; // { serverName, configuration }
-const pendingByType = new Map(); // type -> [resolve, ...] (FIFO per type)
+let sessionInfo = null;
+const pendingByType = new Map();
 
-/** console.log/error print straight to the FXServer console — unlike anything returned to Lua,
- *  these bypass the Lua<->JS export bridge entirely, so they're the ground truth for what's
- *  actually happening on this side, independent of whatever main.lua ends up seeing. */
+// =============================================================================
+// Logging — console.log, NOT print. FXServer's server-side Node exposes a global `print`, but
+// calling it here hard-crashed the Node host (SIGSEGV) on the first log() during connect();
+// console.log is the safe, correct sink. This is transport-layer detail, so it's gated behind
+// DEV_MODE: in the shipping consumer view (DEV_MODE=false) ingress.js is silent and server.lua
+// prints the clean operator status. server.lua pushes its DEV flag here at boot via
+// wailsSetLogMode, so the whole resource has a single logging switch.
+// =============================================================================
+let DEV_MODE = false;
+
 function log(...args) {
-    console.log('[Wails/ingress.js]', ...args);
+    if (DEV_MODE) console.log('[Wails/ingress.js]', ...args);
 }
+
+exports('wailsSetLogMode', (dev) => { DEV_MODE = !!dev; });
 
 process.on('unhandledRejection', (err) => log('UNHANDLED REJECTION:', err && err.stack || err));
 process.on('uncaughtException', (err) => log('UNCAUGHT EXCEPTION:', err && err.stack || err));
 
-/** Guarantees a promise settles within `ms`, so a hang anywhere downstream (e.g. a WebSocket that
- *  never opens) turns into a clear, visible rejection instead of leaving main.lua's
- *  Citizen.Await() waiting on something that never resolves. */
 function withTimeout(promise, ms, label) {
     return new Promise((resolve, reject) => {
         const timer = setTimeout(() => reject(new Error(`${label}_timeout after ${ms}ms`)), ms);
         promise.then(
-            (v) => { clearTimeout(timer); resolve(v); },
-            (e) => { clearTimeout(timer); reject(e); }
+            (v) => {
+                clearTimeout(timer);
+                resolve(v);
+            },
+            (e) => {
+                clearTimeout(timer);
+                reject(e);
+            }
         );
     });
 }
 
-/** Wraps a promise-returning function so it always resolves — see file header. */
 function safe(promise) {
     return promise.then(
         (data) => ({ ok: true, ...(data && typeof data === 'object' ? data : { data }) }),
@@ -75,31 +89,42 @@ function authRequest(version) {
         const body = JSON.stringify(serverName ? { version, serverName } : { version });
         const url = new URL('/auth', ingressUrl);
         const transport = url.protocol === 'https:' ? https : http;
-
         const req = transport.request(
             url,
-            { method: 'POST', headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) } },
+            {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/json',
+                    'Content-Length': Buffer.byteLength(body)
+                }
+            },
             (res) => {
                 let raw = '';
-                res.on('data', (chunk) => { raw += chunk; });
+                res.on('data', (chunk) => {
+                    raw += chunk;
+                });
                 res.on('end', () => {
                     log('auth: response', res.statusCode, raw);
                     let parsed = null;
-                    try { parsed = JSON.parse(raw); } catch (e) { /* leave null */ }
-
+                    try {
+                        parsed = JSON.parse(raw);
+                    } catch (e) {
+                        /* leave null */
+                    }
                     if (res.statusCode >= 200 && res.statusCode < 300 && parsed) {
                         resolve(parsed);
                     } else {
                         const detail = parsed && parsed.error ? parsed.error : raw;
-                        const ipHint = parsed && parsed.callerIp
-                            ? ` (this server's IP: ${parsed.callerIp} — set it on the license in the Panel)`
-                            : '';
+                        const ipHint = parsed && parsed.callerIp ? ` (this server's IP: ${parsed.callerIp} — set it on the license in the Panel)` : '';
                         reject(new Error(`auth failed: ${detail}${ipHint}`));
                     }
                 });
             }
         );
-        req.on('error', (err) => { log('auth: request error', err); reject(err); });
+        req.on('error', (err) => {
+            log('auth: request error', err);
+            reject(err);
+        });
         req.write(body);
         req.end();
     });
@@ -117,6 +142,15 @@ function send(type, payload) {
     });
 }
 
+// Evidence chunks are deliberately fire-and-forget: the WebSocket keeps frame order, while the
+// finalization request below waits for ingress to flush the whole capture to disk and returns its
+// protected Panel URL. Waiting on every 18KB chunk would stall the FiveM event loop for seconds.
+function sendUnacknowledged(type, payload) {
+    if (!socket || socket.readyState !== 1 /* OPEN */) return false;
+    socket.send(JSON.stringify({ type, payload }));
+    return true;
+}
+
 function settlePending(type, ok, value) {
     const queue = pendingByType.get(type);
     if (!queue || queue.length === 0) return;
@@ -124,11 +158,6 @@ function settlePending(type, ok, value) {
     resolve(ok ? { data: value } : Promise.reject(new Error(value)));
 }
 
-/**
- * Full session bootstrap: HTTP auth (IP-pinned) -> WebSocket connect with the returned
- * session token. Resolves with { serverName, configuration, latestVersion } once connected, or
- * rejects — wrapped by safe() before being exported. Call again to reconnect after a drop.
- */
 function connect(version) {
     return authRequest(version).then((auth) => {
         log('auth ok, session token acquired, opening websocket', `${wsUrl}/ws?sessionToken=...`);
@@ -137,7 +166,7 @@ function connect(version) {
             try {
                 ws = new WebSocket(`${wsUrl}/ws?sessionToken=${auth.sessionToken}`);
             } catch (err) {
-                log('failed to construct WebSocket (global WebSocket may not exist on this Node runtime):', err);
+                log('failed to construct WebSocket:', err);
                 reject(err);
                 return;
             }
@@ -145,7 +174,9 @@ function connect(version) {
             const onFirstMessage = (event) => {
                 log('websocket: first message', event.data);
                 let message;
-                try { message = JSON.parse(event.data); } catch (e) {
+                try {
+                    message = JSON.parse(event.data);
+                } catch (e) {
                     reject(new Error(`first message not JSON: ${event.data}`));
                     return;
                 }
@@ -153,9 +184,16 @@ function connect(version) {
                     reject(new Error(`unexpected first message: ${message.type}`));
                     return;
                 }
-                sessionInfo = { serverName: message.serverName, configuration: message.configuration };
+                sessionInfo = {
+                    serverName: message.serverName,
+                    configuration: message.configuration
+                };
                 socket = ws;
-                resolve({ serverName: sessionInfo.serverName, configuration: sessionInfo.configuration, latestVersion: auth.latestVersion });
+                resolve({
+                    serverName: sessionInfo.serverName,
+                    configuration: sessionInfo.configuration,
+                    latestVersion: auth.latestVersion
+                });
             };
 
             ws.addEventListener('open', () => log('websocket: open event fired'), { once: true });
@@ -174,11 +212,6 @@ function connect(version) {
                 } else if (message.type.endsWith(':ack')) {
                     settlePending(message.type.slice(0, -4), true, message.data);
                 } else {
-                    // Not a reply to anything we sent — a server-initiated push (e.g. WebRTC
-                    // signaling: browser -> FiveM). Forward into Lua the same way results are
-                    // delivered (TriggerEvent, since the export-return bridge is unreliable —
-                    // see file header), just without a requestId since nothing here is awaiting
-                    // a specific reply. Lua listens via AddEventHandler('wails:push:<type>', ...).
                     log('push message received:', message.type);
                     TriggerEvent('wails:push:' + message.type, JSON.stringify(message));
                 }
@@ -196,14 +229,47 @@ function connect(version) {
     });
 }
 
-/** Fires `promise`'s eventual outcome back to Lua over the event bus instead of via the
- *  export's return value — see file header for why. `requestId` is whatever Lua passed in;
- *  it's just echoed back so main.lua's awaitResult() can match the reply to the right waiter. */
+function deliverResult(requestId, result) {
+    TriggerEvent('wails:internal:result', requestId, JSON.stringify(result));
+}
+
 function deliver(requestId, promise) {
-    safe(promise).then((result) => {
-        log('delivering result for', requestId, JSON.stringify(result));
-        TriggerEvent('wails:internal:result', requestId, JSON.stringify(result));
-    });
+    safe(promise).then((result) => deliverResult(requestId, result));
+}
+
+// =============================================================================
+// Auto-Updater: Ed25519-Signaturprüfung des Update-Bundles (Node crypto — Lua hat keine)
+// =============================================================================
+// This is the entire security boundary of the auto-updater: an unsigned or tampered bundle must
+// never reach Lua's SaveResourceFile, since a bypassed check here is remote code execution on
+// every customer server. The public key is the Panel's signing key — fixed, embedded, never
+// fetched over the network (fetching it would just move the trust problem, not solve it).
+const crypto = require('crypto');
+
+const WAILS_UPDATE_PUBLIC_KEY = `-----BEGIN PUBLIC KEY-----
+MCowBQYDK2VwAyEA9+McK+w8o7iH9XdclHLBxvL5lvi9Yz0KVcz/QT5aFSw=
+-----END PUBLIC KEY-----`;
+
+// Must reproduce the Panel's signing bytes byte-for-byte: sort files by path, keep only
+// {path, contentBase64} per file (in that key order), then JSON.stringify({version, files})
+// (in that key order too). Node's JSON.stringify preserves object insertion order, so the object
+// literals below are built in the exact order the signer used.
+function canonicalUpdateBytes(version, files) {
+    const sortedFiles = files
+        .slice()
+        .sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0))
+        .map((f) => ({ path: f.path, contentBase64: f.contentBase64 }));
+    return Buffer.from(JSON.stringify({ version, files: sortedFiles }));
+}
+
+function verifyBundle(bundle) {
+    try {
+        const canonicalBytes = canonicalUpdateBytes(bundle.version, bundle.files);
+        return crypto.verify(null, canonicalBytes, WAILS_UPDATE_PUBLIC_KEY, Buffer.from(bundle.signature, 'base64'));
+    } catch (e) {
+        log('verifyBundle: error verifying signature:', e);
+        return false;
+    }
 }
 
 exports('wailsConnect', (version, requestId) => deliver(requestId, withTimeout(connect(version), 10000, 'connect')));
@@ -211,10 +277,73 @@ exports('wailsIsConnected', () => socket !== null && socket.readyState === 1);
 exports('wailsHeartbeat', (isOnline, playerCount, maxSlots, version, requestId) =>
     deliver(requestId, withTimeout(send('heartbeat', { isOnline, playerCount, maxSlots, version }), 10000, 'heartbeat'))
 );
-exports('wailsSyncPlayers', (playersJson, requestId) => deliver(requestId, withTimeout(send('players', { players: JSON.parse(playersJson) }), 10000, 'players')));
-exports('wailsSyncLiveState', (playersJson, requestId) => deliver(requestId, withTimeout(send('playerState', { players: JSON.parse(playersJson) }), 10000, 'playerState')));
-exports('wailsSyncWebrtcEvent', (eventJson, requestId) => deliver(requestId, withTimeout(send('webrtcClientEvent', JSON.parse(eventJson)), 10000, 'webrtcClientEvent')));
-exports('wailsReportBan', (banJson, requestId) => deliver(requestId, withTimeout(send('ban', JSON.parse(banJson)), 10000, 'ban')));
-exports('wailsFetchBans', (requestId) => deliver(requestId, withTimeout(send('getBans'), 10000, 'getBans')));
-exports('wailsReportLogs', (logsJson, requestId) => deliver(requestId, withTimeout(send('logs', { logs: JSON.parse(logsJson) }), 10000, 'logs')));
-exports('wailsBlacklist', (reason, requestId) => deliver(requestId, withTimeout(send('blacklist', { reason }), 10000, 'blacklist')));
+exports('wailsSyncPlayers', (playersJson, requestId) =>
+    deliver(requestId, withTimeout(send('players', { players: JSON.parse(playersJson) }), 10000, 'players'))
+);
+exports('wailsSyncLiveState', (playersJson, requestId) =>
+    deliver(requestId, withTimeout(send('playerState', { players: JSON.parse(playersJson) }), 10000, 'playerState'))
+);
+exports('wailsEvidenceStart', (payloadJson) => sendUnacknowledged('evidenceStart', JSON.parse(payloadJson)));
+exports('wailsEvidenceChunk', (payloadJson) => sendUnacknowledged('evidenceChunk', JSON.parse(payloadJson)));
+exports('wailsEvidenceFinalize', (payloadJson, requestId) =>
+    deliver(requestId, withTimeout(send('evidenceFinalize', JSON.parse(payloadJson)), 15000, 'evidenceFinalize'))
+);
+exports('wailsSyncWebrtcEvent', (eventJson, requestId) =>
+    deliver(requestId, withTimeout(send('webrtcClientEvent', JSON.parse(eventJson)), 10000, 'webrtcClientEvent'))
+);
+exports('wailsReportBan', (banJson, requestId) =>
+    deliver(requestId, withTimeout(send('ban', JSON.parse(banJson)), 10000, 'ban'))
+);
+exports('wailsFetchBans', (requestId) =>
+    deliver(requestId, withTimeout(send('getBans'), 10000, 'getBans'))
+);
+exports('wailsReportLogs', (logsJson, requestId) =>
+    deliver(requestId, withTimeout(send('logs', { logs: JSON.parse(logsJson) }), 10000, 'logs'))
+);
+exports('wailsReportHealth', (healthJson, requestId) =>
+    deliver(requestId, withTimeout(send('healthReport', JSON.parse(healthJson)), 10000, 'healthReport'))
+);
+// Native-watch reports (see server.lua's native-watch section) — both client-relayed value changes
+// and server-side client/server mismatch alerts flow through this one export.
+exports('wailsReportNativeWatch', (payloadJson, requestId) =>
+    deliver(requestId, withTimeout(send('nativeWatch', JSON.parse(payloadJson)), 10000, 'nativeWatch'))
+);
+exports('wailsBlacklist', (reason, requestId) =>
+    deliver(requestId, withTimeout(send('blacklist', { reason }), 10000, 'blacklist'))
+);
+
+// Deliberately NOT using deliver()/safe() here: an invalid signature is a successful round-trip
+// (the Panel answered fine), not a rejected promise, so it needs its own { ok: false, error }
+// shape rather than safe()'s generic resolve/reject mapping — and the files must never be handed
+// to Lua unless verifyBundle() returned true.
+exports('wailsGetUpdate', (currentVersion, requestId) => {
+    withTimeout(send('getUpdate', { currentVersion }), 15000, 'getUpdate').then(
+        (ack) => {
+            try {
+                const data = ack && ack.data;
+                if (!data || data.upToDate) {
+                    deliverResult(requestId, { ok: true, upToDate: true });
+                    return;
+                }
+                const bundle = data.bundle;
+                if (!bundle || !verifyBundle(bundle)) {
+                    log('wailsGetUpdate: bundle signature verification FAILED, rejecting update');
+                    deliverResult(requestId, { ok: false, error: 'bundle signature verification failed' });
+                    return;
+                }
+                // Verified above over the base64 form — only decode to text now that it's trusted.
+                const files = bundle.files.map((f) => ({
+                    path: f.path,
+                    content: Buffer.from(f.contentBase64, 'base64').toString('utf8')
+                }));
+                deliverResult(requestId, { ok: true, upToDate: false, version: bundle.version, files });
+            } catch (e) {
+                log('wailsGetUpdate: error processing update response:', e);
+                deliverResult(requestId, { ok: false, error: (e && e.message) || String(e) });
+            }
+        },
+        (err) => {
+            deliverResult(requestId, { ok: false, error: (err && err.message) || String(err) });
+        }
+    );
+});
