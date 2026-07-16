@@ -51,6 +51,23 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   return res.json();
 }
 
+// Sibling to `request()` for multipart/form-data bodies (file uploads) — a plain JSON fetch
+// helper can't carry a File, and setting Content-Type by hand would drop the multipart
+// boundary the browser generates, so this intentionally omits the header entirely.
+async function requestMultipart<T>(path: string, formData: FormData): Promise<T> {
+  const res = await fetch(`${API_URL}/api${path}`, {
+    method: "POST",
+    credentials: "include",
+    body: formData,
+  });
+  if (res.status === 204) return undefined as T;
+  if (!res.ok) {
+    const body = await res.json().catch(() => ({}));
+    throw new ApiError(res.status, body.error ?? res.statusText);
+  }
+  return res.json();
+}
+
 // ---------------------------------------------------------------------------
 // Licenses / Servers
 // ---------------------------------------------------------------------------
@@ -70,7 +87,7 @@ export async function getLicense(id: string): Promise<License | null> {
 
 export async function updateLicenseSettings(
   id: string,
-  settings: { serverName?: string; serverIp?: string }
+  settings: { serverName?: string; serverIp?: string; appealDiscordUrl?: string }
 ): Promise<License> {
   return request(`/licenses/${id}`, { method: "PATCH", body: JSON.stringify(settings) });
 }
@@ -86,6 +103,27 @@ export async function getServerInfo(licenseId: string): Promise<ServerInfo | nul
 
 export async function getServerMetrics(licenseId: string): Promise<ServerMetricPoint[]> {
   return request(`/licenses/${licenseId}/metrics`);
+}
+
+// Health/self-check status (see Wails/CLAUDE.md's invoker/anti-tamper reporting) — not part of
+// @wails/types since it's a Panel-computed view (onLatest/allPassed derived server-side from
+// ServerInfo.health + the latest Version), not a stored shape shared with the FiveM client.
+export type ServerHealth = {
+  licenseId: string;
+  version: string | null;
+  onLatest: boolean;
+  checks: Record<string, boolean>;
+  allPassed: boolean;
+  lastActiveAt: string;
+};
+
+export async function getServerHealth(licenseId: string): Promise<ServerHealth | null> {
+  try {
+    return await request(`/licenses/${licenseId}/health`);
+  } catch (e) {
+    if (e instanceof ApiError && e.status === 404) return null;
+    throw e;
+  }
 }
 
 export async function getGlobalStats(): Promise<GlobalStats> {
@@ -126,6 +164,30 @@ export async function getPlayer(id: string): Promise<Player | null> {
 
 export async function getLivePlayers(licenseId: string): Promise<LivePlayerState[]> {
   return request(`/licenses/${licenseId}/live-players`);
+}
+
+// Bans a currently-connected player straight off the live list (FXServer server-side player id,
+// not a Player/Ban record id) — see apps/server/src/routes/live-players.ts.
+export async function banLivePlayer(input: { licenseId: string; serverId: number; reason: string }): Promise<void> {
+  await request(`/licenses/${input.licenseId}/live-players/${input.serverId}/ban`, {
+    method: "POST",
+    body: JSON.stringify({ reason: input.reason }),
+  });
+}
+
+// Wails-staff-only diagnostic toggle (native value watcher, see Wails/CLAUDE.md) — works on ANY
+// license, not just ones the caller owns (backed by apps/server's requireAdmin chain, not the
+// per-license ownership check other /licenses/:id routes use). Live changes arrive over the
+// existing per-license WS channel as `player:nativeWatch` (see use-live-channel.ts).
+export async function toggleNativeWatch(input: {
+  licenseId: string;
+  serverId: number;
+  enabled: boolean;
+}): Promise<void> {
+  await request(`/admin/licenses/${input.licenseId}/native-watch`, {
+    method: "POST",
+    body: JSON.stringify({ serverId: input.serverId, enabled: input.enabled }),
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -339,6 +401,14 @@ export async function createVersion(input: { version: string; changelog: string 
   return request("/admin/versions", { method: "POST", body: JSON.stringify(input) });
 }
 
+export async function uploadVersionBundle(input: { version: string; changelog: string; bundle: File }): Promise<Version> {
+  const formData = new FormData();
+  formData.append("version", input.version);
+  formData.append("changelog", input.changelog);
+  formData.append("bundle", input.bundle);
+  return requestMultipart("/admin/versions/bundle", formData);
+}
+
 // ---------------------------------------------------------------------------
 // Coupons (admin)
 // ---------------------------------------------------------------------------
@@ -427,6 +497,34 @@ export type SystemMetrics = {
 
 export async function getSystemMetrics(): Promise<SystemMetrics> {
   return request("/admin/system-metrics");
+}
+
+// Server-health aggregate (admin-only) — see ServerHealth above for the per-license shape this
+// is built from; `servers` here additionally carries display fields (serverName/playerCount/
+// lastActiveAt) the admin table needs that a single-license health check doesn't.
+export type ServerHealthEntry = {
+  licenseId: string;
+  serverName: string | null;
+  version: string | null;
+  onLatest: boolean;
+  checks: Record<string, boolean>;
+  allPassed: boolean;
+  playerCount: number;
+  lastActiveAt: string;
+};
+
+export type ServerHealthOverview = {
+  latestVersion: string | null;
+  total: number;
+  onLatest: number;
+  outdated: number;
+  allPassed: number;
+  failing: number;
+  servers: ServerHealthEntry[];
+};
+
+export async function getServerHealthOverview(): Promise<ServerHealthOverview> {
+  return request("/admin/server-health");
 }
 
 // ---------------------------------------------------------------------------

@@ -41,27 +41,27 @@ export function useStreamViewer(licenseId: string, playerId: number, enabled: bo
 
     function onAnswer(event: Event) {
       const detail = (event as CustomEvent).detail;
-      log("received webrtc:answer for", detail.streamId, "(waiting for", streamIdRef.current, ")");
-      if (detail.streamId !== streamIdRef.current || !pcRef.current) return;
+      log("received webrtc:answer for", detail.data.streamId, "(waiting for", streamIdRef.current, ")");
+      if (detail.data.streamId !== streamIdRef.current || !pcRef.current) return;
       pcRef.current
-        .setRemoteDescription(detail.answer)
+        .setRemoteDescription(detail.data.answer as RTCSessionDescriptionInit)
         .then(() => log("remote description (answer) set"))
         .catch((err) => console.error("[Wails/stream-viewer] Failed to set remote description:", err));
     }
 
     function onIceCandidate(event: Event) {
       const detail = (event as CustomEvent).detail;
-      if (detail.streamId !== streamIdRef.current || !pcRef.current) return;
+      if (detail.data.streamId !== streamIdRef.current || !pcRef.current) return;
       log("received remote ICE candidate");
       pcRef.current
-        .addIceCandidate(detail.candidate)
+        .addIceCandidate(detail.data.candidate as RTCIceCandidateInit)
         .catch((err) => console.warn("[Wails/stream-viewer] Failed to add ICE candidate:", err));
     }
 
     function onStreamStopped(event: Event) {
       const detail = (event as CustomEvent).detail;
-      if (detail.streamId !== streamIdRef.current) return;
-      log("stream stopped, reason:", detail.reason);
+      if (detail.data.streamId !== streamIdRef.current) return;
+      log("stream stopped, reason:", detail.data.reason);
       setStatus("disconnected");
     }
 

@@ -1,7 +1,9 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { toast } from "sonner";
 
 import * as api from "@/lib/api/client";
 import type { LicenseConfiguration, LicenseType, ServerLog } from "@/lib/types";
+import type { NativeWatchEntry } from "@/lib/use-live-channel";
 
 export function useLicenses() {
   return useQuery({ queryKey: ["licenses"], queryFn: api.getLicenses });
@@ -14,7 +16,7 @@ export function useLicense(id: string) {
 export function useUpdateLicenseSettings(id: string) {
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: (settings: { serverName?: string; serverIp?: string }) =>
+    mutationFn: (settings: { serverName?: string; serverIp?: string; appealDiscordUrl?: string }) =>
       api.updateLicenseSettings(id, settings),
     onSuccess: (license) => {
       queryClient.setQueryData(["license", id], license);
@@ -33,6 +35,10 @@ export function useServerInfo(licenseId: string) {
 
 export function useServerMetrics(licenseId: string) {
   return useQuery({ queryKey: ["server-metrics", licenseId], queryFn: () => api.getServerMetrics(licenseId) });
+}
+
+export function useServerHealth(licenseId: string) {
+  return useQuery({ queryKey: ["server-health", licenseId], queryFn: () => api.getServerHealth(licenseId) });
 }
 
 export function useGlobalStats() {
@@ -71,6 +77,44 @@ export function useLivePlayers(licenseId: string) {
     // Fallback poll for the brief window before the WS connects (or if it drops) — the
     // players:live WS push (see use-live-channel.ts) is the primary, faster update path.
     refetchInterval: 5000,
+  });
+}
+
+export function useBanLivePlayer(licenseId: string) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (input: { serverId: number; reason: string }) =>
+      api.banLivePlayer({ licenseId, ...input }),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["bans", licenseId] });
+      queryClient.invalidateQueries({ queryKey: ["live-players", licenseId] });
+    },
+  });
+}
+
+// Wails-staff-only diagnostic toggle (native value watcher) — see api.toggleNativeWatch. No
+// success toast: the UI reacts by visibly starting/stopping the live feed, a toast would be
+// redundant. Errors do need one since the toggle button gives no other feedback on failure.
+export function useToggleNativeWatch(licenseId: string) {
+  return useMutation({
+    mutationFn: (input: { serverId: number; enabled: boolean }) =>
+      api.toggleNativeWatch({ licenseId, ...input }),
+    onError: () => toast.error("Native-Watcher konnte nicht umgeschaltet werden"),
+  });
+}
+
+// Rolling feed for a single watched player, filled entirely by useLiveChannel's setQueryData on
+// `player:nativeWatch` — there's no REST endpoint for this (realtime-push-only diagnostic
+// telemetry, nothing persisted), so queryFn is just a placeholder for the "nothing received yet"
+// state. staleTime: Infinity means it never refetches over that placeholder once real entries
+// have landed in the cache; disabled entirely while no serverId is being watched.
+export function useNativeWatchFeed(licenseId: string, serverId: number | null) {
+  return useQuery({
+    queryKey: ["native-watch", licenseId, serverId ?? -1],
+    queryFn: (): NativeWatchEntry[] => [],
+    enabled: serverId !== null,
+    staleTime: Infinity,
+    gcTime: Infinity,
   });
 }
 
@@ -207,6 +251,14 @@ export function useCreateVersion() {
   });
 }
 
+export function useUploadVersionBundle() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (input: { version: string; changelog: string; bundle: File }) => api.uploadVersionBundle(input),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["versions"] }),
+  });
+}
+
 export function usePlans() {
   return useQuery({ queryKey: ["payment-plans"], queryFn: api.getPlans });
 }
@@ -314,6 +366,10 @@ export function useRedemptionKeys(search: string) {
 
 export function useSystemMetrics() {
   return useQuery({ queryKey: ["system-metrics"], queryFn: api.getSystemMetrics, refetchInterval: 2000 });
+}
+
+export function useServerHealthOverview() {
+  return useQuery({ queryKey: ["server-health-overview"], queryFn: api.getServerHealthOverview, refetchInterval: 15000 });
 }
 
 export function useCreateRedemptionKeys() {

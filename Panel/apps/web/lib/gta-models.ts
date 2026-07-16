@@ -36,3 +36,27 @@ export const GTA_MODELS: GtaModel[] = [
   // Explosion type IDs aren't joaat hashes — natives take the raw numeric ID directly.
   ...GTA_EXPLOSIONS.map((e) => ({ name: e.name, category: "explosions" as const, hash: String(e.value) })),
 ];
+
+function normalizeGtaHash(hash: string | number): string | null {
+  const numeric = Number(hash);
+  if (!Number.isFinite(numeric)) return null;
+  return `0x${(numeric >>> 0).toString(16).toUpperCase().padStart(8, "0")}`;
+}
+
+export function getGtaModel(hash: string | number | undefined, category: GtaModelCategory): GtaModel | undefined {
+  if (hash === undefined) return undefined;
+  const normalized = normalizeGtaHash(hash);
+  if (!normalized) return undefined;
+  return GTA_MODELS.find((model) => model.category === category && model.hash === normalized);
+}
+
+export function formatGtaHash(hash: string | number | undefined): string {
+  if (hash === undefined) return "—";
+  return normalizeGtaHash(hash) ?? String(hash);
+}
+
+export function formatGtaModelName(model: GtaModel | undefined): string | undefined {
+  if (!model) return undefined;
+  const rawName = model.name.replace(/^WEAPON_/, "").replace(/[_-]+/g, " ").toLowerCase();
+  return rawName.replace(/\b\w/g, (character) => character.toUpperCase());
+}

@@ -13,7 +13,7 @@ export default function CheatersPage() {
   const { data: bans, isLoading } = usePublicBans();
 
   return (
-    <div className="min-h-screen">
+    <div className="flex min-h-screen flex-col">
       <PublicNav />
       <div className="mx-auto max-w-4xl px-4 py-12 md:px-6">
         <div className="flex items-center gap-3">

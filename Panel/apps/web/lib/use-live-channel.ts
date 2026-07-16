@@ -2,22 +2,33 @@
 
 import { useEffect, useRef } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import type { Ban, LivePlayerState, ServerLog } from "@/lib/types";
+import type { Ban, LicenseEvent, LivePlayerState, NativeWatchChange, ServerLog } from "@/lib/types";
 
 const WS_URL = (process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:3001").replace(/^http/, "ws");
 
-type WebrtcSignalEvent =
-  | { type: "webrtc:answer"; streamId: string; answer: RTCSessionDescriptionInit }
-  | { type: "webrtc:ice_candidate"; streamId: string; candidate: RTCIceCandidateInit }
-  | { type: "webrtc:stream_started"; streamId: string }
-  | { type: "webrtc:stream_stopped"; streamId: string; reason?: string };
+// Not in @wails/types's LicenseEvent union yet (see handleHealthReport in
+// apps/ingress-api/src/handlers.ts, which publishes exactly this envelope) — typed locally here
+// the same way the other events are, rather than editing the shared package for this feature.
+type ServerHealthEvent = {
+  type: "server:health";
+  data: { version: string; checks: Record<string, boolean>; reportedAt: string };
+};
 
-type LiveEvent =
-  | { type: "ban:created"; ban: Ban }
-  | { type: "ban:deleted"; banId: string }
-  | { type: "log:created"; log: ServerLog }
-  | { type: "players:live"; players: LivePlayerState[] }
-  | WebrtcSignalEvent;
+// Same situation as ServerHealthEvent above: `NativeWatchChange` itself is shared (@wails/types,
+// used by apps/ingress-api's handleNativeWatch), but the envelope's `type` string isn't yet added
+// to the LicenseEvent union — typed locally here rather than editing the shared package.
+export type NativeWatchEntry = NativeWatchChange & { reportedAt: string; serverId: number };
+type NativeWatchEvent = {
+  type: "player:nativeWatch";
+  data: { serverId: number; changes: NativeWatchChange[]; reportedAt: string };
+};
+
+// Every message on this channel is the same unified envelope `{ type, data }` (see
+// publishLicenseEvent in apps/ingress-api/src/realtime.ts and apps/server/src/realtime/hub.ts):
+// `type` is a trusted routing string the publisher chose explicitly, `data` is the payload —
+// there is no way for a caller (or, for the webrtc case, a client-controlled field) to spread
+// itself into the top level and forge routing. All payload reads below therefore go through
+// `.data.*`, never the top level.
 
 /**
  * WebRTC signaling events (FiveM -> browser leg) aren't cacheable "data", they're transient
@@ -41,7 +52,7 @@ export function useLiveChannel(licenseId: string | undefined) {
     socketRef.current = ws;
 
     ws.onmessage = (event) => {
-      let data: LiveEvent;
+      let data: LicenseEvent | ServerHealthEvent | NativeWatchEvent;
       try {
         data = JSON.parse(event.data);
       } catch {
@@ -50,25 +61,43 @@ export function useLiveChannel(licenseId: string | undefined) {
 
       if (data.type === "ban:created") {
         queryClient.setQueryData<Ban[]>(["bans", licenseId], (prev) =>
-          prev ? [data.ban, ...prev] : [data.ban]
+          prev ? [data.data.ban, ...prev] : [data.data.ban]
         );
         queryClient.invalidateQueries({ queryKey: ["players", licenseId] });
       }
 
       if (data.type === "ban:deleted") {
         queryClient.setQueryData<Ban[]>(["bans", licenseId], (prev) =>
-          prev ? prev.filter((b) => b.id !== data.banId) : prev
+          prev ? prev.filter((b) => b.id !== data.data.banId) : prev
         );
       }
 
       if (data.type === "players:live") {
         // Full snapshot replace, not an append — every tick from the FiveM server carries the
         // complete currently-connected roster (see handlePlayerState in apps/ingress-api).
-        queryClient.setQueryData<LivePlayerState[]>(["live-players", licenseId], data.players);
+        queryClient.setQueryData<LivePlayerState[]>(["live-players", licenseId], data.data.players);
       }
 
       if (data.type.startsWith("webrtc:")) {
         webrtcEvents.dispatchEvent(new CustomEvent(data.type, { detail: data }));
+      }
+
+      if (data.type === "server:health") {
+        // onLatest/allPassed are computed server-side against the latest uploaded Version, so a
+        // client-side merge here could get them wrong (e.g. right after a fresh version upload
+        // this page's cache hasn't seen) — invalidate and let the health route recompute them.
+        queryClient.invalidateQueries({ queryKey: ["server-health", licenseId] });
+        queryClient.invalidateQueries({ queryKey: ["server-health-overview"] });
+      }
+
+      if (data.type === "player:nativeWatch") {
+        // Keyed per serverId (not just per licenseId) so multiple simultaneously-watched players
+        // don't mix feeds — newest first, capped so a chatty client can't grow this unbounded.
+        const { serverId, changes, reportedAt } = data.data;
+        const entries: NativeWatchEntry[] = changes.map((change) => ({ ...change, reportedAt, serverId }));
+        queryClient.setQueryData<NativeWatchEntry[]>(["native-watch", licenseId, serverId], (prev) =>
+          [...entries, ...(prev ?? [])].slice(0, 200)
+        );
       }
 
       if (data.type === "log:created") {
@@ -78,8 +107,8 @@ export function useLiveChannel(licenseId: string | undefined) {
         for (const [queryKey, prev] of matches) {
           if (!prev) continue;
           const severityFilter = queryKey[2];
-          if (severityFilter !== "all" && severityFilter !== data.log.severity) continue;
-          queryClient.setQueryData<ServerLog[]>(queryKey, [data.log, ...prev].slice(0, 200));
+          if (severityFilter !== "all" && severityFilter !== data.data.log.severity) continue;
+          queryClient.setQueryData<ServerLog[]>(queryKey, [data.data.log, ...prev].slice(0, 200));
         }
       }
     };

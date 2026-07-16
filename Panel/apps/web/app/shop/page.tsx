@@ -14,7 +14,7 @@ const PLANS = [
 
 export default function PublicShopPage() {
   return (
-    <div className="min-h-screen">
+    <div className="flex min-h-screen flex-col">
       <PublicNav />
       <div className="mx-auto max-w-6xl px-4 py-16 md:px-6">
         <div className="mb-10 text-center">

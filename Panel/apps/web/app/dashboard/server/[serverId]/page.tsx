@@ -1,12 +1,13 @@
 "use client";
 
 import { useParams } from "next/navigation";
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { Area, AreaChart, CartesianGrid, XAxis } from "recharts";
 import { toast } from "sonner";
 import { ShieldAlert } from "lucide-react";
 
-import { SeverityBadge } from "@/components/status-badge";
+import { ChecksSummaryBadge, SeverityBadge, VersionStatusBadge } from "@/components/status-badge";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import {
@@ -19,7 +20,16 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Skeleton } from "@/components/ui/skeleton";
 import { formatRelative } from "@/lib/format";
-import { useBans, useLicense, useLogs, useServerInfo, useServerMetrics, useUpdateLicenseSettings } from "@/lib/queries";
+import { cn } from "@/lib/utils";
+import {
+  useBans,
+  useLicense,
+  useLogs,
+  useServerHealth,
+  useServerInfo,
+  useServerMetrics,
+  useUpdateLicenseSettings,
+} from "@/lib/queries";
 
 const chartConfig = {
   playerCount: { label: "Spieler", color: "var(--chart-1)" },
@@ -28,13 +38,10 @@ const chartConfig = {
 function ServerDetailsCard({ licenseId }: { licenseId: string }) {
   const { data: license, isLoading } = useLicense(licenseId);
   const updateSettings = useUpdateLicenseSettings(licenseId);
-  const [serverIp, setServerIp] = useState("");
+  const [serverIpOverride, setServerIpOverride] = useState<string | null>(null);
+  const serverIp = serverIpOverride ?? license?.serverIp ?? "";
 
-  useEffect(() => {
-    if (license) setServerIp(license.serverIp ?? "");
-  }, [license]);
-
-  const hasUnsavedChange = license && serverIp !== (license.serverIp ?? "");
+  const hasUnsavedChange = Boolean(license) && serverIp !== (license?.serverIp ?? "");
 
   return (
     <Card>
@@ -64,7 +71,7 @@ function ServerDetailsCard({ licenseId }: { licenseId: string }) {
                   placeholder="z.B. 203.0.113.5"
                   className="rounded-none font-mono"
                   value={serverIp}
-                  onChange={(e) => setServerIp(e.target.value)}
+                  onChange={(e) => setServerIpOverride(e.target.value)}
                 />
               </div>
               <Button
@@ -74,7 +81,10 @@ function ServerDetailsCard({ licenseId }: { licenseId: string }) {
                   updateSettings.mutate(
                     { serverIp },
                     {
-                      onSuccess: () => toast.success("Server-IP gespeichert"),
+                      onSuccess: () => {
+                        setServerIpOverride(null);
+                        toast.success("Server-IP gespeichert");
+                      },
                       onError: (error: unknown) => {
                         const message = error instanceof Error ? error.message : "";
                         toast.error(
@@ -97,6 +107,120 @@ function ServerDetailsCard({ licenseId }: { licenseId: string }) {
   );
 }
 
+function BanReceiptSettingsCard({ licenseId }: { licenseId: string }) {
+  const { data: license, isLoading } = useLicense(licenseId);
+  const updateSettings = useUpdateLicenseSettings(licenseId);
+  const [appealDiscordUrlOverride, setAppealDiscordUrlOverride] = useState<string | null>(null);
+  const appealDiscordUrl = appealDiscordUrlOverride ?? license?.appealDiscordUrl ?? "";
+  const hasUnsavedChange = Boolean(license) && appealDiscordUrl !== (license?.appealDiscordUrl ?? "");
+
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle>Automatischer Ban-Receipt</CardTitle>
+        <CardDescription>
+          Jeder automatische Ban speichert Ban-ID, Regelversion, Evidenz-Hash und diesen Discord-Link dauerhaft.
+          Einsprüche laufen ausschließlich über den Discord deines Servers, nicht über Wails.
+        </CardDescription>
+      </CardHeader>
+      <CardContent className="space-y-3">
+        {isLoading ? (
+          <Skeleton className="h-9 w-full max-w-sm" />
+        ) : (
+          <div className="flex max-w-xl flex-col gap-2 sm:flex-row sm:items-end">
+            <div className="flex-1 space-y-2">
+              <Label htmlFor="appealDiscordUrl">Discord-Einladungslink deines Servers</Label>
+              <Input
+                id="appealDiscordUrl"
+                type="url"
+                placeholder="https://discord.gg/dein-server"
+                className="rounded-none"
+                value={appealDiscordUrl}
+                onChange={(e) => setAppealDiscordUrlOverride(e.target.value)}
+              />
+              <p className="text-xs text-muted-foreground">Leer lassen, um den Link künftig nicht mehr anzuhängen.</p>
+            </div>
+            <Button
+              className="rounded-none"
+              disabled={!hasUnsavedChange || updateSettings.isPending}
+              onClick={() =>
+                updateSettings.mutate(
+                  { appealDiscordUrl },
+                  {
+                    onSuccess: () => {
+                      setAppealDiscordUrlOverride(null);
+                      toast.success("Discord-Link für Ban-Receipts gespeichert");
+                    },
+                    onError: () => toast.error("Bitte nutze einen gültigen Discord-Einladungslink (https://discord.gg/...)")
+                  }
+                )
+              }
+            >
+              {updateSettings.isPending ? "Speichertâ€¦" : "Speichern"}
+            </Button>
+          </div>
+        )}
+      </CardContent>
+    </Card>
+  );
+}
+
+function HealthCard({ licenseId }: { licenseId: string }) {
+  const { data: health, isLoading } = useServerHealth(licenseId);
+  const checks = Object.entries(health?.checks ?? {});
+
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle>Health / Status</CardTitle>
+        <CardDescription>
+          Selbstcheck-Ergebnisse des Anticheat-Clients (Invoker/Anti-Tamper) beim letzten Report.
+        </CardDescription>
+      </CardHeader>
+      <CardContent className="space-y-4">
+        {isLoading ? (
+          <Skeleton className="h-24 w-full" />
+        ) : !health ? (
+          <p className="text-sm text-muted-foreground">Noch kein Health-Report empfangen.</p>
+        ) : (
+          <>
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-2">
+                <span className="text-sm text-muted-foreground">Version</span>
+                <span className="font-medium">{health.version ?? "–"}</span>
+                <VersionStatusBadge onLatest={health.onLatest} />
+              </div>
+              <div className="flex items-center gap-2">
+                <span className="text-sm text-muted-foreground">Checks</span>
+                <ChecksSummaryBadge checks={health.checks} />
+              </div>
+            </div>
+            {checks.length > 0 && (
+              <div className="grid gap-2 sm:grid-cols-2">
+                {checks.map(([name, passed]) => (
+                  <div key={name} className="flex items-center justify-between gap-2 border px-3 py-2 text-sm">
+                    <span className="truncate font-mono text-xs">{name}</span>
+                    <Badge
+                      variant="outline"
+                      className={cn(
+                        "rounded-none",
+                        passed ? "border-emerald-500/40 text-emerald-500" : "border-red-600/60 text-red-500"
+                      )}
+                    >
+                      {passed ? "OK" : "Fehler"}
+                    </Badge>
+                  </div>
+                ))}
+              </div>
+            )}
+            <p className="text-xs text-muted-foreground">Zuletzt gemeldet {formatRelative(health.lastActiveAt)}</p>
+          </>
+        )}
+      </CardContent>
+    </Card>
+  );
+}
+
 export default function ServerOverviewPage() {
   const params = useParams<{ serverId: string }>();
   const { data: info, isLoading: infoLoading } = useServerInfo(params.serverId);
@@ -107,6 +231,7 @@ export default function ServerOverviewPage() {
   return (
     <div className="flex-1 space-y-6 p-4 md:p-6">
       <ServerDetailsCard licenseId={params.serverId} />
+      <BanReceiptSettingsCard licenseId={params.serverId} />
 
       <div className="grid gap-4 sm:grid-cols-3">
         <Card>
@@ -140,6 +265,8 @@ export default function ServerOverviewPage() {
           </CardContent>
         </Card>
       </div>
+
+      <HealthCard licenseId={params.serverId} />
 
       <Card>
         <CardHeader>

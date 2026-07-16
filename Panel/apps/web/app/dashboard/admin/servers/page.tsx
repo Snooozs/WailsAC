@@ -1,10 +1,16 @@
 "use client";
 
+import { CheckCircle2, Server, ShieldCheck, ShieldX } from "lucide-react";
+import { useRouter } from "next/navigation";
+
 import { PageHeader } from "@/components/page-header";
-import { OnlineBadge } from "@/components/status-badge";
-import { Card, CardContent } from "@/components/ui/card";
+import { StatCard } from "@/components/stat-card";
+import { ChecksSummaryBadge, OnlineBadge, VersionStatusBadge } from "@/components/status-badge";
+import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
-import { useLicenses, useServerInfo } from "@/lib/queries";
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { formatRelative } from "@/lib/format";
+import { useLicenses, useServerHealthOverview, useServerInfo } from "@/lib/queries";
 import type { License } from "@/lib/types";
 
 function ServerCard({ license }: { license: License }) {
@@ -32,12 +38,93 @@ function ServerCard({ license }: { license: License }) {
   );
 }
 
+function ServerHealthSection() {
+  const { data: overview, isLoading } = useServerHealthOverview();
+  const router = useRouter();
+
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle>Server-Status</CardTitle>
+      </CardHeader>
+      <CardContent className="space-y-4">
+        <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+          <StatCard label="Server gesamt" icon={Server} value={overview?.total ?? 0} isLoading={isLoading} />
+          <StatCard
+            label="Auf aktuellster Version"
+            icon={CheckCircle2}
+            value={overview?.onLatest ?? 0}
+            hint={overview ? `${overview.outdated} veraltet · v${overview.latestVersion ?? "–"} aktuell` : undefined}
+            isLoading={isLoading}
+          />
+          <StatCard label="Alle Checks bestanden" icon={ShieldCheck} value={overview?.allPassed ?? 0} isLoading={isLoading} />
+          <StatCard
+            label="Mit Fehlern"
+            icon={ShieldX}
+            value={overview?.failing ?? 0}
+            hint={overview && overview.failing > 0 ? "Details in der Tabelle" : undefined}
+            isLoading={isLoading}
+          />
+        </div>
+
+        {isLoading ? (
+          <Skeleton className="h-48 w-full" />
+        ) : (
+          <div className="border">
+            <Table>
+              <TableHeader>
+                <TableRow>
+                  <TableHead>Server</TableHead>
+                  <TableHead>Version</TableHead>
+                  <TableHead>Checks</TableHead>
+                  <TableHead>Spieler</TableHead>
+                  <TableHead>Zuletzt aktiv</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {overview?.servers.map((server) => (
+                  <TableRow
+                    key={server.licenseId}
+                    className="cursor-pointer"
+                    onClick={() => router.push(`/dashboard/server/${server.licenseId}`)}
+                  >
+                    <TableCell className="font-medium">{server.serverName ?? "Unbekannter Server"}</TableCell>
+                    <TableCell>
+                      <div className="flex items-center gap-2">
+                        <span className="text-muted-foreground">{server.version ?? "–"}</span>
+                        <VersionStatusBadge onLatest={server.onLatest} />
+                      </div>
+                    </TableCell>
+                    <TableCell>
+                      <ChecksSummaryBadge checks={server.checks} />
+                    </TableCell>
+                    <TableCell className="tabular-nums text-muted-foreground">{server.playerCount}</TableCell>
+                    <TableCell className="text-muted-foreground">{formatRelative(server.lastActiveAt)}</TableCell>
+                  </TableRow>
+                ))}
+                {overview?.servers.length === 0 && (
+                  <TableRow>
+                    <TableCell colSpan={5} className="text-center text-muted-foreground">
+                      Noch keine Server gemeldet.
+                    </TableCell>
+                  </TableRow>
+                )}
+              </TableBody>
+            </Table>
+          </div>
+        )}
+      </CardContent>
+    </Card>
+  );
+}
+
 export default function AdminServersPage() {
   const { data: licenses, isLoading } = useLicenses();
 
   return (
-    <div className="flex-1 space-y-4 p-4 md:p-6">
+    <div className="flex-1 space-y-6 p-4 md:p-6">
       <PageHeader title="Server (global)" description="Monitoring über alle Kundenserver" />
+      <ServerHealthSection />
       {isLoading ? (
         <Skeleton className="h-64 w-full" />
       ) : (

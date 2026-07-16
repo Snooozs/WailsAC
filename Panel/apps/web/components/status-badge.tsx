@@ -1,4 +1,5 @@
 import { Badge } from "@/components/ui/badge";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { cn } from "@/lib/utils";
 
 export function OnlineBadge({ isOnline }: { isOnline: boolean }) {
@@ -68,6 +69,59 @@ export function TierBadge({ tier }: { tier: string }) {
     <Badge variant="outline" className={cn("rounded-none", TIER_STYLES[tier])}>
       {tier}
     </Badge>
+  );
+}
+
+/** Reported anticheat version vs. the latest uploaded Version (see admin/server-health,
+ *  licenses/:id/health). "Aktuell" (green) if it matches, "Veraltet" (amber) otherwise. */
+export function VersionStatusBadge({ onLatest }: { onLatest: boolean }) {
+  return (
+    <Badge
+      variant="outline"
+      className={cn("rounded-none", onLatest ? "border-emerald-500/40 text-emerald-500" : "border-amber-500/40 text-amber-500")}
+    >
+      {onLatest ? "Aktuell" : "Veraltet"}
+    </Badge>
+  );
+}
+
+/** Pass/fail summary of a server's self-check map (ServerInfo.health, an open string->boolean
+ *  map the FiveM client extends over time — see Wails/CLAUDE.md). An empty map renders as a
+ *  neutral "–/0" (no data yet, not a failure). When any check fails, the badge turns amber and a
+ *  hover tooltip lists the failing check names. */
+export function ChecksSummaryBadge({ checks }: { checks: Record<string, boolean> }) {
+  const entries = Object.entries(checks);
+  const total = entries.length;
+  const passed = entries.filter(([, ok]) => ok).length;
+  const failing = entries.filter(([, ok]) => !ok).map(([name]) => name);
+
+  if (total === 0) {
+    return (
+      <Badge variant="outline" className="rounded-none border-muted-foreground/30 text-muted-foreground">
+        –/0
+      </Badge>
+    );
+  }
+
+  const badge = (
+    <Badge
+      variant="outline"
+      className={cn(
+        "rounded-none tabular-nums",
+        failing.length === 0 ? "border-emerald-500/40 text-emerald-500" : "border-amber-500/40 text-amber-500"
+      )}
+    >
+      {passed}/{total}
+    </Badge>
+  );
+
+  if (failing.length === 0) return badge;
+
+  return (
+    <Tooltip>
+      <TooltipTrigger render={<span className="cursor-default" />}>{badge}</TooltipTrigger>
+      <TooltipContent>{failing.join(", ")}</TooltipContent>
+    </Tooltip>
   );
 }
 

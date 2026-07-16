@@ -7,6 +7,7 @@ import { useEffect } from "react";
 import { AppSidebar } from "@/components/app-sidebar";
 import { CommandPalette } from "@/components/command-palette";
 import { ModeToggle } from "@/components/mode-toggle";
+import { PrivacyToolsBanner } from "@/components/privacy-tools-banner";
 import { Button } from "@/components/ui/button";
 import { Separator } from "@/components/ui/separator";
 import { SidebarInset, SidebarProvider, SidebarTrigger } from "@/components/ui/sidebar";
@@ -45,6 +46,7 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
           </Button>
           <ModeToggle />
         </header>
+        <PrivacyToolsBanner inline />
         <div className="flex flex-1 flex-col">{children}</div>
         <CommandPalette />
       </SidebarInset>

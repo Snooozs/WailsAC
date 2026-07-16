@@ -1,10 +1,11 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { toast } from "sonner";
 import QRCode from "qrcode";
 
 import { PageHeader } from "@/components/page-header";
+import { showPrivacyToolsBanner } from "@/components/privacy-tools-banner";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import {
@@ -192,14 +193,35 @@ function DisableTwoFactorDialog() {
   );
 }
 
+function PrivacyBannerSettings() {
+  const showBanner = () => {
+    showPrivacyToolsBanner();
+    toast.success("Privacy-Leiste wird wieder angezeigt");
+  };
+
+  return (
+    <Card className="md:col-span-2">
+      <CardHeader>
+        <CardTitle>Privacy-Leiste</CardTitle>
+        <CardDescription>Empfohlene Privacy-Tools und der Hinweis zu digitaler Freiheit.</CardDescription>
+      </CardHeader>
+      <CardContent className="flex flex-wrap items-center justify-between gap-3">
+        <p className="max-w-xl text-sm text-muted-foreground">
+          Wenn du die Leiste oben weggeklickt hast, kannst du sie hier jederzeit wieder einblenden.
+        </p>
+        <Button variant="outline" size="sm" className="rounded-none" onClick={showBanner}>
+          Wieder einblenden
+        </Button>
+      </CardContent>
+    </Card>
+  );
+}
+
 export default function AccountPage() {
   const { data: session } = useSession();
-  const [username, setUsername] = useState("");
+  const [usernameOverride, setUsernameOverride] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
-
-  useEffect(() => {
-    if (session?.user) setUsername(session.user.username ?? "");
-  }, [session]);
+  const username = usernameOverride ?? session?.user?.username ?? "";
 
   const handleSaveProfile = async () => {
     setSaving(true);
@@ -225,7 +247,7 @@ export default function AccountPage() {
           <CardContent className="space-y-4">
             <div className="space-y-2">
               <Label>Benutzername</Label>
-              <Input value={username} onChange={(e) => setUsername(e.target.value)} className="rounded-none" />
+              <Input value={username} onChange={(e) => setUsernameOverride(e.target.value)} className="rounded-none" />
             </div>
             <div className="space-y-2">
               <Label>E-Mail</Label>
@@ -249,6 +271,7 @@ export default function AccountPage() {
             </div>
           </CardContent>
         </Card>
+        <PrivacyBannerSettings />
       </div>
     </div>
   );

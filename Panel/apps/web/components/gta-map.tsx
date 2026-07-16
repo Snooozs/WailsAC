@@ -8,6 +8,7 @@ import { MapContainer, Marker, Popup, TileLayer } from "react-leaflet";
 
 import { LivePlayerStatusBadge } from "@/components/status-badge";
 import { MAP_BOUNDS, MAP_MAX_ZOOM, MAP_STYLES, MAP_TILE_SIZE, gtaToLeaflet, type MapStyleId } from "@/lib/map/coordinate-utils";
+import { formatGtaHash, formatGtaModelName, getGtaModel } from "@/lib/gta-models";
 import type { LivePlayerState } from "@/lib/types";
 
 // CRS.Simple with an identity transform: our tiles are already laid out in plain pixel space
@@ -55,14 +56,39 @@ export function GtaMap({ players, style }: { players: LivePlayerState[]; style: 
         <Marker key={player.id} position={gtaToLeaflet(player.position.x, player.position.y)} icon={playerIcon(player.status)}>
           <Popup>
             <div className="space-y-1 text-sm">
+              {(() => {
+                const weaponModel = getGtaModel(player.weapon, "weapons");
+                const vehicleModel = getGtaModel(player.vehicle?.model, "vehicles");
+                return (
+                  <>
               <p className="font-semibold">{player.name}</p>
               <LivePlayerStatusBadge status={player.status} />
               <p className="text-xs text-muted-foreground">
                 Health {player.health} · Ping {player.ping}ms
+                {player.speed !== undefined ? ` · ${player.speed.toFixed(1)} m/s` : ""}
               </p>
+              {player.weapon && (
+                <div className="flex flex-col text-xs text-muted-foreground">
+                  <span>{formatGtaModelName(weaponModel) ?? "Unbekannte Waffe"}{player.ammo !== undefined ? ` · ${player.ammo} Schuss` : ""}</span>
+                  <span className="font-mono text-[10px]">Hash: {formatGtaHash(player.weapon)}</span>
+                </div>
+              )}
+              {player.vehicle && (
+                <div className="flex flex-col text-xs text-muted-foreground">
+                  <span>{formatGtaModelName(vehicleModel) ?? "Unbekanntes Fahrzeug"}</span>
+                  {player.vehicle.model && <span className="font-mono text-[10px]">Hash: {formatGtaHash(player.vehicle.model)}</span>}
+                  <span>
+                   {player.vehicle.speed !== undefined ? ` · ${player.vehicle.speed.toFixed(1)} m/s` : ""}
+                   {player.vehicle.health !== undefined ? ` · ${player.vehicle.health} HP` : ""}
+                  </span>
+                </div>
+              )}
               <p className="font-mono text-xs text-muted-foreground">
                 {player.position.x.toFixed(0)}, {player.position.y.toFixed(0)}, {player.position.z.toFixed(0)}
               </p>
+                  </>
+                );
+              })()}
             </div>
           </Popup>
         </Marker>

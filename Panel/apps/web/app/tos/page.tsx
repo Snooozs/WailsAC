@@ -3,7 +3,7 @@ import { TOS_SECTIONS } from "@/lib/tos-content";
 
 export default function PublicTosPage() {
   return (
-    <div className="min-h-screen">
+    <div className="flex min-h-screen flex-col">
       <PublicNav />
       <div className="mx-auto max-w-2xl px-4 py-16 md:px-6">
         <h1 className="text-2xl font-bold">Nutzungsbedingungen</h1>

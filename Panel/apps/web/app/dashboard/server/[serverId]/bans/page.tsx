@@ -1,8 +1,8 @@
 "use client";
 
-import { ExternalLink, Plus, Search, Trash2 } from "lucide-react";
+import { ExternalLink, Search, Trash2 } from "lucide-react";
 import { useParams } from "next/navigation";
-import { useMemo, useState } from "react";
+import { useState } from "react";
 import { toast } from "sonner";
 
 import { PageHeader } from "@/components/page-header";
@@ -19,92 +19,159 @@ import {
 } from "@/components/ui/alert-dialog";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-  DialogTrigger,
-} from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
-import { Label } from "@/components/ui/label";
 import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select";
+  Sheet,
+  SheetContent,
+  SheetDescription,
+  SheetFooter,
+  SheetHeader,
+  SheetTitle,
+} from "@/components/ui/sheet";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
-import { Textarea } from "@/components/ui/textarea";
 import { formatDate } from "@/lib/format";
-import { useBans, useCreateBan, useDeleteBan, usePlayers } from "@/lib/queries";
+import type { Ban as BanRecord } from "@/lib/types";
+import { useBans, useDeleteBan } from "@/lib/queries";
 
-function CreateBanDialog({ licenseId }: { licenseId: string }) {
-  const [open, setOpen] = useState(false);
-  const [playerId, setPlayerId] = useState("");
-  const [reason, setReason] = useState("");
-  const { data: players } = usePlayers(licenseId);
-  const createBan = useCreateBan(licenseId);
-
-  const activePlayers = useMemo(() => (players ?? []).filter((p) => !p.isBanned), [players]);
-
-  function handleSubmit() {
-    if (!playerId || !reason.trim()) return;
-    createBan.mutate(
-      { playerId, reason },
-      {
-        onSuccess: () => {
-          toast.success("Spieler gebannt");
-          setOpen(false);
-          setPlayerId("");
-          setReason("");
-        },
-      }
-    );
-  }
+function BanDetailSheet({
+  ban,
+  onOpenChange,
+  licenseId,
+}: {
+  ban: BanRecord | null;
+  onOpenChange: (open: boolean) => void;
+  licenseId: string;
+}) {
+  const deleteBan = useDeleteBan(licenseId);
 
   return (
-    <Dialog open={open} onOpenChange={setOpen}>
-      <DialogTrigger render={<Button className="rounded-none" />}>
-        <Plus className="size-4" /> Manuell bannen
-      </DialogTrigger>
-      <DialogContent>
-        <DialogHeader>
-          <DialogTitle>Spieler bannen</DialogTitle>
-          <DialogDescription>Manueller Ban außerhalb der automatischen Detection.</DialogDescription>
-        </DialogHeader>
-        <div className="space-y-4">
-          <div className="space-y-2">
-            <Label>Spieler</Label>
-            <Select value={playerId} onValueChange={(value) => setPlayerId(value ?? "")}>
-              <SelectTrigger className="w-full rounded-none">
-                <SelectValue placeholder="Spieler auswählen" />
-              </SelectTrigger>
-              <SelectContent>
-                {activePlayers.map((p) => (
-                  <SelectItem key={p.id} value={p.id}>
-                    {p.playerName}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-          </div>
-          <div className="space-y-2">
-            <Label>Grund</Label>
-            <Textarea value={reason} onChange={(e) => setReason(e.target.value)} placeholder="z.B. Nutzung eines Cheat-Menüs (Video-Beweis liegt vor)" />
-          </div>
-        </div>
-        <DialogFooter>
-          <Button onClick={handleSubmit} disabled={createBan.isPending || !playerId || !reason.trim()} className="rounded-none">
-            {createBan.isPending ? "Wird gebannt…" : "Bannen"}
-          </Button>
-        </DialogFooter>
-      </DialogContent>
-    </Dialog>
+    <Sheet open={ban !== null} onOpenChange={onOpenChange}>
+      <SheetContent>
+        {ban && (
+          <>
+            <SheetHeader>
+              <SheetTitle>{ban.playerName}</SheetTitle>
+              <SheetDescription>Automatischer Ban-Receipt</SheetDescription>
+            </SheetHeader>
+            <div className="space-y-4 overflow-y-auto px-4 pb-4">
+              <section className="space-y-3 border bg-muted/30 p-3">
+                <p className="text-xs font-medium uppercase tracking-wide text-muted-foreground">Ban-Receipt</p>
+                <div className="space-y-1">
+                  <p className="text-xs text-muted-foreground">Ban-ID</p>
+                  <p className="break-all font-mono text-xs">{ban.id}</p>
+                </div>
+                <div className="space-y-1">
+                  <p className="text-xs text-muted-foreground">Regelversion</p>
+                  <p className="font-mono text-xs">{ban.ruleVersion ?? "Nicht übermittelt"}</p>
+                </div>
+                <div className="space-y-1">
+                  <p className="text-xs text-muted-foreground">Evidenz-Hash (SHA-256)</p>
+                  <p className="break-all font-mono text-xs">{ban.evidenceHash ?? "Keine Evidenz gespeichert"}</p>
+                </div>
+                <div className="space-y-1">
+                  <p className="text-xs text-muted-foreground">Einsprüche</p>
+                  {ban.appealDiscordUrl ? (
+                    <a
+                      href={ban.appealDiscordUrl}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="inline-flex items-center gap-1 text-sm text-primary hover:underline"
+                    >
+                      Discord des Servers <ExternalLink className="size-3" />
+                    </a>
+                  ) : (
+                    <p className="text-sm text-muted-foreground">Kein Server-Discord hinterlegt.</p>
+                  )}
+                  <p className="text-xs text-muted-foreground">Wails bearbeitet keine Einsprüche.</p>
+                </div>
+              </section>
+              <div className="space-y-1">
+                <p className="text-xs text-muted-foreground">Detection</p>
+                <Badge variant="outline" className="rounded-none">
+                  {ban.detectionType}
+                </Badge>
+              </div>
+              <div className="space-y-1">
+                <p className="text-xs text-muted-foreground">Grund</p>
+                <p className="text-sm">{ban.reason}</p>
+              </div>
+              <div className="space-y-1">
+                <p className="text-xs text-muted-foreground">Gebannt von</p>
+                <p className="text-sm">{ban.bannedBy}</p>
+              </div>
+              <div className="space-y-1">
+                <p className="text-xs text-muted-foreground">Datum</p>
+                <p className="text-sm">{formatDate(ban.bannedAt)}</p>
+              </div>
+              <div className="space-y-1">
+                <p className="text-xs text-muted-foreground">Beweis</p>
+                {ban.evidenceUrl ? (
+                  <a
+                    href={ban.evidenceUrl}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex items-center gap-1 text-sm text-primary hover:underline"
+                  >
+                    Ansehen <ExternalLink className="size-3" />
+                  </a>
+                ) : (
+                  <p className="text-sm text-muted-foreground">–</p>
+                )}
+              </div>
+              <div className="space-y-2">
+                <p className="text-xs text-muted-foreground">Identifiers</p>
+                {ban.identifiers.length === 0 ? (
+                  <p className="text-sm text-muted-foreground">Keine Identifier gespeichert.</p>
+                ) : (
+                  <div className="space-y-1 border">
+                    {ban.identifiers.map((identifier) => (
+                      <div
+                        key={`${identifier.type}-${identifier.value}`}
+                        className="flex items-center justify-between gap-2 px-2 py-1.5 text-xs even:bg-muted/40"
+                      >
+                        <Badge variant="outline" className="rounded-none shrink-0">
+                          {identifier.type}
+                        </Badge>
+                        <span className="truncate font-mono text-muted-foreground">{identifier.value}</span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+            <SheetFooter>
+              <AlertDialog>
+                <AlertDialogTrigger render={<Button variant="outline" className="rounded-none text-destructive" />}>
+                  <Trash2 className="size-4" /> Entbannen
+                </AlertDialogTrigger>
+                <AlertDialogContent>
+                  <AlertDialogHeader>
+                    <AlertDialogTitle>Ban aufheben?</AlertDialogTitle>
+                    <AlertDialogDescription>
+                      {ban.playerName} kann danach wieder auf den Server joinen. Diese Aktion wird protokolliert.
+                    </AlertDialogDescription>
+                  </AlertDialogHeader>
+                  <AlertDialogFooter>
+                    <AlertDialogCancel className="rounded-none">Abbrechen</AlertDialogCancel>
+                    <AlertDialogAction
+                      className="rounded-none"
+                      onClick={() => {
+                        deleteBan.mutate(ban.id);
+                        toast.success(`${ban.playerName} entbannt`);
+                        onOpenChange(false);
+                      }}
+                    >
+                      Entbannen
+                    </AlertDialogAction>
+                  </AlertDialogFooter>
+                </AlertDialogContent>
+              </AlertDialog>
+            </SheetFooter>
+          </>
+        )}
+      </SheetContent>
+    </Sheet>
   );
 }
 
@@ -113,6 +180,7 @@ export default function BansPage() {
   const { data: bans, isLoading } = useBans(params.serverId);
   const deleteBan = useDeleteBan(params.serverId);
   const [search, setSearch] = useState("");
+  const [selectedBan, setSelectedBan] = useState<BanRecord | null>(null);
 
   const filtered = (bans ?? []).filter((b) =>
     `${b.playerName} ${b.reason} ${b.detectionType}`.toLowerCase().includes(search.toLowerCase())
@@ -122,8 +190,7 @@ export default function BansPage() {
     <div className="flex-1 space-y-4 p-4 md:p-6">
       <PageHeader
         title="Bans"
-        description={`${bans?.length ?? 0} aktive Bans`}
-        actions={<CreateBanDialog licenseId={params.serverId} />}
+        description={`${bans?.length ?? 0} automatisch erstellte Bans`}
       />
       <div className="relative max-w-sm">
         <Search className="absolute left-2.5 top-2.5 size-4 text-muted-foreground" />
@@ -148,7 +215,11 @@ export default function BansPage() {
             </TableHeader>
             <TableBody>
               {filtered.map((ban) => (
-                <TableRow key={ban.id}>
+                <TableRow
+                  key={ban.id}
+                  className="cursor-pointer"
+                  onClick={() => setSelectedBan(ban)}
+                >
                   <TableCell className="font-medium">{ban.playerName}</TableCell>
                   <TableCell>
                     <Badge variant="outline" className="rounded-none">
@@ -158,7 +229,7 @@ export default function BansPage() {
                   <TableCell className="max-w-64 truncate text-muted-foreground">{ban.reason}</TableCell>
                   <TableCell>{ban.bannedBy}</TableCell>
                   <TableCell className="text-muted-foreground">{formatDate(ban.bannedAt)}</TableCell>
-                  <TableCell>
+                  <TableCell onClick={(e) => e.stopPropagation()}>
                     {ban.evidenceUrl ? (
                       <a href={ban.evidenceUrl} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 text-primary hover:underline">
                         Ansehen <ExternalLink className="size-3" />
@@ -167,7 +238,7 @@ export default function BansPage() {
                       <span className="text-muted-foreground">–</span>
                     )}
                   </TableCell>
-                  <TableCell className="text-right">
+                  <TableCell className="text-right" onClick={(e) => e.stopPropagation()}>
                     <AlertDialog>
                       <AlertDialogTrigger render={<Button variant="ghost" size="icon-sm" className="rounded-none text-destructive" />}>
                         <Trash2 className="size-4" />
@@ -203,6 +274,12 @@ export default function BansPage() {
           )}
         </div>
       )}
+
+      <BanDetailSheet
+        ban={selectedBan}
+        onOpenChange={(open) => !open && setSelectedBan(null)}
+        licenseId={params.serverId}
+      />
     </div>
   );
 }
