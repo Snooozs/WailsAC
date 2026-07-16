@@ -120,6 +120,8 @@ model License {
   serverName        String      @default("My New Server")
   serverIp          String?     @unique
   bannerUrl         String?
+  // The server's own appeal channel. This is copied to Ban when the ban is created.
+  appealDiscordUrl  String?
   licenseType       LicenseType @default(TRIAL)
   expiresAt         DateTime?   // null = never expires (LIFETIME licenses)
   isBanned          Boolean     @default(false)
@@ -167,6 +169,10 @@ model ServerInfo {
   version      String?
   lastActiveAt DateTime?
   updatedAt    DateTime  @updatedAt
+  // Latest self-check results reported over `healthReport` (apps/ingress-api/src/handlers.ts),
+  // an open string->boolean map (e.g. { "nativesFrozen": true, "invokerIntact": true }) — the
+  // client extends this over time, so it's stored as-is (Json), never a fixed set of columns.
+  health       Json?
 
   @@map("server_infos")
 }
@@ -271,6 +277,10 @@ model Ban {
   reason        String
   detectionType String
   evidenceUrl   String?
+  // Receipt data is immutable once this ban has been created.
+  ruleVersion      String?
+  evidenceHash     String?
+  appealDiscordUrl String?
   bannedBy      String // display name: "Wails Anticheat" for automatic bans, staff username for manual
   bannedAt      DateTime  @default(now())
   expiresAt     DateTime?
@@ -411,7 +421,27 @@ model Version {
   changelog String   @db.Text
   updatedAt DateTime @default(now()) @updatedAt
 
+  bundle VersionBundle?
+
   @@map("versions")
+}
+
+// The signed update bundle for a Version (Batch 3 #7) — split 1:1 off Version rather than
+// inlined, so listing versions (GET /api/versions, admin table) stays lean and never drags the
+// base64 file blobs along for a read that never needs them. `files` mirrors the
+// UpdateBundleFile[] contract in @wails/types (path + contentBase64), `signature` is the base64
+// Ed25519 signature over @wails/crypto's canonicalBundleBytes(version, files) — see
+// apps/server/src/routes/admin.ts (signs on upload) and apps/ingress-api/src/handlers.ts (serves
+// as-is, never re-signs).
+model VersionBundle {
+  id        String   @id @default(cuid())
+  versionId String   @unique
+  version   Version  @relation(fields: [versionId], references: [id], onDelete: Cascade)
+  files     Json     // Array<{ path, contentBase64 }>
+  signature String   @db.Text
+  createdAt DateTime @default(now())
+
+  @@map("version_bundles")
 }
 
 enum DiscountType {

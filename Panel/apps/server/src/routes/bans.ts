@@ -41,6 +41,7 @@ bansRouter.post("/licenses/:id/bans", async (req, res) => {
         playerId: player.id,
         reason: parsed.data.reason,
         detectionType: "Manuell",
+        appealDiscordUrl: license.appealDiscordUrl,
         bannedBy: req.user!.username,
       },
       include: { player: { include: { identifiers: true } } },
@@ -48,7 +49,7 @@ bansRouter.post("/licenses/:id/bans", async (req, res) => {
   });
 
   const serialized = serializeBan(ban);
-  publishLicenseEvent(license.id, { type: "ban:created", ban: serialized });
+  publishLicenseEvent(license.id, "ban:created", { ban: serialized });
   res.status(201).json(serialized);
 });
 
@@ -64,6 +65,6 @@ bansRouter.delete("/bans/:id", async (req, res) => {
     await tx.player.update({ where: { id: ban.playerId }, data: { isBanned: false } });
   });
 
-  publishLicenseEvent(ban.licenseId, { type: "ban:deleted", banId: ban.id });
+  publishLicenseEvent(ban.licenseId, "ban:deleted", { banId: ban.id });
   res.status(204).end();
 });

@@ -25,9 +25,14 @@ function licenseIdFromChannel(channel: string): string | null {
 }
 
 /** Publish a live event for a license — fans out via Redis so any process (this server,
- *  other server instances, ingress-api) reaches every connected dashboard client. */
-export function publishLicenseEvent(licenseId: string, event: Record<string, unknown>) {
-  publisher.publish(channelFor(licenseId), JSON.stringify(event)).catch((err) => {
+ *  other server instances, ingress-api) reaches every connected dashboard client.
+ *
+ *  Envelope is always `{ type, data }` — `type` is a trusted routing string the caller passes
+ *  explicitly (never derived from client-controlled input), `data` is the payload. This shape
+ *  makes it structurally impossible for a caller to spread client-controlled fields into the
+ *  envelope's own routing slot. */
+export function publishLicenseEvent(licenseId: string, type: string, data: unknown) {
+  publisher.publish(channelFor(licenseId), JSON.stringify({ type, data })).catch((err) => {
     console.error("Failed to publish realtime event", err);
   });
 }

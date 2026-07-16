@@ -13,6 +13,7 @@ export type License = {
   serverName: string;
   serverIp: string | null;
   bannerUrl: string | null;
+  appealDiscordUrl: string | null;
   licenseType: LicenseType;
   expiresAt: string | null; // null = never expires (LIFETIME)
   isBanned: boolean;
@@ -67,6 +68,13 @@ export type LivePlayerState = {
   heading: number;
   position: { x: number; y: number; z: number };
   status: LivePlayerStatus;
+  // Server-authoritative OneSync reads (see Wails/stuff/server/server.lua's readPlayerState) —
+  // all optional since the underlying native can be unavailable and Lua's json.encode omits nil
+  // fields entirely rather than sending null.
+  speed?: number; // m/s
+  weapon?: string; // raw weapon hash, not a human-readable name
+  ammo?: number;
+  vehicle?: { model?: string; speed?: number; health?: number }; // absent when not in a vehicle
 };
 
 export type Ban = {
@@ -77,10 +85,26 @@ export type Ban = {
   reason: string;
   detectionType: string;
   evidenceUrl: string | null;
+  ruleVersion: string | null;
+  evidenceHash: string | null;
+  appealDiscordUrl: string | null;
   bannedAt: string;
   expiresAt: string | null;
   bannedBy: string;
   identifiers: Identifier[];
+};
+
+// Shared between apps/ingress-api (storage + write) and apps/server (customer-facing read proxy)
+// so the capture-id format and the set of files a capture may contain can only ever drift by
+// editing this one place — previously each app hardcoded its own copy, and a change to one
+// without the other would 404 valid files or silently accept invalid ones.
+export const EVIDENCE_CAPTURE_ID_REGEX = /^\d+-\d+-\d+$/;
+export const EVIDENCE_FILE_NAMES = ["clip.webm", "screenshot.webp", "manifest.json"] as const;
+export type EvidenceFileName = (typeof EVIDENCE_FILE_NAMES)[number];
+export const EVIDENCE_CONTENT_TYPES: Record<EvidenceFileName, string> = {
+  "clip.webm": "video/webm",
+  "screenshot.webp": "image/webp",
+  "manifest.json": "application/json; charset=utf-8",
 };
 
 export type ServerLogSeverity = "info" | "warning" | "detection" | "critical";
@@ -154,6 +178,20 @@ export type Version = {
   version: string;
   changelog: string;
   updatedAt: string;
+};
+
+// ---------------------------------------------------------------------------
+// Auto-updater bundle (Batch 3 #7) — apps/server signs on upload (admin), apps/ingress-api
+// serves it as-is over the authenticated WS (getUpdate), Wails/stuff/server/ingress.js (Part 3)
+// verifies the signature before writing any file to disk.
+// ---------------------------------------------------------------------------
+
+export type UpdateBundleFile = { path: string; contentBase64: string };
+
+export type UpdateBundle = {
+  version: string;
+  files: UpdateBundleFile[];
+  signature: string;
 };
 
 export type Coupon = {
@@ -241,3 +279,67 @@ export type IngressLogEntry = {
 export type IngressPlayerStateBatch = {
   players: LivePlayerState[];
 };
+
+/** `healthReport` ingress message — the FiveM anticheat's own version + an OPEN map of named
+ *  self-check results (e.g. invoker/anti-tamper checks, see Wails/CLAUDE.md). `checks` is
+ *  intentionally untyped beyond string->boolean: the client extends it over time, this contract
+ *  never hardcodes specific check names. See apps/ingress-api/src/handlers.ts's
+ *  handleHealthReport. */
+export type ServerHealthReport = {
+  version: string;
+  checks: Record<string, boolean>;
+};
+
+/** Per-license health snapshot for a future admin aggregate ("how many servers on latest
+ *  version / passed all checks") — `onLatest`/`allPassed` are computed Panel-side (not stored),
+ *  from `version`/`checks` compared against the latest uploaded Version and an all-true scan of
+ *  `checks` respectively. Not wired up to any route/UI yet. */
+export type ServerHealthStatus = {
+  licenseId: string;
+  version: string;
+  checks: Record<string, boolean>;
+  onLatest: boolean;
+  allPassed: boolean;
+};
+
+/** One client-reported native value change (or a server/client OneSync cross-check mismatch) from
+ *  the Wails-staff-only native value watcher diagnostic — see apps/server/src/routes/admin.ts's
+ *  native-watch toggle (admin-only, not a licensee-facing feature) and
+ *  apps/ingress-api/src/handlers.ts's handleNativeWatch. `mismatch: true` flags a disagreement
+ *  between the client's self-reported value and the server's own OneSync-read truth (a real
+ *  anti-cheat signal — a lying/hooked native — but this feature only logs it, never bans). */
+export type NativeWatchChange = {
+  native: string;
+  from?: boolean | number | string | null;
+  to: boolean | number | string;
+  mismatch?: boolean;
+  mismatchDurationMs?: number;
+};
+
+// ---------------------------------------------------------------------------
+// Realtime event envelope (license:{id}:events channel, apps/ingress-api + apps/server)
+// ---------------------------------------------------------------------------
+
+/**
+ * FiveM -> browser leg of WebRTC signaling. `answer`/`candidate` are typed `unknown` here
+ * rather than as the precise DOM types (RTCSessionDescriptionInit/RTCIceCandidateInit) — this
+ * package has no "DOM" in its consuming apps' tsconfig `lib` (apps/ingress-api, apps/server run
+ * Node-only), and this file is type-checked as part of each consumer's program, not compiled
+ * standalone. The web consumer (apps/web/lib/webrtc/use-stream-viewer.ts) narrows to the precise
+ * DOM types where it actually calls setRemoteDescription/addIceCandidate.
+ */
+export type WebrtcSignalEvent =
+  | { type: "webrtc:answer"; data: { streamId: string; answer: unknown } }
+  | { type: "webrtc:ice_candidate"; data: { streamId: string; candidate: unknown } }
+  | { type: "webrtc:stream_started"; data: { streamId: string } }
+  | { type: "webrtc:stream_stopped"; data: { streamId: string; reason?: string } };
+
+/** Every message published on `license:{id}:events` — the unified envelope is always
+ *  `{ type, data }`, see publishLicenseEvent in apps/ingress-api/src/realtime.ts and
+ *  apps/server/src/realtime/hub.ts. */
+export type LicenseEvent =
+  | { type: "ban:created"; data: { ban: Ban } }
+  | { type: "ban:deleted"; data: { banId: string } }
+  | { type: "log:created"; data: { log: ServerLog } }
+  | { type: "players:live"; data: { players: LivePlayerState[] } }
+  | WebrtcSignalEvent;

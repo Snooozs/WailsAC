@@ -2,6 +2,7 @@ import { createServer } from "node:http";
 import express from "express";
 
 import { authRouter } from "./routes/auth.js";
+import { evidenceRouter } from "./routes/evidence.js";
 import { attachIngressWebSocket } from "./ws.js";
 
 const PORT = Number(process.env.PORT ?? 3002);
@@ -19,6 +20,7 @@ app.use(express.json());
 app.get("/healthz", (_req, res) => res.json({ ok: true }));
 
 app.use(authRouter);
+app.use(evidenceRouter);
 
 const server = createServer(app);
 attachIngressWebSocket(server);

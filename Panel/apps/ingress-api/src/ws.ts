@@ -3,16 +3,24 @@ import { WebSocketServer } from "ws";
 import Redis from "ioredis";
 import { db, type License } from "@wails/database";
 import { normalizeIp } from "./lib/license-check.js";
-import { pendingSessionKey } from "./routes/auth.js";
+import { pendingSessionKey, redeemedSessionKey, REDEEMED_SESSION_TTL_SECONDS } from "./routes/auth.js";
 import {
+  blacklistLicense,
   handleBan,
   handleBlacklist,
   handleGetBans,
+  handleGetUpdate,
+  handleHealthReport,
   handleHeartbeat,
+  handleEvidenceChunk,
+  handleEvidenceFinalize,
+  handleEvidenceStart,
   handleLogs,
+  handleNativeWatch,
   handlePlayers,
   handlePlayerState,
   handleWebrtcClientEvent,
+  isTamperError,
   livePlayersKey,
   type HandlerResult,
 } from "./handlers.js";
@@ -23,6 +31,24 @@ const downstreamSubscriber = new Redis(REDIS_URL);
 
 const DOWNSTREAM_PREFIX = "license:";
 const DOWNSTREAM_SUFFIX = ":downstream";
+
+// Per-socket message rate limit (applied in the ws.on("message") handler). Even an authenticated,
+// IP-pinned licensed server must not be able to flood the ingress — a compromised one could hammer
+// the DB/CPU otherwise. Generous cap: normal traffic is playerState ~every 2s + heartbeat 15s +
+// health 60s + occasional ban/webrtc bursts, all well under 30/s. Excess is dropped (not
+// blacklisted — dropping caps load without killing a bursty-but-legit connection).
+const MSG_RATE_BURST = 300; // messages
+const MSG_RATE_WINDOW_MS = 10000; // per 10s window → 30/s sustained
+
+// Evidence chunk uploads get their OWN, separate, more generous budget — a max-size capture
+// (8MB / 18KB chunks) is ~456 evidenceChunk messages sent back-to-back, which would blow through
+// the shared MSG_RATE_BURST above (and, while it lasted, starve heartbeat/playerState/ban traffic
+// sharing the same socket). Reviewed 2026-07-17: this was previously counted against the shared
+// bucket, silently corrupting captures over ~300 chunks (a dropped chunk desyncs ingress-api's
+// sequential chunkIndex bookkeeping in handleEvidenceChunk).
+const EVIDENCE_RATE_BURST = 700;
+const EVIDENCE_RATE_WINDOW_MS = 10000;
+const EVIDENCE_MESSAGE_TYPES = new Set(["evidenceStart", "evidenceChunk", "evidenceFinalize"]);
 
 /** Currently-connected FiveM sockets, keyed by license id — lets a downstream event (browser ->
  *  FiveM, e.g. a WebRTC offer) reach the one open connection for that license. Populated on
@@ -42,18 +68,26 @@ downstreamSubscriber.on("pmessage", (_pattern, channel, message) => {
 
 type IncomingMessage =
   | { type: "heartbeat"; payload: unknown }
+  | { type: "healthReport"; payload: unknown }
   | { type: "players"; payload: unknown }
   | { type: "playerState"; payload: unknown }
   | { type: "ban"; payload: unknown }
   | { type: "logs"; payload: unknown }
   | { type: "blacklist"; payload: unknown }
   | { type: "webrtcClientEvent"; payload: unknown }
-  | { type: "getBans" };
+  | { type: "nativeWatch"; payload: unknown }
+  | { type: "evidenceStart"; payload: unknown }
+  | { type: "evidenceChunk"; payload: unknown }
+  | { type: "evidenceFinalize"; payload: unknown }
+  | { type: "getBans" }
+  | { type: "getUpdate"; payload: unknown };
 
 async function routeMessage(license: License, message: IncomingMessage): Promise<HandlerResult> {
   switch (message.type) {
     case "heartbeat":
       return handleHeartbeat(license, message.payload);
+    case "healthReport":
+      return handleHealthReport(license, message.payload);
     case "players":
       return handlePlayers(license, message.payload);
     case "playerState":
@@ -66,8 +100,18 @@ async function routeMessage(license: License, message: IncomingMessage): Promise
       return handleBlacklist(license, message.payload);
     case "webrtcClientEvent":
       return handleWebrtcClientEvent(license, message.payload);
+    case "nativeWatch":
+      return handleNativeWatch(license, message.payload);
+    case "evidenceStart":
+      return handleEvidenceStart(license, message.payload);
+    case "evidenceChunk":
+      return handleEvidenceChunk(license, message.payload);
+    case "evidenceFinalize":
+      return handleEvidenceFinalize(license, message.payload);
     case "getBans":
       return handleGetBans(license);
+    case "getUpdate":
+      return handleGetUpdate(license, message.payload);
     default:
       return { ok: false, error: "unknown_message_type" };
   }
@@ -95,24 +139,72 @@ export function attachIngressWebSocket(server: Server) {
 
     const pendingLicenseId = await redis.get(pendingSessionKey(sessionToken));
     if (!pendingLicenseId) {
-      socket.destroy(); // token unknown, expired, or already redeemed
+      // Anti-Crack: a token that's merely unknown/expired (never issued, or issued but never
+      // redeemed, past its 5-minute TTL) is indistinguishable from one that WAS valid and got
+      // redeemed already — unless it shows up under redeemedSessionKey, written the moment a
+      // valid token gets consumed below. A hit there means this exact single-use token is being
+      // presented a second time: a replay, not an honest race or a stale token, so blacklist the
+      // license it was issued for.
+      const replayedLicenseId = await redis.get(redeemedSessionKey(sessionToken));
+      if (replayedLicenseId) {
+        await blacklistLicense(replayedLicenseId, "session token replay (single-use token reused)");
+      }
+      socket.destroy();
       return;
     }
 
-    // Token is single-use: whether the upgrade succeeds or not from here, it's spent.
+    // Token is single-use: whether the upgrade succeeds or not from here, it's spent. Recorded
+    // under redeemedSessionKey (see above) so a later reuse of this same token within the window
+    // is detectable as a replay instead of looking like a plain unknown/expired token.
     await redis.del(pendingSessionKey(sessionToken));
+    await redis.set(redeemedSessionKey(sessionToken), pendingLicenseId, "EX", REDEEMED_SESSION_TTL_SECONDS);
 
     const license = await db.license.findUnique({ where: { id: pendingLicenseId } });
     const callerIp = normalizeIp(req.socket.remoteAddress ?? "");
     const licenseIp = license?.serverIp ? normalizeIp(license.serverIp) : null;
 
-    if (!license || license.isBanned || licenseIp !== callerIp) {
+    if (!license || license.isBanned) {
+      socket.destroy();
+      return;
+    }
+
+    if (licenseIp !== callerIp) {
+      // Anti-Crack: a *valid, freshly-redeemed* token being presented from an IP that isn't the
+      // license's pinned serverIp means either the token leaked to a second host, or the FXServer
+      // itself changed IP without the Panel being updated (the false-positive risk this is
+      // weighed against) — normalizeIp() (lib/license-check.ts) already collapses the
+      // "::ffff:"-prefixed dual-stack form and the two loopback spellings before this comparison,
+      // which covers the common false-positive source; a genuine IP change (e.g. DHCP lease
+      // renewal, host migration) still blacklists, requiring the customer to re-pin serverIp in
+      // the Panel and have the license's isBanned manually cleared afterward.
+      await blacklistLicense(
+        license.id,
+        `session token used from a non-pinned IP (issued for ${licenseIp}, WS from ${callerIp})`
+      );
       socket.destroy();
       return;
     }
 
     wss.handleUpgrade(req, socket, head, (ws) => {
+      // Cap concurrent sockets per license at 1, newest wins — a stale connection (network drop
+      // the other side never saw, or a reconnect that raced this one) shouldn't get to sit open
+      // forever alongside the new one. The old socket's own "close" handler below is a no-op
+      // here since fivemSockets already points at the new ws by the time it fires.
+      const existing = fivemSockets.get(license.id);
+      if (existing && existing.readyState === existing.OPEN) {
+        existing.close(1000, "superseded_by_new_connection");
+      }
+
       fivemSockets.set(license.id, ws);
+
+      // Per-socket message-rate buckets (see MSG_RATE_*/EVIDENCE_RATE_* above). Each refills to
+      // full once its own window elapses. Evidence messages draw from their own bucket so a
+      // capture upload can never starve (or be starved by) routine heartbeat/playerState/ban
+      // traffic sharing this same socket.
+      let msgTokens = MSG_RATE_BURST;
+      let msgLastRefill = Date.now();
+      let evidenceTokens = EVIDENCE_RATE_BURST;
+      let evidenceLastRefill = Date.now();
 
       ws.send(
         JSON.stringify({
@@ -127,15 +219,64 @@ export function attachIngressWebSocket(server: Server) {
         try {
           message = JSON.parse(raw.toString());
         } catch {
+          // Anti-Crack: this socket is already authenticated (license is trusted at this point),
+          // so a frame that isn't even valid JSON isn't version skew — a legitimate client always
+          // sends JSON.stringify output. Most likely a tampered/rewritten ingress client. Close
+          // instead of just erroring so the (now-blacklisted) license can't keep the socket open.
+          await blacklistLicense(license.id, "malformed JSON frame on authenticated ingress socket");
           ws.send(JSON.stringify({ type: "error", error: "invalid_json" }));
+          ws.close(1008, "anti_crack_violation");
+          // Deleting here (rather than leaving it to the "close" handler below) means that
+          // handler's own live-players redis cleanup is skipped for this disconnect — acceptable
+          // since handlePlayerState's LIVE_PLAYERS_TTL_SECONDS (10s) is exactly the safety net for
+          // this kind of non-clean teardown.
+          if (fivemSockets.get(license.id) === ws) fivemSockets.delete(license.id);
           return;
+        }
+
+        // Evidence messages draw from their own dedicated bucket (see EVIDENCE_RATE_* above);
+        // everything else uses the shared per-socket bucket, unchanged.
+        const now = Date.now();
+        if (EVIDENCE_MESSAGE_TYPES.has(message.type)) {
+          if (now - evidenceLastRefill >= EVIDENCE_RATE_WINDOW_MS) {
+            evidenceTokens = EVIDENCE_RATE_BURST;
+            evidenceLastRefill = now;
+          }
+          if (evidenceTokens <= 0) return; // over the rate limit — drop without processing
+          evidenceTokens -= 1;
+        } else {
+          if (now - msgLastRefill >= MSG_RATE_WINDOW_MS) {
+            msgTokens = MSG_RATE_BURST;
+            msgLastRefill = now;
+          }
+          if (msgTokens <= 0) return; // over the rate limit — drop without processing
+          msgTokens -= 1;
         }
 
         const result = await routeMessage(license, message);
         if (result.ok) {
           ws.send(JSON.stringify({ type: `${message.type}:ack`, ...(result.data ? { data: result.data } : {}) }));
+          return;
+        }
+
+        ws.send(JSON.stringify({ type: "error", error: result.error, for: message.type }));
+
+        if (isTamperError(result.error)) {
+          // Anti-Crack: e.g. "unknown_message_type" — an honest client only ever sends the
+          // message types it was built with; a `type` outside routeMessage's switch means the
+          // ingress protocol itself is being probed/tampered with, not a schema drifting across
+          // versions (that's "invalid_body", handled below, log-only).
+          await blacklistLicense(license.id, `ingress protocol violation: ${result.error}`);
+          ws.close(1008, "anti_crack_violation");
+          // Deleting here (rather than leaving it to the "close" handler below) means that
+          // handler's own live-players redis cleanup is skipped for this disconnect — acceptable
+          // since handlePlayerState's LIVE_PLAYERS_TTL_SECONDS (10s) is exactly the safety net for
+          // this kind of non-clean teardown.
+          if (fivemSockets.get(license.id) === ws) fivemSockets.delete(license.id);
         } else {
-          ws.send(JSON.stringify({ type: "error", error: result.error, for: message.type }));
+          // e.g. "invalid_body" — most likely a version-skew zod mismatch, not tampering. Log
+          // only, no blacklist; the existing error response above already told the caller.
+          console.warn(`[anti-crack] license ${license.id}: non-tamper rejection (${result.error}) for ${message.type}`);
         }
       });
 
@@ -144,10 +285,15 @@ export function attachIngressWebSocket(server: Server) {
         // /auth + sessionToken. Clean disconnect also clears the live-players snapshot right
         // away instead of waiting out its TTL (handlePlayerState's safety net for the unclean
         // case — crash, network drop — where this handler never runs).
+        // Only act if this socket is still the current one for the license: when a newer
+        // connection superseded this one (see the cap above), the map already points at the new
+        // ws, and clearing the shared live-players key here would blank the NEW connection's
+        // snapshot for ~2s until its next playerState push.
+        if (fivemSockets.get(license.id) !== ws) return;
+        fivemSockets.delete(license.id);
         redis.del(livePlayersKey(license.id)).catch((err) => {
           console.error("Failed to clear live-players snapshot on disconnect", err);
         });
-        if (fivemSockets.get(license.id) === ws) fivemSockets.delete(license.id);
       });
     });
   });

@@ -1,6 +1,10 @@
 import { z } from "zod";
 import Redis from "ioredis";
+import { createHash } from "node:crypto";
+import { appendFile, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import path from "node:path";
 import { db, type License } from "@wails/database";
+import { EVIDENCE_CAPTURE_ID_REGEX, EVIDENCE_FILE_NAMES } from "@wails/types";
 import { publishLicenseEvent } from "./realtime.js";
 
 /**
@@ -24,6 +28,33 @@ const identifierSchema = z.object({
 
 export type HandlerResult = { ok: true; data?: unknown } | { ok: false; error: string };
 
+/**
+ * Anti-Crack: which `routeMessage`/handler error codes indicate ingress-protocol tampering
+ * (malformed frame, unknown message type, ...) vs. a benign/version-skew rejection. "invalid_body"
+ * is deliberately NOT in this set — a zod schema can legitimately drift between client/backend
+ * versions during a rollout, so that one is log-only in ws.ts, never a blacklist trigger.
+ */
+export const TAMPER_ERROR_CODES = new Set(["unknown_message_type"]);
+
+export function isTamperError(errorCode: string): boolean {
+  return TAMPER_ERROR_CODES.has(errorCode);
+}
+
+/**
+ * Single choke point for permanently blacklisting a license over an anti-crack trigger — called
+ * both by the client's own self-report (handleBlacklist below) and by ws.ts's server-side
+ * detections (malformed frame, unknown message type, session-token replay, IP mismatch). Kept
+ * here rather than duplicated per call site so every trigger produces the identical DB write and
+ * log line.
+ */
+export async function blacklistLicense(licenseId: string, reason: string): Promise<void> {
+  await db.license.update({
+    where: { id: licenseId },
+    data: { isBanned: true, banReason: `Anti-Crack: ${reason}` },
+  });
+  console.warn(`[anti-crack] license ${licenseId} blacklisted: ${reason}`);
+}
+
 const heartbeatSchema = z.object({
   isOnline: z.boolean(),
   playerCount: z.number().int().min(0),
@@ -41,7 +72,37 @@ export async function handleHeartbeat(license: License, payload: unknown): Promi
     update: { ...parsed.data, lastActiveAt: new Date() },
   });
 
-  publishLicenseEvent(license.id, { type: "server:heartbeat", info });
+  publishLicenseEvent(license.id, "server:heartbeat", { info });
+  return { ok: true };
+}
+
+const healthReportSchema = z.object({
+  version: z.string().min(1),
+  checks: z.record(z.string(), z.boolean()),
+});
+
+/**
+ * Server-side self-check telemetry (Wails/CLAUDE.md's invoker/anti-tamper hardening reporting
+ * home) — `checks` is an OPEN map of named booleans the client extends over time, so this
+ * deliberately does NOT enumerate/hardcode specific check names, only validates the shape
+ * (string keys, boolean values). Stored as the latest snapshot on ServerInfo (mirrors
+ * handleHeartbeat's upsert shape), not historized — same rationale as handleHeartbeat itself.
+ */
+export async function handleHealthReport(license: License, payload: unknown): Promise<HandlerResult> {
+  const parsed = healthReportSchema.safeParse(payload);
+  if (!parsed.success) return { ok: false, error: "invalid_body" };
+
+  await db.serverInfo.upsert({
+    where: { licenseId: license.id },
+    create: { licenseId: license.id, version: parsed.data.version, health: parsed.data.checks, lastActiveAt: new Date() },
+    update: { version: parsed.data.version, health: parsed.data.checks, lastActiveAt: new Date() },
+  });
+
+  publishLicenseEvent(license.id, "server:health", {
+    version: parsed.data.version,
+    checks: parsed.data.checks,
+    reportedAt: new Date().toISOString(),
+  });
   return { ok: true };
 }
 
@@ -96,6 +157,10 @@ const livePlayerSchema = z.object({
   heading: z.number(),
   position: z.object({ x: z.number(), y: z.number(), z: z.number() }),
   status: z.enum(["ON_FOOT", "IN_VEHICLE", "SWIMMING", "DEAD"]),
+  speed: z.number().optional(),
+  weapon: z.string().optional(),
+  ammo: z.number().optional(),
+  vehicle: z.object({ model: z.string().optional(), speed: z.number().optional(), health: z.number().optional() }).optional(),
 });
 const playerStateBatchSchema = z.object({ players: z.array(livePlayerSchema).max(512) });
 
@@ -113,7 +178,7 @@ export async function handlePlayerState(license: License, payload: unknown): Pro
   if (!parsed.success) return { ok: false, error: "invalid_body" };
 
   await redis.set(livePlayersKey(license.id), JSON.stringify(parsed.data.players), "EX", LIVE_PLAYERS_TTL_SECONDS);
-  publishLicenseEvent(license.id, { type: "players:live", players: parsed.data.players });
+  publishLicenseEvent(license.id, "players:live", { players: parsed.data.players });
   return { ok: true };
 }
 
@@ -124,6 +189,8 @@ const reportBanSchema = z.object({
   reason: z.string().min(1),
   detectionType: z.string().min(1),
   evidenceUrl: z.string().url().optional(),
+  ruleVersion: z.string().trim().min(1).max(64).optional(),
+  evidenceHash: z.string().regex(/^[a-f0-9]{64}$/i).optional(),
 });
 
 export async function handleBan(license: License, payload: unknown): Promise<HandlerResult> {
@@ -150,12 +217,15 @@ export async function handleBan(license: License, payload: unknown): Promise<Han
       reason: data.reason,
       detectionType: data.detectionType,
       evidenceUrl: data.evidenceUrl,
+      ruleVersion: data.ruleVersion,
+      evidenceHash: data.evidenceHash,
+      appealDiscordUrl: license.appealDiscordUrl,
       bannedBy: "Wails Anticheat",
     },
     include: { player: { include: { identifiers: true } } },
   });
 
-  publishLicenseEvent(license.id, { type: "ban:created", ban });
+  publishLicenseEvent(license.id, "ban:created", { ban });
   return { ok: true, data: { banId: ban.id } };
 }
 
@@ -190,7 +260,7 @@ export async function handleLogs(license: License, payload: unknown): Promise<Ha
     parsed.data.logs.map((log) => db.serverLog.create({ data: { licenseId: license.id, ...log } }))
   );
   for (const log of created) {
-    publishLicenseEvent(license.id, { type: "log:created", log });
+    publishLicenseEvent(license.id, "log:created", { log });
   }
   return { ok: true };
 }
@@ -205,9 +275,77 @@ export async function handleBlacklist(license: License, payload: unknown): Promi
   const parsed = blacklistSchema.safeParse(payload);
   if (!parsed.success) return { ok: false, error: "invalid_body" };
 
-  await db.license.update({
-    where: { id: license.id },
-    data: { isBanned: true, banReason: `Anti-Crack: ${parsed.data.reason}` },
+  await blacklistLicense(license.id, parsed.data.reason);
+  return { ok: true };
+}
+
+const getUpdateSchema = z.object({ currentVersion: z.string().min(1) });
+
+/**
+ * Auto-updater (Batch 3 #7): the FiveM client reports its own version (read from
+ * fxmanifest.lua's `version` field, see Wails/CLAUDE.md) at boot over this already-authenticated
+ * socket; we compare against the latest uploaded Version+VersionBundle (see
+ * apps/server/src/routes/admin.ts's bundle-upload endpoint) and hand back the signed bundle
+ * as-is if it's newer — never re-signing here, the signature was produced once at upload time.
+ * No version with a bundle yet, or the caller is already current -> `{ upToDate: true }`.
+ * `invalid_body` is deliberately not a tamper error (see TAMPER_ERROR_CODES) — a client on an
+ * old, pre-updater build simply won't send this message shape at all, and a mismatched schema
+ * during a rollout is version skew, not an attack.
+ */
+export async function handleGetUpdate(license: License, payload: unknown): Promise<HandlerResult> {
+  const parsed = getUpdateSchema.safeParse(payload);
+  if (!parsed.success) return { ok: false, error: "invalid_body" };
+
+  const latest = await db.version.findFirst({
+    orderBy: { updatedAt: "desc" },
+    include: { bundle: true },
+  });
+
+  if (!latest?.bundle || latest.version === parsed.data.currentVersion) {
+    return { ok: true, data: { upToDate: true } };
+  }
+
+  return {
+    ok: true,
+    data: {
+      upToDate: false,
+      bundle: {
+        version: latest.version,
+        files: latest.bundle.files,
+        signature: latest.bundle.signature,
+      },
+    },
+  };
+}
+
+const nativeWatchChangeSchema = z.object({
+  native: z.string().min(1).max(64),
+  from: z.union([z.boolean(), z.number(), z.string()]).nullable().optional(),
+  to: z.union([z.boolean(), z.number(), z.string()]),
+  mismatch: z.boolean().optional(),
+  mismatchDurationMs: z.number().optional(),
+});
+const nativeWatchSchema = z.object({
+  serverId: z.number().int(),
+  changes: z.array(nativeWatchChangeSchema).max(50),
+});
+
+/**
+ * Wails-staff-only diagnostic feature (native value watcher, see apps/server/src/routes/admin.ts's
+ * native-watch toggle) — reports a connected player's client-reported native value changes plus
+ * any server/client OneSync cross-check mismatches (a lying/hooked native, logged only, never
+ * banned here). `invalid_body` is deliberately not a tamper error (see TAMPER_ERROR_CODES) — this
+ * is realtime-only telemetry, no DB write, so a schema mismatch during a rollout must never
+ * blacklist the license.
+ */
+export async function handleNativeWatch(license: License, payload: unknown): Promise<HandlerResult> {
+  const parsed = nativeWatchSchema.safeParse(payload);
+  if (!parsed.success) return { ok: false, error: "invalid_body" };
+
+  publishLicenseEvent(license.id, "player:nativeWatch", {
+    serverId: parsed.data.serverId,
+    changes: parsed.data.changes,
+    reportedAt: new Date().toISOString(),
   });
   return { ok: true };
 }
@@ -228,10 +366,201 @@ export async function handleWebrtcClientEvent(license: License, payload: unknown
   const parsed = webrtcClientEventSchema.safeParse(payload);
   if (!parsed.success) return { ok: false, error: "invalid_body" };
 
-  publishLicenseEvent(license.id, {
-    type: `webrtc:${parsed.data.eventType}`,
-    streamId: parsed.data.streamId,
+  // publishLicenseEvent's envelope `type` is a trusted param here (built from the validated
+  // eventType, never from client input directly), so it can't be forged. `parsed.data.data` is
+  // fully client-controlled (z.record(z.string(), z.unknown())) — it's spread FIRST and the
+  // trusted `streamId` spread LAST, so the client can't override the one routing field that
+  // lives inside `data`. Neither routing field (envelope `type` nor `data.streamId`) is
+  // client-forgeable; the client blob is only ever read for the matching webrtc type.
+  publishLicenseEvent(license.id, `webrtc:${parsed.data.eventType}`, {
     ...parsed.data.data,
+    streamId: parsed.data.streamId,
   });
   return { ok: true };
+}
+
+// ---------------------------------------------------------------------------
+// Evidence uploads — a FiveM NUI keeps a small local ring buffer and sends it only when the
+// server asks for a capture during a pending ban. Files are kept on ingress storage and are read
+// through the authenticated Panel proxy, never exposed as a public static directory.
+// ---------------------------------------------------------------------------
+
+const EVIDENCE_STORAGE_DIR = path.resolve(process.env.EVIDENCE_STORAGE_DIR ?? path.join(process.cwd(), "data", "evidence"));
+const EVIDENCE_PANEL_API_URL = (process.env.PANEL_API_URL ?? "http://localhost:3001").replace(/\/$/, "");
+const EVIDENCE_MAX_BYTES = 8 * 1024 * 1024;
+const EVIDENCE_CAPTURE_ID = EVIDENCE_CAPTURE_ID_REGEX;
+const EVIDENCE_BASE64 = /^[A-Za-z0-9+/]*={0,2}$/;
+const EVIDENCE_FILES = new Set<string>(EVIDENCE_FILE_NAMES);
+// No aggregate cap existed before — a single ban wave hitting many players at once could spawn
+// unbounded concurrent up-to-8MB captures for one license. Small enough to bound worst-case disk/
+// memory use, generous enough that legitimate simultaneous bans (rare) aren't rejected.
+const EVIDENCE_MAX_CONCURRENT_PER_LICENSE = 10;
+
+type PendingEvidenceUpload = {
+  directory: string;
+  clipPartPath: string;
+  nextChunk: number;
+  bytes: number;
+  writeChain: Promise<void>;
+  metadata: {
+    captureId: string;
+    playerId: number;
+    playerName: string;
+    playerLicense: string;
+    detectionType: string;
+    reason: string;
+    mimeType: string;
+    startedAt: string;
+  };
+};
+
+const evidenceUploads = new Map<string, PendingEvidenceUpload>();
+
+function evidenceKey(licenseId: string, captureId: string): string {
+  return `${licenseId}:${captureId}`;
+}
+
+const evidenceStartSchema = z.object({
+  captureId: z.string().regex(EVIDENCE_CAPTURE_ID),
+  playerId: z.number().int().nonnegative(),
+  playerName: z.string().min(1).max(128),
+  playerLicense: z.string().min(1).max(256),
+  detectionType: z.string().min(1).max(128),
+  reason: z.string().min(1).max(512),
+  mimeType: z.string().min(1).max(64),
+});
+
+/** Counts captures currently tracked for this license (evidenceUploads keys are `${licenseId}:${captureId}`). */
+function countActiveCaptures(licenseId: string): number {
+  let count = 0;
+  const prefix = `${licenseId}:`;
+  for (const key of evidenceUploads.keys()) {
+    if (key.startsWith(prefix)) count += 1;
+  }
+  return count;
+}
+
+export async function handleEvidenceStart(license: License, payload: unknown): Promise<HandlerResult> {
+  const parsed = evidenceStartSchema.safeParse(payload);
+  if (!parsed.success) return { ok: false, error: "invalid_body" };
+  const key = evidenceKey(license.id, parsed.data.captureId);
+  if (evidenceUploads.has(key)) return { ok: false, error: "capture_exists" };
+  if (countActiveCaptures(license.id) >= EVIDENCE_MAX_CONCURRENT_PER_LICENSE) {
+    return { ok: false, error: "too_many_concurrent_captures" };
+  }
+
+  const directory = path.join(EVIDENCE_STORAGE_DIR, license.id, parsed.data.captureId);
+  await mkdir(directory, { recursive: true });
+  const clipPartPath = path.join(directory, "clip.webm.part");
+  await writeFile(clipPartPath, Buffer.alloc(0));
+
+  evidenceUploads.set(key, {
+    directory,
+    clipPartPath,
+    nextChunk: 0,
+    bytes: 0,
+    writeChain: Promise.resolve(),
+    metadata: { ...parsed.data, startedAt: new Date().toISOString() },
+  });
+  // Abandoned capture (client crash, dropped connection, the finalize/give-up timeout race) must
+  // not leak disk space forever — this previously only cleared the in-memory bookkeeping entry
+  // and left the directory + partial clip file on disk permanently. `force: true` makes this a
+  // no-op if the directory was already removed by a (hypothetically) successful finalize that
+  // raced this same timeout.
+  setTimeout(() => {
+    if (!evidenceUploads.delete(key)) return;
+    rm(directory, { recursive: true, force: true }).catch((err) => {
+      console.error(`Failed to clean up abandoned evidence capture ${key}`, err);
+    });
+  }, 60_000);
+  return { ok: true };
+}
+
+const evidenceChunkSchema = z.object({
+  captureId: z.string().regex(EVIDENCE_CAPTURE_ID),
+  chunkIndex: z.number().int().nonnegative(),
+  chunkBase64: z.string().min(1).max(25_000).regex(EVIDENCE_BASE64),
+});
+
+export async function handleEvidenceChunk(license: License, payload: unknown): Promise<HandlerResult> {
+  const parsed = evidenceChunkSchema.safeParse(payload);
+  if (!parsed.success) return { ok: false, error: "invalid_body" };
+  const key = evidenceKey(license.id, parsed.data.captureId);
+  const capture = evidenceUploads.get(key);
+  if (!capture || parsed.data.chunkIndex !== capture.nextChunk) return { ok: false, error: "invalid_capture_state" };
+
+  const chunk = Buffer.from(parsed.data.chunkBase64, "base64");
+  if (chunk.length === 0 || capture.bytes + chunk.length > EVIDENCE_MAX_BYTES) return { ok: false, error: "evidence_too_large" };
+  capture.nextChunk += 1;
+  capture.bytes += chunk.length;
+  capture.writeChain = capture.writeChain.then(() => appendFile(capture.clipPartPath, chunk));
+  try {
+    await capture.writeChain;
+  } catch {
+    evidenceUploads.delete(key);
+    return { ok: false, error: "evidence_write_failed" };
+  }
+  return { ok: true };
+}
+
+const evidenceFinalizeSchema = z.object({
+  captureId: z.string().regex(EVIDENCE_CAPTURE_ID),
+  totalChunks: z.number().int().min(0).max(512),
+  screenshotBase64: z.string().max(550_000).regex(EVIDENCE_BASE64),
+});
+
+export async function handleEvidenceFinalize(license: License, payload: unknown): Promise<HandlerResult> {
+  const parsed = evidenceFinalizeSchema.safeParse(payload);
+  if (!parsed.success) return { ok: false, error: "invalid_body" };
+  const key = evidenceKey(license.id, parsed.data.captureId);
+  const capture = evidenceUploads.get(key);
+  if (!capture || parsed.data.totalChunks !== capture.nextChunk) return { ok: false, error: "invalid_capture_state" };
+  if (parsed.data.totalChunks === 0) {
+    // A near-empty capture (e.g. a ban within the first ~30s of a session, before the client's
+    // ring buffer had time to fill) is not useful evidence — finalizing it anyway would produce a
+    // Ban record with a valid-looking evidenceUrl pointing at nothing. Reject and clean up rather
+    // than silently accepting it as a normal successful upload.
+    evidenceUploads.delete(key);
+    await rm(capture.directory, { recursive: true, force: true }).catch(() => {});
+    return { ok: false, error: "evidence_empty" };
+  }
+
+  try {
+    await capture.writeChain;
+    const clipPath = path.join(capture.directory, "clip.webm");
+    await rename(capture.clipPartPath, clipPath);
+    const screenshot = parsed.data.screenshotBase64 ? Buffer.from(parsed.data.screenshotBase64, "base64") : Buffer.alloc(0);
+    if (screenshot.length > 0) await writeFile(path.join(capture.directory, "screenshot.webp"), screenshot);
+    const evidenceHash = createHash("sha256")
+      .update("wails-evidence-v1\0")
+      .update(await readFile(clipPath))
+      .update("\0")
+      .update(screenshot)
+      .digest("hex");
+    await writeFile(path.join(capture.directory, "manifest.json"), JSON.stringify({
+      ...capture.metadata,
+      completedAt: new Date().toISOString(),
+      videoBytes: capture.bytes,
+      totalChunks: capture.nextChunk,
+      screenshotAvailable: screenshot.length > 0,
+      evidenceHash,
+    }, null, 2));
+
+    return {
+      ok: true,
+      data: {
+        evidenceUrl: `${EVIDENCE_PANEL_API_URL}/api/licenses/${license.id}/evidence/${parsed.data.captureId}`,
+        evidenceHash,
+      },
+    };
+  } catch {
+    return { ok: false, error: "evidence_finalize_failed" };
+  } finally {
+    evidenceUploads.delete(key);
+  }
+}
+
+export function getEvidenceFilePath(licenseId: string, captureId: string, fileName: string): string | null {
+  if (!/^[A-Za-z0-9_-]+$/.test(licenseId) || !EVIDENCE_CAPTURE_ID.test(captureId) || !EVIDENCE_FILES.has(fileName)) return null;
+  return path.join(EVIDENCE_STORAGE_DIR, licenseId, captureId, fileName);
 }

@@ -1,4 +1,4 @@
-import { randomBytes, timingSafeEqual, scrypt as scryptCallback } from "node:crypto";
+import { randomBytes, timingSafeEqual, scrypt as scryptCallback, sign as edSign, verify as edVerify } from "node:crypto";
 import { promisify } from "node:util";
 import { hash as argon2Hash, verify as argon2Verify } from "@node-rs/argon2";
 
@@ -38,6 +38,59 @@ export function verifySecretHash(secret: string, hash: string): Promise<boolean>
   return argon2Verify(hash, secret);
 }
 
+/**
+ * Auto-updater bundle signing (Batch 3 #7) — the FiveM client pulls its own update over the
+ * already-authenticated ingress WebSocket and must be able to verify it wasn't tampered with
+ * in transit/at rest before writing it to disk (SaveResourceFile) and self-restarting. Ed25519
+ * over a deterministic byte encoding, not HMAC: unlike the old per-request ingress HMAC (shared
+ * secret both sides must hold), the client only ever needs the *public* key embedded in
+ * ingress.js — the private key never leaves apps/server's env (UPDATE_SIGNING_PRIVATE_KEY).
+ *
+ * `files` must be `{ path, contentBase64 }` objects, `path` resource-relative (e.g.
+ * "fxmanifest.lua", "stuff/server/server.lua"). The exact key order and sort below is the
+ * contract both apps/server (signer) and ingress.js (verifier, Part 3) must reproduce byte for
+ * byte — any drift (different key order, different whitespace) breaks verification.
+ */
+export type UpdateBundleFile = { path: string; contentBase64: string };
+
+/**
+ * Deterministic byte encoding signed/verified for an update bundle: sort files by `path`
+ * ascending (so upload order never matters), then JSON.stringify an object with `version` first
+ * and `files` second, each file serialized as exactly `{ path, contentBase64 }` in that key
+ * order — matches ingress.js's plain-Node JSON.stringify byte-for-byte, since JS object key
+ * insertion order is preserved by both V8 (Node here) and whatever engine ingress.js's Part-3
+ * verifier runs under, as long as both sides build the object with the same key order.
+ */
+export function canonicalBundleBytes(version: string, files: UpdateBundleFile[]): Buffer {
+  const sortedFiles = [...files]
+    .sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0))
+    .map((f) => ({ path: f.path, contentBase64: f.contentBase64 }));
+  return Buffer.from(JSON.stringify({ version, files: sortedFiles }));
+}
+
+/** Signs an update bundle with the server-held Ed25519 private key (PEM, PKCS8). Returns a
+ *  base64 signature to store alongside the bundle (see VersionBundle.signature). */
+export function signBundle(privateKeyPem: string, version: string, files: UpdateBundleFile[]): string {
+  const bytes = canonicalBundleBytes(version, files);
+  return edSign(null, bytes, privateKeyPem).toString("base64");
+}
+
+/** Verifies an update bundle's signature against the public key (PEM, SPKI). Used by this
+ *  package's tests now; ingress.js (Part 3) mirrors this exact logic in plain Node. */
+export function verifyBundleSignature(
+  publicKeyPem: string,
+  version: string,
+  files: UpdateBundleFile[],
+  signatureB64: string
+): boolean {
+  const bytes = canonicalBundleBytes(version, files);
+  try {
+    return edVerify(null, bytes, publicKeyPem, Buffer.from(signatureB64, "base64"));
+  } catch {
+    return false;
+  }
+}
+
 /** WAILS-XXXX-XXXX-XXXX style license key, shown to the customer as their per-server credential. */
 export function generateLicenseKey(): string {
   const group = () => randomBytes(2).toString("hex").toUpperCase();
@@ -72,4 +125,40 @@ export function generateApiKeyPair(): { accessKey: string; secretKey: string } {
     accessKey: `wac_${randomBytes(16).toString("hex")}`,
     secretKey: `wsk_${randomBytes(24).toString("hex")}`,
   };
+}
+
+/**
+ * Constant-time string comparison for shared-secret checks (e.g. the evidence-proxy's internal
+ * token below). Unlike verifyPassword above — which always compares two hashes of the same known
+ * length — a raw secret comparison can have mismatched lengths, and `timingSafeEqual` throws
+ * rather than returning false in that case; a naive `try/catch` around it would leak the
+ * length-mismatch case via a different code path. Compare `a` against itself first (always equal
+ * length, so no throw) to keep the timing independent of the caller-supplied value's length, then
+ * still report false — the "real" comparison only ever runs when lengths already match.
+ */
+export function constantTimeEqual(a: string, b: string): boolean {
+  const bufA = Buffer.from(a);
+  const bufB = Buffer.from(b);
+  if (bufA.length !== bufB.length) {
+    timingSafeEqual(bufA, bufA);
+    return false;
+  }
+  return timingSafeEqual(bufA, bufB);
+}
+
+/**
+ * Shared secret between apps/ingress-api (raw evidence file storage) and apps/server (the
+ * customer-facing auth proxy in front of it) — apps/server never serves evidence files directly,
+ * it fetches them from ingress-api with this header so ingress-api's storage layer stays
+ * unreachable to a browser directly. NOT a per-request/expiring credential (unlike the ingress
+ * session-token or Ed25519 update-bundle patterns elsewhere in this codebase) — it's a fixed,
+ * long-lived internal secret, acceptable specifically because it's service-to-service on a
+ * private deployment boundary, not customer/client-facing. Falls back to a hardcoded dev value
+ * outside production so local development needs no extra setup; returns null in production if
+ * unset, which callers must treat as "evidence serving disabled" rather than silently allowing
+ * unauthenticated access.
+ */
+export function getInternalEvidenceToken(): string | null {
+  if (process.env.EVIDENCE_INTERNAL_TOKEN) return process.env.EVIDENCE_INTERNAL_TOKEN;
+  return process.env.NODE_ENV === "production" ? null : "wails-local-dev-evidence-token";
 }

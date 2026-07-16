@@ -1,0 +1,635 @@
+import { describe, it, expect, vi, beforeEach } from "vitest";
+import type { License } from "@wails/database";
+
+/**
+ * Unit tests for the ingress-api WebSocket message handlers (src/handlers.ts).
+ *
+ * These lock in the security-relevant behaviour that was fixed in the 2026-07-15 review pass:
+ *  - handleWebrtcClientEvent must never let the client-controlled `data` payload override the
+ *    envelope's own `type`/`streamId` routing fields (that would let a "client" forge arbitrary
+ *    dashboard events like `ban:deleted`/`log:created` over a channel meant only for WebRTC
+ *    signaling relay).
+ *  - Every handler rejects malformed payloads via zod *before* touching Redis/Postgres.
+ *  - The newly-added trusted-state fields (speed/weapon/ammo/vehicle) on handlePlayerState are
+ *    accepted when well-typed and reject the whole batch when mistyped.
+ *  - Anti-Crack (Batch 3 #8): isTamperError's tamper/non-tamper classification and the shared
+ *    blacklistLicense helper (used by both handleBlacklist's client self-report and ws.ts's
+ *    server-side triggers) do the right DB write. ws.ts's actual trigger wiring — malformed
+ *    frame, unknown message type, session-token replay, IP mismatch — is WebSocket-upgrade/
+ *    socket-integration territory and is intentionally not unit-tested here.
+ *
+ * Redis (ioredis) and the Prisma `db` client are mocked — this suite never touches a real
+ * database or Redis instance. Rate limiting / WS connection caps / HTTP concerns are NOT covered
+ * here; those live in ws.ts / auth.ts / express-rate-limit config, which is HTTP/socket
+ * integration territory, out of scope for this handler-level unit suite.
+ */
+
+const { redisMock, dbMock, publishLicenseEventMock } = vi.hoisted(() => {
+  return {
+    redisMock: {
+      set: vi.fn(),
+      get: vi.fn(),
+      del: vi.fn(),
+      publish: vi.fn(),
+    },
+    dbMock: {
+      serverInfo: { upsert: vi.fn() },
+      player: { upsert: vi.fn() },
+      playerIdentifier: { upsert: vi.fn() },
+      ban: { create: vi.fn(), findMany: vi.fn() },
+      serverLog: { create: vi.fn() },
+      license: { update: vi.fn() },
+      version: { findFirst: vi.fn() },
+      $transaction: vi.fn(),
+    },
+    publishLicenseEventMock: vi.fn(),
+  };
+});
+
+// `new Redis(...)` runs at module-load time in both handlers.ts and realtime.ts — mocking the
+// constructor to always hand back the same plain object means every caller shares one set of
+// spies, regardless of how many times `new Redis()` is invoked across the module graph.
+vi.mock("ioredis", () => ({
+  default: vi.fn(function RedisMock() {
+    return redisMock;
+  }),
+}));
+
+vi.mock("@wails/database", () => ({
+  db: dbMock,
+}));
+
+// Same specifier handlers.ts imports (`./realtime.js`) — vitest resolves mocks by specifier, not
+// by file-on-disk, so this must match exactly.
+vi.mock("./realtime.js", () => ({
+  publishLicenseEvent: publishLicenseEventMock,
+}));
+
+// Static import (not top-level `await import`): Vitest hoists the vi.mock calls above all imports,
+// so the mocks are registered before handlers.js's module-level `new Redis()` / realtime import
+// runs. Top-level await would additionally trip `tsc --noEmit` (TS1309) under this package's
+// CommonJS-resolved module setting.
+import {
+  handleHeartbeat,
+  handleHealthReport,
+  handlePlayers,
+  handlePlayerState,
+  handleBan,
+  handleGetBans,
+  handleGetUpdate,
+  handleLogs,
+  handleBlacklist,
+  handleWebrtcClientEvent,
+  handleNativeWatch,
+  livePlayersKey,
+  blacklistLicense,
+  isTamperError,
+} from "./handlers.js";
+import { canonicalBundleBytes, signBundle, verifyBundleSignature } from "@wails/crypto";
+import { generateKeyPairSync } from "node:crypto";
+
+const fakeLicense = { id: "lic-1", appealDiscordUrl: "https://discord.gg/wails-test" } as unknown as License;
+
+const banRecord = {
+  id: "ban-1",
+  licenseId: "lic-1",
+  playerId: "player-1",
+  reason: "cheating",
+  detectionType: "speed",
+  evidenceUrl: null,
+  ruleVersion: "0.1.0",
+  evidenceHash: "a".repeat(64),
+  appealDiscordUrl: "https://discord.gg/wails-test",
+  bannedBy: "Wails Anticheat",
+  player: {
+    playerLicense: "license:abc",
+    identifiers: [{ type: "STEAM", value: "steam:123" }],
+  },
+};
+
+beforeEach(() => {
+  vi.clearAllMocks();
+
+  redisMock.set.mockResolvedValue("OK");
+  redisMock.get.mockResolvedValue(null);
+  redisMock.del.mockResolvedValue(1);
+  redisMock.publish.mockResolvedValue(1);
+
+  dbMock.serverInfo.upsert.mockResolvedValue({
+    id: "info-1",
+    licenseId: "lic-1",
+    isOnline: true,
+    playerCount: 1,
+    maxSlots: 32,
+    version: "1.0.0",
+    lastActiveAt: new Date(),
+  });
+  dbMock.player.upsert.mockResolvedValue({
+    id: "player-1",
+    licenseId: "lic-1",
+    playerName: "Test",
+    playerLicense: "license:abc",
+    isBanned: false,
+  });
+  dbMock.playerIdentifier.upsert.mockResolvedValue({});
+  dbMock.ban.create.mockResolvedValue(banRecord);
+  dbMock.ban.findMany.mockResolvedValue([]);
+  dbMock.serverLog.create.mockImplementation(async ({ data }: { data: Record<string, unknown> }) => ({
+    id: `log-${Math.random()}`,
+    ...data,
+  }));
+  dbMock.$transaction.mockImplementation(async (calls: Promise<unknown>[]) => Promise.all(calls));
+  dbMock.license.update.mockResolvedValue({ id: "lic-1", isBanned: true, banReason: "Anti-Crack: test" });
+  dbMock.version.findFirst.mockResolvedValue(null);
+});
+
+describe("handleWebrtcClientEvent — envelope forgery (regression guard)", () => {
+  it("never lets client-controlled `data` override the envelope's type/streamId, and keeps forged fields nested", async () => {
+    // A malicious FiveM client tries to smuggle a forged `ban:deleted` event (and a forged
+    // top-level `streamId`/`banId`) inside the one field it fully controls: `data`.
+    const forgedPayload = {
+      eventType: "answer",
+      streamId: "s1",
+      data: {
+        type: "ban:deleted",
+        streamId: "evil",
+        banId: "x",
+        answer: { type: "answer", sdp: "fake-sdp" },
+      },
+    };
+
+    const result = await handleWebrtcClientEvent(fakeLicense, forgedPayload);
+
+    expect(result).toEqual({ ok: true });
+    expect(publishLicenseEventMock).toHaveBeenCalledTimes(1);
+
+    // publishLicenseEvent's new signature is (licenseId, type, data) — `type` is now a
+    // structurally separate, trusted parameter that a spread can never reach.
+    const [licenseId, type, data] = publishLicenseEventMock.mock.calls[0] as [string, string, Record<string, unknown>];
+    expect(licenseId).toBe("lic-1");
+
+    // The envelope's routing `type` must come from the validated top-level eventType, never from
+    // the attacker-controlled `data` blob's own (forged) `type` field.
+    expect(type).toBe("webrtc:answer");
+
+    // The trusted streamId is spread LAST into `data`, so it always wins over whatever the
+    // attacker put in `data.streamId` ("evil"). This is the exact property that breaks if
+    // `handleWebrtcClientEvent` is ever changed back to spreading client data AFTER streamId, or
+    // to passing a top-level `{ type, streamId, ...parsed.data.data }` object as a single second
+    // argument (the old shape) — either regression would let the forged fields leak into the
+    // trusted slot or resurrect a client-forgeable top-level envelope.
+    expect(data.streamId).toBe("s1");
+
+    // The forged `type`/`streamId`/`banId` fields must stay trapped as harmless, non-routing
+    // members of the third-argument object — never promoted to the 2nd `type` argument or able to
+    // override the trusted `streamId` above.
+    expect(data.type).toBe("ban:deleted"); // forged field, inert — routing came from `type` above
+    expect(data.banId).toBe("x"); // forged field, inert — never read by any handler
+    expect(data.answer).toEqual({ type: "answer", sdp: "fake-sdp" });
+    expect(data).toEqual({
+      type: "ban:deleted",
+      streamId: "s1", // overwritten by the trusted spread-last value, not the forged "evil"
+      banId: "x",
+      answer: { type: "answer", sdp: "fake-sdp" },
+    });
+  });
+});
+
+describe("schema validation rejects malformed payloads before any DB/Redis call", () => {
+  it("handleHeartbeat rejects a non-boolean isOnline", async () => {
+    const result = await handleHeartbeat(fakeLicense, {
+      isOnline: "yes",
+      playerCount: 1,
+      maxSlots: 1,
+      version: "1.0.0",
+    });
+    expect(result).toEqual({ ok: false, error: "invalid_body" });
+    expect(dbMock.serverInfo.upsert).not.toHaveBeenCalled();
+    expect(publishLicenseEventMock).not.toHaveBeenCalled();
+  });
+
+  it("handlePlayers rejects a player missing required fields", async () => {
+    const result = await handlePlayers(fakeLicense, {
+      players: [{ playerLicense: "abc", identifiers: [] }],
+    });
+    expect(result).toEqual({ ok: false, error: "invalid_body" });
+    expect(dbMock.player.upsert).not.toHaveBeenCalled();
+  });
+
+  it("handlePlayerState rejects an empty/incomplete player object", async () => {
+    const result = await handlePlayerState(fakeLicense, { players: [{}] });
+    expect(result).toEqual({ ok: false, error: "invalid_body" });
+    expect(redisMock.set).not.toHaveBeenCalled();
+    expect(publishLicenseEventMock).not.toHaveBeenCalled();
+  });
+
+  it("handleBan rejects a payload missing reason", async () => {
+    const result = await handleBan(fakeLicense, {
+      playerLicense: "abc",
+      playerName: "Test",
+      identifiers: [],
+      detectionType: "speed",
+    });
+    expect(result).toEqual({ ok: false, error: "invalid_body" });
+    expect(dbMock.ban.create).not.toHaveBeenCalled();
+  });
+
+  it("handleLogs rejects an invalid severity enum value", async () => {
+    const result = await handleLogs(fakeLicense, {
+      logs: [{ severity: "debug", category: "test", message: "msg" }],
+    });
+    expect(result).toEqual({ ok: false, error: "invalid_body" });
+    expect(dbMock.$transaction).not.toHaveBeenCalled();
+  });
+
+  it("handleBlacklist rejects an empty reason", async () => {
+    const result = await handleBlacklist(fakeLicense, { reason: "" });
+    expect(result).toEqual({ ok: false, error: "invalid_body" });
+    expect(dbMock.license.update).not.toHaveBeenCalled();
+  });
+
+  it("handleHealthReport rejects a payload missing version", async () => {
+    const result = await handleHealthReport(fakeLicense, { checks: { invokerIntact: true } });
+    expect(result).toEqual({ ok: false, error: "invalid_body" });
+    expect(dbMock.serverInfo.upsert).not.toHaveBeenCalled();
+    expect(publishLicenseEventMock).not.toHaveBeenCalled();
+  });
+
+  it("handleHealthReport rejects a checks map with a non-boolean value", async () => {
+    const result = await handleHealthReport(fakeLicense, {
+      version: "1.0.0",
+      checks: { invokerIntact: "yes" },
+    });
+    expect(result).toEqual({ ok: false, error: "invalid_body" });
+    expect(dbMock.serverInfo.upsert).not.toHaveBeenCalled();
+    expect(publishLicenseEventMock).not.toHaveBeenCalled();
+  });
+
+  it("handleWebrtcClientEvent rejects an eventType outside the client->relay enum", async () => {
+    // "offer" is the browser->FiveM direction (a separate downstream channel); the FiveM client
+    // may only ever report the other four.
+    const result = await handleWebrtcClientEvent(fakeLicense, { eventType: "offer", streamId: "s1", data: {} });
+    expect(result).toEqual({ ok: false, error: "invalid_body" });
+    expect(publishLicenseEventMock).not.toHaveBeenCalled();
+  });
+});
+
+describe("handlePlayerState — trusted optional fields (speed/weapon/ammo/vehicle)", () => {
+  const validPlayer = {
+    id: 1,
+    license: "license:abc123",
+    name: "TestPlayer",
+    ping: 25,
+    health: 200,
+    armor: 50,
+    heading: 123.4,
+    position: { x: 100.5, y: -200.25, z: 30 },
+    status: "IN_VEHICLE",
+    speed: 42.5,
+    weapon: "WEAPON_PISTOL",
+    ammo: 12,
+    vehicle: { model: "adder", speed: 42.5, health: 950 },
+  };
+
+  it("accepts a batch where the new trusted-state fields are present and well-typed", async () => {
+    const result = await handlePlayerState(fakeLicense, { players: [validPlayer] });
+
+    expect(result).toEqual({ ok: true });
+
+    expect(redisMock.set).toHaveBeenCalledTimes(1);
+    expect(redisMock.set).toHaveBeenCalledWith(
+      livePlayersKey("lic-1"),
+      JSON.stringify([validPlayer]),
+      "EX",
+      10
+    );
+
+    expect(publishLicenseEventMock).toHaveBeenCalledTimes(1);
+    expect(publishLicenseEventMock).toHaveBeenCalledWith("lic-1", "players:live", {
+      players: [validPlayer],
+    });
+  });
+
+  it("rejects the whole batch when a trusted-state field has the wrong type (speed as string)", async () => {
+    const invalidPlayer = { ...validPlayer, speed: "fast" };
+    const result = await handlePlayerState(fakeLicense, { players: [invalidPlayer] });
+
+    expect(result).toEqual({ ok: false, error: "invalid_body" });
+    expect(redisMock.set).not.toHaveBeenCalled();
+    expect(publishLicenseEventMock).not.toHaveBeenCalled();
+  });
+});
+
+describe("success paths — published event shape", () => {
+  it("handleBan publishes ban:created with the created ban and returns { banId }", async () => {
+    const payload = {
+      playerLicense: "license:abc",
+      playerName: "Cheatzor",
+      identifiers: [{ type: "STEAM", value: "steam:123" }],
+      reason: "Speedhack detected",
+      detectionType: "speed",
+      ruleVersion: "0.1.0",
+      evidenceHash: "a".repeat(64),
+    };
+
+    const result = await handleBan(fakeLicense, payload);
+
+    expect(dbMock.player.upsert).toHaveBeenCalledTimes(1);
+    expect(dbMock.ban.create).toHaveBeenCalledTimes(1);
+    expect(dbMock.ban.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          ruleVersion: "0.1.0",
+          evidenceHash: "a".repeat(64),
+          appealDiscordUrl: "https://discord.gg/wails-test",
+        }),
+      })
+    );
+    expect(publishLicenseEventMock).toHaveBeenCalledWith("lic-1", "ban:created", { ban: banRecord });
+    expect(result).toEqual({ ok: true, data: { banId: "ban-1" } });
+  });
+
+  it("handleLogs publishes one log:created event per log entry", async () => {
+    const payload = {
+      logs: [
+        { severity: "info", category: "connect", message: "player joined" },
+        { severity: "critical", category: "anticheat", message: "bootstrap compromised" },
+      ],
+    };
+
+    const result = await handleLogs(fakeLicense, payload);
+
+    expect(result).toEqual({ ok: true });
+    expect(dbMock.$transaction).toHaveBeenCalledTimes(1);
+    expect(publishLicenseEventMock).toHaveBeenCalledTimes(2);
+    expect(publishLicenseEventMock.mock.calls[0]?.[0]).toBe("lic-1");
+    expect(publishLicenseEventMock.mock.calls[0]?.[1]).toBe("log:created");
+    expect(publishLicenseEventMock.mock.calls[0]?.[2]).toMatchObject({ log: expect.anything() });
+    expect(publishLicenseEventMock.mock.calls[1]?.[1]).toBe("log:created");
+    expect(publishLicenseEventMock.mock.calls[1]?.[2]).toMatchObject({ log: expect.anything() });
+  });
+});
+
+describe("handleHealthReport — success path", () => {
+  it("upserts serverInfo with health+version and publishes server:health for a valid payload", async () => {
+    const payload = { version: "1.4.2", checks: { invokerIntact: true, nativesFrozen: false } };
+
+    const result = await handleHealthReport(fakeLicense, payload);
+
+    expect(result).toEqual({ ok: true });
+    expect(dbMock.serverInfo.upsert).toHaveBeenCalledTimes(1);
+    expect(dbMock.serverInfo.upsert).toHaveBeenCalledWith({
+      where: { licenseId: "lic-1" },
+      create: {
+        licenseId: "lic-1",
+        version: "1.4.2",
+        health: { invokerIntact: true, nativesFrozen: false },
+        lastActiveAt: expect.any(Date),
+      },
+      update: {
+        version: "1.4.2",
+        health: { invokerIntact: true, nativesFrozen: false },
+        lastActiveAt: expect.any(Date),
+      },
+    });
+
+    expect(publishLicenseEventMock).toHaveBeenCalledTimes(1);
+    expect(publishLicenseEventMock).toHaveBeenCalledWith("lic-1", "server:health", {
+      version: "1.4.2",
+      checks: { invokerIntact: true, nativesFrozen: false },
+      reportedAt: expect.any(String),
+    });
+  });
+
+  it("accepts an empty checks map (open map, no required keys)", async () => {
+    const result = await handleHealthReport(fakeLicense, { version: "1.4.2", checks: {} });
+    expect(result).toEqual({ ok: true });
+    expect(dbMock.serverInfo.upsert).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("handleGetBans", () => {
+  it("maps ban records to the panel-facing shape", async () => {
+    dbMock.ban.findMany.mockResolvedValue([
+      {
+        id: "ban-1",
+        reason: "Speedhack",
+        player: {
+          playerLicense: "license:abc",
+          identifiers: [
+            { type: "STEAM", value: "steam:123" },
+            { type: "DISCORD", value: "discord:456" },
+          ],
+        },
+      },
+    ]);
+
+    const result = await handleGetBans(fakeLicense);
+
+    expect(result).toEqual({
+      ok: true,
+      data: [
+        {
+          playerLicense: "license:abc",
+          identifiers: [
+            { type: "STEAM", value: "steam:123" },
+            { type: "DISCORD", value: "discord:456" },
+          ],
+          reason: "Speedhack",
+        },
+      ],
+    });
+  });
+});
+
+describe("Anti-Crack — isTamperError / blacklistLicense / handleBlacklist", () => {
+  // ws.ts is the actual call site for these triggers (malformed frame, unknown message type,
+  // session-token replay, IP mismatch) — that's WebSocket-upgrade/socket-integration territory,
+  // not covered by this handler-level unit suite. These tests lock in the two building blocks
+  // ws.ts depends on: the tamper/non-tamper error classification, and the shared blacklist write.
+
+  it("isTamperError classifies unknown_message_type as tamper, invalid_body as not", () => {
+    expect(isTamperError("unknown_message_type")).toBe(true);
+    expect(isTamperError("invalid_body")).toBe(false);
+  });
+
+  it("blacklistLicense writes isBanned plus an Anti-Crack-prefixed banReason for the given license id", async () => {
+    await blacklistLicense("lic-42", "malformed JSON frame on authenticated ingress socket");
+
+    expect(dbMock.license.update).toHaveBeenCalledTimes(1);
+    expect(dbMock.license.update).toHaveBeenCalledWith({
+      where: { id: "lic-42" },
+      data: {
+        isBanned: true,
+        banReason: "Anti-Crack: malformed JSON frame on authenticated ingress socket",
+      },
+    });
+  });
+
+  it("handleBlacklist (client self-report) still blacklists through the shared helper for a valid payload", async () => {
+    const result = await handleBlacklist(fakeLicense, { reason: "self-detected tamper" });
+
+    expect(result).toEqual({ ok: true });
+    expect(dbMock.license.update).toHaveBeenCalledTimes(1);
+    expect(dbMock.license.update).toHaveBeenCalledWith({
+      where: { id: "lic-1" },
+      data: { isBanned: true, banReason: "Anti-Crack: self-detected tamper" },
+    });
+  });
+
+  it("handleBlacklist still rejects a malformed payload without touching the DB (pre-existing behavior preserved)", async () => {
+    const result = await handleBlacklist(fakeLicense, { reason: "" });
+    expect(result).toEqual({ ok: false, error: "invalid_body" });
+    expect(dbMock.license.update).not.toHaveBeenCalled();
+  });
+});
+
+describe("Auto-updater (Batch 3 #7) — bundle signing round-trip (@wails/crypto)", () => {
+  // Real Ed25519 keypair generated fresh per test run — not mocked, this exercises the actual
+  // node:crypto sign/verify path apps/server (signer) and ingress.js's Part-3 verifier both rely
+  // on, using the exact same canonicalBundleBytes encoding both sides must agree on byte-for-byte.
+  const { publicKey, privateKey } = generateKeyPairSync("ed25519", {
+    publicKeyEncoding: { type: "spki", format: "pem" },
+    privateKeyEncoding: { type: "pkcs8", format: "pem" },
+  });
+
+  const files = [
+    { path: "stuff/server/server.lua", contentBase64: Buffer.from("server code").toString("base64") },
+    { path: "fxmanifest.lua", contentBase64: Buffer.from("manifest").toString("base64") },
+    { path: "web/ui.js", contentBase64: Buffer.from("ui code").toString("base64") },
+  ];
+
+  it("a bundle signed with the private key verifies with the matching public key", () => {
+    const signature = signBundle(privateKey, "1.2.3", files);
+    expect(verifyBundleSignature(publicKey, "1.2.3", files, signature)).toBe(true);
+  });
+
+  it("file order doesn't matter — canonicalBundleBytes sorts by path before signing/verifying", () => {
+    const shuffled = [files[2]!, files[0]!, files[1]!];
+    const signature = signBundle(privateKey, "1.2.3", files);
+    expect(verifyBundleSignature(publicKey, "1.2.3", shuffled, signature)).toBe(true);
+    expect(canonicalBundleBytes("1.2.3", files)).toEqual(canonicalBundleBytes("1.2.3", shuffled));
+  });
+
+  it("rejects a signature if any file's content was tampered with after signing", () => {
+    const signature = signBundle(privateKey, "1.2.3", files);
+    const tampered = files.map((f) => (f.path === "fxmanifest.lua" ? { ...f, contentBase64: Buffer.from("evil").toString("base64") } : f));
+    expect(verifyBundleSignature(publicKey, "1.2.3", tampered, signature)).toBe(false);
+  });
+
+  it("rejects a signature if the version string was tampered with after signing", () => {
+    const signature = signBundle(privateKey, "1.2.3", files);
+    expect(verifyBundleSignature(publicKey, "9.9.9", files, signature)).toBe(false);
+  });
+
+  it("rejects a signature produced by a different (wrong) private key", () => {
+    const otherKeyPair = generateKeyPairSync("ed25519", {
+      publicKeyEncoding: { type: "spki", format: "pem" },
+      privateKeyEncoding: { type: "pkcs8", format: "pem" },
+    });
+    const signature = signBundle(otherKeyPair.privateKey, "1.2.3", files);
+    expect(verifyBundleSignature(publicKey, "1.2.3", files, signature)).toBe(false);
+  });
+});
+
+describe("handleGetUpdate", () => {
+  it("rejects a malformed payload (non-tamper, invalid_body) before touching the DB", async () => {
+    const result = await handleGetUpdate(fakeLicense, { currentVersion: 123 });
+    expect(result).toEqual({ ok: false, error: "invalid_body" });
+    expect(dbMock.version.findFirst).not.toHaveBeenCalled();
+  });
+
+  it("returns upToDate: true when there is no Version at all yet", async () => {
+    dbMock.version.findFirst.mockResolvedValue(null);
+    const result = await handleGetUpdate(fakeLicense, { currentVersion: "1.0.0" });
+    expect(result).toEqual({ ok: true, data: { upToDate: true } });
+  });
+
+  it("returns upToDate: true when the latest Version has no bundle uploaded yet", async () => {
+    dbMock.version.findFirst.mockResolvedValue({ version: "2.0.0", bundle: null });
+    const result = await handleGetUpdate(fakeLicense, { currentVersion: "1.0.0" });
+    expect(result).toEqual({ ok: true, data: { upToDate: true } });
+  });
+
+  it("returns upToDate: true when the caller's currentVersion already matches the latest", async () => {
+    dbMock.version.findFirst.mockResolvedValue({
+      version: "1.0.0",
+      bundle: { files: [], signature: "sig" },
+    });
+    const result = await handleGetUpdate(fakeLicense, { currentVersion: "1.0.0" });
+    expect(result).toEqual({ ok: true, data: { upToDate: true } });
+  });
+
+  it("returns the bundle as-is when the caller is on an older version", async () => {
+    const bundleFiles = [{ path: "fxmanifest.lua", contentBase64: "abc123" }];
+    dbMock.version.findFirst.mockResolvedValue({
+      version: "2.0.0",
+      bundle: { files: bundleFiles, signature: "the-signature" },
+    });
+
+    const result = await handleGetUpdate(fakeLicense, { currentVersion: "1.0.0" });
+
+    expect(result).toEqual({
+      ok: true,
+      data: {
+        upToDate: false,
+        bundle: { version: "2.0.0", files: bundleFiles, signature: "the-signature" },
+      },
+    });
+    expect(dbMock.version.findFirst).toHaveBeenCalledWith({
+      orderBy: { updatedAt: "desc" },
+      include: { bundle: true },
+    });
+  });
+});
+
+describe("handleNativeWatch (Wails-staff-only native value watcher diagnostic)", () => {
+  // Realtime-only telemetry — no DB write, no Redis write (unlike handlePlayerState), so success
+  // is checked purely against publishLicenseEvent; both mocks are asserted untouched on rejection.
+
+  it("publishes player:nativeWatch with the validated shape for a valid payload", async () => {
+    const payload = {
+      serverId: 7,
+      changes: [
+        { native: "IsPedFalling", from: false, to: true },
+        { native: "IsPedInAnyVehicle", to: true, mismatch: true, mismatchDurationMs: 1500 },
+      ],
+    };
+
+    const result = await handleNativeWatch(fakeLicense, payload);
+
+    expect(result).toEqual({ ok: true });
+    expect(publishLicenseEventMock).toHaveBeenCalledTimes(1);
+    expect(publishLicenseEventMock).toHaveBeenCalledWith("lic-1", "player:nativeWatch", {
+      serverId: 7,
+      changes: payload.changes,
+      reportedAt: expect.any(String),
+    });
+    expect(dbMock.serverInfo.upsert).not.toHaveBeenCalled();
+    expect(redisMock.set).not.toHaveBeenCalled();
+  });
+
+  it("rejects a payload missing the required `to` field, without publishing", async () => {
+    const result = await handleNativeWatch(fakeLicense, {
+      serverId: 7,
+      changes: [{ native: "IsPedFalling", from: false }],
+    });
+
+    expect(result).toEqual({ ok: false, error: "invalid_body" });
+    expect(publishLicenseEventMock).not.toHaveBeenCalled();
+  });
+
+  it("rejects a changes array over the 50-entry cap, without publishing", async () => {
+    const changes = Array.from({ length: 51 }, (_, i) => ({ native: `Native${i}`, to: i }));
+    const result = await handleNativeWatch(fakeLicense, { serverId: 7, changes });
+
+    expect(result).toEqual({ ok: false, error: "invalid_body" });
+    expect(publishLicenseEventMock).not.toHaveBeenCalled();
+  });
+
+  it("invalid_body from a malformed nativeWatch payload is not classified as a tamper error", () => {
+    // Guards against ever adding "nativeWatch"-flavored codes to TAMPER_ERROR_CODES — a schema
+    // mismatch here (e.g. a version-skew client) must log-only, never blacklist the license.
+    expect(isTamperError("invalid_body")).toBe(false);
+  });
+});

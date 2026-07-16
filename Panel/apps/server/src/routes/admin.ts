@@ -1,9 +1,14 @@
 import { Router } from "express";
+import multer from "multer";
+import AdmZip from "adm-zip";
 import { z } from "zod";
 import { db } from "@wails/database";
 import { generateRedemptionCode } from "@wails/crypto";
+import type { UpdateBundleFile } from "@wails/types";
 import { serializeCoupon, serializeRedemptionKey, serializeUser, serializeVersion } from "../serialize.js";
 import { getSystemMetrics } from "../lib/system-metrics.js";
+import { isUpdateSigningConfigured, signUpdateBundle } from "../lib/update-signing.js";
+import { publishDownstreamEvent } from "../realtime/hub.js";
 
 export const adminRouter = Router();
 
@@ -11,6 +16,49 @@ const LICENSE_TYPES = ["TRIAL", "BASIC", "PRO", "BUSINESS", "ENTERPRISE", "LIFET
 
 adminRouter.get("/admin/system-metrics", async (_req, res) => {
   res.json(await getSystemMetrics());
+});
+
+// Server-health aggregate (Panel-computed, nothing new stored): joins every ServerInfo row with
+// its License for a display name, compares each reported `version` against the latest uploaded
+// Version once, and reduces `health` (the open self-check map from healthReport, see
+// apps/ingress-api/src/handlers.ts's handleHealthReport) to a pass/fail summary. An empty checks
+// map counts as passed (Object.values(...).every(Boolean) on `{}` is vacuously true) — a server
+// that hasn't sent a healthReport yet isn't flagged as failing just for having nothing to report.
+adminRouter.get("/admin/server-health", async (_req, res) => {
+  const [infos, latest] = await Promise.all([
+    db.serverInfo.findMany({ include: { license: { select: { serverName: true } } } }),
+    db.version.findFirst({ orderBy: { updatedAt: "desc" } }),
+  ]);
+
+  const latestVersion = latest?.version ?? null;
+
+  const servers = infos.map((info) => {
+    const checks = (info.health as Record<string, boolean> | null) ?? {};
+    return {
+      licenseId: info.licenseId,
+      serverName: info.license.serverName,
+      version: info.version,
+      onLatest: info.version === latestVersion,
+      checks,
+      allPassed: Object.values(checks).every(Boolean),
+      playerCount: info.playerCount,
+      lastActiveAt: (info.lastActiveAt ?? info.updatedAt).toISOString(),
+    };
+  });
+
+  const total = servers.length;
+  const onLatest = servers.filter((s) => s.onLatest).length;
+  const allPassed = servers.filter((s) => s.allPassed).length;
+
+  res.json({
+    latestVersion,
+    total,
+    onLatest,
+    outdated: total - onLatest,
+    allPassed,
+    failing: total - allPassed,
+    servers,
+  });
 });
 
 adminRouter.get("/admin/redemption-keys", async (req, res) => {
@@ -126,6 +174,63 @@ adminRouter.post("/admin/versions", async (req, res) => {
   res.status(201).json(serializeVersion(version));
 });
 
+// Auto-updater (Batch 3 #7): admin uploads the deploy-ready `dist/Wails/` folder as a ZIP, we
+// unzip it in memory, base64 every file, sign the whole set with the server-held Ed25519 key,
+// and store version+bundle together — apps/ingress-api's getUpdate handler later serves this
+// unchanged over the authenticated FiveM WebSocket, never re-signing or re-deriving it.
+const bundleUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 100 * 1024 * 1024 } });
+
+const uploadBundleFieldsSchema = z.object({
+  version: z.string().min(1).max(50),
+  changelog: z.string().min(1),
+});
+
+adminRouter.post("/admin/versions/bundle", bundleUpload.single("bundle"), async (req, res) => {
+  if (!isUpdateSigningConfigured()) {
+    return res.status(500).json({ error: "signing_key_not_configured" });
+  }
+  if (!req.file) return res.status(400).json({ error: "missing_bundle_file" });
+
+  const parsed = uploadBundleFieldsSchema.safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error: "invalid_body" });
+  const { version, changelog } = parsed.data;
+
+  let zip: AdmZip;
+  try {
+    zip = new AdmZip(req.file.buffer);
+  } catch {
+    return res.status(400).json({ error: "invalid_zip" });
+  }
+
+  const files: UpdateBundleFile[] = [];
+  for (const entry of zip.getEntries()) {
+    if (entry.isDirectory) continue;
+    // ZIPs created on Windows can use backslash separators — normalize to the forward-slash
+    // resource-relative paths the FiveM client (Wails/) actually expects.
+    const path = entry.entryName.replace(/\\/g, "/");
+    if (path.endsWith("OBFUSCATION-TODO.txt")) continue;
+    files.push({ path, contentBase64: entry.getData().toString("base64") });
+  }
+
+  if (files.length === 0) return res.status(400).json({ error: "empty_bundle" });
+
+  const signature = signUpdateBundle(version, files);
+
+  const versionRecord = await db.version.upsert({
+    where: { version },
+    create: { version, changelog },
+    update: { changelog },
+  });
+
+  await db.versionBundle.upsert({
+    where: { versionId: versionRecord.id },
+    create: { versionId: versionRecord.id, files, signature },
+    update: { files, signature },
+  });
+
+  res.status(201).json(serializeVersion(versionRecord));
+});
+
 adminRouter.get("/admin/users", async (_req, res) => {
   const users = await db.user.findMany({ orderBy: { createdAt: "desc" } });
   res.json(users.map(serializeUser));
@@ -231,4 +336,33 @@ adminRouter.post("/admin/licenses/:id/modify-duration", async (req, res) => {
 
   await db.license.update({ where: { id: license.id }, data: { expiresAt: newExpiresAt } });
   res.status(204).end();
+});
+
+const nativeWatchSchema = z.object({
+  serverId: z.number().int().nonnegative(),
+  enabled: z.boolean(),
+});
+
+/**
+ * Wails-staff-only diagnostic toggle (native value watcher, see Wails/CLAUDE.md) — mounted under
+ * this same admin router as everything else here, so it inherits index.ts's
+ * `requireAuth, requireAdmin` chain. Deliberately NOT license-ownership-scoped like
+ * routes/console.ts's getOwnedLicense pattern: this is a staff tool that must work on ANY
+ * license regardless of who owns it, and — more importantly — must NOT be triggerable by the
+ * license's own owner via a guessed URL. Looks the license up directly (like /admin/server-health
+ * above), no ownership check.
+ */
+adminRouter.post("/admin/licenses/:licenseId/native-watch", async (req, res) => {
+  const parsed = nativeWatchSchema.safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error: "invalid_body" });
+
+  const license = await db.license.findUnique({ where: { id: req.params.licenseId } });
+  if (!license) return res.status(404).json({ error: "not_found" });
+
+  publishDownstreamEvent(license.id, {
+    type: "player:watchNatives",
+    serverId: parsed.data.serverId,
+    enabled: parsed.data.enabled,
+  });
+  res.json({ ok: true });
 });

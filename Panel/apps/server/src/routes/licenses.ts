@@ -27,6 +27,31 @@ licensesRouter.get("/licenses/:id/info", async (req, res) => {
   res.json(serializeServerInfo(info));
 });
 
+// Per-license counterpart to /admin/server-health's aggregate row — same `onLatest`/`allPassed`
+// computation, scoped to one license (owner-or-admin, matching every other /licenses/:id route
+// here) instead of every server in the DB. `checks` mirrors ServerInfo.health as reported by the
+// FiveM client's healthReport message (apps/ingress-api/src/handlers.ts's handleHealthReport).
+licensesRouter.get("/licenses/:id/health", async (req, res) => {
+  const license = await getOwnedLicense(req.params.id, req.user!);
+  if (!license) return res.status(404).json({ error: "not_found" });
+
+  const info = await db.serverInfo.findUnique({ where: { licenseId: license.id } });
+  if (!info) return res.status(404).json({ error: "not_found" });
+
+  const latest = await db.version.findFirst({ orderBy: { updatedAt: "desc" } });
+  const latestVersion = latest?.version ?? null;
+  const checks = (info.health as Record<string, boolean> | null) ?? {};
+
+  res.json({
+    licenseId: info.licenseId,
+    version: info.version,
+    onLatest: info.version === latestVersion,
+    checks,
+    allPassed: Object.values(checks).every(Boolean),
+    lastActiveAt: (info.lastActiveAt ?? info.updatedAt).toISOString(),
+  });
+});
+
 licensesRouter.get("/licenses/:id/metrics", async (req, res) => {
   const license = await getOwnedLicense(req.params.id, req.user!);
   if (!license) return res.status(404).json({ error: "not_found" });
@@ -48,11 +73,28 @@ function isValidIp(value: string): boolean {
   return value.includes(":") && IPV6_RE.test(value);
 }
 
+function isDiscordInviteUrl(value: string): boolean {
+  try {
+    const url = new URL(value);
+    const hostname = url.hostname.toLowerCase();
+    if (url.protocol !== "https:") return false;
+    if (hostname === "discord.gg" || hostname === "www.discord.gg") return url.pathname.length > 1;
+    return (hostname === "discord.com" || hostname === "www.discord.com") && url.pathname.startsWith("/invite/");
+  } catch {
+    return false;
+  }
+}
+
 const settingsSchema = z.object({
   serverName: z.string().min(1).max(64).optional(),
   serverIp: z
     .string()
     .refine((v) => v === "" || isValidIp(v), { message: "invalid_ip" })
+    .optional(),
+  appealDiscordUrl: z
+    .string()
+    .trim()
+    .refine((v) => v === "" || isDiscordInviteUrl(v), { message: "invalid_discord_url" })
     .optional(),
 });
 
@@ -69,6 +111,9 @@ licensesRouter.patch("/licenses/:id", async (req, res) => {
       data: {
         ...(parsed.data.serverName !== undefined ? { serverName: parsed.data.serverName } : {}),
         ...(parsed.data.serverIp !== undefined ? { serverIp: parsed.data.serverIp || null } : {}),
+        ...(parsed.data.appealDiscordUrl !== undefined
+          ? { appealDiscordUrl: parsed.data.appealDiscordUrl || null }
+          : {}),
       },
     });
     res.json(serializeLicense(updated));

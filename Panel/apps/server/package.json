@@ -12,19 +12,23 @@
     "type-check": "tsc --noEmit"
   },
   "dependencies": {
+    "@wails/crypto": "*",
     "@wails/database": "*",
     "@wails/types": "*",
-    "@wails/crypto": "*",
+    "adm-zip": "^0.6.0",
     "better-auth": "^1.6.9",
     "cors": "^2.8.5",
     "express": "^5.1.0",
     "ioredis": "^5.4.1",
+    "multer": "^2.2.0",
     "ws": "^8.18.0",
     "zod": "^4.4.3"
   },
   "devDependencies": {
+    "@types/adm-zip": "^0.5.8",
     "@types/cors": "^2.8.17",
     "@types/express": "^5.0.0",
+    "@types/multer": "^2.2.0",
     "@types/node": "^20",
     "@types/ws": "^8.5.13",
     "tsx": "^4.19.2",
