@@ -292,7 +292,7 @@ local function connect()
 
     if not result.ok then
         logDev('connect failed: ' .. tostring(result.error or 'unknown error'))
-        return false
+        return false, result
     end
 
     detectionConfig = result.configuration or {}
@@ -304,6 +304,23 @@ local function connect()
         logOk('Reconnected to the license server.')
     end
     return true
+end
+
+local function logInitialConnectFailure(failure)
+    failure = type(failure) == 'table' and failure or {}
+    local errorCode = tostring(failure.errorCode or '')
+
+    if errorCode == 'no_license_for_ip' then
+        local detectedIp = tostring(failure.callerIp or 'unknown')
+        logWarn(('No license is assigned to this server IP. Detected public IP: %s. Set this IP on the license in the Wails panel.'):format(detectedIp))
+    elseif errorCode == 'license_banned' then
+        logWarn('This server license is suspended. Check the license status in the Wails panel.')
+    elseif errorCode == 'license_expired' then
+        logWarn('This server license has expired. Renew it in the Wails panel.')
+    else
+        logWarn('Could not reach the license server yet — retrying in the background. Details: ' ..
+            tostring(failure.error or 'unknown error'))
+    end
 end
 
 -- ---------------------------------------------------------------------------
@@ -435,10 +452,10 @@ CreateThread(function()
 
     lockProtectionGate('verifying license server connection')
     log('Connecting to the license server...')
-    local connected = connect()
+    local connected, connectFailure = connect()
     if not connected then
         lockProtectionGate('license server is unavailable')
-        logWarn('Could not reach the license server yet — retrying in the background.')
+        logInitialConnectFailure(connectFailure)
     end
 
     if connected then

@@ -78,7 +78,12 @@ function withTimeout(promise, ms, label) {
 function safe(promise) {
     return promise.then(
         (data) => ({ ok: true, ...(data && typeof data === 'object' ? data : { data }) }),
-        (err) => ({ ok: false, error: (err && err.message) || String(err) })
+        (err) => ({
+            ok: false,
+            error: (err && err.message) || String(err),
+            ...(err && typeof err.errorCode === 'string' ? { errorCode: err.errorCode } : {}),
+            ...(err && typeof err.callerIp === 'string' ? { callerIp: err.callerIp } : {})
+        })
     );
 }
 
@@ -116,7 +121,10 @@ function authRequest(version) {
                     } else {
                         const detail = parsed && parsed.error ? parsed.error : raw;
                         const ipHint = parsed && parsed.callerIp ? ` (this server's IP: ${parsed.callerIp} — set it on the license in the Panel)` : '';
-                        reject(new Error(`auth failed: ${detail}${ipHint}`));
+                        const authError = new Error(`auth failed: ${detail}${ipHint}`);
+                        authError.errorCode = detail;
+                        if (parsed && parsed.callerIp) authError.callerIp = parsed.callerIp;
+                        reject(authError);
                     }
                 });
             }
