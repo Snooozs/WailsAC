@@ -57,7 +57,7 @@ const tools: PrivacyTool[] = [
     name: "Disroot",
     description: "Privacy-friendly online services",
     href: "https://disroot.org/",
-    logoSrc: "https://git.fosscommunity.in/disroot/assests/raw/branch/master/d.svg",
+    logoSrc: "https://disroot.org/user/themes/disroot/images/d-white.png",
     accentClassName: "bg-[#8d7bd8]",
   },
   {
@@ -91,7 +91,7 @@ export function PrivacyToolsBanner({ compact = false, inline = false }: PrivacyT
 
   if (inline) {
     return (
-      <section className="border-b bg-muted/20" aria-label="Empfohlene Privacy-Tools">
+      <section className="border-b bg-muted/20" aria-label="Recommended privacy tools">
         <p className="px-4 pt-1.5 text-center text-[10px] font-semibold text-muted-foreground md:px-6">
           Free the Internet! A society that gives up freedom for security loses both.
         </p>
