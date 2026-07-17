@@ -1,11 +1,23 @@
 "use client";
 
-import { ChevronDown } from "lucide-react";
-import { useParams } from "next/navigation";
+import { ChevronDown, Trash2 } from "lucide-react";
+import { useParams, useRouter } from "next/navigation";
 import { useState } from "react";
+import { toast } from "sonner";
 
 import { PageHeader } from "@/components/page-header";
 import { TicketStatusBadge } from "@/components/status-badge";
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+  AlertDialogTrigger,
+} from "@/components/ui/alert-dialog";
 import { Avatar, AvatarFallback } from "@/components/ui/avatar";
 import { Button } from "@/components/ui/button";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
@@ -14,7 +26,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { cn } from "@/lib/utils";
 import { formatDate } from "@/lib/format";
 import { useSession } from "@/lib/auth-client";
-import { useReplyToTicket, useTicket, useUpdateTicketStatus } from "@/lib/queries";
+import { useDeleteTicket, useReplyToTicket, useTicket, useUpdateTicketStatus } from "@/lib/queries";
 import type { TicketStatus } from "@/lib/types";
 
 const STATUS_OPTIONS: TicketStatus[] = ["OPEN", "IN_PROGRESS", "CLOSED"];
@@ -45,6 +57,44 @@ function TicketStatusControl({ ticketId, status }: { ticketId: string; status: T
         ))}
       </DropdownMenuContent>
     </DropdownMenu>
+  );
+}
+
+function DeleteTicketButton({ ticketId }: { ticketId: string }) {
+  const router = useRouter();
+  const deleteTicket = useDeleteTicket();
+
+  return (
+    <AlertDialog>
+      <AlertDialogTrigger render={<Button variant="outline" size="icon" className="rounded-none" />}>
+        <Trash2 className="size-4" />
+      </AlertDialogTrigger>
+      <AlertDialogContent>
+        <AlertDialogHeader>
+          <AlertDialogTitle>Delete this ticket?</AlertDialogTitle>
+          <AlertDialogDescription>
+            Permanently deletes the ticket and its whole message history. This cannot be undone.
+          </AlertDialogDescription>
+        </AlertDialogHeader>
+        <AlertDialogFooter>
+          <AlertDialogCancel className="rounded-none">Cancel</AlertDialogCancel>
+          <AlertDialogAction
+            className="rounded-none"
+            onClick={() => {
+              deleteTicket.mutate(ticketId, {
+                onSuccess: () => {
+                  toast.success("Ticket deleted");
+                  router.push("/dashboard/tickets");
+                },
+                onError: () => toast.error("Could not delete ticket"),
+              });
+            }}
+          >
+            Delete
+          </AlertDialogAction>
+        </AlertDialogFooter>
+      </AlertDialogContent>
+    </AlertDialog>
   );
 }
 
@@ -79,7 +129,10 @@ export default function TicketDetailPage() {
         description={`Created by ${ticket.authorName}`}
         actions={
           isAdmin ? (
-            <TicketStatusControl ticketId={params.ticketId} status={ticket.status} />
+            <div className="flex items-center gap-2">
+              <TicketStatusControl ticketId={params.ticketId} status={ticket.status} />
+              <DeleteTicketButton ticketId={params.ticketId} />
+            </div>
           ) : (
             <TicketStatusBadge status={ticket.status} />
           )

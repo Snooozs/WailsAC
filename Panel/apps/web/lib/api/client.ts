@@ -339,6 +339,10 @@ export async function updateTicketStatus(ticketId: string, status: TicketStatus)
   });
 }
 
+export async function deleteTicket(ticketId: string): Promise<void> {
+  await request(`/tickets/${ticketId}`, { method: "DELETE" });
+}
+
 // ---------------------------------------------------------------------------
 // Chat
 // ---------------------------------------------------------------------------

@@ -226,6 +226,14 @@ export function useUpdateTicketStatus(ticketId: string) {
   });
 }
 
+export function useDeleteTicket() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (ticketId: string) => api.deleteTicket(ticketId),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["tickets"] }),
+  });
+}
+
 export function useChatMessages() {
   return useQuery({ queryKey: ["chat-messages"], queryFn: api.getChatMessages, refetchInterval: 5000 });
 }

@@ -26,6 +26,19 @@ ticketsRouter.get("/tickets/:id", async (req, res) => {
   res.json(serializeTicket(ticket));
 });
 
+// Staff-only, on top of the automatic 7-day-after-close cleanup (lib/ticket-cleanup.ts) — lets
+// staff remove a ticket immediately (spam, duplicate, resolved-and-not-worth-waiting-a-week-for).
+// TicketMessage cascades on Ticket delete (schema.prisma).
+ticketsRouter.delete("/tickets/:id", async (req, res) => {
+  if (!req.user!.isAdmin) return res.status(403).json({ error: "forbidden" });
+
+  const ticket = await db.ticket.findUnique({ where: { id: req.params.id } });
+  if (!ticket) return res.status(404).json({ error: "not_found" });
+
+  await db.ticket.delete({ where: { id: ticket.id } });
+  res.status(204).end();
+});
+
 const createTicketSchema = z.object({
   title: z.string().trim().min(3).max(120),
   content: z.string().trim().min(1).max(4000),
