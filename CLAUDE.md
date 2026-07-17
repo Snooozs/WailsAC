@@ -191,6 +191,11 @@ Panel/
   `apps/ingress-api/src/lib/client-ip.ts` benutzen: WebSocket-Upgrades laufen an Express vorbei,
   weshalb `req.socket.remoteAddress` in Produktion nur Caddys Docker-Gateway (`172.28.0.1`)
   liefert. Forwarded-Header werden ausschliesslich hinter `TRUSTED_PROXY_SUBNET` ausgewertet.
+- **Standardkonfiguration neuer Lizenzen:** Eine neue Lizenz darf nie mit leerem `{}` starten,
+  weil die Resource dann `configLoaded=false` meldet, bis der Benutzer im Dashboard erstmals
+  speichert. `apps/server/src/lib/license-configuration.ts` ist die serverseitige Quelle der
+  Defaults; Redemption und Payment schreiben sie direkt. Der JSONB-Datenbankdefault dient als
+  zusaetzliches Sicherheitsnetz fuer alle weiteren Erstellungswege.
 - Lokales Setup: `docker compose up -d && npm install && npm run db:migrate && npm run db:seed
   && npm run dev`. Seed erzeugt `dev@wailsac.eu` / `wailsdev123` (isAdmin) + 3 Test-Lizenzen.
 - **Testdaten ohne echten FiveM-Client:** `npm run simulate --workspace=@wails/ingress-api --

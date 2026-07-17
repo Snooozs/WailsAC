@@ -1,7 +1,9 @@
 import { Router } from "express";
 import { z } from "zod";
 import { db, Prisma } from "@wails/database";
+import type { LicenseConfiguration } from "@wails/types";
 import { getOwnedLicense } from "../lib/license-access.js";
+import { withLicenseConfigurationDefaults } from "../lib/license-configuration.js";
 import { serializeLicense, serializeServerInfo, serializeServerMetric } from "../serialize.js";
 
 export const licensesRouter = Router();
@@ -128,7 +130,7 @@ licensesRouter.patch("/licenses/:id", async (req, res) => {
 licensesRouter.get("/licenses/:id/configuration", async (req, res) => {
   const license = await getOwnedLicense(req.params.id, req.user!);
   if (!license) return res.status(404).json({ error: "not_found" });
-  res.json(license.configuration);
+  res.json(withLicenseConfigurationDefaults(license.configuration as LicenseConfiguration));
 });
 
 const configurationSchema = z.record(z.string(), z.boolean());
@@ -142,7 +144,7 @@ licensesRouter.patch("/licenses/:id/configuration", async (req, res) => {
 
   const updated = await db.license.update({
     where: { id: license.id },
-    data: { configuration: parsed.data },
+    data: { configuration: withLicenseConfigurationDefaults(parsed.data) },
   });
   res.json(updated.configuration);
 });

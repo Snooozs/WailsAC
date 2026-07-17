@@ -3,6 +3,7 @@ import { Router, type Request, type Response } from "express";
 import { z } from "zod";
 import { db } from "@wails/database";
 import { generateLicenseKey } from "@wails/crypto";
+import { defaultLicenseConfiguration } from "../lib/license-configuration.js";
 import {
   LICENSE_PLANS,
   API_PLANS,
@@ -158,7 +159,13 @@ async function deliverPayment(orderId: string, heleketUuid?: string) {
 
     await db.$transaction([
       db.license.create({
-        data: { licenseKey, licenseType: "BASIC", expiresAt, ownerId: payment.ownerId },
+        data: {
+          licenseKey,
+          licenseType: "BASIC",
+          expiresAt,
+          ownerId: payment.ownerId,
+          configuration: defaultLicenseConfiguration(),
+        },
       }),
       db.pendingPayment.update({
         where: { orderId },

@@ -129,7 +129,7 @@ model License {
   expiresAt         DateTime?   // null = never expires (LIFETIME licenses)
   isBanned          Boolean     @default(false)
   banReason         String?
-  configuration     Json        @default("{}") // detection toggles, see /dashboard/server/[id]/configuration
+  configuration     Json        @default("{\"Teleport\":true,\"NoClip\":true,\"SpeedHack\":true,\"Invisible\":true,\"GiveWeapon\":true,\"InfiniteAmmo\":true,\"AimBot\":true,\"ExplosiveBullets\":true,\"SpawnVehicle\":true,\"SpawnPed\":true,\"SpawnObject\":true,\"SpawnExplosion\":true,\"InvisibleExplosion\":true,\"SpawnParticle\":true,\"AttachedParticle\":true,\"SilentAim\":false,\"Magneto\":false,\"Anti-Invincible V2\":false}") // detection toggles, see /dashboard/server/[id]/configuration
   ownerId           String
   createdAt         DateTime    @default(now())
   updatedAt         DateTime    @updatedAt
