@@ -1,0 +1,133 @@
+# Production stack — all six services containerized (see PLAN.md-equivalent deploy plan: the
+# target server's existing state is unknown, so nothing gets installed on the host directly).
+# Caddy (installed on the host, not in here — it needs to bind 80/443 and manage certs) is the
+# only thing that talks to `web`/`server`/`ingress-api` from outside this network; postgres/redis
+# are not reachable from the host at all (no `ports:`), only from other containers on `internal`.
+#
+# `internal`'s fixed subnet (172.28.0.0/16) is not incidental — apps/ingress-api/src/index.ts's
+# TRUSTED_PROXY_SUBNET must match it exactly, otherwise Express won't trust Caddy's
+# X-Forwarded-For header and the FiveM-server IP-pinning check breaks for every customer behind
+# the proxy. If this subnet ever changes, update .env.production's TRUSTED_PROXY_SUBNET too.
+#
+# Caddy itself runs on the HOST (not in this compose file, see deploy plan Phase 1/5), so
+# web/server/ingress-api publish their ports bound to 127.0.0.1 only — reachable from Caddy on
+# the same host, not from the public internet directly. When Caddy connects to a published port,
+# the container sees the connection arrive from the bridge network's gateway address
+# (172.28.0.1), which is why that still falls inside TRUSTED_PROXY_SUBNET — verified locally
+# (see deploy notes) before relying on this in production.
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: wails
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: wails_panel
+    volumes:
+      - ./.docker-data/postgres:/var/lib/postgresql/data
+    networks:
+      - internal
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    volumes:
+      - ./.docker-data/redis:/data
+    networks:
+      - internal
+
+  coturn:
+    image: coturn/coturn:alpine
+    restart: unless-stopped
+    command:
+      - "-n"
+      - "--log-file=stdout"
+      - "--use-auth-secret"
+      - "--static-auth-secret=${TURN_SECRET}"
+      - "--realm=${TURN_REALM}"
+      - "--listening-port=3478"
+      - "--min-port=49160"
+      - "--max-port=49200"
+      - "--external-ip=${TURN_EXTERNAL_IP}"
+    ports:
+      - "3478:3478"
+      - "3478:3478/udp"
+      - "49160-49200:49160-49200/udp"
+    networks:
+      - internal
+
+  web:
+    build:
+      context: .
+      dockerfile: apps/web/Dockerfile
+      args:
+        NEXT_PUBLIC_API_URL: ${PANEL_URL}
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:3000:3000"
+    depends_on:
+      - server
+    networks:
+      - internal
+
+  server:
+    build:
+      context: .
+      dockerfile: apps/server/Dockerfile
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:3001:3001"
+    environment:
+      PORT: 3001
+      DATABASE_URL: postgresql://wails:${POSTGRES_PASSWORD}@postgres:5432/wails_panel
+      REDIS_URL: redis://redis:6379
+      WEB_ORIGIN: ${PANEL_URL}
+      BETTER_AUTH_URL: ${PANEL_URL}
+      BETTER_AUTH_SECRET: ${BETTER_AUTH_SECRET}
+      INGRESS_URL: http://ingress-api:3002
+      EVIDENCE_INTERNAL_TOKEN: ${EVIDENCE_INTERNAL_TOKEN}
+      TURN_SECRET: ${TURN_SECRET}
+      TURN_REALM: ${TURN_REALM}
+      TURN_URL: turn:${DOMAIN}:3478
+      HELEKET_MERCHANT_UUID: ${HELEKET_MERCHANT_UUID}
+      HELEKET_API_KEY: ${HELEKET_API_KEY}
+      HELEKET_WEBHOOK_URL: ${PANEL_URL}/api/payments/webhook/heleket
+      DISCORD_BOT_TOKEN: ${DISCORD_BOT_TOKEN}
+      UPDATE_SIGNING_PRIVATE_KEY: ${UPDATE_SIGNING_PRIVATE_KEY}
+    depends_on:
+      - postgres
+      - redis
+    networks:
+      - internal
+
+  ingress-api:
+    build:
+      context: .
+      dockerfile: apps/ingress-api/Dockerfile
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:3002:3002"
+    environment:
+      PORT: 3002
+      DATABASE_URL: postgresql://wails:${POSTGRES_PASSWORD}@postgres:5432/wails_panel
+      REDIS_URL: redis://redis:6379
+      EVIDENCE_INTERNAL_TOKEN: ${EVIDENCE_INTERNAL_TOKEN}
+      EVIDENCE_STORAGE_DIR: /var/lib/wails/evidence
+      PANEL_API_URL: ${PANEL_URL}
+      TRUSTED_PROXY_SUBNET: 172.28.0.0/16
+    volumes:
+      - evidence_data:/var/lib/wails/evidence
+    depends_on:
+      - postgres
+      - redis
+    networks:
+      - internal
+
+networks:
+  internal:
+    ipam:
+      config:
+        - subnet: 172.28.0.0/16
+
+volumes:
+  evidence_data:

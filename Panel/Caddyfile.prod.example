@@ -1,0 +1,30 @@
+# Template for /etc/caddy/Caddyfile on the server. Replace <domain> everywhere, then
+# `caddy fmt --overwrite` + `systemctl reload caddy`. Caddy runs on the host (not in
+# docker-compose.prod.yml, see deploy plan) and talks to the containers via their
+# 127.0.0.1-published ports.
+
+# --- Dashboard: same-origin path split, so better-auth's cookies need no cross-domain handling
+panel.<domain> {
+	handle /api/* {
+		reverse_proxy 127.0.0.1:3001
+	}
+	handle {
+		reverse_proxy 127.0.0.1:3000
+	}
+}
+
+# --- FiveM ingress: /auth (HTTP) + /ws (WebSocket upgrade, handled transparently by
+# reverse_proxy) are open to any FiveM server; /evidence/* is restricted to Docker-internal
+# callers (apps/server fetching evidence files on a customer's behalf, see
+# apps/server/src/routes/evidence.ts) — nothing outside 172.28.0.0/16 should ever reach it
+# directly, defense-in-depth on top of the existing EVIDENCE_INTERNAL_TOKEN check.
+ingress.<domain> {
+	handle /evidence/* {
+		@notInternal not remote_ip 172.28.0.0/16
+		respond @notInternal 403
+		reverse_proxy 127.0.0.1:3002
+	}
+	handle {
+		reverse_proxy 127.0.0.1:3002
+	}
+}

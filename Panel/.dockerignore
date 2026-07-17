@@ -1,0 +1,21 @@
+# Docker's .dockerignore does NOT recurse bare patterns the way .gitignore does — `.next/`
+# without a `**/` prefix only matches a top-level `.next` dir, not apps/web/.next. Confirmed the
+# hard way: without `**/`, a stale local `apps/web/.next` (2.5GB dev cache) plus `.turbo/`
+# (630MB) leaked into the build context, ballooning `docker build`'s context-transfer step to
+# 2.9GB/227s. Every pattern below is explicitly `**/`-prefixed because of this.
+
+# Reinstalled fresh inside every build stage — a copied host node_modules would carry
+# Windows-built native binaries (@node-rs/argon2, Prisma engines) that don't run in the
+# Linux/Alpine build image.
+**/node_modules/
+
+**/.next/
+apps/*/dist/
+**/.turbo/
+**/coverage/
+**/*.tsbuildinfo
+
+.git/
+.env
+.env.local
+.env.*.local

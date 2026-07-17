@@ -9,11 +9,19 @@ const PORT = Number(process.env.PORT ?? 3002);
 
 const app = express();
 
-// Deliberately NOT calling app.set("trust proxy", ...) — the IP-pinning check in
-// lib/license-check.ts relies on req.ip / req.socket.remoteAddress reflecting the real TCP
-// peer. Trusting X-Forwarded-For blindly would let anyone spoof their way past that check. If
-// this ever runs behind a reverse proxy, set trust proxy to that proxy's specific IP/subnet,
-// never `true`.
+// The IP-pinning check in lib/license-check.ts relies on req.ip reflecting the real TCP peer of
+// the FiveM server that called /auth — trusting X-Forwarded-For blindly (`trust proxy: true`)
+// would let anyone spoof their way past that check by sending a fake header directly. In
+// production this process only ever receives connections from Caddy inside the Docker Compose
+// network defined by docker-compose.prod.yml, whose fixed subnet is 172.28.0.0/16 (see that
+// file's `networks` block) — trusting X-Forwarded-For ONLY from that subnet means req.ip still
+// resolves to the real external client IP (the FiveM server), never something a client outside
+// the Docker network could forge. Local dev has no reverse proxy in front, so this is a no-op
+// there (no request ever originates from that subnet locally).
+const TRUSTED_PROXY_SUBNET = process.env.TRUSTED_PROXY_SUBNET;
+if (TRUSTED_PROXY_SUBNET) {
+  app.set("trust proxy", TRUSTED_PROXY_SUBNET);
+}
 
 app.use(express.json());
 
