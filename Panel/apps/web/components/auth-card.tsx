@@ -1,3 +1,4 @@
+import Image from "next/image";
 import Link from "next/link";
 
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -17,7 +18,7 @@ export function AuthCard({
     <div className="flex min-h-screen items-center justify-center p-4">
       <div className="w-full max-w-sm space-y-6">
         <Link href="/" className="flex items-center justify-center gap-2 font-bold">
-          <div className="flex size-8 items-center justify-center bg-primary text-primary-foreground">W</div>
+          <Image src="/brand/wails-logo.png" alt="" width={32} height={32} className="size-8 object-contain" />
           Wails Anticheat
         </Link>
         <Card>

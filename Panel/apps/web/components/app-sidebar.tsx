@@ -24,6 +24,7 @@ import {
   Users,
   ScrollText,
 } from "lucide-react";
+import Image from "next/image";
 import Link from "next/link";
 
 import { NavMain } from "@/components/nav-main";
@@ -92,6 +93,7 @@ export function AppSidebar(props: React.ComponentProps<typeof Sidebar>) {
     username: session?.user?.username ?? "…",
     email: session?.user?.email ?? "",
     isAdmin: session?.user?.isAdmin ?? false,
+    image: session?.user?.image ?? null,
   };
 
   const navServers: NavServerItem[] = (licenses ?? []).map((license) => ({
@@ -107,9 +109,13 @@ export function AppSidebar(props: React.ComponentProps<typeof Sidebar>) {
         <SidebarMenu>
           <SidebarMenuItem>
             <SidebarMenuButton size="lg" render={<Link href="/dashboard" />}>
-              <div className="flex aspect-square size-8 items-center justify-center bg-primary text-primary-foreground font-bold">
-                W
-              </div>
+              <Image
+                src="/brand/wails-logo.png"
+                alt=""
+                width={32}
+                height={32}
+                className="aspect-square size-8 object-contain"
+              />
               <div className="grid flex-1 text-left text-sm leading-tight">
                 <span className="truncate font-semibold">Wails Panel</span>
                 <span className="truncate text-xs text-muted-foreground">Customer area</span>

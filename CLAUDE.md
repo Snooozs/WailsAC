@@ -516,6 +516,17 @@ KEINE Vertrauensgrenze – der Client kennt sein eigenes Token). Die Härtung si
 - Commit-Stil: Englisch, kurz, ohne Scope-Klammern (z.B. `Add speedhack detection`)
 - Sicherheit hat Vorrang vor Features – Reverts bei Sicherheitsbedenken sind normal
 
+## Arbeitsweise: Codex/GPT als Sub-Agent (Stand 2026-07-17)
+
+Für zukünftige Tasks soll Claude Codex (`gpt-5.6-sol`, siehe `~/.codex/config.toml`) als
+Sub-Agent nutzen (`codex:rescue`-Skill), statt alles allein durchzuarbeiten – gerade für
+längere/parallelisierbare Implementierungsarbeit, nicht nur für Rescue-/Diagnose-Fälle im engeren
+Sinn des Skill-Namens. Hintergrund: In dieser Session lief parallel bereits ein eigenständiger
+Codex-Agent mit SSH-Zugriff auf den Produktionsserver (siehe
+[[project_wails_codex_handoff_2026-07-17]]-Memory) – das hat sich als funktionierendes Modell
+bewährt. Bei Bedarf `codex:setup` nutzen, um zu prüfen, ob die CLI bereit/eingeloggt ist, bevor
+darauf aufgebaut wird.
+
 ## Was dieses Projekt NICHT ist
 
 - Kein Open-Source-Projekt (kommerziell, lizenzpflichtig)

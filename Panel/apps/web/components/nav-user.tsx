@@ -1,10 +1,11 @@
 "use client";
 
 import { ChevronsUpDown, LogOut, Settings, Shield } from "lucide-react";
+import Image from "next/image";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 
-import { Avatar, AvatarFallback } from "@/components/ui/avatar";
+import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { authClient } from "@/lib/auth-client";
 import {
   DropdownMenu,
@@ -21,14 +22,24 @@ import {
   useSidebar,
 } from "@/components/ui/sidebar";
 
+function UserAvatar({ image, className }: { image?: string | null; className?: string }) {
+  return (
+    <Avatar className={className}>
+      {image && <AvatarImage src={image} alt="" />}
+      <AvatarFallback className={className}>
+        <Image src="/brand/wails-logo.png" alt="" width={32} height={32} className="size-full object-contain p-1" />
+      </AvatarFallback>
+    </Avatar>
+  );
+}
+
 export function NavUser({
   user,
 }: {
-  user: { username: string; email: string; isAdmin: boolean };
+  user: { username: string; email: string; isAdmin: boolean; image?: string | null };
 }) {
   const { isMobile } = useSidebar();
   const router = useRouter();
-  const initials = user.username.slice(0, 2).toUpperCase();
 
   async function handleSignOut() {
     await authClient.signOut();
@@ -47,11 +58,7 @@ export function NavUser({
               />
             }
           >
-            <Avatar className="h-8 w-8 rounded-none">
-              <AvatarFallback className="rounded-none bg-primary text-primary-foreground">
-                {initials}
-              </AvatarFallback>
-            </Avatar>
+            <UserAvatar image={user.image} className="h-8 w-8 rounded-none" />
             <div className="grid flex-1 text-left text-sm leading-tight">
               <span className="truncate font-semibold">{user.username}</span>
               <span className="truncate text-xs text-muted-foreground">{user.email}</span>
@@ -65,11 +72,7 @@ export function NavUser({
           >
             <DropdownMenuLabel className="p-0 font-normal">
               <div className="flex items-center gap-2 px-1 py-1.5 text-left text-sm">
-                <Avatar className="h-8 w-8 rounded-none">
-                  <AvatarFallback className="rounded-none bg-primary text-primary-foreground">
-                    {initials}
-                  </AvatarFallback>
-                </Avatar>
+                <UserAvatar image={user.image} className="h-8 w-8 rounded-none" />
                 <div className="grid flex-1 text-left text-sm leading-tight">
                   <span className="truncate font-semibold">{user.username}</span>
                   <span className="truncate text-xs text-muted-foreground">{user.email}</span>
