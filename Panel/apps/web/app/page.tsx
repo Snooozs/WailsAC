@@ -1,4 +1,4 @@
-import { ArrowRight, Ban, EyeOff, Radar, ShieldCheck, Zap } from "lucide-react";
+import { ArrowRight, Ban, EyeOff, Zap } from "lucide-react";
 import Link from "next/link";
 
 import { PublicNav } from "@/components/public-nav";
@@ -6,16 +6,6 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 
 const FEATURES = [
-  {
-    icon: Radar,
-    title: "60+ Detections",
-    description: "From teleport hacks to silent aim — continuously expanded detection, validated on both server and client.",
-  },
-  {
-    icon: ShieldCheck,
-    title: "Hardened against tampering",
-    description: "Stack-trace validation, integrity checks, and encrypted event communication to resist manipulation.",
-  },
   {
     icon: Zap,
     title: "Minimal overhead",
@@ -56,7 +46,7 @@ export default function LandingPage() {
       </section>
 
       <section className="mx-auto max-w-6xl px-4 pb-24 md:px-6">
-        <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+        <div className="grid gap-4 sm:grid-cols-2">
           {FEATURES.map((feature) => (
             <Card key={feature.title}>
               <CardHeader>
