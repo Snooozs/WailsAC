@@ -85,7 +85,8 @@ services:
       dockerfile: apps/server/Dockerfile
     restart: unless-stopped
     ports:
-      - "127.0.0.1:3001:3001"
+      # Existing Apache api.wailsac.eu vhost proxies to host port 3000.
+      - "127.0.0.1:3000:3001"
     environment:
       PORT: 3001
       DATABASE_URL: postgresql://wails:${POSTGRES_PASSWORD}@postgres:5432/wails_panel
@@ -127,7 +128,8 @@ services:
         NEXT_PUBLIC_API_URL: ${API_URL}
     restart: unless-stopped
     ports:
-      - "127.0.0.1:3000:3000"
+      # Existing Apache wailsac.eu vhost proxies to host port 3001.
+      - "127.0.0.1:3001:3000"
     depends_on:
       server:
         condition: service_healthy
