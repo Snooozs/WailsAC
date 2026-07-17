@@ -31,9 +31,9 @@ try {
 
 // Hardcoded, NOT a convar — customers only ever receive the pre-built, obfuscated resource, so the
 // ingress endpoint is baked in at build time (no server.cfg knob to fat-finger or tamper with).
-// CHANGE THIS to the production ingress URL before building the customer zip. localhost is for
-// local development only.
-const ingressUrl = 'http://localhost:3002';
+// This production endpoint is part of the shipped resource and must not be overridden through
+// server.cfg.
+const ingressUrl = 'https://ingress.wailsac.eu';
 const wsUrl = ingressUrl.replace(/^http/, 'ws');
 
 let socket = null;

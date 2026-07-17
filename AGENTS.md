@@ -108,7 +108,9 @@ Panel/
   `apps/server` oder via Redis-Pub/Sub-Kanal `license:{id}:events` von `apps/ingress-api` –
   Frontend-Hook: `apps/web/lib/use-live-channel.ts`.
 - **Ingress-Auth (v3, seit 2026-07-12 – kein Secret UND kein License-Key mehr):**
-  `server.cfg` braucht nur noch `wails_ingress_url`. Ablauf:
+  Der Endpunkt ist kein Convar mehr. `Wails/stuff/server/ingress.js` verbindet sich fest mit
+  `https://ingress.wailsac.eu` (WebSocket: `wss://ingress.wailsac.eu`); `server.cfg` braucht keinen
+  Wails-spezifischen Eintrag. Ablauf:
   1. `POST /auth` (kein License-Key, keine Signatur) — `apps/ingress-api` sucht die passende
      `License` rein über die Absender-IP des Requests (`License.serverIp` ist `@unique`, siehe
      `lib/license-check.ts` → `findLicenseByCallerIp`). Kein Treffer/gebannt/abgelaufen → 403.

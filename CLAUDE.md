@@ -109,9 +109,8 @@ Panel/
   Frontend-Hook: `apps/web/lib/use-live-channel.ts`.
 - **Ingress-Auth (v3, seit 2026-07-12 – kein Secret UND kein License-Key mehr):**
   Der Ingress-Endpunkt ist **kein Convar mehr** (Stand 2026-07-17) – Kunden bekommen nur die
-  gebuildete/obfuskierte ZIP, `Wails/stuff/server/ingress.js`s `ingressUrl` ist zur Build-Zeit
-  hardcodiert (Kommentar direkt an der Konstante: vor jedem Kunden-Build auf die echte
-  Produktions-URL ändern, sonst zeigt der Build weiter auf `localhost:3002`). `server.cfg`
+  gebuildete/obfuskierte ZIP, `Wails/stuff/server/ingress.js`s `ingressUrl` ist fest auf
+  `https://ingress.wailsac.eu` gesetzt (WebSocket: `wss://ingress.wailsac.eu`). `server.cfg`
   braucht dadurch überhaupt keinen Wails-spezifischen Eintrag mehr. Ablauf:
   1. `POST /auth` (kein License-Key, keine Signatur) — `apps/ingress-api` sucht die passende
      `License` rein über die Absender-IP des Requests (`License.serverIp` ist `@unique`, siehe
