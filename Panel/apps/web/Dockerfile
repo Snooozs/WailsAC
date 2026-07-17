@@ -29,6 +29,7 @@ ARG NEXT_PUBLIC_API_URL
 ENV NEXT_PUBLIC_API_URL=$NEXT_PUBLIC_API_URL
 COPY . .
 RUN npm run generate --workspace=@wails/database
+RUN npm run build --workspace=@wails/database
 RUN npm run build --workspace=@wails/web
 
 FROM node:24-alpine AS runtime

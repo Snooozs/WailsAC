@@ -2,15 +2,16 @@
   "name": "@wails/database",
   "version": "0.1.0",
   "private": true,
-  "main": "src/index.ts",
+  "main": "dist/index.js",
   "types": "src/index.ts",
   "scripts": {
+    "build": "tsc -p tsconfig.json",
     "generate": "prisma generate",
     "migrate": "prisma migrate dev",
     "seed": "tsx prisma/seed.ts",
     "create-redemption-key": "tsx scripts/create-redemption-key.ts",
     "studio": "prisma studio",
-    "postinstall": "prisma generate"
+    "postinstall": "prisma generate && npm run build"
   },
   "dependencies": {
     "@prisma/client": "^6.3.1",

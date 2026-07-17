@@ -3,20 +3,28 @@
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useState } from "react";
+import { toast } from "sonner";
 
 import { AuthCard } from "@/components/auth-card";
 import { Button } from "@/components/ui/button";
 import { InputOTP, InputOTPGroup, InputOTPSlot } from "@/components/ui/input-otp";
+import { authClient } from "@/lib/auth-client";
 
 export default function TwoFactorPage() {
   const router = useRouter();
   const [code, setCode] = useState("");
   const [pending, setPending] = useState(false);
 
-  function handleSubmit(e: React.FormEvent) {
+  async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
     setPending(true);
-    setTimeout(() => router.push("/dashboard"), 500);
+    const { error } = await authClient.twoFactor.verifyTotp({ code, trustDevice: false });
+    setPending(false);
+    if (error) {
+      toast.error(error.message ?? "Ungültiger Zwei-Faktor-Code");
+      return;
+    }
+    router.push("/dashboard");
   }
 
   return (

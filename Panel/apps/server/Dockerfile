@@ -30,6 +30,7 @@ RUN npm ci --ignore-scripts
 FROM deps AS build
 COPY . .
 RUN npm run generate --workspace=@wails/database
+RUN npm run build --workspace=@wails/database
 RUN npm run build --workspace=@wails/server
 
 # Runtime keeps the full node_modules (including devDependencies, e.g. the `prisma` CLI needed

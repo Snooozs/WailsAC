@@ -22,6 +22,7 @@ RUN npm ci --ignore-scripts
 FROM deps AS build
 COPY . .
 RUN npm run generate --workspace=@wails/database
+RUN npm run build --workspace=@wails/database
 RUN npm run build --workspace=@wails/ingress-api
 
 FROM node:24-alpine AS runtime

@@ -13,6 +13,8 @@ import { authClient } from "@/lib/auth-client";
 
 export default function LoginPage() {
   const router = useRouter();
+  const [mode, setMode] = useState<"key" | "email">("key");
+  const [accountKey, setAccountKey] = useState("");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [pending, setPending] = useState(false);
@@ -20,7 +22,28 @@ export default function LoginPage() {
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
     setPending(true);
-    const { data, error } = await authClient.signIn.email({ email, password });
+    let loginEmail = email;
+    let loginPassword = password;
+
+    if (mode === "key") {
+      const apiUrl = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:3001";
+      const response = await fetch(`${apiUrl}/api/auth/legacy-key/resolve`, {
+        method: "POST",
+        credentials: "include",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ key: accountKey }),
+      });
+      if (!response.ok) {
+        setPending(false);
+        toast.error(response.status === 429 ? "Zu viele Versuche. Bitte warte kurz." : "Account-Key ungültig");
+        return;
+      }
+      const resolved = await response.json() as { email: string };
+      loginEmail = resolved.email;
+      loginPassword = accountKey.toUpperCase();
+    }
+
+    const { data, error } = await authClient.signIn.email({ email: loginEmail, password: loginPassword });
     setPending(false);
 
     if (error) {
@@ -47,31 +70,67 @@ export default function LoginPage() {
         </>
       }
     >
+      <div className="mb-4 grid grid-cols-2 gap-2">
+        <Button type="button" variant={mode === "key" ? "default" : "outline"} onClick={() => setMode("key")}>
+          Account-Key
+        </Button>
+        <Button type="button" variant={mode === "email" ? "default" : "outline"} onClick={() => setMode("email")}>
+          E-Mail
+        </Button>
+      </div>
       <form className="space-y-4" onSubmit={handleSubmit}>
-        <div className="space-y-2">
-          <Label htmlFor="email">E-Mail</Label>
-          <Input
-            id="email"
-            type="email"
-            required
-            className="rounded-none"
-            value={email}
-            onChange={(e) => setEmail(e.target.value)}
-          />
-        </div>
-        <div className="space-y-2">
-          <Label htmlFor="password">Passwort</Label>
-          <Input
-            id="password"
-            type="password"
-            required
-            className="rounded-none"
-            value={password}
-            onChange={(e) => setPassword(e.target.value)}
-          />
-        </div>
+        {mode === "key" ? (
+          <div className="space-y-2">
+            <Label htmlFor="account-key">Wails Account-Key</Label>
+            <Input
+              id="account-key"
+              required
+              autoComplete="current-password"
+              className="rounded-none font-mono uppercase"
+              placeholder="WAILS-XXXX-XXXX-XXXX-XXXX"
+              value={accountKey}
+              onChange={(e) => setAccountKey(e.target.value)}
+            />
+          </div>
+        ) : (
+          <>
+            <div className="space-y-2">
+              <Label htmlFor="email">E-Mail</Label>
+              <Input
+                id="email"
+                type="email"
+                required
+                className="rounded-none"
+                value={email}
+                onChange={(e) => setEmail(e.target.value)}
+              />
+            </div>
+            <div className="space-y-2">
+              <Label htmlFor="password">Passwort</Label>
+              <Input
+                id="password"
+                type="password"
+                required
+                className="rounded-none"
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+              />
+            </div>
+          </>
+        )}
         <Button type="submit" className="w-full rounded-none" disabled={pending}>
           {pending ? "Wird geprüft…" : "Anmelden"}
+        </Button>
+        <Button
+          type="button"
+          variant="outline"
+          className="w-full rounded-none"
+          onClick={() => authClient.signIn.social({
+            provider: "discord",
+            callbackURL: `${window.location.origin}/dashboard`,
+          })}
+        >
+          Mit Discord anmelden
         </Button>
       </form>
     </AuthCard>

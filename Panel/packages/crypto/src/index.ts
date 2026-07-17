@@ -16,6 +16,11 @@ export async function hashPassword(password: string): Promise<string> {
 }
 
 export async function verifyPassword(password: string, stored: string): Promise<boolean> {
+  // Imported accounts keep their existing Argon2id account-key hash. Supporting that format
+  // here lets users retain the same key without decrypting or re-hashing it during migration;
+  // all newly-created email/password accounts continue to use the scrypt format below.
+  if (stored.startsWith("$argon2")) return argon2Verify(stored, password);
+
   const [saltHex, hashHex] = stored.split(":");
   if (!saltHex || !hashHex) return false;
   const salt = Buffer.from(saltHex, "hex");
