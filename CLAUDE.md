@@ -61,9 +61,9 @@ Wails/
 ├── web/                 – NUI-Page (ui.html + ui.js), Multistream-WebGL-Trick
 └── stuff/
     ├── client/
-    │   ├── client.lua        – gebündelter Client: [1] Native-Invoker (lädt zuerst) + [2] main
-    │   │                       (Session-Token/Config/Report) + [3] WebRTC-NUI-Glue
-    │   └── detections/*.lua   – vom USER geschriebene Detections (Regel Nr. 2), laden nach client.lua
+    │   └── client.lua        – gebündelter Client: [1] Native-Invoker (lädt zuerst) + [2] main
+    │                           (Session-Token/Config/Report) + [3] WebRTC-NUI-Glue + [4] alle
+    │                           vom USER geschriebenen Detections (Regel Nr. 2, s.u.)
     └── server/
         ├── ingress.js        – JS-Layer, liefert die Exports (muss getrennt bleiben)
         └── server.lua        – gebündelter Server: main (Auth/Heartbeat/Ban) + live-state
@@ -77,9 +77,14 @@ Panel/                – Web-Dashboard + Backend, voll funktionsfähiges Monore
 > mit garantierter Reihenfolge (der Invoker MUSS als erstes im Client-Environment laufen, bevor
 > irgendein Global neu zugewiesen werden kann; ein einziges Chunk macht diese Reihenfolge
 > unumstößlich statt von der fxmanifest-Script-Reihenfolge abhängig). Die Verantwortungs-Blöcke
-> bleiben innerhalb der Datei klar getrennt (`[1/3]`/`[2/3]`/... Header). Neue, vom User
-> geschriebene Detections kommen weiterhin als eigene Dateien nach `stuff/client/detections/`
-> (per fxmanifest-Glob geladen), NICHT in `client.lua` hineingeschrieben.
+> bleiben innerhalb der Datei klar getrennt (`[1/3]`/`[2/3]`/... Header).
+>
+> **Kein `stuff/client/detections/`-Ordner mehr (Nutzer-Entscheidung, 2026-07-17):** Ursprünglich
+> sollten neue, vom User geschriebene Detections als eigene Dateien in einen separaten
+> `stuff/client/detections/`-Ordner (per fxmanifest-Glob geladen). Der Nutzer hat das bewusst
+> verworfen – alle Detections kommen jetzt direkt in `client.lua` hinein. Der Ordner (nur ein
+> Platzhalter drin) wurde gelöscht, der fxmanifest-Glob-Eintrag entfernt. Keinen
+> `detections/`-Ordner oder Glob-Eintrag ohne Rückfrage wieder einführen.
 
 ### Panel – Monorepo-Struktur (entschieden, implementiert)
 
@@ -409,10 +414,12 @@ Server naturgemäß kein Äquivalent hat) hat keinen server-autoritativen Gegenc
 
 1. **Client/Server-Trennung strikt einhalten.** Der Client detektiert und meldet, der Server
    validiert und bestraft. Niemals eine Bann-Entscheidung allein auf Client-Aussage treffen.
-2. **Ein Modul, eine Datei, eine Verantwortung – mit einer bewussten Ausnahme.** Neue Detektion →
-   neue Datei in `stuff/client/detections/<name>.lua` (nicht alles in eine `main.lua` wachsen
-   lassen wie im Vorgänger). Ausnahme (Stand 2026-07-15, oben unter „Verzeichnisstruktur"
-   dokumentiert): Der Anticheat-Kern selbst ist zu `client.lua`/`server.lua` fusioniert, weil die
+2. **Ein Modul, eine Datei, eine Verantwortung – mit zwei bewussten Ausnahmen.** Ausnahme 1 (Stand
+   2026-07-17): neue Detektionen kommen NICHT mehr in eine eigene Datei unter
+   `stuff/client/detections/<name>.lua` – dieser Ordner wurde auf Nutzer-Entscheidung entfernt,
+   alle Detections gehen direkt in `client.lua` (s.o. unter „Verzeichnisstruktur"). Ausnahme 2
+   (Stand 2026-07-15, oben unter „Verzeichnisstruktur" dokumentiert): Der Anticheat-Kern selbst
+   ist zu `client.lua`/`server.lua` fusioniert, weil die
    Lade-Reihenfolge (Invoker zuerst) sicherheitskritisch ist und ein einziges Chunk sie garantiert
    – die Verantwortungs-Blöcke bleiben innerhalb der Datei sauber getrennt. Der Kern wächst NICHT
    weiter: neue Funktionalität, die kein Detection ist, bekommt trotzdem eine begründete

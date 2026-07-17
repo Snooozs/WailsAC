@@ -8,7 +8,14 @@
 //   node scripts/build-resource.mjs --dev    -> dev build, everything copied verbatim
 //
 // Obfuscation split (see CLAUDE.md "Build & Obfuscation"):
-//   - Wails/stuff/server/ingress.js  -> js-confuser, applied automatically below (prod only).
+//   - Wails/stuff/server/ingress.js -> js-confuser (target=node), applied automatically below
+//     (prod only).
+//   - Wails/web/ui.js               -> js-confuser (target=browser), applied automatically below
+//     (prod only). Deliberately a LIGHTER transform set than ingress.js — this file drives the
+//     multistream WebGL texture-parameter trick (see CLAUDE.md), an exact, timing-sensitive call
+//     sequence that has never been verified against a real connected player even unobfuscated.
+//     controlFlowFlattening/deadCode restructure execution order and are the transforms most
+//     likely to disturb that sequence, so they're left off here.
 //   - Wails/stuff/client/client.lua
 //     Wails/stuff/server/server.lua -> Luraph, MANUAL step. The user has no Luraph API key and
 //       runs these two files through Luraph's web UI by hand before a real deploy. This script
@@ -31,6 +38,7 @@ const SRC_DIR = path.join(REPO_ROOT, "Wails");
 const OUT_DIR = path.join(REPO_ROOT, "dist", "Wails");
 
 const INGRESS_JS_REL = path.join("stuff", "server", "ingress.js");
+const UI_JS_REL = path.join("web", "ui.js");
 const LURAPH_FILES_REL = [
   path.join("stuff", "client", "client.lua"),
   path.join("stuff", "server", "server.lua"),
@@ -70,6 +78,18 @@ const JS_CONFUSER_OPTIONS = {
   stringSplitting: false,
   controlFlowFlattening: 0.5,
   deadCode: 0.2,
+  identifierGenerator: "randomized",
+  renameVariables: true,
+  calculator: true,
+  minify: true,
+};
+
+// Lighter than JS_CONFUSER_OPTIONS on purpose — see the file-header comment on UI_JS_REL for why
+// controlFlowFlattening/deadCode are left off (execution-order-sensitive WebGL sequence).
+const JS_CONFUSER_BROWSER_OPTIONS = {
+  target: "browser",
+  stringEncoding: true,
+  stringSplitting: false,
   identifierGenerator: "randomized",
   renameVariables: true,
   calculator: true,
@@ -123,17 +143,21 @@ async function main() {
     console.log(`Source:  ${SRC_DIR}`);
     console.log(`Output:  ${OUT_DIR}`);
     console.log(`Files copied: ${fileCount}`);
-    console.log(`ingress.js obfuscated: no (dev mode copies everything verbatim)`);
+    console.log(`ingress.js / ui.js obfuscated: no (dev mode copies everything verbatim)`);
     console.log("=".repeat(70));
     return;
   }
 
   // --- prod mode ---
   const ingressPath = path.join(OUT_DIR, INGRESS_JS_REL);
-  const originalSource = fs.readFileSync(ingressPath, "utf8");
+  const ingressSource = fs.readFileSync(ingressPath, "utf8");
+  const ingressResult = await JsConfuser.obfuscate(ingressSource, JS_CONFUSER_OPTIONS);
+  fs.writeFileSync(ingressPath, ingressResult.code, "utf8");
 
-  const result = await JsConfuser.obfuscate(originalSource, JS_CONFUSER_OPTIONS);
-  fs.writeFileSync(ingressPath, result.code, "utf8");
+  const uiJsPath = path.join(OUT_DIR, UI_JS_REL);
+  const uiJsSource = fs.readFileSync(uiJsPath, "utf8");
+  const uiJsResult = await JsConfuser.obfuscate(uiJsSource, JS_CONFUSER_BROWSER_OPTIONS);
+  fs.writeFileSync(uiJsPath, uiJsResult.code, "utf8");
 
   fs.writeFileSync(path.join(OUT_DIR, "OBFUSCATION-TODO.txt"), OBFUSCATION_TODO_TEXT, "utf8");
 
@@ -144,6 +168,7 @@ async function main() {
   console.log(`Output:  ${OUT_DIR}`);
   console.log(`Files copied: ${fileCount}`);
   console.log(`ingress.js obfuscated: yes (js-confuser, target=node)`);
+  console.log(`ui.js obfuscated: yes (js-confuser, target=browser, lighter transform set)`);
   console.log("");
   console.log("!".repeat(70));
   console.log("MANUAL STEP REQUIRED — LURAPH OBFUSCATION (Lua)");

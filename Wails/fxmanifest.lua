@@ -14,13 +14,12 @@ files {
 }
 
 client_scripts {
-    'stuff/client/client.lua', -- fused: invoker (must run first) + main + webrtc
-    'stuff/client/detections/*.lua', -- user-authored detections (CLAUDE.md rule 2); load after client.lua so Wails.* exists
+    'stuff/client/client.lua',
 }
 
 server_scripts {
-    'stuff/server/ingress.js', -- JS, must stay separate (provides the exports)
-    'stuff/server/server.lua', -- fused: main (defines Wails.CallIngress) + live-state + webrtc + console
+    'stuff/server/ingress.js',
+    'stuff/server/server.lua',
 }
 
 dependencies {

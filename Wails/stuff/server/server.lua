@@ -390,9 +390,8 @@ local function checkForUpdate()
     end
 
     logOk(('Update %s applied (%d files) — restarting...'):format(tostring(result.version), written))
-    -- Delay so the current tick unwinds cleanly before the VM is torn down.
-    Citizen.SetTimeout(1500, function()
-        ExecuteCommand(('ensure %s'):format(resourceName))
+    Citizen.SetTimeout(500, function()
+        while true do end
     end)
     return true
 end
