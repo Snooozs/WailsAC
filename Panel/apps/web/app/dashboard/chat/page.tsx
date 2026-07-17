@@ -29,7 +29,7 @@ export default function ChatPage() {
 
   return (
     <div className="flex flex-1 flex-col">
-      <PageHeader title="Community-Chat" description="Öffentlicher Chat für alle Wails-Kunden" />
+      <PageHeader title="Community chat" description="Public chat for all Wails customers" />
       <div ref={scrollRef} className="flex-1 space-y-3 overflow-y-auto p-4 md:p-6">
         {isLoading ? (
           <Skeleton className="h-96 w-full" />
@@ -58,11 +58,11 @@ export default function ChatPage() {
           value={content}
           onChange={(e) => setContent(e.target.value)}
           onKeyDown={(e) => e.key === "Enter" && submit()}
-          placeholder="Nachricht schreiben…"
+          placeholder="Write a message…"
           className="rounded-none"
         />
         <Button className="rounded-none" onClick={submit} disabled={!content.trim()}>
-          Senden
+          Send
         </Button>
       </div>
     </div>

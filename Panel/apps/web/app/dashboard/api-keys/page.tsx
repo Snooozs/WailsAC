@@ -53,29 +53,29 @@ export default function ApiKeysPage() {
     <div className="flex-1 space-y-4 p-4 md:p-6">
       <PageHeader
         title="API-Keys"
-        description="Zugriff auf die Wails-API für eigene Integrationen"
+        description="Access the Wails API from your own integrations"
         actions={
           <Dialog open={open} onOpenChange={setOpen}>
             <DialogTrigger render={<Button className="rounded-none" />}>
-              <Plus className="size-4" /> Neuer Key
+              <Plus className="size-4" /> New key
             </DialogTrigger>
             <DialogContent>
               <DialogHeader>
-                <DialogTitle>API-Key erstellen</DialogTitle>
+                <DialogTitle>Create API key</DialogTitle>
                 <DialogDescription>
-                  Das Tageslimit richtet sich nach der Laufzeit der gewählten Lizenz.
+                  The daily limit is based on the term of the selected license.
                 </DialogDescription>
               </DialogHeader>
               <div className="space-y-3">
                 <div className="space-y-2">
                   <Label>Name</Label>
-                  <Input value={name} onChange={(e) => setName(e.target.value)} placeholder="z.B. Discord Bot Integration" className="rounded-none" />
+                  <Input value={name} onChange={(e) => setName(e.target.value)} placeholder="e.g. Discord bot integration" className="rounded-none" />
                 </div>
                 <div className="space-y-2">
-                  <Label>Lizenz</Label>
+                  <Label>License</Label>
                   <Select value={licenseId} onValueChange={(value) => setLicenseId(value ?? "")}>
                     <SelectTrigger className="w-full rounded-none">
-                      <SelectValue placeholder="Lizenz auswählen" />
+                      <SelectValue placeholder="Select license" />
                     </SelectTrigger>
                     <SelectContent>
                       {licenses?.map((l) => (
@@ -96,7 +96,7 @@ export default function ApiKeysPage() {
                       { name, licenseId },
                       {
                         onSuccess: () => {
-                          toast.success("API-Key erstellt");
+                          toast.success("API key created");
                           setOpen(false);
                           setName("");
                           setLicenseId("");
@@ -105,7 +105,7 @@ export default function ApiKeysPage() {
                     )
                   }
                 >
-                  Erstellen
+                  Create
                 </Button>
               </DialogFooter>
             </DialogContent>
@@ -133,26 +133,26 @@ export default function ApiKeysPage() {
                   className="flex items-center gap-1.5 font-mono text-xs text-muted-foreground hover:text-foreground"
                   onClick={() => {
                     navigator.clipboard.writeText(key.secretKeyMasked);
-                    toast.success("Secret in Zwischenablage kopiert");
+                    toast.success("Secret copied to clipboard");
                   }}
                 >
                   <Copy className="size-3" /> {key.secretKeyMasked}
                 </button>
                 <div className="space-y-1 text-xs text-muted-foreground">
                   <div className="flex justify-between">
-                    <span>Tageslimit</span>
-                    <span>{key.dailyLimit} Requests/Tag</span>
+                    <span>Daily limit</span>
+                    <span>{key.dailyLimit} requests/day</span>
                   </div>
                   <div className="flex justify-between">
-                    <span>Stundenlimit</span>
+                    <span>Hourly limit</span>
                     <span>
-                      {key.hourlyLimit ? `${key.hourlyLimit} Requests/Std. (bis ${formatDate(key.paidPlanExpiresAt!)})` : "Kein aktiver Plan"}
+                      {key.hourlyLimit ? `${key.hourlyLimit} requests/hour (until ${formatDate(key.paidPlanExpiresAt!)})` : "No active plan"}
                     </span>
                   </div>
                 </div>
                 <div className="flex items-center justify-between text-xs text-muted-foreground">
-                  <span>Erstellt {formatDate(key.createdAt)}</span>
-                  <span>{key.lastUsedAt ? `Zuletzt genutzt ${formatRelative(key.lastUsedAt)}` : "Noch nie genutzt"}</span>
+                  <span>Created {formatDate(key.createdAt)}</span>
+                  <span>{key.lastUsedAt ? `Last used ${formatRelative(key.lastUsedAt)}` : "Never used"}</span>
                 </div>
                 <div className="grid grid-cols-2 gap-2">
                   <Dialog
@@ -160,12 +160,12 @@ export default function ApiKeysPage() {
                     onOpenChange={(o) => setPickerOpenForKeyId(o ? key.id : null)}
                   >
                     <DialogTrigger render={<Button variant="outline" size="sm" className="w-full rounded-none" />}>
-                      <TrendingUp className="size-4" /> Mehr Access
+                      <TrendingUp className="size-4" /> More access
                     </DialogTrigger>
                     <DialogContent>
                       <DialogHeader>
-                        <DialogTitle>API-Plan wählen</DialogTitle>
-                        <DialogDescription>Erhöht das Stundenlimit für diesen Key für 30 Tage.</DialogDescription>
+                        <DialogTitle>Select an API plan</DialogTitle>
+                        <DialogDescription>Raises the hourly limit for this key for 30 days.</DialogDescription>
                       </DialogHeader>
                       <div className="grid gap-2">
                         {plans?.apiPlans.map((plan) => (
@@ -180,7 +180,7 @@ export default function ApiKeysPage() {
                             }}
                           >
                             <span>{plan.label}</span>
-                            <span>{plan.priceEur.toFixed(2)} €/Monat</span>
+                            <span>{plan.priceEur.toFixed(2)} €/month</span>
                           </Button>
                         ))}
                       </div>
@@ -188,25 +188,25 @@ export default function ApiKeysPage() {
                   </Dialog>
                   <AlertDialog>
                     <AlertDialogTrigger render={<Button variant="outline" size="sm" className="w-full rounded-none text-destructive" />}>
-                      <Trash2 className="size-4" /> Widerrufen
+                      <Trash2 className="size-4" /> Revoke
                     </AlertDialogTrigger>
                     <AlertDialogContent>
                       <AlertDialogHeader>
-                        <AlertDialogTitle>API-Key widerrufen?</AlertDialogTitle>
+                        <AlertDialogTitle>Revoke API key?</AlertDialogTitle>
                         <AlertDialogDescription>
-                          Alle Integrationen, die diesen Key nutzen, verlieren sofort den Zugriff.
+                          Every integration using this key will lose access immediately.
                         </AlertDialogDescription>
                       </AlertDialogHeader>
                       <AlertDialogFooter>
-                        <AlertDialogCancel className="rounded-none">Abbrechen</AlertDialogCancel>
+                        <AlertDialogCancel className="rounded-none">Cancel</AlertDialogCancel>
                         <AlertDialogAction
                           className="rounded-none"
                           onClick={() => {
                             revokeKey.mutate(key.id);
-                            toast.success("API-Key widerrufen");
+                            toast.success("API key revoked");
                           }}
                         >
-                          Widerrufen
+                          Revoke
                         </AlertDialogAction>
                       </AlertDialogFooter>
                     </AlertDialogContent>
@@ -231,7 +231,7 @@ export default function ApiKeysPage() {
         priceEur={upgradePlan?.priceEur ?? 0}
         apiKeyId={checkoutKeyId ?? undefined}
         onDelivered={() => {
-          toast.success("API-Plan aktiviert");
+          toast.success("API plan activated");
           setUpgradePlan(null);
           setCheckoutKeyId(null);
         }}

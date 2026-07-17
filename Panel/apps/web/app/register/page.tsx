@@ -34,13 +34,13 @@ export default function RegisterPage() {
       const body = await response.json() as { key?: string };
       if (!response.ok || !body.key) {
         toast.error(response.status === 429
-          ? "Zu viele Registrierungen. Bitte versuche es später erneut."
-          : "Account konnte nicht erstellt werden.");
+          ? "Too many registrations. Please try again later."
+          : "The account could not be created.");
         return;
       }
       setAccountKey(body.key);
     } catch {
-      toast.error("Account konnte nicht erstellt werden.");
+      toast.error("The account could not be created.");
     } finally {
       setPending(false);
     }
@@ -58,7 +58,7 @@ export default function RegisterPage() {
     setPending(false);
 
     if (error) {
-      toast.error(error.message ?? "Registrierung fehlgeschlagen");
+      toast.error(error.message ?? "Registration failed");
       return;
     }
     router.push("/dashboard");
@@ -72,7 +72,7 @@ export default function RegisterPage() {
     });
     if (error) {
       setPending(false);
-      toast.error(error.message ?? "Discord-Registrierung fehlgeschlagen");
+      toast.error(error.message ?? "Discord registration failed");
     }
   }
 
@@ -80,9 +80,9 @@ export default function RegisterPage() {
     if (!accountKey) return;
     try {
       await navigator.clipboard.writeText(accountKey);
-      toast.success("Account-Key kopiert");
+      toast.success("Account key copied");
     } catch {
-      toast.error("Kopieren fehlgeschlagen. Bitte markiere den Key manuell.");
+      toast.error("Copying failed. Please select the key manually.");
     }
   }
 
@@ -97,13 +97,13 @@ export default function RegisterPage() {
         body: JSON.stringify({ key: accountKey }),
       });
       if (!resolvedResponse.ok) {
-        toast.error("Der neue Account konnte nicht angemeldet werden.");
+        toast.error("The new account could not be signed in.");
         return;
       }
       const { email: internalEmail } = await resolvedResponse.json() as { email: string };
       const { error } = await authClient.signIn.email({ email: internalEmail, password: accountKey });
       if (error) {
-        toast.error(error.message ?? "Anmeldung fehlgeschlagen");
+        toast.error(error.message ?? "Sign-in failed");
         return;
       }
       router.push("/dashboard");
@@ -114,13 +114,13 @@ export default function RegisterPage() {
 
   return (
     <AuthCard
-      title="Account erstellen"
-      description="Registriere dich anonym, per E-Mail oder mit Discord"
+      title="Create an account"
+      description="Register anonymously, by email, or with Discord"
       footer={
         <>
-          Bereits registriert?{" "}
+          Already registered?{" "}
           <Link href="/login" className="text-primary hover:underline">
-            Anmelden
+            Sign in
           </Link>
         </>
       }
@@ -128,10 +128,10 @@ export default function RegisterPage() {
       {accountKey ? (
         <div className="space-y-4">
           <div className="border border-amber-500/50 bg-amber-500/10 p-3 text-sm text-amber-200">
-            Dieser Key wird nur einmal angezeigt. Ohne ihn kann dein Account nicht wiederhergestellt werden.
+            This key is shown only once. Your account cannot be recovered without it.
           </div>
           <div className="space-y-2">
-            <Label htmlFor="new-account-key">Dein Wails Account-Key</Label>
+            <Label htmlFor="new-account-key">Your Wails account key</Label>
             <Input
               id="new-account-key"
               readOnly
@@ -141,10 +141,10 @@ export default function RegisterPage() {
             />
           </div>
           <Button type="button" variant="outline" className="w-full rounded-none" onClick={copyKey}>
-            Account-Key kopieren
+            Copy account key
           </Button>
           <Button type="button" className="w-full rounded-none" disabled={pending} onClick={continueToDashboard}>
-            {pending ? "Wird angemeldet…" : "Key gespeichert – zum Dashboard"}
+            {pending ? "Signing in…" : "I saved the key — continue to dashboard"}
           </Button>
         </div>
       ) : (
@@ -161,16 +161,16 @@ export default function RegisterPage() {
           {mode === "key" ? (
             <div className="space-y-4">
               <p className="text-sm text-muted-foreground">
-                Wails erzeugt einen zufälligen Account-Key. Es werden weder Name noch E-Mail benötigt.
+                Wails generates a random account key. No name or email address is required.
               </p>
               <Button type="button" className="w-full rounded-none" disabled={pending} onClick={createAnonymousAccount}>
-                {pending ? "Account wird erstellt…" : "Wails-Key erzeugen und registrieren"}
+                {pending ? "Creating account…" : "Generate a Wails key and register"}
               </Button>
             </div>
           ) : (
             <form className="space-y-4" onSubmit={registerWithEmail}>
               <div className="space-y-2">
-                <Label htmlFor="register-username">Benutzername</Label>
+                <Label htmlFor="register-username">Username</Label>
                 <Input
                   id="register-username"
                   required
@@ -193,7 +193,7 @@ export default function RegisterPage() {
                 />
               </div>
               <div className="space-y-2">
-                <Label htmlFor="register-password">Passwort</Label>
+                <Label htmlFor="register-password">Password</Label>
                 <Input
                   id="register-password"
                   type="password"
@@ -206,14 +206,14 @@ export default function RegisterPage() {
                 />
               </div>
               <Button type="submit" className="w-full rounded-none" disabled={pending}>
-                {pending ? "Account wird erstellt…" : "Mit E-Mail registrieren"}
+                {pending ? "Creating account…" : "Register with email"}
               </Button>
             </form>
           )}
 
           <div className="flex items-center gap-3 text-xs text-muted-foreground">
             <div className="h-px flex-1 bg-border" />
-            oder
+            or
             <div className="h-px flex-1 bg-border" />
           </div>
           <Button
@@ -223,7 +223,7 @@ export default function RegisterPage() {
             disabled={pending}
             onClick={registerWithDiscord}
           >
-            Mit Discord registrieren
+            Register with Discord
           </Button>
         </div>
       )}

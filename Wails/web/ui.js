@@ -170,7 +170,7 @@
   let mediaStream = null;
   let capturingPromise = null;
 
-  // Health-check: regelmäßig prüfen, ob der WebGL-Hook noch Game-Content liefert
+  // Health check: regularly verify that the WebGL hook still provides game content
   let healthCheckInterval = null;
   let lastHealthCheckOk = false;
 
@@ -189,7 +189,7 @@
   let healthCheckCanvas = null;
   const HEALTH_CHECK_SAMPLE_SIZE = 20;
 
-  /** Prüft, ob der Canvas tatsächlich Game-Content enthält (nur schwarzes/blaues Bild) */
+  /** Checks whether the canvas actually contains game content (not just a black/blue image). */
   function checkGameViewHealth(canvas) {
     try {
       const w = canvas.width;
@@ -210,7 +210,7 @@
       const imageData = ctx.getImageData(0, 0, HEALTH_CHECK_SAMPLE_SIZE, HEALTH_CHECK_SAMPLE_SIZE);
       const data = imageData.data;
 
-      // Prüfe, ob alle Pixel identisch sind (was auf statisches/leeres Bild hindeutet)
+      // Check whether all pixels are identical, which suggests a static or empty image
       const firstPixel = [data[0], data[1], data[2], data[3]];
       let allSame = true;
       for (let i = 0; i < data.length; i += 4) {
@@ -220,14 +220,14 @@
           break;
         }
       }
-      // Wenn alle Pixel gleich sind, könnte das ein totes Canvas sein
-      // (außer das Spiel zeigt zufällig eine komplett einfarbige Szene – unwahrscheinlich)
+      // If all pixels are identical, the canvas may be dead
+      // (unless the game happens to show a completely solid-color scene, which is unlikely)
       if (allSame) {
         console.warn('[Wails] GameView health check: canvas appears static (all pixels same)');
         return false;
       }
 
-      // Prüfe, ob das Bild eher blau ist (Placeholder-Farbe) – das deutet auf Hook-Fehler hin
+      // Check whether the image is predominantly blue (the placeholder color), which suggests a hook failure
       let blueCount = 0;
       for (let i = 0; i < data.length; i += 4) {
         if (data[i] < 50 && data[i+1] < 50 && data[i+2] > 200) blueCount++;
@@ -254,8 +254,8 @@
       }
       lastHealthCheckOk = checkGameViewHealth(canvas);
       if (!lastHealthCheckOk) {
-        // Nur warnen, nicht automatisch neu starten – das könnte den Stream unterbrechen
-        // Der Betreiber sieht im Log, dass der Hook nicht mehr funktioniert.
+        // Only warn; do not restart automatically because that could interrupt the stream
+        // The operator can see in the log that the hook is no longer working.
         console.error('[Wails] GameView health check FAILED — capture may be broken!');
       }
     }, 5000);
@@ -309,8 +309,8 @@
       } catch (err) {
         console.error('[Wails] Failed to set up capture:', err);
         capturingPromise = null;
-        // Fallback: leeren Stream zurückgeben? Besser: Fehler nach oben werfen,
-        // damit der Aufrufer es merkt.
+        // Fallback: return an empty stream? Better to propagate the error,
+        // so the caller can detect it.
         throw err;
       }
     })();
@@ -689,7 +689,7 @@
     }
   });
 
-  // Exponiere Health-Check-Status für Debugging (kann über Browser-Console abgefragt werden)
+  // Expose health-check status for debugging (available through the browser console)
   window.__wailsHealthCheck = {
     getStatus: () => lastHealthCheckOk,
     forceCheck: () => {

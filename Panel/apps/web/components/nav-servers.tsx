@@ -32,7 +32,7 @@ export function NavServers({ items }: { items: NavServerItem[] }) {
 
   return (
     <SidebarGroup>
-      <SidebarGroupLabel>Deine Server</SidebarGroupLabel>
+      <SidebarGroupLabel>Your servers</SidebarGroupLabel>
       <SidebarMenu>
         {items.map((server) => {
           const isServerActive = pathname.startsWith(`/dashboard/server/${server.serverId}`);

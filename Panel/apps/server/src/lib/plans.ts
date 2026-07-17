@@ -1,6 +1,6 @@
 export const LICENSE_PLANS = {
-  monthly: { label: "1 Monat", priceEur: 15, durationDays: 30 },
-  quarterly: { label: "3 Monate", priceEur: 30, durationDays: 90 },
+  monthly: { label: "1 month", priceEur: 15, durationDays: 30 },
+  quarterly: { label: "3 months", priceEur: 30, durationDays: 90 },
   lifetime: { label: "Lifetime", priceEur: 80, durationDays: null },
 } as const;
 

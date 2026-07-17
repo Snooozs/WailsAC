@@ -36,7 +36,7 @@ import type { NativeWatchEntry } from "@/lib/use-live-channel";
 import { usePlayers, useLivePlayers, useBanLivePlayer, useToggleNativeWatch, useNativeWatchFeed } from "@/lib/queries";
 
 const banLivePlayerSchema = z.object({
-  reason: z.string().trim().min(1, "Grund erforderlich").max(300, "Maximal 300 Zeichen"),
+  reason: z.string().trim().min(1, "A reason is required").max(300, "Maximum 300 characters"),
 });
 
 type BanLivePlayerForm = z.infer<typeof banLivePlayerSchema>;
@@ -59,11 +59,11 @@ function BanLivePlayerDialog({ licenseId, player }: { licenseId: string; player:
       { serverId: player.id, reason: data.reason.trim() },
       {
         onSuccess: () => {
-          toast.success(`${player.name} gebannt`);
+          toast.success(`${player.name} banned`);
           setOpen(false);
           reset();
         },
-        onError: () => toast.error("Bannen fehlgeschlagen"),
+        onError: () => toast.error("Ban failed"),
       }
     );
   });
@@ -82,23 +82,23 @@ function BanLivePlayerDialog({ licenseId, player }: { licenseId: string; player:
       <DialogContent>
         <form onSubmit={onSubmit} className="contents">
           <DialogHeader>
-            <DialogTitle>{player.name} bannen</DialogTitle>
+            <DialogTitle>Ban {player.name}</DialogTitle>
             <DialogDescription>
-              Spieler wird sofort vom Server getrennt und für einen erneuten Join gesperrt.
+              The player will be disconnected immediately and blocked from rejoining.
             </DialogDescription>
           </DialogHeader>
           <div className="space-y-2">
-            <Label>Grund</Label>
+            <Label>Reason</Label>
             <Textarea
               {...register("reason")}
-              placeholder="z.B. Nutzung eines Cheat-Menüs (Video-Beweis liegt vor)"
+              placeholder="e.g. using a cheat menu (video evidence available)"
               className="rounded-none"
             />
             {errors.reason && <p className="text-xs text-destructive">{errors.reason.message}</p>}
           </div>
           <DialogFooter>
             <Button type="submit" className="rounded-none" disabled={banLivePlayer.isPending}>
-              {banLivePlayer.isPending ? "Wird gebannt…" : "Bannen"}
+              {banLivePlayer.isPending ? "Banning…" : "Ban"}
             </Button>
           </DialogFooter>
         </form>
@@ -146,7 +146,7 @@ function NativeWatchToggleButton({
       className={`rounded-none ${isWatching ? "text-amber-500" : ""}`}
       disabled={toggleNativeWatch.isPending}
       onClick={handleClick}
-      title={isWatching ? "Native-Beobachtung stoppen" : "Natives beobachten"}
+      title={isWatching ? "Stop native monitoring" : "Monitor natives"}
     >
       {isWatching ? <EyeOff className="size-4" /> : <Eye className="size-4" />}
     </Button>
@@ -180,7 +180,7 @@ function NativeWatchFeed({
         <div className="flex items-center gap-2">
           {entry.mismatch && (
             <Badge variant="outline" className="rounded-none border-destructive/50 text-destructive">
-              Client/Server-Diskrepanz
+              Client/server discrepancy
             </Badge>
           )}
           <span className="font-mono font-medium">{entry.native}</span>
@@ -188,7 +188,7 @@ function NativeWatchFeed({
             {formatNativeValue(entry.from)} → <span className="text-foreground">{formatNativeValue(entry.to)}</span>
           </span>
           {entry.mismatch && entry.mismatchDurationMs !== undefined && (
-            <span className="text-destructive/80">seit {entry.mismatchDurationMs}ms</span>
+            <span className="text-destructive/80">for {entry.mismatchDurationMs}ms</span>
           )}
         </div>
         <span className="shrink-0 text-muted-foreground/70 tabular-nums">{formatDate(entry.reportedAt)}</span>
@@ -199,15 +199,15 @@ function NativeWatchFeed({
   return (
     <div className="border">
       <div className="flex items-center justify-between border-b bg-muted/30 px-3 py-2">
-        <p className="text-sm font-medium">Native-Beobachtung: {playerName}</p>
+        <p className="text-sm font-medium">Native monitoring: {playerName}</p>
         <Badge variant="outline" className="rounded-none">
-          {entries?.length ?? 0} Ereignisse
+          {entries?.length ?? 0} events
         </Badge>
       </div>
       <div className="max-h-80 overflow-y-auto">
         {mismatches.length === 0 && regular.length === 0 ? (
           <p className="p-6 text-center text-sm text-muted-foreground">
-            Noch keine Werteänderungen empfangen…
+            No value changes received yet…
           </p>
         ) : (
           <>
@@ -236,7 +236,7 @@ export default function PlayersPage() {
 
   return (
     <div className="flex-1 space-y-4 p-4 md:p-6">
-      <PageHeader title="Spieler" description={`${players?.length ?? 0} bekannte Spieler`} />
+      <PageHeader title="Players" description={`${players?.length ?? 0} known players`} />
 
       <Tabs defaultValue="live">
         <TabsList className="rounded-none">
@@ -244,7 +244,7 @@ export default function PlayersPage() {
             Live {livePlayers && livePlayers.length > 0 ? `(${livePlayers.length})` : ""}
           </TabsTrigger>
           <TabsTrigger value="history" className="rounded-none">
-            Verlauf
+            History
           </TabsTrigger>
         </TabsList>
 
@@ -260,12 +260,12 @@ export default function PlayersPage() {
                     <TableHead>Status</TableHead>
                     <TableHead>Health</TableHead>
                     <TableHead>Speed</TableHead>
-                    <TableHead>Waffe</TableHead>
-                    <TableHead>Munition</TableHead>
-                    <TableHead>Fahrzeug</TableHead>
+                    <TableHead>Weapon</TableHead>
+                    <TableHead>Ammo</TableHead>
+                    <TableHead>Vehicle</TableHead>
                     <TableHead>Ping</TableHead>
                     <TableHead>Position</TableHead>
-                    <TableHead className="text-right">Aktion</TableHead>
+                    <TableHead className="text-right">Action</TableHead>
                   </TableRow>
                 </TableHeader>
                 <TableBody>
@@ -290,7 +290,7 @@ export default function PlayersPage() {
                       <TableCell className="text-muted-foreground">
                         {player.weapon ? (
                           <div className="flex flex-col text-xs">
-                            <span>{formatGtaModelName(weaponModel) ?? "Unbekannte Waffe"}</span>
+                            <span>{formatGtaModelName(weaponModel) ?? "Unknown weapon"}</span>
                             <span className="font-mono text-[10px] text-muted-foreground/70">
                               Hash: {formatGtaHash(player.weapon)}
                             </span>
@@ -305,7 +305,7 @@ export default function PlayersPage() {
                       <TableCell className="text-muted-foreground">
                         {player.vehicle ? (
                           <div className="flex flex-col text-xs">
-                            <span>{formatGtaModelName(vehicleModel) ?? "Unbekanntes Fahrzeug"}</span>
+                            <span>{formatGtaModelName(vehicleModel) ?? "Unknown vehicle"}</span>
                             {player.vehicle.model && (
                               <span className="font-mono text-[10px] text-muted-foreground/70">
                                 Hash: {formatGtaHash(player.vehicle.model)}
@@ -345,7 +345,7 @@ export default function PlayersPage() {
               </Table>
               {livePlayers?.length === 0 && (
                 <p className="p-8 text-center text-sm text-muted-foreground">
-                  Gerade niemand online, oder der Anticheat ist nicht verbunden.
+                  Nobody is online right now, or the anticheat is disconnected.
                 </p>
               )}
             </div>
@@ -355,7 +355,7 @@ export default function PlayersPage() {
             <NativeWatchFeed
               licenseId={params.serverId}
               serverId={watchedServerId}
-              playerName={watchedPlayer?.name ?? "Getrennter Spieler"}
+              playerName={watchedPlayer?.name ?? "Disconnected player"}
             />
           )}
         </TabsContent>
@@ -380,9 +380,9 @@ export default function PlayersPage() {
                   <TableRow>
                     <TableHead>Name</TableHead>
                     <TableHead>Steam</TableHead>
-                    <TableHead>Spielzeit</TableHead>
-                    <TableHead>Erster Join</TableHead>
-                    <TableHead>Letzter Join</TableHead>
+                    <TableHead>Playtime</TableHead>
+                    <TableHead>First joined</TableHead>
+                    <TableHead>Last joined</TableHead>
                     <TableHead>Status</TableHead>
                   </TableRow>
                 </TableHeader>
@@ -401,11 +401,11 @@ export default function PlayersPage() {
                         <TableCell>
                           {player.isBanned ? (
                             <Badge variant="outline" className="rounded-none border-primary/50 text-primary">
-                              Gebannt
+                              Banned
                             </Badge>
                           ) : (
                             <Badge variant="outline" className="rounded-none border-emerald-500/40 text-emerald-500">
-                              Aktiv
+                              Active
                             </Badge>
                           )}
                         </TableCell>
@@ -415,7 +415,7 @@ export default function PlayersPage() {
                 </TableBody>
               </Table>
               {players?.length === 0 && (
-                <p className="p-8 text-center text-sm text-muted-foreground">Keine Spieler gefunden.</p>
+                <p className="p-8 text-center text-sm text-muted-foreground">No players found.</p>
               )}
             </div>
           )}

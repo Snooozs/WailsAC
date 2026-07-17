@@ -296,7 +296,7 @@ adminRouter.post("/admin/licenses/:id/reset-ip", async (req, res) => {
         licenseId: license.id,
         severity: "warning",
         category: "ADMIN",
-        message: `Server-IP von Admin ${req.user!.username} zurückgesetzt`,
+        message: `Server IP reset by admin ${req.user!.username}`,
       },
     }),
   ]);

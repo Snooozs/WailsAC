@@ -14,11 +14,11 @@ import { GTA_MODELS, type GtaModelCategory } from "@/lib/gta-models";
 type Category = GtaModelCategory;
 
 const CATEGORY_LABEL: Record<Category, string> = {
-  vehicles: "Fahrzeuge",
+  vehicles: "Vehicles",
   peds: "Peds",
-  weapons: "Waffen",
-  objects: "Objekte",
-  explosions: "Explosionen",
+  weapons: "Weapons",
+  objects: "Objects",
+  explosions: "Explosions",
 };
 
 const PAGE_SIZE = 60;
@@ -47,17 +47,17 @@ export default function ModelsPage() {
     <div className="flex-1 space-y-4 p-4 md:p-6">
       <PageHeader
         title="Models"
-        description={`Nachschlagewerk für GTA-Model-Hashes (${GTA_MODELS.length.toLocaleString("de-DE")} Einträge)`}
+        description={`Reference for GTA model hashes (${GTA_MODELS.length.toLocaleString("en-US")} entries)`}
       />
 
       <div className="flex flex-wrap items-center gap-3">
         <div className="relative max-w-sm flex-1">
           <Search className="absolute left-2.5 top-2.5 size-4 text-muted-foreground" />
-          <Input placeholder="Model oder Hash suchen…" className="rounded-none pl-8" value={search} onChange={(e) => setSearch(e.target.value)} />
+          <Input placeholder="Search by model or hash…" className="rounded-none pl-8" value={search} onChange={(e) => setSearch(e.target.value)} />
         </div>
         <Tabs value={category} onValueChange={(v) => setCategory((v as Category | "all") ?? "all")}>
           <TabsList className="rounded-none">
-            <TabsTrigger value="all" className="rounded-none">Alle</TabsTrigger>
+            <TabsTrigger value="all" className="rounded-none">All</TabsTrigger>
             {(Object.keys(CATEGORY_LABEL) as Category[]).map((c) => (
               <TabsTrigger key={c} value={c} className="rounded-none">
                 {CATEGORY_LABEL[c]}
@@ -81,13 +81,13 @@ export default function ModelsPage() {
             </CardContent>
           </Card>
         ))}
-        {filtered.length === 0 && <p className="text-sm text-muted-foreground">Keine Treffer.</p>}
+        {filtered.length === 0 && <p className="text-sm text-muted-foreground">No matches.</p>}
       </div>
 
       {filtered.length > 0 && (
         <div className="flex items-center justify-between">
           <p className="text-sm text-muted-foreground">
-            {(page - 1) * PAGE_SIZE + 1}–{Math.min(page * PAGE_SIZE, filtered.length)} von {filtered.length.toLocaleString("de-DE")}
+            {(page - 1) * PAGE_SIZE + 1}–{Math.min(page * PAGE_SIZE, filtered.length)} of {filtered.length.toLocaleString("en-US")}
           </p>
           <div className="flex items-center gap-2">
             <Button
@@ -100,7 +100,7 @@ export default function ModelsPage() {
               <ChevronLeft className="size-4" />
             </Button>
             <span className="text-sm text-muted-foreground">
-              Seite {page} / {totalPages}
+              Page {page} / {totalPages}
             </span>
             <Button
               variant="outline"

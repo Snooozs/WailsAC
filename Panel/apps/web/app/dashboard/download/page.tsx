@@ -15,11 +15,11 @@ export default function DownloadPage() {
 
   return (
     <div className="flex-1 space-y-6 p-4 md:p-6">
-      <PageHeader title="Download" description="Aktuelle Client-Resource für deinen FiveM-Server" />
+      <PageHeader title="Download" description="Latest client resource for your FiveM server" />
 
       <Card>
         <CardHeader>
-          <CardTitle>Aktuelle Version</CardTitle>
+          <CardTitle>Latest version</CardTitle>
         </CardHeader>
         <CardContent className="flex flex-wrap items-center justify-between gap-4">
           {isLoading ? (
@@ -27,11 +27,11 @@ export default function DownloadPage() {
           ) : (
             <div>
               <p className="text-2xl font-bold">v{latest?.version}</p>
-              <p className="text-sm text-muted-foreground">Veröffentlicht {latest && formatDate(latest.updatedAt)}</p>
+              <p className="text-sm text-muted-foreground">Published {latest && formatDate(latest.updatedAt)}</p>
             </div>
           )}
           <Button className="rounded-none">
-            <Download className="size-4" /> Resource herunterladen
+            <Download className="size-4" /> Download resource
           </Button>
         </CardContent>
       </Card>

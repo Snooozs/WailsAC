@@ -6,10 +6,10 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 
 const PLANS = [
-  { name: "Basic", price: 9.99, features: ["1 Server", "Alle Main-Detections", "Community-Support"] },
-  { name: "Pro", price: 19.99, features: ["3 Server", "Alle Detections inkl. Beta", "Priority-Support", "API-Zugriff"], highlighted: true },
-  { name: "Business", price: 39.99, features: ["10 Server", "Alle Detections", "Dedizierter Support", "API-Zugriff (erweitert)"] },
-  { name: "Enterprise", price: 0, features: ["Unbegrenzt Server", "SLA", "Custom-Detections", "Account-Manager"], custom: true },
+  { name: "Basic", price: 9.99, features: ["1 server", "All core detections", "Community support"] },
+  { name: "Pro", price: 19.99, features: ["3 servers", "All detections including beta", "Priority support", "API access"], highlighted: true },
+  { name: "Business", price: 39.99, features: ["10 servers", "All detections", "Dedicated support", "Extended API access"] },
+  { name: "Enterprise", price: 0, features: ["Unlimited servers", "SLA", "Custom detections", "Account manager"], custom: true },
 ];
 
 export default function PublicShopPage() {
@@ -18,8 +18,8 @@ export default function PublicShopPage() {
       <PublicNav />
       <div className="mx-auto max-w-6xl px-4 py-16 md:px-6">
         <div className="mb-10 text-center">
-          <h1 className="text-3xl font-bold">Preise</h1>
-          <p className="mt-2 text-muted-foreground">Wähle den Plan, der zu deinem Server passt.</p>
+          <h1 className="text-3xl font-bold">Pricing</h1>
+          <p className="mt-2 text-muted-foreground">Choose the plan that fits your server.</p>
         </div>
         <div className="grid gap-4 md:grid-cols-2 lg:grid-cols-4">
           {PLANS.map((plan) => (
@@ -27,8 +27,8 @@ export default function PublicShopPage() {
               <CardHeader>
                 <CardTitle>{plan.name}</CardTitle>
                 <p className="text-2xl font-bold">
-                  {plan.custom ? "Auf Anfrage" : `${plan.price.toFixed(2)} €`}
-                  {!plan.custom && <span className="text-sm font-normal text-muted-foreground">/Monat</span>}
+                  {plan.custom ? "On request" : `${plan.price.toFixed(2)} €`}
+                  {!plan.custom && <span className="text-sm font-normal text-muted-foreground">/month</span>}
                 </p>
               </CardHeader>
               <CardContent className="space-y-4">
@@ -45,7 +45,7 @@ export default function PublicShopPage() {
                   nativeButton={false}
                   render={<Link href="/register" />}
                 >
-                  {plan.custom ? "Kontakt aufnehmen" : "Registrieren"}
+                  {plan.custom ? "Contact us" : "Register"}
                 </Button>
               </CardContent>
             </Card>

@@ -20,7 +20,7 @@ export default function CheatersPage() {
           <ShieldAlert className="size-8 text-primary" />
           <div>
             <h1 className="text-2xl font-bold">Hall of Shame</h1>
-            <p className="text-sm text-muted-foreground">Öffentlich einsehbare Bans über alle Wails-geschützten Server</p>
+            <p className="text-sm text-muted-foreground">Publicly visible bans across all Wails-protected servers</p>
           </div>
         </div>
 

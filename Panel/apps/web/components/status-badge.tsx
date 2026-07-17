@@ -25,10 +25,10 @@ const LIVE_STATUS_STYLES: Record<string, string> = {
 };
 
 const LIVE_STATUS_LABELS: Record<string, string> = {
-  ON_FOOT: "Zu Fuß",
-  IN_VEHICLE: "Im Fahrzeug",
-  SWIMMING: "Schwimmt",
-  DEAD: "Tot",
+  ON_FOOT: "On foot",
+  IN_VEHICLE: "In vehicle",
+  SWIMMING: "Swimming",
+  DEAD: "Dead",
 };
 
 export function LivePlayerStatusBadge({ status }: { status: string }) {
@@ -73,14 +73,14 @@ export function TierBadge({ tier }: { tier: string }) {
 }
 
 /** Reported anticheat version vs. the latest uploaded Version (see admin/server-health,
- *  licenses/:id/health). "Aktuell" (green) if it matches, "Veraltet" (amber) otherwise. */
+ *  licenses/:id/health). "Current" (green) if it matches, "Outdated" (amber) otherwise. */
 export function VersionStatusBadge({ onLatest }: { onLatest: boolean }) {
   return (
     <Badge
       variant="outline"
       className={cn("rounded-none", onLatest ? "border-emerald-500/40 text-emerald-500" : "border-amber-500/40 text-amber-500")}
     >
-      {onLatest ? "Aktuell" : "Veraltet"}
+      {onLatest ? "Current" : "Outdated"}
     </Badge>
   );
 }
@@ -132,9 +132,9 @@ export function TicketStatusBadge({ status }: { status: string }) {
     CLOSED: "border-muted-foreground/30 text-muted-foreground",
   };
   const labels: Record<string, string> = {
-    OPEN: "Offen",
-    IN_PROGRESS: "In Bearbeitung",
-    CLOSED: "Geschlossen",
+    OPEN: "Open",
+    IN_PROGRESS: "In progress",
+    CLOSED: "Closed",
   };
   return (
     <Badge variant="outline" className={cn("rounded-none", styles[status])}>

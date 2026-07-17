@@ -59,39 +59,39 @@ function CreateCouponDialog() {
       }}
     >
       <DialogTrigger render={<Button className="rounded-none" />}>
-        <Plus className="size-4" /> Neuer Coupon
+        <Plus className="size-4" /> New coupon
       </DialogTrigger>
       <DialogContent>
         <DialogHeader>
-          <DialogTitle>Coupon erstellen</DialogTitle>
-          <DialogDescription>Rabattcode für den Shop.</DialogDescription>
+          <DialogTitle>Create coupon</DialogTitle>
+          <DialogDescription>Discount code for the store.</DialogDescription>
         </DialogHeader>
         <div className="space-y-3">
           <div className="space-y-2">
             <Label>Code</Label>
-            <Input value={code} onChange={(e) => setCode(e.target.value.toUpperCase())} placeholder="z.B. SUMMER25" className="rounded-none font-mono" />
+            <Input value={code} onChange={(e) => setCode(e.target.value.toUpperCase())} placeholder="e.g. SUMMER25" className="rounded-none font-mono" />
           </div>
           <div className="grid grid-cols-2 gap-3">
             <div className="space-y-2">
-              <Label>Typ</Label>
+              <Label>Type</Label>
               <Select value={discountType} onValueChange={(v) => setDiscountType((v as "PERCENTAGE" | "FIXED") ?? "PERCENTAGE")}>
                 <SelectTrigger className="w-full rounded-none">
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
-                  <SelectItem value="PERCENTAGE">Prozent</SelectItem>
-                  <SelectItem value="FIXED">Fixbetrag (€)</SelectItem>
+                  <SelectItem value="PERCENTAGE">Percentage</SelectItem>
+                  <SelectItem value="FIXED">Fixed amount (€)</SelectItem>
                 </SelectContent>
               </Select>
             </div>
             <div className="space-y-2">
-              <Label>Rabatt</Label>
+              <Label>Discount</Label>
               <Input type="number" min={1} value={discountAmount} onChange={(e) => setDiscountAmount(e.target.value)} className="rounded-none" />
             </div>
           </div>
           <div className="space-y-2">
-            <Label>Max. Nutzungen (optional)</Label>
-            <Input type="number" min={1} value={maxUses} onChange={(e) => setMaxUses(e.target.value)} placeholder="Unbegrenzt" className="rounded-none" />
+            <Label>Maximum uses (optional)</Label>
+            <Input type="number" min={1} value={maxUses} onChange={(e) => setMaxUses(e.target.value)} placeholder="Unlimited" className="rounded-none" />
           </div>
         </div>
         <DialogFooter>
@@ -109,16 +109,16 @@ function CreateCouponDialog() {
                 },
                 {
                   onSuccess: () => {
-                    toast.success("Coupon erstellt");
+                    toast.success("Coupon created");
                     setOpen(false);
                     reset();
                   },
-                  onError: (error) => toast.error(error.message === "code_taken" ? "Code bereits vergeben" : "Erstellen fehlgeschlagen"),
+                  onError: (error) => toast.error(error.message === "code_taken" ? "Code is already in use" : "Could not create coupon"),
                 }
               )
             }
           >
-            Erstellen
+            Create
           </Button>
         </DialogFooter>
       </DialogContent>
@@ -133,7 +133,7 @@ export default function AdminCouponsPage() {
 
   return (
     <div className="flex-1 space-y-4 p-4 md:p-6">
-      <PageHeader title="Coupons" description="Rabattcodes für den Shop verwalten" actions={<CreateCouponDialog />} />
+      <PageHeader title="Coupons" description="Manage store discount codes" actions={<CreateCouponDialog />} />
       {isLoading ? (
         <Skeleton className="h-96 w-full" />
       ) : (
@@ -142,11 +142,11 @@ export default function AdminCouponsPage() {
             <TableHeader>
               <TableRow>
                 <TableHead>Code</TableHead>
-                <TableHead>Rabatt</TableHead>
-                <TableHead>Genutzt</TableHead>
-                <TableHead>Läuft ab</TableHead>
-                <TableHead>Aktiv</TableHead>
-                <TableHead className="text-right">Aktion</TableHead>
+                <TableHead>Discount</TableHead>
+                <TableHead>Used</TableHead>
+                <TableHead>Expires</TableHead>
+                <TableHead>Active</TableHead>
+                <TableHead className="text-right">Action</TableHead>
               </TableRow>
             </TableHeader>
             <TableBody>
@@ -162,7 +162,7 @@ export default function AdminCouponsPage() {
                     {coupon.usedCount}
                     {coupon.maxUses ? ` / ${coupon.maxUses}` : ""}
                   </TableCell>
-                  <TableCell className="text-muted-foreground">{coupon.expiresAt ? formatDate(coupon.expiresAt) : "Unbegrenzt"}</TableCell>
+                  <TableCell className="text-muted-foreground">{coupon.expiresAt ? formatDate(coupon.expiresAt) : "Never"}</TableCell>
                   <TableCell>
                     <Switch checked={coupon.isActive} onCheckedChange={() => toggleCoupon.mutate(coupon.id)} />
                   </TableCell>
@@ -173,19 +173,19 @@ export default function AdminCouponsPage() {
                       </AlertDialogTrigger>
                       <AlertDialogContent>
                         <AlertDialogHeader>
-                          <AlertDialogTitle>Coupon {coupon.code} löschen?</AlertDialogTitle>
-                          <AlertDialogDescription>Kann nicht rückgängig gemacht werden.</AlertDialogDescription>
+                          <AlertDialogTitle>Delete coupon {coupon.code}?</AlertDialogTitle>
+                          <AlertDialogDescription>This cannot be undone.</AlertDialogDescription>
                         </AlertDialogHeader>
                         <AlertDialogFooter>
-                          <AlertDialogCancel className="rounded-none">Abbrechen</AlertDialogCancel>
+                          <AlertDialogCancel className="rounded-none">Cancel</AlertDialogCancel>
                           <AlertDialogAction
                             className="rounded-none"
                             onClick={() => {
                               deleteCoupon.mutate(coupon.id);
-                              toast.success("Coupon gelöscht");
+                              toast.success("Coupon deleted");
                             }}
                           >
-                            Löschen
+                            Delete
                           </AlertDialogAction>
                         </AlertDialogFooter>
                       </AlertDialogContent>

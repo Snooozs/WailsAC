@@ -52,25 +52,25 @@ function BanDetailSheet({
           <>
             <SheetHeader>
               <SheetTitle>{ban.playerName}</SheetTitle>
-              <SheetDescription>Automatischer Ban-Receipt</SheetDescription>
+              <SheetDescription>Automated ban receipt</SheetDescription>
             </SheetHeader>
             <div className="space-y-4 overflow-y-auto px-4 pb-4">
               <section className="space-y-3 border bg-muted/30 p-3">
                 <p className="text-xs font-medium uppercase tracking-wide text-muted-foreground">Ban-Receipt</p>
                 <div className="space-y-1">
-                  <p className="text-xs text-muted-foreground">Ban-ID</p>
+                  <p className="text-xs text-muted-foreground">Ban ID</p>
                   <p className="break-all font-mono text-xs">{ban.id}</p>
                 </div>
                 <div className="space-y-1">
-                  <p className="text-xs text-muted-foreground">Regelversion</p>
-                  <p className="font-mono text-xs">{ban.ruleVersion ?? "Nicht übermittelt"}</p>
+                  <p className="text-xs text-muted-foreground">Rule version</p>
+                  <p className="font-mono text-xs">{ban.ruleVersion ?? "Not provided"}</p>
                 </div>
                 <div className="space-y-1">
-                  <p className="text-xs text-muted-foreground">Evidenz-Hash (SHA-256)</p>
-                  <p className="break-all font-mono text-xs">{ban.evidenceHash ?? "Keine Evidenz gespeichert"}</p>
+                  <p className="text-xs text-muted-foreground">Evidence hash (SHA-256)</p>
+                  <p className="break-all font-mono text-xs">{ban.evidenceHash ?? "No evidence stored"}</p>
                 </div>
                 <div className="space-y-1">
-                  <p className="text-xs text-muted-foreground">Einsprüche</p>
+                  <p className="text-xs text-muted-foreground">Appeals</p>
                   {ban.appealDiscordUrl ? (
                     <a
                       href={ban.appealDiscordUrl}
@@ -78,12 +78,12 @@ function BanDetailSheet({
                       rel="noreferrer"
                       className="inline-flex items-center gap-1 text-sm text-primary hover:underline"
                     >
-                      Discord des Servers <ExternalLink className="size-3" />
+                      Server Discord <ExternalLink className="size-3" />
                     </a>
                   ) : (
-                    <p className="text-sm text-muted-foreground">Kein Server-Discord hinterlegt.</p>
+                    <p className="text-sm text-muted-foreground">No server Discord configured.</p>
                   )}
-                  <p className="text-xs text-muted-foreground">Wails bearbeitet keine Einsprüche.</p>
+                  <p className="text-xs text-muted-foreground">Wails does not handle appeals.</p>
                 </div>
               </section>
               <div className="space-y-1">
@@ -93,19 +93,19 @@ function BanDetailSheet({
                 </Badge>
               </div>
               <div className="space-y-1">
-                <p className="text-xs text-muted-foreground">Grund</p>
+                <p className="text-xs text-muted-foreground">Reason</p>
                 <p className="text-sm">{ban.reason}</p>
               </div>
               <div className="space-y-1">
-                <p className="text-xs text-muted-foreground">Gebannt von</p>
+                <p className="text-xs text-muted-foreground">Banned by</p>
                 <p className="text-sm">{ban.bannedBy}</p>
               </div>
               <div className="space-y-1">
-                <p className="text-xs text-muted-foreground">Datum</p>
+                <p className="text-xs text-muted-foreground">Date</p>
                 <p className="text-sm">{formatDate(ban.bannedAt)}</p>
               </div>
               <div className="space-y-1">
-                <p className="text-xs text-muted-foreground">Beweis</p>
+                <p className="text-xs text-muted-foreground">Evidence</p>
                 {ban.evidenceUrl ? (
                   <a
                     href={ban.evidenceUrl}
@@ -113,7 +113,7 @@ function BanDetailSheet({
                     rel="noreferrer"
                     className="inline-flex items-center gap-1 text-sm text-primary hover:underline"
                   >
-                    Ansehen <ExternalLink className="size-3" />
+                    View <ExternalLink className="size-3" />
                   </a>
                 ) : (
                   <p className="text-sm text-muted-foreground">–</p>
@@ -122,7 +122,7 @@ function BanDetailSheet({
               <div className="space-y-2">
                 <p className="text-xs text-muted-foreground">Identifiers</p>
                 {ban.identifiers.length === 0 ? (
-                  <p className="text-sm text-muted-foreground">Keine Identifier gespeichert.</p>
+                  <p className="text-sm text-muted-foreground">No identifiers stored.</p>
                 ) : (
                   <div className="space-y-1 border">
                     {ban.identifiers.map((identifier) => (
@@ -143,26 +143,26 @@ function BanDetailSheet({
             <SheetFooter>
               <AlertDialog>
                 <AlertDialogTrigger render={<Button variant="outline" className="rounded-none text-destructive" />}>
-                  <Trash2 className="size-4" /> Entbannen
+                  <Trash2 className="size-4" /> Unban
                 </AlertDialogTrigger>
                 <AlertDialogContent>
                   <AlertDialogHeader>
-                    <AlertDialogTitle>Ban aufheben?</AlertDialogTitle>
+                    <AlertDialogTitle>Revoke ban?</AlertDialogTitle>
                     <AlertDialogDescription>
-                      {ban.playerName} kann danach wieder auf den Server joinen. Diese Aktion wird protokolliert.
+                      {ban.playerName} will be able to join the server again. This action will be logged.
                     </AlertDialogDescription>
                   </AlertDialogHeader>
                   <AlertDialogFooter>
-                    <AlertDialogCancel className="rounded-none">Abbrechen</AlertDialogCancel>
+                    <AlertDialogCancel className="rounded-none">Cancel</AlertDialogCancel>
                     <AlertDialogAction
                       className="rounded-none"
                       onClick={() => {
                         deleteBan.mutate(ban.id);
-                        toast.success(`${ban.playerName} entbannt`);
+                        toast.success(`${ban.playerName} unbanned`);
                         onOpenChange(false);
                       }}
                     >
-                      Entbannen
+                      Unban
                     </AlertDialogAction>
                   </AlertDialogFooter>
                 </AlertDialogContent>
@@ -190,11 +190,11 @@ export default function BansPage() {
     <div className="flex-1 space-y-4 p-4 md:p-6">
       <PageHeader
         title="Bans"
-        description={`${bans?.length ?? 0} automatisch erstellte Bans`}
+        description={`${bans?.length ?? 0} automatically issued bans`}
       />
       <div className="relative max-w-sm">
         <Search className="absolute left-2.5 top-2.5 size-4 text-muted-foreground" />
-        <Input placeholder="Nach Spieler oder Grund suchen…" className="rounded-none pl-8" value={search} onChange={(e) => setSearch(e.target.value)} />
+        <Input placeholder="Search by player or reason…" className="rounded-none pl-8" value={search} onChange={(e) => setSearch(e.target.value)} />
       </div>
 
       {isLoading ? (
@@ -204,13 +204,13 @@ export default function BansPage() {
           <Table>
             <TableHeader>
               <TableRow>
-                <TableHead>Spieler</TableHead>
+                <TableHead>Player</TableHead>
                 <TableHead>Detection</TableHead>
-                <TableHead>Grund</TableHead>
-                <TableHead>Gebannt von</TableHead>
-                <TableHead>Datum</TableHead>
-                <TableHead>Beweis</TableHead>
-                <TableHead className="text-right">Aktion</TableHead>
+                <TableHead>Reason</TableHead>
+                <TableHead>Banned by</TableHead>
+                <TableHead>Date</TableHead>
+                <TableHead>Evidence</TableHead>
+                <TableHead className="text-right">Action</TableHead>
               </TableRow>
             </TableHeader>
             <TableBody>
@@ -232,7 +232,7 @@ export default function BansPage() {
                   <TableCell onClick={(e) => e.stopPropagation()}>
                     {ban.evidenceUrl ? (
                       <a href={ban.evidenceUrl} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 text-primary hover:underline">
-                        Ansehen <ExternalLink className="size-3" />
+                        View <ExternalLink className="size-3" />
                       </a>
                     ) : (
                       <span className="text-muted-foreground">–</span>
@@ -245,21 +245,21 @@ export default function BansPage() {
                       </AlertDialogTrigger>
                       <AlertDialogContent>
                         <AlertDialogHeader>
-                          <AlertDialogTitle>Ban aufheben?</AlertDialogTitle>
+                          <AlertDialogTitle>Revoke ban?</AlertDialogTitle>
                           <AlertDialogDescription>
-                            {ban.playerName} kann danach wieder auf den Server joinen. Diese Aktion wird protokolliert.
+                            {ban.playerName} will be able to join the server again. This action will be logged.
                           </AlertDialogDescription>
                         </AlertDialogHeader>
                         <AlertDialogFooter>
-                          <AlertDialogCancel className="rounded-none">Abbrechen</AlertDialogCancel>
+                          <AlertDialogCancel className="rounded-none">Cancel</AlertDialogCancel>
                           <AlertDialogAction
                             className="rounded-none"
                             onClick={() => {
                               deleteBan.mutate(ban.id);
-                              toast.success(`${ban.playerName} entbannt`);
+                              toast.success(`${ban.playerName} unbanned`);
                             }}
                           >
-                            Entbannen
+                            Unban
                           </AlertDialogAction>
                         </AlertDialogFooter>
                       </AlertDialogContent>
@@ -270,7 +270,7 @@ export default function BansPage() {
             </TableBody>
           </Table>
           {filtered.length === 0 && (
-            <p className="p-8 text-center text-sm text-muted-foreground">Keine Bans gefunden.</p>
+            <p className="p-8 text-center text-sm text-muted-foreground">No bans found.</p>
           )}
         </div>
       )}

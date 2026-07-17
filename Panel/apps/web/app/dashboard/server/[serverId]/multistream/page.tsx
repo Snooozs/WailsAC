@@ -26,12 +26,12 @@ export default function MultistreamPage() {
 
   return (
     <div className="flex-1 space-y-4 p-4 md:p-6">
-      <PageHeader title="Multistream" description="Live-Kameras ausgewählter Spieler beobachten" />
+      <PageHeader title="Multistream" description="Watch selected players' live cameras" />
 
       {isLoading ? (
         <Skeleton className="h-24 w-full" />
       ) : !players || players.length === 0 ? (
-        <p className="text-sm text-muted-foreground">Gerade niemand online, oder der Anticheat ist nicht verbunden.</p>
+        <p className="text-sm text-muted-foreground">No one is online right now, or the anti-cheat is disconnected.</p>
       ) : (
         <div className="flex flex-wrap gap-4 border p-3">
           {players.map((player) => (
@@ -60,7 +60,7 @@ export default function MultistreamPage() {
       )}
 
       <p className="text-xs text-muted-foreground">
-        Spieler oben anhaken, um deren Live-Kamera anzufordern — Streams laufen per WebRTC direkt vom Client.
+        Select players above to request their live camera. Streams are sent directly from the client over WebRTC.
       </p>
     </div>
   );

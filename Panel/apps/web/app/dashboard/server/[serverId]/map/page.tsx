@@ -25,7 +25,7 @@ export default function MapPage() {
   return (
     <div className="flex flex-1 flex-col space-y-4 p-4 md:p-6">
       <div className="flex flex-wrap items-center justify-between gap-4">
-        <PageHeader title="Live-Karte" description={`${players?.length ?? 0} Spieler live getrackt`} />
+        <PageHeader title="Live Map" description={`${players?.length ?? 0} players tracked live`} />
         <Tabs value={style} onValueChange={(v) => setStyle(v as MapStyleId)}>
           <TabsList className="rounded-none">
             {(Object.keys(MAP_STYLES) as MapStyleId[]).map((id) => (

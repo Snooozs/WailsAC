@@ -46,17 +46,17 @@ function PushVersionDialog() {
       }}
     >
       <DialogTrigger render={<Button className="rounded-none" />}>
-        <Plus className="size-4" /> Neue Version
+        <Plus className="size-4" /> New version
       </DialogTrigger>
       <DialogContent>
         <DialogHeader>
-          <DialogTitle>Version veröffentlichen</DialogTitle>
-          <DialogDescription>Erscheint sofort als aktuelle Version auf der Download-Seite.</DialogDescription>
+          <DialogTitle>Publish version</DialogTitle>
+          <DialogDescription>Immediately becomes the current version on the download page.</DialogDescription>
         </DialogHeader>
         <div className="space-y-3">
           <div className="space-y-2">
             <Label>Version</Label>
-            <Input value={version} onChange={(e) => setVersion(e.target.value)} placeholder="z.B. 1.4.0" className="rounded-none" />
+            <Input value={version} onChange={(e) => setVersion(e.target.value)} placeholder="e.g. 1.4.0" className="rounded-none" />
           </div>
           <div className="space-y-2">
             <Label>Changelog</Label>
@@ -72,7 +72,7 @@ function PushVersionDialog() {
                 { version: version.trim(), changelog: changelog.trim() },
                 {
                   onSuccess: () => {
-                    toast.success(`Version ${version} veröffentlicht`);
+                    toast.success(`Version ${version} published`);
                     setOpen(false);
                     reset();
                   },
@@ -80,7 +80,7 @@ function PushVersionDialog() {
               )
             }
           >
-            Veröffentlichen
+            Publish
           </Button>
         </DialogFooter>
       </DialogContent>
@@ -89,12 +89,12 @@ function PushVersionDialog() {
 }
 
 const uploadBundleSchema = z.object({
-  version: z.string().min(1, "Version erforderlich"),
-  changelog: z.string().min(1, "Changelog erforderlich"),
+  version: z.string().min(1, "Version is required"),
+  changelog: z.string().min(1, "Changelog is required"),
   bundle: z
     .any()
-    .refine((files) => files instanceof FileList && files.length === 1, "Bitte genau eine ZIP-Datei auswählen")
-    .refine((files) => files?.[0]?.name?.toLowerCase().endsWith(".zip"), "Nur .zip-Dateien erlaubt"),
+    .refine((files) => files instanceof FileList && files.length === 1, "Please select exactly one ZIP file")
+    .refine((files) => files?.[0]?.name?.toLowerCase().endsWith(".zip"), "Only .zip files are allowed"),
 });
 
 type UploadBundleForm = z.infer<typeof uploadBundleSchema>;
@@ -118,11 +118,11 @@ function UploadBundleDialog() {
       { version: data.version.trim(), changelog: data.changelog.trim(), bundle },
       {
         onSuccess: () => {
-          toast.success(`Bundle für Version ${data.version.trim()} hochgeladen`);
+          toast.success(`Bundle for version ${data.version.trim()} uploaded`);
           setOpen(false);
           reset();
         },
-        onError: (error) => toast.error(error.message === "invalid_signature" ? "Signaturprüfung fehlgeschlagen" : "Upload fehlgeschlagen"),
+        onError: (error) => toast.error(error.message === "invalid_signature" ? "Signature verification failed" : "Upload failed"),
       }
     );
   });
@@ -136,20 +136,20 @@ function UploadBundleDialog() {
       }}
     >
       <DialogTrigger render={<Button variant="outline" className="rounded-none" />}>
-        <Upload className="size-4" /> Bundle hochladen
+        <Upload className="size-4" /> Upload bundle
       </DialogTrigger>
       <DialogContent>
         <form onSubmit={onSubmit} className="contents">
           <DialogHeader>
-            <DialogTitle>Signiertes Bundle hochladen</DialogTitle>
+            <DialogTitle>Upload signed bundle</DialogTitle>
             <DialogDescription>
-              ZIP des deploy-fertigen dist/Wails/-Ordners. Erstellt oder aktualisiert die Version.
+              ZIP file of the deployment-ready dist/Wails/ directory. Creates or updates the version.
             </DialogDescription>
           </DialogHeader>
           <div className="space-y-3">
             <div className="space-y-2">
               <Label>Version</Label>
-              <Input {...register("version")} placeholder="z.B. 1.4.0" className="rounded-none" />
+              <Input {...register("version")} placeholder="e.g. 1.4.0" className="rounded-none" />
               {errors.version && <p className="text-xs text-destructive">{errors.version.message}</p>}
             </div>
             <div className="space-y-2">
@@ -165,7 +165,7 @@ function UploadBundleDialog() {
           </div>
           <DialogFooter>
             <Button type="submit" className="rounded-none" disabled={uploadBundle.isPending}>
-              {uploadBundle.isPending ? "Wird hochgeladen…" : "Hochladen"}
+              {uploadBundle.isPending ? "Uploading…" : "Upload"}
             </Button>
           </DialogFooter>
         </form>
@@ -180,8 +180,8 @@ export default function AdminVersionsPage() {
   return (
     <div className="flex-1 space-y-4 p-4 md:p-6">
       <PageHeader
-        title="Versionen"
-        description="Anticheat-Releases und Changelog pflegen"
+        title="Versions"
+        description="Manage anti-cheat releases and changelogs"
         actions={
           <>
             <UploadBundleDialog />
@@ -198,7 +198,7 @@ export default function AdminVersionsPage() {
               <CardContent className="flex items-start justify-between gap-4 py-3">
                 <div>
                   <p className="font-medium">
-                    v{version.version} {i === 0 && <span className="ml-2 text-xs text-primary">Aktuell</span>}
+                    v{version.version} {i === 0 && <span className="ml-2 text-xs text-primary">Current</span>}
                   </p>
                   <p className="text-sm text-muted-foreground">{version.changelog}</p>
                 </div>

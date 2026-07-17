@@ -44,7 +44,7 @@ function EnableTwoFactorDialog() {
     const { data, error } = await authClient.twoFactor.enable({ password });
     setPending(false);
     if (error || !data) {
-      toast.error(error?.message ?? "Falsches Passwort");
+      toast.error(error?.message ?? "Incorrect password");
       return;
     }
     setBackupCodes(data.backupCodes);
@@ -57,11 +57,11 @@ function EnableTwoFactorDialog() {
     const { error } = await authClient.twoFactor.verifyTotp({ code });
     setPending(false);
     if (error) {
-      toast.error("Code ungültig");
+      toast.error("Invalid code");
       return;
     }
     setStep("done");
-    toast.success("2FA aktiviert");
+    toast.success("2FA enabled");
   };
 
   return (
@@ -72,20 +72,20 @@ function EnableTwoFactorDialog() {
         if (!o) reset();
       }}
     >
-      <DialogTrigger render={<Button size="sm" variant="outline" className="rounded-none" />}>Aktivieren</DialogTrigger>
+      <DialogTrigger render={<Button size="sm" variant="outline" className="rounded-none" />}>Enable</DialogTrigger>
       <DialogContent>
         <DialogHeader>
-          <DialogTitle>2FA einrichten</DialogTitle>
+          <DialogTitle>Set up 2FA</DialogTitle>
           <DialogDescription>
-            {step === "password" && "Bestätige dein Passwort, um zu starten."}
-            {step === "verify" && "Scanne den QR-Code in deiner Authenticator-App und gib den 6-stelligen Code ein."}
-            {step === "done" && "Fertig — bewahre deine Backup-Codes sicher auf."}
+            {step === "password" && "Confirm your password to begin."}
+            {step === "verify" && "Scan the QR code with your authenticator app and enter the 6-digit code."}
+            {step === "done" && "Done — keep your backup codes in a safe place."}
           </DialogDescription>
         </DialogHeader>
 
         {step === "password" && (
           <div className="space-y-2 py-2">
-            <Label>Passwort</Label>
+            <Label>Password</Label>
             <Input
               type="password"
               value={password}
@@ -113,7 +113,7 @@ function EnableTwoFactorDialog() {
         {step === "done" && (
           <div className="space-y-2 py-2">
             <p className="text-xs text-muted-foreground">
-              Jeder Code funktioniert nur einmal. Bewahre sie an einem sicheren Ort auf.
+              Each code works only once. Keep them in a secure place.
             </p>
             <div className="grid grid-cols-2 gap-1 border bg-muted p-2 font-mono text-xs">
               {backupCodes.map((c) => (
@@ -126,17 +126,17 @@ function EnableTwoFactorDialog() {
         <DialogFooter>
           {step === "password" && (
             <Button className="rounded-none" disabled={!password || pending} onClick={handleEnable}>
-              Weiter
+              Continue
             </Button>
           )}
           {step === "verify" && (
             <Button className="rounded-none" disabled={code.length !== 6 || pending} onClick={handleVerify}>
-              Bestätigen
+              Confirm
             </Button>
           )}
           {step === "done" && (
             <Button className="rounded-none" onClick={() => setOpen(false)}>
-              Schließen
+              Close
             </Button>
           )}
         </DialogFooter>
@@ -155,10 +155,10 @@ function DisableTwoFactorDialog() {
     const { error } = await authClient.twoFactor.disable({ password });
     setPending(false);
     if (error) {
-      toast.error("Falsches Passwort");
+      toast.error("Incorrect password");
       return;
     }
-    toast.success("2FA deaktiviert");
+    toast.success("2FA disabled");
     setOpen(false);
     setPassword("");
   };
@@ -166,15 +166,15 @@ function DisableTwoFactorDialog() {
   return (
     <Dialog open={open} onOpenChange={setOpen}>
       <DialogTrigger render={<Button size="sm" variant="outline" className="rounded-none text-destructive" />}>
-        Deaktivieren
+        Disable
       </DialogTrigger>
       <DialogContent>
         <DialogHeader>
-          <DialogTitle>2FA deaktivieren</DialogTitle>
-          <DialogDescription>Bestätige dein Passwort.</DialogDescription>
+          <DialogTitle>Disable 2FA</DialogTitle>
+          <DialogDescription>Confirm your password.</DialogDescription>
         </DialogHeader>
         <div className="space-y-2 py-2">
-          <Label>Passwort</Label>
+          <Label>Password</Label>
           <Input
             type="password"
             value={password}
@@ -185,7 +185,7 @@ function DisableTwoFactorDialog() {
         </div>
         <DialogFooter>
           <Button variant="destructive" className="rounded-none" disabled={!password || pending} onClick={handleDisable}>
-            Deaktivieren
+            Disable
           </Button>
         </DialogFooter>
       </DialogContent>
@@ -196,21 +196,21 @@ function DisableTwoFactorDialog() {
 function PrivacyBannerSettings() {
   const showBanner = () => {
     showPrivacyToolsBanner();
-    toast.success("Privacy-Leiste wird wieder angezeigt");
+    toast.success("The privacy banner is visible again");
   };
 
   return (
     <Card className="md:col-span-2">
       <CardHeader>
-        <CardTitle>Privacy-Leiste</CardTitle>
-        <CardDescription>Empfohlene Privacy-Tools und der Hinweis zu digitaler Freiheit.</CardDescription>
+        <CardTitle>Privacy banner</CardTitle>
+        <CardDescription>Recommended privacy tools and the digital-freedom message.</CardDescription>
       </CardHeader>
       <CardContent className="flex flex-wrap items-center justify-between gap-3">
         <p className="max-w-xl text-sm text-muted-foreground">
-          Wenn du die Leiste oben weggeklickt hast, kannst du sie hier jederzeit wieder einblenden.
+          If you dismissed the banner, you can show it again here at any time.
         </p>
         <Button variant="outline" size="sm" className="rounded-none" onClick={showBanner}>
-          Wieder einblenden
+          Show again
         </Button>
       </CardContent>
     </Card>
@@ -228,25 +228,25 @@ export default function AccountPage() {
     const { error } = await authClient.updateUser({ username });
     setSaving(false);
     if (error) {
-      toast.error(error.message ?? "Speichern fehlgeschlagen");
+      toast.error(error.message ?? "Saving failed");
       return;
     }
-    toast.success("Profil gespeichert");
+    toast.success("Profile saved");
   };
 
   return (
     <div className="flex-1 space-y-6 p-4 md:p-6">
-      <PageHeader title="Account" description="Profil und Sicherheitseinstellungen" />
+      <PageHeader title="Account" description="Profile and security settings" />
 
       <div className="grid gap-4 md:grid-cols-2">
         <Card>
           <CardHeader>
-            <CardTitle>Profil</CardTitle>
-            <CardDescription>Deine Basisdaten</CardDescription>
+            <CardTitle>Profile</CardTitle>
+            <CardDescription>Your basic account details</CardDescription>
           </CardHeader>
           <CardContent className="space-y-4">
             <div className="space-y-2">
-              <Label>Benutzername</Label>
+              <Label>Username</Label>
               <Input value={username} onChange={(e) => setUsernameOverride(e.target.value)} className="rounded-none" />
             </div>
             <div className="space-y-2">
@@ -254,19 +254,19 @@ export default function AccountPage() {
               <Input value={session?.user?.email ?? ""} disabled className="rounded-none" />
             </div>
             <Button className="rounded-none" disabled={saving || !username.trim()} onClick={handleSaveProfile}>
-              Speichern
+              Save
             </Button>
           </CardContent>
         </Card>
 
         <Card>
           <CardHeader>
-            <CardTitle>Zwei-Faktor-Authentifizierung</CardTitle>
-            <CardDescription>Schützt dein Konto zusätzlich mit einer App wie Authy oder Google Authenticator</CardDescription>
+            <CardTitle>Two-factor authentication</CardTitle>
+            <CardDescription>Adds another layer of protection with an app such as Authy or Google Authenticator</CardDescription>
           </CardHeader>
           <CardContent className="space-y-4">
             <div className="flex items-center justify-between">
-              <Label className="font-normal">2FA aktiviert</Label>
+              <Label className="font-normal">2FA enabled</Label>
               {session?.user?.twoFactorEnabled ? <DisableTwoFactorDialog /> : <EnableTwoFactorDialog />}
             </div>
           </CardContent>

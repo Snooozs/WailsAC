@@ -6,21 +6,21 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 const PRINCIPLES = [
   {
     icon: Database,
-    title: "Nur, was fuer den Schutz gebraucht wird",
+    title: "Only what protection requires",
     description:
-      "Wails verarbeitet Server-, Lizenz- und sicherheitsrelevante Spielereignisse, damit der Server verwaltet und Angriffe erkannt werden koennen.",
+      "Wails processes server, license, and security-related game events so servers can be managed and attacks can be detected.",
   },
   {
     icon: Camera,
-    title: "Beweise nur bei einem relevanten Ban",
+    title: "Evidence only for a relevant ban",
     description:
-      "Ein kurzer lokaler Ringpuffer kann bei einem Ban als Videoausschnitt und Screenshot gesichert werden. Ohne Ban wird daraus kein dauerhaft hochgeladenes Archiv.",
+      "A short local ring buffer can be preserved as a video clip and screenshot when a ban occurs. Without a ban, it never becomes a permanently uploaded archive.",
   },
   {
     icon: EyeOff,
-    title: "Kein Marketing-Tracking",
+    title: "No marketing tracking",
     description:
-      "Die Empfehlungen fuer Privacy-Tools enthalten keine Affiliate-Parameter, Werbe-SDKs oder Analytics-Skripte von Werbenetzwerken.",
+      "Privacy-tool recommendations contain no affiliate parameters, advertising SDKs, or analytics scripts from ad networks.",
   },
 ];
 
@@ -33,7 +33,7 @@ export default function TransparencyPage() {
           <p className="text-[10px] font-bold uppercase tracking-[0.16em] text-muted-foreground">Transparency, not theatre</p>
           <h1 className="mt-3 text-4xl font-black tracking-tight md:text-5xl">Security should be explainable.</h1>
           <p className="mx-auto mt-5 max-w-2xl text-sm leading-6 text-muted-foreground">
-            Wails soll Cheating nachvollziehbar erkennen, ohne daraus eine Blackbox fuer Ueberwachung zu machen. Hier steht klar, welche Schutzmechanismen wofuer gedacht sind.
+            Wails is designed to detect cheating in a verifiable way without becoming a surveillance black box. This page explains what each protection mechanism is for.
           </p>
         </section>
 
@@ -59,7 +59,7 @@ export default function TransparencyPage() {
             <div>
               <h2 className="font-bold">Evidence, not surveillance</h2>
               <p className="mt-2 text-sm leading-6 text-muted-foreground">
-                Die Evidenzfunktion dient der spaeteren manuellen Pruefung eines Bans. Sie soll einen konkreten Vorfall dokumentieren, nicht das Verhalten aller Spieler dauerhaft beobachten.
+                The evidence feature supports later verification of a specific ban. It documents one concrete incident instead of continuously monitoring every player.
               </p>
             </div>
           </div>

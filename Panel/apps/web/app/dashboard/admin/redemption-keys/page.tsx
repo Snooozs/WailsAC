@@ -38,16 +38,16 @@ function GenerateKeysDialog() {
   return (
     <Dialog open={open} onOpenChange={setOpen}>
       <DialogTrigger render={<Button className="rounded-none" />}>
-        <Plus className="size-4" /> Keys generieren
+        <Plus className="size-4" /> Generate keys
       </DialogTrigger>
       <DialogContent>
         <DialogHeader>
-          <DialogTitle>Redemption-Keys generieren</DialogTitle>
-          <DialogDescription>Erzeugt einmalig einlösbare Codes für /dashboard/redeem.</DialogDescription>
+          <DialogTitle>Generate redemption keys</DialogTitle>
+          <DialogDescription>Creates single-use codes for /dashboard/redeem.</DialogDescription>
         </DialogHeader>
         <div className="space-y-3">
           <div className="space-y-2">
-            <Label>Lizenztyp</Label>
+            <Label>License type</Label>
             <Select value={licenseType} onValueChange={(v) => setLicenseType((v as LicenseType) ?? "BASIC")}>
               <SelectTrigger className="w-full rounded-none">
                 <SelectValue />
@@ -63,7 +63,7 @@ function GenerateKeysDialog() {
           </div>
           {licenseType !== "LIFETIME" && (
             <div className="space-y-2">
-              <Label>Laufzeit (Tage)</Label>
+              <Label>Duration (days)</Label>
               <Input
                 type="number"
                 min={1}
@@ -74,7 +74,7 @@ function GenerateKeysDialog() {
             </div>
           )}
           <div className="space-y-2">
-            <Label>Anzahl</Label>
+            <Label>Quantity</Label>
             <Input type="number" min={1} max={50} value={count} onChange={(e) => setCount(e.target.value)} className="rounded-none" />
           </div>
         </div>
@@ -91,15 +91,15 @@ function GenerateKeysDialog() {
                 },
                 {
                   onSuccess: (keys) => {
-                    toast.success(`${keys.length} Key(s) generiert`);
+                    toast.success(`${keys.length} key(s) generated`);
                     setOpen(false);
                   },
-                  onError: () => toast.error("Generierung fehlgeschlagen"),
+                  onError: () => toast.error("Could not generate keys"),
                 }
               )
             }
           >
-            Generieren
+            Generate
           </Button>
         </DialogFooter>
       </DialogContent>
@@ -115,12 +115,12 @@ export default function AdminRedemptionKeysPage() {
     <div className="flex-1 space-y-4 p-4 md:p-6">
       <PageHeader
         title="Redemption-Keys"
-        description={`${data?.pagination.totalCount ?? 0} Keys insgesamt`}
+        description={`${data?.pagination.totalCount ?? 0} keys in total`}
         actions={<GenerateKeysDialog />}
       />
       <div className="relative max-w-sm">
         <Search className="absolute left-2.5 top-2.5 size-4 text-muted-foreground" />
-        <Input placeholder="Code suchen…" className="rounded-none pl-8" value={search} onChange={(e) => setSearch(e.target.value)} />
+        <Input placeholder="Search codes…" className="rounded-none pl-8" value={search} onChange={(e) => setSearch(e.target.value)} />
       </div>
       {isLoading ? (
         <Skeleton className="h-96 w-full" />
@@ -130,10 +130,10 @@ export default function AdminRedemptionKeysPage() {
             <TableHeader>
               <TableRow>
                 <TableHead>Code</TableHead>
-                <TableHead>Typ</TableHead>
-                <TableHead>Laufzeit</TableHead>
+                <TableHead>Type</TableHead>
+                <TableHead>Duration</TableHead>
                 <TableHead>Status</TableHead>
-                <TableHead>Erstellt</TableHead>
+                <TableHead>Created</TableHead>
               </TableRow>
             </TableHeader>
             <TableBody>
@@ -144,7 +144,7 @@ export default function AdminRedemptionKeysPage() {
                       className="flex items-center gap-1.5 font-mono text-xs hover:text-primary"
                       onClick={() => {
                         navigator.clipboard.writeText(key.code);
-                        toast.success("Code kopiert");
+                        toast.success("Code copied");
                       }}
                     >
                       <Copy className="size-3" /> {key.code}
@@ -153,15 +153,15 @@ export default function AdminRedemptionKeysPage() {
                   <TableCell>
                     <TierBadge tier={key.licenseType} />
                   </TableCell>
-                  <TableCell className="text-muted-foreground">{key.durationDays ? `${key.durationDays} Tage` : "Lifetime"}</TableCell>
+                  <TableCell className="text-muted-foreground">{key.durationDays ? `${key.durationDays} days` : "Lifetime"}</TableCell>
                   <TableCell>
                     {key.redeemedAt ? (
                       <Badge variant="outline" className="rounded-none border-muted-foreground/30 text-muted-foreground">
-                        Eingelöst {key.redeemedByUsername ? `von ${key.redeemedByUsername}` : ""}
+                        Redeemed {key.redeemedByUsername ? `by ${key.redeemedByUsername}` : ""}
                       </Badge>
                     ) : (
                       <Badge variant="outline" className="rounded-none border-emerald-500/40 text-emerald-500">
-                        <KeyRound className="size-3" /> Offen
+                        <KeyRound className="size-3" /> Available
                       </Badge>
                     )}
                   </TableCell>
@@ -171,7 +171,7 @@ export default function AdminRedemptionKeysPage() {
               {data?.keys.length === 0 && (
                 <TableRow>
                   <TableCell colSpan={5} className="text-center text-muted-foreground">
-                    Keine Keys gefunden.
+                    No keys found.
                   </TableCell>
                 </TableRow>
               )}

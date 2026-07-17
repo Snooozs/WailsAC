@@ -14,7 +14,7 @@ export default function AdminTicketsPage() {
 
   return (
     <div className="flex-1 space-y-4 p-4 md:p-6">
-      <PageHeader title="Tickets (Staff-Sicht)" description="Alle Support-Anfragen aller Kunden" />
+      <PageHeader title="Tickets (Staff View)" description="All customer support requests" />
       {isLoading ? (
         <Skeleton className="h-64 w-full" />
       ) : (
@@ -26,7 +26,7 @@ export default function AdminTicketsPage() {
                   <div className="min-w-0">
                     <p className="truncate font-medium">{ticket.title}</p>
                     <p className="text-xs text-muted-foreground">
-                      von {ticket.authorName} · zuletzt aktualisiert {formatRelative(ticket.updatedAt)}
+                      by {ticket.authorName} · last updated {formatRelative(ticket.updatedAt)}
                     </p>
                   </div>
                   <TicketStatusBadge status={ticket.status} />

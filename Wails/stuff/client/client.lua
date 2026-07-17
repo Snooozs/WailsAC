@@ -1,9 +1,9 @@
 -- =============================================================================
 -- Wails Anticheat — CLIENT (fused)
--- Reihenfolge in dieser Datei ist bewusst: invoker → main → webrtc → native-watch. Der Invoker-
--- Block MUSS zuerst laufen (snapshottet die Natives, bevor irgendetwas anderes im
--- Lua-Environment dieser Resource eine globale Variable neu zuweisen kann).
--- Ehemals: stuff/client/{invoker,main,webrtc}.lua. [4/4] (native-watch) ist eine spätere Ergänzung.
+-- The order in this file is intentional: invoker → main → webrtc → native-watch. The invoker
+-- block MUST run first so it snapshots the natives before anything else in this resource's
+-- Lua environment can reassign a global variable.
+-- Previously: stuff/client/{invoker,main,webrtc}.lua. [4/4] (native-watch) was added later.
 -- =============================================================================
 
 -- ----------------------------------------------------------------------------

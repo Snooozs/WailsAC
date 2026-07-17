@@ -32,7 +32,7 @@ import {
 } from "@/lib/queries";
 
 const chartConfig = {
-  playerCount: { label: "Spieler", color: "var(--chart-1)" },
+  playerCount: { label: "Players", color: "var(--chart-1)" },
 } satisfies ChartConfig;
 
 function ServerDetailsCard({ licenseId }: { licenseId: string }) {
@@ -48,8 +48,8 @@ function ServerDetailsCard({ licenseId }: { licenseId: string }) {
       <CardHeader>
         <CardTitle>Server-IP</CardTitle>
         <CardDescription>
-          Der Anticheat authentifiziert sich beim Start nur von dieser IP aus – jede andere IP wird
-          abgelehnt, auch mit gültigem Lizenzschlüssel.
+          The anticheat authenticates at startup from this IP only. Every other IP is rejected,
+          even with a valid license key.
         </CardDescription>
       </CardHeader>
       <CardContent className="space-y-3">
@@ -60,15 +60,15 @@ function ServerDetailsCard({ licenseId }: { licenseId: string }) {
             {!license?.serverIp && (
               <div className="flex items-center gap-2 border border-primary/40 bg-primary/10 px-3 py-2 text-sm text-primary">
                 <ShieldAlert className="size-4 shrink-0" />
-                Noch keine IP gesetzt – der Anticheat kann sich aktuell nicht authentifizieren.
+                No IP has been set yet — the anticheat cannot authenticate right now.
               </div>
             )}
             <div className="flex max-w-sm items-end gap-2">
               <div className="flex-1 space-y-2">
-                <Label htmlFor="serverIp">IPv4/IPv6-Adresse deines FiveM-Servers</Label>
+                <Label htmlFor="serverIp">IPv4/IPv6 address of your FiveM server</Label>
                 <Input
                   id="serverIp"
-                  placeholder="z.B. 203.0.113.5"
+                  placeholder="e.g. 203.0.113.5"
                   className="rounded-none font-mono"
                   value={serverIp}
                   onChange={(e) => setServerIpOverride(e.target.value)}
@@ -83,21 +83,21 @@ function ServerDetailsCard({ licenseId }: { licenseId: string }) {
                     {
                       onSuccess: () => {
                         setServerIpOverride(null);
-                        toast.success("Server-IP gespeichert");
+                        toast.success("Server IP saved");
                       },
                       onError: (error: unknown) => {
                         const message = error instanceof Error ? error.message : "";
                         toast.error(
                           message === "ip_already_in_use"
-                            ? "Diese IP wird bereits von einer anderen Lizenz genutzt"
-                            : "Ungültige IP-Adresse"
+                            ? "This IP is already used by another license"
+                            : "Invalid IP address"
                         );
                       },
                     }
                   )
                 }
               >
-                {updateSettings.isPending ? "Speichert…" : "Speichern"}
+                {updateSettings.isPending ? "Saving…" : "Save"}
               </Button>
             </div>
           </>
@@ -117,10 +117,10 @@ function BanReceiptSettingsCard({ licenseId }: { licenseId: string }) {
   return (
     <Card>
       <CardHeader>
-        <CardTitle>Automatischer Ban-Receipt</CardTitle>
+        <CardTitle>Automatic ban receipt</CardTitle>
         <CardDescription>
-          Jeder automatische Ban speichert Ban-ID, Regelversion, Evidenz-Hash und diesen Discord-Link dauerhaft.
-          Einsprüche laufen ausschließlich über den Discord deines Servers, nicht über Wails.
+          Every automatic ban permanently records the ban ID, rule version, evidence hash, and this Discord link.
+          Appeals are handled exclusively through your server's Discord, not by Wails.
         </CardDescription>
       </CardHeader>
       <CardContent className="space-y-3">
@@ -129,16 +129,16 @@ function BanReceiptSettingsCard({ licenseId }: { licenseId: string }) {
         ) : (
           <div className="flex max-w-xl flex-col gap-2 sm:flex-row sm:items-end">
             <div className="flex-1 space-y-2">
-              <Label htmlFor="appealDiscordUrl">Discord-Einladungslink deines Servers</Label>
+              <Label htmlFor="appealDiscordUrl">Your server's Discord invite link</Label>
               <Input
                 id="appealDiscordUrl"
                 type="url"
-                placeholder="https://discord.gg/dein-server"
+                placeholder="https://discord.gg/your-server"
                 className="rounded-none"
                 value={appealDiscordUrl}
                 onChange={(e) => setAppealDiscordUrlOverride(e.target.value)}
               />
-              <p className="text-xs text-muted-foreground">Leer lassen, um den Link künftig nicht mehr anzuhängen.</p>
+              <p className="text-xs text-muted-foreground">Leave blank to stop attaching the link to future receipts.</p>
             </div>
             <Button
               className="rounded-none"
@@ -149,14 +149,14 @@ function BanReceiptSettingsCard({ licenseId }: { licenseId: string }) {
                   {
                     onSuccess: () => {
                       setAppealDiscordUrlOverride(null);
-                      toast.success("Discord-Link für Ban-Receipts gespeichert");
+                      toast.success("Discord link for ban receipts saved");
                     },
-                    onError: () => toast.error("Bitte nutze einen gültigen Discord-Einladungslink (https://discord.gg/...)")
+                    onError: () => toast.error("Please use a valid Discord invite link (https://discord.gg/...)")
                   }
                 )
               }
             >
-              {updateSettings.isPending ? "Speichertâ€¦" : "Speichern"}
+              {updateSettings.isPending ? "Saving…" : "Save"}
             </Button>
           </div>
         )}
@@ -174,14 +174,14 @@ function HealthCard({ licenseId }: { licenseId: string }) {
       <CardHeader>
         <CardTitle>Health / Status</CardTitle>
         <CardDescription>
-          Selbstcheck-Ergebnisse des Anticheat-Clients (Invoker/Anti-Tamper) beim letzten Report.
+          Anticheat client self-check results (invoker/anti-tamper) from the latest report.
         </CardDescription>
       </CardHeader>
       <CardContent className="space-y-4">
         {isLoading ? (
           <Skeleton className="h-24 w-full" />
         ) : !health ? (
-          <p className="text-sm text-muted-foreground">Noch kein Health-Report empfangen.</p>
+          <p className="text-sm text-muted-foreground">No health report received yet.</p>
         ) : (
           <>
             <div className="flex flex-wrap items-center justify-between gap-3">
@@ -207,13 +207,13 @@ function HealthCard({ licenseId }: { licenseId: string }) {
                         passed ? "border-emerald-500/40 text-emerald-500" : "border-red-600/60 text-red-500"
                       )}
                     >
-                      {passed ? "OK" : "Fehler"}
+                      {passed ? "OK" : "Error"}
                     </Badge>
                   </div>
                 ))}
               </div>
             )}
-            <p className="text-xs text-muted-foreground">Zuletzt gemeldet {formatRelative(health.lastActiveAt)}</p>
+            <p className="text-xs text-muted-foreground">Last reported {formatRelative(health.lastActiveAt)}</p>
           </>
         )}
       </CardContent>
@@ -236,7 +236,7 @@ export default function ServerOverviewPage() {
       <div className="grid gap-4 sm:grid-cols-3">
         <Card>
           <CardHeader className="pb-2">
-            <CardTitle className="text-sm font-medium text-muted-foreground">Spieler online</CardTitle>
+            <CardTitle className="text-sm font-medium text-muted-foreground">Players online</CardTitle>
           </CardHeader>
           <CardContent>
             {infoLoading ? (
@@ -250,7 +250,7 @@ export default function ServerOverviewPage() {
         </Card>
         <Card>
           <CardHeader className="pb-2">
-            <CardTitle className="text-sm font-medium text-muted-foreground">Aktive Bans</CardTitle>
+            <CardTitle className="text-sm font-medium text-muted-foreground">Active bans</CardTitle>
           </CardHeader>
           <CardContent>
             <div className="text-2xl font-bold tabular-nums">{bans?.length ?? 0}</div>
@@ -258,7 +258,7 @@ export default function ServerOverviewPage() {
         </Card>
         <Card>
           <CardHeader className="pb-2">
-            <CardTitle className="text-sm font-medium text-muted-foreground">Anticheat-Version</CardTitle>
+            <CardTitle className="text-sm font-medium text-muted-foreground">Anticheat version</CardTitle>
           </CardHeader>
           <CardContent>
             {infoLoading ? <Skeleton className="h-8 w-20" /> : <div className="text-2xl font-bold">{info?.version}</div>}
@@ -270,7 +270,7 @@ export default function ServerOverviewPage() {
 
       <Card>
         <CardHeader>
-          <CardTitle>Spieleraktivität (30 Tage)</CardTitle>
+          <CardTitle>Player activity (30 days)</CardTitle>
         </CardHeader>
         <CardContent>
           {metricsLoading ? (
@@ -281,7 +281,7 @@ export default function ServerOverviewPage() {
                 <CartesianGrid vertical={false} />
                 <XAxis
                   dataKey="timestamp"
-                  tickFormatter={(v) => new Date(v).toLocaleDateString("de-DE", { day: "2-digit", month: "2-digit" })}
+                  tickFormatter={(v) => new Date(v).toLocaleDateString("en-US", { day: "2-digit", month: "2-digit" })}
                   tickLine={false}
                   axisLine={false}
                   minTickGap={24}
@@ -302,7 +302,7 @@ export default function ServerOverviewPage() {
 
       <Card>
         <CardHeader>
-          <CardTitle>Letzte Ereignisse</CardTitle>
+          <CardTitle>Latest events</CardTitle>
         </CardHeader>
         <CardContent className="space-y-3">
           {logs?.slice(0, 8).map((log) => (

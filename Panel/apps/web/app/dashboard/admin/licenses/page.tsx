@@ -52,9 +52,9 @@ import type { DurationUnit } from "@/lib/api/client";
 import type { License } from "@/lib/types";
 
 const DURATION_LABEL: Record<DurationUnit, string> = {
-  week: "1 Woche",
-  month: "1 Monat",
-  "3months": "3 Monate",
+  week: "1 week",
+  month: "1 month",
+  "3months": "3 months",
   lifetime: "Lifetime",
 };
 
@@ -66,12 +66,12 @@ function BanReasonDialog({ license, open, onOpenChange }: { license: License; op
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent>
         <DialogHeader>
-          <DialogTitle>{license.serverName} sperren</DialogTitle>
-          <DialogDescription>Optionaler Grund, wird auf der Server-Detailseite angezeigt.</DialogDescription>
+          <DialogTitle>Suspend {license.serverName}</DialogTitle>
+          <DialogDescription>Optional reason shown on the server details page.</DialogDescription>
         </DialogHeader>
         <div className="space-y-2">
-          <Label>Grund</Label>
-          <Input value={reason} onChange={(e) => setReason(e.target.value)} className="rounded-none" placeholder="z.B. Chargeback" />
+          <Label>Reason</Label>
+          <Input value={reason} onChange={(e) => setReason(e.target.value)} className="rounded-none" placeholder="e.g. chargeback" />
         </div>
         <DialogFooter>
           <Button
@@ -82,7 +82,7 @@ function BanReasonDialog({ license, open, onOpenChange }: { license: License; op
                 { id: license.id, banReason: reason || undefined },
                 {
                   onSuccess: () => {
-                    toast.success(`${license.serverName} gesperrt`);
+                    toast.success(`${license.serverName} suspended`);
                     onOpenChange(false);
                     setReason("");
                   },
@@ -90,7 +90,7 @@ function BanReasonDialog({ license, open, onOpenChange }: { license: License; op
               )
             }
           >
-            Sperren
+            Suspend
           </Button>
         </DialogFooter>
       </DialogContent>
@@ -117,16 +117,16 @@ function LicenseRow({ license }: { license: License }) {
         <OnlineBadge isOnline={info?.isOnline ?? false} />
       </TableCell>
       <TableCell className="text-muted-foreground">
-        {license.expiresAt ? formatDate(license.expiresAt) : "Nie"}
+        {license.expiresAt ? formatDate(license.expiresAt) : "Never"}
       </TableCell>
       <TableCell>
         {license.isBanned ? (
           <Badge variant="outline" className="rounded-none border-primary/50 text-primary" title={license.banReason ?? undefined}>
-            Gesperrt
+            Suspended
           </Badge>
         ) : (
           <Badge variant="outline" className="rounded-none border-emerald-500/40 text-emerald-500">
-            Aktiv
+            Active
           </Badge>
         )}
       </TableCell>
@@ -139,18 +139,18 @@ function LicenseRow({ license }: { license: License }) {
             <DropdownMenuItem
               onClick={() => {
                 if (license.isBanned) {
-                  toggleBan.mutate({ id: license.id }, { onSuccess: () => toast.success(`${license.serverName} entsperrt`) });
+                  toggleBan.mutate({ id: license.id }, { onSuccess: () => toast.success(`${license.serverName} unsuspended`) });
                 } else {
                   setBanDialogOpen(true);
                 }
               }}
             >
-              {license.isBanned ? "Entsperren" : "Sperren"}
+              {license.isBanned ? "Unsuspend" : "Suspend"}
             </DropdownMenuItem>
-            <DropdownMenuItem onClick={() => setResetIpConfirm(true)}>IP zurücksetzen</DropdownMenuItem>
+            <DropdownMenuItem onClick={() => setResetIpConfirm(true)}>Reset IP</DropdownMenuItem>
             <DropdownMenuSeparator />
             <DropdownMenuSub>
-              <DropdownMenuSubTrigger>Laufzeit hinzufügen</DropdownMenuSubTrigger>
+              <DropdownMenuSubTrigger>Add duration</DropdownMenuSubTrigger>
               <DropdownMenuSubContent>
                 {(Object.keys(DURATION_LABEL) as DurationUnit[]).map((unit) => (
                   <DropdownMenuItem
@@ -158,7 +158,7 @@ function LicenseRow({ license }: { license: License }) {
                     onClick={() =>
                       modifyDuration.mutate(
                         { id: license.id, action: "add", unit },
-                        { onSuccess: () => toast.success(`${DURATION_LABEL[unit]} hinzugefügt`) }
+                        { onSuccess: () => toast.success(`${DURATION_LABEL[unit]} added`) }
                       )
                     }
                   >
@@ -168,7 +168,7 @@ function LicenseRow({ license }: { license: License }) {
               </DropdownMenuSubContent>
             </DropdownMenuSub>
             <DropdownMenuSub>
-              <DropdownMenuSubTrigger>Laufzeit entfernen</DropdownMenuSubTrigger>
+              <DropdownMenuSubTrigger>Remove duration</DropdownMenuSubTrigger>
               <DropdownMenuSubContent>
                 {(Object.keys(DURATION_LABEL) as DurationUnit[])
                   .filter((unit) => unit !== "lifetime")
@@ -179,9 +179,9 @@ function LicenseRow({ license }: { license: License }) {
                         modifyDuration.mutate(
                           { id: license.id, action: "remove", unit },
                           {
-                            onSuccess: () => toast.success(`${DURATION_LABEL[unit]} entfernt`),
+                            onSuccess: () => toast.success(`${DURATION_LABEL[unit]} removed`),
                             onError: (error) =>
-                              toast.error(error.message === "license_is_lifetime" ? "Lizenz ist Lifetime" : "Fehlgeschlagen"),
+                              toast.error(error.message === "license_is_lifetime" ? "License is lifetime" : "Operation failed"),
                           }
                         )
                       }
@@ -199,18 +199,18 @@ function LicenseRow({ license }: { license: License }) {
         <AlertDialog open={resetIpConfirm} onOpenChange={setResetIpConfirm}>
           <AlertDialogContent>
             <AlertDialogHeader>
-              <AlertDialogTitle>Server-IP von {license.serverName} zurücksetzen?</AlertDialogTitle>
+              <AlertDialogTitle>Reset server IP for {license.serverName}?</AlertDialogTitle>
               <AlertDialogDescription>
-                Der Server muss danach seine IP neu im Panel eintragen, bevor er sich wieder verbinden kann.
+                The server must enter its IP in the panel again before it can reconnect.
               </AlertDialogDescription>
             </AlertDialogHeader>
             <AlertDialogFooter>
-              <AlertDialogCancel className="rounded-none">Abbrechen</AlertDialogCancel>
+              <AlertDialogCancel className="rounded-none">Cancel</AlertDialogCancel>
               <AlertDialogAction
                 className="rounded-none"
-                onClick={() => resetIp.mutate(license.id, { onSuccess: () => toast.success("IP zurückgesetzt") })}
+                onClick={() => resetIp.mutate(license.id, { onSuccess: () => toast.success("IP reset") })}
               >
-                Zurücksetzen
+                Reset
               </AlertDialogAction>
             </AlertDialogFooter>
           </AlertDialogContent>
@@ -230,10 +230,10 @@ export default function AdminLicensesPage() {
 
   return (
     <div className="flex-1 space-y-4 p-4 md:p-6">
-      <PageHeader title="Lizenzen" description={`${licenses?.length ?? 0} Lizenzen insgesamt`} />
+      <PageHeader title="Licenses" description={`${licenses?.length ?? 0} licenses in total`} />
       <div className="relative max-w-sm">
         <Search className="absolute left-2.5 top-2.5 size-4 text-muted-foreground" />
-        <Input placeholder="Lizenzschlüssel oder Servername…" className="rounded-none pl-8" value={search} onChange={(e) => setSearch(e.target.value)} />
+        <Input placeholder="License key or server name…" className="rounded-none pl-8" value={search} onChange={(e) => setSearch(e.target.value)} />
       </div>
       {isLoading ? (
         <Skeleton className="h-96 w-full" />
@@ -246,9 +246,9 @@ export default function AdminLicensesPage() {
                 <TableHead>Server</TableHead>
                 <TableHead>Tier</TableHead>
                 <TableHead>Status</TableHead>
-                <TableHead>Läuft ab</TableHead>
-                <TableHead>Lizenzstatus</TableHead>
-                <TableHead className="text-right">Aktion</TableHead>
+                <TableHead>Expires</TableHead>
+                <TableHead>License status</TableHead>
+                <TableHead className="text-right">Action</TableHead>
               </TableRow>
             </TableHeader>
             <TableBody>

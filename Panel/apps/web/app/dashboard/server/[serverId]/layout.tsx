@@ -20,7 +20,7 @@ export default function ServerLayout({ children }: { children: React.ReactNode }
           {licenseLoading ? (
             <Skeleton className="h-7 w-48" />
           ) : (
-            <h1 className="page-title">{license?.serverName ?? "Unbekannter Server"}</h1>
+            <h1 className="page-title">{license?.serverName ?? "Unknown server"}</h1>
           )}
           <p className="mt-1 font-mono text-xs text-muted-foreground">{license?.serverIp}</p>
         </div>

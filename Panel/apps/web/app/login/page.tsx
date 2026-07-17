@@ -35,7 +35,7 @@ export default function LoginPage() {
       });
       if (!response.ok) {
         setPending(false);
-        toast.error(response.status === 429 ? "Zu viele Versuche. Bitte warte kurz." : "Account-Key ungültig");
+        toast.error(response.status === 429 ? "Too many attempts. Please wait a moment." : "Invalid account key");
         return;
       }
       const resolved = await response.json() as { email: string };
@@ -47,7 +47,7 @@ export default function LoginPage() {
     setPending(false);
 
     if (error) {
-      toast.error(error.message ?? "Anmeldung fehlgeschlagen");
+      toast.error(error.message ?? "Sign-in failed");
       return;
     }
     if (data && "twoFactorRedirect" in data && data.twoFactorRedirect) {
@@ -59,13 +59,13 @@ export default function LoginPage() {
 
   return (
     <AuthCard
-      title="Anmelden"
-      description="Melde dich bei deinem Wails-Account an"
+      title="Sign in"
+      description="Sign in to your Wails account"
       footer={
         <>
-          Noch keinen Account?{" "}
+          Do not have an account yet?{" "}
           <Link href="/register" className="text-primary hover:underline">
-            Registrieren
+            Register
           </Link>
         </>
       }
@@ -106,7 +106,7 @@ export default function LoginPage() {
               />
             </div>
             <div className="space-y-2">
-              <Label htmlFor="password">Passwort</Label>
+              <Label htmlFor="password">Password</Label>
               <Input
                 id="password"
                 type="password"
@@ -119,7 +119,7 @@ export default function LoginPage() {
           </>
         )}
         <Button type="submit" className="w-full rounded-none" disabled={pending}>
-          {pending ? "Wird geprüft…" : "Anmelden"}
+          {pending ? "Checking…" : "Sign in"}
         </Button>
         <Button
           type="button"
@@ -130,7 +130,7 @@ export default function LoginPage() {
             callbackURL: `${window.location.origin}/dashboard`,
           })}
         >
-          Mit Discord anmelden
+          Sign in with Discord
         </Button>
       </form>
     </AuthCard>

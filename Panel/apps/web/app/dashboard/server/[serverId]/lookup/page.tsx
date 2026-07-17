@@ -20,7 +20,7 @@ export default function LookupPage() {
 
   return (
     <div className="flex-1 space-y-4 p-4 md:p-6">
-      <PageHeader title="Identifier-Lookup" description="Suche nach Steam, Discord, HWID, IP oder Name" />
+      <PageHeader title="Identifier Lookup" description="Search by Steam, Discord, HWID, IP, or name" />
 
       <form
         className="flex max-w-xl gap-2"
@@ -30,20 +30,20 @@ export default function LookupPage() {
         }}
       >
         <Input
-          placeholder="z.B. steam:110000... oder Spielername"
+          placeholder="e.g. steam:110000... or player name"
           className="rounded-none"
           value={query}
           onChange={(e) => setQuery(e.target.value)}
         />
         <Button type="submit" className="rounded-none">
-          <Search className="size-4" /> Suchen
+          <Search className="size-4" /> Search
         </Button>
       </form>
 
       {submitted && (
         <div className="space-y-3">
           {players?.length === 0 && (
-            <p className="text-sm text-muted-foreground">Keine Treffer für &quot;{submitted}&quot;.</p>
+            <p className="text-sm text-muted-foreground">No matches for &quot;{submitted}&quot;.</p>
           )}
           {players?.map((player) => (
             <Card key={player.id}>
@@ -52,7 +52,7 @@ export default function LookupPage() {
                   <p className="font-semibold">{player.playerName}</p>
                   {player.isBanned && (
                     <Badge variant="outline" className="rounded-none border-primary/50 text-primary">
-                      Gebannt
+                      Banned
                     </Badge>
                   )}
                 </div>
@@ -67,9 +67,9 @@ export default function LookupPage() {
                   ))}
                 </div>
                 <div className="flex gap-6 text-xs text-muted-foreground">
-                  <span>Spielzeit: {formatPlaytime(player.playTimeMinutes)}</span>
-                  <span>Erster Join: {formatDate(player.firstJoin)}</span>
-                  <span>Letzter Join: {formatDate(player.lastJoin)}</span>
+                  <span>Playtime: {formatPlaytime(player.playTimeMinutes)}</span>
+                  <span>First joined: {formatDate(player.firstJoin)}</span>
+                  <span>Last joined: {formatDate(player.lastJoin)}</span>
                 </div>
               </CardContent>
             </Card>

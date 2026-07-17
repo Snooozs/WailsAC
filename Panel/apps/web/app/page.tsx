@@ -9,22 +9,22 @@ const FEATURES = [
   {
     icon: Radar,
     title: "60+ Detections",
-    description: "Von Teleport-Hacks bis Silent-Aim – laufend erweiterte Erkennung, server- und clientseitig validiert.",
+    description: "From teleport hacks to silent aim — continuously expanded detection, validated on both server and client.",
   },
   {
     icon: ShieldCheck,
-    title: "Anti-Crack gehärtet",
-    description: "Stack-Trace-Validierung, Integritätschecks und verschlüsselte Event-Kommunikation gegen Manipulation.",
+    title: "Hardened against tampering",
+    description: "Stack-trace validation, integrity checks, and encrypted event communication to resist manipulation.",
   },
   {
     icon: Zap,
-    title: "Minimaler Overhead",
-    description: "Läuft ressourcenschonend neben deinem Framework, ohne spürbaren Einfluss auf die Server-Performance.",
+    title: "Minimal overhead",
+    description: "Runs efficiently alongside your framework without a noticeable impact on server performance.",
   },
   {
     icon: Ban,
-    title: "Zentrales Ban-Management",
-    description: "Alle Bans, Beweise und Spieler-Identifier an einem Ort – über beliebig viele Server hinweg.",
+    title: "Centralized ban management",
+    description: "All bans, evidence, and player identifiers in one place — across any number of servers.",
   },
 ];
 
@@ -37,20 +37,20 @@ export default function LandingPage() {
           Privacy by default · no ads · no trackers
         </p>
         <h1 className="text-4xl font-bold tracking-tight md:text-6xl">
-          Anticheat für <span className="text-primary">FiveM</span>,
+          Anticheat for <span className="text-primary">FiveM</span>,
           <br />
-          der mithält.
+          built to keep up.
         </h1>
         <p className="mx-auto mt-6 max-w-xl text-muted-foreground">
-          Wails schützt deinen FiveM-Server vor Cheatern – zuverlässig, performant und mit einem
-          Panel, das dir alles gibt, was du für die Verwaltung brauchst.
+          Wails protects your FiveM server from cheaters — reliably, efficiently, and with a
+          dashboard that gives you everything you need to stay in control.
         </p>
         <div className="mt-8 flex justify-center gap-3">
           <Button size="lg" className="rounded-none" nativeButton={false} render={<Link href="/register" />}>
-            Jetzt starten <ArrowRight className="size-4" />
+            Get started <ArrowRight className="size-4" />
           </Button>
           <Button size="lg" variant="outline" className="rounded-none" nativeButton={false} render={<Link href="/shop" />}>
-            Preise ansehen
+            View pricing
           </Button>
         </div>
       </section>
@@ -82,7 +82,7 @@ export default function LandingPage() {
               <p>Evidence should prove a ban — not track everyone.</p>
             </div>
             <Button variant="outline" className="mt-7 rounded-none border-zinc-700 bg-transparent text-white" nativeButton={false} render={<Link href="/transparency" />}>
-              Unsere Transparenz <ArrowRight className="size-4" />
+              Our transparency <ArrowRight className="size-4" />
             </Button>
           </div>
 
@@ -92,9 +92,9 @@ export default function LandingPage() {
               <CardTitle className="text-base text-white">Evidence, not surveillance</CardTitle>
             </CardHeader>
             <CardContent className="space-y-3 text-sm leading-6 text-zinc-400">
-              <p>Bei einem relevanten Ban kann Wails einen kurzen Videoausschnitt und Screenshot als Beweis sichern.</p>
-              <p>Die Aufzeichnung bleibt lokal als kurzer Ringpuffer und wird nicht dauerhaft hochgeladen oder als Marketing-Daten genutzt.</p>
-              <p className="text-zinc-300">So kann ein Ban nachvollziehbar geprüft werden, ohne alle Spieler permanent zu überwachen.</p>
+              <p>For a relevant ban, Wails can preserve a short video clip and screenshot as evidence.</p>
+              <p>The recording remains a short local ring buffer and is never permanently uploaded or used as marketing data.</p>
+              <p className="text-zinc-300">This makes a ban verifiable without permanently monitoring every player.</p>
             </CardContent>
           </Card>
         </div>

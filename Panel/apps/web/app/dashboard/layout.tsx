@@ -38,7 +38,7 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
           >
             <span className="flex items-center gap-2">
               <Search className="size-4" />
-              Suchen…
+              Search…
             </span>
             <kbd className="hidden rounded-none border bg-muted px-1.5 font-mono text-[10px] md:inline">
               ⌘K

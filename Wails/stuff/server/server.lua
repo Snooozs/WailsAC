@@ -1,8 +1,8 @@
 -- =============================================================================
 -- Wails Anticheat — SERVER (fused)
--- Reihenfolge: main → live-state → webrtc → console. Der main-Block MUSS zuerst
--- laufen (definiert Wails.CallIngress / Wails.Ingress, die alle anderen Blöcke
--- nutzen). Läuft NACH ingress.js (siehe fxmanifest.lua), das die Exports liefert.
+-- Order: main → live-state → webrtc → console. The main block MUST run first
+-- run (defines Wails.CallIngress / Wails.Ingress, which all other blocks use).
+-- Runs AFTER ingress.js (see fxmanifest.lua), which provides the exports.
 -- Ehemals: stuff/server/{main,live-state,webrtc,console}.lua.
 -- =============================================================================
 
@@ -73,7 +73,7 @@ local function printConnectedBanner(serverName)
 end
 
 -- =============================================================================
--- Dynamisches Intervall für Live-State-Broadcast (abhängig von Spielerzahl)
+-- Dynamic interval for live-state broadcasts (based on player count)
 -- =============================================================================
 local LIVE_STATE_BASE_INTERVAL_MS = 2000
 local LIVE_STATE_MAX_INTERVAL_MS = 5000
@@ -1448,8 +1448,8 @@ AddEventHandler('wails:push:console:execute', function(payloadJson)
         {
             severity = execOk and 'info' or 'warning',
             category = 'Remote-Konsole',
-            message = execOk and ('Befehl ausgeführt: %s'):format(data.command) or
-                ('Befehl fehlgeschlagen: %s (%s)'):format(data.command, tostring(execErr)),
+            message = execOk and ('Command executed: %s'):format(data.command) or
+                ('Command failed: %s (%s)'):format(data.command, tostring(execErr)),
         },
     })
 

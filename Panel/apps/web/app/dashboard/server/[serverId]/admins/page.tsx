@@ -44,12 +44,12 @@ function AddMemberDialog({ licenseId }: { licenseId: string }) {
       }}
     >
       <DialogTrigger render={<Button className="rounded-none" />}>
-        <UserPlus className="size-4" /> Admin hinzufügen
+        <UserPlus className="size-4" /> Add admin
       </DialogTrigger>
       <DialogContent>
         <DialogHeader>
-          <DialogTitle>Admin per Discord-ID einladen</DialogTitle>
-          <DialogDescription>Die Discord-ID des Nutzers wird über den Wails-Discord-Bot aufgelöst.</DialogDescription>
+          <DialogTitle>Invite admin by Discord ID</DialogTitle>
+          <DialogDescription>The user&apos;s Discord ID is resolved through the Wails Discord bot.</DialogDescription>
         </DialogHeader>
         <div className="space-y-3">
           <div className="space-y-2">
@@ -57,17 +57,17 @@ function AddMemberDialog({ licenseId }: { licenseId: string }) {
             <Input
               value={discordId}
               onChange={(e) => setDiscordId(e.target.value.trim())}
-              placeholder="z.B. 123456789012345678"
+              placeholder="e.g. 123456789012345678"
               className="rounded-none font-mono"
             />
           </div>
 
-          {lookup.isFetching && <p className="text-sm text-muted-foreground">Suche…</p>}
+          {lookup.isFetching && <p className="text-sm text-muted-foreground">Searching…</p>}
           {lookup.isError && (
             <p className="text-sm text-destructive">
               {lookup.error.message === "discord_not_configured"
-                ? "Discord-Bot noch nicht konfiguriert."
-                : "Discord-Nutzer nicht gefunden."}
+                ? "Discord bot is not configured yet."
+                : "Discord user not found."}
             </p>
           )}
           {lookup.data && (
@@ -92,17 +92,17 @@ function AddMemberDialog({ licenseId }: { licenseId: string }) {
                 { discordId: lookup.data!.id, displayName: lookup.data!.displayName },
                 {
                   onSuccess: () => {
-                    toast.success(`${lookup.data!.displayName} hinzugefügt`);
+                    toast.success(`${lookup.data!.displayName} added`);
                     setOpen(false);
                     reset();
                   },
                   onError: (error) =>
-                    toast.error(error.message === "already_member" ? "Bereits Admin auf diesem Server" : "Hinzufügen fehlgeschlagen"),
+                    toast.error(error.message === "already_member" ? "Already an admin on this server" : "Could not add admin"),
                 }
               )
             }
           >
-            Hinzufügen
+            Add
           </Button>
         </DialogFooter>
       </DialogContent>
@@ -119,7 +119,7 @@ export default function AdminsPage() {
     <div className="flex-1 space-y-4 p-4 md:p-6">
       <PageHeader
         title="Server-Admins"
-        description="Wer hat Zugriff auf dieses Panel-Server-Profil"
+        description="Who has access to this server profile"
         actions={<AddMemberDialog licenseId={params.serverId} />}
       />
 
@@ -135,7 +135,7 @@ export default function AdminsPage() {
                   <p className="font-mono text-xs text-muted-foreground">{member.discordId}</p>
                   <div className="mt-2 flex flex-wrap gap-1.5">
                     {member.permissions.length === 0 ? (
-                      <span className="text-xs text-muted-foreground">Keine Berechtigungen</span>
+                      <span className="text-xs text-muted-foreground">No permissions</span>
                     ) : (
                       member.permissions.map((perm) => (
                         <Badge key={perm} variant="outline" className="rounded-none text-xs">
@@ -144,7 +144,7 @@ export default function AdminsPage() {
                       ))
                     )}
                   </div>
-                  <p className="mt-2 text-xs text-muted-foreground">Hinzugefügt {formatDate(member.addedAt)}</p>
+                  <p className="mt-2 text-xs text-muted-foreground">Added {formatDate(member.addedAt)}</p>
                 </div>
                 <Button
                   variant="ghost"
@@ -152,7 +152,7 @@ export default function AdminsPage() {
                   className="rounded-none text-destructive"
                   onClick={() => {
                     removeMember.mutate(member.id);
-                    toast.success(`${member.displayName} entfernt`);
+                    toast.success(`${member.displayName} removed`);
                   }}
                 >
                   <Trash2 className="size-4" />

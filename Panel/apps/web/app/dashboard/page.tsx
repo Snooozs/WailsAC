@@ -27,7 +27,7 @@ function ServerCard({ license }: { license: License }) {
       </CardHeader>
       <CardContent className="space-y-3">
         <div className="flex items-center justify-between text-sm">
-          <span className="text-muted-foreground">Spieler</span>
+          <span className="text-muted-foreground">Players</span>
           {isLoading ? (
             <Skeleton className="h-4 w-16" />
           ) : (
@@ -37,15 +37,15 @@ function ServerCard({ license }: { license: License }) {
           )}
         </div>
         <div className="flex items-center justify-between text-sm">
-          <span className="text-muted-foreground">Lizenz</span>
+          <span className="text-muted-foreground">License</span>
           <TierBadge tier={license.licenseType} />
         </div>
         <div className="flex items-center justify-between text-sm">
-          <span className="text-muted-foreground">Läuft ab</span>
-          <span>{license.expiresAt ? formatRelative(license.expiresAt) : "Nie"}</span>
+          <span className="text-muted-foreground">Expires</span>
+          <span>{license.expiresAt ? formatRelative(license.expiresAt) : "Never"}</span>
         </div>
         <Button variant="outline" size="sm" className="w-full rounded-none" nativeButton={false} render={<Link href={`/dashboard/server/${license.id}`} />}>
-          Verwalten
+          Manage
         </Button>
       </CardContent>
     </Card>
@@ -58,18 +58,18 @@ export default function DashboardPage() {
 
   return (
     <div className="flex flex-1 flex-col">
-      <PageHeader title="Dashboard" description="Übersicht über alle deine Wails-Server" />
+      <PageHeader title="Dashboard" description="Overview of all your Wails servers" />
       <div className="flex-1 space-y-6 p-4 md:p-6">
         <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
-          <StatCard label="Server online" icon={Server} value={stats?.onlineServers ?? 0} isLoading={statsLoading} />
-          <StatCard label="Spieler online" icon={Users} value={stats?.onlinePlayers ?? 0} isLoading={statsLoading} />
-          <StatCard label="Deine Server" icon={Activity} value={stats?.totalServers ?? 0} isLoading={statsLoading} />
-          <StatCard label="Bans heute" icon={Ban} value={stats?.totalBansToday ?? 0} isLoading={statsLoading} />
+          <StatCard label="Servers online" icon={Server} value={stats?.onlineServers ?? 0} isLoading={statsLoading} />
+          <StatCard label="Players online" icon={Users} value={stats?.onlinePlayers ?? 0} isLoading={statsLoading} />
+          <StatCard label="Your servers" icon={Activity} value={stats?.totalServers ?? 0} isLoading={statsLoading} />
+          <StatCard label="Bans today" icon={Ban} value={stats?.totalBansToday ?? 0} isLoading={statsLoading} />
         </div>
 
         <div>
           <h2 className="mb-3 text-sm font-semibold text-muted-foreground uppercase tracking-wide">
-            Deine Server
+            Your servers
           </h2>
           {licensesLoading ? (
             <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
@@ -86,8 +86,8 @@ export default function DashboardPage() {
           ) : (
             <Card>
               <CardContent className="flex flex-col items-center gap-3 py-10 text-center">
-                <p className="text-sm text-muted-foreground">Du hast noch keinen Server registriert.</p>
-                <Button nativeButton={false} render={<Link href="/dashboard/redeem" />}>Lizenz einlösen</Button>
+                <p className="text-sm text-muted-foreground">You have not registered a server yet.</p>
+                <Button nativeButton={false} render={<Link href="/dashboard/redeem" />}>Redeem a license</Button>
               </CardContent>
             </Card>
           )}

@@ -2,27 +2,27 @@ const http = require('http');
 const https = require('https');
 
 // =============================================================================
-// WebSocket-Polyfill für Node.js (FiveM-Umgebung)
+// WebSocket polyfill for Node.js (FiveM environment)
 // =============================================================================
-// FiveM's Node.js-Instanz hat kein natives WebSocket. Das ws-Paket muss
-// entweder global installiert oder als lokale Abhängigkeit mitgeliefert werden.
-// Fallback: Wenn kein ws gefunden wird, wird ein Fehler geworfen – aber mit
-// einer aussagekräftigen Meldung statt eines stummen Absturzes.
+// FiveM's Node.js runtime has no native WebSocket. The ws package
+// must either be installed globally or bundled as a local dependency.
+// Fallback: if ws cannot be found, an error is thrown with a useful message
+// instead of failing silently.
 // =============================================================================
 let WebSocket;
 try {
-    // Versuche, das ws-Paket zu laden (entweder global oder aus node_modules)
+    // Try to load the ws package (either globally or from node_modules)
     WebSocket = require('ws');
 } catch (e) {
-    // Fallback: Prüfe, ob ein globales WebSocket existiert (z.B. in manchen
-    // FiveM-Builds oder wenn es manuell gesetzt wurde)
+    // Fallback: check whether a global WebSocket exists (for example in some
+    // FiveM builds or when it has been set manually)
     if (typeof global.WebSocket === 'function') {
         WebSocket = global.WebSocket;
     } else {
-        // Kein WebSocket verfügbar – logge einen klaren Fehler und beende
-        // den Prozess nicht, aber mache die exports unbrauchbar.
+        // No WebSocket available: log a clear error without terminating the
+        // process, but leave the exports unusable.
         console.error('[Wails/ingress.js] CRITICAL: WebSocket not available. Please install ws package: npm install ws');
-        // Wir definieren einen Dummy, der bei Aufruf einen Fehler wirft
+        // Define a dummy that throws an error when called
         WebSocket = function() {
             throw new Error('WebSocket not available. Install ws package.');
         };
@@ -238,7 +238,7 @@ function deliver(requestId, promise) {
 }
 
 // =============================================================================
-// Auto-Updater: Ed25519-Signaturprüfung des Update-Bundles (Node crypto — Lua hat keine)
+// Auto-updater: Ed25519 signature verification for the update bundle (Node crypto; Lua has none)
 // =============================================================================
 // This is the entire security boundary of the auto-updater: an unsigned or tampered bundle must
 // never reach Lua's SaveResourceFile, since a bypassed check here is remote code execution on

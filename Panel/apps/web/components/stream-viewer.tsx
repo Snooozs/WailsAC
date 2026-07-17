@@ -40,7 +40,7 @@ export function StreamViewer({ licenseId, playerId, playerName }: { licenseId: s
             (status === "connected" ? "border-primary/50 text-primary" : "border-muted-foreground/30 text-muted-foreground")
           }
         >
-          {status === "connected" ? "● LIVE" : status === "connecting" ? "Verbinde…" : status === "error" ? "Fehler" : "Getrennt"}
+          {status === "connected" ? "● LIVE" : status === "connecting" ? "Connecting…" : status === "error" ? "Error" : "Disconnected"}
         </Badge>
         <span className="absolute bottom-2 left-2 text-xs font-medium">{playerName}</span>
       </CardContent>

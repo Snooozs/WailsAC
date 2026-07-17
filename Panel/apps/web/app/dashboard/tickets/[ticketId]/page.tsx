@@ -30,14 +30,14 @@ export default function TicketDetailPage() {
   if (!ticket) {
     return (
       <div className="flex-1 p-6">
-        <p className="text-sm text-muted-foreground">Ticket nicht gefunden.</p>
+        <p className="text-sm text-muted-foreground">Ticket not found.</p>
       </div>
     );
   }
 
   return (
     <div className="flex flex-1 flex-col">
-      <PageHeader title={ticket.title} description={`Erstellt von ${ticket.authorName}`} actions={<TicketStatusBadge status={ticket.status} />} />
+      <PageHeader title={ticket.title} description={`Created by ${ticket.authorName}`} actions={<TicketStatusBadge status={ticket.status} />} />
       <div className="flex-1 space-y-4 overflow-y-auto p-4 md:p-6">
         {ticket.messages.map((message) => (
           <div key={message.id} className={cn("flex gap-3", message.isStaff && "flex-row-reverse")}>
@@ -64,7 +64,7 @@ export default function TicketDetailPage() {
           <Textarea
             value={content}
             onChange={(e) => setContent(e.target.value)}
-            placeholder="Antwort schreiben…"
+            placeholder="Write a reply…"
             className="rounded-none"
           />
           <Button
@@ -74,7 +74,7 @@ export default function TicketDetailPage() {
               reply.mutate(content, { onSuccess: () => setContent("") });
             }}
           >
-            Senden
+            Send
           </Button>
         </div>
       )}

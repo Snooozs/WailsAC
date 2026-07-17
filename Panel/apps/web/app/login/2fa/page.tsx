@@ -21,7 +21,7 @@ export default function TwoFactorPage() {
     const { error } = await authClient.twoFactor.verifyTotp({ code, trustDevice: false });
     setPending(false);
     if (error) {
-      toast.error(error.message ?? "Ungültiger Zwei-Faktor-Code");
+      toast.error(error.message ?? "Invalid two-factor code");
       return;
     }
     router.push("/dashboard");
@@ -29,11 +29,11 @@ export default function TwoFactorPage() {
 
   return (
     <AuthCard
-      title="Zwei-Faktor-Code"
-      description="Gib den 6-stelligen Code aus deiner Authenticator-App ein"
+      title="Two-factor code"
+      description="Enter the 6-digit code from your authenticator app"
       footer={
         <Link href="/login/recovery" className="text-primary hover:underline">
-          Kein Zugriff auf deine Authenticator-App?
+          Lost access to your authenticator app?
         </Link>
       }
     >
@@ -46,7 +46,7 @@ export default function TwoFactorPage() {
           </InputOTPGroup>
         </InputOTP>
         <Button type="submit" className="w-full rounded-none" disabled={code.length !== 6 || pending}>
-          {pending ? "Wird geprüft…" : "Bestätigen"}
+          {pending ? "Checking…" : "Confirm"}
         </Button>
       </form>
     </AuthCard>

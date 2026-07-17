@@ -44,7 +44,7 @@ import type { License } from "@/lib/types";
 
 const mainNav = [
   { title: "Dashboard", url: "/dashboard", icon: LayoutDashboard },
-  { title: "Einlösen", url: "/dashboard/redeem", icon: Gift },
+  { title: "Redeem", url: "/dashboard/redeem", icon: Gift },
   { title: "Download", url: "/dashboard/download", icon: Download },
   { title: "Models", url: "/dashboard/models", icon: Drama },
   { title: "Shop", url: "/dashboard/shop", icon: ShoppingCart },
@@ -60,10 +60,10 @@ const communicationNav = [
 
 const adminNav = [
   { title: "Admin-Dashboard", url: "/dashboard/admin", icon: LayoutDashboard },
-  { title: "Benutzer", url: "/dashboard/admin/users", icon: Users },
+  { title: "Users", url: "/dashboard/admin/users", icon: Users },
   { title: "Server", url: "/dashboard/admin/servers", icon: Server },
-  { title: "Versionen", url: "/dashboard/admin/versions", icon: Tag },
-  { title: "Lizenzen", url: "/dashboard/admin/licenses", icon: ShieldUser },
+  { title: "Versions", url: "/dashboard/admin/versions", icon: Tag },
+  { title: "Licenses", url: "/dashboard/admin/licenses", icon: ShieldUser },
   { title: "Redemption-Keys", url: "/dashboard/admin/redemption-keys", icon: KeyRound },
   { title: "Tickets", url: "/dashboard/admin/tickets", icon: Ticket },
   { title: "Coupons", url: "/dashboard/admin/coupons", icon: TicketPercent },
@@ -72,16 +72,16 @@ const adminNav = [
 function buildServerNavItems(license: License) {
   const base = `/dashboard/server/${license.id}`;
   return [
-    { title: "Übersicht", url: base, icon: LayoutDashboard },
-    { title: "Spieler", url: `${base}/players`, icon: Users },
-    { title: "Karte", url: `${base}/map`, icon: Map },
+    { title: "Overview", url: base, icon: LayoutDashboard },
+    { title: "Players", url: `${base}/players`, icon: Users },
+    { title: "Map", url: `${base}/map`, icon: Map },
     { title: "Multistream", url: `${base}/multistream`, icon: ScreenShare },
     { title: "Bans", url: `${base}/bans`, icon: Ban },
-    { title: "Konfiguration", url: `${base}/configuration`, icon: Settings },
+    { title: "Configuration", url: `${base}/configuration`, icon: Settings },
     { title: "Lookup", url: `${base}/lookup`, icon: Search },
     { title: "Admins", url: `${base}/admins`, icon: ShieldUser },
     { title: "Logs", url: `${base}/logs`, icon: FileText },
-    { title: "Konsole", url: `${base}/console`, icon: Terminal },
+    { title: "Console", url: `${base}/console`, icon: Terminal },
   ];
 }
 
@@ -112,7 +112,7 @@ export function AppSidebar(props: React.ComponentProps<typeof Sidebar>) {
               </div>
               <div className="grid flex-1 text-left text-sm leading-tight">
                 <span className="truncate font-semibold">Wails Panel</span>
-                <span className="truncate text-xs text-muted-foreground">Kundenbereich</span>
+                <span className="truncate text-xs text-muted-foreground">Customer area</span>
               </div>
             </SidebarMenuButton>
           </SidebarMenuItem>

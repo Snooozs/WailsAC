@@ -27,19 +27,19 @@ function ServerRow({ license }: { license: License }) {
         </div>
         <div className="flex items-center gap-6 text-sm">
           <div>
-            <p className="text-muted-foreground">Spieler</p>
+            <p className="text-muted-foreground">Players</p>
             <p className="tabular-nums">{info?.playerCount ?? 0} / {info?.maxSlots ?? "–"}</p>
           </div>
           <div>
-            <p className="text-muted-foreground">Lizenz</p>
+            <p className="text-muted-foreground">License</p>
             <TierBadge tier={license.licenseType} />
           </div>
           <div>
-            <p className="text-muted-foreground">Läuft ab</p>
-            <p>{license.expiresAt ? formatDate(license.expiresAt) : "Nie"}</p>
+            <p className="text-muted-foreground">Expires</p>
+            <p>{license.expiresAt ? formatDate(license.expiresAt) : "Never"}</p>
           </div>
           <Button size="sm" variant="outline" className="rounded-none" nativeButton={false} render={<Link href={`/dashboard/server/${license.id}`} />}>
-            Verwalten <ArrowRight className="size-4" />
+            Manage <ArrowRight className="size-4" />
           </Button>
         </div>
       </CardContent>
@@ -52,7 +52,7 @@ export default function ServerListPage() {
 
   return (
     <div className="flex flex-1 flex-col">
-      <PageHeader title="Server" description="Alle Server, die mit deinem Account verknüpft sind" />
+      <PageHeader title="Servers" description="All servers linked to your account" />
       <div className="flex-1 space-y-3 p-4 md:p-6">
         {isLoading
           ? Array.from({ length: 3 }).map((_, i) => <Skeleton key={i} className="h-24" />)

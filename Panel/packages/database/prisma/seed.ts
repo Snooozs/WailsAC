@@ -120,7 +120,7 @@ async function main() {
           licenseId: license.id,
           severity: pick(["info", "warning", "detection", "critical"] as const),
           category: pick(["Detection", "Auth", "Connection", "System"]),
-          message: `${pick(DETECTION_TYPES)} check ausgeführt`,
+          message: `${pick(DETECTION_TYPES)} check executed`,
           createdAt: daysAgo(14),
         },
       });

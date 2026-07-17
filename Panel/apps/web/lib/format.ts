@@ -1,12 +1,12 @@
 import { format, formatDistanceToNow } from "date-fns";
-import { de } from "date-fns/locale";
+import { enUS } from "date-fns/locale";
 
 export function formatDate(iso: string): string {
-  return format(new Date(iso), "dd.MM.yyyy HH:mm", { locale: de });
+  return format(new Date(iso), "MMM d, yyyy HH:mm", { locale: enUS });
 }
 
 export function formatRelative(iso: string): string {
-  return formatDistanceToNow(new Date(iso), { addSuffix: true, locale: de });
+  return formatDistanceToNow(new Date(iso), { addSuffix: true, locale: enUS });
 }
 
 export function formatPlaytime(minutes: number): string {
@@ -17,7 +17,7 @@ export function formatPlaytime(minutes: number): string {
 }
 
 export function formatNumber(value: number): string {
-  return new Intl.NumberFormat("de-DE").format(value);
+  return new Intl.NumberFormat("en-US").format(value);
 }
 
 export function maskIdentifier(value: string): string {

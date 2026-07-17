@@ -53,15 +53,15 @@ export function CheckoutDialog({ open, onOpenChange, planId, planLabel, priceEur
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent>
         <DialogHeader>
-          <DialogTitle>{planLabel} kaufen</DialogTitle>
-          <DialogDescription>{priceEur.toFixed(2)} € — Bezahlung per Krypto über Heleket.</DialogDescription>
+          <DialogTitle>Buy {planLabel}</DialogTitle>
+          <DialogDescription>{priceEur.toFixed(2)} € — pay with cryptocurrency through Heleket.</DialogDescription>
         </DialogHeader>
 
         {!invoice && (
           <div className="space-y-4">
             <Select value={currencyId} onValueChange={(value) => setCurrencyId(value ?? "")}>
               <SelectTrigger className="w-full rounded-none">
-                <SelectValue placeholder="Zahlungswährung wählen" />
+                <SelectValue placeholder="Select payment currency" />
               </SelectTrigger>
               <SelectContent>
                 {plans?.currencies.map((c) => (
@@ -83,15 +83,15 @@ export function CheckoutDialog({ open, onOpenChange, planId, planLabel, priceEur
                       onError: (error) =>
                         toast.error(
                           error.message === "payments_not_configured"
-                            ? "Zahlungsanbieter noch nicht konfiguriert"
-                            : "Zahlung konnte nicht erstellt werden"
+                            ? "The payment provider is not configured yet"
+                            : "The payment could not be created"
                         ),
                     }
                   )
                 }
               >
                 {createCheckout.isPending && <Loader2 className="size-4 animate-spin" />}
-                Zahlung erstellen
+                Create payment
               </Button>
             </DialogFooter>
           </div>
@@ -101,20 +101,20 @@ export function CheckoutDialog({ open, onOpenChange, planId, planLabel, priceEur
           <div className="space-y-3 text-sm">
             {invoice.addressQrCode && (
               // eslint-disable-next-line @next/next/no-img-element
-              <img src={invoice.addressQrCode} alt="Zahlungs-QR-Code" className="mx-auto size-48" />
+              <img src={invoice.addressQrCode} alt="Payment QR code" className="mx-auto size-48" />
             )}
             <div className="space-y-1">
-              <p className="text-muted-foreground">Adresse</p>
+              <p className="text-muted-foreground">Address</p>
               <p className="break-all font-mono text-xs">{invoice.address}</p>
             </div>
             <div className="flex justify-between">
-              <span className="text-muted-foreground">Betrag</span>
+              <span className="text-muted-foreground">Amount</span>
               <span className="font-mono">
                 {invoice.payerAmount} {invoice.payerCurrency}
               </span>
             </div>
             <div className="flex items-center gap-2 text-muted-foreground">
-              <Loader2 className="size-4 animate-spin" /> Warte auf Zahlungseingang…
+              <Loader2 className="size-4 animate-spin" /> Waiting for payment…
             </div>
           </div>
         )}
@@ -122,7 +122,7 @@ export function CheckoutDialog({ open, onOpenChange, planId, planLabel, priceEur
         {status.data?.status === "paid" && (
           <div className="flex flex-col items-center gap-2 py-4 text-center">
             <CheckCircle2 className="size-10 text-emerald-500" />
-            <p className="font-medium">Zahlung erhalten</p>
+            <p className="font-medium">Payment received</p>
             {status.data.deliveredLicenseKey && (
               <p className="break-all font-mono text-xs text-muted-foreground">{status.data.deliveredLicenseKey}</p>
             )}
@@ -132,7 +132,7 @@ export function CheckoutDialog({ open, onOpenChange, planId, planLabel, priceEur
         {status.data?.status === "failed" && (
           <div className="flex flex-col items-center gap-2 py-4 text-center">
             <XCircle className="size-10 text-destructive" />
-            <p className="font-medium">Zahlung fehlgeschlagen</p>
+            <p className="font-medium">Payment failed</p>
           </div>
         )}
       </DialogContent>

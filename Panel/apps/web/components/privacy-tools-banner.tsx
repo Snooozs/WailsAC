@@ -48,21 +48,21 @@ const tools: PrivacyTool[] = [
   },
   {
     name: "KeePassXC",
-    description: "Lokaler Passwortmanager",
+    description: "Local password manager",
     href: "https://keepassxc.org/",
     logoSrc: "https://raw.githubusercontent.com/keepassxreboot/keepassxc/develop/share/branding/scalable/keepassxc.svg",
     accentClassName: "bg-[#64b5f6]",
   },
   {
     name: "Disroot",
-    description: "Datensparsame Online-Dienste",
+    description: "Privacy-friendly online services",
     href: "https://disroot.org/",
     logoSrc: "https://git.fosscommunity.in/disroot/assests/raw/branch/master/d.svg",
     accentClassName: "bg-[#8d7bd8]",
   },
   {
     name: "GrapheneOS",
-    description: "Sicheres mobiles Betriebssystem",
+    description: "Secure mobile operating system",
     href: "https://grapheneos.org/",
     logoSrc: "https://raw.githubusercontent.com/GrapheneOS/branding-extra/main/simple_centered.svg",
     accentClassName: "bg-[#e5e5e5]",
@@ -103,7 +103,7 @@ export function PrivacyToolsBanner({ compact = false, inline = false }: PrivacyT
               target="_blank"
               rel="noopener noreferrer nofollow"
               className="relative flex h-8 min-w-31 items-center gap-1.5 overflow-hidden border border-zinc-800 bg-zinc-950 px-2 text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-              aria-label={`${tool.name} – offizielle Website in einem neuen Tab öffnen`}
+              aria-label={`${tool.name} — open the official website in a new tab`}
             >
               <span className={`absolute inset-y-0 left-0 w-0.5 ${tool.accentClassName}`} aria-hidden="true" />
               <span className="flex size-5 shrink-0 items-center justify-center bg-black p-0.5">
@@ -118,8 +118,8 @@ export function PrivacyToolsBanner({ compact = false, inline = false }: PrivacyT
             type="button"
             onClick={dismiss}
             className="inline-flex size-7 shrink-0 items-center justify-center rounded-sm text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-            aria-label="Privacy-Empfehlungen ausblenden"
-            title="Ausblenden"
+            aria-label="Hide privacy recommendations"
+            title="Hide"
           >
             <X className="size-3.5" aria-hidden="true" />
           </button>
@@ -139,15 +139,15 @@ export function PrivacyToolsBanner({ compact = false, inline = false }: PrivacyT
             Free the Internet!
           </h2>
           <p className={`mt-0.5 truncate text-muted-foreground ${compact ? "text-[10px]" : "text-[11px]"}`}>
-            Eine Gesellschaft, die Freiheit für Sicherheit aufgibt, verliert am Ende beides.
+            A society that gives up freedom for security ultimately loses both.
           </p>
         </div>
         <button
           type="button"
           onClick={dismiss}
           className={`inline-flex shrink-0 items-center justify-center rounded-sm text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${compact ? "size-6" : "size-7"}`}
-          aria-label="Privacy-Empfehlungen ausblenden"
-          title="Ausblenden"
+          aria-label="Hide privacy recommendations"
+          title="Hide"
         >
           <X className={compact ? "size-3.5" : "size-4"} aria-hidden="true" />
         </button>
@@ -160,7 +160,7 @@ export function PrivacyToolsBanner({ compact = false, inline = false }: PrivacyT
             target="_blank"
             rel="noopener noreferrer nofollow"
             className={`relative flex items-center overflow-hidden border border-zinc-800 bg-zinc-950 text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${compact ? "min-h-[4.5rem] gap-2.5 px-3 py-2" : "min-h-24 gap-3.5 px-4 py-3"}`}
-            aria-label={`${tool.name} – offizielle Website in einem neuen Tab öffnen`}
+            aria-label={`${tool.name} — open the official website in a new tab`}
           >
             <span className={`absolute inset-y-0 left-0 ${compact ? "w-0.5" : "w-1"} ${tool.accentClassName}`} aria-hidden="true" />
             <span className={`absolute -right-3 select-none font-black tracking-tighter text-white/[0.035] ${compact ? "-top-3 text-4xl" : "-top-5 text-5xl"}`} aria-hidden="true">

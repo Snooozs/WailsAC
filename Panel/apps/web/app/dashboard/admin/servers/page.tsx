@@ -24,7 +24,7 @@ function ServerCard({ license }: { license: License }) {
         </div>
         <p className="font-mono text-xs text-muted-foreground">{license.serverIp}</p>
         <div className="flex justify-between text-sm text-muted-foreground">
-          <span>Spieler</span>
+          <span>Players</span>
           <span className="tabular-nums text-foreground">
             {info?.playerCount ?? 0} / {info?.maxSlots ?? "–"}
           </span>
@@ -45,24 +45,24 @@ function ServerHealthSection() {
   return (
     <Card>
       <CardHeader>
-        <CardTitle>Server-Status</CardTitle>
+        <CardTitle>Server Status</CardTitle>
       </CardHeader>
       <CardContent className="space-y-4">
         <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
-          <StatCard label="Server gesamt" icon={Server} value={overview?.total ?? 0} isLoading={isLoading} />
+          <StatCard label="Total servers" icon={Server} value={overview?.total ?? 0} isLoading={isLoading} />
           <StatCard
-            label="Auf aktuellster Version"
+            label="On latest version"
             icon={CheckCircle2}
             value={overview?.onLatest ?? 0}
-            hint={overview ? `${overview.outdated} veraltet · v${overview.latestVersion ?? "–"} aktuell` : undefined}
+            hint={overview ? `${overview.outdated} outdated · v${overview.latestVersion ?? "–"} current` : undefined}
             isLoading={isLoading}
           />
-          <StatCard label="Alle Checks bestanden" icon={ShieldCheck} value={overview?.allPassed ?? 0} isLoading={isLoading} />
+          <StatCard label="All checks passed" icon={ShieldCheck} value={overview?.allPassed ?? 0} isLoading={isLoading} />
           <StatCard
-            label="Mit Fehlern"
+            label="With failures"
             icon={ShieldX}
             value={overview?.failing ?? 0}
-            hint={overview && overview.failing > 0 ? "Details in der Tabelle" : undefined}
+            hint={overview && overview.failing > 0 ? "Details in the table" : undefined}
             isLoading={isLoading}
           />
         </div>
@@ -77,8 +77,8 @@ function ServerHealthSection() {
                   <TableHead>Server</TableHead>
                   <TableHead>Version</TableHead>
                   <TableHead>Checks</TableHead>
-                  <TableHead>Spieler</TableHead>
-                  <TableHead>Zuletzt aktiv</TableHead>
+                  <TableHead>Players</TableHead>
+                  <TableHead>Last active</TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody>
@@ -88,7 +88,7 @@ function ServerHealthSection() {
                     className="cursor-pointer"
                     onClick={() => router.push(`/dashboard/server/${server.licenseId}`)}
                   >
-                    <TableCell className="font-medium">{server.serverName ?? "Unbekannter Server"}</TableCell>
+                    <TableCell className="font-medium">{server.serverName ?? "Unknown server"}</TableCell>
                     <TableCell>
                       <div className="flex items-center gap-2">
                         <span className="text-muted-foreground">{server.version ?? "–"}</span>
@@ -105,7 +105,7 @@ function ServerHealthSection() {
                 {overview?.servers.length === 0 && (
                   <TableRow>
                     <TableCell colSpan={5} className="text-center text-muted-foreground">
-                      Noch keine Server gemeldet.
+                      No servers have reported yet.
                     </TableCell>
                   </TableRow>
                 )}
@@ -123,7 +123,7 @@ export default function AdminServersPage() {
 
   return (
     <div className="flex-1 space-y-6 p-4 md:p-6">
-      <PageHeader title="Server (global)" description="Monitoring über alle Kundenserver" />
+      <PageHeader title="Servers (global)" description="Monitor all customer servers" />
       <ServerHealthSection />
       {isLoading ? (
         <Skeleton className="h-64 w-full" />

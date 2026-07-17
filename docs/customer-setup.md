@@ -1,85 +1,81 @@
-# Wails Anticheat — Einrichtung (Kunden)
+# Wails Anti-Cheat — Customer Setup
 
-Diese Anleitung richtet sich an Kunden, die das fertige, obfuskierte Wails-Anticheat-Paket
-(`Wails`-Ordner als ZIP) erhalten haben. Es gibt **keine Convars** und keine Config-Dateien zu
-bearbeiten — alles Nötige wird im Web-Dashboard eingestellt.
+This guide is for customers who received the finished, obfuscated Wails anti-cheat package
+(the `Wails` directory as a ZIP file). There are **no convars** or configuration files to edit;
+everything required is configured in the web dashboard.
 
-## Voraussetzungen
+## Requirements
 
-- Ein FiveM-Server (FXServer, Artefakt-Version **14317 oder neuer**).
-- **OneSync aktiviert** (`set onesync on` in der `server.cfg`). Der Anticheat liest den Spielerzustand
-  server-autoritativ über OneSync — ohne OneSync funktioniert er nicht.
-- Ein Wails-Konto mit einer eingelösten Lizenz (siehe „Lizenz einlösen" unten).
+- A FiveM server (FXServer artifact version **14317 or newer**).
+- **OneSync enabled** (`set onesync on` in `server.cfg`). The anti-cheat reads authoritative player
+  state through OneSync and will not work without it.
+- A Wails account with a redeemed license (see “Redeem a license” below).
 
-## 1. Lizenz einlösen
+## 1. Redeem a license
 
-1. Im Dashboard einloggen und unter **Einlösen** deinen Redemption-Code eingeben.
-2. Es wird eine Lizenz für deinen Server erstellt.
+1. Sign in to the dashboard and enter your redemption code under **Redeem**.
+2. A license is created for your server.
 
-## 2. Server-IP im Panel eintragen (wichtig!)
+## 2. Enter the server IP in the panel (important)
 
-Der Anticheat authentifiziert sich **allein über die IP deines Servers** — kein Key, kein Secret.
-Damit die Verbindung zustande kommt, muss die öffentliche IP deines FXServers exakt an der Lizenz
-hinterlegt sein:
+The anti-cheat authenticates **only through your server's IP address**—there is no key or secret.
+The public IP of your FXServer must exactly match the IP stored on the license:
 
-1. Im Dashboard zu deiner Lizenz → **Server-Details** → **Server-IP** die IP deines Servers
-   eintragen (nur die IP, **ohne Port**).
-2. Falls du die IP nicht kennst: Ressource einmal starten (Schritt 3). In der Server-Konsole
-   druckt der Anticheat bei fehlender Zuordnung die erkannte IP mit — genau diese ins Panel
-   eintragen.
+1. In the dashboard, open your license and go to **Server Details** → **Server IP**. Enter your
+   server's IP address only, **without a port**.
+2. If you do not know the IP, start the resource once (step 3). When no matching license exists,
+   the anti-cheat prints the detected IP in the server console. Enter that exact IP in the panel.
 
-> Solange keine Lizenz mit passender IP existiert, verbindet sich der Anticheat bewusst **nicht**
-> (Schutz gegen Hijacking). Es gibt kein automatisches Binden.
+> The anti-cheat intentionally does **not** connect until a license with the matching IP exists.
+> This protects against hijacking. There is no automatic binding.
 
-## 3. Ressource installieren
+## 3. Install the resource
 
-1. Den `Wails`-Ordner nach `resources/` deines Servers kopieren.
-2. In die `server.cfg` eintragen:
+1. Copy the `Wails` directory into your server's `resources/` directory.
+2. Add this to `server.cfg`:
    ```
    ensure Wails
    ```
-3. Server starten (oder `ensure Wails` in der Live-Konsole).
+3. Start the server, or run `ensure Wails` in the live console.
 
-Bei Erfolg erscheint in der Konsole ein Banner:
+When the connection succeeds, a banner appears in the console:
 
 ```
 ==============================================
   WAILS ANTICHEAT   v1.0.0   * Protected
-  Server:     Mein FiveM Server
+  Server:     My FiveM Server
   Detections: 17 active
 ==============================================
 ```
 
-Sieht du stattdessen keine Verbindung, siehe **Fehlerbehebung** unten.
+If the resource does not connect, see **Troubleshooting** below.
 
-## Was danach automatisch läuft
+## What happens automatically
 
-- **Detections** werden zentral im Dashboard pro Lizenz an-/ausgeschaltet — keine lokale Config.
-- **Bans:** Gebannte Spieler werden bereits beim Verbindungsaufbau abgewiesen und können nicht
-  einfach rejoinen. Bans/Unbans verwaltest du im Dashboard.
-- **Auto-Update:** Der Anticheat hält sich selbst aktuell. Sobald eine neue Version bereitsteht,
-  lädt er sie beim Serverstart, überschreibt seine eigenen Dateien und startet sich neu — du musst
-  nichts manuell aktualisieren.
-- **Live-Status:** Verbundene Spieler, Positionen (Karte), Bans und Logs siehst du live im
-  Dashboard. Der Server-Status (Version aktuell? Health-Checks bestanden?) erscheint ebenfalls im
-  Dashboard.
+- **Detections** are enabled or disabled per license in the dashboard. There is no local config.
+- **Bans:** Banned players are rejected during connection and cannot simply rejoin. Manage bans
+  and unbans in the dashboard.
+- **Automatic updates:** The anti-cheat keeps itself current. When a new version is available, it
+  downloads it during server startup, replaces its own files, and restarts itself. No manual update
+  is required.
+- **Live status:** Connected players, locations on the map, bans, and logs appear live in the
+  dashboard. The dashboard also shows whether the server is current and whether health checks pass.
 
-## Fehlerbehebung
+## Troubleshooting
 
-- **„no_license_for_ip" / keine Verbindung:** Die IP deines Servers ist nicht (korrekt) im Panel
-  hinterlegt. Die in der Konsole gedruckte IP an der Lizenz unter **Server-Details** eintragen.
-- **Kein Banner / „Could not reach the license server":** Der Server erreicht den Wails-Backend-
-  Endpunkt nicht (Firewall/Netzwerk). Ausgehende Verbindungen zum Wails-Backend erlauben.
-- **Anticheat verbindet, aber Spielerdaten/Karte bleiben leer:** OneSync ist nicht aktiviert
-  (`set onesync on`).
-- **Lizenz gesperrt:** Wird eine Manipulation am Auth-/Ingress-Pfad erkannt, wird die Lizenz
-  automatisch gesperrt. Melde dich beim Support, wenn du das für einen Fehlalarm hältst (z. B.
-  nach einem echten Server-IP-Wechsel — dann muss die neue IP neu hinterlegt und die Sperre
-  aufgehoben werden).
+- **`no_license_for_ip` / no connection:** The server IP is missing or incorrect in the panel.
+  Enter the IP printed in the console under **Server Details** for the license.
+- **No banner / `Could not reach the license server`:** The server cannot reach the Wails backend.
+  Allow outbound network connections to the Wails backend.
+- **The anti-cheat connects, but player data or the map remain empty:** OneSync is not enabled.
+  Add `set onesync on` to `server.cfg`.
+- **License suspended:** The license is suspended automatically when tampering with the
+  authentication or ingress path is detected. Contact support if you believe this is a false
+  positive—for example, after a legitimate server IP change. The new IP must be stored and the
+  suspension removed.
 
-## Hinweise
+## Notes
 
-- Der Anticheat läuft **standalone** (kein ESX/QBCore nötig).
-- Es ist **keine** manuelle Aktualisierung nötig; die Version im Panel und die laufende Version
-  werden automatisch abgeglichen.
-- Support & neue Redemption-Codes über das Dashboard bzw. deinen Wails-Ansprechpartner.
+- The anti-cheat runs **standalone**; ESX and QBCore are not required.
+- Manual updates are **not** required. The panel and running versions are synchronized automatically.
+- Use the dashboard or contact your Wails representative for support and new redemption codes.

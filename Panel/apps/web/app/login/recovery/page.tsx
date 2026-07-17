@@ -21,14 +21,14 @@ export default function RecoveryPage() {
     const { error } = await authClient.twoFactor.verifyBackupCode({ code, trustDevice: false });
     setPending(false);
     if (error) {
-      toast.error(error.message ?? "Ungültiger Backup-Code");
+      toast.error(error.message ?? "Invalid backup code");
       return;
     }
     router.push("/dashboard");
   }
 
   return (
-    <AuthCard title="Backup-Code einlösen" description="Gib einen deiner gespeicherten Backup-Codes ein">
+    <AuthCard title="Use a backup code" description="Enter one of your saved backup codes">
       <form className="space-y-4" onSubmit={handleSubmit}>
         <div className="space-y-2">
           <Label>Backup-Code</Label>
@@ -41,7 +41,7 @@ export default function RecoveryPage() {
           />
         </div>
         <Button type="submit" className="w-full rounded-none" disabled={pending}>
-          {pending ? "Wird geprüft…" : "Einlösen"}
+          {pending ? "Checking…" : "Use code"}
         </Button>
       </form>
     </AuthCard>

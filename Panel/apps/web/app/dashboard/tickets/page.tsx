@@ -17,11 +17,11 @@ export default function TicketsPage() {
   return (
     <div className="flex-1 space-y-4 p-4 md:p-6">
       <PageHeader
-        title="Support-Tickets"
-        description="Fragen und Probleme mit dem Wails-Support klären"
+        title="Support tickets"
+        description="Resolve questions and issues with Wails support"
         actions={
           <Button className="rounded-none">
-            <Plus className="size-4" /> Neues Ticket
+            <Plus className="size-4" /> New ticket
           </Button>
         }
       />
@@ -37,7 +37,7 @@ export default function TicketsPage() {
                   <div className="min-w-0">
                     <p className="truncate font-medium">{ticket.title}</p>
                     <p className="text-xs text-muted-foreground">
-                      {ticket.messages.length} Nachrichten · zuletzt aktualisiert {formatRelative(ticket.updatedAt)}
+                      {ticket.messages.length} messages · last updated {formatRelative(ticket.updatedAt)}
                     </p>
                   </div>
                   <TicketStatusBadge status={ticket.status} />

@@ -1,5 +1,5 @@
 // Creates a one-time redemption code for a given license type. Paste the printed code into
-// the Panel's "Lizenz einlösen" page (/dashboard/redeem) while logged in.
+// the Panel's "Redeem License" page (/dashboard/redeem) while logged in.
 //
 // Usage: npm run create-redemption-key --workspace=@wails/database -- LIFETIME [durationDays]
 

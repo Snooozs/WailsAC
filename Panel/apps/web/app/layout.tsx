@@ -16,7 +16,7 @@ const jetbrainsMono = JetBrains_Mono({
 
 export const metadata: Metadata = {
   title: "Wails Panel",
-  description: "Wails Anticheat – Server- und Lizenzverwaltung",
+  description: "Wails Anti-Cheat – Server and license management",
 };
 
 export default function RootLayout({

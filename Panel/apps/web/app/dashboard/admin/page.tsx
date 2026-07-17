@@ -27,12 +27,12 @@ function SystemMetricsCard() {
       </CardHeader>
       <CardContent className="space-y-4">
         {!metrics ? (
-          <p className="text-sm text-muted-foreground">Lade…</p>
+          <p className="text-sm text-muted-foreground">Loading…</p>
         ) : (
           <>
             <div className="space-y-1">
               <div className="flex justify-between text-xs text-muted-foreground">
-                <span>CPU ({metrics.cpu.cores} Kerne)</span>
+                <span>CPU ({metrics.cpu.cores} cores)</span>
                 <span>{metrics.cpu.percent}%</span>
               </div>
               <Progress value={metrics.cpu.percent} className="h-1.5 rounded-none" />
@@ -58,8 +58,8 @@ function SystemMetricsCard() {
               </div>
             )}
             <div className="flex justify-between text-xs text-muted-foreground">
-              <span>Netzwerk</span>
-              <span>{metrics.network.available ? `↓${metrics.network.inKBs} / ↑${metrics.network.outKBs} KB/s` : "n/v"}</span>
+              <span>Network</span>
+              <span>{metrics.network.available ? `↓${metrics.network.inKBs} / ↑${metrics.network.outKBs} KB/s` : "n/a"}</span>
             </div>
             <div className="flex justify-between text-xs text-muted-foreground">
               <span>Uptime</span>
@@ -80,16 +80,16 @@ function QuickActionsCard() {
       </CardHeader>
       <CardContent className="space-y-2">
         <Button variant="outline" className="w-full justify-start rounded-none" nativeButton={false} render={<Link href="/dashboard/admin/users" />}>
-          <Users className="size-4" /> Benutzer verwalten
+          <Users className="size-4" /> Manage users
         </Button>
         <Button variant="outline" className="w-full justify-start rounded-none" nativeButton={false} render={<Link href="/dashboard/admin/redemption-keys" />}>
-          <KeyRound className="size-4" /> Redemption-Keys generieren
+          <KeyRound className="size-4" /> Generate redemption keys
         </Button>
         <Button variant="outline" className="w-full justify-start rounded-none" nativeButton={false} render={<Link href="/dashboard/admin/tickets" />}>
-          <Ticket className="size-4" /> Support-Warteschlange
+          <Ticket className="size-4" /> Support queue
         </Button>
         <Button variant="outline" className="w-full justify-start rounded-none" nativeButton={false} render={<Link href="/dashboard/admin/coupons" />}>
-          <Gift className="size-4" /> Coupons verwalten
+          <Gift className="size-4" /> Manage coupons
         </Button>
       </CardContent>
     </Card>
@@ -106,16 +106,16 @@ export default function AdminOverviewPage() {
 
   return (
     <div className="flex-1 space-y-6 p-4 md:p-6">
-      <PageHeader title="Admin-Dashboard" description="Globale Übersicht über alle Kunden, Server und Lizenzen" />
+      <PageHeader title="Admin Dashboard" description="Global overview of all customers, servers, and licenses" />
       <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
         <StatCard label="Server (global)" icon={Server} value={licenses?.length ?? 0} isLoading={licensesLoading} />
         <StatCard label="Server online" icon={ShieldUser} value={stats?.onlineServers ?? 0} isLoading={statsLoading} />
-        <StatCard label="Registrierte Nutzer" icon={Users} value={users?.length ?? 0} isLoading={usersLoading} />
-        <StatCard label="Offene Tickets" icon={Ticket} value={openTickets} isLoading={ticketsLoading} />
+        <StatCard label="Registered users" icon={Users} value={users?.length ?? 0} isLoading={usersLoading} />
+        <StatCard label="Open tickets" icon={Ticket} value={openTickets} isLoading={ticketsLoading} />
       </div>
       <div className="grid gap-4 sm:grid-cols-2">
-        <StatCard label="Bans heute (global)" icon={Ban} value={stats?.totalBansToday ?? 0} isLoading={statsLoading} />
-        <StatCard label="Gesperrte Lizenzen" icon={Ban} value={licenses?.filter((l) => l.isBanned).length ?? 0} isLoading={licensesLoading} />
+        <StatCard label="Bans today (global)" icon={Ban} value={stats?.totalBansToday ?? 0} isLoading={statsLoading} />
+        <StatCard label="Suspended licenses" icon={Ban} value={licenses?.filter((l) => l.isBanned).length ?? 0} isLoading={licensesLoading} />
       </div>
       <div className="grid gap-4 md:grid-cols-2">
         <SystemMetricsCard />

@@ -31,7 +31,7 @@ export default function ConsolePage() {
     if (!trimmed) return;
     executeCommand.mutate(trimmed, {
       onSuccess: () => setCommand(""),
-      onError: () => toast.error("Befehl konnte nicht gesendet werden"),
+      onError: () => toast.error("Could not send command"),
     });
   }
 
@@ -44,13 +44,13 @@ export default function ConsolePage() {
 
   return (
     <div className="flex-1 space-y-4 p-4 md:p-6">
-      <PageHeader title="Live-Konsole" description="Server- und Anticheat-Log-Stream, live über WebSocket" />
+      <PageHeader title="Live Console" description="Live server and anti-cheat logs over WebSocket" />
       <Card className="p-0">
         <CardContent className="p-0">
           <div ref={scrollRef} className="h-[28rem] overflow-y-auto bg-black/40 p-4 font-mono text-xs leading-relaxed">
             {isLoading && <Skeleton className="h-full w-full" />}
             {!isLoading && ordered.length === 0 && (
-              <p className="text-muted-foreground">Noch keine Logs für diesen Server.</p>
+              <p className="text-muted-foreground">No logs for this server yet.</p>
             )}
             {ordered.map((log) => (
               <div key={log.id} className={COLORS[log.severity]}>
@@ -62,7 +62,7 @@ export default function ConsolePage() {
           </div>
           <div className="border-t p-3">
             <Input
-              placeholder="Befehl eingeben und Enter drücken…"
+              placeholder="Enter a command and press Enter…"
               className="rounded-none font-mono"
               value={command}
               onChange={(e) => setCommand(e.target.value)}

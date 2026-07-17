@@ -49,10 +49,10 @@ export function CommandPalette() {
   }
 
   return (
-    <CommandDialog open={open} onOpenChange={setOpen} title="Schnellsuche" description="Navigiere durchs Panel">
-      <CommandInput placeholder="Seite, Server oder Aktion suchen…" />
+    <CommandDialog open={open} onOpenChange={setOpen} title="Quick search" description="Navigate the dashboard">
+      <CommandInput placeholder="Search for a page, server, or action…" />
       <CommandList>
-        <CommandEmpty>Keine Ergebnisse.</CommandEmpty>
+        <CommandEmpty>No results.</CommandEmpty>
         <CommandGroup heading="Navigation">
           <CommandItem onSelect={() => go("/dashboard")}>
             <LayoutDashboard /> Dashboard
@@ -61,13 +61,13 @@ export function CommandPalette() {
             <ShieldAlert /> Hall of Shame
           </CommandItem>
           <CommandItem onSelect={() => go("/dashboard/tickets")}>
-            <Ticket /> Support-Tickets
+            <Ticket /> Support tickets
           </CommandItem>
           <CommandItem onSelect={() => go("/dashboard/chat")}>
             <MessageSquare /> Chat
           </CommandItem>
           <CommandItem onSelect={() => go("/dashboard/redeem")}>
-            <Gift /> Key einlösen
+            <Gift /> Redeem key
           </CommandItem>
           <CommandItem onSelect={() => go("/dashboard/shop")}>
             <ShoppingCart /> Shop
@@ -76,16 +76,16 @@ export function CommandPalette() {
         <CommandSeparator />
         <CommandGroup heading="Admin">
           <CommandItem onSelect={() => go("/dashboard/admin/users")}>
-            <Users /> Benutzerverwaltung
+            <Users /> User management
           </CommandItem>
           <CommandItem onSelect={() => go("/dashboard/admin/licenses")}>
-            <Search /> Lizenzsuche
+            <Search /> License search
           </CommandItem>
         </CommandGroup>
         {licenses && licenses.length > 0 && (
           <>
             <CommandSeparator />
-            <CommandGroup heading="Deine Server">
+            <CommandGroup heading="Your servers">
               {licenses.map((license) => (
                 <CommandItem key={license.id} onSelect={() => go(`/dashboard/server/${license.id}`)}>
                   <Server /> {license.serverName}
@@ -93,7 +93,7 @@ export function CommandPalette() {
               ))}
             </CommandGroup>
             <CommandSeparator />
-            <CommandGroup heading="Schnellzugriff pro Server">
+            <CommandGroup heading="Server shortcuts">
               {licenses.slice(0, 3).map((license) => (
                 <CommandItem
                   key={`${license.id}-bans`}
@@ -108,7 +108,7 @@ export function CommandPalette() {
         <CommandSeparator />
         <CommandGroup heading="Account">
           <CommandItem onSelect={() => go("/dashboard/account")}>
-            <Settings /> Account-Einstellungen
+            <Settings /> Account settings
           </CommandItem>
         </CommandGroup>
       </CommandList>

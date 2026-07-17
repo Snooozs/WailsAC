@@ -45,10 +45,10 @@ export default function AdminUsersPage() {
 
   return (
     <div className="flex-1 space-y-4 p-4 md:p-6">
-      <PageHeader title="Benutzer" description={`${users?.length ?? 0} registrierte Accounts`} />
+      <PageHeader title="Users" description={`${users?.length ?? 0} registered accounts`} />
       <div className="relative max-w-sm">
         <Search className="absolute left-2.5 top-2.5 size-4 text-muted-foreground" />
-        <Input placeholder="Benutzername oder E-Mail…" className="rounded-none pl-8" value={search} onChange={(e) => setSearch(e.target.value)} />
+        <Input placeholder="Username or email…" className="rounded-none pl-8" value={search} onChange={(e) => setSearch(e.target.value)} />
       </div>
       {isLoading ? (
         <Skeleton className="h-96 w-full" />
@@ -57,12 +57,12 @@ export default function AdminUsersPage() {
           <Table>
             <TableHeader>
               <TableRow>
-                <TableHead>Benutzer</TableHead>
-                <TableHead>E-Mail</TableHead>
+                <TableHead>User</TableHead>
+                <TableHead>Email</TableHead>
                 <TableHead>2FA</TableHead>
-                <TableHead>Registriert</TableHead>
+                <TableHead>Registered</TableHead>
                 <TableHead>Status</TableHead>
-                <TableHead className="text-right">Aktion</TableHead>
+                <TableHead className="text-right">Action</TableHead>
               </TableRow>
             </TableHeader>
             <TableBody>
@@ -75,16 +75,16 @@ export default function AdminUsersPage() {
                     </span>
                   </TableCell>
                   <TableCell className="text-muted-foreground">{user.email}</TableCell>
-                  <TableCell>{user.totpEnabled ? "Aktiv" : "–"}</TableCell>
+                  <TableCell>{user.totpEnabled ? "Active" : "–"}</TableCell>
                   <TableCell className="text-muted-foreground">{formatDate(user.createdAt)}</TableCell>
                   <TableCell>
                     {user.isBanned ? (
                       <Badge variant="outline" className="rounded-none border-primary/50 text-primary">
-                        Gesperrt
+                        Suspended
                       </Badge>
                     ) : (
                       <Badge variant="outline" className="rounded-none border-emerald-500/40 text-emerald-500">
-                        Aktiv
+                        Active
                       </Badge>
                     )}
                   </TableCell>
@@ -106,21 +106,21 @@ export default function AdminUsersPage() {
                         <DropdownMenuItem
                           onClick={() => {
                             toggleAdmin.mutate(user.id);
-                            toast.success(user.isAdmin ? `${user.username} ist kein Admin mehr` : `${user.username} ist jetzt Admin`);
+                            toast.success(user.isAdmin ? `${user.username} is no longer an admin` : `${user.username} is now an admin`);
                           }}
                         >
-                          {user.isAdmin ? "Admin entfernen" : "Zu Admin machen"}
+                          {user.isAdmin ? "Remove admin" : "Make admin"}
                         </DropdownMenuItem>
                         <DropdownMenuItem
                           onClick={() => {
                             toggleBan.mutate(user.id);
-                            toast.success(user.isBanned ? `${user.username} entsperrt` : `${user.username} gesperrt`);
+                            toast.success(user.isBanned ? `${user.username} unsuspended` : `${user.username} suspended`);
                           }}
                         >
-                          {user.isBanned ? "Entsperren" : "Sperren"}
+                          {user.isBanned ? "Unsuspend" : "Suspend"}
                         </DropdownMenuItem>
                         <DropdownMenuItem variant="destructive" onClick={() => setDeleteTarget(user)}>
-                          Endgültig löschen
+                          Permanently delete
                         </DropdownMenuItem>
                       </DropdownMenuContent>
                     </DropdownMenu>
@@ -135,27 +135,27 @@ export default function AdminUsersPage() {
       <AlertDialog open={deleteTarget !== null} onOpenChange={(open) => !open && setDeleteTarget(null)}>
         <AlertDialogContent>
           <AlertDialogHeader>
-            <AlertDialogTitle>{deleteTarget?.username} endgültig löschen?</AlertDialogTitle>
+            <AlertDialogTitle>Permanently delete {deleteTarget?.username}?</AlertDialogTitle>
             <AlertDialogDescription>
-              Löscht den Account und alle zugehörigen Sessions, Tickets und API-Keys unwiderruflich. Nicht möglich, solange der
-              Nutzer noch Lizenzen besitzt.
+              Permanently deletes the account and all associated sessions, tickets, and API keys. This is not possible while the
+              user still owns licenses.
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
-            <AlertDialogCancel className="rounded-none">Abbrechen</AlertDialogCancel>
+            <AlertDialogCancel className="rounded-none">Cancel</AlertDialogCancel>
             <AlertDialogAction
               className="rounded-none"
               onClick={() => {
                 if (!deleteTarget) return;
                 deleteUser.mutate(deleteTarget.id, {
-                  onSuccess: () => toast.success(`${deleteTarget.username} gelöscht`),
+                  onSuccess: () => toast.success(`${deleteTarget.username} deleted`),
                   onError: (error) =>
-                    toast.error(error.message === "user_has_licenses" ? "Nutzer besitzt noch Lizenzen" : "Löschen fehlgeschlagen"),
+                    toast.error(error.message === "user_has_licenses" ? "User still owns licenses" : "Could not delete user"),
                 });
                 setDeleteTarget(null);
               }}
             >
-              Löschen
+              Delete
             </AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>

@@ -49,20 +49,20 @@ export default function ConfigurationPage() {
   return (
     <div className="flex-1 space-y-4 p-4 md:p-6">
       <PageHeader
-        title="Konfiguration"
-        description="Detections für diesen Server ein- und ausschalten"
+        title="Configuration"
+        description="Enable or disable detections for this server"
         actions={
           <Button
             className="rounded-none"
             disabled={updateConfiguration.isPending || isLoading}
             onClick={() =>
               updateConfiguration.mutate(state, {
-                onSuccess: () => toast.success("Konfiguration gespeichert"),
-                onError: () => toast.error("Speichern fehlgeschlagen"),
+                onSuccess: () => toast.success("Configuration saved"),
+                onError: () => toast.error("Could not save configuration"),
               })
             }
           >
-            {updateConfiguration.isPending ? "Speichert…" : "Speichern"}
+            {updateConfiguration.isPending ? "Saving…" : "Save"}
           </Button>
         }
       />

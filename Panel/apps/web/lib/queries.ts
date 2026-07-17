@@ -99,7 +99,7 @@ export function useToggleNativeWatch(licenseId: string) {
   return useMutation({
     mutationFn: (input: { serverId: number; enabled: boolean }) =>
       api.toggleNativeWatch({ licenseId, ...input }),
-    onError: () => toast.error("Native-Watcher konnte nicht umgeschaltet werden"),
+    onError: () => toast.error("Could not toggle native watcher"),
   });
 }
 

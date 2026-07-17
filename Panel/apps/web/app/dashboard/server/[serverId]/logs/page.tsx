@@ -13,10 +13,10 @@ import { useLogs } from "@/lib/queries";
 import type { ServerLog } from "@/lib/types";
 
 const TABS: { value: ServerLog["severity"] | "all"; label: string }[] = [
-  { value: "all", label: "Alle" },
+  { value: "all", label: "All" },
   { value: "detection", label: "Detections" },
-  { value: "warning", label: "Warnungen" },
-  { value: "critical", label: "Kritisch" },
+  { value: "warning", label: "Warnings" },
+  { value: "critical", label: "Critical" },
   { value: "info", label: "Info" },
 ];
 
@@ -27,7 +27,7 @@ export default function LogsPage() {
 
   return (
     <div className="flex-1 space-y-4 p-4 md:p-6">
-      <PageHeader title="Logs" description="System- und Anticheat-Ereignisse dieses Servers" />
+      <PageHeader title="Logs" description="System and anti-cheat events for this server" />
 
       <Tabs value={tab} onValueChange={(v) => setTab(v as ServerLog["severity"] | "all")}>
         <TabsList className="rounded-none">
@@ -57,7 +57,7 @@ export default function LogsPage() {
               </div>
             ))}
             {logs?.length === 0 && (
-              <p className="p-8 text-center text-sm text-muted-foreground">Keine Logs in dieser Kategorie.</p>
+              <p className="p-8 text-center text-sm text-muted-foreground">No logs in this category.</p>
             )}
           </CardContent>
         </Card>

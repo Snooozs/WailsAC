@@ -5,11 +5,11 @@ import { PublicInternetFreedomBanner } from "@/components/public-internet-freedo
 import { Button } from "@/components/ui/button";
 
 const LINKS = [
-  { href: "/", label: "Start" },
+  { href: "/", label: "Home" },
   { href: "/cheaters", label: "Hall of Shame" },
-  { href: "/shop", label: "Preise" },
-  { href: "/transparency", label: "Transparenz" },
-  { href: "/tos", label: "AGB" },
+  { href: "/shop", label: "Pricing" },
+  { href: "/transparency", label: "Transparency" },
+  { href: "/tos", label: "Terms" },
 ];
 
 export function PublicNav() {
@@ -34,7 +34,7 @@ export function PublicNav() {
               Login
             </Button>
             <Button size="sm" className="rounded-none" nativeButton={false} render={<Link href="/register" />}>
-              Registrieren
+              Register
             </Button>
           </div>
         </div>

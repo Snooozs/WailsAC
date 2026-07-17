@@ -11,7 +11,7 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
 import { usePlans } from "@/lib/queries";
 
-const FEATURES = ["Alle Detections", "Live-Konsole & Live-Player-Feed", "Multistream", "Panel-Dashboard-Zugriff"];
+const FEATURES = ["All detections", "Live console and player feed", "Multistream", "Dashboard access"];
 
 export default function ShopPage() {
   const { data: plans, isLoading } = usePlans();
@@ -19,7 +19,7 @@ export default function ShopPage() {
 
   return (
     <div className="flex-1 space-y-6 p-4 md:p-6">
-      <PageHeader title="Shop" description="Lizenzen kaufen — Bezahlung per Krypto über Heleket" />
+      <PageHeader title="Shop" description="Buy licenses — pay with cryptocurrency through Heleket" />
 
       {isLoading ? (
         <div className="grid gap-4 md:grid-cols-3">
@@ -36,7 +36,7 @@ export default function ShopPage() {
                 <p className="text-2xl font-bold">
                   {plan.priceEur.toFixed(2)} €
                   {plan.durationDays !== null && (
-                    <span className="text-sm font-normal text-muted-foreground"> / {plan.durationDays} Tage</span>
+                    <span className="text-sm font-normal text-muted-foreground"> / {plan.durationDays} days</span>
                   )}
                 </p>
               </CardHeader>
@@ -53,7 +53,7 @@ export default function ShopPage() {
                   variant={plan.id === "lifetime" ? "default" : "outline"}
                   onClick={() => setSelected(plan)}
                 >
-                  Kaufen
+                  Buy
                 </Button>
               </CardContent>
             </Card>
@@ -68,7 +68,7 @@ export default function ShopPage() {
         planLabel={selected?.label ?? ""}
         priceEur={selected?.priceEur ?? 0}
         onDelivered={(licenseKey) => {
-          if (licenseKey) toast.success(`Lizenz erstellt: ${licenseKey}`);
+          if (licenseKey) toast.success(`License created: ${licenseKey}`);
         }}
       />
     </div>

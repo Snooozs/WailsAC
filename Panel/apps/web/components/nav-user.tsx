@@ -84,13 +84,13 @@ export function NavUser({
             {user.isAdmin && (
               <DropdownMenuItem render={<Link href="/dashboard/admin" />}>
                 <Shield className="size-4" />
-                Admin-Bereich
+                Admin area
               </DropdownMenuItem>
             )}
             <DropdownMenuSeparator />
             <DropdownMenuItem onClick={handleSignOut}>
               <LogOut className="size-4" />
-              Abmelden
+              Sign out
             </DropdownMenuItem>
           </DropdownMenuContent>
         </DropdownMenu>
