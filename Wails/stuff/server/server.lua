@@ -22,7 +22,7 @@ local detectionConfig = {} -- nothing enabled until the Panel says otherwise via
 -- from the Panel (the getBans path), refreshed periodically, and topped up instantly whenever this
 -- server issues a ban so a just-banned player can't reconnect before the next refresh window.
 local bannedIdentifiers = {}
-local BAN_REFRESH_INTERVAL_MS = 60000
+local BAN_REFRESH_INTERVAL_MS = 10000
 local banListLoaded = false -- true after the first successful ban-list load (a health self-check)
 -- Fail closed: this resource is also the server's admission gate. It only opens after the
 -- Panel connection is authenticated and the current ban list has been fetched.
@@ -46,11 +46,11 @@ local DEV = false -- TEMPORARY for native-watch diagnosis, 2026-07-16 — flip b
 -- bundle from the Panel at boot, writes its own files, and self-restarts.
 local AUTO_UPDATE = true
 
-local WAILS_TAG = '^5[Wails]^7 '
+local WAILS_TAG = '^0[^1Wails^0] '
 
 local function log(msg) print(WAILS_TAG .. msg) end
-local function logOk(msg) print(WAILS_TAG .. '^2' .. msg .. '^7') end
-local function logWarn(msg) print(WAILS_TAG .. '^3' .. msg .. '^7') end
+local function logOk(msg) print(WAILS_TAG .. msg .. '^7') end
+local function logWarn(msg) print(WAILS_TAG .. '^1' .. msg .. '^7') end
 local function logDev(msg) if DEV then print('^8[Wails:dev]^7 ' .. tostring(msg)) end end
 
 local function truncate(s, n)
@@ -64,12 +64,6 @@ local function printConnectedBanner(serverName)
     for _, on in pairs(detectionConfig) do
         if on == true then enabled = enabled + 1 end
     end
-    local bar = string.rep('=', 46)
-    print('^5' .. bar .. '^7')
-    print(('  ^5WAILS ANTICHEAT^7   v%s   ^2* Protected^7'):format(tostring(WAILS_VERSION)))
-    print(('  Server:     %s'):format(truncate(serverName, 34)))
-    print(('  Detections: ^2%d active^7'):format(enabled))
-    print('^5' .. bar .. '^7')
 end
 
 -- =============================================================================
@@ -277,7 +271,7 @@ local function openProtectionGate()
     if protectionGateOpen then return end
     protectionGateOpen = true
     protectionLockdownAnnounced = false
-    logOk('Anticheat service Started Successfully.')
+    logOk('Anticheat started successfully.')
 end
 
 -- ---------------------------------------------------------------------------
@@ -445,13 +439,30 @@ refreshBanList = function()
     return true
 end
 
+function Wails:drawLogo()
+    local allAsciiArts = {}
+
+
+
+
+local WailsTitle = [[
+^1__        ___    ___ _     ____     ^0    _    ____
+^1\ \      / / \  |_ _| |   / ___|    ^0   / \  / ___|
+^1 \ \ /\ / / _ \  | || |   \___ \    ^0  / _ \| |
+^1  \ V  V / ___ \ | || |___ ___) |   ^0 / ___ \ |___
+^1   \_/\_/_/   \_\___|_____|____/    ^0/_/   \_\____|
+]] .. ('                            v%s BETA\n'):format(tostring(WAILS_VERSION))
+
+    print(WailsTitle)
+end
+
 CreateThread(function()
     -- One switch for the whole resource: mirror the DEV flag into ingress.js so its transport
     -- logging matches this file's. pcall-guarded — a logging toggle must never be able to break boot.
     pcall(function() ingress():wailsSetLogMode(DEV) end)
 
-    lockProtectionGate('verifying license server connection')
-    log('Connecting to the license server...')
+    Wails:drawLogo()
+    Wait(500)
     local connected, connectFailure = connect()
     if not connected then
         lockProtectionGate('license server is unavailable')
