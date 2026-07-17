@@ -4,6 +4,7 @@ import Redis from "ioredis";
 import rateLimit from "express-rate-limit";
 import { db } from "@wails/database";
 import { generateSessionToken } from "@wails/crypto";
+import { resolveCallerIp } from "../lib/client-ip.js";
 import { findLicenseByCallerIp } from "../lib/license-check.js";
 
 export const authRouter = Router();
@@ -52,7 +53,7 @@ authRouter.post("/auth", authRateLimiter, async (req, res) => {
   const parsed = authSchema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: "invalid_body" });
 
-  const check = await findLicenseByCallerIp(req.ip ?? "");
+  const check = await findLicenseByCallerIp(resolveCallerIp(req));
   if (!check.ok) {
     return res.status(check.status).json({ error: check.error, ...(check.callerIp ? { callerIp: check.callerIp } : {}) });
   }

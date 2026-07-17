@@ -187,6 +187,10 @@ Panel/
   `apps/ingress-api/src/index.ts`) – das würde die IP-Prüfung aushebeln, falls die API direkt
   exponiert ist. Bei echtem Reverse-Proxy-Deploy: `trust proxy` gezielt auf die Proxy-IP setzen,
   nie auf `true`.
+  HTTP-Auth und der rohe WebSocket-Upgrade muessen dabei denselben Resolver aus
+  `apps/ingress-api/src/lib/client-ip.ts` benutzen: WebSocket-Upgrades laufen an Express vorbei,
+  weshalb `req.socket.remoteAddress` in Produktion nur Caddys Docker-Gateway (`172.28.0.1`)
+  liefert. Forwarded-Header werden ausschliesslich hinter `TRUSTED_PROXY_SUBNET` ausgewertet.
 - Lokales Setup: `docker compose up -d && npm install && npm run db:migrate && npm run db:seed
   && npm run dev`. Seed erzeugt `dev@wailsac.eu` / `wailsdev123` (isAdmin) + 3 Test-Lizenzen.
 - **Testdaten ohne echten FiveM-Client:** `npm run simulate --workspace=@wails/ingress-api --

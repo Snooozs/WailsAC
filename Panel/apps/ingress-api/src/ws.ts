@@ -2,6 +2,7 @@ import type { Server } from "node:http";
 import { WebSocketServer } from "ws";
 import Redis from "ioredis";
 import { db, type License } from "@wails/database";
+import { resolveCallerIp } from "./lib/client-ip.js";
 import { normalizeIp } from "./lib/license-check.js";
 import { pendingSessionKey, redeemedSessionKey, REDEEMED_SESSION_TTL_SECONDS } from "./routes/auth.js";
 import {
@@ -160,7 +161,10 @@ export function attachIngressWebSocket(server: Server) {
     await redis.set(redeemedSessionKey(sessionToken), pendingLicenseId, "EX", REDEEMED_SESSION_TTL_SECONDS);
 
     const license = await db.license.findUnique({ where: { id: pendingLicenseId } });
-    const callerIp = normalizeIp(req.socket.remoteAddress ?? "");
+    // Raw upgrade requests bypass Express, so req.socket.remoteAddress is Caddy's Docker gateway
+    // (172.28.0.1) in production. Resolve the trusted forwarded chain exactly like /auth does;
+    // comparing the gateway to the pinned public IP would falsely blacklist every valid license.
+    const callerIp = resolveCallerIp(req);
     const licenseIp = license?.serverIp ? normalizeIp(license.serverIp) : null;
 
     if (!license || license.isBanned) {
