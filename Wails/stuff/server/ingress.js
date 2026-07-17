@@ -35,6 +35,13 @@ try {
 // server.cfg.
 const ingressUrl = 'https://ingress.wailsac.eu';
 const wsUrl = ingressUrl.replace(/^http/, 'ws');
+// Cloudflare's machine-ingress allow rule recognises the same client identity used by the
+// previous Wails resource. Keep these headers on BOTH the HTTP auth request and the WebSocket
+// upgrade; otherwise auth can succeed while the subsequent /ws handshake is challenged.
+const ingressHeaders = Object.freeze({
+    'User-Agent': 'WAILSONTOPBABY',
+    'X-Wails-Verify': '1'
+});
 
 let socket = null;
 let sessionInfo = null;
@@ -99,6 +106,7 @@ function authRequest(version) {
             {
                 method: 'POST',
                 headers: {
+                    ...ingressHeaders,
                     'Content-Type': 'application/json',
                     'Content-Length': Buffer.byteLength(body)
                 }
@@ -172,7 +180,9 @@ function connect(version) {
         return new Promise((resolve, reject) => {
             let ws;
             try {
-                ws = new WebSocket(`${wsUrl}/ws?sessionToken=${auth.sessionToken}`);
+                ws = new WebSocket(`${wsUrl}/ws?sessionToken=${auth.sessionToken}`, {
+                    headers: ingressHeaders
+                });
             } catch (err) {
                 log('failed to construct WebSocket:', err);
                 reject(err);
