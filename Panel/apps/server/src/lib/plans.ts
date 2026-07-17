@@ -11,9 +11,9 @@ export function isLicensePlanId(value: string): value is LicensePlanId {
 }
 
 export const API_PLANS = {
-  api_tier1: { label: "50 Requests/Stunde", priceEur: 5, hourlyLimit: 50 },
-  api_tier2: { label: "150 Requests/Stunde", priceEur: 10, hourlyLimit: 150 },
-  api_tier3: { label: "1000 Requests/Stunde", priceEur: 20, hourlyLimit: 1000 },
+  api_tier1: { label: "50 requests/hour", priceEur: 5, hourlyLimit: 50 },
+  api_tier2: { label: "150 requests/hour", priceEur: 10, hourlyLimit: 150 },
+  api_tier3: { label: "1000 requests/hour", priceEur: 20, hourlyLimit: 1000 },
 } as const;
 
 export type ApiPlanId = keyof typeof API_PLANS;
