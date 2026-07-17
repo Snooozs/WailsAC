@@ -166,11 +166,21 @@ function PushHotfixDialog() {
           }}
         >
           <p className="text-sm font-medium">Drop file(s) here</p>
-          <p className="mt-1 text-xs text-muted-foreground">or select individual files</p>
-          <div className="mt-4 flex justify-center">
+          <p className="mt-1 text-xs text-muted-foreground">or select individual files / a folder</p>
+          <div className="mt-4 flex flex-wrap justify-center gap-2">
             <Label className="inline-flex h-9 cursor-pointer items-center gap-2 border px-3 text-sm font-medium">
               <FileUp className="size-4" /> Select files
               <input type="file" multiple className="hidden" onChange={(event) => queueFiles(event.currentTarget.files)} />
+            </Label>
+            <Label className="inline-flex h-9 cursor-pointer items-center gap-2 border px-3 text-sm font-medium">
+              <FolderUp className="size-4" /> Select folder
+              <input
+                type="file"
+                multiple
+                className="hidden"
+                onChange={(event) => queueFiles(event.currentTarget.files)}
+                {...({ webkitdirectory: "", directory: "" } as Record<string, string>)}
+              />
             </Label>
           </div>
         </div>
