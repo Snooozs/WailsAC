@@ -11,8 +11,16 @@ import {
   type ReleaseFile,
   type UpdateBundleFile,
 } from "@wails/types";
-import { serializeCoupon, serializeRedemptionKey, serializeUser, serializeVersion } from "../serialize.js";
+import {
+  serializeCoupon,
+  serializeLicense,
+  serializeRedemptionKey,
+  serializeServerInfo,
+  serializeUser,
+  serializeVersion,
+} from "../serialize.js";
 import { getSystemMetrics } from "../lib/system-metrics.js";
+import { getAccessibleLicenseWhere } from "../lib/license-access.js";
 import { isUpdateSigningConfigured, signUpdateBundle } from "../lib/update-signing.js";
 import { publishDownstreamEvent } from "../realtime/hub.js";
 
@@ -30,9 +38,13 @@ adminRouter.get("/admin/system-metrics", async (_req, res) => {
 // apps/ingress-api/src/handlers.ts's handleHealthReport) to a pass/fail summary. An empty checks
 // map counts as passed (Object.values(...).every(Boolean) on `{}` is vacuously true) — a server
 // that hasn't sent a healthReport yet isn't flagged as failing just for having nothing to report.
-adminRouter.get("/admin/server-health", async (_req, res) => {
+adminRouter.get("/admin/server-health", async (req, res) => {
+  const licenseScope = await getAccessibleLicenseWhere(req.user!);
   const [infos, releases] = await Promise.all([
-    db.serverInfo.findMany({ include: { license: { select: { serverName: true } } } }),
+    db.serverInfo.findMany({
+      where: { license: licenseScope },
+      include: { license: { select: { serverName: true } } },
+    }),
     db.version.findMany({ where: { bundle: { isNot: null } }, select: { version: true } }),
   ]);
 
@@ -73,7 +85,10 @@ adminRouter.get("/admin/redemption-keys", async (req, res) => {
   const page = Math.max(1, Number(req.query.page) || 1);
   const limit = Math.min(100, Math.max(1, Number(req.query.limit) || 20));
 
-  const where = search ? { code: { contains: search, mode: "insensitive" as const } } : {};
+  const where = {
+    redeemedAt: null,
+    ...(search ? { code: { contains: search, mode: "insensitive" as const } } : {}),
+  };
 
   const [keys, totalCount] = await Promise.all([
     db.redemptionKey.findMany({
@@ -471,7 +486,20 @@ adminRouter.delete("/admin/users/:id", async (req, res) => {
   res.status(204).end();
 });
 
-const toggleLicenseBanSchema = z.object({ banReason: z.string().max(500).optional() });
+adminRouter.get("/admin/licenses", async (_req, res) => {
+  const licenses = await db.license.findMany({
+    include: { serverInfo: true },
+    orderBy: { createdAt: "desc" },
+  });
+  res.json(
+    licenses.map((license) => ({
+      ...serializeLicense(license),
+      serverInfo: license.serverInfo ? serializeServerInfo(license.serverInfo) : null,
+    }))
+  );
+});
+
+const toggleLicenseBanSchema = z.object({ banReason: z.string().trim().min(3).max(500).optional() });
 
 adminRouter.patch("/admin/licenses/:id/toggle-ban", async (req, res) => {
   const license = await db.license.findUnique({ where: { id: req.params.id } });
@@ -481,10 +509,18 @@ adminRouter.patch("/admin/licenses/:id/toggle-ban", async (req, res) => {
   if (!parsed.success) return res.status(400).json({ error: "invalid_body" });
 
   const banning = !license.isBanned;
+  if (banning && !parsed.data.banReason) return res.status(400).json({ error: "ban_reason_required" });
   await db.license.update({
     where: { id: license.id },
-    data: { isBanned: banning, banReason: banning ? (parsed.data.banReason ?? null) : null },
+    data: { isBanned: banning, banReason: banning ? parsed.data.banReason! : null },
   });
+  res.status(204).end();
+});
+
+adminRouter.delete("/admin/licenses/:id", async (req, res) => {
+  const license = await db.license.findUnique({ where: { id: req.params.id } });
+  if (!license) return res.status(404).json({ error: "not_found" });
+  await db.license.delete({ where: { id: license.id } });
   res.status(204).end();
 });
 

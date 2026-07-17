@@ -96,7 +96,7 @@ paymentsRouter.post("/payments/plans/:planId/checkout", async (req, res) => {
 paymentsRouter.get("/payments/:orderId/status", async (req, res) => {
   const payment = await db.pendingPayment.findUnique({ where: { orderId: req.params.orderId } });
   if (!payment) return res.status(404).json({ error: "not_found" });
-  if (!req.user!.isAdmin && payment.ownerId !== req.user!.id) return res.status(404).json({ error: "not_found" });
+  if (payment.ownerId !== req.user!.id) return res.status(404).json({ error: "not_found" });
 
   if (payment.isCompleted) return res.json({ status: "paid" as const, deliveredLicenseKey: payment.deliveredLicenseKey });
   if (payment.isFailed) return res.json({ status: "failed" as const });

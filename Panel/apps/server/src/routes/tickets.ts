@@ -26,6 +26,32 @@ ticketsRouter.get("/tickets/:id", async (req, res) => {
   res.json(serializeTicket(ticket));
 });
 
+const createTicketSchema = z.object({
+  title: z.string().trim().min(3).max(120),
+  content: z.string().trim().min(1).max(4000),
+});
+
+ticketsRouter.post("/tickets", async (req, res) => {
+  const parsed = createTicketSchema.safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error: "invalid_body" });
+
+  const ticket = await db.ticket.create({
+    data: {
+      title: parsed.data.title,
+      authorId: req.user!.id,
+      messages: {
+        create: {
+          authorId: req.user!.id,
+          isStaff: req.user!.isAdmin,
+          content: parsed.data.content,
+        },
+      },
+    },
+    include: ticketInclude,
+  });
+  res.status(201).json(serializeTicket(ticket));
+});
+
 const replySchema = z.object({ content: z.string().min(1).max(4000) });
 
 ticketsRouter.post("/tickets/:id/messages", async (req, res) => {

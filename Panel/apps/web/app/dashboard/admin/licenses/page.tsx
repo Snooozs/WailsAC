@@ -42,14 +42,13 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { formatDate } from "@/lib/format";
 import {
-  useLicenses,
+  useAdminLicenses,
+  useDeleteLicense,
   useModifyLicenseDuration,
   useResetLicenseIp,
-  useServerInfo,
   useToggleLicenseBan,
 } from "@/lib/queries";
-import type { DurationUnit } from "@/lib/api/client";
-import type { License } from "@/lib/types";
+import type { AdminLicense, DurationUnit } from "@/lib/api/client";
 
 const DURATION_LABEL: Record<DurationUnit, string> = {
   week: "1 week",
@@ -58,7 +57,7 @@ const DURATION_LABEL: Record<DurationUnit, string> = {
   lifetime: "Lifetime",
 };
 
-function BanReasonDialog({ license, open, onOpenChange }: { license: License; open: boolean; onOpenChange: (o: boolean) => void }) {
+function BanReasonDialog({ license, open, onOpenChange }: { license: AdminLicense; open: boolean; onOpenChange: (o: boolean) => void }) {
   const [reason, setReason] = useState("");
   const toggleBan = useToggleLicenseBan();
 
@@ -67,7 +66,7 @@ function BanReasonDialog({ license, open, onOpenChange }: { license: License; op
       <DialogContent>
         <DialogHeader>
           <DialogTitle>Suspend {license.serverName}</DialogTitle>
-          <DialogDescription>Optional reason shown on the server details page.</DialogDescription>
+          <DialogDescription>A reason is required and remains visible to staff until the license is unsuspended.</DialogDescription>
         </DialogHeader>
         <div className="space-y-2">
           <Label>Reason</Label>
@@ -76,16 +75,17 @@ function BanReasonDialog({ license, open, onOpenChange }: { license: License; op
         <DialogFooter>
           <Button
             className="rounded-none"
-            disabled={toggleBan.isPending}
+            disabled={reason.trim().length < 3 || toggleBan.isPending}
             onClick={() =>
               toggleBan.mutate(
-                { id: license.id, banReason: reason || undefined },
+                { id: license.id, banReason: reason.trim() },
                 {
                   onSuccess: () => {
                     toast.success(`${license.serverName} suspended`);
                     onOpenChange(false);
                     setReason("");
                   },
+                  onError: () => toast.error("A suspension reason of at least 3 characters is required"),
                 }
               )
             }
@@ -98,13 +98,15 @@ function BanReasonDialog({ license, open, onOpenChange }: { license: License; op
   );
 }
 
-function LicenseRow({ license }: { license: License }) {
-  const { data: info } = useServerInfo(license.id);
+function LicenseRow({ license }: { license: AdminLicense }) {
+  const info = license.serverInfo;
   const toggleBan = useToggleLicenseBan();
+  const deleteLicense = useDeleteLicense();
   const resetIp = useResetLicenseIp();
   const modifyDuration = useModifyLicenseDuration();
   const [banDialogOpen, setBanDialogOpen] = useState(false);
   const [resetIpConfirm, setResetIpConfirm] = useState(false);
+  const [deleteConfirm, setDeleteConfirm] = useState(false);
 
   return (
     <TableRow>
@@ -121,9 +123,12 @@ function LicenseRow({ license }: { license: License }) {
       </TableCell>
       <TableCell>
         {license.isBanned ? (
-          <Badge variant="outline" className="rounded-none border-primary/50 text-primary" title={license.banReason ?? undefined}>
-            Suspended
-          </Badge>
+          <div className="max-w-52 text-left">
+            <Badge variant="outline" className="rounded-none border-primary/50 text-primary">
+              Suspended
+            </Badge>
+            {license.banReason && <p className="mt-1 truncate text-xs text-muted-foreground">{license.banReason}</p>}
+          </div>
         ) : (
           <Badge variant="outline" className="rounded-none border-emerald-500/40 text-emerald-500">
             Active
@@ -191,6 +196,10 @@ function LicenseRow({ license }: { license: License }) {
                   ))}
               </DropdownMenuSubContent>
             </DropdownMenuSub>
+            <DropdownMenuSeparator />
+            <DropdownMenuItem variant="destructive" onClick={() => setDeleteConfirm(true)}>
+              Delete license
+            </DropdownMenuItem>
           </DropdownMenuContent>
         </DropdownMenu>
 
@@ -215,13 +224,39 @@ function LicenseRow({ license }: { license: License }) {
             </AlertDialogFooter>
           </AlertDialogContent>
         </AlertDialog>
+
+        <AlertDialog open={deleteConfirm} onOpenChange={setDeleteConfirm}>
+          <AlertDialogContent>
+            <AlertDialogHeader>
+              <AlertDialogTitle>Permanently delete {license.serverName}?</AlertDialogTitle>
+              <AlertDialogDescription>
+                This deletes the license and all associated players, bans, logs, server data, API keys and member access. This cannot be undone.
+              </AlertDialogDescription>
+            </AlertDialogHeader>
+            <AlertDialogFooter>
+              <AlertDialogCancel className="rounded-none">Cancel</AlertDialogCancel>
+              <AlertDialogAction
+                variant="destructive"
+                className="rounded-none"
+                onClick={() =>
+                  deleteLicense.mutate(license.id, {
+                    onSuccess: () => toast.success(`${license.serverName} deleted`),
+                    onError: () => toast.error("Could not delete license"),
+                  })
+                }
+              >
+                Delete permanently
+              </AlertDialogAction>
+            </AlertDialogFooter>
+          </AlertDialogContent>
+        </AlertDialog>
       </TableCell>
     </TableRow>
   );
 }
 
 export default function AdminLicensesPage() {
-  const { data: licenses, isLoading } = useLicenses();
+  const { data: licenses, isLoading } = useAdminLicenses();
   const [search, setSearch] = useState("");
 
   const filtered = (licenses ?? []).filter((l) =>

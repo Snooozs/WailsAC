@@ -2,16 +2,17 @@ import { Router } from "express";
 import { z } from "zod";
 import { db, Prisma } from "@wails/database";
 import { latestWailsVersion, type LicenseConfiguration } from "@wails/types";
-import { getOwnedLicense } from "../lib/license-access.js";
+import { getAccessibleLicenseWhere, getOwnedLicense } from "../lib/license-access.js";
 import { withLicenseConfigurationDefaults } from "../lib/license-configuration.js";
 import { serializeLicense, serializeServerInfo, serializeServerMetric } from "../serialize.js";
 
 export const licensesRouter = Router();
 
 licensesRouter.get("/licenses", async (req, res) => {
-  const licenses = req.user!.isAdmin
-    ? await db.license.findMany({ orderBy: { createdAt: "desc" } })
-    : await db.license.findMany({ where: { ownerId: req.user!.id }, orderBy: { createdAt: "desc" } });
+  const licenses = await db.license.findMany({
+    where: await getAccessibleLicenseWhere(req.user!),
+    orderBy: { createdAt: "desc" },
+  });
   res.json(licenses.map(serializeLicense));
 });
 

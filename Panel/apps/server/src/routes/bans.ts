@@ -56,9 +56,8 @@ bansRouter.post("/licenses/:id/bans", async (req, res) => {
 bansRouter.delete("/bans/:id", async (req, res) => {
   const ban = await db.ban.findUnique({ where: { id: req.params.id }, include: { license: true } });
   if (!ban) return res.status(404).json({ error: "not_found" });
-  if (!req.user!.isAdmin && ban.license.ownerId !== req.user!.id) {
-    return res.status(404).json({ error: "not_found" });
-  }
+  const license = await getOwnedLicense(ban.licenseId, req.user!);
+  if (!license) return res.status(404).json({ error: "not_found" });
 
   await db.$transaction(async (tx) => {
     await tx.ban.delete({ where: { id: ban.id } });

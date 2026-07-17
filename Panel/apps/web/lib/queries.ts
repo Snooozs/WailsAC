@@ -192,6 +192,14 @@ export function useTickets() {
   return useQuery({ queryKey: ["tickets"], queryFn: api.getTickets });
 }
 
+export function useCreateTicket() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (input: { title: string; content: string }) => api.createTicket(input),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["tickets"] }),
+  });
+}
+
 export function useTicket(id: string) {
   return useQuery({ queryKey: ["ticket", id], queryFn: () => api.getTicket(id) });
 }
@@ -371,7 +379,25 @@ export function useToggleLicenseBan() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: ({ id, banReason }: { id: string; banReason?: string }) => api.toggleLicenseBan(id, banReason),
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["licenses"] }),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["licenses"] });
+      queryClient.invalidateQueries({ queryKey: ["admin-licenses"] });
+    },
+  });
+}
+
+export function useAdminLicenses() {
+  return useQuery({ queryKey: ["admin-licenses"], queryFn: api.getAdminLicenses });
+}
+
+export function useDeleteLicense() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (id: string) => api.deleteLicense(id),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["licenses"] });
+      queryClient.invalidateQueries({ queryKey: ["admin-licenses"] });
+    },
   });
 }
 
@@ -379,7 +405,10 @@ export function useResetLicenseIp() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: (id: string) => api.resetLicenseIp(id),
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["licenses"] }),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["licenses"] });
+      queryClient.invalidateQueries({ queryKey: ["admin-licenses"] });
+    },
   });
 }
 
@@ -388,12 +417,19 @@ export function useModifyLicenseDuration() {
   return useMutation({
     mutationFn: ({ id, action, unit }: { id: string; action: "add" | "remove"; unit: api.DurationUnit }) =>
       api.modifyLicenseDuration(id, action, unit),
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["licenses"] }),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["licenses"] });
+      queryClient.invalidateQueries({ queryKey: ["admin-licenses"] });
+    },
   });
 }
 
 export function useRedemptionKeys(search: string) {
-  return useQuery({ queryKey: ["redemption-keys", search], queryFn: () => api.getRedemptionKeys(search) });
+  return useQuery({
+    queryKey: ["redemption-keys", search],
+    queryFn: () => api.getRedemptionKeys(search),
+    refetchInterval: 10_000,
+  });
 }
 
 export function useSystemMetrics() {
@@ -421,6 +457,9 @@ export function useRedeemCode() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: (code: string) => api.redeemCode(code),
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["licenses"] }),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["licenses"] });
+      queryClient.invalidateQueries({ queryKey: ["redemption-keys"] });
+    },
   });
 }

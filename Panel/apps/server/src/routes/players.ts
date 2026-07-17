@@ -34,8 +34,7 @@ playersRouter.get("/players/:id", async (req, res) => {
     include: { identifiers: true, license: true },
   });
   if (!player) return res.status(404).json({ error: "not_found" });
-  if (!req.user!.isAdmin && player.license.ownerId !== req.user!.id) {
-    return res.status(404).json({ error: "not_found" });
-  }
+  const license = await getOwnedLicense(player.licenseId, req.user!);
+  if (!license) return res.status(404).json({ error: "not_found" });
   res.json(serializePlayer(player));
 });

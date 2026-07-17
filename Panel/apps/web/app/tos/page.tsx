@@ -6,7 +6,7 @@ export default function PublicTosPage() {
     <div className="flex min-h-screen flex-col">
       <PublicNav />
       <div className="mx-auto max-w-2xl px-4 py-16 md:px-6">
-        <h1 className="text-2xl font-bold">Nutzungsbedingungen</h1>
+        <h1 className="text-2xl font-bold">Terms of Service</h1>
         <div className="mt-6 space-y-6 text-sm text-muted-foreground">
           {TOS_SECTIONS.map((section) => (
             <div key={section.title} className="space-y-2">

@@ -311,6 +311,10 @@ export async function getTickets(): Promise<Ticket[]> {
   return request("/tickets");
 }
 
+export async function createTicket(input: { title: string; content: string }): Promise<Ticket> {
+  return request("/tickets", { method: "POST", body: JSON.stringify(input) });
+}
+
 export async function getTicket(id: string): Promise<Ticket | null> {
   try {
     return await request(`/tickets/${id}`);
@@ -503,8 +507,18 @@ export async function createRedemptionKeys(input: { licenseType: LicenseType; du
 // Licenses (admin actions)
 // ---------------------------------------------------------------------------
 
+export type AdminLicense = License & { serverInfo: ServerInfo | null };
+
+export async function getAdminLicenses(): Promise<AdminLicense[]> {
+  return request("/admin/licenses");
+}
+
 export async function toggleLicenseBan(id: string, banReason?: string): Promise<void> {
   return request(`/admin/licenses/${id}/toggle-ban`, { method: "PATCH", body: JSON.stringify({ banReason }) });
+}
+
+export async function deleteLicense(id: string): Promise<void> {
+  return request(`/admin/licenses/${id}`, { method: "DELETE" });
 }
 
 export async function resetLicenseIp(id: string): Promise<void> {

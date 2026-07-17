@@ -4,7 +4,7 @@ import { TOS_SECTIONS } from "@/lib/tos-content";
 export default function TosPage() {
   return (
     <div className="flex-1 p-4 md:p-6">
-      <PageHeader title="Nutzungsbedingungen" />
+      <PageHeader title="Terms of Service" />
       <div className="mt-6 max-w-2xl space-y-6 text-sm text-muted-foreground">
         {TOS_SECTIONS.map((section) => (
           <div key={section.title} className="space-y-2">

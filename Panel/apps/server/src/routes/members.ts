@@ -47,9 +47,15 @@ membersRouter.post("/licenses/:id/members", async (req, res) => {
   });
   if (existing) return res.status(409).json({ error: "already_member" });
 
+  const discordAccount = await db.account.findFirst({
+    where: { providerId: "discord", accountId: parsed.data.discordId },
+    select: { userId: true },
+  });
+
   const member = await db.member.create({
     data: {
       licenseId: license.id,
+      userId: discordAccount?.userId ?? null,
       discordId: parsed.data.discordId,
       displayName: parsed.data.displayName,
       permissions: [],
@@ -61,9 +67,8 @@ membersRouter.post("/licenses/:id/members", async (req, res) => {
 membersRouter.delete("/members/:id", async (req, res) => {
   const member = await db.member.findUnique({ where: { id: req.params.id }, include: { license: true } });
   if (!member) return res.status(404).json({ error: "not_found" });
-  if (!req.user!.isAdmin && member.license.ownerId !== req.user!.id) {
-    return res.status(404).json({ error: "not_found" });
-  }
+  const license = await getOwnedLicense(member.licenseId, req.user!);
+  if (!license) return res.status(404).json({ error: "not_found" });
   await db.member.delete({ where: { id: member.id } });
   res.status(204).end();
 });

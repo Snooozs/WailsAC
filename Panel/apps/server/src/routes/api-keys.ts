@@ -46,7 +46,7 @@ apiKeysRouter.post("/api-keys", async (req, res) => {
 apiKeysRouter.delete("/api-keys/:id", async (req, res) => {
   const key = await db.aPIKey.findUnique({ where: { id: req.params.id } });
   if (!key) return res.status(404).json({ error: "not_found" });
-  if (!req.user!.isAdmin && key.userId !== req.user!.id) return res.status(404).json({ error: "not_found" });
+  if (key.userId !== req.user!.id) return res.status(404).json({ error: "not_found" });
   await db.aPIKey.delete({ where: { id: key.id } });
   res.status(204).end();
 });
