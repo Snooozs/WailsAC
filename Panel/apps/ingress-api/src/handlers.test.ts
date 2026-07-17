@@ -15,7 +15,7 @@ import type { License } from "@wails/database";
  *  - Anti-Crack (Batch 3 #8): isTamperError's tamper/non-tamper classification and the shared
  *    blacklistLicense helper (used by both handleBlacklist's client self-report and ws.ts's
  *    server-side triggers) do the right DB write. ws.ts's actual trigger wiring — malformed
- *    frame, unknown message type, session-token replay, IP mismatch — is WebSocket-upgrade/
+ *    frame, session-token replay, IP mismatch — is WebSocket-upgrade/
  *    socket-integration territory and is intentionally not unit-tested here.
  *
  * Redis (ioredis) and the Prisma `db` client are mocked — this suite never touches a real
@@ -39,7 +39,7 @@ const { redisMock, dbMock, publishLicenseEventMock } = vi.hoisted(() => {
       ban: { create: vi.fn(), findMany: vi.fn() },
       serverLog: { create: vi.fn() },
       license: { update: vi.fn() },
-      version: { findFirst: vi.fn() },
+      version: { findFirst: vi.fn(), findUnique: vi.fn() },
       $transaction: vi.fn(),
     },
     publishLicenseEventMock: vi.fn(),
@@ -77,6 +77,7 @@ import {
   handleBan,
   handleGetBans,
   handleGetUpdate,
+  handleReportIntegrity,
   handleLogs,
   handleBlacklist,
   handleWebrtcClientEvent,
@@ -443,13 +444,13 @@ describe("handleGetBans", () => {
 });
 
 describe("Anti-Crack — isTamperError / blacklistLicense / handleBlacklist", () => {
-  // ws.ts is the actual call site for these triggers (malformed frame, unknown message type,
+  // ws.ts is the actual call site for these triggers (malformed frame,
   // session-token replay, IP mismatch) — that's WebSocket-upgrade/socket-integration territory,
   // not covered by this handler-level unit suite. These tests lock in the two building blocks
   // ws.ts depends on: the tamper/non-tamper error classification, and the shared blacklist write.
 
-  it("isTamperError classifies unknown_message_type as tamper, invalid_body as not", () => {
-    expect(isTamperError("unknown_message_type")).toBe(true);
+  it("does not permanently ban protocol/schema errors that can occur during a rolling deploy", () => {
+    expect(isTamperError("unknown_message_type")).toBe(false);
     expect(isTamperError("invalid_body")).toBe(false);
   });
 
@@ -481,6 +482,67 @@ describe("Anti-Crack — isTamperError / blacklistLicense / handleBlacklist", ()
     const result = await handleBlacklist(fakeLicense, { reason: "" });
     expect(result).toEqual({ ok: false, error: "invalid_body" });
     expect(dbMock.license.update).not.toHaveBeenCalled();
+  });
+});
+
+describe("Anti-Crack - resource integrity report", () => {
+  const contents = {
+    "fxmanifest.lua": "manifest",
+    "stuff/server/server.lua": "server",
+    "stuff/server/ingress.js": "ingress",
+  };
+  const files = Object.entries(contents).map(([path, content]) => ({ path, content }));
+  const bundleFiles = Object.entries(contents).map(([path, content]) => ({
+    path,
+    contentBase64: Buffer.from(content, "utf8").toString("base64"),
+  }));
+
+  it("skips safely when the reported version has no reference bundle", async () => {
+    dbMock.version.findUnique.mockResolvedValue(null);
+    const result = await handleReportIntegrity(fakeLicense, { version: "0.1.1", files });
+
+    expect(result).toEqual({ ok: true, data: { verified: null } });
+    expect(dbMock.license.update).not.toHaveBeenCalled();
+  });
+
+  it("verifies an exact report against the stored bundle", async () => {
+    dbMock.version.findUnique.mockResolvedValue({ bundle: { files: bundleFiles } });
+    const result = await handleReportIntegrity(fakeLicense, { version: "0.1.1", files });
+
+    expect(result).toEqual({ ok: true, data: { verified: true } });
+    expect(dbMock.license.update).not.toHaveBeenCalled();
+  });
+
+  it("blacklists a byte mismatch and identifies the affected path", async () => {
+    dbMock.version.findUnique.mockResolvedValue({ bundle: { files: bundleFiles } });
+    const tampered = files.map((file) =>
+      file.path === "stuff/server/ingress.js" ? { ...file, content: `${file.content}!` } : file
+    );
+    const result = await handleReportIntegrity(fakeLicense, { version: "0.1.1", files: tampered });
+
+    expect(result).toEqual({ ok: true, data: { verified: false } });
+    expect(dbMock.license.update).toHaveBeenCalledWith({
+      where: { id: "lic-1" },
+      data: {
+        isBanned: true,
+        banReason: "Anti-Crack: integrity check failed: stuff/server/ingress.js",
+      },
+    });
+  });
+
+  it("blacklists an omitted required file instead of accepting a partial report", async () => {
+    dbMock.version.findUnique.mockResolvedValue({ bundle: { files: bundleFiles } });
+    const partial = files.filter((file) => file.path !== "stuff/server/server.lua");
+    const result = await handleReportIntegrity(fakeLicense, { version: "0.1.1", files: partial });
+
+    expect(result).toEqual({ ok: true, data: { verified: false } });
+    expect(dbMock.license.update).toHaveBeenCalledWith({
+      where: { id: "lic-1" },
+      data: {
+        isBanned: true,
+        banReason: "Anti-Crack: integrity check failed: stuff/server/server.lua",
+      },
+    });
   });
 });
 

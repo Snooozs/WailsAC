@@ -371,12 +371,12 @@ local function checkForUpdate()
 
     if not result.ok then
         logDev('update check failed: ' .. tostring(result.error or 'unknown error'))
-        return
+        return false
     end
-    if result.upToDate then return end
+    if result.upToDate then return false end
     if type(result.files) ~= 'table' then
         logDev('update response missing files, skipping')
-        return
+        return false
     end
 
     logWarn(('Update %s available — downloading...'):format(tostring(result.version)))
@@ -394,6 +394,42 @@ local function checkForUpdate()
     Citizen.SetTimeout(1500, function()
         ExecuteCommand(('ensure %s'):format(resourceName))
     end)
+    return true
+end
+
+-- ---------------------------------------------------------------------------
+-- Resource integrity check (anti-crack). Reads a fixed set of security-critical local files and
+-- reports them to the Panel, which compares against the signed release bundle it already has on
+-- file for this exact version (VersionBundle) and blacklists the license on any mismatch — e.g. a
+-- cracked copy with the auth check cut out of ingress.js. Runs once at boot, independent of
+-- AUTO_UPDATE (this is a security signal, not an update feature). No local pass/fail branching
+-- here on purpose: the ban decision is made server-side against the Panel's own DB, never trusted
+-- to the client.
+-- ---------------------------------------------------------------------------
+local INTEGRITY_CHECK_FILES = { 'fxmanifest.lua', 'stuff/server/server.lua', 'stuff/server/ingress.js' }
+
+local function verifyIntegrity()
+    local files = {}
+    for _, path in ipairs(INTEGRITY_CHECK_FILES) do
+        local content = LoadResourceFile(resourceName, path)
+        if content then
+            files[#files + 1] = { path = path, content = content }
+        end
+    end
+    if #files == 0 then return end
+
+    local encodeOk, payload = pcall(json.encode, { version = WAILS_VERSION, files = files })
+    if not encodeOk then return end
+
+    local result = callIngress(function(requestId)
+        ingress():wailsReportIntegrity(payload, requestId)
+    end, 15000)
+
+    if not result.ok then
+        logDev('integrity check failed to complete: ' .. tostring(result.error or 'unknown error'))
+    elseif result.data and result.data.verified == false then
+        logDev('integrity check: mismatch reported, license flagged by Panel')
+    end
 end
 
 -- Pulls the license's ban list from the Panel (the getBans path) and rebuilds the local
@@ -476,9 +512,18 @@ CreateThread(function()
     -- Boot-time self-update — gated by the hardcoded AUTO_UPDATE switch above. It overwrites this
     -- resource's own files (SaveResourceFile) and then self-restarts. The restart runs on a delay,
     -- after boot has settled, to avoid a re-entrant `ensure` during initialisation.
+    local updateScheduled = false
     if connected and AUTO_UPDATE then
-        checkForUpdate()
+        updateScheduled = checkForUpdate()
     end
+
+    -- checkForUpdate() has already replaced the on-disk files when it returns true, while this
+    -- Lua VM still reports the old WAILS_VERSION until the delayed ensure runs. Comparing in that
+    -- short window would falsely report the new files against the old version's bundle.
+    if connected and not updateScheduled then
+        verifyIntegrity()
+    end
+
     while true do
         Wait(HEARTBEAT_INTERVAL_MS)
         heartbeat()

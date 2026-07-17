@@ -28,13 +28,10 @@ const identifierSchema = z.object({
 
 export type HandlerResult = { ok: true; data?: unknown } | { ok: false; error: string };
 
-/**
- * Anti-Crack: which `routeMessage`/handler error codes indicate ingress-protocol tampering
- * (malformed frame, unknown message type, ...) vs. a benign/version-skew rejection. "invalid_body"
- * is deliberately NOT in this set — a zod schema can legitimately drift between client/backend
- * versions during a rollout, so that one is log-only in ws.ts, never a blacklist trigger.
- */
-export const TAMPER_ERROR_CODES = new Set(["unknown_message_type"]);
+/** Unsupported message types and schema errors are legitimate during a rolling deploy when a
+ * newer resource reaches an older ingress image. Permanent bans require a stronger, unambiguous
+ * signal; malformed JSON is handled separately in ws.ts. */
+export const TAMPER_ERROR_CODES = new Set<string>();
 
 export function isTamperError(errorCode: string): boolean {
   return TAMPER_ERROR_CODES.has(errorCode);
@@ -43,7 +40,7 @@ export function isTamperError(errorCode: string): boolean {
 /**
  * Single choke point for permanently blacklisting a license over an anti-crack trigger — called
  * both by the client's own self-report (handleBlacklist below) and by ws.ts's server-side
- * detections (malformed frame, unknown message type, session-token replay, IP mismatch). Kept
+ * detections (malformed frame, session-token replay, IP mismatch). Kept
  * here rather than duplicated per call site so every trigger produces the identical DB write and
  * log line.
  */
@@ -316,6 +313,78 @@ export async function handleGetUpdate(license: License, payload: unknown): Promi
       },
     },
   };
+}
+
+const reportIntegrityFileSchema = z.object({
+  path: z.string().min(1).max(200),
+  content: z.string().max(2_000_000),
+});
+const reportIntegritySchema = z.object({
+  version: z.string().min(1).max(50),
+  files: z.array(reportIntegrityFileSchema).min(1).max(10),
+});
+
+const REQUIRED_INTEGRITY_PATHS = [
+  "fxmanifest.lua",
+  "stuff/server/server.lua",
+  "stuff/server/ingress.js",
+] as const;
+
+/**
+ * Anti-crack: server.lua reports the raw content of a fixed set of security-critical resource
+ * files (fxmanifest.lua, server.lua, ingress.js — see Wails/CLAUDE.md) at boot; compared here
+ * directly against VersionBundle.files, the same signed reference the auto-updater already
+ * stores for that exact version — no new table, no signature re-verification needed since the
+ * comparison is against our own DB, not client-supplied trust. No VersionBundle for the reported
+ * version yet (e.g. first-ever release before a bundle was uploaded) -> skip, never blacklist on
+ * missing reference data.
+ */
+export async function handleReportIntegrity(license: License, payload: unknown): Promise<HandlerResult> {
+  const parsed = reportIntegritySchema.safeParse(payload);
+  if (!parsed.success) return { ok: false, error: "invalid_body" };
+
+  const version = await db.version.findUnique({
+    where: { version: parsed.data.version },
+    include: { bundle: true },
+  });
+  if (!version?.bundle) return { ok: true, data: { verified: null } };
+
+  const reference = version.bundle.files as Array<{ path: string; contentBase64: string }>;
+  const referenceByPath = new Map(reference.map((f) => [f.path, f.contentBase64]));
+  const reportedByPath = new Map<string, string[]>();
+  for (const file of parsed.data.files) {
+    const entries = reportedByPath.get(file.path) ?? [];
+    entries.push(file.content);
+    reportedByPath.set(file.path, entries);
+  }
+
+  const mismatches: string[] = [];
+  for (const path of REQUIRED_INTEGRITY_PATHS) {
+    const reported = reportedByPath.get(path);
+    const expectedBase64 = referenceByPath.get(path);
+    if (!reported || reported.length !== 1 || expectedBase64 === undefined) {
+      mismatches.push(path);
+      continue;
+    }
+    const actualBase64 = Buffer.from(reported[0]!, "utf8").toString("base64");
+    if (expectedBase64 !== actualBase64) mismatches.push(path);
+  }
+
+  // A legitimate resource reports exactly the fixed allow-list above. Unknown paths or duplicate
+  // entries are included in the ban reason instead of being silently ignored.
+  for (const [path, entries] of reportedByPath) {
+    if (!REQUIRED_INTEGRITY_PATHS.includes(path as (typeof REQUIRED_INTEGRITY_PATHS)[number])) {
+      mismatches.push(path);
+    } else if (entries.length > 1 && !mismatches.includes(path)) {
+      mismatches.push(path);
+    }
+  }
+
+  if (mismatches.length > 0) {
+    await blacklistLicense(license.id, `integrity check failed: ${mismatches.join(", ")}`);
+    return { ok: true, data: { verified: false } };
+  }
+  return { ok: true, data: { verified: true } };
 }
 
 const nativeWatchChangeSchema = z.object({

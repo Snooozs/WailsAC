@@ -20,6 +20,7 @@ import {
   handleNativeWatch,
   handlePlayers,
   handlePlayerState,
+  handleReportIntegrity,
   handleWebrtcClientEvent,
   isTamperError,
   livePlayersKey,
@@ -81,7 +82,8 @@ type IncomingMessage =
   | { type: "evidenceChunk"; payload: unknown }
   | { type: "evidenceFinalize"; payload: unknown }
   | { type: "getBans" }
-  | { type: "getUpdate"; payload: unknown };
+  | { type: "getUpdate"; payload: unknown }
+  | { type: "reportIntegrity"; payload: unknown };
 
 async function routeMessage(license: License, message: IncomingMessage): Promise<HandlerResult> {
   switch (message.type) {
@@ -113,6 +115,8 @@ async function routeMessage(license: License, message: IncomingMessage): Promise
       return handleGetBans(license);
     case "getUpdate":
       return handleGetUpdate(license, message.payload);
+    case "reportIntegrity":
+      return handleReportIntegrity(license, message.payload);
     default:
       return { ok: false, error: "unknown_message_type" };
   }
@@ -266,10 +270,9 @@ export function attachIngressWebSocket(server: Server) {
         ws.send(JSON.stringify({ type: "error", error: result.error, for: message.type }));
 
         if (isTamperError(result.error)) {
-          // Anti-Crack: e.g. "unknown_message_type" — an honest client only ever sends the
-          // message types it was built with; a `type` outside routeMessage's switch means the
-          // ingress protocol itself is being probed/tampered with, not a schema drifting across
-          // versions (that's "invalid_body", handled below, log-only).
+          // Only codes backed by an unambiguous tamper signal belong here. Unsupported message
+          // types are deliberately log-only because rolling deployments can briefly put a newer
+          // resource in front of an older ingress image.
           await blacklistLicense(license.id, `ingress protocol violation: ${result.error}`);
           ws.close(1008, "anti_crack_violation");
           // Deleting here (rather than leaving it to the "close" handler below) means that

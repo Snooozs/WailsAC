@@ -196,6 +196,13 @@ Panel/
   speichert. `apps/server/src/lib/license-configuration.ts` ist die serverseitige Quelle der
   Defaults; Redemption und Payment schreiben sie direkt. Der JSONB-Datenbankdefault dient als
   zusaetzliches Sicherheitsnetz fuer alle weiteren Erstellungswege.
+- **Resource-Integritaet / Rollout-Reihenfolge:** `server.lua` meldet beim Boot die drei
+  sicherheitskritischen Dateien ueber `reportIntegrity`; ingress vergleicht sie nur dann gegen
+  das `VersionBundle` derselben Version. Ohne Bundle wird fail-safe uebersprungen. Ein Release mit
+  neuem WS-Nachrichtentyp muss immer Backend zuerst, Resource danach ausrollen. Unbekannte
+  Nachrichtentypen sind wegen legitimer Rolling-Deploy-Version-Skews log-only und duerfen niemals
+  allein eine Lizenz permanent sperren. Teilberichte, Duplikate und unbekannte Pfade gelten bei
+  vorhandener Bundle-Referenz dagegen als Integrity-Mismatch.
 - Lokales Setup: `docker compose up -d && npm install && npm run db:migrate && npm run db:seed
   && npm run dev`. Seed erzeugt `dev@wailsac.eu` / `wailsdev123` (isAdmin) + 3 Test-Lizenzen.
 - **Testdaten ohne echten FiveM-Client:** `npm run simulate --workspace=@wails/ingress-api --

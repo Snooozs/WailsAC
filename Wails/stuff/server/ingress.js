@@ -329,6 +329,13 @@ exports('wailsReportNativeWatch', (payloadJson, requestId) =>
 exports('wailsBlacklist', (reason, requestId) =>
     deliver(requestId, withTimeout(send('blacklist', { reason }), 10000, 'blacklist'))
 );
+// Resource integrity check (anti-crack): server.lua reads a fixed set of security-critical local
+// files and reports them here; the Panel compares against the signed release bundle it already
+// has on file and blacklists the license on any mismatch. Pure transport, no crypto here — the
+// comparison is entirely server-side against the Panel's own DB (see Panel CLAUDE.md).
+exports('wailsReportIntegrity', (payloadJson, requestId) =>
+    deliver(requestId, withTimeout(send('reportIntegrity', JSON.parse(payloadJson)), 15000, 'reportIntegrity'))
+);
 
 // Deliberately NOT using deliver()/safe() here: an invalid signature is a successful round-trip
 // (the Panel answered fine), not a rejected promise, so it needs its own { ok: false, error }
