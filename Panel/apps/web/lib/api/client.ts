@@ -17,6 +17,7 @@ import type {
   ServerMetricPoint,
   Ticket,
   TicketMessage,
+  TicketStatus,
   User,
   Version,
 } from "@/lib/types";
@@ -328,6 +329,13 @@ export async function replyToTicket(ticketId: string, content: string): Promise<
   return request(`/tickets/${ticketId}/messages`, {
     method: "POST",
     body: JSON.stringify({ content }),
+  });
+}
+
+export async function updateTicketStatus(ticketId: string, status: TicketStatus): Promise<Ticket> {
+  return request(`/tickets/${ticketId}/status`, {
+    method: "PATCH",
+    body: JSON.stringify({ status }),
   });
 }
 

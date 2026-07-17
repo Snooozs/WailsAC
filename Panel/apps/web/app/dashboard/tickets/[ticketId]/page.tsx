@@ -1,5 +1,6 @@
 "use client";
 
+import { ChevronDown } from "lucide-react";
 import { useParams } from "next/navigation";
 import { useState } from "react";
 
@@ -7,17 +8,53 @@ import { PageHeader } from "@/components/page-header";
 import { TicketStatusBadge } from "@/components/status-badge";
 import { Avatar, AvatarFallback } from "@/components/ui/avatar";
 import { Button } from "@/components/ui/button";
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Textarea } from "@/components/ui/textarea";
 import { cn } from "@/lib/utils";
 import { formatDate } from "@/lib/format";
-import { useReplyToTicket, useTicket } from "@/lib/queries";
+import { useSession } from "@/lib/auth-client";
+import { useReplyToTicket, useTicket, useUpdateTicketStatus } from "@/lib/queries";
+import type { TicketStatus } from "@/lib/types";
+
+const STATUS_OPTIONS: TicketStatus[] = ["OPEN", "IN_PROGRESS", "CLOSED"];
+const STATUS_LABELS: Record<TicketStatus, string> = {
+  OPEN: "Open",
+  IN_PROGRESS: "In progress",
+  CLOSED: "Closed",
+};
+
+function TicketStatusControl({ ticketId, status }: { ticketId: string; status: TicketStatus }) {
+  const updateStatus = useUpdateTicketStatus(ticketId);
+
+  return (
+    <DropdownMenu>
+      <DropdownMenuTrigger render={<Button variant="outline" size="sm" className="rounded-none gap-2" />}>
+        <TicketStatusBadge status={status} />
+        <ChevronDown className="size-3" />
+      </DropdownMenuTrigger>
+      <DropdownMenuContent align="end">
+        {STATUS_OPTIONS.map((option) => (
+          <DropdownMenuItem
+            key={option}
+            disabled={option === status || updateStatus.isPending}
+            onClick={() => updateStatus.mutate(option)}
+          >
+            {STATUS_LABELS[option]}
+          </DropdownMenuItem>
+        ))}
+      </DropdownMenuContent>
+    </DropdownMenu>
+  );
+}
 
 export default function TicketDetailPage() {
   const params = useParams<{ ticketId: string }>();
+  const { data: session } = useSession();
   const { data: ticket, isLoading } = useTicket(params.ticketId);
   const reply = useReplyToTicket(params.ticketId);
   const [content, setContent] = useState("");
+  const isAdmin = session?.user?.isAdmin ?? false;
 
   if (isLoading) {
     return (
@@ -37,7 +74,17 @@ export default function TicketDetailPage() {
 
   return (
     <div className="flex flex-1 flex-col">
-      <PageHeader title={ticket.title} description={`Created by ${ticket.authorName}`} actions={<TicketStatusBadge status={ticket.status} />} />
+      <PageHeader
+        title={ticket.title}
+        description={`Created by ${ticket.authorName}`}
+        actions={
+          isAdmin ? (
+            <TicketStatusControl ticketId={params.ticketId} status={ticket.status} />
+          ) : (
+            <TicketStatusBadge status={ticket.status} />
+          )
+        }
+      />
       <div className="flex-1 space-y-4 overflow-y-auto p-4 md:p-6">
         {ticket.messages.map((message) => (
           <div key={message.id} className={cn("flex gap-3", message.isStaff && "flex-row-reverse")}>

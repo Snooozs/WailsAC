@@ -2,7 +2,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
 
 import * as api from "@/lib/api/client";
-import type { LicenseConfiguration, LicenseType, ServerLog } from "@/lib/types";
+import type { LicenseConfiguration, LicenseType, ServerLog, TicketStatus } from "@/lib/types";
 import type { NativeWatchEntry } from "@/lib/use-live-channel";
 
 export function useLicenses() {
@@ -208,6 +208,17 @@ export function useReplyToTicket(ticketId: string) {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: (content: string) => api.replyToTicket(ticketId, content),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["ticket", ticketId] });
+      queryClient.invalidateQueries({ queryKey: ["tickets"] });
+    },
+  });
+}
+
+export function useUpdateTicketStatus(ticketId: string) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (status: TicketStatus) => api.updateTicketStatus(ticketId, status),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ["ticket", ticketId] });
       queryClient.invalidateQueries({ queryKey: ["tickets"] });

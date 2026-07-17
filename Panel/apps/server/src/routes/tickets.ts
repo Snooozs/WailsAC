@@ -62,6 +62,12 @@ ticketsRouter.post("/tickets/:id/messages", async (req, res) => {
   const parsed = replySchema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: "invalid_body" });
 
+  // A staff reply on a fresh ticket counts as picking it up — matches common support-tool
+  // convention and gives OPEN tickets a signal besides "nobody ever changed this."  Doesn't touch
+  // IN_PROGRESS/CLOSED so a staff reply never silently reopens or re-flags an already-handled
+  // ticket; status is still Ticket.status's job elsewhere (PATCH below).
+  const statusUpdate = req.user!.isAdmin && ticket.status === "OPEN" ? { status: "IN_PROGRESS" as const } : {};
+
   const [message] = await db.$transaction([
     db.ticketMessage.create({
       data: {
@@ -72,8 +78,32 @@ ticketsRouter.post("/tickets/:id/messages", async (req, res) => {
       },
       include: { author: true },
     }),
-    db.ticket.update({ where: { id: ticket.id }, data: { updatedAt: new Date() } }),
+    db.ticket.update({ where: { id: ticket.id }, data: { updatedAt: new Date(), ...statusUpdate } }),
   ]);
 
   res.status(201).json(serializeTicketMessage(message));
+});
+
+const updateStatusSchema = z.object({ status: z.enum(["OPEN", "IN_PROGRESS", "CLOSED"]) });
+
+/**
+ * Staff-only: the only place Ticket.status ever changes explicitly (see also the reply handler's
+ * OPEN -> IN_PROGRESS auto-bump above). Previously nothing in the whole system ever wrote this
+ * field past its OPEN default — every ticket stayed "open" forever regardless of what staff did.
+ */
+ticketsRouter.patch("/tickets/:id/status", async (req, res) => {
+  if (!req.user!.isAdmin) return res.status(403).json({ error: "forbidden" });
+
+  const parsed = updateStatusSchema.safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error: "invalid_body" });
+
+  const ticket = await db.ticket.findUnique({ where: { id: req.params.id } });
+  if (!ticket) return res.status(404).json({ error: "not_found" });
+
+  const updated = await db.ticket.update({
+    where: { id: ticket.id },
+    data: { status: parsed.data.status, updatedAt: new Date() },
+    include: ticketInclude,
+  });
+  res.json(serializeTicket(updated));
 });
