@@ -92,6 +92,7 @@ services:
       DATABASE_URL: postgresql://wails:${POSTGRES_PASSWORD}@postgres:5432/wails_panel
       REDIS_URL: redis://redis:6379
       WEB_ORIGIN: ${WEB_URL},https://www.${DOMAIN}
+      TRUSTED_PROXY_SUBNET: ${TRUSTED_PROXY_SUBNET}
       BETTER_AUTH_URL: ${API_URL}
       BETTER_AUTH_SECRET: ${BETTER_AUTH_SECRET}
       DISCORD_CLIENT_ID: ${DISCORD_CLIENT_ID}

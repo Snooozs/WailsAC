@@ -29,8 +29,13 @@ import { legacyAuthRouter } from "./routes/legacy-auth.js";
 
 const PORT = Number(process.env.PORT ?? 3001);
 const WEB_ORIGIN = process.env.WEB_ORIGIN ?? "http://localhost:3000";
+const TRUSTED_PROXY_SUBNET = process.env.TRUSTED_PROXY_SUBNET;
 
 const app = express();
+
+if (TRUSTED_PROXY_SUBNET) {
+  app.set("trust proxy", TRUSTED_PROXY_SUBNET);
+}
 
 app.use(cors({ origin: WEB_ORIGIN.split(","), credentials: true }));
 
