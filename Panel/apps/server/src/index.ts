@@ -6,6 +6,7 @@ import { toNodeHandler } from "better-auth/node";
 import { auth } from "./auth.js";
 import { requireAdmin, requireAuth } from "./middleware/require-auth.js";
 import { attachRealtimeHub } from "./realtime/hub.js";
+import { startTicketCleanupJob } from "./lib/ticket-cleanup.js";
 
 import { licensesRouter } from "./routes/licenses.js";
 import { statsRouter } from "./routes/stats.js";
@@ -76,6 +77,7 @@ app.get("/healthz", (_req, res) => res.json({ ok: true }));
 
 const server = createServer(app);
 attachRealtimeHub(server);
+startTicketCleanupJob();
 
 server.listen(PORT, () => {
   console.log(`@wails/server listening on http://localhost:${PORT}`);
