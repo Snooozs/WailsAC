@@ -178,7 +178,78 @@ export type Version = {
   version: string;
   changelog: string;
   updatedAt: string;
+  hasBundle: boolean;
+  fileCount: number;
+  totalSize: number;
 };
+
+export type ReleaseFile = {
+  path: string;
+  size: number;
+};
+
+const WAILS_VERSION_PATTERN = /^(?:v)?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$/;
+
+type ParsedWailsVersion = {
+  core: [number, number, number];
+  prerelease: string[] | null;
+};
+
+function parseWailsVersion(version: string): ParsedWailsVersion | null {
+  const match = WAILS_VERSION_PATTERN.exec(version.trim());
+  if (!match) return null;
+  return {
+    core: [Number(match[1]), Number(match[2]), Number(match[3])],
+    prerelease: match[4] ? match[4].split(".") : null,
+  };
+}
+
+/** Strict enough for release publishing, while still allowing normal prereleases such as
+ * `0.2.0-beta.1`. A leading `v` is accepted for compatibility with older panel entries. */
+export function isValidWailsVersion(version: string): boolean {
+  return parseWailsVersion(version) !== null;
+}
+
+/** SemVer-style comparison used by the panel and the updater. Invalid legacy values sort below
+ * valid versions and can therefore never accidentally replace a valid release. */
+export function compareWailsVersions(a: string, b: string): number {
+  const left = parseWailsVersion(a);
+  const right = parseWailsVersion(b);
+  if (!left && !right) return a.localeCompare(b, undefined, { numeric: true });
+  if (!left) return -1;
+  if (!right) return 1;
+
+  for (let index = 0; index < left.core.length; index += 1) {
+    const difference = left.core[index]! - right.core[index]!;
+    if (difference !== 0) return difference;
+  }
+  if (!left.prerelease && !right.prerelease) return 0;
+  if (!left.prerelease) return 1;
+  if (!right.prerelease) return -1;
+
+  const length = Math.max(left.prerelease.length, right.prerelease.length);
+  for (let index = 0; index < length; index += 1) {
+    const leftPart = left.prerelease[index];
+    const rightPart = right.prerelease[index];
+    if (leftPart === undefined) return -1;
+    if (rightPart === undefined) return 1;
+    if (leftPart === rightPart) continue;
+    const leftNumeric = /^\d+$/.test(leftPart);
+    const rightNumeric = /^\d+$/.test(rightPart);
+    if (leftNumeric && rightNumeric) return Number(leftPart) - Number(rightPart);
+    if (leftNumeric) return -1;
+    if (rightNumeric) return 1;
+    return leftPart.localeCompare(rightPart);
+  }
+  return 0;
+}
+
+export function latestWailsVersion<T extends { version: string }>(versions: T[]): T | undefined {
+  return versions.reduce<T | undefined>(
+    (latest, candidate) => (!latest || compareWailsVersions(candidate.version, latest.version) > 0 ? candidate : latest),
+    undefined
+  );
+}
 
 // ---------------------------------------------------------------------------
 // Auto-updater bundle (Batch 3 #7) — apps/server signs on upload (admin), apps/ingress-api

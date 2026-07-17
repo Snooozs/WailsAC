@@ -1,7 +1,7 @@
 import { Router } from "express";
 import { z } from "zod";
 import { db, Prisma } from "@wails/database";
-import type { LicenseConfiguration } from "@wails/types";
+import { latestWailsVersion, type LicenseConfiguration } from "@wails/types";
 import { getOwnedLicense } from "../lib/license-access.js";
 import { withLicenseConfigurationDefaults } from "../lib/license-configuration.js";
 import { serializeLicense, serializeServerInfo, serializeServerMetric } from "../serialize.js";
@@ -40,7 +40,11 @@ licensesRouter.get("/licenses/:id/health", async (req, res) => {
   const info = await db.serverInfo.findUnique({ where: { licenseId: license.id } });
   if (!info) return res.status(404).json({ error: "not_found" });
 
-  const latest = await db.version.findFirst({ orderBy: { updatedAt: "desc" } });
+  const releases = await db.version.findMany({
+    where: { bundle: { isNot: null } },
+    select: { version: true },
+  });
+  const latest = latestWailsVersion(releases);
   const latestVersion = latest?.version ?? null;
   const checks = (info.health as Record<string, boolean> | null) ?? {};
 

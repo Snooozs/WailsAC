@@ -4,7 +4,12 @@ import { createHash } from "node:crypto";
 import { appendFile, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { db, type License } from "@wails/database";
-import { EVIDENCE_CAPTURE_ID_REGEX, EVIDENCE_FILE_NAMES } from "@wails/types";
+import {
+  compareWailsVersions,
+  EVIDENCE_CAPTURE_ID_REGEX,
+  EVIDENCE_FILE_NAMES,
+  latestWailsVersion,
+} from "@wails/types";
 import { publishLicenseEvent } from "./realtime.js";
 
 /**
@@ -293,14 +298,20 @@ export async function handleGetUpdate(license: License, payload: unknown): Promi
   const parsed = getUpdateSchema.safeParse(payload);
   if (!parsed.success) return { ok: false, error: "invalid_body" };
 
-  const latest = await db.version.findFirst({
-    orderBy: { updatedAt: "desc" },
-    include: { bundle: true },
+  const releases = await db.version.findMany({
+    where: { bundle: { isNot: null } },
+    select: { id: true, version: true },
   });
+  const latestRelease = latestWailsVersion(releases);
 
-  if (!latest?.bundle || latest.version === parsed.data.currentVersion) {
+  if (!latestRelease || compareWailsVersions(latestRelease.version, parsed.data.currentVersion) <= 0) {
     return { ok: true, data: { upToDate: true } };
   }
+  const latest = await db.version.findUnique({
+    where: { id: latestRelease.id },
+    include: { bundle: true },
+  });
+  if (!latest?.bundle) return { ok: true, data: { upToDate: true } };
 
   return {
     ok: true,

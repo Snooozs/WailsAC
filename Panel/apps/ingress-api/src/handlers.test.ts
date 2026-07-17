@@ -39,7 +39,7 @@ const { redisMock, dbMock, publishLicenseEventMock } = vi.hoisted(() => {
       ban: { create: vi.fn(), findMany: vi.fn() },
       serverLog: { create: vi.fn() },
       license: { update: vi.fn() },
-      version: { findFirst: vi.fn(), findUnique: vi.fn() },
+      version: { findMany: vi.fn(), findUnique: vi.fn() },
       $transaction: vi.fn(),
     },
     publishLicenseEventMock: vi.fn(),
@@ -141,7 +141,8 @@ beforeEach(() => {
   }));
   dbMock.$transaction.mockImplementation(async (calls: Promise<unknown>[]) => Promise.all(calls));
   dbMock.license.update.mockResolvedValue({ id: "lic-1", isBanned: true, banReason: "Anti-Crack: test" });
-  dbMock.version.findFirst.mockResolvedValue(null);
+  dbMock.version.findMany.mockResolvedValue([]);
+  dbMock.version.findUnique.mockResolvedValue(null);
 });
 
 describe("handleWebrtcClientEvent — envelope forgery (regression guard)", () => {
@@ -598,33 +599,38 @@ describe("handleGetUpdate", () => {
   it("rejects a malformed payload (non-tamper, invalid_body) before touching the DB", async () => {
     const result = await handleGetUpdate(fakeLicense, { currentVersion: 123 });
     expect(result).toEqual({ ok: false, error: "invalid_body" });
-    expect(dbMock.version.findFirst).not.toHaveBeenCalled();
+    expect(dbMock.version.findMany).not.toHaveBeenCalled();
   });
 
   it("returns upToDate: true when there is no Version at all yet", async () => {
-    dbMock.version.findFirst.mockResolvedValue(null);
+    dbMock.version.findMany.mockResolvedValue([]);
     const result = await handleGetUpdate(fakeLicense, { currentVersion: "1.0.0" });
     expect(result).toEqual({ ok: true, data: { upToDate: true } });
   });
 
-  it("returns upToDate: true when the latest Version has no bundle uploaded yet", async () => {
-    dbMock.version.findFirst.mockResolvedValue({ version: "2.0.0", bundle: null });
+  it("ignores draft versions that have no uploaded files", async () => {
+    dbMock.version.findMany.mockResolvedValue([]);
     const result = await handleGetUpdate(fakeLicense, { currentVersion: "1.0.0" });
     expect(result).toEqual({ ok: true, data: { upToDate: true } });
   });
 
   it("returns upToDate: true when the caller's currentVersion already matches the latest", async () => {
-    dbMock.version.findFirst.mockResolvedValue({
+    dbMock.version.findMany.mockResolvedValue([{
+      id: "version-1",
       version: "1.0.0",
-      bundle: { files: [], signature: "sig" },
-    });
+    }]);
     const result = await handleGetUpdate(fakeLicense, { currentVersion: "1.0.0" });
     expect(result).toEqual({ ok: true, data: { upToDate: true } });
   });
 
   it("returns the bundle as-is when the caller is on an older version", async () => {
     const bundleFiles = [{ path: "fxmanifest.lua", contentBase64: "abc123" }];
-    dbMock.version.findFirst.mockResolvedValue({
+    dbMock.version.findMany.mockResolvedValue([{
+      id: "version-2",
+      version: "2.0.0",
+    }]);
+    dbMock.version.findUnique.mockResolvedValue({
+      id: "version-2",
       version: "2.0.0",
       bundle: { files: bundleFiles, signature: "the-signature" },
     });
@@ -638,9 +644,41 @@ describe("handleGetUpdate", () => {
         bundle: { version: "2.0.0", files: bundleFiles, signature: "the-signature" },
       },
     });
-    expect(dbMock.version.findFirst).toHaveBeenCalledWith({
-      orderBy: { updatedAt: "desc" },
-      include: { bundle: true },
+    expect(dbMock.version.findMany).toHaveBeenCalledWith({
+      where: { bundle: { isNot: null } },
+      select: { id: true, version: true },
+    });
+  });
+
+  it("never downgrades a server when an older release was uploaded later", async () => {
+    dbMock.version.findMany.mockResolvedValue([
+      { id: "old", version: "0.0.1" },
+      { id: "current", version: "0.1.1" },
+    ]);
+
+    const result = await handleGetUpdate(fakeLicense, { currentVersion: "0.1.1" });
+    expect(result).toEqual({ ok: true, data: { upToDate: true } });
+  });
+
+  it("chooses the highest release version instead of the most recently edited row", async () => {
+    const newestFiles = [{ path: "fxmanifest.lua", contentBase64: "new" }];
+    dbMock.version.findMany.mockResolvedValue([
+      { id: "edited-last", version: "1.9.9" },
+      { id: "highest", version: "2.0.0" },
+    ]);
+    dbMock.version.findUnique.mockResolvedValue({
+      id: "highest",
+      version: "2.0.0",
+      bundle: { files: newestFiles, signature: "highest" },
+    });
+
+    const result = await handleGetUpdate(fakeLicense, { currentVersion: "1.0.0" });
+    expect(result).toEqual({
+      ok: true,
+      data: {
+        upToDate: false,
+        bundle: { version: "2.0.0", files: newestFiles, signature: "highest" },
+      },
     });
   });
 });

@@ -4,7 +4,13 @@ import AdmZip from "adm-zip";
 import { z } from "zod";
 import { db } from "@wails/database";
 import { generateRedemptionCode } from "@wails/crypto";
-import type { UpdateBundleFile } from "@wails/types";
+import {
+  compareWailsVersions,
+  isValidWailsVersion,
+  latestWailsVersion,
+  type ReleaseFile,
+  type UpdateBundleFile,
+} from "@wails/types";
 import { serializeCoupon, serializeRedemptionKey, serializeUser, serializeVersion } from "../serialize.js";
 import { getSystemMetrics } from "../lib/system-metrics.js";
 import { isUpdateSigningConfigured, signUpdateBundle } from "../lib/update-signing.js";
@@ -25,11 +31,12 @@ adminRouter.get("/admin/system-metrics", async (_req, res) => {
 // map counts as passed (Object.values(...).every(Boolean) on `{}` is vacuously true) — a server
 // that hasn't sent a healthReport yet isn't flagged as failing just for having nothing to report.
 adminRouter.get("/admin/server-health", async (_req, res) => {
-  const [infos, latest] = await Promise.all([
+  const [infos, releases] = await Promise.all([
     db.serverInfo.findMany({ include: { license: { select: { serverName: true } } } }),
-    db.version.findFirst({ orderBy: { updatedAt: "desc" } }),
+    db.version.findMany({ where: { bundle: { isNot: null } }, select: { version: true } }),
   ]);
 
+  const latest = latestWailsVersion(releases);
   const latestVersion = latest?.version ?? null;
 
   const servers = infos.map((info) => {
@@ -158,8 +165,14 @@ adminRouter.delete("/admin/coupons/:id", async (req, res) => {
 });
 
 const upsertVersionSchema = z.object({
-  version: z.string().min(1).max(50),
+  version: z.string().min(1).max(50).refine(isValidWailsVersion),
   changelog: z.string().min(1),
+});
+
+adminRouter.get("/admin/versions", async (_req, res) => {
+  const versions = await db.version.findMany({ include: { bundle: { select: { id: true } } } });
+  versions.sort((a, b) => compareWailsVersions(b.version, a.version));
+  res.json(versions.map(serializeVersion));
 });
 
 adminRouter.post("/admin/versions", async (req, res) => {
@@ -170,8 +183,189 @@ adminRouter.post("/admin/versions", async (req, res) => {
     where: { version: parsed.data.version },
     create: { version: parsed.data.version, changelog: parsed.data.changelog },
     update: { changelog: parsed.data.changelog },
+    include: { bundle: { select: { id: true } } },
   });
   res.status(201).json(serializeVersion(version));
+});
+
+const MAX_RELEASE_SIZE = 100 * 1024 * 1024;
+const MAX_RELEASE_FILES = 250;
+const REQUIRED_RELEASE_FILES = ["fxmanifest.lua", "stuff/server/ingress.js", "stuff/server/server.lua"] as const;
+const releaseFileUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 25 * 1024 * 1024, files: MAX_RELEASE_FILES },
+});
+
+function normalizeReleasePath(input: string): string | null {
+  let normalized = input.replace(/\\/g, "/").replace(/^\.\//, "");
+  if (normalized.startsWith("Wails/")) normalized = normalized.slice("Wails/".length);
+  if (
+    !normalized ||
+    normalized.length > 240 ||
+    normalized.includes("\0") ||
+    normalized.startsWith("/") ||
+    /^[A-Za-z]:/.test(normalized) ||
+    normalized.split("/").some((part) => !part || part === "." || part === "..")
+  ) {
+    return null;
+  }
+  return normalized;
+}
+
+function releaseFileInfo(files: UpdateBundleFile[]): ReleaseFile[] {
+  return [...files]
+    .sort((a, b) => a.path.localeCompare(b.path))
+    .map((file) => ({ path: file.path, size: Buffer.byteLength(file.contentBase64, "base64") }));
+}
+
+function stampManifestVersion(files: UpdateBundleFile[], version: string): UpdateBundleFile[] | null {
+  const manifest = files.find((file) => file.path === "fxmanifest.lua");
+  if (!manifest) return null;
+  const source = Buffer.from(manifest.contentBase64, "base64").toString("utf8");
+  const pattern = /^(\s*version\s+)(['"])[^'"\r\n]+\2/m;
+  if (!pattern.test(source)) return null;
+  const stamped = source.replace(pattern, (_match, prefix: string, quote: string) => `${prefix}${quote}${version}${quote}`);
+  return files.map((file) =>
+    file.path === "fxmanifest.lua"
+      ? { ...file, contentBase64: Buffer.from(stamped, "utf8").toString("base64") }
+      : file
+  );
+}
+
+adminRouter.get("/admin/versions/:version/files", async (req, res) => {
+  const version = await db.version.findUnique({
+    where: { version: req.params.version },
+    include: { bundle: true },
+  });
+  if (!version) return res.status(404).json({ error: "not_found" });
+  const files = (version.bundle?.files as UpdateBundleFile[] | undefined) ?? [];
+  res.json(releaseFileInfo(files));
+});
+
+const uploadReleaseFieldsSchema = z.object({
+  paths: z.string().transform((value, context) => {
+    try {
+      const parsed = JSON.parse(value);
+      if (!Array.isArray(parsed) || !parsed.every((path) => typeof path === "string")) throw new Error();
+      return parsed as string[];
+    } catch {
+      context.addIssue({ code: "custom", message: "invalid_paths" });
+      return z.NEVER;
+    }
+  }),
+  replaceAll: z.enum(["true", "false"]).default("false").transform((value) => value === "true"),
+});
+
+adminRouter.post(
+  "/admin/versions/:version/files",
+  releaseFileUpload.array("files", MAX_RELEASE_FILES),
+  async (req, res) => {
+    if (!isUpdateSigningConfigured()) {
+      return res.status(500).json({ error: "signing_key_not_configured" });
+    }
+    const routeVersion = typeof req.params.version === "string" ? req.params.version : undefined;
+    if (!routeVersion) return res.status(400).json({ error: "invalid_version" });
+    const version = await db.version.findUnique({
+      where: { version: routeVersion },
+      include: { bundle: true },
+    });
+    if (!version) return res.status(404).json({ error: "not_found" });
+
+    const parsed = uploadReleaseFieldsSchema.safeParse(req.body);
+    const uploaded = (req.files as Express.Multer.File[] | undefined) ?? [];
+    if (!parsed.success || uploaded.length === 0 || parsed.data.paths.length !== uploaded.length) {
+      return res.status(400).json({ error: "invalid_upload" });
+    }
+
+    const normalizedPaths = parsed.data.paths.map(normalizeReleasePath);
+    if (normalizedPaths.some((path) => path === null)) {
+      return res.status(400).json({ error: "invalid_file_path" });
+    }
+    const paths = normalizedPaths as string[];
+    if (new Set(paths).size !== paths.length) {
+      return res.status(400).json({ error: "duplicate_file_path" });
+    }
+
+    let existing: UpdateBundleFile[] = [];
+    if (!parsed.data.replaceAll) {
+      existing = (version.bundle?.files as UpdateBundleFile[] | undefined) ?? [];
+      // A new version starts as a copy of the latest complete release. This allows an admin to
+      // publish a normal patch by uploading only the changed file(s), while the signed updater
+      // still receives a complete, integrity-checkable resource snapshot.
+      if (existing.length === 0) {
+        const releases = await db.version.findMany({
+          where: { bundle: { isNot: null }, id: { not: version.id } },
+          include: { bundle: true },
+        });
+        const previous = latestWailsVersion(releases);
+        existing = (previous?.bundle?.files as UpdateBundleFile[] | undefined) ?? [];
+      }
+    }
+    const merged = new Map(existing.map((file) => [file.path, file]));
+    uploaded.forEach((file, index) => {
+      const path = paths[index]!;
+      if (path.endsWith("OBFUSCATION-TODO.txt")) return;
+      merged.set(path, { path, contentBase64: file.buffer.toString("base64") });
+    });
+    let files = [...merged.values()].sort((a, b) => a.path.localeCompare(b.path));
+    const missingRequired = REQUIRED_RELEASE_FILES.filter((path) => !merged.has(path));
+    if (missingRequired.length > 0) {
+      return res.status(400).json({ error: "incomplete_release", missing: missingRequired });
+    }
+    const stamped = stampManifestVersion(files, version.version);
+    if (!stamped) return res.status(400).json({ error: "invalid_fxmanifest_version" });
+    files = stamped;
+    const totalSize = files.reduce((total, file) => total + Buffer.byteLength(file.contentBase64, "base64"), 0);
+    if (files.length === 0) return res.status(400).json({ error: "empty_release" });
+    if (files.length > MAX_RELEASE_FILES || totalSize > MAX_RELEASE_SIZE) {
+      return res.status(413).json({ error: "release_too_large" });
+    }
+
+    const signature = signUpdateBundle(version.version, files);
+    await db.versionBundle.upsert({
+      where: { versionId: version.id },
+      create: { versionId: version.id, files, signature },
+      update: { files, signature },
+    });
+    await db.version.update({ where: { id: version.id }, data: { updatedAt: new Date() } });
+    res.status(201).json(releaseFileInfo(files));
+  }
+);
+
+const deleteReleaseFilesSchema = z.object({ paths: z.array(z.string()).min(1).max(MAX_RELEASE_FILES) });
+
+adminRouter.delete("/admin/versions/:version/files", async (req, res) => {
+  if (!isUpdateSigningConfigured()) {
+    return res.status(500).json({ error: "signing_key_not_configured" });
+  }
+  const parsed = deleteReleaseFilesSchema.safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error: "invalid_body" });
+  const version = await db.version.findUnique({
+    where: { version: req.params.version },
+    include: { bundle: true },
+  });
+  if (!version) return res.status(404).json({ error: "not_found" });
+  if (!version.bundle) return res.json([]);
+
+  const paths = new Set(parsed.data.paths.map(normalizeReleasePath));
+  if (paths.has(null)) return res.status(400).json({ error: "invalid_file_path" });
+  const files = (version.bundle.files as UpdateBundleFile[]).filter((file) => !paths.has(file.path));
+  const missingRequired = REQUIRED_RELEASE_FILES.filter((path) => !files.some((file) => file.path === path));
+  if (files.length > 0 && missingRequired.length > 0) {
+    return res.status(400).json({ error: "required_release_file", missing: missingRequired });
+  }
+  if (files.length === 0) {
+    await db.versionBundle.delete({ where: { versionId: version.id } });
+    await db.version.update({ where: { id: version.id }, data: { updatedAt: new Date() } });
+    return res.json([]);
+  }
+
+  await db.versionBundle.update({
+    where: { versionId: version.id },
+    data: { files, signature: signUpdateBundle(version.version, files) },
+  });
+  await db.version.update({ where: { id: version.id }, data: { updatedAt: new Date() } });
+  res.json(releaseFileInfo(files));
 });
 
 // Auto-updater (Batch 3 #7): admin uploads the deploy-ready `dist/Wails/` folder as a ZIP, we
@@ -180,12 +374,20 @@ adminRouter.post("/admin/versions", async (req, res) => {
 // unchanged over the authenticated FiveM WebSocket, never re-signing or re-deriving it.
 const bundleUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 100 * 1024 * 1024 } });
 
+adminRouter.post("/admin/versions/bundle", (_req, res) => {
+  res.status(410).json({ error: "zip_upload_retired" });
+});
+
 const uploadBundleFieldsSchema = z.object({
-  version: z.string().min(1).max(50),
+  version: z.string().min(1).max(50).refine(isValidWailsVersion),
   changelog: z.string().min(1),
 });
 
 adminRouter.post("/admin/versions/bundle", bundleUpload.single("bundle"), async (req, res) => {
+  // Retired in favour of the path-safe file manager above. Keep the route temporarily so older
+  // panel tabs receive an explicit response instead of retrying a no-longer-supported ZIP flow.
+  return res.status(410).json({ error: "zip_upload_retired" });
+  /* c8 ignore start -- compatibility code below will be removed after the rollout window */
   if (!isUpdateSigningConfigured()) {
     return res.status(500).json({ error: "signing_key_not_configured" });
   }
@@ -193,11 +395,11 @@ adminRouter.post("/admin/versions/bundle", bundleUpload.single("bundle"), async 
 
   const parsed = uploadBundleFieldsSchema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: "invalid_body" });
-  const { version, changelog } = parsed.data;
+  const { version, changelog } = parsed.data!;
 
   let zip: AdmZip;
   try {
-    zip = new AdmZip(req.file.buffer);
+    zip = new AdmZip(req.file!.buffer);
   } catch {
     return res.status(400).json({ error: "invalid_zip" });
   }
@@ -229,6 +431,7 @@ adminRouter.post("/admin/versions/bundle", bundleUpload.single("bundle"), async 
   });
 
   res.status(201).json(serializeVersion(versionRecord));
+  /* c8 ignore stop */
 });
 
 adminRouter.get("/admin/users", async (_req, res) => {

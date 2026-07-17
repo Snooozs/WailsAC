@@ -189,12 +189,25 @@ export function serializeApiKey(key: DbApiKey & { license: Pick<DbLicense, "expi
   };
 }
 
-export function serializeVersion(version: DbVersion): Version {
+type VersionWithOptionalBundle = DbVersion & {
+  bundle?: { id?: string; files?: unknown } | null;
+};
+
+export function serializeVersion(version: VersionWithOptionalBundle): Version {
+  const files = Array.isArray(version.bundle?.files)
+    ? (version.bundle.files as Array<{ contentBase64?: unknown }>)
+    : [];
   return {
     id: version.id,
     version: version.version,
     changelog: version.changelog,
     updatedAt: version.updatedAt.toISOString(),
+    hasBundle: Boolean(version.bundle),
+    fileCount: files.length,
+    totalSize: files.reduce((total, file) => {
+      if (typeof file.contentBase64 !== "string") return total;
+      return total + Buffer.byteLength(file.contentBase64, "base64");
+    }, 0),
   };
 }
 

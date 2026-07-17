@@ -243,19 +243,51 @@ export function useVersions() {
   return useQuery({ queryKey: ["versions"], queryFn: api.getVersions });
 }
 
+export function useAdminVersions() {
+  return useQuery({ queryKey: ["admin-versions"], queryFn: api.getAdminVersions });
+}
+
 export function useCreateVersion() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: (input: { version: string; changelog: string }) => api.createVersion(input),
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["versions"] }),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["versions"] });
+      queryClient.invalidateQueries({ queryKey: ["admin-versions"] });
+    },
   });
 }
 
-export function useUploadVersionBundle() {
+export function useReleaseFiles(version: string, enabled: boolean) {
+  return useQuery({
+    queryKey: ["release-files", version],
+    queryFn: () => api.getReleaseFiles(version),
+    enabled,
+  });
+}
+
+export function useUploadReleaseFiles(version: string) {
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: (input: { version: string; changelog: string; bundle: File }) => api.uploadVersionBundle(input),
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["versions"] }),
+    mutationFn: (input: { files: Array<{ file: File; path: string }>; replaceAll: boolean }) =>
+      api.uploadReleaseFiles({ version, ...input }),
+    onSuccess: (files) => {
+      queryClient.setQueryData(["release-files", version], files);
+      queryClient.invalidateQueries({ queryKey: ["versions"] });
+      queryClient.invalidateQueries({ queryKey: ["admin-versions"] });
+    },
+  });
+}
+
+export function useDeleteReleaseFiles(version: string) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (paths: string[]) => api.deleteReleaseFiles(version, paths),
+    onSuccess: (files) => {
+      queryClient.setQueryData(["release-files", version], files);
+      queryClient.invalidateQueries({ queryKey: ["versions"] });
+      queryClient.invalidateQueries({ queryKey: ["admin-versions"] });
+    },
   });
 }
 

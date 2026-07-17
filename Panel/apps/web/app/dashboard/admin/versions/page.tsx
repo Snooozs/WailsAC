@@ -1,11 +1,8 @@
 "use client";
 
-import { zodResolver } from "@hookform/resolvers/zod";
-import { Plus, Upload } from "lucide-react";
-import { useState } from "react";
-import { useForm } from "react-hook-form";
+import { FileUp, FolderOpen, FolderUp, Loader2, Plus, Trash2 } from "lucide-react";
+import { useState, type DragEvent } from "react";
 import { toast } from "sonner";
-import { z } from "zod";
 
 import { PageHeader } from "@/components/page-header";
 import { Button } from "@/components/ui/button";
@@ -24,7 +21,27 @@ import { Label } from "@/components/ui/label";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Textarea } from "@/components/ui/textarea";
 import { formatDate } from "@/lib/format";
-import { useCreateVersion, useUploadVersionBundle, useVersions } from "@/lib/queries";
+import {
+  useAdminVersions,
+  useCreateVersion,
+  useDeleteReleaseFiles,
+  useReleaseFiles,
+  useUploadReleaseFiles,
+} from "@/lib/queries";
+import type { Version } from "@/lib/types";
+
+type QueuedFile = { file: File; path: string };
+
+function formatBytes(bytes: number) {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
+}
+
+function resourcePath(file: File) {
+  const relative = file.webkitRelativePath || file.name;
+  return relative.replace(/\\/g, "/").replace(/^Wails\//i, "");
+}
 
 function PushVersionDialog() {
   const [open, setOpen] = useState(false);
@@ -40,9 +57,9 @@ function PushVersionDialog() {
   return (
     <Dialog
       open={open}
-      onOpenChange={(o) => {
-        setOpen(o);
-        if (!o) reset();
+      onOpenChange={(next) => {
+        setOpen(next);
+        if (!next) reset();
       }}
     >
       <DialogTrigger render={<Button className="rounded-none" />}>
@@ -50,17 +67,29 @@ function PushVersionDialog() {
       </DialogTrigger>
       <DialogContent>
         <DialogHeader>
-          <DialogTitle>Publish version</DialogTitle>
-          <DialogDescription>Immediately becomes the current version on the download page.</DialogDescription>
+          <DialogTitle>Create release draft</DialogTitle>
+          <DialogDescription>
+            The release becomes available only after you add its deployment files.
+          </DialogDescription>
         </DialogHeader>
         <div className="space-y-3">
           <div className="space-y-2">
             <Label>Version</Label>
-            <Input value={version} onChange={(e) => setVersion(e.target.value)} placeholder="e.g. 1.4.0" className="rounded-none" />
+            <Input
+              value={version}
+              onChange={(event) => setVersion(event.target.value)}
+              placeholder="e.g. 0.1.2"
+              className="rounded-none"
+            />
           </div>
           <div className="space-y-2">
             <Label>Changelog</Label>
-            <Textarea value={changelog} onChange={(e) => setChangelog(e.target.value)} rows={5} className="rounded-none" />
+            <Textarea
+              value={changelog}
+              onChange={(event) => setChangelog(event.target.value)}
+              rows={5}
+              className="rounded-none"
+            />
           </div>
         </div>
         <DialogFooter>
@@ -72,15 +101,16 @@ function PushVersionDialog() {
                 { version: version.trim(), changelog: changelog.trim() },
                 {
                   onSuccess: () => {
-                    toast.success(`Version ${version} published`);
+                    toast.success(`Version ${version.trim()} created`);
                     setOpen(false);
                     reset();
                   },
+                  onError: () => toast.error("Use a version such as 0.1.2 or 0.2.0-beta.1"),
                 }
               )
             }
           >
-            Publish
+            Create draft
           </Button>
         </DialogFooter>
       </DialogContent>
@@ -88,124 +118,192 @@ function PushVersionDialog() {
   );
 }
 
-const uploadBundleSchema = z.object({
-  version: z.string().min(1, "Version is required"),
-  changelog: z.string().min(1, "Changelog is required"),
-  bundle: z
-    .any()
-    .refine((files) => files instanceof FileList && files.length === 1, "Please select exactly one ZIP file")
-    .refine((files) => files?.[0]?.name?.toLowerCase().endsWith(".zip"), "Only .zip files are allowed"),
-});
-
-type UploadBundleForm = z.infer<typeof uploadBundleSchema>;
-
-function UploadBundleDialog() {
+function ReleaseFilesDialog({ version }: { version: Version }) {
   const [open, setOpen] = useState(false);
-  const uploadBundle = useUploadVersionBundle();
-  const {
-    register,
-    handleSubmit,
-    reset,
-    formState: { errors },
-  } = useForm<UploadBundleForm>({
-    resolver: zodResolver(uploadBundleSchema),
-    defaultValues: { version: "", changelog: "" },
-  });
+  const [queued, setQueued] = useState<QueuedFile[]>([]);
+  const [replaceAll, setReplaceAll] = useState(false);
+  const stored = useReleaseFiles(version.version, open);
+  const upload = useUploadReleaseFiles(version.version);
+  const remove = useDeleteReleaseFiles(version.version);
 
-  const onSubmit = handleSubmit((data) => {
-    const bundle = (data.bundle as FileList)[0];
-    uploadBundle.mutate(
-      { version: data.version.trim(), changelog: data.changelog.trim(), bundle },
-      {
-        onSuccess: () => {
-          toast.success(`Bundle for version ${data.version.trim()} uploaded`);
-          setOpen(false);
-          reset();
-        },
-        onError: (error) => toast.error(error.message === "invalid_signature" ? "Signature verification failed" : "Upload failed"),
-      }
-    );
-  });
+  const queueFiles = (fileList: FileList | null) => {
+    if (!fileList) return;
+    const next = Array.from(fileList)
+      .filter((file) => !file.name.endsWith("OBFUSCATION-TODO.txt"))
+      .map((file) => ({ file, path: resourcePath(file) }));
+    setQueued((current) => {
+      const merged = new Map(current.map((entry) => [entry.path, entry]));
+      next.forEach((entry) => merged.set(entry.path, entry));
+      return [...merged.values()].sort((a, b) => a.path.localeCompare(b.path));
+    });
+  };
+
+  const handleDrop = (event: DragEvent<HTMLDivElement>) => {
+    event.preventDefault();
+    queueFiles(event.dataTransfer.files);
+  };
 
   return (
     <Dialog
       open={open}
-      onOpenChange={(o) => {
-        setOpen(o);
-        if (!o) reset();
+      onOpenChange={(next) => {
+        setOpen(next);
+        if (!next) {
+          setQueued([]);
+          setReplaceAll(false);
+        }
       }}
     >
-      <DialogTrigger render={<Button variant="outline" className="rounded-none" />}>
-        <Upload className="size-4" /> Upload bundle
+      <DialogTrigger render={<Button variant="outline" size="sm" className="rounded-none" />}>
+        <FolderOpen className="size-4" /> Files
       </DialogTrigger>
-      <DialogContent>
-        <form onSubmit={onSubmit} className="contents">
-          <DialogHeader>
-            <DialogTitle>Upload signed bundle</DialogTitle>
-            <DialogDescription>
-              ZIP file of the deployment-ready dist/Wails/ directory. Creates or updates the version.
-            </DialogDescription>
-          </DialogHeader>
-          <div className="space-y-3">
-            <div className="space-y-2">
-              <Label>Version</Label>
-              <Input {...register("version")} placeholder="e.g. 1.4.0" className="rounded-none" />
-              {errors.version && <p className="text-xs text-destructive">{errors.version.message}</p>}
-            </div>
-            <div className="space-y-2">
-              <Label>Changelog</Label>
-              <Textarea {...register("changelog")} rows={5} className="rounded-none" />
-              {errors.changelog && <p className="text-xs text-destructive">{errors.changelog.message}</p>}
-            </div>
-            <div className="space-y-2">
-              <Label>Bundle (.zip)</Label>
-              <Input type="file" accept=".zip" {...register("bundle")} className="rounded-none" />
-              {errors.bundle && <p className="text-xs text-destructive">{errors.bundle.message as string}</p>}
-            </div>
+      <DialogContent className="sm:max-w-3xl">
+        <DialogHeader>
+          <DialogTitle>Release files · v{version.version}</DialogTitle>
+          <DialogDescription>
+            The first release needs the complete deployment-ready Wails folder. Later releases inherit it, so you can upload only changed files. Every change is signed automatically.
+          </DialogDescription>
+        </DialogHeader>
+
+        <div
+          className="border border-dashed p-5 text-center"
+          onDragOver={(event) => event.preventDefault()}
+          onDrop={handleDrop}
+        >
+          <p className="text-sm font-medium">Drop files here</p>
+          <p className="mt-1 text-xs text-muted-foreground">or select individual files / the complete Wails folder</p>
+          <div className="mt-4 flex flex-wrap justify-center gap-2">
+            <Label className="inline-flex h-9 cursor-pointer items-center gap-2 border px-3 text-sm font-medium">
+              <FileUp className="size-4" /> Select files
+              <input type="file" multiple className="hidden" onChange={(event) => queueFiles(event.currentTarget.files)} />
+            </Label>
+            <Label className="inline-flex h-9 cursor-pointer items-center gap-2 border px-3 text-sm font-medium">
+              <FolderUp className="size-4" /> Select folder
+              <input
+                type="file"
+                multiple
+                className="hidden"
+                onChange={(event) => queueFiles(event.currentTarget.files)}
+                {...({ webkitdirectory: "", directory: "" } as Record<string, string>)}
+              />
+            </Label>
           </div>
-          <DialogFooter>
-            <Button type="submit" className="rounded-none" disabled={uploadBundle.isPending}>
-              {uploadBundle.isPending ? "Uploading…" : "Upload"}
-            </Button>
-          </DialogFooter>
-        </form>
+        </div>
+
+        {queued.length > 0 && (
+          <div className="space-y-2">
+            <div className="flex items-center justify-between">
+              <p className="text-sm font-medium">Ready to upload ({queued.length})</p>
+              <Button variant="ghost" size="sm" onClick={() => setQueued([])}>Clear</Button>
+            </div>
+            <div className="max-h-32 overflow-y-auto border">
+              {queued.map((entry) => (
+                <div key={entry.path} className="flex items-center justify-between gap-3 border-b px-3 py-2 text-xs last:border-b-0">
+                  <span className="min-w-0 truncate font-mono">{entry.path}</span>
+                  <span className="shrink-0 text-muted-foreground">{formatBytes(entry.file.size)}</span>
+                </div>
+              ))}
+            </div>
+            <label className="flex items-center gap-2 text-xs text-muted-foreground">
+              <input type="checkbox" checked={replaceAll} onChange={(event) => setReplaceAll(event.target.checked)} />
+              Replace the entire release folder (unchecked: add or replace selected files only)
+            </label>
+          </div>
+        )}
+
+        <div className="space-y-2">
+          <p className="text-sm font-medium">Stored files ({stored.data?.length ?? 0})</p>
+          <div className="max-h-52 overflow-y-auto border">
+            {stored.isLoading ? (
+              <div className="p-4"><Skeleton className="h-8 w-full" /></div>
+            ) : stored.data?.length ? (
+              stored.data.map((file) => (
+                <div key={file.path} className="flex items-center gap-3 border-b px-3 py-2 text-xs last:border-b-0">
+                  <span className="min-w-0 flex-1 truncate font-mono">{file.path}</span>
+                  <span className="shrink-0 text-muted-foreground">{formatBytes(file.size)}</span>
+                  <Button
+                    variant="ghost"
+                    size="icon-sm"
+                    aria-label={`Delete ${file.path}`}
+                    disabled={remove.isPending}
+                    onClick={() =>
+                      remove.mutate([file.path], {
+                        onSuccess: () => toast.success(`${file.path} removed`),
+                        onError: () => toast.error("Could not remove file"),
+                      })
+                    }
+                  >
+                    <Trash2 className="size-3.5" />
+                  </Button>
+                </div>
+              ))
+            ) : (
+              <p className="p-4 text-sm text-muted-foreground">No files yet. This version is still a draft.</p>
+            )}
+          </div>
+        </div>
+
+        <DialogFooter>
+          <Button
+            className="rounded-none"
+            disabled={queued.length === 0 || upload.isPending}
+            onClick={() =>
+              upload.mutate(
+                { files: queued, replaceAll },
+                {
+                  onSuccess: () => {
+                    toast.success(`Release v${version.version} signed and published`);
+                    setQueued([]);
+                    setReplaceAll(false);
+                  },
+                  onError: () => toast.error("Upload failed. Check the file paths and signing configuration."),
+                }
+              )
+            }
+          >
+            {upload.isPending && <Loader2 className="size-4 animate-spin" />}
+            {replaceAll ? "Replace and publish" : "Upload and publish"}
+          </Button>
+        </DialogFooter>
       </DialogContent>
     </Dialog>
   );
 }
 
 export default function AdminVersionsPage() {
-  const { data: versions, isLoading } = useVersions();
+  const { data: versions, isLoading } = useAdminVersions();
+  const current = versions?.find((version) => version.hasBundle);
 
   return (
     <div className="flex-1 space-y-4 p-4 md:p-6">
       <PageHeader
         title="Versions"
-        description="Manage anti-cheat releases and changelogs"
-        actions={
-          <>
-            <UploadBundleDialog />
-            <PushVersionDialog />
-          </>
-        }
+        description="Create releases, manage their resource files and publish signed updates"
+        actions={<PushVersionDialog />}
       />
       {isLoading ? (
         <Skeleton className="h-64 w-full" />
       ) : (
         <div className="space-y-3">
-          {versions?.map((version, i) => (
+          {versions?.map((version) => (
             <Card key={version.id}>
-              <CardContent className="flex items-start justify-between gap-4 py-3">
-                <div>
+              <CardContent className="flex flex-wrap items-start justify-between gap-4 py-3">
+                <div className="min-w-0 flex-1">
                   <p className="font-medium">
-                    v{version.version} {i === 0 && <span className="ml-2 text-xs text-primary">Current</span>}
+                    v{version.version}
+                    {current?.id === version.id && <span className="ml-2 text-xs text-primary">Current</span>}
+                    {!version.hasBundle && <span className="ml-2 text-xs text-muted-foreground">Draft</span>}
                   </p>
                   <p className="text-sm text-muted-foreground">{version.changelog}</p>
                 </div>
-                <span className="shrink-0 text-xs text-muted-foreground">{formatDate(version.updatedAt)}</span>
+                <div className="flex shrink-0 items-center gap-3">
+                  <span className="text-xs text-muted-foreground">{formatDate(version.updatedAt)}</span>
+                  <ReleaseFilesDialog version={version} />
+                </div>
               </CardContent>
             </Card>
           ))}
+          {!versions?.length && <p className="text-sm text-muted-foreground">No release drafts yet.</p>}
         </div>
       )}
     </div>

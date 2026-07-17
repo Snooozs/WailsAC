@@ -10,6 +10,7 @@ import type {
   LivePlayerState,
   Member,
   Player,
+  ReleaseFile,
   RedemptionKey,
   ServerInfo,
   ServerLog,
@@ -397,16 +398,46 @@ export async function getVersions(): Promise<Version[]> {
   return request("/versions");
 }
 
+export async function getAdminVersions(): Promise<Version[]> {
+  return request("/admin/versions");
+}
+
 export async function createVersion(input: { version: string; changelog: string }): Promise<Version> {
   return request("/admin/versions", { method: "POST", body: JSON.stringify(input) });
 }
 
-export async function uploadVersionBundle(input: { version: string; changelog: string; bundle: File }): Promise<Version> {
+export async function getReleaseFiles(version: string): Promise<ReleaseFile[]> {
+  return request(`/admin/versions/${encodeURIComponent(version)}/files`);
+}
+
+export async function uploadReleaseFiles(input: {
+  version: string;
+  files: Array<{ file: File; path: string }>;
+  replaceAll: boolean;
+}): Promise<ReleaseFile[]> {
   const formData = new FormData();
-  formData.append("version", input.version);
-  formData.append("changelog", input.changelog);
-  formData.append("bundle", input.bundle);
-  return requestMultipart("/admin/versions/bundle", formData);
+  formData.append("paths", JSON.stringify(input.files.map((entry) => entry.path)));
+  formData.append("replaceAll", String(input.replaceAll));
+  input.files.forEach((entry) => formData.append("files", entry.file, entry.file.name));
+  return requestMultipart(`/admin/versions/${encodeURIComponent(input.version)}/files`, formData);
+}
+
+export async function deleteReleaseFiles(version: string, paths: string[]): Promise<ReleaseFile[]> {
+  return request(`/admin/versions/${encodeURIComponent(version)}/files`, {
+    method: "DELETE",
+    body: JSON.stringify({ paths }),
+  });
+}
+
+export async function downloadLatestResource(): Promise<{ blob: Blob; filename: string }> {
+  const res = await fetch(`${API_URL}/api/versions/download`, { credentials: "include" });
+  if (!res.ok) {
+    const body = await res.json().catch(() => ({}));
+    throw new ApiError(res.status, body.error ?? res.statusText);
+  }
+  const disposition = res.headers.get("content-disposition") ?? "";
+  const filename = /filename="([^"]+)"/.exec(disposition)?.[1] ?? "Wails.zip";
+  return { blob: await res.blob(), filename };
 }
 
 // ---------------------------------------------------------------------------
