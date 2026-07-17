@@ -1,4 +1,11 @@
-import { randomBytes, timingSafeEqual, scrypt as scryptCallback, sign as edSign, verify as edVerify } from "node:crypto";
+import {
+  createHash,
+  randomBytes,
+  timingSafeEqual,
+  scrypt as scryptCallback,
+  sign as edSign,
+  verify as edVerify,
+} from "node:crypto";
 import { promisify } from "node:util";
 import { hash as argon2Hash, verify as argon2Verify } from "@node-rs/argon2";
 
@@ -41,6 +48,35 @@ export function hashSecret(secret: string): Promise<string> {
 
 export function verifySecretHash(secret: string, hash: string): Promise<boolean> {
   return argon2Verify(hash, secret);
+}
+
+const ACCOUNT_KEY_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+
+/**
+ * Anonymous account credential with 80 bits of entropy. The alphabet has exactly 32 symbols,
+ * so selecting with the low five random bits is unbiased. The raw key is only returned once;
+ * callers persist the deterministic lookup hash plus the password hash instead.
+ */
+export function generateAccountKey(): string {
+  const bytes = randomBytes(16);
+  const encoded = [...bytes].map((byte) => ACCOUNT_KEY_ALPHABET[byte & 31]).join("");
+  return `WAILS-${encoded.slice(0, 4)}-${encoded.slice(4, 8)}-${encoded.slice(8, 12)}-${encoded.slice(12)}`;
+}
+
+export function deriveAccountKeyIdentity(key: string): {
+  normalizedKey: string;
+  lookupHash: string;
+  email: string;
+  username: string;
+} {
+  const normalizedKey = key.trim().toUpperCase();
+  const lookupHash = createHash("sha256").update(normalizedKey).digest("hex");
+  return {
+    normalizedKey,
+    lookupHash,
+    email: `${lookupHash}@account.wails.invalid`,
+    username: `anon-${lookupHash.slice(0, 12)}`,
+  };
 }
 
 /**

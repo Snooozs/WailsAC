@@ -41,6 +41,7 @@ app.use(cors({ origin: WEB_ORIGIN.split(","), credentials: true }));
 
 // Keep JSON parsing scoped so the better-auth handler below still receives its raw body.
 app.use("/api/auth/legacy-key", express.json(), legacyAuthRouter);
+app.use("/api/auth/account-key", express.json(), legacyAuthRouter);
 
 // better-auth needs the raw (un-parsed) request body — mount before express.json().
 app.all("/api/auth/*splat", toNodeHandler(auth));

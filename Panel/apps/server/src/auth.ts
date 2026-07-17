@@ -44,6 +44,15 @@ export const auth = betterAuth({
     },
   } : undefined,
   plugins: [twoFactor()],
+  databaseHooks: {
+    session: {
+      create: {
+        async before(session) {
+          return { data: { ...session, ipAddress: null, userAgent: null } };
+        },
+      },
+    },
+  },
   user: {
     additionalFields: {
       username: { type: "string", required: true },

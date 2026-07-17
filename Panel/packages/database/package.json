@@ -10,6 +10,7 @@
     "migrate": "prisma migrate dev",
     "seed": "tsx prisma/seed.ts",
     "create-redemption-key": "tsx scripts/create-redemption-key.ts",
+    "bootstrap-admin-key": "tsx scripts/bootstrap-admin-key.ts",
     "studio": "prisma studio",
     "postinstall": "prisma generate && npm run build"
   },
