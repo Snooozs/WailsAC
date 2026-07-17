@@ -149,6 +149,26 @@ export type Ticket = {
   messages: TicketMessage[];
 };
 
+export type TicketTranscriptMessage = {
+  authorName: string;
+  isStaff: boolean;
+  content: string;
+  createdAt: string;
+};
+
+export type TicketTranscript = {
+  id: string;
+  originalTicketId: string;
+  title: string;
+  authorName: string;
+  status: TicketStatus;
+  messages: TicketTranscriptMessage[];
+  deletedByName: string;
+  deletedAt: string;
+  ticketCreatedAt: string;
+  ticketUpdatedAt: string;
+};
+
 export type ChatMessage = {
   id: string;
   authorName: string;

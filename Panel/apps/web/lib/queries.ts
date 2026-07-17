@@ -230,8 +230,19 @@ export function useDeleteTicket() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: (ticketId: string) => api.deleteTicket(ticketId),
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["tickets"] }),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["tickets"] });
+      queryClient.invalidateQueries({ queryKey: ["ticket-transcripts"] });
+    },
   });
+}
+
+export function useTicketTranscripts() {
+  return useQuery({ queryKey: ["ticket-transcripts"], queryFn: api.getTicketTranscripts });
+}
+
+export function useTicketTranscript(id: string) {
+  return useQuery({ queryKey: ["ticket-transcript", id], queryFn: () => api.getTicketTranscript(id) });
 }
 
 export function useChatMessages() {

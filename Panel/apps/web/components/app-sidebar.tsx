@@ -67,6 +67,7 @@ const adminNav = [
   { title: "Licenses", url: "/dashboard/admin/licenses", icon: ShieldUser },
   { title: "Redemption-Keys", url: "/dashboard/admin/redemption-keys", icon: KeyRound },
   { title: "Tickets", url: "/dashboard/admin/tickets", icon: Ticket },
+  { title: "Ticket Transcripts", url: "/dashboard/admin/ticket-transcripts", icon: FileText },
   { title: "Coupons", url: "/dashboard/admin/coupons", icon: TicketPercent },
 ];
 

@@ -18,6 +18,7 @@ import type {
   Ticket,
   TicketMessage,
   TicketStatus,
+  TicketTranscript,
   User,
   Version,
 } from "@/lib/types";
@@ -341,6 +342,19 @@ export async function updateTicketStatus(ticketId: string, status: TicketStatus)
 
 export async function deleteTicket(ticketId: string): Promise<void> {
   await request(`/tickets/${ticketId}`, { method: "DELETE" });
+}
+
+export async function getTicketTranscripts(): Promise<TicketTranscript[]> {
+  return request("/ticket-transcripts");
+}
+
+export async function getTicketTranscript(id: string): Promise<TicketTranscript | null> {
+  try {
+    return await request(`/ticket-transcripts/${id}`);
+  } catch (e) {
+    if (e instanceof ApiError && e.status === 404) return null;
+    throw e;
+  }
 }
 
 // ---------------------------------------------------------------------------

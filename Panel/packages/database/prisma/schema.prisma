@@ -359,6 +359,26 @@ model TicketMessage {
   @@map("ticket_messages")
 }
 
+// A snapshot taken right before a Ticket is deleted — either by staff (DELETE /tickets/:id) or
+// by the automatic 7-day-after-close cleanup (lib/ticket-cleanup.ts). Deliberately NOT a
+// relation back to User/Ticket: both may be long gone by the time anyone reads this, so author
+// names and message content are copied as plain strings/JSON, not references.
+model TicketTranscript {
+  id               String       @id @default(cuid())
+  originalTicketId String
+  title            String
+  authorName       String
+  status           TicketStatus
+  messages         Json // Array<{ authorName, isStaff, content, createdAt }>
+  deletedByName    String // admin username, or "system (auto-cleanup)" for the 7-day job
+  deletedAt        DateTime     @default(now())
+  ticketCreatedAt  DateTime
+  ticketUpdatedAt  DateTime
+
+  @@index([deletedAt])
+  @@map("ticket_transcripts")
+}
+
 // ---------------------------------------------------------------------------
 // Chat
 // ---------------------------------------------------------------------------

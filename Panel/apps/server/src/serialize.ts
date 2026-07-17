@@ -9,6 +9,7 @@ import type {
   ServerMetrics as DbServerMetrics,
   Ticket as DbTicket,
   TicketMessage as DbTicketMessage,
+  TicketTranscript as DbTicketTranscript,
   ChatMessage as DbChatMessage,
   APIKey as DbApiKey,
   Version as DbVersion,
@@ -26,6 +27,7 @@ import type {
   ServerMetricPoint,
   Ticket,
   TicketMessage,
+  TicketTranscript,
   ChatMessage,
   ApiKey,
   Version,
@@ -157,6 +159,21 @@ export function serializeTicketMessage(
     isStaff: message.isStaff,
     content: message.content,
     createdAt: message.createdAt.toISOString(),
+  };
+}
+
+export function serializeTicketTranscript(transcript: DbTicketTranscript): TicketTranscript {
+  return {
+    id: transcript.id,
+    originalTicketId: transcript.originalTicketId,
+    title: transcript.title,
+    authorName: transcript.authorName,
+    status: transcript.status,
+    messages: transcript.messages as TicketTranscript["messages"],
+    deletedByName: transcript.deletedByName,
+    deletedAt: transcript.deletedAt.toISOString(),
+    ticketCreatedAt: transcript.ticketCreatedAt.toISOString(),
+    ticketUpdatedAt: transcript.ticketUpdatedAt.toISOString(),
   };
 }
 

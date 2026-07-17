@@ -1,7 +1,8 @@
 import { Router } from "express";
 import { z } from "zod";
 import { db } from "@wails/database";
-import { serializeTicket, serializeTicketMessage } from "../serialize.js";
+import { serializeTicket, serializeTicketMessage, serializeTicketTranscript } from "../serialize.js";
+import { archiveAndDeleteTicket } from "../lib/ticket-transcript.js";
 
 export const ticketsRouter = Router();
 
@@ -28,15 +29,30 @@ ticketsRouter.get("/tickets/:id", async (req, res) => {
 
 // Staff-only, on top of the automatic 7-day-after-close cleanup (lib/ticket-cleanup.ts) — lets
 // staff remove a ticket immediately (spam, duplicate, resolved-and-not-worth-waiting-a-week-for).
-// TicketMessage cascades on Ticket delete (schema.prisma).
+// Every deletion path goes through archiveAndDeleteTicket, so a transcript always exists first.
 ticketsRouter.delete("/tickets/:id", async (req, res) => {
   if (!req.user!.isAdmin) return res.status(403).json({ error: "forbidden" });
 
-  const ticket = await db.ticket.findUnique({ where: { id: req.params.id } });
+  const ticket = await db.ticket.findUnique({ where: { id: req.params.id }, include: ticketInclude });
   if (!ticket) return res.status(404).json({ error: "not_found" });
 
-  await db.ticket.delete({ where: { id: ticket.id } });
+  await archiveAndDeleteTicket(ticket, req.user!.username);
   res.status(204).end();
+});
+
+ticketsRouter.get("/ticket-transcripts", async (req, res) => {
+  if (!req.user!.isAdmin) return res.status(403).json({ error: "forbidden" });
+
+  const transcripts = await db.ticketTranscript.findMany({ orderBy: { deletedAt: "desc" } });
+  res.json(transcripts.map(serializeTicketTranscript));
+});
+
+ticketsRouter.get("/ticket-transcripts/:id", async (req, res) => {
+  if (!req.user!.isAdmin) return res.status(403).json({ error: "forbidden" });
+
+  const transcript = await db.ticketTranscript.findUnique({ where: { id: req.params.id } });
+  if (!transcript) return res.status(404).json({ error: "not_found" });
+  res.json(serializeTicketTranscript(transcript));
 });
 
 const createTicketSchema = z.object({
