@@ -67,6 +67,7 @@ if (existing.some((count) => count !== 0)) {
 }
 
 const userIds = new Set(payload.users.map((user) => user.id));
+const licenseIds = new Set(payload.licenses.map((license) => license.id));
 const userIsAdmin = new Map(payload.users.map((user) => [user.id, Boolean(user.isAdmin)]));
 const discordByUser = new Map(payload.accounts
   .filter((account) => account.providerId === "discord")
@@ -126,8 +127,7 @@ const normalizedLicenses = payload.licenses.map((license) => {
   };
 });
 
-const bansByPlayer = new Map(payload.bans.map((ban) => [ban.playerId, ban]));
-const normalizedPlayers = payload.players.map((player) => ({
+const normalizedPlayers = payload.players.filter((player) => licenseIds.has(player.licenseId)).map((player) => ({
   id: player.id,
   licenseId: player.licenseId,
   playerName: player.playerName || "Unknown Player",
@@ -135,8 +135,12 @@ const normalizedPlayers = payload.players.map((player) => ({
   firstJoin: date(player.firstJoin),
   lastJoin: date(player.lastJoin),
   playTimeMinutes: Number(player.playTime || 0),
-  isBanned: bansByPlayer.has(player.id),
+  isBanned: false,
 }));
+const playerIds = new Set(normalizedPlayers.map((player) => player.id));
+const normalizedBans = payload.bans.filter((ban) => licenseIds.has(ban.licenseId) && playerIds.has(ban.playerId));
+const bansByPlayer = new Map(normalizedBans.map((ban) => [ban.playerId, ban]));
+for (const player of normalizedPlayers) player.isBanned = bansByPlayer.has(player.id);
 const identifiers = [];
 const identifierKeys = new Set();
 function addIdentifier(playerId, candidate) {
@@ -147,11 +151,12 @@ function addIdentifier(playerId, candidate) {
   identifiers.push({ playerId, type: candidate.type, value: candidate.value });
 }
 for (const player of payload.players) {
+  if (!playerIds.has(player.id)) continue;
   for (const value of [...json(player.identifiers, []), ...json(player.oldIdentifiers, [])]) {
     addIdentifier(player.id, parseIdentifier(value));
   }
 }
-for (const ban of payload.bans) {
+for (const ban of normalizedBans) {
   for (const identifier of ban.identifiers || []) {
     const type = identifierType(identifier.type);
     addIdentifier(ban.playerId, type ? { type, value: identifier.value } : null);
@@ -193,7 +198,7 @@ await db.$transaction(async (tx) => {
   }
   await createMany(tx, "twoFactor", twoFactors);
   await createMany(tx, "license", normalizedLicenses);
-  await createMany(tx, "member", payload.members.map((member) => ({
+  await createMany(tx, "member", payload.members.filter((member) => licenseIds.has(member.licenseId)).map((member) => ({
     id: member.id,
     licenseId: member.licenseId,
     userId: userIds.has(member.userId) ? member.userId : null,
@@ -203,7 +208,7 @@ await db.$transaction(async (tx) => {
   })));
   await createMany(tx, "player", normalizedPlayers);
   await createMany(tx, "playerIdentifier", identifiers);
-  await createMany(tx, "ban", payload.bans.map((ban) => ({
+  await createMany(tx, "ban", normalizedBans.map((ban) => ({
     id: ban.id,
     licenseId: ban.licenseId,
     playerId: ban.playerId,
@@ -214,7 +219,7 @@ await db.$transaction(async (tx) => {
     bannedAt: date(ban.bannedAt),
     expiresAt: date(ban.expiresAt) || null,
   })));
-  await createMany(tx, "serverInfo", payload.serverInfos.map((info) => ({
+  await createMany(tx, "serverInfo", payload.serverInfos.filter((info) => licenseIds.has(info.licenseId)).map((info) => ({
     licenseId: info.licenseId,
     isOnline: Boolean(info.isOnline),
     playerCount: Number(info.playerCount || 0),
@@ -223,7 +228,7 @@ await db.$transaction(async (tx) => {
     lastActiveAt: date(info.lastActiveAt) || null,
     updatedAt: date(info.updatedAt),
   })));
-  await createMany(tx, "serverMetrics", payload.serverMetrics.map((metric) => ({
+  await createMany(tx, "serverMetrics", payload.serverMetrics.filter((metric) => licenseIds.has(metric.licenseId)).map((metric) => ({
     id: metric.id,
     licenseId: metric.licenseId,
     timestamp: date(metric.timestamp),
@@ -240,7 +245,7 @@ await db.$transaction(async (tx) => {
     totalBansToday: 0,
     createdAt: date(stat.createdAt),
   })));
-  await createMany(tx, "serverLog", payload.serverLogs.map((log) => ({
+  await createMany(tx, "serverLog", payload.serverLogs.filter((log) => licenseIds.has(log.licenseId)).map((log) => ({
     id: log.id,
     licenseId: log.licenseId,
     severity: log.serverType === "BAN_PLAYER" ? "detection" : "info",
@@ -303,5 +308,8 @@ console.log(JSON.stringify({
   bans: await db.ban.count(),
   serverMetrics: await db.serverMetrics.count(),
   versions: await db.version.count(),
+  skippedOrphanMembers: payload.members.filter((member) => !licenseIds.has(member.licenseId)).length,
+  skippedOrphanPlayers: payload.players.filter((player) => !licenseIds.has(player.licenseId)).length,
+  skippedOrphanBans: payload.bans.length - normalizedBans.length,
 }));
 await db.$disconnect();
