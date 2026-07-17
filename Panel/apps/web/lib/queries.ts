@@ -299,6 +299,17 @@ export function useDeleteReleaseFiles(version: string) {
   });
 }
 
+export function usePushHotfix() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (files: Array<{ file: File; path: string }>) => api.pushHotfix({ files }),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["versions"] });
+      queryClient.invalidateQueries({ queryKey: ["admin-versions"] });
+    },
+  });
+}
+
 export function usePlans() {
   return useQuery({ queryKey: ["payment-plans"], queryFn: api.getPlans });
 }

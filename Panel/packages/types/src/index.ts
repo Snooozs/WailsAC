@@ -251,6 +251,16 @@ export function latestWailsVersion<T extends { version: string }>(versions: T[])
   );
 }
 
+/** Bumps the patch component for a one-click hotfix publish (Panel assigns the version, admin
+ * never types one in) — drops any prerelease tag, since a hotfix is always a real release.
+ * `null` for an unparseable input rather than guessing. */
+export function nextWailsPatchVersion(version: string): string | null {
+  const parsed = parseWailsVersion(version);
+  if (!parsed) return null;
+  const [major, minor, patch] = parsed.core;
+  return `${major}.${minor}.${patch + 1}`;
+}
+
 // ---------------------------------------------------------------------------
 // Auto-updater bundle (Batch 3 #7) — apps/server signs on upload (admin), apps/ingress-api
 // serves it as-is over the authenticated WS (getUpdate), Wails/stuff/server/ingress.js (Part 3)

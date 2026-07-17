@@ -433,6 +433,18 @@ export async function deleteReleaseFiles(version: string, paths: string[]): Prom
   });
 }
 
+/** Publishes just the changed file(s) as a brand-new patch version — the Panel assigns the
+ * version number itself, seeded from the current latest published release. The safe alternative
+ * to editing an already-published version's files in place (which the backend now rejects). */
+export async function pushHotfix(input: {
+  files: Array<{ file: File; path: string }>;
+}): Promise<{ version: string; files: ReleaseFile[] }> {
+  const formData = new FormData();
+  formData.append("paths", JSON.stringify(input.files.map((entry) => entry.path)));
+  input.files.forEach((entry) => formData.append("files", entry.file, entry.file.name));
+  return requestMultipart("/admin/versions/hotfix/files", formData);
+}
+
 export async function downloadLatestResource(): Promise<{ blob: Blob; filename: string }> {
   const res = await fetch(`${API_URL}/api/versions/download`, { credentials: "include" });
   if (!res.ok) {

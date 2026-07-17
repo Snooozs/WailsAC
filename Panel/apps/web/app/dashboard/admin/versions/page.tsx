@@ -25,6 +25,7 @@ import {
   useAdminVersions,
   useCreateVersion,
   useDeleteReleaseFiles,
+  usePushHotfix,
   useReleaseFiles,
   useUploadReleaseFiles,
 } from "@/lib/queries";
@@ -118,6 +119,103 @@ function PushVersionDialog() {
   );
 }
 
+function PushHotfixDialog() {
+  const [open, setOpen] = useState(false);
+  const [queued, setQueued] = useState<QueuedFile[]>([]);
+  const pushHotfix = usePushHotfix();
+
+  const queueFiles = (fileList: FileList | null) => {
+    if (!fileList) return;
+    const next = Array.from(fileList)
+      .filter((file) => !file.name.endsWith("OBFUSCATION-TODO.txt"))
+      .map((file) => ({ file, path: resourcePath(file) }));
+    setQueued((current) => {
+      const merged = new Map(current.map((entry) => [entry.path, entry]));
+      next.forEach((entry) => merged.set(entry.path, entry));
+      return [...merged.values()].sort((a, b) => a.path.localeCompare(b.path));
+    });
+  };
+
+  return (
+    <Dialog
+      open={open}
+      onOpenChange={(next) => {
+        setOpen(next);
+        if (!next) setQueued([]);
+      }}
+    >
+      <DialogTrigger render={<Button variant="outline" className="rounded-none" />}>
+        <FileUp className="size-4" /> Push hotfix
+      </DialogTrigger>
+      <DialogContent className="sm:max-w-2xl">
+        <DialogHeader>
+          <DialogTitle>Push hotfix</DialogTitle>
+          <DialogDescription>
+            Upload just the changed file(s). The Panel publishes them as a new patch version on top of the
+            current latest release automatically — no version number to pick, every server pulls it like a
+            normal update.
+          </DialogDescription>
+        </DialogHeader>
+
+        <div
+          className="border border-dashed p-5 text-center"
+          onDragOver={(event) => event.preventDefault()}
+          onDrop={(event) => {
+            event.preventDefault();
+            queueFiles(event.dataTransfer.files);
+          }}
+        >
+          <p className="text-sm font-medium">Drop file(s) here</p>
+          <p className="mt-1 text-xs text-muted-foreground">or select individual files</p>
+          <div className="mt-4 flex justify-center">
+            <Label className="inline-flex h-9 cursor-pointer items-center gap-2 border px-3 text-sm font-medium">
+              <FileUp className="size-4" /> Select files
+              <input type="file" multiple className="hidden" onChange={(event) => queueFiles(event.currentTarget.files)} />
+            </Label>
+          </div>
+        </div>
+
+        {queued.length > 0 && (
+          <div className="space-y-2">
+            <div className="flex items-center justify-between">
+              <p className="text-sm font-medium">Ready to upload ({queued.length})</p>
+              <Button variant="ghost" size="sm" onClick={() => setQueued([])}>Clear</Button>
+            </div>
+            <div className="max-h-32 overflow-y-auto border">
+              {queued.map((entry) => (
+                <div key={entry.path} className="flex items-center justify-between gap-3 border-b px-3 py-2 text-xs last:border-b-0">
+                  <span className="min-w-0 truncate font-mono">{entry.path}</span>
+                  <span className="shrink-0 text-muted-foreground">{formatBytes(entry.file.size)}</span>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
+        <DialogFooter>
+          <Button
+            className="rounded-none"
+            disabled={queued.length === 0 || pushHotfix.isPending}
+            onClick={() =>
+              pushHotfix.mutate(queued, {
+                onSuccess: (result) => {
+                  toast.success(`Hotfix published as v${result.version}`);
+                  setQueued([]);
+                  setOpen(false);
+                },
+                onError: () => toast.error("Hotfix failed. Check the file paths and signing configuration."),
+              })
+            }
+          >
+            {pushHotfix.isPending && <Loader2 className="size-4 animate-spin" />}
+            Publish hotfix
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
 function ReleaseFilesDialog({ version }: { version: Version }) {
   const [open, setOpen] = useState(false);
   const [queued, setQueued] = useState<QueuedFile[]>([]);
@@ -143,6 +241,12 @@ function ReleaseFilesDialog({ version }: { version: Version }) {
     queueFiles(event.dataTransfer.files);
   };
 
+  // A version with any stored files already has a signed bundle — the backend now rejects
+  // further changes to it (see admin.ts's publishRelease comment). Editing it in place is exactly
+  // what let a real device get falsely integrity-banned, so once published this dialog turns
+  // read-only; use "Push hotfix" or a new version draft instead.
+  const isPublished = !stored.isLoading && (stored.data?.length ?? 0) > 0;
+
   return (
     <Dialog
       open={open}
@@ -165,32 +269,39 @@ function ReleaseFilesDialog({ version }: { version: Version }) {
           </DialogDescription>
         </DialogHeader>
 
-        <div
-          className="border border-dashed p-5 text-center"
-          onDragOver={(event) => event.preventDefault()}
-          onDrop={handleDrop}
-        >
-          <p className="text-sm font-medium">Drop files here</p>
-          <p className="mt-1 text-xs text-muted-foreground">or select individual files / the complete Wails folder</p>
-          <div className="mt-4 flex flex-wrap justify-center gap-2">
-            <Label className="inline-flex h-9 cursor-pointer items-center gap-2 border px-3 text-sm font-medium">
-              <FileUp className="size-4" /> Select files
-              <input type="file" multiple className="hidden" onChange={(event) => queueFiles(event.currentTarget.files)} />
-            </Label>
-            <Label className="inline-flex h-9 cursor-pointer items-center gap-2 border px-3 text-sm font-medium">
-              <FolderUp className="size-4" /> Select folder
-              <input
-                type="file"
-                multiple
-                className="hidden"
-                onChange={(event) => queueFiles(event.currentTarget.files)}
-                {...({ webkitdirectory: "", directory: "" } as Record<string, string>)}
-              />
-            </Label>
+        {isPublished ? (
+          <div className="border border-dashed p-5 text-center text-sm text-muted-foreground">
+            This version is published and immutable. Use <span className="font-medium">Push hotfix</span> to
+            ship a fix on top of it, or create a new version draft.
           </div>
-        </div>
+        ) : (
+          <div
+            className="border border-dashed p-5 text-center"
+            onDragOver={(event) => event.preventDefault()}
+            onDrop={handleDrop}
+          >
+            <p className="text-sm font-medium">Drop files here</p>
+            <p className="mt-1 text-xs text-muted-foreground">or select individual files / the complete Wails folder</p>
+            <div className="mt-4 flex flex-wrap justify-center gap-2">
+              <Label className="inline-flex h-9 cursor-pointer items-center gap-2 border px-3 text-sm font-medium">
+                <FileUp className="size-4" /> Select files
+                <input type="file" multiple className="hidden" onChange={(event) => queueFiles(event.currentTarget.files)} />
+              </Label>
+              <Label className="inline-flex h-9 cursor-pointer items-center gap-2 border px-3 text-sm font-medium">
+                <FolderUp className="size-4" /> Select folder
+                <input
+                  type="file"
+                  multiple
+                  className="hidden"
+                  onChange={(event) => queueFiles(event.currentTarget.files)}
+                  {...({ webkitdirectory: "", directory: "" } as Record<string, string>)}
+                />
+              </Label>
+            </div>
+          </div>
+        )}
 
-        {queued.length > 0 && (
+        {!isPublished && queued.length > 0 && (
           <div className="space-y-2">
             <div className="flex items-center justify-between">
               <p className="text-sm font-medium">Ready to upload ({queued.length})</p>
@@ -221,20 +332,22 @@ function ReleaseFilesDialog({ version }: { version: Version }) {
                 <div key={file.path} className="flex items-center gap-3 border-b px-3 py-2 text-xs last:border-b-0">
                   <span className="min-w-0 flex-1 truncate font-mono">{file.path}</span>
                   <span className="shrink-0 text-muted-foreground">{formatBytes(file.size)}</span>
-                  <Button
-                    variant="ghost"
-                    size="icon-sm"
-                    aria-label={`Delete ${file.path}`}
-                    disabled={remove.isPending}
-                    onClick={() =>
-                      remove.mutate([file.path], {
-                        onSuccess: () => toast.success(`${file.path} removed`),
-                        onError: () => toast.error("Could not remove file"),
-                      })
-                    }
-                  >
-                    <Trash2 className="size-3.5" />
-                  </Button>
+                  {!isPublished && (
+                    <Button
+                      variant="ghost"
+                      size="icon-sm"
+                      aria-label={`Delete ${file.path}`}
+                      disabled={remove.isPending}
+                      onClick={() =>
+                        remove.mutate([file.path], {
+                          onSuccess: () => toast.success(`${file.path} removed`),
+                          onError: () => toast.error("Could not remove file"),
+                        })
+                      }
+                    >
+                      <Trash2 className="size-3.5" />
+                    </Button>
+                  )}
                 </div>
               ))
             ) : (
@@ -243,28 +356,30 @@ function ReleaseFilesDialog({ version }: { version: Version }) {
           </div>
         </div>
 
-        <DialogFooter>
-          <Button
-            className="rounded-none"
-            disabled={queued.length === 0 || upload.isPending}
-            onClick={() =>
-              upload.mutate(
-                { files: queued, replaceAll },
-                {
-                  onSuccess: () => {
-                    toast.success(`Release v${version.version} signed and published`);
-                    setQueued([]);
-                    setReplaceAll(false);
-                  },
-                  onError: () => toast.error("Upload failed. Check the file paths and signing configuration."),
-                }
-              )
-            }
-          >
-            {upload.isPending && <Loader2 className="size-4 animate-spin" />}
-            {replaceAll ? "Replace and publish" : "Upload and publish"}
-          </Button>
-        </DialogFooter>
+        {!isPublished && (
+          <DialogFooter>
+            <Button
+              className="rounded-none"
+              disabled={queued.length === 0 || upload.isPending}
+              onClick={() =>
+                upload.mutate(
+                  { files: queued, replaceAll },
+                  {
+                    onSuccess: () => {
+                      toast.success(`Release v${version.version} signed and published`);
+                      setQueued([]);
+                      setReplaceAll(false);
+                    },
+                    onError: () => toast.error("Upload failed. Check the file paths and signing configuration."),
+                  }
+                )
+              }
+            >
+              {upload.isPending && <Loader2 className="size-4 animate-spin" />}
+              {replaceAll ? "Replace and publish" : "Upload and publish"}
+            </Button>
+          </DialogFooter>
+        )}
       </DialogContent>
     </Dialog>
   );
@@ -279,7 +394,12 @@ export default function AdminVersionsPage() {
       <PageHeader
         title="Versions"
         description="Create releases, manage their resource files and publish signed updates"
-        actions={<PushVersionDialog />}
+        actions={
+          <div className="flex gap-2">
+            <PushHotfixDialog />
+            <PushVersionDialog />
+          </div>
+        }
       />
       {isLoading ? (
         <Skeleton className="h-64 w-full" />

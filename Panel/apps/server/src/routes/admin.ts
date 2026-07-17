@@ -8,6 +8,7 @@ import {
   compareWailsVersions,
   isValidWailsVersion,
   latestWailsVersion,
+  nextWailsPatchVersion,
   type ReleaseFile,
   type UpdateBundleFile,
 } from "@wails/types";
@@ -271,6 +272,59 @@ const uploadReleaseFieldsSchema = z.object({
   replaceAll: z.enum(["true", "false"]).default("false").transform((value) => value === "true"),
 });
 
+type PublishReleaseResult =
+  | { ok: true; files: UpdateBundleFile[] }
+  | { ok: false; status: number; body: Record<string, unknown> };
+
+/**
+ * Shared publish path for both the explicit-version upload endpoint and the one-click hotfix
+ * endpoint below. Always creates a brand-new VersionBundle (never upserts/overwrites an existing
+ * one) — every published version is immutable from here on, see the comment on the explicit
+ * upload route for why: a resource already running a version string trusts its content never
+ * changes underneath it, and mutating a published bundle in place is exactly what let a real
+ * device get falsely integrity-banned (updater saw "same version, nothing to pull" while the
+ * integrity-check reference silently drifted).
+ */
+async function publishRelease(
+  version: { id: string; version: string },
+  existingFiles: UpdateBundleFile[],
+  uploaded: Express.Multer.File[],
+  paths: string[]
+): Promise<PublishReleaseResult> {
+  const merged = new Map(existingFiles.map((file) => [file.path, file]));
+  uploaded.forEach((file, index) => {
+    const path = paths[index]!;
+    if (path.endsWith("OBFUSCATION-TODO.txt")) return;
+    merged.set(path, { path, contentBase64: file.buffer.toString("base64") });
+  });
+  let files = [...merged.values()].sort((a, b) => a.path.localeCompare(b.path));
+  const missingRequired = REQUIRED_RELEASE_FILES.filter((path) => !merged.has(path));
+  if (missingRequired.length > 0) {
+    return { ok: false, status: 400, body: { error: "incomplete_release", missing: missingRequired } };
+  }
+  const stamped = stampManifestVersion(files, version.version);
+  if (!stamped) return { ok: false, status: 400, body: { error: "invalid_fxmanifest_version" } };
+  files = stamped;
+  const totalSize = files.reduce((total, file) => total + Buffer.byteLength(file.contentBase64, "base64"), 0);
+  if (files.length === 0) return { ok: false, status: 400, body: { error: "empty_release" } };
+  if (files.length > MAX_RELEASE_FILES || totalSize > MAX_RELEASE_SIZE) {
+    return { ok: false, status: 413, body: { error: "release_too_large" } };
+  }
+
+  const signature = signUpdateBundle(version.version, files);
+  await db.versionBundle.create({ data: { versionId: version.id, files, signature } });
+  await db.version.update({ where: { id: version.id }, data: { updatedAt: new Date() } });
+  return { ok: true, files };
+}
+
+async function latestPublishedRelease(excludeId?: string) {
+  const releases = await db.version.findMany({
+    where: { bundle: { isNot: null }, ...(excludeId ? { id: { not: excludeId } } : {}) },
+    include: { bundle: true },
+  });
+  return latestWailsVersion(releases);
+}
+
 adminRouter.post(
   "/admin/versions/:version/files",
   releaseFileUpload.array("files", MAX_RELEASE_FILES),
@@ -285,6 +339,15 @@ adminRouter.post(
       include: { bundle: true },
     });
     if (!version) return res.status(404).json({ error: "not_found" });
+    // Published (has a signed bundle) versions are immutable from here on — see publishRelease's
+    // comment for why. Cut a new version instead (or use the hotfix endpoint below, which does
+    // that for you).
+    if (version.bundle) {
+      return res.status(409).json({
+        error: "version_already_published",
+        hint: "this version already has a signed bundle and can't be modified — publish a new version instead",
+      });
+    }
 
     const parsed = uploadReleaseFieldsSchema.safeParse(req.body);
     const uploaded = (req.files as Express.Multer.File[] | undefined) ?? [];
@@ -301,58 +364,75 @@ adminRouter.post(
       return res.status(400).json({ error: "duplicate_file_path" });
     }
 
+    // A new version starts as a copy of the latest published release unless explicitly told to
+    // replace everything (e.g. the very first-ever release, with nothing to inherit from) — lets
+    // an admin publish a normal patch by uploading only the changed file(s), while the signed
+    // updater still receives a complete, integrity-checkable resource snapshot.
     let existing: UpdateBundleFile[] = [];
     if (!parsed.data.replaceAll) {
-      existing = (version.bundle?.files as UpdateBundleFile[] | undefined) ?? [];
-      // A new version starts as a copy of the latest complete release. This allows an admin to
-      // publish a normal patch by uploading only the changed file(s), while the signed updater
-      // still receives a complete, integrity-checkable resource snapshot.
-      if (existing.length === 0) {
-        const releases = await db.version.findMany({
-          where: { bundle: { isNot: null }, id: { not: version.id } },
-          include: { bundle: true },
-        });
-        const previous = latestWailsVersion(releases);
-        existing = (previous?.bundle?.files as UpdateBundleFile[] | undefined) ?? [];
-      }
-    }
-    const merged = new Map(existing.map((file) => [file.path, file]));
-    uploaded.forEach((file, index) => {
-      const path = paths[index]!;
-      if (path.endsWith("OBFUSCATION-TODO.txt")) return;
-      merged.set(path, { path, contentBase64: file.buffer.toString("base64") });
-    });
-    let files = [...merged.values()].sort((a, b) => a.path.localeCompare(b.path));
-    const missingRequired = REQUIRED_RELEASE_FILES.filter((path) => !merged.has(path));
-    if (missingRequired.length > 0) {
-      return res.status(400).json({ error: "incomplete_release", missing: missingRequired });
-    }
-    const stamped = stampManifestVersion(files, version.version);
-    if (!stamped) return res.status(400).json({ error: "invalid_fxmanifest_version" });
-    files = stamped;
-    const totalSize = files.reduce((total, file) => total + Buffer.byteLength(file.contentBase64, "base64"), 0);
-    if (files.length === 0) return res.status(400).json({ error: "empty_release" });
-    if (files.length > MAX_RELEASE_FILES || totalSize > MAX_RELEASE_SIZE) {
-      return res.status(413).json({ error: "release_too_large" });
+      const previous = await latestPublishedRelease(version.id);
+      existing = (previous?.bundle?.files as UpdateBundleFile[] | undefined) ?? [];
     }
 
-    const signature = signUpdateBundle(version.version, files);
-    await db.versionBundle.upsert({
-      where: { versionId: version.id },
-      create: { versionId: version.id, files, signature },
-      update: { files, signature },
+    const result = await publishRelease(version, existing, uploaded, paths);
+    if (!result.ok) return res.status(result.status).json(result.body);
+    res.status(201).json(releaseFileInfo(result.files));
+  }
+);
+
+/**
+ * One-click hotfix publish: admin uploads just the changed file(s), the Panel assigns the next
+ * patch version itself (no manual version-number entry) and publishes it as a normal new,
+ * immutable release seeded from the current latest published release. This is the deliberate
+ * alternative to letting an already-published version's content change in place — same practical
+ * effect (a fix reaches every server without hand-picking a version string), but every server
+ * still sees a genuinely new version to pull, so the updater and the integrity check never
+ * disagree about what "this version" contains.
+ */
+adminRouter.post(
+  "/admin/versions/hotfix/files",
+  releaseFileUpload.array("files", MAX_RELEASE_FILES),
+  async (req, res) => {
+    if (!isUpdateSigningConfigured()) {
+      return res.status(500).json({ error: "signing_key_not_configured" });
+    }
+    const latest = await latestPublishedRelease();
+    if (!latest?.bundle) return res.status(400).json({ error: "no_published_version" });
+    const nextVersion = nextWailsPatchVersion(latest.version);
+    if (!nextVersion) return res.status(400).json({ error: "invalid_current_version" });
+
+    const parsed = uploadReleaseFieldsSchema.safeParse(req.body);
+    const uploaded = (req.files as Express.Multer.File[] | undefined) ?? [];
+    if (!parsed.success || uploaded.length === 0 || parsed.data.paths.length !== uploaded.length) {
+      return res.status(400).json({ error: "invalid_upload" });
+    }
+    const normalizedPaths = parsed.data.paths.map(normalizeReleasePath);
+    if (normalizedPaths.some((path) => path === null)) {
+      return res.status(400).json({ error: "invalid_file_path" });
+    }
+    const paths = normalizedPaths as string[];
+    if (new Set(paths).size !== paths.length) {
+      return res.status(400).json({ error: "duplicate_file_path" });
+    }
+
+    const version = await db.version.create({
+      data: { version: nextVersion, changelog: `Hotfix for ${latest.version}` },
     });
-    await db.version.update({ where: { id: version.id }, data: { updatedAt: new Date() } });
-    res.status(201).json(releaseFileInfo(files));
+    const existing = (latest.bundle.files as UpdateBundleFile[]) ?? [];
+    const result = await publishRelease(version, existing, uploaded, paths);
+    if (!result.ok) return res.status(result.status).json(result.body);
+    res.status(201).json({ version: nextVersion, files: releaseFileInfo(result.files) });
   }
 );
 
 const deleteReleaseFilesSchema = z.object({ paths: z.array(z.string()).min(1).max(MAX_RELEASE_FILES) });
 
+// Deleting files from a version only ever makes sense pre-publish (still drafting a release with
+// no bundle yet) — once a bundle exists the same immutability rule as the upload endpoint below
+// applies, see that comment for why. So this either no-ops (nothing to delete) or 409s; the
+// actual file-removal/re-signing path only ever ran for a published bundle and is now dead, so
+// it's removed rather than left unreachable.
 adminRouter.delete("/admin/versions/:version/files", async (req, res) => {
-  if (!isUpdateSigningConfigured()) {
-    return res.status(500).json({ error: "signing_key_not_configured" });
-  }
   const parsed = deleteReleaseFilesSchema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: "invalid_body" });
   const version = await db.version.findUnique({
@@ -361,26 +441,10 @@ adminRouter.delete("/admin/versions/:version/files", async (req, res) => {
   });
   if (!version) return res.status(404).json({ error: "not_found" });
   if (!version.bundle) return res.json([]);
-
-  const paths = new Set(parsed.data.paths.map(normalizeReleasePath));
-  if (paths.has(null)) return res.status(400).json({ error: "invalid_file_path" });
-  const files = (version.bundle.files as UpdateBundleFile[]).filter((file) => !paths.has(file.path));
-  const missingRequired = REQUIRED_RELEASE_FILES.filter((path) => !files.some((file) => file.path === path));
-  if (files.length > 0 && missingRequired.length > 0) {
-    return res.status(400).json({ error: "required_release_file", missing: missingRequired });
-  }
-  if (files.length === 0) {
-    await db.versionBundle.delete({ where: { versionId: version.id } });
-    await db.version.update({ where: { id: version.id }, data: { updatedAt: new Date() } });
-    return res.json([]);
-  }
-
-  await db.versionBundle.update({
-    where: { versionId: version.id },
-    data: { files, signature: signUpdateBundle(version.version, files) },
+  return res.status(409).json({
+    error: "version_already_published",
+    hint: "this version already has a signed bundle and can't be modified — publish a new version instead",
   });
-  await db.version.update({ where: { id: version.id }, data: { updatedAt: new Date() } });
-  res.json(releaseFileInfo(files));
 });
 
 // Auto-updater (Batch 3 #7): admin uploads the deploy-ready `dist/Wails/` folder as a ZIP, we
