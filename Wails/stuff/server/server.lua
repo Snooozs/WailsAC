@@ -449,7 +449,13 @@ end
 -- under, which `_G[name]` string lookup does not reliably mirror.
 local function checkNativeShapes()
     local checks = {
-        { name = 'TriggerServerEvent', func = TriggerServerEvent },
+        -- TriggerServerEvent deliberately NOT here (2026-07-18, real false positive): it's a
+        -- CLIENT-side-only native (a client calls it to fire an event AT the server) - it simply
+        -- doesn't exist in server-side Lua at all, on any clean install, hooked or not. My mistake
+        -- putting it in a server-side check list in the first place, not a lookup-mechanism bug
+        -- like the _G[name] one earlier. TriggerClientEvent (server -> client, genuinely used
+        -- throughout this file for kicks/bans/evidence requests/etc.) is the real equivalent here.
+        { name = 'TriggerClientEvent', func = TriggerClientEvent },
         { name = 'RegisterServerEvent', func = RegisterServerEvent },
         { name = 'AddEventHandler', func = AddEventHandler },
         { name = 'DropPlayer', func = DropPlayer },
