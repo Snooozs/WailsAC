@@ -153,12 +153,14 @@ local RATE_LIMITS = {
     webrtc = { burst = 60, window = 10000 }, -- trickle ICE legitimately emits dozens during setup
     nativewatch = { burst = 60, window = 10000 }, -- ~6/s sustained, margin over the ~4/s client report cadence
     livestate = { burst = 12, window = 10000 }, -- one display-only snapshot per second
-    -- A max-size capture (8MB / 18KB chunks, see Wails/web/ui.js) is ~456 chunk events plus
+    -- A max-size capture (8MB / 4KB chunks, see Wails/web/ui.js) is ~2048 chunk events plus
     -- begin+finalize — comfortably below burst so a single capture never gets chunk-dropped
     -- mid-upload (a dropped chunk desyncs ingress-api's sequential chunkIndex bookkeeping and
-    -- silently corrupts the whole capture). Reviewed 2026-07-17: the old burst=300 was smaller
-    -- than a real max-size capture needs.
-    evidence = { burst = 700, window = 10000 },
+    -- silently corrupts the whole capture). Reviewed 2026-07-18: chunk size shrank from 18KB to
+    -- 4KB (see ui.js) to fix every capture overflowing FXServer's reliable-event size and kicking
+    -- the player before any upload happened, which raises the chunk count for the same max clip
+    -- size — burst raised to match.
+    evidence = { burst = 2200, window = 10000 },
 }
 local rateBuckets = {} -- [class] = { [src] = { tokens, lastRefillAt } }
 
@@ -1103,14 +1105,50 @@ end
 RegisterServerEvent('wails:evidence:upload')
 AddEventHandler('wails:evidence:upload', function(token, evidenceJson)
     local src = source
-    if sessionTokens[src] ~= token or not allowRequest(src, 'evidence') then return end
+
+    -- Diagnostic only (temporary, DEV is currently true): every previous early-return in this
+    -- handler failed completely silently (no log on either side) - client.lua's NUI callback acks
+    -- the browser immediately after firing TriggerServerEvent, regardless of whether THIS handler
+    -- ever runs or what it decides, so a client-side "ack ok" proves nothing about server receipt.
+    -- Logging every rejection path here is what actually tells us where a capture is really dying.
+    if sessionTokens[src] ~= token then
+        logDev('evidence upload REJECTED src=' .. tostring(src) .. ': session token mismatch')
+        return
+    end
+    if not allowRequest(src, 'evidence') then
+        logDev('evidence upload REJECTED src=' .. tostring(src) .. ': rate limited')
+        return
+    end
 
     local data = decodeJsonTable(evidenceJson)
+    if not data then
+        logDev('evidence upload REJECTED src=' .. tostring(src) .. ': JSON decode failed')
+        return
+    end
     local capture = pendingEvidenceCaptures[src]
-    if not data or not capture or data.captureId ~= capture.captureId or type(data.phase) ~= 'string' then return end
+    if not capture then
+        logDev('evidence upload REJECTED src=' .. tostring(src) .. ': no pending capture (already finalized/expired/cleared?)')
+        return
+    end
+    if data.captureId ~= capture.captureId then
+        logDev(('evidence upload REJECTED src=%d: captureId mismatch (got %s, expected %s)'):format(src, tostring(data.captureId), tostring(capture.captureId)))
+        return
+    end
+    if type(data.phase) ~= 'string' then
+        logDev('evidence upload REJECTED src=' .. tostring(src) .. ': missing/invalid phase field')
+        return
+    end
+
+    logDev(('evidence upload src=%d phase=%s%s'):format(
+        src, data.phase,
+        data.phase == 'chunk' and (' chunkIndex=' .. tostring(data.chunkIndex) .. ' base64Len=' .. tostring(data.chunkBase64 and #data.chunkBase64)) or ''
+    ))
 
     if data.phase == 'begin' then
-        if type(data.mimeType) ~= 'string' or #data.mimeType > 64 then return end
+        if type(data.mimeType) ~= 'string' or #data.mimeType > 64 then
+            logDev('evidence upload REJECTED src=' .. tostring(src) .. ': begin phase invalid mimeType')
+            return
+        end
         local payload = json.encode({
             captureId = capture.captureId,
             playerId = src,
@@ -1120,15 +1158,51 @@ AddEventHandler('wails:evidence:upload', function(token, evidenceJson)
             reason = capture.reason,
             mimeType = data.mimeType,
         })
-        pcall(function() ingress():wailsEvidenceStart(payload) end)
+        local ok, deliveredOrErr = pcall(function() return ingress():wailsEvidenceStart(payload) end)
+        if not ok then
+            logDev('evidence upload begin phase THREW src=' .. tostring(src) .. ': ' .. tostring(deliveredOrErr))
+        elseif deliveredOrErr == false then
+            logDev('evidence upload begin phase NOT SENT src=' .. tostring(src) .. ': ingress WebSocket not connected')
+        end
     elseif data.phase == 'chunk' then
-        if type(data.chunkIndex) ~= 'number' or data.chunkIndex < 0 or data.chunkIndex ~= math.floor(data.chunkIndex) then return end
-        if type(data.chunkBase64) ~= 'string' or #data.chunkBase64 == 0 or #data.chunkBase64 > 25000 then return end
+        if type(data.chunkIndex) ~= 'number' or data.chunkIndex < 0 or data.chunkIndex ~= math.floor(data.chunkIndex) then
+            logDev('evidence upload REJECTED src=' .. tostring(src) .. ': chunk phase invalid chunkIndex ' .. tostring(data.chunkIndex))
+            return
+        end
+        -- ui.js's EVIDENCE_UPLOAD_CHUNK_BYTES (4KB raw) base64-encodes to ~5464 chars max; 8000
+        -- leaves margin without going anywhere near FXServer's reliable-event ceiling again.
+        if type(data.chunkBase64) ~= 'string' or #data.chunkBase64 == 0 or #data.chunkBase64 > 8000 then
+            logDev('evidence upload REJECTED src=' .. tostring(src) .. ': chunk phase invalid chunkBase64 length ' .. tostring(data.chunkBase64 and #data.chunkBase64))
+            return
+        end
         local payload = json.encode({ captureId = capture.captureId, chunkIndex = data.chunkIndex, chunkBase64 = data.chunkBase64 })
-        pcall(function() ingress():wailsEvidenceChunk(payload) end)
+        local ok, deliveredOrErr = pcall(function() return ingress():wailsEvidenceChunk(payload) end)
+        if not ok then
+            logDev('evidence upload chunk ' .. tostring(data.chunkIndex) .. ' THREW src=' .. tostring(src) .. ': ' .. tostring(deliveredOrErr))
+        elseif deliveredOrErr == false then
+            logDev('evidence upload chunk ' .. tostring(data.chunkIndex) .. ' NOT SENT src=' .. tostring(src) .. ': ingress WebSocket not connected')
+        end
     elseif data.phase == 'finalize' then
-        if type(data.totalChunks) ~= 'number' or data.totalChunks < 0 or data.totalChunks > 512 then return end
-        if type(data.screenshotBase64) ~= 'string' or #data.screenshotBase64 > 550000 then return end
+        -- 8MB max clip / 4KB chunks = 2048 chunks max (see EVIDENCE_MAX_UPLOAD_BYTES/
+        -- EVIDENCE_UPLOAD_CHUNK_BYTES in ui.js); 2100 leaves a small margin.
+        if type(data.totalChunks) ~= 'number' or data.totalChunks < 0 or data.totalChunks > 2100 then
+            logDev('evidence upload REJECTED src=' .. tostring(src) .. ': finalize phase invalid totalChunks ' .. tostring(data.totalChunks))
+            return
+        end
+        -- The screenshot is a single downscaled 160x90 WebP thumbnail at quality 0.65 (ui.js's
+        -- canvasScreenshotBase64) - the original full-capture-resolution screenshot (and the
+        -- 550000/30000 ceilings that used to gate it) turned out to still be large enough,
+        -- bundled with totalChunks/mimeType/captureId in the same finalize event, to silently hit
+        -- the identical reliable-network-event overflow the chunk-size fix addressed: this is
+        -- what was actually breaking every capture even after chunking worked, since a dropped
+        -- finalize event is invisible to the client (client.lua's NUI callback acks success
+        -- unconditionally) and leaves no server-side trace either (the event never arrives to be
+        -- logged or rejected). 8000 matches the video chunk ceiling - real margin over a 160x90
+        -- thumbnail's realistic size, nowhere near the old, still-dangerous 30000/550000.
+        if type(data.screenshotBase64) ~= 'string' or #data.screenshotBase64 > 8000 then
+            logDev('evidence upload REJECTED src=' .. tostring(src) .. ': finalize phase invalid screenshotBase64 length ' .. tostring(data.screenshotBase64 and #data.screenshotBase64))
+            return
+        end
         local payload = json.encode({
             captureId = capture.captureId,
             totalChunks = math.floor(data.totalChunks),
@@ -1140,6 +1214,7 @@ AddEventHandler('wails:evidence:upload', function(token, evidenceJson)
 
         pendingEvidenceCaptures[src] = nil
         if result.ok and result.data and type(result.data.evidenceUrl) == 'string' then
+            logDev('evidence upload finalize OK src=' .. tostring(src) .. ': ' .. tostring(result.data.evidenceUrl))
             capture.promise:resolve({
                 evidenceUrl = result.data.evidenceUrl,
                 evidenceHash = type(result.data.evidenceHash) == 'string' and result.data.evidenceHash or nil,

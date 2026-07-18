@@ -43,12 +43,16 @@ const MSG_RATE_BURST = 300; // messages
 const MSG_RATE_WINDOW_MS = 10000; // per 10s window → 30/s sustained
 
 // Evidence chunk uploads get their OWN, separate, more generous budget — a max-size capture
-// (8MB / 18KB chunks) is ~456 evidenceChunk messages sent back-to-back, which would blow through
-// the shared MSG_RATE_BURST above (and, while it lasted, starve heartbeat/playerState/ban traffic
-// sharing the same socket). Reviewed 2026-07-17: this was previously counted against the shared
-// bucket, silently corrupting captures over ~300 chunks (a dropped chunk desyncs ingress-api's
-// sequential chunkIndex bookkeeping in handleEvidenceChunk).
-const EVIDENCE_RATE_BURST = 700;
+// (8MB / 4KB chunks, see Wails/web/ui.js's EVIDENCE_UPLOAD_CHUNK_BYTES) is ~2048 evidenceChunk
+// messages sent back-to-back, which would blow through the shared MSG_RATE_BURST above (and,
+// while it lasted, starve heartbeat/playerState/ban traffic sharing the same socket). Reviewed
+// 2026-07-17: this was previously counted against the shared bucket, silently corrupting captures
+// over ~300 chunks (a dropped chunk desyncs ingress-api's sequential chunkIndex bookkeeping in
+// handleEvidenceChunk). Reviewed again 2026-07-18: chunk size shrank from 18KB to 4KB (fixing
+// every capture overflowing FXServer's reliable-event size and kicking the player before any
+// upload happened), which raises the chunk count for the same max clip size - burst raised to
+// match; must stay in lockstep with server.lua's own `evidence` RATE_LIMITS entry.
+const EVIDENCE_RATE_BURST = 2200;
 const EVIDENCE_RATE_WINDOW_MS = 10000;
 const EVIDENCE_MESSAGE_TYPES = new Set(["evidenceStart", "evidenceChunk", "evidenceFinalize"]);
 

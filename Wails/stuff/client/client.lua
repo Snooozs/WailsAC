@@ -244,10 +244,24 @@ end)
 -- Evidence clips are created by the NUI's local ring buffer only after the server asks for a
 -- capture as part of a pending ban. The NUI never receives a target player id: FXServer's event
 -- `source` remains the authoritative identity on the server-side upload path.
+-- Note: this can only ever confirm that TriggerServerEvent was actually called, not that FXServer
+-- accepted the resulting network event - a payload big enough to overflow the reliable-event size
+-- ceiling still fires this callback with success = true, since that failure happens beneath Lua's
+-- visibility (see Wails/CLAUDE.md's evidence-upload debugging history). What this DOES fix: the
+-- callback used to report success = true unconditionally even when the `if` below was false and
+-- TriggerServerEvent was never called at all (no SessionToken yet, or a malformed NUI payload) -
+-- ui.js had no way to tell "sent, might have been dropped" apart from "never sent", which cost
+-- real debugging time chasing the wrong half of the pipeline.
 Wails.Native.RegisterNUICallback('evidence_upload', function(data, cb)
-    if Wails.SessionToken and type(data) == 'table' then
-        Wails.Native.TriggerServerEvent('wails:evidence:upload', Wails.SessionToken, Wails.Native.json.encode(data))
+    if not Wails.SessionToken then
+        cb({ success = false, error = 'no_session_token' })
+        return
     end
+    if type(data) ~= 'table' then
+        cb({ success = false, error = 'invalid_payload' })
+        return
+    end
+    Wails.Native.TriggerServerEvent('wails:evidence:upload', Wails.SessionToken, Wails.Native.json.encode(data))
     cb({ success = true })
 end)
 

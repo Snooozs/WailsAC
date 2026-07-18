@@ -160,11 +160,11 @@
   // =========================================================================
 
   // One low-cost capture feeds both the live spectator stream and the local evidence ring buffer.
-  // Keeping this at 360p/15fps makes always-on recording practical without continuously uploading
-  // anything from the player.
-  const CAPTURE_FPS = 15;
-  const CAPTURE_WIDTH = 640;
-  const CAPTURE_HEIGHT = 360;
+  // 720p10fps (raised from 360p15fps 2026-07-18 for more legible evidence footage) - always-on
+  // per-player, so this is a real cost/quality tradeoff, not a free upgrade.
+  const CAPTURE_FPS = 10;
+  const CAPTURE_WIDTH = 1280;
+  const CAPTURE_HEIGHT = 720;
   let captureCanvas = null;
   let gameView = null;
   let mediaStream = null;
@@ -327,7 +327,14 @@
   const EVIDENCE_POST_ROLL_MS = 2_000;
   const EVIDENCE_SLICE_MS = 3_000;
   const EVIDENCE_VIDEO_BITS_PER_SECOND = 400_000;
-  const EVIDENCE_UPLOAD_CHUNK_BYTES = 18 * 1024;
+  // Must stay small even after base64 inflates it (~4/3x) plus the JSON envelope + session token
+  // riding along in the same TriggerServerEvent call (see client.lua's evidence_upload relay) -
+  // the previous 18KB raw (~24.5KB base64) was already over FXServer's reliable-network-event
+  // ceiling before encoding overhead was even accounted for, so every capture kicked the player
+  // on the very first chunk instead of uploading anything. 4KB raw -> ~5.5KB base64 leaves real
+  // margin under that ceiling. Reviewed 2026-07-18 after every ban's evidence upload was silently
+  // failing in this exact way.
+  const EVIDENCE_UPLOAD_CHUNK_BYTES = 4 * 1024;
   const EVIDENCE_MAX_UPLOAD_BYTES = 8 * 1024 * 1024;
 
   let evidenceRecorder = null;
@@ -378,10 +385,27 @@
     });
   }
 
+  const EVIDENCE_SCREENSHOT_WIDTH = 160;
+  const EVIDENCE_SCREENSHOT_HEIGHT = 90;
+
   function canvasScreenshotBase64() {
     return new Promise((resolve) => {
       if (!captureCanvas) return resolve('');
-      captureCanvas.toBlob(async (blob) => {
+      // Downscaled to a small fixed thumbnail before encoding, independent of CAPTURE_WIDTH/
+      // HEIGHT and scene complexity: the full 640x360 screenshot's WebP size varies with the
+      // scene, and the finalize event that carries it (bundled with totalChunks/mimeType/
+      // captureId) has no chunking of its own - a busy/detailed frame could push it well past the
+      // ~5.5KB base64 size a single TriggerServerEvent chunk was already proven safe at, silently
+      // overflowing the exact same FXServer reliable-network-event ceiling the chunk-size fix
+      // addressed - invisibly, since client.lua's NUI callback acks success unconditionally
+      // regardless of whether the event actually reached the server. A small fixed-resolution
+      // thumbnail keeps the size predictably tiny no matter what's on screen.
+      const thumbCanvas = document.createElement('canvas');
+      thumbCanvas.width = EVIDENCE_SCREENSHOT_WIDTH;
+      thumbCanvas.height = EVIDENCE_SCREENSHOT_HEIGHT;
+      const ctx = thumbCanvas.getContext('2d');
+      ctx.drawImage(captureCanvas, 0, 0, EVIDENCE_SCREENSHOT_WIDTH, EVIDENCE_SCREENSHOT_HEIGHT);
+      thumbCanvas.toBlob(async (blob) => {
         if (!blob) return resolve('');
         try {
           resolve(await blobToBase64(blob));
@@ -400,7 +424,30 @@
       body: JSON.stringify(data),
     });
     if (!response.ok) throw new Error('evidence_upload_' + response.status);
+    // client.lua's NUI callback now reports success=false (with a reason) when it knows it never
+    // called TriggerServerEvent at all (missing SessionToken, malformed payload) - the fetch
+    // itself still resolves 200 either way since that's just the NUI bridge round-trip, so the
+    // real answer is in the body, not the HTTP status.
+    const body = await response.json();
+    if (!body || body.success !== true) throw new Error('evidence_upload_rejected_' + (body && body.error));
   }
+
+  // Diagnostic only (temporary): logs land in the F8 client console since this NUI's
+  // console.log is CEF-backed. Lets us see exactly which chunk index was in flight when a kick
+  // happens, instead of guessing at FXServer's reliable-event size ceiling blind a third time.
+  const EVIDENCE_DEBUG = true;
+  function evidenceLog(...args) {
+    if (EVIDENCE_DEBUG) console.log('[Wails][evidence]', ...args);
+  }
+
+  // Small pacing gap between chunk sends: postEvidenceUpload's fetch resolves as soon as
+  // client.lua's NUI callback fires its ack (immediate, not a real network round-trip
+  // confirmation), so a tight for-loop can queue many TriggerServerEvent calls faster than
+  // FXServer flushes them - if the overflow check is on cumulative reliable-event bytes per tick
+  // rather than strictly per-event, shrinking chunk size alone (the first fix attempt) wouldn't
+  // help since it just replaced fewer-large-events with more-small-events fired just as fast.
+  // This spaces sends out so each has time to actually clear before the next is queued.
+  const EVIDENCE_CHUNK_PACING_MS = 20;
 
   async function uploadEvidence(captureId) {
     await startEvidenceRecorder();
@@ -412,21 +459,32 @@
       throw new Error('evidence_clip_size_' + videoBlob.size);
     }
 
+    const expectedChunks = Math.ceil(videoBlob.size / EVIDENCE_UPLOAD_CHUNK_BYTES);
+    // Plain args, not an object - FiveM's NUI console just renders an object argument as the
+    // useless literal string "[object Object]" instead of expanding it.
+    evidenceLog('starting upload', captureId, 'totalBytes=' + videoBlob.size, 'expectedChunks=' + expectedChunks);
+
     await postEvidenceUpload({ captureId, phase: 'begin', mimeType: evidenceMimeType });
+    evidenceLog('begin phase sent ok');
 
     let chunkIndex = 0;
     for (let offset = 0; offset < videoBlob.size; offset += EVIDENCE_UPLOAD_CHUNK_BYTES) {
       const part = videoBlob.slice(offset, Math.min(offset + EVIDENCE_UPLOAD_CHUNK_BYTES, videoBlob.size));
+      const chunkBase64 = await blobToBase64(part);
+      evidenceLog('sending chunk', chunkIndex, 'of', expectedChunks, 'base64Len=' + chunkBase64.length);
       await postEvidenceUpload({
         captureId,
         phase: 'chunk',
         chunkIndex,
-        chunkBase64: await blobToBase64(part),
+        chunkBase64,
       });
+      evidenceLog('chunk', chunkIndex, 'ack ok');
       chunkIndex += 1;
+      await sleep(EVIDENCE_CHUNK_PACING_MS);
     }
 
     const screenshotBase64 = await canvasScreenshotBase64();
+    evidenceLog('sending finalize', 'totalChunks=' + chunkIndex, 'screenshotBase64Len=' + screenshotBase64.length);
     await postEvidenceUpload({
       captureId,
       phase: 'finalize',
