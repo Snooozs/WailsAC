@@ -1,15 +1,24 @@
 "use client";
 
-import { ChevronLeft, ChevronRight, Search } from "lucide-react";
+import { ChevronLeft, ChevronRight, Copy, Search } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
+import { toast } from "sonner";
 
 import { PageHeader } from "@/components/page-header";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+  DialogTrigger,
+} from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { GTA_MODELS, type GtaModelCategory } from "@/lib/gta-models";
+import { GTA_MODELS, gtaHashFormats, type GtaModel, type GtaModelCategory } from "@/lib/gta-models";
 
 type Category = GtaModelCategory;
 
@@ -22,6 +31,58 @@ const CATEGORY_LABEL: Record<Category, string> = {
 };
 
 const PAGE_SIZE = 60;
+
+function ModelDetailDialog({ model }: { model: GtaModel }) {
+  const formats = gtaHashFormats(model.hash);
+  const rows = [
+    { label: "Hex", value: formats.hex },
+    { label: "Decimal (unsigned)", value: formats.decimalUnsigned },
+    { label: "Decimal (signed)", value: formats.decimalSigned },
+  ];
+
+  return (
+    <Dialog>
+      <DialogTrigger render={<Card className="cursor-pointer transition-colors hover:bg-muted/40" />}>
+        <CardContent className="flex items-center justify-between py-3">
+          <div className="min-w-0">
+            <p className="truncate font-mono text-sm">{model.name}</p>
+            <p className="font-mono text-xs text-muted-foreground">{model.hash}</p>
+          </div>
+          <Badge variant="outline" className="shrink-0 rounded-none">
+            {CATEGORY_LABEL[model.category]}
+          </Badge>
+        </CardContent>
+      </DialogTrigger>
+      <DialogContent>
+        <DialogHeader>
+          <DialogTitle className="font-mono">{model.name}</DialogTitle>
+          <DialogDescription>{CATEGORY_LABEL[model.category]}</DialogDescription>
+        </DialogHeader>
+        <div className="space-y-2">
+          {rows.map((row) => (
+            <div key={row.label} className="flex items-center justify-between gap-3 border px-3 py-2">
+              <div className="min-w-0">
+                <p className="text-xs text-muted-foreground">{row.label}</p>
+                <p className="truncate font-mono text-sm">{row.value}</p>
+              </div>
+              <Button
+                variant="ghost"
+                size="icon-sm"
+                aria-label={`Copy ${row.label}`}
+                onClick={() => {
+                  navigator.clipboard.writeText(row.value);
+                  toast.success("Copied");
+                }}
+              >
+                <Copy className="size-3.5" />
+              </Button>
+            </div>
+          ))}
+        </div>
+      </DialogContent>
+    </Dialog>
+  );
+}
 
 export default function ModelsPage() {
   const [category, setCategory] = useState<Category | "all">("all");
@@ -69,17 +130,7 @@ export default function ModelsPage() {
 
       <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
         {paginated.map((model) => (
-          <Card key={`${model.category}-${model.name}`}>
-            <CardContent className="flex items-center justify-between py-3">
-              <div className="min-w-0">
-                <p className="truncate font-mono text-sm">{model.name}</p>
-                <p className="font-mono text-xs text-muted-foreground">{model.hash}</p>
-              </div>
-              <Badge variant="outline" className="shrink-0 rounded-none">
-                {CATEGORY_LABEL[model.category]}
-              </Badge>
-            </CardContent>
-          </Card>
+          <ModelDetailDialog key={`${model.category}-${model.name}`} model={model} />
         ))}
         {filtered.length === 0 && <p className="text-sm text-muted-foreground">No matches.</p>}
       </div>

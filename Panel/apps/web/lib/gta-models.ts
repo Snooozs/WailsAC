@@ -55,6 +55,17 @@ export function formatGtaHash(hash: string | number | undefined): string {
   return normalizeGtaHash(hash) ?? String(hash);
 }
 
+/** All the ways FiveM devs actually write a hash in Lua configs — GTA_MODELS only stores the hex
+ *  form, the other two are cheap to derive from it rather than storing three copies per entry. */
+export function gtaHashFormats(hash: string): { hex: string; decimalUnsigned: string; decimalSigned: string } {
+  const unsigned = Number(hash) >>> 0;
+  return {
+    hex: hash,
+    decimalUnsigned: String(unsigned),
+    decimalSigned: String(unsigned | 0),
+  };
+}
+
 export function formatGtaModelName(model: GtaModel | undefined): string | undefined {
   if (!model) return undefined;
   const rawName = model.name.replace(/^WEAPON_/, "").replace(/[_-]+/g, " ").toLowerCase();
