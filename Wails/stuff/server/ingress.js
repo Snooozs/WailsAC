@@ -106,6 +106,27 @@ exports('wailsCheckDebugTools', () => {
     return null;
 });
 
+// checkHooks-equivalent (ported from the pre-rewrite project's auth.js) - detects a monkey-patched
+// execSync itself, which would otherwise let something intercept/fake the debug-tool scan above.
+// Deliberately NOT the original's exact-string comparison (that hardcoded the ENTIRE whitespace-
+// normalized function body, which Node's own internal execSync implementation can legitimately
+// differ on release-to-release, a real false-positive risk across Node versions) - instead checks
+// for the presence of the specific internal calls genuine execSync always makes. A full
+// replacement or wrapper is very unlikely to reproduce all three by coincidence. Returns the
+// reason string (not null) on mismatch, matching server.lua's other experimental (log-only until
+// confirmed clean) checks - this one funnels into that same gate, not straight to a ban.
+exports('wailsCheckExecSyncHook', () => {
+    if (!_execSync) return null;
+    try {
+        const src = _execSync.toString().replace(/\s+/g, ' ').trim();
+        const expectedCalls = ['normalizeExecArgs', 'spawnSync', 'checkExecSyncError'];
+        for (const name of expectedCalls) {
+            if (!src.includes(name)) return 'execSync missing expected internal call: ' + name;
+        }
+    } catch (e) {}
+    return null;
+});
+
 function withTimeout(promise, ms, label) {
     return new Promise((resolve, reject) => {
         const timer = setTimeout(() => reject(new Error(`${label}_timeout after ${ms}ms`)), ms);

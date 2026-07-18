@@ -413,18 +413,21 @@ end
 -- quiet against a genuinely clean install.
 -- ---------------------------------------------------------------------------
 
--- A genuine, untouched global table never has a metatable - FiveM/Lua never sets one on string/
--- table/os/_G/json/debug. Any metatable's presence means something is intercepting reads
+-- A genuine, untouched stdlib table never has a metatable - FiveM/Lua never sets one on string/
+-- table/os/json/debug. Any metatable's presence there means something is intercepting reads
 -- (__index) or writes (__newindex) on it.
+--
+-- _G deliberately excluded (2026-07-18, real false positive on a clean install): FXServer's own
+-- Lua runtime apparently attaches a metatable to _G itself for its own purposes (likely
+-- global-tracking/sandboxing, unrelated to tampering), so its mere presence isn't a signal here -
+-- would need to inspect the metatable's actual __index/__newindex to tell FXServer's own from a
+-- hostile one, which isn't done yet.
 local function checkMetatables()
     local guarded = { string = string, table = table, os = os, json = json, debug = debug }
     for name, tbl in pairs(guarded) do
         if getmetatable(tbl) ~= nil then
             return false, 'metatable attached to ' .. name
         end
-    end
-    if getmetatable(_G) ~= nil then
-        return false, 'metatable attached to _G'
     end
     return true
 end
@@ -435,36 +438,48 @@ end
 -- source) - this is what catches that, not behavior/output. Genuine FXServer natives are either
 -- raw C functions ("=[C]") or thin Lua wrappers shipped by CitizenFX's own runtime (source
 -- containing "citizen:") - never a path inside this or any other resource.
-local NATIVE_SHAPE_CHECKS = {
-    'TriggerServerEvent', 'RegisterServerEvent', 'AddEventHandler', 'DropPlayer', 'GetPlayers',
-    'GetPlayerName', 'GetPlayerIdentifiers', 'LoadResourceFile', 'SaveResourceFile',
-    'GetCurrentResourceName', 'GetResourceMetadata', 'pcall', 'xpcall', 'type',
-}
-
+--
+-- Bare identifiers ONLY (2026-07-18, real false positive on a clean install): the first version
+-- of this looked functions up dynamically via a string-name table + `_G[name]`, mirroring the
+-- pre-rewrite project's structure for less repetition - but unlike that project (which always
+-- used a bare reference, e.g. `debug.getinfo(PerformHttpRequest, ...)`), `_G[name]` doesn't
+-- reliably resolve FXServer's real natives here (same underlying reason `_G` itself turned out to
+-- have an unexpected metatable above) - it read back `TriggerServerEvent` as nil on a genuinely
+-- clean server. A bare identifier always resolves through whatever _ENV this chunk actually runs
+-- under, which `_G[name]` string lookup does not reliably mirror.
 local function checkNativeShapes()
-    for _, name in ipairs(NATIVE_SHAPE_CHECKS) do
-        local func = _G[name]
-        if type(func) ~= 'function' then
-            return false, name .. ' is not a function'
+    local checks = {
+        { name = 'TriggerServerEvent', func = TriggerServerEvent },
+        { name = 'RegisterServerEvent', func = RegisterServerEvent },
+        { name = 'AddEventHandler', func = AddEventHandler },
+        { name = 'DropPlayer', func = DropPlayer },
+        { name = 'GetPlayers', func = GetPlayers },
+        { name = 'GetPlayerName', func = GetPlayerName },
+        { name = 'GetPlayerIdentifiers', func = GetPlayerIdentifiers },
+        { name = 'LoadResourceFile', func = LoadResourceFile },
+        { name = 'SaveResourceFile', func = SaveResourceFile },
+        { name = 'GetCurrentResourceName', func = GetCurrentResourceName },
+        { name = 'GetResourceMetadata', func = GetResourceMetadata },
+        { name = 'pcall', func = pcall },
+        { name = 'xpcall', func = xpcall },
+        { name = 'type', func = type },
+        { name = 'json.encode', func = json.encode },
+        { name = 'debug.getinfo', func = debug.getinfo },
+    }
+
+    for _, entry in ipairs(checks) do
+        if type(entry.func) ~= 'function' then
+            return false, entry.name .. ' is not a function'
         end
-        local info = debug.getinfo(func, 'S')
+        local info = debug.getinfo(entry.func, 'S')
         if not info then
-            return false, name .. ' has no debug info'
+            return false, entry.name .. ' has no debug info'
         end
         local isC = info.what == 'C' and info.source == '=[C]'
         local isCitizenRuntime = type(info.source) == 'string' and info.source:find('citizen:', 1, true) ~= nil
         if not isC and not isCitizenRuntime then
-            return false, name .. (' shape mismatch (source=%s what=%s)'):format(tostring(info.source), tostring(info.what))
+            return false, entry.name .. (' shape mismatch (source=%s what=%s)'):format(tostring(info.source), tostring(info.what))
         end
-    end
-
-    local jsonInfo = debug.getinfo(json.encode, 'S')
-    if not jsonInfo or jsonInfo.source ~= '=[C]' then
-        return false, 'json.encode shape mismatch'
-    end
-    local debugInfo = debug.getinfo(debug.getinfo, 'S')
-    if not debugInfo or debugInfo.source ~= '=[C]' then
-        return false, 'debug.getinfo shape mismatch'
     end
 
     return true
@@ -483,15 +498,33 @@ end
 local function reportServerTamper(reason)
     reason = tostring(reason)
     logWarn('Server tamper detected: ' .. reason)
+    -- Closed unconditionally, before the network round-trip below is even attempted - this alone
+    -- already stops every player from being on THIS running instance regardless of whether the
+    -- ban report below ever reaches the Panel.
     lockProtectionGate('server tamper: ' .. reason)
 
-    local encodeOk, err = pcall(function()
-        callIngress(function(reasonArg, requestId)
-            ingress():wailsBlacklist(reasonArg, requestId)
-        end, 10000, reason)
-    end)
-    if not encodeOk then
-        logDev('failed to report server tamper: ' .. tostring(err))
+    -- Retries a few times before giving up. The pre-rewrite project's equivalent (JS-side,
+    -- _softKill) killed the entire FXServer.exe process outright if the ban wasn't confirmed
+    -- within 5s - deliberately NOT ported as-is: that kills every other resource/gamemode on the
+    -- box too, not just this one, which is disproportionate for what's often just a transient
+    -- network hiccup rather than a real block. lockProtectionGate above already achieves this
+    -- resource's actual goal (no players on an untrusted server) without the collateral damage;
+    -- retrying is the adaptation for the "make sure the ban actually lands" half of the old intent.
+    local reported = false
+    for attempt = 1, 3 do
+        local ok, result = pcall(function()
+            return callIngress(function(reasonArg, requestId)
+                ingress():wailsBlacklist(reasonArg, requestId)
+            end, 10000, reason)
+        end)
+        if ok and result and result.ok then
+            reported = true
+            break
+        end
+        if attempt < 3 then Wait(2000) end
+    end
+    if not reported then
+        logDev('failed to report server tamper after 3 attempts: ' .. reason)
     end
 
     -- Deletes this resource's own files so a plain `ensure`/restart can't just pick back up where
@@ -514,6 +547,108 @@ end
 --         pcall(os.remove, '@' .. resourceName .. '/' .. path)
 --     end
 -- end
+
+-- Every check below this point is unproven against a real FXServer build (unlike the checks
+-- earlier in this file, which have already been calibrated live against a real, clean install
+-- after two rounds of false positives). Rather than risk a THIRD blind guess that bans a clean
+-- server, these run and log what they WOULD have flagged (via logDev, so DEV=true surfaces it)
+-- without calling reportServerTamper - flip this to true once a clean boot on your real server
+-- produces zero "[experimental]" log lines, and these start enforcing exactly like the checks above.
+local ENFORCE_EXPERIMENTAL_CHECKS = false
+
+-- debug.getinfo introspecting itself should always show the same fixed set of default values on
+-- any genuine Lua 5.4 runtime (it's a C function describing another C function) - this is
+-- portable across FXServer builds/versions, unlike the native-shape checks above, so lower
+-- false-positive risk despite being "experimental" here (kept experimental only because it's
+-- new/unvalidated in this codebase, not because the technique itself is shaky).
+local DEBUG_GETINFO_DEFAULTS = {
+    lastlinedefined = -1, nups = 0, source = '=[C]', isvararg = true, nparams = 0,
+    linedefined = -1, what = 'C', short_src = '[C]', namewhat = '', currentline = -1,
+}
+
+local function checkSelfReferentialDebugInfo()
+    local info = debug.getinfo(debug.getinfo)
+    if not info then return false, 'debug.getinfo(debug.getinfo) returned nothing' end
+    for key, expected in pairs(DEBUG_GETINFO_DEFAULTS) do
+        if info[key] ~= nil and info[key] ~= expected then
+            return false, ('debug.getinfo.%s == %s (expected %s)'):format(key, tostring(info[key]), tostring(expected))
+        end
+    end
+    return true
+end
+
+-- Deliberately triggers a Lua error from a couple of stdlib functions (matching the pre-rewrite
+-- project's exact call shape - string.find needs a pattern as its 2nd argument to even reach the
+-- "string expected, got nil" error this relies on, not just a bare `nil`) and checks which FILE
+-- debug.traceback shows as the call site. A companion script that WRAPS one of these (forwards to
+-- the original after doing something malicious) changes the traceback's call depth even if it
+-- fully preserves the original error message - substring match (not exact equality) against this
+-- resource's own file, deliberately lenient since the exact traceback format is unconfirmed here.
+local function checkErrorTracebacks()
+    local badTrace = nil
+
+    local function probe(fn)
+        xpcall(fn, function(err)
+            local trace = debug.traceback(tostring(err))
+            if not trace:find('server.lua', 1, true) then
+                badTrace = trace
+            end
+        end)
+    end
+
+    probe(function() string.find(nil, 'x') end)
+    if badTrace then return false, 'string.find traceback did not mention server.lua: ' .. badTrace:gsub('\n', ' | ') end
+
+    probe(function() math.random(100, 89) end)
+    if badTrace then return false, 'math.random traceback did not mention server.lua: ' .. badTrace:gsub('\n', ' | ') end
+
+    return true
+end
+
+-- Overrides Citizen.Trace as a tripwire: legitimate code in this resource never calls it, so any
+-- invocation means something else (a debugger/dev-tool integration, or a companion script probing
+-- for one) is present. Ported from the pre-rewrite project; kept experimental since Citizen may be
+-- one of FXServer's own dynamic proxy globals (see client.lua's invoker docs on Entity/Player/
+-- GlobalState) rather than a plain table, unconfirmed whether overriding a field on it is safe.
+-- Calls reportServerTamper directly (not gated by ENFORCE_EXPERIMENTAL_CHECKS) since, unlike the
+-- other two checks above, there's no ambiguity to log-and-observe here - Citizen.Trace firing at
+-- all is itself the only signal, there's no "shape" to get subtly wrong.
+local function installTraceTripwire()
+    if type(_G.Citizen) ~= 'table' then return end
+    local ok = pcall(function()
+        Citizen.Trace = function(...)
+            reportServerTamper('Citizen.Trace invoked')
+        end
+    end)
+    if not ok then
+        logDev('[experimental] could not install Citizen.Trace tripwire')
+    end
+end
+
+-- ingress.js's execSync-hook check reports back a reason string (or nil) rather than a Lua
+-- ok/reason pair, since it lives across the JS export boundary - wrapped to match the other
+-- checks' shape.
+local function checkExecSyncHook()
+    local ok, reason = pcall(function() return ingress():wailsCheckExecSyncHook() end)
+    if ok and reason then return false, reason end
+    return true
+end
+
+local function runExperimentalChecks()
+    local checks = { checkSelfReferentialDebugInfo, checkErrorTracebacks, checkExecSyncHook }
+    for _, check in ipairs(checks) do
+        local ok, reason = check()
+        if not ok then
+            if ENFORCE_EXPERIMENTAL_CHECKS then
+                reportServerTamper(reason)
+                return false
+            else
+                logDev('[experimental] would have flagged: ' .. tostring(reason))
+            end
+        end
+    end
+    return true
+end
 
 -- ---------------------------------------------------------------------------
 -- Resource integrity check (anti-crack). Reads a fixed set of security-critical local files and
@@ -641,6 +776,10 @@ CreateThread(function()
         reportServerTamper('debug/analysis tool detected: ' .. tostring(foundTool))
         return
     end
+
+    -- Log-only until confirmed clean against a real box (see ENFORCE_EXPERIMENTAL_CHECKS above).
+    if not runExperimentalChecks() then return end
+    installTraceTripwire()
 
     Wails:drawLogo()
     Wait(500)
