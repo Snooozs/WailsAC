@@ -1,21 +1,35 @@
 "use client";
 
+import { MoreVertical, Trash2, VolumeX } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
+import { toast } from "sonner";
 
 import { PageHeader } from "@/components/page-header";
 import { Avatar, AvatarFallback } from "@/components/ui/avatar";
 import { Button } from "@/components/ui/button";
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
 import { cn } from "@/lib/utils";
 import { formatDate } from "@/lib/format";
-import { useChatMessages, useSendChatMessage } from "@/lib/queries";
+import { useSession } from "@/lib/auth-client";
+import { useChatMessages, useDeleteChatMessage, useMuteChatUser, useSendChatMessage } from "@/lib/queries";
+
+const MUTE_OPTIONS = [
+  { label: "Mute 10 min", minutes: 10 },
+  { label: "Mute 1 hour", minutes: 60 },
+  { label: "Mute 1 day", minutes: 60 * 24 },
+];
 
 export default function ChatPage() {
+  const { data: session } = useSession();
   const { data: messages, isLoading } = useChatMessages();
   const sendMessage = useSendChatMessage();
+  const deleteMessage = useDeleteChatMessage();
+  const muteUser = useMuteChatUser();
   const [content, setContent] = useState("");
   const scrollRef = useRef<HTMLDivElement>(null);
+  const isAdmin = session?.user?.isAdmin ?? false;
 
   useEffect(() => {
     scrollRef.current?.scrollTo({ top: scrollRef.current.scrollHeight });
@@ -23,7 +37,9 @@ export default function ChatPage() {
 
   function submit() {
     if (!content.trim()) return;
-    sendMessage.mutate(content);
+    sendMessage.mutate(content, {
+      onError: (error) => toast.error(error instanceof Error ? error.message : "Message rejected"),
+    });
     setContent("");
   }
 
@@ -35,13 +51,13 @@ export default function ChatPage() {
           <Skeleton className="h-96 w-full" />
         ) : (
           messages?.map((message) => (
-            <div key={message.id} className="flex items-start gap-3">
+            <div key={message.id} className="group flex items-start gap-3">
               <Avatar className="h-8 w-8 shrink-0 rounded-none">
                 <AvatarFallback className={cn("rounded-none", message.isStaff ? "bg-primary text-primary-foreground" : "bg-muted")}>
                   {message.authorName.slice(0, 2).toUpperCase()}
                 </AvatarFallback>
               </Avatar>
-              <div>
+              <div className="min-w-0 flex-1">
                 <div className="flex items-center gap-2 text-xs">
                   <span className="font-medium">{message.authorName}</span>
                   {message.isStaff && <span className="text-primary">Staff</span>}
@@ -49,6 +65,43 @@ export default function ChatPage() {
                 </div>
                 <p className="text-sm">{message.content}</p>
               </div>
+              {isAdmin && (
+                <DropdownMenu>
+                  <DropdownMenuTrigger
+                    render={<Button variant="ghost" size="icon-sm" className="opacity-0 group-hover:opacity-100" />}
+                  >
+                    <MoreVertical className="size-4" />
+                  </DropdownMenuTrigger>
+                  <DropdownMenuContent align="end">
+                    <DropdownMenuItem
+                      onClick={() =>
+                        deleteMessage.mutate(message.id, {
+                          onSuccess: () => toast.success("Message deleted"),
+                          onError: () => toast.error("Could not delete message"),
+                        })
+                      }
+                    >
+                      <Trash2 className="size-4" /> Delete
+                    </DropdownMenuItem>
+                    {MUTE_OPTIONS.map((option) => (
+                      <DropdownMenuItem
+                        key={option.minutes}
+                        onClick={() =>
+                          muteUser.mutate(
+                            { userId: message.authorId, minutes: option.minutes },
+                            {
+                              onSuccess: () => toast.success(`${message.authorName} muted`),
+                              onError: () => toast.error("Could not mute user"),
+                            }
+                          )
+                        }
+                      >
+                        <VolumeX className="size-4" /> {option.label}
+                      </DropdownMenuItem>
+                    ))}
+                  </DropdownMenuContent>
+                </DropdownMenu>
+              )}
             </div>
           ))
         )}

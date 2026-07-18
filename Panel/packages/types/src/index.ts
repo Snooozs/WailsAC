@@ -171,6 +171,7 @@ export type TicketTranscript = {
 
 export type ChatMessage = {
   id: string;
+  authorId: string;
   authorName: string;
   isStaff: boolean;
   content: string;

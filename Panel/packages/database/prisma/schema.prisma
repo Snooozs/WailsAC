@@ -20,6 +20,9 @@ model User {
   image            String?
   isAdmin          Boolean   @default(false)
   isBanned         Boolean   @default(false)
+  // Temporary, reversible chat-only mute (community chat, routes/chat.ts) - deliberately separate
+  // from isBanned, which is a full account ban and much more drastic.
+  chatMutedUntil   DateTime?
   // Deterministic SHA-256 lookup for anonymous and imported account keys. The actual key remains
   // protected by the scrypt/Argon2 hash on the credential Account row and is never stored raw.
   legacyKeyLookupHash String? @unique @db.VarChar(64)

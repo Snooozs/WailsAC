@@ -182,6 +182,7 @@ export function serializeChatMessage(
 ): ChatMessage {
   return {
     id: message.id,
+    authorId: message.authorId,
     authorName: message.author.username,
     isStaff: message.isStaff,
     content: message.content,

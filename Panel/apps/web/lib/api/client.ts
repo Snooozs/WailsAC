@@ -369,6 +369,14 @@ export async function sendChatMessage(content: string): Promise<ChatMessage> {
   return request("/chat/messages", { method: "POST", body: JSON.stringify({ content }) });
 }
 
+export async function deleteChatMessage(id: string): Promise<void> {
+  await request(`/chat/messages/${id}`, { method: "DELETE" });
+}
+
+export async function muteChatUser(userId: string, minutes: number): Promise<{ chatMutedUntil: string }> {
+  return request(`/chat/users/${userId}/mute`, { method: "POST", body: JSON.stringify({ minutes }) });
+}
+
 // ---------------------------------------------------------------------------
 // API Keys
 // ---------------------------------------------------------------------------

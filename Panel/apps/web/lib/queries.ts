@@ -257,6 +257,20 @@ export function useSendChatMessage() {
   });
 }
 
+export function useDeleteChatMessage() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (id: string) => api.deleteChatMessage(id),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["chat-messages"] }),
+  });
+}
+
+export function useMuteChatUser() {
+  return useMutation({
+    mutationFn: ({ userId, minutes }: { userId: string; minutes: number }) => api.muteChatUser(userId, minutes),
+  });
+}
+
 export function useApiKeys() {
   return useQuery({ queryKey: ["api-keys"], queryFn: api.getApiKeys });
 }
