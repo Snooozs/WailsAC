@@ -498,12 +498,31 @@ describe("Anti-Crack - resource integrity report", () => {
     contentBase64: Buffer.from(content, "utf8").toString("base64"),
   }));
 
-  it("skips safely when the reported version has no reference bundle", async () => {
-    dbMock.version.findUnique.mockResolvedValue(null);
+  it("skips safely when the reported version is real but has no bundle uploaded yet", async () => {
+    dbMock.version.findUnique.mockResolvedValue({ bundle: null });
     const result = await handleReportIntegrity(fakeLicense, { version: "0.1.1", files });
 
     expect(result).toEqual({ ok: true, data: { verified: null } });
     expect(dbMock.license.update).not.toHaveBeenCalled();
+  });
+
+  // A real client only ever reports a version that was actually shipped - one with no matching
+  // Version row at all isn't "an old pre-bundle release" (the legitimate skip case above), it's
+  // fabricated. Previously this hit the exact same "no reference data, skip" path as a real old
+  // release, letting a cracked client permanently dodge the integrity check by just lying about
+  // its version once. See handleReportIntegrity's comment for the fix.
+  it("blacklists a completely unknown version instead of silently skipping", async () => {
+    dbMock.version.findUnique.mockResolvedValue(null);
+    const result = await handleReportIntegrity(fakeLicense, { version: "not-a-real-version", files });
+
+    expect(result).toEqual({ ok: true, data: { verified: false } });
+    expect(dbMock.license.update).toHaveBeenCalledWith({
+      where: { id: "lic-1" },
+      data: {
+        isBanned: true,
+        banReason: 'Anti-Crack: integrity check failed: unknown version "not-a-real-version"',
+      },
+    });
   });
 
   it("verifies an exact report against the stored bundle", async () => {

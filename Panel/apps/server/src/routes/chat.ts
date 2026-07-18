@@ -26,11 +26,18 @@ const FLOOD_WINDOW_MS = 10_000;
 const BLOCKED_WORDS: string[] = [];
 
 // Generic spam shapes that don't need a wordlist: the same character hammered 10+ times in a
-// row, or 3+ Discord invite links in one message (invite-spam raiding another server).
-const SPAM_PATTERNS = [/(.)\1{9,}/i, /(discord\.gg\/\S+.*){3,}/i];
+// row, or 3+ Discord invite links in one message (invite-spam raiding another server). The invite
+// count is a plain global match, not a quantified backtracking group - the original
+// /(discord\.gg\/\S+.*){3,}/i repeated a group with two adjacent greedy quantifiers over
+// overlapping character classes (\S+ then .*), which is the textbook catastrophic-backtracking
+// shape: benchmarked at ~186ms for a single max-length (1000 char) message with no 3rd match to
+// find, entirely attacker-controlled and paid before the flood-control rate limit even runs.
+const REPEATED_CHAR_PATTERN = /(.)\1{9,}/i;
+const DISCORD_INVITE_PATTERN = /discord\.gg\/\S+/gi;
 
 function violatesAutomod(content: string): boolean {
-  if (SPAM_PATTERNS.some((pattern) => pattern.test(content))) return true;
+  if (REPEATED_CHAR_PATTERN.test(content)) return true;
+  if ((content.match(DISCORD_INVITE_PATTERN) ?? []).length >= 3) return true;
   if (BLOCKED_WORDS.length === 0) return false;
   const wordPattern = new RegExp(`\\b(${BLOCKED_WORDS.map((word) => word.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|")})\\b`, "i");
   return wordPattern.test(content);
@@ -47,10 +54,13 @@ chatRouter.post("/chat/messages", async (req, res) => {
   const parsed = sendSchema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: "invalid_body" });
 
-  if (violatesAutomod(parsed.data.content)) return res.status(400).json({ error: "blocked_content" });
-
+  // Rate-limit before running automod: the flood limiter is a cheap Map lookup, while automod
+  // includes a regex scan over attacker-controlled content - checking flood first means a burst
+  // of messages gets rejected before paying that cost even once.
   const flood = checkChatFlood(req.user!.id, FLOOD_LIMIT, FLOOD_WINDOW_MS);
   if (!flood.allowed) return res.status(429).json({ error: "rate_limited" });
+
+  if (violatesAutomod(parsed.data.content)) return res.status(400).json({ error: "blocked_content" });
 
   const message = await db.chatMessage.create({
     data: { authorId: req.user!.id, isStaff: req.user!.isAdmin, content: parsed.data.content },

@@ -358,7 +358,18 @@ export async function handleReportIntegrity(license: License, payload: unknown):
     where: { version: parsed.data.version },
     include: { bundle: true },
   });
-  if (!version?.bundle) return { ok: true, data: { verified: null } };
+  // A real client only ever reports a version string that was actually shipped (fxmanifest.lua's
+  // version field, read via GetResourceMetadata - see Wails/CLAUDE.md). A version with no matching
+  // Version row at all isn't "an old pre-bundle release" (the legitimate reason to skip below) -
+  // it's fabricated, and a cracked client reporting one is the whole bypass this check exists to
+  // catch: previously *any* unmatched version string (including a made-up one) silently skipped
+  // the check forever, so a compromised client just had to lie about its version to never be
+  // checked again.
+  if (!version) {
+    await blacklistLicense(license.id, `integrity check failed: unknown version "${parsed.data.version}"`);
+    return { ok: true, data: { verified: false } };
+  }
+  if (!version.bundle) return { ok: true, data: { verified: null } };
 
   const reference = version.bundle.files as Array<{ path: string; contentBase64: string }>;
   const referenceByPath = new Map(reference.map((f) => [f.path, f.contentBase64]));
