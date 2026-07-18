@@ -1,6 +1,6 @@
 "use client";
 
-import { Trash2, UserPlus } from "lucide-react";
+import { Edit, Trash2, UserPlus } from "lucide-react";
 import { useParams } from "next/navigation";
 import { useState } from "react";
 import { toast } from "sonner";
@@ -10,6 +10,7 @@ import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
+import { Checkbox } from "@/components/ui/checkbox";
 import {
   Dialog,
   DialogContent,
@@ -23,16 +24,65 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Skeleton } from "@/components/ui/skeleton";
 import { formatDate } from "@/lib/format";
-import { useAddMember, useLookupDiscordUser, useMembers, useRemoveMember } from "@/lib/queries";
+import type { Member, Permission } from "@/lib/types";
+import { useAddMember, useLookupDiscordUser, useMembers, useRemoveMember, useUpdateMemberPermissions } from "@/lib/queries";
+
+// Ported from the pre-rewrite project's Permission enum/labels (admins/page.tsx) - trimmed to the
+// permissions this rewrite's backend actually enforces (see license-access.ts's
+// getLicenseForPermission and each route's gate).
+const PERMISSION_OPTIONS: { value: Permission; label: string; description: string }[] = [
+  { value: "ALL", label: "All permissions", description: "Full owner-equivalent access to everything below" },
+  { value: "MANAGE_ADMINS", label: "Manage admins", description: "Add, remove, and edit other members' permissions" },
+  { value: "MANAGE_BANS", label: "Manage bans", description: "View, create, and delete bans" },
+  { value: "PLAYERS_LOOKUP", label: "Player lookup", description: "Search and view player records" },
+  { value: "VIEW_LOGS", label: "View logs", description: "View server logs" },
+  { value: "RUN_COMMANDS", label: "Run commands", description: "Execute remote console commands on the FiveM server" },
+  { value: "CONFIGURATION", label: "Configuration", description: "Change server settings and detection configuration" },
+];
+
+function PermissionChecklist({
+  selected,
+  onToggle,
+}: {
+  selected: Permission[];
+  onToggle: (permission: Permission) => void;
+}) {
+  return (
+    <div className="grid grid-cols-1 gap-2 max-h-64 overflow-y-auto">
+      {PERMISSION_OPTIONS.map((option) => (
+        <div key={option.value} className="flex items-center space-x-2">
+          <Checkbox
+            id={`perm-${option.value}`}
+            checked={selected.includes(option.value)}
+            onCheckedChange={() => onToggle(option.value)}
+          />
+          <Label htmlFor={`perm-${option.value}`} className="cursor-pointer">
+            <div className="font-medium">{option.label}</div>
+            <div className="text-xs text-muted-foreground">{option.description}</div>
+          </Label>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function togglePermission(permissions: Permission[], permission: Permission): Permission[] {
+  if (permission === "ALL") return permissions.includes("ALL") ? [] : ["ALL"];
+  return permissions.includes(permission)
+    ? permissions.filter((p) => p !== permission)
+    : [...permissions.filter((p) => p !== "ALL"), permission];
+}
 
 function AddMemberDialog({ licenseId }: { licenseId: string }) {
   const [open, setOpen] = useState(false);
   const [discordId, setDiscordId] = useState("");
+  const [permissions, setPermissions] = useState<Permission[]>([]);
   const lookup = useLookupDiscordUser(discordId);
   const addMember = useAddMember(licenseId);
 
   const reset = () => {
     setDiscordId("");
+    setPermissions([]);
   };
 
   return (
@@ -82,6 +132,14 @@ function AddMemberDialog({ licenseId }: { licenseId: string }) {
               </div>
             </div>
           )}
+
+          <div className="space-y-2">
+            <Label>Permissions</Label>
+            <PermissionChecklist
+              selected={permissions}
+              onToggle={(permission) => setPermissions((prev) => togglePermission(prev, permission))}
+            />
+          </div>
         </div>
         <DialogFooter>
           <Button
@@ -89,7 +147,7 @@ function AddMemberDialog({ licenseId }: { licenseId: string }) {
             disabled={!lookup.data || addMember.isPending}
             onClick={() =>
               addMember.mutate(
-                { discordId: lookup.data!.id, displayName: lookup.data!.displayName },
+                { discordId: lookup.data!.id, displayName: lookup.data!.displayName, permissions },
                 {
                   onSuccess: () => {
                     toast.success(`${lookup.data!.displayName} added`);
@@ -103,6 +161,59 @@ function AddMemberDialog({ licenseId }: { licenseId: string }) {
             }
           >
             Add
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+function EditPermissionsDialog({ licenseId, member }: { licenseId: string; member: Member }) {
+  const [open, setOpen] = useState(false);
+  const [permissions, setPermissions] = useState<Permission[]>(member.permissions);
+  const updatePermissions = useUpdateMemberPermissions(licenseId);
+
+  return (
+    <Dialog
+      open={open}
+      onOpenChange={(o) => {
+        setOpen(o);
+        if (o) setPermissions(member.permissions);
+      }}
+    >
+      <DialogTrigger render={<Button variant="ghost" size="icon-sm" className="rounded-none" />}>
+        <Edit className="size-4" />
+      </DialogTrigger>
+      <DialogContent>
+        <DialogHeader>
+          <DialogTitle>Edit permissions for {member.displayName}</DialogTitle>
+          <DialogDescription>Controls what this admin can do on this server.</DialogDescription>
+        </DialogHeader>
+        <PermissionChecklist
+          selected={permissions}
+          onToggle={(permission) => setPermissions((prev) => togglePermission(prev, permission))}
+        />
+        <DialogFooter>
+          <Button
+            className="rounded-none"
+            disabled={updatePermissions.isPending}
+            onClick={() =>
+              updatePermissions.mutate(
+                { memberId: member.id, permissions },
+                {
+                  onSuccess: () => {
+                    toast.success("Permissions updated");
+                    setOpen(false);
+                  },
+                  onError: (error) =>
+                    toast.error(
+                      error.message === "cannot_modify_own_permissions" ? "You cannot edit your own permissions" : "Could not update permissions"
+                    ),
+                }
+              )
+            }
+          >
+            Save
           </Button>
         </DialogFooter>
       </DialogContent>
@@ -146,17 +257,20 @@ export default function AdminsPage() {
                   </div>
                   <p className="mt-2 text-xs text-muted-foreground">Added {formatDate(member.addedAt)}</p>
                 </div>
-                <Button
-                  variant="ghost"
-                  size="icon-sm"
-                  className="rounded-none text-destructive"
-                  onClick={() => {
-                    removeMember.mutate(member.id);
-                    toast.success(`${member.displayName} removed`);
-                  }}
-                >
-                  <Trash2 className="size-4" />
-                </Button>
+                <div className="flex items-center gap-1">
+                  <EditPermissionsDialog licenseId={params.serverId} member={member} />
+                  <Button
+                    variant="ghost"
+                    size="icon-sm"
+                    className="rounded-none text-destructive"
+                    onClick={() => {
+                      removeMember.mutate(member.id);
+                      toast.success(`${member.displayName} removed`);
+                    }}
+                  >
+                    <Trash2 className="size-4" />
+                  </Button>
+                </div>
               </CardContent>
             </Card>
           ))}

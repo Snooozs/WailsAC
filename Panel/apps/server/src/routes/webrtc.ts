@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { Router } from "express";
 import { z } from "zod";
-import { getOwnedLicense } from "../lib/license-access.js";
+import { getLicenseForPermission } from "../lib/license-access.js";
 import { generateTurnCredentials } from "../lib/turn-credentials.js";
 import { publishDownstreamEvent } from "../realtime/hub.js";
 
@@ -12,13 +12,16 @@ export const webrtcRouter = Router();
  * client (identified by its FXServer player id), pushed down via publishDownstreamEvent ->
  * Redis `license:{id}:downstream` -> apps/ingress-api forwards to that license's open FiveM
  * WebSocket (see apps/ingress-api/src/ws.ts). This is the reverse direction of the normal
- * FiveM -> ingress-api -> browser event flow.
+ * FiveM -> ingress-api -> browser event flow. Gated to "ANY" permission (owner, or a member who
+ * holds at least one explicitly granted permission) - same bar the pre-rewrite project used for
+ * its multistream page, since live-spectating a player is sensitive enough that a member with
+ * zero granted permissions shouldn't reach it either.
  */
 
 const requestStreamSchema = z.object({ playerId: z.number().int() });
 
 webrtcRouter.post("/licenses/:id/webrtc/request-stream", async (req, res) => {
-  const license = await getOwnedLicense(req.params.id, req.user!);
+  const license = await getLicenseForPermission(req.params.id, req.user!, "ANY");
   if (!license) return res.status(404).json({ error: "not_found" });
 
   const parsed = requestStreamSchema.safeParse(req.body);
@@ -44,7 +47,7 @@ const offerSchema = z.object({
 });
 
 webrtcRouter.post("/licenses/:id/webrtc/offer", async (req, res) => {
-  const license = await getOwnedLicense(req.params.id, req.user!);
+  const license = await getLicenseForPermission(req.params.id, req.user!, "ANY");
   if (!license) return res.status(404).json({ error: "not_found" });
 
   const parsed = offerSchema.safeParse(req.body);
@@ -65,7 +68,7 @@ const iceCandidateSchema = z.object({
 });
 
 webrtcRouter.post("/licenses/:id/webrtc/ice-candidate", async (req, res) => {
-  const license = await getOwnedLicense(req.params.id, req.user!);
+  const license = await getLicenseForPermission(req.params.id, req.user!, "ANY");
   if (!license) return res.status(404).json({ error: "not_found" });
 
   const parsed = iceCandidateSchema.safeParse(req.body);
@@ -78,7 +81,7 @@ webrtcRouter.post("/licenses/:id/webrtc/ice-candidate", async (req, res) => {
 const stopStreamSchema = z.object({ playerId: z.number().int(), streamId: z.string().min(1) });
 
 webrtcRouter.post("/licenses/:id/webrtc/stop-stream", async (req, res) => {
-  const license = await getOwnedLicense(req.params.id, req.user!);
+  const license = await getLicenseForPermission(req.params.id, req.user!, "ANY");
   if (!license) return res.status(404).json({ error: "not_found" });
 
   const parsed = stopStreamSchema.safeParse(req.body);

@@ -1,14 +1,16 @@
 import { Router } from "express";
 import { z } from "zod";
 import { db } from "@wails/database";
-import { getOwnedLicense } from "../lib/license-access.js";
+import { getLicenseForPermission } from "../lib/license-access.js";
 import { serializeBan } from "../serialize.js";
 import { publishLicenseEvent } from "../realtime/hub.js";
 
 export const bansRouter = Router();
 
+// MANAGE_BANS gates viewing too, not just creating/deleting - matches the old project's
+// getBans.ts, which required the same permission (a member without it sees nothing here).
 bansRouter.get("/licenses/:id/bans", async (req, res) => {
-  const license = await getOwnedLicense(req.params.id, req.user!);
+  const license = await getLicenseForPermission(req.params.id, req.user!, "MANAGE_BANS");
   if (!license) return res.status(404).json({ error: "not_found" });
   const bans = await db.ban.findMany({
     where: { licenseId: license.id },
@@ -24,7 +26,7 @@ const createBanSchema = z.object({
 });
 
 bansRouter.post("/licenses/:id/bans", async (req, res) => {
-  const license = await getOwnedLicense(req.params.id, req.user!);
+  const license = await getLicenseForPermission(req.params.id, req.user!, "MANAGE_BANS");
   if (!license) return res.status(404).json({ error: "not_found" });
 
   const parsed = createBanSchema.safeParse(req.body);
@@ -56,7 +58,7 @@ bansRouter.post("/licenses/:id/bans", async (req, res) => {
 bansRouter.delete("/bans/:id", async (req, res) => {
   const ban = await db.ban.findUnique({ where: { id: req.params.id }, include: { license: true } });
   if (!ban) return res.status(404).json({ error: "not_found" });
-  const license = await getOwnedLicense(ban.licenseId, req.user!);
+  const license = await getLicenseForPermission(ban.licenseId, req.user!, "MANAGE_BANS");
   if (!license) return res.status(404).json({ error: "not_found" });
 
   await db.$transaction(async (tx) => {

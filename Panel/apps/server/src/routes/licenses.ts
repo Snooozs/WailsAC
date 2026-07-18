@@ -2,7 +2,7 @@ import { Router } from "express";
 import { z } from "zod";
 import { db, Prisma } from "@wails/database";
 import { latestWailsVersion, type LicenseConfiguration } from "@wails/types";
-import { getAccessibleLicenseWhere, getOwnedLicense } from "../lib/license-access.js";
+import { getAccessibleLicenseWhere, getLicenseForPermission, getOwnedLicense } from "../lib/license-access.js";
 import { withLicenseConfigurationDefaults } from "../lib/license-configuration.js";
 import { serializeLicense, serializeServerInfo, serializeServerMetric } from "../serialize.js";
 
@@ -106,7 +106,7 @@ const settingsSchema = z.object({
 });
 
 licensesRouter.patch("/licenses/:id", async (req, res) => {
-  const license = await getOwnedLicense(req.params.id, req.user!);
+  const license = await getLicenseForPermission(req.params.id, req.user!, "CONFIGURATION");
   if (!license) return res.status(404).json({ error: "not_found" });
 
   const parsed = settingsSchema.safeParse(req.body);
@@ -133,7 +133,7 @@ licensesRouter.patch("/licenses/:id", async (req, res) => {
 });
 
 licensesRouter.get("/licenses/:id/configuration", async (req, res) => {
-  const license = await getOwnedLicense(req.params.id, req.user!);
+  const license = await getLicenseForPermission(req.params.id, req.user!, "CONFIGURATION");
   if (!license) return res.status(404).json({ error: "not_found" });
   res.json(withLicenseConfigurationDefaults(license.configuration as LicenseConfiguration));
 });
@@ -141,7 +141,7 @@ licensesRouter.get("/licenses/:id/configuration", async (req, res) => {
 const configurationSchema = z.record(z.string(), z.boolean());
 
 licensesRouter.patch("/licenses/:id/configuration", async (req, res) => {
-  const license = await getOwnedLicense(req.params.id, req.user!);
+  const license = await getLicenseForPermission(req.params.id, req.user!, "CONFIGURATION");
   if (!license) return res.status(404).json({ error: "not_found" });
 
   const parsed = configurationSchema.safeParse(req.body);

@@ -119,12 +119,21 @@ export type ServerLog = {
   createdAt: string;
 };
 
+// Ported from the pre-rewrite project's Permission model - "ALL" is a wildcard granting every
+// permission (see hasPermission below), matching WailsAC/Panel's lib/utils.ts semantics exactly.
+export type Permission = "ALL" | "MANAGE_ADMINS" | "MANAGE_BANS" | "PLAYERS_LOOKUP" | "VIEW_LOGS" | "RUN_COMMANDS" | "CONFIGURATION";
+
+export function hasPermission(permissions: Permission[], permission: Permission | "ANY"): boolean {
+  if (permission === "ANY") return permissions.length > 0;
+  return permissions.includes(permission) || permissions.includes("ALL");
+}
+
 export type Member = {
   id: string;
   licenseId: string;
   displayName: string;
   discordId: string | null;
-  permissions: string[];
+  permissions: Permission[];
   addedAt: string;
 };
 

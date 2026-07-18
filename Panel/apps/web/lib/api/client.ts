@@ -9,6 +9,7 @@ import type {
   LicenseType,
   LivePlayerState,
   Member,
+  Permission,
   Player,
   ReleaseFile,
   RedemptionKey,
@@ -301,8 +302,15 @@ export async function lookupDiscordUser(discordId: string): Promise<DiscordUserP
   return request(`/discord/lookup/${discordId}`);
 }
 
-export async function addMember(licenseId: string, input: { discordId: string; displayName: string }): Promise<Member> {
+export async function addMember(
+  licenseId: string,
+  input: { discordId: string; displayName: string; permissions: Permission[] }
+): Promise<Member> {
   return request(`/licenses/${licenseId}/members`, { method: "POST", body: JSON.stringify(input) });
+}
+
+export async function updateMemberPermissions(memberId: string, permissions: Permission[]): Promise<Member> {
+  return request(`/members/${memberId}`, { method: "PATCH", body: JSON.stringify({ permissions }) });
 }
 
 // ---------------------------------------------------------------------------

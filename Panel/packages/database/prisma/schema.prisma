@@ -213,16 +213,31 @@ model GlobalStats {
 // Members (server admins with per-server permissions)
 // ---------------------------------------------------------------------------
 
+// Ported from the pre-rewrite project's Permission model (WailsAC/Panel) - same wildcard
+// semantics (ALL grants everything, checked in lib/permissions.ts's hasPermission) and the same
+// per-action granularity, trimmed to permissions that map to a route this rewrite actually has
+// (the old project also had PLAYERS_KICK/UNBAN_ALL/DOWNLOAD_FILES/BYPASS, none of which have a
+// corresponding feature here yet - add them back if/when those features exist, not preemptively).
+enum Permission {
+  ALL
+  MANAGE_ADMINS
+  MANAGE_BANS
+  PLAYERS_LOOKUP
+  VIEW_LOGS
+  RUN_COMMANDS
+  CONFIGURATION
+}
+
 model Member {
-  id          String   @id @default(cuid())
+  id          String       @id @default(cuid())
   licenseId   String
-  license     License  @relation(fields: [licenseId], references: [id], onDelete: Cascade)
+  license     License      @relation(fields: [licenseId], references: [id], onDelete: Cascade)
   userId      String?
-  user        User?    @relation(fields: [userId], references: [id], onDelete: SetNull)
+  user        User?        @relation(fields: [userId], references: [id], onDelete: SetNull)
   displayName String
   discordId   String?
-  permissions String[] @default([])
-  addedAt     DateTime @default(now())
+  permissions Permission[] @default([])
+  addedAt     DateTime     @default(now())
 
   @@index([licenseId])
   @@map("members")

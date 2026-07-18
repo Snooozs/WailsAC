@@ -2,7 +2,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
 
 import * as api from "@/lib/api/client";
-import type { LicenseConfiguration, LicenseType, ServerLog, TicketStatus } from "@/lib/types";
+import type { LicenseConfiguration, LicenseType, Permission, ServerLog, TicketStatus } from "@/lib/types";
 import type { NativeWatchEntry } from "@/lib/use-live-channel";
 
 export function useLicenses() {
@@ -183,7 +183,16 @@ export function useLookupDiscordUser(discordId: string) {
 export function useAddMember(licenseId: string) {
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: (input: { discordId: string; displayName: string }) => api.addMember(licenseId, input),
+    mutationFn: (input: { discordId: string; displayName: string; permissions: Permission[] }) => api.addMember(licenseId, input),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["members", licenseId] }),
+  });
+}
+
+export function useUpdateMemberPermissions(licenseId: string) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ memberId, permissions }: { memberId: string; permissions: Permission[] }) =>
+      api.updateMemberPermissions(memberId, permissions),
     onSuccess: () => queryClient.invalidateQueries({ queryKey: ["members", licenseId] }),
   });
 }
