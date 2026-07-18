@@ -5,8 +5,10 @@ import { toNodeHandler } from "better-auth/node";
 
 import { auth } from "./auth.js";
 import { requireAdmin, requireAuth } from "./middleware/require-auth.js";
+import { apiAuthMiddleware } from "./middleware/api-auth.middleware.js";
 import { attachRealtimeHub } from "./realtime/hub.js";
 import { startTicketCleanupJob } from "./lib/ticket-cleanup.js";
+import { v1Router } from "./routes/v1/index.js";
 
 import { licensesRouter } from "./routes/licenses.js";
 import { statsRouter } from "./routes/stats.js";
@@ -72,6 +74,10 @@ app.use("/api", requireAuth, versionsRouter);
 app.use("/api", requireAuth, redeemRouter);
 app.use("/api", requireAuth, paymentsRouter);
 app.use("/api", requireAuth, requireAdmin, adminRouter);
+
+// Public customer API - key-authenticated (x-api-key/x-api-secret), not session-authenticated,
+// so it's deliberately not under /api or requireAuth. See middleware/api-auth.middleware.ts.
+app.use("/v1", apiAuthMiddleware, v1Router);
 
 app.get("/healthz", (_req, res) => res.json({ ok: true }));
 

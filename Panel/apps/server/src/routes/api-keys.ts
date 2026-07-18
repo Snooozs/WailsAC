@@ -50,3 +50,25 @@ apiKeysRouter.delete("/api-keys/:id", async (req, res) => {
   await db.aPIKey.delete({ where: { id: key.id } });
   res.status(204).end();
 });
+
+const updateStatusSchema = z.object({ status: z.enum(["ACTIVE", "SUSPENDED"]) });
+
+// Owner-only (not admin-wide - a key is a customer's own credential). Only ACTIVE/SUSPENDED are
+// settable here; EXPIRED/CANCELLED are derived states this endpoint doesn't hand out directly.
+// This is the first code anywhere that ever writes APIKey.status past its create-time default -
+// see middleware/api-auth.middleware.ts for the first code that ever reads it.
+apiKeysRouter.patch("/api-keys/:id/status", async (req, res) => {
+  const key = await db.aPIKey.findUnique({ where: { id: req.params.id } });
+  if (!key) return res.status(404).json({ error: "not_found" });
+  if (key.userId !== req.user!.id) return res.status(404).json({ error: "not_found" });
+
+  const parsed = updateStatusSchema.safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error: "invalid_body" });
+
+  const updated = await db.aPIKey.update({
+    where: { id: key.id },
+    data: { status: parsed.data.status },
+    include: licenseInclude,
+  });
+  res.json(serializeApiKey(updated));
+});
