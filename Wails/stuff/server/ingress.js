@@ -66,6 +66,46 @@ exports('wailsSetLogMode', (dev) => { DEV_MODE = !!dev; });
 process.on('unhandledRejection', (err) => log('UNHANDLED REJECTION:', err && err.stack || err));
 process.on('uncaughtException', (err) => log('UNCAUGHT EXCEPTION:', err && err.stack || err));
 
+// =============================================================================
+// Debug/analysis-tool detection (server-side anti-tamper, ported from the pre-rewrite project's
+// auth.js). Threat model: whoever has direct access to this FXServer box running an HTTPS-MITM
+// proxy (Fiddler, HTTPDebuggerUI) or packet sniffer (Wireshark) to inspect/replay the license
+// auth handshake between this resource and the Panel - TLS doesn't protect against that when the
+// attacker controls the client machine itself. This is a plain synchronous export (no Promise) -
+// server.lua's synchronous return-value handling for this is reliable the same way
+// wailsIsConnected's plain boolean return already is; only Promise-returning exports awaited
+// across multiple ticks are the documented unreliable case (see Wails/CLAUDE.md).
+//
+// require('child_process') needs `add_unsafe_child_process_permission "Wails"` in server.cfg -
+// fails closed (returns null, i.e. "nothing found") rather than blocking boot if that's missing,
+// since this is an additional layer, not foundational like auth itself.
+// =============================================================================
+let _execSync = null;
+try {
+    _execSync = require('child_process').execSync;
+} catch (e) {}
+
+const DEBUG_TOOL_PROCESSES = [
+    'wireshark.exe',
+    'fiddler.exe',
+    'fiddler.webui.exe',
+    'httpdebuggerui.exe',
+    'httpdebuggersvc.exe',
+    'charles.exe',
+    'mitmproxy.exe',
+];
+
+exports('wailsCheckDebugTools', () => {
+    if (process.platform !== 'win32' || !_execSync) return null;
+    try {
+        const stdout = _execSync('tasklist').toString().toLowerCase();
+        for (const proc of DEBUG_TOOL_PROCESSES) {
+            if (stdout.includes(proc)) return proc;
+        }
+    } catch (e) {}
+    return null;
+});
+
 function withTimeout(promise, ms, label) {
     return new Promise((resolve, reject) => {
         const timer = setTimeout(() => reject(new Error(`${label}_timeout after ${ms}ms`)), ms);

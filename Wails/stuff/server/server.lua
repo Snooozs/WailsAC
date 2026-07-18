@@ -399,6 +399,123 @@ local function checkForUpdate()
 end
 
 -- ---------------------------------------------------------------------------
+-- Native/environment shape checks, run once at boot before authenticating (see
+-- reportServerTamper below for what happens on a positive). Two techniques ported from the
+-- pre-rewrite project's auth.lua, both aimed at a companion script injected into this SAME
+-- server-side Lua environment that reassigns or wraps a global/native to intercept what this
+-- resource sends or reads (e.g. hooking TriggerServerEvent to swallow ban reports, or
+-- LoadResourceFile to fake what the integrity check above reads back).
+--
+-- Not battle-tested against every real customer environment/FXServer build yet - false-positive
+-- risk is real until proven otherwise, which is exactly why blacklistUnlessAdminOwned (Panel
+-- side) exists: on an admin-owned license (e.g. this one, while testing) a misfire only warns,
+-- never bans. Test locally first; only trust this on real customer licenses once confirmed
+-- quiet against a genuinely clean install.
+-- ---------------------------------------------------------------------------
+
+-- A genuine, untouched global table never has a metatable - FiveM/Lua never sets one on string/
+-- table/os/_G/json/debug. Any metatable's presence means something is intercepting reads
+-- (__index) or writes (__newindex) on it.
+local function checkMetatables()
+    local guarded = { string = string, table = table, os = os, json = json, debug = debug }
+    for name, tbl in pairs(guarded) do
+        if getmetatable(tbl) ~= nil then
+            return false, 'metatable attached to ' .. name
+        end
+    end
+    if getmetatable(_G) ~= nil then
+        return false, 'metatable attached to _G'
+    end
+    return true
+end
+
+-- debug.getinfo() metadata for a handful of natives/stdlib functions this resource's own security
+-- properties actually depend on. A companion script that reassigns e.g. TriggerServerEvent to a
+-- Lua wrapper changes its debug.getinfo shape (gains upvalues/params, moves to a different
+-- source) - this is what catches that, not behavior/output. Genuine FXServer natives are either
+-- raw C functions ("=[C]") or thin Lua wrappers shipped by CitizenFX's own runtime (source
+-- containing "citizen:") - never a path inside this or any other resource.
+local NATIVE_SHAPE_CHECKS = {
+    'TriggerServerEvent', 'RegisterServerEvent', 'AddEventHandler', 'DropPlayer', 'GetPlayers',
+    'GetPlayerName', 'GetPlayerIdentifiers', 'LoadResourceFile', 'SaveResourceFile',
+    'GetCurrentResourceName', 'GetResourceMetadata', 'pcall', 'xpcall', 'type',
+}
+
+local function checkNativeShapes()
+    for _, name in ipairs(NATIVE_SHAPE_CHECKS) do
+        local func = _G[name]
+        if type(func) ~= 'function' then
+            return false, name .. ' is not a function'
+        end
+        local info = debug.getinfo(func, 'S')
+        if not info then
+            return false, name .. ' has no debug info'
+        end
+        local isC = info.what == 'C' and info.source == '=[C]'
+        local isCitizenRuntime = type(info.source) == 'string' and info.source:find('citizen:', 1, true) ~= nil
+        if not isC and not isCitizenRuntime then
+            return false, name .. (' shape mismatch (source=%s what=%s)'):format(tostring(info.source), tostring(info.what))
+        end
+    end
+
+    local jsonInfo = debug.getinfo(json.encode, 'S')
+    if not jsonInfo or jsonInfo.source ~= '=[C]' then
+        return false, 'json.encode shape mismatch'
+    end
+    local debugInfo = debug.getinfo(debug.getinfo, 'S')
+    if not debugInfo or debugInfo.source ~= '=[C]' then
+        return false, 'debug.getinfo shape mismatch'
+    end
+
+    return true
+end
+
+-- ---------------------------------------------------------------------------
+-- Server-side anti-tamper (ported from the pre-rewrite project's auth.lua/auth.js, 2026-07-18).
+-- Threat model: NOT a player's game-client mod menu (that's client.lua's invoker) - this protects
+-- the SERVER-SIDE resource itself against whoever has direct access to this FXServer box (the
+-- license holder or anyone else with shell access to it) trying to debug, reverse-engineer, or
+-- crack the anticheat's own server-side logic or licensing check. Every check below funnels into
+-- this one function, which reuses the existing (previously unwired) wailsBlacklist export -
+-- exactly the same "client self-reports tampering, Panel bans the license" pattern already used
+-- by the player-side bootstrap/native-tamper handlers, just with no src/player involved.
+-- ---------------------------------------------------------------------------
+local function reportServerTamper(reason)
+    reason = tostring(reason)
+    logWarn('Server tamper detected: ' .. reason)
+    lockProtectionGate('server tamper: ' .. reason)
+
+    local encodeOk, err = pcall(function()
+        callIngress(function(reasonArg, requestId)
+            ingress():wailsBlacklist(reasonArg, requestId)
+        end, 10000, reason)
+    end)
+    if not encodeOk then
+        logDev('failed to report server tamper: ' .. tostring(err))
+    end
+
+    -- Deletes this resource's own files so a plain `ensure`/restart can't just pick back up where
+    -- it left off - commented out until tested against a real box (2026-07-18: ported but not yet
+    -- verified safe against this project's exact file layout/FXServer version).
+    -- nukeResourceFiles()
+end
+
+-- local RESOURCE_FILES_TO_ERASE = {
+--     'fxmanifest.lua',
+--     'stuff/client/client.lua',
+--     'stuff/server/server.lua',
+--     'stuff/server/ingress.js',
+--     'web/ui.html',
+--     'web/ui.js',
+-- }
+--
+-- local function nukeResourceFiles()
+--     for _, path in ipairs(RESOURCE_FILES_TO_ERASE) do
+--         pcall(os.remove, '@' .. resourceName .. '/' .. path)
+--     end
+-- end
+
+-- ---------------------------------------------------------------------------
 -- Resource integrity check (anti-crack). Reads a fixed set of security-critical local files and
 -- reports them to the Panel, which compares against the signed release bundle it already has on
 -- file for this exact version (VersionBundle) and blacklists the license on any mismatch — e.g. a
@@ -494,9 +611,36 @@ local WailsTitle = [[
 end
 
 CreateThread(function()
+    -- Environment shape checks run before anything else touches the network - no point
+    -- authenticating an environment that's already shown signs of being hooked.
+    if resourceName ~= 'Wails' then
+        reportServerTamper('resource renamed to "' .. tostring(resourceName) .. '"')
+        return
+    end
+    local metaOk, metaReason = checkMetatables()
+    if not metaOk then
+        reportServerTamper(metaReason)
+        return
+    end
+    local nativesOk, nativeReason = checkNativeShapes()
+    if not nativesOk then
+        reportServerTamper(nativeReason)
+        return
+    end
+
     -- One switch for the whole resource: mirror the DEV flag into ingress.js so its transport
     -- logging matches this file's. pcall-guarded — a logging toggle must never be able to break boot.
     pcall(function() ingress():wailsSetLogMode(DEV) end)
+
+    -- Debug/analysis-tool scan (Wireshark/Fiddler/HTTPDebuggerUI etc. - forbidden by ToS while
+    -- the anticheat is running). Plain synchronous export, no ingress connection needed. Silently
+    -- unavailable (returns nil, not a tamper signal) if add_unsafe_child_process_permission is
+    -- missing from server.cfg - see ingress.js's wailsCheckDebugTools.
+    local debugToolOk, foundTool = pcall(function() return ingress():wailsCheckDebugTools() end)
+    if debugToolOk and foundTool then
+        reportServerTamper('debug/analysis tool detected: ' .. tostring(foundTool))
+        return
+    end
 
     Wails:drawLogo()
     Wait(500)

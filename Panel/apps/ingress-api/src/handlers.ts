@@ -270,14 +270,19 @@ export async function handleLogs(license: License, payload: unknown): Promise<Ha
 const blacklistSchema = z.object({ reason: z.string().min(1).max(200) });
 
 /**
- * Anti-crack trigger: the FiveM client calls this when it detects tampering with itself.
- * Permanently bans the license — intentionally irreversible from the client side.
+ * Anti-crack trigger: the FiveM server resource calls this when it detects tampering with
+ * itself (native/hook checks, metatable checks, debugger-process detection - see server.lua's
+ * reportServerTamper) or a player's client calls it for the same reason. Permanently bans the
+ * license - intentionally irreversible for a real customer. Same admin-owned exemption as
+ * handleReportIntegrity: an admin/dev actively testing locally trips these checks constantly
+ * (a debugger genuinely open, a local environment that doesn't perfectly match a shipped build),
+ * and that's expected, not an attack - see blacklistUnlessAdminOwned's own comment.
  */
 export async function handleBlacklist(license: License, payload: unknown): Promise<HandlerResult> {
   const parsed = blacklistSchema.safeParse(payload);
   if (!parsed.success) return { ok: false, error: "invalid_body" };
 
-  await blacklistLicense(license.id, parsed.data.reason);
+  await blacklistUnlessAdminOwned(license, parsed.data.reason);
   return { ok: true };
 }
 
