@@ -448,24 +448,34 @@ end
 -- clean server. A bare identifier always resolves through whatever _ENV this chunk actually runs
 -- under, which `_G[name]` string lookup does not reliably mirror.
 local function checkNativeShapes()
+    -- TriggerServerEvent deliberately NOT here (2026-07-18, real false positive): it's a
+    -- CLIENT-side-only native (a client calls it to fire an event AT the server) - it simply
+    -- doesn't exist in server-side Lua at all, on any clean install, hooked or not. My mistake
+    -- putting it in a server-side check list in the first place, not a lookup-mechanism bug like
+    -- the _G[name] one earlier. TriggerClientEvent (server -> client, genuinely used throughout
+    -- this file for kicks/bans/evidence requests/etc.) is the real equivalent here.
+    --
+    -- fivemNative = true (2026-07-18, second real false positive): confirmed live that FXServer
+    -- generates most action-natives (DropPlayer here, but presumably many others) as an
+    -- individual auto-generated stub file named after the native itself
+    -- ("@DropPlayer.lua", what="Lua") - a THIRD legitimate shape alongside raw-C and the
+    -- citizen:-runtime files, which I only saw documented for a handful of natives in the
+    -- pre-rewrite project's own check table and didn't generalize from. Rather than get burned
+    -- once per native across several more rounds, every FiveM-provided function below now accepts
+    -- all three shapes; only pure Lua-stdlib/FXServer-JSON functions (pcall/xpcall/type/json/
+    -- debug.getinfo) are still held to the stricter raw-C-only requirement.
     local checks = {
-        -- TriggerServerEvent deliberately NOT here (2026-07-18, real false positive): it's a
-        -- CLIENT-side-only native (a client calls it to fire an event AT the server) - it simply
-        -- doesn't exist in server-side Lua at all, on any clean install, hooked or not. My mistake
-        -- putting it in a server-side check list in the first place, not a lookup-mechanism bug
-        -- like the _G[name] one earlier. TriggerClientEvent (server -> client, genuinely used
-        -- throughout this file for kicks/bans/evidence requests/etc.) is the real equivalent here.
-        { name = 'TriggerClientEvent', func = TriggerClientEvent },
-        { name = 'RegisterServerEvent', func = RegisterServerEvent },
-        { name = 'AddEventHandler', func = AddEventHandler },
-        { name = 'DropPlayer', func = DropPlayer },
-        { name = 'GetPlayers', func = GetPlayers },
-        { name = 'GetPlayerName', func = GetPlayerName },
-        { name = 'GetPlayerIdentifiers', func = GetPlayerIdentifiers },
-        { name = 'LoadResourceFile', func = LoadResourceFile },
-        { name = 'SaveResourceFile', func = SaveResourceFile },
-        { name = 'GetCurrentResourceName', func = GetCurrentResourceName },
-        { name = 'GetResourceMetadata', func = GetResourceMetadata },
+        { name = 'TriggerClientEvent', func = TriggerClientEvent, fivemNative = true },
+        { name = 'RegisterServerEvent', func = RegisterServerEvent, fivemNative = true },
+        { name = 'AddEventHandler', func = AddEventHandler, fivemNative = true },
+        { name = 'DropPlayer', func = DropPlayer, fivemNative = true },
+        { name = 'GetPlayers', func = GetPlayers, fivemNative = true },
+        { name = 'GetPlayerName', func = GetPlayerName, fivemNative = true },
+        { name = 'GetPlayerIdentifiers', func = GetPlayerIdentifiers, fivemNative = true },
+        { name = 'LoadResourceFile', func = LoadResourceFile, fivemNative = true },
+        { name = 'SaveResourceFile', func = SaveResourceFile, fivemNative = true },
+        { name = 'GetCurrentResourceName', func = GetCurrentResourceName, fivemNative = true },
+        { name = 'GetResourceMetadata', func = GetResourceMetadata, fivemNative = true },
         { name = 'pcall', func = pcall },
         { name = 'xpcall', func = xpcall },
         { name = 'type', func = type },
@@ -483,7 +493,8 @@ local function checkNativeShapes()
         end
         local isC = info.what == 'C' and info.source == '=[C]'
         local isCitizenRuntime = type(info.source) == 'string' and info.source:find('citizen:', 1, true) ~= nil
-        if not isC and not isCitizenRuntime then
+        local isOwnStub = entry.fivemNative and info.what == 'Lua' and info.source == '@' .. entry.name .. '.lua'
+        if not isC and not isCitizenRuntime and not isOwnStub then
             return false, entry.name .. (' shape mismatch (source=%s what=%s)'):format(tostring(info.source), tostring(info.what))
         end
     end
@@ -641,7 +652,7 @@ local function checkExecSyncHook()
 end
 
 local function runExperimentalChecks()
-    local checks = { checkSelfReferentialDebugInfo, checkErrorTracebacks, checkExecSyncHook }
+    local checks = { checkNativeShapes, checkSelfReferentialDebugInfo, checkErrorTracebacks, checkExecSyncHook }
     for _, check in ipairs(checks) do
         local ok, reason = check()
         if not ok then
@@ -763,11 +774,8 @@ CreateThread(function()
         reportServerTamper(metaReason)
         return
     end
-    local nativesOk, nativeReason = checkNativeShapes()
-    if not nativesOk then
-        reportServerTamper(nativeReason)
-        return
-    end
+    -- checkNativeShapes moved into the experimental (log-only) bucket below (2026-07-18, three
+    -- false positives in a row - not calibrated enough yet to enforce directly).
 
     -- One switch for the whole resource: mirror the DEV flag into ingress.js so its transport
     -- logging matches this file's. pcall-guarded — a logging toggle must never be able to break boot.
