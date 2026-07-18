@@ -1,10 +1,17 @@
 import type { NextFunction, Request, Response } from "express";
-import { verifySecretHash } from "@wails/crypto";
+import { hashSecret, verifySecretHash } from "@wails/crypto";
 import { db, type APIKey, type License } from "@wails/database";
 import { computeDailyLimit } from "../lib/api-key-limits.js";
 import { createRateLimiter } from "../lib/rate-limit.js";
 
 const checkApiRateLimit = createRateLimiter();
+
+// Verified on every request regardless of whether accessKey matched a real row, so "key doesn't
+// exist" and "key exists but secret is wrong" cost the same and return the same code below -
+// previously they were two different error codes (INVALID_KEY vs INVALID_SECRET) with two
+// different timings (the second only ran argon2Verify), an oracle for enumerating valid access
+// keys. Computed once at module load, not per-request.
+const dummySecretHash = hashSecret("wails-dummy-secret-for-timing-parity-only-never-a-real-key");
 
 declare module "express-serve-static-core" {
   interface Request {
@@ -31,10 +38,8 @@ export async function apiAuthMiddleware(req: Request, res: Response, next: NextF
   if (!accessKey || !secretKey) return fail(res, 401, "MISSING_CREDENTIALS");
 
   const apiKey = await db.aPIKey.findUnique({ where: { accessKey }, include: { license: true } });
-  if (!apiKey) return fail(res, 401, "INVALID_KEY");
-
-  const secretOk = await verifySecretHash(secretKey, apiKey.secretKeyHash);
-  if (!secretOk) return fail(res, 401, "INVALID_SECRET");
+  const secretOk = await verifySecretHash(secretKey, apiKey?.secretKeyHash ?? (await dummySecretHash));
+  if (!apiKey || !secretOk) return fail(res, 401, "INVALID_CREDENTIALS");
 
   if (apiKey.status !== "ACTIVE") return fail(res, 403, "KEY_INACTIVE");
   if (apiKey.license.expiresAt && apiKey.license.expiresAt < new Date()) return fail(res, 403, "KEY_EXPIRED");

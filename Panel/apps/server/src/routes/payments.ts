@@ -149,8 +149,20 @@ export async function handleHeleketWebhook(req: Request, res: Response) {
 }
 
 async function deliverPayment(orderId: string, heleketUuid?: string) {
-  const payment = await db.pendingPayment.findUnique({ where: { orderId } });
-  if (!payment || payment.isCompleted) return;
+  // Atomic claim before doing any delivery work: Heleket (like most payment gateways) retries
+  // webhook delivery on a non-2xx/timeout response, and can legitimately fire the same "paid"
+  // callback twice. The old code read isCompleted, decided, and only wrote it true at the very
+  // end - two concurrent deliveries for the same order_id could both read isCompleted: false
+  // before either write landed, both proceed, and both create a license (or double-credit an API
+  // key) for a single payment. The where: { isCompleted: false } below is a single atomic
+  // UPDATE - Postgres row-level locking means only one concurrent caller can ever match it.
+  const claim = await db.pendingPayment.updateMany({
+    where: { orderId, isCompleted: false },
+    data: { isCompleted: true },
+  });
+  if (claim.count === 0) return;
+
+  const payment = await db.pendingPayment.findUniqueOrThrow({ where: { orderId } });
 
   if (isLicensePlanId(payment.planId)) {
     const plan = LICENSE_PLANS[payment.planId];
@@ -169,7 +181,7 @@ async function deliverPayment(orderId: string, heleketUuid?: string) {
       }),
       db.pendingPayment.update({
         where: { orderId },
-        data: { isCompleted: true, deliveredLicenseKey: licenseKey, ...(heleketUuid ? { heleketUuid } : {}) },
+        data: { deliveredLicenseKey: licenseKey, ...(heleketUuid ? { heleketUuid } : {}) },
       }),
     ]);
     console.log(`Heleket: license ${licenseKey} delivered for order ${orderId}`);
@@ -184,7 +196,7 @@ async function deliverPayment(orderId: string, heleketUuid?: string) {
       }),
       db.pendingPayment.update({
         where: { orderId },
-        data: { isCompleted: true, ...(heleketUuid ? { heleketUuid } : {}) },
+        data: { ...(heleketUuid ? { heleketUuid } : {}) },
       }),
     ]);
     console.log(`Heleket: API plan ${payment.planId} applied to key ${payment.apiKeyId} for order ${orderId}`);

@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { constantTimeEqual } from "@wails/crypto";
 
 /**
  * Heleket (crypto-only payment gateway) API contract — ported from the old project's proven
@@ -30,7 +31,7 @@ export function verifyHeleketSignature(rawBody: string, receivedSign: string): b
   const normalized = rawBody.replace(/\//g, "\\/");
   const base64Body = Buffer.from(normalized).toString("base64");
   const computedSign = createHash("md5").update(base64Body + HELEKET_API_KEY).digest("hex");
-  return computedSign === receivedSign;
+  return constantTimeEqual(computedSign, receivedSign);
 }
 
 export type HeleketInvoice = {
