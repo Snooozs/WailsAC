@@ -57,6 +57,7 @@ v1Router.get("/stats", async (_req, res) => {
 v1Router.get("/bans/recent", async (req, res) => {
   const limit = Math.min(Number(req.query.limit) || 20, 100);
   const bans = await db.ban.findMany({
+    where: { licenseId: req.apiKey!.licenseId },
     include: { player: { include: { identifiers: true } } },
     orderBy: { bannedAt: "desc" },
     take: limit,
@@ -72,6 +73,7 @@ v1Router.get("/bans/search", async (req, res) => {
 
   const bans = await db.ban.findMany({
     where: {
+      licenseId: req.apiKey!.licenseId,
       OR: [
         { reason: { contains: parsed.data.q, mode: "insensitive" } },
         { player: { playerName: { contains: parsed.data.q, mode: "insensitive" } } },
@@ -89,7 +91,7 @@ v1Router.get("/player/search", async (req, res) => {
   if (!parsed.success) return res.status(400).json({ error: "invalid_query", code: "INVALID_QUERY" });
 
   const players = await db.player.findMany({
-    where: { playerName: { contains: parsed.data.q, mode: "insensitive" } },
+    where: { licenseId: req.apiKey!.licenseId, playerName: { contains: parsed.data.q, mode: "insensitive" } },
     include: { identifiers: true },
     take: 50,
   });
@@ -105,21 +107,21 @@ v1Router.get("/player/search", async (req, res) => {
 
 // Cross-license lookup by any identifier value (Steam/Discord/license/etc) - PlayerIdentifier's
 // @@index([type, value]) (schema.prisma) makes this a straightforward indexed lookup rather than
-// a scan, even unscoped by license.
+// a scan, even unscoped by license. Deliberately kept cross-license (a "has this identifier ever
+// been flagged on ANY Wails-protected server" signal is the point), but the response is minimal
+// by design: never another license's player identifiers (Steam/Discord/IP/HWID - PII of a player
+// who may belong to a different, unrelated customer) or free-text ban reason (may contain another
+// operator's private staff notes) - both were an unscoped cross-tenant PII leak before this fix.
 v1Router.get("/player/:identifier", async (req, res) => {
   const matches = await db.playerIdentifier.findMany({
     where: { value: req.params.identifier },
-    include: { player: { include: { identifiers: true, bans: { orderBy: { bannedAt: "desc" } } } } },
+    include: { player: { include: { bans: { orderBy: { bannedAt: "desc" } } } } },
   });
   if (matches.length === 0) return res.status(404).json({ error: "not_found", code: "NOT_FOUND" });
 
-  res.json(
-    matches.map(({ player }) => ({
-      id: player.id,
-      playerName: player.playerName,
-      isBanned: player.isBanned,
-      identifiers: player.identifiers.map((identifier) => ({ type: identifier.type, value: identifier.value })),
-      bans: player.bans.map((ban) => ({ id: ban.id, reason: ban.reason, detectionType: ban.detectionType, bannedAt: ban.bannedAt.toISOString() })),
-    }))
+  const bans = matches.flatMap(({ player }) =>
+    player.bans.map((ban) => ({ detectionType: ban.detectionType, bannedAt: ban.bannedAt.toISOString() }))
   );
+
+  res.json({ identifier: req.params.identifier, everBanned: bans.length > 0, bans });
 });
