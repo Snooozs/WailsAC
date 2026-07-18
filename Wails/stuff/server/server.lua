@@ -476,6 +476,19 @@ local function checkNativeShapes()
         { name = 'SaveResourceFile', func = SaveResourceFile, fivemNative = true },
         { name = 'GetCurrentResourceName', func = GetCurrentResourceName, fivemNative = true },
         { name = 'GetResourceMetadata', func = GetResourceMetadata, fivemNative = true },
+        -- The rest, added 2026-07-19 from the pre-rewrite project's CheckVars table - the first
+        -- pass only carried over whatever the earlier native-shape-fix rounds happened to touch.
+        { name = 'GetConvar', func = GetConvar, fivemNative = true },
+        { name = 'GetStateBagValue', func = GetStateBagValue, fivemNative = true },
+        { name = 'RegisterConsoleListener', func = RegisterConsoleListener, fivemNative = true },
+        { name = 'Citizen.InvokeNative', func = Citizen and Citizen.InvokeNative },
+        { name = 'load', func = load },
+        { name = 'print', func = print },
+        { name = 'table.concat', func = table.concat },
+        -- Some sandboxed FXServer environments strip os.exit entirely - the pre-rewrite project's
+        -- CheckVars explicitly allowed it to be nil without flagging, only checking its shape when
+        -- present at all.
+        { name = 'os.exit', func = os and os.exit, optional = true },
         { name = 'pcall', func = pcall },
         { name = 'xpcall', func = xpcall },
         { name = 'type', func = type },
@@ -485,17 +498,20 @@ local function checkNativeShapes()
 
     for _, entry in ipairs(checks) do
         if type(entry.func) ~= 'function' then
-            return false, entry.name .. ' is not a function'
-        end
-        local info = debug.getinfo(entry.func, 'S')
-        if not info then
-            return false, entry.name .. ' has no debug info'
-        end
-        local isC = info.what == 'C' and info.source == '=[C]'
-        local isCitizenRuntime = type(info.source) == 'string' and info.source:find('citizen:', 1, true) ~= nil
-        local isOwnStub = entry.fivemNative and info.what == 'Lua' and info.source == '@' .. entry.name .. '.lua'
-        if not isC and not isCitizenRuntime and not isOwnStub then
-            return false, entry.name .. (' shape mismatch (source=%s what=%s)'):format(tostring(info.source), tostring(info.what))
+            if not entry.optional then
+                return false, entry.name .. ' is not a function'
+            end
+        else
+            local info = debug.getinfo(entry.func, 'S')
+            if not info then
+                return false, entry.name .. ' has no debug info'
+            end
+            local isC = info.what == 'C' and info.source == '=[C]'
+            local isCitizenRuntime = type(info.source) == 'string' and info.source:find('citizen:', 1, true) ~= nil
+            local isOwnStub = entry.fivemNative and info.what == 'Lua' and info.source == '@' .. entry.name .. '.lua'
+            if not isC and not isCitizenRuntime and not isOwnStub then
+                return false, entry.name .. (' shape mismatch (source=%s what=%s)'):format(tostring(info.source), tostring(info.what))
+            end
         end
     end
 
@@ -512,19 +528,29 @@ local function checkNoCrackToolArtifacts()
     return true
 end
 
--- A genuine install only ever ships exactly these two server_scripts - an extra entry means a
--- patch file is being loaded alongside this resource's own code.
+-- A genuine install only ever ships exactly these server_scripts/client_scripts - an extra entry
+-- means a patch file is being loaded alongside this resource's own code. The old project's
+-- CheckStartedFiles checked both metadata keys; the first pass here only ported server_script.
 local ALLOWED_SERVER_SCRIPTS = { ['stuff/server/ingress.js'] = true, ['stuff/server/server.lua'] = true }
+local ALLOWED_CLIENT_SCRIPTS = { ['stuff/client/client.lua'] = true }
 
-local function checkServerScriptAllowList()
-    local count = GetNumResourceMetadata(resourceName, 'server_script')
+local function checkResourceScriptAllowList(metadataKey, allowList)
+    local count = GetNumResourceMetadata(resourceName, metadataKey)
     for i = 0, count - 1 do
-        local path = GetResourceMetadata(resourceName, 'server_script', i)
-        if not ALLOWED_SERVER_SCRIPTS[path] then
-            return false, 'unexpected server_script: ' .. tostring(path)
+        local path = GetResourceMetadata(resourceName, metadataKey, i)
+        if not allowList[path] then
+            return false, 'unexpected ' .. metadataKey .. ': ' .. tostring(path)
         end
     end
     return true
+end
+
+local function checkServerScriptAllowList()
+    return checkResourceScriptAllowList('server_script', ALLOWED_SERVER_SCRIPTS)
+end
+
+local function checkClientScriptAllowList()
+    return checkResourceScriptAllowList('client_script', ALLOWED_CLIENT_SCRIPTS)
 end
 
 -- ---------------------------------------------------------------------------
@@ -731,6 +757,20 @@ local function checkExecutionSanity()
     return true
 end
 
+-- Narrower version of the blanket "_G has a metatable" check removed above after a real false
+-- positive (FXServer's own runtime attaches one to _G, unrelated to tampering) - this only flags
+-- __newindex specifically, which a companion script would need to intercept new global writes.
+-- Experimental since whether FXServer's own default _G metatable ever sets __newindex is
+-- unconfirmed against a real box - exactly the kind of assumption that already burned this file
+-- once.
+local function checkGlobalNewindexHook()
+    local mt = getmetatable(_G)
+    if mt and mt.__newindex ~= nil then
+        return false, '__newindex hook attached to _G'
+    end
+    return true
+end
+
 -- Overrides Citizen.Trace as a tripwire: legitimate code in this resource never calls it, so any
 -- invocation means something else (a debugger/dev-tool integration, or a companion script probing
 -- for one) is present. Ported from the pre-rewrite project; kept experimental since Citizen may be
@@ -763,7 +803,7 @@ end
 local function runExperimentalChecks()
     local checks = {
         checkNativeShapes, checkSelfReferentialDebugInfo, checkErrorTracebacks, checkExecSyncHook,
-        checkStringDumpOracle, checkFunctionMetatables, checkExecutionSanity,
+        checkStringDumpOracle, checkFunctionMetatables, checkExecutionSanity, checkGlobalNewindexHook,
     }
     for _, check in ipairs(checks) do
         local ok, reason = check()
@@ -896,6 +936,11 @@ CreateThread(function()
         reportServerTamper(scriptsReason)
         return
     end
+    local clientScriptsOk, clientScriptsReason = checkClientScriptAllowList()
+    if not clientScriptsOk then
+        reportServerTamper(clientScriptsReason)
+        return
+    end
     -- checkNativeShapes moved into the experimental (log-only) bucket below (2026-07-18, three
     -- false positives in a row - not calibrated enough yet to enforce directly).
 
@@ -972,13 +1017,16 @@ end)
 -- ---------------------------------------------------------------------------
 local pendingTamperReason = nil
 
+-- Fast loop, matching the pre-rewrite project's 3-8s detection cadence (an earlier version of this
+-- had the two intervals backwards - slow detection, fast reporting - which defeats the point).
 CreateThread(function()
     while true do
-        Wait(math.random(15000, 45000))
+        Wait(math.random(3000, 8000))
 
         local metaOk, metaReason = checkMetatables()
         local artifactOk, artifactReason = checkNoCrackToolArtifacts()
         local scriptsOk, scriptsReason = checkServerScriptAllowList()
+        local clientScriptsOk, clientScriptsReason = checkClientScriptAllowList()
 
         if not metaOk then
             pendingTamperReason = metaReason
@@ -986,15 +1034,20 @@ CreateThread(function()
             pendingTamperReason = artifactReason
         elseif not scriptsOk then
             pendingTamperReason = scriptsReason
+        elseif not clientScriptsOk then
+            pendingTamperReason = clientScriptsReason
         end
 
         runExperimentalChecks()
     end
 end)
 
+-- Slow, randomized loop, matching the pre-rewrite project's 15-45s ban-delivery cadence - the
+-- whole point of the decoupling is that this fires well after detection, on an interval detection
+-- doesn't control.
 CreateThread(function()
     while true do
-        Wait(math.random(5000, 15000))
+        Wait(math.random(15000, 45000))
         if pendingTamperReason then
             local reason = pendingTamperReason
             pendingTamperReason = nil
