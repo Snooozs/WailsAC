@@ -66,6 +66,30 @@ export function gtaHashFormats(hash: string): { hex: string; decimalUnsigned: st
   };
 }
 
+/**
+ * Ported from the old project (WailsAC/Panel/apps/web/src/components/model-card.tsx) — never a
+ * bundled asset, always a live hotlink to FiveM's own official docs site (vehicles/peds/weapons)
+ * or gta-objects.xyz (a community-maintained prop gallery, for objects). Nothing is stored or
+ * redistributed by us, so this sidesteps the Rockstar-asset-hosting concern entirely. Explosions
+ * have no image source (they're type IDs, not real models) — callers should skip rendering an
+ * <img> for that category.
+ */
+export function gtaModelImageUrl(model: GtaModel): string | null {
+  const name = model.name.toLowerCase();
+  switch (model.category) {
+    case "vehicles":
+      return `https://docs.fivem.net/vehicles/${name}.webp`;
+    case "peds":
+      return `https://docs.fivem.net/peds/${name}.webp`;
+    case "weapons":
+      return `https://docs.fivem.net/weapons/${model.name.toUpperCase()}.png`;
+    case "objects":
+      return `https://gta-objects.xyz/gallery/objects/${name}.jpg`;
+    case "explosions":
+      return null;
+  }
+}
+
 export function formatGtaModelName(model: GtaModel | undefined): string | undefined {
   if (!model) return undefined;
   const rawName = model.name.replace(/^WEAPON_/, "").replace(/[_-]+/g, " ").toLowerCase();

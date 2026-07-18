@@ -1,6 +1,6 @@
 "use client";
 
-import { ChevronLeft, ChevronRight, Copy, Search } from "lucide-react";
+import { ChevronLeft, ChevronRight, Copy, ImageOff, Search } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { toast } from "sonner";
 
@@ -18,7 +18,7 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { GTA_MODELS, gtaHashFormats, type GtaModel, type GtaModelCategory } from "@/lib/gta-models";
+import { GTA_MODELS, gtaHashFormats, gtaModelImageUrl, type GtaModel, type GtaModelCategory } from "@/lib/gta-models";
 
 type Category = GtaModelCategory;
 
@@ -31,6 +31,31 @@ const CATEGORY_LABEL: Record<Category, string> = {
 };
 
 const PAGE_SIZE = 60;
+
+function ModelImage({ model }: { model: GtaModel }) {
+  const url = gtaModelImageUrl(model);
+  const [failed, setFailed] = useState(false);
+
+  if (!url || failed) {
+    return (
+      <div className="flex h-40 items-center justify-center border bg-muted/40 text-muted-foreground">
+        <ImageOff className="size-8" />
+      </div>
+    );
+  }
+
+  return (
+    // Live hotlink to docs.fivem.net / gta-objects.xyz (see gtaModelImageUrl) - not a Next/Image
+    // asset since these are unpredictable third-party URLs we don't control or optimize.
+    // eslint-disable-next-line @next/next/no-img-element
+    <img
+      src={url}
+      alt={model.name}
+      className="h-40 w-full border object-contain bg-muted/40"
+      onError={() => setFailed(true)}
+    />
+  );
+}
 
 function ModelDetailDialog({ model }: { model: GtaModel }) {
   const formats = gtaHashFormats(model.hash);
@@ -58,6 +83,7 @@ function ModelDetailDialog({ model }: { model: GtaModel }) {
           <DialogTitle className="font-mono">{model.name}</DialogTitle>
           <DialogDescription>{CATEGORY_LABEL[model.category]}</DialogDescription>
         </DialogHeader>
+        <ModelImage model={model} />
         <div className="space-y-2">
           {rows.map((row) => (
             <div key={row.label} className="flex items-center justify-between gap-3 border px-3 py-2">
