@@ -1,12 +1,11 @@
 "use client";
 
 import { ChevronsUpDown, LogOut, Settings, Shield } from "lucide-react";
-import Image from "next/image";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 
-import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { authClient } from "@/lib/auth-client";
+import { UserAvatar } from "@/components/user-avatar";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -21,17 +20,6 @@ import {
   SidebarMenuItem,
   useSidebar,
 } from "@/components/ui/sidebar";
-
-function UserAvatar({ image, className }: { image?: string | null; className?: string }) {
-  return (
-    <Avatar className={className}>
-      {image && <AvatarImage src={image} alt="" />}
-      <AvatarFallback className={className}>
-        <Image src="/brand/wails-logo.png" alt="" width={32} height={32} className="size-full object-contain p-1" />
-      </AvatarFallback>
-    </Avatar>
-  );
-}
 
 export function NavUser({
   user,

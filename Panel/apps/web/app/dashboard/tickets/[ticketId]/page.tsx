@@ -18,7 +18,7 @@ import {
   AlertDialogTitle,
   AlertDialogTrigger,
 } from "@/components/ui/alert-dialog";
-import { Avatar, AvatarFallback } from "@/components/ui/avatar";
+import { UserAvatar } from "@/components/user-avatar";
 import { Button } from "@/components/ui/button";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -141,11 +141,15 @@ export default function TicketDetailPage() {
       <div className="flex-1 space-y-4 overflow-y-auto p-4 md:p-6">
         {ticket.messages.map((message) => (
           <div key={message.id} className={cn("flex gap-3", message.isStaff && "flex-row-reverse")}>
-            <Avatar className="h-8 w-8 rounded-none shrink-0">
-              <AvatarFallback className={cn("rounded-none", message.isStaff ? "bg-primary text-primary-foreground" : "bg-muted")}>
-                {message.authorName.slice(0, 2).toUpperCase()}
-              </AvatarFallback>
-            </Avatar>
+            <UserAvatar
+              image={message.authorImage}
+              className="h-8 w-8 rounded-none shrink-0"
+              fallback={
+                <span className={cn("flex size-full items-center justify-center", message.isStaff ? "bg-primary text-primary-foreground" : "bg-muted")}>
+                  {message.authorName.slice(0, 2).toUpperCase()}
+                </span>
+              }
+            />
             <div className={cn("max-w-lg space-y-1", message.isStaff && "text-right")}>
               <div className="flex items-center gap-2 text-xs text-muted-foreground">
                 <span className="font-medium text-foreground">{message.authorName}</span>

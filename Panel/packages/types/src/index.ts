@@ -134,6 +134,7 @@ export type TicketMessage = {
   id: string;
   ticketId: string;
   authorName: string;
+  authorImage: string | null;
   isStaff: boolean;
   content: string;
   createdAt: string;
@@ -173,6 +174,7 @@ export type ChatMessage = {
   id: string;
   authorId: string;
   authorName: string;
+  authorImage: string | null;
   isStaff: boolean;
   content: string;
   createdAt: string;

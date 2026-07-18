@@ -5,7 +5,7 @@ import { useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 
 import { PageHeader } from "@/components/page-header";
-import { Avatar, AvatarFallback } from "@/components/ui/avatar";
+import { UserAvatar } from "@/components/user-avatar";
 import { Button } from "@/components/ui/button";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { Input } from "@/components/ui/input";
@@ -52,11 +52,15 @@ export default function ChatPage() {
         ) : (
           messages?.map((message) => (
             <div key={message.id} className="group flex items-start gap-3">
-              <Avatar className="h-8 w-8 shrink-0 rounded-none">
-                <AvatarFallback className={cn("rounded-none", message.isStaff ? "bg-primary text-primary-foreground" : "bg-muted")}>
-                  {message.authorName.slice(0, 2).toUpperCase()}
-                </AvatarFallback>
-              </Avatar>
+              <UserAvatar
+                image={message.authorImage}
+                className="h-8 w-8 shrink-0 rounded-none"
+                fallback={
+                  <span className={cn("flex size-full items-center justify-center", message.isStaff ? "bg-primary text-primary-foreground" : "bg-muted")}>
+                    {message.authorName.slice(0, 2).toUpperCase()}
+                  </span>
+                }
+              />
               <div className="min-w-0 flex-1">
                 <div className="flex items-center gap-2 text-xs">
                   <span className="font-medium">{message.authorName}</span>
