@@ -342,6 +342,24 @@ const REQUIRED_INTEGRITY_PATHS = [
 ] as const;
 
 /**
+ * Blacklists on a real integrity mismatch, UNLESS the license belongs to a Wails admin/dev
+ * account - an admin actively developing locally reports a mismatch on every edit (the file
+ * really doesn't match the last uploaded bundle), and that's expected, not tampering. Gating on
+ * License.ownerId -> User.isAdmin rather than anything client-supplied (a DEV flag in server.lua,
+ * a flag in the report payload) means a cracked client can't just claim to be a dev build to
+ * bypass this - the exemption is decided entirely server-side, from data the client never sees or
+ * controls. Every OTHER license (i.e. every real customer) is still blacklisted exactly as before.
+ */
+async function blacklistUnlessAdminOwned(license: License, reason: string): Promise<void> {
+  const owner = await db.user.findUnique({ where: { id: license.ownerId }, select: { isAdmin: true } });
+  if (owner?.isAdmin) {
+    console.warn(`[anti-crack] integrity mismatch on admin-owned license ${license.id} (not blacklisted, dev testing assumed): ${reason}`);
+    return;
+  }
+  await blacklistLicense(license.id, reason);
+}
+
+/**
  * Anti-crack: server.lua reports the raw content of a fixed set of security-critical resource
  * files (fxmanifest.lua, server.lua, ingress.js — see Wails/CLAUDE.md) at boot; compared here
  * directly against VersionBundle.files, the same signed reference the auto-updater already
@@ -366,7 +384,7 @@ export async function handleReportIntegrity(license: License, payload: unknown):
   // the check forever, so a compromised client just had to lie about its version to never be
   // checked again.
   if (!version) {
-    await blacklistLicense(license.id, `integrity check failed: unknown version "${parsed.data.version}"`);
+    await blacklistUnlessAdminOwned(license, `integrity check failed: unknown version "${parsed.data.version}"`);
     return { ok: true, data: { verified: false } };
   }
   if (!version.bundle) return { ok: true, data: { verified: null } };
@@ -403,7 +421,7 @@ export async function handleReportIntegrity(license: License, payload: unknown):
   }
 
   if (mismatches.length > 0) {
-    await blacklistLicense(license.id, `integrity check failed: ${mismatches.join(", ")}`);
+    await blacklistUnlessAdminOwned(license, `integrity check failed: ${mismatches.join(", ")}`);
     return { ok: true, data: { verified: false } };
   }
   return { ok: true, data: { verified: true } };
@@ -570,7 +588,11 @@ export async function handleEvidenceStart(license: License, payload: unknown): P
 const evidenceChunkSchema = z.object({
   captureId: z.string().regex(EVIDENCE_CAPTURE_ID),
   chunkIndex: z.number().int().nonnegative(),
-  chunkBase64: z.string().min(1).max(25_000).regex(EVIDENCE_BASE64),
+  // Matches server.lua's own chunk-size gate: ui.js's EVIDENCE_UPLOAD_CHUNK_BYTES (4KB raw)
+  // base64-encodes to ~5464 chars max, chosen to stay well under FXServer's reliable-network-
+  // event size ceiling (the previous 18KB/25000 pairing was already over it, kicking the player
+  // on the first chunk of every capture before anything ever reached here).
+  chunkBase64: z.string().min(1).max(8_000).regex(EVIDENCE_BASE64),
 });
 
 export async function handleEvidenceChunk(license: License, payload: unknown): Promise<HandlerResult> {
@@ -596,8 +618,18 @@ export async function handleEvidenceChunk(license: License, payload: unknown): P
 
 const evidenceFinalizeSchema = z.object({
   captureId: z.string().regex(EVIDENCE_CAPTURE_ID),
-  totalChunks: z.number().int().min(0).max(512),
-  screenshotBase64: z.string().max(550_000).regex(EVIDENCE_BASE64),
+  // 8MB EVIDENCE_MAX_BYTES / 4KB chunks = 2048 max (see evidenceChunkSchema's comment); 2100
+  // leaves a small margin, matching server.lua's totalChunks gate.
+  totalChunks: z.number().int().min(0).max(2100),
+  // The screenshot is a single downscaled 160x90 WebP thumbnail at quality 0.65 (ui.js's
+  // canvasScreenshotBase64) - the original full-resolution screenshot (with a 30000/550000-char
+  // ceiling) was still large enough, bundled with totalChunks/mimeType/captureId in the same
+  // finalize event, to silently hit the same reliable-network-event overflow the chunk-size fix
+  // addressed - this is what was actually dropping every capture's evidence even after chunking
+  // worked, invisibly (client.lua's NUI callback acks success unconditionally either way, and a
+  // dropped event leaves no server-side trace since it never arrives). Matches server.lua's own
+  // screenshotBase64 gate.
+  screenshotBase64: z.string().max(8_000).regex(EVIDENCE_BASE64),
 });
 
 export async function handleEvidenceFinalize(license: License, payload: unknown): Promise<HandlerResult> {

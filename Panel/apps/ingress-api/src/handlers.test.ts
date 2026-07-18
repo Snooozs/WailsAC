@@ -40,6 +40,7 @@ const { redisMock, dbMock, publishLicenseEventMock } = vi.hoisted(() => {
       serverLog: { create: vi.fn() },
       license: { update: vi.fn() },
       version: { findMany: vi.fn(), findUnique: vi.fn() },
+      user: { findUnique: vi.fn() },
       $transaction: vi.fn(),
     },
     publishLicenseEventMock: vi.fn(),
@@ -143,6 +144,7 @@ beforeEach(() => {
   dbMock.license.update.mockResolvedValue({ id: "lic-1", isBanned: true, banReason: "Anti-Crack: test" });
   dbMock.version.findMany.mockResolvedValue([]);
   dbMock.version.findUnique.mockResolvedValue(null);
+  dbMock.user.findUnique.mockResolvedValue({ isAdmin: false });
 });
 
 describe("handleWebrtcClientEvent — envelope forgery (regression guard)", () => {
@@ -525,6 +527,15 @@ describe("Anti-Crack - resource integrity report", () => {
     });
   });
 
+  it("warns instead of blacklisting an unknown version when the license owner is a Wails admin", async () => {
+    dbMock.version.findUnique.mockResolvedValue(null);
+    dbMock.user.findUnique.mockResolvedValue({ isAdmin: true });
+    const result = await handleReportIntegrity(fakeLicense, { version: "not-a-real-version", files });
+
+    expect(result).toEqual({ ok: true, data: { verified: false } });
+    expect(dbMock.license.update).not.toHaveBeenCalled();
+  });
+
   it("verifies an exact report against the stored bundle", async () => {
     dbMock.version.findUnique.mockResolvedValue({ bundle: { files: bundleFiles } });
     const result = await handleReportIntegrity(fakeLicense, { version: "0.1.1", files });
@@ -548,6 +559,21 @@ describe("Anti-Crack - resource integrity report", () => {
         banReason: "Anti-Crack: integrity check failed: stuff/server/ingress.js",
       },
     });
+  });
+
+  // Lets a Wails admin/dev iterate locally (their own edits never match the last uploaded
+  // bundle) without needing a client-controlled bypass switch - the exemption is decided purely
+  // from License.ownerId -> User.isAdmin, which a cracked client can neither see nor spoof.
+  it("warns instead of blacklisting a mismatch when the license owner is a Wails admin", async () => {
+    dbMock.version.findUnique.mockResolvedValue({ bundle: { files: bundleFiles } });
+    dbMock.user.findUnique.mockResolvedValue({ isAdmin: true });
+    const tampered = files.map((file) =>
+      file.path === "stuff/server/ingress.js" ? { ...file, content: `${file.content}!` } : file
+    );
+    const result = await handleReportIntegrity(fakeLicense, { version: "0.1.1", files: tampered });
+
+    expect(result).toEqual({ ok: true, data: { verified: false } });
+    expect(dbMock.license.update).not.toHaveBeenCalled();
   });
 
   it("blacklists an omitted required file instead of accepting a partial report", async () => {
