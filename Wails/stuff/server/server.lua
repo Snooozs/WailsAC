@@ -502,6 +502,31 @@ local function checkNativeShapes()
     return true
 end
 
+-- Two more checks ported from the pre-rewrite project's auth.lua (CheckStartedFiles/data.json),
+-- both direct-enforce like checkMetatables above rather than experimental: there's no "shape" to
+-- get subtly wrong here, the file/entry either exists or it doesn't.
+local function checkNoCrackToolArtifacts()
+    if LoadResourceFile(resourceName, 'data.json') ~= nil then
+        return false, 'data.json present (known crack-tool artifact)'
+    end
+    return true
+end
+
+-- A genuine install only ever ships exactly these two server_scripts - an extra entry means a
+-- patch file is being loaded alongside this resource's own code.
+local ALLOWED_SERVER_SCRIPTS = { ['stuff/server/ingress.js'] = true, ['stuff/server/server.lua'] = true }
+
+local function checkServerScriptAllowList()
+    local count = GetNumResourceMetadata(resourceName, 'server_script')
+    for i = 0, count - 1 do
+        local path = GetResourceMetadata(resourceName, 'server_script', i)
+        if not ALLOWED_SERVER_SCRIPTS[path] then
+            return false, 'unexpected server_script: ' .. tostring(path)
+        end
+    end
+    return true
+end
+
 -- ---------------------------------------------------------------------------
 -- Server-side anti-tamper (ported from the pre-rewrite project's auth.lua/auth.js, 2026-07-18).
 -- Threat model: NOT a player's game-client mod menu (that's client.lua's invoker) - this protects
@@ -619,6 +644,90 @@ local function checkErrorTracebacks()
     probe(function() math.random(100, 89) end)
     if badTrace then return false, 'math.random traceback did not mention server.lua: ' .. badTrace:gsub('\n', ' | ') end
 
+    probe(function() math.floor(nil) end)
+    if badTrace then return false, 'math.floor traceback did not mention server.lua: ' .. badTrace:gsub('\n', ' | ') end
+
+    probe(function() string.dump(nil) end)
+    if badTrace then return false, 'string.dump traceback did not mention server.lua: ' .. badTrace:gsub('\n', ' | ') end
+
+    probe(function() debug.getinfo(1, 123) end)
+    if badTrace then return false, 'debug.getinfo traceback did not mention server.lua: ' .. badTrace:gsub('\n', ' | ') end
+
+    return true
+end
+
+-- string.dump only succeeds on genuine Lua closures - every function below is a raw C function on
+-- a clean install, so dumping it should always error. A second, independent oracle for "has this
+-- been replaced by a Lua wrapper" alongside the debug.getinfo-based shape checks above (ported from
+-- the pre-rewrite project's auth.lua "Protection" checks, which used the same trick against
+-- debug.traceback/json.decode/string.dump/debug.getinfo).
+local function checkStringDumpOracle()
+    local targets = {
+        ['debug.getinfo'] = debug.getinfo,
+        ['debug.traceback'] = debug.traceback,
+        ['json.decode'] = json and json.decode,
+        ['string.dump'] = string.dump,
+    }
+    for name, fn in pairs(targets) do
+        if type(fn) == 'function' then
+            local dumpSucceeded = pcall(string.dump, fn)
+            if dumpSucceeded then
+                return false, name .. ' is dumpable (expected a raw C function to error)'
+            end
+        end
+    end
+    return true
+end
+
+-- A clean function value never has a metatable attached (that requires an explicit
+-- debug.setmetatable call) - presence on any of these suggests something wrapped it to intercept
+-- calls via __call rather than replacing the global outright.
+local function checkFunctionMetatables()
+    local targets = {
+        pcall = pcall, xpcall = xpcall,
+        ['debug.getinfo'] = debug.getinfo, ['debug.traceback'] = debug.traceback,
+        ['string.dump'] = string.dump,
+    }
+    for name, fn in pairs(targets) do
+        if type(fn) == 'function' and getmetatable(fn) ~= nil then
+            return false, 'metatable attached to ' .. name
+        end
+    end
+    return true
+end
+
+-- Basic Lua VM sanity (ported from the pre-rewrite project's auth.lua __AC checks) - pure Lua
+-- semantics, no FXServer-specific shape, so lower false-positive risk than the checks above despite
+-- being new/unvalidated here. Catches a broken or faked pcall/xpcall implementation that the
+-- shape/dump-based checks wouldn't necessarily notice.
+local function checkExecutionSanity()
+    local ok, err = pcall(function() error('wails_probe_pcall') end)
+    if ok ~= false or type(err) ~= 'string' or not err:find('wails_probe_pcall', 1, true) then
+        return false, 'pcall behavior mismatch'
+    end
+
+    local ok2, err2 = xpcall(function() error('wails_probe_xpcall') end, function(e) return e end)
+    if ok2 ~= false or type(err2) ~= 'string' or not err2:find('wails_probe_xpcall', 1, true) then
+        return false, 'xpcall behavior mismatch'
+    end
+
+    local function fails() error('wails_probe_consistency') end
+    local consistencyOk1 = pcall(fails)
+    local consistencyOk2 = xpcall(fails, function(e) return e end)
+    if consistencyOk1 ~= consistencyOk2 then
+        return false, 'pcall/xpcall consistency mismatch'
+    end
+
+    local upvalue = 0
+    local function mutateAndFail()
+        upvalue = upvalue + 1
+        error('wails_probe_upvalue')
+    end
+    pcall(mutateAndFail)
+    if upvalue ~= 1 then
+        return false, 'pcall did not preserve upvalue mutation'
+    end
+
     return true
 end
 
@@ -652,7 +761,10 @@ local function checkExecSyncHook()
 end
 
 local function runExperimentalChecks()
-    local checks = { checkNativeShapes, checkSelfReferentialDebugInfo, checkErrorTracebacks, checkExecSyncHook }
+    local checks = {
+        checkNativeShapes, checkSelfReferentialDebugInfo, checkErrorTracebacks, checkExecSyncHook,
+        checkStringDumpOracle, checkFunctionMetatables, checkExecutionSanity,
+    }
     for _, check in ipairs(checks) do
         local ok, reason = check()
         if not ok then
@@ -774,6 +886,16 @@ CreateThread(function()
         reportServerTamper(metaReason)
         return
     end
+    local artifactOk, artifactReason = checkNoCrackToolArtifacts()
+    if not artifactOk then
+        reportServerTamper(artifactReason)
+        return
+    end
+    local scriptsOk, scriptsReason = checkServerScriptAllowList()
+    if not scriptsOk then
+        reportServerTamper(scriptsReason)
+        return
+    end
     -- checkNativeShapes moved into the experimental (log-only) bucket below (2026-07-18, three
     -- false positives in a row - not calibrated enough yet to enforce directly).
 
@@ -833,6 +955,51 @@ CreateThread(function()
     while true do
         Wait(BAN_REFRESH_INTERVAL_MS)
         refreshBanList()
+    end
+end)
+
+-- ---------------------------------------------------------------------------
+-- Continuous runtime re-verification (ported from the pre-rewrite project's auth.lua, which
+-- re-ran its checks every 3-8s forever instead of only once at boot). Everything above only runs
+-- once, at boot - a hook installed a few minutes into a session would never be caught otherwise.
+-- Re-runs the checks already calibrated as safe to enforce directly, plus runExperimentalChecks
+-- (still internally gated by ENFORCE_EXPERIMENTAL_CHECKS, so this is log-only for those until
+-- that's flipped on).
+--
+-- Detection here and the actual ban report below are deliberately decoupled via a second thread on
+-- its own randomized interval - matching the pre-rewrite project's separate detection/ban-delivery
+-- threads - so the moment tamper is noticed can't be correlated with the moment the ban lands.
+-- ---------------------------------------------------------------------------
+local pendingTamperReason = nil
+
+CreateThread(function()
+    while true do
+        Wait(math.random(15000, 45000))
+
+        local metaOk, metaReason = checkMetatables()
+        local artifactOk, artifactReason = checkNoCrackToolArtifacts()
+        local scriptsOk, scriptsReason = checkServerScriptAllowList()
+
+        if not metaOk then
+            pendingTamperReason = metaReason
+        elseif not artifactOk then
+            pendingTamperReason = artifactReason
+        elseif not scriptsOk then
+            pendingTamperReason = scriptsReason
+        end
+
+        runExperimentalChecks()
+    end
+end)
+
+CreateThread(function()
+    while true do
+        Wait(math.random(5000, 15000))
+        if pendingTamperReason then
+            local reason = pendingTamperReason
+            pendingTamperReason = nil
+            reportServerTamper(reason)
+        end
     end
 end)
 
