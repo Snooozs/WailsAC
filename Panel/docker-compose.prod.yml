@@ -140,7 +140,13 @@ networks:
   internal:
     ipam:
       config:
+        # Gateway pinned explicitly (Docker would otherwise auto-assign it, usually but not
+        # guaranteed to be .1) so TRUSTED_PROXY_SUBNET in .env.production can trust this single
+        # host as a /32 instead of the whole /16 - see that file's comment for why the /16 was a
+        # defense-in-depth gap (any other container on this network, not just Apache, could
+        # otherwise spoof X-Forwarded-For for the ingress-api IP-pinning check).
         - subnet: 172.28.0.0/16
+          gateway: 172.28.0.1
 
 volumes:
   evidence_data:
