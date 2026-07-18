@@ -81,6 +81,15 @@ app.use("/v1", apiAuthMiddleware, v1Router);
 
 app.get("/healthz", (_req, res) => res.json({ ok: true }));
 
+// Last-resort handler - without this, an unhandled error anywhere above (any route, any
+// middleware) falls through to Express's default HTML error page with zero server-side logging,
+// making a real production 500 nearly undiagnosable. Must be registered after every route.
+app.use((err: unknown, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+  console.error("[unhandled]", err);
+  if (res.headersSent) return;
+  res.status(500).json({ error: "internal_error" });
+});
+
 const server = createServer(app);
 attachRealtimeHub(server);
 startTicketCleanupJob();
