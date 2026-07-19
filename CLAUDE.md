@@ -115,8 +115,13 @@ Panel/
 - **Ingress-Auth (v3, seit 2026-07-12 – kein Secret UND kein License-Key mehr):**
   Der Ingress-Endpunkt ist **kein Convar mehr** (Stand 2026-07-17) – Kunden bekommen nur die
   gebuildete/obfuskierte ZIP, `Wails/stuff/server/ingress.js`s `ingressUrl` ist fest auf
-  `https://ingress.wailsac.eu` gesetzt (WebSocket: `wss://ingress.wailsac.eu`). `server.cfg`
-  braucht dadurch überhaupt keinen Wails-spezifischen Eintrag mehr. Ablauf:
+  `https://ingress.wailsac.eu` gesetzt (WebSocket: `wss://ingress.wailsac.eu`). Es gibt dadurch
+  keinen Ingress-/Lizenz-Convar mehr; `server.cfg` braucht aber zwingend
+  `add_ace resource.Wails command allow` und `add_unsafe_child_process_permission "Wails"` vor
+  `ensure Wails`. `server.lua` prüft beide Voraussetzungen vor Auth/Update über echte
+  Capability-Probes (erlaubnispflichtiger interner `ExecuteCommand` sowie ein harmloser
+  `execSync`-Aufruf), hält bei Fehlen das Protection-Gate geschlossen und lässt damit keine Spieler
+  ungeschützt joinen. Ablauf:
   1. `POST /auth` (kein License-Key, keine Signatur) — `apps/ingress-api` sucht die passende
      `License` rein über die Absender-IP des Requests (`License.serverIp` ist `@unique`, siehe
      `lib/license-check.ts` → `findLicenseByCallerIp`). Kein Treffer/gebannt/abgelaufen → 403.
@@ -361,7 +366,7 @@ gefixt:
 Zusätzlich ein Bootstrap-Selbstcheck ganz am Anfang von `invoker.lua`: prüft, ob
 `setmetatable`/`pairs`/`next`/`rawget`/`type`/`ipairs` überhaupt noch echte Funktionen sind,
 *bevor* der Snapshot-Loop versucht sie zu benutzen. Das ist die strukturelle Grenze aus Punkt 2
-oben (Wails/CLAUDE.md-Abschnitt "WHAT THIS DOES NOT PROTECT AGAINST") – falls die Injection vor
+oben (`client.lua`-Abschnitt "WHAT THIS DOES NOT PROTECT AGAINST") – falls die Injection vor
 unserem Code läuft, kann selbst der Invoker sich nicht mehr korrekt aufbauen.
 
 **Bootstrap-Kompromittierung bannt sofort, nicht nur Logging (2026-07-13, gleicher Tag,
@@ -394,7 +399,7 @@ Invincibility/InfiniteAmmo) ändern den *echten* Spielzustand über legitime Nat
 (`SetEntityCoords`/`SetEntityHealth`/etc.), und dieser echte Zustand wird über OneSync repliziert
 – ein client-seitiger Native-Hook kann nur belügen, was der eigene Client über sich selbst
 *abfragt*, nicht was tatsächlich übers Netzwerk an den Server repliziert wird. Nutzer bestätigte
-("ja"): `stuff/server/live-state.lua`s `readPlayerState()` (bisher: Position/Health/Armor/
+("ja"): `stuff/server/server.lua`s `readTrustedPlayerState()` (bisher: Position/Health/Armor/
 Heading/Ping/Status) erweitert um `speed` (`GetEntitySpeed`), `weapon`+`ammo`
 (`GetSelectedPedWeapon`/`GetAmmoInPedWeapon`) und `vehicle` (Model/Speed/Health, falls im
 Fahrzeug) – alles serverseitig über OneSync gelesen, für einen client-seitigen Mod-Menü
@@ -402,12 +407,13 @@ unerreichbar, da anderer Prozess. Die Funktion ist jetzt zusätzlich als `Wails.
 exportiert, damit ein *zukünftiger* serverseitiger Check sie direkt aufrufen kann, ohne über
 die Panel/Redis/ingress-api-Pipeline gehen zu müssen. **Bewusst NICHT gemacht:** keine
 Interpretation/Bewertung dieser Werte (kein "ist das ein Cheat"-Urteil) – nur die vertrauenswürdige
-Lesefunktion selbst, exakt wie beim Client-Invoker nur serverseitig. Bleibt bewusst nicht
-gemacht: Panel/`ingress-api`/Frontend-Typen wurden NICHT angefasst – `livePlayerSchema` in
-`apps/ingress-api/src/handlers.ts` ist nicht `.strict()`, die neuen Felder werden also beim
-Broadcast einfach von Zod stillschweigend rausgefiltert (kein Fehler, aber auch noch keine
-Anzeige im Panel) bis das explizit gewünscht wird. Die eine ehrliche Grenze bleibt bestehen und
-ist nicht lösbar: rein lokaler, nie replizierter Zustand (z.B. `GetGameplayCamRot`, wofür der
+Lesefunktion selbst, exakt wie beim Client-Invoker nur serverseitig. Für die reine Panel-Anzeige
+gibt es daneben `readPlayerState()`: Sie darf fehlende OneSync-Werte durch streng begrenzte,
+client-gemeldete Display-Telemetrie ergänzen. Dieser Fallback fließt ausdrücklich NICHT in
+`Wails.GetTrustedPlayerState` und darf niemals für Detections oder Ban-Entscheidungen verwendet
+werden. `livePlayerSchema` und die Frontend-Typen führen die Felder inzwischen vollständig bis ins
+Panel durch. Die eine ehrliche Grenze bleibt bestehen und ist nicht lösbar: rein lokaler, nie
+replizierter Zustand (z.B. `GetGameplayCamRot`, wofür der
 Server naturgemäß kein Äquivalent hat) hat keinen server-autoritativen Gegencheck.
 
 ## Architektur-Prinzipien für den Rewrite
@@ -467,10 +473,10 @@ KEINE Vertrauensgrenze – der Client kennt sein eigenes Token). Die Härtung si
   statt sie top-level zu spreaden – sonst könnte ein Client `type`/`streamId` setzen oder ein
   gefälschtes `ban:deleted`/`log:created`/`players:live`-Event forgen, das der Realtime-Channel als
   echt behandelt. Consumer (`apps/web/lib/webrtc/use-stream-viewer.ts`) liest entsprechend
-  `detail.data.answer` / `detail.data.candidate` / `detail.data.reason`. Offene Härtung (noch nicht
-  gemacht, bewusst): `publishLicenseEvent` nimmt weiter ein flaches Objekt entgegen – ein künftiger
-  Handler, der client-Daten spreadet, könnte die Lücke wieder aufreißen. Ein strukturell sicherer
-  Umbau wäre `publishLicenseEvent(licenseId, type, data)`, das den Envelope selbst baut.
+  `detail.data.answer` / `detail.data.candidate` / `detail.data.reason`. `publishLicenseEvent`
+  erzwingt inzwischen strukturell die Signatur `publishLicenseEvent(licenseId, type, data)` und
+  baut den Envelope selbst; ein künftiger Handler kann client-kontrollierte Daten dadurch nicht
+  mehr in den Routing-Slot spreaden.
 
 ## Coding-Konventionen (aus dem Altprojekt übernommen, weiterhin gültig)
 

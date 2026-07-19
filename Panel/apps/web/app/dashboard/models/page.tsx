@@ -1,7 +1,7 @@
 "use client";
 
 import { ChevronLeft, ChevronRight, Copy, ImageOff, Search } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { useMemo, useState } from "react";
 import { toast } from "sonner";
 
 import { PageHeader } from "@/components/page-header";
@@ -125,8 +125,6 @@ export default function ModelsPage() {
     [category, search]
   );
 
-  useEffect(() => setPage(1), [category, search]);
-
   const totalPages = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE));
   const paginated = filtered.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE);
 
@@ -140,9 +138,23 @@ export default function ModelsPage() {
       <div className="flex flex-wrap items-center gap-3">
         <div className="relative max-w-sm flex-1">
           <Search className="absolute left-2.5 top-2.5 size-4 text-muted-foreground" />
-          <Input placeholder="Search by model or hash…" className="rounded-none pl-8" value={search} onChange={(e) => setSearch(e.target.value)} />
+          <Input
+            placeholder="Search by model or hash…"
+            className="rounded-none pl-8"
+            value={search}
+            onChange={(e) => {
+              setSearch(e.target.value);
+              setPage(1);
+            }}
+          />
         </div>
-        <Tabs value={category} onValueChange={(v) => setCategory((v as Category | "all") ?? "all")}>
+        <Tabs
+          value={category}
+          onValueChange={(v) => {
+            setCategory((v as Category | "all") ?? "all");
+            setPage(1);
+          }}
+        >
           <TabsList className="rounded-none">
             <TabsTrigger value="all" className="rounded-none">All</TabsTrigger>
             {(Object.keys(CATEGORY_LABEL) as Category[]).map((c) => (

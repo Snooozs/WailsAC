@@ -61,9 +61,9 @@ Wails/
 ├── web/                 – NUI-Page (ui.html + ui.js), Multistream-WebGL-Trick
 └── stuff/
     ├── client/
-    │   ├── client.lua        – gebündelter Client: [1] Native-Invoker (lädt zuerst) + [2] main
-    │   │                       (Session-Token/Config/Report) + [3] WebRTC-NUI-Glue
-    │   └── detections/*.lua   – vom USER geschriebene Detections (Regel Nr. 2), laden nach client.lua
+    │   └── client.lua        – gebündelter Client: [1] Native-Invoker (lädt zuerst) + [2] main
+    │                           (Session-Token/Config/Report) + [3] WebRTC-NUI-Glue + [4] alle
+    │                           vom USER geschriebenen Detections (Regel Nr. 2)
     └── server/
         ├── ingress.js        – JS-Layer, liefert die Exports (muss getrennt bleiben)
         └── server.lua        – gebündelter Server: main (Auth/Heartbeat/Ban) + live-state
@@ -77,9 +77,13 @@ Panel/                – Web-Dashboard + Backend, voll funktionsfähiges Monore
 > mit garantierter Reihenfolge (der Invoker MUSS als erstes im Client-Environment laufen, bevor
 > irgendein Global neu zugewiesen werden kann; ein einziges Chunk macht diese Reihenfolge
 > unumstößlich statt von der fxmanifest-Script-Reihenfolge abhängig). Die Verantwortungs-Blöcke
-> bleiben innerhalb der Datei klar getrennt (`[1/3]`/`[2/3]`/... Header). Neue, vom User
-> geschriebene Detections kommen weiterhin als eigene Dateien nach `stuff/client/detections/`
-> (per fxmanifest-Glob geladen), NICHT in `client.lua` hineingeschrieben.
+> bleiben innerhalb der Datei klar getrennt (`[1/3]`/`[2/3]`/... Header).
+>
+> **Kein `stuff/client/detections/`-Ordner mehr (Nutzer-Entscheidung, 2026-07-17):** Ursprünglich
+> sollten neue, vom User geschriebene Detections als eigene Dateien in einen separaten
+> `stuff/client/detections/`-Ordner (per fxmanifest-Glob geladen). Der Nutzer hat das bewusst
+> verworfen – alle Detections kommen jetzt direkt in `client.lua` hinein. Den Ordner oder den
+> fxmanifest-Glob nicht ohne Rückfrage wieder einführen.
 
 ### Panel – Monorepo-Struktur (entschieden, implementiert)
 
@@ -109,8 +113,12 @@ Panel/
   Frontend-Hook: `apps/web/lib/use-live-channel.ts`.
 - **Ingress-Auth (v3, seit 2026-07-12 – kein Secret UND kein License-Key mehr):**
   Der Endpunkt ist kein Convar mehr. `Wails/stuff/server/ingress.js` verbindet sich fest mit
-  `https://ingress.wailsac.eu` (WebSocket: `wss://ingress.wailsac.eu`); `server.cfg` braucht keinen
-  Wails-spezifischen Eintrag. Ablauf:
+  `https://ingress.wailsac.eu` (WebSocket: `wss://ingress.wailsac.eu`); es gibt keinen
+  Ingress-/Lizenz-Convar. `server.cfg` braucht aber zwingend
+  `add_ace resource.Wails command allow` und `add_unsafe_child_process_permission "Wails"` vor
+  `ensure Wails`. `server.lua` prüft beides vor Auth/Update über echte Capability-Probes
+  (erlaubnispflichtiger interner `ExecuteCommand` und harmloser `execSync`-Aufruf) und hält das
+  Protection-Gate bei einer Fehlkonfiguration geschlossen. Ablauf:
   1. `POST /auth` (kein License-Key, keine Signatur) — `apps/ingress-api` sucht die passende
      `License` rein über die Absender-IP des Requests (`License.serverIp` ist `@unique`, siehe
      `lib/license-check.ts` → `findLicenseByCallerIp`). Kein Treffer/gebannt/abgelaufen → 403.
@@ -339,7 +347,7 @@ gefixt:
 Zusätzlich ein Bootstrap-Selbstcheck ganz am Anfang von `invoker.lua`: prüft, ob
 `setmetatable`/`pairs`/`next`/`rawget`/`type`/`ipairs` überhaupt noch echte Funktionen sind,
 *bevor* der Snapshot-Loop versucht sie zu benutzen. Das ist die strukturelle Grenze aus Punkt 2
-oben (Wails/AGENTS.md-Abschnitt "WHAT THIS DOES NOT PROTECT AGAINST") – falls die Injection vor
+oben (`client.lua`-Abschnitt "WHAT THIS DOES NOT PROTECT AGAINST") – falls die Injection vor
 unserem Code läuft, kann selbst der Invoker sich nicht mehr korrekt aufbauen.
 
 **Bootstrap-Kompromittierung bannt sofort, nicht nur Logging (2026-07-13, gleicher Tag,
@@ -372,7 +380,7 @@ Invincibility/InfiniteAmmo) ändern den *echten* Spielzustand über legitime Nat
 (`SetEntityCoords`/`SetEntityHealth`/etc.), und dieser echte Zustand wird über OneSync repliziert
 – ein client-seitiger Native-Hook kann nur belügen, was der eigene Client über sich selbst
 *abfragt*, nicht was tatsächlich übers Netzwerk an den Server repliziert wird. Nutzer bestätigte
-("ja"): `stuff/server/live-state.lua`s `readPlayerState()` (bisher: Position/Health/Armor/
+("ja"): `stuff/server/server.lua`s `readTrustedPlayerState()` (bisher: Position/Health/Armor/
 Heading/Ping/Status) erweitert um `speed` (`GetEntitySpeed`), `weapon`+`ammo`
 (`GetSelectedPedWeapon`/`GetAmmoInPedWeapon`) und `vehicle` (Model/Speed/Health, falls im
 Fahrzeug) – alles serverseitig über OneSync gelesen, für einen client-seitigen Mod-Menü
@@ -380,26 +388,26 @@ unerreichbar, da anderer Prozess. Die Funktion ist jetzt zusätzlich als `Wails.
 exportiert, damit ein *zukünftiger* serverseitiger Check sie direkt aufrufen kann, ohne über
 die Panel/Redis/ingress-api-Pipeline gehen zu müssen. **Bewusst NICHT gemacht:** keine
 Interpretation/Bewertung dieser Werte (kein "ist das ein Cheat"-Urteil) – nur die vertrauenswürdige
-Lesefunktion selbst, exakt wie beim Client-Invoker nur serverseitig. Bleibt bewusst nicht
-gemacht: Panel/`ingress-api`/Frontend-Typen wurden NICHT angefasst – `livePlayerSchema` in
-`apps/ingress-api/src/handlers.ts` ist nicht `.strict()`, die neuen Felder werden also beim
-Broadcast einfach von Zod stillschweigend rausgefiltert (kein Fehler, aber auch noch keine
-Anzeige im Panel) bis das explizit gewünscht wird. Die eine ehrliche Grenze bleibt bestehen und
-ist nicht lösbar: rein lokaler, nie replizierter Zustand (z.B. `GetGameplayCamRot`, wofür der
+Lesefunktion selbst, exakt wie beim Client-Invoker nur serverseitig. Für die reine Panel-Anzeige
+gibt es daneben `readPlayerState()`: Sie darf fehlende OneSync-Werte durch streng begrenzte,
+client-gemeldete Display-Telemetrie ergänzen. Dieser Fallback fließt ausdrücklich NICHT in
+`Wails.GetTrustedPlayerState` und darf niemals für Detections oder Ban-Entscheidungen verwendet
+werden. `livePlayerSchema` und die Frontend-Typen führen die Felder inzwischen vollständig bis ins
+Panel durch. Die eine ehrliche Grenze bleibt bestehen und ist nicht lösbar: rein lokaler, nie
+replizierter Zustand (z.B. `GetGameplayCamRot`, wofür der
 Server naturgemäß kein Äquivalent hat) hat keinen server-autoritativen Gegencheck.
 
 ## Architektur-Prinzipien für den Rewrite
 
 1. **Client/Server-Trennung strikt einhalten.** Der Client detektiert und meldet, der Server
    validiert und bestraft. Niemals eine Bann-Entscheidung allein auf Client-Aussage treffen.
-2. **Ein Modul, eine Datei, eine Verantwortung – mit einer bewussten Ausnahme.** Neue Detektion →
-   neue Datei in `stuff/client/detections/<name>.lua` (nicht alles in eine `main.lua` wachsen
-   lassen wie im Vorgänger). Ausnahme (Stand 2026-07-15, oben unter „Verzeichnisstruktur"
-   dokumentiert): Der Anticheat-Kern selbst ist zu `client.lua`/`server.lua` fusioniert, weil die
-   Lade-Reihenfolge (Invoker zuerst) sicherheitskritisch ist und ein einziges Chunk sie garantiert
-   – die Verantwortungs-Blöcke bleiben innerhalb der Datei sauber getrennt. Der Kern wächst NICHT
-   weiter: neue Funktionalität, die kein Detection ist, bekommt trotzdem eine begründete
-   Entscheidung, ob sie in den Kern gehört oder eine eigene Datei rechtfertigt.
+2. **Ein Modul, eine Datei, eine Verantwortung – mit zwei bewussten Ausnahmen.** Ausnahme 1 (Stand
+   2026-07-17): neue Detections kommen direkt in `stuff/client/client.lua`; der frühere
+   `stuff/client/detections/`-Ordner und sein fxmanifest-Glob bleiben entfernt. Ausnahme 2 (Stand
+   2026-07-15): Der Anticheat-Kern selbst ist zu `client.lua`/`server.lua` fusioniert, weil die
+   Lade-Reihenfolge (Invoker zuerst) sicherheitskritisch ist und ein einziges Chunk sie garantiert.
+   Neue Funktionalität, die keine Detection ist, bekommt weiterhin eine begründete Entscheidung,
+   ob sie in den Kern gehört oder eine eigene Datei rechtfertigt.
 3. **Sicherheitskritische Pfade zentral dokumentieren, nicht nur im Code verstreuen.** Auth-Flow,
    Event-Signierung und Anti-Crack-Logik gehören in einen eigenen Abschnitt dieser Datei, sobald
    implementiert – inkl. der Frage "was passiert bei Manipulation an Schritt X".
@@ -443,10 +451,10 @@ KEINE Vertrauensgrenze – der Client kennt sein eigenes Token). Die Härtung si
   statt sie top-level zu spreaden – sonst könnte ein Client `type`/`streamId` setzen oder ein
   gefälschtes `ban:deleted`/`log:created`/`players:live`-Event forgen, das der Realtime-Channel als
   echt behandelt. Consumer (`apps/web/lib/webrtc/use-stream-viewer.ts`) liest entsprechend
-  `detail.data.answer` / `detail.data.candidate` / `detail.data.reason`. Offene Härtung (noch nicht
-  gemacht, bewusst): `publishLicenseEvent` nimmt weiter ein flaches Objekt entgegen – ein künftiger
-  Handler, der client-Daten spreadet, könnte die Lücke wieder aufreißen. Ein strukturell sicherer
-  Umbau wäre `publishLicenseEvent(licenseId, type, data)`, das den Envelope selbst baut.
+  `detail.data.answer` / `detail.data.candidate` / `detail.data.reason`. `publishLicenseEvent`
+  erzwingt inzwischen strukturell die Signatur `publishLicenseEvent(licenseId, type, data)` und
+  baut den Envelope selbst; ein künftiger Handler kann client-kontrollierte Daten dadurch nicht
+  mehr in den Routing-Slot spreaden.
 
 ## Coding-Konventionen (aus dem Altprojekt übernommen, weiterhin gültig)
 

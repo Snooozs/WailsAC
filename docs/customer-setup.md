@@ -2,7 +2,8 @@
 
 This guide is for customers who received the finished, obfuscated Wails anti-cheat package
 (the `Wails` directory as a ZIP file). There are **no convars** or configuration files to edit;
-everything required is configured in the web dashboard.
+all anti-cheat behavior is configured in the web dashboard. Two FXServer permissions are required
+in `server.cfg` so the resource can run commands and its server-side process integrity checks.
 
 ## Requirements
 
@@ -34,9 +35,13 @@ The public IP of your FXServer must exactly match the IP stored on the license:
 1. Copy the `Wails` directory into your server's `resources/` directory.
 2. Add this to `server.cfg`:
    ```
+   add_ace resource.Wails command allow
+   add_unsafe_child_process_permission "Wails"
    ensure Wails
    ```
-3. Start the server, or run `ensure Wails` in the live console.
+   Keep both permission lines before `ensure Wails`.
+3. Restart FXServer. The unsafe child-process permission is applied at server startup, so restarting
+   only the resource is not sufficient after adding it.
 
 When the connection succeeds, a banner appears in the console:
 
@@ -69,6 +74,9 @@ If the resource does not connect, see **Troubleshooting** below.
   Allow outbound network connections to the Wails backend.
 - **The anti-cheat connects, but player data or the map remain empty:** OneSync is not enabled.
   Add `set onesync on` to `server.cfg`.
+- **`required server.cfg permissions are missing`:** Add both permission lines shown in step 3
+  before `ensure Wails`, then restart FXServer. Wails intentionally keeps its protection gate
+  closed until both checks pass.
 - **License suspended:** The license is suspended automatically when tampering with the
   authentication or ingress path is detected. Contact support if you believe this is a false
   positive—for example, after a legitimate server IP change. The new IP must be stored and the

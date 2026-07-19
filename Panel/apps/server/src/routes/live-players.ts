@@ -1,7 +1,7 @@
 import { Router } from "express";
 import { z } from "zod";
 import Redis from "ioredis";
-import { getOwnedLicense } from "../lib/license-access.js";
+import { getLicenseForPermission, getOwnedLicense } from "../lib/license-access.js";
 import { publishDownstreamEvent } from "../realtime/hub.js";
 
 const REDIS_URL = process.env.REDIS_URL ?? "redis://localhost:56379";
@@ -31,7 +31,7 @@ const banLivePlayerSchema = z.object({ reason: z.string().trim().min(1).max(300)
  * LivePlayerState.id), not a Player/Ban record id — it only identifies who to drop right now.
  */
 livePlayersRouter.post("/licenses/:id/live-players/:serverId/ban", async (req, res) => {
-  const license = await getOwnedLicense(req.params.id, req.user!);
+  const license = await getLicenseForPermission(req.params.id, req.user!, "MANAGE_BANS");
   if (!license) return res.status(404).json({ error: "not_found" });
 
   const serverId = Number(req.params.serverId);

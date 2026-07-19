@@ -1,6 +1,9 @@
 # Wails Anticheat — Ausbauplan
 
 > Handoff-Dokument für einen Opus-Lauf. Stand: 2026-07-15.
+> **Historischer Stand:** Die hier aufgeführten Batches wurden inzwischen weitgehend umgesetzt.
+> Diese Datei ist kein aktueller Backlog; für Architektur und geltende Entscheidungen ist
+> ausschließlich die Root-`CLAUDE.md` maßgeblich.
 > Scope: **Infrastruktur / Architektur / Security-Härtung / Panel / Ingress** — **keine Detections**
 > (Regel Nr. 2, die schreibt der User selbst). Reihenfolge unten einhalten.
 

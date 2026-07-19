@@ -4,7 +4,7 @@ import { ChevronRight, Server as ServerIcon } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
-import { useEffect, useState } from "react";
+import { useState } from "react";
 
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import {
@@ -57,14 +57,10 @@ function NavServerCollapsible({
   // Controlled, not defaultOpen: this component stays mounted across client-side navigation
   // (it lives in the persistent sidebar), so isServerActive keeps changing on every render —
   // Base UI only reads defaultOpen once and warns if you keep re-passing a new value.
-  const [open, setOpen] = useState(isServerActive);
-
-  useEffect(() => {
-    if (isServerActive) setOpen(true);
-  }, [isServerActive]);
+  const [open, setOpen] = useState(false);
 
   return (
-    <Collapsible open={open} onOpenChange={setOpen} className="group/collapsible">
+    <Collapsible open={isServerActive || open} onOpenChange={setOpen} className="group/collapsible">
       <SidebarMenuItem>
         <CollapsibleTrigger render={<SidebarMenuButton tooltip={server.serverName} isActive={isServerActive} />}>
           <ServerIcon />

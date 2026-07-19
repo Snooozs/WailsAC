@@ -120,7 +120,7 @@ function BanReceiptSettingsCard({ licenseId }: { licenseId: string }) {
         <CardTitle>Automatic ban receipt</CardTitle>
         <CardDescription>
           Every automatic ban permanently records the ban ID, rule version, evidence hash, and this Discord link.
-          Appeals are handled exclusively through your server's Discord, not by Wails.
+          Appeals are handled exclusively through your server&apos;s Discord, not by Wails.
         </CardDescription>
       </CardHeader>
       <CardContent className="space-y-3">
@@ -129,7 +129,7 @@ function BanReceiptSettingsCard({ licenseId }: { licenseId: string }) {
         ) : (
           <div className="flex max-w-xl flex-col gap-2 sm:flex-row sm:items-end">
             <div className="flex-1 space-y-2">
-              <Label htmlFor="appealDiscordUrl">Your server's Discord invite link</Label>
+              <Label htmlFor="appealDiscordUrl">Your server&apos;s Discord invite link</Label>
               <Input
                 id="appealDiscordUrl"
                 type="url"

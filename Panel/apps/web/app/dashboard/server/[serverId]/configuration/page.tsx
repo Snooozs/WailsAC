@@ -1,7 +1,7 @@
 "use client";
 
 import { useParams } from "next/navigation";
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { toast } from "sonner";
 
 import { PageHeader } from "@/components/page-header";
@@ -40,11 +40,12 @@ export default function ConfigurationPage() {
   const params = useParams<{ serverId: string }>();
   const { data: configuration, isLoading } = useConfiguration(params.serverId);
   const updateConfiguration = useUpdateConfiguration(params.serverId);
-  const [state, setState] = useState<LicenseConfiguration>({});
-
-  useEffect(() => {
-    if (configuration) setState(withDefaults(configuration));
-  }, [configuration]);
+  const [draft, setDraft] = useState<{ licenseId: string; values: LicenseConfiguration }>({
+    licenseId: params.serverId,
+    values: {},
+  });
+  const draftValues = draft.licenseId === params.serverId ? draft.values : {};
+  const state = { ...(configuration ? withDefaults(configuration) : {}), ...draftValues };
 
   return (
     <div className="flex-1 space-y-4 p-4 md:p-6">
@@ -57,7 +58,10 @@ export default function ConfigurationPage() {
             disabled={updateConfiguration.isPending || isLoading}
             onClick={() =>
               updateConfiguration.mutate(state, {
-                onSuccess: () => toast.success("Configuration saved"),
+                onSuccess: () => {
+                  setDraft({ licenseId: params.serverId, values: {} });
+                  toast.success("Configuration saved");
+                },
                 onError: () => toast.error("Could not save configuration"),
               })
             }
@@ -90,7 +94,15 @@ export default function ConfigurationPage() {
                     <Switch
                       id={item}
                       checked={state[item] ?? false}
-                      onCheckedChange={(checked) => setState((prev) => ({ ...prev, [item]: checked }))}
+                      onCheckedChange={(checked) =>
+                        setDraft((prev) => ({
+                          licenseId: params.serverId,
+                          values: {
+                            ...(prev.licenseId === params.serverId ? prev.values : {}),
+                            [item]: checked,
+                          },
+                        }))
+                      }
                     />
                   </div>
                 ))}

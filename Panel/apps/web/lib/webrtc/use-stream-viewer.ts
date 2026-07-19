@@ -28,8 +28,17 @@ function log(...args: unknown[]) {
  * apps/server/src/routes/webrtc.ts for the signaling relay this talks to.
  */
 export function useStreamViewer(licenseId: string, playerId: number, enabled: boolean) {
-  const [stream, setStream] = useState<MediaStream | null>(null);
-  const [status, setStatus] = useState<StreamStatus>("connecting");
+  const connectionKey = enabled ? `${licenseId}:${playerId}` : "disabled";
+  const [streamState, setStreamState] = useState<{ key: string; stream: MediaStream | null }>({
+    key: connectionKey,
+    stream: null,
+  });
+  const [statusState, setStatusState] = useState<{ key: string; status: StreamStatus }>({
+    key: connectionKey,
+    status: "connecting",
+  });
+  const stream = streamState.key === connectionKey ? streamState.stream : null;
+  const status = statusState.key === connectionKey ? statusState.status : "connecting";
   const pcRef = useRef<RTCPeerConnection | null>(null);
   const streamIdRef = useRef<string | null>(null);
 
@@ -37,7 +46,12 @@ export function useStreamViewer(licenseId: string, playerId: number, enabled: bo
     if (!enabled) return;
 
     let cancelled = false;
-    setStatus("connecting");
+    const setCurrentStatus = (nextStatus: StreamStatus) => {
+      setStatusState({ key: connectionKey, status: nextStatus });
+    };
+    const setCurrentStream = (nextStream: MediaStream | null) => {
+      setStreamState({ key: connectionKey, stream: nextStream });
+    };
 
     function onAnswer(event: Event) {
       const detail = (event as CustomEvent).detail;
@@ -62,7 +76,7 @@ export function useStreamViewer(licenseId: string, playerId: number, enabled: bo
       const detail = (event as CustomEvent).detail;
       if (detail.data.streamId !== streamIdRef.current) return;
       log("stream stopped, reason:", detail.data.reason);
-      setStatus("disconnected");
+      setCurrentStatus("disconnected");
     }
 
     webrtcEvents.addEventListener("webrtc:answer", onAnswer);
@@ -89,15 +103,15 @@ export function useStreamViewer(licenseId: string, playerId: number, enabled: bo
 
         pc.ontrack = (event) => {
           log("ontrack fired, streams:", event.streams.length, "track readyState:", event.track.readyState);
-          if (!cancelled) setStream(event.streams[0] ?? null);
+          if (!cancelled) setCurrentStream(event.streams[0] ?? null);
         };
         pc.oniceconnectionstatechange = () => log("ICE connection state ->", pc.iceConnectionState);
         pc.onsignalingstatechange = () => log("signaling state ->", pc.signalingState);
         pc.onconnectionstatechange = () => {
           log("connection state ->", pc.connectionState);
           if (cancelled) return;
-          if (pc.connectionState === "connected") setStatus("connected");
-          else if (["failed", "disconnected", "closed"].includes(pc.connectionState)) setStatus("disconnected");
+          if (pc.connectionState === "connected") setCurrentStatus("connected");
+          else if (["failed", "disconnected", "closed"].includes(pc.connectionState)) setCurrentStatus("disconnected");
         };
         pc.onicecandidate = (event) => {
           if (event.candidate) {
@@ -116,7 +130,7 @@ export function useStreamViewer(licenseId: string, playerId: number, enabled: bo
         await api.sendStreamOffer(licenseId, playerId, streamId, { type: offer.type, sdp: offer.sdp! });
       } catch (err) {
         console.error("[Wails/stream-viewer] Failed to start stream:", err);
-        if (!cancelled) setStatus("error");
+        if (!cancelled) setCurrentStatus("error");
       }
     }
 
@@ -134,9 +148,9 @@ export function useStreamViewer(licenseId: string, playerId: number, enabled: bo
       pcRef.current?.close();
       pcRef.current = null;
       streamIdRef.current = null;
-      setStream(null);
+      setCurrentStream(null);
     };
-  }, [licenseId, playerId, enabled]);
+  }, [licenseId, playerId, enabled, connectionKey]);
 
   return { stream, status };
 }

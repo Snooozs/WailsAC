@@ -28,7 +28,12 @@ type CheckoutDialogProps = {
   onDelivered?: (licenseKey: string | null) => void;
 };
 
-export function CheckoutDialog({ open, onOpenChange, planId, planLabel, priceEur, apiKeyId, onDelivered }: CheckoutDialogProps) {
+export function CheckoutDialog(props: CheckoutDialogProps) {
+  if (!props.open || !props.planId) return null;
+  return <CheckoutDialogSession {...props} planId={props.planId} />;
+}
+
+function CheckoutDialogSession({ open, onOpenChange, planId, planLabel, priceEur, apiKeyId, onDelivered }: CheckoutDialogProps & { planId: string }) {
   const { data: plans } = usePlans();
   const [currencyId, setCurrencyId] = useState("");
   const [invoice, setInvoice] = useState<CheckoutResult | null>(null);
@@ -36,18 +41,8 @@ export function CheckoutDialog({ open, onOpenChange, planId, planLabel, priceEur
   const status = usePaymentStatus(invoice?.orderId ?? null);
 
   useEffect(() => {
-    if (!open) {
-      setInvoice(null);
-      setCurrencyId("");
-      createCheckout.reset();
-    }
-  }, [open]);
-
-  useEffect(() => {
     if (status.data?.status === "paid") onDelivered?.(status.data.deliveredLicenseKey ?? null);
   }, [status.data, onDelivered]);
-
-  if (!planId) return null;
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
