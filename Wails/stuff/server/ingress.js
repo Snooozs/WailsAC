@@ -76,14 +76,26 @@ process.on('uncaughtException', (err) => log('UNCAUGHT EXCEPTION:', err && err.s
 // wailsIsConnected's plain boolean return already is; only Promise-returning exports awaited
 // across multiple ticks are the documented unreliable case (see Wails/CLAUDE.md).
 //
-// require('child_process') needs `add_unsafe_child_process_permission "Wails"` in server.cfg -
-// fails closed (returns null, i.e. "nothing found") rather than blocking boot if that's missing,
-// since this is an additional layer, not foundational like auth itself.
+// require('child_process') needs `add_unsafe_child_process_permission "Wails"` in server.cfg.
+// server.lua checks the synchronous capability export below before auth and keeps the protection
+// gate closed when the permission is missing; silently skipping this scan is not allowed.
 // =============================================================================
 let _execSync = null;
 try {
     _execSync = require('child_process').execSync;
 } catch (e) {}
+
+exports('wailsHasUnsafeChildProcessPermission', () => {
+    if (typeof _execSync !== 'function') return false;
+    try {
+        // Match the proven old Wails check: requiring the module alone is not enough; spawning a
+        // harmless command proves that FXServer granted the actual child-process capability.
+        _execSync('echo wails', { windowsHide: true, timeout: 1000 });
+        return true;
+    } catch (e) {
+        return false;
+    }
+});
 
 const DEBUG_TOOL_PROCESSES = [
     'wireshark.exe',
@@ -125,6 +137,21 @@ exports('wailsCheckExecSyncHook', () => {
         }
     } catch (e) {}
     return null;
+});
+
+// Anti-replay/anti-probing check (ported from the pre-rewrite project's checkifstarted/
+// justsomethingshehehe export-call-sequence tricks). server.lua's checkExportCallSequence calls
+// this exactly twice, once at boot, and expects exactly these two values back in order - a state
+// machine bound to ordinal call count, not to any argument, so anything else invoking this export
+// out of band (a companion script probing/replaying it, or Lua code calling it again later) throws
+// the count off and the third-or-later call reports itself as the tamper signal directly, since at
+// that point the only legitimate caller has already gotten its two expected calls.
+let _callSequenceCount = 0;
+exports('wailsCheckCallSequence', () => {
+    _callSequenceCount += 1;
+    if (_callSequenceCount === 1) return 'wails_seq_1';
+    if (_callSequenceCount === 2) return 'wails_seq_2';
+    return 'called_out_of_sequence (count=' + _callSequenceCount + ')';
 });
 
 function withTimeout(promise, ms, label) {

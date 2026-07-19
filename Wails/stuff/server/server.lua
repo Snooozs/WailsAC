@@ -269,6 +269,51 @@ local function lockProtectionGate(reason)
     end
 end
 
+-- The ACE query natives return false on some current FXServer builds even when the matching
+-- resource ACE is loaded. Probe the capability itself instead: this restricted no-op command can
+-- only reach its handler when ExecuteCommand is authorized for this resource. The per-boot token
+-- prevents an unrelated console/resource invocation from satisfying the check accidentally.
+local COMMAND_PERMISSION_PROBE = '__wails_internal_command_permission_probe'
+local commandPermissionProbeToken = ('%s:%d'):format(resourceName, GetGameTimer())
+local commandPermissionProbePassed = false
+
+RegisterCommand(COMMAND_PERMISSION_PROBE, function(source, args)
+    if source == 0 and args[1] == commandPermissionProbeToken then
+        commandPermissionProbePassed = true
+    end
+end, true)
+
+local function hasRequiredCommandPermission()
+    commandPermissionProbePassed = false
+    ExecuteCommand(('%s %s'):format(COMMAND_PERMISSION_PROBE, commandPermissionProbeToken))
+    Wait(0) -- allow command dispatch to complete on artifacts that defer handlers by one tick
+    return commandPermissionProbePassed
+end
+
+local function checkRequiredServerPermissions()
+    local missing = {}
+    if not hasRequiredCommandPermission() then
+        missing[#missing + 1] = 'add_ace resource.Wails command allow'
+    end
+
+    local childCheckOk, childProcessAllowed = pcall(function()
+        return ingress():wailsHasUnsafeChildProcessPermission()
+    end)
+    if not childCheckOk or childProcessAllowed ~= true then
+        missing[#missing + 1] = 'add_unsafe_child_process_permission "Wails"'
+    end
+
+    if #missing == 0 then return true end
+
+    lockProtectionGate('required server.cfg permissions are missing')
+    logWarn('Wails cannot start until these lines exist before "ensure Wails" in server.cfg:')
+    for _, line in ipairs(missing) do
+        logWarn('  ' .. line)
+    end
+    logWarn('Restart FXServer after updating server.cfg. A resource restart alone is not sufficient.')
+    return false
+end
+
 local function openProtectionGate()
     if protectionGateOpen then return end
     protectionGateOpen = true
@@ -392,8 +437,9 @@ local function checkForUpdate()
     end
 
     logOk(('Update %s applied (%d files) — restarting...'):format(tostring(result.version), written))
-    Citizen.SetTimeout(500, function()
-        while true do end
+    -- Delay so the current tick unwinds cleanly before the resource VM is restarted.
+    Citizen.SetTimeout(1500, function()
+        ExecuteCommand(('ensure %s'):format(resourceName))
     end)
     return true
 end
@@ -552,6 +598,11 @@ end
 local function checkClientScriptAllowList()
     return checkResourceScriptAllowList('client_script', ALLOWED_CLIENT_SCRIPTS)
 end
+
+-- Declared up here (not just before its two consumer threads further down) so the console-listener
+-- tripwire below - which runs from an async callback, not a synchronous check function - can also
+-- feed into the same decoupled-reporting mechanism instead of needing its own reporting path.
+local pendingTamperReason = nil
 
 -- ---------------------------------------------------------------------------
 -- Server-side anti-tamper (ported from the pre-rewrite project's auth.lua/auth.js, 2026-07-18).
@@ -791,12 +842,89 @@ local function installTraceTripwire()
     end
 end
 
+-- ---------------------------------------------------------------------------
+-- Console-listener print-tamper tripwire (ported from the pre-rewrite project's
+-- RegisterConsoleListener watcher). Registers a permanent listener on this resource's own console
+-- channel once at boot: if something is intercepting/suppressing this resource's own console
+-- output (e.g. to hide its own tamper logs from the operator), our own prints would never reach it.
+--
+-- Kept experimental (routed through pendingTamperReason/ENFORCE_EXPERIMENTAL_CHECKS like everything
+-- else new in this file) since RegisterConsoleListener's exact FXServer semantics - does `channel`
+-- really contain the resource name? can registration itself fail innocuously on some builds? - are
+-- unconfirmed here, same caution that already cost three false-positive rounds on the native-shape
+-- checks above.
+--
+-- The DEV-only probe below is the only part that ever prints something extra: production doesn't
+-- get a dedicated diagnostic line just to self-test this, it relies on whatever this resource
+-- already prints during normal operation (the startup banner, connect/ban log lines) to eventually
+-- exercise the listener instead.
+-- ---------------------------------------------------------------------------
+local sawOwnConsoleOutput = false
+local consoleListenerReentrant = false
+
+local function installConsoleListenerTripwire()
+    local ok = pcall(function()
+        RegisterConsoleListener(function(channel, message)
+            if consoleListenerReentrant then return end
+            consoleListenerReentrant = true
+            if type(channel) == 'string' and channel:find(resourceName, 1, true) and type(message) == 'string' then
+                sawOwnConsoleOutput = true
+            end
+            consoleListenerReentrant = false
+        end)
+    end)
+    if not ok then
+        if ENFORCE_EXPERIMENTAL_CHECKS then
+            pendingTamperReason = 'RegisterConsoleListener registration failed'
+        else
+            logDev('[experimental] would have flagged: RegisterConsoleListener registration failed')
+        end
+    end
+    return ok
+end
+
+-- DEV-only self-test: prints an explicit random token (via logDev, so it only actually reaches the
+-- console when DEV=true - production never gets this extra line) and verifies the listener above
+-- actually saw it, so the mechanism itself can be calibrated during local testing.
+local function verifyConsoleListenerInDev()
+    if not DEV then return end
+    sawOwnConsoleOutput = false
+    local probeToken = 'wails_console_probe_' .. tostring(math.random(100000, 999999))
+    logDev(probeToken)
+    Wait(50)
+    if not sawOwnConsoleOutput then
+        logDev('[experimental] would have flagged: console listener did not observe our own probe output')
+    end
+end
+
 -- ingress.js's execSync-hook check reports back a reason string (or nil) rather than a Lua
 -- ok/reason pair, since it lives across the JS export boundary - wrapped to match the other
 -- checks' shape.
 local function checkExecSyncHook()
     local ok, reason = pcall(function() return ingress():wailsCheckExecSyncHook() end)
     if ok and reason then return false, reason end
+    return true
+end
+
+-- Anti-replay/anti-probing check (ported from the pre-rewrite project's checkifstarted/
+-- justsomethingshehehe). The paired JS export (see ingress.js's wailsCheckCallSequence) only
+-- returns the two expected values on its first two calls ever - deliberately called exactly twice
+-- here, matching that. A mismatch means something else already called this export before we did
+-- (probing/replaying it out of band), which the export's own call counter turns into a mismatch on
+-- our very first legitimate call.
+--
+-- Boot-only by design, NOT part of runExperimentalChecks: that list is re-run every 3-8s by the
+-- periodic loop below, which would exhaust this export's two-call budget on its own second pass and
+-- self-flag with nothing having actually tampered.
+local function checkExportCallSequence()
+    local ok1, seq1 = pcall(function() return ingress():wailsCheckCallSequence() end)
+    local ok2, seq2 = pcall(function() return ingress():wailsCheckCallSequence() end)
+    if not ok1 or not ok2 then
+        return true -- export unavailable - nothing to compare against, fail open like checkExecSyncHook
+    end
+    if seq1 ~= 'wails_seq_1' or seq2 ~= 'wails_seq_2' then
+        return false, ('export call-sequence mismatch (seq1=%s seq2=%s)'):format(tostring(seq1), tostring(seq2))
+    end
     return true
 end
 
@@ -921,6 +1049,7 @@ CreateThread(function()
         reportServerTamper('resource renamed to "' .. tostring(resourceName) .. '"')
         return
     end
+    if not checkRequiredServerPermissions() then return end
     local metaOk, metaReason = checkMetatables()
     if not metaOk then
         reportServerTamper(metaReason)
@@ -949,9 +1078,8 @@ CreateThread(function()
     pcall(function() ingress():wailsSetLogMode(DEV) end)
 
     -- Debug/analysis-tool scan (Wireshark/Fiddler/HTTPDebuggerUI etc. - forbidden by ToS while
-    -- the anticheat is running). Plain synchronous export, no ingress connection needed. Silently
-    -- unavailable (returns nil, not a tamper signal) if add_unsafe_child_process_permission is
-    -- missing from server.cfg - see ingress.js's wailsCheckDebugTools.
+    -- the anticheat is running). The boot preflight above has already guaranteed that the required
+    -- child_process permission exists; this plain synchronous export needs no ingress connection.
     local debugToolOk, foundTool = pcall(function() return ingress():wailsCheckDebugTools() end)
     if debugToolOk and foundTool then
         reportServerTamper('debug/analysis tool detected: ' .. tostring(foundTool))
@@ -961,6 +1089,20 @@ CreateThread(function()
     -- Log-only until confirmed clean against a real box (see ENFORCE_EXPERIMENTAL_CHECKS above).
     if not runExperimentalChecks() then return end
     installTraceTripwire()
+    installConsoleListenerTripwire()
+    verifyConsoleListenerInDev()
+
+    -- Boot-only, deliberately not part of runExperimentalChecks above (see its own comment on why
+    -- re-running it periodically would self-flag).
+    local seqOk, seqReason = checkExportCallSequence()
+    if not seqOk then
+        if ENFORCE_EXPERIMENTAL_CHECKS then
+            reportServerTamper(seqReason)
+            return
+        else
+            logDev('[experimental] would have flagged: ' .. tostring(seqReason))
+        end
+    end
 
     Wails:drawLogo()
     Wait(500)
@@ -1014,8 +1156,9 @@ end)
 -- Detection here and the actual ban report below are deliberately decoupled via a second thread on
 -- its own randomized interval - matching the pre-rewrite project's separate detection/ban-delivery
 -- threads - so the moment tamper is noticed can't be correlated with the moment the ban lands.
+-- pendingTamperReason itself is declared much earlier in this file (right before reportServerTamper)
+-- so the console-listener tripwire below can feed it too.
 -- ---------------------------------------------------------------------------
-local pendingTamperReason = nil
 
 -- Fast loop, matching the pre-rewrite project's 3-8s detection cadence (an earlier version of this
 -- had the two intervals backwards - slow detection, fast reporting - which defeats the point).
@@ -1475,7 +1618,7 @@ end)
 --- with a function-existence check — some documented server natives turned out to be
 --- unregistered server-side (confirmed empirically), so nothing is assumed available without a
 --- guard; an unavailable native just omits that one field instead of failing the whole read.
-local function readPlayerState(playerId)
+local function readTrustedPlayerState(playerId)
     local ped = GetPlayerPed(playerId)
     if not ped or ped == 0 then return nil end
 
@@ -1528,18 +1671,6 @@ local function readPlayerState(playerId)
         end
     end
 
-    -- The fields below are only for the live Panel view. On some OneSync builds the server-side
-    -- natives return nil/zero even though the same read is valid on the player's client. Prefer the
-    -- authenticated client's display snapshot when it is available; never consume these values in
-    -- detection or ban decisions.
-    local clientState = clientLiveState[tonumber(playerId)]
-    if clientState then
-        if clientState.speed ~= nil then speed = clientState.speed end
-        if clientState.weapon ~= nil then weapon = clientState.weapon end
-        if clientState.ammo ~= nil then ammo = clientState.ammo end
-        if clientState.vehicle ~= nil then vehicle = clientState.vehicle ~= false and clientState.vehicle or nil end
-    end
-
     return {
         id = tonumber(playerId),
         license = GetPlayerIdentifierByType(playerId, 'license') or ('unknown:' .. playerId),
@@ -1557,7 +1688,27 @@ local function readPlayerState(playerId)
     }
 end
 
-Wails.GetTrustedPlayerState = readPlayerState
+-- This export is intentionally pure OneSync state. Never add client-reported fallback values here:
+-- future server-side checks rely on every returned field being read in the FXServer process.
+Wails.GetTrustedPlayerState = readTrustedPlayerState
+
+-- Panel-only view model. Some OneSync builds omit speed/ammo/model reads, so the live dashboard may
+-- use the authenticated client's bounded display snapshot as a fallback. This function must never
+-- be consumed by detections or ban decisions.
+local function readPlayerState(playerId)
+    local state = readTrustedPlayerState(playerId)
+    if not state then return nil end
+
+    local clientState = clientLiveState[tonumber(playerId)]
+    if clientState then
+        if clientState.speed ~= nil then state.speed = clientState.speed end
+        if clientState.weapon ~= nil then state.weapon = clientState.weapon end
+        if clientState.ammo ~= nil then state.ammo = clientState.ammo end
+        if clientState.vehicle ~= nil then state.vehicle = clientState.vehicle ~= false and clientState.vehicle or nil end
+    end
+
+    return state
+end
 
 local function broadcastLiveState()
     local connectedPlayers = GetPlayers()
