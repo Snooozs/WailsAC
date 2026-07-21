@@ -164,6 +164,7 @@ Wails.Native = setmetatable({}, {
 -- captured TriggerServerEvent reference.
 local Native = Wails.Native
 local NATIVE_SLOT_GUARD_INTERVAL_MS = 1000
+local trustedReport = nil
 
 Native.CreateThread(function()
     while true do
@@ -171,6 +172,10 @@ Native.CreateThread(function()
         if trustedRawget(Wails, 'Native') ~= Native then
             trustedRawset(Wails, 'Native', Native)
             if reportTamper then reportTamper('wails-native-slot', 'Native') end
+        end
+        if trustedReport and trustedRawget(Wails, 'Report') ~= trustedReport then
+            trustedRawset(Wails, 'Report', trustedReport)
+            if reportTamper then reportTamper('wails-api-slot', 'Report') end
         end
     end
 end)
@@ -242,6 +247,7 @@ function Wails.Report(detectionType, reason)
     if not Wails.SessionToken then return end
     Native.TriggerServerEvent('wails:reportDetection', Wails.SessionToken, detectionType, reason)
 end
+trustedReport = Wails.Report
 
 --- Detections should check this before running their loop body, so a Panel-side toggle
 --- (delivered at auth handshake) actually disables them without a resource restart.
