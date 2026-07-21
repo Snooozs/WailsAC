@@ -114,6 +114,8 @@ end
 -- Trusted references captured from the snapshot, immune to later global reassignment.
 local trustedTriggerServerEvent = nativeSnapshot.TriggerServerEvent
 local trustedGetGameTimer = nativeSnapshot.GetGameTimer
+local trustedRawget = nativeSnapshot.rawget
+local trustedRawset = nativeSnapshot.rawset
 
 do
     -- Throttle: one report per (context,key) per window; the server still gets the signal, we
@@ -136,11 +138,11 @@ end
 
 setmetatable(Wails, {
     __newindex = function(t, key, value)
-        if key == 'Native' and rawget(t, 'Native') ~= nil then
+        if key == 'Native' and trustedRawget(t, 'Native') ~= nil then
             if reportTamper then reportTamper('wails-native-slot', 'Native') end
             return
         end
-        rawset(t, key, value)
+        trustedRawset(t, key, value)
     end,
 })
 Wails.Native = setmetatable({}, {
@@ -156,6 +158,23 @@ Wails.Native = setmetatable({}, {
     __pairs = function() return next, nativeSnapshot, nil end,
 })
 
+-- Keep the trusted native proxy in a local upvalue. A hostile `rawset(Wails, "Native", fake)`
+-- bypasses Wails' __newindex guard, but it cannot rewrite this local reference. The watchdog below
+-- restores the public slot for later user detections and reports the tamper through the already
+-- captured TriggerServerEvent reference.
+local Native = Wails.Native
+local NATIVE_SLOT_GUARD_INTERVAL_MS = 1000
+
+Native.CreateThread(function()
+    while true do
+        Native.Wait(NATIVE_SLOT_GUARD_INTERVAL_MS)
+        if trustedRawget(Wails, 'Native') ~= Native then
+            trustedRawset(Wails, 'Native', Native)
+            if reportTamper then reportTamper('wails-native-slot', 'Native') end
+        end
+    end
+end)
+
 -- ----------------------------------------------------------------------------
 -- [2/3] Client main — session token + detection config + report/enabled helpers.
 -- ----------------------------------------------------------------------------
@@ -166,8 +185,8 @@ Wails.DetectionConfig = {} -- nothing enabled until the server relays real confi
 -- Routed through Wails.Native (see invoker block above) rather than bare globals — a same-
 -- environment tamper attempt that wraps/no-ops the bare TriggerServerEvent would otherwise
 -- neuter our own reporting pipeline even with the snapshot in place.
-Wails.Native.RegisterNetEvent('wails:init')
-Wails.Native.AddEventHandler('wails:init', function(token, config)
+Native.RegisterNetEvent('wails:init')
+Native.AddEventHandler('wails:init', function(token, config)
     Wails.SessionToken = token
     Wails.DetectionConfig = config
 end)
@@ -175,19 +194,19 @@ end)
 -- A resource restart does not fire playerJoining again for an already connected player.
 -- Request a fresh per-player token once this client resource has booted so reporting also
 -- works after `restart Wails` without requiring the player to reconnect.
-Wails.Native.CreateThread(function()
-    Wails.Native.Wait(0)
-    Wails.Native.TriggerServerEvent('wails:requestInit')
+Native.CreateThread(function()
+    Native.Wait(0)
+    Native.TriggerServerEvent('wails:requestInit')
 end)
 
 -- Display-only live telemetry. Some OneSync builds expose speed/ammo/model natives unreliably
 -- on the server, so the server may use this authenticated, rate-limited snapshot as a fallback
 -- for the Panel's live player card. This is never used as an anti-cheat signal.
-Wails.Native.CreateThread(function()
+Native.CreateThread(function()
     while true do
-        Wails.Native.Wait(1000)
+        Native.Wait(1000)
         if Wails.SessionToken then
-            Wails.Native.pcall(function()
+            Native.pcall(function()
                 local ped = PlayerPedId()
                 local weaponHash = GetSelectedPedWeapon(ped)
                 local state = {
@@ -206,10 +225,10 @@ Wails.Native.CreateThread(function()
                         }
                     end
                 end
-                Wails.Native.TriggerServerEvent(
+                Native.TriggerServerEvent(
                     'wails:reportLiveState',
                     Wails.SessionToken,
-                    Wails.Native.json.encode(state)
+                    Native.json.encode(state)
                 )
             end)
         end
@@ -221,7 +240,7 @@ end)
 --- @param reason string human-readable reason shown in the Panel's ban list
 function Wails.Report(detectionType, reason)
     if not Wails.SessionToken then return end
-    Wails.Native.TriggerServerEvent('wails:reportDetection', Wails.SessionToken, detectionType, reason)
+    Native.TriggerServerEvent('wails:reportDetection', Wails.SessionToken, detectionType, reason)
 end
 
 --- Detections should check this before running their loop body, so a Panel-side toggle
@@ -236,8 +255,8 @@ end
 -- JSON both directions across the NUI boundary. Routed through Wails.Native.
 -- ----------------------------------------------------------------------------
 
-Wails.Native.RegisterNUICallback('webrtc_event', function(data, cb)
-    Wails.Native.TriggerServerEvent('wails:webrtc:clientEvent', data.eventType, Wails.Native.json.encode(data.data))
+Native.RegisterNUICallback('webrtc_event', function(data, cb)
+    Native.TriggerServerEvent('wails:webrtc:clientEvent', data.eventType, Native.json.encode(data.data))
     cb({ success = true })
 end)
 
@@ -252,7 +271,7 @@ end)
 -- TriggerServerEvent was never called at all (no SessionToken yet, or a malformed NUI payload) -
 -- ui.js had no way to tell "sent, might have been dropped" apart from "never sent", which cost
 -- real debugging time chasing the wrong half of the pipeline.
-Wails.Native.RegisterNUICallback('evidence_upload', function(data, cb)
+Native.RegisterNUICallback('evidence_upload', function(data, cb)
     if not Wails.SessionToken then
         cb({ success = false, error = 'no_session_token' })
         return
@@ -261,41 +280,41 @@ Wails.Native.RegisterNUICallback('evidence_upload', function(data, cb)
         cb({ success = false, error = 'invalid_payload' })
         return
     end
-    Wails.Native.TriggerServerEvent('wails:evidence:upload', Wails.SessionToken, Wails.Native.json.encode(data))
+    Native.TriggerServerEvent('wails:evidence:upload', Wails.SessionToken, Native.json.encode(data))
     cb({ success = true })
 end)
 
-Wails.Native.RegisterNetEvent('wails:evidence:capture')
-Wails.Native.AddEventHandler('wails:evidence:capture', function(captureId)
-    Wails.Native.SendNUIMessage({ type = 'capture_evidence', data = { captureId = captureId } })
+Native.RegisterNetEvent('wails:evidence:capture')
+Native.AddEventHandler('wails:evidence:capture', function(captureId)
+    Native.SendNUIMessage({ type = 'capture_evidence', data = { captureId = captureId } })
 end)
 
-Wails.Native.RegisterNetEvent('wails:webrtc:startStream')
-Wails.Native.AddEventHandler('wails:webrtc:startStream', function(dataJson)
-    local ok, data = Wails.Native.pcall(Wails.Native.json.decode, dataJson)
+Native.RegisterNetEvent('wails:webrtc:startStream')
+Native.AddEventHandler('wails:webrtc:startStream', function(dataJson)
+    local ok, data = Native.pcall(Native.json.decode, dataJson)
     if not ok then return end
-    Wails.Native.SendNUIMessage({ type = 'start_stream', data = { streamId = data.streamId, iceServers = data.iceServers } })
+    Native.SendNUIMessage({ type = 'start_stream', data = { streamId = data.streamId, iceServers = data.iceServers } })
 end)
 
-Wails.Native.RegisterNetEvent('wails:webrtc:offer')
-Wails.Native.AddEventHandler('wails:webrtc:offer', function(dataJson)
-    local ok, data = Wails.Native.pcall(Wails.Native.json.decode, dataJson)
+Native.RegisterNetEvent('wails:webrtc:offer')
+Native.AddEventHandler('wails:webrtc:offer', function(dataJson)
+    local ok, data = Native.pcall(Native.json.decode, dataJson)
     if not ok then return end
-    Wails.Native.SendNUIMessage({ type = 'webrtc_offer', data = { offer = data.offer, streamId = data.streamId } })
+    Native.SendNUIMessage({ type = 'webrtc_offer', data = { offer = data.offer, streamId = data.streamId } })
 end)
 
-Wails.Native.RegisterNetEvent('wails:webrtc:iceCandidate')
-Wails.Native.AddEventHandler('wails:webrtc:iceCandidate', function(dataJson)
-    local ok, data = Wails.Native.pcall(Wails.Native.json.decode, dataJson)
+Native.RegisterNetEvent('wails:webrtc:iceCandidate')
+Native.AddEventHandler('wails:webrtc:iceCandidate', function(dataJson)
+    local ok, data = Native.pcall(Native.json.decode, dataJson)
     if not ok then return end
-    Wails.Native.SendNUIMessage({ type = 'webrtc_ice_candidate', data = { candidate = data.candidate, streamId = data.streamId } })
+    Native.SendNUIMessage({ type = 'webrtc_ice_candidate', data = { candidate = data.candidate, streamId = data.streamId } })
 end)
 
-Wails.Native.RegisterNetEvent('wails:webrtc:stopStream')
-Wails.Native.AddEventHandler('wails:webrtc:stopStream', function(dataJson)
-    local ok, data = Wails.Native.pcall(Wails.Native.json.decode, dataJson)
+Native.RegisterNetEvent('wails:webrtc:stopStream')
+Native.AddEventHandler('wails:webrtc:stopStream', function(dataJson)
+    local ok, data = Native.pcall(Native.json.decode, dataJson)
     if not ok then return end
-    Wails.Native.SendNUIMessage({ type = 'stop_stream', data = { streamId = data.streamId } })
+    Native.SendNUIMessage({ type = 'stop_stream', data = { streamId = data.streamId } })
 end)
 
 -- ----------------------------------------------------------------------------
@@ -430,8 +449,8 @@ local function buildAvailableNativeWatchList()
     return available
 end
 
-Wails.Native.RegisterNetEvent('wails:nativeWatch:setEnabled')
-Wails.Native.AddEventHandler('wails:nativeWatch:setEnabled', function(enabled)
+Native.RegisterNetEvent('wails:nativeWatch:setEnabled')
+Native.AddEventHandler('wails:nativeWatch:setEnabled', function(enabled)
     if not enabled then
         nativeWatchRunning = false
         return
@@ -445,20 +464,20 @@ Wails.Native.AddEventHandler('wails:nativeWatch:setEnabled', function(enabled)
         nativeWatchAvailable = buildAvailableNativeWatchList()
     end
 
-    Wails.Native.CreateThread(function()
+    Native.CreateThread(function()
         while nativeWatchRunning do
-            Wails.Native.Wait(NATIVE_WATCH_INTERVAL_MS)
+            Native.Wait(NATIVE_WATCH_INTERVAL_MS)
             nativeWatchTickCount = nativeWatchTickCount + 1
 
             -- pcall around the whole tick: a single misbehaving native/metatable must not be able
             -- to kill this loop (or, worse, propagate into an uncaught client-side error).
-            local tickOk, tickError = Wails.Native.pcall(function()
+            local tickOk, tickError = Native.pcall(function()
                 -- PlayerPedId/PlayerId are game natives too (bare, same reasoning as the watch list).
                 local ctx = { ped = PlayerPedId(), playerId = PlayerId() }
                 local changes = {}
                 local callErrors = 0
                 for _, entry in ipairs(nativeWatchAvailable) do
-                    local callOk, value = Wails.Native.pcall(entry.call, ctx)
+                    local callOk, value = Native.pcall(entry.call, ctx)
                     if callOk then
                         local prev = nativeWatchBaseline[entry.name]
                         if prev == nil then
@@ -480,7 +499,7 @@ Wails.Native.AddEventHandler('wails:nativeWatch:setEnabled', function(enabled)
                     if NATIVE_WATCH_DEBUG then
                         print(('^3[Wails]^7 native-watch sending %d change(s)'):format(#changes))
                     end
-                    Wails.Native.TriggerServerEvent('wails:reportNativeWatch', Wails.SessionToken, Wails.Native.json.encode(changes))
+                    Native.TriggerServerEvent('wails:reportNativeWatch', Wails.SessionToken, Native.json.encode(changes))
                 elseif #changes > 0 and NATIVE_WATCH_DEBUG then
                     print('^3[Wails]^7 native-watch has changes but no session token')
                 end
