@@ -236,8 +236,10 @@ assert.match(browserTransport, /await nuiCallback\('secure_transport_control'/);
 assert.match(browserTransport, /await nuiCallback\('secure_transport_control'[\s\S]*commit\(active\.s2cReplay, sequence\)/);
 
 // Ban evidence is exactly 3 seconds of pre-roll plus 2 seconds of post-roll. The 1280x720 WebP
-// screenshot uses the same safe 4KB chunk lane as video; it must never return to the oversized
-// single-finalize-event payload that silently disappeared inside FXServer.
+// screenshot uses the same safe 2KB chunk lane as video (shrunk 2026-07-22 from 4KB so the chunk
+// still fits under FXServer's event ceiling once wrapped in the Secure Transport v2 envelope); it
+// must never return to the oversized single-finalize-event payload that silently disappeared
+// inside FXServer.
 assert.match(nui, /const EVIDENCE_BUFFER_MS = 3_000/);
 assert.match(nui, /const EVIDENCE_POST_ROLL_MS = 2_000/);
 assert.match(nui, /const EVIDENCE_SCREENSHOT_WIDTH = 1280/);
@@ -250,7 +252,7 @@ assert.match(server, /totalScreenshotChunks = math\.floor\(data\.totalScreenshot
 assert.doesNotMatch(server, /screenshotBase64/);
 assert.match(ingressHandlers, /screenshotPartPath/);
 assert.match(ingressHandlers, /z\.enum\(\["video", "screenshot"\]\)/);
-assert.match(ingressHandlers, /totalScreenshotChunks: z\.number\(\)\.int\(\)\.min\(1\)\.max\(512\)/);
+assert.match(ingressHandlers, /totalScreenshotChunks: z\.number\(\)\.int\(\)\.min\(1\)\.max\(1100\)/);
 assert.match(ingressHandlers, /rename\(capture\.screenshotPartPath, screenshotPath\)/);
 assert.match(evidenceRoute, /3 seconds before the event, plus a 2-second tail/);
 assert.match(bansPage, /\$\{ban\.evidenceUrl\}\/screenshot\.webp/);

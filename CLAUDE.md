@@ -58,14 +58,14 @@ Git-Log.
 ```
 Wails/
 ├── fxmanifest.lua       – Resource-Manifest (version-Feld = single source of truth der Version)
-├── web/                 – NUI-Page (ui.html + ui.js), Multistream-WebGL-Trick
+├── web/                 – NUI-Page: secure-transport.js (WebCrypto) + ui.js (Multistream)
 └── stuff/
     ├── client/
     │   └── client.lua        – gebündelter Client: [1] Native-Invoker (lädt zuerst) + [2] main
     │                           (Session-Token/Config/Report) + [3] WebRTC-NUI-Glue + [4] alle
     │                           vom USER geschriebenen Detections (Regel Nr. 2, s.u.)
     └── server/
-        ├── ingress.js        – JS-Layer, liefert die Exports (muss getrennt bleiben)
+        ├── ingress.js        – einziger Server-JS-Layer: Auth/Ingress + AES-GCM/HKDF-Transport
         └── server.lua        – gebündelter Server: main (Auth/Heartbeat/Ban) + live-state
                                 (OneSync-Trusted-Reads) + WebRTC-Relay + Remote-Konsole
 Panel/                – Web-Dashboard + Backend, voll funktionsfähiges Monorepo (siehe unten)
@@ -326,14 +326,15 @@ versehentlich einen Global überschreibt), nicht gegen das eigentlich beschriebe
 (Engine-Ebene-Hook unterhalb der Lua-VM). Das ist strukturell unmöglich aus reinem Lua zu lösen
 – der gecachte Funktionsverweis ruft am Ende denselben gehookten Dispatch-Pfad auf.
 
-Gebaut: `Wails/stuff/client/invoker.lua` (muss als **erstes** Client-Script laden, siehe
-`fxmanifest.lua`) – snapshotted **alle** globalen Funktionen in `_G` (nicht nur eine kuratierte
-Liste wie im Altprojekt: sämtliche ~1000+ FiveM-Natives + komplette Lua-Stdlib + CitizenFX-
-Framework-Globals) in `Wails.Native`, eingefroren per Metatable gegen Überschreiben einzelner
-Einträge – **und** der `Native`-Slot selbst ist gegen komplettes Ersetzen (`Wails.Native = {}`)
-geschützt (der Rest der `Wails`-Tabelle bleibt bewusst normal mutable, z.B. wird
-`Wails.DetectionConfig` legitim zweimal gesetzt: Platzhalter `{}` beim Laden, dann echte Config
-bei `wails:init` – ein Freeze der ganzen Tabelle hätte das kaputt gemacht). Ausführlich im
+Gebaut: der erste Block in `Wails/stuff/client/client.lua` (muss innerhalb des fusionierten Chunks
+zwingend zuerst laufen) snapshottet alle **aufzählbaren** globalen Funktionen/Tabellen in `_G`
+(Lua-Stdlib + CitizenFX-Framework-Globals) in `Wails.Native`, eingefroren per Metatable gegen
+Überschreiben einzelner Einträge. GTA-Game-Natives gehören ausdrücklich nicht zu dieser Menge:
+FiveM löst sie dynamisch über `_G.__index` auf, weshalb benötigte Infrastruktur-Natives einzeln per
+Name gesichert werden müssen. Der `Native`-Slot selbst ist gegen komplettes Ersetzen
+(`Wails.Native = {}`) geschützt (der Rest der `Wails`-Tabelle bleibt bewusst normal mutable, z.B.
+wird `Wails.DetectionConfig` legitim zweimal gesetzt: Platzhalter `{}` beim Laden, dann echte
+Config bei `wails:init` – ein Freeze der ganzen Tabelle hätte das kaputt gemacht). Ausführlich im
 Datei-Header dokumentiert, was das schützt (Same-Environment-Lua-Manipulation) und was **nicht**
 (Engine-Ebene-Native-Hooking eines externen Mod-Menüs – dafür gibt es keine Lua-seitige Lösung,
 der eigentliche Gegenzug ist server-autoritative Prüfung, z.B. über OneSync wie in
@@ -363,11 +364,11 @@ gefixt:
    TriggerServerEvent) und `webrtc.lua` (zusätzlich RegisterNUICallback/SendNUIMessage/
    json.encode/json.decode/pcall) – beide nutzen jetzt durchgängig `Wails.Native.*`.
 
-Zusätzlich ein Bootstrap-Selbstcheck ganz am Anfang von `invoker.lua`: prüft, ob
-`setmetatable`/`pairs`/`next`/`rawget`/`type`/`ipairs` überhaupt noch echte Funktionen sind,
-*bevor* der Snapshot-Loop versucht sie zu benutzen. Das ist die strukturelle Grenze aus Punkt 2
-oben (`client.lua`-Abschnitt "WHAT THIS DOES NOT PROTECT AGAINST") – falls die Injection vor
-unserem Code läuft, kann selbst der Invoker sich nicht mehr korrekt aufbauen.
+Zusätzlich ein Bootstrap-Selbstcheck ganz am Anfang des Invoker-Blocks: prüft, ob
+`setmetatable`/`pairs`/`next`/`rawget`/`rawset`/`type`/`tostring`/`ipairs`/`pcall` überhaupt noch
+echte Funktionen sind, *bevor* der Snapshot-Loop versucht sie zu benutzen. Das ist die strukturelle
+Grenze aus Punkt 2 oben (`client.lua`-Abschnitt "WHAT THIS DOES NOT PROTECT AGAINST") – falls die
+Injection vor unserem Code läuft, kann selbst der Invoker sich nicht mehr korrekt aufbauen.
 
 **Bootstrap-Kompromittierung bannt sofort, nicht nur Logging (2026-07-13, gleicher Tag,
 direkt danach):** Nutzer explizit: "nix da mit printen aber, sobald ein spieler detected wird
@@ -468,6 +469,145 @@ KEINE Vertrauensgrenze – der Client kennt sein eigenes Token). Die Härtung si
   eigenen Ban). Flood-Schutz ist stattdessen `banInProgress[src]` (eine Ban-Pipeline pro Spieler
   gleichzeitig). Diese Handler bannen mit `dropIfOffline=true`: der Spieler wird auch dann
   entfernt, wenn der Ingress-Socket gerade unten ist und kein Ban-Record geschrieben werden kann.
+- **Solo-Session ab Beginn jeder Ban-Pipeline.** Sobald `reportAndBanPlayer` einen Spieler nach
+  Dedupe und verfügbarer Ingress-Verbindung annimmt, kommt er vor Evidence-Capture und Ban-API-
+  Roundtrip in `2000000000 + source`: ein pro aktiver Source eindeutiger Routing-Bucket mit
+  `strict` Entity-Lockdown und deaktivierter Population. Damit kann ein wartender Ban-Kandidat
+  keine legitimen Spieler oder Population mehr beeinflussen. Schlägt ein nicht garantierter Ban
+  fehl, wird der vorherige Bucket wiederhergestellt; erfolgreiche bzw. sofort durchgesetzte
+  Tamper-Bans bleiben bis zum Drop isoliert.
+- **Ban-Evidence: 3s Vorlauf + 2s Nachlauf, Video und 720p-Screenshot.** `web/ui.js` hält den
+  Video-Ringbuffer in 500ms-Slices, friert bei der serverseitigen Capture-Anforderung die letzten
+  3 Sekunden ein und ergänzt 2 Sekunden Post-Roll. Der Screenshot wird sofort aus dem 1280×720-
+  Capture-Canvas als WebP erzeugt. Sowohl Video als auch Screenshot laufen getrennt indiziert in
+  2KB-Chunks über den verschlüsselten `evidence_upload`-Pfad; ein 720p-Bild darf niemals wieder als
+  einzelnes Base64-Feld im Finalize-Event landen (dieser frühere Ansatz überschritt FiveMs Reliable-
+  Event-Limit und verschwand ohne serverseitigen Handler-Aufruf). Ingress schreibt `clip.webm` und
+  `screenshot.webp`, hasht beide gemeinsam und das Ban-Detail zeigt den Screenshot direkt an.
+  **Regression Nr. 2 (gefunden und gefixt 2026-07-22, nach dem Wails-Chat-Handoff):** die
+  4KB-Chunk-Größe war am 2026-07-18 gegen einen DIREKTEN, unverschlüsselten `TriggerServerEvent`
+  austariert. Seit Secure Transport v2 (s.u.) läuft aber auch `evidence_upload` durch die
+  AES-256-GCM+Base64+Envelope-Verpackung — das bläht jeden Chunk um ~40% auf und schob den
+  realen Wire-Frame wieder in Richtung/über dieselbe Ceiling, gegen die der 18.07.-Fix gebaut war.
+  Kein Test hier schickt je einen echten Frame über reales FXServer-Networking (die Tests prüfen
+  nur Regex-Muster im Quelltext), weshalb das lautlos durchrutschte — exakt dasselbe Bug-Muster
+  wie beim ersten Mal, eine Schicht tiefer. Chunk-Größe auf 2KB roh reduziert (ui.js), die davon
+  abhängigen Zähl-Obergrenzen in `server.lua` (4200/1100 statt 2100/512) und `handlers.ts`s
+  Zod-Schema entsprechend mitgezogen. **Noch nicht vom User auf dem echten Server bestätigt** —
+  gleiche Grenze wie immer bei `Wails/`: nur syntax-/regex-geprüft, nicht selbst gegen FXServer
+  ausgeführt.
+  **Der eigentliche, in Produktions-Logs bestätigte Bug lag aber woanders (gefixt 2026-07-22,
+  direkt danach, per SSH auf den echten Server verifiziert):** `apps/ingress-api/src/ws.ts`s
+  `ws.on("message", async (raw) => {...})` startete für jede eingehende Nachricht eine NEUE,
+  nebenläufige Ausführung — Node's EventEmitter wartet nicht darauf, dass ein vorheriger
+  async-Listener-Aufruf fertig ist, bevor der nächste losläuft. Das ließ `evidenceChunk`-Nachrichten
+  (schneller, rein synchroner Map-Lookup) gegen `evidenceStart` (macht echtes Filesystem-I/O —
+  `mkdir` + zwei `writeFile` — bevor `evidenceUploads.set(...)` aufgerufen wird) gewinnen: Chunks
+  trafen ein und wurden mit `invalid_capture_state` abgelehnt, bevor `evidenceStart`s eigene
+  await-Kette überhaupt fertig war. Live in den Produktions-Logs bestätigt: bei einem echten Testban
+  wurden alle 125 Chunks einer Aufnahme innerhalb von ~3,5s nach ihrem `evidenceStart` abgelehnt —
+  die Chunks kamen also tatsächlich vollständig durch (das Wire-Size-Problem oben war in diesem Test
+  nicht der limitierende Faktor), sie wurden serverseitig nur zu früh verarbeitet. Fix: Nachrichten
+  pro Socket laufen jetzt strikt sequenziell durch eine Promise-Queue (`messageQueue`), jede
+  vollständig verarbeitet bevor die nächste startet — behebt das Rennen ohne Head-of-Line-Blocking
+  über verschiedene Lizenzen hinweg. 51 Ingress-Tests + `tsc --noEmit` grün. **Noch nicht auf
+  Produktion deployed** — braucht einen Container-Rebuild von `ingress-api`, nicht nur einen
+  Env-Var-Reload.
+  Nebenbefund beim selben Log-Check (noch nicht behoben, niedrigere Priorität): `integrity mismatch
+  ... unknown version "0.2.0"` — Resource-Version 0.2.0 wurde nie als `VersionBundle` im Panel
+  registriert; aktuell folgenlos, weil die betroffene Lizenz admin-owned ist ("dev testing
+  assumed"), aber sollte vor einem echten Kunden-Rollout auf 0.2.0 nachgeholt werden.
+- **Kein allgemeines Evidence-/Validator-Gate vor Gameplay-Reports.** Ein bekannter, aktivierter
+  Detection-Typ mit gültigem Token läuft direkt in `reportAndBanPlayer`. Der am 2026-07-22
+  zurückgerollte Versuch mit einer leeren `Wails.DetectionValidators`-Registry unterdrückte sonst
+  deterministisch jeden normalen Ban (siehe unten, "Was zuletzt schiefging"). Server-autoritative
+  Checks dürfen künftig von der jeweiligen User-Detection gezielt genutzt werden, aber nie als
+  implizite globale Vorbedingung für alle Typen.
+- **Secure Client→Server Transport v2 (seit 0.2.0).** `stuff/server/ingress.js` erzeugt pro
+  Spieler eine flüchtige 256-Bit-Session und leitet per HKDF-SHA256 getrennte Richtungs-Keys ab.
+  Nutzdaten und Message-Kind liegen ausschließlich in AES-256-GCM-Frames; ein monotones
+  64-Bit-Sequence-Feld plus 64-Slot-Sliding-Window verwirft Replays. Der Client importiert das
+  Bootstrap-Secret in `web/secure-transport.js` sofort als nicht exportierbare WebCrypto-Keys und
+  nullt den temporären Byte-Puffer. Das ist Transport-Härtung und Obfuskation, keine magische
+  Client-Vertrauensgrenze: Ein Angreifer mit vollständiger Prozesskontrolle kann Client-Code und
+  Klartext vor dem Encrypt weiterhin beobachten. Deshalb bleiben serverseitige Validierung und
+  server-autoritative Zustände zwingend. Dieses Secret ist pro-Player-Session, flüchtig und wird
+  beim Disconnect genullt — kein Widerspruch zum "kein dauerhaftes Secret"-Grundsatz unten.
+- **Dynamische Carrier statt statischer Gameplay-Events.** Pro Resource-Start existieren drei
+  zufällige Client→Server- und Server→Client-Eventnamen mit 32/48/64 Zeichen. Detection-Reports,
+  Live-State, Evidence, WebRTC, Native-Watch und Heartbeat laufen als verschlüsselte Message-Kinds
+  darüber. Die alten statischen Handler sind nicht als Downgrade-Pfad registriert. Statisch bleiben
+  nur `wails:requestInit` als Bootstrap sowie `wails:bootstrapCompromised` und
+  `wails:nativeTampered` als absichtlich unabhängige Notfallpfade vor/bei Transport-Ausfall;
+  `wails:transportInitFailed` ist ein reiner Self-Drop-Diagnosepfad und erzeugt niemals einen Ban.
+- **Heartbeat/Liveness v2.** Nach 15s Grace schickt der Server in einer schnellen 200–350ms-
+  Rotation frische verschlüsselte Challenges durch alle drei Carrier-Längen. Der Client muss
+  Challenge-ID, Nonce und Lane verschlüsselt bestätigen und liefert dabei den Anti-Hook-Probe-
+  Status. Der erste Timeout (3s) priorisiert exakt dieselbe Lane für einen zweiten, kürzeren
+  Bestätigungsversuch (1,8s nach 100ms Abstand), statt erst die beiden gesunden Lanes erneut
+  abzulaufen. Zwei Fehlschläge erkennen damit sowohl einen kompletten `TriggerServerEvent`-No-Op
+  als auch einen längenselektiven Event-Blocker im gesunden Runtime-Fall innerhalb des statisch
+  getesteten 7s-Budgets. `transport_ready` beweist dabei nur den C2S-Bootstrap und setzt bei
+  Wiederholung keinerlei Miss-Counter zurück. Erst der erste vollständig erfolgreiche
+  S2C-Challenge→C2S-ACK-Roundtrip setzt `heartbeatVerified=true` (einmaliger sichtbarer
+  Server-Log). Schlagen beide Versuche schon davor fehl, wird fail-closed gedroppt, aber nicht
+  gebannt; erst nach einem nachweislich funktionierenden Roundtrip kann derselbe Ausfall bei einem
+  weiterhin erreichbaren Spieler `AntiCheatTamper` auslösen. Tamper-Enforcement cached die vorher
+  erfassten Identifiers und droppt lokal vor dem externen Ingress-Roundtrip; die Panel-Persistierung
+  läuft danach weiter, sodass API-Latenz die Entfernung nicht verzögert.
+- **NUI-Start ist ein bestätigter Handshake.** `secure-transport.js` meldet sich erst nach
+  installiertem Browser-Message-Listener über `secure_transport_browser_ready`; Lua puffert die
+  Config bis dahin und sendet sie anschließend. Der Server startet Challenges ausschließlich nach
+  einem verschlüsselten `transport_ready`. Kommt das innerhalb 30s nie, wird fail-closed gedroppt,
+  aber niemals gebannt: fehlende CEF/WebCrypto-Kompatibilität ist kein Cheat-Beweis.
+- **Priorisierte NUI-Sendewarteschlange.** Heartbeat und Detection-Reports (`critical`) überholen
+  große Evidence/WebRTC-Nachrichten (`bulk`), damit ein legitimer Upload den Liveness-Watchdog
+  nicht verhungern lässt. Wiederholtes `wails:requestInit` setzt weder Sequence-Zähler noch
+  Watchdog-State zurück und kann daher keinen Replay-/Timeout-Reset erzwingen. NUI-Antworten mit
+  `{success=false}` gelten als echte Fehler; ein S2C-Replay-Slot wird erst nach erfolgreicher
+  Lua-Callback-Annahme committed, damit ein legitimer Callback-Fehler retrybar bleibt.
+- **Anti-Hook-Selbstprüfung.** Der Client vergleicht und restauriert kritische CitizenFX-/Lua-
+  Globals gegen die vorab gesicherten Referenzen, prüft die rohen `Wails.Native`-/`Report`-/
+  `Transport`-Slots sowie Originalidentität und Member der statischen Stdlib-/`json`-Tabellen. Die
+  echte `Wails`-Tabelle bleibt zusätzlich als lokales Root erhalten; Austausch von `_G` oder
+  `_G.Wails` wird restauriert und gelatcht, ohne dass der Watchdog auf der Angreifer-Tabelle läuft.
+  `io`/`package` sind dabei ebenfalls baseline-gated: nur beim echten Boot vorhandene Tabellen und
+  Funktionen werden überwacht, fehlende optionale Runtime-Slots sind kein Tamper-Signal. Raw-Shadows
+  auf den eingefrorenen Proxies werden entfernt und gemeldet. Metatable-resolvte Game-Natives
+  erscheinen nicht in `pairs(_G)`: Die kuratierte Wails-/Detection-/Payload-Surface wird deshalb
+  beim Boot explizit aufgelöst, in `Wails.Native` gesichert und mit derselben Referenz in `_G`
+  gepinnt. Ein späteres `_G[name] = nop` wird restauriert und als `dynamic-native-slot` gelatcht;
+  eine auf diesem Client-Build nicht vorhandene Native wird gar nicht erst in die Baseline
+  aufgenommen. Das schützt Lua-Slots, weiterhin ausdrücklich nicht den Native-Dispatcher unterhalb
+  der Lua-VM.
+- **Aggregierter, dauerhafter Tamper-Latch.** Der Watchdog sendet nicht mehr pro überschriebenem Slot
+  einzelne konkurrierende Ban-Events (bei denen `banInProgress` nur den ersten Grund sichtbar machte),
+  sondern pro Tick einen sortierten und längengeklemmten Aggregate-Report. Bis zu 16 eindeutige
+  Findings bleiben für die gesamte Client-Session gelatcht und werden zusätzlich in jedem
+  verschlüsselten Heartbeat-Probe übertragen. Eine anschließende Restaurierung öffentlicher Globals
+  löscht damit nicht mehr die historische Manipulation. Der Server validiert/normalisiert sowohl
+  Aggregate als auch Heartbeat-Failure-Listen vor der Ban-Reason.
+- **S2C ist nach dem Bootstrap ebenfalls verschlüsselt.** `wails:init` bleibt als einziger statischer
+  Server→Client-Bootstrap. Heartbeat-Challenges, Evidence-Capture, WebRTC-Steuerung und Native-Watch
+  laufen als Message-Kinds im AES-GCM-Control-Frame; die früheren statischen Clientevents sind nicht
+  mehr registriert.
+- **Integritäts-Rollout ist versionsabhängig.** Das Ingress prüft bei 0.1.x weiterhin die drei
+  Legacy-Dateien, ab 0.2.0 jedoch zusätzlich `client.lua` und `secure-transport.js`. Dadurch werden
+  bestehende Installationen beim Panel-Rollout nicht falsch gesperrt, während der neue Transport
+  vollständig Teil des signierten Bundles ist.
+- **Regressionstests:** `npm run test:security` parst beide Lua-Chunks und fixiert die Security-
+  Verträge; `npm run test:transport` prüft echte WebCrypto↔Node-AES-GCM-Roundtrips, Auth-Tag-
+  Manipulation, Replay-Fenster und simulierte CFX-Carrier-Bindings. Der loopback-gesicherte
+  `scripts/executor-bypass-payload.lua` enthält isolierte Fälle für Dynamic-Native-Shadows, globale
+  Raw-Slots, Library-Slots/-Member, `Wails.Native`-Rawsets, TSE-Blocker, Multi-Finding-Aggregation
+  und eine getrennte Environment-Kontrollprobe.
+- **Was zuletzt schiefging (2026-07-22):** Ein Versuch ("Security hardening: message IDs, stream
+  auth, liveness watchdog", `36fe0d5`) führte eine globale `Wails.DetectionValidators`-Registry vor
+  allen Detection-Reports ein — leer zum Zeitpunkt des Commits, hat dadurch deterministisch JEDEN
+  normalen Ban unterdrückt. Binnen ~18 Minuten zurückgerollt (`7495e18`). Lehre: ein globales
+  Vorbedingungs-Gate vor `reportAndBanPlayer` ist gefährlich, weil ein leeres/unvollständiges
+  Registry-Objekt lautlos alles blockt statt laut zu failen — nicht ohne Rückfrage wieder
+  einführen, s.o. "Kein allgemeines Evidence-/Validator-Gate".
 - **Envelope-Forgery im WebRTC-Relay (Panel-Seite).** `handleWebrtcClientEvent`
   (`apps/ingress-api/src/handlers.ts`) verschachtelt die client-kontrollierte Payload unter `data`
   statt sie top-level zu spreaden – sonst könnte ein Client `type`/`streamId` setzen oder ein
@@ -514,6 +654,9 @@ KEINE Vertrauensgrenze – der Client kennt sein eigenes Token). Die Härtung si
 
 - Lua wird mit **Luraph** obfuskiert, JS mit **js-confuser** – beides immer vor Deploy/Test
   anwenden.
+- `npm run build:resource` obfuskiert alle drei JS-Runtimes (`ingress.js`, `ui.js`,
+  `secure-transport.js`) in `dist/Wails`; die zwei Lua-Chunks bleiben für den manuellen
+  Luraph-Schritt markiert. `npm run build:resource:dev` kopiert bewusst ohne Obfuskation.
 - **Hinweis für Claude:** Nie darauf hinweisen, dass Code "unobfuskiert" sei – das ist im
   Entwicklungsstand erwartet und wird vor Produktivbetrieb automatisch obfuskiert.
 

@@ -331,10 +331,19 @@
   // riding along in the same TriggerServerEvent call (see client.lua's evidence_upload relay) -
   // the previous 18KB raw (~24.5KB base64) was already over FXServer's reliable-network-event
   // ceiling before encoding overhead was even accounted for, so every capture kicked the player
-  // on the very first chunk instead of uploading anything. 4KB raw -> ~5.5KB base64 leaves real
-  // margin under that ceiling. Reviewed 2026-07-18 after every ban's evidence upload was silently
-  // failing in this exact way.
-  const EVIDENCE_UPLOAD_CHUNK_BYTES = 4 * 1024;
+  // on the very first chunk instead of uploading anything. 4KB raw -> ~5.5KB base64 left real
+  // margin under that ceiling for a DIRECT unencrypted TriggerServerEvent. Reviewed 2026-07-18.
+  //
+  // Reviewed again 2026-07-22 after evidence uploads went silent a second time, same root cause,
+  // one layer deeper: since Secure Transport v2 (see secure-transport.js), every C2S message -
+  // including this one - gets wrapped in AES-256-GCM + its own base64 + a JSON frame envelope
+  // (sessionId/epoch/sequence/lane) before it ever becomes the TriggerServerEvent argument. That
+  // adds ~40% on top of the already-tuned 4KB/5.5KB figure above (ciphertext+tag, then base64'd
+  // again, then wrapped in {v,sid,e,q,l,i,c}), pushing the real wire frame back close to/over the
+  // same ceiling the 2026-07-18 fix was tuned against - and no test here ever sends a real frame
+  // over actual FXServer networking, so this regressed silently exactly like the first time.
+  // 2KB raw leaves comparable margin AFTER the v2 envelope instead of before it.
+  const EVIDENCE_UPLOAD_CHUNK_BYTES = 2 * 1024;
   const EVIDENCE_MAX_UPLOAD_BYTES = 8 * 1024 * 1024;
   const EVIDENCE_MAX_SCREENSHOT_BYTES = 2 * 1024 * 1024;
 

@@ -226,69 +226,90 @@ export function attachIngressWebSocket(server: Server) {
         })
       );
 
-      ws.on("message", async (raw) => {
-        let message: IncomingMessage;
-        try {
-          message = JSON.parse(raw.toString());
-        } catch {
-          // Anti-Crack: this socket is already authenticated (license is trusted at this point),
-          // so a frame that isn't even valid JSON isn't version skew — a legitimate client always
-          // sends JSON.stringify output. Most likely a tampered/rewritten ingress client. Close
-          // instead of just erroring so the (now-blacklisted) license can't keep the socket open.
-          await blacklistLicense(license.id, "malformed JSON frame on authenticated ingress socket");
-          ws.send(JSON.stringify({ type: "error", error: "invalid_json" }));
-          ws.close(1008, "anti_crack_violation");
-          // Deleting here (rather than leaving it to the "close" handler below) means that
-          // handler's own live-players redis cleanup is skipped for this disconnect — acceptable
-          // since handlePlayerState's LIVE_PLAYERS_TTL_SECONDS (10s) is exactly the safety net for
-          // this kind of non-clean teardown.
-          if (fivemSockets.get(license.id) === ws) fivemSockets.delete(license.id);
-          return;
-        }
+      // Messages on this connection must be handled strictly in arrival order, one fully finished
+      // before the next starts. `ws.on("message", async (raw) => {...})` alone does NOT give you
+      // that: Node's EventEmitter fires a brand-new, concurrent invocation of an async listener for
+      // every event — it never waits for a previous invocation's promise to settle. That raced
+      // evidenceStart (which does real filesystem I/O - mkdir + two writeFile calls - before ever
+      // calling evidenceUploads.set(...)) against the evidenceChunk messages the client sends
+      // immediately afterward: a chunk's synchronous, near-instant Map lookup could run and get
+      // rejected as "invalid_capture_state" before evidenceStart's own await chain had finished
+      // registering the capture. Confirmed in production logs 2026-07-22: every single chunk of a
+      // real capture was rejected this way, all within ~3.5s of its evidenceStart. Chaining every
+      // message through this per-socket promise queue serializes handling without blocking other
+      // connections, which fixes the race without reintroducing head-of-line blocking across
+      // different licenses.
+      let messageQueue: Promise<void> = Promise.resolve();
 
-        // Evidence messages draw from their own dedicated bucket (see EVIDENCE_RATE_* above);
-        // everything else uses the shared per-socket bucket, unchanged.
-        const now = Date.now();
-        if (EVIDENCE_MESSAGE_TYPES.has(message.type)) {
-          if (now - evidenceLastRefill >= EVIDENCE_RATE_WINDOW_MS) {
-            evidenceTokens = EVIDENCE_RATE_BURST;
-            evidenceLastRefill = now;
+      ws.on("message", (raw) => {
+        const handleMessage = async (): Promise<void> => {
+          let message: IncomingMessage;
+          try {
+            message = JSON.parse(raw.toString());
+          } catch {
+            // Anti-Crack: this socket is already authenticated (license is trusted at this point),
+            // so a frame that isn't even valid JSON isn't version skew — a legitimate client always
+            // sends JSON.stringify output. Most likely a tampered/rewritten ingress client. Close
+            // instead of just erroring so the (now-blacklisted) license can't keep the socket open.
+            await blacklistLicense(license.id, "malformed JSON frame on authenticated ingress socket");
+            ws.send(JSON.stringify({ type: "error", error: "invalid_json" }));
+            ws.close(1008, "anti_crack_violation");
+            // Deleting here (rather than leaving it to the "close" handler below) means that
+            // handler's own live-players redis cleanup is skipped for this disconnect — acceptable
+            // since handlePlayerState's LIVE_PLAYERS_TTL_SECONDS (10s) is exactly the safety net for
+            // this kind of non-clean teardown.
+            if (fivemSockets.get(license.id) === ws) fivemSockets.delete(license.id);
+            return;
           }
-          if (evidenceTokens <= 0) return; // over the rate limit — drop without processing
-          evidenceTokens -= 1;
-        } else {
-          if (now - msgLastRefill >= MSG_RATE_WINDOW_MS) {
-            msgTokens = MSG_RATE_BURST;
-            msgLastRefill = now;
+
+          // Evidence messages draw from their own dedicated bucket (see EVIDENCE_RATE_* above);
+          // everything else uses the shared per-socket bucket, unchanged.
+          const now = Date.now();
+          if (EVIDENCE_MESSAGE_TYPES.has(message.type)) {
+            if (now - evidenceLastRefill >= EVIDENCE_RATE_WINDOW_MS) {
+              evidenceTokens = EVIDENCE_RATE_BURST;
+              evidenceLastRefill = now;
+            }
+            if (evidenceTokens <= 0) return; // over the rate limit — drop without processing
+            evidenceTokens -= 1;
+          } else {
+            if (now - msgLastRefill >= MSG_RATE_WINDOW_MS) {
+              msgTokens = MSG_RATE_BURST;
+              msgLastRefill = now;
+            }
+            if (msgTokens <= 0) return; // over the rate limit — drop without processing
+            msgTokens -= 1;
           }
-          if (msgTokens <= 0) return; // over the rate limit — drop without processing
-          msgTokens -= 1;
-        }
 
-        const result = await routeMessage(license, message);
-        if (result.ok) {
-          ws.send(JSON.stringify({ type: `${message.type}:ack`, ...(result.data ? { data: result.data } : {}) }));
-          return;
-        }
+          const result = await routeMessage(license, message);
+          if (result.ok) {
+            ws.send(JSON.stringify({ type: `${message.type}:ack`, ...(result.data ? { data: result.data } : {}) }));
+            return;
+          }
 
-        ws.send(JSON.stringify({ type: "error", error: result.error, for: message.type }));
+          ws.send(JSON.stringify({ type: "error", error: result.error, for: message.type }));
 
-        if (isTamperError(result.error)) {
-          // Only codes backed by an unambiguous tamper signal belong here. Unsupported message
-          // types are deliberately log-only because rolling deployments can briefly put a newer
-          // resource in front of an older ingress image.
-          await blacklistLicense(license.id, `ingress protocol violation: ${result.error}`);
-          ws.close(1008, "anti_crack_violation");
-          // Deleting here (rather than leaving it to the "close" handler below) means that
-          // handler's own live-players redis cleanup is skipped for this disconnect — acceptable
-          // since handlePlayerState's LIVE_PLAYERS_TTL_SECONDS (10s) is exactly the safety net for
-          // this kind of non-clean teardown.
-          if (fivemSockets.get(license.id) === ws) fivemSockets.delete(license.id);
-        } else {
-          // e.g. "invalid_body" — most likely a version-skew zod mismatch, not tampering. Log
-          // only, no blacklist; the existing error response above already told the caller.
-          console.warn(`[anti-crack] license ${license.id}: non-tamper rejection (${result.error}) for ${message.type}`);
-        }
+          if (isTamperError(result.error)) {
+            // Only codes backed by an unambiguous tamper signal belong here. Unsupported message
+            // types are deliberately log-only because rolling deployments can briefly put a newer
+            // resource in front of an older ingress image.
+            await blacklistLicense(license.id, `ingress protocol violation: ${result.error}`);
+            ws.close(1008, "anti_crack_violation");
+            // Deleting here (rather than leaving it to the "close" handler below) means that
+            // handler's own live-players redis cleanup is skipped for this disconnect — acceptable
+            // since handlePlayerState's LIVE_PLAYERS_TTL_SECONDS (10s) is exactly the safety net for
+            // this kind of non-clean teardown.
+            if (fivemSockets.get(license.id) === ws) fivemSockets.delete(license.id);
+          } else {
+            // e.g. "invalid_body" — most likely a version-skew zod mismatch, not tampering. Log
+            // only, no blacklist; the existing error response above already told the caller.
+            console.warn(`[anti-crack] license ${license.id}: non-tamper rejection (${result.error}) for ${message.type}`);
+          }
+        };
+
+        messageQueue = messageQueue.then(() => handleMessage()).catch((err) => {
+          console.error(`Unhandled error processing ingress message for license ${license.id}:`, err);
+        });
       });
 
       ws.on("close", () => {

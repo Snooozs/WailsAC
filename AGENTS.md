@@ -459,10 +459,40 @@ KEINE Vertrauensgrenze – der Client kennt sein eigenes Token). Die Härtung si
   Video-Ringbuffer in 500ms-Slices, friert bei der serverseitigen Capture-Anforderung die letzten
   3 Sekunden ein und ergänzt 2 Sekunden Post-Roll. Der Screenshot wird sofort aus dem 1280×720-
   Capture-Canvas als WebP erzeugt. Sowohl Video als auch Screenshot laufen getrennt indiziert in
-  4KB-Chunks über den verschlüsselten `evidence_upload`-Pfad; ein 720p-Bild darf niemals wieder als
+  2KB-Chunks über den verschlüsselten `evidence_upload`-Pfad; ein 720p-Bild darf niemals wieder als
   einzelnes Base64-Feld im Finalize-Event landen (dieser frühere Ansatz überschritt FiveMs Reliable-
   Event-Limit und verschwand ohne serverseitigen Handler-Aufruf). Ingress schreibt `clip.webm` und
   `screenshot.webp`, hasht beide gemeinsam und das Ban-Detail zeigt den Screenshot direkt an.
+  **Regression Nr. 2 (gefunden und gefixt 2026-07-22 von Claude, nach dem Wails-Chat-Handoff):**
+  die 4KB-Chunk-Größe war am 2026-07-18 gegen einen DIREKTEN, unverschlüsselten
+  `TriggerServerEvent` austariert. Seit Secure Transport v2 (s.u.) läuft aber auch
+  `evidence_upload` durch die AES-256-GCM+Base64+Envelope-Verpackung — das bläht jeden Chunk um
+  ~40% auf und schob den realen Wire-Frame wieder in Richtung/über dieselbe Ceiling, gegen die der
+  18.07.-Fix gebaut war. Kein Test hier schickt je einen echten Frame über reales
+  FXServer-Networking (die Tests prüfen nur Regex-Muster im Quelltext), weshalb das lautlos
+  durchrutschte — exakt dasselbe Bug-Muster wie beim ersten Mal, eine Schicht tiefer. Chunk-Größe
+  auf 2KB roh reduziert (ui.js), die davon abhängigen Zähl-Obergrenzen in `server.lua`
+  (4200/1100 statt 2100/512) und `handlers.ts`s Zod-Schema entsprechend mitgezogen. **Noch nicht
+  vom User auf dem echten Server bestätigt.**
+  **Der eigentliche, in Produktions-Logs bestätigte Bug lag aber woanders (gefixt 2026-07-22 von
+  Claude, direkt danach, per SSH auf den echten Server verifiziert):** `apps/ingress-api/src/ws.ts`s
+  `ws.on("message", async (raw) => {...})` startete für jede eingehende Nachricht eine NEUE,
+  nebenläufige Ausführung — Node's EventEmitter wartet nicht darauf, dass ein vorheriger
+  async-Listener-Aufruf fertig ist, bevor der nächste losläuft. Das ließ `evidenceChunk`-Nachrichten
+  (schneller, rein synchroner Map-Lookup) gegen `evidenceStart` (macht echtes Filesystem-I/O —
+  `mkdir` + zwei `writeFile` — bevor `evidenceUploads.set(...)` aufgerufen wird) gewinnen: Chunks
+  trafen ein und wurden mit `invalid_capture_state` abgelehnt, bevor `evidenceStart`s eigene
+  await-Kette überhaupt fertig war. Live in den Produktions-Logs bestätigt: bei einem echten Testban
+  wurden alle 125 Chunks einer Aufnahme innerhalb von ~3,5s nach ihrem `evidenceStart` abgelehnt —
+  die Chunks kamen also tatsächlich vollständig durch (das Wire-Size-Problem oben war in diesem Test
+  nicht der limitierende Faktor), sie wurden serverseitig nur zu früh verarbeitet. Fix: Nachrichten
+  pro Socket laufen jetzt strikt sequenziell durch eine Promise-Queue (`messageQueue`), jede
+  vollständig verarbeitet bevor die nächste startet. 51 Ingress-Tests + `tsc --noEmit` grün. **Noch
+  nicht auf Produktion deployed** — braucht einen Container-Rebuild von `ingress-api`.
+  Nebenbefund beim selben Log-Check (noch nicht behoben): `integrity mismatch ... unknown version
+  "0.2.0"` — Resource-Version 0.2.0 wurde nie als `VersionBundle` im Panel registriert; aktuell
+  folgenlos (admin-owned Lizenz, "dev testing assumed"), aber vor echtem Kunden-Rollout auf 0.2.0
+  nachzuholen.
 - **Kein allgemeines Evidence-/Validator-Gate vor Gameplay-Reports.** Ein bekannter, aktivierter
   Detection-Typ mit gültigem Token läuft direkt in `reportAndBanPlayer`. Der am 2026-07-22
   zurückgerollte Versuch mit einer leeren `Wails.DetectionValidators`-Registry unterdrückte sonst

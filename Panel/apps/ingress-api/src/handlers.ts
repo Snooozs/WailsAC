@@ -620,11 +620,11 @@ const evidenceChunkSchema = z.object({
   captureId: z.string().regex(EVIDENCE_CAPTURE_ID),
   kind: z.enum(["video", "screenshot"]).default("video"),
   chunkIndex: z.number().int().nonnegative(),
-  // Matches server.lua's own chunk-size gate: ui.js's EVIDENCE_UPLOAD_CHUNK_BYTES (4KB raw)
-  // base64-encodes to ~5464 chars max, chosen to stay well under FXServer's reliable-network-
-  // event size ceiling (the previous 18KB/25000 pairing was already over it, kicking the player
-  // on the first chunk of every capture before anything ever reached here).
-  chunkBase64: z.string().min(1).max(8_000).regex(EVIDENCE_BASE64),
+  // Matches server.lua's own chunk-size gate: ui.js's EVIDENCE_UPLOAD_CHUNK_BYTES (2KB raw,
+  // shrunk 2026-07-22 to fit under Secure Transport v2's AES-GCM+envelope overhead - see ui.js)
+  // base64-encodes to ~2732 chars max, chosen to stay well under FXServer's reliable-network-
+  // event size ceiling once wrapped in the encrypted transport frame.
+  chunkBase64: z.string().min(1).max(4_000).regex(EVIDENCE_BASE64),
 });
 
 export async function handleEvidenceChunk(license: License, payload: unknown): Promise<HandlerResult> {
@@ -662,11 +662,11 @@ export async function handleEvidenceChunk(license: License, payload: unknown): P
 
 const evidenceFinalizeSchema = z.object({
   captureId: z.string().regex(EVIDENCE_CAPTURE_ID),
-  // 8MB EVIDENCE_MAX_BYTES / 4KB chunks = 2048 max (see evidenceChunkSchema's comment); 2100
+  // 8MB EVIDENCE_MAX_BYTES / 2KB chunks = 4096 max (see evidenceChunkSchema's comment); 4200
   // leaves a small margin, matching server.lua's totalChunks gate.
-  totalChunks: z.number().int().min(0).max(2100),
-  // 2MB 720p WebP ceiling / 4KB chunks = 512, matching server.lua and ui.js.
-  totalScreenshotChunks: z.number().int().min(1).max(512),
+  totalChunks: z.number().int().min(0).max(4200),
+  // 2MB 720p WebP ceiling / 2KB chunks = 1024; 1100 leaves margin, matching server.lua and ui.js.
+  totalScreenshotChunks: z.number().int().min(1).max(1100),
 });
 
 export async function handleEvidenceFinalize(license: License, payload: unknown): Promise<HandlerResult> {

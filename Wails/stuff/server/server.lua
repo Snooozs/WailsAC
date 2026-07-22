@@ -2259,9 +2259,10 @@ local function handleSecureEvidenceUpload(src, data)
             logDev('evidence upload REJECTED src=' .. tostring(src) .. ': chunk phase invalid chunkIndex ' .. tostring(data.chunkIndex))
             return
         end
-        -- ui.js's EVIDENCE_UPLOAD_CHUNK_BYTES (4KB raw) base64-encodes to ~5464 chars max; 8000
-        -- leaves margin without going anywhere near FXServer's reliable-event ceiling again.
-        if type(data.chunkBase64) ~= 'string' or #data.chunkBase64 == 0 or #data.chunkBase64 > 8000 then
+        -- ui.js's EVIDENCE_UPLOAD_CHUNK_BYTES (2KB raw, shrunk 2026-07-22 - see ui.js for why)
+        -- base64-encodes to ~2732 chars max; 4000 leaves margin on the decrypted plaintext without
+        -- allowing a chunk large enough to blow the Secure Transport v2 wire-frame budget again.
+        if type(data.chunkBase64) ~= 'string' or #data.chunkBase64 == 0 or #data.chunkBase64 > 4000 then
             logDev('evidence upload REJECTED src=' .. tostring(src) .. ': chunk phase invalid chunkBase64 length ' .. tostring(data.chunkBase64 and #data.chunkBase64))
             return
         end
@@ -2278,18 +2279,19 @@ local function handleSecureEvidenceUpload(src, data)
             logDev('evidence upload chunk ' .. tostring(data.chunkIndex) .. ' NOT SENT src=' .. tostring(src) .. ': ingress WebSocket not connected')
         end
     elseif data.phase == 'finalize' then
-        -- 8MB max clip / 4KB chunks = 2048 chunks max (see EVIDENCE_MAX_UPLOAD_BYTES/
-        -- EVIDENCE_UPLOAD_CHUNK_BYTES in ui.js); 2100 leaves a small margin.
-        if type(data.totalChunks) ~= 'number' or data.totalChunks < 0 or data.totalChunks > 2100 then
+        -- 8MB max clip / 2KB chunks (see EVIDENCE_MAX_UPLOAD_BYTES/EVIDENCE_UPLOAD_CHUNK_BYTES in
+        -- ui.js, shrunk 2026-07-22 to fit under the Secure Transport v2 encryption envelope) =
+        -- 4096 chunks max; 4200 leaves a small margin.
+        if type(data.totalChunks) ~= 'number' or data.totalChunks < 0 or data.totalChunks > 4200 then
             logDev('evidence upload REJECTED src=' .. tostring(src) .. ': finalize phase invalid totalChunks ' .. tostring(data.totalChunks))
             return
         end
         -- A 1280x720 WebP is far too large for a single reliable FiveM event, so screenshots use
-        -- the same 4KB chunk path as video with their own monotonically increasing chunk index.
-        -- 2MB / 4KB = 512 screenshot chunks maximum.
+        -- the same chunk path as video with their own monotonically increasing chunk index.
+        -- 2MB / 2KB = 1024 screenshot chunks maximum; 1100 leaves a small margin.
         if type(data.totalScreenshotChunks) ~= 'number'
             or data.totalScreenshotChunks < 1
-            or data.totalScreenshotChunks > 512
+            or data.totalScreenshotChunks > 1100
             or data.totalScreenshotChunks ~= math.floor(data.totalScreenshotChunks)
         then
             logDev('evidence upload REJECTED src=' .. tostring(src) .. ': finalize phase invalid totalScreenshotChunks ' .. tostring(data.totalScreenshotChunks))
