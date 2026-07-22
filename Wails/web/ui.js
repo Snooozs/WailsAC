@@ -669,7 +669,7 @@
               console.error('[Wails] GameView hook may not be capturing real game content — test blob size:', blob && blob.size);
               lastHealthCheckOk = false;
             } else {
-              console.log('[Wails] GameView hook capturing OK, test blob size:', blob.size);
+              // console.log('[Wails] GameView hook capturing OK, test blob size:', blob.size); // test print, silenced 2026-07-23
               lastHealthCheckOk = true;
             }
           },
@@ -1004,7 +1004,9 @@
   const streamIceServers = new Map(); // streamId -> RTCIceServer[]
 
   function log(...args) {
-    console.log('[Wails]', ...args);
+    // WebRTC signaling test/debug prints, silenced 2026-07-23 - every call site below routes
+    // through this one function, so commenting out just this line silences all of them at once.
+    // console.log('[Wails]', ...args);
   }
 
   function sendToClientScript(eventType, data) {

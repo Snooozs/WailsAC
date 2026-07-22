@@ -2871,9 +2871,10 @@ CreateThread(function()
                                     if (now - mismatchSince[serverId][nativeName]) >= NATIVE_WATCH_MISMATCH_THRESHOLD_MS then
                                         mismatchReported[serverId] = mismatchReported[serverId] or {}
                                         mismatchReported[serverId][nativeName] = true
-                                        logDev(('native-watch MISMATCH %s for %s: client=%s server=%s'):format(
-                                            nativeName, tostring(serverId), tostring(clientValue), tostring(serverValue)
-                                        ))
+                                        -- native-watch test print, silenced 2026-07-23 (was already DEV-gated via logDev)
+                                        -- logDev(('native-watch MISMATCH %s for %s: client=%s server=%s'):format(
+                                        --     nativeName, tostring(serverId), tostring(clientValue), tostring(serverValue)
+                                        -- ))
                                         sendNativeWatchReport(serverId, { {
                                             native = nativeName,
                                             from = clientValue,

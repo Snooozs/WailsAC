@@ -917,12 +917,13 @@ local function buildAvailableNativeWatchList()
             table.insert(missing, entry.name)
         end
     end
-    -- Diagnostic, not gated behind DEV: this only prints once per watch session (not a hot loop),
-    -- and the count is the single most useful signal if native-watch ever reports nothing.
-    print(('^3[Wails]^7 native-watch: %d/%d natives available'):format(#available, #NATIVE_WATCH_LIST))
-    if #missing > 0 then
-        print('^3[Wails]^7 native-watch: unavailable -> ' .. table.concat(missing, ', '))
-    end
+    -- Native-watch test prints, silenced 2026-07-23 (was previously deliberately not gated behind
+    -- DEV - kept as comments rather than deleted in case the count is needed again to debug
+    -- native-watch reporting nothing).
+    -- print(('^3[Wails]^7 native-watch: %d/%d natives available'):format(#available, #NATIVE_WATCH_LIST))
+    -- if #missing > 0 then
+    --     print('^3[Wails]^7 native-watch: unavailable -> ' .. table.concat(missing, ', '))
+    -- end
     return available
 end
 
