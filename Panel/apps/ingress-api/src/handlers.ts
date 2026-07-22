@@ -230,7 +230,7 @@ export async function handleBan(license: License, payload: unknown): Promise<Han
   });
 
   publishLicenseEvent(license.id, "ban:created", { ban });
-  return { ok: true, data: { banId: ban.id } };
+  return { ok: true, data: { banId: ban.id, appealDiscordUrl: ban.appealDiscordUrl } };
 }
 
 // Feeds server.lua's refreshBanList - the reconnect-rejection message shown to a still-banned
@@ -238,6 +238,7 @@ export async function handleBan(license: License, payload: unknown): Promise<Han
 // working out what specifically tripped detection can't read it straight off the kick/reconnect
 // screen. reason is kept in the response too (harmless - server.lua never surfaces it to a
 // player, see reportAndBanPlayer/refreshBanList) rather than narrowing the wire contract further.
+// id/appealDiscordUrl feed the playerConnecting ban card (Ban ID + appeal button).
 export async function handleGetBans(license: License): Promise<HandlerResult> {
   const bans = await db.ban.findMany({
     where: { licenseId: license.id },
@@ -246,10 +247,12 @@ export async function handleGetBans(license: License): Promise<HandlerResult> {
   return {
     ok: true,
     data: bans.map((b) => ({
+      id: b.id,
       playerLicense: b.player.playerLicense,
       identifiers: b.player.identifiers.map((i) => ({ type: i.type, value: i.value })),
       reason: b.reason,
       detectionType: b.detectionType,
+      appealDiscordUrl: b.appealDiscordUrl,
     })),
   };
 }

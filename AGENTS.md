@@ -603,6 +603,20 @@ KEINE Vertrauensgrenze – der Client kennt sein eigenes Token). Die Härtung si
   verschlüsselten Heartbeat-Probe übertragen. Eine anschließende Restaurierung öffentlicher Globals
   löscht damit nicht mehr die historische Manipulation. Der Server validiert/normalisiert sowohl
   Aggregate als auch Heartbeat-Failure-Listen vor der Ban-Reason.
+- **`Wails.IsEnabled`/`Wails.DetectionConfig`/`Wails.Report` gegen drei Bypässe gehärtet
+  (Stand 2026-07-22, User-gemeldet, von Claude).** `IsEnabled` war nicht in `protectedWailsSlots` —
+  `Wails.IsEnabled = function() return false end` hätte jede sauber prüfende User-Detection
+  stillgelegt. Jetzt genauso geschützt wie `Native`/`Report`/`Transport` (Guard + Watchdog).
+  `Wails.DetectionConfig` war zusätzlich eine rohe ungeschützte Tabelle — Fix: private lokale
+  `detectionConfig` ist die einzige Quelle für `IsEnabled`, `Wails.DetectionConfig` nur noch eine
+  Readonly-View (`__newindex` blockt + meldet Tamper, `__metatable = false`). Bewusst NICHT über
+  `protectedWailsSlots` (legitimer Doppel-Write bei jedem `wails:init`), stattdessen Watchdog gegen
+  ein `trustedDetectionConfigView`-Upvalue, wie bei `Transport`. Drittens: `Wails.Report()` und
+  alle anderen internen Aufrufer riefen `Transport.Send(...)` auf — ein kurzzeitiger
+  `rawset(Transport, "Send", noop)`-Shadow zwischen zwei Watchdog-Ticks (1000ms) hätte einen Report
+  lautlos verschlucken können. Alle rufen jetzt die private `secureSend(...)` direkt auf.
+  `Wails.Transport` bleibt als Stolperdraht bestehen, ist aber funktional nicht mehr im Pfad.
+  `npm run test:security` grün.
 - **S2C ist nach dem Bootstrap ebenfalls verschlüsselt.** `wails:init` bleibt als einziger statischer
   Server→Client-Bootstrap. Heartbeat-Challenges, Evidence-Capture, WebRTC-Steuerung und Native-Watch
   laufen als Message-Kinds im AES-GCM-Control-Frame; die früheren statischen Clientevents sind nicht

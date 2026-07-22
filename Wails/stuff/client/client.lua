@@ -223,7 +223,12 @@ local function flushTamperReport()
     trustedPcall(trustedTriggerServerEvent, 'wails:nativeTampered', 'aggregate', summary)
 end
 
-local protectedWailsSlots = { Native = true, Report = true, Transport = true }
+-- DetectionConfig is deliberately NOT in this set: wails:init legitimately replaces it every time
+-- it fires (reconnect, config push), and __newindex only blocks the SECOND write onward once a
+-- slot has a value - the same freeze-on-first-set trap already caught and fixed for Native once
+-- before. Its own protection is a private local + watchdog-restored readonly view instead (see
+-- detectionConfig/trustedDetectionConfigView below), not this immediate-write guard.
+local protectedWailsSlots = { Native = true, Report = true, Transport = true, IsEnabled = true }
 local wailsMetatable = {
     __newindex = function(t, key, value)
         if protectedWailsSlots[key] and trustedRawget(t, key) ~= nil then
@@ -260,6 +265,8 @@ local Native = trustedWailsTable.Native
 local NATIVE_SLOT_GUARD_INTERVAL_MS = 1000
 local trustedReport = nil
 local trustedTransport = nil
+local trustedIsEnabled = nil
+local trustedDetectionConfigView = nil
 local protectedGlobalFunctions = {
     'TriggerServerEvent', 'RegisterNetEvent', 'AddEventHandler', 'RegisterNUICallback',
     'SendNUIMessage', 'CreateThread', 'Wait', 'pcall', 'rawget', 'rawset', 'setmetatable',
@@ -358,6 +365,17 @@ Native.CreateThread(function()
             trustedRawset(trustedTransport, 'Send', nil)
             if reportTamper then reportTamper('transport-shadow', 'Send') end
         end
+        if trustedIsEnabled and trustedRawget(trustedWailsTable, 'IsEnabled') ~= trustedIsEnabled then
+            trustedRawset(trustedWailsTable, 'IsEnabled', trustedIsEnabled)
+            if reportTamper then reportTamper('wails-api-slot', 'IsEnabled') end
+        end
+        -- DetectionConfig isn't in protectedWailsSlots (see its declaration above), so this is the
+        -- ONLY defense against both a hostile Wails.DetectionConfig = fake AND a rawset bypass -
+        -- restoring the last legitimately-issued readonly view, same as Transport just above.
+        if trustedDetectionConfigView and trustedRawget(trustedWailsTable, 'DetectionConfig') ~= trustedDetectionConfigView then
+            trustedRawset(trustedWailsTable, 'DetectionConfig', trustedDetectionConfigView)
+            if reportTamper then reportTamper('wails-api-slot', 'DetectionConfig') end
+        end
         if Native.getmetatable(trustedWailsTable) ~= wailsMetatable then
             Native.setmetatable(trustedWailsTable, wailsMetatable)
             if reportTamper then reportTamper('wails-metatable', 'Wails') end
@@ -371,8 +389,32 @@ end)
 -- ----------------------------------------------------------------------------
 
 trustedWailsTable.SessionToken = nil
-trustedWailsTable.DetectionConfig = {} -- nothing enabled until the server relays real config from the Panel via wails:init
 local sessionToken = nil -- private copy; rawset(Wails, 'SessionToken', ...) cannot desynchronise reporting
+
+-- detectionConfig is the actual source of truth IsEnabled reads from - never exposed directly on
+-- any public table, so no amount of tampering with Wails.DetectionConfig (replace the slot, mutate
+-- a member, rawset a shadow) can affect what IsEnabled returns. Wails.DetectionConfig itself is
+-- only ever a READONLY view built by makeReadonlyConfigView below, purely for a user detection
+-- that wants to display/introspect the config - writes to it are dropped and reported as tamper,
+-- reads pass through to the real table. wails:init (below) is the only legitimate writer.
+local detectionConfig = {} -- nothing enabled until the server relays real config via wails:init
+
+local function makeReadonlyConfigView(source)
+    return Native.setmetatable({}, {
+        __index = source,
+        __newindex = function(_, key)
+            if reportTamper then reportTamper('detection-config-write', Native.tostring(key)) end
+        end,
+        -- Same reasoning as Wails.Native's proxy: without this, getmetatable(Wails.DetectionConfig)
+        -- would hand back this metatable, and .__index would hand back `source` itself - a direct,
+        -- writable reference to the private table the whole point of this view is to hide.
+        __metatable = false,
+        __pairs = function() return next, source, nil end,
+    })
+end
+
+trustedWailsTable.DetectionConfig = makeReadonlyConfigView(detectionConfig)
+trustedDetectionConfigView = trustedWailsTable.DetectionConfig
 local transportSessionId = nil
 local transportEpoch = nil
 local transportReady = false
@@ -494,7 +536,7 @@ Native.RegisterNUICallback('secure_transport_ready', function(data, cb)
     if Native.type(data) == 'table' and data.sessionId == transportSessionId and data.epoch == transportEpoch then
         transportReady = true
         transportLastFailure = nil
-        Transport.Send('transport_ready', { clientTimer = readClientTimer() }, 'critical')
+        secureSend('transport_ready', { clientTimer = readClientTimer() }, 'critical')
         cb({ success = true })
         return
     end
@@ -561,6 +603,8 @@ local function collectTransportProbeFailures()
     if trustedRawget(trustedWailsTable, 'Native') ~= Native then failures[#failures + 1] = 'Wails.Native' end
     if trustedRawget(trustedWailsTable, 'Report') ~= trustedReport then failures[#failures + 1] = 'Wails.Report' end
     if trustedRawget(trustedWailsTable, 'Transport') ~= Transport then failures[#failures + 1] = 'Wails.Transport' end
+    if trustedIsEnabled and trustedRawget(trustedWailsTable, 'IsEnabled') ~= trustedIsEnabled then failures[#failures + 1] = 'Wails.IsEnabled' end
+    if trustedDetectionConfigView and trustedRawget(trustedWailsTable, 'DetectionConfig') ~= trustedDetectionConfigView then failures[#failures + 1] = 'Wails.DetectionConfig' end
     if Native.getmetatable(trustedWailsTable) ~= wailsMetatable then failures[#failures + 1] = 'Wails.metatable' end
     if not transportReady then failures[#failures + 1] = 'transport.not-ready' end
     for i = 1, #latchedTamperFindings do
@@ -581,7 +625,7 @@ secureControlHandlers.heartbeat_challenge = function(payload, lane)
     end
 
     local failures = collectTransportProbeFailures()
-    Transport.Send('heartbeat_ack', {
+    secureSend('heartbeat_ack', {
         nonce = payload.nonce,
         challengeId = payload.challengeId,
         probeOk = #failures == 0,
@@ -619,7 +663,12 @@ Native.AddEventHandler('wails:init', function(token, config, transportConfigJson
     if Native.type(token) ~= 'string' or #token ~= 32 then return end
     sessionToken = token
     trustedWailsTable.SessionToken = token
-    trustedWailsTable.DetectionConfig = Native.type(config) == 'table' and config or {}
+    -- Real config lands in the private local; the public slot only ever gets a fresh readonly
+    -- view over it. wails:init can legitimately fire more than once (reconnect, config push),
+    -- which is exactly why DetectionConfig isn't in protectedWailsSlots - see its declaration.
+    detectionConfig = Native.type(config) == 'table' and config or {}
+    trustedWailsTable.DetectionConfig = makeReadonlyConfigView(detectionConfig)
+    trustedDetectionConfigView = trustedWailsTable.DetectionConfig
     if not installTransportConfig(transportConfigJson) and reportTamper then
         reportTamper('transport-init', 'invalid-config')
     end
@@ -661,7 +710,7 @@ Native.CreateThread(function()
                         }
                     end
                 end
-                Transport.Send('live_state', state, 'normal')
+                secureSend('live_state', state, 'normal')
             end)
         end
     end
@@ -670,17 +719,26 @@ end)
 --- Reports a confirmed detection to the server for validation + banning.
 --- @param detectionType string one of the categories from CLAUDE.md (e.g. "Teleport", "NoClip")
 --- @param reason string human-readable reason shown in the Panel's ban list
+-- Calls the private secureSend directly, NOT Transport.Send/Wails.Transport.Send. The watchdog
+-- above only clears a rawset(Transport, "Send", noop) shadow once every
+-- NATIVE_SLOT_GUARD_INTERVAL_MS (1000ms) - an attacker who sets the shadow, waits for exactly this
+-- call to route through it, then clears the shadow again before the next tick would silently eat
+-- every detection report and never show up as a lasting mismatch. secureSend is a plain local Lua
+-- function; there is no way to shadow or replace it from outside this closure at the Lua level.
 function trustedWailsTable.Report(detectionType, reason)
     if not sessionToken then return end
-    Transport.Send('detection_report', { detectionType = detectionType, reason = reason }, 'critical')
+    secureSend('detection_report', { detectionType = detectionType, reason = reason }, 'critical')
 end
 trustedReport = trustedWailsTable.Report
 
 --- Detections should check this before running their loop body, so a Panel-side toggle
 --- (delivered at auth handshake) actually disables them without a resource restart.
+-- Reads the private detectionConfig, never trustedWailsTable.DetectionConfig - see that variable's
+-- declaration for why the public slot can never be trusted for this, even fully replaced.
 function trustedWailsTable.IsEnabled(detectionType)
-    return trustedWailsTable.DetectionConfig[detectionType] == true
+    return detectionConfig[detectionType] == true
 end
+trustedIsEnabled = trustedWailsTable.IsEnabled
 
 -- ----------------------------------------------------------------------------
 -- [3/3] Client WebRTC glue — thin relay between the NUI page (web/ui.js) and the
@@ -693,7 +751,7 @@ Native.RegisterNUICallback('webrtc_event', function(data, cb)
         cb({ success = false, error = 'invalid_payload' })
         return
     end
-    Transport.Send('webrtc_client_event', { eventType = data.eventType, data = data.data }, 'normal')
+    secureSend('webrtc_client_event', { eventType = data.eventType, data = data.data }, 'normal')
     cb({ success = true })
 end)
 
@@ -717,7 +775,7 @@ Native.RegisterNUICallback('evidence_upload', function(data, cb)
         cb({ success = false, error = 'invalid_payload' })
         return
     end
-    Transport.Send('evidence_upload', data, 'bulk')
+    secureSend('evidence_upload', data, 'bulk')
     cb({ success = true })
 end)
 
@@ -917,7 +975,7 @@ setNativeWatchEnabled = function(enabled)
                     if NATIVE_WATCH_DEBUG then
                         print(('^3[Wails]^7 native-watch sending %d change(s)'):format(#changes))
                     end
-                    Transport.Send('native_watch', { changes = changes }, 'normal')
+                    secureSend('native_watch', { changes = changes }, 'normal')
                 elseif #changes > 0 and NATIVE_WATCH_DEBUG then
                     print('^3[Wails]^7 native-watch has changes but no session token')
                 end

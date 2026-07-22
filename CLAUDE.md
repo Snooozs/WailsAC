@@ -653,6 +653,33 @@ KEINE Vertrauensgrenze – der Client kennt sein eigenes Token). Die Härtung si
   verschlüsselten Heartbeat-Probe übertragen. Eine anschließende Restaurierung öffentlicher Globals
   löscht damit nicht mehr die historische Manipulation. Der Server validiert/normalisiert sowohl
   Aggregate als auch Heartbeat-Failure-Listen vor der Ban-Reason.
+- **`Wails.IsEnabled`/`Wails.DetectionConfig`/`Wails.Report` gegen drei konkrete Bypässe gehärtet
+  (Stand 2026-07-22, User-gemeldet).** `IsEnabled` fehlte bis dahin komplett in
+  `protectedWailsSlots` — `Wails.IsEnabled = function() return false end` hätte jede User-Detection
+  stillgelegt, die brav `if not Wails.IsEnabled(...) then return end` prüft. Jetzt genauso
+  geschützt wie `Native`/`Report`/`Transport`: im `__newindex`-Guard (blockt direktes
+  Überschreiben) UND vom Watchdog restauriert (fängt `rawset`-Bypass). `Wails.DetectionConfig` war
+  zusätzlich eine rohe, komplett ungeschützte Tabelle, aus der `IsEnabled` direkt las — selbst mit
+  geschütztem `IsEnabled`-Slot hätte `Wails.DetectionConfig['NoClip'] = false` oder ein kompletter
+  Tabellentausch die Prüfung wertlos gemacht. Fix: private lokale `detectionConfig`-Variable (nie
+  öffentlich exponiert) ist jetzt die einzige Quelle, die `IsEnabled` liest; `Wails.DetectionConfig`
+  ist nur noch eine Readonly-View darüber (`__index` liest durch, `__newindex` blockt + meldet
+  Tamper, `__metatable = false` gegen Reference-Leak über `getmetatable`). Bewusst NICHT über den
+  einfachen `protectedWailsSlots`-Mechanismus geschützt — `wails:init` ersetzt die Config legitim
+  bei jedem Reconnect, ein Freeze-on-first-set hätte genau den Doppel-Schreib-Bug reproduziert, der
+  bei `Native` schon einmal gefixt wurde (s.o.). Stattdessen: Watchdog vergleicht gegen ein
+  `trustedDetectionConfigView`-Upvalue, exakt das bestehende `Transport`-Muster. Drittens:
+  `Wails.Report()` rief bisher `Transport.Send(...)` auf — ein `rawset(Transport, "Send", noop)`
+  wird vom Watchdog nur alle `NATIVE_SLOT_GUARD_INTERVAL_MS` (1000ms) entfernt; ein Angreifer, der
+  den Shadow exakt um einen Report-Call herum setzt und sofort wieder entfernt, hätte den Report
+  lautlos verschluckt, ohne dass der Watchdog je einen bleibenden Mismatch sieht. `Wails.Report`
+  (und alle anderen internen Aufrufer — `heartbeat_ack`, `live_state`, `webrtc_client_event`,
+  `evidence_upload`, `native_watch`, `transport_ready`) rufen jetzt die private lokale
+  `secureSend(...)` direkt auf, nicht mehr über `Transport.Send`. `Wails.Transport`/`Transport.Send`
+  bleiben als öffentliche Slots samt Watchdog-Restaurierung bestehen — dienen als Stolperdraht
+  (Mismatch fließt weiter in `collectTransportProbeFailures`), sind aber für die eigentliche
+  Report-Pipeline funktional irrelevant geworden. `npm run test:security` (inkl. echtem
+  VM-Runtime-Test des Browser-Transport-Codes) grün.
 - **S2C ist nach dem Bootstrap ebenfalls verschlüsselt.** `wails:init` bleibt als einziger statischer
   Server→Client-Bootstrap. Heartbeat-Challenges, Evidence-Capture, WebRTC-Steuerung und Native-Watch
   laufen als Message-Kinds im AES-GCM-Control-Frame; die früheren statischen Clientevents sind nicht

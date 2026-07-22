@@ -355,7 +355,10 @@ describe("success paths — published event shape", () => {
       })
     );
     expect(publishLicenseEventMock).toHaveBeenCalledWith("lic-1", "ban:created", { ban: banRecord });
-    expect(result).toEqual({ ok: true, data: { banId: "ban-1" } });
+    expect(result).toEqual({
+      ok: true,
+      data: { banId: "ban-1", appealDiscordUrl: "https://discord.gg/wails-test" },
+    });
   });
 
   it("handleLogs publishes one log:created event per log entry", async () => {
@@ -424,6 +427,7 @@ describe("handleGetBans", () => {
         id: "ban-1",
         reason: "Speed exceeded max by 340%",
         detectionType: "SpeedHack",
+        appealDiscordUrl: "https://discord.gg/wails-test",
         player: {
           playerLicense: "license:abc",
           identifiers: [
@@ -440,6 +444,7 @@ describe("handleGetBans", () => {
       ok: true,
       data: [
         {
+          id: "ban-1",
           playerLicense: "license:abc",
           identifiers: [
             { type: "STEAM", value: "steam:123" },
@@ -447,6 +452,7 @@ describe("handleGetBans", () => {
           ],
           reason: "Speed exceeded max by 340%",
           detectionType: "SpeedHack",
+          appealDiscordUrl: "https://discord.gg/wails-test",
         },
       ],
     });

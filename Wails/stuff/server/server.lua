@@ -18,10 +18,12 @@ local clientLiveState = {} -- [playerSrc] = display-only client telemetry; never
 local pendingEvidenceCaptures = {} -- [playerSrc] = { captureId, promise }; cleared on completion/timeout/drop
 local detectionConfig = {} -- nothing enabled until the Panel says otherwise via connect() below — no local defaults
 
--- Ban enforcement: a local cache of every banned raw identifier ([identifier] = reason), so a
--- banned player is rejected at playerConnecting instead of being able to rejoin freely. Sourced
--- from the Panel (the getBans path), refreshed periodically, and topped up instantly whenever this
--- server issues a ban so a just-banned player can't reconnect before the next refresh window.
+-- Ban enforcement: a local cache of every banned raw identifier ([identifier] = { category, banId,
+-- appealDiscordUrl }), so a banned player is rejected at playerConnecting instead of being able to
+-- rejoin freely. Sourced from the Panel (the getBans path), refreshed periodically, and topped up
+-- instantly whenever this server issues a ban so a just-banned player can't reconnect before the
+-- next refresh window. banId/appealDiscordUrl feed the playerConnecting ban card and may be absent
+-- for a few seconds on a just-issued ban (backfilled by the next refreshBanList).
 local bannedIdentifiers = {}
 local BAN_REFRESH_INTERVAL_MS = 10000
 local banListLoaded = false -- true after the first successful ban-list load (a health self-check)
@@ -1018,20 +1020,21 @@ refreshBanList = function()
     local set = {}
     local count = 0
     for _, ban in ipairs(result.data) do
-        -- The reconnect-rejection message (playerConnecting below) only ever shows this category,
+        -- The reconnect-rejection card (playerConnecting below) only ever shows this category,
         -- never the full ban.reason - a cheat developer working out what exactly tripped detection
         -- shouldn't be able to read it straight off the "you are banned" screen they themselves see.
         local category = ban.detectionType or 'Banned'
+        local cacheEntry = { category = category, banId = ban.id, appealDiscordUrl = ban.appealDiscordUrl }
         if type(ban.identifiers) == 'table' then
             for _, id in ipairs(ban.identifiers) do
                 if type(id.value) == 'string' then
-                    set[id.value] = category
+                    set[id.value] = cacheEntry
                     count = count + 1
                 end
             end
         end
         if type(ban.playerLicense) == 'string' then
-            set[ban.playerLicense] = category
+            set[ban.playerLicense] = cacheEntry
         end
     end
 
@@ -1346,11 +1349,88 @@ local function sendClientInit(src, rotateToken)
     TriggerClientEvent('wails:init', src, token, detectionConfig, transportConfigJson)
 end
 
+-- Builds the Adaptive Card shown via deferrals.presentCard for a rejected reconnect attempt.
+-- Deliberately mirrors the same "category only" rule as the plain-text fallback below: no ban.id
+-- would even be readable here since bannedIdentifiers never carries the full reason, only the
+-- detectionType category, banId and appealDiscordUrl (see refreshBanList/reportAndBanPlayer). No
+-- evidence screenshot: Ban.evidenceUrl is a Panel route gated behind an authenticated dashboard
+-- session (see routes/evidence.ts), so an anonymous FiveM client can never load it as an image.
+local function buildBanCardPayload(category, ban)
+    local body = {
+        {
+            type = 'TextBlock',
+            text = 'You are banned from this server',
+            weight = 'Bolder',
+            size = 'Large',
+            wrap = true,
+            color = 'Attention',
+        },
+        {
+            type = 'TextBlock',
+            text = 'Reason category: ' .. tostring(category),
+            wrap = true,
+            spacing = 'Medium',
+        },
+    }
+
+    local actions = {}
+
+    if ban and ban.banId then
+        body[#body + 1] = {
+            type = 'TextBlock',
+            text = 'Ban ID: ' .. tostring(ban.banId),
+            wrap = true,
+            isSubtle = true,
+            spacing = 'Small',
+        }
+        actions[#actions + 1] = {
+            type = 'Action.ShowCard',
+            title = 'Copy Ban ID',
+            card = {
+                type = 'AdaptiveCard',
+                body = {
+                    {
+                        type = 'Input.Text',
+                        id = 'banId',
+                        value = tostring(ban.banId),
+                        isReadOnly = true,
+                    },
+                },
+            },
+        }
+    end
+
+    if ban and type(ban.appealDiscordUrl) == 'string' and ban.appealDiscordUrl ~= '' then
+        actions[#actions + 1] = {
+            type = 'Action.OpenUrl',
+            title = 'Appeal on Discord',
+            url = ban.appealDiscordUrl,
+        }
+    end
+
+    local card = {
+        type = 'AdaptiveCard',
+        ['$schema'] = 'http://adaptivecards.io/schemas/adaptive-card.json',
+        version = '1.5',
+        body = body,
+        fallbackText = ('You are banned from this server. Reason category: %s'):format(tostring(category)),
+    }
+
+    if #actions > 0 then
+        card.actions = actions
+    end
+
+    return card
+end
+
 -- Ban enforcement at the door: reject a connecting player whose any identifier is in the cached
 -- ban set, so a banned player can't simply rejoin. Uses the FiveM deferral flow (defer → Wait(0)
--- → done). The cache is primed at boot and refreshed periodically; in the brief window before the
--- first successful refresh it is empty (fail-open) — acceptable, the server-authoritative Panel
--- record is the source of truth and the window is seconds.
+-- → presentCard (best-effort rich UI) → done). The cache is primed at boot and refreshed
+-- periodically; in the brief window before the first successful refresh it is empty (fail-open) —
+-- acceptable, the server-authoritative Panel record is the source of truth and the window is
+-- seconds. presentCard never replaces deferrals.done: it's a rich overlay shown alongside the
+-- deferral, but the connection is only actually finalized/rejected once done() runs with the
+-- fallbackText, which is also what a client that can't render Adaptive Cards falls back to.
 AddEventHandler('playerConnecting', function(name, setKickReason, deferrals)
     local src = source
     deferrals.defer()
@@ -1362,12 +1442,24 @@ AddEventHandler('playerConnecting', function(name, setKickReason, deferrals)
     end
 
     for _, id in ipairs(GetPlayerIdentifiers(src)) do
-        -- bannedIdentifiers stores detectionType (a category), never the full ban reason - see
-        -- refreshBanList/reportAndBanPlayer. The banned player themselves is exactly who a cheat
-        -- developer would read this screen as, so it deliberately never shows detection detail.
-        local category = bannedIdentifiers[id]
-        if category then
-            deferrals.done(('[Wails Anticheat] You are banned from this server.\nReason: %s'):format(category))
+        -- bannedIdentifiers stores { category, banId, appealDiscordUrl }, never the full ban
+        -- reason - see refreshBanList/reportAndBanPlayer. The banned player themselves is exactly
+        -- who a cheat developer would read this screen as, so it deliberately never shows
+        -- detection detail.
+        local ban = bannedIdentifiers[id]
+        if ban then
+            local category = type(ban) == 'table' and ban.category or ban
+            local fallbackText = ('[Wails Anticheat] You are banned from this server.\nReason: %s'):format(tostring(category))
+
+            local cardOk, card = pcall(buildBanCardPayload, category, type(ban) == 'table' and ban or nil)
+            if cardOk then
+                local encodeOk, cardJson = pcall(json.encode, card)
+                if encodeOk then
+                    deferrals.presentCard(cardJson, function() end)
+                end
+            end
+
+            deferrals.done(fallbackText)
             return
         end
     end
@@ -1578,8 +1670,10 @@ local function reportAndBanPlayer(src, detectionType, reason, dropIfOffline)
     local enforcedTamperImmediately = detectionType == 'AntiCheatTamper' and dropIfOffline == true
     if enforcedTamperImmediately then
         -- detectionType, not reason - see the identical comment above; this cache also feeds the
-        -- reconnect-rejection message in playerConnecting, which the banned player also sees.
-        for _, id in ipairs(identifierValues) do bannedIdentifiers[id] = detectionType end
+        -- reconnect-rejection card in playerConnecting, which the banned player also sees. No
+        -- banId/appealDiscordUrl yet - the ingress round-trip below hasn't returned; the next
+        -- periodic refreshBanList backfills them.
+        for _, id in ipairs(identifierValues) do bannedIdentifiers[id] = { category = detectionType } end
         DropPlayer(src, ('Wails Anticheat: %s'):format(detectionType))
     end
 
@@ -1596,7 +1690,10 @@ local function reportAndBanPlayer(src, detectionType, reason, dropIfOffline)
         -- try to reconnect before the next periodic ban-list refresh. detectionType only, same
         -- reasoning as above - reason is for the server operator's own console (log() below) and
         -- the Panel dashboard (already gated to admins, see serializeBan), never the player.
-        for _, id in ipairs(identifierValues) do bannedIdentifiers[id] = detectionType end
+        -- banId/appealDiscordUrl come straight from this same round-trip (handleBan's response).
+        local resultData = type(result.data) == 'table' and result.data or {}
+        local cacheEntry = { category = detectionType, banId = resultData.banId, appealDiscordUrl = resultData.appealDiscordUrl }
+        for _, id in ipairs(identifierValues) do bannedIdentifiers[id] = cacheEntry end
         log(('^1BANNED^7 %s ^8|^7 %s'):format(playerName, reason))
         if not enforcedTamperImmediately then
             DropPlayer(src, ('Wails Anticheat: %s'):format(detectionType))

@@ -237,8 +237,14 @@ assert.match(server, /GetPlayerPing\(src\).*state\.heartbeatVerified/s);
 assert.match(server, /Secure transport never completed a heartbeat roundtrip/);
 assert.match(server, /sendSecureControl\(src, 'heartbeat_challenge'/);
 assert.match(server, /Encrypted anticheat transport failed %d consecutive challenges/);
-assert.match(client, /Transport\.Send\('heartbeat_ack'/);
-assert.match(client, /Transport\.Send\('detection_report'/);
+// secureSend, not Transport.Send/Wails.Transport.Send (changed 2026-07-22) - a rawset(Transport,
+// "Send", noop) shadow only gets cleared once per watchdog tick (NATIVE_SLOT_GUARD_INTERVAL_MS),
+// leaving a race window where a report sent through the public indirection could be silently eaten
+// and the shadow cleared again before ever showing up as a lasting mismatch. secureSend is a plain
+// local function - nothing outside this closure can shadow or replace it at the Lua level.
+assert.match(client, /secureSend\('heartbeat_ack'/);
+assert.match(client, /secureSend\('detection_report'/);
+assert.doesNotMatch(client, /Transport\.Send\(/);
 assert.match(client, /secure_transport_browser_ready/);
 assert.match(client, /postPendingTransportInit/);
 assert.match(browserTransport, /nuiCallback\('secure_transport_browser_ready'/);
