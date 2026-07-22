@@ -1,7 +1,7 @@
 import { Router } from "express";
 import { z } from "zod";
 import Redis from "ioredis";
-import { getLicenseForPermission, getOwnedLicense } from "../lib/license-access.js";
+import { getLicenseForPermission } from "../lib/license-access.js";
 import { publishDownstreamEvent } from "../realtime/hub.js";
 
 const REDIS_URL = process.env.REDIS_URL ?? "redis://localhost:56379";
@@ -13,7 +13,7 @@ export const livePlayersRouter = Router();
  *  literal template here rather than a shared import since the two apps don't share runtime
  *  code, only the `packages/types` wire shape. */
 livePlayersRouter.get("/licenses/:id/live-players", async (req, res) => {
-  const license = await getOwnedLicense(req.params.id, req.user!);
+  const license = await getLicenseForPermission(req.params.id, req.user!, "PLAYERS_LOOKUP");
   if (!license) return res.status(404).json({ error: "not_found" });
 
   const raw = await redis.get(`license:${license.id}:live-players`);

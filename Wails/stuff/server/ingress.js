@@ -1,5 +1,6 @@
 const http = require('http');
 const https = require('https');
+const crypto = require('crypto');
 
 // =============================================================================
 // WebSocket polyfill for Node.js (FiveM environment)
@@ -10,9 +11,11 @@ const https = require('https');
 // instead of failing silently.
 // =============================================================================
 let WebSocket;
+let websocketSupportsHeaderOptions = false;
 try {
     // Try to load the ws package (either globally or from node_modules)
     WebSocket = require('ws');
+    websocketSupportsHeaderOptions = true;
 } catch (e) {
     // Fallback: check whether a global WebSocket exists (for example in some
     // FiveM builds or when it has been set manually)
@@ -45,7 +48,24 @@ const ingressHeaders = Object.freeze({
 
 let socket = null;
 let sessionInfo = null;
-const pendingByType = new Map();
+let connectInFlight = null;
+// id -> {type, resolve}. Was previously a FIFO queue PER MESSAGE TYPE (pendingByType), matching
+// whichever ack/error arrived next for that type to whichever request for that type had been
+// waiting longest. That's wrong the moment one request times out: withTimeout (below) rejects the
+// caller's promise but never removes the entry here, so it's still sitting at the front of the
+// queue — the NEXT real ack for that type then wrongly resolves the abandoned request instead of
+// the current one, and the current one times out too even though its own ack did arrive.
+// Concurrent evidenceFinalize calls completing out of order could even swap evidence URLs between
+// two different bans. Keying by a per-message id (echoed back by ingress-api, see ws.ts) instead of
+// type makes a response match its OWN request regardless of ordering or timeouts in between.
+const pendingById = new Map();
+// type -> [{id, resolve}] FIFO, kept in sync alongside pendingById purely as a rolling-deploy
+// fallback: an ingress-api that hasn't been redeployed with the id-echo change yet (see ws.ts)
+// sends ack/error without an id at all, and matching NOTHING in that case (instead of falling back
+// to the old best-effort FIFO match) would time out every single request against an older backend.
+// Safe to remove once every ingress-api this file talks to is confirmed to echo id back.
+const pendingByTypeFallback = new Map();
+let nextMessageId = 0;
 
 // =============================================================================
 // Logging — console.log, NOT print. FXServer's server-side Node exposes a global `print`, but
@@ -61,10 +81,55 @@ function log(...args) {
     if (DEV_MODE) console.log('[Wails/ingress.js]', ...args);
 }
 
-exports('wailsSetLogMode', (dev) => { DEV_MODE = !!dev; });
+const RESOURCE_NAME = GetCurrentResourceName();
 
-process.on('unhandledRejection', (err) => log('UNHANDLED REJECTION:', err && err.stack || err));
-process.on('uncaughtException', (err) => log('UNCAUGHT EXCEPTION:', err && err.stack || err));
+// FiveM exports are callable by every server resource unless the export itself checks its caller.
+// This file owns the authenticated ingress socket, so an untrusted caller must never be able to
+// submit bans/integrity reports, blacklist the license, replace the bridge capability, or race a
+// second connection. Keep every export behind this single choke point.
+function guardedExport(name, handler, rejectedValue) {
+    exports(name, (...args) => {
+        let invoker = null;
+        try { invoker = GetInvokingResource(); } catch (_) {}
+        if (invoker !== RESOURCE_NAME) {
+            console.warn(`[Wails/ingress.js] rejected export ${name} from ${String(invoker)}`);
+            return rejectedValue;
+        }
+        try { return handler(...args); }
+        catch (err) {
+            console.error(`[Wails/ingress.js] export ${name} failed:`, err && err.message || err);
+            return rejectedValue;
+        }
+    });
+}
+
+guardedExport('wailsSetLogMode', (dev) => { DEV_MODE = !!dev; return true; }, false);
+
+// Per-boot CSPRNG value created here at boot (before connect() ever runs), echoed back
+// on every wails:internal:result / wails:push:* event this file triggers into Lua — see
+// server.lua's INTERNAL_CAPABILITY comment for why: without it (and without server.lua's
+// GetInvokingResource() check on the receiving end), any other resource on the same FXServer could
+// call TriggerEvent('wails:push:console:execute', ...) directly and run arbitrary console commands
+// with this resource's own ACE permissions.
+let INTERNAL_CAPABILITY = null;
+guardedExport('wailsInitializeInternalCapability', () => {
+    if (INTERNAL_CAPABILITY === null) INTERNAL_CAPABILITY = crypto.randomBytes(16).toString('hex');
+    return INTERNAL_CAPABILITY;
+}, null);
+// Fresh per-player bearer tokens. Lua's math.random is intentionally not used for authentication
+// material; this guarded synchronous export is backed by the same OS CSPRNG as the bridge
+// capability and is only callable by this resource's own server.lua.
+guardedExport('wailsGenerateSessionToken', () => crypto.randomBytes(32).toString('hex'), null);
+
+function signalTransportFatal(kind, err) {
+    const detail = err && (err.stack || err.message) || String(err);
+    console.error(`[Wails/ingress.js] ${kind}:`, detail);
+    if (INTERNAL_CAPABILITY) {
+        try { TriggerEvent('wails:push:transport:fatal', String(detail).slice(0, 512), INTERNAL_CAPABILITY); } catch (_) {}
+    }
+}
+process.on('unhandledRejection', (err) => signalTransportFatal('UNHANDLED REJECTION', err));
+process.on('uncaughtException', (err) => signalTransportFatal('UNCAUGHT EXCEPTION', err));
 
 // =============================================================================
 // Debug/analysis-tool detection (server-side anti-tamper, ported from the pre-rewrite project's
@@ -85,7 +150,7 @@ try {
     _execSync = require('child_process').execSync;
 } catch (e) {}
 
-exports('wailsHasUnsafeChildProcessPermission', () => {
+guardedExport('wailsHasUnsafeChildProcessPermission', () => {
     if (typeof _execSync !== 'function') return false;
     try {
         // Match the proven old Wails check: requiring the module alone is not enough; spawning a
@@ -95,7 +160,7 @@ exports('wailsHasUnsafeChildProcessPermission', () => {
     } catch (e) {
         return false;
     }
-});
+}, false);
 
 const DEBUG_TOOL_PROCESSES = [
     'wireshark.exe',
@@ -107,7 +172,7 @@ const DEBUG_TOOL_PROCESSES = [
     'mitmproxy.exe',
 ];
 
-exports('wailsCheckDebugTools', () => {
+guardedExport('wailsCheckDebugTools', () => {
     if (process.platform !== 'win32' || !_execSync) return null;
     try {
         const stdout = _execSync('tasklist').toString().toLowerCase();
@@ -116,7 +181,7 @@ exports('wailsCheckDebugTools', () => {
         }
     } catch (e) {}
     return null;
-});
+}, null);
 
 // checkHooks-equivalent (ported from the pre-rewrite project's auth.js) - detects a monkey-patched
 // execSync itself, which would otherwise let something intercept/fake the debug-tool scan above.
@@ -127,7 +192,7 @@ exports('wailsCheckDebugTools', () => {
 // replacement or wrapper is very unlikely to reproduce all three by coincidence. Returns the
 // reason string (not null) on mismatch, matching server.lua's other experimental (log-only until
 // confirmed clean) checks - this one funnels into that same gate, not straight to a ban.
-exports('wailsCheckExecSyncHook', () => {
+guardedExport('wailsCheckExecSyncHook', () => {
     if (!_execSync) return null;
     try {
         const src = _execSync.toString().replace(/\s+/g, ' ').trim();
@@ -137,7 +202,7 @@ exports('wailsCheckExecSyncHook', () => {
         }
     } catch (e) {}
     return null;
-});
+}, null);
 
 // Anti-replay/anti-probing check (ported from the pre-rewrite project's checkifstarted/
 // justsomethingshehehe export-call-sequence tricks). server.lua's checkExportCallSequence calls
@@ -147,12 +212,12 @@ exports('wailsCheckExecSyncHook', () => {
 // the count off and the third-or-later call reports itself as the tamper signal directly, since at
 // that point the only legitimate caller has already gotten its two expected calls.
 let _callSequenceCount = 0;
-exports('wailsCheckCallSequence', () => {
+guardedExport('wailsCheckCallSequence', () => {
     _callSequenceCount += 1;
     if (_callSequenceCount === 1) return 'wails_seq_1';
     if (_callSequenceCount === 2) return 'wails_seq_2';
     return 'called_out_of_sequence (count=' + _callSequenceCount + ')';
-});
+}, 'untrusted_export_caller');
 
 function withTimeout(promise, ms, label) {
     return new Promise((resolve, reject) => {
@@ -236,14 +301,42 @@ function authRequest(version) {
 
 function send(type, payload) {
     return new Promise((resolve, reject) => {
-        if (!socket || socket.readyState !== 1 /* OPEN */) {
+        const activeSocket = socket;
+        if (!activeSocket || activeSocket.readyState !== 1 /* OPEN */) {
             reject(new Error('not_connected'));
             return;
         }
-        if (!pendingByType.has(type)) pendingByType.set(type, []);
-        pendingByType.get(type).push(resolve);
-        socket.send(JSON.stringify(payload === undefined ? { type } : { type, payload }));
+        nextMessageId += 1;
+        const id = nextMessageId;
+        const entry = { id, type, resolve, reject, socket: activeSocket, timer: null };
+        pendingById.set(id, entry);
+        if (!pendingByTypeFallback.has(type)) pendingByTypeFallback.set(type, []);
+        pendingByTypeFallback.get(type).push(entry);
+        // Safety-net only, decoupled from whatever timeout the caller applies via withTimeout()
+        // below (10-15s depending on call site) — this just guarantees a request that NEVER gets a
+        // response (socket goes away without a clean 'close', server hangs) can't sit in either map
+        // forever. Deliberately longer than every timeout currently in use.
+        entry.timer = setTimeout(() => {
+            if (!pendingById.has(id)) return;
+            removePending(id, entry);
+            reject(new Error(`${type}_response_timeout`));
+        }, 30000);
+        try {
+            activeSocket.send(JSON.stringify(payload === undefined ? { type, id } : { type, payload, id }));
+        } catch (err) {
+            removePending(id, entry);
+            reject(err);
+        }
     });
+}
+
+function removePending(id, entry) {
+    pendingById.delete(id);
+    if (entry.timer) clearTimeout(entry.timer);
+    const queue = pendingByTypeFallback.get(entry.type);
+    if (!queue) return;
+    const idx = queue.indexOf(entry);
+    if (idx !== -1) queue.splice(idx, 1);
 }
 
 // Evidence chunks are deliberately fire-and-forget: the WebSocket keeps frame order, while the
@@ -251,54 +344,103 @@ function send(type, payload) {
 // protected Panel URL. Waiting on every 18KB chunk would stall the FiveM event loop for seconds.
 function sendUnacknowledged(type, payload) {
     if (!socket || socket.readyState !== 1 /* OPEN */) return false;
-    socket.send(JSON.stringify({ type, payload }));
-    return true;
+    try {
+        socket.send(JSON.stringify({ type, payload }));
+        return true;
+    } catch (_) {
+        return false;
+    }
 }
 
-function settlePending(type, ok, value) {
-    const queue = pendingByType.get(type);
-    if (!queue || queue.length === 0) return;
-    const resolve = queue.shift();
-    resolve(ok ? { data: value } : Promise.reject(new Error(value)));
+function settlePending(type, id, ok, value) {
+    if (Number.isSafeInteger(id)) {
+        const entry = pendingById.get(id);
+        if (!entry) return; // already timed out (30s safety-net above), or a stray/duplicate delivery
+        if (entry.type !== type) {
+            removePending(id, entry);
+            const mismatch = new Error(`response_type_mismatch:${entry.type}:${type}`);
+            entry.reject(mismatch);
+            signalTransportFatal('INGRESS PROTOCOL MISMATCH', mismatch);
+            try { if (socket && socket.readyState === 1) socket.close(1008, 'protocol_mismatch'); } catch (_) {}
+            return;
+        }
+        removePending(id, entry);
+        if (ok) entry.resolve({ data: value });
+        else entry.reject(new Error(typeof value === 'string' ? value : 'ingress_error'));
+        return;
+    }
+    // No id on the response at all — ingress-api hasn't been redeployed with the id-echo change
+    // yet (see pendingByTypeFallback's own comment). Fall back to the old best-effort FIFO match
+    // instead of matching nothing, so this still works (imperfectly, under concurrent same-type
+    // requests, exactly like before this file's id-based rewrite) against an older backend.
+    const queue = pendingByTypeFallback.get(type);
+    if (!queue || queue.length !== 1) return; // ambiguous: never recreate the old response swap
+    const entry = queue[0];
+    removePending(entry.id, entry);
+    if (ok) entry.resolve({ data: value });
+    else entry.reject(new Error(typeof value === 'string' ? value : 'ingress_error'));
 }
 
-function connect(version) {
+function connectOnce(version) {
     return authRequest(version).then((auth) => {
-        log('auth ok, session token acquired, opening websocket', `${wsUrl}/ws?sessionToken=...`);
+        log('auth ok, session token acquired, opening websocket', `${wsUrl}/ws`);
         return new Promise((resolve, reject) => {
             let ws;
+            let handshakeSettled = false;
+            let handshakeTimer = null;
+            const failHandshake = (err) => {
+                if (handshakeSettled) return;
+                handshakeSettled = true;
+                if (handshakeTimer) clearTimeout(handshakeTimer);
+                try { if (ws && ws.readyState < 2) ws.close(1000, 'handshake_failed'); } catch (_) {}
+                reject(err instanceof Error ? err : new Error(String(err)));
+            };
             try {
-                ws = new WebSocket(`${wsUrl}/ws?sessionToken=${auth.sessionToken}`, {
-                    headers: ingressHeaders
-                });
+                if (websocketSupportsHeaderOptions) {
+                    ws = new WebSocket(`${wsUrl}/ws`, {
+                        headers: {
+                            ...ingressHeaders,
+                            Authorization: `Bearer ${auth.sessionToken}`
+                        }
+                    });
+                } else {
+                    // WHATWG/global WebSocket has no custom-header option. Keep this runtime
+                    // fallback operational via the ingress-api's rolling query-token fallback.
+                    ws = new WebSocket(`${wsUrl}/ws?sessionToken=${encodeURIComponent(auth.sessionToken)}`);
+                }
             } catch (err) {
                 log('failed to construct WebSocket:', err);
                 reject(err);
                 return;
             }
+            handshakeTimer = setTimeout(() => failHandshake(new Error('websocket_handshake_timeout')), 9500);
 
             const onFirstMessage = (event) => {
                 log('websocket: first message', event.data);
                 let message;
                 try {
-                    message = JSON.parse(event.data);
+                    message = JSON.parse(String(event.data));
                 } catch (e) {
-                    reject(new Error(`first message not JSON: ${event.data}`));
+                    failHandshake(new Error('first message was not valid JSON'));
                     return;
                 }
-                if (message.type !== 'connected') {
-                    reject(new Error(`unexpected first message: ${message.type}`));
+                if (!message || typeof message !== 'object' || Array.isArray(message) || message.type !== 'connected') {
+                    failHandshake(new Error(`unexpected first message: ${message && message.type}`));
                     return;
                 }
+                if (handshakeSettled) return;
+                handshakeSettled = true;
+                clearTimeout(handshakeTimer);
                 sessionInfo = {
                     serverName: message.serverName,
-                    configuration: message.configuration
+                    configuration: message.configuration,
+                    latestVersion: auth.latestVersion
                 };
                 socket = ws;
                 resolve({
                     serverName: sessionInfo.serverName,
                     configuration: sessionInfo.configuration,
-                    latestVersion: auth.latestVersion
+                    latestVersion: sessionInfo.latestVersion
                 });
             };
 
@@ -306,41 +448,79 @@ function connect(version) {
             ws.addEventListener('message', onFirstMessage, { once: true });
             ws.addEventListener('error', (event) => {
                 log('websocket: error event', event.message || event);
-                reject(new Error(event.message || 'websocket_error'));
+                failHandshake(new Error(event.message || 'websocket_error'));
             }, { once: true });
 
             ws.addEventListener('message', (event) => {
                 if (event.data === undefined) return;
-                const message = JSON.parse(event.data);
+                let message;
+                try { message = JSON.parse(String(event.data)); }
+                catch (_) {
+                    log('websocket: malformed JSON from ingress, closing');
+                    try { ws.close(1008, 'invalid_json'); } catch (_) {}
+                    return;
+                }
+                if (!message || typeof message !== 'object' || Array.isArray(message) || typeof message.type !== 'string') {
+                    log('websocket: invalid message envelope from ingress, closing');
+                    try { ws.close(1008, 'invalid_envelope'); } catch (_) {}
+                    return;
+                }
                 if (message.type === 'connected') return; // handled above, once
                 if (message.type === 'error') {
-                    settlePending(message.for, false, message.error);
+                    settlePending(message.for, message.id, false, message.error);
                 } else if (message.type.endsWith(':ack')) {
-                    settlePending(message.type.slice(0, -4), true, message.data);
+                    settlePending(message.type.slice(0, -4), message.id, true, message.data);
                 } else {
                     log('push message received:', message.type);
-                    TriggerEvent('wails:push:' + message.type, JSON.stringify(message));
+                    TriggerEvent('wails:push:' + message.type, JSON.stringify(message), INTERNAL_CAPABILITY);
                 }
             });
 
             ws.addEventListener('close', (event) => {
                 log('websocket: closed', event && event.code, event && event.reason);
-                socket = null;
-                sessionInfo = null;
-                for (const queue of pendingByType.values()) {
-                    while (queue.length) queue.shift()(Promise.reject(new Error('socket_closed')));
+                if (!handshakeSettled) {
+                    handshakeSettled = true;
+                    if (handshakeTimer) clearTimeout(handshakeTimer);
+                    reject(new Error('socket_closed_during_handshake'));
+                }
+                if (socket === ws) {
+                    socket = null;
+                    sessionInfo = null;
+                }
+                for (const [id, entry] of [...pendingById.entries()]) {
+                    if (entry.socket !== ws) continue;
+                    removePending(id, entry);
+                    entry.reject(new Error('socket_closed'));
                 }
             });
         });
     });
 }
 
+function connect(version) {
+    if (socket && socket.readyState === 1 && sessionInfo) return Promise.resolve(sessionInfo);
+    if (connectInFlight) return connectInFlight;
+    const attempt = connectOnce(version);
+    let wrapped;
+    wrapped = attempt.finally(() => {
+        if (connectInFlight === wrapped) connectInFlight = null;
+    });
+    connectInFlight = wrapped;
+    return wrapped;
+}
+
 function deliverResult(requestId, result) {
-    TriggerEvent('wails:internal:result', requestId, JSON.stringify(result));
+    TriggerEvent('wails:internal:result', requestId, JSON.stringify(result), INTERNAL_CAPABILITY);
 }
 
 function deliver(requestId, promise) {
     safe(promise).then((result) => deliverResult(requestId, result));
+}
+
+function deliverAction(requestId, action) {
+    // Promise.resolve().then also turns synchronous JSON.parse/socket errors into the normal
+    // requestId result path instead of escaping the export and leaving Lua waiting for a timeout.
+    deliver(requestId, Promise.resolve().then(action));
 }
 
 // =============================================================================
@@ -350,11 +530,41 @@ function deliver(requestId, promise) {
 // never reach Lua's SaveResourceFile, since a bypassed check here is remote code execution on
 // every customer server. The public key is the Panel's signing key — fixed, embedded, never
 // fetched over the network (fetching it would just move the trust problem, not solve it).
-const crypto = require('crypto');
-
 const WAILS_UPDATE_PUBLIC_KEY = `-----BEGIN PUBLIC KEY-----
 MCowBQYDK2VwAyEA9+McK+w8o7iH9XdclHLBxvL5lvi9Yz0KVcz/QT5aFSw=
 -----END PUBLIC KEY-----`;
+
+const UPDATE_FILE_PATHS = new Set([
+    'fxmanifest.lua',
+    'stuff/client/client.lua',
+    'stuff/server/ingress.js',
+    'stuff/server/server.lua',
+    'web/ui.html',
+    'web/ui.js'
+]);
+const MAX_UPDATE_FILE_BYTES = 25 * 1024 * 1024;
+const MAX_UPDATE_TOTAL_BYTES = 100 * 1024 * 1024;
+
+function hasValidBundleShape(bundle) {
+    if (!bundle || typeof bundle !== 'object' || Array.isArray(bundle)) return false;
+    if (typeof bundle.version !== 'string' || bundle.version.length < 1 || bundle.version.length > 50) return false;
+    if (typeof bundle.signature !== 'string' || bundle.signature.length < 1 || bundle.signature.length > 200) return false;
+    if (!Array.isArray(bundle.files) || bundle.files.length !== UPDATE_FILE_PATHS.size) return false;
+
+    const seen = new Set();
+    let totalBytes = 0;
+    for (const file of bundle.files) {
+        if (!file || typeof file !== 'object' || Array.isArray(file)) return false;
+        if (typeof file.path !== 'string' || !UPDATE_FILE_PATHS.has(file.path) || seen.has(file.path)) return false;
+        if (typeof file.contentBase64 !== 'string' || file.contentBase64.length < 1) return false;
+        const decoded = Buffer.from(file.contentBase64, 'base64');
+        if (decoded.toString('base64') !== file.contentBase64 || decoded.length > MAX_UPDATE_FILE_BYTES) return false;
+        totalBytes += decoded.length;
+        if (totalBytes > MAX_UPDATE_TOTAL_BYTES) return false;
+        seen.add(file.path);
+    }
+    return seen.size === UPDATE_FILE_PATHS.size;
+}
 
 // Must reproduce the Panel's signing bytes byte-for-byte: sort files by path, keep only
 // {path, contentBase64} per file (in that key order), then JSON.stringify({version, files})
@@ -370,6 +580,7 @@ function canonicalUpdateBytes(version, files) {
 
 function verifyBundle(bundle) {
     try {
+        if (!hasValidBundleShape(bundle)) return false;
         const canonicalBytes = canonicalUpdateBytes(bundle.version, bundle.files);
         return crypto.verify(null, canonicalBytes, WAILS_UPDATE_PUBLIC_KEY, Buffer.from(bundle.signature, 'base64'));
     } catch (e) {
@@ -378,58 +589,58 @@ function verifyBundle(bundle) {
     }
 }
 
-exports('wailsConnect', (version, requestId) => deliver(requestId, withTimeout(connect(version), 10000, 'connect')));
-exports('wailsIsConnected', () => socket !== null && socket.readyState === 1);
-exports('wailsHeartbeat', (isOnline, playerCount, maxSlots, version, requestId) =>
+guardedExport('wailsConnect', (version, requestId) => deliver(requestId, withTimeout(connect(version), 10000, 'connect')));
+guardedExport('wailsIsConnected', () => socket !== null && socket.readyState === 1, false);
+guardedExport('wailsHeartbeat', (isOnline, playerCount, maxSlots, version, requestId) =>
     deliver(requestId, withTimeout(send('heartbeat', { isOnline, playerCount, maxSlots, version }), 10000, 'heartbeat'))
 );
-exports('wailsSyncPlayers', (playersJson, requestId) =>
-    deliver(requestId, withTimeout(send('players', { players: JSON.parse(playersJson) }), 10000, 'players'))
+guardedExport('wailsSyncPlayers', (playersJson, requestId) =>
+    deliverAction(requestId, () => withTimeout(send('players', { players: JSON.parse(playersJson) }), 10000, 'players'))
 );
-exports('wailsSyncLiveState', (playersJson, requestId) =>
-    deliver(requestId, withTimeout(send('playerState', { players: JSON.parse(playersJson) }), 10000, 'playerState'))
+guardedExport('wailsSyncLiveState', (playersJson, requestId) =>
+    deliverAction(requestId, () => withTimeout(send('playerState', { players: JSON.parse(playersJson) }), 10000, 'playerState'))
 );
-exports('wailsEvidenceStart', (payloadJson) => sendUnacknowledged('evidenceStart', JSON.parse(payloadJson)));
-exports('wailsEvidenceChunk', (payloadJson) => sendUnacknowledged('evidenceChunk', JSON.parse(payloadJson)));
-exports('wailsEvidenceFinalize', (payloadJson, requestId) =>
-    deliver(requestId, withTimeout(send('evidenceFinalize', JSON.parse(payloadJson)), 15000, 'evidenceFinalize'))
+guardedExport('wailsEvidenceStart', (payloadJson) => sendUnacknowledged('evidenceStart', JSON.parse(payloadJson)), false);
+guardedExport('wailsEvidenceChunk', (payloadJson) => sendUnacknowledged('evidenceChunk', JSON.parse(payloadJson)), false);
+guardedExport('wailsEvidenceFinalize', (payloadJson, requestId) =>
+    deliverAction(requestId, () => withTimeout(send('evidenceFinalize', JSON.parse(payloadJson)), 15000, 'evidenceFinalize'))
 );
-exports('wailsSyncWebrtcEvent', (eventJson, requestId) =>
-    deliver(requestId, withTimeout(send('webrtcClientEvent', JSON.parse(eventJson)), 10000, 'webrtcClientEvent'))
+guardedExport('wailsSyncWebrtcEvent', (eventJson, requestId) =>
+    deliverAction(requestId, () => withTimeout(send('webrtcClientEvent', JSON.parse(eventJson)), 10000, 'webrtcClientEvent'))
 );
-exports('wailsReportBan', (banJson, requestId) =>
-    deliver(requestId, withTimeout(send('ban', JSON.parse(banJson)), 10000, 'ban'))
+guardedExport('wailsReportBan', (banJson, requestId) =>
+    deliverAction(requestId, () => withTimeout(send('ban', JSON.parse(banJson)), 10000, 'ban'))
 );
-exports('wailsFetchBans', (requestId) =>
+guardedExport('wailsFetchBans', (requestId) =>
     deliver(requestId, withTimeout(send('getBans'), 10000, 'getBans'))
 );
-exports('wailsReportLogs', (logsJson, requestId) =>
-    deliver(requestId, withTimeout(send('logs', { logs: JSON.parse(logsJson) }), 10000, 'logs'))
+guardedExport('wailsReportLogs', (logsJson, requestId) =>
+    deliverAction(requestId, () => withTimeout(send('logs', { logs: JSON.parse(logsJson) }), 10000, 'logs'))
 );
-exports('wailsReportHealth', (healthJson, requestId) =>
-    deliver(requestId, withTimeout(send('healthReport', JSON.parse(healthJson)), 10000, 'healthReport'))
+guardedExport('wailsReportHealth', (healthJson, requestId) =>
+    deliverAction(requestId, () => withTimeout(send('healthReport', JSON.parse(healthJson)), 10000, 'healthReport'))
 );
 // Native-watch reports (see server.lua's native-watch section) — both client-relayed value changes
 // and server-side client/server mismatch alerts flow through this one export.
-exports('wailsReportNativeWatch', (payloadJson, requestId) =>
-    deliver(requestId, withTimeout(send('nativeWatch', JSON.parse(payloadJson)), 10000, 'nativeWatch'))
+guardedExport('wailsReportNativeWatch', (payloadJson, requestId) =>
+    deliverAction(requestId, () => withTimeout(send('nativeWatch', JSON.parse(payloadJson)), 10000, 'nativeWatch'))
 );
-exports('wailsBlacklist', (reason, requestId) =>
+guardedExport('wailsBlacklist', (reason, requestId) =>
     deliver(requestId, withTimeout(send('blacklist', { reason }), 10000, 'blacklist'))
 );
 // Resource integrity check (anti-crack): server.lua reads a fixed set of security-critical local
 // files and reports them here; the Panel compares against the signed release bundle it already
 // has on file and blacklists the license on any mismatch. Pure transport, no crypto here — the
 // comparison is entirely server-side against the Panel's own DB (see Panel CLAUDE.md).
-exports('wailsReportIntegrity', (payloadJson, requestId) =>
-    deliver(requestId, withTimeout(send('reportIntegrity', JSON.parse(payloadJson)), 15000, 'reportIntegrity'))
+guardedExport('wailsReportIntegrity', (payloadJson, requestId) =>
+    deliverAction(requestId, () => withTimeout(send('reportIntegrity', JSON.parse(payloadJson)), 15000, 'reportIntegrity'))
 );
 
 // Deliberately NOT using deliver()/safe() here: an invalid signature is a successful round-trip
 // (the Panel answered fine), not a rejected promise, so it needs its own { ok: false, error }
 // shape rather than safe()'s generic resolve/reject mapping — and the files must never be handed
 // to Lua unless verifyBundle() returned true.
-exports('wailsGetUpdate', (currentVersion, requestId) => {
+guardedExport('wailsGetUpdate', (currentVersion, requestId) => {
     withTimeout(send('getUpdate', { currentVersion }), 15000, 'getUpdate').then(
         (ack) => {
             try {

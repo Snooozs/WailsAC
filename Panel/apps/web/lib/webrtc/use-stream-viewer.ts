@@ -79,14 +79,25 @@ export function useStreamViewer(licenseId: string, playerId: number, enabled: bo
       setCurrentStatus("disconnected");
     }
 
+    function onStreamError(event: Event) {
+      const detail = (event as CustomEvent).detail;
+      if (detail.data.streamId !== streamIdRef.current) return;
+      console.error("[Wails/stream-viewer] client stream error:", detail.data.error);
+      setCurrentStatus("error");
+    }
+
     webrtcEvents.addEventListener("webrtc:answer", onAnswer);
     webrtcEvents.addEventListener("webrtc:ice_candidate", onIceCandidate);
     webrtcEvents.addEventListener("webrtc:stream_stopped", onStreamStopped);
+    webrtcEvents.addEventListener("webrtc:stream_error", onStreamError);
 
     async function start() {
       try {
         const { streamId, iceServers } = await api.requestStream(licenseId, playerId);
-        if (cancelled) return;
+        if (cancelled) {
+          await api.stopStream(licenseId, playerId, streamId).catch(() => {});
+          return;
+        }
         streamIdRef.current = streamId;
         log("requested stream", streamId, "iceServers:", iceServers);
 
@@ -141,6 +152,7 @@ export function useStreamViewer(licenseId: string, playerId: number, enabled: bo
       webrtcEvents.removeEventListener("webrtc:answer", onAnswer);
       webrtcEvents.removeEventListener("webrtc:ice_candidate", onIceCandidate);
       webrtcEvents.removeEventListener("webrtc:stream_stopped", onStreamStopped);
+      webrtcEvents.removeEventListener("webrtc:stream_error", onStreamError);
 
       if (streamIdRef.current) {
         api.stopStream(licenseId, playerId, streamIdRef.current).catch(() => {});

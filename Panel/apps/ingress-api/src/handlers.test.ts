@@ -30,6 +30,7 @@ const { redisMock, dbMock, publishLicenseEventMock } = vi.hoisted(() => {
       set: vi.fn(),
       get: vi.fn(),
       del: vi.fn(),
+      zrem: vi.fn(),
       publish: vi.fn(),
     },
     dbMock: {
@@ -148,15 +149,15 @@ beforeEach(() => {
 });
 
 describe("handleWebrtcClientEvent — envelope forgery (regression guard)", () => {
-  it("never lets client-controlled `data` override the envelope's type/streamId, and keeps forged fields nested", async () => {
-    // A malicious FiveM client tries to smuggle a forged `ban:deleted` event (and a forged
-    // top-level `streamId`/`banId`) inside the one field it fully controls: `data`.
+  const streamId = "550e8400-e29b-41d4-a716-446655440000";
+
+  it("rejects unrelated fields smuggled through the client-controlled data object", async () => {
     const forgedPayload = {
       eventType: "answer",
-      streamId: "s1",
+      streamId,
       data: {
+        streamId,
         type: "ban:deleted",
-        streamId: "evil",
         banId: "x",
         answer: { type: "answer", sdp: "fake-sdp" },
       },
@@ -164,37 +165,39 @@ describe("handleWebrtcClientEvent — envelope forgery (regression guard)", () =
 
     const result = await handleWebrtcClientEvent(fakeLicense, forgedPayload);
 
+    expect(result).toEqual({ ok: false, error: "invalid_body" });
+    expect(publishLicenseEventMock).not.toHaveBeenCalled();
+  });
+
+  it("publishes a strict valid answer with the server-authorized stream id", async () => {
+    const result = await handleWebrtcClientEvent(fakeLicense, {
+      eventType: "answer",
+      streamId,
+      data: { streamId, answer: { type: "answer", sdp: "fake-sdp" } },
+    });
+
     expect(result).toEqual({ ok: true });
-    expect(publishLicenseEventMock).toHaveBeenCalledTimes(1);
-
-    // publishLicenseEvent's new signature is (licenseId, type, data) — `type` is now a
-    // structurally separate, trusted parameter that a spread can never reach.
-    const [licenseId, type, data] = publishLicenseEventMock.mock.calls[0] as [string, string, Record<string, unknown>];
-    expect(licenseId).toBe("lic-1");
-
-    // The envelope's routing `type` must come from the validated top-level eventType, never from
-    // the attacker-controlled `data` blob's own (forged) `type` field.
-    expect(type).toBe("webrtc:answer");
-
-    // The trusted streamId is spread LAST into `data`, so it always wins over whatever the
-    // attacker put in `data.streamId` ("evil"). This is the exact property that breaks if
-    // `handleWebrtcClientEvent` is ever changed back to spreading client data AFTER streamId, or
-    // to passing a top-level `{ type, streamId, ...parsed.data.data }` object as a single second
-    // argument (the old shape) — either regression would let the forged fields leak into the
-    // trusted slot or resurrect a client-forgeable top-level envelope.
-    expect(data.streamId).toBe("s1");
-
-    // The forged `type`/`streamId`/`banId` fields must stay trapped as harmless, non-routing
-    // members of the third-argument object — never promoted to the 2nd `type` argument or able to
-    // override the trusted `streamId` above.
-    expect(data.type).toBe("ban:deleted"); // forged field, inert — routing came from `type` above
-    expect(data.banId).toBe("x"); // forged field, inert — never read by any handler
-    expect(data.answer).toEqual({ type: "answer", sdp: "fake-sdp" });
-    expect(data).toEqual({
-      type: "ban:deleted",
-      streamId: "s1", // overwritten by the trusted spread-last value, not the forged "evil"
-      banId: "x",
+    expect(publishLicenseEventMock).toHaveBeenCalledWith("lic-1", "webrtc:answer", {
+      streamId,
       answer: { type: "answer", sdp: "fake-sdp" },
+    });
+  });
+
+  it("removes Redis authorization state when the client terminates a stream", async () => {
+    redisMock.get.mockResolvedValueOnce(JSON.stringify({ playerId: 42 }));
+
+    const result = await handleWebrtcClientEvent(fakeLicense, {
+      eventType: "stream_error",
+      streamId,
+      data: { streamId, error: "capture_setup_failed" },
+    });
+
+    expect(result).toEqual({ ok: true });
+    expect(redisMock.del).toHaveBeenCalledWith(`license:lic-1:webrtc-stream:${streamId}`);
+    expect(redisMock.zrem).toHaveBeenCalledWith("license:lic-1:webrtc-streams:42", streamId);
+    expect(publishLicenseEventMock).toHaveBeenCalledWith("lic-1", "webrtc:stream_error", {
+      streamId,
+      error: "capture_setup_failed",
     });
   });
 });
@@ -271,8 +274,12 @@ describe("schema validation rejects malformed payloads before any DB/Redis call"
 
   it("handleWebrtcClientEvent rejects an eventType outside the client->relay enum", async () => {
     // "offer" is the browser->FiveM direction (a separate downstream channel); the FiveM client
-    // may only ever report the other four.
-    const result = await handleWebrtcClientEvent(fakeLicense, { eventType: "offer", streamId: "s1", data: {} });
+    // may only ever report the five answer/status event types.
+    const result = await handleWebrtcClientEvent(fakeLicense, {
+      eventType: "offer",
+      streamId: "550e8400-e29b-41d4-a716-446655440000",
+      data: {},
+    });
     expect(result).toEqual({ ok: false, error: "invalid_body" });
     expect(publishLicenseEventMock).not.toHaveBeenCalled();
   });
@@ -455,6 +462,7 @@ describe("Anti-Crack — isTamperError / blacklistLicense / handleBlacklist", ()
   it("does not permanently ban protocol/schema errors that can occur during a rolling deploy", () => {
     expect(isTamperError("unknown_message_type")).toBe(false);
     expect(isTamperError("invalid_body")).toBe(false);
+    expect(isTamperError("integrity_invalid_body")).toBe(true);
   });
 
   it("blacklistLicense writes isBanned plus an Anti-Crack-prefixed banReason for the given license id", async () => {
@@ -491,8 +499,11 @@ describe("Anti-Crack — isTamperError / blacklistLicense / handleBlacklist", ()
 describe("Anti-Crack - resource integrity report", () => {
   const contents = {
     "fxmanifest.lua": "manifest",
+    "stuff/client/client.lua": "client",
     "stuff/server/server.lua": "server",
     "stuff/server/ingress.js": "ingress",
+    "web/ui.html": "html",
+    "web/ui.js": "ui",
   };
   const files = Object.entries(contents).map(([path, content]) => ({ path, content }));
   const bundleFiles = Object.entries(contents).map(([path, content]) => ({
@@ -500,12 +511,18 @@ describe("Anti-Crack - resource integrity report", () => {
     contentBase64: Buffer.from(content, "utf8").toString("base64"),
   }));
 
-  it("skips safely when the reported version is real but has no bundle uploaded yet", async () => {
+  it("fails closed when the reported version exists but has no signed bundle", async () => {
     dbMock.version.findUnique.mockResolvedValue({ bundle: null });
     const result = await handleReportIntegrity(fakeLicense, { version: "0.1.1", files });
 
-    expect(result).toEqual({ ok: true, data: { verified: null } });
-    expect(dbMock.license.update).not.toHaveBeenCalled();
+    expect(result).toEqual({ ok: true, data: { verified: false } });
+    expect(dbMock.license.update).toHaveBeenCalledWith({
+      where: { id: "lic-1" },
+      data: {
+        isBanned: true,
+        banReason: 'Anti-Crack: integrity check failed: version "0.1.1" has no signed bundle',
+      },
+    });
   });
 
   // A real client only ever reports a version that was actually shipped - one with no matching
@@ -532,7 +549,7 @@ describe("Anti-Crack - resource integrity report", () => {
     dbMock.user.findUnique.mockResolvedValue({ isAdmin: true });
     const result = await handleReportIntegrity(fakeLicense, { version: "not-a-real-version", files });
 
-    expect(result).toEqual({ ok: true, data: { verified: false } });
+    expect(result).toEqual({ ok: true, data: { verified: false, exempt: true } });
     expect(dbMock.license.update).not.toHaveBeenCalled();
   });
 
@@ -572,7 +589,7 @@ describe("Anti-Crack - resource integrity report", () => {
     );
     const result = await handleReportIntegrity(fakeLicense, { version: "0.1.1", files: tampered });
 
-    expect(result).toEqual({ ok: true, data: { verified: false } });
+    expect(result).toEqual({ ok: true, data: { verified: false, exempt: true } });
     expect(dbMock.license.update).not.toHaveBeenCalled();
   });
 

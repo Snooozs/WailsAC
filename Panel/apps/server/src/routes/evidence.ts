@@ -2,7 +2,7 @@ import { Router, type Request } from "express";
 import { z } from "zod";
 import { getInternalEvidenceToken } from "@wails/crypto";
 import { EVIDENCE_CAPTURE_ID_REGEX, EVIDENCE_FILE_NAMES } from "@wails/types";
-import { getOwnedLicense } from "../lib/license-access.js";
+import { getLicenseForPermission } from "../lib/license-access.js";
 
 export const evidenceRouter = Router();
 
@@ -12,7 +12,7 @@ const INGRESS_URL = (process.env.INGRESS_URL ?? "http://localhost:3002").replace
 
 async function getAuthorizedEvidence(req: Request) {
   const licenseId = typeof req.params.id === "string" ? req.params.id : "";
-  const license = await getOwnedLicense(licenseId, req.user!);
+  const license = await getLicenseForPermission(licenseId, req.user!, "MANAGE_BANS");
   if (!license) return null;
   const captureId = captureIdSchema.safeParse(typeof req.params.captureId === "string" ? req.params.captureId : "");
   if (!captureId.success) return null;
