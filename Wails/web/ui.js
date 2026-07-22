@@ -160,11 +160,21 @@
   // =========================================================================
 
   // One low-cost capture feeds both the live spectator stream and the local evidence ring buffer.
-  // 720p10fps (raised from 360p15fps 2026-07-18 for more legible evidence footage) - always-on
-  // per-player, so this is a real cost/quality tradeoff, not a free upgrade.
-  const CAPTURE_FPS = 10;
-  const CAPTURE_WIDTH = 1280;
-  const CAPTURE_HEIGHT = 720;
+  // Baseline is 720p15fps (raised from 720p10fps 2026-07-22 per explicit request) - always-on
+  // per-player, so this is a real cost/quality tradeoff, not a free upgrade. While at least one
+  // multistream viewer is actively watching this player, quality is boosted to 1080p45fps (also
+  // 2026-07-22, explicit request) and reverted back to the baseline the moment the last viewer
+  // disconnects - not worth paying the boosted cost when nobody's actually watching.
+  const NORMAL_CAPTURE_WIDTH = 1280;
+  const NORMAL_CAPTURE_HEIGHT = 720;
+  const NORMAL_CAPTURE_FPS = 15;
+  const BOOSTED_CAPTURE_WIDTH = 1920;
+  const BOOSTED_CAPTURE_HEIGHT = 1080;
+  const BOOSTED_CAPTURE_FPS = 45;
+  let captureWidth = NORMAL_CAPTURE_WIDTH;
+  let captureHeight = NORMAL_CAPTURE_HEIGHT;
+  let captureFps = NORMAL_CAPTURE_FPS;
+  let captureBoosted = false;
   let captureCanvas = null;
   let gameView = null;
   let mediaStream = null;
@@ -274,17 +284,17 @@
     capturingPromise = (async () => {
       try {
         captureCanvas = document.createElement('canvas');
-        captureCanvas.width = CAPTURE_WIDTH;
-        captureCanvas.height = CAPTURE_HEIGHT;
+        captureCanvas.width = captureWidth;
+        captureCanvas.height = captureHeight;
         gameView = createGameView(captureCanvas);
         await sleep(500);
-        gameView.startContinuousRender(CAPTURE_FPS);
+        gameView.startContinuousRender(captureFps);
         await sleep(150);
 
         // Health-Check starten
         startHealthCheck(captureCanvas);
 
-        const stream = captureCanvas.captureStream(CAPTURE_FPS);
+        const stream = captureCanvas.captureStream(captureFps);
 
         // Validate real content actually made it through — a canvas that's still solid black or
         // solid placeholder-blue produces a tiny/empty encoded blob. Doesn't block the stream
@@ -349,12 +359,70 @@
 
   let evidenceRecorder = null;
   let evidenceMimeType = 'video/webm';
-  let evidenceChunks = [];
+  // Chunks belonging ONLY to the current recorder segment, in emission order - never a mix of two
+  // different MediaRecorder instances. WebM/MediaRecorder chunks can't be spliced across instances:
+  // only the very first `dataavailable` blob of a given instance carries the WebM/EBML container
+  // header, and every later frame in that SAME instance is inter-predicted against the frames that
+  // instance itself already produced. Naively keeping a flat sliding window of raw chunks (the
+  // first version of this ring buffer) either drops the one header blob (clip fails to open at
+  // all, confirmed 2026-07-22 - screenshot worked, clip did not) or, once fixed to keep the header,
+  // splices it directly against much-later frames the encoder never intended it to precede (clip
+  // opens but decodes into corrupted/garbled pixels after ~2s, confirmed the same day, second
+  // report - the point where playback runs out of the header blob's own few consistent frames and
+  // hits a later frame decoded against a reference frame that was never in this stream). Fix:
+  // rotate to a brand-new MediaRecorder instance every EVIDENCE_BUFFER_MS instead of filtering a
+  // flat chunk list. A capture always uses exactly one instance's chunks, so it's always a single,
+  // fully self-contained, decodable WebM - at the cost of pre-roll length varying between 0 and
+  // EVIDENCE_BUFFER_MS depending on how far into the current segment the ban happened (average
+  // ~EVIDENCE_BUFFER_MS/2), instead of always being exactly EVIDENCE_BUFFER_MS. A short-but-valid
+  // clip is a far better trade than a full-length clip that doesn't play.
+  let evidenceSegmentChunks = [];
+  let evidenceRotationTimer = null;
+  // Set for the duration of an in-flight capture (assembling + uploading video/screenshot) so the
+  // periodic rotation below never swaps out the segment a capture is actively reading from.
+  let evidenceCaptureActive = false;
   let evidenceCaptureInFlight = null;
 
   function selectEvidenceMimeType() {
     const candidates = ['video/webm;codecs=vp8', 'video/webm'];
     return candidates.find((type) => window.MediaRecorder && MediaRecorder.isTypeSupported(type)) || '';
+  }
+
+  function createEvidenceRecorderInstance(stream) {
+    evidenceSegmentChunks = [];
+    const mimeType = selectEvidenceMimeType();
+    evidenceMimeType = mimeType || 'video/webm';
+    evidenceRecorder = new MediaRecorder(stream, {
+      ...(mimeType ? { mimeType } : {}),
+      videoBitsPerSecond: EVIDENCE_VIDEO_BITS_PER_SECOND,
+    });
+    evidenceRecorder.ondataavailable = (event) => {
+      if (!event.data || event.data.size === 0) return;
+      evidenceSegmentChunks.push(event.data);
+    };
+    evidenceRecorder.onerror = (event) => console.error('[Wails] evidence recorder error:', event.error || event);
+    evidenceRecorder.start(EVIDENCE_SLICE_MS);
+  }
+
+  // Stops the current segment's recorder (if any) and starts a fresh one on the same stream, once
+  // the old one has actually finished flushing - never called while evidenceCaptureActive.
+  function rotateEvidenceSegment() {
+    if (!mediaStream) return;
+    if (!evidenceRecorder || evidenceRecorder.state === 'inactive') {
+      createEvidenceRecorderInstance(mediaStream);
+      return;
+    }
+    const finished = evidenceRecorder;
+    finished.onstop = () => createEvidenceRecorderInstance(mediaStream);
+    finished.stop();
+  }
+
+  function scheduleEvidenceRotation() {
+    if (evidenceRotationTimer) return;
+    evidenceRotationTimer = setInterval(() => {
+      if (evidenceCaptureActive) return; // never truncate a capture's own in-progress segment
+      rotateEvidenceSegment();
+    }, EVIDENCE_BUFFER_MS);
   }
 
   async function startEvidenceRecorder() {
@@ -365,22 +433,9 @@
     }
 
     const stream = await ensureCapturing();
-    const mimeType = selectEvidenceMimeType();
-    evidenceMimeType = mimeType || 'video/webm';
-    evidenceRecorder = new MediaRecorder(stream, {
-      ...(mimeType ? { mimeType } : {}),
-      videoBitsPerSecond: EVIDENCE_VIDEO_BITS_PER_SECOND,
-    });
-
-    evidenceRecorder.ondataavailable = (event) => {
-      if (!event.data || event.data.size === 0) return;
-      const now = Date.now();
-      evidenceChunks.push({ blob: event.data, recordedAt: now });
-      evidenceChunks = evidenceChunks.filter((chunk) => now - chunk.recordedAt <= EVIDENCE_BUFFER_MS);
-    };
-    evidenceRecorder.onerror = (event) => console.error('[Wails] evidence recorder error:', event.error || event);
-    evidenceRecorder.start(EVIDENCE_SLICE_MS);
-    log('evidence ring buffer started:', CAPTURE_WIDTH + 'x' + CAPTURE_HEIGHT, CAPTURE_FPS + 'fps');
+    createEvidenceRecorderInstance(stream);
+    scheduleEvidenceRotation();
+    log('evidence ring buffer started:', captureWidth + 'x' + captureHeight, captureFps + 'fps');
   }
 
   function blobToBase64(blob) {
@@ -487,43 +542,47 @@
 
   async function uploadEvidence(captureId) {
     await startEvidenceRecorder();
-    await flushEvidenceRecorder();
-    const captureRequestedAt = Date.now();
-    const preRoll = evidenceChunks
-      .filter((chunk) => captureRequestedAt - chunk.recordedAt <= EVIDENCE_BUFFER_MS)
-      .map((chunk) => chunk.blob);
-    const screenshotPromise = canvasScreenshotBlob();
-    await sleep(EVIDENCE_POST_ROLL_MS);
-    await flushEvidenceRecorder();
+    // Freeze the current segment for the whole capture: rotation is skipped while this is true, so
+    // evidenceSegmentChunks below always refers to one single, self-contained recorder instance
+    // from its own start through the end of the post-roll wait - never spliced with another.
+    evidenceCaptureActive = true;
+    try {
+      await flushEvidenceRecorder();
+      const screenshotPromise = canvasScreenshotBlob();
+      await sleep(EVIDENCE_POST_ROLL_MS);
+      await flushEvidenceRecorder();
 
-    const postRoll = evidenceChunks
-      .filter((chunk) => chunk.recordedAt > captureRequestedAt)
-      .map((chunk) => chunk.blob);
-    const buffered = [...preRoll, ...postRoll];
-    const videoBlob = new Blob(buffered, { type: evidenceMimeType });
-    if (videoBlob.size === 0 || videoBlob.size > EVIDENCE_MAX_UPLOAD_BYTES) {
-      throw new Error('evidence_clip_size_' + videoBlob.size);
+      const videoBlob = new Blob(evidenceSegmentChunks, { type: evidenceMimeType });
+      if (videoBlob.size === 0 || videoBlob.size > EVIDENCE_MAX_UPLOAD_BYTES) {
+        throw new Error('evidence_clip_size_' + videoBlob.size);
+      }
+      const screenshotBlob = await screenshotPromise;
+      if (!screenshotBlob || screenshotBlob.size === 0 || screenshotBlob.size > EVIDENCE_MAX_SCREENSHOT_BYTES) {
+        throw new Error('evidence_screenshot_size_' + (screenshotBlob ? screenshotBlob.size : 0));
+      }
+
+      evidenceLog('starting upload', captureId, 'videoBytes=' + videoBlob.size, 'screenshotBytes=' + screenshotBlob.size);
+
+      await postEvidenceUpload({ captureId, phase: 'begin', mimeType: evidenceMimeType });
+      evidenceLog('begin phase sent ok');
+
+      const totalChunks = await uploadEvidenceBlob(captureId, 'video', videoBlob);
+      const totalScreenshotChunks = await uploadEvidenceBlob(captureId, 'screenshot', screenshotBlob);
+      evidenceLog('sending finalize', 'videoChunks=' + totalChunks, 'screenshotChunks=' + totalScreenshotChunks);
+      await postEvidenceUpload({
+        captureId,
+        phase: 'finalize',
+        totalChunks,
+        totalScreenshotChunks,
+        mimeType: evidenceMimeType,
+      });
+    } finally {
+      evidenceCaptureActive = false;
+      // This segment just got used (and may now be well past EVIDENCE_BUFFER_MS long, since
+      // rotation was frozen for the whole capture) - rotate immediately so the next capture starts
+      // from a fresh, short segment instead of an already-stale, oversized one.
+      rotateEvidenceSegment();
     }
-    const screenshotBlob = await screenshotPromise;
-    if (!screenshotBlob || screenshotBlob.size === 0 || screenshotBlob.size > EVIDENCE_MAX_SCREENSHOT_BYTES) {
-      throw new Error('evidence_screenshot_size_' + (screenshotBlob ? screenshotBlob.size : 0));
-    }
-
-    evidenceLog('starting upload', captureId, 'videoBytes=' + videoBlob.size, 'screenshotBytes=' + screenshotBlob.size);
-
-    await postEvidenceUpload({ captureId, phase: 'begin', mimeType: evidenceMimeType });
-    evidenceLog('begin phase sent ok');
-
-    const totalChunks = await uploadEvidenceBlob(captureId, 'video', videoBlob);
-    const totalScreenshotChunks = await uploadEvidenceBlob(captureId, 'screenshot', screenshotBlob);
-    evidenceLog('sending finalize', 'videoChunks=' + totalChunks, 'screenshotChunks=' + totalScreenshotChunks);
-    await postEvidenceUpload({
-      captureId,
-      phase: 'finalize',
-      totalChunks,
-      totalScreenshotChunks,
-      mimeType: evidenceMimeType,
-    });
   }
 
   function captureEvidence(captureId) {
@@ -535,10 +594,11 @@
     return evidenceCaptureInFlight;
   }
 
-  function stopCapturingIfIdle() {
-    // The recorder intentionally keeps the shared capture alive even when nobody is spectating.
-    if (activeConnections.size > 0 || (evidenceRecorder && evidenceRecorder.state !== 'inactive')) return;
-
+  /** Tears down the canvas/hook/stream so a later ensureCapturing() call rebuilds them from
+   * scratch - used both when going fully idle and when switching capture quality, since the
+   * actual pixel dimensions (not just the captureStream framerate) are baked into the canvas and
+   * the WebGL hook at creation time; there's no way to resize either in place. */
+  function teardownCapture() {
     if (healthCheckInterval) {
       clearInterval(healthCheckInterval);
       healthCheckInterval = null;
@@ -560,6 +620,35 @@
     }
 
     lastHealthCheckOk = false;
+  }
+
+  /** Switches between the always-on baseline quality and the boosted quality used while at least
+   * one multistream viewer is watching. A no-op if already at the requested quality (so a second
+   * viewer connecting while already boosted doesn't needlessly rebuild capture or interrupt the
+   * evidence recorder's current segment). Otherwise tears down and rebuilds the whole capture at
+   * the new resolution/fps, then immediately moves the evidence recorder onto the fresh stream
+   * (its previous stream/track just got stopped by the teardown) rather than leaving it silently
+   * idle until the next scheduled rotation - never while a capture is actively mid-upload.
+   */
+  async function setCaptureQuality(boosted) {
+    if (captureBoosted === boosted) return ensureCapturing();
+
+    captureBoosted = boosted;
+    captureWidth = boosted ? BOOSTED_CAPTURE_WIDTH : NORMAL_CAPTURE_WIDTH;
+    captureHeight = boosted ? BOOSTED_CAPTURE_HEIGHT : NORMAL_CAPTURE_HEIGHT;
+    captureFps = boosted ? BOOSTED_CAPTURE_FPS : NORMAL_CAPTURE_FPS;
+    log('capture quality ->', boosted ? '1080p45fps (boosted, viewer watching)' : '720p15fps (normal baseline)');
+
+    teardownCapture();
+    const stream = await ensureCapturing();
+    if (!evidenceCaptureActive) rotateEvidenceSegment();
+    return stream;
+  }
+
+  function stopCapturingIfIdle() {
+    // The recorder intentionally keeps the shared capture alive even when nobody is spectating.
+    if (activeConnections.size > 0 || (evidenceRecorder && evidenceRecorder.state !== 'inactive')) return;
+    teardownCapture();
   }
 
   // =========================================================================
@@ -651,7 +740,7 @@
     const params = sender.getParameters();
     if (!params.encodings || params.encodings.length === 0) params.encodings = [{}];
     params.encodings[0].maxBitrate = 600000;
-    params.encodings[0].maxFramerate = CAPTURE_FPS;
+    params.encodings[0].maxFramerate = captureFps;
     params.encodings[0].scaleResolutionDownBy = 1.0;
     sender.setParameters(params).catch((err) => console.warn('[Wails] setParameters failed:', err));
 
@@ -663,7 +752,7 @@
     log('start_stream for', streamId, '- warming up capture');
 
     try {
-      await ensureCapturing();
+      await setCaptureQuality(true);
     } catch (err) {
       console.error('[Wails] Failed to warm up capture for start_stream:', err);
       sendToClientScript('stream_error', {
@@ -680,7 +769,7 @@
     log('webrtc_offer received for', streamId, 'sdp type:', offer && offer.type);
 
     try {
-      const stream = await ensureCapturing();
+      const stream = await setCaptureQuality(true);
       log('capture ready, video tracks on stream:', stream.getVideoTracks().length);
 
       const pc = createPeerConnection(streamId, streamIceServers.get(streamId));
@@ -745,6 +834,11 @@
       reason: reason || 'stopped',
     });
 
+    // Last viewer gone - drop back to the normal, always-on quality rather than keep paying for
+    // the boosted resolution/framerate with nobody watching.
+    if (activeConnections.size === 0) {
+      setCaptureQuality(false).catch((err) => console.error('[Wails] Failed to restore normal capture quality:', err));
+    }
     stopCapturingIfIdle();
   }
 

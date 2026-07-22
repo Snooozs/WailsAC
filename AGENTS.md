@@ -493,6 +493,35 @@ KEINE Vertrauensgrenze – der Client kennt sein eigenes Token). Die Härtung si
   "0.2.0"` — Resource-Version 0.2.0 wurde nie als `VersionBundle` im Panel registriert; aktuell
   folgenlos (admin-owned Lizenz, "dev testing assumed"), aber vor echtem Kunden-Rollout auf 0.2.0
   nachzuholen.
+  **Dritter Bug in derselben Kette, gefunden nach dem ersten erfolgreichen Live-Upload
+  (2026-07-22 von Claude, direkt danach):** Screenshot kam im Panel korrekt an, das Video ließ sich
+  aber nicht abspielen. Ursache: `web/ui.js`s Ring-Buffer hält nur die letzten `EVIDENCE_BUFFER_MS`
+  (3s) an MediaRecorder-Chunks — der WebM/EBML-Container-Header steckt aber ausschließlich im
+  allerersten `dataavailable`-Blob einer Recorder-Instanz, jeder spätere Blob ist nur ein
+  kopfloses Cluster-Fragment. Der Sliding-Window-Filter wirft diesen Header-Blob schon nach den
+  ersten paar Sekunden jeder Session weg. Fix: der erste Blob pro Recorder-Instanz wird jetzt
+  separat und dauerhaft gehalten (`evidenceHeaderChunk`) und beim Zusammensetzen des Clips immer
+  vorangestellt. Rein clientseitig (`ui.js`), kein Server-/Ingress-Change nötig.
+  **Vierter Bug, direkt danach entdeckt (2026-07-22 von Claude, live vom User getestet):** der
+  Header-Fix behob "Video öffnet gar nicht", produzierte aber ein neues Symptom — erste ~2s
+  sauber, danach Blockartefakte/Rauschen. Ursache: der Header-Blob enthält auch die ersten paar
+  echten Frames der Session; direkt dahinter folgten preRoll/postRoll-Chunks von viel später —
+  für VP8 (Inter-Frame-codiert) fehlen dazwischen die Referenzframes, gegen die spätere Frames
+  prädiziert wurden. Fix: kein Sliding-Window aus rohen Chunks mehr, sondern Rotation ganzer
+  `MediaRecorder`-Instanzen alle `EVIDENCE_BUFFER_MS` (`rotateEvidenceSegment()`/
+  `evidenceSegmentChunks`) — ein Capture nutzt immer genau eine in sich geschlossene Instanz.
+  Rotation pausiert während eines Captures (`evidenceCaptureActive`). Trade-off: Vorlauf jetzt
+  0–3s (Schnitt ~1,5s) statt garantiert exakt 3s. Noch nicht erneut getestet.
+- **Capture-Qualität dynamisch je nach Multistream-Zuschauern (2026-07-22 von Claude).**
+  `web/ui.js`s gemeinsame Capture (Evidence + Spectate teilen dieselbe Canvas/GameView/
+  `MediaStream`) läuft standardmäßig mit 720p15fps, schaltet auf 1080p45fps hoch sobald
+  mindestens ein Multistream-Zuschauer verbunden ist, zurück sobald der letzte geht. Auflösung
+  lässt sich nicht live ändern (Canvas-Maße + WebGL-Hook sind fest an Erzeugungszeit gebunden) —
+  `setCaptureQuality()` reißt bei einem echten Wechsel Canvas/GameView/Stream ab
+  (`teardownCapture()`) und baut über `ensureCapturing()` neu auf; bei einem No-op (gewünschte
+  Qualität schon aktiv) bleibt die laufende Evidence-Session ungestört. Bei einem echten Wechsel
+  hängt sich der Evidence-Recorder sofort um (`rotateEvidenceSegment()`), außer während eines
+  laufenden Captures. Noch nicht live getestet.
 - **Kein allgemeines Evidence-/Validator-Gate vor Gameplay-Reports.** Ein bekannter, aktivierter
   Detection-Typ mit gültigem Token läuft direkt in `reportAndBanPlayer`. Der am 2026-07-22
   zurückgerollte Versuch mit einer leeren `Wails.DetectionValidators`-Registry unterdrückte sonst

@@ -517,6 +517,50 @@ KEINE Vertrauensgrenze – der Client kennt sein eigenes Token). Die Härtung si
   ... unknown version "0.2.0"` — Resource-Version 0.2.0 wurde nie als `VersionBundle` im Panel
   registriert; aktuell folgenlos, weil die betroffene Lizenz admin-owned ist ("dev testing
   assumed"), aber sollte vor einem echten Kunden-Rollout auf 0.2.0 nachgeholt werden.
+  **Dritter Bug in derselben Kette, gefunden nach dem ersten erfolgreichen Live-Upload
+  (2026-07-22, direkt danach):** Screenshot kam im Panel korrekt an, das Video ließ sich aber nicht
+  abspielen. Ursache: `web/ui.js`s Ring-Buffer hält nur die letzten `EVIDENCE_BUFFER_MS` (3s) an
+  MediaRecorder-Chunks — der WebM/EBML-Container-Header (Segment-Info + Track-Metadata) steckt
+  aber ausschließlich im ALLERERSTEN `dataavailable`-Blob einer Recorder-Instanz, jeder spätere
+  Blob ist nur ein kopfloses Cluster-Fragment. Der Sliding-Window-Filter wirft diesen einen
+  Header-Blob also schon nach den ersten paar Sekunden jeder Session weg — jeder danach gebaute
+  Clip ist ein WebM ohne gültigen Header und kann von keinem `<video>`-Element geparst werden.
+  Fix: der erste Blob pro Recorder-Instanz wird jetzt separat und dauerhaft gehalten
+  (`evidenceHeaderChunk`, außerhalb des Sliding-Windows, pro `startEvidenceRecorder()`-Aufruf neu
+  gesetzt) und beim Zusammensetzen des Clips immer vorangestellt. Rein clientseitig (`ui.js`),
+  kein Server-/Ingress-Change nötig — Transport/Storage/Serving waren zu diesem Zeitpunkt bereits
+  bestätigt funktionsfähig (Screenshot lief ja durch).
+  **Vierter Bug, direkt danach entdeckt (2026-07-22, live getestet vom User):** der Header-Fix
+  oben behob "Video öffnet gar nicht", produzierte aber ein neues Symptom — die ersten ~2 Sekunden
+  spielen sauber, danach zerfällt das Bild in Blockartefakte/Rauschen. Ursache: der vorangestellte
+  Header-Blob enthält nicht NUR den Container-Header, sondern auch die ersten paar tatsächlichen
+  Frames der Session (Timeslice-Output). Direkt dahinter folgten preRoll/postRoll-Chunks von
+  Sekunden bis Minuten SPÄTER in der Session — für ein Inter-Frame-codiertes Format (VP8) sind
+  spätere Frames gegen Referenzframes prädiziert, die in diesem zusammengestückelten Stream nie
+  vorkamen (die dazwischenliegenden Chunks wurden ja absichtlich verworfen). Decoder spielt die
+  paar konsistenten Frames aus dem Header-Blob ab, danach kippt das Bild, sobald ein Frame gegen
+  eine fehlende Referenz decodiert wird. Echter Fix: kein Sliding-Window aus rohen Chunks mehr,
+  sondern Rotation ganzer `MediaRecorder`-Instanzen alle `EVIDENCE_BUFFER_MS`
+  (`rotateEvidenceSegment()`/`evidenceSegmentChunks` in `ui.js`) — ein Capture nutzt IMMER genau
+  eine einzige, in sich geschlossene Instanz (eigener Header, keine fremden Referenzframes), nie
+  eine Mischung. Rotation wird während eines laufenden Captures pausiert (`evidenceCaptureActive`)
+  und läuft danach sofort nach, damit das nächste Capture nicht auf einem bereits überlangen
+  Segment sitzt. Trade-off bewusst in Kauf genommen: Vorlauf ist jetzt 0–3s (im Schnitt ~1,5s)
+  statt garantiert exakt 3s — ein kurzer, aber garantiert abspielbarer Clip schlägt einen
+  vollständigen, aber korrupten. Noch nicht vom User erneut getestet.
+- **Capture-Qualität dynamisch je nach Multistream-Zuschauern (2026-07-22).** `web/ui.js`s
+  gemeinsame Capture (Evidence + Spectate teilen dieselbe Canvas/GameView/`MediaStream`) läuft
+  standardmäßig mit 720p15fps. Sobald mindestens ein Multistream-Zuschauer verbunden ist
+  (`activeConnections.size > 0`), wird auf 1080p45fps hochgeschaltet; sobald der letzte
+  Zuschauer geht, sofort zurück auf 720p15fps. Da die Pixel-Maße der Canvas (nicht nur die
+  `captureStream`-Framerate) fest in Canvas-Erzeugung und WebGL-Hook eingebrannt sind, lässt sich
+  die Auflösung nicht live ändern — `setCaptureQuality()` reißt bei einem Wechsel Canvas/GameView/
+  Stream komplett ab (`teardownCapture()`) und baut sie über `ensureCapturing()` neu auf. Ist ein
+  Wechsel ein No-op (bereits in der gewünschten Qualität, z.B. zweiter Zuschauer während schon
+  hochgeschaltet ist), wird nichts abgerissen — insbesondere wird die laufende Evidence-Recording-
+  Session dadurch nicht gestört. Bei einem echten Wechsel wird der Evidence-Recorder sofort auf
+  den neuen Stream umgehängt (`rotateEvidenceSegment()`), außer ein Capture läuft gerade
+  (`evidenceCaptureActive`). Noch nicht live getestet.
 - **Kein allgemeines Evidence-/Validator-Gate vor Gameplay-Reports.** Ein bekannter, aktivierter
   Detection-Typ mit gültigem Token läuft direkt in `reportAndBanPlayer`. Der am 2026-07-22
   zurückgerollte Versuch mit einer leeren `Wails.DetectionValidators`-Registry unterdrückte sonst
