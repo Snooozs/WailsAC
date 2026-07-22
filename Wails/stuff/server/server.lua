@@ -2,7 +2,7 @@
 -- Wails Anticheat — SERVER (fused)
 -- Order: main → live-state → webrtc → console. The main block MUST run first
 -- run (defines Wails.CallIngress / Wails.Ingress, which all other blocks use).
--- Runs AFTER ingress.js (see fxmanifest.lua), which provides the exports.
+-- Runs AFTER ingress.js (see fxmanifest.lua), which provides auth + secure-transport exports.
 -- Ehemals: stuff/server/{main,live-state,webrtc,console}.lua.
 -- =============================================================================
 
@@ -12,7 +12,8 @@ local resourceName = GetCurrentResourceName()
 local WAILS_VERSION = GetResourceMetadata(resourceName, 'version', 0) -- single source of truth: fxmanifest.lua's version field, not a separate config
 local HEARTBEAT_INTERVAL_MS = 15000
 
-local sessionTokens = {} -- [playerSrc] = token, required on every detection report event
+local sessionTokens = {} -- [playerSrc] = private session-ready marker/token issued with wails:init
+local transportWatch = {} -- [playerSrc] = server-owned encrypted carrier liveness state
 local clientLiveState = {} -- [playerSrc] = display-only client telemetry; never used for detections
 local pendingEvidenceCaptures = {} -- [playerSrc] = { captureId, promise }; cleared on completion/timeout/drop
 local detectionConfig = {} -- nothing enabled until the Panel says otherwise via connect() below — no local defaults
@@ -153,6 +154,7 @@ local RATE_LIMITS = {
     webrtc = { burst = 60, window = 10000 }, -- trickle ICE legitimately emits dozens during setup
     nativewatch = { burst = 60, window = 10000 }, -- ~6/s sustained, margin over the ~4/s client report cadence
     livestate = { burst = 12, window = 10000 }, -- one display-only snapshot per second
+    transport = { burst = 12, window = 10000 }, -- challenge ACKs are normally far below this
     -- A max-size capture (8MB / 4KB chunks, see Wails/web/ui.js) is ~2048 chunk events plus
     -- begin+finalize — comfortably below burst so a single capture never gets chunk-dropped
     -- mid-upload (a dropped chunk desyncs ingress-api's sequential chunkIndex bookkeeping and
@@ -577,7 +579,10 @@ end
 -- A genuine install only ever ships exactly these server_scripts/client_scripts - an extra entry
 -- means a patch file is being loaded alongside this resource's own code. The old project's
 -- CheckStartedFiles checked both metadata keys; the first pass here only ported server_script.
-local ALLOWED_SERVER_SCRIPTS = { ['stuff/server/ingress.js'] = true, ['stuff/server/server.lua'] = true }
+local ALLOWED_SERVER_SCRIPTS = {
+    ['stuff/server/ingress.js'] = true,
+    ['stuff/server/server.lua'] = true,
+}
 local ALLOWED_CLIENT_SCRIPTS = { ['stuff/client/client.lua'] = true }
 
 local function checkResourceScriptAllowList(metadataKey, allowList)
@@ -956,7 +961,13 @@ end
 -- here on purpose: the ban decision is made server-side against the Panel's own DB, never trusted
 -- to the client.
 -- ---------------------------------------------------------------------------
-local INTEGRITY_CHECK_FILES = { 'fxmanifest.lua', 'stuff/server/server.lua', 'stuff/server/ingress.js' }
+local INTEGRITY_CHECK_FILES = {
+    'fxmanifest.lua',
+    'stuff/server/server.lua',
+    'stuff/server/ingress.js',
+    'stuff/client/client.lua',
+    'web/secure-transport.js',
+}
 
 local function verifyIntegrity()
     local files = {}
@@ -1236,15 +1247,14 @@ CreateThread(function()
 end)
 
 -- ---------------------------------------------------------------------------
--- Session tokens (client must echo this back on every detection report — cheap
--- protection against a client directly firing forged "ban" events; the real
--- security boundary is still server-side validation before punishing anyone)
+-- Per-player bootstrap/session marker. Normal reports are authenticated by ingress.js's
+-- per-player AES-GCM session rather than echoing this token in a static network event. Keeping the
+-- marker server-side gives the Lua dispatcher a cheap "init completed for this source" gate.
 -- ---------------------------------------------------------------------------
 -- Seed the PRNG once from a mix of clocks so per-player session tokens aren't a fixed sequence
 -- across restarts. GetGameTimer() is 0 at server start (documented pitfall), so it's deliberately
--- NOT used here — os.time()/os.clock() vary per boot. The token is defense-in-depth, not the trust
--- boundary (the real one is server-authoritative `source`), but a seeded PRNG still beats the
--- default fixed seed.
+-- NOT used here — os.time()/os.clock() vary per boot. This token is only bootstrap state; the
+-- cryptographic transport secret itself comes from Node's CSPRNG in ingress.js.
 math.randomseed(math.floor((os.clock() * 1000000) % 2147483647) + os.time())
 
 local function generateToken()
@@ -1257,11 +1267,70 @@ local function generateToken()
     return table.concat(parts)
 end
 
-local function sendClientInit(src)
+-- Transport liveness is a server-owned anti-bypass signal, not a gameplay detection. A single
+-- timeout can be a hitch or packet loss, so punishment only happens after three consecutive
+-- unanswered challenges. The grace window also covers initial client resource startup.
+local TRANSPORT_STARTUP_GRACE_MS = 15000
+local TRANSPORT_INIT_TIMEOUT_MS = 30000
+local TRANSPORT_ACK_TIMEOUT_MS = 10000
+local TRANSPORT_MAX_CONSECUTIVE_MISSES = 3
+local TRANSPORT_LOOP_INTERVAL_MS = 2000
+local TRANSPORT_MIN_CHALLENGE_DELAY_MS = 4000
+local TRANSPORT_MAX_CHALLENGE_DELAY_MS = 9000
+
+local function sendSecureControl(src, messageType, payload, lane)
+    local state = transportWatch[src]
+    if not state or not state.ready or state.banning or type(messageType) ~= 'string' or type(payload) ~= 'table' then
+        return false
+    end
+
+    local payloadOk, payloadJson = pcall(json.encode, payload)
+    if not payloadOk then return false end
+    local laneIndex = tonumber(lane) or math.random(1, 3)
+    if laneIndex < 1 or laneIndex > 3 or laneIndex % 1 ~= 0 then return false end
+
+    local callOk, sent = pcall(function()
+        return ingress():wailsTransportSendControl(src, messageType, payloadJson, laneIndex)
+    end)
+    return callOk and sent == true
+end
+
+local function newTransportWatchState()
+    local now = GetGameTimer()
+    return {
+        pendingNonce = nil,
+        pendingChallengeId = nil,
+        pendingLane = nil,
+        sentAt = 0,
+        missesByLane = { 0, 0, 0 },
+        consecutiveMisses = 0,
+        nextLane = 1,
+        nextChallengeAt = now + TRANSPORT_STARTUP_GRACE_MS,
+        graceUntil = now + TRANSPORT_STARTUP_GRACE_MS,
+        initDeadline = now + TRANSPORT_INIT_TIMEOUT_MS,
+        ready = false,
+        heartbeatVerified = false,
+        banning = false,
+    }
+end
+
+local function sendClientInit(src, rotateToken)
     if not src or GetPlayerName(src) == nil then return end
-    local token = generateToken()
-    sessionTokens[src] = token
-    TriggerClientEvent('wails:init', src, token, detectionConfig)
+    local token = sessionTokens[src]
+    if rotateToken or not token then
+        token = generateToken()
+        sessionTokens[src] = token
+        transportWatch[src] = newTransportWatchState()
+        ingress():wailsTransportDestroySession(src)
+    elseif not transportWatch[src] then
+        transportWatch[src] = newTransportWatchState()
+    end
+    local transportConfigJson = ingress():wailsTransportCreateSession(src)
+    if type(transportConfigJson) ~= 'string' then
+        DropPlayer(src, '[Wails Anticheat] Secure transport initialization failed. Please reconnect shortly.')
+        return
+    end
+    TriggerClientEvent('wails:init', src, token, detectionConfig, transportConfigJson)
 end
 
 -- Ban enforcement at the door: reject a connecting player whose any identifier is in the cached
@@ -1299,7 +1368,7 @@ end)
 AddEventHandler('playerJoining', function()
     local src = source
     if protectionGateOpen and ingress():wailsIsConnected() then
-        sendClientInit(src)
+        sendClientInit(src, true)
     else
         DropPlayer(src, '[Wails Anticheat] Server protection is temporarily unavailable. Please reconnect shortly.')
     end
@@ -1314,7 +1383,9 @@ RegisterNetEvent('wails:requestInit')
 AddEventHandler('wails:requestInit', function()
     local src = source
     if protectionGateOpen and ingress():wailsIsConnected() then
-        sendClientInit(src)
+        -- Re-use an already-issued token. Rotating on every request creates a race where an old
+        -- in-flight detection/ACK arrives after the server invalidated it.
+        sendClientInit(src, false)
     else
         DropPlayer(src, '[Wails Anticheat] Server protection is temporarily unavailable. Please reconnect shortly.')
     end
@@ -1323,6 +1394,8 @@ end)
 AddEventHandler('playerDropped', function()
     local src = source
     sessionTokens[src] = nil
+    transportWatch[src] = nil
+    ingress():wailsTransportDestroySession(src)
     clientLiveState[src] = nil
     local pendingCapture = pendingEvidenceCaptures[src]
     pendingEvidenceCaptures[src] = nil
@@ -1350,10 +1423,14 @@ local function requestBanEvidence(src, detectionType, reason)
         reason = reason,
     }
     pendingEvidenceCaptures[src] = capture
-    TriggerClientEvent('wails:evidence:capture', src, capture.captureId)
+    if not sendSecureControl(src, 'evidence_capture', { captureId = capture.captureId }) then
+        pendingEvidenceCaptures[src] = nil
+        logDev('failed to send encrypted evidence capture request to ' .. tostring(src))
+        return nil
+    end
 
     -- Must stay comfortably longer than the finalize phase's own 15000ms ingress timeout (see
-    -- wails:evidence:upload's 'finalize' branch) plus room for begin+all chunks to land first —
+    -- handleSecureEvidenceUpload's 'finalize' branch) plus room for begin+all chunks to land first —
     -- otherwise this fires before a legitimately-slow-but-successful capture finishes, and
     -- `pendingEvidenceCaptures[src]` gets cleared out from under EVERY later phase of that
     -- capture (begin/chunk/finalize all key off this same entry), silently black-holing the
@@ -1453,6 +1530,223 @@ local function reportAndBanPlayer(src, detectionType, reason, dropIfOffline)
     end
 end
 
+local function nextTransportChallengeDelay()
+    return math.random(TRANSPORT_MIN_CHALLENGE_DELAY_MS, TRANSPORT_MAX_CHALLENGE_DELAY_MS)
+end
+
+local function clearPendingTransportChallenge(state)
+    state.pendingNonce = nil
+    state.pendingChallengeId = nil
+    state.pendingLane = nil
+    state.sentAt = 0
+end
+
+local function scheduleTransportTamperBan(src, state, reason)
+    if state.banning then return end
+    state.banning = true
+    CreateThread(function()
+        reportAndBanPlayer(src, 'AntiCheatTamper', reason, true)
+        Wait(TRANSPORT_ACK_TIMEOUT_MS)
+        if transportWatch[src] == state and GetPlayerName(src) ~= nil then
+            state.banning = false
+            state.nextChallengeAt = GetGameTimer() + 1000
+        end
+    end)
+end
+
+local function handleSecureTransportReady(src)
+    local state = transportWatch[src]
+    if not state or state.banning then return end
+    local wasReady = state.ready
+    if not wasReady then
+        state.ready = true
+        state.initDeadline = 0
+        state.missesByLane = { 0, 0, 0 }
+        state.consecutiveMisses = 0
+        if state.nextChallengeAt < GetGameTimer() then
+            state.nextChallengeAt = GetGameTimer() + 1000
+        end
+        logOk(('secure transport ready for %s'):format(GetPlayerName(src) or ('#' .. tostring(src))))
+    end
+end
+
+local function handleSecureHeartbeatAck(src, body, meta)
+    local state = transportWatch[src]
+    if not state or state.banning or not state.pendingNonce then return end
+    if not allowRequest(src, 'transport') then return end
+
+    if type(body) ~= 'table'
+        or type(meta) ~= 'table'
+        or body.nonce ~= state.pendingNonce
+        or body.challengeId ~= state.pendingChallengeId
+        or tonumber(meta.lane) ~= state.pendingLane
+    then
+        scheduleTransportTamperBan(src, state, 'Encrypted heartbeat response did not match its server challenge')
+        return
+    end
+
+    if body.probeOk ~= true then
+        scheduleTransportTamperBan(src, state, 'Client integrity probes failed during encrypted heartbeat')
+        return
+    end
+
+    local lane = state.pendingLane
+    local wasHeartbeatVerified = state.heartbeatVerified
+    state.missesByLane[lane] = 0
+    state.consecutiveMisses = 0
+    clearPendingTransportChallenge(state)
+    state.ready = true
+    state.heartbeatVerified = true
+    state.nextChallengeAt = GetGameTimer() + nextTransportChallengeDelay()
+    if not wasHeartbeatVerified then
+        logOk(('secure transport heartbeat verified for %s'):format(GetPlayerName(src) or ('#' .. tostring(src))))
+    end
+end
+
+AddEventHandler('wails:transport:v2:violation', function(src, reason, detail)
+    src = tonumber(src)
+    if not src or GetPlayerName(src) == nil then return end
+    local state = transportWatch[src]
+    if not state then return end
+    logDev(('secure transport violation src=%s reason=%s detail=%s'):format(src, tostring(reason), tostring(detail)))
+    scheduleTransportTamperBan(src, state, 'Encrypted anticheat transport integrity violation: ' .. tostring(reason))
+end)
+
+-- Every challenge and every real report uses the same opaque AES-GCM carrier lanes. A hook at the
+-- TriggerServerEvent layer cannot allow heartbeat traffic while identifying reportDetection by
+-- name, because the message kind exists only inside the authenticated ciphertext.
+CreateThread(function()
+    while true do
+        Wait(TRANSPORT_LOOP_INTERVAL_MS)
+        local now = GetGameTimer()
+
+        if not protectionGateOpen then
+            -- An ingress outage is not evidence of a compromised client. Pause and grant a fresh
+            -- startup window so reconnecting the protection service cannot create false bans.
+            for _, state in pairs(transportWatch) do
+                clearPendingTransportChallenge(state)
+                state.missesByLane = { 0, 0, 0 }
+                state.consecutiveMisses = 0
+                state.graceUntil = now + TRANSPORT_STARTUP_GRACE_MS
+                state.nextChallengeAt = state.graceUntil
+                if not state.ready then state.initDeadline = now + TRANSPORT_INIT_TIMEOUT_MS end
+                state.banning = false
+            end
+        else
+            -- Covers resource restarts: playerJoining does not fire again for players who were
+            -- already connected when Wails restarted, so the server proactively initializes them.
+            for _, playerId in ipairs(GetPlayers()) do
+                local src = tonumber(playerId)
+                if src and not sessionTokens[src] then
+                    sendClientInit(src, true)
+                end
+            end
+
+            for src in pairs(sessionTokens) do
+                if GetPlayerName(src) == nil then
+                    sessionTokens[src] = nil
+                    transportWatch[src] = nil
+                    ingress():wailsTransportDestroySession(src)
+                else
+                    local state = transportWatch[src]
+                    if not state then
+                        state = newTransportWatchState()
+                        transportWatch[src] = state
+                    end
+
+                    if not state.banning and not state.ready then
+                        -- A client that never completed WebCrypto/NUI bootstrap is unprotected, but
+                        -- it is not evidence of cheating: CEF compatibility or a startup race can
+                        -- cause the same symptom. Fail closed by disconnecting, never by recording
+                        -- a ban. Once transport_ready was received, the heartbeat policy below owns
+                        -- subsequent liveness failures.
+                        if now >= state.initDeadline then
+                            state.banning = true
+                            DropPlayer(src, '[Wails Anticheat] Secure transport could not initialize. Please reconnect.')
+                        end
+                    elseif not state.banning and now >= state.graceUntil then
+                        if state.pendingNonce and (now - state.sentAt) >= TRANSPORT_ACK_TIMEOUT_MS then
+                            local missedLane = state.pendingLane
+                            clearPendingTransportChallenge(state)
+                            state.missesByLane[missedLane] = state.missesByLane[missedLane] + 1
+                            state.consecutiveMisses = state.consecutiveMisses + 1
+                            state.nextChallengeAt = now + nextTransportChallengeDelay()
+
+                            if state.consecutiveMisses >= TRANSPORT_MAX_CONSECUTIVE_MISSES
+                                or state.missesByLane[missedLane] >= TRANSPORT_MAX_CONSECUTIVE_MISSES
+                            then
+                                local failureReason
+                                if state.missesByLane[missedLane] >= TRANSPORT_MAX_CONSECUTIVE_MISSES then
+                                    failureReason = ('Encrypted anticheat carrier lane %d failed three challenges'):format(missedLane)
+                                else
+                                    failureReason = ('Encrypted anticheat transport failed three consecutive challenges (last lane %d)'):format(missedLane)
+                                end
+
+                                if GetPlayerPing(src) and GetPlayerPing(src) > 0 and state.heartbeatVerified then
+                                    scheduleTransportTamperBan(
+                                        src,
+                                        state,
+                                        failureReason
+                                    )
+                                else
+                                    state.banning = true
+                                    if not state.heartbeatVerified then
+                                        logWarn(('Secure transport never completed a heartbeat roundtrip for %s: %s'):format(
+                                            GetPlayerName(src) or ('#' .. tostring(src)),
+                                            failureReason
+                                        ))
+                                        DropPlayer(src, '[Wails Anticheat] Secure transport verification failed. Please reconnect.')
+                                    else
+                                        DropPlayer(src, '[Wails Anticheat] Secure transport became unavailable. Please reconnect.')
+                                    end
+                                end
+                            end
+                        end
+
+                        if not state.banning and not state.pendingNonce and now >= state.nextChallengeAt then
+                            local lane = state.nextLane
+                            local nonce = generateToken()
+                            local challengeId = generateToken()
+                            local payload = {
+                                nonce = nonce,
+                                challengeId = challengeId,
+                                lane = lane,
+                            }
+                            local sendOk = sendSecureControl(src, 'heartbeat_challenge', payload, lane)
+
+                            if sendOk then
+                                state.pendingNonce = nonce
+                                state.pendingChallengeId = challengeId
+                                state.pendingLane = lane
+                                state.sentAt = now
+                                state.nextLane = (lane % 3) + 1
+                            else
+                                logDev('failed to issue encrypted transport challenge to ' .. tostring(src))
+                                state.nextChallengeAt = now + 5000
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+end)
+
+-- Browser-side WebCrypto initialization failures are compatibility/startup failures, not proof of
+-- tampering. This diagnostic path only allows a client to disconnect itself; suppressing it does
+-- not bypass protection because the server-owned initDeadline above independently fails closed.
+RegisterNetEvent('wails:transportInitFailed')
+AddEventHandler('wails:transportInitFailed', function(code, detail)
+    local src = source
+    local state = transportWatch[src]
+    if not state or state.ready or state.banning then return end
+    state.banning = true
+    logWarn(('Secure client transport failed to initialize for %s: %s (%s)'):format(
+        tostring(src), tostring(code), tostring(detail)
+    ))
+    DropPlayer(src, '[Wails Anticheat] Secure transport initialization failed. Please reconnect.')
+end)
+
 --- A detectionType is "known" iff the Panel-delivered config (the authoritative source, also
 --- echoed to the client at wails:init) contains it. This replaces a second hardcoded copy of the
 --- toggle list, whose drift would turn a newly-added Panel type into a false-positive tamper ban.
@@ -1460,15 +1754,9 @@ local function isKnownDetectionType(detectionType)
     return type(detectionType) == 'string' and detectionConfig[detectionType] ~= nil
 end
 
-RegisterServerEvent('wails:reportDetection')
-AddEventHandler('wails:reportDetection', function(token, detectionType, reason)
-    local src = source
-
-    if sessionTokens[src] ~= token then
-        logDev('rejected detection report from ' .. src .. ': bad session token')
-        return
-    end
-
+local function handleSecureDetectionReport(src, body)
+    local detectionType = body.detectionType
+    local reason = body.reason
     if not allowRequest(src, 'detection') then
         logDev('rate-limited detection report from ' .. src)
         return
@@ -1482,7 +1770,7 @@ AddEventHandler('wails:reportDetection', function(token, detectionType, reason)
             return
         end
 
-        -- Config IS loaded and this type isn't in it: a valid token was used to report a type the
+        -- Config IS loaded and this type isn't in it: a valid encrypted session reported a type the
         -- legit client would never send — forged protocol. Ban via the server-generated
         -- AntiCheatTamper path; the forged detectionType goes into the reason but is clamped by
         -- sanitizeReason inside reportAndBanPlayer, so it can't blow up length or smuggle a blob.
@@ -1490,13 +1778,47 @@ AddEventHandler('wails:reportDetection', function(token, detectionType, reason)
         reportAndBanPlayer(
             src,
             'AntiCheatTamper',
-            ('Forged detection report: unknown detectionType "%s" sent with a valid session token'):format(tostring(detectionType)),
+            ('Forged detection report: unknown detectionType "%s" sent over a valid secure session'):format(tostring(detectionType)),
             true
         )
         return
     end
 
     reportAndBanPlayer(src, detectionType, reason)
+end
+
+local secureMessageHandlers = {
+    transport_ready = function(src)
+        handleSecureTransportReady(src)
+    end,
+    heartbeat_ack = function(src, body, meta)
+        handleSecureHeartbeatAck(src, body, meta)
+    end,
+    detection_report = function(src, body)
+        handleSecureDetectionReport(src, body)
+    end,
+}
+
+AddEventHandler('wails:transport:v2:message', function(src, messageType, bodyJson, metaJson)
+    src = tonumber(src)
+    if not src or GetPlayerName(src) == nil or not sessionTokens[src] then return end
+    if type(messageType) ~= 'string' or type(bodyJson) ~= 'string' or type(metaJson) ~= 'string' then return end
+
+    local bodyOk, body = pcall(json.decode, bodyJson)
+    local metaOk, meta = pcall(json.decode, metaJson)
+    if not bodyOk or type(body) ~= 'table' or not metaOk or type(meta) ~= 'table' then
+        local state = transportWatch[src]
+        if state then scheduleTransportTamperBan(src, state, 'Secure transport delivered an invalid internal message') end
+        return
+    end
+
+    local handler = secureMessageHandlers[messageType]
+    if not handler then
+        local state = transportWatch[src]
+        if state then scheduleTransportTamperBan(src, state, 'Secure transport delivered an unknown message type') end
+        return
+    end
+    handler(src, body, meta)
 end)
 
 -- Fired by the client invoker block when the core Lua environment (setmetatable/pairs/etc.) is
@@ -1770,27 +2092,19 @@ end
 -- NUI -> client -> server evidence relay. Every phase must match a capture the server itself
 -- initiated for this exact source; a client can never upload arbitrary evidence for another
 -- player or attach a clip to a ban of its choosing.
-RegisterServerEvent('wails:evidence:upload')
-AddEventHandler('wails:evidence:upload', function(token, evidenceJson)
-    local src = source
-
+local function handleSecureEvidenceUpload(src, data)
     -- Diagnostic only (temporary, DEV is currently true): every previous early-return in this
     -- handler failed completely silently (no log on either side) - client.lua's NUI callback acks
     -- the browser immediately after firing TriggerServerEvent, regardless of whether THIS handler
     -- ever runs or what it decides, so a client-side "ack ok" proves nothing about server receipt.
     -- Logging every rejection path here is what actually tells us where a capture is really dying.
-    if sessionTokens[src] ~= token then
-        logDev('evidence upload REJECTED src=' .. tostring(src) .. ': session token mismatch')
-        return
-    end
     if not allowRequest(src, 'evidence') then
         logDev('evidence upload REJECTED src=' .. tostring(src) .. ': rate limited')
         return
     end
 
-    local data = decodeJsonTable(evidenceJson)
-    if not data then
-        logDev('evidence upload REJECTED src=' .. tostring(src) .. ': JSON decode failed')
+    if type(data) ~= 'table' then
+        logDev('evidence upload REJECTED src=' .. tostring(src) .. ': invalid decrypted payload')
         return
     end
     local capture = pendingEvidenceCaptures[src]
@@ -1892,7 +2206,8 @@ AddEventHandler('wails:evidence:upload', function(token, evidenceJson)
             capture.promise:resolve(nil)
         end
     end
-end)
+end
+secureMessageHandlers.evidence_upload = handleSecureEvidenceUpload
 
 local function sanitizeClientLiveState(data)
     if type(data) ~= 'table' then return nil end
@@ -1926,55 +2241,57 @@ end
 
 -- Client telemetry is display-only and separately rate-limited. It is never a trusted input for
 -- detections or bans; it only fills live-card fields that some OneSync server builds cannot read.
-RegisterServerEvent('wails:reportLiveState')
-AddEventHandler('wails:reportLiveState', function(token, stateJson)
-    local src = source
-    if sessionTokens[src] ~= token then return end
+local function handleSecureLiveState(src, data)
     if not allowRequest(src, 'livestate') then return end
-    local state = sanitizeClientLiveState(decodeJsonTable(stateJson))
+    local state = sanitizeClientLiveState(data)
     if state then clientLiveState[src] = state end
-end)
+end
+secureMessageHandlers.live_state = handleSecureLiveState
 
-local function relayToTargetPlayer(payloadJson, clientEventName)
+local function relayToTargetPlayer(payloadJson, messageType)
     local data = decodeJsonTable(payloadJson)
     if not data then
-        logDev(('webrtc: bad push payload for %s'):format(clientEventName))
+        logDev(('webrtc: bad push payload for %s'):format(messageType))
         return
     end
 
     local playerId = tonumber(data.playerId)
     if not playerId then
-        logDev(('webrtc: push for %s missing a valid playerId'):format(clientEventName))
+        logDev(('webrtc: push for %s missing a valid playerId'):format(messageType))
         return
     end
 
-    -- Forward the original payload string unchanged — the decode above is only playerId validation,
-    -- no need to re-serialize the identical table.
-    TriggerClientEvent(clientEventName, playerId, payloadJson)
+    -- Re-encode inside the encrypted per-player control session; no static client event remains.
+    if not sendSecureControl(playerId, messageType, data) then
+        logDev(('webrtc: encrypted push failed for %s to %s'):format(messageType, tostring(playerId)))
+    end
 end
 
 AddEventHandler('wails:push:webrtc:start_stream_request', function(payloadJson)
-    relayToTargetPlayer(payloadJson, 'wails:webrtc:startStream')
+    relayToTargetPlayer(payloadJson, 'webrtc_start_stream')
 end)
 
 AddEventHandler('wails:push:webrtc:offer', function(payloadJson)
-    relayToTargetPlayer(payloadJson, 'wails:webrtc:offer')
+    relayToTargetPlayer(payloadJson, 'webrtc_offer')
 end)
 
 AddEventHandler('wails:push:webrtc:ice_candidate_remote', function(payloadJson)
-    relayToTargetPlayer(payloadJson, 'wails:webrtc:iceCandidate')
+    relayToTargetPlayer(payloadJson, 'webrtc_ice_candidate')
 end)
 
 AddEventHandler('wails:push:webrtc:stop_stream', function(payloadJson)
-    relayToTargetPlayer(payloadJson, 'wails:webrtc:stopStream')
+    relayToTargetPlayer(payloadJson, 'webrtc_stop_stream')
 end)
 
-RegisterServerEvent('wails:webrtc:clientEvent')
-AddEventHandler('wails:webrtc:clientEvent', function(eventType, dataJson)
-    if not allowRequest(source, 'webrtc') then return end
-
-    local data = decodeJsonTable(dataJson)
-    if not data then
+local function handleSecureWebrtcClientEvent(src, body)
+    if not allowRequest(src, 'webrtc') then return end
+    if type(body) ~= 'table' or type(body.eventType) ~= 'string' or #body.eventType > 64 or type(body.data) ~= 'table' then
+        logDev('webrtc: invalid decrypted client payload')
+        return
+    end
+    local eventType = body.eventType
+    local data = body.data
+    if type(data.streamId) ~= 'string' or #data.streamId > 128 then
         logDev(('webrtc: bad client event payload (%s)'):format(tostring(eventType)))
         return
     end
@@ -1996,7 +2313,8 @@ AddEventHandler('wails:webrtc:clientEvent', function(eventType, dataJson)
     if not result.ok then
         logDev(('failed to relay WebRTC client event (%s): %s'):format(tostring(eventType), tostring(result.error or 'unknown error')))
     end
-end)
+end
+secureMessageHandlers.webrtc_client_event = handleSecureWebrtcClientEvent
 
 -- Panel-initiated ban of a connected player (dashboard Live-Players tab → downstream push, same
 -- generic channel as remote console / WebRTC). The Panel is the trust boundary (owner/admin auth
@@ -2066,7 +2384,7 @@ local CROSS_CHECK_NATIVES = {
 
 local function stopNativeWatch(serverId)
     if nativeWatchActive[serverId] then
-        TriggerClientEvent('wails:nativeWatch:setEnabled', serverId, false)
+        sendSecureControl(serverId, 'native_watch_set_enabled', { enabled = false })
     end
     nativeWatchActive[serverId] = nil
     lastClientReportedValue[serverId] = nil
@@ -2075,11 +2393,14 @@ local function stopNativeWatch(serverId)
 end
 
 local function startNativeWatch(serverId)
+    if not sendSecureControl(serverId, 'native_watch_set_enabled', { enabled = true }) then
+        return false
+    end
     nativeWatchActive[serverId] = true
     lastClientReportedValue[serverId] = {}
     mismatchSince[serverId] = {}
     mismatchReported[serverId] = {}
-    TriggerClientEvent('wails:nativeWatch:setEnabled', serverId, true)
+    return true
 end
 
 local function sendNativeWatchReport(serverId, changes)
@@ -2135,8 +2456,11 @@ AddEventHandler('wails:push:player:watchNatives', function(payloadJson)
             logDev('watchNatives: target not connected: ' .. tostring(serverId))
             return
         end
-        startNativeWatch(serverId)
-        logDev('watchNatives: started for ' .. tostring(serverId))
+        if startNativeWatch(serverId) then
+            logDev('watchNatives: started for ' .. tostring(serverId))
+        else
+            logDev('watchNatives: secure transport unavailable for ' .. tostring(serverId))
+        end
     else
         stopNativeWatch(serverId)
         logDev('watchNatives: stopped for ' .. tostring(serverId))
@@ -2145,14 +2469,7 @@ end)
 
 -- Client -> this server: periodic batch of native value changes from the watched client's own
 -- local loop (see client.lua). Hardened like any other client-triggered event.
-RegisterServerEvent('wails:reportNativeWatch')
-AddEventHandler('wails:reportNativeWatch', function(token, changesJson)
-    local src = source
-
-    if sessionTokens[src] ~= token then
-        logDev('rejected native-watch report from ' .. src .. ': bad session token')
-        return
-    end
+local function handleSecureNativeWatch(src, body)
     if not nativeWatchActive[src] then
         -- Not currently being watched (never started, or already stopped/disconnected) — don't
         -- trust a client's own claim about whether it should be reporting.
@@ -2164,7 +2481,7 @@ AddEventHandler('wails:reportNativeWatch', function(token, changesJson)
         return
     end
 
-    local changes = sanitizeNativeWatchChanges(decodeJsonTable(changesJson))
+    local changes = sanitizeNativeWatchChanges(type(body) == 'table' and body.changes or nil)
     if not changes or #changes == 0 then
         logDev('native-watch report from ' .. src .. ' had no valid changes after sanitizing')
         return
@@ -2179,7 +2496,8 @@ AddEventHandler('wails:reportNativeWatch', function(token, changesJson)
 
     logDev(('native-watch: relaying %d change(s) from %s'):format(#changes, tostring(src)))
     sendNativeWatchReport(src, changes)
-end)
+end
+secureMessageHandlers.native_watch = handleSecureNativeWatch
 
 AddEventHandler('playerDropped', function()
     stopNativeWatch(source)

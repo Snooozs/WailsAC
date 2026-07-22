@@ -499,6 +499,19 @@ describe("Anti-Crack - resource integrity report", () => {
     path,
     contentBase64: Buffer.from(content, "utf8").toString("base64"),
   }));
+  const transportV2Contents = {
+    ...contents,
+    "stuff/client/client.lua": "client",
+    "web/secure-transport.js": "secure-transport",
+  };
+  const transportV2Files = Object.entries(transportV2Contents).map(([path, content]) => ({
+    path,
+    content,
+  }));
+  const transportV2BundleFiles = Object.entries(transportV2Contents).map(([path, content]) => ({
+    path,
+    contentBase64: Buffer.from(content, "utf8").toString("base64"),
+  }));
 
   it("skips safely when the reported version is real but has no bundle uploaded yet", async () => {
     dbMock.version.findUnique.mockResolvedValue({ bundle: null });
@@ -542,6 +555,32 @@ describe("Anti-Crack - resource integrity report", () => {
 
     expect(result).toEqual({ ok: true, data: { verified: true } });
     expect(dbMock.license.update).not.toHaveBeenCalled();
+  });
+
+  it("verifies all five transport-v2 runtime files for version 0.2.0", async () => {
+    dbMock.version.findUnique.mockResolvedValue({ bundle: { files: transportV2BundleFiles } });
+    const result = await handleReportIntegrity(fakeLicense, {
+      version: "0.2.0",
+      files: transportV2Files,
+    });
+
+    expect(result).toEqual({ ok: true, data: { verified: true } });
+    expect(dbMock.license.update).not.toHaveBeenCalled();
+  });
+
+  it("rejects a transport-v2 report that only contains the legacy three-file set", async () => {
+    dbMock.version.findUnique.mockResolvedValue({ bundle: { files: transportV2BundleFiles } });
+    const result = await handleReportIntegrity(fakeLicense, { version: "0.2.0", files });
+
+    expect(result).toEqual({ ok: true, data: { verified: false } });
+    expect(dbMock.license.update).toHaveBeenCalledWith({
+      where: { id: "lic-1" },
+      data: {
+        isBanned: true,
+        banReason:
+          "Anti-Crack: integrity check failed: stuff/client/client.lua, web/secure-transport.js",
+      },
+    });
   });
 
   it("blacklists a byte mismatch and identifies the affected path", async () => {

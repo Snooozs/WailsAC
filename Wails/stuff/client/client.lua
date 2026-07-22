@@ -9,9 +9,10 @@
 -- ----------------------------------------------------------------------------
 -- [1/3] Native invoker — MUST run first.
 --
--- Snapshots every global FUNCTION *and* every global TABLE (Lua's own string/table/math/os/
--- debug libraries, FiveM/CitizenFX framework tables like Citizen/json, etc.) available at this
--- exact moment into Wails.Native, then freezes all of it: an already-captured function can't be
+-- Snapshots every enumerable global FUNCTION *and* every global TABLE (Lua's own string/table/
+-- math/os/debug libraries, FiveM/CitizenFX framework tables like Citizen/json, etc.) available at
+-- this exact moment into Wails.Native. Required metatable-resolved game natives are captured by
+-- explicit name immediately afterwards. The resulting snapshot is frozen: a captured function can't be
 -- overwritten, an already-captured table's own members can't be overwritten either (one level
 -- deep — matches how these libraries are actually shaped, e.g. string.format), and the
 -- Wails.Native slot itself can't be replaced wholesale. All later Wails code calls natives via
@@ -54,7 +55,11 @@
 -- ----------------------------------------------------------------------------
 
 do
-    local requiredPrimitives = { 'setmetatable', 'pairs', 'next', 'rawget', 'type', 'ipairs', 'TriggerServerEvent' }
+    local requiredPrimitives = {
+        'setmetatable', 'pairs', 'next', 'rawget', 'rawset', 'type', 'tostring', 'ipairs',
+        'pcall', 'TriggerServerEvent', 'RegisterNetEvent', 'AddEventHandler',
+        'RegisterNUICallback', 'SendNUIMessage', 'CreateThread', 'Wait',
+    }
     for i = 1, #requiredPrimitives do
         local name = requiredPrimitives[i]
         if type(_G[name]) ~= 'function' then
@@ -70,17 +75,23 @@ do
     end
 end
 
+-- Keep the actual global table itself in a local upvalue. Replacing the public `_G` slot later
+-- must not hide a TriggerServerEvent overwrite from the watchdog below.
+local globalEnvironment = _G
+
 Wails = Wails or {}
 
 -- Forward declaration so freezeTable's __newindex (created before the snapshot runs) can close
 -- over the tamper reporter that is only wired up *after* the snapshot captured a trusted
 -- TriggerServerEvent reference.
 local reportTamper
+local frozenTableBackings = {}
+local frozenTableProxies = {}
 
-local function freezeTable(source)
+local function freezeTable(name, source)
     local backing = {}
     for k, v in pairs(source) do backing[k] = v end
-    return setmetatable({}, {
+    local proxy = setmetatable({}, {
         __index = backing,
         __newindex = function(_, key, value)
             if backing[key] == nil then
@@ -92,23 +103,43 @@ local function freezeTable(source)
         __metatable = false,
         __pairs = function() return next, backing, nil end,
     })
+    frozenTableBackings[name] = backing
+    frozenTableProxies[name] = proxy
+    return proxy
 end
 
+local DEEP_FREEZE_TABLE_NAMES = { 'string', 'table', 'math', 'os', 'debug', 'json', 'utf8', 'coroutine' }
 local DEEP_FREEZE_TABLES = {
     string = true, table = true, math = true, os = true, debug = true,
     json = true, utf8 = true, coroutine = true,
 }
 
 local nativeSnapshot = {}
+local originalTableIdentities = {}
 for name, value in pairs(_G) do
     local kind = type(value)
     if name ~= 'Wails' and name ~= '_G' then
         if kind == 'function' then
             nativeSnapshot[name] = value
         elseif kind == 'table' then
-            nativeSnapshot[name] = DEEP_FREEZE_TABLES[name] and freezeTable(value) or value
+            -- The frozen entry is a NEW proxy table. Keep the real global identity separately:
+            -- comparing _G.json against nativeSnapshot.json would compare the legitimate original
+            -- table with our own proxy and therefore false-positive on every client after 1 second.
+            originalTableIdentities[name] = value
+            nativeSnapshot[name] = DEEP_FREEZE_TABLES[name] and freezeTable(name, value) or value
         end
     end
+end
+
+-- GTA game natives are resolved lazily through the environment's __index and therefore do not
+-- appear in pairs(_G). Any game native used by the protected infrastructure must be named here so
+-- it is resolved and captured while the bootstrap environment is still trusted. Optional callers
+-- still need a safe fallback because runtime compatibility failures are not proof of tampering.
+local DYNAMIC_FUNCTION_SNAPSHOT_NAMES = { 'GetGameTimer' }
+for i = 1, #DYNAMIC_FUNCTION_SNAPSHOT_NAMES do
+    local name = DYNAMIC_FUNCTION_SNAPSHOT_NAMES[i]
+    local value = globalEnvironment[name]
+    if type(value) == 'function' then nativeSnapshot[name] = value end
 end
 
 -- Trusted references captured from the snapshot, immune to later global reassignment.
@@ -116,14 +147,24 @@ local trustedTriggerServerEvent = nativeSnapshot.TriggerServerEvent
 local trustedGetGameTimer = nativeSnapshot.GetGameTimer
 local trustedRawget = nativeSnapshot.rawget
 local trustedRawset = nativeSnapshot.rawset
+local trustedNext = nativeSnapshot.next
+local trustedType = nativeSnapshot.type
+local trustedPcall = nativeSnapshot.pcall
+
+local function readClientTimer()
+    if trustedType(trustedGetGameTimer) ~= 'function' then return 0 end
+    local ok, value = trustedPcall(trustedGetGameTimer)
+    if not ok or trustedType(value) ~= 'number' then return 0 end
+    return value
+end
 
 do
     -- Throttle: one report per (context,key) per window; the server still gets the signal, we
     -- just don't emit it thousands of times per frame.
     local lastReportAt = {}
     reportTamper = function(context, key)
-        if type(trustedTriggerServerEvent) ~= 'function' then return end
-        local now = (type(trustedGetGameTimer) == 'function') and trustedGetGameTimer() or 0
+        if trustedType(trustedTriggerServerEvent) ~= 'function' then return end
+        local now = readClientTimer()
         local id = context .. '|' .. key
         local prev = lastReportAt[id]
         if prev and (now - prev) < 5000 and now ~= 0 then
@@ -132,19 +173,21 @@ do
         lastReportAt[id] = now
         -- pcall so a hostile string metatable / erroring handler can't turn our defensive report
         -- into a client-side crash (which would itself be a bypass). Server: wails:nativeTampered.
-        pcall(trustedTriggerServerEvent, 'wails:nativeTampered', context, key)
+        trustedPcall(trustedTriggerServerEvent, 'wails:nativeTampered', context, key)
     end
 end
 
-setmetatable(Wails, {
+local protectedWailsSlots = { Native = true, Report = true, Transport = true }
+local wailsMetatable = {
     __newindex = function(t, key, value)
-        if key == 'Native' and trustedRawget(t, 'Native') ~= nil then
-            if reportTamper then reportTamper('wails-native-slot', 'Native') end
+        if protectedWailsSlots[key] and trustedRawget(t, key) ~= nil then
+            if reportTamper then reportTamper('wails-api-slot', tostring(key)) end
             return
         end
         trustedRawset(t, key, value)
     end,
-})
+}
+setmetatable(Wails, wailsMetatable)
 Wails.Native = setmetatable({}, {
     __index = nativeSnapshot,
     __newindex = function(_, key, value)
@@ -165,17 +208,74 @@ Wails.Native = setmetatable({}, {
 local Native = Wails.Native
 local NATIVE_SLOT_GUARD_INTERVAL_MS = 1000
 local trustedReport = nil
+local trustedTransport = nil
+local criticalGlobalFunctions = {
+    'TriggerServerEvent', 'RegisterNetEvent', 'AddEventHandler', 'RegisterNUICallback',
+    'SendNUIMessage', 'CreateThread', 'Wait', 'pcall', 'rawget', 'rawset', 'setmetatable',
+    'getmetatable', 'type', 'tostring', 'pairs', 'next', 'ipairs',
+}
 
 Native.CreateThread(function()
     while true do
         Native.Wait(NATIVE_SLOT_GUARD_INTERVAL_MS)
+        -- Restore every framework/stdlib function the encrypted transport depends on. A simple
+        -- Lua wrapper cannot selectively spare heartbeat traffic without touching one of these.
+        for _, name in Native.ipairs(criticalGlobalFunctions) do
+            local trusted = nativeSnapshot[name]
+            if trusted and trustedRawget(globalEnvironment, name) ~= trusted then
+                trustedRawset(globalEnvironment, name, trusted)
+                if reportTamper then reportTamper('global-native-slot', name) end
+            end
+        end
+        for _, tableName in Native.ipairs(DEEP_FREEZE_TABLE_NAMES) do
+            local original = originalTableIdentities[tableName]
+            local backing = frozenTableBackings[tableName]
+            local proxy = frozenTableProxies[tableName]
+            if original and trustedRawget(globalEnvironment, tableName) ~= original then
+                trustedRawset(globalEnvironment, tableName, original)
+                if reportTamper then reportTamper('global-library-slot', tableName) end
+            end
+            if original and backing then
+                for member, trustedValue in trustedNext, backing do
+                    if trustedRawget(original, member) ~= trustedValue then
+                        trustedRawset(original, member, trustedValue)
+                        if reportTamper then reportTamper('global-library-member', tableName .. '.' .. Native.tostring(member)) end
+                    end
+                end
+            end
+            if proxy then
+                for member in trustedNext, proxy do
+                    trustedRawset(proxy, member, nil)
+                    if reportTamper then reportTamper('library-shadow', tableName .. '.' .. Native.tostring(member)) end
+                end
+            end
+        end
         if trustedRawget(Wails, 'Native') ~= Native then
             trustedRawset(Wails, 'Native', Native)
             if reportTamper then reportTamper('wails-native-slot', 'Native') end
         end
+        for _, name in Native.ipairs(criticalGlobalFunctions) do
+            -- rawset bypasses the proxy's __newindex. The legitimate proxy never owns raw keys.
+            if trustedRawget(Native, name) ~= nil then
+                trustedRawset(Native, name, nil)
+                if reportTamper then reportTamper('native-shadow', name) end
+            end
+        end
         if trustedReport and trustedRawget(Wails, 'Report') ~= trustedReport then
             trustedRawset(Wails, 'Report', trustedReport)
             if reportTamper then reportTamper('wails-api-slot', 'Report') end
+        end
+        if trustedTransport and trustedRawget(Wails, 'Transport') ~= trustedTransport then
+            trustedRawset(Wails, 'Transport', trustedTransport)
+            if reportTamper then reportTamper('wails-api-slot', 'Transport') end
+        end
+        if trustedTransport and trustedRawget(trustedTransport, 'Send') ~= nil then
+            trustedRawset(trustedTransport, 'Send', nil)
+            if reportTamper then reportTamper('transport-shadow', 'Send') end
+        end
+        if Native.getmetatable(Wails) ~= wailsMetatable then
+            Native.setmetatable(Wails, wailsMetatable)
+            if reportTamper then reportTamper('wails-metatable', 'Wails') end
         end
     end
 end)
@@ -186,18 +286,248 @@ end)
 
 Wails.SessionToken = nil
 Wails.DetectionConfig = {} -- nothing enabled until the server relays real config from the Panel via wails:init
+local sessionToken = nil -- private copy; rawset(Wails, 'SessionToken', ...) cannot desynchronise reporting
+local transportSessionId = nil
+local transportEpoch = nil
+local transportReady = false
+local transportLastFailure = nil
+local transportBrowserReady = false
+local pendingTransportConfigJson = nil
+local c2sLaneSet = {}
+local registeredControlLanes = {}
+
+local function postPendingTransportInit()
+    if not transportBrowserReady or Native.type(pendingTransportConfigJson) ~= 'string' then return false end
+    Native.SendNUIMessage({
+        type = 'secure_transport_init',
+        data = { configJson = pendingTransportConfigJson },
+    })
+    return true
+end
+
+local function secureSend(messageType, payload, priority, lane)
+    if not transportSessionId or Native.type(messageType) ~= 'string' or Native.type(payload) ~= 'table' then
+        return false
+    end
+    Native.SendNUIMessage({
+        type = 'secure_transport_send',
+        data = {
+            messageType = messageType,
+            payload = payload,
+            priority = priority or 'normal',
+            lane = lane,
+        },
+    })
+    return true
+end
+
+local transportBacking = { Send = secureSend }
+local Transport = Native.setmetatable({}, {
+    __index = transportBacking,
+    __newindex = function(_, key)
+        if reportTamper then reportTamper('transport-api', Native.tostring(key)) end
+    end,
+    __metatable = false,
+})
+Wails.Transport = Transport
+trustedTransport = Transport
+
+local function installTransportConfig(configJson)
+    if Native.type(configJson) ~= 'string' or #configJson > 8192 then return false end
+    local ok, config = Native.pcall(Native.json.decode, configJson)
+    if not ok or Native.type(config) ~= 'table' or config.protocolVersion ~= 2 then return false end
+    if Native.type(config.sessionId) ~= 'string' or #config.sessionId ~= 32 then return false end
+    if Native.type(config.epoch) ~= 'number' then return false end
+    if Native.type(config.c2sLanes) ~= 'table' or Native.type(config.s2cLanes) ~= 'table' then return false end
+
+    local expectedLengths = { 32, 48, 64 }
+    local nextC2sLaneSet = {}
+    for i = 1, 3 do
+        local c2sName = config.c2sLanes[i]
+        local s2cName = config.s2cLanes[i]
+        if Native.type(c2sName) ~= 'string' or #c2sName ~= expectedLengths[i] then return false end
+        if Native.type(s2cName) ~= 'string' or #s2cName ~= expectedLengths[i] then return false end
+        nextC2sLaneSet[c2sName] = i
+
+        if not registeredControlLanes[s2cName] then
+            local laneIndex = i
+            local laneName = s2cName
+            Native.RegisterNetEvent(laneName)
+            Native.AddEventHandler(laneName, function(frameJson)
+                if Native.type(frameJson) ~= 'string' or #frameJson > (3 * 1024 * 1024) then
+                    if reportTamper then reportTamper('transport-control', 'invalid-frame') end
+                    return
+                end
+                Native.SendNUIMessage({
+                    type = 'secure_transport_control',
+                    data = { lane = laneIndex, frameJson = frameJson },
+                })
+            end)
+            registeredControlLanes[s2cName] = true
+        end
+    end
+
+    local sameSession = transportSessionId == config.sessionId and transportEpoch == config.epoch
+    transportSessionId = config.sessionId
+    transportEpoch = config.epoch
+    if not sameSession then transportReady = false end
+    transportLastFailure = nil
+    c2sLaneSet = nextC2sLaneSet
+    pendingTransportConfigJson = configJson
+    postPendingTransportInit()
+    return true
+end
+
+-- SendNUIMessage is not a queued delivery mechanism during page startup. The browser therefore
+-- calls this only after secure-transport.js installed its message listener; only then do we post
+-- the cached bootstrap. A NUI reload repeats the callback and receives the same live session.
+Native.RegisterNUICallback('secure_transport_browser_ready', function(_, cb)
+    transportBrowserReady = true
+    local posted = postPendingTransportInit()
+    cb({ success = true, initPosted = posted })
+end)
+
+Native.RegisterNUICallback('secure_transport_packet', function(data, cb)
+    if Native.type(data) ~= 'table'
+        or data.sessionId ~= transportSessionId
+        or Native.type(data.eventName) ~= 'string'
+        or not c2sLaneSet[data.eventName]
+        or Native.type(data.frameJson) ~= 'string'
+        or #data.frameJson > (3 * 1024 * 1024)
+    then
+        cb({ success = false, error = 'invalid_secure_packet' })
+        return
+    end
+    transportLastFailure = nil
+    Native.TriggerServerEvent(data.eventName, data.frameJson)
+    cb({ success = true })
+end)
+
+Native.RegisterNUICallback('secure_transport_ready', function(data, cb)
+    if Native.type(data) == 'table' and data.sessionId == transportSessionId and data.epoch == transportEpoch then
+        transportReady = true
+        transportLastFailure = nil
+        Transport.Send('transport_ready', { clientTimer = readClientTimer() }, 'critical')
+        cb({ success = true })
+        return
+    end
+    cb({ success = false, error = 'session_mismatch' })
+end)
+
+Native.RegisterNUICallback('secure_transport_status', function(data, cb)
+    if Native.type(data) == 'table' and Native.type(data.code) == 'string' then
+        transportLastFailure = Native.string.sub(data.code, 1, 64)
+        if data.code == 'init_failed' then
+            trustedPcall(
+                trustedTriggerServerEvent,
+                'wails:transportInitFailed',
+                transportLastFailure,
+                Native.type(data.detail) == 'string' and Native.string.sub(data.detail, 1, 160) or ''
+            )
+        end
+    end
+    cb({ success = true })
+end)
+
+local function collectTransportProbeFailures()
+    local failures = {}
+    for _, name in Native.ipairs(criticalGlobalFunctions) do
+        local trusted = nativeSnapshot[name]
+        if trusted and trustedRawget(globalEnvironment, name) ~= trusted then
+            failures[#failures + 1] = name
+        end
+        if trustedRawget(Native, name) ~= nil then
+            failures[#failures + 1] = 'shadow:' .. name
+        end
+    end
+    for _, tableName in Native.ipairs(DEEP_FREEZE_TABLE_NAMES) do
+        local original = originalTableIdentities[tableName]
+        local backing = frozenTableBackings[tableName]
+        local proxy = frozenTableProxies[tableName]
+        if original and trustedRawget(globalEnvironment, tableName) ~= original then
+            failures[#failures + 1] = tableName
+        end
+        if original and backing then
+            for member, trustedValue in trustedNext, backing do
+                if trustedRawget(original, member) ~= trustedValue then
+                    failures[#failures + 1] = tableName .. '.' .. Native.tostring(member)
+                end
+            end
+        end
+        if proxy then
+            for member in trustedNext, proxy do
+                failures[#failures + 1] = 'shadow:' .. tableName .. '.' .. Native.tostring(member)
+            end
+        end
+    end
+    if trustedRawget(Wails, 'Native') ~= Native then failures[#failures + 1] = 'Wails.Native' end
+    if trustedRawget(Wails, 'Report') ~= trustedReport then failures[#failures + 1] = 'Wails.Report' end
+    if trustedRawget(Wails, 'Transport') ~= Transport then failures[#failures + 1] = 'Wails.Transport' end
+    if Native.getmetatable(Wails) ~= wailsMetatable then failures[#failures + 1] = 'Wails.metatable' end
+    if not transportReady then failures[#failures + 1] = 'transport.not-ready' end
+    return failures
+end
+
+local secureControlHandlers = {}
+local setNativeWatchEnabled
+
+secureControlHandlers.heartbeat_challenge = function(payload, lane)
+    if Native.type(payload.nonce) ~= 'string' or #payload.nonce ~= 32
+        or Native.type(payload.challengeId) ~= 'string' or #payload.challengeId ~= 32
+        or Native.type(lane) ~= 'number'
+    then
+        return false, 'invalid_challenge'
+    end
+
+    local failures = collectTransportProbeFailures()
+    Transport.Send('heartbeat_ack', {
+        nonce = payload.nonce,
+        challengeId = payload.challengeId,
+        probeOk = #failures == 0,
+        probeFailures = failures,
+        clientTimer = readClientTimer(),
+    }, 'critical', lane)
+    return true
+end
+
+Native.RegisterNUICallback('secure_transport_control', function(data, cb)
+    if Native.type(data) ~= 'table' or data.sessionId ~= transportSessionId or Native.type(data.payload) ~= 'table' then
+        cb({ success = false, error = 'session_mismatch' })
+        return
+    end
+
+    local handler = secureControlHandlers[data.messageType]
+    if Native.type(handler) ~= 'function' then
+        cb({ success = false, error = 'unknown_control_message' })
+        return
+    end
+
+    local callOk, accepted, controlError = Native.pcall(handler, data.payload, data.lane)
+    if not callOk or accepted ~= true then
+        cb({ success = false, error = controlError or 'control_handler_failed' })
+        return
+    end
+    cb({ success = true })
+end)
 
 -- Routed through Wails.Native (see invoker block above) rather than bare globals — a same-
 -- environment tamper attempt that wraps/no-ops the bare TriggerServerEvent would otherwise
 -- neuter our own reporting pipeline even with the snapshot in place.
 Native.RegisterNetEvent('wails:init')
-Native.AddEventHandler('wails:init', function(token, config)
+Native.AddEventHandler('wails:init', function(token, config, transportConfigJson)
+    if Native.type(token) ~= 'string' or #token ~= 32 then return end
+    sessionToken = token
     Wails.SessionToken = token
-    Wails.DetectionConfig = config
+    Wails.DetectionConfig = Native.type(config) == 'table' and config or {}
+    if not installTransportConfig(transportConfigJson) and reportTamper then
+        reportTamper('transport-init', 'invalid-config')
+    end
 end)
 
+-- Bootstrap recovery is intentionally static; all normal client->server traffic, including the
+-- liveness challenge response, moves to the encrypted dynamic carriers after wails:init.
 -- A resource restart does not fire playerJoining again for an already connected player.
--- Request a fresh per-player token once this client resource has booted so reporting also
+-- Request the existing per-player secure session once this client resource has booted so reporting
 -- works after `restart Wails` without requiring the player to reconnect.
 Native.CreateThread(function()
     Native.Wait(0)
@@ -210,7 +540,7 @@ end)
 Native.CreateThread(function()
     while true do
         Native.Wait(1000)
-        if Wails.SessionToken then
+        if sessionToken then
             Native.pcall(function()
                 local ped = PlayerPedId()
                 local weaponHash = GetSelectedPedWeapon(ped)
@@ -230,11 +560,7 @@ Native.CreateThread(function()
                         }
                     end
                 end
-                Native.TriggerServerEvent(
-                    'wails:reportLiveState',
-                    Wails.SessionToken,
-                    Native.json.encode(state)
-                )
+                Transport.Send('live_state', state, 'normal')
             end)
         end
     end
@@ -244,8 +570,8 @@ end)
 --- @param detectionType string one of the categories from CLAUDE.md (e.g. "Teleport", "NoClip")
 --- @param reason string human-readable reason shown in the Panel's ban list
 function Wails.Report(detectionType, reason)
-    if not Wails.SessionToken then return end
-    Native.TriggerServerEvent('wails:reportDetection', Wails.SessionToken, detectionType, reason)
+    if not sessionToken then return end
+    Transport.Send('detection_report', { detectionType = detectionType, reason = reason }, 'critical')
 end
 trustedReport = Wails.Report
 
@@ -262,7 +588,11 @@ end
 -- ----------------------------------------------------------------------------
 
 Native.RegisterNUICallback('webrtc_event', function(data, cb)
-    Native.TriggerServerEvent('wails:webrtc:clientEvent', data.eventType, Native.json.encode(data.data))
+    if Native.type(data) ~= 'table' then
+        cb({ success = false, error = 'invalid_payload' })
+        return
+    end
+    Transport.Send('webrtc_client_event', { eventType = data.eventType, data = data.data }, 'normal')
     cb({ success = true })
 end)
 
@@ -272,56 +602,49 @@ end)
 -- Note: this can only ever confirm that TriggerServerEvent was actually called, not that FXServer
 -- accepted the resulting network event - a payload big enough to overflow the reliable-event size
 -- ceiling still fires this callback with success = true, since that failure happens beneath Lua's
--- visibility (see Wails/CLAUDE.md's evidence-upload debugging history). What this DOES fix: the
+-- visibility (see AGENTS.md's evidence-upload debugging history). What this DOES fix: the
 -- callback used to report success = true unconditionally even when the `if` below was false and
 -- TriggerServerEvent was never called at all (no SessionToken yet, or a malformed NUI payload) -
 -- ui.js had no way to tell "sent, might have been dropped" apart from "never sent", which cost
 -- real debugging time chasing the wrong half of the pipeline.
 Native.RegisterNUICallback('evidence_upload', function(data, cb)
-    if not Wails.SessionToken then
+    if not sessionToken then
         cb({ success = false, error = 'no_session_token' })
         return
     end
-    if type(data) ~= 'table' then
+    if Native.type(data) ~= 'table' then
         cb({ success = false, error = 'invalid_payload' })
         return
     end
-    Native.TriggerServerEvent('wails:evidence:upload', Wails.SessionToken, Native.json.encode(data))
+    Transport.Send('evidence_upload', data, 'bulk')
     cb({ success = true })
 end)
 
-Native.RegisterNetEvent('wails:evidence:capture')
-Native.AddEventHandler('wails:evidence:capture', function(captureId)
-    Native.SendNUIMessage({ type = 'capture_evidence', data = { captureId = captureId } })
-end)
+secureControlHandlers.evidence_capture = function(data)
+    if Native.type(data.captureId) ~= 'string' or #data.captureId > 128 then return false, 'invalid_capture_id' end
+    Native.SendNUIMessage({ type = 'capture_evidence', data = { captureId = data.captureId } })
+    return true
+end
 
-Native.RegisterNetEvent('wails:webrtc:startStream')
-Native.AddEventHandler('wails:webrtc:startStream', function(dataJson)
-    local ok, data = Native.pcall(Native.json.decode, dataJson)
-    if not ok then return end
+secureControlHandlers.webrtc_start_stream = function(data)
     Native.SendNUIMessage({ type = 'start_stream', data = { streamId = data.streamId, iceServers = data.iceServers } })
-end)
+    return true
+end
 
-Native.RegisterNetEvent('wails:webrtc:offer')
-Native.AddEventHandler('wails:webrtc:offer', function(dataJson)
-    local ok, data = Native.pcall(Native.json.decode, dataJson)
-    if not ok then return end
+secureControlHandlers.webrtc_offer = function(data)
     Native.SendNUIMessage({ type = 'webrtc_offer', data = { offer = data.offer, streamId = data.streamId } })
-end)
+    return true
+end
 
-Native.RegisterNetEvent('wails:webrtc:iceCandidate')
-Native.AddEventHandler('wails:webrtc:iceCandidate', function(dataJson)
-    local ok, data = Native.pcall(Native.json.decode, dataJson)
-    if not ok then return end
+secureControlHandlers.webrtc_ice_candidate = function(data)
     Native.SendNUIMessage({ type = 'webrtc_ice_candidate', data = { candidate = data.candidate, streamId = data.streamId } })
-end)
+    return true
+end
 
-Native.RegisterNetEvent('wails:webrtc:stopStream')
-Native.AddEventHandler('wails:webrtc:stopStream', function(dataJson)
-    local ok, data = Native.pcall(Native.json.decode, dataJson)
-    if not ok then return end
+secureControlHandlers.webrtc_stop_stream = function(data)
     Native.SendNUIMessage({ type = 'stop_stream', data = { streamId = data.streamId } })
-end)
+    return true
+end
 
 -- ----------------------------------------------------------------------------
 -- [4/4] Native value watcher — Panel-triggered, admin/dev-only diagnostic tool.
@@ -329,8 +652,8 @@ end)
 -- Watches a large, best-effort list of read-only client-side Is*/Get*(ped/player) natives and
 -- reports every value CHANGE (not every value) to the server — e.g. IsPedFalling flipping
 -- false -> true. This client NEVER starts watching itself: it only ever runs after the server
--- targets it with wails:nativeWatch:setEnabled, which the server only ever sends in response to a
--- Panel action gated there to Wails staff/admin (see server.lua's native-watch section).
+-- targets it through the encrypted `native_watch_set_enabled` control message, which the server
+-- only ever sends in response to a Panel action gated there to Wails staff/admin.
 --
 -- GAME NATIVE READS ARE BARE GLOBALS, NOT Wails.Native — this differs from the rest of this file
 -- and needs its own explanation. FiveM's CFX-framework functions (TriggerServerEvent, CreateThread,
@@ -455,13 +778,12 @@ local function buildAvailableNativeWatchList()
     return available
 end
 
-Native.RegisterNetEvent('wails:nativeWatch:setEnabled')
-Native.AddEventHandler('wails:nativeWatch:setEnabled', function(enabled)
+setNativeWatchEnabled = function(enabled)
     if not enabled then
         nativeWatchRunning = false
-        return
+        return true
     end
-    if nativeWatchRunning then return end -- already running
+    if nativeWatchRunning then return true end -- already running
 
     nativeWatchRunning = true
     nativeWatchBaseline = {}
@@ -501,11 +823,11 @@ Native.AddEventHandler('wails:nativeWatch:setEnabled', function(enabled)
                         nativeWatchTickCount, tostring(ctx.ped), #changes, callErrors
                     ))
                 end
-                if #changes > 0 and Wails.SessionToken then
+                if #changes > 0 and sessionToken then
                     if NATIVE_WATCH_DEBUG then
                         print(('^3[Wails]^7 native-watch sending %d change(s)'):format(#changes))
                     end
-                    Native.TriggerServerEvent('wails:reportNativeWatch', Wails.SessionToken, Native.json.encode(changes))
+                    Transport.Send('native_watch', { changes = changes }, 'normal')
                 elseif #changes > 0 and NATIVE_WATCH_DEBUG then
                     print('^3[Wails]^7 native-watch has changes but no session token')
                 end
@@ -515,4 +837,10 @@ Native.AddEventHandler('wails:nativeWatch:setEnabled', function(enabled)
             end
         end
     end)
-end)
+    return true
+end
+
+secureControlHandlers.native_watch_set_enabled = function(data)
+    if Native.type(data.enabled) ~= 'boolean' then return false, 'invalid_native_watch_state' end
+    return setNativeWatchEnabled(data.enabled)
+end

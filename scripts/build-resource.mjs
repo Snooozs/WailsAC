@@ -3,16 +3,15 @@
 //
 // Produces a deploy-ready copy of the Wails/ FiveM resource in dist/Wails/.
 //
-//   node scripts/build-resource.mjs          -> prod build (obfuscates ingress.js, default)
+//   node scripts/build-resource.mjs          -> prod build (obfuscates all resource JS, default)
 //   node scripts/build-resource.mjs --prod   -> same, explicit
 //   node scripts/build-resource.mjs --dev    -> dev build, everything copied verbatim
 //
-// Obfuscation split (see CLAUDE.md "Build & Obfuscation"):
-//   - Wails/stuff/server/ingress.js -> js-confuser (target=node), applied automatically below
-//     (prod only).
-//   - Wails/web/ui.js               -> js-confuser (target=browser), applied automatically below
-//     (prod only). Deliberately a LIGHTER transform set than ingress.js — this file drives the
-//     multistream WebGL texture-parameter trick (see CLAUDE.md), an exact, timing-sensitive call
+// Obfuscation split (see AGENTS.md "Build & Obfuscation"):
+//   - Wails/stuff/server/ingress.js              -> js-confuser (target=node), prod only.
+//   - Wails/web/{ui,secure-transport}.js        -> js-confuser (target=browser), prod only.
+//     Deliberately a LIGHTER transform set than the server files — ui.js drives the
+//     multistream WebGL texture-parameter trick (see AGENTS.md), an exact, timing-sensitive call
 //     sequence that has never been verified against a real connected player even unobfuscated.
 //     controlFlowFlattening/deadCode restructure execution order and are the transforms most
 //     likely to disturb that sequence, so they're left off here.
@@ -37,8 +36,13 @@ const REPO_ROOT = path.resolve(__dirname, "..");
 const SRC_DIR = path.join(REPO_ROOT, "Wails");
 const OUT_DIR = path.join(REPO_ROOT, "dist", "Wails");
 
-const INGRESS_JS_REL = path.join("stuff", "server", "ingress.js");
-const UI_JS_REL = path.join("web", "ui.js");
+const SERVER_JS_RELS = [
+  path.join("stuff", "server", "ingress.js"),
+];
+const BROWSER_JS_RELS = [
+  path.join("web", "ui.js"),
+  path.join("web", "secure-transport.js"),
+];
 const LURAPH_FILES_REL = [
   path.join("stuff", "client", "client.lua"),
   path.join("stuff", "server", "server.lua"),
@@ -69,7 +73,7 @@ function countFiles(dir) {
 // Moderate js-confuser config for code that runs inside FXServer's embedded Node runtime.
 // Deliberately NOT using the "high" preset (rgf, aggressive lock/tamperProtection, pack, etc.) —
 // those transforms are known to be more likely to break under non-standard Node embeddings.
-// Revisit/tune this after real-server testing (see CLAUDE.md ingress.js notes on the JS<->Lua
+// Revisit/tune this after real-server testing (see AGENTS.md ingress.js notes on the JS<->Lua
 // bridge being finicky about async timing — an overly aggressive transform that changes timing
 // or throws in edge cases is exactly the kind of thing that could reintroduce that class of bug).
 const JS_CONFUSER_OPTIONS = {
@@ -84,7 +88,7 @@ const JS_CONFUSER_OPTIONS = {
   minify: true,
 };
 
-// Lighter than JS_CONFUSER_OPTIONS on purpose — see the file-header comment on UI_JS_REL for why
+// Lighter than JS_CONFUSER_OPTIONS on purpose: browser code includes the timing-sensitive WebGL path.
 // controlFlowFlattening/deadCode are left off (execution-order-sensitive WebGL sequence).
 const JS_CONFUSER_BROWSER_OPTIONS = {
   target: "browser",
@@ -99,7 +103,8 @@ const JS_CONFUSER_BROWSER_OPTIONS = {
 const OBFUSCATION_TODO_TEXT = `Wails resource — manual Luraph obfuscation checklist
 =====================================================
 
-ingress.js in this dist/ folder has ALREADY been obfuscated automatically (js-confuser).
+ingress.js, ui.js and secure-transport.js in this dist/ folder have ALREADY been
+obfuscated automatically (js-confuser).
 
 The two Lua files below are still the VERBATIM source copies. Luraph is a paid web-based
 service (no local API key configured for this build), so obfuscating them is a manual step:
@@ -143,21 +148,25 @@ async function main() {
     console.log(`Source:  ${SRC_DIR}`);
     console.log(`Output:  ${OUT_DIR}`);
     console.log(`Files copied: ${fileCount}`);
-    console.log(`ingress.js / ui.js obfuscated: no (dev mode copies everything verbatim)`);
+    console.log(`resource JS obfuscated: no (dev mode copies everything verbatim)`);
     console.log("=".repeat(70));
     return;
   }
 
   // --- prod mode ---
-  const ingressPath = path.join(OUT_DIR, INGRESS_JS_REL);
-  const ingressSource = fs.readFileSync(ingressPath, "utf8");
-  const ingressResult = await JsConfuser.obfuscate(ingressSource, JS_CONFUSER_OPTIONS);
-  fs.writeFileSync(ingressPath, ingressResult.code, "utf8");
+  for (const relativePath of SERVER_JS_RELS) {
+    const targetPath = path.join(OUT_DIR, relativePath);
+    const source = fs.readFileSync(targetPath, "utf8");
+    const result = await JsConfuser.obfuscate(source, JS_CONFUSER_OPTIONS);
+    fs.writeFileSync(targetPath, result.code, "utf8");
+  }
 
-  const uiJsPath = path.join(OUT_DIR, UI_JS_REL);
-  const uiJsSource = fs.readFileSync(uiJsPath, "utf8");
-  const uiJsResult = await JsConfuser.obfuscate(uiJsSource, JS_CONFUSER_BROWSER_OPTIONS);
-  fs.writeFileSync(uiJsPath, uiJsResult.code, "utf8");
+  for (const relativePath of BROWSER_JS_RELS) {
+    const targetPath = path.join(OUT_DIR, relativePath);
+    const source = fs.readFileSync(targetPath, "utf8");
+    const result = await JsConfuser.obfuscate(source, JS_CONFUSER_BROWSER_OPTIONS);
+    fs.writeFileSync(targetPath, result.code, "utf8");
+  }
 
   fs.writeFileSync(path.join(OUT_DIR, "OBFUSCATION-TODO.txt"), OBFUSCATION_TODO_TEXT, "utf8");
 
@@ -168,7 +177,7 @@ async function main() {
   console.log(`Output:  ${OUT_DIR}`);
   console.log(`Files copied: ${fileCount}`);
   console.log(`ingress.js obfuscated: yes (js-confuser, target=node)`);
-  console.log(`ui.js obfuscated: yes (js-confuser, target=browser, lighter transform set)`);
+  console.log(`ui.js / secure-transport.js obfuscated: yes (js-confuser, target=browser)`);
   console.log("");
   console.log("!".repeat(70));
   console.log("MANUAL STEP REQUIRED — LURAPH OBFUSCATION (Lua)");

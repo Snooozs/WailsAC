@@ -340,10 +340,16 @@ const reportIntegritySchema = z.object({
   files: z.array(reportIntegrityFileSchema).min(1).max(10),
 });
 
-const REQUIRED_INTEGRITY_PATHS = [
+const LEGACY_REQUIRED_INTEGRITY_PATHS = [
   "fxmanifest.lua",
   "stuff/server/server.lua",
   "stuff/server/ingress.js",
+] as const;
+
+const TRANSPORT_V2_REQUIRED_INTEGRITY_PATHS = [
+  ...LEGACY_REQUIRED_INTEGRITY_PATHS,
+  "stuff/client/client.lua",
+  "web/secure-transport.js",
 ] as const;
 
 /**
@@ -366,7 +372,8 @@ async function blacklistUnlessAdminOwned(license: License, reason: string): Prom
 
 /**
  * Anti-crack: server.lua reports the raw content of a fixed set of security-critical resource
- * files (fxmanifest.lua, server.lua, ingress.js — see Wails/CLAUDE.md) at boot; compared here
+ * files (manifest, server/client core, ingress and secure-transport runtimes — see AGENTS.md) at
+ * boot; compared here
  * directly against VersionBundle.files, the same signed reference the auto-updater already
  * stores for that exact version — no new table, no signature re-verification needed since the
  * comparison is against our own DB, not client-supplied trust. No VersionBundle for the reported
@@ -382,7 +389,7 @@ export async function handleReportIntegrity(license: License, payload: unknown):
     include: { bundle: true },
   });
   // A real client only ever reports a version string that was actually shipped (fxmanifest.lua's
-  // version field, read via GetResourceMetadata - see Wails/CLAUDE.md). A version with no matching
+  // version field, read via GetResourceMetadata - see AGENTS.md). A version with no matching
   // Version row at all isn't "an old pre-bundle release" (the legitimate reason to skip below) -
   // it's fabricated, and a cracked client reporting one is the whole bypass this check exists to
   // catch: previously *any* unmatched version string (including a made-up one) silently skipped
@@ -394,6 +401,13 @@ export async function handleReportIntegrity(license: License, payload: unknown):
   }
   if (!version.bundle) return { ok: true, data: { verified: null } };
 
+  // Transport v2 (0.2.0+) adds two runtime files to the trust boundary. Keep the legacy set for
+  // already deployed 0.1.x resources so the ingress rollout cannot falsely blacklist them.
+  const requiredIntegrityPaths: readonly string[] =
+    compareWailsVersions(parsed.data.version, "0.2.0") >= 0
+      ? TRANSPORT_V2_REQUIRED_INTEGRITY_PATHS
+      : LEGACY_REQUIRED_INTEGRITY_PATHS;
+
   const reference = version.bundle.files as Array<{ path: string; contentBase64: string }>;
   const referenceByPath = new Map(reference.map((f) => [f.path, f.contentBase64]));
   const reportedByPath = new Map<string, string[]>();
@@ -404,7 +418,7 @@ export async function handleReportIntegrity(license: License, payload: unknown):
   }
 
   const mismatches: string[] = [];
-  for (const path of REQUIRED_INTEGRITY_PATHS) {
+  for (const path of requiredIntegrityPaths) {
     const reported = reportedByPath.get(path);
     const expectedBase64 = referenceByPath.get(path);
     if (!reported || reported.length !== 1 || expectedBase64 === undefined) {
@@ -418,7 +432,7 @@ export async function handleReportIntegrity(license: License, payload: unknown):
   // A legitimate resource reports exactly the fixed allow-list above. Unknown paths or duplicate
   // entries are included in the ban reason instead of being silently ignored.
   for (const [path, entries] of reportedByPath) {
-    if (!REQUIRED_INTEGRITY_PATHS.includes(path as (typeof REQUIRED_INTEGRITY_PATHS)[number])) {
+    if (!requiredIntegrityPaths.includes(path)) {
       mismatches.push(path);
     } else if (entries.length > 1 && !mismatches.includes(path)) {
       mismatches.push(path);

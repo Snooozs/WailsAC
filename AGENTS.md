@@ -58,14 +58,14 @@ Git-Log.
 ```
 Wails/
 ├── fxmanifest.lua       – Resource-Manifest (version-Feld = single source of truth der Version)
-├── web/                 – NUI-Page (ui.html + ui.js), Multistream-WebGL-Trick
+├── web/                 – NUI-Page: secure-transport.js (WebCrypto) + ui.js (Multistream)
 └── stuff/
     ├── client/
     │   └── client.lua        – gebündelter Client: [1] Native-Invoker (lädt zuerst) + [2] main
     │                           (Session-Token/Config/Report) + [3] WebRTC-NUI-Glue + [4] alle
     │                           vom USER geschriebenen Detections (Regel Nr. 2)
     └── server/
-        ├── ingress.js        – JS-Layer, liefert die Exports (muss getrennt bleiben)
+        ├── ingress.js        – einziger Server-JS-Layer: Auth/Ingress + AES-GCM/HKDF-Transport
         └── server.lua        – gebündelter Server: main (Auth/Heartbeat/Ban) + live-state
                                 (OneSync-Trusted-Reads) + WebRTC-Relay + Remote-Konsole
 Panel/                – Web-Dashboard + Backend, voll funktionsfähiges Monorepo (siehe unten)
@@ -307,11 +307,13 @@ versehentlich einen Global überschreibt), nicht gegen das eigentlich beschriebe
 (Engine-Ebene-Hook unterhalb der Lua-VM). Das ist strukturell unmöglich aus reinem Lua zu lösen
 – der gecachte Funktionsverweis ruft am Ende denselben gehookten Dispatch-Pfad auf.
 
-Gebaut: `Wails/stuff/client/invoker.lua` (muss als **erstes** Client-Script laden, siehe
-`fxmanifest.lua`) – snapshotted **alle** globalen Funktionen in `_G` (nicht nur eine kuratierte
-Liste wie im Altprojekt: sämtliche ~1000+ FiveM-Natives + komplette Lua-Stdlib + CitizenFX-
-Framework-Globals) in `Wails.Native`, eingefroren per Metatable gegen Überschreiben einzelner
-Einträge – **und** der `Native`-Slot selbst ist gegen komplettes Ersetzen (`Wails.Native = {}`)
+Gebaut: der erste Block in `Wails/stuff/client/client.lua` (muss innerhalb des fusionierten Chunks
+zwingend zuerst laufen) snapshottet alle **aufzählbaren** globalen Funktionen/Tabellen in `_G`
+(Lua-Stdlib + CitizenFX-Framework-Globals) in `Wails.Native`, eingefroren per Metatable gegen
+Überschreiben einzelner Einträge. GTA-Game-Natives gehören ausdrücklich nicht zu dieser Menge:
+FiveM löst sie dynamisch über `_G.__index` auf, weshalb benötigte Infrastruktur-Natives einzeln per
+Name gesichert werden müssen. Der `Native`-Slot selbst ist gegen komplettes Ersetzen
+(`Wails.Native = {}`)
 geschützt (der Rest der `Wails`-Tabelle bleibt bewusst normal mutable, z.B. wird
 `Wails.DetectionConfig` legitim zweimal gesetzt: Platzhalter `{}` beim Laden, dann echte Config
 bei `wails:init` – ein Freeze der ganzen Tabelle hätte das kaputt gemacht). Ausführlich im
@@ -345,7 +347,7 @@ gefixt:
    json.encode/json.decode/pcall) – beide nutzen jetzt durchgängig `Wails.Native.*`.
 
 Zusätzlich ein Bootstrap-Selbstcheck ganz am Anfang von `invoker.lua`: prüft, ob
-`setmetatable`/`pairs`/`next`/`rawget`/`type`/`ipairs` überhaupt noch echte Funktionen sind,
+`setmetatable`/`pairs`/`next`/`rawget`/`rawset`/`type`/`tostring`/`ipairs`/`pcall` überhaupt noch echte Funktionen sind,
 *bevor* der Snapshot-Loop versucht sie zu benutzen. Das ist die strukturelle Grenze aus Punkt 2
 oben (`client.lua`-Abschnitt "WHAT THIS DOES NOT PROTECT AGAINST") – falls die Injection vor
 unserem Code läuft, kann selbst der Invoker sich nicht mehr korrekt aufbauen.
@@ -446,6 +448,67 @@ KEINE Vertrauensgrenze – der Client kennt sein eigenes Token). Die Härtung si
   eigenen Ban). Flood-Schutz ist stattdessen `banInProgress[src]` (eine Ban-Pipeline pro Spieler
   gleichzeitig). Diese Handler bannen mit `dropIfOffline=true`: der Spieler wird auch dann
   entfernt, wenn der Ingress-Socket gerade unten ist und kein Ban-Record geschrieben werden kann.
+- **Kein allgemeines Evidence-/Validator-Gate vor Gameplay-Reports.** Ein bekannter, aktivierter
+  Detection-Typ mit gültigem Token läuft direkt in `reportAndBanPlayer`. Der am 2026-07-22
+  zurückgerollte Versuch mit einer leeren `Wails.DetectionValidators`-Registry unterdrückte sonst
+  deterministisch jeden normalen Ban. Server-autoritative Checks dürfen künftig von der jeweiligen
+  User-Detection gezielt genutzt werden, aber nie als implizite globale Vorbedingung für alle Typen.
+- **Secure Client→Server Transport v2 (seit 0.2.0).** `stuff/server/ingress.js` erzeugt pro
+  Spieler eine flüchtige 256-Bit-Session und leitet per HKDF-SHA256 getrennte Richtungs-Keys ab.
+  Nutzdaten und Message-Kind liegen ausschließlich in AES-256-GCM-Frames; ein monotones
+  64-Bit-Sequence-Feld plus 64-Slot-Sliding-Window verwirft Replays. Der Client importiert das
+  Bootstrap-Secret in `web/secure-transport.js` sofort als nicht exportierbare WebCrypto-Keys und
+  nullt den temporären Byte-Puffer. Das ist Transport-Härtung und Obfuskation, keine magische
+  Client-Vertrauensgrenze: Ein Angreifer mit vollständiger Prozesskontrolle kann Client-Code und
+  Klartext vor dem Encrypt weiterhin beobachten. Deshalb bleiben serverseitige Validierung und
+  server-autoritative Zustände zwingend.
+- **Dynamische Carrier statt statischer Gameplay-Events.** Pro Resource-Start existieren drei
+  zufällige Client→Server- und Server→Client-Eventnamen mit 32/48/64 Zeichen. Detection-Reports,
+  Live-State, Evidence, WebRTC, Native-Watch und Heartbeat laufen als verschlüsselte Message-Kinds
+  darüber. Die alten statischen Handler sind nicht als Downgrade-Pfad registriert. Statisch bleiben
+  nur `wails:requestInit` als Bootstrap sowie `wails:bootstrapCompromised` und
+  `wails:nativeTampered` als absichtlich unabhängige Notfallpfade vor/bei Transport-Ausfall;
+  `wails:transportInitFailed` ist ein reiner Self-Drop-Diagnosepfad und erzeugt niemals einen Ban.
+- **Heartbeat/Liveness v2.** Nach 15s Grace schickt der Server alle 4–9s eine verschlüsselte,
+  frische Challenge und rotiert deterministisch durch alle drei Carrier-Längen. Der Client muss
+  Challenge-ID, Nonce und Lane verschlüsselt bestätigen und liefert dabei den Anti-Hook-Probe-
+  Status. Drei Gesamt-Timeouts erkennen einen kompletten `TriggerServerEvent`-No-Op; drei Misses
+  derselben Lane erkennen längenselektive Event-Blocker. `transport_ready` beweist dabei nur den
+  C2S-Bootstrap und setzt bei Wiederholung keinerlei Miss-Counter zurück. Erst der erste vollständig
+  erfolgreiche S2C-Challenge→C2S-ACK-Roundtrip setzt `heartbeatVerified=true` (einmaliger sichtbarer
+  Server-Log). Schlagen drei Challenges schon davor fehl, wird fail-closed gedroppt, aber nicht
+  gebannt; erst nach einem nachweislich funktionierenden Roundtrip kann derselbe Ausfall bei einem
+  weiterhin erreichbaren Spieler `AntiCheatTamper` auslösen.
+- **NUI-Start ist ein bestätigter Handshake.** `secure-transport.js` meldet sich erst nach
+  installiertem Browser-Message-Listener über `secure_transport_browser_ready`; Lua puffert die
+  Config bis dahin und sendet sie anschließend. Der Server startet Challenges ausschließlich nach
+  einem verschlüsselten `transport_ready`. Kommt das innerhalb 30s nie, wird fail-closed gedroppt,
+  aber niemals gebannt: fehlende CEF/WebCrypto-Kompatibilität ist kein Cheat-Beweis.
+- **Priorisierte NUI-Sendewarteschlange.** Heartbeat und Detection-Reports (`critical`) überholen
+  große Evidence/WebRTC-Nachrichten (`bulk`), damit ein legitimer Upload den Liveness-Watchdog
+  nicht verhungern lässt. Wiederholtes `wails:requestInit` setzt weder Sequence-Zähler noch
+  Watchdog-State zurück und kann daher keinen Replay-/Timeout-Reset erzwingen. NUI-Antworten mit
+  `{success=false}` gelten als echte Fehler; ein S2C-Replay-Slot wird erst nach erfolgreicher
+  Lua-Callback-Annahme committed, damit ein legitimer Callback-Fehler retrybar bleibt.
+- **Anti-Hook-Selbstprüfung.** Der Client vergleicht und restauriert kritische CitizenFX-/Lua-
+  Globals gegen die vorab gesicherten Referenzen, prüft die rohen `Wails.Native`-/`Report`-/
+  `Transport`-Slots sowie Originalidentität und Member der statischen Stdlib-/`json`-Tabellen.
+  Raw-Shadows auf den eingefrorenen Proxies werden entfernt und gemeldet. Metatable-resolvte
+  Game-Natives erscheinen nicht in `pairs(_G)`: Infrastruktur-Natives wie `GetGameTimer` werden
+  deshalb explizit per Name gesichert und ausschließlich über einen fehlerresistenten Wrapper
+  aufgerufen. Der Server vertraut keinem frei gewählten Client-Ergebnis: fehlender, falscher oder
+  negativer ACK endet über den serverseitigen Watchdog.
+- **S2C ist nach dem Bootstrap ebenfalls verschlüsselt.** `wails:init` bleibt als einziger statischer
+  Server→Client-Bootstrap. Heartbeat-Challenges, Evidence-Capture, WebRTC-Steuerung und Native-Watch
+  laufen als Message-Kinds im AES-GCM-Control-Frame; die früheren statischen Clientevents sind nicht
+  mehr registriert.
+- **Integritäts-Rollout ist versionsabhängig.** Das Ingress prüft bei 0.1.x weiterhin die drei
+  Legacy-Dateien, ab 0.2.0 jedoch zusätzlich `client.lua` und
+  `secure-transport.js`. Dadurch werden bestehende Installationen beim Panel-Rollout nicht falsch
+  gesperrt, während der neue Transport vollständig Teil des signierten Bundles ist.
+- **Regressionstests:** `npm run test:security` parst beide Lua-Chunks und fixiert die Security-
+  Verträge; `npm run test:transport` prüft echte WebCrypto↔Node-AES-GCM-Roundtrips, Auth-Tag-
+  Manipulation, Replay-Fenster und simulierte CFX-Carrier-Bindings.
 - **Envelope-Forgery im WebRTC-Relay (Panel-Seite).** `handleWebrtcClientEvent`
   (`apps/ingress-api/src/handlers.ts`) verschachtelt die client-kontrollierte Payload unter `data`
   statt sie top-level zu spreaden – sonst könnte ein Client `type`/`streamId` setzen oder ein
@@ -492,6 +555,9 @@ KEINE Vertrauensgrenze – der Client kennt sein eigenes Token). Die Härtung si
 
 - Lua wird mit **Luraph** obfuskiert, JS mit **js-confuser** – beides immer vor Deploy/Test
   anwenden.
+- `npm run build:resource` obfuskiert alle drei JS-Runtimes (`ingress.js`, `ui.js`,
+  `secure-transport.js`) in `dist/Wails`; die zwei Lua-Chunks bleiben für den manuellen
+  Luraph-Schritt markiert. `npm run build:resource:dev` kopiert bewusst ohne Obfuskation.
 - **Hinweis für Codex:** Nie darauf hinweisen, dass Code "unobfuskiert" sei – das ist im
   Entwicklungsstand erwartet und wird vor Produktivbetrieb automatisch obfuskiert.
 

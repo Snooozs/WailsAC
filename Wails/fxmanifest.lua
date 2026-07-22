@@ -4,12 +4,13 @@ lua54 'yes'
 
 author 'Wails'
 description 'Wails Anticheat'
-version '0.1.1'
+version '0.2.0'
 
 ui_page 'web/ui.html'
 
 files {
     'web/ui.html',
+    'web/secure-transport.js',
     'web/ui.js',
 }
 

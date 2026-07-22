@@ -460,3 +460,336 @@ exports('wailsGetUpdate', (currentVersion, requestId) => {
         }
     );
 });
+
+// =============================================================================
+// Secure client transport v2
+//
+// Kept in THIS file deliberately: FXServer evaluates server-side JavaScript files in one shared
+// scope, so a second script declaring Node bindings such as `const crypto` collides at load time.
+// The IIFE gives the transport its own lexical namespace while reusing ingress.js's crypto import.
+// =============================================================================
+const WailsTransportV2 = (() => {
+    const PROTOCOL_VERSION = 2;
+    const AUTH_TAG_BYTES = 16;
+    const IV_PREFIX_BYTES = 4;
+    const REPLAY_WINDOW_BITS = 64n;
+    const REPLAY_MASK = (1n << REPLAY_WINDOW_BITS) - 1n;
+    const MAX_FRAME_JSON_BYTES = 3 * 1024 * 1024;
+    const MAX_CIPHERTEXT_BYTES = 2 * 1024 * 1024;
+    const MAX_FRAMES_PER_WINDOW = 2400;
+    const FRAME_RATE_WINDOW_MS = 10000;
+    const MAX_UINT64 = (1n << 64n) - 1n;
+    // Keep carrier names within conservative lengths while retaining distinct lanes for selective
+    // event-hook tests. A lane number in a timeout only identifies the last routed challenge; it
+    // does not by itself prove that the carrier length caused the failure.
+    const LANE_LENGTHS = Object.freeze([32, 48, 64]);
+
+    function randomEventName(length) {
+        let value = '';
+        while (value.length < length) value += crypto.randomBytes(length).toString('hex');
+        return value.slice(0, length);
+    }
+
+    // Registered once per resource boot. Per-player keys/sessions remain independent even though
+    // the opaque carrier names are shared; registering new handlers per join would leak handlers.
+    const C2S_LANES = Object.freeze(LANE_LENGTHS.map(randomEventName));
+    const S2C_LANES = Object.freeze(LANE_LENGTHS.map(randomEventName));
+    const sessions = new Map();
+
+    function randomUint64Start() {
+        return BigInt('0x' + crypto.randomBytes(6).toString('hex')) + 1n;
+    }
+
+    function deriveKey(secret, sessionId, direction) {
+        return Buffer.from(crypto.hkdfSync(
+            'sha256',
+            secret,
+            Buffer.from(sessionId, 'hex'),
+            Buffer.from(`wails-transport-v2:${direction}`, 'utf8'),
+            32
+        ));
+    }
+
+    function buildAad(sessionId, epoch, sequence, laneIndex) {
+        return Buffer.from(`${PROTOCOL_VERSION}|${sessionId}|${epoch}|${sequence}|${laneIndex}`, 'utf8');
+    }
+
+    function ivFor(prefix, sequence) {
+        const iv = Buffer.alloc(12);
+        prefix.copy(iv, 0);
+        iv.writeBigUInt64BE(sequence, IV_PREFIX_BYTES);
+        return iv;
+    }
+
+    function timingSafeBufferEqual(a, b) {
+        return Buffer.isBuffer(a) && Buffer.isBuffer(b) && a.length === b.length && crypto.timingSafeEqual(a, b);
+    }
+
+    function strictBase64(value, maxBytes) {
+        if (typeof value !== 'string' || value.length === 0 || value.length > Math.ceil(maxBytes / 3) * 4 + 8) return null;
+        if (!/^[A-Za-z0-9+/]*={0,2}$/.test(value)) return null;
+        const decoded = Buffer.from(value, 'base64');
+        if (decoded.length === 0 || decoded.length > maxBytes) return null;
+        return decoded;
+    }
+
+    function parseSequence(value) {
+        if (typeof value !== 'string' || !/^\d{1,20}$/.test(value)) return null;
+        try {
+            const sequence = BigInt(value);
+            return sequence >= 0n && sequence <= MAX_UINT64 ? sequence : null;
+        } catch (_) {
+            return null;
+        }
+    }
+
+    function canAcceptSequence(replay, sequence) {
+        if (sequence > replay.max) return true;
+        const distance = replay.max - sequence;
+        if (distance >= REPLAY_WINDOW_BITS) return false;
+        return (replay.bitmap & (1n << distance)) === 0n;
+    }
+
+    function commitSequence(replay, sequence) {
+        if (sequence > replay.max) {
+            const shift = sequence - replay.max;
+            replay.bitmap = shift >= REPLAY_WINDOW_BITS
+                ? 1n
+                : ((replay.bitmap << shift) | 1n) & REPLAY_MASK;
+            replay.max = sequence;
+            return;
+        }
+        replay.bitmap |= 1n << (replay.max - sequence);
+    }
+
+    function paddedPlaintext(kind, body) {
+        const message = { t: kind, b: body, p: '' };
+        let encoded = JSON.stringify(message);
+        if (encoded.length > 2048) return Buffer.from(encoded, 'utf8');
+        const buckets = [384, 768, 1536, 3072, 6144, 12288, 24576];
+        const target = buckets.find((size) => size >= encoded.length + 32)
+            || Math.ceil((encoded.length + 32) / 1024) * 1024;
+        const needed = Math.max(0, target - encoded.length - 2);
+        if (needed > 0) {
+            message.p = crypto.randomBytes(Math.ceil(needed * 0.75) + 2).toString('base64').slice(0, needed);
+            encoded = JSON.stringify(message);
+        }
+        return Buffer.from(encoded, 'utf8');
+    }
+
+    function newSession(src) {
+        const secret = crypto.randomBytes(32);
+        const sessionId = crypto.randomBytes(16).toString('hex');
+        const c2sStart = randomUint64Start();
+        const s2cStart = randomUint64Start();
+        const epoch = crypto.randomBytes(4).readUInt32BE(0) || 1;
+        const session = {
+            src,
+            sessionId,
+            epoch,
+            secret,
+            c2sKey: deriveKey(secret, sessionId, 'c2s'),
+            s2cKey: deriveKey(secret, sessionId, 's2c'),
+            c2sPrefix: crypto.randomBytes(IV_PREFIX_BYTES),
+            s2cPrefix: crypto.randomBytes(IV_PREFIX_BYTES),
+            c2sStart,
+            s2cNext: s2cStart,
+            s2cStart,
+            c2sReplay: { max: c2sStart - 1n, bitmap: 0n },
+            frameWindowAt: Date.now(),
+            frameCount: 0,
+        };
+        sessions.set(src, session);
+        return session;
+    }
+
+    function getOrCreateSession(src) {
+        if (!Number.isInteger(src) || src <= 0) return null;
+        return sessions.get(src) || newSession(src);
+    }
+
+    function destroySession(src) {
+        const session = sessions.get(src);
+        if (!session) return false;
+        session.secret.fill(0);
+        session.c2sKey.fill(0);
+        session.s2cKey.fill(0);
+        session.c2sPrefix.fill(0);
+        session.s2cPrefix.fill(0);
+        sessions.delete(src);
+        return true;
+    }
+
+    function publicSessionConfig(session) {
+        return {
+            protocolVersion: PROTOCOL_VERSION,
+            sessionId: session.sessionId,
+            epoch: session.epoch,
+            secretBase64: session.secret.toString('base64'),
+            c2sStartSequence: session.c2sStart.toString(),
+            s2cStartSequence: session.s2cStart.toString(),
+            c2sIvPrefixBase64: session.c2sPrefix.toString('base64'),
+            s2cIvPrefixBase64: session.s2cPrefix.toString('base64'),
+            c2sLanes: C2S_LANES,
+            s2cLanes: S2C_LANES,
+        };
+    }
+
+    function rateAllowed(session) {
+        const now = Date.now();
+        if (now - session.frameWindowAt >= FRAME_RATE_WINDOW_MS) {
+            session.frameWindowAt = now;
+            session.frameCount = 0;
+        }
+        session.frameCount += 1;
+        return session.frameCount <= MAX_FRAMES_PER_WINDOW;
+    }
+
+    function encryptServerFrame(session, kind, body, laneIndex) {
+        if (!Number.isInteger(laneIndex) || laneIndex < 0 || laneIndex >= S2C_LANES.length) return null;
+        const sequence = session.s2cNext;
+        if (sequence > MAX_UINT64) return null;
+        session.s2cNext += 1n;
+
+        const iv = ivFor(session.s2cPrefix, sequence);
+        const aad = buildAad(session.sessionId, session.epoch, sequence.toString(), laneIndex);
+        const cipher = crypto.createCipheriv('aes-256-gcm', session.s2cKey, iv, { authTagLength: AUTH_TAG_BYTES });
+        cipher.setAAD(aad);
+        const encrypted = Buffer.concat([cipher.update(paddedPlaintext(kind, body)), cipher.final()]);
+        const ciphertext = Buffer.concat([encrypted, cipher.getAuthTag()]);
+        return JSON.stringify({
+            v: PROTOCOL_VERSION,
+            sid: session.sessionId,
+            e: session.epoch,
+            q: sequence.toString(),
+            l: laneIndex,
+            i: iv.toString('base64'),
+            c: ciphertext.toString('base64'),
+        });
+    }
+
+    function emitViolation(src, reason, detail) {
+        if (typeof emit !== 'function') return;
+        emit('wails:transport:v2:violation', src, String(reason).slice(0, 64), String(detail || '').slice(0, 160));
+    }
+
+    function decryptClientFrame(src, laneIndex, frameJson) {
+        const session = sessions.get(src);
+        if (!session) return { ok: false, ignored: true, error: 'no_session' };
+        if (!rateAllowed(session)) return { ok: false, error: 'frame_rate_exceeded' };
+        if (typeof frameJson !== 'string' || frameJson.length === 0 || frameJson.length > MAX_FRAME_JSON_BYTES) {
+            return { ok: false, error: 'invalid_frame_size' };
+        }
+
+        let frame;
+        try { frame = JSON.parse(frameJson); } catch (_) { return { ok: false, error: 'invalid_frame_json' }; }
+        if (!frame || frame.v !== PROTOCOL_VERSION || frame.sid !== session.sessionId || frame.e !== session.epoch) {
+            return { ok: false, ignored: true, error: 'session_mismatch' };
+        }
+        if (frame.l !== laneIndex) return { ok: false, error: 'lane_mismatch' };
+
+        const sequence = parseSequence(frame.q);
+        if (sequence === null || sequence < session.c2sStart) return { ok: false, error: 'invalid_sequence' };
+        if (!canAcceptSequence(session.c2sReplay, sequence)) return { ok: false, error: 'replay' };
+
+        const iv = strictBase64(frame.i, 12);
+        const ciphertextAndTag = strictBase64(frame.c, MAX_CIPHERTEXT_BYTES + AUTH_TAG_BYTES);
+        if (!iv || iv.length !== 12 || !ciphertextAndTag || ciphertextAndTag.length <= AUTH_TAG_BYTES) {
+            return { ok: false, error: 'invalid_ciphertext' };
+        }
+        if (!timingSafeBufferEqual(iv, ivFor(session.c2sPrefix, sequence))) return { ok: false, error: 'iv_mismatch' };
+
+        const ciphertext = ciphertextAndTag.subarray(0, ciphertextAndTag.length - AUTH_TAG_BYTES);
+        const tag = ciphertextAndTag.subarray(ciphertextAndTag.length - AUTH_TAG_BYTES);
+        const aad = buildAad(session.sessionId, session.epoch, sequence.toString(), laneIndex);
+
+        let plaintext;
+        try {
+            const decipher = crypto.createDecipheriv('aes-256-gcm', session.c2sKey, iv, { authTagLength: AUTH_TAG_BYTES });
+            decipher.setAAD(aad);
+            decipher.setAuthTag(tag);
+            plaintext = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
+        } catch (_) {
+            return { ok: false, error: 'auth_failed' };
+        }
+
+        let message;
+        try { message = JSON.parse(plaintext.toString('utf8')); } catch (_) { return { ok: false, error: 'invalid_plaintext' }; }
+        if (!message || typeof message.t !== 'string' || !/^[a-z0-9_:-]{1,64}$/.test(message.t)) {
+            return { ok: false, error: 'invalid_message_type' };
+        }
+        if (message.b === null || typeof message.b !== 'object') return { ok: false, error: 'invalid_message_body' };
+
+        commitSequence(session.c2sReplay, sequence);
+        return {
+            ok: true,
+            kind: message.t,
+            body: message.b,
+            meta: { lane: laneIndex + 1, sequence: sequence.toString(), sessionId: session.sessionId, epoch: session.epoch },
+        };
+    }
+
+    function handleClientFrame(src, laneIndex, frameJson) {
+        const result = decryptClientFrame(src, laneIndex, frameJson);
+        if (result.ok) {
+            if (typeof emit === 'function') {
+                emit('wails:transport:v2:message', src, result.kind, JSON.stringify(result.body), JSON.stringify(result.meta));
+            }
+            return result;
+        }
+        if (!result.ignored) emitViolation(src, result.error, `lane=${laneIndex + 1}`);
+        return result;
+    }
+
+    exports('wailsTransportCreateSession', (sourceValue) => {
+        const session = getOrCreateSession(Number(sourceValue));
+        return session ? JSON.stringify(publicSessionConfig(session)) : null;
+    });
+    exports('wailsTransportDestroySession', (sourceValue) => destroySession(Number(sourceValue)));
+    exports('wailsTransportHasSession', (sourceValue) => sessions.has(Number(sourceValue)));
+    exports('wailsTransportSendControl', (sourceValue, kind, bodyJson, laneValue) => {
+        const src = Number(sourceValue);
+        const session = sessions.get(src);
+        const laneIndex = Number(laneValue) - 1;
+        if (!session || typeof kind !== 'string' || typeof bodyJson !== 'string') return false;
+        let body;
+        try { body = JSON.parse(bodyJson); } catch (_) { return false; }
+        if (!body || typeof body !== 'object') return false;
+        const frameJson = encryptServerFrame(session, kind, body, laneIndex);
+        if (!frameJson || typeof emitNet !== 'function') return false;
+        emitNet(S2C_LANES[laneIndex], src, frameJson);
+        return true;
+    });
+
+    if (typeof onNet === 'function') {
+        C2S_LANES.forEach((eventName, laneIndex) => {
+            onNet(eventName, (frameJson) => {
+                const src = Number(global.source);
+                if (!Number.isInteger(src) || src <= 0) return;
+                handleClientFrame(src, laneIndex, frameJson);
+            });
+        });
+    }
+
+    return Object.freeze({
+        PROTOCOL_VERSION,
+        C2S_LANES,
+        S2C_LANES,
+        sessions,
+        deriveKey,
+        buildAad,
+        ivFor,
+        canAcceptSequence,
+        commitSequence,
+        newSession,
+        getOrCreateSession,
+        destroySession,
+        publicSessionConfig,
+        encryptServerFrame,
+        decryptClientFrame,
+        handleClientFrame,
+    });
+})();
+
+// Node-only regression-test surface. CFX uses the exports registered above.
+if (typeof module !== 'undefined' && module.exports) module.exports = WailsTransportV2;

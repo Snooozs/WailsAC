@@ -6,9 +6,12 @@
   "type": "module",
   "scripts": {
     "build:resource": "node scripts/build-resource.mjs",
-    "build:resource:dev": "node scripts/build-resource.mjs --dev"
+    "build:resource:dev": "node scripts/build-resource.mjs --dev",
+    "test:security": "node scripts/test-wails-security.mjs && node scripts/test-secure-transport.mjs",
+    "test:transport": "node scripts/test-secure-transport.mjs"
   },
   "devDependencies": {
-    "js-confuser": "^2.1.3"
+    "js-confuser": "^2.1.3",
+    "luaparse": "^0.3.1"
   }
 }
