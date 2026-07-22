@@ -233,8 +233,31 @@ assert.match(server, /Secure transport could not initialize/);
 assert.match(server, /secure transport ready for/);
 assert.match(server, /heartbeatVerified = false/);
 assert.match(server, /secure transport heartbeat verified for/);
-assert.match(server, /GetPlayerPing\(src\).*state\.heartbeatVerified/s);
-assert.match(server, /Secure transport never completed a heartbeat roundtrip/);
+// 2026-07-23: a heartbeat failure bans even if this player never had a prior successful roundtrip
+// (previously kick-only, as a safety net against ordinary slow/loading clients - now redundant
+// with the spawn-anchored windows, since a heartbeat challenge only ever fires after a confirmed
+// sign of life). GetPlayerPing > 0 is still required either way - that guard is unrelated to
+// heartbeatVerified and protects against banning someone who has already lost their connection.
+const heartbeatMissBlock = blockBetween(
+  server,
+  "if GetPlayerPing(src) and GetPlayerPing(src) > 0 then",
+  "-- A selective event-name/length hook",
+);
+assert.doesNotMatch(
+  heartbeatMissBlock,
+  /and state\.heartbeatVerified/,
+  "a heartbeat-failure ban must not require a prior successful roundtrip",
+);
+assert.match(heartbeatMissBlock, /Secure transport never completed a heartbeat roundtrip/);
+assert.ok(
+  heartbeatMissBlock.indexOf("Secure transport never completed a heartbeat roundtrip")
+    < heartbeatMissBlock.indexOf("scheduleTransportTamperBan("),
+  "the never-verified case must still reach scheduleTransportTamperBan (ban), not just DropPlayer",
+);
+assert.match(
+  heartbeatMissBlock,
+  /DropPlayer\(src, '\[Wails Anticheat\] Secure transport became unavailable\. Please reconnect\.'\)/,
+);
 assert.match(server, /sendSecureControl\(src, 'heartbeat_challenge'/);
 assert.match(server, /Encrypted anticheat transport failed %d consecutive challenges/);
 // secureSend, not Transport.Send/Wails.Transport.Send (changed 2026-07-22) - a rawset(Transport,

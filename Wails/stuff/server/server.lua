@@ -2007,7 +2007,24 @@ CreateThread(function()
                                     )
                                 end
 
-                                if GetPlayerPing(src) and GetPlayerPing(src) > 0 and state.heartbeatVerified then
+                                -- Bans regardless of whether a heartbeat has ever succeeded before for
+                                -- this player (changed 2026-07-23, user request). Previously "never
+                                -- verified" was kick-only as an extra safety net against ordinary slow/
+                                -- loading clients being mistaken for tampering - now redundant with the
+                                -- spawn-anchored windows above (TRANSPORT_SPAWN_TIMEOUT_MS): a heartbeat
+                                -- challenge is only ever sent after a confirmed sign of life plus a full
+                                -- startup grace period, so reaching this point without ever verifying is
+                                -- no longer ordinary loading time, it's a real failure either way.
+                                -- GetPlayerPing > 0 still gates it: that's a separate, still-valid guard
+                                -- against banning someone who is genuinely disconnecting/has already lost
+                                -- their connection, which is unrelated to tampering.
+                                if GetPlayerPing(src) and GetPlayerPing(src) > 0 then
+                                    if not state.heartbeatVerified then
+                                        logWarn(('Secure transport never completed a heartbeat roundtrip for %s: %s'):format(
+                                            GetPlayerName(src) or ('#' .. tostring(src)),
+                                            failureReason
+                                        ))
+                                    end
                                     scheduleTransportTamperBan(
                                         src,
                                         state,
@@ -2015,15 +2032,7 @@ CreateThread(function()
                                     )
                                 else
                                     state.banning = true
-                                    if not state.heartbeatVerified then
-                                        logWarn(('Secure transport never completed a heartbeat roundtrip for %s: %s'):format(
-                                            GetPlayerName(src) or ('#' .. tostring(src)),
-                                            failureReason
-                                        ))
-                                        DropPlayer(src, '[Wails Anticheat] Secure transport verification failed. Please reconnect.')
-                                    else
-                                        DropPlayer(src, '[Wails Anticheat] Secure transport became unavailable. Please reconnect.')
-                                    end
+                                    DropPlayer(src, '[Wails Anticheat] Secure transport became unavailable. Please reconnect.')
                                 end
                             else
                                 -- A selective event-name/length hook commonly kills only one

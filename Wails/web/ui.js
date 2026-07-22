@@ -529,15 +529,52 @@
   // without touching the WebGL side at all, so only this diagnostic path changes.
   let healthCheckCanvas = null;
   const HEALTH_CHECK_SAMPLE_SIZE = 20;
+  // A single fixed sample point produced false positives (2026-07-23): any transient flat-colored
+  // frame at that exact spot - a death/interior fade to black, the pause/interaction menu, or just
+  // looking straight at a plain wall/sky - reads identically to a genuinely broken hook, and a
+  // single unlucky 5s tick was enough to log it. Sampling several spread-out points and only
+  // flagging when ALL of them are simultaneously flat makes that far less likely: a real frame with
+  // actual game content almost never has every one of these regions uniform at once, while a truly
+  // dead/placeholder canvas is uniform everywhere.
+  const HEALTH_CHECK_SAMPLE_POINTS = [
+    [0.25, 0.25],
+    [0.75, 0.25],
+    [0.5, 0.5],
+    [0.25, 0.75],
+    [0.75, 0.75],
+  ];
+  // Even with multi-point sampling, a single check can still coincide with a transient flat frame
+  // across all points at once (e.g. a full-screen fade). A genuinely dead hook stays dead across
+  // consecutive checks - it doesn't self-recover - so only escalate to the loud error after several
+  // failures in a row instead of on the first one.
+  const HEALTH_CHECK_FAIL_THRESHOLD = 3;
+  let healthCheckConsecutiveFailures = 0;
 
-  /** Checks whether the canvas actually contains game content (not just a black/blue image). */
+  function sampleRegionHealth(canvas, ctx, xFraction, yFraction) {
+    const sampleX = Math.floor(canvas.width * xFraction);
+    const sampleY = Math.floor(canvas.height * yFraction);
+
+    ctx.drawImage(canvas, sampleX, sampleY, HEALTH_CHECK_SAMPLE_SIZE, HEALTH_CHECK_SAMPLE_SIZE, 0, 0, HEALTH_CHECK_SAMPLE_SIZE, HEALTH_CHECK_SAMPLE_SIZE);
+    const data = ctx.getImageData(0, 0, HEALTH_CHECK_SAMPLE_SIZE, HEALTH_CHECK_SAMPLE_SIZE).data;
+
+    const firstPixel = [data[0], data[1], data[2], data[3]];
+    let uniform = true;
+    let blueCount = 0;
+    for (let i = 0; i < data.length; i += 4) {
+      if (uniform && (data[i] !== firstPixel[0] || data[i + 1] !== firstPixel[1] ||
+          data[i + 2] !== firstPixel[2] || data[i + 3] !== firstPixel[3])) {
+        uniform = false;
+      }
+      if (data[i] < 50 && data[i + 1] < 50 && data[i + 2] > 200) blueCount += 1;
+    }
+    return { uniform, mostlyBlue: blueCount > (data.length / 4) * 0.5 };
+  }
+
+  /** Checks whether the canvas actually contains game content (not just a black/blue image).
+   * Only reports unhealthy if every sampled point looks flat/placeholder at once - see
+   * HEALTH_CHECK_SAMPLE_POINTS above for why a single point isn't enough evidence on its own. */
   function checkGameViewHealth(canvas) {
     try {
-      const w = canvas.width;
-      const h = canvas.height;
-      const sampleX = Math.floor(w * 0.4);
-      const sampleY = Math.floor(h * 0.4);
-
       if (!healthCheckCanvas) {
         healthCheckCanvas = document.createElement('canvas');
         healthCheckCanvas.width = HEALTH_CHECK_SAMPLE_SIZE;
@@ -546,35 +583,20 @@
       const ctx = healthCheckCanvas.getContext('2d');
       if (!ctx) return false;
 
-      // Copy just the sampled region from the WebGL capture canvas into our 2D-context canvas.
-      ctx.drawImage(canvas, sampleX, sampleY, HEALTH_CHECK_SAMPLE_SIZE, HEALTH_CHECK_SAMPLE_SIZE, 0, 0, HEALTH_CHECK_SAMPLE_SIZE, HEALTH_CHECK_SAMPLE_SIZE);
-      const imageData = ctx.getImageData(0, 0, HEALTH_CHECK_SAMPLE_SIZE, HEALTH_CHECK_SAMPLE_SIZE);
-      const data = imageData.data;
+      const samples = HEALTH_CHECK_SAMPLE_POINTS.map(([xFraction, yFraction]) =>
+        sampleRegionHealth(canvas, ctx, xFraction, yFraction));
 
-      // Check whether all pixels are identical, which suggests a static or empty image
-      const firstPixel = [data[0], data[1], data[2], data[3]];
-      let allSame = true;
-      for (let i = 0; i < data.length; i += 4) {
-        if (data[i] !== firstPixel[0] || data[i+1] !== firstPixel[1] ||
-            data[i+2] !== firstPixel[2] || data[i+3] !== firstPixel[3]) {
-          allSame = false;
-          break;
-        }
-      }
-      // If all pixels are identical, the canvas may be dead
-      // (unless the game happens to show a completely solid-color scene, which is unlikely)
-      if (allSame) {
-        console.warn('[Wails] GameView health check: canvas appears static (all pixels same)');
+      // If every sampled region is individually a single solid color, the canvas may be dead
+      // (unless the game happens to show a completely solid-color scene at every sampled point at
+      // once, which is unlikely).
+      if (samples.every((sample) => sample.uniform)) {
+        console.warn('[Wails] GameView health check: canvas appears static at every sampled point (all pixels same)');
         return false;
       }
 
-      // Check whether the image is predominantly blue (the placeholder color), which suggests a hook failure
-      let blueCount = 0;
-      for (let i = 0; i < data.length; i += 4) {
-        if (data[i] < 50 && data[i+1] < 50 && data[i+2] > 200) blueCount++;
-      }
-      if (blueCount > data.length / 4 * 0.5) {
-        console.warn('[Wails] GameView health check: too much blue (placeholder color)');
+      // Predominantly blue (the placeholder color) at every sampled point suggests a hook failure.
+      if (samples.every((sample) => sample.mostlyBlue)) {
+        console.warn('[Wails] GameView health check: too much blue (placeholder color) at every sampled point');
         return false;
       }
 
@@ -587,17 +609,28 @@
 
   function startHealthCheck(canvas) {
     if (healthCheckInterval) clearInterval(healthCheckInterval);
+    healthCheckConsecutiveFailures = 0;
     healthCheckInterval = setInterval(() => {
       if (!canvas || !gameView || !gameView.isAlive()) {
+        // Context loss is a hard technical fact, not a pixel-sampling heuristic - worth surfacing
+        // immediately rather than waiting on the consecutive-failure threshold below.
         console.warn('[Wails] GameView health check: context lost or destroyed');
         lastHealthCheckOk = false;
         return;
       }
       lastHealthCheckOk = checkGameViewHealth(canvas);
       if (!lastHealthCheckOk) {
-        // Only warn; do not restart automatically because that could interrupt the stream
-        // The operator can see in the log that the hook is no longer working.
-        console.error('[Wails] GameView health check FAILED — capture may be broken!');
+        healthCheckConsecutiveFailures += 1;
+        if (healthCheckConsecutiveFailures >= HEALTH_CHECK_FAIL_THRESHOLD) {
+          // Only warn; do not restart automatically because that could interrupt the stream
+          // The operator can see in the log that the hook is no longer working.
+          console.error(`[Wails] GameView health check FAILED — capture may be broken! (${healthCheckConsecutiveFailures} consecutive checks)`);
+        }
+      } else {
+        if (healthCheckConsecutiveFailures >= HEALTH_CHECK_FAIL_THRESHOLD) {
+          console.log('[Wails] GameView health check recovered');
+        }
+        healthCheckConsecutiveFailures = 0;
       }
     }, 5000);
   }
