@@ -351,7 +351,10 @@ const LEGACY_REQUIRED_INTEGRITY_PATHS = [
 const TRANSPORT_V2_REQUIRED_INTEGRITY_PATHS = [
   ...LEGACY_REQUIRED_INTEGRITY_PATHS,
   "stuff/client/client.lua",
-  "web/secure-transport.js",
+  // Was "web/secure-transport.js" — that file's code now lives inside ui.js (merged 2026-07-22),
+  // so this entry moved with it rather than being dropped, keeping the browser-side transport
+  // crypto code covered instead of silently going unchecked as a side effect of the merge.
+  "web/ui.js",
 ] as const;
 
 /**
@@ -374,8 +377,8 @@ async function blacklistUnlessAdminOwned(license: License, reason: string): Prom
 
 /**
  * Anti-crack: server.lua reports the raw content of a fixed set of security-critical resource
- * files (manifest, server/client core, ingress and secure-transport runtimes — see AGENTS.md) at
- * boot; compared here
+ * files (manifest, server/client core, ingress, and ui.js - which also contains the browser-side
+ * secure-transport runtime, see AGENTS.md) at boot; compared here
  * directly against VersionBundle.files, the same signed reference the auto-updater already
  * stores for that exact version — no new table, no signature re-verification needed since the
  * comparison is against our own DB, not client-supplied trust. No VersionBundle for the reported

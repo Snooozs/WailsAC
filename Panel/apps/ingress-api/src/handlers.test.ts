@@ -507,7 +507,7 @@ describe("Anti-Crack - resource integrity report", () => {
   const transportV2Contents = {
     ...contents,
     "stuff/client/client.lua": "client",
-    "web/secure-transport.js": "secure-transport",
+    "web/ui.js": "ui",
   };
   const transportV2Files = Object.entries(transportV2Contents).map(([path, content]) => ({
     path,
@@ -583,7 +583,7 @@ describe("Anti-Crack - resource integrity report", () => {
       data: {
         isBanned: true,
         banReason:
-          "Anti-Crack: integrity check failed: stuff/client/client.lua, web/secure-transport.js",
+          "Anti-Crack: integrity check failed: stuff/client/client.lua, web/ui.js",
       },
     });
   });

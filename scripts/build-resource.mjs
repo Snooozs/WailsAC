@@ -8,13 +8,15 @@
 //   node scripts/build-resource.mjs --dev    -> dev build, everything copied verbatim
 //
 // Obfuscation split (see AGENTS.md "Build & Obfuscation"):
-//   - Wails/stuff/server/ingress.js              -> js-confuser (target=node), prod only.
-//   - Wails/web/{ui,secure-transport}.js        -> js-confuser (target=browser), prod only.
-//     Deliberately a LIGHTER transform set than the server files — ui.js drives the
-//     multistream WebGL texture-parameter trick (see AGENTS.md), an exact, timing-sensitive call
-//     sequence that has never been verified against a real connected player even unobfuscated.
-//     controlFlowFlattening/deadCode restructure execution order and are the transforms most
-//     likely to disturb that sequence, so they're left off here.
+//   - Wails/stuff/server/ingress.js  -> js-confuser (target=node), prod only.
+//   - Wails/web/ui.js                -> js-confuser (target=browser), prod only. Also contains the
+//     secure-transport browser runtime (merged into this file 2026-07-22, see its own top-of-file
+//     marker comments — was previously a separate web/secure-transport.js). Deliberately a LIGHTER
+//     transform set than the server file — ui.js drives the multistream WebGL texture-parameter
+//     trick (see AGENTS.md), an exact, timing-sensitive call sequence that has never been verified
+//     against a real connected player even unobfuscated. controlFlowFlattening/deadCode restructure
+//     execution order and are the transforms most likely to disturb that sequence, so they're left
+//     off here.
 //   - Wails/stuff/client/client.lua
 //     Wails/stuff/server/server.lua -> Luraph, MANUAL step. The user has no Luraph API key and
 //       runs these two files through Luraph's web UI by hand before a real deploy. This script
@@ -41,7 +43,6 @@ const SERVER_JS_RELS = [
 ];
 const BROWSER_JS_RELS = [
   path.join("web", "ui.js"),
-  path.join("web", "secure-transport.js"),
 ];
 const LURAPH_FILES_REL = [
   path.join("stuff", "client", "client.lua"),
@@ -103,8 +104,8 @@ const JS_CONFUSER_BROWSER_OPTIONS = {
 const OBFUSCATION_TODO_TEXT = `Wails resource — manual Luraph obfuscation checklist
 =====================================================
 
-ingress.js, ui.js and secure-transport.js in this dist/ folder have ALREADY been
-obfuscated automatically (js-confuser).
+ingress.js and ui.js (which now also contains the secure-transport browser runtime) in this
+dist/ folder have ALREADY been obfuscated automatically (js-confuser).
 
 The two Lua files below are still the VERBATIM source copies. Luraph is a paid web-based
 service (no local API key configured for this build), so obfuscating them is a manual step:
@@ -177,7 +178,7 @@ async function main() {
   console.log(`Output:  ${OUT_DIR}`);
   console.log(`Files copied: ${fileCount}`);
   console.log(`ingress.js obfuscated: yes (js-confuser, target=node)`);
-  console.log(`ui.js / secure-transport.js obfuscated: yes (js-confuser, target=browser)`);
+  console.log(`ui.js (incl. secure-transport runtime) obfuscated: yes (js-confuser, target=browser)`);
   console.log("");
   console.log("!".repeat(70));
   console.log("MANUAL STEP REQUIRED — LURAPH OBFUSCATION (Lua)");

@@ -966,7 +966,10 @@ local INTEGRITY_CHECK_FILES = {
     'stuff/server/server.lua',
     'stuff/server/ingress.js',
     'stuff/client/client.lua',
-    'web/secure-transport.js',
+    -- Was 'web/secure-transport.js' — that file's code now lives inside ui.js (merged 2026-07-22),
+    -- so this entry moved with it rather than being dropped. Otherwise the browser-side transport
+    -- crypto code would go from checked to silently unchecked as a side effect of the merge.
+    'web/ui.js',
 }
 
 local function verifyIntegrity()

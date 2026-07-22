@@ -14,11 +14,35 @@ const require = createRequire(import.meta.url);
 const transportFile = process.argv[2]
   ? path.resolve(ROOT, process.argv[2])
   : path.join(ROOT, "Wails/stuff/server/ingress.js");
+// secure-transport.js was merged into ui.js 2026-07-22 - the browser runtime under test now lives
+// inside ui.js instead of its own file (see ui.js's own top-of-file marker comments for why).
 const browserTransportFile = process.argv[3]
   ? path.resolve(ROOT, process.argv[3])
   : transportFile.startsWith(path.join(ROOT, "dist"))
-    ? path.join(ROOT, "dist/Wails/web/secure-transport.js")
-    : path.join(ROOT, "Wails/web/secure-transport.js");
+    ? path.join(ROOT, "dist/Wails/web/ui.js")
+    : path.join(ROOT, "Wails/web/ui.js");
+
+const SECURE_TRANSPORT_START = "// === WAILS SECURE TRANSPORT (browser) START ===";
+const SECURE_TRANSPORT_END = "// === WAILS SECURE TRANSPORT (browser) END ===";
+
+/** Slices out just the secure-transport IIFE from ui.js so it can be sandbox-executed without
+ *  ui.js's DOM/WebGL/MediaRecorder/RTCPeerConnection code, which this minimal fake-browser
+ *  harness doesn't (and shouldn't need to) provide. Only works against unobfuscated source - the
+ *  marker comments this relies on do not survive js-confuser's minify step, so this intentionally
+ *  throws a clear error rather than silently testing the wrong (or no) code if pointed at an
+ *  obfuscated dist build. */
+function extractSecureTransportBlock(source, filePath) {
+  const startIndex = source.indexOf(SECURE_TRANSPORT_START);
+  const endIndex = source.indexOf(SECURE_TRANSPORT_END);
+  if (startIndex === -1 || endIndex === -1) {
+    throw new Error(
+      `Could not find the secure-transport markers in ${filePath}. If this is an obfuscated ` +
+      `dist build, the comments this extraction relies on do not survive js-confuser's minify ` +
+      `step - only unobfuscated source can be tested this way.`,
+    );
+  }
+  return source.slice(startIndex, endIndex);
+}
 
 function loadTransportCore(bindings = {}) {
   const source = fs.readFileSync(transportFile, "utf8");
@@ -245,7 +269,11 @@ const browserContext = vm.createContext({
     },
   },
 });
-vm.runInContext(fs.readFileSync(browserTransportFile, "utf8"), browserContext, {
+const browserTransportSource = extractSecureTransportBlock(
+  fs.readFileSync(browserTransportFile, "utf8"),
+  browserTransportFile,
+);
+vm.runInContext(browserTransportSource, browserContext, {
   filename: browserTransportFile,
 });
 assert.equal(messageListeners.length, 1);

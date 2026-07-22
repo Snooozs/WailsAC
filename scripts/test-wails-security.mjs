@@ -16,7 +16,6 @@ const manifest = read("Wails/fxmanifest.lua");
 const client = read("Wails/stuff/client/client.lua");
 const server = read("Wails/stuff/server/server.lua");
 const nodeTransport = read("Wails/stuff/server/ingress.js");
-const browserTransport = read("Wails/web/secure-transport.js");
 const nui = read("Wails/web/ui.js");
 const ingressHandlers = read("Panel/apps/ingress-api/src/handlers.ts");
 const evidenceRoute = read("Panel/apps/server/src/routes/evidence.ts");
@@ -42,10 +41,22 @@ function blockBetween(source, start, end) {
   return source.slice(startIndex, endIndex);
 }
 
+// secure-transport.js was merged into ui.js 2026-07-22 (a separate file only existed so it could
+// load, and thus run, before ui.js via its own <script> tag - see the marker comments themselves).
+// Extracting this exact slice lets the runtime vectors in test-secure-transport.mjs keep
+// sandbox-executing JUST the transport code in isolation, without ui.js's DOM/WebGL/MediaRecorder/
+// RTCPeerConnection dependencies the minimal fake-browser harness can't provide.
+const browserTransport = blockBetween(
+  nui,
+  "// === WAILS SECURE TRANSPORT (browser) START ===",
+  "// === WAILS SECURE TRANSPORT (browser) END ===",
+);
+
 assert.match(manifest, /version\s+['"]0\.2\.0['"]/, "resource version must be 0.2.0");
 assert.match(manifest, /stuff\/server\/ingress\.js/);
 assert.doesNotMatch(manifest, /stuff\/server\/transport\.js/);
-assert.match(manifest, /web\/secure-transport\.js/);
+assert.doesNotMatch(manifest, /web\/secure-transport\.js/, "secure-transport.js was merged into ui.js and no longer ships as its own file");
+assert.match(manifest, /web\/ui\.js/);
 
 // Regression contract for reverted commit 36fe0d5: an empty validator registry must never sit in
 // front of the shared ban choke point again.

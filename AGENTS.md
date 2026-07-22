@@ -58,7 +58,8 @@ Git-Log.
 ```
 Wails/
 ├── fxmanifest.lua       – Resource-Manifest (version-Feld = single source of truth der Version)
-├── web/                 – NUI-Page: secure-transport.js (WebCrypto) + ui.js (Multistream)
+├── web/                 – NUI-Page: ui.js (Multistream + secure-transport/WebCrypto, seit
+│                           2026-07-22 eine Datei — vorher zwei separate <script>-Tags)
 └── stuff/
     ├── client/
     │   └── client.lua        – gebündelter Client: [1] Native-Invoker (lädt zuerst) + [2] main
@@ -541,7 +542,9 @@ KEINE Vertrauensgrenze – der Client kennt sein eigenes Token). Die Härtung si
   Spieler eine flüchtige 256-Bit-Session und leitet per HKDF-SHA256 getrennte Richtungs-Keys ab.
   Nutzdaten und Message-Kind liegen ausschließlich in AES-256-GCM-Frames; ein monotones
   64-Bit-Sequence-Feld plus 64-Slot-Sliding-Window verwirft Replays. Der Client importiert das
-  Bootstrap-Secret in `web/secure-transport.js` sofort als nicht exportierbare WebCrypto-Keys und
+  Bootstrap-Secret im Secure-Transport-Block von `web/ui.js` (eigene, in sich geschlossene IIFE
+  ganz am Dateianfang — bis 2026-07-22 eine eigene `secure-transport.js`) sofort als nicht
+  exportierbare WebCrypto-Keys und
   nullt den temporären Byte-Puffer. Das ist Transport-Härtung und Obfuskation, keine magische
   Client-Vertrauensgrenze: Ein Angreifer mit vollständiger Prozesskontrolle kann Client-Code und
   Klartext vor dem Encrypt weiterhin beobachten. Deshalb bleiben serverseitige Validierung und
@@ -568,7 +571,7 @@ KEINE Vertrauensgrenze – der Client kennt sein eigenes Token). Die Härtung si
   weiterhin erreichbaren Spieler `AntiCheatTamper` auslösen. Tamper-Enforcement cached die vorher
   erfassten Identifiers und droppt lokal vor dem externen Ingress-Roundtrip; die Panel-Persistierung
   läuft danach weiter, sodass API-Latenz die Entfernung nicht verzögert.
-- **NUI-Start ist ein bestätigter Handshake.** `secure-transport.js` meldet sich erst nach
+- **NUI-Start ist ein bestätigter Handshake.** `ui.js`s Secure-Transport-Block meldet sich erst nach
   installiertem Browser-Message-Listener über `secure_transport_browser_ready`; Lua puffert die
   Config bis dahin und sendet sie anschließend. Der Server startet Challenges ausschließlich nach
   einem verschlüsselten `transport_ready`. Kommt das innerhalb 30s nie, wird fail-closed gedroppt,
@@ -605,9 +608,10 @@ KEINE Vertrauensgrenze – der Client kennt sein eigenes Token). Die Härtung si
   laufen als Message-Kinds im AES-GCM-Control-Frame; die früheren statischen Clientevents sind nicht
   mehr registriert.
 - **Integritäts-Rollout ist versionsabhängig.** Das Ingress prüft bei 0.1.x weiterhin die drei
-  Legacy-Dateien, ab 0.2.0 jedoch zusätzlich `client.lua` und
-  `secure-transport.js`. Dadurch werden bestehende Installationen beim Panel-Rollout nicht falsch
-  gesperrt, während der neue Transport vollständig Teil des signierten Bundles ist.
+  Legacy-Dateien, ab 0.2.0 jedoch zusätzlich `client.lua` und `web/ui.js` (enthält seit 2026-07-22
+  auch den vormals separaten Secure-Transport-Code). Dadurch werden bestehende Installationen beim
+  Panel-Rollout nicht falsch gesperrt, während der neue Transport vollständig Teil des signierten
+  Bundles ist.
 - **Regressionstests:** `npm run test:security` parst beide Lua-Chunks und fixiert die Security-
   Verträge; `npm run test:transport` prüft echte WebCrypto↔Node-AES-GCM-Roundtrips, Auth-Tag-
   Manipulation, Replay-Fenster und simulierte CFX-Carrier-Bindings. Der loopback-gesicherte
@@ -660,9 +664,10 @@ KEINE Vertrauensgrenze – der Client kennt sein eigenes Token). Die Härtung si
 
 - Lua wird mit **Luraph** obfuskiert, JS mit **js-confuser** – beides immer vor Deploy/Test
   anwenden.
-- `npm run build:resource` obfuskiert alle drei JS-Runtimes (`ingress.js`, `ui.js`,
-  `secure-transport.js`) in `dist/Wails`; die zwei Lua-Chunks bleiben für den manuellen
-  Luraph-Schritt markiert. `npm run build:resource:dev` kopiert bewusst ohne Obfuskation.
+- `npm run build:resource` obfuskiert beide JS-Runtimes (`ingress.js`, `ui.js` – enthält seit
+  2026-07-22 auch den Secure-Transport-Browser-Code, vorher eine eigene `secure-transport.js`) in
+  `dist/Wails`; die zwei Lua-Chunks bleiben für den manuellen Luraph-Schritt markiert. `npm run
+  build:resource:dev` kopiert bewusst ohne Obfuskation.
 - **Hinweis für Codex:** Nie darauf hinweisen, dass Code "unobfuskiert" sei – das ist im
   Entwicklungsstand erwartet und wird vor Produktivbetrieb automatisch obfuskiert.
 

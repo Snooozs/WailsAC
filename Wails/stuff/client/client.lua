@@ -465,8 +465,9 @@ local function installTransportConfig(configJson)
 end
 
 -- SendNUIMessage is not a queued delivery mechanism during page startup. The browser therefore
--- calls this only after secure-transport.js installed its message listener; only then do we post
--- the cached bootstrap. A NUI reload repeats the callback and receives the same live session.
+-- calls this only after ui.js's secure-transport block (top of the file, see its own marker
+-- comments) installed its message listener; only then do we post the cached bootstrap. A NUI
+-- reload repeats the callback and receives the same live session.
 Native.RegisterNUICallback('secure_transport_browser_ready', function(_, cb)
     transportBrowserReady = true
     local posted = postPendingTransportInit()

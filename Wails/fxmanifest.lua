@@ -10,7 +10,6 @@ ui_page 'web/ui.html'
 
 files {
     'web/ui.html',
-    'web/secure-transport.js',
     'web/ui.js',
 }
 
