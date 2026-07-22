@@ -483,14 +483,26 @@ KEINE Vertrauensgrenze – der Client kennt sein eigenes Token). Die Härtung si
   keine legitimen Spieler oder Population mehr beeinflussen. Schlägt ein nicht garantierter Ban
   fehl, wird der vorherige Bucket wiederhergestellt; erfolgreiche bzw. sofort durchgesetzte
   Tamper-Bans bleiben bis zum Drop isoliert.
-- **Ban-Evidence: 3s Vorlauf + 2s Nachlauf, Video und 720p-Screenshot.** `web/ui.js` hält den
-  Video-Ringbuffer in 500ms-Slices, friert bei der serverseitigen Capture-Anforderung die letzten
-  3 Sekunden ein und ergänzt 2 Sekunden Post-Roll. Der Screenshot wird sofort aus dem 1280×720-
-  Capture-Canvas als WebP erzeugt. Sowohl Video als auch Screenshot laufen getrennt indiziert in
-  2KB-Chunks über den verschlüsselten `evidence_upload`-Pfad; ein 720p-Bild darf niemals wieder als
-  einzelnes Base64-Feld im Finalize-Event landen (dieser frühere Ansatz überschritt FiveMs Reliable-
-  Event-Limit und verschwand ohne serverseitigen Handler-Aufruf). Ingress schreibt `clip.webm` und
-  `screenshot.webp`, hasht beide gemeinsam und das Ban-Detail zeigt den Screenshot direkt an.
+- **Ban-Evidence: 3s Vorlauf + 2s Nachlauf, Video; Screenshot serverseitig aus Frame 1
+  (Stand 2026-07-22).** `web/ui.js` hält den Video-Ringbuffer in 500ms-Slices, friert bei der
+  serverseitigen Capture-Anforderung die letzten 3 Sekunden ein und ergänzt 2 Sekunden Post-Roll.
+  Läuft in 2KB-Chunks über den verschlüsselten `evidence_upload`-Pfad; ein 720p-Bild darf niemals
+  wieder als einzelnes Base64-Feld im Finalize-Event landen (dieser frühere Ansatz überschritt
+  FiveMs Reliable-Event-Limit und verschwand ohne serverseitigen Handler-Aufruf). Ingress schreibt
+  `clip.webm`, hasht ihn und das Ban-Detail zeigt den daraus abgeleiteten Screenshot an.
+  **Kein separates Client-Screenshot mehr** — ursprünglich lief das Standbild als zweiter,
+  eigenständiger Chunk-Upload-Stream parallel zum Video; das kostete eine komplette zusätzliche
+  Upload-Runde, bevor `handleEvidenceFinalize` überhaupt zurückkehren konnte — und genau darauf
+  wartet server.lua's `requestBanEvidence` blockierend, bevor der eigentliche Ban+Kick passiert.
+  Explizit entfernt, um den Spieler schneller zu bannen: `apps/ingress-api`s
+  `extractFirstFrameScreenshot()` zieht nach dem Umbenennen von `clip.webm.part` → `clip.webm`
+  per `ffmpeg -i clip.webm -frames:v 1 -q:v 80 screenshot.webp` den ersten Frame des Clips selbst
+  — **unawaited im Hintergrund**, damit ein fehlender/fehlgeschlagener ffmpeg-Lauf niemals den Ban
+  verzögert oder scheitern lässt (`manifest.json` startet mit `screenshotAvailable:false`, wird
+  nachträglich auf `true` gesetzt, sobald die Extraktion durchläuft). Der `evidenceHash` hasht
+  jetzt ausschließlich das Video — der Screenshot ist reine Panel-UI-Bequemlichkeit, kein
+  eigenständig hochgeladener Beweis mehr. `Panel/apps/ingress-api/Dockerfile` installiert dafür
+  `ffmpeg` per `apk add` im Runtime-Image.
   **Regression Nr. 2 (gefunden und gefixt 2026-07-22, nach dem Wails-Chat-Handoff):** die
   4KB-Chunk-Größe war am 2026-07-18 gegen einen DIREKTEN, unverschlüsselten `TriggerServerEvent`
   austariert. Seit Secure Transport v2 (s.u.) läuft aber auch `evidence_upload` durch die

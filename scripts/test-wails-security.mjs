@@ -235,25 +235,23 @@ assert.match(browserTransport, /result\.success === false/);
 assert.match(browserTransport, /await nuiCallback\('secure_transport_control'/);
 assert.match(browserTransport, /await nuiCallback\('secure_transport_control'[\s\S]*commit\(active\.s2cReplay, sequence\)/);
 
-// Ban evidence is exactly 3 seconds of pre-roll plus 2 seconds of post-roll. The 1280x720 WebP
-// screenshot uses the same safe 2KB chunk lane as video (shrunk 2026-07-22 from 4KB so the chunk
-// still fits under FXServer's event ceiling once wrapped in the Secure Transport v2 envelope); it
-// must never return to the oversized single-finalize-event payload that silently disappeared
-// inside FXServer.
+// Ban evidence is exactly 3 seconds of pre-roll plus 2 seconds of post-roll. The client no longer
+// captures/uploads a separate screenshot at all (removed 2026-07-22): ingress-api derives the
+// ban-detail thumbnail from the uploaded clip's own first frame server-side (via ffmpeg), purely
+// so the ban - which server.lua's requestBanEvidence blocks on the whole evidence round-trip
+// finishing - doesn't wait on a second client upload pass. Must never return to the oversized
+// single-finalize-event payload that silently disappeared inside FXServer either.
 assert.match(nui, /const EVIDENCE_BUFFER_MS = 3_000/);
 assert.match(nui, /const EVIDENCE_POST_ROLL_MS = 2_000/);
-assert.match(nui, /const EVIDENCE_SCREENSHOT_WIDTH = 1280/);
-assert.match(nui, /const EVIDENCE_SCREENSHOT_HEIGHT = 720/);
-assert.match(nui, /uploadEvidenceBlob\(captureId, 'screenshot', screenshotBlob\)/);
-assert.match(nui, /kind,\s*chunkIndex,\s*chunkBase64/s);
+assert.doesNotMatch(nui, /canvasScreenshotBlob/);
 assert.doesNotMatch(nui, /screenshotBase64/);
-assert.match(server, /data\.kind ~= 'video' and data\.kind ~= 'screenshot'/);
-assert.match(server, /totalScreenshotChunks = math\.floor\(data\.totalScreenshotChunks\)/);
 assert.doesNotMatch(server, /screenshotBase64/);
-assert.match(ingressHandlers, /screenshotPartPath/);
-assert.match(ingressHandlers, /z\.enum\(\["video", "screenshot"\]\)/);
-assert.match(ingressHandlers, /totalScreenshotChunks: z\.number\(\)\.int\(\)\.min\(1\)\.max\(1100\)/);
-assert.match(ingressHandlers, /rename\(capture\.screenshotPartPath, screenshotPath\)/);
+assert.doesNotMatch(server, /totalScreenshotChunks/);
+assert.match(ingressHandlers, /extractFirstFrameScreenshot/);
+assert.match(ingressHandlers, /ffmpeg/);
+assert.match(ingressHandlers, /-frames:v.*1/);
+assert.doesNotMatch(ingressHandlers, /screenshotPartPath/);
+assert.doesNotMatch(ingressHandlers, /totalScreenshotChunks/);
 assert.match(evidenceRoute, /3 seconds before the event, plus a 2-second tail/);
 assert.match(bansPage, /\$\{ban\.evidenceUrl\}\/screenshot\.webp/);
 

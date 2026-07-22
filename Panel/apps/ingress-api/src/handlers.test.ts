@@ -824,7 +824,13 @@ describe("handleNativeWatch (Wails-staff-only native value watcher diagnostic)",
 });
 
 describe("chunked ban evidence", () => {
-  it("stores both video and screenshot chunk streams before finalize", async () => {
+  // The client no longer captures/uploads a separate screenshot at all (removed 2026-07-22) -
+  // only a single video chunk stream exists now. The ban-detail thumbnail is derived server-side
+  // from the clip's own first frame in the background (ffmpeg), deliberately un-awaited by
+  // handleEvidenceFinalize so a missing/slow/failed extraction never delays or fails the capture
+  // finalize doesn't wait on. That background step depends on ffmpeg being installed, so this
+  // test only asserts the part that's true regardless of the environment it runs in.
+  it("stores the video chunk stream and finalizes without a screenshot upload phase", async () => {
     const captureId = "999-123456-654321";
     const directory = path.resolve(
       process.env.EVIDENCE_STORAGE_DIR ?? path.join(process.cwd(), "data", "evidence"),
@@ -832,7 +838,6 @@ describe("chunked ban evidence", () => {
       captureId,
     );
     const video = Buffer.from("test-webm-video-bytes");
-    const screenshot = Buffer.from("test-720p-webp-screenshot-bytes");
     await rm(directory, { recursive: true, force: true });
 
     try {
@@ -847,28 +852,24 @@ describe("chunked ban evidence", () => {
       })).toEqual({ ok: true });
       expect(await handleEvidenceChunk(fakeLicense, {
         captureId,
-        kind: "video",
         chunkIndex: 0,
         chunkBase64: video.toString("base64"),
-      })).toEqual({ ok: true });
-      expect(await handleEvidenceChunk(fakeLicense, {
-        captureId,
-        kind: "screenshot",
-        chunkIndex: 0,
-        chunkBase64: screenshot.toString("base64"),
       })).toEqual({ ok: true });
 
       const finalized = await handleEvidenceFinalize(fakeLicense, {
         captureId,
         totalChunks: 1,
-        totalScreenshotChunks: 1,
       });
       expect(finalized).toMatchObject({
         ok: true,
         data: { evidenceHash: expect.stringMatching(/^[a-f0-9]{64}$/) },
       });
       expect(await readFile(path.join(directory, "clip.webm"))).toEqual(video);
-      expect(await readFile(path.join(directory, "screenshot.webp"))).toEqual(screenshot);
+
+      // Finalize returns before the background screenshot extraction has had any chance to run,
+      // so the manifest it writes synchronously must always start with this flipped to false.
+      const manifest = JSON.parse(await readFile(path.join(directory, "manifest.json"), "utf8"));
+      expect(manifest.screenshotAvailable).toBe(false);
     } finally {
       await rm(directory, { recursive: true, force: true });
     }

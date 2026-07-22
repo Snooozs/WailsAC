@@ -460,14 +460,19 @@ KEINE Vertrauensgrenze – der Client kennt sein eigenes Token). Die Härtung si
   keine legitimen Spieler oder Population mehr beeinflussen. Schlägt ein nicht garantierter Ban
   fehl, wird der vorherige Bucket wiederhergestellt; erfolgreiche bzw. sofort durchgesetzte
   Tamper-Bans bleiben bis zum Drop isoliert.
-- **Ban-Evidence: 3s Vorlauf + 2s Nachlauf, Video und 720p-Screenshot.** `web/ui.js` hält den
-  Video-Ringbuffer in 500ms-Slices, friert bei der serverseitigen Capture-Anforderung die letzten
-  3 Sekunden ein und ergänzt 2 Sekunden Post-Roll. Der Screenshot wird sofort aus dem 1280×720-
-  Capture-Canvas als WebP erzeugt. Sowohl Video als auch Screenshot laufen getrennt indiziert in
-  2KB-Chunks über den verschlüsselten `evidence_upload`-Pfad; ein 720p-Bild darf niemals wieder als
-  einzelnes Base64-Feld im Finalize-Event landen (dieser frühere Ansatz überschritt FiveMs Reliable-
-  Event-Limit und verschwand ohne serverseitigen Handler-Aufruf). Ingress schreibt `clip.webm` und
-  `screenshot.webp`, hasht beide gemeinsam und das Ban-Detail zeigt den Screenshot direkt an.
+- **Ban-Evidence: 3s Vorlauf + 2s Nachlauf, Video; Screenshot serverseitig aus Frame 1
+  (Stand 2026-07-22, von Claude).** `web/ui.js` hält den Video-Ringbuffer in 500ms-Slices, friert
+  bei der serverseitigen Capture-Anforderung die letzten 3 Sekunden ein und ergänzt 2 Sekunden
+  Post-Roll. Läuft in 2KB-Chunks über den verschlüsselten `evidence_upload`-Pfad. Ingress schreibt
+  `clip.webm`, hasht ihn und das Ban-Detail zeigt den daraus abgeleiteten Screenshot an.
+  **Kein separates Client-Screenshot mehr** — kostete vorher eine komplette zusätzliche
+  Upload-Runde, bevor `handleEvidenceFinalize` zurückkehren konnte, worauf server.lua's
+  `requestBanEvidence` blockierend wartet, bevor der eigentliche Ban+Kick passiert. Entfernt, um
+  den Spieler schneller zu bannen: `extractFirstFrameScreenshot()` zieht per `ffmpeg -i clip.webm
+  -frames:v 1 -q:v 80 screenshot.webp` den ersten Frame selbst — unawaited im Hintergrund, damit
+  ein fehlender/fehlgeschlagener ffmpeg-Lauf nie den Ban verzögert (`manifest.json` startet mit
+  `screenshotAvailable:false`, wird nachträglich auf `true` gesetzt). `evidenceHash` hasht nur noch
+  das Video. `Dockerfile` installiert `ffmpeg` per `apk add` im Runtime-Image.
   **Regression Nr. 2 (gefunden und gefixt 2026-07-22 von Claude, nach dem Wails-Chat-Handoff):**
   die 4KB-Chunk-Größe war am 2026-07-18 gegen einen DIREKTEN, unverschlüsselten
   `TriggerServerEvent` austariert. Seit Secure Transport v2 (s.u.) läuft aber auch

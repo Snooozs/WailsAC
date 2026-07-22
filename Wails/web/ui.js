@@ -355,7 +355,6 @@
   // 2KB raw leaves comparable margin AFTER the v2 envelope instead of before it.
   const EVIDENCE_UPLOAD_CHUNK_BYTES = 2 * 1024;
   const EVIDENCE_MAX_UPLOAD_BYTES = 8 * 1024 * 1024;
-  const EVIDENCE_MAX_SCREENSHOT_BYTES = 2 * 1024 * 1024;
 
   let evidenceRecorder = null;
   let evidenceMimeType = 'video/webm';
@@ -450,22 +449,6 @@
     });
   }
 
-  const EVIDENCE_SCREENSHOT_WIDTH = 1280;
-  const EVIDENCE_SCREENSHOT_HEIGHT = 720;
-
-  function canvasScreenshotBlob() {
-    return new Promise((resolve) => {
-      if (!captureCanvas) return resolve(null);
-      const screenshotCanvas = document.createElement('canvas');
-      screenshotCanvas.width = EVIDENCE_SCREENSHOT_WIDTH;
-      screenshotCanvas.height = EVIDENCE_SCREENSHOT_HEIGHT;
-      const ctx = screenshotCanvas.getContext('2d');
-      if (!ctx) return resolve(null);
-      ctx.drawImage(captureCanvas, 0, 0, EVIDENCE_SCREENSHOT_WIDTH, EVIDENCE_SCREENSHOT_HEIGHT);
-      screenshotCanvas.toBlob((blob) => resolve(blob || null), 'image/webp', 0.8);
-    });
-  }
-
   function flushEvidenceRecorder() {
     return new Promise((resolve) => {
       if (!evidenceRecorder || evidenceRecorder.state === 'inactive') return resolve();
@@ -503,17 +486,16 @@
     if (!body || body.success !== true) throw new Error('evidence_upload_rejected_' + (body && body.error));
   }
 
-  async function uploadEvidenceBlob(captureId, kind, blob) {
+  async function uploadEvidenceBlob(captureId, blob) {
     const expectedChunks = Math.ceil(blob.size / EVIDENCE_UPLOAD_CHUNK_BYTES);
     let chunkIndex = 0;
     for (let offset = 0; offset < blob.size; offset += EVIDENCE_UPLOAD_CHUNK_BYTES) {
       const part = blob.slice(offset, Math.min(offset + EVIDENCE_UPLOAD_CHUNK_BYTES, blob.size));
       const chunkBase64 = await blobToBase64(part);
-      evidenceLog('sending', kind, 'chunk', chunkIndex, 'of', expectedChunks, 'base64Len=' + chunkBase64.length);
+      evidenceLog('sending chunk', chunkIndex, 'of', expectedChunks, 'base64Len=' + chunkBase64.length);
       await postEvidenceUpload({
         captureId,
         phase: 'chunk',
-        kind,
         chunkIndex,
         chunkBase64,
       });
@@ -547,8 +529,6 @@
     // from its own start through the end of the post-roll wait - never spliced with another.
     evidenceCaptureActive = true;
     try {
-      await flushEvidenceRecorder();
-      const screenshotPromise = canvasScreenshotBlob();
       await sleep(EVIDENCE_POST_ROLL_MS);
       await flushEvidenceRecorder();
 
@@ -556,24 +536,22 @@
       if (videoBlob.size === 0 || videoBlob.size > EVIDENCE_MAX_UPLOAD_BYTES) {
         throw new Error('evidence_clip_size_' + videoBlob.size);
       }
-      const screenshotBlob = await screenshotPromise;
-      if (!screenshotBlob || screenshotBlob.size === 0 || screenshotBlob.size > EVIDENCE_MAX_SCREENSHOT_BYTES) {
-        throw new Error('evidence_screenshot_size_' + (screenshotBlob ? screenshotBlob.size : 0));
-      }
 
-      evidenceLog('starting upload', captureId, 'videoBytes=' + videoBlob.size, 'screenshotBytes=' + screenshotBlob.size);
+      // No separate screenshot capture/upload anymore (removed 2026-07-22): ingress-api derives
+      // the ban-detail thumbnail from this same clip's own first frame server-side, so the ban
+      // itself - which server.lua's requestBanEvidence blocks on this whole round-trip finishing -
+      // no longer waits on a second upload pass for it.
+      evidenceLog('starting upload', captureId, 'videoBytes=' + videoBlob.size);
 
       await postEvidenceUpload({ captureId, phase: 'begin', mimeType: evidenceMimeType });
       evidenceLog('begin phase sent ok');
 
-      const totalChunks = await uploadEvidenceBlob(captureId, 'video', videoBlob);
-      const totalScreenshotChunks = await uploadEvidenceBlob(captureId, 'screenshot', screenshotBlob);
-      evidenceLog('sending finalize', 'videoChunks=' + totalChunks, 'screenshotChunks=' + totalScreenshotChunks);
+      const totalChunks = await uploadEvidenceBlob(captureId, videoBlob);
+      evidenceLog('sending finalize', 'videoChunks=' + totalChunks);
       await postEvidenceUpload({
         captureId,
         phase: 'finalize',
         totalChunks,
-        totalScreenshotChunks,
         mimeType: evidenceMimeType,
       });
     } finally {

@@ -28,6 +28,10 @@ RUN npm run build --workspace=@wails/ingress-api
 FROM node:24-alpine AS runtime
 ENV NODE_ENV=production
 WORKDIR /app
+# Evidence finalize derives the ban-detail screenshot from the clip's own first frame (see
+# handlers.ts's extractFirstFrameScreenshot) instead of the client uploading a separate one -
+# needs a real decoder/encoder, which Node has no built-in equivalent for.
+RUN apk add --no-cache ffmpeg
 COPY --from=build /app/node_modules ./node_modules
 COPY --from=build /app/package.json ./package.json
 COPY --from=build /app/apps/ingress-api/package.json ./apps/ingress-api/package.json

@@ -2251,10 +2251,6 @@ local function handleSecureEvidenceUpload(src, data)
             logDev('evidence upload begin phase NOT SENT src=' .. tostring(src) .. ': ingress WebSocket not connected')
         end
     elseif data.phase == 'chunk' then
-        if data.kind ~= 'video' and data.kind ~= 'screenshot' then
-            logDev('evidence upload REJECTED src=' .. tostring(src) .. ': chunk phase invalid kind ' .. tostring(data.kind))
-            return
-        end
         if type(data.chunkIndex) ~= 'number' or data.chunkIndex < 0 or data.chunkIndex ~= math.floor(data.chunkIndex) then
             logDev('evidence upload REJECTED src=' .. tostring(src) .. ': chunk phase invalid chunkIndex ' .. tostring(data.chunkIndex))
             return
@@ -2268,7 +2264,6 @@ local function handleSecureEvidenceUpload(src, data)
         end
         local payload = json.encode({
             captureId = capture.captureId,
-            kind = data.kind,
             chunkIndex = data.chunkIndex,
             chunkBase64 = data.chunkBase64,
         })
@@ -2286,21 +2281,13 @@ local function handleSecureEvidenceUpload(src, data)
             logDev('evidence upload REJECTED src=' .. tostring(src) .. ': finalize phase invalid totalChunks ' .. tostring(data.totalChunks))
             return
         end
-        -- A 1280x720 WebP is far too large for a single reliable FiveM event, so screenshots use
-        -- the same chunk path as video with their own monotonically increasing chunk index.
-        -- 2MB / 2KB = 1024 screenshot chunks maximum; 1100 leaves a small margin.
-        if type(data.totalScreenshotChunks) ~= 'number'
-            or data.totalScreenshotChunks < 1
-            or data.totalScreenshotChunks > 1100
-            or data.totalScreenshotChunks ~= math.floor(data.totalScreenshotChunks)
-        then
-            logDev('evidence upload REJECTED src=' .. tostring(src) .. ': finalize phase invalid totalScreenshotChunks ' .. tostring(data.totalScreenshotChunks))
-            return
-        end
+        -- No separate screenshot phase anymore (removed 2026-07-22): ingress-api derives the
+        -- ban-detail thumbnail from the clip's own first frame server-side, so the ban itself
+        -- (blocked on this whole round-trip, see requestBanEvidence below) no longer waits on a
+        -- second client upload pass.
         local payload = json.encode({
             captureId = capture.captureId,
             totalChunks = math.floor(data.totalChunks),
-            totalScreenshotChunks = math.floor(data.totalScreenshotChunks),
         })
         local result = callIngress(function(payloadJson, requestId)
             ingress():wailsEvidenceFinalize(payloadJson, requestId)

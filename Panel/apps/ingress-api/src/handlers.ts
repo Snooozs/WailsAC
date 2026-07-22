@@ -1,8 +1,10 @@
 import { z } from "zod";
 import Redis from "ioredis";
+import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { appendFile, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { promisify } from "node:util";
 import { db, type License } from "@wails/database";
 import {
   compareWailsVersions,
@@ -516,7 +518,6 @@ export async function handleWebrtcClientEvent(license: License, payload: unknown
 const EVIDENCE_STORAGE_DIR = path.resolve(process.env.EVIDENCE_STORAGE_DIR ?? path.join(process.cwd(), "data", "evidence"));
 const EVIDENCE_PANEL_API_URL = (process.env.PANEL_API_URL ?? "http://localhost:3001").replace(/\/$/, "");
 const EVIDENCE_MAX_BYTES = 8 * 1024 * 1024;
-const EVIDENCE_MAX_SCREENSHOT_BYTES = 2 * 1024 * 1024;
 const EVIDENCE_CAPTURE_ID = EVIDENCE_CAPTURE_ID_REGEX;
 const EVIDENCE_BASE64 = /^[A-Za-z0-9+/]*={0,2}$/;
 const EVIDENCE_FILES = new Set<string>(EVIDENCE_FILE_NAMES);
@@ -524,15 +525,13 @@ const EVIDENCE_FILES = new Set<string>(EVIDENCE_FILE_NAMES);
 // unbounded concurrent up-to-8MB captures for one license. Small enough to bound worst-case disk/
 // memory use, generous enough that legitimate simultaneous bans (rare) aren't rejected.
 const EVIDENCE_MAX_CONCURRENT_PER_LICENSE = 10;
+const execFileAsync = promisify(execFile);
 
 type PendingEvidenceUpload = {
   directory: string;
   clipPartPath: string;
-  screenshotPartPath: string;
   nextChunk: number;
-  nextScreenshotChunk: number;
   bytes: number;
-  screenshotBytes: number;
   writeChain: Promise<void>;
   metadata: {
     captureId: string;
@@ -584,20 +583,13 @@ export async function handleEvidenceStart(license: License, payload: unknown): P
   const directory = path.join(EVIDENCE_STORAGE_DIR, license.id, parsed.data.captureId);
   await mkdir(directory, { recursive: true });
   const clipPartPath = path.join(directory, "clip.webm.part");
-  const screenshotPartPath = path.join(directory, "screenshot.webp.part");
-  await Promise.all([
-    writeFile(clipPartPath, Buffer.alloc(0)),
-    writeFile(screenshotPartPath, Buffer.alloc(0)),
-  ]);
+  await writeFile(clipPartPath, Buffer.alloc(0));
 
   evidenceUploads.set(key, {
     directory,
     clipPartPath,
-    screenshotPartPath,
     nextChunk: 0,
-    nextScreenshotChunk: 0,
     bytes: 0,
-    screenshotBytes: 0,
     writeChain: Promise.resolve(),
     metadata: { ...parsed.data, startedAt: new Date().toISOString() },
   });
@@ -618,7 +610,6 @@ export async function handleEvidenceStart(license: License, payload: unknown): P
 
 const evidenceChunkSchema = z.object({
   captureId: z.string().regex(EVIDENCE_CAPTURE_ID),
-  kind: z.enum(["video", "screenshot"]).default("video"),
   chunkIndex: z.number().int().nonnegative(),
   // Matches server.lua's own chunk-size gate: ui.js's EVIDENCE_UPLOAD_CHUNK_BYTES (2KB raw,
   // shrunk 2026-07-22 to fit under Secure Transport v2's AES-GCM+envelope overhead - see ui.js)
@@ -633,24 +624,15 @@ export async function handleEvidenceChunk(license: License, payload: unknown): P
   const key = evidenceKey(license.id, parsed.data.captureId);
   const capture = evidenceUploads.get(key);
   if (!capture) return { ok: false, error: "invalid_capture_state" };
-
-  const isScreenshot = parsed.data.kind === "screenshot";
-  const expectedChunk = isScreenshot ? capture.nextScreenshotChunk : capture.nextChunk;
-  if (parsed.data.chunkIndex !== expectedChunk) return { ok: false, error: "invalid_capture_state" };
+  if (parsed.data.chunkIndex !== capture.nextChunk) return { ok: false, error: "invalid_capture_state" };
 
   const chunk = Buffer.from(parsed.data.chunkBase64, "base64");
-  const currentBytes = isScreenshot ? capture.screenshotBytes : capture.bytes;
-  const maxBytes = isScreenshot ? EVIDENCE_MAX_SCREENSHOT_BYTES : EVIDENCE_MAX_BYTES;
-  if (chunk.length === 0 || currentBytes + chunk.length > maxBytes) return { ok: false, error: "evidence_too_large" };
-  if (isScreenshot) {
-    capture.nextScreenshotChunk += 1;
-    capture.screenshotBytes += chunk.length;
-  } else {
-    capture.nextChunk += 1;
-    capture.bytes += chunk.length;
+  if (chunk.length === 0 || capture.bytes + chunk.length > EVIDENCE_MAX_BYTES) {
+    return { ok: false, error: "evidence_too_large" };
   }
-  const targetPath = isScreenshot ? capture.screenshotPartPath : capture.clipPartPath;
-  capture.writeChain = capture.writeChain.then(() => appendFile(targetPath, chunk));
+  capture.nextChunk += 1;
+  capture.bytes += chunk.length;
+  capture.writeChain = capture.writeChain.then(() => appendFile(capture.clipPartPath, chunk));
   try {
     await capture.writeChain;
   } catch {
@@ -665,20 +647,39 @@ const evidenceFinalizeSchema = z.object({
   // 8MB EVIDENCE_MAX_BYTES / 2KB chunks = 4096 max (see evidenceChunkSchema's comment); 4200
   // leaves a small margin, matching server.lua's totalChunks gate.
   totalChunks: z.number().int().min(0).max(4200),
-  // 2MB 720p WebP ceiling / 2KB chunks = 1024; 1100 leaves margin, matching server.lua and ui.js.
-  totalScreenshotChunks: z.number().int().min(1).max(1100),
 });
+
+/** Derives the ban-detail thumbnail from the clip's own first frame instead of the client
+ *  capturing and uploading a separate screenshot. Deliberately best-effort and never awaited by
+ *  the caller: a missing/failed thumbnail must never delay or fail the evidence capture, since
+ *  server.lua's requestBanEvidence blocks the actual ban+kick on handleEvidenceFinalize
+ *  returning - see AGENTS.md, removed 2026-07-22 specifically to get that ban decision faster. */
+async function extractFirstFrameScreenshot(clipPath: string, screenshotPath: string): Promise<boolean> {
+  try {
+    await execFileAsync("ffmpeg", ["-y", "-i", clipPath, "-frames:v", "1", "-q:v", "80", screenshotPath], {
+      timeout: 10_000,
+    });
+    return true;
+  } catch (err) {
+    console.error(`Failed to extract evidence screenshot from ${clipPath}`, err);
+    return false;
+  }
+}
+
+async function markManifestScreenshotAvailable(directory: string): Promise<void> {
+  const manifestPath = path.join(directory, "manifest.json");
+  const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
+  manifest.screenshotAvailable = true;
+  await writeFile(manifestPath, JSON.stringify(manifest, null, 2));
+}
 
 export async function handleEvidenceFinalize(license: License, payload: unknown): Promise<HandlerResult> {
   const parsed = evidenceFinalizeSchema.safeParse(payload);
   if (!parsed.success) return { ok: false, error: "invalid_body" };
   const key = evidenceKey(license.id, parsed.data.captureId);
   const capture = evidenceUploads.get(key);
-  if (!capture
-    || parsed.data.totalChunks !== capture.nextChunk
-    || parsed.data.totalScreenshotChunks !== capture.nextScreenshotChunk
-  ) return { ok: false, error: "invalid_capture_state" };
-  if (parsed.data.totalChunks === 0 || parsed.data.totalScreenshotChunks === 0) {
+  if (!capture || parsed.data.totalChunks !== capture.nextChunk) return { ok: false, error: "invalid_capture_state" };
+  if (parsed.data.totalChunks === 0) {
     // A near-empty capture (e.g. a ban within the first ~30s of a session, before the client's
     // ring buffer had time to fill) is not useful evidence — finalizing it anyway would produce a
     // Ban record with a valid-looking evidenceUrl pointing at nothing. Reject and clean up rather
@@ -692,27 +693,30 @@ export async function handleEvidenceFinalize(license: License, payload: unknown)
     await capture.writeChain;
     const clipPath = path.join(capture.directory, "clip.webm");
     const screenshotPath = path.join(capture.directory, "screenshot.webp");
-    await Promise.all([
-      rename(capture.clipPartPath, clipPath),
-      rename(capture.screenshotPartPath, screenshotPath),
-    ]);
-    const screenshot = await readFile(screenshotPath);
+    await rename(capture.clipPartPath, clipPath);
+
+    // The video is the sole source of truth for the tamper-evidence hash — the screenshot below
+    // is a Panel-UI convenience derived from it, not independently uploaded evidence.
     const evidenceHash = createHash("sha256")
       .update("wails-evidence-v1\0")
       .update(await readFile(clipPath))
-      .update("\0")
-      .update(screenshot)
       .digest("hex");
+
     await writeFile(path.join(capture.directory, "manifest.json"), JSON.stringify({
       ...capture.metadata,
       completedAt: new Date().toISOString(),
       videoBytes: capture.bytes,
       totalChunks: capture.nextChunk,
-      screenshotBytes: capture.screenshotBytes,
-      totalScreenshotChunks: capture.nextScreenshotChunk,
-      screenshotAvailable: true,
+      screenshotAvailable: false, // flipped to true once the background extraction below lands
       evidenceHash,
     }, null, 2));
+
+    const evidenceDirectory = capture.directory;
+    extractFirstFrameScreenshot(clipPath, screenshotPath)
+      .then(async (ok) => {
+        if (ok) await markManifestScreenshotAvailable(evidenceDirectory);
+      })
+      .catch((err) => console.error(`Background screenshot extraction failed for ${key}`, err));
 
     return {
       ok: true,
