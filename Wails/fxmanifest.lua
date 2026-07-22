@@ -4,7 +4,7 @@ lua54 'yes'
 
 author 'Wails'
 description 'Wails Anticheat'
-version '0.1.3'
+version '0.1.1'
 
 ui_page 'web/ui.html'
 

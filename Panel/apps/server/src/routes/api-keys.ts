@@ -3,7 +3,7 @@ import { z } from "zod";
 import { db } from "@wails/database";
 import { generateApiKeyPair, hashSecret } from "@wails/crypto";
 import { serializeApiKey } from "../serialize.js";
-import { getLicenseOwnedByUser } from "../lib/license-access.js";
+import { getOwnedLicense } from "../lib/license-access.js";
 
 export const apiKeysRouter = Router();
 
@@ -24,7 +24,7 @@ apiKeysRouter.post("/api-keys", async (req, res) => {
   const parsed = createSchema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: "invalid_body" });
 
-  const license = await getLicenseOwnedByUser(parsed.data.licenseId, req.user!);
+  const license = await getOwnedLicense(parsed.data.licenseId, req.user!);
   if (!license) return res.status(404).json({ error: "license_not_found" });
 
   const { accessKey, secretKey } = generateApiKeyPair();

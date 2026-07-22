@@ -123,17 +123,13 @@ Panel/
      `License` rein über die Absender-IP des Requests (`License.serverIp` ist `@unique`, siehe
      `lib/license-check.ts` → `findLicenseByCallerIp`). Kein Treffer/gebannt/abgelaufen → 403.
      Liefert Config + ein Session-Token, 5 Min gültig, in Redis (`ingress:pending-session:<token>`).
-     Pro Lizenz existiert atomar nur ein ausstehender Token; ein neuer `/auth`-Call invalidiert den
-     vorherigen. Solange ein aktiver Socket registriert ist, antwortet `/auth` mit 409.
-  2. Client öffnet damit `apps/ingress-api`s WebSocket (`/ws`, Token im `Authorization: Bearer`
-     Header; Query-Parameter nur noch als Rolling-Deploy-Fallback) — Token ist single-use und wird
-     samt Replay-Marker atomar eingelöst. Die Lizenz wird dabei erneut anhand der IP re-verifiziert
-     (defense in depth). Ein Redis-Active-Session-Lock (60s, durch Socket-Traffic erneuert) verhindert
-     das Ersetzen einer bereits offenen Verbindung durch einen zweiten Prozess hinter derselben IP.
+  2. Client öffnet damit `apps/ingress-api`s WebSocket (`/ws?sessionToken=...`) — Token ist
+     single-use (wird beim Connect-Versuch sofort aus Redis gelöscht, Erfolg oder nicht). Die
+     Lizenz wird dabei erneut anhand der IP re-verifiziert (defense in depth).
   3. Ab da ist der offene Socket selbst die Vertrauensgrenze für die gesamte Verbindung — keine
      Signatur pro Nachricht mehr nötig. Heartbeat/Players/Bans/Logs/Blacklist laufen als
-     JSON-Messages `{ type, id, payload }` über den Socket (`apps/ingress-api/src/handlers.ts`),
-     Antwort kommt als `{ type: "<type>:ack", id, data }` oder `{ type: "error", id, for, error }`.
+     JSON-Messages `{ type, payload }` über den Socket (`apps/ingress-api/src/handlers.ts`),
+     Antwort kommt als `{ type: "<type>:ack", data }` oder `{ type: "error", for, error }`.
   4. Session endet mit dem Socket — Disconnect heißt: nächster Start braucht neuen `/auth`-Call
      für ein frisches Token. Kein Sliding-TTL, kein Reconnect mit altem Token.
   - **Server-Name wird automatisch synchronisiert (2026-07-12):** `POST /auth` akzeptiert
@@ -335,14 +331,12 @@ Report-Events) stillschweigend verworfen werden. Zwei konkrete, dadurch aufgedec
 gefixt:
 1. Der Invoker snapshottete bis dahin nur **Funktionen**, keine **Tabellen** – `string = nil`
    wäre also gar nicht abgefangen worden. Jetzt werden auch Tabellen gesnapshottet: für eine
-   Allowlist bekannter statischer Stdlib-Tabellen (`string`/`table`/`math`/`os`/`json`/`utf8`/
-   `coroutine`) wird zusätzlich der Inhalt eingefroren (schützt auch gegen
+   Allowlist bekannter statischer Stdlib-Tabellen (`string`/`table`/`math`/`os`/`debug`/`json`/
+   `utf8`/`coroutine`) wird zusätzlich der Inhalt eingefroren (schützt auch gegen
    In-Place-Manipulation einzelner Mitglieder wie `string.format = ...`), alles andere (z.B.
    FiveMs dynamische Proxy-Globals `Entity`/`Player`/`GlobalState`/`LocalPlayer`, die für
    Live-State-Zugriff Metatables nutzen, keine statischen Daten) bekommt bewusst nur eine reine
-   Referenz – ein Deep-Freeze hätte deren Live-Verhalten kaputt gemacht. `debug` ist bewusst
-   komplett ausgeschlossen und wird nach dem Snapshot entfernt, weil seine Metatable-Funktionen
-   geschützte Proxy-Backings wieder erreichbar machen würden.
+   Referenz – ein Deep-Freeze hätte deren Live-Verhalten kaputt gemacht.
 2. **Der eigentliche Verbraucher-Code hat den Invoker gar nicht genutzt** – `main.lua`s
    `Wails.Report` rief bare `TriggerServerEvent` auf statt `Wails.Native.TriggerServerEvent`,
    genau die im gezeigten Payload angegriffene Funktion. Invoker allein schützt nichts, wenn der
@@ -446,58 +440,21 @@ KEINE Vertrauensgrenze – der Client kennt sein eigenes Token). Die Härtung si
   (`detection`: 12/10s, `webrtc`: 60/10s), damit ein WebRTC-Signaling-Burst (Trickle-ICE) keine
   Detection-Reports aushungert und umgekehrt. Ein voller Window refillt auf `burst` (keine
   fraktionale Akkumulation).
-- **Tamper-/Bootstrap-Signale sind unverwerfbar, aber nicht mehr offen triggerbar.** Beide gehen
-  bewusst durch KEINEN normalen Rate-Bucket (sonst könnte ein Cheater den Bucket vor dem echten
-  Signal leeren). `wails:bootstrapCompromised` ist ausschließlich während eines 15s langen,
-  serverseitig angelegten Pre-Session-Fensters und für eine feste Primitive-Allowlist gültig.
-  `wails:nativeTampered` braucht nach `wails:init` den Spieler-Session-Token; nur vor Init gilt
-  dasselbe kurze Bootstrap-Fenster. Flood-Dedupe bleibt `banInProgress[src]`, beide Banpfade nutzen
-  `dropIfOffline=true`.
+- **Tamper-/Bootstrap-Signale sind unverwerfbar.** `wails:bootstrapCompromised` und
+  `wails:nativeTampered` gehen bewusst durch KEINEN Rate-Bucket (ein garantierter Ban darf nie
+  gedroppt werden – sonst drainiert ein Cheater den Bucket mit billigen Events und unterdrückt den
+  eigenen Ban). Flood-Schutz ist stattdessen `banInProgress[src]` (eine Ban-Pipeline pro Spieler
+  gleichzeitig). Diese Handler bannen mit `dropIfOffline=true`: der Spieler wird auch dann
+  entfernt, wenn der Ingress-Socket gerade unten ist und kein Ban-Record geschrieben werden kann.
 - **Envelope-Forgery im WebRTC-Relay (Panel-Seite).** `handleWebrtcClientEvent`
-  (`apps/ingress-api/src/handlers.ts`) akzeptiert ausschließlich eine strikte discriminated union
-  der fünf Client-Signaltypen; unbekannte Felder, abweichende doppelte `streamId`, zu große
-  SDP/ICE-Werte und fremde Eventtypen werden verworfen. `publishLicenseEvent` erzwingt strukturell
-  die Signatur `publishLicenseEvent(licenseId, type, data)` und baut den Envelope selbst.
-
-## Security-Härtungsrunde 2026-07-22
-
-- **Client-Namespace und Server-Events:** Der fused Client hält `Wails` als lexikales Upvalue und
-  stellt einen ausgetauschten `_G.Wails`-Slot per Watchdog wieder her. Frozen Proxies sind nach dem
-  Bau vollständig geschlossen (auch neue Keys werden geblockt), `debug` wird nicht exponiert, und
-  `wails:init`, Evidence-, WebRTC- sowie Native-Watch-NetEvents akzeptieren nur Server-Ursprung
-  (`source == 65535`). Die Config wird intern aus einem vertrauenswürdigen Upvalue gelesen; der
-  Session-Token existiert überhaupt nicht mehr als öffentlicher `Wails`-Slot.
-- **TriggerServerEvent/WebRTC:** Spieler-Tokens sind jetzt 256-Bit-CSPRNG-Werte aus dem guarded
-  Node-Export statt `math.random`. Alle regulären Client→Server-Kanäle einschließlich WebRTC
-  verlangen den Token; wiederholte ungültige Token führen zum Disconnect, nicht zum Permanent-Ban.
-  WebRTC-`streamId`s werden zusätzlich serverseitig an Spieler, Connection-Generation und eine
-  tatsächlich vom Panel angeforderte Session gebunden (max. drei pro Spieler, 6h TTL). Panel-
-  Signaling ist per Redis außerdem an den anfordernden User/License/Player gebunden und begrenzt.
-  Beim Öffnen des Protection-Gates initialisiert der Server auch bereits verbundene Spieler aktiv;
-  ein vor Client-Start genulltes `TriggerServerEvent` kann nach Resource-Restart daher keinen
-  dauerhaft tokenlosen Spieler außerhalb des Liveness-Watchdogs erzeugen.
-- **Lua↔JS-Bridge:** Sämtliche `ingress.js`-Exports prüfen `GetInvokingResource()`, die interne
-  Capability ist write-once, Responses tragen eindeutige numerische Message-IDs, Timeouts räumen
-  Pending-Maps auf, und fatale JS-Transportfehler schließen das Lua-Protection-Gate.
-- **Ban-Pipeline/Liveness:** Identifiers werden vor Evidence-/Netzwerk-Waits quarantiniert, sodass
-  Disconnect+Reconnect die laufende Ban-Pipeline nicht mehr umgeht. Source-ID-Reuse wird über eine
-  Connection-Generation abgefangen; garantierte Tamper-Bans bleiben bei Ingress-Ausfall lokal
-  wirksam. Clients ohne valide Live-State-Aktivität werden nach 60s ohne permanenten Ban getrennt.
-- **Admission/Integrität/Updater:** Das Gate öffnet erst nach erfolgreichem Banlisten-Load und
-  Backend-Vergleich aller exakt sechs Resource-Dateien. Fehlende Bundles und malformed
-  Integrity-Payloads failen geschlossen; admin-owned Dev-Lizenzen erhalten ausschließlich eine
-  serverseitig entschiedene Ausnahme. Nach erfolgreicher Prüfung überwacht eine In-Memory-Baseline
-  die Dateien alle 30s. Signierte Updates akzeptieren ausschließlich dieselbe Sechs-Dateien-
-  Allowlist; Release-Publishing erzwingt sie ebenfalls. Auto-Update ist im Shipping-Stand aktiv,
-  `DEV` aus. Drei aufeinanderfolgende Banlistenfehler schließen das Gate.
-- **Ingress/Evidence/Panel-Rechte:** WS-Frames sind auf 16 MiB begrenzt und strukturell validiert;
-  Token-Redemption ist atomar, aktive Sessions sind gelockt, Socket-Fehler werden abgefangen.
-  Evidence-Starts reservieren ihren Zustand vor dem ersten Filesystem-`await`. Evidence braucht
-  `MANAGE_BANS`, Live-Players/WebRTC brauchen `PLAYERS_LOOKUP`, API-Key-Erstellung ist owner-only.
-- **Rollout-Pflicht für 0.1.3:** Vor der Auslieferung an Nicht-Admin-Lizenzen muss im Panel ein
-  unveränderliches, signiertes `0.1.3`-Bundle mit exakt allen sechs Dateien veröffentlicht sein.
-  Der neue Integrity-Pfad behandelt eine unbekannte Version oder ein fehlendes Bundle absichtlich
-  als Fehler und öffnet das Protection-Gate dann nicht.
+  (`apps/ingress-api/src/handlers.ts`) verschachtelt die client-kontrollierte Payload unter `data`
+  statt sie top-level zu spreaden – sonst könnte ein Client `type`/`streamId` setzen oder ein
+  gefälschtes `ban:deleted`/`log:created`/`players:live`-Event forgen, das der Realtime-Channel als
+  echt behandelt. Consumer (`apps/web/lib/webrtc/use-stream-viewer.ts`) liest entsprechend
+  `detail.data.answer` / `detail.data.candidate` / `detail.data.reason`. `publishLicenseEvent`
+  erzwingt inzwischen strukturell die Signatur `publishLicenseEvent(licenseId, type, data)` und
+  baut den Envelope selbst; ein künftiger Handler kann client-kontrollierte Daten dadurch nicht
+  mehr in den Routing-Slot spreaden.
 
 ## Coding-Konventionen (aus dem Altprojekt übernommen, weiterhin gültig)
 

@@ -31,11 +31,6 @@ export async function getOwnedLicense(licenseId: string, user: NonNullable<Reque
   });
 }
 
-/** Strict ownership check for credential-management operations that invited members must never perform. */
-export async function getLicenseOwnedByUser(licenseId: string, user: NonNullable<Request["user"]>) {
-  return db.license.findFirst({ where: { id: licenseId, ownerId: user.id } });
-}
-
 /**
  * Returns a license only when the user is the owner, or an explicitly invited member holding
  * `permission` (or "ANY"/"ALL" per hasPermission's wildcard rules). This is the enforcement point

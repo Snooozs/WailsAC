@@ -206,14 +206,7 @@ adminRouter.post("/admin/versions", async (req, res) => {
 
 const MAX_RELEASE_SIZE = 100 * 1024 * 1024;
 const MAX_RELEASE_FILES = 250;
-const REQUIRED_RELEASE_FILES = [
-  "fxmanifest.lua",
-  "stuff/client/client.lua",
-  "stuff/server/ingress.js",
-  "stuff/server/server.lua",
-  "web/ui.html",
-  "web/ui.js",
-] as const;
+const REQUIRED_RELEASE_FILES = ["fxmanifest.lua", "stuff/server/ingress.js", "stuff/server/server.lua"] as const;
 const releaseFileUpload = multer({
   storage: multer.memoryStorage(),
   limits: { fileSize: 25 * 1024 * 1024, files: MAX_RELEASE_FILES },
@@ -308,11 +301,6 @@ async function publishRelease(
   const missingRequired = REQUIRED_RELEASE_FILES.filter((path) => !merged.has(path));
   if (missingRequired.length > 0) {
     return { ok: false, status: 400, body: { error: "incomplete_release", missing: missingRequired } };
-  }
-  const allowedPaths = new Set<string>(REQUIRED_RELEASE_FILES);
-  const unexpected = files.map((file) => file.path).filter((path) => !allowedPaths.has(path));
-  if (unexpected.length > 0) {
-    return { ok: false, status: 400, body: { error: "unexpected_release_files", unexpected } };
   }
   const stamped = stampManifestVersion(files, version.version);
   if (!stamped) return { ok: false, status: 400, body: { error: "invalid_fxmanifest_version" } };

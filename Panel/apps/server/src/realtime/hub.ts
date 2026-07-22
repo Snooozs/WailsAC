@@ -44,11 +44,10 @@ export function publishLicenseEvent(licenseId: string, type: string, data: unkno
  * connection for this license (see apps/ingress-api/src/ws.ts).
  */
 export function publishDownstreamEvent(licenseId: string, event: Record<string, unknown>) {
-  return publisher
+  publisher
     .publish(`${CHANNEL_PREFIX}${licenseId}${DOWNSTREAM_CHANNEL_SUFFIX}`, JSON.stringify(event))
-    .catch((err): number => {
+    .catch((err) => {
       console.error("Failed to publish downstream event", err);
-      return 0;
     });
 }
 

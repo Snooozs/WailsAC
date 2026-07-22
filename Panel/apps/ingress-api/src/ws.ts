@@ -1,17 +1,10 @@
 import type { Server } from "node:http";
-import { randomUUID } from "node:crypto";
 import { WebSocketServer } from "ws";
 import Redis from "ioredis";
 import { db, type License } from "@wails/database";
 import { resolveCallerIp } from "./lib/client-ip.js";
 import { normalizeIp } from "./lib/license-check.js";
-import {
-  ACTIVE_SESSION_TTL_SECONDS,
-  activeSessionKey,
-  pendingSessionKey,
-  redeemedSessionKey,
-  REDEEMED_SESSION_TTL_SECONDS,
-} from "./routes/auth.js";
+import { pendingSessionKey, redeemedSessionKey, REDEEMED_SESSION_TTL_SECONDS } from "./routes/auth.js";
 import {
   blacklistLicense,
   handleBan,
@@ -62,7 +55,6 @@ const MSG_RATE_WINDOW_MS = 10000; // per 10s window → 30/s sustained
 const EVIDENCE_RATE_BURST = 2200;
 const EVIDENCE_RATE_WINDOW_MS = 10000;
 const EVIDENCE_MESSAGE_TYPES = new Set(["evidenceStart", "evidenceChunk", "evidenceFinalize"]);
-const MAX_INGRESS_FRAME_BYTES = 16 * 1024 * 1024; // includes the six-file raw integrity report
 
 /** Currently-connected FiveM sockets, keyed by license id — lets a downstream event (browser ->
  *  FiveM, e.g. a WebRTC offer) reach the one open connection for that license. Populated on
@@ -77,21 +69,10 @@ downstreamSubscriber.on("pmessage", (_pattern, channel, message) => {
   if (!channel.startsWith(DOWNSTREAM_PREFIX) || !channel.endsWith(DOWNSTREAM_SUFFIX)) return;
   const licenseId = channel.slice(DOWNSTREAM_PREFIX.length, -DOWNSTREAM_SUFFIX.length);
   const ws = fivemSockets.get(licenseId);
-  if (ws && ws.readyState === ws.OPEN) {
-    try {
-      ws.send(message);
-    } catch (error) {
-      console.error(`[ingress-ws] downstream send failed for license ${licenseId}`, error);
-    }
-  }
+  if (ws && ws.readyState === ws.OPEN) ws.send(message);
 });
 
-// `id`: an opaque per-message id the sender (ingress.js) generates and expects echoed back
-// verbatim in the ack/error response, so it can match a response to the specific request that
-// caused it instead of assuming responses arrive in the same order requests were sent. Optional
-// for backward compatibility during a rolling deploy — an older Wails resource that doesn't send
-// one just gets a response without one, which ingress.js's own FIFO-by-type fallback still handles.
-type IncomingMessage = (
+type IncomingMessage =
   | { type: "heartbeat"; payload: unknown }
   | { type: "healthReport"; payload: unknown }
   | { type: "players"; payload: unknown }
@@ -106,16 +87,7 @@ type IncomingMessage = (
   | { type: "evidenceFinalize"; payload: unknown }
   | { type: "getBans" }
   | { type: "getUpdate"; payload: unknown }
-  | { type: "reportIntegrity"; payload: unknown }
-) & { id?: number };
-
-function isIncomingEnvelope(value: unknown): value is IncomingMessage {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
-  const candidate = value as Record<string, unknown>;
-  if (typeof candidate.type !== "string" || candidate.type.length < 1 || candidate.type.length > 64) return false;
-  if (candidate.id !== undefined && (!Number.isSafeInteger(candidate.id) || (candidate.id as number) <= 0)) return false;
-  return true;
-}
+  | { type: "reportIntegrity"; payload: unknown };
 
 async function routeMessage(license: License, message: IncomingMessage): Promise<HandlerResult> {
   switch (message.type) {
@@ -162,43 +134,19 @@ async function routeMessage(license: License, message: IncomingMessage): Promise
  * FiveM client must re-auth to get a fresh token for a new connection (see Root-CLAUDE.md).
  */
 export function attachIngressWebSocket(server: Server) {
-  const wss = new WebSocketServer({ noServer: true, maxPayload: MAX_INGRESS_FRAME_BYTES });
-  wss.on("error", (error) => console.error("[ingress-ws] server error", error));
+  const wss = new WebSocketServer({ noServer: true });
 
-  server.on("upgrade", (req, socket, head) => {
-    void (async () => {
+  server.on("upgrade", async (req, socket, head) => {
     const url = new URL(req.url ?? "", "http://internal");
     if (url.pathname !== "/ws") return;
 
-    const authorization = req.headers.authorization;
-    const bearerToken = typeof authorization === "string" && authorization.startsWith("Bearer ")
-      ? authorization.slice("Bearer ".length)
-      : null;
-    // Header is the current transport so reverse-proxy access logs do not persist credentials in
-    // the URL. Query fallback only keeps already-deployed resources working during this rollout.
-    const sessionToken = bearerToken ?? url.searchParams.get("sessionToken");
-    if (!sessionToken || !/^[a-f0-9]{64}$/.test(sessionToken)) {
+    const sessionToken = url.searchParams.get("sessionToken");
+    if (!sessionToken) {
       socket.destroy();
       return;
     }
 
-    // Consume + mark redeemed in one Redis operation. GET followed by DEL allowed two concurrent
-    // upgrades to observe and redeem the same supposedly single-use token.
-    const pendingLicenseId = await redis.eval(
-      `local value = redis.call('GET', KEYS[1])
-       if not value then return nil end
-       redis.call('DEL', KEYS[1])
-       redis.call('SET', KEYS[2], value, 'EX', ARGV[1])
-       local pointer = ARGV[3] .. value
-       if redis.call('GET', pointer) == ARGV[2] then redis.call('DEL', pointer) end
-       return value`,
-      2,
-      pendingSessionKey(sessionToken),
-      redeemedSessionKey(sessionToken),
-      String(REDEEMED_SESSION_TTL_SECONDS),
-      sessionToken,
-      "ingress:pending-license-session:"
-    ) as string | null;
+    const pendingLicenseId = await redis.get(pendingSessionKey(sessionToken));
     if (!pendingLicenseId) {
       // Anti-Crack: a token that's merely unknown/expired (never issued, or issued but never
       // redeemed, past its 5-minute TTL) is indistinguishable from one that WAS valid and got
@@ -213,6 +161,12 @@ export function attachIngressWebSocket(server: Server) {
       socket.destroy();
       return;
     }
+
+    // Token is single-use: whether the upgrade succeeds or not from here, it's spent. Recorded
+    // under redeemedSessionKey (see above) so a later reuse of this same token within the window
+    // is detectable as a replay instead of looking like a plain unknown/expired token.
+    await redis.del(pendingSessionKey(sessionToken));
+    await redis.set(redeemedSessionKey(sessionToken), pendingLicenseId, "EX", REDEEMED_SESSION_TTL_SECONDS);
 
     const license = await db.license.findUnique({ where: { id: pendingLicenseId } });
     // Raw upgrade requests bypass Express, so req.socket.remoteAddress is Caddy's Docker gateway
@@ -243,22 +197,6 @@ export function attachIngressWebSocket(server: Server) {
       return;
     }
 
-    // The IP is the bootstrap credential by design, so prevent another process behind that same
-    // address from silently replacing an already-live connection. The short TTL is refreshed by
-    // normal socket traffic and self-heals after a process/network crash.
-    const connectionId = randomUUID();
-    const acquired = await redis.set(
-      activeSessionKey(license.id),
-      connectionId,
-      "EX",
-      ACTIVE_SESSION_TTL_SECONDS,
-      "NX"
-    );
-    if (acquired !== "OK") {
-      socket.destroy();
-      return;
-    }
-
     wss.handleUpgrade(req, socket, head, (ws) => {
       // Cap concurrent sockets per license at 1, newest wins — a stale connection (network drop
       // the other side never saw, or a reconnect that raced this one) shouldn't get to sit open
@@ -280,43 +218,25 @@ export function attachIngressWebSocket(server: Server) {
       let evidenceTokens = EVIDENCE_RATE_BURST;
       let evidenceLastRefill = Date.now();
 
-      const sendJson = (value: unknown) => {
-        if (ws.readyState !== ws.OPEN) return;
-        try {
-          ws.send(JSON.stringify(value));
-        } catch (error) {
-          console.error(`[ingress-ws] failed to send to license ${license.id}`, error);
-        }
-      };
+      ws.send(
+        JSON.stringify({
+          type: "connected",
+          serverName: license.serverName,
+          configuration: license.configuration,
+        })
+      );
 
-      sendJson({
-        type: "connected",
-        serverName: license.serverName,
-        configuration: license.configuration,
-      });
-
-      ws.on("message", (raw) => {
-        void (async () => {
-        await redis.eval(
-          `if redis.call('GET', KEYS[1]) == ARGV[1] then
-             return redis.call('EXPIRE', KEYS[1], ARGV[2])
-           end
-           return 0`,
-          1,
-          activeSessionKey(license.id),
-          connectionId,
-          String(ACTIVE_SESSION_TTL_SECONDS)
-        );
-        let decoded: unknown;
+      ws.on("message", async (raw) => {
+        let message: IncomingMessage;
         try {
-          decoded = JSON.parse(raw.toString());
+          message = JSON.parse(raw.toString());
         } catch {
           // Anti-Crack: this socket is already authenticated (license is trusted at this point),
           // so a frame that isn't even valid JSON isn't version skew — a legitimate client always
           // sends JSON.stringify output. Most likely a tampered/rewritten ingress client. Close
           // instead of just erroring so the (now-blacklisted) license can't keep the socket open.
           await blacklistLicense(license.id, "malformed JSON frame on authenticated ingress socket");
-          sendJson({ type: "error", error: "invalid_json" });
+          ws.send(JSON.stringify({ type: "error", error: "invalid_json" }));
           ws.close(1008, "anti_crack_violation");
           // Deleting here (rather than leaving it to the "close" handler below) means that
           // handler's own live-players redis cleanup is skipped for this disconnect — acceptable
@@ -325,15 +245,6 @@ export function attachIngressWebSocket(server: Server) {
           if (fivemSockets.get(license.id) === ws) fivemSockets.delete(license.id);
           return;
         }
-
-        if (!isIncomingEnvelope(decoded)) {
-          await blacklistLicense(license.id, "invalid message envelope on authenticated ingress socket");
-          sendJson({ type: "error", error: "invalid_envelope" });
-          ws.close(1008, "anti_crack_violation");
-          if (fivemSockets.get(license.id) === ws) fivemSockets.delete(license.id);
-          return;
-        }
-        const message = decoded;
 
         // Evidence messages draw from their own dedicated bucket (see EVIDENCE_RATE_* above);
         // everything else uses the shared per-socket bucket, unchanged.
@@ -354,34 +265,13 @@ export function attachIngressWebSocket(server: Server) {
           msgTokens -= 1;
         }
 
-        let result: HandlerResult;
-        try {
-          result = await routeMessage(license, message);
-        } catch (error) {
-          console.error(`[ingress-ws] handler failed for ${message.type} on license ${license.id}`, error);
-          sendJson({
-            type: "error",
-            error: "internal_error",
-            for: message.type,
-            ...(message.id !== undefined ? { id: message.id } : {}),
-          });
-          return;
-        }
+        const result = await routeMessage(license, message);
         if (result.ok) {
-          sendJson({
-            type: `${message.type}:ack`,
-            ...(message.id !== undefined ? { id: message.id } : {}),
-            ...(result.data ? { data: result.data } : {}),
-          });
+          ws.send(JSON.stringify({ type: `${message.type}:ack`, ...(result.data ? { data: result.data } : {}) }));
           return;
         }
 
-        sendJson({
-          type: "error",
-          error: result.error,
-          for: message.type,
-          ...(message.id !== undefined ? { id: message.id } : {}),
-        });
+        ws.send(JSON.stringify({ type: "error", error: result.error, for: message.type }));
 
         if (isTamperError(result.error)) {
           // Only codes backed by an unambiguous tamper signal belong here. Unsupported message
@@ -399,26 +289,9 @@ export function attachIngressWebSocket(server: Server) {
           // only, no blacklist; the existing error response above already told the caller.
           console.warn(`[anti-crack] license ${license.id}: non-tamper rejection (${result.error}) for ${message.type}`);
         }
-        })().catch((error) => {
-          console.error(`[ingress-ws] frame processing failed for license ${license.id}`, error);
-          ws.close(1011, "internal_error");
-        });
-      });
-
-      ws.on("error", (error) => {
-        // `ws` emits protocol/maxPayload/network failures as EventEmitter errors. Always consume
-        // them so one malformed or oversized frame cannot become an uncaught process exception.
-        console.warn(`[ingress-ws] socket error for license ${license.id}: ${error.message}`);
       });
 
       ws.on("close", () => {
-        redis.eval(
-          `if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) end
-           return 0`,
-          1,
-          activeSessionKey(license.id),
-          connectionId
-        ).catch((err) => console.error("Failed to release active ingress session", err));
         // Session lives exactly as long as the socket — a new connection always needs a fresh
         // /auth + sessionToken. Clean disconnect also clears the live-players snapshot right
         // away instead of waiting out its TTL (handlePlayerState's safety net for the unclean
@@ -433,10 +306,6 @@ export function attachIngressWebSocket(server: Server) {
           console.error("Failed to clear live-players snapshot on disconnect", err);
         });
       });
-    });
-    })().catch((error) => {
-      console.error("[ingress-ws] upgrade failed", error);
-      socket.destroy();
     });
   });
 }
