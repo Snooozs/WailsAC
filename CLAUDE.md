@@ -685,6 +685,36 @@ KEINE Vertrauensgrenze – der Client kennt sein eigenes Token). Die Härtung si
   baut den Envelope selbst; ein künftiger Handler kann client-kontrollierte Daten dadurch nicht
   mehr in den Routing-Slot spreaden.
 
+## Ban-/Log-Detail nur für Panel-Admins (Stand 2026-07-22)
+
+`Ban.detectionType`/`ServerLog.category`+`severity` (die Kategorie) sind für jeden mit Dashboard-
+Zugriff sichtbar; `Ban.reason` und der `message`-Text von `detection`/`critical`-Logs (können
+genaue Detection-Werte oder private Staff-Notizen enthalten) nur für die Owner-/`MANAGE_ADMINS`-
+Stufe. "Panel-Admin" heißt hier NICHT `User.isAdmin` (das ist die globale Wails-Staff-Rolle, siehe
+`/admin`-Bereich) — es ist die bestehende Owner-oder-`MANAGE_ADMINS`-Stufe pro Lizenz
+(`Member.permissions`), dieselbe Stufe, die schon die Mitgliederverwaltung gated.
+
+- `isLicenseAdminTier(license, userId)` (sync, für Routen, die `license` bereits über
+  `getLicenseForPermission` geladen haben) und `isLicenseAdmin(licenseId, user)` (async, für die
+  WS-Upgrade-Handshake) in `apps/server/src/lib/license-access.ts`.
+- `serializeBan(ban, canSeeReason)` / `serializeLog(log, canSeeDetail)` in `serialize.ts` nehmen
+  den Parameter jetzt zwingend entgegen (kein Default) — jeder Call-Site muss explizit
+  entscheiden, nie implizit alles zeigen. `reason: string | null` im `Ban`-Typ.
+- **WS-Fanout ist der eigentliche Kniff**: ein Redis-`publish` erreicht alle verbundenen Member
+  gleichzeitig, aber mit unterschiedlicher Berechtigung — Redaction kann also nicht beim Publish
+  entschieden werden. `apps/server/src/realtime/hub.ts` merkt sich pro `WebSocket` (aufgelöst
+  einmal beim Upgrade, nicht pro Nachricht) `canSeeReason` und baut `ban:created`/`log:created`
+  vor `client.send()` pro Empfänger um (`redactForNonAdmin`). Manuelle Ban-Erstellung
+  (`routes/bans.ts`) published deshalb immer die volle Fassung — die HTTP-Response an den
+  Aufrufer selbst respektiert weiterhin dessen eigene Stufe.
+- v1-Kunden-API (`routes/v1/index.ts`) und die öffentliche `/public/bans`-Seite (Hall of Shame,
+  komplett unauthentifiziert) redigieren immer (`canSeeReason=false`) — API-Keys haben kein
+  Member-/Rollenkonzept.
+- Live-Console/Logs-Seiten (`console`, `logs`) nutzen beide `useLogs()` → dieselbe
+  `GET /licenses/:id/logs`-Route, also automatisch mit abgedeckt.
+- Noch nicht deployed/live getestet — kein lokaler Dev-Stack (Docker) verfügbar für einen echten
+  Browser-Check mit zwei Rollen.
+
 ## Coding-Konventionen (aus dem Altprojekt übernommen, weiterhin gültig)
 
 - Minimale Kommentare – Code soll durch Naming selbsterklärend sein

@@ -94,7 +94,9 @@ function BanDetailSheet({
               </div>
               <div className="space-y-1">
                 <p className="text-xs text-muted-foreground">Reason</p>
-                <p className="text-sm">{ban.reason}</p>
+                <p className="text-sm">
+                  {ban.reason ?? <span className="italic text-muted-foreground">Visible to Panel admins only</span>}
+                </p>
               </div>
               <div className="space-y-1">
                 <p className="text-xs text-muted-foreground">Banned by</p>
@@ -195,7 +197,7 @@ export default function BansPage() {
   const [selectedBan, setSelectedBan] = useState<BanRecord | null>(null);
 
   const filtered = (bans ?? []).filter((b) =>
-    `${b.playerName} ${b.reason} ${b.detectionType}`.toLowerCase().includes(search.toLowerCase())
+    `${b.playerName} ${b.reason ?? ""} ${b.detectionType}`.toLowerCase().includes(search.toLowerCase())
   );
 
   return (
@@ -238,7 +240,9 @@ export default function BansPage() {
                       {ban.detectionType}
                     </Badge>
                   </TableCell>
-                  <TableCell className="max-w-64 truncate text-muted-foreground">{ban.reason}</TableCell>
+                  <TableCell className="max-w-64 truncate text-muted-foreground">
+                    {ban.reason ?? <span className="italic">Admins only</span>}
+                  </TableCell>
                   <TableCell>{ban.bannedBy}</TableCell>
                   <TableCell className="text-muted-foreground">{formatDate(ban.bannedAt)}</TableCell>
                   <TableCell onClick={(e) => e.stopPropagation()}>

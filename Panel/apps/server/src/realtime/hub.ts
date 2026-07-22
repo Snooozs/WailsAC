@@ -3,7 +3,7 @@ import type { Server } from "node:http";
 import { WebSocketServer, WebSocket } from "ws";
 import Redis from "ioredis";
 import { auth } from "../auth.js";
-import { getOwnedLicense } from "../lib/license-access.js";
+import { getOwnedLicense, isLicenseAdmin } from "../lib/license-access.js";
 
 const REDIS_URL = process.env.REDIS_URL ?? "redis://localhost:56379";
 const CHANNEL_PREFIX = "license:";
@@ -13,7 +13,34 @@ const DOWNSTREAM_CHANNEL_SUFFIX = ":downstream";
 const publisher = new Redis(REDIS_URL);
 const subscriber = new Redis(REDIS_URL);
 
-const localClients = new Map<string, Set<WebSocket>>();
+// Value is this connection's own admin-tier decision (see isLicenseAdmin), resolved once at
+// upgrade time - a single Redis publish fans out to every member regardless of role, so
+// reason/detail redaction has to happen per-recipient here, not at publish time (see the
+// pmessage handler below).
+const localClients = new Map<string, Map<WebSocket, boolean>>();
+
+const REDACTED_LOG_SEVERITIES = new Set(["detection", "critical"]);
+const REDACTED_LOG_MESSAGE = "Details nur für Panel-Admins sichtbar";
+
+/** Reshapes a `{type, data}` envelope for a viewer without admin-tier access, stripping the
+ *  free-text ban reason / detailed detection log message. Everything else in the envelope
+ *  (detectionType, category, severity, etc.) is left untouched - only these two known fields ever
+ *  carry admin-only detail. Returns the input unchanged for every other event type. */
+function redactForNonAdmin(envelope: { type: string; data: unknown }): { type: string; data: unknown } {
+  if (envelope.type === "ban:created" && envelope.data && typeof envelope.data === "object" && "ban" in envelope.data) {
+    const ban = (envelope.data as { ban: unknown }).ban;
+    if (ban && typeof ban === "object" && "reason" in ban) {
+      return { ...envelope, data: { ...envelope.data, ban: { ...ban, reason: null } } };
+    }
+  }
+  if (envelope.type === "log:created" && envelope.data && typeof envelope.data === "object" && "log" in envelope.data) {
+    const log = (envelope.data as { log: unknown }).log;
+    if (log && typeof log === "object" && "severity" in log && "message" in log && REDACTED_LOG_SEVERITIES.has((log as { severity: unknown }).severity as string)) {
+      return { ...envelope, data: { ...envelope.data, log: { ...log, message: REDACTED_LOG_MESSAGE } } };
+    }
+  }
+  return envelope;
+}
 
 function channelFor(licenseId: string): string {
   return `${CHANNEL_PREFIX}${licenseId}${CHANNEL_SUFFIX}`;
@@ -60,8 +87,32 @@ subscriber.on("pmessage", (_pattern, channel, message) => {
   if (!licenseId) return;
   const clients = localClients.get(licenseId);
   if (!clients) return;
-  for (const client of clients) {
-    if (client.readyState === WebSocket.OPEN) client.send(message);
+
+  // Parsing every message is new cost this handler didn't pay before (a plain string passthrough
+  // was enough while every recipient got the identical payload) - necessary now that redaction is
+  // per-recipient, but this channel only ever carries dashboard-rate events (bans, logs, player
+  // snapshots), not a hot path, so it's not worth optimizing away.
+  let envelope: { type: string; data: unknown } | null = null;
+  let redacted: { type: string; data: unknown } | null = null;
+  let redactedJson: string | null = null;
+  try {
+    envelope = JSON.parse(message);
+  } catch {
+    // Malformed JSON should never happen (we're the only publisher) - fail open to the raw
+    // string rather than silently dropping a legitimate event over a parsing quirk.
+  }
+
+  for (const [client, canSeeReason] of clients) {
+    if (client.readyState !== WebSocket.OPEN) continue;
+    if (canSeeReason || !envelope) {
+      client.send(message);
+      continue;
+    }
+    if (!redactedJson) {
+      redacted = redactForNonAdmin(envelope);
+      redactedJson = redacted === envelope ? message : JSON.stringify(redacted);
+    }
+    client.send(redactedJson);
   }
 });
 
@@ -93,15 +144,18 @@ export function attachRealtimeHub(server: Server) {
       return;
     }
     const user = session.user as typeof session.user & { isAdmin: boolean };
-    const license = await getOwnedLicense(licenseId, { id: user.id, isAdmin: user.isAdmin ?? false } as never);
+    const typedUser = { id: user.id, isAdmin: user.isAdmin ?? false } as never;
+    const license = await getOwnedLicense(licenseId, typedUser);
     if (!license) {
       socket.destroy();
       return;
     }
+    // Resolved once per connection, not per message - see redactForNonAdmin/localClients above.
+    const canSeeReason = await isLicenseAdmin(licenseId, typedUser);
 
     wss.handleUpgrade(req, socket, head, (ws) => {
-      if (!localClients.has(licenseId)) localClients.set(licenseId, new Set());
-      localClients.get(licenseId)!.add(ws);
+      if (!localClients.has(licenseId)) localClients.set(licenseId, new Map());
+      localClients.get(licenseId)!.set(ws, canSeeReason);
 
       ws.on("close", () => {
         localClients.get(licenseId)?.delete(ws);

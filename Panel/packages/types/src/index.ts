@@ -82,7 +82,11 @@ export type Ban = {
   licenseId: string;
   playerId: string;
   playerName: string;
-  reason: string;
+  // null when the requesting viewer isn't a license owner / MANAGE_ADMINS member - see
+  // serializeBan in apps/server/src/serialize.ts. detectionType (the category) is always visible;
+  // this free-text field can contain detailed technical detection values or another operator's
+  // private staff notes, so it's admin-tier-gated everywhere it's ever returned or pushed.
+  reason: string | null;
   detectionType: string;
   evidenceUrl: string | null;
   ruleVersion: string | null;
@@ -114,6 +118,8 @@ export type ServerLog = {
   licenseId: string;
   severity: ServerLogSeverity;
   category: string;
+  // For detection/critical severity, replaced with a placeholder for non-admin-tier viewers -
+  // see serializeLog in apps/server/src/serialize.ts. info/warning are never redacted.
   message: string;
   playerName: string | null;
   createdAt: string;

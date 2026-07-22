@@ -62,7 +62,9 @@ v1Router.get("/bans/recent", async (req, res) => {
     orderBy: { bannedAt: "desc" },
     take: limit,
   });
-  res.json(bans.map(serializeBan));
+  // v1 API keys aren't tied to a Member/role - there's no admin-tier concept to check here, so
+  // this always redacts, same as GET /player/:identifier below.
+  res.json(bans.map((ban) => serializeBan(ban, false)));
 });
 
 const banSearchSchema = z.object({ q: z.string().min(1).max(100) });
@@ -83,7 +85,8 @@ v1Router.get("/bans/search", async (req, res) => {
     orderBy: { bannedAt: "desc" },
     take: 50,
   });
-  res.json(bans.map(serializeBan));
+  // See /bans/recent above - v1 always redacts, no admin-tier concept for API keys.
+  res.json(bans.map((ban) => serializeBan(ban, false)));
 });
 
 v1Router.get("/player/search", async (req, res) => {

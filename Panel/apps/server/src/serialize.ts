@@ -88,15 +88,22 @@ export function serializePlayer(
   };
 }
 
+/**
+ * `canSeeReason` is required, not optional, so every call site has to make an explicit decision
+ * (see isLicenseAdminTier/isLicenseAdmin in lib/license-access.ts) rather than silently defaulting
+ * to exposing free-text reason detail (detection internals, or another operator's private staff
+ * notes) to every license member. `detectionType` (the category) is never gated.
+ */
 export function serializeBan(
-  ban: DbBan & { player: DbPlayer & { identifiers: DbPlayerIdentifier[] } }
+  ban: DbBan & { player: DbPlayer & { identifiers: DbPlayerIdentifier[] } },
+  canSeeReason: boolean
 ): Ban {
   return {
     id: ban.id,
     licenseId: ban.licenseId,
     playerId: ban.playerId,
     playerName: ban.player.playerName,
-    reason: ban.reason,
+    reason: canSeeReason ? ban.reason : null,
     detectionType: ban.detectionType,
     evidenceUrl: ban.evidenceUrl,
     ruleVersion: ban.ruleVersion,
@@ -109,13 +116,20 @@ export function serializeBan(
   };
 }
 
-export function serializeLog(log: DbServerLog): ServerLog {
+// detection/critical severity log messages can carry the same kind of detailed technical
+// detection values as a gated ban reason (see serializeBan) - info/warning are routine
+// operational messages (e.g. remote console command echoes) and are never redacted.
+const REDACTED_LOG_SEVERITIES = new Set<DbServerLog["severity"]>(["detection", "critical"]);
+const REDACTED_LOG_MESSAGE = "Details nur für Panel-Admins sichtbar";
+
+export function serializeLog(log: DbServerLog, canSeeDetail: boolean): ServerLog {
+  const redact = !canSeeDetail && REDACTED_LOG_SEVERITIES.has(log.severity);
   return {
     id: log.id,
     licenseId: log.licenseId,
     severity: log.severity,
     category: log.category,
-    message: log.message,
+    message: redact ? REDACTED_LOG_MESSAGE : log.message,
     playerName: log.playerName,
     createdAt: log.createdAt.toISOString(),
   };

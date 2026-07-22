@@ -24,7 +24,8 @@ publicRouter.get("/public/bans", async (req, res) => {
   });
   res.json(
     bans.map((ban) => {
-      const serialized = serializeBan(ban);
+      // Fully unauthenticated route - always redact, same as the v1 API's /bans endpoints.
+      const serialized = serializeBan(ban, false);
       return {
         ...serialized,
         identifiers: serialized.identifiers.map((identifier) => ({ type: identifier.type, value: maskIdentifier(identifier.value) })),

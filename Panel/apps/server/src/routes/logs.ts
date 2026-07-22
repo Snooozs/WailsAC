@@ -1,6 +1,6 @@
 import { Router } from "express";
 import { db } from "@wails/database";
-import { getLicenseForPermission } from "../lib/license-access.js";
+import { getLicenseForPermission, isLicenseAdminTier } from "../lib/license-access.js";
 import { serializeLog } from "../serialize.js";
 
 export const logsRouter = Router();
@@ -20,5 +20,8 @@ logsRouter.get("/licenses/:id/logs", async (req, res) => {
     orderBy: { createdAt: "desc" },
     take: 200,
   });
-  res.json(logs.map(serializeLog));
+  // VIEW_LOGS alone only grants routine info/warning + category-level detection/critical
+  // visibility; the detailed message text on those two severities needs MANAGE_ADMINS/owner too.
+  const canSeeDetail = isLicenseAdminTier(license, req.user!.id);
+  res.json(logs.map((log) => serializeLog(log, canSeeDetail)));
 });

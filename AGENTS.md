@@ -628,6 +628,18 @@ KEINE Vertrauensgrenze – der Client kennt sein eigenes Token). Die Härtung si
   baut den Envelope selbst; ein künftiger Handler kann client-kontrollierte Daten dadurch nicht
   mehr in den Routing-Slot spreaden.
 
+## Ban-/Log-Detail nur für Panel-Admins (Stand 2026-07-22, von Claude)
+
+`Ban.detectionType`/`ServerLog.category`+`severity` sichtbar für jeden mit Dashboard-Zugriff;
+`Ban.reason` und `message` von `detection`/`critical`-Logs nur für Owner/`MANAGE_ADMINS` — nicht
+`User.isAdmin` (globale Wails-Staff-Rolle), sondern die bestehende Per-Lizenz-Admin-Stufe.
+`isLicenseAdminTier`/`isLicenseAdmin` in `license-access.ts`; `serializeBan(ban, canSeeReason)`/
+`serializeLog(log, canSeeDetail)` nehmen den Parameter zwingend entgegen. WS-Fanout ist der
+eigentliche Kniff: ein Redis-Publish erreicht alle Member gleichzeitig mit unterschiedlicher
+Berechtigung, also merkt sich `realtime/hub.ts` `canSeeReason` pro `WebSocket` (beim Upgrade
+aufgelöst) und redigiert `ban:created`/`log:created` pro Empfänger vor dem Senden. v1-API und
+`/public/bans` redigieren immer. Noch nicht deployed/getestet.
+
 ## Coding-Konventionen (aus dem Altprojekt übernommen, weiterhin gültig)
 
 - Minimale Kommentare – Code soll durch Naming selbsterklärend sein

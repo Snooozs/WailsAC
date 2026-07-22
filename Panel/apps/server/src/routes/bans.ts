@@ -1,7 +1,7 @@
 import { Router } from "express";
 import { z } from "zod";
 import { db } from "@wails/database";
-import { getLicenseForPermission } from "../lib/license-access.js";
+import { getLicenseForPermission, isLicenseAdminTier } from "../lib/license-access.js";
 import { serializeBan } from "../serialize.js";
 import { publishLicenseEvent } from "../realtime/hub.js";
 
@@ -17,7 +17,10 @@ bansRouter.get("/licenses/:id/bans", async (req, res) => {
     include: { player: { include: { identifiers: true } } },
     orderBy: { bannedAt: "desc" },
   });
-  res.json(bans.map(serializeBan));
+  // MANAGE_BANS alone only grants category-level visibility; the free-text reason (detection
+  // internals, or another operator's private staff notes) additionally needs MANAGE_ADMINS/owner.
+  const canSeeReason = isLicenseAdminTier(license, req.user!.id);
+  res.json(bans.map((ban) => serializeBan(ban, canSeeReason)));
 });
 
 const createBanSchema = z.object({
@@ -50,9 +53,11 @@ bansRouter.post("/licenses/:id/bans", async (req, res) => {
     });
   });
 
-  const serialized = serializeBan(ban);
-  publishLicenseEvent(license.id, "ban:created", { ban: serialized });
-  res.status(201).json(serialized);
+  // WS fan-out always carries the full reason - one publish reaches every connected member
+  // regardless of role, so per-recipient redaction happens in the hub itself (see
+  // realtime/hub.ts), not here. The HTTP response to *this* caller still respects their own tier.
+  publishLicenseEvent(license.id, "ban:created", { ban: serializeBan(ban, true) });
+  res.status(201).json(serializeBan(ban, isLicenseAdminTier(license, req.user!.id)));
 });
 
 bansRouter.delete("/bans/:id", async (req, res) => {
