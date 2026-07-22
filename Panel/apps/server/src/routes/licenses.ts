@@ -4,6 +4,7 @@ import { db, Prisma } from "@wails/database";
 import { latestWailsVersion, type LicenseConfiguration } from "@wails/types";
 import { getAccessibleLicenseWhere, getLicenseForPermission, getOwnedLicense } from "../lib/license-access.js";
 import { withLicenseConfigurationDefaults } from "../lib/license-configuration.js";
+import { publishDownstreamEvent } from "../realtime/hub.js";
 import { serializeLicense, serializeServerInfo, serializeServerMetric } from "../serialize.js";
 
 export const licensesRouter = Router();
@@ -112,17 +113,27 @@ licensesRouter.patch("/licenses/:id", async (req, res) => {
   const parsed = settingsSchema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: "invalid_body", details: parsed.error.flatten() });
 
+  const nextServerIp = parsed.data.serverIp !== undefined ? parsed.data.serverIp || null : undefined;
+  const ipChanged = nextServerIp !== undefined && nextServerIp !== license.serverIp;
+
   try {
     const updated = await db.license.update({
       where: { id: license.id },
       data: {
         ...(parsed.data.serverName !== undefined ? { serverName: parsed.data.serverName } : {}),
-        ...(parsed.data.serverIp !== undefined ? { serverIp: parsed.data.serverIp || null } : {}),
+        ...(nextServerIp !== undefined ? { serverIp: nextServerIp } : {}),
         ...(parsed.data.appealDiscordUrl !== undefined
           ? { appealDiscordUrl: parsed.data.appealDiscordUrl || null }
           : {}),
       },
     });
+    // The old IP's server may still have an open ingress WebSocket, authenticated against a
+    // now-stale in-memory copy of this license (the session is never re-checked against the DB
+    // after connect - see apps/ingress-api/src/ws.ts). Without this, it would keep running on the
+    // old IP indefinitely alongside whatever now legitimately connects from the new one.
+    if (ipChanged) {
+      publishDownstreamEvent(license.id, { type: "session:invalidate", reason: "server_ip_changed" });
+    }
     res.json(serializeLicense(updated));
   } catch (err) {
     if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === "P2002") {

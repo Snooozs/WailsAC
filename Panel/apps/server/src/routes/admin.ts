@@ -578,6 +578,12 @@ adminRouter.patch("/admin/licenses/:id/toggle-ban", async (req, res) => {
     where: { id: license.id },
     data: { isBanned: banning, banReason: banning ? parsed.data.banReason! : null },
   });
+  // A currently-open ingress WebSocket was authenticated before the ban and is never re-checked
+  // against the DB afterward (see apps/ingress-api/src/ws.ts) - without this it would keep running
+  // right through the ban until it happened to disconnect on its own.
+  if (banning) {
+    publishDownstreamEvent(license.id, { type: "session:invalidate", reason: "license_banned" });
+  }
   res.status(204).end();
 });
 
@@ -603,6 +609,11 @@ adminRouter.post("/admin/licenses/:id/reset-ip", async (req, res) => {
       },
     }),
   ]);
+  // Same reasoning as toggle-ban above: an already-open session was authenticated against the old
+  // pinned IP and is never re-checked afterward.
+  if (license.serverIp) {
+    publishDownstreamEvent(license.id, { type: "session:invalidate", reason: "server_ip_reset" });
+  }
   res.status(204).end();
 });
 

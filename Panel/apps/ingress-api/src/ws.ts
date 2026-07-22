@@ -69,7 +69,29 @@ downstreamSubscriber.on("pmessage", (_pattern, channel, message) => {
   if (!channel.startsWith(DOWNSTREAM_PREFIX) || !channel.endsWith(DOWNSTREAM_SUFFIX)) return;
   const licenseId = channel.slice(DOWNSTREAM_PREFIX.length, -DOWNSTREAM_SUFFIX.length);
   const ws = fivemSockets.get(licenseId);
-  if (ws && ws.readyState === ws.OPEN) ws.send(message);
+  if (!ws) return;
+
+  // session:invalidate is handled here, not forwarded to the FiveM client - there's no Lua-side
+  // handler for it and none is needed: the whole point is that this socket was authenticated
+  // against a License row (serverIp/isBanned) that a Panel action just changed. The session was
+  // never re-checked against the DB after the WS upgrade (see the comment above license.serverIp
+  // in the upgrade handler below), so without this, an already-open connection from an old/now-
+  // unpinned or newly-banned IP would just keep running under its stale in-memory license snapshot
+  // until it happened to disconnect on its own.
+  let parsed: { type?: string } | null = null;
+  try {
+    parsed = JSON.parse(message);
+  } catch {
+    // Not JSON (shouldn't happen, we're the only publisher on this channel) - fall through and
+    // forward as-is, same fail-open behavior as before this change.
+  }
+  if (parsed?.type === "session:invalidate") {
+    if (ws.readyState === ws.OPEN) ws.close(1000, "license_updated");
+    fivemSockets.delete(licenseId);
+    return;
+  }
+
+  if (ws.readyState === ws.OPEN) ws.send(message);
 });
 
 type IncomingMessage =
