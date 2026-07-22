@@ -267,6 +267,13 @@ Panel/
   `apps/server/src/lib/turn-credentials.ts`) – Downstream-Kanal und TURN-Credential-Generierung
   sind Ende-zu-Ende verifiziert (eigenes Testskript, echte coturn-Allocation erfolgreich), der
   NUI-Teil (`web/ui.js`) konnte nur syntaxgeprüft werden, nicht gegen einen echten Spieler.
+  **Multistream-Seite umgebaut (2026-07-22):** Spielerliste steht jetzt rechts als eigenes,
+  durchsuchbares Panel (`app/dashboard/server/[serverId]/multistream/page.tsx`); Video-Bereich
+  links passt sein Grid an die Anzahl aktiver Streams an (1 Stream → große Einzelansicht über
+  `StreamViewer`s neuen `large`-Prop, mehr → gestuftes Grid bis 3–4 Spalten). Max. 16 gleichzeitige
+  Streams hart begrenzt (`MAX_STREAMS`), weitere Checkboxen werden deaktiviert + Toast statt
+  stillem Ignorieren. Nur `tsc --noEmit`/`eslint` geprüft — kein lokaler Dev-Stack (Docker lief
+  nicht) für echten Browser-Test verfügbar, visuell noch nicht verifiziert.
 
 **Payments (Heleket, nicht Stripe):** Shop (`/dashboard/shop`) und API-Key-Upgrades laufen über
 Heleket, einen Krypto-only-Payment-Gateway – bewusste Entscheidung gegen Stripe/generische

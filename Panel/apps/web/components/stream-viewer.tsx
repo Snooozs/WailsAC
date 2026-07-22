@@ -6,7 +6,19 @@ import { Badge } from "@/components/ui/badge";
 import { Card, CardContent } from "@/components/ui/card";
 import { useStreamViewer } from "@/lib/webrtc/use-stream-viewer";
 
-export function StreamViewer({ licenseId, playerId, playerName }: { licenseId: string; playerId: number; playerName: string }) {
+export function StreamViewer({
+  licenseId,
+  playerId,
+  playerName,
+  large = false,
+}: {
+  licenseId: string;
+  playerId: number;
+  playerName: string;
+  /** True when this is the only active stream - fills most of the page instead of sitting in a
+   *  fixed 16:9 grid cell. */
+  large?: boolean;
+}) {
   const { stream, status } = useStreamViewer(licenseId, playerId, true);
   const videoRef = useRef<HTMLVideoElement>(null);
   const shouldShowVideo = stream && status !== "disconnected" && status !== "error";
@@ -27,7 +39,12 @@ export function StreamViewer({ licenseId, playerId, playerName }: { licenseId: s
 
   return (
     <Card className="p-0">
-      <CardContent className="relative flex aspect-video items-center justify-center bg-black/50 p-0">
+      <CardContent
+        className={
+          "relative flex items-center justify-center bg-black/50 p-0 " +
+          (large ? "h-[70vh] min-h-80 w-full" : "aspect-video")
+        }
+      >
         {shouldShowVideo ? (
           <video ref={videoRef} autoPlay playsInline muted className="h-full w-full object-cover" />
         ) : (
