@@ -448,6 +448,21 @@ KEINE Vertrauensgrenze – der Client kennt sein eigenes Token). Die Härtung si
   eigenen Ban). Flood-Schutz ist stattdessen `banInProgress[src]` (eine Ban-Pipeline pro Spieler
   gleichzeitig). Diese Handler bannen mit `dropIfOffline=true`: der Spieler wird auch dann
   entfernt, wenn der Ingress-Socket gerade unten ist und kein Ban-Record geschrieben werden kann.
+- **Solo-Session ab Beginn jeder Ban-Pipeline.** Sobald `reportAndBanPlayer` einen Spieler nach
+  Dedupe und verfügbarer Ingress-Verbindung annimmt, kommt er vor Evidence-Capture und Ban-API-
+  Roundtrip in `2000000000 + source`: ein pro aktiver Source eindeutiger Routing-Bucket mit
+  `strict` Entity-Lockdown und deaktivierter Population. Damit kann ein wartender Ban-Kandidat
+  keine legitimen Spieler oder Population mehr beeinflussen. Schlägt ein nicht garantierter Ban
+  fehl, wird der vorherige Bucket wiederhergestellt; erfolgreiche bzw. sofort durchgesetzte
+  Tamper-Bans bleiben bis zum Drop isoliert.
+- **Ban-Evidence: 3s Vorlauf + 2s Nachlauf, Video und 720p-Screenshot.** `web/ui.js` hält den
+  Video-Ringbuffer in 500ms-Slices, friert bei der serverseitigen Capture-Anforderung die letzten
+  3 Sekunden ein und ergänzt 2 Sekunden Post-Roll. Der Screenshot wird sofort aus dem 1280×720-
+  Capture-Canvas als WebP erzeugt. Sowohl Video als auch Screenshot laufen getrennt indiziert in
+  4KB-Chunks über den verschlüsselten `evidence_upload`-Pfad; ein 720p-Bild darf niemals wieder als
+  einzelnes Base64-Feld im Finalize-Event landen (dieser frühere Ansatz überschritt FiveMs Reliable-
+  Event-Limit und verschwand ohne serverseitigen Handler-Aufruf). Ingress schreibt `clip.webm` und
+  `screenshot.webp`, hasht beide gemeinsam und das Ban-Detail zeigt den Screenshot direkt an.
 - **Kein allgemeines Evidence-/Validator-Gate vor Gameplay-Reports.** Ein bekannter, aktivierter
   Detection-Typ mit gültigem Token läuft direkt in `reportAndBanPlayer`. Der am 2026-07-22
   zurückgerollte Versuch mit einer leeren `Wails.DetectionValidators`-Registry unterdrückte sonst
@@ -469,16 +484,21 @@ KEINE Vertrauensgrenze – der Client kennt sein eigenes Token). Die Härtung si
   nur `wails:requestInit` als Bootstrap sowie `wails:bootstrapCompromised` und
   `wails:nativeTampered` als absichtlich unabhängige Notfallpfade vor/bei Transport-Ausfall;
   `wails:transportInitFailed` ist ein reiner Self-Drop-Diagnosepfad und erzeugt niemals einen Ban.
-- **Heartbeat/Liveness v2.** Nach 15s Grace schickt der Server alle 4–9s eine verschlüsselte,
-  frische Challenge und rotiert deterministisch durch alle drei Carrier-Längen. Der Client muss
+- **Heartbeat/Liveness v2.** Nach 15s Grace schickt der Server in einer schnellen 200–350ms-
+  Rotation frische verschlüsselte Challenges durch alle drei Carrier-Längen. Der Client muss
   Challenge-ID, Nonce und Lane verschlüsselt bestätigen und liefert dabei den Anti-Hook-Probe-
-  Status. Drei Gesamt-Timeouts erkennen einen kompletten `TriggerServerEvent`-No-Op; drei Misses
-  derselben Lane erkennen längenselektive Event-Blocker. `transport_ready` beweist dabei nur den
+  Status. Der erste Timeout (3s) priorisiert exakt dieselbe Lane für einen zweiten, kürzeren
+  Bestätigungsversuch (1,8s nach 100ms Abstand), statt erst die beiden gesunden Lanes erneut
+  abzulaufen. Zwei Fehlschläge erkennen damit sowohl einen kompletten `TriggerServerEvent`-No-Op
+  als auch einen längenselektiven Event-Blocker im gesunden Runtime-Fall innerhalb des statisch
+  getesteten 7s-Budgets. `transport_ready` beweist dabei nur den
   C2S-Bootstrap und setzt bei Wiederholung keinerlei Miss-Counter zurück. Erst der erste vollständig
   erfolgreiche S2C-Challenge→C2S-ACK-Roundtrip setzt `heartbeatVerified=true` (einmaliger sichtbarer
-  Server-Log). Schlagen drei Challenges schon davor fehl, wird fail-closed gedroppt, aber nicht
+  Server-Log). Schlagen beide Versuche schon davor fehl, wird fail-closed gedroppt, aber nicht
   gebannt; erst nach einem nachweislich funktionierenden Roundtrip kann derselbe Ausfall bei einem
-  weiterhin erreichbaren Spieler `AntiCheatTamper` auslösen.
+  weiterhin erreichbaren Spieler `AntiCheatTamper` auslösen. Tamper-Enforcement cached die vorher
+  erfassten Identifiers und droppt lokal vor dem externen Ingress-Roundtrip; die Panel-Persistierung
+  läuft danach weiter, sodass API-Latenz die Entfernung nicht verzögert.
 - **NUI-Start ist ein bestätigter Handshake.** `secure-transport.js` meldet sich erst nach
   installiertem Browser-Message-Listener über `secure_transport_browser_ready`; Lua puffert die
   Config bis dahin und sendet sie anschließend. Der Server startet Challenges ausschließlich nach
@@ -492,12 +512,25 @@ KEINE Vertrauensgrenze – der Client kennt sein eigenes Token). Die Härtung si
   Lua-Callback-Annahme committed, damit ein legitimer Callback-Fehler retrybar bleibt.
 - **Anti-Hook-Selbstprüfung.** Der Client vergleicht und restauriert kritische CitizenFX-/Lua-
   Globals gegen die vorab gesicherten Referenzen, prüft die rohen `Wails.Native`-/`Report`-/
-  `Transport`-Slots sowie Originalidentität und Member der statischen Stdlib-/`json`-Tabellen.
-  Raw-Shadows auf den eingefrorenen Proxies werden entfernt und gemeldet. Metatable-resolvte
-  Game-Natives erscheinen nicht in `pairs(_G)`: Infrastruktur-Natives wie `GetGameTimer` werden
-  deshalb explizit per Name gesichert und ausschließlich über einen fehlerresistenten Wrapper
-  aufgerufen. Der Server vertraut keinem frei gewählten Client-Ergebnis: fehlender, falscher oder
-  negativer ACK endet über den serverseitigen Watchdog.
+  `Transport`-Slots sowie Originalidentität und Member der statischen Stdlib-/`json`-Tabellen. Die
+  echte `Wails`-Tabelle bleibt zusätzlich als lokales Root erhalten; Austausch von `_G` oder
+  `_G.Wails` wird restauriert und gelatcht, ohne dass der Watchdog auf der Angreifer-Tabelle läuft.
+  `io`/`package` sind dabei ebenfalls baseline-gated: nur beim echten Boot vorhandene Tabellen und
+  Funktionen werden überwacht, fehlende optionale Runtime-Slots sind kein Tamper-Signal. Raw-Shadows
+  auf den eingefrorenen Proxies werden entfernt und gemeldet. Metatable-resolvte Game-Natives
+  erscheinen nicht in `pairs(_G)`: Die kuratierte Wails-/Detection-/Payload-Surface wird deshalb
+  beim Boot explizit aufgelöst, in `Wails.Native` gesichert und mit derselben Referenz in `_G`
+  gepinnt. Ein späteres `_G[name] = nop` wird restauriert und als `dynamic-native-slot` gelatcht;
+  eine auf diesem Client-Build nicht vorhandene Native wird gar nicht erst in die Baseline
+  aufgenommen. Das schützt Lua-Slots, weiterhin ausdrücklich nicht den Native-Dispatcher unterhalb
+  der Lua-VM.
+- **Aggregierter, dauerhafter Tamper-Latch.** Der Watchdog sendet nicht mehr pro überschriebenem Slot
+  einzelne konkurrierende Ban-Events (bei denen `banInProgress` nur den ersten Grund sichtbar machte),
+  sondern pro Tick einen sortierten und längengeklemmten Aggregate-Report. Bis zu 16 eindeutige
+  Findings bleiben für die gesamte Client-Session gelatcht und werden zusätzlich in jedem
+  verschlüsselten Heartbeat-Probe übertragen. Eine anschließende Restaurierung öffentlicher Globals
+  löscht damit nicht mehr die historische Manipulation. Der Server validiert/normalisiert sowohl
+  Aggregate als auch Heartbeat-Failure-Listen vor der Ban-Reason.
 - **S2C ist nach dem Bootstrap ebenfalls verschlüsselt.** `wails:init` bleibt als einziger statischer
   Server→Client-Bootstrap. Heartbeat-Challenges, Evidence-Capture, WebRTC-Steuerung und Native-Watch
   laufen als Message-Kinds im AES-GCM-Control-Frame; die früheren statischen Clientevents sind nicht
@@ -508,7 +541,10 @@ KEINE Vertrauensgrenze – der Client kennt sein eigenes Token). Die Härtung si
   gesperrt, während der neue Transport vollständig Teil des signierten Bundles ist.
 - **Regressionstests:** `npm run test:security` parst beide Lua-Chunks und fixiert die Security-
   Verträge; `npm run test:transport` prüft echte WebCrypto↔Node-AES-GCM-Roundtrips, Auth-Tag-
-  Manipulation, Replay-Fenster und simulierte CFX-Carrier-Bindings.
+  Manipulation, Replay-Fenster und simulierte CFX-Carrier-Bindings. Der loopback-gesicherte
+  `scripts/executor-bypass-payload.lua` enthält isolierte Fälle für Dynamic-Native-Shadows, globale
+  Raw-Slots, Library-Slots/-Member, `Wails.Native`-Rawsets, TSE-Blocker, Multi-Finding-Aggregation
+  und eine getrennte Environment-Kontrollprobe.
 - **Envelope-Forgery im WebRTC-Relay (Panel-Seite).** `handleWebrtcClientEvent`
   (`apps/ingress-api/src/handlers.ts`) verschachtelt die client-kontrollierte Payload unter `data`
   statt sie top-level zu spreaden – sonst könnte ein Client `type`/`streamId` setzen oder ein

@@ -107,14 +107,26 @@ function BanDetailSheet({
               <div className="space-y-1">
                 <p className="text-xs text-muted-foreground">Evidence</p>
                 {ban.evidenceUrl ? (
-                  <a
-                    href={ban.evidenceUrl}
-                    target="_blank"
-                    rel="noreferrer"
-                    className="inline-flex items-center gap-1 text-sm text-primary hover:underline"
-                  >
-                    View <ExternalLink className="size-3" />
-                  </a>
+                  <div className="space-y-2">
+                    <a
+                      href={ban.evidenceUrl}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="inline-flex items-center gap-1 text-sm text-primary hover:underline"
+                    >
+                      Open video and screenshot <ExternalLink className="size-3" />
+                    </a>
+                    {/* Authenticated evidence proxy; Next Image cannot know this runtime URL. */}
+                    {/* eslint-disable-next-line @next/next/no-img-element */}
+                    <img
+                      src={`${ban.evidenceUrl}/screenshot.webp`}
+                      alt={`Ban screenshot for ${ban.playerName}`}
+                      width={1280}
+                      height={720}
+                      loading="lazy"
+                      className="w-full border bg-black object-contain"
+                    />
+                  </div>
                 ) : (
                   <p className="text-sm text-muted-foreground">–</p>
                 )}

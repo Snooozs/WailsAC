@@ -323,9 +323,9 @@
   // player unless the server explicitly requests a capture for a ban workflow.
   // =========================================================================
 
-  const EVIDENCE_BUFFER_MS = 30_000;
+  const EVIDENCE_BUFFER_MS = 3_000;
   const EVIDENCE_POST_ROLL_MS = 2_000;
-  const EVIDENCE_SLICE_MS = 3_000;
+  const EVIDENCE_SLICE_MS = 500;
   const EVIDENCE_VIDEO_BITS_PER_SECOND = 400_000;
   // Must stay small even after base64 inflates it (~4/3x) plus the JSON envelope + session token
   // riding along in the same TriggerServerEvent call (see client.lua's evidence_upload relay) -
@@ -336,6 +336,7 @@
   // failing in this exact way.
   const EVIDENCE_UPLOAD_CHUNK_BYTES = 4 * 1024;
   const EVIDENCE_MAX_UPLOAD_BYTES = 8 * 1024 * 1024;
+  const EVIDENCE_MAX_SCREENSHOT_BYTES = 2 * 1024 * 1024;
 
   let evidenceRecorder = null;
   let evidenceMimeType = 'video/webm';
@@ -385,35 +386,41 @@
     });
   }
 
-  const EVIDENCE_SCREENSHOT_WIDTH = 160;
-  const EVIDENCE_SCREENSHOT_HEIGHT = 90;
+  const EVIDENCE_SCREENSHOT_WIDTH = 1280;
+  const EVIDENCE_SCREENSHOT_HEIGHT = 720;
 
-  function canvasScreenshotBase64() {
+  function canvasScreenshotBlob() {
     return new Promise((resolve) => {
-      if (!captureCanvas) return resolve('');
-      // Downscaled to a small fixed thumbnail before encoding, independent of CAPTURE_WIDTH/
-      // HEIGHT and scene complexity: the full 640x360 screenshot's WebP size varies with the
-      // scene, and the finalize event that carries it (bundled with totalChunks/mimeType/
-      // captureId) has no chunking of its own - a busy/detailed frame could push it well past the
-      // ~5.5KB base64 size a single TriggerServerEvent chunk was already proven safe at, silently
-      // overflowing the exact same FXServer reliable-network-event ceiling the chunk-size fix
-      // addressed - invisibly, since client.lua's NUI callback acks success unconditionally
-      // regardless of whether the event actually reached the server. A small fixed-resolution
-      // thumbnail keeps the size predictably tiny no matter what's on screen.
-      const thumbCanvas = document.createElement('canvas');
-      thumbCanvas.width = EVIDENCE_SCREENSHOT_WIDTH;
-      thumbCanvas.height = EVIDENCE_SCREENSHOT_HEIGHT;
-      const ctx = thumbCanvas.getContext('2d');
+      if (!captureCanvas) return resolve(null);
+      const screenshotCanvas = document.createElement('canvas');
+      screenshotCanvas.width = EVIDENCE_SCREENSHOT_WIDTH;
+      screenshotCanvas.height = EVIDENCE_SCREENSHOT_HEIGHT;
+      const ctx = screenshotCanvas.getContext('2d');
+      if (!ctx) return resolve(null);
       ctx.drawImage(captureCanvas, 0, 0, EVIDENCE_SCREENSHOT_WIDTH, EVIDENCE_SCREENSHOT_HEIGHT);
-      thumbCanvas.toBlob(async (blob) => {
-        if (!blob) return resolve('');
-        try {
-          resolve(await blobToBase64(blob));
-        } catch (err) {
-          console.warn('[Wails] failed to encode evidence screenshot:', err);
-          resolve('');
-        }
-      }, 'image/webp', 0.65);
+      screenshotCanvas.toBlob((blob) => resolve(blob || null), 'image/webp', 0.8);
+    });
+  }
+
+  function flushEvidenceRecorder() {
+    return new Promise((resolve) => {
+      if (!evidenceRecorder || evidenceRecorder.state === 'inactive') return resolve();
+      let settled = false;
+      let timeoutId = null;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        evidenceRecorder.removeEventListener('dataavailable', finish);
+        if (timeoutId !== null) clearTimeout(timeoutId);
+        resolve();
+      };
+      evidenceRecorder.addEventListener('dataavailable', finish, { once: true });
+      timeoutId = setTimeout(finish, 300);
+      try {
+        evidenceRecorder.requestData();
+      } catch {
+        finish();
+      }
     });
   }
 
@@ -430,6 +437,26 @@
     // real answer is in the body, not the HTTP status.
     const body = await response.json();
     if (!body || body.success !== true) throw new Error('evidence_upload_rejected_' + (body && body.error));
+  }
+
+  async function uploadEvidenceBlob(captureId, kind, blob) {
+    const expectedChunks = Math.ceil(blob.size / EVIDENCE_UPLOAD_CHUNK_BYTES);
+    let chunkIndex = 0;
+    for (let offset = 0; offset < blob.size; offset += EVIDENCE_UPLOAD_CHUNK_BYTES) {
+      const part = blob.slice(offset, Math.min(offset + EVIDENCE_UPLOAD_CHUNK_BYTES, blob.size));
+      const chunkBase64 = await blobToBase64(part);
+      evidenceLog('sending', kind, 'chunk', chunkIndex, 'of', expectedChunks, 'base64Len=' + chunkBase64.length);
+      await postEvidenceUpload({
+        captureId,
+        phase: 'chunk',
+        kind,
+        chunkIndex,
+        chunkBase64,
+      });
+      chunkIndex += 1;
+      await sleep(EVIDENCE_CHUNK_PACING_MS);
+    }
+    return chunkIndex;
   }
 
   // Diagnostic only (temporary): logs land in the F8 client console since this NUI's
@@ -451,45 +478,41 @@
 
   async function uploadEvidence(captureId) {
     await startEvidenceRecorder();
+    await flushEvidenceRecorder();
+    const captureRequestedAt = Date.now();
+    const preRoll = evidenceChunks
+      .filter((chunk) => captureRequestedAt - chunk.recordedAt <= EVIDENCE_BUFFER_MS)
+      .map((chunk) => chunk.blob);
+    const screenshotPromise = canvasScreenshotBlob();
     await sleep(EVIDENCE_POST_ROLL_MS);
+    await flushEvidenceRecorder();
 
-    const buffered = evidenceChunks.map((chunk) => chunk.blob);
+    const postRoll = evidenceChunks
+      .filter((chunk) => chunk.recordedAt > captureRequestedAt)
+      .map((chunk) => chunk.blob);
+    const buffered = [...preRoll, ...postRoll];
     const videoBlob = new Blob(buffered, { type: evidenceMimeType });
     if (videoBlob.size === 0 || videoBlob.size > EVIDENCE_MAX_UPLOAD_BYTES) {
       throw new Error('evidence_clip_size_' + videoBlob.size);
     }
+    const screenshotBlob = await screenshotPromise;
+    if (!screenshotBlob || screenshotBlob.size === 0 || screenshotBlob.size > EVIDENCE_MAX_SCREENSHOT_BYTES) {
+      throw new Error('evidence_screenshot_size_' + (screenshotBlob ? screenshotBlob.size : 0));
+    }
 
-    const expectedChunks = Math.ceil(videoBlob.size / EVIDENCE_UPLOAD_CHUNK_BYTES);
-    // Plain args, not an object - FiveM's NUI console just renders an object argument as the
-    // useless literal string "[object Object]" instead of expanding it.
-    evidenceLog('starting upload', captureId, 'totalBytes=' + videoBlob.size, 'expectedChunks=' + expectedChunks);
+    evidenceLog('starting upload', captureId, 'videoBytes=' + videoBlob.size, 'screenshotBytes=' + screenshotBlob.size);
 
     await postEvidenceUpload({ captureId, phase: 'begin', mimeType: evidenceMimeType });
     evidenceLog('begin phase sent ok');
 
-    let chunkIndex = 0;
-    for (let offset = 0; offset < videoBlob.size; offset += EVIDENCE_UPLOAD_CHUNK_BYTES) {
-      const part = videoBlob.slice(offset, Math.min(offset + EVIDENCE_UPLOAD_CHUNK_BYTES, videoBlob.size));
-      const chunkBase64 = await blobToBase64(part);
-      evidenceLog('sending chunk', chunkIndex, 'of', expectedChunks, 'base64Len=' + chunkBase64.length);
-      await postEvidenceUpload({
-        captureId,
-        phase: 'chunk',
-        chunkIndex,
-        chunkBase64,
-      });
-      evidenceLog('chunk', chunkIndex, 'ack ok');
-      chunkIndex += 1;
-      await sleep(EVIDENCE_CHUNK_PACING_MS);
-    }
-
-    const screenshotBase64 = await canvasScreenshotBase64();
-    evidenceLog('sending finalize', 'totalChunks=' + chunkIndex, 'screenshotBase64Len=' + screenshotBase64.length);
+    const totalChunks = await uploadEvidenceBlob(captureId, 'video', videoBlob);
+    const totalScreenshotChunks = await uploadEvidenceBlob(captureId, 'screenshot', screenshotBlob);
+    evidenceLog('sending finalize', 'videoChunks=' + totalChunks, 'screenshotChunks=' + totalScreenshotChunks);
     await postEvidenceUpload({
       captureId,
       phase: 'finalize',
-      totalChunks: chunkIndex,
-      screenshotBase64,
+      totalChunks,
+      totalScreenshotChunks,
       mimeType: evidenceMimeType,
     });
   }

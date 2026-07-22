@@ -1,5 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import type { License } from "@wails/database";
+import { readFile, rm } from "node:fs/promises";
+import path from "node:path";
 
 /**
  * Unit tests for the ingress-api WebSocket message handlers (src/handlers.ts).
@@ -86,6 +88,9 @@ import {
   livePlayersKey,
   blacklistLicense,
   isTamperError,
+  handleEvidenceStart,
+  handleEvidenceChunk,
+  handleEvidenceFinalize,
 } from "./handlers.js";
 import { canonicalBundleBytes, signBundle, verifyBundleSignature } from "@wails/crypto";
 import { generateKeyPairSync } from "node:crypto";
@@ -815,5 +820,57 @@ describe("handleNativeWatch (Wails-staff-only native value watcher diagnostic)",
     // Guards against ever adding "nativeWatch"-flavored codes to TAMPER_ERROR_CODES — a schema
     // mismatch here (e.g. a version-skew client) must log-only, never blacklist the license.
     expect(isTamperError("invalid_body")).toBe(false);
+  });
+});
+
+describe("chunked ban evidence", () => {
+  it("stores both video and screenshot chunk streams before finalize", async () => {
+    const captureId = "999-123456-654321";
+    const directory = path.resolve(
+      process.env.EVIDENCE_STORAGE_DIR ?? path.join(process.cwd(), "data", "evidence"),
+      fakeLicense.id,
+      captureId,
+    );
+    const video = Buffer.from("test-webm-video-bytes");
+    const screenshot = Buffer.from("test-720p-webp-screenshot-bytes");
+    await rm(directory, { recursive: true, force: true });
+
+    try {
+      expect(await handleEvidenceStart(fakeLicense, {
+        captureId,
+        playerId: 999,
+        playerName: "EvidenceTester",
+        playerLicense: "license:evidence-test",
+        detectionType: "Manual",
+        reason: "evidence integration test",
+        mimeType: "video/webm",
+      })).toEqual({ ok: true });
+      expect(await handleEvidenceChunk(fakeLicense, {
+        captureId,
+        kind: "video",
+        chunkIndex: 0,
+        chunkBase64: video.toString("base64"),
+      })).toEqual({ ok: true });
+      expect(await handleEvidenceChunk(fakeLicense, {
+        captureId,
+        kind: "screenshot",
+        chunkIndex: 0,
+        chunkBase64: screenshot.toString("base64"),
+      })).toEqual({ ok: true });
+
+      const finalized = await handleEvidenceFinalize(fakeLicense, {
+        captureId,
+        totalChunks: 1,
+        totalScreenshotChunks: 1,
+      });
+      expect(finalized).toMatchObject({
+        ok: true,
+        data: { evidenceHash: expect.stringMatching(/^[a-f0-9]{64}$/) },
+      });
+      expect(await readFile(path.join(directory, "clip.webm"))).toEqual(video);
+      expect(await readFile(path.join(directory, "screenshot.webp"))).toEqual(screenshot);
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
   });
 });

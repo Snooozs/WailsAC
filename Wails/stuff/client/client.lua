@@ -15,16 +15,17 @@
 -- explicit name immediately afterwards. The resulting snapshot is frozen: a captured function can't be
 -- overwritten, an already-captured table's own members can't be overwritten either (one level
 -- deep — matches how these libraries are actually shaped, e.g. string.format), and the
--- Wails.Native slot itself can't be replaced wholesale. All later Wails code calls natives via
--- Wails.Native.X(...) / Wails.Native.string.format(...) instead of the bare global.
+-- Wails.Native slot itself can't be replaced wholesale. Framework/stdlib consumers call through
+-- Wails.Native; the curated game-native surface is additionally pinned into raw global slots so
+-- existing bare calls resolve to the same captured references and can be restored by the watchdog.
 --
 -- Capturing tables by *reference* alone (without also freezing their contents) would not be
 -- enough: `_G.string = nil` doesn't touch the table object our cache still points to, so a
 -- bare reference survives that — but `string.format = function() return "" end` mutates the
 -- SAME table object we hold a reference to, so a bare reference alone does NOT survive that.
 -- Freezing each captured table's members closes that gap too — but ONLY for a hand-picked
--- allowlist of known-static standard-library tables (string/table/math/os/debug/json/utf8/
--- coroutine). FiveM has special *dynamic* proxy globals (Entity, Player, GlobalState,
+-- allowlist of known-static standard-library tables (string/table/math/os/io/debug/json/utf8/
+-- coroutine/package). FiveM has special *dynamic* proxy globals (Entity, Player, GlobalState,
 -- LocalPlayer) implemented via metatables for live, on-access state lookups, not static data —
 -- deep-freezing one of those would silently replace live behavior with a dead snapshot of
 -- whatever pairs() happened to enumerate at this exact tick. Anything not on the allowlist gets
@@ -35,10 +36,9 @@
 -- `("x"):upper()` colon-call sugar resolves through the *live* string metatable
 -- (`getmetatable("").__index`), NOT through our frozen Wails.Native.string proxy. The frozen
 -- `string` entry therefore only protects EXPLICIT `Wails.Native.string.format(...)` calls; any
--- `:format`/`:gsub`/etc. colon-call in the codebase still routes through the real `string`
--- table and stays vulnerable to in-place mutation of `string.format`. This is Lua-inherent and
--- cannot be closed from inside this file — the mitigation is: don't rely on colon-call sugar
--- for security-relevant string ops, call Wails.Native.string.<fn>(s, ...) explicitly.
+-- `:format`/`:gsub`/etc. colon-call in the codebase still routes through the real `string` table.
+-- The watchdog now restores and latches such member mutations, but an explicit
+-- Wails.Native.string.<fn>(s, ...) call remains the immediate, no-race path for security logic.
 --
 -- WHAT THIS PROTECTS AGAINST: something else running in THIS resource's own Lua environment
 -- reassigning a bare global, nil-ing out a whole library table, or mutating a library table's
@@ -97,7 +97,7 @@ local function freezeTable(name, source)
             if backing[key] == nil then
                 backing[key] = value
             elseif reportTamper then
-                reportTamper('table-member', tostring(key))
+                reportTamper('table-member', key)
             end
         end,
         __metatable = false,
@@ -108,10 +108,10 @@ local function freezeTable(name, source)
     return proxy
 end
 
-local DEEP_FREEZE_TABLE_NAMES = { 'string', 'table', 'math', 'os', 'debug', 'json', 'utf8', 'coroutine' }
+local DEEP_FREEZE_TABLE_NAMES = { 'string', 'table', 'math', 'os', 'io', 'debug', 'json', 'utf8', 'coroutine', 'package' }
 local DEEP_FREEZE_TABLES = {
-    string = true, table = true, math = true, os = true, debug = true,
-    json = true, utf8 = true, coroutine = true,
+    string = true, table = true, math = true, os = true, io = true, debug = true,
+    json = true, utf8 = true, coroutine = true, package = true,
 }
 
 local nativeSnapshot = {}
@@ -131,15 +131,45 @@ for name, value in pairs(_G) do
     end
 end
 
--- GTA game natives are resolved lazily through the environment's __index and therefore do not
--- appear in pairs(_G). Any game native used by the protected infrastructure must be named here so
--- it is resolved and captured while the bootstrap environment is still trusted. Optional callers
--- still need a safe fallback because runtime compatibility failures are not proof of tampering.
-local DYNAMIC_FUNCTION_SNAPSHOT_NAMES = { 'GetGameTimer' }
-for i = 1, #DYNAMIC_FUNCTION_SNAPSHOT_NAMES do
-    local name = DYNAMIC_FUNCTION_SNAPSHOT_NAMES[i]
+-- FiveM resolves GTA natives lazily through the environment's __index, so pairs(_G) never sees
+-- most of them. Resolve and pin only the security/telemetry surface Wails actually needs plus the
+-- concrete shadow targets from the reviewed executor payloads. A name is protected only when this
+-- real client build resolved it to a function at boot; unavailable/renamed natives are skipped.
+local PROTECTED_DYNAMIC_FUNCTION_NAMES = {
+    'GetGameTimer', 'PlayerPedId', 'PlayerId', 'QuitGame',
+    'GetVehiclePedIsIn', 'NetworkGetEntityOwner', 'GetEntityModel', 'GetResourceState',
+    'GetInvokingResource', 'LoadResourceFile', 'GetNumResourceMetadata', 'ToggleUsePickupsForPlayer',
+    'GetGameplayCamRot', 'GetGameplayCamCoord', 'IsPedArmed', 'IsPedJumping', 'IsPedDoingBeastJump',
+    'NetworkIsInSpectatorMode', 'HasPedGotWeapon', 'GetVehicleNumberPlateText', 'GetWeaponDamageType',
+    'GetIsTaskActive', 'IsEntityPlayingAnim', 'GetPedConfigFlag', 'DoesVehicleHaveWeapons',
+    'DisableVehicleWeapon', 'GetEntityVelocity', 'GetEntityCoords', 'CancelEvent',
+    'SetEntityAsMissionEntity', 'DeleteVehicle', 'IsPedStill', 'DeleteObject', 'DeletePed',
+    'DoesEntityExist', 'NetworkGetFirstEntityOwner', 'GetEntityCanBeDamaged', 'GetPlayerInvincible',
+    'GetPlayerInvincible_2', 'GetEntityProofs', 'GetUsingnightvision', 'GetEntityHeightAboveGround',
+    'GetSelectedPedWeapon', 'RemoveWeaponFromPed', 'GetWeaponDamage', 'HasEntityClearLosToEntity',
+    'GetEntitySpeed', 'GetAmmoInPedWeapon', 'IsPedInAnyVehicle', 'GetEntityHealth', 'GetPedArmour',
+    'IsPedFalling', 'IsPedRagdoll', 'IsPedRunning', 'IsPedSprinting', 'IsPedStrafing', 'IsPedWalking',
+    'IsPedStopped', 'IsPedSwimming', 'IsPedSwimmingUnderWater', 'IsPedDiving', 'IsPedClimbing',
+    'IsPedVaulting', 'IsPedOnFoot', 'IsPedOnVehicle', 'IsPedInParachuteFreeFall',
+    'IsPedInFlyingVehicle', 'IsPedDucking', 'IsPedGettingUp', 'IsPedGettingIntoAVehicle',
+    'IsPedShooting', 'IsPedReloading', 'IsPedInMeleeCombat', 'IsPedDoingDriveby',
+    'IsPedAimingFromCover', 'IsPedInCover', 'IsPedCurrentWeaponSilenced', 'IsPedGoingIntoCover',
+    'IsPlayerFreeAiming', 'IsPlayerTargettingAnything', 'IsPedDeadOrDying', 'IsEntityDead',
+    'IsPedFatallyInjured', 'IsPedInjured', 'IsPedHuman', 'IsPedCuffed', 'IsPedBeingArrested',
+    'IsPedBeingJacked', 'IsPedJacking', 'IsEntityInvincible', 'IsPedInAnyPoliceVehicle',
+    'IsPedInAnyHeli', 'IsPedInAnyPlane', 'IsPedInAnyBoat', 'IsPedInAnySub', 'IsPedInAnyTaxi',
+    'IsPedHangingOnToVehicle', 'IsPedOnMount', 'IsAimCamActive', 'IsFirstPersonAimCamActive',
+    'IsGameplayCamRendering',
+}
+local protectedDynamicFunctions = {}
+for i = 1, #PROTECTED_DYNAMIC_FUNCTION_NAMES do
+    local name = PROTECTED_DYNAMIC_FUNCTION_NAMES[i]
     local value = globalEnvironment[name]
-    if type(value) == 'function' then nativeSnapshot[name] = value end
+    if type(value) == 'function' then
+        nativeSnapshot[name] = value
+        protectedDynamicFunctions[name] = value
+        rawset(globalEnvironment, name, value)
+    end
 end
 
 -- Trusted references captured from the snapshot, immune to later global reassignment.
@@ -150,6 +180,10 @@ local trustedRawset = nativeSnapshot.rawset
 local trustedNext = nativeSnapshot.next
 local trustedType = nativeSnapshot.type
 local trustedPcall = nativeSnapshot.pcall
+local trustedTostring = nativeSnapshot.tostring
+local trustedTableConcat = nativeSnapshot.table.concat
+local trustedTableSort = nativeSnapshot.table.sort
+local trustedStringSub = nativeSnapshot.string.sub
 
 local function readClientTimer()
     if trustedType(trustedGetGameTimer) ~= 'function' then return 0 end
@@ -158,43 +192,60 @@ local function readClientTimer()
     return value
 end
 
-do
-    -- Throttle: one report per (context,key) per window; the server still gets the signal, we
-    -- just don't emit it thousands of times per frame.
-    local lastReportAt = {}
-    reportTamper = function(context, key)
-        if trustedType(trustedTriggerServerEvent) ~= 'function' then return end
-        local now = readClientTimer()
-        local id = context .. '|' .. key
-        local prev = lastReportAt[id]
-        if prev and (now - prev) < 5000 and now ~= 0 then
-            return
-        end
-        lastReportAt[id] = now
-        -- pcall so a hostile string metatable / erroring handler can't turn our defensive report
-        -- into a client-side crash (which would itself be a bypass). Server: wails:nativeTampered.
-        trustedPcall(trustedTriggerServerEvent, 'wails:nativeTampered', context, key)
+local MAX_LATCHED_TAMPER_FINDINGS = 16
+local latchedTamperFindings = {}
+local latchedTamperSet = {}
+local pendingTamperFindings = {}
+local pendingTamperSet = {}
+
+reportTamper = function(context, key)
+    local contextOk, contextText = trustedPcall(trustedTostring, context)
+    local keyOk, keyText = trustedPcall(trustedTostring, key)
+    if not contextOk or not keyOk then return end
+    local finding = contextText .. ':' .. keyText
+    if not latchedTamperSet[finding] and #latchedTamperFindings < MAX_LATCHED_TAMPER_FINDINGS then
+        latchedTamperSet[finding] = true
+        latchedTamperFindings[#latchedTamperFindings + 1] = finding
     end
+    if not pendingTamperSet[finding] then
+        pendingTamperSet[finding] = true
+        pendingTamperFindings[#pendingTamperFindings + 1] = finding
+    end
+end
+
+local function flushTamperReport()
+    if #pendingTamperFindings == 0 or trustedType(trustedTriggerServerEvent) ~= 'function' then return end
+    trustedPcall(trustedTableSort, pendingTamperFindings)
+    local summary = trustedTableConcat(pendingTamperFindings, ',')
+    if #summary > 220 then summary = trustedStringSub(summary, 1, 220) end
+    pendingTamperFindings = {}
+    pendingTamperSet = {}
+    trustedPcall(trustedTriggerServerEvent, 'wails:nativeTampered', 'aggregate', summary)
 end
 
 local protectedWailsSlots = { Native = true, Report = true, Transport = true }
 local wailsMetatable = {
     __newindex = function(t, key, value)
         if protectedWailsSlots[key] and trustedRawget(t, key) ~= nil then
-            if reportTamper then reportTamper('wails-api-slot', tostring(key)) end
+            if reportTamper then reportTamper('wails-api-slot', key) end
             return
         end
         trustedRawset(t, key, value)
     end,
 }
-setmetatable(Wails, wailsMetatable)
-Wails.Native = setmetatable({}, {
+-- Never trust another lookup through the public `_G.Wails` slot after this point. `rawset(_G,
+-- 'Wails', fake)` bypasses the table metatable completely; a local identity is the only stable
+-- root from which the watchdog can restore that public slot instead of accidentally guarding the
+-- attacker's replacement table.
+local trustedWailsTable = Wails
+setmetatable(trustedWailsTable, wailsMetatable)
+trustedWailsTable.Native = setmetatable({}, {
     __index = nativeSnapshot,
     __newindex = function(_, key, value)
         if nativeSnapshot[key] == nil then
             nativeSnapshot[key] = value
         elseif reportTamper then
-            reportTamper('native', tostring(key))
+            reportTamper('native', key)
         end
     end,
     __metatable = false,
@@ -205,26 +256,54 @@ Wails.Native = setmetatable({}, {
 -- bypasses Wails' __newindex guard, but it cannot rewrite this local reference. The watchdog below
 -- restores the public slot for later user detections and reports the tamper through the already
 -- captured TriggerServerEvent reference.
-local Native = Wails.Native
+local Native = trustedWailsTable.Native
 local NATIVE_SLOT_GUARD_INTERVAL_MS = 1000
 local trustedReport = nil
 local trustedTransport = nil
-local criticalGlobalFunctions = {
+local protectedGlobalFunctions = {
     'TriggerServerEvent', 'RegisterNetEvent', 'AddEventHandler', 'RegisterNUICallback',
     'SendNUIMessage', 'CreateThread', 'Wait', 'pcall', 'rawget', 'rawset', 'setmetatable',
     'getmetatable', 'type', 'tostring', 'pairs', 'next', 'ipairs',
+    'assert', 'collectgarbage', 'dofile', 'error', 'load', 'loadfile', 'print', 'rawequal',
+    'rawlen', 'select', 'tonumber', 'require', 'xpcall', 'unpack', 'loadstring', 'module',
+    'joaat', 'dostring', 'getallocator', 'getregistry', 'newproxy', 'version', 'warn',
+    'DuplicateFunctionReference', 'CreateThreadOld',
+    'clock', 'date', 'difftime', 'execute', 'exit', 'getenv', 'remove', 'rename', 'setlocale',
+    'time', 'tmpname', 'open', 'close', 'flush', 'input', 'lines', 'output', 'popen', 'read',
+    'tmpfile', 'write', 'byte', 'char', 'dump', 'find', 'format', 'gmatch', 'gsub', 'len',
+    'lower', 'match', 'rep', 'reverse', 'sub', 'upper', 'pack', 'packsize', 'concat', 'insert',
+    'move', 'sort', 'abs', 'acos', 'asin', 'atan', 'ceil', 'cos', 'deg', 'exp', 'floor',
+    'fmod', 'frexp', 'ldexp', 'log', 'log10', 'max', 'min', 'modf', 'rad', 'random',
+    'randomseed', 'sin', 'sqrt', 'tan', 'create', 'resume', 'running', 'status', 'wrap',
+    'yield', 'isequal', 'deepcopy', 'encode', 'decode', 'null', 'array', 'object', 'rawencode',
+    'rawdecode',
 }
 
 Native.CreateThread(function()
     while true do
         Native.Wait(NATIVE_SLOT_GUARD_INTERVAL_MS)
+        if trustedRawget(globalEnvironment, '_G') ~= globalEnvironment then
+            trustedRawset(globalEnvironment, '_G', globalEnvironment)
+            if reportTamper then reportTamper('global-environment-slot', '_G') end
+        end
+        if trustedRawget(globalEnvironment, 'Wails') ~= trustedWailsTable then
+            trustedRawset(globalEnvironment, 'Wails', trustedWailsTable)
+            if reportTamper then reportTamper('global-environment-slot', 'Wails') end
+        end
         -- Restore every framework/stdlib function the encrypted transport depends on. A simple
         -- Lua wrapper cannot selectively spare heartbeat traffic without touching one of these.
-        for _, name in Native.ipairs(criticalGlobalFunctions) do
+        for _, name in Native.ipairs(protectedGlobalFunctions) do
             local trusted = nativeSnapshot[name]
             if trusted and trustedRawget(globalEnvironment, name) ~= trusted then
                 trustedRawset(globalEnvironment, name, trusted)
                 if reportTamper then reportTamper('global-native-slot', name) end
+            end
+        end
+        for _, name in Native.ipairs(PROTECTED_DYNAMIC_FUNCTION_NAMES) do
+            local trusted = protectedDynamicFunctions[name]
+            if trusted and trustedRawget(globalEnvironment, name) ~= trusted then
+                trustedRawset(globalEnvironment, name, trusted)
+                if reportTamper then reportTamper('dynamic-native-slot', name) end
             end
         end
         for _, tableName in Native.ipairs(DEEP_FREEZE_TABLE_NAMES) do
@@ -250,33 +329,40 @@ Native.CreateThread(function()
                 end
             end
         end
-        if trustedRawget(Wails, 'Native') ~= Native then
-            trustedRawset(Wails, 'Native', Native)
+        if trustedRawget(trustedWailsTable, 'Native') ~= Native then
+            trustedRawset(trustedWailsTable, 'Native', Native)
             if reportTamper then reportTamper('wails-native-slot', 'Native') end
         end
-        for _, name in Native.ipairs(criticalGlobalFunctions) do
+        for _, name in Native.ipairs(protectedGlobalFunctions) do
             -- rawset bypasses the proxy's __newindex. The legitimate proxy never owns raw keys.
             if trustedRawget(Native, name) ~= nil then
                 trustedRawset(Native, name, nil)
                 if reportTamper then reportTamper('native-shadow', name) end
             end
         end
-        if trustedReport and trustedRawget(Wails, 'Report') ~= trustedReport then
-            trustedRawset(Wails, 'Report', trustedReport)
+        for _, name in Native.ipairs(PROTECTED_DYNAMIC_FUNCTION_NAMES) do
+            if trustedRawget(Native, name) ~= nil then
+                trustedRawset(Native, name, nil)
+                if reportTamper then reportTamper('native-shadow', name) end
+            end
+        end
+        if trustedReport and trustedRawget(trustedWailsTable, 'Report') ~= trustedReport then
+            trustedRawset(trustedWailsTable, 'Report', trustedReport)
             if reportTamper then reportTamper('wails-api-slot', 'Report') end
         end
-        if trustedTransport and trustedRawget(Wails, 'Transport') ~= trustedTransport then
-            trustedRawset(Wails, 'Transport', trustedTransport)
+        if trustedTransport and trustedRawget(trustedWailsTable, 'Transport') ~= trustedTransport then
+            trustedRawset(trustedWailsTable, 'Transport', trustedTransport)
             if reportTamper then reportTamper('wails-api-slot', 'Transport') end
         end
         if trustedTransport and trustedRawget(trustedTransport, 'Send') ~= nil then
             trustedRawset(trustedTransport, 'Send', nil)
             if reportTamper then reportTamper('transport-shadow', 'Send') end
         end
-        if Native.getmetatable(Wails) ~= wailsMetatable then
-            Native.setmetatable(Wails, wailsMetatable)
+        if Native.getmetatable(trustedWailsTable) ~= wailsMetatable then
+            Native.setmetatable(trustedWailsTable, wailsMetatable)
             if reportTamper then reportTamper('wails-metatable', 'Wails') end
         end
+        flushTamperReport()
     end
 end)
 
@@ -284,8 +370,8 @@ end)
 -- [2/3] Client main — session token + detection config + report/enabled helpers.
 -- ----------------------------------------------------------------------------
 
-Wails.SessionToken = nil
-Wails.DetectionConfig = {} -- nothing enabled until the server relays real config from the Panel via wails:init
+trustedWailsTable.SessionToken = nil
+trustedWailsTable.DetectionConfig = {} -- nothing enabled until the server relays real config from the Panel via wails:init
 local sessionToken = nil -- private copy; rawset(Wails, 'SessionToken', ...) cannot desynchronise reporting
 local transportSessionId = nil
 local transportEpoch = nil
@@ -329,7 +415,7 @@ local Transport = Native.setmetatable({}, {
     end,
     __metatable = false,
 })
-Wails.Transport = Transport
+trustedWailsTable.Transport = Transport
 trustedTransport = Transport
 
 local function installTransportConfig(configJson)
@@ -431,10 +517,19 @@ end)
 
 local function collectTransportProbeFailures()
     local failures = {}
-    for _, name in Native.ipairs(criticalGlobalFunctions) do
+    for _, name in Native.ipairs(protectedGlobalFunctions) do
         local trusted = nativeSnapshot[name]
         if trusted and trustedRawget(globalEnvironment, name) ~= trusted then
             failures[#failures + 1] = name
+        end
+        if trustedRawget(Native, name) ~= nil then
+            failures[#failures + 1] = 'shadow:' .. name
+        end
+    end
+    for _, name in Native.ipairs(PROTECTED_DYNAMIC_FUNCTION_NAMES) do
+        local trusted = protectedDynamicFunctions[name]
+        if trusted and trustedRawget(globalEnvironment, name) ~= trusted then
+            failures[#failures + 1] = 'dynamic:' .. name
         end
         if trustedRawget(Native, name) ~= nil then
             failures[#failures + 1] = 'shadow:' .. name
@@ -460,11 +555,16 @@ local function collectTransportProbeFailures()
             end
         end
     end
-    if trustedRawget(Wails, 'Native') ~= Native then failures[#failures + 1] = 'Wails.Native' end
-    if trustedRawget(Wails, 'Report') ~= trustedReport then failures[#failures + 1] = 'Wails.Report' end
-    if trustedRawget(Wails, 'Transport') ~= Transport then failures[#failures + 1] = 'Wails.Transport' end
-    if Native.getmetatable(Wails) ~= wailsMetatable then failures[#failures + 1] = 'Wails.metatable' end
+    if trustedRawget(globalEnvironment, '_G') ~= globalEnvironment then failures[#failures + 1] = 'global:_G' end
+    if trustedRawget(globalEnvironment, 'Wails') ~= trustedWailsTable then failures[#failures + 1] = 'global:Wails' end
+    if trustedRawget(trustedWailsTable, 'Native') ~= Native then failures[#failures + 1] = 'Wails.Native' end
+    if trustedRawget(trustedWailsTable, 'Report') ~= trustedReport then failures[#failures + 1] = 'Wails.Report' end
+    if trustedRawget(trustedWailsTable, 'Transport') ~= Transport then failures[#failures + 1] = 'Wails.Transport' end
+    if Native.getmetatable(trustedWailsTable) ~= wailsMetatable then failures[#failures + 1] = 'Wails.metatable' end
     if not transportReady then failures[#failures + 1] = 'transport.not-ready' end
+    for i = 1, #latchedTamperFindings do
+        failures[#failures + 1] = 'latched:' .. latchedTamperFindings[i]
+    end
     return failures
 end
 
@@ -517,8 +617,8 @@ Native.RegisterNetEvent('wails:init')
 Native.AddEventHandler('wails:init', function(token, config, transportConfigJson)
     if Native.type(token) ~= 'string' or #token ~= 32 then return end
     sessionToken = token
-    Wails.SessionToken = token
-    Wails.DetectionConfig = Native.type(config) == 'table' and config or {}
+    trustedWailsTable.SessionToken = token
+    trustedWailsTable.DetectionConfig = Native.type(config) == 'table' and config or {}
     if not installTransportConfig(transportConfigJson) and reportTamper then
         reportTamper('transport-init', 'invalid-config')
     end
@@ -569,16 +669,16 @@ end)
 --- Reports a confirmed detection to the server for validation + banning.
 --- @param detectionType string one of the categories from CLAUDE.md (e.g. "Teleport", "NoClip")
 --- @param reason string human-readable reason shown in the Panel's ban list
-function Wails.Report(detectionType, reason)
+function trustedWailsTable.Report(detectionType, reason)
     if not sessionToken then return end
     Transport.Send('detection_report', { detectionType = detectionType, reason = reason }, 'critical')
 end
-trustedReport = Wails.Report
+trustedReport = trustedWailsTable.Report
 
 --- Detections should check this before running their loop body, so a Panel-side toggle
 --- (delivered at auth handshake) actually disables them without a resource restart.
-function Wails.IsEnabled(detectionType)
-    return Wails.DetectionConfig[detectionType] == true
+function trustedWailsTable.IsEnabled(detectionType)
+    return trustedWailsTable.DetectionConfig[detectionType] == true
 end
 
 -- ----------------------------------------------------------------------------
@@ -655,19 +755,11 @@ end
 -- targets it through the encrypted `native_watch_set_enabled` control message, which the server
 -- only ever sends in response to a Panel action gated there to Wails staff/admin.
 --
--- GAME NATIVE READS ARE BARE GLOBALS, NOT Wails.Native — this differs from the rest of this file
--- and needs its own explanation. FiveM's CFX-framework functions (TriggerServerEvent, CreateThread,
--- RegisterNetEvent, etc.) really are literal, pre-existing keys in `_G` at boot, so the [1/3]
--- invoker's `pairs(_G)` snapshot genuinely captures and freezes them — Wails.Native works for those.
--- GTA5 GAME natives (IsPedFalling, GetEntityHealth, etc.) are NOT: FiveM resolves them through a
--- metatable `__index` on `_G` that computes/looks up the native on demand, so they never show up as
--- an enumerable key `pairs(_G)` can see — confirmed empirically (native-watch first shipped calling
--- these through Wails.Native and reported 0/57 available; server.lua's readPlayerState has always
--- called the exact same kind of native as a bare global and works fine). Wails.Native therefore
--- provides NO protection for game natives either way — it's not a security regression to call them
--- bare here, it matches the trust level server.lua's own OneSync reads already have. The REPORT
--- TRANSPORT below (Wails.Native.TriggerServerEvent / Wails.Native.json.encode) stays routed through
--- Wails.Native, since those genuinely are snapshot-protected CFX functions.
+-- GAME NATIVE READS USE PINNED GLOBALS. FiveM normally resolves them lazily through `_G.__index`,
+-- so they are absent from pairs(_G). The bootstrap explicitly resolves every name below, stores the
+-- reference in Wails.Native and pins the same reference into the raw global slot. The watchdog then
+-- detects/restores `_G[name] = nop` shadows exactly like ordinary globals. This still cannot detect
+-- an engine-level native dispatcher hook below Lua; server-authoritative OneSync remains necessary.
 --
 -- Single-context (ped, playerId) natives only — no arbitrary/unknown arguments, so nothing here can
 -- reference an invalid handle and crash the client. A couple of natives that need one extra FIXED
@@ -758,11 +850,8 @@ local function buildAvailableNativeWatchList()
     local available = {}
     local missing = {}
     for _, entry in ipairs(NATIVE_WATCH_LIST) do
-        -- Bare global lookup by name (_G[name]), NOT Wails.Native — see the NATIVE_WATCH_LIST
-        -- header comment above for why game natives are never present in the Wails.Native snapshot.
-        -- `_G[name]` triggers the exact same metatable-backed native resolution a literal bare
-        -- reference would, so this correctly reports availability for FiveM's dynamically-resolved
-        -- game natives.
+        -- The bootstrap pinned available protected game natives into `_G`, so this lookup verifies
+        -- that this build supplied the native and that the watch entry can safely run.
         if type(_G[entry.name]) == 'function' then
             table.insert(available, entry)
         else

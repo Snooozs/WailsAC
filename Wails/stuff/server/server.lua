@@ -154,7 +154,7 @@ local RATE_LIMITS = {
     webrtc = { burst = 60, window = 10000 }, -- trickle ICE legitimately emits dozens during setup
     nativewatch = { burst = 60, window = 10000 }, -- ~6/s sustained, margin over the ~4/s client report cadence
     livestate = { burst = 12, window = 10000 }, -- one display-only snapshot per second
-    transport = { burst = 12, window = 10000 }, -- challenge ACKs are normally far below this
+    transport = { burst = 48, window = 10000 }, -- fast rotating challenge ACKs; still bounded per player
     -- A max-size capture (8MB / 4KB chunks, see Wails/web/ui.js) is ~2048 chunk events plus
     -- begin+finalize — comfortably below burst so a single capture never gets chunk-dropped
     -- mid-upload (a dropped chunk desyncs ingress-api's sequential chunkIndex bookkeeping and
@@ -1268,15 +1268,21 @@ local function generateToken()
 end
 
 -- Transport liveness is a server-owned anti-bypass signal, not a gameplay detection. A single
--- timeout can be a hitch or packet loss, so punishment only happens after three consecutive
--- unanswered challenges. The grace window also covers initial client resource startup.
+-- timeout can be a hitch or packet loss, so punishment only happens after a targeted confirmation
+-- retry of the same carrier also fails. The grace window covers initial client resource startup.
 local TRANSPORT_STARTUP_GRACE_MS = 15000
 local TRANSPORT_INIT_TIMEOUT_MS = 30000
-local TRANSPORT_ACK_TIMEOUT_MS = 10000
-local TRANSPORT_MAX_CONSECUTIVE_MISSES = 3
-local TRANSPORT_LOOP_INTERVAL_MS = 2000
-local TRANSPORT_MIN_CHALLENGE_DELAY_MS = 4000
-local TRANSPORT_MAX_CHALLENGE_DELAY_MS = 9000
+-- Fast anti-hook budget: in a healthy runtime, even a selectively blocked lane is revisited and
+-- confirmed twice in under seven seconds. The first timeout gets a longer tolerance; only the
+-- immediate same-lane retry uses the shorter suspicion timeout. This avoids counting successes on
+-- the other two lanes as proof that the selectively blocked carrier is healthy.
+local TRANSPORT_ACK_TIMEOUT_MS = 3000
+local TRANSPORT_RETRY_ACK_TIMEOUT_MS = 1800
+local TRANSPORT_MAX_CONSECUTIVE_MISSES = 2
+local TRANSPORT_LOOP_INTERVAL_MS = 100
+local TRANSPORT_MIN_CHALLENGE_DELAY_MS = 200
+local TRANSPORT_MAX_CHALLENGE_DELAY_MS = 350
+local TRANSPORT_SUSPICION_RETRY_DELAY_MS = 100
 
 local function sendSecureControl(src, messageType, payload, lane)
     local state = transportWatch[src]
@@ -1302,6 +1308,7 @@ local function newTransportWatchState()
         pendingChallengeId = nil,
         pendingLane = nil,
         sentAt = 0,
+        pendingTimeoutMs = TRANSPORT_ACK_TIMEOUT_MS,
         missesByLane = { 0, 0, 0 },
         consecutiveMisses = 0,
         nextLane = 1,
@@ -1450,6 +1457,42 @@ end
 --- to ingress-api, and drops them on success. `src` is always the real triggering player's
 --- server ID (FXServer sets this from the actual network connection — a client cannot spoof it
 --- to point at someone else), so this is safe to call without any additional verification.
+local BAN_SOLO_BUCKET_BASE = 2000000000 -- reserved high int32 range; active source ids keep buckets unique
+
+local function placePlayerInBanSoloSession(src)
+    local previousBucket = 0
+    local readOk, currentBucket = pcall(GetPlayerRoutingBucket, src)
+    if readOk and type(currentBucket) == 'number' then previousBucket = currentBucket end
+
+    local soloBucket = BAN_SOLO_BUCKET_BASE + tonumber(src)
+    local lockdownOk, lockdownError = pcall(SetRoutingBucketEntityLockdownMode, soloBucket, 'strict')
+    if not lockdownOk then
+        logDev(('failed to lock ban solo bucket %d: %s'):format(soloBucket, tostring(lockdownError)))
+    end
+    local populationOk, populationError = pcall(SetRoutingBucketPopulationEnabled, soloBucket, false)
+    if not populationOk then
+        logDev(('failed to disable population in ban solo bucket %d: %s'):format(soloBucket, tostring(populationError)))
+    end
+    local moveOk, moveError = pcall(SetPlayerRoutingBucket, src, soloBucket)
+    if not moveOk then
+        logDev(('failed to move %s into ban solo bucket %d: %s'):format(tostring(src), soloBucket, tostring(moveError)))
+    end
+
+    return { active = moveOk, previousBucket = previousBucket, soloBucket = soloBucket }
+end
+
+local function restorePlayerFromBanSoloSession(src, isolation)
+    if not isolation or not isolation.active or GetPlayerName(src) == nil then return end
+    local restoreOk, restoreError = pcall(SetPlayerRoutingBucket, src, isolation.previousBucket)
+    if not restoreOk then
+        logDev(('failed to restore %s from ban solo bucket %d: %s'):format(
+            tostring(src),
+            isolation.soloBucket,
+            tostring(restoreError)
+        ))
+    end
+end
+
 local function reportAndBanPlayer(src, detectionType, reason, dropIfOffline)
     reason = sanitizeReason(reason) -- single choke point: every ban path is length/UTF-8 clamped here
 
@@ -1468,6 +1511,11 @@ local function reportAndBanPlayer(src, detectionType, reason, dropIfOffline)
         return
     end
 
+    -- Isolation happens before evidence collection and before the ingress ban round-trip. From the
+    -- moment a server-side ban path is accepted, the target no longer shares a world or population
+    -- with legitimate players. A failed non-guaranteed ban restores the player's original bucket.
+    local banIsolation = placePlayerInBanSoloSession(src)
+
     -- A missing/failed clip is intentionally non-fatal: the original detection and ban pipeline
     -- remains authoritative, evidence simply gives staff extra context for manual review. The two
     -- bootstrap/tamper paths are deliberately exempt: those are guaranteed-ban signals and must
@@ -1478,7 +1526,9 @@ local function reportAndBanPlayer(src, detectionType, reason, dropIfOffline)
     end
 
     local identifiers = {}
+    local identifierValues = {}
     for _, id in ipairs(GetPlayerIdentifiers(src)) do
+        identifierValues[#identifierValues + 1] = id
         local idType = id:match('^(%a+):')
         local mapped = idType and IDENTIFIER_TYPE_MAP[idType]
         if mapped then
@@ -1486,9 +1536,11 @@ local function reportAndBanPlayer(src, detectionType, reason, dropIfOffline)
         end
     end
 
+    local playerName = GetPlayerName(src) or ('#' .. src)
+
     local encodeOk, payload = pcall(json.encode, {
         playerLicense = GetPlayerIdentifierByType(src, 'license') or ('unknown:' .. src),
-        playerName = GetPlayerName(src),
+        playerName = playerName,
         identifiers = identifiers,
         reason = reason,
         detectionType = detectionType,
@@ -1501,9 +1553,21 @@ local function reportAndBanPlayer(src, detectionType, reason, dropIfOffline)
         logDev('failed to encode ban payload for ' .. tostring(src) .. ': ' .. tostring(payload))
         if dropIfOffline then
             DropPlayer(src, ('Wails Anticheat: %s'):format(reason))
+        else
+            restorePlayerFromBanSoloSession(src, banIsolation)
         end
         banInProgress[src] = nil
         return
+    end
+
+    -- Heartbeat/tamper enforcement must not wait on the external ingress round-trip. Cache the
+    -- identifiers and remove the compromised connection immediately; persistence continues below
+    -- using the data captured before DropPlayer. Other detection/manual paths retain their normal
+    -- evidence + ingress-first behavior.
+    local enforcedTamperImmediately = detectionType == 'AntiCheatTamper' and dropIfOffline == true
+    if enforcedTamperImmediately then
+        for _, id in ipairs(identifierValues) do bannedIdentifiers[id] = reason end
+        DropPlayer(src, ('Wails Anticheat: %s'):format(reason))
     end
 
     local result = callIngress(
@@ -1517,15 +1581,17 @@ local function reportAndBanPlayer(src, detectionType, reason, dropIfOffline)
     if result.ok then
         -- Cache the ban locally right away so this player is rejected at playerConnecting if they
         -- try to reconnect before the next periodic ban-list refresh.
-        for _, id in ipairs(GetPlayerIdentifiers(src)) do
-            bannedIdentifiers[id] = reason
-        end
-        local playerName = GetPlayerName(src) or ('#' .. src)
+        for _, id in ipairs(identifierValues) do bannedIdentifiers[id] = reason end
         log(('^1BANNED^7 %s ^8|^7 %s'):format(playerName, reason))
-        DropPlayer(src, ('Wails Anticheat: %s'):format(reason))
+        if not enforcedTamperImmediately then
+            DropPlayer(src, ('Wails Anticheat: %s'):format(reason))
+        end
         -- banInProgress stays set; playerDropped clears it once the drop lands.
     else
         logDev('failed to report ban to ingress-api: ' .. tostring(result.error or 'unknown error'))
+        if not enforcedTamperImmediately then
+            restorePlayerFromBanSoloSession(src, banIsolation)
+        end
         banInProgress[src] = nil -- allow a later signal to retry
     end
 end
@@ -1539,6 +1605,7 @@ local function clearPendingTransportChallenge(state)
     state.pendingChallengeId = nil
     state.pendingLane = nil
     state.sentAt = 0
+    state.pendingTimeoutMs = TRANSPORT_ACK_TIMEOUT_MS
 end
 
 local function scheduleTransportTamperBan(src, state, reason)
@@ -1570,6 +1637,21 @@ local function handleSecureTransportReady(src)
     end
 end
 
+local function summarizeProbeFailures(value)
+    if type(value) ~= 'table' then return 'invalid-probe-failure-list' end
+    local findings = {}
+    for i, finding in ipairs(value) do
+        if i > 16 then break end
+        if type(finding) == 'string' then
+            local clean = finding:gsub('[^%w%._:%-]', '?')
+            findings[#findings + 1] = clean:sub(1, 80)
+        end
+    end
+    if #findings == 0 then return 'unspecified' end
+    table.sort(findings)
+    return table.concat(findings, ','):sub(1, 220)
+end
+
 local function handleSecureHeartbeatAck(src, body, meta)
     local state = transportWatch[src]
     if not state or state.banning or not state.pendingNonce then return end
@@ -1586,7 +1668,11 @@ local function handleSecureHeartbeatAck(src, body, meta)
     end
 
     if body.probeOk ~= true then
-        scheduleTransportTamperBan(src, state, 'Client integrity probes failed during encrypted heartbeat')
+        scheduleTransportTamperBan(
+            src,
+            state,
+            'Client integrity probes failed during encrypted heartbeat: ' .. summarizeProbeFailures(body.probeFailures)
+        )
         return
     end
 
@@ -1665,21 +1751,26 @@ CreateThread(function()
                             DropPlayer(src, '[Wails Anticheat] Secure transport could not initialize. Please reconnect.')
                         end
                     elseif not state.banning and now >= state.graceUntil then
-                        if state.pendingNonce and (now - state.sentAt) >= TRANSPORT_ACK_TIMEOUT_MS then
+                        if state.pendingNonce and (now - state.sentAt) >= state.pendingTimeoutMs then
                             local missedLane = state.pendingLane
                             clearPendingTransportChallenge(state)
                             state.missesByLane[missedLane] = state.missesByLane[missedLane] + 1
                             state.consecutiveMisses = state.consecutiveMisses + 1
-                            state.nextChallengeAt = now + nextTransportChallengeDelay()
 
                             if state.consecutiveMisses >= TRANSPORT_MAX_CONSECUTIVE_MISSES
                                 or state.missesByLane[missedLane] >= TRANSPORT_MAX_CONSECUTIVE_MISSES
                             then
                                 local failureReason
                                 if state.missesByLane[missedLane] >= TRANSPORT_MAX_CONSECUTIVE_MISSES then
-                                    failureReason = ('Encrypted anticheat carrier lane %d failed three challenges'):format(missedLane)
+                                    failureReason = ('Encrypted anticheat carrier lane %d failed %d challenges'):format(
+                                        missedLane,
+                                        TRANSPORT_MAX_CONSECUTIVE_MISSES
+                                    )
                                 else
-                                    failureReason = ('Encrypted anticheat transport failed three consecutive challenges (last lane %d)'):format(missedLane)
+                                    failureReason = ('Encrypted anticheat transport failed %d consecutive challenges (last lane %d)'):format(
+                                        TRANSPORT_MAX_CONSECUTIVE_MISSES,
+                                        missedLane
+                                    )
                                 end
 
                                 if GetPlayerPing(src) and GetPlayerPing(src) > 0 and state.heartbeatVerified then
@@ -1700,6 +1791,12 @@ CreateThread(function()
                                         DropPlayer(src, '[Wails Anticheat] Secure transport became unavailable. Please reconnect.')
                                     end
                                 end
+                            else
+                                -- A selective event-name/length hook commonly kills only one
+                                -- carrier. Retry that exact lane immediately instead of spending a
+                                -- full rotation proving that the other two lanes still work.
+                                state.nextLane = missedLane
+                                state.nextChallengeAt = now + TRANSPORT_SUSPICION_RETRY_DELAY_MS
                             end
                         end
 
@@ -1719,6 +1816,9 @@ CreateThread(function()
                                 state.pendingChallengeId = challengeId
                                 state.pendingLane = lane
                                 state.sentAt = now
+                                state.pendingTimeoutMs = state.missesByLane[lane] > 0
+                                    and TRANSPORT_RETRY_ACK_TIMEOUT_MS
+                                    or TRANSPORT_ACK_TIMEOUT_MS
                                 state.nextLane = (lane % 3) + 1
                             else
                                 logDev('failed to issue encrypted transport challenge to ' .. tostring(src))
@@ -1859,14 +1959,18 @@ AddEventHandler('wails:nativeTampered', function(context, key)
     -- No rate-limit gate (guaranteed-ban signal, see bootstrapCompromised). The client already
     -- throttles these 5s per context|key, and banInProgress dedupes the rest; the client-supplied
     -- context/key are clamped by sanitizeReason inside reportAndBanPlayer.
-    logDev(('native tamper reported by %s: %s "%s"'):format(tostring(src), tostring(context), tostring(key)))
+    local summary
+    if context == 'aggregate' and type(key) == 'string' then
+        summary = key:gsub('[^%w%._:%-,]', '?'):sub(1, 220)
+        if summary == '' then summary = 'empty-aggregate' end
+    else
+        summary = ('invalid-report:%s:%s'):format(tostring(context), tostring(key)):sub(1, 220)
+    end
+    logDev(('native tamper reported by %s: %s'):format(tostring(src), summary))
     reportAndBanPlayer(
         src,
         'AntiCheatTamper',
-        ('Attempted in-place overwrite of a frozen native/library member (%s: %s) after snapshot'):format(
-            tostring(context),
-            tostring(key)
-        ),
+        ('Attempted overwrite of protected client runtime slots after snapshot (%s)'):format(summary),
         true
     )
 end)
@@ -2123,7 +2227,7 @@ local function handleSecureEvidenceUpload(src, data)
 
     logDev(('evidence upload src=%d phase=%s%s'):format(
         src, data.phase,
-        data.phase == 'chunk' and (' chunkIndex=' .. tostring(data.chunkIndex) .. ' base64Len=' .. tostring(data.chunkBase64 and #data.chunkBase64)) or ''
+        data.phase == 'chunk' and (' kind=' .. tostring(data.kind) .. ' chunkIndex=' .. tostring(data.chunkIndex) .. ' base64Len=' .. tostring(data.chunkBase64 and #data.chunkBase64)) or ''
     ))
 
     if data.phase == 'begin' then
@@ -2147,6 +2251,10 @@ local function handleSecureEvidenceUpload(src, data)
             logDev('evidence upload begin phase NOT SENT src=' .. tostring(src) .. ': ingress WebSocket not connected')
         end
     elseif data.phase == 'chunk' then
+        if data.kind ~= 'video' and data.kind ~= 'screenshot' then
+            logDev('evidence upload REJECTED src=' .. tostring(src) .. ': chunk phase invalid kind ' .. tostring(data.kind))
+            return
+        end
         if type(data.chunkIndex) ~= 'number' or data.chunkIndex < 0 or data.chunkIndex ~= math.floor(data.chunkIndex) then
             logDev('evidence upload REJECTED src=' .. tostring(src) .. ': chunk phase invalid chunkIndex ' .. tostring(data.chunkIndex))
             return
@@ -2157,7 +2265,12 @@ local function handleSecureEvidenceUpload(src, data)
             logDev('evidence upload REJECTED src=' .. tostring(src) .. ': chunk phase invalid chunkBase64 length ' .. tostring(data.chunkBase64 and #data.chunkBase64))
             return
         end
-        local payload = json.encode({ captureId = capture.captureId, chunkIndex = data.chunkIndex, chunkBase64 = data.chunkBase64 })
+        local payload = json.encode({
+            captureId = capture.captureId,
+            kind = data.kind,
+            chunkIndex = data.chunkIndex,
+            chunkBase64 = data.chunkBase64,
+        })
         local ok, deliveredOrErr = pcall(function() return ingress():wailsEvidenceChunk(payload) end)
         if not ok then
             logDev('evidence upload chunk ' .. tostring(data.chunkIndex) .. ' THREW src=' .. tostring(src) .. ': ' .. tostring(deliveredOrErr))
@@ -2171,24 +2284,21 @@ local function handleSecureEvidenceUpload(src, data)
             logDev('evidence upload REJECTED src=' .. tostring(src) .. ': finalize phase invalid totalChunks ' .. tostring(data.totalChunks))
             return
         end
-        -- The screenshot is a single downscaled 160x90 WebP thumbnail at quality 0.65 (ui.js's
-        -- canvasScreenshotBase64) - the original full-capture-resolution screenshot (and the
-        -- 550000/30000 ceilings that used to gate it) turned out to still be large enough,
-        -- bundled with totalChunks/mimeType/captureId in the same finalize event, to silently hit
-        -- the identical reliable-network-event overflow the chunk-size fix addressed: this is
-        -- what was actually breaking every capture even after chunking worked, since a dropped
-        -- finalize event is invisible to the client (client.lua's NUI callback acks success
-        -- unconditionally) and leaves no server-side trace either (the event never arrives to be
-        -- logged or rejected). 8000 matches the video chunk ceiling - real margin over a 160x90
-        -- thumbnail's realistic size, nowhere near the old, still-dangerous 30000/550000.
-        if type(data.screenshotBase64) ~= 'string' or #data.screenshotBase64 > 8000 then
-            logDev('evidence upload REJECTED src=' .. tostring(src) .. ': finalize phase invalid screenshotBase64 length ' .. tostring(data.screenshotBase64 and #data.screenshotBase64))
+        -- A 1280x720 WebP is far too large for a single reliable FiveM event, so screenshots use
+        -- the same 4KB chunk path as video with their own monotonically increasing chunk index.
+        -- 2MB / 4KB = 512 screenshot chunks maximum.
+        if type(data.totalScreenshotChunks) ~= 'number'
+            or data.totalScreenshotChunks < 1
+            or data.totalScreenshotChunks > 512
+            or data.totalScreenshotChunks ~= math.floor(data.totalScreenshotChunks)
+        then
+            logDev('evidence upload REJECTED src=' .. tostring(src) .. ': finalize phase invalid totalScreenshotChunks ' .. tostring(data.totalScreenshotChunks))
             return
         end
         local payload = json.encode({
             captureId = capture.captureId,
             totalChunks = math.floor(data.totalChunks),
-            screenshotBase64 = data.screenshotBase64,
+            totalScreenshotChunks = math.floor(data.totalScreenshotChunks),
         })
         local result = callIngress(function(payloadJson, requestId)
             ingress():wailsEvidenceFinalize(payloadJson, requestId)

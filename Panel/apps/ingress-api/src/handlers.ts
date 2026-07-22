@@ -516,6 +516,7 @@ export async function handleWebrtcClientEvent(license: License, payload: unknown
 const EVIDENCE_STORAGE_DIR = path.resolve(process.env.EVIDENCE_STORAGE_DIR ?? path.join(process.cwd(), "data", "evidence"));
 const EVIDENCE_PANEL_API_URL = (process.env.PANEL_API_URL ?? "http://localhost:3001").replace(/\/$/, "");
 const EVIDENCE_MAX_BYTES = 8 * 1024 * 1024;
+const EVIDENCE_MAX_SCREENSHOT_BYTES = 2 * 1024 * 1024;
 const EVIDENCE_CAPTURE_ID = EVIDENCE_CAPTURE_ID_REGEX;
 const EVIDENCE_BASE64 = /^[A-Za-z0-9+/]*={0,2}$/;
 const EVIDENCE_FILES = new Set<string>(EVIDENCE_FILE_NAMES);
@@ -527,8 +528,11 @@ const EVIDENCE_MAX_CONCURRENT_PER_LICENSE = 10;
 type PendingEvidenceUpload = {
   directory: string;
   clipPartPath: string;
+  screenshotPartPath: string;
   nextChunk: number;
+  nextScreenshotChunk: number;
   bytes: number;
+  screenshotBytes: number;
   writeChain: Promise<void>;
   metadata: {
     captureId: string;
@@ -580,13 +584,20 @@ export async function handleEvidenceStart(license: License, payload: unknown): P
   const directory = path.join(EVIDENCE_STORAGE_DIR, license.id, parsed.data.captureId);
   await mkdir(directory, { recursive: true });
   const clipPartPath = path.join(directory, "clip.webm.part");
-  await writeFile(clipPartPath, Buffer.alloc(0));
+  const screenshotPartPath = path.join(directory, "screenshot.webp.part");
+  await Promise.all([
+    writeFile(clipPartPath, Buffer.alloc(0)),
+    writeFile(screenshotPartPath, Buffer.alloc(0)),
+  ]);
 
   evidenceUploads.set(key, {
     directory,
     clipPartPath,
+    screenshotPartPath,
     nextChunk: 0,
+    nextScreenshotChunk: 0,
     bytes: 0,
+    screenshotBytes: 0,
     writeChain: Promise.resolve(),
     metadata: { ...parsed.data, startedAt: new Date().toISOString() },
   });
@@ -595,17 +606,19 @@ export async function handleEvidenceStart(license: License, payload: unknown): P
   // and left the directory + partial clip file on disk permanently. `force: true` makes this a
   // no-op if the directory was already removed by a (hypothetically) successful finalize that
   // raced this same timeout.
-  setTimeout(() => {
+  const cleanupTimer = setTimeout(() => {
     if (!evidenceUploads.delete(key)) return;
     rm(directory, { recursive: true, force: true }).catch((err) => {
       console.error(`Failed to clean up abandoned evidence capture ${key}`, err);
     });
   }, 60_000);
+  cleanupTimer.unref();
   return { ok: true };
 }
 
 const evidenceChunkSchema = z.object({
   captureId: z.string().regex(EVIDENCE_CAPTURE_ID),
+  kind: z.enum(["video", "screenshot"]).default("video"),
   chunkIndex: z.number().int().nonnegative(),
   // Matches server.lua's own chunk-size gate: ui.js's EVIDENCE_UPLOAD_CHUNK_BYTES (4KB raw)
   // base64-encodes to ~5464 chars max, chosen to stay well under FXServer's reliable-network-
@@ -619,13 +632,25 @@ export async function handleEvidenceChunk(license: License, payload: unknown): P
   if (!parsed.success) return { ok: false, error: "invalid_body" };
   const key = evidenceKey(license.id, parsed.data.captureId);
   const capture = evidenceUploads.get(key);
-  if (!capture || parsed.data.chunkIndex !== capture.nextChunk) return { ok: false, error: "invalid_capture_state" };
+  if (!capture) return { ok: false, error: "invalid_capture_state" };
+
+  const isScreenshot = parsed.data.kind === "screenshot";
+  const expectedChunk = isScreenshot ? capture.nextScreenshotChunk : capture.nextChunk;
+  if (parsed.data.chunkIndex !== expectedChunk) return { ok: false, error: "invalid_capture_state" };
 
   const chunk = Buffer.from(parsed.data.chunkBase64, "base64");
-  if (chunk.length === 0 || capture.bytes + chunk.length > EVIDENCE_MAX_BYTES) return { ok: false, error: "evidence_too_large" };
-  capture.nextChunk += 1;
-  capture.bytes += chunk.length;
-  capture.writeChain = capture.writeChain.then(() => appendFile(capture.clipPartPath, chunk));
+  const currentBytes = isScreenshot ? capture.screenshotBytes : capture.bytes;
+  const maxBytes = isScreenshot ? EVIDENCE_MAX_SCREENSHOT_BYTES : EVIDENCE_MAX_BYTES;
+  if (chunk.length === 0 || currentBytes + chunk.length > maxBytes) return { ok: false, error: "evidence_too_large" };
+  if (isScreenshot) {
+    capture.nextScreenshotChunk += 1;
+    capture.screenshotBytes += chunk.length;
+  } else {
+    capture.nextChunk += 1;
+    capture.bytes += chunk.length;
+  }
+  const targetPath = isScreenshot ? capture.screenshotPartPath : capture.clipPartPath;
+  capture.writeChain = capture.writeChain.then(() => appendFile(targetPath, chunk));
   try {
     await capture.writeChain;
   } catch {
@@ -640,15 +665,8 @@ const evidenceFinalizeSchema = z.object({
   // 8MB EVIDENCE_MAX_BYTES / 4KB chunks = 2048 max (see evidenceChunkSchema's comment); 2100
   // leaves a small margin, matching server.lua's totalChunks gate.
   totalChunks: z.number().int().min(0).max(2100),
-  // The screenshot is a single downscaled 160x90 WebP thumbnail at quality 0.65 (ui.js's
-  // canvasScreenshotBase64) - the original full-resolution screenshot (with a 30000/550000-char
-  // ceiling) was still large enough, bundled with totalChunks/mimeType/captureId in the same
-  // finalize event, to silently hit the same reliable-network-event overflow the chunk-size fix
-  // addressed - this is what was actually dropping every capture's evidence even after chunking
-  // worked, invisibly (client.lua's NUI callback acks success unconditionally either way, and a
-  // dropped event leaves no server-side trace since it never arrives). Matches server.lua's own
-  // screenshotBase64 gate.
-  screenshotBase64: z.string().max(8_000).regex(EVIDENCE_BASE64),
+  // 2MB 720p WebP ceiling / 4KB chunks = 512, matching server.lua and ui.js.
+  totalScreenshotChunks: z.number().int().min(1).max(512),
 });
 
 export async function handleEvidenceFinalize(license: License, payload: unknown): Promise<HandlerResult> {
@@ -656,8 +674,11 @@ export async function handleEvidenceFinalize(license: License, payload: unknown)
   if (!parsed.success) return { ok: false, error: "invalid_body" };
   const key = evidenceKey(license.id, parsed.data.captureId);
   const capture = evidenceUploads.get(key);
-  if (!capture || parsed.data.totalChunks !== capture.nextChunk) return { ok: false, error: "invalid_capture_state" };
-  if (parsed.data.totalChunks === 0) {
+  if (!capture
+    || parsed.data.totalChunks !== capture.nextChunk
+    || parsed.data.totalScreenshotChunks !== capture.nextScreenshotChunk
+  ) return { ok: false, error: "invalid_capture_state" };
+  if (parsed.data.totalChunks === 0 || parsed.data.totalScreenshotChunks === 0) {
     // A near-empty capture (e.g. a ban within the first ~30s of a session, before the client's
     // ring buffer had time to fill) is not useful evidence — finalizing it anyway would produce a
     // Ban record with a valid-looking evidenceUrl pointing at nothing. Reject and clean up rather
@@ -670,9 +691,12 @@ export async function handleEvidenceFinalize(license: License, payload: unknown)
   try {
     await capture.writeChain;
     const clipPath = path.join(capture.directory, "clip.webm");
-    await rename(capture.clipPartPath, clipPath);
-    const screenshot = parsed.data.screenshotBase64 ? Buffer.from(parsed.data.screenshotBase64, "base64") : Buffer.alloc(0);
-    if (screenshot.length > 0) await writeFile(path.join(capture.directory, "screenshot.webp"), screenshot);
+    const screenshotPath = path.join(capture.directory, "screenshot.webp");
+    await Promise.all([
+      rename(capture.clipPartPath, clipPath),
+      rename(capture.screenshotPartPath, screenshotPath),
+    ]);
+    const screenshot = await readFile(screenshotPath);
     const evidenceHash = createHash("sha256")
       .update("wails-evidence-v1\0")
       .update(await readFile(clipPath))
@@ -684,7 +708,9 @@ export async function handleEvidenceFinalize(license: License, payload: unknown)
       completedAt: new Date().toISOString(),
       videoBytes: capture.bytes,
       totalChunks: capture.nextChunk,
-      screenshotAvailable: screenshot.length > 0,
+      screenshotBytes: capture.screenshotBytes,
+      totalScreenshotChunks: capture.nextScreenshotChunk,
+      screenshotAvailable: true,
       evidenceHash,
     }, null, 2));
 

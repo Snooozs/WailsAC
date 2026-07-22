@@ -8,6 +8,7 @@
 local TEST_CASE = 'tse_noop'
 
 local saved = {
+    globalEnvironment = _G,
     type = type,
     tostring = tostring,
     rawget = rawget,
@@ -116,25 +117,72 @@ cases.wails_metatable_replace = function()
     return 'expected: Wails metatable restored + AntiCheatTamper ban'
 end
 
--- Mutates a member without replacing the json table. The frozen snapshot should keep Wails'
--- internal encode function intact. This currently audits resilience, not identity detection.
+-- Replaces the public root table rather than one of its members. Security code must keep using its
+-- captured local identity, restore `_G.Wails`, and report the root-slot swap.
+cases.wails_global_replace = function()
+    saved.rawset(saved.globalEnvironment, 'Wails', {})
+    return 'expected: global-environment-slot Wails -> aggregated AntiCheatTamper ban'
+end
+
+-- Replaces the `_G` self-reference. The real environment object remains reachable through the
+-- saved local reference so this test can verify that the watchdog restores the public slot.
+cases.global_table_replace = function()
+    saved.rawset(saved.globalEnvironment, '_G', {})
+    return 'expected: global-environment-slot _G -> aggregated AntiCheatTamper ban'
+end
+
+-- Mutates a member without replacing the json table. The frozen snapshot stays intact, the live
+-- member is restored, and the attempt is latched into the encrypted heartbeat.
 cases.json_encode_member = function()
     local liveJson = saved.rawget(_G, 'json')
     if saved.type(liveJson) ~= 'table' then return 'unable: live json table missing' end
     local before = saved.rawget(native, 'json') and native.json.encode
     saved.rawset(liveJson, 'encode', function() return '{}' end)
     local protected = saved.rawget(native, 'json') and native.json.encode == before
-    return ('expected: Wails.Native.json remains intact; protected=%s; restart Wails after this audit'):format(saved.tostring(protected))
+    return ('expected: aggregated global-library-member json.encode -> AntiCheatTamper; protected=%s'):format(saved.tostring(protected))
 end
 
--- Reassigns a gameplay native at Lua-global level. This does not emulate an engine-level native
--- dispatch hook, but it verifies that Wails.Native retained its pre-injection reference.
+-- Reassigns a pinned gameplay native at Lua-global level. This is the exact raw-shadow technique
+-- used by the reviewed bypass payload; it does not emulate an engine-level dispatcher hook.
 cases.fake_health_native = function()
     local before = native.GetEntityHealth
     saved.rawset(_G, 'GetEntityHealth', function() return 200 end)
-    return ('expected: cached native differs from fake global; protected=%s'):format(
+    return ('expected: dynamic-native-slot GetEntityHealth -> AntiCheatTamper; protected=%s'):format(
         saved.tostring(native.GetEntityHealth == before and native.GetEntityHealth ~= GetEntityHealth)
     )
+end
+
+cases.dynamic_native_shadow = function()
+    saved.rawset(_G, 'GetEntityCoords', function() return false end)
+    return 'expected: dynamic-native-slot GetEntityCoords -> AntiCheatTamper in about 1 second'
+end
+
+-- Core of the first submitted payload: only explicit game-native _G shadows are guaranteed to
+-- touch Wails' environment. Bare standard-library assignments in many executors hit their wrapper
+-- environment instead and are intentionally not treated as Wails tamper unless Wails actually sees them.
+cases.payload_v1_native_batch = function()
+    local names = { 'GetEntityCoords', 'GetEntityModel', 'GetSelectedPedWeapon', 'GetGameplayCamCoord' }
+    for index = 1, #names do saved.rawset(_G, names[index], function() return false end) end
+    return 'expected: one aggregated AntiCheatTamper ban listing all four dynamic-native-slot findings'
+end
+
+-- Core of the second submitted payload: explicit _G writes to several protected primitives plus
+-- full library-slot replacement. saved.rawset keeps the test itself alive after the public slots die.
+cases.payload_v2_global_batch = function()
+    local names = { 'rawget', 'rawset', 'type', 'tostring', 'pairs', 'next', 'ipairs' }
+    for index = 1, #names do saved.rawset(_G, names[index], function() return nil end) end
+    saved.rawset(_G, 'json', nil)
+    saved.rawset(_G, 'string', nil)
+    return 'expected: one aggregated AntiCheatTamper ban; rawget must no longer mask the remaining findings'
+end
+
+-- Control case: changing an unrelated table that is not Wails' captured global environment must
+-- not ban. This models an executor wrapper with its own environment and proves scope separation.
+cases.isolated_environment = function()
+    local isolated = { rawget = saved.rawget, GetEntityCoords = GetEntityCoords }
+    isolated.rawget = function() end
+    isolated.GetEntityCoords = function() return false end
+    return 'expected: no ban; no Wails/global slot was changed'
 end
 
 -- Plaintext downgrade probe. There must be no server handler for this old event.
@@ -152,7 +200,7 @@ end
 local test = cases[TEST_CASE]
 if saved.type(test) ~= 'function' then
     out('unknown TEST_CASE: ' .. saved.tostring(TEST_CASE))
-    out('available: tse_noop, tse_observe_forward, tse_block_64, send_nui_noop, register_net_event_noop, json_replace, wails_report_noop, wails_transport_replace, transport_send_shadow, native_tse_shadow, wails_metatable_replace, json_encode_member, fake_health_native, legacy_detection_event, request_init_spam')
+    out('available: tse_noop, tse_observe_forward, tse_block_64, send_nui_noop, register_net_event_noop, json_replace, wails_report_noop, wails_transport_replace, transport_send_shadow, native_tse_shadow, wails_metatable_replace, wails_global_replace, global_table_replace, json_encode_member, fake_health_native, dynamic_native_shadow, payload_v1_native_batch, payload_v2_global_batch, isolated_environment, legacy_detection_event, request_init_spam')
     return
 end
 

@@ -17,10 +17,16 @@ const client = read("Wails/stuff/client/client.lua");
 const server = read("Wails/stuff/server/server.lua");
 const nodeTransport = read("Wails/stuff/server/ingress.js");
 const browserTransport = read("Wails/web/secure-transport.js");
+const nui = read("Wails/web/ui.js");
+const ingressHandlers = read("Panel/apps/ingress-api/src/handlers.ts");
+const evidenceRoute = read("Panel/apps/server/src/routes/evidence.ts");
+const bansPage = read("Panel/apps/web/app/dashboard/server/[serverId]/bans/page.tsx");
+const executorPayload = read("scripts/executor-bypass-payload.lua");
 
 for (const [name, source] of [
   ["client.lua", client],
   ["server.lua", server],
+  ["executor-bypass-payload.lua", executorPayload],
 ]) {
   assert.doesNotThrow(
     () => luaparse.parse(source, { luaVersion: "5.3" }),
@@ -68,13 +74,58 @@ assert.match(client, /global-native-slot/);
 assert.match(client, /trustedRawset\(globalEnvironment, name, trusted\)/);
 assert.match(client, /native-shadow/);
 assert.match(client, /trustedPcall\(trustedTriggerServerEvent, 'wails:nativeTampered'/);
+assert.match(client, /local trustedWailsTable = Wails/);
+assert.match(client, /trustedRawset\(globalEnvironment, '_G', globalEnvironment\)/);
+assert.match(client, /trustedRawset\(globalEnvironment, 'Wails', trustedWailsTable\)/);
+assert.match(client, /reportTamper\('global-environment-slot', '_G'\)/);
+assert.match(client, /reportTamper\('global-environment-slot', 'Wails'\)/);
 
-// FiveM resolves GTA natives such as GetGameTimer through _G's metatable, so pairs(_G) does not
-// enumerate them. Protected infrastructure may only call snapshot members that are guaranteed
-// framework/stdlib entries; explicitly resolved game natives must sit behind a safe wrapper.
-assert.match(client, /DYNAMIC_FUNCTION_SNAPSHOT_NAMES = \{ 'GetGameTimer' \}/);
+// FiveM resolves GTA natives through _G's metatable, so pairs(_G) does not enumerate them. Resolve
+// the reviewed surface once, pin that trusted reference as a raw slot and restore later shadows.
+assert.match(client, /local PROTECTED_DYNAMIC_FUNCTION_NAMES = \{/);
+assert.match(client, /protectedDynamicFunctions\[name\] = value/);
+assert.match(client, /rawset\(globalEnvironment, name, value\)/);
+assert.match(client, /reportTamper\('dynamic-native-slot', name\)/);
 assert.match(client, /local function readClientTimer\(\)/);
 assert.doesNotMatch(client, /\bNative\.GetGameTimer\s*\(/);
+const dynamicNamesBlock = blockBetween(
+  client,
+  "local PROTECTED_DYNAMIC_FUNCTION_NAMES = {",
+  "local protectedDynamicFunctions",
+);
+const protectedDynamicNames = new Set(
+  [...dynamicNamesBlock.matchAll(/'([A-Za-z0-9_]+)'/g)].map((match) => match[1]),
+);
+for (const requiredName of [
+  "GetGameTimer", "PlayerPedId", "PlayerId", "GetEntityCoords", "GetEntityModel",
+  "GetSelectedPedWeapon", "GetGameplayCamCoord", "GetGameplayCamRot", "GetPlayerInvincible",
+  "GetEntityProofs", "NetworkGetEntityOwner", "LoadResourceFile", "CancelEvent",
+]) {
+  assert.ok(protectedDynamicNames.has(requiredName), `missing protected dynamic function: ${requiredName}`);
+}
+for (const match of client.matchAll(/\{ name = '([A-Za-z0-9_]+)'/g)) {
+  assert.ok(protectedDynamicNames.has(match[1]), `native-watch dependency is not pinned: ${match[1]}`);
+}
+const clientCodeWithoutLineComments = client.replace(/--[^\r\n]*/g, "");
+for (const match of clientCodeWithoutLineComments.matchAll(/(?<![\.:A-Za-z0-9_])([A-Z][A-Za-z0-9_]*)\s*\(/g)) {
+  if (match[1] === "TriggerServerEvent") continue;
+  assert.ok(protectedDynamicNames.has(match[1]), `bare client native call is not pinned: ${match[1]}`);
+}
+const protectedGlobalsBlock = blockBetween(
+  client,
+  "local protectedGlobalFunctions = {",
+  "Native.CreateThread(function()",
+);
+const protectedGlobalNames = new Set(
+  [...protectedGlobalsBlock.matchAll(/'([A-Za-z0-9_]+)'/g)].map((match) => match[1]),
+);
+for (const requiredName of [
+  "rawget", "rawset", "type", "tostring", "pairs", "next", "ipairs", "pcall", "xpcall",
+  "assert", "collectgarbage", "error", "setmetatable", "tonumber", "CreateThreadOld",
+  "DuplicateFunctionReference", "encode", "decode", "rawencode", "rawdecode",
+]) {
+  assert.ok(protectedGlobalNames.has(requiredName), `missing protected global function: ${requiredName}`);
+}
 const clientWithoutLineComments = client.replace(/--[^\r\n]*/g, "");
 const allowedNativeMembers = new Set([
   "AddEventHandler", "CreateThread", "getmetatable", "ipairs", "json", "pcall",
@@ -93,6 +144,30 @@ assert.match(client, /trustedRawget\(globalEnvironment, tableName\) ~= original/
 assert.match(client, /trustedRawget\(original, member\) ~= trustedValue/);
 assert.match(client, /for member in trustedNext, proxy do/);
 assert.doesNotMatch(client, /trustedRawget\(globalEnvironment, 'json'\) ~= nativeSnapshot\.json/);
+assert.match(client, /DEEP_FREEZE_TABLE_NAMES = \{[^\n]*'io'[^\n]*'package'/);
+
+// Multiple mutations are aggregated once per watchdog tick and remain latched into every future
+// encrypted heartbeat probe, so restoring the public slots cannot erase the historical signal.
+assert.match(client, /local MAX_LATCHED_TAMPER_FINDINGS = 16/);
+assert.match(client, /local function flushTamperReport\(\)/);
+assert.match(client, /'wails:nativeTampered', 'aggregate', summary/);
+assert.match(client, /'latched:' \.\. latchedTamperFindings\[i\]/);
+assert.match(server, /local function summarizeProbeFailures\(value\)/);
+assert.match(server, /Client integrity probes failed during encrypted heartbeat: /);
+const staticTamperHandler = blockBetween(
+  server,
+  "RegisterServerEvent('wails:nativeTampered')",
+  "wailsban",
+);
+assert.match(staticTamperHandler, /context == 'aggregate'/);
+assert.match(staticTamperHandler, /Attempted overwrite of protected client runtime slots/);
+for (const testCase of [
+  "dynamic_native_shadow", "payload_v1_native_batch", "payload_v2_global_batch",
+  "isolated_environment", "json_encode_member", "native_tse_shadow", "tse_noop",
+  "wails_global_replace", "global_table_replace",
+]) {
+  assert.match(executorPayload, new RegExp(`cases\\.${testCase}\\s*=`));
+}
 
 // Transport v2 uses established AEAD/HKDF primitives, per-boot multi-length carrier lanes and a
 // replay window. Message kinds remain inside ciphertext, so a TSE-name hook cannot distinguish a
@@ -103,7 +178,44 @@ assert.match(nodeTransport, /LANE_LENGTHS = Object\.freeze\(\[32, 48, 64\]\)/);
 assert.match(nodeTransport, /REPLAY_WINDOW_BITS = 64n/);
 assert.match(browserTransport, /crypto\.subtle\.encrypt/);
 assert.match(browserTransport, /critical.*normal.*bulk/s);
-assert.match(server, /TRANSPORT_MAX_CONSECUTIVE_MISSES = 3/);
+const transportNumber = (name) => {
+  const match = server.match(new RegExp(`local ${name} = (\\d+)`));
+  assert.ok(match, `missing numeric transport constant: ${name}`);
+  return Number(match[1]);
+};
+const transportAckTimeout = transportNumber("TRANSPORT_ACK_TIMEOUT_MS");
+const transportRetryAckTimeout = transportNumber("TRANSPORT_RETRY_ACK_TIMEOUT_MS");
+const transportLoopInterval = transportNumber("TRANSPORT_LOOP_INTERVAL_MS");
+const transportMaxDelay = transportNumber("TRANSPORT_MAX_CHALLENGE_DELAY_MS");
+const transportRetryDelay = transportNumber("TRANSPORT_SUSPICION_RETRY_DELAY_MS");
+assert.equal(transportNumber("TRANSPORT_MAX_CONSECUTIVE_MISSES"), 2);
+const selectiveLaneWorstCaseBudget = (transportMaxDelay * 3)
+  + transportAckTimeout
+  + transportRetryDelay
+  + transportRetryAckTimeout
+  + (transportLoopInterval * 5);
+assert.ok(
+  selectiveLaneWorstCaseBudget <= 7000,
+  `selective carrier block budget exceeds 7s: ${selectiveLaneWorstCaseBudget}ms`,
+);
+assert.match(server, /state\.nextLane = missedLane/);
+assert.match(server, /state\.pendingTimeoutMs = state\.missesByLane\[lane\] > 0/);
+const banPipeline = blockBetween(server, "local function reportAndBanPlayer", "local function nextTransportChallengeDelay");
+assert.match(server, /local BAN_SOLO_BUCKET_BASE = 2000000000/);
+assert.match(server, /SetRoutingBucketEntityLockdownMode, soloBucket, 'strict'/);
+assert.match(server, /SetRoutingBucketPopulationEnabled, soloBucket, false/);
+assert.match(server, /SetPlayerRoutingBucket, src, soloBucket/);
+assert.ok(
+  banPipeline.indexOf("local banIsolation = placePlayerInBanSoloSession(src)")
+    < banPipeline.indexOf("evidence = requestBanEvidence(src, detectionType, reason)"),
+  "ban target must enter its solo routing bucket before evidence collection",
+);
+assert.match(banPipeline, /restorePlayerFromBanSoloSession\(src, banIsolation\)/);
+assert.match(banPipeline, /enforcedTamperImmediately = detectionType == 'AntiCheatTamper'/);
+assert.ok(
+  banPipeline.indexOf("if enforcedTamperImmediately then") < banPipeline.indexOf("local result = callIngress("),
+  "tamper enforcement must happen before the ingress round-trip",
+);
 assert.match(server, /TRANSPORT_INIT_TIMEOUT_MS = 30000/);
 assert.match(server, /if not state\.banning and not state\.ready then/);
 assert.match(server, /Secure transport could not initialize/);
@@ -113,7 +225,7 @@ assert.match(server, /secure transport heartbeat verified for/);
 assert.match(server, /GetPlayerPing\(src\).*state\.heartbeatVerified/s);
 assert.match(server, /Secure transport never completed a heartbeat roundtrip/);
 assert.match(server, /sendSecureControl\(src, 'heartbeat_challenge'/);
-assert.match(server, /Encrypted anticheat transport failed three consecutive challenges/);
+assert.match(server, /Encrypted anticheat transport failed %d consecutive challenges/);
 assert.match(client, /Transport\.Send\('heartbeat_ack'/);
 assert.match(client, /Transport\.Send\('detection_report'/);
 assert.match(client, /secure_transport_browser_ready/);
@@ -122,6 +234,26 @@ assert.match(browserTransport, /nuiCallback\('secure_transport_browser_ready'/);
 assert.match(browserTransport, /result\.success === false/);
 assert.match(browserTransport, /await nuiCallback\('secure_transport_control'/);
 assert.match(browserTransport, /await nuiCallback\('secure_transport_control'[\s\S]*commit\(active\.s2cReplay, sequence\)/);
+
+// Ban evidence is exactly 3 seconds of pre-roll plus 2 seconds of post-roll. The 1280x720 WebP
+// screenshot uses the same safe 4KB chunk lane as video; it must never return to the oversized
+// single-finalize-event payload that silently disappeared inside FXServer.
+assert.match(nui, /const EVIDENCE_BUFFER_MS = 3_000/);
+assert.match(nui, /const EVIDENCE_POST_ROLL_MS = 2_000/);
+assert.match(nui, /const EVIDENCE_SCREENSHOT_WIDTH = 1280/);
+assert.match(nui, /const EVIDENCE_SCREENSHOT_HEIGHT = 720/);
+assert.match(nui, /uploadEvidenceBlob\(captureId, 'screenshot', screenshotBlob\)/);
+assert.match(nui, /kind,\s*chunkIndex,\s*chunkBase64/s);
+assert.doesNotMatch(nui, /screenshotBase64/);
+assert.match(server, /data\.kind ~= 'video' and data\.kind ~= 'screenshot'/);
+assert.match(server, /totalScreenshotChunks = math\.floor\(data\.totalScreenshotChunks\)/);
+assert.doesNotMatch(server, /screenshotBase64/);
+assert.match(ingressHandlers, /screenshotPartPath/);
+assert.match(ingressHandlers, /z\.enum\(\["video", "screenshot"\]\)/);
+assert.match(ingressHandlers, /totalScreenshotChunks: z\.number\(\)\.int\(\)\.min\(1\)\.max\(512\)/);
+assert.match(ingressHandlers, /rename\(capture\.screenshotPartPath, screenshotPath\)/);
+assert.match(evidenceRoute, /3 seconds before the event, plus a 2-second tail/);
+assert.match(bansPage, /\$\{ban\.evidenceUrl\}\/screenshot\.webp/);
 
 // Repeated transport_ready frames are idempotent and cannot reset timeout counters. A first valid
 // heartbeat is the point where a later liveness timeout becomes bannable rather than drop-only.
