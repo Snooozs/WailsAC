@@ -233,6 +233,11 @@ export async function handleBan(license: License, payload: unknown): Promise<Han
   return { ok: true, data: { banId: ban.id } };
 }
 
+// Feeds server.lua's refreshBanList - the reconnect-rejection message shown to a still-banned
+// player uses detectionType (a short category), never the full reason, so a cheat developer
+// working out what specifically tripped detection can't read it straight off the kick/reconnect
+// screen. reason is kept in the response too (harmless - server.lua never surfaces it to a
+// player, see reportAndBanPlayer/refreshBanList) rather than narrowing the wire contract further.
 export async function handleGetBans(license: License): Promise<HandlerResult> {
   const bans = await db.ban.findMany({
     where: { licenseId: license.id },
@@ -244,6 +249,7 @@ export async function handleGetBans(license: License): Promise<HandlerResult> {
       playerLicense: b.player.playerLicense,
       identifiers: b.player.identifiers.map((i) => ({ type: i.type, value: i.value })),
       reason: b.reason,
+      detectionType: b.detectionType,
     })),
   };
 }

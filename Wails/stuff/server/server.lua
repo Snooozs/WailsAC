@@ -1018,17 +1018,20 @@ refreshBanList = function()
     local set = {}
     local count = 0
     for _, ban in ipairs(result.data) do
-        local reason = ban.reason or 'Banned'
+        -- The reconnect-rejection message (playerConnecting below) only ever shows this category,
+        -- never the full ban.reason - a cheat developer working out what exactly tripped detection
+        -- shouldn't be able to read it straight off the "you are banned" screen they themselves see.
+        local category = ban.detectionType or 'Banned'
         if type(ban.identifiers) == 'table' then
             for _, id in ipairs(ban.identifiers) do
                 if type(id.value) == 'string' then
-                    set[id.value] = reason
+                    set[id.value] = category
                     count = count + 1
                 end
             end
         end
         if type(ban.playerLicense) == 'string' then
-            set[ban.playerLicense] = reason
+            set[ban.playerLicense] = category
         end
     end
 
@@ -1359,9 +1362,12 @@ AddEventHandler('playerConnecting', function(name, setKickReason, deferrals)
     end
 
     for _, id in ipairs(GetPlayerIdentifiers(src)) do
-        local reason = bannedIdentifiers[id]
-        if reason then
-            deferrals.done(('[Wails Anticheat] You are banned from this server.\nReason: %s'):format(reason))
+        -- bannedIdentifiers stores detectionType (a category), never the full ban reason - see
+        -- refreshBanList/reportAndBanPlayer. The banned player themselves is exactly who a cheat
+        -- developer would read this screen as, so it deliberately never shows detection detail.
+        local category = bannedIdentifiers[id]
+        if category then
+            deferrals.done(('[Wails Anticheat] You are banned from this server.\nReason: %s'):format(category))
             return
         end
     end
@@ -1508,7 +1514,9 @@ local function reportAndBanPlayer(src, detectionType, reason, dropIfOffline)
         -- Guaranteed-ban signals (tamper/bootstrap) still remove the player even when the ban
         -- record can't be stored, so a compromised client is never left connected and unmonitored.
         if dropIfOffline then
-            DropPlayer(src, ('Wails Anticheat: %s'):format(reason))
+            -- detectionType, never reason: the kicked player is the one person who most benefits
+            -- from NOT reading exactly what tripped detection off their own kick screen.
+            DropPlayer(src, ('Wails Anticheat: %s'):format(detectionType))
         end
         banInProgress[src] = nil
         return
@@ -1555,7 +1563,7 @@ local function reportAndBanPlayer(src, detectionType, reason, dropIfOffline)
     if not encodeOk then
         logDev('failed to encode ban payload for ' .. tostring(src) .. ': ' .. tostring(payload))
         if dropIfOffline then
-            DropPlayer(src, ('Wails Anticheat: %s'):format(reason))
+            DropPlayer(src, ('Wails Anticheat: %s'):format(detectionType))
         else
             restorePlayerFromBanSoloSession(src, banIsolation)
         end
@@ -1569,8 +1577,10 @@ local function reportAndBanPlayer(src, detectionType, reason, dropIfOffline)
     -- evidence + ingress-first behavior.
     local enforcedTamperImmediately = detectionType == 'AntiCheatTamper' and dropIfOffline == true
     if enforcedTamperImmediately then
-        for _, id in ipairs(identifierValues) do bannedIdentifiers[id] = reason end
-        DropPlayer(src, ('Wails Anticheat: %s'):format(reason))
+        -- detectionType, not reason - see the identical comment above; this cache also feeds the
+        -- reconnect-rejection message in playerConnecting, which the banned player also sees.
+        for _, id in ipairs(identifierValues) do bannedIdentifiers[id] = detectionType end
+        DropPlayer(src, ('Wails Anticheat: %s'):format(detectionType))
     end
 
     local result = callIngress(
@@ -1583,11 +1593,13 @@ local function reportAndBanPlayer(src, detectionType, reason, dropIfOffline)
 
     if result.ok then
         -- Cache the ban locally right away so this player is rejected at playerConnecting if they
-        -- try to reconnect before the next periodic ban-list refresh.
-        for _, id in ipairs(identifierValues) do bannedIdentifiers[id] = reason end
+        -- try to reconnect before the next periodic ban-list refresh. detectionType only, same
+        -- reasoning as above - reason is for the server operator's own console (log() below) and
+        -- the Panel dashboard (already gated to admins, see serializeBan), never the player.
+        for _, id in ipairs(identifierValues) do bannedIdentifiers[id] = detectionType end
         log(('^1BANNED^7 %s ^8|^7 %s'):format(playerName, reason))
         if not enforcedTamperImmediately then
-            DropPlayer(src, ('Wails Anticheat: %s'):format(reason))
+            DropPlayer(src, ('Wails Anticheat: %s'):format(detectionType))
         end
         -- banInProgress stays set; playerDropped clears it once the drop lands.
     else

@@ -712,6 +712,20 @@ Stufe. "Panel-Admin" heißt hier NICHT `User.isAdmin` (das ist die globale Wails
   Member-/Rollenkonzept.
 - Live-Console/Logs-Seiten (`console`, `logs`) nutzen beide `useLogs()` → dieselbe
   `GET /licenses/:id/logs`-Route, also automatisch mit abgedeckt.
+- **Derselbe Gedanke gilt für den Spieler selbst, direkt danach gefixt (2026-07-22):** Der
+  gebannte/gekickte Spieler ist die Person, die am meisten davon profitiert, NICHT genau zu sehen,
+  woran die Detection hängt (Cheat-Entwickler lesen die Kick-/Reconnect-Meldung als Feedback für
+  Bypass-Versuche). `Wails/stuff/server/server.lua`s `DropPlayer(...)`-Aufrufe in
+  `reportAndBanPlayer` sowie die "You are banned"-Meldung in `playerConnecting` zeigten bis dahin
+  den vollen `reason`-Text (z.B. "Client integrity probes failed during encrypted heartbeat:
+  SendNUIMessage,TriggerServerEvent,..."). Zeigen jetzt nur noch `detectionType` (die Kategorie).
+  `bannedIdentifiers` (Cache für sofortige Reconnect-Ablehnung, gefüllt sowohl direkt beim Bannen
+  als auch periodisch über `wailsFetchBans`/`handleGetBans`) speichert entsprechend `detectionType`
+  statt `reason` — dafür musste `handleGetBans` in `apps/ingress-api/src/handlers.ts` erst
+  `detectionType` mit ausliefern (fehlte bisher komplett in dieser Response). Der volle `reason`
+  bleibt weiterhin im FXServer-eigenen Konsolen-Log (`log(...)`, nur für den Server-Betreiber
+  sichtbar) und im Ban-Payload ans Ingress (Panel-Anzeige, s.o. bereits admin-gated) erhalten —
+  nur die beiden spielersichtbaren Stellen wurden geändert.
 - Noch nicht deployed/live getestet — kein lokaler Dev-Stack (Docker) verfügbar für einen echten
   Browser-Check mit zwei Rollen.
 

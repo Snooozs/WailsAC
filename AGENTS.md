@@ -638,7 +638,15 @@ KEINE Vertrauensgrenze – der Client kennt sein eigenes Token). Die Härtung si
 eigentliche Kniff: ein Redis-Publish erreicht alle Member gleichzeitig mit unterschiedlicher
 Berechtigung, also merkt sich `realtime/hub.ts` `canSeeReason` pro `WebSocket` (beim Upgrade
 aufgelöst) und redigiert `ban:created`/`log:created` pro Empfänger vor dem Senden. v1-API und
-`/public/bans` redigieren immer. Noch nicht deployed/getestet.
+`/public/bans` redigieren immer.
+**Derselbe Gedanke für den Spieler selbst (2026-07-22, direkt danach, von Claude):**
+`server.lua`s `DropPlayer(...)` in `reportAndBanPlayer` und die "You are banned"-Meldung in
+`playerConnecting` zeigten den vollen `reason`-Text dem gebannten Spieler selbst — genau der
+Person, die daraus am meisten für Bypass-Versuche lernt. Zeigen jetzt nur noch `detectionType`.
+`bannedIdentifiers` speichert entsprechend `detectionType` statt `reason`; `handleGetBans` in
+`handlers.ts` liefert dafür jetzt auch `detectionType` mit aus (fehlte vorher). Voller `reason`
+bleibt im FXServer-Konsolen-Log und im Ban-Payload ans Ingress erhalten. Noch nicht
+deployed/getestet.
 
 ## Coding-Konventionen (aus dem Altprojekt übernommen, weiterhin gültig)
 

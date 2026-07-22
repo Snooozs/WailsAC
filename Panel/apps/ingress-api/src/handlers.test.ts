@@ -422,7 +422,8 @@ describe("handleGetBans", () => {
     dbMock.ban.findMany.mockResolvedValue([
       {
         id: "ban-1",
-        reason: "Speedhack",
+        reason: "Speed exceeded max by 340%",
+        detectionType: "SpeedHack",
         player: {
           playerLicense: "license:abc",
           identifiers: [
@@ -444,7 +445,8 @@ describe("handleGetBans", () => {
             { type: "STEAM", value: "steam:123" },
             { type: "DISCORD", value: "discord:456" },
           ],
-          reason: "Speedhack",
+          reason: "Speed exceeded max by 340%",
+          detectionType: "SpeedHack",
         },
       ],
     });
