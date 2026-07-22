@@ -217,17 +217,17 @@ assert.match(server, /SetRoutingBucketEntityLockdownMode, soloBucket, 'strict'/)
 assert.match(server, /SetRoutingBucketPopulationEnabled, soloBucket, false/);
 assert.match(server, /SetPlayerRoutingBucket, src, soloBucket/);
 assert.ok(
-  banPipeline.indexOf("local banIsolation = placePlayerInBanSoloSession(src)")
+  banPipeline.indexOf("local banIsolation = placePlayerInSoloSession(src, BAN_SOLO_BUCKET_BASE)")
     < banPipeline.indexOf("evidence = requestBanEvidence(src, detectionType, reason)"),
   "ban target must enter its solo routing bucket before evidence collection",
 );
-assert.match(banPipeline, /restorePlayerFromBanSoloSession\(src, banIsolation\)/);
+assert.match(banPipeline, /restorePlayerFromSoloSession\(src, banIsolation\)/);
 assert.match(banPipeline, /enforcedTamperImmediately = detectionType == 'AntiCheatTamper'/);
 assert.ok(
   banPipeline.indexOf("if enforcedTamperImmediately then") < banPipeline.indexOf("local result = callIngress("),
   "tamper enforcement must happen before the ingress round-trip",
 );
-assert.match(server, /TRANSPORT_INIT_TIMEOUT_MS = 30000/);
+assert.match(server, /TRANSPORT_INIT_TIMEOUT_MS = 60000/);
 assert.match(server, /if not state\.banning and not state\.ready then/);
 assert.match(server, /Secure transport could not initialize/);
 assert.match(server, /secure transport ready for/);

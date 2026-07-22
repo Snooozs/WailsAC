@@ -1276,11 +1276,77 @@ local function generateToken()
     return table.concat(parts)
 end
 
+-- ---------------------------------------------------------------------------
+-- Solo routing-bucket isolation: puts a single player into their own routing bucket (strict
+-- entity lockdown, population disabled) so nothing in the world is visible to/from them, then
+-- restores their original bucket later. Two unrelated callers use this with two different,
+-- non-overlapping bucket ranges (see the two _BASE constants below) so isolating one purpose can
+-- never collide with the other: the ban pipeline (reportAndBanPlayer, further below) isolates a
+-- player about to be banned before evidence capture/the ban round-trip; the pre-spawn guard (the
+-- transport watchdog, further below still) isolates a freshly-connecting player who hasn't spawned
+-- into the world yet, purely so an unverified client can't be seen by/see other players before its
+-- secure transport handshake has even completed.
+-- ---------------------------------------------------------------------------
+local BAN_SOLO_BUCKET_BASE = 2000000000 -- reserved high int32 range; active source ids keep buckets unique
+local SPAWN_SOLO_BUCKET_BASE = 2100000000 -- separate range - never collides with a simultaneous ban isolation
+
+local function placePlayerInSoloSession(src, bucketBase)
+    local previousBucket = 0
+    local readOk, currentBucket = pcall(GetPlayerRoutingBucket, src)
+    if readOk and type(currentBucket) == 'number' then previousBucket = currentBucket end
+
+    local soloBucket = bucketBase + tonumber(src)
+    local lockdownOk, lockdownError = pcall(SetRoutingBucketEntityLockdownMode, soloBucket, 'strict')
+    if not lockdownOk then
+        logDev(('failed to lock solo bucket %d: %s'):format(soloBucket, tostring(lockdownError)))
+    end
+    local populationOk, populationError = pcall(SetRoutingBucketPopulationEnabled, soloBucket, false)
+    if not populationOk then
+        logDev(('failed to disable population in solo bucket %d: %s'):format(soloBucket, tostring(populationError)))
+    end
+    local moveOk, moveError = pcall(SetPlayerRoutingBucket, src, soloBucket)
+    if not moveOk then
+        logDev(('failed to move %s into solo bucket %d: %s'):format(tostring(src), soloBucket, tostring(moveError)))
+    end
+
+    return { active = moveOk, previousBucket = previousBucket, soloBucket = soloBucket }
+end
+
+local function restorePlayerFromSoloSession(src, isolation)
+    if not isolation or not isolation.active or GetPlayerName(src) == nil then return end
+    local restoreOk, restoreError = pcall(SetPlayerRoutingBucket, src, isolation.previousBucket)
+    if not restoreOk then
+        logDev(('failed to restore %s from solo bucket %d: %s'):format(
+            tostring(src),
+            isolation.soloBucket,
+            tostring(restoreError)
+        ))
+    end
+end
+
 -- Transport liveness is a server-owned anti-bypass signal, not a gameplay detection. A single
 -- timeout can be a hitch or packet loss, so punishment only happens after a targeted confirmation
 -- retry of the same carrier also fails. The grace window covers initial client resource startup.
 local TRANSPORT_STARTUP_GRACE_MS = 15000
-local TRANSPORT_INIT_TIMEOUT_MS = 30000
+-- Generous on purpose (raised from 30s 2026-07-22 after a false kick): this window only has to
+-- cover the one-shot NUI/WebCrypto handshake, not anti-hook confirmation, and it now starts at a
+-- real sign of life (see TRANSPORT_SPAWN_TIMEOUT_MS below) instead of at playerJoining/connect
+-- time - a bypass client that skips the handshake entirely never gets a valid session either way
+-- and is still caught, just later.
+local TRANSPORT_INIT_TIMEOUT_MS = 60000
+-- playerJoining (and the resource-restart recovery paths: wails:requestInit, the watchdog's own
+-- proactive re-init below) all fire long before a client on a content-heavy server has necessarily
+-- finished streaming in - counting the handshake/heartbeat windows above from that moment punishes
+-- ordinary asset-streaming/loading time as if it were a stalled or hooked client (confirmed false
+-- kick + false ban 2026-07-22). Instead: hold a freshly-connecting, not-yet-spawned player in an
+-- isolated solo routing bucket (see placePlayerInSoloSession above), wait for a real sign of life
+-- (their ped moving or turning - newTransportWatchState/markSpawnedIfMoved below), and only then
+-- start the real handshake/heartbeat clocks. A player who never produces that sign of life within
+-- TRANSPORT_SPAWN_TIMEOUT_MS is treated as spawned anyway - this only moves the starting line, the
+-- real handshake/heartbeat timeouts still apply in full afterwards, so nothing is unbounded.
+local TRANSPORT_SPAWN_TIMEOUT_MS = 30000
+local TRANSPORT_SPAWN_MOVE_THRESHOLD_SQ = 0.0025 -- 0.05 units moved, squared (skips a sqrt every tick)
+local TRANSPORT_SPAWN_HEADING_THRESHOLD_DEG = 1.0
 -- Fast anti-hook budget: in a healthy runtime, even a selectively blocked lane is revisited and
 -- confirmed twice in under seven seconds. The first timeout gets a longer tolerance; only the
 -- immediate same-lane retry uses the shorter suspicion timeout. This avoids counting successes on
@@ -1310,9 +1376,17 @@ local function sendSecureControl(src, messageType, payload, lane)
     return callOk and sent == true
 end
 
-local function newTransportWatchState()
+--- Creates the per-player watchdog state. `src` is used to check whether this player's ped
+--- already exists: if it does, this is a resource-restart/reconnect-recovery call for someone who
+--- was already playing before our bookkeeping got wiped (playerJoining doesn't fire again for an
+--- already-connected player - see sendClientInit/the watchdog loop below) - such a player is
+--- treated as already spawned immediately, with the normal handshake/heartbeat windows, and is
+--- never isolated. A player with no ped yet is a genuinely fresh connection: isolated in their own
+--- solo routing bucket and held on the generous spawn-timeout fallback bound until
+--- markSpawnedIfMoved (below) confirms a real sign of life.
+local function newTransportWatchState(src)
     local now = GetGameTimer()
-    return {
+    local state = {
         pendingNonce = nil,
         pendingChallengeId = nil,
         pendingLane = nil,
@@ -1321,13 +1395,85 @@ local function newTransportWatchState()
         missesByLane = { 0, 0, 0 },
         consecutiveMisses = 0,
         nextLane = 1,
-        nextChallengeAt = now + TRANSPORT_STARTUP_GRACE_MS,
-        graceUntil = now + TRANSPORT_STARTUP_GRACE_MS,
-        initDeadline = now + TRANSPORT_INIT_TIMEOUT_MS,
         ready = false,
         heartbeatVerified = false,
         banning = false,
+        spawned = false,
+        spawnDeadline = now + TRANSPORT_SPAWN_TIMEOUT_MS,
+        spawnBaselinePos = nil,
+        spawnBaselineHeading = nil,
+        spawnIsolation = nil,
     }
+
+    local existingPed = src and GetPlayerPed(src)
+    if existingPed and existingPed ~= 0 then
+        state.spawned = true
+        state.nextChallengeAt = now + TRANSPORT_STARTUP_GRACE_MS
+        state.graceUntil = now + TRANSPORT_STARTUP_GRACE_MS
+        state.initDeadline = now + TRANSPORT_INIT_TIMEOUT_MS
+    else
+        state.spawnIsolation = placePlayerInSoloSession(src, SPAWN_SOLO_BUCKET_BASE)
+        -- Not spawned yet: these are only fallback bounds so nothing is ever unbounded even if
+        -- markSpawnedIfMoved never runs for some reason - it re-anchors all three to the real,
+        -- shorter windows the moment it confirms (or times out waiting for) a sign of life.
+        state.nextChallengeAt = now + TRANSPORT_SPAWN_TIMEOUT_MS + TRANSPORT_STARTUP_GRACE_MS
+        state.graceUntil = now + TRANSPORT_SPAWN_TIMEOUT_MS + TRANSPORT_STARTUP_GRACE_MS
+        state.initDeadline = now + TRANSPORT_SPAWN_TIMEOUT_MS + TRANSPORT_INIT_TIMEOUT_MS
+    end
+
+    return state
+end
+
+local function headingDelta(a, b)
+    local diff = math.abs(a - b) % 360.0
+    if diff > 180.0 then diff = 360.0 - diff end
+    return diff
+end
+
+--- Called every watchdog tick for a not-yet-spawned player. Flips state.spawned to true either
+--- when their ped has visibly moved or turned since the first tick we could read it (a real sign
+--- the client is alive and interactive, not just mid-loading-screen), or unconditionally once
+--- TRANSPORT_SPAWN_TIMEOUT_MS has elapsed (never wait forever - an AFK-at-spawn player must still
+--- eventually be watched). Either way, this is the point where the real handshake/heartbeat clocks
+--- start and the player leaves the pre-spawn solo bucket.
+local function markSpawnedIfMoved(src, state, now)
+    if state.spawned then return end
+
+    if now < state.spawnDeadline then
+        local ped = GetPlayerPed(src)
+        if ped and ped ~= 0 then
+            local coordsOk, coords = pcall(GetEntityCoords, ped)
+            local headingOk, heading = pcall(GetEntityHeading, ped)
+            if coordsOk and coords and headingOk then
+                if not state.spawnBaselinePos then
+                    state.spawnBaselinePos = coords
+                    state.spawnBaselineHeading = heading
+                else
+                    local dx = coords.x - state.spawnBaselinePos.x
+                    local dy = coords.y - state.spawnBaselinePos.y
+                    local dz = coords.z - state.spawnBaselinePos.z
+                    local movedSq = dx * dx + dy * dy + dz * dz
+                    local turned = headingDelta(heading, state.spawnBaselineHeading) >= TRANSPORT_SPAWN_HEADING_THRESHOLD_DEG
+                    if movedSq >= TRANSPORT_SPAWN_MOVE_THRESHOLD_SQ or turned then
+                        state.spawned = true
+                    end
+                end
+            end
+        end
+    else
+        state.spawned = true -- hard fallback: never wait for a sign of life forever
+    end
+
+    if not state.spawned then return end
+
+    state.initDeadline = now + TRANSPORT_INIT_TIMEOUT_MS
+    state.graceUntil = now + TRANSPORT_STARTUP_GRACE_MS
+    state.nextChallengeAt = state.graceUntil
+    state.spawnBaselinePos = nil
+    state.spawnBaselineHeading = nil
+
+    restorePlayerFromSoloSession(src, state.spawnIsolation)
+    state.spawnIsolation = nil
 end
 
 local function sendClientInit(src, rotateToken)
@@ -1336,10 +1482,10 @@ local function sendClientInit(src, rotateToken)
     if rotateToken or not token then
         token = generateToken()
         sessionTokens[src] = token
-        transportWatch[src] = newTransportWatchState()
+        transportWatch[src] = newTransportWatchState(src)
         ingress():wailsTransportDestroySession(src)
     elseif not transportWatch[src] then
-        transportWatch[src] = newTransportWatchState()
+        transportWatch[src] = newTransportWatchState(src)
     end
     local transportConfigJson = ingress():wailsTransportCreateSession(src)
     if type(transportConfigJson) ~= 'string' then
@@ -1558,42 +1704,8 @@ end
 --- to ingress-api, and drops them on success. `src` is always the real triggering player's
 --- server ID (FXServer sets this from the actual network connection — a client cannot spoof it
 --- to point at someone else), so this is safe to call without any additional verification.
-local BAN_SOLO_BUCKET_BASE = 2000000000 -- reserved high int32 range; active source ids keep buckets unique
-
-local function placePlayerInBanSoloSession(src)
-    local previousBucket = 0
-    local readOk, currentBucket = pcall(GetPlayerRoutingBucket, src)
-    if readOk and type(currentBucket) == 'number' then previousBucket = currentBucket end
-
-    local soloBucket = BAN_SOLO_BUCKET_BASE + tonumber(src)
-    local lockdownOk, lockdownError = pcall(SetRoutingBucketEntityLockdownMode, soloBucket, 'strict')
-    if not lockdownOk then
-        logDev(('failed to lock ban solo bucket %d: %s'):format(soloBucket, tostring(lockdownError)))
-    end
-    local populationOk, populationError = pcall(SetRoutingBucketPopulationEnabled, soloBucket, false)
-    if not populationOk then
-        logDev(('failed to disable population in ban solo bucket %d: %s'):format(soloBucket, tostring(populationError)))
-    end
-    local moveOk, moveError = pcall(SetPlayerRoutingBucket, src, soloBucket)
-    if not moveOk then
-        logDev(('failed to move %s into ban solo bucket %d: %s'):format(tostring(src), soloBucket, tostring(moveError)))
-    end
-
-    return { active = moveOk, previousBucket = previousBucket, soloBucket = soloBucket }
-end
-
-local function restorePlayerFromBanSoloSession(src, isolation)
-    if not isolation or not isolation.active or GetPlayerName(src) == nil then return end
-    local restoreOk, restoreError = pcall(SetPlayerRoutingBucket, src, isolation.previousBucket)
-    if not restoreOk then
-        logDev(('failed to restore %s from ban solo bucket %d: %s'):format(
-            tostring(src),
-            isolation.soloBucket,
-            tostring(restoreError)
-        ))
-    end
-end
-
+--- placePlayerInSoloSession/restorePlayerFromSoloSession/BAN_SOLO_BUCKET_BASE live earlier in this
+--- file (shared with the pre-spawn isolation guard - see their declaration for why).
 local function reportAndBanPlayer(src, detectionType, reason, dropIfOffline)
     reason = sanitizeReason(reason) -- single choke point: every ban path is length/UTF-8 clamped here
 
@@ -1617,7 +1729,7 @@ local function reportAndBanPlayer(src, detectionType, reason, dropIfOffline)
     -- Isolation happens before evidence collection and before the ingress ban round-trip. From the
     -- moment a server-side ban path is accepted, the target no longer shares a world or population
     -- with legitimate players. A failed non-guaranteed ban restores the player's original bucket.
-    local banIsolation = placePlayerInBanSoloSession(src)
+    local banIsolation = placePlayerInSoloSession(src, BAN_SOLO_BUCKET_BASE)
 
     -- A missing/failed clip is intentionally non-fatal: the original detection and ban pipeline
     -- remains authoritative, evidence simply gives staff extra context for manual review. The two
@@ -1657,7 +1769,7 @@ local function reportAndBanPlayer(src, detectionType, reason, dropIfOffline)
         if dropIfOffline then
             DropPlayer(src, ('Wails Anticheat: %s'):format(detectionType))
         else
-            restorePlayerFromBanSoloSession(src, banIsolation)
+            restorePlayerFromSoloSession(src, banIsolation)
         end
         banInProgress[src] = nil
         return
@@ -1702,7 +1814,7 @@ local function reportAndBanPlayer(src, detectionType, reason, dropIfOffline)
     else
         logDev('failed to report ban to ingress-api: ' .. tostring(result.error or 'unknown error'))
         if not enforcedTamperImmediately then
-            restorePlayerFromBanSoloSession(src, banIsolation)
+            restorePlayerFromSoloSession(src, banIsolation)
         end
         banInProgress[src] = nil -- allow a later signal to retry
     end
@@ -1820,14 +1932,20 @@ CreateThread(function()
 
         if not protectionGateOpen then
             -- An ingress outage is not evidence of a compromised client. Pause and grant a fresh
-            -- startup window so reconnecting the protection service cannot create false bans.
+            -- startup window so reconnecting the protection service cannot create false bans. A
+            -- not-yet-spawned player is left alone here: they're still on the generous spawn-wait
+            -- fallback bound (see newTransportWatchState), and resetting them onto the short
+            -- post-spawn windows before markSpawnedIfMoved has ever confirmed a sign of life would
+            -- undo the whole point of waiting for one.
             for _, state in pairs(transportWatch) do
                 clearPendingTransportChallenge(state)
                 state.missesByLane = { 0, 0, 0 }
                 state.consecutiveMisses = 0
-                state.graceUntil = now + TRANSPORT_STARTUP_GRACE_MS
-                state.nextChallengeAt = state.graceUntil
-                if not state.ready then state.initDeadline = now + TRANSPORT_INIT_TIMEOUT_MS end
+                if state.spawned then
+                    state.graceUntil = now + TRANSPORT_STARTUP_GRACE_MS
+                    state.nextChallengeAt = state.graceUntil
+                    if not state.ready then state.initDeadline = now + TRANSPORT_INIT_TIMEOUT_MS end
+                end
                 state.banning = false
             end
         else
@@ -1848,8 +1966,12 @@ CreateThread(function()
                 else
                     local state = transportWatch[src]
                     if not state then
-                        state = newTransportWatchState()
+                        state = newTransportWatchState(src)
                         transportWatch[src] = state
+                    end
+
+                    if not state.banning and not state.ready and not state.spawned then
+                        markSpawnedIfMoved(src, state, now)
                     end
 
                     if not state.banning and not state.ready then
