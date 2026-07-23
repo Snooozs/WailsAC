@@ -273,6 +273,97 @@ local function lockProtectionGate(reason)
     end
 end
 
+-- ---------------------------------------------------------------------------
+-- Offline mode (2026-07-23, user-designed): a transient connectivity loss (heartbeat failure,
+-- dropped socket) no longer immediately kicks everyone via lockProtectionGate above - the
+-- connection gets up to OFFLINE_MODE_GRACE_MS to come back on its own (a brief network blip, a
+-- Panel deploy/restart) before the hard lockdown actually runs. protectionGateOpen deliberately
+-- stays true during this window: already-connected players keep playing untouched, and
+-- playerConnecting/playerJoining's OWN independent `ingress():wailsIsConnected()` check (unchanged)
+-- still correctly rejects brand-new joins for as long as the connection is genuinely down - offline
+-- mode only changes whether EXISTING players get kicked, not whether new ones can get in.
+--
+-- A ban that happens during this window (e.g. a tamper/bootstrap signal, or in future a user-written
+-- detection) is enforced locally right away - kicked and cached in bannedIdentifiers, exactly like a
+-- normal ban - and queued here instead of being lost: previously a non-guaranteed ban silently did
+-- nothing at all while ingress was down, and even a guaranteed one just kicked without ever being
+-- recorded anywhere. The queue is replayed through the existing single-ban ingress path the moment
+-- the connection is confirmed back (see refreshBanList's openProtectionGate call below).
+--
+-- Deliberately NOT wired into every lockProtectionGate trigger - see each call site. Missing
+-- server.cfg permissions and server-tamper detection are security/config issues, not connectivity
+-- blips, and skip straight to the hard lockdown; giving those a 2-minute grace window would be a
+-- real regression, not a resilience improvement.
+-- ---------------------------------------------------------------------------
+local OFFLINE_MODE_GRACE_MS = 120000 -- 2 minutes
+local OFFLINE_BAN_QUEUE_MAX = 200 -- drop oldest rather than grow unbounded during a long outage
+local offlineModeActive = false
+local offlineModeDeadline = 0
+local offlineModeAnnounced = false
+local pendingOfflineBans = {}
+
+local function queueOfflineBan(record)
+    if #pendingOfflineBans >= OFFLINE_BAN_QUEUE_MAX then
+        table.remove(pendingOfflineBans, 1)
+    end
+    pendingOfflineBans[#pendingOfflineBans + 1] = record
+end
+
+-- Replays every queued offline ban through the same single-ban ingress path a live ban already
+-- uses - no new ingress-api endpoint needed. A record that fails to upload (connection drops again
+-- mid-flush) goes back on the queue instead of being dropped.
+local function flushOfflineBanQueue()
+    if #pendingOfflineBans == 0 then return end
+    local queue = pendingOfflineBans
+    pendingOfflineBans = {}
+    logWarn(('Uploading %d ban(s) queued during offline mode...'):format(#queue))
+    for _, record in ipairs(queue) do
+        local encodeOk, payload = pcall(json.encode, record)
+        if encodeOk then
+            local result = callIngress(function(banJson, requestId)
+                ingress():wailsReportBan(banJson, requestId)
+            end, 12000, payload)
+            if result.ok then
+                logOk(('queued offline ban uploaded: %s | %s'):format(tostring(record.playerName), tostring(record.reason)))
+            else
+                logDev('failed to upload queued offline ban, re-queueing: ' .. tostring(result.error or 'unknown error'))
+                pendingOfflineBans[#pendingOfflineBans + 1] = record
+            end
+        else
+            logDev('failed to encode queued offline ban, dropping it: ' .. tostring(payload))
+        end
+    end
+end
+
+-- Soft counterpart to lockProtectionGate for a transient connectivity loss during an already-open
+-- session. If the gate is already closed (or was never opened - e.g. still starting up), there is
+-- no session continuity worth preserving, so this just defers straight to the hard lockdown.
+local function enterOfflineModeOrLockGate(reason)
+    if not protectionGateOpen then
+        lockProtectionGate(reason)
+        return
+    end
+
+    local now = GetGameTimer()
+    if not offlineModeActive then
+        offlineModeActive = true
+        offlineModeDeadline = now + OFFLINE_MODE_GRACE_MS
+        offlineModeAnnounced = false
+    end
+
+    if not offlineModeAnnounced then
+        offlineModeAnnounced = true
+        logWarn(('Protection gate connection lost (%s) - entering offline mode for up to %ds before dropping players.'):format(
+            tostring(reason), math.floor(OFFLINE_MODE_GRACE_MS / 1000)
+        ))
+    end
+
+    if now >= offlineModeDeadline then
+        offlineModeActive = false
+        lockProtectionGate(reason)
+    end
+end
+
 -- The ACE query natives return false on some current FXServer builds even when the matching
 -- resource ACE is loaded. Probe the capability itself instead: this restricted no-op command can
 -- only reach its handler when ExecuteCommand is authorized for this resource. The per-boot token
@@ -373,7 +464,7 @@ end
 -- ---------------------------------------------------------------------------
 local function heartbeat()
     if not ingress():wailsIsConnected() then
-        lockProtectionGate('license server connection lost')
+        enterOfflineModeOrLockGate('license server connection lost')
         if not connect() then return end
         refreshBanList()
     elseif not protectionGateOpen then
@@ -396,7 +487,7 @@ local function heartbeat()
 
     if not result.ok then
         logDev('heartbeat failed: ' .. tostring(result.error or 'unknown error'))
-        lockProtectionGate('license server heartbeat failed')
+        enterOfflineModeOrLockGate('license server heartbeat failed')
     end
 end
 
@@ -1004,7 +1095,7 @@ end
 -- everyone because one round-trip failed).
 refreshBanList = function()
     if not ingress():wailsIsConnected() then
-        lockProtectionGate('license server connection lost')
+        enterOfflineModeOrLockGate('license server connection lost')
         return false
     end
 
@@ -1040,7 +1131,14 @@ refreshBanList = function()
 
     bannedIdentifiers = set
     banListLoaded = true
+    -- Confirmed back: a fresh ban list is the strongest "the connection is genuinely healthy again"
+    -- signal available, same one openProtectionGate already relied on before offline mode existed.
+    if offlineModeActive then
+        offlineModeActive = false
+        logOk('Connection restored - exiting offline mode.')
+    end
     openProtectionGate()
+    flushOfflineBanQueue()
     logDev(('ban list refreshed: %d banned identifiers'):format(count))
     return true
 end
@@ -1714,14 +1812,39 @@ local function reportAndBanPlayer(src, detectionType, reason, dropIfOffline)
     if banInProgress[src] then return end
     banInProgress[src] = true
 
-    if not ingress():wailsIsConnected() then
-        -- Guaranteed-ban signals (tamper/bootstrap) still remove the player even when the ban
-        -- record can't be stored, so a compromised client is never left connected and unmonitored.
-        if dropIfOffline then
-            -- detectionType, never reason: the kicked player is the one person who most benefits
-            -- from NOT reading exactly what tripped detection off their own kick screen.
-            DropPlayer(src, ('Wails Anticheat: %s'):format(detectionType))
+    local identifiers = {}
+    local identifierValues = {}
+    for _, id in ipairs(GetPlayerIdentifiers(src)) do
+        identifierValues[#identifierValues + 1] = id
+        local idType = id:match('^(%a+):')
+        local mapped = idType and IDENTIFIER_TYPE_MAP[idType]
+        if mapped then
+            table.insert(identifiers, { type = mapped, value = id })
         end
+    end
+
+    local playerName = GetPlayerName(src) or ('#' .. src)
+    local playerLicense = GetPlayerIdentifierByType(src, 'license') or ('unknown:' .. src)
+
+    if not ingress():wailsIsConnected() then
+        -- Offline mode (see enterOfflineModeOrLockGate/OFFLINE_MODE_GRACE_MS above): enforced
+        -- locally right away regardless of dropIfOffline - kicked and cached in bannedIdentifiers,
+        -- exactly like a normal ban - and queued for upload the moment the connection returns.
+        -- Previously a non-guaranteed ban (dropIfOffline=false) did nothing at all here, and even a
+        -- guaranteed one just kicked without ever being recorded anywhere.
+        for _, id in ipairs(identifierValues) do bannedIdentifiers[id] = { category = detectionType } end
+        queueOfflineBan({
+            playerLicense = playerLicense,
+            playerName = playerName,
+            identifiers = identifiers,
+            reason = reason,
+            detectionType = detectionType,
+            ruleVersion = WAILS_VERSION,
+        })
+        log(('^1BANNED (offline, queued)^7 %s ^8|^7 %s'):format(playerName, reason))
+        -- detectionType, never reason: the kicked player is the one person who most benefits
+        -- from NOT reading exactly what tripped detection off their own kick screen.
+        DropPlayer(src, ('Wails Anticheat: %s'):format(detectionType))
         banInProgress[src] = nil
         return
     end
@@ -1740,21 +1863,8 @@ local function reportAndBanPlayer(src, detectionType, reason, dropIfOffline)
         evidence = requestBanEvidence(src, detectionType, reason)
     end
 
-    local identifiers = {}
-    local identifierValues = {}
-    for _, id in ipairs(GetPlayerIdentifiers(src)) do
-        identifierValues[#identifierValues + 1] = id
-        local idType = id:match('^(%a+):')
-        local mapped = idType and IDENTIFIER_TYPE_MAP[idType]
-        if mapped then
-            table.insert(identifiers, { type = mapped, value = id })
-        end
-    end
-
-    local playerName = GetPlayerName(src) or ('#' .. src)
-
     local encodeOk, payload = pcall(json.encode, {
-        playerLicense = GetPlayerIdentifierByType(src, 'license') or ('unknown:' .. src),
+        playerLicense = playerLicense,
         playerName = playerName,
         identifiers = identifiers,
         reason = reason,

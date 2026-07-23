@@ -227,7 +227,73 @@ assert.ok(
   banPipeline.indexOf("if enforcedTamperImmediately then") < banPipeline.indexOf("local result = callIngress("),
   "tamper enforcement must happen before the ingress round-trip",
 );
-assert.match(server, /TRANSPORT_INIT_TIMEOUT_MS = 60000/);
+// Offline mode (2026-07-23): a transient connectivity loss during an already-open session gets a
+// grace window (enterOfflineModeOrLockGate) instead of the immediate hard lockdown
+// (lockProtectionGate) - but only for genuine connectivity blips. Security/config issues must keep
+// going straight to the hard lockdown, so both directions are locked in here.
+assert.match(server, /local OFFLINE_MODE_GRACE_MS = 120000/);
+const offlineModeBlock = blockBetween(
+  server,
+  "local function enterOfflineModeOrLockGate(reason)",
+  "-- The ACE query natives return false",
+);
+assert.match(
+  offlineModeBlock,
+  /if not protectionGateOpen then\s*\n\s*lockProtectionGate\(reason\)\s*\n\s*return\s*\n\s*end/,
+  "enterOfflineModeOrLockGate must fall back to the hard lockdown when there is no open session to preserve",
+);
+assert.match(offlineModeBlock, /now >= offlineModeDeadline/);
+assert.ok(
+  (() => {
+    const idx = offlineModeBlock.lastIndexOf("if now >= offlineModeDeadline then");
+    return idx !== -1 && offlineModeBlock.indexOf("lockProtectionGate(reason)", idx) > idx;
+  })(),
+  "offline mode must still escalate to the hard lockdown once the grace window elapses",
+);
+// Connectivity-loss triggers use the soft entry point...
+for (const snippet of [
+  "enterOfflineModeOrLockGate('license server connection lost')",
+  "enterOfflineModeOrLockGate('license server heartbeat failed')",
+]) {
+  assert.ok(server.includes(snippet), `expected connectivity-loss trigger to use offline mode: ${snippet}`);
+}
+assert.equal(
+  server.split("enterOfflineModeOrLockGate('license server connection lost')").length - 1,
+  2,
+  "both connection-lost call sites (heartbeat + refreshBanList) must use offline mode",
+);
+// ...security/config triggers must NOT be softened by offline mode.
+for (const snippet of [
+  "lockProtectionGate('required server.cfg permissions are missing')",
+  "lockProtectionGate('server tamper: ' .. reason)",
+  "lockProtectionGate('license server is unavailable')",
+]) {
+  assert.ok(server.includes(snippet), `expected hard lockdown to remain for: ${snippet}`);
+}
+// A ban that lands while offline is enforced locally and queued, not silently dropped or just
+// kicked-with-no-record like before this change.
+const offlineBanBlock = blockBetween(
+  server,
+  "if not ingress():wailsIsConnected() then",
+  "-- Isolation happens before evidence collection",
+);
+assert.match(offlineBanBlock, /bannedIdentifiers\[id\] = \{ category = detectionType \}/);
+assert.match(offlineBanBlock, /queueOfflineBan\(\{/);
+assert.match(offlineBanBlock, /DropPlayer\(src, \('Wails Anticheat: %s'\):format\(detectionType\)\)/);
+assert.ok(
+  !/if dropIfOffline then/.test(offlineBanBlock),
+  "offline enforcement must be unconditional, not gated behind dropIfOffline (that flag only matters once ingress is reachable)",
+);
+// Reconnect must flush the queued bans and clear offline mode as part of the same confirmed-back
+// signal openProtectionGate already relies on.
+const refreshBanListSuccessTail = blockBetween(server, "bannedIdentifiers = set", "return true");
+assert.match(refreshBanListSuccessTail, /openProtectionGate\(\)/);
+assert.match(refreshBanListSuccessTail, /flushOfflineBanQueue\(\)/);
+assert.ok(
+  refreshBanListSuccessTail.indexOf("openProtectionGate()") < refreshBanListSuccessTail.indexOf("flushOfflineBanQueue()"),
+  "the gate should be confirmed open again before replaying queued offline bans",
+);
+
 assert.match(server, /if not state\.banning and not state\.ready then/);
 assert.match(server, /Secure transport could not initialize/);
 assert.match(server, /secure transport ready for/);

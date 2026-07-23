@@ -711,6 +711,28 @@ KEINE Vertrauensgrenze – der Client kennt sein eigenes Token). Die Härtung si
   erzwingt inzwischen strukturell die Signatur `publishLicenseEvent(licenseId, type, data)` und
   baut den Envelope selbst; ein künftiger Handler kann client-kontrollierte Daten dadurch nicht
   mehr in den Routing-Slot spreaden.
+- **Offline Mode (2026-07-23, User-Design, `server.lua`).** Ein Ingress-Verbindungsverlust während
+  einer bereits laufenden Session (Heartbeat-Fehlschlag, Socket-Drop) führt nicht mehr sofort zum
+  harten `lockProtectionGate` (kickt alle Spieler, sperrt neue Joins), sondern zuerst zu bis zu
+  `OFFLINE_MODE_GRACE_MS` (2 Minuten) Gnadenfrist über `enterOfflineModeOrLockGate`. `protectionGateOpen`
+  bleibt dabei bewusst `true`: bereits verbundene Spieler spielen unbehelligt weiter, und
+  `playerConnecting`/`playerJoining`s eigener, unveränderter `ingress():wailsIsConnected()`-Check
+  blockt neue Joins weiterhin korrekt, solange die Verbindung tatsächlich unten ist — Offline Mode
+  ändert nur, ob bestehende Spieler gekickt werden, nicht ob neue reinkommen. Ein Ban, der während
+  dieses Fensters passiert (z.B. ein Tamper-/Bootstrap-Signal), wird sofort lokal durchgesetzt
+  (gekickt + in `bannedIdentifiers` gecacht, exakt wie ein normaler Ban) und über `queueOfflineBan`
+  gepuffert statt verloren zu gehen — vorher tat ein nicht-garantierter Ban (`dropIfOffline=false`)
+  bei fehlender Verbindung gar nichts, und selbst ein garantierter wurde nie irgendwo festgehalten.
+  Kommt die Verbindung innerhalb der 2 Minuten zurück (erkannt am selben `refreshBanList`-Erfolg, der
+  auch `openProtectionGate()` auslöst), wird die Queue per `flushOfflineBanQueue()` über denselben
+  bestehenden Einzel-Ban-Ingress-Pfad nachgereicht (kein neuer ingress-api-Endpunkt nötig) — kein
+  eigenständiger Batch-Upload, jeder gepufferte Ban geht als eigener `wailsReportBan`-Call raus.
+  Läuft die Frist ab, ohne dass die Verbindung zurückkommt, greift exakt das alte Verhalten (harter
+  Lockdown, alle Spieler gekickt). Bewusst NICHT an jeden `lockProtectionGate`-Aufrufer angehängt:
+  fehlende `server.cfg`-Permissions (Start-Konfigurationsproblem) und Server-Tamper-Erkennung
+  (`reportServerTamper`, Anti-Crack gegen den Lizenzinhaber selbst) bleiben harte Sofort-Lockdowns —
+  eine 2-Minuten-Gnadenfrist wäre dort eine echte Sicherheitsregression, keine Resilienz-Verbesserung.
+  Regressionstests dafür in `npm run test:security` (Soft- vs. Hart-Pfade, Queue-vor-Flush-Reihenfolge).
 
 ## Ban-/Log-Detail nur für Panel-Admins (Stand 2026-07-22)
 
