@@ -257,27 +257,49 @@ for (const name of protectedExecNames) {
   );
 }
 
+// Detection #1 gap closed (second adversarial review pass, 2026-07-24): short_src == '?' used to
+// only reject when ALSO paired with source == '=?' AND a present info2.name; anything short_src=='?'
+// that didn't match those two extra conditions fell through to the later early-exit and was
+// auto-trusted. Detection #1 must now be the sole, unconditional authority on short_src=='?', and
+// the later early-exit must no longer carve that case out for itself.
+const detection1CodeBlock = blockBetween(
+  nativeExecBlock,
+  "if info.short_src == '?' then",
+  "-- DETECTION #1.3-#1.6",
+);
+assert.match(detection1CodeBlock, /return false, 'exec#1:' \.\. funcName\s*\n\s*end/);
+assert.doesNotMatch(detection1CodeBlock, /source == '=\?'/, "detection #1 must reject on short_src=='?' alone, not require source=='=?' too");
+assert.doesNotMatch(detection1CodeBlock, /info2\.name/, "detection #1 must reject on short_src=='?' alone, not require info2.name too");
+const laterEarlyExitBlock = blockBetween(nativeExecBlock, "-- DETECTION #1.3-#1.6", "-- Function-boundary validation");
+assert.doesNotMatch(
+  laterEarlyExitBlock,
+  /info\.short_src == '\?'/,
+  "the later early-exit must not auto-trust short_src=='?' - detection #1 above already owns that case exclusively",
+);
+assert.match(laterEarlyExitBlock, /if info\.short_src:sub\(1, CITIZEN_PREFIX_LEN\) == CITIZEN_PREFIX then/);
+
 // Cache safety valve (rework 2026-07-23): bounded iteration, never walks past the cap.
 assert.match(nativeExecBlock, /local UNBOUNDED_CACHE_SAFETY_CAP = 5000/);
 assert.match(nativeExecBlock, /local function clearCacheIfOversized\(cache\)/);
 assert.match(nativeExecBlock, /clearCacheIfOversized\(siteValidityCache\)/);
 assert.match(nativeExecBlock, /clearCacheIfOversized\(activeLinesCache\)/);
 
-// load()/loadstring() chunkname-spoofing fix (adversarial self-review 2026-07-23): a chunk loaded
-// with a chunkname claiming to be this resource's own file must be rejected outright, not trusted
-// just because the string SHAPE looks like a real "@resource/file" source - getResourceAndFileNamesOfSource
-// can't otherwise tell a genuinely loaded file from a spoofed chunkname.
-assert.match(nativeExecBlock, /local function isSpoofedOwnResourceChunkname\(chunkname\)/);
-assert.match(nativeExecBlock, /return resource == resourceName/);
+// load()/loadstring() chunkname-spoofing fix (adversarial self-review 2026-07-23, generalized
+// 2026-07-24): a chunk loaded with a chunkname resolving to ANY real "@resource/file" shape must be
+// rejected outright, not just one claiming to be Wails' own file - nothing legitimate in this
+// resource ever calls load()/loadstring() at all, so there's no reason to allow spoofing ANY
+// resource's path, not only this one's.
+assert.match(nativeExecBlock, /local function isSpoofedResourceChunkname\(chunkname\)/);
+assert.match(nativeExecBlock, /return not loadCall and resource ~= nil/);
 const protectLoadBlock = blockBetween(
   nativeExecBlock,
   "local function protectLoadFunction(name)",
   "protectLoadFunction('load')",
 );
-assert.match(protectLoadBlock, /if isSpoofedOwnResourceChunkname\(chunkname\) then/);
+assert.match(protectLoadBlock, /if isSpoofedResourceChunkname\(chunkname\) then/);
 assert.match(protectLoadBlock, /return nil, 'blocked'/);
 assert.ok(
-  protectLoadBlock.indexOf("if isSpoofedOwnResourceChunkname(chunkname) then") <
+  protectLoadBlock.indexOf("if isSpoofedResourceChunkname(chunkname) then") <
     protectLoadBlock.lastIndexOf("return original(chunk, chunkname, ...)"),
   "the spoofed-chunkname check must run before a load()/loadstring() call is ever allowed through",
 );
@@ -286,6 +308,32 @@ assert.ok(
 assert.match(protectLoadBlock, /nativeSnapshot\[name\] = wrapper/);
 assert.match(nativeExecBlock, /protectLoadFunction\('load'\)/);
 assert.match(nativeExecBlock, /protectLoadFunction\('loadstring'\)/);
+
+// Citizen.InvokeNative fix (fourth adversarial review pass, 2026-07-24): a bare 'InvokeNative'
+// global doesn't exist to wrap (server.lua already treats Citizen.InvokeNative, a table member, as
+// the real low-level native-dispatch mechanism for its own debug-tool detection) - the removed
+// PROTECTED_EXEC_NATIVES entry was a silent no-op. Every named native the other wrappers protect is
+// underneath a thin wrapper around this exact member, so leaving it unwrapped would let
+// Citizen.InvokeNative(rawHash, ...) skip all of them at once.
+assert.doesNotMatch(protectedExecNativesTable, /'InvokeNative'/, "the no-op bare-global entry must stay removed - see protectCitizenNative instead");
+const protectCitizenBlock = blockBetween(
+  nativeExecBlock,
+  "local function protectCitizenNative(name)",
+  "protectCitizenNative('InvokeNative')",
+);
+assert.match(protectCitizenBlock, /local citizenTable = nativeSnapshot\.Citizen/);
+assert.match(protectCitizenBlock, /local callOk, isValid, reason = trustedPcall\(validateNativeCallStack, name, stacks, 0\)/);
+assert.match(protectCitizenBlock, /citizenTable\[name\] = wrapper/);
+assert.ok(
+  !nativeExecBlock.includes("nativeSnapshot.Citizen = ") && !nativeExecBlock.includes("nativeSnapshot['Citizen'] ="),
+  "must only wrap the InvokeNative member, never replace the whole Citizen table reference",
+);
+// Only InvokeNative gets wrapped - Citizen.Await/SetTimeout/CreateThread/etc. must stay untouched
+// (same hot-path reasoning as pcall/CreateThread/load being excluded from PROTECTED_EXEC_NATIVES).
+assert.ok(
+  nativeExecBlock.split("protectCitizenNative('").length - 1 === 1,
+  "only Citizen.InvokeNative should be wrapped via protectCitizenNative - wrapping other Citizen members risks the same hot-path blast radius already rejected for pcall/CreateThread/load",
+);
 
 // loadCall auto-pass fix (found during adversarial self-review 2026-07-23, fixed 2026-07-24): a
 // caller whose own containing function comes from an anonymous/dynamically-loaded chunk (no real

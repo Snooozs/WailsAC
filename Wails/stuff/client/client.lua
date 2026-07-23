@@ -836,8 +836,17 @@ local function initNativeExecValidation()
             return false, 'exec#3:' .. funcName
         end
 
-        -- DETECTION #1: unknown/"Macho"-style injected source.
-        if info.short_src == '?' and info.source == '=?' and info2.name then
+        -- DETECTION #1: unknown/undeterminable source ("Macho"-style injection). short_src == '?'
+        -- means Lua could not resolve ANY source info for this call - by construction that should
+        -- never legitimately happen for one of the natives this file wraps (Wails' own code never
+        -- calls any of them - confirmed by scanning the whole file for bare call sites). Found
+        -- during a second adversarial review pass (2026-07-24): this used to only reject when
+        -- source == '=?' AND info2.name was present too (ported verbatim from the original); a
+        -- short_src=='?' call that didn't also match those two extra conditions fell through to the
+        -- later early-exit below and was auto-trusted. Closed by making short_src=='?' alone
+        -- sufficient here, and removing it from that later early-exit (which now only carves out
+        -- genuinely trustworthy citizen:/ sources, not "unknown for any reason").
+        if info.short_src == '?' then
             return false, 'exec#1:' .. funcName
         end
 
@@ -873,7 +882,9 @@ local function initNativeExecValidation()
             end
         end
 
-        if info.short_src == '?' or info.short_src:sub(1, CITIZEN_PREFIX_LEN) == CITIZEN_PREFIX then
+        -- short_src == '?' is deliberately NOT carved out here anymore - detection #1 above is now
+        -- the sole authority on that case and already returned false for it if reached this far.
+        if info.short_src:sub(1, CITIZEN_PREFIX_LEN) == CITIZEN_PREFIX then
             return true
         end
 
@@ -1005,9 +1016,18 @@ local function initNativeExecValidation()
     -- down). Routing that hot, mission-critical path through a validator still this freshly-written
     -- is a worse trade than losing native-exec stack validation for this one native; the existing
     -- protectedGlobalFunctions watchdog already covers "is the reference still correct" for it.
+    -- 'InvokeNative' (bare global) deliberately NOT here (removed 2026-07-24, fourth adversarial
+    -- review pass) - it was a no-op. The real low-level native-dispatch mechanism underneath every
+    -- named native is Citizen.InvokeNative (a table member, not a bare global) - confirmed via
+    -- existing precedent in server.lua, which already treats Citizen.InvokeNative as the trusted
+    -- reference for its own debug-tool detection. protectNative's own safety guard
+    -- (`if type(original) ~= 'function' then return end`) meant wrapping the nonexistent bare
+    -- global silently did nothing, giving a false sense of coverage. See protectCitizenNative below
+    -- for the real fix - closes what would otherwise be a near-total bypass of every native this
+    -- file wraps (Citizen.InvokeNative(rawHash, ...) skips every one of these named wrappers).
     local PROTECTED_EXEC_NATIVES = {
         'TriggerEvent', 'TriggerLatentServerEvent', 'RegisterCommand',
-        'InvokeNative', 'RenderScriptCams',
+        'RenderScriptCams',
         'SetEntityCoords', 'SetEntityCoordsNoOffset', 'SetPedCoordsKeepVehicle', 'SetPedIntoVehicle',
         'TaskWarpPedIntoVehicle', 'SetEntityHealth', 'SetEntityProofs', 'SetEntityCanBeDamaged',
         'SetPlayerInvincible', 'SetEntityInvincible', 'SetEntityVisible',
@@ -1020,27 +1040,34 @@ local function initNativeExecValidation()
     end
 
     -- Closes a load()/loadstring() chunkname-spoofing bypass found during adversarial self-review
-    -- 2026-07-23. Lua's load(chunk, chunkname) lets the CALLER pick an arbitrary chunkname string.
-    -- A chunk loaded as load(payload, "@Wails/stuff/client.lua") reports through debug.getinfo
-    -- exactly as if it were genuinely part of this resource's real file - getResourceAndFileNamesOfSource
-    -- only checks the STRING SHAPE of a source (starts with '@', has a '/'), it has no way to tell
-    -- "genuinely loaded by the resource system" from "load()'d with a spoofed name". A careful
-    -- attacker could even align their payload's own line layout with real matching content in the
-    -- genuine file to slip past the source-content cross-check (isCallSiteValid/validateActiveLines)
-    -- too - that check is real-content-aware, but it trusts the reported source/line as ground
-    -- truth, which is exactly what a spoofed chunkname fakes. There is no legitimate reason ANY
-    -- code would ever load() a dynamic chunk claiming to originate from Wails' own resource path,
-    -- so this closes the vector by rejecting that specific chunkname shape outright, rather than
-    -- trying to out-guess arbitrarily crafted payload content.
+    -- 2026-07-23, generalized during a third pass 2026-07-24. Lua's load(chunk, chunkname) lets the
+    -- CALLER pick an arbitrary chunkname string. A chunk loaded as
+    -- load(payload, "@Wails/stuff/client.lua") reports through debug.getinfo exactly as if it were
+    -- genuinely part of this resource's real file - getResourceAndFileNamesOfSource only checks the
+    -- STRING SHAPE of a source (starts with '@', has a '/'), it has no way to tell "genuinely loaded
+    -- by the resource system" from "load()'d with a spoofed name". A careful attacker could even
+    -- align their payload's own line layout with real matching content in the genuine file to slip
+    -- past the source-content cross-check (isCallSiteValid/validateActiveLines) too - that check is
+    -- real-content-aware, but it trusts the reported source/line as ground truth, which is exactly
+    -- what a spoofed chunkname fakes.
+    --
+    -- Originally this only rejected a chunkname claiming to be Wails' OWN resource path - too narrow:
+    -- nothing stopped load(payload, "@some_other_running_resource/file.lua") from spoofing a
+    -- DIFFERENT, actually-running resource's real file instead, which still sails through the exact
+    -- same content-cross-check gap for that other resource's files. Confirmed via the same bare-call
+    -- scan used for the wrapped-native list (see PROTECTED_EXEC_NATIVES above): Wails' own code never
+    -- calls load()/loadstring() anywhere, for anything - so there is no legitimate reason ANY code
+    -- running in this resource would ever need a chunkname resolving to ANY real resource file, not
+    -- just Wails' own. Reject the whole shape instead of just the one narrower case.
     --
     -- nativeSnapshot[name] is updated (not just the raw global) so the EXISTING invoker watchdog
     -- above - which restores protectedGlobalFunctions entries back to nativeSnapshot[name] every
     -- tick - defends this wrapper too, instead of fighting it back to the original unwrapped
     -- load/loadstring on its next 1s tick. Reuses that mechanism rather than adding a second one.
-    local function isSpoofedOwnResourceChunkname(chunkname)
+    local function isSpoofedResourceChunkname(chunkname)
         if trustedType(chunkname) ~= 'string' then return false end
-        local resource = getResourceAndFileNamesOfSource(chunkname)
-        return resource == resourceName
+        local resource, _, loadCall = getResourceAndFileNamesOfSource(chunkname)
+        return not loadCall and resource ~= nil
     end
 
     local function protectLoadFunction(name)
@@ -1048,7 +1075,7 @@ local function initNativeExecValidation()
         if trustedType(original) ~= 'function' then return end -- not present on this build (e.g. loadstring on Lua 5.4), skip
 
         local wrapper = function(chunk, chunkname, ...)
-            if isSpoofedOwnResourceChunkname(chunkname) then
+            if isSpoofedResourceChunkname(chunkname) then
                 if reportTamper then reportTamper('native-exec', 'load-chunkname-spoof:' .. name) end
                 return nil, 'blocked'
             end
@@ -1061,6 +1088,48 @@ local function initNativeExecValidation()
 
     protectLoadFunction('load')
     protectLoadFunction('loadstring')
+
+    -- Citizen.InvokeNative closes the gap left by the removed bare-global 'InvokeNative' entry
+    -- above (fourth adversarial review pass, 2026-07-24): every named native wrapped by
+    -- protectNative (SetEntityHealth, CreateVehicle, ...) is, underneath, a thin wrapper around
+    -- this exact table member - calling it directly with a raw native hash skips every one of
+    -- those 28 named wrappers entirely, since none of them is the actual call path. funcName is
+    -- the literal string 'InvokeNative' for validation purposes (matching how it would appear in
+    -- real source), not the specific native hash being invoked - there is no practical hash->name
+    -- table to validate against a specific target native, and this resource has no legitimate
+    -- reason to call this at all (confirmed: no bare Citizen.InvokeNative call site anywhere in
+    -- this file), so validating the CALLER's shape is the same protection the other 28 wrappers
+    -- already provide for their own natives.
+    --
+    -- Deliberately narrower than it sounds: only this ONE member is wrapped, not the whole Citizen
+    -- table (Citizen.Await/SetTimeout/CreateThread/etc. stay completely untouched - those ARE used
+    -- constantly, both by this file and by CitizenFX's own internals, and routing them through this
+    -- validator would be the same hot-path risk already rejected for pcall/CreateThread/load
+    -- above). Citizen itself is intentionally not deep-frozen (not in DEEP_FREEZE_TABLE_NAMES - a
+    -- dynamic FXServer framework table, same reasoning as Entity/Player/GlobalState), so this can
+    -- only ever be a targeted member wrap, never a full-table guarantee.
+    local function protectCitizenNative(name)
+        local citizenTable = nativeSnapshot.Citizen
+        if trustedType(citizenTable) ~= 'table' then return end
+        local original = citizenTable[name]
+        if trustedType(original) ~= 'function' then return end
+
+        local wrapper = function(...)
+            local stacks = gatherStack(2)
+            local callOk, isValid, reason = trustedPcall(validateNativeCallStack, name, stacks, 0)
+            if not callOk or not isValid then
+                if reportTamper then
+                    reportTamper('native-exec', callOk and (reason or name) or ('exec-error:' .. name))
+                end
+                return
+            end
+            return original(...)
+        end
+
+        citizenTable[name] = wrapper
+    end
+
+    protectCitizenNative('InvokeNative')
 
     -- Cheap safety valve for siteValidityCache/activeLinesCache (see their declaration above for
     -- why unbounded growth isn't realistically reachable here - this is defense-in-depth, not a
