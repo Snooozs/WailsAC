@@ -385,6 +385,700 @@ Native.CreateThread(function()
 end)
 
 -- ----------------------------------------------------------------------------
+-- [1b/4] Native-call stack validation ("IsValidExecution", ported 2026-07-23 from the pre-rewrite
+-- project's stuff/include.lua + stuff/client/main.lua — user-directed first-pass 1:1 port, meant to
+-- be reworked afterward, not a final design). Different failure mode than the invoker/watchdog
+-- above: that protects WHETHER a captured reference is still the expected one; this validates WHO
+-- is actually calling a curated set of natives Wails' own code has no legitimate reason to ever
+-- call (SetEntityHealth, CreateVehicle, CreatePed, SetPlayerInvincible, ...) by walking the Lua call
+-- stack (debug.getinfo) and cross-checking it against the ACTUAL source file content on disk for
+-- this resource — a call whose reported stack/line doesn't match real, unmodified source is treated
+-- as injected code executing inside Wails' own environment. Same threat model as the boot invoker
+-- above (code running inside Wails' own Lua VM that isn't Wails' own legitimate script), NOT a
+-- player's own native-level mod menu below the Lua VM — that remains only reachable by
+-- server-authoritative cross-checking (see the server file's live-state section).
+--
+-- ADAPTATIONS FROM THE ORIGINAL (disclosed, not silent):
+-- - No LPH_* Luraph macros — this project applies Luraph as a whole-file build step, not via
+--   source-level hint macros (see CLAUDE.md "Build & Obfuscation").
+-- - No Configuration.Beta.AntiUnisolatedInjection/IgnoredExecutionPatterns gate — there is no
+--   GlobalState-based config channel in this project (config arrives via wails:init); this runs
+--   unconditionally, matching how the existing bootstrap/native-tamper signals are never optional.
+-- - Collapsed the original two-layer design (a shared include.lua stack-gathers, then calls across
+--   an exports() boundary into main.lua's validator) into one direct function call — this project
+--   is a single fused chunk, so the cross-resource export boundary the original needed doesn't
+--   apply. Stack-depth offsets were re-derived for this shallower call shape, not copied verbatim
+--   (the original's exact numbers are structurally tied to its extra indirection layer).
+-- - Reports through the existing reportTamper()/flushTamperReport() aggregate pipeline
+--   (wails:nativeTampered) instead of the original's separate Wails.DetectPlayer/AntiCrack.BlackList
+--   path — this project doesn't have that pipeline, and this is the same signal category as every
+--   other invoker finding above.
+-- - Detection #8 (tamper-checks the original's own include.lua at a hardcoded line) dropped
+--   outright — the file structure it defended doesn't exist in this fused-chunk layout.
+-- - Native list trimmed to the concrete, unambiguous ones from the original (entity/ped/vehicle/
+--   object manipulation natives, plus TriggerEvent/TriggerServerEvent/RegisterCommand/InvokeNative/
+--   RenderScriptCams). Deliberately NOT wrapping pcall/xpcall/CreateThread/load: those are both
+--   extremely hot-path (called constantly, including by this project's own Native.pcall/
+--   Native.CreateThread-based code and by whatever gameplay detections get added to this file later
+--   per CLAUDE.md) and structurally risky to self-wrap (this validator's own internals must never
+--   go through a wrapped primitive they themselves gate, or every call recurses into itself).
+--   Revisit if the rework pass wants them back with real profiling data.
+-- - Its own dedicated periodic re-assert loop for the newly wrapped native slots, separate from the
+--   invoker watchdog above — keeps this addition self-contained for the rework pass instead of
+--   threading new state through the existing, already-dense watchdog body.
+--
+-- KNOWN FRAGILITY, CARRIED OVER ON PURPOSE (see the code-review discussion this was ported from):
+-- SCHEDULER_CALL_PATTERNS below hard-codes exact line numbers inside FXServer's OWN internal
+-- scheduler.lua/deferred.lua. A Cfx.re artifact update that shifts those lines will silently start
+-- rejecting legitimate calls that route through them. This is the single biggest reason this is
+-- explicitly a first pass, not the final design.
+-- ----------------------------------------------------------------------------
+
+-- Wrapped in a real function (not a plain do...end block): a bare `return` inside a do...end block
+-- doesn't exit just that block, it exits the enclosing function/chunk - since this sits directly at
+-- the top level of the file, an early `return` in a plain do...end would have silently aborted
+-- everything after it (sections [2/3]/[3/3]/native-watch included). Caught in review before deploy.
+local function initNativeExecValidation()
+    local trustedDebugGetInfo = nativeSnapshot.debug and nativeSnapshot.debug.getinfo
+    local trustedIpairs = nativeSnapshot.ipairs
+    local trustedPairs = nativeSnapshot.pairs
+    local trustedStringFind = nativeSnapshot.string.find
+    local trustedStringMatch = nativeSnapshot.string.match
+    local trustedStringGsub = nativeSnapshot.string.gsub
+    local trustedTableInsert = nativeSnapshot.table.insert
+    local trustedTableRemove = nativeSnapshot.table.remove
+    local trustedLoadResourceFile = protectedDynamicFunctions.LoadResourceFile
+    local trustedGetResourceState = protectedDynamicFunctions.GetResourceState
+
+    if not (trustedDebugGetInfo and trustedLoadResourceFile and trustedGetResourceState) then
+        -- Missing on this build (e.g. an unexpected FXServer artifact) - fail closed on THIS
+        -- feature only (skip wrapping) rather than risk half-built validation state elsewhere.
+        return
+    end
+
+    local ok, resourceName = trustedPcall(GetCurrentResourceName)
+    if not ok or trustedType(resourceName) ~= 'string' then return end
+
+    local CITIZEN_PREFIX = 'citizen:/scripting/lua/'
+    local CITIZEN_PREFIX_LEN = #CITIZEN_PREFIX
+
+    -- Ported verbatim from the original's schedulerExecution table - see the fragility note above.
+    local SCHEDULER_CALL_PATTERNS = {
+        ['citizen:/scripting/lua/scheduler.lua'] = {
+            ['getupvalue:213'] = true, ['getupvalue:225'] = true, ['xpcall:483'] = true,
+            ['pcall:718'] = true, ['TriggerEvent:708'] = true, ['ref:484'] = true,
+            ['nil:484'] = true, ['handler:172'] = true, ['nil:172'] = true, ['nil:67'] = true,
+            ['fn:67'] = true, ['wrap:71'] = true, ['nil:574'] = true, ['nil:576'] = true,
+            ['cbHandler:784'] = true, ['cbHandler:797'] = true, ['error:713'] = true,
+        },
+        ['citizen:/scripting/lua/deferred.lua'] = {
+            ['pcall:40'] = true, ['pcall:75'] = true, ['pcall:77'] = true, ['pcall:93'] = true,
+            ['pcall:130'] = true, ['promise:65'] = true, ['promise:96'] = true,
+            ['nonpromisecb:56'] = true, ['fire:111'] = true, ['nil:21'] = true, ['nil:75'] = true,
+            ['nil:23'] = true, ['nil:142'] = true, ['nil:144'] = true, ['finish:101'] = true,
+        },
+        ['citizen:/scripting/lua/graph.lua'] = {},
+        ['citizen:/scripting/lua/natives_loader.lua'] = {},
+        ['citizen:/scripting/lua/json.lua'] = {},
+        ['citizen:/scripting/lua/MessagePack.lua'] = {},
+    }
+
+    local BLACKLISTED_SOURCES = { ['[string ""]'] = true }
+    local FUNCTION_START_TERMS = { 'function', 'CreateThread', 'SetTimeout', 'AddEventHandler' }
+
+    -- ----- caches (same shape as the original: hash-free string keys here for auditability, a
+    -- perf-only difference from the original's numeric hash - see the file's own header note) -----
+    -- siteValidityCache/activeLinesCache aren't LRU-tracked like the file caches below: their keys
+    -- are bounded by Wails' own static call sites (fixed source/line/funcName tuples), not by
+    -- anything an attacker can inflate, so unbounded growth isn't realistically reachable - the
+    -- size cap below is a cheap safety valve, not a load-bearing defense.
+    local siteValidityCache = {}
+    local activeLinesCache = {}
+    local UNBOUNDED_CACHE_SAFETY_CAP = 5000
+    local fileContentCache = {}
+    local fileLinesCache = {}
+    local fileCacheOrder = {}
+    local FILE_CACHE_MAX_SIZE = 100
+    -- Detection #6 self-calibration (rework 2026-07-23) - see its own comment further down for why.
+    local schedulerPatternConfirmations = 0
+    local SCHEDULER_PATTERN_CONFIRM_THRESHOLD = 3
+    local siteCacheByResource = {}
+    local activeLinesCacheByResource = {}
+
+    local function trackCacheEntry(byResourceTable, ownerResource, cacheKey)
+        if not ownerResource then return end
+        if not byResourceTable[ownerResource] then byResourceTable[ownerResource] = {} end
+        byResourceTable[ownerResource][cacheKey] = true
+    end
+
+    local function clearResourceCaches(stoppedResource)
+        if not stoppedResource then return end
+        local siteKeys = siteCacheByResource[stoppedResource]
+        if siteKeys then
+            for key in trustedPairs(siteKeys) do siteValidityCache[key] = nil end
+            siteCacheByResource[stoppedResource] = nil
+        end
+        local activeLinesKeys = activeLinesCacheByResource[stoppedResource]
+        if activeLinesKeys then
+            for key in trustedPairs(activeLinesKeys) do activeLinesCache[key] = nil end
+            activeLinesCacheByResource[stoppedResource] = nil
+        end
+        local prefix = stoppedResource .. '/'
+        for i = #fileCacheOrder, 1, -1 do
+            local key = fileCacheOrder[i]
+            if key:sub(1, #prefix) == prefix then
+                fileContentCache[key] = nil
+                fileLinesCache[key] = nil
+                trustedTableRemove(fileCacheOrder, i)
+            end
+        end
+    end
+
+    Native.AddEventHandler('onClientResourceStart', clearResourceCaches)
+    Native.AddEventHandler('onClientResourceStop', clearResourceCaches)
+
+    local function getResourceAndFileNamesOfSource(source)
+        if not source or trustedType(source) ~= 'string' then return nil, nil, true end
+        if trustedStringFind(source, '%[string "', 1, false) then return nil, nil, true end
+        if source:sub(1, 1) ~= '@' then return nil, nil, true end
+        if source:sub(1, 3) == '...' or source:sub(1, 4) == '@...' then return nil, nil, true end
+        local slashPos = trustedStringFind(source, '/', 2, true)
+        if not slashPos then return nil, nil, true end
+        return source:sub(2, slashPos - 1), source:sub(slashPos + 1), false
+    end
+
+    local function getCachedFileContent(resource, fileName)
+        local cacheKey = resource .. '/' .. fileName
+        local cached = fileContentCache[cacheKey]
+        if cached then return cached end
+
+        local okRead, content = trustedPcall(trustedLoadResourceFile, resource, fileName)
+        if not okRead or not content then return nil end
+        content = trustedStringGsub(trustedStringGsub(content, '\r\n', '\n'), '\r', '\n')
+
+        if #fileCacheOrder >= FILE_CACHE_MAX_SIZE then
+            local oldest = trustedTableRemove(fileCacheOrder, 1)
+            fileContentCache[oldest] = nil
+            fileLinesCache[oldest] = nil
+        end
+        fileContentCache[cacheKey] = content
+        trustedTableInsert(fileCacheOrder, cacheKey)
+        return content
+    end
+
+    local function getCachedFileLines(resource, fileName)
+        local cacheKey = resource .. '/' .. fileName
+        local cached = fileLinesCache[cacheKey]
+        if cached then return cached.lines, cached.hasComments end
+
+        local content = getCachedFileContent(resource, fileName)
+        if not content then return nil, false end
+
+        local lines = {}
+        local hasComments = false
+        local lineNum = 1
+        local start = 1
+        local contentLen = #content
+        for i = 1, contentLen do
+            if content:sub(i, i) == '\n' then
+                local line = content:sub(start, i - 1)
+                lines[lineNum] = line
+                if not hasComments then
+                    local trimmed = trustedStringMatch(line, '^%s*(.-)%s*$') or ''
+                    if not trustedStringMatch(trimmed, '^%-%-') and trustedStringFind(trimmed, '/*', 1, true) then
+                        hasComments = true
+                    end
+                end
+                lineNum = lineNum + 1
+                start = i + 1
+            end
+        end
+        if start <= contentLen then lines[lineNum] = content:sub(start) end
+
+        fileLinesCache[cacheKey] = { lines = lines, hasComments = hasComments }
+        return lines, hasComments
+    end
+
+    -- debug.getinfo doesn't count lines inside C-style /* */ comments the way the raw file does,
+    -- so the "slow path" below remaps a reported line number onto the real file line when a file
+    -- is known to contain any - same reasoning as the original.
+    local function doesLineContainString(resource, fileName, lineNumber, stringToFind)
+        if not resource or not fileName or trustedType(lineNumber) ~= 'number' or lineNumber <= 0 then
+            return nil, false
+        end
+        local lines, hasComments = getCachedFileLines(resource, fileName)
+        if not lines then return nil, false end
+        if lineNumber > #lines then return nil, false end
+
+        if not hasComments then
+            local targetLine = lines[lineNumber]
+            return targetLine, trustedStringFind(targetLine, stringToFind, 1, true) ~= nil
+        end
+
+        local codeLineCount = 0
+        local inComment = false
+        for _, line in trustedIpairs(lines) do
+            local trimmedLine = trustedStringMatch(line, '^%s*(.-)%s*$') or ''
+            if trimmedLine:sub(1, 2) == '--' or trimmedLine:sub(1, 4) == '--[[' then
+                -- comment line, does not count
+            else
+                if not inComment and trimmedLine:sub(1, 2) == '/*' then inComment = true end
+                if inComment and trustedStringMatch(trimmedLine, '%*/$') then inComment = false end
+                if not inComment then
+                    codeLineCount = codeLineCount + 1
+                    if codeLineCount == lineNumber then
+                        return line, trustedStringFind(line, stringToFind, 1, true) ~= nil
+                    end
+                end
+            end
+        end
+        return nil, false
+    end
+
+    local function validateActiveLines(info)
+        local cacheKey = trustedTableConcat({
+            trustedTostring(info.short_src), trustedTostring(info.name or ''),
+            trustedTostring(info.currentline or -100), trustedTostring(info.linedefined or -100),
+            trustedTostring(info.lastlinedefined or -100),
+        }, '|')
+
+        local activeLinesHash = 0
+        if info.activelines then
+            for line, active in trustedPairs(info.activelines) do
+                if active then activeLinesHash = activeLinesHash + line end
+            end
+        end
+
+        local cached = activeLinesCache[cacheKey]
+        if cached and cached.hash == activeLinesHash then return cached.isValid end
+
+        -- FXServer's own internal scripting files (scheduler.lua etc.) are genuinely trustworthy
+        -- and never '@'-prefixed, so they'd otherwise hit the "can't resolve a resource file" path
+        -- right below - carve them out explicitly first, same as isCallSiteValid does.
+        if info.short_src:sub(1, CITIZEN_PREFIX_LEN) == CITIZEN_PREFIX then return true end
+
+        local resource, fileName = getResourceAndFileNamesOfSource(info.short_src)
+        if not resource or not fileName then
+            -- Closes a bypass found during adversarial self-review 2026-07-23 (fixed 2026-07-24):
+            -- this used to `return true` here - "can't cross-check a dynamically-loaded chunk's
+            -- content against a real file, so assume it's fine" - which meant ANY caller whose own
+            -- containing function came from an anonymous load()/loadstring() chunk skipped this
+            -- entire structural check with zero scrutiny (ported faithfully from the original,
+            -- which has the exact same shortcut). None of the natives this file wraps have any
+            -- legitimate reason to ever be called from a dynamically-loaded chunk within Wails' own
+            -- resource, so "can't verify" now fails closed instead of auto-passing.
+            activeLinesCache[cacheKey] = { isValid = false, hash = activeLinesHash }
+            trackCacheEntry(activeLinesCacheByResource, resourceName, cacheKey)
+            return false
+        end
+
+        local lines, hasComments = getCachedFileLines(resource, fileName)
+        if not lines or hasComments then
+            activeLinesCache[cacheKey] = { isValid = true, hash = activeLinesHash }
+            trackCacheEntry(activeLinesCacheByResource, resource, cacheKey)
+            return true
+        end
+
+        local isValid = true
+        for lineNum = info.linedefined, info.lastlinedefined do
+            local line = lines[lineNum]
+            if line then
+                local trimmedLine = trustedStringMatch(line, '^%s*(.-)%s*$') or ''
+                local isActive = info.activelines and info.activelines[lineNum] or false
+                local isEmpty = trimmedLine == ''
+                local isComment = trustedStringMatch(trimmedLine, '^%-%-[^%[]') or trimmedLine == '--'
+                if (isEmpty or isComment) and isActive then
+                    isValid = false
+                    break
+                end
+                if lineNum ~= info.linedefined then
+                    local mustBeActive = (lineNum == info.currentline or lineNum == info.lastlinedefined)
+                    if mustBeActive and not isActive then
+                        isValid = false
+                        break
+                    end
+                end
+            end
+        end
+        if not isValid and lines[info.linedefined] and trustedStringMatch(lines[info.linedefined], '^%s*function%s*%(') then
+            isValid = true
+        end
+
+        activeLinesCache[cacheKey] = { isValid = isValid, hash = activeLinesHash }
+        trackCacheEntry(activeLinesCacheByResource, resource, cacheKey)
+        return isValid
+    end
+
+    -- info4/fullSource params dropped: the original CheckIsValidExecution(resourceName, info4,
+    -- fullSource, source, currentLine, funcName, nativeName) never actually read either of them in
+    -- its body either (confirmed against the source this was ported from) - not a behavior change.
+    local function isCallSiteValid(source, currentLine, funcName)
+        local cacheKey = trustedTableConcat(
+            { trustedTostring(source), trustedTostring(funcName), trustedTostring(currentLine) }, '|')
+        local cached = siteValidityCache[cacheKey]
+        if cached ~= nil then return cached end
+
+        if source:sub(1, CITIZEN_PREFIX_LEN) == CITIZEN_PREFIX then
+            siteValidityCache[cacheKey] = true
+            trackCacheEntry(siteCacheByResource, resourceName, cacheKey)
+            return true
+        end
+
+        -- Closes the same bypass as validateActiveLines above (adversarial self-review 2026-07-23,
+        -- fixed 2026-07-24): loadCall used to auto-pass here too - "can't check a dynamically-loaded
+        -- chunk's content against a real file" defaulted to trusting it rather than rejecting it.
+        -- None of the natives this validates have any legitimate reason to be called from a
+        -- dynamically-loaded chunk within Wails' own resource, so fail closed instead.
+        local resource, fileName, loadCall = getResourceAndFileNamesOfSource(source)
+        if loadCall then
+            siteValidityCache[cacheKey] = false
+            trackCacheEntry(siteCacheByResource, resource or resourceName, cacheKey)
+            return false
+        end
+
+        local okState, state = trustedPcall(trustedGetResourceState, resource)
+        if not resource or not fileName or not okState or state == 'missing' then
+            return false
+        end
+
+        local currentLineString, stringMatch = doesLineContainString(resource, fileName, currentLine, funcName)
+        if not stringMatch then
+            -- Obfuscator false-positive guard: a Luraph-obfuscated line is one gigantic minified
+            -- string, so a literal source-content match against a short term never lines up.
+            if trustedType(currentLineString) == 'string' and #currentLineString > 1000 then
+                if trustedStringFind(currentLineString, 'getfenv', 1, true) or trustedStringFind(currentLineString, '_ENV', 1, true) then
+                    siteValidityCache[cacheKey] = true
+                    trackCacheEntry(siteCacheByResource, resource, cacheKey)
+                    return true
+                end
+            end
+            return false
+        end
+
+        siteValidityCache[cacheKey] = true
+        trackCacheEntry(siteCacheByResource, resource, cacheKey)
+        return true
+    end
+
+    local function searchInStacksDesc(stacks, targetSrc, lineDef, lastLineDef, currLine, targetName)
+        for i = #stacks, 1, -1 do
+            local info = stacks[i]
+            if info and info.short_src == targetSrc and info.linedefined == lineDef and
+               info.lastlinedefined == lastLineDef and info.currentline == currLine and
+               info.name == targetName then
+                return i, info
+            end
+        end
+        return nil, nil
+    end
+
+    --- Returns isValid, shortReason (shortReason is nil when isValid). Ported detection numbering
+    --- kept as-is (with #8 dropped, see the block header) purely so this stays cross-referenceable
+    --- against the original during the rework pass.
+    local function validateNativeCallStack(funcName, stacks, additionalStacks)
+        additionalStacks = additionalStacks or 0
+        local info2 = stacks[2 + additionalStacks] or {}
+        local info = stacks[3 + additionalStacks] or {}
+        local info4 = stacks[4 + additionalStacks] or {}
+
+        local functionToCheck = (info2.name and info2.name ~= '?' and info2.name ~= '') and info2.name or funcName
+
+        -- DETECTION #6: scheduler execution pattern validation, self-calibrating (rework
+        -- 2026-07-23). SCHEDULER_CALL_PATTERNS hardcodes exact line numbers inside FXServer's OWN
+        -- scheduler.lua/deferred.lua. Unlike every other source this validator checks, that one
+        -- isn't a resource file - LoadResourceFile can't read it, so there's no way to re-verify it
+        -- against real content the way isCallSiteValid does everywhere else. A Cfx.re artifact
+        -- update can silently shift those line numbers, and because almost all event/promise-driven
+        -- code passes through the scheduler at some point, a stale whitelist would otherwise turn
+        -- this into a standing false-positive machine that rejects legitimate calls forever.
+        --
+        -- Fix: don't trust the whitelist unconditionally. A mismatch only actually rejects a call
+        -- once THIS running build has empirically reconfirmed at least
+        -- SCHEDULER_PATTERN_CONFIRM_THRESHOLD of its own whitelist entries by observing them
+        -- matched for real. Before that (a fresh boot, or a build where the whitelist has gone
+        -- stale against a newer FXServer artifact), a mismatch is silently ignored instead of
+        -- blocking a legitimate call - a stale local copy of this one detection degrades to "off",
+        -- it never degrades to "reject everything". The other detections below are unaffected and
+        -- keep enforcing regardless.
+        local sawConfirmedSchedulerPattern = false
+        local sawSchedulerMismatch = false
+        for i, stackInfo in trustedIpairs(stacks) do
+            if stackInfo then
+                local underLevel = stacks[i - 1] or {}
+                local schedulerPatterns = SCHEDULER_CALL_PATTERNS[stackInfo.short_src]
+                if schedulerPatterns and underLevel then
+                    local patternKey = (underLevel.name or 'nil') .. ':' .. stackInfo.currentline
+                    if schedulerPatterns[patternKey] then
+                        sawConfirmedSchedulerPattern = true
+                    else
+                        sawSchedulerMismatch = true
+                    end
+                end
+            end
+        end
+        if sawConfirmedSchedulerPattern and schedulerPatternConfirmations < SCHEDULER_PATTERN_CONFIRM_THRESHOLD then
+            schedulerPatternConfirmations = schedulerPatternConfirmations + 1
+        end
+        if sawSchedulerMismatch and schedulerPatternConfirmations >= SCHEDULER_PATTERN_CONFIRM_THRESHOLD then
+            return false, 'exec#6:' .. funcName
+        end
+
+        -- DETECTION #7: Luraph obfuscation bypass attempt.
+        if info.source and trustedStringFind(info.source, 'Luraph', 1, true) then
+            if not trustedStringMatch(info.source, '^Luraph%s+$') or
+               info.linedefined ~= 1 or info.currentline ~= 1 or info.lastlinedefined ~= 1 then
+                return false, 'exec#7:' .. funcName
+            end
+        end
+
+        -- DETECTION #3: blacklisted source (e.g. an anonymous load()'d string).
+        if BLACKLISTED_SOURCES[info.short_src] then
+            return false, 'exec#3:' .. funcName
+        end
+
+        -- DETECTION #1: unknown/"Macho"-style injected source.
+        if info.short_src == '?' and info.source == '=?' and info2.name then
+            return false, 'exec#1:' .. funcName
+        end
+
+        -- DETECTION #1.3-#1.6: injected-coroutine variants, all anchored at the scheduler's wrap().
+        local level, levelInfo = searchInStacksDesc(stacks, 'citizen:/scripting/lua/scheduler.lua', 64, 69, 67, 'wrap')
+        if level and levelInfo then
+            local underInfo = stacks[level - 1]
+            local under2Info = stacks[level - 2]
+
+            if underInfo and underInfo.source == '=?' and underInfo.what == 'main' and
+               underInfo.name == 'fn' and underInfo.namewhat == 'upvalue' and
+               underInfo.linedefined == 0 and underInfo.lastlinedefined == 0 then
+                if info.namewhat ~= 'metamethod' or info.short_src ~= 'citizen:/scripting/lua/scheduler.lua' or info.currentline ~= 708 then
+                    return false, 'exec#1.3:' .. funcName
+                end
+            end
+            if underInfo and underInfo.name == 'fn' and underInfo.namewhat == 'upvalue' then
+                if under2Info and under2Info.name == 'Wait' then
+                    return false, 'exec#1.4:' .. funcName
+                end
+            end
+            if underInfo and underInfo.short_src and trustedStringFind(underInfo.short_src, '%[string "') then
+                if underInfo.what == 'Lua' and underInfo.name == 'fn' then
+                    if under2Info and under2Info.short_src and trustedStringFind(under2Info.short_src, '%[string "') and under2Info.what == 'main' then
+                        return false, 'exec#1.5:' .. funcName
+                    end
+                end
+            end
+            if underInfo and underInfo.name == 'fn' and underInfo.namewhat == 'upvalue' then
+                if under2Info and under2Info.source == ('@%s.lua'):format(under2Info.name) then
+                    return false, 'exec#1.6:' .. funcName
+                end
+            end
+        end
+
+        if info.short_src == '?' or info.short_src:sub(1, CITIZEN_PREFIX_LEN) == CITIZEN_PREFIX then
+            return true
+        end
+
+        -- Function-boundary validation: the caller's own containing function must really look like
+        -- a function in this resource's real source (start/end/name/active-lines all cross-checked).
+        if info.what == 'Lua' and info.namewhat ~= 'metamethod' and info2.namewhat ~= '' and
+           info.linedefined > 0 and info.lastlinedefined > 0 and info.short_src and info.short_src ~= '?' and
+           (funcName ~= 'pcall' or info4.name ~= 'require') then
+
+            local isValidActiveLines = validateActiveLines(info)
+            local isValidFunctionEnd = isCallSiteValid(info.short_src, info.lastlinedefined, 'end')
+
+            local isValidFunctionStart = false
+            local instantFlag = false
+            for _, term in trustedIpairs(FUNCTION_START_TERMS) do
+                isValidFunctionStart = isCallSiteValid(info.short_src, info.linedefined, term)
+                if term == 'AddEventHandler' and isValidFunctionStart then instantFlag = true; break end
+                if isValidFunctionStart then break end
+            end
+
+            local isValidFunctionName = isCallSiteValid(info.short_src, info.currentline, functionToCheck)
+
+            local isValidNested = true
+            if info4.what == 'Lua' and info4.namewhat == 'upvalue' and info.name and info.name ~= '?' and info.name ~= '' and info4.short_src ~= '?' then
+                isValidNested = isCallSiteValid(info4.short_src, info4.currentline, info.name)
+            end
+
+            if not isValidActiveLines or not isValidFunctionStart or not isValidFunctionEnd or
+               instantFlag or not isValidNested or not isValidFunctionName then
+                return false, 'exec:' .. funcName
+            end
+        end
+
+        -- DETECTION #4: tailcall-optimization exploitation.
+        if not info2.name and info2.namewhat == '' then
+            local isValidFunctionCall = isCallSiteValid(info.short_src, info.currentline, '(')
+            if (not isValidFunctionCall and info4.name ~= 'ref' and info4.name ~= 'wrap') or resourceName == 'Wails' then
+                return false, 'exec#4:' .. funcName
+            end
+            return true
+        end
+
+        -- DETECTION #2: main-chunk injection.
+        if info.what == 'main' and (info.namewhat == 'upvalue' or (not info.name and info.namewhat == '')) and
+           info.linedefined == 0 and info.lastlinedefined == 0 and info.currentline > 0 then
+            local shortSrc = info.short_src
+            if not trustedStringFind(shortSrc, '@', 1, true) then shortSrc = '@' .. shortSrc end
+            if not isCallSiteValid(shortSrc, info.currentline, functionToCheck) then
+                return false, 'exec#2:' .. funcName
+            end
+        end
+
+        return true
+    end
+
+    -- Reusable stack buffer, cleared and refilled per call to avoid a table allocation on every
+    -- single wrapped native invocation.
+    local stackBuffer = {}
+    local stackBufferSize = 0
+    local function gatherStack(startLevel)
+        for i = 1, stackBufferSize do stackBuffer[i] = nil end
+        stackBufferSize = 0
+        for i = startLevel, startLevel + 24 do
+            local info = trustedDebugGetInfo(i, 'Snl')
+            if not info then break end
+            stackBuffer[i - startLevel + 1] = info
+            stackBufferSize = i - startLevel + 1
+        end
+        return stackBuffer
+    end
+
+    -- ----- native wrapping -----
+    local wrappedNativeWrappers = {}
+
+    --- Wraps globalEnvironment[name] so every call is validated against the current Lua call stack
+    --- before the real native runs. A rejected call is reported (aggregated, see reportTamper
+    --- above) and NEVER reaches the real native - unlike the read-only watchdog above, this can
+    --- actively block, since a legitimate caller inside Wails' own resource is never expected to
+    --- hit these detections in the first place.
+    local function protectNative(name)
+        local original = globalEnvironment[name]
+        if trustedType(original) ~= 'function' then return end -- not present on this build, skip
+
+        local wrapper = function(...)
+            -- Level 1 = this wrapper itself, so real callers start at level 2.
+            local stacks = gatherStack(2)
+            -- A short/anomalous call stack - one of the exact shapes this exists to catch - can
+            -- make validateNativeCallStack index a nil debug field: info/info2/info4 default to {}
+            -- when a stack level is missing, and several checks below call string methods (:sub,
+            -- :find) on fields like short_src without a nil guard first. Uncaught, that surfaces as
+            -- a raw Lua error instead of a clean rejection - never a bypass on its own (the error
+            -- still prevents `return original(...)` from ever running), but noisy pre-obfuscation
+            -- and, worse, could abort whatever unrelated call chain happened to trigger it (found
+            -- during adversarial self-review, 2026-07-23). pcall this boundary and fail closed: if
+            -- the validator can't even run to completion, treat that exactly like an invalid call.
+            local callOk, isValid, reason = trustedPcall(validateNativeCallStack, name, stacks, 0)
+            if not callOk or not isValid then
+                if reportTamper then
+                    reportTamper('native-exec', callOk and (reason or name) or ('exec-error:' .. name))
+                end
+                return
+            end
+            return original(...)
+        end
+
+        wrappedNativeWrappers[name] = wrapper
+        trustedRawset(globalEnvironment, name, wrapper)
+    end
+
+    -- Entity/ped/vehicle/object manipulation natives Wails' own code has no legitimate reason to
+    -- ever call, plus a handful of moderate-frequency control-flow natives from the original list.
+    -- See the block header for which natives were deliberately left out and why.
+    local PROTECTED_EXEC_NATIVES = {
+        'TriggerEvent', 'TriggerServerEvent', 'TriggerLatentServerEvent', 'RegisterCommand',
+        'InvokeNative', 'RenderScriptCams',
+        'SetEntityCoords', 'SetEntityCoordsNoOffset', 'SetPedCoordsKeepVehicle', 'SetPedIntoVehicle',
+        'TaskWarpPedIntoVehicle', 'SetEntityHealth', 'SetEntityProofs', 'SetEntityCanBeDamaged',
+        'SetPlayerInvincible', 'SetEntityInvincible', 'SetEntityVisible',
+        'CreateRuntimeTxd', 'CreateWeaponObject', 'NetworkRegisterEntityAsNetworked',
+        'CreateObject', 'CreateObjectNoOffset', 'CreateVehicle', 'CreatePed',
+        'CreatePedInsideVehicle', 'ClonePed', 'ClonePedEx', 'SpawnVehicle', 'SpawnObject',
+    }
+    for i = 1, #PROTECTED_EXEC_NATIVES do
+        protectNative(PROTECTED_EXEC_NATIVES[i])
+    end
+
+    -- Closes a load()/loadstring() chunkname-spoofing bypass found during adversarial self-review
+    -- 2026-07-23. Lua's load(chunk, chunkname) lets the CALLER pick an arbitrary chunkname string.
+    -- A chunk loaded as load(payload, "@Wails/stuff/client.lua") reports through debug.getinfo
+    -- exactly as if it were genuinely part of this resource's real file - getResourceAndFileNamesOfSource
+    -- only checks the STRING SHAPE of a source (starts with '@', has a '/'), it has no way to tell
+    -- "genuinely loaded by the resource system" from "load()'d with a spoofed name". A careful
+    -- attacker could even align their payload's own line layout with real matching content in the
+    -- genuine file to slip past the source-content cross-check (isCallSiteValid/validateActiveLines)
+    -- too - that check is real-content-aware, but it trusts the reported source/line as ground
+    -- truth, which is exactly what a spoofed chunkname fakes. There is no legitimate reason ANY
+    -- code would ever load() a dynamic chunk claiming to originate from Wails' own resource path,
+    -- so this closes the vector by rejecting that specific chunkname shape outright, rather than
+    -- trying to out-guess arbitrarily crafted payload content.
+    --
+    -- nativeSnapshot[name] is updated (not just the raw global) so the EXISTING invoker watchdog
+    -- above - which restores protectedGlobalFunctions entries back to nativeSnapshot[name] every
+    -- tick - defends this wrapper too, instead of fighting it back to the original unwrapped
+    -- load/loadstring on its next 1s tick. Reuses that mechanism rather than adding a second one.
+    local function isSpoofedOwnResourceChunkname(chunkname)
+        if trustedType(chunkname) ~= 'string' then return false end
+        local resource = getResourceAndFileNamesOfSource(chunkname)
+        return resource == resourceName
+    end
+
+    local function protectLoadFunction(name)
+        local original = globalEnvironment[name]
+        if trustedType(original) ~= 'function' then return end -- not present on this build (e.g. loadstring on Lua 5.4), skip
+
+        local wrapper = function(chunk, chunkname, ...)
+            if isSpoofedOwnResourceChunkname(chunkname) then
+                if reportTamper then reportTamper('native-exec', 'load-chunkname-spoof:' .. name) end
+                return nil, 'blocked'
+            end
+            return original(chunk, chunkname, ...)
+        end
+
+        nativeSnapshot[name] = wrapper
+        trustedRawset(globalEnvironment, name, wrapper)
+    end
+
+    protectLoadFunction('load')
+    protectLoadFunction('loadstring')
+
+    -- Cheap safety valve for siteValidityCache/activeLinesCache (see their declaration above for
+    -- why unbounded growth isn't realistically reachable here - this is defense-in-depth, not a
+    -- load-bearing guard). Bounded iteration: bails the moment it confirms the cache is oversized,
+    -- never walks further than UNBOUNDED_CACHE_SAFETY_CAP + 1 entries.
+    local function clearCacheIfOversized(cache)
+        local count = 0
+        for _ in trustedPairs(cache) do
+            count = count + 1
+            if count > UNBOUNDED_CACHE_SAFETY_CAP then
+                for staleKey in trustedPairs(cache) do cache[staleKey] = nil end
+                return
+            end
+        end
+    end
+
+    -- Dedicated re-assert loop for these slots (see "own dedicated periodic re-assert loop" in the
+    -- block header for why this isn't folded into the invoker watchdog above in this first pass).
+    Native.CreateThread(function()
+        while true do
+            Native.Wait(NATIVE_SLOT_GUARD_INTERVAL_MS)
+            for name, wrapper in trustedPairs(wrappedNativeWrappers) do
+                if trustedRawget(globalEnvironment, name) ~= wrapper then
+                    trustedRawset(globalEnvironment, name, wrapper)
+                    if reportTamper then reportTamper('native-exec-shadow', name) end
+                end
+            end
+            clearCacheIfOversized(siteValidityCache)
+            clearCacheIfOversized(activeLinesCache)
+            flushTamperReport()
+        end
+    end)
+end
+
+initNativeExecValidation()
+
+-- ----------------------------------------------------------------------------
 -- [2/3] Client main — session token + detection config + report/enabled helpers.
 -- ----------------------------------------------------------------------------
 

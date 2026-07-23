@@ -163,6 +163,133 @@ assert.match(client, /local MAX_LATCHED_TAMPER_FINDINGS = 16/);
 assert.match(client, /local function flushTamperReport\(\)/);
 assert.match(client, /'wails:nativeTampered', 'aggregate', summary/);
 assert.match(client, /'latched:' \.\. latchedTamperFindings\[i\]/);
+
+// Native-call stack validation ("IsValidExecution", ported 2026-07-23). Must be a real function,
+// not a bare do...end block: a `return` inside a plain do...end at chunk top level exits the
+// WHOLE FILE, not just that block - a bug caught and fixed during this port (see the block's own
+// header comment). Locking in the fixed shape so it can't silently regress back to `do`.
+assert.match(client, /local function initNativeExecValidation\(\)/);
+assert.doesNotMatch(
+  client,
+  /do\s*\n\s*local trustedDebugGetInfo/,
+  "the native-exec validation block must not be a bare do...end (return would exit the whole chunk)",
+);
+const nativeExecBlock = blockBetween(
+  client,
+  "local function initNativeExecValidation()",
+  "initNativeExecValidation()",
+);
+assert.match(nativeExecBlock, /if not \(trustedDebugGetInfo and trustedLoadResourceFile and trustedGetResourceState\) then/);
+assert.match(nativeExecBlock, /if not ok or trustedType\(resourceName\) ~= 'string' then return end/);
+// blockBetween above already proves a standalone "initNativeExecValidation()" call exists AFTER
+// the full "local function initNativeExecValidation()" definition text (its end-marker search
+// starts past the start-marker's own extent) - i.e. the function is actually invoked, not just
+// defined. No separate assertion needed; this comment documents why.
+
+// Detection #6 self-calibration (rework 2026-07-23): a mismatch against the hardcoded FXServer
+// scheduler.lua/deferred.lua line-number whitelist must NOT reject on its own until this build has
+// empirically reconfirmed the whitelist is still accurate - otherwise a Cfx.re artifact update that
+// shifts those line numbers turns this into a standing false-positive machine (see the detection's
+// own comment). Confirmed-count must be capped at the threshold, not grown unbounded.
+assert.match(nativeExecBlock, /local SCHEDULER_PATTERN_CONFIRM_THRESHOLD = 3/);
+assert.match(nativeExecBlock, /sawConfirmedSchedulerPattern and schedulerPatternConfirmations < SCHEDULER_PATTERN_CONFIRM_THRESHOLD/);
+assert.match(
+  nativeExecBlock,
+  /if sawSchedulerMismatch and schedulerPatternConfirmations >= SCHEDULER_PATTERN_CONFIRM_THRESHOLD then\s*\n\s*return false, 'exec#6:' \.\. funcName/,
+  "detection #6 must only reject once the whitelist has been empirically reconfirmed, never on a bare mismatch",
+);
+
+// Rejected calls are blocked (never fall through to the real native) and reported through the
+// existing aggregate tamper pipeline, not a new/separate reporting path.
+const protectNativeBlock = blockBetween(nativeExecBlock, "local function protectNative(name)", "PROTECTED_EXEC_NATIVES");
+assert.match(protectNativeBlock, /reportTamper\('native-exec', callOk and \(reason or name\) or \('exec-error:' \.\. name\)\)/);
+assert.ok(
+  // lastIndexOf for "return original(...)" - the wrapper's own explanatory comment mentions that
+  // exact phrase in prose earlier in this block, which a plain indexOf would match instead of the
+  // real statement.
+  protectNativeBlock.indexOf("reportTamper('native-exec'") < protectNativeBlock.lastIndexOf("return original(...)"),
+  "a rejected call must report and return before ever reaching the real native",
+);
+// A short/anomalous stack can make the validator index a nil debug field and error (see the
+// wrapper's own comment) - that must fail CLOSED (pcall'd, error treated as invalid), never let an
+// uncaught error skip straight to the real native. Found during adversarial self-review 2026-07-23.
+assert.match(protectNativeBlock, /local callOk, isValid, reason = trustedPcall\(validateNativeCallStack, name, stacks, 0\)/);
+assert.match(protectNativeBlock, /if not callOk or not isValid then/);
+// Deliberately NOT wrapped - see the block header for why (hot-path + self-recursion risk). Scoped
+// to just the PROTECTED_EXEC_NATIVES table contents, not the whole block - 'CreateThread' also
+// legitimately appears in FUNCTION_START_TERMS above (an unrelated source-pattern string, not a
+// wrapped native), which a whole-block substring search would false-positive against.
+const protectedExecNativesTable = blockBetween(
+  nativeExecBlock,
+  "local PROTECTED_EXEC_NATIVES = {",
+  "for i = 1, #PROTECTED_EXEC_NATIVES do",
+);
+for (const hotPathPrimitive of ["'pcall'", "'xpcall'", "'CreateThread'", "'load'"]) {
+  assert.ok(
+    !protectedExecNativesTable.includes(hotPathPrimitive),
+    `hot-path primitive should not be in the wrapped native list: ${hotPathPrimitive}`,
+  );
+}
+assert.match(protectedExecNativesTable, /'SetEntityHealth'/);
+assert.match(protectedExecNativesTable, /'SetPlayerInvincible'/);
+
+// Cache safety valve (rework 2026-07-23): bounded iteration, never walks past the cap.
+assert.match(nativeExecBlock, /local UNBOUNDED_CACHE_SAFETY_CAP = 5000/);
+assert.match(nativeExecBlock, /local function clearCacheIfOversized\(cache\)/);
+assert.match(nativeExecBlock, /clearCacheIfOversized\(siteValidityCache\)/);
+assert.match(nativeExecBlock, /clearCacheIfOversized\(activeLinesCache\)/);
+
+// load()/loadstring() chunkname-spoofing fix (adversarial self-review 2026-07-23): a chunk loaded
+// with a chunkname claiming to be this resource's own file must be rejected outright, not trusted
+// just because the string SHAPE looks like a real "@resource/file" source - getResourceAndFileNamesOfSource
+// can't otherwise tell a genuinely loaded file from a spoofed chunkname.
+assert.match(nativeExecBlock, /local function isSpoofedOwnResourceChunkname\(chunkname\)/);
+assert.match(nativeExecBlock, /return resource == resourceName/);
+const protectLoadBlock = blockBetween(
+  nativeExecBlock,
+  "local function protectLoadFunction(name)",
+  "protectLoadFunction('load')",
+);
+assert.match(protectLoadBlock, /if isSpoofedOwnResourceChunkname\(chunkname\) then/);
+assert.match(protectLoadBlock, /return nil, 'blocked'/);
+assert.ok(
+  protectLoadBlock.indexOf("if isSpoofedOwnResourceChunkname(chunkname) then") <
+    protectLoadBlock.lastIndexOf("return original(chunk, chunkname, ...)"),
+  "the spoofed-chunkname check must run before a load()/loadstring() call is ever allowed through",
+);
+// Registers into nativeSnapshot (not just the raw global) so the existing invoker watchdog defends
+// this wrapper too, instead of restoring the original unwrapped load/loadstring on its next tick.
+assert.match(protectLoadBlock, /nativeSnapshot\[name\] = wrapper/);
+assert.match(nativeExecBlock, /protectLoadFunction\('load'\)/);
+assert.match(nativeExecBlock, /protectLoadFunction\('loadstring'\)/);
+
+// loadCall auto-pass fix (found during adversarial self-review 2026-07-23, fixed 2026-07-24): a
+// caller whose own containing function comes from an anonymous/dynamically-loaded chunk (no real
+// file to cross-check content against) used to auto-pass isCallSiteValid/validateActiveLines with
+// zero scrutiny - now fails closed instead, since none of the wrapped natives have any legitimate
+// reason to be called from dynamically-loaded code inside Wails' own resource. Citizen-internal
+// sources (scheduler.lua etc, also never '@'-prefixed) must stay explicitly carved out as trusted
+// in both functions, or this fix would false-positive on FXServer's own scripting internals.
+const isCallSiteValidBlock = blockBetween(nativeExecBlock, "local function isCallSiteValid(source", "local function searchInStacksDesc");
+assert.ok(
+  isCallSiteValidBlock.indexOf("source:sub(1, CITIZEN_PREFIX_LEN) == CITIZEN_PREFIX") <
+    isCallSiteValidBlock.indexOf("if loadCall then"),
+  "citizen-prefix carve-out must be checked before the loadCall fail-closed path",
+);
+assert.match(isCallSiteValidBlock, /if loadCall then\s*\n\s*siteValidityCache\[cacheKey\] = false\s*\n\s*trackCacheEntry\(siteCacheByResource, resource or resourceName, cacheKey\)\s*\n\s*return false/);
+
+const validateActiveLinesBlock = blockBetween(nativeExecBlock, "local function validateActiveLines(info)", "local function isCallSiteValid(source");
+assert.match(validateActiveLinesBlock, /if info\.short_src:sub\(1, CITIZEN_PREFIX_LEN\) == CITIZEN_PREFIX then return true end/);
+assert.ok(
+  validateActiveLinesBlock.indexOf("info.short_src:sub(1, CITIZEN_PREFIX_LEN) == CITIZEN_PREFIX") <
+    validateActiveLinesBlock.indexOf("if not resource or not fileName then"),
+  "citizen-prefix carve-out must be checked before the loadCall fail-closed path",
+);
+const unresolvedSourceBlock = blockBetween(validateActiveLinesBlock, "if not resource or not fileName then", "local lines, hasComments = getCachedFileLines");
+assert.match(unresolvedSourceBlock, /activeLinesCache\[cacheKey\] = \{ isValid = false, hash = activeLinesHash \}/);
+assert.match(unresolvedSourceBlock, /trackCacheEntry\(activeLinesCacheByResource, resourceName, cacheKey\)/);
+assert.match(unresolvedSourceBlock, /return false/);
+
 assert.match(server, /local function summarizeProbeFailures\(value\)/);
 assert.match(server, /Client integrity probes failed during encrypted heartbeat: /);
 const staticTamperHandler = blockBetween(
