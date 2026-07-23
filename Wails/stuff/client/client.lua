@@ -986,8 +986,27 @@ local function initNativeExecValidation()
     -- Entity/ped/vehicle/object manipulation natives Wails' own code has no legitimate reason to
     -- ever call, plus a handful of moderate-frequency control-flow natives from the original list.
     -- See the block header for which natives were deliberately left out and why.
+    --
+    -- TriggerServerEvent is deliberately NOT in this list (removed 2026-07-24, caused a real false
+    -- ban on join - root-caused below). It's also listed in protectedGlobalFunctions above, whose
+    -- watchdog restores _G[name] back to nativeSnapshot[name] (the ORIGINAL unwrapped native) every
+    -- tick. protectNative below only ever sets the raw global, never nativeSnapshot - so that
+    -- watchdog kept undoing this one's wrapper, and THIS block's own watchdog kept reinstalling it
+    -- right back, every single tick, forever: two watchdogs fighting over the same slot, each firing
+    -- reportTamper on every flip (global-native-slot vs native-exec-shadow). That's a continuous
+    -- stream of aggregated findings that inevitably flushes into wails:nativeTampered and bans -
+    -- confirmed in the wild as "native-exec-shadow:TriggerServerEvent" on every join. The
+    -- load()/loadstring() wrappers below hit the exact same nativeSnapshot conflict but were fixed
+    -- correctly (nativeSnapshot[name] = wrapper, so the existing watchdog defends OUR wrapper
+    -- instead of fighting it) - that fix should have been applied here too, but TriggerServerEvent
+    -- carries a stronger reason to just leave it unwrapped entirely: Native.TriggerServerEvent is
+    -- the delivery path for EVERY encrypted secure-transport frame (heartbeat acks, detection
+    -- reports, evidence chunks, webrtc signaling - see the secure_transport_packet handler further
+    -- down). Routing that hot, mission-critical path through a validator still this freshly-written
+    -- is a worse trade than losing native-exec stack validation for this one native; the existing
+    -- protectedGlobalFunctions watchdog already covers "is the reference still correct" for it.
     local PROTECTED_EXEC_NATIVES = {
-        'TriggerEvent', 'TriggerServerEvent', 'TriggerLatentServerEvent', 'RegisterCommand',
+        'TriggerEvent', 'TriggerLatentServerEvent', 'RegisterCommand',
         'InvokeNative', 'RenderScriptCams',
         'SetEntityCoords', 'SetEntityCoordsNoOffset', 'SetPedCoordsKeepVehicle', 'SetPedIntoVehicle',
         'TaskWarpPedIntoVehicle', 'SetEntityHealth', 'SetEntityProofs', 'SetEntityCanBeDamaged',

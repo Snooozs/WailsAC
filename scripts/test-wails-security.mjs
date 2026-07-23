@@ -233,6 +233,30 @@ for (const hotPathPrimitive of ["'pcall'", "'xpcall'", "'CreateThread'", "'load'
 assert.match(protectedExecNativesTable, /'SetEntityHealth'/);
 assert.match(protectedExecNativesTable, /'SetPlayerInvincible'/);
 
+// Regression guard for a real production false-ban (2026-07-24): TriggerServerEvent was wrapped by
+// protectNative (which only ever sets the raw global, never nativeSnapshot) while ALSO being
+// restored by the pre-existing protectedGlobalFunctions watchdog (which restores back to
+// nativeSnapshot[name] - the ORIGINAL unwrapped native - every tick). Two watchdogs fought over the
+// same global slot forever, each firing reportTamper on every flip, flushing into a continuous
+// stream of wails:nativeTampered bans on every single join. protectNative must never be used on a
+// name that's also in protectedGlobalFunctions/PROTECTED_DYNAMIC_FUNCTION_NAMES - those lists'
+// watchdog only knows about nativeSnapshot[name], which plain protectNative doesn't update (unlike
+// protectLoadFunction, which deliberately does - see its own assertions above). If a native
+// genuinely needs both protections, it must go through the nativeSnapshot[name]-updating pattern
+// instead, the same way load/loadstring do.
+const protectedExecNames = [...protectedExecNativesTable.matchAll(/'([A-Za-z0-9_]+)'/g)].map((m) => m[1]);
+assert.ok(protectedExecNames.length > 0, "PROTECTED_EXEC_NATIVES extraction must not be empty");
+for (const name of protectedExecNames) {
+  assert.ok(
+    !protectedGlobalNames.has(name),
+    `${name} is wrapped by protectNative AND listed in protectedGlobalFunctions - that watchdog will fight protectNative's wrapper every tick (this exact bug caused a real false ban 2026-07-24)`,
+  );
+  assert.ok(
+    !protectedDynamicNames.has(name),
+    `${name} is wrapped by protectNative AND listed in PROTECTED_DYNAMIC_FUNCTION_NAMES - same watchdog conflict risk`,
+  );
+}
+
 // Cache safety valve (rework 2026-07-23): bounded iteration, never walks past the cap.
 assert.match(nativeExecBlock, /local UNBOUNDED_CACHE_SAFETY_CAP = 5000/);
 assert.match(nativeExecBlock, /local function clearCacheIfOversized\(cache\)/);
