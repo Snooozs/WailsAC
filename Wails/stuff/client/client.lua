@@ -1360,21 +1360,17 @@ Native.RegisterNUICallback('secure_transport_control', function(data, cb)
 end)
 
 -- ----------------------------------------------------------------------------
--- Client liveness heartbeat (user-authored, "ProtonAC"-style ChaCha20 ping — kept as its own
+-- Client liveness heartbeat (user-authored originally, redesigned 2026-07-24 — kept as its own
 -- distinct mechanism, separate from the encrypted AES-GCM detection/evidence/webrtc carriers
--- above). Fixes applied to the originally-pasted version:
---   1. Key was a hardcoded string baked into the client - now a real per-session 32-byte key
---      generated server-side by Node's CSPRNG (ingress.js wailsHeartbeatKeyHex) and delivered
---      fresh over wails:init, exactly like the transport secret already is.
---   2. Nonce was a hardcoded constant (reused on every single message, which breaks a stream
---      cipher's security property outright) - now 12 random bytes generated per message and
---      sent alongside the ciphertext (nonces aren't secret, only required to not repeat).
---   3. Plaintext was tostring(a function reference) - meaningless, the server never actually
---      checked it (see the commented-out checks in the original). Now a strictly-increasing
---      counter the server tracks per player, so a captured packet can't be replayed later.
---   4. The original's own internal self-checks (comparing key/nonce/counter against hardcoded
+-- above). History:
+--   1. Key was a hardcoded string baked into the client - replaced with a real per-session key
+--      generated server-side by Node's CSPRNG.
+--   2. Plaintext was tostring(a function reference) - meaningless, the server never actually
+--      checked it. Replaced with a strictly-increasing counter the server tracks per player, so a
+--      captured packet can't be replayed later.
+--   3. The original's own internal self-checks (comparing key/nonce/counter against hardcoded
 --      values, plus a `richtig1..richtig8`/SetTimeout self-heal loop comparing this function and
---      its inner helpers against backup references) are NOT ported: in that project's presumed
+--      its inner helpers against backup references) were never ported: in that project's presumed
 --      multi-file layout a bare global could plausibly be reassigned by something else running in
 --      the same environment. Here every one of these is a genuine Lua `local` inside this single
 --      fused chunk - not reachable or reassignable from any other code at all, hook or not - and
@@ -1382,32 +1378,31 @@ end)
 --      bare globals (string/table/math/TriggerServerEvent/etc.) this function's helpers read from,
 --      within NATIVE_SLOT_GUARD_INTERVAL_MS (1s). A second, narrower self-check here would just be
 --      dead code checking a condition that can't occur in this architecture.
--- The ChaCha20 core itself (bitops/quarter_round/chacha20_block/helpers) is unchanged - it was
--- already a correct implementation; the flaw was always the surrounding key/nonce/replay handling.
+--   4. Redesigned 2026-07-24 (perf + correctness follow-up to the ChaCha20-Poly1305 version this
+--      replaced): the counter has no confidentiality requirement, only authenticity, so encrypting
+--      it with a hand-rolled ARX cipher was solving a problem this heartbeat never had - and was
+--      the sole source of every bug this mechanism ever had (see git history / project memory).
+--      Now authenticate-only: Poly1305 tags the plaintext counter directly, keyed by a genuinely
+--      random one-time key the server pre-generates and hands out ahead of use (real CSPRNG
+--      output, never derived from anything, so there is no key-schedule/cipher to get subtly
+--      wrong). Both sides index into their local copy of the key batch by
+--      (counter - batch start), not by consumption order, so one ordinary lost heartbeat packet
+--      can never desync the two sides - see server.lua's mirrored comment. No nonce is needed
+--      anymore either: uniqueness comes from each key being used exactly once, not from a per-
+--      message nonce.
 -- ----------------------------------------------------------------------------
 
--- Seeds math.random (the nonce generator below is its only consumer in this file) with real
--- per-client entropy, mirroring server.lua's own math.randomseed. Without this, Lua's PRNG starts
--- from a fixed default state, making the "random" nonce sequence needlessly more predictable than
--- it needs to be across different client processes. GetGameTimer() differs per client (depends on
--- when THIS resource actually started relative to connect/loading jitter, not wall-clock time
--- shared across every player), PlayerId() adds a per-slot offset on top. Deliberately NOT os.clock()
--- - the `os` library is not exposed in the client Lua sandbox at all (server-only), unlike
--- server.lua's own seed line; confirmed via a live script error (2026-07-24), not assumed.
-math.randomseed(GetGameTimer() + (PlayerId() or 0) * 7919)
-
 local HEARTBEAT_SEND_INTERVAL_MS = 5000
-local heartbeatKey = nil -- private 32-byte raw key; never exposed on any public Wails.* table
+-- Request more keys once fewer than this many unused ones remain ahead of the current counter -
+-- comfortably before HEARTBEAT_KEY_REFILL_BATCH_SIZE (ingress.js) would actually run out, since a
+-- round trip over the already-open secure transport is effectively instant.
+local HEARTBEAT_KEY_REFILL_THRESHOLD = 24
+local heartbeatKeyBatch = {} -- [i] = raw 32-byte one-time key; index (counter - heartbeatBatchStartCounter)
+local heartbeatBatchStartCounter = 0
+local heartbeatSessionFingerprint = nil -- first key ever seen this session; nil until wails:init's first real batch
+local heartbeatRefillInFlight = false
 local heartbeatCounter = 0
 local heartbeatThreadStarted = false
-
-local function bytesToHex(bytes)
-    local parts = {}
-    for i = 1, #bytes do
-        parts[i] = ('%02x'):format(string.byte(bytes, i))
-    end
-    return table.concat(parts)
-end
 
 local function hexToBytes(hex)
     if type(hex) ~= 'string' or #hex == 0 or #hex % 2 ~= 0 then return nil end
@@ -1420,141 +1415,30 @@ local function hexToBytes(hex)
     return table.concat(parts)
 end
 
-local function randomNonceBytes()
-    local parts = {}
-    for i = 1, 12 do
-        parts[i] = string.char(math.random(0, 255))
+-- Decodes and validates a JSON array of hex-encoded 32-byte keys (from wails:init or a
+-- heartbeat_key_batch refill push) - nil (not a partial array) on any malformed entry, matching
+-- server.lua's decodeHeartbeatKeyBatchJson: a batch that's half-decodable is not safely usable.
+local function decodeHeartbeatKeyBatch(keys)
+    if Native.type(keys) ~= 'table' or #keys == 0 then return nil end
+    local decoded = {}
+    for i = 1, #keys do
+        local raw = hexToBytes(keys[i])
+        if not raw or #raw ~= 32 then return nil end
+        decoded[i] = raw
     end
-    return table.concat(parts)
-end
-
-local function ichpusteRauchrauswienFoehnGuckmeineFrauanvollschnheisstTlowrapswillwinHojaeyAllesistgutsolangdudabeiBistbitteLilBitchLassmichniemalsalleineIchbinaufXansziehImKornmeineKreisehoerSieaufTwitterimReallifedannleiseja(key, nonce, counter, plaintext)
-    counter = counter or 1
-    local bitops = {}
-    if bit32 then
-        bitops.xor = bit32.bxor
-        bitops.rol = bit32.lrotate
-    elseif (type(require) == "function") then
-        local ok, bit = pcall(require, "bit")
-        if ok and bit then
-            bitops.xor = bit.bxor
-            bitops.rol = function(x,r) return bit.bor(bit.lshift(x,r), bit.rshift(x,32-r)) end
-        end
-    end
-    -- Both fixes below (2026-07-24, found while implementing an auth tag): the ORIGINAL pasted
-    -- code, even after the quarter_round structural fix, silently corrupted values in a Lua build
-    -- with 32-bit (not 64-bit) integers - an addition/multiplication that stays in Lua's native
-    -- integer subtype can overflow at 2^31 there, BEFORE the "%2^32" masking pattern used
-    -- throughout this file ever gets a chance to run (mod doesn't undo a wraparound that already
-    -- happened to its input). Lua's `/` and `^` always return floats regardless of operand type,
-    -- which is what made most of this code accidentally safe already - these two spots were the
-    -- exceptions, doing a `+`/`*` between two values that could both still be plain integers.
-    -- Forcing a float literal on one side is enough; Lua promotes the whole expression from there.
-    -- Verified against Node's native crypto (real ChaCha20 keystream + RFC 8439 test vector) and
-    -- against 49 random ChaCha20-Poly1305 cases - see scripts/test-heartbeat-crypto.mjs.
-    if not bitops.xor then
-        local function bxor(a,b)
-            local r=0; local bitv=1.0
-            for i=0,31 do
-                local abit = math.floor(a/2^i)%2
-                local bbit = math.floor(b/2^i)%2
-                if abit ~= bbit then r = r + bitv end
-                bitv = bitv*2
-            end
-            return r
-        end
-        local function rol(a,r)
-            r = r % 32
-            local left = (a*2^r) % 2^32
-            local right = math.floor(a / 2^(32-r))
-            return (left+right) % 2^32
-        end
-        bitops.xor = bxor
-        bitops.rol = rol
-    end
-
-    local function le_bytes_to_u32(b,i)
-        local a0 = string.byte(b,i) or 0
-        local a1 = string.byte(b,i+1) or 0
-        local a2 = string.byte(b,i+2) or 0
-        local a3 = string.byte(b,i+3) or 0
-        return a0 + a1*256 + a2*65536 + a3*16777216.0
-    end
-    local function u32_to_le_bytes(x)
-        local b0 = x%256
-        local b1 = math.floor(x/256)%256
-        local b2 = math.floor(x/65536)%256
-        local b3 = math.floor(x/16777216)%256
-        return string.char(b0,b1,b2,b3)
-    end
-    local function bytes_to_u32_list(s)
-        local t = {}
-        for i=1,#s,4 do t[#t+1] = le_bytes_to_u32(s,i) end
-        return t
-    end
-    -- Fixed (2026-07-24, confirmed via the same external validation as above): the originally
-    -- pasted quarter_round only ever reassigned a and c - b and d were returned unchanged. Per
-    -- RFC 8439 §2.1 all four words must be updated every quarter round; the un-updated version
-    -- meant the second half of the 32-byte key and the nonce/counter never got mixed by ANY of
-    -- the 20 rounds, and leaked back out doubled (mod 2^32) in the keystream - recoverable to
-    -- ~31 bits per word from a single observed packet.
-    local function quarter_round(a,b,c,d)
-        a = (a+b)%2^32; d = bitops.xor(d,a); d = bitops.rol(d,16)
-        c = (c+d)%2^32; b = bitops.xor(b,c); b = bitops.rol(b,12)
-        a = (a+b)%2^32; d = bitops.xor(d,a); d = bitops.rol(d,8)
-        c = (c+d)%2^32; b = bitops.xor(b,c); b = bitops.rol(b,7)
-        return a,b,c,d
-    end
-    local function chacha20_block(key32,counter,nonce32)
-        local state = {0x61707865,0x3320646e,0x79622d32,0x6b206574}
-        for i=1,8 do state[4+i] = key32[i] end
-        state[13] = counter
-        state[14],state[15],state[16] = nonce32[1],nonce32[2],nonce32[3]
-        local w = {}
-        for i=1,16 do w[i]=state[i] end
-        for _=1,10 do
-            w[1],w[5],w[9],w[13] = quarter_round(w[1],w[5],w[9],w[13])
-            w[2],w[6],w[10],w[14] = quarter_round(w[2],w[6],w[10],w[14])
-            w[3],w[7],w[11],w[15] = quarter_round(w[3],w[7],w[11],w[15])
-            w[4],w[8],w[12],w[16] = quarter_round(w[4],w[8],w[12],w[16])
-            w[1],w[6],w[11],w[16] = quarter_round(w[1],w[6],w[11],w[16])
-            w[2],w[7],w[12],w[13] = quarter_round(w[2],w[7],w[12],w[13])
-            w[3],w[8],w[9],w[14] = quarter_round(w[3],w[8],w[9],w[14])
-            w[4],w[5],w[10],w[15] = quarter_round(w[4],w[5],w[10],w[15])
-        end
-        local out = {}
-        for i=1,16 do out[i]=u32_to_le_bytes((w[i]+state[i])%2^32) end
-        return table.concat(out)
-    end
-
-    local key32 = bytes_to_u32_list(key)
-    local nonce32 = bytes_to_u32_list(nonce)
-    local out, pos, n = {}, 1, #plaintext
-    while pos <= n do
-        local block = chacha20_block(key32,counter,nonce32)
-        counter = (counter+1) % 2^32
-        local take = math.min(64, n-pos+1)
-        local ks = string.sub(block,1,take)
-        local chunk = string.sub(plaintext,pos,pos+take-1)
-        local parts = {}
-        for i=1,take do parts[i] = string.char(bitops.xor(string.byte(chunk,i),string.byte(ks,i))) end
-        out[#out+1] = table.concat(parts)
-        pos = pos + take
-    end
-    return table.concat(out)
+    return decoded
 end
 
 -- ----------------------------------------------------------------------------
--- Poly1305 authentication tag (RFC 8439), added 2026-07-24 on top of the ChaCha20 above to close
--- its one remaining gap: plain ChaCha20 has no integrity check, so a bit-flipped ciphertext just
--- decrypts to different garbage instead of being rejected outright. Uses 13-bit limbs (10 limbs =
--- 130 bits) rather than the usual 26-bit/5-limb reference layout: the standard layout's
--- intermediate multiply-accumulate sums need ~56 bits of precision, which plain Lua numbers
--- cannot represent exactly (53-bit mantissa) - the same class of silent-corruption risk as the
--- ChaCha20 fixes above, just for a different operation. 13-bit limbs keep every intermediate
--- comfortably under 40 bits. Verified byte-for-byte against Node's native chacha20-poly1305
--- (real OpenSSL, not a self-consistency check) across 49 fixed/random cases - see
--- scripts/test-heartbeat-crypto.mjs.
+-- Poly1305 authentication tag (RFC 8439 §2.5), the ONLY crypto primitive this heartbeat uses since
+-- the 2026-07-24 redesign (see header comment above - a ChaCha20 keystream previously sat on top
+-- of this to encrypt the counter, removed entirely since the counter has no confidentiality
+-- requirement). Uses 13-bit limbs (10 limbs = 130 bits) rather than the usual 26-bit/5-limb
+-- reference layout: the standard layout's intermediate multiply-accumulate sums need ~56 bits of
+-- precision, which plain Lua numbers cannot represent exactly (53-bit mantissa) - 13-bit limbs keep
+-- every intermediate comfortably under 40 bits. Verified byte-for-byte against Node's native
+-- chacha20-poly1305 (real OpenSSL, not a self-consistency check) and against the RFC 8439 §2.5.2
+-- published test vector - see scripts/test-heartbeat-crypto.mjs.
 -- ----------------------------------------------------------------------------
 local POLY_LIMB_BITS = 13
 local POLY_LIMB_SIZE = 2 ^ POLY_LIMB_BITS
@@ -1718,33 +1602,6 @@ local function poly1305Mac(msg, otk)
     return table.concat(mac)
 end
 
-local function polyPad16(data)
-    local r = #data % 16
-    if r == 0 then return '' end
-    return string.rep('\0', 16 - r)
-end
-
-local function polyU64le(n)
-    local bytes = {}
-    for i = 1, 8 do
-        bytes[i] = string.char(n % 256)
-        n = math.floor(n / 256)
-    end
-    return table.concat(bytes)
-end
-
--- ChaCha20-Poly1305 AEAD (RFC 8439 §2.8), no AAD. counter=0's keystream becomes the one-time
--- Poly1305 key; the actual message is encrypted starting at counter=1, matching what this
--- heartbeat already did before the tag existed.
-local function heartbeatSeal(key, nonce, plaintext)
-    local zero32 = string.rep('\0', 32)
-    local otk = ichpusteRauchrauswienFoehnGuckmeineFrauanvollschnheisstTlowrapswillwinHojaeyAllesistgutsolangdudabeiBistbitteLilBitchLassmichniemalsalleineIchbinaufXansziehImKornmeineKreisehoerSieaufTwitterimReallifedannleiseja(key, nonce, 0, zero32)
-    local ciphertext = ichpusteRauchrauswienFoehnGuckmeineFrauanvollschnheisstTlowrapswillwinHojaeyAllesistgutsolangdudabeiBistbitteLilBitchLassmichniemalsalleineIchbinaufXansziehImKornmeineKreisehoerSieaufTwitterimReallifedannleiseja(key, nonce, 1, plaintext)
-    local macData = ciphertext .. polyPad16(ciphertext) .. polyU64le(0) .. polyU64le(#ciphertext)
-    local tag = poly1305Mac(macData, otk)
-    return ciphertext, tag
-end
-
 -- zumserver: the trusted captured TriggerServerEvent reference, not the bare global - same
 -- reasoning as flushTamperReport above, a same-environment wrapper/no-op on the bare global must
 -- not be able to silently eat heartbeat traffic.
@@ -1755,31 +1612,56 @@ local function ensureHeartbeatThreadStarted()
     heartbeatThreadStarted = true
     Native.CreateThread(function()
         while true do
-            if heartbeatKey then
-                heartbeatCounter = heartbeatCounter + 1
-                local nonce = randomNonceBytes()
+            local nextCounter = heartbeatCounter + 1
+            local keyIndex = nextCounter - heartbeatBatchStartCounter
+            local key = heartbeatKeyBatch[keyIndex]
+            if key then
+                heartbeatCounter = nextCounter
                 -- Second, independent channel for the same latched tamper signal flushTamperReport
                 -- already sends every NATIVE_SLOT_GUARD_INTERVAL_MS over the static
                 -- wails:nativeTampered event: if that specific static event were ever the one thing
-                -- a same-environment hook managed to intercept, this ChaCha20-encrypted heartbeat -
-                -- different key, different event, different carrier entirely - still gets the same
-                -- "this session tampered with something at some point" fact through. Once latched,
-                -- stays 1 for the rest of the session (latchedTamperFindings never shrinks).
+                -- a same-environment hook managed to intercept, this Poly1305-authenticated
+                -- heartbeat - different key(s), different event, different carrier entirely -
+                -- still gets the same "this session tampered with something at some point" fact
+                -- through. Once latched, stays 1 for the rest of the session (latchedTamperFindings
+                -- never shrinks).
                 local tamperFlag = #latchedTamperFindings > 0 and '1' or '0'
                 local plaintext = tostring(heartbeatCounter) .. ':' .. tamperFlag
-                local ct, tag = heartbeatSeal(heartbeatKey, nonce, plaintext)
-                trustedPcall(zumserver, 'machmaldieseseinedingoderso', bytesToHex(nonce), ct, tag)
+                local tag = poly1305Mac(plaintext, key)
+                trustedPcall(zumserver, 'machmaldieseseinedingoderso', plaintext, tag)
+
+                -- Ask for more well before actually running out - see the constant's own comment.
+                local remaining = #heartbeatKeyBatch - keyIndex
+                if remaining < HEARTBEAT_KEY_REFILL_THRESHOLD and not heartbeatRefillInFlight then
+                    heartbeatRefillInFlight = true
+                    secureSend('heartbeat_key_request', {}, 'critical')
+                end
             end
+            -- If key is nil (batch exhausted and a refill hasn't landed yet), this tick is simply
+            -- skipped - heartbeatCounter is NOT advanced, so the next successful send just needs to
+            -- be greater than the last one the server accepted, same as it always has. A gap here
+            -- reads as a slightly longer heartbeat interval, not a replay/desync - see
+            -- HEARTBEAT_FIRST_MISS_GRACE_MS/the miss-check thread in server.lua for what happens if
+            -- this genuinely never recovers.
             Native.Wait(HEARTBEAT_SEND_INTERVAL_MS)
         end
     end)
+end
+
+secureControlHandlers.heartbeat_key_batch = function(data)
+    local decodedKeys = decodeHeartbeatKeyBatch(data.keys)
+    if not decodedKeys then return end
+    for i = 1, #decodedKeys do
+        heartbeatKeyBatch[#heartbeatKeyBatch + 1] = decodedKeys[i]
+    end
+    heartbeatRefillInFlight = false
 end
 
 -- Routed through Wails.Native (see invoker block above) rather than bare globals — a same-
 -- environment tamper attempt that wraps/no-ops the bare TriggerServerEvent would otherwise
 -- neuter our own reporting pipeline even with the snapshot in place.
 Native.RegisterNetEvent('wails:init')
-Native.AddEventHandler('wails:init', function(token, config, transportConfigJson, heartbeatKeyHex)
+Native.AddEventHandler('wails:init', function(token, config, transportConfigJson, heartbeatKeyBatchJson)
     if Native.type(token) ~= 'string' or #token ~= 32 then return end
     sessionToken = token
     trustedWailsTable.SessionToken = token
@@ -1792,17 +1674,24 @@ Native.AddEventHandler('wails:init', function(token, config, transportConfigJson
     if not installTransportConfig(transportConfigJson) and reportTamper then
         reportTamper('transport-init', 'invalid-config')
     end
-    local decodedHeartbeatKey = Native.type(heartbeatKeyHex) == 'string' and hexToBytes(heartbeatKeyHex) or nil
-    if decodedHeartbeatKey and #decodedHeartbeatKey == 32 then
-        -- Only reset the counter when the key actually changes - wails:init fires more than once
-        -- per connection for the SAME key (playerJoining + this client's own wails:requestInit
-        -- thread below both fire on every normal join), and restarting the counter at 1 here every
-        -- time raced against the already-running heartbeat thread on the server side: a heartbeat
-        -- already accepted between two same-key wails:init fires got rejected as a replay the
-        -- moment this reset ran after it. See server.lua's mirrored fix for the full timeline.
-        if heartbeatKey ~= decodedHeartbeatKey then
-            heartbeatKey = decodedHeartbeatKey
+
+    local decodeOk, hexKeys = Native.pcall(Native.json.decode, heartbeatKeyBatchJson)
+    local decodedKeys = (decodeOk and Native.type(hexKeys) == 'table') and decodeHeartbeatKeyBatch(hexKeys) or nil
+    if decodedKeys then
+        -- Only reset the counter/batch when the batch actually changed (compared by its first
+        -- key) - wails:init fires more than once per connection for the SAME batch (playerJoining
+        -- + this client's own wails:requestInit thread below both fire on every normal join), and
+        -- resetting on every fire raced against the already-running heartbeat thread: a heartbeat
+        -- accepted between two same-batch wails:init fires got rejected as a replay the moment the
+        -- second reset landed after it. See server.lua's mirrored fix for the full timeline, and
+        -- secureControlHandlers.heartbeat_key_batch above for the SEPARATE append-only refill path
+        -- (which must never re-trigger this reset).
+        if heartbeatSessionFingerprint ~= decodedKeys[1] then
+            heartbeatKeyBatch = decodedKeys
+            heartbeatBatchStartCounter = 0
             heartbeatCounter = 0
+            heartbeatSessionFingerprint = decodedKeys[1]
+            heartbeatRefillInFlight = false
         end
         ensureHeartbeatThreadStarted()
     elseif reportTamper then

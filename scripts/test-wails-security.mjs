@@ -475,72 +475,86 @@ assert.match(server, /if not state\.banning and not state\.ready and now >= stat
 assert.match(server, /Secure transport could not initialize/);
 assert.match(server, /secure transport ready for/);
 
-// Client liveness heartbeat (user-authored ChaCha20 ping, hardened 2026-07-24): real per-session
-// key delivered fresh over wails:init (never a hardcoded constant), a random nonce per message
-// (never reused), and a strictly-increasing counter as plaintext so a captured packet can't be
-// replayed. Kept as its own mechanism, separate from the AES-GCM transport carriers.
-assert.match(nodeTransport, /heartbeatKey: crypto\.randomBytes\(32\)/);
-assert.match(nodeTransport, /wailsHeartbeatKeyHex/);
-assert.match(server, /local heartbeatKeys = \{\}/);
+// Client liveness heartbeat (user-authored originally; redesigned 2026-07-24 to authenticate-only
+// via Poly1305 instead of ChaCha20-encrypting the counter - the counter has no confidentiality
+// requirement, only authenticity/freshness, so a cipher/nonce was solving a problem this heartbeat
+// never had). Real per-session ONE-TIME keys, pre-generated server-side by Node's CSPRNG (never
+// derived, never hardcoded) and delivered fresh over wails:init, consumed by both sides via
+// position-based indexing (counter - batch start), NOT FIFO/consumption order, so one ordinary
+// lost heartbeat packet cannot desync the two sides. Kept as its own mechanism, separate from the
+// AES-GCM transport carriers.
+assert.match(
+  nodeTransport,
+  /heartbeatKeyBatch: Array\.from\(\{ length: HEARTBEAT_KEY_INITIAL_BATCH_SIZE \}, \(\) => crypto\.randomBytes\(32\)\)/,
+);
+assert.match(nodeTransport, /exports\('wailsHeartbeatKeyBatch'/);
+assert.match(nodeTransport, /exports\('wailsHeartbeatKeyRefill'/);
+assert.match(server, /local heartbeatKeyBatches = \{\}/);
 assert.match(server, /local heartbeatCounters = \{\}/);
-assert.match(server, /ingress\(\):wailsHeartbeatKeyHex\(src\)/);
-assert.match(server, /TriggerClientEvent\('wails:init', src, token, detectionConfig, transportConfigJson, heartbeatKeyHex\)/);
-assert.match(client, /local heartbeatKey = nil/);
+assert.match(server, /ingress\(\):wailsHeartbeatKeyBatch\(src\)/);
+assert.match(server, /TriggerClientEvent\('wails:init', src, token, detectionConfig, transportConfigJson, heartbeatKeyBatchJson\)/);
+assert.match(client, /local heartbeatKeyBatch = \{\}/);
 assert.doesNotMatch(client, /ghbzsregf783t2zgrfezdugfv827rg287fb27gfs8dfb83beguiheriughsg79r8ze73g389rbge7gvf387/, "the old hardcoded heartbeat key must not remain in the client");
 assert.doesNotMatch(server, /ghbzsregf783t2zgrfezdugfv827rg287fb27gfs8dfb83beguiheriughsg79r8ze73g389rbge7gvf387/, "the old hardcoded heartbeat key must not remain server-side");
 assert.doesNotMatch(client, /nonce = "823560150328"/, "the old hardcoded, reused-on-every-message nonce must not remain");
-assert.match(client, /local function randomNonceBytes\(\)/);
-assert.match(client, /local ct, tag = heartbeatSeal\(heartbeatKey, nonce, plaintext\)/);
-assert.match(server, /local decryptOk, plaintext = pcall\(heartbeatOpen, key, nonce, ciphertext, tag\)/);
-// Poly1305 auth tag (added 2026-07-24 on top of the ChaCha20 above): validated against Node's
-// real chacha20-poly1305 across 32 fixed/random cases, a full client-seal/server-open round trip,
-// and explicit tamper-rejection cases - see scripts/test-heartbeat-crypto.mjs, which actually
-// executes this code in a Lua VM rather than just matching source text like the checks here.
-assert.match(client, /local function heartbeatSeal\(key, nonce, plaintext\)/);
-assert.match(server, /local function heartbeatOpen\(key, nonce, ciphertext, tag\)/);
+// No cipher/nonce at all anymore - the counter has nothing to hide, only to authenticate.
+assert.doesNotMatch(client, /chacha20_block/, "the ChaCha20 heartbeat cipher must not be reintroduced client-side");
+assert.doesNotMatch(server, /chacha20_block/, "the ChaCha20 heartbeat cipher must not be reintroduced server-side");
+assert.match(client, /local tag = poly1305Mac\(plaintext, key\)/);
+assert.match(client, /trustedPcall\(zumserver, 'machmaldieseseinedingoderso', plaintext, tag\)/);
+// Poly1305 auth tag: validated against the RFC 8439 §2.5.2 published test vector, cross-checked
+// byte-for-byte between the client and server copies, and explicit tamper-rejection cases - see
+// scripts/test-heartbeat-crypto.mjs, which actually executes this code in a Lua VM rather than
+// just matching source text like the checks here.
 assert.match(client, /local function poly1305Mac\(msg, otk\)/);
 assert.match(server, /local function poly1305Mac\(msg, otk\)/);
-assert.match(server, /if type\(tag\) ~= 'string' or #tag ~= 16 then return nil, 'invalid_tag_length' end/);
-assert.match(server, /if expectedTag ~= tag then return nil, 'auth_failed' end/);
+assert.match(server, /local function heartbeatKeyForCounter\(src, counter\)/);
+assert.match(server, /local index = counter - batch\.startCounter/);
+assert.match(server, /if type\(plaintext\) ~= 'string' or #plaintext == 0 or #plaintext > 32 or type\(tag\) ~= 'string' or #tag ~= 16 then/);
+assert.match(server, /local tagOk, expectedTag = pcall\(poly1305Mac, plaintext, key\)/);
+assert.match(server, /if not tagOk or expectedTag ~= tag then/);
 
-// Regression (2026-07-24, root cause of a reliable, deterministic false ban on every join, found
-// after two earlier timing-race fixes did NOT resolve the reported ban): ingress.js hands back a
-// HEX string for the heartbeat key; the server must decode it to raw 32 bytes with
-// hexToBytesServer before using it as the ChaCha20 key, exactly like the client already does with
-// its own hexToBytes. Storing/using the 64-character hex STRING itself as "the key" made every
-// single heartbeat decrypt to garbage against the client's real 32-byte key, deterministically,
-// which is why it read as "replay or out-of-order counter" on every join regardless of timing.
+// Regression guard (originally found 2026-07-24 for the single-key design; still applies to the
+// batch version): ingress.js hands back HEX strings, which must be decoded to raw 32-byte keys
+// with hexToBytesServer before use - storing/using the hex STRING itself as "the key" was the
+// original bug and made every single heartbeat fail to authenticate, deterministically.
+assert.match(server, /local raw = hexToBytesServer\(hexArray\[i\]\)/);
+assert.match(server, /if not raw or #raw ~= 32 then return nil end/);
+
 const sendClientInitHeartbeatBlock = blockBetween(
   server,
-  "local heartbeatKeyHex = ingress():wailsHeartbeatKeyHex(src)",
+  "local heartbeatKeyBatchJson = ingress():wailsHeartbeatKeyBatch(src)",
   "TriggerClientEvent('wails:init'",
 );
-assert.match(sendClientInitHeartbeatBlock, /local heartbeatKeyBytes = hexToBytesServer\(heartbeatKeyHex\)/);
-assert.match(sendClientInitHeartbeatBlock, /if heartbeatKeyBytes and #heartbeatKeyBytes == 32 then/);
-assert.match(sendClientInitHeartbeatBlock, /if heartbeatKeys\[src\] ~= heartbeatKeyBytes then/);
-assert.doesNotMatch(
-  sendClientInitHeartbeatBlock,
-  /heartbeatKeys\[src\] = heartbeatKeyHex\b/,
-  "the raw hex string must never be stored/used directly as the heartbeat key",
-);
+assert.match(sendClientInitHeartbeatBlock, /local decodedKeys = decodeHeartbeatKeyBatchJson\(heartbeatKeyBatchJson\)/);
+assert.match(sendClientInitHeartbeatBlock, /if not existing or existing\.keys\[1\] ~= decodedKeys\[1\] then/);
 assert.ok(
-  sendClientInitHeartbeatBlock.indexOf("if heartbeatKeys[src] ~= heartbeatKeyBytes then")
+  sendClientInitHeartbeatBlock.indexOf("if not existing or existing.keys[1] ~= decodedKeys[1] then")
     < sendClientInitHeartbeatBlock.indexOf("heartbeatCounters[src] = 0"),
-  "heartbeatCounters[src] = 0 must be gated behind the key-changed check, not run unconditionally",
+  "heartbeatCounters[src] = 0 must be gated behind the batch-changed check, not run unconditionally",
 );
-// TriggerClientEvent must still send the HEX form - the client does its own hexToBytes decode.
-assert.match(server, /TriggerClientEvent\('wails:init', src, token, detectionConfig, transportConfigJson, heartbeatKeyHex\)/);
 const clientHeartbeatInitBlock = blockBetween(
   client,
-  "local decodedHeartbeatKey = Native.type(heartbeatKeyHex)",
+  "local decodeOk, hexKeys = Native.pcall(Native.json.decode, heartbeatKeyBatchJson)",
   "ensureHeartbeatThreadStarted()",
 );
-assert.match(clientHeartbeatInitBlock, /if heartbeatKey ~= decodedHeartbeatKey then/);
+assert.match(clientHeartbeatInitBlock, /if heartbeatSessionFingerprint ~= decodedKeys\[1\] then/);
 assert.ok(
-  clientHeartbeatInitBlock.indexOf("if heartbeatKey ~= decodedHeartbeatKey then")
+  clientHeartbeatInitBlock.indexOf("if heartbeatSessionFingerprint ~= decodedKeys[1] then")
     < clientHeartbeatInitBlock.indexOf("heartbeatCounter = 0"),
-  "heartbeatCounter = 0 must be gated behind the key-changed check, not run unconditionally",
+  "heartbeatCounter = 0 must be gated behind the batch-changed check, not run unconditionally",
 );
+
+// New in the 2026-07-24 redesign: a finite key batch WILL run out during a long session (unlike
+// the old ChaCha20 counter, which could run for centuries) - the client must ask for more well
+// before that happens, over the already-encrypted secure transport, not a new crypto channel.
+assert.match(client, /secureSend\('heartbeat_key_request', \{\}, 'critical'\)/);
+assert.match(client, /secureControlHandlers\.heartbeat_key_batch = function\(data\)/);
+assert.match(client, /heartbeatRefillInFlight = false/);
+assert.match(server, /heartbeat_key_request = function\(src\)/);
+assert.match(server, /local function handleHeartbeatKeyRequest\(src\)/);
+assert.match(server, /ingress\(\):wailsHeartbeatKeyRefill\(src\)/);
+assert.match(server, /sendSecureControl\(src, 'heartbeat_key_batch', \{ keys = hexArray \}\)/);
 
 // Regression (2026-07-24, confirmed live false ban on join, second root cause): playerJoining must
 // call sendClientInit with rotateToken=false, not true. GetPlayers() includes a connecting player
@@ -559,7 +573,7 @@ assert.doesNotMatch(playerJoiningHandler, /sendClientInit\(src, true\)/);
 
 const heartbeatEventHandler = blockBetween(
   server,
-  "AddEventHandler('machmaldieseseinedingoderso', function(nonceHex, ciphertext, tag)",
+  "AddEventHandler('machmaldieseseinedingoderso', function(plaintext, tag)",
   "-- Ping-gated kick vs. ban",
 );
 assert.match(heartbeatEventHandler, /if not sessionTokens\[src\] then return end/);
@@ -567,6 +581,7 @@ assert.match(heartbeatEventHandler, /if not allowRequest\(src, 'heartbeat'\) the
 assert.match(server, /heartbeat = \{ burst = 6, window = 10000 \}/);
 assert.match(heartbeatEventHandler, /counter <= lastCounter/, "a replayed or out-of-order counter must be rejected");
 assert.match(heartbeatEventHandler, /reportAndBanPlayer\(src, 'AntiCheatTamper', 'Client heartbeat replay or out-of-order counter', true\)/);
+assert.match(heartbeatEventHandler, /reportAndBanPlayer\(src, 'AntiCheatTamper', 'Client heartbeat failed to authenticate', true\)/);
 assert.match(heartbeatEventHandler, /heartbeatCounters\[src\] = counter/);
 assert.match(heartbeatEventHandler, /heartbeatLastSeenAt\[src\] = os\.time\(\) \* 1000/);
 assert.match(heartbeatEventHandler, /plaintext:match\('\^\(%d\+\):\(\[01\]\)\$'\)/);
@@ -584,7 +599,7 @@ assert.doesNotMatch(
   /heartbeatLastSeenAt\[src\] = os\.time\(\)/,
   "sendClientInit must not seed heartbeatLastSeenAt - it must only ever be set by a real accepted heartbeat",
 );
-assert.match(sendClientInitBlock, /heartbeatKeys\[src\] = heartbeatKeyBytes/);
+assert.match(sendClientInitBlock, /heartbeatKeyBatches\[src\] = \{ keys = decodedKeys, startCounter = 0 \}/);
 
 // A joining player stays isolated (spawnIsolation) until their first accepted heartbeat, not just
 // until ped movement is detected - the transport carrier and the heartbeat use separate keys/crypto
@@ -679,7 +694,7 @@ assert.doesNotMatch(initFailureHandler, /reportAndBanPlayer\(/);
 // ordinary C2S application path (detections, evidence, webrtc, live state) must use the encrypted
 // dispatcher, with no legacy downgrade handler left registered. The heartbeat is a deliberate,
 // disclosed exception (see client.lua/server.lua's own header comments on it) - it carries its own
-// ChaCha20 encryption end to end and does not depend on the AES-GCM transport session at all.
+// Poly1305 authentication end to end and does not depend on the AES-GCM transport session at all.
 assert.match(client, /local sessionToken = nil/);
 for (const legacyEvent of [
   "wails:reportDetection",
@@ -702,7 +717,7 @@ assert.match(client, /local zumserver = trustedTriggerServerEvent/);
 assert.match(client, /trustedPcall\(zumserver, 'machmaldieseseinedingoderso'/);
 
 // wails:init remains the only static server->client bootstrap event. Evidence, WebRTC, native
-// watch and the (differently-encrypted) heartbeat above all avoid the S2C challenge/response
+// watch and the (differently-authenticated) heartbeat above all avoid the S2C challenge/response
 // pattern the transport carriers otherwise use.
 const staticServerToClientEvents = [...server.matchAll(/TriggerClientEvent\('([^']+)'/g)].map((match) => match[1]);
 assert.deepEqual(staticServerToClientEvents, ["wails:init"]);
@@ -711,6 +726,7 @@ assert.deepEqual(staticClientRegistrations, ["wails:init"]);
 for (const controlKind of [
   "evidence_capture", "webrtc_start_stream", "webrtc_offer",
   "webrtc_ice_candidate", "webrtc_stop_stream", "native_watch_set_enabled",
+  "heartbeat_key_batch",
 ]) {
   assert.match(server, new RegExp(`['"]${controlKind}['"]`));
   assert.match(client, new RegExp(`secureControlHandlers\\.${controlKind}`));

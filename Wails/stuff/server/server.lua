@@ -14,10 +14,11 @@ local HEARTBEAT_INTERVAL_MS = 15000
 
 local sessionTokens = {} -- [playerSrc] = private session-ready marker/token issued with wails:init
 local transportWatch = {} -- [playerSrc] = server-owned encrypted carrier liveness state
--- Client liveness heartbeat (user-authored, ChaCha20-based - see the block near sendClientInit and
+-- Client liveness heartbeat (user-authored; redesigned 2026-07-24 to authenticate-only via Poly1305
+-- instead of ChaCha20-encrypting the counter - see the block near sendClientInit and
 -- reportAndBanPlayer's callers further below). Kept fully separate from transportWatch/the AES-GCM
--- carrier above; this is its own mechanism with its own key.
-local heartbeatKeys = {} -- [playerSrc] = raw 32-byte key, Node CSPRNG-generated in ingress.js
+-- carrier above; this is its own mechanism with its own keys.
+local heartbeatKeyBatches = {} -- [playerSrc] = { keys = {[i]=raw 32-byte one-time key}, startCounter = N }
 local heartbeatCounters = {} -- [playerSrc] = last accepted strictly-increasing heartbeat counter
 local heartbeatLastSeenAt = {} -- [playerSrc] = os.time()*1000 of the last accepted heartbeat
 local clientLiveState = {} -- [playerSrc] = display-only client telemetry; never used for detections
@@ -1645,6 +1646,24 @@ local function hexToBytesServer(hex)
     return table.concat(parts)
 end
 
+-- ingress.js hands back a JSON array of HEX strings (session.heartbeatKeyBatch.map(k =>
+-- k.toString('hex'))) - each must be decoded to its raw 32-byte key before use, same reasoning as
+-- the single-key version this replaced: storing the hex text itself as "the key" was a real,
+-- confirmed bug (2026-07-24) that made every heartbeat fail deterministically. Returns nil (not a
+-- partial array) on any malformed entry - a batch that's half-decodable is not safely usable.
+local function decodeHeartbeatKeyBatchJson(batchJson)
+    if type(batchJson) ~= 'string' then return nil end
+    local ok, hexArray = pcall(json.decode, batchJson)
+    if not ok or type(hexArray) ~= 'table' or #hexArray == 0 then return nil end
+    local keys = {}
+    for i = 1, #hexArray do
+        local raw = hexToBytesServer(hexArray[i])
+        if not raw or #raw ~= 32 then return nil end
+        keys[i] = raw
+    end
+    return keys
+end
+
 local function sendClientInit(src, rotateToken)
     if not src or GetPlayerName(src) == nil then return end
     local token = sessionTokens[src]
@@ -1662,26 +1681,22 @@ local function sendClientInit(src, rotateToken)
         return
     end
 
-    local heartbeatKeyHex = ingress():wailsHeartbeatKeyHex(src)
-    -- ingress.js hands back a HEX string (session.heartbeatKey.toString('hex')) - it must be
-    -- decoded to the raw 32-byte key before use. Storing the hex string itself as "the key" was a
-    -- real, confirmed bug (2026-07-24): the client correctly decodes with hexToBytes before using
-    -- it, so the server was encrypting/decrypting against a completely different, wrong 64-BYTE
-    -- value (the ASCII hex text) instead of the real 32-byte key - every single heartbeat decrypted
-    -- to garbage, deterministically, on every join, which is why the previous timing-race fixes
-    -- never actually resolved the reported ban even though they were real, separate bugs too.
-    local heartbeatKeyBytes = hexToBytesServer(heartbeatKeyHex)
-    if heartbeatKeyBytes and #heartbeatKeyBytes == 32 then
-        -- Only reset the replay counter when the key actually changes. wails:init legitimately
-        -- fires more than once per connection for the SAME key: playerJoining AND the client's own
-        -- wails:requestInit both fire on every normal join, not just a resource restart (see
-        -- wails:requestInit's own comment further below), and wailsHeartbeatKeyHex returns the same
-        -- key both times unless the session was actually destroyed (rotateToken branch above).
-        -- Resetting on every fire raced against the already-running heartbeat thread: a heartbeat
-        -- accepted between the two same-key wails:init sends got rejected as "replay" the moment the
-        -- second reset landed after it, since the client also restarts its own counter at 1.
-        if heartbeatKeys[src] ~= heartbeatKeyBytes then
-            heartbeatKeys[src] = heartbeatKeyBytes
+    local heartbeatKeyBatchJson = ingress():wailsHeartbeatKeyBatch(src)
+    local decodedKeys = decodeHeartbeatKeyBatchJson(heartbeatKeyBatchJson)
+    if decodedKeys then
+        -- Only reset the replay counter/batch when the batch actually changed (compared by its
+        -- first key). wails:init legitimately fires more than once per connection for the SAME
+        -- batch: playerJoining AND the client's own wails:requestInit both fire on every normal
+        -- join, not just a resource restart (see wails:requestInit's own comment further below),
+        -- and wailsHeartbeatKeyBatch returns the same batch both times unless the session was
+        -- actually destroyed (rotateToken branch above). Resetting on every fire raced against the
+        -- already-running heartbeat thread: a heartbeat accepted between the two same-batch
+        -- wails:init sends got rejected as "replay" the moment the second reset landed after it,
+        -- since the client also restarts its own counter at 0. See heartbeat_key_request further
+        -- below for the SEPARATE append-only path that grows this batch mid-session.
+        local existing = heartbeatKeyBatches[src]
+        if not existing or existing.keys[1] ~= decodedKeys[1] then
+            heartbeatKeyBatches[src] = { keys = decodedKeys, startCounter = 0 }
             heartbeatCounters[src] = 0
         end
         -- heartbeatLastSeenAt is deliberately NOT seeded here. It must only ever be set by a real
@@ -1692,12 +1707,12 @@ local function sendClientInit(src, rotateToken)
         -- stays isolated (transportWatch[src].spawnIsolation/heartbeatDeadline, see
         -- newTransportWatchState/markSpawnedIfMoved above) until their first real heartbeat lands.
     else
-        heartbeatKeys[src] = nil
+        heartbeatKeyBatches[src] = nil
         heartbeatCounters[src] = nil
-        logDev('failed to obtain client heartbeat key for ' .. tostring(src))
+        logDev('failed to obtain client heartbeat key batch for ' .. tostring(src))
     end
 
-    TriggerClientEvent('wails:init', src, token, detectionConfig, transportConfigJson, heartbeatKeyHex)
+    TriggerClientEvent('wails:init', src, token, detectionConfig, transportConfigJson, heartbeatKeyBatchJson)
 end
 
 -- Builds the Adaptive Card shown via deferrals.presentCard for a rejected reconnect attempt.
@@ -1831,9 +1846,9 @@ end)
 -- player first. An unconditional rotate here then destroyed that just-created session and issued a
 -- SECOND, different heartbeat key moments later - while the client's heartbeat thread, already
 -- running off the FIRST key, had an in-flight heartbeat encrypted with it. That heartbeat then hit
--- the server after heartbeatKeys[src] had already moved to the second key: decrypting a ciphertext
--- with the wrong key doesn't fail, it just produces garbage that fails the "^(%d+):([01])$" pattern
--- match, which read as "replay or out-of-order counter" and banned a player who had just joined
+-- the server after heartbeatKeyBatches[src] had already moved to the second batch: decrypting a
+-- ciphertext with the wrong key doesn't fail, it just produces garbage that fails the
+-- "^(%d+):([01])$" pattern match, which read as "replay or out-of-order counter" and banned a player who had just joined
 -- normally. sendClientInit(src, false) already rotates correctly for a genuinely fresh connection
 -- (sessionTokens[src] is nil, so "not token" still takes the rotate branch) - passing false only
 -- makes this call idempotent when something else (the watchdog) already initialized this src first.
@@ -1869,7 +1884,7 @@ AddEventHandler('playerDropped', function()
     transportWatch[src] = nil
     ingress():wailsTransportDestroySession(src)
     clientLiveState[src] = nil
-    heartbeatKeys[src] = nil
+    heartbeatKeyBatches[src] = nil
     heartbeatCounters[src] = nil
     heartbeatLastSeenAt[src] = nil
     local pendingCapture = pendingEvidenceCaptures[src]
@@ -2076,135 +2091,28 @@ local function handleSecureTransportReady(src)
 end
 
 -- ----------------------------------------------------------------------------
--- Client liveness heartbeat (user-authored, "ProtonAC"-style ChaCha20 ping) - server side.
+-- Client liveness heartbeat (user-authored originally, redesigned 2026-07-24) - server side.
 -- Counterpart to the client block near wails:init in client.lua; see its header comment for the
--- full list of fixes applied versus the originally-pasted version (real per-session key instead of
--- a hardcoded one, random per-message nonce instead of a reused one, a real strictly-increasing
--- counter instead of tostring(a function reference)). The ChaCha20 core is unchanged from what was
--- pasted - it's a correct implementation, decrypt is the same XOR-stream operation as encrypt.
+-- full history (real per-session key(s) instead of a hardcoded one, a real strictly-increasing
+-- counter instead of tostring(a function reference), and the 2026-07-24 redesign from
+-- ChaCha20-encrypting the counter to authenticating it directly with Poly1305). The counter has no
+-- confidentiality requirement - only authenticity/freshness - so there is nothing for a cipher to
+-- protect here; encrypting it was solving a problem this heartbeat never had. Poly1305 needs a
+-- genuinely fresh, uniformly random 32-byte one-time key per message (reusing one is a known
+-- break); rather than derive that from a long-term secret via a cipher/hash (which reintroduces
+-- everything just removed), the server pre-generates real CSPRNG one-time keys in ingress.js and
+-- both sides simply consume them by position - see the batch handling below and
+-- decodeHeartbeatKeyBatchJson above.
 -- ----------------------------------------------------------------------------
-
-
-local function ichpusteRauchrauswienFoehnGuckmeineFrauanvollschnheisstTlowrapswillwinHojaeyAllesistgutsolangdudabeiBistbitteLilBitchLassmichniemalsalleineIchbinaufXansziehImKornmeineKreisehoerSieaufTwitterimReallifedannleiseja(key, nonce, counter, plaintext)
-    counter = counter or 1
-    local bitops = {}
-    if bit32 then
-        bitops.xor = bit32.bxor
-        bitops.rol = bit32.lrotate
-    elseif (type(require) == "function") then
-        local ok, bit = pcall(require, "bit")
-        if ok and bit then
-            bitops.xor = bit.bxor
-            bitops.rol = function(x,r) return bit.bor(bit.lshift(x,r), bit.rshift(x,32-r)) end
-        end
-    end
-    -- Both fixes below (2026-07-24, found while implementing an auth tag): the ORIGINAL pasted
-    -- code, even after the quarter_round structural fix, silently corrupted values in a Lua build
-    -- with 32-bit (not 64-bit) integers - an addition/multiplication that stays in Lua's native
-    -- integer subtype can overflow at 2^31 there, BEFORE the "%2^32" masking pattern used
-    -- throughout this file ever gets a chance to run (mod doesn't undo a wraparound that already
-    -- happened to its input). Lua's `/` and `^` always return floats regardless of operand type,
-    -- which is what made most of this code accidentally safe already - these two spots were the
-    -- exceptions, doing a `+`/`*` between two values that could both still be plain integers.
-    -- Forcing a float literal on one side is enough; Lua promotes the whole expression from there.
-    -- Verified against Node's native crypto (real ChaCha20 keystream + RFC 8439 test vector) and
-    -- against 49 random ChaCha20-Poly1305 cases - see scripts/test-heartbeat-crypto.mjs.
-    if not bitops.xor then
-        local function bxor(a,b)
-            local r=0; local bitv=1.0
-            for i=0,31 do
-                local abit = math.floor(a/2^i)%2
-                local bbit = math.floor(b/2^i)%2
-                if abit ~= bbit then r = r + bitv end
-                bitv = bitv*2
-            end
-            return r
-        end
-        local function rol(a,r)
-            r = r % 32
-            local left = (a*2^r) % 2^32
-            local right = math.floor(a / 2^(32-r))
-            return (left+right) % 2^32
-        end
-        bitops.xor = bxor
-        bitops.rol = rol
-    end
-
-    local function le_bytes_to_u32(b,i)
-        local a0 = string.byte(b,i) or 0
-        local a1 = string.byte(b,i+1) or 0
-        local a2 = string.byte(b,i+2) or 0
-        local a3 = string.byte(b,i+3) or 0
-        return a0 + a1*256 + a2*65536 + a3*16777216.0
-    end
-    local function u32_to_le_bytes(x)
-        local b0 = x%256
-        local b1 = math.floor(x/256)%256
-        local b2 = math.floor(x/65536)%256
-        local b3 = math.floor(x/16777216)%256
-        return string.char(b0,b1,b2,b3)
-    end
-    local function bytes_to_u32_list(s)
-        local t = {}
-        for i=1,#s,4 do t[#t+1] = le_bytes_to_u32(s,i) end
-        return t
-    end
-    -- Fixed (2026-07-24, confirmed via the same external validation as above): the originally
-    -- pasted quarter_round only ever reassigned a and c - b and d were returned unchanged. Per
-    -- RFC 8439 §2.1 all four words must be updated every quarter round; the un-updated version
-    -- meant the second half of the 32-byte key and the nonce/counter never got mixed by ANY of
-    -- the 20 rounds, and leaked back out doubled (mod 2^32) in the keystream - recoverable to
-    -- ~31 bits per word from a single observed packet.
-    local function quarter_round(a,b,c,d)
-        a = (a+b)%2^32; d = bitops.xor(d,a); d = bitops.rol(d,16)
-        c = (c+d)%2^32; b = bitops.xor(b,c); b = bitops.rol(b,12)
-        a = (a+b)%2^32; d = bitops.xor(d,a); d = bitops.rol(d,8)
-        c = (c+d)%2^32; b = bitops.xor(b,c); b = bitops.rol(b,7)
-        return a,b,c,d
-    end
-    local function chacha20_block(key32,counter,nonce32)
-        local state = {0x61707865,0x3320646e,0x79622d32,0x6b206574}
-        for i=1,8 do state[4+i] = key32[i] end
-        state[13] = counter
-        state[14],state[15],state[16] = nonce32[1],nonce32[2],nonce32[3]
-        local w = {}
-        for i=1,16 do w[i]=state[i] end
-        for _=1,10 do
-            w[1],w[5],w[9],w[13] = quarter_round(w[1],w[5],w[9],w[13])
-            w[2],w[6],w[10],w[14] = quarter_round(w[2],w[6],w[10],w[14])
-            w[3],w[7],w[11],w[15] = quarter_round(w[3],w[7],w[11],w[15])
-            w[4],w[8],w[12],w[16] = quarter_round(w[4],w[8],w[12],w[16])
-            w[1],w[6],w[11],w[16] = quarter_round(w[1],w[6],w[11],w[16])
-            w[2],w[7],w[12],w[13] = quarter_round(w[2],w[7],w[12],w[13])
-            w[3],w[8],w[9],w[14] = quarter_round(w[3],w[8],w[9],w[14])
-            w[4],w[5],w[10],w[15] = quarter_round(w[4],w[5],w[10],w[15])
-        end
-        local out = {}
-        for i=1,16 do out[i]=u32_to_le_bytes((w[i]+state[i])%2^32) end
-        return table.concat(out)
-    end
-
-    local key32 = bytes_to_u32_list(key)
-    local nonce32 = bytes_to_u32_list(nonce)
-    local out, pos, n = {}, 1, #plaintext
-    while pos <= n do
-        local block = chacha20_block(key32,counter,nonce32)
-        counter = (counter+1) % 2^32
-        local take = math.min(64, n-pos+1)
-        local ks = string.sub(block,1,take)
-        local chunk = string.sub(plaintext,pos,pos+take-1)
-        local parts = {}
-        for i=1,take do parts[i] = string.char(bitops.xor(string.byte(chunk,i),string.byte(ks,i))) end
-        out[#out+1] = table.concat(parts)
-        pos = pos + take
-    end
-    return table.concat(out)
-end
 
 -- ----------------------------------------------------------------------------
 -- Poly1305 authentication tag (RFC 8439) - server-side counterpart to client.lua's block of the
 -- same name. See that file's header comment for why 13-bit limbs instead of the usual 26-bit
--- reference layout, and for the external validation this was checked against.
+-- reference layout, and for the external validation this was checked against. No longer wrapped in
+-- the RFC 8439 ChaCha20-Poly1305 AEAD's pad16/length framing (see heartbeatTag/heartbeatVerify
+-- below) - that framing exists to bind Poly1305 to a specific AAD+ciphertext pairing, which this
+-- heartbeat has no use for since it authenticates a single plaintext message directly, exactly
+-- Bernstein's original one-time-authenticator usage.
 -- ----------------------------------------------------------------------------
 local POLY_LIMB_BITS = 13
 local POLY_LIMB_SIZE = 2 ^ POLY_LIMB_BITS
@@ -2358,32 +2266,16 @@ local function poly1305Mac(msg, otk)
     return table.concat(mac)
 end
 
-local function polyPad16(data)
-    local r = #data % 16
-    if r == 0 then return '' end
-    return string.rep('\0', 16 - r)
-end
-
-local function polyU64le(n)
-    local bytes = {}
-    for i = 1, 8 do
-        bytes[i] = string.char(n % 256)
-        n = math.floor(n / 256)
-    end
-    return table.concat(bytes)
-end
-
--- Verifies the tag (constant-time-ish via full-length comparison, not short-circuited) before
--- ever decrypting - an unauthenticated ciphertext is never turned into plaintext at all.
-local function heartbeatOpen(key, nonce, ciphertext, tag)
-    if type(tag) ~= 'string' or #tag ~= 16 then return nil, 'invalid_tag_length' end
-    local zero32 = string.rep('\0', 32)
-    local otk = ichpusteRauchrauswienFoehnGuckmeineFrauanvollschnheisstTlowrapswillwinHojaeyAllesistgutsolangdudabeiBistbitteLilBitchLassmichniemalsalleineIchbinaufXansziehImKornmeineKreisehoerSieaufTwitterimReallifedannleiseja(key, nonce, 0, zero32)
-    local macData = ciphertext .. polyPad16(ciphertext) .. polyU64le(0) .. polyU64le(#ciphertext)
-    local expectedTag = poly1305Mac(macData, otk)
-    if expectedTag ~= tag then return nil, 'auth_failed' end
-    local plaintext = ichpusteRauchrauswienFoehnGuckmeineFrauanvollschnheisstTlowrapswillwinHojaeyAllesistgutsolangdudabeiBistbitteLilBitchLassmichniemalsalleineIchbinaufXansziehImKornmeineKreisehoerSieaufTwitterimReallifedannleiseja(key, nonce, 1, ciphertext)
-    return plaintext
+-- Position-indexed, not FIFO-consumed: any given counter value always maps to the same batch
+-- slot regardless of what happened to messages before or after it, so one ordinary lost heartbeat
+-- packet can never desync client and server the way consuming a shared queue in strict send order
+-- would - see ingress.js's matching comment on wailsHeartbeatKeyBatch/wailsHeartbeatKeyRefill.
+local function heartbeatKeyForCounter(src, counter)
+    local batch = heartbeatKeyBatches[src]
+    if not batch then return nil end
+    local index = counter - batch.startCounter
+    if index < 1 or index > #batch.keys then return nil end
+    return batch.keys[index]
 end
 
 -- Client sends every 5s (see client.lua's HEARTBEAT_SEND_INTERVAL_MS). The miss threshold is a
@@ -2394,42 +2286,83 @@ end
 local CLIENT_HEARTBEAT_MISS_THRESHOLD_MS = 12000
 local CLIENT_HEARTBEAT_CHECK_INTERVAL_MS = 5000
 
-RegisterNetEvent('machmaldieseseinedingoderso')
-AddEventHandler('machmaldieseseinedingoderso', function(nonceHex, ciphertext, tag)
-    local src = source
-    -- No session yet (still connecting) - not evidence of tampering, the client hasn't received a
-    -- key to encrypt with at all.
-    if not sessionTokens[src] then return end
+-- Client requests more keys via the encrypted secure-transport 'heartbeat_key_request' message
+-- (see secureMessageHandlers further below) well before it actually runs out; this just services
+-- that request. Rides the existing 'heartbeat' rate-limit bucket rather than a dedicated one - a
+-- refill happens roughly once per HEARTBEAT_KEY_REFILL_BATCH_SIZE*5s (~10 minutes), far under that
+-- bucket's headroom, so no new rate-limit surface is needed for it.
+local function handleHeartbeatKeyRequest(src)
+    local batch = heartbeatKeyBatches[src]
+    if not batch then return end
     if not allowRequest(src, 'heartbeat') then return end
 
-    local key = heartbeatKeys[src]
-    if not key then return end -- key delivery failed server-side (see sendClientInit) - not the player's fault
-
-    local nonce = hexToBytesServer(nonceHex)
-    if not nonce or #nonce ~= 12 or type(ciphertext) ~= 'string' or #ciphertext == 0 or #ciphertext > 32 then
-        reportAndBanPlayer(src, 'AntiCheatTamper', 'Malformed client heartbeat packet', true)
+    local refillJson = ingress():wailsHeartbeatKeyRefill(src)
+    local decodeOk, hexArray = pcall(json.decode, refillJson)
+    if not decodeOk or type(hexArray) ~= 'table' or #hexArray == 0 then
+        logDev('failed to refill heartbeat key batch for ' .. tostring(src))
         return
     end
 
-    -- heartbeatOpen verifies the Poly1305 tag before ever decrypting - a bit-flipped or forged
-    -- ciphertext is rejected outright instead of turning into some other, still-plausible-looking
-    -- plaintext (plain ChaCha20 has no integrity check at all; this is what closes that gap).
-    local decryptOk, plaintext = pcall(heartbeatOpen, key, nonce, ciphertext, tag)
-    if not decryptOk or type(plaintext) ~= 'string' then
-        reportAndBanPlayer(src, 'AntiCheatTamper', 'Client heartbeat failed to decrypt or authenticate', true)
+    local rawKeys = {}
+    for i = 1, #hexArray do
+        local raw = hexToBytesServer(hexArray[i])
+        if not raw or #raw ~= 32 then
+            logDev('malformed heartbeat key refill entry for ' .. tostring(src))
+            return
+        end
+        rawKeys[i] = raw
+    end
+    for i = 1, #rawKeys do
+        batch.keys[#batch.keys + 1] = rawKeys[i]
+    end
+
+    -- Relay the same hex strings ingress.js just generated - the client appends them to its own
+    -- array the same way (see client.lua's secureControlHandlers.heartbeat_key_batch).
+    sendSecureControl(src, 'heartbeat_key_batch', { keys = hexArray })
+end
+
+RegisterNetEvent('machmaldieseseinedingoderso')
+AddEventHandler('machmaldieseseinedingoderso', function(plaintext, tag)
+    local src = source
+    -- No session yet (still connecting) - not evidence of tampering, the client hasn't received
+    -- any keys to authenticate with at all.
+    if not sessionTokens[src] then return end
+    if not allowRequest(src, 'heartbeat') then return end
+
+    if type(plaintext) ~= 'string' or #plaintext == 0 or #plaintext > 32 or type(tag) ~= 'string' or #tag ~= 16 then
+        reportAndBanPlayer(src, 'AntiCheatTamper', 'Malformed client heartbeat packet', true)
         return
     end
 
     -- "<counter>:<tamperFlag>" - the tamper flag is a second, independent channel for the exact
     -- same latched-tamper-findings signal flushTamperReport already sends over the static
     -- wails:nativeTampered event (see client.lua's header comment on this heartbeat for why a
-    -- second channel through different key/event/carrier is worth the one extra byte).
+    -- second channel through different key/event/carrier is worth the one extra byte). Parsed
+    -- before authentication only to pick which one-time key to verify against below - nothing here
+    -- is trusted or acted on until the Poly1305 tag actually matches.
     local counterPart, tamperFlag = plaintext:match('^(%d+):([01])$')
     local counter = tonumber(counterPart)
+    if not counter then
+        reportAndBanPlayer(src, 'AntiCheatTamper', 'Malformed client heartbeat packet', true)
+        return
+    end
+
+    local key = heartbeatKeyForCounter(src, counter)
+    if not key then return end -- key not (yet) available server-side (see handleHeartbeatKeyRequest above) - not the player's fault
+
+    -- A forged or bit-flipped plaintext is rejected outright here, before it's ever treated as a
+    -- real counter/tamper-flag pair.
+    local tagOk, expectedTag = pcall(poly1305Mac, plaintext, key)
+    if not tagOk or expectedTag ~= tag then
+        reportAndBanPlayer(src, 'AntiCheatTamper', 'Client heartbeat failed to authenticate', true)
+        return
+    end
+
     local lastCounter = heartbeatCounters[src]
-    if not counter or not lastCounter or counter <= lastCounter then
-        -- Also catches a captured-and-replayed packet: the counter inside the ciphertext can't be
-        -- forged without the key, so a replay always fails the strictly-greater-than check.
+    if not lastCounter or counter <= lastCounter then
+        -- Also catches a captured-and-replayed packet: a replayed (plaintext, tag) pair is only
+        -- ever valid for the counter value it already carries, which can never be greater than one
+        -- already accepted.
         reportAndBanPlayer(src, 'AntiCheatTamper', 'Client heartbeat replay or out-of-order counter', true)
         return
     end
@@ -2620,6 +2553,9 @@ local secureMessageHandlers = {
     end,
     detection_report = function(src, body)
         handleSecureDetectionReport(src, body)
+    end,
+    heartbeat_key_request = function(src)
+        handleHeartbeatKeyRequest(src)
     end,
 }
 

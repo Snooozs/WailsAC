@@ -568,6 +568,17 @@ const WailsTransportV2 = (() => {
     // event-hook tests. A lane number in a timeout only identifies the last routed challenge; it
     // does not by itself prove that the carrier length caused the failure.
     const LANE_LENGTHS = Object.freeze([32, 48, 64]);
+    // Client liveness heartbeat (2026-07-24, redesigned) - authenticate-only via a keyed Poly1305
+    // MAC, no encryption at all: the heartbeat's counter has no confidentiality requirement, only
+    // authenticity, so there is no reason to run it through a cipher. Poly1305 needs a genuinely
+    // fresh, uniformly random 32-byte one-time key per message (reusing one across messages is a
+    // known break) - rather than derive that per-message from a long-term secret (which would need
+    // a cipher/hash again, just moving the complexity), the server pre-generates real CSPRNG keys
+    // and hands them out ahead of use. Client and server both index into this array by
+    // (counter - batch start) rather than consuming it as a FIFO queue, so a single lost heartbeat
+    // packet cannot desync the two sides - see server.lua's mirrored comment for why that matters.
+    const HEARTBEAT_KEY_INITIAL_BATCH_SIZE = 128;
+    const HEARTBEAT_KEY_REFILL_BATCH_SIZE = 128;
 
     function randomEventName(length) {
         let value = '';
@@ -683,11 +694,15 @@ const WailsTransportV2 = (() => {
             c2sReplay: { max: c2sStart - 1n, bitmap: 0n },
             frameWindowAt: Date.now(),
             frameCount: 0,
-            // Dedicated key for the client's own ChaCha20 liveness heartbeat (separate from the
+            // One-time Poly1305 key batch for the client's own liveness heartbeat (separate from the
             // AES-GCM transport above) - real per-session CSPRNG output instead of a hardcoded
-            // constant. Node's crypto.randomBytes, same trust level as the transport secret itself;
-            // Lua's math.random is not used here on purpose (see server.lua's generateToken comment).
-            heartbeatKey: crypto.randomBytes(32),
+            // constant or a derived key. Node's crypto.randomBytes, same trust level as the
+            // transport secret itself; Lua's math.random is not used here on purpose (see
+            // server.lua's generateToken comment). Generated once up front so a redundant
+            // sendClientInit re-fire (see wailsHeartbeatKeyBatch below) returns the same batch
+            // instead of silently rotating it out from under an already-running heartbeat thread -
+            // the same bug class server.lua's own comment on this describes for the old design.
+            heartbeatKeyBatch: Array.from({ length: HEARTBEAT_KEY_INITIAL_BATCH_SIZE }, () => crypto.randomBytes(32)),
         };
         sessions.set(src, session);
         return session;
@@ -706,7 +721,7 @@ const WailsTransportV2 = (() => {
         session.s2cKey.fill(0);
         session.c2sPrefix.fill(0);
         session.s2cPrefix.fill(0);
-        session.heartbeatKey.fill(0);
+        for (const key of session.heartbeatKeyBatch) key.fill(0);
         sessions.delete(src);
         return true;
     }
@@ -838,12 +853,28 @@ const WailsTransportV2 = (() => {
     });
     // Deliberately its own export rather than folded into publicSessionConfig()/transportConfigJson:
     // that JSON also gets relayed verbatim to the NUI/browser for the AES-GCM WebCrypto import (see
-    // client.lua's installTransportConfig), and the ChaCha20 heartbeat below is a fully separate
-    // mechanism from that transport. getOrCreateSession() reuses the same session record, so this
-    // always returns the same key for the lifetime of one session, not a fresh one per call.
-    exports('wailsHeartbeatKeyHex', (sourceValue) => {
+    // client.lua's installTransportConfig), and the heartbeat below is a fully separate mechanism
+    // from that transport. getOrCreateSession() reuses the same session record, so this always
+    // returns the same batch for the lifetime of one session, not a fresh one per call - a
+    // redundant sendClientInit re-fire (playerJoining + the client's own wails:requestInit both
+    // fire on every normal join) must see the identical batch, or server.lua's own idempotency
+    // check for "did the session actually change" would misfire (see its comment on this).
+    exports('wailsHeartbeatKeyBatch', (sourceValue) => {
         const session = getOrCreateSession(Number(sourceValue));
-        return session ? session.heartbeatKey.toString('hex') : null;
+        return session ? JSON.stringify(session.heartbeatKeyBatch.map((k) => k.toString('hex'))) : null;
+    });
+    // Called only when server.lua's client explicitly signals it is running low (see
+    // heartbeat_key_request in server.lua) - always appends genuinely fresh keys, unlike the
+    // idempotent initial batch above. Returns only the newly appended keys, not the full history;
+    // both sides simply keep appending to their own array and index into it by
+    // (counter - batch start), so a lost refill push just means the client asks again later - see
+    // server.lua's comment on why this is safe.
+    exports('wailsHeartbeatKeyRefill', (sourceValue) => {
+        const session = sessions.get(Number(sourceValue));
+        if (!session) return null;
+        const fresh = Array.from({ length: HEARTBEAT_KEY_REFILL_BATCH_SIZE }, () => crypto.randomBytes(32));
+        session.heartbeatKeyBatch.push(...fresh);
+        return JSON.stringify(fresh.map((k) => k.toString('hex')));
     });
     exports('wailsTransportDestroySession', (sourceValue) => destroySession(Number(sourceValue)));
     exports('wailsTransportHasSession', (sourceValue) => sessions.has(Number(sourceValue)));

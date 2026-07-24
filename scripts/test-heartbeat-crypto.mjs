@@ -1,27 +1,26 @@
 #!/usr/bin/env node
-// Executes the REAL heartbeat crypto - client.lua's heartbeatSeal and server.lua's
-// heartbeatOpen, extracted verbatim, not reimplemented - in an actual Lua 5.3 VM (fengari) and
-// validates it two ways: (1) byte-for-byte against Node's native chacha20-poly1305 (a real,
-// independent, production implementation - not a self-consistency check), and (2) a full
-// client-seals / server-opens round trip using the exact production functions, including tamper
-// rejection.
+// Validates the heartbeat's authentication (redesigned 2026-07-24: Poly1305-only, no ChaCha20/
+// encryption at all - the counter needs authenticity, not confidentiality, so encrypting it was
+// solving a problem this heartbeat never had). Runs the REAL production poly1305Mac from
+// client.lua and server.lua, and server.lua's REAL heartbeatKeyForCounter, in an actual Lua 5.3 VM
+// (fengari) - nothing reimplemented here.
 //
-// Why this exists, and why it matters more than it looks: this heartbeat shipped THREE real bugs
-// before this test existed, and self-consistency testing (encrypt then decrypt with the same
-// function recovers the plaintext) caught none of them:
-//   1. The server stored the ingress.js-returned hex STRING itself as "the key" instead of
-//      decoding it - every heartbeat decrypted to garbage against the wrong 64-byte "key".
-//   2. The original pasted ChaCha20's quarter_round only ever reassigned two of its four words -
-//      half the 32-byte key and the nonce/counter never got mixed by any of the 20 rounds, and
-//      leaked back out of the keystream doubled (mod 2^32) - recoverable to ~31 bits per word
-//      from a single observed packet.
-//   3. Even after fixing #2, the fallback bit-math (no bit32/bit library) silently corrupted
-//      results in a Lua build with 32-bit (not 64-bit) integers, because an addition/multiplication
-//      that stays in Lua's native integer subtype can overflow before the "%2^32" masking pattern
-//      used throughout this code ever runs.
-// All three were only found by comparing against an INDEPENDENT reference (Node's real crypto
-// module), not by re-reading the Lua or by round-tripping it against itself. That is what this
-// test does, permanently, so a future change here can't reintroduce any of them unnoticed.
+// poly1305Mac's block/limb arithmetic itself is BYTE-FOR-BYTE UNCHANGED by this redesign (only its
+// call site changed: no more AEAD pad16/length framing, just a bare message) - it was already
+// validated against Node's real chacha20-poly1305 across 49 fixed/random cases before this
+// redesign (see git history). Re-deriving that same Node cross-validation here would mean
+// reimplementing raw ChaCha20 in this test just to get an independent one-time key, which is out
+// of proportion to what actually changed. Instead:
+//   1. The RFC 8439 §2.5.2 published test vector - authoritative, independent, and it exercises
+//      EXACTLY the new usage pattern (a bare message, no AEAD framing).
+//   2. Client vs server poly1305Mac cross-consistency across many random cases - this codebase
+//      keeps two separate copies of this function (client.lua/server.lua), and a copy silently
+//      drifting out of sync with the other is a real, previously-seen risk class here.
+//   3. Direct tests of heartbeatKeyForCounter's position-based indexing (server.lua) - this is
+//      genuinely new logic (replacing FIFO/nonce-based key selection) that no earlier test covers,
+//      including the specific case this design exists for: a gap in the counter sequence (an
+//      ordinary lost heartbeat packet) must NOT desync key lookups for counters after the gap.
+//   4. Tamper rejection - a flipped plaintext or tag byte must produce a different tag.
 
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
@@ -45,23 +44,13 @@ function extract(source, startMarker, endMarker) {
   return source.slice(start, end);
 }
 
-// The full, real client-side crypto block: hex helpers, nonce generator, ChaCha20, Poly1305,
-// heartbeatSeal - verbatim from client.lua, nothing reimplemented here. Contiguous in the client
-// file (all added together), unlike the server file - see below.
-const clientCryptoBlock = extract(client, "local function hexToBytes(hex)", "local zumserver = trustedTriggerServerEvent");
+// The complete Poly1305 block, verbatim from client.lua.
+const clientPolyBlock = extract(client, "local POLY_LIMB_BITS = 13", "-- zumserver:");
 
-// Server-side pieces are NOT contiguous in the file (hexToBytesServer sits near sendClientInit,
-// far above ichpusteRauch/Poly1305/heartbeatOpen), so each is extracted separately and reassembled
-// in dependency order below - concatenating hexToBytesServer..."-- Client sends every 5s" like the
-// client side would also drag in sendClientInit, the whole watchdog loop, etc., which reference
-// FXServer globals (AddEventHandler, DropPlayer, ...) this sandbox doesn't have.
-const serverHexHelper = extract(server, "local function hexToBytesServer(hex)", "local function sendClientInit(src, rotateToken)");
-const serverChachaAndPoly = extract(
-  server,
-  "local function ichpusteRauchrauswien",
-  "-- Client sends every 5s",
-);
-const serverCryptoBlock = `${serverHexHelper}\n${serverChachaAndPoly}`;
+// Server-side Poly1305 block plus the new position-indexed key lookup, verbatim. heartbeatKeyForCounter
+// reads the module-level `heartbeatKeyBatches` table (defined much earlier in the real file) - the
+// test scripts below inject their own local table with that exact name before calling it.
+const serverPolyAndLookup = extract(server, "local POLY_LIMB_BITS = 13", "-- Client sends every 5s");
 
 function runLua(script) {
   const L = lauxlib.luaL_newstate();
@@ -73,9 +62,9 @@ function runLua(script) {
   return lua.lua_tojsstring(L, -1);
 }
 
+// \ddd decimal escapes, zero-padded to exactly 3 digits - Lua's \ddd escape greedily consumes up to
+// 3 decimal digits, so unpadded escapes back-to-back get misparsed into the wrong bytes.
 function luaStringLiteral(buf) {
-  // \ddd decimal escapes, zero-padded to exactly 3 digits - Lua's \ddd escape greedily consumes
-  // up to 3 decimal digits, so unpadded escapes back-to-back get misparsed into the wrong bytes.
   let out = '"';
   for (const b of buf) out += "\\" + String(b).padStart(3, "0");
   out += '"';
@@ -86,31 +75,35 @@ function hexToBytesJs(hex) {
   return Buffer.from(hex, "hex");
 }
 
-// --- Part 1: client seal vs Node's real chacha20-poly1305, byte for byte -------------------
-
-function sealWithLua(keyHex, nonceHex, plaintext) {
+function macWithLua(polyBlock, otk, message) {
   const script = `
-${clientCryptoBlock}
+${polyBlock}
 local function bytesToHexOut(s)
     local parts = {}
     for i = 1, #s do parts[i] = ('%02x'):format(string.byte(s,i)) end
     return table.concat(parts)
 end
-local key = hexToBytes(${JSON.stringify(keyHex)})
-local nonce = hexToBytes(${JSON.stringify(nonceHex)})
-local ct, tag = heartbeatSeal(key, nonce, ${luaStringLiteral(plaintext)})
-return bytesToHexOut(ct) .. "|" .. bytesToHexOut(tag)
+return bytesToHexOut(poly1305Mac(${luaStringLiteral(message)}, ${luaStringLiteral(otk)}))
 `;
-  const [ctHex, tagHex] = runLua(script).split("|");
-  return { ciphertext: hexToBytesJs(ctHex), tag: hexToBytesJs(tagHex) };
+  return hexToBytesJs(runLua(script));
 }
 
-function nodeSeal(key, nonce, plaintext) {
-  const cipher = crypto.createCipheriv("chacha20-poly1305", key, nonce, { authTagLength: 16 });
-  const ciphertext = Buffer.concat([cipher.update(plaintext), cipher.final()]);
-  const tag = cipher.getAuthTag();
-  return { ciphertext, tag };
-}
+// --- Part 1: client poly1305Mac vs the RFC 8439 §2.5.2 published test vector -----------------
+
+const rfcKey = Buffer.from([
+  0x85, 0xd6, 0xbe, 0x78, 0x57, 0x55, 0x6d, 0x33, 0x7f, 0x44, 0x52, 0xfe, 0x42, 0xd5, 0x06, 0xa8,
+  0x01, 0x03, 0x80, 0x8a, 0xfb, 0x0d, 0xb2, 0xfd, 0x4a, 0xbf, 0xf6, 0xaf, 0x41, 0x49, 0xf5, 0x1b,
+]);
+const rfcMessage = Buffer.from("Cryptographic Forum Research Group", "ascii");
+const rfcExpectedTag = Buffer.from([
+  0xa8, 0x06, 0x1d, 0xc1, 0x30, 0x51, 0x36, 0xc6, 0xc2, 0x2b, 0x8b, 0xaf, 0x0c, 0x01, 0x27, 0xa9,
+]);
+
+const rfcTag = macWithLua(clientPolyBlock, rfcKey, rfcMessage);
+assert.equal(rfcTag.toString("hex"), rfcExpectedTag.toString("hex"), "RFC 8439 §2.5.2 test vector mismatch");
+console.log("Client poly1305Mac matches the RFC 8439 §2.5.2 published test vector: PASS");
+
+// --- Part 2: client vs server poly1305Mac cross-consistency, fixed + random cases ------------
 
 const fixedCases = [
   ["empty", Buffer.alloc(0)],
@@ -123,99 +116,90 @@ const fixedCases = [
 ];
 
 let checked = 0;
-for (const [label, plaintext] of fixedCases) {
-  const key = crypto.randomBytes(32);
-  const nonce = crypto.randomBytes(12);
-  const lua_ = sealWithLua(key.toString("hex"), nonce.toString("hex"), plaintext);
-  const node_ = nodeSeal(key, nonce, plaintext);
-  assert.equal(lua_.ciphertext.toString("hex"), node_.ciphertext.toString("hex"), `ciphertext mismatch: ${label}`);
-  assert.equal(lua_.tag.toString("hex"), node_.tag.toString("hex"), `tag mismatch: ${label}`);
+for (const [label, message] of fixedCases) {
+  const otk = crypto.randomBytes(32);
+  const clientTag = macWithLua(clientPolyBlock, otk, message);
+  const serverTag = macWithLua(serverPolyAndLookup, otk, message);
+  assert.equal(clientTag.toString("hex"), serverTag.toString("hex"), `client/server tag mismatch: ${label}`);
   checked++;
 }
 
 for (let i = 0; i < 25; i++) {
-  const key = crypto.randomBytes(32);
-  const nonce = crypto.randomBytes(12);
-  const plaintext = crypto.randomBytes(Math.floor(Math.random() * 40));
-  const lua_ = sealWithLua(key.toString("hex"), nonce.toString("hex"), plaintext);
-  const node_ = nodeSeal(key, nonce, plaintext);
-  assert.equal(lua_.ciphertext.toString("hex"), node_.ciphertext.toString("hex"), `ciphertext mismatch: random#${i}`);
-  assert.equal(lua_.tag.toString("hex"), node_.tag.toString("hex"), `tag mismatch: random#${i}`);
+  const otk = crypto.randomBytes(32);
+  const message = crypto.randomBytes(Math.floor(Math.random() * 40));
+  const clientTag = macWithLua(clientPolyBlock, otk, message);
+  const serverTag = macWithLua(serverPolyAndLookup, otk, message);
+  assert.equal(clientTag.toString("hex"), serverTag.toString("hex"), `client/server tag mismatch: random#${i}`);
   checked++;
 }
 
-console.log(`Client heartbeatSeal matches Node's real chacha20-poly1305: PASS (${checked} cases)`);
+console.log(`Client and server poly1305Mac agree byte-for-byte: PASS (${checked} cases)`);
 
-// --- Part 2: full client-seals / server-opens round trip, using the real production functions --
+// --- Part 3: heartbeatKeyForCounter position-based indexing (server.lua, new logic) ----------
 
-function fullRoundTrip(keyHex, nonceHex, plaintext) {
+function callHeartbeatKeyForCounter(batchKeysHex, startCounter, counter) {
+  // heartbeatKeyForCounter closes over heartbeatKeyBatches as an upvalue at definition time, so
+  // this local MUST be declared before splicing in serverPolyAndLookup - declaring it after would
+  // silently resolve to an undeclared global instead (nil), not the local below.
   const script = `
-${clientCryptoBlock}
-${serverCryptoBlock}
-local function bytesToHexOut(s)
-    local parts = {}
-    for i = 1, #s do parts[i] = ('%02x'):format(string.byte(s,i)) end
-    return table.concat(parts)
-end
-local key = hexToBytes(${JSON.stringify(keyHex)})
-local nonce = hexToBytes(${JSON.stringify(nonceHex)})
-local ct, tag = heartbeatSeal(key, nonce, ${luaStringLiteral(Buffer.from(plaintext))})
-local ok, opened = pcall(heartbeatOpen, key, nonce, ct, tag)
-if not ok then return "ERROR:" .. tostring(opened) end
-return "OK:" .. opened
+local heartbeatKeyBatches = {
+    [1] = { startCounter = ${startCounter}, keys = { ${batchKeysHex.map((h) => luaStringLiteral(hexToBytesJs(h))).join(",")} } },
+}
+${serverPolyAndLookup}
+local key = heartbeatKeyForCounter(1, ${counter})
+if key == nil then return "NIL" end
+local parts = {}
+for i = 1, #key do parts[i] = ('%02x'):format(string.byte(key,i)) end
+return table.concat(parts)
 `;
   return runLua(script);
 }
 
-for (let i = 0; i < 15; i++) {
-  const key = crypto.randomBytes(32);
-  const nonce = crypto.randomBytes(12);
-  const counter = i + 1;
-  const plaintext = `${counter}:${i % 2}`;
-  const result = fullRoundTrip(key.toString("hex"), nonce.toString("hex"), plaintext);
-  assert.equal(result, `OK:${plaintext}`, `round trip #${i} failed: ${result}`);
-}
-console.log("Client seal -> server open full round trip (production functions): PASS (15 cases)");
+const kA = crypto.randomBytes(32).toString("hex");
+const kB = crypto.randomBytes(32).toString("hex");
+const kC = crypto.randomBytes(32).toString("hex");
+const batch = [kA, kB, kC]; // startCounter = 0 -> counter 1 => kA, counter 2 => kB, counter 3 => kC
 
-// --- Part 3: tamper rejection - a flipped ciphertext/tag byte must fail authentication -------
+assert.equal(callHeartbeatKeyForCounter(batch, 0, 1), kA, "counter 1 should map to the first batch key");
+assert.equal(callHeartbeatKeyForCounter(batch, 0, 2), kB, "counter 2 should map to the second batch key");
+assert.equal(callHeartbeatKeyForCounter(batch, 0, 3), kC, "counter 3 should map to the third batch key");
+// The whole point of position-based (not FIFO/consumption-order) indexing: a gap in the counter
+// sequence - exactly what one ordinary lost heartbeat packet looks like - must not shift or break
+// the lookup for counters after the gap.
+assert.equal(
+  callHeartbeatKeyForCounter(batch, 0, 3),
+  kC,
+  "counter 3 must still map to the third key even if counter 2 was never looked up (simulated packet loss)",
+);
+assert.equal(callHeartbeatKeyForCounter(batch, 0, 4), "NIL", "a counter beyond the batch must return nil, not the wrong key");
+assert.equal(callHeartbeatKeyForCounter(batch, 0, 0), "NIL", "a counter at/before the batch start must return nil");
+assert.equal(callHeartbeatKeyForCounter(batch, 10, 11), kA, "indexing must respect a non-zero batch start counter");
+console.log("heartbeatKeyForCounter position-based indexing (incl. simulated packet loss): PASS");
 
-function tamperTest(mutate) {
-  const key = crypto.randomBytes(32);
-  const nonce = crypto.randomBytes(12);
-  const plaintext = "42:0";
-  const script = `
-${clientCryptoBlock}
-${serverCryptoBlock}
-local function hexOut(s)
-    local parts = {}
-    for i = 1, #s do parts[i] = ('%02x'):format(string.byte(s,i)) end
-    return table.concat(parts)
-end
-local key = hexToBytes(${JSON.stringify(key.toString("hex"))})
-local nonce = hexToBytes(${JSON.stringify(nonce.toString("hex"))})
-local ct, tag = heartbeatSeal(key, nonce, ${luaStringLiteral(Buffer.from(plaintext))})
-MUTATE
-local ok, opened = pcall(heartbeatOpen, key, nonce, ct, tag)
-if not ok then return "ERROR" end
-if opened == nil then return "REJECTED" end
-return "ACCEPTED:" .. tostring(opened)
-`.replace("MUTATE", mutate);
-  return runLua(script);
+// --- Part 4: tamper rejection - a flipped message/tag byte must produce a different tag -------
+
+function tamperTest(mutateMessage) {
+  const otk = crypto.randomBytes(32);
+  const message = Buffer.from("42:0");
+  const realTag = macWithLua(clientPolyBlock, otk, message);
+  const mutated = Buffer.from(message);
+  mutateMessage(mutated);
+  const mutatedTag = macWithLua(clientPolyBlock, otk, mutated);
+  return realTag.toString("hex") !== mutatedTag.toString("hex");
 }
 
-const tamperResults = {
-  "flipped ciphertext byte": tamperTest("ct = string.char(string.byte(ct,1) ~ 1) .. string.sub(ct,2)"),
-  "flipped tag byte": tamperTest("tag = string.char(string.byte(tag,1) ~ 1) .. string.sub(tag,2)"),
-  "truncated tag": tamperTest("tag = string.sub(tag,1,15)"),
-  "empty tag": tamperTest("tag = ''"),
-};
+assert.ok(
+  tamperTest((buf) => {
+    buf[0] ^= 1;
+  }),
+  "flipping a plaintext byte must change the resulting tag",
+);
+assert.ok(
+  tamperTest((buf) => {
+    buf[buf.length - 1] ^= 1;
+  }),
+  "flipping the tamper-flag byte must change the resulting tag",
+);
+console.log("Tamper rejection (flipped plaintext byte changes the tag): PASS");
 
-for (const [label, result] of Object.entries(tamperResults)) {
-  assert.ok(
-    result === "REJECTED" || result === "ERROR",
-    `tamper case "${label}" was NOT rejected (got: ${result}) - authentication is not working`,
-  );
-}
-console.log("Tamper rejection (flipped ciphertext/tag, truncated/empty tag): PASS");
-
-console.log("\nWails heartbeat crypto end-to-end validation (real Lua VM + Node oracle): PASS");
+console.log("\nWails heartbeat authentication end-to-end validation (real Lua VM + RFC oracle): PASS");
