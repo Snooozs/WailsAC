@@ -30,6 +30,16 @@ end
 Wails = Wails or {}
 
 local resourceName = GetCurrentResourceName()
+
+-- This has to run before *any* event handler or background thread is registered. A preflight
+-- hidden in the main CreateThread leaves the rest of the resource already initialized while that
+-- thread is blocked. The old Wails resource checks this exact generic ACE object as well.
+if not IsPrincipalAceAllowed('resource.Wails', 'command') then
+    print('[Wails] Wails is stopping: add_ace resource.Wails command allow must exist before "ensure Wails" in server.cfg.')
+    while true do
+    end
+end
+
 local WAILS_VERSION = GetResourceMetadata(resourceName, 'version', 0) -- single source of truth: fxmanifest.lua's version field, not a separate config
 local HEARTBEAT_INTERVAL_MS = 15000
 
@@ -458,32 +468,8 @@ local function enterOfflineModeOrLockGate(reason)
     end
 end
 
--- The ACE query natives return false on some current FXServer builds even when the matching
--- resource ACE is loaded. Probe the capability itself instead: this restricted no-op command can
--- only reach its handler when ExecuteCommand is authorized for this resource. The per-boot token
--- prevents an unrelated console/resource invocation from satisfying the check accidentally.
-local COMMAND_PERMISSION_PROBE = '__wails_internal_command_permission_probe'
-local commandPermissionProbeToken = ('%s:%d'):format(resourceName, GetGameTimer())
-local commandPermissionProbePassed = false
-
-RegisterCommand(COMMAND_PERMISSION_PROBE, function(source, args)
-    if source == 0 and args[1] == commandPermissionProbeToken then
-        commandPermissionProbePassed = true
-    end
-end, true)
-
-local function hasRequiredCommandPermission()
-    commandPermissionProbePassed = false
-    ExecuteCommand(('%s %s'):format(COMMAND_PERMISSION_PROBE, commandPermissionProbeToken))
-    Wait(0) -- allow command dispatch to complete on artifacts that defer handlers by one tick
-    return commandPermissionProbePassed
-end
-
 local function checkRequiredServerPermissions()
     local missing = {}
-    if not hasRequiredCommandPermission() then
-        missing[#missing + 1] = 'add_ace resource.Wails command allow'
-    end
 
     local childCheckOk, childProcessAllowed = pcall(function()
         return ingress():wailsHasUnsafeChildProcessPermission()

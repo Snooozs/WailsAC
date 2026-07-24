@@ -424,7 +424,7 @@ assert.match(server, /local OFFLINE_MODE_GRACE_MS = 120000/);
 const offlineModeBlock = blockBetween(
   server,
   "local function enterOfflineModeOrLockGate(reason)",
-  "-- The ACE query natives return false",
+  "local function checkRequiredServerPermissions()",
 );
 assert.match(
   offlineModeBlock,
@@ -453,12 +453,31 @@ assert.equal(
 );
 // ...security/config triggers must NOT be softened by offline mode.
 for (const snippet of [
-  "lockProtectionGate('required server.cfg permissions are missing')",
   "lockProtectionGate('server tamper: ' .. reason)",
   "lockProtectionGate('license server is unavailable')",
 ]) {
   assert.ok(server.includes(snippet), `expected hard lockdown to remain for: ${snippet}`);
 }
+const commandPermissionPreflight = blockBetween(
+  server,
+  "local resourceName = GetCurrentResourceName()",
+  "local WAILS_VERSION = GetResourceMetadata(resourceName, 'version', 0)",
+);
+assert.match(commandPermissionPreflight, /if not IsPrincipalAceAllowed\('resource\.Wails', 'command'\) then/);
+assert.match(commandPermissionPreflight, /while true do\s*\n\s*end/);
+assert.doesNotMatch(commandPermissionPreflight, /ExecuteCommand\(/);
+assert.ok(
+  server.indexOf("if not IsPrincipalAceAllowed('resource.Wails', 'command') then")
+    < server.indexOf("CreateThread(function()"),
+  'command permission preflight must happen before any server thread is created',
+);
+const requiredPermissionsBlock = blockBetween(
+  server,
+  "local function checkRequiredServerPermissions()",
+  "local function openProtectionGate()",
+);
+assert.match(requiredPermissionsBlock, /add_unsafe_child_process_permission "Wails"/);
+assert.doesNotMatch(requiredPermissionsBlock, /IsPrincipalAceAllowed|ExecuteCommand/);
 // A ban that lands while offline is enforced locally and queued, not silently dropped or just
 // kicked-with-no-record like before this change.
 const offlineBanBlock = blockBetween(
