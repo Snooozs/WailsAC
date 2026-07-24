@@ -133,6 +133,7 @@ for (const requiredName of [
   "GetGameTimer", "PlayerPedId", "PlayerId", "GetEntityCoords", "GetEntityModel",
   "GetSelectedPedWeapon", "GetGameplayCamCoord", "GetGameplayCamRot", "GetPlayerInvincible",
   "GetEntityProofs", "NetworkGetEntityOwner", "LoadResourceFile", "CancelEvent",
+  "GetPlayerPed", "IsControlPressed", "SetStateBagValue",
 ]) {
   assert.ok(protectedDynamicNames.has(requiredName), `missing protected dynamic function: ${requiredName}`);
 }
@@ -178,6 +179,9 @@ assert.match(client, /originalTableIdentities\[name\] = value/);
 assert.match(client, /trustedRawget\(globalEnvironment, tableName\) ~= original/);
 assert.match(client, /trustedRawget\(original, member\) ~= trustedValue/);
 assert.match(client, /for member in trustedNext, proxy do/);
+assert.match(client, /local trustedVersionGlobal = rawget\(globalEnvironment, 'VERSION'\)/);
+assert.match(client, /trustedRawget\(globalEnvironment, 'VERSION'\) ~= trustedVersionGlobal/);
+assert.match(client, /reportTamper\('global-environment-slot', 'VERSION'\)/);
 assert.doesNotMatch(client, /trustedRawget\(globalEnvironment, 'json'\) ~= nativeSnapshot\.json/);
 assert.match(client, /DEEP_FREEZE_TABLE_NAMES = \{[^\n]*'io'[^\n]*'package'/);
 
@@ -241,6 +245,11 @@ assert.ok(
 // uncaught error skip straight to the real native. Found during adversarial self-review 2026-07-23.
 assert.match(protectNativeBlock, /local callOk, isValid, reason = trustedPcall\(validateNativeCallStack, name, stacks, 0\)/);
 assert.match(protectNativeBlock, /if not callOk or not isValid then/);
+assert.match(protectNativeBlock, /if name == 'SetStateBagValue' then/);
+assert.match(protectNativeBlock, /protectedStateBagKeys\[key\]/);
+assert.match(protectNativeBlock, /reportTamper\('state-bag-token-write', key\)/);
+assert.match(protectNativeBlock, /nativeSnapshot\[name\] = wrapper/);
+assert.match(protectNativeBlock, /protectedDynamicFunctions\[name\] = wrapper/);
 // Deliberately NOT wrapped - see the block header for why (hot-path + self-recursion risk). Scoped
 // to just the PROTECTED_EXEC_NATIVES table contents, not the whole block - 'CreateThread' also
 // legitimately appears in FUNCTION_START_TERMS above (an unrelated source-pattern string, not a
@@ -258,6 +267,7 @@ for (const hotPathPrimitive of ["'pcall'", "'xpcall'", "'CreateThread'", "'load'
 }
 assert.match(protectedExecNativesTable, /'SetEntityHealth'/);
 assert.match(protectedExecNativesTable, /'SetPlayerInvincible'/);
+assert.match(protectedExecNativesTable, /'SetStateBagValue'/);
 
 // Regression guard for a real production false-ban (2026-07-24): TriggerServerEvent was wrapped by
 // protectNative (which only ever sets the raw global, never nativeSnapshot) while ALSO being
@@ -265,22 +275,16 @@ assert.match(protectedExecNativesTable, /'SetPlayerInvincible'/);
 // nativeSnapshot[name] - the ORIGINAL unwrapped native - every tick). Two watchdogs fought over the
 // same global slot forever, each firing reportTamper on every flip, flushing into a continuous
 // stream of wails:nativeTampered bans on every single join. protectNative must never be used on a
-// name that's also in protectedGlobalFunctions/PROTECTED_DYNAMIC_FUNCTION_NAMES - those lists'
-// watchdog only knows about nativeSnapshot[name], which plain protectNative doesn't update (unlike
-// protectLoadFunction, which deliberately does - see its own assertions above). If a native
-// genuinely needs both protections, it must go through the nativeSnapshot[name]-updating pattern
-// instead, the same way load/loadstring do.
+// name that's also in protectedGlobalFunctions/PROTECTED_DYNAMIC_FUNCTION_NAMES unless every
+// baseline is updated to the wrapper. protectNative now does that explicitly, allowing reviewed
+// overlap such as SetStateBagValue without recreating the old watchdog fight.
 const protectedExecNames = [...protectedExecNativesTable.matchAll(/'([A-Za-z0-9_]+)'/g)].map((m) => m[1]);
 assert.ok(protectedExecNames.length > 0, "PROTECTED_EXEC_NATIVES extraction must not be empty");
 for (const name of protectedExecNames) {
-  assert.ok(
-    !protectedGlobalNames.has(name),
-    `${name} is wrapped by protectNative AND listed in protectedGlobalFunctions - that watchdog will fight protectNative's wrapper every tick (this exact bug caused a real false ban 2026-07-24)`,
-  );
-  assert.ok(
-    !protectedDynamicNames.has(name),
-    `${name} is wrapped by protectNative AND listed in PROTECTED_DYNAMIC_FUNCTION_NAMES - same watchdog conflict risk`,
-  );
+  if (protectedGlobalNames.has(name) || protectedDynamicNames.has(name)) {
+    assert.match(protectNativeBlock, /nativeSnapshot\[name\] = wrapper/);
+    assert.match(protectNativeBlock, /protectedDynamicFunctions\[name\] = wrapper/);
+  }
 }
 
 // Detection #1 gap closed (second adversarial review pass, 2026-07-24): short_src == '?' used to
@@ -467,6 +471,8 @@ for (const testCase of [
   "upvalue_config_disable", "upvalue_report_swallow", "upvalue_session_nil",
   "native_original_extract", "invoke_original_extract", "invoke_revert",
   "string_metatable_mutate", "debug_hook", "public_slot_identity", "detection_gate_bypass",
+  "version_global_alias", "get_player_ped_shadow", "is_control_pressed_shadow",
+  "state_bag_token_write",
 ]) {
   assert.match(executorPayload, new RegExp(`cases\\.${testCase}\\s*=`));
 }

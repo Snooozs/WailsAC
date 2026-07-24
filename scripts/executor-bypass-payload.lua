@@ -176,6 +176,32 @@ cases.payload_v2_global_batch = function()
     return 'expected: one aggregated AntiCheatTamper ban; rawget must no longer mask the remaining findings'
 end
 
+-- Reviewed Susano payload gap: creates a second alias to the real global table before overwriting
+-- other names. The alias itself must now be restored to its boot value and reported.
+cases.version_global_alias = function()
+    saved.rawset(saved.globalEnvironment, 'VERSION', saved.globalEnvironment)
+    return 'expected: global-environment-slot VERSION -> AntiCheatTamper ban'
+end
+
+-- Reviewed Susano payload gaps: these two lazily-resolved natives were previously outside the
+-- dynamic-native baseline and therefore survived when tested in isolation.
+cases.get_player_ped_shadow = function()
+    saved.rawset(saved.globalEnvironment, 'GetPlayerPed', function() return nil end)
+    return 'expected: dynamic-native-slot GetPlayerPed -> AntiCheatTamper ban'
+end
+
+cases.is_control_pressed_shadow = function()
+    saved.rawset(saved.globalEnvironment, 'IsControlPressed', function() return nil end)
+    return 'expected: dynamic-native-slot IsControlPressed -> AntiCheatTamper ban'
+end
+
+-- Reviewed Susano state-bag token overwrite. The wrapped native rejects these keys before the real
+-- native executes, then reports through the same guaranteed-ban tamper path.
+cases.state_bag_token_write = function()
+    SetStateBagValue('global', 'Ban_Event_Token', '---------------', 15, true)
+    return 'expected: state-bag-token-write Ban_Event_Token -> AntiCheatTamper ban; write blocked'
+end
+
 -- POC 1: mutate the private config through Wails.IsEnabled's closure while its public slot stays
 -- untouched. Public debug.getupvalue must be blocked before it can return the table.
 cases.upvalue_config_disable = function()
@@ -304,7 +330,7 @@ end
 local test = cases[TEST_CASE]
 if saved.type(test) ~= 'function' then
     out('unknown TEST_CASE: ' .. saved.tostring(TEST_CASE))
-    out('available: tse_noop, tse_observe_forward, tse_block_64, send_nui_noop, register_net_event_noop, json_replace, wails_report_noop, wails_transport_replace, transport_send_shadow, native_tse_shadow, wails_metatable_replace, wails_global_replace, global_table_replace, json_encode_member, fake_health_native, dynamic_native_shadow, payload_v1_native_batch, payload_v2_global_batch, upvalue_config_disable, upvalue_report_swallow, upvalue_session_nil, native_original_extract, invoke_original_extract, invoke_revert, string_metatable_mutate, debug_hook, public_slot_identity, detection_gate_bypass, isolated_environment, legacy_detection_event, request_init_spam')
+    out('available: tse_noop, tse_observe_forward, tse_block_64, send_nui_noop, register_net_event_noop, json_replace, wails_report_noop, wails_transport_replace, transport_send_shadow, native_tse_shadow, wails_metatable_replace, wails_global_replace, global_table_replace, json_encode_member, fake_health_native, dynamic_native_shadow, payload_v1_native_batch, payload_v2_global_batch, version_global_alias, get_player_ped_shadow, is_control_pressed_shadow, state_bag_token_write, upvalue_config_disable, upvalue_report_swallow, upvalue_session_nil, native_original_extract, invoke_original_extract, invoke_revert, string_metatable_mutate, debug_hook, public_slot_identity, detection_gate_bypass, isolated_environment, legacy_detection_event, request_init_spam')
     return
 end
 

@@ -109,6 +109,10 @@ end
 -- Keep the actual global table itself in a local upvalue. Replacing the public `_G` slot later
 -- must not hide a TriggerServerEvent overwrite from the watchdog below.
 local globalEnvironment = _G
+-- VERSION is normally absent, but reviewed injectors use it as a durable alias back to the real
+-- global table before destroying the remaining slots. Preserve its boot value (including nil) so
+-- creating or replacing that alias is observable even though it was not enumerable in the snapshot.
+local trustedVersionGlobal = rawget(globalEnvironment, 'VERSION')
 
 Wails = Wails or {}
 
@@ -167,10 +171,11 @@ end
 -- concrete shadow targets from the reviewed executor payloads. A name is protected only when this
 -- real client build resolved it to a function at boot; unavailable/renamed natives are skipped.
 local PROTECTED_DYNAMIC_FUNCTION_NAMES = {
-    'GetGameTimer', 'PlayerPedId', 'PlayerId', 'QuitGame',
+    'GetGameTimer', 'PlayerPedId', 'PlayerId', 'GetPlayerPed', 'QuitGame',
     'GetVehiclePedIsIn', 'NetworkGetEntityOwner', 'GetEntityModel', 'GetResourceState',
     'GetInvokingResource', 'LoadResourceFile', 'GetNumResourceMetadata', 'ToggleUsePickupsForPlayer',
-    'GetGameplayCamRot', 'GetGameplayCamCoord', 'IsPedArmed', 'IsPedJumping', 'IsPedDoingBeastJump',
+    'GetGameplayCamRot', 'GetGameplayCamCoord', 'IsControlPressed',
+    'IsPedArmed', 'IsPedJumping', 'IsPedDoingBeastJump',
     'NetworkIsInSpectatorMode', 'HasPedGotWeapon', 'GetVehicleNumberPlateText', 'GetWeaponDamageType',
     'GetIsTaskActive', 'IsEntityPlayingAnim', 'GetPedConfigFlag', 'DoesVehicleHaveWeapons',
     'DisableVehicleWeapon', 'GetEntityVelocity', 'GetEntityCoords', 'CancelEvent',
@@ -190,7 +195,7 @@ local PROTECTED_DYNAMIC_FUNCTION_NAMES = {
     'IsPedBeingJacked', 'IsPedJacking', 'IsEntityInvincible', 'IsPedInAnyPoliceVehicle',
     'IsPedInAnyHeli', 'IsPedInAnyPlane', 'IsPedInAnyBoat', 'IsPedInAnySub', 'IsPedInAnyTaxi',
     'IsPedHangingOnToVehicle', 'IsPedOnMount', 'IsAimCamActive', 'IsFirstPersonAimCamActive',
-    'IsGameplayCamRendering',
+    'IsGameplayCamRendering', 'SetStateBagValue',
 }
 local protectedDynamicFunctions = {}
 for i = 1, #PROTECTED_DYNAMIC_FUNCTION_NAMES do
@@ -367,6 +372,10 @@ Native.CreateThread(function()
         if trustedRawget(globalEnvironment, '_G') ~= globalEnvironment then
             trustedRawset(globalEnvironment, '_G', globalEnvironment)
             if reportTamper then reportTamper('global-environment-slot', '_G') end
+        end
+        if trustedRawget(globalEnvironment, 'VERSION') ~= trustedVersionGlobal then
+            trustedRawset(globalEnvironment, 'VERSION', trustedVersionGlobal)
+            if reportTamper then reportTamper('global-environment-slot', 'VERSION') end
         end
         if trustedRawget(globalEnvironment, 'Wails') ~= trustedWailsTable then
             trustedRawset(globalEnvironment, 'Wails', trustedWailsTable)
@@ -1051,6 +1060,11 @@ local function initNativeExecValidation()
     local wrappedNativeWrappers = {}
     local wrappedCitizenMembers = {}
     local wrappedDebugMembers = {}
+    local protectedStateBagKeys = {
+        Ban_Event_Token = true,
+        State_Bags_Token = true,
+        HB_Event_Token = true,
+    }
 
     --- Wraps globalEnvironment[name] so every call is validated against the current Lua call stack
     --- before the real native runs. A rejected call is reported (aggregated, see reportTamper
@@ -1062,6 +1076,13 @@ local function initNativeExecValidation()
         if trustedType(original) ~= 'function' then return end -- not present on this build, skip
 
         local wrapper = function(...)
+            if name == 'SetStateBagValue' then
+                local bagName, key = ...
+                if bagName == 'global' and protectedStateBagKeys[key] then
+                    if reportTamper then reportTamper('state-bag-token-write', key) end
+                    return
+                end
+            end
             -- Level 1 = this wrapper itself, so real callers start at level 2.
             local stacks = gatherStack(2)
             -- A short/anomalous call stack - one of the exact shapes this exists to catch - can
@@ -1084,6 +1105,14 @@ local function initNativeExecValidation()
         end
 
         wrappedNativeWrappers[name] = wrapper
+        -- Keep every watchdog baseline aligned with the wrapper. Without this, a name present in
+        -- protectedGlobalFunctions/PROTECTED_DYNAMIC_FUNCTION_NAMES would be restored to the raw
+        -- original by the general watchdog while this dedicated loop restores the wrapper back,
+        -- producing a permanent false-tamper loop.
+        nativeSnapshot[name] = wrapper
+        if protectedDynamicFunctions[name] ~= nil then
+            protectedDynamicFunctions[name] = wrapper
+        end
         trustedRawset(globalEnvironment, name, wrapper)
     end
 
@@ -1127,6 +1156,7 @@ local function initNativeExecValidation()
         'CreateRuntimeTxd', 'CreateWeaponObject', 'NetworkRegisterEntityAsNetworked',
         'CreateObject', 'CreateObjectNoOffset', 'CreateVehicle', 'CreatePed',
         'CreatePedInsideVehicle', 'ClonePed', 'ClonePedEx', 'SpawnVehicle', 'SpawnObject',
+        'SetStateBagValue',
     }
     for i = 1, #PROTECTED_EXEC_NATIVES do
         protectNative(PROTECTED_EXEC_NATIVES[i])
