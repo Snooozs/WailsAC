@@ -91,6 +91,28 @@ assert.match(client, /trustedRawset\(globalEnvironment, 'Wails', trustedWailsTab
 assert.match(client, /reportTamper\('global-environment-slot', '_G'\)/);
 assert.match(client, /reportTamper\('global-environment-slot', 'Wails'\)/);
 
+// `_ENV` is a lexical chunk upvalue rather than an `_G` slot. Capture it before even the Luraph
+// development fallback runs, then monitor it from a non-virtualized closure that can restore a nil
+// upvalue and report through already-localized primitives without performing a global lookup.
+assert.match(client, /local trustedChunkEnvironment = _ENV/);
+assert.ok(
+  client.indexOf("local trustedChunkEnvironment = _ENV") < client.indexOf("if not LPH_OBFUSCATED then"),
+  "the chunk environment must be captured before any other executable Wails client code",
+);
+const chunkEnvironmentGuard = blockBetween(
+  client,
+  "local chunkEnvironmentGuard = LPH_NO_VIRTUALIZE(function()",
+  "trustedPcall(trustedCreateThread, chunkEnvironmentGuard)",
+);
+assert.match(chunkEnvironmentGuard, /trustedWait\(250\)/);
+assert.match(chunkEnvironmentGuard, /if _ENV ~= trustedChunkEnvironment then/);
+assert.match(chunkEnvironmentGuard, /_ENV = trustedChunkEnvironment/);
+assert.match(chunkEnvironmentGuard, /trustedPcall\(reportTamper, 'chunk-environment-upvalue', '_ENV'\)/);
+assert.match(chunkEnvironmentGuard, /'wails:nativeTampered'/);
+assert.match(chunkEnvironmentGuard, /'chunk-environment-upvalue:_ENV'/);
+assert.doesNotMatch(chunkEnvironmentGuard, /\bTriggerServerEvent\(/);
+assert.doesNotMatch(chunkEnvironmentGuard, /\bWait\(/);
+
 // FiveM resolves GTA natives through _G's metatable, so pairs(_G) does not enumerate them. Resolve
 // the reviewed surface once, pin that trusted reference as a raw slot and restore later shadows.
 assert.match(client, /local PROTECTED_DYNAMIC_FUNCTION_NAMES = \{/);
@@ -119,9 +141,9 @@ for (const match of client.matchAll(/\{ name = '([A-Za-z0-9_]+)'/g)) {
 }
 const clientCodeWithoutLineComments = client.replace(/--[^\r\n]*/g, "");
 for (const match of clientCodeWithoutLineComments.matchAll(/(?<![\.:A-Za-z0-9_])([A-Z][A-Za-z0-9_]*)\s*\(/g)) {
-  // LPH_JIT_MAX is consumed by Luraph at build time; its development fallback is intentionally
-  // inert. It is not a FiveM native that must be present in the invoker's dynamic-native baseline.
-  if (match[1] === "TriggerServerEvent" || match[1] === "LPH_JIT_MAX") continue;
+  // LPH_* wrappers are consumed by Luraph at build time; their development fallbacks are
+  // intentionally inert. They are not FiveM natives that belong in the dynamic-native baseline.
+  if (["TriggerServerEvent", "LPH_JIT_MAX", "LPH_NO_VIRTUALIZE"].includes(match[1])) continue;
   assert.ok(protectedDynamicNames.has(match[1]), `bare client native call is not pinned: ${match[1]}`);
 }
 const protectedGlobalsBlock = blockBetween(
@@ -605,7 +627,7 @@ assert.doesNotMatch(playerJoiningHandler, /sendClientInit\(src, true\)/);
 const heartbeatEventHandler = blockBetween(
   server,
   "AddEventHandler('machmaldieseseinedingoderso', function(plaintext, tag)",
-  "-- A timeout alone proves only that liveness was lost",
+  "-- A timeout or cross-channel mismatch proves only that liveness was lost",
 );
 assert.match(heartbeatEventHandler, /if not sessionTokens\[src\] then return end/);
 assert.match(heartbeatEventHandler, /if not allowRequest\(src, 'heartbeat'\) then return end/);
@@ -617,7 +639,8 @@ assert.match(heartbeatEventHandler, /heartbeatCounters\[src\] = counter/);
 assert.match(heartbeatEventHandler, /heartbeatLastSeenAt\[src\] = os\.time\(\) \* 1000/);
 assert.match(heartbeatEventHandler, /heartbeatWebrtcProbes\[src\] = nil/);
 assert.match(heartbeatEventHandler, /if noteAcceptedHeartbeat\(src\) then/);
-assert.match(heartbeatEventHandler, /Two valid client heartbeats arrived while the established authenticated live-state channel stopped/);
+assert.match(heartbeatEventHandler, /Secure client channel stalled\. Please reconnect/);
+assert.doesNotMatch(heartbeatEventHandler, /Two valid client heartbeats arrived while the established authenticated live-state channel stopped/);
 assert.match(heartbeatEventHandler, /plaintext:match\('\^\(%d\+\):\(%d\+\)\$'\)/);
 assert.match(heartbeatEventHandler, /if tamperCount and tamperCount > 0 then/);
 assert.match(heartbeatEventHandler, /'Client heartbeat carried %d latched tamper finding\(s\)'/);
@@ -666,17 +689,17 @@ assert.match(
   "the heartbeatDeadline kick must be a sibling of the initDeadline check (closed with its own 'end' first), not nested inside it",
 );
 
-// A heartbeat timeout stays kick-only unless the independently authenticated live_state channel
-// has delivered two valid frames since the last accepted heartbeat. That proves one client path is
-// still active while only heartbeat traffic is suppressed.
+// Heartbeat/live_state asymmetry is never ban proof: low-end clients can make progress in one
+// Citizen/NUI path while another stalls. A confirmed timeout may request a diagnostic WebRTC
+// probe, but every liveness-only outcome must remain kick/reconnect-only.
 const heartbeatMissLoop = blockBetween(
   server,
   "CLIENT_HEARTBEAT_MISS_THRESHOLD_MS then",
   "AddEventHandler('wails:transport:v2:violation'",
 );
 assert.match(heartbeatMissLoop, /DropPlayer\(src, '\[Wails Anticheat\] Heartbeat timed out\. Please reconnect\.'\)/);
-assert.match(heartbeatMissLoop, /if hasProvenHeartbeatSuppression\(src\) then/);
-assert.match(heartbeatMissLoop, /Two authenticated live-state packets arrived while the client heartbeat failed twice/);
+assert.doesNotMatch(heartbeatMissLoop, /hasProvenHeartbeatSuppression/);
+assert.doesNotMatch(heartbeatMissLoop, /Two authenticated live-state packets arrived while the client heartbeat failed twice/);
 assert.match(heartbeatMissLoop, /local probe = startHeartbeatWebrtcProbe\(src, lastSeenAt\)/);
 assert.match(heartbeatMissLoop, /now < probe\.deadlineAt/);
 assert.match(server, /local WEBRTC_HEARTBEAT_PROBE_REQUIRED_HEALTH_CHECKS = 2/);
@@ -685,8 +708,8 @@ assert.match(nodeTransport, /exports\('wailsRequestHeartbeatWebrtcProbe'/);
 assert.match(ingressHandlers, /handleHeartbeatWebrtcProbeRequest/);
 assert.match(ingressHandlers, /webrtc:heartbeat_liveness_probe_request/);
 
-// WebRTC fallback is ban evidence only after the actual NUI PeerConnection reports two ordered
-// connected observations for the exact probe/stream ids the server registered. `stream_started`
+// WebRTC fallback still requires two ordered connected observations for the exact probe/stream
+// ids, but even a real connection is only liveness evidence and therefore kick-only. `stream_started`
 // means capture warm-up only and must never be mistaken for a live connection.
 assert.match(nui, /pc\.connectionState === 'connected'/);
 assert.match(nui, /sendToClientScript\('heartbeat_probe_health'/);
@@ -696,7 +719,8 @@ assert.match(server, /data\.probeId ~= probe\.probeId/);
 assert.match(server, /data\.streamId ~= probe\.streamId/);
 assert.match(server, /sequence ~= WEBRTC_HEARTBEAT_PROBE_REQUIRED_HEALTH_CHECKS/);
 assert.match(server, /probe\.healthChecks ~= WEBRTC_HEARTBEAT_PROBE_REQUIRED_HEALTH_CHECKS - 1/);
-assert.match(server, /Heartbeat stopped while a Panel-requested WebRTC liveness probe remained connected/);
+assert.match(server, /Client liveness channels desynchronized\. Please reconnect/);
+assert.doesNotMatch(server, /Heartbeat stopped while a Panel-requested WebRTC liveness probe remained connected/);
 assert.match(client, /probeId = data\.probeId/);
 
 const secureLiveStateHandler = blockBetween(
@@ -707,6 +731,7 @@ const secureLiveStateHandler = blockBetween(
 assert.match(secureLiveStateHandler, /clientLiveState\[src\] = state/);
 assert.match(secureLiveStateHandler, /noteAcceptedLiveState\(src\)/);
 assert.match(server, /local CROSS_CHANNEL_REQUIRED_SUCCESSES = 2/);
+assert.match(server, /local CROSS_CHANNEL_MISSING_LIVE_STATE_KICK_AFTER_HEARTBEATS = 15/);
 assert.match(server, /crossChannelLiveness\[src\] = nil/);
 
 // Confirm-before-act (2026-07-24, added when the send interval was lowered and cut the absolute

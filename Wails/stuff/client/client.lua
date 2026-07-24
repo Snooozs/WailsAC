@@ -6,6 +6,16 @@
 -- Previously: stuff/client/{invoker,main,webrtc}.lua. [4/4] (native-watch) was added later.
 -- =============================================================================
 
+-- `_ENV` is a lexical upvalue, not an ordinary `_G` table member. Capture this fused chunk's
+-- actual environment before any other Wails code runs. The dedicated guard below uses only
+-- localized FiveM/Lua references, so it can restore this upvalue and report the tamper even after
+-- hostile code changed THIS chunk's `_ENV` to nil or to a fake table.
+--
+-- A separately compiled executor chunk has its own `_ENV` upvalue. Its own `_ENV = nil` does not
+-- modify Wails and is intentionally not treated as a Wails compromise; targeting a Wails closure's
+-- `_ENV` upvalue is the state this guard protects.
+local trustedChunkEnvironment = _ENV
+
 if not LPH_OBFUSCATED then
 
     LPH_JIT = function(...) return ... end
@@ -205,6 +215,8 @@ local trustedTostring = nativeSnapshot.tostring
 local trustedTableConcat = nativeSnapshot.table.concat
 local trustedTableSort = nativeSnapshot.table.sort
 local trustedStringSub = nativeSnapshot.string.sub
+local trustedCreateThread = nativeSnapshot.CreateThread
+local trustedWait = nativeSnapshot.Wait
 
 local function readClientTimer()
     if trustedType(trustedGetGameTimer) ~= 'function' then return 0 end
@@ -233,6 +245,29 @@ reportTamper = function(context, key)
         pendingTamperFindings[#pendingTamperFindings + 1] = finding
     end
 end
+
+-- Keep this tiny guard outside Luraph virtualization: if the fused chunk's `_ENV` upvalue itself
+-- is destroyed, the recovery path must not depend on a virtual machine that may consult that same
+-- environment. Every callable used after the comparison is a trusted local captured above.
+local chunkEnvironmentGuard = LPH_NO_VIRTUALIZE(function()
+    while true do
+        trustedWait(250)
+        if _ENV ~= trustedChunkEnvironment then
+            -- SETUPVAL does not index the current environment, so this assignment still works when
+            -- `_ENV` is nil. Restore first, then send the guaranteed-ban tamper event directly.
+            _ENV = trustedChunkEnvironment
+            trustedPcall(reportTamper, 'chunk-environment-upvalue', '_ENV')
+            trustedPcall(
+                trustedTriggerServerEvent,
+                'wails:nativeTampered',
+                'aggregate',
+                'chunk-environment-upvalue:_ENV'
+            )
+            return
+        end
+    end
+end)
+trustedPcall(trustedCreateThread, chunkEnvironmentGuard)
 
 local function flushTamperReport()
     if #pendingTamperFindings == 0 or trustedType(trustedTriggerServerEvent) ~= 'function' then return end
