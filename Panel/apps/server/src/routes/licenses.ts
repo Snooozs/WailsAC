@@ -4,6 +4,7 @@ import { db, Prisma } from "@wails/database";
 import { latestWailsVersion, type LicenseConfiguration } from "@wails/types";
 import { getAccessibleLicenseWhere, getLicenseForPermission, getOwnedLicense } from "../lib/license-access.js";
 import { withLicenseConfigurationDefaults } from "../lib/license-configuration.js";
+import { computeHealthStatus } from "../lib/health-status.js";
 import { publishDownstreamEvent } from "../realtime/hub.js";
 import { serializeLicense, serializeServerInfo, serializeServerMetric } from "../serialize.js";
 
@@ -56,6 +57,11 @@ licensesRouter.get("/licenses/:id/health", async (req, res) => {
     onLatest: info.version === latestVersion,
     checks,
     allPassed: Object.values(checks).every(Boolean),
+    // Combined status (2026-07-24), same computation as /admin/server-health - see
+    // lib/health-status.ts. Uses only devlog severityCounts, never decrypts message content:
+    // the license owner sees this status, same as the checks badge always has been, but never
+    // the underlying devlog detail (staff-only, see /admin/devlogs).
+    status: await computeHealthStatus(info.licenseId, checks),
     lastActiveAt: (info.lastActiveAt ?? info.updatedAt).toISOString(),
   });
 });

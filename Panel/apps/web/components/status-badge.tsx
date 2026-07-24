@@ -85,33 +85,38 @@ export function VersionStatusBadge({ onLatest }: { onLatest: boolean }) {
   );
 }
 
-/** Pass/fail summary of a server's self-check map (ServerInfo.health, an open string->boolean
- *  map the FiveM client extends over time — see Wails/CLAUDE.md). An empty map renders as a
- *  neutral "–/0" (no data yet, not a failure). When any check fails, the badge turns amber and a
- *  hover tooltip lists the failing check names. */
-export function ChecksSummaryBadge({ checks }: { checks: Record<string, boolean> }) {
-  const entries = Object.entries(checks);
-  const total = entries.length;
-  const passed = entries.filter(([, ok]) => ok).length;
-  const failing = entries.filter(([, ok]) => !ok).map(([name]) => name);
+const HEALTH_STATUS_STYLES: Record<string, string> = {
+  healthy: "border-emerald-500/40 text-emerald-500",
+  partial: "border-amber-500/40 text-amber-500",
+  unhealthy: "border-red-600/60 text-red-500",
+};
 
-  if (total === 0) {
-    return (
-      <Badge variant="outline" className="rounded-none border-muted-foreground/30 text-muted-foreground">
-        –/0
-      </Badge>
-    );
-  }
+const HEALTH_STATUS_LABELS: Record<string, string> = {
+  healthy: "Fully Healthy",
+  partial: "Partial Health",
+  unhealthy: "Unhealthy",
+};
+
+/** Combined health status (2026-07-24) — computed server-side from the self-check map
+ *  (ServerInfo.health, an open string->boolean map the FiveM client extends over time) PLUS
+ *  recent devlog severity counts (see apps/server/src/lib/health-status.ts). Replaced the old
+ *  raw "N/M checks passed" count with this friendlier status on user request. The hover tooltip
+ *  still lists any individually failing check names — never devlog message content, which stays
+ *  admin-only (see the separate staff-only devlogs view). */
+export function ChecksSummaryBadge({
+  status,
+  checks,
+}: {
+  status: "healthy" | "partial" | "unhealthy";
+  checks: Record<string, boolean>;
+}) {
+  const failing = Object.entries(checks)
+    .filter(([, ok]) => !ok)
+    .map(([name]) => name);
 
   const badge = (
-    <Badge
-      variant="outline"
-      className={cn(
-        "rounded-none tabular-nums",
-        failing.length === 0 ? "border-emerald-500/40 text-emerald-500" : "border-amber-500/40 text-amber-500"
-      )}
-    >
-      {passed}/{total}
+    <Badge variant="outline" className={cn("rounded-none", HEALTH_STATUS_STYLES[status])}>
+      {HEALTH_STATUS_LABELS[status] ?? status}
     </Badge>
   );
 

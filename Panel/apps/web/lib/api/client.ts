@@ -112,12 +112,17 @@ export async function getServerMetrics(licenseId: string): Promise<ServerMetricP
 // Health/self-check status (see Wails/CLAUDE.md's invoker/anti-tamper reporting) — not part of
 // @wails/types since it's a Panel-computed view (onLatest/allPassed derived server-side from
 // ServerInfo.health + the latest Version), not a stored shape shared with the FiveM client.
+export type HealthStatus = "healthy" | "partial" | "unhealthy";
+
 export type ServerHealth = {
   licenseId: string;
   version: string | null;
   onLatest: boolean;
   checks: Record<string, boolean>;
   allPassed: boolean;
+  // Combined status (2026-07-24) — checks + recent devlog severity, see
+  // apps/server/src/lib/health-status.ts. Replaces the old raw "N/M checks" display.
+  status: HealthStatus;
   lastActiveAt: string;
 };
 
@@ -553,6 +558,32 @@ export async function getRedemptionKeys(search: string): Promise<{ keys: Redempt
   return request(`/admin/redemption-keys${query}`);
 }
 
+// ---------------------------------------------------------------------------
+// Devlogs (staff-only, 2026-07-24) — see apps/server/src/lib/devlog-crypto.ts. NEVER shown to the
+// license owner: message content is RSA-OAEP+AES-256-GCM envelope-encrypted at rest and only
+// decrypted server-side, on demand, behind requireAdmin. Not part of @wails/types since it's
+// exclusively an admin-router shape, same reasoning as ServerHealth above.
+export type DevLogEntry = { severity: string; message: string; atMs: number };
+export type DevLogBatch = {
+  id: string;
+  licenseId: string;
+  serverName: string | null;
+  severityCounts: Record<string, number>;
+  entryCount: number;
+  createdAt: string;
+  entries: DevLogEntry[];
+  decryptError: string | null;
+};
+
+export async function getDevLogs(params: {
+  page: number;
+  licenseId?: string;
+}): Promise<{ batches: DevLogBatch[]; pagination: { totalCount: number; totalPages: number } }> {
+  const query = new URLSearchParams({ page: String(params.page) });
+  if (params.licenseId) query.set("licenseId", params.licenseId);
+  return request(`/admin/devlogs?${query.toString()}`);
+}
+
 export async function createRedemptionKeys(input: { licenseType: LicenseType; durationDays: number | null; count: number }): Promise<RedemptionKey[]> {
   return request("/admin/redemption-keys", { method: "POST", body: JSON.stringify(input) });
 }
@@ -608,6 +639,7 @@ export type ServerHealthEntry = {
   onLatest: boolean;
   checks: Record<string, boolean>;
   allPassed: boolean;
+  status: HealthStatus;
   playerCount: number;
   lastActiveAt: string;
 };

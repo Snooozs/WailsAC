@@ -60,10 +60,32 @@ local AUTO_UPDATE = false
 
 local WAILS_TAG = '^0[^1Wails^0] '
 
-local function log(msg) print(WAILS_TAG .. msg) end
-local function logOk(msg) print(WAILS_TAG .. msg .. '^7') end
-local function logWarn(msg) print(WAILS_TAG .. '^1' .. msg .. '^7') end
-local function logDev(msg) if DEV then print('^8[Wails:dev]^7 ' .. tostring(msg)) end end
+-- Staff-only devlog stream (2026-07-24, user-requested): every log/logOk/logWarn/logDev call also
+-- gets buffered here and periodically flushed to ingress.js for envelope encryption (see
+-- wailsReportDevLogs in ingress.js) and storage in the Panel, visible only to real Wails staff
+-- (User.isAdmin - the global role gating /admin - never the per-license Owner/MANAGE_ADMINS tier
+-- that already gates ban reasons; explicitly NOT visible to the license owner). This is
+-- deliberately independent of the DEV flag below: logDev's own local print stays gated on DEV (no
+-- change to existing on-console behavior), but the whole point of this stream is to see what's
+-- happening on a live customer server where DEV is false and logDev would otherwise print nothing
+-- at all. Capped, not cleared on a failed flush, so a temporary ingress outage - often exactly
+-- when something worth seeing is happening - doesn't silently lose recent context; oldest entries
+-- drop first once full.
+local DEVLOG_MAX_BUFFER = 200
+local devLogBuffer = {}
+local function pushDevLog(severity, message)
+    if #devLogBuffer >= DEVLOG_MAX_BUFFER then table.remove(devLogBuffer, 1) end
+    devLogBuffer[#devLogBuffer + 1] = {
+        severity = severity,
+        message = tostring(message),
+        atMs = os.time() * 1000,
+    }
+end
+
+local function log(msg) print(WAILS_TAG .. msg); pushDevLog('info', msg) end
+local function logOk(msg) print(WAILS_TAG .. msg .. '^7'); pushDevLog('ok', msg) end
+local function logWarn(msg) print(WAILS_TAG .. '^1' .. msg .. '^7'); pushDevLog('warn', msg) end
+local function logDev(msg) if DEV then print('^8[Wails:dev]^7 ' .. tostring(msg)) end; pushDevLog('dev', msg) end
 
 local function truncate(s, n)
     s = tostring(s)
@@ -264,6 +286,38 @@ AddEventHandler('wails:internal:result', function(requestId, resultJson)
     pendingRequests[requestId] = nil
     local ok, decoded = pcall(json.decode, resultJson)
     p:resolve(ok and decoded or { ok = false, error = 'bad result JSON: ' .. tostring(resultJson) })
+end)
+
+-- Best-effort, not security-critical (unlike bans): a lost batch on a failed flush just means
+-- staff see a gap in diagnostic history, not a missed detection. Buffer is only cleared on a
+-- successful flush - see pushDevLog's own comment on why a failed attempt keeps the entries.
+local DEVLOG_FLUSH_INTERVAL_MS = 30000
+CreateThread(function()
+    while true do
+        Wait(DEVLOG_FLUSH_INTERVAL_MS)
+        if #devLogBuffer > 0 and ingress():wailsIsConnected() then
+            local batch = devLogBuffer
+            local encodeOk, batchJson = pcall(json.encode, batch)
+            if encodeOk then
+                local result = callIngress(
+                    function(payload, requestId)
+                        ingress():wailsReportDevLogs(payload, requestId)
+                    end,
+                    12000,
+                    batchJson
+                )
+                if result.ok then
+                    -- Only drop entries this exact flush actually sent - pushDevLog may have
+                    -- appended more to devLogBuffer while callIngress was awaiting the response.
+                    for _ = 1, #batch do table.remove(devLogBuffer, 1) end
+                end
+            else
+                -- Can't buffer this failure into devLogBuffer itself (json.encode failing on the
+                -- buffer's own contents would risk looping) - local console only.
+                logDev('failed to encode devlog batch for flush')
+            end
+        end
+    end
 end)
 
 local function lockProtectionGate(reason)

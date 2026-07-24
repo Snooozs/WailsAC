@@ -96,7 +96,7 @@ function ServerHealthSection() {
                       </div>
                     </TableCell>
                     <TableCell>
-                      <ChecksSummaryBadge checks={server.checks} />
+                      <ChecksSummaryBadge status={server.status} checks={server.checks} />
                     </TableCell>
                     <TableCell className="tabular-nums text-muted-foreground">{server.playerCount}</TableCell>
                     <TableCell className="text-muted-foreground">{formatRelative(server.lastActiveAt)}</TableCell>

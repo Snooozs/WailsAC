@@ -13,6 +13,7 @@ import {
   handleGetUpdate,
   handleHealthReport,
   handleHeartbeat,
+  handleDevLogs,
   handleEvidenceChunk,
   handleEvidenceFinalize,
   handleEvidenceStart,
@@ -101,6 +102,7 @@ type IncomingMessage =
   | { type: "playerState"; payload: unknown }
   | { type: "ban"; payload: unknown }
   | { type: "logs"; payload: unknown }
+  | { type: "devLogs"; payload: unknown }
   | { type: "blacklist"; payload: unknown }
   | { type: "webrtcClientEvent"; payload: unknown }
   | { type: "nativeWatch"; payload: unknown }
@@ -125,6 +127,8 @@ async function routeMessage(license: License, message: IncomingMessage): Promise
       return handleBan(license, message.payload);
     case "logs":
       return handleLogs(license, message.payload);
+    case "devLogs":
+      return handleDevLogs(license, message.payload);
     case "blacklist":
       return handleBlacklist(license, message.payload);
     case "webrtcClientEvent":

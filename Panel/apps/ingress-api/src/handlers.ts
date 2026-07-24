@@ -278,6 +278,43 @@ export async function handleLogs(license: License, payload: unknown): Promise<Ha
   return { ok: true };
 }
 
+const devLogsSchema = z.object({
+  encryptedKey: z.string().min(1),
+  iv: z.string().min(1),
+  ciphertext: z.string().min(1),
+  authTag: z.string().min(1),
+  severityCounts: z.record(z.string(), z.number().int().min(0)),
+  entryCount: z.number().int().min(1),
+});
+
+/**
+ * Staff-only devlog batches (2026-07-24, user-requested). ingress.js already did the actual
+ * RSA-OAEP+AES-256-GCM envelope encryption (see its own header comment for why that step lives
+ * there and not in Lua) - this handler only validates the envelope shape and stores it as-is.
+ * Deliberately does NOT decrypt here and does NOT publish a realtime event: unlike handleLogs,
+ * this data must never reach the license owner's Panel session, and ingress-api has no reason to
+ * hold the private key at all - decryption happens on demand in apps/server, gated to
+ * User.isAdmin, when a Wails staffer actually opens the devlogs view. severityCounts stays
+ * unencrypted specifically so a health-status computation can use it without decrypting anything.
+ */
+export async function handleDevLogs(license: License, payload: unknown): Promise<HandlerResult> {
+  const parsed = devLogsSchema.safeParse(payload);
+  if (!parsed.success) return { ok: false, error: "invalid_body" };
+
+  await db.devLogBatch.create({
+    data: {
+      licenseId: license.id,
+      encryptedKey: parsed.data.encryptedKey,
+      iv: parsed.data.iv,
+      ciphertext: parsed.data.ciphertext,
+      authTag: parsed.data.authTag,
+      severityCounts: parsed.data.severityCounts,
+      entryCount: parsed.data.entryCount,
+    },
+  });
+  return { ok: true };
+}
+
 const blacklistSchema = z.object({ reason: z.string().min(1).max(200) });
 
 /**

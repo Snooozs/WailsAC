@@ -40,6 +40,7 @@ const { redisMock, dbMock, publishLicenseEventMock } = vi.hoisted(() => {
       playerIdentifier: { upsert: vi.fn() },
       ban: { create: vi.fn(), findMany: vi.fn() },
       serverLog: { create: vi.fn() },
+      devLogBatch: { create: vi.fn() },
       license: { update: vi.fn() },
       version: { findMany: vi.fn(), findUnique: vi.fn() },
       user: { findUnique: vi.fn() },
@@ -82,6 +83,7 @@ import {
   handleGetUpdate,
   handleReportIntegrity,
   handleLogs,
+  handleDevLogs,
   handleBlacklist,
   handleWebrtcClientEvent,
   handleNativeWatch,
@@ -146,6 +148,11 @@ beforeEach(() => {
     ...data,
   }));
   dbMock.$transaction.mockImplementation(async (calls: Promise<unknown>[]) => Promise.all(calls));
+  dbMock.devLogBatch.create.mockImplementation(async ({ data }: { data: Record<string, unknown> }) => ({
+    id: "devlogbatch-1",
+    createdAt: new Date(),
+    ...data,
+  }));
   dbMock.license.update.mockResolvedValue({ id: "lic-1", isBanned: true, banReason: "Anti-Crack: test" });
   dbMock.version.findMany.mockResolvedValue([]);
   dbMock.version.findUnique.mockResolvedValue(null);
@@ -249,6 +256,29 @@ describe("schema validation rejects malformed payloads before any DB/Redis call"
     });
     expect(result).toEqual({ ok: false, error: "invalid_body" });
     expect(dbMock.$transaction).not.toHaveBeenCalled();
+  });
+
+  it("handleDevLogs rejects a payload missing required envelope fields", async () => {
+    const result = await handleDevLogs(fakeLicense, {
+      encryptedKey: "abc",
+      iv: "def",
+      // ciphertext/authTag/severityCounts/entryCount missing
+    });
+    expect(result).toEqual({ ok: false, error: "invalid_body" });
+    expect(dbMock.devLogBatch.create).not.toHaveBeenCalled();
+  });
+
+  it("handleDevLogs rejects a non-numeric severityCounts value", async () => {
+    const result = await handleDevLogs(fakeLicense, {
+      encryptedKey: "abc",
+      iv: "def",
+      ciphertext: "ghi",
+      authTag: "jkl",
+      severityCounts: { warn: "not-a-number" },
+      entryCount: 1,
+    });
+    expect(result).toEqual({ ok: false, error: "invalid_body" });
+    expect(dbMock.devLogBatch.create).not.toHaveBeenCalled();
   });
 
   it("handleBlacklist rejects an empty reason", async () => {
@@ -379,6 +409,27 @@ describe("success paths — published event shape", () => {
     expect(publishLicenseEventMock.mock.calls[0]?.[2]).toMatchObject({ log: expect.anything() });
     expect(publishLicenseEventMock.mock.calls[1]?.[1]).toBe("log:created");
     expect(publishLicenseEventMock.mock.calls[1]?.[2]).toMatchObject({ log: expect.anything() });
+  });
+
+  it("handleDevLogs stores the envelope as-is and never publishes a realtime event (staff-only, never license-owner-visible)", async () => {
+    const payload = {
+      encryptedKey: "a".repeat(20),
+      iv: "b".repeat(16),
+      ciphertext: "c".repeat(40),
+      authTag: "d".repeat(24),
+      severityCounts: { info: 3, warn: 1 },
+      entryCount: 4,
+    };
+
+    const result = await handleDevLogs(fakeLicense, payload);
+
+    expect(result).toEqual({ ok: true });
+    expect(dbMock.devLogBatch.create).toHaveBeenCalledTimes(1);
+    expect(dbMock.devLogBatch.create).toHaveBeenCalledWith({
+      data: { licenseId: "lic-1", ...payload },
+    });
+    // Unlike handleLogs, this must never reach the license owner's realtime Panel session.
+    expect(publishLicenseEventMock).not.toHaveBeenCalled();
   });
 });
 

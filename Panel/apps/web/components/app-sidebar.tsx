@@ -2,6 +2,7 @@
 
 import {
   Ban,
+  Bug,
   Download,
   Drama,
   FileText,
@@ -63,6 +64,7 @@ const adminNav = [
   { title: "Admin-Dashboard", url: "/dashboard/admin", icon: LayoutDashboard },
   { title: "Users", url: "/dashboard/admin/users", icon: Users },
   { title: "Server", url: "/dashboard/admin/servers", icon: Server },
+  { title: "Devlogs", url: "/dashboard/admin/devlogs", icon: Bug },
   { title: "Versions", url: "/dashboard/admin/versions", icon: Tag },
   { title: "Licenses", url: "/dashboard/admin/licenses", icon: ShieldUser },
   { title: "Redemption-Keys", url: "/dashboard/admin/redemption-keys", icon: KeyRound },

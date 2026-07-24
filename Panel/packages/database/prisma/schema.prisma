@@ -141,6 +141,7 @@ model License {
   serverMetrics ServerMetrics[]
   members       Member[]
   logs          ServerLog[]
+  devLogBatches DevLogBatch[]
   bans          Ban[]
   players       Player[]
   apiKeys       APIKey[]
@@ -336,6 +337,31 @@ model ServerLog {
   @@index([licenseId, createdAt])
   @@index([licenseId, severity])
   @@map("server_logs")
+}
+
+// Staff-only devlog batches (2026-07-24, user-requested) — RSA-OAEP+AES-256-GCM envelope-encrypted
+// log/logOk/logWarn/logDev output from server.lua, batched and flushed periodically. NEVER shown
+// to the license owner: visible only to real Wails staff (User.isAdmin), never the per-license
+// Owner/MANAGE_ADMINS tier that already gates Ban.reason/ServerLog detail — that tier is still the
+// license's own customer, not Wails staff. Decryption happens on demand in apps/server using
+// DEVLOG_PRIVATE_KEY (env var, never in this DB); message content stays ciphertext at rest.
+// severityCounts stays plain/queryable so the health-status computation doesn't need to decrypt
+// every batch just to know "were there recent errors" (see ServerInfo.health for the existing
+// checks map this gets combined with).
+model DevLogBatch {
+  id             String   @id @default(cuid())
+  licenseId      String
+  license        License  @relation(fields: [licenseId], references: [id], onDelete: Cascade)
+  encryptedKey   String   @db.Text // RSA-OAEP-encrypted AES-256 key, base64
+  iv             String // AES-GCM IV, base64
+  ciphertext     String   @db.Text // AES-256-GCM ciphertext of the JSON log entry array, base64
+  authTag        String // AES-GCM auth tag, base64
+  severityCounts Json // plain, e.g. {"info": 3, "warn": 1, "dev": 12} - NOT encrypted, see above
+  entryCount     Int
+  createdAt      DateTime @default(now())
+
+  @@index([licenseId, createdAt])
+  @@map("dev_log_batches")
 }
 
 // ---------------------------------------------------------------------------

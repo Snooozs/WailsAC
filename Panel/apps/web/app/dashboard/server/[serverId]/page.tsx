@@ -191,8 +191,8 @@ function HealthCard({ licenseId }: { licenseId: string }) {
                 <VersionStatusBadge onLatest={health.onLatest} />
               </div>
               <div className="flex items-center gap-2">
-                <span className="text-sm text-muted-foreground">Checks</span>
-                <ChecksSummaryBadge checks={health.checks} />
+                <span className="text-sm text-muted-foreground">Status</span>
+                <ChecksSummaryBadge status={health.status} checks={health.checks} />
               </div>
             </div>
             {checks.length > 0 && (

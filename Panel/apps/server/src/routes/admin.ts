@@ -24,6 +24,8 @@ import { getSystemMetrics } from "../lib/system-metrics.js";
 import { getAccessibleLicenseWhere } from "../lib/license-access.js";
 import { isUpdateSigningConfigured, signUpdateBundle } from "../lib/update-signing.js";
 import { publishDownstreamEvent } from "../realtime/hub.js";
+import { decryptDevLogBatch, isDevLogDecryptionConfigured } from "../lib/devlog-crypto.js";
+import { computeHealthStatus } from "../lib/health-status.js";
 
 export const adminRouter = Router();
 
@@ -52,19 +54,24 @@ adminRouter.get("/admin/server-health", async (req, res) => {
   const latest = latestWailsVersion(releases);
   const latestVersion = latest?.version ?? null;
 
-  const servers = infos.map((info) => {
-    const checks = (info.health as Record<string, boolean> | null) ?? {};
-    return {
-      licenseId: info.licenseId,
-      serverName: info.license.serverName,
-      version: info.version,
-      onLatest: info.version === latestVersion,
-      checks,
-      allPassed: Object.values(checks).every(Boolean),
-      playerCount: info.playerCount,
-      lastActiveAt: (info.lastActiveAt ?? info.updatedAt).toISOString(),
-    };
-  });
+  const servers = await Promise.all(
+    infos.map(async (info) => {
+      const checks = (info.health as Record<string, boolean> | null) ?? {};
+      return {
+        licenseId: info.licenseId,
+        serverName: info.license.serverName,
+        version: info.version,
+        onLatest: info.version === latestVersion,
+        checks,
+        allPassed: Object.values(checks).every(Boolean),
+        // Combined status (2026-07-24): also factors in recent devlog severityCounts - see
+        // lib/health-status.ts. Never decrypts anything, only uses the plain severity counts.
+        status: await computeHealthStatus(info.licenseId, checks),
+        playerCount: info.playerCount,
+        lastActiveAt: (info.lastActiveAt ?? info.updatedAt).toISOString(),
+      };
+    })
+  );
 
   const total = servers.length;
   const onLatest = servers.filter((s) => s.onLatest).length;
@@ -79,6 +86,65 @@ adminRouter.get("/admin/server-health", async (req, res) => {
     failing: total - allPassed,
     servers,
   });
+});
+
+/**
+ * Staff-only devlog batches (2026-07-24, user-requested) — decrypts on demand with
+ * DEVLOG_PRIVATE_KEY (see lib/devlog-crypto.ts). Mounted on this same admin router, so it
+ * inherits index.ts's `requireAuth, requireAdmin` chain — same reasoning as the native-watch
+ * route above: a staff tool that must work on ANY license, and must NOT be reachable by that
+ * license's own owner. The license owner NEVER sees this route or its content, only the combined
+ * health status (see lib/health-status.ts), which uses severityCounts, never the decrypted
+ * message text below.
+ */
+adminRouter.get("/admin/devlogs", async (req, res) => {
+  if (!isDevLogDecryptionConfigured()) {
+    return res.status(503).json({ error: "devlog_decryption_not_configured" });
+  }
+
+  const page = Math.max(1, Number(req.query.page) || 1);
+  const limit = Math.min(50, Math.max(1, Number(req.query.limit) || 20));
+  const licenseId = typeof req.query.licenseId === "string" ? req.query.licenseId : undefined;
+
+  const where = licenseId ? { licenseId } : {};
+  const [batches, totalCount] = await Promise.all([
+    db.devLogBatch.findMany({
+      where,
+      orderBy: { createdAt: "desc" },
+      skip: (page - 1) * limit,
+      take: limit,
+      include: { license: { select: { serverName: true } } },
+    }),
+    db.devLogBatch.count({ where }),
+  ]);
+
+  const decrypted = batches.map((batch) => {
+    try {
+      return {
+        id: batch.id,
+        licenseId: batch.licenseId,
+        serverName: batch.license.serverName,
+        severityCounts: batch.severityCounts,
+        entryCount: batch.entryCount,
+        createdAt: batch.createdAt.toISOString(),
+        entries: decryptDevLogBatch(batch),
+        decryptError: null as string | null,
+      };
+    } catch (err) {
+      return {
+        id: batch.id,
+        licenseId: batch.licenseId,
+        serverName: batch.license.serverName,
+        severityCounts: batch.severityCounts,
+        entryCount: batch.entryCount,
+        createdAt: batch.createdAt.toISOString(),
+        entries: [] as ReturnType<typeof decryptDevLogBatch>,
+        decryptError: (err as Error).message,
+      };
+    }
+  });
+
+  res.json({ batches: decrypted, pagination: { totalCount, totalPages: Math.ceil(totalCount / limit) } });
 });
 
 adminRouter.get("/admin/redemption-keys", async (req, res) => {

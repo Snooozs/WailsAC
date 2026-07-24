@@ -496,6 +496,13 @@ export function useRedemptionKeys(search: string) {
   });
 }
 
+export function useDevLogs(params: { page: number; licenseId?: string }) {
+  return useQuery({
+    queryKey: ["devlogs", params.page, params.licenseId ?? null],
+    queryFn: () => api.getDevLogs(params),
+  });
+}
+
 export function useSystemMetrics() {
   return useQuery({ queryKey: ["system-metrics"], queryFn: api.getSystemMetrics, refetchInterval: 2000 });
 }

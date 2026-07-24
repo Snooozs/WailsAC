@@ -378,6 +378,70 @@ function verifyBundle(bundle) {
     }
 }
 
+// =============================================================================
+// Staff-only devlog envelope encryption (2026-07-24, user-requested). Every log/logOk/logWarn/
+// logDev call in server.lua is buffered and periodically flushed here as a batch. Real envelope
+// encryption, not just an access-control flag: the Panel's DB (or a compromised support/admin
+// account without the private key) cannot read the message text on its own. Only Wails.CallIngress
+// entry point.
+//
+// Deliberately RSA-OAEP + AES-256-GCM (both Node's own audited crypto, nothing hand-rolled) rather
+// than a hand-rolled asymmetric scheme in Lua: Lua has no public-key primitive available, and
+// porting one (Curve25519/RSA bignum arithmetic) would repeat the exact class of subtle,
+// hard-to-catch bug the ChaCha20/Poly1305 heartbeat work just went through - Node's crypto module
+// already exists and is trustworthy here, so this step happens in ingress.js (same FXServer
+// process, no network hop needed to reach it from Lua) rather than in client.lua/server.lua.
+// The public key below is safe to ship (obfuscated like the rest of this file, but that's not the
+// security boundary - only ENCRYPTING is possible with a public key). The matching private key
+// lives ONLY in the Panel backend's environment (DEVLOG_PRIVATE_KEY), never shipped anywhere.
+const WAILS_DEVLOG_PUBLIC_KEY = `-----BEGIN PUBLIC KEY-----
+MIICIjANBgkqhkiG9w0BAQEFAAOCAg8AMIICCgKCAgEAiJo1CGPiXkb4B0UYMgke
+xED7wQBRXzeXwkujF7MjUI1hB/EDU2MG+iHuze/93Dp2p7xdLB1nO7oEE3FIcmLp
+qDkVmC5wQljDJ9Wl/pTOi/vivg1joKNCPRHN1CK/7Ao6q2iSGTdUjt72HTvP4a9a
+JepF10LVmXAudWBCcADVEGf1EKJrM+DI6JHOxRdg2iY4BsfjZmRKgew3pHFU1rSl
+aEoYOS+lU2ItqD60fKknh4qbEk4ERMAibvh3Ync/iS6duFdDpgo9MSULmr/VB+zC
+jJ1upK+pfOpoxrdqGW5VHXw0fvMdQ9KiLAxDsbMyllHDQl2NDE9XdHISwpYpNIEm
+VPot6I539GrIYOZVAoE4caOwIiddEec+wwpI1febkzzJTijuo+gR0pbhq9zbPw9/
+UHMmkxVJbr08r5SVhfTTVsx2TcVsIwGSOEYXK/gSYxN8Wp0/SyTbtHDILsc+dm5s
+iDY1V8KziWtHYX9n3sdhGwafAMiebLD4v4UmIzUstk5zIslA3T0981zZ8QwXThTm
+L3a88+yvIoswQ0W01ca8OGazSV0J1ruYWJWzteli5mJVPBMfbT/nhihtZEoLAovG
+7YLWpJPPo/avasV8/uKhgFA/TAmiDdXdrbtXBKAsIoUMB/XVloGVemPCLLnlINx+
+07GA3jEXAXGGe8uyUB8tcXUCAwEAAQ==
+-----END PUBLIC KEY-----`;
+
+// severityCounts stays outside the encrypted envelope on purpose: the Panel's health-status
+// computation needs to know "were there recent errors" without decrypting every batch just to
+// compute a badge - only the free-text message content (which could contain implementation detail
+// or customer-specific data) is behind the RSA-wrapped key.
+function encryptDevLogBatch(entries) {
+    const plaintext = Buffer.from(JSON.stringify(entries), 'utf8');
+    const aesKey = crypto.randomBytes(32);
+    const iv = crypto.randomBytes(12);
+    const cipher = crypto.createCipheriv('aes-256-gcm', aesKey, iv);
+    const ciphertext = Buffer.concat([cipher.update(plaintext), cipher.final()]);
+    const authTag = cipher.getAuthTag();
+    const encryptedKey = crypto.publicEncrypt(
+        { key: WAILS_DEVLOG_PUBLIC_KEY, padding: crypto.constants.RSA_PKCS1_OAEP_PADDING, oaepHash: 'sha256' },
+        aesKey
+    );
+    aesKey.fill(0);
+
+    const severityCounts = {};
+    for (const entry of entries) {
+        const severity = typeof entry.severity === 'string' ? entry.severity : 'unknown';
+        severityCounts[severity] = (severityCounts[severity] || 0) + 1;
+    }
+
+    return {
+        encryptedKey: encryptedKey.toString('base64'),
+        iv: iv.toString('base64'),
+        ciphertext: ciphertext.toString('base64'),
+        authTag: authTag.toString('base64'),
+        severityCounts,
+        entryCount: entries.length
+    };
+}
+
 exports('wailsConnect', (version, requestId) => deliver(requestId, withTimeout(connect(version), 10000, 'connect')));
 exports('wailsIsConnected', () => socket !== null && socket.readyState === 1);
 exports('wailsHeartbeat', (isOnline, playerCount, maxSlots, version, requestId) =>
@@ -406,6 +470,27 @@ exports('wailsFetchBans', (requestId) =>
 exports('wailsReportLogs', (logsJson, requestId) =>
     deliver(requestId, withTimeout(send('logs', { logs: JSON.parse(logsJson) }), 10000, 'logs'))
 );
+// See the WAILS_DEVLOG_PUBLIC_KEY block above for why encryption happens here rather than in Lua.
+exports('wailsReportDevLogs', (logsJson, requestId) => {
+    let entries;
+    try {
+        entries = JSON.parse(logsJson);
+        if (!Array.isArray(entries) || entries.length === 0) throw new Error('invalid_logs_shape');
+    } catch (e) {
+        deliverResult(requestId, { ok: false, error: (e && e.message) || 'invalid_logs_json' });
+        return;
+    }
+
+    let envelope;
+    try {
+        envelope = encryptDevLogBatch(entries);
+    } catch (e) {
+        deliverResult(requestId, { ok: false, error: 'encrypt_failed: ' + ((e && e.message) || String(e)) });
+        return;
+    }
+
+    deliver(requestId, withTimeout(send('devLogs', envelope), 10000, 'devLogs'));
+});
 exports('wailsReportHealth', (healthJson, requestId) =>
     deliver(requestId, withTimeout(send('healthReport', JSON.parse(healthJson)), 10000, 'healthReport'))
 );
