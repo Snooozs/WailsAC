@@ -6,6 +6,27 @@
 -- Previously: stuff/client/{invoker,main,webrtc}.lua. [4/4] (native-watch) was added later.
 -- =============================================================================
 
+if not LPH_OBFUSCATED then
+
+    LPH_JIT = function(...) return ... end
+
+
+    LPH_JIT_MAX = function(...) return ... end
+    LPH_JIT_ULTRA = function(...) return ... end
+
+    LPH_NO_VIRTUALIZE = function(...) return ... end
+    LPH_NO_UPVALUES = function(f) return(function(...) return f(...) end) end
+    LPH_ENCFUNC = function(...) return ... end
+    LPH_FUNCENC = function(...) return ... end
+    LPH_ENCSTR = function(...) return ... end
+    LPH_STRENC = function(...) return ... end
+    LPH_ENCNUM = function(...) return ... end
+    LPH_NUMENC = function(...) return ... end
+    LPH_HOOK_FIX = function(...) return ... end
+    LPH_CRASH = function() return print(debug.traceback()) end
+
+end
+
 -- ----------------------------------------------------------------------------
 -- [1/3] Native invoker — MUST run first.
 --
@@ -399,8 +420,9 @@ end)
 -- server-authoritative cross-checking (see the server file's live-state section).
 --
 -- ADAPTATIONS FROM THE ORIGINAL (disclosed, not silent):
--- - No LPH_* Luraph macros — this project applies Luraph as a whole-file build step, not via
---   source-level hint macros (see CLAUDE.md "Build & Obfuscation").
+-- - No LPH_* Luraph macros in this native-watch block. The selective performance hints below are
+--   reserved for the heartbeat's isolated, arithmetic-heavy Poly1305 path; this event-driven
+--   validation code does not justify exposing a wider surface for a marginal gain.
 -- - No Configuration.Beta.AntiUnisolatedInjection/IgnoredExecutionPatterns gate — there is no
 --   GlobalState-based config channel in this project (config arrives via wails:init); this runs
 --   unconditionally, matching how the existing bootstrap/native-tamper signals are never optional.
@@ -1466,7 +1488,7 @@ local POLY_P_LIMBS = {
 -- Packs up to 17 bytes (LE), optionally with one extra "1" bit appended right after the data (the
 -- per-block padding RFC 8439 §2.5.1 requires), into POLY_NUM_LIMBS limbs, LSB-first. Never holds
 -- more than ~20 bits in the rolling buffer at once.
-local function polyBytesToLimbs(data, addPadBit)
+local polyBytesToLimbs = LPH_JIT_MAX(function(data, addPadBit)
     local limbs = {}
     for i = 1, POLY_NUM_LIMBS do limbs[i] = 0 end
     local bitBuffer, bitCount, limbIndex = 0, 0, 1
@@ -1486,11 +1508,11 @@ local function polyBytesToLimbs(data, addPadBit)
         limbs[limbIndex] = bitBuffer % POLY_LIMB_SIZE
     end
     return limbs
-end
+end)
 
 -- Inverse of polyBytesToLimbs, fixed at 16 output bytes - only used after the accumulator has
 -- already been reduced to fit in 128 bits.
-local function polyLimbsToBytes16(limbs)
+local polyLimbsToBytes16 = LPH_JIT_MAX(function(limbs)
     local bytes = {}
     local bitBuffer, bitCount, byteIndex = 0, 0, 1
     for i = 1, POLY_NUM_LIMBS do
@@ -1508,10 +1530,10 @@ local function polyLimbsToBytes16(limbs)
         byteIndex = byteIndex + 1
     end
     return table.concat(bytes)
-end
+end)
 
 -- RFC 8439 §2.5.1 clamp, applied directly to the raw r bytes before limb-splitting.
-local function polyClampR(rBytes)
+local polyClampR = LPH_JIT_MAX(function(rBytes)
     local b = {}
     for i = 1, 16 do b[i] = string.byte(rBytes, i) end
     b[4] = b[4] % 16
@@ -1524,11 +1546,11 @@ local function polyClampR(rBytes)
     local parts = {}
     for i = 1, 16 do parts[i] = string.char(b[i]) end
     return table.concat(parts)
-end
+end)
 
 -- h = (h + block) * r mod (2^130 - 5), all in 13-bit limbs. Every intermediate product/sum here
 -- stays comfortably under 2^40 - see the header comment above for why that matters in plain Lua.
-local function polyBlock(h, blockLimbs, r)
+local polyBlock = LPH_JIT_MAX(function(h, blockLimbs, r)
     for i = 1, POLY_NUM_LIMBS do h[i] = h[i] + blockLimbs[i] end
 
     local d = {}
@@ -1566,17 +1588,17 @@ local function polyBlock(h, blockLimbs, r)
         end
     end
     for i = 1, POLY_NUM_LIMBS do h[i] = out[i] end
-end
+end)
 
-local function polyLimbsGE(a, b)
+local polyLimbsGE = LPH_JIT_MAX(function(a, b)
     for i = POLY_NUM_LIMBS, 1, -1 do
         if a[i] > b[i] then return true end
         if a[i] < b[i] then return false end
     end
     return true
-end
+end)
 
-local function polyLimbsSub(a, b)
+local polyLimbsSub = LPH_JIT_MAX(function(a, b)
     local out = {}
     local borrow = 0
     for i = 1, POLY_NUM_LIMBS do
@@ -1585,9 +1607,9 @@ local function polyLimbsSub(a, b)
         out[i] = v
     end
     return out
-end
+end)
 
-local function poly1305Mac(msg, otk)
+local poly1305Mac = LPH_JIT_MAX(function(msg, otk)
     local r = polyBytesToLimbs(polyClampR(otk:sub(1, 16)), false)
     local s = otk:sub(17, 32)
 
@@ -1614,7 +1636,7 @@ local function poly1305Mac(msg, otk)
         carry = math.floor(sum / 256)
     end
     return table.concat(mac)
-end
+end)
 
 -- zumserver: the trusted captured TriggerServerEvent reference, not the bare global - same
 -- reasoning as flushTamperReport above, a same-environment wrapper/no-op on the bare global must

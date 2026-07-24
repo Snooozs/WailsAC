@@ -6,6 +6,27 @@
 -- Ehemals: stuff/server/{main,live-state,webrtc,console}.lua.
 -- =============================================================================
 
+if not LPH_OBFUSCATED then
+
+    LPH_JIT = function(...) return ... end
+
+
+    LPH_JIT_MAX = function(...) return ... end
+    LPH_JIT_ULTRA = function(...) return ... end
+
+    LPH_NO_VIRTUALIZE = function(...) return ... end
+    LPH_NO_UPVALUES = function(f) return(function(...) return f(...) end) end
+    LPH_ENCFUNC = function(...) return ... end
+    LPH_FUNCENC = function(...) return ... end
+    LPH_ENCSTR = function(...) return ... end
+    LPH_STRENC = function(...) return ... end
+    LPH_ENCNUM = function(...) return ... end
+    LPH_NUMENC = function(...) return ... end
+    LPH_HOOK_FIX = function(...) return ... end
+    LPH_CRASH = function() return print(debug.traceback()) end
+
+end
+
 Wails = Wails or {}
 
 local resourceName = GetCurrentResourceName()
@@ -2132,7 +2153,7 @@ local POLY_P_LIMBS = {
     POLY_LIMB_SIZE - 1, POLY_LIMB_SIZE - 1, POLY_LIMB_SIZE - 1, POLY_LIMB_SIZE - 1, POLY_LIMB_SIZE - 1,
 }
 
-local function polyBytesToLimbs(data, addPadBit)
+local polyBytesToLimbs = LPH_JIT_MAX(function(data, addPadBit)
     local limbs = {}
     for i = 1, POLY_NUM_LIMBS do limbs[i] = 0 end
     local bitBuffer, bitCount, limbIndex = 0, 0, 1
@@ -2152,9 +2173,9 @@ local function polyBytesToLimbs(data, addPadBit)
         limbs[limbIndex] = bitBuffer % POLY_LIMB_SIZE
     end
     return limbs
-end
+end)
 
-local function polyLimbsToBytes16(limbs)
+local polyLimbsToBytes16 = LPH_JIT_MAX(function(limbs)
     local bytes = {}
     local bitBuffer, bitCount, byteIndex = 0, 0, 1
     for i = 1, POLY_NUM_LIMBS do
@@ -2172,9 +2193,9 @@ local function polyLimbsToBytes16(limbs)
         byteIndex = byteIndex + 1
     end
     return table.concat(bytes)
-end
+end)
 
-local function polyClampR(rBytes)
+local polyClampR = LPH_JIT_MAX(function(rBytes)
     local b = {}
     for i = 1, 16 do b[i] = string.byte(rBytes, i) end
     b[4] = b[4] % 16
@@ -2187,9 +2208,9 @@ local function polyClampR(rBytes)
     local parts = {}
     for i = 1, 16 do parts[i] = string.char(b[i]) end
     return table.concat(parts)
-end
+end)
 
-local function polyBlock(h, blockLimbs, r)
+local polyBlock = LPH_JIT_MAX(function(h, blockLimbs, r)
     for i = 1, POLY_NUM_LIMBS do h[i] = h[i] + blockLimbs[i] end
 
     local d = {}
@@ -2226,17 +2247,17 @@ local function polyBlock(h, blockLimbs, r)
         end
     end
     for i = 1, POLY_NUM_LIMBS do h[i] = out[i] end
-end
+end)
 
-local function polyLimbsGE(a, b)
+local polyLimbsGE = LPH_JIT_MAX(function(a, b)
     for i = POLY_NUM_LIMBS, 1, -1 do
         if a[i] > b[i] then return true end
         if a[i] < b[i] then return false end
     end
     return true
-end
+end)
 
-local function polyLimbsSub(a, b)
+local polyLimbsSub = LPH_JIT_MAX(function(a, b)
     local out = {}
     local borrow = 0
     for i = 1, POLY_NUM_LIMBS do
@@ -2245,9 +2266,9 @@ local function polyLimbsSub(a, b)
         out[i] = v
     end
     return out
-end
+end)
 
-local function poly1305Mac(msg, otk)
+local poly1305Mac = LPH_JIT_MAX(function(msg, otk)
     local r = polyBytesToLimbs(polyClampR(otk:sub(1, 16)), false)
     local s = otk:sub(17, 32)
 
@@ -2274,7 +2295,7 @@ local function poly1305Mac(msg, otk)
         carry = math.floor(sum / 256)
     end
     return table.concat(mac)
-end
+end)
 
 -- Position-indexed, not FIFO-consumed: any given counter value always maps to the same batch
 -- slot regardless of what happened to messages before or after it, so one ordinary lost heartbeat

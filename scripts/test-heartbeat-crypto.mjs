@@ -77,6 +77,7 @@ function hexToBytesJs(hex) {
 
 function macWithLua(polyBlock, otk, message) {
   const script = `
+local LPH_JIT_MAX = function(fn) return fn end
 ${polyBlock}
 local function bytesToHexOut(s)
     local parts = {}
@@ -145,6 +146,7 @@ function callHeartbeatKeyForCounter(batchKeysHex, startCounter, counter) {
 local heartbeatKeyBatches = {
     [1] = { startCounter = ${startCounter}, keys = { ${batchKeysHex.map((h) => luaStringLiteral(hexToBytesJs(h))).join(",")} } },
 }
+local LPH_JIT_MAX = function(fn) return fn end
 ${serverPolyAndLookup}
 local key = heartbeatKeyForCounter(1, ${counter})
 if key == nil then return "NIL" end

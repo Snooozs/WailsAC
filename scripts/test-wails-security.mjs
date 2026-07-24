@@ -119,7 +119,9 @@ for (const match of client.matchAll(/\{ name = '([A-Za-z0-9_]+)'/g)) {
 }
 const clientCodeWithoutLineComments = client.replace(/--[^\r\n]*/g, "");
 for (const match of clientCodeWithoutLineComments.matchAll(/(?<![\.:A-Za-z0-9_])([A-Z][A-Za-z0-9_]*)\s*\(/g)) {
-  if (match[1] === "TriggerServerEvent") continue;
+  // LPH_JIT_MAX is consumed by Luraph at build time; its development fallback is intentionally
+  // inert. It is not a FiveM native that must be present in the invoker's dynamic-native baseline.
+  if (match[1] === "TriggerServerEvent" || match[1] === "LPH_JIT_MAX") continue;
   assert.ok(protectedDynamicNames.has(match[1]), `bare client native call is not pinned: ${match[1]}`);
 }
 const protectedGlobalsBlock = blockBetween(
@@ -516,8 +518,8 @@ assert.match(client, /trustedPcall\(zumserver, 'machmaldieseseinedingoderso', pl
 // byte-for-byte between the client and server copies, and explicit tamper-rejection cases - see
 // scripts/test-heartbeat-crypto.mjs, which actually executes this code in a Lua VM rather than
 // just matching source text like the checks here.
-assert.match(client, /local function poly1305Mac\(msg, otk\)/);
-assert.match(server, /local function poly1305Mac\(msg, otk\)/);
+assert.match(client, /local poly1305Mac = LPH_JIT_MAX\(function\(msg, otk\)/);
+assert.match(server, /local poly1305Mac = LPH_JIT_MAX\(function\(msg, otk\)/);
 assert.match(server, /local function heartbeatKeyForCounter\(src, counter\)/);
 assert.match(server, /local index = counter - batch\.startCounter/);
 assert.match(server, /if type\(plaintext\) ~= 'string' or #plaintext == 0 or #plaintext > 32 or type\(tag\) ~= 'string' or #tag ~= 16 then/);
