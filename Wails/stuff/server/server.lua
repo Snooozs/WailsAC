@@ -52,10 +52,69 @@ local transportWatch = {} -- [playerSrc] = server-owned encrypted carrier livene
 local heartbeatKeyBatches = {} -- [playerSrc] = { keys = {[i]=raw 32-byte one-time key}, startCounter = N }
 local heartbeatCounters = {} -- [playerSrc] = last accepted strictly-increasing heartbeat counter
 local heartbeatLastSeenAt = {} -- [playerSrc] = os.time()*1000 of the last accepted heartbeat
-local heartbeatMissPending = {} -- [playerSrc] = the heartbeatLastSeenAt value seen the first time it crossed the miss threshold - confirms on the next check pass before kicking/banning, see the miss-check loop
+local heartbeatMissPending = {} -- [playerSrc] = the heartbeatLastSeenAt value seen the first time it crossed the miss threshold - confirms on the next check pass before kicking, see the miss-check loop
+-- A WebRTC liveness probe is only opened after the confirmed heartbeat-miss path below. It is
+-- deliberately separate from normal multistream state: a probe is short-lived, tied to exactly
+-- one missing heartbeat generation, and can only turn into a ban after the NUI reports two real
+-- RTCPeerConnection "connected" observations for the server-issued probe id. No Panel viewer,
+-- failed negotiation or ordinary browser/network problem is ban evidence; all of those expire to
+-- the existing kick-only outcome.
+local heartbeatWebrtcProbes = {} -- [playerSrc] = { probeId, heartbeatAt, deadlineAt, streamId, healthChecks, firstHealthAt }
+local WEBRTC_HEARTBEAT_PROBE_TIMEOUT_MS = 15000
+local WEBRTC_HEARTBEAT_PROBE_REQUIRED_HEALTH_CHECKS = 2
+local WEBRTC_HEARTBEAT_PROBE_MIN_GAP_MS = 1500
+-- Two independently authenticated, periodic client-to-server channels are available after session
+-- setup: the Poly1305 heartbeat (every 2s) and AES-GCM live_state (every 1s). Their payloads are
+-- never compared or trusted here; only a VALID arrival is liveness evidence for that channel.
+local crossChannelLiveness = {} -- [playerSrc] = per-session successes seen while the other channel is absent
+local CROSS_CHANNEL_REQUIRED_SUCCESSES = 2
 local clientLiveState = {} -- [playerSrc] = display-only client telemetry; never used for detections
 local pendingEvidenceCaptures = {} -- [playerSrc] = { captureId, promise }; cleared on completion/timeout/drop
 local detectionConfig = {} -- nothing enabled until the Panel says otherwise via connect() below — no local defaults
+
+local function getCrossChannelLiveness(src)
+    local state = crossChannelLiveness[src]
+    if state then return state end
+    state = {
+        liveStateTotal = 0,
+        liveStateEstablished = false,
+        liveStateSuccessesSinceHeartbeat = 0,
+        heartbeatSuccessesSinceLiveState = 0,
+    }
+    crossChannelLiveness[src] = state
+    return state
+end
+
+-- Returns true only after live_state was already established for this session and TWO separate
+-- valid heartbeat packets then arrived without a single valid live_state frame in between.
+local function noteAcceptedHeartbeat(src)
+    local state = getCrossChannelLiveness(src)
+    state.liveStateSuccessesSinceHeartbeat = 0
+    if not state.liveStateEstablished then return false end
+
+    state.heartbeatSuccessesSinceLiveState = state.heartbeatSuccessesSinceLiveState + 1
+    return state.heartbeatSuccessesSinceLiveState >= CROSS_CHANNEL_REQUIRED_SUCCESSES
+end
+
+-- Returns true only once two valid live_state frames have first established the channel. Its
+-- payload remains display-only; this only records that the independently authenticated transport
+-- itself reached the server.
+local function noteAcceptedLiveState(src)
+    local state = getCrossChannelLiveness(src)
+    state.liveStateTotal = state.liveStateTotal + 1
+    if state.liveStateTotal >= CROSS_CHANNEL_REQUIRED_SUCCESSES then
+        state.liveStateEstablished = true
+    end
+    state.liveStateSuccessesSinceHeartbeat = state.liveStateSuccessesSinceHeartbeat + 1
+    state.heartbeatSuccessesSinceLiveState = 0
+end
+
+local function hasProvenHeartbeatSuppression(src)
+    local state = crossChannelLiveness[src]
+    return state
+        and state.liveStateEstablished
+        and state.liveStateSuccessesSinceHeartbeat >= CROSS_CHANNEL_REQUIRED_SUCCESSES
+end
 
 -- Ban enforcement: a local cache of every banned raw identifier ([identifier] = { category, banId,
 -- appealDiscordUrl }), so a banned player is rejected at playerConnecting instead of being able to
@@ -1682,6 +1741,7 @@ local function sendClientInit(src, rotateToken)
         token = generateToken()
         sessionTokens[src] = token
         transportWatch[src] = newTransportWatchState(src)
+        crossChannelLiveness[src] = nil
         ingress():wailsTransportDestroySession(src)
     elseif not transportWatch[src] then
         transportWatch[src] = newTransportWatchState(src)
@@ -1899,6 +1959,8 @@ AddEventHandler('playerDropped', function()
     heartbeatCounters[src] = nil
     heartbeatLastSeenAt[src] = nil
     heartbeatMissPending[src] = nil
+    heartbeatWebrtcProbes[src] = nil
+    crossChannelLiveness[src] = nil
     local pendingCapture = pendingEvidenceCaptures[src]
     pendingEvidenceCaptures[src] = nil
     if pendingCapture then pendingCapture.promise:resolve(nil) end
@@ -2095,6 +2157,103 @@ local function scheduleTransportTamperBan(src, state, reason)
             state.banning = false
         end
     end)
+end
+
+-- ---------------------------------------------------------------------------
+-- WebRTC heartbeat-liveness probe
+--
+-- The Panel browser is the real WebRTC peer; the FXServer cannot honestly pretend to be one.
+-- When the heartbeat has missed twice, this asks connected, authorized dashboard sessions to race
+-- for one short-lived probe stream. The successful browser sends the normal offer through the
+-- existing downstream channel. The FiveM NUI only reports health after its own RTCPeerConnection
+-- reaches `connected`, which means the DTLS/WebRTC path to that browser really exists.
+--
+-- This request uses its own ingress message type instead of webrtcClientEvent: clients may send
+-- signaling events, but they must never be able to manufacture a Panel liveness-probe request.
+-- ---------------------------------------------------------------------------
+local function makeHeartbeatWebrtcProbeId(src)
+    return ('hb-%d-%d-%d'):format(src, os.time() * 1000, math.random(100000, 999999))
+end
+
+local function startHeartbeatWebrtcProbe(src, heartbeatAt)
+    local existing = heartbeatWebrtcProbes[src]
+    if existing and existing.heartbeatAt == heartbeatAt then return existing end
+    if GetPlayerName(src) == nil then return nil end
+
+    local now = os.time() * 1000
+    local probe = {
+        probeId = makeHeartbeatWebrtcProbeId(src),
+        heartbeatAt = heartbeatAt,
+        deadlineAt = now + WEBRTC_HEARTBEAT_PROBE_TIMEOUT_MS,
+        streamId = nil,
+        healthChecks = 0,
+        firstHealthAt = nil,
+    }
+    heartbeatWebrtcProbes[src] = probe
+
+    -- Never await this in the heartbeat watchdog itself. A temporarily unavailable Panel or
+    -- ingress must merely make the probe expire to a kick, never stall the watchdog or turn into
+    -- ban evidence.
+    CreateThread(function()
+        local payload = json.encode({
+            playerId = src,
+            probeId = probe.probeId,
+        })
+        local result = callIngress(
+            function(payloadJson, requestId)
+                ingress():wailsRequestHeartbeatWebrtcProbe(payloadJson, requestId)
+            end,
+            10000,
+            payload
+        )
+        if heartbeatWebrtcProbes[src] == probe and not result.ok then
+            logDev(('heartbeat WebRTC probe request failed for %s: %s'):format(
+                tostring(src), tostring(result.error or 'unknown error')
+            ))
+        end
+    end)
+
+    return probe
+end
+
+-- Called only by the encrypted WebRTC-client-event carrier after its probeId/streamId have been
+-- matched to a server-created probe. A forged status can only self-incriminate, but matching it
+-- anyway prevents an unrelated normal multistream connection from affecting heartbeat policy.
+local function handleHeartbeatWebrtcProbeHealth(src, data)
+    local probe = heartbeatWebrtcProbes[src]
+    if not probe or type(data) ~= 'table' then return end
+    if type(data.probeId) ~= 'string' or data.probeId ~= probe.probeId then return end
+    if type(data.streamId) ~= 'string' or data.streamId ~= probe.streamId then return end
+
+    local sequence = tonumber(data.sequence)
+    if not sequence or sequence % 1 ~= 0 then return end
+    local now = os.time() * 1000
+    if now > probe.deadlineAt then return end
+
+    -- Require the two browser-side connected observations in order and with time between them;
+    -- one duplicated NUI callback is not two independent liveness checks.
+    if sequence == 1 and probe.healthChecks == 0 then
+        probe.healthChecks = 1
+        probe.firstHealthAt = now
+        return
+    end
+    if sequence ~= WEBRTC_HEARTBEAT_PROBE_REQUIRED_HEALTH_CHECKS
+        or probe.healthChecks ~= WEBRTC_HEARTBEAT_PROBE_REQUIRED_HEALTH_CHECKS - 1
+        or not probe.firstHealthAt
+        or now - probe.firstHealthAt < WEBRTC_HEARTBEAT_PROBE_MIN_GAP_MS
+    then
+        return
+    end
+
+    probe.healthChecks = WEBRTC_HEARTBEAT_PROBE_REQUIRED_HEALTH_CHECKS
+    if heartbeatLastSeenAt[src] == probe.heartbeatAt and GetPlayerName(src) ~= nil then
+        reportAndBanPlayer(
+            src,
+            'AntiCheatTamper',
+            'Heartbeat stopped while a Panel-requested WebRTC liveness probe remained connected',
+            true
+        )
+    end
 end
 
 local function handleSecureTransportReady(src)
@@ -2393,6 +2552,20 @@ AddEventHandler('machmaldieseseinedingoderso', function(plaintext, tag)
     heartbeatCounters[src] = counter
     local isFirstHeartbeat = not heartbeatLastSeenAt[src]
     heartbeatLastSeenAt[src] = os.time() * 1000
+    -- A real accepted heartbeat always wins over a pending timeout probe. Its browser-side
+    -- messages are no longer relevant and can never produce a late ban for an already-recovered
+    -- client.
+    heartbeatWebrtcProbes[src] = nil
+
+    if noteAcceptedHeartbeat(src) then
+        reportAndBanPlayer(
+            src,
+            'AntiCheatTamper',
+            'Two valid client heartbeats arrived while the established authenticated live-state channel stopped',
+            true
+        )
+        return
+    end
 
     -- First accepted heartbeat releases the join-time isolation (see newTransportWatchState/
     -- markSpawnedIfMoved/the heartbeatDeadline kick above) - this is the "real sign of life" the
@@ -2416,13 +2589,14 @@ AddEventHandler('machmaldieseseinedingoderso', function(plaintext, tag)
     end
 end)
 
--- Ping-gated kick vs. ban: a high/zero ping alongside a missed heartbeat is ordinary lag or a
--- disconnect in progress (kick, not a ban - same reasoning reportAndBanPlayer's own callers already
--- use, see scheduleTransportTamperBan's GetPlayerPing gate). A healthy, low-ping connection that
--- simply stopped sending heartbeats is not lag - kept from the original pasted version.
+-- A timeout alone proves only that liveness was lost; it does NOT prove heartbeat manipulation.
+-- A brief client-Lua/Luraph stall can leave FiveM's game connection and ping healthy while this
+-- one thread misses several sends. It remains kick-only UNLESS the independently authenticated
+-- live_state channel has succeeded twice since the last heartbeat. That specific asymmetric state
+-- proves the client/session is still running and connected while only the heartbeat is suppressed.
 --
 -- Confirm-before-act (2026-07-24, added when HEARTBEAT_SEND_INTERVAL_MS/this threshold were
--- lowered): a single borderline pass no longer kicks/bans immediately - it must still be true on
+-- lowered): a single borderline pass no longer kicks immediately - it must still be true on
 -- the NEXT check pass, CLIENT_HEARTBEAT_CHECK_INTERVAL_MS later, before anything happens. Mirrors
 -- the retry-confirmation pattern scheduleTransportTamperBan already uses for the AES-GCM transport
 -- (TRANSPORT_ACK_TIMEOUT_MS). Cutting the absolute slack in half (7000ms -> 2800ms) to get faster
@@ -2439,13 +2613,25 @@ CreateThread(function()
             if now - lastSeenAt > CLIENT_HEARTBEAT_MISS_THRESHOLD_MS then
                 if heartbeatMissPending[src] == lastSeenAt then
                     -- Still no fresher heartbeat since the previous pass first noticed this - confirmed.
-                    heartbeatLastSeenAt[src] = nil
                     heartbeatMissPending[src] = nil
-                    local ping = GetPlayerPing(src)
-                    if not ping or ping <= 0 or ping > 200 then
-                        DropPlayer(src, '[Wails Anticheat] Heartbeat timed out.')
+                    if hasProvenHeartbeatSuppression(src) then
+                        reportAndBanPlayer(
+                            src,
+                            'AntiCheatTamper',
+                            'Two authenticated live-state packets arrived while the client heartbeat failed twice',
+                            true
+                        )
                     else
-                        reportAndBanPlayer(src, 'AntiCheatTamper', 'Client heartbeat stopped while the connection remained healthy', true)
+                        local probe = startHeartbeatWebrtcProbe(src, lastSeenAt)
+                        if probe and now < probe.deadlineAt then
+                            -- Keep the original lastSeenAt while the probe is pending. It binds
+                            -- the later WebRTC result to this exact missed-heartbeat generation;
+                            -- an accepted heartbeat replaces it and clears the probe above.
+                        else
+                            heartbeatWebrtcProbes[src] = nil
+                            heartbeatLastSeenAt[src] = nil
+                            DropPlayer(src, '[Wails Anticheat] Heartbeat timed out. Please reconnect.')
+                        end
                     end
                 else
                     -- First time observed past threshold for this lastSeenAt value - give it one
@@ -3050,12 +3236,16 @@ local function sanitizeClientLiveState(data)
     return state
 end
 
--- Client telemetry is display-only and separately rate-limited. It is never a trusted input for
--- detections or bans; it only fills live-card fields that some OneSync server builds cannot read.
+-- Client telemetry payload values are display-only and separately rate-limited. They are never a
+-- trusted input for detections or bans; only the valid AES-GCM frame arrival is recorded as the
+-- second liveness channel for the cross-channel check above.
 local function handleSecureLiveState(src, data)
     if not allowRequest(src, 'livestate') then return end
     local state = sanitizeClientLiveState(data)
-    if state then clientLiveState[src] = state end
+    if state then
+        clientLiveState[src] = state
+        noteAcceptedLiveState(src)
+    end
 end
 secureMessageHandlers.live_state = handleSecureLiveState
 
@@ -3079,6 +3269,27 @@ local function relayToTargetPlayer(payloadJson, messageType)
 end
 
 AddEventHandler('wails:push:webrtc:start_stream_request', function(payloadJson)
+    local data = decodeJsonTable(payloadJson)
+    if not data then
+        logDev('webrtc: bad start-stream probe payload')
+        return
+    end
+
+    -- `probeId` only exists on the private heartbeat-recovery path. Bind the Panel-created
+    -- stream id before it reaches the NUI, so a later connected status must match both values.
+    -- Ordinary staff-initiated multistream traffic has no probeId and keeps its old behavior.
+    if data.probeId ~= nil then
+        local playerId = tonumber(data.playerId)
+        local probe = playerId and heartbeatWebrtcProbes[playerId] or nil
+        if type(data.probeId) ~= 'string' or type(data.streamId) ~= 'string'
+            or not probe or probe.probeId ~= data.probeId
+            or os.time() * 1000 > probe.deadlineAt
+        then
+            logDev('webrtc: rejected mismatched or expired heartbeat probe stream request')
+            return
+        end
+        probe.streamId = data.streamId
+    end
     relayToTargetPlayer(payloadJson, 'webrtc_start_stream')
 end)
 
@@ -3104,6 +3315,11 @@ local function handleSecureWebrtcClientEvent(src, body)
     local data = body.data
     if type(data.streamId) ~= 'string' or #data.streamId > 128 then
         logDev(('webrtc: bad client event payload (%s)'):format(tostring(eventType)))
+        return
+    end
+
+    if eventType == 'heartbeat_probe_health' then
+        handleHeartbeatWebrtcProbeHealth(src, data)
         return
     end
 

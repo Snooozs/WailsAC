@@ -1855,7 +1855,11 @@ secureControlHandlers.evidence_capture = function(data)
 end
 
 secureControlHandlers.webrtc_start_stream = function(data)
-    Native.SendNUIMessage({ type = 'start_stream', data = { streamId = data.streamId, iceServers = data.iceServers } })
+    Native.SendNUIMessage({ type = 'start_stream', data = {
+        streamId = data.streamId,
+        iceServers = data.iceServers,
+        probeId = data.probeId,
+    } })
     return true
 end
 

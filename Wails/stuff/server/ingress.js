@@ -461,6 +461,12 @@ exports('wailsEvidenceFinalize', (payloadJson, requestId) =>
 exports('wailsSyncWebrtcEvent', (eventJson, requestId) =>
     deliver(requestId, withTimeout(send('webrtcClientEvent', JSON.parse(eventJson)), 10000, 'webrtcClientEvent'))
 );
+// This is intentionally NOT wailsSyncWebrtcEvent with a new eventType. The liveness-probe
+// request is server-owned: a FiveM client may relay normal WebRTC signaling, but it must never be
+// able to ask Panel browsers to open an automatic heartbeat-recovery stream for itself.
+exports('wailsRequestHeartbeatWebrtcProbe', (probeJson, requestId) =>
+    deliver(requestId, withTimeout(send('webrtcLivenessProbeRequest', JSON.parse(probeJson)), 10000, 'webrtcLivenessProbeRequest'))
+);
 exports('wailsReportBan', (banJson, requestId) =>
     deliver(requestId, withTimeout(send('ban', JSON.parse(banJson)), 10000, 'ban'))
 );

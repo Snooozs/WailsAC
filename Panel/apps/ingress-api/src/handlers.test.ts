@@ -86,6 +86,7 @@ import {
   handleDevLogs,
   handleBlacklist,
   handleWebrtcClientEvent,
+  handleHeartbeatWebrtcProbeRequest,
   handleNativeWatch,
   livePlayersKey,
   blacklistLicense,
@@ -208,6 +209,29 @@ describe("handleWebrtcClientEvent — envelope forgery (regression guard)", () =
       banId: "x",
       answer: { type: "answer", sdp: "fake-sdp" },
     });
+  });
+});
+
+describe("handleHeartbeatWebrtcProbeRequest — server-owned WebRTC recovery", () => {
+  it("publishes only a bounded server-issued probe request and rejects malformed payloads", async () => {
+    const result = await handleHeartbeatWebrtcProbeRequest(fakeLicense, {
+      playerId: 42,
+      probeId: "hb-42-1720000000000-123456",
+    });
+
+    expect(result).toEqual({ ok: true });
+    expect(publishLicenseEventMock).toHaveBeenCalledWith(
+      "lic-1",
+      "webrtc:heartbeat_liveness_probe_request",
+      { playerId: 42, probeId: "hb-42-1720000000000-123456" }
+    );
+
+    publishLicenseEventMock.mockClear();
+    await expect(handleHeartbeatWebrtcProbeRequest(fakeLicense, { playerId: "42", probeId: "short" })).resolves.toEqual({
+      ok: false,
+      error: "invalid_body",
+    });
+    expect(publishLicenseEventMock).not.toHaveBeenCalled();
   });
 });
 

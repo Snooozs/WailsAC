@@ -1,11 +1,13 @@
 import { randomUUID } from "node:crypto";
 import { Router } from "express";
+import Redis from "ioredis";
 import { z } from "zod";
 import { getLicenseForPermission } from "../lib/license-access.js";
 import { generateTurnCredentials } from "../lib/turn-credentials.js";
 import { publishDownstreamEvent } from "../realtime/hub.js";
 
 export const webrtcRouter = Router();
+const heartbeatProbeClaims = new Redis(process.env.REDIS_URL ?? "redis://localhost:56379");
 
 /**
  * Multistream signaling: the browser negotiates a WebRTC connection with the specific FiveM
@@ -34,6 +36,49 @@ webrtcRouter.post("/licenses/:id/webrtc/request-stream", async (req, res) => {
     type: "webrtc:start_stream_request",
     playerId: parsed.data.playerId,
     streamId,
+    iceServers,
+  });
+
+  res.json({ streamId, iceServers });
+});
+
+const heartbeatProbeClaimSchema = z.object({
+  playerId: z.number().int().positive(),
+  probeId: z.string().min(12).max(128),
+});
+
+/**
+ * Claims one FXServer-issued heartbeat-recovery probe and starts its stream. The ingress event is
+ * broadcast to every authorized dashboard tab, so Redis SET NX is essential here: exactly one
+ * browser may become the WebRTC peer, rather than every open tab multiplying capture load.
+ *
+ * A missing/closed dashboard has no claimant. That intentionally produces no stream and the
+ * FXServer falls back to a kick-only heartbeat timeout; this endpoint never decides bans.
+ */
+webrtcRouter.post("/licenses/:id/webrtc/claim-heartbeat-liveness-probe", async (req, res) => {
+  const license = await getLicenseForPermission(req.params.id, req.user!, "ANY");
+  if (!license) return res.status(404).json({ error: "not_found" });
+
+  const parsed = heartbeatProbeClaimSchema.safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error: "invalid_body" });
+
+  const { playerId, probeId } = parsed.data;
+  const claimed = await heartbeatProbeClaims.set(
+    `webrtc:heartbeat-liveness-probe:${license.id}:${probeId}`,
+    "claimed",
+    "EX",
+    20,
+    "NX"
+  );
+  if (claimed !== "OK") return res.status(409).json({ error: "already_claimed" });
+
+  const streamId = randomUUID();
+  const { iceServers } = generateTurnCredentials();
+  publishDownstreamEvent(license.id, {
+    type: "webrtc:start_stream_request",
+    playerId,
+    streamId,
+    probeId,
     iceServers,
   });
 

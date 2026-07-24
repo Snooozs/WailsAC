@@ -1002,6 +1002,9 @@
 
   const activeConnections = new Map(); // streamId -> RTCPeerConnection
   const streamIceServers = new Map(); // streamId -> RTCIceServer[]
+  // Only heartbeat-recovery streams carry a probe id. Keeping it alongside the connection means
+  // normal staff multistreams never emit liveness evidence by accident.
+  const heartbeatProbeStreams = new Map(); // streamId -> { probeId, healthChecks }
 
   function log(...args) {
     // WebRTC signaling test/debug prints, silenced 2026-07-23 - every call site below routes
@@ -1059,6 +1062,9 @@
     pc.onsignalingstatechange = () => log('signaling state for', streamId, '->', pc.signalingState);
     pc.onconnectionstatechange = () => {
       log('connection state for', streamId, '->', pc.connectionState);
+      if (pc.connectionState === 'connected') {
+        reportHeartbeatProbeHealth(streamId);
+      }
       if (['failed', 'disconnected', 'closed'].includes(pc.connectionState)) {
         stopStream(streamId, `connection_${pc.connectionState}`);
       }
@@ -1092,8 +1098,33 @@
     return true;
   }
 
-  async function handleStartStream(streamId, iceServers) {
+  function reportHeartbeatProbeHealth(streamId) {
+    const probe = heartbeatProbeStreams.get(streamId);
+    const pc = activeConnections.get(streamId);
+    if (!probe || !pc || pc.connectionState !== 'connected') return;
+    if (probe.healthChecks >= 2) return;
+
+    probe.healthChecks += 1;
+    sendToClientScript('heartbeat_probe_health', {
+      streamId,
+      probeId: probe.probeId,
+      sequence: probe.healthChecks,
+    });
+
+    // A second connected observation after a short interval rules out one duplicated state
+    // callback being misread as continued liveness. The server enforces the same minimum gap.
+    if (probe.healthChecks === 1) {
+      setTimeout(() => reportHeartbeatProbeHealth(streamId), 2000);
+    }
+  }
+
+  async function handleStartStream(streamId, iceServers, probeId) {
     if (iceServers && iceServers.length) streamIceServers.set(streamId, iceServers);
+    if (typeof probeId === 'string' && probeId.length > 0 && probeId.length <= 128) {
+      heartbeatProbeStreams.set(streamId, { probeId, healthChecks: 0 });
+    } else {
+      heartbeatProbeStreams.delete(streamId);
+    }
     log('start_stream for', streamId, '- warming up capture');
 
     try {
@@ -1174,6 +1205,7 @@
     }
 
     streamIceServers.delete(streamId);
+    heartbeatProbeStreams.delete(streamId);
     sendToClientScript('stream_stopped', {
       streamId,
       reason: reason || 'stopped',
@@ -1199,7 +1231,7 @@
 
     switch (message.type) {
       case 'start_stream':
-        handleStartStream(data.streamId, data.iceServers);
+        handleStartStream(data.streamId, data.iceServers, data.probeId);
         break;
       case 'webrtc_offer':
         handleOffer(data.offer, data.streamId);

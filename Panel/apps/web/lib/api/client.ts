@@ -203,15 +203,30 @@ export async function toggleNativeWatch(input: {
 // Multistream (WebRTC signaling) — see lib/webrtc/use-stream-viewer.ts for the receiving side
 // ---------------------------------------------------------------------------
 
-type IceServer = { urls: string[]; username?: string; credential?: string };
+export type IceServer = { urls: string[]; username?: string; credential?: string };
+export type StreamRequest = { streamId: string; iceServers: IceServer[] };
 
 export async function requestStream(
   licenseId: string,
   playerId: number
-): Promise<{ streamId: string; iceServers: IceServer[] }> {
+): Promise<StreamRequest> {
   return request(`/licenses/${licenseId}/webrtc/request-stream`, {
     method: "POST",
     body: JSON.stringify({ playerId }),
+  });
+}
+
+/** Claims a single, server-issued heartbeat liveness probe. A normal manual multistream request
+ * must continue using requestStream() above; this endpoint only exists for the short automatic
+ * recovery path and is race-safe across multiple open dashboard tabs. */
+export async function claimHeartbeatLivenessProbe(
+  licenseId: string,
+  playerId: number,
+  probeId: string
+): Promise<StreamRequest> {
+  return request(`/licenses/${licenseId}/webrtc/claim-heartbeat-liveness-probe`, {
+    method: "POST",
+    body: JSON.stringify({ playerId, probeId }),
   });
 }
 

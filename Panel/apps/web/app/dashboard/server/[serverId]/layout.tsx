@@ -3,6 +3,7 @@
 import { useParams } from "next/navigation";
 
 import { OnlineBadge, TierBadge } from "@/components/status-badge";
+import { HeartbeatLivenessProbe } from "@/components/heartbeat-liveness-probe";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useLicense, useServerInfo } from "@/lib/queries";
 import { useLiveChannel } from "@/lib/use-live-channel";
@@ -29,6 +30,7 @@ export default function ServerLayout({ children }: { children: React.ReactNode }
           {license && <TierBadge tier={license.licenseType} />}
         </div>
       </div>
+      <HeartbeatLivenessProbe licenseId={params.serverId} />
       {children}
     </div>
   );

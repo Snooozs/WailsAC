@@ -605,7 +605,7 @@ assert.doesNotMatch(playerJoiningHandler, /sendClientInit\(src, true\)/);
 const heartbeatEventHandler = blockBetween(
   server,
   "AddEventHandler('machmaldieseseinedingoderso', function(plaintext, tag)",
-  "-- Ping-gated kick vs. ban",
+  "-- A timeout alone proves only that liveness was lost",
 );
 assert.match(heartbeatEventHandler, /if not sessionTokens\[src\] then return end/);
 assert.match(heartbeatEventHandler, /if not allowRequest\(src, 'heartbeat'\) then return end/);
@@ -615,6 +615,9 @@ assert.match(heartbeatEventHandler, /reportAndBanPlayer\(src, 'AntiCheatTamper',
 assert.match(heartbeatEventHandler, /reportAndBanPlayer\(src, 'AntiCheatTamper', 'Client heartbeat failed to authenticate', true\)/);
 assert.match(heartbeatEventHandler, /heartbeatCounters\[src\] = counter/);
 assert.match(heartbeatEventHandler, /heartbeatLastSeenAt\[src\] = os\.time\(\) \* 1000/);
+assert.match(heartbeatEventHandler, /heartbeatWebrtcProbes\[src\] = nil/);
+assert.match(heartbeatEventHandler, /if noteAcceptedHeartbeat\(src\) then/);
+assert.match(heartbeatEventHandler, /Two valid client heartbeats arrived while the established authenticated live-state channel stopped/);
 assert.match(heartbeatEventHandler, /plaintext:match\('\^\(%d\+\):\(%d\+\)\$'\)/);
 assert.match(heartbeatEventHandler, /if tamperCount and tamperCount > 0 then/);
 assert.match(heartbeatEventHandler, /'Client heartbeat carried %d latched tamper finding\(s\)'/);
@@ -631,6 +634,7 @@ assert.doesNotMatch(
   "sendClientInit must not seed heartbeatLastSeenAt - it must only ever be set by a real accepted heartbeat",
 );
 assert.match(sendClientInitBlock, /heartbeatKeyBatches\[src\] = \{ keys = decodedKeys, startCounter = 0 \}/);
+assert.match(sendClientInitBlock, /crossChannelLiveness\[src\] = nil/);
 
 // A joining player stays isolated (spawnIsolation) until their first accepted heartbeat, not just
 // until ped movement is detected - the transport carrier and the heartbeat use separate keys/crypto
@@ -662,20 +666,51 @@ assert.match(
   "the heartbeatDeadline kick must be a sibling of the initDeadline check (closed with its own 'end' first), not nested inside it",
 );
 
-// Ping-gated kick (lag/disconnecting) vs. ban (healthy connection that stopped heartbeating) - kept
-// from the originally-pasted version, same reasoning scheduleTransportTamperBan's own
-// GetPlayerPing gate already uses elsewhere in this file.
+// A heartbeat timeout stays kick-only unless the independently authenticated live_state channel
+// has delivered two valid frames since the last accepted heartbeat. That proves one client path is
+// still active while only heartbeat traffic is suppressed.
 const heartbeatMissLoop = blockBetween(
   server,
   "CLIENT_HEARTBEAT_MISS_THRESHOLD_MS then",
   "AddEventHandler('wails:transport:v2:violation'",
 );
-assert.match(heartbeatMissLoop, /ping <= 0 or ping > 200/);
-assert.match(heartbeatMissLoop, /DropPlayer\(src, '\[Wails Anticheat\] Heartbeat timed out\.'\)/);
-assert.match(heartbeatMissLoop, /reportAndBanPlayer\(src, 'AntiCheatTamper', 'Client heartbeat stopped while the connection remained healthy', true\)/);
+assert.match(heartbeatMissLoop, /DropPlayer\(src, '\[Wails Anticheat\] Heartbeat timed out\. Please reconnect\.'\)/);
+assert.match(heartbeatMissLoop, /if hasProvenHeartbeatSuppression\(src\) then/);
+assert.match(heartbeatMissLoop, /Two authenticated live-state packets arrived while the client heartbeat failed twice/);
+assert.match(heartbeatMissLoop, /local probe = startHeartbeatWebrtcProbe\(src, lastSeenAt\)/);
+assert.match(heartbeatMissLoop, /now < probe\.deadlineAt/);
+assert.match(server, /local WEBRTC_HEARTBEAT_PROBE_REQUIRED_HEALTH_CHECKS = 2/);
+assert.match(server, /wailsRequestHeartbeatWebrtcProbe/);
+assert.match(nodeTransport, /exports\('wailsRequestHeartbeatWebrtcProbe'/);
+assert.match(ingressHandlers, /handleHeartbeatWebrtcProbeRequest/);
+assert.match(ingressHandlers, /webrtc:heartbeat_liveness_probe_request/);
+
+// WebRTC fallback is ban evidence only after the actual NUI PeerConnection reports two ordered
+// connected observations for the exact probe/stream ids the server registered. `stream_started`
+// means capture warm-up only and must never be mistaken for a live connection.
+assert.match(nui, /pc\.connectionState === 'connected'/);
+assert.match(nui, /sendToClientScript\('heartbeat_probe_health'/);
+assert.match(nui, /setTimeout\(\(\) => reportHeartbeatProbeHealth\(streamId\), 2000\)/);
+assert.match(server, /if eventType == 'heartbeat_probe_health' then/);
+assert.match(server, /data\.probeId ~= probe\.probeId/);
+assert.match(server, /data\.streamId ~= probe\.streamId/);
+assert.match(server, /sequence ~= WEBRTC_HEARTBEAT_PROBE_REQUIRED_HEALTH_CHECKS/);
+assert.match(server, /probe\.healthChecks ~= WEBRTC_HEARTBEAT_PROBE_REQUIRED_HEALTH_CHECKS - 1/);
+assert.match(server, /Heartbeat stopped while a Panel-requested WebRTC liveness probe remained connected/);
+assert.match(client, /probeId = data\.probeId/);
+
+const secureLiveStateHandler = blockBetween(
+  server,
+  "local function handleSecureLiveState(src, data)",
+  "secureMessageHandlers.live_state = handleSecureLiveState",
+);
+assert.match(secureLiveStateHandler, /clientLiveState\[src\] = state/);
+assert.match(secureLiveStateHandler, /noteAcceptedLiveState\(src\)/);
+assert.match(server, /local CROSS_CHANNEL_REQUIRED_SUCCESSES = 2/);
+assert.match(server, /crossChannelLiveness\[src\] = nil/);
 
 // Confirm-before-act (2026-07-24, added when the send interval was lowered and cut the absolute
-// jitter margin in half): a single borderline pass must not kick/ban directly - the kick/ban must
+// jitter margin in half): a single borderline pass must not kick directly - the kick must
 // be gated behind the heartbeatMissPending equality check confirming a SECOND consecutive pass,
 // and marking a first observation (heartbeatMissPending[src] = lastSeenAt) must come AFTER that
 // same gate in source order, i.e. inside its "not yet confirmed" branch, not before it.
@@ -684,16 +719,11 @@ assert.match(heartbeatMissLoop, /if heartbeatMissPending\[src\] == lastSeenAt th
 assert.match(heartbeatMissLoop, /heartbeatMissPending\[src\] = lastSeenAt/);
 assert.ok(
   heartbeatMissLoop.indexOf("if heartbeatMissPending[src] == lastSeenAt then")
-    < heartbeatMissLoop.indexOf("DropPlayer(src, '[Wails Anticheat] Heartbeat timed out.')"),
+    < heartbeatMissLoop.indexOf("DropPlayer(src, '[Wails Anticheat] Heartbeat timed out. Please reconnect.')"),
   "the kick must be gated behind the confirm check, not run on the first observation",
 );
 assert.ok(
-  heartbeatMissLoop.indexOf("if heartbeatMissPending[src] == lastSeenAt then")
-    < heartbeatMissLoop.indexOf("reportAndBanPlayer(src, 'AntiCheatTamper', 'Client heartbeat stopped while the connection remained healthy', true)"),
-  "the ban must be gated behind the confirm check, not run on the first observation",
-);
-assert.ok(
-  heartbeatMissLoop.indexOf("DropPlayer(src, '[Wails Anticheat] Heartbeat timed out.')")
+  heartbeatMissLoop.indexOf("DropPlayer(src, '[Wails Anticheat] Heartbeat timed out. Please reconnect.')")
     < heartbeatMissLoop.indexOf("heartbeatMissPending[src] = lastSeenAt"),
   "marking a first observation must be the ELSE of the confirm check, i.e. appear after the confirmed branch's own kick/ban calls in source order",
 );

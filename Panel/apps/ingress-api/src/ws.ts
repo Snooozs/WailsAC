@@ -17,6 +17,7 @@ import {
   handleEvidenceChunk,
   handleEvidenceFinalize,
   handleEvidenceStart,
+  handleHeartbeatWebrtcProbeRequest,
   handleLogs,
   handleNativeWatch,
   handlePlayers,
@@ -105,6 +106,7 @@ type IncomingMessage =
   | { type: "devLogs"; payload: unknown }
   | { type: "blacklist"; payload: unknown }
   | { type: "webrtcClientEvent"; payload: unknown }
+  | { type: "webrtcLivenessProbeRequest"; payload: unknown }
   | { type: "nativeWatch"; payload: unknown }
   | { type: "evidenceStart"; payload: unknown }
   | { type: "evidenceChunk"; payload: unknown }
@@ -133,6 +135,8 @@ async function routeMessage(license: License, message: IncomingMessage): Promise
       return handleBlacklist(license, message.payload);
     case "webrtcClientEvent":
       return handleWebrtcClientEvent(license, message.payload);
+    case "webrtcLivenessProbeRequest":
+      return handleHeartbeatWebrtcProbeRequest(license, message.payload);
     case "nativeWatch":
       return handleNativeWatch(license, message.payload);
     case "evidenceStart":

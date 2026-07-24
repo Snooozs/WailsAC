@@ -5,6 +5,10 @@ import * as api from "@/lib/api/client";
 import { webrtcEvents } from "@/lib/use-live-channel";
 
 export type StreamStatus = "connecting" | "connected" | "disconnected" | "error";
+type PreauthorizedStream = {
+  streamId: string;
+  iceServers: RTCIceServer[];
+};
 
 // Same server list as Wails/web/ui.js's answerer side — kept in sync deliberately.
 const STUN_SERVERS: RTCIceServer[] = [
@@ -27,7 +31,12 @@ function log(...args: unknown[]) {
  * RTCPeerConnection. See Wails/web/ui.js for the FiveM-side answerer and
  * apps/server/src/routes/webrtc.ts for the signaling relay this talks to.
  */
-export function useStreamViewer(licenseId: string, playerId: number, enabled: boolean) {
+export function useStreamViewer(
+  licenseId: string,
+  playerId: number,
+  enabled: boolean,
+  preauthorizedStream?: PreauthorizedStream
+) {
   const connectionKey = enabled ? `${licenseId}:${playerId}` : "disabled";
   const [streamState, setStreamState] = useState<{ key: string; stream: MediaStream | null }>({
     key: connectionKey,
@@ -85,7 +94,10 @@ export function useStreamViewer(licenseId: string, playerId: number, enabled: bo
 
     async function start() {
       try {
-        const { streamId, iceServers } = await api.requestStream(licenseId, playerId);
+        // Normal multistream cards request their own stream. The heartbeat-recovery component has
+        // already atomically claimed a server-issued probe, so it must use exactly that stream id
+        // rather than issuing a second unrelated request.
+        const { streamId, iceServers } = preauthorizedStream ?? (await api.requestStream(licenseId, playerId));
         if (cancelled) return;
         streamIdRef.current = streamId;
         log("requested stream", streamId, "iceServers:", iceServers);
@@ -150,7 +162,7 @@ export function useStreamViewer(licenseId: string, playerId: number, enabled: bo
       streamIdRef.current = null;
       setCurrentStream(null);
     };
-  }, [licenseId, playerId, enabled, connectionKey]);
+  }, [licenseId, playerId, enabled, connectionKey, preauthorizedStream?.streamId]);
 
   return { stream, status };
 }
