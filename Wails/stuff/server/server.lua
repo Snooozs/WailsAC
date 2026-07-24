@@ -14,6 +14,12 @@ local HEARTBEAT_INTERVAL_MS = 15000
 
 local sessionTokens = {} -- [playerSrc] = private session-ready marker/token issued with wails:init
 local transportWatch = {} -- [playerSrc] = server-owned encrypted carrier liveness state
+-- Client liveness heartbeat (user-authored, ChaCha20-based - see the block near sendClientInit and
+-- reportAndBanPlayer's callers further below). Kept fully separate from transportWatch/the AES-GCM
+-- carrier above; this is its own mechanism with its own key.
+local heartbeatKeys = {} -- [playerSrc] = raw 32-byte key, Node CSPRNG-generated in ingress.js
+local heartbeatCounters = {} -- [playerSrc] = last accepted strictly-increasing heartbeat counter
+local heartbeatLastSeenAt = {} -- [playerSrc] = os.time()*1000 of the last accepted heartbeat
 local clientLiveState = {} -- [playerSrc] = display-only client telemetry; never used for detections
 local pendingEvidenceCaptures = {} -- [playerSrc] = { captureId, promise }; cleared on completion/timeout/drop
 local detectionConfig = {} -- nothing enabled until the Panel says otherwise via connect() below — no local defaults
@@ -159,7 +165,12 @@ local RATE_LIMITS = {
     webrtc = { burst = 60, window = 10000 }, -- trickle ICE legitimately emits dozens during setup
     nativewatch = { burst = 60, window = 10000 }, -- ~6/s sustained, margin over the ~4/s client report cadence
     livestate = { burst = 12, window = 10000 }, -- one display-only snapshot per second
-    transport = { burst = 48, window = 10000 }, -- fast rotating challenge ACKs; still bounded per player
+    -- Client sends one heartbeat every 5s (~2/10s) - a burst of 6 gives 3x margin for jitter and a
+    -- rapid reconnect without opening the door to sustained flooding. Renamed from "transport"
+    -- 2026-07-24: this bucket used to also cover the now-removed encrypted challenge/ack cycle
+    -- (48/10s, sized for that cadence); the heartbeat is its only consumer left, and it never
+    -- needed anywhere near that much headroom.
+    heartbeat = { burst = 6, window = 10000 },
     -- A max-size capture (8MB / 4KB chunks, see Wails/web/ui.js) is ~2048 chunk events plus
     -- begin+finalize — comfortably below burst so a single capture never gets chunk-dropped
     -- mid-upload (a dropped chunk desyncs ingress-api's sequential chunkIndex bookkeeping and
@@ -1425,10 +1436,10 @@ local function restorePlayerFromSoloSession(src, isolation)
     end
 end
 
--- Transport liveness is a server-owned anti-bypass signal, not a gameplay detection. A single
--- timeout can be a hitch or packet loss, so punishment only happens after a targeted confirmation
--- retry of the same carrier also fails. The grace window covers initial client resource startup.
-local TRANSPORT_STARTUP_GRACE_MS = 15000
+-- Transport liveness is a server-owned anti-bypass signal, not a gameplay detection. The bootstrap
+-- window below covers initial client resource startup (NUI/WebCrypto handshake); ongoing liveness
+-- after that point is owned by the client heartbeat (see near sendClientInit further below), not
+-- by this state machine - it only has to prove the encrypted carrier ever came up at all.
 -- Generous on purpose (raised from 30s 2026-07-22 after a false kick): this window only has to
 -- cover the one-shot NUI/WebCrypto handshake, not anti-hook confirmation, and it now starts at a
 -- real sign of life (see TRANSPORT_SPAWN_TIMEOUT_MS below) instead of at playerJoining/connect
@@ -1437,28 +1448,28 @@ local TRANSPORT_STARTUP_GRACE_MS = 15000
 local TRANSPORT_INIT_TIMEOUT_MS = 60000
 -- playerJoining (and the resource-restart recovery paths: wails:requestInit, the watchdog's own
 -- proactive re-init below) all fire long before a client on a content-heavy server has necessarily
--- finished streaming in - counting the handshake/heartbeat windows above from that moment punishes
--- ordinary asset-streaming/loading time as if it were a stalled or hooked client (confirmed false
--- kick + false ban 2026-07-22). Instead: hold a freshly-connecting, not-yet-spawned player in an
--- isolated solo routing bucket (see placePlayerInSoloSession above), wait for a real sign of life
--- (their ped moving or turning - newTransportWatchState/markSpawnedIfMoved below), and only then
--- start the real handshake/heartbeat clocks. A player who never produces that sign of life within
--- TRANSPORT_SPAWN_TIMEOUT_MS is treated as spawned anyway - this only moves the starting line, the
--- real handshake/heartbeat timeouts still apply in full afterwards, so nothing is unbounded.
+-- finished streaming in - counting the bootstrap window from that moment punishes ordinary
+-- asset-streaming/loading time as if it were a stalled or hooked client (confirmed false kick +
+-- false ban 2026-07-22). Instead: hold a freshly-connecting, not-yet-spawned player in an isolated
+-- solo routing bucket (see placePlayerInSoloSession above), wait for a real sign of life (their ped
+-- moving or turning - newTransportWatchState/markSpawnedIfMoved below), and only then start the
+-- real bootstrap clock. A player who never produces that sign of life within TRANSPORT_SPAWN_TIMEOUT_MS
+-- is treated as spawned anyway - this only moves the starting line, the real timeout still applies
+-- in full afterwards, so nothing is unbounded.
 local TRANSPORT_SPAWN_TIMEOUT_MS = 30000
 local TRANSPORT_SPAWN_MOVE_THRESHOLD_SQ = 0.0025 -- 0.05 units moved, squared (skips a sqrt every tick)
 local TRANSPORT_SPAWN_HEADING_THRESHOLD_DEG = 1.0
--- Fast anti-hook budget: in a healthy runtime, even a selectively blocked lane is revisited and
--- confirmed twice in under seven seconds. The first timeout gets a longer tolerance; only the
--- immediate same-lane retry uses the shorter suspicion timeout. This avoids counting successes on
--- the other two lanes as proof that the selectively blocked carrier is healthy.
+-- Still used by scheduleTransportTamperBan's own retry-confirmation window below (encrypted
+-- transport protocol violations, unrelated to the client heartbeat).
 local TRANSPORT_ACK_TIMEOUT_MS = 3000
-local TRANSPORT_RETRY_ACK_TIMEOUT_MS = 1800
-local TRANSPORT_MAX_CONSECUTIVE_MISSES = 2
 local TRANSPORT_LOOP_INTERVAL_MS = 100
-local TRANSPORT_MIN_CHALLENGE_DELAY_MS = 200
-local TRANSPORT_MAX_CHALLENGE_DELAY_MS = 350
-local TRANSPORT_SUSPICION_RETRY_DELAY_MS = 100
+-- A freshly-spawned player stays in their solo isolation bucket until their FIRST client heartbeat
+-- arrives (released in the heartbeat event handler below), not just until the transport carrier
+-- boots - the heartbeat has its own key/crypto and can legitimately still be a few seconds behind
+-- transport readiness. This bound exists so that never arriving at all (broken client, or a real
+-- bypass attempt that blocks only this one event) doesn't isolate someone forever: kicked, never
+-- banned, once it elapses - same fail-closed-not-guilty reasoning as TRANSPORT_INIT_TIMEOUT_MS.
+local HEARTBEAT_FIRST_MISS_GRACE_MS = 30000
 
 local function sendSecureControl(src, messageType, payload, lane)
     local state = transportWatch[src]
@@ -1488,16 +1499,7 @@ end
 local function newTransportWatchState(src)
     local now = GetGameTimer()
     local state = {
-        pendingNonce = nil,
-        pendingChallengeId = nil,
-        pendingLane = nil,
-        sentAt = 0,
-        pendingTimeoutMs = TRANSPORT_ACK_TIMEOUT_MS,
-        missesByLane = { 0, 0, 0 },
-        consecutiveMisses = 0,
-        nextLane = 1,
         ready = false,
-        heartbeatVerified = false,
         banning = false,
         spawned = false,
         spawnDeadline = now + TRANSPORT_SPAWN_TIMEOUT_MS,
@@ -1509,17 +1511,15 @@ local function newTransportWatchState(src)
     local existingPed = src and GetPlayerPed(src)
     if existingPed and existingPed ~= 0 then
         state.spawned = true
-        state.nextChallengeAt = now + TRANSPORT_STARTUP_GRACE_MS
-        state.graceUntil = now + TRANSPORT_STARTUP_GRACE_MS
         state.initDeadline = now + TRANSPORT_INIT_TIMEOUT_MS
+        state.heartbeatDeadline = now + HEARTBEAT_FIRST_MISS_GRACE_MS
     else
         state.spawnIsolation = placePlayerInSoloSession(src, SPAWN_SOLO_BUCKET_BASE)
-        -- Not spawned yet: these are only fallback bounds so nothing is ever unbounded even if
-        -- markSpawnedIfMoved never runs for some reason - it re-anchors all three to the real,
-        -- shorter windows the moment it confirms (or times out waiting for) a sign of life.
-        state.nextChallengeAt = now + TRANSPORT_SPAWN_TIMEOUT_MS + TRANSPORT_STARTUP_GRACE_MS
-        state.graceUntil = now + TRANSPORT_SPAWN_TIMEOUT_MS + TRANSPORT_STARTUP_GRACE_MS
+        -- Not spawned yet: only a fallback bound so nothing is ever unbounded even if
+        -- markSpawnedIfMoved never runs for some reason - it re-anchors this to the real, shorter
+        -- window the moment it confirms (or times out waiting for) a sign of life.
         state.initDeadline = now + TRANSPORT_SPAWN_TIMEOUT_MS + TRANSPORT_INIT_TIMEOUT_MS
+        state.heartbeatDeadline = now + TRANSPORT_SPAWN_TIMEOUT_MS + HEARTBEAT_FIRST_MISS_GRACE_MS
     end
 
     return state
@@ -1568,13 +1568,27 @@ local function markSpawnedIfMoved(src, state, now)
     if not state.spawned then return end
 
     state.initDeadline = now + TRANSPORT_INIT_TIMEOUT_MS
-    state.graceUntil = now + TRANSPORT_STARTUP_GRACE_MS
-    state.nextChallengeAt = state.graceUntil
+    state.heartbeatDeadline = now + HEARTBEAT_FIRST_MISS_GRACE_MS
     state.spawnBaselinePos = nil
     state.spawnBaselineHeading = nil
 
-    restorePlayerFromSoloSession(src, state.spawnIsolation)
-    state.spawnIsolation = nil
+    -- Isolation is deliberately NOT released here. Ped movement only proves the transport/game-loop
+    -- side is alive - it says nothing about whether this player's Lua heartbeat thread has actually
+    -- managed to reach the server yet (separate key, separate crypto, can legitimately lag a few
+    -- seconds behind). Release happens in the heartbeat event handler on the first accepted
+    -- heartbeat, or via the heartbeatDeadline kick below if one never arrives - both own
+    -- state.spawnIsolation from here on, this function no longer touches it after this point.
+end
+
+local function hexToBytesServer(hex)
+    if type(hex) ~= 'string' or #hex == 0 or #hex % 2 ~= 0 then return nil end
+    local parts = {}
+    for i = 1, #hex, 2 do
+        local byte = tonumber(hex:sub(i, i + 1), 16)
+        if not byte then return nil end
+        parts[#parts + 1] = string.char(byte)
+    end
+    return table.concat(parts)
 end
 
 local function sendClientInit(src, rotateToken)
@@ -1593,7 +1607,43 @@ local function sendClientInit(src, rotateToken)
         DropPlayer(src, '[Wails Anticheat] Secure transport initialization failed. Please reconnect shortly.')
         return
     end
-    TriggerClientEvent('wails:init', src, token, detectionConfig, transportConfigJson)
+
+    local heartbeatKeyHex = ingress():wailsHeartbeatKeyHex(src)
+    -- ingress.js hands back a HEX string (session.heartbeatKey.toString('hex')) - it must be
+    -- decoded to the raw 32-byte key before use. Storing the hex string itself as "the key" was a
+    -- real, confirmed bug (2026-07-24): the client correctly decodes with hexToBytes before using
+    -- it, so the server was encrypting/decrypting against a completely different, wrong 64-BYTE
+    -- value (the ASCII hex text) instead of the real 32-byte key - every single heartbeat decrypted
+    -- to garbage, deterministically, on every join, which is why the previous timing-race fixes
+    -- never actually resolved the reported ban even though they were real, separate bugs too.
+    local heartbeatKeyBytes = hexToBytesServer(heartbeatKeyHex)
+    if heartbeatKeyBytes and #heartbeatKeyBytes == 32 then
+        -- Only reset the replay counter when the key actually changes. wails:init legitimately
+        -- fires more than once per connection for the SAME key: playerJoining AND the client's own
+        -- wails:requestInit both fire on every normal join, not just a resource restart (see
+        -- wails:requestInit's own comment further below), and wailsHeartbeatKeyHex returns the same
+        -- key both times unless the session was actually destroyed (rotateToken branch above).
+        -- Resetting on every fire raced against the already-running heartbeat thread: a heartbeat
+        -- accepted between the two same-key wails:init sends got rejected as "replay" the moment the
+        -- second reset landed after it, since the client also restarts its own counter at 1.
+        if heartbeatKeys[src] ~= heartbeatKeyBytes then
+            heartbeatKeys[src] = heartbeatKeyBytes
+            heartbeatCounters[src] = 0
+        end
+        -- heartbeatLastSeenAt is deliberately NOT seeded here. It must only ever be set by a real
+        -- accepted heartbeat (see the event handler below) - seeding it at connect time was exactly
+        -- the bug that caused false bans on join: sendClientInit fires long before a client on a
+        -- content-heavy server has necessarily finished streaming in, and the periodic miss-check
+        -- had no way to tell "hasn't sent one yet" apart from "stopped sending". The player instead
+        -- stays isolated (transportWatch[src].spawnIsolation/heartbeatDeadline, see
+        -- newTransportWatchState/markSpawnedIfMoved above) until their first real heartbeat lands.
+    else
+        heartbeatKeys[src] = nil
+        heartbeatCounters[src] = nil
+        logDev('failed to obtain client heartbeat key for ' .. tostring(src))
+    end
+
+    TriggerClientEvent('wails:init', src, token, detectionConfig, transportConfigJson, heartbeatKeyHex)
 end
 
 -- Builds the Adaptive Card shown via deferrals.presentCard for a rejected reconnect attempt.
@@ -1720,10 +1770,23 @@ end)
 -- set, permanently unable to send a valid detection/tamper report (every report handler requires a
 -- matching token) and with no automatic recovery (wails:requestInit is only client-fired once at
 -- boot, never retried). Reviewed 2026-07-17.
+-- rotateToken=false (changed 2026-07-24, confirmed live false ban on join): this used to
+-- unconditionally rotate. GetPlayers() includes a connecting player before playerJoining fires for
+-- them, so the watchdog loop's own proactive re-init below (TRANSPORT_LOOP_INTERVAL_MS=100ms,
+-- "not sessionTokens[src] then sendClientInit(src, true)") can win the race and initialize the
+-- player first. An unconditional rotate here then destroyed that just-created session and issued a
+-- SECOND, different heartbeat key moments later - while the client's heartbeat thread, already
+-- running off the FIRST key, had an in-flight heartbeat encrypted with it. That heartbeat then hit
+-- the server after heartbeatKeys[src] had already moved to the second key: decrypting a ciphertext
+-- with the wrong key doesn't fail, it just produces garbage that fails the "^(%d+):([01])$" pattern
+-- match, which read as "replay or out-of-order counter" and banned a player who had just joined
+-- normally. sendClientInit(src, false) already rotates correctly for a genuinely fresh connection
+-- (sessionTokens[src] is nil, so "not token" still takes the rotate branch) - passing false only
+-- makes this call idempotent when something else (the watchdog) already initialized this src first.
 AddEventHandler('playerJoining', function()
     local src = source
     if protectionGateOpen and ingress():wailsIsConnected() then
-        sendClientInit(src, true)
+        sendClientInit(src, false)
     else
         DropPlayer(src, '[Wails Anticheat] Server protection is temporarily unavailable. Please reconnect shortly.')
     end
@@ -1752,6 +1815,9 @@ AddEventHandler('playerDropped', function()
     transportWatch[src] = nil
     ingress():wailsTransportDestroySession(src)
     clientLiveState[src] = nil
+    heartbeatKeys[src] = nil
+    heartbeatCounters[src] = nil
+    heartbeatLastSeenAt[src] = nil
     local pendingCapture = pendingEvidenceCaptures[src]
     pendingEvidenceCaptures[src] = nil
     if pendingCapture then pendingCapture.promise:resolve(nil) end
@@ -1933,18 +1999,6 @@ local function reportAndBanPlayer(src, detectionType, reason, dropIfOffline)
     end
 end
 
-local function nextTransportChallengeDelay()
-    return math.random(TRANSPORT_MIN_CHALLENGE_DELAY_MS, TRANSPORT_MAX_CHALLENGE_DELAY_MS)
-end
-
-local function clearPendingTransportChallenge(state)
-    state.pendingNonce = nil
-    state.pendingChallengeId = nil
-    state.pendingLane = nil
-    state.sentAt = 0
-    state.pendingTimeoutMs = TRANSPORT_ACK_TIMEOUT_MS
-end
-
 local function scheduleTransportTamperBan(src, state, reason)
     if state.banning then return end
     state.banning = true
@@ -1953,7 +2007,6 @@ local function scheduleTransportTamperBan(src, state, reason)
         Wait(TRANSPORT_ACK_TIMEOUT_MS)
         if transportWatch[src] == state and GetPlayerName(src) ~= nil then
             state.banning = false
-            state.nextChallengeAt = GetGameTimer() + 1000
         end
     end)
 end
@@ -1961,70 +2014,413 @@ end
 local function handleSecureTransportReady(src)
     local state = transportWatch[src]
     if not state or state.banning then return end
-    local wasReady = state.ready
-    if not wasReady then
+    if not state.ready then
         state.ready = true
         state.initDeadline = 0
-        state.missesByLane = { 0, 0, 0 }
-        state.consecutiveMisses = 0
-        if state.nextChallengeAt < GetGameTimer() then
-            state.nextChallengeAt = GetGameTimer() + 1000
-        end
-        logOk(('secure transport ready for %s'):format(GetPlayerName(src) or ('#' .. tostring(src))))
+        logDev(('secure transport ready for %s'):format(GetPlayerName(src) or ('#' .. tostring(src))))
     end
 end
 
-local function summarizeProbeFailures(value)
-    if type(value) ~= 'table' then return 'invalid-probe-failure-list' end
-    local findings = {}
-    for i, finding in ipairs(value) do
-        if i > 16 then break end
-        if type(finding) == 'string' then
-            local clean = finding:gsub('[^%w%._:%-]', '?')
-            findings[#findings + 1] = clean:sub(1, 80)
+-- ----------------------------------------------------------------------------
+-- Client liveness heartbeat (user-authored, "ProtonAC"-style ChaCha20 ping) - server side.
+-- Counterpart to the client block near wails:init in client.lua; see its header comment for the
+-- full list of fixes applied versus the originally-pasted version (real per-session key instead of
+-- a hardcoded one, random per-message nonce instead of a reused one, a real strictly-increasing
+-- counter instead of tostring(a function reference)). The ChaCha20 core is unchanged from what was
+-- pasted - it's a correct implementation, decrypt is the same XOR-stream operation as encrypt.
+-- ----------------------------------------------------------------------------
+
+
+local function ichpusteRauchrauswienFoehnGuckmeineFrauanvollschnheisstTlowrapswillwinHojaeyAllesistgutsolangdudabeiBistbitteLilBitchLassmichniemalsalleineIchbinaufXansziehImKornmeineKreisehoerSieaufTwitterimReallifedannleiseja(key, nonce, counter, plaintext)
+    counter = counter or 1
+    local bitops = {}
+    if bit32 then
+        bitops.xor = bit32.bxor
+        bitops.rol = bit32.lrotate
+    elseif (type(require) == "function") then
+        local ok, bit = pcall(require, "bit")
+        if ok and bit then
+            bitops.xor = bit.bxor
+            bitops.rol = function(x,r) return bit.bor(bit.lshift(x,r), bit.rshift(x,32-r)) end
         end
     end
-    if #findings == 0 then return 'unspecified' end
-    table.sort(findings)
-    return table.concat(findings, ','):sub(1, 220)
+    -- Both fixes below (2026-07-24, found while implementing an auth tag): the ORIGINAL pasted
+    -- code, even after the quarter_round structural fix, silently corrupted values in a Lua build
+    -- with 32-bit (not 64-bit) integers - an addition/multiplication that stays in Lua's native
+    -- integer subtype can overflow at 2^31 there, BEFORE the "%2^32" masking pattern used
+    -- throughout this file ever gets a chance to run (mod doesn't undo a wraparound that already
+    -- happened to its input). Lua's `/` and `^` always return floats regardless of operand type,
+    -- which is what made most of this code accidentally safe already - these two spots were the
+    -- exceptions, doing a `+`/`*` between two values that could both still be plain integers.
+    -- Forcing a float literal on one side is enough; Lua promotes the whole expression from there.
+    -- Verified against Node's native crypto (real ChaCha20 keystream + RFC 8439 test vector) and
+    -- against 49 random ChaCha20-Poly1305 cases - see scripts/test-heartbeat-crypto.mjs.
+    if not bitops.xor then
+        local function bxor(a,b)
+            local r=0; local bitv=1.0
+            for i=0,31 do
+                local abit = math.floor(a/2^i)%2
+                local bbit = math.floor(b/2^i)%2
+                if abit ~= bbit then r = r + bitv end
+                bitv = bitv*2
+            end
+            return r
+        end
+        local function rol(a,r)
+            r = r % 32
+            local left = (a*2^r) % 2^32
+            local right = math.floor(a / 2^(32-r))
+            return (left+right) % 2^32
+        end
+        bitops.xor = bxor
+        bitops.rol = rol
+    end
+
+    local function le_bytes_to_u32(b,i)
+        local a0 = string.byte(b,i) or 0
+        local a1 = string.byte(b,i+1) or 0
+        local a2 = string.byte(b,i+2) or 0
+        local a3 = string.byte(b,i+3) or 0
+        return a0 + a1*256 + a2*65536 + a3*16777216.0
+    end
+    local function u32_to_le_bytes(x)
+        local b0 = x%256
+        local b1 = math.floor(x/256)%256
+        local b2 = math.floor(x/65536)%256
+        local b3 = math.floor(x/16777216)%256
+        return string.char(b0,b1,b2,b3)
+    end
+    local function bytes_to_u32_list(s)
+        local t = {}
+        for i=1,#s,4 do t[#t+1] = le_bytes_to_u32(s,i) end
+        return t
+    end
+    -- Fixed (2026-07-24, confirmed via the same external validation as above): the originally
+    -- pasted quarter_round only ever reassigned a and c - b and d were returned unchanged. Per
+    -- RFC 8439 §2.1 all four words must be updated every quarter round; the un-updated version
+    -- meant the second half of the 32-byte key and the nonce/counter never got mixed by ANY of
+    -- the 20 rounds, and leaked back out doubled (mod 2^32) in the keystream - recoverable to
+    -- ~31 bits per word from a single observed packet.
+    local function quarter_round(a,b,c,d)
+        a = (a+b)%2^32; d = bitops.xor(d,a); d = bitops.rol(d,16)
+        c = (c+d)%2^32; b = bitops.xor(b,c); b = bitops.rol(b,12)
+        a = (a+b)%2^32; d = bitops.xor(d,a); d = bitops.rol(d,8)
+        c = (c+d)%2^32; b = bitops.xor(b,c); b = bitops.rol(b,7)
+        return a,b,c,d
+    end
+    local function chacha20_block(key32,counter,nonce32)
+        local state = {0x61707865,0x3320646e,0x79622d32,0x6b206574}
+        for i=1,8 do state[4+i] = key32[i] end
+        state[13] = counter
+        state[14],state[15],state[16] = nonce32[1],nonce32[2],nonce32[3]
+        local w = {}
+        for i=1,16 do w[i]=state[i] end
+        for _=1,10 do
+            w[1],w[5],w[9],w[13] = quarter_round(w[1],w[5],w[9],w[13])
+            w[2],w[6],w[10],w[14] = quarter_round(w[2],w[6],w[10],w[14])
+            w[3],w[7],w[11],w[15] = quarter_round(w[3],w[7],w[11],w[15])
+            w[4],w[8],w[12],w[16] = quarter_round(w[4],w[8],w[12],w[16])
+            w[1],w[6],w[11],w[16] = quarter_round(w[1],w[6],w[11],w[16])
+            w[2],w[7],w[12],w[13] = quarter_round(w[2],w[7],w[12],w[13])
+            w[3],w[8],w[9],w[14] = quarter_round(w[3],w[8],w[9],w[14])
+            w[4],w[5],w[10],w[15] = quarter_round(w[4],w[5],w[10],w[15])
+        end
+        local out = {}
+        for i=1,16 do out[i]=u32_to_le_bytes((w[i]+state[i])%2^32) end
+        return table.concat(out)
+    end
+
+    local key32 = bytes_to_u32_list(key)
+    local nonce32 = bytes_to_u32_list(nonce)
+    local out, pos, n = {}, 1, #plaintext
+    while pos <= n do
+        local block = chacha20_block(key32,counter,nonce32)
+        counter = (counter+1) % 2^32
+        local take = math.min(64, n-pos+1)
+        local ks = string.sub(block,1,take)
+        local chunk = string.sub(plaintext,pos,pos+take-1)
+        local parts = {}
+        for i=1,take do parts[i] = string.char(bitops.xor(string.byte(chunk,i),string.byte(ks,i))) end
+        out[#out+1] = table.concat(parts)
+        pos = pos + take
+    end
+    return table.concat(out)
 end
 
-local function handleSecureHeartbeatAck(src, body, meta)
-    local state = transportWatch[src]
-    if not state or state.banning or not state.pendingNonce then return end
-    if not allowRequest(src, 'transport') then return end
+-- ----------------------------------------------------------------------------
+-- Poly1305 authentication tag (RFC 8439) - server-side counterpart to client.lua's block of the
+-- same name. See that file's header comment for why 13-bit limbs instead of the usual 26-bit
+-- reference layout, and for the external validation this was checked against.
+-- ----------------------------------------------------------------------------
+local POLY_LIMB_BITS = 13
+local POLY_LIMB_SIZE = 2 ^ POLY_LIMB_BITS
+local POLY_NUM_LIMBS = 10
+local POLY_P_LIMBS = {
+    POLY_LIMB_SIZE - 5, POLY_LIMB_SIZE - 1, POLY_LIMB_SIZE - 1, POLY_LIMB_SIZE - 1, POLY_LIMB_SIZE - 1,
+    POLY_LIMB_SIZE - 1, POLY_LIMB_SIZE - 1, POLY_LIMB_SIZE - 1, POLY_LIMB_SIZE - 1, POLY_LIMB_SIZE - 1,
+}
 
-    if type(body) ~= 'table'
-        or type(meta) ~= 'table'
-        or body.nonce ~= state.pendingNonce
-        or body.challengeId ~= state.pendingChallengeId
-        or tonumber(meta.lane) ~= state.pendingLane
-    then
-        scheduleTransportTamperBan(src, state, 'Encrypted heartbeat response did not match its server challenge')
+local function polyBytesToLimbs(data, addPadBit)
+    local limbs = {}
+    for i = 1, POLY_NUM_LIMBS do limbs[i] = 0 end
+    local bitBuffer, bitCount, limbIndex = 0, 0, 1
+    local function push(value, nbits)
+        bitBuffer = bitBuffer + value * (2 ^ bitCount)
+        bitCount = bitCount + nbits
+        while bitCount >= POLY_LIMB_BITS and limbIndex <= POLY_NUM_LIMBS do
+            limbs[limbIndex] = bitBuffer % POLY_LIMB_SIZE
+            bitBuffer = math.floor(bitBuffer / POLY_LIMB_SIZE)
+            bitCount = bitCount - POLY_LIMB_BITS
+            limbIndex = limbIndex + 1
+        end
+    end
+    for i = 1, #data do push(string.byte(data, i), 8) end
+    if addPadBit then push(1, 1) end
+    if bitCount > 0 and limbIndex <= POLY_NUM_LIMBS then
+        limbs[limbIndex] = bitBuffer % POLY_LIMB_SIZE
+    end
+    return limbs
+end
+
+local function polyLimbsToBytes16(limbs)
+    local bytes = {}
+    local bitBuffer, bitCount, byteIndex = 0, 0, 1
+    for i = 1, POLY_NUM_LIMBS do
+        bitBuffer = bitBuffer + limbs[i] * (2 ^ bitCount)
+        bitCount = bitCount + POLY_LIMB_BITS
+        while bitCount >= 8 and byteIndex <= 16 do
+            bytes[byteIndex] = string.char(bitBuffer % 256)
+            bitBuffer = math.floor(bitBuffer / 256)
+            bitCount = bitCount - 8
+            byteIndex = byteIndex + 1
+        end
+    end
+    while byteIndex <= 16 do
+        bytes[byteIndex] = string.char(0)
+        byteIndex = byteIndex + 1
+    end
+    return table.concat(bytes)
+end
+
+local function polyClampR(rBytes)
+    local b = {}
+    for i = 1, 16 do b[i] = string.byte(rBytes, i) end
+    b[4] = b[4] % 16
+    b[8] = b[8] % 16
+    b[12] = b[12] % 16
+    b[16] = b[16] % 16
+    b[5] = b[5] - (b[5] % 4)
+    b[9] = b[9] - (b[9] % 4)
+    b[13] = b[13] - (b[13] % 4)
+    local parts = {}
+    for i = 1, 16 do parts[i] = string.char(b[i]) end
+    return table.concat(parts)
+end
+
+local function polyBlock(h, blockLimbs, r)
+    for i = 1, POLY_NUM_LIMBS do h[i] = h[i] + blockLimbs[i] end
+
+    local d = {}
+    for k = 0, 2 * POLY_NUM_LIMBS - 2 do d[k] = 0 end
+    for i = 0, POLY_NUM_LIMBS - 1 do
+        local hi = h[i + 1]
+        if hi ~= 0 then
+            for j = 0, POLY_NUM_LIMBS - 1 do
+                d[i + j] = d[i + j] + hi * r[j + 1]
+            end
+        end
+    end
+    for k = 2 * POLY_NUM_LIMBS - 2, POLY_NUM_LIMBS, -1 do
+        d[k - POLY_NUM_LIMBS] = d[k - POLY_NUM_LIMBS] + d[k] * 5
+    end
+
+    local carry = 0
+    local out = {}
+    for i = 0, POLY_NUM_LIMBS - 1 do
+        local v = d[i] + carry
+        out[i + 1] = v % POLY_LIMB_SIZE
+        carry = math.floor(v / POLY_LIMB_SIZE)
+    end
+    while carry > 0 do
+        local v = out[1] + carry * 5
+        out[1] = v % POLY_LIMB_SIZE
+        carry = math.floor(v / POLY_LIMB_SIZE)
+        local idx = 2
+        while carry > 0 and idx <= POLY_NUM_LIMBS do
+            local v2 = out[idx] + carry
+            out[idx] = v2 % POLY_LIMB_SIZE
+            carry = math.floor(v2 / POLY_LIMB_SIZE)
+            idx = idx + 1
+        end
+    end
+    for i = 1, POLY_NUM_LIMBS do h[i] = out[i] end
+end
+
+local function polyLimbsGE(a, b)
+    for i = POLY_NUM_LIMBS, 1, -1 do
+        if a[i] > b[i] then return true end
+        if a[i] < b[i] then return false end
+    end
+    return true
+end
+
+local function polyLimbsSub(a, b)
+    local out = {}
+    local borrow = 0
+    for i = 1, POLY_NUM_LIMBS do
+        local v = a[i] - b[i] - borrow
+        if v < 0 then v = v + POLY_LIMB_SIZE; borrow = 1 else borrow = 0 end
+        out[i] = v
+    end
+    return out
+end
+
+local function poly1305Mac(msg, otk)
+    local r = polyBytesToLimbs(polyClampR(otk:sub(1, 16)), false)
+    local s = otk:sub(17, 32)
+
+    local h = {}
+    for i = 1, POLY_NUM_LIMBS do h[i] = 0 end
+
+    local pos, n = 1, #msg
+    while pos <= n do
+        local take = math.min(16, n - pos + 1)
+        local block = msg:sub(pos, pos + take - 1)
+        polyBlock(h, polyBytesToLimbs(block, true), r)
+        pos = pos + take
+    end
+
+    if polyLimbsGE(h, POLY_P_LIMBS) then h = polyLimbsSub(h, POLY_P_LIMBS) end
+    h[POLY_NUM_LIMBS] = h[POLY_NUM_LIMBS] % 2048
+
+    local hBytes = polyLimbsToBytes16(h)
+    local mac = {}
+    local carry = 0
+    for i = 1, 16 do
+        local sum = string.byte(hBytes, i) + string.byte(s, i) + carry
+        mac[i] = string.char(sum % 256)
+        carry = math.floor(sum / 256)
+    end
+    return table.concat(mac)
+end
+
+local function polyPad16(data)
+    local r = #data % 16
+    if r == 0 then return '' end
+    return string.rep('\0', 16 - r)
+end
+
+local function polyU64le(n)
+    local bytes = {}
+    for i = 1, 8 do
+        bytes[i] = string.char(n % 256)
+        n = math.floor(n / 256)
+    end
+    return table.concat(bytes)
+end
+
+-- Verifies the tag (constant-time-ish via full-length comparison, not short-circuited) before
+-- ever decrypting - an unauthenticated ciphertext is never turned into plaintext at all.
+local function heartbeatOpen(key, nonce, ciphertext, tag)
+    if type(tag) ~= 'string' or #tag ~= 16 then return nil, 'invalid_tag_length' end
+    local zero32 = string.rep('\0', 32)
+    local otk = ichpusteRauchrauswienFoehnGuckmeineFrauanvollschnheisstTlowrapswillwinHojaeyAllesistgutsolangdudabeiBistbitteLilBitchLassmichniemalsalleineIchbinaufXansziehImKornmeineKreisehoerSieaufTwitterimReallifedannleiseja(key, nonce, 0, zero32)
+    local macData = ciphertext .. polyPad16(ciphertext) .. polyU64le(0) .. polyU64le(#ciphertext)
+    local expectedTag = poly1305Mac(macData, otk)
+    if expectedTag ~= tag then return nil, 'auth_failed' end
+    local plaintext = ichpusteRauchrauswienFoehnGuckmeineFrauanvollschnheisstTlowrapswillwinHojaeyAllesistgutsolangdudabeiBistbitteLilBitchLassmichniemalsalleineIchbinaufXansziehImKornmeineKreisehoerSieaufTwitterimReallifedannleiseja(key, nonce, 1, ciphertext)
+    return plaintext
+end
+
+-- Client sends every 5s (see client.lua's HEARTBEAT_SEND_INTERVAL_MS). The miss threshold is a
+-- little over 2x that on purpose: a single boundary-hugging send (e.g. one delivered 5050ms after
+-- the previous check, pure jitter) must not read as "missing" - the original pasted version used a
+-- bare >5000ms check against a 5000ms check interval, which is a real race against its own send
+-- cadence, not a deliberate feature.
+local CLIENT_HEARTBEAT_MISS_THRESHOLD_MS = 12000
+local CLIENT_HEARTBEAT_CHECK_INTERVAL_MS = 5000
+
+RegisterNetEvent('machmaldieseseinedingoderso')
+AddEventHandler('machmaldieseseinedingoderso', function(nonceHex, ciphertext, tag)
+    local src = source
+    -- No session yet (still connecting) - not evidence of tampering, the client hasn't received a
+    -- key to encrypt with at all.
+    if not sessionTokens[src] then return end
+    if not allowRequest(src, 'heartbeat') then return end
+
+    local key = heartbeatKeys[src]
+    if not key then return end -- key delivery failed server-side (see sendClientInit) - not the player's fault
+
+    local nonce = hexToBytesServer(nonceHex)
+    if not nonce or #nonce ~= 12 or type(ciphertext) ~= 'string' or #ciphertext == 0 or #ciphertext > 32 then
+        reportAndBanPlayer(src, 'AntiCheatTamper', 'Malformed client heartbeat packet', true)
         return
     end
 
-    if body.probeOk ~= true then
-        scheduleTransportTamperBan(
-            src,
-            state,
-            'Client integrity probes failed during encrypted heartbeat: ' .. summarizeProbeFailures(body.probeFailures)
-        )
+    -- heartbeatOpen verifies the Poly1305 tag before ever decrypting - a bit-flipped or forged
+    -- ciphertext is rejected outright instead of turning into some other, still-plausible-looking
+    -- plaintext (plain ChaCha20 has no integrity check at all; this is what closes that gap).
+    local decryptOk, plaintext = pcall(heartbeatOpen, key, nonce, ciphertext, tag)
+    if not decryptOk or type(plaintext) ~= 'string' then
+        reportAndBanPlayer(src, 'AntiCheatTamper', 'Client heartbeat failed to decrypt or authenticate', true)
         return
     end
 
-    local lane = state.pendingLane
-    local wasHeartbeatVerified = state.heartbeatVerified
-    state.missesByLane[lane] = 0
-    state.consecutiveMisses = 0
-    clearPendingTransportChallenge(state)
-    state.ready = true
-    state.heartbeatVerified = true
-    state.nextChallengeAt = GetGameTimer() + nextTransportChallengeDelay()
-    if not wasHeartbeatVerified then
-        logOk(('secure transport heartbeat verified for %s'):format(GetPlayerName(src) or ('#' .. tostring(src))))
+    -- "<counter>:<tamperFlag>" - the tamper flag is a second, independent channel for the exact
+    -- same latched-tamper-findings signal flushTamperReport already sends over the static
+    -- wails:nativeTampered event (see client.lua's header comment on this heartbeat for why a
+    -- second channel through different key/event/carrier is worth the one extra byte).
+    local counterPart, tamperFlag = plaintext:match('^(%d+):([01])$')
+    local counter = tonumber(counterPart)
+    local lastCounter = heartbeatCounters[src]
+    if not counter or not lastCounter or counter <= lastCounter then
+        -- Also catches a captured-and-replayed packet: the counter inside the ciphertext can't be
+        -- forged without the key, so a replay always fails the strictly-greater-than check.
+        reportAndBanPlayer(src, 'AntiCheatTamper', 'Client heartbeat replay or out-of-order counter', true)
+        return
     end
-end
+
+    heartbeatCounters[src] = counter
+    local isFirstHeartbeat = not heartbeatLastSeenAt[src]
+    heartbeatLastSeenAt[src] = os.time() * 1000
+
+    -- First accepted heartbeat releases the join-time isolation (see newTransportWatchState/
+    -- markSpawnedIfMoved/the heartbeatDeadline kick above) - this is the "real sign of life" the
+    -- heartbeat itself was isolating against not having yet.
+    if isFirstHeartbeat then
+        local state = transportWatch[src]
+        if state and state.spawnIsolation then
+            restorePlayerFromSoloSession(src, state.spawnIsolation)
+            state.spawnIsolation = nil
+        end
+    end
+
+    if tamperFlag == '1' then
+        reportAndBanPlayer(src, 'AntiCheatTamper', 'Client heartbeat carried a latched tamper signal', true)
+    end
+end)
+
+-- Ping-gated kick vs. ban: a high/zero ping alongside a missed heartbeat is ordinary lag or a
+-- disconnect in progress (kick, not a ban - same reasoning reportAndBanPlayer's own callers already
+-- use, see scheduleTransportTamperBan's GetPlayerPing gate). A healthy, low-ping connection that
+-- simply stopped sending heartbeats is not lag - kept from the original pasted version.
+CreateThread(function()
+    while true do
+        Wait(CLIENT_HEARTBEAT_CHECK_INTERVAL_MS)
+        local now = os.time() * 1000
+        for src, lastSeenAt in pairs(heartbeatLastSeenAt) do
+            if now - lastSeenAt > CLIENT_HEARTBEAT_MISS_THRESHOLD_MS then
+                heartbeatLastSeenAt[src] = nil
+                local ping = GetPlayerPing(src)
+                if not ping or ping <= 0 or ping > 200 then
+                    DropPlayer(src, '[Wails Anticheat] Heartbeat timed out.')
+                else
+                    reportAndBanPlayer(src, 'AntiCheatTamper', 'Client heartbeat stopped while the connection remained healthy', true)
+                end
+            end
+        end
+    end
+end)
 
 AddEventHandler('wails:transport:v2:violation', function(src, reason, detail)
     src = tonumber(src)
@@ -2044,20 +2440,13 @@ CreateThread(function()
         local now = GetGameTimer()
 
         if not protectionGateOpen then
-            -- An ingress outage is not evidence of a compromised client. Pause and grant a fresh
-            -- startup window so reconnecting the protection service cannot create false bans. A
-            -- not-yet-spawned player is left alone here: they're still on the generous spawn-wait
-            -- fallback bound (see newTransportWatchState), and resetting them onto the short
-            -- post-spawn windows before markSpawnedIfMoved has ever confirmed a sign of life would
-            -- undo the whole point of waiting for one.
+            -- An ingress outage is not evidence of a compromised client. Grant a fresh bootstrap
+            -- window so reconnecting the protection service cannot create false bans from the
+            -- initDeadline check below. A not-yet-spawned player is left alone here: they're still
+            -- on the generous spawn-wait fallback bound (see newTransportWatchState).
             for _, state in pairs(transportWatch) do
-                clearPendingTransportChallenge(state)
-                state.missesByLane = { 0, 0, 0 }
-                state.consecutiveMisses = 0
-                if state.spawned then
-                    state.graceUntil = now + TRANSPORT_STARTUP_GRACE_MS
-                    state.nextChallengeAt = state.graceUntil
-                    if not state.ready then state.initDeadline = now + TRANSPORT_INIT_TIMEOUT_MS end
+                if state.spawned and not state.ready then
+                    state.initDeadline = now + TRANSPORT_INIT_TIMEOUT_MS
                 end
                 state.banning = false
             end
@@ -2087,100 +2476,28 @@ CreateThread(function()
                         markSpawnedIfMoved(src, state, now)
                     end
 
-                    if not state.banning and not state.ready then
-                        -- A client that never completed WebCrypto/NUI bootstrap is unprotected, but
-                        -- it is not evidence of cheating: CEF compatibility or a startup race can
-                        -- cause the same symptom. Fail closed by disconnecting, never by recording
-                        -- a ban. Once transport_ready was received, the heartbeat policy below owns
-                        -- subsequent liveness failures.
-                        if now >= state.initDeadline then
-                            state.banning = true
-                            DropPlayer(src, '[Wails Anticheat] Secure transport could not initialize. Please reconnect.')
-                        end
-                    elseif not state.banning and now >= state.graceUntil then
-                        if state.pendingNonce and (now - state.sentAt) >= state.pendingTimeoutMs then
-                            local missedLane = state.pendingLane
-                            clearPendingTransportChallenge(state)
-                            state.missesByLane[missedLane] = state.missesByLane[missedLane] + 1
-                            state.consecutiveMisses = state.consecutiveMisses + 1
+                    -- A client that never completed WebCrypto/NUI bootstrap is unprotected, but it
+                    -- is not evidence of cheating: CEF compatibility or a startup race can cause the
+                    -- same symptom. Fail closed by disconnecting, never by recording a ban. Once
+                    -- transport_ready was received, the client heartbeat above owns ongoing
+                    -- liveness - this branch's only remaining job is the one-shot bootstrap gate.
+                    if not state.banning and not state.ready and now >= state.initDeadline then
+                        state.banning = true
+                        DropPlayer(src, '[Wails Anticheat] Secure transport could not initialize. Please reconnect.')
+                    end
 
-                            if state.consecutiveMisses >= TRANSPORT_MAX_CONSECUTIVE_MISSES
-                                or state.missesByLane[missedLane] >= TRANSPORT_MAX_CONSECUTIVE_MISSES
-                            then
-                                local failureReason
-                                if state.missesByLane[missedLane] >= TRANSPORT_MAX_CONSECUTIVE_MISSES then
-                                    failureReason = ('Encrypted anticheat carrier lane %d failed %d challenges'):format(
-                                        missedLane,
-                                        TRANSPORT_MAX_CONSECUTIVE_MISSES
-                                    )
-                                else
-                                    failureReason = ('Encrypted anticheat transport failed %d consecutive challenges (last lane %d)'):format(
-                                        TRANSPORT_MAX_CONSECUTIVE_MISSES,
-                                        missedLane
-                                    )
-                                end
-
-                                -- Bans regardless of whether a heartbeat has ever succeeded before for
-                                -- this player (changed 2026-07-23, user request). Previously "never
-                                -- verified" was kick-only as an extra safety net against ordinary slow/
-                                -- loading clients being mistaken for tampering - now redundant with the
-                                -- spawn-anchored windows above (TRANSPORT_SPAWN_TIMEOUT_MS): a heartbeat
-                                -- challenge is only ever sent after a confirmed sign of life plus a full
-                                -- startup grace period, so reaching this point without ever verifying is
-                                -- no longer ordinary loading time, it's a real failure either way.
-                                -- GetPlayerPing > 0 still gates it: that's a separate, still-valid guard
-                                -- against banning someone who is genuinely disconnecting/has already lost
-                                -- their connection, which is unrelated to tampering.
-                                if GetPlayerPing(src) and GetPlayerPing(src) > 0 then
-                                    if not state.heartbeatVerified then
-                                        logWarn(('Secure transport never completed a heartbeat roundtrip for %s: %s'):format(
-                                            GetPlayerName(src) or ('#' .. tostring(src)),
-                                            failureReason
-                                        ))
-                                    end
-                                    scheduleTransportTamperBan(
-                                        src,
-                                        state,
-                                        failureReason
-                                    )
-                                else
-                                    state.banning = true
-                                    DropPlayer(src, '[Wails Anticheat] Secure transport became unavailable. Please reconnect.')
-                                end
-                            else
-                                -- A selective event-name/length hook commonly kills only one
-                                -- carrier. Retry that exact lane immediately instead of spending a
-                                -- full rotation proving that the other two lanes still work.
-                                state.nextLane = missedLane
-                                state.nextChallengeAt = now + TRANSPORT_SUSPICION_RETRY_DELAY_MS
-                            end
-                        end
-
-                        if not state.banning and not state.pendingNonce and now >= state.nextChallengeAt then
-                            local lane = state.nextLane
-                            local nonce = generateToken()
-                            local challengeId = generateToken()
-                            local payload = {
-                                nonce = nonce,
-                                challengeId = challengeId,
-                                lane = lane,
-                            }
-                            local sendOk = sendSecureControl(src, 'heartbeat_challenge', payload, lane)
-
-                            if sendOk then
-                                state.pendingNonce = nonce
-                                state.pendingChallengeId = challengeId
-                                state.pendingLane = lane
-                                state.sentAt = now
-                                state.pendingTimeoutMs = state.missesByLane[lane] > 0
-                                    and TRANSPORT_RETRY_ACK_TIMEOUT_MS
-                                    or TRANSPORT_ACK_TIMEOUT_MS
-                                state.nextLane = (lane % 3) + 1
-                            else
-                                logDev('failed to issue encrypted transport challenge to ' .. tostring(src))
-                                state.nextChallengeAt = now + 5000
-                            end
-                        end
+                    -- Deliberately NOT nested under "not state.ready" above: state.ready (the
+                    -- encrypted transport) can flip true well before state.spawned does on a
+                    -- content-heavy server, and a stalled heartbeat must still be caught either way.
+                    -- Kick, not ban - a client that never gets its first heartbeat through within the
+                    -- grace window is not distinguishable from an ordinary bootstrap failure.
+                    if not state.banning and state.spawnIsolation and not heartbeatLastSeenAt[src]
+                        and now >= state.heartbeatDeadline
+                    then
+                        restorePlayerFromSoloSession(src, state.spawnIsolation)
+                        state.spawnIsolation = nil
+                        state.banning = true
+                        DropPlayer(src, '[Wails Anticheat] Client heartbeat could not be established. Please reconnect.')
                     end
                 end
             end
@@ -2246,9 +2563,6 @@ end
 local secureMessageHandlers = {
     transport_ready = function(src)
         handleSecureTransportReady(src)
-    end,
-    heartbeat_ack = function(src, body, meta)
-        handleSecureHeartbeatAck(src, body, meta)
     end,
     detection_report = function(src, body)
         handleSecureDetectionReport(src, body)

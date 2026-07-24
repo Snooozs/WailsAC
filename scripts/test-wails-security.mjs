@@ -157,12 +157,14 @@ assert.match(client, /for member in trustedNext, proxy do/);
 assert.doesNotMatch(client, /trustedRawget\(globalEnvironment, 'json'\) ~= nativeSnapshot\.json/);
 assert.match(client, /DEEP_FREEZE_TABLE_NAMES = \{[^\n]*'io'[^\n]*'package'/);
 
-// Multiple mutations are aggregated once per watchdog tick and remain latched into every future
-// encrypted heartbeat probe, so restoring the public slots cannot erase the historical signal.
+// Multiple mutations are aggregated once per watchdog tick and remain latched for the rest of the
+// session, so restoring the public slots cannot erase the historical signal. That latch also feeds
+// a second, independent channel: the client heartbeat's own tamper flag (see below), so the signal
+// isn't solely dependent on the static wails:nativeTampered event ever reaching the server.
 assert.match(client, /local MAX_LATCHED_TAMPER_FINDINGS = 16/);
 assert.match(client, /local function flushTamperReport\(\)/);
 assert.match(client, /'wails:nativeTampered', 'aggregate', summary/);
-assert.match(client, /'latched:' \.\. latchedTamperFindings\[i\]/);
+assert.match(client, /local tamperFlag = #latchedTamperFindings > 0 and '1' or '0'/);
 
 // Native-call stack validation ("IsValidExecution", ported 2026-07-23). Must be a real function,
 // not a bare do...end block: a `return` inside a plain do...end at chunk top level exits the
@@ -362,8 +364,6 @@ assert.match(unresolvedSourceBlock, /activeLinesCache\[cacheKey\] = \{ isValid =
 assert.match(unresolvedSourceBlock, /trackCacheEntry\(activeLinesCacheByResource, resourceName, cacheKey\)/);
 assert.match(unresolvedSourceBlock, /return false/);
 
-assert.match(server, /local function summarizeProbeFailures\(value\)/);
-assert.match(server, /Client integrity probes failed during encrypted heartbeat: /);
 const staticTamperHandler = blockBetween(
   server,
   "RegisterServerEvent('wails:nativeTampered')",
@@ -381,36 +381,14 @@ for (const testCase of [
 
 // Transport v2 uses established AEAD/HKDF primitives, per-boot multi-length carrier lanes and a
 // replay window. Message kinds remain inside ciphertext, so a TSE-name hook cannot distinguish a
-// heartbeat ACK from a real detection report.
+// transport_ready frame from a real detection report.
 assert.match(nodeTransport, /aes-256-gcm/);
 assert.match(nodeTransport, /hkdfSync/);
 assert.match(nodeTransport, /LANE_LENGTHS = Object\.freeze\(\[32, 48, 64\]\)/);
 assert.match(nodeTransport, /REPLAY_WINDOW_BITS = 64n/);
 assert.match(browserTransport, /crypto\.subtle\.encrypt/);
 assert.match(browserTransport, /critical.*normal.*bulk/s);
-const transportNumber = (name) => {
-  const match = server.match(new RegExp(`local ${name} = (\\d+)`));
-  assert.ok(match, `missing numeric transport constant: ${name}`);
-  return Number(match[1]);
-};
-const transportAckTimeout = transportNumber("TRANSPORT_ACK_TIMEOUT_MS");
-const transportRetryAckTimeout = transportNumber("TRANSPORT_RETRY_ACK_TIMEOUT_MS");
-const transportLoopInterval = transportNumber("TRANSPORT_LOOP_INTERVAL_MS");
-const transportMaxDelay = transportNumber("TRANSPORT_MAX_CHALLENGE_DELAY_MS");
-const transportRetryDelay = transportNumber("TRANSPORT_SUSPICION_RETRY_DELAY_MS");
-assert.equal(transportNumber("TRANSPORT_MAX_CONSECUTIVE_MISSES"), 2);
-const selectiveLaneWorstCaseBudget = (transportMaxDelay * 3)
-  + transportAckTimeout
-  + transportRetryDelay
-  + transportRetryAckTimeout
-  + (transportLoopInterval * 5);
-assert.ok(
-  selectiveLaneWorstCaseBudget <= 7000,
-  `selective carrier block budget exceeds 7s: ${selectiveLaneWorstCaseBudget}ms`,
-);
-assert.match(server, /state\.nextLane = missedLane/);
-assert.match(server, /state\.pendingTimeoutMs = state\.missesByLane\[lane\] > 0/);
-const banPipeline = blockBetween(server, "local function reportAndBanPlayer", "local function nextTransportChallengeDelay");
+const banPipeline = blockBetween(server, "local function reportAndBanPlayer", "local function scheduleTransportTamperBan");
 assert.match(server, /local BAN_SOLO_BUCKET_BASE = 2000000000/);
 assert.match(server, /SetRoutingBucketEntityLockdownMode, soloBucket, 'strict'/);
 assert.match(server, /SetRoutingBucketPopulationEnabled, soloBucket, false/);
@@ -493,44 +471,168 @@ assert.ok(
   "the gate should be confirmed open again before replaying queued offline bans",
 );
 
-assert.match(server, /if not state\.banning and not state\.ready then/);
+assert.match(server, /if not state\.banning and not state\.ready and now >= state\.initDeadline then/);
 assert.match(server, /Secure transport could not initialize/);
 assert.match(server, /secure transport ready for/);
-assert.match(server, /heartbeatVerified = false/);
-assert.match(server, /secure transport heartbeat verified for/);
-// 2026-07-23: a heartbeat failure bans even if this player never had a prior successful roundtrip
-// (previously kick-only, as a safety net against ordinary slow/loading clients - now redundant
-// with the spawn-anchored windows, since a heartbeat challenge only ever fires after a confirmed
-// sign of life). GetPlayerPing > 0 is still required either way - that guard is unrelated to
-// heartbeatVerified and protects against banning someone who has already lost their connection.
-const heartbeatMissBlock = blockBetween(
+
+// Client liveness heartbeat (user-authored ChaCha20 ping, hardened 2026-07-24): real per-session
+// key delivered fresh over wails:init (never a hardcoded constant), a random nonce per message
+// (never reused), and a strictly-increasing counter as plaintext so a captured packet can't be
+// replayed. Kept as its own mechanism, separate from the AES-GCM transport carriers.
+assert.match(nodeTransport, /heartbeatKey: crypto\.randomBytes\(32\)/);
+assert.match(nodeTransport, /wailsHeartbeatKeyHex/);
+assert.match(server, /local heartbeatKeys = \{\}/);
+assert.match(server, /local heartbeatCounters = \{\}/);
+assert.match(server, /ingress\(\):wailsHeartbeatKeyHex\(src\)/);
+assert.match(server, /TriggerClientEvent\('wails:init', src, token, detectionConfig, transportConfigJson, heartbeatKeyHex\)/);
+assert.match(client, /local heartbeatKey = nil/);
+assert.doesNotMatch(client, /ghbzsregf783t2zgrfezdugfv827rg287fb27gfs8dfb83beguiheriughsg79r8ze73g389rbge7gvf387/, "the old hardcoded heartbeat key must not remain in the client");
+assert.doesNotMatch(server, /ghbzsregf783t2zgrfezdugfv827rg287fb27gfs8dfb83beguiheriughsg79r8ze73g389rbge7gvf387/, "the old hardcoded heartbeat key must not remain server-side");
+assert.doesNotMatch(client, /nonce = "823560150328"/, "the old hardcoded, reused-on-every-message nonce must not remain");
+assert.match(client, /local function randomNonceBytes\(\)/);
+assert.match(client, /local ct, tag = heartbeatSeal\(heartbeatKey, nonce, plaintext\)/);
+assert.match(server, /local decryptOk, plaintext = pcall\(heartbeatOpen, key, nonce, ciphertext, tag\)/);
+// Poly1305 auth tag (added 2026-07-24 on top of the ChaCha20 above): validated against Node's
+// real chacha20-poly1305 across 32 fixed/random cases, a full client-seal/server-open round trip,
+// and explicit tamper-rejection cases - see scripts/test-heartbeat-crypto.mjs, which actually
+// executes this code in a Lua VM rather than just matching source text like the checks here.
+assert.match(client, /local function heartbeatSeal\(key, nonce, plaintext\)/);
+assert.match(server, /local function heartbeatOpen\(key, nonce, ciphertext, tag\)/);
+assert.match(client, /local function poly1305Mac\(msg, otk\)/);
+assert.match(server, /local function poly1305Mac\(msg, otk\)/);
+assert.match(server, /if type\(tag\) ~= 'string' or #tag ~= 16 then return nil, 'invalid_tag_length' end/);
+assert.match(server, /if expectedTag ~= tag then return nil, 'auth_failed' end/);
+
+// Regression (2026-07-24, root cause of a reliable, deterministic false ban on every join, found
+// after two earlier timing-race fixes did NOT resolve the reported ban): ingress.js hands back a
+// HEX string for the heartbeat key; the server must decode it to raw 32 bytes with
+// hexToBytesServer before using it as the ChaCha20 key, exactly like the client already does with
+// its own hexToBytes. Storing/using the 64-character hex STRING itself as "the key" made every
+// single heartbeat decrypt to garbage against the client's real 32-byte key, deterministically,
+// which is why it read as "replay or out-of-order counter" on every join regardless of timing.
+const sendClientInitHeartbeatBlock = blockBetween(
   server,
-  "if GetPlayerPing(src) and GetPlayerPing(src) > 0 then",
-  "-- A selective event-name/length hook",
+  "local heartbeatKeyHex = ingress():wailsHeartbeatKeyHex(src)",
+  "TriggerClientEvent('wails:init'",
 );
+assert.match(sendClientInitHeartbeatBlock, /local heartbeatKeyBytes = hexToBytesServer\(heartbeatKeyHex\)/);
+assert.match(sendClientInitHeartbeatBlock, /if heartbeatKeyBytes and #heartbeatKeyBytes == 32 then/);
+assert.match(sendClientInitHeartbeatBlock, /if heartbeatKeys\[src\] ~= heartbeatKeyBytes then/);
 assert.doesNotMatch(
-  heartbeatMissBlock,
-  /and state\.heartbeatVerified/,
-  "a heartbeat-failure ban must not require a prior successful roundtrip",
+  sendClientInitHeartbeatBlock,
+  /heartbeatKeys\[src\] = heartbeatKeyHex\b/,
+  "the raw hex string must never be stored/used directly as the heartbeat key",
 );
-assert.match(heartbeatMissBlock, /Secure transport never completed a heartbeat roundtrip/);
 assert.ok(
-  heartbeatMissBlock.indexOf("Secure transport never completed a heartbeat roundtrip")
-    < heartbeatMissBlock.indexOf("scheduleTransportTamperBan("),
-  "the never-verified case must still reach scheduleTransportTamperBan (ban), not just DropPlayer",
+  sendClientInitHeartbeatBlock.indexOf("if heartbeatKeys[src] ~= heartbeatKeyBytes then")
+    < sendClientInitHeartbeatBlock.indexOf("heartbeatCounters[src] = 0"),
+  "heartbeatCounters[src] = 0 must be gated behind the key-changed check, not run unconditionally",
 );
+// TriggerClientEvent must still send the HEX form - the client does its own hexToBytes decode.
+assert.match(server, /TriggerClientEvent\('wails:init', src, token, detectionConfig, transportConfigJson, heartbeatKeyHex\)/);
+const clientHeartbeatInitBlock = blockBetween(
+  client,
+  "local decodedHeartbeatKey = Native.type(heartbeatKeyHex)",
+  "ensureHeartbeatThreadStarted()",
+);
+assert.match(clientHeartbeatInitBlock, /if heartbeatKey ~= decodedHeartbeatKey then/);
+assert.ok(
+  clientHeartbeatInitBlock.indexOf("if heartbeatKey ~= decodedHeartbeatKey then")
+    < clientHeartbeatInitBlock.indexOf("heartbeatCounter = 0"),
+  "heartbeatCounter = 0 must be gated behind the key-changed check, not run unconditionally",
+);
+
+// Regression (2026-07-24, confirmed live false ban on join, second root cause): playerJoining must
+// call sendClientInit with rotateToken=false, not true. GetPlayers() includes a connecting player
+// before playerJoining fires for them, so the watchdog's own proactive re-init
+// ("not sessionTokens[src] then sendClientInit(src, true)") can initialize the player first. An
+// unconditional rotate in playerJoining then destroyed that session and issued a SECOND, different
+// heartbeat key while the client's heartbeat thread already had an in-flight heartbeat encrypted
+// with the first one - decrypting with the wrong key produces garbage, not an error, which failed
+// the counter pattern match and read as "replay or out-of-order counter". false still rotates
+// correctly for a genuinely fresh connection (sessionTokens[src] is nil, so sendClientInit's own
+// "not token" check takes the rotate branch anyway) - it only makes this call idempotent when the
+// watchdog already won the race.
+const playerJoiningHandler = blockBetween(server, "AddEventHandler('playerJoining', function()", "RegisterNetEvent('wails:requestInit')");
+assert.match(playerJoiningHandler, /sendClientInit\(src, false\)/);
+assert.doesNotMatch(playerJoiningHandler, /sendClientInit\(src, true\)/);
+
+const heartbeatEventHandler = blockBetween(
+  server,
+  "AddEventHandler('machmaldieseseinedingoderso', function(nonceHex, ciphertext, tag)",
+  "-- Ping-gated kick vs. ban",
+);
+assert.match(heartbeatEventHandler, /if not sessionTokens\[src\] then return end/);
+assert.match(heartbeatEventHandler, /if not allowRequest\(src, 'heartbeat'\) then return end/);
+assert.match(server, /heartbeat = \{ burst = 6, window = 10000 \}/);
+assert.match(heartbeatEventHandler, /counter <= lastCounter/, "a replayed or out-of-order counter must be rejected");
+assert.match(heartbeatEventHandler, /reportAndBanPlayer\(src, 'AntiCheatTamper', 'Client heartbeat replay or out-of-order counter', true\)/);
+assert.match(heartbeatEventHandler, /heartbeatCounters\[src\] = counter/);
+assert.match(heartbeatEventHandler, /heartbeatLastSeenAt\[src\] = os\.time\(\) \* 1000/);
+assert.match(heartbeatEventHandler, /plaintext:match\('\^\(%d\+\):\(\[01\]\)\$'\)/);
+assert.match(heartbeatEventHandler, /if tamperFlag == '1' then/);
+assert.match(heartbeatEventHandler, /reportAndBanPlayer\(src, 'AntiCheatTamper', 'Client heartbeat carried a latched tamper signal', true\)/);
+
+// Regression (2026-07-24, confirmed live false ban on join): sendClientInit must NOT seed
+// heartbeatLastSeenAt at connect time. A freshly-connecting player on a content-heavy server can
+// easily take longer than the ongoing miss threshold just to finish streaming in and start ticking
+// Lua threads; seeding a "last seen" timestamp before any real heartbeat ever arrived made the
+// periodic miss-check indistinguishable from "stopped heartbeating" and banned people on join.
+const sendClientInitBlock = blockBetween(server, "local function sendClientInit(src, rotateToken)", "local function requestBanEvidence");
+assert.doesNotMatch(
+  sendClientInitBlock,
+  /heartbeatLastSeenAt\[src\] = os\.time\(\)/,
+  "sendClientInit must not seed heartbeatLastSeenAt - it must only ever be set by a real accepted heartbeat",
+);
+assert.match(sendClientInitBlock, /heartbeatKeys\[src\] = heartbeatKeyBytes/);
+
+// A joining player stays isolated (spawnIsolation) until their first accepted heartbeat, not just
+// until ped movement is detected - the transport carrier and the heartbeat use separate keys/crypto
+// and can legitimately become ready at different times. markSpawnedIfMoved must not release
+// isolation unconditionally once movement is detected.
+assert.match(server, /local HEARTBEAT_FIRST_MISS_GRACE_MS = 30000/);
+const markSpawnedBlock = blockBetween(server, "local function markSpawnedIfMoved(src, state, now)", "local function sendClientInit");
+assert.doesNotMatch(
+  markSpawnedBlock,
+  /restorePlayerFromSoloSession\(src, state\.spawnIsolation\)/,
+  "markSpawnedIfMoved must not release spawnIsolation on its own - only the heartbeat handler or the heartbeatDeadline kick may",
+);
+assert.match(markSpawnedBlock, /state\.heartbeatDeadline = now \+ HEARTBEAT_FIRST_MISS_GRACE_MS/);
+assert.match(heartbeatEventHandler, /local isFirstHeartbeat = not heartbeatLastSeenAt\[src\]/);
+assert.match(heartbeatEventHandler, /restorePlayerFromSoloSession\(src, state\.spawnIsolation\)/);
+
+// The heartbeatDeadline kick must not be nested under "not state.ready" - the encrypted transport
+// can become ready well before a player has actually spawned/heartbeated on a content-heavy server.
+const watchdogLoopTail = blockBetween(
+  server,
+  "if not state.banning and not state.ready and now >= state.initDeadline then",
+  "-- Browser-side WebCrypto initialization failures",
+);
+assert.match(watchdogLoopTail, /state\.spawnIsolation and not heartbeatLastSeenAt\[src\]/);
+assert.match(watchdogLoopTail, /Client heartbeat could not be established/);
 assert.match(
-  heartbeatMissBlock,
-  /DropPlayer\(src, '\[Wails Anticheat\] Secure transport became unavailable\. Please reconnect\.'\)/,
+  watchdogLoopTail,
+  /Please reconnect\.'\)\s*\n\s*end\s*\n\s*\n\s*-- Deliberately NOT nested under "not state\.ready"/,
+  "the heartbeatDeadline kick must be a sibling of the initDeadline check (closed with its own 'end' first), not nested inside it",
 );
-assert.match(server, /sendSecureControl\(src, 'heartbeat_challenge'/);
-assert.match(server, /Encrypted anticheat transport failed %d consecutive challenges/);
+
+// Ping-gated kick (lag/disconnecting) vs. ban (healthy connection that stopped heartbeating) - kept
+// from the originally-pasted version, same reasoning scheduleTransportTamperBan's own
+// GetPlayerPing gate already uses elsewhere in this file.
+const heartbeatMissLoop = blockBetween(
+  server,
+  "CLIENT_HEARTBEAT_MISS_THRESHOLD_MS then",
+  "AddEventHandler('wails:transport:v2:violation'",
+);
+assert.match(heartbeatMissLoop, /ping <= 0 or ping > 200/);
+assert.match(heartbeatMissLoop, /DropPlayer\(src, '\[Wails Anticheat\] Heartbeat timed out\.'\)/);
+assert.match(heartbeatMissLoop, /reportAndBanPlayer\(src, 'AntiCheatTamper', 'Client heartbeat stopped while the connection remained healthy', true\)/);
+
 // secureSend, not Transport.Send/Wails.Transport.Send (changed 2026-07-22) - a rawset(Transport,
 // "Send", noop) shadow only gets cleared once per watchdog tick (NATIVE_SLOT_GUARD_INTERVAL_MS),
 // leaving a race window where a report sent through the public indirection could be silently eaten
 // and the shadow cleared again before ever showing up as a lasting mismatch. secureSend is a plain
 // local function - nothing outside this closure can shadow or replace it at the Lua level.
-assert.match(client, /secureSend\('heartbeat_ack'/);
 assert.match(client, /secureSend\('detection_report'/);
 assert.doesNotMatch(client, /Transport\.Send\(/);
 assert.match(client, /secure_transport_browser_ready/);
@@ -560,11 +662,10 @@ assert.doesNotMatch(ingressHandlers, /totalScreenshotChunks/);
 assert.match(evidenceRoute, /3 seconds before the event, plus a 2-second tail/);
 assert.match(bansPage, /\$\{ban\.evidenceUrl\}\/screenshot\.webp/);
 
-// Repeated transport_ready frames are idempotent and cannot reset timeout counters. A first valid
-// heartbeat is the point where a later liveness timeout becomes bannable rather than drop-only.
-const readyHandler = blockBetween(server, "local function handleSecureTransportReady", "local function handleSecureHeartbeatAck");
-assert.match(readyHandler, /if not wasReady then[\s\S]*state\.missesByLane = \{ 0, 0, 0 \}/);
-assert.doesNotMatch(readyHandler.slice(0, readyHandler.indexOf("if not wasReady then")), /state\.missesByLane/);
+// Repeated transport_ready frames are idempotent and cannot re-arm the bootstrap deadline once it
+// has already been cleared - only the initial not-yet-ready -> ready transition does that.
+const readyHandler = blockBetween(server, "local function handleSecureTransportReady", "-- Client liveness heartbeat (user-authored");
+assert.match(readyHandler, /if not state\.ready then[\s\S]*state\.initDeadline = 0/);
 
 const initFailureHandler = blockBetween(
   server,
@@ -574,8 +675,11 @@ const initFailureHandler = blockBetween(
 assert.match(initFailureHandler, /DropPlayer\(/);
 assert.doesNotMatch(initFailureHandler, /reportAndBanPlayer\(/);
 
-// Only bootstrap and emergency tamper retain static events. Every ordinary C2S application path
-// must use the encrypted dispatcher, with no legacy downgrade handler left registered.
+// Only bootstrap, emergency tamper, and the client liveness heartbeat retain static events. Every
+// ordinary C2S application path (detections, evidence, webrtc, live state) must use the encrypted
+// dispatcher, with no legacy downgrade handler left registered. The heartbeat is a deliberate,
+// disclosed exception (see client.lua/server.lua's own header comments on it) - it carries its own
+// ChaCha20 encryption end to end and does not depend on the AES-GCM transport session at all.
 assert.match(client, /local sessionToken = nil/);
 for (const legacyEvent of [
   "wails:reportDetection",
@@ -593,15 +697,19 @@ assert.match(server, /secureMessageHandlers\.evidence_upload/);
 assert.match(server, /secureMessageHandlers\.live_state/);
 assert.match(server, /secureMessageHandlers\.webrtc_client_event/);
 assert.match(server, /secureMessageHandlers\.native_watch/);
+assert.match(server, /RegisterNetEvent\('machmaldieseseinedingoderso'\)/);
+assert.match(client, /local zumserver = trustedTriggerServerEvent/);
+assert.match(client, /trustedPcall\(zumserver, 'machmaldieseseinedingoderso'/);
 
 // wails:init remains the only static server->client bootstrap event. Evidence, WebRTC, native
-// watch and heartbeats all travel through authenticated encrypted S2C control frames.
+// watch and the (differently-encrypted) heartbeat above all avoid the S2C challenge/response
+// pattern the transport carriers otherwise use.
 const staticServerToClientEvents = [...server.matchAll(/TriggerClientEvent\('([^']+)'/g)].map((match) => match[1]);
 assert.deepEqual(staticServerToClientEvents, ["wails:init"]);
 const staticClientRegistrations = [...client.matchAll(/Native\.RegisterNetEvent\('([^']+)'/g)].map((match) => match[1]);
 assert.deepEqual(staticClientRegistrations, ["wails:init"]);
 for (const controlKind of [
-  "heartbeat_challenge", "evidence_capture", "webrtc_start_stream", "webrtc_offer",
+  "evidence_capture", "webrtc_start_stream", "webrtc_offer",
   "webrtc_ice_candidate", "webrtc_stop_stream", "native_watch_set_enabled",
 ]) {
   assert.match(server, new RegExp(`['"]${controlKind}['"]`));

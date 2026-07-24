@@ -598,6 +598,11 @@ const WailsTransportV2 = (() => {
             c2sReplay: { max: c2sStart - 1n, bitmap: 0n },
             frameWindowAt: Date.now(),
             frameCount: 0,
+            // Dedicated key for the client's own ChaCha20 liveness heartbeat (separate from the
+            // AES-GCM transport above) - real per-session CSPRNG output instead of a hardcoded
+            // constant. Node's crypto.randomBytes, same trust level as the transport secret itself;
+            // Lua's math.random is not used here on purpose (see server.lua's generateToken comment).
+            heartbeatKey: crypto.randomBytes(32),
         };
         sessions.set(src, session);
         return session;
@@ -616,6 +621,7 @@ const WailsTransportV2 = (() => {
         session.s2cKey.fill(0);
         session.c2sPrefix.fill(0);
         session.s2cPrefix.fill(0);
+        session.heartbeatKey.fill(0);
         sessions.delete(src);
         return true;
     }
@@ -744,6 +750,15 @@ const WailsTransportV2 = (() => {
     exports('wailsTransportCreateSession', (sourceValue) => {
         const session = getOrCreateSession(Number(sourceValue));
         return session ? JSON.stringify(publicSessionConfig(session)) : null;
+    });
+    // Deliberately its own export rather than folded into publicSessionConfig()/transportConfigJson:
+    // that JSON also gets relayed verbatim to the NUI/browser for the AES-GCM WebCrypto import (see
+    // client.lua's installTransportConfig), and the ChaCha20 heartbeat below is a fully separate
+    // mechanism from that transport. getOrCreateSession() reuses the same session record, so this
+    // always returns the same key for the lifetime of one session, not a fresh one per call.
+    exports('wailsHeartbeatKeyHex', (sourceValue) => {
+        const session = getOrCreateSession(Number(sourceValue));
+        return session ? session.heartbeatKey.toString('hex') : null;
     });
     exports('wailsTransportDestroySession', (sourceValue) => destroySession(Number(sourceValue)));
     exports('wailsTransportHasSession', (sourceValue) => sessions.has(Number(sourceValue)));
