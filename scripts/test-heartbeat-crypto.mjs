@@ -50,7 +50,7 @@ const clientPolyBlock = extract(client, "local POLY_LIMB_BITS = 13", "-- zumserv
 // Server-side Poly1305 block plus the new position-indexed key lookup, verbatim. heartbeatKeyForCounter
 // reads the module-level `heartbeatKeyBatches` table (defined much earlier in the real file) - the
 // test scripts below inject their own local table with that exact name before calling it.
-const serverPolyAndLookup = extract(server, "local POLY_LIMB_BITS = 13", "-- Client sends every 5s");
+const serverPolyAndLookup = extract(server, "local POLY_LIMB_BITS = 13", "-- Client sends every 2s");
 
 function runLua(script) {
   const L = lauxlib.luaL_newstate();

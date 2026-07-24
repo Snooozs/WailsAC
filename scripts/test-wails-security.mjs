@@ -164,7 +164,7 @@ assert.match(client, /DEEP_FREEZE_TABLE_NAMES = \{[^\n]*'io'[^\n]*'package'/);
 assert.match(client, /local MAX_LATCHED_TAMPER_FINDINGS = 16/);
 assert.match(client, /local function flushTamperReport\(\)/);
 assert.match(client, /'wails:nativeTampered', 'aggregate', summary/);
-assert.match(client, /local tamperFlag = #latchedTamperFindings > 0 and '1' or '0'/);
+assert.match(client, /local tamperCount = #latchedTamperFindings/);
 
 // Native-call stack validation ("IsValidExecution", ported 2026-07-23). Must be a real function,
 // not a bare do...end block: a `return` inside a plain do...end at chunk top level exits the
@@ -399,6 +399,16 @@ assert.ok(
   "ban target must enter its solo routing bucket before evidence collection",
 );
 assert.match(banPipeline, /restorePlayerFromSoloSession\(src, banIsolation\)/);
+// Regression (2026-07-24, user-reported): the FXServer console log() lines used to print the full
+// reason - the Panel (already gated to admins via serializeBan) is now the ONLY place the full
+// reason is shown anywhere, not the operator console either. Locking in detectionType there too.
+assert.match(banPipeline, /log\(\('\^1BANNED \(offline, queued\)\^7 %s \^8\|\^7 %s'\):format\(playerName, detectionType\)\)/);
+assert.match(banPipeline, /log\(\('\^1BANNED\^7 %s \^8\|\^7 %s'\):format\(playerName, detectionType\)\)/);
+assert.doesNotMatch(
+  banPipeline,
+  /:format\(playerName, reason\)/,
+  "no console log() line may print the raw ban reason - detectionType only, same as the player-facing messages",
+);
 assert.match(banPipeline, /enforcedTamperImmediately = detectionType == 'AntiCheatTamper'/);
 assert.ok(
   banPipeline.indexOf("if enforcedTamperImmediately then") < banPipeline.indexOf("local result = callIngress("),
@@ -578,15 +588,15 @@ const heartbeatEventHandler = blockBetween(
 );
 assert.match(heartbeatEventHandler, /if not sessionTokens\[src\] then return end/);
 assert.match(heartbeatEventHandler, /if not allowRequest\(src, 'heartbeat'\) then return end/);
-assert.match(server, /heartbeat = \{ burst = 6, window = 10000 \}/);
+assert.match(server, /heartbeat = \{ burst = 15, window = 10000 \}/);
 assert.match(heartbeatEventHandler, /counter <= lastCounter/, "a replayed or out-of-order counter must be rejected");
 assert.match(heartbeatEventHandler, /reportAndBanPlayer\(src, 'AntiCheatTamper', 'Client heartbeat replay or out-of-order counter', true\)/);
 assert.match(heartbeatEventHandler, /reportAndBanPlayer\(src, 'AntiCheatTamper', 'Client heartbeat failed to authenticate', true\)/);
 assert.match(heartbeatEventHandler, /heartbeatCounters\[src\] = counter/);
 assert.match(heartbeatEventHandler, /heartbeatLastSeenAt\[src\] = os\.time\(\) \* 1000/);
-assert.match(heartbeatEventHandler, /plaintext:match\('\^\(%d\+\):\(\[01\]\)\$'\)/);
-assert.match(heartbeatEventHandler, /if tamperFlag == '1' then/);
-assert.match(heartbeatEventHandler, /reportAndBanPlayer\(src, 'AntiCheatTamper', 'Client heartbeat carried a latched tamper signal', true\)/);
+assert.match(heartbeatEventHandler, /plaintext:match\('\^\(%d\+\):\(%d\+\)\$'\)/);
+assert.match(heartbeatEventHandler, /if tamperCount and tamperCount > 0 then/);
+assert.match(heartbeatEventHandler, /'Client heartbeat carried %d latched tamper finding\(s\)'/);
 
 // Regression (2026-07-24, confirmed live false ban on join): sendClientInit must NOT seed
 // heartbeatLastSeenAt at connect time. A freshly-connecting player on a content-heavy server can
@@ -642,6 +652,42 @@ const heartbeatMissLoop = blockBetween(
 assert.match(heartbeatMissLoop, /ping <= 0 or ping > 200/);
 assert.match(heartbeatMissLoop, /DropPlayer\(src, '\[Wails Anticheat\] Heartbeat timed out\.'\)/);
 assert.match(heartbeatMissLoop, /reportAndBanPlayer\(src, 'AntiCheatTamper', 'Client heartbeat stopped while the connection remained healthy', true\)/);
+
+// Confirm-before-act (2026-07-24, added when the send interval was lowered and cut the absolute
+// jitter margin in half): a single borderline pass must not kick/ban directly - the kick/ban must
+// be gated behind the heartbeatMissPending equality check confirming a SECOND consecutive pass,
+// and marking a first observation (heartbeatMissPending[src] = lastSeenAt) must come AFTER that
+// same gate in source order, i.e. inside its "not yet confirmed" branch, not before it.
+assert.match(server, /local heartbeatMissPending = \{\}/);
+assert.match(heartbeatMissLoop, /if heartbeatMissPending\[src\] == lastSeenAt then/);
+assert.match(heartbeatMissLoop, /heartbeatMissPending\[src\] = lastSeenAt/);
+assert.ok(
+  heartbeatMissLoop.indexOf("if heartbeatMissPending[src] == lastSeenAt then")
+    < heartbeatMissLoop.indexOf("DropPlayer(src, '[Wails Anticheat] Heartbeat timed out.')"),
+  "the kick must be gated behind the confirm check, not run on the first observation",
+);
+assert.ok(
+  heartbeatMissLoop.indexOf("if heartbeatMissPending[src] == lastSeenAt then")
+    < heartbeatMissLoop.indexOf("reportAndBanPlayer(src, 'AntiCheatTamper', 'Client heartbeat stopped while the connection remained healthy', true)"),
+  "the ban must be gated behind the confirm check, not run on the first observation",
+);
+assert.ok(
+  heartbeatMissLoop.indexOf("DropPlayer(src, '[Wails Anticheat] Heartbeat timed out.')")
+    < heartbeatMissLoop.indexOf("heartbeatMissPending[src] = lastSeenAt"),
+  "marking a first observation must be the ELSE of the confirm check, i.e. appear after the confirmed branch's own kick/ban calls in source order",
+);
+assert.match(server, /heartbeatMissPending\[src\] = nil/);
+
+// Refill request must not stay "in flight" forever if its response is lost - see
+// HEARTBEAT_KEY_REFILL_RETRY_MS's own comment for why a stuck flag is a real false-ban vector.
+assert.match(client, /local HEARTBEAT_KEY_REFILL_RETRY_MS = 10000/);
+assert.match(client, /local heartbeatRefillRequestedAt = 0/);
+assert.match(
+  client,
+  /local refillStale = heartbeatRefillInFlight\s*\n\s*and \(readClientTimer\(\) - heartbeatRefillRequestedAt\) > HEARTBEAT_KEY_REFILL_RETRY_MS/,
+);
+assert.match(client, /\(not heartbeatRefillInFlight or refillStale\)/);
+assert.match(client, /heartbeatRefillRequestedAt = readClientTimer\(\)/);
 
 // secureSend, not Transport.Send/Wails.Transport.Send (changed 2026-07-22) - a rawset(Transport,
 // "Send", noop) shadow only gets cleared once per watchdog tick (NATIVE_SLOT_GUARD_INTERVAL_MS),

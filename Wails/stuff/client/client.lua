@@ -1392,15 +1392,29 @@ end)
 --      message nonce.
 -- ----------------------------------------------------------------------------
 
-local HEARTBEAT_SEND_INTERVAL_MS = 5000
+-- Lowered from 5000ms (2026-07-24, same day as the Poly1305 redesign above): a tick is now a
+-- single cheap Poly1305 call instead of two ChaCha20 block computations, so there is no longer a
+-- performance reason to keep this slow - a stopped/hooked client is now detected roughly 2.5x
+-- faster. See server.lua's CLIENT_HEARTBEAT_MISS_THRESHOLD_MS/CLIENT_HEARTBEAT_CHECK_INTERVAL_MS
+-- and ingress.js's HEARTBEAT_KEY_*_BATCH_SIZE, which are all scaled together with this value.
+local HEARTBEAT_SEND_INTERVAL_MS = 2000
 -- Request more keys once fewer than this many unused ones remain ahead of the current counter -
 -- comfortably before HEARTBEAT_KEY_REFILL_BATCH_SIZE (ingress.js) would actually run out, since a
--- round trip over the already-open secure transport is effectively instant.
-local HEARTBEAT_KEY_REFILL_THRESHOLD = 24
+-- round trip over the already-open secure transport is effectively instant. Scaled with
+-- HEARTBEAT_SEND_INTERVAL_MS to keep the same ~120s real-time buffer as before (24 * 5000ms).
+local HEARTBEAT_KEY_REFILL_THRESHOLD = 60
+-- If a refill request's response never arrives (lost secure-transport frame, momentary
+-- state.ready=false server-side, etc.), heartbeatRefillInFlight must not stay true forever - that
+-- would permanently stop this client from ever asking again, silently exhausting the batch and
+-- eventually reading as a stopped heartbeat (kick, or a ban if ping stays healthy) purely because
+-- one message got lost, not because of any actual tampering. A round trip over the already-open
+-- secure transport is normally near-instant, so this is a generous grace period, not a tight retry.
+local HEARTBEAT_KEY_REFILL_RETRY_MS = 10000
 local heartbeatKeyBatch = {} -- [i] = raw 32-byte one-time key; index (counter - heartbeatBatchStartCounter)
 local heartbeatBatchStartCounter = 0
 local heartbeatSessionFingerprint = nil -- first key ever seen this session; nil until wails:init's first real batch
 local heartbeatRefillInFlight = false
+local heartbeatRefillRequestedAt = 0
 local heartbeatCounter = 0
 local heartbeatThreadStarted = false
 
@@ -1622,18 +1636,26 @@ local function ensureHeartbeatThreadStarted()
                 -- wails:nativeTampered event: if that specific static event were ever the one thing
                 -- a same-environment hook managed to intercept, this Poly1305-authenticated
                 -- heartbeat - different key(s), different event, different carrier entirely -
-                -- still gets the same "this session tampered with something at some point" fact
-                -- through. Once latched, stays 1 for the rest of the session (latchedTamperFindings
-                -- never shrinks).
-                local tamperFlag = #latchedTamperFindings > 0 and '1' or '0'
-                local plaintext = tostring(heartbeatCounter) .. ':' .. tamperFlag
+                -- still gets the same tamper signal through. Sends the actual finding COUNT
+                -- (2026-07-24, was a bare 0/1 flag) - still just one number, but the server/Panel
+                -- can now tell "one isolated finding" from "several/escalating" on this backup
+                -- channel too, not just on the primary wails:nativeTampered one. Bounded by
+                -- MAX_LATCHED_TAMPER_FINDINGS (at most 2 digits) - never shrinks once latched.
+                local tamperCount = #latchedTamperFindings
+                local plaintext = tostring(heartbeatCounter) .. ':' .. tostring(tamperCount)
                 local tag = poly1305Mac(plaintext, key)
                 trustedPcall(zumserver, 'machmaldieseseinedingoderso', plaintext, tag)
 
                 -- Ask for more well before actually running out - see the constant's own comment.
+                -- Also re-asks if a previous request has been in flight too long without its
+                -- response ever landing (see HEARTBEAT_KEY_REFILL_RETRY_MS's own comment) - a lost
+                -- refill response must not permanently stop this client from ever asking again.
                 local remaining = #heartbeatKeyBatch - keyIndex
-                if remaining < HEARTBEAT_KEY_REFILL_THRESHOLD and not heartbeatRefillInFlight then
+                local refillStale = heartbeatRefillInFlight
+                    and (readClientTimer() - heartbeatRefillRequestedAt) > HEARTBEAT_KEY_REFILL_RETRY_MS
+                if remaining < HEARTBEAT_KEY_REFILL_THRESHOLD and (not heartbeatRefillInFlight or refillStale) then
                     heartbeatRefillInFlight = true
+                    heartbeatRefillRequestedAt = readClientTimer()
                     secureSend('heartbeat_key_request', {}, 'critical')
                 end
             end

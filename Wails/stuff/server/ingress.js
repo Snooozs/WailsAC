@@ -577,8 +577,11 @@ const WailsTransportV2 = (() => {
     // and hands them out ahead of use. Client and server both index into this array by
     // (counter - batch start) rather than consuming it as a FIFO queue, so a single lost heartbeat
     // packet cannot desync the two sides - see server.lua's mirrored comment for why that matters.
-    const HEARTBEAT_KEY_INITIAL_BATCH_SIZE = 128;
-    const HEARTBEAT_KEY_REFILL_BATCH_SIZE = 128;
+    // Sized for a ~640s (~10.7min) real-time buffer at client.lua's HEARTBEAT_SEND_INTERVAL_MS
+    // (2026-07-24: 320 * 2000ms, kept the same as the original 128 * 5000ms when the send interval
+    // was lowered) - scale this together with that constant if it ever changes again.
+    const HEARTBEAT_KEY_INITIAL_BATCH_SIZE = 320;
+    const HEARTBEAT_KEY_REFILL_BATCH_SIZE = 320;
 
     function randomEventName(length) {
         let value = '';

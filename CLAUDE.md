@@ -771,10 +771,14 @@ Stufe. "Panel-Admin" heißt hier NICHT `User.isAdmin` (das ist die globale Wails
   `bannedIdentifiers` (Cache für sofortige Reconnect-Ablehnung, gefüllt sowohl direkt beim Bannen
   als auch periodisch über `wailsFetchBans`/`handleGetBans`) speichert entsprechend `detectionType`
   statt `reason` — dafür musste `handleGetBans` in `apps/ingress-api/src/handlers.ts` erst
-  `detectionType` mit ausliefern (fehlte bisher komplett in dieser Response). Der volle `reason`
-  bleibt weiterhin im FXServer-eigenen Konsolen-Log (`log(...)`, nur für den Server-Betreiber
-  sichtbar) und im Ban-Payload ans Ingress (Panel-Anzeige, s.o. bereits admin-gated) erhalten —
-  nur die beiden spielersichtbaren Stellen wurden geändert.
+  `detectionType` mit ausliefern (fehlte bisher komplett in dieser Response).
+- **Nachgezogen (2026-07-24, User-Feedback):** der volle `reason` stand bis dahin noch im
+  FXServer-eigenen Konsolen-Log (`log(...)` in `reportAndBanPlayer`, beide `BANNED`/`BANNED
+  (offline, queued)`-Zeilen) — ursprünglich bewusst so belassen ("nur für den Server-Betreiber
+  sichtbar", s.o.), aber der Nutzer wollte den vollen Text konsequent NUR noch im Panel für
+  Panel-Admins sehen, nirgendwo sonst. Beide `log(...)`-Aufrufe zeigen jetzt ebenfalls nur noch
+  `detectionType`. Der volle `reason` bleibt einzig im Ban-Payload ans Ingress (Panel-Anzeige,
+  s.o. bereits admin-gated via `serializeBan`) erhalten — keine andere Stelle zeigt ihn mehr an.
 - Noch nicht deployed/live getestet — kein lokaler Dev-Stack (Docker) verfügbar für einen echten
   Browser-Check mit zwei Rollen.
 

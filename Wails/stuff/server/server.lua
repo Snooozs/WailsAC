@@ -21,6 +21,7 @@ local transportWatch = {} -- [playerSrc] = server-owned encrypted carrier livene
 local heartbeatKeyBatches = {} -- [playerSrc] = { keys = {[i]=raw 32-byte one-time key}, startCounter = N }
 local heartbeatCounters = {} -- [playerSrc] = last accepted strictly-increasing heartbeat counter
 local heartbeatLastSeenAt = {} -- [playerSrc] = os.time()*1000 of the last accepted heartbeat
+local heartbeatMissPending = {} -- [playerSrc] = the heartbeatLastSeenAt value seen the first time it crossed the miss threshold - confirms on the next check pass before kicking/banning, see the miss-check loop
 local clientLiveState = {} -- [playerSrc] = display-only client telemetry; never used for detections
 local pendingEvidenceCaptures = {} -- [playerSrc] = { captureId, promise }; cleared on completion/timeout/drop
 local detectionConfig = {} -- nothing enabled until the Panel says otherwise via connect() below — no local defaults
@@ -188,12 +189,15 @@ local RATE_LIMITS = {
     webrtc = { burst = 60, window = 10000 }, -- trickle ICE legitimately emits dozens during setup
     nativewatch = { burst = 60, window = 10000 }, -- ~6/s sustained, margin over the ~4/s client report cadence
     livestate = { burst = 12, window = 10000 }, -- one display-only snapshot per second
-    -- Client sends one heartbeat every 5s (~2/10s) - a burst of 6 gives 3x margin for jitter and a
-    -- rapid reconnect without opening the door to sustained flooding. Renamed from "transport"
+    -- Client sends one heartbeat every 2s (~5/10s, lowered from 5s/~2 the same day the crypto got
+    -- cheap enough to afford it) - a burst of 15 keeps the same 3x margin for jitter and a rapid
+    -- reconnect without opening the door to sustained flooding. Also covers the occasional
+    -- heartbeat_key_request refill message (see handleHeartbeatKeyRequest), which happens far less
+    -- often than a normal heartbeat tick and needs no headroom of its own. Renamed from "transport"
     -- 2026-07-24: this bucket used to also cover the now-removed encrypted challenge/ack cycle
     -- (48/10s, sized for that cadence); the heartbeat is its only consumer left, and it never
     -- needed anywhere near that much headroom.
-    heartbeat = { burst = 6, window = 10000 },
+    heartbeat = { burst = 15, window = 10000 },
     -- A max-size capture (8MB / 4KB chunks, see Wails/web/ui.js) is ~2048 chunk events plus
     -- begin+finalize — comfortably below burst so a single capture never gets chunk-dropped
     -- mid-upload (a dropped chunk desyncs ingress-api's sequential chunkIndex bookkeeping and
@@ -1887,6 +1891,7 @@ AddEventHandler('playerDropped', function()
     heartbeatKeyBatches[src] = nil
     heartbeatCounters[src] = nil
     heartbeatLastSeenAt[src] = nil
+    heartbeatMissPending[src] = nil
     local pendingCapture = pendingEvidenceCaptures[src]
     pendingEvidenceCaptures[src] = nil
     if pendingCapture then pendingCapture.promise:resolve(nil) end
@@ -1979,7 +1984,11 @@ local function reportAndBanPlayer(src, detectionType, reason, dropIfOffline)
             detectionType = detectionType,
             ruleVersion = WAILS_VERSION,
         })
-        log(('^1BANNED (offline, queued)^7 %s ^8|^7 %s'):format(playerName, reason))
+        -- detectionType, not reason (2026-07-24, was the full reason until now) - the reason is
+        -- for the Panel dashboard only (already gated to admins, see serializeBan), not the
+        -- FXServer operator console either anymore. Same principle as the player-facing DropPlayer
+        -- message just below, just extended to this console line too.
+        log(('^1BANNED (offline, queued)^7 %s ^8|^7 %s'):format(playerName, detectionType))
         -- detectionType, never reason: the kicked player is the one person who most benefits
         -- from NOT reading exactly what tripped detection off their own kick screen.
         DropPlayer(src, ('Wails Anticheat: %s'):format(detectionType))
@@ -2048,13 +2057,14 @@ local function reportAndBanPlayer(src, detectionType, reason, dropIfOffline)
     if result.ok then
         -- Cache the ban locally right away so this player is rejected at playerConnecting if they
         -- try to reconnect before the next periodic ban-list refresh. detectionType only, same
-        -- reasoning as above - reason is for the server operator's own console (log() below) and
-        -- the Panel dashboard (already gated to admins, see serializeBan), never the player.
+        -- reasoning as above - the full reason is for the Panel dashboard only (already gated to
+        -- admins, see serializeBan), never the player, and (2026-07-24) not the FXServer operator
+        -- console either anymore.
         -- banId/appealDiscordUrl come straight from this same round-trip (handleBan's response).
         local resultData = type(result.data) == 'table' and result.data or {}
         local cacheEntry = { category = detectionType, banId = resultData.banId, appealDiscordUrl = resultData.appealDiscordUrl }
         for _, id in ipairs(identifierValues) do bannedIdentifiers[id] = cacheEntry end
-        log(('^1BANNED^7 %s ^8|^7 %s'):format(playerName, reason))
+        log(('^1BANNED^7 %s ^8|^7 %s'):format(playerName, detectionType))
         if not enforcedTamperImmediately then
             DropPlayer(src, ('Wails Anticheat: %s'):format(detectionType))
         end
@@ -2278,13 +2288,16 @@ local function heartbeatKeyForCounter(src, counter)
     return batch.keys[index]
 end
 
--- Client sends every 5s (see client.lua's HEARTBEAT_SEND_INTERVAL_MS). The miss threshold is a
--- little over 2x that on purpose: a single boundary-hugging send (e.g. one delivered 5050ms after
--- the previous check, pure jitter) must not read as "missing" - the original pasted version used a
--- bare >5000ms check against a 5000ms check interval, which is a real race against its own send
--- cadence, not a deliberate feature.
-local CLIENT_HEARTBEAT_MISS_THRESHOLD_MS = 12000
-local CLIENT_HEARTBEAT_CHECK_INTERVAL_MS = 5000
+-- Client sends every 2s (see client.lua's HEARTBEAT_SEND_INTERVAL_MS - lowered from 5s on
+-- 2026-07-24 now that a tick is a single cheap Poly1305 call, not two ChaCha20 blocks). The miss
+-- threshold is a little over 2x that on purpose: a single boundary-hugging send (e.g. one
+-- delivered 2050ms after the previous check, pure jitter) must not read as "missing" - the
+-- original pasted version used a bare >(send interval) check against an equal check interval,
+-- which is a real race against its own send cadence, not a deliberate feature. Both values are
+-- scaled down proportionally with the faster send interval, so a stopped/hooked client is now
+-- caught in ~4.8s instead of ~12s.
+local CLIENT_HEARTBEAT_MISS_THRESHOLD_MS = 4800
+local CLIENT_HEARTBEAT_CHECK_INTERVAL_MS = 2000
 
 -- Client requests more keys via the encrypted secure-transport 'heartbeat_key_request' message
 -- (see secureMessageHandlers further below) well before it actually runs out; this just services
@@ -2334,13 +2347,16 @@ AddEventHandler('machmaldieseseinedingoderso', function(plaintext, tag)
         return
     end
 
-    -- "<counter>:<tamperFlag>" - the tamper flag is a second, independent channel for the exact
-    -- same latched-tamper-findings signal flushTamperReport already sends over the static
+    -- "<counter>:<tamperCount>" - tamperCount is a second, independent channel for the exact same
+    -- latched-tamper-findings signal flushTamperReport already sends over the static
     -- wails:nativeTampered event (see client.lua's header comment on this heartbeat for why a
-    -- second channel through different key/event/carrier is worth the one extra byte). Parsed
-    -- before authentication only to pick which one-time key to verify against below - nothing here
-    -- is trusted or acted on until the Poly1305 tag actually matches.
-    local counterPart, tamperFlag = plaintext:match('^(%d+):([01])$')
+    -- second channel through different key/event/carrier is worth it). Carries the actual finding
+    -- count now (2026-07-24, was a bare 0/1 flag), bounded to at most 2 digits by
+    -- MAX_LATCHED_TAMPER_FINDINGS client-side - not trusted for that bound here, just capped at the
+    -- same #plaintext > 32 check above like everything else in this packet. Parsed before
+    -- authentication only to pick which one-time key to verify against below - nothing here is
+    -- trusted or acted on until the Poly1305 tag actually matches.
+    local counterPart, tamperCountPart = plaintext:match('^(%d+):(%d+)$')
     local counter = tonumber(counterPart)
     if not counter then
         reportAndBanPlayer(src, 'AntiCheatTamper', 'Malformed client heartbeat packet', true)
@@ -2382,8 +2398,14 @@ AddEventHandler('machmaldieseseinedingoderso', function(plaintext, tag)
         end
     end
 
-    if tamperFlag == '1' then
-        reportAndBanPlayer(src, 'AntiCheatTamper', 'Client heartbeat carried a latched tamper signal', true)
+    local tamperCount = tonumber(tamperCountPart)
+    if tamperCount and tamperCount > 0 then
+        reportAndBanPlayer(
+            src,
+            'AntiCheatTamper',
+            ('Client heartbeat carried %d latched tamper finding(s)'):format(tamperCount),
+            true
+        )
     end
 end)
 
@@ -2391,19 +2413,42 @@ end)
 -- disconnect in progress (kick, not a ban - same reasoning reportAndBanPlayer's own callers already
 -- use, see scheduleTransportTamperBan's GetPlayerPing gate). A healthy, low-ping connection that
 -- simply stopped sending heartbeats is not lag - kept from the original pasted version.
+--
+-- Confirm-before-act (2026-07-24, added when HEARTBEAT_SEND_INTERVAL_MS/this threshold were
+-- lowered): a single borderline pass no longer kicks/bans immediately - it must still be true on
+-- the NEXT check pass, CLIENT_HEARTBEAT_CHECK_INTERVAL_MS later, before anything happens. Mirrors
+-- the retry-confirmation pattern scheduleTransportTamperBan already uses for the AES-GCM transport
+-- (TRANSPORT_ACK_TIMEOUT_MS). Cutting the absolute slack in half (7000ms -> 2800ms) to get faster
+-- typical-case detection meant a single real hitch (asset streaming, a brief server lag spike -
+-- this project has hit exactly this false-positive class before, see TRANSPORT_INIT_TIMEOUT_MS's
+-- own history) could now plausibly exceed it; this buys back one full check interval of safety
+-- margin against that specific case without slowing down genuine, sustained stalls by more than
+-- that same one interval.
 CreateThread(function()
     while true do
         Wait(CLIENT_HEARTBEAT_CHECK_INTERVAL_MS)
         local now = os.time() * 1000
         for src, lastSeenAt in pairs(heartbeatLastSeenAt) do
             if now - lastSeenAt > CLIENT_HEARTBEAT_MISS_THRESHOLD_MS then
-                heartbeatLastSeenAt[src] = nil
-                local ping = GetPlayerPing(src)
-                if not ping or ping <= 0 or ping > 200 then
-                    DropPlayer(src, '[Wails Anticheat] Heartbeat timed out.')
+                if heartbeatMissPending[src] == lastSeenAt then
+                    -- Still no fresher heartbeat since the previous pass first noticed this - confirmed.
+                    heartbeatLastSeenAt[src] = nil
+                    heartbeatMissPending[src] = nil
+                    local ping = GetPlayerPing(src)
+                    if not ping or ping <= 0 or ping > 200 then
+                        DropPlayer(src, '[Wails Anticheat] Heartbeat timed out.')
+                    else
+                        reportAndBanPlayer(src, 'AntiCheatTamper', 'Client heartbeat stopped while the connection remained healthy', true)
+                    end
                 else
-                    reportAndBanPlayer(src, 'AntiCheatTamper', 'Client heartbeat stopped while the connection remained healthy', true)
+                    -- First time observed past threshold for this lastSeenAt value - give it one
+                    -- more check interval before acting. A genuine subsequent heartbeat updates
+                    -- heartbeatLastSeenAt[src] (and therefore lastSeenAt next pass), which makes
+                    -- this comparison fail naturally and restarts the confirmation window.
+                    heartbeatMissPending[src] = lastSeenAt
                 end
+            else
+                heartbeatMissPending[src] = nil
             end
         end
     end
