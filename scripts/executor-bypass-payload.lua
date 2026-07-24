@@ -176,6 +176,110 @@ cases.payload_v2_global_batch = function()
     return 'expected: one aggregated AntiCheatTamper ban; rawget must no longer mask the remaining findings'
 end
 
+-- POC 1: mutate the private config through Wails.IsEnabled's closure while its public slot stays
+-- untouched. Public debug.getupvalue must be blocked before it can return the table.
+cases.upvalue_config_disable = function()
+    for i = 1, 30 do
+        local name, value = debug.getupvalue(wails.IsEnabled, i)
+        if name == 'detectionConfig' and saved.type(value) == 'table' then
+            for key in pairs(value) do value[key] = false end
+        end
+    end
+    return 'expected: debug-api getupvalue -> AntiCheatTamper ban; private config is not returned'
+end
+
+-- POCs 2/3: replace Wails.Report's secureSend or sessionToken upvalue. Neither setupvalue nor the
+-- preceding introspection is allowed to run from injected/resource code.
+cases.upvalue_report_swallow = function()
+    for i = 1, 30 do
+        local name = debug.getupvalue(wails.Report, i)
+        if name == 'secureSend' then
+            debug.setupvalue(wails.Report, i, function() return true end)
+        end
+    end
+    wails.Report('AntiCheatTamper', 'upvalue report swallow probe')
+    return 'expected: debug-api getupvalue/setupvalue -> AntiCheatTamper ban; report path remains intact'
+end
+
+cases.upvalue_session_nil = function()
+    for i = 1, 30 do
+        local name = debug.getupvalue(wails.Report, i)
+        if name == 'sessionToken' then debug.setupvalue(wails.Report, i, nil) end
+    end
+    wails.Report('AntiCheatTamper', 'session-token upvalue probe')
+    return 'expected: debug-api getupvalue/setupvalue -> AntiCheatTamper ban; session token remains intact'
+end
+
+local function extractOriginal(fn)
+    for i = 1, 40 do
+        local name, value = debug.getupvalue(fn, i)
+        if name == 'original' and saved.type(value) == 'function' then return value end
+    end
+    return nil
+end
+
+-- POCs 4/5: extract a named-native/Citizen wrapper's raw dispatcher through its `original`
+-- upvalue. debug.getupvalue is denied before the raw function can be exposed.
+cases.native_original_extract = function()
+    local rawSetHealth = extractOriginal(SetEntityHealth)
+    return ('expected: debug-api getupvalue -> AntiCheatTamper ban; extracted=%s'):format(
+        saved.tostring(saved.type(rawSetHealth) == 'function')
+    )
+end
+
+cases.invoke_original_extract = function()
+    local rawInvoke = extractOriginal(Citizen.InvokeNative)
+    return ('expected: debug-api getupvalue -> AntiCheatTamper ban; extracted=%s'):format(
+        saved.tostring(saved.type(rawInvoke) == 'function')
+    )
+end
+
+-- POC 6 also exercises the dedicated Citizen.InvokeNative member watchdog if an executor somehow
+-- entered with a previously captured raw reference.
+cases.invoke_revert = function()
+    local rawInvoke = extractOriginal(Citizen.InvokeNative)
+    if rawInvoke then Citizen.InvokeNative = rawInvoke end
+    return 'expected: debug-api getupvalue ban; any member replacement is also restored and latched'
+end
+
+-- POC 7: string method syntax resolves through this shared metatable rather than _G.string.
+cases.string_metatable_mutate = function()
+    local mt = getmetatable('')
+    if mt and saved.type(mt.__index) == 'table' then
+        local oldSub = mt.__index.sub
+        mt.__index.sub = function(...) return oldSub(...) end
+    end
+    return 'expected: string-metatable/global-library-member -> AntiCheatTamper ban and restoration'
+end
+
+-- POC 8: installing a line hook is rejected before debug.sethook reaches the real primitive.
+cases.debug_hook = function()
+    debug.sethook(function() end, 'l')
+    return 'expected: debug-api sethook -> AntiCheatTamper ban; hook is not installed'
+end
+
+-- POCs 9/10: demonstrate that unchanged public identities no longer imply unchanged behavior.
+-- The attempted upvalue access itself is blocked and reported.
+cases.public_slot_identity = function()
+    local beforeReport = wails.Report
+    local beforeEnabled = wails.IsEnabled
+    debug.getupvalue(wails.Report, 1)
+    debug.getupvalue(wails.IsEnabled, 1)
+    return ('expected: debug-api getupvalue ban; slots unchanged report=%s enabled=%s'):format(
+        saved.tostring(beforeReport == wails.Report),
+        saved.tostring(beforeEnabled == wails.IsEnabled)
+    )
+end
+
+cases.detection_gate_bypass = function()
+    debug.getupvalue(wails.IsEnabled, 1)
+    if not wails.IsEnabled('AntiCheatTamper') then
+        return 'expected: debug-api getupvalue ban; no private state was returned or changed'
+    end
+    wails.Report('AntiCheatTamper', 'detection gate upvalue probe')
+    return 'expected: debug-api getupvalue ban; enabled detection can still report'
+end
+
 -- Control case: changing an unrelated table that is not Wails' captured global environment must
 -- not ban. This models an executor wrapper with its own environment and proves scope separation.
 cases.isolated_environment = function()
@@ -200,7 +304,7 @@ end
 local test = cases[TEST_CASE]
 if saved.type(test) ~= 'function' then
     out('unknown TEST_CASE: ' .. saved.tostring(TEST_CASE))
-    out('available: tse_noop, tse_observe_forward, tse_block_64, send_nui_noop, register_net_event_noop, json_replace, wails_report_noop, wails_transport_replace, transport_send_shadow, native_tse_shadow, wails_metatable_replace, wails_global_replace, global_table_replace, json_encode_member, fake_health_native, dynamic_native_shadow, payload_v1_native_batch, payload_v2_global_batch, isolated_environment, legacy_detection_event, request_init_spam')
+    out('available: tse_noop, tse_observe_forward, tse_block_64, send_nui_noop, register_net_event_noop, json_replace, wails_report_noop, wails_transport_replace, transport_send_shadow, native_tse_shadow, wails_metatable_replace, wails_global_replace, global_table_replace, json_encode_member, fake_health_native, dynamic_native_shadow, payload_v1_native_batch, payload_v2_global_batch, upvalue_config_disable, upvalue_report_swallow, upvalue_session_nil, native_original_extract, invoke_original_extract, invoke_revert, string_metatable_mutate, debug_hook, public_slot_identity, detection_gate_bypass, isolated_environment, legacy_detection_event, request_init_spam')
     return
 end
 

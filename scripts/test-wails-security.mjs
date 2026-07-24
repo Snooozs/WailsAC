@@ -143,7 +143,7 @@ const clientCodeWithoutLineComments = client.replace(/--[^\r\n]*/g, "");
 for (const match of clientCodeWithoutLineComments.matchAll(/(?<![\.:A-Za-z0-9_])([A-Z][A-Za-z0-9_]*)\s*\(/g)) {
   // LPH_* wrappers are consumed by Luraph at build time; their development fallbacks are
   // intentionally inert. They are not FiveM natives that belong in the dynamic-native baseline.
-  if (["TriggerServerEvent", "LPH_JIT_MAX", "LPH_NO_VIRTUALIZE"].includes(match[1])) continue;
+  if (["TriggerServerEvent", "LPH_JIT_MAX", "LPH_NO_VIRTUALIZE", "LPH_NO_UPVALUES"].includes(match[1])) continue;
   assert.ok(protectedDynamicNames.has(match[1]), `bare client native call is not pinned: ${match[1]}`);
 }
 const protectedGlobalsBlock = blockBetween(
@@ -349,7 +349,8 @@ const protectCitizenBlock = blockBetween(
 );
 assert.match(protectCitizenBlock, /local citizenTable = nativeSnapshot\.Citizen/);
 assert.match(protectCitizenBlock, /local callOk, isValid, reason = trustedPcall\(validateNativeCallStack, name, stacks, 0\)/);
-assert.match(protectCitizenBlock, /citizenTable\[name\] = wrapper/);
+assert.match(protectCitizenBlock, /wrappedCitizenMembers\[name\] = wrapper/);
+assert.match(protectCitizenBlock, /trustedRawset\(citizenTable, name, wrapper\)/);
 assert.ok(
   !nativeExecBlock.includes("nativeSnapshot.Citizen = ") && !nativeExecBlock.includes("nativeSnapshot['Citizen'] ="),
   "must only wrap the InvokeNative member, never replace the whole Citizen table reference",
@@ -360,6 +361,70 @@ assert.ok(
   nativeExecBlock.split("protectCitizenNative('").length - 1 === 1,
   "only Citizen.InvokeNative should be wrapped via protectCitizenNative - wrapping other Citizen members risks the same hot-path blast radius already rejected for pcall/CreateThread/load",
 );
+
+// Upvalue/native extraction hardening (POCs 1-6): public debug mutation/introspection entry
+// points are fail-closed for resource code, while Wails keeps private originals for repair. The
+// wrappers are written into both the real debug table and Wails.Native.debug's frozen backing, so
+// the readonly proxy cannot become an escape hatch. Citizen.InvokeNative also gets a member-level
+// reassert, not merely a whole-table identity check.
+assert.match(client, /local trustedDebugGetUpvalue = nativeSnapshot\.debug and nativeSnapshot\.debug\.getupvalue/);
+assert.match(client, /local trustedDebugSetupvalue = nativeSnapshot\.debug and nativeSnapshot\.debug\.setupvalue/);
+const protectDebugBlock = blockBetween(
+  nativeExecBlock,
+  "local function protectDebugFunction(name)",
+  "local PROTECTED_DEBUG_FUNCTIONS = {",
+);
+assert.match(protectDebugBlock, /local caller = trustedDebugGetInfo\(2, 'S'\)/);
+assert.match(protectDebugBlock, /trustedStringSub\(callerSource, 1, CITIZEN_PREFIX_LEN\) == CITIZEN_PREFIX/);
+assert.match(protectDebugBlock, /reportTamper\('debug-api', name\)/);
+assert.match(protectDebugBlock, /wrappedDebugMembers\[name\] = wrapper/);
+assert.match(protectDebugBlock, /debugBacking\[name\] = wrapper/);
+assert.match(protectDebugBlock, /trustedRawset\(debugTable, name, wrapper\)/);
+const protectedDebugTable = blockBetween(
+  nativeExecBlock,
+  "local PROTECTED_DEBUG_FUNCTIONS = {",
+  "for i = 1, #PROTECTED_DEBUG_FUNCTIONS do",
+);
+for (const name of [
+  "getinfo", "getupvalue", "setupvalue", "upvalueid", "upvaluejoin",
+  "getlocal", "setlocal", "sethook", "gethook", "getregistry",
+  "getmetatable", "setmetatable", "getuservalue", "setuservalue", "debug",
+]) {
+  assert.match(protectedDebugTable, new RegExp(`'${name}'`), `dangerous debug.${name} must remain wrapped`);
+}
+assert.match(nativeExecBlock, /local wrappedCitizenMembers = \{\}/);
+assert.match(nativeExecBlock, /trustedRawget\(globalEnvironment, 'Citizen'\) ~= citizenTable/);
+assert.match(nativeExecBlock, /reportTamper\('citizen-member-shadow', name\)/);
+assert.match(nativeExecBlock, /reportTamper\('debug-member-shadow', name\)/);
+
+// POCs 1-3 and 9-10: the public helpers are upvalue-free in Luraph, and the plain-source fallback
+// plus private function bodies are baselined and repaired. This explicitly covers in-place edits
+// of the extracted detectionConfig table, setupvalue(secureSend = noop), setupvalue(sessionToken
+// = nil), and the "same function identity, changed behaviour" case.
+assert.match(client, /local trustedSessionToken = nil/);
+assert.match(client, /local trustedSecureSend = secureSend/);
+assert.match(client, /local trustedDetectionConfigSnapshot = \{\}/);
+assert.match(client, /updateDetectionConfigBaseline\(detectionConfig\)/);
+assert.match(client, /trustedWailsTable\.Report = LPH_NO_UPVALUES\(trustedReportBody\)/);
+assert.match(client, /trustedWailsTable\.IsEnabled = LPH_NO_UPVALUES\(trustedIsEnabledBody\)/);
+assert.match(client, /local publicClosureBaselines = \{/);
+assert.match(client, /restoreNamedUpvalue\(trustedReportBody, 'Report', 'sessionToken', trustedSessionToken\)/);
+assert.match(client, /restoreNamedUpvalue\(trustedReportBody, 'Report', 'secureSend', trustedSecureSend\)/);
+assert.match(client, /restoreNamedUpvalue\(trustedIsEnabledBody, 'IsEnabled', 'detectionConfig', trustedDetectionConfig\)/);
+assert.match(client, /for key, expected in trustedNext, trustedDetectionConfigSnapshot do/);
+assert.match(client, /reportTamper\('detection-config-upvalue', Native\.tostring\(key\)\)/);
+assert.match(client, /reportTamper\('public-closure-upvalue', closure\.label/);
+assert.match(client, /if verifyTrustedPublicClosures then verifyTrustedPublicClosures\(\) end/);
+
+// POCs 7-8: string method syntax uses the shared string metatable, and debug hooks can alter
+// execution without replacing any public Wails slot. Both now have explicit integrity guards.
+assert.match(client, /local trustedStringMetatable = nil/);
+assert.match(client, /currentMt ~= trustedStringMetatable/);
+assert.match(client, /trustedRawget\(trustedStringMetatable, '__index'\) ~= trustedStringMetatableIndex/);
+assert.match(client, /reportTamper\('string-metatable', '__index'\)/);
+assert.match(client, /'sethook', 'gethook'/);
+assert.match(client, /trustedPcall\(trustedDebugSetHook\)/);
+assert.match(client, /reportTamper\('debug-hook', 'wails-watchdog'\)/);
 
 // loadCall auto-pass fix (found during adversarial self-review 2026-07-23, fixed 2026-07-24): a
 // caller whose own containing function comes from an anonymous/dynamically-loaded chunk (no real
@@ -399,6 +464,9 @@ for (const testCase of [
   "dynamic_native_shadow", "payload_v1_native_batch", "payload_v2_global_batch",
   "isolated_environment", "json_encode_member", "native_tse_shadow", "tse_noop",
   "wails_global_replace", "global_table_replace",
+  "upvalue_config_disable", "upvalue_report_swallow", "upvalue_session_nil",
+  "native_original_extract", "invoke_original_extract", "invoke_revert",
+  "string_metatable_mutate", "debug_hook", "public_slot_identity", "detection_gate_bypass",
 ]) {
   assert.match(executorPayload, new RegExp(`cases\\.${testCase}\\s*=`));
 }

@@ -217,6 +217,24 @@ local trustedTableSort = nativeSnapshot.table.sort
 local trustedStringSub = nativeSnapshot.string.sub
 local trustedCreateThread = nativeSnapshot.CreateThread
 local trustedWait = nativeSnapshot.Wait
+-- Keep the dangerous debug primitives private before their public table members are wrapped below.
+-- These references power integrity repair; they are never exposed through Wails.Native.
+local trustedDebugGetInfo = nativeSnapshot.debug and nativeSnapshot.debug.getinfo
+local trustedDebugGetUpvalue = nativeSnapshot.debug and nativeSnapshot.debug.getupvalue
+local trustedDebugSetupvalue = nativeSnapshot.debug and nativeSnapshot.debug.setupvalue
+local trustedDebugGetHook = nativeSnapshot.debug and nativeSnapshot.debug.gethook
+local trustedDebugSetHook = nativeSnapshot.debug and nativeSnapshot.debug.sethook
+local trustedDebugSetMetatable = nativeSnapshot.debug and nativeSnapshot.debug.setmetatable
+local trustedGetMetatable = nativeSnapshot.getmetatable
+local trustedStringMetatable = nil
+local trustedStringMetatableIndex = nil
+if trustedType(trustedGetMetatable) == 'function' then
+    local mtOk, mt = trustedPcall(trustedGetMetatable, '')
+    if mtOk and trustedType(mt) == 'table' then
+        trustedStringMetatable = mt
+        trustedStringMetatableIndex = trustedRawget(mt, '__index')
+    end
+end
 
 local function readClientTimer()
     if trustedType(trustedGetGameTimer) ~= 'function' then return 0 end
@@ -323,6 +341,7 @@ local trustedReport = nil
 local trustedTransport = nil
 local trustedIsEnabled = nil
 local trustedDetectionConfigView = nil
+local verifyTrustedPublicClosures = nil
 local protectedGlobalFunctions = {
     'TriggerServerEvent', 'RegisterNetEvent', 'AddEventHandler', 'RegisterNUICallback',
     'SendNUIMessage', 'CreateThread', 'Wait', 'pcall', 'rawget', 'rawset', 'setmetatable',
@@ -392,6 +411,20 @@ Native.CreateThread(function()
                 end
             end
         end
+        -- String method syntax (`value:sub(...)`) resolves through the shared string metatable
+        -- before it ever looks at the public `_G.string` slot. Guard the metatable identity and its
+        -- __index target explicitly; the member loop above then repairs mutations inside that table.
+        if trustedStringMetatable and trustedType(trustedGetMetatable) == 'function' then
+            local mtOk, currentMt = trustedPcall(trustedGetMetatable, '')
+            if mtOk and currentMt ~= trustedStringMetatable and trustedType(trustedDebugSetMetatable) == 'function' then
+                trustedPcall(trustedDebugSetMetatable, '', trustedStringMetatable)
+                if reportTamper then reportTamper('string-metatable', 'identity') end
+            end
+            if trustedRawget(trustedStringMetatable, '__index') ~= trustedStringMetatableIndex then
+                trustedRawset(trustedStringMetatable, '__index', trustedStringMetatableIndex)
+                if reportTamper then reportTamper('string-metatable', '__index') end
+            end
+        end
         if trustedRawget(trustedWailsTable, 'Native') ~= Native then
             trustedRawset(trustedWailsTable, 'Native', Native)
             if reportTamper then reportTamper('wails-native-slot', 'Native') end
@@ -436,6 +469,7 @@ Native.CreateThread(function()
             Native.setmetatable(trustedWailsTable, wailsMetatable)
             if reportTamper then reportTamper('wails-metatable', 'Wails') end
         end
+        if verifyTrustedPublicClosures then verifyTrustedPublicClosures() end
         flushTamperReport()
     end
 end)
@@ -1015,6 +1049,8 @@ local function initNativeExecValidation()
 
     -- ----- native wrapping -----
     local wrappedNativeWrappers = {}
+    local wrappedCitizenMembers = {}
+    local wrappedDebugMembers = {}
 
     --- Wraps globalEnvironment[name] so every call is validated against the current Lua call stack
     --- before the real native runs. A rejected call is reported (aggregated, see reportTamper
@@ -1183,10 +1219,54 @@ local function initNativeExecValidation()
             return original(...)
         end
 
-        citizenTable[name] = wrapper
+        wrappedCitizenMembers[name] = wrapper
+        trustedRawset(citizenTable, name, wrapper)
     end
 
     protectCitizenNative('InvokeNative')
+
+    -- Upvalue mutation bypasses every public-slot identity check: the function object stays exactly
+    -- the same while debug.setupvalue swaps its private dependencies. Protect the introspection and
+    -- mutation entry points themselves. Wails never legitimately calls these PUBLIC debug members
+    -- (its integrity code holds private references captured above), so this boundary is intentionally
+    -- stricter than the general native validator: only a direct Citizen-internal caller is allowed.
+    -- Injected/resource code is blocked, latched and reported before the debug primitive can run.
+    --
+    -- Updating frozenTableBackings is essential: Wails.Native.debug is a readonly proxy over that
+    -- backing. Leaving the original C function there would hand an attacker the exact bypass again
+    -- even after the public global debug table was wrapped.
+    local function protectDebugFunction(name)
+        local debugTable = originalTableIdentities.debug
+        local debugBacking = frozenTableBackings.debug
+        if trustedType(debugTable) ~= 'table' or trustedType(debugBacking) ~= 'table' then return end
+        local original = trustedRawget(debugTable, name)
+        if trustedType(original) ~= 'function' then return end
+
+        local wrapper = function(...)
+            local caller = trustedDebugGetInfo(2, 'S')
+            local callerSource = caller and caller.short_src
+            if trustedType(callerSource) == 'string'
+                and trustedStringSub(callerSource, 1, CITIZEN_PREFIX_LEN) == CITIZEN_PREFIX
+            then
+                return original(...)
+            end
+            if reportTamper then reportTamper('debug-api', name) end
+            return nil
+        end
+
+        wrappedDebugMembers[name] = wrapper
+        debugBacking[name] = wrapper
+        trustedRawset(debugTable, name, wrapper)
+    end
+
+    local PROTECTED_DEBUG_FUNCTIONS = {
+        'getinfo', 'getupvalue', 'setupvalue', 'upvalueid', 'upvaluejoin',
+        'getlocal', 'setlocal', 'sethook', 'gethook', 'getregistry',
+        'getmetatable', 'setmetatable', 'getuservalue', 'setuservalue', 'debug',
+    }
+    for i = 1, #PROTECTED_DEBUG_FUNCTIONS do
+        protectDebugFunction(PROTECTED_DEBUG_FUNCTIONS[i])
+    end
 
     -- Cheap safety valve for siteValidityCache/activeLinesCache (see their declaration above for
     -- why unbounded growth isn't realistically reachable here - this is defense-in-depth, not a
@@ -1214,6 +1294,28 @@ local function initNativeExecValidation()
                     if reportTamper then reportTamper('native-exec-shadow', name) end
                 end
             end
+            local citizenTable = nativeSnapshot.Citizen
+            if trustedType(citizenTable) == 'table' then
+                if trustedRawget(globalEnvironment, 'Citizen') ~= citizenTable then
+                    trustedRawset(globalEnvironment, 'Citizen', citizenTable)
+                    if reportTamper then reportTamper('global-library-slot', 'Citizen') end
+                end
+                for name, wrapper in trustedPairs(wrappedCitizenMembers) do
+                    if trustedRawget(citizenTable, name) ~= wrapper then
+                        trustedRawset(citizenTable, name, wrapper)
+                        if reportTamper then reportTamper('citizen-member-shadow', name) end
+                    end
+                end
+            end
+            local debugTable = originalTableIdentities.debug
+            if trustedType(debugTable) == 'table' then
+                for name, wrapper in trustedPairs(wrappedDebugMembers) do
+                    if trustedRawget(debugTable, name) ~= wrapper then
+                        trustedRawset(debugTable, name, wrapper)
+                        if reportTamper then reportTamper('debug-member-shadow', name) end
+                    end
+                end
+            end
             clearCacheIfOversized(siteValidityCache)
             clearCacheIfOversized(activeLinesCache)
             flushTamperReport()
@@ -1229,6 +1331,7 @@ initNativeExecValidation()
 
 trustedWailsTable.SessionToken = nil
 local sessionToken = nil -- private copy; rawset(Wails, 'SessionToken', ...) cannot desynchronise reporting
+local trustedSessionToken = nil -- separate cell used to repair debug.setupvalue(sessionToken = nil)
 
 -- detectionConfig is the actual source of truth IsEnabled reads from - never exposed directly on
 -- any public table, so no amount of tampering with Wails.DetectionConfig (replace the slot, mutate
@@ -1237,6 +1340,15 @@ local sessionToken = nil -- private copy; rawset(Wails, 'SessionToken', ...) can
 -- that wants to display/introspect the config - writes to it are dropped and reported as tamper,
 -- reads pass through to the real table. wails:init (below) is the only legitimate writer.
 local detectionConfig = {} -- nothing enabled until the server relays real config via wails:init
+local trustedDetectionConfig = detectionConfig
+local trustedDetectionConfigSnapshot = {}
+
+local function updateDetectionConfigBaseline(config)
+    local snapshot = {}
+    for key, value in trustedNext, config do snapshot[key] = value end
+    trustedDetectionConfig = config
+    trustedDetectionConfigSnapshot = snapshot
+end
 
 local function makeReadonlyConfigView(source)
     return Native.setmetatable({}, {
@@ -1286,6 +1398,7 @@ local function secureSend(messageType, payload, priority, lane)
     })
     return true
 end
+local trustedSecureSend = secureSend -- separate upvalue cell for closure-integrity repair
 
 local transportBacking = { Send = secureSend }
 local Transport = Native.setmetatable({}, {
@@ -1743,11 +1856,13 @@ Native.RegisterNetEvent('wails:init')
 Native.AddEventHandler('wails:init', function(token, config, transportConfigJson, heartbeatKeyBatchJson)
     if Native.type(token) ~= 'string' or #token ~= 32 then return end
     sessionToken = token
+    trustedSessionToken = token
     trustedWailsTable.SessionToken = token
     -- Real config lands in the private local; the public slot only ever gets a fresh readonly
     -- view over it. wails:init can legitimately fire more than once (reconnect, config push),
     -- which is exactly why DetectionConfig isn't in protectedWailsSlots - see its declaration.
     detectionConfig = Native.type(config) == 'table' and config or {}
+    updateDetectionConfigBaseline(detectionConfig)
     trustedWailsTable.DetectionConfig = makeReadonlyConfigView(detectionConfig)
     trustedDetectionConfigView = trustedWailsTable.DetectionConfig
     if not installTransportConfig(transportConfigJson) and reportTamper then
@@ -1827,22 +1942,129 @@ end)
 -- above only clears a rawset(Transport, "Send", noop) shadow once every
 -- NATIVE_SLOT_GUARD_INTERVAL_MS (1000ms) - an attacker who sets the shadow, waits for exactly this
 -- call to route through it, then clears the shadow again before the next tick would silently eat
--- every detection report and never show up as a lasting mismatch. secureSend is a plain local Lua
--- function; there is no way to shadow or replace it from outside this closure at the Lua level.
-function trustedWailsTable.Report(detectionType, reason)
+-- every detection report and never show up as a lasting mismatch. Ordinary table/global shadowing
+-- cannot touch secureSend; the debug-upvalue path is separately blocked and repaired below.
+local trustedReportBody = function(detectionType, reason)
     if not sessionToken then return end
     secureSend('detection_report', { detectionType = detectionType, reason = reason }, 'critical')
 end
+trustedWailsTable.Report = LPH_NO_UPVALUES(trustedReportBody)
 trustedReport = trustedWailsTable.Report
 
 --- Detections should check this before running their loop body, so a Panel-side toggle
 --- (delivered at auth handshake) actually disables them without a resource restart.
 -- Reads the private detectionConfig, never trustedWailsTable.DetectionConfig - see that variable's
 -- declaration for why the public slot can never be trusted for this, even fully replaced.
-function trustedWailsTable.IsEnabled(detectionType)
+local trustedIsEnabledBody = function(detectionType)
     return detectionConfig[detectionType] == true
 end
+trustedWailsTable.IsEnabled = LPH_NO_UPVALUES(trustedIsEnabledBody)
 trustedIsEnabled = trustedWailsTable.IsEnabled
+
+-- Public function identity alone is insufficient: debug.setupvalue can rewrite a closure while
+-- leaving `before == Wails.Report` true. LPH_NO_UPVALUES removes the sensitive upvalues from the
+-- public Luraph functions; this runtime verifier additionally repairs the development fallback,
+-- the private bodies and their mutable state if a pre-captured debug primitive bypasses the public
+-- debug wrappers above.
+local function captureStableUpvalues(fn)
+    local baseline = {}
+    if trustedType(trustedDebugGetUpvalue) ~= 'function' then return baseline end
+    for i = 1, 30 do
+        local name, value = trustedDebugGetUpvalue(fn, i)
+        if not name then break end
+        baseline[i] = { name = name, value = value }
+    end
+    return baseline
+end
+
+local publicClosureBaselines = {
+    { label = 'Report', fn = trustedReport, upvalues = captureStableUpvalues(trustedReport) },
+    { label = 'IsEnabled', fn = trustedIsEnabled, upvalues = captureStableUpvalues(trustedIsEnabled) },
+}
+
+local function restoreNamedUpvalue(fn, functionName, targetName, expectedValue)
+    if trustedType(trustedDebugGetUpvalue) ~= 'function'
+        or trustedType(trustedDebugSetupvalue) ~= 'function'
+    then
+        return
+    end
+    for i = 1, 30 do
+        local name, value = trustedDebugGetUpvalue(fn, i)
+        if not name then return end
+        if name == targetName then
+            if value ~= expectedValue then
+                trustedDebugSetupvalue(fn, i, expectedValue)
+                if reportTamper then reportTamper('closure-upvalue', functionName .. '.' .. targetName) end
+            end
+            return
+        end
+    end
+end
+
+verifyTrustedPublicClosures = function()
+    -- Repair shared lexical cells first. setupvalue on either private body updates the same cell
+    -- every other Wails closure sees, which is why comparing only the public function is useless.
+    if sessionToken ~= trustedSessionToken then
+        sessionToken = trustedSessionToken
+        if reportTamper then reportTamper('closure-upvalue', 'Report.sessionToken') end
+    end
+    if secureSend ~= trustedSecureSend then
+        secureSend = trustedSecureSend
+        if reportTamper then reportTamper('closure-upvalue', 'Report.secureSend') end
+    end
+    if detectionConfig ~= trustedDetectionConfig then
+        detectionConfig = trustedDetectionConfig
+        if reportTamper then reportTamper('closure-upvalue', 'IsEnabled.detectionConfig') end
+    end
+
+    restoreNamedUpvalue(trustedReportBody, 'Report', 'sessionToken', trustedSessionToken)
+    restoreNamedUpvalue(trustedReportBody, 'Report', 'secureSend', trustedSecureSend)
+    restoreNamedUpvalue(trustedIsEnabledBody, 'IsEnabled', 'detectionConfig', trustedDetectionConfig)
+
+    -- Restore in-place edits such as `for k in pairs(config) do config[k] = false end`.
+    for key, expected in trustedNext, trustedDetectionConfigSnapshot do
+        if trustedRawget(trustedDetectionConfig, key) ~= expected then
+            trustedRawset(trustedDetectionConfig, key, expected)
+            if reportTamper then reportTamper('detection-config-upvalue', Native.tostring(key)) end
+        end
+    end
+    for key in trustedNext, trustedDetectionConfig do
+        if trustedRawget(trustedDetectionConfigSnapshot, key) == nil then
+            trustedRawset(trustedDetectionConfig, key, nil)
+            if reportTamper then reportTamper('detection-config-upvalue', Native.tostring(key)) end
+        end
+    end
+
+    -- The un-obfuscated LPH_NO_UPVALUES fallback is a one-upvalue forwarding closure. Keep that
+    -- forwarding target immutable too; real Luraph output normally exposes no corresponding cell.
+    if trustedType(trustedDebugGetUpvalue) == 'function'
+        and trustedType(trustedDebugSetupvalue) == 'function'
+    then
+        for i = 1, #publicClosureBaselines do
+            local closure = publicClosureBaselines[i]
+            for index, expected in trustedNext, closure.upvalues do
+                local currentName, currentValue = trustedDebugGetUpvalue(closure.fn, index)
+                if currentName ~= expected.name or currentValue ~= expected.value then
+                    trustedDebugSetupvalue(closure.fn, index, expected.value)
+                    if reportTamper then
+                        reportTamper('public-closure-upvalue', closure.label .. '.' .. Native.tostring(expected.name))
+                    end
+                end
+            end
+        end
+    end
+
+    -- A hook on this Wails watchdog coroutine is never legitimate. Executor-local hooks are
+    -- blocked at debug.sethook before installation; a hook forced directly onto this coroutine is
+    -- removed here as a second layer.
+    if trustedType(trustedDebugGetHook) == 'function' and trustedType(trustedDebugSetHook) == 'function' then
+        local hookOk, hook = trustedPcall(trustedDebugGetHook)
+        if hookOk and hook ~= nil then
+            trustedPcall(trustedDebugSetHook)
+            if reportTamper then reportTamper('debug-hook', 'wails-watchdog') end
+        end
+    end
+end
 
 -- ----------------------------------------------------------------------------
 -- [3/3] Client WebRTC glue — thin relay between the NUI page (web/ui.js) and the
