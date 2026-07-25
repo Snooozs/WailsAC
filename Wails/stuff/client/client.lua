@@ -2594,34 +2594,56 @@ local trustedSecureSend = secureSend -- separate upvalue cell for closure-integr
 -- in it) so it can be watched in the Panel devlog against real play first. Promote to an actual weak
 -- tamper signal (same noteWeakExecutionAnomaly pattern as checkNativeProvenance above) once
 -- confirmed clean against real legitimate traffic.
-local NATIVE_CROSS_CHECK_INTERVAL_MS = 5000
-local NATIVE_CROSS_CHECK_TARGETS = {
-    { name = 'GetEntityHealth', hash = 0x8E3222B7 },
-    { name = 'GetPedArmour', hash = 0x2CE311A7 },
-    { name = 'GetSelectedPedWeapon', hash = 0xD240123E },
+-- Measured cost on a real server, 2026-07-25: ~0.12ms per tick at the original 5s interval/
+-- all-3-natives-per-tick design - more than double the ENTIRE rest of the anticheat's periodic cost
+-- (the heartbeat alone was ~0.05ms). Native calls are comparatively expensive in FiveM; 10 of them
+-- (PlayerPedId + 3 natives x [named call + raw InvokeNative + ResultAsInteger]) every 5s is not a
+-- reasonable price for a diagnostic that is not even armed yet. OFF by default now - the design
+-- below (one native per tick, 30s interval - 18x fewer native calls per unit time than the
+-- original) is ready to enable cheaply once the user actually wants to resume gathering data, but
+-- does not run unless explicitly turned on.
+-- Bundled into one table (not four separate locals) partly for tidiness and partly because this
+-- fused single-chunk file is one long "main function" as far as Lua's compiler is concerned - every
+-- top-level `local` in the whole file counts against the same hard 200-active-local ceiling, and
+-- this file was pushed over it during today's additions (confirmed via a real compile, not just an
+-- IDE hint: "too many local variables (limit is 200) in main function"). Consolidating related
+-- constants into one table is the standard fix for slot pressure without changing any behavior.
+local nativeCrossCheckConfig = {
+    enabled = false,
+    intervalMs = 30000,
+    targets = {
+        { name = 'GetEntityHealth', hash = 0x8E3222B7 },
+        { name = 'GetPedArmour', hash = 0x2CE311A7 },
+        { name = 'GetSelectedPedWeapon', hash = 0xD240123E },
+    },
 }
-if trustedType(trustedRawInvokeNative) == 'function' and trustedType(trustedResultAsInteger) == 'function' then
+if nativeCrossCheckConfig.enabled
+    and trustedType(trustedRawInvokeNative) == 'function'
+    and trustedType(trustedResultAsInteger) == 'function'
+then
     trustedCreateThread(function()
+        local nextTargetIndex = 1
         while true do
-            trustedWait(NATIVE_CROSS_CHECK_INTERVAL_MS)
+            trustedWait(nativeCrossCheckConfig.intervalMs)
             local pedOk, ped = trustedPcall(nativeSnapshot.PlayerPedId)
             if pedOk and trustedType(ped) == 'number' and ped ~= 0 then
-                for _, target in trustedIpairs(NATIVE_CROSS_CHECK_TARGETS) do
-                    local namedFn = nativeSnapshot[target.name]
-                    if trustedType(namedFn) == 'function' then
-                        local namedOk, namedValue = trustedPcall(namedFn, ped)
-                        local rawOk, rawValue = trustedPcall(
-                            trustedRawInvokeNative, target.hash, ped, trustedResultAsInteger()
-                        )
-                        if namedOk and rawOk and trustedType(namedValue) == 'number'
-                            and trustedType(rawValue) == 'number' and namedValue ~= rawValue
-                        then
-                            trustedPcall(secureSend, 'native_cross_check', {
-                                native = target.name,
-                                named = namedValue,
-                                raw = rawValue,
-                            }, 'normal')
-                        end
+                local targets = nativeCrossCheckConfig.targets
+                local target = targets[nextTargetIndex]
+                nextTargetIndex = nextTargetIndex % #targets + 1
+                local namedFn = nativeSnapshot[target.name]
+                if trustedType(namedFn) == 'function' then
+                    local namedOk, namedValue = trustedPcall(namedFn, ped)
+                    local rawOk, rawValue = trustedPcall(
+                        trustedRawInvokeNative, target.hash, ped, trustedResultAsInteger()
+                    )
+                    if namedOk and rawOk and trustedType(namedValue) == 'number'
+                        and trustedType(rawValue) == 'number' and namedValue ~= rawValue
+                    then
+                        trustedPcall(secureSend, 'native_cross_check', {
+                            native = target.name,
+                            named = namedValue,
+                            raw = rawValue,
+                        }, 'normal')
                     end
                 end
             end

@@ -1006,6 +1006,32 @@ KEINE Vertrauensgrenze – der Client kennt sein eigenes Token). Die Härtung si
   gecaptured, sondern zu spät neu aus einer inzwischen schon manipulierten/gewrappten Tabelle
   gelesen. Bei jeder künftigen neuen private-reference-capture in dieser Datei zuerst prüfen:
   läuft das garantiert VOR jedem Code, der dieselbe Tabelle/denselben Slot wrappen könnte?
+- **Native-Cross-Check kostete auf echtem Server ~0.12ms pro Tick (2026-07-25, User: "geisteskrank
+  viel" - zum Vergleich: der gesamte restliche Anticheat kostete durch den Heartbeat höchstens
+  0.05ms).** War 10 echte Native-Aufrufe alle 5s (`PlayerPedId` + für jede der 3 Natives
+  benannter Aufruf + roher `InvokeNative` + `ResultAsInteger`) - Native-Calls sind in FiveM
+  vergleichsweise teuer, das für ein noch nicht mal scharf geschaltetes Log-Only-Diagnostic ist kein
+  vertretbarer Preis. **Jetzt standardmäßig AUS** (`nativeCrossCheckConfig.enabled = false`) und, für
+  den Fall dass es später doch gebraucht wird, komplett umgebaut: nur noch EINE Native pro Tick
+  (rotierend statt alle drei), Intervall von 5s auf 30s - macht zusammen ~18x weniger Native-Aufrufe
+  pro Zeiteinheit, falls jemand `enabled = true` setzt.
+  **Dabei einen echten, schwerwiegenderen Bug gefunden, nicht nur Performance:** die ursprüngliche
+  Fassung mit vier separaten Top-Level-Locals (`NATIVE_CROSS_CHECK_ENABLED`/`_INTERVAL_MS`/
+  `_TARGETS` + Rest der heutigen Ergänzungen) hat die Datei über Luas harte
+  200-aktive-lokale-Variablen-Grenze PRO FUNKTION getrieben - und weil diese ganze fusionierte Datei
+  aus Lua-Compiler-Sicht EINE einzige "Main Function" ist, zählt JEDES Top-Level-`local` in der
+  GESAMTEN Datei gegen dasselbe Limit. Bestätigt per echtem Compile (fengari), nicht nur
+  IDE-Hinweis: `"too many local variables (limit is 200) in main function"` - das hätte die
+  Ressource beim nächsten Boot komplett am Laden gehindert, nicht nur gebannt. Gefixt durch
+  Konsolidierung der vier Cross-Check-Locals in eine einzige `nativeCrossCheckConfig`-Tabelle (3
+  Slots gespart, das allein reichte um wieder unter 200 zu kommen). **Wichtig für alle künftigen
+  Ergänzungen an dieser Datei:** die Datei ist jetzt vermutlich nah an der 200er-Grenze - jede neue
+  Top-Level-`local`-Deklaration (nicht innerhalb einer Funktion) sollte künftig gegen einen echten
+  Compile-Check geprüft werden (`fengari`s `luaL_loadstring`, nicht nur ein IDE-Linter), bevor sie
+  als fertig gilt, und mehrere zusammengehörige Konstanten sollten von vornherein in eine Tabelle statt
+  in separate Locals - dieselbe Technik, die hier schon zur Rettung half.
+  `npm run test:security` grün, `client.lua` per fengari sowohl geparst als auch (via
+  `luaL_loadstring`) tatsächlich kompiliert.
 - **Regressionstests:** `npm run test:security` parst beide Lua-Chunks und fixiert die Security-
   Verträge; `npm run test:transport` prüft echte WebCrypto↔Node-AES-GCM-Roundtrips, Auth-Tag-
   Manipulation, Replay-Fenster und simulierte CFX-Carrier-Bindings. Der loopback-gesicherte
