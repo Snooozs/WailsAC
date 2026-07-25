@@ -430,6 +430,18 @@ local PRIVATE_NATIVE_KEYS = {
     newproxy = true,
     DuplicateFunctionReference = true,
     CreateThreadOld = true,
+
+    -- Destructive/control natives are needed only by Wails' private call-gate (if at all),
+    -- never by user-authored detections through the public Wails.Native proxy. Keeping these
+    -- out of the proxy closes a same-environment executor's direct write/delete foothold.
+    QuitGame = true,
+    ToggleUsePickupsForPlayer = true,
+    DisableVehicleWeapon = true,
+    SetEntityAsMissionEntity = true,
+    DeleteVehicle = true,
+    DeleteObject = true,
+    DeletePed = true,
+    RemoveWeaponFromPed = true,
 }
 
 local function readonlyPublicNativePairs(source)
@@ -839,6 +851,7 @@ local pendingTamperSet = {}
 local pendingDetectionReports = {}
 local pendingDetectionReportSet = {}
 local pendingDetectionReportSequence = 0
+local liveStateCounter = 0
 
 reportTamper = function(context, key)
     local contextOk, contextText = Trusted.pcall(Trusted.tostring, context)
@@ -3214,23 +3227,14 @@ end)
 -- faster. See server.lua's CLIENT_HEARTBEAT_MISS_THRESHOLD_MS/CLIENT_HEARTBEAT_CHECK_INTERVAL_MS
 -- and ingress.js's HEARTBEAT_KEY_*_BATCH_SIZE, which are all scaled together with this value.
 local HEARTBEAT_SEND_INTERVAL_MS = 2000
--- Request more keys once fewer than this many unused ones remain ahead of the current counter -
--- comfortably before HEARTBEAT_KEY_REFILL_BATCH_SIZE (ingress.js) would actually run out, since a
--- round trip over the already-open secure transport is effectively instant. Scaled with
--- HEARTBEAT_SEND_INTERVAL_MS to keep the same ~120s real-time buffer as before (24 * 5000ms).
-local HEARTBEAT_KEY_REFILL_THRESHOLD = 60
--- If a refill request's response never arrives (lost secure-transport frame, momentary
--- state.ready=false server-side, etc.), heartbeatRefillInFlight must not stay true forever - that
--- would permanently stop this client from ever asking again, silently exhausting the batch and
--- eventually reading as a stopped heartbeat (kick, or a ban if ping stays healthy) purely because
--- one message got lost, not because of any actual tampering. A round trip over the already-open
--- secure transport is normally near-instant, so this is a generous grace period, not a tight retry.
-local HEARTBEAT_KEY_REFILL_RETRY_MS = 10000
+-- The server pushes a refill directly over an authoritative server->client net event once the
+-- authenticated heartbeat reaches the low-water mark. Heartbeat keys never travel through the NUI
+-- AES/WebCrypto channel: that page is intentionally treated as a presentation/transport layer,
+-- not as a place where one-time heartbeat secrets may be exposed.
+local HEARTBEAT_KEY_REFILL_EVENT = 'wails:heartbeat:key-refill'
 local heartbeatKeyBatch = {} -- [i] = raw 32-byte one-time key; index (counter - heartbeatBatchStartCounter)
 local heartbeatBatchStartCounter = 0
 local heartbeatSessionFingerprint = nil -- first key ever seen this session; nil until wails:init's first real batch
-local heartbeatRefillInFlight = false
-local heartbeatRefillRequestedAt = 0
 local heartbeatCounter = 0
 local heartbeatThreadStarted = false
 
@@ -3245,8 +3249,8 @@ local function hexToBytes(hex)
     return Trusted.table.concat(parts)
 end
 
--- Decodes and validates a JSON array of hex-encoded 32-byte keys (from wails:init or a
--- heartbeat_key_batch refill push) - nil (not a partial array) on any malformed entry, matching
+-- Decodes and validates a JSON array of hex-encoded 32-byte keys (from wails:init or the
+-- authoritative server heartbeat-refill event) - nil (not a partial array) on any malformed entry, matching
 -- server.lua's decodeHeartbeatKeyBatchJson: a batch that's half-decodable is not safely usable.
 local function decodeHeartbeatKeyBatch(keys)
     if Trusted.type(keys) ~= 'table' or #keys == 0 then return nil end
@@ -3457,26 +3461,15 @@ local function ensureHeartbeatThreadStarted()
                 -- exact finding: count preserves escalation context; the reason makes a heartbeat-
                 -- first ban diagnosable even when the static aggregate event loses the race.
                 local tamperCount = #latchedTamperFindings
-                local plaintext = 'v2|'
+                local plaintext = 'v3|'
                     .. Trusted.tostring(heartbeatCounter)
                     .. '|' .. Trusted.tostring(tamperCount)
                     .. '|' .. heartbeatTamperReason()
                     .. '|' .. heartbeatDetectionReportWitness()
+                    .. '|' .. Trusted.tostring(liveStateCounter)
                 local tag = poly1305Mac(plaintext, key)
                 Trusted.pcall(zumserver, 'machmaldieseseinedingoderso', plaintext, tag)
 
-                -- Ask for more well before actually running out - see the constant's own comment.
-                -- Also re-asks if a previous request has been in flight too long without its
-                -- response ever landing (see HEARTBEAT_KEY_REFILL_RETRY_MS's own comment) - a lost
-                -- refill response must not permanently stop this client from ever asking again.
-                local remaining = #heartbeatKeyBatch - keyIndex
-                local refillStale = heartbeatRefillInFlight
-                    and (readClientTimer() - heartbeatRefillRequestedAt) > HEARTBEAT_KEY_REFILL_RETRY_MS
-                if remaining < HEARTBEAT_KEY_REFILL_THRESHOLD and (not heartbeatRefillInFlight or refillStale) then
-                    heartbeatRefillInFlight = true
-                    heartbeatRefillRequestedAt = readClientTimer()
-                    secureSend('heartbeat_key_request', {}, 'critical')
-                end
             end
             -- If key is nil (batch exhausted and a refill hasn't landed yet), this tick is simply
             -- skipped - heartbeatCounter is NOT advanced, so the next successful send just needs to
@@ -3489,15 +3482,20 @@ local function ensureHeartbeatThreadStarted()
     end)
 end
 
-secureControlHandlers.heartbeat_key_batch = function(data)
-    local decodedKeys = decodeHeartbeatKeyBatch(data.keys)
-    if not decodedKeys then return false, 'invalid_heartbeat_key_batch' end
+-- Key refills deliberately bypass the NUI/AES control route. That page receives plaintext control
+-- payloads after WebCrypto decryption, so placing one-time heartbeat keys there would let a local
+-- NUI/executor path harvest fresh keys and forge an arbitrary higher counter. The reserved source
+-- check below accepts only the actual server net-event sender (65535).
+internalRegisterNetEvent(internalApiCapability, HEARTBEAT_KEY_REFILL_EVENT)
+internalAddEventHandler(internalApiCapability, HEARTBEAT_KEY_REFILL_EVENT, function(refillJson)
+    if not isAuthoritativeServerEvent('heartbeat-key-refill') then return end
+    local decodeOk, hexKeys = Trusted.pcall(Trusted.json.decode, refillJson)
+    local decodedKeys = (decodeOk and Trusted.type(hexKeys) == 'table') and decodeHeartbeatKeyBatch(hexKeys) or nil
+    if not decodedKeys then return end
     for i = 1, #decodedKeys do
         heartbeatKeyBatch[#heartbeatKeyBatch + 1] = decodedKeys[i]
     end
-    heartbeatRefillInFlight = false
-    return true
-end
+end)
 
 secureControlHandlers.detection_report_ack = function(data)
     if Trusted.type(data) ~= 'table' then return false, 'invalid_detection_report_ack' end
@@ -3551,14 +3549,13 @@ internalAddEventHandler(internalApiCapability, 'wails:init', function(token, con
     -- resetting on every fire raced against the already-running heartbeat thread: a heartbeat
     -- accepted between two same-batch wails:init fires got rejected as a replay the moment the
     -- second reset landed after it. See server.lua's mirrored fix for the full timeline, and
-    -- secureControlHandlers.heartbeat_key_batch above for the SEPARATE append-only refill path
-    -- (which must never re-trigger this reset).
+    -- the separate append-only server heartbeat-refill event above (which must never re-trigger
+    -- this reset).
     if heartbeatSessionFingerprint ~= decodedKeys[1] then
         heartbeatKeyBatch = decodedKeys
         heartbeatBatchStartCounter = 0
         heartbeatCounter = 0
         heartbeatSessionFingerprint = decodedKeys[1]
-        heartbeatRefillInFlight = false
     end
     ensureHeartbeatThreadStarted()
 end)
@@ -3583,7 +3580,9 @@ Trusted.Citizen.CreateThread(function()
             Trusted.pcall(function()
                 local ped = protectedDynamicFunctions.PlayerPedId()
                 local weaponHash = protectedDynamicFunctions.GetSelectedPedWeapon(ped)
+                local nextLiveStateCounter = liveStateCounter + 1
                 local state = {
+                    luaCounter = Trusted.tostring(nextLiveStateCounter),
                     speed = protectedDynamicFunctions.GetEntitySpeed(ped),
                     weapon = Trusted.tostring(weaponHash),
                     ammo = protectedDynamicFunctions.GetAmmoInPedWeapon(ped, weaponHash),
@@ -3599,7 +3598,9 @@ Trusted.Citizen.CreateThread(function()
                         }
                     end
                 end
-                secureSend('live_state', state, 'normal')
+                if secureSend('live_state', state, 'normal') then
+                    liveStateCounter = nextLiveStateCounter
+                end
             end)
         end
     end
@@ -3608,6 +3609,10 @@ end)
 --- Reports a confirmed detection to the server for validation + banning.
 --- @param detectionType string one of the categories from CLAUDE.md (e.g. "Teleport", "NoClip")
 --- @param reason string human-readable reason shown in the Panel's ban list
+-- The public Wails.Report slot below remains a compatibility surface for older user snippets.
+-- Detection code embedded in this fused chunk must call the private `reportDetection` alias
+-- instead: a same-environment executor can temporarily rawset an existing public table field
+-- before the 1s watchdog gets a chance to restore it, while it cannot reach this lexical closure.
 -- Calls the private secureSend directly, NOT Transport.Send/Wails.Transport.Send. The watchdog
 -- above only clears a rawset(Transport, "Send", noop) shadow once every
 -- NATIVE_SLOT_GUARD_INTERVAL_MS (1000ms) - an attacker who sets the shadow, waits for exactly this
@@ -3626,6 +3631,7 @@ end
 -- upvalue baseline/recovery below, which works on the actual target runtime.
 trustedWailsTable.Report = trustedReportBody
 trustedReport = trustedWailsTable.Report
+local reportDetection = trustedReportBody
 
 --- Detections should check this before running their loop body, so a Panel-side toggle
 --- (delivered at auth handshake) actually disables them without a resource restart.
@@ -3636,6 +3642,7 @@ local trustedIsEnabledBody = function(detectionType)
 end
 trustedWailsTable.IsEnabled = trustedIsEnabledBody
 trustedIsEnabled = trustedWailsTable.IsEnabled
+local isDetectionEnabled = trustedIsEnabledBody
 
 --- Curated, safety-wrapped helpers safe for future user-authored detections to call directly -
 --- deliberately narrow (2026-07-25 cleanup): this is NOT a general escape hatch onto debug/Citizen.
@@ -4151,141 +4158,141 @@ end
 
 
 --[[
-local function reportNoclip(reason)
-    Wails.Report('AntiNoclip', reason)
+local function reportnoclip(reason)
+    reportDetection('AntiNoclip', reason)
 end
 
-CreateThread(function()
+Wails.Native['CreateThread'](function()
     local uzuinccounter = 0
 
     while true do
-        if not Wails.IsEnabled('AntiNoclip') then
-            Wait(10000)
+        if not isDetectionEnabled('AntiNoclip') then
+            Wails.Native['Wait'](10000)
         else
-            Wait(1000)
-            local ped = Wails.Native.PlayerPedId()
-            local playerId = Wails.Native.PlayerId()
+            Wails.Native['Wait'](1000)
+            local ped = Wails.Native['PlayerPedId']()
+            local playerId = Wails.Native['PlayerId']()
 
-            local weapondamage = Wails.Native.GetWeaponDamageType(Wails.Native.GetSelectedPedWeapon(ped))
-            local vel = Wails.Native.GetEntityVelocity(ped)
-            local entitycoordsdiese = Wails.Native.GetEntityCoords(ped)
+            local weapondamage = Wails.Native['GetWeaponDamageType'](Wails.Native['GetSelectedPedWeapon'](ped))
+            local vel = Wails.Native['GetEntityVelocity'](ped)
+            local entitycoordsdiese = Wails.Native['GetEntityCoords'](ped)
             local universalncwarns = 0
-            local universalnctime = Wails.Native.GetGameTimer()
+            local universalnctime = Wails.Native['GetGameTimer']()
 
-            if Wails.Native.IsPedClimbing(ped)
-                and not Wails.Native.IsPlayerClimbing(playerId)
-                and Wails.Native.GetEntityCollisionDisabled(ped)
-                and not Wails.Native.IsPedInAnyVehicle(ped, false)
+            if Wails.Native['IsPedClimbing'](ped)
+                and not Wails.Native['IsPlayerClimbing'](playerId)
+                and Wails.Native['GetEntityCollisionDisabled'](ped)
+                and not Wails.Native['IsPedInAnyVehicle'](ped, false)
             then
-                reportNoclip("Player tried to use Noclip (V1)")
+                reportnoclip("Player tried to use noclip (V1)")
             end
 
-            local right, forward, up, position = Wails.Native.GetEntityMatrix(ped)
+            local right, forward, up, position = Wails.Native['GetEntityMatrix'](ped)
             if entitycoordsdiese ~= position
-                and #(entitycoordsdiese - Wails.Native.GetFinalRenderedCamCoord()) == 0
-                and Wails.Native.GetFollowPedCamViewMode() ~= 0
+                and #(entitycoordsdiese - Wails.Native['GetFinalRenderedCamCoord']()) == 0
+                and Wails.Native['GetFollowPedCamViewMode']() ~= 0
             then
-                reportNoclip("Player tried to use Noclip (V2)")
+                reportnoclip("Player tried to use noclip (V2)")
             end
 
-            if not Wails.Native.IsEntityInAir(ped)
-                and Wails.Native.IsPedFalling(ped)
-                and not Wails.Native.IsPedRunningRagdollTask(ped)
-                and not Wails.Native.IsPedRagdoll(ped)
+            if not Wails.Native['IsEntityInAir'](ped)
+                and Wails.Native['IsPedFalling'](ped)
+                and not Wails.Native['IsPedRunningRagdollTask'](ped)
+                and not Wails.Native['IsPedRagdoll'](ped)
             then
-                reportNoclip("Player tried to use Noclip (V3)")
+                reportnoclip("Player tried to use noclip (V3)")
             end
 
-            if Wails.Native.IsPedRagdoll(ped)
-                and Wails.Native.GetEntityCollisionDisabled(ped)
-                and Wails.Native.IsPedFalling(ped)
-                and not Wails.Native.IsPedRunningRagdollTask(ped)
+            if Wails.Native['IsPedRagdoll'](ped)
+                and Wails.Native['GetEntityCollisionDisabled'](ped)
+                and Wails.Native['IsPedFalling'](ped)
+                and not Wails.Native['IsPedRunningRagdollTask'](ped)
             then
-                reportNoclip("Player tried to use Noclip (V4)")
+                reportnoclip("Player tried to use noclip (V4)")
             end
 
-            if not Wails.Native.IsEntityInWater(ped) and Wails.Native.IsPedSwimming(ped) then
-                reportNoclip("Player tried to use Noclip (V5)")
+            if not Wails.Native['IsEntityInWater'](ped) and Wails.Native['IsPedSwimming'](ped) then
+                reportnoclip("Player tried to use noclip (V5)")
             end
 
-            if Wails.Native.IsPedFalling(ped) and not Wails.Native.GetIsTaskActive(ped, 423) then
-                reportNoclip("Player tried to use Noclip (V6)")
+            if Wails.Native['IsPedFalling'](ped) and not Wails.Native['GetIsTaskActive'](ped, 423) then
+                reportnoclip("Player tried to use noclip (V6)")
             end
 
-            if Wails.Native.IsPedRagdoll(ped)
-                and Wails.Native.IsPedFalling(ped)
-                and not Wails.Native.IsPedRunningRagdollTask(ped)
-                and Wails.Native.GetEntityCollisionDisabled(ped)
+            if Wails.Native['IsPedRagdoll'](ped)
+                and Wails.Native['IsPedFalling'](ped)
+                and not Wails.Native['IsPedRunningRagdollTask'](ped)
+                and Wails.Native['GetEntityCollisionDisabled'](ped)
             then
-                reportNoclip("Player tried to use Noclip (V7)")
+                reportnoclip("Player tried to use noclip (V7)")
             end
 
-            if Wails.Native.IsPedRagdoll(ped)
-                and Wails.Native.IsPedFalling(ped)
-                and not Wails.Native.IsPedRunningRagdollTask(ped)
+            if Wails.Native['IsPedRagdoll'](ped)
+                and Wails.Native['IsPedFalling'](ped)
+                and not Wails.Native['IsPedRunningRagdollTask'](ped)
             then
-                reportNoclip("Player tried to use Noclip (V8)")
+                reportnoclip("Player tried to use noclip (V8)")
             end
 
-            if Wails.Native.IsPedFalling(ped)
-                and Wails.Native.IsPedOnFoot(ped)
-                and not Wails.Native.IsPedRunningRagdollTask(ped)
-                and not Wails.Native.IsPedRagdoll(ped)
+            if Wails.Native['IsPedFalling'](ped)
+                and Wails.Native['IsPedOnFoot'](ped)
+                and not Wails.Native['IsPedRunningRagdollTask'](ped)
+                and not Wails.Native['IsPedRagdoll'](ped)
                 and vel.z == 0 and vel.y == 0 and vel.x == 0
             then
-                reportNoclip("Player tried to use Noclip (V9)")
+                reportnoclip("Player tried to use noclip (V9)")
             end
 
-            if not Wails.Native.IsEntityInAir(ped)
-                and Wails.Native.IsPedFalling(ped)
-                and Wails.Native.IsPedRunningRagdollTask(ped)
-                and not Wails.Native.IsPedRagdoll(ped)
+            if not Wails.Native['IsEntityInAir'](ped)
+                and Wails.Native['IsPedFalling'](ped)
+                and Wails.Native['IsPedRunningRagdollTask'](ped)
+                and not Wails.Native['IsPedRagdoll'](ped)
             then
                 uzuinccounter = uzuinccounter + 1
             end
 
             if uzuinccounter > 1 then
-                reportNoclip("Player tried to use Noclip (V11)")
+                reportnoclip("Player tried to use noclip (V11)")
             end
 
             if uzuinccounter > 0 then
-                Wait(30000)
+                Wails.Native['Wait'](30000)
                 uzuinccounter = 0
             end
 
-            if Wails.Native.GetEntityHeightAboveGround(ped) > 5
-                and Wails.Native.IsPedOnFoot(ped)
-                and not Wails.Native.IsEntityInWater(ped)
-                and not Wails.Native.IsPedJumping(ped)
-                and not Wails.Native.IsPedFalling(ped)
-                and not Wails.Native.IsPedRagdoll(ped)
-                and not Wails.Native.IsPedRunningRagdollTask(ped)
-                and (Wails.Native.IsPedWalking(ped) or Wails.Native.IsPedRunning(ped))
+            if Wails.Native['GetEntityHeightAboveGround'](ped) > 5
+                and Wails.Native['IsPedOnFoot'](ped)
+                and not Wails.Native['IsEntityInWater'](ped)
+                and not Wails.Native['IsPedJumping'](ped)
+                and not Wails.Native['IsPedFalling'](ped)
+                and not Wails.Native['IsPedRagdoll'](ped)
+                and not Wails.Native['IsPedRunningRagdollTask'](ped)
+                and (Wails.Native['IsPedWalking'](ped) or Wails.Native['IsPedRunning'](ped))
             then
                 if universalncwarns < 3 then
                     if entitycoordsdiese then
-                        Wails.Native.SetEntityCoords(ped, entitycoordsdiese.x, entitycoordsdiese.y, entitycoordsdiese.z, false, false, false, false)
+                        Wails.Native['SetEntityCoords'](ped, entitycoordsdiese.x, entitycoordsdiese.y, entitycoordsdiese.z, false, false, false, false)
                     end
                     universalncwarns = universalncwarns + 1
-                    universalnctime = Wails.Native.GetGameTimer()
-                    if #(Wails.Native.GetEntityCoords(ped) - entitycoordsdiese) > 10 then
-                        reportNoclip("Player tried to use Noclip (V13)")
+                    universalnctime = Wails.Native['GetGameTimer']()
+                    if #(Wails.Native['GetEntityCoords'](ped) - entitycoordsdiese) > 10 then
+                        reportnoclip("Player tried to use noclip (V13)")
                         universalncwarns = 0
                     end
                     if universalncwarns > 2 then
-                        reportNoclip("Player tried to use Noclip (V13)")
+                        reportnoclip("Player tried to use noclip (V13)")
                         universalncwarns = 0
                     end
                 end
             end
 
-            if Wails.Native.GetGameTimer() - universalnctime > 10000 then
+            if Wails.Native['GetGameTimer']() - universalnctime > 10000 then
                 universalncwarns = 0
-                universalnctime = Wails.Native.GetGameTimer()
+                universalnctime = Wails.Native['GetGameTimer']()
             end
 
             if universalncwarns < 1 then
-                entitycoordsdiese = Wails.Native.GetEntityCoords(ped)
+                entitycoordsdiese = Wails.Native['GetEntityCoords'](ped)
             end
         end
     end

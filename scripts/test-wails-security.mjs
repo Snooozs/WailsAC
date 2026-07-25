@@ -534,6 +534,10 @@ assert.match(client, /local trustedDetectionConfigSnapshot = \{\}/);
 assert.match(client, /updateDetectionConfigBaseline\(detectionConfig\)/);
 assert.match(client, /trustedWailsTable\.Report = trustedReportBody/);
 assert.match(client, /trustedWailsTable\.IsEnabled = trustedIsEnabledBody/);
+assert.match(client, /local reportDetection = trustedReportBody/);
+assert.match(client, /local isDetectionEnabled = trustedIsEnabledBody/);
+assert.match(client, /reportDetection\('AntiNoclip', reason\)/);
+assert.match(client, /isDetectionEnabled\('AntiNoclip'\)/);
 assert.doesNotMatch(client, /LPH_NO_UPVALUES\(trusted(?:ReportBody|IsEnabledBody)\)/);
 assert.match(client, /local publicClosureBaselines = \{/);
 assert.match(client, /restoreNamedUpvalue\(trustedReportBody, 'Report', 'sessionToken', trustedSessionToken\)/);
@@ -575,11 +579,14 @@ const initHandler = blockBetween(
   "internalAddEventHandler(internalApiCapability, 'wails:init'",
   "-- Bootstrap recovery is intentionally static",
 );
-assert.match(initHandler, /Trusted\.rawget\(globalEnvironment, 'source'\) ~= 65535/);
-assert.match(initHandler, /reportTamper\('server-event-source', 'wails:init'\)/);
-assert.match(client, /reportTamper\('transport-control', 'local-event'\)/);
+assert.match(client, /local function isAuthoritativeServerEvent\(eventName\)/);
+assert.match(client, /Trusted\.rawget\(globalEnvironment, 'source'\) ~= 65535/);
+assert.match(client, /reportTamper\('server-event-source', eventName\)/);
+assert.match(client, /local getInvokingResource = protectedDynamicFunctions\.GetInvokingResource/);
+assert.match(initHandler, /if not isAuthoritativeServerEvent\('wails:init'\) then/);
+assert.match(client, /isAuthoritativeServerEvent\('transport-control:' \.\. laneName\)/);
 assert.ok(
-  initHandler.indexOf("server-event-source") < initHandler.indexOf("sessionToken = token"),
+  initHandler.indexOf("isAuthoritativeServerEvent('wails:init')") < initHandler.indexOf("sessionToken = token"),
   "a local wails:init must be rejected before it can become the trusted session baseline",
 );
 
@@ -860,7 +867,7 @@ assert.match(client, /local poly1305Mac = LPH_JIT_MAX\(function\(msg, otk\)/);
 assert.match(server, /local poly1305Mac = LPH_JIT_MAX\(function\(msg, otk\)/);
 assert.match(server, /local function heartbeatKeyForCounter\(src, counter\)/);
 assert.match(server, /local index = counter - batch\.startCounter/);
-assert.match(server, /if type\(plaintext\) ~= 'string' or #plaintext == 0 or #plaintext > 256 or type\(tag\) ~= 'string' or #tag ~= 16 then/);
+assert.match(server, /if type\(plaintext\) ~= 'string' or #plaintext == 0 or #plaintext > 512 or type\(tag\) ~= 'string' or #tag ~= 16 then/);
 assert.match(server, /local tagOk, expectedTag = pcall\(poly1305Mac, plaintext, key\)/);
 assert.match(server, /if not tagOk or expectedTag ~= tag then/);
 
@@ -895,16 +902,24 @@ assert.ok(
   "heartbeatCounter = 0 must be gated behind the batch-changed check, not run unconditionally",
 );
 
-// New in the 2026-07-24 redesign: a finite key batch WILL run out during a long session (unlike
-// the old ChaCha20 counter, which could run for centuries) - the client must ask for more well
-// before that happens, over the already-encrypted secure transport, not a new crypto channel.
-assert.match(client, /secureSend\('heartbeat_key_request', \{\}, 'critical'\)/);
-assert.match(client, /secureControlHandlers\.heartbeat_key_batch = function\(data\)/);
-assert.match(client, /heartbeatRefillInFlight = false/);
-assert.match(server, /heartbeat_key_request = function\(src\)/);
-assert.match(server, /local function handleHeartbeatKeyRequest\(src\)/);
+// A finite key batch is replenished server-side once an authenticated heartbeat reaches the
+// low-water mark. Refill material must never travel through the NUI/AES control path: ui.js sees
+// decrypted control payloads and therefore must not become a heartbeat-key oracle.
+assert.doesNotMatch(client, /secureSend\('heartbeat_key_request'/);
+assert.doesNotMatch(client, /secureControlHandlers\.heartbeat_key_batch/);
+assert.doesNotMatch(server, /heartbeat_key_request = function\(src\)/);
+assert.doesNotMatch(server, /local function handleHeartbeatKeyRequest\(src\)/);
 assert.match(server, /ingress\(\):wailsHeartbeatKeyRefill\(src\)/);
-assert.match(server, /sendSecureControl\(src, 'heartbeat_key_batch', \{ keys = hexArray \}\)/);
+assert.match(client, /local HEARTBEAT_KEY_REFILL_EVENT = 'wails:heartbeat:key-refill'/);
+assert.match(client, /internalRegisterNetEvent\(internalApiCapability, HEARTBEAT_KEY_REFILL_EVENT\)/);
+assert.match(client, /isAuthoritativeServerEvent\('heartbeat-key-refill'\)/);
+assert.match(server, /local HEARTBEAT_KEY_REFILL_EVENT = 'wails:heartbeat:key-refill'/);
+assert.match(server, /local function maybeRefillHeartbeatKeys\(src, batch, counter\)/);
+assert.match(server, /TriggerClientEvent\(HEARTBEAT_KEY_REFILL_EVENT, src, refillJson\)/);
+
+// A valid one-time key must not authorize an arbitrary far-future counter. The server derives a
+// time-based jump budget with a small jitter allowance and caps the first packet independently.
+assert.match(server, /local heartbeatLastCounterAt = \{\}/);
 
 // Regression (2026-07-24, confirmed live false ban on join, second root cause): playerJoining must
 // call sendClientInit with rotateToken=false, not true. GetPlayers() includes a connecting player
@@ -926,6 +941,11 @@ const heartbeatEventHandler = blockBetween(
   "AddEventHandler('machmaldieseseinedingoderso', function(plaintext, tag)",
   "-- A total heartbeat loss stays reconnect-only unless the encrypted live_state carrier independently",
 );
+assert.match(heartbeatEventHandler, /local counterAdvance = counter - lastCounter/);
+assert.match(heartbeatEventHandler, /local maxCounterAdvance = HEARTBEAT_COUNTER_INITIAL_MAX/);
+assert.match(heartbeatEventHandler, /if counterAdvance > maxCounterAdvance then/);
+assert.match(heartbeatEventHandler, /Client heartbeat counter jumped by %d \(max %d\)/);
+assert.match(heartbeatEventHandler, /heartbeatLastCounterAt\[src\] = acceptedTimer/);
 assert.match(heartbeatEventHandler, /if not sessionTokens\[src\] then return end/);
 assert.match(heartbeatEventHandler, /if not allowRequest\(src, 'heartbeat'\) then return end/);
 assert.match(server, /heartbeat = \{ burst = 15, window = 10000 \}/);
@@ -939,7 +959,12 @@ assert.match(heartbeatEventHandler, /heartbeatWebrtcProbes\[src\] = nil/);
 assert.match(heartbeatEventHandler, /if noteAcceptedHeartbeat\(src, acceptedAt\) then/);
 assert.match(heartbeatEventHandler, /Two valid client heartbeats arrived after the authenticated live-state channel went stale/);
 assert.match(heartbeatEventHandler, /reportAndBanPlayer\(\s*src,\s*'AntiCheatTamper'/);
+assert.match(heartbeatEventHandler, /plaintext:match\('\^v3\|\(%d\+\)\|\(%d\+\)\|\(\[\^\|\]\*\)\|\(\[\^\|\]\*\)\|\(%d\+\)\$'\)/);
 assert.match(heartbeatEventHandler, /plaintext:match\('\^\(%d\+\):\(%d\+\):\(\.\+\)\$'\)/);
+assert.match(heartbeatEventHandler, /local liveStateCounter = liveStateCounterPart and tonumber\(liveStateCounterPart\) or nil/);
+assert.match(heartbeatEventHandler, /heartbeatLiveStateCounters\[src\] = liveStateCounter/);
+assert.match(heartbeatEventHandler, /acceptedLiveStateCounter > liveStateCounter \+ LIVE_STATE_HEARTBEAT_COUNTER_SLACK/);
+assert.match(heartbeatEventHandler, /Encrypted live_state advanced without matching authenticated Lua heartbeat witness/);
 assert.match(heartbeatEventHandler, /tamperFinding:find\(/);
 assert.match(heartbeatEventHandler, /if tamperCount > 0 then/);
 assert.match(heartbeatEventHandler, /'Client heartbeat tamper finding: %s \(%d finding\(s\) latched\)'/);
@@ -1027,6 +1052,18 @@ const secureLiveStateHandler = blockBetween(
   "local function handleSecureLiveState(src, data)",
   "secureMessageHandlers.live_state = handleSecureLiveState",
 );
+assert.match(client, /local liveStateCounter = 0/);
+assert.match(client, /local plaintext = 'v3\|'/);
+assert.match(client, /\.\. '\|' \.\. Trusted\.tostring\(liveStateCounter\)/);
+assert.match(client, /local nextLiveStateCounter = liveStateCounter \+ 1/);
+assert.match(client, /luaCounter = Trusted\.tostring\(nextLiveStateCounter\)/);
+assert.match(client, /if secureSend\('live_state', state, 'normal'\) then\s*liveStateCounter = nextLiveStateCounter/);
+assert.match(server, /local heartbeatLiveStateCounters = \{\}/);
+assert.match(server, /local secureLiveStateCounters = \{\}/);
+assert.match(server, /local LIVE_STATE_HEARTBEAT_COUNTER_SLACK = 8/);
+assert.match(secureLiveStateHandler, /local luaCounter = type\(data\) == 'table' and data\.luaCounter or nil/);
+assert.match(secureLiveStateHandler, /luaCounter <= lastLuaCounter/);
+assert.match(secureLiveStateHandler, /secureLiveStateCounters\[src\] = luaCounter/);
 assert.match(secureLiveStateHandler, /clientLiveState\[src\] = state/);
 assert.match(secureLiveStateHandler, /noteAcceptedLiveState\(src, os\.time\(\) \* 1000\)/);
 assert.match(server, /local CROSS_CHANNEL_REQUIRED_SUCCESSES = 2/);
@@ -1057,16 +1094,9 @@ assert.ok(
 );
 assert.match(server, /heartbeatMissPending\[src\] = nil/);
 
-// Refill request must not stay "in flight" forever if its response is lost - see
-// HEARTBEAT_KEY_REFILL_RETRY_MS's own comment for why a stuck flag is a real false-ban vector.
-assert.match(client, /local HEARTBEAT_KEY_REFILL_RETRY_MS = 10000/);
-assert.match(client, /local heartbeatRefillRequestedAt = 0/);
-assert.match(
-  client,
-  /local refillStale = heartbeatRefillInFlight\s*\n\s*and \(readClientTimer\(\) - heartbeatRefillRequestedAt\) > HEARTBEAT_KEY_REFILL_RETRY_MS/,
-);
-assert.match(client, /\(not heartbeatRefillInFlight or refillStale\)/);
-assert.match(client, /heartbeatRefillRequestedAt = readClientTimer\(\)/);
+// Refill is now server-driven and does not expose a retry/request state to the NUI route.
+assert.doesNotMatch(client, /heartbeatRefillInFlight/);
+assert.doesNotMatch(client, /heartbeatRefillRequestedAt/);
 
 // secureSend, not Transport.Send/Wails.Transport.Send (changed 2026-07-22) - a rawset(Transport,
 // "Send", noop) shadow only gets cleared once per watchdog tick (NATIVE_SLOT_GUARD_INTERVAL_MS),
@@ -1141,9 +1171,8 @@ assert.match(server, /RegisterNetEvent\('machmaldieseseinedingoderso'\)/);
 assert.match(client, /local zumserver = trustedTriggerServerEvent/);
 assert.match(client, /Trusted\.pcall\(zumserver, 'machmaldieseseinedingoderso'/);
 
-// wails:init remains the only static server->client bootstrap event. Evidence, WebRTC, native
-// watch and the (differently-authenticated) heartbeat above all avoid the S2C challenge/response
-// pattern the transport carriers otherwise use.
+// wails:init remains the only literal bootstrap event name. The heartbeat refill uses a dedicated
+// constant-backed server->client event and is independently source-checked on the client.
 const staticServerToClientEvents = [...server.matchAll(/TriggerClientEvent\('([^']+)'/g)].map((match) => match[1]);
 assert.deepEqual(staticServerToClientEvents, ["wails:init"]);
 const staticClientRegistrations = [
@@ -1153,7 +1182,6 @@ assert.deepEqual(staticClientRegistrations, ["wails:init"]);
 for (const controlKind of [
   "evidence_capture", "webrtc_start_stream", "webrtc_offer",
   "webrtc_ice_candidate", "webrtc_stop_stream", "native_watch_set_enabled",
-  "heartbeat_key_batch",
 ]) {
   assert.match(server, new RegExp(`['"]${controlKind}['"]`));
   assert.match(client, new RegExp(`secureControlHandlers\\.${controlKind}`));

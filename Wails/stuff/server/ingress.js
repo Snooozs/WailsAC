@@ -950,12 +950,10 @@ const WailsTransportV2 = (() => {
         const session = getOrCreateSession(Number(sourceValue));
         return session ? JSON.stringify(session.heartbeatKeyBatch.map((k) => k.toString('hex'))) : null;
     });
-    // Called only when server.lua's client explicitly signals it is running low (see
-    // heartbeat_key_request in server.lua) - always appends genuinely fresh keys, unlike the
+    // Called by server.lua after an already-authenticated heartbeat reaches the low-water mark -
+    // never by the NUI/AES control route. Always appends genuinely fresh keys, unlike the
     // idempotent initial batch above. Returns only the newly appended keys, not the full history;
-    // both sides simply keep appending to their own array and index into it by
-    // (counter - batch start), so a lost refill push just means the client asks again later - see
-    // server.lua's comment on why this is safe.
+    // server.lua appends the raw keys before sending this JSON directly to the client.
     registerPrivateExport('wailsHeartbeatKeyRefill', (sourceValue) => {
         const session = sessions.get(Number(sourceValue));
         if (!session) return null;

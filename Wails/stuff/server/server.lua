@@ -58,10 +58,14 @@ local transportWatch = {} -- [playerSrc] = server-owned encrypted carrier livene
 -- carrier above; this is its own mechanism with its own keys.
 local heartbeatKeyBatches = {} -- [playerSrc] = { keys = {[i]=raw 32-byte one-time key}, startCounter = N }
 local heartbeatCounters = {} -- [playerSrc] = last accepted strictly-increasing heartbeat counter
+local heartbeatLastCounterAt = {} -- [playerSrc] = GetGameTimer() at the last accepted heartbeat
 local heartbeatLastSeenAt = {} -- [playerSrc] = os.time()*1000 of the last accepted heartbeat
 local heartbeatMissPending = {} -- [playerSrc] = the heartbeatLastSeenAt value seen the first time it crossed the miss threshold - confirms on the next check pass before kicking, see the miss-check loop
 local receivedDetectionReportIds = {} -- [playerSrc] = { ids = {[reportId]=true}, order = {reportId...} } for heartbeat report-block witnesses
 local MAX_RECEIVED_DETECTION_REPORT_IDS = 64
+local heartbeatLiveStateCounters = {} -- [playerSrc] = latest live_state luaCounter claimed by an authenticated heartbeat
+local secureLiveStateCounters = {} -- [playerSrc] = latest live_state luaCounter accepted from the encrypted carrier
+local LIVE_STATE_HEARTBEAT_COUNTER_SLACK = 8 -- tolerate cross-lane/event ordering before treating live_state as synthetic
 -- The authenticated WebRTC probe state remains reserved for the Panel-side diagnostic stream
 -- protocol. It is deliberately NOT opened from the heartbeat timeout path anymore: waiting for a
 -- brand-new browser negotiation would violate the 7-9 second containment deadline. A missing
@@ -86,6 +90,11 @@ local WEBRTC_HEARTBEAT_PROBE_MIN_GAP_MS = 1500
 -- must use the exact same stale-window definition.
 local CLIENT_HEARTBEAT_MISS_THRESHOLD_MS = 4800
 local CLIENT_HEARTBEAT_CHECK_INTERVAL_MS = 2000
+local HEARTBEAT_SEND_INTERVAL_MS = 2000
+local HEARTBEAT_COUNTER_JUMP_SLACK = 4
+local HEARTBEAT_COUNTER_INITIAL_MAX = 8
+local HEARTBEAT_KEY_REFILL_THRESHOLD = 60
+local HEARTBEAT_KEY_REFILL_EVENT = 'wails:heartbeat:key-refill'
 local crossChannelLiveness = {} -- [playerSrc] = per-session authenticated liveness history
 local CROSS_CHANNEL_REQUIRED_SUCCESSES = 2
 local CROSS_CHANNEL_LIVE_STATE_FRESHNESS_MS = 2500 -- live_state is sent every 1s; tolerate one delayed frame
@@ -326,7 +335,7 @@ local RATE_LIMITS = {
     -- Client sends one heartbeat every 2s (~5/10s, lowered from 5s/~2 the same day the crypto got
     -- cheap enough to afford it) - a burst of 15 keeps the same 3x margin for jitter and a rapid
     -- reconnect without opening the door to sustained flooding. Also covers the occasional
-    -- heartbeat_key_request refill message (see handleHeartbeatKeyRequest), which happens far less
+    -- heartbeat processing also covers the occasional server-driven refill, which happens far less
     -- often than a normal heartbeat tick and needs no headroom of its own. Renamed from "transport"
     -- 2026-07-24: this bucket used to also cover the now-removed encrypted challenge/ack cycle
     -- (48/10s, sized for that cadence); the heartbeat is its only consumer left, and it never
@@ -1881,12 +1890,13 @@ local function sendClientInit(src, rotateToken)
         -- actually destroyed (rotateToken branch above). Resetting on every fire raced against the
         -- already-running heartbeat thread: a heartbeat accepted between the two same-batch
         -- wails:init sends got rejected as "replay" the moment the second reset landed after it,
-        -- since the client also restarts its own counter at 0. See heartbeat_key_request further
-        -- below for the SEPARATE append-only path that grows this batch mid-session.
+        -- since the client also restarts its own counter at 0. The server-driven refill below is
+        -- append-only and never resets this batch mid-session.
         local existing = heartbeatKeyBatches[src]
         if not existing or existing.keys[1] ~= decodedKeys[1] then
             heartbeatKeyBatches[src] = { keys = decodedKeys, startCounter = 0 }
             heartbeatCounters[src] = 0
+            heartbeatLastCounterAt[src] = nil
         end
         -- heartbeatLastSeenAt is deliberately NOT seeded here. It must only ever be set by a real
         -- accepted heartbeat (see the event handler below) - seeding it at connect time was exactly
@@ -1898,6 +1908,7 @@ local function sendClientInit(src, rotateToken)
     else
         heartbeatKeyBatches[src] = nil
         heartbeatCounters[src] = nil
+        heartbeatLastCounterAt[src] = nil
         logDev('failed to obtain client heartbeat key batch for ' .. tostring(src))
     end
 
@@ -2079,9 +2090,12 @@ AddEventHandler('playerDropped', function()
     clientLiveState[src] = nil
     heartbeatKeyBatches[src] = nil
     heartbeatCounters[src] = nil
+    heartbeatLastCounterAt[src] = nil
     heartbeatLastSeenAt[src] = nil
     heartbeatMissPending[src] = nil
     receivedDetectionReportIds[src] = nil
+    heartbeatLiveStateCounters[src] = nil
+    secureLiveStateCounters[src] = nil
     heartbeatWebrtcProbes[src] = nil
     crossChannelLiveness[src] = nil
     local pendingCapture = pendingEvidenceCaptures[src]
@@ -2594,39 +2608,42 @@ end
 -- caught in ~4.8s instead of ~12s. The constants are declared with the cross-channel state above
 -- so both liveness directions use this identical threshold.
 
--- Client requests more keys via the encrypted secure-transport 'heartbeat_key_request' message
--- (see secureMessageHandlers further below) well before it actually runs out; this just services
--- that request. Rides the existing 'heartbeat' rate-limit bucket rather than a dedicated one - a
--- refill happens roughly once per HEARTBEAT_KEY_REFILL_BATCH_SIZE*5s (~10 minutes), far under that
--- bucket's headroom, so no new rate-limit surface is needed for it.
-local function handleHeartbeatKeyRequest(src)
-    local batch = heartbeatKeyBatches[src]
+-- Refill is server-driven, never requested through the encrypted NUI control route. The server
+-- appends fresh CSPRNG keys only after an already-authenticated heartbeat reaches the low-water
+-- mark, then sends the exact same JSON directly to the client via a reserved server->client event.
+-- This keeps one-time heartbeat material out of ui.js, where decrypted control payloads are
+-- intentionally visible to the browser by design.
+local function maybeRefillHeartbeatKeys(src, batch, counter)
     if not batch then return end
-    if not allowRequest(src, 'heartbeat') then return end
+    local index = counter - batch.startCounter
+    local remaining = #batch.keys - index
+    if remaining >= HEARTBEAT_KEY_REFILL_THRESHOLD then return end
 
-    local refillJson = ingress():wailsHeartbeatKeyRefill(src)
-    local decodeOk, hexArray = pcall(json.decode, refillJson)
-    if not decodeOk or type(hexArray) ~= 'table' or #hexArray == 0 then
+    -- A failed ingress call must not spin on every 2s heartbeat. This is a retry guard only; the
+    -- client has no refill request path anymore and therefore fails closed if the direct event never
+    -- arrives (its old finite batch eventually stops producing authenticated heartbeats).
+    local now = GetGameTimer()
+    if batch.refillAttemptAt and now - batch.refillAttemptAt < 10000 then return end
+    batch.refillAttemptAt = now
+
+    local callOk, refillJson = pcall(function()
+        return ingress():wailsHeartbeatKeyRefill(src)
+    end)
+    if not callOk or type(refillJson) ~= 'string' then
         logDev('failed to refill heartbeat key batch for ' .. tostring(src))
         return
     end
 
-    local rawKeys = {}
-    for i = 1, #hexArray do
-        local raw = hexToBytesServer(hexArray[i])
-        if not raw or #raw ~= 32 then
-            logDev('malformed heartbeat key refill entry for ' .. tostring(src))
-            return
-        end
-        rawKeys[i] = raw
+    local rawKeys = decodeHeartbeatKeyBatchJson(refillJson)
+    if not rawKeys then
+        logDev('malformed heartbeat key refill entry for ' .. tostring(src))
+        return
     end
     for i = 1, #rawKeys do
         batch.keys[#batch.keys + 1] = rawKeys[i]
     end
 
-    -- Relay the same hex strings ingress.js just generated - the client appends them to its own
-    -- array the same way (see client.lua's secureControlHandlers.heartbeat_key_batch).
-    sendSecureControl(src, 'heartbeat_key_batch', { keys = hexArray })
+    TriggerClientEvent(HEARTBEAT_KEY_REFILL_EVENT, src, refillJson)
 end
 
 local function normalizeDetectionReportId(reportId)
@@ -2707,21 +2724,28 @@ AddEventHandler('machmaldieseseinedingoderso', function(plaintext, tag)
         return
     end
 
+    -- v3: "v3|<counter>|<tamperCount>|<firstFinding>|<oldestPendingReportWitness>|<luaLiveStateCounter>".
     -- v2: "v2|<counter>|<tamperCount>|<firstFinding>|<oldestPendingReportWitness>".
     -- v1 fallback: "<counter>:<tamperCount>:<firstFinding>" for already-running clients during a
     -- resource hot-reload. Parse/shape-check before authentication only to select the one-time key;
     -- nothing is trusted or acted on until the Poly1305 tag matches below.
-    local counterPart, tamperCountPart, tamperFinding, reportWitness
-    counterPart, tamperCountPart, tamperFinding, reportWitness =
-        plaintext:match('^v2|(%d+)|(%d+)|([^|]*)|([^|]*)$')
+    local counterPart, tamperCountPart, tamperFinding, reportWitness, liveStateCounterPart
+    counterPart, tamperCountPart, tamperFinding, reportWitness, liveStateCounterPart =
+        plaintext:match('^v3|(%d+)|(%d+)|([^|]*)|([^|]*)|(%d+)$')
+    if not counterPart then
+        counterPart, tamperCountPart, tamperFinding, reportWitness =
+            plaintext:match('^v2|(%d+)|(%d+)|([^|]*)|([^|]*)$')
+    end
     if not counterPart then
         counterPart, tamperCountPart, tamperFinding = plaintext:match('^(%d+):(%d+):(.+)$')
         reportWitness = '-'
     end
     local counter = tonumber(counterPart)
     local tamperCount = tonumber(tamperCountPart)
+    local liveStateCounter = liveStateCounterPart and tonumber(liveStateCounterPart) or nil
     if not counter
         or not tamperCount
+        or (liveStateCounterPart ~= nil and (not liveStateCounter or liveStateCounter < 0 or liveStateCounter > 1000000000000))
         or tamperCount < 0
         or tamperCount > 16
         or #tamperFinding > 160
@@ -2755,10 +2779,36 @@ AddEventHandler('machmaldieseseinedingoderso', function(plaintext, tag)
         return
     end
 
+    -- A valid one-time key authenticates a counter, but it does not by itself make an arbitrarily
+    -- large jump plausible. Bound the advance by elapsed server time plus a small jitter allowance;
+    -- this closes the old "harvest one fresh key, then jump straight to a far-future counter"
+    -- shortcut without punishing a few ordinary lost/delayed heartbeat packets. The first packet is
+    -- capped separately because there is no prior timestamp to derive a time budget from.
+    local counterAdvance = counter - lastCounter
+    local acceptedTimer = GetGameTimer()
+    local lastCounterAt = heartbeatLastCounterAt[src]
+    local maxCounterAdvance = HEARTBEAT_COUNTER_INITIAL_MAX
+    if lastCounterAt then
+        local elapsed = acceptedTimer - lastCounterAt
+        if elapsed < 0 then elapsed = 0 end -- GetGameTimer wrap/clock anomaly: fail conservative
+        maxCounterAdvance = math.floor(elapsed / HEARTBEAT_SEND_INTERVAL_MS) + HEARTBEAT_COUNTER_JUMP_SLACK
+    end
+    if counterAdvance > maxCounterAdvance then
+        reportAndBanPlayer(
+            src,
+            'AntiCheatTamper',
+            ('Client heartbeat counter jumped by %d (max %d)'):format(counterAdvance, maxCounterAdvance),
+            true
+        )
+        return
+    end
+
     heartbeatCounters[src] = counter
+    heartbeatLastCounterAt[src] = acceptedTimer
     local isFirstHeartbeat = not heartbeatLastSeenAt[src]
     local acceptedAt = os.time() * 1000
     heartbeatLastSeenAt[src] = acceptedAt
+    maybeRefillHeartbeatKeys(src, heartbeatKeyBatches[src], counter)
     -- A real accepted heartbeat always wins over a pending timeout probe. Its browser-side
     -- messages are no longer relevant and can never produce a late ban for an already-recovered
     -- client.
@@ -2772,6 +2822,23 @@ AddEventHandler('machmaldieseseinedingoderso', function(plaintext, tag)
             true
         )
         return
+    end
+
+    if liveStateCounter then
+        heartbeatLiveStateCounters[src] = liveStateCounter
+        local acceptedLiveStateCounter = secureLiveStateCounters[src]
+        if acceptedLiveStateCounter and acceptedLiveStateCounter > liveStateCounter + LIVE_STATE_HEARTBEAT_COUNTER_SLACK then
+            reportAndBanPlayer(
+                src,
+                'AntiCheatTamper',
+                ('Encrypted live_state advanced without matching authenticated Lua heartbeat witness (live_state=%d heartbeat=%d)'):format(
+                    acceptedLiveStateCounter,
+                    liveStateCounter
+                ),
+                true
+            )
+            return
+        end
     end
 
     if not handleHeartbeatDetectionReportWitness(src, reportWitness) then
@@ -3033,9 +3100,6 @@ local secureMessageHandlers = {
     end,
     detection_report = function(src, body)
         handleSecureDetectionReport(src, body)
-    end,
-    heartbeat_key_request = function(src)
-        handleHeartbeatKeyRequest(src)
     end,
     native_cross_check = function(src, body)
         handleNativeCrossCheck(src, body)
@@ -3541,12 +3605,35 @@ local function sanitizeClientLiveState(data)
 end
 
 -- Client telemetry payload values are display-only and separately rate-limited. They are never a
--- trusted input for detections or bans; only the valid AES-GCM frame arrival is recorded as the
--- second liveness channel for the cross-channel check above.
+-- trusted input for detections or bans. A frame only counts as the second liveness channel if it
+-- also carries the Lua-side monotonic counter that the authenticated heartbeat later corroborates;
+-- a NUI-side loop of fresh AES-GCM live_state frames can no longer stand in for the real Lua thread.
 local function handleSecureLiveState(src, data)
     if not allowRequest(src, 'livestate') then return end
+    local luaCounter = type(data) == 'table' and data.luaCounter or nil
+    if type(luaCounter) ~= 'string' or #luaCounter == 0 or #luaCounter > 20 or luaCounter:find('%D') then
+        logDev('ignoring live_state from ' .. tostring(src) .. ': missing lua counter')
+        return
+    end
+    luaCounter = tonumber(luaCounter)
+    if not luaCounter or luaCounter < 1 or luaCounter > 1000000000000 then
+        logDev('ignoring live_state from ' .. tostring(src) .. ': invalid lua counter')
+        return
+    end
+
+    local lastLuaCounter = secureLiveStateCounters[src] or 0
+    if luaCounter <= lastLuaCounter then
+        logDev(('ignoring replayed/out-of-order live_state from %s: %s <= %s'):format(
+            tostring(src),
+            tostring(luaCounter),
+            tostring(lastLuaCounter)
+        ))
+        return
+    end
+
     local state = sanitizeClientLiveState(data)
     if state then
+        secureLiveStateCounters[src] = luaCounter
         clientLiveState[src] = state
         noteAcceptedLiveState(src, os.time() * 1000)
     end
@@ -3693,53 +3780,55 @@ end)
 -- trustworthy signal for a human (or a future Wails.Report-based detection) to act on.
 -- ===========================================================================
 
-local NATIVE_WATCH_CHECK_INTERVAL_MS = 500
-local NATIVE_WATCH_MISMATCH_THRESHOLD_MS = 1000
-local NATIVE_WATCH_MAX_CHANGES_PER_REPORT = 50
-local NATIVE_WATCH_MAX_NATIVE_NAME_LEN = 64
-local NATIVE_WATCH_MAX_STRING_VALUE_LEN = 128
+local nativeWatch = {
+    CHECK_INTERVAL_MS = 500,
+    MISMATCH_THRESHOLD_MS = 1000,
+    MAX_CHANGES_PER_REPORT = 50,
+    MAX_NATIVE_NAME_LEN = 64,
+    MAX_STRING_VALUE_LEN = 128,
+}
 
 -- [serverId] = true while a watch session is active for that player.
-local nativeWatchActive = {}
+nativeWatch.active = {}
 -- [serverId] = { [nativeName] = lastReportedValue } — cache of the client's own latest reports,
 -- read by the cross-check loop below.
-local lastClientReportedValue = {}
+nativeWatch.lastClientValue = {}
 -- [serverId] = { [nativeName] = GetGameTimer() timestamp a disagreement was FIRST observed }.
-local mismatchSince = {}
+nativeWatch.mismatchSince = {}
 -- [serverId] = { [nativeName] = true } once a sustained mismatch has been reported, so it isn't
 -- re-reported every check tick — cleared as soon as the values agree again.
-local mismatchReported = {}
+nativeWatch.mismatchReported = {}
 
 -- The subset of watched natives this server can ALSO read itself via OneSync (single ped arg,
 -- same trust model as readPlayerState). Deliberately small and extensible — only add an entry once
 -- you've confirmed the native is genuinely server-readable under OneSync on this build.
-local CROSS_CHECK_NATIVES = {
+nativeWatch.crossCheckNatives = {
     IsPedInAnyVehicle = function(ped) return IsPedInAnyVehicle(ped, false) end,
     IsPedSwimming = function(ped) return IsPedSwimming(ped) end,
 }
 
-local function stopNativeWatch(serverId)
-    if nativeWatchActive[serverId] then
+function nativeWatch.stop(serverId)
+    if nativeWatch.active[serverId] then
         sendSecureControl(serverId, 'native_watch_set_enabled', { enabled = false })
     end
-    nativeWatchActive[serverId] = nil
-    lastClientReportedValue[serverId] = nil
-    mismatchSince[serverId] = nil
-    mismatchReported[serverId] = nil
+    nativeWatch.active[serverId] = nil
+    nativeWatch.lastClientValue[serverId] = nil
+    nativeWatch.mismatchSince[serverId] = nil
+    nativeWatch.mismatchReported[serverId] = nil
 end
 
-local function startNativeWatch(serverId)
+function nativeWatch.start(serverId)
     if not sendSecureControl(serverId, 'native_watch_set_enabled', { enabled = true }) then
         return false
     end
-    nativeWatchActive[serverId] = true
-    lastClientReportedValue[serverId] = {}
-    mismatchSince[serverId] = {}
-    mismatchReported[serverId] = {}
+    nativeWatch.active[serverId] = true
+    nativeWatch.lastClientValue[serverId] = {}
+    nativeWatch.mismatchSince[serverId] = {}
+    nativeWatch.mismatchReported[serverId] = {}
     return true
 end
 
-local function sendNativeWatchReport(serverId, changes)
+function nativeWatch.sendReport(serverId, changes)
     if not ingress():wailsIsConnected() then return end
     local payload = json.encode({ serverId = serverId, changes = changes })
     local result = callIngress(function(p, requestId)
@@ -3750,10 +3839,10 @@ local function sendNativeWatchReport(serverId, changes)
     end
 end
 
-local function isSimpleScalar(v)
+function nativeWatch.isSimpleScalar(v)
     local t = type(v)
     if t == 'boolean' or t == 'number' or t == 'nil' then return true end
-    if t == 'string' then return #v <= NATIVE_WATCH_MAX_STRING_VALUE_LEN end
+    if t == 'string' then return #v <= nativeWatch.MAX_STRING_VALUE_LEN end
     return false
 end
 
@@ -3761,16 +3850,16 @@ end
 --- trust the shape/size blindly. Caps the array length, restricts `native` to a short plain
 --- string, and restricts `from`/`to` to simple JSON scalars (no nested tables/huge strings). Drops
 --- individual malformed entries rather than rejecting the whole batch.
-local function sanitizeNativeWatchChanges(changes)
+function nativeWatch.sanitizeChanges(changes)
     if type(changes) ~= 'table' then return nil end
     local sanitized = {}
     for i, entry in ipairs(changes) do
-        if i > NATIVE_WATCH_MAX_CHANGES_PER_REPORT then break end
+        if i > nativeWatch.MAX_CHANGES_PER_REPORT then break end
         if type(entry) == 'table'
             and type(entry.native) == 'string'
-            and #entry.native > 0 and #entry.native <= NATIVE_WATCH_MAX_NATIVE_NAME_LEN
-            and isSimpleScalar(entry.from)
-            and isSimpleScalar(entry.to) and entry.to ~= nil
+            and #entry.native > 0 and #entry.native <= nativeWatch.MAX_NATIVE_NAME_LEN
+            and nativeWatch.isSimpleScalar(entry.from)
+            and nativeWatch.isSimpleScalar(entry.to) and entry.to ~= nil
         then
             table.insert(sanitized, { native = entry.native, from = entry.from, to = entry.to })
         end
@@ -3793,21 +3882,21 @@ AddEventHandler('wails:push:player:watchNatives', function(capability, payloadJs
             logDev('watchNatives: target not connected: ' .. tostring(serverId))
             return
         end
-        if startNativeWatch(serverId) then
+        if nativeWatch.start(serverId) then
             logDev('watchNatives: started for ' .. tostring(serverId))
         else
             logDev('watchNatives: secure transport unavailable for ' .. tostring(serverId))
         end
     else
-        stopNativeWatch(serverId)
+        nativeWatch.stop(serverId)
         logDev('watchNatives: stopped for ' .. tostring(serverId))
     end
 end)
 
 -- Client -> this server: periodic batch of native value changes from the watched client's own
 -- local loop (see client.lua). Hardened like any other client-triggered event.
-local function handleSecureNativeWatch(src, body)
-    if not nativeWatchActive[src] then
+function nativeWatch.handleSecure(src, body)
+    if not nativeWatch.active[src] then
         -- Not currently being watched (never started, or already stopped/disconnected) — don't
         -- trust a client's own claim about whether it should be reporting.
         logDev('ignoring native-watch report from ' .. src .. ': not currently watched')
@@ -3818,13 +3907,13 @@ local function handleSecureNativeWatch(src, body)
         return
     end
 
-    local changes = sanitizeNativeWatchChanges(type(body) == 'table' and body.changes or nil)
+    local changes = nativeWatch.sanitizeChanges(type(body) == 'table' and body.changes or nil)
     if not changes or #changes == 0 then
         logDev('native-watch report from ' .. src .. ' had no valid changes after sanitizing')
         return
     end
 
-    local cache = lastClientReportedValue[src]
+    local cache = nativeWatch.lastClientValue[src]
     if cache then
         for _, entry in ipairs(changes) do
             cache[entry.native] = entry.to
@@ -3832,12 +3921,12 @@ local function handleSecureNativeWatch(src, body)
     end
 
     logDev(('native-watch: relaying %d change(s) from %s'):format(#changes, tostring(src)))
-    sendNativeWatchReport(src, changes)
+    nativeWatch.sendReport(src, changes)
 end
-secureMessageHandlers.native_watch = handleSecureNativeWatch
+secureMessageHandlers.native_watch = nativeWatch.handleSecure
 
 AddEventHandler('playerDropped', function()
-    stopNativeWatch(source)
+    nativeWatch.stop(source)
 end)
 
 -- Server-authoritative cross-check loop: compares the watched client's latest self-reported value
@@ -3845,45 +3934,45 @@ end)
 -- sustained (>= NATIVE_WATCH_MISMATCH_THRESHOLD_MS) disagreement exactly once per mismatch episode.
 CreateThread(function()
     while true do
-        Wait(NATIVE_WATCH_CHECK_INTERVAL_MS)
-        for serverId in pairs(nativeWatchActive) do
+        Wait(nativeWatch.CHECK_INTERVAL_MS)
+        for serverId in pairs(nativeWatch.active) do
             local ped = GetPlayerPed(serverId)
             if not ped or ped == 0 or GetPlayerName(serverId) == nil then
-                stopNativeWatch(serverId)
+                nativeWatch.stop(serverId)
             else
-                local clientValues = lastClientReportedValue[serverId]
+                local clientValues = nativeWatch.lastClientValue[serverId]
                 local now = GetGameTimer()
-                for nativeName, serverFn in pairs(CROSS_CHECK_NATIVES) do
+                for nativeName, serverFn in pairs(nativeWatch.crossCheckNatives) do
                     local clientValue = clientValues and clientValues[nativeName]
                     if clientValue ~= nil then
                         local ok, serverValue = pcall(serverFn, ped)
                         if ok then
                             if clientValue ~= serverValue then
-                                mismatchSince[serverId] = mismatchSince[serverId] or {}
-                                if not mismatchSince[serverId][nativeName] then
-                                    mismatchSince[serverId][nativeName] = now
-                                elseif not (mismatchReported[serverId] and mismatchReported[serverId][nativeName]) then
-                                    if (now - mismatchSince[serverId][nativeName]) >= NATIVE_WATCH_MISMATCH_THRESHOLD_MS then
-                                        mismatchReported[serverId] = mismatchReported[serverId] or {}
-                                        mismatchReported[serverId][nativeName] = true
+                                nativeWatch.mismatchSince[serverId] = nativeWatch.mismatchSince[serverId] or {}
+                                if not nativeWatch.mismatchSince[serverId][nativeName] then
+                                    nativeWatch.mismatchSince[serverId][nativeName] = now
+                                elseif not (nativeWatch.mismatchReported[serverId] and nativeWatch.mismatchReported[serverId][nativeName]) then
+                                    if (now - nativeWatch.mismatchSince[serverId][nativeName]) >= nativeWatch.MISMATCH_THRESHOLD_MS then
+                                        nativeWatch.mismatchReported[serverId] = nativeWatch.mismatchReported[serverId] or {}
+                                        nativeWatch.mismatchReported[serverId][nativeName] = true
                                         -- native-watch test print, silenced 2026-07-23 (was already DEV-gated via logDev)
                                         -- logDev(('native-watch MISMATCH %s for %s: client=%s server=%s'):format(
                                         --     nativeName, tostring(serverId), tostring(clientValue), tostring(serverValue)
                                         -- ))
-                                        sendNativeWatchReport(serverId, { {
+                                        nativeWatch.sendReport(serverId, { {
                                             native = nativeName,
                                             from = clientValue,
                                             to = serverValue,
                                             mismatch = true,
-                                            mismatchDurationMs = now - mismatchSince[serverId][nativeName],
+                                            mismatchDurationMs = now - nativeWatch.mismatchSince[serverId][nativeName],
                                         } })
                                     end
                                 end
                             else
                                 -- Values agree again — clear tracking so a NEW sustained mismatch
                                 -- later is reported as its own episode.
-                                if mismatchSince[serverId] then mismatchSince[serverId][nativeName] = nil end
-                                if mismatchReported[serverId] then mismatchReported[serverId][nativeName] = nil end
+                                if nativeWatch.mismatchSince[serverId] then nativeWatch.mismatchSince[serverId][nativeName] = nil end
+                                if nativeWatch.mismatchReported[serverId] then nativeWatch.mismatchReported[serverId][nativeName] = nil end
                             end
                         end
                     end
