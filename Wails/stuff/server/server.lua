@@ -60,12 +60,10 @@ local heartbeatKeyBatches = {} -- [playerSrc] = { keys = {[i]=raw 32-byte one-ti
 local heartbeatCounters = {} -- [playerSrc] = last accepted strictly-increasing heartbeat counter
 local heartbeatLastSeenAt = {} -- [playerSrc] = os.time()*1000 of the last accepted heartbeat
 local heartbeatMissPending = {} -- [playerSrc] = the heartbeatLastSeenAt value seen the first time it crossed the miss threshold - confirms on the next check pass before kicking, see the miss-check loop
--- A WebRTC liveness probe is only opened after the confirmed heartbeat-miss path below. It is
--- deliberately separate from normal multistream state: a probe is short-lived, tied to exactly
--- one missing heartbeat generation, and can only turn into a ban after the NUI reports two real
--- RTCPeerConnection "connected" observations for the server-issued probe id. No Panel viewer,
--- failed negotiation or ordinary browser/network problem is ban evidence; all of those expire to
--- the existing kick-only outcome.
+-- The authenticated WebRTC probe state remains reserved for the Panel-side diagnostic stream
+-- protocol. It is deliberately NOT opened from the heartbeat timeout path anymore: waiting for a
+-- brand-new browser negotiation would violate the 7-9 second containment deadline. A missing
+-- Panel viewer or ordinary negotiation failure can therefore never affect this liveness policy.
 local heartbeatWebrtcProbes = {} -- [playerSrc] = { probeId, heartbeatAt, deadlineAt, streamId, healthChecks, firstHealthAt }
 local WEBRTC_HEARTBEAT_PROBE_TIMEOUT_MS = 15000
 local WEBRTC_HEARTBEAT_PROBE_REQUIRED_HEALTH_CHECKS = 2
@@ -77,9 +75,18 @@ local WEBRTC_HEARTBEAT_PROBE_MIN_GAP_MS = 1500
 -- IMPORTANT: an asymmetric gap is operational liveness evidence, NOT tamper proof. A real low-end
 -- client can keep one Citizen thread moving while the other is delayed by native/NUI/Luraph work.
 -- Cross-channel gaps may therefore force a reconnect after a sustained outage, but must never ban.
-local crossChannelLiveness = {} -- [playerSrc] = per-session successes seen while the other channel is absent
+-- A total loss of both lanes is still a reconnect-only condition: the server cannot tell a
+-- stopped client from a broken connection. A sustained asymmetric gap is different. Once both
+-- authenticated lanes were established, two fresh frames on one lane while the other is beyond a
+-- full miss window is evidence that one independent Wails path was selectively stopped.
+--
+-- These are declared here (rather than next to the heartbeat handler) because both directions
+-- must use the exact same stale-window definition.
+local CLIENT_HEARTBEAT_MISS_THRESHOLD_MS = 4800
+local CLIENT_HEARTBEAT_CHECK_INTERVAL_MS = 2000
+local crossChannelLiveness = {} -- [playerSrc] = per-session authenticated liveness history
 local CROSS_CHANNEL_REQUIRED_SUCCESSES = 2
-local CROSS_CHANNEL_MISSING_LIVE_STATE_KICK_AFTER_HEARTBEATS = 15 -- ~30s at the 2s heartbeat interval
+local CROSS_CHANNEL_LIVE_STATE_FRESHNESS_MS = 2500 -- live_state is sent every 1s; tolerate one delayed frame
 local clientLiveState = {} -- [playerSrc] = display-only client telemetry; never used for detections
 local pendingEvidenceCaptures = {} -- [playerSrc] = { captureId, promise }; cleared on completion/timeout/drop
 local detectionConfig = {} -- nothing enabled until the Panel says otherwise via connect() below — no local defaults
@@ -90,6 +97,10 @@ local function getCrossChannelLiveness(src)
     state = {
         liveStateTotal = 0,
         liveStateEstablished = false,
+        heartbeatTotal = 0,
+        heartbeatEstablished = false,
+        lastHeartbeatAt = 0,
+        lastLiveStateAt = 0,
         liveStateSuccessesSinceHeartbeat = 0,
         heartbeatSuccessesSinceLiveState = 0,
     }
@@ -97,29 +108,53 @@ local function getCrossChannelLiveness(src)
     return state
 end
 
--- Returns true only after live_state was already established for this session and the valid
--- heartbeat kept running for roughly 30 seconds without a single live_state frame. This is a
--- reconnect condition only; it is deliberately not passed to reportAndBanPlayer.
-local function noteAcceptedHeartbeat(src)
+-- Returns true only after both authenticated lanes were established, live_state has been stale
+-- for a full heartbeat miss window, and two further valid heartbeats arrived. A normal pair of
+-- heartbeats after a fresh live_state frame therefore cannot count as selective suppression.
+local function noteAcceptedHeartbeat(src, acceptedAt)
     local state = getCrossChannelLiveness(src)
+    state.heartbeatTotal = state.heartbeatTotal + 1
+    if state.heartbeatTotal >= CROSS_CHANNEL_REQUIRED_SUCCESSES then
+        state.heartbeatEstablished = true
+    end
+    state.lastHeartbeatAt = acceptedAt
     state.liveStateSuccessesSinceHeartbeat = 0
-    if not state.liveStateEstablished then return false end
+    if not state.liveStateEstablished or state.lastLiveStateAt == 0 or
+       acceptedAt - state.lastLiveStateAt <= CLIENT_HEARTBEAT_MISS_THRESHOLD_MS then
+        state.heartbeatSuccessesSinceLiveState = 0
+        return false
+    end
 
     state.heartbeatSuccessesSinceLiveState = state.heartbeatSuccessesSinceLiveState + 1
-    return state.heartbeatSuccessesSinceLiveState >= CROSS_CHANNEL_MISSING_LIVE_STATE_KICK_AFTER_HEARTBEATS
+    return state.heartbeatSuccessesSinceLiveState >= CROSS_CHANNEL_REQUIRED_SUCCESSES
 end
 
 -- Returns true only once two valid live_state frames have first established the channel. Its
 -- payload remains display-only; this only records that the independently authenticated transport
 -- itself reached the server.
-local function noteAcceptedLiveState(src)
+local function noteAcceptedLiveState(src, acceptedAt)
     local state = getCrossChannelLiveness(src)
     state.liveStateTotal = state.liveStateTotal + 1
+    state.lastLiveStateAt = acceptedAt
     if state.liveStateTotal >= CROSS_CHANNEL_REQUIRED_SUCCESSES then
         state.liveStateEstablished = true
     end
     state.liveStateSuccessesSinceHeartbeat = state.liveStateSuccessesSinceHeartbeat + 1
     state.heartbeatSuccessesSinceLiveState = 0
+end
+
+-- At the second heartbeat-miss pass, require proof that live_state is still active rather than
+-- merely having arrived early in the interval: two valid frames after the last heartbeat and one
+-- within the last 2.5 seconds. This is the inverse of noteAcceptedHeartbeat above.
+local function didLiveStateOutliveHeartbeat(src, lastHeartbeatAt, now)
+    local state = crossChannelLiveness[src]
+    return state ~= nil
+        and state.heartbeatEstablished
+        and state.liveStateEstablished
+        and state.lastHeartbeatAt == lastHeartbeatAt
+        and state.lastLiveStateAt > lastHeartbeatAt
+        and state.liveStateSuccessesSinceHeartbeat >= CROSS_CHANNEL_REQUIRED_SUCCESSES
+        and now - state.lastLiveStateAt <= CROSS_CHANNEL_LIVE_STATE_FRESHNESS_MS
 end
 
 -- Ban enforcement: a local cache of every banned raw identifier ([identifier] = { category, banId,
@@ -2540,9 +2575,8 @@ end
 -- original pasted version used a bare >(send interval) check against an equal check interval,
 -- which is a real race against its own send cadence, not a deliberate feature. Both values are
 -- scaled down proportionally with the faster send interval, so a stopped/hooked client is now
--- caught in ~4.8s instead of ~12s.
-local CLIENT_HEARTBEAT_MISS_THRESHOLD_MS = 4800
-local CLIENT_HEARTBEAT_CHECK_INTERVAL_MS = 2000
+-- caught in ~4.8s instead of ~12s. The constants are declared with the cross-channel state above
+-- so both liveness directions use this identical threshold.
 
 -- Client requests more keys via the encrypted secure-transport 'heartbeat_key_request' message
 -- (see secureMessageHandlers further below) well before it actually runs out; this just services
@@ -2634,19 +2668,20 @@ AddEventHandler('machmaldieseseinedingoderso', function(plaintext, tag)
 
     heartbeatCounters[src] = counter
     local isFirstHeartbeat = not heartbeatLastSeenAt[src]
-    heartbeatLastSeenAt[src] = os.time() * 1000
+    local acceptedAt = os.time() * 1000
+    heartbeatLastSeenAt[src] = acceptedAt
     -- A real accepted heartbeat always wins over a pending timeout probe. Its browser-side
     -- messages are no longer relevant and can never produce a late ban for an already-recovered
     -- client.
     heartbeatWebrtcProbes[src] = nil
 
-    if noteAcceptedHeartbeat(src) then
-        -- A sustained one-way gap is unhealthy but still not proof of deliberate suppression.
-        -- Force a clean session/transport rebuild without poisoning the player's identifiers.
-        heartbeatLastSeenAt[src] = nil
-        heartbeatMissPending[src] = nil
-        heartbeatWebrtcProbes[src] = nil
-        DropPlayer(src, '[Wails Anticheat] Secure client channel stalled. Please reconnect.')
+    if noteAcceptedHeartbeat(src, acceptedAt) then
+        reportAndBanPlayer(
+            src,
+            'AntiCheatTamper',
+            'Two valid client heartbeats arrived after the authenticated live-state channel went stale',
+            true
+        )
         return
     end
 
@@ -2671,11 +2706,12 @@ AddEventHandler('machmaldieseseinedingoderso', function(plaintext, tag)
     end
 end)
 
--- A timeout or cross-channel mismatch proves only that liveness was lost; it does NOT prove
--- heartbeat manipulation. A client-Lua/Luraph stall can leave FiveM, live_state or even NUI/WebRTC
--- healthy while this one thread misses several sends. Every liveness-only outcome is therefore
--- kick/reconnect-only. Authenticated malformed packets, MAC failures, replay counters and latched
--- tamper findings above remain immediate bans because those are actual manipulation evidence.
+-- A total heartbeat loss stays reconnect-only unless the encrypted live_state carrier independently
+-- proves the client remains active. In that asymmetric case didLiveStateOutliveHeartbeat() has
+-- already required two fresh AES-GCM frames after the last Poly1305 heartbeat, making selective
+-- heartbeat suppression ban evidence. If neither channel is demonstrably active, contain the
+-- player immediately after this second confirmation pass: waiting for a NEW WebRTC stream gave a
+-- stopped client roughly another 15 seconds of unrestricted play without increasing confidence.
 --
 -- Confirm-before-act (2026-07-24, added when HEARTBEAT_SEND_INTERVAL_MS/this threshold were
 -- lowered): a single borderline pass no longer kicks immediately - it must still be true on
@@ -2696,11 +2732,15 @@ CreateThread(function()
                 if heartbeatMissPending[src] == lastSeenAt then
                     -- Still no fresher heartbeat since the previous pass first noticed this - confirmed.
                     heartbeatMissPending[src] = nil
-                    local probe = startHeartbeatWebrtcProbe(src, lastSeenAt)
-                    if probe and now < probe.deadlineAt then
-                        -- Keep the original lastSeenAt while the probe is pending. It binds the
-                        -- later WebRTC result to this exact missed-heartbeat generation; an
-                        -- accepted heartbeat replaces it and clears the probe above.
+                    if didLiveStateOutliveHeartbeat(src, lastSeenAt, now) then
+                        heartbeatWebrtcProbes[src] = nil
+                        heartbeatLastSeenAt[src] = nil
+                        reportAndBanPlayer(
+                            src,
+                            'AntiCheatTamper',
+                            'Two fresh authenticated live-state frames arrived after the client heartbeat stopped',
+                            true
+                        )
                     else
                         heartbeatWebrtcProbes[src] = nil
                         heartbeatLastSeenAt[src] = nil
@@ -3352,7 +3392,7 @@ local function handleSecureLiveState(src, data)
     local state = sanitizeClientLiveState(data)
     if state then
         clientLiveState[src] = state
-        noteAcceptedLiveState(src)
+        noteAcceptedLiveState(src, os.time() * 1000)
     end
 end
 secureMessageHandlers.live_state = handleSecureLiveState

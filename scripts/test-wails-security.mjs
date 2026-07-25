@@ -885,7 +885,7 @@ assert.doesNotMatch(playerJoiningHandler, /sendClientInit\(src, true\)/);
 const heartbeatEventHandler = blockBetween(
   server,
   "AddEventHandler('machmaldieseseinedingoderso', function(plaintext, tag)",
-  "-- A timeout or cross-channel mismatch proves only that liveness was lost",
+  "-- A total heartbeat loss stays reconnect-only unless the encrypted live_state carrier independently",
 );
 assert.match(heartbeatEventHandler, /if not sessionTokens\[src\] then return end/);
 assert.match(heartbeatEventHandler, /if not allowRequest\(src, 'heartbeat'\) then return end/);
@@ -894,11 +894,12 @@ assert.match(heartbeatEventHandler, /counter <= lastCounter/, "a replayed or out
 assert.match(heartbeatEventHandler, /reportAndBanPlayer\(src, 'AntiCheatTamper', 'Client heartbeat replay or out-of-order counter', true\)/);
 assert.match(heartbeatEventHandler, /reportAndBanPlayer\(src, 'AntiCheatTamper', 'Client heartbeat failed to authenticate', true\)/);
 assert.match(heartbeatEventHandler, /heartbeatCounters\[src\] = counter/);
-assert.match(heartbeatEventHandler, /heartbeatLastSeenAt\[src\] = os\.time\(\) \* 1000/);
+assert.match(heartbeatEventHandler, /local acceptedAt = os\.time\(\) \* 1000/);
+assert.match(heartbeatEventHandler, /heartbeatLastSeenAt\[src\] = acceptedAt/);
 assert.match(heartbeatEventHandler, /heartbeatWebrtcProbes\[src\] = nil/);
-assert.match(heartbeatEventHandler, /if noteAcceptedHeartbeat\(src\) then/);
-assert.match(heartbeatEventHandler, /Secure client channel stalled\. Please reconnect/);
-assert.doesNotMatch(heartbeatEventHandler, /Two valid client heartbeats arrived while the established authenticated live-state channel stopped/);
+assert.match(heartbeatEventHandler, /if noteAcceptedHeartbeat\(src, acceptedAt\) then/);
+assert.match(heartbeatEventHandler, /Two valid client heartbeats arrived after the authenticated live-state channel went stale/);
+assert.match(heartbeatEventHandler, /reportAndBanPlayer\(\s*src,\s*'AntiCheatTamper'/);
 assert.match(heartbeatEventHandler, /plaintext:match\('\^\(%d\+\):\(%d\+\):\(\.\+\)\$'\)/);
 assert.match(heartbeatEventHandler, /tamperFinding:find\(/);
 assert.match(heartbeatEventHandler, /if tamperCount > 0 then/);
@@ -948,28 +949,28 @@ assert.match(
   "the heartbeatDeadline kick must be a sibling of the initDeadline check (closed with its own 'end' first), not nested inside it",
 );
 
-// Heartbeat/live_state asymmetry is never ban proof: low-end clients can make progress in one
-// Citizen/NUI path while another stalls. A confirmed timeout may request a diagnostic WebRTC
-// probe, but every liveness-only outcome must remain kick/reconnect-only.
+// A total heartbeat loss is kick-only, but selective suppression is ban evidence only after both
+// channels were established, the missing channel crossed its stale window, and the remaining
+// channel supplied two independently authenticated fresh frames.
 const heartbeatMissLoop = blockBetween(
   server,
   "CLIENT_HEARTBEAT_MISS_THRESHOLD_MS then",
   "AddEventHandler('wails:transport:v2:violation'",
 );
 assert.match(heartbeatMissLoop, /DropPlayer\(src, '\[Wails Anticheat\] Heartbeat timed out\. Please reconnect\.'\)/);
-assert.doesNotMatch(heartbeatMissLoop, /hasProvenHeartbeatSuppression/);
-assert.doesNotMatch(heartbeatMissLoop, /Two authenticated live-state packets arrived while the client heartbeat failed twice/);
-assert.match(heartbeatMissLoop, /local probe = startHeartbeatWebrtcProbe\(src, lastSeenAt\)/);
-assert.match(heartbeatMissLoop, /now < probe\.deadlineAt/);
+assert.match(heartbeatMissLoop, /didLiveStateOutliveHeartbeat\(src, lastSeenAt, now\)/);
+assert.match(heartbeatMissLoop, /Two fresh authenticated live-state frames arrived after the client heartbeat stopped/);
+assert.doesNotMatch(heartbeatMissLoop, /startHeartbeatWebrtcProbe\(src, lastSeenAt\)/);
 assert.match(server, /local WEBRTC_HEARTBEAT_PROBE_REQUIRED_HEALTH_CHECKS = 2/);
 assert.match(server, /wailsRequestHeartbeatWebrtcProbe/);
 assert.match(nodeTransport, /registerPrivateExport\('wailsRequestHeartbeatWebrtcProbe'/);
 assert.match(ingressHandlers, /handleHeartbeatWebrtcProbeRequest/);
 assert.match(ingressHandlers, /webrtc:heartbeat_liveness_probe_request/);
 
-// WebRTC fallback still requires two ordered connected observations for the exact probe/stream
-// ids, but even a real connection is only liveness evidence and therefore kick-only. `stream_started`
-// means capture warm-up only and must never be mistaken for a live connection.
+// The Panel WebRTC protocol remains separately hardened. It is no longer in the immediate
+// heartbeat-timeout path: waiting for a brand-new browser connection would defeat the 7-9 second
+// containment deadline. `stream_started` means capture warm-up only and must never be mistaken for
+// a live connection.
 assert.match(nui, /pc\.connectionState === 'connected'/);
 assert.match(nui, /sendToClientScript\('heartbeat_probe_health'/);
 assert.match(nui, /setTimeout\(\(\) => reportHeartbeatProbeHealth\(streamId\), 2000\)/);
@@ -988,9 +989,13 @@ const secureLiveStateHandler = blockBetween(
   "secureMessageHandlers.live_state = handleSecureLiveState",
 );
 assert.match(secureLiveStateHandler, /clientLiveState\[src\] = state/);
-assert.match(secureLiveStateHandler, /noteAcceptedLiveState\(src\)/);
+assert.match(secureLiveStateHandler, /noteAcceptedLiveState\(src, os\.time\(\) \* 1000\)/);
 assert.match(server, /local CROSS_CHANNEL_REQUIRED_SUCCESSES = 2/);
-assert.match(server, /local CROSS_CHANNEL_MISSING_LIVE_STATE_KICK_AFTER_HEARTBEATS = 15/);
+assert.match(server, /local CROSS_CHANNEL_LIVE_STATE_FRESHNESS_MS = 2500/);
+assert.match(server, /local function didLiveStateOutliveHeartbeat\(src, lastHeartbeatAt, now\)/);
+assert.match(server, /state\.heartbeatEstablished/);
+assert.match(server, /state\.liveStateSuccessesSinceHeartbeat >= CROSS_CHANNEL_REQUIRED_SUCCESSES/);
+assert.match(server, /acceptedAt - state\.lastLiveStateAt <= CLIENT_HEARTBEAT_MISS_THRESHOLD_MS/);
 assert.match(server, /crossChannelLiveness\[src\] = nil/);
 
 // Confirm-before-act (2026-07-24, added when the send interval was lowered and cut the absolute
