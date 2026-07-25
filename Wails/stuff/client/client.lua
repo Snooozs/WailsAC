@@ -529,6 +529,23 @@ local trustedMathMin = nativeSnapshot.math.min
 local trustedCreateThread = nativeSnapshot.CreateThread
 local trustedWait = nativeSnapshot.Wait
 
+-- Captured HERE, before initNativeExecValidation (much further down) ever runs - Citizen is not
+-- one of DEEP_FREEZE_TABLE_NAMES (a live, mutable framework table, see its own reasoning elsewhere
+-- in this file), so nativeSnapshot.Citizen is the SAME live table protectCitizenNative later
+-- mutates in place via trustedRawset. Real incident, 2026-07-25: these two used to be captured
+-- much later in the file (right before the native-cross-check thread, after initNativeExecValidation
+-- had already run) - by then Citizen.InvokeNative was already protectCitizenNative's
+-- validateNativeCallStack-wrapped version, not the raw native, so every cross-check tick called
+-- INTO that validator instead of around it. The validator's very first check rejects a direct
+-- caller whose immediate frame isn't plain Lua source - and `trustedPcall(trustedRawInvokeNative,
+-- ...)` makes pcall itself the wrapper's visible direct caller (a synthetic [C] frame), which
+-- trips exactly that check - reported as native-exec:exec-direct-source:InvokeNative, with no rate
+-- limit or weak-observation gate on that specific tamper category, banning on the very first
+-- cross-check tick after join. Capturing the true raw reference here, before any wrapping exists,
+-- sidesteps the validator entirely rather than needing to satisfy it.
+local trustedRawInvokeNative = nativeSnapshot.Citizen and nativeSnapshot.Citizen.InvokeNative
+local trustedResultAsInteger = nativeSnapshot.Citizen and nativeSnapshot.Citizen.ResultAsInteger
+
 -- Uncaught script errors ban on first occurrence (user-requested 2026-07-25, deliberately with no
 -- "wait for a repeat" grace period and no scope limit to just this file's own infrastructure -
 -- covers every CreateThread-spawned thread in this resource, including future user-authored
@@ -2577,8 +2594,6 @@ local trustedSecureSend = secureSend -- separate upvalue cell for closure-integr
 -- in it) so it can be watched in the Panel devlog against real play first. Promote to an actual weak
 -- tamper signal (same noteWeakExecutionAnomaly pattern as checkNativeProvenance above) once
 -- confirmed clean against real legitimate traffic.
-local trustedRawInvokeNative = nativeSnapshot.Citizen and nativeSnapshot.Citizen.InvokeNative
-local trustedResultAsInteger = nativeSnapshot.Citizen and nativeSnapshot.Citizen.ResultAsInteger
 local NATIVE_CROSS_CHECK_INTERVAL_MS = 5000
 local NATIVE_CROSS_CHECK_TARGETS = {
     { name = 'GetEntityHealth', hash = 0x8E3222B7 },

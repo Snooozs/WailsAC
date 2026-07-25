@@ -983,6 +983,29 @@ KEINE Vertrauensgrenze – der Client kennt sein eigenes Token). Die Härtung si
   `checkNativeProvenance` selbst. Erst nach bestätigt sauberem Devlog über echten Spielbetrieb auf
   einen echten Weak-Tamper-Signal hochstufen - genau wie Baustein 2. `npm run test:security` grün,
   beide Lua-Chunks per fengari geparst. **Noch nicht erneut live getestet.**
+- **Dritter selbst verursachter False-Ban, direkt danach gefunden (2026-07-25, User-Report:
+  "Attempted overwrite of protected client runtime slots... native-exec:exec-direct-source:
+  InvokeNative" bei jedem Join).** Diesmal im Cross-Check-Feature selbst: `trustedRawInvokeNative`/
+  `trustedResultAsInteger` wurden erst kurz vor dem Cross-Check-Thread gecaptured (nahe
+  `secureSend`) - also NACH `initNativeExecValidation()` (Zeile ~2429), das
+  `protectCitizenNative('InvokeNative')` enthält. Da `Citizen` (anders als `debug`) nicht
+  eingefroren ist, sondern die echte lebende Tabelle bleibt, war `Citizen.InvokeNative` zu diesem
+  Zeitpunkt schon durch `protectCitizenNative`s `validateNativeCallStack`-Wrapper ersetzt - der
+  Cross-Check hat also nicht die rohe Native aufgerufen, sondern direkt in den Stack-Validator
+  hinein. Zusätzlich verschärft durch `trustedPcall(trustedRawInvokeNative, ...)`: `pcall` macht
+  sich selbst zum sichtbaren direkten Caller (ein synthetischer `[C]`-Frame) - genau das lässt den
+  Validator-Check `exec-direct-source` (die allererste Prüfung, kein Ratenlimit, keine
+  Weak-Observation-Schwelle für diese Kategorie) sofort fehlschlagen, beim allerersten
+  Cross-Check-Tick nach dem Join. Fix: beide Referenzen werden jetzt GANZ AM ANFANG der Datei
+  gecaptured, direkt neben `trustedCreateThread`/`trustedWait`, deutlich vor
+  `initNativeExecValidation()` - dieselbe "private Referenz vor dem Wrap sichern"-Technik, die schon
+  zweimal heute für genau diese Fehlerklasse gebraucht wurde (`debugProbe`, `wrapThreadFunctionForErrorBan`).
+  `npm run test:security` grün, `client.lua` per fengari geparst.
+  **Muster über alle drei False-Bans heute (Kontext für künftige Sessions):** jedes Mal dieselbe
+  Wurzel - eine private/rohe Referenz wurde nicht früh genug (vor dem jeweiligen Wrap-Schritt)
+  gecaptured, sondern zu spät neu aus einer inzwischen schon manipulierten/gewrappten Tabelle
+  gelesen. Bei jeder künftigen neuen private-reference-capture in dieser Datei zuerst prüfen:
+  läuft das garantiert VOR jedem Code, der dieselbe Tabelle/denselben Slot wrappen könnte?
 - **Regressionstests:** `npm run test:security` parst beide Lua-Chunks und fixiert die Security-
   Verträge; `npm run test:transport` prüft echte WebCrypto↔Node-AES-GCM-Roundtrips, Auth-Tag-
   Manipulation, Replay-Fenster und simulierte CFX-Carrier-Bindings. Der loopback-gesicherte
