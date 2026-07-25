@@ -2995,6 +2995,31 @@ AddEventHandler('wails:nativeTampered', function(context, key)
     )
 end)
 
+-- Fired by client.lua's wrapped CreateThread body (every thread in this resource is wrapped, not
+-- just the security infrastructure) when an otherwise-uncaught Lua error occurs - Citizen's
+-- scheduler would otherwise just print it to F8 and silently kill that one thread. User decision
+-- (2026-07-25), explicit and deliberate: ban on the very first occurrence, no grace period for a
+-- repeat, no scope limit to just Wails' own hardened code - this also covers a bug in a future
+-- user-authored detection pasted directly into client.lua, not only a tamper-induced crash. Same
+-- guaranteed-ban shape as bootstrapCompromised/nativeTampered: no session-token check (source is
+-- always the real triggering connection, so this can only ever ban the actual sender), no
+-- rate-limit gate (a flood of the same error must not be able to drain a bucket and suppress its
+-- own ban), no config/IsEnabled gate (a crash is unconditionally worth acting on). Separate
+-- detectionType from AntiCheatTamper (not a confirmed tamper signature, could be a genuine bug in
+-- our own or the user's own code) so Panel admins can tell the two apart at a glance.
+RegisterServerEvent('wails:scriptError')
+AddEventHandler('wails:scriptError', function(sourceLabel, message)
+    local src = source
+    local detail = ('%s: %s'):format(tostring(sourceLabel), tostring(message)):sub(1, 220)
+    logDev(('script error reported by %s: %s'):format(tostring(src), detail))
+    reportAndBanPlayer(
+        src,
+        'AntiCheatError',
+        ('Uncaught script error in: %s'):format(detail),
+        true
+    )
+end)
+
 -- Manual ban from the SERVER CONSOLE: `wailsban <serverId> [reason]`. Runs a connected player
 -- through the exact same pipeline as everything else (records the ban in the Panel with the
 -- player's identifiers, drops them, and caches the identifiers so they can't rejoin). Console-only

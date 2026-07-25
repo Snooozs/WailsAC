@@ -810,6 +810,42 @@ KEINE Vertrauensgrenze – der Client kennt sein eigenes Token). Die Härtung si
   liefern), um nicht auf eine dritte fehlgeschlagene Testrunde zu warten. `npm run test:security`
   (Testdatei erneut nachgezogen: neue `LPH_NO_VIRTUALIZE`-Wrapper-Patterns fixiert) grün, `client.lua`
   per fengari geparst. **Noch nicht erneut gegen einen echten Luraph-Build bestätigt.**
+- **Ban bei jedem unbehandelten Script-Error, sofort (2026-07-25, explizite User-Entscheidung nach
+  Rückfrage).** Vor der Umsetzung gezielt nachgefragt, weil genau diese Fehlerklasse (zu breites
+  Auto-Ban-Signal) an diesem Tag schon zweimal zu False-Bans geführt hatte: Scope "wirklich alles im
+  Resource" (inkl. künftiger, vom User selbst geschriebener Detections, nicht nur meine gehärtete
+  Infrastruktur) vs. nur die Infra-Threads, und Timing "sofort beim ersten Error" vs. "erst nach
+  2-3 Vorkommen" (wie der bestehende `weak execution anomaly`-Mechanismus). User hat sich bewusst für
+  die maximale Variante entschieden: alles, sofort, kein Grace-Fenster.
+  **Client (`client.lua`, direkt nach dem Capture von `nativeSnapshot.CreateThread`):** die lokale
+  `trustedCreateThread` wird selbst neu definiert (nicht nur die globale Slot), damit JEDER
+  bestehende Call-Site in dieser Datei den Wrap automatisch mitbekommt, ohne pro Stelle etwas ändern
+  zu müssen - und derselbe Funktions-Wert wird zusätzlich auf den globalen `CreateThread`-Slot sowie
+  `Citizen.CreateThread` gesetzt, weil eine künftige, selbst geschriebene Detection mit hoher
+  Wahrscheinlichkeit den blanken globalen Namen aufruft, nicht diesen internen lokalen Namen. Jede
+  Thread-Funktion läuft jetzt durch `xpcall`; ein unbehandelter Fehler wird über
+  `wails:scriptError(sourceLabel, message)` gemeldet (`sourceLabel` = `short_src:linedefined` via
+  `debug.getinfo`, Message auf 200 Zeichen geklemmt) statt wie bisher nur ins F8-Fenster gedruckt und
+  den Thread lautlos zu beenden. Wichtig: dieser Wrap muss VOR dem allerersten `trustedCreateThread`-
+  Aufruf (`chunkEnvironmentGuard`, noch vor `initNativeExecValidation()`) installiert sein - deshalb
+  hier platziert und nicht später bei `protectNative`/`protectCitizenNative`, sonst wären genau die
+  frühesten Wails-eigenen Threads nicht abgedeckt gewesen. Isoliert per fengari gegen eine echte
+  Lua-VM getestet (nicht nur geparst): normaler Rückgabewert-Durchlauf unangetastet, ein Fehler wird
+  genau einmal gemeldet und propagiert nicht weiter aus dem Wrapper heraus, kein State-Leak zwischen
+  getrennten Aufrufen, `nil`-Input bleibt unverändert durch.
+  **Server (`server.lua`, direkt nach dem `wails:nativeTampered`-Handler):** neuer
+  `RegisterServerEvent('wails:scriptError')`-Handler nach demselben Muster wie
+  `bootstrapCompromised`/`nativeTampered` - kein Session-Token-Check, kein Rate-Limit, kein
+  Config-Gate, bannt unconditional. Eigener `detectionType` (`AntiCheatError`, nicht
+  `AntiCheatTamper`) bewusst getrennt: das ist kein bestätigtes Tamper-Signat, sondern könnte genauso
+  gut ein echter Bug in meinem eigenen oder im User-Code sein - Panel-Admins sollen das beim
+  Durchsehen der Bans auf einen Blick unterscheiden können. `detectionType` ist in Prisma ein freies
+  `String`-Feld, kein Enum, also unkritisch, aber die Panel-UI hat evtl. noch keine eigene
+  Badge/Icon-Zuordnung dafür - rein kosmetisch, nicht blockierend.
+  `npm run test:security` grün, beide Lua-Chunks per fengari geparst. **Noch nicht live getestet** -
+  und explizit zu erwarten: das ist die aggressivste Ban-Policy in diesem ganzen Projekt, jeder
+  einzelne unentdeckte Bug (eigener oder User-Code) bannt ab jetzt sofort jeden Spieler, der ihn
+  auslöst, ohne Toleranz. Bewusstes User-Risiko, nicht versehentlich so gebaut.
 - **Regressionstests:** `npm run test:security` parst beide Lua-Chunks und fixiert die Security-
   Verträge; `npm run test:transport` prüft echte WebCrypto↔Node-AES-GCM-Roundtrips, Auth-Tag-
   Manipulation, Replay-Fenster und simulierte CFX-Carrier-Bindings. Der loopback-gesicherte

@@ -528,6 +528,67 @@ local trustedMathFloor = nativeSnapshot.math.floor
 local trustedMathMin = nativeSnapshot.math.min
 local trustedCreateThread = nativeSnapshot.CreateThread
 local trustedWait = nativeSnapshot.Wait
+
+-- Uncaught script errors ban on first occurrence (user-requested 2026-07-25, deliberately with no
+-- "wait for a repeat" grace period and no scope limit to just this file's own infrastructure -
+-- covers every CreateThread-spawned thread in this resource, including future user-authored
+-- detections pasted directly into this file per the established convention: "alle Detections kommen
+-- jetzt direkt in client.lua hinein"). Citizen's scheduler already catches an uncaught error inside
+-- a thread body on its own - it just prints to F8 and silently kills that one thread, indistinguishable
+-- from any other resource's ordinary bug. Wrapping every thread body in xpcall turns that into a
+-- reported, banned event instead of a silent death.
+--
+-- Fires through the same static, unconditional, un-rate-limited pattern as
+-- wails:bootstrapCompromised/wails:nativeTampered (see server.lua's handler): no session-token gate
+-- (this can fire before one exists - Wails' own earliest threads start before wails:init), no
+-- config/IsEnabled gate (a crash is unconditionally worth acting on, not a toggleable gameplay
+-- detection), no rate bucket (a flood of the same error must not be able to drain a bucket and
+-- suppress its own ban, the same reasoning the two existing guaranteed-ban signals already use).
+--
+-- Placed here (right after capturing the raw CreateThread) and not later alongside
+-- protectNative/protectCitizenNative in initNativeExecValidation: Wails' own earliest threads
+-- (chunkEnvironmentGuard, the invoker watchdog) start well before that later init function runs, so
+-- wrapping CreateThread any later would leave those specific threads uncovered.
+local trustedXpcall = nativeSnapshot.xpcall
+local rawCreateThread = trustedCreateThread
+local function reportScriptError(sourceLabel, message)
+    local detail = trustedStringSub(trustedTostring(message), 1, 200)
+    trustedPcall(trustedTriggerServerEvent, 'wails:scriptError', sourceLabel, detail)
+end
+local function wrapThreadFunctionForErrorBan(fn)
+    if trustedType(fn) ~= 'function' then return fn end
+    return function(...)
+        local sourceLabel = 'unknown'
+        local debugGetInfo = nativeSnapshot.debug and nativeSnapshot.debug.getinfo
+        if debugGetInfo then
+            local infoOk, info = trustedPcall(debugGetInfo, fn, 'S')
+            if infoOk and trustedType(info) == 'table' and info.short_src then
+                sourceLabel = trustedTostring(info.short_src) .. ':' .. trustedTostring(info.linedefined)
+            end
+        end
+        local results = trustedTablePack(trustedXpcall(fn, function(err)
+            reportScriptError(sourceLabel, err)
+            return err
+        end, ...))
+        if results[1] ~= true then return end
+        return trustedTableUnpack(results, 2, results.n)
+    end
+end
+-- Redefining the local itself (not just the global slot) means every EXISTING call site in this
+-- file that already uses `trustedCreateThread(...)` picks up the wrap automatically too, with zero
+-- per-call-site changes - and the global/Citizen member below are patched with the exact same
+-- function object, so a bare `CreateThread(...)` or `Citizen.CreateThread(...)` call (the far more
+-- likely idiom for a future user-authored detection, which has no reason to know this private local
+-- exists) gets identical coverage, not a second, different wrapper.
+trustedCreateThread = function(fn)
+    return rawCreateThread(wrapThreadFunctionForErrorBan(fn))
+end
+nativeSnapshot.CreateThread = trustedCreateThread
+trustedRawset(globalEnvironment, 'CreateThread', trustedCreateThread)
+if trustedType(nativeSnapshot.Citizen) == 'table' then
+    trustedRawset(nativeSnapshot.Citizen, 'CreateThread', trustedCreateThread)
+end
+
 -- Runtime APIs that cross a trust boundary are exposed publicly only through wrappers requiring
 -- this per-chunk table identity. Wails code passes it explicitly; a normal injected chunk cannot
 -- reproduce it merely by calling Wails.Native.*.
