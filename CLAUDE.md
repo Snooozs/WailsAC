@@ -1202,6 +1202,38 @@ KEINE Vertrauensgrenze – der Client kennt sein eigenes Token). Die Härtung si
   geparst und kompiliert. **Noch nicht erneut live getestet** - nächster Schritt bleibt derselbe wie
   immer: erneut joinen und beobachten, ob jetzt nur noch der Cross-Check läuft (15s-Intervall, 14
   Natives) und keine weiteren False-Bans mehr auftreten.
+- **Native-Cross-Check mismatchte auf dem allerersten Live-Tick, wieder auf Log-Only zurückgedreht
+  (2026-07-25, direkt danach, User-Report: `native=GetEntityHealth named=200 raw=0`).** Anders als
+  der Provenance-Check oben war das kein unfixbarer Plattform-Irrtum, sondern ein echter, fixbarer
+  Bug in der eigenen Aufrufkonvention - `raw=0` ist für einen lebenden Ped kein plausibler echter
+  Wert (würde eher auf einen toten Ped hindeuten als auf einen versteckten Cheat, der typischerweise
+  einen GEFÄLSCHTEN, plausiblen Wert zeigt, nicht 0), also eher Beweis für einen kaputten Rohpfad als
+  für eine echte Manipulation. Root Cause: `marker = target.result == 'int' and
+  Trusted.Citizen.ResultAsInteger or ...` wurde als FUNKTIONSREFERENZ gespeichert und dann bei JEDEM
+  Tick frisch aufgerufen (`marker()`), um einen neuen Marker-Wert zu erzeugen. Das einzige real
+  belegte Referenzmuster für genau diesen Aufruf - `citizen/scripting/lua/natives_loader.lua` auf
+  dem echten lokalen FXServer-Install - ruft `Citizen.ResultAsInteger()`/`ResultAsFloat()`/
+  `ResultAsVector()`/`ReturnResultAnyway()` dagegen jeweils GENAU EINMAL beim Laden der Datei auf und
+  nutzt denselben zurückgegebenen Wert als stabilen Upvalue für JEDE Native-Invocation dieses
+  Rückgabetyps für den Rest des Prozesses (`local _i,_f,_v,_r,_ri,_rf,_rl,... =
+  Citizen.PointerValueInt(), ..., Citizen.ResultAsInteger(), ...` - nie wieder aufgerufen). Das
+  wiederholte Neu-Erzeugen des Markers pro Tick war eine unbegründete Abweichung von diesem einzigen
+  belegten Muster. Fix: die vier Marker-Werte werden jetzt genau wie in `natives_loader.lua` GENAU
+  EINMAL erzeugt (`crossCheckResultMarkers = { int = Trusted.Citizen.ResultAsInteger(), float =
+  Trusted.Citizen.ResultAsFloat(), vector = Trusted.Citizen.ResultAsVector(), bool =
+  Trusted.Citizen.ReturnResultAnyway() }`, direkt vor dem Cross-Check-Thread) und pro Tick nur noch
+  aus dieser Tabelle gelesen, nie erneut aufgerufen. Zusätzlich stichprobenartig gegen
+  `natives_server.lua` verifiziert, dass die Marker-Typ-Zuordnung selbst (int/float/vector/bool pro
+  Native) korrekt war (`GetEntityCoords`→`_rv`, `GetEntitySpeed`→`_rf`, `DoesEntityExist`/
+  `IsPedRagdoll`/etc.→`_r`, `GetEntityModel`/`NetworkGetEntityOwner`/etc.→`_ri`) - das Mapping selbst
+  war nie das Problem, nur die Wiederverwendung der Marker-Werte. **`noteWeakExecutionAnomaly` für
+  den Mismatch-Zweig wieder entfernt** (nur noch der bestehende `secureSend('native_cross_check',
+  ...)`-Log-Report bleibt) - ein Mismatch beim allerersten jemals ausgeführten Tick hätte binnen
+  ~45s (3 Ticks × 15s) zu einem fünften False-Ban desselben Tages eskaliert, bevor überhaupt Zeit
+  war, das zu diagnostizieren. Erst nach bestätigt sauberem Devlog über mehrere Ticks und alle 14
+  Ziele hinweg wieder auf `noteWeakExecutionAnomaly` hochstufen, nicht vorher. `npm run test:security`
+  grün, `client.lua` per fengari geparst und kompiliert. **Noch nicht erneut live getestet** - das
+  ist jetzt wieder der nächste Schritt.
 - **Regressionstests:** `npm run test:security` parst beide Lua-Chunks und fixiert die Security-
   Verträge; `npm run test:transport` prüft echte WebCrypto↔Node-AES-GCM-Roundtrips, Auth-Tag-
   Manipulation, Replay-Fenster und simulierte CFX-Carrier-Bindings. Der loopback-gesicherte

@@ -2686,6 +2686,26 @@ then
         end
         return true
     end
+    -- Result markers captured EXACTLY ONCE here, not re-created via marker() on every tick as the
+    -- first live version did. Real incident, 2026-07-25: the first live test mismatched on the very
+    -- first tick (GetEntityHealth named=200 raw=0 - an implausible value for a live ped, indicating
+    -- the raw path itself was broken, not that it revealed a hidden true value). Root cause: this
+    -- previously called Trusted.Citizen.ResultAsInteger()/etc. FRESH inside the loop body every
+    -- single tick. The one proven-working reference for this exact pattern -
+    -- citizen/scripting/lua/natives_loader.lua on the real local FXServer install - calls
+    -- Citizen.ResultAsInteger()/ResultAsFloat()/ResultAsVector()/ReturnResultAnyway() each EXACTLY
+    -- ONCE at file load and reuses that same returned value as a stable upvalue for every native
+    -- invocation of that return type for the rest of the process's life
+    -- (`local _i,_f,_v,_r,_ri,_rf,_rl,_s,_rv,_ro,_in,_ii,_fi = Citizen.PointerValueInt(), ...,
+    -- Citizen.ResultAsInteger(), ...`) - never called again per-call. Re-creating a fresh marker
+    -- value on every tick deviated from the only concretely evidenced working pattern without any
+    -- justification for the deviation. Matching that pattern exactly here.
+    local crossCheckResultMarkers = {
+        int = Trusted.Citizen.ResultAsInteger(),
+        float = Trusted.Citizen.ResultAsFloat(),
+        vector = Trusted.Citizen.ResultAsVector(),
+        bool = Trusted.Citizen.ReturnResultAnyway(),
+    }
     Trusted.Citizen.CreateThread(function()
         local nextTargetIndex = 1
         while true do
@@ -2696,27 +2716,23 @@ then
                 local target = targets[nextTargetIndex]
                 nextTargetIndex = nextTargetIndex % #targets + 1
                 local namedFn = nativeSnapshot[target.name]
-                local marker = target.result == 'int' and Trusted.Citizen.ResultAsInteger
-                    or target.result == 'float' and Trusted.Citizen.ResultAsFloat
-                    or target.result == 'vector' and Trusted.Citizen.ResultAsVector
-                    or Trusted.Citizen.ReturnResultAnyway
-                if Trusted.type(namedFn) == 'function' and Trusted.type(marker) == 'function' then
+                local marker = crossCheckResultMarkers[target.result]
+                if Trusted.type(namedFn) == 'function' and marker ~= nil then
                     local namedOk, namedValue = Trusted.pcall(namedFn, ped)
-                    local rawOk, rawValue = Trusted.pcall(Trusted.Citizen.InvokeNative, target.hash, ped, marker())
+                    local rawOk, rawValue = Trusted.pcall(Trusted.Citizen.InvokeNative, target.hash, ped, marker)
                     if namedOk and rawOk then
                         if nativeCrossCheckValuesMatch(target.result, namedValue, rawValue) then
                             clearWeakExecutionAnomaly('native-cross-check', target.name)
                         else
-                            -- Re-armed 2026-07-25 (was purely log-only) - weak/multi-observation
-                            -- escalation via noteWeakExecutionAnomaly, not an instant ban: the
-                            -- result-marker calling convention for
-                            -- float/vector/bool natives has still never been exercised against a
-                            -- real FXServer, so a single mismatch is treated as inconclusive, not
-                            -- proof, until it repeats. User call to test this live on the
-                            -- controlled test server rather than wait for more corroboration -
-                            -- a false positive there just means checking the devlog, not banning
-                            -- a real customer.
-                            noteWeakExecutionAnomaly('native-cross-check', target.name)
+                            -- De-armed again 2026-07-25, same day as arming (see this block's header
+                            -- comment for the incident): mismatched on its first ever live tick, which
+                            -- given the marker fix above is still only a corroborated-not-verified
+                            -- calling convention. noteWeakExecutionAnomaly deliberately NOT called
+                            -- here anymore - only the existing non-banning secureSend log report - so
+                            -- a further miscalibration cannot reach the ban pipeline before the marker
+                            -- fix is confirmed clean against real play across all 14 targets over
+                            -- multiple ticks. Promote back to noteWeakExecutionAnomaly only after that
+                            -- confirmation, not before.
                             Trusted.pcall(secureSend, 'native_cross_check', {
                                 native = target.name,
                                 named = Trusted.tostring(namedValue),
