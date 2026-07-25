@@ -2930,23 +2930,12 @@ local function handleNativeCrossCheck(src, body)
     ))
 end
 
---- Log-only diagnostic (2026-07-25). client.lua's checkNativeProvenance periodically checks that
---- every PROTECTED_DYNAMIC_FUNCTION_NAMES-but-not-PROTECTED_EXEC_NATIVES entry is still a genuine
---- C function via debug.getinfo, and reports here whenever one currently isn't. Deliberately never
---- bans on its own: this exact mechanism already caused one real mass false-ban on its first live
---- test (the PROTECTED_EXEC_NATIVES overlap bug, since fixed) - after that fix, the remaining risk
---- is the still-real, still-unconfirmed "Cfx can implement public bridges differently across
---- artifacts" concern the original provenancePrimitives comment already flagged for game natives.
---- Reuses the same nativecrosscheck rate-limit bucket - both are low-volume, log-only diagnostics
---- from the same family. Do not add a reportAndBanPlayer call here without first confirming zero
---- false positives against legitimate traffic on this specific FXServer artifact.
-local function handleNativeProvenanceObservation(src, body)
-    if not allowRequest(src, 'nativecrosscheck') then return end
-    if type(body) ~= 'table' or type(body.native) ~= 'string' then return end
-    logWarn(('native provenance observation (LOG ONLY, not banned) src=%s native=%s streak=%s'):format(
-        tostring(src), body.native, tostring(body.streak)
-    ))
-end
+-- handleNativeProvenanceObservation / native_provenance_observation REMOVED 2026-07-25 along with
+-- client.lua's checkNativeProvenance - debug.getinfo(fn,'S').what == 'C' can never be true for any
+-- named FiveM native on real FXServer (every one, including framework calls like GetGameTimer, is a
+-- generated Lua wrapper around Citizen.InvokeNative - confirmed against the real local
+-- citizen/scripting/lua/natives_server.lua), so the check had no possible true-positive case. See
+-- client.lua's removal note for the full incident.
 
 local secureMessageHandlers = {
     transport_ready = function(src)
@@ -2960,9 +2949,6 @@ local secureMessageHandlers = {
     end,
     native_cross_check = function(src, body)
         handleNativeCrossCheck(src, body)
-    end,
-    native_provenance_observation = function(src, body)
-        handleNativeProvenanceObservation(src, body)
     end,
 }
 

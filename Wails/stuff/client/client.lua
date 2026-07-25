@@ -1359,21 +1359,26 @@ end)
 -- explicitly a first pass, not the final design.
 -- ----------------------------------------------------------------------------
 
--- [name] = consecutive-mismatch count while checkNativeProvenance (inside initNativeExecValidation
--- below) currently sees that native as non-C; nil once it's seen as C again. Declared up here (a
--- top-level local, not inside initNativeExecValidation) so it is reachable both from
--- checkNativeProvenance - which runs long before secureSend even exists, see the ordering note on
--- wrapThreadFunctionForErrorBan above for why that matters - and from the log-only reporting thread
--- near secureSend further down, which is the earliest safe place to actually send anything.
--- Deliberately log-only for now (2026-07-25): this check already produced one real mass false-ban
--- incident on its first live test (PROTECTED_EXEC_NATIVES entries are SUPPOSED to be Lua wrappers,
--- see the PROTECTED_NATIVE_PROVENANCE_NAMES fix above) - after fixing that specific bug, the
--- remaining risk is the same one the original provenancePrimitives comment already flagged for
--- game natives generally ("Cfx can implement public bridges differently across artifacts"), which
--- is a real, unconfirmed-either-way risk, not a hypothetical one anymore given the track record
--- today. Routes through the same non-banning native_cross_check-style reporting pattern instead of
--- noteWeakExecutionAnomaly/reportTamper until the Panel devlog confirms clean against real play.
-local nativeProvenanceMismatches = {}
+-- REMOVED 2026-07-25 (native-provenance-by-C-check, was here as checkNativeProvenance +
+-- PROTECTED_NATIVE_PROVENANCE_NAMES inside initNativeExecValidation below): re-arming it produced
+-- a mass false-ban on the very first live join
+-- (execution-anomaly-threshold:native-provenance:CancelEvent,DeleteObject,DeletePed,... - basically
+-- the entire PROTECTED_NATIVE_PROVENANCE_NAMES set at once). This was not a targeting/logic bug
+-- like the earlier same-day false-bans - the check's whole premise is false on this platform.
+-- Confirmed against the real local FXServer install's own
+-- citizen/scripting/lua/natives_server.lua: EVERY named native, including harmless framework calls
+-- like GetGameTimer, is generated as `function Global.GetGameTimer() return
+-- _in(0xa4ea0691, _rl) end` - a genuine LUA function calling Citizen.InvokeNative internally, never
+-- a raw C function - and natives_loader.lua's `__index` metamethod resolves any not-yet-seen name
+-- the same way (Citizen.LoadNative + load()). debug.getinfo(fn,'S').what therefore reports 'Lua'
+-- for every legitimate native on this runtime, tampered or not - there is no threshold, set
+-- difference, or log-only cooldown that fixes a check whose "trusted" case can never actually
+-- happen. This is exactly the risk the original provenancePrimitives bootstrap comment already
+-- flagged for game natives specifically ("Cfx can implement public bridges differently, a C-source
+-- requirement risks false bans") - this feature ignored that same warning for the exact same class
+-- of function. The independent native_cross_check further down (compares a named native's return
+-- value against a raw Citizen.InvokeNative call using the same hash, not debug.getinfo) does not
+-- share this flaw and remains the real pre-boot cross-check defense.
 
 -- Wrapped in a real function (not a plain do...end block): a bare `return` inside a do...end block
 -- doesn't exit just that block, it exits the enclosing function/chunk - since this sits directly at
@@ -2395,84 +2400,18 @@ local function initNativeExecValidation()
         end
     end
 
-    -- Periodic native-provenance check (2026-07-25, real incident: someone pre-boot-hooked Citizen
-    -- members before this file's invoker ever ran, with zero signal - see the CreateThread/Wait fix
-    -- earlier the same day). Everything else in this file, including the watchdog loop right below,
-    -- only verifies IDENTITY: is the captured reference still what was snapshotted at boot. That can
-    -- never catch a native that was ALREADY a Lua-level forwarder before the snapshot ran - the
-    -- poisoned reference just becomes the trusted baseline everything else faithfully defends. This
-    -- check is independent of any stored baseline: it asks debug.getinfo directly, right now, "is
-    -- this currently a genuine C function" - a question that stays meaningful even if the original
-    -- snapshot was already compromised.
-    --
-    -- Deliberately not folded into provenancePrimitives at bootstrap (see that section's own
-    -- reasoning: "Cfx can implement public bridges differently across artifacts, so asserting a C
-    -- source for those would create a false-ban risk without adding a real trust boundary" - a real,
-    -- not hypothetical, concern for game natives specifically, unlike Lua's own stable stdlib). That
-    -- risk is why this routes through the same weak/multi-observation mechanism as
-    -- verifySecurityCoroutineContext above (WEAK_EXECUTION_ANOMALY_THRESHOLD consecutive
-    -- observations, cleared on any single success) instead of an instant hard finding - a legitimate,
-    -- CONSISTENT artifact difference would need to fail every single tick to ever escalate, giving
-    -- room to notice and exempt it, while genuine tampering (which by definition just started
-    -- happening, i.e. is new and ongoing) still gets caught within a few seconds.
-    -- Real incident, 2026-07-25: this originally unioned PROTECTED_DYNAMIC_FUNCTION_NAMES with
-    -- PROTECTED_EXEC_NATIVES. That's wrong - protectNative (above) deliberately REPLACES
-    -- nativeSnapshot[name] with a Lua closure (the validateNativeCallStack wrapper) for every name
-    -- in PROTECTED_EXEC_NATIVES, by design. Checking "is this still a genuine C function" for those
-    -- names was checking something that was NEVER true after protectNative ran and was never
-    -- supposed to be - it always reported 'Lua', escalated after exactly
-    -- WEAK_EXECUTION_ANOMALY_THRESHOLD (3) ticks, and banned every single joining player
-    -- (execution-anomaly-threshold:native-provenance:<name> for essentially the whole
-    -- PROTECTED_EXEC_NATIVES list at once). Only PROTECTED_DYNAMIC_FUNCTION_NAMES entries that are
-    -- NOT also wrapped by protectNative stay genuine C functions for the life of the session - that
-    -- exclusion is exactly what this set difference computes. This still covers real, meaningful
-    -- ground: GetEntityHealth/GetPedArmour/GetSelectedPedWeapon/GetAmmoInPedWeapon and most other
-    -- state-reading getters a hide-my-cheat hook would actually target live only in
-    -- PROTECTED_DYNAMIC_FUNCTION_NAMES, not PROTECTED_EXEC_NATIVES (which is mostly setters Wails'
-    -- own code never calls at all).
-    local PROTECTED_NATIVE_PROVENANCE_NAMES = {}
-    do
-        local execWrapped = {}
-        for _, name in Trusted.ipairs(PROTECTED_EXEC_NATIVES) do execWrapped[name] = true end
-        for _, name in Trusted.ipairs(PROTECTED_DYNAMIC_FUNCTION_NAMES) do
-            if not execWrapped[name] then
-                PROTECTED_NATIVE_PROVENANCE_NAMES[#PROTECTED_NATIVE_PROVENANCE_NAMES + 1] = name
-            end
-        end
-    end
-    -- Re-armed 2026-07-25 (was log-only after the second false ban that same day - see
-    -- nativeProvenanceMismatches' own declaration comment for that history). The actual bug was
-    -- checking PROTECTED_EXEC_NATIVES entries against "must be C" when protectNative deliberately
-    -- makes them Lua wrappers by design - fixed by using the PROTECTED_DYNAMIC_FUNCTION_NAMES minus
-    -- PROTECTED_EXEC_NATIVES set difference above, not something inherent to arming this check.
-    -- User call: the test server is a controlled environment where a false positive just means "go
-    -- check the devlog and fix it", not a real customer getting banned - re-verify live there before
-    -- this same code ever reaches a real deployment. Still populates nativeProvenanceMismatches too
-    -- (not just the ban path) so a live mismatch remains visible in the devlog even before/if it
-    -- crosses the WEAK_EXECUTION_ANOMALY_THRESHOLD escalation.
-    local function checkNativeProvenance()
-        if not Trusted.debug.getinfo then return end
-        for _, name in Trusted.ipairs(PROTECTED_NATIVE_PROVENANCE_NAMES) do
-            local fn = nativeSnapshot[name]
-            if Trusted.type(fn) == 'function' then
-                local infoOk, info = Trusted.pcall(Trusted.debug.getinfo, fn, 'S')
-                if infoOk and Trusted.type(info) == 'table' and info.what == 'C' then
-                    nativeProvenanceMismatches[name] = nil
-                    clearWeakExecutionAnomaly('native-provenance', name)
-                else
-                    nativeProvenanceMismatches[name] = (nativeProvenanceMismatches[name] or 0) + 1
-                    noteWeakExecutionAnomaly('native-provenance', name)
-                end
-            end
-        end
-    end
+    -- Periodic native-provenance-by-debug.getinfo check REMOVED 2026-07-25 - see the removal note
+    -- near this function's old top-level `nativeProvenanceMismatches` declaration far above for the
+    -- full reasoning (confirmed against real FXServer source: every named native, including harmless
+    -- framework calls, is a genuine Lua function, so "must currently be C" can never pass on this
+    -- platform, live incident: banned on join for CancelEvent/DeleteObject/DeletePed/... on
+    -- essentially the whole PROTECTED_DYNAMIC_FUNCTION_NAMES \ PROTECTED_EXEC_NATIVES set at once).
 
     -- Dedicated re-assert loop for these slots (see "own dedicated periodic re-assert loop" in the
     -- block header for why this isn't folded into the invoker watchdog above in this first pass).
     Trusted.Citizen.CreateThread(function()
         while true do
             Trusted.Citizen.Wait(NATIVE_SLOT_GUARD_INTERVAL_MS)
-            checkNativeProvenance()
             for name, wrapper in Trusted.pairs(wrappedNativeWrappers) do
                 if Trusted.rawget(globalEnvironment, name) ~= wrapper then
                     Trusted.rawset(globalEnvironment, name, wrapper)
@@ -2664,8 +2603,8 @@ local trustedSecureSend = secureSend -- separate upvalue cell for closure-integr
 -- instead reports every mismatch via a new, non-banning secure-transport message kind
 -- (native_cross_check, see server.lua's handler - logDev only, no reportAndBanPlayer call anywhere
 -- in it) so it can be watched in the Panel devlog against real play first. Promote to an actual weak
--- tamper signal (same noteWeakExecutionAnomaly pattern as checkNativeProvenance above) once
--- confirmed clean against real legitimate traffic.
+-- tamper signal (the same noteWeakExecutionAnomaly escalation pattern used elsewhere in this file)
+-- once confirmed clean against real legitimate traffic.
 -- Measured cost on a real server, 2026-07-25: ~0.12ms per tick at the original 5s interval/
 -- all-3-natives-per-tick design - more than double the ENTIRE rest of the anticheat's periodic cost
 -- (the heartbeat alone was ~0.05ms). Native calls are comparatively expensive in FiveM. User
@@ -2768,9 +2707,9 @@ then
                         if nativeCrossCheckValuesMatch(target.result, namedValue, rawValue) then
                             clearWeakExecutionAnomaly('native-cross-check', target.name)
                         else
-                            -- Re-armed 2026-07-25 (was purely log-only) - same
-                            -- noteWeakExecutionAnomaly threshold as checkNativeProvenance above,
-                            -- not an instant ban: the result-marker calling convention for
+                            -- Re-armed 2026-07-25 (was purely log-only) - weak/multi-observation
+                            -- escalation via noteWeakExecutionAnomaly, not an instant ban: the
+                            -- result-marker calling convention for
                             -- float/vector/bool natives has still never been exercised against a
                             -- real FXServer, so a single mismatch is treated as inconclusive, not
                             -- proof, until it repeats. User call to test this live on the
@@ -2791,24 +2730,9 @@ then
     end)
 end
 
--- Drains nativeProvenanceMismatches (populated by checkNativeProvenance, far above - see that
--- table's own declaration comment for the full incident history). Log-only, same reasoning and
--- same non-banning pattern as the native_cross_check thread just above: report every currently
--- non-C protected native so it is visible in the Panel devlog, but do not feed it into
--- reportTamper/any ban path until real play confirms the remaining PROTECTED_DYNAMIC_FUNCTION_NAMES
--- \ PROTECTED_EXEC_NATIVES set is actually clean on this artifact.
-local NATIVE_PROVENANCE_REPORT_INTERVAL_MS = 5000
-Trusted.Citizen.CreateThread(function()
-    while true do
-        Trusted.Citizen.Wait(NATIVE_PROVENANCE_REPORT_INTERVAL_MS)
-        for name, streak in Trusted.pairs(nativeProvenanceMismatches) do
-            Trusted.pcall(secureSend, 'native_provenance_observation', {
-                native = name,
-                streak = streak,
-            }, 'normal')
-        end
-    end
-end)
+-- Devlog drain thread for the native-provenance-by-debug.getinfo check REMOVED 2026-07-25 along
+-- with the check itself (see the removal note far above, near where nativeProvenanceMismatches used
+-- to be declared) - there is nothing left to drain.
 
 -- Do not publish secureSend. Exposing Transport.Send handed injected Lua a first-class encryption
 -- oracle even after SendNUIMessage itself was capability-guarded. All legitimate callers in this

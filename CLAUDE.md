@@ -1173,6 +1173,35 @@ KEINE Vertrauensgrenze – der Client kennt sein eigenes Token). Die Härtung si
   Schritt überhaupt gemacht wurde; ein False-Ban hier wäre nach der bisherigen Erfolgsquote des
   Tages (4 von 4 gemeldeten Vorfällen waren echte Bugs in taggleichem neuem Code) eher
   wahrscheinlich als ein echter Fund.
+- **Native-Provenance-Check komplett entfernt, nicht nur zurückgedreht (2026-07-25, direkt nach dem
+  Scharfschalten oben, User-Report: sofortiger Ban beim Joinen -
+  "execution-anomaly-threshold:native-provenance:CancelEvent,DeleteObject,DeletePed,...", praktisch
+  die gesamte `PROTECTED_NATIVE_PROVENANCE_NAMES`-Liste auf einmal).** Anders als die vier
+  vorherigen False-Bans desselben Tages war das kein Logik-/Targeting-Bug, sondern eine falsche
+  Grundannahme über die Plattform selbst - keine Schwelle, Mengendifferenz oder Log-Only-Phase hätte
+  das je fixen können. Verifiziert gegen die echte lokale FXServer-Quelle
+  (`citizen/scripting/lua/natives_server.lua` UND `natives_loader.lua`): JEDE benannte Native -
+  auch harmlose Framework-Aufrufe wie `GetGameTimer` - ist als generierte LUA-Funktion definiert
+  (`function Global.GetGameTimer() return _in(0xa4ea0691, _rl) end`, `_in` = `Citizen.InvokeNative`),
+  niemals eine rohe C-Funktion; noch nicht aufgelöste Namen laufen über `_G`s `__index`, das
+  `Citizen.LoadNative` + `load(...)` genauso auf eine Lua-Closure abbildet. `debug.getinfo(fn,
+  'S').what == 'C'` konnte auf diesem Runtime für KEINE einzige legitime Native jemals wahr sein -
+  der Check hatte strukturell keinen möglichen True-Positive-Fall, unabhängig von Tampering. Das ist
+  exakt das Risiko, das der ursprüngliche `provenancePrimitives`-Bootstrap-Kommentar für Game-
+  Natives schon explizit benannt hatte ("Cfx kann Natives über Artifacts unterschiedlich
+  implementieren, ein C-Source-Zwang würde False-Bans riskieren") - dieses Feature hat genau diese
+  eigene, früher dokumentierte Warnung ignoriert. Komplett entfernt statt nur wieder auf Log-Only
+  zurückgedreht: `checkNativeProvenance`, `PROTECTED_NATIVE_PROVENANCE_NAMES`, das
+  `nativeProvenanceMismatches`-Log-Drain, sowie server.lua's `handleNativeProvenanceObservation`/
+  `native_provenance_observation`-Handler - nichts davon kann je ein sinnvolles Signal liefern, ein
+  Weiterbetrieb (auch nur zum Loggen) wäre reines Rauschen. Der unabhängige Native-Cross-Check
+  (vergleicht den Rückgabewert einer benannten Native gegen einen rohen
+  `Citizen.InvokeNative`-Aufruf mit demselben Hash, nutzt `debug.getinfo` gar nicht) teilt diese
+  Schwäche nicht und bleibt scharf geschaltet - das ist jetzt die einzige verbleibende
+  Pre-Boot-Cross-Check-Verteidigung. `npm run test:security` grün, beide Lua-Chunks per fengari
+  geparst und kompiliert. **Noch nicht erneut live getestet** - nächster Schritt bleibt derselbe wie
+  immer: erneut joinen und beobachten, ob jetzt nur noch der Cross-Check läuft (15s-Intervall, 14
+  Natives) und keine weiteren False-Bans mehr auftreten.
 - **Regressionstests:** `npm run test:security` parst beide Lua-Chunks und fixiert die Security-
   Verträge; `npm run test:transport` prüft echte WebCrypto↔Node-AES-GCM-Roundtrips, Auth-Tag-
   Manipulation, Replay-Fenster und simulierte CFX-Carrier-Bindings. Der loopback-gesicherte
