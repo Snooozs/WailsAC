@@ -112,6 +112,16 @@ assert.match(client, /signalBootstrapCompromise\('library-semantics'\)/);
 assert.match(client, /debug\.getupvalue\(debugProbe, 1\)/);
 assert.match(client, /Citizen\.SetEventRoutine/);
 assert.match(client, /Citizen\.SetBoundaryRoutine/);
+// A forwarding Lua wrapper installed before Wails starts must not pass merely because it preserves
+// ordinary primitive behavior. The bootstrap admits only the expected non-dumpable C/runtime
+// standard-library closures, using string.dump and debug.getinfo as independent provenance probes.
+assert.match(client, /local bootstrapStringDump = string and string\.dump/);
+assert.match(client, /local bootstrapDebugGetInfo = debug and debug\.getinfo/);
+assert.match(client, /string\.dump, function\(\) return true end, true/);
+assert.match(client, /local function isTrustedRuntimePrimitive\(fn\)/);
+assert.match(client, /local dumpOk = bootstrapPcall\(bootstrapStringDump, fn, true\)/);
+assert.match(client, /info\.what == 'C'/);
+assert.match(client, /signalBootstrapCompromise\('primitive-provenance'\)/);
 
 // `_ENV` is a lexical chunk upvalue rather than an `_G` slot. Capture it before even the Luraph
 // development fallback runs, then monitor it from a non-virtualized closure that can restore a nil

@@ -102,6 +102,8 @@ do
     local bootstrapIpairs = ipairs
     local bootstrapTostring = tostring
     local bootstrapTriggerServerEvent = TriggerServerEvent
+    local bootstrapStringDump = string and string.dump
+    local bootstrapDebugGetInfo = debug and debug.getinfo
 
     local function signalBootstrapCompromise(name)
         -- Calling a non-nil but non-callable replacement will intentionally stop this chunk. When
@@ -231,11 +233,63 @@ do
             return false
         end
         local debugInfo = debug.getinfo(debugProbe, 'S')
-        return bootstrapType(debugInfo) == 'table' and bootstrapType(debugInfo.short_src) == 'string'
+        if bootstrapType(debugInfo) ~= 'table' or bootstrapType(debugInfo.short_src) ~= 'string' or
+           debugInfo.what ~= 'Lua' then
+            return false
+        end
+
+        -- `string.dump` is an independent provenance primitive: it produces a binary chunk for a
+        -- normal Lua closure, but refuses every real C/runtime closure. Check that behavior on a
+        -- known local closure now so the provenance pass below does not blindly trust a hostile
+        -- replacement of string.dump either.
+        local dumpOk, dumped = bootstrapPcall(string.dump, function() return true end, true)
+        return dumpOk == true and bootstrapType(dumped) == 'string' and string.byte(dumped, 1) == 27
     end)
     if libraryProbeOk ~= true or libraryProbePassed ~= true then
         signalBootstrapCompromise('library-semantics')
         return
+    end
+
+    -- A pre-bootstrap executor can replace a core primitive with a Lua closure that faithfully
+    -- forwards ordinary calls and only filters Wails later (for example a debug wrapper).
+    -- Category and behavior probes alone cannot distinguish that closure from the original. For
+    -- the Lua standard-library primitives below, however, the origin is
+    -- deterministic: they must be non-dumpable C/runtime closures and debug.getinfo must describe
+    -- them as C code. This is deliberately limited to Lua's own stable primitives, not FiveM game
+    -- natives: Cfx can implement public bridges differently across artifacts, so asserting a C
+    -- source for those would create a false-ban risk without adding a real trust boundary.
+    --
+    -- This is an admission check, not the only defense. A hostile native/engine hook could forge
+    -- both introspection primitives before this chunk starts; pure Lua cannot prove authenticity
+    -- against that threat. The later protected-native stack/file validation and server-authoritative
+    -- state checks remain the independent layers for it.
+    local function isTrustedRuntimePrimitive(fn)
+        if bootstrapType(fn) ~= 'function' then return false end
+
+        local dumpOk = bootstrapPcall(bootstrapStringDump, fn, true)
+        if dumpOk == true then return false end
+
+        local infoOk, info = bootstrapPcall(bootstrapDebugGetInfo, fn, 'S')
+        if infoOk ~= true or bootstrapType(info) ~= 'table' then return false end
+        return info.what == 'C' and (info.source == '=[C]' or info.source == '[C]') and
+            info.short_src == '[C]'
+    end
+
+    local provenancePrimitives = {
+        bootstrapType, bootstrapPcall, bootstrapRawget, bootstrapRawset,
+        bootstrapSetMetatable, bootstrapGetMetatable, bootstrapPairs, bootstrapNextPrimitive,
+        bootstrapIpairs, bootstrapTostring,
+        string.byte, string.char, string.sub, string.format, string.find, string.match, string.gsub,
+        bootstrapStringDump,
+        table.concat, table.insert, table.remove,
+        math.floor, math.min,
+        bootstrapDebugGetInfo, debug.getupvalue, debug.setupvalue, debug.gethook, debug.sethook,
+    }
+    for i = 1, #provenancePrimitives do
+        if not isTrustedRuntimePrimitive(provenancePrimitives[i]) then
+            signalBootstrapCompromise('primitive-provenance')
+            return
+        end
     end
 end
 
