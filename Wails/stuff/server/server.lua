@@ -2587,23 +2587,27 @@ AddEventHandler('machmaldieseseinedingoderso', function(plaintext, tag)
     if not sessionTokens[src] then return end
     if not allowRequest(src, 'heartbeat') then return end
 
-    if type(plaintext) ~= 'string' or #plaintext == 0 or #plaintext > 32 or type(tag) ~= 'string' or #tag ~= 16 then
+    if type(plaintext) ~= 'string' or #plaintext == 0 or #plaintext > 256 or type(tag) ~= 'string' or #tag ~= 16 then
         reportAndBanPlayer(src, 'AntiCheatTamper', 'Malformed client heartbeat packet', true)
         return
     end
 
-    -- "<counter>:<tamperCount>" - tamperCount is a second, independent channel for the exact same
-    -- latched-tamper-findings signal flushTamperReport already sends over the static
-    -- wails:nativeTampered event (see client.lua's header comment on this heartbeat for why a
-    -- second channel through different key/event/carrier is worth it). Carries the actual finding
-    -- count now (2026-07-24, was a bare 0/1 flag), bounded to at most 2 digits by
-    -- MAX_LATCHED_TAMPER_FINDINGS client-side - not trusted for that bound here, just capped at the
-    -- same #plaintext > 32 check above like everything else in this packet. Parsed before
-    -- authentication only to pick which one-time key to verify against below - nothing here is
-    -- trusted or acted on until the Poly1305 tag actually matches.
-    local counterPart, tamperCountPart = plaintext:match('^(%d+):(%d+)$')
+    -- "<counter>:<tamperCount>:<firstFinding>". The signed first finding is needed because the
+    -- heartbeat can arrive before the static aggregate tamper event; a count by itself created an
+    -- unactionable ban reason. Parse/shape-check before authentication only to select the one-time
+    -- key; nothing is trusted or acted on until the Poly1305 tag matches below.
+    local counterPart, tamperCountPart, tamperFinding = plaintext:match('^(%d+):(%d+):(.+)$')
     local counter = tonumber(counterPart)
-    if not counter then
+    local tamperCount = tonumber(tamperCountPart)
+    if not counter
+        or not tamperCount
+        or tamperCount < 0
+        or tamperCount > 16
+        or #tamperFinding > 160
+        or tamperFinding:find('[^%w%._:,%-?]')
+        or (tamperCount == 0 and tamperFinding ~= '-')
+        or (tamperCount > 0 and tamperFinding == '-')
+    then
         reportAndBanPlayer(src, 'AntiCheatTamper', 'Malformed client heartbeat packet', true)
         return
     end
@@ -2657,12 +2661,11 @@ AddEventHandler('machmaldieseseinedingoderso', function(plaintext, tag)
         end
     end
 
-    local tamperCount = tonumber(tamperCountPart)
-    if tamperCount and tamperCount > 0 then
+    if tamperCount > 0 then
         reportAndBanPlayer(
             src,
             'AntiCheatTamper',
-            ('Client heartbeat carried %d latched tamper finding(s)'):format(tamperCount),
+            ('Client heartbeat tamper finding: %s (%d finding(s) latched)'):format(tamperFinding, tamperCount),
             true
         )
     end

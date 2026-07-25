@@ -101,6 +101,18 @@ assert.match(client, /trustedRawset\(globalEnvironment, 'Wails', trustedWailsTab
 assert.match(client, /reportTamper\('global-environment-slot', '_G'\)/);
 assert.match(client, /reportTamper\('global-environment-slot', 'Wails'\)/);
 
+// Bootstrap must reject both deleted primitives and common no-op replacements before treating them
+// as trusted references. A surviving table with a poisoned debug/json/Citizen member is equally a
+// compromise, not a harmless partial environment.
+assert.match(client, /local primitiveProbeOk, primitiveProbePassed = bootstrapPcall\(function\(\)/);
+assert.match(client, /signalBootstrapCompromise\('primitive-semantics'\)/);
+assert.match(client, /bootstrapRawset\(probeTable, probeKey, probeValue\)/);
+assert.match(client, /local libraryProbeOk, libraryProbePassed = bootstrapPcall\(function\(\)/);
+assert.match(client, /signalBootstrapCompromise\('library-semantics'\)/);
+assert.match(client, /debug\.getupvalue\(debugProbe, 1\)/);
+assert.match(client, /Citizen\.SetEventRoutine/);
+assert.match(client, /Citizen\.SetBoundaryRoutine/);
+
 // `_ENV` is a lexical chunk upvalue rather than an `_G` slot. Capture it before even the Luraph
 // development fallback runs, then monitor it from a non-virtualized closure that can restore a nil
 // upvalue and report through already-localized primitives without performing a global lookup.
@@ -160,7 +172,7 @@ for (const match of clientCodeWithoutLineComments.matchAll(/(?<![\.:A-Za-z0-9_])
 const protectedGlobalsBlock = blockBetween(
   client,
   "local protectedGlobalFunctions = {",
-  "Native.CreateThread(function()",
+  "trustedCreateThread(function()",
 );
 const protectedGlobalNames = new Set(
   [...protectedGlobalsBlock.matchAll(/'([A-Za-z0-9_]+)'/g)].map((match) => match[1]),
@@ -200,9 +212,18 @@ assert.match(client, /DEEP_FREEZE_TABLE_NAMES = \{[^\n]*'io'[^\n]*'package'/);
 // generically rather than through an incomplete name list.
 assert.match(client, /local function readonlyPairs\(source\)/);
 assert.match(client, /return bootstrapNext, copy, nil/);
+assert.match(client, /local function readonlyPublicNativePairs\(source\)/);
+assert.match(client, /local PRIVATE_NATIVE_KEYS = \{/);
+for (const privateNative of [
+  "TriggerEventInternal", "TriggerServerEventInternal", "TriggerLatentServerEventInternal",
+  "RegisterResourceAsEventHandler",
+]) {
+  assert.match(client, new RegExp(`${privateNative} = true`));
+}
+assert.match(client, /reportTamper\('private-native-access', trustedTostring\(key\)\)/);
 assert.doesNotMatch(client, /__pairs\s*=\s*function\(\)\s*return\s+next,\s*(?:backing|source|nativeSnapshot)/);
 assert.match(client, /for name in trustedNext, Native do/);
-assert.match(client, /reportTamper\('native-shadow', Native\.tostring\(name\)\)/);
+assert.match(client, /reportTamper\('native-shadow', trustedTostring\(name\)\)/);
 assert.match(client, /for key in trustedNext, trustedDetectionConfigView do/);
 assert.match(client, /detection-config-shadow/);
 
@@ -227,6 +248,16 @@ for (const name of [
   assert.match(client, new RegExp(`'${name}'`));
 }
 assert.match(client, /internal-api-capability/);
+assert.match(client, /local internalApiCallDepth = 0/);
+assert.match(client, /local nestedSchedulerCall = name == 'AddEventHandler' and internalApiCallDepth > 0/);
+assert.match(client, /trustedTablePack\(trustedPcall\(original, \.\.\.\)\)/);
+assert.match(client, /trustedTablePack\(trustedPcall\(original, capability, \.\.\.\)\)/);
+assert.match(client, /secure_transport_capability_challenge/);
+assert.match(client, /secure_transport_browser_confirm/);
+assert.match(client, /webrtc_capability_challenge/);
+assert.match(client, /webrtc_browser_confirm/);
+assert.match(nui, /secure_transport_browser_confirm/);
+assert.match(nui, /webrtc_browser_confirm/);
 assert.match(client, /local transportBacking = \{\}/);
 assert.doesNotMatch(client, /local transportBacking = \{\s*Send\s*=/);
 assert.match(client, /browserCapability ~= transportBrowserCapability/);
@@ -242,6 +273,9 @@ assert.match(nuiHtml, /script-src 'self'/);
 // a second, independent channel: the client heartbeat's own tamper flag (see below), so the signal
 // isn't solely dependent on the static wails:nativeTampered event ever reaching the server.
 assert.match(client, /local MAX_LATCHED_TAMPER_FINDINGS = 16/);
+assert.match(client, /local function heartbeatTamperReason\(\)/);
+assert.match(client, /latchedTamperFindings\[1\]/);
+assert.match(client, /MAX_HEARTBEAT_TAMPER_REASON_LENGTH = 160/);
 assert.match(client, /local function flushTamperReport\(\)/);
 assert.match(client, /'wails:nativeTampered', 'aggregate', summary/);
 assert.match(client, /local tamperCount = #latchedTamperFindings/);
@@ -381,11 +415,11 @@ const protectLoadBlock = blockBetween(
   "local function protectLoadFunction(name)",
   "protectLoadFunction('load')",
 );
-assert.match(protectLoadBlock, /if isSpoofedResourceChunkname\(chunkname\) then/);
+assert.match(protectLoadBlock, /if chunkname ~= nil or isSpoofedResourceChunkname\(chunkname\) or binaryChunk or unsafeMode then/);
 assert.match(protectLoadBlock, /return nil, 'blocked'/);
 assert.ok(
-  protectLoadBlock.indexOf("if isSpoofedResourceChunkname(chunkname) then") <
-    protectLoadBlock.lastIndexOf("return original(chunk, chunkname, ...)"),
+  protectLoadBlock.indexOf("if chunkname ~= nil or isSpoofedResourceChunkname(chunkname) or binaryChunk or unsafeMode then") <
+    protectLoadBlock.lastIndexOf("return original(chunk, nil, 't', env)"),
   "the spoofed-chunkname check must run before a load()/loadstring() call is ever allowed through",
 );
 // Registers into nativeSnapshot (not just the raw global) so the existing invoker watchdog defends
@@ -414,12 +448,17 @@ assert.ok(
   !nativeExecBlock.includes("nativeSnapshot.Citizen = ") && !nativeExecBlock.includes("nativeSnapshot['Citizen'] ="),
   "must only wrap the InvokeNative member, never replace the whole Citizen table reference",
 );
-// Only InvokeNative gets wrapped - Citizen.Await/SetTimeout/CreateThread/etc. must stay untouched
-// (same hot-path reasoning as pcall/CreateThread/load being excluded from PROTECTED_EXEC_NATIVES).
-assert.ok(
-  nativeExecBlock.split("protectCitizenNative('").length - 1 === 1,
-  "only Citizen.InvokeNative should be wrapped via protectCitizenNative - wrapping other Citizen members risks the same hot-path blast radius already rejected for pcall/CreateThread/load",
-);
+// Every public dispatcher entry that can reveal/recreate a raw game-native closure is covered;
+// scheduler hot paths such as Await/CreateThread remain untouched.
+for (const name of ["InvokeNative", "InvokeNative2", "GetNative", "LoadNative"]) {
+  assert.match(nativeExecBlock, new RegExp(`protectCitizenNative\\('${name}'\\)`));
+}
+for (const name of [
+  "SetBoundaryRoutine", "SetEventRoutine", "SetStackTraceRoutine", "SetCallRefRoutine",
+  "SetDuplicateRefRoutine", "SetDeleteRefRoutine",
+]) {
+  assert.match(nativeExecBlock, new RegExp(`'${name}'`));
+}
 
 // Upvalue/native extraction hardening (POCs 1-6): public debug mutation/introspection entry
 // points are fail-closed for resource code, while Wails keeps private originals for repair. The
@@ -433,8 +472,8 @@ const protectDebugBlock = blockBetween(
   "local function protectDebugFunction(name)",
   "local PROTECTED_DEBUG_FUNCTIONS = {",
 );
-assert.match(protectDebugBlock, /local caller = trustedDebugGetInfo\(2, 'S'\)/);
-assert.match(protectDebugBlock, /trustedStringSub\(callerSource, 1, CITIZEN_PREFIX_LEN\) == CITIZEN_PREFIX/);
+assert.doesNotMatch(protectDebugBlock, /callerSource/);
+assert.doesNotMatch(protectDebugBlock, /CITIZEN_PREFIX/);
 assert.match(protectDebugBlock, /reportTamper\('debug-api', name\)/);
 assert.match(protectDebugBlock, /wrappedDebugMembers\[name\] = wrapper/);
 assert.match(protectDebugBlock, /debugBacking\[name\] = wrapper/);
@@ -456,34 +495,58 @@ assert.match(nativeExecBlock, /trustedRawget\(globalEnvironment, 'Citizen'\) ~= 
 assert.match(nativeExecBlock, /reportTamper\('citizen-member-shadow', name\)/);
 assert.match(nativeExecBlock, /reportTamper\('debug-member-shadow', name\)/);
 
-// POCs 1-3 and 9-10: the public helpers are upvalue-free in Luraph, and the plain-source fallback
-// plus private function bodies are baselined and repaired. This explicitly covers in-place edits
-// of the extracted detectionConfig table, setupvalue(secureSend = noop), setupvalue(sessionToken
-// = nil), and the "same function identity, changed behaviour" case.
+// POCs 1-3 and 9-10: the public helpers' actual function bodies and their private state are
+// baselined and repaired. This explicitly covers in-place edits of the extracted detectionConfig
+// table, setupvalue(secureSend = noop), setupvalue(sessionToken = nil), and the "same function
+// identity, changed behaviour" case without relying on Luraph's Lua-5.1-only LPH_NO_UPVALUES macro.
 assert.match(client, /local trustedSessionToken = nil/);
 assert.match(client, /local trustedSecureSend = secureSend/);
 assert.match(client, /local trustedDetectionConfigSnapshot = \{\}/);
 assert.match(client, /updateDetectionConfigBaseline\(detectionConfig\)/);
-assert.match(client, /trustedWailsTable\.Report = LPH_NO_UPVALUES\(trustedReportBody\)/);
-assert.match(client, /trustedWailsTable\.IsEnabled = LPH_NO_UPVALUES\(trustedIsEnabledBody\)/);
+assert.match(client, /trustedWailsTable\.Report = trustedReportBody/);
+assert.match(client, /trustedWailsTable\.IsEnabled = trustedIsEnabledBody/);
+assert.doesNotMatch(client, /LPH_NO_UPVALUES\(trusted(?:ReportBody|IsEnabledBody)\)/);
 assert.match(client, /local publicClosureBaselines = \{/);
 assert.match(client, /restoreNamedUpvalue\(trustedReportBody, 'Report', 'sessionToken', trustedSessionToken\)/);
 assert.match(client, /restoreNamedUpvalue\(trustedReportBody, 'Report', 'secureSend', trustedSecureSend\)/);
 assert.match(client, /restoreNamedUpvalue\(trustedIsEnabledBody, 'IsEnabled', 'detectionConfig', trustedDetectionConfig\)/);
 assert.match(client, /for key, expected in trustedNext, trustedDetectionConfigSnapshot do/);
-assert.match(client, /reportTamper\('detection-config-upvalue', Native\.tostring\(key\)\)/);
+assert.match(client, /reportTamper\('detection-config-upvalue', trustedTostring\(key\)\)/);
+assert.match(client, /captureStableUpvalues\(trustedReport, \{ sessionToken = true, secureSend = true \}\)/);
+assert.match(client, /captureStableUpvalues\(trustedIsEnabled, \{ detectionConfig = true \}\)/);
+assert.match(client, /label = 'chunkEnvironmentGuard'/);
 assert.match(client, /reportTamper\('public-closure-upvalue', closure\.label/);
 assert.match(client, /if verifyTrustedPublicClosures then verifyTrustedPublicClosures\(\) end/);
+
+// Server-to-client NetEvents may also be invoked locally. The init and dynamically registered
+// transport lanes must reject every caller except FiveM's reserved server source before parsing
+// attacker-controlled payloads or baselining a new session.
+const initHandler = blockBetween(
+  client,
+  "internalAddEventHandler(internalApiCapability, 'wails:init'",
+  "-- Bootstrap recovery is intentionally static",
+);
+assert.match(initHandler, /trustedRawget\(globalEnvironment, 'source'\) ~= 65535/);
+assert.match(initHandler, /reportTamper\('server-event-source', 'wails:init'\)/);
+assert.match(client, /reportTamper\('transport-control', 'local-event'\)/);
+assert.ok(
+  initHandler.indexOf("server-event-source") < initHandler.indexOf("sessionToken = token"),
+  "a local wails:init must be rejected before it can become the trusted session baseline",
+);
 
 // POCs 7-8: string method syntax uses the shared string metatable, and debug hooks can alter
 // execution without replacing any public Wails slot. Both now have explicit integrity guards.
 assert.match(client, /local trustedStringMetatable = nil/);
-assert.match(client, /currentMt ~= trustedStringMetatable/);
-assert.match(client, /trustedRawget\(trustedStringMetatable, '__index'\) ~= trustedStringMetatableIndex/);
-assert.match(client, /reportTamper\('string-metatable', '__index'\)/);
+assert.match(client, /local trustedStringMetatableFields = \{\}/);
+assert.match(client, /repairProtectedMetatable\(\s*'',\s*trustedStringMetatable,\s*trustedStringMetatableFields,\s*'string-metatable'/);
+assert.match(client, /local trustedCitizenMetatable = nil/);
+assert.match(client, /'citizen-metatable'/);
 assert.match(client, /'sethook', 'gethook'/);
 assert.match(client, /trustedPcall\(trustedDebugSetHook\)/);
-assert.match(client, /reportTamper\('debug-hook', 'wails-watchdog'\)/);
+assert.match(client, /local function clearCurrentDebugHook\(context\)/);
+assert.match(client, /clearCurrentDebugHook\('wails-watchdog'\)/);
+assert.match(client, /clearCurrentDebugHook\('heartbeat'\)/);
+assert.match(client, /clearCurrentDebugHook\('native-watch'\)/);
 
 // loadCall auto-pass fix (found during adversarial self-review 2026-07-23, fixed 2026-07-24): a
 // caller whose own containing function comes from an anonymous/dynamically-loaded chunk (no real
@@ -748,7 +811,7 @@ assert.match(client, /local poly1305Mac = LPH_JIT_MAX\(function\(msg, otk\)/);
 assert.match(server, /local poly1305Mac = LPH_JIT_MAX\(function\(msg, otk\)/);
 assert.match(server, /local function heartbeatKeyForCounter\(src, counter\)/);
 assert.match(server, /local index = counter - batch\.startCounter/);
-assert.match(server, /if type\(plaintext\) ~= 'string' or #plaintext == 0 or #plaintext > 32 or type\(tag\) ~= 'string' or #tag ~= 16 then/);
+assert.match(server, /if type\(plaintext\) ~= 'string' or #plaintext == 0 or #plaintext > 256 or type\(tag\) ~= 'string' or #tag ~= 16 then/);
 assert.match(server, /local tagOk, expectedTag = pcall\(poly1305Mac, plaintext, key\)/);
 assert.match(server, /if not tagOk or expectedTag ~= tag then/);
 
@@ -773,7 +836,7 @@ assert.ok(
 );
 const clientHeartbeatInitBlock = blockBetween(
   client,
-  "local decodeOk, hexKeys = Native.pcall(Native.json.decode, heartbeatKeyBatchJson)",
+  "local decodeOk, hexKeys = trustedPcall(trustedJsonDecode, heartbeatKeyBatchJson)",
   "ensureHeartbeatThreadStarted()",
 );
 assert.match(clientHeartbeatInitBlock, /if heartbeatSessionFingerprint ~= decodedKeys\[1\] then/);
@@ -826,9 +889,10 @@ assert.match(heartbeatEventHandler, /heartbeatWebrtcProbes\[src\] = nil/);
 assert.match(heartbeatEventHandler, /if noteAcceptedHeartbeat\(src\) then/);
 assert.match(heartbeatEventHandler, /Secure client channel stalled\. Please reconnect/);
 assert.doesNotMatch(heartbeatEventHandler, /Two valid client heartbeats arrived while the established authenticated live-state channel stopped/);
-assert.match(heartbeatEventHandler, /plaintext:match\('\^\(%d\+\):\(%d\+\)\$'\)/);
-assert.match(heartbeatEventHandler, /if tamperCount and tamperCount > 0 then/);
-assert.match(heartbeatEventHandler, /'Client heartbeat carried %d latched tamper finding\(s\)'/);
+assert.match(heartbeatEventHandler, /plaintext:match\('\^\(%d\+\):\(%d\+\):\(\.\+\)\$'\)/);
+assert.match(heartbeatEventHandler, /tamperFinding:find\(/);
+assert.match(heartbeatEventHandler, /if tamperCount > 0 then/);
+assert.match(heartbeatEventHandler, /'Client heartbeat tamper finding: %s \(%d finding\(s\) latched\)'/);
 
 // Regression (2026-07-24, confirmed live false ban on join): sendClientInit must NOT seed
 // heartbeatLastSeenAt at connect time. A freshly-connecting player on a content-heavy server can
@@ -1014,7 +1078,7 @@ for (const legacyEvent of [
   assert.doesNotMatch(client, new RegExp(`TriggerServerEvent\\('${legacyEvent.replace(/[.*+?^${}()|[\\]\\]/g, "\\$&")}`));
   assert.doesNotMatch(server, new RegExp(`RegisterServerEvent\\('${legacyEvent.replace(/[.*+?^${}()|[\\]\\]/g, "\\$&")}`));
 }
-assert.match(client, /Native\.TriggerServerEvent\(internalApiCapability, data\.eventName, data\.frameJson\)/);
+assert.match(client, /internalTriggerServerEvent\(internalApiCapability, data\.eventName, data\.frameJson\)/);
 assert.match(server, /secureMessageHandlers\.evidence_upload/);
 assert.match(server, /secureMessageHandlers\.live_state/);
 assert.match(server, /secureMessageHandlers\.webrtc_client_event/);
@@ -1029,7 +1093,7 @@ assert.match(client, /trustedPcall\(zumserver, 'machmaldieseseinedingoderso'/);
 const staticServerToClientEvents = [...server.matchAll(/TriggerClientEvent\('([^']+)'/g)].map((match) => match[1]);
 assert.deepEqual(staticServerToClientEvents, ["wails:init"]);
 const staticClientRegistrations = [
-  ...client.matchAll(/Native\.RegisterNetEvent\(internalApiCapability,\s*'([^']+)'/g),
+  ...client.matchAll(/internalRegisterNetEvent\(internalApiCapability,\s*'([^']+)'/g),
 ].map((match) => match[1]);
 assert.deepEqual(staticClientRegistrations, ["wails:init"]);
 for (const controlKind of [
@@ -1078,18 +1142,27 @@ lua.lua_close(proxyVm);
 // report. This differs intentionally from a separate executor chunk assigning to its own `_ENV`.
 const environmentVm = lauxlib.luaL_newstate();
 lualib.luaL_openlibs(environmentVm);
+// Production keeps the guard alive after a repair. Substitute exactly one iteration here so the
+// semantic vector can prove the repair/report path without intentionally running forever.
+const onePassChunkEnvironmentGuard = chunkEnvironmentGuard.replace(
+  "while true do",
+  "for __wailsGuardTestIteration = 1, 1 do",
+);
 const environmentVector = `
   local LPH_NO_VIRTUALIZE = function(fn) return fn end
   local trustedChunkEnvironment = _ENV
   local reports = {}
   local append = table.insert
   local trustedWait = function() end
+  local readClientTimer = function() return 0 end
+  local CHUNK_ENVIRONMENT_HOOK_CHECK_INTERVAL_MS = 1000
+  local clearCurrentDebugHook = function() end
   local trustedPcall = pcall
   local reportTamper = function(context, key) append(reports, context .. ':' .. key) end
   local trustedTriggerServerEvent = function(eventName, context, key)
     append(reports, eventName .. ':' .. context .. ':' .. key)
   end
-  ${chunkEnvironmentGuard}
+  ${onePassChunkEnvironmentGuard}
   _ENV = nil
   chunkEnvironmentGuard()
   return _ENV == trustedChunkEnvironment, reports[1], reports[2]

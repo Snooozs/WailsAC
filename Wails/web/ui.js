@@ -318,7 +318,14 @@
       || typeof message.type !== 'string'
       || message.browserCapability !== browserCapability
     ) return;
-    if (message.type === 'secure_transport_init') {
+    if (message.type === 'secure_transport_capability_challenge') {
+      const challenge = message.data && message.data.challenge;
+      if (typeof challenge !== 'string') return;
+      nuiCallback('secure_transport_browser_confirm', { challenge }).catch((error) => {
+        reportStatus('browser_confirm_failed', error && error.message ? error.message : String(error));
+        setTimeout(() => announceBrowserReady(), 250);
+      });
+    } else if (message.type === 'secure_transport_init') {
       enqueueControl(() => initialize(message.data && message.data.configJson), 'init_failed');
     } else if (message.type === 'secure_transport_send') {
       enqueueSend(message.data);
@@ -1253,6 +1260,30 @@
 
     const data = message.data || {};
 
+    if (message.type === 'webrtc_capability_challenge') {
+      if (typeof data.challenge !== 'string') return;
+      fetch(`https://${GetParentResourceName()}/webrtc_browser_confirm`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json; charset=UTF-8' },
+        body: JSON.stringify({
+          browserCapability: webrtcBrowserCapability,
+          challenge: data.challenge,
+        }),
+      })
+        .then((response) => {
+          if (!response.ok) throw new Error(`webrtc_browser_confirm_${response.status}`);
+          return response.json();
+        })
+        .then((body) => {
+          if (!body || body.success !== true) throw new Error('webrtc_browser_confirm_rejected');
+          return startEvidenceRecorder();
+        })
+        .catch(() => {
+          setTimeout(() => announceWebrtcBrowserReady(0), 250);
+        });
+      return;
+    }
+
     switch (message.type) {
       case 'start_stream':
         handleStartStream(data.streamId, data.iceServers, data.probeId);
@@ -1288,7 +1319,6 @@
       })
       .then((body) => {
         if (!body || body.success !== true) throw new Error('webrtc_browser_ready_rejected');
-        startEvidenceRecorder().catch((err) => console.error('[Wails] failed to start evidence ring buffer:', err));
       })
       .catch(() => {
         if (attempt < 20) setTimeout(() => announceWebrtcBrowserReady(attempt + 1), 250);
