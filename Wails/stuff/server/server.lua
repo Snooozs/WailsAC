@@ -186,10 +186,11 @@ local DEV = false -- TEMPORARY for native-watch diagnosis, 2026-07-16 — flip b
 -- Auto-update on boot: hardcoded switch (customers only get the pre-built zip, no server.cfg knob).
 -- ON by default. Set to false in code to disable. When on, the resource pulls the latest signed
 -- bundle from the Panel at boot, writes its own files, and self-restarts.
--- OFF while we're actively testing (standing instruction from the user, 2026-07-24) - an
--- in-progress test build self-overwriting/restarting mid-session is exactly what this must not do
--- right now. Flip back to true before a real customer-facing build.
-local AUTO_UPDATE = true
+-- OFF while we're actively testing (standing instruction from the user, 2026-07-24, reconfirmed
+-- 2026-07-25 after this drifted back to true) - an in-progress test build self-overwriting/
+-- restarting mid-session is exactly what this must not do right now. Flip back to true only right
+-- before a real customer-facing build, never as a routine edit.
+local AUTO_UPDATE = false
 
 local WAILS_TAG = '^0[^1Wails^0] '
 
