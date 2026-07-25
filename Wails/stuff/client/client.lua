@@ -543,8 +543,16 @@ local trustedWait = nativeSnapshot.Wait
 -- limit or weak-observation gate on that specific tamper category, banning on the very first
 -- cross-check tick after join. Capturing the true raw reference here, before any wrapping exists,
 -- sidesteps the validator entirely rather than needing to satisfy it.
+-- Bundled into one table (not four separate locals) - see the 200-active-local incident further
+-- down (nativeCrossCheckConfig's own comment) for why this file counts every top-level local
+-- against one shared ceiling now.
 local trustedRawInvokeNative = nativeSnapshot.Citizen and nativeSnapshot.Citizen.InvokeNative
-local trustedResultAsInteger = nativeSnapshot.Citizen and nativeSnapshot.Citizen.ResultAsInteger
+local trustedCitizenResultMarkers = nativeSnapshot.Citizen and {
+    integer = nativeSnapshot.Citizen.ResultAsInteger,
+    float = nativeSnapshot.Citizen.ResultAsFloat,
+    vector = nativeSnapshot.Citizen.ResultAsVector,
+    anyway = nativeSnapshot.Citizen.ReturnResultAnyway,
+}
 
 -- Uncaught script errors ban on first occurrence (user-requested 2026-07-25, deliberately with no
 -- "wait for a repeat" grace period and no scope limit to just this file's own infrastructure -
@@ -2596,31 +2604,81 @@ local trustedSecureSend = secureSend -- separate upvalue cell for closure-integr
 -- confirmed clean against real legitimate traffic.
 -- Measured cost on a real server, 2026-07-25: ~0.12ms per tick at the original 5s interval/
 -- all-3-natives-per-tick design - more than double the ENTIRE rest of the anticheat's periodic cost
--- (the heartbeat alone was ~0.05ms). Native calls are comparatively expensive in FiveM; 10 of them
--- (PlayerPedId + 3 natives x [named call + raw InvokeNative + ResultAsInteger]) every 5s is not a
--- reasonable price for a diagnostic that is not even armed yet. OFF by default now - the design
--- below (one native per tick, 30s interval - 18x fewer native calls per unit time than the
--- original) is ready to enable cheaply once the user actually wants to resume gathering data, but
--- does not run unless explicitly turned on.
--- Bundled into one table (not four separate locals) partly for tidiness and partly because this
--- fused single-chunk file is one long "main function" as far as Lua's compiler is concerned - every
--- top-level `local` in the whole file counts against the same hard 200-active-local ceiling, and
--- this file was pushed over it during today's additions (confirmed via a real compile, not just an
--- IDE hint: "too many local variables (limit is 200) in main function"). Consolidating related
--- constants into one table is the standard fix for slot pressure without changing any behavior.
+-- (the heartbeat alone was ~0.05ms). Native calls are comparatively expensive in FiveM. User
+-- feedback after seeing that number: the absolute cost isn't the real problem, the 5s cadence is -
+-- one rotating native per 15s tick instead of three per 5s tick is the agreed middle ground (~9x
+-- fewer native calls per unit time than the original, not 18x, but visibly less "every 5 seconds").
+--
+-- Expanded 2026-07-25 from 3 to 14 targets (user request: "wir brauchen die gleiche prot für alle"),
+-- covering every PROTECTED_DYNAMIC_FUNCTION_NAMES entry with BOTH a real, verified hash AND a
+-- single plain Entity/Ped-handle argument - kept deliberately to that shape (no Player-typed args
+-- needing _ts() string conversion, no multi-argument natives) to avoid a fifth calling-convention
+-- bug in the same class as the previous ones today. Hashes and result-marker types were grepped
+-- from citizen/scripting/v8/natives_server.js on the real local FXServer install, exactly like the
+-- original 3 - NOT guessed. The large majority of PROTECTED_DYNAMIC_FUNCTION_NAMES (the IsPedX
+-- animation/state booleans, IsControlPressed, GetGameplayCamRot, etc.) are genuinely client-only and
+-- have no server-side JS binding to verify against with this same technique - they are simply not
+-- included here rather than guessed, and PROTECTED_EXEC_NATIVES (mostly setters Wails never calls)
+-- isn't a good fit for cross-checking at all: there's no "current value" a setter call could
+-- disagree with a raw invoke about the way a getter's return value can.
+--
+-- Type-aware: `result` picks which Citizen.ResultAsX()/ReturnResultAnyway() marker the raw call
+-- needs and how the two values get compared (exact for int/bool, small-epsilon for float/vector -
+-- two reads of the same frame's state should be identical, but floats always deserve a tolerance
+-- rather than a brittle `==`).
 local nativeCrossCheckConfig = {
     enabled = false,
-    intervalMs = 30000,
+    intervalMs = 15000,
     targets = {
-        { name = 'GetEntityHealth', hash = 0x8E3222B7 },
-        { name = 'GetPedArmour', hash = 0x2CE311A7 },
-        { name = 'GetSelectedPedWeapon', hash = 0xD240123E },
+        { name = 'GetEntityHealth', hash = 0x8E3222B7, result = 'int' },
+        { name = 'GetPedArmour', hash = 0x2CE311A7, result = 'int' },
+        { name = 'GetSelectedPedWeapon', hash = 0xD240123E, result = 'int' },
+        { name = 'GetEntityModel', hash = 0xDAFCB3EC, result = 'int' },
+        { name = 'NetworkGetEntityOwner', hash = 0x526FEE31, result = 'int' },
+        { name = 'NetworkGetFirstEntityOwner', hash = 0x1E546224, result = 'int' },
+        { name = 'GetEntitySpeed', hash = 0x9E1E4798, result = 'float' },
+        { name = 'GetEntityVelocity', hash = 0xC14C9B6B, result = 'vector' },
+        { name = 'GetEntityCoords', hash = 0x1647F1CB, result = 'vector' },
+        { name = 'DoesEntityExist', hash = 0x3AC90869, result = 'bool' },
+        { name = 'IsPedInAnyVehicle', hash = 0x3B0171EE, result = 'bool' },
+        { name = 'IsPedRagdoll', hash = 0xC833BBE1, result = 'bool' },
+        { name = 'IsPedStrafing', hash = 0xEFEED13C, result = 'bool' },
+        { name = 'IsPedOnMount', hash = 0x43103006, result = 'bool' },
     },
 }
+-- nativeCrossCheckValuesMatch and its epsilon are declared INSIDE this if-block on purpose, not as
+-- top-level locals - both are only ever needed here, and this file is already tight against Lua's
+-- 200-active-local-per-function ceiling (see nativeCrossCheckConfig's own comment on that incident
+-- earlier today). A block-scoped local's slot is freed once its `end` is reached, so keeping these
+-- inside the `if` costs nothing after this block finishes, unlike a top-level local which stays
+-- "active" for the rest of the file. trustedMathAbs was never captured as its own local for the
+-- same reason - nativeSnapshot.math.abs is used inline instead of adding one more permanent slot.
 if nativeCrossCheckConfig.enabled
     and trustedType(trustedRawInvokeNative) == 'function'
-    and trustedType(trustedResultAsInteger) == 'function'
+    and trustedType(trustedCitizenResultMarkers) == 'table'
 then
+    local NATIVE_CROSS_CHECK_FLOAT_EPSILON = 0.01
+    local trustedMathAbs = nativeSnapshot.math.abs
+    local function nativeCrossCheckValuesMatch(resultType, namedValue, rawValue)
+        if resultType == 'int' or resultType == 'bool' then
+            return namedValue == rawValue
+        end
+        if resultType == 'float' then
+            return trustedType(namedValue) == 'number' and trustedType(rawValue) == 'number'
+                and trustedMathAbs(namedValue - rawValue) < NATIVE_CROSS_CHECK_FLOAT_EPSILON
+        end
+        if resultType == 'vector' then
+            if trustedType(namedValue) ~= 'table' and trustedType(namedValue) ~= 'vector3' then return true end
+            if trustedType(rawValue) ~= 'table' and trustedType(rawValue) ~= 'vector3' then return true end
+            local nx, ny, nz = namedValue.x, namedValue.y, namedValue.z
+            local rx, ry, rz = rawValue.x, rawValue.y, rawValue.z
+            if trustedType(nx) ~= 'number' or trustedType(rx) ~= 'number' then return true end
+            return trustedMathAbs(nx - rx) < NATIVE_CROSS_CHECK_FLOAT_EPSILON
+                and trustedMathAbs(ny - ry) < NATIVE_CROSS_CHECK_FLOAT_EPSILON
+                and trustedMathAbs(nz - rz) < NATIVE_CROSS_CHECK_FLOAT_EPSILON
+        end
+        return true
+    end
     trustedCreateThread(function()
         local nextTargetIndex = 1
         while true do
@@ -2631,18 +2689,18 @@ then
                 local target = targets[nextTargetIndex]
                 nextTargetIndex = nextTargetIndex % #targets + 1
                 local namedFn = nativeSnapshot[target.name]
-                if trustedType(namedFn) == 'function' then
+                local marker = target.result == 'int' and trustedCitizenResultMarkers.integer
+                    or target.result == 'float' and trustedCitizenResultMarkers.float
+                    or target.result == 'vector' and trustedCitizenResultMarkers.vector
+                    or trustedCitizenResultMarkers.anyway
+                if trustedType(namedFn) == 'function' and trustedType(marker) == 'function' then
                     local namedOk, namedValue = trustedPcall(namedFn, ped)
-                    local rawOk, rawValue = trustedPcall(
-                        trustedRawInvokeNative, target.hash, ped, trustedResultAsInteger()
-                    )
-                    if namedOk and rawOk and trustedType(namedValue) == 'number'
-                        and trustedType(rawValue) == 'number' and namedValue ~= rawValue
-                    then
+                    local rawOk, rawValue = trustedPcall(trustedRawInvokeNative, target.hash, ped, marker())
+                    if namedOk and rawOk and not nativeCrossCheckValuesMatch(target.result, namedValue, rawValue) then
                         trustedPcall(secureSend, 'native_cross_check', {
                             native = target.name,
-                            named = namedValue,
-                            raw = rawValue,
+                            named = trustedTostring(namedValue),
+                            raw = trustedTostring(rawValue),
                         }, 'normal')
                     end
                 end

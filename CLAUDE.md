@@ -1032,6 +1032,32 @@ KEINE Vertrauensgrenze – der Client kennt sein eigenes Token). Die Härtung si
   in separate Locals - dieselbe Technik, die hier schon zur Rettung half.
   `npm run test:security` grün, `client.lua` per fengari sowohl geparst als auch (via
   `luaL_loadstring`) tatsächlich kompiliert.
+- **Cross-Check von 3 auf 14 Natives erweitert, Intervall auf 15s (2026-07-25, User: "0.12ms ist
+  nicht sooo schlimm aber jede 5 sek ist zu viel" + "wir brauchen die gleiche prot für alle").**
+  Alle 14 Ziele haben echte, verifizierte Hashes aus `citizen/scripting/v8/natives_server.js` auf
+  dem lokalen FXServer-Install (nicht geraten) UND ein einfaches Entity-/Ped-Handle als einzigem
+  Argument (bewusst kein Player-typisiertes Argument mit `_ts()`-String-Konvertierung, keine
+  Multi-Argument-Natives - um nicht einen fünften Aufrufkonventions-Bug derselben Klasse wie heute
+  einzubauen): `GetEntityHealth`, `GetPedArmour`, `GetSelectedPedWeapon`, `GetEntityModel`,
+  `NetworkGetEntityOwner`, `NetworkGetFirstEntityOwner`, `GetEntitySpeed`, `GetEntityVelocity`,
+  `GetEntityCoords`, `DoesEntityExist`, `IsPedInAnyVehicle`, `IsPedRagdoll`, `IsPedStrafing`,
+  `IsPedOnMount`. Jetzt typ-bewusst statt hartkodiert auf Integer: `result = 'int'|'float'|'vector'|
+  'bool'` steuert sowohl den passenden `Citizen.ResultAsX()`/`ReturnResultAnyway()`-Marker als auch
+  die Vergleichslogik (exakt für int/bool, kleine Epsilon-Toleranz für float/vector). Der Großteil
+  von `PROTECTED_DYNAMIC_FUNCTION_NAMES` (die ganze `IsPedX`-Animations-/Zustands-Liste,
+  `IsControlPressed`, `GetGameplayCamRot`, etc.) ist echt client-only und hat keine server-seitige
+  JS-Bindung zum Verifizieren - bewusst nicht mit reingenommen statt geraten.
+  `PROTECTED_EXEC_NATIVES` (überwiegend Setter, die Wails nie selbst aufruft) eignet sich konzeptionell
+  nicht für Cross-Checking: ein Setter hat keinen "aktuellen Wert", mit dem ein roher Aufruf
+  uneinig sein könnte, anders als ein Getter-Rückgabewert.
+  **Wieder über die 200-Local-Grenze gerutscht beim Erweitern** (bestätigt per echtem Compile, nicht
+  nur IDE-Hinweis) - `nativeCrossCheckValuesMatch` und ihre Epsilon-Konstante wandern jetzt bewusst
+  IN den `if nativeCrossCheckConfig.enabled...`-Block statt Top-Level-Locals zu sein, weil ein
+  Block-gescoptes Local seinen Slot beim `end` wieder freigibt, ein Top-Level-Local aber für den
+  Rest der Datei aktiv bleibt. `trustedMathAbs` wurde bewusst nie als eigener Local gecaptured,
+  `nativeSnapshot.math.abs` wird stattdessen inline benutzt - derselbe Grund.
+  **Weiterhin standardmäßig AUS** (`nativeCrossCheckConfig.enabled = false`) - noch nicht live
+  getestet, `npm run test:security` grün, `client.lua` per fengari geparst und kompiliert.
 - **Regressionstests:** `npm run test:security` parst beide Lua-Chunks und fixiert die Security-
   Verträge; `npm run test:transport` prüft echte WebCrypto↔Node-AES-GCM-Roundtrips, Auth-Tag-
   Manipulation, Replay-Fenster und simulierte CFX-Carrier-Bindings. Der loopback-gesicherte
