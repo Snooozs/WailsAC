@@ -689,6 +689,64 @@ KEINE Vertrauensgrenze – der Client kennt sein eigenes Token). Die Härtung si
   auch den vormals separaten Secure-Transport-Code). Dadurch werden
   bestehende Installationen beim Panel-Rollout nicht falsch gesperrt, während der neue Transport
   vollständig Teil des signierten Bundles ist.
+- **Zwei konkrete Bypass-Lücken aus einem Codex-Review gefixt (2026-07-25).** Erstens: eine Reihe
+  Waffen-/Bewegungs-/Fahrzeug-Cheat-Natives (`GiveWeaponToPed`, `AddAmmoToPed`,
+  `SetPedInfiniteAmmo`, `SetRunSprintMultiplierForPlayer`, `SetPedMoveRateOverride`,
+  `SetEntityVelocity`, `ApplyForceToEntity`, `SetVehicleCheatPowerIncrease`,
+  `NetworkSetInSpectatorMode`, `SetNightvision`, `AddExplosion`) standen weder in
+  `PROTECTED_EXEC_NATIVES` noch in `PROTECTED_DYNAMIC_FUNCTION_NAMES` und liefen komplett ungeprüft
+  - ergänzt in `PROTECTED_EXEC_NATIVES` nach dem bestehenden Muster. Zweitens:
+  `TriggerServerEventInternal`/`TriggerEventInternal`/`TriggerLatentServerEventInternal`/
+  `RegisterResourceAsEventHandler` (die Low-Level-Bridges unter den capability-gated
+  `TriggerServerEvent`/`AddEventHandler`/`RegisterNetEvent`-Wrappern aus `protectInternalApi`) waren
+  nur identitäts-überwacht, nicht call-gated - eine vorab gespeicherte Roh-Referenz konnte damit
+  beliebige Server-Events feuern und die `internalApiCapability`-Prüfung komplett umgehen. Neue
+  `protectEventBridge()`-Funktion mit **invertierter** Polarität gegenüber `protectNative`: dort wird
+  ein direkter citizen:-Caller abgelehnt (anomal für z.B. `SetEntityHealth`), hier ist er der EINZIGE
+  legitime Fall (CFX's scheduler.lua implementiert `TriggerServerEvent`/`AddEventHandler` intern über
+  genau diese Bridges) - erlaubt daher nur einen direkten `citizen:/scripting/lua/`-Caller, alles
+  andere wird abgelehnt und gemeldet. Wails' eigener Versand ist unberührt: die bestehende private
+  Fast-Path-Referenz auf `TriggerServerEventInternal` (Zeile ~510, für den `msgpack_pack_args`-Trick)
+  wird VOR dem neuen Wrapper aus `protectedDynamicFunctions` gecaptured und berührt danach nie wieder
+  den globalen Slot. `npm run test:security` grün, `client.lua` zusätzlich per fengari
+  (`lauxlib.luaL_loadstring`) syntaktisch geparst - beides ersetzt kein echtes Live-Testen auf dem
+  FXServer, das wie bei jeder client.lua-Änderung in diesem Projekt noch aussteht, insbesondere für
+  `protectEventBridge`: falsch verkabelt würde das JEDEN `TriggerServerEvent`/`AddEventHandler`-Aufruf
+  brechen (Server-Log beobachten nach Deploy). Bewusst NICHT angefasst: der von Codex ebenfalls
+  gemeldete >1000-Zeichen-`_ENV`/`getfenv`-Fallback in `isCallSiteValid` - der validiert bereits gegen
+  echten Dateiinhalt an der gemeldeten Zeile (`doesLineContainString` liest über `LoadResourceFile`),
+  ein Ausnutzen setzt also voraus, dass `debug.getinfo` für einen fremden Call-Frame `source`/
+  `currentline` einer echten Ressourcendatei vortäuscht - das reduziert sich auf dieselbe bereits
+  akzeptierte Grenze wie überall sonst (vorab gespeicherte rohe `load`-Referenz vor Wails' eigenem
+  `protectLoadFunction`-Wrapper), keine eigenständige neue Lücke.
+- **Panel-seitiger Autorisierungs-Bypass bei Ban-Evidence gefixt (2026-07-25, Codex-Review über
+  ingress-api/apps/server).** `evidenceRouter` (`Panel/apps/server/src/routes/evidence.ts`) prüfte
+  bis dahin nur `getOwnedLicense` (reine Mitgliedschaft, keine Permission) für beide Routen -
+  während `bansRouter` fürs bloße Anzeigen der Banliste bereits `MANAGE_BANS` verlangt
+  (`getLicenseForPermission`). Der WS-Upgrade in `hub.ts` prüfte ebenfalls nur `getOwnedLicense`,
+  und `redactForNonAdmin` nullt beim `ban:created`-Fanout zwar `ban.reason`, ließ `evidenceUrl`
+  aber unangetastet durch. Ergebnis: jedes eingeladene Mitglied ganz ohne Permissions bekam per WS
+  die volle `evidenceUrl`, konnte darüber `manifest.json` abrufen - und die enthält denselben
+  ungeklemmten `reason`-Freitext wie `Ban.reason` (server.lua schreibt ihn 1:1 in den
+  `evidenceStart`-Payload, ingress-api spreadet `capture.metadata` roh hinein) - kompletter Bypass
+  der extra gebauten, oben dokumentierten MANAGE_ADMINS-Gate für Ban-Reasons, über einen zweiten,
+  ungeschützten Pfad. Gefixt: `evidenceRouter` verlangt jetzt `MANAGE_BANS` (gleiche Schwelle wie
+  `bansRouter`s Anzeige-Gate), und die Datei-Route redigiert zusätzlich `manifest.json`s
+  `reason`-Feld auf `null`, sofern der Aufrufer nicht `isLicenseAdminTier` ist (Owner oder
+  `MANAGE_ADMINS`) - exakt dieselbe Schwelle wie `serializeBan`. Frontend liest `reason` aus
+  `manifest.json` nirgends (nur `ban.reason` via `serializeBan`), daher keine UI-Regression. Dabei
+  gleich mitgefixt, selber Review-Batch: `captureId` (server.lua's `requestBanEvidence`) hatte nur
+  ~20 Bit echte Entropie (`math.random(100000, 999999)`, `src`/`GetGameTimer()` tragen kaum
+  Entropie bei) - kein aktueller Angriffspfad mehr nach dem Permission-Fix, aber als
+  Defense-in-Depth auf ~50 Bit verbreitert. Und `TURN_SECRET`
+  (`Panel/apps/server/src/lib/turn-credentials.ts`) fiel bei fehlender Env-Var still auf einen
+  hartkodierten String zurück statt wie `getInternalEvidenceToken` in Produktion fail-closed
+  `null` zurückzugeben (vergessenes Secret hätte den selbstgehosteten coturn-Relay zum offenen
+  Proxy gemacht) - jetzt spiegelt `getTurnSecret()` exakt dasselbe Muster, beide Call-Sites in
+  `webrtc.ts` behandeln `null` mit `503 turn_not_configured`. `tsc --noEmit` in `apps/server` grün,
+  `npm run test:security` grün, `server.lua` per fengari geparst. **Noch nicht live getestet** -
+  insbesondere die MANAGE_BANS-Gate-Änderung sollte gegen einen echten Multi-Rollen-Testfall im
+  Dashboard verifiziert werden, bevor sie als bestätigt gilt.
 - **Regressionstests:** `npm run test:security` parst beide Lua-Chunks und fixiert die Security-
   Verträge; `npm run test:transport` prüft echte WebCrypto↔Node-AES-GCM-Roundtrips, Auth-Tag-
   Manipulation, Replay-Fenster und simulierte CFX-Carrier-Bindings. Der loopback-gesicherte

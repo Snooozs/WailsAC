@@ -1,8 +1,17 @@
 import { createHmac } from "node:crypto";
 
-const TURN_SECRET = process.env.TURN_SECRET ?? "wails_turn_dev_secret";
+// Same fail-closed pattern as getInternalEvidenceToken (@wails/crypto): a hardcoded fallback
+// secret shipped in the repo/obfuscated bundle would let anyone compute valid ephemeral TURN
+// credentials themselves the moment ops forgets to set this in production, turning the
+// self-hosted coturn relay into an open proxy. Dev keeps a convenience default; production returns
+// null and callers must refuse to hand out credentials rather than sign with a public fallback.
 const TURN_URL = process.env.TURN_URL ?? "turn:localhost:3478";
 const TURN_CREDENTIAL_TTL_SECONDS = 3600;
+
+function getTurnSecret(): string | null {
+  if (process.env.TURN_SECRET) return process.env.TURN_SECRET;
+  return process.env.NODE_ENV === "production" ? null : "wails_turn_dev_secret";
+}
 
 /**
  * coturn's standard `use-auth-secret` ephemeral-credential scheme: username is a Unix
@@ -10,9 +19,12 @@ const TURN_CREDENTIAL_TTL_SECONDS = 3600;
  * base64(HMAC-SHA1(secret, username)) — coturn derives the same HMAC itself to verify,
  * so no shared credential ever needs to be stored anywhere.
  */
-export function generateTurnCredentials(): { iceServers: RTCIceServerLike[] } {
+export function generateTurnCredentials(): { iceServers: RTCIceServerLike[] } | null {
+  const secret = getTurnSecret();
+  if (!secret) return null;
+
   const username = `${Math.floor(Date.now() / 1000) + TURN_CREDENTIAL_TTL_SECONDS}:wails`;
-  const credential = createHmac("sha1", TURN_SECRET).update(username).digest("base64");
+  const credential = createHmac("sha1", secret).update(username).digest("base64");
 
   return {
     iceServers: [

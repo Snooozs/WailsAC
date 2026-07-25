@@ -2094,8 +2094,15 @@ end)
 local function requestBanEvidence(src, detectionType, reason)
     if GetPlayerName(src) == nil then return nil end
 
+    -- The third segment is defense-in-depth, not the access control: evidence access is gated by
+    -- the Panel's MANAGE_BANS permission check (routes/evidence.ts), same bar as viewing the ban
+    -- list at all - not by this ID being unguessable. Still widened from a 6-digit/~900k-value
+    -- math.random draw (src/GetGameTimer() contribute little real entropy of their own - src is a
+    -- small connection slot number, GetGameTimer() is bounded by server uptime) to reduce the
+    -- value of a blind-guessing attempt against a misconfigured/future caller that forgets to
+    -- permission-check.
     local capture = {
-        captureId = ('%d-%d-%d'):format(src, GetGameTimer(), math.random(100000, 999999)),
+        captureId = ('%d-%d-%d'):format(src, GetGameTimer(), math.random(100000000000000, 999999999999999)),
         promise = promise.new(),
         detectionType = detectionType,
         reason = reason,

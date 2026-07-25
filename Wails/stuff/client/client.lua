@@ -1780,6 +1780,13 @@ local function initNativeExecValidation()
         'CreateObject', 'CreateObjectNoOffset', 'CreateVehicle', 'CreatePed',
         'CreatePedInsideVehicle', 'ClonePed', 'ClonePedEx', 'SpawnVehicle', 'SpawnObject',
         'SetStateBagValue',
+        -- Added 2026-07-25 (Codex bypass review): weapon/movement/vehicle-cheat natives that were
+        -- reachable completely unchecked - not listed here, not in PROTECTED_DYNAMIC_FUNCTION_NAMES
+        -- either, so neither call-gated nor even identity-watchdogged. Same "Wails' own code never
+        -- legitimately calls these" reasoning as the rest of this list.
+        'GiveWeaponToPed', 'AddAmmoToPed', 'SetPedInfiniteAmmo', 'SetRunSprintMultiplierForPlayer',
+        'SetPedMoveRateOverride', 'SetEntityVelocity', 'ApplyForceToEntity',
+        'SetVehicleCheatPowerIncrease', 'NetworkSetInSpectatorMode', 'SetNightvision', 'AddExplosion',
     }
     for i = 1, #PROTECTED_EXEC_NATIVES do
         protectNative(PROTECTED_EXEC_NATIVES[i])
@@ -1898,6 +1905,63 @@ local function initNativeExecValidation()
         'SendNUIMessage',
     }) do
         protectInternalApi(name)
+    end
+
+    -- Added 2026-07-25 (Codex bypass review). TriggerServerEventInternal/TriggerEventInternal/
+    -- TriggerLatentServerEventInternal/RegisterResourceAsEventHandler sit one layer below the public
+    -- TriggerServerEvent/TriggerEvent/AddEventHandler/RegisterNetEvent wrappers protectInternalApi
+    -- guards above - CFX's own scheduler.lua implements those public functions by calling straight
+    -- into these bridges. Until now the four were only in PROTECTED_DYNAMIC_FUNCTION_NAMES (identity
+    -- watchdog: restores the reference if overwritten) but never call-gated, so a pre-saved raw
+    -- reference to e.g. TriggerServerEventInternal fires an arbitrary server net event directly,
+    -- completely skipping the internalApiCapability check every public wrapper enforces.
+    --
+    -- protectNative's generic validateNativeCallStack cannot be reused here: it explicitly REJECTS a
+    -- direct citizen:-prefixed caller (see 'exec-direct-citizen' above) - correct for natives like
+    -- SetEntityHealth, where scheduler.lua calling directly would itself be anomalous, but backwards
+    -- for these four, where scheduler.lua calling directly is the ONLY legitimate shape (that's
+    -- literally how CFX implements TriggerServerEvent/AddEventHandler/RegisterNetEvent under the
+    -- hood). Wails' own code never calls any of these four directly - the sole exception,
+    -- TriggerServerEventInternal's fast path above (trustedTriggerServerEventInternal), captures its
+    -- reference from protectedDynamicFunctions BEFORE this wrapper installs and never touches the
+    -- global again, so it is unaffected by anything below. The correct polarity is therefore inverted
+    -- from protectNative: allow only when the immediate caller is genuinely citizen:-sourced, reject
+    -- and report everything else.
+    --
+    -- nativeSnapshot/protectedDynamicFunctions are kept in sync with the wrapper (same fix protectNative
+    -- already applies) - otherwise the general invoker watchdog would restore the raw original every
+    -- tick while this wrapper reinstalls itself, the exact two-watchdogs-fighting bug documented above
+    -- for TriggerServerEvent (continuous reportTamper flapping that flushes into a guaranteed ban).
+    local function protectEventBridge(name)
+        local original = globalEnvironment[name]
+        if trustedType(original) ~= 'function' then return end -- not present on this build, skip
+
+        local wrapper = function(...)
+            local stacks = gatherStack(2)
+            local caller = stacks[2] or {}
+            local callerSrc = caller.short_src
+            local isCitizen = trustedType(callerSrc) == 'string'
+                and trustedStringSub(callerSrc, 1, CITIZEN_PREFIX_LEN) == CITIZEN_PREFIX
+            if not isCitizen then
+                if reportTamper then reportTamper('native-exec', 'bridge-direct-caller:' .. name) end
+                return
+            end
+            return original(...)
+        end
+
+        wrappedNativeWrappers[name] = wrapper
+        nativeSnapshot[name] = wrapper
+        if protectedDynamicFunctions[name] ~= nil then
+            protectedDynamicFunctions[name] = wrapper
+        end
+        trustedRawset(globalEnvironment, name, wrapper)
+    end
+
+    for _, name in trustedIpairs({
+        'TriggerServerEventInternal', 'TriggerEventInternal', 'TriggerLatentServerEventInternal',
+        'RegisterResourceAsEventHandler',
+    }) do
+        protectEventBridge(name)
     end
 
     -- Citizen.InvokeNative closes the gap left by the removed bare-global 'InvokeNative' entry

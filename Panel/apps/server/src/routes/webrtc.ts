@@ -29,8 +29,11 @@ webrtcRouter.post("/licenses/:id/webrtc/request-stream", async (req, res) => {
   const parsed = requestStreamSchema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: "invalid_body" });
 
+  const turnCredentials = generateTurnCredentials();
+  if (!turnCredentials) return res.status(503).json({ error: "turn_not_configured" });
+
   const streamId = randomUUID();
-  const { iceServers } = generateTurnCredentials();
+  const { iceServers } = turnCredentials;
 
   publishDownstreamEvent(license.id, {
     type: "webrtc:start_stream_request",
@@ -72,8 +75,11 @@ webrtcRouter.post("/licenses/:id/webrtc/claim-heartbeat-liveness-probe", async (
   );
   if (claimed !== "OK") return res.status(409).json({ error: "already_claimed" });
 
+  const turnCredentials = generateTurnCredentials();
+  if (!turnCredentials) return res.status(503).json({ error: "turn_not_configured" });
+
   const streamId = randomUUID();
-  const { iceServers } = generateTurnCredentials();
+  const { iceServers } = turnCredentials;
   publishDownstreamEvent(license.id, {
     type: "webrtc:start_stream_request",
     playerId,

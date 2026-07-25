@@ -2,7 +2,7 @@ import { Router, type Request } from "express";
 import { z } from "zod";
 import { getInternalEvidenceToken } from "@wails/crypto";
 import { EVIDENCE_CAPTURE_ID_REGEX, EVIDENCE_FILE_NAMES } from "@wails/types";
-import { getOwnedLicense } from "../lib/license-access.js";
+import { getLicenseForPermission, isLicenseAdminTier } from "../lib/license-access.js";
 
 export const evidenceRouter = Router();
 
@@ -10,9 +10,15 @@ const captureIdSchema = z.string().regex(EVIDENCE_CAPTURE_ID_REGEX);
 const fileNameSchema = z.enum(EVIDENCE_FILE_NAMES);
 const INGRESS_URL = (process.env.INGRESS_URL ?? "http://localhost:3002").replace(/\/$/, "");
 
+// Gated to MANAGE_BANS — same bar bans.ts uses to view the ban list at all (see its "MANAGE_BANS
+// gates viewing too, not just creating/deleting" comment). Evidence is ban detail, so a member who
+// can't even see the ban list must not be able to view/download its clip, screenshot, or manifest
+// either. Previously gated only by getOwnedLicense (plain membership, no permission check) - any
+// invited member with zero granted permissions could open the WS, receive ban:created's
+// un-redacted evidenceUrl, and fetch the evidence directly, bypassing this exact permission bar.
 async function getAuthorizedEvidence(req: Request) {
   const licenseId = typeof req.params.id === "string" ? req.params.id : "";
-  const license = await getOwnedLicense(licenseId, req.user!);
+  const license = await getLicenseForPermission(licenseId, req.user!, "MANAGE_BANS");
   if (!license) return null;
   const captureId = captureIdSchema.safeParse(typeof req.params.captureId === "string" ? req.params.captureId : "");
   if (!captureId.success) return null;
@@ -44,7 +50,24 @@ evidenceRouter.get("/licenses/:id/evidence/:captureId/:fileName", async (req, re
   );
   if (!upstream.ok) return res.status(upstream.status === 403 ? 502 : 404).json({ error: "not_found" });
 
-  const body = Buffer.from(await upstream.arrayBuffer());
+  let body = Buffer.from(await upstream.arrayBuffer());
+  // manifest.json carries the same free-text detection reason as Ban.reason (server.lua's
+  // evidenceStart payload sets it, ingress-api spreads it straight into the file - see
+  // handleEvidenceStart/handleEvidenceFinalize). MANAGE_BANS alone only buys category-level
+  // visibility elsewhere in this codebase (serializeBan/redactForNonAdmin gate the actual reason
+  // text behind the stricter owner-or-MANAGE_ADMINS tier) - mirror that here instead of handing
+  // every MANAGE_BANS holder the raw reason through this second, previously-unredacted path.
+  if (fileName.data === "manifest.json" && !isLicenseAdminTier(authorized.license, req.user!.id)) {
+    try {
+      const manifest = JSON.parse(body.toString("utf8")) as Record<string, unknown>;
+      if ("reason" in manifest) manifest.reason = null;
+      body = Buffer.from(JSON.stringify(manifest));
+    } catch {
+      // Malformed manifest from upstream - fail closed by refusing to serve it rather than
+      // risking an unredacted reason slipping through unparsed.
+      return res.status(502).json({ error: "invalid_manifest" });
+    }
+  }
   res.setHeader("Content-Type", upstream.headers.get("content-type") ?? "application/octet-stream");
   res.setHeader("Content-Length", String(body.length));
   res.setHeader("Cache-Control", "private, no-store");
