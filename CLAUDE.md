@@ -955,6 +955,34 @@ KEINE Vertrauensgrenze – der Client kennt sein eigenes Token). Die Härtung si
   Thread-Start (deckt sich mit der gemeldeten "1 finding(s) latched"), die neue keinen und liefert
   weiterhin ein korrektes Source-Label. `npm run test:security` grün, `client.lua` per fengari
   geparst.
+- **Zweiter selbst verursachter False-Ban, direkt danach gefunden (2026-07-25, User-Report:
+  "Attempted overwrite of protected client runtime slots... execution-anomaly-threshold:
+  native-provenance:AddAmmoToPed,AddExplosion,ApplyForceToEntity,..." bei jedem Join).** Diesmal in
+  `checkNativeProvenance` selbst (dem periodischen Native-Provenance-Check von weiter oben).
+  `PROTECTED_NATIVE_PROVENANCE_NAMES` war ursprünglich die Vereinigung aus
+  `PROTECTED_DYNAMIC_FUNCTION_NAMES` UND `PROTECTED_EXEC_NATIVES` - aber `protectNative` (weiter
+  oben in derselben Datei) ersetzt `nativeSnapshot[name]` für JEDEN Namen in
+  `PROTECTED_EXEC_NATIVES` absichtlich durch einen Lua-Closure-Wrapper (den
+  `validateNativeCallStack`-Validator). Der Provenance-Check hat also genau die Natives, die
+  ABSICHTLICH als Lua-Wrapper vorliegen sollen, gegen "muss C sein" geprüft - schlägt garantiert
+  jedes Mal fehl, eskaliert nach genau `WEAK_EXECUTION_ANOMALY_THRESHOLD` (3) Ticks, bannt jeden
+  Joiner fast sofort. Fix: `PROTECTED_NATIVE_PROVENANCE_NAMES` ist jetzt die Mengendifferenz
+  `PROTECTED_DYNAMIC_FUNCTION_NAMES \ PROTECTED_EXEC_NATIVES` (schließt auch das eine bestätigte
+  Überlapp-Mitglied `SetStateBagValue` korrekt aus) - bleibt trotzdem wertvoll, weil genau die
+  Getter, die ein "verstecke meinen Cheat"-Hook realistisch anfassen würde
+  (`GetEntityHealth`/`GetPedArmour`/`GetSelectedPedWeapon`/`GetAmmoInPedWeapon`/etc.), nur in
+  `PROTECTED_DYNAMIC_FUNCTION_NAMES` leben, nicht in `PROTECTED_EXEC_NATIVES` (das sind überwiegend
+  Setter, die Wails' eigener Code nie aufruft).
+  **Zusätzlich, aus Vorsicht nach zwei False-Bans in Folge am selben Tag:** `checkNativeProvenance`
+  bannt jetzt genauso wenig direkt wie der Cross-Check - Fund fließt über eine neue
+  `nativeProvenanceMismatches`-Tabelle (befüllt lange bevor `secureSend` überhaupt existiert, siehe
+  deren Deklarationskommentar für die exakte Ordering-Begründung) in einen neuen Log-Only-Drain-Thread
+  neben dem Cross-Check-Thread, gemeldet als `native_provenance_observation` (`server.lua`s
+  `handleNativeProvenanceObservation` ruft nirgends `reportAndBanPlayer` auf, nutzt denselben
+  `nativecrosscheck`-Rate-Bucket). Kein `reportTamper`/`noteWeakExecutionAnomaly`-Aufruf mehr in
+  `checkNativeProvenance` selbst. Erst nach bestätigt sauberem Devlog über echten Spielbetrieb auf
+  einen echten Weak-Tamper-Signal hochstufen - genau wie Baustein 2. `npm run test:security` grün,
+  beide Lua-Chunks per fengari geparst. **Noch nicht erneut live getestet.**
 - **Regressionstests:** `npm run test:security` parst beide Lua-Chunks und fixiert die Security-
   Verträge; `npm run test:transport` prüft echte WebCrypto↔Node-AES-GCM-Roundtrips, Auth-Tag-
   Manipulation, Replay-Fenster und simulierte CFX-Carrier-Bindings. Der loopback-gesicherte

@@ -1277,6 +1277,22 @@ end)
 -- explicitly a first pass, not the final design.
 -- ----------------------------------------------------------------------------
 
+-- [name] = consecutive-mismatch count while checkNativeProvenance (inside initNativeExecValidation
+-- below) currently sees that native as non-C; nil once it's seen as C again. Declared up here (a
+-- top-level local, not inside initNativeExecValidation) so it is reachable both from
+-- checkNativeProvenance - which runs long before secureSend even exists, see the ordering note on
+-- wrapThreadFunctionForErrorBan above for why that matters - and from the log-only reporting thread
+-- near secureSend further down, which is the earliest safe place to actually send anything.
+-- Deliberately log-only for now (2026-07-25): this check already produced one real mass false-ban
+-- incident on its first live test (PROTECTED_EXEC_NATIVES entries are SUPPOSED to be Lua wrappers,
+-- see the PROTECTED_NATIVE_PROVENANCE_NAMES fix above) - after fixing that specific bug, the
+-- remaining risk is the same one the original provenancePrimitives comment already flagged for
+-- game natives generally ("Cfx can implement public bridges differently across artifacts"), which
+-- is a real, unconfirmed-either-way risk, not a hypothetical one anymore given the track record
+-- today. Routes through the same non-banning native_cross_check-style reporting pattern instead of
+-- noteWeakExecutionAnomaly/reportTamper until the Panel devlog confirms clean against real play.
+local nativeProvenanceMismatches = {}
+
 -- Wrapped in a real function (not a plain do...end block): a bare `return` inside a do...end block
 -- doesn't exit just that block, it exits the enclosing function/chunk - since this sits directly at
 -- the top level of the file, an early `return` in a plain do...end would have silently aborted
@@ -2321,15 +2337,28 @@ local function initNativeExecValidation()
     -- CONSISTENT artifact difference would need to fail every single tick to ever escalate, giving
     -- room to notice and exempt it, while genuine tampering (which by definition just started
     -- happening, i.e. is new and ongoing) still gets caught within a few seconds.
+    -- Real incident, 2026-07-25: this originally unioned PROTECTED_DYNAMIC_FUNCTION_NAMES with
+    -- PROTECTED_EXEC_NATIVES. That's wrong - protectNative (above) deliberately REPLACES
+    -- nativeSnapshot[name] with a Lua closure (the validateNativeCallStack wrapper) for every name
+    -- in PROTECTED_EXEC_NATIVES, by design. Checking "is this still a genuine C function" for those
+    -- names was checking something that was NEVER true after protectNative ran and was never
+    -- supposed to be - it always reported 'Lua', escalated after exactly
+    -- WEAK_EXECUTION_ANOMALY_THRESHOLD (3) ticks, and banned every single joining player
+    -- (execution-anomaly-threshold:native-provenance:<name> for essentially the whole
+    -- PROTECTED_EXEC_NATIVES list at once). Only PROTECTED_DYNAMIC_FUNCTION_NAMES entries that are
+    -- NOT also wrapped by protectNative stay genuine C functions for the life of the session - that
+    -- exclusion is exactly what this set difference computes. This still covers real, meaningful
+    -- ground: GetEntityHealth/GetPedArmour/GetSelectedPedWeapon/GetAmmoInPedWeapon and most other
+    -- state-reading getters a hide-my-cheat hook would actually target live only in
+    -- PROTECTED_DYNAMIC_FUNCTION_NAMES, not PROTECTED_EXEC_NATIVES (which is mostly setters Wails'
+    -- own code never calls at all).
     local PROTECTED_NATIVE_PROVENANCE_NAMES = {}
     do
-        local seen = {}
-        for _, list in trustedIpairs({ PROTECTED_DYNAMIC_FUNCTION_NAMES, PROTECTED_EXEC_NATIVES }) do
-            for _, name in trustedIpairs(list) do
-                if not seen[name] then
-                    seen[name] = true
-                    PROTECTED_NATIVE_PROVENANCE_NAMES[#PROTECTED_NATIVE_PROVENANCE_NAMES + 1] = name
-                end
+        local execWrapped = {}
+        for _, name in trustedIpairs(PROTECTED_EXEC_NATIVES) do execWrapped[name] = true end
+        for _, name in trustedIpairs(PROTECTED_DYNAMIC_FUNCTION_NAMES) do
+            if not execWrapped[name] then
+                PROTECTED_NATIVE_PROVENANCE_NAMES[#PROTECTED_NATIVE_PROVENANCE_NAMES + 1] = name
             end
         end
     end
@@ -2340,9 +2369,9 @@ local function initNativeExecValidation()
             if trustedType(fn) == 'function' then
                 local infoOk, info = trustedPcall(trustedDebugGetInfo, fn, 'S')
                 if infoOk and trustedType(info) == 'table' and info.what == 'C' then
-                    clearWeakExecutionAnomaly('native-provenance', name)
+                    nativeProvenanceMismatches[name] = nil
                 else
-                    noteWeakExecutionAnomaly('native-provenance', name)
+                    nativeProvenanceMismatches[name] = (nativeProvenanceMismatches[name] or 0) + 1
                 end
             end
         end
@@ -2584,6 +2613,25 @@ if trustedType(trustedRawInvokeNative) == 'function' and trustedType(trustedResu
         end
     end)
 end
+
+-- Drains nativeProvenanceMismatches (populated by checkNativeProvenance, far above - see that
+-- table's own declaration comment for the full incident history). Log-only, same reasoning and
+-- same non-banning pattern as the native_cross_check thread just above: report every currently
+-- non-C protected native so it is visible in the Panel devlog, but do not feed it into
+-- reportTamper/any ban path until real play confirms the remaining PROTECTED_DYNAMIC_FUNCTION_NAMES
+-- \ PROTECTED_EXEC_NATIVES set is actually clean on this artifact.
+local NATIVE_PROVENANCE_REPORT_INTERVAL_MS = 5000
+trustedCreateThread(function()
+    while true do
+        trustedWait(NATIVE_PROVENANCE_REPORT_INTERVAL_MS)
+        for name, streak in trustedPairs(nativeProvenanceMismatches) do
+            trustedPcall(secureSend, 'native_provenance_observation', {
+                native = name,
+                streak = streak,
+            }, 'normal')
+        end
+    end
+end)
 
 -- Do not publish secureSend. Exposing Transport.Send handed injected Lua a first-class encryption
 -- oracle even after SendNUIMessage itself was capability-guarded. All legitimate callers in this
