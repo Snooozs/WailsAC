@@ -231,8 +231,21 @@ do
         table.insert(listProbe, 'ails')
         if table.remove(listProbe, 1) ~= 'W' or listProbe[1] ~= 'ails' then return 'table.insert-remove' end
 
+        -- Root cause of the real-build false-ban, confirmed 2026-07-25 via the per-condition tag
+        -- above (reason came back exactly "library-semantics:debug.getupvalue"): Luraph virtualizes
+        -- every closure in this block by default. A virtualized debugProbe is, at the real Lua VM
+        -- level, Luraph's own generic interpreter-dispatch closure - its real upvalues are Luraph's
+        -- bytecode/constant tables, not this file's local `captured`. debug.getupvalue was therefore
+        -- correctly reporting the truth about a virtualized closure; the check just wasn't testing
+        -- what it thought it was testing. LPH_NO_VIRTUALIZE keeps this one closure's real compiled
+        -- form literal even under Luraph (same technique already used for chunkEnvironmentGuard
+        -- further below, for the identical reason: debug-introspection semantics need a genuine,
+        -- unvirtualized closure to mean anything). This is not a weaker check - debugProbe is
+        -- disposable/local-only and never does anything security-relevant itself, so exempting it
+        -- from virtualization costs nothing while making the introspection primitives it tests
+        -- (debug.getupvalue/debug.getinfo) mean what they're supposed to mean again.
         local captured = {}
-        local function debugProbe() return captured end
+        local debugProbe = LPH_NO_VIRTUALIZE(function() return captured end)
         local upvalueName, upvalueValue = debug.getupvalue(debugProbe, 1)
         if bootstrapType(upvalueName) ~= 'string' or upvalueValue ~= captured then
             return 'debug.getupvalue'
@@ -267,7 +280,14 @@ do
         -- true in every real deployment, so trusting it blindly would remove this entire layer for
         -- 100% of production traffic - exactly where it matters most, and exactly the "just disable
         -- the check" shortcut that reopens the hole this file exists to close.
-        local dumpOk, dumped = bootstrapPcall(string.dump, function() return true end, true)
+        -- Same LPH_NO_VIRTUALIZE reasoning as debugProbe above, applied preemptively: string.dump
+        -- extracts a closure's actual compiled bytecode, so if THIS closure were left virtualized,
+        -- a successful dump would capture Luraph's interpreter dispatch bytecode instead of a
+        -- normal compiled closure - an unrelated, second way for this self-test to misfire under a
+        -- real Luraph build that hasn't been observed yet (the getupvalue failure above returned
+        -- before ever reaching this code), but there is no reason to wait for a third failed report
+        -- to apply a fix that is already known-correct.
+        local dumpOk, dumped = bootstrapPcall(string.dump, LPH_NO_VIRTUALIZE(function() return true end), true)
         if dumpOk == true then
             if bootstrapType(dumped) == 'string' and string.byte(dumped, 1) == 27 then return nil end
             return 'string.dump-header'

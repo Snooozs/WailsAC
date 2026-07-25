@@ -120,6 +120,11 @@ assert.match(client, /signalBootstrapCompromise\('library-semantics:' \.\. tostr
 assert.match(client, /local dumpInfoOk, dumpInfo = bootstrapPcall\(debug\.getinfo, string\.dump, 'S'\)/);
 assert.match(client, /dumpInfo\.what == 'C'/);
 assert.match(client, /debug\.getupvalue\(debugProbe, 1\)/);
+// debugProbe must stay literal/unvirtualized under Luraph (2026-07-25, confirmed root cause of the
+// real-build false-ban: a virtualized debugProbe's real upvalues are Luraph's own interpreter
+// state, not this file's `captured`, so debug.getupvalue was truthfully describing a different
+// closure than the one the check meant to test) - without LPH_NO_VIRTUALIZE this regresses silently.
+assert.match(client, /local debugProbe = LPH_NO_VIRTUALIZE\(function\(\) return captured end\)/);
 assert.match(client, /Citizen\.SetEventRoutine/);
 assert.match(client, /Citizen\.SetBoundaryRoutine/);
 // A forwarding Lua wrapper installed before Wails starts must not pass merely because it preserves
@@ -127,7 +132,7 @@ assert.match(client, /Citizen\.SetBoundaryRoutine/);
 // standard-library closures, using string.dump and debug.getinfo as independent provenance probes.
 assert.match(client, /local bootstrapStringDump = string and string\.dump/);
 assert.match(client, /local bootstrapDebugGetInfo = debug and debug\.getinfo/);
-assert.match(client, /string\.dump, function\(\) return true end, true/);
+assert.match(client, /string\.dump, LPH_NO_VIRTUALIZE\(function\(\) return true end\), true/);
 assert.match(client, /local function isTrustedRuntimePrimitive\(fn\)/);
 assert.match(client, /local dumpOk = bootstrapPcall\(bootstrapStringDump, fn, true\)/);
 assert.match(client, /info\.what == 'C'/);

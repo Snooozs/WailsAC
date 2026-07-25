@@ -791,6 +791,25 @@ KEINE Vertrauensgrenze – der Client kennt sein eigenes Token). Die Härtung si
   dem nächsten Luraph-Durchlauf erneut joinen/bannen lassen und den jetzt spezifischen Reason-Text
   im Panel (Ban-Detail, admin-only) mitteilen - erst mit echten Daten aus einem echten Luraph-Build
   lässt sich die tatsächliche Ursache gezielt fixen statt zu raten.
+  **Ursache gefunden (User-Retest mit dem diagnostischen Build, gleicher Tag):** Reason kam als
+  `library-semantics:debug.getupvalue` zurück. Root Cause: Luraph virtualisiert jede Closure in
+  diesem `do...end`-Bootstrap-Block standardmäßig - eine virtualisierte `debugProbe` ist auf Ebene
+  der echten Lua-VM Luraphs eigene generische Interpreter-Dispatch-Closure, deren echte Upvalues
+  Luraphs Bytecode-/Konstanten-Tabellen sind, nicht das lokale `captured` dieser Datei.
+  `debug.getupvalue` berichtete also wahrheitsgemäß über eine andere Closure als die, die der Check
+  eigentlich testen wollte - keine Fehlfunktion von `debug.getupvalue` selbst. Fix: `debugProbe`
+  wird jetzt mit `LPH_NO_VIRTUALIZE(...)` definiert (exakt dieselbe Technik, die die Datei weiter
+  unten schon für `chunkEnvironmentGuard` aus demselben Grund nutzt) - hält diese eine Closure auch
+  unter Luraph literal/unvirtualisiert, damit `debug.getupvalue`/`debug.getinfo` wieder das
+  bedeuten, was der Check erwartet. Keine Abschwächung: `debugProbe` ist rein lokal/wegwerfbar und
+  macht selbst nichts Sicherheitsrelevantes, das Exemptieren von der Virtualisierung kostet also
+  nichts. Präventiv dieselbe Technik auf die `string.dump`-Test-Closure angewendet (dort noch nicht
+  beobachtet, da der `debug.getupvalue`-Fehlschlag vorher `return`ete - aber derselbe
+  Virtualisierungs-Mechanismus hätte dort denselben Effekt: ein erfolgreicher Dump einer
+  virtualisierten Closure würde Luraphs Interpreter-Bytecode statt normalem kompiliertem Code
+  liefern), um nicht auf eine dritte fehlgeschlagene Testrunde zu warten. `npm run test:security`
+  (Testdatei erneut nachgezogen: neue `LPH_NO_VIRTUALIZE`-Wrapper-Patterns fixiert) grün, `client.lua`
+  per fengari geparst. **Noch nicht erneut gegen einen echten Luraph-Build bestätigt.**
 - **Regressionstests:** `npm run test:security` parst beide Lua-Chunks und fixiert die Security-
   Verträge; `npm run test:transport` prüft echte WebCrypto↔Node-AES-GCM-Roundtrips, Auth-Tag-
   Manipulation, Replay-Fenster und simulierte CFX-Carrier-Bindings. Der loopback-gesicherte
