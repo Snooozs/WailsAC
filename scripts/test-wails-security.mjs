@@ -107,8 +107,18 @@ assert.match(client, /reportTamper\('global-environment-slot', 'Wails'\)/);
 assert.match(client, /local primitiveProbeOk, primitiveProbePassed = bootstrapPcall\(function\(\)/);
 assert.match(client, /signalBootstrapCompromise\('primitive-semantics'\)/);
 assert.match(client, /bootstrapRawset\(probeTable, probeKey, probeValue\)/);
-assert.match(client, /local libraryProbeOk, libraryProbePassed = bootstrapPcall\(function\(\)/);
-assert.match(client, /signalBootstrapCompromise\('library-semantics'\)/);
+assert.match(client, /local libraryProbeOk, libraryProbeFailure = bootstrapPcall\(function\(\)/);
+// Per-condition failure tags (2026-07-25 diagnostic pass, after a real Luraph build false-banned
+// under the old single opaque 'library-semantics' reason with no way to tell which check actually
+// failed) - both the thrown-pcall-error path and the named-condition path must still report under
+// the same 'library-semantics' prefix, not a silently different/renamed category.
+assert.match(client, /signalBootstrapCompromise\('library-semantics:pcall-error:' \.\. tostring\(libraryProbeFailure\)\)/);
+assert.match(client, /signalBootstrapCompromise\('library-semantics:' \.\. tostring\(libraryProbeFailure\)\)/);
+// string.dump's own functional failure (expected under real Luraph, which disables it) must still
+// fall back to verifying string.dump's identity is genuinely native via debug.getinfo, never just
+// trust LPH_OBFUSCATED being set - that would remove this whole layer for 100% of production.
+assert.match(client, /local dumpInfoOk, dumpInfo = bootstrapPcall\(debug\.getinfo, string\.dump, 'S'\)/);
+assert.match(client, /dumpInfo\.what == 'C'/);
 assert.match(client, /debug\.getupvalue\(debugProbe, 1\)/);
 assert.match(client, /Citizen\.SetEventRoutine/);
 assert.match(client, /Citizen\.SetBoundaryRoutine/);

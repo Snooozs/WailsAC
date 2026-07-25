@@ -201,41 +201,48 @@ do
     -- A table can survive while the one member Wails needs has already been replaced with a no-op
     -- (`debug.getinfo = function() end`, `json.decode = function() end`, ...). Validate the small,
     -- security-critical table surface now, before it is captured as the trusted baseline.
-    local libraryProbeOk, libraryProbePassed = bootstrapPcall(function()
-        if string.sub('Wails', 1, 1) ~= 'W'
-            or string.byte('A') ~= 65
-            or string.char(65) ~= 'A'
-            or string.format('%s', 'Wails') ~= 'Wails'
-            or string.find('Wails', 'ai', 1, true) ~= 2
-            or string.match('Wails', '^W') ~= 'W'
-            or string.gsub('Wails', 'W', 'V') ~= 'Vails'
-            or table.concat({ 'W', 'ails' }) ~= 'Wails'
-            or math.floor(1.5) ~= 1
-            or math.min(4, 2) ~= 2
-            or bootstrapType(json.decode('{"wails":true}')) ~= 'table'
-            or bootstrapType(Citizen.InvokeNative) ~= 'function'
-            or bootstrapType(Citizen.CreateThread) ~= 'function'
-            or bootstrapType(Citizen.Wait) ~= 'function'
-            or bootstrapType(Citizen.SetEventRoutine) ~= 'function'
-            or bootstrapType(Citizen.SetBoundaryRoutine) ~= 'function'
-        then
-            return false
-        end
+    -- Returns nil on success, or a short tag naming the exact failed condition on failure - the
+    -- original all-or-nothing boolean collapsed every one of these into the single reason
+    -- "library-semantics", which made a real Luraph-build false-positive (2026-07-25, string.dump
+    -- turned out to still be one guess among several possible causes, see below) undiagnosable from
+    -- the ban record alone. The tag flows through signalBootstrapCompromise -> the existing
+    -- wails:bootstrapCompromised -> reportAndBanPlayer pipeline unchanged (already length/UTF-8
+    -- clamped by sanitizeReason, already admin-only per the Ban.reason redaction rules) - no new
+    -- exposure, just a more specific value in a field that was already going to be sent.
+    local libraryProbeOk, libraryProbeFailure = bootstrapPcall(function()
+        if string.sub('Wails', 1, 1) ~= 'W' then return 'string.sub' end
+        if string.byte('A') ~= 65 then return 'string.byte' end
+        if string.char(65) ~= 'A' then return 'string.char' end
+        if string.format('%s', 'Wails') ~= 'Wails' then return 'string.format' end
+        if string.find('Wails', 'ai', 1, true) ~= 2 then return 'string.find' end
+        if string.match('Wails', '^W') ~= 'W' then return 'string.match' end
+        if string.gsub('Wails', 'W', 'V') ~= 'Vails' then return 'string.gsub' end
+        if table.concat({ 'W', 'ails' }) ~= 'Wails' then return 'table.concat' end
+        if math.floor(1.5) ~= 1 then return 'math.floor' end
+        if math.min(4, 2) ~= 2 then return 'math.min' end
+        if bootstrapType(json.decode('{"wails":true}')) ~= 'table' then return 'json.decode' end
+        if bootstrapType(Citizen.InvokeNative) ~= 'function' then return 'Citizen.InvokeNative' end
+        if bootstrapType(Citizen.CreateThread) ~= 'function' then return 'Citizen.CreateThread' end
+        if bootstrapType(Citizen.Wait) ~= 'function' then return 'Citizen.Wait' end
+        if bootstrapType(Citizen.SetEventRoutine) ~= 'function' then return 'Citizen.SetEventRoutine' end
+        if bootstrapType(Citizen.SetBoundaryRoutine) ~= 'function' then return 'Citizen.SetBoundaryRoutine' end
 
         local listProbe = { 'W' }
         table.insert(listProbe, 'ails')
-        if table.remove(listProbe, 1) ~= 'W' or listProbe[1] ~= 'ails' then return false end
+        if table.remove(listProbe, 1) ~= 'W' or listProbe[1] ~= 'ails' then return 'table.insert-remove' end
 
         local captured = {}
         local function debugProbe() return captured end
         local upvalueName, upvalueValue = debug.getupvalue(debugProbe, 1)
         if bootstrapType(upvalueName) ~= 'string' or upvalueValue ~= captured then
-            return false
+            return 'debug.getupvalue'
         end
         local debugInfo = debug.getinfo(debugProbe, 'S')
-        if bootstrapType(debugInfo) ~= 'table' or bootstrapType(debugInfo.short_src) ~= 'string' or
-           debugInfo.what ~= 'Lua' then
-            return false
+        if bootstrapType(debugInfo) ~= 'table' then
+            return 'debug.getinfo:not-table:' .. bootstrapType(debugInfo)
+        end
+        if bootstrapType(debugInfo.short_src) ~= 'string' or debugInfo.what ~= 'Lua' then
+            return 'debug.getinfo:what=' .. bootstrapTostring(debugInfo.what)
         end
 
         -- `string.dump` is an independent provenance primitive: it produces a binary chunk for a
@@ -246,29 +253,39 @@ do
         -- Luraph disables string.dump's FUNCTIONAL behavior in a real obfuscated build - preventing
         -- bytecode extraction of its own protected chunk is the whole point of the tool - so requiring
         -- a successful dump unconditionally false-positived every join on a real Luraph build
-        -- (bootstrap-compromise ban, reason "library-semantics", confirmed 2026-07-25). That is NOT a
-        -- reason to skip this check under LPH_OBFUSCATED: that global is unconditionally true in every
-        -- real customer deployment, so trusting it blindly would remove this entire layer for 100% of
-        -- production traffic - exactly where it matters most, and exactly the "just disable the check"
-        -- shortcut that reopens the hole this file exists to close.
+        -- (bootstrap-compromise ban, reason "library-semantics", first confirmed 2026-07-25). A first
+        -- fix (accept dump failing as long as debug.getinfo still reports string.dump's own identity
+        -- as a genuine C function) did NOT resolve it on a second real-build test - meaning the actual
+        -- failure is either this dump-identity check ALSO failing under this Luraph build (e.g. if it
+        -- nils string.dump out entirely instead of leaving a C function that merely errors on call,
+        -- debug.getinfo(nil, 'S') fails too), or a different condition in this same probe entirely.
+        -- Rather than guess a third time, this whole function now reports exactly which condition
+        -- failed instead of collapsing everything into one opaque "library-semantics" tag - see the
+        -- comment on libraryProbeOk above.
         --
-        -- Real fix: a successful dump with a valid bytecode header is still accepted outright (the
-        -- unobfuscated/dev case, where nothing blocks dump). If dump instead FAILS, that alone is not
-        -- fatal anymore - but it is only forgiven when string.dump itself is still provably the
-        -- genuine native primitive (debug.getinfo reports real C-function identity, the same
-        -- provenance technique isTrustedRuntimePrimitive already uses for every other primitive below),
-        -- never a Lua-level forwarding replacement. A hostile string.dump substitute still has to
-        -- forge that identity to slip through - it can no longer just rely on LPH_OBFUSCATED being set.
+        -- That is NOT a reason to skip this check under LPH_OBFUSCATED: that global is unconditionally
+        -- true in every real deployment, so trusting it blindly would remove this entire layer for
+        -- 100% of production traffic - exactly where it matters most, and exactly the "just disable
+        -- the check" shortcut that reopens the hole this file exists to close.
         local dumpOk, dumped = bootstrapPcall(string.dump, function() return true end, true)
         if dumpOk == true then
-            return bootstrapType(dumped) == 'string' and string.byte(dumped, 1) == 27
+            if bootstrapType(dumped) == 'string' and string.byte(dumped, 1) == 27 then return nil end
+            return 'string.dump-header'
         end
         local dumpInfoOk, dumpInfo = bootstrapPcall(debug.getinfo, string.dump, 'S')
-        return dumpInfoOk == true and bootstrapType(dumpInfo) == 'table' and dumpInfo.what == 'C'
+        if dumpInfoOk == true and bootstrapType(dumpInfo) == 'table' and dumpInfo.what == 'C'
             and (dumpInfo.source == '=[C]' or dumpInfo.source == '[C]') and dumpInfo.short_src == '[C]'
+        then
+            return nil
+        end
+        return 'string.dump-identity:' .. bootstrapType(string.dump)
     end)
-    if libraryProbeOk ~= true or libraryProbePassed ~= true then
-        signalBootstrapCompromise('library-semantics')
+    if libraryProbeOk ~= true then
+        signalBootstrapCompromise('library-semantics:pcall-error:' .. tostring(libraryProbeFailure))
+        return
+    end
+    if libraryProbeFailure ~= nil then
+        signalBootstrapCompromise('library-semantics:' .. tostring(libraryProbeFailure))
         return
     end
 

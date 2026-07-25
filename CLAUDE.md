@@ -771,10 +771,26 @@ KEINE Vertrauensgrenze – der Client kennt sein eigenes Token). Die Härtung si
   sich nicht mehr einfach darauf verlassen, dass `LPH_OBFUSCATED` gesetzt ist.
   `isTrustedRuntimePrimitive` selbst brauchte keine Änderung: der verlangt nur, dass Dump bei einer
   echten C-Primitive FEHLSCHLÄGT (gilt so oder so, ob Luraph Dump global deaktiviert hat oder
-  nicht), nie dass er irgendwo erfolgreich ist. `npm run test:security` grün, `client.lua` per
-  fengari geparst. **Noch nicht gegen einen echten frischen Luraph-Build erneut verifiziert** - der
-  Nutzer sollte nach dem nächsten Obfuskations-Durchlauf bestätigen, dass der Bootstrap-Ban
-  ausbleibt.
+  nicht), nie dass er irgendwo erfolgreich ist.
+  **Dieser zweite Fix hat den False-Ban auf einem echten Luraph-Build NICHT behoben** (User-Retest,
+  gleicher Tag) - `string.dump` ist also entweder nicht die tatsächliche Ursache, oder Luraph nullt
+  `string.dump` komplett statt es als C-Funktion zu belassen, die nur beim Aufruf fehlschlägt (dann
+  scheitert auch die Identitätsprüfung, da `debug.getinfo(nil, 'S')` selbst einen Fehler wirft).
+  Ohne Zugriff auf einen echten Luraph-Build kann das nicht blind weiter geraten werden. Statt eines
+  dritten Rate-Versuchs: der komplette `libraryProbeOk`-Block gibt jetzt bei Fehlschlag einen
+  konkreten Tag zurück statt nur `false` (`libraryProbeFailure`, z.B. `'string.dump-identity:nil'`,
+  `'debug.getinfo:what=nil'`, `'Citizen.SetEventRoutine'`, ...) - fließt unverändert durch die
+  bestehende `signalBootstrapCompromise` → `wails:bootstrapCompromised` → `reportAndBanPlayer`-Pipeline
+  (schon längen-/UTF-8-geklemmt via `sanitizeReason`, schon nur für Panel-Admins sichtbar über die
+  `Ban.reason`-Redaction) - keine neue Exposure, nur ein präziserer Wert in einem Feld, das ohnehin
+  schon verschickt wurde. Auch ein Fehlschlag INNERHALB der Probe-Funktion selbst (pcall schlägt
+  fehl statt `false` zurückzugeben) wird jetzt separat als `'library-semantics:pcall-error:<lua
+  error message>'` gemeldet, statt in der alten Alles-oder-nichts-Prüfung unsichtbar zu verschwinden.
+  `npm run test:security` (Testdatei entsprechend nachgezogen, fixiert jetzt die neuen Variablen-/
+  Reason-Namen) grün, `client.lua` per fengari geparst. **Nächster Schritt liegt beim Nutzer:** nach
+  dem nächsten Luraph-Durchlauf erneut joinen/bannen lassen und den jetzt spezifischen Reason-Text
+  im Panel (Ban-Detail, admin-only) mitteilen - erst mit echten Daten aus einem echten Luraph-Build
+  lässt sich die tatsächliche Ursache gezielt fixen statt zu raten.
 - **Regressionstests:** `npm run test:security` parst beide Lua-Chunks und fixiert die Security-
   Verträge; `npm run test:transport` prüft echte WebCrypto↔Node-AES-GCM-Roundtrips, Auth-Tag-
   Manipulation, Replay-Fenster und simulierte CFX-Carrier-Bindings. Der loopback-gesicherte
