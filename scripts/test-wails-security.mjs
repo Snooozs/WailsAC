@@ -92,12 +92,12 @@ for (const [eventName, nextEvent] of [
 // Post-bootstrap wrappers and raw proxy shadows are restored and reported through the captured
 // TriggerServerEvent reference, not through the public slot being inspected.
 assert.match(client, /global-native-slot/);
-assert.match(client, /trustedRawset\(globalEnvironment, name, trusted\)/);
+assert.match(client, /Trusted\.rawset\(globalEnvironment, name, trusted\)/);
 assert.match(client, /native-shadow/);
-assert.match(client, /trustedPcall\(trustedTriggerServerEvent, 'wails:nativeTampered'/);
+assert.match(client, /Trusted\.pcall\(trustedTriggerServerEvent, 'wails:nativeTampered'/);
 assert.match(client, /local trustedWailsTable = Wails/);
-assert.match(client, /trustedRawset\(globalEnvironment, '_G', globalEnvironment\)/);
-assert.match(client, /trustedRawset\(globalEnvironment, 'Wails', trustedWailsTable\)/);
+assert.match(client, /Trusted\.rawset\(globalEnvironment, '_G', globalEnvironment\)/);
+assert.match(client, /Trusted\.rawset\(globalEnvironment, 'Wails', trustedWailsTable\)/);
 assert.match(client, /reportTamper\('global-environment-slot', '_G'\)/);
 assert.match(client, /reportTamper\('global-environment-slot', 'Wails'\)/);
 
@@ -149,16 +149,20 @@ assert.ok(
 const chunkEnvironmentGuard = blockBetween(
   client,
   "local chunkEnvironmentGuard = LPH_NO_VIRTUALIZE(function()",
-  "trustedPcall(trustedCreateThread, chunkEnvironmentGuard)",
+  "Trusted.pcall(Trusted.Citizen.CreateThread, chunkEnvironmentGuard)",
 );
-assert.match(chunkEnvironmentGuard, /trustedWait\(250\)/);
+assert.match(chunkEnvironmentGuard, /Trusted\.Citizen\.Wait\(250\)/);
 assert.match(chunkEnvironmentGuard, /if _ENV ~= trustedChunkEnvironment then/);
 assert.match(chunkEnvironmentGuard, /_ENV = trustedChunkEnvironment/);
-assert.match(chunkEnvironmentGuard, /trustedPcall\(reportTamper, 'chunk-environment-upvalue', '_ENV'\)/);
+assert.match(chunkEnvironmentGuard, /Trusted\.pcall\(reportTamper, 'chunk-environment-upvalue', '_ENV'\)/);
 assert.match(chunkEnvironmentGuard, /'wails:nativeTampered'/);
 assert.match(chunkEnvironmentGuard, /'chunk-environment-upvalue:_ENV'/);
 assert.doesNotMatch(chunkEnvironmentGuard, /\bTriggerServerEvent\(/);
-assert.doesNotMatch(chunkEnvironmentGuard, /\bWait\(/);
+// Negative lookbehind for a preceding '.' (2026-07-25, after the Trusted-table rename): the
+// trusted call is now Trusted.Citizen.Wait(...), not a bare local - \bWait\( alone would still
+// match that (the '.' before "Wait" is itself a word boundary), so this must specifically reject
+// an UNQUALIFIED Wait( call, not "Wait(" as a member-access suffix of any kind.
+assert.doesNotMatch(chunkEnvironmentGuard, /(?<!\.)\bWait\(/);
 
 // FiveM resolves GTA natives through _G's metatable, so pairs(_G) does not enumerate them. Resolve
 // the reviewed surface once, pin that trusted reference as a raw slot and restore later shadows.
@@ -197,7 +201,7 @@ for (const match of clientCodeWithoutLineComments.matchAll(/(?<![\.:A-Za-z0-9_])
 const protectedGlobalsBlock = blockBetween(
   client,
   "local protectedGlobalFunctions = {",
-  "trustedCreateThread(function()",
+  "Trusted.Citizen.CreateThread(function()",
 );
 const protectedGlobalNames = new Set(
   [...protectedGlobalsBlock.matchAll(/'([A-Za-z0-9_]+)'/g)].map((match) => match[1]),
@@ -223,13 +227,13 @@ for (const match of clientWithoutLineComments.matchAll(/\bNative\.([A-Za-z_][A-Z
 // against nativeSnapshot.json caused a deterministic false ban on the first watchdog tick.
 assert.match(client, /local originalTableIdentities = \{\}/);
 assert.match(client, /originalTableIdentities\[name\] = value/);
-assert.match(client, /trustedRawget\(globalEnvironment, tableName\) ~= original/);
-assert.match(client, /trustedRawget\(original, member\) ~= trustedValue/);
-assert.match(client, /for member in trustedNext, proxy do/);
+assert.match(client, /Trusted\.rawget\(globalEnvironment, tableName\) ~= original/);
+assert.match(client, /Trusted\.rawget\(original, member\) ~= trustedValue/);
+assert.match(client, /for member in Trusted\.next, proxy do/);
 assert.match(client, /local trustedVersionGlobal = rawget\(globalEnvironment, 'VERSION'\)/);
-assert.match(client, /trustedRawget\(globalEnvironment, 'VERSION'\) ~= trustedVersionGlobal/);
+assert.match(client, /Trusted\.rawget\(globalEnvironment, 'VERSION'\) ~= trustedVersionGlobal/);
 assert.match(client, /reportTamper\('global-environment-slot', 'VERSION'\)/);
-assert.doesNotMatch(client, /trustedRawget\(globalEnvironment, 'json'\) ~= nativeSnapshot\.json/);
+assert.doesNotMatch(client, /Trusted\.rawget\(globalEnvironment, 'json'\) ~= nativeSnapshot\.json/);
 assert.match(client, /DEEP_FREEZE_TABLE_NAMES = \{[^\n]*'io'[^\n]*'package'/);
 
 // Read-only proxies must never return their private source/backing as pairs() state. Every exposed
@@ -245,19 +249,19 @@ for (const privateNative of [
 ]) {
   assert.match(client, new RegExp(`${privateNative} = true`));
 }
-assert.match(client, /reportTamper\('private-native-access', trustedTostring\(key\)\)/);
+assert.match(client, /reportTamper\('private-native-access', Trusted\.tostring\(key\)\)/);
 assert.doesNotMatch(client, /__pairs\s*=\s*function\(\)\s*return\s+next,\s*(?:backing|source|nativeSnapshot)/);
-assert.match(client, /for name in trustedNext, Native do/);
-assert.match(client, /reportTamper\('native-shadow', trustedTostring\(name\)\)/);
-assert.match(client, /for key in trustedNext, trustedDetectionConfigView do/);
+assert.match(client, /for name in Trusted\.next, Native do/);
+assert.match(client, /reportTamper\('native-shadow', Trusted\.tostring\(name\)\)/);
+assert.match(client, /for key in Trusted\.next, trustedDetectionConfigView do/);
 assert.match(client, /detection-config-shadow/);
 
 // Metatable poisoning may not kill the watchdog. Public getmetatable is locked, repair uses the
 // privately captured debug primitives, and the whole pass is protected by pcall.
 assert.match(client, /WAILS_METATABLE_LOCK = 'Wails:locked'/);
-assert.match(client, /trustedDebugGetMetatable/);
-assert.match(client, /trustedDebugSetMetatable/);
-assert.match(client, /local integrityOk, integrityError = trustedPcall\(function\(\)/);
+assert.match(client, /Trusted\.debug\.getmetatable/);
+assert.match(client, /Trusted\.debug\.setmetatable/);
+assert.match(client, /local integrityOk, integrityError = Trusted\.pcall\(function\(\)/);
 assert.match(client, /global-environment-metatable/);
 
 // Sensitive client bridges require an unforgeable per-chunk capability. secureSend remains private
@@ -275,8 +279,8 @@ for (const name of [
 assert.match(client, /internal-api-capability/);
 assert.match(client, /local internalApiCallDepth = 0/);
 assert.match(client, /local nestedSchedulerCall = name == 'AddEventHandler' and internalApiCallDepth > 0/);
-assert.match(client, /trustedTablePack\(trustedPcall\(original, \.\.\.\)\)/);
-assert.match(client, /trustedTablePack\(trustedPcall\(original, capability, \.\.\.\)\)/);
+assert.match(client, /Trusted\.table\.pack\(Trusted\.pcall\(original, \.\.\.\)\)/);
+assert.match(client, /Trusted\.table\.pack\(Trusted\.pcall\(original, capability, \.\.\.\)\)/);
 assert.match(client, /secure_transport_capability_challenge/);
 assert.match(client, /secure_transport_browser_confirm/);
 assert.match(client, /webrtc_capability_challenge/);
@@ -312,7 +316,7 @@ assert.match(client, /local tamperCount = #latchedTamperFindings/);
 assert.match(client, /local function initNativeExecValidation\(\)/);
 assert.doesNotMatch(
   client,
-  /do\s*\n\s*local trustedDebugGetInfo/,
+  /do\s*\n\s*local trustedLoadResourceFile/,
   "the native-exec validation block must not be a bare do...end (return would exit the whole chunk)",
 );
 const nativeExecBlock = blockBetween(
@@ -324,7 +328,7 @@ assert.match(nativeExecBlock, /trustedGetCurrentResourceName = protectedDynamicF
 assert.match(nativeExecBlock, /trustedGetResourceState and trustedGetCurrentResourceName\) then/);
 assert.match(nativeExecBlock, /local directCaller = stacks\[2 \+ additionalStacks\]/);
 assert.match(nativeExecBlock, /exec-direct-callsite/);
-assert.match(nativeExecBlock, /if not ok or trustedType\(resourceName\) ~= 'string' then return end/);
+assert.match(nativeExecBlock, /if not ok or Trusted\.type\(resourceName\) ~= 'string' then return end/);
 // blockBetween above already proves a standalone "initNativeExecValidation()" call exists AFTER
 // the full "local function initNativeExecValidation()" definition text (its end-marker search
 // starts past the start-marker's own extent) - i.e. the function is actually invoked, not just
@@ -357,7 +361,7 @@ assert.ok(
 // A short/anomalous stack can make the validator index a nil debug field and error (see the
 // wrapper's own comment) - that must fail CLOSED (pcall'd, error treated as invalid), never let an
 // uncaught error skip straight to the real native. Found during adversarial self-review 2026-07-23.
-assert.match(protectNativeBlock, /local callOk, isValid, reason = trustedPcall\(validateNativeCallStack, name, stacks, 0\)/);
+assert.match(protectNativeBlock, /local callOk, isValid, reason = Trusted\.pcall\(validateNativeCallStack, name, stacks, 0\)/);
 assert.match(protectNativeBlock, /if not callOk or not isValid then/);
 assert.match(protectNativeBlock, /if name == 'SetStateBagValue' then/);
 assert.match(protectNativeBlock, /protectedStateBagKeys\[key\]/);
@@ -420,7 +424,7 @@ assert.doesNotMatch(
   /info\.short_src == '\?'/,
   "the later early-exit must not auto-trust short_src=='?' - detection #1 above already owns that case exclusively",
 );
-assert.match(laterEarlyExitBlock, /if trustedStringSub\(info\.short_src, 1, CITIZEN_PREFIX_LEN\) == CITIZEN_PREFIX then/);
+assert.match(laterEarlyExitBlock, /if Trusted\.string\.sub\(info\.short_src, 1, CITIZEN_PREFIX_LEN\) == CITIZEN_PREFIX then/);
 
 // Cache safety valve (rework 2026-07-23): bounded iteration, never walks past the cap.
 assert.match(nativeExecBlock, /local UNBOUNDED_CACHE_SAFETY_CAP = 5000/);
@@ -466,9 +470,9 @@ const protectCitizenBlock = blockBetween(
   "protectCitizenNative('InvokeNative')",
 );
 assert.match(protectCitizenBlock, /local citizenTable = nativeSnapshot\.Citizen/);
-assert.match(protectCitizenBlock, /local callOk, isValid, reason = trustedPcall\(validateNativeCallStack, name, stacks, 0\)/);
+assert.match(protectCitizenBlock, /local callOk, isValid, reason = Trusted\.pcall\(validateNativeCallStack, name, stacks, 0\)/);
 assert.match(protectCitizenBlock, /wrappedCitizenMembers\[name\] = wrapper/);
-assert.match(protectCitizenBlock, /trustedRawset\(citizenTable, name, wrapper\)/);
+assert.match(protectCitizenBlock, /Trusted\.rawset\(citizenTable, name, wrapper\)/);
 assert.ok(
   !nativeExecBlock.includes("nativeSnapshot.Citizen = ") && !nativeExecBlock.includes("nativeSnapshot['Citizen'] ="),
   "must only wrap the InvokeNative member, never replace the whole Citizen table reference",
@@ -490,8 +494,8 @@ for (const name of [
 // wrappers are written into both the real debug table and Wails.Native.debug's frozen backing, so
 // the readonly proxy cannot become an escape hatch. Citizen.InvokeNative also gets a member-level
 // reassert, not merely a whole-table identity check.
-assert.match(client, /local trustedDebugGetUpvalue = nativeSnapshot\.debug and nativeSnapshot\.debug\.getupvalue/);
-assert.match(client, /local trustedDebugSetupvalue = nativeSnapshot\.debug and nativeSnapshot\.debug\.setupvalue/);
+assert.match(client, /getupvalue = nativeSnapshot\.debug and nativeSnapshot\.debug\.getupvalue/);
+assert.match(client, /setupvalue = nativeSnapshot\.debug and nativeSnapshot\.debug\.setupvalue/);
 const protectDebugBlock = blockBetween(
   nativeExecBlock,
   "local function protectDebugFunction(name)",
@@ -502,7 +506,7 @@ assert.doesNotMatch(protectDebugBlock, /CITIZEN_PREFIX/);
 assert.match(protectDebugBlock, /reportTamper\('debug-api', name\)/);
 assert.match(protectDebugBlock, /wrappedDebugMembers\[name\] = wrapper/);
 assert.match(protectDebugBlock, /debugBacking\[name\] = wrapper/);
-assert.match(protectDebugBlock, /trustedRawset\(debugTable, name, wrapper\)/);
+assert.match(protectDebugBlock, /Trusted\.rawset\(debugTable, name, wrapper\)/);
 const protectedDebugTable = blockBetween(
   nativeExecBlock,
   "local PROTECTED_DEBUG_FUNCTIONS = {",
@@ -516,7 +520,7 @@ for (const name of [
   assert.match(protectedDebugTable, new RegExp(`'${name}'`), `dangerous debug.${name} must remain wrapped`);
 }
 assert.match(nativeExecBlock, /local wrappedCitizenMembers = \{\}/);
-assert.match(nativeExecBlock, /trustedRawget\(globalEnvironment, 'Citizen'\) ~= citizenTable/);
+assert.match(nativeExecBlock, /Trusted\.rawget\(globalEnvironment, 'Citizen'\) ~= citizenTable/);
 assert.match(nativeExecBlock, /reportTamper\('citizen-member-shadow', name\)/);
 assert.match(nativeExecBlock, /reportTamper\('debug-member-shadow', name\)/);
 
@@ -535,8 +539,8 @@ assert.match(client, /local publicClosureBaselines = \{/);
 assert.match(client, /restoreNamedUpvalue\(trustedReportBody, 'Report', 'sessionToken', trustedSessionToken\)/);
 assert.match(client, /restoreNamedUpvalue\(trustedReportBody, 'Report', 'secureSend', trustedSecureSend\)/);
 assert.match(client, /restoreNamedUpvalue\(trustedIsEnabledBody, 'IsEnabled', 'detectionConfig', trustedDetectionConfig\)/);
-assert.match(client, /for key, expected in trustedNext, trustedDetectionConfigSnapshot do/);
-assert.match(client, /reportTamper\('detection-config-upvalue', trustedTostring\(key\)\)/);
+assert.match(client, /for key, expected in Trusted\.next, trustedDetectionConfigSnapshot do/);
+assert.match(client, /reportTamper\('detection-config-upvalue', Trusted\.tostring\(key\)\)/);
 assert.match(client, /captureStableUpvalues\(trustedReport, \{ sessionToken = true, secureSend = true \}\)/);
 assert.match(client, /captureStableUpvalues\(trustedIsEnabled, \{ detectionConfig = true \}\)/);
 assert.match(client, /label = 'secureSend'/);
@@ -553,11 +557,11 @@ assert.match(client, /if verifyTrustedPublicClosures then verifyTrustedPublicClo
 // are checked, and three consecutive malformed coroutine observations are required to report.
 assert.match(client, /local trustedDebugReferenceBaseline = \{/);
 assert.match(client, /local function verifyTrustedDebugReferences\(\)/);
-assert.match(client, /trustedDebugGetInfo ~= trustedDebugReferenceBaseline\.getinfo/);
+assert.match(client, /Trusted\.debug\.getinfo ~= trustedDebugReferenceBaseline\.getinfo/);
 assert.match(client, /reportTamper\('debug-private-reference', 'identity'\)/);
 assert.match(client, /local WEAK_EXECUTION_ANOMALY_THRESHOLD = 3/);
 assert.match(client, /local function verifySecurityCoroutineContext\(context\)/);
-assert.match(client, /trustedCoroutineStatus, runningThread/);
+assert.match(client, /Trusted\.coroutine\.status, runningThread/);
 assert.match(client, /reportTamper\('execution-anomaly-threshold', id\)/);
 assert.match(client, /verifySecurityCoroutineContext\('chunk-environment'\)/);
 assert.match(client, /verifyTrustedDebugReferences\(\)/);
@@ -571,7 +575,7 @@ const initHandler = blockBetween(
   "internalAddEventHandler(internalApiCapability, 'wails:init'",
   "-- Bootstrap recovery is intentionally static",
 );
-assert.match(initHandler, /trustedRawget\(globalEnvironment, 'source'\) ~= 65535/);
+assert.match(initHandler, /Trusted\.rawget\(globalEnvironment, 'source'\) ~= 65535/);
 assert.match(initHandler, /reportTamper\('server-event-source', 'wails:init'\)/);
 assert.match(client, /reportTamper\('transport-control', 'local-event'\)/);
 assert.ok(
@@ -587,7 +591,7 @@ assert.match(client, /repairProtectedMetatable\(\s*'',\s*trustedStringMetatable,
 assert.match(client, /local trustedCitizenMetatable = nil/);
 assert.match(client, /'citizen-metatable'/);
 assert.match(client, /'sethook', 'gethook'/);
-assert.match(client, /trustedPcall\(trustedDebugSetHook\)/);
+assert.match(client, /Trusted\.pcall\(Trusted\.debug\.sethook\)/);
 assert.match(client, /local function clearCurrentDebugHook\(context\)/);
 assert.match(client, /clearCurrentDebugHook\('wails-watchdog'\)/);
 assert.match(client, /clearCurrentDebugHook\('heartbeat'\)/);
@@ -602,16 +606,16 @@ assert.match(client, /clearCurrentDebugHook\('native-watch'\)/);
 // in both functions, or this fix would false-positive on FXServer's own scripting internals.
 const isCallSiteValidBlock = blockBetween(nativeExecBlock, "local function isCallSiteValid(source", "local function searchInStacksDesc");
 assert.ok(
-  isCallSiteValidBlock.indexOf("trustedStringSub(source, 1, CITIZEN_PREFIX_LEN) == CITIZEN_PREFIX") <
+  isCallSiteValidBlock.indexOf("Trusted.string.sub(source, 1, CITIZEN_PREFIX_LEN) == CITIZEN_PREFIX") <
     isCallSiteValidBlock.indexOf("if loadCall then"),
   "citizen-prefix carve-out must be checked before the loadCall fail-closed path",
 );
 assert.match(isCallSiteValidBlock, /if loadCall then\s*\n\s*siteValidityCache\[cacheKey\] = false\s*\n\s*trackCacheEntry\(siteCacheByResource, resource or resourceName, cacheKey\)\s*\n\s*return false/);
 
 const validateActiveLinesBlock = blockBetween(nativeExecBlock, "local function validateActiveLines(info)", "local function isCallSiteValid(source");
-assert.match(validateActiveLinesBlock, /if trustedStringSub\(info\.short_src, 1, CITIZEN_PREFIX_LEN\) == CITIZEN_PREFIX then return true end/);
+assert.match(validateActiveLinesBlock, /if Trusted\.string\.sub\(info\.short_src, 1, CITIZEN_PREFIX_LEN\) == CITIZEN_PREFIX then return true end/);
 assert.ok(
-  validateActiveLinesBlock.indexOf("trustedStringSub(info.short_src, 1, CITIZEN_PREFIX_LEN) == CITIZEN_PREFIX") <
+  validateActiveLinesBlock.indexOf("Trusted.string.sub(info.short_src, 1, CITIZEN_PREFIX_LEN) == CITIZEN_PREFIX") <
     validateActiveLinesBlock.indexOf("if not resource or not fileName then"),
   "citizen-prefix carve-out must be checked before the loadCall fail-closed path",
 );
@@ -847,7 +851,7 @@ assert.doesNotMatch(client, /nonce = "823560150328"/, "the old hardcoded, reused
 assert.doesNotMatch(client, /chacha20_block/, "the ChaCha20 heartbeat cipher must not be reintroduced client-side");
 assert.doesNotMatch(server, /chacha20_block/, "the ChaCha20 heartbeat cipher must not be reintroduced server-side");
 assert.match(client, /local tag = poly1305Mac\(plaintext, key\)/);
-assert.match(client, /trustedPcall\(zumserver, 'machmaldieseseinedingoderso', plaintext, tag\)/);
+assert.match(client, /Trusted\.pcall\(zumserver, 'machmaldieseseinedingoderso', plaintext, tag\)/);
 // Poly1305 auth tag: validated against the RFC 8439 §2.5.2 published test vector, cross-checked
 // byte-for-byte between the client and server copies, and explicit tamper-rejection cases - see
 // scripts/test-heartbeat-crypto.mjs, which actually executes this code in a Lua VM rather than
@@ -881,7 +885,7 @@ assert.ok(
 );
 const clientHeartbeatInitBlock = blockBetween(
   client,
-  "local decodeOk, hexKeys = trustedPcall(trustedJsonDecode, heartbeatKeyBatchJson)",
+  "local decodeOk, hexKeys = Trusted.pcall(Trusted.json.decode, heartbeatKeyBatchJson)",
   "ensureHeartbeatThreadStarted()",
 );
 assert.match(clientHeartbeatInitBlock, /if heartbeatSessionFingerprint ~= decodedKeys\[1\] then/);
@@ -1135,7 +1139,7 @@ assert.match(server, /secureMessageHandlers\.webrtc_client_event/);
 assert.match(server, /secureMessageHandlers\.native_watch/);
 assert.match(server, /RegisterNetEvent\('machmaldieseseinedingoderso'\)/);
 assert.match(client, /local zumserver = trustedTriggerServerEvent/);
-assert.match(client, /trustedPcall\(zumserver, 'machmaldieseseinedingoderso'/);
+assert.match(client, /Trusted\.pcall\(zumserver, 'machmaldieseseinedingoderso'/);
 
 // wails:init remains the only static server->client bootstrap event. Evidence, WebRTC, native
 // watch and the (differently-authenticated) heartbeat above all avoid the S2C challenge/response
@@ -1222,11 +1226,10 @@ const environmentVector = `
   local trustedChunkEnvironment = _ENV
   local reports = {}
   local append = table.insert
-  local trustedWait = function() end
+  local Trusted = { Citizen = { Wait = function() end }, pcall = pcall }
   local readClientTimer = function() return 0 end
   local CHUNK_ENVIRONMENT_HOOK_CHECK_INTERVAL_MS = 1000
   local clearCurrentDebugHook = function() end
-  local trustedPcall = pcall
   local reportTamper = function(context, key) append(reports, context .. ':' .. key) end
   local trustedTriggerServerEvent = function(eventName, context, key)
     append(reports, eventName .. ':' .. context .. ':' .. key)

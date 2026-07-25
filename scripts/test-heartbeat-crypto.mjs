@@ -82,11 +82,20 @@ local LPH_JIT_MAX = function(fn) return fn end
 -- Poly1305 block deliberately uses those locals rather than the live libraries,
 -- so supply equivalent immutable bindings in this isolated Lua VM.
 local trustedTableConcat = table.concat
+-- Both stub styles provided: server.lua still uses the individual trustedX locals below
+-- (untouched by the 2026-07-25 client.lua-only Trusted-table rename - see CLAUDE.md), while
+-- client.lua's extracted poly block now references Trusted.string.*/Trusted.math.* instead.
+-- Whichever block gets spliced in below finds the names it actually needs.
 local trustedStringSub = string.sub
 local trustedStringByte = string.byte
 local trustedStringChar = string.char
 local trustedMathFloor = math.floor
 local trustedMathMin = math.min
+local Trusted = {
+    string = { sub = string.sub, byte = string.byte, char = string.char },
+    math = { floor = math.floor, min = math.min },
+    table = { concat = table.concat },
+}
 ${polyBlock}
 local function bytesToHexOut(s)
     local parts = {}

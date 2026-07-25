@@ -1103,6 +1103,54 @@ KEINE Vertrauensgrenze – der Client kennt sein eigenes Token). Die Härtung si
   `npm run test:security` grün, `client.lua` per fengari geparst und kompiliert,
   `GetFunctionSource` isoliert gegen eine echte Lua-VM getestet (3 Fälle: echte Lua-Funktion, echte
   nativ implementierte Funktion, ungültige Eingaben).
+- **Vollständiger Rename aller ~40 privaten Primitiven-Shortcuts in `client.lua` (2026-07-25, User
+  explizit nach Rückfrage: "du sollst ALLES ändern also dass ALLES übersichtlich ist. der rewrite
+  sollte ja gemacht werden damit alles übersichtlich ist" - Plan vorher abgestimmt, Details siehe
+  `C:\Users\Admin\.claude\plans\woolly-beaming-flamingo.md`).** Die ~40 einzelnen `local trustedX =
+  nativeSnapshot.Y`-Locals (`trustedType`, `trustedPcall`, `trustedStringSub`, `trustedDebugGetInfo`,
+  ...) sind jetzt eine einzige private Tabelle `Trusted`, strukturiert wie die echte Lua-Stdlib
+  (`Trusted.string.sub`, `Trusted.debug.getinfo`, `Trusted.Citizen.CreateThread`) - dieselbe Idee wie
+  die öffentliche `Wails.Native`/`Wails.Functions`-Fläche, nur privat (bleibt ein reines Lokal, nie
+  exportiert). **Bewusst NICHT umgezogen, mit Begründung im Code:** `trustedTriggerServerEvent`
+  (eigene Identitäts-gekoppelte Optimierungs-/Reassignment-Logik, der sicherheitskritischste
+  Versandpfad der Datei), die komplette Bootstrap-Phase (`bootstrapType`/`bootstrapPcall`/etc. -
+  andere Vertrauenswurzel, muss vor `Trusted` selbst funktionieren), und alle "State-Zellen"
+  (`trustedReport`/`trustedTransport`/`trustedWailsTable`/etc. - je ein spezifischer benannter
+  Zustands-Halter für den Watchdog, keine austauschbaren Utility-Shortcuts).
+  **Mechanik:** kein manuelles Editieren von über 550 Call-Sites - ein Node-Skript hat jeden der ~41
+  Namen per Wortgrenzen-Regex durch seinen neuen `Trusted.x`-Pfad ersetzt, über die ganze Datei
+  inklusive Kommentare. Danach mehrere echte Lücken gefunden und von Hand gefixt, die das Skript
+  selbst nicht lösen konnte: (1) mehrere weitere `local trustedX = ...`-Deklarationen außerhalb des
+  ursprünglichen Haupt-Blocks (u.a. function-scoped Shadow-Kopien in `initNativeExecValidation`, plus
+  `trustedXpcall`/`trustedJsonDecode`/`trustedMathAbs` an drei verstreuten Stellen) wurden vom Skript
+  zu ungültiger Syntax (`local Trusted.x = ...`) verstümmelt - alle entfernt (redundant, da die
+  globale `Trusted`-Tabelle bereits als Upvalue erreichbar ist); (2) `trustedTableRemove` fehlte
+  komplett in der ursprünglichen Mapping-Liste, nachgezogen (`Trusted.table.remove`); (3)
+  `trustedCitizenResultMarkers` (eine eigene Mini-Tabelle mit generischen Feldnamen `.integer`/
+  `.float`/etc.) brauchte manuelles Feld-Remapping auf `Trusted.Citizen.ResultAsInteger`/etc., kein
+  1:1-Rename möglich.
+  **Testdatei-Nacharbeit** (`scripts/test-wails-security.mjs`, `scripts/test-heartbeat-crypto.mjs`):
+  dasselbe Skript lief auch über die fixierten Testmuster (~50 Treffer), plus ein zweiter Durchgang,
+  der Punkte in Regex-Literalen escaped hat (`Trusted.rawset` → `Trusted\.rawset`, sonst matcht der
+  Punkt "irgendein Zeichen" statt eines echten Punkts). Drei Klassen echter Nacharbeit fürs
+  Test-Verständnis, nicht nur Namen: ein `doesNotMatch(/\bWait\(/)`-Test (prüft "kein blanker
+  globaler Wait()-Aufruf") matchte nach dem Rename fälschlich auch den korrekten
+  `Trusted.Citizen.Wait(`-Aufruf (Wortgrenze existiert direkt nach dem Punkt) - gefixt mit
+  `(?<!\.)\bWait\(`; zwei Assertions prüften die alte `local trustedX = nativeSnapshot...`-
+  Deklarationsform explizit, die es nach dem Rename strukturell gar nicht mehr gibt (Tabellenfeld
+  statt eigenes Lokal) - auf die neue Struktur umgeschrieben statt nur umbenannt; und
+  `test-heartbeat-crypto.mjs`s gemeinsamer Test-Harness (extrahiert den ECHTEN Poly1305-Code aus
+  sowohl `client.lua` als auch `server.lua` in dieselbe isolierte Lua-VM) brauchte BEIDE Stub-Stile
+  gleichzeitig, weil `server.lua` bewusst NICHT mit umbenannt wurde (eigene, separate
+  `trustedX`-Locals, unberührt von diesem Rename) - Stub-Ergänzung um eine parallele `Trusted`-Tabelle
+  neben den bestehenden Einzel-Stubs.
+  Nach jedem Fix erneut verifiziert: `npm run test:security` (alle drei Teilskripte: Security-
+  Contracts, Secure-Transport, Heartbeat-Crypto) grün, `client.lua` per fengari kompiliert,
+  Null-Treffer-Grep für alle 41 alten Namen (roh und escaped) bestätigt vollständigen statt nur
+  teilweisen Rename, Stichproben-Diff-Review über Bootstrap-Grenze/Heartbeat/Transport/Evidence-
+  Upload/`Wails.Functions` bestätigt keine stille Korruption. **Noch nicht live auf dem echten
+  FXServer getestet** - der bisher größte Einzel-Diff des Tages in dieser Datei (593
+  Einfügungen/562 Löschungen), ein Live-Test vor endgültiger Bestätigung bleibt sinnvoll.
 - **Regressionstests:** `npm run test:security` parst beide Lua-Chunks und fixiert die Security-
   Verträge; `npm run test:transport` prüft echte WebCrypto↔Node-AES-GCM-Roundtrips, Auth-Tag-
   Manipulation, Replay-Fenster und simulierte CFX-Carrier-Bindings. Der loopback-gesicherte
