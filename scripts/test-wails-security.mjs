@@ -524,9 +524,29 @@ assert.match(client, /for key, expected in trustedNext, trustedDetectionConfigSn
 assert.match(client, /reportTamper\('detection-config-upvalue', trustedTostring\(key\)\)/);
 assert.match(client, /captureStableUpvalues\(trustedReport, \{ sessionToken = true, secureSend = true \}\)/);
 assert.match(client, /captureStableUpvalues\(trustedIsEnabled, \{ detectionConfig = true \}\)/);
+assert.match(client, /label = 'secureSend'/);
+assert.match(client, /captureStableUpvalues\(trustedSecureSend, \{/);
+assert.match(client, /transportBrowserCapability = true/);
 assert.match(client, /label = 'chunkEnvironmentGuard'/);
-assert.match(client, /reportTamper\('public-closure-upvalue', closure\.label/);
+assert.match(client, /local context = expected\.name == '_ENV'/);
+assert.match(client, /'critical-closure-environment'/);
+assert.match(client, /reportTamper\(context, closure\.label/);
 assert.match(client, /if verifyTrustedPublicClosures then verifyTrustedPublicClosures\(\) end/);
+
+// Private debug roots must be checked independently from the public debug-table wrappers. Weak
+// execution-context anomalies are intentionally thresholded: only Wails-owned security threads
+// are checked, and three consecutive malformed coroutine observations are required to report.
+assert.match(client, /local trustedDebugReferenceBaseline = \{/);
+assert.match(client, /local function verifyTrustedDebugReferences\(\)/);
+assert.match(client, /trustedDebugGetInfo ~= trustedDebugReferenceBaseline\.getinfo/);
+assert.match(client, /reportTamper\('debug-private-reference', 'identity'\)/);
+assert.match(client, /local WEAK_EXECUTION_ANOMALY_THRESHOLD = 3/);
+assert.match(client, /local function verifySecurityCoroutineContext\(context\)/);
+assert.match(client, /trustedCoroutineStatus, runningThread/);
+assert.match(client, /reportTamper\('execution-anomaly-threshold', id\)/);
+assert.match(client, /verifySecurityCoroutineContext\('chunk-environment'\)/);
+assert.match(client, /verifyTrustedDebugReferences\(\)/);
+assert.match(client, /verifySecurityCoroutineContext\('wails-watchdog'\)/);
 
 // Server-to-client NetEvents may also be invoked locally. The init and dynamically registered
 // transport lanes must reject every caller except FiveM's reserved server source before parsing
@@ -1151,6 +1171,25 @@ assert.equal(lua.lua_pcall(proxyVm, 0, 2, 0), lua.LUA_OK, "proxy semantics vecto
 assert.equal(to_jsstring(lua.lua_tostring(proxyVm, -2)), "trusted");
 assert.equal(lua.lua_toboolean(proxyVm, -1), false);
 lua.lua_close(proxyVm);
+
+// The weak context check runs only inside Wails-owned CreateThread coroutines. Lua's canonical
+// status in that context is a non-main running coroutine; pin this runtime invariant so a future
+// refactor cannot accidentally treat a normal Citizen thread as suspicious.
+const coroutineVm = lauxlib.luaL_newstate();
+lualib.luaL_openlibs(coroutineVm);
+const coroutineVector = `
+  local worker = coroutine.create(function()
+    local current, isMain = coroutine.running()
+    return current ~= nil and isMain == false and coroutine.status(current) == 'running'
+  end)
+  local resumed, valid = coroutine.resume(worker)
+  return resumed, valid
+`;
+assert.equal(lauxlib.luaL_loadstring(coroutineVm, to_luastring(coroutineVector)), lua.LUA_OK);
+assert.equal(lua.lua_pcall(coroutineVm, 0, 2, 0), lua.LUA_OK);
+assert.equal(lua.lua_toboolean(coroutineVm, -2), true);
+assert.equal(lua.lua_toboolean(coroutineVm, -1), true);
+lua.lua_close(coroutineVm);
 
 // Actual Lua upvalue semantics: changing the Wails chunk's OWN `_ENV` to nil is observable by the
 // non-virtualized guard, restored without a global lookup, and emitted as a guaranteed-ban tamper

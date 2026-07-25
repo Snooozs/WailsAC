@@ -483,6 +483,22 @@ local trustedDebugSetHook = nativeSnapshot.debug and nativeSnapshot.debug.sethoo
 local trustedDebugGetMetatable = nativeSnapshot.debug and nativeSnapshot.debug.getmetatable
 local trustedDebugSetMetatable = nativeSnapshot.debug and nativeSnapshot.debug.setmetatable
 local trustedGetMetatable = nativeSnapshot.getmetatable
+local trustedCoroutineRunning = nativeSnapshot.coroutine and nativeSnapshot.coroutine.running
+local trustedCoroutineStatus = nativeSnapshot.coroutine and nativeSnapshot.coroutine.status
+
+-- The public debug table is deliberately replaced with blocking wrappers later in this chunk.
+-- Keep a private, immutable-at-bootstrap reference set as a second root of trust: a pre-captured
+-- debug.setupvalue can otherwise swap a local `trustedDebug*` cell while leaving every public
+-- debug slot and its wrapper identity looking correct.
+local trustedDebugReferenceBaseline = {
+    getinfo = trustedDebugGetInfo,
+    getupvalue = trustedDebugGetUpvalue,
+    setupvalue = trustedDebugSetupvalue,
+    gethook = trustedDebugGetHook,
+    sethook = trustedDebugSetHook,
+    getmetatable = trustedDebugGetMetatable,
+    setmetatable = trustedDebugSetMetatable,
+}
 
 -- The scheduler-level TriggerServerEvent wrapper performs a fresh global lookup of
 -- TriggerServerEventInternal on every send. Merely capturing that high-level wrapper therefore
@@ -571,6 +587,99 @@ reportTamper = function(context, key)
     end
 end
 
+-- Weak execution-context anomalies are intentionally not treated like a direct protected-slot
+-- overwrite. Citizen threads legitimately yield through Wait(), and transient scheduler states
+-- must never create a one-off ban. Only three consecutive observations in the SAME Wails security
+-- thread are promoted into the normal tamper pipeline. A real public coroutine-table replacement
+-- is still a hard finding through the frozen-library watchdog above.
+local WEAK_EXECUTION_ANOMALY_THRESHOLD = 3
+local weakExecutionAnomalies = {}
+
+local function noteWeakExecutionAnomaly(context, key)
+    local id = context .. ':' .. key
+    local count = (weakExecutionAnomalies[id] or 0) + 1
+    weakExecutionAnomalies[id] = count
+    if count >= WEAK_EXECUTION_ANOMALY_THRESHOLD then
+        weakExecutionAnomalies[id] = nil
+        if reportTamper then reportTamper('execution-anomaly-threshold', id) end
+    end
+end
+
+local function clearWeakExecutionAnomaly(context, key)
+    weakExecutionAnomalies[context .. ':' .. key] = nil
+end
+
+-- This observes only the currently-running Wails security coroutine. It cannot and must not try
+-- to enumerate arbitrary executor coroutines: those are outside this resource's authority and
+-- FiveM/NUI routinely creates legitimate scheduler coroutines. A malformed context here is a weak
+-- signal and therefore uses the threshold above, while a debug hook on this same thread is handled
+-- separately as a direct hard finding by clearCurrentDebugHook().
+local function verifySecurityCoroutineContext(context)
+    if trustedType(trustedCoroutineRunning) ~= 'function' or
+       trustedType(trustedCoroutineStatus) ~= 'function' then
+        return
+    end
+
+    local runningOk, runningThread, isMain = trustedPcall(trustedCoroutineRunning)
+    if not runningOk or runningThread == nil or isMain == true then
+        noteWeakExecutionAnomaly(context, 'coroutine-running')
+        return
+    end
+
+    local statusOk, status = trustedPcall(trustedCoroutineStatus, runningThread)
+    if not statusOk or status ~= 'running' then
+        noteWeakExecutionAnomaly(context, 'coroutine-status')
+        return
+    end
+
+    clearWeakExecutionAnomaly(context, 'coroutine-running')
+    clearWeakExecutionAnomaly(context, 'coroutine-status')
+end
+
+-- Re-check the private debug roots periodically, not just their public wrappers. Comparing the
+-- local cells catches a debug.setupvalue attack against an already-running Wails closure; probing
+-- getinfo's own C metadata additionally catches a Lua-level forwarding substitute that was placed
+-- in a private cell before a public-table repair ran.
+local function verifyTrustedDebugReferences()
+    local repaired = false
+    if trustedDebugGetInfo ~= trustedDebugReferenceBaseline.getinfo then
+        trustedDebugGetInfo = trustedDebugReferenceBaseline.getinfo
+        repaired = true
+    end
+    if trustedDebugGetUpvalue ~= trustedDebugReferenceBaseline.getupvalue then
+        trustedDebugGetUpvalue = trustedDebugReferenceBaseline.getupvalue
+        repaired = true
+    end
+    if trustedDebugSetupvalue ~= trustedDebugReferenceBaseline.setupvalue then
+        trustedDebugSetupvalue = trustedDebugReferenceBaseline.setupvalue
+        repaired = true
+    end
+    if trustedDebugGetHook ~= trustedDebugReferenceBaseline.gethook then
+        trustedDebugGetHook = trustedDebugReferenceBaseline.gethook
+        repaired = true
+    end
+    if trustedDebugSetHook ~= trustedDebugReferenceBaseline.sethook then
+        trustedDebugSetHook = trustedDebugReferenceBaseline.sethook
+        repaired = true
+    end
+    if trustedDebugGetMetatable ~= trustedDebugReferenceBaseline.getmetatable then
+        trustedDebugGetMetatable = trustedDebugReferenceBaseline.getmetatable
+        repaired = true
+    end
+    if trustedDebugSetMetatable ~= trustedDebugReferenceBaseline.setmetatable then
+        trustedDebugSetMetatable = trustedDebugReferenceBaseline.setmetatable
+        repaired = true
+    end
+    if repaired and reportTamper then reportTamper('debug-private-reference', 'identity') end
+
+    local expectedGetInfo = trustedDebugReferenceBaseline.getinfo
+    if trustedType(expectedGetInfo) ~= 'function' then return end
+    local infoOk, info = trustedPcall(expectedGetInfo, expectedGetInfo, 'S')
+    if not infoOk or trustedType(info) ~= 'table' or info.what ~= 'C' or info.short_src ~= '[C]' then
+        if reportTamper then reportTamper('debug-private-reference', 'getinfo-semantics') end
+    end
+end
+
 -- The heartbeat is a backup carrier for an already-latched tamper signal. A count alone is useless
 -- for incident response (and made an investigation of a join-time false ban impossible), so send
 -- the first exact finding too. Keep a strictly bounded, protocol-safe alphabet because this string
@@ -612,6 +721,7 @@ local chunkEnvironmentGuard = LPH_NO_VIRTUALIZE(function()
         if now - lastHookCheckAt >= CHUNK_ENVIRONMENT_HOOK_CHECK_INTERVAL_MS then
             lastHookCheckAt = now
             clearCurrentDebugHook('chunk-environment')
+            verifySecurityCoroutineContext('chunk-environment')
         end
         if _ENV ~= trustedChunkEnvironment then
             -- SETUPVAL does not index the current environment, so this assignment still works when
@@ -2831,6 +2941,19 @@ local publicClosureBaselines = {
         upvalues = captureStableUpvalues(trustedIsEnabled, { detectionConfig = true }),
     },
     {
+        label = 'secureSend',
+        fn = trustedSecureSend,
+        -- The session/browser fields legitimately change during wails:init and NUI recovery.
+        -- All remaining dependencies (the private capability, SendNUI bridge and trusted type
+        -- primitive) must never change; an upvalue swap here would otherwise silence every secure
+        -- report while Wails.Report itself still has the correct function identity.
+        upvalues = captureStableUpvalues(trustedSecureSend, {
+            transportSessionId = true,
+            transportBrowserReady = true,
+            transportBrowserCapability = true,
+        }),
+    },
+    {
         label = 'chunkEnvironmentGuard',
         fn = chunkEnvironmentGuard,
         upvalues = captureStableUpvalues(chunkEnvironmentGuard),
@@ -2862,6 +2985,9 @@ local function restoreNamedUpvalue(fn, functionName, targetName, expectedValue)
 end
 
 verifyTrustedPublicClosures = function()
+    verifyTrustedDebugReferences()
+    verifySecurityCoroutineContext('wails-watchdog')
+
     -- Repair shared lexical cells first. setupvalue on either private body updates the same cell
     -- every other Wails closure sees, which is why comparing only the public function is useless.
     if sessionToken ~= trustedSessionToken then
@@ -2907,7 +3033,10 @@ verifyTrustedPublicClosures = function()
                 if currentName ~= expected.name or currentValue ~= expected.value then
                     trustedDebugSetupvalue(closure.fn, index, expected.value)
                     if reportTamper then
-                        reportTamper('public-closure-upvalue', closure.label .. '.' .. trustedTostring(expected.name))
+                        local context = expected.name == '_ENV'
+                            and 'critical-closure-environment'
+                            or 'public-closure-upvalue'
+                        reportTamper(context, closure.label .. '.' .. trustedTostring(expected.name))
                     end
                 end
             end
