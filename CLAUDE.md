@@ -933,6 +933,28 @@ KEINE Vertrauensgrenze – der Client kennt sein eigenes Token). Die Härtung si
   live gegen einen echten FXServer verifiziert** - Baustein 2 ist ausdrücklich als noch-nicht-scharf
   gekennzeichnet, bis der Nutzer über einige Tage/Sessions bestätigt, dass im Devlog keine
   Fehlalarme bei legitimem Spielbetrieb auftauchen.
+  **Selbst verursachter False-Ban gefunden und gefixt, direkt beim ersten Live-Test (2026-07-25,
+  User-Report: "Client heartbeat tamper finding: debug-api:getinfo (1 finding(s) latched)" bei
+  jedem Join).** Ursache lag im `wrapThreadFunctionForErrorBan`-Wrapper aus der
+  Script-Error-Ban-Änderung vom selben Tag, nicht in einer der neuen Pre-Boot-Prüfungen. Der Wrapper
+  las `nativeSnapshot.debug.getinfo` bei JEDEM Thread-Start frisch aus - `debug` ist eine der
+  `DEEP_FREEZE_TABLE_NAMES`, `nativeSnapshot.debug` also ein Proxy, dessen `__index` aus
+  `frozenTableBackings.debug` liest, und `protectDebugFunction('getinfo')`
+  (in `initNativeExecValidation`, läuft synchron VOR dem ersten Tick jedes `CreateThread`-Threads)
+  überschreibt genau diesen Backing-Eintrag absichtlich mit einem Wrapper, der bedingungslos
+  `reportTamper('debug-api', 'getinfo')` feuert und `nil` zurückgibt - by design, weil Wails' eigener
+  Code nach dem Bootstrap nie die öffentliche `debug`-Tabelle aufrufen soll. Da jetzt JEDER Thread im
+  Resource durch `wrapThreadFunctionForErrorBan` läuft, hat sich der eigene Fehler-Ban-Mechanismus
+  bei jedem einzelnen Thread-Start selbst gemeldet - reproduzierbar auf jedem Join, unabhängig von
+  Luraph oder echtem Tampering. Fix: die `debug.getinfo`-Referenz wird nur noch EINMAL bei
+  Definitionszeit gecaptured (`trustedDebugGetInfoForThreadLabels`, direkt nach
+  `trustedCreateThread`/`trustedWait`, weit vor `initNativeExecValidation`) statt bei jedem
+  Thread-Start frisch nachzuschlagen - exakt dasselbe "private Referenz vor dem Wrap capturen"-Muster,
+  das der Rest der Datei für genau diese Klasse Problem schon durchgängig nutzt. Per fengari-Simulation
+  verifiziert (nicht nur Theorie): die alte Version erzeugt exakt einen Tamper-Report bei
+  Thread-Start (deckt sich mit der gemeldeten "1 finding(s) latched"), die neue keinen und liefert
+  weiterhin ein korrektes Source-Label. `npm run test:security` grün, `client.lua` per fengari
+  geparst.
 - **Regressionstests:** `npm run test:security` parst beide Lua-Chunks und fixiert die Security-
   Verträge; `npm run test:transport` prüft echte WebCrypto↔Node-AES-GCM-Roundtrips, Auth-Tag-
   Manipulation, Replay-Fenster und simulierte CFX-Carrier-Bindings. Der loopback-gesicherte

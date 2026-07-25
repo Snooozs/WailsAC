@@ -555,13 +555,28 @@ local function reportScriptError(sourceLabel, message)
     local detail = trustedStringSub(trustedTostring(message), 1, 200)
     trustedPcall(trustedTriggerServerEvent, 'wails:scriptError', sourceLabel, detail)
 end
+-- Captured ONCE, here, at definition time - NOT inside the returned closure below. debug is one of
+-- the DEEP_FREEZE_TABLE_NAMES: nativeSnapshot.debug is a proxy whose __index reads from
+-- frozenTableBackings.debug, and protectDebugFunction('getinfo') (much later in this same chunk,
+-- inside initNativeExecValidation) deliberately overwrites THAT backing entry with a wrapper that
+-- unconditionally calls reportTamper('debug-api', 'getinfo') and returns nil - by design, since
+-- Wails' own code is never supposed to call the public debug table after bootstrap (see that
+-- function's own comment). Real incident, 2026-07-25: this used to do
+-- `nativeSnapshot.debug.getinfo` fresh on every single thread invocation, INSIDE the returned
+-- closure below - since every thread in this resource now runs through this wrapper, and
+-- initNativeExecValidation always finishes before the first CreateThread-spawned thread gets its
+-- first tick (the whole top-level chunk runs synchronously to completion first), that fresh lookup
+-- always hit protectDebugFunction's wrapper, not the real getinfo - reporting a false self-inflicted
+-- tamper finding (and eventually a ban) on literally every join, on every thread. Capturing the
+-- reference here instead - before protectDebugFunction has run - gets the genuine original once and
+-- keeps it, immune to whatever the backing table becomes afterward.
+local trustedDebugGetInfoForThreadLabels = nativeSnapshot.debug and nativeSnapshot.debug.getinfo
 local function wrapThreadFunctionForErrorBan(fn)
     if trustedType(fn) ~= 'function' then return fn end
     return function(...)
         local sourceLabel = 'unknown'
-        local debugGetInfo = nativeSnapshot.debug and nativeSnapshot.debug.getinfo
-        if debugGetInfo then
-            local infoOk, info = trustedPcall(debugGetInfo, fn, 'S')
+        if trustedDebugGetInfoForThreadLabels then
+            local infoOk, info = trustedPcall(trustedDebugGetInfoForThreadLabels, fn, 'S')
             if infoOk and trustedType(info) == 'table' and info.short_src then
                 sourceLabel = trustedTostring(info.short_src) .. ':' .. trustedTostring(info.linedefined)
             end
