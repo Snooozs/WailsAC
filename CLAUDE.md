@@ -874,6 +874,24 @@ KEINE Vertrauensgrenze – der Client kennt sein eigenes Token). Die Härtung si
   Bestätigung nicht blind angefasst - bei weiteren Infos gezielt nachziehen. `npm run test:security`
   grün, `client.lua` per fengari geparst. **Noch nicht live gegen einen erneuten Hook-Versuch
   verifiziert.**
+  **Nachgezogen, gleicher Tag, direkt danach (User: "dann fix das bitte auch. also ALLES was
+  möglich ist wirklich ALLES"):** statt weiter reaktiv nach jedem Vorfall einzeln nachzuziehen, jetzt
+  wirklich jedes Citizen-Mitglied abgedeckt, das in FXServers echtem Scripting-Runtime existiert -
+  die Liste kommt NICHT aus dem Gedächtnis, sondern aus einem direkten Grep über
+  `citizen/scripting/lua/{scheduler,natives_loader,natives_server,graph}.lua` auf dem echten
+  lokalen FXServer-Install (`C:\Users\Admin\Desktop\FVM\arts\citizen\scripting\lua\`) - die
+  autoritative Quelle, nicht geraten. Neu abgedeckt: `Await`, `AwaitSentinel` (erwartungsgemäß No-op,
+  scheduler.lua nullt das selbst nach eigenem Gebrauch), `CanonicalizeRef`, `ClearTimeout`,
+  `CreateThreadNow`, `GetFunctionReference`, `Graph`, `InvokeFunctionReference`,
+  `PointerValueFloat`/`PointerValueFloatInitialized`/`PointerValueInt`/`PointerValueIntInitialized`/
+  `PointerValueVector`, `ResultAsFloat`/`ResultAsInteger`/`ResultAsLong`/`ResultAsObject2`/
+  `ResultAsString`/`ResultAsVector`, `ReturnResultAnyway`, `SetTimeout`, `SubmitBoundaryStart`/
+  `SubmitBoundaryEnd`, `Trace`. Alle mit derselben günstigen Identitäts-Technik wie `CreateThread`/
+  `Wait` (capture-once-at-boot + restore-if-diverged über die bestehende `wrappedCitizenMembers`-
+  Schleife), bewusst NICHT mit dem teuren Stack-Validator - das schließt endlich den Satz
+  "Citizen.Await/SetTimeout/etc. stay completely untouched" aus dem `protectCitizenNative`-
+  Kopfkommentar: die waren nie bewusst von JEDER Beobachtung ausgenommen, nur vom teuren Pfad -
+  bis zu diesem Vorfall hatte das nur niemand geschlossen.
 - **Regressionstests:** `npm run test:security` parst beide Lua-Chunks und fixiert die Security-
   Verträge; `npm run test:transport` prüft echte WebCrypto↔Node-AES-GCM-Roundtrips, Auth-Tag-
   Manipulation, Replay-Fenster und simulierte CFX-Carrier-Bindings. Der loopback-gesicherte

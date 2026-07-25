@@ -2161,6 +2161,45 @@ local function initNativeExecValidation()
         wrappedCitizenMembers.Wait = trustedWait
     end
 
+    -- Every OTHER Citizen member, blanket cheap identity-only re-assertion (2026-07-25, user request
+    -- after the CreateThread/Wait incident: "wirklich ALLES was möglich ist"). This list was pulled
+    -- directly from FXServer's own real scripting runtime (grepped every `Citizen\.\w+` reference
+    -- across citizen/scripting/lua/{scheduler,natives_loader,natives_server,graph}.lua on the actual
+    -- local FXServer install, not guessed from memory or documentation) - it is the authoritative
+    -- set of members that exist at all, not a curated guess. Deliberately NOT the heavy
+    -- validateNativeCallStack treatment protectCitizenNative uses for the InvokeNative family
+    -- (that's reserved for the few natives actually reachable as a direct cheat-relevant dispatch
+    -- path) - just capture-once-at-boot + restore-if-diverged, the exact same cost class as
+    -- CreateThread/Wait above. This is what finally closes "Citizen.Await/SetTimeout/etc. stay
+    -- completely untouched" from the protectCitizenNative header comment: they were only ever
+    -- exempt from the EXPENSIVE per-call validator, not from being watched at all - leaving them
+    -- with literally zero protection was never a deliberate security decision, just something
+    -- nobody had gotten around to closing until a real incident forced the question.
+    --
+    -- AwaitSentinel is expected to be a no-op here: scheduler.lua calls it once at its own load time
+    -- and immediately sets `Citizen.AwaitSentinel = nil` afterwards (confirmed in the same real
+    -- source), so by the time this file's invoker runs it is already nil, not a function - the
+    -- trustedType guard below simply skips it, same as it would for any other absent/renamed member
+    -- on a future FXServer artifact.
+    local CITIZEN_REMAINING_WATCHED_MEMBERS = {
+        'Await', 'AwaitSentinel', 'CanonicalizeRef', 'ClearTimeout', 'CreateThreadNow',
+        'GetFunctionReference', 'Graph', 'InvokeFunctionReference', 'PointerValueFloat',
+        'PointerValueFloatInitialized', 'PointerValueInt', 'PointerValueIntInitialized',
+        'PointerValueVector', 'ResultAsFloat', 'ResultAsInteger', 'ResultAsLong', 'ResultAsObject2',
+        'ResultAsString', 'ResultAsVector', 'ReturnResultAnyway', 'SetTimeout', 'SubmitBoundaryEnd',
+        'SubmitBoundaryStart', 'Trace',
+    }
+    if trustedType(nativeSnapshot.Citizen) == 'table' then
+        for _, name in trustedIpairs(CITIZEN_REMAINING_WATCHED_MEMBERS) do
+            if wrappedCitizenMembers[name] == nil then
+                local original = trustedRawget(nativeSnapshot.Citizen, name)
+                if trustedType(original) == 'function' then
+                    wrappedCitizenMembers[name] = original
+                end
+            end
+        end
+    end
+
     -- The scheduler installs these host callbacks before any resource script starts and keeps its
     -- real routines in private locals. Wails never has a legitimate reason to replace them later.
     -- Leaving the public setters callable lets injected Lua replace the entire event dispatcher or
