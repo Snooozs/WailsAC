@@ -1058,6 +1058,51 @@ KEINE Vertrauensgrenze – der Client kennt sein eigenes Token). Die Härtung si
   `nativeSnapshot.math.abs` wird stattdessen inline benutzt - derselbe Grund.
   **Weiterhin standardmäßig AUS** (`nativeCrossCheckConfig.enabled = false`) - noch nicht live
   getestet, `npm run test:security` grün, `client.lua` per fengari geparst und kompiliert.
+- **Aufräum-Refactor nach den vier Bugs des Tages (2026-07-25, User: "wir machen das mit allen
+  natives... sonst ist der ganze code voller müll" - Plan vorher abgestimmt, Details siehe
+  `C:\Users\Admin\.claude\plans\woolly-beaming-flamingo.md`).** Bewusst KEIN Big-Bang-Rename der
+  ~72 Top-Level-`trustedX`-Locals (davon ~30 reine Primitiven-Shortcuts wie `trustedPairs`/
+  `trustedType` mit über 1000 Call-Sites quer durch die Datei) - das Risiko/Nutzen-Verhältnis für
+  ein mechanisches Rename dieser Größenordnung ist nach den Bugs des Tages nicht vertretbar, und
+  die Locals sind schon an einer Stelle deklariert (kein Duplikate-Problem). Stattdessen zwei
+  konkrete, kleine Schritte:
+  1. **Echte Duplikation beseitigt:** `trustedDebugGetInfoForThreadLabels` (eigene Capture von
+     `wrapThreadFunctionForErrorBan`) und `trustedDebugGetInfo` (für `verifyTrustedDebugReferences`)
+     waren buchstäblich derselbe Wert, zweimal gecaptured, nur weil `wrapThreadFunctionForErrorBan`
+     früher in der Datei steht als die bestehende Debug-Primitiven-Sektion. Die ganze
+     Debug-Primitiven-Sektion (`trustedDebugGetInfo`/`GetUpvalue`/`Setupvalue`/`GetHook`/`SetHook`/
+     `GetMetatable`/`SetMetatable`/`trustedGetMetatable`/`trustedCoroutineRunning`/`Status`) ist
+     jetzt VOR `wrapThreadFunctionForErrorBan` verschoben (direkt hinter die ursprünglichen
+     Primitiven-Captures), beide Stellen teilen sich jetzt dieselbe Referenz. 1 Local-Slot gespart.
+  2. **Neue, bewusst schmale `Wails.Functions`-Tabelle** nach dem etablierten `Wails.Report`/
+     `Wails.IsEnabled`-Muster (`protectedWailsSlots`-Eintrag, Watchdog-Restore bei Divergenz - siehe
+     `trustedFunctions`-Forward-Declaration und die neue Restore-Zeile neben der `IsEnabled`-Zeile).
+     Genau EIN Helfer für den Anfang: `Wails.Functions.GetFunctionSource(fn)` → `{ what, short_src,
+     linedefined }` oder `nil`, intern über das jetzt einzige `trustedDebugGetInfo` -
+     `wrapThreadFunctionForErrorBan` nutzt weiterhin die private Referenz direkt (kein Grund, den
+     eigenen internen Call-Pfad über die öffentliche Tabelle umzuleiten), aber künftige eigene
+     Detections können jetzt dieselbe Information sicher abrufen, ohne je mit der rohen
+     `debug`-Tabelle in Berührung zu kommen (die nach `protectDebugFunction` einen Tamper-Trap für
+     genau diesen Fall enthält - siehe den `debug-api:getinfo`-False-Ban von heute).
+     **Bewusst NICHT hinzugefügt, mit Begründung direkt im Code-Kommentar:** kein roher
+     `InvokeNative`-per-Hash-Zugriff (würde jeden `protectNative`/`protectCitizenNative`-Schutz mit
+     einem einzigen öffentlichen Aufruf umgehbar machen - eine neue Lücke, kein Aufräumen), kein
+     `debug.setupvalue`/`sethook`/etc. (exakt das, wovor `protectDebugFunction` die öffentliche
+     `debug`-Tabelle bewusst sperrt).
+  3. **Ein neuer kurzer Kopf-Kommentar** ("One place for new private captures + safe public
+     helpers") markiert jetzt explizit, wo künftige neue private Captures/sichere Helfer hingehören,
+     damit sich das nicht beim nächsten Fix wieder verstreut.
+  **Nebenbefund beim isolierten fengari-Test für `GetFunctionSource`:** fengari (JS-Reimplementierung
+  der Lua-VM, als Test-Orakel für praktisch jeden Lua-Test in diesem Projekt benutzt) meldet
+  `debug.getinfo(nativeFn, 'S').what` als `'J'`, nicht `'C'` wie echtes Lua 5.4 - eine
+  Emulations-Eigenheit fengaris selbst, keine Abweichung im eigentlichen Code. Bisher nirgends direkt
+  aufgefallen, weil kein bisheriger Test `info.what == 'C'` tatsächlich zur Laufzeit gegen fengari
+  ausgeführt hat (nur als statisches Quelltext-Muster fixiert). Relevant für jeden künftigen
+  Runtime-Test, der `what == 'C'`-Verhalten prüfen will - gegen `~= 'Lua'` statt exakt `== 'C'`
+  testen, oder explizit als bekannte fengari-Limitation dokumentieren.
+  `npm run test:security` grün, `client.lua` per fengari geparst und kompiliert,
+  `GetFunctionSource` isoliert gegen eine echte Lua-VM getestet (3 Fälle: echte Lua-Funktion, echte
+  nativ implementierte Funktion, ungültige Eingaben).
 - **Regressionstests:** `npm run test:security` parst beide Lua-Chunks und fixiert die Security-
   Verträge; `npm run test:transport` prüft echte WebCrypto↔Node-AES-GCM-Roundtrips, Auth-Tag-
   Manipulation, Replay-Fenster und simulierte CFX-Carrier-Bindings. Der loopback-gesicherte

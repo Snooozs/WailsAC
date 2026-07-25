@@ -529,6 +529,35 @@ local trustedMathMin = nativeSnapshot.math.min
 local trustedCreateThread = nativeSnapshot.CreateThread
 local trustedWait = nativeSnapshot.Wait
 
+-- ----------------------------------------------------------------------------
+-- One place for new private captures + safe public helpers (2026-07-25 cleanup, after today's
+-- ad-hoc additions produced duplicate captures of the same value in two different places - see
+-- trustedDebugGetInfo's own note below). Anything that needs a reference captured before some
+-- later code can wrap it belongs here, not scattered near whichever feature happened to need it
+-- first. Anything meant to be SAFELY reachable by future user-authored detections belongs in the
+-- Wails.Functions section further down (see its own header comment for what does and does not
+-- belong there).
+-- ----------------------------------------------------------------------------
+
+-- Keep the dangerous debug primitives private before their public table members are wrapped
+-- further down. These references power integrity repair; only the curated, safety-wrapped subset
+-- in Wails.Functions is ever exposed publicly - never these raw primitives themselves (see that
+-- section's own reasoning for why, e.g., debug.setupvalue/sethook must never be reachable that way).
+-- trustedDebugGetInfo specifically is also used by wrapThreadFunctionForErrorBan below (needs a
+-- working getinfo before protectDebugFunction, much further down, replaces the public debug.getinfo
+-- with a wrapper that reports tamper on every call) - moved up here from its own later, now-removed
+-- one-off capture so both use sites share the identical reference instead of duplicating it.
+local trustedDebugGetInfo = nativeSnapshot.debug and nativeSnapshot.debug.getinfo
+local trustedDebugGetUpvalue = nativeSnapshot.debug and nativeSnapshot.debug.getupvalue
+local trustedDebugSetupvalue = nativeSnapshot.debug and nativeSnapshot.debug.setupvalue
+local trustedDebugGetHook = nativeSnapshot.debug and nativeSnapshot.debug.gethook
+local trustedDebugSetHook = nativeSnapshot.debug and nativeSnapshot.debug.sethook
+local trustedDebugGetMetatable = nativeSnapshot.debug and nativeSnapshot.debug.getmetatable
+local trustedDebugSetMetatable = nativeSnapshot.debug and nativeSnapshot.debug.setmetatable
+local trustedGetMetatable = nativeSnapshot.getmetatable
+local trustedCoroutineRunning = nativeSnapshot.coroutine and nativeSnapshot.coroutine.running
+local trustedCoroutineStatus = nativeSnapshot.coroutine and nativeSnapshot.coroutine.status
+
 -- Captured HERE, before initNativeExecValidation (much further down) ever runs - Citizen is not
 -- one of DEEP_FREEZE_TABLE_NAMES (a live, mutable framework table, see its own reasoning elsewhere
 -- in this file), so nativeSnapshot.Citizen is the SAME live table protectCitizenNative later
@@ -580,28 +609,27 @@ local function reportScriptError(sourceLabel, message)
     local detail = trustedStringSub(trustedTostring(message), 1, 200)
     trustedPcall(trustedTriggerServerEvent, 'wails:scriptError', sourceLabel, detail)
 end
--- Captured ONCE, here, at definition time - NOT inside the returned closure below. debug is one of
--- the DEEP_FREEZE_TABLE_NAMES: nativeSnapshot.debug is a proxy whose __index reads from
--- frozenTableBackings.debug, and protectDebugFunction('getinfo') (much later in this same chunk,
--- inside initNativeExecValidation) deliberately overwrites THAT backing entry with a wrapper that
--- unconditionally calls reportTamper('debug-api', 'getinfo') and returns nil - by design, since
--- Wails' own code is never supposed to call the public debug table after bootstrap (see that
--- function's own comment). Real incident, 2026-07-25: this used to do
--- `nativeSnapshot.debug.getinfo` fresh on every single thread invocation, INSIDE the returned
--- closure below - since every thread in this resource now runs through this wrapper, and
--- initNativeExecValidation always finishes before the first CreateThread-spawned thread gets its
--- first tick (the whole top-level chunk runs synchronously to completion first), that fresh lookup
--- always hit protectDebugFunction's wrapper, not the real getinfo - reporting a false self-inflicted
--- tamper finding (and eventually a ban) on literally every join, on every thread. Capturing the
--- reference here instead - before protectDebugFunction has run - gets the genuine original once and
--- keeps it, immune to whatever the backing table becomes afterward.
-local trustedDebugGetInfoForThreadLabels = nativeSnapshot.debug and nativeSnapshot.debug.getinfo
+-- Uses the shared trustedDebugGetInfo captured above (NOT a fresh nativeSnapshot.debug.getinfo
+-- lookup inside the closure below). debug is one of the DEEP_FREEZE_TABLE_NAMES:
+-- nativeSnapshot.debug is a proxy whose __index reads from frozenTableBackings.debug, and
+-- protectDebugFunction('getinfo') (much later in this same chunk, inside initNativeExecValidation)
+-- deliberately overwrites THAT backing entry with a wrapper that unconditionally calls
+-- reportTamper('debug-api', 'getinfo') and returns nil - by design, since Wails' own code is never
+-- supposed to call the public debug table after bootstrap (see that function's own comment). Real
+-- incident, 2026-07-25: this used to do a fresh `nativeSnapshot.debug.getinfo` lookup INSIDE the
+-- returned closure below on every single thread invocation - since every thread in this resource
+-- now runs through this wrapper, and initNativeExecValidation always finishes before the first
+-- CreateThread-spawned thread gets its first tick (the whole top-level chunk runs synchronously to
+-- completion first), that fresh lookup always hit protectDebugFunction's wrapper, not the real
+-- getinfo - reporting a false self-inflicted tamper finding (and eventually a ban) on literally
+-- every join, on every thread. Using the pre-captured reference instead - captured before
+-- protectDebugFunction has run - is immune to whatever the backing table becomes afterward.
 local function wrapThreadFunctionForErrorBan(fn)
     if trustedType(fn) ~= 'function' then return fn end
     return function(...)
         local sourceLabel = 'unknown'
-        if trustedDebugGetInfoForThreadLabels then
-            local infoOk, info = trustedPcall(trustedDebugGetInfoForThreadLabels, fn, 'S')
+        if trustedDebugGetInfo then
+            local infoOk, info = trustedPcall(trustedDebugGetInfo, fn, 'S')
             if infoOk and trustedType(info) == 'table' and info.short_src then
                 sourceLabel = trustedTostring(info.short_src) .. ':' .. trustedTostring(info.linedefined)
             end
@@ -645,18 +673,6 @@ end
 -- this per-chunk table identity. Wails code passes it explicitly; a normal injected chunk cannot
 -- reproduce it merely by calling Wails.Native.*.
 local internalApiCapability = {}
--- Keep the dangerous debug primitives private before their public table members are wrapped below.
--- These references power integrity repair; they are never exposed through Wails.Native.
-local trustedDebugGetInfo = nativeSnapshot.debug and nativeSnapshot.debug.getinfo
-local trustedDebugGetUpvalue = nativeSnapshot.debug and nativeSnapshot.debug.getupvalue
-local trustedDebugSetupvalue = nativeSnapshot.debug and nativeSnapshot.debug.setupvalue
-local trustedDebugGetHook = nativeSnapshot.debug and nativeSnapshot.debug.gethook
-local trustedDebugSetHook = nativeSnapshot.debug and nativeSnapshot.debug.sethook
-local trustedDebugGetMetatable = nativeSnapshot.debug and nativeSnapshot.debug.getmetatable
-local trustedDebugSetMetatable = nativeSnapshot.debug and nativeSnapshot.debug.setmetatable
-local trustedGetMetatable = nativeSnapshot.getmetatable
-local trustedCoroutineRunning = nativeSnapshot.coroutine and nativeSnapshot.coroutine.running
-local trustedCoroutineStatus = nativeSnapshot.coroutine and nativeSnapshot.coroutine.status
 
 -- The public debug table is deliberately replaced with blocking wrappers later in this chunk.
 -- Keep a private, immutable-at-bootstrap reference set as a second root of trust: a pre-captured
@@ -926,7 +942,7 @@ end
 -- slot has a value - the same freeze-on-first-set trap already caught and fixed for Native once
 -- before. Its own protection is a private local + watchdog-restored readonly view instead (see
 -- detectionConfig/trustedDetectionConfigView below), not this immediate-write guard.
-local protectedWailsSlots = { Native = true, Report = true, Transport = true, IsEnabled = true }
+local protectedWailsSlots = { Native = true, Report = true, Transport = true, IsEnabled = true, Functions = true }
 local WAILS_METATABLE_LOCK = 'Wails:locked'
 local trustedWailsNewIndex = function(t, key, value)
     if protectedWailsSlots[key] and trustedRawget(t, key) ~= nil then
@@ -980,6 +996,7 @@ local NATIVE_SLOT_GUARD_INTERVAL_MS = 1000
 local trustedReport = nil
 local trustedTransport = nil
 local trustedIsEnabled = nil
+local trustedFunctions = nil
 local trustedDetectionConfigView = nil
 local trustedTransportMetatable = nil
 local trustedTransportMetatableFields = nil
@@ -1198,6 +1215,10 @@ trustedCreateThread(function()
         if trustedIsEnabled and trustedRawget(trustedWailsTable, 'IsEnabled') ~= trustedIsEnabled then
             trustedRawset(trustedWailsTable, 'IsEnabled', trustedIsEnabled)
             if reportTamper then reportTamper('wails-api-slot', 'IsEnabled') end
+        end
+        if trustedFunctions and trustedRawget(trustedWailsTable, 'Functions') ~= trustedFunctions then
+            trustedRawset(trustedWailsTable, 'Functions', trustedFunctions)
+            if reportTamper then reportTamper('wails-api-slot', 'Functions') end
         end
         -- DetectionConfig isn't in protectedWailsSlots (see its declaration above), so this is the
         -- ONLY defense against both a hostile Wails.DetectionConfig = fake AND a rawset bypass -
@@ -3438,6 +3459,39 @@ local trustedIsEnabledBody = function(detectionType)
 end
 trustedWailsTable.IsEnabled = trustedIsEnabledBody
 trustedIsEnabled = trustedWailsTable.IsEnabled
+
+--- Curated, safety-wrapped helpers safe for future user-authored detections to call directly -
+--- deliberately narrow (2026-07-25 cleanup): this is NOT a general escape hatch onto debug/Citizen.
+--- Only add a new entry here if it (a) is backed by a private pre-captured reference the same way
+--- GetFunctionSource is (never a fresh nativeSnapshot.debug.* / nativeSnapshot.Citizen.* lookup -
+--- see the "One place for new private captures" section near the top of this file for why that
+--- specific mistake already caused a real false-ban today), and (b) only returns
+--- introspection/read data, never a raw dangerous primitive itself. Explicitly NOT here and never
+--- should be: raw InvokeNative-by-hash (would let any code in this resource bypass every
+--- protectNative/protectCitizenNative call-stack validator with one public call - a new hole, not a
+--- cleanup) or debug.setupvalue/sethook/etc. (exactly what protectDebugFunction further down exists
+--- to keep off the public debug table in the first place).
+-- No separate named "Body" local here (unlike trustedReportBody/trustedIsEnabledBody above): those
+-- two exist as named locals specifically so verifyTrustedPublicClosures further down can run
+-- restoreNamedUpvalue against their SECURITY-CRITICAL MUTABLE upvalues (sessionToken, secureSend,
+-- detectionConfig - state an attacker gains something real from tampering via debug.setupvalue).
+-- GetFunctionSource's only upvalues are trustedType/trustedDebugGetInfo/trustedPcall - the same
+-- already-protected stable primitives dozens of other functions in this file already close over
+-- without needing their own dedicated upvalue-repair entry, so an inline table here (not a fourth
+-- top-level local) doesn't lose any real protection.
+trustedWailsTable.Functions = {
+    --- Returns { what, short_src, linedefined } describing where `fn` was defined, or nil if `fn`
+    --- isn't a function or the lookup failed. Used internally by wrapThreadFunctionForErrorBan
+    --- above for its own error-source labeling - exposed here so a future detection thread wrapper
+    --- can get the same information without needing to know about the debug-table tamper trap at all.
+    GetFunctionSource = function(fn)
+        if trustedType(fn) ~= 'function' or not trustedDebugGetInfo then return nil end
+        local infoOk, info = trustedPcall(trustedDebugGetInfo, fn, 'S')
+        if not infoOk or trustedType(info) ~= 'table' then return nil end
+        return { what = info.what, short_src = info.short_src, linedefined = info.linedefined }
+    end,
+}
+trustedFunctions = trustedWailsTable.Functions
 
 -- Public function identity alone is insufficient: debug.setupvalue can rewrite a closure while
 -- leaving `before == Wails.Report` true. This runtime verifier repairs both public bodies and
