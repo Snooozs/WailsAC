@@ -892,6 +892,47 @@ KEINE Vertrauensgrenze – der Client kennt sein eigenes Token). Die Härtung si
   "Citizen.Await/SetTimeout/etc. stay completely untouched" aus dem `protectCitizenNative`-
   Kopfkommentar: die waren nie bewusst von JEDER Beobachtung ausgenommen, nur vom teuren Pfad -
   bis zu diesem Vorfall hatte das nur niemand geschlossen.
+- **Pre-Boot-Kompromittierung: zwei neue Bausteine gegen das strukturelle Grundproblem (2026-07-25,
+  User explizit: "wirklich alles, was securitymäßig machbar ist... alle Bypasslücken fixen", nach
+  Klarstellung dass Kernel-/Treiber-Ansätze kategorisch ausgeschlossen sind - bleibt reine FiveM-
+  Ressource).** Das Grundproblem selbst ist nicht lösbar (dokumentiert an mehreren Stellen in dieser
+  Datei: wer vor dem allerersten Tick des Invokers da ist, kontrolliert die Werkzeuge, mit denen wir
+  uns selbst prüfen würden - kein Lua-Code kann Vertrauen aus einer bereits kompromittierten
+  Umgebung bootstrappen). Zwei Bausteine, die trotzdem etwas bringen, weil sie NICHT von einem beim
+  Boot gespeicherten Baseline-Vergleich abhängen (der bei einer Pre-Boot-Kompromittierung selbst
+  schon vergiftet wäre):
+  1. **Periodischer Native-Provenance-Check** (`checkNativeProvenance`, läuft in der bestehenden
+     `initNativeExecValidation`-Re-Assert-Schleife mit): fragt für jede in `PROTECTED_DYNAMIC_
+     FUNCTION_NAMES`/`PROTECTED_EXEC_NATIVES` gelistete Native direkt `debug.getinfo(fn,'S').what`
+     ab - unabhängig davon, ob der gespeicherte Snapshot selbst schon vergiftet war. Bewusst NICHT
+     bei `provenancePrimitives` im Bootstrap mit reingezogen (dort steht explizit dokumentiert:
+     "Cfx kann Natives über Artifacts unterschiedlich implementieren, ein C-Source-Zwang würde
+     False-Bans riskieren" - ein echtes, kein eingebildetes Risiko für Game-Natives). Läuft deshalb
+     über denselben `noteWeakExecutionAnomaly`/`WEAK_EXECUTION_ANOMALY_THRESHOLD`-Mechanismus wie
+     `verifySecurityCoroutineContext` (3 konsistente Beobachtungen nötig, ein einzelner Ausreißer
+     wird bei Erfolg sofort wieder gelöscht) statt eines sofortigen harten Fundes.
+  2. **Cross-Check über zwei unabhängige Pfade** für `GetEntityHealth`/`GetPedArmour`/
+     `GetSelectedPedWeapon`: vergleicht die benannte Native gegen einen rohen
+     `Citizen.InvokeNative(hash, ped, Citizen.ResultAsInteger())`-Aufruf mit demselben echten
+     Native-Hash - ein gehookter benannter Global kann den rohen Pfad nicht mit faken, ohne
+     zusätzlich `Citizen.InvokeNative` selbst zu hooken (das ist separat identitäts-überwacht).
+     Hash-Werte NICHT geraten: gezogen aus `citizen/scripting/v8/natives_server.js` auf dem echten
+     lokalen FXServer-Install; die Ein-Argument-Aufrufkonvention (ein 64-Bit-Hash statt wie in JS
+     aufgeteilt in High/Low) bestätigt gegen einen echten, funktionierenden rohen `InvokeNative`-Call
+     im Vorgängerprojekt (`WailsAC/Wails/stuff/client/main.lua:247`); `Citizen.ResultAsInteger`
+     existiert exakt für diesen Zweck im echten `natives_loader.lua`. **Bewusst NUR Log-Only** (neuer
+     `native_cross_check`-Message-Typ, `server.lua`s `handleNativeCrossCheck` ruft NIRGENDS
+     `reportAndBanPlayer` auf) - die exakte Result-Marker-Konvention für Getter-Natives wurde nie
+     end-to-end gegen einen echten laufenden FXServer verifiziert, nur gegen echten Quellcode
+     gegengelesen. Eine ungeprüfte Annahme direkt in die Ban-Pipeline zu schicken war exakt der
+     Fehler, der heute beim Luraph-Fix schon zweimal gemacht (und rechtzeitig abgefangen) wurde -
+     deshalb erstmal nur Panel-Devlog-sichtbar (`logWarn`/`pushDevLog`), bis echte Daten gegen echten
+     Spielbetrieb bestätigen, dass es sauber läuft. Erst DANN auf einen echten Weak-Tamper-Signal
+     upgraden (gleiches Muster wie `checkNativeProvenance`).
+  `npm run test:security` grün, beide Lua-Chunks per fengari geparst. **Beide Bausteine noch nicht
+  live gegen einen echten FXServer verifiziert** - Baustein 2 ist ausdrücklich als noch-nicht-scharf
+  gekennzeichnet, bis der Nutzer über einige Tage/Sessions bestätigt, dass im Devlog keine
+  Fehlalarme bei legitimem Spielbetrieb auftauchen.
 - **Regressionstests:** `npm run test:security` parst beide Lua-Chunks und fixiert die Security-
   Verträge; `npm run test:transport` prüft echte WebCrypto↔Node-AES-GCM-Roundtrips, Auth-Tag-
   Manipulation, Replay-Fenster und simulierte CFX-Carrier-Bindings. Der loopback-gesicherte

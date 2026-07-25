@@ -338,6 +338,11 @@ local RATE_LIMITS = {
     -- size — burst raised to match.
     evidence = { burst = 2200, window = 10000 },
     init = { burst = 2, window = 10000 }, -- resource-restart recovery only; never a bulk endpoint
+    -- Log-only diagnostic (see client.lua's NATIVE_CROSS_CHECK_TARGETS comment, 2026-07-25): 3
+    -- natives checked every 5s, only sent on an actual mismatch, so healthy traffic is near-zero -
+    -- burst just needs to survive the unverified-calling-convention case misfiring on every single
+    -- tick without flooding logs, not a legitimate sustained rate.
+    nativecrosscheck = { burst = 10, window = 10000 },
 }
 local rateBuckets = {} -- [class] = { [src] = { tokens, lastRefillAt } }
 
@@ -2906,6 +2911,24 @@ local function handleSecureDetectionReport(src, body)
     reportAndBanPlayer(src, detectionType, reason)
 end
 
+--- Log-only diagnostic (2026-07-25, see client.lua's NATIVE_CROSS_CHECK_TARGETS comment for the
+--- full reasoning): client.lua periodically compares a named native (GetEntityHealth/GetPedArmour/
+--- GetSelectedPedWeapon) against a raw Citizen.InvokeNative(hash, ...) call for the same ped and
+--- reports here ONLY on a mismatch between the two. Deliberately NEVER bans - the exact Lua calling
+--- convention for a getter native's result marker has only been cross-referenced against real
+--- FXServer source, never exercised end-to-end, so a systematic convention mistake on Wails' own
+--- side would look identical to a real hook from this data alone. This exists purely so real
+--- mismatch data can be watched in the Panel devlog against actual play before ever considering
+--- promoting it to an armed tamper signal - do not add a reportAndBanPlayer call here without first
+--- confirming zero false positives against legitimate traffic.
+local function handleNativeCrossCheck(src, body)
+    if not allowRequest(src, 'nativecrosscheck') then return end
+    if type(body) ~= 'table' or type(body.native) ~= 'string' then return end
+    logWarn(('native cross-check mismatch (LOG ONLY, not banned) src=%s native=%s named=%s raw=%s'):format(
+        tostring(src), body.native, tostring(body.named), tostring(body.raw)
+    ))
+end
+
 local secureMessageHandlers = {
     transport_ready = function(src)
         handleSecureTransportReady(src)
@@ -2915,6 +2938,9 @@ local secureMessageHandlers = {
     end,
     heartbeat_key_request = function(src)
         handleHeartbeatKeyRequest(src)
+    end,
+    native_cross_check = function(src, body)
+        handleNativeCrossCheck(src, body)
     end,
 }
 

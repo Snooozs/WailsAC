@@ -2286,11 +2286,59 @@ local function initNativeExecValidation()
         end
     end
 
+    -- Periodic native-provenance check (2026-07-25, real incident: someone pre-boot-hooked Citizen
+    -- members before this file's invoker ever ran, with zero signal - see the CreateThread/Wait fix
+    -- earlier the same day). Everything else in this file, including the watchdog loop right below,
+    -- only verifies IDENTITY: is the captured reference still what was snapshotted at boot. That can
+    -- never catch a native that was ALREADY a Lua-level forwarder before the snapshot ran - the
+    -- poisoned reference just becomes the trusted baseline everything else faithfully defends. This
+    -- check is independent of any stored baseline: it asks debug.getinfo directly, right now, "is
+    -- this currently a genuine C function" - a question that stays meaningful even if the original
+    -- snapshot was already compromised.
+    --
+    -- Deliberately not folded into provenancePrimitives at bootstrap (see that section's own
+    -- reasoning: "Cfx can implement public bridges differently across artifacts, so asserting a C
+    -- source for those would create a false-ban risk without adding a real trust boundary" - a real,
+    -- not hypothetical, concern for game natives specifically, unlike Lua's own stable stdlib). That
+    -- risk is why this routes through the same weak/multi-observation mechanism as
+    -- verifySecurityCoroutineContext above (WEAK_EXECUTION_ANOMALY_THRESHOLD consecutive
+    -- observations, cleared on any single success) instead of an instant hard finding - a legitimate,
+    -- CONSISTENT artifact difference would need to fail every single tick to ever escalate, giving
+    -- room to notice and exempt it, while genuine tampering (which by definition just started
+    -- happening, i.e. is new and ongoing) still gets caught within a few seconds.
+    local PROTECTED_NATIVE_PROVENANCE_NAMES = {}
+    do
+        local seen = {}
+        for _, list in trustedIpairs({ PROTECTED_DYNAMIC_FUNCTION_NAMES, PROTECTED_EXEC_NATIVES }) do
+            for _, name in trustedIpairs(list) do
+                if not seen[name] then
+                    seen[name] = true
+                    PROTECTED_NATIVE_PROVENANCE_NAMES[#PROTECTED_NATIVE_PROVENANCE_NAMES + 1] = name
+                end
+            end
+        end
+    end
+    local function checkNativeProvenance()
+        if not trustedDebugGetInfo then return end
+        for _, name in trustedIpairs(PROTECTED_NATIVE_PROVENANCE_NAMES) do
+            local fn = nativeSnapshot[name]
+            if trustedType(fn) == 'function' then
+                local infoOk, info = trustedPcall(trustedDebugGetInfo, fn, 'S')
+                if infoOk and trustedType(info) == 'table' and info.what == 'C' then
+                    clearWeakExecutionAnomaly('native-provenance', name)
+                else
+                    noteWeakExecutionAnomaly('native-provenance', name)
+                end
+            end
+        end
+    end
+
     -- Dedicated re-assert loop for these slots (see "own dedicated periodic re-assert loop" in the
     -- block header for why this isn't folded into the invoker watchdog above in this first pass).
     trustedCreateThread(function()
         while true do
             trustedWait(NATIVE_SLOT_GUARD_INTERVAL_MS)
+            checkNativeProvenance()
             for name, wrapper in trustedPairs(wrappedNativeWrappers) do
                 if trustedRawget(globalEnvironment, name) ~= wrapper then
                     trustedRawset(globalEnvironment, name, wrapper)
@@ -2452,6 +2500,75 @@ local function secureSend(messageType, payload, priority, lane)
     return true
 end
 local trustedSecureSend = secureSend -- separate upvalue cell for closure-integrity repair
+
+-- ----------------------------------------------------------------------------
+-- Raw-hash cross-check for a small set of simple, well-understood Ped-typed integer-returning
+-- natives (2026-07-25, user request following a real incident where CreateThread/Wait were hooked
+-- pre-boot with zero signal - see the client.lua invoker/watchdog changes earlier the same day).
+-- Compares the NAMED native (what a normal detection would call, kept in sync with the live global
+-- by the watchdog above) against a raw Citizen.InvokeNative(hash, ...) call using that same native's
+-- real hash - two structurally independent paths to the same piece of engine truth. A hooked NAMED
+-- global cannot fake the raw path too without ALSO hooking Citizen.InvokeNative itself (separately
+-- identity-watched, see wrappedCitizenMembers above), so a persistent mismatch is strong,
+-- hook-agnostic evidence - unlike every identity-based check elsewhere in this file, it does not
+-- matter whether the hook was installed before or after this file's own boot, since it never
+-- compares against a stored baseline at all, only against the engine's own answer right now.
+--
+-- Hashes are taken directly from FXServer's own real native bindings (grepped
+-- citizen/scripting/v8/natives_server.js on the actual local FXServer install for the exact
+-- (hashHigh, hashLow) pair each native invokes internally - hashHigh is 0 for all three, so the
+-- combined 64-bit value is just hashLow), not guessed from memory. The single-hash-argument calling
+-- convention (as opposed to the JS binding's split hashHigh/hashLow pair) is confirmed against a
+-- real, working raw InvokeNative call in the pre-rewrite project (Wails/stuff/client/main.lua:
+-- `Citizen.InvokeNative(0xEB6891F03362FB12)`), and Citizen.ResultAsInteger existing specifically for
+-- this purpose is confirmed in this project's own real natives_loader.lua.
+--
+-- Deliberately LOG-ONLY for now, not wired into reportTamper or any ban path: the exact Lua calling
+-- convention for a GETTER native's result-type marker has never been exercised against a real
+-- running FXServer by this code, only cross-referenced against real source - it is corroborated,
+-- not verified end-to-end. Shipping an unverified assumption straight into the ban pipeline is
+-- exactly the mistake already made (and caught) twice today with the Luraph bootstrap fix. This
+-- instead reports every mismatch via a new, non-banning secure-transport message kind
+-- (native_cross_check, see server.lua's handler - logDev only, no reportAndBanPlayer call anywhere
+-- in it) so it can be watched in the Panel devlog against real play first. Promote to an actual weak
+-- tamper signal (same noteWeakExecutionAnomaly pattern as checkNativeProvenance above) once
+-- confirmed clean against real legitimate traffic.
+local trustedRawInvokeNative = nativeSnapshot.Citizen and nativeSnapshot.Citizen.InvokeNative
+local trustedResultAsInteger = nativeSnapshot.Citizen and nativeSnapshot.Citizen.ResultAsInteger
+local NATIVE_CROSS_CHECK_INTERVAL_MS = 5000
+local NATIVE_CROSS_CHECK_TARGETS = {
+    { name = 'GetEntityHealth', hash = 0x8E3222B7 },
+    { name = 'GetPedArmour', hash = 0x2CE311A7 },
+    { name = 'GetSelectedPedWeapon', hash = 0xD240123E },
+}
+if trustedType(trustedRawInvokeNative) == 'function' and trustedType(trustedResultAsInteger) == 'function' then
+    trustedCreateThread(function()
+        while true do
+            trustedWait(NATIVE_CROSS_CHECK_INTERVAL_MS)
+            local pedOk, ped = trustedPcall(nativeSnapshot.PlayerPedId)
+            if pedOk and trustedType(ped) == 'number' and ped ~= 0 then
+                for _, target in trustedIpairs(NATIVE_CROSS_CHECK_TARGETS) do
+                    local namedFn = nativeSnapshot[target.name]
+                    if trustedType(namedFn) == 'function' then
+                        local namedOk, namedValue = trustedPcall(namedFn, ped)
+                        local rawOk, rawValue = trustedPcall(
+                            trustedRawInvokeNative, target.hash, ped, trustedResultAsInteger()
+                        )
+                        if namedOk and rawOk and trustedType(namedValue) == 'number'
+                            and trustedType(rawValue) == 'number' and namedValue ~= rawValue
+                        then
+                            trustedPcall(secureSend, 'native_cross_check', {
+                                native = target.name,
+                                named = namedValue,
+                                raw = rawValue,
+                            }, 'normal')
+                        end
+                    end
+                end
+            end
+        end
+    end)
+end
 
 -- Do not publish secureSend. Exposing Transport.Send handed injected Lua a first-class encryption
 -- oracle even after SendNUIMessage itself was capability-guarded. All legitimate callers in this
