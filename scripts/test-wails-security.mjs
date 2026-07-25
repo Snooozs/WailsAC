@@ -5,6 +5,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import luaparse from "luaparse";
+import { lua, lauxlib, lualib, to_luastring, to_jsstring } from "fengari";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(HERE, "..");
@@ -16,8 +17,10 @@ const manifest = read("Wails/fxmanifest.lua");
 const client = read("Wails/stuff/client/client.lua");
 const server = read("Wails/stuff/server/server.lua");
 const nodeTransport = read("Wails/stuff/server/ingress.js");
+const nuiHtml = read("Wails/web/ui.html");
 const nui = read("Wails/web/ui.js");
 const ingressHandlers = read("Panel/apps/ingress-api/src/handlers.ts");
+const ingressWs = read("Panel/apps/ingress-api/src/ws.ts");
 const evidenceRoute = read("Panel/apps/server/src/routes/evidence.ts");
 const bansPage = read("Panel/apps/web/app/dashboard/server/[serverId]/bans/page.tsx");
 const executorPayload = read("scripts/executor-bypass-payload.lua");
@@ -51,6 +54,13 @@ const browserTransport = blockBetween(
   "// === WAILS SECURE TRANSPORT (browser) START ===",
   "// === WAILS SECURE TRANSPORT (browser) END ===",
 );
+
+// Browser and Lua initialise independently. A one-shot ready notification can race the Lua
+// callback registration and leave an otherwise healthy player without transport; retain a bounded
+// retry instead of silently degrading into heartbeat failures.
+assert.match(browserTransport, /function announceBrowserReady\(attempt = 0\)/);
+assert.match(browserTransport, /if \(attempt >= 20\)/);
+assert.match(browserTransport, /setTimeout\(\(\) => announceBrowserReady\(attempt \+ 1\), 250\)/);
 
 assert.match(manifest, /version\s+['"]0\.2\.0['"]/, "resource version must be 0.2.0");
 assert.match(manifest, /stuff\/server\/ingress\.js/);
@@ -164,9 +174,9 @@ for (const requiredName of [
 }
 const clientWithoutLineComments = client.replace(/--[^\r\n]*/g, "");
 const allowedNativeMembers = new Set([
-  "AddEventHandler", "CreateThread", "getmetatable", "ipairs", "json", "pcall",
+  "AddEventHandler", "CreateThread", "debug", "getmetatable", "ipairs", "json", "pcall", "print",
   "RegisterNetEvent", "RegisterNUICallback", "SendNUIMessage", "setmetatable", "string",
-  "tostring", "TriggerServerEvent", "type", "Wait",
+  "table", "tonumber", "tostring", "TriggerServerEvent", "type", "Wait",
 ]);
 for (const match of clientWithoutLineComments.matchAll(/\bNative\.([A-Za-z_][A-Za-z0-9_]*)/g)) {
   assert.ok(allowedNativeMembers.has(match[1]), `unsafe or unreviewed Native snapshot member: ${match[1]}`);
@@ -184,6 +194,48 @@ assert.match(client, /trustedRawget\(globalEnvironment, 'VERSION'\) ~= trustedVe
 assert.match(client, /reportTamper\('global-environment-slot', 'VERSION'\)/);
 assert.doesNotMatch(client, /trustedRawget\(globalEnvironment, 'json'\) ~= nativeSnapshot\.json/);
 assert.match(client, /DEEP_FREEZE_TABLE_NAMES = \{[^\n]*'io'[^\n]*'package'/);
+
+// Read-only proxies must never return their private source/backing as pairs() state. Every exposed
+// iterator enumerates a disposable copy, and the Native/DetectionConfig proxies are purged
+// generically rather than through an incomplete name list.
+assert.match(client, /local function readonlyPairs\(source\)/);
+assert.match(client, /return bootstrapNext, copy, nil/);
+assert.doesNotMatch(client, /__pairs\s*=\s*function\(\)\s*return\s+next,\s*(?:backing|source|nativeSnapshot)/);
+assert.match(client, /for name in trustedNext, Native do/);
+assert.match(client, /reportTamper\('native-shadow', Native\.tostring\(name\)\)/);
+assert.match(client, /for key in trustedNext, trustedDetectionConfigView do/);
+assert.match(client, /detection-config-shadow/);
+
+// Metatable poisoning may not kill the watchdog. Public getmetatable is locked, repair uses the
+// privately captured debug primitives, and the whole pass is protected by pcall.
+assert.match(client, /WAILS_METATABLE_LOCK = 'Wails:locked'/);
+assert.match(client, /trustedDebugGetMetatable/);
+assert.match(client, /trustedDebugSetMetatable/);
+assert.match(client, /local integrityOk, integrityError = trustedPcall\(function\(\)/);
+assert.match(client, /global-environment-metatable/);
+
+// Sensitive client bridges require an unforgeable per-chunk capability. secureSend remains private
+// and is not published as an encryption oracle on Wails.Transport.
+assert.match(client, /local internalApiCapability = \{\}/);
+for (const name of [
+  "TriggerServerEvent",
+  "RegisterNetEvent",
+  "AddEventHandler",
+  "RegisterNUICallback",
+  "SendNUIMessage",
+]) {
+  assert.match(client, new RegExp(`'${name}'`));
+}
+assert.match(client, /internal-api-capability/);
+assert.match(client, /local transportBacking = \{\}/);
+assert.doesNotMatch(client, /local transportBacking = \{\s*Send\s*=/);
+assert.match(client, /browserCapability ~= transportBrowserCapability/);
+assert.match(client, /webrtcBrowserCapability/);
+assert.match(browserTransport, /crypto\.getRandomValues\(browserCapabilityBytes\)/);
+assert.match(browserTransport, /message\.browserCapability !== browserCapability/);
+assert.doesNotMatch(nui, /window\.__wailsHealthCheck/);
+assert.match(nuiHtml, /Content-Security-Policy/);
+assert.match(nuiHtml, /script-src 'self'/);
 
 // Multiple mutations are aggregated once per watchdog tick and remain latched for the rest of the
 // session, so restoring the public slots cannot erase the historical signal. That latch also feeds
@@ -209,7 +261,10 @@ const nativeExecBlock = blockBetween(
   "local function initNativeExecValidation()",
   "initNativeExecValidation()",
 );
-assert.match(nativeExecBlock, /if not \(trustedDebugGetInfo and trustedLoadResourceFile and trustedGetResourceState\) then/);
+assert.match(nativeExecBlock, /trustedGetCurrentResourceName = protectedDynamicFunctions\.GetCurrentResourceName/);
+assert.match(nativeExecBlock, /trustedGetResourceState and trustedGetCurrentResourceName\) then/);
+assert.match(nativeExecBlock, /local directCaller = stacks\[2 \+ additionalStacks\]/);
+assert.match(nativeExecBlock, /exec-direct-callsite/);
 assert.match(nativeExecBlock, /if not ok or trustedType\(resourceName\) ~= 'string' then return end/);
 // blockBetween above already proves a standalone "initNativeExecValidation()" call exists AFTER
 // the full "local function initNativeExecValidation()" definition text (its end-marker search
@@ -306,7 +361,7 @@ assert.doesNotMatch(
   /info\.short_src == '\?'/,
   "the later early-exit must not auto-trust short_src=='?' - detection #1 above already owns that case exclusively",
 );
-assert.match(laterEarlyExitBlock, /if info\.short_src:sub\(1, CITIZEN_PREFIX_LEN\) == CITIZEN_PREFIX then/);
+assert.match(laterEarlyExitBlock, /if trustedStringSub\(info\.short_src, 1, CITIZEN_PREFIX_LEN\) == CITIZEN_PREFIX then/);
 
 // Cache safety valve (rework 2026-07-23): bounded iteration, never walks past the cap.
 assert.match(nativeExecBlock, /local UNBOUNDED_CACHE_SAFETY_CAP = 5000/);
@@ -439,16 +494,16 @@ assert.match(client, /reportTamper\('debug-hook', 'wails-watchdog'\)/);
 // in both functions, or this fix would false-positive on FXServer's own scripting internals.
 const isCallSiteValidBlock = blockBetween(nativeExecBlock, "local function isCallSiteValid(source", "local function searchInStacksDesc");
 assert.ok(
-  isCallSiteValidBlock.indexOf("source:sub(1, CITIZEN_PREFIX_LEN) == CITIZEN_PREFIX") <
+  isCallSiteValidBlock.indexOf("trustedStringSub(source, 1, CITIZEN_PREFIX_LEN) == CITIZEN_PREFIX") <
     isCallSiteValidBlock.indexOf("if loadCall then"),
   "citizen-prefix carve-out must be checked before the loadCall fail-closed path",
 );
 assert.match(isCallSiteValidBlock, /if loadCall then\s*\n\s*siteValidityCache\[cacheKey\] = false\s*\n\s*trackCacheEntry\(siteCacheByResource, resource or resourceName, cacheKey\)\s*\n\s*return false/);
 
 const validateActiveLinesBlock = blockBetween(nativeExecBlock, "local function validateActiveLines(info)", "local function isCallSiteValid(source");
-assert.match(validateActiveLinesBlock, /if info\.short_src:sub\(1, CITIZEN_PREFIX_LEN\) == CITIZEN_PREFIX then return true end/);
+assert.match(validateActiveLinesBlock, /if trustedStringSub\(info\.short_src, 1, CITIZEN_PREFIX_LEN\) == CITIZEN_PREFIX then return true end/);
 assert.ok(
-  validateActiveLinesBlock.indexOf("info.short_src:sub(1, CITIZEN_PREFIX_LEN) == CITIZEN_PREFIX") <
+  validateActiveLinesBlock.indexOf("trustedStringSub(info.short_src, 1, CITIZEN_PREFIX_LEN) == CITIZEN_PREFIX") <
     validateActiveLinesBlock.indexOf("if not resource or not fileName then"),
   "citizen-prefix carve-out must be checked before the loadCall fail-closed path",
 );
@@ -472,7 +527,8 @@ for (const testCase of [
   "native_original_extract", "invoke_original_extract", "invoke_revert",
   "string_metatable_mutate", "debug_hook", "public_slot_identity", "detection_gate_bypass",
   "version_global_alias", "get_player_ped_shadow", "is_control_pressed_shadow",
-  "state_bag_token_write",
+  "state_bag_token_write", "native_library_shadow", "internal_api_without_capability",
+  "native_pairs_state_mutate", "env_nil_scope",
 ]) {
   assert.match(executorPayload, new RegExp(`cases\\.${testCase}\\s*=`));
 }
@@ -486,6 +542,61 @@ assert.match(nodeTransport, /LANE_LENGTHS = Object\.freeze\(\[32, 48, 64\]\)/);
 assert.match(nodeTransport, /REPLAY_WINDOW_BITS = 64n/);
 assert.match(browserTransport, /crypto\.subtle\.encrypt/);
 assert.match(browserTransport, /critical.*normal.*bulk/s);
+
+// Every private JS export is same-resource-only, and every JS->Lua local event carries a per-boot
+// capability which Lua checks together with GetInvokingResource before touching privileged state.
+assert.match(nodeTransport, /function registerPrivateExport\(name, handler\)/);
+assert.match(nodeTransport, /global\.GetInvokingResource\(\) === currentResourceName/);
+assert.match(nodeTransport, /registerPrivateExport\('wailsInternalCapability'/);
+assert.doesNotMatch(nodeTransport, /^\s*exports\('wails/m);
+assert.match(nodeTransport, /TriggerEvent\('wails:internal:result', internalEventCapability/);
+assert.match(nodeTransport, /TriggerEvent\('wails:push:' \+ message\.type, internalEventCapability/);
+assert.match(nodeTransport, /'wails:transport:v2:message',\s*internalEventCapability/s);
+assert.doesNotMatch(nodeTransport, /\n\s*sessions,\n/);
+assert.match(server, /local function guardInternalEvent\(capability, eventName\)/);
+for (const eventName of [
+  "wails:internal:result",
+  "wails:transport:v2:violation",
+  "wails:transport:v2:message",
+  "wails:push:webrtc:start_stream_request",
+  "wails:push:player:ban",
+  "wails:push:player:watchNatives",
+  "wails:push:console:execute",
+]) {
+  const handlerStart = server.indexOf(`AddEventHandler('${eventName}'`);
+  assert.notEqual(handlerStart, -1, `missing protected internal handler ${eventName}`);
+  assert.match(
+    server.slice(handlerStart, handlerStart + 450),
+    /(?:isTrustedInternalEvent|guardInternalEvent)\(capability/,
+    `internal handler lacks capability/origin guard: ${eventName}`,
+  );
+}
+
+// Signed update data is revalidated at the Lua write boundary; only the complete current resource
+// set may reach SaveResourceFile. ui.html is part of both local and Panel integrity boundaries.
+assert.match(server, /local UPDATE_REQUIRED_FILES = \{/);
+for (const requiredPath of [
+  "fxmanifest.lua",
+  "stuff/server/server.lua",
+  "stuff/server/ingress.js",
+  "stuff/client/client.lua",
+  "web/ui.html",
+  "web/ui.js",
+]) {
+  assert.match(server, new RegExp(`'${requiredPath.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}'`));
+  assert.match(ingressHandlers, new RegExp(`"${requiredPath.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}"`));
+}
+assert.match(server, /not UPDATE_ALLOWED_FILES\[file\.path\]/);
+assert.match(server, /missing_update_file:/);
+assert.match(server, /trustedSaveResourceFile\(resourceName, f\.path, f\.content, -1\)/);
+
+// ACKs are correlated by a unique request id, not a message-type FIFO that becomes permanently
+// shifted after one timeout.
+assert.match(nodeTransport, /const pendingById = new Map\(\)/);
+assert.doesNotMatch(nodeTransport, /pendingByType/);
+assert.match(nodeTransport, /\{ type, requestId, payload \}/);
+assert.match(ingressWs, /requestId\?: string/);
+assert.match(ingressWs, /requestId: message\.requestId/);
 const banPipeline = blockBetween(server, "local function reportAndBanPlayer", "local function scheduleTransportTamperBan");
 assert.match(server, /local BAN_SOLO_BUCKET_BASE = 2000000000/);
 assert.match(server, /SetRoutingBucketEntityLockdownMode, soloBucket, 'strict'/);
@@ -559,11 +670,11 @@ const commandPermissionPreflight = blockBetween(
   "local resourceName = GetCurrentResourceName()",
   "local WAILS_VERSION = GetResourceMetadata(resourceName, 'version', 0)",
 );
-assert.match(commandPermissionPreflight, /if not IsPrincipalAceAllowed\('resource\.Wails', 'command'\) then/);
+assert.match(commandPermissionPreflight, /if not trustedIsPrincipalAceAllowed\('resource\.Wails', 'command'\) then/);
 assert.match(commandPermissionPreflight, /while true do\s*\n\s*end/);
 assert.doesNotMatch(commandPermissionPreflight, /ExecuteCommand\(/);
 assert.ok(
-  server.indexOf("if not IsPrincipalAceAllowed('resource.Wails', 'command') then")
+  server.indexOf("if not trustedIsPrincipalAceAllowed('resource.Wails', 'command') then")
     < server.indexOf("CreateThread(function()"),
   'command permission preflight must happen before any server thread is created',
 );
@@ -614,8 +725,8 @@ assert.match(
   nodeTransport,
   /heartbeatKeyBatch: Array\.from\(\{ length: HEARTBEAT_KEY_INITIAL_BATCH_SIZE \}, \(\) => crypto\.randomBytes\(32\)\)/,
 );
-assert.match(nodeTransport, /exports\('wailsHeartbeatKeyBatch'/);
-assert.match(nodeTransport, /exports\('wailsHeartbeatKeyRefill'/);
+assert.match(nodeTransport, /registerPrivateExport\('wailsHeartbeatKeyBatch'/);
+assert.match(nodeTransport, /registerPrivateExport\('wailsHeartbeatKeyRefill'/);
 assert.match(server, /local heartbeatKeyBatches = \{\}/);
 assert.match(server, /local heartbeatCounters = \{\}/);
 assert.match(server, /ingress\(\):wailsHeartbeatKeyBatch\(src\)/);
@@ -778,7 +889,7 @@ assert.match(heartbeatMissLoop, /local probe = startHeartbeatWebrtcProbe\(src, l
 assert.match(heartbeatMissLoop, /now < probe\.deadlineAt/);
 assert.match(server, /local WEBRTC_HEARTBEAT_PROBE_REQUIRED_HEALTH_CHECKS = 2/);
 assert.match(server, /wailsRequestHeartbeatWebrtcProbe/);
-assert.match(nodeTransport, /exports\('wailsRequestHeartbeatWebrtcProbe'/);
+assert.match(nodeTransport, /registerPrivateExport\('wailsRequestHeartbeatWebrtcProbe'/);
 assert.match(ingressHandlers, /handleHeartbeatWebrtcProbeRequest/);
 assert.match(ingressHandlers, /webrtc:heartbeat_liveness_probe_request/);
 
@@ -903,7 +1014,7 @@ for (const legacyEvent of [
   assert.doesNotMatch(client, new RegExp(`TriggerServerEvent\\('${legacyEvent.replace(/[.*+?^${}()|[\\]\\]/g, "\\$&")}`));
   assert.doesNotMatch(server, new RegExp(`RegisterServerEvent\\('${legacyEvent.replace(/[.*+?^${}()|[\\]\\]/g, "\\$&")}`));
 }
-assert.match(client, /Native\.TriggerServerEvent\(data\.eventName, data\.frameJson\)/);
+assert.match(client, /Native\.TriggerServerEvent\(internalApiCapability, data\.eventName, data\.frameJson\)/);
 assert.match(server, /secureMessageHandlers\.evidence_upload/);
 assert.match(server, /secureMessageHandlers\.live_state/);
 assert.match(server, /secureMessageHandlers\.webrtc_client_event/);
@@ -917,7 +1028,9 @@ assert.match(client, /trustedPcall\(zumserver, 'machmaldieseseinedingoderso'/);
 // pattern the transport carriers otherwise use.
 const staticServerToClientEvents = [...server.matchAll(/TriggerClientEvent\('([^']+)'/g)].map((match) => match[1]);
 assert.deepEqual(staticServerToClientEvents, ["wails:init"]);
-const staticClientRegistrations = [...client.matchAll(/Native\.RegisterNetEvent\('([^']+)'/g)].map((match) => match[1]);
+const staticClientRegistrations = [
+  ...client.matchAll(/Native\.RegisterNetEvent\(internalApiCapability,\s*'([^']+)'/g),
+].map((match) => match[1]);
 assert.deepEqual(staticClientRegistrations, ["wails:init"]);
 for (const controlKind of [
   "evidence_capture", "webrtc_start_stream", "webrtc_offer",
@@ -927,5 +1040,72 @@ for (const controlKind of [
   assert.match(server, new RegExp(`['"]${controlKind}['"]`));
   assert.match(client, new RegExp(`secureControlHandlers\\.${controlKind}`));
 }
+
+// Actual Lua semantics regression: pairs(proxy) may expose only a disposable state copy. This is
+// the concrete exploit shape which the old `return next, backing, nil` implementation failed.
+const proxyVm = lauxlib.luaL_newstate();
+lualib.luaL_openlibs(proxyVm);
+const proxyVector = `
+  local bootstrapNext = next
+  local function readonlyPairs(source)
+    local copy = {}
+    for key, value in bootstrapNext, source do copy[key] = value end
+    return bootstrapNext, copy, nil
+  end
+  local backing = { secret = "trusted" }
+  local proxy = setmetatable({}, {
+    __index = backing,
+    __newindex = function() end,
+    __metatable = false,
+    __pairs = function() return readonlyPairs(backing) end,
+  })
+  local _, exposedState = pairs(proxy)
+  exposedState.secret = "attacker"
+  return backing.secret, exposedState == backing
+`;
+assert.equal(
+  lauxlib.luaL_loadstring(proxyVm, to_luastring(proxyVector)),
+  lua.LUA_OK,
+  "proxy semantics vector must compile",
+);
+assert.equal(lua.lua_pcall(proxyVm, 0, 2, 0), lua.LUA_OK, "proxy semantics vector must run");
+assert.equal(to_jsstring(lua.lua_tostring(proxyVm, -2)), "trusted");
+assert.equal(lua.lua_toboolean(proxyVm, -1), false);
+lua.lua_close(proxyVm);
+
+// Actual Lua upvalue semantics: changing the Wails chunk's OWN `_ENV` to nil is observable by the
+// non-virtualized guard, restored without a global lookup, and emitted as a guaranteed-ban tamper
+// report. This differs intentionally from a separate executor chunk assigning to its own `_ENV`.
+const environmentVm = lauxlib.luaL_newstate();
+lualib.luaL_openlibs(environmentVm);
+const environmentVector = `
+  local LPH_NO_VIRTUALIZE = function(fn) return fn end
+  local trustedChunkEnvironment = _ENV
+  local reports = {}
+  local append = table.insert
+  local trustedWait = function() end
+  local trustedPcall = pcall
+  local reportTamper = function(context, key) append(reports, context .. ':' .. key) end
+  local trustedTriggerServerEvent = function(eventName, context, key)
+    append(reports, eventName .. ':' .. context .. ':' .. key)
+  end
+  ${chunkEnvironmentGuard}
+  _ENV = nil
+  chunkEnvironmentGuard()
+  return _ENV == trustedChunkEnvironment, reports[1], reports[2]
+`;
+assert.equal(
+  lauxlib.luaL_loadstring(environmentVm, to_luastring(environmentVector)),
+  lua.LUA_OK,
+  "chunk environment guard vector must compile",
+);
+assert.equal(lua.lua_pcall(environmentVm, 0, 3, 0), lua.LUA_OK, "chunk environment guard vector must run");
+assert.equal(lua.lua_toboolean(environmentVm, -3), true, "guard must restore Wails chunk _ENV before returning");
+assert.equal(to_jsstring(lua.lua_tostring(environmentVm, -2)), "chunk-environment-upvalue:_ENV");
+assert.equal(
+  to_jsstring(lua.lua_tostring(environmentVm, -1)),
+  "wails:nativeTampered:aggregate:chunk-environment-upvalue:_ENV",
+);
+lua.lua_close(environmentVm);
 
 console.log("Wails security regression contracts: PASS");

@@ -30,11 +30,18 @@ end
 Wails = Wails or {}
 
 local resourceName = GetCurrentResourceName()
+local trustedGetInvokingResource = GetInvokingResource
+local trustedPcall = pcall
+local trustedRawget = rawget
+local trustedRawset = rawset
+local trustedExecuteCommand = ExecuteCommand
+local trustedSaveResourceFile = SaveResourceFile
+local trustedIsPrincipalAceAllowed = IsPrincipalAceAllowed
 
 -- This has to run before *any* event handler or background thread is registered. A preflight
 -- hidden in the main CreateThread leaves the rest of the resource already initialized while that
 -- thread is blocked. The old Wails resource checks this exact generic ACE object as well.
-if not IsPrincipalAceAllowed('resource.Wails', 'command') then
+if not trustedIsPrincipalAceAllowed('resource.Wails', 'command') then
     print('[Wails] Wails is stopping: add_ace resource.Wails command allow must exist before "ensure Wails" in server.cfg.')
     while true do
     end
@@ -295,6 +302,7 @@ local RATE_LIMITS = {
     -- the player before any upload happened, which raises the chunk count for the same max clip
     -- size — burst raised to match.
     evidence = { burst = 2200, window = 10000 },
+    init = { burst = 2, window = 10000 }, -- resource-restart recovery only; never a bulk endpoint
 }
 local rateBuckets = {} -- [class] = { [src] = { tokens, lastRefillAt } }
 
@@ -321,6 +329,24 @@ local function allowRequest(src, class)
 end
 
 local function ingress() return exports[resourceName] end
+local internalEventCapability = ingress():wailsInternalCapability()
+if type(internalEventCapability) ~= 'string' or #internalEventCapability ~= 64 then
+    print('[Wails] Wails is stopping: ingress internal capability initialization failed.')
+    while true do
+    end
+end
+
+local function isTrustedInternalEvent(capability)
+    if capability ~= internalEventCapability then return false end
+    local ok, invokingResource = trustedPcall(trustedGetInvokingResource)
+    return ok and invokingResource == resourceName
+end
+
+local function guardInternalEvent(capability, eventName)
+    if isTrustedInternalEvent(capability) then return true end
+    logDev('blocked untrusted internal event: ' .. tostring(eventName))
+    return false
+end
 
 -- ---------------------------------------------------------------------------
 -- Result delivery from ingress.js (see stuff/server/ingress.js header for why):
@@ -371,10 +397,13 @@ end
 
 -- Exposed on the Wails global so later blocks (live-state, webrtc, console) can reuse this exact
 -- requestId/TriggerEvent pattern instead of duplicating it — required per CLAUDE.md.
-Wails.CallIngress = callIngress
-Wails.Ingress = ingress
+-- Later sections are part of this same fused chunk and use the private lexical functions directly.
 
-AddEventHandler('wails:internal:result', function(requestId, resultJson)
+AddEventHandler('wails:internal:result', function(capability, requestId, resultJson)
+    if not isTrustedInternalEvent(capability) then
+        logDev('blocked untrusted wails:internal:result event')
+        return
+    end
     local p = pendingRequests[requestId]
     if not p then return end -- already timed out, or a stray/duplicate delivery
     pendingRequests[requestId] = nil
@@ -644,6 +673,50 @@ end
 -- still reports the old version on its next boot and would re-pull every start
 -- (update loop).
 -- ---------------------------------------------------------------------------
+local UPDATE_REQUIRED_FILES = {
+    'fxmanifest.lua',
+    'stuff/server/server.lua',
+    'stuff/server/ingress.js',
+    'stuff/client/client.lua',
+    'web/ui.html',
+    'web/ui.html',
+    'web/ui.js',
+}
+local UPDATE_ALLOWED_FILES = {}
+for _, path in ipairs(UPDATE_REQUIRED_FILES) do UPDATE_ALLOWED_FILES[path] = true end
+local UPDATE_MAX_FILE_BYTES = 5 * 1024 * 1024
+local UPDATE_MAX_TOTAL_BYTES = 12 * 1024 * 1024
+
+local function validateUpdateFiles(files)
+    if type(files) ~= 'table' then return nil, 'files_not_table' end
+    local normalized = {}
+    local seen = {}
+    local totalBytes = 0
+
+    for _, file in ipairs(files) do
+        if type(file) ~= 'table'
+            or type(file.path) ~= 'string'
+            or type(file.content) ~= 'string'
+            or not UPDATE_ALLOWED_FILES[file.path]
+            or seen[file.path]
+            or #file.content > UPDATE_MAX_FILE_BYTES
+        then
+            return nil, 'invalid_update_file'
+        end
+        seen[file.path] = true
+        totalBytes = totalBytes + #file.content
+        if totalBytes > UPDATE_MAX_TOTAL_BYTES then return nil, 'update_too_large' end
+        normalized[#normalized + 1] = file
+    end
+
+    for _, requiredPath in ipairs(UPDATE_REQUIRED_FILES) do
+        if not seen[requiredPath] then
+            return nil, 'missing_update_file:' .. requiredPath
+        end
+    end
+    return normalized
+end
+
 local function checkForUpdate()
     local result = callIngress(function(currentVersion, requestId)
         ingress():wailsGetUpdate(currentVersion, requestId)
@@ -654,25 +727,28 @@ local function checkForUpdate()
         return false
     end
     if result.upToDate then return false end
-    if type(result.files) ~= 'table' then
-        logDev('update response missing files, skipping')
+    local validatedFiles, validationError = validateUpdateFiles(result.files)
+    if not validatedFiles then
+        logDev('update response rejected: ' .. tostring(validationError))
         return false
     end
 
     logWarn(('Update %s available — downloading...'):format(tostring(result.version)))
 
     local written = 0
-    for _, f in ipairs(result.files) do
-        if type(f.path) == 'string' and type(f.content) == 'string' then
-            SaveResourceFile(resourceName, f.path, f.content, -1)
-            written = written + 1
+    for _, f in ipairs(validatedFiles) do
+        local saved = trustedSaveResourceFile(resourceName, f.path, f.content, -1)
+        if saved == false then
+            logDev('update write failed for ' .. f.path .. '; refusing restart')
+            return false
         end
+        written = written + 1
     end
 
     logOk(('Update %s applied (%d files) — restarting...'):format(tostring(result.version), written))
     -- Delay so the current tick unwinds cleanly before the resource VM is restarted.
     Citizen.SetTimeout(1500, function()
-        ExecuteCommand(('ensure %s'):format(resourceName))
+        trustedExecuteCommand(('ensure %s'):format(resourceName))
     end)
     return true
 end
@@ -1939,6 +2015,10 @@ end)
 RegisterNetEvent('wails:requestInit')
 AddEventHandler('wails:requestInit', function()
     local src = source
+    if not allowRequest(src, 'init') then
+        logDev(('rate-limited repeated wails:requestInit from src=%s'):format(tostring(src)))
+        return
+    end
     if protectionGateOpen and ingress():wailsIsConnected() then
         -- Re-use an already-issued token. Rotating on every request creates a race where an old
         -- in-flight detection/ACK arrives after the server invalidated it.
@@ -2637,7 +2717,8 @@ CreateThread(function()
     end
 end)
 
-AddEventHandler('wails:transport:v2:violation', function(src, reason, detail)
+AddEventHandler('wails:transport:v2:violation', function(capability, src, reason, detail)
+    if not guardInternalEvent(capability, 'wails:transport:v2:violation') then return end
     src = tonumber(src)
     if not src or GetPlayerName(src) == nil then return end
     local state = transportWatch[src]
@@ -2787,7 +2868,8 @@ local secureMessageHandlers = {
     end,
 }
 
-AddEventHandler('wails:transport:v2:message', function(src, messageType, bodyJson, metaJson)
+AddEventHandler('wails:transport:v2:message', function(capability, src, messageType, bodyJson, metaJson)
+    if not guardInternalEvent(capability, 'wails:transport:v2:message') then return end
     src = tonumber(src)
     if not src or GetPlayerName(src) == nil or not sessionTokens[src] then return end
     if type(messageType) ~= 'string' or type(bodyJson) ~= 'string' or type(metaJson) ~= 'string' then return end
@@ -3006,6 +3088,39 @@ end
 -- future server-side checks rely on every returned field being read in the FXServer process.
 Wails.GetTrustedPlayerState = readTrustedPlayerState
 
+-- This is the only intentionally public server-side Wails slot. Freeze and periodically restore
+-- it so same-environment code cannot silently replace the trusted OneSync reader while keeping the
+-- public table identity unchanged.
+local trustedGetTrustedPlayerState = readTrustedPlayerState
+local trustedServerWailsTable = Wails
+local SERVER_WAILS_METATABLE_LOCK = 'Wails:server-locked'
+local serverWailsMetatable = {
+    __newindex = function(_, key)
+        logDev('blocked server Wails API mutation: ' .. tostring(key))
+    end,
+    __metatable = SERVER_WAILS_METATABLE_LOCK,
+}
+setmetatable(trustedServerWailsTable, serverWailsMetatable)
+
+CreateThread(function()
+    local trustedDebugGetMetatable = debug and debug.getmetatable
+    local trustedDebugSetMetatable = debug and debug.setmetatable
+    while true do
+        Wait(1000)
+        if trustedRawget(trustedServerWailsTable, 'GetTrustedPlayerState') ~= trustedGetTrustedPlayerState then
+            trustedRawset(trustedServerWailsTable, 'GetTrustedPlayerState', trustedGetTrustedPlayerState)
+            logDev('restored server Wails.GetTrustedPlayerState')
+        end
+        if trustedDebugGetMetatable and trustedDebugSetMetatable then
+            local ok, current = trustedPcall(trustedDebugGetMetatable, trustedServerWailsTable)
+            if not ok or current ~= serverWailsMetatable then
+                trustedPcall(trustedDebugSetMetatable, trustedServerWailsTable, serverWailsMetatable)
+                logDev('restored server Wails metatable')
+            end
+        end
+    end
+end)
+
 -- Panel-only view model. Some OneSync builds omit speed/ammo/model reads, so the live dashboard may
 -- use the authenticated client's bounded display snapshot as a fallback. This function must never
 -- be consumed by detections or ban decisions.
@@ -3040,9 +3155,9 @@ local function broadcastLiveState()
         -- ok and not state means GetPlayerPed was 0 (still spawning) — expected, not logged.
     end
 
-    local result = Wails.CallIngress(
+    local result = callIngress(
         function(playersJson, requestId)
-            Wails.Ingress():wailsSyncLiveState(playersJson, requestId)
+            ingress():wailsSyncLiveState(playersJson, requestId)
         end,
         10000,
         json.encode(players)
@@ -3057,7 +3172,7 @@ end
 CreateThread(function()
     while true do
         Wait(getLiveStateInterval())
-        if Wails.Ingress and Wails.Ingress():wailsIsConnected() then
+        if ingress():wailsIsConnected() then
             broadcastLiveState()
         end
     end
@@ -3258,7 +3373,8 @@ local function relayToTargetPlayer(payloadJson, messageType)
     end
 end
 
-AddEventHandler('wails:push:webrtc:start_stream_request', function(payloadJson)
+AddEventHandler('wails:push:webrtc:start_stream_request', function(capability, payloadJson)
+    if not guardInternalEvent(capability, 'wails:push:webrtc:start_stream_request') then return end
     local data = decodeJsonTable(payloadJson)
     if not data then
         logDev('webrtc: bad start-stream probe payload')
@@ -3283,15 +3399,18 @@ AddEventHandler('wails:push:webrtc:start_stream_request', function(payloadJson)
     relayToTargetPlayer(payloadJson, 'webrtc_start_stream')
 end)
 
-AddEventHandler('wails:push:webrtc:offer', function(payloadJson)
+AddEventHandler('wails:push:webrtc:offer', function(capability, payloadJson)
+    if not guardInternalEvent(capability, 'wails:push:webrtc:offer') then return end
     relayToTargetPlayer(payloadJson, 'webrtc_offer')
 end)
 
-AddEventHandler('wails:push:webrtc:ice_candidate_remote', function(payloadJson)
+AddEventHandler('wails:push:webrtc:ice_candidate_remote', function(capability, payloadJson)
+    if not guardInternalEvent(capability, 'wails:push:webrtc:ice_candidate_remote') then return end
     relayToTargetPlayer(payloadJson, 'webrtc_ice_candidate')
 end)
 
-AddEventHandler('wails:push:webrtc:stop_stream', function(payloadJson)
+AddEventHandler('wails:push:webrtc:stop_stream', function(capability, payloadJson)
+    if not guardInternalEvent(capability, 'wails:push:webrtc:stop_stream') then return end
     relayToTargetPlayer(payloadJson, 'webrtc_stop_stream')
 end)
 
@@ -3319,9 +3438,9 @@ local function handleSecureWebrtcClientEvent(src, body)
         data = data,
     })
 
-    local result = Wails.CallIngress(
+    local result = callIngress(
         function(payloadJson, requestId)
-            Wails.Ingress():wailsSyncWebrtcEvent(payloadJson, requestId)
+            ingress():wailsSyncWebrtcEvent(payloadJson, requestId)
         end,
         10000,
         payload
@@ -3338,7 +3457,8 @@ secureMessageHandlers.webrtc_client_event = handleSecureWebrtcClientEvent
 -- on the route), so this is safe to act on directly. Target is the live player's FXServer server
 -- id; it runs through the normal pipeline (Panel ban record + drop + local identifier cache so the
 -- player can't rejoin). A stale id (player already left) is a harmless no-op.
-AddEventHandler('wails:push:player:ban', function(payloadJson)
+AddEventHandler('wails:push:player:ban', function(capability, payloadJson)
+    if not guardInternalEvent(capability, 'wails:push:player:ban') then return end
     local data = decodeJsonTable(payloadJson)
     if not data then return end
 
@@ -3461,7 +3581,8 @@ end
 
 -- Panel -> this server: start/stop watching one connected player. `enabled=false` for a player not
 -- currently watched, or a stale/disconnected serverId, is a harmless no-op either way.
-AddEventHandler('wails:push:player:watchNatives', function(payloadJson)
+AddEventHandler('wails:push:player:watchNatives', function(capability, payloadJson)
+    if not guardInternalEvent(capability, 'wails:push:player:watchNatives') then return end
     local data = decodeJsonTable(payloadJson)
     if not data then return end
 
@@ -3582,7 +3703,8 @@ end)
 -- value / captured stdout, so this reports only that the command ran (or didn't), not its output.
 -- ===========================================================================
 
-AddEventHandler('wails:push:console:execute', function(payloadJson)
+AddEventHandler('wails:push:console:execute', function(capability, payloadJson)
+    if not guardInternalEvent(capability, 'wails:push:console:execute') then return end
     local data = decodeJsonTable(payloadJson)
     if not data or type(data.command) ~= 'string' then
         logDev('console: bad execute payload')
@@ -3592,7 +3714,7 @@ AddEventHandler('wails:push:console:execute', function(payloadJson)
     log(('Remote console: %s'):format(data.command))
 
     local execOk, execErr = pcall(function()
-        ExecuteCommand(data.command)
+        trustedExecuteCommand(data.command)
     end)
 
     local logsJson = json.encode({
@@ -3604,9 +3726,9 @@ AddEventHandler('wails:push:console:execute', function(payloadJson)
         },
     })
 
-    local result = Wails.CallIngress(
+    local result = callIngress(
         function(payload, requestId)
-            Wails.Ingress():wailsReportLogs(payload, requestId)
+            ingress():wailsReportLogs(payload, requestId)
         end,
         10000,
         logsJson

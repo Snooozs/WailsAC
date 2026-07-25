@@ -272,7 +272,14 @@ adminRouter.post("/admin/versions", async (req, res) => {
 
 const MAX_RELEASE_SIZE = 100 * 1024 * 1024;
 const MAX_RELEASE_FILES = 250;
-const REQUIRED_RELEASE_FILES = ["fxmanifest.lua", "stuff/server/ingress.js", "stuff/server/server.lua"] as const;
+const REQUIRED_RELEASE_FILES = [
+  "fxmanifest.lua",
+  "stuff/server/ingress.js",
+  "stuff/server/server.lua",
+  "stuff/client/client.lua",
+  "web/ui.html",
+  "web/ui.js",
+] as const;
 const releaseFileUpload = multer({
   storage: multer.memoryStorage(),
   limits: { fileSize: 25 * 1024 * 1024, files: MAX_RELEASE_FILES },

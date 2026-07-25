@@ -397,6 +397,7 @@ const LEGACY_REQUIRED_INTEGRITY_PATHS = [
 const TRANSPORT_V2_REQUIRED_INTEGRITY_PATHS = [
   ...LEGACY_REQUIRED_INTEGRITY_PATHS,
   "stuff/client/client.lua",
+  "web/ui.html",
   // Was "web/secure-transport.js" — that file's code now lives inside ui.js (merged 2026-07-22),
   // so this entry moved with it rather than being dropped, keeping the browser-side transport
   // crypto code covered instead of silently going unchecked as a side effect of the merge.

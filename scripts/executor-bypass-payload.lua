@@ -112,6 +112,21 @@ cases.native_tse_shadow = function()
     return 'expected: raw Wails.Native shadow removed + AntiCheatTamper ban'
 end
 
+-- Generic raw-shadow coverage: a proxy's __newindex cannot intercept rawset(), so the watchdog
+-- must remove and report *every* raw Wails.Native member, not only event helpers.
+cases.native_library_shadow = function()
+    saved.rawset(native, 'json', {})
+    return 'expected: raw Wails.Native json shadow removed + AntiCheatTamper ban'
+end
+
+-- The public registration APIs require the unforgeable private capability held only by Wails'
+-- own closures. Calling the normally global-looking function from an injected chunk must not add
+-- an event handler and must latch tampering immediately.
+cases.internal_api_without_capability = function()
+    RegisterNetEvent('wails:executor_capability_probe')
+    return 'expected: internal-api-capability RegisterNetEvent -> AntiCheatTamper ban; event is not registered'
+end
+
 cases.wails_metatable_replace = function()
     saved.setmetatable(wails, {})
     return 'expected: Wails metatable restored + AntiCheatTamper ban'
@@ -306,6 +321,28 @@ cases.detection_gate_bypass = function()
     return 'expected: debug-api getupvalue ban; enabled detection can still report'
 end
 
+-- A snapshot proxy's pairs() state is now a disposable copy. Altering it must neither reach the
+-- captured Native backing table nor produce a ban, because no protected state was altered.
+cases.native_pairs_state_mutate = function()
+    local before = native.TriggerServerEvent
+    local _, exposedState = pairs(native)
+    if saved.type(exposedState) == 'table' then
+        saved.rawset(exposedState, 'TriggerServerEvent', function() end)
+    end
+    return ('expected: no ban; pairs state is isolated, native intact=%s'):format(
+        saved.tostring(native.TriggerServerEvent == before)
+    )
+end
+
+-- `_ENV` is a lexical upvalue per loaded Lua chunk, not a shared global slot. An executor snippet
+-- setting only ITS OWN `_ENV` to nil cannot affect Wails and correctly does not ban. This is not a
+-- bypass: the separate client.lua chunk guard bans if Wails' own `_ENV` upvalue is changed (for
+-- example by a bytecode/in-process injector targeting that chunk directly).
+cases.env_nil_scope = function()
+    _ENV = nil
+    return 'expected: no ban for this separate payload chunk; Wails chunk-environment-upvalue:_ENV is a guaranteed ban'
+end
+
 -- Control case: changing an unrelated table that is not Wails' captured global environment must
 -- not ban. This models an executor wrapper with its own environment and proves scope separation.
 cases.isolated_environment = function()
@@ -330,7 +367,7 @@ end
 local test = cases[TEST_CASE]
 if saved.type(test) ~= 'function' then
     out('unknown TEST_CASE: ' .. saved.tostring(TEST_CASE))
-    out('available: tse_noop, tse_observe_forward, tse_block_64, send_nui_noop, register_net_event_noop, json_replace, wails_report_noop, wails_transport_replace, transport_send_shadow, native_tse_shadow, wails_metatable_replace, wails_global_replace, global_table_replace, json_encode_member, fake_health_native, dynamic_native_shadow, payload_v1_native_batch, payload_v2_global_batch, version_global_alias, get_player_ped_shadow, is_control_pressed_shadow, state_bag_token_write, upvalue_config_disable, upvalue_report_swallow, upvalue_session_nil, native_original_extract, invoke_original_extract, invoke_revert, string_metatable_mutate, debug_hook, public_slot_identity, detection_gate_bypass, isolated_environment, legacy_detection_event, request_init_spam')
+    out('available: tse_noop, tse_observe_forward, tse_block_64, send_nui_noop, register_net_event_noop, json_replace, wails_report_noop, wails_transport_replace, transport_send_shadow, native_tse_shadow, native_library_shadow, internal_api_without_capability, wails_metatable_replace, wails_global_replace, global_table_replace, json_encode_member, fake_health_native, dynamic_native_shadow, payload_v1_native_batch, payload_v2_global_batch, version_global_alias, get_player_ped_shadow, is_control_pressed_shadow, state_bag_token_write, upvalue_config_disable, upvalue_report_swallow, upvalue_session_nil, native_original_extract, invoke_original_extract, invoke_revert, string_metatable_mutate, debug_hook, public_slot_identity, detection_gate_bypass, native_pairs_state_mutate, env_nil_scope, isolated_environment, legacy_detection_event, request_init_spam')
     return
 end
 

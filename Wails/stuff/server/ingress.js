@@ -1,5 +1,6 @@
 const http = require('http');
 const https = require('https');
+const crypto = require('crypto');
 
 // =============================================================================
 // WebSocket polyfill for Node.js (FiveM environment)
@@ -45,7 +46,43 @@ const ingressHeaders = Object.freeze({
 
 let socket = null;
 let sessionInfo = null;
-const pendingByType = new Map();
+const pendingById = new Map();
+const outboundRequestPrefix = crypto.randomBytes(12).toString('hex');
+let outboundRequestCounter = 0;
+const ALLOWED_DOWNSTREAM_PUSH_TYPES = new Set([
+    'webrtc:start_stream_request',
+    'webrtc:offer',
+    'webrtc:ice_candidate_remote',
+    'webrtc:stop_stream',
+    'player:ban',
+    'player:watchNatives',
+    'console:execute',
+]);
+
+// CFX exports are process-local but callable by every server resource. Wails' ingress exports are
+// private implementation details and include transport/session secrets, so every invocation must
+// originate from this resource. The same per-boot capability authenticates JS->Lua local events;
+// an unrelated resource can guess an event name but cannot manufacture this value.
+const registerCfxExport = exports;
+const currentResourceName = typeof global.GetCurrentResourceName === 'function'
+    ? global.GetCurrentResourceName()
+    : null;
+const internalEventCapability = crypto.randomBytes(32).toString('hex');
+
+function isSameResourceInvocation() {
+    if (!currentResourceName || typeof global.GetInvokingResource !== 'function') return false;
+    return global.GetInvokingResource() === currentResourceName;
+}
+
+function registerPrivateExport(name, handler) {
+    registerCfxExport(name, (...args) => {
+        if (!isSameResourceInvocation()) {
+            log('blocked cross-resource export invocation:', name);
+            return null;
+        }
+        return handler(...args);
+    });
+}
 
 // =============================================================================
 // Logging — console.log, NOT print. FXServer's server-side Node exposes a global `print`, but
@@ -61,7 +98,8 @@ function log(...args) {
     if (DEV_MODE) console.log('[Wails/ingress.js]', ...args);
 }
 
-exports('wailsSetLogMode', (dev) => { DEV_MODE = !!dev; });
+registerPrivateExport('wailsSetLogMode', (dev) => { DEV_MODE = !!dev; });
+registerPrivateExport('wailsInternalCapability', () => internalEventCapability);
 
 process.on('unhandledRejection', (err) => log('UNHANDLED REJECTION:', err && err.stack || err));
 process.on('uncaughtException', (err) => log('UNCAUGHT EXCEPTION:', err && err.stack || err));
@@ -85,7 +123,7 @@ try {
     _execSync = require('child_process').execSync;
 } catch (e) {}
 
-exports('wailsHasUnsafeChildProcessPermission', () => {
+registerPrivateExport('wailsHasUnsafeChildProcessPermission', () => {
     if (typeof _execSync !== 'function') return false;
     try {
         // Match the proven old Wails check: requiring the module alone is not enough; spawning a
@@ -107,7 +145,7 @@ const DEBUG_TOOL_PROCESSES = [
     'mitmproxy.exe',
 ];
 
-exports('wailsCheckDebugTools', () => {
+registerPrivateExport('wailsCheckDebugTools', () => {
     if (process.platform !== 'win32' || !_execSync) return null;
     try {
         const stdout = _execSync('tasklist').toString().toLowerCase();
@@ -127,7 +165,7 @@ exports('wailsCheckDebugTools', () => {
 // replacement or wrapper is very unlikely to reproduce all three by coincidence. Returns the
 // reason string (not null) on mismatch, matching server.lua's other experimental (log-only until
 // confirmed clean) checks - this one funnels into that same gate, not straight to a ban.
-exports('wailsCheckExecSyncHook', () => {
+registerPrivateExport('wailsCheckExecSyncHook', () => {
     if (!_execSync) return null;
     try {
         const src = _execSync.toString().replace(/\s+/g, ' ').trim();
@@ -147,7 +185,7 @@ exports('wailsCheckExecSyncHook', () => {
 // the count off and the third-or-later call reports itself as the tamper signal directly, since at
 // that point the only legitimate caller has already gotten its two expected calls.
 let _callSequenceCount = 0;
-exports('wailsCheckCallSequence', () => {
+registerPrivateExport('wailsCheckCallSequence', () => {
     _callSequenceCount += 1;
     if (_callSequenceCount === 1) return 'wails_seq_1';
     if (_callSequenceCount === 2) return 'wails_seq_2';
@@ -240,9 +278,18 @@ function send(type, payload) {
             reject(new Error('not_connected'));
             return;
         }
-        if (!pendingByType.has(type)) pendingByType.set(type, []);
-        pendingByType.get(type).push(resolve);
-        socket.send(JSON.stringify(payload === undefined ? { type } : { type, payload }));
+        outboundRequestCounter += 1;
+        const requestId = `${outboundRequestPrefix}-${outboundRequestCounter.toString(36)}`;
+        const expiresAt = setTimeout(() => {
+            const pending = pendingById.get(requestId);
+            if (!pending) return;
+            pendingById.delete(requestId);
+            pending.reject(new Error(`${type}_ack_timeout`));
+        }, 30000);
+        pendingById.set(requestId, { type, resolve, reject, expiresAt });
+        socket.send(JSON.stringify(payload === undefined
+            ? { type, requestId }
+            : { type, requestId, payload }));
     });
 }
 
@@ -255,11 +302,14 @@ function sendUnacknowledged(type, payload) {
     return true;
 }
 
-function settlePending(type, ok, value) {
-    const queue = pendingByType.get(type);
-    if (!queue || queue.length === 0) return;
-    const resolve = queue.shift();
-    resolve(ok ? { data: value } : Promise.reject(new Error(value)));
+function settlePending(requestId, type, ok, value) {
+    if (typeof requestId !== 'string') return;
+    const pending = pendingById.get(requestId);
+    if (!pending || pending.type !== type) return;
+    pendingById.delete(requestId);
+    clearTimeout(pending.expiresAt);
+    if (ok) pending.resolve({ data: value });
+    else pending.reject(new Error(value));
 }
 
 function connect(version) {
@@ -311,15 +361,30 @@ function connect(version) {
 
             ws.addEventListener('message', (event) => {
                 if (event.data === undefined) return;
-                const message = JSON.parse(event.data);
+                let message;
+                try {
+                    message = JSON.parse(event.data);
+                } catch (_) {
+                    log('websocket: rejected malformed JSON message');
+                    ws.close(1008, 'invalid_json');
+                    return;
+                }
+                if (!message || typeof message.type !== 'string') {
+                    log('websocket: rejected message without a type');
+                    return;
+                }
                 if (message.type === 'connected') return; // handled above, once
                 if (message.type === 'error') {
-                    settlePending(message.for, false, message.error);
+                    settlePending(message.requestId, message.for, false, message.error);
                 } else if (message.type.endsWith(':ack')) {
-                    settlePending(message.type.slice(0, -4), true, message.data);
+                    settlePending(message.requestId, message.type.slice(0, -4), true, message.data);
                 } else {
+                    if (!ALLOWED_DOWNSTREAM_PUSH_TYPES.has(message.type)) {
+                        log('ignored unknown downstream push type:', message.type);
+                        return;
+                    }
                     log('push message received:', message.type);
-                    TriggerEvent('wails:push:' + message.type, JSON.stringify(message));
+                    TriggerEvent('wails:push:' + message.type, internalEventCapability, JSON.stringify(message));
                 }
             });
 
@@ -327,8 +392,10 @@ function connect(version) {
                 log('websocket: closed', event && event.code, event && event.reason);
                 socket = null;
                 sessionInfo = null;
-                for (const queue of pendingByType.values()) {
-                    while (queue.length) queue.shift()(Promise.reject(new Error('socket_closed')));
+                for (const [requestId, pending] of pendingById.entries()) {
+                    pendingById.delete(requestId);
+                    clearTimeout(pending.expiresAt);
+                    pending.reject(new Error('socket_closed'));
                 }
             });
         });
@@ -336,7 +403,7 @@ function connect(version) {
 }
 
 function deliverResult(requestId, result) {
-    TriggerEvent('wails:internal:result', requestId, JSON.stringify(result));
+    TriggerEvent('wails:internal:result', internalEventCapability, requestId, JSON.stringify(result));
 }
 
 function deliver(requestId, promise) {
@@ -350,8 +417,6 @@ function deliver(requestId, promise) {
 // never reach Lua's SaveResourceFile, since a bypassed check here is remote code execution on
 // every customer server. The public key is the Panel's signing key — fixed, embedded, never
 // fetched over the network (fetching it would just move the trust problem, not solve it).
-const crypto = require('crypto');
-
 const WAILS_UPDATE_PUBLIC_KEY = `-----BEGIN PUBLIC KEY-----
 MCowBQYDK2VwAyEA9+McK+w8o7iH9XdclHLBxvL5lvi9Yz0KVcz/QT5aFSw=
 -----END PUBLIC KEY-----`;
@@ -442,42 +507,42 @@ function encryptDevLogBatch(entries) {
     };
 }
 
-exports('wailsConnect', (version, requestId) => deliver(requestId, withTimeout(connect(version), 10000, 'connect')));
-exports('wailsIsConnected', () => socket !== null && socket.readyState === 1);
-exports('wailsHeartbeat', (isOnline, playerCount, maxSlots, version, requestId) =>
+registerPrivateExport('wailsConnect', (version, requestId) => deliver(requestId, withTimeout(connect(version), 10000, 'connect')));
+registerPrivateExport('wailsIsConnected', () => socket !== null && socket.readyState === 1);
+registerPrivateExport('wailsHeartbeat', (isOnline, playerCount, maxSlots, version, requestId) =>
     deliver(requestId, withTimeout(send('heartbeat', { isOnline, playerCount, maxSlots, version }), 10000, 'heartbeat'))
 );
-exports('wailsSyncPlayers', (playersJson, requestId) =>
+registerPrivateExport('wailsSyncPlayers', (playersJson, requestId) =>
     deliver(requestId, withTimeout(send('players', { players: JSON.parse(playersJson) }), 10000, 'players'))
 );
-exports('wailsSyncLiveState', (playersJson, requestId) =>
+registerPrivateExport('wailsSyncLiveState', (playersJson, requestId) =>
     deliver(requestId, withTimeout(send('playerState', { players: JSON.parse(playersJson) }), 10000, 'playerState'))
 );
-exports('wailsEvidenceStart', (payloadJson) => sendUnacknowledged('evidenceStart', JSON.parse(payloadJson)));
-exports('wailsEvidenceChunk', (payloadJson) => sendUnacknowledged('evidenceChunk', JSON.parse(payloadJson)));
-exports('wailsEvidenceFinalize', (payloadJson, requestId) =>
+registerPrivateExport('wailsEvidenceStart', (payloadJson) => sendUnacknowledged('evidenceStart', JSON.parse(payloadJson)));
+registerPrivateExport('wailsEvidenceChunk', (payloadJson) => sendUnacknowledged('evidenceChunk', JSON.parse(payloadJson)));
+registerPrivateExport('wailsEvidenceFinalize', (payloadJson, requestId) =>
     deliver(requestId, withTimeout(send('evidenceFinalize', JSON.parse(payloadJson)), 15000, 'evidenceFinalize'))
 );
-exports('wailsSyncWebrtcEvent', (eventJson, requestId) =>
+registerPrivateExport('wailsSyncWebrtcEvent', (eventJson, requestId) =>
     deliver(requestId, withTimeout(send('webrtcClientEvent', JSON.parse(eventJson)), 10000, 'webrtcClientEvent'))
 );
 // This is intentionally NOT wailsSyncWebrtcEvent with a new eventType. The liveness-probe
 // request is server-owned: a FiveM client may relay normal WebRTC signaling, but it must never be
 // able to ask Panel browsers to open an automatic heartbeat-recovery stream for itself.
-exports('wailsRequestHeartbeatWebrtcProbe', (probeJson, requestId) =>
+registerPrivateExport('wailsRequestHeartbeatWebrtcProbe', (probeJson, requestId) =>
     deliver(requestId, withTimeout(send('webrtcLivenessProbeRequest', JSON.parse(probeJson)), 10000, 'webrtcLivenessProbeRequest'))
 );
-exports('wailsReportBan', (banJson, requestId) =>
+registerPrivateExport('wailsReportBan', (banJson, requestId) =>
     deliver(requestId, withTimeout(send('ban', JSON.parse(banJson)), 10000, 'ban'))
 );
-exports('wailsFetchBans', (requestId) =>
+registerPrivateExport('wailsFetchBans', (requestId) =>
     deliver(requestId, withTimeout(send('getBans'), 10000, 'getBans'))
 );
-exports('wailsReportLogs', (logsJson, requestId) =>
+registerPrivateExport('wailsReportLogs', (logsJson, requestId) =>
     deliver(requestId, withTimeout(send('logs', { logs: JSON.parse(logsJson) }), 10000, 'logs'))
 );
 // See the WAILS_DEVLOG_PUBLIC_KEY block above for why encryption happens here rather than in Lua.
-exports('wailsReportDevLogs', (logsJson, requestId) => {
+registerPrivateExport('wailsReportDevLogs', (logsJson, requestId) => {
     let entries;
     try {
         entries = JSON.parse(logsJson);
@@ -497,22 +562,22 @@ exports('wailsReportDevLogs', (logsJson, requestId) => {
 
     deliver(requestId, withTimeout(send('devLogs', envelope), 10000, 'devLogs'));
 });
-exports('wailsReportHealth', (healthJson, requestId) =>
+registerPrivateExport('wailsReportHealth', (healthJson, requestId) =>
     deliver(requestId, withTimeout(send('healthReport', JSON.parse(healthJson)), 10000, 'healthReport'))
 );
 // Native-watch reports (see server.lua's native-watch section) — both client-relayed value changes
 // and server-side client/server mismatch alerts flow through this one export.
-exports('wailsReportNativeWatch', (payloadJson, requestId) =>
+registerPrivateExport('wailsReportNativeWatch', (payloadJson, requestId) =>
     deliver(requestId, withTimeout(send('nativeWatch', JSON.parse(payloadJson)), 10000, 'nativeWatch'))
 );
-exports('wailsBlacklist', (reason, requestId) =>
+registerPrivateExport('wailsBlacklist', (reason, requestId) =>
     deliver(requestId, withTimeout(send('blacklist', { reason }), 10000, 'blacklist'))
 );
 // Resource integrity check (anti-crack): server.lua reads a fixed set of security-critical local
 // files and reports them here; the Panel compares against the signed release bundle it already
 // has on file and blacklists the license on any mismatch. Pure transport, no crypto here — the
 // comparison is entirely server-side against the Panel's own DB (see Panel CLAUDE.md).
-exports('wailsReportIntegrity', (payloadJson, requestId) =>
+registerPrivateExport('wailsReportIntegrity', (payloadJson, requestId) =>
     deliver(requestId, withTimeout(send('reportIntegrity', JSON.parse(payloadJson)), 15000, 'reportIntegrity'))
 );
 
@@ -520,7 +585,7 @@ exports('wailsReportIntegrity', (payloadJson, requestId) =>
 // (the Panel answered fine), not a rejected promise, so it needs its own { ok: false, error }
 // shape rather than safe()'s generic resolve/reject mapping — and the files must never be handed
 // to Lua unless verifyBundle() returned true.
-exports('wailsGetUpdate', (currentVersion, requestId) => {
+registerPrivateExport('wailsGetUpdate', (currentVersion, requestId) => {
     withTimeout(send('getUpdate', { currentVersion }), 15000, 'getUpdate').then(
         (ack) => {
             try {
@@ -785,7 +850,13 @@ const WailsTransportV2 = (() => {
 
     function emitViolation(src, reason, detail) {
         if (typeof emit !== 'function') return;
-        emit('wails:transport:v2:violation', src, String(reason).slice(0, 64), String(detail || '').slice(0, 160));
+            emit(
+                'wails:transport:v2:violation',
+                internalEventCapability,
+                src,
+                String(reason).slice(0, 64),
+                String(detail || '').slice(0, 160)
+            );
     }
 
     function decryptClientFrame(src, laneIndex, frameJson) {
@@ -848,7 +919,14 @@ const WailsTransportV2 = (() => {
         const result = decryptClientFrame(src, laneIndex, frameJson);
         if (result.ok) {
             if (typeof emit === 'function') {
-                emit('wails:transport:v2:message', src, result.kind, JSON.stringify(result.body), JSON.stringify(result.meta));
+                emit(
+                    'wails:transport:v2:message',
+                    internalEventCapability,
+                    src,
+                    result.kind,
+                    JSON.stringify(result.body),
+                    JSON.stringify(result.meta)
+                );
             }
             return result;
         }
@@ -856,7 +934,7 @@ const WailsTransportV2 = (() => {
         return result;
     }
 
-    exports('wailsTransportCreateSession', (sourceValue) => {
+    registerPrivateExport('wailsTransportCreateSession', (sourceValue) => {
         const session = getOrCreateSession(Number(sourceValue));
         return session ? JSON.stringify(publicSessionConfig(session)) : null;
     });
@@ -868,7 +946,7 @@ const WailsTransportV2 = (() => {
     // redundant sendClientInit re-fire (playerJoining + the client's own wails:requestInit both
     // fire on every normal join) must see the identical batch, or server.lua's own idempotency
     // check for "did the session actually change" would misfire (see its comment on this).
-    exports('wailsHeartbeatKeyBatch', (sourceValue) => {
+    registerPrivateExport('wailsHeartbeatKeyBatch', (sourceValue) => {
         const session = getOrCreateSession(Number(sourceValue));
         return session ? JSON.stringify(session.heartbeatKeyBatch.map((k) => k.toString('hex'))) : null;
     });
@@ -878,16 +956,16 @@ const WailsTransportV2 = (() => {
     // both sides simply keep appending to their own array and index into it by
     // (counter - batch start), so a lost refill push just means the client asks again later - see
     // server.lua's comment on why this is safe.
-    exports('wailsHeartbeatKeyRefill', (sourceValue) => {
+    registerPrivateExport('wailsHeartbeatKeyRefill', (sourceValue) => {
         const session = sessions.get(Number(sourceValue));
         if (!session) return null;
         const fresh = Array.from({ length: HEARTBEAT_KEY_REFILL_BATCH_SIZE }, () => crypto.randomBytes(32));
         session.heartbeatKeyBatch.push(...fresh);
         return JSON.stringify(fresh.map((k) => k.toString('hex')));
     });
-    exports('wailsTransportDestroySession', (sourceValue) => destroySession(Number(sourceValue)));
-    exports('wailsTransportHasSession', (sourceValue) => sessions.has(Number(sourceValue)));
-    exports('wailsTransportSendControl', (sourceValue, kind, bodyJson, laneValue) => {
+    registerPrivateExport('wailsTransportDestroySession', (sourceValue) => destroySession(Number(sourceValue)));
+    registerPrivateExport('wailsTransportHasSession', (sourceValue) => sessions.has(Number(sourceValue)));
+    registerPrivateExport('wailsTransportSendControl', (sourceValue, kind, bodyJson, laneValue) => {
         const src = Number(sourceValue);
         const session = sessions.get(src);
         const laneIndex = Number(laneValue) - 1;
@@ -915,7 +993,6 @@ const WailsTransportV2 = (() => {
         PROTOCOL_VERSION,
         C2S_LANES,
         S2C_LANES,
-        sessions,
         deriveKey,
         buildAad,
         ivFor,
@@ -932,4 +1009,10 @@ const WailsTransportV2 = (() => {
 })();
 
 // Node-only regression-test surface. CFX uses the exports registered above.
-if (typeof module !== 'undefined' && module.exports) module.exports = WailsTransportV2;
+if (
+    typeof module !== 'undefined'
+    && module.exports
+    && typeof global.GetCurrentResourceName !== 'function'
+) {
+    module.exports = WailsTransportV2;
+}

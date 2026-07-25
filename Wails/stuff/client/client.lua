@@ -88,7 +88,7 @@ end
 do
     local requiredPrimitives = {
         'setmetatable', 'pairs', 'next', 'rawget', 'rawset', 'type', 'tostring', 'ipairs',
-        'pcall', 'TriggerServerEvent', 'RegisterNetEvent', 'AddEventHandler',
+        'pcall', 'getmetatable', 'TriggerServerEvent', 'RegisterNetEvent', 'AddEventHandler',
         'RegisterNUICallback', 'SendNUIMessage', 'CreateThread', 'Wait',
     }
     for i = 1, #requiredPrimitives do
@@ -104,11 +104,22 @@ do
             return
         end
     end
+    local requiredTables = {
+        'string', 'table', 'math', 'debug', 'json', 'Citizen',
+    }
+    for i = 1, #requiredTables do
+        local name = requiredTables[i]
+        if type(_G[name]) ~= 'table' then
+            TriggerServerEvent('wails:bootstrapCompromised', name)
+            return
+        end
+    end
 end
 
 -- Keep the actual global table itself in a local upvalue. Replacing the public `_G` slot later
 -- must not hide a TriggerServerEvent overwrite from the watchdog below.
 local globalEnvironment = _G
+local bootstrapNext = next
 -- VERSION is normally absent, but reviewed injectors use it as a durable alias back to the real
 -- global table before destroying the remaining slots. Preserve its boot value (including nil) so
 -- creating or replacing that alias is observable even though it was not enumerable in the snapshot.
@@ -123,20 +134,26 @@ local reportTamper
 local frozenTableBackings = {}
 local frozenTableProxies = {}
 
+-- Lua's pairs() protocol returns iterator, state, initial-key. Returning a private backing table as
+-- the state hands that table straight to the caller (`local _, backing = pairs(proxy)`). Always
+-- enumerate a disposable copy instead: callers may mutate the returned state, but never the
+-- security-critical source.
+local function readonlyPairs(source)
+    local copy = {}
+    for key, value in bootstrapNext, source do copy[key] = value end
+    return bootstrapNext, copy, nil
+end
+
 local function freezeTable(name, source)
     local backing = {}
     for k, v in pairs(source) do backing[k] = v end
     local proxy = setmetatable({}, {
         __index = backing,
-        __newindex = function(_, key, value)
-            if backing[key] == nil then
-                backing[key] = value
-            elseif reportTamper then
-                reportTamper('table-member', key)
-            end
+        __newindex = function(_, key)
+            if reportTamper then reportTamper('table-member', key) end
         end,
         __metatable = false,
-        __pairs = function() return next, backing, nil end,
+        __pairs = function() return readonlyPairs(backing) end,
     })
     frozenTableBackings[name] = backing
     frozenTableProxies[name] = proxy
@@ -171,7 +188,7 @@ end
 -- concrete shadow targets from the reviewed executor payloads. A name is protected only when this
 -- real client build resolved it to a function at boot; unavailable/renamed natives are skipped.
 local PROTECTED_DYNAMIC_FUNCTION_NAMES = {
-    'GetGameTimer', 'PlayerPedId', 'PlayerId', 'GetPlayerPed', 'QuitGame',
+    'GetGameTimer', 'GetCurrentResourceName', 'PlayerPedId', 'PlayerId', 'GetPlayerPed', 'QuitGame',
     'GetVehiclePedIsIn', 'NetworkGetEntityOwner', 'GetEntityModel', 'GetResourceState',
     'GetInvokingResource', 'LoadResourceFile', 'GetNumResourceMetadata', 'ToggleUsePickupsForPlayer',
     'GetGameplayCamRot', 'GetGameplayCamCoord', 'IsControlPressed',
@@ -220,8 +237,17 @@ local trustedTostring = nativeSnapshot.tostring
 local trustedTableConcat = nativeSnapshot.table.concat
 local trustedTableSort = nativeSnapshot.table.sort
 local trustedStringSub = nativeSnapshot.string.sub
+local trustedStringByte = nativeSnapshot.string.byte
+local trustedStringChar = nativeSnapshot.string.char
+local trustedStringFormat = nativeSnapshot.string.format
+local trustedMathFloor = nativeSnapshot.math.floor
+local trustedMathMin = nativeSnapshot.math.min
 local trustedCreateThread = nativeSnapshot.CreateThread
 local trustedWait = nativeSnapshot.Wait
+-- Runtime APIs that cross a trust boundary are exposed publicly only through wrappers requiring
+-- this per-chunk table identity. Wails code passes it explicitly; a normal injected chunk cannot
+-- reproduce it merely by calling Wails.Native.*.
+local internalApiCapability = {}
 -- Keep the dangerous debug primitives private before their public table members are wrapped below.
 -- These references power integrity repair; they are never exposed through Wails.Native.
 local trustedDebugGetInfo = nativeSnapshot.debug and nativeSnapshot.debug.getinfo
@@ -229,10 +255,20 @@ local trustedDebugGetUpvalue = nativeSnapshot.debug and nativeSnapshot.debug.get
 local trustedDebugSetupvalue = nativeSnapshot.debug and nativeSnapshot.debug.setupvalue
 local trustedDebugGetHook = nativeSnapshot.debug and nativeSnapshot.debug.gethook
 local trustedDebugSetHook = nativeSnapshot.debug and nativeSnapshot.debug.sethook
+local trustedDebugGetMetatable = nativeSnapshot.debug and nativeSnapshot.debug.getmetatable
 local trustedDebugSetMetatable = nativeSnapshot.debug and nativeSnapshot.debug.setmetatable
 local trustedGetMetatable = nativeSnapshot.getmetatable
 local trustedStringMetatable = nil
 local trustedStringMetatableIndex = nil
+local trustedGlobalMetatable = nil
+local trustedGlobalMetatableFields = {}
+if trustedType(trustedDebugGetMetatable) == 'function' then
+    local globalMtOk, globalMt = trustedPcall(trustedDebugGetMetatable, globalEnvironment)
+    if globalMtOk and trustedType(globalMt) == 'table' then
+        trustedGlobalMetatable = globalMt
+        for key, value in trustedNext, globalMt do trustedGlobalMetatableFields[key] = value end
+    end
+end
 if trustedType(trustedGetMetatable) == 'function' then
     local mtOk, mt = trustedPcall(trustedGetMetatable, '')
     if mtOk and trustedType(mt) == 'table' then
@@ -308,14 +344,21 @@ end
 -- before. Its own protection is a private local + watchdog-restored readonly view instead (see
 -- detectionConfig/trustedDetectionConfigView below), not this immediate-write guard.
 local protectedWailsSlots = { Native = true, Report = true, Transport = true, IsEnabled = true }
+local WAILS_METATABLE_LOCK = 'Wails:locked'
+local trustedWailsNewIndex = function(t, key, value)
+    if protectedWailsSlots[key] and trustedRawget(t, key) ~= nil then
+        if reportTamper then reportTamper('wails-api-slot', key) end
+        return
+    end
+    trustedRawset(t, key, value)
+end
 local wailsMetatable = {
-    __newindex = function(t, key, value)
-        if protectedWailsSlots[key] and trustedRawget(t, key) ~= nil then
-            if reportTamper then reportTamper('wails-api-slot', key) end
-            return
-        end
-        trustedRawset(t, key, value)
-    end,
+    __newindex = trustedWailsNewIndex,
+    __metatable = WAILS_METATABLE_LOCK,
+}
+local trustedWailsMetatableFields = {
+    __newindex = trustedWailsNewIndex,
+    __metatable = WAILS_METATABLE_LOCK,
 }
 -- Never trust another lookup through the public `_G.Wails` slot after this point. `rawset(_G,
 -- 'Wails', fake)` bypasses the table metatable completely; a local identity is the only stable
@@ -325,15 +368,11 @@ local trustedWailsTable = Wails
 setmetatable(trustedWailsTable, wailsMetatable)
 trustedWailsTable.Native = setmetatable({}, {
     __index = nativeSnapshot,
-    __newindex = function(_, key, value)
-        if nativeSnapshot[key] == nil then
-            nativeSnapshot[key] = value
-        elseif reportTamper then
-            reportTamper('native', key)
-        end
+    __newindex = function(_, key)
+        if reportTamper then reportTamper('native', key) end
     end,
     __metatable = false,
-    __pairs = function() return next, nativeSnapshot, nil end,
+    __pairs = function() return readonlyPairs(nativeSnapshot) end,
 })
 
 -- Keep the trusted native proxy in a local upvalue. A hostile `rawset(Wails, "Native", fake)`
@@ -366,9 +405,45 @@ local protectedGlobalFunctions = {
     'rawdecode',
 }
 
+-- The static list above preserves explicit review intent, but FiveM artifacts add/remove globals
+-- over time. Protect every function that was actually enumerable at this boot as well, so a new
+-- Cfx runtime helper cannot silently sit outside the watchdog merely because its name was unknown
+-- when this file was written.
+local protectedGlobalFunctionSet = {}
+for i = 1, #protectedGlobalFunctions do
+    protectedGlobalFunctionSet[protectedGlobalFunctions[i]] = true
+end
+for name, value in trustedNext, nativeSnapshot do
+    if trustedType(value) == 'function' and not protectedGlobalFunctionSet[name] then
+        protectedGlobalFunctionSet[name] = true
+        protectedGlobalFunctions[#protectedGlobalFunctions + 1] = name
+    end
+end
+
 Native.CreateThread(function()
     while true do
         Native.Wait(NATIVE_SLOT_GUARD_INTERVAL_MS)
+        local integrityOk, integrityError = trustedPcall(function()
+        if trustedGlobalMetatable then
+            local globalMtOk, currentGlobalMetatable = trustedPcall(trustedDebugGetMetatable, globalEnvironment)
+            if not globalMtOk or currentGlobalMetatable ~= trustedGlobalMetatable then
+                trustedPcall(trustedDebugSetMetatable, globalEnvironment, trustedGlobalMetatable)
+                if reportTamper then reportTamper('global-environment-metatable', 'identity') end
+            else
+                for key in trustedNext, trustedGlobalMetatable do
+                    if trustedGlobalMetatableFields[key] == nil then
+                        trustedRawset(trustedGlobalMetatable, key, nil)
+                        if reportTamper then reportTamper('global-environment-metatable', Native.tostring(key)) end
+                    end
+                end
+                for key, expected in trustedNext, trustedGlobalMetatableFields do
+                    if trustedRawget(trustedGlobalMetatable, key) ~= expected then
+                        trustedRawset(trustedGlobalMetatable, key, expected)
+                        if reportTamper then reportTamper('global-environment-metatable', Native.tostring(key)) end
+                    end
+                end
+            end
+        end
         if trustedRawget(globalEnvironment, '_G') ~= globalEnvironment then
             trustedRawset(globalEnvironment, '_G', globalEnvironment)
             if reportTamper then reportTamper('global-environment-slot', '_G') end
@@ -397,6 +472,15 @@ Native.CreateThread(function()
                 if reportTamper then reportTamper('dynamic-native-slot', name) end
             end
         end
+        -- Non-static framework tables are not deep-frozen, but their public global identity is
+        -- still part of the baseline. This covers Citizen/Entity/Player/new artifact tables
+        -- without copying their live proxy contents.
+        for tableName, original in trustedNext, originalTableIdentities do
+            if trustedRawget(globalEnvironment, tableName) ~= original then
+                trustedRawset(globalEnvironment, tableName, original)
+                if reportTamper then reportTamper('global-library-slot', tableName) end
+            end
+        end
         for _, tableName in Native.ipairs(DEEP_FREEZE_TABLE_NAMES) do
             local original = originalTableIdentities[tableName]
             local backing = frozenTableBackings[tableName]
@@ -410,6 +494,12 @@ Native.CreateThread(function()
                     if trustedRawget(original, member) ~= trustedValue then
                         trustedRawset(original, member, trustedValue)
                         if reportTamper then reportTamper('global-library-member', tableName .. '.' .. Native.tostring(member)) end
+                    end
+                end
+                for member in trustedNext, original do
+                    if trustedRawget(backing, member) == nil then
+                        trustedRawset(original, member, nil)
+                        if reportTamper then reportTamper('global-library-extra', tableName .. '.' .. Native.tostring(member)) end
                     end
                 end
             end
@@ -438,18 +528,11 @@ Native.CreateThread(function()
             trustedRawset(trustedWailsTable, 'Native', Native)
             if reportTamper then reportTamper('wails-native-slot', 'Native') end
         end
-        for _, name in Native.ipairs(protectedGlobalFunctions) do
-            -- rawset bypasses the proxy's __newindex. The legitimate proxy never owns raw keys.
-            if trustedRawget(Native, name) ~= nil then
-                trustedRawset(Native, name, nil)
-                if reportTamper then reportTamper('native-shadow', name) end
-            end
-        end
-        for _, name in Native.ipairs(PROTECTED_DYNAMIC_FUNCTION_NAMES) do
-            if trustedRawget(Native, name) ~= nil then
-                trustedRawset(Native, name, nil)
-                if reportTamper then reportTamper('native-shadow', name) end
-            end
+        -- The legitimate proxy owns no raw keys at all. A curated purge list is structurally
+        -- incomplete (json/debug/Citizen/new artifact names used to survive); remove every shadow.
+        for name in trustedNext, Native do
+            trustedRawset(Native, name, nil)
+            if reportTamper then reportTamper('native-shadow', Native.tostring(name)) end
         end
         if trustedReport and trustedRawget(trustedWailsTable, 'Report') ~= trustedReport then
             trustedRawset(trustedWailsTable, 'Report', trustedReport)
@@ -474,12 +557,42 @@ Native.CreateThread(function()
             trustedRawset(trustedWailsTable, 'DetectionConfig', trustedDetectionConfigView)
             if reportTamper then reportTamper('wails-api-slot', 'DetectionConfig') end
         end
-        if Native.getmetatable(trustedWailsTable) ~= wailsMetatable then
-            Native.setmetatable(trustedWailsTable, wailsMetatable)
-            if reportTamper then reportTamper('wails-metatable', 'Wails') end
+        if trustedDetectionConfigView then
+            for key in trustedNext, trustedDetectionConfigView do
+                trustedRawset(trustedDetectionConfigView, key, nil)
+                if reportTamper then reportTamper('detection-config-shadow', Native.tostring(key)) end
+            end
+        end
+        -- Public getmetatable(Wails) intentionally returns only WAILS_METATABLE_LOCK. Use the
+        -- privately captured debug primitive for identity/field repair so poisoning __metatable
+        -- cannot make setmetatable throw and kill this watchdog.
+        local mtOk, currentWailsMetatable = trustedPcall(trustedDebugGetMetatable, trustedWailsTable)
+        if not mtOk or currentWailsMetatable ~= wailsMetatable then
+            local repaired = trustedPcall(trustedDebugSetMetatable, trustedWailsTable, wailsMetatable)
+            if reportTamper then
+                reportTamper('wails-metatable', repaired and 'identity' or 'repair-failed')
+            end
+        else
+            for key in trustedNext, wailsMetatable do
+                if trustedWailsMetatableFields[key] == nil then
+                    trustedRawset(wailsMetatable, key, nil)
+                    if reportTamper then reportTamper('wails-metatable-field', Native.tostring(key)) end
+                end
+            end
+            for key, expected in trustedNext, trustedWailsMetatableFields do
+                if trustedRawget(wailsMetatable, key) ~= expected then
+                    trustedRawset(wailsMetatable, key, expected)
+                    if reportTamper then reportTamper('wails-metatable-field', key) end
+                end
+            end
         end
         if verifyTrustedPublicClosures then verifyTrustedPublicClosures() end
         flushTamperReport()
+        end)
+        if not integrityOk then
+            if reportTamper then reportTamper('watchdog-error', trustedTostring(integrityError)) end
+            trustedPcall(flushTamperReport)
+        end
     end
 end)
 
@@ -549,14 +662,15 @@ local function initNativeExecValidation()
     local trustedTableRemove = nativeSnapshot.table.remove
     local trustedLoadResourceFile = protectedDynamicFunctions.LoadResourceFile
     local trustedGetResourceState = protectedDynamicFunctions.GetResourceState
+    local trustedGetCurrentResourceName = protectedDynamicFunctions.GetCurrentResourceName
 
-    if not (trustedDebugGetInfo and trustedLoadResourceFile and trustedGetResourceState) then
+    if not (trustedDebugGetInfo and trustedLoadResourceFile and trustedGetResourceState and trustedGetCurrentResourceName) then
         -- Missing on this build (e.g. an unexpected FXServer artifact) - fail closed on THIS
         -- feature only (skip wrapping) rather than risk half-built validation state elsewhere.
         return
     end
 
-    local ok, resourceName = trustedPcall(GetCurrentResourceName)
+    local ok, resourceName = trustedPcall(trustedGetCurrentResourceName)
     if not ok or trustedType(resourceName) ~= 'string' then return end
 
     local CITIZEN_PREFIX = 'citizen:/scripting/lua/'
@@ -626,7 +740,7 @@ local function initNativeExecValidation()
         local prefix = stoppedResource .. '/'
         for i = #fileCacheOrder, 1, -1 do
             local key = fileCacheOrder[i]
-            if key:sub(1, #prefix) == prefix then
+            if trustedStringSub(key, 1, #prefix) == prefix then
                 fileContentCache[key] = nil
                 fileLinesCache[key] = nil
                 trustedTableRemove(fileCacheOrder, i)
@@ -640,11 +754,11 @@ local function initNativeExecValidation()
     local function getResourceAndFileNamesOfSource(source)
         if not source or trustedType(source) ~= 'string' then return nil, nil, true end
         if trustedStringFind(source, '%[string "', 1, false) then return nil, nil, true end
-        if source:sub(1, 1) ~= '@' then return nil, nil, true end
-        if source:sub(1, 3) == '...' or source:sub(1, 4) == '@...' then return nil, nil, true end
+        if trustedStringSub(source, 1, 1) ~= '@' then return nil, nil, true end
+        if trustedStringSub(source, 1, 3) == '...' or trustedStringSub(source, 1, 4) == '@...' then return nil, nil, true end
         local slashPos = trustedStringFind(source, '/', 2, true)
         if not slashPos then return nil, nil, true end
-        return source:sub(2, slashPos - 1), source:sub(slashPos + 1), false
+        return trustedStringSub(source, 2, slashPos - 1), trustedStringSub(source, slashPos + 1), false
     end
 
     local function getCachedFileContent(resource, fileName)
@@ -680,8 +794,8 @@ local function initNativeExecValidation()
         local start = 1
         local contentLen = #content
         for i = 1, contentLen do
-            if content:sub(i, i) == '\n' then
-                local line = content:sub(start, i - 1)
+            if trustedStringSub(content, i, i) == '\n' then
+                local line = trustedStringSub(content, start, i - 1)
                 lines[lineNum] = line
                 if not hasComments then
                     local trimmed = trustedStringMatch(line, '^%s*(.-)%s*$') or ''
@@ -693,7 +807,7 @@ local function initNativeExecValidation()
                 start = i + 1
             end
         end
-        if start <= contentLen then lines[lineNum] = content:sub(start) end
+        if start <= contentLen then lines[lineNum] = trustedStringSub(content, start) end
 
         fileLinesCache[cacheKey] = { lines = lines, hasComments = hasComments }
         return lines, hasComments
@@ -719,10 +833,10 @@ local function initNativeExecValidation()
         local inComment = false
         for _, line in trustedIpairs(lines) do
             local trimmedLine = trustedStringMatch(line, '^%s*(.-)%s*$') or ''
-            if trimmedLine:sub(1, 2) == '--' or trimmedLine:sub(1, 4) == '--[[' then
+            if trustedStringSub(trimmedLine, 1, 2) == '--' or trustedStringSub(trimmedLine, 1, 4) == '--[[' then
                 -- comment line, does not count
             else
-                if not inComment and trimmedLine:sub(1, 2) == '/*' then inComment = true end
+                if not inComment and trustedStringSub(trimmedLine, 1, 2) == '/*' then inComment = true end
                 if inComment and trustedStringMatch(trimmedLine, '%*/$') then inComment = false end
                 if not inComment then
                     codeLineCount = codeLineCount + 1
@@ -755,7 +869,7 @@ local function initNativeExecValidation()
         -- FXServer's own internal scripting files (scheduler.lua etc.) are genuinely trustworthy
         -- and never '@'-prefixed, so they'd otherwise hit the "can't resolve a resource file" path
         -- right below - carve them out explicitly first, same as isCallSiteValid does.
-        if info.short_src:sub(1, CITIZEN_PREFIX_LEN) == CITIZEN_PREFIX then return true end
+        if trustedStringSub(info.short_src, 1, CITIZEN_PREFIX_LEN) == CITIZEN_PREFIX then return true end
 
         local resource, fileName = getResourceAndFileNamesOfSource(info.short_src)
         if not resource or not fileName then
@@ -818,7 +932,7 @@ local function initNativeExecValidation()
         local cached = siteValidityCache[cacheKey]
         if cached ~= nil then return cached end
 
-        if source:sub(1, CITIZEN_PREFIX_LEN) == CITIZEN_PREFIX then
+        if trustedStringSub(source, 1, CITIZEN_PREFIX_LEN) == CITIZEN_PREFIX then
             siteValidityCache[cacheKey] = true
             trackCacheEntry(siteCacheByResource, resourceName, cacheKey)
             return true
@@ -882,6 +996,32 @@ local function initNativeExecValidation()
         local info4 = stacks[4 + additionalStacks] or {}
 
         local functionToCheck = (info2.name and info2.name ~= '?' and info2.name ~= '') and info2.name or funcName
+
+        -- gatherStack(2) runs inside a helper called by the native wrapper. Entry 1 is therefore
+        -- the wrapper and entry 2 is the real immediate caller. The legacy checks below mostly
+        -- inspect entry 3 (the caller's parent), which made a Citizen scheduler parent an
+        -- accidental allow-all. Validate the immediate callsite first and fail closed before any
+        -- parent-frame shortcut can run.
+        local directCaller = stacks[2 + additionalStacks] or {}
+        local directSource = directCaller.short_src
+        if trustedType(directSource) ~= 'string'
+            or directSource == '?'
+            or directSource == '[C]'
+            or directSource == '=[C]'
+            or directCaller.currentline == nil
+            or directCaller.currentline <= 0
+        then
+            return false, 'exec-direct-source:' .. funcName
+        end
+        if trustedStringSub(directSource, 1, CITIZEN_PREFIX_LEN) == CITIZEN_PREFIX then
+            return false, 'exec-direct-citizen:' .. funcName
+        end
+        if BLACKLISTED_SOURCES[directSource] then
+            return false, 'exec-direct-blacklist:' .. funcName
+        end
+        if not isCallSiteValid(directSource, directCaller.currentline, funcName) then
+            return false, 'exec-direct-callsite:' .. funcName
+        end
 
         -- DETECTION #6: scheduler execution pattern validation, self-calibrating (rework
         -- 2026-07-23). SCHEDULER_CALL_PATTERNS hardcodes exact line numbers inside FXServer's OWN
@@ -976,7 +1116,7 @@ local function initNativeExecValidation()
                 end
             end
             if underInfo and underInfo.name == 'fn' and underInfo.namewhat == 'upvalue' then
-                if under2Info and under2Info.source == ('@%s.lua'):format(under2Info.name) then
+                if under2Info and under2Info.source == trustedStringFormat('@%s.lua', under2Info.name) then
                     return false, 'exec#1.6:' .. funcName
                 end
             end
@@ -984,7 +1124,7 @@ local function initNativeExecValidation()
 
         -- short_src == '?' is deliberately NOT carved out here anymore - detection #1 above is now
         -- the sole authority on that case and already returned false for it if reached this far.
-        if info.short_src:sub(1, CITIZEN_PREFIX_LEN) == CITIZEN_PREFIX then
+        if trustedStringSub(info.short_src, 1, CITIZEN_PREFIX_LEN) == CITIZEN_PREFIX then
             return true
         end
 
@@ -1212,6 +1352,37 @@ local function initNativeExecValidation()
     protectLoadFunction('load')
     protectLoadFunction('loadstring')
 
+    -- Event/NUI registration and the two runtime bridges can steal wails:init secrets or ask the
+    -- genuine NUI WebCrypto closure to send attacker-chosen plaintext. Protect them with a private
+    -- identity instead of another stack heuristic: Wails passes the identity explicitly, while a
+    -- normal injected chunk only sees the guarded public wrapper.
+    local function protectInternalApi(name)
+        local original = nativeSnapshot[name]
+        if trustedType(original) ~= 'function' then return end
+
+        local wrapper = function(capability, ...)
+            if capability ~= internalApiCapability then
+                if reportTamper then reportTamper('internal-api-capability', name) end
+                return nil
+            end
+            return original(...)
+        end
+
+        wrappedNativeWrappers[name] = wrapper
+        nativeSnapshot[name] = wrapper
+        trustedRawset(globalEnvironment, name, wrapper)
+    end
+
+    for _, name in trustedIpairs({
+        'TriggerServerEvent',
+        'RegisterNetEvent',
+        'AddEventHandler',
+        'RegisterNUICallback',
+        'SendNUIMessage',
+    }) do
+        protectInternalApi(name)
+    end
+
     -- Citizen.InvokeNative closes the gap left by the removed bare-global 'InvokeNative' entry
     -- above (fourth adversarial review pass, 2026-07-24): every named native wrapped by
     -- protectNative (SetEntityHealth, CreateVehicle, ...) is, underneath, a thin wrapper around
@@ -1390,7 +1561,7 @@ local function makeReadonlyConfigView(source)
         -- would hand back this metatable, and .__index would hand back `source` itself - a direct,
         -- writable reference to the private table the whole point of this view is to hide.
         __metatable = false,
-        __pairs = function() return next, source, nil end,
+        __pairs = function() return readonlyPairs(source) end,
     })
 end
 
@@ -1400,14 +1571,21 @@ local transportSessionId = nil
 local transportEpoch = nil
 local transportLastFailure = nil
 local transportBrowserReady = false
+local transportBrowserCapability = nil
 local pendingTransportConfigJson = nil
 local c2sLaneSet = {}
 local registeredControlLanes = {}
 
 local function postPendingTransportInit()
-    if not transportBrowserReady or Native.type(pendingTransportConfigJson) ~= 'string' then return false end
-    Native.SendNUIMessage({
+    if not transportBrowserReady
+        or Native.type(transportBrowserCapability) ~= 'string'
+        or Native.type(pendingTransportConfigJson) ~= 'string'
+    then
+        return false
+    end
+    Native.SendNUIMessage(internalApiCapability, {
         type = 'secure_transport_init',
+        browserCapability = transportBrowserCapability,
         data = { configJson = pendingTransportConfigJson },
     })
     return true
@@ -1417,8 +1595,9 @@ local function secureSend(messageType, payload, priority, lane)
     if not transportSessionId or Native.type(messageType) ~= 'string' or Native.type(payload) ~= 'table' then
         return false
     end
-    Native.SendNUIMessage({
+    Native.SendNUIMessage(internalApiCapability, {
         type = 'secure_transport_send',
+        browserCapability = transportBrowserCapability,
         data = {
             messageType = messageType,
             payload = payload,
@@ -1430,7 +1609,10 @@ local function secureSend(messageType, payload, priority, lane)
 end
 local trustedSecureSend = secureSend -- separate upvalue cell for closure-integrity repair
 
-local transportBacking = { Send = secureSend }
+-- Do not publish secureSend. Exposing Transport.Send handed injected Lua a first-class encryption
+-- oracle even after SendNUIMessage itself was capability-guarded. All legitimate callers in this
+-- fused chunk use the private lexical function directly.
+local transportBacking = {}
 local Transport = Native.setmetatable({}, {
     __index = transportBacking,
     __newindex = function(_, key)
@@ -1461,14 +1643,15 @@ local function installTransportConfig(configJson)
         if not registeredControlLanes[s2cName] then
             local laneIndex = i
             local laneName = s2cName
-            Native.RegisterNetEvent(laneName)
-            Native.AddEventHandler(laneName, function(frameJson)
+            Native.RegisterNetEvent(internalApiCapability, laneName)
+            Native.AddEventHandler(internalApiCapability, laneName, function(frameJson)
                 if Native.type(frameJson) ~= 'string' or #frameJson > (3 * 1024 * 1024) then
                     if reportTamper then reportTamper('transport-control', 'invalid-frame') end
                     return
                 end
-                Native.SendNUIMessage({
+                Native.SendNUIMessage(internalApiCapability, {
                     type = 'secure_transport_control',
+                    browserCapability = transportBrowserCapability,
                     data = { lane = laneIndex, frameJson = frameJson },
                 })
             end)
@@ -1489,14 +1672,23 @@ end
 -- calls this only after ui.js's secure-transport block (top of the file, see its own marker
 -- comments) installed its message listener; only then do we post the cached bootstrap. A NUI
 -- reload repeats the callback and receives the same live session.
-Native.RegisterNUICallback('secure_transport_browser_ready', function(_, cb)
+Native.RegisterNUICallback(internalApiCapability, 'secure_transport_browser_ready', function(data, cb)
+    if Native.type(data) ~= 'table'
+        or Native.type(data.browserCapability) ~= 'string'
+        or #data.browserCapability ~= 64
+    then
+        cb({ success = false, error = 'invalid_browser_capability' })
+        return
+    end
+    transportBrowserCapability = data.browserCapability
     transportBrowserReady = true
     local posted = postPendingTransportInit()
     cb({ success = true, initPosted = posted })
 end)
 
-Native.RegisterNUICallback('secure_transport_packet', function(data, cb)
+Native.RegisterNUICallback(internalApiCapability, 'secure_transport_packet', function(data, cb)
     if Native.type(data) ~= 'table'
+        or data.browserCapability ~= transportBrowserCapability
         or data.sessionId ~= transportSessionId
         or Native.type(data.eventName) ~= 'string'
         or not c2sLaneSet[data.eventName]
@@ -1507,12 +1699,16 @@ Native.RegisterNUICallback('secure_transport_packet', function(data, cb)
         return
     end
     transportLastFailure = nil
-    Native.TriggerServerEvent(data.eventName, data.frameJson)
+    Native.TriggerServerEvent(internalApiCapability, data.eventName, data.frameJson)
     cb({ success = true })
 end)
 
-Native.RegisterNUICallback('secure_transport_ready', function(data, cb)
-    if Native.type(data) == 'table' and data.sessionId == transportSessionId and data.epoch == transportEpoch then
+Native.RegisterNUICallback(internalApiCapability, 'secure_transport_ready', function(data, cb)
+    if Native.type(data) == 'table'
+        and data.browserCapability == transportBrowserCapability
+        and data.sessionId == transportSessionId
+        and data.epoch == transportEpoch
+    then
         transportLastFailure = nil
         secureSend('transport_ready', { clientTimer = readClientTimer() }, 'critical')
         cb({ success = true })
@@ -1521,8 +1717,11 @@ Native.RegisterNUICallback('secure_transport_ready', function(data, cb)
     cb({ success = false, error = 'session_mismatch' })
 end)
 
-Native.RegisterNUICallback('secure_transport_status', function(data, cb)
-    if Native.type(data) == 'table' and Native.type(data.code) == 'string' then
+Native.RegisterNUICallback(internalApiCapability, 'secure_transport_status', function(data, cb)
+    if Native.type(data) == 'table'
+        and data.browserCapability == transportBrowserCapability
+        and Native.type(data.code) == 'string'
+    then
         transportLastFailure = Native.string.sub(data.code, 1, 64)
         if data.code == 'init_failed' then
             trustedPcall(
@@ -1539,8 +1738,12 @@ end)
 local secureControlHandlers = {}
 local setNativeWatchEnabled
 
-Native.RegisterNUICallback('secure_transport_control', function(data, cb)
-    if Native.type(data) ~= 'table' or data.sessionId ~= transportSessionId or Native.type(data.payload) ~= 'table' then
+Native.RegisterNUICallback(internalApiCapability, 'secure_transport_control', function(data, cb)
+    if Native.type(data) ~= 'table'
+        or data.browserCapability ~= transportBrowserCapability
+        or data.sessionId ~= transportSessionId
+        or Native.type(data.payload) ~= 'table'
+    then
         cb({ success = false, error = 'session_mismatch' })
         return
     end
@@ -1622,11 +1825,11 @@ local function hexToBytes(hex)
     if type(hex) ~= 'string' or #hex == 0 or #hex % 2 ~= 0 then return nil end
     local parts = {}
     for i = 1, #hex, 2 do
-        local byte = tonumber(hex:sub(i, i + 1), 16)
+        local byte = Native.tonumber(trustedStringSub(hex, i, i + 1), 16)
         if not byte then return nil end
-        parts[#parts + 1] = string.char(byte)
+        parts[#parts + 1] = trustedStringChar(byte)
     end
-    return table.concat(parts)
+    return trustedTableConcat(parts)
 end
 
 -- Decodes and validates a JSON array of hex-encoded 32-byte keys (from wails:init or a
@@ -1675,12 +1878,12 @@ local polyBytesToLimbs = LPH_JIT_MAX(function(data, addPadBit)
         bitCount = bitCount + nbits
         while bitCount >= POLY_LIMB_BITS and limbIndex <= POLY_NUM_LIMBS do
             limbs[limbIndex] = bitBuffer % POLY_LIMB_SIZE
-            bitBuffer = math.floor(bitBuffer / POLY_LIMB_SIZE)
+            bitBuffer = trustedMathFloor(bitBuffer / POLY_LIMB_SIZE)
             bitCount = bitCount - POLY_LIMB_BITS
             limbIndex = limbIndex + 1
         end
     end
-    for i = 1, #data do push(string.byte(data, i), 8) end
+    for i = 1, #data do push(trustedStringByte(data, i), 8) end
     if addPadBit then push(1, 1) end
     if bitCount > 0 and limbIndex <= POLY_NUM_LIMBS then
         limbs[limbIndex] = bitBuffer % POLY_LIMB_SIZE
@@ -1697,23 +1900,23 @@ local polyLimbsToBytes16 = LPH_JIT_MAX(function(limbs)
         bitBuffer = bitBuffer + limbs[i] * (2 ^ bitCount)
         bitCount = bitCount + POLY_LIMB_BITS
         while bitCount >= 8 and byteIndex <= 16 do
-            bytes[byteIndex] = string.char(bitBuffer % 256)
-            bitBuffer = math.floor(bitBuffer / 256)
+        bytes[byteIndex] = trustedStringChar(bitBuffer % 256)
+        bitBuffer = trustedMathFloor(bitBuffer / 256)
             bitCount = bitCount - 8
             byteIndex = byteIndex + 1
         end
     end
     while byteIndex <= 16 do
-        bytes[byteIndex] = string.char(0)
+        bytes[byteIndex] = trustedStringChar(0)
         byteIndex = byteIndex + 1
     end
-    return table.concat(bytes)
+    return trustedTableConcat(bytes)
 end)
 
 -- RFC 8439 §2.5.1 clamp, applied directly to the raw r bytes before limb-splitting.
 local polyClampR = LPH_JIT_MAX(function(rBytes)
     local b = {}
-    for i = 1, 16 do b[i] = string.byte(rBytes, i) end
+    for i = 1, 16 do b[i] = trustedStringByte(rBytes, i) end
     b[4] = b[4] % 16
     b[8] = b[8] % 16
     b[12] = b[12] % 16
@@ -1722,8 +1925,8 @@ local polyClampR = LPH_JIT_MAX(function(rBytes)
     b[9] = b[9] - (b[9] % 4)
     b[13] = b[13] - (b[13] % 4)
     local parts = {}
-    for i = 1, 16 do parts[i] = string.char(b[i]) end
-    return table.concat(parts)
+    for i = 1, 16 do parts[i] = trustedStringChar(b[i]) end
+    return trustedTableConcat(parts)
 end)
 
 -- h = (h + block) * r mod (2^130 - 5), all in 13-bit limbs. Every intermediate product/sum here
@@ -1751,17 +1954,17 @@ local polyBlock = LPH_JIT_MAX(function(h, blockLimbs, r)
     for i = 0, POLY_NUM_LIMBS - 1 do
         local v = d[i] + carry
         out[i + 1] = v % POLY_LIMB_SIZE
-        carry = math.floor(v / POLY_LIMB_SIZE)
+        carry = trustedMathFloor(v / POLY_LIMB_SIZE)
     end
     while carry > 0 do
         local v = out[1] + carry * 5
         out[1] = v % POLY_LIMB_SIZE
-        carry = math.floor(v / POLY_LIMB_SIZE)
+        carry = trustedMathFloor(v / POLY_LIMB_SIZE)
         local idx = 2
         while carry > 0 and idx <= POLY_NUM_LIMBS do
             local v2 = out[idx] + carry
             out[idx] = v2 % POLY_LIMB_SIZE
-            carry = math.floor(v2 / POLY_LIMB_SIZE)
+    carry = trustedMathFloor(v2 / POLY_LIMB_SIZE)
             idx = idx + 1
         end
     end
@@ -1788,16 +1991,16 @@ local polyLimbsSub = LPH_JIT_MAX(function(a, b)
 end)
 
 local poly1305Mac = LPH_JIT_MAX(function(msg, otk)
-    local r = polyBytesToLimbs(polyClampR(otk:sub(1, 16)), false)
-    local s = otk:sub(17, 32)
+    local r = polyBytesToLimbs(polyClampR(trustedStringSub(otk, 1, 16)), false)
+    local s = trustedStringSub(otk, 17, 32)
 
     local h = {}
     for i = 1, POLY_NUM_LIMBS do h[i] = 0 end
 
     local pos, n = 1, #msg
     while pos <= n do
-        local take = math.min(16, n - pos + 1)
-        local block = msg:sub(pos, pos + take - 1)
+        local take = trustedMathMin(16, n - pos + 1)
+        local block = trustedStringSub(msg, pos, pos + take - 1)
         polyBlock(h, polyBytesToLimbs(block, true), r)
         pos = pos + take
     end
@@ -1809,11 +2012,11 @@ local poly1305Mac = LPH_JIT_MAX(function(msg, otk)
     local mac = {}
     local carry = 0
     for i = 1, 16 do
-        local sum = string.byte(hBytes, i) + string.byte(s, i) + carry
-        mac[i] = string.char(sum % 256)
-        carry = math.floor(sum / 256)
+        local sum = trustedStringByte(hBytes, i) + trustedStringByte(s, i) + carry
+        mac[i] = trustedStringChar(sum % 256)
+        carry = trustedMathFloor(sum / 256)
     end
-    return table.concat(mac)
+    return trustedTableConcat(mac)
 end)
 
 -- zumserver: the trusted captured TriggerServerEvent reference, not the bare global - same
@@ -1882,8 +2085,8 @@ end
 -- Routed through Wails.Native (see invoker block above) rather than bare globals — a same-
 -- environment tamper attempt that wraps/no-ops the bare TriggerServerEvent would otherwise
 -- neuter our own reporting pipeline even with the snapshot in place.
-Native.RegisterNetEvent('wails:init')
-Native.AddEventHandler('wails:init', function(token, config, transportConfigJson, heartbeatKeyBatchJson)
+Native.RegisterNetEvent(internalApiCapability, 'wails:init')
+Native.AddEventHandler(internalApiCapability, 'wails:init', function(token, config, transportConfigJson, heartbeatKeyBatchJson)
     if Native.type(token) ~= 'string' or #token ~= 32 then return end
     sessionToken = token
     trustedSessionToken = token
@@ -1930,7 +2133,7 @@ end)
 -- works after `restart Wails` without requiring the player to reconnect.
 Native.CreateThread(function()
     Native.Wait(0)
-    Native.TriggerServerEvent('wails:requestInit')
+    Native.TriggerServerEvent(internalApiCapability, 'wails:requestInit')
 end)
 
 -- Display-only live telemetry. Some OneSync builds expose speed/ammo/model natives unreliably
@@ -2102,8 +2305,31 @@ end
 -- JSON both directions across the NUI boundary. Routed through Wails.Native.
 -- ----------------------------------------------------------------------------
 
-Native.RegisterNUICallback('webrtc_event', function(data, cb)
-    if Native.type(data) ~= 'table' then
+local webrtcBrowserCapability = nil
+
+local function sendWebrtcNuiMessage(message)
+    if Native.type(webrtcBrowserCapability) ~= 'string' or Native.type(message) ~= 'table' then
+        return false
+    end
+    message.browserCapability = webrtcBrowserCapability
+    Native.SendNUIMessage(internalApiCapability, message)
+    return true
+end
+
+Native.RegisterNUICallback(internalApiCapability, 'webrtc_browser_ready', function(data, cb)
+    if Native.type(data) ~= 'table'
+        or Native.type(data.browserCapability) ~= 'string'
+        or #data.browserCapability ~= 64
+    then
+        cb({ success = false, error = 'invalid_browser_capability' })
+        return
+    end
+    webrtcBrowserCapability = data.browserCapability
+    cb({ success = true })
+end)
+
+Native.RegisterNUICallback(internalApiCapability, 'webrtc_event', function(data, cb)
+    if Native.type(data) ~= 'table' or data.browserCapability ~= webrtcBrowserCapability then
         cb({ success = false, error = 'invalid_payload' })
         return
     end
@@ -2122,12 +2348,12 @@ end)
 -- TriggerServerEvent was never called at all (no SessionToken yet, or a malformed NUI payload) -
 -- ui.js had no way to tell "sent, might have been dropped" apart from "never sent", which cost
 -- real debugging time chasing the wrong half of the pipeline.
-Native.RegisterNUICallback('evidence_upload', function(data, cb)
+Native.RegisterNUICallback(internalApiCapability, 'evidence_upload', function(data, cb)
     if not sessionToken then
         cb({ success = false, error = 'no_session_token' })
         return
     end
-    if Native.type(data) ~= 'table' then
+    if Native.type(data) ~= 'table' or data.browserCapability ~= webrtcBrowserCapability then
         cb({ success = false, error = 'invalid_payload' })
         return
     end
@@ -2137,32 +2363,27 @@ end)
 
 secureControlHandlers.evidence_capture = function(data)
     if Native.type(data.captureId) ~= 'string' or #data.captureId > 128 then return false, 'invalid_capture_id' end
-    Native.SendNUIMessage({ type = 'capture_evidence', data = { captureId = data.captureId } })
-    return true
+    return sendWebrtcNuiMessage({ type = 'capture_evidence', data = { captureId = data.captureId } })
 end
 
 secureControlHandlers.webrtc_start_stream = function(data)
-    Native.SendNUIMessage({ type = 'start_stream', data = {
+    return sendWebrtcNuiMessage({ type = 'start_stream', data = {
         streamId = data.streamId,
         iceServers = data.iceServers,
         probeId = data.probeId,
     } })
-    return true
 end
 
 secureControlHandlers.webrtc_offer = function(data)
-    Native.SendNUIMessage({ type = 'webrtc_offer', data = { offer = data.offer, streamId = data.streamId } })
-    return true
+    return sendWebrtcNuiMessage({ type = 'webrtc_offer', data = { offer = data.offer, streamId = data.streamId } })
 end
 
 secureControlHandlers.webrtc_ice_candidate = function(data)
-    Native.SendNUIMessage({ type = 'webrtc_ice_candidate', data = { candidate = data.candidate, streamId = data.streamId } })
-    return true
+    return sendWebrtcNuiMessage({ type = 'webrtc_ice_candidate', data = { candidate = data.candidate, streamId = data.streamId } })
 end
 
 secureControlHandlers.webrtc_stop_stream = function(data)
-    Native.SendNUIMessage({ type = 'stop_stream', data = { streamId = data.streamId } })
-    return true
+    return sendWebrtcNuiMessage({ type = 'stop_stream', data = { streamId = data.streamId } })
 end
 
 -- ----------------------------------------------------------------------------
@@ -2272,9 +2493,9 @@ local function buildAvailableNativeWatchList()
         -- The bootstrap pinned available protected game natives into `_G`, so this lookup verifies
         -- that this build supplied the native and that the watch entry can safely run.
         if type(_G[entry.name]) == 'function' then
-            table.insert(available, entry)
+            Native.table.insert(available, entry)
         else
-            table.insert(missing, entry.name)
+            Native.table.insert(missing, entry.name)
         end
     end
     -- Native-watch test prints, silenced 2026-07-23 (was previously deliberately not gated behind
@@ -2320,7 +2541,7 @@ setNativeWatchEnabled = function(enabled)
                         if prev == nil then
                             nativeWatchBaseline[entry.name] = value -- first read: capture baseline only, no noisy nil->value report
                         elseif value ~= prev then
-                            table.insert(changes, { native = entry.name, from = prev, to = value })
+                        Native.table.insert(changes, { native = entry.name, from = prev, to = value })
                             nativeWatchBaseline[entry.name] = value
                         end
                     elseif NATIVE_WATCH_DEBUG then
@@ -2328,13 +2549,13 @@ setNativeWatchEnabled = function(enabled)
                     end
                 end
                 if NATIVE_WATCH_DEBUG and (nativeWatchTickCount == 1 or #changes > 0 or callErrors > 0) then
-                    print(('^3[Wails]^7 native-watch tick=%d ped=%s changes=%d callErrors=%d'):format(
+                    Native.print(trustedStringFormat('^3[Wails]^7 native-watch tick=%d ped=%s changes=%d callErrors=%d',
                         nativeWatchTickCount, tostring(ctx.ped), #changes, callErrors
                     ))
                 end
                 if #changes > 0 and sessionToken then
                     if NATIVE_WATCH_DEBUG then
-                        print(('^3[Wails]^7 native-watch sending %d change(s)'):format(#changes))
+                        Native.print(trustedStringFormat('^3[Wails]^7 native-watch sending %d change(s)', #changes))
                     end
                     secureSend('native_watch', { changes = changes }, 'normal')
                 elseif #changes > 0 and NATIVE_WATCH_DEBUG then
@@ -2342,7 +2563,7 @@ setNativeWatchEnabled = function(enabled)
                 end
             end)
             if NATIVE_WATCH_DEBUG and not tickOk then
-                print(('^1[Wails]^7 native-watch tick failed: %s'):format(tostring(tickError)))
+                Native.print(trustedStringFormat('^1[Wails]^7 native-watch tick failed: %s', Native.tostring(tickError)))
             end
         end
     end)

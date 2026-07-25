@@ -166,7 +166,13 @@ const cfxExports = new Map();
 const netHandlers = new Map();
 const localEvents = [];
 const outboundEvents = [];
-const cfxGlobal = { source: 77, WebSocket: function TestWebSocket() {} };
+let invokingResource = "Wails";
+const cfxGlobal = {
+  source: 77,
+  WebSocket: function TestWebSocket() {},
+  GetCurrentResourceName: () => "Wails",
+  GetInvokingResource: () => invokingResource,
+};
 loadTransportCore({
   exports: (name, fn) => cfxExports.set(name, fn),
   global: cfxGlobal,
@@ -177,8 +183,13 @@ loadTransportCore({
 
 assert.ok(cfxExports.has("wailsTransportCreateSession"));
 assert.ok(cfxExports.has("wailsTransportSendControl"));
+assert.ok(cfxExports.has("wailsInternalCapability"));
+const internalEventCapability = cfxExports.get("wailsInternalCapability")();
 const cfxConfig = JSON.parse(cfxExports.get("wailsTransportCreateSession")(77));
 assert.ok(netHandlers.has(cfxConfig.c2sLanes[0]));
+invokingResource = "UntrustedResource";
+assert.equal(cfxExports.get("wailsTransportCreateSession")(77), null);
+invokingResource = "Wails";
 
 async function makeFrameForConfig(targetConfig, kind, body, laneIndex) {
   const raw = Buffer.from(targetConfig.secretBase64, "base64");
@@ -218,8 +229,9 @@ netHandlers.get(cfxConfig.c2sLanes[0])(
   await makeFrameForConfig(cfxConfig, "transport_ready", { clientTimer: 1 }, 0),
 );
 assert.equal(localEvents[0][0], "wails:transport:v2:message");
-assert.equal(localEvents[0][1], 77);
-assert.equal(localEvents[0][2], "transport_ready");
+assert.equal(localEvents[0][1], internalEventCapability);
+assert.equal(localEvents[0][2], 77);
+assert.equal(localEvents[0][3], "transport_ready");
 
 assert.equal(
   cfxExports.get("wailsTransportSendControl")(77, "heartbeat_challenge", JSON.stringify({ nonce: "x" }), 2),
@@ -278,6 +290,10 @@ vm.runInContext(browserTransportSource, browserContext, {
 });
 assert.equal(messageListeners.length, 1);
 assert.ok(nuiCalls.some((call) => call.name === "secure_transport_browser_ready"));
+const browserCapability = nuiCalls.find(
+  (call) => call.name === "secure_transport_browser_ready",
+).body.browserCapability;
+assert.match(browserCapability, /^[a-f0-9]{64}$/);
 const postNuiMessage = (data) => messageListeners[0]({ data });
 async function waitForNuiCall(name, startIndex = 0) {
   const deadline = Date.now() + 3000;
@@ -291,6 +307,7 @@ async function waitForNuiCall(name, startIndex = 0) {
 
 postNuiMessage({
   type: "secure_transport_init",
+  browserCapability,
   data: { configJson: JSON.stringify(browserConfig) },
 });
 const readyCall = await waitForNuiCall("secure_transport_ready");
@@ -299,6 +316,7 @@ assert.equal(readyCall.body.sessionId, browserConfig.sessionId);
 const callsBeforePacket = nuiCalls.length;
 postNuiMessage({
   type: "secure_transport_send",
+  browserCapability,
   data: {
     messageType: "detection_report",
     payload: { detectionType: "Teleport", reason: "browser-runtime" },
@@ -322,6 +340,7 @@ const callsBeforeControl = nuiCalls.length;
 nuiResponses.set("secure_transport_control", [{ success: false, error: "forced_control_reject" }]);
 postNuiMessage({
   type: "secure_transport_control",
+  browserCapability,
   data: { lane: 3, frameJson: controlFrame },
 });
 const controlCall = await waitForNuiCall("secure_transport_control", callsBeforeControl);
@@ -334,6 +353,7 @@ await waitForNuiCall("secure_transport_status", callsBeforeControl);
 const callsBeforeControlRetry = nuiCalls.length;
 postNuiMessage({
   type: "secure_transport_control",
+  browserCapability,
   data: { lane: 3, frameJson: controlFrame },
 });
 const retriedControlCall = await waitForNuiCall("secure_transport_control", callsBeforeControlRetry);

@@ -57,6 +57,16 @@ const MSG_RATE_WINDOW_MS = 10000; // per 10s window → 30/s sustained
 const EVIDENCE_RATE_BURST = 2200;
 const EVIDENCE_RATE_WINDOW_MS = 10000;
 const EVIDENCE_MESSAGE_TYPES = new Set(["evidenceStart", "evidenceChunk", "evidenceFinalize"]);
+const ALLOWED_DOWNSTREAM_TYPES = new Set([
+  "session:invalidate",
+  "webrtc:start_stream_request",
+  "webrtc:offer",
+  "webrtc:ice_candidate_remote",
+  "webrtc:stop_stream",
+  "player:ban",
+  "player:watchNatives",
+  "console:execute",
+]);
 
 /** Currently-connected FiveM sockets, keyed by license id — lets a downstream event (browser ->
  *  FiveM, e.g. a WebRTC offer) reach the one open connection for that license. Populated on
@@ -84,9 +94,9 @@ downstreamSubscriber.on("pmessage", (_pattern, channel, message) => {
   try {
     parsed = JSON.parse(message);
   } catch {
-    // Not JSON (shouldn't happen, we're the only publisher on this channel) - fall through and
-    // forward as-is, same fail-open behavior as before this change.
+    return;
   }
+  if (!parsed || typeof parsed.type !== "string" || !ALLOWED_DOWNSTREAM_TYPES.has(parsed.type)) return;
   if (parsed?.type === "session:invalidate") {
     if (ws.readyState === ws.OPEN) ws.close(1000, "license_updated");
     fivemSockets.delete(licenseId);
@@ -96,7 +106,9 @@ downstreamSubscriber.on("pmessage", (_pattern, channel, message) => {
   if (ws.readyState === ws.OPEN) ws.send(message);
 });
 
-type IncomingMessage =
+type IncomingMessage = {
+  requestId?: string;
+} & (
   | { type: "heartbeat"; payload: unknown }
   | { type: "healthReport"; payload: unknown }
   | { type: "players"; payload: unknown }
@@ -113,7 +125,8 @@ type IncomingMessage =
   | { type: "evidenceFinalize"; payload: unknown }
   | { type: "getBans" }
   | { type: "getUpdate"; payload: unknown }
-  | { type: "reportIntegrity"; payload: unknown };
+  | { type: "reportIntegrity"; payload: unknown }
+);
 
 async function routeMessage(license: License, message: IncomingMessage): Promise<HandlerResult> {
   switch (message.type) {
@@ -292,6 +305,19 @@ export function attachIngressWebSocket(server: Server) {
             return;
           }
 
+          if (
+            message.requestId !== undefined
+            && (
+              typeof message.requestId !== "string"
+              || message.requestId.length < 26
+              || message.requestId.length > 80
+              || !/^[a-f0-9]{24}-[a-z0-9]+$/.test(message.requestId)
+            )
+          ) {
+            ws.send(JSON.stringify({ type: "error", error: "invalid_request_id", for: message.type }));
+            return;
+          }
+
           // Evidence messages draw from their own dedicated bucket (see EVIDENCE_RATE_* above);
           // everything else uses the shared per-socket bucket, unchanged.
           const now = Date.now();
@@ -313,11 +339,20 @@ export function attachIngressWebSocket(server: Server) {
 
           const result = await routeMessage(license, message);
           if (result.ok) {
-            ws.send(JSON.stringify({ type: `${message.type}:ack`, ...(result.data ? { data: result.data } : {}) }));
+            ws.send(JSON.stringify({
+              type: `${message.type}:ack`,
+              ...(message.requestId ? { requestId: message.requestId } : {}),
+              ...(result.data ? { data: result.data } : {}),
+            }));
             return;
           }
 
-          ws.send(JSON.stringify({ type: "error", error: result.error, for: message.type }));
+          ws.send(JSON.stringify({
+            type: "error",
+            error: result.error,
+            for: message.type,
+            ...(message.requestId ? { requestId: message.requestId } : {}),
+          }));
 
           if (isTamperError(result.error)) {
             // Only codes backed by an unambiguous tamper signal belong here. Unsupported message

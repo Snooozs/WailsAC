@@ -590,6 +590,7 @@ describe("Anti-Crack - resource integrity report", () => {
   const transportV2Contents = {
     ...contents,
     "stuff/client/client.lua": "client",
+    "web/ui.html": "html",
     "web/ui.js": "ui",
   };
   const transportV2Files = Object.entries(transportV2Contents).map(([path, content]) => ({
@@ -645,7 +646,7 @@ describe("Anti-Crack - resource integrity report", () => {
     expect(dbMock.license.update).not.toHaveBeenCalled();
   });
 
-  it("verifies all five transport-v2 runtime files for version 0.2.0", async () => {
+  it("verifies all six transport-v2 runtime files for version 0.2.0", async () => {
     dbMock.version.findUnique.mockResolvedValue({ bundle: { files: transportV2BundleFiles } });
     const result = await handleReportIntegrity(fakeLicense, {
       version: "0.2.0",
@@ -666,7 +667,7 @@ describe("Anti-Crack - resource integrity report", () => {
       data: {
         isBanned: true,
         banReason:
-          "Anti-Crack: integrity check failed: stuff/client/client.lua, web/ui.js",
+          "Anti-Crack: integrity check failed: stuff/client/client.lua, web/ui.html, web/ui.js",
       },
     });
   });

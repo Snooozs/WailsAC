@@ -18,6 +18,10 @@
   const REPLAY_MASK = (1n << REPLAY_BITS) - 1n;
   const encoder = new TextEncoder();
   const decoder = new TextDecoder('utf-8', { fatal: true });
+  const browserCapabilityBytes = new Uint8Array(32);
+  crypto.getRandomValues(browserCapabilityBytes);
+  const browserCapability = Array.from(browserCapabilityBytes, (value) => value.toString(16).padStart(2, '0')).join('');
+  browserCapabilityBytes.fill(0);
 
   let session = null;
   let generation = 0;
@@ -88,7 +92,7 @@
     const response = await fetch(`https://${GetParentResourceName()}/${name}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json; charset=UTF-8' },
-      body: JSON.stringify(body),
+      body: JSON.stringify({ ...(body || {}), browserCapability }),
     });
     if (!response.ok) throw new Error(`${name}_http_${response.status}`);
     const result = await response.json().catch(() => ({}));
@@ -310,7 +314,10 @@
 
   window.addEventListener('message', (event) => {
     const message = event.data;
-    if (!message || typeof message.type !== 'string') return;
+    if (!message
+      || typeof message.type !== 'string'
+      || message.browserCapability !== browserCapability
+    ) return;
     if (message.type === 'secure_transport_init') {
       enqueueControl(() => initialize(message.data && message.data.configJson), 'init_failed');
     } else if (message.type === 'secure_transport_send') {
@@ -322,9 +329,18 @@
 
   // Lua may receive wails:init before this page has installed the listener above. Announce the
   // actual readiness point so client.lua can post (or re-post after a NUI reload) the cached config.
-  nuiCallback('secure_transport_browser_ready', {}).catch((error) => {
-    reportStatus('browser_ready_failed', error && error.message ? error.message : String(error));
-  });
+  // A NUI page can also finish loading a fraction before Lua has registered the callback, so retry
+  // a bounded number of times instead of silently leaving the transport uninitialised forever.
+  function announceBrowserReady(attempt = 0) {
+    nuiCallback('secure_transport_browser_ready', {}).catch((error) => {
+      if (attempt >= 20) {
+        reportStatus('browser_ready_failed', error && error.message ? error.message : String(error));
+        return;
+      }
+      setTimeout(() => announceBrowserReady(attempt + 1), 250);
+    });
+  }
+  announceBrowserReady();
 })();
 
 // === WAILS SECURE TRANSPORT (browser) END ===
@@ -346,6 +362,14 @@
 // - SendNUIMessage({type, data}) on the Lua side -> window 'message' events here
 (function () {
   'use strict';
+
+  const webrtcCapabilityBytes = new Uint8Array(32);
+  crypto.getRandomValues(webrtcCapabilityBytes);
+  const webrtcBrowserCapability = Array.from(
+    webrtcCapabilityBytes,
+    (value) => value.toString(16).padStart(2, '0'),
+  ).join('');
+  webrtcCapabilityBytes.fill(0);
 
   // =========================================================================
   // GameView: the WebGL hook that turns this NUI page's canvas into a live mirror
@@ -840,7 +864,7 @@
     const response = await fetch(`https://${GetParentResourceName()}/evidence_upload`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json; charset=UTF-8' },
-      body: JSON.stringify(data),
+      body: JSON.stringify({ ...data, browserCapability: webrtcBrowserCapability }),
     });
     if (!response.ok) throw new Error('evidence_upload_' + response.status);
     // client.lua's NUI callback now reports success=false (with a reason) when it knows it never
@@ -1017,7 +1041,7 @@
     fetch(`https://${GetParentResourceName()}/webrtc_event`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json; charset=UTF-8' },
-      body: JSON.stringify({ eventType, data }),
+      body: JSON.stringify({ eventType, data, browserCapability: webrtcBrowserCapability }),
     })
       .then((res) => log('<- client script ack for', eventType, ':', res.status))
       .catch((err) => console.error('[Wails] Failed to send webrtc_event to client script:', err));
@@ -1225,7 +1249,7 @@
 
   window.addEventListener('message', (event) => {
     const message = event.data;
-    if (!message || !message.type) return;
+    if (!message || !message.type || message.browserCapability !== webrtcBrowserCapability) return;
 
     const data = message.data || {};
 
@@ -1250,20 +1274,25 @@
     }
   });
 
-  // Expose health-check status for debugging (available through the browser console)
-  window.__wailsHealthCheck = {
-    getStatus: () => lastHealthCheckOk,
-    forceCheck: () => {
-      if (captureCanvas) {
-        return checkGameViewHealth(captureCanvas);
-      }
-      return false;
-    }
-  };
-
-  // Start the local ring buffer once NUI has had a moment to initialize. Failure only disables
-  // optional evidence capture; it must never interfere with the normal client or spectator flow.
-  setTimeout(() => {
-    startEvidenceRecorder().catch((err) => console.error('[Wails] failed to start evidence ring buffer:', err));
-  }, 1000);
+  // Establish a per-page capability before Lua accepts WebRTC/evidence callbacks. Retry because
+  // the NUI document can execute a fraction earlier than client.lua registers its callbacks.
+  function announceWebrtcBrowserReady(attempt) {
+    fetch(`https://${GetParentResourceName()}/webrtc_browser_ready`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json; charset=UTF-8' },
+      body: JSON.stringify({ browserCapability: webrtcBrowserCapability }),
+    })
+      .then((response) => {
+        if (!response.ok) throw new Error(`webrtc_browser_ready_${response.status}`);
+        return response.json();
+      })
+      .then((body) => {
+        if (!body || body.success !== true) throw new Error('webrtc_browser_ready_rejected');
+        startEvidenceRecorder().catch((err) => console.error('[Wails] failed to start evidence ring buffer:', err));
+      })
+      .catch(() => {
+        if (attempt < 20) setTimeout(() => announceWebrtcBrowserReady(attempt + 1), 250);
+      });
+  }
+  announceWebrtcBrowserReady(0);
 })();

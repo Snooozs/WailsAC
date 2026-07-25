@@ -78,6 +78,15 @@ function hexToBytesJs(hex) {
 function macWithLua(polyBlock, otk, message) {
   const script = `
 local LPH_JIT_MAX = function(fn) return fn end
+-- client.lua snapshots these helpers at bootstrap.  The extracted production
+-- Poly1305 block deliberately uses those locals rather than the live libraries,
+-- so supply equivalent immutable bindings in this isolated Lua VM.
+local trustedTableConcat = table.concat
+local trustedStringSub = string.sub
+local trustedStringByte = string.byte
+local trustedStringChar = string.char
+local trustedMathFloor = math.floor
+local trustedMathMin = math.min
 ${polyBlock}
 local function bytesToHexOut(s)
     local parts = {}
