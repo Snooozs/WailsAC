@@ -60,6 +60,8 @@ local heartbeatKeyBatches = {} -- [playerSrc] = { keys = {[i]=raw 32-byte one-ti
 local heartbeatCounters = {} -- [playerSrc] = last accepted strictly-increasing heartbeat counter
 local heartbeatLastSeenAt = {} -- [playerSrc] = os.time()*1000 of the last accepted heartbeat
 local heartbeatMissPending = {} -- [playerSrc] = the heartbeatLastSeenAt value seen the first time it crossed the miss threshold - confirms on the next check pass before kicking, see the miss-check loop
+local receivedDetectionReportIds = {} -- [playerSrc] = { ids = {[reportId]=true}, order = {reportId...} } for heartbeat report-block witnesses
+local MAX_RECEIVED_DETECTION_REPORT_IDS = 64
 -- The authenticated WebRTC probe state remains reserved for the Panel-side diagnostic stream
 -- protocol. It is deliberately NOT opened from the heartbeat timeout path anymore: waiting for a
 -- brand-new browser negotiation would violate the 7-9 second containment deadline. A missing
@@ -2079,6 +2081,7 @@ AddEventHandler('playerDropped', function()
     heartbeatCounters[src] = nil
     heartbeatLastSeenAt[src] = nil
     heartbeatMissPending[src] = nil
+    receivedDetectionReportIds[src] = nil
     heartbeatWebrtcProbes[src] = nil
     crossChannelLiveness[src] = nil
     local pendingCapture = pendingEvidenceCaptures[src]
@@ -2626,6 +2629,71 @@ local function handleHeartbeatKeyRequest(src)
     sendSecureControl(src, 'heartbeat_key_batch', { keys = hexArray })
 end
 
+local function normalizeDetectionReportId(reportId)
+    if type(reportId) ~= 'string' or #reportId == 0 or #reportId > 20 or reportId:find('%D') then
+        return nil
+    end
+    return reportId
+end
+
+local function markReceivedDetectionReportId(src, reportId)
+    reportId = normalizeDetectionReportId(reportId)
+    if not reportId then return nil end
+
+    local state = receivedDetectionReportIds[src]
+    if not state then
+        state = { ids = {}, order = {} }
+        receivedDetectionReportIds[src] = state
+    end
+    if not state.ids[reportId] then
+        state.ids[reportId] = true
+        state.order[#state.order + 1] = reportId
+        while #state.order > MAX_RECEIVED_DETECTION_REPORT_IDS do
+            local removed = table.remove(state.order, 1)
+            if removed then state.ids[removed] = nil end
+        end
+    end
+
+    return reportId
+end
+
+local function hasReceivedDetectionReportId(src, reportId)
+    reportId = normalizeDetectionReportId(reportId)
+    local state = reportId and receivedDetectionReportIds[src] or nil
+    return state ~= nil and state.ids[reportId] == true
+end
+
+local function handleHeartbeatDetectionReportWitness(src, reportWitness)
+    if reportWitness == '-' then return true end
+    if type(reportWitness) ~= 'string' or #reportWitness > 180 then
+        reportAndBanPlayer(src, 'AntiCheatTamper', 'Malformed heartbeat detection-report witness', true)
+        return false
+    end
+
+    local reportId, detectionType, reason = reportWitness:match('^(%d+),([^,]+),([^,]*)$')
+    if not reportId
+        or #reportId > 20
+        or #detectionType > 64
+        or #reason > 128
+    then
+        reportAndBanPlayer(src, 'AntiCheatTamper', 'Malformed heartbeat detection-report witness', true)
+        return false
+    end
+
+    if not hasReceivedDetectionReportId(src, reportId) then
+        local reasonText = reason ~= '' and reason or 'no-reason'
+        reportAndBanPlayer(
+            src,
+            'AntiCheatTamper',
+            ('Client detection report was raised locally but did not reach the server: %s (%s)'):format(detectionType, reasonText),
+            true
+        )
+        return false
+    end
+
+    return true
+end
+
 RegisterNetEvent('machmaldieseseinedingoderso')
 AddEventHandler('machmaldieseseinedingoderso', function(plaintext, tag)
     local src = source
@@ -2634,16 +2702,22 @@ AddEventHandler('machmaldieseseinedingoderso', function(plaintext, tag)
     if not sessionTokens[src] then return end
     if not allowRequest(src, 'heartbeat') then return end
 
-    if type(plaintext) ~= 'string' or #plaintext == 0 or #plaintext > 256 or type(tag) ~= 'string' or #tag ~= 16 then
+    if type(plaintext) ~= 'string' or #plaintext == 0 or #plaintext > 512 or type(tag) ~= 'string' or #tag ~= 16 then
         reportAndBanPlayer(src, 'AntiCheatTamper', 'Malformed client heartbeat packet', true)
         return
     end
 
-    -- "<counter>:<tamperCount>:<firstFinding>". The signed first finding is needed because the
-    -- heartbeat can arrive before the static aggregate tamper event; a count by itself created an
-    -- unactionable ban reason. Parse/shape-check before authentication only to select the one-time
-    -- key; nothing is trusted or acted on until the Poly1305 tag matches below.
-    local counterPart, tamperCountPart, tamperFinding = plaintext:match('^(%d+):(%d+):(.+)$')
+    -- v2: "v2|<counter>|<tamperCount>|<firstFinding>|<oldestPendingReportWitness>".
+    -- v1 fallback: "<counter>:<tamperCount>:<firstFinding>" for already-running clients during a
+    -- resource hot-reload. Parse/shape-check before authentication only to select the one-time key;
+    -- nothing is trusted or acted on until the Poly1305 tag matches below.
+    local counterPart, tamperCountPart, tamperFinding, reportWitness
+    counterPart, tamperCountPart, tamperFinding, reportWitness =
+        plaintext:match('^v2|(%d+)|(%d+)|([^|]*)|([^|]*)$')
+    if not counterPart then
+        counterPart, tamperCountPart, tamperFinding = plaintext:match('^(%d+):(%d+):(.+)$')
+        reportWitness = '-'
+    end
     local counter = tonumber(counterPart)
     local tamperCount = tonumber(tamperCountPart)
     if not counter
@@ -2652,6 +2726,8 @@ AddEventHandler('machmaldieseseinedingoderso', function(plaintext, tag)
         or tamperCount > 16
         or #tamperFinding > 160
         or tamperFinding:find('[^%w%._:,%-?]')
+        or type(reportWitness) ~= 'string'
+        or #reportWitness > 180
         or (tamperCount == 0 and tamperFinding ~= '-')
         or (tamperCount > 0 and tamperFinding == '-')
     then
@@ -2695,6 +2771,10 @@ AddEventHandler('machmaldieseseinedingoderso', function(plaintext, tag)
             'Two valid client heartbeats arrived after the authenticated live-state channel went stale',
             true
         )
+        return
+    end
+
+    if not handleHeartbeatDetectionReportWitness(src, reportWitness) then
         return
     end
 
@@ -2880,6 +2960,16 @@ local function isKnownDetectionType(detectionType)
 end
 
 local function handleSecureDetectionReport(src, body)
+    if type(body) ~= 'table' then
+        reportAndBanPlayer(src, 'AntiCheatTamper', 'Malformed encrypted detection report', true)
+        return
+    end
+
+    local reportId = markReceivedDetectionReportId(src, body.reportId)
+    if reportId then
+        sendSecureControl(src, 'detection_report_ack', { reportId = reportId })
+    end
+
     local detectionType = body.detectionType
     local reason = body.reason
     if not allowRequest(src, 'detection') then

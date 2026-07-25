@@ -392,10 +392,44 @@ end
 -- published through the convenience Wails.Native view. Exposing them there would give injected Lua
 -- a second route around the guarded public event/NUI APIs after those globals had been wrapped.
 local PRIVATE_NATIVE_KEYS = {
+    -- Trust-boundary APIs: Wails uses private capability-wrapped locals instead.
+    TriggerServerEvent = true,
+    TriggerLatentServerEvent = true,
+    TriggerEvent = true,
+    RegisterNetEvent = true,
+    AddEventHandler = true,
+    RegisterNUICallback = true,
+    SendNUIMessage = true,
+    CancelEvent = true,
     TriggerEventInternal = true,
     TriggerServerEventInternal = true,
     TriggerLatentServerEventInternal = true,
     RegisterResourceAsEventHandler = true,
+
+    -- Raw runtime/introspection/loader surfaces are useful internally, but publishing them through
+    -- Wails.Native gives injected Lua a cleaner post-boot foothold than the guarded globals do.
+    Citizen = true,
+    debug = true,
+    io = true,
+    os = true,
+    package = true,
+    coroutine = true,
+    rawget = true,
+    rawset = true,
+    setmetatable = true,
+    getmetatable = true,
+    collectgarbage = true,
+    require = true,
+    module = true,
+    dofile = true,
+    load = true,
+    loadfile = true,
+    loadstring = true,
+    dostring = true,
+    getregistry = true,
+    newproxy = true,
+    DuplicateFunctionReference = true,
+    CreateThreadOld = true,
 }
 
 local function readonlyPublicNativePairs(source)
@@ -473,8 +507,11 @@ local PROTECTED_DYNAMIC_FUNCTION_NAMES = {
     'GetPlayerInvincible_2', 'GetEntityProofs', 'GetUsingnightvision', 'GetEntityHeightAboveGround',
     'GetSelectedPedWeapon', 'RemoveWeaponFromPed', 'GetWeaponDamage', 'HasEntityClearLosToEntity',
     'GetEntitySpeed', 'GetAmmoInPedWeapon', 'IsPedInAnyVehicle', 'GetEntityHealth', 'GetPedArmour',
+    'GetEntityMatrix', 'GetFinalRenderedCamCoord', 'GetFollowPedCamViewMode',
+    'GetEntityCollisionDisabled',
     'IsPedFalling', 'IsPedRagdoll', 'IsPedRunning', 'IsPedSprinting', 'IsPedStrafing', 'IsPedWalking',
     'IsPedStopped', 'IsPedSwimming', 'IsPedSwimmingUnderWater', 'IsPedDiving', 'IsPedClimbing',
+    'IsPlayerClimbing', 'IsEntityInAir', 'IsPedRunningRagdollTask', 'IsEntityInWater',
     'IsPedVaulting', 'IsPedOnFoot', 'IsPedOnVehicle', 'IsPedInParachuteFreeFall',
     'IsPedInFlyingVehicle', 'IsPedDucking', 'IsPedGettingUp', 'IsPedGettingIntoAVehicle',
     'IsPedShooting', 'IsPedReloading', 'IsPedInMeleeCombat', 'IsPedDoingDriveby',
@@ -791,10 +828,17 @@ end
 
 local MAX_LATCHED_TAMPER_FINDINGS = 16
 local MAX_HEARTBEAT_TAMPER_REASON_LENGTH = 160
+local MAX_HEARTBEAT_DETECTION_TYPE_LENGTH = 48
+local MAX_HEARTBEAT_DETECTION_REASON_LENGTH = 96
+local MAX_PENDING_DETECTION_REPORTS = 8
+local DETECTION_REPORT_HEARTBEAT_GRACE_MS = 3000
 local latchedTamperFindings = {}
 local latchedTamperSet = {}
 local pendingTamperFindings = {}
 local pendingTamperSet = {}
+local pendingDetectionReports = {}
+local pendingDetectionReportSet = {}
+local pendingDetectionReportSequence = 0
 
 reportTamper = function(context, key)
     local contextOk, contextText = Trusted.pcall(Trusted.tostring, context)
@@ -908,14 +952,64 @@ end
 -- for incident response (and made an investigation of a join-time false ban impossible), so send
 -- the first exact finding too. Keep a strictly bounded, protocol-safe alphabet because this string
 -- is parsed before MAC verification on the server; the MAC still authenticates the final payload.
+local function sanitizeHeartbeatField(value, maxLength, allowComma)
+    local ok, text = Trusted.pcall(Trusted.tostring, value)
+    if not ok then text = 'unknown' end
+    local disallowedPattern = allowComma and '[^%w%._:,%-%?]' or '[^%w%._:%-%?]'
+    text = Trusted.string.gsub(text, disallowedPattern, '?')
+    if #text > maxLength then
+        text = Trusted.string.sub(text, 1, maxLength)
+    end
+    return text ~= '' and text or 'unknown'
+end
+
 local function heartbeatTamperReason()
     if #latchedTamperFindings == 0 then return '-' end
-    local reason = Trusted.tostring(latchedTamperFindings[1] or 'unknown')
-    reason = Trusted.string.gsub(reason, '[^%w%._:,%-]', '?')
-    if #reason > MAX_HEARTBEAT_TAMPER_REASON_LENGTH then
-        reason = Trusted.string.sub(reason, 1, MAX_HEARTBEAT_TAMPER_REASON_LENGTH)
+    return sanitizeHeartbeatField(latchedTamperFindings[1] or 'unknown', MAX_HEARTBEAT_TAMPER_REASON_LENGTH, true)
+end
+
+local function notePendingDetectionReport(detectionType, reason)
+    pendingDetectionReportSequence = pendingDetectionReportSequence + 1
+    local reportId = Trusted.tostring(pendingDetectionReportSequence)
+    local typeText = sanitizeHeartbeatField(detectionType or 'unknown', MAX_HEARTBEAT_DETECTION_TYPE_LENGTH, false)
+    local reasonText = sanitizeHeartbeatField(reason or '', MAX_HEARTBEAT_DETECTION_REASON_LENGTH, false)
+
+    if #pendingDetectionReports >= MAX_PENDING_DETECTION_REPORTS then
+        local removed = Trusted.table.remove(pendingDetectionReports, 1)
+        if removed and removed.id then pendingDetectionReportSet[removed.id] = nil end
     end
-    return reason ~= '' and reason or 'unknown'
+
+    local entry = {
+        id = reportId,
+        createdAt = readClientTimer(),
+        witness = reportId .. ',' .. typeText .. ',' .. reasonText,
+    }
+    pendingDetectionReportSet[reportId] = entry
+    pendingDetectionReports[#pendingDetectionReports + 1] = entry
+    return reportId
+end
+
+local function clearPendingDetectionReport(reportId)
+    if Trusted.type(reportId) ~= 'string' or not pendingDetectionReportSet[reportId] then return end
+    pendingDetectionReportSet[reportId] = nil
+    for i = #pendingDetectionReports, 1, -1 do
+        local entry = pendingDetectionReports[i]
+        if entry and entry.id == reportId then
+            Trusted.table.remove(pendingDetectionReports, i)
+            break
+        end
+    end
+end
+
+local function heartbeatDetectionReportWitness()
+    local now = readClientTimer()
+    for i = 1, #pendingDetectionReports do
+        local entry = pendingDetectionReports[i]
+        if entry and now - (entry.createdAt or now) >= DETECTION_REPORT_HEARTBEAT_GRACE_MS then
+            return entry.witness
+        end
+    end
+    return '-'
 end
 if preexistingWailsValue ~= nil then reportTamper('bootstrap-global', 'preexisting-Wails') end
 
@@ -2033,6 +2127,16 @@ local function initNativeExecValidation()
         'GiveWeaponToPed', 'AddAmmoToPed', 'SetPedInfiniteAmmo', 'SetRunSprintMultiplierForPlayer',
         'SetPedMoveRateOverride', 'SetEntityVelocity', 'ApplyForceToEntity',
         'SetVehicleCheatPowerIncrease', 'NetworkSetInSpectatorMode', 'SetNightvision', 'AddExplosion',
+        -- Same class, second pass: common movement/collision, weapon/ammo and vehicle-state setters
+        -- that a same-environment executor would otherwise be able to call by name from Wails.
+        'SetEntityCollision', 'SetEntityCompletelyDisableCollision', 'SetEntityNoCollisionEntity',
+        'FreezeEntityPosition', 'SetEntityAlpha', 'ResetEntityAlpha',
+        'SetPedArmour', 'SetPedMaxHealth', 'SetEntityMaxHealth', 'SetPedCanRagdoll',
+        'SetPedConfigFlag', 'SetPedSuffersCriticalHits', 'SetCurrentPedWeapon',
+        'GiveDelayedWeaponToPed', 'RemoveAllPedWeapons', 'SetPedAmmo', 'SetAmmoInClip',
+        'ModifyVehicleTopSpeed', 'SetVehicleEnginePowerMultiplier', 'SetVehicleEngineTorqueMultiplier',
+        'SetVehicleFixed', 'SetVehicleEngineHealth', 'SetVehicleBodyHealth', 'SetVehicleUndriveable',
+        'NetworkResurrectLocalPlayer', 'ResurrectPed', 'ClearPedTasksImmediately',
     }
     for i = 1, #PROTECTED_EXEC_NATIVES do
         protectNative(PROTECTED_EXEC_NATIVES[i])
@@ -2473,6 +2577,30 @@ local internalAddEventHandler = nativeSnapshot.AddEventHandler
 local internalRegisterNUICallback = nativeSnapshot.RegisterNUICallback
 local internalSendNUIMessage = nativeSnapshot.SendNUIMessage
 
+local function isAuthoritativeServerEvent(eventName)
+    if Trusted.rawget(globalEnvironment, 'source') ~= 65535 then
+        if reportTamper then reportTamper('server-event-source', eventName) end
+        return false
+    end
+
+    local getInvokingResource = protectedDynamicFunctions.GetInvokingResource
+    if Trusted.type(getInvokingResource) == 'function' then
+        local invokingOk, invokingResource = Trusted.pcall(getInvokingResource)
+        if not invokingOk then
+            if reportTamper then reportTamper('server-event-invoker', 'error:' .. Trusted.tostring(eventName)) end
+            return false
+        end
+        if invokingResource ~= nil and invokingResource ~= false then
+            if reportTamper then
+                reportTamper('server-event-invoker', Trusted.tostring(eventName) .. ':' .. Trusted.tostring(invokingResource))
+            end
+            return false
+        end
+    end
+
+    return true
+end
+
 -- ----------------------------------------------------------------------------
 -- [2/3] Client main — session token + detection config + report/enabled helpers.
 -- ----------------------------------------------------------------------------
@@ -2496,6 +2624,20 @@ local function updateDetectionConfigBaseline(config)
     for key, value in Trusted.next, config do snapshot[key] = value end
     trustedDetectionConfig = config
     trustedDetectionConfigSnapshot = snapshot
+end
+
+local function sanitizeDetectionConfig(config)
+    if Trusted.type(config) ~= 'table' then return nil end
+    local clean = {}
+    local count = 0
+    for key, value in Trusted.next, config do
+        if Trusted.type(key) ~= 'string' or #key < 1 or #key > 64 then return nil end
+        if value ~= true and value ~= false then return nil end
+        count = count + 1
+        if count > 128 then return nil end
+        clean[key] = value
+    end
+    return clean
 end
 
 local function makeReadonlyConfigView(source)
@@ -2574,7 +2716,7 @@ end
 local trustedSecureSend = secureSend -- separate upvalue cell for closure-integrity repair
 
 -- ----------------------------------------------------------------------------
--- Raw-hash cross-check for a small set of simple, well-understood Ped-typed integer-returning
+-- Raw-hash cross-check for a small set of simple, well-understood Ped-typed getter natives
 -- natives (2026-07-25, user request following a real incident where CreateThread/Wait were hooked
 -- pre-boot with zero signal - see the client.lua invoker/watchdog changes earlier the same day).
 -- Compares the NAMED native (what a normal detection would call, kept in sync with the live global
@@ -2586,14 +2728,12 @@ local trustedSecureSend = secureSend -- separate upvalue cell for closure-integr
 -- matter whether the hook was installed before or after this file's own boot, since it never
 -- compares against a stored baseline at all, only against the engine's own answer right now.
 --
--- Hashes are taken directly from FXServer's own real native bindings (grepped
--- citizen/scripting/v8/natives_server.js on the actual local FXServer install for the exact
--- (hashHigh, hashLow) pair each native invokes internally - hashHigh is 0 for all three, so the
--- combined 64-bit value is just hashLow), not guessed from memory. The single-hash-argument calling
--- convention (as opposed to the JS binding's split hashHigh/hashLow pair) is confirmed against a
--- real, working raw InvokeNative call in the pre-rewrite project (Wails/stuff/client/main.lua:
--- `Citizen.InvokeNative(0xEB6891F03362FB12)`), and Citizen.ResultAsInteger existing specifically for
--- this purpose is confirmed in this project's own real natives_loader.lua.
+-- IMPORTANT: the raw call runs in the CLIENT Lua VM, so these must be the original GTA V
+-- 64-bit native hashes, not the short CFX/server-binding hashes from natives_server.js. The latter
+-- resolve for named wrappers but return zero/false when sent through this client raw path (the live
+-- diagnostic exposed exactly that mistake). CFX-only natives such as NetworkGetEntityOwner and
+-- NetworkGetFirstEntityOwner are intentionally excluded: they have no corresponding GTA 64-bit
+-- hash that can be used as an independent client raw call.
 --
 -- Deliberately LOG-ONLY for now, not wired into reportTamper or any ban path: the exact Lua calling
 -- convention for a GETTER native's result-type marker has never been exercised against a real
@@ -2613,22 +2753,17 @@ local trustedSecureSend = secureSend -- separate upvalue cell for closure-integr
 -- fewer native calls per unit time than the original, not 18x, but visibly less "every 5 seconds").
 --
 -- Expanded 2026-07-25 from 3 to 14 targets (user request: "wir brauchen die gleiche prot für alle"),
--- covering every PROTECTED_DYNAMIC_FUNCTION_NAMES entry with BOTH a real, verified hash AND a
--- single plain Entity/Ped-handle argument - kept deliberately to that shape (no Player-typed args
--- needing _ts() string conversion, no multi-argument natives) to avoid a fifth calling-convention
--- bug in the same class as the previous ones today. Hashes and result-marker types were grepped
--- from citizen/scripting/v8/natives_server.js on the real local FXServer install, exactly like the
--- original 3 - NOT guessed. The large majority of PROTECTED_DYNAMIC_FUNCTION_NAMES (the IsPedX
--- animation/state booleans, IsControlPressed, GetGameplayCamRot, etc.) are genuinely client-only and
--- have no server-side JS binding to verify against with this same technique - they are simply not
--- included here rather than guessed, and PROTECTED_EXEC_NATIVES (mostly setters Wails never calls)
--- isn't a good fit for cross-checking at all: there's no "current value" a setter call could
--- disagree with a raw invoke about the way a getter's return value can.
+-- Expanded 2026-07-25 from 3 to the currently verified GTA-client targets. Natives with an extra
+-- optional argument carry `secondArgument` below so the raw call has the same argument shape as the
+-- named wrapper (GetEntityCoords and IsPedInAnyVehicle both have a second BOOL parameter). The
+-- remaining client-only or setter natives are deliberately not included: a raw getter comparison
+-- is only useful when both sides are known to address the same engine function.
 --
--- Type-aware: `result` picks which Citizen.ResultAsX()/ReturnResultAnyway() marker the raw call
--- needs and how the two values get compared (exact for int/bool, small-epsilon for float/vector -
--- two reads of the same frame's state should be identical, but floats always deserve a tolerance
--- rather than a brittle `==`).
+-- Type-aware: `result` describes how the two returned values get compared (exact for integers,
+-- logical equivalence for booleans, small-epsilon for float/vector). The raw call uses the same
+-- marker order as Cfx's generated Lua native wrappers: `hash, ped, _r, _ri/_rf/_rv`, where `_r`
+-- is ReturnResultAnyway() and the typed marker follows it. Omitting `_r` made InvokeNative return
+-- false on the live FXServer; passing only the typed marker made it return zero values.
 local nativeCrossCheckConfig = {
     -- Re-armed 2026-07-25 (was disabled after the 0.12ms/5s performance complaint, redesigned to
     -- 1 native/15s in the meantime - see this table's own history further down). User explicitly
@@ -2637,20 +2772,18 @@ local nativeCrossCheckConfig = {
     enabled = true,
     intervalMs = 15000,
     targets = {
-        { name = 'GetEntityHealth', hash = 0x8E3222B7, result = 'int' },
-        { name = 'GetPedArmour', hash = 0x2CE311A7, result = 'int' },
-        { name = 'GetSelectedPedWeapon', hash = 0xD240123E, result = 'int' },
-        { name = 'GetEntityModel', hash = 0xDAFCB3EC, result = 'int' },
-        { name = 'NetworkGetEntityOwner', hash = 0x526FEE31, result = 'int' },
-        { name = 'NetworkGetFirstEntityOwner', hash = 0x1E546224, result = 'int' },
-        { name = 'GetEntitySpeed', hash = 0x9E1E4798, result = 'float' },
-        { name = 'GetEntityVelocity', hash = 0xC14C9B6B, result = 'vector' },
-        { name = 'GetEntityCoords', hash = 0x1647F1CB, result = 'vector' },
-        { name = 'DoesEntityExist', hash = 0x3AC90869, result = 'bool' },
-        { name = 'IsPedInAnyVehicle', hash = 0x3B0171EE, result = 'bool' },
-        { name = 'IsPedRagdoll', hash = 0xC833BBE1, result = 'bool' },
-        { name = 'IsPedStrafing', hash = 0xEFEED13C, result = 'bool' },
-        { name = 'IsPedOnMount', hash = 0x43103006, result = 'bool' },
+        { name = 'GetEntityHealth', hash = 0xEEF059FAD016D209, result = 'int' },
+        { name = 'GetPedArmour', hash = 0x9483AF821605B1D8, result = 'int' },
+        { name = 'GetSelectedPedWeapon', hash = 0x0A6DB4965674D243, result = 'hash' },
+        { name = 'GetEntityModel', hash = 0x9F47B058362C84B5, result = 'hash' },
+        { name = 'GetEntitySpeed', hash = 0xD5037BA82E12416F, result = 'float' },
+        { name = 'GetEntityVelocity', hash = 0x4805D2B1D8CF94A9, result = 'vector' },
+        { name = 'GetEntityCoords', hash = 0x3FEF770D40960D5A, result = 'vector', secondArgument = false },
+        { name = 'DoesEntityExist', hash = 0x7239B21A38F536BA, result = 'bool' },
+        { name = 'IsPedInAnyVehicle', hash = 0x997ABD671D25CA0B, result = 'bool', secondArgument = false },
+        { name = 'IsPedRagdoll', hash = 0x47E4E977581C5B55, result = 'bool' },
+        { name = 'IsPedStrafing', hash = 0xE45B7F222DE47E09, result = 'bool' },
+        { name = 'IsPedOnMount', hash = 0x460BC76A0E10655E, result = 'bool' },
     },
 }
 -- nativeCrossCheckValuesMatch and its epsilon are declared INSIDE this if-block on purpose, not as
@@ -2663,49 +2796,83 @@ local nativeCrossCheckConfig = {
 -- same value added nothing.
 if nativeCrossCheckConfig.enabled
     and Trusted.type(Trusted.Citizen.InvokeNative) == 'function'
+    and Trusted.type(Trusted.Citizen.ReturnResultAnyway) == 'function'
     and Trusted.type(Trusted.Citizen.ResultAsInteger) == 'function'
+    and Trusted.type(Trusted.Citizen.ResultAsFloat) == 'function'
+    and Trusted.type(Trusted.Citizen.ResultAsVector) == 'function'
 then
     local NATIVE_CROSS_CHECK_FLOAT_EPSILON = 0.01
     local function nativeCrossCheckValuesMatch(resultType, namedValue, rawValue)
-        if resultType == 'int' or resultType == 'bool' then
+        if resultType == 'int' then
             return namedValue == rawValue
+        end
+        if resultType == 'hash' then
+            if Trusted.type(namedValue) ~= 'number' or Trusted.type(rawValue) ~= 'number' then return false end
+            -- Hash-returning wrappers may expose the same uint32 as signed or unsigned Lua numbers.
+            local modulo = 4294967296
+            return namedValue % modulo == rawValue % modulo
+        end
+        if resultType == 'bool' then
+            local function normalizeNativeBoolean(value)
+                if value == true or value == 1 then return true end
+                if value == false or value == 0 or value == nil then return false end
+                return nil
+            end
+            local namedBoolean = normalizeNativeBoolean(namedValue)
+            local rawBoolean = normalizeNativeBoolean(rawValue)
+            return namedBoolean == nil or rawBoolean == nil or namedBoolean == rawBoolean
         end
         if resultType == 'float' then
             return Trusted.type(namedValue) == 'number' and Trusted.type(rawValue) == 'number'
                 and Trusted.math.abs(namedValue - rawValue) < NATIVE_CROSS_CHECK_FLOAT_EPSILON
         end
         if resultType == 'vector' then
-            if Trusted.type(namedValue) ~= 'table' and Trusted.type(namedValue) ~= 'vector3' then return true end
-            if Trusted.type(rawValue) ~= 'table' and Trusted.type(rawValue) ~= 'vector3' then return true end
+            if Trusted.type(namedValue) ~= 'table' and Trusted.type(namedValue) ~= 'vector3' then return false end
+            if Trusted.type(rawValue) ~= 'table' and Trusted.type(rawValue) ~= 'vector3' then return false end
             local nx, ny, nz = namedValue.x, namedValue.y, namedValue.z
             local rx, ry, rz = rawValue.x, rawValue.y, rawValue.z
-            if Trusted.type(nx) ~= 'number' or Trusted.type(rx) ~= 'number' then return true end
+            if Trusted.type(nx) ~= 'number' or Trusted.type(ny) ~= 'number' or Trusted.type(nz) ~= 'number' then return false end
+            if Trusted.type(rx) ~= 'number' or Trusted.type(ry) ~= 'number' or Trusted.type(rz) ~= 'number' then return false end
             return Trusted.math.abs(nx - rx) < NATIVE_CROSS_CHECK_FLOAT_EPSILON
                 and Trusted.math.abs(ny - ry) < NATIVE_CROSS_CHECK_FLOAT_EPSILON
                 and Trusted.math.abs(nz - rz) < NATIVE_CROSS_CHECK_FLOAT_EPSILON
         end
         return true
     end
-    -- Result markers captured EXACTLY ONCE here, not re-created via marker() on every tick as the
-    -- first live version did. Real incident, 2026-07-25: the first live test mismatched on the very
-    -- first tick (GetEntityHealth named=200 raw=0 - an implausible value for a live ped, indicating
-    -- the raw path itself was broken, not that it revealed a hidden true value). Root cause: this
-    -- previously called Trusted.Citizen.ResultAsInteger()/etc. FRESH inside the loop body every
-    -- single tick. The one proven-working reference for this exact pattern -
-    -- citizen/scripting/lua/natives_loader.lua on the real local FXServer install - calls
-    -- Citizen.ResultAsInteger()/ResultAsFloat()/ResultAsVector()/ReturnResultAnyway() each EXACTLY
-    -- ONCE at file load and reuses that same returned value as a stable upvalue for every native
-    -- invocation of that return type for the rest of the process's life
-    -- (`local _i,_f,_v,_r,_ri,_rf,_rl,_s,_rv,_ro,_in,_ii,_fi = Citizen.PointerValueInt(), ...,
-    -- Citizen.ResultAsInteger(), ...`) - never called again per-call. Re-creating a fresh marker
-    -- value on every tick deviated from the only concretely evidenced working pattern without any
-    -- justification for the deviation. Matching that pattern exactly here.
+    -- These markers are process-level values in the Cfx Lua loader. Capture them once and reuse
+    -- them for every raw invocation, exactly like citizen/scripting/lua/natives_loader.lua does.
     local crossCheckResultMarkers = {
+        base = Trusted.Citizen.ReturnResultAnyway(),
         int = Trusted.Citizen.ResultAsInteger(),
         float = Trusted.Citizen.ResultAsFloat(),
         vector = Trusted.Citizen.ResultAsVector(),
-        bool = Trusted.Citizen.ReturnResultAnyway(),
     }
+    local function invokeRawCrossCheckNative(target, ped)
+        local base = crossCheckResultMarkers.base
+        local secondArgument = target.secondArgument
+        if target.result == 'int' or target.result == 'hash' then
+            if secondArgument ~= nil then
+                return Trusted.Citizen.InvokeNative(target.hash, ped, secondArgument, base, crossCheckResultMarkers.int)
+            end
+            return Trusted.Citizen.InvokeNative(target.hash, ped, base, crossCheckResultMarkers.int)
+        end
+        if target.result == 'float' then
+            if secondArgument ~= nil then
+                return Trusted.Citizen.InvokeNative(target.hash, ped, secondArgument, base, crossCheckResultMarkers.float)
+            end
+            return Trusted.Citizen.InvokeNative(target.hash, ped, base, crossCheckResultMarkers.float)
+        end
+        if target.result == 'vector' then
+            if secondArgument ~= nil then
+                return Trusted.Citizen.InvokeNative(target.hash, ped, secondArgument, base, crossCheckResultMarkers.vector)
+            end
+            return Trusted.Citizen.InvokeNative(target.hash, ped, base, crossCheckResultMarkers.vector)
+        end
+        if secondArgument ~= nil then
+            return Trusted.Citizen.InvokeNative(target.hash, ped, secondArgument, base)
+        end
+        return Trusted.Citizen.InvokeNative(target.hash, ped, base)
+    end
     Trusted.Citizen.CreateThread(function()
         local nextTargetIndex = 1
         while true do
@@ -2716,10 +2883,9 @@ then
                 local target = targets[nextTargetIndex]
                 nextTargetIndex = nextTargetIndex % #targets + 1
                 local namedFn = nativeSnapshot[target.name]
-                local marker = crossCheckResultMarkers[target.result]
-                if Trusted.type(namedFn) == 'function' and marker ~= nil then
+                if Trusted.type(namedFn) == 'function' then
                     local namedOk, namedValue = Trusted.pcall(namedFn, ped)
-                    local rawOk, rawValue = Trusted.pcall(Trusted.Citizen.InvokeNative, target.hash, ped, marker)
+                    local rawOk, rawValue = Trusted.pcall(invokeRawCrossCheckNative, target, ped)
                     if namedOk and rawOk then
                         if nativeCrossCheckValuesMatch(target.result, namedValue, rawValue) then
                             clearWeakExecutionAnomaly('native-cross-check', target.name)
@@ -2730,7 +2896,7 @@ then
                             -- calling convention. noteWeakExecutionAnomaly deliberately NOT called
                             -- here anymore - only the existing non-banning secureSend log report - so
                             -- a further miscalibration cannot reach the ban pipeline before the marker
-                            -- fix is confirmed clean against real play across all 14 targets over
+                            -- fix is confirmed clean against real play across all configured targets over
                             -- multiple ticks. Promote back to noteWeakExecutionAnomaly only after that
                             -- confirmation, not before.
                             Trusted.pcall(secureSend, 'native_cross_check', {
@@ -2854,8 +3020,7 @@ local function installTransportConfig(configJson)
                 -- RegisterNetEvent is callable from the same client context too. Only the reserved
                 -- server net id is authoritative; reject and latch local TriggerEvent/Internal
                 -- attempts before their attacker-controlled frame reaches the NUI decrypt queue.
-                if Trusted.rawget(globalEnvironment, 'source') ~= 65535 then
-                    if reportTamper then reportTamper('transport-control', 'local-event') end
+                if not isAuthoritativeServerEvent('transport-control:' .. laneName) then
                     return
                 end
                 if Trusted.type(frameJson) ~= 'string' or #frameJson > (3 * 1024 * 1024) then
@@ -3292,9 +3457,11 @@ local function ensureHeartbeatThreadStarted()
                 -- exact finding: count preserves escalation context; the reason makes a heartbeat-
                 -- first ban diagnosable even when the static aggregate event loses the race.
                 local tamperCount = #latchedTamperFindings
-                local plaintext = Trusted.tostring(heartbeatCounter)
-                    .. ':' .. Trusted.tostring(tamperCount)
-                    .. ':' .. heartbeatTamperReason()
+                local plaintext = 'v2|'
+                    .. Trusted.tostring(heartbeatCounter)
+                    .. '|' .. Trusted.tostring(tamperCount)
+                    .. '|' .. heartbeatTamperReason()
+                    .. '|' .. heartbeatDetectionReportWitness()
                 local tag = poly1305Mac(plaintext, key)
                 Trusted.pcall(zumserver, 'machmaldieseseinedingoderso', plaintext, tag)
 
@@ -3332,6 +3499,12 @@ secureControlHandlers.heartbeat_key_batch = function(data)
     return true
 end
 
+secureControlHandlers.detection_report_ack = function(data)
+    if Trusted.type(data) ~= 'table' then return false, 'invalid_detection_report_ack' end
+    clearPendingDetectionReport(data.reportId)
+    return true
+end
+
 -- Routed through Wails.Native (see invoker block above) rather than bare globals — a same-
 -- environment tamper attempt that wraps/no-ops the bare TriggerServerEvent would otherwise
 -- neuter our own reporting pipeline even with the snapshot in place.
@@ -3339,11 +3512,11 @@ internalRegisterNetEvent(internalApiCapability, 'wails:init')
 internalAddEventHandler(internalApiCapability, 'wails:init', function(token, config, transportConfigJson, heartbeatKeyBatchJson)
     -- Cfx net events are also locally triggerable. For a server -> client event the runtime sets
     -- source to the reserved net id 65535; anything else is a same-context injection attempt.
-    if Trusted.rawget(globalEnvironment, 'source') ~= 65535 then
-        if reportTamper then reportTamper('server-event-source', 'wails:init') end
+    if not isAuthoritativeServerEvent('wails:init') then
         return
     end
-    if Trusted.type(token) ~= 'string' or #token ~= 32 or Trusted.type(config) ~= 'table' then
+    local cleanConfig = sanitizeDetectionConfig(config)
+    if Trusted.type(token) ~= 'string' or #token ~= 32 or not cleanConfig then
         if reportTamper then reportTamper('client-init', 'invalid-token-or-config') end
         return
     end
@@ -3367,7 +3540,7 @@ internalAddEventHandler(internalApiCapability, 'wails:init', function(token, con
     -- Real config lands in the private local; the public slot only ever gets a fresh readonly
     -- view over it. wails:init can legitimately fire more than once (reconnect, config push),
     -- which is exactly why DetectionConfig isn't in protectedWailsSlots - see its declaration.
-    detectionConfig = config
+    detectionConfig = cleanConfig
     updateDetectionConfigBaseline(detectionConfig)
     trustedWailsTable.DetectionConfig = makeReadonlyConfigView(detectionConfig)
     trustedDetectionConfigView = trustedWailsTable.DetectionConfig
@@ -3443,7 +3616,10 @@ end)
 -- cannot touch secureSend; the debug-upvalue path is separately blocked and repaired below.
 local trustedReportBody = function(detectionType, reason)
     if not sessionToken then return end
-    secureSend('detection_report', { detectionType = detectionType, reason = reason }, 'critical')
+    local reportId = notePendingDetectionReport(detectionType, reason)
+    if not secureSend('detection_report', { reportId = reportId, detectionType = detectionType, reason = reason }, 'critical') then
+        clearPendingDetectionReport(reportId)
+    end
 end
 -- Do not use LPH_NO_UPVALUES here: Luraph only permits that macro for Lua runtimes with
 -- getfenv/setfenv, while FiveM runs Lua 5.4. These bodies are instead protected by the stable
@@ -3958,3 +4134,160 @@ secureControlHandlers.native_watch_set_enabled = function(data)
     if Trusted.type(data.enabled) ~= 'boolean' then return false, 'invalid_native_watch_state' end
     return setNativeWatchEnabled(data.enabled)
 end
+
+
+
+
+----------------------------------------------------------------
+---------------------Anti Noclip--------------------------------
+----------------------------------------------------------------
+
+
+
+
+
+
+
+
+
+--[[
+local function reportNoclip(reason)
+    Wails.Report('AntiNoclip', reason)
+end
+
+CreateThread(function()
+    local uzuinccounter = 0
+
+    while true do
+        if not Wails.IsEnabled('AntiNoclip') then
+            Wait(10000)
+        else
+            Wait(1000)
+            local ped = Wails.Native.PlayerPedId()
+            local playerId = Wails.Native.PlayerId()
+
+            local weapondamage = Wails.Native.GetWeaponDamageType(Wails.Native.GetSelectedPedWeapon(ped))
+            local vel = Wails.Native.GetEntityVelocity(ped)
+            local entitycoordsdiese = Wails.Native.GetEntityCoords(ped)
+            local universalncwarns = 0
+            local universalnctime = Wails.Native.GetGameTimer()
+
+            if Wails.Native.IsPedClimbing(ped)
+                and not Wails.Native.IsPlayerClimbing(playerId)
+                and Wails.Native.GetEntityCollisionDisabled(ped)
+                and not Wails.Native.IsPedInAnyVehicle(ped, false)
+            then
+                reportNoclip("Player tried to use Noclip (V1)")
+            end
+
+            local right, forward, up, position = Wails.Native.GetEntityMatrix(ped)
+            if entitycoordsdiese ~= position
+                and #(entitycoordsdiese - Wails.Native.GetFinalRenderedCamCoord()) == 0
+                and Wails.Native.GetFollowPedCamViewMode() ~= 0
+            then
+                reportNoclip("Player tried to use Noclip (V2)")
+            end
+
+            if not Wails.Native.IsEntityInAir(ped)
+                and Wails.Native.IsPedFalling(ped)
+                and not Wails.Native.IsPedRunningRagdollTask(ped)
+                and not Wails.Native.IsPedRagdoll(ped)
+            then
+                reportNoclip("Player tried to use Noclip (V3)")
+            end
+
+            if Wails.Native.IsPedRagdoll(ped)
+                and Wails.Native.GetEntityCollisionDisabled(ped)
+                and Wails.Native.IsPedFalling(ped)
+                and not Wails.Native.IsPedRunningRagdollTask(ped)
+            then
+                reportNoclip("Player tried to use Noclip (V4)")
+            end
+
+            if not Wails.Native.IsEntityInWater(ped) and Wails.Native.IsPedSwimming(ped) then
+                reportNoclip("Player tried to use Noclip (V5)")
+            end
+
+            if Wails.Native.IsPedFalling(ped) and not Wails.Native.GetIsTaskActive(ped, 423) then
+                reportNoclip("Player tried to use Noclip (V6)")
+            end
+
+            if Wails.Native.IsPedRagdoll(ped)
+                and Wails.Native.IsPedFalling(ped)
+                and not Wails.Native.IsPedRunningRagdollTask(ped)
+                and Wails.Native.GetEntityCollisionDisabled(ped)
+            then
+                reportNoclip("Player tried to use Noclip (V7)")
+            end
+
+            if Wails.Native.IsPedRagdoll(ped)
+                and Wails.Native.IsPedFalling(ped)
+                and not Wails.Native.IsPedRunningRagdollTask(ped)
+            then
+                reportNoclip("Player tried to use Noclip (V8)")
+            end
+
+            if Wails.Native.IsPedFalling(ped)
+                and Wails.Native.IsPedOnFoot(ped)
+                and not Wails.Native.IsPedRunningRagdollTask(ped)
+                and not Wails.Native.IsPedRagdoll(ped)
+                and vel.z == 0 and vel.y == 0 and vel.x == 0
+            then
+                reportNoclip("Player tried to use Noclip (V9)")
+            end
+
+            if not Wails.Native.IsEntityInAir(ped)
+                and Wails.Native.IsPedFalling(ped)
+                and Wails.Native.IsPedRunningRagdollTask(ped)
+                and not Wails.Native.IsPedRagdoll(ped)
+            then
+                uzuinccounter = uzuinccounter + 1
+            end
+
+            if uzuinccounter > 1 then
+                reportNoclip("Player tried to use Noclip (V11)")
+            end
+
+            if uzuinccounter > 0 then
+                Wait(30000)
+                uzuinccounter = 0
+            end
+
+            if Wails.Native.GetEntityHeightAboveGround(ped) > 5
+                and Wails.Native.IsPedOnFoot(ped)
+                and not Wails.Native.IsEntityInWater(ped)
+                and not Wails.Native.IsPedJumping(ped)
+                and not Wails.Native.IsPedFalling(ped)
+                and not Wails.Native.IsPedRagdoll(ped)
+                and not Wails.Native.IsPedRunningRagdollTask(ped)
+                and (Wails.Native.IsPedWalking(ped) or Wails.Native.IsPedRunning(ped))
+            then
+                if universalncwarns < 3 then
+                    if entitycoordsdiese then
+                        Wails.Native.SetEntityCoords(ped, entitycoordsdiese.x, entitycoordsdiese.y, entitycoordsdiese.z, false, false, false, false)
+                    end
+                    universalncwarns = universalncwarns + 1
+                    universalnctime = Wails.Native.GetGameTimer()
+                    if #(Wails.Native.GetEntityCoords(ped) - entitycoordsdiese) > 10 then
+                        reportNoclip("Player tried to use Noclip (V13)")
+                        universalncwarns = 0
+                    end
+                    if universalncwarns > 2 then
+                        reportNoclip("Player tried to use Noclip (V13)")
+                        universalncwarns = 0
+                    end
+                end
+            end
+
+            if Wails.Native.GetGameTimer() - universalnctime > 10000 then
+                universalncwarns = 0
+                universalnctime = Wails.Native.GetGameTimer()
+            end
+
+            if universalncwarns < 1 then
+                entitycoordsdiese = Wails.Native.GetEntityCoords(ped)
+            end
+        end
+    end
+end)
+]]
