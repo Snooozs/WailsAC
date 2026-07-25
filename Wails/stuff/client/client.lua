@@ -587,6 +587,18 @@ nativeSnapshot.CreateThread = trustedCreateThread
 trustedRawset(globalEnvironment, 'CreateThread', trustedCreateThread)
 if trustedType(nativeSnapshot.Citizen) == 'table' then
     trustedRawset(nativeSnapshot.Citizen, 'CreateThread', trustedCreateThread)
+    -- Wait takes no function argument (it's a plain yield/sleep primitive), so it needs no
+    -- error-catching wrap - just pin the genuine original onto the Citizen member too. The bare
+    -- global `Wait` slot was already in protectedGlobalFunctions and re-asserted every tick; this
+    -- specific member slot was not (confirmed real gap, 2026-07-25: a live incident hooked
+    -- Citizen.CreateThread/Citizen.Wait directly with zero tamper signal from Wails, because Citizen
+    -- is deliberately not deep-frozen like string/table/etc - see DEEP_FREEZE_TABLE_NAMES above -
+    -- and neither name was ever in the curated wrappedCitizenMembers set down in
+    -- initNativeExecValidation, which only covered InvokeNative/GetNative/LoadNative/the runtime
+    -- setters). This one-time pin is only the first half of the fix - see wrappedCitizenMembers.
+    -- CreateThread/.Wait registration further down for the periodic re-assertion that actually
+    -- closes the gap against a POST-boot overwrite of just this one table member.
+    trustedRawset(nativeSnapshot.Citizen, 'Wait', trustedWait)
 end
 
 -- Runtime APIs that cross a trust boundary are exposed publicly only through wrappers requiring
@@ -2096,13 +2108,21 @@ local function initNativeExecValidation()
     -- this file), so validating the CALLER's shape is the same protection the other 28 wrappers
     -- already provide for their own natives.
     --
-    -- Deliberately narrower than it sounds: only this ONE member is wrapped, not the whole Citizen
-    -- table (Citizen.Await/SetTimeout/CreateThread/etc. stay completely untouched - those ARE used
-    -- constantly, both by this file and by CitizenFX's own internals, and routing them through this
-    -- validator would be the same hot-path risk already rejected for pcall/CreateThread/load
-    -- above). Citizen itself is intentionally not deep-frozen (not in DEEP_FREEZE_TABLE_NAMES - a
-    -- dynamic FXServer framework table, same reasoning as Entity/Player/GlobalState), so this can
-    -- only ever be a targeted member wrap, never a full-table guarantee.
+    -- Deliberately narrower than it sounds: only this ONE member gets the full call-stack validator,
+    -- not the whole Citizen table (Citizen.Await/SetTimeout/etc. stay completely untouched - those
+    -- ARE used constantly, both by this file and by CitizenFX's own internals, and routing them
+    -- through this validator would be the same hot-path risk already rejected for pcall/load above).
+    -- Citizen itself is intentionally not deep-frozen (not in DEEP_FREEZE_TABLE_NAMES - a dynamic
+    -- FXServer framework table, same reasoning as Entity/Player/GlobalState), so this can only ever
+    -- be a targeted member wrap, never a full-table guarantee.
+    --
+    -- CreateThread/Wait are the one exception to "stays completely untouched" (2026-07-25, real
+    -- incident: Citizen.CreateThread/Citizen.Wait were hooked directly with zero tamper signal,
+    -- because neither the bare-global protectedGlobalFunctions watchdog nor this Citizen-member set
+    -- ever covered these two specific members). They do NOT get the heavy validateNativeCallStack
+    -- treatment either (same hot-path reasoning as above) - just cheap identity re-assertion via
+    -- wrappedCitizenMembers below, registered further down once trustedCreateThread/trustedWait
+    -- exist as upvalues.
     local function protectCitizenNative(name)
         local citizenTable = nativeSnapshot.Citizen
         if trustedType(citizenTable) ~= 'table' then return end
@@ -2129,6 +2149,17 @@ local function initNativeExecValidation()
     protectCitizenNative('InvokeNative2')
     protectCitizenNative('GetNative')
     protectCitizenNative('LoadNative')
+
+    -- Cheap identity-only re-assertion for Citizen.CreateThread/Citizen.Wait (2026-07-25, closes the
+    -- real gap described above the protectCitizenNative definition). trustedCreateThread/trustedWait
+    -- are the exact same upvalues the rest of this file already uses to spawn threads/yield - no new
+    -- wrapper is built here, this just makes the existing wrappedCitizenMembers watchdog loop below
+    -- restore Citizen's copy of them too, the same way it already restores InvokeNative/GetNative/
+    -- LoadNative/the runtime setters if their table member diverges from what was set at boot.
+    if trustedType(nativeSnapshot.Citizen) == 'table' then
+        wrappedCitizenMembers.CreateThread = trustedCreateThread
+        wrappedCitizenMembers.Wait = trustedWait
+    end
 
     -- The scheduler installs these host callbacks before any resource script starts and keeps its
     -- real routines in private locals. Wails never has a legitimate reason to replace them later.

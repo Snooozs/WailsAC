@@ -846,6 +846,34 @@ KEINE Vertrauensgrenze – der Client kennt sein eigenes Token). Die Härtung si
   und explizit zu erwarten: das ist die aggressivste Ban-Policy in diesem ganzen Projekt, jeder
   einzelne unentdeckte Bug (eigener oder User-Code) bannt ab jetzt sofort jeden Spieler, der ihn
   auslöst, ohne Toleranz. Bewusstes User-Risiko, nicht versehentlich so gebaut.
+- **`Citizen.CreateThread`/`Citizen.Wait` als Tabellen-Mitglieder ungeschützt gefunden und gefixt
+  (2026-07-25, echter Live-Vorfall: User meldete, jemand konnte die Anti-Unisolated-Executor-Detection
+  umgehen und `CreateThread`/`Wait`/vermutlich State-Bag-Zeug hooken, mit KOMPLETT null Tamper-Signal
+  von Wails).** Root Cause verifiziert: `Citizen` ist bewusst nicht deep-frozen (dynamische
+  FiveM-Tabelle, siehe `DEEP_FREEZE_TABLE_NAMES`-Kommentar), und die kuratierte
+  `wrappedCitizenMembers`-Watchlist (die einzige Stelle, die Citizen-MITGLIEDER überhaupt periodisch
+  wiederherstellt) enthielt bis dahin ausschließlich `InvokeNative`/`InvokeNative2`/`GetNative`/
+  `LoadNative` plus ein paar Runtime-Setter — nie `CreateThread`/`Wait`. Der generische Watchdog
+  beobachtet nur den BLOSSEN globalen Slot (`_G.CreateThread`/`_G.Wait`, über
+  `protectedGlobalFunctions`), nicht das Tabellen-Mitglied. Wer gezielt `Citizen.CreateThread`/
+  `Citizen.Wait` statt der bloßen Globals hookt, rutscht dadurch komplett am gesamten Watchdog-System
+  vorbei — erklärt exakt das gemeldete "null Signal". Mein eigener CreateThread-Fix von früher am
+  selben Tag (Script-Error-Ban-Feature) hatte das nur zur Hälfte behoben: einmaliges Pinnen von
+  `Citizen.CreateThread` bei Boot, aber nie in `wrappedCitizenMembers` eingetragen, also keine
+  periodische Wiederherstellung bei einem Post-Boot-Überschreiben - und `Citizen.Wait` gar nicht
+  angefasst. Fix: `Citizen.Wait` wird jetzt genauso wie `Citizen.CreateThread` einmalig bei Boot auf
+  die echte Referenz gepinnt (kein eigener Error-Wrapper nötig, `Wait` nimmt keine Funktion als
+  Argument entgegen), und BEIDE werden jetzt in `wrappedCitizenMembers` registriert - dieselbe
+  bestehende periodische Re-Assert-Schleife, die schon `InvokeNative` & Co. schützt, deckt sie damit
+  automatisch mit ab, ohne neue Loop-Logik. Bewusst NICHT mit dem vollen
+  `validateNativeCallStack`-Stack-Validator gewrappt (gleiche Hot-Path-Begründung wie bei `pcall`/
+  `load`, die aus demselben Grund ausgenommen sind) - nur die günstige Identitäts-Wiederherstellung.
+  **State-Bag-Teil noch unbestätigt** (User war sich selbst nicht sicher) - `GlobalState`/
+  `Entity(x).state`/`Player(x).state` sind dieselbe Klasse dynamischer, nicht eingefrorener
+  Proxy-Tabellen wie `Citizen`, plausibel derselbe strukturelle Lückentyp, aber ohne konkrete
+  Bestätigung nicht blind angefasst - bei weiteren Infos gezielt nachziehen. `npm run test:security`
+  grün, `client.lua` per fengari geparst. **Noch nicht live gegen einen erneuten Hook-Versuch
+  verifiziert.**
 - **Regressionstests:** `npm run test:security` parst beide Lua-Chunks und fixiert die Security-
   Verträge; `npm run test:transport` prüft echte WebCrypto↔Node-AES-GCM-Roundtrips, Auth-Tag-
   Manipulation, Replay-Fenster und simulierte CFX-Carrier-Bindings. Der loopback-gesicherte
