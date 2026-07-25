@@ -242,8 +242,30 @@ do
         -- normal Lua closure, but refuses every real C/runtime closure. Check that behavior on a
         -- known local closure now so the provenance pass below does not blindly trust a hostile
         -- replacement of string.dump either.
+        --
+        -- Luraph disables string.dump's FUNCTIONAL behavior in a real obfuscated build - preventing
+        -- bytecode extraction of its own protected chunk is the whole point of the tool - so requiring
+        -- a successful dump unconditionally false-positived every join on a real Luraph build
+        -- (bootstrap-compromise ban, reason "library-semantics", confirmed 2026-07-25). That is NOT a
+        -- reason to skip this check under LPH_OBFUSCATED: that global is unconditionally true in every
+        -- real customer deployment, so trusting it blindly would remove this entire layer for 100% of
+        -- production traffic - exactly where it matters most, and exactly the "just disable the check"
+        -- shortcut that reopens the hole this file exists to close.
+        --
+        -- Real fix: a successful dump with a valid bytecode header is still accepted outright (the
+        -- unobfuscated/dev case, where nothing blocks dump). If dump instead FAILS, that alone is not
+        -- fatal anymore - but it is only forgiven when string.dump itself is still provably the
+        -- genuine native primitive (debug.getinfo reports real C-function identity, the same
+        -- provenance technique isTrustedRuntimePrimitive already uses for every other primitive below),
+        -- never a Lua-level forwarding replacement. A hostile string.dump substitute still has to
+        -- forge that identity to slip through - it can no longer just rely on LPH_OBFUSCATED being set.
         local dumpOk, dumped = bootstrapPcall(string.dump, function() return true end, true)
-        return dumpOk == true and bootstrapType(dumped) == 'string' and string.byte(dumped, 1) == 27
+        if dumpOk == true then
+            return bootstrapType(dumped) == 'string' and string.byte(dumped, 1) == 27
+        end
+        local dumpInfoOk, dumpInfo = bootstrapPcall(debug.getinfo, string.dump, 'S')
+        return dumpInfoOk == true and bootstrapType(dumpInfo) == 'table' and dumpInfo.what == 'C'
+            and (dumpInfo.source == '=[C]' or dumpInfo.source == '[C]') and dumpInfo.short_src == '[C]'
     end)
     if libraryProbeOk ~= true or libraryProbePassed ~= true then
         signalBootstrapCompromise('library-semantics')

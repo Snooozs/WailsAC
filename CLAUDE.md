@@ -747,6 +747,34 @@ KEINE Vertrauensgrenze – der Client kennt sein eigenes Token). Die Härtung si
   `npm run test:security` grün, `server.lua` per fengari geparst. **Noch nicht live getestet** -
   insbesondere die MANAGE_BANS-Gate-Änderung sollte gegen einen echten Multi-Rollen-Testfall im
   Dashboard verifiziert werden, bevor sie als bestätigt gilt.
+- **False-Positive-Bootstrap-Ban unter echtem Luraph-Build gefixt (2026-07-25, User-gemeldet:
+  "Core Lua primitive 'library-semantics' was already compromised", User lehnte den ersten
+  Lösungsversuch zurecht ab).** Der `libraryProbeOk`-Block im Bootstrap-Invoker (`client.lua`, um
+  Zeile 245) rief `string.dump` auf einer frisch definierten lokalen Closure auf und erwartete
+  Erfolg, um zu bestätigen, dass `string.dump` als Provenance-Orakel für den späteren
+  `isTrustedRuntimePrimitive`-Check vertrauenswürdig ist. Echtes Luraph deaktiviert `string.dump`s
+  FUNKTIONALES Verhalten aber im obfuskierten Build (Bytecode-Extraktion der eigenen geschützten
+  Chunk zu verhindern ist der ganze Zweck des Tools) - dieser Selbsttest schlug dadurch auf jedem
+  echten Kunden-Build fehl und bannte JEDEN joinenden Spieler sofort über
+  `wails:bootstrapCompromised`, ohne dass irgendetwas manipuliert war.
+  **Erster Fix verworfen (User-Einwand, berechtigt):** ein `if LPH_OBFUSCATED then return true end`
+  hätte diese komplette Prüfung für 100% des Produktionstraffics stillgelegt - `LPH_OBFUSCATED` ist
+  in jedem echten Kunden-Build unconditional `true`, also genau die Umgebung, in der der Check am
+  meisten zählt. "Skip unter Obfuskation" ist strukturell dasselbe Loch, das diese Datei eigentlich
+  schließen soll.
+  **Echter Fix:** ein erfolgreicher Dump mit gültigem Bytecode-Header wird weiterhin direkt
+  akzeptiert (unobfuskierter Fall). Schlägt Dump stattdessen fehl, ist das allein nicht mehr fatal -
+  wird aber nur verziehen, wenn `string.dump` selbst nachweislich noch die echte native Primitive
+  ist (`debug.getinfo` meldet echte C-Funktions-Identität, dieselbe Provenance-Technik, die
+  `isTrustedRuntimePrimitive` für jede andere Primitive schon nutzt), nie ein Lua-Level-Ersatz. Eine
+  hostile `string.dump`-Ersetzung muss diese Identität weiterhin fälschen, um durchzukommen - kann
+  sich nicht mehr einfach darauf verlassen, dass `LPH_OBFUSCATED` gesetzt ist.
+  `isTrustedRuntimePrimitive` selbst brauchte keine Änderung: der verlangt nur, dass Dump bei einer
+  echten C-Primitive FEHLSCHLÄGT (gilt so oder so, ob Luraph Dump global deaktiviert hat oder
+  nicht), nie dass er irgendwo erfolgreich ist. `npm run test:security` grün, `client.lua` per
+  fengari geparst. **Noch nicht gegen einen echten frischen Luraph-Build erneut verifiziert** - der
+  Nutzer sollte nach dem nächsten Obfuskations-Durchlauf bestätigen, dass der Bootstrap-Ban
+  ausbleibt.
 - **Regressionstests:** `npm run test:security` parst beide Lua-Chunks und fixiert die Security-
   Verträge; `npm run test:transport` prüft echte WebCrypto↔Node-AES-GCM-Roundtrips, Auth-Tag-
   Manipulation, Replay-Fenster und simulierte CFX-Carrier-Bindings. Der loopback-gesicherte
