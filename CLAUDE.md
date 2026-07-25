@@ -1151,6 +1151,28 @@ KEINE Vertrauensgrenze – der Client kennt sein eigenes Token). Die Härtung si
   Upload/`Wails.Functions` bestätigt keine stille Korruption. **Noch nicht live auf dem echten
   FXServer getestet** - der bisher größte Einzel-Diff des Tages in dieser Datei (593
   Einfügungen/562 Löschungen), ein Live-Test vor endgültiger Bestätigung bleibt sinnvoll.
+- **Native-Provenance-Check und Native-Cross-Check bewusst scharf geschaltet (2026-07-25, User:
+  "warum nicht bannend? wir können doch auf dem test server testen").** Beide liefen bis dahin
+  Log-Only (s.o., aus Vorsicht nach den drei False-Bans desselben Tages) - der eigentliche Grund
+  für den Log-Only-Modus war, dass der zugrundeliegende Bug (Provenance-Check gegen absichtlich
+  gewrappte Natives; Cross-Check gegen den eigenen Stack-Validator) noch nicht bestätigt gefixt
+  war. Beide Root-Causes sind es inzwischen (Mengendifferenz-Fix bzw. Referenz-Capture-Reihenfolge-
+  Fix, s.o.), und der Test-Server ist genau die kontrollierte Umgebung, in der ein verbleibender
+  False-Ban ohne echten Kundenschaden auffliegt - der Nutzer hat das explizit gegeneinander
+  abgewogen und sich für scharf statt für einen weiteren Log-Only-Zyklus entschieden.
+  `checkNativeProvenance` ruft wieder `noteWeakExecutionAnomaly('native-provenance', name)`/
+  `clearWeakExecutionAnomaly(...)` auf (dieselbe Weak-Anomaly-Eskalation wie der Cross-Check, kein
+  Instant-Ban bei einer einzelnen Beobachtung), `nativeCrossCheckConfig.enabled` ist jetzt `true`
+  (Intervall bleibt 15s, alle 14 Natives), und der Cross-Check-Mismatch-Zweig ruft zusätzlich zum
+  bestehenden `secureSend('native_cross_check', ...)`-Log-Report jetzt ebenfalls
+  `noteWeakExecutionAnomaly('native-cross-check', target.name)` auf (Match-Fall ruft
+  `clearWeakExecutionAnomaly` - beide Kanäle bleiben parallel bestehen, der Log-Report für
+  Devlog-Sichtbarkeit, die Weak-Anomaly-Eskalation für den tatsächlichen Ban-Pfad). Verifiziert:
+  `client.lua` per fengari geparst UND kompiliert, `npm run test:security` grün. **Noch nicht live
+  auf dem Test-Server bestätigt** - das ist jetzt der nächste Schritt, für den dieser Schärfungs-
+  Schritt überhaupt gemacht wurde; ein False-Ban hier wäre nach der bisherigen Erfolgsquote des
+  Tages (4 von 4 gemeldeten Vorfällen waren echte Bugs in taggleichem neuem Code) eher
+  wahrscheinlich als ein echter Fund.
 - **Regressionstests:** `npm run test:security` parst beide Lua-Chunks und fixiert die Security-
   Verträge; `npm run test:transport` prüft echte WebCrypto↔Node-AES-GCM-Roundtrips, Auth-Tag-
   Manipulation, Replay-Fenster und simulierte CFX-Carrier-Bindings. Der loopback-gesicherte

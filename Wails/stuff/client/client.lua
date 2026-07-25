@@ -2440,6 +2440,16 @@ local function initNativeExecValidation()
             end
         end
     end
+    -- Re-armed 2026-07-25 (was log-only after the second false ban that same day - see
+    -- nativeProvenanceMismatches' own declaration comment for that history). The actual bug was
+    -- checking PROTECTED_EXEC_NATIVES entries against "must be C" when protectNative deliberately
+    -- makes them Lua wrappers by design - fixed by using the PROTECTED_DYNAMIC_FUNCTION_NAMES minus
+    -- PROTECTED_EXEC_NATIVES set difference above, not something inherent to arming this check.
+    -- User call: the test server is a controlled environment where a false positive just means "go
+    -- check the devlog and fix it", not a real customer getting banned - re-verify live there before
+    -- this same code ever reaches a real deployment. Still populates nativeProvenanceMismatches too
+    -- (not just the ban path) so a live mismatch remains visible in the devlog even before/if it
+    -- crosses the WEAK_EXECUTION_ANOMALY_THRESHOLD escalation.
     local function checkNativeProvenance()
         if not Trusted.debug.getinfo then return end
         for _, name in Trusted.ipairs(PROTECTED_NATIVE_PROVENANCE_NAMES) do
@@ -2448,8 +2458,10 @@ local function initNativeExecValidation()
                 local infoOk, info = Trusted.pcall(Trusted.debug.getinfo, fn, 'S')
                 if infoOk and Trusted.type(info) == 'table' and info.what == 'C' then
                     nativeProvenanceMismatches[name] = nil
+                    clearWeakExecutionAnomaly('native-provenance', name)
                 else
                     nativeProvenanceMismatches[name] = (nativeProvenanceMismatches[name] or 0) + 1
+                    noteWeakExecutionAnomaly('native-provenance', name)
                 end
             end
         end
@@ -2679,7 +2691,11 @@ local trustedSecureSend = secureSend -- separate upvalue cell for closure-integr
 -- two reads of the same frame's state should be identical, but floats always deserve a tolerance
 -- rather than a brittle `==`).
 local nativeCrossCheckConfig = {
-    enabled = false,
+    -- Re-armed 2026-07-25 (was disabled after the 0.12ms/5s performance complaint, redesigned to
+    -- 1 native/15s in the meantime - see this table's own history further down). User explicitly
+    -- asked why not bannend, given a false positive on the CONTROLLED TEST SERVER just means
+    -- checking the devlog, not banning a real paying customer - re-verify live there.
+    enabled = true,
     intervalMs = 15000,
     targets = {
         { name = 'GetEntityHealth', hash = 0x8E3222B7, result = 'int' },
@@ -2748,12 +2764,26 @@ then
                 if Trusted.type(namedFn) == 'function' and Trusted.type(marker) == 'function' then
                     local namedOk, namedValue = Trusted.pcall(namedFn, ped)
                     local rawOk, rawValue = Trusted.pcall(Trusted.Citizen.InvokeNative, target.hash, ped, marker())
-                    if namedOk and rawOk and not nativeCrossCheckValuesMatch(target.result, namedValue, rawValue) then
-                        Trusted.pcall(secureSend, 'native_cross_check', {
-                            native = target.name,
-                            named = Trusted.tostring(namedValue),
-                            raw = Trusted.tostring(rawValue),
-                        }, 'normal')
+                    if namedOk and rawOk then
+                        if nativeCrossCheckValuesMatch(target.result, namedValue, rawValue) then
+                            clearWeakExecutionAnomaly('native-cross-check', target.name)
+                        else
+                            -- Re-armed 2026-07-25 (was purely log-only) - same
+                            -- noteWeakExecutionAnomaly threshold as checkNativeProvenance above,
+                            -- not an instant ban: the result-marker calling convention for
+                            -- float/vector/bool natives has still never been exercised against a
+                            -- real FXServer, so a single mismatch is treated as inconclusive, not
+                            -- proof, until it repeats. User call to test this live on the
+                            -- controlled test server rather than wait for more corroboration -
+                            -- a false positive there just means checking the devlog, not banning
+                            -- a real customer.
+                            noteWeakExecutionAnomaly('native-cross-check', target.name)
+                            Trusted.pcall(secureSend, 'native_cross_check', {
+                                native = target.name,
+                                named = Trusted.tostring(namedValue),
+                                raw = Trusted.tostring(rawValue),
+                            }, 'normal')
+                        end
                     end
                 end
             end
