@@ -95,6 +95,8 @@ local HEARTBEAT_COUNTER_JUMP_SLACK = 4
 local HEARTBEAT_COUNTER_INITIAL_MAX = 8
 local HEARTBEAT_KEY_REFILL_THRESHOLD = 60
 local HEARTBEAT_KEY_REFILL_EVENT = 'wails:heartbeat:key-refill'
+local HEARTBEAT_READY_EVENT = 'wails:heartbeat:ready'
+local REQUIRED_HEARTBEAT_SUCCESSES = 3
 local crossChannelLiveness = {} -- [playerSrc] = per-session authenticated liveness history
 local CROSS_CHANNEL_REQUIRED_SUCCESSES = 2
 local CROSS_CHANNEL_LIVE_STATE_FRESHNESS_MS = 2500 -- live_state is sent every 1s; tolerate one delayed frame
@@ -125,6 +127,9 @@ end
 local function noteAcceptedHeartbeat(src, acceptedAt)
     local state = getCrossChannelLiveness(src)
     state.heartbeatTotal = state.heartbeatTotal + 1
+    if state.heartbeatTotal == REQUIRED_HEARTBEAT_SUCCESSES then
+        TriggerClientEvent(HEARTBEAT_READY_EVENT, src, state.heartbeatTotal)
+    end
     if state.heartbeatTotal >= CROSS_CHANNEL_REQUIRED_SUCCESSES then
         state.heartbeatEstablished = true
     end
@@ -3026,6 +3031,11 @@ local function isKnownDetectionType(detectionType)
     return type(detectionType) == 'string' and detectionConfig[detectionType] ~= nil
 end
 
+local function isClientDetectionReady(src)
+    local state = crossChannelLiveness[src]
+    return state ~= nil and state.heartbeatTotal >= REQUIRED_HEARTBEAT_SUCCESSES
+end
+
 local function handleSecureDetectionReport(src, body)
     if type(body) ~= 'table' then
         reportAndBanPlayer(src, 'AntiCheatTamper', 'Malformed encrypted detection report', true)
@@ -3039,6 +3049,10 @@ local function handleSecureDetectionReport(src, body)
 
     local detectionType = body.detectionType
     local reason = body.reason
+    if detectionType ~= 'AntiCheatTamper' and not isClientDetectionReady(src) then
+        logDev('ignoring detection report from ' .. src .. ': client heartbeat initialization incomplete')
+        return
+    end
     if not allowRequest(src, 'detection') then
         logDev('rate-limited detection report from ' .. src)
         return

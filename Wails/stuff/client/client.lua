@@ -521,7 +521,7 @@ local PROTECTED_DYNAMIC_FUNCTION_NAMES = {
     'GetEntitySpeed', 'GetAmmoInPedWeapon', 'IsPedInAnyVehicle', 'GetEntityHealth', 'GetPedArmour',
     'GetEntityMatrix', 'GetFinalRenderedCamCoord', 'GetFollowPedCamViewMode',
     'GetEntityCollisionDisabled',
-    'IsPedFalling', 'IsPedRagdoll', 'IsPedRunning', 'IsPedSprinting', 'IsPedStrafing', 'IsPedWalking',
+    'IsPedFalling', 'IsPedRagdoll', 'CanPedRagdoll', 'IsPedRunning', 'IsPedSprinting', 'IsPedStrafing', 'IsPedWalking',
     'IsPedStopped', 'IsPedSwimming', 'IsPedSwimmingUnderWater', 'IsPedDiving', 'IsPedClimbing',
     'IsPlayerClimbing', 'IsEntityInAir', 'IsPedRunningRagdollTask', 'IsEntityInWater',
     'IsPedVaulting', 'IsPedOnFoot', 'IsPedOnVehicle', 'IsPedInParachuteFreeFall',
@@ -851,6 +851,8 @@ local pendingTamperSet = {}
 local pendingDetectionReports = {}
 local pendingDetectionReportSet = {}
 local pendingDetectionReportSequence = 0
+local detectionReportAlreadySent = false
+local trustedDetectionReportAlreadySent = false
 local liveStateCounter = 0
 
 reportTamper = function(context, key)
@@ -2631,6 +2633,8 @@ local trustedSessionToken = nil -- separate cell used to repair debug.setupvalue
 local detectionConfig = {} -- nothing enabled until the server relays real config via wails:init
 local trustedDetectionConfig = detectionConfig
 local trustedDetectionConfigSnapshot = {}
+local clientFullyInitialized = false
+local trustedClientFullyInitialized = false
 
 local function updateDetectionConfigBaseline(config)
     local snapshot = {}
@@ -3232,6 +3236,8 @@ local HEARTBEAT_SEND_INTERVAL_MS = 2000
 -- AES/WebCrypto channel: that page is intentionally treated as a presentation/transport layer,
 -- not as a place where one-time heartbeat secrets may be exposed.
 local HEARTBEAT_KEY_REFILL_EVENT = 'wails:heartbeat:key-refill'
+local HEARTBEAT_READY_EVENT = 'wails:heartbeat:ready'
+local REQUIRED_HEARTBEAT_SUCCESSES = 3
 local heartbeatKeyBatch = {} -- [i] = raw 32-byte one-time key; index (counter - heartbeatBatchStartCounter)
 local heartbeatBatchStartCounter = 0
 local heartbeatSessionFingerprint = nil -- first key ever seen this session; nil until wails:init's first real batch
@@ -3497,6 +3503,20 @@ internalAddEventHandler(internalApiCapability, HEARTBEAT_KEY_REFILL_EVENT, funct
     end
 end)
 
+-- Gameplay detections remain disabled until the server has accepted three authenticated
+-- heartbeats for this session. The reserved source check prevents a same-context TriggerEvent
+-- from faking the ready state; Anti-Tamper infrastructure itself never uses IsEnabled.
+internalRegisterNetEvent(internalApiCapability, HEARTBEAT_READY_EVENT)
+internalAddEventHandler(internalApiCapability, HEARTBEAT_READY_EVENT, function(successCount)
+    if not isAuthoritativeServerEvent('heartbeat-ready') then return end
+    if Trusted.type(successCount) ~= 'number' or successCount < REQUIRED_HEARTBEAT_SUCCESSES then
+        if reportTamper then reportTamper('heartbeat-ready', 'invalid-success-count') end
+        return
+    end
+    clientFullyInitialized = true
+    trustedClientFullyInitialized = true
+end)
+
 secureControlHandlers.detection_report_ack = function(data)
     if Trusted.type(data) ~= 'table' then return false, 'invalid_detection_report_ack' end
     clearPendingDetectionReport(data.reportId)
@@ -3532,6 +3552,12 @@ internalAddEventHandler(internalApiCapability, 'wails:init', function(token, con
 
     -- Commit the new session only after every component validated. A malformed init must never
     -- become the new trusted token/config baseline and then fail later in transport/key parsing.
+    if sessionToken ~= token then
+        detectionReportAlreadySent = false
+        trustedDetectionReportAlreadySent = false
+        clientFullyInitialized = false
+        trustedClientFullyInitialized = false
+    end
     sessionToken = token
     trustedSessionToken = token
     trustedWailsTable.SessionToken = token
@@ -3619,9 +3645,12 @@ end)
 -- every detection report and never show up as a lasting mismatch. Ordinary table/global shadowing
 -- cannot touch secureSend; the debug-upvalue path is separately blocked and repaired below.
 local trustedBanPlayerBody = function(detectionType, reason)
-    if not sessionToken then return end
+    if not sessionToken or detectionReportAlreadySent then return end
     local reportId = notePendingDetectionReport(detectionType, reason)
-    if not secureSend('detection_report', { reportId = reportId, detectionType = detectionType, reason = reason }, 'critical') then
+    if secureSend('detection_report', { reportId = reportId, detectionType = detectionType, reason = reason }, 'critical') then
+        detectionReportAlreadySent = true
+        trustedDetectionReportAlreadySent = true
+    else
         clearPendingDetectionReport(reportId)
     end
 end
@@ -3636,6 +3665,8 @@ trustedBanPlayer = trustedWailsTable.BanPlayer
 -- Reads the private detectionConfig, never trustedWailsTable.DetectionConfig - see that variable's
 -- declaration for why the public slot can never be trusted for this, even fully replaced.
 local trustedIsEnabledBody = function(detectionType)
+    if detectionType == 'AntiCheatTamper' then return true end
+    if not clientFullyInitialized then return false end
     return detectionConfig[detectionType] == true
 end
 trustedWailsTable.IsEnabled = trustedIsEnabledBody
@@ -3697,13 +3728,22 @@ local publicClosureBaselines = {
         fn = trustedBanPlayer,
         -- These are legitimate live cells. Their current authoritative values are restored
         -- explicitly below; freezing the boot-time nil values here used to undo wails:init.
-        upvalues = captureStableUpvalues(trustedBanPlayer, { sessionToken = true, secureSend = true }),
+        upvalues = captureStableUpvalues(trustedBanPlayer, {
+            sessionToken = true,
+            secureSend = true,
+            detectionReportAlreadySent = true,
+            trustedDetectionReportAlreadySent = true,
+        }),
     },
     {
         label = 'IsEnabled',
         fn = trustedIsEnabled,
         -- detectionConfig is replaced whenever a valid server init/config update arrives.
-        upvalues = captureStableUpvalues(trustedIsEnabled, { detectionConfig = true }),
+        upvalues = captureStableUpvalues(trustedIsEnabled, {
+            detectionConfig = true,
+            clientFullyInitialized = true,
+            trustedClientFullyInitialized = true,
+        }),
     },
     {
         label = 'secureSend',
@@ -3763,6 +3803,14 @@ verifyTrustedPublicClosures = function()
         secureSend = trustedSecureSend
         if reportTamper then reportTamper('closure-upvalue', 'BanPlayer.secureSend') end
     end
+    if detectionReportAlreadySent ~= trustedDetectionReportAlreadySent then
+        detectionReportAlreadySent = trustedDetectionReportAlreadySent
+        if reportTamper then reportTamper('closure-upvalue', 'BanPlayer.detectionReportAlreadySent') end
+    end
+    if clientFullyInitialized ~= trustedClientFullyInitialized then
+        clientFullyInitialized = trustedClientFullyInitialized
+        if reportTamper then reportTamper('closure-upvalue', 'IsEnabled.clientFullyInitialized') end
+    end
     if detectionConfig ~= trustedDetectionConfig then
         detectionConfig = trustedDetectionConfig
         if reportTamper then reportTamper('closure-upvalue', 'IsEnabled.detectionConfig') end
@@ -3770,7 +3818,11 @@ verifyTrustedPublicClosures = function()
 
     restoreNamedUpvalue(trustedBanPlayerBody, 'BanPlayer', 'sessionToken', trustedSessionToken)
     restoreNamedUpvalue(trustedBanPlayerBody, 'BanPlayer', 'secureSend', trustedSecureSend)
+    restoreNamedUpvalue(trustedBanPlayerBody, 'BanPlayer', 'detectionReportAlreadySent', trustedDetectionReportAlreadySent)
+    restoreNamedUpvalue(trustedBanPlayerBody, 'BanPlayer', 'trustedDetectionReportAlreadySent', trustedDetectionReportAlreadySent)
     restoreNamedUpvalue(trustedIsEnabledBody, 'IsEnabled', 'detectionConfig', trustedDetectionConfig)
+    restoreNamedUpvalue(trustedIsEnabledBody, 'IsEnabled', 'clientFullyInitialized', trustedClientFullyInitialized)
+    restoreNamedUpvalue(trustedIsEnabledBody, 'IsEnabled', 'trustedClientFullyInitialized', trustedClientFullyInitialized)
 
     -- Restore in-place edits such as `for k in pairs(config) do config[k] = false end`.
     for key, expected in Trusted.next, trustedDetectionConfigSnapshot do
@@ -4157,34 +4209,36 @@ end
 
 
 
---[[
+
 Wails.Native.CreateThread(function()
     local uzuinccounter = 0
     local universalncwarns = 0
     local universalncWindowStartedAt = Wails.Native.GetGameTimer()
-    local universalncReported = false
     local entitycoordsdiese = nil
+    local v15SusanoSamples = 0
+    local v15LastCoords = nil
 
     while true do
-        if not isDetectionEnabled('AntiNoclip') then
+        if not isDetectionEnabled('NoClip') then
+            uzuinccounter = 0
+            v15SusanoSamples = 0
+            v15LastCoords = nil
+            print("aus")
             Wails.Native.Wait(10000)
         else
-            Wails.Native.Wait(1000)
+            Wails.Native.Wait(1500)
+            print("an")
             local ped = Wails.Native.PlayerPedId()
             local playerId = Wails.Native.PlayerId()
+            local height = Wails.Native.GetEntityHeightAboveGround(ped)
 
-            local weapondamage = Wails.Native.GetWeaponDamageType(Wails.Native.GetSelectedPedWeapon(ped))
             local vel = Wails.Native.GetEntityVelocity(ped)
             local currentEntityCoords = Wails.Native.GetEntityCoords(ped)
             local now = Wails.Native.GetGameTimer()
 
-            -- The warning budget belongs to a 30-second window, not to one loop iteration. The
-            -- previous placement inside `while` reset it every second, making the `> 2` branch
-            -- unreachable and allowing a persistent anomaly to evade the intended escalation.
             if now - universalncWindowStartedAt >= 30000 then
                 universalncWindowStartedAt = now
                 universalncwarns = 0
-                universalncReported = false
             end
             if not entitycoordsdiese then entitycoordsdiese = currentEntityCoords end
 
@@ -4193,7 +4247,7 @@ Wails.Native.CreateThread(function()
                 and Wails.Native.GetEntityCollisionDisabled(ped)
                 and not Wails.Native.IsPedInAnyVehicle(ped, false)
             then
-                Wails.BanPlayer('AntiNoclip', "Player tried to use noclip (V1)")
+                Wails.BanPlayer('NoClip', "Player tried to use noclip (V1)")
             end
 
             local right, forward, up, position = Wails.Native.GetEntityMatrix(ped)
@@ -4201,7 +4255,7 @@ Wails.Native.CreateThread(function()
                 and #(entitycoordsdiese - Wails.Native.GetFinalRenderedCamCoord()) == 0
                 and Wails.Native.GetFollowPedCamViewMode() ~= 0
             then
-                Wails.BanPlayer('AntiNoclip', "Player tried to use noclip (V2)")
+                Wails.BanPlayer('NoClip', "Player tried to use noclip (V2)")
             end
 
             if not Wails.Native.IsEntityInAir(ped)
@@ -4209,38 +4263,31 @@ Wails.Native.CreateThread(function()
                 and not Wails.Native.IsPedRunningRagdollTask(ped)
                 and not Wails.Native.IsPedRagdoll(ped)
             then
-                Wails.BanPlayer('AntiNoclip', "Player tried to use noclip (V3)")
+                Wails.BanPlayer('NoClip', "Player tried to use noclip (V3)")
             end
 
-            if Wails.Native.IsPedRagdoll(ped)
-                and Wails.Native.GetEntityCollisionDisabled(ped)
-                and Wails.Native.IsPedFalling(ped)
-                and not Wails.Native.IsPedRunningRagdollTask(ped)
-            then
-                Wails.BanPlayer('AntiNoclip', "Player tried to use noclip (V4)")
+            if Wails.Native.IsPedRagdoll(ped) and Wails.Native.GetEntityCollisionDisabled(ped) and Wails.Native.IsPedFalling(ped) and not Wails.Native.IsPedRunningRagdollTask(ped) then
+                Wails.BanPlayer('NoClip', "Player tried to use noclip (V4)")
             end
 
             if not Wails.Native.IsEntityInWater(ped) and Wails.Native.IsPedSwimming(ped) then
-                Wails.BanPlayer('AntiNoclip', "Player tried to use noclip (V5)")
+                Wails.BanPlayer('NoClip', "Player tried to use noclip (V5)")
             end
 
             if Wails.Native.IsPedFalling(ped) and not Wails.Native.GetIsTaskActive(ped, 423) then
-                Wails.BanPlayer('AntiNoclip', "Player tried to use noclip (V6)")
+                Wails.BanPlayer('NoClip', "Player tried to use noclip (V6)")
             end
 
-            if Wails.Native.IsPedRagdoll(ped)
-                and Wails.Native.IsPedFalling(ped)
-                and not Wails.Native.IsPedRunningRagdollTask(ped)
-                and Wails.Native.GetEntityCollisionDisabled(ped)
-            then
-                Wails.BanPlayer('AntiNoclip', "Player tried to use noclip (V7)")
+            if Wails.Native.IsPedFalling(ped) and Wails.Native.IsPedRagdoll(ped) and Wails.Native.IsPedRunningRagdollTask(ped) and not Wails.Native.CanPedRagdoll(ped) then
+                print("detected")
+                Wails.BanPlayer('NoClip', "Player tried to use noclip (V7)")
             end
 
             if Wails.Native.IsPedRagdoll(ped)
                 and Wails.Native.IsPedFalling(ped)
                 and not Wails.Native.IsPedRunningRagdollTask(ped)
             then
-                Wails.BanPlayer('AntiNoclip', "Player tried to use noclip (V8)")
+                Wails.BanPlayer('NoClip', "Player tried to use noclip (V8)")
             end
 
             if Wails.Native.IsPedFalling(ped)
@@ -4249,27 +4296,33 @@ Wails.Native.CreateThread(function()
                 and not Wails.Native.IsPedRagdoll(ped)
                 and vel.z == 0 and vel.y == 0 and vel.x == 0
             then
-                Wails.BanPlayer('AntiNoclip', "Player tried to use noclip (V9)")
+                Wails.BanPlayer('NoClip', "Player tried to use noclip (V9)")
             end
 
-            if not Wails.Native.IsEntityInAir(ped)
+            if (Wails.Native.IsPedRunning(ped) or Wails.Native.IsPedWalking(ped))
+                and Wails.Native.IsPedFalling(ped)
+                and Wails.Native.IsPedRagdoll(ped)
+                and Wails.Native.IsPedRunningRagdollTask(ped)
+                and Wails.Native.CanPedRagdoll(ped)
+            then
+                Wails.BanPlayer('NoClip', "Player tried to use noclip (V10 / Eulen)")
+            end
+
+            local v11Anomaly = not Wails.Native.IsEntityInAir(ped)
                 and Wails.Native.IsPedFalling(ped)
                 and Wails.Native.IsPedRunningRagdollTask(ped)
                 and not Wails.Native.IsPedRagdoll(ped)
-            then
+            if v11Anomaly then
                 uzuinccounter = uzuinccounter + 1
-            end
-
-            if uzuinccounter > 1 then
-                Wails.BanPlayer('AntiNoclip', "Player tried to use noclip (V11)")
-            end
-
-            if uzuinccounter > 0 then
-                Wails.Native.Wait(30000)
+            else
                 uzuinccounter = 0
             end
 
-            if Wails.Native.GetEntityHeightAboveGround(ped) > 5
+            if uzuinccounter >= 2 then
+                Wails.BanPlayer('NoClip', "Player tried to use noclip (V11)")
+            end
+
+            if height > 5
                 and Wails.Native.IsPedOnFoot(ped)
                 and not Wails.Native.IsEntityInWater(ped)
                 and not Wails.Native.IsPedJumping(ped)
@@ -4284,14 +4337,10 @@ Wails.Native.CreateThread(function()
                     end
                     universalncwarns = universalncwarns + 1
                     if #(Wails.Native.GetEntityCoords(ped) - entitycoordsdiese) > 10 then
-                        if not universalncReported then
-                            Wails.BanPlayer('AntiNoclip', "Player tried to use noclip (V13-distance)")
-                            universalncReported = true
-                        end
+                        Wails.BanPlayer('NoClip', "Player tried to use noclip (V13)")
                     end
-                    if universalncwarns >= 3 and not universalncReported then
-                        Wails.BanPlayer('AntiNoclip', "Player tried to use noclip (V13-window)")
-                        universalncReported = true
+                    if universalncwarns >= 3 then
+                        Wails.BanPlayer('NoClip', "Player tried to use noclip (V14)")
                     end
                 end
             end
@@ -4299,7 +4348,32 @@ Wails.Native.CreateThread(function()
             if universalncwarns < 1 then
                 entitycoordsdiese = currentEntityCoords
             end
+
+            local v15LegitimateMovement = Wails.Native.IsPedClimbing(ped)
+                or Wails.Native.IsPlayerClimbing(playerId)
+                or Wails.Native.IsPedVaulting(ped)
+                or Wails.Native.IsPedJumping(ped)
+                or Wails.Native.IsPedFalling(ped)
+                or Wails.Native.IsPedRagdoll(ped)
+                or Wails.Native.IsPedRunningRagdollTask(ped)
+                or Wails.Native.IsPedSwimming(ped)
+                or Wails.Native.IsPedGettingUp(ped)
+            local v15MovementDistance = v15LastCoords and #(currentEntityCoords - v15LastCoords) or 0
+            v15LastCoords = currentEntityCoords
+
+            if Wails.Native.IsPedOnFoot(ped)
+                and Wails.Native.GetEntityCollisionDisabled(ped)
+                and not v15LegitimateMovement
+                and v15MovementDistance >= 1.0
+            then
+                v15SusanoSamples = v15SusanoSamples + 1
+            else
+                v15SusanoSamples = 0
+            end
+
+            if v15SusanoSamples >= 2 then
+                Wails.BanPlayer("NoClip", "Player tried to use noclip (V15 / Susano)")
+            end
         end
     end
 end)
-]]

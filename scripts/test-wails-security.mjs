@@ -212,12 +212,18 @@ for (const requiredName of [
 ]) {
   assert.ok(protectedGlobalNames.has(requiredName), `missing protected global function: ${requiredName}`);
 }
-// The user-owned Noclip draft is deliberately block-commented until it is enabled in production;
-// exclude that inactive draft from the executable native-call baseline while testing it directly
-// below. Anchor the block-comment match to a line start so the Lua string literal `--[[` in the
-// source scanner is not mistaken for a real comment.
-const clientWithoutBlockComments = client.replace(/^--\[\[\r?\n[\s\S]*?^\]\]\r?\n?/m, "");
-const clientWithoutLineComments = clientWithoutBlockComments.replace(/--[^\r\n]*/g, "");
+// The user-owned Noclip block is reviewed separately from the executable native-call baseline.
+// This works whether the block is temporarily disabled with --[[ ... ]] or active in a local test.
+const noclipStartText = "Wails.Native.CreateThread(function()\n    local uzuinccounter";
+const noclipStartIndex = client.indexOf(noclipStartText);
+assert.notEqual(noclipStartIndex, -1, `missing Noclip block start: ${noclipStartText}`);
+const noclipEndText = "\nend)\n";
+const noclipEndIndex = client.indexOf(noclipEndText, noclipStartIndex + noclipStartText.length);
+assert.notEqual(noclipEndIndex, -1, "missing Noclip block end");
+const noclipDraft = client.slice(noclipStartIndex, noclipEndIndex);
+const clientWithoutNoclip = client.slice(0, noclipStartIndex)
+  + client.slice(noclipEndIndex + noclipEndText.length);
+const clientWithoutLineComments = clientWithoutNoclip.replace(/--[^\r\n]*/g, "");
 const allowedNativeMembers = new Set([
   "AddEventHandler", "CreateThread", "debug", "getmetatable", "ipairs", "json", "pcall", "print",
   "RegisterNetEvent", "RegisterNUICallback", "SendNUIMessage", "setmetatable", "string",
@@ -539,16 +545,43 @@ assert.match(client, /updateDetectionConfigBaseline\(detectionConfig\)/);
 assert.match(client, /trustedWailsTable\.BanPlayer = trustedBanPlayerBody/);
 assert.match(client, /trustedWailsTable\.IsEnabled = trustedIsEnabledBody/);
 assert.match(client, /local isDetectionEnabled = trustedIsEnabledBody/);
-assert.match(client, /isDetectionEnabled\('AntiNoclip'\)/);
+assert.match(client, /local clientFullyInitialized = false/);
+assert.match(client, /if detectionType == 'AntiCheatTamper' then return true end/);
+assert.match(client, /if not clientFullyInitialized then return false end/);
+assert.match(client, /local HEARTBEAT_READY_EVENT = 'wails:heartbeat:ready'/);
+assert.match(client, /local REQUIRED_HEARTBEAT_SUCCESSES = 3/);
+assert.match(client, /isAuthoritativeServerEvent\('heartbeat-ready'\)/);
+assert.match(client, /clientFullyInitialized = true/);
+assert.match(client, /isDetectionEnabled\('NoClip'\)/);
 assert.match(client, /local protectedWailsSlots = \{ Native = true, BanPlayer = true/);
-assert.match(client, /Wails\.BanPlayer\('AntiNoclip',/);
+assert.match(client, /Wails\.BanPlayer\('NoClip',/);
 assert.doesNotMatch(client, /Wails\.Report/);
 assert.doesNotMatch(client, /reportDetection/);
-const noclipDraft = blockBetween(client, "Wails.Native.CreateThread(function()\n    local uzuinccounter", "]]" );
+assert.match(client, /local detectionReportAlreadySent = false/);
+assert.match(client, /if not sessionToken or detectionReportAlreadySent then return end/);
+assert.match(client, /detectionReportAlreadySent = true/);
+assert.match(client, /trustedDetectionReportAlreadySent = true/);
+assert.match(client, /BanPlayer\.detectionReportAlreadySent/);
 assert.match(noclipDraft, /local universalncwarns = 0/);
 assert.match(noclipDraft, /local universalncWindowStartedAt = Wails\.Native\.GetGameTimer\(\)/);
-assert.match(noclipDraft, /now - universalncWindowStartedAt >= 30000/);
-assert.match(noclipDraft, /universalncReported = false/);
+assert.match(noclipDraft, /local now = Wails\.Native\.GetGameTimer\(\)/);
+assert.match(noclipDraft, /if now - universalncWindowStartedAt >= 30000/);
+assert.match(noclipDraft, /local v11Anomaly =/);
+assert.match(noclipDraft, /if uzuinccounter >= 2 then/);
+assert.match(noclipDraft, /IsPedFalling\(ped\)[\s\S]*IsPedRagdoll\(ped\)[\s\S]*IsPedRunningRagdollTask\(ped\)[\s\S]*not Wails\.Native\.CanPedRagdoll\(ped\)/);
+assert.match(noclipDraft, /Wails\.BanPlayer\('NoClip', "Player tried to use noclip \(V7\)"\)/);
+assert.match(noclipDraft, /IsPedRunning\(ped\) or Wails\.Native\.IsPedWalking\(ped\)/);
+assert.match(noclipDraft, /IsPedRunningRagdollTask\(ped\)[\s\S]*Wails\.Native\.CanPedRagdoll\(ped\)[\s\S]*Wails\.BanPlayer\('NoClip', "Player tried to use noclip \(V10 \/ Eulen\)"\)/);
+assert.match(noclipDraft, /local v15SusanoSamples = 0/);
+assert.match(noclipDraft, /local v15LastCoords = nil/);
+assert.match(noclipDraft, /GetEntityCollisionDisabled\(ped\)/);
+assert.match(noclipDraft, /v15MovementDistance >= 1\.0/);
+assert.match(noclipDraft, /if v15SusanoSamples >= 2 then/);
+assert.match(noclipDraft, /Wails\.BanPlayer\("NoClip", "Player tried to use noclip \(V15 \/ Susano\)"\)/);
+assert.match(noclipDraft, /IsPedClimbing\(ped\)[\s\S]*IsPlayerClimbing\(playerId\)/);
+assert.doesNotMatch(noclipDraft, /Wait\(30000\)/);
+assert.doesNotMatch(noclipDraft, /universalncReported/);
+assert.doesNotMatch(noclipDraft, /local weapondamage/);
 assert.doesNotMatch(noclipDraft, /local universalncwarns = 0\s*\n\s*local universalnctime/);
 assert.doesNotMatch(noclipDraft, /universalnctime/);
 assert.doesNotMatch(client, /LPH_NO_UPVALUES\(trusted(?:BanPlayerBody|IsEnabledBody)\)/);
@@ -558,8 +591,8 @@ assert.match(client, /restoreNamedUpvalue\(trustedBanPlayerBody, 'BanPlayer', 's
 assert.match(client, /restoreNamedUpvalue\(trustedIsEnabledBody, 'IsEnabled', 'detectionConfig', trustedDetectionConfig\)/);
 assert.match(client, /for key, expected in Trusted\.next, trustedDetectionConfigSnapshot do/);
 assert.match(client, /reportTamper\('detection-config-upvalue', Trusted\.tostring\(key\)\)/);
-assert.match(client, /captureStableUpvalues\(trustedBanPlayer, \{ sessionToken = true, secureSend = true \}\)/);
-assert.match(client, /captureStableUpvalues\(trustedIsEnabled, \{ detectionConfig = true \}\)/);
+assert.match(client, /captureStableUpvalues\(trustedBanPlayer, \{[\s\S]*detectionReportAlreadySent = true,[\s\S]*\}\)/);
+assert.match(client, /captureStableUpvalues\(trustedIsEnabled, \{[\s\S]*clientFullyInitialized = true,[\s\S]*\}\)/);
 assert.match(client, /label = 'secureSend'/);
 assert.match(client, /captureStableUpvalues\(trustedSecureSend, \{/);
 assert.match(client, /transportBrowserCapability = true/);
@@ -970,6 +1003,13 @@ assert.match(heartbeatEventHandler, /local acceptedAt = os\.time\(\) \* 1000/);
 assert.match(heartbeatEventHandler, /heartbeatLastSeenAt\[src\] = acceptedAt/);
 assert.match(heartbeatEventHandler, /heartbeatWebrtcProbes\[src\] = nil/);
 assert.match(heartbeatEventHandler, /if noteAcceptedHeartbeat\(src, acceptedAt\) then/);
+assert.match(server, /local HEARTBEAT_READY_EVENT = 'wails:heartbeat:ready'/);
+assert.match(server, /local REQUIRED_HEARTBEAT_SUCCESSES = 3/);
+assert.match(server, /state\.heartbeatTotal = state\.heartbeatTotal \+ 1/);
+assert.match(server, /if state\.heartbeatTotal == REQUIRED_HEARTBEAT_SUCCESSES then/);
+assert.match(server, /TriggerClientEvent\(HEARTBEAT_READY_EVENT, src, state\.heartbeatTotal\)/);
+assert.match(server, /local function isClientDetectionReady\(src\)/);
+assert.match(server, /detectionType ~= 'AntiCheatTamper' and not isClientDetectionReady\(src\)/);
 assert.match(heartbeatEventHandler, /Two valid client heartbeats arrived after the authenticated live-state channel went stale/);
 assert.match(heartbeatEventHandler, /reportAndBanPlayer\(\s*src,\s*'AntiCheatTamper'/);
 assert.match(heartbeatEventHandler, /plaintext:match\('\^v3\|\(%d\+\)\|\(%d\+\)\|\(\[\^\|\]\*\)\|\(\[\^\|\]\*\)\|\(%d\+\)\$'\)/);
