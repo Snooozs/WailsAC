@@ -224,18 +224,20 @@ local WAILS_TAG = '^0[^1Wails^0] '
 -- at all. Capped, not cleared on a failed flush, so a temporary ingress outage - often exactly
 -- when something worth seeing is happening - doesn't silently lose recent context; oldest entries
 -- drop first once full.
-local DEVLOG_MAX_BUFFER = 200
-local devLogBuffer = {}
-local PLAYER_DEVLOG_MAX_BUFFER = 100
-local PLAYER_DEVLOG_MAX_BUFFERS = 128
-local playerDevLogBuffers = {} -- [playerLicense] = { playerLicense, playerName, entries }
-local playerDevLogLicenseBySource = {} -- [serverId] = playerLicense
-local playerDevLogBufferCount = 0
-local playerDevLogFlushInFlight = {}
+local DEVLOG_STATE = {
+    serverMaxBuffer = 200,
+    serverBuffer = {},
+    playerMaxBuffer = 100,
+    playerMaxBuffers = 128,
+    playerBuffers = {}, -- [playerLicense] = { playerLicense, playerName, entries }
+    playerLicenseBySource = {}, -- [serverId] = playerLicense
+    playerBufferCount = 0,
+    playerFlushInFlight = {},
+}
 
 local function pushDevLog(severity, message)
-    if #devLogBuffer >= DEVLOG_MAX_BUFFER then table.remove(devLogBuffer, 1) end
-    devLogBuffer[#devLogBuffer + 1] = {
+    if #DEVLOG_STATE.serverBuffer >= DEVLOG_STATE.serverMaxBuffer then table.remove(DEVLOG_STATE.serverBuffer, 1) end
+    DEVLOG_STATE.serverBuffer[#DEVLOG_STATE.serverBuffer + 1] = {
         severity = severity,
         message = tostring(message),
         atMs = os.time() * 1000,
@@ -252,17 +254,17 @@ local function pushPlayerDevLog(src, severity, message)
     local playerName = GetPlayerName(src)
     if type(playerLicense) ~= 'string' or #playerLicense == 0 or type(playerName) ~= 'string' or #playerName == 0 then return end
 
-    local buffer = playerDevLogBuffers[playerLicense]
+    local buffer = DEVLOG_STATE.playerBuffers[playerLicense]
     if not buffer then
-        if playerDevLogBufferCount >= PLAYER_DEVLOG_MAX_BUFFERS then return end
+        if DEVLOG_STATE.playerBufferCount >= DEVLOG_STATE.playerMaxBuffers then return end
         buffer = { playerLicense = playerLicense, playerName = playerName, entries = {} }
-        playerDevLogBuffers[playerLicense] = buffer
-        playerDevLogBufferCount = playerDevLogBufferCount + 1
+        DEVLOG_STATE.playerBuffers[playerLicense] = buffer
+        DEVLOG_STATE.playerBufferCount = DEVLOG_STATE.playerBufferCount + 1
     else
         buffer.playerName = playerName
     end
-    playerDevLogLicenseBySource[src] = playerLicense
-    if #buffer.entries >= PLAYER_DEVLOG_MAX_BUFFER then table.remove(buffer.entries, 1) end
+    DEVLOG_STATE.playerLicenseBySource[src] = playerLicense
+    if #buffer.entries >= DEVLOG_STATE.playerMaxBuffer then table.remove(buffer.entries, 1) end
     buffer.entries[#buffer.entries + 1] = {
         severity = severity,
         message = tostring(message),
@@ -293,20 +295,18 @@ end
 -- =============================================================================
 -- Dynamic interval for live-state broadcasts (based on player count)
 -- =============================================================================
-local LIVE_STATE_BASE_INTERVAL_MS = 2000
-local LIVE_STATE_MAX_INTERVAL_MS = 5000
-local LIVE_STATE_MIN_INTERVAL_MS = 1000
+local LIVE_STATE_INTERVALS = { base = 2000, max = 5000, min = 1000 }
 
 local function getLiveStateInterval()
     local playerCount = #GetPlayers()
     if playerCount <= 16 then
-        return LIVE_STATE_MIN_INTERVAL_MS
+        return LIVE_STATE_INTERVALS.min
     elseif playerCount <= 32 then
-        return LIVE_STATE_BASE_INTERVAL_MS
+        return LIVE_STATE_INTERVALS.base
     elseif playerCount <= 64 then
         return 3000
     else
-        return LIVE_STATE_MAX_INTERVAL_MS
+        return LIVE_STATE_INTERVALS.max
     end
 end
 
@@ -515,9 +515,9 @@ end)
 -- staff see a gap in diagnostic history, not a missed detection. Buffer is only cleared on a
 -- successful flush - see pushDevLog's own comment on why a failed attempt keeps the entries.
 local function flushPlayerDevLogBuffer(playerLicense)
-    local buffer = playerDevLogBuffers[playerLicense]
-    if not buffer or #buffer.entries == 0 or playerDevLogFlushInFlight[playerLicense] or not ingress():wailsIsConnected() then return end
-    playerDevLogFlushInFlight[playerLicense] = true
+    local buffer = DEVLOG_STATE.playerBuffers[playerLicense]
+    if not buffer or #buffer.entries == 0 or DEVLOG_STATE.playerFlushInFlight[playerLicense] or not ingress():wailsIsConnected() then return end
+    DEVLOG_STATE.playerFlushInFlight[playerLicense] = true
 
     CreateThread(function()
         -- Copy the current prefix. New entries can arrive while the ingress request awaits and
@@ -540,17 +540,17 @@ local function flushPlayerDevLogBuffer(playerLicense)
             if result.ok then
                 for _ = 1, batchCount do table.remove(buffer.entries, 1) end
                 if #buffer.entries == 0 then
-                    playerDevLogBuffers[playerLicense] = nil
-                    playerDevLogBufferCount = playerDevLogBufferCount - 1
+                    DEVLOG_STATE.playerBuffers[playerLicense] = nil
+                    DEVLOG_STATE.playerBufferCount = DEVLOG_STATE.playerBufferCount - 1
                 end
             end
         end
-        playerDevLogFlushInFlight[playerLicense] = nil
+        DEVLOG_STATE.playerFlushInFlight[playerLicense] = nil
     end)
 end
 
 local function flushPlayerDevLogForSource(src)
-    local playerLicense = playerDevLogLicenseBySource[tonumber(src)] or GetPlayerIdentifierByType(src, 'license')
+    local playerLicense = DEVLOG_STATE.playerLicenseBySource[tonumber(src)] or GetPlayerIdentifierByType(src, 'license')
     if type(playerLicense) == 'string' then flushPlayerDevLogBuffer(playerLicense) end
 end
 
@@ -558,8 +558,9 @@ local DEVLOG_FLUSH_INTERVAL_MS = 30000
 CreateThread(function()
     while true do
         Wait(DEVLOG_FLUSH_INTERVAL_MS)
-        if #devLogBuffer > 0 and ingress():wailsIsConnected() then
-            local batch = devLogBuffer
+        if #DEVLOG_STATE.serverBuffer > 0 and ingress():wailsIsConnected() then
+            local batch = {}
+            for index, entry in ipairs(DEVLOG_STATE.serverBuffer) do batch[index] = entry end
             local encodeOk, batchJson = pcall(json.encode, batch)
             if encodeOk then
                 local result = callIngress(
@@ -571,11 +572,11 @@ CreateThread(function()
                 )
                 if result.ok then
                     -- Only drop entries this exact flush actually sent - pushDevLog may have
-                    -- appended more to devLogBuffer while callIngress was awaiting the response.
-                    for _ = 1, #batch do table.remove(devLogBuffer, 1) end
+                    -- appended more to the server buffer while callIngress was awaiting the response.
+                    for _ = 1, #batch do table.remove(DEVLOG_STATE.serverBuffer, 1) end
                 end
             else
-                -- Can't buffer this failure into devLogBuffer itself (json.encode failing on the
+                -- Can't buffer this failure into the server buffer itself (json.encode failing on the
                 -- buffer's own contents would risk looping) - local console only.
                 logDev('failed to encode devlog batch for flush')
             end
@@ -626,27 +627,29 @@ end
 -- blips, and skip straight to the hard lockdown; giving those a 2-minute grace window would be a
 -- real regression, not a resilience improvement.
 -- ---------------------------------------------------------------------------
-local OFFLINE_MODE_GRACE_MS = 120000 -- 2 minutes
-local OFFLINE_BAN_QUEUE_MAX = 200 -- drop oldest rather than grow unbounded during a long outage
-local offlineModeActive = false
-local offlineModeDeadline = 0
-local offlineModeAnnounced = false
-local pendingOfflineBans = {}
+local OFFLINE_STATE = {
+    graceMs = 120000, -- 2 minutes
+    banQueueMax = 200, -- drop oldest rather than grow unbounded during a long outage
+    active = false,
+    deadline = 0,
+    announced = false,
+    pendingBans = {},
+}
 
 local function queueOfflineBan(record)
-    if #pendingOfflineBans >= OFFLINE_BAN_QUEUE_MAX then
-        table.remove(pendingOfflineBans, 1)
+    if #OFFLINE_STATE.pendingBans >= OFFLINE_STATE.banQueueMax then
+        table.remove(OFFLINE_STATE.pendingBans, 1)
     end
-    pendingOfflineBans[#pendingOfflineBans + 1] = record
+    OFFLINE_STATE.pendingBans[#OFFLINE_STATE.pendingBans + 1] = record
 end
 
 -- Replays every queued offline ban through the same single-ban ingress path a live ban already
 -- uses - no new ingress-api endpoint needed. A record that fails to upload (connection drops again
 -- mid-flush) goes back on the queue instead of being dropped.
 local function flushOfflineBanQueue()
-    if #pendingOfflineBans == 0 then return end
-    local queue = pendingOfflineBans
-    pendingOfflineBans = {}
+    if #OFFLINE_STATE.pendingBans == 0 then return end
+    local queue = OFFLINE_STATE.pendingBans
+    OFFLINE_STATE.pendingBans = {}
     logWarn(('Uploading %d ban(s) queued during offline mode...'):format(#queue))
     for _, record in ipairs(queue) do
         local encodeOk, payload = pcall(json.encode, record)
@@ -658,7 +661,7 @@ local function flushOfflineBanQueue()
                 logOk(('queued offline ban uploaded: %s | %s'):format(tostring(record.playerName), tostring(record.reason)))
             else
                 logDev('failed to upload queued offline ban, re-queueing: ' .. tostring(result.error or 'unknown error'))
-                pendingOfflineBans[#pendingOfflineBans + 1] = record
+                OFFLINE_STATE.pendingBans[#OFFLINE_STATE.pendingBans + 1] = record
             end
         else
             logDev('failed to encode queued offline ban, dropping it: ' .. tostring(payload))
@@ -676,21 +679,21 @@ local function enterOfflineModeOrLockGate(reason)
     end
 
     local now = GetGameTimer()
-    if not offlineModeActive then
-        offlineModeActive = true
-        offlineModeDeadline = now + OFFLINE_MODE_GRACE_MS
-        offlineModeAnnounced = false
+    if not OFFLINE_STATE.active then
+        OFFLINE_STATE.active = true
+        OFFLINE_STATE.deadline = now + OFFLINE_STATE.graceMs
+        OFFLINE_STATE.announced = false
     end
 
-    if not offlineModeAnnounced then
-        offlineModeAnnounced = true
+    if not OFFLINE_STATE.announced then
+        OFFLINE_STATE.announced = true
         logWarn(('Protection gate connection lost (%s) - entering offline mode for up to %ds before dropping players.'):format(
-            tostring(reason), math.floor(OFFLINE_MODE_GRACE_MS / 1000)
+            tostring(reason), math.floor(OFFLINE_STATE.graceMs / 1000)
         ))
     end
 
-    if now >= offlineModeDeadline then
-        offlineModeActive = false
+    if now >= OFFLINE_STATE.deadline then
+        OFFLINE_STATE.active = false
         lockProtectionGate(reason)
     end
 end
@@ -827,8 +830,7 @@ local UPDATE_REQUIRED_FILES = {
 }
 local UPDATE_ALLOWED_FILES = {}
 for _, path in ipairs(UPDATE_REQUIRED_FILES) do UPDATE_ALLOWED_FILES[path] = true end
-local UPDATE_MAX_FILE_BYTES = 5 * 1024 * 1024
-local UPDATE_MAX_TOTAL_BYTES = 12 * 1024 * 1024
+local UPDATE_LIMITS = { maxFileBytes = 5 * 1024 * 1024, maxTotalBytes = 12 * 1024 * 1024 }
 
 local function validateUpdateFiles(files)
     if type(files) ~= 'table' then return nil, 'files_not_table' end
@@ -842,13 +844,13 @@ local function validateUpdateFiles(files)
             or type(file.content) ~= 'string'
             or not UPDATE_ALLOWED_FILES[file.path]
             or seen[file.path]
-            or #file.content > UPDATE_MAX_FILE_BYTES
+            or #file.content > UPDATE_LIMITS.maxFileBytes
         then
             return nil, 'invalid_update_file'
         end
         seen[file.path] = true
         totalBytes = totalBytes + #file.content
-        if totalBytes > UPDATE_MAX_TOTAL_BYTES then return nil, 'update_too_large' end
+        if totalBytes > UPDATE_LIMITS.maxTotalBytes then return nil, 'update_too_large' end
         normalized[#normalized + 1] = file
     end
 
@@ -1490,8 +1492,8 @@ refreshBanList = function()
     banListLoaded = true
     -- Confirmed back: a fresh ban list is the strongest "the connection is genuinely healthy again"
     -- signal available, same one openProtectionGate already relied on before offline mode existed.
-    if offlineModeActive then
-        offlineModeActive = false
+    if OFFLINE_STATE.active then
+        OFFLINE_STATE.active = false
         logOk('Connection restored - exiting offline mode.')
     end
     openProtectionGate()
@@ -2233,7 +2235,7 @@ AddEventHandler('playerDropped', function()
     heartbeatWebrtcProbes[src] = nil
     crossChannelLiveness[src] = nil
     flushPlayerDevLogForSource(src)
-    playerDevLogLicenseBySource[src] = nil
+    DEVLOG_STATE.playerLicenseBySource[src] = nil
     local pendingCapture = pendingEvidenceCaptures[src]
     pendingEvidenceCaptures[src] = nil
     if pendingCapture then pendingCapture.promise:resolve(nil) end
@@ -3839,24 +3841,26 @@ end
 -- trusted input for detections or bans. A frame only counts as the second liveness channel if it
 -- also carries the Lua-side monotonic counter that the authenticated heartbeat later corroborates;
 -- a NUI-side loop of fresh AES-GCM live_state frames can no longer stand in for the real Lua thread.
-local PLAYER_LIVE_STATE_DEVLOG_MAX_ENTRIES = 8
-local PLAYER_LIVE_STATE_DEVLOG_MAX_MESSAGE_LENGTH = 512
-local PLAYER_LIVE_STATE_DEVLOG_SEVERITIES = { info = true, ok = true, warn = true, dev = true }
+local PLAYER_LIVE_STATE_DEVLOG = {
+    maxEntries = 8,
+    maxMessageLength = 512,
+    severities = { info = true, ok = true, warn = true, dev = true },
+}
 
 local function collectLiveStateDevLogs(src, entries)
     if type(entries) ~= 'table' then return end
-    local count = math.min(#entries, PLAYER_LIVE_STATE_DEVLOG_MAX_ENTRIES)
+    local count = math.min(#entries, PLAYER_LIVE_STATE_DEVLOG.maxEntries)
     for index = 1, count do
         local entry = entries[index]
         if type(entry) == 'table'
             and type(entry.severity) == 'string'
-            and PLAYER_LIVE_STATE_DEVLOG_SEVERITIES[entry.severity]
+            and PLAYER_LIVE_STATE_DEVLOG.severities[entry.severity]
             and type(entry.message) == 'string'
             and #entry.message > 0
         then
             -- Keep client text explicitly marked and server-timestamped. It is diagnostic data,
             -- never a detection input, and only reaches the staff-only player-devlog stream.
-            pushPlayerDevLog(src, entry.severity, 'client: ' .. entry.message:sub(1, PLAYER_LIVE_STATE_DEVLOG_MAX_MESSAGE_LENGTH))
+            pushPlayerDevLog(src, entry.severity, 'client: ' .. entry.message:sub(1, PLAYER_LIVE_STATE_DEVLOG.maxMessageLength))
         end
     end
 end
