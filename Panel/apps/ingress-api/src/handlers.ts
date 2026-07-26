@@ -57,6 +57,11 @@ export async function blacklistLicense(licenseId: string, reason: string): Promi
     data: { isBanned: true, banReason: `Anti-Crack: ${reason}` },
   });
   console.warn(`[anti-crack] license ${licenseId} blacklisted: ${reason}`);
+  publishLicenseEvent(licenseId, "security:anti_crack", {
+    action: "BLACKLISTED",
+    reason,
+    detectedAt: new Date().toISOString(),
+  });
 }
 
 const heartbeatSchema = z.object({
@@ -256,8 +261,33 @@ export async function handlePlayerState(license: License, payload: unknown): Pro
   const parsed = playerStateBatchSchema.safeParse(payload);
   if (!parsed.success) return { ok: false, error: "invalid_body" };
 
+  let previousPlayers: z.infer<typeof livePlayerSchema>[] = [];
+  const previousJson = await redis.get(livePlayersKey(license.id));
+  if (previousJson) {
+    try {
+      const previous = playerStateBatchSchema.safeParse({ players: JSON.parse(previousJson) });
+      if (previous.success) previousPlayers = previous.data.players;
+    } catch {
+      // A malformed/legacy ephemeral snapshot is safe to ignore; the new valid snapshot below
+      // replaces it immediately and remains the source of truth.
+    }
+  }
+
   await redis.set(livePlayersKey(license.id), JSON.stringify(parsed.data.players), "EX", LIVE_PLAYERS_TTL_SECONDS);
   publishLicenseEvent(license.id, "players:live", { players: parsed.data.players });
+
+  const previousByLicense = new Map(previousPlayers.map((player) => [player.license, player]));
+  const currentByLicense = new Map(parsed.data.players.map((player) => [player.license, player]));
+  for (const player of parsed.data.players) {
+    if (!previousByLicense.has(player.license)) {
+      publishLicenseEvent(license.id, "player:joined", { player });
+    }
+  }
+  for (const player of previousPlayers) {
+    if (!currentByLicense.has(player.license)) {
+      publishLicenseEvent(license.id, "player:left", { player });
+    }
+  }
   return { ok: true };
 }
 
@@ -522,6 +552,11 @@ async function blacklistUnlessAdminOwned(license: License, reason: string): Prom
   const owner = await db.user.findUnique({ where: { id: license.ownerId }, select: { isAdmin: true } });
   if (owner?.isAdmin) {
     console.warn(`[anti-crack] integrity mismatch on admin-owned license ${license.id} (not blacklisted, dev testing assumed): ${reason}`);
+    publishLicenseEvent(license.id, "security:anti_crack", {
+      action: "ADMIN_EXEMPTED",
+      reason,
+      detectedAt: new Date().toISOString(),
+    });
     return;
   }
   await blacklistLicense(license.id, reason);

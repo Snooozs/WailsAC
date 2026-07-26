@@ -1,0 +1,193 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+const dbMock = vi.hoisted(() => ({
+  license: { findUnique: vi.fn() },
+  ban: { findUnique: vi.fn() },
+  player: { findUnique: vi.fn() },
+}));
+
+vi.mock("@wails/database", () => ({ db: dbMock }));
+
+import {
+  enqueueGlobalDiscordLog,
+  flushDiscordWebhookQueue,
+  invalidateLicenseWebhookCache,
+  isDiscordWebhookUrl,
+  observeLicenseDiscordEvent,
+} from "./discord-webhooks.js";
+
+const webhook = (id: string, token: string) =>
+  `https://discord.com/api/webhooks/${id}/${token}`;
+
+const globalBanUrl = webhook("111111111111111111", "global-ban-token-abcdefghijklmnopqrstuvwxyz");
+const publicBanUrl = webhook("222222222222222222", "public-ban-token-abcdefghijklmnopqrstuvwxyz");
+const licenseBanUrl = webhook("333333333333333333", "license-ban-token-abcdefghijklmnopqrstuvwxyz");
+const antiCrackUrl = webhook("444444444444444444", "anti-crack-token-abcdefghijklmnopqrstuvwxyz");
+
+function successfulFetch() {
+  return vi.fn().mockResolvedValue(new Response(null, { status: 204 }));
+}
+
+beforeEach(async () => {
+  await flushDiscordWebhookQueue();
+  vi.clearAllMocks();
+  for (const key of [
+    "DISCORD_WEBHOOK_TICKETS",
+    "DISCORD_WEBHOOK_CHAT",
+    "DISCORD_WEBHOOK_PLAYERS",
+    "DISCORD_WEBHOOK_BANS",
+    "DISCORD_WEBHOOK_UNBANS",
+    "DISCORD_WEBHOOK_PUBLIC_BANS",
+    "DISCORD_WEBHOOK_ANTI_CRACK",
+    "DISCORD_WEBHOOK_SERVER",
+    "DISCORD_WEBHOOK_ADMIN",
+  ]) {
+    delete process.env[key];
+  }
+});
+
+afterEach(async () => {
+  await flushDiscordWebhookQueue();
+  vi.unstubAllGlobals();
+});
+
+describe("Discord webhook URL validation", () => {
+  it("only accepts HTTPS Discord webhook endpoints", () => {
+    expect(isDiscordWebhookUrl(globalBanUrl)).toBe(true);
+    expect(isDiscordWebhookUrl(globalBanUrl.replace("discord.com", "canary.discord.com"))).toBe(true);
+    expect(isDiscordWebhookUrl(globalBanUrl.replace("https:", "http:"))).toBe(false);
+    expect(isDiscordWebhookUrl(globalBanUrl.replace("discord.com", "discord.com.attacker.test"))).toBe(false);
+    expect(isDiscordWebhookUrl("https://example.com/api/webhooks/111111111111111111/token")).toBe(false);
+    expect(isDiscordWebhookUrl("not-a-url")).toBe(false);
+  });
+});
+
+describe("Discord webhook delivery", () => {
+  it("sends the requested @everyone mention with redirects disabled", async () => {
+    const fetchMock = successfulFetch();
+    vi.stubGlobal("fetch", fetchMock);
+    process.env.DISCORD_WEBHOOK_CHAT = globalBanUrl;
+
+    enqueueGlobalDiscordLog("chat", {
+      title: "Chat message",
+      description: "Complete message body",
+    });
+    await flushDiscordWebhookQueue();
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const [target, init] = fetchMock.mock.calls[0]!;
+    expect(String(target)).toBe(`${globalBanUrl}?wait=true`);
+    expect(init).toMatchObject({
+      method: "POST",
+      redirect: "error",
+      headers: { "content-type": "application/json" },
+    });
+    const payload = JSON.parse(String(init.body));
+    expect(payload.content).toBe("@everyone");
+    expect(payload.allowed_mentions).toEqual({ parse: ["everyone"] });
+    expect(payload.embeds[0].description).toBe("Complete message body");
+  });
+
+  it("fans a ban out to global, public, and configured per-license webhooks with all identifiers", async () => {
+    const fetchMock = successfulFetch();
+    vi.stubGlobal("fetch", fetchMock);
+    process.env.DISCORD_WEBHOOK_BANS = globalBanUrl;
+    process.env.DISCORD_WEBHOOK_PUBLIC_BANS = publicBanUrl;
+    dbMock.license.findUnique.mockResolvedValue({
+      id: "license-dispatch-test",
+      serverName: "Wails Test",
+      serverIp: "203.0.113.10",
+      settings: {
+        EnableDiscordLogs: true,
+        MainWebhook: licenseBanUrl,
+      },
+    });
+
+    await observeLicenseDiscordEvent("license-dispatch-test", {
+      type: "ban:created",
+      data: {
+        ban: {
+          id: "ban-1",
+          playerId: "player-1",
+          playerName: "Cheater",
+          reason: "Detection fired",
+          detectionType: "AntiCheatTamper",
+          bannedBy: "Wails",
+          bannedAt: "2026-07-26T20:00:00.000Z",
+          expiresAt: null,
+          player: {
+            playerLicense: "license:primary",
+            identifiers: [
+              { type: "DISCORD", value: "discord:533330827287724050" },
+              { type: "IP", value: "ip:203.0.113.55" },
+              { type: "FIVEM", value: "fivem:12345" },
+              { type: "HWID_1", value: "token:abcdef" },
+            ],
+          },
+        },
+      },
+    });
+    await flushDiscordWebhookQueue();
+
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    expect(fetchMock.mock.calls.map(([url]) => String(url))).toEqual([
+      `${globalBanUrl}?wait=true`,
+      `${licenseBanUrl}?wait=true`,
+      `${publicBanUrl}?wait=true`,
+    ]);
+    for (const [, init] of fetchMock.mock.calls) {
+      const body = String(init.body);
+      expect(body).toContain("discord:533330827287724050");
+      expect(body).toContain("ip:203.0.113.55");
+      expect(body).toContain("fivem:12345");
+      expect(body).toContain("token:abcdef");
+    }
+  });
+
+  it("uses changed per-license webhook settings immediately after cache invalidation", async () => {
+    const fetchMock = successfulFetch();
+    vi.stubGlobal("fetch", fetchMock);
+    dbMock.license.findUnique
+      .mockResolvedValueOnce({
+        id: "license-cache-test",
+        serverName: "Wails Test",
+        serverIp: "203.0.113.10",
+        settings: { EnableDiscordLogs: true, AntiCrackWebhook: antiCrackUrl },
+      })
+      .mockResolvedValueOnce({
+        id: "license-cache-test",
+        serverName: "Wails Test",
+        serverIp: "203.0.113.10",
+        settings: { EnableDiscordLogs: false, AntiCrackWebhook: antiCrackUrl },
+      });
+
+    const event = {
+      type: "security:anti_crack",
+      data: {
+        action: "BLACKLISTED",
+        reason: "integrity mismatch",
+        detectedAt: "2026-07-26T20:00:00.000Z",
+      },
+    };
+    await observeLicenseDiscordEvent("license-cache-test", event);
+    await flushDiscordWebhookQueue();
+    invalidateLicenseWebhookCache("license-cache-test");
+    await observeLicenseDiscordEvent("license-cache-test", event);
+    await flushDiscordWebhookQueue();
+
+    expect(dbMock.license.findUnique).toHaveBeenCalledTimes(2);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(String(fetchMock.mock.calls[0]![0])).toBe(`${antiCrackUrl}?wait=true`);
+  });
+
+  it("does not send an invalid global webhook URL", async () => {
+    const fetchMock = successfulFetch();
+    vi.stubGlobal("fetch", fetchMock);
+    process.env.DISCORD_WEBHOOK_CHAT = "https://discord.com.attacker.test/api/webhooks/1/token";
+
+    enqueueGlobalDiscordLog("chat", { title: "Must not leave the server" });
+    await flushDiscordWebhookQueue();
+
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+});

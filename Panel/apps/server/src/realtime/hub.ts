@@ -3,6 +3,7 @@ import type { Server } from "node:http";
 import { WebSocketServer, WebSocket } from "ws";
 import Redis from "ioredis";
 import { auth } from "../auth.js";
+import { observeLicenseDiscordEvent } from "../lib/discord-webhooks.js";
 import { getOwnedLicense, isLicenseAdmin } from "../lib/license-access.js";
 
 const REDIS_URL = process.env.REDIS_URL ?? "redis://localhost:56379";
@@ -85,8 +86,6 @@ subscriber.psubscribe(`${CHANNEL_PREFIX}*${CHANNEL_SUFFIX}`).catch((err) => {
 subscriber.on("pmessage", (_pattern, channel, message) => {
   const licenseId = licenseIdFromChannel(channel);
   if (!licenseId) return;
-  const clients = localClients.get(licenseId);
-  if (!clients) return;
 
   // Parsing every message is new cost this handler didn't pay before (a plain string passthrough
   // was enough while every recipient got the identical payload) - necessary now that redaction is
@@ -97,10 +96,16 @@ subscriber.on("pmessage", (_pattern, channel, message) => {
   let redactedJson: string | null = null;
   try {
     envelope = JSON.parse(message);
+    void observeLicenseDiscordEvent(licenseId, envelope!).catch((error) => {
+      console.error("[discord-webhook] failed to process license event", error);
+    });
   } catch {
     // Malformed JSON should never happen (we're the only publisher) - fail open to the raw
     // string rather than silently dropping a legitimate event over a parsing quirk.
   }
+
+  const clients = localClients.get(licenseId);
+  if (!clients) return;
 
   for (const [client, canSeeReason] of clients) {
     if (client.readyState !== WebSocket.OPEN) continue;

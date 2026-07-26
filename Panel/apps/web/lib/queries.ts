@@ -558,10 +558,6 @@ export function useCreateRedemptionKeys() {
   });
 }
 
-export function usePublicBans() {
-  return useQuery({ queryKey: ["public-bans"], queryFn: api.getPublicBans });
-}
-
 export function useRedeemCode() {
   const queryClient = useQueryClient();
   return useMutation({

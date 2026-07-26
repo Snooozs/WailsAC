@@ -7,6 +7,7 @@ import { auth } from "./auth.js";
 import { requireAdmin, requireAuth } from "./middleware/require-auth.js";
 import { apiAuthMiddleware } from "./middleware/api-auth.middleware.js";
 import { attachRealtimeHub } from "./realtime/hub.js";
+import { discordAuditMiddleware } from "./lib/discord-webhooks.js";
 import { startTicketCleanupJob } from "./lib/ticket-cleanup.js";
 import { v1Router } from "./routes/v1/index.js";
 
@@ -26,7 +27,6 @@ import { apiKeysRouter } from "./routes/api-keys.js";
 import { versionsRouter } from "./routes/versions.js";
 import { adminRouter } from "./routes/admin.js";
 import { devlogsRouter } from "./routes/devlogs.js";
-import { publicRouter } from "./routes/public.js";
 import { redeemRouter } from "./routes/redeem.js";
 import { paymentsRouter, handleHeleketWebhook } from "./routes/payments.js";
 import { legacyAuthRouter } from "./routes/legacy-auth.js";
@@ -56,7 +56,10 @@ app.post("/api/payments/webhook/heleket", express.raw({ type: "*/*" }), handleHe
 
 app.use(express.json());
 
-app.use("/api/public", publicRouter);
+// Captures successful and failed state-changing Panel actions after downstream auth/routes have
+// populated req.user and produced their final status. Dedicated ticket/chat webhooks are excluded
+// inside the middleware so those events are not duplicated into the admin channel.
+app.use("/api", discordAuditMiddleware);
 
 app.use("/api", requireAuth, statsRouter);
 app.use("/api", requireAuth, licensesRouter);

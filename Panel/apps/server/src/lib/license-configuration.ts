@@ -39,7 +39,7 @@ export function withLicenseConfigurationDefaults(
 
 const SETTINGS_DEFAULTS: Readonly<LicenseSettings> = Object.freeze({
   EnableDiscordLogs: false,
-  ShowIpAddress: false,
+  ShowIpAddress: true,
   MainWebhook: "",
   EntitiesWebhook: "",
   ExplosionsWebhook: "",
@@ -47,6 +47,7 @@ const SETTINGS_DEFAULTS: Readonly<LicenseSettings> = Object.freeze({
   UnbansWebhook: "",
   ConnectionsWebhook: "",
   CommunityLogsWebhook: "",
+  AntiCrackWebhook: "",
   EnableBans: true,
   DisableBypassesForAdmins: false,
   EnableScreenShots: true,

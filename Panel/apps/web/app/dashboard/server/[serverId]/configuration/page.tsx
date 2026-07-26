@@ -47,6 +47,7 @@ const SETTINGS_GROUPS = [
       ["UnbansWebhook", "Unbans webhook URL", "string"],
       ["ConnectionsWebhook", "Connections webhook URL", "string"],
       ["CommunityLogsWebhook", "Community logs webhook URL", "string"],
+      ["AntiCrackWebhook", "Anti-crack webhook URL", "string"],
     ],
   },
   {
@@ -178,7 +179,7 @@ export default function ConfigurationPage() {
                     return <div key={key} className="flex items-center justify-between gap-3"><Label>{label}</Label><Switch checked={Boolean(value)} onCheckedChange={(checked) => setSetting(key, type, checked)} /></div>;
                   }
                   const inputValue = type === "list" ? (Array.isArray(value) ? value.join(", ") : "") : String(value ?? "");
-                  return <div key={key} className="space-y-2"><Label>{label}</Label><Input type={type === "number" ? "number" : "text"} value={inputValue} onChange={(event) => setSetting(key, type, event.target.value)} className="rounded-none" /></div>;
+                  return <div key={key} className="space-y-2"><Label>{label}</Label><Input type={type === "number" ? "number" : key.endsWith("Webhook") ? "password" : "text"} autoComplete={key.endsWith("Webhook") ? "off" : undefined} value={inputValue} onChange={(event) => setSetting(key, type, event.target.value)} className="rounded-none" /></div>;
                 })}
                 <Button className="rounded-none" disabled={updateLegacySettings.isPending} onClick={() => updateLegacySettings.mutate(mergedSettings as LicenseSettings, { onSuccess: () => { setSettingsDraft({}); toast.success("Server configuration saved"); }, onError: () => toast.error("Could not save server configuration") })}>{updateLegacySettings.isPending ? "Savingâ€¦" : "Save settings"}</Button>
               </CardContent>

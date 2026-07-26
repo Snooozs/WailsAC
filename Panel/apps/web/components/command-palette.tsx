@@ -8,7 +8,6 @@ import {
   Search,
   Server,
   Settings,
-  ShieldAlert,
   ShoppingCart,
   Ticket,
   Users,
@@ -56,9 +55,6 @@ export function CommandPalette() {
         <CommandGroup heading="Navigation">
           <CommandItem onSelect={() => go("/dashboard")}>
             <LayoutDashboard /> Dashboard
-          </CommandItem>
-          <CommandItem onSelect={() => go("/cheaters")}>
-            <ShieldAlert /> Hall of Shame
           </CommandItem>
           <CommandItem onSelect={() => go("/dashboard/tickets")}>
             <Ticket /> Support tickets

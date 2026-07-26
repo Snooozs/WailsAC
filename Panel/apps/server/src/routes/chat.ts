@@ -3,6 +3,7 @@ import { z } from "zod";
 import { db } from "@wails/database";
 import { serializeChatMessage } from "../serialize.js";
 import { createRateLimiter } from "../lib/rate-limit.js";
+import { enqueueGlobalDiscordLog } from "../lib/discord-webhooks.js";
 
 export const chatRouter = Router();
 
@@ -66,16 +67,43 @@ chatRouter.post("/chat/messages", async (req, res) => {
     data: { authorId: req.user!.id, isStaff: req.user!.isAdmin, content: parsed.data.content },
     include: { author: true },
   });
+  enqueueGlobalDiscordLog("chat", {
+    title: "New panel chat message",
+    description: message.content,
+    color: message.isStaff ? 0x3b82f6 : 0x8b5cf6,
+    fields: [
+      { name: "Author", value: message.author.username, inline: true },
+      { name: "Author ID", value: message.authorId, inline: true },
+      { name: "Staff", value: message.isStaff ? "Yes" : "No", inline: true },
+      { name: "Message ID", value: message.id, inline: false },
+    ],
+    timestamp: message.createdAt.toISOString(),
+  });
   res.status(201).json(serializeChatMessage(message));
 });
 
 chatRouter.delete("/chat/messages/:id", async (req, res) => {
   if (!req.user!.isAdmin) return res.status(403).json({ error: "forbidden" });
 
-  const message = await db.chatMessage.findUnique({ where: { id: req.params.id } });
+  const message = await db.chatMessage.findUnique({
+    where: { id: req.params.id },
+    include: { author: true },
+  });
   if (!message) return res.status(404).json({ error: "not_found" });
 
   await db.chatMessage.delete({ where: { id: message.id } });
+  enqueueGlobalDiscordLog("chat", {
+    title: "Panel chat message deleted",
+    description: message.content,
+    color: 0x64748b,
+    fields: [
+      { name: "Original author", value: message.author.username, inline: true },
+      { name: "Original author ID", value: message.authorId, inline: true },
+      { name: "Deleted by", value: req.user!.username, inline: true },
+      { name: "Message ID", value: message.id, inline: false },
+    ],
+    timestamp: message.createdAt.toISOString(),
+  });
   res.status(204).end();
 });
 
@@ -92,6 +120,17 @@ chatRouter.post("/chat/users/:userId/mute", async (req, res) => {
 
   const chatMutedUntil = new Date(Date.now() + parsed.data.minutes * 60_000);
   await db.user.update({ where: { id: target.id }, data: { chatMutedUntil } });
+  enqueueGlobalDiscordLog("chat", {
+    title: "Panel chat user muted",
+    color: 0xf59e0b,
+    fields: [
+      { name: "User", value: target.username, inline: true },
+      { name: "User ID", value: target.id, inline: true },
+      { name: "Muted by", value: req.user!.username, inline: true },
+      { name: "Duration", value: `${parsed.data.minutes} minutes`, inline: true },
+      { name: "Muted until", value: chatMutedUntil.toISOString(), inline: false },
+    ],
+  });
   res.json({ chatMutedUntil: chatMutedUntil.toISOString() });
 });
 
@@ -102,5 +141,14 @@ chatRouter.post("/chat/users/:userId/unmute", async (req, res) => {
   if (!target) return res.status(404).json({ error: "not_found" });
 
   await db.user.update({ where: { id: target.id }, data: { chatMutedUntil: null } });
+  enqueueGlobalDiscordLog("chat", {
+    title: "Panel chat user unmuted",
+    color: 0x22c55e,
+    fields: [
+      { name: "User", value: target.username, inline: true },
+      { name: "User ID", value: target.id, inline: true },
+      { name: "Unmuted by", value: req.user!.username, inline: true },
+    ],
+  });
   res.status(204).end();
 });

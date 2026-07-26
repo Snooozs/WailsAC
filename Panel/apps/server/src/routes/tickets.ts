@@ -3,6 +3,7 @@ import { z } from "zod";
 import { db } from "@wails/database";
 import { serializeTicket, serializeTicketMessage, serializeTicketTranscript } from "../serialize.js";
 import { archiveAndDeleteTicket } from "../lib/ticket-transcript.js";
+import { enqueueGlobalDiscordLog, ticketPanelUrl } from "../lib/discord-webhooks.js";
 
 export const ticketsRouter = Router();
 
@@ -37,6 +38,18 @@ ticketsRouter.delete("/tickets/:id", async (req, res) => {
   if (!ticket) return res.status(404).json({ error: "not_found" });
 
   await archiveAndDeleteTicket(ticket, req.user!.username);
+  enqueueGlobalDiscordLog("tickets", {
+    title: "Ticket deleted",
+    color: 0x64748b,
+    fields: [
+      { name: "Ticket", value: ticket.title, inline: false },
+      { name: "Ticket ID", value: ticket.id, inline: false },
+      { name: "Author", value: ticket.author.username, inline: true },
+      { name: "Deleted by", value: req.user!.username, inline: true },
+      { name: "Status", value: ticket.status, inline: true },
+      { name: "Messages", value: String(ticket.messages.length), inline: true },
+    ],
+  });
   res.status(204).end();
 });
 
@@ -78,6 +91,20 @@ ticketsRouter.post("/tickets", async (req, res) => {
     },
     include: ticketInclude,
   });
+  enqueueGlobalDiscordLog("tickets", {
+    title: "Ticket opened",
+    description: parsed.data.content,
+    color: 0xf59e0b,
+    fields: [
+      { name: "Title", value: ticket.title, inline: false },
+      { name: "Ticket ID", value: ticket.id, inline: false },
+      { name: "Author", value: req.user!.username, inline: true },
+      { name: "Author ID", value: req.user!.id, inline: true },
+      { name: "Staff", value: req.user!.isAdmin ? "Yes" : "No", inline: true },
+      { name: "Panel", value: ticketPanelUrl(ticket.id), inline: false },
+    ],
+    timestamp: ticket.createdAt.toISOString(),
+  });
   res.status(201).json(serializeTicket(ticket));
 });
 
@@ -110,6 +137,19 @@ ticketsRouter.post("/tickets/:id/messages", async (req, res) => {
     db.ticket.update({ where: { id: ticket.id }, data: { updatedAt: new Date(), ...statusUpdate } }),
   ]);
 
+  enqueueGlobalDiscordLog("tickets", {
+    title: "New ticket message",
+    description: parsed.data.content,
+    color: req.user!.isAdmin ? 0x3b82f6 : 0xf59e0b,
+    fields: [
+      { name: "Ticket ID", value: ticket.id, inline: false },
+      { name: "Author", value: req.user!.username, inline: true },
+      { name: "Author ID", value: req.user!.id, inline: true },
+      { name: "Staff", value: req.user!.isAdmin ? "Yes" : "No", inline: true },
+      { name: "Panel", value: ticketPanelUrl(ticket.id), inline: false },
+    ],
+    timestamp: message.createdAt.toISOString(),
+  });
   res.status(201).json(serializeTicketMessage(message));
 });
 
@@ -133,6 +173,18 @@ ticketsRouter.patch("/tickets/:id/status", async (req, res) => {
     where: { id: ticket.id },
     data: { status: parsed.data.status, updatedAt: new Date() },
     include: ticketInclude,
+  });
+  enqueueGlobalDiscordLog("tickets", {
+    title: "Ticket status changed",
+    color: parsed.data.status === "CLOSED" ? 0x22c55e : 0x3b82f6,
+    fields: [
+      { name: "Ticket", value: ticket.title, inline: false },
+      { name: "Ticket ID", value: ticket.id, inline: false },
+      { name: "Changed by", value: req.user!.username, inline: true },
+      { name: "Previous status", value: ticket.status, inline: true },
+      { name: "New status", value: parsed.data.status, inline: true },
+      { name: "Panel", value: ticketPanelUrl(ticket.id), inline: false },
+    ],
   });
   res.json(serializeTicket(updated));
 });

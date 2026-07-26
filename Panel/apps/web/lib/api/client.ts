@@ -718,14 +718,6 @@ export async function getServerHealthOverview(): Promise<ServerHealthOverview> {
 }
 
 // ---------------------------------------------------------------------------
-// Cheaters (public hall of shame)
-// ---------------------------------------------------------------------------
-
-export async function getPublicBans(): Promise<Ban[]> {
-  return request("/public/bans");
-}
-
-// ---------------------------------------------------------------------------
 // Redeem
 // ---------------------------------------------------------------------------
 

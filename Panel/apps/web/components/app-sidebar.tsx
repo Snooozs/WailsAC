@@ -13,7 +13,6 @@ import {
   Search,
   Server,
   Settings,
-  ShieldAlert,
   ShieldUser,
   ShoppingCart,
   Tag,
@@ -48,7 +47,6 @@ const mainNav = [
   { title: "Download", url: "/dashboard/download", icon: Download },
   { title: "Models", url: "/dashboard/models", icon: Drama },
   { title: "Shop", url: "/dashboard/shop", icon: ShoppingCart },
-  { title: "Hall of Shame", url: "/cheaters", icon: ShieldAlert },
   { title: "ToS", url: "/dashboard/tos", icon: ScrollText },
 ];
 

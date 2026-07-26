@@ -1,4 +1,5 @@
 import { db } from "@wails/database";
+import { enqueueGlobalDiscordLog } from "./discord-webhooks.js";
 import { archiveAndDeleteTicket } from "./ticket-transcript.js";
 
 const CHECK_INTERVAL_MS = 60 * 60 * 1000; // hourly is plenty for a 7-day threshold
@@ -21,6 +22,18 @@ async function deleteOldClosedTickets(): Promise<void> {
 
   for (const ticket of tickets) {
     await archiveAndDeleteTicket(ticket, DELETED_BY_SYSTEM);
+    enqueueGlobalDiscordLog("tickets", {
+      title: "Ticket auto-deleted",
+      color: 0x64748b,
+      fields: [
+        { name: "Ticket", value: ticket.title, inline: false },
+        { name: "Ticket ID", value: ticket.id, inline: false },
+        { name: "Author", value: ticket.author.username, inline: true },
+        { name: "Status", value: ticket.status, inline: true },
+        { name: "Messages", value: String(ticket.messages.length), inline: true },
+        { name: "Retention", value: "Closed for more than 7 days", inline: false },
+      ],
+    });
   }
   if (tickets.length > 0) console.log(`[tickets] auto-deleted ${tickets.length} ticket(s) closed for over 7 days`);
 }

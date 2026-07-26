@@ -483,9 +483,38 @@ describe("handlePlayerState — trusted optional fields (speed/weapon/ammo/vehic
       10
     );
 
+    expect(publishLicenseEventMock).toHaveBeenCalledTimes(2);
+    expect(publishLicenseEventMock).toHaveBeenCalledWith("lic-1", "players:live", {
+      players: [validPlayer],
+    });
+    expect(publishLicenseEventMock).toHaveBeenCalledWith("lic-1", "player:joined", {
+      player: validPlayer,
+    });
+  });
+
+  it("does not emit a duplicate join when the player already existed in the previous live snapshot", async () => {
+    redisMock.get.mockResolvedValueOnce(JSON.stringify([validPlayer]));
+
+    const result = await handlePlayerState(fakeLicense, { players: [validPlayer] });
+
+    expect(result).toEqual({ ok: true });
     expect(publishLicenseEventMock).toHaveBeenCalledTimes(1);
     expect(publishLicenseEventMock).toHaveBeenCalledWith("lic-1", "players:live", {
       players: [validPlayer],
+    });
+  });
+
+  it("emits player:left with the last trusted snapshot when a player disappears", async () => {
+    redisMock.get.mockResolvedValueOnce(JSON.stringify([validPlayer]));
+
+    const result = await handlePlayerState(fakeLicense, { players: [] });
+
+    expect(result).toEqual({ ok: true });
+    expect(publishLicenseEventMock).toHaveBeenCalledWith("lic-1", "players:live", {
+      players: [],
+    });
+    expect(publishLicenseEventMock).toHaveBeenCalledWith("lic-1", "player:left", {
+      player: validPlayer,
     });
   });
 
@@ -731,6 +760,11 @@ describe("Anti-Crack — isTamperError / blacklistLicense / handleBlacklist", ()
         banReason: "Anti-Crack: malformed JSON frame on authenticated ingress socket",
       },
     });
+    expect(publishLicenseEventMock).toHaveBeenCalledWith("lic-42", "security:anti_crack", {
+      action: "BLACKLISTED",
+      reason: "malformed JSON frame on authenticated ingress socket",
+      detectedAt: expect.any(String),
+    });
   });
 
   it("handleBlacklist (client self-report) still blacklists through the shared helper for a valid payload", async () => {
@@ -811,6 +845,11 @@ describe("Anti-Crack - resource integrity report", () => {
 
     expect(result).toEqual({ ok: true, data: { verified: false } });
     expect(dbMock.license.update).not.toHaveBeenCalled();
+    expect(publishLicenseEventMock).toHaveBeenCalledWith("lic-1", "security:anti_crack", {
+      action: "ADMIN_EXEMPTED",
+      reason: 'integrity check failed: unknown version "not-a-real-version"',
+      detectedAt: expect.any(String),
+    });
   });
 
   it("verifies an exact report against the stored bundle", async () => {

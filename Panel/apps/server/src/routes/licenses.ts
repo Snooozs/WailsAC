@@ -6,6 +6,11 @@ import { getAccessibleLicenseWhere, getLicenseForPermission, getOwnedLicense } f
 import { withLicenseConfigurationDefaults } from "../lib/license-configuration.js";
 import { computeHealthStatus } from "../lib/health-status.js";
 import {
+  invalidateLicenseWebhookCache,
+  isDiscordWebhookUrl,
+  isLicenseWebhookSetting,
+} from "../lib/discord-webhooks.js";
+import {
   defaultLicenseConfiguration,
   defaultLicenseSettings,
   licenseSettingKeys,
@@ -189,10 +194,24 @@ const settingValueSchema = z.union([
   z.array(z.string().max(256)).max(256),
   z.null(),
 ]);
-const settingsSchemaV2 = z.record(z.string().min(1).max(64), settingValueSchema).refine(
-  (settings) => Object.keys(settings).every((key) => licenseSettingKeys.has(key)),
-  { message: "unknown_setting" }
-);
+const settingsSchemaV2 = z
+  .record(z.string().min(1).max(64), settingValueSchema)
+  .refine(
+    (settings) => Object.keys(settings).every((key) => licenseSettingKeys.has(key)),
+    { message: "unknown_setting" }
+  )
+  .superRefine((settings, ctx) => {
+    for (const [key, value] of Object.entries(settings)) {
+      if (!isLicenseWebhookSetting(key)) continue;
+      if (typeof value !== "string" || (value !== "" && !isDiscordWebhookUrl(value))) {
+        ctx.addIssue({
+          code: "custom",
+          path: [key],
+          message: "invalid_discord_webhook_url",
+        });
+      }
+    }
+  });
 
 licensesRouter.get("/licenses/:id/settings", async (req, res) => {
   const license = await getLicenseForPermission(req.params.id, req.user!, "CONFIGURATION");
@@ -207,6 +226,7 @@ licensesRouter.patch("/licenses/:id/settings", async (req, res) => {
   if (!parsed.success) return res.status(400).json({ error: "invalid_body", details: parsed.error.flatten() });
   const settings = withLicenseSettingsDefaults(parsed.data as LicenseSettings);
   const updated = await db.license.update({ where: { id: license.id }, data: { settings } });
+  invalidateLicenseWebhookCache(license.id);
   res.json(withLicenseSettingsDefaults((updated.settings ?? {}) as LicenseSettings));
 });
 

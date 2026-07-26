@@ -32,6 +32,19 @@ docker compose --env-file .env.production -f docker-compose.prod.yml up -d
 The services use `restart: unless-stopped`, so they return automatically after
 a host or Docker restart.
 
+## Discord log webhooks
+
+Global destinations are configured only in `.env.production`; the complete variable list is in
+`.env.production.example`. They are split into tickets, panel chat, player connections, bans,
+unbans, public bans, anti-crack, server health/logs, and panel admin actions. Restart the `server`
+service after changing a global destination.
+
+Per-license destinations are managed from the server configuration page. They retain the existing
+separate connection, ban, unban, entity, explosion, weapon, and community-log settings and add a
+dedicated anti-crack webhook. `EnableDiscordLogs` remains the master switch for all per-license
+delivery. Only full HTTPS Discord webhook URLs are accepted. Webhook tokens must never be copied to
+logs, tickets, source control, or screenshots.
+
 ## Update checklist
 
 1. Create a MariaDB/Postgres backup and preserve `.env.production` separately.
