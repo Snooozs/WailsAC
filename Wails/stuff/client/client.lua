@@ -571,7 +571,7 @@ local trustedTriggerServerEvent = nativeSnapshot.TriggerServerEvent
 -- just above); every bootstrap-phase `bootstrapX`/`debugProbe` local far above (a different phase,
 -- verified and used BEFORE this table or even nativeSnapshot fully exist, as an intentionally
 -- independent second root of trust); and every "state cell" elsewhere in this file
--- (trustedReport/trustedTransport/trustedWailsTable/trustedIsEnabled/trustedFunctions/
+-- (trustedBanPlayer/trustedTransport/trustedWailsTable/trustedIsEnabled/trustedFunctions/
 -- trustedSessionToken/trustedDetectionConfig/trustedSecureSend/trustedDebugReferenceBaseline/the
 -- metatable-baseline variables) - those are not interchangeable utility shortcuts, each is one
 -- specific, meaningfully-named state holder the watchdog compares against, and folding them in here
@@ -1085,7 +1085,7 @@ end
 -- slot has a value - the same freeze-on-first-set trap already caught and fixed for Native once
 -- before. Its own protection is a private local + watchdog-restored readonly view instead (see
 -- detectionConfig/trustedDetectionConfigView below), not this immediate-write guard.
-local protectedWailsSlots = { Native = true, Report = true, Transport = true, IsEnabled = true, Functions = true }
+local protectedWailsSlots = { Native = true, BanPlayer = true, Transport = true, IsEnabled = true, Functions = true }
 local WAILS_METATABLE_LOCK = 'Wails:locked'
 local trustedWailsNewIndex = function(t, key, value)
     if protectedWailsSlots[key] and Trusted.rawget(t, key) ~= nil then
@@ -1136,7 +1136,7 @@ trustedWailsTable.Native = setmetatable({}, nativeProxyMetatable)
 -- captured TriggerServerEvent reference.
 local Native = trustedWailsTable.Native
 local NATIVE_SLOT_GUARD_INTERVAL_MS = 1000
-local trustedReport = nil
+local trustedBanPlayer = nil
 local trustedTransport = nil
 local trustedIsEnabled = nil
 local trustedFunctions = nil
@@ -1335,9 +1335,9 @@ Trusted.Citizen.CreateThread(function()
             Trusted.rawset(Native, name, nil)
             if reportTamper then reportTamper('native-shadow', Trusted.tostring(name)) end
         end
-        if trustedReport and Trusted.rawget(trustedWailsTable, 'Report') ~= trustedReport then
-            Trusted.rawset(trustedWailsTable, 'Report', trustedReport)
-            if reportTamper then reportTamper('wails-api-slot', 'Report') end
+        if trustedBanPlayer and Trusted.rawget(trustedWailsTable, 'BanPlayer') ~= trustedBanPlayer then
+            Trusted.rawset(trustedWailsTable, 'BanPlayer', trustedBanPlayer)
+            if reportTamper then reportTamper('wails-api-slot', 'BanPlayer') end
         end
         if trustedTransport and Trusted.rawget(trustedWailsTable, 'Transport') ~= trustedTransport then
             Trusted.rawset(trustedWailsTable, 'Transport', trustedTransport)
@@ -3606,20 +3606,19 @@ Trusted.Citizen.CreateThread(function()
     end
 end)
 
---- Reports a confirmed detection to the server for validation + banning.
+--- Requests a confirmed player ban from the server for validation + enforcement.
 --- @param detectionType string one of the categories from CLAUDE.md (e.g. "Teleport", "NoClip")
 --- @param reason string human-readable reason shown in the Panel's ban list
--- The public Wails.Report slot below remains a compatibility surface for older user snippets.
--- Detection code embedded in this fused chunk must call the private `reportDetection` alias
--- instead: a same-environment executor can temporarily rawset an existing public table field
--- before the 1s watchdog gets a chance to restore it, while it cannot reach this lexical closure.
+-- User-authored detections call the single public entry point `Wails.BanPlayer(type, reason)`.
+-- The function still sends a validated detection report over the authenticated transport; the
+-- server remains the only side that actually decides/enforces the ban.
 -- Calls the private secureSend directly, NOT Transport.Send/Wails.Transport.Send. The watchdog
 -- above only clears a rawset(Transport, "Send", noop) shadow once every
 -- NATIVE_SLOT_GUARD_INTERVAL_MS (1000ms) - an attacker who sets the shadow, waits for exactly this
 -- call to route through it, then clears the shadow again before the next tick would silently eat
 -- every detection report and never show up as a lasting mismatch. Ordinary table/global shadowing
 -- cannot touch secureSend; the debug-upvalue path is separately blocked and repaired below.
-local trustedReportBody = function(detectionType, reason)
+local trustedBanPlayerBody = function(detectionType, reason)
     if not sessionToken then return end
     local reportId = notePendingDetectionReport(detectionType, reason)
     if not secureSend('detection_report', { reportId = reportId, detectionType = detectionType, reason = reason }, 'critical') then
@@ -3629,9 +3628,8 @@ end
 -- Do not use LPH_NO_UPVALUES here: Luraph only permits that macro for Lua runtimes with
 -- getfenv/setfenv, while FiveM runs Lua 5.4. These bodies are instead protected by the stable
 -- upvalue baseline/recovery below, which works on the actual target runtime.
-trustedWailsTable.Report = trustedReportBody
-trustedReport = trustedWailsTable.Report
-local reportDetection = trustedReportBody
+trustedWailsTable.BanPlayer = trustedBanPlayerBody
+trustedBanPlayer = trustedWailsTable.BanPlayer
 
 --- Detections should check this before running their loop body, so a Panel-side toggle
 --- (delivered at auth handshake) actually disables them without a resource restart.
@@ -3655,7 +3653,7 @@ local isDetectionEnabled = trustedIsEnabledBody
 --- protectNative/protectCitizenNative call-stack validator with one public call - a new hole, not a
 --- cleanup) or debug.setupvalue/sethook/etc. (exactly what protectDebugFunction further down exists
 --- to keep off the public debug table in the first place).
--- No separate named "Body" local here (unlike trustedReportBody/trustedIsEnabledBody above): those
+-- No separate named "Body" local here (unlike trustedBanPlayerBody/trustedIsEnabledBody above): those
 -- two exist as named locals specifically so verifyTrustedPublicClosures further down can run
 -- restoreNamedUpvalue against their SECURITY-CRITICAL MUTABLE upvalues (sessionToken, secureSend,
 -- detectionConfig - state an attacker gains something real from tampering via debug.setupvalue).
@@ -3678,7 +3676,7 @@ trustedWailsTable.Functions = {
 trustedFunctions = trustedWailsTable.Functions
 
 -- Public function identity alone is insufficient: debug.setupvalue can rewrite a closure while
--- leaving `before == Wails.Report` true. This runtime verifier repairs both public bodies and
+-- leaving `before == Wails.BanPlayer` true. This runtime verifier repairs both public bodies and
 -- their mutable state if a pre-captured debug primitive bypasses the public debug wrappers above.
 local function captureStableUpvalues(fn, excludedNames)
     local baseline = {}
@@ -3695,11 +3693,11 @@ end
 
 local publicClosureBaselines = {
     {
-        label = 'Report',
-        fn = trustedReport,
+        label = 'BanPlayer',
+        fn = trustedBanPlayer,
         -- These are legitimate live cells. Their current authoritative values are restored
         -- explicitly below; freezing the boot-time nil values here used to undo wails:init.
-        upvalues = captureStableUpvalues(trustedReport, { sessionToken = true, secureSend = true }),
+        upvalues = captureStableUpvalues(trustedBanPlayer, { sessionToken = true, secureSend = true }),
     },
     {
         label = 'IsEnabled',
@@ -3713,7 +3711,7 @@ local publicClosureBaselines = {
         -- The session/browser fields legitimately change during wails:init and NUI recovery.
         -- All remaining dependencies (the private capability, SendNUI bridge and trusted type
         -- primitive) must never change; an upvalue swap here would otherwise silence every secure
-        -- report while Wails.Report itself still has the correct function identity.
+        -- report while Wails.BanPlayer itself still has the correct function identity.
         upvalues = captureStableUpvalues(trustedSecureSend, {
             transportSessionId = true,
             transportBrowserReady = true,
@@ -3759,19 +3757,19 @@ verifyTrustedPublicClosures = function()
     -- every other Wails closure sees, which is why comparing only the public function is useless.
     if sessionToken ~= trustedSessionToken then
         sessionToken = trustedSessionToken
-        if reportTamper then reportTamper('closure-upvalue', 'Report.sessionToken') end
+        if reportTamper then reportTamper('closure-upvalue', 'BanPlayer.sessionToken') end
     end
     if secureSend ~= trustedSecureSend then
         secureSend = trustedSecureSend
-        if reportTamper then reportTamper('closure-upvalue', 'Report.secureSend') end
+        if reportTamper then reportTamper('closure-upvalue', 'BanPlayer.secureSend') end
     end
     if detectionConfig ~= trustedDetectionConfig then
         detectionConfig = trustedDetectionConfig
         if reportTamper then reportTamper('closure-upvalue', 'IsEnabled.detectionConfig') end
     end
 
-    restoreNamedUpvalue(trustedReportBody, 'Report', 'sessionToken', trustedSessionToken)
-    restoreNamedUpvalue(trustedReportBody, 'Report', 'secureSend', trustedSecureSend)
+    restoreNamedUpvalue(trustedBanPlayerBody, 'BanPlayer', 'sessionToken', trustedSessionToken)
+    restoreNamedUpvalue(trustedBanPlayerBody, 'BanPlayer', 'secureSend', trustedSecureSend)
     restoreNamedUpvalue(trustedIsEnabledBody, 'IsEnabled', 'detectionConfig', trustedDetectionConfig)
 
     -- Restore in-place edits such as `for k in pairs(config) do config[k] = false end`.
@@ -4157,142 +4155,149 @@ end
 
 
 
---[[
-local function reportnoclip(reason)
-    reportDetection('AntiNoclip', reason)
-end
 
-Wails.Native['CreateThread'](function()
+
+--[[
+Wails.Native.CreateThread(function()
     local uzuinccounter = 0
+    local universalncwarns = 0
+    local universalncWindowStartedAt = Wails.Native.GetGameTimer()
+    local universalncReported = false
+    local entitycoordsdiese = nil
 
     while true do
         if not isDetectionEnabled('AntiNoclip') then
-            Wails.Native['Wait'](10000)
+            Wails.Native.Wait(10000)
         else
-            Wails.Native['Wait'](1000)
-            local ped = Wails.Native['PlayerPedId']()
-            local playerId = Wails.Native['PlayerId']()
+            Wails.Native.Wait(1000)
+            local ped = Wails.Native.PlayerPedId()
+            local playerId = Wails.Native.PlayerId()
 
-            local weapondamage = Wails.Native['GetWeaponDamageType'](Wails.Native['GetSelectedPedWeapon'](ped))
-            local vel = Wails.Native['GetEntityVelocity'](ped)
-            local entitycoordsdiese = Wails.Native['GetEntityCoords'](ped)
-            local universalncwarns = 0
-            local universalnctime = Wails.Native['GetGameTimer']()
+            local weapondamage = Wails.Native.GetWeaponDamageType(Wails.Native.GetSelectedPedWeapon(ped))
+            local vel = Wails.Native.GetEntityVelocity(ped)
+            local currentEntityCoords = Wails.Native.GetEntityCoords(ped)
+            local now = Wails.Native.GetGameTimer()
 
-            if Wails.Native['IsPedClimbing'](ped)
-                and not Wails.Native['IsPlayerClimbing'](playerId)
-                and Wails.Native['GetEntityCollisionDisabled'](ped)
-                and not Wails.Native['IsPedInAnyVehicle'](ped, false)
+            -- The warning budget belongs to a 30-second window, not to one loop iteration. The
+            -- previous placement inside `while` reset it every second, making the `> 2` branch
+            -- unreachable and allowing a persistent anomaly to evade the intended escalation.
+            if now - universalncWindowStartedAt >= 30000 then
+                universalncWindowStartedAt = now
+                universalncwarns = 0
+                universalncReported = false
+            end
+            if not entitycoordsdiese then entitycoordsdiese = currentEntityCoords end
+
+            if Wails.Native.IsPedClimbing(ped)
+                and not Wails.Native.IsPlayerClimbing(playerId)
+                and Wails.Native.GetEntityCollisionDisabled(ped)
+                and not Wails.Native.IsPedInAnyVehicle(ped, false)
             then
-                reportnoclip("Player tried to use noclip (V1)")
+                Wails.BanPlayer('AntiNoclip', "Player tried to use noclip (V1)")
             end
 
-            local right, forward, up, position = Wails.Native['GetEntityMatrix'](ped)
+            local right, forward, up, position = Wails.Native.GetEntityMatrix(ped)
             if entitycoordsdiese ~= position
-                and #(entitycoordsdiese - Wails.Native['GetFinalRenderedCamCoord']()) == 0
-                and Wails.Native['GetFollowPedCamViewMode']() ~= 0
+                and #(entitycoordsdiese - Wails.Native.GetFinalRenderedCamCoord()) == 0
+                and Wails.Native.GetFollowPedCamViewMode() ~= 0
             then
-                reportnoclip("Player tried to use noclip (V2)")
+                Wails.BanPlayer('AntiNoclip', "Player tried to use noclip (V2)")
             end
 
-            if not Wails.Native['IsEntityInAir'](ped)
-                and Wails.Native['IsPedFalling'](ped)
-                and not Wails.Native['IsPedRunningRagdollTask'](ped)
-                and not Wails.Native['IsPedRagdoll'](ped)
+            if not Wails.Native.IsEntityInAir(ped)
+                and Wails.Native.IsPedFalling(ped)
+                and not Wails.Native.IsPedRunningRagdollTask(ped)
+                and not Wails.Native.IsPedRagdoll(ped)
             then
-                reportnoclip("Player tried to use noclip (V3)")
+                Wails.BanPlayer('AntiNoclip', "Player tried to use noclip (V3)")
             end
 
-            if Wails.Native['IsPedRagdoll'](ped)
-                and Wails.Native['GetEntityCollisionDisabled'](ped)
-                and Wails.Native['IsPedFalling'](ped)
-                and not Wails.Native['IsPedRunningRagdollTask'](ped)
+            if Wails.Native.IsPedRagdoll(ped)
+                and Wails.Native.GetEntityCollisionDisabled(ped)
+                and Wails.Native.IsPedFalling(ped)
+                and not Wails.Native.IsPedRunningRagdollTask(ped)
             then
-                reportnoclip("Player tried to use noclip (V4)")
+                Wails.BanPlayer('AntiNoclip', "Player tried to use noclip (V4)")
             end
 
-            if not Wails.Native['IsEntityInWater'](ped) and Wails.Native['IsPedSwimming'](ped) then
-                reportnoclip("Player tried to use noclip (V5)")
+            if not Wails.Native.IsEntityInWater(ped) and Wails.Native.IsPedSwimming(ped) then
+                Wails.BanPlayer('AntiNoclip', "Player tried to use noclip (V5)")
             end
 
-            if Wails.Native['IsPedFalling'](ped) and not Wails.Native['GetIsTaskActive'](ped, 423) then
-                reportnoclip("Player tried to use noclip (V6)")
+            if Wails.Native.IsPedFalling(ped) and not Wails.Native.GetIsTaskActive(ped, 423) then
+                Wails.BanPlayer('AntiNoclip', "Player tried to use noclip (V6)")
             end
 
-            if Wails.Native['IsPedRagdoll'](ped)
-                and Wails.Native['IsPedFalling'](ped)
-                and not Wails.Native['IsPedRunningRagdollTask'](ped)
-                and Wails.Native['GetEntityCollisionDisabled'](ped)
+            if Wails.Native.IsPedRagdoll(ped)
+                and Wails.Native.IsPedFalling(ped)
+                and not Wails.Native.IsPedRunningRagdollTask(ped)
+                and Wails.Native.GetEntityCollisionDisabled(ped)
             then
-                reportnoclip("Player tried to use noclip (V7)")
+                Wails.BanPlayer('AntiNoclip', "Player tried to use noclip (V7)")
             end
 
-            if Wails.Native['IsPedRagdoll'](ped)
-                and Wails.Native['IsPedFalling'](ped)
-                and not Wails.Native['IsPedRunningRagdollTask'](ped)
+            if Wails.Native.IsPedRagdoll(ped)
+                and Wails.Native.IsPedFalling(ped)
+                and not Wails.Native.IsPedRunningRagdollTask(ped)
             then
-                reportnoclip("Player tried to use noclip (V8)")
+                Wails.BanPlayer('AntiNoclip', "Player tried to use noclip (V8)")
             end
 
-            if Wails.Native['IsPedFalling'](ped)
-                and Wails.Native['IsPedOnFoot'](ped)
-                and not Wails.Native['IsPedRunningRagdollTask'](ped)
-                and not Wails.Native['IsPedRagdoll'](ped)
+            if Wails.Native.IsPedFalling(ped)
+                and Wails.Native.IsPedOnFoot(ped)
+                and not Wails.Native.IsPedRunningRagdollTask(ped)
+                and not Wails.Native.IsPedRagdoll(ped)
                 and vel.z == 0 and vel.y == 0 and vel.x == 0
             then
-                reportnoclip("Player tried to use noclip (V9)")
+                Wails.BanPlayer('AntiNoclip', "Player tried to use noclip (V9)")
             end
 
-            if not Wails.Native['IsEntityInAir'](ped)
-                and Wails.Native['IsPedFalling'](ped)
-                and Wails.Native['IsPedRunningRagdollTask'](ped)
-                and not Wails.Native['IsPedRagdoll'](ped)
+            if not Wails.Native.IsEntityInAir(ped)
+                and Wails.Native.IsPedFalling(ped)
+                and Wails.Native.IsPedRunningRagdollTask(ped)
+                and not Wails.Native.IsPedRagdoll(ped)
             then
                 uzuinccounter = uzuinccounter + 1
             end
 
             if uzuinccounter > 1 then
-                reportnoclip("Player tried to use noclip (V11)")
+                Wails.BanPlayer('AntiNoclip', "Player tried to use noclip (V11)")
             end
 
             if uzuinccounter > 0 then
-                Wails.Native['Wait'](30000)
+                Wails.Native.Wait(30000)
                 uzuinccounter = 0
             end
 
-            if Wails.Native['GetEntityHeightAboveGround'](ped) > 5
-                and Wails.Native['IsPedOnFoot'](ped)
-                and not Wails.Native['IsEntityInWater'](ped)
-                and not Wails.Native['IsPedJumping'](ped)
-                and not Wails.Native['IsPedFalling'](ped)
-                and not Wails.Native['IsPedRagdoll'](ped)
-                and not Wails.Native['IsPedRunningRagdollTask'](ped)
-                and (Wails.Native['IsPedWalking'](ped) or Wails.Native['IsPedRunning'](ped))
+            if Wails.Native.GetEntityHeightAboveGround(ped) > 5
+                and Wails.Native.IsPedOnFoot(ped)
+                and not Wails.Native.IsEntityInWater(ped)
+                and not Wails.Native.IsPedJumping(ped)
+                and not Wails.Native.IsPedFalling(ped)
+                and not Wails.Native.IsPedRagdoll(ped)
+                and not Wails.Native.IsPedRunningRagdollTask(ped)
+                and (Wails.Native.IsPedWalking(ped) or Wails.Native.IsPedRunning(ped))
             then
                 if universalncwarns < 3 then
                     if entitycoordsdiese then
-                        Wails.Native['SetEntityCoords'](ped, entitycoordsdiese.x, entitycoordsdiese.y, entitycoordsdiese.z, false, false, false, false)
+                        Wails.Native.SetEntityCoords(ped, entitycoordsdiese.x, entitycoordsdiese.y, entitycoordsdiese.z, false, false, false, false)
                     end
                     universalncwarns = universalncwarns + 1
-                    universalnctime = Wails.Native['GetGameTimer']()
-                    if #(Wails.Native['GetEntityCoords'](ped) - entitycoordsdiese) > 10 then
-                        reportnoclip("Player tried to use noclip (V13)")
-                        universalncwarns = 0
+                    if #(Wails.Native.GetEntityCoords(ped) - entitycoordsdiese) > 10 then
+                        if not universalncReported then
+                            Wails.BanPlayer('AntiNoclip', "Player tried to use noclip (V13-distance)")
+                            universalncReported = true
+                        end
                     end
-                    if universalncwarns > 2 then
-                        reportnoclip("Player tried to use noclip (V13)")
-                        universalncwarns = 0
+                    if universalncwarns >= 3 and not universalncReported then
+                        Wails.BanPlayer('AntiNoclip', "Player tried to use noclip (V13-window)")
+                        universalncReported = true
                     end
                 end
             end
 
-            if Wails.Native['GetGameTimer']() - universalnctime > 10000 then
-                universalncwarns = 0
-                universalnctime = Wails.Native['GetGameTimer']()
-            end
-
             if universalncwarns < 1 then
-                entitycoordsdiese = Wails.Native['GetEntityCoords'](ped)
+                entitycoordsdiese = currentEntityCoords
             end
         end
     end

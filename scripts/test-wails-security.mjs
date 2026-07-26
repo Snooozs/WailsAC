@@ -171,7 +171,6 @@ assert.match(client, /protectedDynamicFunctions\[name\] = value/);
 assert.match(client, /rawset\(globalEnvironment, name, value\)/);
 assert.match(client, /reportTamper\('dynamic-native-slot', name\)/);
 assert.match(client, /local function readClientTimer\(\)/);
-assert.doesNotMatch(client, /\bNative\.GetGameTimer\s*\(/);
 const dynamicNamesBlock = blockBetween(
   client,
   "local PROTECTED_DYNAMIC_FUNCTION_NAMES = {",
@@ -213,7 +212,12 @@ for (const requiredName of [
 ]) {
   assert.ok(protectedGlobalNames.has(requiredName), `missing protected global function: ${requiredName}`);
 }
-const clientWithoutLineComments = client.replace(/--[^\r\n]*/g, "");
+// The user-owned Noclip draft is deliberately block-commented until it is enabled in production;
+// exclude that inactive draft from the executable native-call baseline while testing it directly
+// below. Anchor the block-comment match to a line start so the Lua string literal `--[[` in the
+// source scanner is not mistaken for a real comment.
+const clientWithoutBlockComments = client.replace(/^--\[\[\r?\n[\s\S]*?^\]\]\r?\n?/m, "");
+const clientWithoutLineComments = clientWithoutBlockComments.replace(/--[^\r\n]*/g, "");
 const allowedNativeMembers = new Set([
   "AddEventHandler", "CreateThread", "debug", "getmetatable", "ipairs", "json", "pcall", "print",
   "RegisterNetEvent", "RegisterNUICallback", "SendNUIMessage", "setmetatable", "string",
@@ -532,20 +536,29 @@ assert.match(client, /local trustedSessionToken = nil/);
 assert.match(client, /local trustedSecureSend = secureSend/);
 assert.match(client, /local trustedDetectionConfigSnapshot = \{\}/);
 assert.match(client, /updateDetectionConfigBaseline\(detectionConfig\)/);
-assert.match(client, /trustedWailsTable\.Report = trustedReportBody/);
+assert.match(client, /trustedWailsTable\.BanPlayer = trustedBanPlayerBody/);
 assert.match(client, /trustedWailsTable\.IsEnabled = trustedIsEnabledBody/);
-assert.match(client, /local reportDetection = trustedReportBody/);
 assert.match(client, /local isDetectionEnabled = trustedIsEnabledBody/);
-assert.match(client, /reportDetection\('AntiNoclip', reason\)/);
 assert.match(client, /isDetectionEnabled\('AntiNoclip'\)/);
-assert.doesNotMatch(client, /LPH_NO_UPVALUES\(trusted(?:ReportBody|IsEnabledBody)\)/);
+assert.match(client, /local protectedWailsSlots = \{ Native = true, BanPlayer = true/);
+assert.match(client, /Wails\.BanPlayer\('AntiNoclip',/);
+assert.doesNotMatch(client, /Wails\.Report/);
+assert.doesNotMatch(client, /reportDetection/);
+const noclipDraft = blockBetween(client, "Wails.Native.CreateThread(function()\n    local uzuinccounter", "]]" );
+assert.match(noclipDraft, /local universalncwarns = 0/);
+assert.match(noclipDraft, /local universalncWindowStartedAt = Wails\.Native\.GetGameTimer\(\)/);
+assert.match(noclipDraft, /now - universalncWindowStartedAt >= 30000/);
+assert.match(noclipDraft, /universalncReported = false/);
+assert.doesNotMatch(noclipDraft, /local universalncwarns = 0\s*\n\s*local universalnctime/);
+assert.doesNotMatch(noclipDraft, /universalnctime/);
+assert.doesNotMatch(client, /LPH_NO_UPVALUES\(trusted(?:BanPlayerBody|IsEnabledBody)\)/);
 assert.match(client, /local publicClosureBaselines = \{/);
-assert.match(client, /restoreNamedUpvalue\(trustedReportBody, 'Report', 'sessionToken', trustedSessionToken\)/);
-assert.match(client, /restoreNamedUpvalue\(trustedReportBody, 'Report', 'secureSend', trustedSecureSend\)/);
+assert.match(client, /restoreNamedUpvalue\(trustedBanPlayerBody, 'BanPlayer', 'sessionToken', trustedSessionToken\)/);
+assert.match(client, /restoreNamedUpvalue\(trustedBanPlayerBody, 'BanPlayer', 'secureSend', trustedSecureSend\)/);
 assert.match(client, /restoreNamedUpvalue\(trustedIsEnabledBody, 'IsEnabled', 'detectionConfig', trustedDetectionConfig\)/);
 assert.match(client, /for key, expected in Trusted\.next, trustedDetectionConfigSnapshot do/);
 assert.match(client, /reportTamper\('detection-config-upvalue', Trusted\.tostring\(key\)\)/);
-assert.match(client, /captureStableUpvalues\(trustedReport, \{ sessionToken = true, secureSend = true \}\)/);
+assert.match(client, /captureStableUpvalues\(trustedBanPlayer, \{ sessionToken = true, secureSend = true \}\)/);
 assert.match(client, /captureStableUpvalues\(trustedIsEnabled, \{ detectionConfig = true \}\)/);
 assert.match(client, /label = 'secureSend'/);
 assert.match(client, /captureStableUpvalues\(trustedSecureSend, \{/);
