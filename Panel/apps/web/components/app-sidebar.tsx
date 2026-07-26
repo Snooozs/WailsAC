@@ -6,6 +6,7 @@ import {
   Drama,
   FileText,
   Gift,
+  KeyRound,
   LayoutDashboard,
   MessageSquare,
   ScreenShare,
@@ -54,6 +55,7 @@ const mainNav = [
 const communicationNav = [
   { title: "Chat", url: "/dashboard/chat", icon: MessageSquare },
   { title: "Support", url: "/dashboard/tickets", icon: Ticket },
+  { title: "API-Keys", url: "/dashboard/api-keys", icon: KeyRound },
 ];
 
 const adminNav = [
