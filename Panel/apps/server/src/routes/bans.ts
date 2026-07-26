@@ -15,7 +15,9 @@ bansRouter.get("/licenses/:id/bans", async (req, res) => {
   const license = await getLicenseForPermission(req.params.id, req.user!, "MANAGE_BANS");
   if (!license) return res.status(404).json({ error: "not_found" });
   const bans = await db.ban.findMany({
-    where: { licenseId: license.id },
+    // Revocation is deliberately a soft delete so the historical ban remains in the DB,
+    // but the active Bans view must never show a player as banned after an unban.
+    where: { licenseId: license.id, revokedAt: null },
     include: { player: { include: { identifiers: true } } },
     orderBy: { bannedAt: "desc" },
   });

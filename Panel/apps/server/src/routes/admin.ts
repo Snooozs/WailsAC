@@ -719,11 +719,16 @@ adminRouter.post("/admin/licenses/:id/reset-ip", async (req, res) => {
   res.status(204).end();
 });
 
-const DURATION_DAYS: Record<"week" | "month" | "3months", number> = { week: 7, month: 30, "3months": 90 };
+const DURATION_DAYS: Record<"day" | "week" | "month" | "3months", number> = {
+  day: 1,
+  week: 7,
+  month: 30,
+  "3months": 90,
+};
 
 const modifyDurationSchema = z.object({
   action: z.enum(["add", "remove"]),
-  unit: z.enum(["week", "month", "3months", "lifetime"]),
+  unit: z.enum(["day", "week", "month", "3months", "lifetime"]),
 });
 
 adminRouter.post("/admin/licenses/:id/modify-duration", async (req, res) => {

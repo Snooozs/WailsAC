@@ -26,6 +26,7 @@ import {
   handleWebrtcClientEvent,
   isTamperError,
   livePlayersKey,
+  setGameplayProofEnabled,
   type HandlerResult,
 } from "./handlers.js";
 
@@ -82,7 +83,6 @@ downstreamSubscriber.on("pmessage", (_pattern, channel, message) => {
   if (!channel.startsWith(DOWNSTREAM_PREFIX) || !channel.endsWith(DOWNSTREAM_SUFFIX)) return;
   const licenseId = channel.slice(DOWNSTREAM_PREFIX.length, -DOWNSTREAM_SUFFIX.length);
   const ws = fivemSockets.get(licenseId);
-  if (!ws) return;
 
   // session:invalidate is handled here, not forwarded to the FiveM client - there's no Lua-side
   // handler for it and none is needed: the whole point is that this socket was authenticated
@@ -98,6 +98,11 @@ downstreamSubscriber.on("pmessage", (_pattern, channel, message) => {
     return;
   }
   if (!parsed || typeof parsed.type !== "string" || !ALLOWED_DOWNSTREAM_TYPES.has(parsed.type)) return;
+  if (parsed.type === "configuration:update") {
+    const enabled = (parsed as { gameplayProofEnabled?: unknown }).gameplayProofEnabled;
+    if (typeof enabled === "boolean") setGameplayProofEnabled(licenseId, enabled);
+  }
+  if (!ws) return;
   if (parsed?.type === "session:invalidate") {
     if (ws.readyState === ws.OPEN) ws.close(1000, "license_updated");
     fivemSockets.delete(licenseId);
@@ -267,6 +272,7 @@ export function attachIngressWebSocket(server: Server) {
           type: "connected",
           serverName: license.serverName,
           configuration: license.configuration,
+          gameplayProofEnabled: license.gameplayProofEnabled,
         })
       );
 
@@ -338,7 +344,22 @@ export function attachIngressWebSocket(server: Server) {
             msgTokens -= 1;
           }
 
-          const result = await routeMessage(license, message);
+          let result: HandlerResult;
+          try {
+            result = await routeMessage(license, message);
+          } catch (error) {
+            // A database/network failure must still settle the FiveM request. Leaving it to the
+            // outer queue catch only logs the exception and makes the caller wait for its timeout,
+            // which previously misclassified a rejected ban as an offline queue retry.
+            console.error(`Unhandled ingress handler error for license ${license.id}, message ${message.type}:`, error);
+            ws.send(JSON.stringify({
+              type: "error",
+              error: "internal_error",
+              for: message.type,
+              ...(message.requestId ? { requestId: message.requestId } : {}),
+            }));
+            return;
+          }
           if (result.ok) {
             ws.send(JSON.stringify({
               type: `${message.type}:ack`,

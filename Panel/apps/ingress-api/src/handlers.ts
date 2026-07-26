@@ -632,6 +632,35 @@ type PendingEvidenceUpload = {
 };
 
 const evidenceUploads = new Map<string, PendingEvidenceUpload>();
+const gameplayProofDisabledLicenses = new Set<string>();
+
+export function setGameplayProofEnabled(licenseId: string, enabled: boolean): void {
+  if (enabled) gameplayProofDisabledLicenses.delete(licenseId);
+  else gameplayProofDisabledLicenses.add(licenseId);
+}
+
+/** Read the current toggle for an already-open socket as well as the auth snapshot. Panel changes
+ * are pushed live, but the DB check closes the race where a capture arrives on the old snapshot.
+ * A missing field is treated as enabled for rolling-test fixtures; a real License always has the
+ * non-null schema field. Query failures fail closed because evidence is optional. */
+async function isGameplayProofEnabled(license: License): Promise<boolean> {
+  // Keep this tolerant of older generated Prisma client types used during a rolling deploy.
+  const snapshotEnabled = (license as unknown as { gameplayProofEnabled?: boolean }).gameplayProofEnabled;
+  if (snapshotEnabled === false || gameplayProofDisabledLicenses.has(license.id)) return false;
+  try {
+    const current = await db.license.findUnique({
+      where: { id: license.id },
+      select: { gameplayProofEnabled: true },
+    });
+    if (current && typeof current.gameplayProofEnabled === "boolean") {
+      setGameplayProofEnabled(license.id, current.gameplayProofEnabled);
+      return current.gameplayProofEnabled;
+    }
+    return snapshotEnabled ?? true;
+  } catch {
+    return false;
+  }
+}
 
 function evidenceKey(licenseId: string, captureId: string): string {
   return `${licenseId}:${captureId}`;
@@ -660,6 +689,7 @@ function countActiveCaptures(licenseId: string): number {
 export async function handleEvidenceStart(license: License, payload: unknown): Promise<HandlerResult> {
   const parsed = evidenceStartSchema.safeParse(payload);
   if (!parsed.success) return { ok: false, error: "invalid_body" };
+  if (!(await isGameplayProofEnabled(license))) return { ok: false, error: "gameplay_proof_disabled" };
   const key = evidenceKey(license.id, parsed.data.captureId);
   if (evidenceUploads.has(key)) return { ok: false, error: "capture_exists" };
   if (countActiveCaptures(license.id) >= EVIDENCE_MAX_CONCURRENT_PER_LICENSE) {
@@ -707,6 +737,7 @@ const evidenceChunkSchema = z.object({
 export async function handleEvidenceChunk(license: License, payload: unknown): Promise<HandlerResult> {
   const parsed = evidenceChunkSchema.safeParse(payload);
   if (!parsed.success) return { ok: false, error: "invalid_body" };
+  if (gameplayProofDisabledLicenses.has(license.id)) return { ok: false, error: "gameplay_proof_disabled" };
   const key = evidenceKey(license.id, parsed.data.captureId);
   const capture = evidenceUploads.get(key);
   if (!capture) return { ok: false, error: "invalid_capture_state" };
@@ -762,6 +793,7 @@ async function markManifestScreenshotAvailable(directory: string): Promise<void>
 export async function handleEvidenceFinalize(license: License, payload: unknown): Promise<HandlerResult> {
   const parsed = evidenceFinalizeSchema.safeParse(payload);
   if (!parsed.success) return { ok: false, error: "invalid_body" };
+  if (!(await isGameplayProofEnabled(license))) return { ok: false, error: "gameplay_proof_disabled" };
   const key = evidenceKey(license.id, parsed.data.captureId);
   const capture = evidenceUploads.get(key);
   if (!capture || parsed.data.totalChunks !== capture.nextChunk) return { ok: false, error: "invalid_capture_state" };

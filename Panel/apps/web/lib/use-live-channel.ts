@@ -69,9 +69,7 @@ export function useLiveChannel(licenseId: string | undefined) {
       if (data.type === "ban:deleted") {
         queryClient.setQueryData<Ban[]>(["bans", licenseId], (prev) =>
           prev
-            ? prev.map((b) =>
-                b.id === data.data.banId ? { ...b, revokedAt: new Date().toISOString(), revokedBy: "staff" } : b
-              )
+            ? prev.filter((b) => b.id !== data.data.banId)
             : prev
         );
       }

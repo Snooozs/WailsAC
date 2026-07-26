@@ -323,18 +323,22 @@ export async function getLogs(licenseId: string, severity?: ServerLog["severity"
   return request(`/licenses/${licenseId}/logs${qs}`);
 }
 
-export type ServerDevLogBatch = {
+export type AggregatedServerDevLogEntry = {
   id: string;
-  licenseId: string;
-  scope: "SERVER" | "PLAYER";
+  severity: string;
+  message: string;
+  count: number;
+  firstAtMs: number;
+  lastAtMs: number;
+  occurrenceAtMs: number[];
   player: { id: string; playerName: string; playerLicense: string } | null;
-  severityCounts: Record<string, number>;
-  entryCount: number;
-  createdAt: string;
-  entries: Array<Record<string, unknown>>;
 };
 
-export async function getServerDevLogs(licenseId: string, scope: "SERVER" | "PLAYER"): Promise<{ batches: ServerDevLogBatch[] }> {
+export async function getServerDevLogs(licenseId: string, scope: "SERVER" | "PLAYER"): Promise<{
+  serverName: string | null;
+  scope: "SERVER" | "PLAYER";
+  entries: AggregatedServerDevLogEntry[];
+}> {
   return request(`/admin/servers/${licenseId}/devlogs?scope=${scope}`);
 }
 
@@ -668,7 +672,7 @@ export async function resetLicenseIp(id: string): Promise<void> {
   return request(`/admin/licenses/${id}/reset-ip`, { method: "POST" });
 }
 
-export type DurationUnit = "week" | "month" | "3months" | "lifetime";
+export type DurationUnit = "day" | "week" | "month" | "3months" | "lifetime";
 
 export async function modifyLicenseDuration(id: string, action: "add" | "remove", unit: DurationUnit): Promise<void> {
   return request(`/admin/licenses/${id}/modify-duration`, { method: "POST", body: JSON.stringify({ action, unit }) });

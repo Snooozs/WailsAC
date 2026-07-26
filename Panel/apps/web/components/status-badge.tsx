@@ -41,6 +41,9 @@ export function LivePlayerStatusBadge({ status }: { status: string }) {
 
 const SEVERITY_STYLES: Record<string, string> = {
   info: "border-sky-500/40 text-sky-500",
+  ok: "border-emerald-500/40 text-emerald-500",
+  warn: "border-amber-500/40 text-amber-500",
+  dev: "border-muted-foreground/30 text-muted-foreground",
   warning: "border-amber-500/40 text-amber-500",
   detection: "border-primary/50 text-primary",
   critical: "border-red-600/60 text-red-500",

@@ -41,7 +41,7 @@ const { redisMock, dbMock, publishLicenseEventMock } = vi.hoisted(() => {
       ban: { create: vi.fn(), findMany: vi.fn() },
       serverLog: { create: vi.fn() },
       devLogBatch: { create: vi.fn() },
-      license: { update: vi.fn() },
+      license: { update: vi.fn(), findUnique: vi.fn() },
       version: { findMany: vi.fn(), findUnique: vi.fn() },
       user: { findUnique: vi.fn() },
       $transaction: vi.fn(),
@@ -94,6 +94,7 @@ import {
   handleEvidenceStart,
   handleEvidenceChunk,
   handleEvidenceFinalize,
+  setGameplayProofEnabled,
 } from "./handlers.js";
 import { canonicalBundleBytes, signBundle, verifyBundleSignature } from "@wails/crypto";
 import { generateKeyPairSync } from "node:crypto";
@@ -119,6 +120,7 @@ const banRecord = {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  setGameplayProofEnabled("lic-1", true);
 
   redisMock.set.mockResolvedValue("OK");
   redisMock.get.mockResolvedValue(null);
@@ -155,6 +157,7 @@ beforeEach(() => {
     ...data,
   }));
   dbMock.license.update.mockResolvedValue({ id: "lic-1", isBanned: true, banReason: "Anti-Crack: test" });
+  dbMock.license.findUnique.mockResolvedValue(undefined);
   dbMock.version.findMany.mockResolvedValue([]);
   dbMock.version.findUnique.mockResolvedValue(null);
   dbMock.user.findUnique.mockResolvedValue({ isAdmin: false });
@@ -914,6 +917,19 @@ describe("chunked ban evidence", () => {
   // handleEvidenceFinalize so a missing/slow/failed extraction never delays or fails the capture
   // finalize doesn't wait on. That background step depends on ffmpeg being installed, so this
   // test only asserts the part that's true regardless of the environment it runs in.
+  it("rejects a capture when the current license setting disables gameplay proof", async () => {
+    dbMock.license.findUnique.mockResolvedValue({ gameplayProofEnabled: false });
+    expect(await handleEvidenceStart(fakeLicense, {
+      captureId: "999-123456-654322",
+      playerId: 999,
+      playerName: "EvidenceTester",
+      playerLicense: "license:evidence-test",
+      detectionType: "Manual",
+      reason: "evidence disabled test",
+      mimeType: "video/webm",
+    })).toEqual({ ok: false, error: "gameplay_proof_disabled" });
+  });
+
   it("stores the video chunk stream and finalizes without a screenshot upload phase", async () => {
     const captureId = "999-123456-654321";
     const directory = path.resolve(

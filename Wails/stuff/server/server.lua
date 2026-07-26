@@ -103,7 +103,9 @@ local CROSS_CHANNEL_LIVE_STATE_FRESHNESS_MS = 2500 -- live_state is sent every 1
 local clientLiveState = {} -- [playerSrc] = display-only client telemetry; never used for detections
 local pendingEvidenceCaptures = {} -- [playerSrc] = { captureId, promise }; cleared on completion/timeout/drop
 local detectionConfig = {} -- nothing enabled until the Panel says otherwise via connect() below — no local defaults
-local gameplayProofEnabled = true -- explicit Panel setting; evidence is optional, bans are not
+-- Fail closed until the authenticated Panel configuration arrives. Evidence is optional; bans are
+-- not, so a missing/stale setting can never make the ban pipeline wait for an upload.
+local gameplayProofEnabled = false
 
 local function getCrossChannelLiveness(src)
     local state = crossChannelLiveness[src]
@@ -424,7 +426,7 @@ local function newRequestId()
     return ('r%d'):format(nextRequestId)
 end
 
---- Calls `exportFn(...args, requestId)`, then waits up to timeoutMs for ingress.js to deliver
+--- Calls `exportFn(...args, requestId)` and waits for the resource-local promise.
 --- a result for that requestId. Always returns a plain { ok, ... } table, never nil — on
 --- timeout, returns { ok = false, error = 'timeout' } itself instead of leaving the caller to
 --- guess what a nil result meant.
@@ -657,7 +659,9 @@ local function connect()
     end
 
     detectionConfig = result.configuration or {}
-    gameplayProofEnabled = result.gameplayProofEnabled ~= false
+    -- Evidence is opt-in: an older/malformed auth response without the explicit boolean must not
+    -- silently enable uploads during a rolling deploy.
+    gameplayProofEnabled = result.gameplayProofEnabled == true
     logDev('connected, configuration: ' .. json.encode(detectionConfig))
     if not hasConnectedBefore then
         hasConnectedBefore = true
@@ -1919,7 +1923,7 @@ local function sendClientInit(src, rotateToken)
         logDev('failed to obtain client heartbeat key batch for ' .. tostring(src))
     end
 
-    TriggerClientEvent('wails:init', src, token, detectionConfig, transportConfigJson, heartbeatKeyBatchJson)
+    TriggerClientEvent('wails:init', src, token, detectionConfig, transportConfigJson, heartbeatKeyBatchJson, gameplayProofEnabled)
 end
 
 -- Builds the Adaptive Card shown via deferrals.presentCard for a rejected reconnect attempt.
@@ -2122,7 +2126,7 @@ end)
 -- locally; only this server-initiated request allows it to upload a clip for the player who is
 -- about to be banned. The final URL is supplied by ingress and stored with the ban record.
 local function requestBanEvidence(src, detectionType, reason)
-    if GetPlayerName(src) == nil then return nil end
+    if GetPlayerName(src) == nil or not gameplayProofEnabled then return nil end
 
     -- The third segment is defense-in-depth, not the access control: evidence access is gated by
     -- the Panel's MANAGE_BANS permission check (routes/evidence.ts), same bar as viewing the ban
@@ -2216,10 +2220,17 @@ local function reportAndBanPlayer(src, detectionType, reason, dropIfOffline)
         return
     end
 
-    -- Isolation happens before evidence collection and before the ingress ban round-trip. From the
-    -- moment a server-side ban path is accepted, the target no longer shares a world or population
-    -- with legitimate players. A failed non-guaranteed ban restores the player's original bucket.
-    local banIsolation = placePlayerInSoloSession(src, BAN_SOLO_BUCKET_BASE)
+    -- Evidence-enabled bans are isolated while the client uploads its clip and while the Panel
+    -- round-trip completes. With gameplay proof disabled there is deliberately no solo-session
+    -- fallback: the detection must remove the player immediately, then persistence continues in
+    -- the same way as the tamper path below. This keeps the evidence toggle from changing a ban
+    -- into a temporary isolation.
+    local enforcedImmediately = not gameplayProofEnabled
+        or (detectionType == 'AntiCheatTamper' and dropIfOffline == true)
+    local banIsolation = nil
+    if not enforcedImmediately then
+        banIsolation = placePlayerInSoloSession(src, BAN_SOLO_BUCKET_BASE)
+    end
 
     -- A missing/failed clip is intentionally non-fatal: the original detection and ban pipeline
     -- remains authoritative, evidence simply gives staff extra context for manual review. The two
@@ -2230,7 +2241,7 @@ local function reportAndBanPlayer(src, detectionType, reason, dropIfOffline)
         evidence = requestBanEvidence(src, detectionType, reason)
     end
 
-    local encodeOk, payload = pcall(json.encode, {
+    local banRecord = {
         playerLicense = playerLicense,
         playerName = playerName,
         identifiers = identifiers,
@@ -2239,11 +2250,13 @@ local function reportAndBanPlayer(src, detectionType, reason, dropIfOffline)
         ruleVersion = WAILS_VERSION,
         evidenceUrl = evidence and evidence.evidenceUrl or nil,
         evidenceHash = evidence and evidence.evidenceHash or nil,
-    })
+    }
+    local encodeOk, payload = pcall(json.encode, banRecord)
 
     if not encodeOk then
         logDev('failed to encode ban payload for ' .. tostring(src) .. ': ' .. tostring(payload))
-        if dropIfOffline then
+        if enforcedImmediately then
+            queueOfflineBan(banRecord)
             DropPlayer(src, ('Wails Anticheat: %s'):format(detectionType))
         else
             restorePlayerFromSoloSession(src, banIsolation)
@@ -2252,18 +2265,58 @@ local function reportAndBanPlayer(src, detectionType, reason, dropIfOffline)
         return
     end
 
-    -- Heartbeat/tamper enforcement must not wait on the external ingress round-trip. Cache the
-    -- identifiers and remove the compromised connection immediately; persistence continues below
-    -- using the data captured before DropPlayer. Other detection/manual paths retain their normal
-    -- evidence + ingress-first behavior.
-    local enforcedTamperImmediately = detectionType == 'AntiCheatTamper' and dropIfOffline == true
-    if enforcedTamperImmediately then
+    -- Immediate enforcement must not wait for evidence or a solo bucket. Start the ban request on
+    -- the authenticated ingress socket first, then drop the player in the same tick. The request is
+    -- awaited from a separate thread because DropPlayer can stop the current player event before a
+    -- synchronous Citizen.Await() gets a chance to observe the Panel response.
+    if enforcedImmediately then
         -- detectionType, not reason - see the identical comment above; this cache also feeds the
         -- reconnect-rejection card in playerConnecting, which the banned player also sees. No
         -- banId/appealDiscordUrl yet - the ingress round-trip below hasn't returned; the next
         -- periodic refreshBanList backfills them.
         for _, id in ipairs(identifierValues) do bannedIdentifiers[id] = { category = detectionType } end
+        local requestId = newRequestId()
+        local banPromise = promise.new()
+        pendingRequests[requestId] = banPromise
+        local exportOk, startError = pcall(function()
+            ingress():wailsReportBan(payload, requestId)
+        end)
+        if exportOk then
+            Citizen.SetTimeout(12000, function()
+                if pendingRequests[requestId] then
+                    pendingRequests[requestId] = nil
+                    banPromise:resolve({ ok = false, error = 'timeout waiting for ingress.js result' })
+                end
+            end)
+        else
+            pendingRequests[requestId] = nil
+            banPromise = nil
+        end
+        if not banPromise then
+            logDev('failed to start ban report after immediate drop: ' .. tostring(startError))
+            queueOfflineBan(banRecord)
+            DropPlayer(src, ('Wails Anticheat: %s'):format(detectionType))
+            banInProgress[src] = nil
+            return
+        end
+        CreateThread(function()
+            local result = Citizen.Await(banPromise)
+            if result.ok then
+                local resultData = type(result.data) == 'table' and result.data or {}
+                local cacheEntry = {
+                    category = detectionType,
+                    banId = resultData.banId,
+                    appealDiscordUrl = resultData.appealDiscordUrl,
+                }
+                for _, id in ipairs(identifierValues) do bannedIdentifiers[id] = cacheEntry end
+                log(('^1BANNED^7 %s ^8|^7 %s'):format(playerName, detectionType))
+            else
+                logDev('failed to report immediate ban to ingress-api: ' .. tostring(result.error or 'unknown error'))
+                queueOfflineBan(banRecord)
+            end
+        end)
         DropPlayer(src, ('Wails Anticheat: %s'):format(detectionType))
+        return
     end
 
     local result = callIngress(
@@ -2285,13 +2338,13 @@ local function reportAndBanPlayer(src, detectionType, reason, dropIfOffline)
         local cacheEntry = { category = detectionType, banId = resultData.banId, appealDiscordUrl = resultData.appealDiscordUrl }
         for _, id in ipairs(identifierValues) do bannedIdentifiers[id] = cacheEntry end
         log(('^1BANNED^7 %s ^8|^7 %s'):format(playerName, detectionType))
-        if not enforcedTamperImmediately then
+        if not enforcedImmediately then
             DropPlayer(src, ('Wails Anticheat: %s'):format(detectionType))
         end
         -- banInProgress stays set; playerDropped clears it once the drop lands.
     else
         logDev('failed to report ban to ingress-api: ' .. tostring(result.error or 'unknown error'))
-        if not enforcedTamperImmediately then
+        if not enforcedImmediately then
             restorePlayerFromSoloSession(src, banIsolation)
         end
         banInProgress[src] = nil -- allow a later signal to retry
@@ -3486,6 +3539,20 @@ AddEventHandler('wails:push:configuration:update', function(capability, payloadJ
     local data = decodeJsonTable(payloadJson)
     if not data or type(data.gameplayProofEnabled) ~= 'boolean' then return end
     gameplayProofEnabled = data.gameplayProofEnabled
+    if not gameplayProofEnabled then
+        -- Resolve and clear any capture that was waiting for a now-disabled upload. This lets the
+        -- ban continue immediately and prevents a queued finalize from attaching stale evidence.
+        for captureSrc, capture in pairs(pendingEvidenceCaptures) do
+            pendingEvidenceCaptures[captureSrc] = nil
+            capture.promise:resolve(nil)
+        end
+    end
+    for _, playerId in ipairs(GetPlayers()) do
+        local target = tonumber(playerId)
+        if target then
+            sendSecureControl(target, 'gameplay_proof_update', { enabled = gameplayProofEnabled }, 1)
+        end
+    end
     logDev('gameplay proof updated: ' .. tostring(gameplayProofEnabled))
 end)
 
@@ -3493,6 +3560,10 @@ end)
 -- initiated for this exact source; a client can never upload arbitrary evidence for another
 -- player or attach a clip to a ban of its choosing.
 local function handleSecureEvidenceUpload(src, data)
+    if not gameplayProofEnabled then
+        logDev('evidence upload REJECTED src=' .. tostring(src) .. ': gameplay proof disabled')
+        return
+    end
     -- Diagnostic only (temporary, DEV is currently true): every previous early-return in this
     -- handler failed completely silently (no log on either side) - client.lua's NUI callback acks
     -- the browser immediately after firing TriggerServerEvent, regardless of whether THIS handler

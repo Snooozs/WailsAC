@@ -13,7 +13,10 @@ export function useCreateLicense() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: api.createLicense,
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["licenses"] }),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["licenses"] });
+      queryClient.invalidateQueries({ queryKey: ["admin-licenses"] });
+    },
   });
 }
 

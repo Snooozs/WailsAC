@@ -2,7 +2,6 @@
 
 import {
   Ban,
-  Bug,
   Download,
   Drama,
   FileText,
@@ -69,7 +68,7 @@ const adminNav = [
   { title: "Coupons", url: "/dashboard/admin/coupons", icon: TicketPercent },
 ];
 
-function buildServerNavItems(license: License, isAdmin: boolean) {
+function buildServerNavItems(license: License) {
   const base = `/dashboard/server/${license.id}`;
   return [
     { title: "Overview", url: base, icon: LayoutDashboard },
@@ -80,7 +79,6 @@ function buildServerNavItems(license: License, isAdmin: boolean) {
     { title: "Lookup", url: `${base}/lookup`, icon: Search },
     { title: "Admins", url: `${base}/admins`, icon: ShieldUser },
     { title: "Logs", url: `${base}/logs`, icon: FileText },
-    ...(isAdmin ? [{ title: "Devlogs", url: `${base}/devlogs`, icon: Bug }] : []),
     { title: "Console", url: `${base}/console`, icon: Terminal },
   ];
 }
@@ -99,7 +97,7 @@ export function AppSidebar(props: React.ComponentProps<typeof Sidebar>) {
     serverId: license.id,
     serverName: license.serverName,
     isOnline: false,
-    items: buildServerNavItems(license, user.isAdmin),
+    items: buildServerNavItems(license),
   }));
 
   return (

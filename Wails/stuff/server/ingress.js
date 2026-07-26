@@ -343,12 +343,14 @@ function connect(version) {
                 }
                 sessionInfo = {
                     serverName: message.serverName,
-                    configuration: message.configuration
+                    configuration: message.configuration,
+                    gameplayProofEnabled: message.gameplayProofEnabled === true
                 };
                 socket = ws;
                 resolve({
                     serverName: sessionInfo.serverName,
                     configuration: sessionInfo.configuration,
+                    gameplayProofEnabled: sessionInfo.gameplayProofEnabled,
                     latestVersion: auth.latestVersion
                 });
             };

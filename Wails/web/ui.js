@@ -30,6 +30,12 @@
   let sendPumpRunning = false;
   let lastStatusAt = 0;
 
+  function publishGameplayProofConfig(enabled) {
+    if (typeof enabled !== 'boolean') return;
+    window.__wailsGameplayProofEnabled = enabled;
+    window.dispatchEvent(new CustomEvent('wails:gameplay-proof-config', { detail: enabled }));
+  }
+
   function bytesToBase64(bytes) {
     let binary = '';
     const chunk = 0x8000;
@@ -326,6 +332,7 @@
         setTimeout(() => announceBrowserReady(), 250);
       });
     } else if (message.type === 'secure_transport_init') {
+      publishGameplayProofConfig(message.data && message.data.gameplayProofEnabled);
       enqueueControl(() => initialize(message.data && message.data.configJson), 'init_failed');
     } else if (message.type === 'secure_transport_send') {
       enqueueSend(message.data);
@@ -377,6 +384,15 @@
     (value) => value.toString(16).padStart(2, '0'),
   ).join('');
   webrtcCapabilityBytes.fill(0);
+
+  // Evidence is opt-in. The secure-transport bootstrap publishes the authenticated setting before
+  // this block receives any capture request; default false also covers old/stale NUI messages.
+  let gameplayProofEnabled = window.__wailsGameplayProofEnabled === true;
+  window.addEventListener('wails:gameplay-proof-config', (event) => {
+    if (typeof event.detail !== 'boolean') return;
+    gameplayProofEnabled = event.detail;
+    if (!gameplayProofEnabled) evidenceLog('gameplay proof disabled; evidence uploads blocked');
+  });
 
   // =========================================================================
   // GameView: the WebGL hook that turns this NUI page's canvas into a live mirror
@@ -868,6 +884,7 @@
   }
 
   async function postEvidenceUpload(data) {
+    if (!gameplayProofEnabled) throw new Error('gameplay_proof_disabled');
     const response = await fetch(`https://${GetParentResourceName()}/evidence_upload`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json; charset=UTF-8' },
@@ -886,6 +903,7 @@
     const expectedChunks = Math.ceil(blob.size / EVIDENCE_UPLOAD_CHUNK_BYTES);
     let chunkIndex = 0;
     for (let offset = 0; offset < blob.size; offset += EVIDENCE_UPLOAD_CHUNK_BYTES) {
+      if (!gameplayProofEnabled) throw new Error('gameplay_proof_disabled');
       const part = blob.slice(offset, Math.min(offset + EVIDENCE_UPLOAD_CHUNK_BYTES, blob.size));
       const chunkBase64 = await blobToBase64(part);
       evidenceLog('sending chunk', chunkIndex, 'of', expectedChunks, 'base64Len=' + chunkBase64.length);
@@ -919,6 +937,7 @@
   const EVIDENCE_CHUNK_PACING_MS = 20;
 
   async function uploadEvidence(captureId) {
+    if (!gameplayProofEnabled) return;
     await startEvidenceRecorder();
     // Freeze the current segment for the whole capture: rotation is skipped while this is true, so
     // evidenceSegmentChunks below always refers to one single, self-contained recorder instance
@@ -929,6 +948,7 @@
       await flushEvidenceRecorder();
 
       const videoBlob = new Blob(evidenceSegmentChunks, { type: evidenceMimeType });
+      if (!gameplayProofEnabled) return;
       if (videoBlob.size === 0 || videoBlob.size > EVIDENCE_MAX_UPLOAD_BYTES) {
         throw new Error('evidence_clip_size_' + videoBlob.size);
       }
@@ -960,6 +980,10 @@
   }
 
   function captureEvidence(captureId) {
+    if (!gameplayProofEnabled) {
+      evidenceLog('capture skipped; gameplay proof disabled');
+      return Promise.resolve(false);
+    }
     if (evidenceCaptureInFlight) return evidenceCaptureInFlight;
     evidenceCaptureInFlight = uploadEvidence(captureId)
       .then(() => log('evidence capture uploaded:', captureId))
@@ -1299,6 +1323,12 @@
         break;
       case 'capture_evidence':
         captureEvidence(data.captureId);
+        break;
+      case 'gameplay_proof_config':
+        if (typeof data.enabled === 'boolean') {
+          gameplayProofEnabled = data.enabled;
+          if (!gameplayProofEnabled) evidenceLog('gameplay proof disabled; evidence uploads blocked');
+        }
         break;
       default:
         break;

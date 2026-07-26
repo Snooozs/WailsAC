@@ -2633,6 +2633,9 @@ local trustedSessionToken = nil -- separate cell used to repair debug.setupvalue
 local detectionConfig = {} -- nothing enabled until the server relays real config via wails:init
 local trustedDetectionConfig = detectionConfig
 local trustedDetectionConfigSnapshot = {}
+-- Evidence is opt-in and starts disabled until the server-authenticated init carries the Panel
+-- setting. This is also checked by the NUI callback and the encrypted evidence-control handler.
+local gameplayProofEnabled = false
 local clientFullyInitialized = false
 local trustedClientFullyInitialized = false
 
@@ -2704,7 +2707,7 @@ local function postPendingTransportInit()
     internalSendNUIMessage(internalApiCapability, {
         type = 'secure_transport_init',
         browserCapability = transportBrowserCapability,
-        data = { configJson = pendingTransportConfigJson },
+        data = { configJson = pendingTransportConfigJson, gameplayProofEnabled = gameplayProofEnabled },
     })
     return true
 end
@@ -3520,6 +3523,11 @@ end)
 secureControlHandlers.detection_report_ack = function(data)
     if Trusted.type(data) ~= 'table' then return false, 'invalid_detection_report_ack' end
     clearPendingDetectionReport(data.reportId)
+    -- The server ACK is sent before readiness/rate/config validation. Allow a later valid report
+    -- after an early report was ignored; server-side banInProgress/rate limiting still deduplicates
+    -- accepted reports.
+    detectionReportAlreadySent = false
+    trustedDetectionReportAlreadySent = false
     return true
 end
 
@@ -3527,7 +3535,7 @@ end
 -- environment tamper attempt that wraps/no-ops the bare TriggerServerEvent would otherwise
 -- neuter our own reporting pipeline even with the snapshot in place.
 internalRegisterNetEvent(internalApiCapability, 'wails:init')
-internalAddEventHandler(internalApiCapability, 'wails:init', function(token, config, transportConfigJson, heartbeatKeyBatchJson)
+internalAddEventHandler(internalApiCapability, 'wails:init', function(token, config, transportConfigJson, heartbeatKeyBatchJson, gameplayProof)
     -- Cfx net events are also locally triggerable. For a server -> client event the runtime sets
     -- source to the reserved net id 65535; anything else is a same-context injection attempt.
     if not isAuthoritativeServerEvent('wails:init') then
@@ -3538,6 +3546,9 @@ internalAddEventHandler(internalApiCapability, 'wails:init', function(token, con
         if reportTamper then reportTamper('client-init', 'invalid-token-or-config') end
         return
     end
+    -- Missing/invalid values from an older server are deliberately treated as disabled. The
+    -- evidence toggle is optional and must never turn uploads on accidentally during a rollout.
+    gameplayProofEnabled = gameplayProof == true
 
     local decodeOk, hexKeys = Trusted.pcall(Trusted.json.decode, heartbeatKeyBatchJson)
     local decodedKeys = (decodeOk and Trusted.type(hexKeys) == 'table') and decodeHeartbeatKeyBatch(hexKeys) or nil
@@ -3883,6 +3894,17 @@ local function sendWebrtcNuiMessage(message)
     return true
 end
 
+secureControlHandlers.gameplay_proof_update = function(data)
+    if Trusted.type(data) ~= 'table' or Trusted.type(data.enabled) ~= 'boolean' then
+        return false, 'invalid_gameplay_proof_state'
+    end
+    gameplayProofEnabled = data.enabled
+    if Trusted.type(webrtcBrowserCapability) == 'string' then
+        sendWebrtcNuiMessage({ type = 'gameplay_proof_config', data = { enabled = data.enabled } })
+    end
+    return true
+end
+
 local function issueWebrtcBrowserChallenge(candidate)
     webrtcBrowserChallengeCounter = webrtcBrowserChallengeCounter + 1
     webrtcBrowserCandidate = candidate
@@ -3953,6 +3975,10 @@ end)
 -- ui.js had no way to tell "sent, might have been dropped" apart from "never sent", which cost
 -- real debugging time chasing the wrong half of the pipeline.
 internalRegisterNUICallback(internalApiCapability, 'evidence_upload', function(data, cb)
+    if not gameplayProofEnabled then
+        cb({ success = false, error = 'gameplay_proof_disabled' })
+        return
+    end
     if not sessionToken then
         cb({ success = false, error = 'no_session_token' })
         return
@@ -3966,6 +3992,7 @@ internalRegisterNUICallback(internalApiCapability, 'evidence_upload', function(d
 end)
 
 secureControlHandlers.evidence_capture = function(data)
+    if not gameplayProofEnabled then return false, 'gameplay_proof_disabled' end
     if Trusted.type(data.captureId) ~= 'string' or #data.captureId > 128 then return false, 'invalid_capture_id' end
     return sendWebrtcNuiMessage({ type = 'capture_evidence', data = { captureId = data.captureId } })
 end
@@ -4281,10 +4308,7 @@ Wails.Native.CreateThread(function()
                 Wails.BanPlayer('NoClip', "Player tried to use noclip (V7)")
             end
 
-            if Wails.Native.IsPedRagdoll(ped)
-                and Wails.Native.IsPedFalling(ped)
-                and not Wails.Native.IsPedRunningRagdollTask(ped)
-            then
+            if Wails.Native.IsPedRagdoll(ped) and Wails.Native.IsPedFalling(ped) and not Wails.Native.IsPedRunningRagdollTask(ped) then
                 Wails.BanPlayer('NoClip', "Player tried to use noclip (V8)")
             end
 
