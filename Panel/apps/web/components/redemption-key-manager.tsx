@@ -1,7 +1,7 @@
 "use client";
 
 import { Copy, KeyRound, Plus, Search } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { toast } from "sonner";
 
 import { Badge } from "@/components/ui/badge";
@@ -104,8 +104,14 @@ export function GenerateRedemptionKeysDialog() {
 }
 
 export function RedemptionKeysTable() {
+  const [searchInput, setSearchInput] = useState("");
   const [search, setSearch] = useState("");
   const { data, isLoading } = useRedemptionKeys(search);
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => setSearch(searchInput.trim()), 350);
+    return () => window.clearTimeout(timer);
+  }, [searchInput]);
 
   return (
     <section className="space-y-3 pt-2">
@@ -116,7 +122,7 @@ export function RedemptionKeysTable() {
         </div>
         <div className="relative w-full max-w-sm">
           <Search className="absolute left-2.5 top-2.5 size-4 text-muted-foreground" />
-          <Input placeholder="Search codes…" className="rounded-none pl-8" value={search} onChange={(event) => setSearch(event.target.value)} />
+          <Input placeholder="Search codes…" className="rounded-none pl-8" value={searchInput} onChange={(event) => setSearchInput(event.target.value)} />
         </div>
       </div>
       {isLoading ? (

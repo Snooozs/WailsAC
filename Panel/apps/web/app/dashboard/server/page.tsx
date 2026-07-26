@@ -9,12 +9,10 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
 import { formatDate } from "@/lib/format";
-import { useLicenses, useServerInfo } from "@/lib/queries";
-import type { License } from "@/lib/types";
+import { useLicenses, useServerInfos } from "@/lib/queries";
+import type { License, ServerInfo } from "@/lib/types";
 
-function ServerRow({ license }: { license: License }) {
-  const { data: info, isLoading } = useServerInfo(license.id);
-
+function ServerRow({ license, info, isLoading }: { license: License; info?: ServerInfo; isLoading: boolean }) {
   return (
     <Card>
       <CardContent className="flex flex-wrap items-center justify-between gap-4 py-4">
@@ -45,6 +43,7 @@ function ServerRow({ license }: { license: License }) {
 
 export default function ServerListPage() {
   const { data: licenses, isLoading } = useLicenses();
+  const { data: serverInfos, isLoading: serverInfosLoading } = useServerInfos();
 
   return (
     <div className="flex flex-1 flex-col">
@@ -52,7 +51,14 @@ export default function ServerListPage() {
       <div className="flex-1 space-y-3 p-4 md:p-6">
         {isLoading
           ? Array.from({ length: 3 }).map((_, i) => <Skeleton key={i} className="h-24" />)
-          : licenses?.map((license) => <ServerRow key={license.id} license={license} />)}
+          : licenses?.map((license) => (
+              <ServerRow
+                key={license.id}
+                license={license}
+                info={serverInfos?.find((info) => info.licenseId === license.id)}
+                isLoading={serverInfosLoading}
+              />
+            ))}
       </div>
     </div>
   );

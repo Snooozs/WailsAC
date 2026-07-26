@@ -33,7 +33,7 @@ import type {
 
 const API_URL = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:3001";
 
-class ApiError extends Error {
+export class ApiError extends Error {
   constructor(
     public status: number,
     message: string
@@ -43,10 +43,14 @@ class ApiError extends Error {
 }
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const headers = new Headers(init?.headers);
+  if (init?.body != null && !headers.has("Content-Type")) {
+    headers.set("Content-Type", "application/json");
+  }
   const res = await fetch(`${API_URL}/api${path}`, {
     ...init,
     credentials: "include",
-    headers: { "Content-Type": "application/json", ...init?.headers },
+    headers,
   });
   if (res.status === 204) return undefined as T;
   if (!res.ok) {
@@ -104,6 +108,10 @@ export async function getServerInfo(licenseId: string): Promise<ServerInfo | nul
     if (e instanceof ApiError && e.status === 404) return null;
     throw e;
   }
+}
+
+export async function getServerInfos(): Promise<ServerInfo[]> {
+  return request("/licenses/server-info");
 }
 
 export async function getServerMetrics(licenseId: string): Promise<ServerMetricPoint[]> {

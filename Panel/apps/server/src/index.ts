@@ -41,7 +41,7 @@ if (TRUSTED_PROXY_SUBNET) {
   app.set("trust proxy", TRUSTED_PROXY_SUBNET);
 }
 
-app.use(cors({ origin: WEB_ORIGIN.split(","), credentials: true }));
+app.use(cors({ origin: WEB_ORIGIN.split(","), credentials: true, maxAge: 600 }));
 
 // Keep JSON parsing scoped so the better-auth handler below still receives its raw body.
 app.use("/api/auth/legacy-key", express.json(), legacyAuthRouter);

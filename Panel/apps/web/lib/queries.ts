@@ -3,7 +3,7 @@ import { toast } from "sonner";
 
 import * as api from "@/lib/api/client";
 import type { LicenseConfiguration, Permission, ServerLog, TicketStatus } from "@/lib/types";
-import type { NativeWatchEntry } from "@/lib/use-live-channel";
+import { useLiveChannelConnected, type NativeWatchEntry } from "@/lib/use-live-channel";
 
 export function useLicenses(search?: string) {
   return useQuery({ queryKey: ["licenses", search ?? ""], queryFn: () => api.getLicenses(search) });
@@ -26,10 +26,19 @@ export function useUpdateLicenseSettings(id: string) {
 }
 
 export function useServerInfo(licenseId: string) {
+  const liveChannelConnected = useLiveChannelConnected(licenseId);
   return useQuery({
     queryKey: ["server-info", licenseId],
     queryFn: () => api.getServerInfo(licenseId),
-    refetchInterval: 8000,
+    refetchInterval: liveChannelConnected ? false : 30_000,
+  });
+}
+
+export function useServerInfos() {
+  return useQuery({
+    queryKey: ["server-info-list"],
+    queryFn: api.getServerInfos,
+    refetchInterval: 30_000,
   });
 }
 
@@ -49,7 +58,7 @@ export function useServerHealth(licenseId: string) {
 }
 
 export function useGlobalStats() {
-  return useQuery({ queryKey: ["global-stats"], queryFn: api.getGlobalStats, refetchInterval: 10000 });
+  return useQuery({ queryKey: ["global-stats"], queryFn: api.getGlobalStats, refetchInterval: 30_000 });
 }
 
 export function useConfiguration(licenseId: string) {
@@ -90,12 +99,13 @@ export function usePlayer(id: string) {
 }
 
 export function useLivePlayers(licenseId: string) {
+  const liveChannelConnected = useLiveChannelConnected(licenseId);
   return useQuery({
     queryKey: ["live-players", licenseId],
     queryFn: () => api.getLivePlayers(licenseId),
     // Fallback poll for the brief window before the WS connects (or if it drops) — the
     // players:live WS push (see use-live-channel.ts) is the primary, faster update path.
-    refetchInterval: 5000,
+    refetchInterval: liveChannelConnected ? false : 15_000,
   });
 }
 
@@ -165,10 +175,11 @@ export function useDeleteBan(licenseId: string) {
 }
 
 export function useLogs(licenseId: string, severity?: ServerLog["severity"]) {
+  const liveChannelConnected = useLiveChannelConnected(licenseId);
   return useQuery({
     queryKey: ["logs", licenseId, severity ?? "all"],
     queryFn: () => api.getLogs(licenseId, severity),
-    refetchInterval: 15000,
+    refetchInterval: liveChannelConnected ? false : 30_000,
   });
 }
 
@@ -278,7 +289,7 @@ export function useTicketTranscript(id: string) {
 }
 
 export function useChatMessages() {
-  return useQuery({ queryKey: ["chat-messages"], queryFn: api.getChatMessages, refetchInterval: 5000 });
+  return useQuery({ queryKey: ["chat-messages"], queryFn: api.getChatMessages, refetchInterval: 15_000 });
 }
 
 export function useSendChatMessage() {
@@ -424,7 +435,7 @@ export function usePaymentStatus(orderId: string | null) {
     queryKey: ["payment-status", orderId],
     queryFn: () => api.getPaymentStatus(orderId!),
     enabled: Boolean(orderId),
-    refetchInterval: (query) => (query.state.data?.status === "pending" ? 4000 : false),
+    refetchInterval: (query) => (query.state.data?.status === "pending" ? 5000 : false),
   });
 }
 
@@ -537,7 +548,6 @@ export function useRedemptionKeys(search: string) {
   return useQuery({
     queryKey: ["redemption-keys", search],
     queryFn: () => api.getRedemptionKeys(search),
-    refetchInterval: 10_000,
   });
 }
 
@@ -549,11 +559,11 @@ export function useDevLogs(params: { page: number; licenseId?: string }) {
 }
 
 export function useSystemMetrics() {
-  return useQuery({ queryKey: ["system-metrics"], queryFn: api.getSystemMetrics, refetchInterval: 2000 });
+  return useQuery({ queryKey: ["system-metrics"], queryFn: api.getSystemMetrics, refetchInterval: 10_000 });
 }
 
 export function useServerHealthOverview() {
-  return useQuery({ queryKey: ["server-health-overview"], queryFn: api.getServerHealthOverview, refetchInterval: 15000 });
+  return useQuery({ queryKey: ["server-health-overview"], queryFn: api.getServerHealthOverview, refetchInterval: 30_000 });
 }
 
 export function useCreateRedemptionKeys() {

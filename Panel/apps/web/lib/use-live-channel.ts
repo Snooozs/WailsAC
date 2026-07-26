@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef } from "react";
+import { useCallback, useEffect, useRef, useSyncExternalStore } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import type { Ban, LicenseEvent, LivePlayerState, NativeWatchChange, ServerLog } from "@/lib/types";
 
@@ -37,6 +37,31 @@ type NativeWatchEvent = {
  */
 export const webrtcEvents = new EventTarget();
 
+const liveChannelStatus = new Map<string, boolean>();
+const liveChannelListeners = new Map<string, Set<() => void>>();
+
+function setLiveChannelConnected(licenseId: string, connected: boolean) {
+  const current = liveChannelStatus.get(licenseId) === true;
+  if (current === connected) return;
+  if (connected) liveChannelStatus.set(licenseId, true);
+  else liveChannelStatus.delete(licenseId);
+  for (const listener of liveChannelListeners.get(licenseId) ?? []) listener();
+}
+
+export function useLiveChannelConnected(licenseId: string): boolean {
+  const subscribe = useCallback((listener: () => void) => {
+    const listeners = liveChannelListeners.get(licenseId) ?? new Set<() => void>();
+    listeners.add(listener);
+    liveChannelListeners.set(licenseId, listeners);
+    return () => {
+      listeners.delete(listener);
+      if (listeners.size === 0) liveChannelListeners.delete(licenseId);
+    };
+  }, [licenseId]);
+  const getSnapshot = useCallback(() => liveChannelStatus.get(licenseId) === true, [licenseId]);
+  return useSyncExternalStore(subscribe, getSnapshot, () => false);
+}
+
 /**
  * Subscribes to the per-license WebSocket channel and reconciles the live event straight into
  * the TanStack Query cache, so pages using useBans/useLogs update immediately without polling.
@@ -50,6 +75,9 @@ export function useLiveChannel(licenseId: string | undefined) {
 
     const ws = new WebSocket(`${WS_URL}/ws?licenseId=${licenseId}`);
     socketRef.current = ws;
+    ws.onopen = () => setLiveChannelConnected(licenseId, true);
+    ws.onerror = () => setLiveChannelConnected(licenseId, false);
+    ws.onclose = () => setLiveChannelConnected(licenseId, false);
 
     ws.onmessage = (event) => {
       let data: LicenseEvent | ServerHealthEvent | NativeWatchEvent;
@@ -116,6 +144,7 @@ export function useLiveChannel(licenseId: string | undefined) {
     };
 
     return () => {
+      setLiveChannelConnected(licenseId, false);
       ws.close();
       socketRef.current = null;
     };

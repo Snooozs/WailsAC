@@ -7,6 +7,10 @@ import { hashPassword, verifyPassword } from "@wails/crypto";
 const trustedOrigins = (process.env.WEB_ORIGIN ?? "http://localhost:3000").split(",");
 const discordClientId = process.env.DISCORD_CLIENT_ID;
 const discordClientSecret = process.env.DISCORD_CLIENT_SECRET;
+const trustedProxies = (process.env.TRUSTED_PROXY_SUBNET ?? "")
+  .split(",")
+  .map((value) => value.trim())
+  .filter(Boolean);
 
 function discordUsername(profile: { id: string; username?: string | null; global_name?: string | null }): string {
   const base = (profile.username ?? profile.global_name ?? "discord-user")
@@ -62,6 +66,7 @@ export const auth = betterAuth({
   },
   advanced: {
     crossSubDomainCookies: { enabled: false },
+    ...(trustedProxies.length > 0 ? { ipAddress: { trustedProxies } } : {}),
   },
 });
 

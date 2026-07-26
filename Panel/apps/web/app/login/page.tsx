@@ -18,6 +18,25 @@ export default function LoginPage() {
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [pending, setPending] = useState(false);
+  const [socialPending, setSocialPending] = useState(false);
+
+  async function handleDiscordSignIn() {
+    if (socialPending) return;
+    setSocialPending(true);
+    try {
+      const { error } = await authClient.signIn.social({
+        provider: "discord",
+        callbackURL: `${window.location.origin}/dashboard`,
+      });
+      if (error) {
+        setSocialPending(false);
+        toast.error(error.message ?? "Discord sign-in failed");
+      }
+    } catch {
+      setSocialPending(false);
+      toast.error("Discord sign-in failed");
+    }
+  }
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
@@ -118,19 +137,17 @@ export default function LoginPage() {
             </div>
           </>
         )}
-        <Button type="submit" className="w-full rounded-none" disabled={pending}>
+        <Button type="submit" className="w-full rounded-none" disabled={pending || socialPending}>
           {pending ? "Checking…" : "Sign in"}
         </Button>
         <Button
           type="button"
           variant="outline"
           className="w-full rounded-none"
-          onClick={() => authClient.signIn.social({
-            provider: "discord",
-            callbackURL: `${window.location.origin}/dashboard`,
-          })}
+          disabled={pending || socialPending}
+          onClick={handleDiscordSignIn}
         >
-          Sign in with Discord
+          {socialPending ? "Redirecting…" : "Sign in with Discord"}
         </Button>
       </form>
     </AuthCard>

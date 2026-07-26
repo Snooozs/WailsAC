@@ -41,6 +41,15 @@ licensesRouter.get("/licenses", async (req, res) => {
   res.json(licenses.map(serializeLicense));
 });
 
+licensesRouter.get("/licenses/server-info", async (req, res) => {
+  const licenseWhere = req.user!.isAdmin ? {} : await getAccessibleLicenseWhere(req.user!);
+  const infos = await db.serverInfo.findMany({
+    where: { license: licenseWhere },
+    orderBy: { licenseId: "asc" },
+  });
+  res.json(infos.map(serializeServerInfo));
+});
+
 licensesRouter.get("/licenses/:id", async (req, res) => {
   const license = await getOwnedLicense(req.params.id, req.user!);
   if (!license) return res.status(404).json({ error: "not_found" });
