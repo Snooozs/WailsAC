@@ -287,6 +287,7 @@ const devLogsSchema = z.object({
   entryCount: z.number().int().min(1),
   scope: z.enum(["SERVER", "PLAYER"]).optional().default("SERVER"),
   playerLicense: z.string().min(1).max(256).optional(),
+  playerName: z.string().min(1).max(128).optional(),
 });
 
 /**
@@ -305,12 +306,16 @@ export async function handleDevLogs(license: License, payload: unknown): Promise
 
   let playerId: string | undefined;
   if (parsed.data.scope === "PLAYER") {
-    if (!parsed.data.playerLicense) return { ok: false, error: "player_required" };
-    const player = await db.player.findFirst({
-      where: { licenseId: license.id, playerLicense: parsed.data.playerLicense },
+    if (!parsed.data.playerLicense || !parsed.data.playerName) return { ok: false, error: "player_required" };
+    // Player-scoped diagnostic batches may be the first reliable message we receive from a
+    // connection. Upsert here rather than requiring an unrelated roster sync to have won a
+    // timing race; this keeps the permanent player history and the devlog relation consistent.
+    const player = await db.player.upsert({
+      where: { licenseId_playerLicense: { licenseId: license.id, playerLicense: parsed.data.playerLicense } },
+      create: { licenseId: license.id, playerLicense: parsed.data.playerLicense, playerName: parsed.data.playerName },
+      update: { playerName: parsed.data.playerName, lastJoin: new Date() },
       select: { id: true },
     });
-    if (!player) return { ok: false, error: "player_not_found" };
     playerId = player.id;
   }
 

@@ -226,9 +226,44 @@ local WAILS_TAG = '^0[^1Wails^0] '
 -- drop first once full.
 local DEVLOG_MAX_BUFFER = 200
 local devLogBuffer = {}
+local PLAYER_DEVLOG_MAX_BUFFER = 100
+local PLAYER_DEVLOG_MAX_BUFFERS = 128
+local playerDevLogBuffers = {} -- [playerLicense] = { playerLicense, playerName, entries }
+local playerDevLogLicenseBySource = {} -- [serverId] = playerLicense
+local playerDevLogBufferCount = 0
+local playerDevLogFlushInFlight = {}
+
 local function pushDevLog(severity, message)
     if #devLogBuffer >= DEVLOG_MAX_BUFFER then table.remove(devLogBuffer, 1) end
     devLogBuffer[#devLogBuffer + 1] = {
+        severity = severity,
+        message = tostring(message),
+        atMs = os.time() * 1000,
+    }
+end
+
+-- Client-originated diagnostics are held separately from the server-wide devlog. They are not
+-- emitted through an additional client event: the existing authenticated live_state lane schedules
+-- their upload after it has accepted a real frame from that same player (see handleSecureLiveState).
+local function pushPlayerDevLog(src, severity, message)
+    src = tonumber(src)
+    if not src then return end
+    local playerLicense = GetPlayerIdentifierByType(src, 'license')
+    local playerName = GetPlayerName(src)
+    if type(playerLicense) ~= 'string' or #playerLicense == 0 or type(playerName) ~= 'string' or #playerName == 0 then return end
+
+    local buffer = playerDevLogBuffers[playerLicense]
+    if not buffer then
+        if playerDevLogBufferCount >= PLAYER_DEVLOG_MAX_BUFFERS then return end
+        buffer = { playerLicense = playerLicense, playerName = playerName, entries = {} }
+        playerDevLogBuffers[playerLicense] = buffer
+        playerDevLogBufferCount = playerDevLogBufferCount + 1
+    else
+        buffer.playerName = playerName
+    end
+    playerDevLogLicenseBySource[src] = playerLicense
+    if #buffer.entries >= PLAYER_DEVLOG_MAX_BUFFER then table.remove(buffer.entries, 1) end
+    buffer.entries[#buffer.entries + 1] = {
         severity = severity,
         message = tostring(message),
         atMs = os.time() * 1000,
@@ -239,6 +274,8 @@ local function log(msg) print(WAILS_TAG .. msg); pushDevLog('info', msg) end
 local function logOk(msg) print(WAILS_TAG .. msg .. '^7'); pushDevLog('ok', msg) end
 local function logWarn(msg) print(WAILS_TAG .. '^1' .. msg .. '^7'); pushDevLog('warn', msg) end
 local function logDev(msg) if DEV then print('^8[Wails:dev]^7 ' .. tostring(msg)) end; pushDevLog('dev', msg) end
+local function logPlayerDev(src, msg) logDev(msg); pushPlayerDevLog(src, 'dev', msg) end
+local function logPlayerWarn(src, msg) logWarn(msg); pushPlayerDevLog(src, 'warn', msg) end
 
 local function truncate(s, n)
     s = tostring(s)
@@ -474,6 +511,46 @@ end)
 -- Best-effort, not security-critical (unlike bans): a lost batch on a failed flush just means
 -- staff see a gap in diagnostic history, not a missed detection. Buffer is only cleared on a
 -- successful flush - see pushDevLog's own comment on why a failed attempt keeps the entries.
+local function flushPlayerDevLogBuffer(playerLicense)
+    local buffer = playerDevLogBuffers[playerLicense]
+    if not buffer or #buffer.entries == 0 or playerDevLogFlushInFlight[playerLicense] or not ingress():wailsIsConnected() then return end
+    playerDevLogFlushInFlight[playerLicense] = true
+
+    CreateThread(function()
+        -- Copy the current prefix. New entries can arrive while the ingress request awaits and
+        -- must remain queued for the next authenticated live_state frame.
+        local batchCount = #buffer.entries
+        local batch = {}
+        for index = 1, batchCount do batch[index] = buffer.entries[index] end
+        local encodeOk, batchJson = pcall(json.encode, batch)
+        if encodeOk then
+            local result = callIngress(
+                function(payload, scope, license, playerName, requestId)
+                    ingress():wailsReportDevLogs(payload, scope, license, playerName, requestId)
+                end,
+                12000,
+                batchJson,
+                'PLAYER',
+                buffer.playerLicense,
+                buffer.playerName
+            )
+            if result.ok then
+                for _ = 1, batchCount do table.remove(buffer.entries, 1) end
+                if #buffer.entries == 0 then
+                    playerDevLogBuffers[playerLicense] = nil
+                    playerDevLogBufferCount = playerDevLogBufferCount - 1
+                end
+            end
+        end
+        playerDevLogFlushInFlight[playerLicense] = nil
+    end)
+end
+
+local function flushPlayerDevLogForSource(src)
+    local playerLicense = playerDevLogLicenseBySource[tonumber(src)] or GetPlayerIdentifierByType(src, 'license')
+    if type(playerLicense) == 'string' then flushPlayerDevLogBuffer(playerLicense) end
+end
+
 local DEVLOG_FLUSH_INTERVAL_MS = 30000
 CreateThread(function()
     while true do
@@ -484,7 +561,7 @@ CreateThread(function()
             if encodeOk then
                 local result = callIngress(
                     function(payload, requestId)
-                        ingress():wailsReportDevLogs(payload, requestId)
+                        ingress():wailsReportDevLogs(payload, 'SERVER', nil, nil, requestId)
                     end,
                     12000,
                     batchJson
@@ -2081,7 +2158,7 @@ RegisterNetEvent('wails:requestInit')
 AddEventHandler('wails:requestInit', function()
     local src = source
     if not allowRequest(src, 'init') then
-        logDev(('rate-limited repeated wails:requestInit from src=%s'):format(tostring(src)))
+        logPlayerDev(src, ('rate-limited repeated wails:requestInit from src=%s'):format(tostring(src)))
         return
     end
     if protectionGateOpen and ingress():wailsIsConnected() then
@@ -2109,6 +2186,8 @@ AddEventHandler('playerDropped', function()
     secureLiveStateCounters[src] = nil
     heartbeatWebrtcProbes[src] = nil
     crossChannelLiveness[src] = nil
+    flushPlayerDevLogForSource(src)
+    playerDevLogLicenseBySource[src] = nil
     local pendingCapture = pendingEvidenceCaptures[src]
     pendingEvidenceCaptures[src] = nil
     if pendingCapture then pendingCapture.promise:resolve(nil) end
@@ -2192,6 +2271,10 @@ local function reportAndBanPlayer(src, detectionType, reason, dropIfOffline)
 
     local playerName = GetPlayerName(src) or ('#' .. src)
     local playerLicense = GetPlayerIdentifierByType(src, 'license') or ('unknown:' .. src)
+    pushPlayerDevLog(src, 'warn', ('ban pipeline started: detectionType=%s'):format(tostring(detectionType)))
+    -- A ban can disconnect the client before its next live_state tick. Flush this final, already
+    -- attributed diagnostic immediately so the player investigation trail is not lost on drop.
+    flushPlayerDevLogBuffer(playerLicense)
 
     if not ingress():wailsIsConnected() then
         -- Offline mode (see enterOfflineModeOrLockGate/OFFLINE_MODE_GRACE_MS above): enforced
@@ -2986,7 +3069,7 @@ AddEventHandler('wails:transport:v2:violation', function(capability, src, reason
     if not src or GetPlayerName(src) == nil then return end
     local state = transportWatch[src]
     if not state then return end
-    logDev(('secure transport violation src=%s reason=%s detail=%s'):format(src, tostring(reason), tostring(detail)))
+    logPlayerDev(src, ('secure transport violation src=%s reason=%s detail=%s'):format(src, tostring(reason), tostring(detail)))
     scheduleTransportTamperBan(src, state, 'Encrypted anticheat transport integrity violation: ' .. tostring(reason))
 end)
 
@@ -3073,7 +3156,7 @@ AddEventHandler('wails:transportInitFailed', function(code, detail)
     local state = transportWatch[src]
     if not state or state.ready or state.banning then return end
     state.banning = true
-    logWarn(('Secure client transport failed to initialize for %s: %s (%s)'):format(
+    logPlayerWarn(src, ('Secure client transport failed to initialize for %s: %s (%s)'):format(
         tostring(src), tostring(code), tostring(detail)
     ))
     DropPlayer(src, '[Wails Anticheat] Secure transport initialization failed. Please reconnect.')
@@ -3105,11 +3188,11 @@ local function handleSecureDetectionReport(src, body)
     local detectionType = body.detectionType
     local reason = body.reason
     if detectionType ~= 'AntiCheatTamper' and not isClientDetectionReady(src) then
-        logDev('ignoring detection report from ' .. src .. ': client heartbeat initialization incomplete')
+        logPlayerDev(src, 'ignoring detection report from ' .. src .. ': client heartbeat initialization incomplete')
         return
     end
     if not allowRequest(src, 'detection') then
-        logDev('rate-limited detection report from ' .. src)
+        logPlayerDev(src, 'rate-limited detection report from ' .. src)
         return
     end
 
@@ -3117,7 +3200,7 @@ local function handleSecureDetectionReport(src, body)
         -- Can't classify against an empty config (pre-connect, or a server with no detections
         -- configured) — do NOT ban on that, it would be a false positive during the startup window.
         if next(detectionConfig) == nil then
-            logDev('ignoring detection report from ' .. src .. ': no detection config loaded yet')
+            logPlayerDev(src, 'ignoring detection report from ' .. src .. ': no detection config loaded yet')
             return
         end
 
@@ -3125,7 +3208,7 @@ local function handleSecureDetectionReport(src, body)
         -- legit client would never send — forged protocol. Ban via the server-generated
         -- AntiCheatTamper path; the forged detectionType goes into the reason but is clamped by
         -- sanitizeReason inside reportAndBanPlayer, so it can't blow up length or smuggle a blob.
-        logDev('banning ' .. src .. ': forged detection report, unknown detectionType ' .. tostring(detectionType))
+        logPlayerDev(src, 'banning ' .. src .. ': forged detection report, unknown detectionType ' .. tostring(detectionType))
         reportAndBanPlayer(
             src,
             'AntiCheatTamper',
@@ -3151,7 +3234,7 @@ end
 local function handleNativeCrossCheck(src, body)
     if not allowRequest(src, 'nativecrosscheck') then return end
     if type(body) ~= 'table' or type(body.native) ~= 'string' then return end
-    logWarn(('native cross-check mismatch (LOG ONLY, not banned) src=%s native=%s named=%s raw=%s'):format(
+    logPlayerWarn(src, ('native cross-check mismatch (LOG ONLY, not banned) src=%s native=%s named=%s raw=%s'):format(
         tostring(src), body.native, tostring(body.named), tostring(body.raw)
     ))
 end
@@ -3213,7 +3296,7 @@ AddEventHandler('wails:bootstrapCompromised', function(primitiveName)
     -- No rate-limit gate: this is a guaranteed-ban signal and must never be droppable. Flood
     -- protection is reportAndBanPlayer's per-src banInProgress dedupe instead.
     -- dropIfOffline=true — so a compromised client is removed even if the ingress socket is momentarily down.
-    logDev('bootstrap compromise reported by ' .. src .. ': ' .. tostring(primitiveName))
+    logPlayerDev(src, 'bootstrap compromise reported by ' .. src .. ': ' .. tostring(primitiveName))
     reportAndBanPlayer(
         src,
         'AntiCheatTamper',
@@ -3243,7 +3326,7 @@ AddEventHandler('wails:nativeTampered', function(context, key)
     else
         summary = ('invalid-report:%s:%s'):format(tostring(context), tostring(key)):sub(1, 220)
     end
-    logDev(('native tamper reported by %s: %s'):format(tostring(src), summary))
+    logPlayerDev(src, ('native tamper reported by %s: %s'):format(tostring(src), summary))
     reportAndBanPlayer(
         src,
         'AntiCheatTamper',
@@ -3268,7 +3351,7 @@ RegisterServerEvent('wails:scriptError')
 AddEventHandler('wails:scriptError', function(sourceLabel, message)
     local src = source
     local detail = ('%s: %s'):format(tostring(sourceLabel), tostring(message)):sub(1, 220)
-    logDev(('script error reported by %s: %s'):format(tostring(src), detail))
+    logPlayerDev(src, ('script error reported by %s: %s'):format(tostring(src), detail))
     reportAndBanPlayer(
         src,
         'AntiCheatError',
@@ -3709,6 +3792,28 @@ end
 -- trusted input for detections or bans. A frame only counts as the second liveness channel if it
 -- also carries the Lua-side monotonic counter that the authenticated heartbeat later corroborates;
 -- a NUI-side loop of fresh AES-GCM live_state frames can no longer stand in for the real Lua thread.
+local PLAYER_LIVE_STATE_DEVLOG_MAX_ENTRIES = 8
+local PLAYER_LIVE_STATE_DEVLOG_MAX_MESSAGE_LENGTH = 512
+local PLAYER_LIVE_STATE_DEVLOG_SEVERITIES = { info = true, ok = true, warn = true, dev = true }
+
+local function collectLiveStateDevLogs(src, entries)
+    if type(entries) ~= 'table' then return end
+    local count = math.min(#entries, PLAYER_LIVE_STATE_DEVLOG_MAX_ENTRIES)
+    for index = 1, count do
+        local entry = entries[index]
+        if type(entry) == 'table'
+            and type(entry.severity) == 'string'
+            and PLAYER_LIVE_STATE_DEVLOG_SEVERITIES[entry.severity]
+            and type(entry.message) == 'string'
+            and #entry.message > 0
+        then
+            -- Keep client text explicitly marked and server-timestamped. It is diagnostic data,
+            -- never a detection input, and only reaches the staff-only player-devlog stream.
+            pushPlayerDevLog(src, entry.severity, 'client: ' .. entry.message:sub(1, PLAYER_LIVE_STATE_DEVLOG_MAX_MESSAGE_LENGTH))
+        end
+    end
+end
+
 local function handleSecureLiveState(src, data)
     if not allowRequest(src, 'livestate') then return end
     local luaCounter = type(data) == 'table' and data.luaCounter or nil
@@ -3737,6 +3842,11 @@ local function handleSecureLiveState(src, data)
         secureLiveStateCounters[src] = luaCounter
         clientLiveState[src] = state
         noteAcceptedLiveState(src, os.time() * 1000)
+        collectLiveStateDevLogs(src, data.devLogs)
+        -- Player diagnostics share this already authenticated lane instead of opening another
+        -- client-triggered event. The actual panel upload runs in a separate thread so ingress
+        -- latency cannot delay live-state liveness accounting.
+        flushPlayerDevLogForSource(src)
     end
 end
 secureMessageHandlers.live_state = handleSecureLiveState

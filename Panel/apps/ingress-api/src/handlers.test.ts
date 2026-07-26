@@ -458,6 +458,43 @@ describe("success paths — published event shape", () => {
     // Unlike handleLogs, this must never reach the license owner's realtime Panel session.
     expect(publishLicenseEventMock).not.toHaveBeenCalled();
   });
+
+  it("creates the player relation for a player-scoped devlog batch", async () => {
+    const payload = {
+      encryptedKey: "a".repeat(20),
+      iv: "b".repeat(16),
+      ciphertext: "c".repeat(40),
+      authTag: "d".repeat(24),
+      severityCounts: { warn: 1 },
+      entryCount: 1,
+      scope: "PLAYER" as const,
+      playerLicense: "license:abc",
+      playerName: "Test Player",
+    };
+
+    const result = await handleDevLogs(fakeLicense, payload);
+
+    expect(result).toEqual({ ok: true });
+    expect(dbMock.player.upsert).toHaveBeenCalledWith({
+      where: { licenseId_playerLicense: { licenseId: "lic-1", playerLicense: "license:abc" } },
+      create: { licenseId: "lic-1", playerLicense: "license:abc", playerName: "Test Player" },
+      update: { playerName: "Test Player", lastJoin: expect.any(Date) },
+      select: { id: true },
+    });
+    expect(dbMock.devLogBatch.create).toHaveBeenCalledWith({
+      data: {
+        licenseId: "lic-1",
+        encryptedKey: payload.encryptedKey,
+        iv: payload.iv,
+        ciphertext: payload.ciphertext,
+        authTag: payload.authTag,
+        severityCounts: payload.severityCounts,
+        entryCount: payload.entryCount,
+        scope: "PLAYER",
+        playerId: "player-1",
+      },
+    });
+  });
 });
 
 describe("handleHealthReport — success path", () => {

@@ -481,7 +481,7 @@ L3a88+yvIoswQ0W01ca8OGazSV0J1ruYWJWzteli5mJVPBMfbT/nhihtZEoLAovG
 // computation needs to know "were there recent errors" without decrypting every batch just to
 // compute a badge - only the free-text message content (which could contain implementation detail
 // or customer-specific data) is behind the RSA-wrapped key.
-function encryptDevLogBatch(entries) {
+function encryptDevLogBatch(entries, scope = 'SERVER', playerLicense, playerName) {
     const plaintext = Buffer.from(JSON.stringify(entries), 'utf8');
     const aesKey = crypto.randomBytes(32);
     const iv = crypto.randomBytes(12);
@@ -500,7 +500,7 @@ function encryptDevLogBatch(entries) {
         severityCounts[severity] = (severityCounts[severity] || 0) + 1;
     }
 
-    return {
+    const envelope = {
         encryptedKey: encryptedKey.toString('base64'),
         iv: iv.toString('base64'),
         ciphertext: ciphertext.toString('base64'),
@@ -508,6 +508,16 @@ function encryptDevLogBatch(entries) {
         severityCounts,
         entryCount: entries.length
     };
+    if (scope === 'PLAYER') {
+        if (typeof playerLicense !== 'string' || playerLicense.length === 0 || playerLicense.length > 256
+            || typeof playerName !== 'string' || playerName.length === 0 || playerName.length > 128) {
+            throw new Error('invalid_player_devlog_metadata');
+        }
+        envelope.scope = 'PLAYER';
+        envelope.playerLicense = playerLicense;
+        envelope.playerName = playerName;
+    }
+    return envelope;
 }
 
 registerPrivateExport('wailsConnect', (version, requestId) => deliver(requestId, withTimeout(connect(version), 10000, 'connect')));
@@ -545,7 +555,7 @@ registerPrivateExport('wailsReportLogs', (logsJson, requestId) =>
     deliver(requestId, withTimeout(send('logs', { logs: JSON.parse(logsJson) }), 10000, 'logs'))
 );
 // See the WAILS_DEVLOG_PUBLIC_KEY block above for why encryption happens here rather than in Lua.
-registerPrivateExport('wailsReportDevLogs', (logsJson, requestId) => {
+registerPrivateExport('wailsReportDevLogs', (logsJson, scope, playerLicense, playerName, requestId) => {
     let entries;
     try {
         entries = JSON.parse(logsJson);
@@ -557,7 +567,7 @@ registerPrivateExport('wailsReportDevLogs', (logsJson, requestId) => {
 
     let envelope;
     try {
-        envelope = encryptDevLogBatch(entries);
+        envelope = encryptDevLogBatch(entries, scope === 'PLAYER' ? 'PLAYER' : 'SERVER', playerLicense, playerName);
     } catch (e) {
         deliverResult(requestId, { ok: false, error: 'encrypt_failed: ' + ((e && e.message) || String(e)) });
         return;

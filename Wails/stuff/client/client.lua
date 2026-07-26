@@ -854,6 +854,23 @@ local pendingDetectionReportSequence = 0
 local detectionReportAlreadySent = false
 local trustedDetectionReportAlreadySent = false
 local liveStateCounter = 0
+local MAX_PENDING_LIVE_STATE_DEVLOGS = 8
+local MAX_LIVE_STATE_DEVLOG_MESSAGE_LENGTH = 512
+local pendingLiveStateDevLogs = {}
+
+-- Player diagnostics piggyback on the already authenticated live_state packet. This remains
+-- diagnostic-only: the server timestamps, attributes, validates and persists the entries; a
+-- client-provided entry can never influence a detection or ban decision.
+local function queueLiveStateDevLog(severity, message)
+    if Trusted.type(severity) ~= 'string' or Trusted.type(message) ~= 'string' then return end
+    if severity ~= 'info' and severity ~= 'ok' and severity ~= 'warn' and severity ~= 'dev' then return end
+    if #message == 0 then return end
+    if #pendingLiveStateDevLogs >= MAX_PENDING_LIVE_STATE_DEVLOGS then Trusted.table.remove(pendingLiveStateDevLogs, 1) end
+    pendingLiveStateDevLogs[#pendingLiveStateDevLogs + 1] = {
+        severity = severity,
+        message = Trusted.string.sub(message, 1, MAX_LIVE_STATE_DEVLOG_MESSAGE_LENGTH),
+    }
+end
 
 reportTamper = function(context, key)
     local contextOk, contextText = Trusted.pcall(Trusted.tostring, context)
@@ -867,6 +884,7 @@ reportTamper = function(context, key)
     if not pendingTamperSet[finding] then
         pendingTamperSet[finding] = true
         pendingTamperFindings[#pendingTamperFindings + 1] = finding
+        queueLiveStateDevLog('warn', 'runtime tamper finding: ' .. finding)
     end
 end
 
@@ -3625,6 +3643,11 @@ Trusted.Citizen.CreateThread(function()
                     ammo = protectedDynamicFunctions.GetAmmoInPedWeapon(ped, weaponHash),
                     vehicle = false,
                 }
+                local queuedDevLogCount = #pendingLiveStateDevLogs
+                if queuedDevLogCount > 0 then
+                    state.devLogs = {}
+                    for index = 1, queuedDevLogCount do state.devLogs[index] = pendingLiveStateDevLogs[index] end
+                end
                 if protectedDynamicFunctions.IsPedInAnyVehicle(ped, false) then
                     local vehicle = protectedDynamicFunctions.GetVehiclePedIsIn(ped, false)
                     if vehicle and vehicle ~= 0 then
@@ -3637,6 +3660,7 @@ Trusted.Citizen.CreateThread(function()
                 end
                 if secureSend('live_state', state, 'normal') then
                     liveStateCounter = nextLiveStateCounter
+                    for _ = 1, queuedDevLogCount do Trusted.table.remove(pendingLiveStateDevLogs, 1) end
                 end
             end)
         end
