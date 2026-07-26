@@ -4223,11 +4223,9 @@ Wails.Native.CreateThread(function()
             uzuinccounter = 0
             v15SusanoSamples = 0
             v15LastCoords = nil
-            print("aus")
             Wails.Native.Wait(10000)
         else
-            Wails.Native.Wait(1500)
-            print("an")
+            Wails.Native.Wait(1000)
             local ped = Wails.Native.PlayerPedId()
             local playerId = Wails.Native.PlayerId()
             local height = Wails.Native.GetEntityHeightAboveGround(ped)
@@ -4331,7 +4329,7 @@ Wails.Native.CreateThread(function()
                 and not Wails.Native.IsPedRunningRagdollTask(ped)
                 and (Wails.Native.IsPedWalking(ped) or Wails.Native.IsPedRunning(ped))
             then
-                if universalncwarns < 3 then
+                if universalncwarns < 2 then
                     if entitycoordsdiese then
                         Wails.Native.SetEntityCoords(ped, entitycoordsdiese.x, entitycoordsdiese.y, entitycoordsdiese.z, false, false, false, false)
                     end
@@ -4339,7 +4337,7 @@ Wails.Native.CreateThread(function()
                     if #(Wails.Native.GetEntityCoords(ped) - entitycoordsdiese) > 10 then
                         Wails.BanPlayer('NoClip', "Player tried to use noclip (V13)")
                     end
-                    if universalncwarns >= 3 then
+                    if universalncwarns >= 2 then
                         Wails.BanPlayer('NoClip', "Player tried to use noclip (V14)")
                     end
                 end
