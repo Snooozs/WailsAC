@@ -31,6 +31,27 @@ services:
       retries: 20
     networks: [internal]
 
+  # Keep schema changes in the same deployment graph as the application images. Both API
+  # services wait for this one-shot job instead of starting against an older database schema
+  # and returning partial 500s (for example, a stored ban that the Bans page cannot read).
+  migrate:
+    build:
+      context: .
+      dockerfile: apps/server/Dockerfile
+    restart: "no"
+    command:
+      - "./node_modules/.bin/prisma"
+      - "migrate"
+      - "deploy"
+      - "--schema"
+      - "packages/database/prisma/schema.prisma"
+    environment:
+      DATABASE_URL: postgresql://wails:${POSTGRES_PASSWORD}@postgres:5432/wails_panel
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks: [internal]
+
   coturn:
     image: coturn/coturn:alpine
     restart: unless-stopped
@@ -72,6 +93,8 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
     healthcheck:
       test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3002/healthz"]
       interval: 10s
@@ -122,6 +145,8 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
       ingress-api:
         condition: service_healthy
     healthcheck:

@@ -22,6 +22,7 @@ const nui = read("Wails/web/ui.js");
 const ingressHandlers = read("Panel/apps/ingress-api/src/handlers.ts");
 const ingressWs = read("Panel/apps/ingress-api/src/ws.ts");
 const evidenceRoute = read("Panel/apps/server/src/routes/evidence.ts");
+const licenseRoutes = read("Panel/apps/server/src/routes/licenses.ts");
 const bansPage = read("Panel/apps/web/app/dashboard/server/[serverId]/bans/page.tsx");
 const executorPayload = read("scripts/executor-bypass-payload.lua");
 
@@ -76,8 +77,50 @@ const reportHandler = blockBetween(
   "local function handleSecureDetectionReport",
   "local secureMessageHandlers",
 );
-assert.match(reportHandler, /reportAndBanPlayer\(src, detectionType, reason\)/);
+assert.match(
+  reportHandler,
+  /reportAndBanPlayer\(src, detectionType, reason, detectionType == 'AntiCheatTamper'\)/,
+);
 assert.doesNotMatch(server, /RegisterServerEvent\('wails:reportDetection'\)/);
+
+// Saving Panel detection toggles must push the complete normalized configuration over the existing
+// authenticated downstream socket, update the server source of truth, then replace the client's
+// private config plus integrity baselines without restarting or rotating its session.
+const configurationRouteStart = licenseRoutes.indexOf('licensesRouter.patch("/licenses/:id/configuration"');
+assert.notEqual(configurationRouteStart, -1, "missing license configuration update route");
+const configurationRoute = licenseRoutes.slice(configurationRouteStart);
+assert.match(
+  configurationRoute,
+  /publishDownstreamEvent\(license\.id,\s*\{\s*type: "configuration:update",\s*configuration/,
+);
+const configurationPushHandler = blockBetween(
+  server,
+  "AddEventHandler('wails:push:configuration:update'",
+  "-- NUI -> client -> server evidence relay",
+);
+assert.match(configurationPushHandler, /detectionConfig = cleanConfig/);
+assert.match(configurationPushHandler, /sendSecureControl\(target, 'detection_config_update'/);
+assert.match(
+  server,
+  /sendSecureControl\(src, 'detection_config_update', \{ configuration = detectionConfig \}, 1\)/,
+);
+assert.match(client, /secureControlHandlers\.detection_config_update = function\(data\)/);
+assert.match(client, /local cleanConfig = sanitizeDetectionConfig\(data\.configuration\)/);
+assert.match(client, /updateDetectionConfigBaseline\(detectionConfig\)/);
+assert.match(client, /trustedDetectionConfigView = trustedWailsTable\.DetectionConfig/);
+
+// The always-on named-vs-raw native cross-check is an armed AntiCheatTamper signal. Keep it on the
+// canonical protected BanPlayer path so it inherits client dedupe, critical transport delivery and
+// the heartbeat detection-report witness; the retired log-only message type must not return.
+const nativeCrossCheck = blockBetween(
+  client,
+  "local nativeCrossCheckConfig",
+  "-- Devlog drain thread for the native-provenance-by-debug.getinfo check REMOVED",
+);
+assert.match(nativeCrossCheck, /enabled = true/);
+assert.match(nativeCrossCheck, /Trusted\.pcall\(trustedBanPlayer, 'AntiCheatTamper', mismatchReason\)/);
+assert.doesNotMatch(nativeCrossCheck, /secureSend,\s*['"]native_cross_check['"]/);
+assert.doesNotMatch(server, /native_cross_check|nativecrosscheck|handleNativeCrossCheck/);
 
 // Tamper signals intentionally work before wails:init and are not optional detections.
 for (const [eventName, nextEvent] of [
@@ -779,7 +822,7 @@ assert.match(banPipeline, /restorePlayerFromSoloSession\(src, banIsolation\)/);
 // reason - the Panel (already gated to admins via serializeBan) is now the ONLY place the full
 // reason is shown anywhere, not the operator console either. Locking in detectionType there too.
 assert.match(banPipeline, /log\(\('\^1BANNED \(offline, queued\)\^7 %s \^8\|\^7 %s'\):format\(playerName, detectionType\)\)/);
-assert.match(banPipeline, /log\(\('\^1BANNED\^7 %s \^8\|\^7 %s'\):format\(playerName, detectionType\)\)/);
+assert.match(banPipeline, /log\(\('\^1The Player %s Was banned for %s'\):format\(playerName, detectionType\)\)/);
 assert.doesNotMatch(
   banPipeline,
   /:format\(playerName, reason\)/,
@@ -878,7 +921,7 @@ assert.ok(
 );
 
 assert.match(server, /if not state\.banning and not state\.ready and now >= state\.initDeadline then/);
-assert.match(server, /Secure transport could not initialize/);
+assert.match(server, /Heartbeat could not start \(2\)/);
 assert.match(server, /secure transport ready for/);
 
 // Client liveness heartbeat (user-authored originally; redesigned 2026-07-24 to authenticate-only
@@ -1062,7 +1105,7 @@ const watchdogLoopTail = blockBetween(
   "-- Browser-side WebCrypto initialization failures",
 );
 assert.match(watchdogLoopTail, /state\.spawnIsolation and not heartbeatLastSeenAt\[src\]/);
-assert.match(watchdogLoopTail, /Client heartbeat could not be established/);
+assert.match(watchdogLoopTail, /Heartbeat could not start \(3\)/);
 assert.match(
   watchdogLoopTail,
   /Please reconnect\.'\)\s*\n\s*end\s*\n\s*\n\s*-- Deliberately NOT nested under "not state\.ready"/,
@@ -1077,7 +1120,7 @@ const heartbeatMissLoop = blockBetween(
   "CLIENT_HEARTBEAT_MISS_THRESHOLD_MS then",
   "AddEventHandler('wails:transport:v2:violation'",
 );
-assert.match(heartbeatMissLoop, /DropPlayer\(src, '\[Wails Anticheat\] Heartbeat timed out\. Please reconnect\.'\)/);
+assert.match(heartbeatMissLoop, /DropPlayer\(src, '\[WailsAC\]\\nHeartbeat timed out\.\\nPlease reconnect\.'\)/);
 assert.match(heartbeatMissLoop, /didLiveStateOutliveHeartbeat\(src, lastSeenAt, now\)/);
 assert.match(heartbeatMissLoop, /Two fresh authenticated live-state frames arrived after the client heartbeat stopped/);
 assert.doesNotMatch(heartbeatMissLoop, /startHeartbeatWebrtcProbe\(src, lastSeenAt\)/);
@@ -1140,11 +1183,11 @@ assert.match(heartbeatMissLoop, /if heartbeatMissPending\[src\] == lastSeenAt th
 assert.match(heartbeatMissLoop, /heartbeatMissPending\[src\] = lastSeenAt/);
 assert.ok(
   heartbeatMissLoop.indexOf("if heartbeatMissPending[src] == lastSeenAt then")
-    < heartbeatMissLoop.indexOf("DropPlayer(src, '[Wails Anticheat] Heartbeat timed out. Please reconnect.')"),
+    < heartbeatMissLoop.indexOf("DropPlayer(src, '[WailsAC]\\nHeartbeat timed out.\\nPlease reconnect.')"),
   "the kick must be gated behind the confirm check, not run on the first observation",
 );
 assert.ok(
-  heartbeatMissLoop.indexOf("DropPlayer(src, '[Wails Anticheat] Heartbeat timed out. Please reconnect.')")
+  heartbeatMissLoop.indexOf("DropPlayer(src, '[WailsAC]\\nHeartbeat timed out.\\nPlease reconnect.')")
     < heartbeatMissLoop.indexOf("heartbeatMissPending[src] = lastSeenAt"),
   "marking a first observation must be the ELSE of the confirm check, i.e. appear after the confirmed branch's own kick/ban calls in source order",
 );
@@ -1236,7 +1279,7 @@ const staticClientRegistrations = [
 ].map((match) => match[1]);
 assert.deepEqual(staticClientRegistrations, ["wails:init"]);
 for (const controlKind of [
-  "evidence_capture", "webrtc_start_stream", "webrtc_offer",
+  "detection_config_update", "gameplay_proof_update", "evidence_capture", "webrtc_start_stream", "webrtc_offer",
   "webrtc_ice_candidate", "webrtc_stop_stream", "native_watch_set_enabled",
 ]) {
   assert.match(server, new RegExp(`['"]${controlKind}['"]`));

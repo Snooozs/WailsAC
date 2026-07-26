@@ -260,9 +260,17 @@ licensesRouter.patch("/licenses/:id/configuration", async (req, res) => {
   const parsed = configurationSchema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: "invalid_body" });
 
-  const updated = await db.license.update({
+  const configuration = withLicenseConfigurationDefaults(parsed.data);
+  await db.license.update({
     where: { id: license.id },
-    data: { configuration: withLicenseConfigurationDefaults(parsed.data) },
+    data: { configuration },
   });
-  res.json(updated.configuration);
+  // The authenticated FiveM WebSocket already carries gameplay-proof/runtime-setting updates.
+  // Publish detection toggles over that same ordered downstream channel so connected servers do not
+  // retain the configuration from their last auth handshake until a resource restart/reconnect.
+  publishDownstreamEvent(license.id, {
+    type: "configuration:update",
+    configuration,
+  });
+  res.json(configuration);
 });

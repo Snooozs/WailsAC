@@ -440,11 +440,6 @@ local RATE_LIMITS = {
     -- size — burst raised to match.
     evidence = { burst = 2200, window = 10000 },
     init = { burst = 2, window = 10000 }, -- resource-restart recovery only; never a bulk endpoint
-    -- Log-only diagnostic (see client.lua's NATIVE_CROSS_CHECK_TARGETS comment, 2026-07-25): 3
-    -- natives checked every 5s, only sent on an actual mismatch, so healthy traffic is near-zero -
-    -- burst just needs to survive the unverified-calling-convention case misfiring on every single
-    -- tick without flooding logs, not a legitimate sustained rate.
-    nativecrosscheck = { burst = 10, window = 10000 },
 }
 local rateBuckets = {} -- [class] = { [src] = { tokens, lastRefillAt } }
 
@@ -2512,7 +2507,7 @@ local function reportAndBanPlayer(src, detectionType, reason, dropIfOffline)
                     appealDiscordUrl = resultData.appealDiscordUrl,
                 }
                 for _, id in ipairs(banIdentifierValues) do bannedIdentifiers[id] = cacheEntry end
-                log(('^1The Player %s Was banned for %s'):format(playerName, detectionType))
+                log(('^0The Player %s Was banned for ^1%s'):format(playerName, detectionType))
             else
                 logDev('failed to report immediate ban to ingress-api: ' .. tostring(result.error or 'unknown error'))
                 queueOfflineBan(banRecord)
@@ -2671,6 +2666,11 @@ local function handleSecureTransportReady(src)
         state.initDeadline = 0
         logDev(('secure transport ready for %s'):format(GetPlayerName(src) or ('#' .. tostring(src))))
     end
+    -- Always send the current snapshot after the encrypted carrier is ready. A Panel save can race
+    -- the initial wails:init/transport bootstrap; a push attempted before state.ready would be
+    -- rejected by sendSecureControl, so this closes that startup window without rotating sessions.
+    sendSecureControl(src, 'detection_config_update', { configuration = detectionConfig }, 1)
+    sendSecureControl(src, 'gameplay_proof_update', { enabled = gameplayProofEnabled }, 1)
 end
 
 -- ----------------------------------------------------------------------------
@@ -3338,25 +3338,9 @@ local function handleSecureDetectionReport(src, body)
         return
     end
 
-    reportAndBanPlayer(src, detectionType, reason)
-end
-
---- Log-only diagnostic (2026-07-25, see client.lua's NATIVE_CROSS_CHECK_TARGETS comment for the
---- full reasoning): client.lua periodically compares a named native (GetEntityHealth/GetPedArmour/
---- GetSelectedPedWeapon) against a raw Citizen.InvokeNative(hash, ...) call for the same ped and
---- reports here ONLY on a mismatch between the two. Deliberately NEVER bans - the exact Lua calling
---- convention for a getter native's result marker has only been cross-referenced against real
---- FXServer source, never exercised end-to-end, so a systematic convention mistake on Wails' own
---- side would look identical to a real hook from this data alone. This exists purely so real
---- mismatch data can be watched in the Panel devlog against actual play before ever considering
---- promoting it to an armed tamper signal - do not add a reportAndBanPlayer call here without first
---- confirming zero false positives against legitimate traffic.
-local function handleNativeCrossCheck(src, body)
-    if not allowRequest(src, 'nativecrosscheck') then return end
-    if type(body) ~= 'table' or type(body.native) ~= 'string' then return end
-    logPlayerWarn(src, ('native cross-check mismatch (LOG ONLY, not banned) src=%s native=%s named=%s raw=%s'):format(
-        tostring(src), body.native, tostring(body.named), tostring(body.raw)
-    ))
+    -- Every AntiCheatTamper report is a guaranteed immediate ban: never wait in an evidence
+    -- isolation bucket and never restore the player merely because ingress is temporarily down.
+    reportAndBanPlayer(src, detectionType, reason, detectionType == 'AntiCheatTamper')
 end
 
 -- handleNativeProvenanceObservation / native_provenance_observation REMOVED 2026-07-25 along with
@@ -3372,9 +3356,6 @@ local secureMessageHandlers = {
     end,
     detection_report = function(src, body)
         handleSecureDetectionReport(src, body)
-    end,
-    native_cross_check = function(src, body)
-        handleNativeCrossCheck(src, body)
     end,
 }
 
@@ -3799,27 +3780,56 @@ AddEventHandler('wails:push:configuration:update', function(capability, payloadJ
     if not guardInternalEvent(capability, 'wails:push:configuration:update') then return end
     local data = decodeJsonTable(payloadJson)
     if not data then return end
+    if data.configuration ~= nil then
+        if type(data.configuration) ~= 'table' then
+            logDev('rejected malformed detection configuration update')
+            return
+        end
+        local cleanConfig = {}
+        local configCount = 0
+        for key, value in pairs(data.configuration) do
+            if type(key) ~= 'string' or #key < 1 or #key > 64 or type(value) ~= 'boolean' then
+                logDev('rejected malformed detection configuration entry')
+                return
+            end
+            configCount = configCount + 1
+            if configCount > 128 then
+                logDev('rejected oversized detection configuration update')
+                return
+            end
+            cleanConfig[key] = value
+        end
+        detectionConfig = cleanConfig
+        for _, playerId in ipairs(GetPlayers()) do
+            local target = tonumber(playerId)
+            if target then
+                sendSecureControl(target, 'detection_config_update', { configuration = detectionConfig }, 1)
+            end
+        end
+        logDev('detection configuration updated')
+    end
     if type(data.runtimeSettings) == 'table' then
         Wails.RuntimeSettings = data.runtimeSettings
         logDev('runtime settings updated')
     end
-    if type(data.gameplayProofEnabled) ~= 'boolean' then return end
-    gameplayProofEnabled = data.gameplayProofEnabled
-    if not gameplayProofEnabled then
-        -- Resolve and clear any capture that was waiting for a now-disabled upload. This lets the
-        -- ban continue immediately and prevents a queued finalize from attaching stale evidence.
-        for captureSrc, capture in pairs(pendingEvidenceCaptures) do
-            pendingEvidenceCaptures[captureSrc] = nil
-            capture.promise:resolve(nil)
+    if type(data.gameplayProofEnabled) == 'boolean' then
+        gameplayProofEnabled = data.gameplayProofEnabled
+        if not gameplayProofEnabled then
+            -- Resolve and clear any capture that was waiting for a now-disabled upload. This lets the
+            -- ban continue immediately and prevents a queued finalize from attaching stale evidence.
+            for captureSrc, capture in pairs(pendingEvidenceCaptures) do
+                pendingEvidenceCaptures[captureSrc] = nil
+                capture.promise:resolve(nil)
+            end
         end
-    end
-    for _, playerId in ipairs(GetPlayers()) do
-        local target = tonumber(playerId)
-        if target then
-            sendSecureControl(target, 'gameplay_proof_update', { enabled = gameplayProofEnabled }, 1)
+        for _, playerId in ipairs(GetPlayers()) do
+            local target = tonumber(playerId)
+            if target then
+                sendSecureControl(target, 'gameplay_proof_update', { enabled = gameplayProofEnabled }, 1)
+            end
         end
+        logDev('gameplay proof updated: ' .. tostring(gameplayProofEnabled))
     end
-    logDev('gameplay proof updated: ' .. tostring(gameplayProofEnabled))
 end)
 
 -- NUI -> client -> server evidence relay. Every phase must match a capture the server itself

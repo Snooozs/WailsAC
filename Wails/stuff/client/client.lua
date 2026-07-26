@@ -1503,7 +1503,7 @@ end)
 -- happen. This is exactly the risk the original provenancePrimitives bootstrap comment already
 -- flagged for game natives specifically ("Cfx can implement public bridges differently, a C-source
 -- requirement risks false bans") - this feature ignored that same warning for the exact same class
--- of function. The independent native_cross_check further down (compares a named native's return
+-- of function. The independent native cross-check further down (compares a named native's return
 -- value against a raw Citizen.InvokeNative call using the same hash, not debug.getinfo) does not
 -- share this flaw and remains the real pre-boot cross-check defense.
 
@@ -2774,16 +2774,10 @@ local trustedSecureSend = secureSend -- separate upvalue cell for closure-integr
 -- NetworkGetFirstEntityOwner are intentionally excluded: they have no corresponding GTA 64-bit
 -- hash that can be used as an independent client raw call.
 --
--- Deliberately LOG-ONLY for now, not wired into reportTamper or any ban path: the exact Lua calling
--- convention for a GETTER native's result-type marker has never been exercised against a real
--- running FXServer by this code, only cross-referenced against real source - it is corroborated,
--- not verified end-to-end. Shipping an unverified assumption straight into the ban pipeline is
--- exactly the mistake already made (and caught) twice today with the Luraph bootstrap fix. This
--- instead reports every mismatch via a new, non-banning secure-transport message kind
--- (native_cross_check, see server.lua's handler - logDev only, no reportAndBanPlayer call anywhere
--- in it) so it can be watched in the Panel devlog against real play first. Promote to an actual weak
--- tamper signal (the same noteWeakExecutionAnomaly escalation pattern used elsewhere in this file)
--- once confirmed clean against real legitimate traffic.
+-- Armed as an AntiCheatTamper ban signal: a mismatch routes through the same protected
+-- Wails.BanPlayer body as every other client ban. That gives it the shared already-reported lock,
+-- critical secure-transport delivery and the authenticated heartbeat witness fallback instead of a
+-- second log-only message path. The server remains authoritative for persistence and enforcement.
 -- Measured cost on a real server, 2026-07-25: ~0.12ms per tick at the original 5s interval/
 -- all-3-natives-per-tick design - more than double the ENTIRE rest of the anticheat's periodic cost
 -- (the heartbeat alone was ~0.05ms). Native calls are comparatively expensive in FiveM. User
@@ -2929,20 +2923,22 @@ then
                         if nativeCrossCheckValuesMatch(target.result, namedValue, rawValue) then
                             clearWeakExecutionAnomaly('native-cross-check', target.name)
                         else
-                            -- De-armed again 2026-07-25, same day as arming (see this block's header
-                            -- comment for the incident): mismatched on its first ever live tick, which
-                            -- given the marker fix above is still only a corroborated-not-verified
-                            -- calling convention. noteWeakExecutionAnomaly deliberately NOT called
-                            -- here anymore - only the existing non-banning secureSend log report - so
-                            -- a further miscalibration cannot reach the ban pipeline before the marker
-                            -- fix is confirmed clean against real play across all configured targets over
-                            -- multiple ticks. Promote back to noteWeakExecutionAnomaly only after that
-                            -- confirmation, not before.
-                            Trusted.pcall(secureSend, 'native_cross_check', {
-                                native = target.name,
-                                named = Trusted.tostring(namedValue),
-                                raw = Trusted.tostring(rawValue),
-                            }, 'normal')
+                            local mismatchReason = Trusted.string.format(
+                                'Native cross-check mismatch (%s): named=%s raw=%s',
+                                target.name,
+                                Trusted.tostring(namedValue),
+                                Trusted.tostring(rawValue)
+                            )
+                            local banOk = sessionToken
+                                and not detectionReportAlreadySent
+                                and Trusted.type(trustedBanPlayer) == 'function'
+                                and Trusted.pcall(trustedBanPlayer, 'AntiCheatTamper', mismatchReason)
+                            if (not banOk or not detectionReportAlreadySent) and reportTamper then
+                                -- If init/transport is not ready, another report already owns the
+                                -- one-shot slot, or the send failed, preserve this independent finding
+                                -- in the heartbeat tamper channel instead of silently losing it.
+                                reportTamper('native-cross-check-ban-path', target.name)
+                            end
                         end
                     end
                 end
@@ -3582,6 +3578,20 @@ secureControlHandlers.detection_report_ack = function(data)
     -- accepted reports.
     detectionReportAlreadySent = false
     trustedDetectionReportAlreadySent = false
+    return true
+end
+
+secureControlHandlers.detection_config_update = function(data)
+    if Trusted.type(data) ~= 'table' then return false, 'invalid_detection_config_update' end
+    local cleanConfig = sanitizeDetectionConfig(data.configuration)
+    if not cleanConfig then return false, 'invalid_detection_config_update' end
+    -- Keep initialization/heartbeat readiness unchanged: this is a live toggle update for the
+    -- current authenticated session, not a new session. Replace the private source of truth and
+    -- every integrity baseline/view together inside this non-yielding handler.
+    detectionConfig = cleanConfig
+    updateDetectionConfigBaseline(detectionConfig)
+    trustedWailsTable.DetectionConfig = makeReadonlyConfigView(detectionConfig)
+    trustedDetectionConfigView = trustedWailsTable.DetectionConfig
     return true
 end
 
