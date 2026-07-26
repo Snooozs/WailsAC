@@ -3367,7 +3367,11 @@ end
 -- future server-side checks rely on every returned field being read in the FXServer process.
 Wails.GetTrustedPlayerState = readTrustedPlayerState
 
--- This is the only intentionally public server-side Wails slot. Freeze and periodically restore
+-- Reserve the diagnostic state slot before the public Wails table is metatable-locked below.
+-- The state table itself remains mutable; only the top-level API table is protected.
+Wails.NativeWatch = Wails.NativeWatch or {}
+
+-- This is the only intentionally public server-side Wails API slot. Freeze and periodically restore
 -- it so same-environment code cannot silently replace the trusted OneSync reader while keeping the
 -- public table identity unchanged.
 local trustedGetTrustedPlayerState = readTrustedPlayerState
@@ -3796,7 +3800,11 @@ end)
 -- trustworthy signal for a human (or a future Wails.Report-based detection) to act on.
 -- ===========================================================================
 
-local nativeWatch = {
+-- Keep the state on Wails rather than introducing another local in the fused
+-- top-level chunk. Lua counts the chunk's locals against its 200-register limit;
+-- the callback wiring remains grouped in this lexical scope.
+do
+Wails.NativeWatch = Wails.NativeWatch or {
     CHECK_INTERVAL_MS = 500,
     MISMATCH_THRESHOLD_MS = 1000,
     MAX_CHANGES_PER_REPORT = 50,
@@ -3805,46 +3813,46 @@ local nativeWatch = {
 }
 
 -- [serverId] = true while a watch session is active for that player.
-nativeWatch.active = {}
+Wails.NativeWatch.active = {}
 -- [serverId] = { [nativeName] = lastReportedValue } — cache of the client's own latest reports,
 -- read by the cross-check loop below.
-nativeWatch.lastClientValue = {}
+Wails.NativeWatch.lastClientValue = {}
 -- [serverId] = { [nativeName] = GetGameTimer() timestamp a disagreement was FIRST observed }.
-nativeWatch.mismatchSince = {}
+Wails.NativeWatch.mismatchSince = {}
 -- [serverId] = { [nativeName] = true } once a sustained mismatch has been reported, so it isn't
 -- re-reported every check tick — cleared as soon as the values agree again.
-nativeWatch.mismatchReported = {}
+Wails.NativeWatch.mismatchReported = {}
 
 -- The subset of watched natives this server can ALSO read itself via OneSync (single ped arg,
 -- same trust model as readPlayerState). Deliberately small and extensible — only add an entry once
 -- you've confirmed the native is genuinely server-readable under OneSync on this build.
-nativeWatch.crossCheckNatives = {
+Wails.NativeWatch.crossCheckNatives = {
     IsPedInAnyVehicle = function(ped) return IsPedInAnyVehicle(ped, false) end,
     IsPedSwimming = function(ped) return IsPedSwimming(ped) end,
 }
 
-function nativeWatch.stop(serverId)
-    if nativeWatch.active[serverId] then
+function Wails.NativeWatch.stop(serverId)
+    if Wails.NativeWatch.active[serverId] then
         sendSecureControl(serverId, 'native_watch_set_enabled', { enabled = false })
     end
-    nativeWatch.active[serverId] = nil
-    nativeWatch.lastClientValue[serverId] = nil
-    nativeWatch.mismatchSince[serverId] = nil
-    nativeWatch.mismatchReported[serverId] = nil
+    Wails.NativeWatch.active[serverId] = nil
+    Wails.NativeWatch.lastClientValue[serverId] = nil
+    Wails.NativeWatch.mismatchSince[serverId] = nil
+    Wails.NativeWatch.mismatchReported[serverId] = nil
 end
 
-function nativeWatch.start(serverId)
+function Wails.NativeWatch.start(serverId)
     if not sendSecureControl(serverId, 'native_watch_set_enabled', { enabled = true }) then
         return false
     end
-    nativeWatch.active[serverId] = true
-    nativeWatch.lastClientValue[serverId] = {}
-    nativeWatch.mismatchSince[serverId] = {}
-    nativeWatch.mismatchReported[serverId] = {}
+    Wails.NativeWatch.active[serverId] = true
+    Wails.NativeWatch.lastClientValue[serverId] = {}
+    Wails.NativeWatch.mismatchSince[serverId] = {}
+    Wails.NativeWatch.mismatchReported[serverId] = {}
     return true
 end
 
-function nativeWatch.sendReport(serverId, changes)
+function Wails.NativeWatch.sendReport(serverId, changes)
     if not ingress():wailsIsConnected() then return end
     local payload = json.encode({ serverId = serverId, changes = changes })
     local result = callIngress(function(p, requestId)
@@ -3855,10 +3863,10 @@ function nativeWatch.sendReport(serverId, changes)
     end
 end
 
-function nativeWatch.isSimpleScalar(v)
+function Wails.NativeWatch.isSimpleScalar(v)
     local t = type(v)
     if t == 'boolean' or t == 'number' or t == 'nil' then return true end
-    if t == 'string' then return #v <= nativeWatch.MAX_STRING_VALUE_LEN end
+    if t == 'string' then return #v <= Wails.NativeWatch.MAX_STRING_VALUE_LEN end
     return false
 end
 
@@ -3866,16 +3874,16 @@ end
 --- trust the shape/size blindly. Caps the array length, restricts `native` to a short plain
 --- string, and restricts `from`/`to` to simple JSON scalars (no nested tables/huge strings). Drops
 --- individual malformed entries rather than rejecting the whole batch.
-function nativeWatch.sanitizeChanges(changes)
+function Wails.NativeWatch.sanitizeChanges(changes)
     if type(changes) ~= 'table' then return nil end
     local sanitized = {}
     for i, entry in ipairs(changes) do
-        if i > nativeWatch.MAX_CHANGES_PER_REPORT then break end
+        if i > Wails.NativeWatch.MAX_CHANGES_PER_REPORT then break end
         if type(entry) == 'table'
             and type(entry.native) == 'string'
-            and #entry.native > 0 and #entry.native <= nativeWatch.MAX_NATIVE_NAME_LEN
-            and nativeWatch.isSimpleScalar(entry.from)
-            and nativeWatch.isSimpleScalar(entry.to) and entry.to ~= nil
+            and #entry.native > 0 and #entry.native <= Wails.NativeWatch.MAX_NATIVE_NAME_LEN
+            and Wails.NativeWatch.isSimpleScalar(entry.from)
+            and Wails.NativeWatch.isSimpleScalar(entry.to) and entry.to ~= nil
         then
             table.insert(sanitized, { native = entry.native, from = entry.from, to = entry.to })
         end
@@ -3898,21 +3906,21 @@ AddEventHandler('wails:push:player:watchNatives', function(capability, payloadJs
             logDev('watchNatives: target not connected: ' .. tostring(serverId))
             return
         end
-        if nativeWatch.start(serverId) then
+        if Wails.NativeWatch.start(serverId) then
             logDev('watchNatives: started for ' .. tostring(serverId))
         else
             logDev('watchNatives: secure transport unavailable for ' .. tostring(serverId))
         end
     else
-        nativeWatch.stop(serverId)
+        Wails.NativeWatch.stop(serverId)
         logDev('watchNatives: stopped for ' .. tostring(serverId))
     end
 end)
 
 -- Client -> this server: periodic batch of native value changes from the watched client's own
 -- local loop (see client.lua). Hardened like any other client-triggered event.
-function nativeWatch.handleSecure(src, body)
-    if not nativeWatch.active[src] then
+function Wails.NativeWatch.handleSecure(src, body)
+    if not Wails.NativeWatch.active[src] then
         -- Not currently being watched (never started, or already stopped/disconnected) — don't
         -- trust a client's own claim about whether it should be reporting.
         logDev('ignoring native-watch report from ' .. src .. ': not currently watched')
@@ -3923,13 +3931,13 @@ function nativeWatch.handleSecure(src, body)
         return
     end
 
-    local changes = nativeWatch.sanitizeChanges(type(body) == 'table' and body.changes or nil)
+    local changes = Wails.NativeWatch.sanitizeChanges(type(body) == 'table' and body.changes or nil)
     if not changes or #changes == 0 then
         logDev('native-watch report from ' .. src .. ' had no valid changes after sanitizing')
         return
     end
 
-    local cache = nativeWatch.lastClientValue[src]
+    local cache = Wails.NativeWatch.lastClientValue[src]
     if cache then
         for _, entry in ipairs(changes) do
             cache[entry.native] = entry.to
@@ -3937,12 +3945,12 @@ function nativeWatch.handleSecure(src, body)
     end
 
     logDev(('native-watch: relaying %d change(s) from %s'):format(#changes, tostring(src)))
-    nativeWatch.sendReport(src, changes)
+    Wails.NativeWatch.sendReport(src, changes)
 end
-secureMessageHandlers.native_watch = nativeWatch.handleSecure
+secureMessageHandlers.native_watch = Wails.NativeWatch.handleSecure
 
 AddEventHandler('playerDropped', function()
-    nativeWatch.stop(source)
+    Wails.NativeWatch.stop(source)
 end)
 
 -- Server-authoritative cross-check loop: compares the watched client's latest self-reported value
@@ -3950,45 +3958,45 @@ end)
 -- sustained (>= NATIVE_WATCH_MISMATCH_THRESHOLD_MS) disagreement exactly once per mismatch episode.
 CreateThread(function()
     while true do
-        Wait(nativeWatch.CHECK_INTERVAL_MS)
-        for serverId in pairs(nativeWatch.active) do
+        Wait(Wails.NativeWatch.CHECK_INTERVAL_MS)
+        for serverId in pairs(Wails.NativeWatch.active) do
             local ped = GetPlayerPed(serverId)
             if not ped or ped == 0 or GetPlayerName(serverId) == nil then
-                nativeWatch.stop(serverId)
+                Wails.NativeWatch.stop(serverId)
             else
-                local clientValues = nativeWatch.lastClientValue[serverId]
+                local clientValues = Wails.NativeWatch.lastClientValue[serverId]
                 local now = GetGameTimer()
-                for nativeName, serverFn in pairs(nativeWatch.crossCheckNatives) do
+                for nativeName, serverFn in pairs(Wails.NativeWatch.crossCheckNatives) do
                     local clientValue = clientValues and clientValues[nativeName]
                     if clientValue ~= nil then
                         local ok, serverValue = pcall(serverFn, ped)
                         if ok then
                             if clientValue ~= serverValue then
-                                nativeWatch.mismatchSince[serverId] = nativeWatch.mismatchSince[serverId] or {}
-                                if not nativeWatch.mismatchSince[serverId][nativeName] then
-                                    nativeWatch.mismatchSince[serverId][nativeName] = now
-                                elseif not (nativeWatch.mismatchReported[serverId] and nativeWatch.mismatchReported[serverId][nativeName]) then
-                                    if (now - nativeWatch.mismatchSince[serverId][nativeName]) >= nativeWatch.MISMATCH_THRESHOLD_MS then
-                                        nativeWatch.mismatchReported[serverId] = nativeWatch.mismatchReported[serverId] or {}
-                                        nativeWatch.mismatchReported[serverId][nativeName] = true
+                                Wails.NativeWatch.mismatchSince[serverId] = Wails.NativeWatch.mismatchSince[serverId] or {}
+                                if not Wails.NativeWatch.mismatchSince[serverId][nativeName] then
+                                    Wails.NativeWatch.mismatchSince[serverId][nativeName] = now
+                                elseif not (Wails.NativeWatch.mismatchReported[serverId] and Wails.NativeWatch.mismatchReported[serverId][nativeName]) then
+                                    if (now - Wails.NativeWatch.mismatchSince[serverId][nativeName]) >= Wails.NativeWatch.MISMATCH_THRESHOLD_MS then
+                                        Wails.NativeWatch.mismatchReported[serverId] = Wails.NativeWatch.mismatchReported[serverId] or {}
+                                        Wails.NativeWatch.mismatchReported[serverId][nativeName] = true
                                         -- native-watch test print, silenced 2026-07-23 (was already DEV-gated via logDev)
                                         -- logDev(('native-watch MISMATCH %s for %s: client=%s server=%s'):format(
                                         --     nativeName, tostring(serverId), tostring(clientValue), tostring(serverValue)
                                         -- ))
-                                        nativeWatch.sendReport(serverId, { {
+                                        Wails.NativeWatch.sendReport(serverId, { {
                                             native = nativeName,
                                             from = clientValue,
                                             to = serverValue,
                                             mismatch = true,
-                                            mismatchDurationMs = now - nativeWatch.mismatchSince[serverId][nativeName],
+                                            mismatchDurationMs = now - Wails.NativeWatch.mismatchSince[serverId][nativeName],
                                         } })
                                     end
                                 end
                             else
                                 -- Values agree again — clear tracking so a NEW sustained mismatch
                                 -- later is reported as its own episode.
-                                if nativeWatch.mismatchSince[serverId] then nativeWatch.mismatchSince[serverId][nativeName] = nil end
-                                if nativeWatch.mismatchReported[serverId] then nativeWatch.mismatchReported[serverId][nativeName] = nil end
+                                if Wails.NativeWatch.mismatchSince[serverId] then Wails.NativeWatch.mismatchSince[serverId][nativeName] = nil end
+                                if Wails.NativeWatch.mismatchReported[serverId] then Wails.NativeWatch.mismatchReported[serverId][nativeName] = nil end
                             end
                         end
                     end
@@ -3997,6 +4005,8 @@ CreateThread(function()
         end
     end
 end)
+
+end -- native-watch scope
 
 -- ===========================================================================
 -- Remote console (ehemals stuff/server/console.lua)
