@@ -21,10 +21,12 @@ import { Label } from "@/components/ui/label";
 import { Skeleton } from "@/components/ui/skeleton";
 import { formatRelative } from "@/lib/format";
 import { cn } from "@/lib/utils";
+import { useSession } from "@/lib/auth-client";
 import {
   useBans,
   useLicense,
   useLogs,
+  usePlayers,
   useServerHealth,
   useServerInfo,
   useServerMetrics,
@@ -223,17 +225,19 @@ function HealthCard({ licenseId }: { licenseId: string }) {
 
 export default function ServerOverviewPage() {
   const params = useParams<{ serverId: string }>();
+  const { data: session } = useSession();
   const { data: info, isLoading: infoLoading } = useServerInfo(params.serverId);
   const { data: metrics, isLoading: metricsLoading } = useServerMetrics(params.serverId);
   const { data: bans } = useBans(params.serverId);
   const { data: logs } = useLogs(params.serverId);
+  const { data: players } = usePlayers(params.serverId);
 
   return (
     <div className="flex-1 space-y-6 p-4 md:p-6">
       <ServerDetailsCard licenseId={params.serverId} />
       <BanReceiptSettingsCard licenseId={params.serverId} />
 
-      <div className="grid gap-4 sm:grid-cols-3">
+      <div className="grid gap-4 sm:grid-cols-4">
         <Card>
           <CardHeader className="pb-2">
             <CardTitle className="text-sm font-medium text-muted-foreground">Players online</CardTitle>
@@ -249,11 +253,15 @@ export default function ServerOverviewPage() {
           </CardContent>
         </Card>
         <Card>
+          <CardHeader className="pb-2"><CardTitle className="text-sm font-medium text-muted-foreground">Players ever seen</CardTitle></CardHeader>
+          <CardContent><div className="text-2xl font-bold tabular-nums">{players?.length ?? 0}</div></CardContent>
+        </Card>
+        <Card>
           <CardHeader className="pb-2">
             <CardTitle className="text-sm font-medium text-muted-foreground">Active bans</CardTitle>
           </CardHeader>
           <CardContent>
-            <div className="text-2xl font-bold tabular-nums">{bans?.length ?? 0}</div>
+            <div className="text-2xl font-bold tabular-nums">{bans?.filter((ban) => !ban.revokedAt).length ?? 0}</div>
           </CardContent>
         </Card>
         <Card>
@@ -266,7 +274,7 @@ export default function ServerOverviewPage() {
         </Card>
       </div>
 
-      <HealthCard licenseId={params.serverId} />
+      {session?.user?.isAdmin && <HealthCard licenseId={params.serverId} />}
 
       <Card>
         <CardHeader>

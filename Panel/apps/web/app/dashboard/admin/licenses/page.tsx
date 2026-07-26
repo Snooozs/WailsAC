@@ -230,7 +230,7 @@ function LicenseRow({ license }: { license: AdminLicense }) {
             <AlertDialogHeader>
               <AlertDialogTitle>Permanently delete {license.serverName}?</AlertDialogTitle>
               <AlertDialogDescription>
-                This deletes the license and all associated players, bans, logs, server data, API keys and member access. This cannot be undone.
+                Empty servers only can be deleted. Servers with player or ban history are retained so the audit history stays permanent.
               </AlertDialogDescription>
             </AlertDialogHeader>
             <AlertDialogFooter>

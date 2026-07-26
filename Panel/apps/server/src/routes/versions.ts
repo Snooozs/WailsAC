@@ -17,7 +17,7 @@ versionsRouter.get("/versions", async (_req, res) => {
 
 versionsRouter.get("/versions/download", async (_req, res) => {
   const releases = await db.version.findMany({
-    where: { bundle: { isNot: null } },
+    where: { bundle: { isNot: null }, isActive: true },
     select: { id: true, version: true },
   });
   const latest = latestWailsVersion(releases);

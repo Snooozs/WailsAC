@@ -42,12 +42,14 @@ function CreateCouponDialog() {
   const [discountType, setDiscountType] = useState<"PERCENTAGE" | "FIXED">("PERCENTAGE");
   const [discountAmount, setDiscountAmount] = useState("10");
   const [maxUses, setMaxUses] = useState("");
+  const [validLatestVersions, setValidLatestVersions] = useState("");
   const createCoupon = useCreateCoupon();
 
   const reset = () => {
     setCode("");
     setDiscountAmount("10");
     setMaxUses("");
+    setValidLatestVersions("");
   };
 
   return (
@@ -70,6 +72,10 @@ function CreateCouponDialog() {
           <div className="space-y-2">
             <Label>Code</Label>
             <Input value={code} onChange={(e) => setCode(e.target.value.toUpperCase())} placeholder="e.g. SUMMER25" className="rounded-none font-mono" />
+          </div>
+          <div className="space-y-2">
+            <Label>Latest versions (optional)</Label>
+            <Input value={validLatestVersions} onChange={(e) => setValidLatestVersions(e.target.value)} placeholder="e.g. 1.0.0, 1.1.0 (empty = all)" className="rounded-none font-mono" />
           </div>
           <div className="grid grid-cols-2 gap-3">
             <div className="space-y-2">
@@ -106,6 +112,7 @@ function CreateCouponDialog() {
                   discountAmount: Number(discountAmount),
                   maxUses: maxUses ? Number(maxUses) : null,
                   expiresAt: null,
+                  validLatestVersions: validLatestVersions.split(",").map((v) => v.trim()).filter(Boolean),
                 },
                 {
                   onSuccess: () => {

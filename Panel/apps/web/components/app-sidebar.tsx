@@ -8,7 +8,6 @@ import {
   FileText,
   Gift,
   LayoutDashboard,
-  Map,
   MessageSquare,
   KeyRound,
   ScreenShare,
@@ -57,34 +56,31 @@ const mainNav = [
 const communicationNav = [
   { title: "Chat", url: "/dashboard/chat", icon: MessageSquare },
   { title: "Support", url: "/dashboard/tickets", icon: Ticket },
-  { title: "API-Keys", url: "/dashboard/api-keys", icon: Settings },
 ];
 
 const adminNav = [
   { title: "Admin-Dashboard", url: "/dashboard/admin", icon: LayoutDashboard },
   { title: "Users", url: "/dashboard/admin/users", icon: Users },
   { title: "Server", url: "/dashboard/admin/servers", icon: Server },
-  { title: "Devlogs", url: "/dashboard/admin/devlogs", icon: Bug },
   { title: "Versions", url: "/dashboard/admin/versions", icon: Tag },
-  { title: "Licenses", url: "/dashboard/admin/licenses", icon: ShieldUser },
   { title: "Redemption-Keys", url: "/dashboard/admin/redemption-keys", icon: KeyRound },
   { title: "Tickets", url: "/dashboard/admin/tickets", icon: Ticket },
   { title: "Ticket Transcripts", url: "/dashboard/admin/ticket-transcripts", icon: FileText },
   { title: "Coupons", url: "/dashboard/admin/coupons", icon: TicketPercent },
 ];
 
-function buildServerNavItems(license: License) {
+function buildServerNavItems(license: License, isAdmin: boolean) {
   const base = `/dashboard/server/${license.id}`;
   return [
     { title: "Overview", url: base, icon: LayoutDashboard },
     { title: "Players", url: `${base}/players`, icon: Users },
-    { title: "Map", url: `${base}/map`, icon: Map },
     { title: "Multistream", url: `${base}/multistream`, icon: ScreenShare },
     { title: "Bans", url: `${base}/bans`, icon: Ban },
     { title: "Configuration", url: `${base}/configuration`, icon: Settings },
     { title: "Lookup", url: `${base}/lookup`, icon: Search },
     { title: "Admins", url: `${base}/admins`, icon: ShieldUser },
     { title: "Logs", url: `${base}/logs`, icon: FileText },
+    ...(isAdmin ? [{ title: "Devlogs", url: `${base}/devlogs`, icon: Bug }] : []),
     { title: "Console", url: `${base}/console`, icon: Terminal },
   ];
 }
@@ -103,7 +99,7 @@ export function AppSidebar(props: React.ComponentProps<typeof Sidebar>) {
     serverId: license.id,
     serverName: license.serverName,
     isOnline: false,
-    items: buildServerNavItems(license),
+    items: buildServerNavItems(license, user.isAdmin),
   }));
 
   return (

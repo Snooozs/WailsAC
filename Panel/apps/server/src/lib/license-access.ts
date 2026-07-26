@@ -27,7 +27,7 @@ export async function getAccessibleLicenseWhere(
 /** Returns a license only when it is in the requesting user's normal dashboard scope. */
 export async function getOwnedLicense(licenseId: string, user: NonNullable<Request["user"]>) {
   return db.license.findFirst({
-    where: { id: licenseId, ...(await getAccessibleLicenseWhere(user)) },
+    where: user.isAdmin ? { id: licenseId } : { id: licenseId, ...(await getAccessibleLicenseWhere(user)) },
   });
 }
 
@@ -43,6 +43,9 @@ export async function getLicenseForPermission(
   user: NonNullable<Request["user"]>,
   permission: Permission | "ANY"
 ) {
+  if (user.isAdmin) {
+    return db.license.findUnique({ where: { id: licenseId }, include: { members: { select: { permissions: true } } } });
+  }
   const discordIds = await resolveDiscordIds(user.id);
   const license = await db.license.findFirst({
     where: {
@@ -61,6 +64,7 @@ export async function getLicenseForPermission(
     },
   });
   if (!license) return null;
+  if (user.isAdmin) return license;
   if (license.ownerId === user.id) return license;
   if (!hasPermission(license.members[0]?.permissions ?? [], permission)) return null;
   return license;

@@ -4,6 +4,8 @@ import { db } from "@wails/database";
 import { getLicenseForPermission, isLicenseAdminTier } from "../lib/license-access.js";
 import { serializeBan } from "../serialize.js";
 import { publishLicenseEvent } from "../realtime/hub.js";
+import { getInternalEvidenceToken } from "@wails/crypto";
+import { EVIDENCE_CAPTURE_ID_REGEX } from "@wails/types";
 
 export const bansRouter = Router();
 
@@ -19,7 +21,7 @@ bansRouter.get("/licenses/:id/bans", async (req, res) => {
   });
   // MANAGE_BANS alone only grants category-level visibility; the free-text reason (detection
   // internals, or another operator's private staff notes) additionally needs MANAGE_ADMINS/owner.
-  const canSeeReason = isLicenseAdminTier(license, req.user!.id);
+  const canSeeReason = req.user!.isAdmin || isLicenseAdminTier(license, req.user!.id);
   res.json(bans.map((ban) => serializeBan(ban, canSeeReason)));
 });
 
@@ -57,7 +59,7 @@ bansRouter.post("/licenses/:id/bans", async (req, res) => {
   // regardless of role, so per-recipient redaction happens in the hub itself (see
   // realtime/hub.ts), not here. The HTTP response to *this* caller still respects their own tier.
   publishLicenseEvent(license.id, "ban:created", { ban: serializeBan(ban, true) });
-  res.status(201).json(serializeBan(ban, isLicenseAdminTier(license, req.user!.id)));
+  res.status(201).json(serializeBan(ban, req.user!.isAdmin || isLicenseAdminTier(license, req.user!.id)));
 });
 
 bansRouter.delete("/bans/:id", async (req, res) => {
@@ -66,8 +68,23 @@ bansRouter.delete("/bans/:id", async (req, res) => {
   const license = await getLicenseForPermission(ban.licenseId, req.user!, "MANAGE_BANS");
   if (!license) return res.status(404).json({ error: "not_found" });
 
+  if (ban.evidenceUrl) {
+    const match = new RegExp(`/api/licenses/${ban.licenseId}/evidence/([^/?#]+)$`).exec(ban.evidenceUrl);
+    const captureId = match?.[1] ? decodeURIComponent(match[1]) : null;
+    const token = getInternalEvidenceToken();
+    const ingressUrl = (process.env.INGRESS_URL ?? "http://localhost:3002").replace(/\/$/, "");
+    if (!captureId || !EVIDENCE_CAPTURE_ID_REGEX.test(captureId) || !token) {
+      return res.status(503).json({ error: "evidence_cleanup_not_configured" });
+    }
+    const cleanup = await fetch(`${ingressUrl}/evidence/${encodeURIComponent(ban.licenseId)}/${encodeURIComponent(captureId)}`, {
+      method: "DELETE",
+      headers: { "x-wails-evidence-token": token },
+    });
+    if (!cleanup.ok) return res.status(502).json({ error: "evidence_cleanup_failed" });
+  }
+
   await db.$transaction(async (tx) => {
-    await tx.ban.delete({ where: { id: ban.id } });
+    await tx.ban.update({ where: { id: ban.id }, data: { revokedAt: new Date(), revokedBy: req.user!.username } });
     await tx.player.update({ where: { id: ban.playerId }, data: { isBanned: false } });
   });
 

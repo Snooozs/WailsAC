@@ -2,7 +2,7 @@ import { Router } from "express";
 import { z } from "zod";
 import { db } from "@wails/database";
 import { generateLicenseKey } from "@wails/crypto";
-import { defaultLicenseConfiguration } from "../lib/license-configuration.js";
+import { defaultLicenseConfiguration, defaultLicenseSettings } from "../lib/license-configuration.js";
 import { serializeLicense } from "../serialize.js";
 
 export const redeemRouter = Router();
@@ -42,6 +42,7 @@ redeemRouter.post("/redeem", async (req, res) => {
       expiresAt,
       ownerId: req.user!.id,
       configuration: defaultLicenseConfiguration(),
+      settings: defaultLicenseSettings(),
     },
   });
 

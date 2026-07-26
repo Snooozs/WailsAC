@@ -1,6 +1,8 @@
 "use client";
 
-import { CheckCircle2, Server, ShieldCheck, ShieldX } from "lucide-react";
+import { CheckCircle2, Search, Server, ShieldCheck, ShieldX, Plus } from "lucide-react";
+import { useState } from "react";
+import { toast } from "sonner";
 import { useRouter } from "next/navigation";
 
 import { PageHeader } from "@/components/page-header";
@@ -10,13 +12,16 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { formatRelative } from "@/lib/format";
-import { useLicenses, useServerHealthOverview, useServerInfo } from "@/lib/queries";
+import { useCreateLicense, useLicenses, useServerHealthOverview, useServerInfo } from "@/lib/queries";
 import type { License } from "@/lib/types";
+import { Input } from "@/components/ui/input";
+import { Button } from "@/components/ui/button";
 
 function ServerCard({ license }: { license: License }) {
   const { data: info, isLoading } = useServerInfo(license.id);
+  const router = useRouter();
   return (
-    <Card>
+    <Card className="cursor-pointer transition-colors hover:bg-muted/40" onClick={() => router.push(`/dashboard/server/${license.id}`)}>
       <CardContent className="space-y-2 py-4">
         <div className="flex items-center justify-between">
           <p className="font-medium">{license.serverName}</p>
@@ -119,11 +124,16 @@ function ServerHealthSection() {
 }
 
 export default function AdminServersPage() {
-  const { data: licenses, isLoading } = useLicenses();
+  const [search, setSearch] = useState("");
+  const [serverName, setServerName] = useState("");
+  const [licenseType, setLicenseType] = useState<License["licenseType"]>("TRIAL");
+  const { data: licenses, isLoading } = useLicenses(search);
+  const createLicense = useCreateLicense();
 
   return (
     <div className="flex-1 space-y-6 p-4 md:p-6">
-      <PageHeader title="Servers (global)" description="Monitor all customer servers" />
+      <PageHeader title="Servers" description="Search, create and inspect every Wails server" actions={<div className="flex gap-2"><Input value={serverName} onChange={(e) => setServerName(e.target.value)} placeholder="New server name" className="w-48 rounded-none" /><select value={licenseType} onChange={(e) => setLicenseType(e.target.value as License["licenseType"])} className="h-9 border bg-background px-2 text-sm"><option value="TRIAL">Trial</option><option value="BASIC">Basic</option><option value="PRO">Pro</option><option value="BUSINESS">Business</option><option value="ENTERPRISE">Enterprise</option><option value="LIFETIME">Lifetime</option></select><Button className="rounded-none" disabled={!serverName.trim() || createLicense.isPending} onClick={() => createLicense.mutate({ serverName: serverName.trim(), licenseType }, { onSuccess: () => { setServerName(""); toast.success("License created"); }, onError: () => toast.error("Could not create license") })}><Plus className="size-4" />Create</Button></div>} />
+      <div className="relative max-w-sm"><Search className="absolute left-2.5 top-2.5 size-4 text-muted-foreground" /><Input value={search} onChange={(e) => setSearch(e.target.value)} placeholder="Server name or license key" className="rounded-none pl-8" /></div>
       <ServerHealthSection />
       {isLoading ? (
         <Skeleton className="h-64 w-full" />

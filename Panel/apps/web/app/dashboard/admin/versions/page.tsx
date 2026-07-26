@@ -25,9 +25,11 @@ import {
   useAdminVersions,
   useCreateVersion,
   useDeleteReleaseFiles,
+  useDeleteVersion,
   usePushHotfix,
   useReleaseFiles,
   useUploadReleaseFiles,
+  useRollbackVersion,
 } from "@/lib/queries";
 import type { Version } from "@/lib/types";
 
@@ -397,7 +399,9 @@ function ReleaseFilesDialog({ version }: { version: Version }) {
 
 export default function AdminVersionsPage() {
   const { data: versions, isLoading } = useAdminVersions();
-  const current = versions?.find((version) => version.hasBundle);
+  const current = versions?.find((version) => version.hasBundle && version.isActive);
+  const rollback = useRollbackVersion();
+  const deleteVersion = useDeleteVersion();
 
   return (
     <div className="flex-1 space-y-4 p-4 md:p-6">
@@ -422,12 +426,15 @@ export default function AdminVersionsPage() {
                   <p className="font-medium">
                     v{version.version}
                     {current?.id === version.id && <span className="ml-2 text-xs text-primary">Current</span>}
+                    {version.hasBundle && !version.isActive && <span className="ml-2 text-xs text-muted-foreground">Inactive</span>}
                     {!version.hasBundle && <span className="ml-2 text-xs text-muted-foreground">Draft</span>}
                   </p>
                   <p className="text-sm text-muted-foreground">{version.changelog}</p>
                 </div>
                 <div className="flex shrink-0 items-center gap-3">
                   <span className="text-xs text-muted-foreground">{formatDate(version.updatedAt)}</span>
+                  {version.hasBundle && !version.isActive && <Button size="sm" variant="outline" className="rounded-none" onClick={() => rollback.mutate(version.version, { onSuccess: () => toast.success(`Rolled back to v${version.version}`), onError: () => toast.error("Rollback failed") })}>Rollback</Button>}
+                  {(!version.isActive || !version.hasBundle) && <Button size="icon-sm" variant="outline" className="rounded-none text-destructive" onClick={() => deleteVersion.mutate(version.version, { onSuccess: () => toast.success(`Deleted v${version.version}`), onError: () => toast.error("Could not delete version") })}><Trash2 className="size-3.5" /></Button>}
                   <ReleaseFilesDialog version={version} />
                 </div>
               </CardContent>

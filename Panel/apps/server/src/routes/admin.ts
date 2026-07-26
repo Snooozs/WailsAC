@@ -2,7 +2,7 @@ import { Router } from "express";
 import multer from "multer";
 import AdmZip from "adm-zip";
 import { z } from "zod";
-import { db } from "@wails/database";
+import { db, Prisma } from "@wails/database";
 import { generateRedemptionCode } from "@wails/crypto";
 import {
   compareWailsVersions,
@@ -42,13 +42,13 @@ adminRouter.get("/admin/system-metrics", async (_req, res) => {
 // map counts as passed (Object.values(...).every(Boolean) on `{}` is vacuously true) — a server
 // that hasn't sent a healthReport yet isn't flagged as failing just for having nothing to report.
 adminRouter.get("/admin/server-health", async (req, res) => {
-  const licenseScope = await getAccessibleLicenseWhere(req.user!);
+  const licenseScope = req.user!.isAdmin ? {} : await getAccessibleLicenseWhere(req.user!);
   const [infos, releases] = await Promise.all([
     db.serverInfo.findMany({
       where: { license: licenseScope },
       include: { license: { select: { serverName: true } } },
     }),
-    db.version.findMany({ where: { bundle: { isNot: null } }, select: { version: true } }),
+    db.version.findMany({ where: { bundle: { isNot: null }, isActive: true }, select: { version: true } }),
   ]);
 
   const latest = latestWailsVersion(releases);
@@ -105,8 +105,9 @@ adminRouter.get("/admin/devlogs", async (req, res) => {
   const page = Math.max(1, Number(req.query.page) || 1);
   const limit = Math.min(50, Math.max(1, Number(req.query.limit) || 20));
   const licenseId = typeof req.query.licenseId === "string" ? req.query.licenseId : undefined;
+  const scope = req.query.scope === "PLAYER" ? "PLAYER" : req.query.scope === "SERVER" ? "SERVER" : undefined;
 
-  const where = licenseId ? { licenseId } : {};
+  const where: Prisma.DevLogBatchWhereInput = { ...(licenseId ? { licenseId } : {}), ...(scope ? { scope } : {}) };
   const [batches, totalCount] = await Promise.all([
     db.devLogBatch.findMany({
       where,
@@ -217,6 +218,7 @@ const createCouponSchema = z.object({
   discountAmount: z.number().int().positive(),
   maxUses: z.number().int().positive().nullable().optional(),
   expiresAt: z.string().datetime().nullable().optional(),
+  validLatestVersions: z.array(z.string().min(1).max(50)).max(20).optional(),
 });
 
 adminRouter.post("/admin/coupons", async (req, res) => {
@@ -234,6 +236,7 @@ adminRouter.post("/admin/coupons", async (req, res) => {
       discountAmount: parsed.data.discountAmount,
       maxUses: parsed.data.maxUses ?? null,
       expiresAt: parsed.data.expiresAt ? new Date(parsed.data.expiresAt) : null,
+      validLatestVersions: parsed.data.validLatestVersions ?? [],
     },
   });
   res.status(201).json(serializeCoupon(coupon));
@@ -255,6 +258,25 @@ adminRouter.get("/admin/versions", async (_req, res) => {
   const versions = await db.version.findMany({ include: { bundle: { select: { id: true } } } });
   versions.sort((a, b) => compareWailsVersions(b.version, a.version));
   res.json(versions.map(serializeVersion));
+});
+
+adminRouter.post("/admin/versions/:version/rollback", async (req, res) => {
+  const version = await db.version.findUnique({ where: { version: req.params.version }, include: { bundle: true } });
+  if (!version) return res.status(404).json({ error: "not_found" });
+  if (!version.bundle) return res.status(400).json({ error: "version_not_published" });
+  await db.$transaction([
+    db.version.updateMany({ where: { isActive: true }, data: { isActive: false } }),
+    db.version.update({ where: { id: version.id }, data: { isActive: true } }),
+  ]);
+  res.json({ version: version.version, rolledBack: true });
+});
+
+adminRouter.delete("/admin/versions/:version", async (req, res) => {
+  const version = await db.version.findUnique({ where: { version: req.params.version }, include: { bundle: true } });
+  if (!version) return res.status(404).json({ error: "not_found" });
+  if (version.isActive && version.bundle) return res.status(409).json({ error: "active_version" });
+  await db.version.delete({ where: { id: version.id } });
+  res.status(204).end();
 });
 
 adminRouter.post("/admin/versions", async (req, res) => {
@@ -392,7 +414,7 @@ async function publishRelease(
 
 async function latestPublishedRelease(excludeId?: string) {
   const releases = await db.version.findMany({
-    where: { bundle: { isNot: null }, ...(excludeId ? { id: { not: excludeId } } : {}) },
+    where: { bundle: { isNot: null }, isActive: true, ...(excludeId ? { id: { not: excludeId } } : {}) },
     include: { bundle: true },
   });
   return latestWailsVersion(releases);
@@ -663,6 +685,13 @@ adminRouter.patch("/admin/licenses/:id/toggle-ban", async (req, res) => {
 adminRouter.delete("/admin/licenses/:id", async (req, res) => {
   const license = await db.license.findUnique({ where: { id: req.params.id } });
   if (!license) return res.status(404).json({ error: "not_found" });
+  const [playerCount, banCount] = await Promise.all([
+    db.player.count({ where: { licenseId: license.id } }),
+    db.ban.count({ where: { licenseId: license.id } }),
+  ]);
+  if (playerCount > 0 || banCount > 0) {
+    return res.status(409).json({ error: "server_has_history", playerCount, banCount });
+  }
   await db.license.delete({ where: { id: license.id } });
   res.status(204).end();
 });

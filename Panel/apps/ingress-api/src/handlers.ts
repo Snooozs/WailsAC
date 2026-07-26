@@ -241,7 +241,7 @@ export async function handleBan(license: License, payload: unknown): Promise<Han
 // id/appealDiscordUrl feed the playerConnecting ban card (Ban ID + appeal button).
 export async function handleGetBans(license: License): Promise<HandlerResult> {
   const bans = await db.ban.findMany({
-    where: { licenseId: license.id },
+    where: { licenseId: license.id, revokedAt: null },
     include: { player: { include: { identifiers: true } } },
   });
   return {
@@ -285,6 +285,8 @@ const devLogsSchema = z.object({
   authTag: z.string().min(1),
   severityCounts: z.record(z.string(), z.number().int().min(0)),
   entryCount: z.number().int().min(1),
+  scope: z.enum(["SERVER", "PLAYER"]).optional().default("SERVER"),
+  playerLicense: z.string().min(1).max(256).optional(),
 });
 
 /**
@@ -301,6 +303,17 @@ export async function handleDevLogs(license: License, payload: unknown): Promise
   const parsed = devLogsSchema.safeParse(payload);
   if (!parsed.success) return { ok: false, error: "invalid_body" };
 
+  let playerId: string | undefined;
+  if (parsed.data.scope === "PLAYER") {
+    if (!parsed.data.playerLicense) return { ok: false, error: "player_required" };
+    const player = await db.player.findFirst({
+      where: { licenseId: license.id, playerLicense: parsed.data.playerLicense },
+      select: { id: true },
+    });
+    if (!player) return { ok: false, error: "player_not_found" };
+    playerId = player.id;
+  }
+
   await db.devLogBatch.create({
     data: {
       licenseId: license.id,
@@ -310,6 +323,7 @@ export async function handleDevLogs(license: License, payload: unknown): Promise
       authTag: parsed.data.authTag,
       severityCounts: parsed.data.severityCounts,
       entryCount: parsed.data.entryCount,
+      ...(parsed.data.scope === "PLAYER" ? { scope: "PLAYER", playerId } : {}),
     },
   });
   return { ok: true };
@@ -352,7 +366,7 @@ export async function handleGetUpdate(license: License, payload: unknown): Promi
   if (!parsed.success) return { ok: false, error: "invalid_body" };
 
   const releases = await db.version.findMany({
-    where: { bundle: { isNot: null } },
+    where: { bundle: { isNot: null }, isActive: true },
     select: { id: true, version: true },
   });
   const latestRelease = latestWailsVersion(releases);
@@ -807,4 +821,9 @@ export async function handleEvidenceFinalize(license: License, payload: unknown)
 export function getEvidenceFilePath(licenseId: string, captureId: string, fileName: string): string | null {
   if (!/^[A-Za-z0-9_-]+$/.test(licenseId) || !EVIDENCE_CAPTURE_ID.test(captureId) || !EVIDENCE_FILES.has(fileName)) return null;
   return path.join(EVIDENCE_STORAGE_DIR, licenseId, captureId, fileName);
+}
+
+export function getEvidenceDirectoryPath(licenseId: string, captureId: string): string | null {
+  if (!/^[A-Za-z0-9_-]+$/.test(licenseId) || !EVIDENCE_CAPTURE_ID.test(captureId)) return null;
+  return path.join(EVIDENCE_STORAGE_DIR, licenseId, captureId);
 }

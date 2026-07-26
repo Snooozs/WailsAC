@@ -103,6 +103,7 @@ local CROSS_CHANNEL_LIVE_STATE_FRESHNESS_MS = 2500 -- live_state is sent every 1
 local clientLiveState = {} -- [playerSrc] = display-only client telemetry; never used for detections
 local pendingEvidenceCaptures = {} -- [playerSrc] = { captureId, promise }; cleared on completion/timeout/drop
 local detectionConfig = {} -- nothing enabled until the Panel says otherwise via connect() below — no local defaults
+local gameplayProofEnabled = true -- explicit Panel setting; evidence is optional, bans are not
 
 local function getCrossChannelLiveness(src)
     local state = crossChannelLiveness[src]
@@ -656,6 +657,7 @@ local function connect()
     end
 
     detectionConfig = result.configuration or {}
+    gameplayProofEnabled = result.gameplayProofEnabled ~= false
     logDev('connected, configuration: ' .. json.encode(detectionConfig))
     if not hasConnectedBefore then
         hasConnectedBefore = true
@@ -2224,7 +2226,7 @@ local function reportAndBanPlayer(src, detectionType, reason, dropIfOffline)
     -- bootstrap/tamper paths are deliberately exempt: those are guaranteed-ban signals and must
     -- disconnect immediately instead of waiting for an optional client-side upload.
     local evidence = nil
-    if detectionType ~= 'AntiCheatTamper' then
+    if gameplayProofEnabled and detectionType ~= 'AntiCheatTamper' then
         evidence = requestBanEvidence(src, detectionType, reason)
     end
 

@@ -132,7 +132,9 @@ model License {
   expiresAt         DateTime?   // null = never expires (LIFETIME licenses)
   isBanned          Boolean     @default(false)
   banReason         String?
+  gameplayProofEnabled Boolean   @default(true)
   configuration     Json        @default("{\"Teleport\":true,\"NoClip\":true,\"SpeedHack\":true,\"Invisible\":true,\"GiveWeapon\":true,\"InfiniteAmmo\":true,\"AimBot\":true,\"ExplosiveBullets\":true,\"SpawnVehicle\":true,\"SpawnPed\":true,\"SpawnObject\":true,\"SpawnExplosion\":true,\"InvisibleExplosion\":true,\"SpawnParticle\":true,\"AttachedParticle\":true,\"SilentAim\":false,\"Magneto\":false,\"Anti-Invincible V2\":false}") // detection toggles, see /dashboard/server/[id]/configuration
+  settings          Json        @default("{}") // non-detection configuration fields
   ownerId           String
   createdAt         DateTime    @default(now())
   updatedAt         DateTime    @updatedAt
@@ -271,6 +273,7 @@ model Player {
 
   identifiers PlayerIdentifier[]
   bans        Ban[]
+  devLogBatches DevLogBatch[]
 
   @@unique([licenseId, playerLicense])
   @@index([licenseId, lastJoin])
@@ -306,9 +309,11 @@ model Ban {
   bannedBy      String // display name: "Wails Anticheat" for automatic bans, staff username for manual
   bannedAt      DateTime  @default(now())
   expiresAt     DateTime?
+  revokedAt     DateTime?
+  revokedBy     String?
 
-  @@unique([licenseId, playerId])
-  @@index([licenseId])
+  @@index([licenseId, playerId, bannedAt])
+  @@index([licenseId, revokedAt])
   @@index([expiresAt])
   @@map("bans")
 }
@@ -322,6 +327,11 @@ enum ServerLogSeverity {
   warning
   detection
   critical
+}
+
+enum DevLogScope {
+  SERVER
+  PLAYER
 }
 
 model ServerLog {
@@ -352,6 +362,9 @@ model DevLogBatch {
   id             String   @id @default(cuid())
   licenseId      String
   license        License  @relation(fields: [licenseId], references: [id], onDelete: Cascade)
+  scope          DevLogScope @default(SERVER)
+  playerId       String?
+  player         Player?   @relation(fields: [playerId], references: [id], onDelete: SetNull)
   encryptedKey   String   @db.Text // RSA-OAEP-encrypted AES-256 key, base64
   iv             String // AES-GCM IV, base64
   ciphertext     String   @db.Text // AES-256-GCM ciphertext of the JSON log entry array, base64
@@ -361,6 +374,7 @@ model DevLogBatch {
   createdAt      DateTime @default(now())
 
   @@index([licenseId, createdAt])
+  @@index([licenseId, scope, createdAt])
   @@map("dev_log_batches")
 }
 
@@ -486,6 +500,7 @@ model Version {
   id        String   @id @default(cuid())
   version   String   @unique
   changelog String   @db.Text
+  isActive  Boolean  @default(true)
   updatedAt DateTime @default(now()) @updatedAt
 
   bundle VersionBundle?
@@ -525,6 +540,8 @@ model Coupon {
   maxUses        Int?
   usedCount      Int          @default(0)
   expiresAt      DateTime?
+  validLatestVersions String[] @default([])
+  pendingPayments  PendingPayment[]
   createdAt      DateTime     @default(now())
 
   @@map("coupons")
@@ -546,6 +563,8 @@ model PendingPayment {
   // LICENSE_PLANS purchases, which create a brand-new License instead.
   apiKeyId            String?
   apiKey              APIKey?  @relation(fields: [apiKeyId], references: [id], onDelete: SetNull)
+  couponId            String?
+  coupon              Coupon?  @relation(fields: [couponId], references: [id], onDelete: SetNull)
   amount              Int
   currency            String   @default("EUR")
   isCompleted         Boolean  @default(false)
@@ -556,5 +575,6 @@ model PendingPayment {
 
   @@index([orderId])
   @@index([heleketUuid])
+  @@index([couponId])
   @@map("pending_payments")
 }

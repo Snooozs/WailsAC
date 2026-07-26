@@ -5,8 +5,16 @@ import * as api from "@/lib/api/client";
 import type { LicenseConfiguration, LicenseType, Permission, ServerLog, TicketStatus } from "@/lib/types";
 import type { NativeWatchEntry } from "@/lib/use-live-channel";
 
-export function useLicenses() {
-  return useQuery({ queryKey: ["licenses"], queryFn: api.getLicenses });
+export function useLicenses(search?: string) {
+  return useQuery({ queryKey: ["licenses", search ?? ""], queryFn: () => api.getLicenses(search) });
+}
+
+export function useCreateLicense() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: api.createLicense,
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["licenses"] }),
+  });
 }
 
 export function useLicense(id: string) {
@@ -16,7 +24,7 @@ export function useLicense(id: string) {
 export function useUpdateLicenseSettings(id: string) {
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: (settings: { serverName?: string; serverIp?: string; appealDiscordUrl?: string }) =>
+    mutationFn: (settings: { serverName?: string; serverIp?: string; appealDiscordUrl?: string; gameplayProofEnabled?: boolean }) =>
       api.updateLicenseSettings(id, settings),
     onSuccess: (license) => {
       queryClient.setQueryData(["license", id], license);
@@ -56,6 +64,18 @@ export function useUpdateConfiguration(licenseId: string) {
     onSuccess: (configuration) => {
       queryClient.setQueryData(["configuration", licenseId], configuration);
     },
+  });
+}
+
+export function useLicenseSettings(licenseId: string) {
+  return useQuery({ queryKey: ["license-settings", licenseId], queryFn: () => api.getLicenseSettings(licenseId) });
+}
+
+export function useUpdateLicenseSettingsFields(licenseId: string) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (settings: import("@/lib/types").LicenseSettings) => api.updateServerConfigurationSettings(licenseId, settings),
+    onSuccess: (settings) => queryClient.setQueryData(["license-settings", licenseId], settings),
   });
 }
 
@@ -151,6 +171,10 @@ export function useLogs(licenseId: string, severity?: ServerLog["severity"]) {
     queryFn: () => api.getLogs(licenseId, severity),
     refetchInterval: 15000,
   });
+}
+
+export function useServerDevLogs(licenseId: string, scope: "SERVER" | "PLAYER") {
+  return useQuery({ queryKey: ["server-devlogs", licenseId, scope], queryFn: () => api.getServerDevLogs(licenseId, scope) });
 }
 
 export function useExecuteConsoleCommand(licenseId: string) {
@@ -308,6 +332,28 @@ export function useAdminVersions() {
   return useQuery({ queryKey: ["admin-versions"], queryFn: api.getAdminVersions });
 }
 
+export function useRollbackVersion() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: api.rollbackVersion,
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["versions"] });
+      queryClient.invalidateQueries({ queryKey: ["admin-versions"] });
+    },
+  });
+}
+
+export function useDeleteVersion() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: api.deleteVersion,
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["versions"] });
+      queryClient.invalidateQueries({ queryKey: ["admin-versions"] });
+    },
+  });
+}
+
 export function useCreateVersion() {
   const queryClient = useQueryClient();
   return useMutation({
@@ -369,8 +415,8 @@ export function usePlans() {
 
 export function useCreateCheckout() {
   return useMutation({
-    mutationFn: ({ planId, currencyId, apiKeyId }: { planId: string; currencyId: string; apiKeyId?: string }) =>
-      api.createCheckout(planId, currencyId, apiKeyId),
+    mutationFn: ({ planId, currencyId, apiKeyId, couponCode }: { planId: string; currencyId: string; apiKeyId?: string; couponCode?: string }) =>
+      api.createCheckout(planId, currencyId, apiKeyId, couponCode),
   });
 }
 

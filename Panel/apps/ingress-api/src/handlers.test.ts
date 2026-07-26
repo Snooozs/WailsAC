@@ -818,7 +818,7 @@ describe("handleGetUpdate", () => {
       },
     });
     expect(dbMock.version.findMany).toHaveBeenCalledWith({
-      where: { bundle: { isNot: null } },
+      where: { bundle: { isNot: null }, isActive: true },
       select: { id: true, version: true },
     });
   });

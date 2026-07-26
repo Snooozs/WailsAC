@@ -1,4 +1,4 @@
-import type { LicenseConfiguration } from "@wails/types";
+import type { LicenseConfiguration, LicenseSettings } from "@wails/types";
 
 /**
  * Authoritative configuration written when a license is created. These values intentionally
@@ -36,3 +36,47 @@ export function withLicenseConfigurationDefaults(
 ): LicenseConfiguration {
   return { ...DEFAULTS, ...configuration };
 }
+
+const SETTINGS_DEFAULTS: Readonly<LicenseSettings> = Object.freeze({
+  EnableDiscordLogs: false,
+  ShowIpAddress: false,
+  MainWebhook: "",
+  EntitiesWebhook: "",
+  ExplosionsWebhook: "",
+  WeaponsWebhook: "",
+  UnbansWebhook: "",
+  ConnectionsWebhook: "",
+  CommunityLogsWebhook: "",
+  EnableBans: true,
+  DisableBypassesForAdmins: false,
+  EnableScreenShots: true,
+  EnableGameplayRecord: true,
+  BanDuration: 0,
+  BanIpAddress: false,
+  BanMessage: "You have been banned from this server.",
+  LogUnbansToDiscord: false,
+  LogConnectionsToDiscord: false,
+  LogConnectionsToConsole: true,
+  LogOnConnect: true,
+  LogOnDisconnect: true,
+  MaxThreatScore: 100,
+  AntiVPN: false,
+  AntiXSSInjections: true,
+  AntiConnectionDupe: true,
+  RequireDiscord: false,
+  RequireAlphanumericName: false,
+  EnableAntiBackdoors: true,
+  StopServerWhenDetected: false,
+  CommandPrefix: "!",
+  IgnoredScripts: [],
+});
+
+export function defaultLicenseSettings(): LicenseSettings {
+  return { ...SETTINGS_DEFAULTS, IgnoredScripts: [] };
+}
+
+export function withLicenseSettingsDefaults(settings: LicenseSettings): LicenseSettings {
+  return { ...SETTINGS_DEFAULTS, ...settings };
+}
+
+export const licenseSettingKeys = new Set(Object.keys(SETTINGS_DEFAULTS));

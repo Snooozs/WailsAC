@@ -6,6 +6,7 @@ import type {
   GlobalStats,
   License,
   LicenseConfiguration,
+  LicenseSettings,
   LicenseType,
   LivePlayerState,
   Member,
@@ -76,8 +77,12 @@ async function requestMultipart<T>(path: string, formData: FormData): Promise<T>
 // Licenses / Servers
 // ---------------------------------------------------------------------------
 
-export async function getLicenses(): Promise<License[]> {
-  return request("/licenses");
+export async function getLicenses(search?: string): Promise<License[]> {
+  return request(`/licenses${search ? `?search=${encodeURIComponent(search)}` : ""}`);
+}
+
+export async function createLicense(input: { serverName: string; licenseType: LicenseType; durationDays?: number | null }): Promise<License> {
+  return request("/licenses", { method: "POST", body: JSON.stringify(input) });
 }
 
 export async function getLicense(id: string): Promise<License | null> {
@@ -91,7 +96,7 @@ export async function getLicense(id: string): Promise<License | null> {
 
 export async function updateLicenseSettings(
   id: string,
-  settings: { serverName?: string; serverIp?: string; appealDiscordUrl?: string }
+  settings: { serverName?: string; serverIp?: string; appealDiscordUrl?: string; gameplayProofEnabled?: boolean }
 ): Promise<License> {
   return request(`/licenses/${id}`, { method: "PATCH", body: JSON.stringify(settings) });
 }
@@ -150,6 +155,20 @@ export async function updateConfiguration(
   return request(`/licenses/${licenseId}/configuration`, {
     method: "PATCH",
     body: JSON.stringify(configuration),
+  });
+}
+
+export async function getLicenseSettings(licenseId: string): Promise<LicenseSettings> {
+  return request(`/licenses/${licenseId}/settings`);
+}
+
+export async function updateServerConfigurationSettings(
+  licenseId: string,
+  settings: LicenseSettings
+): Promise<LicenseSettings> {
+  return request(`/licenses/${licenseId}/settings`, {
+    method: "PATCH",
+    body: JSON.stringify(settings),
   });
 }
 
@@ -304,6 +323,21 @@ export async function getLogs(licenseId: string, severity?: ServerLog["severity"
   return request(`/licenses/${licenseId}/logs${qs}`);
 }
 
+export type ServerDevLogBatch = {
+  id: string;
+  licenseId: string;
+  scope: "SERVER" | "PLAYER";
+  player: { id: string; playerName: string; playerLicense: string } | null;
+  severityCounts: Record<string, number>;
+  entryCount: number;
+  createdAt: string;
+  entries: Array<Record<string, unknown>>;
+};
+
+export async function getServerDevLogs(licenseId: string, scope: "SERVER" | "PLAYER"): Promise<{ batches: ServerDevLogBatch[] }> {
+  return request(`/admin/servers/${licenseId}/devlogs?scope=${scope}`);
+}
+
 // ---------------------------------------------------------------------------
 // Members (server admins)
 // ---------------------------------------------------------------------------
@@ -422,14 +456,14 @@ export async function revokeApiKey(id: string): Promise<void> {
 }
 
 // ---------------------------------------------------------------------------
-// Payments (Heleket)
+// Payments (provider details stay server-side)
 // ---------------------------------------------------------------------------
 
 export type LicensePlan = { id: string; label: string; priceEur: number; durationDays: number | null };
 export type ApiPlan = { id: string; label: string; priceEur: number; hourlyLimit: number };
-export type HeleketCurrency = { id: string; label: string; networkLabel: string; toCurrency: string; network: string };
+export type CryptoCurrency = { id: string; label: string; networkLabel: string; toCurrency: string; network: string };
 
-export async function getPlans(): Promise<{ licensePlans: LicensePlan[]; apiPlans: ApiPlan[]; currencies: HeleketCurrency[] }> {
+export async function getPlans(): Promise<{ licensePlans: LicensePlan[]; apiPlans: ApiPlan[]; currencies: CryptoCurrency[] }> {
   return request("/payments/plans");
 }
 
@@ -443,10 +477,10 @@ export type CheckoutResult = {
   priceEur: number;
 };
 
-export async function createCheckout(planId: string, currencyId: string, apiKeyId?: string): Promise<CheckoutResult> {
+export async function createCheckout(planId: string, currencyId: string, apiKeyId?: string, couponCode?: string): Promise<CheckoutResult> {
   return request(`/payments/plans/${planId}/checkout`, {
     method: "POST",
-    body: JSON.stringify({ currencyId, apiKeyId }),
+    body: JSON.stringify({ currencyId, apiKeyId, couponCode }),
   });
 }
 
@@ -466,6 +500,14 @@ export async function getVersions(): Promise<Version[]> {
 
 export async function getAdminVersions(): Promise<Version[]> {
   return request("/admin/versions");
+}
+
+export async function rollbackVersion(version: string): Promise<void> {
+  await request(`/admin/versions/${encodeURIComponent(version)}/rollback`, { method: "POST" });
+}
+
+export async function deleteVersion(version: string): Promise<void> {
+  await request(`/admin/versions/${encodeURIComponent(version)}`, { method: "DELETE" });
 }
 
 export async function createVersion(input: { version: string; changelog: string }): Promise<Version> {
@@ -536,6 +578,7 @@ export async function createCoupon(input: {
   discountAmount: number;
   maxUses: number | null;
   expiresAt: string | null;
+  validLatestVersions: string[];
 }): Promise<Coupon> {
   return request("/admin/coupons", { method: "POST", body: JSON.stringify(input) });
 }

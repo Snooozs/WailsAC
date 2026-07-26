@@ -155,7 +155,7 @@ function BanDetailSheet({
               </div>
             </div>
             <SheetFooter>
-              <AlertDialog>
+              {!ban.revokedAt && <AlertDialog>
                 <AlertDialogTrigger render={<Button variant="outline" className="rounded-none text-destructive" />}>
                   <Trash2 className="size-4" /> Unban
                 </AlertDialogTrigger>
@@ -180,7 +180,7 @@ function BanDetailSheet({
                     </AlertDialogAction>
                   </AlertDialogFooter>
                 </AlertDialogContent>
-              </AlertDialog>
+              </AlertDialog>}
             </SheetFooter>
           </>
         )}
@@ -243,7 +243,7 @@ export default function BansPage() {
                   <TableCell className="max-w-64 truncate text-muted-foreground">
                     {ban.reason ?? <span className="italic">Admins only</span>}
                   </TableCell>
-                  <TableCell>{ban.bannedBy}</TableCell>
+                  <TableCell>{ban.revokedAt ? <span className="text-muted-foreground">Revoked</span> : ban.bannedBy}</TableCell>
                   <TableCell className="text-muted-foreground">{formatDate(ban.bannedAt)}</TableCell>
                   <TableCell onClick={(e) => e.stopPropagation()}>
                     {ban.evidenceUrl ? (
@@ -255,7 +255,7 @@ export default function BansPage() {
                     )}
                   </TableCell>
                   <TableCell className="text-right" onClick={(e) => e.stopPropagation()}>
-                    <AlertDialog>
+                    {!ban.revokedAt && <AlertDialog>
                       <AlertDialogTrigger render={<Button variant="ghost" size="icon-sm" className="rounded-none text-destructive" />}>
                         <Trash2 className="size-4" />
                       </AlertDialogTrigger>
@@ -279,7 +279,7 @@ export default function BansPage() {
                           </AlertDialogAction>
                         </AlertDialogFooter>
                       </AlertDialogContent>
-                    </AlertDialog>
+                    </AlertDialog>}
                   </TableCell>
                 </TableRow>
               ))}

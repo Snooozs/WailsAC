@@ -1,8 +1,8 @@
-import { readFile } from "node:fs/promises";
+import { readFile, rm } from "node:fs/promises";
 import { Router } from "express";
 import { constantTimeEqual, getInternalEvidenceToken } from "@wails/crypto";
 import { EVIDENCE_CONTENT_TYPES } from "@wails/types";
-import { getEvidenceFilePath } from "../handlers.js";
+import { getEvidenceDirectoryPath, getEvidenceFilePath } from "../handlers.js";
 
 export const evidenceRouter = Router();
 
@@ -26,4 +26,16 @@ evidenceRouter.get("/evidence/:licenseId/:captureId/:fileName", async (req, res)
   } catch {
     res.status(404).json({ error: "not_found" });
   }
+});
+
+evidenceRouter.delete("/evidence/:licenseId/:captureId", async (req, res) => {
+  const token = getInternalEvidenceToken();
+  const presented = req.get("x-wails-evidence-token");
+  if (!token || !presented || !constantTimeEqual(presented, token)) {
+    return res.status(403).json({ error: "forbidden" });
+  }
+  const directory = getEvidenceDirectoryPath(req.params.licenseId, req.params.captureId);
+  if (!directory) return res.status(404).json({ error: "not_found" });
+  await rm(directory, { recursive: true, force: true });
+  res.status(204).end();
 });

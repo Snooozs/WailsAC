@@ -25,6 +25,7 @@ import { chatRouter } from "./routes/chat.js";
 import { apiKeysRouter } from "./routes/api-keys.js";
 import { versionsRouter } from "./routes/versions.js";
 import { adminRouter } from "./routes/admin.js";
+import { devlogsRouter } from "./routes/devlogs.js";
 import { publicRouter } from "./routes/public.js";
 import { redeemRouter } from "./routes/redeem.js";
 import { paymentsRouter, handleHeleketWebhook } from "./routes/payments.js";
@@ -74,6 +75,7 @@ app.use("/api", requireAuth, versionsRouter);
 app.use("/api", requireAuth, redeemRouter);
 app.use("/api", requireAuth, paymentsRouter);
 app.use("/api", requireAuth, requireAdmin, adminRouter);
+app.use("/api", requireAuth, devlogsRouter);
 
 // Public customer API - key-authenticated (x-api-key/x-api-secret), not session-authenticated,
 // so it's deliberately not under /api or requireAuth. See middleware/api-auth.middleware.ts.

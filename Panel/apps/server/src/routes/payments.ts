@@ -2,8 +2,9 @@ import { randomUUID } from "node:crypto";
 import { Router, type Request, type Response } from "express";
 import { z } from "zod";
 import { db } from "@wails/database";
+import { latestWailsVersion } from "@wails/types";
 import { generateLicenseKey } from "@wails/crypto";
-import { defaultLicenseConfiguration } from "../lib/license-configuration.js";
+import { defaultLicenseConfiguration, defaultLicenseSettings } from "../lib/license-configuration.js";
 import {
   LICENSE_PLANS,
   API_PLANS,
@@ -19,7 +20,7 @@ export const paymentsRouter = Router();
 paymentsRouter.get("/payments/plans", (_req, res) => {
   res.json({
     licensePlans: Object.entries(LICENSE_PLANS).map(([id, plan]) => ({ id, ...plan })),
-    apiPlans: Object.entries(API_PLANS).map(([id, plan]) => ({ id, ...plan })),
+    apiPlans: [],
     currencies: HELEKET_CURRENCIES,
   });
 });
@@ -27,11 +28,14 @@ paymentsRouter.get("/payments/plans", (_req, res) => {
 const checkoutSchema = z.object({
   currencyId: z.string().min(1),
   apiKeyId: z.string().optional(),
+  couponCode: z.string().trim().min(1).max(50).optional(),
 });
 
 paymentsRouter.post("/payments/plans/:planId/checkout", async (req, res) => {
   const { planId } = req.params;
   if (!isPlanId(planId)) return res.status(404).json({ error: "invalid_plan" });
+  if (isApiPlanId(planId)) return res.status(410).json({ error: "api_keys_temporarily_disabled" });
+  if (!isLicensePlanId(planId)) return res.status(404).json({ error: "invalid_plan" });
 
   const parsed = checkoutSchema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: "invalid_body" });
@@ -43,15 +47,24 @@ paymentsRouter.post("/payments/plans/:planId/checkout", async (req, res) => {
 
   let apiKeyId: string | null = null;
   let priceEur: number;
+  let couponId: string | null = null;
 
-  if (isApiPlanId(planId)) {
-    if (!parsed.data.apiKeyId) return res.status(400).json({ error: "api_key_id_required" });
-    const key = await db.aPIKey.findUnique({ where: { id: parsed.data.apiKeyId } });
-    if (!key || key.userId !== req.user!.id) return res.status(404).json({ error: "api_key_not_found" });
-    apiKeyId = key.id;
-    priceEur = API_PLANS[planId].priceEur;
-  } else {
-    priceEur = LICENSE_PLANS[planId].priceEur;
+  priceEur = LICENSE_PLANS[planId].priceEur;
+
+  if (parsed.data.couponCode) {
+    const coupon = await db.coupon.findUnique({ where: { code: parsed.data.couponCode.toUpperCase() } });
+    if (!coupon || !coupon.isActive || (coupon.maxUses !== null && coupon.usedCount >= coupon.maxUses) || (coupon.expiresAt && coupon.expiresAt <= new Date())) {
+      return res.status(400).json({ error: "invalid_coupon" });
+    }
+    const releases = await db.version.findMany({ where: { bundle: { isNot: null }, isActive: true }, select: { version: true } });
+    const latestVersion = latestWailsVersion(releases)?.version;
+    if (coupon.validLatestVersions.length > 0 && (!latestVersion || !coupon.validLatestVersions.includes(latestVersion))) {
+      return res.status(400).json({ error: "coupon_not_valid_for_version" });
+    }
+    couponId = coupon.id;
+    priceEur = coupon.discountType === "PERCENTAGE"
+      ? Math.max(0.01, priceEur * (1 - coupon.discountAmount / 100))
+      : Math.max(0.01, priceEur - coupon.discountAmount);
   }
 
   const orderId = randomUUID();
@@ -66,7 +79,7 @@ paymentsRouter.post("/payments/plans/:planId/checkout", async (req, res) => {
     });
   } catch (error) {
     console.error("Heleket invoice creation failed:", error);
-    return res.status(502).json({ error: "heleket_invoice_failed" });
+    return res.status(502).json({ error: "payment_creation_failed" });
   }
 
   await db.pendingPayment.create({
@@ -77,7 +90,9 @@ paymentsRouter.post("/payments/plans/:planId/checkout", async (req, res) => {
       planId,
       ownerId: req.user!.id,
       apiKeyId,
-      amount: priceEur,
+      couponId,
+      // PendingPayment.amount is an integer column; keep exact coupon decimals as euro cents.
+      amount: Math.round(priceEur * 100),
       currency: "EUR",
     },
   });
@@ -177,6 +192,7 @@ async function deliverPayment(orderId: string, heleketUuid?: string) {
           expiresAt,
           ownerId: payment.ownerId,
           configuration: defaultLicenseConfiguration(),
+          settings: defaultLicenseSettings(),
         },
       }),
       db.pendingPayment.update({
@@ -184,6 +200,7 @@ async function deliverPayment(orderId: string, heleketUuid?: string) {
         data: { deliveredLicenseKey: licenseKey, ...(heleketUuid ? { heleketUuid } : {}) },
       }),
     ]);
+    if (payment.couponId) await db.coupon.update({ where: { id: payment.couponId }, data: { usedCount: { increment: 1 } } });
     console.log(`Heleket: license ${licenseKey} delivered for order ${orderId}`);
   } else if (isApiPlanId(payment.planId) && payment.apiKeyId) {
     const plan = API_PLANS[payment.planId];

@@ -22,6 +22,6 @@ logsRouter.get("/licenses/:id/logs", async (req, res) => {
   });
   // VIEW_LOGS alone only grants routine info/warning + category-level detection/critical
   // visibility; the detailed message text on those two severities needs MANAGE_ADMINS/owner too.
-  const canSeeDetail = isLicenseAdminTier(license, req.user!.id);
+  const canSeeDetail = req.user!.isAdmin || isLicenseAdminTier(license, req.user!.id);
   res.json(logs.map((log) => serializeLog(log, canSeeDetail)));
 });

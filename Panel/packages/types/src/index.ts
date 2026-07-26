@@ -18,6 +18,7 @@ export type License = {
   expiresAt: string | null; // null = never expires (LIFETIME)
   isBanned: boolean;
   banReason: string | null;
+  gameplayProofEnabled: boolean;
   createdAt: string;
 };
 
@@ -95,6 +96,8 @@ export type Ban = {
   bannedAt: string;
   expiresAt: string | null;
   bannedBy: string;
+  revokedAt: string | null;
+  revokedBy: string | null;
   identifiers: Identifier[];
 };
 
@@ -217,6 +220,7 @@ export type Version = {
   changelog: string;
   updatedAt: string;
   hasBundle: boolean;
+  isActive: boolean;
   fileCount: number;
   totalSize: number;
 };
@@ -322,6 +326,7 @@ export type Coupon = {
   maxUses: number | null;
   usedCount: number;
   expiresAt: string | null;
+  validLatestVersions: string[];
   createdAt: string;
 };
 
@@ -351,6 +356,12 @@ export type ServerMetricPoint = {
 /** Detection toggles for one server, keyed by detection name (e.g. "Teleport", "NoClip"). */
 export type LicenseConfiguration = Record<string, boolean>;
 
+/** Non-detection server settings edited from the Configuration tab. These are deliberately
+ * separate from LicenseConfiguration: the FiveM client accepts boolean detection toggles only,
+ * while webhook URLs, limits, prefixes and lists must never enter that init payload. */
+export type LicenseSettingValue = boolean | number | string | string[] | null;
+export type LicenseSettings = Record<string, LicenseSettingValue>;
+
 // ---------------------------------------------------------------------------
 // Ingress-API payloads (contract for the future FiveM client, Wails/)
 // ---------------------------------------------------------------------------
@@ -362,6 +373,7 @@ export type IngressAuthRequest = {
 export type IngressAuthResponse = {
   serverName: string;
   configuration: LicenseConfiguration;
+  gameplayProofEnabled: boolean;
   latestVersion: string;
 };
 

@@ -18,6 +18,7 @@ publicRouter.get("/public/bans", async (req, res) => {
   if (!rate.allowed) return res.status(429).json({ error: "rate_limited" });
 
   const bans = await db.ban.findMany({
+    where: { revokedAt: null },
     include: { player: { include: { identifiers: { where: { type: "STEAM" } } } } },
     orderBy: { bannedAt: "desc" },
     take: 60,

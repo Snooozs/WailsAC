@@ -6,10 +6,16 @@ import { serializeApiKey } from "../serialize.js";
 import { getOwnedLicense } from "../lib/license-access.js";
 
 export const apiKeysRouter = Router();
+const API_KEYS_ENABLED = false;
+
+function disabled(res: import("express").Response) {
+  return res.status(410).json({ error: "api_keys_temporarily_disabled" });
+}
 
 const licenseInclude = { license: { select: { expiresAt: true, createdAt: true } } } as const;
 
 apiKeysRouter.get("/api-keys", async (req, res) => {
+  if (!API_KEYS_ENABLED) return disabled(res);
   const keys = await db.aPIKey.findMany({
     where: { userId: req.user!.id },
     orderBy: { createdAt: "desc" },
@@ -21,6 +27,7 @@ apiKeysRouter.get("/api-keys", async (req, res) => {
 const createSchema = z.object({ name: z.string().min(1).max(100), licenseId: z.string().min(1) });
 
 apiKeysRouter.post("/api-keys", async (req, res) => {
+  if (!API_KEYS_ENABLED) return disabled(res);
   const parsed = createSchema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: "invalid_body" });
 
@@ -44,6 +51,7 @@ apiKeysRouter.post("/api-keys", async (req, res) => {
 });
 
 apiKeysRouter.delete("/api-keys/:id", async (req, res) => {
+  if (!API_KEYS_ENABLED) return disabled(res);
   const key = await db.aPIKey.findUnique({ where: { id: req.params.id } });
   if (!key) return res.status(404).json({ error: "not_found" });
   if (key.userId !== req.user!.id) return res.status(404).json({ error: "not_found" });
@@ -58,6 +66,7 @@ const updateStatusSchema = z.object({ status: z.enum(["ACTIVE", "SUSPENDED"]) })
 // This is the first code anywhere that ever writes APIKey.status past its create-time default -
 // see middleware/api-auth.middleware.ts for the first code that ever reads it.
 apiKeysRouter.patch("/api-keys/:id/status", async (req, res) => {
+  if (!API_KEYS_ENABLED) return disabled(res);
   const key = await db.aPIKey.findUnique({ where: { id: req.params.id } });
   if (!key) return res.status(404).json({ error: "not_found" });
   if (key.userId !== req.user!.id) return res.status(404).json({ error: "not_found" });

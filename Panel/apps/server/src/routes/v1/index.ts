@@ -57,7 +57,7 @@ v1Router.get("/stats", async (_req, res) => {
 v1Router.get("/bans/recent", async (req, res) => {
   const limit = Math.min(Number(req.query.limit) || 20, 100);
   const bans = await db.ban.findMany({
-    where: { licenseId: req.apiKey!.licenseId },
+    where: { licenseId: req.apiKey!.licenseId, revokedAt: null },
     include: { player: { include: { identifiers: true } } },
     orderBy: { bannedAt: "desc" },
     take: limit,
@@ -76,6 +76,7 @@ v1Router.get("/bans/search", async (req, res) => {
   const bans = await db.ban.findMany({
     where: {
       licenseId: req.apiKey!.licenseId,
+      revokedAt: null,
       OR: [
         { reason: { contains: parsed.data.q, mode: "insensitive" } },
         { player: { playerName: { contains: parsed.data.q, mode: "insensitive" } } },

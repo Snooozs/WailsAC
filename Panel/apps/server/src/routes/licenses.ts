@@ -1,21 +1,60 @@
 import { Router } from "express";
 import { z } from "zod";
 import { db, Prisma } from "@wails/database";
-import { latestWailsVersion, type LicenseConfiguration } from "@wails/types";
+import { latestWailsVersion, type LicenseConfiguration, type LicenseSettings } from "@wails/types";
 import { getAccessibleLicenseWhere, getLicenseForPermission, getOwnedLicense } from "../lib/license-access.js";
 import { withLicenseConfigurationDefaults } from "../lib/license-configuration.js";
 import { computeHealthStatus } from "../lib/health-status.js";
+import {
+  defaultLicenseConfiguration,
+  defaultLicenseSettings,
+  licenseSettingKeys,
+  withLicenseSettingsDefaults,
+} from "../lib/license-configuration.js";
 import { publishDownstreamEvent } from "../realtime/hub.js";
 import { serializeLicense, serializeServerInfo, serializeServerMetric } from "../serialize.js";
+import { generateLicenseKey } from "@wails/crypto";
 
 export const licensesRouter = Router();
 
 licensesRouter.get("/licenses", async (req, res) => {
+  const search = typeof req.query.search === "string" ? req.query.search.trim() : "";
+  const baseWhere = req.user!.isAdmin ? {} : await getAccessibleLicenseWhere(req.user!);
   const licenses = await db.license.findMany({
-    where: await getAccessibleLicenseWhere(req.user!),
+    where: {
+      ...baseWhere,
+      ...(search
+        ? { OR: [{ serverName: { contains: search, mode: "insensitive" as const } }, { licenseKey: { contains: search, mode: "insensitive" as const } }] }
+        : {}),
+    },
     orderBy: { createdAt: "desc" },
   });
   res.json(licenses.map(serializeLicense));
+});
+
+licensesRouter.post("/licenses", async (req, res) => {
+  if (!req.user!.isAdmin) return res.status(403).json({ error: "forbidden" });
+  const parsed = z.object({
+    serverName: z.string().trim().min(1).max(64),
+    licenseType: z.enum(["TRIAL", "BASIC", "PRO", "BUSINESS", "ENTERPRISE", "LIFETIME"]).default("TRIAL"),
+    durationDays: z.number().int().positive().nullable().optional(),
+  }).safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error: "invalid_body" });
+  const expiresAt = parsed.data.durationDays
+    ? new Date(Date.now() + parsed.data.durationDays * 24 * 60 * 60 * 1000)
+    : parsed.data.licenseType === "LIFETIME" ? null : null;
+  const license = await db.license.create({
+    data: {
+      licenseKey: generateLicenseKey(),
+      serverName: parsed.data.serverName,
+      licenseType: parsed.data.licenseType,
+      expiresAt,
+      ownerId: req.user!.id,
+      configuration: defaultLicenseConfiguration(),
+      settings: defaultLicenseSettings(),
+    },
+  });
+  res.status(201).json(serializeLicense(license));
 });
 
 licensesRouter.get("/licenses/:id", async (req, res) => {
@@ -37,6 +76,7 @@ licensesRouter.get("/licenses/:id/info", async (req, res) => {
 // here) instead of every server in the DB. `checks` mirrors ServerInfo.health as reported by the
 // FiveM client's healthReport message (apps/ingress-api/src/handlers.ts's handleHealthReport).
 licensesRouter.get("/licenses/:id/health", async (req, res) => {
+  if (!req.user!.isAdmin) return res.status(404).json({ error: "not_found" });
   const license = await getOwnedLicense(req.params.id, req.user!);
   if (!license) return res.status(404).json({ error: "not_found" });
 
@@ -44,7 +84,7 @@ licensesRouter.get("/licenses/:id/health", async (req, res) => {
   if (!info) return res.status(404).json({ error: "not_found" });
 
   const releases = await db.version.findMany({
-    where: { bundle: { isNot: null } },
+    where: { bundle: { isNot: null }, isActive: true },
     select: { version: true },
   });
   const latest = latestWailsVersion(releases);
@@ -110,6 +150,7 @@ const settingsSchema = z.object({
     .trim()
     .refine((v) => v === "" || isDiscordInviteUrl(v), { message: "invalid_discord_url" })
     .optional(),
+  gameplayProofEnabled: z.boolean().optional(),
 });
 
 licensesRouter.patch("/licenses/:id", async (req, res) => {
@@ -130,6 +171,9 @@ licensesRouter.patch("/licenses/:id", async (req, res) => {
         ...(nextServerIp !== undefined ? { serverIp: nextServerIp } : {}),
         ...(parsed.data.appealDiscordUrl !== undefined
           ? { appealDiscordUrl: parsed.data.appealDiscordUrl || null }
+          : {}),
+        ...(parsed.data.gameplayProofEnabled !== undefined
+          ? { gameplayProofEnabled: parsed.data.gameplayProofEnabled }
           : {}),
       },
     });
@@ -153,6 +197,34 @@ licensesRouter.get("/licenses/:id/configuration", async (req, res) => {
   const license = await getLicenseForPermission(req.params.id, req.user!, "CONFIGURATION");
   if (!license) return res.status(404).json({ error: "not_found" });
   res.json(withLicenseConfigurationDefaults(license.configuration as LicenseConfiguration));
+});
+
+const settingValueSchema = z.union([
+  z.boolean(),
+  z.number().finite(),
+  z.string().max(2048),
+  z.array(z.string().max(256)).max(256),
+  z.null(),
+]);
+const settingsSchemaV2 = z.record(z.string().min(1).max(64), settingValueSchema).refine(
+  (settings) => Object.keys(settings).every((key) => licenseSettingKeys.has(key)),
+  { message: "unknown_setting" }
+);
+
+licensesRouter.get("/licenses/:id/settings", async (req, res) => {
+  const license = await getLicenseForPermission(req.params.id, req.user!, "CONFIGURATION");
+  if (!license) return res.status(404).json({ error: "not_found" });
+  res.json(withLicenseSettingsDefaults((license.settings ?? {}) as LicenseSettings));
+});
+
+licensesRouter.patch("/licenses/:id/settings", async (req, res) => {
+  const license = await getLicenseForPermission(req.params.id, req.user!, "CONFIGURATION");
+  if (!license) return res.status(404).json({ error: "not_found" });
+  const parsed = settingsSchemaV2.safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error: "invalid_body", details: parsed.error.flatten() });
+  const settings = withLicenseSettingsDefaults(parsed.data as LicenseSettings);
+  const updated = await db.license.update({ where: { id: license.id }, data: { settings } });
+  res.json(withLicenseSettingsDefaults((updated.settings ?? {}) as LicenseSettings));
 });
 
 const configurationSchema = z.record(z.string(), z.boolean());

@@ -70,7 +70,7 @@ authRouter.post("/auth", authRateLimiter, async (req, res) => {
   }
 
   const releases = await db.version.findMany({
-    where: { bundle: { isNot: null } },
+    where: { bundle: { isNot: null }, isActive: true },
     select: { version: true },
   });
   const latest = latestWailsVersion(releases);
@@ -80,6 +80,7 @@ authRouter.post("/auth", authRateLimiter, async (req, res) => {
   res.json({
     serverName: license.serverName,
     configuration: license.configuration,
+    gameplayProofEnabled: license.gameplayProofEnabled,
     latestVersion: latest?.version ?? parsed.data.version,
     sessionToken,
   });

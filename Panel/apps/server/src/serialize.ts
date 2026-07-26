@@ -49,6 +49,7 @@ export function serializeLicense(license: DbLicense): License {
     expiresAt: license.expiresAt?.toISOString() ?? null,
     isBanned: license.isBanned,
     banReason: license.banReason,
+    gameplayProofEnabled: license.gameplayProofEnabled,
     createdAt: license.createdAt.toISOString(),
   };
 }
@@ -105,13 +106,15 @@ export function serializeBan(
     playerName: ban.player.playerName,
     reason: canSeeReason ? ban.reason : null,
     detectionType: ban.detectionType,
-    evidenceUrl: ban.evidenceUrl,
+    evidenceUrl: ban.revokedAt ? null : ban.evidenceUrl,
     ruleVersion: ban.ruleVersion,
     evidenceHash: ban.evidenceHash,
     appealDiscordUrl: ban.appealDiscordUrl,
     bannedAt: ban.bannedAt.toISOString(),
     expiresAt: ban.expiresAt?.toISOString() ?? null,
     bannedBy: ban.bannedBy,
+    revokedAt: ban.revokedAt?.toISOString() ?? null,
+    revokedBy: ban.revokedBy,
     identifiers: ban.player.identifiers.map((i) => ({ type: i.type, value: i.value })),
   };
 }
@@ -237,6 +240,7 @@ export function serializeVersion(version: VersionWithOptionalBundle): Version {
     changelog: version.changelog,
     updatedAt: version.updatedAt.toISOString(),
     hasBundle: Boolean(version.bundle),
+    isActive: version.isActive,
     fileCount: files.length,
     totalSize: files.reduce((total, file) => {
       if (typeof file.contentBase64 !== "string") return total;
@@ -255,6 +259,7 @@ export function serializeCoupon(coupon: DbCoupon): Coupon {
     maxUses: coupon.maxUses,
     usedCount: coupon.usedCount,
     expiresAt: coupon.expiresAt?.toISOString() ?? null,
+    validLatestVersions: coupon.validLatestVersions,
     createdAt: coupon.createdAt.toISOString(),
   };
 }
