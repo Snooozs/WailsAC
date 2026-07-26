@@ -12,7 +12,7 @@ statsRouter.get("/stats/global", async (req, res) => {
 
   const [onlineServers, playerAgg, totalServers, bansToday] = await Promise.all([
     db.serverInfo.count({ where: { isOnline: true, license: licenseWhere } }),
-    db.serverInfo.aggregate({ _sum: { playerCount: true }, where: { license: licenseWhere } }),
+    db.serverInfo.aggregate({ _sum: { playerCount: true }, where: { isOnline: true, license: licenseWhere } }),
     db.license.count({
       where: {
         AND: [licenseWhere, { isBanned: false, OR: [{ expiresAt: null }, { expiresAt: { gt: new Date() } }] }],

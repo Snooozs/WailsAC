@@ -2,11 +2,13 @@ import type { Server } from "node:http";
 import { WebSocketServer } from "ws";
 import Redis from "ioredis";
 import { db, type License } from "@wails/database";
+import { toRuntimeLicenseSettings } from "@wails/types";
 import { resolveCallerIp } from "./lib/client-ip.js";
 import { normalizeIp } from "./lib/license-check.js";
 import { pendingSessionKey, redeemedSessionKey, REDEEMED_SESSION_TTL_SECONDS } from "./routes/auth.js";
 import {
   blacklistLicense,
+  closeOpenPlayerSessions,
   handleBan,
   handleBlacklist,
   handleGetBans,
@@ -272,6 +274,7 @@ export function attachIngressWebSocket(server: Server) {
           type: "connected",
           serverName: license.serverName,
           configuration: license.configuration,
+          runtimeSettings: toRuntimeLicenseSettings(license.settings),
           gameplayProofEnabled: license.gameplayProofEnabled,
         })
       );
@@ -304,11 +307,8 @@ export function attachIngressWebSocket(server: Server) {
             await blacklistLicense(license.id, "malformed JSON frame on authenticated ingress socket");
             ws.send(JSON.stringify({ type: "error", error: "invalid_json" }));
             ws.close(1008, "anti_crack_violation");
-            // Deleting here (rather than leaving it to the "close" handler below) means that
-            // handler's own live-players redis cleanup is skipped for this disconnect — acceptable
-            // since handlePlayerState's LIVE_PLAYERS_TTL_SECONDS (10s) is exactly the safety net for
-            // this kind of non-clean teardown.
-            if (fivemSockets.get(license.id) === ws) fivemSockets.delete(license.id);
+            // Keep the socket registered until "close" so the shared teardown below clears
+            // presence, the live-player snapshot, and open sessions for this path as well.
             return;
           }
 
@@ -382,11 +382,7 @@ export function attachIngressWebSocket(server: Server) {
             // resource in front of an older ingress image.
             await blacklistLicense(license.id, `ingress protocol violation: ${result.error}`);
             ws.close(1008, "anti_crack_violation");
-            // Deleting here (rather than leaving it to the "close" handler below) means that
-            // handler's own live-players redis cleanup is skipped for this disconnect — acceptable
-            // since handlePlayerState's LIVE_PLAYERS_TTL_SECONDS (10s) is exactly the safety net for
-            // this kind of non-clean teardown.
-            if (fivemSockets.get(license.id) === ws) fivemSockets.delete(license.id);
+            // Keep the socket registered until "close"; every teardown path shares one cleanup.
           } else {
             // e.g. "invalid_body" — most likely a version-skew zod mismatch, not tampering. Log
             // only, no blacklist; the existing error response above already told the caller.
@@ -412,6 +408,15 @@ export function attachIngressWebSocket(server: Server) {
         fivemSockets.delete(license.id);
         redis.del(livePlayersKey(license.id)).catch((err) => {
           console.error("Failed to clear live-players snapshot on disconnect", err);
+        });
+        closeOpenPlayerSessions(license.id, "INGRESS_DISCONNECTED").catch((err) => {
+          console.error("Failed to close player sessions on disconnect", err);
+        });
+        db.serverInfo.updateMany({
+          where: { licenseId: license.id },
+          data: { isOnline: false, playerCount: 0 },
+        }).catch((err) => {
+          console.error("Failed to mark server offline on disconnect", err);
         });
       });
     });

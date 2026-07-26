@@ -141,6 +141,7 @@ model License {
 
   serverInfo    ServerInfo?
   serverMetrics ServerMetrics[]
+  playerSessions PlayerSession[]
   members       Member[]
   logs          ServerLog[]
   devLogBatches DevLogBatch[]
@@ -212,6 +213,31 @@ model GlobalStats {
   @@map("global_stats")
 }
 
+// Append-only operational/security ledger. IDs are intentionally plain strings instead of
+// relations: deleting a user/license must not erase who performed a historical action or which
+// server it affected.
+model AuditEvent {
+  id         String   @id @default(cuid())
+  source     String
+  action     String
+  actorId    String?
+  actorName  String?
+  licenseId  String?
+  targetType String?
+  targetId   String?
+  statusCode Int?
+  ipAddress  String?
+  userAgent  String?
+  metadata   Json     @default("{}")
+  createdAt  DateTime @default(now())
+
+  @@index([licenseId, createdAt])
+  @@index([actorId, createdAt])
+  @@index([source, action, createdAt])
+  @@index([createdAt])
+  @@map("audit_events")
+}
+
 // ---------------------------------------------------------------------------
 // Members (server admins with per-server permissions)
 // ---------------------------------------------------------------------------
@@ -271,12 +297,12 @@ model Player {
   playerLicense  String
   firstJoin      DateTime @default(now())
   lastJoin       DateTime @default(now())
-  playTimeMinutes Int     @default(0)
-  isBanned       Boolean  @default(false)
+  playTimeSeconds Int     @default(0)
 
   identifiers PlayerIdentifier[]
   bans        Ban[]
   devLogBatches DevLogBatch[]
+  sessions     PlayerSession[]
 
   @@unique([licenseId, playerLicense])
   @@index([licenseId, lastJoin])
@@ -290,10 +316,32 @@ model PlayerIdentifier {
   player   Player         @relation(fields: [playerId], references: [id], onDelete: Cascade)
   type     IdentifierType
   value    String
+  firstSeenAt DateTime @default(now())
+  lastSeenAt  DateTime @default(now())
+  seenCount   Int      @default(1)
+  isCurrent   Boolean  @default(true)
 
   @@unique([playerId, type, value])
   @@index([type, value])
+  @@index([playerId, isCurrent])
   @@map("player_identifiers")
+}
+
+model PlayerSession {
+  id              String   @id @default(cuid())
+  licenseId       String
+  license         License  @relation(fields: [licenseId], references: [id], onDelete: Cascade)
+  playerId        String
+  player          Player   @relation(fields: [playerId], references: [id], onDelete: Cascade)
+  joinedAt        DateTime @default(now())
+  leftAt          DateTime?
+  durationSeconds Int?
+  dropReason      String?
+
+  @@index([licenseId, joinedAt])
+  @@index([playerId, joinedAt])
+  @@index([licenseId, leftAt])
+  @@map("player_sessions")
 }
 
 model Ban {
@@ -314,11 +362,48 @@ model Ban {
   expiresAt     DateTime?
   revokedAt     DateTime?
   revokedBy     String?
+  identifiers   BanIdentifier[]
+  identifierAliases BanIdentifierAlias[]
 
   @@index([licenseId, playerId, bannedAt])
   @@index([licenseId, revokedAt])
   @@index([expiresAt])
   @@map("bans")
+}
+
+// Immutable identifier receipt captured at ban time. PlayerIdentifier is intentionally mutable
+// history (new identifiers can be observed later); enforcement and ban display must use this
+// snapshot so a later reconnect cannot silently rewrite what the original ban covered.
+model BanIdentifier {
+  id         String         @id @default(cuid())
+  banId      String
+  ban        Ban            @relation(fields: [banId], references: [id], onDelete: Cascade)
+  type       IdentifierType
+  value      String
+  capturedAt DateTime       @default(now())
+
+  @@unique([banId, type, value])
+  @@index([type, value])
+  @@index([banId])
+  @@map("ban_identifiers")
+}
+
+// Identifier learned only after a player matched an existing ban. Kept separate from the
+// immutable original receipt so enforcement can expand without rewriting historical evidence.
+model BanIdentifierAlias {
+  id          String         @id @default(cuid())
+  banId       String
+  ban         Ban            @relation(fields: [banId], references: [id], onDelete: Cascade)
+  type        IdentifierType
+  value       String
+  firstSeenAt DateTime       @default(now())
+  lastSeenAt  DateTime       @default(now())
+  seenCount   Int            @default(1)
+
+  @@unique([banId, type, value])
+  @@index([type, value])
+  @@index([banId])
+  @@map("ban_identifier_aliases")
 }
 
 // ---------------------------------------------------------------------------

@@ -11,6 +11,7 @@ import {
   EVIDENCE_CAPTURE_ID_REGEX,
   EVIDENCE_FILE_NAMES,
   latestWailsVersion,
+  toRuntimeLicenseSettings,
 } from "@wails/types";
 import { publishLicenseEvent } from "./realtime.js";
 
@@ -119,7 +120,8 @@ const playerUpsertSchema = z.object({
   playerLicense: z.string().min(1),
   playerName: z.string().min(1),
   identifiers: z.array(identifierSchema),
-  playTimeMinutes: z.number().int().min(0).default(0),
+  // Accepted during rolling upgrades from older resources, but never trusted for accounting.
+  playTimeMinutes: z.number().int().min(0).optional(),
 });
 const playersBatchSchema = z.object({ players: z.array(playerUpsertSchema).max(200) });
 
@@ -138,21 +140,28 @@ async function findActiveBanIdentifierMatch(
     where: {
       licenseId,
       revokedAt: null,
-      OR: [{ expiresAt: null }, { expiresAt: { gt: new Date() } }],
-      player: { identifiers: { some: { value: { in: values } } } },
+      AND: [
+        { OR: [{ expiresAt: null }, { expiresAt: { gt: new Date() } }] },
+        {
+          OR: [
+            { identifiers: { some: { value: { in: values } } } },
+            { identifierAliases: { some: { value: { in: values } } } },
+          ],
+        },
+      ],
     },
     select: {
       id: true,
       playerId: true,
       detectionType: true,
       appealDiscordUrl: true,
-      player: {
-        select: {
-          identifiers: {
-            where: { value: { in: values } },
-            select: { value: true },
-          },
-        },
+      identifiers: {
+        where: { value: { in: values } },
+        select: { value: true },
+      },
+      identifierAliases: {
+        where: { value: { in: values } },
+        select: { value: true },
       },
     },
   });
@@ -160,7 +169,10 @@ async function findActiveBanIdentifierMatch(
   const serverValues = new Set(values.filter((value) => !isClientFingerprint(value)));
   const clientValues = new Set(values.filter(isClientFingerprint));
   for (const candidate of candidates) {
-    const matchedValues = new Set(candidate.player.identifiers.map((identifier) => identifier.value));
+    const matchedValues = new Set([
+      ...candidate.identifiers.map((identifier) => identifier.value),
+      ...candidate.identifierAliases.map((identifier) => identifier.value),
+    ]);
     const serverMatch = [...serverValues].some((value) => matchedValues.has(value));
     const clientMatchCount = [...clientValues].filter((value) => matchedValues.has(value)).length;
     if (serverMatch || clientMatchCount >= 2) return candidate;
@@ -181,26 +193,40 @@ export async function handlePlayers(license: License, payload: unknown): Promise
         licenseId: license.id,
         playerName: p.playerName,
         playerLicense: p.playerLicense,
-        playTimeMinutes: p.playTimeMinutes,
-        identifiers: { create: p.identifiers },
       },
       update: {
         playerName: p.playerName,
         lastJoin: new Date(),
-        playTimeMinutes: { increment: p.playTimeMinutes },
       },
     });
 
+    await db.playerIdentifier.updateMany({
+      where: { playerId: player.id, isCurrent: true },
+      data: { isCurrent: false },
+    });
+    const seenAt = new Date();
     for (const identifier of p.identifiers) {
       await db.playerIdentifier.upsert({
         where: { playerId_type_value: { playerId: player.id, type: identifier.type, value: identifier.value } },
-        create: { playerId: player.id, type: identifier.type, value: identifier.value },
-        update: {},
+        create: {
+          playerId: player.id,
+          type: identifier.type,
+          value: identifier.value,
+          firstSeenAt: seenAt,
+          lastSeenAt: seenAt,
+          isCurrent: true,
+        },
+        update: {
+          lastSeenAt: seenAt,
+          seenCount: { increment: 1 },
+          isCurrent: true,
+        },
       });
     }
 
     if (matchedBan) {
       banMatch ??= matchedBan;
+      const includeIpInBan = toRuntimeLicenseSettings(license.settings).BanIpAddress;
       for (const identifier of p.identifiers) {
         await db.playerIdentifier.upsert({
           where: {
@@ -210,9 +236,37 @@ export async function handlePlayers(license: License, payload: unknown): Promise
               value: identifier.value,
             },
           },
-          create: { playerId: matchedBan.playerId, type: identifier.type, value: identifier.value },
-          update: {},
+          create: {
+            playerId: matchedBan.playerId,
+            type: identifier.type,
+            value: identifier.value,
+            firstSeenAt: seenAt,
+            lastSeenAt: seenAt,
+          },
+          update: { lastSeenAt: seenAt, seenCount: { increment: 1 } },
         });
+        if (includeIpInBan || identifier.type !== "IP") {
+          await db.banIdentifierAlias.upsert({
+            where: {
+              banId_type_value: {
+                banId: matchedBan.id,
+                type: identifier.type,
+                value: identifier.value,
+              },
+            },
+            create: {
+              banId: matchedBan.id,
+              type: identifier.type,
+              value: identifier.value,
+              firstSeenAt: seenAt,
+              lastSeenAt: seenAt,
+            },
+            update: {
+              lastSeenAt: seenAt,
+              seenCount: { increment: 1 },
+            },
+          });
+        }
       }
     }
   }
@@ -248,6 +302,106 @@ const livePlayerSchema = z.object({
 });
 const playerStateBatchSchema = z.object({ players: z.array(livePlayerSchema).max(512) });
 
+async function openPlayerSession(
+  license: License,
+  playerState: z.infer<typeof livePlayerSchema>,
+): Promise<void> {
+  const player = await db.player.upsert({
+    where: {
+      licenseId_playerLicense: {
+        licenseId: license.id,
+        playerLicense: playerState.license,
+      },
+    },
+    create: {
+      licenseId: license.id,
+      playerLicense: playerState.license,
+      playerName: playerState.name,
+    },
+    update: {
+      playerName: playerState.name,
+      lastJoin: new Date(),
+    },
+    select: { id: true },
+  });
+  const existing = await db.playerSession.findFirst({
+    where: { playerId: player.id, leftAt: null },
+    select: { id: true },
+  });
+  if (existing) return;
+  try {
+    await db.playerSession.create({
+      data: { licenseId: license.id, playerId: player.id },
+    });
+  } catch (error) {
+    // The partial unique index on open sessions is the final race guard. A repeated first live
+    // snapshot may lose the create race but still represents the same already-open session.
+    if (
+      !error
+      || typeof error !== "object"
+      || !("code" in error)
+      || (error as { code?: unknown }).code !== "P2002"
+    ) {
+      throw error;
+    }
+  }
+}
+
+async function closePlayerSessionByPlayerId(
+  playerId: string,
+  dropReason: string,
+  leftAt = new Date(),
+): Promise<void> {
+  await db.$transaction(async (tx) => {
+    const session = await tx.playerSession.findFirst({
+      where: { playerId, leftAt: null },
+      orderBy: { joinedAt: "desc" },
+      select: { id: true, joinedAt: true },
+    });
+    if (!session) return;
+    const durationSeconds = Math.max(
+      0,
+      Math.floor((leftAt.getTime() - session.joinedAt.getTime()) / 1000),
+    );
+    const closed = await tx.playerSession.updateMany({
+      where: { id: session.id, leftAt: null },
+      data: { leftAt, durationSeconds, dropReason: dropReason.slice(0, 200) },
+    });
+    if (closed.count === 1 && durationSeconds > 0) {
+      await tx.player.update({
+        where: { id: playerId },
+        data: { playTimeSeconds: { increment: durationSeconds } },
+      });
+    }
+  });
+}
+
+async function closePlayerSession(
+  licenseId: string,
+  playerLicense: string,
+  dropReason: string,
+): Promise<void> {
+  const player = await db.player.findUnique({
+    where: { licenseId_playerLicense: { licenseId, playerLicense } },
+    select: { id: true },
+  });
+  if (player) await closePlayerSessionByPlayerId(player.id, dropReason);
+}
+
+export async function closeOpenPlayerSessions(
+  licenseId: string,
+  dropReason: string,
+  leftAt = new Date(),
+): Promise<void> {
+  const sessions = await db.playerSession.findMany({
+    where: { licenseId, leftAt: null },
+    select: { playerId: true },
+  });
+  for (const session of sessions) {
+    await closePlayerSessionByPlayerId(session.playerId, dropReason, leftAt);
+  }
+}
+
 const LIVE_PLAYERS_TTL_SECONDS = 10; // ~5x the FiveM broadcast interval — safety net for a dead connection
 
 /**
@@ -280,11 +434,13 @@ export async function handlePlayerState(license: License, payload: unknown): Pro
   const currentByLicense = new Map(parsed.data.players.map((player) => [player.license, player]));
   for (const player of parsed.data.players) {
     if (!previousByLicense.has(player.license)) {
+      await openPlayerSession(license, player);
       publishLicenseEvent(license.id, "player:joined", { player });
     }
   }
   for (const player of previousPlayers) {
     if (!currentByLicense.has(player.license)) {
+      await closePlayerSession(license.id, player.license, "LEFT_SERVER");
       publishLicenseEvent(license.id, "player:left", { player });
     }
   }
@@ -295,17 +451,30 @@ const reportBanSchema = z.object({
   playerLicense: z.string().min(1),
   playerName: z.string().min(1),
   identifiers: z.array(identifierSchema),
+  // New resources send the enforcement receipt separately so e.g. BanIpAddress=false can omit
+  // IP without losing that identifier from the player's historical profile. Older resources
+  // fall back to the full identifier list during a rolling upgrade.
+  banIdentifiers: z.array(identifierSchema).optional(),
   reason: z.string().min(1),
   detectionType: z.string().min(1),
   evidenceUrl: z.string().url().optional(),
   ruleVersion: z.string().trim().min(1).max(64).optional(),
   evidenceHash: z.string().regex(/^[a-f0-9]{64}$/i).optional(),
+  expiresAtUnix: z.number().int().positive().optional(),
 });
 
 export async function handleBan(license: License, payload: unknown): Promise<HandlerResult> {
   const parsed = reportBanSchema.safeParse(payload);
   if (!parsed.success) return { ok: false, error: "invalid_body" };
   const data = parsed.data;
+  const snapshotIdentifiers = [
+    ...new Map(
+      (data.banIdentifiers ?? data.identifiers).map((identifier) => [
+        `${identifier.type}\u0000${identifier.value}`,
+        identifier,
+      ]),
+    ).values(),
+  ];
 
   const player = await db.player.upsert({
     where: { licenseId_playerLicense: { licenseId: license.id, playerLicense: data.playerLicense } },
@@ -313,20 +482,30 @@ export async function handleBan(license: License, payload: unknown): Promise<Han
       licenseId: license.id,
       playerName: data.playerName,
       playerLicense: data.playerLicense,
-      isBanned: true,
-      identifiers: { create: data.identifiers },
     },
-    update: { isBanned: true },
+    update: { playerName: data.playerName, lastJoin: new Date() },
   });
 
   // `playerJoining` normally persists these first, but a ban can arrive before that sync completes
   // (or from an older resource during a rolling deploy).  Upsert again at the ban choke point so
   // the ban record always covers the complete server-supplied identifier set, including HWID tokens.
   for (const identifier of data.identifiers) {
+    const seenAt = new Date();
     await db.playerIdentifier.upsert({
       where: { playerId_type_value: { playerId: player.id, type: identifier.type, value: identifier.value } },
-      create: { playerId: player.id, type: identifier.type, value: identifier.value },
-      update: {},
+      create: {
+        playerId: player.id,
+        type: identifier.type,
+        value: identifier.value,
+        firstSeenAt: seenAt,
+        lastSeenAt: seenAt,
+        isCurrent: true,
+      },
+      update: {
+        lastSeenAt: seenAt,
+        seenCount: { increment: 1 },
+        isCurrent: true,
+      },
     });
   }
 
@@ -339,10 +518,12 @@ export async function handleBan(license: License, payload: unknown): Promise<Han
       evidenceUrl: data.evidenceUrl,
       ruleVersion: data.ruleVersion,
       evidenceHash: data.evidenceHash,
+      expiresAt: data.expiresAtUnix ? new Date(data.expiresAtUnix * 1000) : null,
       appealDiscordUrl: license.appealDiscordUrl,
       bannedBy: "Wails Anticheat",
+      identifiers: { create: snapshotIdentifiers },
     },
-    include: { player: { include: { identifiers: true } } },
+    include: { player: true, identifiers: true, identifierAliases: true },
   });
 
   publishLicenseEvent(license.id, "ban:created", { ban });
@@ -356,16 +537,28 @@ export async function handleBan(license: License, payload: unknown): Promise<Han
 // player, see reportAndBanPlayer/refreshBanList) rather than narrowing the wire contract further.
 // id/appealDiscordUrl feed the playerConnecting ban card (Ban ID + appeal button).
 export async function handleGetBans(license: License): Promise<HandlerResult> {
+  const now = new Date();
   const bans = await db.ban.findMany({
-    where: { licenseId: license.id, revokedAt: null },
-    include: { player: { include: { identifiers: true } } },
+    where: {
+      licenseId: license.id,
+      revokedAt: null,
+      OR: [{ expiresAt: null }, { expiresAt: { gt: now } }],
+    },
+    include: { player: true, identifiers: true, identifierAliases: true },
   });
   return {
     ok: true,
     data: bans.map((b) => ({
       id: b.id,
       playerLicense: b.player.playerLicense,
-      identifiers: b.player.identifiers.map((i) => ({ type: i.type, value: i.value })),
+      identifiers: [
+        ...new Map(
+          [...b.identifiers, ...b.identifierAliases].map((identifier) => [
+            `${identifier.type}\u0000${identifier.value}`,
+            { type: identifier.type, value: identifier.value },
+          ]),
+        ).values(),
+      ],
       reason: b.reason,
       detectionType: b.detectionType,
       appealDiscordUrl: b.appealDiscordUrl,

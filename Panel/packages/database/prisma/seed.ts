@@ -78,6 +78,10 @@ async function main() {
   for (const license of licenses) {
     for (let i = 0; i < 20; i++) {
       const isBanned = Math.random() < 0.15;
+      const playerIdentifiers = [
+        { type: "STEAM" as const, value: `steam:${Math.random().toString(16).slice(2)}` },
+        { type: "DISCORD" as const, value: `discord:${Math.floor(Math.random() * 1e18)}` },
+      ];
       const player = await db.player.create({
         data: {
           licenseId: license.id,
@@ -85,13 +89,9 @@ async function main() {
           playerLicense: `license:${Math.random().toString(16).slice(2)}`,
           firstJoin: daysAgo(90),
           lastJoin: daysAgo(5),
-          playTimeMinutes: Math.floor(Math.random() * 5000),
-          isBanned,
+          playTimeSeconds: Math.floor(Math.random() * 5000) * 60,
           identifiers: {
-            create: [
-              { type: "STEAM", value: `steam:${Math.random().toString(16).slice(2)}` },
-              { type: "DISCORD", value: `discord:${Math.floor(Math.random() * 1e18)}` },
-            ],
+            create: playerIdentifiers,
           },
         },
       });
@@ -106,6 +106,7 @@ async function main() {
             detectionType,
             bannedBy: "Wails Anticheat",
             bannedAt: daysAgo(30),
+            identifiers: { create: playerIdentifiers },
           },
         });
       }

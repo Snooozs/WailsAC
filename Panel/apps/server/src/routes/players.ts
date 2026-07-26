@@ -10,6 +10,7 @@ playersRouter.get("/licenses/:id/players", async (req, res) => {
   if (!license) return res.status(404).json({ error: "not_found" });
 
   const search = typeof req.query.search === "string" ? req.query.search : undefined;
+  const now = new Date();
   const players = await db.player.findMany({
     where: {
       licenseId: license.id,
@@ -22,16 +23,32 @@ playersRouter.get("/licenses/:id/players", async (req, res) => {
           }
         : {}),
     },
-    include: { identifiers: true },
+    include: {
+      identifiers: true,
+      bans: {
+        where: { revokedAt: null, OR: [{ expiresAt: null }, { expiresAt: { gt: now } }] },
+        select: { id: true },
+        take: 1,
+      },
+    },
     orderBy: { lastJoin: "desc" },
   });
   res.json(players.map(serializePlayer));
 });
 
 playersRouter.get("/players/:id", async (req, res) => {
+  const now = new Date();
   const player = await db.player.findUnique({
     where: { id: req.params.id },
-    include: { identifiers: true, license: true },
+    include: {
+      identifiers: true,
+      license: true,
+      bans: {
+        where: { revokedAt: null, OR: [{ expiresAt: null }, { expiresAt: { gt: now } }] },
+        select: { id: true },
+        take: 1,
+      },
+    },
   });
   if (!player) return res.status(404).json({ error: "not_found" });
   const license = await getLicenseForPermission(player.licenseId, req.user!, "PLAYERS_LOOKUP");

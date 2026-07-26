@@ -344,12 +344,14 @@ function connect(version) {
                 sessionInfo = {
                     serverName: message.serverName,
                     configuration: message.configuration,
+                    runtimeSettings: message.runtimeSettings,
                     gameplayProofEnabled: message.gameplayProofEnabled === true
                 };
                 socket = ws;
                 resolve({
                     serverName: sessionInfo.serverName,
                     configuration: sessionInfo.configuration,
+                    runtimeSettings: sessionInfo.runtimeSettings,
                     gameplayProofEnabled: sessionInfo.gameplayProofEnabled,
                     latestVersion: auth.latestVersion
                 });

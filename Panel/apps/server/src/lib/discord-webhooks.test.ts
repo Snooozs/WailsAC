@@ -1,15 +1,18 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { EventEmitter } from "node:events";
 
 const dbMock = vi.hoisted(() => ({
   license: { findUnique: vi.fn() },
   ban: { findUnique: vi.fn() },
   player: { findUnique: vi.fn() },
+  auditEvent: { create: vi.fn() },
 }));
 
 vi.mock("@wails/database", () => ({ db: dbMock }));
 
 import {
   enqueueGlobalDiscordLog,
+  discordAuditMiddleware,
   flushDiscordWebhookQueue,
   invalidateLicenseWebhookCache,
   isDiscordWebhookUrl,
@@ -31,6 +34,7 @@ function successfulFetch() {
 beforeEach(async () => {
   await flushDiscordWebhookQueue();
   vi.clearAllMocks();
+  dbMock.auditEvent.create.mockResolvedValue({});
   for (const key of [
     "DISCORD_WEBHOOK_TICKETS",
     "DISCORD_WEBHOOK_CHAT",
@@ -59,6 +63,43 @@ describe("Discord webhook URL validation", () => {
     expect(isDiscordWebhookUrl(globalBanUrl.replace("discord.com", "discord.com.attacker.test"))).toBe(false);
     expect(isDiscordWebhookUrl("https://example.com/api/webhooks/111111111111111111/token")).toBe(false);
     expect(isDiscordWebhookUrl("not-a-url")).toBe(false);
+  });
+});
+
+describe("persistent panel audit", () => {
+  it("stores ticket mutations even though their dedicated Discord channel suppresses admin duplicates", async () => {
+    const response = Object.assign(new EventEmitter(), { statusCode: 201 });
+    const next = vi.fn();
+    discordAuditMiddleware(
+      {
+        method: "POST",
+        originalUrl: "/api/licenses/lic-1/tickets?source=panel",
+        user: { id: "user-1", username: "staff", isAdmin: true },
+        body: { message: "hello", password: "never-store-me" },
+        query: { source: "panel" },
+        ip: "203.0.113.5",
+        get: vi.fn().mockReturnValue("Vitest"),
+      } as never,
+      response as never,
+      next,
+    );
+
+    response.emit("finish");
+    await vi.waitFor(() => expect(dbMock.auditEvent.create).toHaveBeenCalled());
+
+    expect(next).toHaveBeenCalledTimes(1);
+    expect(dbMock.auditEvent.create).toHaveBeenCalledWith({
+      data: expect.objectContaining({
+        source: "PANEL",
+        action: "POST /api/licenses/lic-1/tickets",
+        actorId: "user-1",
+        licenseId: "lic-1",
+        statusCode: 201,
+        metadata: expect.objectContaining({
+          body: { message: "hello", password: "[redacted]" },
+        }),
+      }),
+    });
   });
 });
 
@@ -135,6 +176,15 @@ describe("Discord webhook delivery", () => {
       `${licenseBanUrl}?wait=true`,
       `${publicBanUrl}?wait=true`,
     ]);
+    expect(dbMock.auditEvent.create).toHaveBeenCalledWith({
+      data: expect.objectContaining({
+        source: "INGRESS",
+        action: "ban:created",
+        licenseId: "license-dispatch-test",
+        targetType: "ban",
+        targetId: "ban-1",
+      }),
+    });
     for (const [, init] of fetchMock.mock.calls) {
       const body = String(init.body);
       expect(body).toContain("discord:533330827287724050");

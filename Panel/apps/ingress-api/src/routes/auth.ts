@@ -4,7 +4,7 @@ import Redis from "ioredis";
 import rateLimit from "express-rate-limit";
 import { db } from "@wails/database";
 import { generateSessionToken } from "@wails/crypto";
-import { latestWailsVersion } from "@wails/types";
+import { latestWailsVersion, toRuntimeLicenseSettings } from "@wails/types";
 import { resolveCallerIp } from "../lib/client-ip.js";
 import { findLicenseByCallerIp } from "../lib/license-check.js";
 
@@ -80,6 +80,7 @@ authRouter.post("/auth", authRateLimiter, async (req, res) => {
   res.json({
     serverName: license.serverName,
     configuration: license.configuration,
+    runtimeSettings: toRuntimeLicenseSettings(license.settings),
     gameplayProofEnabled: license.gameplayProofEnabled,
     latestVersion: latest?.version ?? parsed.data.version,
     sessionToken,

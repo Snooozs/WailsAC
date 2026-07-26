@@ -4,6 +4,7 @@ import express from "express";
 import { authRouter } from "./routes/auth.js";
 import { evidenceRouter } from "./routes/evidence.js";
 import { attachIngressWebSocket } from "./ws.js";
+import { startIngressMaintenance } from "./maintenance.js";
 
 const PORT = Number(process.env.PORT ?? 3002);
 
@@ -37,6 +38,7 @@ app.use(evidenceRouter);
 
 const server = createServer(app);
 attachIngressWebSocket(server);
+startIngressMaintenance();
 
 server.listen(PORT, () => {
   console.log(`@wails/ingress-api listening on http://localhost:${PORT}`);

@@ -105,6 +105,7 @@ local pendingEvidenceCaptures = {} -- [playerSrc] = { captureId, promise }; clea
 local detectionConfig = {} -- nothing enabled until the Panel says otherwise via connect() below — no local defaults
 -- Fail closed until the authenticated Panel configuration arrives. Evidence is optional; bans are
 -- not, so a missing/stale setting can never make the ban pipeline wait for an upload.
+Wails.RuntimeSettings = {}
 local gameplayProofEnabled = false
 
 local function getCrossChannelLiveness(src)
@@ -783,6 +784,7 @@ local function connect()
     end
 
     detectionConfig = result.configuration or {}
+    Wails.RuntimeSettings = type(result.runtimeSettings) == 'table' and result.runtimeSettings or {}
     -- Evidence is opt-in: an older/malformed auth response without the explicit boolean must not
     -- silently enable uploads during a rolling deploy.
     gameplayProofEnabled = result.gameplayProofEnabled == true
@@ -2140,7 +2142,6 @@ function Wails.SyncPlayerIdentifiers(src, includeClientFingerprints)
                 playerLicense = playerLicense,
                 playerName = playerName,
                 identifiers = identifiers,
-                playTimeMinutes = 0,
             },
         },
     }
@@ -2373,13 +2374,20 @@ local function reportAndBanPlayer(src, detectionType, reason, dropIfOffline)
     banInProgress[src] = true
 
     local identifiers = Wails.GetPlayerSecurityIdentifiers(src, true)
-    local identifierValues = {}
+    local banIdentifiers = {}
+    local banIdentifierValues = {}
+    local includeIpInBan = Wails.RuntimeSettings.BanIpAddress ~= false
     for _, identifier in ipairs(identifiers) do
-        identifierValues[#identifierValues + 1] = identifier.value
+        if includeIpInBan or identifier.type ~= 'IP' then
+            banIdentifiers[#banIdentifiers + 1] = identifier
+            banIdentifierValues[#banIdentifierValues + 1] = identifier.value
+        end
     end
 
     local playerName = GetPlayerName(src) or ('#' .. src)
     local playerLicense = GetPlayerIdentifierByType(src, 'license') or ('unknown:' .. src)
+    local banDurationDays = math.min(36500, math.max(0, math.floor(tonumber(Wails.RuntimeSettings.BanDuration) or 0)))
+    local banExpiresAtUnix = banDurationDays > 0 and (os.time() + (banDurationDays * 86400)) or nil
     pushPlayerDevLog(src, 'warn', ('ban pipeline started: detectionType=%s'):format(tostring(detectionType)))
     -- A ban can disconnect the client before its next live_state tick. Flush this final, already
     -- attributed diagnostic immediately so the player investigation trail is not lost on drop.
@@ -2391,14 +2399,16 @@ local function reportAndBanPlayer(src, detectionType, reason, dropIfOffline)
         -- exactly like a normal ban - and queued for upload the moment the connection returns.
         -- Previously a non-guaranteed ban (dropIfOffline=false) did nothing at all here, and even a
         -- guaranteed one just kicked without ever being recorded anywhere.
-        for _, id in ipairs(identifierValues) do bannedIdentifiers[id] = { category = detectionType } end
+        for _, id in ipairs(banIdentifierValues) do bannedIdentifiers[id] = { category = detectionType } end
         queueOfflineBan({
             playerLicense = playerLicense,
             playerName = playerName,
             identifiers = identifiers,
+            banIdentifiers = banIdentifiers,
             reason = reason,
             detectionType = detectionType,
             ruleVersion = WAILS_VERSION,
+            expiresAtUnix = banExpiresAtUnix,
         })
         -- detectionType, not reason (2026-07-24, was the full reason until now) - the reason is
         -- for the Panel dashboard only (already gated to admins, see serializeBan), not the
@@ -2437,11 +2447,13 @@ local function reportAndBanPlayer(src, detectionType, reason, dropIfOffline)
         playerLicense = playerLicense,
         playerName = playerName,
         identifiers = identifiers,
+        banIdentifiers = banIdentifiers,
         reason = reason,
         detectionType = detectionType,
         ruleVersion = WAILS_VERSION,
         evidenceUrl = evidence and evidence.evidenceUrl or nil,
         evidenceHash = evidence and evidence.evidenceHash or nil,
+        expiresAtUnix = banExpiresAtUnix,
     }
     local encodeOk, payload = pcall(json.encode, banRecord)
 
@@ -2466,7 +2478,7 @@ local function reportAndBanPlayer(src, detectionType, reason, dropIfOffline)
         -- reconnect-rejection card in playerConnecting, which the banned player also sees. No
         -- banId/appealDiscordUrl yet - the ingress round-trip below hasn't returned; the next
         -- periodic refreshBanList backfills them.
-        for _, id in ipairs(identifierValues) do bannedIdentifiers[id] = { category = detectionType } end
+        for _, id in ipairs(banIdentifierValues) do bannedIdentifiers[id] = { category = detectionType } end
         local requestId = newRequestId()
         local banPromise = promise.new()
         pendingRequests[requestId] = banPromise
@@ -2500,7 +2512,7 @@ local function reportAndBanPlayer(src, detectionType, reason, dropIfOffline)
                     banId = resultData.banId,
                     appealDiscordUrl = resultData.appealDiscordUrl,
                 }
-                for _, id in ipairs(identifierValues) do bannedIdentifiers[id] = cacheEntry end
+                for _, id in ipairs(banIdentifierValues) do bannedIdentifiers[id] = cacheEntry end
                 log(('^1BANNED^7 %s ^8|^7 %s'):format(playerName, detectionType))
             else
                 logDev('failed to report immediate ban to ingress-api: ' .. tostring(result.error or 'unknown error'))
@@ -2528,7 +2540,7 @@ local function reportAndBanPlayer(src, detectionType, reason, dropIfOffline)
         -- banId/appealDiscordUrl come straight from this same round-trip (handleBan's response).
         local resultData = type(result.data) == 'table' and result.data or {}
         local cacheEntry = { category = detectionType, banId = resultData.banId, appealDiscordUrl = resultData.appealDiscordUrl }
-        for _, id in ipairs(identifierValues) do bannedIdentifiers[id] = cacheEntry end
+        for _, id in ipairs(banIdentifierValues) do bannedIdentifiers[id] = cacheEntry end
         log(('^1BANNED^7 %s ^8|^7 %s'):format(playerName, detectionType))
         if not enforcedImmediately then
             DropPlayer(src, ('Wails Anticheat: %s'):format(detectionType))
@@ -3488,18 +3500,68 @@ RegisterCommand('wailsban', function(source, args)
     reportAndBanPlayer(targetId, 'Manuell', reason, true)
 end, true)
 
+-- Server-resource integration API. These exports never create a client-triggerable event: the
+-- caller must already execute inside another FXServer resource, and the target is always resolved
+-- server-side. BanPlayer only acknowledges that the normal pipeline was scheduled; persistence,
+-- local caching, evidence policy, offline queueing and DropPlayer stay centralized there.
+exports('BanPlayer', function(serverId, reason)
+    local invokingResource = GetInvokingResource()
+    local targetId = tonumber(serverId)
+    if type(invokingResource) ~= 'string' or invokingResource == '' then
+        return false, 'server_resource_required'
+    end
+    if not targetId or GetPlayerName(targetId) == nil then
+        return false, 'player_not_connected'
+    end
+
+    local detail = type(reason) == 'string' and reason or 'External resource ban'
+    CreateThread(function()
+        reportAndBanPlayer(
+            targetId,
+            'ExternalResource',
+            ('Server resource %s: %s'):format(invokingResource, detail),
+            true
+        )
+    end)
+    return true
+end)
+
+exports('IsPlayerBanned', function(serverId)
+    local targetId = tonumber(serverId)
+    if not targetId or GetPlayerName(targetId) == nil then
+        return false, nil
+    end
+    for _, identifier in ipairs(Wails.GetPlayerSecurityIdentifiers(targetId, true)) do
+        local ban = bannedIdentifiers[identifier.value]
+        if ban then
+            return true, {
+                category = ban.category,
+                banId = ban.banId,
+                appealDiscordUrl = ban.appealDiscordUrl,
+            }
+        end
+    end
+    return false, nil
+end)
+
 -- ---------------------------------------------------------------------------
 -- Exports for detections/other resources that want to log without banning
 -- ---------------------------------------------------------------------------
 exports('WailsLog', function(severity, category, message, playerName)
-    if not ingress():wailsIsConnected() then return end
+    if not ingress():wailsIsConnected() then return false, 'ingress_offline' end
+    if severity ~= 'info' and severity ~= 'warning' and severity ~= 'detection' and severity ~= 'critical' then
+        return false, 'invalid_severity'
+    end
+    if type(category) ~= 'string' or category == '' or type(message) ~= 'string' or message == '' then
+        return false, 'invalid_log'
+    end
 
     local logsJson = json.encode({
         {
             severity = severity,
-            category = category,
-            message = message,
-            playerName = playerName,
+            category = category:sub(1, 100),
+            message = message:sub(1, 1000),
+            playerName = type(playerName) == 'string' and playerName:sub(1, 100) or nil,
         },
     })
 
@@ -3513,7 +3575,9 @@ exports('WailsLog', function(severity, category, message, playerName)
 
     if not result.ok then
         logDev('failed to report log to ingress-api: ' .. tostring(result.error or 'unknown error'))
+        return false, tostring(result.error or 'unknown_error')
     end
+    return true
 end)
 
 -- ===========================================================================
@@ -3611,6 +3675,12 @@ end
 -- This export is intentionally pure OneSync state. Never add client-reported fallback values here:
 -- future server-side checks rely on every returned field being read in the FXServer process.
 Wails.GetTrustedPlayerState = readTrustedPlayerState
+
+exports('GetTrustedPlayerState', function(serverId)
+    local targetId = tonumber(serverId)
+    if not targetId or GetPlayerName(targetId) == nil then return nil end
+    return readTrustedPlayerState(targetId)
+end)
 
 -- Reserve the diagnostic state slot before the public Wails table is metatable-locked below.
 -- The state table itself remains mutable; only the top-level API table is protected.
@@ -3729,7 +3799,12 @@ end
 AddEventHandler('wails:push:configuration:update', function(capability, payloadJson)
     if not guardInternalEvent(capability, 'wails:push:configuration:update') then return end
     local data = decodeJsonTable(payloadJson)
-    if not data or type(data.gameplayProofEnabled) ~= 'boolean' then return end
+    if not data then return end
+    if type(data.runtimeSettings) == 'table' then
+        Wails.RuntimeSettings = data.runtimeSettings
+        logDev('runtime settings updated')
+    end
+    if type(data.gameplayProofEnabled) ~= 'boolean' then return end
     gameplayProofEnabled = data.gameplayProofEnabled
     if not gameplayProofEnabled then
         -- Resolve and clear any capture that was waiting for a now-disabled upload. This lets the

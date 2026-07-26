@@ -36,8 +36,15 @@ const { redisMock, dbMock, publishLicenseEventMock } = vi.hoisted(() => {
     },
     dbMock: {
       serverInfo: { upsert: vi.fn() },
-      player: { upsert: vi.fn() },
-      playerIdentifier: { upsert: vi.fn() },
+      player: { upsert: vi.fn(), findUnique: vi.fn(), update: vi.fn() },
+      playerIdentifier: { upsert: vi.fn(), updateMany: vi.fn() },
+      banIdentifierAlias: { upsert: vi.fn() },
+      playerSession: {
+        findFirst: vi.fn(),
+        findMany: vi.fn(),
+        create: vi.fn(),
+        updateMany: vi.fn(),
+      },
       ban: { create: vi.fn(), findMany: vi.fn() },
       serverLog: { create: vi.fn() },
       devLogBatch: { create: vi.fn() },
@@ -112,9 +119,9 @@ const banRecord = {
   evidenceHash: "a".repeat(64),
   appealDiscordUrl: "https://discord.gg/wails-test",
   bannedBy: "Wails Anticheat",
+  identifiers: [{ type: "STEAM", value: "steam:123" }],
   player: {
     playerLicense: "license:abc",
-    identifiers: [{ type: "STEAM", value: "steam:123" }],
   },
 };
 
@@ -141,16 +148,27 @@ beforeEach(() => {
     licenseId: "lic-1",
     playerName: "Test",
     playerLicense: "license:abc",
-    isBanned: false,
   });
+  dbMock.player.findUnique.mockResolvedValue({ id: "player-1" });
+  dbMock.player.update.mockResolvedValue({});
   dbMock.playerIdentifier.upsert.mockResolvedValue({});
+  dbMock.playerIdentifier.updateMany.mockResolvedValue({ count: 0 });
+  dbMock.banIdentifierAlias.upsert.mockResolvedValue({});
+  dbMock.playerSession.findFirst.mockResolvedValue(null);
+  dbMock.playerSession.findMany.mockResolvedValue([]);
+  dbMock.playerSession.create.mockResolvedValue({ id: "session-1" });
+  dbMock.playerSession.updateMany.mockResolvedValue({ count: 1 });
   dbMock.ban.create.mockResolvedValue(banRecord);
   dbMock.ban.findMany.mockResolvedValue([]);
   dbMock.serverLog.create.mockImplementation(async ({ data }: { data: Record<string, unknown> }) => ({
     id: `log-${Math.random()}`,
     ...data,
   }));
-  dbMock.$transaction.mockImplementation(async (calls: Promise<unknown>[]) => Promise.all(calls));
+  dbMock.$transaction.mockImplementation(async (input: unknown) => (
+    typeof input === "function"
+      ? (input as (tx: typeof dbMock) => Promise<unknown>)(dbMock)
+      : Promise.all(input as Promise<unknown>[])
+  ));
   dbMock.devLogBatch.create.mockImplementation(async ({ data }: { data: Record<string, unknown> }) => ({
     id: "devlogbatch-1",
     createdAt: new Date(),
@@ -258,11 +276,17 @@ describe("schema validation rejects malformed payloads before any DB/Redis call"
     });
 
     expect(result).toEqual({ ok: true });
-    expect(dbMock.player.upsert).toHaveBeenCalledWith(
-      expect.objectContaining({
-        create: expect.objectContaining({ identifiers: { create: identifiers } }),
-      })
-    );
+    expect(dbMock.player.upsert).toHaveBeenCalledWith(expect.objectContaining({
+      create: {
+        licenseId: "lic-1",
+        playerName: "Test Player",
+        playerLicense: "license:abc",
+      },
+    }));
+    expect(dbMock.playerIdentifier.updateMany).toHaveBeenCalledWith({
+      where: { playerId: "player-1", isCurrent: true },
+      data: { isCurrent: false },
+    });
     expect(dbMock.playerIdentifier.upsert).toHaveBeenCalledTimes(identifiers.length);
   });
 
@@ -272,7 +296,8 @@ describe("schema validation rejects malformed payloads before any DB/Redis call"
       playerId: "player-banned",
       detectionType: "NoClip",
       appealDiscordUrl: "https://discord.gg/appeal",
-      player: { identifiers: [{ value: "hwid:cfx-token-123" }] },
+      identifiers: [{ value: "hwid:cfx-token-123" }],
+      identifierAliases: [],
     }]);
     const identifiers = [
       { type: "LICENSE", value: "license:new-account" },
@@ -293,7 +318,7 @@ describe("schema validation rejects malformed payloads before any DB/Redis call"
         },
       },
     });
-    expect(dbMock.playerIdentifier.upsert).toHaveBeenCalledWith({
+    expect(dbMock.playerIdentifier.upsert).toHaveBeenCalledWith(expect.objectContaining({
       where: {
         playerId_type_value: {
           playerId: "player-banned",
@@ -301,9 +326,14 @@ describe("schema validation rejects malformed payloads before any DB/Redis call"
           value: "license:new-account",
         },
       },
-      create: { playerId: "player-banned", type: "LICENSE", value: "license:new-account" },
-      update: {},
-    });
+      create: expect.objectContaining({
+        playerId: "player-banned",
+        type: "LICENSE",
+        value: "license:new-account",
+      }),
+      update: expect.objectContaining({ seenCount: { increment: 1 } }),
+    }));
+    expect(dbMock.banIdentifierAlias.upsert).toHaveBeenCalledTimes(identifiers.length);
   });
 
   it("does not treat one client-controlled fingerprint as a ban-evasion match", async () => {
@@ -312,7 +342,8 @@ describe("schema validation rejects malformed payloads before any DB/Redis call"
       playerId: "player-banned",
       detectionType: "NoClip",
       appealDiscordUrl: null,
-      player: { identifiers: [{ value: `fid:${"a".repeat(64)}` }] },
+      identifiers: [{ value: `fid:${"a".repeat(64)}` }],
+      identifierAliases: [],
     }]);
     const result = await handlePlayers(fakeLicense, {
       players: [{
@@ -326,6 +357,38 @@ describe("schema validation rejects malformed payloads before any DB/Redis call"
     expect(dbMock.playerIdentifier.upsert).toHaveBeenCalledTimes(1);
   });
 
+  it("persists confirmed evasion aliases but excludes IP when BanIpAddress is disabled", async () => {
+    dbMock.ban.findMany.mockResolvedValueOnce([{
+      id: "ban-old",
+      playerId: "player-banned",
+      detectionType: "NoClip",
+      appealDiscordUrl: null,
+      identifiers: [{ value: "license:matched" }],
+      identifierAliases: [],
+    }]);
+    const license = {
+      ...fakeLicense,
+      settings: { BanIpAddress: false },
+    } as unknown as License;
+
+    const result = await handlePlayers(license, {
+      players: [{
+        playerLicense: "license:matched",
+        playerName: "Reconnected",
+        identifiers: [
+          { type: "LICENSE", value: "license:matched" },
+          { type: "IP", value: "ip:203.0.113.50" },
+        ],
+      }],
+    });
+
+    expect(result).toMatchObject({ ok: true, data: { banMatch: { banId: "ban-old" } } });
+    expect(dbMock.banIdentifierAlias.upsert).toHaveBeenCalledTimes(1);
+    expect(dbMock.banIdentifierAlias.upsert).toHaveBeenCalledWith(expect.objectContaining({
+      create: expect.objectContaining({ type: "LICENSE", value: "license:matched" }),
+    }));
+  });
+
   it("requires two supplementary client identifiers to match the same active ban", async () => {
     const fingerprint = `fid:${"a".repeat(64)}`;
     const storageId = `sid:${"b".repeat(64)}`;
@@ -334,7 +397,8 @@ describe("schema validation rejects malformed payloads before any DB/Redis call"
       playerId: "player-banned",
       detectionType: "NoClip",
       appealDiscordUrl: null,
-      player: { identifiers: [{ value: fingerprint }, { value: storageId }] },
+      identifiers: [{ value: fingerprint }, { value: storageId }],
+      identifierAliases: [],
     }]);
     const identifiers = [
       { type: "HWID", value: fingerprint },
@@ -490,6 +554,9 @@ describe("handlePlayerState — trusted optional fields (speed/weapon/ammo/vehic
     expect(publishLicenseEventMock).toHaveBeenCalledWith("lic-1", "player:joined", {
       player: validPlayer,
     });
+    expect(dbMock.playerSession.create).toHaveBeenCalledWith({
+      data: { licenseId: "lic-1", playerId: "player-1" },
+    });
   });
 
   it("does not emit a duplicate join when the player already existed in the previous live snapshot", async () => {
@@ -502,10 +569,15 @@ describe("handlePlayerState — trusted optional fields (speed/weapon/ammo/vehic
     expect(publishLicenseEventMock).toHaveBeenCalledWith("lic-1", "players:live", {
       players: [validPlayer],
     });
+    expect(dbMock.playerSession.create).not.toHaveBeenCalled();
   });
 
   it("emits player:left with the last trusted snapshot when a player disappears", async () => {
     redisMock.get.mockResolvedValueOnce(JSON.stringify([validPlayer]));
+    dbMock.playerSession.findFirst.mockResolvedValueOnce({
+      id: "session-1",
+      joinedAt: new Date(Date.now() - 30_000),
+    });
 
     const result = await handlePlayerState(fakeLicense, { players: [] });
 
@@ -515,6 +587,18 @@ describe("handlePlayerState — trusted optional fields (speed/weapon/ammo/vehic
     });
     expect(publishLicenseEventMock).toHaveBeenCalledWith("lic-1", "player:left", {
       player: validPlayer,
+    });
+    expect(dbMock.playerSession.updateMany).toHaveBeenCalledWith({
+      where: { id: "session-1", leftAt: null },
+      data: {
+        leftAt: expect.any(Date),
+        durationSeconds: expect.any(Number),
+        dropReason: "LEFT_SERVER",
+      },
+    });
+    expect(dbMock.player.update).toHaveBeenCalledWith({
+      where: { id: "player-1" },
+      data: { playTimeSeconds: { increment: expect.any(Number) } },
     });
   });
 
@@ -549,29 +633,44 @@ describe("success paths — published event shape", () => {
       detectionType: "speed",
       ruleVersion: "0.1.0",
       evidenceHash: "a".repeat(64),
+      expiresAtUnix: 1_800_000_000,
+      banIdentifiers: [
+        { type: "LICENSE", value: "license:abc" },
+        { type: "HWID", value: "hwid:token-123" },
+      ],
     };
 
     const result = await handleBan(fakeLicense, payload);
 
     expect(dbMock.player.upsert).toHaveBeenCalledTimes(1);
-    expect(dbMock.player.upsert).toHaveBeenCalledWith(
-      expect.objectContaining({
-        create: expect.objectContaining({ identifiers: { create: payload.identifiers } }),
-      })
-    );
+    expect(dbMock.player.upsert).toHaveBeenCalledWith(expect.objectContaining({
+      create: {
+        licenseId: "lic-1",
+        playerName: "Cheatzor",
+        playerLicense: "license:abc",
+      },
+    }));
     expect(dbMock.ban.create).toHaveBeenCalledTimes(1);
     expect(dbMock.playerIdentifier.upsert).toHaveBeenCalledTimes(payload.identifiers.length);
-    expect(dbMock.playerIdentifier.upsert).toHaveBeenCalledWith({
+    expect(dbMock.playerIdentifier.upsert).toHaveBeenCalledWith(expect.objectContaining({
       where: { playerId_type_value: { playerId: "player-1", type: "HWID", value: "hwid:token-123" } },
-      create: { playerId: "player-1", type: "HWID", value: "hwid:token-123" },
-      update: {},
-    });
+      create: expect.objectContaining({
+        playerId: "player-1",
+        type: "HWID",
+        value: "hwid:token-123",
+      }),
+      update: expect.objectContaining({ seenCount: { increment: 1 } }),
+    }));
     expect(dbMock.ban.create).toHaveBeenCalledWith(
       expect.objectContaining({
         data: expect.objectContaining({
           ruleVersion: "0.1.0",
           evidenceHash: "a".repeat(64),
+          expiresAt: new Date(1_800_000_000 * 1000),
           appealDiscordUrl: "https://discord.gg/wails-test",
+          identifiers: {
+            create: payload.banIdentifiers,
+          },
         }),
       })
     );
@@ -709,16 +808,27 @@ describe("handleGetBans", () => {
         appealDiscordUrl: "https://discord.gg/wails-test",
         player: {
           playerLicense: "license:abc",
-          identifiers: [
-            { type: "STEAM", value: "steam:123" },
-            { type: "DISCORD", value: "discord:456" },
-          ],
         },
+        identifiers: [
+          { type: "STEAM", value: "steam:123" },
+          { type: "DISCORD", value: "discord:456" },
+        ],
+        identifierAliases: [
+          { type: "LICENSE2", value: "license2:alias" },
+        ],
       },
     ]);
 
     const result = await handleGetBans(fakeLicense);
 
+    expect(dbMock.ban.findMany).toHaveBeenCalledWith({
+      where: {
+        licenseId: "lic-1",
+        revokedAt: null,
+        OR: [{ expiresAt: null }, { expiresAt: { gt: expect.any(Date) } }],
+      },
+      include: { player: true, identifiers: true, identifierAliases: true },
+    });
     expect(result).toEqual({
       ok: true,
       data: [
@@ -728,6 +838,7 @@ describe("handleGetBans", () => {
           identifiers: [
             { type: "STEAM", value: "steam:123" },
             { type: "DISCORD", value: "discord:456" },
+            { type: "LICENSE2", value: "license2:alias" },
           ],
           reason: "Speed exceeded max by 340%",
           detectionType: "SpeedHack",

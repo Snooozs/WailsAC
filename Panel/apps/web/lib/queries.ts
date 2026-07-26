@@ -37,6 +37,13 @@ export function useServerMetrics(licenseId: string) {
   return useQuery({ queryKey: ["server-metrics", licenseId], queryFn: () => api.getServerMetrics(licenseId) });
 }
 
+export function useServerAuditEvents(licenseId: string) {
+  return useQuery({
+    queryKey: ["server-audit-events", licenseId],
+    queryFn: () => api.getServerAuditEvents(licenseId),
+  });
+}
+
 export function useServerHealth(licenseId: string) {
   return useQuery({ queryKey: ["server-health", licenseId], queryFn: () => api.getServerHealth(licenseId) });
 }

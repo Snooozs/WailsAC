@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { toRuntimeLicenseSettings } from "@wails/types";
 
 import {
   defaultLicenseSettings,
@@ -22,5 +23,26 @@ describe("license settings", () => {
         AntiVPN: true,
       })
     ).not.toHaveProperty("MaxThreatScore");
+  });
+
+  it("only exposes validated non-secret settings to the FXServer runtime", () => {
+    expect(
+      toRuntimeLicenseSettings({
+        BanDuration: 12.9,
+        BanMessage: "  Banned  ",
+        MainWebhook: "https://discord.com/api/webhooks/123/secret",
+        UnknownFutureSetting: true,
+        IgnoredScripts: [" safe_resource ", 42, "x".repeat(200)],
+      })
+    ).toMatchObject({
+      BanDuration: 12,
+      BanMessage: "Banned",
+      IgnoredScripts: ["safe_resource", "x".repeat(128)],
+    });
+    expect(
+      toRuntimeLicenseSettings({
+        MainWebhook: "https://discord.com/api/webhooks/123/secret",
+      })
+    ).not.toHaveProperty("MainWebhook");
   });
 });

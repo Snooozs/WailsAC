@@ -405,6 +405,27 @@ Panel durch. Die eine ehrliche Grenze bleibt bestehen und ist nicht lösbar: rei
 replizierter Zustand (z.B. `GetGameplayCamRot`, wofür der
 Server naturgemäß kein Äquivalent hat) hat keinen server-autoritativen Gegencheck.
 
+**Persistenz-/Integrations-Härtung (2026-07-26):**
+- `License.settings` wird bei Auth und Hot-Updates als strikt gesäubertes
+  `RuntimeLicenseSettings` an die Resource übertragen. Webhook-URLs und sonstige Secrets gehören
+  nie in diesen Transport.
+- Aktiver Ban-Status wird ausschließlich aus `Ban.revokedAt`/`Ban.expiresAt` abgeleitet; es gibt
+  kein driftendes `Player.isBanned` mehr. Spieler-Spielzeit stammt aus dauerhaften
+  `PlayerSession`-Join/Leave-Datensätzen, Identifier führen First-/Last-Seen/Count/Current-Historie.
+- `BanIdentifier` ist der unveränderliche Identifier-Receipt zum Ban-Zeitpunkt.
+  `BanIdentifierAlias` erweitert Enforcement nur nach einem bestätigten Ban-Match, ohne den
+  Original-Receipt umzuschreiben. `BanIpAddress=false` gilt für beide Enforcement-Mengen, die
+  reine Player-Historie darf die IP trotzdem speichern.
+- Ingress markiert einen Server beim Socket-Close sofort offline; ein verteilter Maintenance-Job
+  (Redis-Lock) repariert Heartbeat-Stale-State nach 45 Sekunden, schließt offene Sessions, schreibt
+  stündliche `ServerMetrics`/`GlobalStats` und rotiert Metriken nach 90 Tagen.
+- `AuditEvent` ist ein append-only Ledger ohne Foreign Keys (Account-/Lizenz-Löschung darf Historie
+  nicht mitlöschen). Panel-Mutationen sowie Ban/Unban/Join/Leave/Anti-Crack-Events werden mit
+  redigierten Secret-Feldern persistiert.
+- Server-only Resource-Exports: `BanPlayer`, `IsPlayerBanned`, `GetTrustedPlayerState`, `WailsLog`.
+  Sie öffnen keine Client-Events; `BanPlayer` delegiert ausschließlich an die zentrale
+  `reportAndBanPlayer`-Pipeline.
+
 ## Architektur-Prinzipien für den Rewrite
 
 1. **Client/Server-Trennung strikt einhalten.** Der Client detektiert und meldet, der Server

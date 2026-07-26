@@ -15,7 +15,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { useSession } from "@/lib/auth-client";
 import { formatDate, formatPlaytime, formatRelative } from "@/lib/format";
-import { useLicense, useLogs, usePlayers, useServerDevLogs, useServerHealth, useServerInfo } from "@/lib/queries";
+import { useLicense, useLogs, usePlayers, useServerAuditEvents, useServerDevLogs, useServerHealth, useServerInfo } from "@/lib/queries";
 
 type DevLogScope = "SERVER" | "PLAYER";
 
@@ -149,12 +149,14 @@ function ServerLogs({ serverId }: { serverId: string }) {
 
 function Activity({ serverId }: { serverId: string }) {
   const { data: players, isLoading } = usePlayers(serverId);
+  const { data: auditEvents, isLoading: auditLoading } = useServerAuditEvents(serverId);
 
-  if (isLoading) return <Skeleton className="h-96 w-full" />;
+  if (isLoading || auditLoading) return <Skeleton className="h-96 w-full" />;
 
   return (
-    <Card className="p-0">
-      <CardContent className="p-0">
+    <div className="space-y-4">
+      <Card className="p-0">
+        <CardContent className="p-0">
         <div className="flex items-center justify-between border-b px-4 py-3">
           <div>
             <p className="font-medium">Player activity</p>
@@ -196,8 +198,37 @@ function Activity({ serverId }: { serverId: string }) {
             )}
           </TableBody>
         </Table>
-      </CardContent>
-    </Card>
+        </CardContent>
+      </Card>
+      <Card className="p-0">
+        <CardContent className="p-0">
+          <div className="border-b px-4 py-3">
+            <p className="font-medium">Security and administration activity</p>
+            <p className="text-xs text-muted-foreground">Append-only Panel and ingress audit trail.</p>
+          </div>
+          <div className="divide-y">
+            {auditEvents?.map((event) => (
+              <div key={event.id} className="flex flex-wrap items-center justify-between gap-3 px-4 py-3">
+                <div>
+                  <p className="text-sm font-medium">{event.action}</p>
+                  <p className="text-xs text-muted-foreground">
+                    {event.actorName ?? event.source}
+                    {event.targetId ? ` · ${event.targetId}` : ""}
+                  </p>
+                </div>
+                <div className="text-right text-xs text-muted-foreground">
+                  {event.statusCode !== null && <p>HTTP {event.statusCode}</p>}
+                  <p>{formatDate(event.createdAt)}</p>
+                </div>
+              </div>
+            ))}
+            {auditEvents?.length === 0 && (
+              <p className="p-8 text-center text-sm text-muted-foreground">No audit events recorded yet.</p>
+            )}
+          </div>
+        </CardContent>
+      </Card>
+    </div>
   );
 }
 

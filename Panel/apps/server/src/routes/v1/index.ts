@@ -40,7 +40,7 @@ v1Router.get("/stats", async (_req, res) => {
   // page (routes/public.ts), not a per-customer figure.
   const [onlineServers, playerAgg, totalServers, bansToday] = await Promise.all([
     db.serverInfo.count({ where: { isOnline: true } }),
-    db.serverInfo.aggregate({ _sum: { playerCount: true } }),
+    db.serverInfo.aggregate({ _sum: { playerCount: true }, where: { isOnline: true } }),
     db.license.count({ where: { isBanned: false, OR: [{ expiresAt: null }, { expiresAt: { gt: new Date() } }] } }),
     db.ban.count({ where: { bannedAt: { gte: new Date(Date.now() - 86_400_000) } } }),
   ]);
@@ -56,9 +56,14 @@ v1Router.get("/stats", async (_req, res) => {
 
 v1Router.get("/bans/recent", async (req, res) => {
   const limit = Math.min(Number(req.query.limit) || 20, 100);
+  const now = new Date();
   const bans = await db.ban.findMany({
-    where: { licenseId: req.apiKey!.licenseId, revokedAt: null },
-    include: { player: { include: { identifiers: true } } },
+    where: {
+      licenseId: req.apiKey!.licenseId,
+      revokedAt: null,
+      OR: [{ expiresAt: null }, { expiresAt: { gt: now } }],
+    },
+    include: { player: true, identifiers: true },
     orderBy: { bannedAt: "desc" },
     take: limit,
   });
@@ -72,17 +77,21 @@ const banSearchSchema = z.object({ q: z.string().min(1).max(100) });
 v1Router.get("/bans/search", async (req, res) => {
   const parsed = banSearchSchema.safeParse(req.query);
   if (!parsed.success) return res.status(400).json({ error: "invalid_query", code: "INVALID_QUERY" });
+  const now = new Date();
 
   const bans = await db.ban.findMany({
     where: {
       licenseId: req.apiKey!.licenseId,
       revokedAt: null,
-      OR: [
-        { reason: { contains: parsed.data.q, mode: "insensitive" } },
-        { player: { playerName: { contains: parsed.data.q, mode: "insensitive" } } },
+      AND: [
+        { OR: [{ expiresAt: null }, { expiresAt: { gt: now } }] },
+        { OR: [
+          { reason: { contains: parsed.data.q, mode: "insensitive" } },
+          { player: { playerName: { contains: parsed.data.q, mode: "insensitive" } } },
+        ] },
       ],
     },
-    include: { player: { include: { identifiers: true } } },
+    include: { player: true, identifiers: true },
     orderBy: { bannedAt: "desc" },
     take: 50,
   });
@@ -94,16 +103,24 @@ v1Router.get("/player/search", async (req, res) => {
   const parsed = banSearchSchema.safeParse(req.query);
   if (!parsed.success) return res.status(400).json({ error: "invalid_query", code: "INVALID_QUERY" });
 
+  const now = new Date();
   const players = await db.player.findMany({
     where: { licenseId: req.apiKey!.licenseId, playerName: { contains: parsed.data.q, mode: "insensitive" } },
-    include: { identifiers: true },
+    include: {
+      identifiers: true,
+      bans: {
+        where: { revokedAt: null, OR: [{ expiresAt: null }, { expiresAt: { gt: now } }] },
+        select: { id: true },
+        take: 1,
+      },
+    },
     take: 50,
   });
   res.json(
     players.map((player) => ({
       id: player.id,
       playerName: player.playerName,
-      isBanned: player.isBanned,
+      isBanned: player.bans.length > 0,
       identifiers: player.identifiers.map((identifier) => ({ type: identifier.type, value: identifier.value })),
     }))
   );

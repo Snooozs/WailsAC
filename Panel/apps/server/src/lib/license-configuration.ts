@@ -1,4 +1,8 @@
-import type { LicenseConfiguration, LicenseSettings } from "@wails/types";
+import {
+  RUNTIME_LICENSE_SETTINGS_DEFAULTS,
+  type LicenseConfiguration,
+  type LicenseSettings,
+} from "@wails/types";
 
 /**
  * Authoritative configuration written when a license is created. These values intentionally
@@ -48,27 +52,11 @@ const SETTINGS_DEFAULTS: Readonly<LicenseSettings> = Object.freeze({
   ConnectionsWebhook: "",
   CommunityLogsWebhook: "",
   AntiCrackWebhook: "",
-  EnableBans: true,
-  DisableBypassesForAdmins: false,
   EnableScreenShots: true,
   EnableGameplayRecord: true,
-  BanDuration: 0,
-  BanIpAddress: false,
-  BanMessage: "You have been banned from this server.",
   LogUnbansToDiscord: false,
   LogConnectionsToDiscord: false,
-  LogConnectionsToConsole: true,
-  LogOnConnect: true,
-  LogOnDisconnect: true,
-  AntiVPN: false,
-  AntiXSSInjections: true,
-  AntiConnectionDupe: true,
-  RequireDiscord: false,
-  RequireAlphanumericName: false,
-  EnableAntiBackdoors: true,
-  StopServerWhenDetected: false,
-  CommandPrefix: "!",
-  IgnoredScripts: [],
+  ...RUNTIME_LICENSE_SETTINGS_DEFAULTS,
 });
 
 export function defaultLicenseSettings(): LicenseSettings {

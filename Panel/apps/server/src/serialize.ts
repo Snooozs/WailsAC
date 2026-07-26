@@ -1,5 +1,6 @@
 import type {
   Ban as DbBan,
+  BanIdentifier as DbBanIdentifier,
   License as DbLicense,
   Member as DbMember,
   Player as DbPlayer,
@@ -74,18 +75,25 @@ export function serializeServerMetric(metric: DbServerMetrics): ServerMetricPoin
 }
 
 export function serializePlayer(
-  player: DbPlayer & { identifiers: DbPlayerIdentifier[] }
+  player: DbPlayer & { identifiers: DbPlayerIdentifier[]; bans: Pick<DbBan, "id">[] }
 ): Player {
   return {
     id: player.id,
     licenseId: player.licenseId,
     playerName: player.playerName,
     playerLicense: player.playerLicense,
-    identifiers: player.identifiers.map((i) => ({ type: i.type, value: i.value })),
+    identifiers: player.identifiers.map((i) => ({
+      type: i.type,
+      value: i.value,
+      firstSeenAt: i.firstSeenAt.toISOString(),
+      lastSeenAt: i.lastSeenAt.toISOString(),
+      seenCount: i.seenCount,
+      isCurrent: i.isCurrent,
+    })),
     firstJoin: player.firstJoin.toISOString(),
     lastJoin: player.lastJoin.toISOString(),
-    playTimeMinutes: player.playTimeMinutes,
-    isBanned: player.isBanned,
+    playTimeMinutes: Math.floor(player.playTimeSeconds / 60),
+    isBanned: player.bans.length > 0,
   };
 }
 
@@ -96,7 +104,7 @@ export function serializePlayer(
  * notes) to every license member. `detectionType` (the category) is never gated.
  */
 export function serializeBan(
-  ban: DbBan & { player: DbPlayer & { identifiers: DbPlayerIdentifier[] } },
+  ban: DbBan & { player: DbPlayer; identifiers: DbBanIdentifier[] },
   canSeeReason: boolean
 ): Ban {
   return {
@@ -115,7 +123,7 @@ export function serializeBan(
     bannedBy: ban.bannedBy,
     revokedAt: ban.revokedAt?.toISOString() ?? null,
     revokedBy: ban.revokedBy,
-    identifiers: ban.player.identifiers.map((i) => ({ type: i.type, value: i.value })),
+    identifiers: ban.identifiers.map((i) => ({ type: i.type, value: i.value })),
   };
 }
 

@@ -33,6 +33,24 @@ adminRouter.get("/admin/system-metrics", async (_req, res) => {
   res.json(await getSystemMetrics());
 });
 
+adminRouter.get("/admin/servers/:licenseId/audit-events", async (req, res) => {
+  const license = await db.license.findUnique({
+    where: { id: req.params.licenseId },
+    select: { id: true },
+  });
+  if (!license) return res.status(404).json({ error: "not_found" });
+
+  const events = await db.auditEvent.findMany({
+    where: { licenseId: license.id },
+    orderBy: { createdAt: "desc" },
+    take: 250,
+  });
+  res.json(events.map((event) => ({
+    ...event,
+    createdAt: event.createdAt.toISOString(),
+  })));
+});
+
 // Server-health aggregate (Panel-computed, nothing new stored): joins every ServerInfo row with
 // its License for a display name, compares each reported `version` against the latest uploaded
 // Version once, and reduces `health` (the open self-check map from healthReport, see

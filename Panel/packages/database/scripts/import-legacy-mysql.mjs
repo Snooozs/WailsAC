@@ -138,13 +138,10 @@ const normalizedPlayers = payload.players.filter((player) => licenseIds.has(play
   playerLicense: player.playerLicense,
   firstJoin: date(player.firstJoin),
   lastJoin: date(player.lastJoin),
-  playTimeMinutes: Number(player.playTime || 0),
-  isBanned: false,
+  playTimeSeconds: Number(player.playTime || 0) * 60,
 }));
 const playerIds = new Set(normalizedPlayers.map((player) => player.id));
 const normalizedBans = payload.bans.filter((ban) => licenseIds.has(ban.licenseId) && playerIds.has(ban.playerId));
-const bansByPlayer = new Map(normalizedBans.map((ban) => [ban.playerId, ban]));
-for (const player of normalizedPlayers) player.isBanned = bansByPlayer.has(player.id);
 const identifiers = [];
 const identifierKeys = new Set();
 function addIdentifier(playerId, candidate) {
@@ -166,6 +163,30 @@ for (const ban of normalizedBans) {
     addIdentifier(ban.playerId, type ? { type, value: identifier.value } : null);
   }
 }
+const banIdentifiers = normalizedBans.flatMap((ban) => {
+  const explicit = (ban.identifiers || [])
+    .map((identifier) => {
+      const type = identifierType(identifier.type);
+      return type ? { type, value: identifier.value } : null;
+    })
+    .filter(Boolean);
+  const snapshot = explicit.length > 0
+    ? explicit
+    : identifiers.filter((identifier) => identifier.playerId === ban.playerId);
+  const seen = new Set();
+  return snapshot.filter((identifier) => {
+    const key = `${identifier.type}\0${identifier.value}`;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  }).map((identifier, index) => ({
+    id: `legacy-ban-identifier-${ban.id}-${index}`,
+    banId: ban.id,
+    type: identifier.type,
+    value: identifier.value,
+    capturedAt: date(ban.bannedAt),
+  }));
+});
 
 await db.$transaction(async (tx) => {
   await createMany(tx, "user", normalizedUsers);
@@ -223,6 +244,7 @@ await db.$transaction(async (tx) => {
     bannedAt: date(ban.bannedAt),
     expiresAt: date(ban.expiresAt) || null,
   })));
+  await createMany(tx, "banIdentifier", banIdentifiers);
   await createMany(tx, "serverInfo", payload.serverInfos.filter((info) => licenseIds.has(info.licenseId)).map((info) => ({
     licenseId: info.licenseId,
     isOnline: Boolean(info.isOnline),

@@ -14,11 +14,16 @@ export const bansRouter = Router();
 bansRouter.get("/licenses/:id/bans", async (req, res) => {
   const license = await getLicenseForPermission(req.params.id, req.user!, "MANAGE_BANS");
   if (!license) return res.status(404).json({ error: "not_found" });
+  const now = new Date();
   const bans = await db.ban.findMany({
     // Revocation is deliberately a soft delete so the historical ban remains in the DB,
     // but the active Bans view must never show a player as banned after an unban.
-    where: { licenseId: license.id, revokedAt: null },
-    include: { player: { include: { identifiers: true } } },
+    where: {
+      licenseId: license.id,
+      revokedAt: null,
+      OR: [{ expiresAt: null }, { expiresAt: { gt: now } }],
+    },
+    include: { player: true, identifiers: true },
     orderBy: { bannedAt: "desc" },
   });
   // MANAGE_BANS alone only grants category-level visibility; the free-text reason (detection
@@ -39,11 +44,13 @@ bansRouter.post("/licenses/:id/bans", async (req, res) => {
   const parsed = createBanSchema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: "invalid_body", details: parsed.error.flatten() });
 
-  const player = await db.player.findFirst({ where: { id: parsed.data.playerId, licenseId: license.id } });
+  const player = await db.player.findFirst({
+    where: { id: parsed.data.playerId, licenseId: license.id },
+    include: { identifiers: true },
+  });
   if (!player) return res.status(404).json({ error: "player_not_found" });
 
   const ban = await db.$transaction(async (tx) => {
-    await tx.player.update({ where: { id: player.id }, data: { isBanned: true } });
     return tx.ban.create({
       data: {
         licenseId: license.id,
@@ -52,8 +59,11 @@ bansRouter.post("/licenses/:id/bans", async (req, res) => {
         detectionType: "Manuell",
         appealDiscordUrl: license.appealDiscordUrl,
         bannedBy: req.user!.username,
+        identifiers: {
+          create: player.identifiers.map(({ type, value }) => ({ type, value })),
+        },
       },
-      include: { player: { include: { identifiers: true } } },
+      include: { player: true, identifiers: true },
     });
   });
 
@@ -87,7 +97,6 @@ bansRouter.delete("/bans/:id", async (req, res) => {
 
   await db.$transaction(async (tx) => {
     await tx.ban.update({ where: { id: ban.id }, data: { revokedAt: new Date(), revokedBy: req.user!.username } });
-    await tx.player.update({ where: { id: ban.playerId }, data: { isBanned: false } });
   });
 
   publishLicenseEvent(ban.licenseId, "ban:deleted", { banId: ban.id });

@@ -1,5 +1,6 @@
 import type {
   ApiKey,
+  AuditEvent,
   Ban,
   ChatMessage,
   Coupon,
@@ -107,6 +108,10 @@ export async function getServerInfo(licenseId: string): Promise<ServerInfo | nul
 
 export async function getServerMetrics(licenseId: string): Promise<ServerMetricPoint[]> {
   return request(`/licenses/${licenseId}/metrics`);
+}
+
+export async function getServerAuditEvents(licenseId: string): Promise<AuditEvent[]> {
+  return request(`/admin/servers/${licenseId}/audit-events`);
 }
 
 // Health/self-check status (see Wails/CLAUDE.md's invoker/anti-tamper reporting) — not part of

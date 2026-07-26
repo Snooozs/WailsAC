@@ -3,6 +3,10 @@ export type IdentifierType = "STEAM" | "DISCORD" | "LICENSE" | "LICENSE2" | "FIV
 export type Identifier = {
   type: IdentifierType;
   value: string;
+  firstSeenAt?: string;
+  lastSeenAt?: string;
+  seenCount?: number;
+  isCurrent?: boolean;
 };
 
 export type LicenseType = "TRIAL" | "BASIC" | "PRO" | "BUSINESS" | "ENTERPRISE" | "LIFETIME";
@@ -125,6 +129,22 @@ export type ServerLog = {
   // see serializeLog in apps/server/src/serialize.ts. info/warning are never redacted.
   message: string;
   playerName: string | null;
+  createdAt: string;
+};
+
+export type AuditEvent = {
+  id: string;
+  source: string;
+  action: string;
+  actorId: string | null;
+  actorName: string | null;
+  licenseId: string | null;
+  targetType: string | null;
+  targetId: string | null;
+  statusCode: number | null;
+  ipAddress: string | null;
+  userAgent: string | null;
+  metadata: unknown;
   createdAt: string;
 };
 
@@ -362,6 +382,90 @@ export type LicenseConfiguration = Record<string, boolean>;
 export type LicenseSettingValue = boolean | number | string | string[] | null;
 export type LicenseSettings = Record<string, LicenseSettingValue>;
 
+/** Validated, non-secret settings that the FXServer resource is allowed to receive. Webhook URLs
+ * and Panel-only delivery flags deliberately stay out of this contract. Detection toggles remain
+ * in `LicenseConfiguration`; this object only carries infrastructure and connection policy. */
+export type RuntimeLicenseSettings = {
+  EnableBans: boolean;
+  DisableBypassesForAdmins: boolean;
+  BanDuration: number;
+  BanIpAddress: boolean;
+  BanMessage: string;
+  LogConnectionsToConsole: boolean;
+  LogOnConnect: boolean;
+  LogOnDisconnect: boolean;
+  AntiVPN: boolean;
+  AntiXSSInjections: boolean;
+  AntiConnectionDupe: boolean;
+  RequireDiscord: boolean;
+  RequireAlphanumericName: boolean;
+  EnableAntiBackdoors: boolean;
+  StopServerWhenDetected: boolean;
+  CommandPrefix: string;
+  IgnoredScripts: string[];
+};
+
+export const RUNTIME_LICENSE_SETTINGS_DEFAULTS: Readonly<RuntimeLicenseSettings> = Object.freeze({
+  EnableBans: true,
+  DisableBypassesForAdmins: false,
+  BanDuration: 0,
+  BanIpAddress: false,
+  BanMessage: "You have been banned from this server.",
+  LogConnectionsToConsole: true,
+  LogOnConnect: true,
+  LogOnDisconnect: true,
+  AntiVPN: false,
+  AntiXSSInjections: true,
+  AntiConnectionDupe: true,
+  RequireDiscord: false,
+  RequireAlphanumericName: false,
+  EnableAntiBackdoors: true,
+  StopServerWhenDetected: false,
+  CommandPrefix: "!",
+  IgnoredScripts: [],
+});
+
+/** Converts untrusted Prisma JSON into the bounded runtime contract. This is the only path used
+ * by auth and hot updates, so adding a Panel setting never accidentally exposes a webhook URL or
+ * another secret to the customer-controlled FXServer process. */
+export function toRuntimeLicenseSettings(settings: unknown): RuntimeLicenseSettings {
+  const input =
+    settings && typeof settings === "object" && !Array.isArray(settings)
+      ? settings as Record<string, unknown>
+      : {};
+  const result = { ...RUNTIME_LICENSE_SETTINGS_DEFAULTS } as Record<string, unknown>;
+
+  for (const [key, defaultValue] of Object.entries(RUNTIME_LICENSE_SETTINGS_DEFAULTS)) {
+    const value = input[key];
+    if (typeof defaultValue === "boolean") {
+      if (typeof value === "boolean") result[key] = value;
+      continue;
+    }
+    if (typeof defaultValue === "number") {
+      if (typeof value === "number" && Number.isFinite(value)) {
+        result[key] = Math.min(36_500, Math.max(0, Math.trunc(value)));
+      }
+      continue;
+    }
+    if (typeof defaultValue === "string") {
+      if (typeof value !== "string") continue;
+      const maxLength = key === "BanMessage" ? 512 : 16;
+      const bounded = value.trim().slice(0, maxLength);
+      if (bounded) result[key] = bounded;
+      continue;
+    }
+    if (Array.isArray(defaultValue) && Array.isArray(value)) {
+      result[key] = value
+        .filter((entry): entry is string => typeof entry === "string")
+        .map((entry) => entry.trim().slice(0, 128))
+        .filter(Boolean)
+        .slice(0, 256);
+    }
+  }
+
+  return result as RuntimeLicenseSettings;
+}
+
 // ---------------------------------------------------------------------------
 // Ingress-API payloads (contract for the future FiveM client, Wails/)
 // ---------------------------------------------------------------------------
@@ -373,6 +477,7 @@ export type IngressAuthRequest = {
 export type IngressAuthResponse = {
   serverName: string;
   configuration: LicenseConfiguration;
+  runtimeSettings: RuntimeLicenseSettings;
   gameplayProofEnabled: boolean;
   latestVersion: string;
 };
@@ -388,16 +493,21 @@ export type IngressPlayerUpsert = {
   playerLicense: string;
   playerName: string;
   identifiers: Identifier[];
-  playTimeMinutes: number;
+  /** @deprecated Accepted only for rolling compatibility; playtime is derived from sessions. */
+  playTimeMinutes?: number;
 };
 
 export type IngressBanReport = {
   playerLicense: string;
   playerName: string;
   identifiers: Identifier[];
+  banIdentifiers?: Identifier[];
   reason: string;
   detectionType: string;
   evidenceUrl?: string;
+  ruleVersion?: string;
+  evidenceHash?: string;
+  expiresAtUnix?: number;
 };
 
 export type IngressLogEntry = {

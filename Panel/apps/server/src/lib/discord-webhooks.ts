@@ -1,5 +1,5 @@
 import type { RequestHandler } from "express";
-import { db } from "@wails/database";
+import { db, type Prisma } from "@wails/database";
 import type { LicenseSettings } from "@wails/types";
 
 import { withLicenseSettingsDefaults } from "./license-configuration.js";
@@ -366,7 +366,7 @@ async function dispatchBanCreated(licenseId: string, data: Record<string, unknow
     banId
       ? db.ban.findUnique({
           where: { id: banId },
-          include: { player: { include: { identifiers: true } } },
+          include: { player: true, identifiers: true },
         })
       : null,
   ]);
@@ -387,7 +387,7 @@ async function dispatchBanDeleted(licenseId: string, data: Record<string, unknow
     licenseContext(licenseId),
     db.ban.findUnique({
       where: { id: data.banId },
-      include: { player: { include: { identifiers: true } } },
+      include: { player: true, identifiers: true },
     }),
   ]);
   if (!context || !ban) return;
@@ -401,7 +401,7 @@ async function dispatchBanDeleted(licenseId: string, data: Record<string, unknow
       { name: "Player ID", value: ban.playerId, inline: true },
       { name: "Ban ID", value: ban.id, inline: false },
       { name: "Original reason", value: ban.reason, inline: false },
-      { name: "Identifiers", value: identifiersText(ban.player.identifiers), inline: false },
+      { name: "Identifiers", value: identifiersText(ban.identifiers), inline: false },
       { name: "Revoked by", value: cleanText(ban.revokedBy), inline: true },
     ],
     timestamp: ban.revokedAt?.toISOString() ?? new Date().toISOString(),
@@ -481,7 +481,7 @@ async function dispatchPlayerConnection(
         value: value.position ? JSON.stringify(value.position) : "—",
         inline: false,
       },
-      { name: "Playtime", value: `${player?.playTimeMinutes ?? 0} minutes`, inline: true },
+      { name: "Playtime", value: `${Math.floor((player?.playTimeSeconds ?? 0) / 60)} minutes`, inline: true },
     ],
   };
   enqueueGlobalDiscordLog("players", message);
@@ -565,6 +565,31 @@ export async function observeLicenseDiscordEvent(
   const data = record(envelope.data);
   if (!data) return;
 
+  if (["ban:created", "ban:deleted", "player:joined", "player:left", "security:anti_crack"].includes(envelope.type)) {
+    const ban = record(data.ban);
+    const player = record(data.player);
+    const targetId =
+      (typeof data.banId === "string" && data.banId)
+      || (typeof ban?.id === "string" && ban.id)
+      || (typeof player?.license === "string" && player.license)
+      || null;
+    try {
+      await db.auditEvent.create({
+        data: {
+          source: "INGRESS",
+          action: envelope.type,
+          licenseId,
+          targetType: envelope.type.split(":")[0] ?? null,
+          targetId,
+          metadata: redactAuditValue(data) as Prisma.InputJsonValue,
+        },
+      });
+    } catch (error) {
+      // Audit durability must not suppress the existing realtime/Discord fan-out.
+      console.error("[audit] failed to persist ingress event", error);
+    }
+  }
+
   switch (envelope.type) {
     case "ban:created":
       await dispatchBanCreated(licenseId, data);
@@ -613,8 +638,42 @@ export const discordAuditMiddleware: RequestHandler = (req, res, next) => {
   const skipDedicatedChannel = /^\/api\/(?:tickets|chat)(?:\/|$)/.test(req.originalUrl);
 
   res.on("finish", () => {
-    if (!["POST", "PUT", "PATCH", "DELETE"].includes(method) || skipDedicatedChannel || !req.user) return;
+    if (!["POST", "PUT", "PATCH", "DELETE"].includes(method) || !req.user) return;
     const body = redactAuditValue(req.body);
+    const path = req.originalUrl.split("?")[0] ?? req.originalUrl;
+    const licenseMatch = /\/licenses\/([^/]+)/.exec(path);
+    let licenseId: string | null = null;
+    if (licenseMatch?.[1]) {
+      try {
+        licenseId = decodeURIComponent(licenseMatch[1]);
+      } catch {
+        licenseId = licenseMatch[1];
+      }
+    }
+    const pathParts = path.split("/").filter(Boolean);
+    void db.auditEvent.create({
+      data: {
+        source: "PANEL",
+        action: `${method} ${path}`,
+        actorId: req.user.id,
+        actorName: req.user.username,
+        licenseId,
+        targetType: pathParts[1] ?? null,
+        targetId: pathParts[2] ?? null,
+        statusCode: res.statusCode,
+        ipAddress: req.ip ?? null,
+        userAgent: req.get("user-agent")?.slice(0, 1000) ?? null,
+        metadata: {
+          body: body as Prisma.InputJsonValue,
+          query: redactAuditValue(req.query) as Prisma.InputJsonValue,
+          durationMs: Date.now() - startedAt,
+        },
+      },
+    }).catch((error) => {
+      console.error("[audit] failed to persist panel action", error);
+    });
+
+    if (skipDedicatedChannel) return;
     enqueueGlobalDiscordLog("admin", {
       title: "Panel action",
       color: res.statusCode >= 400 ? 0xdc2626 : 0x3b82f6,

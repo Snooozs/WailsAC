@@ -1,7 +1,12 @@
 import { Router } from "express";
 import { z } from "zod";
 import { db, Prisma } from "@wails/database";
-import { latestWailsVersion, type LicenseConfiguration, type LicenseSettings } from "@wails/types";
+import {
+  latestWailsVersion,
+  toRuntimeLicenseSettings,
+  type LicenseConfiguration,
+  type LicenseSettings,
+} from "@wails/types";
 import { getAccessibleLicenseWhere, getLicenseForPermission, getOwnedLicense } from "../lib/license-access.js";
 import { withLicenseConfigurationDefaults } from "../lib/license-configuration.js";
 import { computeHealthStatus } from "../lib/health-status.js";
@@ -89,11 +94,14 @@ licensesRouter.get("/licenses/:id/metrics", async (req, res) => {
   const license = await getOwnedLicense(req.params.id, req.user!);
   if (!license) return res.status(404).json({ error: "not_found" });
   const metrics = await db.serverMetrics.findMany({
-    where: { licenseId: license.id },
-    orderBy: { timestamp: "asc" },
-    take: 30,
+    where: {
+      licenseId: license.id,
+      timestamp: { gte: new Date(Date.now() - 30 * 86_400_000) },
+    },
+    orderBy: { timestamp: "desc" },
+    take: 30 * 24,
   });
-  res.json(metrics.map(serializeServerMetric));
+  res.json(metrics.reverse().map(serializeServerMetric));
 });
 
 // Plain IPv4/IPv6 address, no port — this is the source IP the ingress-api sees on incoming
@@ -227,6 +235,10 @@ licensesRouter.patch("/licenses/:id/settings", async (req, res) => {
   const settings = withLicenseSettingsDefaults(parsed.data as LicenseSettings);
   const updated = await db.license.update({ where: { id: license.id }, data: { settings } });
   invalidateLicenseWebhookCache(license.id);
+  publishDownstreamEvent(license.id, {
+    type: "configuration:update",
+    runtimeSettings: toRuntimeLicenseSettings(updated.settings),
+  });
   res.json(withLicenseSettingsDefaults((updated.settings ?? {}) as LicenseSettings));
 });
 
