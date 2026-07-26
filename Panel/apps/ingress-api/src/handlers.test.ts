@@ -246,6 +246,7 @@ describe("schema validation rejects malformed payloads before any DB/Redis call"
       { type: "LICENSE", value: "license:abc" },
       { type: "LICENSE2", value: "license2:def" },
       { type: "FIVEM", value: "fivem:789" },
+      { type: "HWID", value: "hwid:cfx-token-123" },
       { type: "IP", value: "ip:203.0.113.42" },
       { type: "XBL", value: "xbl:123" },
       { type: "LIVE", value: "live:456" },
@@ -263,6 +264,92 @@ describe("schema validation rejects malformed payloads before any DB/Redis call"
       })
     );
     expect(dbMock.playerIdentifier.upsert).toHaveBeenCalledTimes(identifiers.length);
+  });
+
+  it("returns an active-ban match for one server-provided Cfx identifier and attaches the new identity set", async () => {
+    dbMock.ban.findMany.mockResolvedValueOnce([{
+      id: "ban-old",
+      playerId: "player-banned",
+      detectionType: "NoClip",
+      appealDiscordUrl: "https://discord.gg/appeal",
+      player: { identifiers: [{ value: "hwid:cfx-token-123" }] },
+    }]);
+    const identifiers = [
+      { type: "LICENSE", value: "license:new-account" },
+      { type: "HWID", value: "hwid:cfx-token-123" },
+    ];
+
+    const result = await handlePlayers(fakeLicense, {
+      players: [{ playerLicense: "license:new-account", playerName: "Reconnected", identifiers }],
+    });
+
+    expect(result).toEqual({
+      ok: true,
+      data: {
+        banMatch: {
+          banId: "ban-old",
+          detectionType: "NoClip",
+          appealDiscordUrl: "https://discord.gg/appeal",
+        },
+      },
+    });
+    expect(dbMock.playerIdentifier.upsert).toHaveBeenCalledWith({
+      where: {
+        playerId_type_value: {
+          playerId: "player-banned",
+          type: "LICENSE",
+          value: "license:new-account",
+        },
+      },
+      create: { playerId: "player-banned", type: "LICENSE", value: "license:new-account" },
+      update: {},
+    });
+  });
+
+  it("does not treat one client-controlled fingerprint as a ban-evasion match", async () => {
+    dbMock.ban.findMany.mockResolvedValueOnce([{
+      id: "ban-old",
+      playerId: "player-banned",
+      detectionType: "NoClip",
+      appealDiscordUrl: null,
+      player: { identifiers: [{ value: `fid:${"a".repeat(64)}` }] },
+    }]);
+    const result = await handlePlayers(fakeLicense, {
+      players: [{
+        playerLicense: "license:new-account",
+        playerName: "Possible collision",
+        identifiers: [{ type: "HWID", value: `fid:${"a".repeat(64)}` }],
+      }],
+    });
+
+    expect(result).toEqual({ ok: true });
+    expect(dbMock.playerIdentifier.upsert).toHaveBeenCalledTimes(1);
+  });
+
+  it("requires two supplementary client identifiers to match the same active ban", async () => {
+    const fingerprint = `fid:${"a".repeat(64)}`;
+    const storageId = `sid:${"b".repeat(64)}`;
+    dbMock.ban.findMany.mockResolvedValueOnce([{
+      id: "ban-old",
+      playerId: "player-banned",
+      detectionType: "NoClip",
+      appealDiscordUrl: null,
+      player: { identifiers: [{ value: fingerprint }, { value: storageId }] },
+    }]);
+    const identifiers = [
+      { type: "HWID", value: fingerprint },
+      { type: "OTHER", value: storageId },
+    ];
+
+    const result = await handlePlayers(fakeLicense, {
+      players: [{ playerLicense: "license:new-account", playerName: "Spoofed", identifiers }],
+    });
+
+    expect(result).toMatchObject({
+      ok: true,
+      data: { banMatch: { banId: "ban-old", detectionType: "NoClip" } },
+    });
+    expect(dbMock.playerIdentifier.upsert).toHaveBeenCalledTimes(identifiers.length * 2);
   });
 
   it("handleHeartbeat rejects a non-boolean isOnline", async () => {
@@ -423,6 +510,7 @@ describe("success paths — published event shape", () => {
         { type: "LICENSE", value: "license:abc" },
         { type: "LICENSE2", value: "license2:def" },
         { type: "FIVEM", value: "fivem:789" },
+        { type: "HWID", value: "hwid:token-123" },
         { type: "IP", value: "ip:203.0.113.42" },
         { type: "XBL", value: "xbl:123" },
         { type: "LIVE", value: "live:456" },
@@ -443,6 +531,12 @@ describe("success paths — published event shape", () => {
       })
     );
     expect(dbMock.ban.create).toHaveBeenCalledTimes(1);
+    expect(dbMock.playerIdentifier.upsert).toHaveBeenCalledTimes(payload.identifiers.length);
+    expect(dbMock.playerIdentifier.upsert).toHaveBeenCalledWith({
+      where: { playerId_type_value: { playerId: "player-1", type: "HWID", value: "hwid:token-123" } },
+      create: { playerId: "player-1", type: "HWID", value: "hwid:token-123" },
+      update: {},
+    });
     expect(dbMock.ban.create).toHaveBeenCalledWith(
       expect.objectContaining({
         data: expect.objectContaining({

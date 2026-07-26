@@ -366,6 +366,47 @@ local IDENTIFIER_TYPE_MAP = {
     live = 'LIVE',
 }
 
+--- Returns every stable, server-provided identifier available for a connection.  `GetPlayerIdentifiers`
+--- alone does not include FiveM's hardware-related tokens, so using it as the sole ban cache key
+--- would let a player return after changing only the ordinary account identifiers.  Tokens are
+--- namespaced to avoid ever colliding with a regular FiveM identifier and are stored as HWID in
+--- the Panel. Supplementary browser/KVP fingerprints are included only after the authenticated
+--- NUI -> Lua -> encrypted live-state path has supplied and the server has strictly validated them.
+--- They never participate in the pre-connect decision and the ingress requires two of them to
+--- match the same active ban; a single client-controlled fingerprint is not sufficient.
+function Wails.GetPlayerSecurityIdentifiers(src, includeClientFingerprints)
+    local identifiers = {}
+    local seen = {}
+
+    local function append(identifierType, value)
+        if type(value) ~= 'string' or #value == 0 or seen[value] then return end
+        seen[value] = true
+        identifiers[#identifiers + 1] = { type = identifierType, value = value }
+    end
+
+    for _, value in ipairs(GetPlayerIdentifiers(src)) do
+        local identifierType = value:match('^([^:]+):')
+        identifierType = identifierType and identifierType:lower() or nil
+        append((identifierType and IDENTIFIER_TYPE_MAP[identifierType]) or 'OTHER', value)
+    end
+
+    local tokenCount = GetNumPlayerTokens(src)
+    for index = 0, tokenCount - 1 do
+        local token = GetPlayerToken(src, index)
+        if type(token) == 'string' and #token > 0 then
+            append('HWID', 'hwid:' .. token)
+        end
+    end
+
+    if includeClientFingerprints and clientLiveState[src] and type(clientLiveState[src].extraIdentifiers) == 'table' then
+        for _, identifier in ipairs(clientLiveState[src].extraIdentifiers) do
+            append(identifier.type, identifier.value)
+        end
+    end
+
+    return identifiers
+end
+
 -- Prevents duplicate concurrent ban pipelines for one player: [src] = true while a ban round-trip
 -- is in flight. This is what stops a flood of tamper/detection events from spawning dozens of
 -- parallel bans — it replaces the old shared rate-bucket that gated the tamper handlers (which a
@@ -972,6 +1013,8 @@ local function checkNativeShapes()
         { name = 'GetPlayers', func = GetPlayers, fivemNative = true },
         { name = 'GetPlayerName', func = GetPlayerName, fivemNative = true },
         { name = 'GetPlayerIdentifiers', func = GetPlayerIdentifiers, fivemNative = true },
+        { name = 'GetNumPlayerTokens', func = GetNumPlayerTokens, fivemNative = true },
+        { name = 'GetPlayerToken', func = GetPlayerToken, fivemNative = true },
         { name = 'LoadResourceFile', func = LoadResourceFile, fivemNative = true },
         { name = 'SaveResourceFile', func = SaveResourceFile, fivemNative = true },
         { name = 'GetCurrentResourceName', func = GetCurrentResourceName, fivemNative = true },
@@ -2082,6 +2125,62 @@ local function buildBanCardPayload(category, ban)
     return card
 end
 
+function Wails.SyncPlayerIdentifiers(src, includeClientFingerprints)
+    if not src or GetPlayerName(src) == nil or not ingress():wailsIsConnected() then return end
+    local playerLicense = GetPlayerIdentifierByType(src, 'license')
+    local playerName = GetPlayerName(src)
+    if type(playerLicense) ~= 'string' or #playerLicense == 0 or type(playerName) ~= 'string' or #playerName == 0 then
+        return
+    end
+
+    local identifiers = Wails.GetPlayerSecurityIdentifiers(src, includeClientFingerprints == true)
+    local roster = {
+        players = {
+            {
+                playerLicense = playerLicense,
+                playerName = playerName,
+                identifiers = identifiers,
+                playTimeMinutes = 0,
+            },
+        },
+    }
+
+    CreateThread(function()
+        local encoded, payload = pcall(json.encode, roster)
+        if not encoded then
+            logDev('player identifier sync encode failed for src=' .. tostring(src))
+            return
+        end
+        local result = callIngress(
+            function(playersJson, requestId)
+                ingress():wailsSyncPlayers(playersJson, requestId)
+            end,
+            10000,
+            payload
+        )
+        if not result.ok then
+            logDev('player identifier sync failed for src=' .. tostring(src) .. ': ' .. tostring(result.error or 'unknown error'))
+            return
+        end
+
+        local match = type(result.data) == 'table' and result.data.banMatch or nil
+        if type(match) ~= 'table' or type(match.detectionType) ~= 'string' then return end
+
+        local cacheEntry = {
+            category = match.detectionType,
+            banId = match.banId,
+            appealDiscordUrl = match.appealDiscordUrl,
+        }
+        for _, identifier in ipairs(identifiers) do
+            bannedIdentifiers[identifier.value] = cacheEntry
+        end
+        log(('^1BLOCKED BAN EVASION^7 %s ^8|^7 %s'):format(playerName, match.detectionType))
+        if GetPlayerName(src) ~= nil then
+            DropPlayer(src, ('Wails Anticheat: %s'):format(match.detectionType))
+        end
+    end)
+end
+
 -- Ban enforcement at the door: reject a connecting player whose any identifier is in the cached
 -- ban set, so a banned player can't simply rejoin. Uses the FiveM deferral flow (defer → Wait(0)
 -- → presentCard (best-effort rich UI) → done). The cache is primed at boot and refreshed
@@ -2100,7 +2199,8 @@ AddEventHandler('playerConnecting', function(name, setKickReason, deferrals)
         return
     end
 
-    for _, id in ipairs(GetPlayerIdentifiers(src)) do
+    for _, identifier in ipairs(Wails.GetPlayerSecurityIdentifiers(src)) do
+        local id = identifier.value
         -- bannedIdentifiers stores { category, banId, appealDiscordUrl }, never the full ban
         -- reason - see refreshBanList/reportAndBanPlayer. The banned player themselves is exactly
         -- who a cheat developer would read this screen as, so it deliberately never shows
@@ -2109,6 +2209,11 @@ AddEventHandler('playerConnecting', function(name, setKickReason, deferrals)
         if ban then
             local category = type(ban) == 'table' and ban.category or ban
             local fallbackText = ('[Wails Anticheat] You are banned from this server.\nReason: %s'):format(tostring(category))
+
+            -- Enrich legacy bans that were created before Cfx hardware tokens/all identifier types
+            -- were persisted. The roster payload is captured before deferrals.done disconnects the
+            -- player; ingress attaches the complete current set to this already-active ban.
+            Wails.SyncPlayerIdentifiers(src, false)
 
             local cardOk, card = pcall(buildBanCardPayload, category, type(ban) == 'table' and ban or nil)
             if cardOk then
@@ -2150,48 +2255,9 @@ AddEventHandler('playerJoining', function()
     if protectionGateOpen and ingress():wailsIsConnected() then
         sendClientInit(src, false)
 
-        -- Persist the full FiveM identifier set at join time, not only after a ban. This makes the
-        -- permanent player history and identifier lookup useful for every Wails-protected player.
-        local playerLicense = GetPlayerIdentifierByType(src, 'license')
-        local playerName = GetPlayerName(src)
-        if type(playerLicense) == 'string' and #playerLicense > 0 and type(playerName) == 'string' and #playerName > 0 then
-            local identifiers = {}
-            for _, identifier in ipairs(GetPlayerIdentifiers(src)) do
-                local identifierType = identifier:match('^([^:]+):')
-                identifierType = identifierType and identifierType:lower() or nil
-                identifiers[#identifiers + 1] = {
-                    type = (identifierType and IDENTIFIER_TYPE_MAP[identifierType]) or 'OTHER',
-                    value = identifier,
-                }
-            end
-            local roster = {
-                players = {
-                    {
-                        playerLicense = playerLicense,
-                        playerName = playerName,
-                        identifiers = identifiers,
-                        playTimeMinutes = 0,
-                    },
-                },
-            }
-            CreateThread(function()
-                local encoded, payload = pcall(json.encode, roster)
-                if not encoded then
-                    logDev('player identifier sync encode failed for src=' .. tostring(src))
-                    return
-                end
-                local result = callIngress(
-                    function(playersJson, requestId)
-                        ingress():wailsSyncPlayers(playersJson, requestId)
-                    end,
-                    10000,
-                    payload
-                )
-                if not result.ok then
-                    logDev('player identifier sync failed for src=' .. tostring(src) .. ': ' .. tostring(result.error or 'unknown error'))
-                end
-            end)
-        end
+        -- Persist every server-provided identifier immediately. The authenticated NUI/KVP
+        -- fingerprints arrive shortly afterwards over live_state and trigger one second sync.
+        Wails.SyncPlayerIdentifiers(src, false)
     else
         DropPlayer(src, '[Wails Anticheat] Server protection is temporarily unavailable. Please reconnect shortly.')
     end
@@ -2306,16 +2372,10 @@ local function reportAndBanPlayer(src, detectionType, reason, dropIfOffline)
     if banInProgress[src] then return end
     banInProgress[src] = true
 
-    local identifiers = {}
+    local identifiers = Wails.GetPlayerSecurityIdentifiers(src, true)
     local identifierValues = {}
-    for _, id in ipairs(GetPlayerIdentifiers(src)) do
-        identifierValues[#identifierValues + 1] = id
-        local idType = id:match('^([^:]+):')
-        idType = idType and idType:lower() or nil
-        -- Preserve every raw FiveM identifier. Known prefixes use an explicit Panel type; an
-        -- unknown/future prefix remains searchable and ban-relevant as OTHER instead of being
-        -- silently discarded during the report to ingress.
-        table.insert(identifiers, { type = (idType and IDENTIFIER_TYPE_MAP[idType]) or 'OTHER', value = id })
+    for _, identifier in ipairs(identifiers) do
+        identifierValues[#identifierValues + 1] = identifier.value
     end
 
     local playerName = GetPlayerName(src) or ('#' .. src)
@@ -3834,6 +3894,34 @@ local function sanitizeClientLiveState(data)
         end
         if next(vehicle) then state.vehicle = vehicle end
     end
+    if type(data.extraIdentifiers) == 'table' and #data.extraIdentifiers <= 3 then
+        local identifiers = {}
+        local seen = {}
+        for index = 1, #data.extraIdentifiers do
+            local candidate = data.extraIdentifiers[index]
+            local value = type(candidate) == 'table' and candidate.value or nil
+            local identifierType = type(candidate) == 'table' and candidate.type or nil
+            local valid = type(value) == 'string'
+                and not seen[value]
+                and (
+                    (identifierType == 'HWID' and #value == 68 and value:match('^fid:[0-9a-f]+$'))
+                    or (identifierType == 'OTHER' and #value == 68 and value:match('^sid:[0-9a-f]+$'))
+                    or (identifierType == 'OTHER' and #value == 69 and value:match('^sid2:[0-9a-f]+$'))
+                )
+            if not valid then
+                return nil
+            end
+            seen[value] = true
+            identifiers[#identifiers + 1] = { type = identifierType, value = value }
+        end
+        if #identifiers == 3 then
+            table.sort(identifiers, function(a, b) return a.value < b.value end)
+            state.extraIdentifiers = identifiers
+            local signatureParts = {}
+            for index = 1, #identifiers do signatureParts[index] = identifiers[index].value end
+            state.identifierSignature = table.concat(signatureParts, '|')
+        end
+    end
     return state
 end
 
@@ -3890,6 +3978,7 @@ local function handleSecureLiveState(src, data)
 
     local state = sanitizeClientLiveState(data)
     if state then
+        local previousIdentifierSignature = clientLiveState[src] and clientLiveState[src].identifierSignature or nil
         secureLiveStateCounters[src] = luaCounter
         clientLiveState[src] = state
         noteAcceptedLiveState(src, os.time() * 1000)
@@ -3898,6 +3987,9 @@ local function handleSecureLiveState(src, data)
         -- client-triggered event. The actual panel upload runs in a separate thread so ingress
         -- latency cannot delay live-state liveness accounting.
         flushPlayerDevLogForSource(src)
+        if state.identifierSignature and state.identifierSignature ~= previousIdentifierSignature then
+            Wails.SyncPlayerIdentifiers(src, true)
+        end
     end
 end
 secureMessageHandlers.live_state = handleSecureLiveState

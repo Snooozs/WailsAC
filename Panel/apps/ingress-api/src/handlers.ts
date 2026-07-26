@@ -118,11 +118,58 @@ const playerUpsertSchema = z.object({
 });
 const playersBatchSchema = z.object({ players: z.array(playerUpsertSchema).max(200) });
 
+function isClientFingerprint(value: string): boolean {
+  return /^(?:fid|sid|sid2):[0-9a-f]{64}$/.test(value);
+}
+
+async function findActiveBanIdentifierMatch(
+  licenseId: string,
+  identifiers: z.infer<typeof identifierSchema>[],
+) {
+  const values = [...new Set(identifiers.map((identifier) => identifier.value))];
+  if (values.length === 0) return null;
+
+  const candidates = await db.ban.findMany({
+    where: {
+      licenseId,
+      revokedAt: null,
+      OR: [{ expiresAt: null }, { expiresAt: { gt: new Date() } }],
+      player: { identifiers: { some: { value: { in: values } } } },
+    },
+    select: {
+      id: true,
+      playerId: true,
+      detectionType: true,
+      appealDiscordUrl: true,
+      player: {
+        select: {
+          identifiers: {
+            where: { value: { in: values } },
+            select: { value: true },
+          },
+        },
+      },
+    },
+  });
+
+  const serverValues = new Set(values.filter((value) => !isClientFingerprint(value)));
+  const clientValues = new Set(values.filter(isClientFingerprint));
+  for (const candidate of candidates) {
+    const matchedValues = new Set(candidate.player.identifiers.map((identifier) => identifier.value));
+    const serverMatch = [...serverValues].some((value) => matchedValues.has(value));
+    const clientMatchCount = [...clientValues].filter((value) => matchedValues.has(value)).length;
+    if (serverMatch || clientMatchCount >= 2) return candidate;
+  }
+  return null;
+}
+
 export async function handlePlayers(license: License, payload: unknown): Promise<HandlerResult> {
   const parsed = playersBatchSchema.safeParse(payload);
   if (!parsed.success) return { ok: false, error: "invalid_body" };
 
+  let banMatch: Awaited<ReturnType<typeof findActiveBanIdentifierMatch>> = null;
   for (const p of parsed.data.players) {
+    const matchedBan = await findActiveBanIdentifierMatch(license.id, p.identifiers);
     const player = await db.player.upsert({
       where: { licenseId_playerLicense: { licenseId: license.id, playerLicense: p.playerLicense } },
       create: {
@@ -146,9 +193,37 @@ export async function handlePlayers(license: License, payload: unknown): Promise
         update: {},
       });
     }
+
+    if (matchedBan) {
+      banMatch ??= matchedBan;
+      for (const identifier of p.identifiers) {
+        await db.playerIdentifier.upsert({
+          where: {
+            playerId_type_value: {
+              playerId: matchedBan.playerId,
+              type: identifier.type,
+              value: identifier.value,
+            },
+          },
+          create: { playerId: matchedBan.playerId, type: identifier.type, value: identifier.value },
+          update: {},
+        });
+      }
+    }
   }
 
-  return { ok: true };
+  return {
+    ok: true,
+    ...(banMatch ? {
+      data: {
+        banMatch: {
+          banId: banMatch.id,
+          detectionType: banMatch.detectionType,
+          appealDiscordUrl: banMatch.appealDiscordUrl,
+        },
+      },
+    } : {}),
+  };
 }
 
 const livePlayerSchema = z.object({
@@ -213,6 +288,17 @@ export async function handleBan(license: License, payload: unknown): Promise<Han
     },
     update: { isBanned: true },
   });
+
+  // `playerJoining` normally persists these first, but a ban can arrive before that sync completes
+  // (or from an older resource during a rolling deploy).  Upsert again at the ban choke point so
+  // the ban record always covers the complete server-supplied identifier set, including HWID tokens.
+  for (const identifier of data.identifiers) {
+    await db.playerIdentifier.upsert({
+      where: { playerId_type_value: { playerId: player.id, type: identifier.type, value: identifier.value } },
+      create: { playerId: player.id, type: identifier.type, value: identifier.value },
+      update: {},
+    });
+  }
 
   const ban = await db.ban.create({
     data: {

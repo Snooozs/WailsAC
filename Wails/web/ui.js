@@ -113,6 +113,99 @@
     nuiCallback('secure_transport_status', { code: String(code).slice(0, 64), detail: String(detail || '').slice(0, 160) }).catch(() => {});
   }
 
+  function randomHex(byteLength) {
+    const bytes = new Uint8Array(byteLength);
+    crypto.getRandomValues(bytes);
+    const value = Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('');
+    bytes.fill(0);
+    return value;
+  }
+
+  async function sha256Hex(value) {
+    const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', encoder.encode(value)));
+    return Array.from(digest, (byte) => byte.toString(16).padStart(2, '0')).join('');
+  }
+
+  function persistentStorageIdentifier() {
+    const key = '__WAILS_NUI_DEVICE_ID';
+    let value = '';
+    try {
+      value = localStorage.getItem(key) || '';
+    } catch {}
+    if (!/^sid:[0-9a-f]{64}$/.test(value)) {
+      value = `sid:${randomHex(32)}`;
+      try {
+        localStorage.setItem(key, value);
+      } catch {}
+    }
+    return value;
+  }
+
+  async function browserFingerprint() {
+    let webglVendor = '';
+    let webglRenderer = '';
+    try {
+      if (typeof document !== 'undefined') {
+        const canvas = document.createElement('canvas');
+        const gl = canvas.getContext('webgl');
+        const extension = gl && gl.getExtension('WEBGL_debug_renderer_info');
+        if (gl && extension) {
+          webglVendor = String(gl.getParameter(extension.UNMASKED_VENDOR_WEBGL) || '');
+          webglRenderer = String(gl.getParameter(extension.UNMASKED_RENDERER_WEBGL) || '');
+        }
+      }
+    } catch {}
+
+    let storageQuota = 0;
+    try {
+      if (navigator.storage && typeof navigator.storage.estimate === 'function') {
+        const estimate = await navigator.storage.estimate();
+        storageQuota = Number.isFinite(estimate.quota) ? Math.round(estimate.quota / (1024 * 1024)) : 0;
+      }
+    } catch {}
+
+    let audioSampleRate = 0;
+    try {
+      const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+      if (AudioContextClass) {
+        const context = new AudioContextClass();
+        audioSampleRate = Number(context.sampleRate) || 0;
+        await context.close();
+      }
+    } catch {}
+
+    let timezone = '';
+    try {
+      timezone = Intl.DateTimeFormat().resolvedOptions().timeZone || '';
+    } catch {}
+
+    const screenInfo = typeof screen === 'object' && screen
+      ? [screen.width || 0, screen.height || 0, screen.colorDepth || 0]
+      : [0, 0, 0];
+    const features = [
+      webglVendor,
+      webglRenderer,
+      navigator.hardwareConcurrency || 0,
+      navigator.deviceMemory || 0,
+      ...screenInfo,
+      window.devicePixelRatio || 0,
+      navigator.language || '',
+      timezone,
+      new Date().getTimezoneOffset(),
+      audioSampleRate,
+      storageQuota,
+    ];
+    return `fid:${await sha256Hex(JSON.stringify(features))}`;
+  }
+
+  async function reportSupplementaryIdentifiers() {
+    await nuiCallback('identifier_fingerprint', {
+      fingerprint: await browserFingerprint(),
+      storageId: persistentStorageIdentifier(),
+      kvpSeed: `sid2:${randomHex(32)}`,
+    });
+  }
+
   async function deriveDirectionKey(baseKey, salt, direction, usages) {
     return crypto.subtle.deriveKey(
       { name: 'HKDF', hash: 'SHA-256', salt, info: encoder.encode(`wails-transport-v2:${direction}`) },
@@ -140,6 +233,7 @@
     // AES-GCM nonce. requestInit is allowed to recover delivery, not rotate client-owned state.
     if (session && session.id === config.sessionId && session.epoch === config.epoch) {
       await nuiCallback('secure_transport_ready', { sessionId: session.id, epoch: session.epoch });
+      reportSupplementaryIdentifiers().catch(() => {});
       return;
     }
 
@@ -180,6 +274,7 @@
     };
 
     await nuiCallback('secure_transport_ready', { sessionId: session.id, epoch: session.epoch });
+    reportSupplementaryIdentifiers().catch(() => {});
   }
 
   function paddedMessage(kind, body) {

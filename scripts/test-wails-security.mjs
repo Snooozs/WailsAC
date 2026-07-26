@@ -62,7 +62,7 @@ assert.match(browserTransport, /function announceBrowserReady\(attempt = 0\)/);
 assert.match(browserTransport, /if \(attempt >= 20\)/);
 assert.match(browserTransport, /setTimeout\(\(\) => announceBrowserReady\(attempt \+ 1\), 250\)/);
 
-assert.match(manifest, /version\s+['"]0\.2\.0['"]/, "resource version must be 0.2.0");
+assert.match(manifest, /version\s+['"]0\.2\.1['"]/, "resource version must be 0.2.1");
 assert.match(manifest, /stuff\/server\/ingress\.js/);
 assert.doesNotMatch(manifest, /stuff\/server\/transport\.js/);
 assert.doesNotMatch(manifest, /web\/secure-transport\.js/, "secure-transport.js was merged into ui.js and no longer ships as its own file");
@@ -768,8 +768,10 @@ assert.match(server, /SetRoutingBucketEntityLockdownMode, soloBucket, 'strict'/)
 assert.match(server, /SetRoutingBucketPopulationEnabled, soloBucket, false/);
 assert.match(server, /SetPlayerRoutingBucket, src, soloBucket/);
 assert.ok(
-  banPipeline.indexOf("local banIsolation = placePlayerInSoloSession(src, BAN_SOLO_BUCKET_BASE)")
-    < banPipeline.indexOf("evidence = requestBanEvidence(src, detectionType, reason)"),
+  banPipeline.indexOf("if not enforcedImmediately then")
+    < banPipeline.indexOf("banIsolation = placePlayerInSoloSession(src, BAN_SOLO_BUCKET_BASE)")
+    && banPipeline.indexOf("banIsolation = placePlayerInSoloSession(src, BAN_SOLO_BUCKET_BASE)")
+      < banPipeline.indexOf("evidence = requestBanEvidence(src, detectionType, reason)"),
   "ban target must enter its solo routing bucket before evidence collection",
 );
 assert.match(banPipeline, /restorePlayerFromSoloSession\(src, banIsolation\)/);
@@ -783,16 +785,17 @@ assert.doesNotMatch(
   /:format\(playerName, reason\)/,
   "no console log() line may print the raw ban reason - detectionType only, same as the player-facing messages",
 );
-assert.match(banPipeline, /enforcedTamperImmediately = detectionType == 'AntiCheatTamper'/);
+assert.match(banPipeline, /local enforcedImmediately = not gameplayProofEnabled/);
+assert.match(banPipeline, /or \(detectionType == 'AntiCheatTamper' and dropIfOffline == true\)/);
 assert.ok(
-  banPipeline.indexOf("if enforcedTamperImmediately then") < banPipeline.indexOf("local result = callIngress("),
-  "tamper enforcement must happen before the ingress round-trip",
+  banPipeline.indexOf("if enforcedImmediately then") < banPipeline.indexOf("local result = callIngress("),
+  "evidence-disabled and guaranteed tamper enforcement must happen before the ingress round-trip",
 );
 // Offline mode (2026-07-23): a transient connectivity loss during an already-open session gets a
 // grace window (enterOfflineModeOrLockGate) instead of the immediate hard lockdown
 // (lockProtectionGate) - but only for genuine connectivity blips. Security/config issues must keep
 // going straight to the hard lockdown, so both directions are locked in here.
-assert.match(server, /local OFFLINE_MODE_GRACE_MS = 120000/);
+assert.match(server, /local OFFLINE_STATE = \{[\s\S]*?graceMs = 120000/);
 const offlineModeBlock = blockBetween(
   server,
   "local function enterOfflineModeOrLockGate(reason)",
@@ -803,10 +806,10 @@ assert.match(
   /if not protectionGateOpen then\s*\n\s*lockProtectionGate\(reason\)\s*\n\s*return\s*\n\s*end/,
   "enterOfflineModeOrLockGate must fall back to the hard lockdown when there is no open session to preserve",
 );
-assert.match(offlineModeBlock, /now >= offlineModeDeadline/);
+assert.match(offlineModeBlock, /now >= OFFLINE_STATE\.deadline/);
 assert.ok(
   (() => {
-    const idx = offlineModeBlock.lastIndexOf("if now >= offlineModeDeadline then");
+    const idx = offlineModeBlock.lastIndexOf("if now >= OFFLINE_STATE.deadline then");
     return idx !== -1 && offlineModeBlock.indexOf("lockProtectionGate(reason)", idx) > idx;
   })(),
   "offline mode must still escalate to the hard lockdown once the grace window elapses",
@@ -855,7 +858,7 @@ assert.doesNotMatch(requiredPermissionsBlock, /IsPrincipalAceAllowed|ExecuteComm
 const offlineBanBlock = blockBetween(
   server,
   "if not ingress():wailsIsConnected() then",
-  "-- Isolation happens before evidence collection",
+  "-- Evidence-enabled bans are isolated",
 );
 assert.match(offlineBanBlock, /bannedIdentifiers\[id\] = \{ category = detectionType \}/);
 assert.match(offlineBanBlock, /queueOfflineBan\(\{/);
@@ -895,7 +898,7 @@ assert.match(nodeTransport, /registerPrivateExport\('wailsHeartbeatKeyRefill'/);
 assert.match(server, /local heartbeatKeyBatches = \{\}/);
 assert.match(server, /local heartbeatCounters = \{\}/);
 assert.match(server, /ingress\(\):wailsHeartbeatKeyBatch\(src\)/);
-assert.match(server, /TriggerClientEvent\('wails:init', src, token, detectionConfig, transportConfigJson, heartbeatKeyBatchJson\)/);
+assert.match(server, /TriggerClientEvent\('wails:init', src, token, detectionConfig, transportConfigJson, heartbeatKeyBatchJson, gameplayProofEnabled\)/);
 assert.match(client, /local heartbeatKeyBatch = \{\}/);
 assert.doesNotMatch(client, /ghbzsregf783t2zgrfezdugfv827rg287fb27gfs8dfb83beguiheriughsg79r8ze73g389rbge7gvf387/, "the old hardcoded heartbeat key must not remain in the client");
 assert.doesNotMatch(server, /ghbzsregf783t2zgrfezdugfv827rg287fb27gfs8dfb83beguiheriughsg79r8ze73g389rbge7gvf387/, "the old hardcoded heartbeat key must not remain server-side");

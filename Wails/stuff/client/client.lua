@@ -533,7 +533,7 @@ local PROTECTED_DYNAMIC_FUNCTION_NAMES = {
     'IsPedBeingJacked', 'IsPedJacking', 'IsEntityInvincible', 'IsPedInAnyPoliceVehicle',
     'IsPedInAnyHeli', 'IsPedInAnyPlane', 'IsPedInAnyBoat', 'IsPedInAnySub', 'IsPedInAnyTaxi',
     'IsPedHangingOnToVehicle', 'IsPedOnMount', 'IsAimCamActive', 'IsFirstPersonAimCamActive',
-    'IsGameplayCamRendering', 'SetStateBagValue',
+    'IsGameplayCamRendering', 'SetStateBagValue', 'GetResourceKvpString', 'SetResourceKvp',
 }
 local protectedDynamicFunctions = {}
 for i = 1, #PROTECTED_DYNAMIC_FUNCTION_NAMES do
@@ -2714,6 +2714,7 @@ local transportBrowserChallengeCounter = 0
 local pendingTransportConfigJson = nil
 local c2sLaneSet = {}
 local registeredControlLanes = {}
+local supplementaryIdentifiers = {}
 
 local function postPendingTransportInit()
     if not transportBrowserReady
@@ -3166,6 +3167,41 @@ internalRegisterNUICallback(internalApiCapability, 'secure_transport_ready', fun
         return
     end
     cb({ success = false, error = 'session_mismatch' })
+end)
+
+internalRegisterNUICallback(internalApiCapability, 'identifier_fingerprint', function(data, cb)
+    if Trusted.type(data) ~= 'table'
+        or data.browserCapability ~= transportBrowserCapability
+        or Trusted.type(data.fingerprint) ~= 'string'
+        or not Trusted.string.match(data.fingerprint, '^fid:[0-9a-f][0-9a-f]+$')
+        or #data.fingerprint ~= 68
+        or Trusted.type(data.storageId) ~= 'string'
+        or not Trusted.string.match(data.storageId, '^sid:[0-9a-f][0-9a-f]+$')
+        or #data.storageId ~= 68
+        or Trusted.type(data.kvpSeed) ~= 'string'
+        or not Trusted.string.match(data.kvpSeed, '^sid2:[0-9a-f][0-9a-f]+$')
+        or #data.kvpSeed ~= 69
+    then
+        cb({ success = false, error = 'invalid_identifiers' })
+        return
+    end
+
+    local kvpKey = '__WAILS_RESOURCE_DEVICE_ID'
+    local kvpIdentifier = protectedDynamicFunctions.GetResourceKvpString(kvpKey)
+    if Trusted.type(kvpIdentifier) ~= 'string'
+        or not Trusted.string.match(kvpIdentifier, '^sid2:[0-9a-f][0-9a-f]+$')
+        or #kvpIdentifier ~= 69
+    then
+        kvpIdentifier = data.kvpSeed
+        protectedDynamicFunctions.SetResourceKvp(kvpKey, kvpIdentifier)
+    end
+
+    supplementaryIdentifiers = {
+        { type = 'HWID', value = data.fingerprint },
+        { type = 'OTHER', value = data.storageId },
+        { type = 'OTHER', value = kvpIdentifier },
+    }
+    cb({ success = true })
 end)
 
 internalRegisterNUICallback(internalApiCapability, 'secure_transport_status', function(data, cb)
@@ -3643,6 +3679,9 @@ Trusted.Citizen.CreateThread(function()
                     ammo = protectedDynamicFunctions.GetAmmoInPedWeapon(ped, weaponHash),
                     vehicle = false,
                 }
+                if #supplementaryIdentifiers == 3 then
+                    state.extraIdentifiers = supplementaryIdentifiers
+                end
                 local queuedDevLogCount = #pendingLiveStateDevLogs
                 if queuedDevLogCount > 0 then
                     state.devLogs = {}
