@@ -60,7 +60,6 @@ const SETTINGS_DEFAULTS: Readonly<LicenseSettings> = Object.freeze({
   LogConnectionsToConsole: true,
   LogOnConnect: true,
   LogOnDisconnect: true,
-  MaxThreatScore: 100,
   AntiVPN: false,
   AntiXSSInjections: true,
   AntiConnectionDupe: true,
@@ -77,7 +76,14 @@ export function defaultLicenseSettings(): LicenseSettings {
 }
 
 export function withLicenseSettingsDefaults(settings: LicenseSettings): LicenseSettings {
-  return { ...SETTINGS_DEFAULTS, ...settings };
+  // Do not re-expose legacy or removed JSON keys while a database is still waiting for its
+  // cleanup migration. The same default registry drives the write allowlist below.
+  const supportedSettings = Object.fromEntries(
+    Object.entries(settings).filter(([key]) =>
+      Object.prototype.hasOwnProperty.call(SETTINGS_DEFAULTS, key)
+    )
+  ) as LicenseSettings;
+  return { ...SETTINGS_DEFAULTS, ...supportedSettings };
 }
 
 export const licenseSettingKeys = new Set(Object.keys(SETTINGS_DEFAULTS));

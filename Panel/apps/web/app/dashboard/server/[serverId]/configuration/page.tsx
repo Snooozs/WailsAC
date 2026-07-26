@@ -70,7 +70,6 @@ const SETTINGS_GROUPS = [
       ["LogConnectionsToConsole", "Log connections to console", "boolean"],
       ["LogOnConnect", "Log player connects", "boolean"],
       ["LogOnDisconnect", "Log player disconnects", "boolean"],
-      ["MaxThreatScore", "Maximum threat score", "number"],
       ["AntiVPN", "Block VPN connections", "boolean"],
       ["AntiXSSInjections", "Block XSS injections", "boolean"],
       ["AntiConnectionDupe", "Block connection duplicates", "boolean"],
