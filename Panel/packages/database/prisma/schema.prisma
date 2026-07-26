@@ -254,10 +254,13 @@ enum IdentifierType {
   STEAM
   DISCORD
   LICENSE
+  LICENSE2
+  FIVEM
   HWID
   IP
   XBL
   LIVE
+  OTHER
 }
 
 model Player {

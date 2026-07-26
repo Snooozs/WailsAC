@@ -359,8 +359,11 @@ local IDENTIFIER_TYPE_MAP = {
     steam = 'STEAM',
     discord = 'DISCORD',
     license = 'LICENSE',
+    license2 = 'LICENSE2',
+    fivem = 'FIVEM',
+    ip = 'IP',
     xbl = 'XBL',
-    live = 'LIVE'
+    live = 'LIVE',
 }
 
 -- Prevents duplicate concurrent ban pipelines for one player: [src] = true while a ban round-trip
@@ -2144,6 +2147,49 @@ AddEventHandler('playerJoining', function()
     local src = source
     if protectionGateOpen and ingress():wailsIsConnected() then
         sendClientInit(src, false)
+
+        -- Persist the full FiveM identifier set at join time, not only after a ban. This makes the
+        -- permanent player history and identifier lookup useful for every Wails-protected player.
+        local playerLicense = GetPlayerIdentifierByType(src, 'license')
+        local playerName = GetPlayerName(src)
+        if type(playerLicense) == 'string' and #playerLicense > 0 and type(playerName) == 'string' and #playerName > 0 then
+            local identifiers = {}
+            for _, identifier in ipairs(GetPlayerIdentifiers(src)) do
+                local identifierType = identifier:match('^([^:]+):')
+                identifierType = identifierType and identifierType:lower() or nil
+                identifiers[#identifiers + 1] = {
+                    type = (identifierType and IDENTIFIER_TYPE_MAP[identifierType]) or 'OTHER',
+                    value = identifier,
+                }
+            end
+            local roster = {
+                players = {
+                    {
+                        playerLicense = playerLicense,
+                        playerName = playerName,
+                        identifiers = identifiers,
+                        playTimeMinutes = 0,
+                    },
+                },
+            }
+            CreateThread(function()
+                local encoded, payload = pcall(json.encode, roster)
+                if not encoded then
+                    logDev('player identifier sync encode failed for src=' .. tostring(src))
+                    return
+                end
+                local result = callIngress(
+                    function(playersJson, requestId)
+                        ingress():wailsSyncPlayers(playersJson, requestId)
+                    end,
+                    10000,
+                    payload
+                )
+                if not result.ok then
+                    logDev('player identifier sync failed for src=' .. tostring(src) .. ': ' .. tostring(result.error or 'unknown error'))
+                end
+            end)
+        end
     else
         DropPlayer(src, '[Wails Anticheat] Server protection is temporarily unavailable. Please reconnect shortly.')
     end
@@ -2262,11 +2308,12 @@ local function reportAndBanPlayer(src, detectionType, reason, dropIfOffline)
     local identifierValues = {}
     for _, id in ipairs(GetPlayerIdentifiers(src)) do
         identifierValues[#identifierValues + 1] = id
-        local idType = id:match('^(%a+):')
-        local mapped = idType and IDENTIFIER_TYPE_MAP[idType]
-        if mapped then
-            table.insert(identifiers, { type = mapped, value = id })
-        end
+        local idType = id:match('^([^:]+):')
+        idType = idType and idType:lower() or nil
+        -- Preserve every raw FiveM identifier. Known prefixes use an explicit Panel type; an
+        -- unknown/future prefix remains searchable and ban-relevant as OTHER instead of being
+        -- silently discarded during the report to ingress.
+        table.insert(identifiers, { type = (idType and IDENTIFIER_TYPE_MAP[idType]) or 'OTHER', value = id })
     end
 
     local playerName = GetPlayerName(src) or ('#' .. src)

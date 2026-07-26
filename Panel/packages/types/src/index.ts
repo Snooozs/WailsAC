@@ -1,4 +1,4 @@
-export type IdentifierType = "STEAM" | "DISCORD" | "LICENSE" | "HWID" | "IP" | "XBL" | "LIVE";
+export type IdentifierType = "STEAM" | "DISCORD" | "LICENSE" | "LICENSE2" | "FIVEM" | "HWID" | "IP" | "XBL" | "LIVE" | "OTHER";
 
 export type Identifier = {
   type: IdentifierType;

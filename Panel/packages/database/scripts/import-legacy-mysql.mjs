@@ -38,12 +38,16 @@ function identifierType(type) {
   const normalized = String(type).toUpperCase();
   if (normalized === "STEAM") return "STEAM";
   if (normalized === "DISCORD") return "DISCORD";
-  if (["ROCKSTAR", "ROCKSTAR2", "FIVEM", "LICENSE", "LICENSE2"].includes(normalized)) return "LICENSE";
+  if (normalized === "FIVEM") return "FIVEM";
+  if (normalized === "LICENSE") return "LICENSE";
+  if (normalized === "LICENSE2") return "LICENSE2";
+  if (["ROCKSTAR", "ROCKSTAR2"].includes(normalized)) return "OTHER";
   if (["HWID", "FINGERPRINT", "STORAGE", "TOKEN"].includes(normalized)) return "HWID";
   if (["XBOX", "XBL"].includes(normalized)) return "XBL";
   if (["MICROSOFT", "LIVE"].includes(normalized)) return "LIVE";
   if (normalized === "IP") return "IP";
-  return null;
+  // Keep legacy and future identifier prefixes searchable instead of dropping their raw values.
+  return "OTHER";
 }
 function parseIdentifier(value) {
   if (typeof value !== "string" || !value.includes(":")) return null;

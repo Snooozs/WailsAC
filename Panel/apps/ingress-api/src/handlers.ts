@@ -29,7 +29,7 @@ export function livePlayersKey(licenseId: string): string {
 }
 
 const identifierSchema = z.object({
-  type: z.enum(["STEAM", "DISCORD", "LICENSE", "HWID", "IP", "XBL", "LIVE"]),
+  type: z.enum(["STEAM", "DISCORD", "LICENSE", "LICENSE2", "FIVEM", "HWID", "IP", "XBL", "LIVE", "OTHER"]),
   value: z.string(),
 });
 

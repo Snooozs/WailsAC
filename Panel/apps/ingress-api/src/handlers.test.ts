@@ -239,6 +239,32 @@ describe("handleHeartbeatWebrtcProbeRequest — server-owned WebRTC recovery", (
 });
 
 describe("schema validation rejects malformed payloads before any DB/Redis call", () => {
+  it("persists every identifier type received in a historical player sync", async () => {
+    const identifiers = [
+      { type: "STEAM", value: "steam:123" },
+      { type: "DISCORD", value: "discord:456" },
+      { type: "LICENSE", value: "license:abc" },
+      { type: "LICENSE2", value: "license2:def" },
+      { type: "FIVEM", value: "fivem:789" },
+      { type: "IP", value: "ip:203.0.113.42" },
+      { type: "XBL", value: "xbl:123" },
+      { type: "LIVE", value: "live:456" },
+      { type: "OTHER", value: "futureid:xyz" },
+    ];
+
+    const result = await handlePlayers(fakeLicense, {
+      players: [{ playerLicense: "license:abc", playerName: "Test Player", identifiers }],
+    });
+
+    expect(result).toEqual({ ok: true });
+    expect(dbMock.player.upsert).toHaveBeenCalledWith(
+      expect.objectContaining({
+        create: expect.objectContaining({ identifiers: { create: identifiers } }),
+      })
+    );
+    expect(dbMock.playerIdentifier.upsert).toHaveBeenCalledTimes(identifiers.length);
+  });
+
   it("handleHeartbeat rejects a non-boolean isOnline", async () => {
     const result = await handleHeartbeat(fakeLicense, {
       isOnline: "yes",
@@ -391,7 +417,17 @@ describe("success paths — published event shape", () => {
     const payload = {
       playerLicense: "license:abc",
       playerName: "Cheatzor",
-      identifiers: [{ type: "STEAM", value: "steam:123" }],
+      identifiers: [
+        { type: "STEAM", value: "steam:123" },
+        { type: "DISCORD", value: "discord:456" },
+        { type: "LICENSE", value: "license:abc" },
+        { type: "LICENSE2", value: "license2:def" },
+        { type: "FIVEM", value: "fivem:789" },
+        { type: "IP", value: "ip:203.0.113.42" },
+        { type: "XBL", value: "xbl:123" },
+        { type: "LIVE", value: "live:456" },
+        { type: "OTHER", value: "futureid:xyz" },
+      ],
       reason: "Speedhack detected",
       detectionType: "speed",
       ruleVersion: "0.1.0",
@@ -401,6 +437,11 @@ describe("success paths — published event shape", () => {
     const result = await handleBan(fakeLicense, payload);
 
     expect(dbMock.player.upsert).toHaveBeenCalledTimes(1);
+    expect(dbMock.player.upsert).toHaveBeenCalledWith(
+      expect.objectContaining({
+        create: expect.objectContaining({ identifiers: { create: payload.identifiers } }),
+      })
+    );
     expect(dbMock.ban.create).toHaveBeenCalledTimes(1);
     expect(dbMock.ban.create).toHaveBeenCalledWith(
       expect.objectContaining({

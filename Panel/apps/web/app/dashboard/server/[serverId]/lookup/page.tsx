@@ -20,7 +20,7 @@ export default function LookupPage() {
 
   return (
     <div className="flex-1 space-y-4 p-4 md:p-6">
-      <PageHeader title="Identifier Lookup" description="Search by Steam, Discord, HWID, IP, or name" />
+      <PageHeader title="Identifier Lookup" description="Search by any FiveM identifier or name" />
 
       <form
         className="flex max-w-xl gap-2"
@@ -30,7 +30,7 @@ export default function LookupPage() {
         }}
       >
         <Input
-          placeholder="e.g. steam:110000... or player name"
+          placeholder="e.g. license2:..., fivem:..., or player name"
           className="rounded-none"
           value={query}
           onChange={(e) => setQuery(e.target.value)}
