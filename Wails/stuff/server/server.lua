@@ -642,7 +642,7 @@ local function lockProtectionGate(reason)
     for _, playerId in ipairs(GetPlayers()) do
         local src = tonumber(playerId)
         if src then
-            DropPlayer(src, '[Wails Anticheat] Server protection is temporarily unavailable. Please try again shortly.')
+            DropPlayer(src, '[WailsAC] Server protection is temporarily unavailable. Please try again shortly.')
         end
     end
 end
@@ -729,9 +729,7 @@ local function enterOfflineModeOrLockGate(reason)
 
     if not OFFLINE_STATE.announced then
         OFFLINE_STATE.announced = true
-        logWarn(('Protection gate connection lost (%s) - entering offline mode for up to %ds before dropping players.'):format(
-            tostring(reason), math.floor(OFFLINE_STATE.graceMs / 1000)
-        ))
+        logWarn(('connection lost Waiting for reconnection for %s...'):format(tostring(reason), math.floor(OFFLINE_STATE.graceMs / 1000)))
     end
 
     if now >= OFFLINE_STATE.deadline then
@@ -793,7 +791,7 @@ local function connect()
         hasConnectedBefore = true
         printConnectedBanner(result.serverName or '?')
     else
-        logOk('Reconnected to the license server.')
+        logOk('Trying to reconnect to the license server...')
     end
     return true
 end
@@ -804,7 +802,8 @@ local function logInitialConnectFailure(failure)
 
     if errorCode == 'no_license_for_ip' then
         local detectedIp = tostring(failure.callerIp or 'unknown')
-        logWarn(('No license is assigned to this server IP. Detected public IP: %s. Set this IP on the license in the Wails panel.'):format(detectedIp))
+        logWarn('No license is assigned to this server IP. Set this IP on the license in the Wails panel.')
+        logWarn(("Detected public IP: %s. "):format(detectedIp))
     elseif errorCode == 'license_banned' then
         logWarn('This server license is suspended. Check the license status in the Wails panel.')
     elseif errorCode == 'license_expired' then
@@ -1539,7 +1538,7 @@ refreshBanList = function()
     -- signal available, same one openProtectionGate already relied on before offline mode existed.
     if OFFLINE_STATE.active then
         OFFLINE_STATE.active = false
-        logOk('Connection restored - exiting offline mode.')
+        logOk('Reconnected!')
     end
     openProtectionGate()
     flushOfflineBanQueue()
@@ -2013,7 +2012,7 @@ local function sendClientInit(src, rotateToken)
     end
     local transportConfigJson = ingress():wailsTransportCreateSession(src)
     if type(transportConfigJson) ~= 'string' then
-        DropPlayer(src, '[Wails Anticheat] Secure transport initialization failed. Please reconnect shortly.')
+        DropPlayer(src, '[WailsAC] Secure transport initialization failed. Please reconnect shortly.')
         return
     end
 
@@ -2196,7 +2195,7 @@ AddEventHandler('playerConnecting', function(name, setKickReason, deferrals)
     Wait(0)
 
     if not protectionGateOpen or not ingress():wailsIsConnected() then
-        deferrals.done('[Wails Anticheat] This server is temporarily unavailable because its protection service cannot be verified. Please try again shortly.')
+        deferrals.done('[WailsAC] This server is temporarily unavailable because its protection service cannot be verified. Please try again shortly.')
         return
     end
 
@@ -2209,7 +2208,7 @@ AddEventHandler('playerConnecting', function(name, setKickReason, deferrals)
         local ban = bannedIdentifiers[id]
         if ban then
             local category = type(ban) == 'table' and ban.category or ban
-            local fallbackText = ('[Wails Anticheat] You are banned from this server.\nReason: %s'):format(tostring(category))
+            local fallbackText = ('[WailsAC] You are banned from this server.\nReason: %s'):format(tostring(category))
 
             -- Enrich legacy bans that were created before Cfx hardware tokens/all identifier types
             -- were persisted. The roster payload is captured before deferrals.done disconnects the
@@ -2260,7 +2259,7 @@ AddEventHandler('playerJoining', function()
         -- fingerprints arrive shortly afterwards over live_state and trigger one second sync.
         Wails.SyncPlayerIdentifiers(src, false)
     else
-        DropPlayer(src, '[Wails Anticheat] Server protection is temporarily unavailable. Please reconnect shortly.')
+        DropPlayer(src, '[WailsAC] Server protection is temporarily unavailable. Please reconnect shortly.')
     end
 end)
 
@@ -2281,7 +2280,7 @@ AddEventHandler('wails:requestInit', function()
         -- in-flight detection/ACK arrives after the server invalidated it.
         sendClientInit(src, false)
     else
-        DropPlayer(src, '[Wails Anticheat] Server protection is temporarily unavailable. Please reconnect shortly.')
+        DropPlayer(src, '[WailsAC] Server protection is temporarily unavailable. Please reconnect shortly.')
     end
 end)
 
@@ -2513,7 +2512,7 @@ local function reportAndBanPlayer(src, detectionType, reason, dropIfOffline)
                     appealDiscordUrl = resultData.appealDiscordUrl,
                 }
                 for _, id in ipairs(banIdentifierValues) do bannedIdentifiers[id] = cacheEntry end
-                log(('^1BANNED^7 %s ^8|^7 %s'):format(playerName, detectionType))
+                log(('^1The Player %s Was banned for %s'):format(playerName, detectionType))
             else
                 logDev('failed to report immediate ban to ingress-api: ' .. tostring(result.error or 'unknown error'))
                 queueOfflineBan(banRecord)
@@ -2541,9 +2540,9 @@ local function reportAndBanPlayer(src, detectionType, reason, dropIfOffline)
         local resultData = type(result.data) == 'table' and result.data or {}
         local cacheEntry = { category = detectionType, banId = resultData.banId, appealDiscordUrl = resultData.appealDiscordUrl }
         for _, id in ipairs(banIdentifierValues) do bannedIdentifiers[id] = cacheEntry end
-        log(('^1BANNED^7 %s ^8|^7 %s'):format(playerName, detectionType))
+        log(('^1The Player %s Was banned for %s'):format(playerName, detectionType))
         if not enforcedImmediately then
-            DropPlayer(src, ('Wails Anticheat: %s'):format(detectionType))
+            DropPlayer(src, ('[WailsAC]\nYou are banned from this Server.\nReason: %s'):format(detectionType))
         end
         -- banInProgress stays set; playerDropped clears it once the drop lands.
     else
@@ -2660,7 +2659,7 @@ local function handleHeartbeatWebrtcProbeHealth(src, data)
         heartbeatWebrtcProbes[src] = nil
         heartbeatLastSeenAt[src] = nil
         heartbeatMissPending[src] = nil
-        DropPlayer(src, '[Wails Anticheat] Client liveness channels desynchronized. Please reconnect.')
+        DropPlayer(src, '[WailsAC] Client liveness channels desynchronized. Please reconnect.')
     end
 end
 
@@ -3168,7 +3167,7 @@ CreateThread(function()
                     else
                         heartbeatWebrtcProbes[src] = nil
                         heartbeatLastSeenAt[src] = nil
-                        DropPlayer(src, '[Wails Anticheat] Heartbeat timed out. Please reconnect.')
+                        DropPlayer(src, '[WailsAC]\nHeartbeat timed out.\nPlease reconnect.')
                     end
                 else
                     -- First time observed past threshold for this lastSeenAt value - give it one
@@ -3246,7 +3245,7 @@ CreateThread(function()
                     -- liveness - this branch's only remaining job is the one-shot bootstrap gate.
                     if not state.banning and not state.ready and now >= state.initDeadline then
                         state.banning = true
-                        DropPlayer(src, '[Wails Anticheat] Secure transport could not initialize. Please reconnect.')
+                        DropPlayer(src, '[WailsAC]\nHeartbeat could not start (2).\nPlease reconnect.')
                     end
 
                     -- Deliberately NOT nested under "not state.ready" above: state.ready (the
@@ -3260,7 +3259,7 @@ CreateThread(function()
                         restorePlayerFromSoloSession(src, state.spawnIsolation)
                         state.spawnIsolation = nil
                         state.banning = true
-                        DropPlayer(src, '[Wails Anticheat] Client heartbeat could not be established. Please reconnect.')
+                        DropPlayer(src, '[WailsAC]\nHeartbeat could not start (3).\nPlease reconnect.')
                     end
                 end
             end
@@ -3280,7 +3279,7 @@ AddEventHandler('wails:transportInitFailed', function(code, detail)
     logPlayerWarn(src, ('Secure client transport failed to initialize for %s: %s (%s)'):format(
         tostring(src), tostring(code), tostring(detail)
     ))
-    DropPlayer(src, '[Wails Anticheat] Secure transport initialization failed. Please reconnect.')
+    DropPlayer(src, '[WailsAC]\nHeartbeat could not start (4).\nPlease reconnect.')
 end)
 
 --- A detectionType is "known" iff the Panel-delivered config (the authoritative source, also
