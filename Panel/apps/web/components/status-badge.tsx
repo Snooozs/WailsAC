@@ -57,24 +57,6 @@ export function SeverityBadge({ severity }: { severity: string }) {
   );
 }
 
-const TIER_STYLES: Record<string, string> = {
-  TRIAL: "border-muted-foreground/30 text-muted-foreground",
-  FREE: "border-muted-foreground/30 text-muted-foreground",
-  BASIC: "border-sky-500/40 text-sky-500",
-  PRO: "border-primary/50 text-primary",
-  BUSINESS: "border-violet-500/40 text-violet-500",
-  ENTERPRISE: "border-amber-500/40 text-amber-500",
-  LIFETIME: "border-emerald-500/40 text-emerald-500",
-};
-
-export function TierBadge({ tier }: { tier: string }) {
-  return (
-    <Badge variant="outline" className={cn("rounded-none", TIER_STYLES[tier])}>
-      {tier}
-    </Badge>
-  );
-}
-
 /** Reported anticheat version vs. the latest uploaded Version (see admin/server-health,
  *  licenses/:id/health). "Current" (green) if it matches, "Outdated" (amber) otherwise. */
 export function VersionStatusBadge({ onLatest }: { onLatest: boolean }) {

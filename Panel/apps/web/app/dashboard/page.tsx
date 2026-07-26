@@ -4,7 +4,7 @@ import { Activity, Ban, Server, Users } from "lucide-react";
 import Link from "next/link";
 
 import { PageHeader } from "@/components/page-header";
-import { OnlineBadge, TierBadge } from "@/components/status-badge";
+import { OnlineBadge } from "@/components/status-badge";
 import { StatCard } from "@/components/stat-card";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -35,10 +35,6 @@ function ServerCard({ license }: { license: License }) {
               {info?.playerCount ?? 0} / {info?.maxSlots ?? "–"}
             </span>
           )}
-        </div>
-        <div className="flex items-center justify-between text-sm">
-          <span className="text-muted-foreground">License</span>
-          <TierBadge tier={license.licenseType} />
         </div>
         <div className="flex items-center justify-between text-sm">
           <span className="text-muted-foreground">Expires</span>

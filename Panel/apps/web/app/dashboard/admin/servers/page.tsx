@@ -1,12 +1,13 @@
 "use client";
 
-import { ExternalLink, MoreHorizontal, Plus, Search } from "lucide-react";
+import { ExternalLink, MoreHorizontal, Search } from "lucide-react";
 import { useRouter } from "next/navigation";
 import { useState } from "react";
 import { toast } from "sonner";
 
 import { PageHeader } from "@/components/page-header";
-import { OnlineBadge, TierBadge } from "@/components/status-badge";
+import { GenerateRedemptionKeysDialog, RedemptionKeysTable } from "@/components/redemption-key-manager";
+import { OnlineBadge } from "@/components/status-badge";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -19,14 +20,7 @@ import {
 } from "@/components/ui/alert-dialog";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from "@/components/ui/dialog";
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -42,16 +36,8 @@ import { Label } from "@/components/ui/label";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { formatDate } from "@/lib/format";
-import {
-  useAdminLicenses,
-  useCreateLicense,
-  useDeleteLicense,
-  useModifyLicenseDuration,
-  useResetLicenseIp,
-  useToggleLicenseBan,
-} from "@/lib/queries";
+import { useAdminLicenses, useDeleteLicense, useModifyLicenseDuration, useResetLicenseIp, useToggleLicenseBan } from "@/lib/queries";
 import type { AdminLicense, DurationUnit } from "@/lib/api/client";
-import type { License } from "@/lib/types";
 
 const DURATION_LABEL: Record<DurationUnit, string> = {
   day: "1 day",
@@ -60,92 +46,6 @@ const DURATION_LABEL: Record<DurationUnit, string> = {
   "3months": "3 months",
   lifetime: "Lifetime",
 };
-
-const NEW_LICENSE_DURATION_OPTIONS: Array<{
-  value: DurationUnit;
-  label: string;
-  durationDays: number | null;
-  licenseType: License["licenseType"];
-}> = [
-  { value: "day", label: "1 day", durationDays: 1, licenseType: "TRIAL" },
-  { value: "week", label: "1 week", durationDays: 7, licenseType: "TRIAL" },
-  { value: "month", label: "1 month", durationDays: 30, licenseType: "TRIAL" },
-  { value: "3months", label: "3 months", durationDays: 90, licenseType: "TRIAL" },
-  { value: "lifetime", label: "Lifetime", durationDays: null, licenseType: "LIFETIME" },
-];
-
-function CreateLicenseDialog({ open, onOpenChange }: { open: boolean; onOpenChange: (open: boolean) => void }) {
-  const [serverName, setServerName] = useState("");
-  const [duration, setDuration] = useState<DurationUnit>("month");
-  const createLicense = useCreateLicense();
-  const selection = NEW_LICENSE_DURATION_OPTIONS.find((option) => option.value === duration)!;
-
-  function create() {
-    createLicense.mutate(
-      {
-        serverName: serverName.trim(),
-        licenseType: selection.licenseType,
-        durationDays: selection.durationDays,
-      },
-      {
-        onSuccess: () => {
-          setServerName("");
-          setDuration("month");
-          onOpenChange(false);
-          toast.success("License created");
-        },
-        onError: () => toast.error("Could not create license"),
-      }
-    );
-  }
-
-  return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent>
-        <DialogHeader>
-          <DialogTitle>Create license</DialogTitle>
-          <DialogDescription>Creates a new license record. Its server can be connected later through the normal IP binding flow.</DialogDescription>
-        </DialogHeader>
-        <div className="space-y-4">
-          <div className="space-y-2">
-            <Label htmlFor="new-license-server-name">Server name</Label>
-            <Input
-              id="new-license-server-name"
-              value={serverName}
-              onChange={(event) => setServerName(event.target.value)}
-              placeholder="e.g. Wails Roleplay"
-              className="rounded-none"
-              autoFocus
-            />
-          </div>
-          <div className="space-y-2">
-            <Label htmlFor="new-license-duration">Duration</Label>
-            <select
-              id="new-license-duration"
-              value={duration}
-              onChange={(event) => setDuration(event.target.value as DurationUnit)}
-              className="h-9 w-full border bg-background px-2 text-sm"
-            >
-              {NEW_LICENSE_DURATION_OPTIONS.map((option) => (
-                <option key={option.value} value={option.value}>
-                  {option.label}
-                </option>
-              ))}
-            </select>
-          </div>
-        </div>
-        <DialogFooter>
-          <Button variant="outline" className="rounded-none" onClick={() => onOpenChange(false)}>
-            Cancel
-          </Button>
-          <Button className="rounded-none" disabled={!serverName.trim() || createLicense.isPending} onClick={create}>
-            {createLicense.isPending ? "Creating…" : "Create license"}
-          </Button>
-        </DialogFooter>
-      </DialogContent>
-    </Dialog>
-  );
-}
 
 function BanReasonDialog({ license, open, onOpenChange }: { license: AdminLicense; open: boolean; onOpenChange: (open: boolean) => void }) {
   const [reason, setReason] = useState("");
@@ -208,9 +108,6 @@ function LicenseRow({ license }: { license: AdminLicense }) {
         <p className="font-mono text-xs text-muted-foreground">{license.serverIp ?? "IP not bound"}</p>
       </TableCell>
       <TableCell>
-        <TierBadge tier={license.licenseType} />
-      </TableCell>
-      <TableCell>
         <OnlineBadge isOnline={info?.isOnline ?? false} />
       </TableCell>
       <TableCell className="text-muted-foreground">{license.expiresAt ? formatDate(license.expiresAt) : "Never"}</TableCell>
@@ -230,13 +127,7 @@ function LicenseRow({ license }: { license: AdminLicense }) {
       </TableCell>
       <TableCell className="text-right">
         <div className="flex justify-end gap-1" onClick={(event) => event.stopPropagation()}>
-          <Button
-            size="icon-sm"
-            variant="outline"
-            className="rounded-none"
-            onClick={() => router.push(detailUrl)}
-            title="Open admin details"
-          >
+          <Button size="icon-sm" variant="outline" className="rounded-none" onClick={() => router.push(detailUrl)} title="Open admin details">
             <ExternalLink className="size-4" />
           </Button>
           <DropdownMenu>
@@ -264,10 +155,7 @@ function LicenseRow({ license }: { license: AdminLicense }) {
                     <DropdownMenuItem
                       key={unit}
                       onClick={() =>
-                        modifyDuration.mutate(
-                          { id: license.id, action: "add", unit },
-                          { onSuccess: () => toast.success(`${DURATION_LABEL[unit]} added`) }
-                        )
+                        modifyDuration.mutate({ id: license.id, action: "add", unit }, { onSuccess: () => toast.success(`${DURATION_LABEL[unit]} added`) })
                       }
                     >
                       {DURATION_LABEL[unit]}
@@ -317,10 +205,7 @@ function LicenseRow({ license }: { license: AdminLicense }) {
             </AlertDialogHeader>
             <AlertDialogFooter>
               <AlertDialogCancel className="rounded-none">Cancel</AlertDialogCancel>
-              <AlertDialogAction
-                className="rounded-none"
-                onClick={() => resetIp.mutate(license.id, { onSuccess: () => toast.success("IP reset") })}
-              >
+              <AlertDialogAction className="rounded-none" onClick={() => resetIp.mutate(license.id, { onSuccess: () => toast.success("IP reset") })}>
                 Reset
               </AlertDialogAction>
             </AlertDialogFooter>
@@ -360,23 +245,17 @@ function LicenseRow({ license }: { license: AdminLicense }) {
 export default function AdminServersPage() {
   const { data: licenses, isLoading } = useAdminLicenses();
   const [search, setSearch] = useState("");
-  const [createOpen, setCreateOpen] = useState(false);
   const filtered = (licenses ?? []).filter((license) =>
     `${license.serverName} ${license.licenseKey} ${license.serverIp ?? ""}`.toLowerCase().includes(search.toLowerCase())
   );
 
   return (
-    <div className="flex-1 space-y-4 p-4 md:p-6">
+    <div className="flex-1 space-y-6 p-4 md:p-6">
       <PageHeader
         title="Servers"
         description={`${licenses?.length ?? 0} licenses / servers in total`}
-        actions={
-          <Button className="rounded-none" onClick={() => setCreateOpen(true)}>
-            <Plus className="size-4" /> Create license
-          </Button>
-        }
+        actions={<GenerateRedemptionKeysDialog />}
       />
-      <CreateLicenseDialog open={createOpen} onOpenChange={setCreateOpen} />
       <div className="relative max-w-sm">
         <Search className="absolute left-2.5 top-2.5 size-4 text-muted-foreground" />
         <Input
@@ -395,7 +274,6 @@ export default function AdminServersPage() {
               <TableRow>
                 <TableHead>License key</TableHead>
                 <TableHead>Server</TableHead>
-                <TableHead>Tier</TableHead>
                 <TableHead>Connection</TableHead>
                 <TableHead>Expires</TableHead>
                 <TableHead>License status</TableHead>
@@ -408,7 +286,7 @@ export default function AdminServersPage() {
               ))}
               {filtered.length === 0 && (
                 <TableRow>
-                  <TableCell colSpan={7} className="p-8 text-center text-sm text-muted-foreground">
+                  <TableCell colSpan={6} className="p-8 text-center text-sm text-muted-foreground">
                     No licenses match this search.
                   </TableCell>
                 </TableRow>
@@ -417,6 +295,7 @@ export default function AdminServersPage() {
           </Table>
         </div>
       )}
+      <RedemptionKeysTable />
     </div>
   );
 }

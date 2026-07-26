@@ -29,8 +29,6 @@ import { computeHealthStatus } from "../lib/health-status.js";
 
 export const adminRouter = Router();
 
-const LICENSE_TYPES = ["TRIAL", "BASIC", "PRO", "BUSINESS", "ENTERPRISE", "LIFETIME"] as const;
-
 adminRouter.get("/admin/system-metrics", async (_req, res) => {
   res.json(await getSystemMetrics());
 });
@@ -176,22 +174,29 @@ adminRouter.get("/admin/redemption-keys", async (req, res) => {
 });
 
 const createRedemptionKeysSchema = z.object({
-  licenseType: z.enum(LICENSE_TYPES),
-  durationDays: z.number().int().positive().nullable().optional(),
+  duration: z.enum(["day", "week", "month", "3months", "lifetime"]),
   count: z.number().int().min(1).max(50).default(1),
 });
+
+const redemptionKeyDuration = {
+  day: { licenseType: "TRIAL" as const, durationDays: 1 },
+  week: { licenseType: "TRIAL" as const, durationDays: 7 },
+  month: { licenseType: "TRIAL" as const, durationDays: 30 },
+  "3months": { licenseType: "TRIAL" as const, durationDays: 90 },
+  lifetime: { licenseType: "LIFETIME" as const, durationDays: null },
+};
 
 adminRouter.post("/admin/redemption-keys", async (req, res) => {
   const parsed = createRedemptionKeysSchema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: "invalid_body" });
 
-  const { licenseType, count } = parsed.data;
-  const durationDays = licenseType === "LIFETIME" ? null : (parsed.data.durationDays ?? null);
+  const { count } = parsed.data;
+  const selection = redemptionKeyDuration[parsed.data.duration];
 
   const keys = await db.$transaction(
     Array.from({ length: count }, () =>
       db.redemptionKey.create({
-        data: { code: generateRedemptionCode(), licenseType, durationDays },
+        data: { code: generateRedemptionCode(), ...selection },
         include: { redeemedByUser: { select: { username: true } } },
       })
     )

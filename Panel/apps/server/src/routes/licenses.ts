@@ -13,7 +13,6 @@ import {
 } from "../lib/license-configuration.js";
 import { publishDownstreamEvent } from "../realtime/hub.js";
 import { serializeLicense, serializeServerInfo, serializeServerMetric } from "../serialize.js";
-import { generateLicenseKey } from "@wails/crypto";
 
 export const licensesRouter = Router();
 
@@ -30,31 +29,6 @@ licensesRouter.get("/licenses", async (req, res) => {
     orderBy: { createdAt: "desc" },
   });
   res.json(licenses.map(serializeLicense));
-});
-
-licensesRouter.post("/licenses", async (req, res) => {
-  if (!req.user!.isAdmin) return res.status(403).json({ error: "forbidden" });
-  const parsed = z.object({
-    serverName: z.string().trim().min(1).max(64),
-    licenseType: z.enum(["TRIAL", "BASIC", "PRO", "BUSINESS", "ENTERPRISE", "LIFETIME"]).default("TRIAL"),
-    durationDays: z.number().int().positive().nullable().optional(),
-  }).safeParse(req.body);
-  if (!parsed.success) return res.status(400).json({ error: "invalid_body" });
-  const expiresAt = parsed.data.durationDays
-    ? new Date(Date.now() + parsed.data.durationDays * 24 * 60 * 60 * 1000)
-    : parsed.data.licenseType === "LIFETIME" ? null : null;
-  const license = await db.license.create({
-    data: {
-      licenseKey: generateLicenseKey(),
-      serverName: parsed.data.serverName,
-      licenseType: parsed.data.licenseType,
-      expiresAt,
-      ownerId: req.user!.id,
-      configuration: defaultLicenseConfiguration(),
-      settings: defaultLicenseSettings(),
-    },
-  });
-  res.status(201).json(serializeLicense(license));
 });
 
 licensesRouter.get("/licenses/:id", async (req, res) => {

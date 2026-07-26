@@ -7,7 +7,6 @@ import type {
   License,
   LicenseConfiguration,
   LicenseSettings,
-  LicenseType,
   LivePlayerState,
   Member,
   Permission,
@@ -79,10 +78,6 @@ async function requestMultipart<T>(path: string, formData: FormData): Promise<T>
 
 export async function getLicenses(search?: string): Promise<License[]> {
   return request(`/licenses${search ? `?search=${encodeURIComponent(search)}` : ""}`);
-}
-
-export async function createLicense(input: { serverName: string; licenseType: LicenseType; durationDays?: number | null }): Promise<License> {
-  return request("/licenses", { method: "POST", body: JSON.stringify(input) });
 }
 
 export async function getLicense(id: string): Promise<License | null> {
@@ -646,7 +641,9 @@ export async function getDevLogs(params: {
   return request(`/admin/devlogs?${query.toString()}`);
 }
 
-export async function createRedemptionKeys(input: { licenseType: LicenseType; durationDays: number | null; count: number }): Promise<RedemptionKey[]> {
+export type RedemptionKeyDuration = "day" | "week" | "month" | "3months" | "lifetime";
+
+export async function createRedemptionKeys(input: { duration: RedemptionKeyDuration; count: number }): Promise<RedemptionKey[]> {
   return request("/admin/redemption-keys", { method: "POST", body: JSON.stringify(input) });
 }
 

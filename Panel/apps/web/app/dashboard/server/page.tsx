@@ -4,7 +4,7 @@ import { ArrowRight } from "lucide-react";
 import Link from "next/link";
 
 import { PageHeader } from "@/components/page-header";
-import { OnlineBadge, TierBadge } from "@/components/status-badge";
+import { OnlineBadge } from "@/components/status-badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -29,10 +29,6 @@ function ServerRow({ license }: { license: License }) {
           <div>
             <p className="text-muted-foreground">Players</p>
             <p className="tabular-nums">{info?.playerCount ?? 0} / {info?.maxSlots ?? "–"}</p>
-          </div>
-          <div>
-            <p className="text-muted-foreground">License</p>
-            <TierBadge tier={license.licenseType} />
           </div>
           <div>
             <p className="text-muted-foreground">Expires</p>

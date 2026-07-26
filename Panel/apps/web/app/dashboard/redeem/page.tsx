@@ -20,9 +20,7 @@ export default function RedeemPage() {
     if (!key.trim()) return;
     redeem.mutate(key.trim(), {
       onSuccess: (license) => {
-        toast.success(`License redeemed: ${license.serverName}`, {
-          description: `Plan: ${license.licenseType}`,
-        });
+        toast.success(`License redeemed: ${license.serverName}`);
         setKey("");
         router.push(`/dashboard/server/${license.id}`);
       },

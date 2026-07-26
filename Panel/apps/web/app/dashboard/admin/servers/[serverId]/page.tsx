@@ -5,7 +5,7 @@ import { useParams, useRouter, useSearchParams } from "next/navigation";
 import { useState } from "react";
 
 import { PageHeader } from "@/components/page-header";
-import { ChecksSummaryBadge, OnlineBadge, SeverityBadge, TierBadge, VersionStatusBadge } from "@/components/status-badge";
+import { ChecksSummaryBadge, OnlineBadge, SeverityBadge, VersionStatusBadge } from "@/components/status-badge";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -94,7 +94,6 @@ function ServerDetails({ serverId }: { serverId: string }) {
               </div>
               <div className="flex items-center gap-2">
                 <OnlineBadge isOnline={info?.isOnline ?? false} />
-                <TierBadge tier={license.licenseType} />
               </div>
             </div>
             <dl className="grid gap-x-6 gap-y-3 sm:grid-cols-2">

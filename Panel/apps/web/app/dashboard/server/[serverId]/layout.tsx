@@ -2,7 +2,7 @@
 
 import { useParams } from "next/navigation";
 
-import { OnlineBadge, TierBadge } from "@/components/status-badge";
+import { OnlineBadge } from "@/components/status-badge";
 import { HeartbeatLivenessProbe } from "@/components/heartbeat-liveness-probe";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useLicense, useServerInfo } from "@/lib/queries";
@@ -27,7 +27,6 @@ export default function ServerLayout({ children }: { children: React.ReactNode }
         </div>
         <div className="flex items-center gap-2">
           {infoLoading ? <Skeleton className="h-5 w-16" /> : <OnlineBadge isOnline={info?.isOnline ?? false} />}
-          {license && <TierBadge tier={license.licenseType} />}
         </div>
       </div>
       <HeartbeatLivenessProbe licenseId={params.serverId} />

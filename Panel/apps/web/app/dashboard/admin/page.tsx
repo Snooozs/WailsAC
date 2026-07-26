@@ -82,7 +82,7 @@ function QuickActionsCard() {
         <Button variant="outline" className="w-full justify-start rounded-none" nativeButton={false} render={<Link href="/dashboard/admin/users" />}>
           <Users className="size-4" /> Manage users
         </Button>
-        <Button variant="outline" className="w-full justify-start rounded-none" nativeButton={false} render={<Link href="/dashboard/admin/redemption-keys" />}>
+        <Button variant="outline" className="w-full justify-start rounded-none" nativeButton={false} render={<Link href="/dashboard/admin/servers" />}>
           <KeyRound className="size-4" /> Generate redemption keys
         </Button>
         <Button variant="outline" className="w-full justify-start rounded-none" nativeButton={false} render={<Link href="/dashboard/admin/tickets" />}>

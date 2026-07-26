@@ -1,0 +1,178 @@
+"use client";
+
+import { Copy, KeyRound, Plus, Search } from "lucide-react";
+import { useState } from "react";
+import { toast } from "sonner";
+
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+  DialogTrigger,
+} from "@/components/ui/dialog";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { Skeleton } from "@/components/ui/skeleton";
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { formatDate } from "@/lib/format";
+import { useCreateRedemptionKeys, useRedemptionKeys } from "@/lib/queries";
+import type { RedemptionKeyDuration } from "@/lib/api/client";
+
+const DURATION_OPTIONS: Array<{ value: RedemptionKeyDuration; label: string }> = [
+  { value: "day", label: "1 day" },
+  { value: "week", label: "1 week" },
+  { value: "month", label: "1 month" },
+  { value: "3months", label: "3 months" },
+  { value: "lifetime", label: "Lifetime" },
+];
+
+function formatDuration(durationDays: number | null) {
+  if (durationDays === null) return "Lifetime";
+  if (durationDays === 1) return "1 day";
+  if (durationDays === 7) return "1 week";
+  if (durationDays === 30) return "1 month";
+  if (durationDays === 90) return "3 months";
+  return `${durationDays} days`;
+}
+
+export function GenerateRedemptionKeysDialog() {
+  const [open, setOpen] = useState(false);
+  const [duration, setDuration] = useState<RedemptionKeyDuration>("month");
+  const [count, setCount] = useState("1");
+  const createKeys = useCreateRedemptionKeys();
+
+  return (
+    <Dialog open={open} onOpenChange={setOpen}>
+      <DialogTrigger render={<Button className="rounded-none" />}>
+        <Plus className="size-4" /> Generate Keys
+      </DialogTrigger>
+      <DialogContent>
+        <DialogHeader>
+          <DialogTitle>Generate redemption keys</DialogTitle>
+          <DialogDescription>Creates single-use codes for /dashboard/redeem.</DialogDescription>
+        </DialogHeader>
+        <div className="space-y-3">
+          <div className="space-y-2">
+            <Label>Duration</Label>
+            <Select value={duration} onValueChange={(value) => setDuration((value as RedemptionKeyDuration) ?? "month")}>
+              <SelectTrigger className="w-full rounded-none">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                {DURATION_OPTIONS.map((option) => (
+                  <SelectItem key={option.value} value={option.value}>
+                    {option.label}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          </div>
+          <div className="space-y-2">
+            <Label>Quantity</Label>
+            <Input type="number" min={1} max={50} value={count} onChange={(event) => setCount(event.target.value)} className="rounded-none" />
+          </div>
+        </div>
+        <DialogFooter>
+          <Button
+            className="rounded-none"
+            disabled={createKeys.isPending}
+            onClick={() =>
+              createKeys.mutate(
+                { duration, count: Math.min(50, Math.max(1, Number(count) || 1)) },
+                {
+                  onSuccess: (keys) => {
+                    toast.success(`${keys.length} key(s) generated`);
+                    setOpen(false);
+                  },
+                  onError: () => toast.error("Could not generate keys"),
+                }
+              )
+            }
+          >
+            Generate
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+export function RedemptionKeysTable() {
+  const [search, setSearch] = useState("");
+  const { data, isLoading } = useRedemptionKeys(search);
+
+  return (
+    <section className="space-y-3 pt-2">
+      <div className="flex flex-wrap items-end justify-between gap-3">
+        <div>
+          <h2 className="text-lg font-semibold">Redemption Keys</h2>
+          <p className="text-sm text-muted-foreground">{data?.pagination.totalCount ?? 0} available keys</p>
+        </div>
+        <div className="relative w-full max-w-sm">
+          <Search className="absolute left-2.5 top-2.5 size-4 text-muted-foreground" />
+          <Input placeholder="Search codes…" className="rounded-none pl-8" value={search} onChange={(event) => setSearch(event.target.value)} />
+        </div>
+      </div>
+      {isLoading ? (
+        <Skeleton className="h-64 w-full" />
+      ) : (
+        <div className="border">
+          <Table>
+            <TableHeader>
+              <TableRow>
+                <TableHead>Code</TableHead>
+                <TableHead>Duration</TableHead>
+                <TableHead>Status</TableHead>
+                <TableHead>Created</TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {data?.keys.map((key) => (
+                <TableRow key={key.id}>
+                  <TableCell>
+                    <button
+                      type="button"
+                      className="flex items-center gap-1.5 font-mono text-xs hover:text-primary"
+                      onClick={() => {
+                        navigator.clipboard.writeText(key.code);
+                        toast.success("Code copied");
+                      }}
+                    >
+                      <Copy className="size-3" /> {key.code}
+                    </button>
+                  </TableCell>
+                  <TableCell className="text-muted-foreground">{formatDuration(key.durationDays)}</TableCell>
+                  <TableCell>
+                    {key.redeemedAt ? (
+                      <Badge variant="outline" className="rounded-none border-muted-foreground/30 text-muted-foreground">
+                        Redeemed {key.redeemedByUsername ? `by ${key.redeemedByUsername}` : ""}
+                      </Badge>
+                    ) : (
+                      <Badge variant="outline" className="rounded-none border-emerald-500/40 text-emerald-500">
+                        <KeyRound className="size-3" /> Available
+                      </Badge>
+                    )}
+                  </TableCell>
+                  <TableCell className="text-muted-foreground">{formatDate(key.createdAt)}</TableCell>
+                </TableRow>
+              ))}
+              {data?.keys.length === 0 && (
+                <TableRow>
+                  <TableCell colSpan={4} className="text-center text-muted-foreground">
+                    No keys found.
+                  </TableCell>
+                </TableRow>
+              )}
+            </TableBody>
+          </Table>
+        </div>
+      )}
+    </section>
+  );
+}

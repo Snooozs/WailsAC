@@ -2,22 +2,11 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
 
 import * as api from "@/lib/api/client";
-import type { LicenseConfiguration, LicenseType, Permission, ServerLog, TicketStatus } from "@/lib/types";
+import type { LicenseConfiguration, Permission, ServerLog, TicketStatus } from "@/lib/types";
 import type { NativeWatchEntry } from "@/lib/use-live-channel";
 
 export function useLicenses(search?: string) {
   return useQuery({ queryKey: ["licenses", search ?? ""], queryFn: () => api.getLicenses(search) });
-}
-
-export function useCreateLicense() {
-  const queryClient = useQueryClient();
-  return useMutation({
-    mutationFn: api.createLicense,
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["licenses"] });
-      queryClient.invalidateQueries({ queryKey: ["admin-licenses"] });
-    },
-  });
 }
 
 export function useLicense(id: string) {
@@ -563,7 +552,7 @@ export function useServerHealthOverview() {
 export function useCreateRedemptionKeys() {
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: (input: { licenseType: LicenseType; durationDays: number | null; count: number }) =>
+    mutationFn: (input: { duration: api.RedemptionKeyDuration; count: number }) =>
       api.createRedemptionKeys(input),
     onSuccess: () => queryClient.invalidateQueries({ queryKey: ["redemption-keys"] }),
   });
