@@ -59,6 +59,7 @@ const EVIDENCE_RATE_WINDOW_MS = 10000;
 const EVIDENCE_MESSAGE_TYPES = new Set(["evidenceStart", "evidenceChunk", "evidenceFinalize"]);
 const ALLOWED_DOWNSTREAM_TYPES = new Set([
   "session:invalidate",
+  "configuration:update",
   "webrtc:start_stream_request",
   "webrtc:offer",
   "webrtc:ice_candidate_remote",

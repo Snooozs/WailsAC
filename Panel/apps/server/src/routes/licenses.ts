@@ -184,6 +184,15 @@ licensesRouter.patch("/licenses/:id", async (req, res) => {
     if (ipChanged) {
       publishDownstreamEvent(license.id, { type: "session:invalidate", reason: "server_ip_changed" });
     }
+    // Gameplay-proof is consumed by the already-connected FiveM server process. Push the changed
+    // value over the existing downstream channel immediately; otherwise the server would keep the
+    // value it received during its last auth handshake until a reconnect.
+    if (parsed.data.gameplayProofEnabled !== undefined) {
+      publishDownstreamEvent(license.id, {
+        type: "configuration:update",
+        gameplayProofEnabled: updated.gameplayProofEnabled,
+      });
+    }
     res.json(serializeLicense(updated));
   } catch (err) {
     if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === "P2002") {

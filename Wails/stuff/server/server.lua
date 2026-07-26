@@ -3479,6 +3479,16 @@ local function decodeJsonTable(payloadJson)
     return data
 end
 
+-- Panel configuration changes are pushed over the already-authenticated ingress socket so an
+-- open server session does not keep a stale gameplay-proof setting until its next reconnect.
+AddEventHandler('wails:push:configuration:update', function(capability, payloadJson)
+    if not guardInternalEvent(capability, 'wails:push:configuration:update') then return end
+    local data = decodeJsonTable(payloadJson)
+    if not data or type(data.gameplayProofEnabled) ~= 'boolean' then return end
+    gameplayProofEnabled = data.gameplayProofEnabled
+    logDev('gameplay proof updated: ' .. tostring(gameplayProofEnabled))
+end)
+
 -- NUI -> client -> server evidence relay. Every phase must match a capture the server itself
 -- initiated for this exact source; a client can never upload arbitrary evidence for another
 -- player or attach a clip to a ban of its choosing.

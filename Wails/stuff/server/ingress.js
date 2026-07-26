@@ -50,6 +50,7 @@ const pendingById = new Map();
 const outboundRequestPrefix = crypto.randomBytes(12).toString('hex');
 let outboundRequestCounter = 0;
 const ALLOWED_DOWNSTREAM_PUSH_TYPES = new Set([
+    'configuration:update',
     'webrtc:start_stream_request',
     'webrtc:offer',
     'webrtc:ice_candidate_remote',
