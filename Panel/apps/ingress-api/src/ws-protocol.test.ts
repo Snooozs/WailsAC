@@ -1,0 +1,232 @@
+import { EventEmitter } from "node:events";
+import { createServer, type Server } from "node:http";
+import { describe, expect, it, vi } from "vitest";
+import WebSocket from "ws";
+
+import {
+  attachRawUpgradeErrorGuard,
+  claimIngressUpgrade,
+  createIngressWebSocketServer,
+  INGRESS_EVIDENCE_FRAME_MAX_BYTES,
+  INGRESS_INTEGRITY_FRAME_MAX_BYTES,
+  INGRESS_ROUTINE_FRAME_MAX_BYTES,
+  INGRESS_WS_MAX_PAYLOAD_BYTES,
+  isIncomingMessageFrameSizeAllowed,
+  parseIncomingMessage,
+  runUpgradeSafely,
+  attachWebSocketErrorCleanup,
+} from "./ws-protocol.js";
+
+const REQUEST_ID = `${"a".repeat(24)}-1`;
+
+describe("ingress WebSocket protocol shell", () => {
+  it("destroys upgrade sockets for every unowned path", () => {
+    const socket = { destroy: vi.fn() };
+    expect(claimIngressUpgrade(socket, "/other")).toBeNull();
+    expect(socket.destroy).toHaveBeenCalledTimes(1);
+
+    socket.destroy.mockClear();
+    expect(claimIngressUpgrade(socket, "/ws?sessionToken=test")).toBeNull();
+    expect(socket.destroy).toHaveBeenCalledTimes(1);
+
+    socket.destroy.mockClear();
+    expect(claimIngressUpgrade(socket, "/ws")?.pathname).toBe("/ws");
+    expect(socket.destroy).not.toHaveBeenCalled();
+  });
+
+  it("guards raw socket errors during async authorization and releases on ownership transfer", () => {
+    const emitter = new EventEmitter();
+    const socket = Object.assign(emitter, {
+      destroyed: false,
+      destroy: vi.fn(function destroy(this: { destroyed: boolean }) {
+        this.destroyed = true;
+      }),
+    });
+    const onError = vi.fn();
+    const release = attachRawUpgradeErrorGuard(socket as never, onError);
+    expect(emitter.listenerCount("error")).toBe(1);
+
+    const rawError = new Error("raw socket reset");
+    emitter.emit("error", rawError);
+    expect(onError).toHaveBeenCalledWith(rawError);
+    expect(socket.destroy).toHaveBeenCalledTimes(1);
+    expect(emitter.listenerCount("error")).toBe(0);
+
+    const secondEmitter = new EventEmitter();
+    const secondSocket = Object.assign(secondEmitter, {
+      destroyed: false,
+      destroy: vi.fn(),
+    });
+    const transfer = attachRawUpgradeErrorGuard(secondSocket as never);
+    expect(secondEmitter.listenerCount("error")).toBe(1);
+    transfer();
+    expect(secondEmitter.listenerCount("error")).toBe(0);
+    release(); // idempotent
+  });
+
+  it.each([
+    "null",
+    "[]",
+    "42",
+    "\"heartbeat\"",
+  ])("rejects a non-object JSON envelope: %s", (raw) => {
+    expect(parseIncomingMessage(raw)).toEqual({
+      ok: false,
+      error: "invalid_message_envelope",
+    });
+  });
+
+  it("validates type, requestId, payload presence, and unknown envelope keys", () => {
+    expect(parseIncomingMessage("{}")).toEqual({
+      ok: false,
+      error: "invalid_message_type",
+    });
+    expect(parseIncomingMessage(JSON.stringify({
+      type: "not-real",
+      requestId: REQUEST_ID,
+      payload: {},
+    }))).toEqual({ ok: false, error: "invalid_message_type" });
+    expect(parseIncomingMessage(JSON.stringify({
+      type: "heartbeat",
+      requestId: "short",
+      payload: {},
+    }))).toEqual({ ok: false, error: "invalid_request_id" });
+    expect(parseIncomingMessage(JSON.stringify({
+      type: "heartbeat",
+      requestId: REQUEST_ID,
+    }))).toEqual({ ok: false, error: "invalid_message_envelope" });
+    expect(parseIncomingMessage(JSON.stringify({
+      type: "getPolicy",
+      requestId: REQUEST_ID,
+      payload: {},
+    }))).toEqual({ ok: false, error: "invalid_message_envelope" });
+    expect(parseIncomingMessage(JSON.stringify({
+      type: "heartbeat",
+      requestId: REQUEST_ID,
+      payload: {},
+      smuggled: true,
+    }))).toEqual({ ok: false, error: "invalid_message_envelope" });
+  });
+
+  it("accepts a canonical message", () => {
+    expect(parseIncomingMessage(JSON.stringify({
+      type: "heartbeat",
+      requestId: REQUEST_ID,
+      payload: { isOnline: true },
+    }))).toEqual({
+      ok: true,
+      message: {
+        type: "heartbeat",
+        requestId: REQUEST_ID,
+        payload: { isOnline: true },
+      },
+    });
+  });
+
+  it("grants the 2 MiB exception only to reportIntegrity and rejects exact oversize boundaries", () => {
+    const routine = {
+      type: "heartbeat" as const,
+      payload: {},
+    };
+    const integrity = {
+      type: "reportIntegrity" as const,
+      payload: {},
+    };
+    const evidence = {
+      type: "evidenceChunk" as const,
+      payload: {},
+    };
+
+    expect(isIncomingMessageFrameSizeAllowed(
+      routine,
+      INGRESS_ROUTINE_FRAME_MAX_BYTES
+    )).toBe(true);
+    expect(isIncomingMessageFrameSizeAllowed(
+      routine,
+      INGRESS_ROUTINE_FRAME_MAX_BYTES + 1
+    )).toBe(false);
+    expect(isIncomingMessageFrameSizeAllowed(
+      integrity,
+      INGRESS_INTEGRITY_FRAME_MAX_BYTES
+    )).toBe(true);
+    expect(isIncomingMessageFrameSizeAllowed(
+      integrity,
+      INGRESS_INTEGRITY_FRAME_MAX_BYTES + 1
+    )).toBe(false);
+    expect(isIncomingMessageFrameSizeAllowed(
+      evidence,
+      INGRESS_EVIDENCE_FRAME_MAX_BYTES + 1
+    )).toBe(false);
+  });
+
+  it.each(["redis unavailable", "database unavailable"])(
+    "destroys the upgrade socket when %s rejects",
+    async (reason) => {
+      const socket = {
+        destroyed: false,
+        destroy: vi.fn(function destroy(this: { destroyed: boolean }) {
+          this.destroyed = true;
+        }),
+      };
+      const onError = vi.fn();
+      await runUpgradeSafely(
+        socket as never,
+        async () => {
+          throw new Error(reason);
+        },
+        onError
+      );
+      expect(onError).toHaveBeenCalledWith(expect.objectContaining({ message: reason }));
+      expect(socket.destroy).toHaveBeenCalledTimes(1);
+      expect(socket.destroyed).toBe(true);
+    }
+  );
+
+  it("handles an open WebSocket error through centralized close cleanup", () => {
+    const emitter = new EventEmitter();
+    const ws = {
+      readyState: WebSocket.OPEN,
+      on: emitter.on.bind(emitter),
+      close: vi.fn(),
+      terminate: vi.fn(),
+    };
+    const onError = vi.fn();
+    attachWebSocketErrorCleanup(ws as never, onError);
+
+    const transportError = new Error("frame too large");
+    emitter.emit("error", transportError);
+    expect(onError).toHaveBeenCalledWith(transportError);
+    expect(ws.close).toHaveBeenCalledWith(1011, "transport_error");
+    expect(ws.terminate).not.toHaveBeenCalled();
+  });
+
+  it("rejects an oversized frame before application JSON parsing", async () => {
+    const httpServer: Server = createServer();
+    const wss = createIngressWebSocketServer();
+    wss.on("connection", (ws) => {
+      attachWebSocketErrorCleanup(ws, () => {});
+    });
+    httpServer.on("upgrade", (req, socket, head) => {
+      wss.handleUpgrade(req, socket, head, (ws) => {
+        wss.emit("connection", ws, req);
+      });
+    });
+    await new Promise<void>((resolve) => httpServer.listen(0, "127.0.0.1", resolve));
+    const address = httpServer.address();
+    if (!address || typeof address === "string") throw new Error("missing_test_address");
+
+    const client = new WebSocket(`ws://127.0.0.1:${address.port}`);
+    client.on("error", () => {});
+    const closeCode = new Promise<number>((resolve) => {
+      client.on("close", (code) => resolve(code));
+    });
+    await new Promise<void>((resolve) => client.on("open", () => resolve()));
+    client.send(Buffer.alloc(INGRESS_WS_MAX_PAYLOAD_BYTES + 1));
+
+    await expect(closeCode).resolves.toBe(1009);
+    await new Promise<void>((resolve) => wss.close(() => resolve()));
+    await new Promise<void>((resolve, reject) => {
+      httpServer.close((error) => (error ? reject(error) : resolve()));
+    });
+  }, 10_000);
+});

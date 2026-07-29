@@ -51,6 +51,7 @@ export function serializeLicense(license: DbLicense): License {
     isBanned: license.isBanned,
     banReason: license.banReason,
     gameplayProofEnabled: license.gameplayProofEnabled,
+    policyRevision: license.policyRevision,
     createdAt: license.createdAt.toISOString(),
   };
 }

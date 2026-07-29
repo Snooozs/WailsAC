@@ -9,17 +9,27 @@ import { useStreamViewer } from "@/lib/webrtc/use-stream-viewer";
 export function StreamViewer({
   licenseId,
   playerId,
+  playerLicense,
+  connectionEpoch,
+  resourceBootId,
   playerName,
   large = false,
 }: {
   licenseId: string;
   playerId: number;
+  playerLicense: string;
+  connectionEpoch: number;
+  resourceBootId: string;
   playerName: string;
   /** True when this is the only active stream - fills most of the page instead of sitting in a
    *  fixed 16:9 grid cell. */
   large?: boolean;
 }) {
-  const { stream, status } = useStreamViewer(licenseId, playerId, true);
+  const { stream, status } = useStreamViewer(
+    licenseId,
+    { playerId, playerLicense, connectionEpoch, resourceBootId },
+    true
+  );
   const videoRef = useRef<HTMLVideoElement>(null);
   const shouldShowVideo = stream && status !== "disconnected" && status !== "error";
 

@@ -1,0 +1,261 @@
+import type { Server } from "node:http";
+import express from "express";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+const {
+  getLicenseForPermissionMock,
+  getLicenseForOwnerOrPlatformAdminMock,
+  updateLicenseWithPolicyRevisionMock,
+  publishLicensePolicySnapshotMock,
+  publishDownstreamEventRequiredMock,
+  dbMock,
+} = vi.hoisted(() => ({
+  getLicenseForPermissionMock: vi.fn(),
+  getLicenseForOwnerOrPlatformAdminMock: vi.fn(),
+  updateLicenseWithPolicyRevisionMock: vi.fn(),
+  publishLicensePolicySnapshotMock: vi.fn(),
+  publishDownstreamEventRequiredMock: vi.fn(),
+  dbMock: {
+    license: { findMany: vi.fn() },
+  },
+}));
+
+vi.mock("@wails/database", () => ({
+  db: dbMock,
+  Prisma: {
+    PrismaClientKnownRequestError: class PrismaClientKnownRequestError extends Error {},
+  },
+}));
+vi.mock("../lib/license-access.js", () => ({
+  getAccessibleLicenseWhere: vi.fn(),
+  getOwnedLicense: vi.fn(),
+  getLicenseForPermission: getLicenseForPermissionMock,
+  getLicenseForOwnerOrPlatformAdmin: getLicenseForOwnerOrPlatformAdminMock,
+}));
+vi.mock("../lib/health-status.js", () => ({ computeHealthStatus: vi.fn() }));
+vi.mock("../lib/discord-webhooks.js", () => ({
+  invalidateLicenseWebhookCache: vi.fn(),
+  isDiscordWebhookUrl: vi.fn(() => true),
+  isLicenseWebhookSetting: vi.fn(() => false),
+}));
+vi.mock("../lib/license-policy.js", () => ({
+  updateLicenseWithPolicyRevision: updateLicenseWithPolicyRevisionMock,
+  publishLicensePolicySnapshot: publishLicensePolicySnapshotMock,
+}));
+vi.mock("../realtime/hub.js", () => ({
+  publishDownstreamEventRequired: publishDownstreamEventRequiredMock,
+}));
+
+import { licensesRouter } from "./licenses.js";
+
+let httpServer: Server | null = null;
+
+afterEach(async () => {
+  if (!httpServer) return;
+  await new Promise<void>((resolve, reject) => {
+    httpServer!.close((error) => (error ? reject(error) : resolve()));
+  });
+  httpServer = null;
+});
+
+describe("license settings authorization", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    dbMock.license.findMany.mockResolvedValue([]);
+    getLicenseForPermissionMock.mockResolvedValue({
+      id: "license-1",
+      ownerId: "owner-1",
+      serverIp: "203.0.113.10",
+    });
+    // The caller is an invited CONFIGURATION member, not the license owner.
+    getLicenseForOwnerOrPlatformAdminMock.mockResolvedValue(null);
+  });
+
+  it("rejects malformed IPv6 instead of accepting colon-only strings", async () => {
+    getLicenseForOwnerOrPlatformAdminMock.mockResolvedValue({
+      id: "license-1",
+      ownerId: "owner-1",
+    });
+    const app = express();
+    app.use(express.json());
+    app.use((req, _res, next) => {
+      req.user = {
+        id: "owner-1",
+        username: "owner",
+        email: "owner@example.test",
+        isAdmin: false,
+      };
+      next();
+    });
+    app.use(licensesRouter);
+    await new Promise<void>((resolve, reject) => {
+      httpServer = app.listen(0, "127.0.0.1", (error?: Error) => {
+        if (error) reject(error);
+        else resolve();
+      });
+    });
+    const address = httpServer!.address();
+    if (!address || typeof address === "string") throw new Error("missing_test_address");
+
+    const response = await fetch(
+      `http://127.0.0.1:${address.port}/licenses/license-1`,
+      {
+        method: "PATCH",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ serverIp: "::::" }),
+      }
+    );
+
+    expect(response.status).toBe(400);
+    expect(updateLicenseWithPolicyRevisionMock).not.toHaveBeenCalled();
+  });
+
+  it("rejects a semantic duplicate of a legacy expanded IPv6 pin", async () => {
+    getLicenseForOwnerOrPlatformAdminMock.mockResolvedValue({
+      id: "license-1",
+      ownerId: "owner-1",
+    });
+    dbMock.license.findMany.mockResolvedValue([
+      {
+        id: "license-2",
+        serverIp: "2001:0DB8:0000:0000:0000:0000:0000:0001",
+      },
+    ]);
+    const app = express();
+    app.use(express.json());
+    app.use((req, _res, next) => {
+      req.user = {
+        id: "owner-1",
+        username: "owner",
+        email: "owner@example.test",
+        isAdmin: false,
+      };
+      next();
+    });
+    app.use(licensesRouter);
+    await new Promise<void>((resolve, reject) => {
+      httpServer = app.listen(0, "127.0.0.1", (error?: Error) => {
+        if (error) reject(error);
+        else resolve();
+      });
+    });
+    const address = httpServer!.address();
+    if (!address || typeof address === "string") throw new Error("missing_test_address");
+
+    const response = await fetch(
+      `http://127.0.0.1:${address.port}/licenses/license-1`,
+      {
+        method: "PATCH",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ serverIp: "2001:db8::1" }),
+      }
+    );
+
+    expect(response.status).toBe(409);
+    await expect(response.json()).resolves.toEqual({ error: "ip_already_in_use" });
+    expect(updateLicenseWithPolicyRevisionMock).not.toHaveBeenCalled();
+  });
+
+  it("does not let a CONFIGURATION member repin the server IP", async () => {
+    const app = express();
+    app.use(express.json());
+    app.use((req, _res, next) => {
+      req.user = {
+        id: "member-1",
+        username: "member",
+        email: "member@example.test",
+        isAdmin: false,
+      };
+      next();
+    });
+    app.use(licensesRouter);
+
+    await new Promise<void>((resolve, reject) => {
+      httpServer = app.listen(0, "127.0.0.1", (error?: Error) => {
+        if (error) reject(error);
+        else resolve();
+      });
+    });
+    const address = httpServer!.address();
+    if (!address || typeof address === "string") throw new Error("missing_test_address");
+
+    const response = await fetch(
+      `http://127.0.0.1:${address.port}/licenses/license-1`,
+      {
+        method: "PATCH",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ serverIp: "198.51.100.20" }),
+      }
+    );
+
+    expect(response.status).toBe(403);
+    await expect(response.json()).resolves.toEqual({
+      error: "server_ip_owner_required",
+    });
+    expect(getLicenseForOwnerOrPlatformAdminMock).toHaveBeenCalledWith(
+      "license-1",
+      expect.objectContaining({ id: "member-1", isAdmin: false })
+    );
+    expect(updateLicenseWithPolicyRevisionMock).not.toHaveBeenCalled();
+    expect(publishLicensePolicySnapshotMock).not.toHaveBeenCalled();
+    expect(publishDownstreamEventRequiredMock).not.toHaveBeenCalled();
+  });
+
+  it("does not report a successful IP repin when immediate session invalidation fails", async () => {
+    getLicenseForOwnerOrPlatformAdminMock.mockResolvedValue({
+      id: "license-1",
+      ownerId: "owner-1",
+    });
+    updateLicenseWithPolicyRevisionMock.mockResolvedValue({
+      id: "license-1",
+      ownerId: "owner-1",
+      serverIp: "198.51.100.20",
+      policyRevision: 1,
+    });
+    publishDownstreamEventRequiredMock.mockRejectedValue(
+      new Error("no_downstream_subscriber:license-1")
+    );
+
+    const app = express();
+    app.use(express.json());
+    app.use((req, _res, next) => {
+      req.user = {
+        id: "owner-1",
+        username: "owner",
+        email: "owner@example.test",
+        isAdmin: false,
+      };
+      next();
+    });
+    app.use(licensesRouter);
+
+    await new Promise<void>((resolve, reject) => {
+      httpServer = app.listen(0, "127.0.0.1", (error?: Error) => {
+        if (error) reject(error);
+        else resolve();
+      });
+    });
+    const address = httpServer!.address();
+    if (!address || typeof address === "string") throw new Error("missing_test_address");
+
+    const response = await fetch(
+      `http://127.0.0.1:${address.port}/licenses/license-1`,
+      {
+        method: "PATCH",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ serverIp: "198.51.100.20" }),
+      }
+    );
+
+    expect(response.status).toBe(503);
+    await expect(response.json()).resolves.toEqual({
+      error: "session_invalidation_failed",
+    });
+    expect(updateLicenseWithPolicyRevisionMock).toHaveBeenCalledOnce();
+    expect(publishDownstreamEventRequiredMock).toHaveBeenCalledWith(
+      "license-1",
+      { type: "session:invalidate", reason: "server_ip_changed" }
+    );
+    expect(publishLicensePolicySnapshotMock).not.toHaveBeenCalled();
+  });
+});

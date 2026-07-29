@@ -23,9 +23,16 @@ import {
 import { getSystemMetrics } from "../lib/system-metrics.js";
 import { getAccessibleLicenseWhere } from "../lib/license-access.js";
 import { isUpdateSigningConfigured, signUpdateBundle } from "../lib/update-signing.js";
-import { publishDownstreamEvent } from "../realtime/hub.js";
+import {
+  publishDownstreamEvent,
+  publishDownstreamEventRequired,
+} from "../realtime/hub.js";
 import { decryptDevLogBatch, isDevLogDecryptionConfigured } from "../lib/devlog-crypto.js";
 import { computeHealthStatus } from "../lib/health-status.js";
+import {
+  matchesLivePlayerTarget,
+  resolveLivePlayerTarget,
+} from "../lib/live-player-target.js";
 
 export const adminRouter = Router();
 
@@ -783,9 +790,12 @@ adminRouter.post("/admin/licenses/:id/modify-duration", async (req, res) => {
 });
 
 const nativeWatchSchema = z.object({
-  serverId: z.number().int().nonnegative(),
+  serverId: z.number().int().min(1).max(65_535),
+  playerLicense: z.string().min(1).max(256),
+  connectionEpoch: z.number().int().min(1).max(Number.MAX_SAFE_INTEGER),
+  resourceBootId: z.string().regex(/^[a-f0-9]{64}$/),
   enabled: z.boolean(),
-});
+}).strict();
 
 /**
  * Wails-staff-only diagnostic toggle (native value watcher, see Wails/CLAUDE.md) — mounted under
@@ -803,10 +813,31 @@ adminRouter.post("/admin/licenses/:licenseId/native-watch", async (req, res) => 
   const license = await db.license.findUnique({ where: { id: req.params.licenseId } });
   if (!license) return res.status(404).json({ error: "not_found" });
 
-  publishDownstreamEvent(license.id, {
-    type: "player:watchNatives",
-    serverId: parsed.data.serverId,
-    enabled: parsed.data.enabled,
-  });
+  const target = await resolveLivePlayerTarget(license.id, parsed.data.serverId);
+  if (
+    !target
+    || !matchesLivePlayerTarget(target, {
+      playerId: parsed.data.serverId,
+      playerLicense: parsed.data.playerLicense,
+      connectionEpoch: parsed.data.connectionEpoch,
+      resourceBootId: parsed.data.resourceBootId,
+    })
+  ) {
+    return res.status(409).json({ error: "stale_player_target" });
+  }
+
+  try {
+    await publishDownstreamEventRequired(license.id, {
+      type: "player:watchNatives",
+      serverId: target.playerId,
+      playerLicense: target.playerLicense,
+      connectionEpoch: target.connectionEpoch,
+      resourceBootId: target.resourceBootId,
+      enabled: parsed.data.enabled,
+    });
+  } catch (error) {
+    console.error(`Failed to dispatch native-watch for ${license.id}/${target.playerId}`, error);
+    return res.status(503).json({ error: "downstream_unavailable" });
+  }
   res.json({ ok: true });
 });

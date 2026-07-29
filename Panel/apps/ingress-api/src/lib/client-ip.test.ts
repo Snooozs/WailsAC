@@ -1,6 +1,7 @@
 import type { IncomingMessage } from "node:http";
 import { describe, expect, it } from "vitest";
 import { resolveCallerIp } from "./client-ip.js";
+import { resolveCallerRateLimitKey } from "./rate-limit-key.js";
 
 function request(remoteAddress: string, forwardedFor?: string): IncomingMessage {
   return {
@@ -32,5 +33,23 @@ describe("resolveCallerIp", () => {
     expect(resolveCallerIp(request("::ffff:203.0.113.9", "185.209.196.212"), "")).toBe(
       "203.0.113.9"
     );
+  });
+
+  it("keys trusted IPv6 callers by /64 for both HTTP and WebSocket limits", () => {
+    const first = resolveCallerRateLimitKey(
+      request("172.28.0.1", "2001:db8:1:2::10"),
+      "172.28.0.0/16"
+    );
+    const rotated = resolveCallerRateLimitKey(
+      request("172.28.0.1", "2001:db8:1:2::ffff"),
+      "172.28.0.0/16"
+    );
+    const otherSubnet = resolveCallerRateLimitKey(
+      request("172.28.0.1", "2001:db8:1:3::10"),
+      "172.28.0.0/16"
+    );
+
+    expect(first).toBe(rotated);
+    expect(otherSubnet).not.toBe(first);
   });
 });

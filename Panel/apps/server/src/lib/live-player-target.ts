@@ -1,0 +1,60 @@
+import Redis from "ioredis";
+import { z } from "zod";
+
+const redis = new Redis(process.env.REDIS_URL ?? "redis://localhost:56379");
+
+const liveTargetSchema = z.object({
+  id: z.number().int().min(1).max(65_535),
+  license: z.string().min(1).max(256),
+  connectionEpoch: z.number().int().min(1).max(Number.MAX_SAFE_INTEGER),
+  resourceBootId: z.string().regex(/^[a-f0-9]{64}$/),
+}).passthrough();
+
+const liveSnapshotSchema = z.array(liveTargetSchema).max(512);
+
+export type LivePlayerTarget = {
+  playerId: number;
+  playerLicense: string;
+  connectionEpoch: number;
+  resourceBootId: string;
+};
+
+export async function resolveLivePlayerTarget(
+  licenseId: string,
+  playerId: number
+): Promise<LivePlayerTarget | null> {
+  const raw = await redis.get(`license:${licenseId}:live-players`);
+  if (!raw) return null;
+  let value: unknown;
+  try {
+    value = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  const snapshot = liveSnapshotSchema.safeParse(value);
+  if (!snapshot.success) return null;
+  const player = snapshot.data.find((candidate) => candidate.id === playerId);
+  return player ? {
+    playerId: player.id,
+    playerLicense: player.license,
+    connectionEpoch: player.connectionEpoch,
+    resourceBootId: player.resourceBootId,
+  } : null;
+}
+
+export function matchesLivePlayerTarget(
+  target: LivePlayerTarget,
+  expected: {
+    playerId: number;
+    playerLicense: string;
+    connectionEpoch: number;
+    resourceBootId: string;
+  }
+): boolean {
+  return (
+    target.playerId === expected.playerId
+    && target.playerLicense === expected.playerLicense
+    && target.connectionEpoch === expected.connectionEpoch
+    && target.resourceBootId === expected.resourceBootId
+  );
+}

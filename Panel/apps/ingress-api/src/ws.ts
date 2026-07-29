@@ -1,11 +1,68 @@
 import type { Server } from "node:http";
-import { WebSocketServer } from "ws";
 import Redis from "ioredis";
+import type { RawData } from "ws";
 import { db, type License } from "@wails/database";
-import { toRuntimeLicenseSettings } from "@wails/types";
+import {
+  INGRESS_SOCKET_OWNER_TAKEOVER_CHANNEL_PREFIX,
+  toLicensePolicySnapshot,
+  type DownstreamDeliveryMetadata,
+  type DownstreamSocketTarget,
+} from "@wails/types";
+import {
+  decodeDownstreamMessage,
+  encodeDownstreamDeliveryAck,
+} from "./downstream-delivery.js";
+import { sendWithCallbackTimeout } from "./bounded-ws-send.js";
 import { resolveCallerIp } from "./lib/client-ip.js";
-import { normalizeIp } from "./lib/license-check.js";
-import { pendingSessionKey, redeemedSessionKey, REDEEMED_SESSION_TTL_SECONDS } from "./routes/auth.js";
+import { findLicenseByCallerIp } from "./lib/license-check.js";
+import { resolveCallerRateLimitKey } from "./lib/rate-limit-key.js";
+import { createOwnershipTransferGuard } from "./ownership-transfer-guard.js";
+import {
+  loadLicensePolicySnapshot,
+  revalidateLicenseSession,
+} from "./policy.js";
+import {
+  consumeBoundedKeyedFixedWindow,
+  consumeFixedWindowToken,
+  createBoundedKeyedFixedWindow,
+  createFixedWindowTokenBucket,
+  createPendingWorkBudget,
+  releasePendingWork,
+  reservePendingWork,
+  type FixedWindowTokenBucket,
+  type PendingWorkBudget,
+} from "./rate-limit.js";
+import {
+  redeemSessionToken,
+  sessionCredentialFromUpgradeHeaders,
+} from "./session-token.js";
+import {
+  acquireSocketOwnership,
+  enforceSocketOwnership,
+  publishIfSocketOwnerCurrent,
+  releaseSocketOwnership,
+  renewSocketOwnership,
+  SOCKET_OWNERSHIP_RENEW_INTERVAL_MS,
+  socketOwnershipMatchesTarget,
+  type SocketOwnership,
+} from "./socket-ownership.js";
+import {
+  attachRawUpgradeErrorGuard,
+  claimIngressUpgrade,
+  createIngressWebSocketServer,
+  INGRESS_INTEGRITY_FRAME_MAX_BYTES,
+  isIncomingMessageFrameSizeAllowed,
+  parseIncomingMessage,
+  runUpgradeSafely,
+  attachWebSocketErrorCleanup,
+  type IncomingMessage,
+} from "./ws-protocol.js";
+import {
+  canAcknowledgeThroughInboundFence,
+  createSocketInboundFence,
+  type SocketInboundFence,
+} from "./ws-inbound-fence.js";
+import { MESSAGE_WORK_RATE_LIMITS } from "./work-rate-limits.js";
 import {
   blacklistLicense,
   closeOpenPlayerSessions,
@@ -38,6 +95,9 @@ const downstreamSubscriber = new Redis(REDIS_URL);
 
 const DOWNSTREAM_PREFIX = "license:";
 const DOWNSTREAM_SUFFIX = ":downstream";
+const MAX_PENDING_DOWNSTREAM_EVENTS = 64;
+const MAX_PENDING_DOWNSTREAM_BYTES = 2 * 1024 * 1024;
+const MAX_DOWNSTREAM_EVENT_BYTES = 128 * 1024;
 
 // Per-socket message rate limit (applied in the ws.on("message") handler). Even an authenticated,
 // IP-pinned licensed server must not be able to flood the ingress — a compromised one could hammer
@@ -48,43 +108,348 @@ const MSG_RATE_BURST = 300; // messages
 const MSG_RATE_WINDOW_MS = 10000; // per 10s window → 30/s sustained
 
 // Evidence chunk uploads get their OWN, separate, more generous budget — a max-size capture
-// (8MB / 4KB chunks, see Wails/web/ui.js's EVIDENCE_UPLOAD_CHUNK_BYTES) is ~2048 evidenceChunk
+// (1 MiB / 2 KiB chunks, see Wails/web/ui.js's EVIDENCE_UPLOAD_CHUNK_BYTES) is 512 evidenceChunk
 // messages sent back-to-back, which would blow through the shared MSG_RATE_BURST above (and,
 // while it lasted, starve heartbeat/playerState/ban traffic sharing the same socket). Reviewed
 // 2026-07-17: this was previously counted against the shared bucket, silently corrupting captures
 // over ~300 chunks (a dropped chunk desyncs ingress-api's sequential chunkIndex bookkeeping in
-// handleEvidenceChunk). Reviewed again 2026-07-18: chunk size shrank from 18KB to 4KB (fixing
+// handleEvidenceChunk). Reviewed again 2026-07-18: chunk size shrank from 18KB to 2KB (fixing
 // every capture overflowing FXServer's reliable-event size and kicking the player before any
-// upload happened), which raises the chunk count for the same max clip size - burst raised to
-// match; must stay in lockstep with server.lua's own `evidence` RATE_LIMITS entry.
-const EVIDENCE_RATE_BURST = 2200;
+// upload happened). The current 520-message burst admits all 512 chunks plus begin/finalize and
+// a small retry margin; it must stay in lockstep with server.lua's own `evidence` RATE_LIMITS entry.
+const EVIDENCE_RATE_BURST = 520;
 const EVIDENCE_RATE_WINDOW_MS = 10000;
+const SESSION_REVALIDATE_INTERVAL_MS = 15_000;
+const PREAUTH_UPGRADE_RATE_BURST = 30;
+const PREAUTH_UPGRADE_RATE_WINDOW_MS = 60_000;
+const PREAUTH_UPGRADE_RATE_MAX_KEYS = 10_000;
+const MAX_PENDING_ROUTINE_MESSAGES = 128;
+const MAX_PENDING_ROUTINE_BYTES = 2 * 1024 * 1024;
+const MAX_PENDING_EVIDENCE_MESSAGES = 520;
+const MAX_PENDING_EVIDENCE_BYTES = 2 * 1024 * 1024;
 const EVIDENCE_MESSAGE_TYPES = new Set(["evidenceStart", "evidenceChunk", "evidenceFinalize"]);
-const ALLOWED_DOWNSTREAM_TYPES = new Set([
-  "session:invalidate",
-  "configuration:update",
-  "webrtc:start_stream_request",
-  "webrtc:offer",
-  "webrtc:ice_candidate_remote",
-  "webrtc:stop_stream",
-  "player:ban",
-  "player:watchNatives",
-  "console:execute",
-]);
+const _workRateLimitTypeCheck: Partial<Record<IncomingMessage["type"], {
+  capacity: number;
+  windowMs: number;
+}>> = MESSAGE_WORK_RATE_LIMITS;
+void _workRateLimitTypeCheck;
+function rawDataByteLength(raw: RawData): number {
+  if (Buffer.isBuffer(raw)) return raw.length;
+  if (Array.isArray(raw)) {
+    return raw.reduce((total, chunk) => total + chunk.length, 0);
+  }
+  return raw.byteLength;
+}
 
 /** Currently-connected FiveM sockets, keyed by license id — lets a downstream event (browser ->
  *  FiveM, e.g. a WebRTC offer) reach the one open connection for that license. Populated on
  *  successful connect below, cleared on close. */
 const fivemSockets = new Map<string, import("ws").WebSocket>();
 
-downstreamSubscriber.psubscribe(`${DOWNSTREAM_PREFIX}*${DOWNSTREAM_SUFFIX}`).catch((err) => {
+type SocketPolicyState = {
+  licenseId: string;
+  ws: import("ws").WebSocket;
+  ownership: SocketOwnership;
+  ownershipLost: boolean;
+  ownershipRenewalTimer: NodeJS.Timeout | null;
+  ownershipRenewalPromise: Promise<void> | null;
+  inboundFence: SocketInboundFence;
+  ready: boolean;
+  pushReady: boolean;
+  downstreamReady: boolean;
+  initializing: boolean;
+  refreshRequested: number;
+  refreshApplied: number;
+  refreshPromise: Promise<void> | null;
+  lastSentRevision: number;
+  pendingDownstream: Array<{
+    message: string;
+    bytes: number;
+    delivery: DownstreamDeliveryMetadata | null;
+    target: DownstreamSocketTarget | null;
+  }>;
+  pendingDownstreamBudget: PendingWorkBudget;
+  downstreamQueue: Promise<void>;
+};
+
+const socketPolicyStates = new Map<string, SocketPolicyState>();
+
+function isCurrentPolicySocket(state: SocketPolicyState): boolean {
+  return (
+    !state.ownershipLost
+    &&
+    fivemSockets.get(state.licenseId) === state.ws
+    && socketPolicyStates.get(state.licenseId) === state
+  );
+}
+
+function closeForOwnershipLoss(
+  state: SocketPolicyState,
+  reason: unknown
+): void {
+  if (state.ownershipLost) return;
+  state.ownershipLost = true;
+  state.inboundFence.seal();
+  if (state.ownershipRenewalTimer) {
+    clearInterval(state.ownershipRenewalTimer);
+    state.ownershipRenewalTimer = null;
+  }
+  console.warn(`Ingress socket ownership lost for license ${state.licenseId}`, reason);
+  if (state.ws.readyState === state.ws.OPEN) {
+    state.ws.close(1008, "socket_ownership_lost");
+  } else if (state.ws.readyState === state.ws.CONNECTING) {
+    state.ws.terminate();
+  }
+}
+
+async function verifySocketOwnership(
+  state: SocketPolicyState
+): Promise<boolean> {
+  if (!isCurrentPolicySocket(state)) return false;
+  return enforceSocketOwnership(
+    redis,
+    state.ownership,
+    (reason) => closeForOwnershipLoss(state, reason)
+  );
+}
+
+function startSocketOwnershipRenewal(state: SocketPolicyState): void {
+  const renew = () => {
+    if (
+      state.ownershipLost
+      || state.ownershipRenewalPromise
+      || !isCurrentPolicySocket(state)
+    ) return;
+    const renewal = (async () => {
+      try {
+        if (!(await renewSocketOwnership(redis, state.ownership))) {
+          closeForOwnershipLoss(state, "lease_renewal_rejected");
+        }
+      } catch (error) {
+        closeForOwnershipLoss(state, error);
+      }
+    })().finally(() => {
+      if (state.ownershipRenewalPromise === renewal) {
+        state.ownershipRenewalPromise = null;
+      }
+    });
+    state.ownershipRenewalPromise = renewal;
+  };
+  state.ownershipRenewalTimer = setInterval(
+    renew,
+    SOCKET_OWNERSHIP_RENEW_INTERVAL_MS
+  );
+  state.ownershipRenewalTimer.unref();
+}
+
+function closeForPolicySyncFailure(state: SocketPolicyState, error: unknown): void {
+  console.error(`Failed to reconcile policy for license ${state.licenseId}`, error);
+  state.inboundFence.seal();
+  if (isCurrentPolicySocket(state)) {
+    try {
+      state.ws.terminate();
+    } catch (terminateError) {
+      console.error(
+        `Failed to terminate policy-failed socket for ${state.licenseId}`,
+        terminateError
+      );
+    }
+  }
+}
+
+async function drainPolicyRefreshes(state: SocketPolicyState): Promise<void> {
+  while (
+    state.ready
+    && state.pushReady
+    && isCurrentPolicySocket(state)
+    && state.refreshApplied < state.refreshRequested
+  ) {
+    const target = state.refreshRequested;
+    if (!(await verifySocketOwnership(state))) return;
+    const snapshot = await loadLicensePolicySnapshot(state.licenseId);
+    if (!snapshot) throw new Error("license_not_found");
+    if (!(await verifySocketOwnership(state))) return;
+
+    setGameplayProofEnabled(state.licenseId, snapshot.gameplayProofEnabled);
+    if (
+      snapshot.policyRevision > state.lastSentRevision
+      && state.ws.readyState === state.ws.OPEN
+    ) {
+      state.ws.send(JSON.stringify({
+        type: "configuration:update",
+        ...snapshot,
+      }));
+      state.lastSentRevision = snapshot.policyRevision;
+    }
+    state.refreshApplied = target;
+  }
+}
+
+function startPolicyRefresh(state: SocketPolicyState): void {
+  if (
+    !state.ready
+    || state.initializing
+    || state.refreshPromise
+    || !isCurrentPolicySocket(state)
+  ) return;
+  const refresh = drainPolicyRefreshes(state)
+    .catch((error) => {
+      closeForPolicySyncFailure(state, error);
+    })
+    .finally(() => {
+      if (state.refreshPromise === refresh) state.refreshPromise = null;
+      if (
+        state.ready
+        && isCurrentPolicySocket(state)
+        && state.refreshApplied < state.refreshRequested
+      ) {
+        startPolicyRefresh(state);
+      }
+    });
+  state.refreshPromise = refresh;
+}
+
+/** Redis configuration messages are wake-up hints only. Their body is ignored; every wake-up
+ * resolves the latest full snapshot from Postgres. A generation counter makes a notification
+ * arriving during an in-flight query trigger another read instead of being coalesced away. */
+function requestPolicyRefresh(licenseId: string): void {
+  const state = socketPolicyStates.get(licenseId);
+  if (!state || !state.inboundFence.isOpen()) return;
+  state.refreshRequested += 1;
+  startPolicyRefresh(state);
+}
+
+downstreamSubscriber.psubscribe(
+  `${DOWNSTREAM_PREFIX}*${DOWNSTREAM_SUFFIX}`,
+  `${INGRESS_SOCKET_OWNER_TAKEOVER_CHANNEL_PREFIX}*`
+).catch((err) => {
   console.error("Failed to subscribe to downstream channels", err);
 });
 
+downstreamSubscriber.on("error", (error) => {
+  console.error("Ingress downstream subscriber failed", error);
+  for (const state of socketPolicyStates.values()) {
+    closeForOwnershipLoss(state, error);
+  }
+});
+
+async function acknowledgeDownstreamDelivery(
+  state: SocketPolicyState,
+  delivery: DownstreamDeliveryMetadata,
+  target: DownstreamSocketTarget,
+  allowSealedInbound = false
+): Promise<boolean> {
+  if (
+    !socketOwnershipMatchesTarget(state.ownership, target)
+    || !canAcknowledgeThroughInboundFence(state.inboundFence, allowSealedInbound)
+    || !(await verifySocketOwnership(state))
+  ) {
+    return false;
+  }
+  try {
+    const subscribers = await publishIfSocketOwnerCurrent(
+      redis,
+      state.ownership,
+      delivery.ackChannel,
+      encodeDownstreamDeliveryAck(delivery, state.licenseId)
+    );
+    if (subscribers < 1) {
+      console.warn(`Downstream delivery ACK had no subscriber for license ${state.licenseId}`);
+    }
+    return subscribers > 0;
+  } catch (error) {
+    closeForOwnershipLoss(state, error);
+    return false;
+  }
+}
+
+/**
+ * Sends only through the socket that still owns this license in the current ingress process.
+ * Delivery is acknowledged after ws confirms that it accepted the frame. A socket superseded
+ * while the callback is pending cannot acknowledge the new command.
+ */
+async function forwardToCurrentSocket(
+  state: SocketPolicyState,
+  message: string,
+  delivery: DownstreamDeliveryMetadata,
+  target: DownstreamSocketTarget
+): Promise<boolean> {
+  if (
+    !socketOwnershipMatchesTarget(state.ownership, target)
+    || !(await verifySocketOwnership(state))
+    || state.ws.readyState !== state.ws.OPEN
+  ) {
+    return false;
+  }
+
+  const sendError = await sendWithCallbackTimeout(state.ws, message);
+  if (sendError) {
+    console.warn(`Failed to send downstream event for license ${state.licenseId}`, sendError);
+    if (
+      sendError.message !== "downstream_send_callback_timeout"
+      && isCurrentPolicySocket(state)
+      && state.ws.readyState === state.ws.OPEN
+    ) {
+      state.ws.close(1011, "downstream_send_failed");
+    }
+    return false;
+  }
+
+  try {
+    return await acknowledgeDownstreamDelivery(state, delivery, target);
+  } catch (ackError) {
+    closeForOwnershipLoss(state, ackError);
+    return false;
+  }
+}
+
+function enqueueDownstreamForward(
+  state: SocketPolicyState,
+  message: string,
+  bytes: number,
+  delivery: DownstreamDeliveryMetadata,
+  target: DownstreamSocketTarget
+): void {
+  if (!reservePendingWork(state.pendingDownstreamBudget, bytes)) {
+    closeForPolicySyncFailure(state, new Error("pending_downstream_overflow"));
+    return;
+  }
+  const queued = state.downstreamQueue.then(async () => {
+    await forwardToCurrentSocket(state, message, delivery, target);
+  }).catch((error) => {
+    closeForPolicySyncFailure(state, error);
+  });
+  state.downstreamQueue = queued.finally(() => {
+    releasePendingWork(state.pendingDownstreamBudget, bytes);
+  });
+}
+
 downstreamSubscriber.on("pmessage", (_pattern, channel, message) => {
+  if (channel.startsWith(INGRESS_SOCKET_OWNER_TAKEOVER_CHANNEL_PREFIX)) {
+    const licenseId = channel.slice(INGRESS_SOCKET_OWNER_TAKEOVER_CHANNEL_PREFIX.length);
+    const state = socketPolicyStates.get(licenseId);
+    if (state) {
+      // The ownership SET/PUBLISH is atomic inside Redis, but the acquiring command connection
+      // and this Pub/Sub connection are independent TCP streams. A delayed notification for A can
+      // therefore arrive locally after B's acquire reply already installed B. Treat every notice
+      // only as a wake-up and reconcile against the lease key, which remains the source of truth.
+      void verifySocketOwnership(state);
+    }
+    return;
+  }
   if (!channel.startsWith(DOWNSTREAM_PREFIX) || !channel.endsWith(DOWNSTREAM_SUFFIX)) return;
   const licenseId = channel.slice(DOWNSTREAM_PREFIX.length, -DOWNSTREAM_SUFFIX.length);
-  const ws = fivemSockets.get(licenseId);
+  const messageBytes = Buffer.byteLength(message, "utf8");
+  if (messageBytes > MAX_DOWNSTREAM_EVENT_BYTES) {
+    const policyState = socketPolicyStates.get(licenseId);
+    if (policyState) {
+      closeForPolicySyncFailure(policyState, new Error("downstream_message_too_large"));
+    }
+    return;
+  }
+
+  const decoded = decodeDownstreamMessage(message);
+  if (!decoded) return;
 
   // session:invalidate is handled here, not forwarded to the FiveM client - there's no Lua-side
   // handler for it and none is needed: the whole point is that this socket was authenticated
@@ -93,53 +458,93 @@ downstreamSubscriber.on("pmessage", (_pattern, channel, message) => {
   // in the upgrade handler below), so without this, an already-open connection from an old/now-
   // unpinned or newly-banned IP would just keep running under its stale in-memory license snapshot
   // until it happened to disconnect on its own.
-  let parsed: { type?: string } | null = null;
-  try {
-    parsed = JSON.parse(message);
-  } catch {
-    return;
-  }
-  if (!parsed || typeof parsed.type !== "string" || !ALLOWED_DOWNSTREAM_TYPES.has(parsed.type)) return;
-  if (parsed.type === "configuration:update") {
-    const enabled = (parsed as { gameplayProofEnabled?: unknown }).gameplayProofEnabled;
-    if (typeof enabled === "boolean") setGameplayProofEnabled(licenseId, enabled);
-  }
-  if (!ws) return;
-  if (parsed?.type === "session:invalidate") {
-    if (ws.readyState === ws.OPEN) ws.close(1000, "license_updated");
-    fivemSockets.delete(licenseId);
+  if (decoded.event.type === "configuration:update") {
+    requestPolicyRefresh(licenseId);
     return;
   }
 
-  if (ws.readyState === ws.OPEN) ws.send(message);
+  const policyState = socketPolicyStates.get(licenseId);
+  if (!policyState || !isCurrentPolicySocket(policyState)) return;
+  const ws = policyState.ws;
+
+  if (decoded.event.type === "session:invalidate") {
+    // Stop both newly-arriving and already-queued work before any asynchronous ACK round-trip.
+    // A graceful close alone can remain in CLOSING for ws's close timeout while still receiving
+    // frames, so administrative invalidation uses transport termination after ACK publication.
+    policyState.inboundFence.seal();
+    if (ws.readyState !== ws.OPEN) return;
+    if (
+      decoded.delivery
+      && decoded.target
+      && socketOwnershipMatchesTarget(policyState.ownership, decoded.target)
+    ) {
+      void acknowledgeDownstreamDelivery(
+        policyState,
+        decoded.delivery,
+        decoded.target,
+        true
+      ).finally(() => {
+        ws.terminate();
+      });
+      return;
+    }
+    // Raw administrative invalidations deliberately close every local generation. A required
+    // invalidation targeted at a newer owner also closes this stale local socket, but cannot ACK.
+    ws.terminate();
+    return;
+  }
+
+  if (!policyState.inboundFence.isOpen()) return;
+  if (!decoded.delivery || !decoded.target) return;
+  if (!socketOwnershipMatchesTarget(policyState.ownership, decoded.target)) {
+    void verifySocketOwnership(policyState);
+    return;
+  }
+
+  if (!policyState.downstreamReady) {
+    // `connected` must be the first frame (ingress.js enforces that). Buffer the very short
+    // registration-to-DB-snapshot window rather than letting a console/WebRTC push tear down an
+    // otherwise valid connection. A bound turns an abnormal Redis flood into a clean reconnect.
+    if (!reservePendingWork(policyState.pendingDownstreamBudget, messageBytes)) {
+      closeForPolicySyncFailure(policyState, new Error("pending_downstream_overflow"));
+      return;
+    }
+    policyState.pendingDownstream.push({
+      message: decoded.forwardMessage,
+      bytes: messageBytes,
+      delivery: decoded.delivery,
+      target: decoded.target,
+    });
+    return;
+  }
+
+  enqueueDownstreamForward(
+    policyState,
+    decoded.forwardMessage,
+    messageBytes,
+    decoded.delivery,
+    decoded.target
+  );
 });
 
-type IncomingMessage = {
-  requestId?: string;
-} & (
-  | { type: "heartbeat"; payload: unknown }
-  | { type: "healthReport"; payload: unknown }
-  | { type: "players"; payload: unknown }
-  | { type: "playerState"; payload: unknown }
-  | { type: "ban"; payload: unknown }
-  | { type: "logs"; payload: unknown }
-  | { type: "devLogs"; payload: unknown }
-  | { type: "blacklist"; payload: unknown }
-  | { type: "webrtcClientEvent"; payload: unknown }
-  | { type: "webrtcLivenessProbeRequest"; payload: unknown }
-  | { type: "nativeWatch"; payload: unknown }
-  | { type: "evidenceStart"; payload: unknown }
-  | { type: "evidenceChunk"; payload: unknown }
-  | { type: "evidenceFinalize"; payload: unknown }
-  | { type: "getBans" }
-  | { type: "getUpdate"; payload: unknown }
-  | { type: "reportIntegrity"; payload: unknown }
-);
+async function handlePolicyReconciliation(licenseId: string): Promise<HandlerResult> {
+  const snapshot = await loadLicensePolicySnapshot(licenseId);
+  if (!snapshot) return { ok: false, error: "license_not_found" };
+  setGameplayProofEnabled(licenseId, snapshot.gameplayProofEnabled);
+  return { ok: true, data: snapshot };
+}
 
 async function routeMessage(license: License, message: IncomingMessage): Promise<HandlerResult> {
   switch (message.type) {
-    case "heartbeat":
-      return handleHeartbeat(license, message.payload);
+    case "heartbeat": {
+      const heartbeat = await handleHeartbeat(license, message.payload);
+      if (!heartbeat.ok) return heartbeat;
+      // A full authoritative snapshot on every normal heartbeat repairs a completely lost Redis
+      // notification without requiring the client to notice a revision gap first.
+      const snapshot = toLicensePolicySnapshot(license);
+      setGameplayProofEnabled(license.id, snapshot.gameplayProofEnabled);
+      return { ok: true, data: snapshot };
+    }
     case "healthReport":
       return handleHealthReport(license, message.payload);
     case "players":
@@ -168,6 +573,8 @@ async function routeMessage(license: License, message: IncomingMessage): Promise
       return handleEvidenceFinalize(license, message.payload);
     case "getBans":
       return handleGetBans(license);
+    case "getPolicy":
+      return handlePolicyReconciliation(license.id);
     case "getUpdate":
       return handleGetUpdate(license, message.payload);
     case "reportIntegrity":
@@ -185,99 +592,288 @@ async function routeMessage(license: License, message: IncomingMessage): Promise
  * FiveM client must re-auth to get a fresh token for a new connection (see Root-CLAUDE.md).
  */
 export function attachIngressWebSocket(server: Server) {
-  const wss = new WebSocketServer({ noServer: true });
+  const wss = createIngressWebSocketServer();
+  const preauthUpgradeLimiter = createBoundedKeyedFixedWindow(
+    PREAUTH_UPGRADE_RATE_BURST,
+    PREAUTH_UPGRADE_RATE_WINDOW_MS,
+    PREAUTH_UPGRADE_RATE_MAX_KEYS
+  );
 
-  server.on("upgrade", async (req, socket, head) => {
-    const url = new URL(req.url ?? "", "http://internal");
-    if (url.pathname !== "/ws") return;
+  server.on("upgrade", (req, socket, head) => {
+    const releaseRawSocketGuard = attachRawUpgradeErrorGuard(socket);
+    void runUpgradeSafely(socket, async () => {
+    const url = claimIngressUpgrade(socket, req.url);
+    if (!url) return;
 
-    const sessionToken = url.searchParams.get("sessionToken");
-    if (!sessionToken) {
-      socket.destroy();
-      return;
-    }
-
-    const pendingLicenseId = await redis.get(pendingSessionKey(sessionToken));
-    if (!pendingLicenseId) {
-      // Anti-Crack: a token that's merely unknown/expired (never issued, or issued but never
-      // redeemed, past its 5-minute TTL) is indistinguishable from one that WAS valid and got
-      // redeemed already — unless it shows up under redeemedSessionKey, written the moment a
-      // valid token gets consumed below. A hit there means this exact single-use token is being
-      // presented a second time: a replay, not an honest race or a stale token, so blacklist the
-      // license it was issued for.
-      const replayedLicenseId = await redis.get(redeemedSessionKey(sessionToken));
-      if (replayedLicenseId) {
-        await blacklistLicense(replayedLicenseId, "session token replay (single-use token reused)");
-      }
-      socket.destroy();
-      return;
-    }
-
-    // Token is single-use: whether the upgrade succeeds or not from here, it's spent. Recorded
-    // under redeemedSessionKey (see above) so a later reuse of this same token within the window
-    // is detectable as a replay instead of looking like a plain unknown/expired token.
-    await redis.del(pendingSessionKey(sessionToken));
-    await redis.set(redeemedSessionKey(sessionToken), pendingLicenseId, "EX", REDEEMED_SESSION_TTL_SECONDS);
-
-    const license = await db.license.findUnique({ where: { id: pendingLicenseId } });
-    // Raw upgrade requests bypass Express, so req.socket.remoteAddress is Caddy's Docker gateway
-    // (172.28.0.1) in production. Resolve the trusted forwarded chain exactly like /auth does;
-    // comparing the gateway to the pinned public IP would falsely blacklist every valid license.
     const callerIp = resolveCallerIp(req);
-    const licenseIp = license?.serverIp ? normalizeIp(license.serverIp) : null;
-
-    if (!license || license.isBanned) {
+    const callerRateLimitKey = resolveCallerRateLimitKey(req);
+    if (
+      !callerIp
+      || !consumeBoundedKeyedFixedWindow(
+        preauthUpgradeLimiter,
+        callerRateLimitKey,
+        Date.now()
+      )
+    ) {
       socket.destroy();
       return;
     }
 
-    if (licenseIp !== callerIp) {
-      // Anti-Crack: a *valid, freshly-redeemed* token being presented from an IP that isn't the
-      // license's pinned serverIp means either the token leaked to a second host, or the FXServer
-      // itself changed IP without the Panel being updated (the false-positive risk this is
-      // weighed against) — normalizeIp() (lib/license-check.ts) already collapses the
-      // "::ffff:"-prefixed dual-stack form and the two loopback spellings before this comparison,
-      // which covers the common false-positive source; a genuine IP change (e.g. DHCP lease
-      // renewal, host migration) still blacklists, requiring the customer to re-pin serverIp in
-      // the Panel and have the license's isBanned manually cleared afterward.
-      await blacklistLicense(
-        license.id,
-        `session token used from a non-pinned IP (issued for ${licenseIp}, WS from ${callerIp})`
+    // Tokens never belong in the request target: reverse proxies commonly retain it in access
+    // logs. `claimIngressUpgrade` rejects every query. Authorization is carried either in one
+    // exact Bearer header (`ws` client) or one exact subprotocol (standards WebSocket fallback).
+    const credential = sessionCredentialFromUpgradeHeaders(
+      req.headers.authorization,
+      req.headers["sec-websocket-protocol"]
+    );
+    if (!credential) {
+      socket.destroy();
+      return;
+    }
+
+    // Resolve the active IP-bound license before touching token state. A stolen token presented
+    // from another host can neither consume the victim's token nor blacklist the victim.
+    const callerLicense = await findLicenseByCallerIp(callerIp);
+    if (!callerLicense.ok) {
+      console.warn(
+        `[ingress-auth] rejected WebSocket caller before token redemption (${callerLicense.error})`
+      );
+      socket.destroy();
+      return;
+    }
+    const license = callerLicense.license;
+    const redemption = await redeemSessionToken(redis, credential.token, license.id);
+    if (redemption.status !== "redeemed") {
+      // Replays and mismatches are rejected and logged, never converted into a permanent license
+      // punishment: possession alone does not prove which host exposed or retried the token.
+      console.warn(
+        `[ingress-auth] rejected session token for license ${license.id} (${redemption.status})`
       );
       socket.destroy();
       return;
     }
 
-    wss.handleUpgrade(req, socket, head, (ws) => {
+    // Successful redemption is now bound atomically to this already-validated license id.
+    const ownership = await acquireSocketOwnership(redis, license.id);
+    let ownershipTransferred = false;
+    const ownershipTransferGuard = createOwnershipTransferGuard(
+      socket,
+      async () => {
+        await releaseSocketOwnership(redis, ownership).catch((error) => {
+        console.error(`Failed to release unclaimed socket ownership for ${license.id}`, error);
+          return false;
+        });
+      }
+    );
+
+    try {
+      releaseRawSocketGuard();
+      wss.handleUpgrade(req, socket, head, (ws) => {
+      ownershipTransferred = true;
+      ownershipTransferGuard.transfer();
+      attachWebSocketErrorCleanup(ws);
       // Cap concurrent sockets per license at 1, newest wins — a stale connection (network drop
       // the other side never saw, or a reconnect that raced this one) shouldn't get to sit open
       // forever alongside the new one. The old socket's own "close" handler below is a no-op
       // here since fivemSockets already points at the new ws by the time it fires.
       const existing = fivemSockets.get(license.id);
+      const existingState = socketPolicyStates.get(license.id);
+      if (existingState) {
+        closeForOwnershipLoss(existingState, "superseded_by_new_connection");
+      }
       if (existing && existing.readyState === existing.OPEN) {
         existing.close(1000, "superseded_by_new_connection");
       }
 
       fivemSockets.set(license.id, ws);
+      const policyState: SocketPolicyState = {
+        licenseId: license.id,
+        ws,
+        ownership,
+        ownershipLost: false,
+        ownershipRenewalTimer: null,
+        ownershipRenewalPromise: null,
+        inboundFence: createSocketInboundFence(),
+        ready: false,
+        pushReady: false,
+        downstreamReady: false,
+        initializing: true,
+        refreshRequested: 0,
+        refreshApplied: 0,
+        refreshPromise: null,
+        lastSentRevision: -1,
+        pendingDownstream: [],
+        pendingDownstreamBudget: createPendingWorkBudget(
+          MAX_PENDING_DOWNSTREAM_EVENTS,
+          MAX_PENDING_DOWNSTREAM_BYTES
+        ),
+        downstreamQueue: Promise.resolve(),
+      };
+      socketPolicyStates.set(license.id, policyState);
+      startSocketOwnershipRenewal(policyState);
+      let activeLicense = license;
+      let connectionInitialized = false;
+      let sessionRevalidationPromise: Promise<boolean> | null = null;
+
+      const revalidateActiveSession = (): Promise<boolean> => {
+        if (sessionRevalidationPromise) return sessionRevalidationPromise;
+        const revalidation: Promise<boolean> = (async () => {
+          try {
+            if (!(await verifySocketOwnership(policyState))) return false;
+            const current = await revalidateLicenseSession(activeLicense.id, callerIp);
+            if (!current) {
+              policyState.inboundFence.seal();
+              if (isCurrentPolicySocket(policyState) && ws.readyState === ws.OPEN) {
+                ws.terminate();
+              }
+              return false;
+            }
+            if (!(await verifySocketOwnership(policyState))) return false;
+            activeLicense = current;
+            return true;
+          } catch (error) {
+            closeForPolicySyncFailure(policyState, error);
+            return false;
+          }
+        })().finally(() => {
+          if (sessionRevalidationPromise === revalidation) {
+            sessionRevalidationPromise = null;
+          }
+        });
+        sessionRevalidationPromise = revalidation;
+        return revalidation;
+      };
+
+      // Heartbeats perform this same check, while the timer prevents a client that stops sending
+      // them from retaining a session after a lost invalidate publish.
+      const sessionValidationTimer = setInterval(() => {
+        if (connectionInitialized) void revalidateActiveSession();
+      }, SESSION_REVALIDATE_INTERVAL_MS);
+      sessionValidationTimer.unref();
 
       // Per-socket message-rate buckets (see MSG_RATE_*/EVIDENCE_RATE_* above). Each refills to
       // full once its own window elapses. Evidence messages draw from their own bucket so a
       // capture upload can never starve (or be starved by) routine heartbeat/playerState/ban
       // traffic sharing this same socket.
-      let msgTokens = MSG_RATE_BURST;
-      let msgLastRefill = Date.now();
-      let evidenceTokens = EVIDENCE_RATE_BURST;
-      let evidenceLastRefill = Date.now();
-
-      ws.send(
-        JSON.stringify({
-          type: "connected",
-          serverName: license.serverName,
-          configuration: license.configuration,
-          runtimeSettings: toRuntimeLicenseSettings(license.settings),
-          gameplayProofEnabled: license.gameplayProofEnabled,
-        })
+      const bucketStartedAt = Date.now();
+      const msgRateBucket = createFixedWindowTokenBucket(
+        MSG_RATE_BURST,
+        bucketStartedAt
       );
+      const evidenceRateBucket = createFixedWindowTokenBucket(
+        EVIDENCE_RATE_BURST,
+        bucketStartedAt
+      );
+      const workRateBuckets = new Map<
+        keyof typeof MESSAGE_WORK_RATE_LIMITS,
+        FixedWindowTokenBucket
+      >(
+        Object.keys(MESSAGE_WORK_RATE_LIMITS).map((type) => [
+          type as keyof typeof MESSAGE_WORK_RATE_LIMITS,
+          createFixedWindowTokenBucket(
+            MESSAGE_WORK_RATE_LIMITS[type as keyof typeof MESSAGE_WORK_RATE_LIMITS].capacity,
+            bucketStartedAt
+          ),
+        ])
+      );
+      const routinePendingBudget = createPendingWorkBudget(
+        MAX_PENDING_ROUTINE_MESSAGES,
+        MAX_PENDING_ROUTINE_BYTES
+      );
+      const evidencePendingBudget = createPendingWorkBudget(
+        MAX_PENDING_EVIDENCE_MESSAGES,
+        MAX_PENDING_EVIDENCE_BYTES
+      );
+
+      // Register the socket BEFORE this fresh read. A mutation between the pre-upgrade license
+      // check and registration can no longer fall into a blind window: its Redis wake-up is
+      // buffered in refreshRequested while ready=false, and this query itself sees mutations
+      // whose notification was already lost. Inbound frames wait on the same initialization.
+      const connectionReady: Promise<void> = (async () => {
+        try {
+          if (!(await verifySocketOwnership(policyState))) return;
+          const current = await revalidateLicenseSession(license.id, callerIp);
+          if (!current) {
+            policyState.inboundFence.seal();
+            if (isCurrentPolicySocket(policyState)) ws.terminate();
+            return;
+          }
+          if (
+            !(await verifySocketOwnership(policyState))
+            || ws.readyState !== ws.OPEN
+          ) return;
+
+          activeLicense = current;
+          // A second read after local socket registration supplies the freshest policy for the
+          // mandatory first `connected` frame. Redis events received around either read remain
+          // queued for reconciliation once the FXServer proves its Lua auth path has resumed.
+          const snapshot = await loadLicensePolicySnapshot(license.id);
+          if (!snapshot) {
+            policyState.inboundFence.seal();
+            ws.terminate();
+            return;
+          }
+          if (
+            !(await verifySocketOwnership(policyState))
+            || ws.readyState !== ws.OPEN
+          ) return;
+          setGameplayProofEnabled(license.id, snapshot.gameplayProofEnabled);
+          ws.send(JSON.stringify({
+            type: "connected",
+            serverName: current.serverName,
+            ...snapshot,
+          }));
+          policyState.lastSentRevision = snapshot.policyRevision;
+          policyState.ready = true;
+          // Do not emit any push yet. `connected` resolving inside ingress.js precedes delivery of
+          // the async result back into Lua; a push here could overtake that bridge and be rejected
+          // as pre-auth. The first valid inbound request below is the readiness barrier.
+          policyState.refreshRequested += 1;
+          connectionInitialized = true;
+        } catch (error) {
+          closeForPolicySyncFailure(policyState, error);
+        }
+      })();
+
+      const enableDownstreamPushes = async (): Promise<boolean> => {
+        if (policyState.downstreamReady) return true;
+        if (!connectionInitialized || !isCurrentPolicySocket(policyState)) return false;
+        policyState.pushReady = true;
+        try {
+          // Policy is always reconciled before any queued console/WebRTC/native-watch command.
+          await drainPolicyRefreshes(policyState);
+          if (
+            !(await verifySocketOwnership(policyState))
+            || ws.readyState !== ws.OPEN
+          ) return false;
+          while (policyState.pendingDownstream.length > 0) {
+            const pending = policyState.pendingDownstream.shift()!;
+            try {
+              if (
+                !pending.delivery
+                || !pending.target
+                || !(await forwardToCurrentSocket(
+                  policyState,
+                  pending.message,
+                  pending.delivery,
+                  pending.target
+                ))
+              ) {
+                throw new Error("downstream_socket_unavailable");
+              }
+            } finally {
+              releasePendingWork(policyState.pendingDownstreamBudget, pending.bytes);
+            }
+          }
+          policyState.downstreamReady = true;
+          policyState.initializing = false;
+          startPolicyRefresh(policyState);
+          return true;
+        } catch (error) {
+          closeForPolicySyncFailure(policyState, error);
+          return false;
+        }
+      };
 
       // Messages on this connection must be handled strictly in arrival order, one fully finished
       // before the next starts. `ws.on("message", async (raw) => {...})` alone does NOT give you
@@ -292,66 +888,134 @@ export function attachIngressWebSocket(server: Server) {
       // message through this per-socket promise queue serializes handling without blocking other
       // connections, which fixes the race without reintroducing head-of-line blocking across
       // different licenses.
-      let messageQueue: Promise<void> = Promise.resolve();
+      let messageQueue: Promise<void> = connectionReady;
+      let acceptingMessages = true;
 
       ws.on("message", (raw) => {
-        const handleMessage = async (): Promise<void> => {
-          let message: IncomingMessage;
-          try {
-            message = JSON.parse(raw.toString());
-          } catch {
-            // Anti-Crack: this socket is already authenticated (license is trusted at this point),
-            // so a frame that isn't even valid JSON isn't version skew — a legitimate client always
-            // sends JSON.stringify output. Most likely a tampered/rewritten ingress client. Close
-            // instead of just erroring so the (now-blacklisted) license can't keep the socket open.
-            await blacklistLicense(license.id, "malformed JSON frame on authenticated ingress socket");
-            ws.send(JSON.stringify({ type: "error", error: "invalid_json" }));
-            ws.close(1008, "anti_crack_violation");
-            // Keep the socket registered until "close" so the shared teardown below clears
-            // presence, the live-player snapshot, and open sessions for this path as well.
-            return;
-          }
+        if (!acceptingMessages || !policyState.inboundFence.isOpen()) return;
+        if (!connectionInitialized || !isCurrentPolicySocket(policyState)) {
+          acceptingMessages = false;
+          if (ws.readyState === ws.OPEN) ws.close(1008, "message_before_ready");
+          return;
+        }
 
+        const rawBytes = rawDataByteLength(raw);
+        // The WebSocket receiver already caps frames at 3 MiB. Refuse anything beyond the one
+        // 2 MiB integrity exception before paying JSON.parse cost; the parsed message below then
+        // selects the tighter 512 KiB routine or 16 KiB evidence limit.
+        if (rawBytes > INGRESS_INTEGRITY_FRAME_MAX_BYTES) {
+          acceptingMessages = false;
+          if (ws.readyState === ws.OPEN) ws.close(1009, "message_too_large");
+          return;
+        }
+        const parsedMessage = parseIncomingMessage(raw.toString());
+        if (!parsedMessage.ok) {
+          acceptingMessages = false;
+          void (async () => {
+            if (!(await verifySocketOwnership(policyState))) return;
+            if (parsedMessage.error === "invalid_json") {
+              await blacklistLicense(
+                activeLicense.id,
+                "malformed JSON frame on authenticated ingress socket"
+              );
+            }
+            if (ws.readyState === ws.OPEN) {
+              ws.send(JSON.stringify({ type: "error", error: parsedMessage.error }));
+              ws.close(1008, "invalid_message_envelope");
+            }
+          })().catch((error) => {
+            console.error("Failed to reject malformed ingress frame", error);
+            if (ws.readyState === ws.OPEN) ws.close(1011, "frame_rejection_failed");
+          });
+          return;
+        }
+        const message: IncomingMessage = parsedMessage.message;
+        const isEvidenceMessage = EVIDENCE_MESSAGE_TYPES.has(message.type);
+        if (!isIncomingMessageFrameSizeAllowed(message, rawBytes)) {
+          acceptingMessages = false;
+          const closeReason = message.type === "reportIntegrity"
+            ? "integrity_message_too_large"
+            : isEvidenceMessage
+              ? "evidence_message_too_large"
+              : "message_too_large";
+          if (ws.readyState === ws.OPEN) ws.close(1009, closeReason);
+          return;
+        }
+
+        const now = Date.now();
+        const withinRateLimit = isEvidenceMessage
+          ? consumeFixedWindowToken(
+              evidenceRateBucket,
+              EVIDENCE_RATE_BURST,
+              EVIDENCE_RATE_WINDOW_MS,
+              now
+            )
+          : consumeFixedWindowToken(
+              msgRateBucket,
+              MSG_RATE_BURST,
+              MSG_RATE_WINDOW_MS,
+              now
+            );
+        if (!withinRateLimit) {
+          acceptingMessages = false;
+          if (ws.readyState === ws.OPEN) ws.close(1008, "message_rate_exceeded");
+          return;
+        }
+
+        const workLimit = MESSAGE_WORK_RATE_LIMITS[
+          message.type as keyof typeof MESSAGE_WORK_RATE_LIMITS
+        ];
+        if (workLimit) {
+          const workBucket = workRateBuckets.get(
+            message.type as keyof typeof MESSAGE_WORK_RATE_LIMITS
+          );
           if (
-            message.requestId !== undefined
-            && (
-              typeof message.requestId !== "string"
-              || message.requestId.length < 26
-              || message.requestId.length > 80
-              || !/^[a-f0-9]{24}-[a-z0-9]+$/.test(message.requestId)
+            !workBucket
+            || !consumeFixedWindowToken(
+              workBucket,
+              workLimit.capacity,
+              workLimit.windowMs,
+              now
             )
           ) {
-            ws.send(JSON.stringify({ type: "error", error: "invalid_request_id", for: message.type }));
+            acceptingMessages = false;
+            if (ws.readyState === ws.OPEN) ws.close(1008, "message_work_rate_exceeded");
             return;
           }
+        }
 
-          // Evidence messages draw from their own dedicated bucket (see EVIDENCE_RATE_* above);
-          // everything else uses the shared per-socket bucket, unchanged.
-          const now = Date.now();
-          if (EVIDENCE_MESSAGE_TYPES.has(message.type)) {
-            if (now - evidenceLastRefill >= EVIDENCE_RATE_WINDOW_MS) {
-              evidenceTokens = EVIDENCE_RATE_BURST;
-              evidenceLastRefill = now;
-            }
-            if (evidenceTokens <= 0) return; // over the rate limit — drop without processing
-            evidenceTokens -= 1;
-          } else {
-            if (now - msgLastRefill >= MSG_RATE_WINDOW_MS) {
-              msgTokens = MSG_RATE_BURST;
-              msgLastRefill = now;
-            }
-            if (msgTokens <= 0) return; // over the rate limit — drop without processing
-            msgTokens -= 1;
-          }
+        const pendingBudget = isEvidenceMessage
+          ? evidencePendingBudget
+          : routinePendingBudget;
+        if (!reservePendingWork(pendingBudget, rawBytes)) {
+          acceptingMessages = false;
+          if (ws.readyState === ws.OPEN) ws.close(1013, "message_backlog_exceeded");
+          return;
+        }
+
+        const handleMessage = async (): Promise<void> => {
+          if (!policyState.inboundFence.isOpen()) return;
+          if (!(await verifySocketOwnership(policyState))) return;
+
+          // Any valid request proves that ingress.js's `connected` result crossed the JS->Lua
+          // bridge and Lua resumed far enough to call an export. Only now may unsolicited pushes
+          // be delivered without overtaking authConfigurationReady.
+          if (!(await enableDownstreamPushes())) return;
+
+          if (message.type === "heartbeat" && !(await revalidateActiveSession())) return;
+          if (!policyState.inboundFence.isOpen()) return;
+          if (!(await verifySocketOwnership(policyState))) return;
 
           let result: HandlerResult;
           try {
-            result = await routeMessage(license, message);
+            result = await routeMessage(activeLicense, message);
           } catch (error) {
             // A database/network failure must still settle the FiveM request. Leaving it to the
             // outer queue catch only logs the exception and makes the caller wait for its timeout,
             // which previously misclassified a rejected ban as an offline queue retry.
-            console.error(`Unhandled ingress handler error for license ${license.id}, message ${message.type}:`, error);
+            console.error(`Unhandled ingress handler error for license ${activeLicense.id}, message ${message.type}:`, error);
+            if (!policyState.inboundFence.isOpen()) return;
+            if (!(await verifySocketOwnership(policyState))) return;
             ws.send(JSON.stringify({
               type: "error",
               error: "internal_error",
@@ -360,12 +1024,25 @@ export function attachIngressWebSocket(server: Server) {
             }));
             return;
           }
+          if (!policyState.inboundFence.isOpen()) return;
+          if (!(await verifySocketOwnership(policyState))) return;
           if (result.ok) {
+            const antiCrackEnforced =
+              (message.type === "blacklist" || message.type === "reportIntegrity")
+              && typeof result.data === "object"
+              && result.data !== null
+              && "antiCrackEnforced" in result.data
+              && result.data.antiCrackEnforced === true;
             ws.send(JSON.stringify({
               type: `${message.type}:ack`,
               ...(message.requestId ? { requestId: message.requestId } : {}),
               ...(result.data ? { data: result.data } : {}),
             }));
+            if (antiCrackEnforced) {
+              // The DB verdict is already committed. End the authenticated trust session as
+              // defense in depth so a blacklisted resource cannot keep fetching fresh state.
+              ws.close(1008, "anti_crack_violation");
+            }
             return;
           }
 
@@ -380,22 +1057,33 @@ export function attachIngressWebSocket(server: Server) {
             // Only codes backed by an unambiguous tamper signal belong here. Unsupported message
             // types are deliberately log-only because rolling deployments can briefly put a newer
             // resource in front of an older ingress image.
-            await blacklistLicense(license.id, `ingress protocol violation: ${result.error}`);
+            if (!(await verifySocketOwnership(policyState))) return;
+            await blacklistLicense(activeLicense.id, `ingress protocol violation: ${result.error}`);
             ws.close(1008, "anti_crack_violation");
             // Keep the socket registered until "close"; every teardown path shares one cleanup.
           } else {
             // e.g. "invalid_body" — most likely a version-skew zod mismatch, not tampering. Log
             // only, no blacklist; the existing error response above already told the caller.
-            console.warn(`[anti-crack] license ${license.id}: non-tamper rejection (${result.error}) for ${message.type}`);
+            console.warn(`[anti-crack] license ${activeLicense.id}: non-tamper rejection (${result.error}) for ${message.type}`);
           }
         };
 
-        messageQueue = messageQueue.then(() => handleMessage()).catch((err) => {
-          console.error(`Unhandled error processing ingress message for license ${license.id}:`, err);
+        const queued = messageQueue.then(() => handleMessage()).catch((err) => {
+          console.error(`Unhandled error processing ingress message for license ${activeLicense.id}:`, err);
+        });
+        messageQueue = queued.finally(() => {
+          releasePendingWork(pendingBudget, rawBytes);
         });
       });
 
       ws.on("close", () => {
+        acceptingMessages = false;
+        policyState.inboundFence.seal();
+        clearInterval(sessionValidationTimer);
+        if (policyState.ownershipRenewalTimer) {
+          clearInterval(policyState.ownershipRenewalTimer);
+          policyState.ownershipRenewalTimer = null;
+        }
         // Session lives exactly as long as the socket — a new connection always needs a fresh
         // /auth + sessionToken. Clean disconnect also clears the live-players snapshot right
         // away instead of waiting out its TTL (handlePlayerState's safety net for the unclean
@@ -404,21 +1092,40 @@ export function attachIngressWebSocket(server: Server) {
         // connection superseded this one (see the cap above), the map already points at the new
         // ws, and clearing the shared live-players key here would blank the NEW connection's
         // snapshot for ~2s until its next playerState push.
-        if (fivemSockets.get(license.id) !== ws) return;
-        fivemSockets.delete(license.id);
-        redis.del(livePlayersKey(license.id)).catch((err) => {
-          console.error("Failed to clear live-players snapshot on disconnect", err);
-        });
-        closeOpenPlayerSessions(license.id, "INGRESS_DISCONNECTED").catch((err) => {
-          console.error("Failed to close player sessions on disconnect", err);
-        });
-        db.serverInfo.updateMany({
-          where: { licenseId: license.id },
-          data: { isOnline: false, playerCount: 0 },
-        }).catch((err) => {
-          console.error("Failed to mark server offline on disconnect", err);
-        });
+        const wasCurrentLocalSocket = fivemSockets.get(license.id) === ws;
+        if (wasCurrentLocalSocket) fivemSockets.delete(license.id);
+        if (socketPolicyStates.get(license.id) === policyState) {
+          socketPolicyStates.delete(license.id);
+        }
+        void releaseSocketOwnership(redis, policyState.ownership)
+          .then(async (released) => {
+            // A stale A->B socket close must never erase B's lease-derived shared state. Only the
+            // generation that compare-and-deleted its own still-current lease performs cleanup.
+            if (!released || !wasCurrentLocalSocket) return;
+            await Promise.allSettled([
+              redis.del(livePlayersKey(license.id)),
+              closeOpenPlayerSessions(license.id, "INGRESS_DISCONNECTED"),
+              db.serverInfo.updateMany({
+                where: { licenseId: license.id },
+                data: { isOnline: false, playerCount: 0 },
+              }),
+            ]);
+          })
+          .catch((error) => {
+            console.error(`Failed to release socket ownership for ${license.id}`, error);
+          });
       });
-    });
+      });
+      // createIngressWebSocketServer has no async verifyClient hook, so handleUpgrade either calls
+      // back synchronously or has aborted. Never leave a freshly-acquired lease to expire by TTL.
+      if (!ownershipTransferred) {
+        await ownershipTransferGuard.abort();
+        socket.destroy();
+      }
+    } catch (error) {
+      await ownershipTransferGuard.abort();
+      throw error;
+    }
+  });
   });
 }

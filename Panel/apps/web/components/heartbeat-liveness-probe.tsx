@@ -7,6 +7,9 @@ import { useStreamViewer } from "@/lib/webrtc/use-stream-viewer";
 
 type Probe = api.StreamRequest & {
   playerId: number;
+  playerLicense: string;
+  connectionEpoch: number;
+  resourceBootId: string;
   probeId: string;
 };
 
@@ -17,7 +20,17 @@ function ProbeConnection({ licenseId, probe, onFinished }: { licenseId: string; 
   // This deliberately has no <video>. It is a real Panel browser peer, but the purpose is only to
   // verify the connection's existence after a missing heartbeat, not to pop an unexpected camera
   // into whatever staff page happens to be open.
-  useStreamViewer(licenseId, probe.playerId, true, probe);
+  useStreamViewer(
+    licenseId,
+    {
+      playerId: probe.playerId,
+      playerLicense: probe.playerLicense,
+      connectionEpoch: probe.connectionEpoch,
+      resourceBootId: probe.resourceBootId,
+    },
+    true,
+    probe
+  );
 
   useEffect(() => {
     const timer = window.setTimeout(onFinished, PROBE_VIEWER_LIFETIME_MS);
@@ -43,10 +56,24 @@ export function HeartbeatLivenessProbe({ licenseId }: { licenseId: string }) {
       const detail = (event as CustomEvent).detail as { data?: unknown };
       const data = detail?.data;
       if (!data || typeof data !== "object") return;
-      const { playerId, probeId } = data as { playerId?: unknown; probeId?: unknown };
+      const { playerId, playerLicense, connectionEpoch, resourceBootId, probeId } = data as {
+        playerId?: unknown;
+        playerLicense?: unknown;
+        connectionEpoch?: unknown;
+        resourceBootId?: unknown;
+        probeId?: unknown;
+      };
       if (
         typeof playerId !== "number" ||
         !Number.isInteger(playerId) ||
+        typeof playerLicense !== "string" ||
+        playerLicense.length < 1 ||
+        playerLicense.length > 256 ||
+        typeof connectionEpoch !== "number" ||
+        !Number.isSafeInteger(connectionEpoch) ||
+        connectionEpoch < 1 ||
+        typeof resourceBootId !== "string" ||
+        !/^[a-f0-9]{64}$/.test(resourceBootId) ||
         typeof probeId !== "string" ||
         probeId.length < 12 ||
         probeId.length > 128
@@ -61,8 +88,15 @@ export function HeartbeatLivenessProbe({ licenseId }: { licenseId: string }) {
       activeProbeIds.current.add(probeId);
 
       api
-        .claimHeartbeatLivenessProbe(licenseId, playerId, probeId)
-        .then((stream) => setProbes((current) => [...current, { ...stream, playerId, probeId }]))
+        .claimHeartbeatLivenessProbe(
+          licenseId,
+          { playerId, playerLicense, connectionEpoch, resourceBootId },
+          probeId
+        )
+        .then((stream) => setProbes((current) => [
+          ...current,
+          { ...stream, playerId, playerLicense, connectionEpoch, resourceBootId, probeId },
+        ]))
         // A 409 simply means another authorized tab won the race. Any other failure should leave
         // the FXServer to expire this probe as a kick, not retry indefinitely or fabricate proof.
         .catch(() => activeProbeIds.current.delete(probeId));

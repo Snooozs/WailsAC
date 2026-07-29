@@ -204,10 +204,22 @@ export async function getLivePlayers(licenseId: string): Promise<LivePlayerState
 
 // Bans a currently-connected player straight off the live list (FXServer server-side player id,
 // not a Player/Ban record id) — see apps/server/src/routes/live-players.ts.
-export async function banLivePlayer(input: { licenseId: string; serverId: number; reason: string }): Promise<void> {
+export async function banLivePlayer(input: {
+  licenseId: string;
+  serverId: number;
+  playerLicense: string;
+  connectionEpoch: number;
+  resourceBootId: string;
+  reason: string;
+}): Promise<void> {
   await request(`/licenses/${input.licenseId}/live-players/${input.serverId}/ban`, {
     method: "POST",
-    body: JSON.stringify({ reason: input.reason }),
+    body: JSON.stringify({
+      reason: input.reason,
+      playerLicense: input.playerLicense,
+      connectionEpoch: input.connectionEpoch,
+      resourceBootId: input.resourceBootId,
+    }),
   });
 }
 
@@ -218,11 +230,20 @@ export async function banLivePlayer(input: { licenseId: string; serverId: number
 export async function toggleNativeWatch(input: {
   licenseId: string;
   serverId: number;
+  playerLicense: string;
+  connectionEpoch: number;
+  resourceBootId: string;
   enabled: boolean;
 }): Promise<void> {
   await request(`/admin/licenses/${input.licenseId}/native-watch`, {
     method: "POST",
-    body: JSON.stringify({ serverId: input.serverId, enabled: input.enabled }),
+    body: JSON.stringify({
+      serverId: input.serverId,
+      playerLicense: input.playerLicense,
+      connectionEpoch: input.connectionEpoch,
+      resourceBootId: input.resourceBootId,
+      enabled: input.enabled,
+    }),
   });
 }
 
@@ -232,14 +253,20 @@ export async function toggleNativeWatch(input: {
 
 export type IceServer = { urls: string[]; username?: string; credential?: string };
 export type StreamRequest = { streamId: string; iceServers: IceServer[] };
+export type StreamPlayerTarget = {
+  playerId: number;
+  playerLicense: string;
+  connectionEpoch: number;
+  resourceBootId: string;
+};
 
 export async function requestStream(
   licenseId: string,
-  playerId: number
+  target: StreamPlayerTarget
 ): Promise<StreamRequest> {
   return request(`/licenses/${licenseId}/webrtc/request-stream`, {
     method: "POST",
-    body: JSON.stringify({ playerId }),
+    body: JSON.stringify(target),
   });
 }
 
@@ -248,43 +275,41 @@ export async function requestStream(
  * recovery path and is race-safe across multiple open dashboard tabs. */
 export async function claimHeartbeatLivenessProbe(
   licenseId: string,
-  playerId: number,
+  target: StreamPlayerTarget,
   probeId: string
 ): Promise<StreamRequest> {
   return request(`/licenses/${licenseId}/webrtc/claim-heartbeat-liveness-probe`, {
     method: "POST",
-    body: JSON.stringify({ playerId, probeId }),
+    body: JSON.stringify({ ...target, probeId }),
   });
 }
 
 export async function sendStreamOffer(
   licenseId: string,
-  playerId: number,
   streamId: string,
   offer: RTCSessionDescriptionInit
 ): Promise<void> {
   await request(`/licenses/${licenseId}/webrtc/offer`, {
     method: "POST",
-    body: JSON.stringify({ playerId, streamId, offer }),
+    body: JSON.stringify({ streamId, offer }),
   });
 }
 
 export async function sendStreamIceCandidate(
   licenseId: string,
-  playerId: number,
   streamId: string,
   candidate: RTCIceCandidateInit
 ): Promise<void> {
   await request(`/licenses/${licenseId}/webrtc/ice-candidate`, {
     method: "POST",
-    body: JSON.stringify({ playerId, streamId, candidate }),
+    body: JSON.stringify({ streamId, candidate }),
   });
 }
 
-export async function stopStream(licenseId: string, playerId: number, streamId: string): Promise<void> {
+export async function stopStream(licenseId: string, streamId: string): Promise<void> {
   await request(`/licenses/${licenseId}/webrtc/stop-stream`, {
     method: "POST",
-    body: JSON.stringify({ playerId, streamId }),
+    body: JSON.stringify({ streamId }),
   });
 }
 

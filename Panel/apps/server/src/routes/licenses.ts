@@ -1,13 +1,18 @@
 import { Router } from "express";
 import { z } from "zod";
+import { canonicalizeIpAddress } from "@wails/crypto";
 import { db, Prisma } from "@wails/database";
 import {
   latestWailsVersion,
-  toRuntimeLicenseSettings,
   type LicenseConfiguration,
   type LicenseSettings,
 } from "@wails/types";
-import { getAccessibleLicenseWhere, getLicenseForPermission, getOwnedLicense } from "../lib/license-access.js";
+import {
+  getAccessibleLicenseWhere,
+  getLicenseForOwnerOrPlatformAdmin,
+  getLicenseForPermission,
+  getOwnedLicense,
+} from "../lib/license-access.js";
 import { withLicenseConfigurationDefaults } from "../lib/license-configuration.js";
 import { computeHealthStatus } from "../lib/health-status.js";
 import {
@@ -21,7 +26,11 @@ import {
   licenseSettingKeys,
   withLicenseSettingsDefaults,
 } from "../lib/license-configuration.js";
-import { publishDownstreamEvent } from "../realtime/hub.js";
+import {
+  publishLicensePolicySnapshot,
+  updateLicenseWithPolicyRevision,
+} from "../lib/license-policy.js";
+import { publishDownstreamEventRequired } from "../realtime/hub.js";
 import { serializeLicense, serializeServerInfo, serializeServerMetric } from "../serialize.js";
 
 export const licensesRouter = Router();
@@ -115,14 +124,6 @@ licensesRouter.get("/licenses/:id/metrics", async (req, res) => {
 
 // Plain IPv4/IPv6 address, no port — this is the source IP the ingress-api sees on incoming
 // requests from the FiveM server, not a game-port-qualified address.
-const IPV4_RE = /^(\d{1,3}\.){3}\d{1,3}$/;
-const IPV6_RE = /^[0-9a-fA-F:]+$/;
-
-function isValidIp(value: string): boolean {
-  if (IPV4_RE.test(value)) return value.split(".").every((octet) => Number(octet) <= 255);
-  return value.includes(":") && IPV6_RE.test(value);
-}
-
 function isDiscordInviteUrl(value: string): boolean {
   try {
     const url = new URL(value);
@@ -139,7 +140,12 @@ const settingsSchema = z.object({
   serverName: z.string().min(1).max(64).optional(),
   serverIp: z
     .string()
-    .refine((v) => v === "" || isValidIp(v), { message: "invalid_ip" })
+    .trim()
+    .max(64)
+    .refine((value) => value === "" || canonicalizeIpAddress(value) !== null, {
+      message: "invalid_ip",
+    })
+    .transform((value) => value === "" ? "" : canonicalizeIpAddress(value)!)
     .optional(),
   appealDiscordUrl: z
     .string()
@@ -155,14 +161,43 @@ licensesRouter.patch("/licenses/:id", async (req, res) => {
 
   const parsed = settingsSchema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: "invalid_body", details: parsed.error.flatten() });
+  if (parsed.data.serverIp !== undefined) {
+    const pinOwner = await getLicenseForOwnerOrPlatformAdmin(
+      req.params.id,
+      req.user!
+    );
+    if (!pinOwner) {
+      return res.status(403).json({ error: "server_ip_owner_required" });
+    }
+  }
 
   const nextServerIp = parsed.data.serverIp !== undefined ? parsed.data.serverIp || null : undefined;
   const ipChanged = nextServerIp !== undefined && nextServerIp !== license.serverIp;
 
   try {
-    const updated = await db.license.update({
-      where: { id: license.id },
-      data: {
+    if (nextServerIp) {
+      const existingPins = await db.license.findMany({
+        where: {
+          id: { not: license.id },
+          serverIp: { not: null },
+        },
+        select: { id: true, serverIp: true },
+      });
+      if (
+        existingPins.some(
+          (candidate) =>
+            candidate.serverIp !== null
+            && canonicalizeIpAddress(candidate.serverIp) === nextServerIp
+        )
+      ) {
+        return res.status(409).json({ error: "ip_already_in_use" });
+      }
+    }
+
+    const policyChanged = parsed.data.gameplayProofEnabled !== undefined;
+    const updated = await updateLicenseWithPolicyRevision(
+      license.id,
+      {
         ...(parsed.data.serverName !== undefined ? { serverName: parsed.data.serverName } : {}),
         ...(nextServerIp !== undefined ? { serverIp: nextServerIp } : {}),
         ...(parsed.data.appealDiscordUrl !== undefined
@@ -172,22 +207,39 @@ licensesRouter.patch("/licenses/:id", async (req, res) => {
           ? { gameplayProofEnabled: parsed.data.gameplayProofEnabled }
           : {}),
       },
-    });
+      policyChanged
+    );
     // The old IP's server may still have an open ingress WebSocket, authenticated against a
     // now-stale in-memory copy of this license (the session is never re-checked against the DB
     // after connect - see apps/ingress-api/src/ws.ts). Without this, it would keep running on the
     // old IP indefinitely alongside whatever now legitimately connects from the new one.
     if (ipChanged) {
-      publishDownstreamEvent(license.id, { type: "session:invalidate", reason: "server_ip_changed" });
+      try {
+        await publishDownstreamEventRequired(license.id, {
+          type: "session:invalidate",
+          reason: "server_ip_changed",
+        });
+      } catch (error) {
+        // The DB pin is already authoritative and ingress revalidates it independently every
+        // 15 seconds. Still report that immediate revocation was not delivered; silently
+        // returning success here would overstate the trust-boundary change.
+        console.error(`Failed to invalidate active session for ${license.id}`, error);
+        return res.status(503).json({ error: "session_invalidation_failed" });
+      }
     }
-    // Gameplay-proof is consumed by the already-connected FiveM server process. Push the changed
-    // value over the existing downstream channel immediately; otherwise the server would keep the
-    // value it received during its last auth handshake until a reconnect.
-    if (parsed.data.gameplayProofEnabled !== undefined) {
-      publishDownstreamEvent(license.id, {
-        type: "configuration:update",
-        gameplayProofEnabled: updated.gameplayProofEnabled,
-      });
+    if (policyChanged) {
+      try {
+        await publishLicensePolicySnapshot(updated);
+      } catch (error) {
+        // The database commit is authoritative and heartbeat/getPolicy reconciliation will still
+        // converge. Report the failed low-latency wake-up so the caller never mistakes it for a
+        // fully delivered live update.
+        console.error(`Failed to publish policy revision ${updated.policyRevision} for ${license.id}`, error);
+        return res.status(503).json({
+          error: "policy_publish_failed",
+          policyRevision: updated.policyRevision,
+        });
+      }
     }
     res.json(serializeLicense(updated));
   } catch (err) {
@@ -242,12 +294,21 @@ licensesRouter.patch("/licenses/:id/settings", async (req, res) => {
   const parsed = settingsSchemaV2.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: "invalid_body", details: parsed.error.flatten() });
   const settings = withLicenseSettingsDefaults(parsed.data as LicenseSettings);
-  const updated = await db.license.update({ where: { id: license.id }, data: { settings } });
+  const updated = await updateLicenseWithPolicyRevision(
+    license.id,
+    { settings },
+    true
+  );
   invalidateLicenseWebhookCache(license.id);
-  publishDownstreamEvent(license.id, {
-    type: "configuration:update",
-    runtimeSettings: toRuntimeLicenseSettings(updated.settings),
-  });
+  try {
+    await publishLicensePolicySnapshot(updated);
+  } catch (error) {
+    console.error(`Failed to publish policy revision ${updated.policyRevision} for ${license.id}`, error);
+    return res.status(503).json({
+      error: "policy_publish_failed",
+      policyRevision: updated.policyRevision,
+    });
+  }
   res.json(withLicenseSettingsDefaults((updated.settings ?? {}) as LicenseSettings));
 });
 
@@ -261,16 +322,19 @@ licensesRouter.patch("/licenses/:id/configuration", async (req, res) => {
   if (!parsed.success) return res.status(400).json({ error: "invalid_body" });
 
   const configuration = withLicenseConfigurationDefaults(parsed.data);
-  await db.license.update({
-    where: { id: license.id },
-    data: { configuration },
-  });
-  // The authenticated FiveM WebSocket already carries gameplay-proof/runtime-setting updates.
-  // Publish detection toggles over that same ordered downstream channel so connected servers do not
-  // retain the configuration from their last auth handshake until a resource restart/reconnect.
-  publishDownstreamEvent(license.id, {
-    type: "configuration:update",
-    configuration,
-  });
+  const updated = await updateLicenseWithPolicyRevision(
+    license.id,
+    { configuration },
+    true
+  );
+  try {
+    await publishLicensePolicySnapshot(updated);
+  } catch (error) {
+    console.error(`Failed to publish policy revision ${updated.policyRevision} for ${license.id}`, error);
+    return res.status(503).json({
+      error: "policy_publish_failed",
+      policyRevision: updated.policyRevision,
+    });
+  }
   res.json(configuration);
 });

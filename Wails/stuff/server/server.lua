@@ -36,21 +36,339 @@ local trustedRawget = rawget
 local trustedRawset = rawset
 local trustedExecuteCommand = ExecuteCommand
 local trustedSaveResourceFile = SaveResourceFile
+local trustedLoadResourceFile = LoadResourceFile
 local trustedIsPrincipalAceAllowed = IsPrincipalAceAllowed
+
+-- A foreign resource with command permission can request StopResource('Wails'). Resource teardown
+-- cannot preserve active protection, so disconnect every current player synchronously before this
+-- chunk is destroyed. No yield/await belongs in a stop handler.
+AddEventHandler('onResourceStop', function(stoppedResource)
+    if stoppedResource ~= resourceName then return end
+    for _, playerId in ipairs(GetPlayers()) do
+        DropPlayer(
+            tonumber(playerId),
+            '[WailsAC]\nServer protection is unavailable.\nPlease reconnect later.'
+        )
+    end
+end)
 
 -- This has to run before *any* event handler or background thread is registered. A preflight
 -- hidden in the main CreateThread leaves the rest of the resource already initialized while that
 -- thread is blocked. The old Wails resource checks this exact generic ACE object as well.
 if not trustedIsPrincipalAceAllowed('resource.Wails', 'command') then
     print('[Wails] Wails is stopping: add_ace resource.Wails command allow must exist before "ensure Wails" in server.cfg.')
-    while true do
+    AddEventHandler('playerConnecting', function(_, _, deferrals)
+        deferrals.defer()
+        Wait(0)
+        deferrals.done('[WailsAC] Server protection is unavailable because its command permission is missing.')
+    end)
+    do
+        local players = GetPlayers()
+        for _, playerId in ipairs(players) do
+            DropPlayer(
+                tonumber(playerId),
+                '[WailsAC] Server protection is unavailable because its command permission is missing.'
+            )
+        end
     end
+    return
 end
 
 local WAILS_VERSION = GetResourceMetadata(resourceName, 'version', 0) -- single source of truth: fxmanifest.lua's version field, not a separate config
-local HEARTBEAT_INTERVAL_MS = 15000
 
 local sessionTokens = {} -- [playerSrc] = private session-ready marker/token issued with wails:init
+-- Consolidated into one top-level local because this fused Lua chunk is intentionally close to
+-- Lua 5.4's 200-local main-function limit. These fields remain private to this chunk.
+local WailsSessionSecurityPrivate = {
+    heartbeatIntervalMs = 15000,
+    maxReceivedDetectionReportIds = 64,
+    liveStateHeartbeatCounterSlack = 8,
+    webrtcHeartbeatProbeTimeoutMs = 15000,
+    webrtcHeartbeatProbeRequiredHealthChecks = 2,
+    webrtcHeartbeatProbeMinGapMs = 1500,
+    timerModulus = 4294967296,
+    timerHalfRange = 2147483648,
+    previousTokens = {},
+    clientBootGenerations = {},
+    clientBrowserGenerations = {},
+    connectionEpochs = {},
+    nextConnectionEpoch = 0,
+    resourceBootId = nil,
+    detectionConfigRevision = 1,
+    gameplayProofRevision = 1,
+    detectionConfigHistory = {},
+    detectionConfigHistoryTtlMs = 120000,
+    detectionConfigHistoryMax = 32,
+    protectionHardLockReason = nil,
+    requiredServerPermissionsReady = false,
+    authConfigurationReady = false,
+    policySynchronized = false,
+    integrityAccepted = false,
+    bootPreflightComplete = false,
+    bootPreflightGeneration = nil,
+    bootPreflightInFlight = false,
+    updatePending = false,
+    controlPlaneResyncGeneration = 0,
+    controlPlaneConnectionEpoch = 0,
+    controlPlanePolicyRevision = 0,
+    policySyncInFlight = false,
+    banRefreshInFlight = false,
+    banCacheMutationRevision = 0,
+    nextIsolationClaimId = 0,
+    integrationRateBuckets = {},
+    maxConcurrentEvidenceCaptures = 4,
+    -- Per-2KiB chunk padding makes the sum slightly larger than base64(1MiB).
+    maxEvidenceCaptureBase64Bytes = 1400000,
+    webrtcClientSessions = {},
+    webrtcMaxActiveStreams = 4,
+    webrtcMaxInFlight = 1,
+    webrtcMaxQueuedEvents = 32,
+    webrtcMaxQueuedBytes = 1024 * 1024,
+    webrtcSignalingTtlMs = 300000,
+    webrtcClosingTtlMs = 15000,
+}
+function WailsSessionSecurityPrivate.timerDelta(later, earlier)
+    local delta = ((later % WailsSessionSecurityPrivate.timerModulus) - (earlier % WailsSessionSecurityPrivate.timerModulus))
+        % WailsSessionSecurityPrivate.timerModulus
+    if delta >= WailsSessionSecurityPrivate.timerHalfRange then
+        delta = delta - WailsSessionSecurityPrivate.timerModulus
+    end
+    return delta
+end
+function WailsSessionSecurityPrivate.timerElapsed(later, earlier)
+    local delta = WailsSessionSecurityPrivate.timerDelta(later, earlier)
+    return delta >= 0 and delta or 0
+end
+function WailsSessionSecurityPrivate.timerReached(now, deadline)
+    return WailsSessionSecurityPrivate.timerDelta(now, deadline) >= 0
+end
+function WailsSessionSecurityPrivate.ensureConnectionEpoch(src)
+    local epoch = WailsSessionSecurityPrivate.connectionEpochs[src]
+    if epoch then return epoch end
+    WailsSessionSecurityPrivate.nextConnectionEpoch = WailsSessionSecurityPrivate.nextConnectionEpoch + 1
+    epoch = WailsSessionSecurityPrivate.nextConnectionEpoch
+    WailsSessionSecurityPrivate.connectionEpochs[src] = epoch
+    return epoch
+end
+function WailsSessionSecurityPrivate.resolveBoundPlayerTarget(data, idField)
+    if type(data) ~= 'table' or type(idField) ~= 'string' then
+        return nil, 'invalid target envelope'
+    end
+    local src = data[idField]
+    if type(src) ~= 'number'
+        or src ~= math.floor(src)
+        or src <= 0
+        or src > 65535
+        or GetPlayerName(src) == nil
+    then
+        return nil, 'target is not connected'
+    end
+    if type(data.playerLicense) ~= 'string'
+        or #data.playerLicense < 1
+        or #data.playerLicense > 256
+        or data.playerLicense:find('[%z\r\n]')
+    then
+        return nil, 'invalid target license'
+    end
+    if type(data.connectionEpoch) ~= 'number'
+        or data.connectionEpoch ~= math.floor(data.connectionEpoch)
+        or data.connectionEpoch < 1
+        or data.connectionEpoch > 9007199254740991
+    then
+        return nil, 'invalid target connection epoch'
+    end
+    if type(data.resourceBootId) ~= 'string'
+        or #data.resourceBootId ~= 64
+        or data.resourceBootId:match('^[0-9a-f]+$') == nil
+    then
+        return nil, 'invalid target resource boot id'
+    end
+
+    local currentLicense = GetPlayerIdentifierByType(src, 'license')
+    local currentEpoch = WailsSessionSecurityPrivate.connectionEpochs[src]
+    if type(currentLicense) ~= 'string'
+        or currentLicense ~= data.playerLicense
+        or currentEpoch == nil
+        or currentEpoch ~= data.connectionEpoch
+        or data.resourceBootId ~= WailsSessionSecurityPrivate.resourceBootId
+    then
+        return nil, 'stale target identity'
+    end
+    return src
+end
+function WailsSessionSecurityPrivate.validClientBootGeneration(value)
+    return type(value) == 'string'
+        and #value >= 16
+        and #value <= 64
+        and value:match('^%w+$') ~= nil
+end
+function WailsSessionSecurityPrivate.validBrowserGeneration(value)
+    return value == nil
+        or (type(value) == 'string'
+            and #value == 64
+            and value:match('^[0-9a-f]+$') ~= nil)
+end
+function WailsSessionSecurityPrivate.detectionConfigFingerprint(config)
+    if type(config) ~= 'table' then return nil end
+    local keys = {}
+    for key, value in pairs(config) do
+        if type(key) ~= 'string' or (value ~= true and value ~= false) then return nil end
+        keys[#keys + 1] = key
+    end
+    table.sort(keys)
+
+    local hash1, hash2 = 104729, 130363
+    local function mix(value)
+        hash1 = (hash1 * 131 + value) % 2147483647
+        hash2 = (hash2 * 137 + value) % 2147483629
+    end
+    for index = 1, #keys do
+        local key = keys[index]
+        mix(#key)
+        for byteIndex = 1, #key do mix(string.byte(key, byteIndex)) end
+        mix(config[key] == true and 257 or 263)
+    end
+    return tostring(hash1) .. ':' .. tostring(hash2)
+end
+function WailsSessionSecurityPrivate.validateDetectionConfiguration(config)
+    if type(config) ~= 'table' then return nil end
+    local clean = {}
+    local count = 0
+    for key, value in pairs(config) do
+        if type(key) ~= 'string'
+            or #key < 1
+            or #key > 64
+            or type(value) ~= 'boolean'
+        then
+            return nil
+        end
+        count = count + 1
+        if count > 128 then return nil end
+        clean[key] = value
+    end
+    return clean
+end
+function WailsSessionSecurityPrivate.validateRuntimeSettings(settings)
+    if type(settings) ~= 'table' then return nil end
+    local booleanKeys = {
+        EnableBans = true,
+        DisableBypassesForAdmins = true,
+        BanIpAddress = true,
+        LogConnectionsToConsole = true,
+        LogOnConnect = true,
+        LogOnDisconnect = true,
+        AntiVPN = true,
+        AntiXSSInjections = true,
+        AntiConnectionDupe = true,
+        RequireDiscord = true,
+        RequireAlphanumericName = true,
+        EnableAntiBackdoors = true,
+        StopServerWhenDetected = true,
+    }
+    local clean = {}
+    local seen = 0
+    for key, value in pairs(settings) do
+        if type(key) ~= 'string' then return nil end
+        if booleanKeys[key] then
+            if type(value) ~= 'boolean' then return nil end
+            clean[key] = value
+        elseif key == 'BanDuration' then
+            if type(value) ~= 'number'
+                or value ~= math.floor(value)
+                or value < 0
+                or value > 36500
+            then
+                return nil
+            end
+            clean[key] = value
+        elseif key == 'BanMessage' then
+            if type(value) ~= 'string' or #value < 1 or #value > 512 then return nil end
+            clean[key] = value
+        elseif key == 'CommandPrefix' then
+            if type(value) ~= 'string' or #value < 1 or #value > 16 then return nil end
+            clean[key] = value
+        elseif key == 'IgnoredScripts' then
+            if type(value) ~= 'table' or #value > 256 then return nil end
+            local copied = {}
+            local entries = 0
+            for index, entry in pairs(value) do
+                if type(index) ~= 'number'
+                    or index ~= math.floor(index)
+                    or index < 1
+                    or index > #value
+                    or type(entry) ~= 'string'
+                    or #entry < 1
+                    or #entry > 128
+                then
+                    return nil
+                end
+                entries = entries + 1
+                copied[index] = entry
+            end
+            if entries ~= #value then return nil end
+            clean[key] = copied
+        else
+            return nil
+        end
+        seen = seen + 1
+    end
+    if seen ~= 17 then return nil end
+    for key in pairs(booleanKeys) do
+        if clean[key] == nil then return nil end
+    end
+    if clean.BanDuration == nil
+        or clean.BanMessage == nil
+        or clean.CommandPrefix == nil
+        or clean.IgnoredScripts == nil
+    then
+        return nil
+    end
+    return clean
+end
+function WailsSessionSecurityPrivate.recordDetectionConfigSnapshot(config, revision)
+    if type(config) ~= 'table' or type(revision) ~= 'number' then return end
+    local now = GetGameTimer()
+    local history = WailsSessionSecurityPrivate.detectionConfigHistory
+    local snapshot = {}
+    for key, value in pairs(config) do snapshot[key] = value end
+    for index = #history, 1, -1 do
+        if WailsSessionSecurityPrivate.timerReached(now, history[index].expiresAt) then
+            table.remove(history, index)
+        end
+    end
+    history[#history + 1] = {
+        revision = revision,
+        config = snapshot,
+        expiresAt = now + WailsSessionSecurityPrivate.detectionConfigHistoryTtlMs,
+    }
+    while #history > WailsSessionSecurityPrivate.detectionConfigHistoryMax do
+        table.remove(history, 1)
+    end
+end
+function WailsSessionSecurityPrivate.resolveDetectionConfig(revision, currentConfig)
+    if revision == WailsSessionSecurityPrivate.detectionConfigRevision then
+        return currentConfig
+    end
+    local now = GetGameTimer()
+    local history = WailsSessionSecurityPrivate.detectionConfigHistory
+    for index = #history, 1, -1 do
+        local entry = history[index]
+        if WailsSessionSecurityPrivate.timerReached(now, entry.expiresAt) then
+            table.remove(history, index)
+        elseif entry.revision == revision then
+            return entry.config
+        end
+    end
+    return nil
+end
+function WailsSessionSecurityPrivate.bytesToHex(value)
+    if type(value) ~= 'string' then return nil end
+    local out = {}
+    for index = 1, #value do
+        out[index] = ('%02x'):format(value:byte(index))
+    end
+    return table.concat(out)
+end
 local transportWatch = {} -- [playerSrc] = server-owned encrypted carrier liveness state
 -- Client liveness heartbeat (user-authored; redesigned 2026-07-24 to authenticate-only via Poly1305
 -- instead of ChaCha20-encrypting the counter - see the block near sendClientInit and
@@ -59,21 +377,16 @@ local transportWatch = {} -- [playerSrc] = server-owned encrypted carrier livene
 local heartbeatKeyBatches = {} -- [playerSrc] = { keys = {[i]=raw 32-byte one-time key}, startCounter = N }
 local heartbeatCounters = {} -- [playerSrc] = last accepted strictly-increasing heartbeat counter
 local heartbeatLastCounterAt = {} -- [playerSrc] = GetGameTimer() at the last accepted heartbeat
-local heartbeatLastSeenAt = {} -- [playerSrc] = os.time()*1000 of the last accepted heartbeat
+local heartbeatLastSeenAt = {} -- [playerSrc] = wrapping GetGameTimer timestamp of the last accepted heartbeat
 local heartbeatMissPending = {} -- [playerSrc] = the heartbeatLastSeenAt value seen the first time it crossed the miss threshold - confirms on the next check pass before kicking, see the miss-check loop
 local receivedDetectionReportIds = {} -- [playerSrc] = { ids = {[reportId]=true}, order = {reportId...} } for heartbeat report-block witnesses
-local MAX_RECEIVED_DETECTION_REPORT_IDS = 64
 local heartbeatLiveStateCounters = {} -- [playerSrc] = latest live_state luaCounter claimed by an authenticated heartbeat
 local secureLiveStateCounters = {} -- [playerSrc] = latest live_state luaCounter accepted from the encrypted carrier
-local LIVE_STATE_HEARTBEAT_COUNTER_SLACK = 8 -- tolerate cross-lane/event ordering before treating live_state as synthetic
 -- The authenticated WebRTC probe state remains reserved for the Panel-side diagnostic stream
 -- protocol. It is deliberately NOT opened from the heartbeat timeout path anymore: waiting for a
 -- brand-new browser negotiation would violate the 7-9 second containment deadline. A missing
 -- Panel viewer or ordinary negotiation failure can therefore never affect this liveness policy.
 local heartbeatWebrtcProbes = {} -- [playerSrc] = { probeId, heartbeatAt, deadlineAt, streamId, healthChecks, firstHealthAt }
-local WEBRTC_HEARTBEAT_PROBE_TIMEOUT_MS = 15000
-local WEBRTC_HEARTBEAT_PROBE_REQUIRED_HEALTH_CHECKS = 2
-local WEBRTC_HEARTBEAT_PROBE_MIN_GAP_MS = 1500
 -- Two independently authenticated, periodic client-to-server channels are available after session
 -- setup: the Poly1305 heartbeat (every 2s) and AES-GCM live_state (every 1s). Their payloads are
 -- never compared or trusted here; only a VALID arrival is liveness evidence for that channel.
@@ -108,6 +421,124 @@ local detectionConfig = {} -- nothing enabled until the Panel says otherwise via
 Wails.RuntimeSettings = {}
 local gameplayProofEnabled = false
 
+-- Public Cfx events are reachable by every client script and can outlive a resource restart for one
+-- final scheduler tick. They may report a local failure only for the exact token + AES-GCM session
+-- currently bound to this numeric source. Unknown/old identities are ignored silently: letting an
+-- obsolete chunk disconnect the replacement session turns source reuse into a self-DoS primitive.
+function WailsSessionSecurityPrivate.matchesCurrentPublicSession(
+    src,
+    token,
+    transportSessionId,
+    transportSessionEpoch
+)
+    local state = transportWatch[src]
+    return state ~= nil
+        and state.banning ~= true
+        and type(token) == 'string'
+        and token == sessionTokens[src]
+        and type(transportSessionId) == 'string'
+        and transportSessionId == state.transportSessionId
+        and type(transportSessionEpoch) == 'number'
+        and transportSessionEpoch == math.floor(transportSessionEpoch)
+        and transportSessionEpoch == state.transportSessionEpoch
+        and state.connectionEpoch == WailsSessionSecurityPrivate.connectionEpochs[src]
+end
+function WailsSessionSecurityPrivate.boundedPublicDiagnostic(value, maxLength)
+    if type(value) ~= 'string' then return '<invalid>' end
+    value = value:sub(1, maxLength)
+    return (value:gsub('[%z\r\n]', '?'))
+end
+
+function WailsSessionSecurityPrivate.pushDetectionConfig(target)
+    if not target or not sessionTokens[target] then return end
+    TriggerClientEvent(
+        'wails:detection-config:update',
+        target,
+        sessionTokens[target],
+        WailsSessionSecurityPrivate.detectionConfigRevision,
+        detectionConfig
+    )
+end
+function WailsSessionSecurityPrivate.pushGameplayProof(target)
+    if not target or not sessionTokens[target] then return end
+    TriggerClientEvent(
+        'wails:gameplay-proof:update',
+        target,
+        sessionTokens[target],
+        WailsSessionSecurityPrivate.gameplayProofRevision,
+        gameplayProofEnabled
+    )
+end
+function WailsSessionSecurityPrivate.broadcastClientPolicy()
+    for _, playerId in ipairs(GetPlayers()) do
+        local target = tonumber(playerId)
+        if target then
+            WailsSessionSecurityPrivate.pushDetectionConfig(target)
+            WailsSessionSecurityPrivate.pushGameplayProof(target)
+        end
+    end
+end
+function WailsSessionSecurityPrivate.validatePolicySnapshot(snapshot)
+    if type(snapshot) ~= 'table'
+        or type(snapshot.policyRevision) ~= 'number'
+        or snapshot.policyRevision ~= math.floor(snapshot.policyRevision)
+        or snapshot.policyRevision < 1
+        or snapshot.policyRevision > 2147483647
+        or type(snapshot.gameplayProofEnabled) ~= 'boolean'
+    then
+        return nil
+    end
+    local cleanConfig =
+        WailsSessionSecurityPrivate.validateDetectionConfiguration(snapshot.configuration)
+    local cleanRuntimeSettings =
+        WailsSessionSecurityPrivate.validateRuntimeSettings(snapshot.runtimeSettings)
+    if not cleanConfig or not cleanRuntimeSettings then return nil end
+    return {
+        policyRevision = snapshot.policyRevision,
+        configuration = cleanConfig,
+        runtimeSettings = cleanRuntimeSettings,
+        gameplayProofEnabled = snapshot.gameplayProofEnabled,
+    }
+end
+function WailsSessionSecurityPrivate.commitPolicySnapshot(snapshot, broadcast)
+    if type(snapshot) ~= 'table' then return false end
+    local previousConfig = detectionConfig
+    local previousConfigRevision = WailsSessionSecurityPrivate.detectionConfigRevision
+    local disablePendingEvidence = gameplayProofEnabled
+        and snapshot.gameplayProofEnabled == false
+
+    if broadcast then
+        WailsSessionSecurityPrivate.recordDetectionConfigSnapshot(
+            previousConfig,
+            previousConfigRevision
+        )
+    end
+    detectionConfig = snapshot.configuration
+    Wails.RuntimeSettings = snapshot.runtimeSettings
+    gameplayProofEnabled = snapshot.gameplayProofEnabled
+    WailsSessionSecurityPrivate.controlPlanePolicyRevision = snapshot.policyRevision
+
+    if not broadcast then return true end
+    WailsSessionSecurityPrivate.detectionConfigRevision = previousConfigRevision + 1
+    WailsSessionSecurityPrivate.gameplayProofRevision =
+        WailsSessionSecurityPrivate.gameplayProofRevision + 1
+    if disablePendingEvidence then
+        for captureSrc, capture in pairs(pendingEvidenceCaptures) do
+            pendingEvidenceCaptures[captureSrc] = nil
+            trustedPcall(function()
+                exports[resourceName]:wailsTransportSetEvidenceWindow(
+                    captureSrc,
+                    capture.captureId,
+                    false
+                )
+            end)
+            capture.promise:resolve(nil)
+        end
+    end
+    WailsSessionSecurityPrivate.broadcastClientPolicy()
+    return true
+end
+
 local function getCrossChannelLiveness(src)
     local state = crossChannelLiveness[src]
     if state then return state end
@@ -116,6 +547,8 @@ local function getCrossChannelLiveness(src)
         liveStateEstablished = false,
         heartbeatTotal = 0,
         heartbeatEstablished = false,
+        clientReadyIssued = false,
+        clientReadyConfirmed = false,
         lastHeartbeatAt = 0,
         lastLiveStateAt = 0,
         liveStateSuccessesSinceHeartbeat = 0,
@@ -128,11 +561,22 @@ end
 -- Returns true only after both authenticated lanes were established, live_state has been stale
 -- for a full heartbeat miss window, and two further valid heartbeats arrived. A normal pair of
 -- heartbeats after a fresh live_state frame therefore cannot count as selective suppression.
-local function noteAcceptedHeartbeat(src, acceptedAt)
+local function noteAcceptedHeartbeat(src, acceptedAt, clientReadyWitness, securityPulsesReady, policyCurrent)
     local state = getCrossChannelLiveness(src)
     state.heartbeatTotal = state.heartbeatTotal + 1
-    if state.heartbeatTotal == REQUIRED_HEARTBEAT_SUCCESSES then
-        TriggerClientEvent(HEARTBEAT_READY_EVENT, src, state.heartbeatTotal)
+    if clientReadyWitness then
+        state.clientReadyConfirmed = true
+    end
+    -- Ready is a session-bound state machine, not a one-shot notification. Keep sending it until
+    -- the client proves in its independently authenticated heartbeat that the handler ran.
+    if state.heartbeatTotal >= REQUIRED_HEARTBEAT_SUCCESSES
+        and state.liveStateEstablished
+        and securityPulsesReady
+        and policyCurrent
+        and not state.clientReadyConfirmed
+    then
+        state.clientReadyIssued = true
+        TriggerClientEvent(HEARTBEAT_READY_EVENT, src, sessionTokens[src], state.heartbeatTotal)
     end
     if state.heartbeatTotal >= CROSS_CHANNEL_REQUIRED_SUCCESSES then
         state.heartbeatEstablished = true
@@ -140,7 +584,8 @@ local function noteAcceptedHeartbeat(src, acceptedAt)
     state.lastHeartbeatAt = acceptedAt
     state.liveStateSuccessesSinceHeartbeat = 0
     if not state.liveStateEstablished or state.lastLiveStateAt == 0 or
-       acceptedAt - state.lastLiveStateAt <= CLIENT_HEARTBEAT_MISS_THRESHOLD_MS then
+       WailsSessionSecurityPrivate.timerElapsed(acceptedAt, state.lastLiveStateAt)
+            <= CLIENT_HEARTBEAT_MISS_THRESHOLD_MS then
         state.heartbeatSuccessesSinceLiveState = 0
         return false
     end
@@ -172,9 +617,10 @@ local function didLiveStateOutliveHeartbeat(src, lastHeartbeatAt, now)
         and state.heartbeatEstablished
         and state.liveStateEstablished
         and state.lastHeartbeatAt == lastHeartbeatAt
-        and state.lastLiveStateAt > lastHeartbeatAt
+        and WailsSessionSecurityPrivate.timerDelta(state.lastLiveStateAt, lastHeartbeatAt) > 0
         and state.liveStateSuccessesSinceHeartbeat >= CROSS_CHANNEL_REQUIRED_SUCCESSES
-        and now - state.lastLiveStateAt <= CROSS_CHANNEL_LIVE_STATE_FRESHNESS_MS
+        and WailsSessionSecurityPrivate.timerElapsed(now, state.lastLiveStateAt)
+            <= CROSS_CHANNEL_LIVE_STATE_FRESHNESS_MS
 end
 
 -- Ban enforcement: a local cache of every banned raw identifier ([identifier] = { category, banId,
@@ -191,6 +637,13 @@ local banListLoaded = false -- true after the first successful ban-list load (a 
 local protectionGateOpen = false
 local protectionLockdownAnnounced = false
 local refreshBanList
+WailsSessionSecurityPrivate.cacheBannedIdentifier = function(identifier, cacheEntry)
+    if identifier == nil then return false end
+    bannedIdentifiers[identifier] = cacheEntry
+    WailsSessionSecurityPrivate.banCacheMutationRevision =
+        WailsSessionSecurityPrivate.banCacheMutationRevision + 1
+    return true
+end
 
 -- ---------------------------------------------------------------------------
 -- Console output — operator (consumer) view vs. developer view.
@@ -353,7 +806,12 @@ end
 --- can't smuggle a non-string or a huge blob into the stored ban reason.
 local function sanitizeReason(reason)
     if type(reason) ~= 'string' then return 'Detection' end
-    return clampReasonBytes(reason)
+    reason = clampReasonBytes(reason)
+    if reason == '' or not reason:find('%S') then return 'Detection' end
+    if type(utf8) ~= 'table' or type(utf8.len) ~= 'function' then return 'Detection' end
+    local validUtf8, length = pcall(utf8.len, reason)
+    if not validUtf8 or length == nil then return 'Detection' end
+    return reason
 end
 
 local IDENTIFIER_TYPE_MAP = {
@@ -408,7 +866,8 @@ function Wails.GetPlayerSecurityIdentifiers(src, includeClientFingerprints)
     return identifiers
 end
 
--- Prevents duplicate concurrent ban pipelines for one player: [src] = true while a ban round-trip
+-- Prevents duplicate concurrent ban pipelines for one player. Values are connection-epoch-bound
+-- operations; stronger infrastructure tamper may supersede a slow gameplay evidence operation.
 -- is in flight. This is what stops a flood of tamper/detection events from spawning dozens of
 -- parallel bans — it replaces the old shared rate-bucket that gated the tamper handlers (which a
 -- cheater could drain to suppress their own ban).
@@ -419,7 +878,7 @@ local banInProgress = {}
 -- reports. Cleared per-src on playerDropped.
 local RATE_LIMITS = {
     detection = { burst = 12, window = 10000 },
-    webrtc = { burst = 60, window = 10000 }, -- trickle ICE legitimately emits dozens during setup
+    webrtc = { burst = 32, window = 10000 }, -- bounded trickle ICE; active/in-flight caps apply too
     nativewatch = { burst = 60, window = 10000 }, -- ~6/s sustained, margin over the ~4/s client report cadence
     livestate = { burst = 12, window = 10000 }, -- one display-only snapshot per second
     -- Client sends one heartbeat every 2s (~5/10s, lowered from 5s/~2 the same day the crypto got
@@ -431,14 +890,14 @@ local RATE_LIMITS = {
     -- (48/10s, sized for that cadence); the heartbeat is its only consumer left, and it never
     -- needed anywhere near that much headroom.
     heartbeat = { burst = 15, window = 10000 },
-    -- A max-size capture (8MB / 4KB chunks, see Wails/web/ui.js) is ~2048 chunk events plus
-    -- begin+finalize — comfortably below burst so a single capture never gets chunk-dropped
-    -- mid-upload (a dropped chunk desyncs ingress-api's sequential chunkIndex bookkeeping and
-    -- silently corrupts the whole capture). Reviewed 2026-07-18: chunk size shrank from 18KB to
-    -- 4KB (see ui.js) to fix every capture overflowing FXServer's reliable-event size and kicking
-    -- the player before any upload happened, which raises the chunk count for the same max clip
-    -- size — burst raised to match.
-    evidence = { burst = 2200, window = 10000 },
+    -- Grossly malformed public heartbeat calls cannot be identity-bound, so they are ignored and
+    -- the normal timeout remains the fail-closed authority. Limit only their diagnostic writes in
+    -- a separate bucket; stale junk must never consume a valid session's heartbeat allowance.
+    heartbeatMalformedLog = { burst = 2, window = 10000 },
+    -- A max-size capture is 512 2KB chunks (see Wails/web/ui.js) plus begin+finalize. Keep this
+    -- dedicated ceiling in lockstep with ingress-api so the accepted 1MiB contract cannot be cut
+    -- in half by a lower pre-handler rate bucket.
+    evidence = { burst = 520, window = 10000 },
     init = { burst = 2, window = 10000 }, -- resource-restart recovery only; never a bulk endpoint
 }
 local rateBuckets = {} -- [class] = { [src] = { tokens, lastRefillAt } }
@@ -456,7 +915,8 @@ local function allowRequest(src, class)
         bucket = { tokens = cfg.burst, lastRefillAt = now }
         buckets[src] = bucket
     end
-    if (now - bucket.lastRefillAt) >= cfg.window then
+    local refillElapsed = WailsSessionSecurityPrivate.timerElapsed(now, bucket.lastRefillAt)
+    if refillElapsed >= cfg.window then
         bucket.tokens = cfg.burst
         bucket.lastRefillAt = now
     end
@@ -466,11 +926,33 @@ local function allowRequest(src, class)
 end
 
 local function ingress() return exports[resourceName] end
-local internalEventCapability = ingress():wailsInternalCapability()
-if type(internalEventCapability) ~= 'string' or #internalEventCapability ~= 64 then
+local internalCapabilityOk, internalEventCapability = trustedPcall(function()
+    WailsSessionSecurityPrivate.resourceBootId = ingress():wailsResourceBootId()
+    return ingress():wailsInternalCapability()
+end)
+if not internalCapabilityOk
+    or type(internalEventCapability) ~= 'string'
+    or #internalEventCapability ~= 64
+    or type(WailsSessionSecurityPrivate.resourceBootId) ~= 'string'
+    or #WailsSessionSecurityPrivate.resourceBootId ~= 64
+    or WailsSessionSecurityPrivate.resourceBootId:match('^[0-9a-f]+$') == nil
+then
     print('[Wails] Wails is stopping: ingress internal capability initialization failed.')
-    while true do
+    AddEventHandler('playerConnecting', function(_, _, deferrals)
+        deferrals.defer()
+        Wait(0)
+        deferrals.done('[WailsAC] Server protection is unavailable because its internal capability failed.')
+    end)
+    do
+        local players = GetPlayers()
+        for _, playerId in ipairs(players) do
+            DropPlayer(
+                tonumber(playerId),
+                '[WailsAC] Server protection is unavailable because its internal capability failed.'
+            )
+        end
     end
+    return
 end
 
 local function isTrustedInternalEvent(capability)
@@ -621,7 +1103,11 @@ CreateThread(function()
     end
 end)
 
-local function lockProtectionGate(reason)
+local function lockProtectionGate(reason, hard)
+    reason = tostring(reason or 'unknown reason')
+    if hard == true and not WailsSessionSecurityPrivate.protectionHardLockReason then
+        WailsSessionSecurityPrivate.protectionHardLockReason = reason
+    end
     local wasOpen = protectionGateOpen
     protectionGateOpen = false
     -- Log once per lockdown episode (not on every call while already locked) so a flapping
@@ -629,7 +1115,7 @@ local function lockProtectionGate(reason)
     -- previously `reason` was accepted and silently discarded, making a real outage invisible.
     if wasOpen or not protectionLockdownAnnounced then
         protectionLockdownAnnounced = true
-        logWarn('Protection gate closed: ' .. tostring(reason or 'unknown reason'))
+        logWarn('Protection gate closed: ' .. reason)
     end
 
     -- Do not leave already-connected players on an unprotected server. This also handles a
@@ -637,6 +1123,8 @@ local function lockProtectionGate(reason)
     for _, playerId in ipairs(GetPlayers()) do
         local src = tonumber(playerId)
         if src then
+            local state = transportWatch[src]
+            if state then state.banning = true end
             DropPlayer(src, '[WailsAC] Server protection is temporarily unavailable. Please try again shortly.')
         end
     end
@@ -647,17 +1135,17 @@ end
 -- dropped socket) no longer immediately kicks everyone via lockProtectionGate above - the
 -- connection gets up to OFFLINE_MODE_GRACE_MS to come back on its own (a brief network blip, a
 -- Panel deploy/restart) before the hard lockdown actually runs. protectionGateOpen deliberately
--- stays true during this window: already-connected players keep playing untouched, and
--- playerConnecting/playerJoining's OWN independent `ingress():wailsIsConnected()` check (unchanged)
--- still correctly rejects brand-new joins for as long as the connection is genuinely down - offline
--- mode only changes whether EXISTING players get kicked, not whether new ones can get in.
+-- stays true during this window so already-connected players keep playing untouched. New admission
+-- independently requires a connected ingress socket, a loaded ban snapshot and OFFLINE_STATE=false;
+-- a socket reconnect alone therefore cannot admit anyone while fetch/queue reconciliation is still
+-- pending. Offline mode only changes when EXISTING players are kicked.
 --
 -- A ban that happens during this window (e.g. a tamper/bootstrap signal, or in future a user-written
 -- detection) is enforced locally right away - kicked and cached in bannedIdentifiers, exactly like a
--- normal ban - and queued here instead of being lost: previously a non-guaranteed ban silently did
--- nothing at all while ingress was down, and even a guaranteed one just kicked without ever being
--- recorded anywhere. The queue is replayed through the existing single-ban ingress path the moment
--- the connection is confirmed back (see refreshBanList's openProtectionGate call below).
+-- normal ban - and queued here instead of being lost. The queue is mirrored into a bounded resource
+-- file before admission can reopen, so a resource/FXServer restart during the outage cannot erase
+-- an accepted ban. Replay remains at-least-once: a crash after the Panel committed but before the
+-- local spool rewrite can create a duplicate Panel row, but never a missing enforcement record.
 --
 -- Deliberately NOT wired into every lockProtectionGate trigger - see each call site. Missing
 -- server.cfg permissions and server-tamper detection are security/config issues, not connectivity
@@ -666,27 +1154,742 @@ end
 -- ---------------------------------------------------------------------------
 local OFFLINE_STATE = {
     graceMs = 120000, -- 2 minutes
-    banQueueMax = 200, -- drop oldest rather than grow unbounded during a long outage
+    banQueueMax = 200,
     active = false,
     deadline = 0,
+    deadlineEnforced = false,
     announced = false,
     pendingBans = {},
+    reconcileIdentifiers = {},
+    -- spoolPath is the legacy v1 location. New writes alternate between two verified v2
+    -- snapshots; the legacy file remains read-only so an interrupted migration cannot erase it.
+    spoolPath = 'stuff/server/.offline-ban-spool.json',
+    spoolPaths = {
+        'stuff/server/.offline-ban-spool.a.json',
+        'stuff/server/.offline-ban-spool.b.json',
+    },
+    spoolGeneration = 0,
+    spoolActiveSlot = nil,
+    removedRecords = setmetatable({}, { __mode = 'k' }),
+    faultPath = 'stuff/server/.offline-ban-spool.fault',
+    spoolHealthy = true,
+    queueOverflowed = false,
+    overflowRecord = nil,
+    faultLatched = false,
+    faultReason = nil,
+    faultRecord = nil,
 }
 
+OFFLINE_STATE.isDenseArray = function(value, maxLength)
+    if type(value) ~= 'table' then return false end
+    local expectedLength = #value
+    if expectedLength > maxLength then return false end
+    local seen = 0
+    for index in pairs(value) do
+        if type(index) ~= 'number'
+            or index ~= math.floor(index)
+            or index < 1
+            or index > expectedLength
+        then
+            return false
+        end
+        seen = seen + 1
+    end
+    return seen == expectedLength
+end
+
+OFFLINE_STATE.validSpoolRecord = function(record)
+    if type(record) ~= 'table'
+        or type(record.playerLicense) ~= 'string'
+        or #record.playerLicense < 1
+        or #record.playerLicense > 512
+        or type(record.playerName) ~= 'string'
+        or #record.playerName < 1
+        or #record.playerName > 256
+        or type(record.reason) ~= 'string'
+        or #record.reason < 1
+        or #record.reason > 4096
+        or type(record.detectionType) ~= 'string'
+        or #record.detectionType < 1
+        or #record.detectionType > 64
+        or not OFFLINE_STATE.isDenseArray(record.identifiers, 64)
+        or not OFFLINE_STATE.isDenseArray(record.banIdentifiers, 64)
+        or (record.ruleVersion ~= nil
+            and (type(record.ruleVersion) ~= 'string' or #record.ruleVersion > 128))
+        or (record.evidenceUrl ~= nil
+            and (type(record.evidenceUrl) ~= 'string' or #record.evidenceUrl > 4096))
+        or (record.evidenceHash ~= nil
+            and (type(record.evidenceHash) ~= 'string' or #record.evidenceHash > 256))
+        or (record.expiresAtUnix ~= nil
+            and (type(record.expiresAtUnix) ~= 'number'
+                or record.expiresAtUnix ~= math.floor(record.expiresAtUnix)
+                or record.expiresAtUnix < 0
+                or record.expiresAtUnix > 10000000000000))
+    then
+        return false
+    end
+    for _, identifiers in ipairs({ record.identifiers, record.banIdentifiers }) do
+        for _, identifier in ipairs(identifiers) do
+            if type(identifier) ~= 'table'
+                or type(identifier.type) ~= 'string'
+                or type(identifier.value) ~= 'string'
+                or #identifier.type < 1
+                or #identifier.type > 32
+                or #identifier.value < 1
+                or #identifier.value > 512
+            then
+                return false
+            end
+        end
+    end
+    return true
+end
+
+-- The checksum covers the exact inner JSON string stored in the v2 envelope, not a decoded and
+-- re-encoded table whose key order could differ. Adler-32 plus the byte length is sufficient here:
+-- this is torn/corrupt-write detection, while access to the resource directory is already an
+-- operator-level trust boundary.
+OFFLINE_STATE.spoolChecksum = function(payload)
+    if type(payload) ~= 'string' then return nil end
+    local a, b = 1, 0
+    for index = 1, #payload do
+        a = (a + string.byte(payload, index)) % 65521
+        b = (b + a) % 65521
+    end
+    return ('%08x:%08x'):format(#payload, (b * 65536) + a)
+end
+
+OFFLINE_STATE.validStoredSpoolState = function(stored)
+    if type(stored) ~= 'table'
+        or stored.version ~= 1
+        or not OFFLINE_STATE.isDenseArray(
+            stored.pendingBans,
+            OFFLINE_STATE.banQueueMax
+        )
+        or (stored.overflowed ~= nil and type(stored.overflowed) ~= 'boolean')
+        or (stored.overflowed == true
+            and not OFFLINE_STATE.validSpoolRecord(stored.overflowRecord))
+        or (stored.overflowed ~= true and stored.overflowRecord ~= nil)
+        or (stored.faulted ~= nil and type(stored.faulted) ~= 'boolean')
+        or (stored.faulted == true
+            and (type(stored.faultReason) ~= 'string'
+                or #stored.faultReason < 1
+                or #stored.faultReason > 4096))
+        or (stored.faulted == true
+            and stored.faultRecord ~= nil
+            and not OFFLINE_STATE.validSpoolRecord(stored.faultRecord))
+        or (stored.faulted ~= true
+            and (stored.faultReason ~= nil or stored.faultRecord ~= nil))
+    then
+        return false
+    end
+    for _, record in ipairs(stored.pendingBans) do
+        if not OFFLINE_STATE.validSpoolRecord(record) then return false end
+    end
+    return true
+end
+
+OFFLINE_STATE.decodeSpoolSnapshot = function(payload)
+    if type(payload) ~= 'string' or #payload > (8 * 1024 * 1024) then return nil end
+    local envelopeOk, envelope = pcall(json.decode, payload)
+    if not envelopeOk
+        or type(envelope) ~= 'table'
+        or envelope.version ~= 2
+        or type(envelope.generation) ~= 'number'
+        or envelope.generation ~= math.floor(envelope.generation)
+        or envelope.generation < 1
+        or envelope.generation > 9007199254740991
+        or type(envelope.state) ~= 'string'
+        or #envelope.state > (4 * 1024 * 1024)
+        or type(envelope.checksum) ~= 'string'
+        or envelope.checksum ~= OFFLINE_STATE.spoolChecksum(envelope.state)
+    then
+        return nil
+    end
+    local stateOk, stored = pcall(json.decode, envelope.state)
+    if not stateOk or not OFFLINE_STATE.validStoredSpoolState(stored) then return nil end
+    return stored, envelope.generation, envelope.state
+end
+
+OFFLINE_STATE.applyStoredSpoolState = function(stored)
+    OFFLINE_STATE.pendingBans = stored.pendingBans
+    OFFLINE_STATE.queueOverflowed = stored.overflowed == true
+    OFFLINE_STATE.overflowRecord = stored.overflowRecord
+    if stored.faulted == true then
+        OFFLINE_STATE.faultLatched = true
+        OFFLINE_STATE.faultReason = stored.faultReason
+        -- A separate marker may contain the only exact copy of a record whose snapshot write
+        -- failed. Do not erase that recovery copy merely because the selected slot predates it.
+        if stored.faultRecord ~= nil then
+            OFFLINE_STATE.faultRecord = stored.faultRecord
+        end
+    end
+    if OFFLINE_STATE.overflowRecord then
+        OFFLINE_STATE.cacheRecordForReconciliation(OFFLINE_STATE.overflowRecord)
+    end
+    if OFFLINE_STATE.faultRecord then
+        OFFLINE_STATE.cacheRecordForReconciliation(OFFLINE_STATE.faultRecord)
+    end
+    for _, record in ipairs(OFFLINE_STATE.pendingBans) do
+        OFFLINE_STATE.cacheRecordForReconciliation(record)
+    end
+    if #OFFLINE_STATE.pendingBans > 0
+        or OFFLINE_STATE.queueOverflowed
+        or OFFLINE_STATE.faultLatched
+    then
+        OFFLINE_STATE.active = true
+        OFFLINE_STATE.deadline = GetGameTimer() + OFFLINE_STATE.graceMs
+        OFFLINE_STATE.deadlineEnforced = OFFLINE_STATE.faultLatched
+        OFFLINE_STATE.announced = false
+    end
+end
+
+OFFLINE_STATE.latchRecordLossFault = function(reason, record)
+    reason = tostring(reason or 'offline ban record loss risk'):gsub('[\r\n]', ' ')
+    if not OFFLINE_STATE.faultLatched then
+        OFFLINE_STATE.faultLatched = true
+        OFFLINE_STATE.faultReason = reason
+    end
+    if record ~= nil and OFFLINE_STATE.faultRecord == nil then
+        OFFLINE_STATE.faultRecord = record
+        OFFLINE_STATE.cacheRecordForReconciliation(record)
+    end
+    lockProtectionGate('offline ban persistence requires operator reconciliation', true)
+    local markerOk, marker = pcall(json.encode, {
+        version = 1,
+        reason = OFFLINE_STATE.faultReason or reason,
+        record = OFFLINE_STATE.faultRecord,
+    })
+    if not markerOk or type(marker) ~= 'string' then
+        OFFLINE_STATE.spoolHealthy = false
+        return false
+    end
+    local writeOk, saved = pcall(
+        trustedSaveResourceFile,
+        resourceName,
+        OFFLINE_STATE.faultPath,
+        marker,
+        -1
+    )
+    if not writeOk or saved == false then
+        OFFLINE_STATE.spoolHealthy = false
+        return false
+    end
+    -- The marker is the last-resort admission lock when even the A/B ban spool cannot be safely
+    -- advanced. SaveResourceFile's return value is not a durability contract, so accept this write
+    -- only after the exact byte sequence is visible through LoadResourceFile. The A/B spool already
+    -- carries the same fault fields whenever it remains writable; duplicating the marker itself into
+    -- another unversioned pair would add ambiguity without improving that existing last-good chain.
+    local readOk, markerReadback = pcall(
+        trustedLoadResourceFile,
+        resourceName,
+        OFFLINE_STATE.faultPath
+    )
+    if not readOk or markerReadback ~= marker then
+        OFFLINE_STATE.spoolHealthy = false
+        return false
+    end
+    return true
+end
+
+OFFLINE_STATE.persistSpool = function(atRiskRecord)
+    local encodeOk, statePayload = pcall(json.encode, {
+        version = 1,
+        overflowed = OFFLINE_STATE.queueOverflowed,
+        overflowRecord = OFFLINE_STATE.overflowRecord,
+        faulted = OFFLINE_STATE.faultLatched,
+        faultReason = OFFLINE_STATE.faultReason,
+        faultRecord = OFFLINE_STATE.faultRecord,
+        pendingBans = OFFLINE_STATE.pendingBans,
+    })
+    if not encodeOk
+        or type(statePayload) ~= 'string'
+        or #statePayload > (4 * 1024 * 1024)
+        or not OFFLINE_STATE.validStoredSpoolState((function()
+            local ok, decoded = pcall(json.decode, statePayload)
+            return ok and decoded or nil
+        end)())
+    then
+        OFFLINE_STATE.spoolHealthy = false
+        OFFLINE_STATE.latchRecordLossFault(
+            'offline ban spool could not be encoded',
+            atRiskRecord
+        )
+        return false
+    end
+
+    local generation = OFFLINE_STATE.spoolGeneration + 1
+    if generation > 9007199254740991 then
+        OFFLINE_STATE.spoolHealthy = false
+        OFFLINE_STATE.latchRecordLossFault(
+            'offline ban spool generation exhausted',
+            atRiskRecord
+        )
+        return false
+    end
+    local targetSlot = OFFLINE_STATE.spoolActiveSlot == 1 and 2 or 1
+    local snapshotOk, snapshotPayload = pcall(json.encode, {
+        version = 2,
+        generation = generation,
+        checksum = OFFLINE_STATE.spoolChecksum(statePayload),
+        state = statePayload,
+    })
+    if not snapshotOk
+        or type(snapshotPayload) ~= 'string'
+        or #snapshotPayload > (8 * 1024 * 1024)
+    then
+        OFFLINE_STATE.spoolHealthy = false
+        OFFLINE_STATE.latchRecordLossFault(
+            'offline ban snapshot could not be encoded',
+            atRiskRecord
+        )
+        return false
+    end
+
+    local saveOk, saved = pcall(
+        trustedSaveResourceFile,
+        resourceName,
+        OFFLINE_STATE.spoolPaths[targetSlot],
+        snapshotPayload,
+        -1
+    )
+    if not saveOk or saved == false then
+        OFFLINE_STATE.spoolHealthy = false
+        OFFLINE_STATE.latchRecordLossFault(
+            'offline ban spool could not be persisted',
+            atRiskRecord
+        )
+        return false
+    end
+
+    -- SaveResourceFile has no documented atomic/durable-success contract. Never retire the other
+    -- known-good slot until the exact bytes can be read back and the full envelope validates.
+    local readOk, verifiedPayload = pcall(
+        trustedLoadResourceFile,
+        resourceName,
+        OFFLINE_STATE.spoolPaths[targetSlot]
+    )
+    local verifiedGeneration, verifiedState = nil, nil
+    if readOk then
+        local verifiedStored
+        verifiedStored, verifiedGeneration, verifiedState =
+            OFFLINE_STATE.decodeSpoolSnapshot(verifiedPayload)
+        if not verifiedStored then verifiedGeneration, verifiedState = nil, nil end
+    end
+    if not readOk
+        or verifiedPayload ~= snapshotPayload
+        or verifiedGeneration ~= generation
+        or verifiedState ~= statePayload
+    then
+        OFFLINE_STATE.spoolHealthy = false
+        OFFLINE_STATE.latchRecordLossFault(
+            'offline ban snapshot failed byte-exact readback verification',
+            atRiskRecord
+        )
+        return false
+    end
+
+    OFFLINE_STATE.spoolActiveSlot = targetSlot
+    OFFLINE_STATE.spoolGeneration = generation
+    OFFLINE_STATE.spoolHealthy = true
+    return true
+end
+
+OFFLINE_STATE.loadSpool = function()
+    local markerReadOk, faultMarker = pcall(
+        trustedLoadResourceFile,
+        resourceName,
+        OFFLINE_STATE.faultPath
+    )
+    if not markerReadOk then
+        OFFLINE_STATE.spoolHealthy = false
+        return false
+    end
+    if faultMarker == '' then
+        -- LoadResourceFile returns nil for a missing marker and an empty string for a real
+        -- zero-byte file. The latter is a torn/corrupt fault marker, not "no fault": selecting an
+        -- older A/B snapshot after restart would reopen admission across the exact record-loss
+        -- condition this marker exists to preserve.
+        OFFLINE_STATE.faultLatched = true
+        OFFLINE_STATE.faultReason = 'offline ban fault marker is empty or truncated'
+        OFFLINE_STATE.spoolHealthy = false
+        return false
+    end
+    if faultMarker ~= nil then
+        if type(faultMarker) ~= 'string' or #faultMarker > (1024 * 1024) then
+            OFFLINE_STATE.spoolHealthy = false
+            return false
+        end
+        OFFLINE_STATE.faultLatched = true
+        local markerDecodeOk, markerData = pcall(json.decode, faultMarker)
+        if markerDecodeOk
+            and type(markerData) == 'table'
+            and markerData.version == 1
+            and type(markerData.reason) == 'string'
+            and #markerData.reason >= 1
+            and #markerData.reason <= 512
+            and (markerData.record == nil
+                or OFFLINE_STATE.validSpoolRecord(markerData.record))
+        then
+            OFFLINE_STATE.faultReason = markerData.reason
+            OFFLINE_STATE.faultRecord = markerData.record
+        else
+            -- Keep accepting the previous text-only marker format. It cannot recover an at-risk
+            -- record, but its mere presence still permanently closes admission for reconciliation.
+            OFFLINE_STATE.faultReason = faultMarker:sub(1, 512)
+        end
+    end
+
+    local candidates = {}
+    local anySlotPresent = false
+    for slot, path in ipairs(OFFLINE_STATE.spoolPaths) do
+        local readOk, payload = pcall(trustedLoadResourceFile, resourceName, path)
+        if not readOk then
+            OFFLINE_STATE.spoolHealthy = false
+            return false
+        end
+        if payload ~= nil and payload ~= '' then
+            anySlotPresent = true
+            local stored, generation, statePayload =
+                OFFLINE_STATE.decodeSpoolSnapshot(payload)
+            if stored then
+                candidates[#candidates + 1] = {
+                    slot = slot,
+                    stored = stored,
+                    generation = generation,
+                    statePayload = statePayload,
+                }
+            end
+        end
+    end
+
+    local selected = nil
+    for _, candidate in ipairs(candidates) do
+        if not selected or candidate.generation > selected.generation then
+            selected = candidate
+        elseif candidate.generation == selected.generation
+            and candidate.statePayload ~= selected.statePayload
+        then
+            -- Two divergent states cannot both be the unique latest commit. Refuse to guess.
+            OFFLINE_STATE.spoolHealthy = false
+            return false
+        end
+    end
+
+    if selected then
+        OFFLINE_STATE.spoolActiveSlot = selected.slot
+        OFFLINE_STATE.spoolGeneration = selected.generation
+        OFFLINE_STATE.applyStoredSpoolState(selected.stored)
+    elseif anySlotPresent then
+        -- Falling back to a legacy file here could resurrect a stale state and lose bans which had
+        -- only reached a now-corrupt v2 slot. Existing-but-invalid v2 data is therefore fail-closed.
+        OFFLINE_STATE.spoolHealthy = false
+        return false
+    else
+        -- One-time v1 migration. The legacy file is never overwritten or deleted; a crash during
+        -- the first v2 write can safely retry the migration on the next boot.
+        local legacyReadOk, legacyPayload = pcall(
+            trustedLoadResourceFile,
+            resourceName,
+            OFFLINE_STATE.spoolPath
+        )
+        if not legacyReadOk then
+            OFFLINE_STATE.spoolHealthy = false
+            return false
+        end
+        if legacyPayload ~= nil and legacyPayload ~= '' then
+            if type(legacyPayload) ~= 'string' or #legacyPayload > (4 * 1024 * 1024) then
+                OFFLINE_STATE.spoolHealthy = false
+                return false
+            end
+            local legacyDecodeOk, legacyStored = pcall(json.decode, legacyPayload)
+            if not legacyDecodeOk or not OFFLINE_STATE.validStoredSpoolState(legacyStored) then
+                OFFLINE_STATE.spoolHealthy = false
+                return false
+            end
+            OFFLINE_STATE.applyStoredSpoolState(legacyStored)
+            if not OFFLINE_STATE.persistSpool() then return false end
+        end
+    end
+
+    OFFLINE_STATE.spoolHealthy = true
+    if OFFLINE_STATE.faultLatched then
+        OFFLINE_STATE.active = true
+        OFFLINE_STATE.deadlineEnforced = true
+        OFFLINE_STATE.latchRecordLossFault(OFFLINE_STATE.faultReason)
+    end
+    return true
+end
+
+OFFLINE_STATE.cacheRecordForReconciliation = function(record)
+    if type(record) ~= 'table' then return end
+    local cacheEntry = { category = record.detectionType or 'Banned' }
+    local identifiers = type(record.banIdentifiers) == 'table' and record.banIdentifiers or {}
+    for _, identifier in ipairs(identifiers) do
+        local value = type(identifier) == 'table' and identifier.value or identifier
+        if type(value) == 'string' and value ~= '' then
+            OFFLINE_STATE.reconcileIdentifiers[value] = {
+                cacheEntry = cacheEntry,
+                pending = true,
+            }
+        end
+    end
+    if type(record.playerLicense) == 'string'
+        and record.playerLicense ~= ''
+        and not record.playerLicense:match('^unknown:')
+    then
+        OFFLINE_STATE.reconcileIdentifiers[record.playerLicense] = {
+            cacheEntry = cacheEntry,
+            pending = true,
+        }
+    end
+end
+
+OFFLINE_STATE.markRecordUploaded = function(record)
+    if type(record) ~= 'table' then return end
+    local expiresAt = GetGameTimer() + 300000
+    local function mark(identifier)
+        local overlay = type(identifier) == 'string'
+            and OFFLINE_STATE.reconcileIdentifiers[identifier]
+            or nil
+        if overlay then
+            overlay.pending = false
+            overlay.expiresAt = expiresAt
+        end
+    end
+    for _, identifier in ipairs(
+        type(record.banIdentifiers) == 'table' and record.banIdentifiers or {}
+    ) do
+        mark(type(identifier) == 'table' and identifier.value or identifier)
+    end
+    if type(record.playerLicense) == 'string'
+        and not record.playerLicense:match('^unknown:')
+    then
+        mark(record.playerLicense)
+    end
+end
+
+OFFLINE_STATE.mergeReconciliationOverlay = function(target, authoritativeSnapshot)
+    if type(target) ~= 'table' or type(authoritativeSnapshot) ~= 'table' then return false end
+    for identifier, overlay in pairs(OFFLINE_STATE.reconcileIdentifiers) do
+        -- Only the raw snapshot fetched from the Panel may confirm a local ban. `target` already
+        -- contains injected overlay rows after the first merge, so consulting it again would make
+        -- the overlay confirm and delete itself before the queued upload appeared in a later
+        -- authoritative snapshot.
+        if authoritativeSnapshot[identifier] ~= nil then
+            OFFLINE_STATE.reconcileIdentifiers[identifier] = nil
+        elseif overlay.pending ~= true
+            and type(overlay.expiresAt) == 'number'
+            and WailsSessionSecurityPrivate.timerReached(GetGameTimer(), overlay.expiresAt)
+        then
+            -- A ban acknowledged by ingress may be deleted by an administrator before any later
+            -- snapshot ever observes it. Keep the local block for a bounded reconciliation window,
+            -- then honor the authoritative absence instead of banning that identity forever.
+            OFFLINE_STATE.reconcileIdentifiers[identifier] = nil
+        else
+            target[identifier] = overlay.cacheEntry
+        end
+    end
+    return true
+end
+
+OFFLINE_STATE.recordKey = function(record)
+    local recordKey = tostring(record.playerLicense or '')
+    if recordKey == '' or recordKey:match('^unknown:') then
+        local firstIdentifier = type(record.banIdentifiers) == 'table'
+            and record.banIdentifiers[1]
+            or nil
+        recordKey = firstIdentifier
+            and tostring(firstIdentifier.value or firstIdentifier)
+            or recordKey
+    end
+    return recordKey
+end
+
 local function queueOfflineBan(record)
+    if not OFFLINE_STATE.validSpoolRecord(record) then
+        OFFLINE_STATE.latchRecordLossFault('invalid ban record reached durable staging', record)
+        return false, nil
+    end
+    OFFLINE_STATE.cacheRecordForReconciliation(record)
+    -- A queued record means the authoritative ban store is not reconciled even if the WebSocket
+    -- itself still reports connected. Existing players may use the bounded grace period, but no
+    -- new admission is allowed until a fresh fetch and a complete queue flush both succeed.
+    if not OFFLINE_STATE.active then
+        OFFLINE_STATE.active = true
+        OFFLINE_STATE.deadline = GetGameTimer() + OFFLINE_STATE.graceMs
+        OFFLINE_STATE.deadlineEnforced = false
+        OFFLINE_STATE.announced = false
+    end
+    if OFFLINE_STATE.faultLatched then
+        lockProtectionGate('offline ban persistence requires operator reconciliation', true)
+        return false, nil
+    end
+    -- One disconnecting client must not be able to fill the bounded queue with repeated static
+    -- tamper events and evict unrelated players' bans. Dedupe by stable player identity; a later
+    -- AntiCheatTamper signal upgrades the queued category instead of adding another row.
+    local recordKey = OFFLINE_STATE.recordKey(record)
+    for index, queued in ipairs(OFFLINE_STATE.pendingBans) do
+        local queuedKey = OFFLINE_STATE.recordKey(queued)
+        if queuedKey == recordKey then
+            if record.detectionType == 'AntiCheatTamper'
+                and queued.detectionType ~= 'AntiCheatTamper'
+            then
+                OFFLINE_STATE.pendingBans[index] = record
+                if OFFLINE_STATE.persistSpool(record) then return true, record end
+                return false, nil
+            end
+            return true, queued
+        end
+    end
+    if OFFLINE_STATE.queueOverflowed and OFFLINE_STATE.overflowRecord then
+        if OFFLINE_STATE.recordKey(OFFLINE_STATE.overflowRecord) == recordKey then
+            if record.detectionType == 'AntiCheatTamper'
+                and OFFLINE_STATE.overflowRecord.detectionType ~= 'AntiCheatTamper'
+            then
+                OFFLINE_STATE.overflowRecord = record
+                if OFFLINE_STATE.persistSpool(record) then return true, record end
+                return false, nil
+            end
+            return true, OFFLINE_STATE.overflowRecord
+        end
+
+        -- The first extra record has its own durable overflow slot. A second distinct record means
+        -- the bounded automatic queue can no longer promise lossless replay. Preserve that record
+        -- for the operator, write a separate restart-stable fault marker and permanently refuse
+        -- admission; never overwrite either already-durable record.
+        OFFLINE_STATE.latchRecordLossFault(
+            'second distinct record exceeded the durable offline ban queue',
+            record
+        )
+        OFFLINE_STATE.persistSpool()
+        return false, nil
+    end
     if #OFFLINE_STATE.pendingBans >= OFFLINE_STATE.banQueueMax then
-        table.remove(OFFLINE_STATE.pendingBans, 1)
+        -- Never evict an unpersisted ban to make room for another one. Losing either record would
+        -- turn a bounded-memory safeguard into a reconnect bypass. Capacity exhaustion is a hard
+        -- protection fault and keeps admission closed for operator intervention.
+        OFFLINE_STATE.queueOverflowed = true
+        OFFLINE_STATE.overflowRecord = record
+        if not OFFLINE_STATE.persistSpool(record) then return false, nil end
+        lockProtectionGate('offline ban queue capacity exceeded')
+        return true, record
     end
     OFFLINE_STATE.pendingBans[#OFFLINE_STATE.pendingBans + 1] = record
+    if OFFLINE_STATE.persistSpool(record) then return true, record end
+    return false, nil
+end
+
+OFFLINE_STATE.validBanAckData = function(result)
+    local data = type(result) == 'table' and result.ok == true and result.data or nil
+    local banId = type(data) == 'table' and data.banId or nil
+    if type(banId) ~= 'string'
+        or #banId < 1
+        or #banId > 128
+        or not banId:find('%S')
+        or banId:find('[%z\r\n]')
+    then
+        return nil
+    end
+    return data
+end
+
+-- A valid ingress ACK is not enough to retire a ban. The shortened queue must itself become the
+-- next verified A/B snapshot first. A crash anywhere before that point replays the old slot and may
+-- create a duplicate Panel row, but cannot lose the ban.
+OFFLINE_STATE.removeDurableRecord = function(record)
+    if OFFLINE_STATE.removedRecords[record] then return true end
+
+    local pendingBefore = {}
+    for index, pending in ipairs(OFFLINE_STATE.pendingBans) do
+        pendingBefore[index] = pending
+    end
+    local overflowedBefore = OFFLINE_STATE.queueOverflowed
+    local overflowRecordBefore = OFFLINE_STATE.overflowRecord
+    local found = false
+    for index, pending in ipairs(OFFLINE_STATE.pendingBans) do
+        if pending == record then
+            table.remove(OFFLINE_STATE.pendingBans, index)
+            found = true
+            break
+        end
+    end
+    if not found and OFFLINE_STATE.overflowRecord == record then
+        OFFLINE_STATE.overflowRecord = nil
+        OFFLINE_STATE.queueOverflowed = false
+        found = true
+    end
+    if not found then
+        -- A stronger same-identity record may have replaced this one while its network request was
+        -- in flight. Never let the older ACK remove the replacement.
+        local recordKey = OFFLINE_STATE.recordKey(record)
+        for _, pending in ipairs(OFFLINE_STATE.pendingBans) do
+            if OFFLINE_STATE.recordKey(pending) == recordKey then return false, 'superseded' end
+        end
+        if OFFLINE_STATE.overflowRecord
+            and OFFLINE_STATE.recordKey(OFFLINE_STATE.overflowRecord) == recordKey
+        then
+            return false, 'superseded'
+        end
+        OFFLINE_STATE.latchRecordLossFault(
+            'acknowledged ban was missing from the durable queue',
+            record
+        )
+        return false, 'missing'
+    end
+
+    if OFFLINE_STATE.queueOverflowed
+        and OFFLINE_STATE.overflowRecord
+        and #OFFLINE_STATE.pendingBans < OFFLINE_STATE.banQueueMax
+    then
+        OFFLINE_STATE.pendingBans[#OFFLINE_STATE.pendingBans + 1] =
+            OFFLINE_STATE.overflowRecord
+        OFFLINE_STATE.overflowRecord = nil
+        OFFLINE_STATE.queueOverflowed = false
+    end
+    if not OFFLINE_STATE.persistSpool(record) then
+        OFFLINE_STATE.pendingBans = pendingBefore
+        OFFLINE_STATE.queueOverflowed = overflowedBefore
+        OFFLINE_STATE.overflowRecord = overflowRecordBefore
+        OFFLINE_STATE.cacheRecordForReconciliation(record)
+        return false, 'persist'
+    end
+    OFFLINE_STATE.removedRecords[record] = true
+    OFFLINE_STATE.markRecordUploaded(record)
+    return true
 end
 
 -- Replays every queued offline ban through the same single-ban ingress path a live ban already
--- uses - no new ingress-api endpoint needed. A record that fails to upload (connection drops again
--- mid-flush) goes back on the queue instead of being dropped.
+-- uses - no new ingress-api endpoint needed. The durable queue keeps a record in place until its
+-- individual ingress acknowledgement has arrived and the shortened spool was written successfully.
 local function flushOfflineBanQueue()
-    if #OFFLINE_STATE.pendingBans == 0 then return end
-    local queue = OFFLINE_STATE.pendingBans
-    OFFLINE_STATE.pendingBans = {}
+    if OFFLINE_STATE.queueOverflowed
+        and OFFLINE_STATE.overflowRecord
+        and #OFFLINE_STATE.pendingBans < OFFLINE_STATE.banQueueMax
+    then
+        local promotedRecord = OFFLINE_STATE.overflowRecord
+        local pendingBefore = {}
+        for index, pending in ipairs(OFFLINE_STATE.pendingBans) do
+            pendingBefore[index] = pending
+        end
+        OFFLINE_STATE.pendingBans[#OFFLINE_STATE.pendingBans + 1] = promotedRecord
+        OFFLINE_STATE.overflowRecord = nil
+        OFFLINE_STATE.queueOverflowed = false
+        if not OFFLINE_STATE.persistSpool(promotedRecord) then
+            OFFLINE_STATE.pendingBans = pendingBefore
+            OFFLINE_STATE.overflowRecord = promotedRecord
+            OFFLINE_STATE.queueOverflowed = true
+            OFFLINE_STATE.cacheRecordForReconciliation(promotedRecord)
+            return false
+        end
+    end
+    if #OFFLINE_STATE.pendingBans == 0 then
+        return OFFLINE_STATE.spoolHealthy
+            and not OFFLINE_STATE.queueOverflowed
+            and not OFFLINE_STATE.faultLatched
+    end
+    local queue = {}
+    for index, record in ipairs(OFFLINE_STATE.pendingBans) do queue[index] = record end
     logWarn(('Uploading %d ban(s) queued during offline mode...'):format(#queue))
     for _, record in ipairs(queue) do
         local encodeOk, payload = pcall(json.encode, record)
@@ -694,16 +1897,24 @@ local function flushOfflineBanQueue()
             local result = callIngress(function(banJson, requestId)
                 ingress():wailsReportBan(banJson, requestId)
             end, 12000, payload)
-            if result.ok then
+            if OFFLINE_STATE.validBanAckData(result) then
+                local removed, removeReason = OFFLINE_STATE.removeDurableRecord(record)
+                if not removed and removeReason ~= 'superseded' then return false end
                 logOk(('queued offline ban uploaded: %s | %s'):format(tostring(record.playerName), tostring(record.reason)))
+            elseif type(result) == 'table' and result.ok == true then
+                logDev('malformed ingress acknowledgement for queued offline ban; keeping it queued')
+                return false
             else
-                logDev('failed to upload queued offline ban, re-queueing: ' .. tostring(result.error or 'unknown error'))
-                OFFLINE_STATE.pendingBans[#OFFLINE_STATE.pendingBans + 1] = record
+                logDev('failed to upload queued offline ban, keeping it queued: ' .. tostring(result.error or 'unknown error'))
             end
         else
-            logDev('failed to encode queued offline ban, dropping it: ' .. tostring(payload))
+            logDev('failed to encode queued offline ban, keeping it queued: ' .. tostring(payload))
         end
     end
+    return #OFFLINE_STATE.pendingBans == 0
+        and OFFLINE_STATE.spoolHealthy
+        and not OFFLINE_STATE.queueOverflowed
+        and not OFFLINE_STATE.faultLatched
 end
 
 -- Soft counterpart to lockProtectionGate for a transient connectivity loss during an already-open
@@ -719,6 +1930,7 @@ local function enterOfflineModeOrLockGate(reason)
     if not OFFLINE_STATE.active then
         OFFLINE_STATE.active = true
         OFFLINE_STATE.deadline = now + OFFLINE_STATE.graceMs
+        OFFLINE_STATE.deadlineEnforced = false
         OFFLINE_STATE.announced = false
     end
 
@@ -727,11 +1939,45 @@ local function enterOfflineModeOrLockGate(reason)
         logWarn(('connection lost Waiting for reconnection for %s...'):format(tostring(reason), math.floor(OFFLINE_STATE.graceMs / 1000)))
     end
 
-    if now >= OFFLINE_STATE.deadline then
-        OFFLINE_STATE.active = false
+    if not OFFLINE_STATE.deadlineEnforced
+        and WailsSessionSecurityPrivate.timerReached(now, OFFLINE_STATE.deadline)
+    then
+        OFFLINE_STATE.deadlineEnforced = true
         lockProtectionGate(reason)
     end
 end
+
+WailsSessionSecurityPrivate.resyncAfterControlPlaneFault = function(reason)
+    WailsSessionSecurityPrivate.controlPlaneResyncGeneration =
+        WailsSessionSecurityPrivate.controlPlaneResyncGeneration + 1
+    WailsSessionSecurityPrivate.authConfigurationReady = false
+    WailsSessionSecurityPrivate.policySynchronized = false
+    WailsSessionSecurityPrivate.integrityAccepted = false
+    WailsSessionSecurityPrivate.bootPreflightComplete = false
+    WailsSessionSecurityPrivate.bootPreflightGeneration = nil
+    pcall(function() ingress():wailsDisconnect('control_plane_resync') end)
+    -- An authenticated-but-malformed response is not a connectivity blip. Immediately remove
+    -- every player from the now-untrusted session; only a complete fresh auth + snapshot may reopen.
+    lockProtectionGate(reason or 'authenticated control-plane update was malformed')
+end
+
+-- Fetch and queued-ban uploads can each await ingress, and a 200-record replay may therefore keep
+-- the ordinary heartbeat/reconnect thread occupied far beyond the two-minute grace. Enforce the
+-- deadline from an independent scheduler lease so a technically-open WebSocket or slow serial
+-- flush can never extend offline play indefinitely. OFFLINE_STATE remains active until a complete
+-- fetch+flush succeeds; this watchdog only performs the one-time hard lockdown.
+CreateThread(function()
+    while true do
+        Wait(1000)
+        if OFFLINE_STATE.active
+            and not OFFLINE_STATE.deadlineEnforced
+            and WailsSessionSecurityPrivate.timerReached(GetGameTimer(), OFFLINE_STATE.deadline)
+        then
+            OFFLINE_STATE.deadlineEnforced = true
+            lockProtectionGate('offline protection grace expired')
+        end
+    end
+end)
 
 local function checkRequiredServerPermissions()
     local missing = {}
@@ -743,9 +1989,12 @@ local function checkRequiredServerPermissions()
         missing[#missing + 1] = 'add_unsafe_child_process_permission "Wails"'
     end
 
-    if #missing == 0 then return true end
+    if #missing == 0 then
+        WailsSessionSecurityPrivate.requiredServerPermissionsReady = true
+        return true
+    end
 
-    lockProtectionGate('required server.cfg permissions are missing')
+    lockProtectionGate('required server.cfg permissions are missing', true)
     logWarn('Wails cannot start until these lines exist before "ensure Wails" in server.cfg:')
     for _, line in ipairs(missing) do
         logWarn('  ' .. line)
@@ -754,11 +2003,35 @@ local function checkRequiredServerPermissions()
     return false
 end
 
+WailsSessionSecurityPrivate.isProtectionReadyForAdmission = function(requireOpenGate)
+    if (requireOpenGate ~= false and not protectionGateOpen)
+        or WailsSessionSecurityPrivate.protectionHardLockReason
+        or not WailsSessionSecurityPrivate.requiredServerPermissionsReady
+        or not WailsSessionSecurityPrivate.authConfigurationReady
+        or not WailsSessionSecurityPrivate.policySynchronized
+        or not WailsSessionSecurityPrivate.integrityAccepted
+        or not WailsSessionSecurityPrivate.bootPreflightComplete
+        or WailsSessionSecurityPrivate.updatePending
+        or not banListLoaded
+        or OFFLINE_STATE.active
+        or not OFFLINE_STATE.spoolHealthy
+        or #OFFLINE_STATE.pendingBans ~= 0
+        or OFFLINE_STATE.queueOverflowed
+        or OFFLINE_STATE.faultLatched
+    then
+        return false
+    end
+    local connectedOk, connected = pcall(function() return ingress():wailsIsConnected() end)
+    return connectedOk and connected == true
+end
+
 local function openProtectionGate()
-    if protectionGateOpen then return end
+    if not WailsSessionSecurityPrivate.isProtectionReadyForAdmission(false) then return false end
+    if protectionGateOpen then return true end
     protectionGateOpen = true
     protectionLockdownAnnounced = false
     logOk('Anticheat started successfully.')
+    return true
 end
 
 -- ---------------------------------------------------------------------------
@@ -767,6 +2040,10 @@ end
 -- ---------------------------------------------------------------------------
 local hasConnectedBefore = false
 local function connect()
+    WailsSessionSecurityPrivate.authConfigurationReady = false
+    WailsSessionSecurityPrivate.policySynchronized = false
+    local resyncGeneration = WailsSessionSecurityPrivate.controlPlaneResyncGeneration
+    local reconnecting = hasConnectedBefore
     local result = callIngress(function(version, requestId)
         ingress():wailsConnect(version, requestId)
     end, 12000, WAILS_VERSION)
@@ -775,12 +2052,56 @@ local function connect()
         logDev('connect failed: ' .. tostring(result.error or 'unknown error'))
         return false, result
     end
+    local socketOk, socketConnected = pcall(function() return ingress():wailsIsConnected() end)
+    if WailsSessionSecurityPrivate.controlPlaneResyncGeneration ~= resyncGeneration
+        or not socketOk
+        or socketConnected ~= true
+    then
+        pcall(function() ingress():wailsDisconnect('superseded_auth') end)
+        return false, { ok = false, error = 'connection_superseded_during_auth' }
+    end
 
-    detectionConfig = result.configuration or {}
-    Wails.RuntimeSettings = type(result.runtimeSettings) == 'table' and result.runtimeSettings or {}
-    -- Evidence is opt-in: an older/malformed auth response without the explicit boolean must not
-    -- silently enable uploads during a rolling deploy.
-    gameplayProofEnabled = result.gameplayProofEnabled == true
+    local authenticatedPolicy =
+        WailsSessionSecurityPrivate.validatePolicySnapshot(result)
+    if not authenticatedPolicy
+        or type(result.connectionAttemptId) ~= 'string'
+        or #result.connectionAttemptId ~= 24
+        or not result.connectionAttemptId:match('^[0-9a-f]+$')
+        or (WailsSessionSecurityPrivate.controlPlanePolicyRevision > 0
+            and authenticatedPolicy.policyRevision
+                < WailsSessionSecurityPrivate.controlPlanePolicyRevision)
+    then
+        WailsSessionSecurityPrivate.resyncAfterControlPlaneFault(
+            'authenticated configuration was malformed'
+        )
+        return false, { ok = false, error = 'malformed_authenticated_configuration' }
+    end
+
+    -- The Panel revision is authoritative and monotone across every policy field. Local client
+    -- revisions remain separate because they also preserve in-flight report compatibility.
+    WailsSessionSecurityPrivate.commitPolicySnapshot(authenticatedPolicy, reconnecting)
+    WailsSessionSecurityPrivate.authConfigurationReady = true
+    WailsSessionSecurityPrivate.policySynchronized = true
+    local readyOk, markedReady = pcall(function()
+        return ingress():wailsMarkAuthReady(result.connectionAttemptId)
+    end)
+    if not readyOk or markedReady ~= true then
+        WailsSessionSecurityPrivate.resyncAfterControlPlaneFault(
+            'authenticated socket commit acknowledgement failed'
+        )
+        return false, { ok = false, error = 'auth_commit_ack_failed' }
+    end
+    if WailsSessionSecurityPrivate.controlPlaneResyncGeneration ~= resyncGeneration
+        or not WailsSessionSecurityPrivate.authConfigurationReady
+    then
+        return false, { ok = false, error = 'connection_superseded_after_auth_commit' }
+    end
+    -- Every fully committed socket owns a distinct epoch. Long-running ban snapshot/replay work
+    -- captures this value so an ACK from a socket that was replaced mid-refresh can never publish
+    -- stale admission state into the new authenticated session.
+    WailsSessionSecurityPrivate.controlPlaneConnectionEpoch =
+        WailsSessionSecurityPrivate.controlPlaneConnectionEpoch + 1
+
     logDev('connected, configuration: ' .. json.encode(detectionConfig))
     if not hasConnectedBefore then
         hasConnectedBefore = true
@@ -789,6 +2110,75 @@ local function connect()
         logOk('Trying to reconnect to the license server...')
     end
     return true
+end
+
+WailsSessionSecurityPrivate.acceptAuthoritativePolicySnapshot = function(
+    snapshot,
+    minimumRevision
+)
+    local policy = WailsSessionSecurityPrivate.validatePolicySnapshot(snapshot)
+    if not policy then
+        WailsSessionSecurityPrivate.resyncAfterControlPlaneFault(
+            'authoritative policy snapshot was malformed'
+        )
+        return false
+    end
+    local currentRevision = WailsSessionSecurityPrivate.controlPlanePolicyRevision
+    if policy.policyRevision < currentRevision then
+        -- Heartbeat and an explicit getPolicy reconciliation can overlap. If another response
+        -- advanced the local revision after this request began, its older-but-still-valid ACK is
+        -- merely stale and must not tear down the newer session. A reply older than the revision
+        -- present at request start is a true backend rollback/protocol fault.
+        if type(minimumRevision) == 'number'
+            and policy.policyRevision >= minimumRevision
+        then
+            return true
+        end
+        WailsSessionSecurityPrivate.resyncAfterControlPlaneFault(
+            'authoritative policy revision moved backwards'
+        )
+        return false
+    end
+    if policy.policyRevision > currentRevision then
+        WailsSessionSecurityPrivate.commitPolicySnapshot(policy, true)
+        logDev(
+            'authoritative policy reconciled at revision '
+                .. tostring(policy.policyRevision)
+        )
+    end
+    WailsSessionSecurityPrivate.policySynchronized = true
+    openProtectionGate()
+    return true
+end
+
+WailsSessionSecurityPrivate.synchronizePolicy = function()
+    if WailsSessionSecurityPrivate.policySyncInFlight
+        or not WailsSessionSecurityPrivate.authConfigurationReady
+    then
+        return false
+    end
+    WailsSessionSecurityPrivate.policySyncInFlight = true
+    local resyncGeneration = WailsSessionSecurityPrivate.controlPlaneResyncGeneration
+    local minimumRevision = WailsSessionSecurityPrivate.controlPlanePolicyRevision
+    local result = callIngress(function(requestId)
+        ingress():wailsGetPolicy(requestId)
+    end, 12000)
+    WailsSessionSecurityPrivate.policySyncInFlight = false
+
+    if WailsSessionSecurityPrivate.controlPlaneResyncGeneration ~= resyncGeneration
+        or not WailsSessionSecurityPrivate.authConfigurationReady
+    then
+        return false
+    end
+    if not result.ok then
+        WailsSessionSecurityPrivate.policySynchronized = false
+        enterOfflineModeOrLockGate('authoritative policy reconciliation failed')
+        return false
+    end
+    return WailsSessionSecurityPrivate.acceptAuthoritativePolicySnapshot(
+        result.data,
+        minimumRevision
+    )
 end
 
 local function logInitialConnectFailure(failure)
@@ -816,14 +2206,16 @@ local function heartbeat()
     if not ingress():wailsIsConnected() then
         enterOfflineModeOrLockGate('license server connection lost')
         if not connect() then return end
-        refreshBanList()
-    elseif not protectionGateOpen then
+    end
+    if not WailsSessionSecurityPrivate.completeBootPreflight() then return end
+    if not protectionGateOpen or OFFLINE_STATE.active then
         -- A failed heartbeat can leave the WebSocket technically open. Require a fresh ban-list
         -- response before reopening player access.
-        refreshBanList()
+        WailsSessionSecurityPrivate.refreshBanListSafely()
     end
 
     local players = GetPlayers()
+    local minimumPolicyRevision = WailsSessionSecurityPrivate.controlPlanePolicyRevision
     local result = callIngress(
         function(isOnline, playerCount, maxSlots, version, requestId)
             ingress():wailsHeartbeat(isOnline, playerCount, maxSlots, version, requestId)
@@ -838,6 +2230,13 @@ local function heartbeat()
     if not result.ok then
         logDev('heartbeat failed: ' .. tostring(result.error or 'unknown error'))
         enterOfflineModeOrLockGate('license server heartbeat failed')
+    else
+        -- A Redis push is an optimization, never the source of truth. Ingress attaches one full,
+        -- DB-backed snapshot to every heartbeat ACK, bounding a completely lost publish.
+        WailsSessionSecurityPrivate.acceptAuthoritativePolicySnapshot(
+            result.data,
+            minimumPolicyRevision
+        )
     end
 end
 
@@ -846,8 +2245,8 @@ end
 -- resource is behind the Panel's latest version, it pulls a signed bundle;
 -- ingress.js has ALREADY verified the Ed25519 signature (Node crypto, embedded
 -- public key) before handing us the files, so the content delivered here is
--- trusted — we only write and restart. A resource may write its OWN files, so
--- SaveResourceFile + a self "ensure" hot-swaps in place, no external tooling.
+-- trusted. Lua still revalidates the complete path set, stages/read-verifies every
+-- byte, and rolls activation back on failure before a self "ensure" hot-swaps.
 --
 -- Runs ONCE at boot only (not per heartbeat), per the decided "update on boot" model.
 --
@@ -857,13 +2256,15 @@ end
 -- (update loop).
 -- ---------------------------------------------------------------------------
 local UPDATE_REQUIRED_FILES = {
-    'fxmanifest.lua',
-    'stuff/server/server.lua',
-    'stuff/server/ingress.js',
     'stuff/client/client.lua',
     'web/ui.html',
-    'web/ui.html',
     'web/ui.js',
+    'stuff/server/ingress.js',
+    'stuff/server/server.lua',
+    -- Commit the advertised version only after every executable/content file is byte-verified.
+    -- If the host dies during an earlier activation write, the old version remains visible and
+    -- boot preflight requests the signed bundle again instead of accepting a half-update as current.
+    'fxmanifest.lua',
 }
 local UPDATE_ALLOWED_FILES = {}
 for _, path in ipairs(UPDATE_REQUIRED_FILES) do UPDATE_ALLOWED_FILES[path] = true end
@@ -871,9 +2272,26 @@ local UPDATE_LIMITS = { maxFileBytes = 5 * 1024 * 1024, maxTotalBytes = 12 * 102
 
 local function validateUpdateFiles(files)
     if type(files) ~= 'table' then return nil, 'files_not_table' end
-    local normalized = {}
+    local byPath = {}
     local seen = {}
     local totalBytes = 0
+    local indexedFiles = 0
+
+    -- ipairs would silently truncate a sparse or mixed table. Require exactly one dense array
+    -- entry for each signed resource path before any byte reaches SaveResourceFile.
+    for key, _ in pairs(files) do
+        if type(key) ~= 'number'
+            or key % 1 ~= 0
+            or key < 1
+            or key > #UPDATE_REQUIRED_FILES
+        then
+            return nil, 'invalid_update_file_index'
+        end
+        indexedFiles = indexedFiles + 1
+    end
+    if indexedFiles ~= #UPDATE_REQUIRED_FILES or #files ~= indexedFiles then
+        return nil, 'invalid_update_file_count'
+    end
 
     for _, file in ipairs(files) do
         if type(file) ~= 'table'
@@ -888,15 +2306,51 @@ local function validateUpdateFiles(files)
         seen[file.path] = true
         totalBytes = totalBytes + #file.content
         if totalBytes > UPDATE_LIMITS.maxTotalBytes then return nil, 'update_too_large' end
-        normalized[#normalized + 1] = file
+        byPath[file.path] = file.content
     end
 
+    local normalized = {}
     for _, requiredPath in ipairs(UPDATE_REQUIRED_FILES) do
         if not seen[requiredPath] then
             return nil, 'missing_update_file:' .. requiredPath
         end
+        normalized[#normalized + 1] = {
+            path = requiredPath,
+            content = byPath[requiredPath],
+        }
     end
     return normalized
+end
+
+WailsSessionSecurityPrivate.writeUpdateFileExactly = function(path, content)
+    local writeOk, saved = pcall(
+        trustedSaveResourceFile,
+        resourceName,
+        path,
+        content,
+        -1
+    )
+    if not writeOk or saved == false then return false, 'write_failed' end
+    local readOk, readback = pcall(trustedLoadResourceFile, resourceName, path)
+    if not readOk or readback ~= content then return false, 'readback_mismatch' end
+    return true
+end
+
+WailsSessionSecurityPrivate.rollbackActivatedUpdate = function(originalFiles, attemptedPaths)
+    local rollbackOk = true
+    local rollbackFailure = nil
+    for index = #attemptedPaths, 1, -1 do
+        local path = attemptedPaths[index]
+        local restored, restoreError = WailsSessionSecurityPrivate.writeUpdateFileExactly(
+            path,
+            originalFiles[path]
+        )
+        if not restored then
+            rollbackOk = false
+            rollbackFailure = rollbackFailure or (path .. ':' .. tostring(restoreError))
+        end
+    end
+    return rollbackOk, rollbackFailure
 end
 
 local function checkForUpdate()
@@ -906,33 +2360,145 @@ local function checkForUpdate()
 
     if not result.ok then
         logDev('update check failed: ' .. tostring(result.error or 'unknown error'))
-        return false
+        return false, false
     end
-    if result.upToDate then return false end
+    if result.upToDate == true then return false, true end
+    if result.upToDate ~= false then
+        logDev('update response rejected: missing exact upToDate state')
+        return false, false
+    end
     local validatedFiles, validationError = validateUpdateFiles(result.files)
     if not validatedFiles then
         logDev('update response rejected: ' .. tostring(validationError))
-        return false
+        return false, false
+    end
+    if type(result.version) ~= 'string'
+        or #result.version < 1
+        or #result.version > 64
+        or result.version:find('[%c%s]')
+    then
+        logDev('update response rejected: invalid target version')
+        return false, false
+    end
+    local targetManifest = nil
+    for _, f in ipairs(validatedFiles) do
+        if f.path == 'fxmanifest.lua' then targetManifest = f.content break end
+    end
+    local _, manifestVersion = ('\n' .. tostring(targetManifest or '')):match(
+        '\n%s*version%s+([\'"])(.-)%1'
+    )
+    if manifestVersion ~= result.version then
+        logDev('update response rejected: target manifest version mismatch')
+        return false, false
     end
 
     logWarn(('Update %s available — downloading...'):format(tostring(result.version)))
 
-    local written = 0
+    -- Phase 1: preserve the exact active bytes and prove every signed replacement can be stored at
+    -- a non-executable sibling path. No active file changes during staging.
+    local originalFiles = {}
+    local stagedFiles = {}
     for _, f in ipairs(validatedFiles) do
-        local saved = trustedSaveResourceFile(resourceName, f.path, f.content, -1)
-        if saved == false then
-            logDev('update write failed for ' .. f.path .. '; refusing restart')
-            return false
+        local originalReadOk, original = pcall(trustedLoadResourceFile, resourceName, f.path)
+        if not originalReadOk or type(original) ~= 'string' then
+            logDev('update snapshot failed for ' .. f.path .. '; active files left untouched')
+            return false, false
         end
-        written = written + 1
+        originalFiles[f.path] = original
+
+        local stagePath = f.path .. '.wails-update-stage'
+        local staged, stageError = WailsSessionSecurityPrivate.writeUpdateFileExactly(
+            stagePath,
+            f.content
+        )
+        if not staged then
+            logDev(
+                'update staging failed for ' .. f.path .. ' (' .. tostring(stageError)
+                    .. '); active files left untouched'
+            )
+            return false, false
+        end
+        local stageReadOk, stageReadback = pcall(
+            trustedLoadResourceFile,
+            resourceName,
+            stagePath
+        )
+        if not stageReadOk or stageReadback ~= f.content then
+            logDev('update staging readback changed for ' .. f.path .. '; active files left untouched')
+            return false, false
+        end
+        stagedFiles[f.path] = stageReadback
     end
 
-    logOk(('Update %s applied (%d files) — restarting...'):format(tostring(result.version), written))
+    -- Phase 2: activate only the exact staged readback. FiveM exposes no cross-file atomic rename,
+    -- so every write is verified and any failure rolls every attempted path (including a possibly
+    -- partial failing write) back to its exact pre-update bytes before the function returns.
+    local attemptedPaths = {}
+    for _, f in ipairs(validatedFiles) do
+        attemptedPaths[#attemptedPaths + 1] = f.path
+        local activated, activationError = WailsSessionSecurityPrivate.writeUpdateFileExactly(
+            f.path,
+            stagedFiles[f.path]
+        )
+        if not activated then
+            local rollbackOk, rollbackError =
+                WailsSessionSecurityPrivate.rollbackActivatedUpdate(
+                    originalFiles,
+                    attemptedPaths
+                )
+            if not rollbackOk then
+                lockProtectionGate(
+                    'signed update activation and rollback failed: ' .. tostring(rollbackError),
+                    true
+                )
+            end
+            logDev(
+                'update activation failed for ' .. f.path .. ' ('
+                    .. tostring(activationError) .. '); rollback=' .. tostring(rollbackOk)
+            )
+            return false, false
+        end
+    end
+
+    -- Re-read the complete set once more immediately before scheduling the restart.
+    for _, f in ipairs(validatedFiles) do
+        local finalReadOk, finalReadback = pcall(
+            trustedLoadResourceFile,
+            resourceName,
+            f.path
+        )
+        if not finalReadOk or finalReadback ~= stagedFiles[f.path] then
+            local rollbackOk, rollbackError =
+                WailsSessionSecurityPrivate.rollbackActivatedUpdate(
+                    originalFiles,
+                    attemptedPaths
+                )
+            if not rollbackOk then
+                lockProtectionGate(
+                    'signed update final verification and rollback failed: '
+                        .. tostring(rollbackError),
+                    true
+                )
+            end
+            logDev(
+                'update final-set verification failed for ' .. f.path
+                    .. '; rollback=' .. tostring(rollbackOk)
+            )
+            return false, false
+        end
+    end
+
+    logOk(
+        ('Update %s applied (%d files, byte-verified) - restarting...'):format(
+            tostring(result.version),
+            #validatedFiles
+        )
+    )
     -- Delay so the current tick unwinds cleanly before the resource VM is restarted.
     Citizen.SetTimeout(1500, function()
         trustedExecuteCommand(('ensure %s'):format(resourceName))
     end)
-    return true
+    return true, true
 end
 
 -- ---------------------------------------------------------------------------
@@ -1116,7 +2682,7 @@ local function reportServerTamper(reason)
     -- Closed unconditionally, before the network round-trip below is even attempted - this alone
     -- already stops every player from being on THIS running instance regardless of whether the
     -- ban report below ever reaches the Panel.
-    lockProtectionGate('server tamper: ' .. reason)
+    lockProtectionGate('server tamper: ' .. reason, true)
 
     -- Retries a few times before giving up. The pre-rewrite project's equivalent (JS-side,
     -- _softKill) killed the entire FXServer.exe process outright if the ban wasn't confirmed
@@ -1146,6 +2712,14 @@ local function reportServerTamper(reason)
     -- it left off - commented out until tested against a real box (2026-07-18: ported but not yet
     -- verified safe against this project's exact file layout/FXServer version).
     -- nukeResourceFiles()
+end
+
+local function latchPendingServerTamper(reason)
+    reason = tostring(reason)
+    if not pendingTamperReason then pendingTamperReason = reason end
+    -- Reporting stays delayed/randomized, but containment cannot be delayed with it: once the
+    -- local runtime confirms tamper, no authenticated refresh may reopen this process.
+    lockProtectionGate('server tamper pending report: ' .. reason, true)
 end
 
 -- local RESOURCE_FILES_TO_ERASE = {
@@ -1371,7 +2945,7 @@ local function installConsoleListenerTripwire()
     end)
     if not ok then
         if ENFORCE_EXPERIMENTAL_CHECKS then
-            pendingTamperReason = 'RegisterConsoleListener registration failed'
+            latchPendingServerTamper('RegisterConsoleListener registration failed')
         else
             logDev('[experimental] would have flagged: RegisterConsoleListener registration failed')
         end
@@ -1447,16 +3021,16 @@ end
 -- Resource integrity check (anti-crack). Reads a fixed set of security-critical local files and
 -- reports them to the Panel, which compares against the signed release bundle it already has on
 -- file for this exact version (VersionBundle) and blacklists the license on any mismatch — e.g. a
--- cracked copy with the auth check cut out of ingress.js. Runs once at boot, independent of
--- AUTO_UPDATE (this is a security signal, not an update feature). No local pass/fail branching
--- here on purpose: the ban decision is made server-side against the Panel's own DB, never trusted
--- to the client.
+-- cracked copy with the auth check cut out of ingress.js. The Panel remains the authority for the
+-- verdict; this process nevertheless stays closed until it receives one explicit verdict and
+-- permanently latches a customer blacklist so a later successful getBans cannot reopen it.
 -- ---------------------------------------------------------------------------
 local INTEGRITY_CHECK_FILES = {
     'fxmanifest.lua',
     'stuff/server/server.lua',
     'stuff/server/ingress.js',
     'stuff/client/client.lua',
+    'web/ui.html',
     -- Was 'web/secure-transport.js' — that file's code now lives inside ui.js (merged 2026-07-22),
     -- so this entry moved with it rather than being dropped. Otherwise the browser-side transport
     -- crypto code would go from checked to silently unchecked as a side effect of the merge.
@@ -1464,17 +3038,22 @@ local INTEGRITY_CHECK_FILES = {
 }
 
 local function verifyIntegrity()
+    WailsSessionSecurityPrivate.integrityAccepted = false
     local files = {}
     for _, path in ipairs(INTEGRITY_CHECK_FILES) do
-        local content = LoadResourceFile(resourceName, path)
-        if content then
-            files[#files + 1] = { path = path, content = content }
+        local content = trustedLoadResourceFile(resourceName, path)
+        if type(content) ~= 'string' then
+            lockProtectionGate('resource integrity input could not be read: ' .. tostring(path), true)
+            return false
         end
+        files[#files + 1] = { path = path, content = content }
     end
-    if #files == 0 then return end
 
     local encodeOk, payload = pcall(json.encode, { version = WAILS_VERSION, files = files })
-    if not encodeOk then return end
+    if not encodeOk or type(payload) ~= 'string' then
+        lockProtectionGate('resource integrity payload could not be encoded', true)
+        return false
+    end
 
     local result = callIngress(function(requestId)
         ingress():wailsReportIntegrity(payload, requestId)
@@ -1482,16 +3061,131 @@ local function verifyIntegrity()
 
     if not result.ok then
         logDev('integrity check failed to complete: ' .. tostring(result.error or 'unknown error'))
-    elseif result.data and result.data.verified == false then
-        logDev('integrity check: mismatch reported, license flagged by Panel')
+        enterOfflineModeOrLockGate('resource integrity verdict unavailable')
+        return false
     end
+
+    local data = result.data
+    local verdict = type(data) == 'table' and data.integrityVerdict or nil
+    if verdict == 'BLACKLISTED'
+        and data.verified == false
+        and data.antiCrackEnforced == true
+    then
+        logDev('integrity check: mismatch reported, license flagged by Panel')
+        lockProtectionGate('resource integrity mismatch confirmed by Panel', true)
+        return false
+    end
+    if verdict == 'UPDATE_REQUIRED'
+        and data.verified == false
+        and data.antiCrackEnforced == false
+        and type(data.requiredVersion) == 'string'
+        and data.requiredVersion ~= ''
+    then
+        lockProtectionGate(
+            'resource update required before protection can start: ' .. data.requiredVersion,
+            true
+        )
+        return false
+    end
+    if verdict == 'REFERENCE_MISSING'
+        and data.verified == false
+        and data.antiCrackEnforced == false
+    then
+        lockProtectionGate('resource integrity reference is unavailable', true)
+        return false
+    end
+    if (verdict == 'VERIFIED' and data.verified == true and data.antiCrackEnforced == false)
+        or (verdict == 'ADMIN_EXEMPTED'
+            and data.verified == false
+            and data.antiCrackEnforced == false)
+    then
+        WailsSessionSecurityPrivate.integrityAccepted = true
+        return true
+    end
+    WailsSessionSecurityPrivate.resyncAfterControlPlaneFault(
+        'resource integrity verdict was malformed'
+    )
+    return false
+end
+
+WailsSessionSecurityPrivate.completeBootPreflight = function()
+    if WailsSessionSecurityPrivate.protectionHardLockReason
+        or WailsSessionSecurityPrivate.updatePending
+        or not WailsSessionSecurityPrivate.requiredServerPermissionsReady
+        or not WailsSessionSecurityPrivate.authConfigurationReady
+    then
+        return false
+    end
+    local preflightGeneration = WailsSessionSecurityPrivate.controlPlaneResyncGeneration
+    if WailsSessionSecurityPrivate.bootPreflightComplete
+        and WailsSessionSecurityPrivate.bootPreflightGeneration == preflightGeneration
+    then
+        return WailsSessionSecurityPrivate.integrityAccepted == true
+    end
+    WailsSessionSecurityPrivate.bootPreflightComplete = false
+    WailsSessionSecurityPrivate.bootPreflightGeneration = nil
+    if WailsSessionSecurityPrivate.bootPreflightInFlight then return false end
+
+    WailsSessionSecurityPrivate.bootPreflightInFlight = true
+    local preflightOk, completed = pcall(function()
+        if AUTO_UPDATE then
+            local updateScheduled, updateCheckComplete = checkForUpdate()
+            if not updateCheckComplete then
+                enterOfflineModeOrLockGate('signed update preflight unavailable')
+                return false
+            end
+            if updateScheduled then
+                WailsSessionSecurityPrivate.updatePending = true
+                lockProtectionGate('verified resource update is pending restart')
+                return false
+            end
+        end
+
+        if not verifyIntegrity() then return false end
+        local socketOk, socketConnected =
+            pcall(function() return ingress():wailsIsConnected() end)
+        if WailsSessionSecurityPrivate.controlPlaneResyncGeneration ~= preflightGeneration
+            or WailsSessionSecurityPrivate.protectionHardLockReason
+            or WailsSessionSecurityPrivate.updatePending
+            or not WailsSessionSecurityPrivate.requiredServerPermissionsReady
+            or not WailsSessionSecurityPrivate.authConfigurationReady
+            or not socketOk
+            or socketConnected ~= true
+        then
+            WailsSessionSecurityPrivate.integrityAccepted = false
+            return false
+        end
+        WailsSessionSecurityPrivate.bootPreflightComplete = true
+        WailsSessionSecurityPrivate.bootPreflightGeneration = preflightGeneration
+        return true
+    end)
+    WailsSessionSecurityPrivate.bootPreflightInFlight = false
+    if not preflightOk then
+        WailsSessionSecurityPrivate.integrityAccepted = false
+        WailsSessionSecurityPrivate.bootPreflightComplete = false
+        WailsSessionSecurityPrivate.bootPreflightGeneration = nil
+        lockProtectionGate('boot security preflight crashed')
+        return false
+    end
+    return completed == true
 end
 
 -- Pulls the license's ban list from the Panel (the getBans path) and rebuilds the local
 -- identifier→reason cache checked at playerConnecting. Requires an open ingress socket; a failed
 -- refresh keeps the previous cache rather than wiping it (fail-safe: never accidentally un-ban
 -- everyone because one round-trip failed).
-refreshBanList = function()
+refreshBanList = function(connectionEpoch, cacheMutationRevision)
+    if not OFFLINE_STATE.spoolHealthy then
+        lockProtectionGate('offline ban spool requires operator intervention', true)
+        return false
+    end
+    if connectionEpoch ~= WailsSessionSecurityPrivate.controlPlaneConnectionEpoch
+        or cacheMutationRevision ~= WailsSessionSecurityPrivate.banCacheMutationRevision
+        or not WailsSessionSecurityPrivate.authConfigurationReady
+    then
+        enterOfflineModeOrLockGate('ban list refresh was superseded')
+        return false
+    end
     if not ingress():wailsIsConnected() then
         enterOfflineModeOrLockGate('license server connection lost')
         return false
@@ -1501,44 +3195,168 @@ refreshBanList = function()
         ingress():wailsFetchBans(requestId)
     end, 12000)
 
-    if not result.ok or type(result.data) ~= 'table' then
+    if connectionEpoch ~= WailsSessionSecurityPrivate.controlPlaneConnectionEpoch
+        or cacheMutationRevision ~= WailsSessionSecurityPrivate.banCacheMutationRevision
+        or not WailsSessionSecurityPrivate.authConfigurationReady
+        or not ingress():wailsIsConnected()
+    then
+        enterOfflineModeOrLockGate('ban list refresh was superseded')
+        return false
+    end
+    if not result.ok then
         logDev('ban list refresh failed: ' .. tostring(result.error or 'no data'))
+        -- A live WebSocket is not enough to prove the ban snapshot is current. Advance the same
+        -- bounded offline deadline on API/handler failures so a half-working ingress connection
+        -- cannot leave admission open against a stale cache indefinitely.
+        enterOfflineModeOrLockGate('ban list refresh failed')
+        return false
+    end
+    if type(result.data) ~= 'table' then
+        logDev('ban list refresh rejected a malformed response')
+        WailsSessionSecurityPrivate.resyncAfterControlPlaneFault(
+            'malformed ban list response'
+        )
         return false
     end
 
-    local set = {}
-    local count = 0
-    for _, ban in ipairs(result.data) do
-        -- The reconnect-rejection card (playerConnecting below) only ever shows this category,
-        -- never the full ban.reason - a cheat developer working out what exactly tripped detection
-        -- shouldn't be able to read it straight off the "you are banned" screen they themselves see.
-        local category = ban.detectionType or 'Banned'
-        local cacheEntry = { category = category, banId = ban.id, appealDiscordUrl = ban.appealDiscordUrl }
-        if type(ban.identifiers) == 'table' then
-            for _, id in ipairs(ban.identifiers) do
-                if type(id.value) == 'string' then
-                    set[id.value] = cacheEntry
-                    count = count + 1
-                end
+    local snapshotOk, set, count = pcall(function()
+        local validatedSet = {}
+        local identifierCount = 0
+        local banCount = 0
+        local expectedBanCount = #result.data
+        if expectedBanCount > 100000 then error('oversized ban snapshot') end
+        for index, ban in pairs(result.data) do
+            if type(index) ~= 'number'
+                or index ~= math.floor(index)
+                or index < 1
+                or index > expectedBanCount
+                or type(ban) ~= 'table'
+                or type(ban.id) ~= 'string'
+                or #ban.id < 1
+                or #ban.id > 128
+                or type(ban.detectionType) ~= 'string'
+                or #ban.detectionType < 1
+                or #ban.detectionType > 64
+                or type(ban.playerLicense) ~= 'string'
+                or #ban.playerLicense < 1
+                or #ban.playerLicense > 512
+                or type(ban.identifiers) ~= 'table'
+                or (ban.appealDiscordUrl ~= nil and type(ban.appealDiscordUrl) ~= 'string')
+            then
+                error('malformed ban snapshot record')
             end
+            banCount = banCount + 1
+            local expectedIdentifierCount = #ban.identifiers
+            if expectedIdentifierCount > 128 then error('oversized ban identifier snapshot') end
+
+            -- The reconnect-rejection card only shows this short category, never ban.reason.
+            local cacheEntry = {
+                category = ban.detectionType,
+                banId = ban.id,
+                appealDiscordUrl = ban.appealDiscordUrl,
+            }
+            local seenIdentifiers = 0
+            for identifierIndex, identifier in pairs(ban.identifiers) do
+                if type(identifierIndex) ~= 'number'
+                    or identifierIndex ~= math.floor(identifierIndex)
+                    or identifierIndex < 1
+                    or identifierIndex > expectedIdentifierCount
+                    or type(identifier) ~= 'table'
+                    or type(identifier.type) ~= 'string'
+                    or #identifier.type < 1
+                    or #identifier.type > 32
+                    or type(identifier.value) ~= 'string'
+                    or #identifier.value < 1
+                    or #identifier.value > 512
+                then
+                    error('malformed ban identifier snapshot')
+                end
+                seenIdentifiers = seenIdentifiers + 1
+                validatedSet[identifier.value] = cacheEntry
+                identifierCount = identifierCount + 1
+            end
+            if seenIdentifiers ~= expectedIdentifierCount then
+                error('sparse ban identifier snapshot')
+            end
+            validatedSet[ban.playerLicense] = cacheEntry
         end
-        if type(ban.playerLicense) == 'string' then
-            set[ban.playerLicense] = cacheEntry
-        end
+        if banCount ~= expectedBanCount then error('sparse ban snapshot') end
+        return validatedSet, identifierCount
+    end)
+    if not snapshotOk then
+        logDev('ban list refresh rejected a malformed snapshot')
+        WailsSessionSecurityPrivate.resyncAfterControlPlaneFault(
+            'malformed ban list snapshot'
+        )
+        return false
+    end
+    if connectionEpoch ~= WailsSessionSecurityPrivate.controlPlaneConnectionEpoch
+        or cacheMutationRevision ~= WailsSessionSecurityPrivate.banCacheMutationRevision
+        or not WailsSessionSecurityPrivate.authConfigurationReady
+        or not ingress():wailsIsConnected()
+    then
+        enterOfflineModeOrLockGate('ban list refresh was superseded')
+        return false
     end
 
-    bannedIdentifiers = set
+    -- Keep the authoritative response staged until every queued upload and every epoch/mutation
+    -- fence has completed. Publishing before the flush yields allowed a reconnect or a concurrent
+    -- local ban to leave a stale/partial replacement cache visible even though the refresh later
+    -- returned false.
+    local authoritativeSet = set
+    local mergedSet = {}
+    for identifier, cacheEntry in pairs(authoritativeSet) do
+        mergedSet[identifier] = cacheEntry
+    end
+
+    -- Admission remains closed while this yields through serial uploads. A failed/partial flush
+    -- leaves OFFLINE_STATE.active set and the queue/identifier overlay intact.
+    if not flushOfflineBanQueue() then
+        enterOfflineModeOrLockGate('queued ban reconciliation failed')
+        return false
+    end
+    OFFLINE_STATE.mergeReconciliationOverlay(mergedSet, authoritativeSet)
+
+    if connectionEpoch ~= WailsSessionSecurityPrivate.controlPlaneConnectionEpoch
+        or cacheMutationRevision ~= WailsSessionSecurityPrivate.banCacheMutationRevision
+        or not WailsSessionSecurityPrivate.authConfigurationReady
+        or not ingress():wailsIsConnected()
+    then
+        enterOfflineModeOrLockGate('ban list refresh was superseded')
+        return false
+    end
+    bannedIdentifiers = mergedSet
     banListLoaded = true
-    -- Confirmed back: a fresh ban list is the strongest "the connection is genuinely healthy again"
-    -- signal available, same one openProtectionGate already relied on before offline mode existed.
+    WailsSessionSecurityPrivate.banCacheMutationRevision =
+        WailsSessionSecurityPrivate.banCacheMutationRevision + 1
+    -- Confirmed back only after both a fresh snapshot and complete queued-ban persistence.
     if OFFLINE_STATE.active then
         OFFLINE_STATE.active = false
+        OFFLINE_STATE.deadlineEnforced = false
         logOk('Reconnected!')
     end
     openProtectionGate()
-    flushOfflineBanQueue()
     logDev(('ban list refreshed: %d banned identifiers'):format(count))
-    return true
+    return true, true
+end
+
+WailsSessionSecurityPrivate.refreshBanListSafely = function()
+    if WailsSessionSecurityPrivate.banRefreshInFlight then return false end
+    WailsSessionSecurityPrivate.banRefreshInFlight = true
+    local connectionEpoch = WailsSessionSecurityPrivate.controlPlaneConnectionEpoch
+    local cacheMutationRevision = WailsSessionSecurityPrivate.banCacheMutationRevision
+    local refreshOk, refreshed = pcall(
+        refreshBanList,
+        connectionEpoch,
+        cacheMutationRevision
+    )
+    WailsSessionSecurityPrivate.banRefreshInFlight = false
+    if not refreshOk then
+        logDev('ban list refresh raised an internal error')
+        lockProtectionGate('ban list refresh crashed')
+        return false
+    end
+    return refreshed == true
 end
 
 function Wails:drawLogo()
@@ -1566,6 +3384,10 @@ CreateThread(function()
         return
     end
     if not checkRequiredServerPermissions() then return end
+    if not OFFLINE_STATE.loadSpool() then
+        lockProtectionGate('offline ban spool is invalid or overflowed', true)
+        return
+    end
     local metaOk, metaReason = checkMetatables()
     if not metaOk then
         reportServerTamper(metaReason)
@@ -1628,27 +3450,18 @@ CreateThread(function()
         logInitialConnectFailure(connectFailure)
     end
 
-    if connected then
-        refreshBanList() -- prime the ban cache before players can join
+    if connected and WailsSessionSecurityPrivate.completeBootPreflight() then
+        WailsSessionSecurityPrivate.refreshBanListSafely()
     end
 
     -- Boot-time self-update — gated by the hardcoded AUTO_UPDATE switch above. It overwrites this
     -- resource's own files (SaveResourceFile) and then self-restarts. The restart runs on a delay,
     -- after boot has settled, to avoid a re-entrant `ensure` during initialisation.
-    local updateScheduled = false
-    if connected and AUTO_UPDATE then
-        updateScheduled = checkForUpdate()
-    end
-
     -- checkForUpdate() has already replaced the on-disk files when it returns true, while this
     -- Lua VM still reports the old WAILS_VERSION until the delayed ensure runs. Comparing in that
     -- short window would falsely report the new files against the old version's bundle.
-    if connected and not updateScheduled then
-        verifyIntegrity()
-    end
-
     while true do
-        Wait(HEARTBEAT_INTERVAL_MS)
+        Wait(WailsSessionSecurityPrivate.heartbeatIntervalMs)
         heartbeat()
     end
 end)
@@ -1657,7 +3470,9 @@ end)
 CreateThread(function()
     while true do
         Wait(BAN_REFRESH_INTERVAL_MS)
-        refreshBanList()
+        if WailsSessionSecurityPrivate.completeBootPreflight() then
+            WailsSessionSecurityPrivate.refreshBanListSafely()
+        end
     end
 end)
 
@@ -1688,13 +3503,13 @@ CreateThread(function()
         local clientScriptsOk, clientScriptsReason = checkClientScriptAllowList()
 
         if not metaOk then
-            pendingTamperReason = metaReason
+            latchPendingServerTamper(metaReason)
         elseif not artifactOk then
-            pendingTamperReason = artifactReason
+            latchPendingServerTamper(artifactReason)
         elseif not scriptsOk then
-            pendingTamperReason = scriptsReason
+            latchPendingServerTamper(scriptsReason)
         elseif not clientScriptsOk then
-            pendingTamperReason = clientScriptsReason
+            latchPendingServerTamper(clientScriptsReason)
         end
 
         runExperimentalChecks()
@@ -1784,40 +3599,166 @@ end
 -- secure transport handshake has even completed.
 -- ---------------------------------------------------------------------------
 local BAN_SOLO_BUCKET_BASE = 2000000000 -- reserved high int32 range; active source ids keep buckets unique
+local heartbeatContainment = {
+    bucketBase = 2050000000, -- separate per-src range: stale/policy containment
+}
 local SPAWN_SOLO_BUCKET_BASE = 2100000000 -- separate range - never collides with a simultaneous ban isolation
 
-local function placePlayerInSoloSession(src, bucketBase)
-    local previousBucket = 0
-    local readOk, currentBucket = pcall(GetPlayerRoutingBucket, src)
-    if readOk and type(currentBucket) == 'number' then previousBucket = currentBucket end
+WailsSessionSecurityPrivate.isolations = {}
+function WailsSessionSecurityPrivate.selectIsolationTarget(state)
+    local selected = nil
+    for _, entry in pairs(state.reasons) do
+        if not selected or entry.priority > selected.priority then selected = entry end
+    end
+    return selected and selected.bucket or state.originalBucket
+end
+function WailsSessionSecurityPrivate.applyIsolationTarget(src, state, targetBucket)
+    local lockdownOk, populationOk = true, true
+    if targetBucket ~= state.originalBucket then
+        lockdownOk = pcall(SetRoutingBucketEntityLockdownMode, targetBucket, 'strict')
+        populationOk = pcall(SetRoutingBucketPopulationEnabled, targetBucket, false)
+    end
+    local moveOk, moveError = pcall(SetPlayerRoutingBucket, src, targetBucket)
+    local readbackOk, activeBucket = pcall(GetPlayerRoutingBucket, src)
+    local active = lockdownOk and populationOk and moveOk and readbackOk and activeBucket == targetBucket
+    if not active then
+        logDev(('routing-bucket postcondition failed for %s: expected=%d actual=%s move=%s'):format(
+            tostring(src),
+            targetBucket,
+            tostring(readbackOk and activeBucket or 'read-error'),
+            tostring(moveOk and 'ok' or moveError)
+        ))
+    end
+    return active
+end
 
-    local soloBucket = bucketBase + tonumber(src)
-    local lockdownOk, lockdownError = pcall(SetRoutingBucketEntityLockdownMode, soloBucket, 'strict')
-    if not lockdownOk then
-        logDev(('failed to lock solo bucket %d: %s'):format(soloBucket, tostring(lockdownError)))
+-- Reasons are recomputed by priority instead of stacked `previousBucket` values. Releasing
+-- bootstrap while a ban is active therefore keeps the player in the ban bucket; async restores can
+-- never unwind another subsystem's containment or mutate a newly-reused numeric source.
+local function placePlayerInSoloSession(src, bucketBase, reason, priority)
+    src = tonumber(src)
+    if not src or GetPlayerName(src) == nil then return { active = false } end
+    local epoch = WailsSessionSecurityPrivate.ensureConnectionEpoch(src)
+    local state = WailsSessionSecurityPrivate.isolations[src]
+    if state and state.connectionEpoch ~= epoch then
+        WailsSessionSecurityPrivate.isolations[src] = nil
+        state = nil
     end
-    local populationOk, populationError = pcall(SetRoutingBucketPopulationEnabled, soloBucket, false)
-    if not populationOk then
-        logDev(('failed to disable population in solo bucket %d: %s'):format(soloBucket, tostring(populationError)))
-    end
-    local moveOk, moveError = pcall(SetPlayerRoutingBucket, src, soloBucket)
-    if not moveOk then
-        logDev(('failed to move %s into solo bucket %d: %s'):format(tostring(src), soloBucket, tostring(moveError)))
+    if not state then
+        local readOk, currentBucket = pcall(GetPlayerRoutingBucket, src)
+        if not readOk or type(currentBucket) ~= 'number' then
+            logDev(('failed to establish original routing bucket for %s'):format(tostring(src)))
+            return { active = false, connectionEpoch = epoch }
+        end
+        if (currentBucket >= BAN_SOLO_BUCKET_BASE and currentBucket <= BAN_SOLO_BUCKET_BASE + 65535)
+            or (currentBucket >= heartbeatContainment.bucketBase
+                and currentBucket <= heartbeatContainment.bucketBase + 65535)
+            or (currentBucket >= SPAWN_SOLO_BUCKET_BASE
+                and currentBucket <= SPAWN_SOLO_BUCKET_BASE + 65535)
+        then
+            -- Routing buckets survive a Lua-resource restart while this in-memory ownership state
+            -- does not. Never adopt an orphaned Wails solo bucket as the player's "original"
+            -- destination; reconnect so FXServer rebuilds the routing context cleanly.
+            logDev(('refusing orphaned Wails isolation bucket for %s: %d'):format(tostring(src), currentBucket))
+            return { active = false, connectionEpoch = epoch }
+        end
+        state = {
+            connectionEpoch = epoch,
+            originalBucket = currentBucket,
+            reasons = {},
+        }
+        WailsSessionSecurityPrivate.isolations[src] = state
     end
 
-    return { active = moveOk, previousBucket = previousBucket, soloBucket = soloBucket }
+    reason = reason or ('bucket:' .. tostring(bucketBase))
+    local requestedPriority = tonumber(priority) or 0
+    local requestedBucket = bucketBase + src
+    local entry = state.reasons[reason]
+    if entry
+        and (entry.priority ~= requestedPriority or entry.bucket ~= requestedBucket)
+    then
+        logDev(('refusing conflicting isolation reason for %s: %s'):format(
+            tostring(src),
+            tostring(reason)
+        ))
+        return {
+            active = false,
+            reason = reason,
+            soloBucket = requestedBucket,
+            connectionEpoch = epoch,
+        }
+    end
+
+    WailsSessionSecurityPrivate.nextIsolationClaimId =
+        WailsSessionSecurityPrivate.nextIsolationClaimId + 1
+    local claimId = WailsSessionSecurityPrivate.nextIsolationClaimId
+    if not entry then
+        entry = {
+            reason = reason,
+            priority = requestedPriority,
+            bucket = requestedBucket,
+            claims = {},
+        }
+        state.reasons[reason] = entry
+    end
+    entry.claims[claimId] = true
+    local targetBucket = WailsSessionSecurityPrivate.selectIsolationTarget(state)
+    if not WailsSessionSecurityPrivate.applyIsolationTarget(src, state, targetBucket) then
+        entry.claims[claimId] = nil
+        if next(entry.claims) == nil then state.reasons[reason] = nil end
+        if next(state.reasons) == nil then WailsSessionSecurityPrivate.isolations[src] = nil end
+        return {
+            active = false,
+            reason = reason,
+            soloBucket = requestedBucket,
+            connectionEpoch = epoch,
+            claimId = claimId,
+        }
+    end
+
+    return {
+        active = true,
+        reason = reason,
+        soloBucket = entry.bucket,
+        connectionEpoch = epoch,
+        claimId = claimId,
+    }
 end
 
 local function restorePlayerFromSoloSession(src, isolation)
-    if not isolation or not isolation.active or GetPlayerName(src) == nil then return end
-    local restoreOk, restoreError = pcall(SetPlayerRoutingBucket, src, isolation.previousBucket)
-    if not restoreOk then
-        logDev(('failed to restore %s from solo bucket %d: %s'):format(
-            tostring(src),
-            isolation.soloBucket,
-            tostring(restoreError)
-        ))
+    if not isolation or not isolation.active then return true end
+    local state = WailsSessionSecurityPrivate.isolations[src]
+    if not state
+        or state.connectionEpoch ~= isolation.connectionEpoch
+        or WailsSessionSecurityPrivate.connectionEpochs[src] ~= isolation.connectionEpoch
+        or GetPlayerName(src) == nil
+    then
+        return false
     end
+    local entry = state.reasons[isolation.reason]
+    if not entry
+        or type(entry.claims) ~= 'table'
+        or entry.claims[isolation.claimId] ~= true
+    then
+        isolation.active = false
+        return true
+    end
+    entry.claims[isolation.claimId] = nil
+    if next(entry.claims) ~= nil then
+        isolation.active = false
+        return true
+    end
+
+    state.reasons[isolation.reason] = nil
+    local targetBucket = WailsSessionSecurityPrivate.selectIsolationTarget(state)
+    if not WailsSessionSecurityPrivate.applyIsolationTarget(src, state, targetBucket) then
+        state.reasons[isolation.reason] = entry
+        entry.claims[isolation.claimId] = true
+        return false
+    end
+    isolation.active = false
+    if next(state.reasons) == nil then WailsSessionSecurityPrivate.isolations[src] = nil end
+    return true
 end
 
 -- Transport liveness is a server-owned anti-bypass signal, not a gameplay detection. The bootstrap
@@ -1843,9 +3784,6 @@ local TRANSPORT_INIT_TIMEOUT_MS = 60000
 local TRANSPORT_SPAWN_TIMEOUT_MS = 30000
 local TRANSPORT_SPAWN_MOVE_THRESHOLD_SQ = 0.0025 -- 0.05 units moved, squared (skips a sqrt every tick)
 local TRANSPORT_SPAWN_HEADING_THRESHOLD_DEG = 1.0
--- Still used by scheduleTransportTamperBan's own retry-confirmation window below (encrypted
--- transport protocol violations, unrelated to the client heartbeat).
-local TRANSPORT_ACK_TIMEOUT_MS = 3000
 local TRANSPORT_LOOP_INTERVAL_MS = 100
 -- A freshly-spawned player stays in their solo isolation bucket until their FIRST client heartbeat
 -- arrives (released in the heartbeat event handler below), not just until the transport carrier
@@ -1875,14 +3813,17 @@ end
 --- Creates the per-player watchdog state. `src` is used to check whether this player's ped
 --- already exists: if it does, this is a resource-restart/reconnect-recovery call for someone who
 --- was already playing before our bookkeeping got wiped (playerJoining doesn't fire again for an
---- already-connected player - see sendClientInit/the watchdog loop below) - such a player is
---- treated as already spawned immediately, with the normal handshake/heartbeat windows, and is
---- never isolated. A player with no ped yet is a genuinely fresh connection: isolated in their own
---- solo routing bucket and held on the generous spawn-timeout fallback bound until
+--- already-connected player - see sendClientInit/the watchdog loop below). Both existing and fresh
+--- players are isolated until the full authenticated Ready witness; a player with no ped yet stays
+--- on the generous spawn-timeout fallback bound until
 --- markSpawnedIfMoved (below) confirms a real sign of life.
 local function newTransportWatchState(src)
+    local connectionEpoch = WailsSessionSecurityPrivate.ensureConnectionEpoch(src)
     local now = GetGameTimer()
     local state = {
+        connectionEpoch = connectionEpoch,
+        transportSessionId = nil,
+        transportSessionEpoch = nil,
         ready = false,
         banning = false,
         spawned = false,
@@ -1890,6 +3831,10 @@ local function newTransportWatchState(src)
         spawnBaselinePos = nil,
         spawnBaselineHeading = nil,
         spawnIsolation = nil,
+        -- An already-verified player is moved here as soon as an established heartbeat first
+        -- crosses its stale threshold. This contains the connection while the second confirmation
+        -- pass distinguishes a real sustained loss from one ordinary hitch; it is not a ban signal.
+        heartbeatIsolation = nil,
     }
 
     local existingPed = src and GetPlayerPed(src)
@@ -1897,16 +3842,56 @@ local function newTransportWatchState(src)
         state.spawned = true
         state.initDeadline = now + TRANSPORT_INIT_TIMEOUT_MS
         state.heartbeatDeadline = now + HEARTBEAT_FIRST_MISS_GRACE_MS
+        -- A resource restart must not create an unprotected window for players whose ped already
+        -- exists. Preserve their current bucket and contain them until the full ready witness
+        -- (heartbeat + live_state + protection pulses) is confirmed.
+        state.spawnIsolation = placePlayerInSoloSession(src, SPAWN_SOLO_BUCKET_BASE, 'bootstrap', 100)
     else
-        state.spawnIsolation = placePlayerInSoloSession(src, SPAWN_SOLO_BUCKET_BASE)
+        state.spawnIsolation = placePlayerInSoloSession(src, SPAWN_SOLO_BUCKET_BASE, 'bootstrap', 100)
         -- Not spawned yet: only a fallback bound so nothing is ever unbounded even if
         -- markSpawnedIfMoved never runs for some reason - it re-anchors this to the real, shorter
         -- window the moment it confirms (or times out waiting for) a sign of life.
         state.initDeadline = now + TRANSPORT_SPAWN_TIMEOUT_MS + TRANSPORT_INIT_TIMEOUT_MS
         state.heartbeatDeadline = now + TRANSPORT_SPAWN_TIMEOUT_MS + HEARTBEAT_FIRST_MISS_GRACE_MS
     end
+    if not state.spawnIsolation or not state.spawnIsolation.active then
+        state.isolationFailed = true
+        state.banning = true
+        DropPlayer(src, '[WailsAC]\nClient protection isolation failed.\nPlease reconnect.')
+    end
 
     return state
+end
+
+-- This runs synchronously while the resource chunk is still loading, before the boot/auth thread
+-- can reach its first network await. On `restart Wails`, playerJoining does not fire for existing
+-- players; pre-seeding their watch state here closes the otherwise ~24s normal-bucket window while
+-- connect()/ban-list initialization is in flight.
+for _, playerId in ipairs(GetPlayers()) do
+    local src = tonumber(playerId)
+    if src and GetPlayerName(src) ~= nil and not transportWatch[src] then
+        transportWatch[src] = newTransportWatchState(src)
+    end
+end
+
+heartbeatContainment.isolate = function(src)
+    local state = transportWatch[src]
+    if not state or state.banning or GetPlayerName(src) == nil then return false end
+    if state.heartbeatIsolation then return state.heartbeatIsolation.active == true end
+    state.heartbeatIsolation = placePlayerInSoloSession(src, heartbeatContainment.bucketBase, 'heartbeat', 200)
+    if not state.heartbeatIsolation.active then
+        state.isolationFailed = true
+        return false
+    end
+    return true
+end
+
+heartbeatContainment.restore = function(src)
+    local state = transportWatch[src]
+    if not state or not state.heartbeatIsolation then return true end
+    if not restorePlayerFromSoloSession(src, state.heartbeatIsolation) then return false end
+    state.heartbeatIsolation = nil
+    return true
 end
 
 local function headingDelta(a, b)
@@ -1924,7 +3909,7 @@ end
 local function markSpawnedIfMoved(src, state, now)
     if state.spawned then return end
 
-    if now < state.spawnDeadline then
+    if not WailsSessionSecurityPrivate.timerReached(now, state.spawnDeadline) then
         local ped = GetPlayerPed(src)
         if ped and ped ~= 0 then
             local coordsOk, coords = pcall(GetEntityCoords, ped)
@@ -1993,23 +3978,92 @@ local function decodeHeartbeatKeyBatchJson(batchJson)
     return keys
 end
 
+local function decodeTransportSessionIdentity(configJson)
+    if type(configJson) ~= 'string' or #configJson == 0 or #configJson > 16384 then return nil end
+    local ok, config = pcall(json.decode, configJson)
+    if not ok or type(config) ~= 'table' then return nil end
+    if type(config.sessionId) ~= 'string'
+        or #config.sessionId ~= 32
+        or config.sessionId:match('^[0-9a-f]+$') == nil
+        or type(config.epoch) ~= 'number'
+        or config.epoch ~= math.floor(config.epoch)
+        or config.epoch < 1
+        or config.epoch > 4294967295
+    then
+        return nil
+    end
+    return config.sessionId, config.epoch
+end
+
 local function sendClientInit(src, rotateToken)
     if not src or GetPlayerName(src) == nil then return end
     local token = sessionTokens[src]
     if rotateToken or not token then
+        local previousToken = token
         token = generateToken()
         sessionTokens[src] = token
-        transportWatch[src] = newTransportWatchState(src)
+        if previousToken then
+            WailsSessionSecurityPrivate.previousTokens[src] = {
+                token = previousToken,
+                expiresAt = GetGameTimer() + 5000,
+            }
+        end
+        local state = transportWatch[src]
+        if not state then
+            state = newTransportWatchState(src)
+            transportWatch[src] = state
+        elseif state.banning then
+            return
+        else
+            local now = GetGameTimer()
+            state.ready = false
+            state.initDeadline = now + TRANSPORT_INIT_TIMEOUT_MS
+            state.heartbeatDeadline = now + HEARTBEAT_FIRST_MISS_GRACE_MS
+            if not state.spawnIsolation then
+                state.spawnIsolation = placePlayerInSoloSession(src, SPAWN_SOLO_BUCKET_BASE, 'bootstrap', 100)
+                if not state.spawnIsolation.active then
+                    state.isolationFailed = true
+                    state.banning = true
+                    DropPlayer(src, '[WailsAC]\nClient protection isolation failed.\nPlease reconnect.')
+                    return
+                end
+            end
+        end
+        if state.banning then return end
         crossChannelLiveness[src] = nil
+        heartbeatKeyBatches[src] = nil
+        heartbeatCounters[src] = nil
+        heartbeatLastCounterAt[src] = nil
+        heartbeatLastSeenAt[src] = nil
+        heartbeatMissPending[src] = nil
+        receivedDetectionReportIds[src] = nil
+        heartbeatLiveStateCounters[src] = nil
+        secureLiveStateCounters[src] = nil
+        heartbeatWebrtcProbes[src] = nil
         ingress():wailsTransportDestroySession(src)
     elseif not transportWatch[src] then
         transportWatch[src] = newTransportWatchState(src)
     end
     local transportConfigJson = ingress():wailsTransportCreateSession(src)
     if type(transportConfigJson) ~= 'string' then
+        local state = transportWatch[src]
+        if state then state.banning = true end
         DropPlayer(src, '[WailsAC] Secure transport initialization failed. Please reconnect shortly.')
         return
     end
+    local transportSessionId, transportSessionEpoch = decodeTransportSessionIdentity(transportConfigJson)
+    local transportState = transportWatch[src]
+    if not transportSessionId
+        or not transportState
+        or transportState.connectionEpoch ~= WailsSessionSecurityPrivate.connectionEpochs[src]
+    then
+        ingress():wailsTransportDestroySession(src)
+        if transportState then transportState.banning = true end
+        DropPlayer(src, '[WailsAC] Secure transport identity is invalid. Please reconnect shortly.')
+        return
+    end
+    transportState.transportSessionId = transportSessionId
+    transportState.transportSessionEpoch = transportSessionEpoch
 
     local heartbeatKeyBatchJson = ingress():wailsHeartbeatKeyBatch(src)
     local decodedKeys = decodeHeartbeatKeyBatchJson(heartbeatKeyBatchJson)
@@ -2025,8 +4079,24 @@ local function sendClientInit(src, rotateToken)
         -- since the client also restarts its own counter at 0. The server-driven refill below is
         -- append-only and never resets this batch mid-session.
         local existing = heartbeatKeyBatches[src]
-        if not existing or existing.keys[1] ~= decodedKeys[1] then
-            heartbeatKeyBatches[src] = { keys = decodedKeys, startCounter = 0 }
+        if existing and existing.fingerprint ~= decodedKeys[1] then
+            -- A key domain may never change underneath an already-issued session token. Carrying
+            -- Ready/pulse/report state across that boundary creates a mixed cryptographic session;
+            -- reconnect is the only atomic reset across Lua and the Node transport runtime.
+            heartbeatContainment.isolate(src)
+            local state = transportWatch[src]
+            if state then state.banning = true end
+            ingress():wailsTransportDestroySession(src)
+            DropPlayer(src, '[WailsAC]\nClient protection session changed.\nPlease reconnect.')
+            return
+        end
+        if not existing then
+            heartbeatKeyBatches[src] = {
+                keys = decodedKeys,
+                startCounter = 0,
+                fingerprint = decodedKeys[1],
+                issuedAt = GetGameTimer(),
+            }
             heartbeatCounters[src] = 0
             heartbeatLastCounterAt[src] = nil
         end
@@ -2042,9 +4112,28 @@ local function sendClientInit(src, rotateToken)
         heartbeatCounters[src] = nil
         heartbeatLastCounterAt[src] = nil
         logDev('failed to obtain client heartbeat key batch for ' .. tostring(src))
+        ingress():wailsTransportDestroySession(src)
+        local state = transportWatch[src]
+        if state then state.banning = true end
+        DropPlayer(src, '[WailsAC] Heartbeat key initialization failed. Please reconnect shortly.')
+        return
     end
 
-    TriggerClientEvent('wails:init', src, token, detectionConfig, transportConfigJson, heartbeatKeyBatchJson, gameplayProofEnabled)
+    TriggerClientEvent(
+        'wails:init',
+        src,
+        token,
+        detectionConfig,
+        transportConfigJson,
+        heartbeatKeyBatchJson,
+        gameplayProofEnabled,
+        WailsSessionSecurityPrivate.detectionConfigRevision,
+        WailsSessionSecurityPrivate.gameplayProofRevision,
+        (Wails.NativeWatch and Wails.NativeWatch.revisions and Wails.NativeWatch.revisions[src]) or 0,
+        Wails.NativeWatch ~= nil
+            and Wails.NativeWatch.active ~= nil
+            and Wails.NativeWatch.active[src] == true
+    )
 end
 
 -- Builds the Adaptive Card shown via deferrals.presentCard for a rejected reconnect attempt.
@@ -2123,6 +4212,7 @@ end
 
 function Wails.SyncPlayerIdentifiers(src, includeClientFingerprints)
     if not src or GetPlayerName(src) == nil or not ingress():wailsIsConnected() then return end
+    local connectionEpoch = WailsSessionSecurityPrivate.ensureConnectionEpoch(src)
     local playerLicense = GetPlayerIdentifierByType(src, 'license')
     local playerName = GetPlayerName(src)
     if type(playerLicense) ~= 'string' or #playerLicense == 0 or type(playerName) ~= 'string' or #playerName == 0 then
@@ -2166,11 +4256,19 @@ function Wails.SyncPlayerIdentifiers(src, includeClientFingerprints)
             banId = match.banId,
             appealDiscordUrl = match.appealDiscordUrl,
         }
+        local includeIpInBan = Wails.RuntimeSettings.BanIpAddress ~= false
         for _, identifier in ipairs(identifiers) do
-            bannedIdentifiers[identifier.value] = cacheEntry
+            if includeIpInBan or identifier.type ~= 'IP' then
+                WailsSessionSecurityPrivate.cacheBannedIdentifier(
+                    identifier.value,
+                    cacheEntry
+                )
+            end
         end
         log(('^1BLOCKED BAN EVASION^7 %s ^8|^7 %s'):format(playerName, match.detectionType))
-        if GetPlayerName(src) ~= nil then
+        if WailsSessionSecurityPrivate.connectionEpochs[src] == connectionEpoch
+            and GetPlayerName(src) ~= nil
+        then
             DropPlayer(src, ('Wails Anticheat: %s'):format(match.detectionType))
         end
     end)
@@ -2179,9 +4277,9 @@ end
 -- Ban enforcement at the door: reject a connecting player whose any identifier is in the cached
 -- ban set, so a banned player can't simply rejoin. Uses the FiveM deferral flow (defer → Wait(0)
 -- → presentCard (best-effort rich UI) → done). The cache is primed at boot and refreshed
--- periodically; in the brief window before the first successful refresh it is empty (fail-open) —
--- acceptable, the server-authoritative Panel record is the source of truth and the window is
--- seconds. presentCard never replaces deferrals.done: it's a rich overlay shown alongside the
+-- periodically. Admission stays fail-closed until that first authenticated snapshot and any
+-- durable offline queue reconciliation have both completed. presentCard never replaces
+-- deferrals.done: it's a rich overlay shown alongside the
 -- deferral, but the connection is only actually finalized/rejected once done() runs with the
 -- fallbackText, which is also what a client that can't render Adaptive Cards falls back to.
 AddEventHandler('playerConnecting', function(name, setKickReason, deferrals)
@@ -2189,7 +4287,7 @@ AddEventHandler('playerConnecting', function(name, setKickReason, deferrals)
     deferrals.defer()
     Wait(0)
 
-    if not protectionGateOpen or not ingress():wailsIsConnected() then
+    if not WailsSessionSecurityPrivate.isProtectionReadyForAdmission(true) then
         deferrals.done('[WailsAC] This server is temporarily unavailable because its protection service cannot be verified. Please try again shortly.')
         return
     end
@@ -2247,7 +4345,7 @@ end)
 -- makes this call idempotent when something else (the watchdog) already initialized this src first.
 AddEventHandler('playerJoining', function()
     local src = source
-    if protectionGateOpen and ingress():wailsIsConnected() then
+    if WailsSessionSecurityPrivate.isProtectionReadyForAdmission(true) then
         sendClientInit(src, false)
 
         -- Persist every server-provided identifier immediately. The authenticated NUI/KVP
@@ -2264,26 +4362,68 @@ end)
 -- an already-connected player must never be left silently tokenless just because the gate happened
 -- to be closed at the moment they asked.
 RegisterNetEvent('wails:requestInit')
-AddEventHandler('wails:requestInit', function()
+AddEventHandler('wails:requestInit', function(bootGeneration, browserGeneration)
     local src = source
     if not allowRequest(src, 'init') then
         logPlayerDev(src, ('rate-limited repeated wails:requestInit from src=%s'):format(tostring(src)))
+        local state = transportWatch[src]
+        if state then state.banning = true end
+        DropPlayer(src, '[WailsAC]\nClient protection initialization rate exceeded.\nPlease reconnect.')
         return
     end
-    if protectionGateOpen and ingress():wailsIsConnected() then
-        -- Re-use an already-issued token. Rotating on every request creates a race where an old
-        -- in-flight detection/ACK arrives after the server invalidated it.
+    if not WailsSessionSecurityPrivate.validClientBootGeneration(bootGeneration)
+        or not WailsSessionSecurityPrivate.validBrowserGeneration(browserGeneration)
+    then
+        local state = transportWatch[src]
+        if state then state.banning = true end
+        DropPlayer(src, '[WailsAC]\nClient protection generation is invalid.\nPlease reconnect.')
+        return
+    end
+    if WailsSessionSecurityPrivate.isProtectionReadyForAdmission(true) then
+        local previousBoot = WailsSessionSecurityPrivate.clientBootGenerations[src]
+        local previousBrowser = WailsSessionSecurityPrivate.clientBrowserGenerations[src]
+        if (previousBoot ~= nil and previousBoot ~= bootGeneration)
+            or (browserGeneration ~= nil
+                and previousBrowser ~= nil
+                and previousBrowser ~= browserGeneration)
+        then
+            -- A client-controlled generation change must never authorize an in-place token/key
+            -- rotation. Two such requests could previously reset report witnesses, counters and
+            -- readiness, then return to the original generation before the fallback ban arrived.
+            -- Resource/NUI restarts now cross the trust boundary through a clean reconnect.
+            local state = transportWatch[src]
+            if state then state.banning = true end
+            DropPlayer(src, '[WailsAC]\nClient protection generation changed.\nPlease reconnect.')
+            return
+        end
+        WailsSessionSecurityPrivate.clientBootGenerations[src] = bootGeneration
+        if browserGeneration ~= nil then
+            WailsSessionSecurityPrivate.clientBrowserGenerations[src] = browserGeneration
+        end
+        -- The first proven browser capability is a non-rotating bind. Duplicate requests from the
+        -- same loaded Lua+NUI generations remain idempotent; later changes require reconnect.
         sendClientInit(src, false)
     else
+        local state = transportWatch[src]
+        if state then state.banning = true end
         DropPlayer(src, '[WailsAC] Server protection is temporarily unavailable. Please reconnect shortly.')
     end
 end)
 
 AddEventHandler('playerDropped', function()
     local src = source
+    local playerLicense = DEVLOG_STATE.playerLicenseBySource[src]
+    local pendingCapture = pendingEvidenceCaptures[src]
+
+    -- Clear every Lua-side source binding first. Cleanup must remain complete and idempotent even
+    -- when the JS runtime/export is already faulted during disconnect.
     sessionTokens[src] = nil
+    WailsSessionSecurityPrivate.previousTokens[src] = nil
+    WailsSessionSecurityPrivate.clientBootGenerations[src] = nil
+    WailsSessionSecurityPrivate.clientBrowserGenerations[src] = nil
+    WailsSessionSecurityPrivate.connectionEpochs[src] = nil
+    WailsSessionSecurityPrivate.isolations[src] = nil
     transportWatch[src] = nil
-    ingress():wailsTransportDestroySession(src)
     clientLiveState[src] = nil
     heartbeatKeyBatches[src] = nil
     heartbeatCounters[src] = nil
@@ -2295,14 +4435,48 @@ AddEventHandler('playerDropped', function()
     secureLiveStateCounters[src] = nil
     heartbeatWebrtcProbes[src] = nil
     crossChannelLiveness[src] = nil
-    flushPlayerDevLogForSource(src)
+    WailsSessionSecurityPrivate.webrtcClientSessions[src] = nil
     DEVLOG_STATE.playerLicenseBySource[src] = nil
-    local pendingCapture = pendingEvidenceCaptures[src]
     pendingEvidenceCaptures[src] = nil
-    if pendingCapture then pendingCapture.promise:resolve(nil) end
     banInProgress[src] = nil
     for _, buckets in pairs(rateBuckets) do
         buckets[src] = nil
+    end
+
+    if type(Wails.NativeWatch) == 'table' then
+        for _, mapName in ipairs({
+            'active',
+            'lastClientValue',
+            'mismatchSince',
+            'mismatchReported',
+            'revisions',
+        }) do
+            local map = Wails.NativeWatch[mapName]
+            if type(map) == 'table' then map[src] = nil end
+        end
+    end
+
+    if pendingCapture and pendingCapture.promise then
+        local resolved, resolveError = pcall(function()
+            pendingCapture.promise:resolve(nil)
+        end)
+        if not resolved then
+            logDev('failed to resolve disconnected evidence capture: ' .. tostring(resolveError))
+        end
+    end
+    if type(playerLicense) == 'string' then
+        local flushOk, flushError = pcall(flushPlayerDevLogBuffer, playerLicense)
+        if not flushOk then
+            logDev('failed to schedule disconnected player devlog flush: ' .. tostring(flushError))
+        end
+    end
+
+    -- Best-effort JS teardown is deliberately last and must never veto Lua cleanup.
+    local destroyOk, destroyError = pcall(function()
+        ingress():wailsTransportDestroySession(src)
+    end)
+    if not destroyOk then
+        logDev('failed to destroy disconnected secure transport session: ' .. tostring(destroyError))
     end
 end)
 
@@ -2315,6 +4489,21 @@ end)
 -- about to be banned. The final URL is supplied by ingress and stored with the ban record.
 local function requestBanEvidence(src, detectionType, reason)
     if GetPlayerName(src) == nil or not gameplayProofEnabled then return nil end
+    -- A stronger operation can supersede an evidence-waiting ban for the same source. Never
+    -- overwrite the first capture's promise/window: its late timeout/finalize continuation would
+    -- otherwise clear or resolve the replacement capture.
+    if pendingEvidenceCaptures[src] ~= nil then
+        logDev('skipping overlapping evidence capture for ' .. tostring(src))
+        return nil
+    end
+    local concurrentCaptures = 0
+    for _ in pairs(pendingEvidenceCaptures) do
+        concurrentCaptures = concurrentCaptures + 1
+    end
+    if concurrentCaptures >= WailsSessionSecurityPrivate.maxConcurrentEvidenceCaptures then
+        logDev('skipping evidence capture: global capture limit reached')
+        return nil
+    end
 
     -- The third segment is defense-in-depth, not the access control: evidence access is gated by
     -- the Panel's MANAGE_BANS permission check (routes/evidence.ts), same bar as viewing the ban
@@ -2323,15 +4512,32 @@ local function requestBanEvidence(src, detectionType, reason)
     -- small connection slot number, GetGameTimer() is bounded by server uptime) to reduce the
     -- value of a blind-guessing attempt against a misconfigured/future caller that forgets to
     -- permission-check.
+    -- GetGameTimer is a wrapping signed 32-bit value on long-running FXServer builds. Keep the
+    -- capture id in the ingress allowlisted decimal shape even after the sign bit flips.
+    local captureTimer = GetGameTimer() % 4294967296
     local capture = {
-        captureId = ('%d-%d-%d'):format(src, GetGameTimer(), math.random(100000000000000, 999999999999999)),
+        captureId = ('%d-%d-%d'):format(src, captureTimer, math.random(100000000000000, 999999999999999)),
         promise = promise.new(),
         detectionType = detectionType,
         reason = reason,
+        phase = 'awaiting_begin',
+        nextChunk = 0,
+        base64Bytes = 0,
     }
     pendingEvidenceCaptures[src] = capture
+    local windowOk, windowOpened = pcall(function()
+        return ingress():wailsTransportSetEvidenceWindow(src, capture.captureId, true)
+    end)
+    if not windowOk or windowOpened ~= true then
+        pendingEvidenceCaptures[src] = nil
+        logDev('failed to open evidence transport window for ' .. tostring(src))
+        return nil
+    end
     if not sendSecureControl(src, 'evidence_capture', { captureId = capture.captureId }) then
         pendingEvidenceCaptures[src] = nil
+        pcall(function()
+            ingress():wailsTransportSetEvidenceWindow(src, capture.captureId, false)
+        end)
         logDev('failed to send encrypted evidence capture request to ' .. tostring(src))
         return nil
     end
@@ -2343,11 +4549,17 @@ local function requestBanEvidence(src, detectionType, reason)
     -- capture (begin/chunk/finalize all key off this same entry), silently black-holing the
     -- rest of the upload. Reviewed 2026-07-17: 12000ms was shorter than the 15000ms finalize
     -- timeout it was supposed to bound.
-    SetTimeout(25000, function()
-        if pendingEvidenceCaptures[src] == capture then
-            pendingEvidenceCaptures[src] = nil
-            capture.promise:resolve(nil)
-        end
+    -- Worst-case allowed capture: 2s post-roll + 512 serial 2KiB chunks with the browser's
+    -- 20ms pacing + a 15s finalize await. Keep enough scheduler/network margin so an upload that
+    -- satisfies every individual limit is not discarded by this outer deadline.
+    SetTimeout(45000, function()
+        local stillPending = pendingEvidenceCaptures[src] == capture
+        pcall(function()
+            ingress():wailsTransportSetEvidenceWindow(src, capture.captureId, false)
+        end)
+        if not stillPending then return end
+        pendingEvidenceCaptures[src] = nil
+        capture.promise:resolve(nil)
     end)
 
     return Citizen.Await(capture.promise)
@@ -2359,14 +4571,55 @@ end
 --- to point at someone else), so this is safe to call without any additional verification.
 --- placePlayerInSoloSession/restorePlayerFromSoloSession/BAN_SOLO_BUCKET_BASE live earlier in this
 --- file (shared with the pre-spawn isolation guard - see their declaration for why).
-local function reportAndBanPlayer(src, detectionType, reason, dropIfOffline)
+local function reportAndBanPlayer(src, detectionType, reason, dropIfOffline, onDurable)
+    src = tonumber(src)
+    if not src or GetPlayerName(src) == nil then return end
     reason = sanitizeReason(reason) -- single choke point: every ban path is length/UTF-8 clamped here
 
-    -- Dedupe: only one ban pipeline per player at a time. A flood of tamper/detection events (or a
-    -- malicious client firing the event directly) must not spawn dozens of parallel round-trips.
-    if banInProgress[src] then return end
-    banInProgress[src] = true
-
+    -- Dedupe normal repeats, but never let a slow evidence-enabled gameplay ban swallow a later,
+    -- stronger infrastructure-tamper signal. The stronger operation supersedes the old one and
+    -- drops immediately; every async continuation below is bound to this connection epoch.
+    local existingOperation = banInProgress[src]
+    local operationPriority = detectionType == 'AntiCheatTamper' and 3
+        or (dropIfOffline == true and 2 or 1)
+    if existingOperation then
+        if operationPriority > (existingOperation.priority or 1) then
+            existingOperation.superseded = true
+        else
+            -- Repeated encrypted/heartbeat delivery may carry a different report ID for the same
+            -- already-staged ban. It is safe to ACK only after that existing operation crossed the
+            -- durable boundary.
+            if existingOperation.durable == true and type(onDurable) == 'function' then
+                local callbackOk, callbackError = pcall(onDurable)
+                if not callbackOk then
+                    logDev('durable ban callback failed: ' .. tostring(callbackError))
+                end
+            end
+            return
+        end
+    end
+    local connectionEpoch = WailsSessionSecurityPrivate.ensureConnectionEpoch(src)
+    local operation = {
+        detectionType = detectionType,
+        priority = operationPriority,
+        connectionEpoch = connectionEpoch,
+        superseded = false,
+        durable = false,
+        durableRecord = nil,
+    }
+    banInProgress[src] = operation
+    local function sameConnection()
+        return not operation.superseded
+            and banInProgress[src] == operation
+            and WailsSessionSecurityPrivate.connectionEpochs[src] == connectionEpoch
+            and GetPlayerName(src) ~= nil
+    end
+    local function markTerminal()
+        if not sameConnection() then return false end
+        local state = transportWatch[src]
+        if state then state.banning = true end
+        return true
+    end
     local identifiers = Wails.GetPlayerSecurityIdentifiers(src, true)
     local banIdentifiers = {}
     local banIdentifierValues = {}
@@ -2387,55 +4640,13 @@ local function reportAndBanPlayer(src, detectionType, reason, dropIfOffline)
     -- attributed diagnostic immediately so the player investigation trail is not lost on drop.
     flushPlayerDevLogBuffer(playerLicense)
 
-    if not ingress():wailsIsConnected() then
-        -- Offline mode (see enterOfflineModeOrLockGate/OFFLINE_MODE_GRACE_MS above): enforced
-        -- locally right away regardless of dropIfOffline - kicked and cached in bannedIdentifiers,
-        -- exactly like a normal ban - and queued for upload the moment the connection returns.
-        -- Previously a non-guaranteed ban (dropIfOffline=false) did nothing at all here, and even a
-        -- guaranteed one just kicked without ever being recorded anywhere.
-        for _, id in ipairs(banIdentifierValues) do bannedIdentifiers[id] = { category = detectionType } end
-        queueOfflineBan({
-            playerLicense = playerLicense,
-            playerName = playerName,
-            identifiers = identifiers,
-            banIdentifiers = banIdentifiers,
-            reason = reason,
-            detectionType = detectionType,
-            ruleVersion = WAILS_VERSION,
-            expiresAtUnix = banExpiresAtUnix,
-        })
-        -- detectionType, not reason (2026-07-24, was the full reason until now) - the reason is
-        -- for the Panel dashboard only (already gated to admins, see serializeBan), not the
-        -- FXServer operator console either anymore. Same principle as the player-facing DropPlayer
-        -- message just below, just extended to this console line too.
-        log(('^1BANNED (offline, queued)^7 %s ^8|^7 %s'):format(playerName, detectionType))
-        -- detectionType, never reason: the kicked player is the one person who most benefits
-        -- from NOT reading exactly what tripped detection off their own kick screen.
-        DropPlayer(src, ('Wails Anticheat: %s'):format(detectionType))
-        banInProgress[src] = nil
-        return
-    end
-
-    -- Evidence-enabled bans are isolated while the client uploads its clip and while the Panel
-    -- round-trip completes. With gameplay proof disabled there is deliberately no solo-session
-    -- fallback: the detection must remove the player immediately, then persistence continues in
-    -- the same way as the tamper path below. This keeps the evidence toggle from changing a ban
-    -- into a temporary isolation.
+    -- Establish containment before any evidence or ingress await. If the routing-bucket
+    -- postcondition cannot be proven, switch to immediate enforcement instead of leaving the
+    -- player active while an asynchronous ban pipeline continues.
+    local banIsolation = placePlayerInSoloSession(src, BAN_SOLO_BUCKET_BASE, 'ban', 300)
     local enforcedImmediately = not gameplayProofEnabled
         or (detectionType == 'AntiCheatTamper' and dropIfOffline == true)
-    local banIsolation = nil
-    if not enforcedImmediately then
-        banIsolation = placePlayerInSoloSession(src, BAN_SOLO_BUCKET_BASE)
-    end
-
-    -- A missing/failed clip is intentionally non-fatal: the original detection and ban pipeline
-    -- remains authoritative, evidence simply gives staff extra context for manual review. The two
-    -- bootstrap/tamper paths are deliberately exempt: those are guaranteed-ban signals and must
-    -- disconnect immediately instead of waiting for an optional client-side upload.
-    local evidence = nil
-    if gameplayProofEnabled and detectionType ~= 'AntiCheatTamper' then
-        evidence = requestBanEvidence(src, detectionType, reason)
-    end
+        or not banIsolation.active
 
     local banRecord = {
         playerLicense = playerLicense,
@@ -2445,21 +4656,79 @@ local function reportAndBanPlayer(src, detectionType, reason, dropIfOffline)
         reason = reason,
         detectionType = detectionType,
         ruleVersion = WAILS_VERSION,
-        evidenceUrl = evidence and evidence.evidenceUrl or nil,
-        evidenceHash = evidence and evidence.evidenceHash or nil,
         expiresAtUnix = banExpiresAtUnix,
     }
+    -- This is the acceptance boundary: persist the basis ban before an ACK can make the client
+    -- discard its report, before optional evidence yields, and before any network request starts.
+    local staged
+    staged, banRecord = queueOfflineBan(banRecord)
+    if not staged or not banRecord then
+        logDev('failed to durably stage ban for ' .. tostring(src))
+        for _, id in ipairs(banIdentifierValues) do
+            WailsSessionSecurityPrivate.cacheBannedIdentifier(id, { category = detectionType })
+        end
+        if markTerminal() then
+            DropPlayer(src, ('Wails Anticheat: %s'):format(detectionType))
+        end
+        return
+    end
+    operation.durable = true
+    operation.durableRecord = banRecord
+    if type(onDurable) == 'function' then
+        local callbackOk, callbackError = pcall(onDurable)
+        if not callbackOk then
+            logDev('durable ban callback failed: ' .. tostring(callbackError))
+        end
+    end
+
+    -- The local cache becomes authoritative at the same durable boundary, not after the remote
+    -- round-trip. Reconnects therefore remain blocked throughout evidence capture and upload.
+    for _, id in ipairs(banIdentifierValues) do
+        WailsSessionSecurityPrivate.cacheBannedIdentifier(
+            id,
+            { category = banRecord.detectionType }
+        )
+    end
+
+    if not ingress():wailsIsConnected() then
+        log(('^1BANNED (offline, queued)^7 %s ^8|^7 %s'):format(
+            playerName,
+            banRecord.detectionType
+        ))
+        if markTerminal() then
+            DropPlayer(src, ('Wails Anticheat: %s'):format(banRecord.detectionType))
+        end
+        return
+    end
+
+    -- Evidence is an update to an already-safe basis record. Keep the previous A/B generation
+    -- intact until the enriched record has itself passed byte-exact persistence verification.
+    if not enforcedImmediately
+        and gameplayProofEnabled
+        and banRecord.detectionType ~= 'AntiCheatTamper'
+    then
+        local evidence = requestBanEvidence(src, banRecord.detectionType, banRecord.reason)
+        if operation.superseded then return end
+        if evidence then
+            banRecord.evidenceUrl = evidence.evidenceUrl
+            banRecord.evidenceHash = evidence.evidenceHash
+            if not OFFLINE_STATE.persistSpool(banRecord) then
+                logDev('failed to durably update ban evidence for ' .. tostring(src))
+                if markTerminal() then
+                    DropPlayer(src, ('Wails Anticheat: %s'):format(banRecord.detectionType))
+                end
+                return
+            end
+        end
+    end
+
     local encodeOk, payload = pcall(json.encode, banRecord)
 
     if not encodeOk then
         logDev('failed to encode ban payload for ' .. tostring(src) .. ': ' .. tostring(payload))
-        if enforcedImmediately then
-            queueOfflineBan(banRecord)
-            DropPlayer(src, ('Wails Anticheat: %s'):format(detectionType))
-        else
-            restorePlayerFromSoloSession(src, banIsolation)
+        if markTerminal() then
+            DropPlayer(src, ('Wails Anticheat: %s'):format(banRecord.detectionType))
         end
-        banInProgress[src] = nil
         return
     end
 
@@ -2468,11 +4737,6 @@ local function reportAndBanPlayer(src, detectionType, reason, dropIfOffline)
     -- awaited from a separate thread because DropPlayer can stop the current player event before a
     -- synchronous Citizen.Await() gets a chance to observe the Panel response.
     if enforcedImmediately then
-        -- detectionType, not reason - see the identical comment above; this cache also feeds the
-        -- reconnect-rejection card in playerConnecting, which the banned player also sees. No
-        -- banId/appealDiscordUrl yet - the ingress round-trip below hasn't returned; the next
-        -- periodic refreshBanList backfills them.
-        for _, id in ipairs(banIdentifierValues) do bannedIdentifiers[id] = { category = detectionType } end
         local requestId = newRequestId()
         local banPromise = promise.new()
         pendingRequests[requestId] = banPromise
@@ -2492,31 +4756,58 @@ local function reportAndBanPlayer(src, detectionType, reason, dropIfOffline)
         end
         if not banPromise then
             logDev('failed to start ban report after immediate drop: ' .. tostring(startError))
-            queueOfflineBan(banRecord)
-            DropPlayer(src, ('Wails Anticheat: %s'):format(detectionType))
-            banInProgress[src] = nil
+            if markTerminal() then
+                DropPlayer(src, ('Wails Anticheat: %s'):format(banRecord.detectionType))
+            end
             return
         end
         CreateThread(function()
             local result = Citizen.Await(banPromise)
-            if result.ok then
-                local resultData = type(result.data) == 'table' and result.data or {}
-                local cacheEntry = {
-                    category = detectionType,
-                    banId = resultData.banId,
-                    appealDiscordUrl = resultData.appealDiscordUrl,
-                }
-                for _, id in ipairs(banIdentifierValues) do bannedIdentifiers[id] = cacheEntry end
-                log(('^0The Player %s Was banned for ^1%s'):format(playerName, detectionType))
+            local resultData = OFFLINE_STATE.validBanAckData(result)
+            if resultData then
+                if not operation.superseded then
+                    local removed, removeReason =
+                        OFFLINE_STATE.removeDurableRecord(banRecord)
+                    if removed then
+                        local appealDiscordUrl = type(resultData.appealDiscordUrl) == 'string'
+                            and #resultData.appealDiscordUrl <= 2048
+                            and resultData.appealDiscordUrl
+                            or nil
+                        local cacheEntry = {
+                            category = banRecord.detectionType,
+                            banId = resultData.banId,
+                            appealDiscordUrl = appealDiscordUrl,
+                        }
+                        for _, id in ipairs(banIdentifierValues) do
+                            WailsSessionSecurityPrivate.cacheBannedIdentifier(id, cacheEntry)
+                        end
+                        log(('^0The Player %s Was banned for ^1%s'):format(
+                            playerName,
+                            banRecord.detectionType
+                        ))
+                    elseif removeReason ~= 'superseded' then
+                        enterOfflineModeOrLockGate('durable ban acknowledgement could not be committed')
+                    end
+                end
+            elseif type(result) == 'table' and result.ok == true then
+                logDev('malformed ingress acknowledgement for immediate ban; keeping it queued')
+                enterOfflineModeOrLockGate('malformed ban acknowledgement')
             else
-                logDev('failed to report immediate ban to ingress-api: ' .. tostring(result.error or 'unknown error'))
-                queueOfflineBan(banRecord)
+                local resultError = type(result) == 'table' and result.error or 'unknown error'
+                logDev('failed to report immediate ban to ingress-api: ' .. tostring(resultError))
             end
         end)
-        DropPlayer(src, ('Wails Anticheat: %s'):format(detectionType))
+        if markTerminal() then
+            DropPlayer(src, ('Wails Anticheat: %s'):format(banRecord.detectionType))
+        end
         return
     end
 
+    -- Persistence is connection-independent once the report was accepted and identifiers were
+    -- captured. A playerDropped cleanup clears banInProgress/connectionEpochs, but that is not a
+    -- veto over the ban record; it only prevents the continuation from mutating a new player who
+    -- later reuses the same numeric source.
+    if operation.superseded then return end
     local result = callIngress(
         function(banJson, requestId)
             ingress():wailsReportBan(banJson, requestId)
@@ -2525,40 +4816,65 @@ local function reportAndBanPlayer(src, detectionType, reason, dropIfOffline)
         payload
     )
 
-    if result.ok then
-        -- Cache the ban locally right away so this player is rejected at playerConnecting if they
-        -- try to reconnect before the next periodic ban-list refresh. detectionType only, same
-        -- reasoning as above - the full reason is for the Panel dashboard only (already gated to
-        -- admins, see serializeBan), never the player, and (2026-07-24) not the FXServer operator
-        -- console either anymore.
-        -- banId/appealDiscordUrl come straight from this same round-trip (handleBan's response).
-        local resultData = type(result.data) == 'table' and result.data or {}
-        local cacheEntry = { category = detectionType, banId = resultData.banId, appealDiscordUrl = resultData.appealDiscordUrl }
-        for _, id in ipairs(banIdentifierValues) do bannedIdentifiers[id] = cacheEntry end
-        log(('^1The Player %s Was banned for %s'):format(playerName, detectionType))
-        if not enforcedImmediately then
-            DropPlayer(src, ('[WailsAC]\nYou are banned from this Server.\nReason: %s'):format(detectionType))
+    local resultData = OFFLINE_STATE.validBanAckData(result)
+    if resultData then
+        if not operation.superseded then
+            local removed, removeReason = OFFLINE_STATE.removeDurableRecord(banRecord)
+            if not removed then
+                if removeReason ~= 'superseded' then
+                    enterOfflineModeOrLockGate('durable ban acknowledgement could not be committed')
+                    if markTerminal() then
+                        DropPlayer(src, ('Wails Anticheat: %s'):format(banRecord.detectionType))
+                    end
+                end
+                return
+            end
+            local appealDiscordUrl = type(resultData.appealDiscordUrl) == 'string'
+                and #resultData.appealDiscordUrl <= 2048
+                and resultData.appealDiscordUrl
+                or nil
+            local cacheEntry = {
+                category = banRecord.detectionType,
+                banId = resultData.banId,
+                appealDiscordUrl = appealDiscordUrl,
+            }
+            for _, id in ipairs(banIdentifierValues) do
+                WailsSessionSecurityPrivate.cacheBannedIdentifier(id, cacheEntry)
+            end
+            log(('^1The Player %s Was banned for %s'):format(
+                playerName,
+                banRecord.detectionType
+            ))
+        end
+        if sameConnection() then
+            markTerminal()
+            DropPlayer(src, ('[WailsAC]\nYou are banned from this Server.\nReason: %s'):format(
+                banRecord.detectionType
+            ))
         end
         -- banInProgress stays set; playerDropped clears it once the drop lands.
-    else
-        logDev('failed to report ban to ingress-api: ' .. tostring(result.error or 'unknown error'))
-        if not enforcedImmediately then
-            restorePlayerFromSoloSession(src, banIsolation)
+    elseif type(result) == 'table' and result.ok == true then
+        logDev('malformed ingress acknowledgement for ban; keeping it queued')
+        enterOfflineModeOrLockGate('malformed ban acknowledgement')
+        if markTerminal() then
+            DropPlayer(src, ('Wails Anticheat: %s'):format(banRecord.detectionType))
         end
-        banInProgress[src] = nil -- allow a later signal to retry
+    else
+        local resultError = type(result) == 'table' and result.error or 'unknown error'
+        logDev('failed to report ban to ingress-api: ' .. tostring(resultError))
+        if markTerminal() then
+            DropPlayer(src, ('Wails Anticheat: %s'):format(banRecord.detectionType))
+        end
     end
 end
 
-local function scheduleTransportTamperBan(src, state, reason)
-    if state.banning then return end
-    state.banning = true
-    CreateThread(function()
-        reportAndBanPlayer(src, 'AntiCheatTamper', reason, true)
-        Wait(TRANSPORT_ACK_TIMEOUT_MS)
-        if transportWatch[src] == state and GetPlayerName(src) ~= nil then
-            state.banning = false
-        end
-    end)
+local function disconnectForTransportProtocolFault(src, state, reason)
+    if not state or state.banning then return end
+    logPlayerDev(src, 'replacing malformed secure transport session: ' .. tostring(reason))
+    WailsSessionSecurityPrivate.disconnectClientSession(
+        src,
+        '[WailsAC]\nSecure client transport failed.\nPlease reconnect.'
+    )
 end
 
 -- ---------------------------------------------------------------------------
@@ -2582,11 +4898,17 @@ local function startHeartbeatWebrtcProbe(src, heartbeatAt)
     if existing and existing.heartbeatAt == heartbeatAt then return existing end
     if GetPlayerName(src) == nil then return nil end
 
+    local playerLicense = GetPlayerIdentifierByType(src, 'license')
+    local connectionEpoch = WailsSessionSecurityPrivate.connectionEpochs[src]
+    if type(playerLicense) ~= 'string' or #playerLicense < 1 or not connectionEpoch then return nil end
     local now = os.time() * 1000
     local probe = {
         probeId = makeHeartbeatWebrtcProbeId(src),
+        playerLicense = playerLicense,
+        connectionEpoch = connectionEpoch,
+        resourceBootId = WailsSessionSecurityPrivate.resourceBootId,
         heartbeatAt = heartbeatAt,
-        deadlineAt = now + WEBRTC_HEARTBEAT_PROBE_TIMEOUT_MS,
+        deadlineAt = now + WailsSessionSecurityPrivate.webrtcHeartbeatProbeTimeoutMs,
         streamId = nil,
         healthChecks = 0,
         firstHealthAt = nil,
@@ -2598,6 +4920,9 @@ local function startHeartbeatWebrtcProbe(src, heartbeatAt)
     CreateThread(function()
         local payload = json.encode({
             playerId = src,
+            playerLicense = probe.playerLicense,
+            connectionEpoch = probe.connectionEpoch,
+            resourceBootId = probe.resourceBootId,
             probeId = probe.probeId,
         })
         local result = callIngress(
@@ -2623,6 +4948,12 @@ end
 local function handleHeartbeatWebrtcProbeHealth(src, data)
     local probe = heartbeatWebrtcProbes[src]
     if not probe or type(data) ~= 'table' then return end
+    if WailsSessionSecurityPrivate.connectionEpochs[src] ~= probe.connectionEpoch
+        or GetPlayerIdentifierByType(src, 'license') ~= probe.playerLicense
+    then
+        heartbeatWebrtcProbes[src] = nil
+        return
+    end
     if type(data.probeId) ~= 'string' or data.probeId ~= probe.probeId then return end
     if type(data.streamId) ~= 'string' or data.streamId ~= probe.streamId then return end
 
@@ -2638,15 +4969,16 @@ local function handleHeartbeatWebrtcProbeHealth(src, data)
         probe.firstHealthAt = now
         return
     end
-    if sequence ~= WEBRTC_HEARTBEAT_PROBE_REQUIRED_HEALTH_CHECKS
-        or probe.healthChecks ~= WEBRTC_HEARTBEAT_PROBE_REQUIRED_HEALTH_CHECKS - 1
+    if sequence ~= WailsSessionSecurityPrivate.webrtcHeartbeatProbeRequiredHealthChecks
+        or probe.healthChecks ~=
+            WailsSessionSecurityPrivate.webrtcHeartbeatProbeRequiredHealthChecks - 1
         or not probe.firstHealthAt
-        or now - probe.firstHealthAt < WEBRTC_HEARTBEAT_PROBE_MIN_GAP_MS
+        or now - probe.firstHealthAt < WailsSessionSecurityPrivate.webrtcHeartbeatProbeMinGapMs
     then
         return
     end
 
-    probe.healthChecks = WEBRTC_HEARTBEAT_PROBE_REQUIRED_HEALTH_CHECKS
+    probe.healthChecks = WailsSessionSecurityPrivate.webrtcHeartbeatProbeRequiredHealthChecks
     if heartbeatLastSeenAt[src] == probe.heartbeatAt and GetPlayerName(src) ~= nil then
         -- A connected NUI/WebRTC peer proves that part of the client is alive, but it still does
         -- not prove why the Lua heartbeat stalled. Chromium/NUI and Citizen Lua are independently
@@ -2654,7 +4986,10 @@ local function handleHeartbeatWebrtcProbeHealth(src, data)
         heartbeatWebrtcProbes[src] = nil
         heartbeatLastSeenAt[src] = nil
         heartbeatMissPending[src] = nil
-        DropPlayer(src, '[WailsAC] Client liveness channels desynchronized. Please reconnect.')
+        WailsSessionSecurityPrivate.disconnectClientSession(
+            src,
+            '[WailsAC] Client liveness channels desynchronized. Please reconnect.'
+        )
     end
 end
 
@@ -2669,8 +5004,8 @@ local function handleSecureTransportReady(src)
     -- Always send the current snapshot after the encrypted carrier is ready. A Panel save can race
     -- the initial wails:init/transport bootstrap; a push attempted before state.ready would be
     -- rejected by sendSecureControl, so this closes that startup window without rotating sessions.
-    sendSecureControl(src, 'detection_config_update', { configuration = detectionConfig }, 1)
-    sendSecureControl(src, 'gameplay_proof_update', { enabled = gameplayProofEnabled }, 1)
+    WailsSessionSecurityPrivate.pushDetectionConfig(src)
+    WailsSessionSecurityPrivate.pushGameplayProof(src)
 end
 
 -- ----------------------------------------------------------------------------
@@ -2878,15 +5213,38 @@ end
 -- intentionally visible to the browser by design.
 local function maybeRefillHeartbeatKeys(src, batch, counter)
     if not batch then return end
+    local now = GetGameTimer()
+    local pending = batch.pendingRefill
+    if pending then
+        if counter >= pending.firstCounter then
+            batch.pendingRefill = nil
+        else
+            local resendElapsed = WailsSessionSecurityPrivate.timerElapsed(now, pending.lastSentAt)
+            if resendElapsed >= 5000 then
+                TriggerClientEvent(
+                    HEARTBEAT_KEY_REFILL_EVENT,
+                    src,
+                    sessionTokens[src],
+                    pending.firstCounter,
+                    pending.json
+                )
+                pending.lastSentAt = now
+            end
+            return
+        end
+    end
+
     local index = counter - batch.startCounter
     local remaining = #batch.keys - index
     if remaining >= HEARTBEAT_KEY_REFILL_THRESHOLD then return end
 
     -- A failed ingress call must not spin on every 2s heartbeat. This is a retry guard only; the
-    -- client has no refill request path anymore and therefore fails closed if the direct event never
-    -- arrives (its old finite batch eventually stops producing authenticated heartbeats).
-    local now = GetGameTimer()
-    if batch.refillAttemptAt and now - batch.refillAttemptAt < 10000 then return end
+    -- timer comparison treats a GetGameTimer wrap as immediately retryable instead of blocking
+    -- refills until the next full wrap.
+    local attemptElapsed = batch.refillAttemptAt
+        and WailsSessionSecurityPrivate.timerElapsed(now, batch.refillAttemptAt)
+        or nil
+    if attemptElapsed and attemptElapsed < 10000 then return end
     batch.refillAttemptAt = now
 
     local callOk, refillJson = pcall(function()
@@ -2902,11 +5260,16 @@ local function maybeRefillHeartbeatKeys(src, batch, counter)
         logDev('malformed heartbeat key refill entry for ' .. tostring(src))
         return
     end
+    local firstCounter = batch.startCounter + #batch.keys + 1
     for i = 1, #rawKeys do
         batch.keys[#batch.keys + 1] = rawKeys[i]
     end
-
-    TriggerClientEvent(HEARTBEAT_KEY_REFILL_EVENT, src, refillJson)
+    batch.pendingRefill = {
+        firstCounter = firstCounter,
+        json = refillJson,
+        lastSentAt = now,
+    }
+    TriggerClientEvent(HEARTBEAT_KEY_REFILL_EVENT, src, sessionTokens[src], firstCounter, refillJson)
 end
 
 local function normalizeDetectionReportId(reportId)
@@ -2922,19 +5285,30 @@ local function markReceivedDetectionReportId(src, reportId)
 
     local state = receivedDetectionReportIds[src]
     if not state then
-        state = { ids = {}, order = {} }
+        state = { ids = {}, order = {}, ackWitnessCounts = {} }
         receivedDetectionReportIds[src] = state
     end
+    state.ackWitnessCounts = state.ackWitnessCounts or {}
     if not state.ids[reportId] then
         state.ids[reportId] = true
         state.order[#state.order + 1] = reportId
-        while #state.order > MAX_RECEIVED_DETECTION_REPORT_IDS do
+        while #state.order > WailsSessionSecurityPrivate.maxReceivedDetectionReportIds do
             local removed = table.remove(state.order, 1)
-            if removed then state.ids[removed] = nil end
+            if removed then
+                state.ids[removed] = nil
+                state.ackWitnessCounts[removed] = nil
+            end
         end
     end
 
     return reportId
+end
+
+local function acknowledgeDurableDetectionReport(src, reportId)
+    reportId = markReceivedDetectionReportId(src, reportId)
+    if not reportId then return false end
+    TriggerClientEvent('wails:detection-report:ack', src, sessionTokens[src], reportId)
+    return true
 end
 
 local function hasReceivedDetectionReportId(src, reportId)
@@ -2943,34 +5317,264 @@ local function hasReceivedDetectionReportId(src, reportId)
     return state ~= nil and state.ids[reportId] == true
 end
 
+WailsSessionSecurityPrivate.disconnectClientSession = function(src, message)
+    local isolated = heartbeatContainment.isolate(src)
+    local state = transportWatch[src]
+    if state then
+        state.banning = true
+        if not isolated then state.isolationFailed = true end
+    end
+    heartbeatLastSeenAt[src] = nil
+    heartbeatMissPending[src] = nil
+    DropPlayer(src, message or '[WailsAC]\nClient protection failed.\nPlease reconnect.')
+    return false
+end
+
 local function handleHeartbeatDetectionReportWitness(src, reportWitness)
     if reportWitness == '-' then return true end
     if type(reportWitness) ~= 'string' or #reportWitness > 180 then
-        reportAndBanPlayer(src, 'AntiCheatTamper', 'Malformed heartbeat detection-report witness', true)
-        return false
+        return WailsSessionSecurityPrivate.disconnectClientSession(
+            src,
+            '[WailsAC]\nMalformed heartbeat report witness.\nPlease reconnect.'
+        )
     end
 
-    local reportId, detectionType, reason = reportWitness:match('^(%d+),([^,]+),([^,]*)$')
+    local reportId, revisionPart, detectionType, reason =
+        reportWitness:match('^(%d+),(%d+),([^,]+),([^,]*)$')
+    local reportRevision = tonumber(revisionPart)
     if not reportId
         or #reportId > 20
+        or not reportRevision
+        or reportRevision ~= math.floor(reportRevision)
+        or reportRevision < 1
+        or reportRevision > 1000000000000
         or #detectionType > 64
         or #reason > 128
     then
-        reportAndBanPlayer(src, 'AntiCheatTamper', 'Malformed heartbeat detection-report witness', true)
-        return false
+        return WailsSessionSecurityPrivate.disconnectClientSession(
+            src,
+            '[WailsAC]\nMalformed heartbeat report witness.\nPlease reconnect.'
+        )
     end
 
-    if not hasReceivedDetectionReportId(src, reportId) then
-        local reasonText = reason ~= '' and reason or 'no-reason'
+    if hasReceivedDetectionReportId(src, reportId) then
+        local reportState = receivedDetectionReportIds[src]
+        reportState.ackWitnessCounts = reportState.ackWitnessCounts or {}
+        reportState.ackWitnessCounts[reportId] = (reportState.ackWitnessCounts[reportId] or 0) + 1
+        TriggerClientEvent('wails:detection-report:ack', src, sessionTokens[src], reportId)
+        if reportState.ackWitnessCounts[reportId] >= 5 then
+            return WailsSessionSecurityPrivate.disconnectClientSession(
+                src,
+                '[WailsAC]\nClient protection acknowledgement stalled.\nPlease reconnect.'
+            )
+        end
+        return true
+    end
+
+    local reasonText = reason ~= '' and reason or 'no-reason'
+    if detectionType == 'AntiCheatTamper' then
         reportAndBanPlayer(
             src,
             'AntiCheatTamper',
-            ('Client detection report was raised locally but did not reach the server: %s (%s)'):format(detectionType, reasonText),
-            true
+            ('Authenticated heartbeat fallback reported client tamper: %s'):format(reasonText),
+            true,
+            function()
+                acknowledgeDurableDetectionReport(src, reportId)
+            end
         )
         return false
     end
 
+    if reportRevision > WailsSessionSecurityPrivate.detectionConfigRevision then
+        return WailsSessionSecurityPrivate.disconnectClientSession(
+            src,
+            '[WailsAC]\nClient protection policy is invalid.\nPlease reconnect.'
+        )
+    end
+    local reportConfig = WailsSessionSecurityPrivate.resolveDetectionConfig(
+        reportRevision,
+        detectionConfig
+    )
+    if not reportConfig then
+        -- Do not ACK an unadmitted report. ACKing before a matching policy snapshot was found let
+        -- the client erase its only fallback witness even though no ban record entered the pipeline.
+        return WailsSessionSecurityPrivate.disconnectClientSession(
+            src,
+            '[WailsAC]\nClient protection policy changed during a report.\nPlease reconnect.'
+        )
+    end
+    local readyState = crossChannelLiveness[src]
+    if not readyState
+        or readyState.clientReadyIssued ~= true
+        or type(detectionType) ~= 'string'
+        or reportConfig[detectionType] ~= true
+    then
+        return WailsSessionSecurityPrivate.disconnectClientSession(
+            src,
+            '[WailsAC]\nInvalid heartbeat report witness.\nPlease reconnect.'
+        )
+    end
+
+    -- The Poly1305 heartbeat is an independently authenticated fallback carrier. If the encrypted
+    -- report lane was selectively suppressed, enforce the original policy-bound detection rather
+    -- than converting transport loss itself into a false tamper finding.
+    reportAndBanPlayer(
+        src,
+        detectionType,
+        reasonText,
+        false,
+        function()
+            acknowledgeDurableDetectionReport(src, reportId)
+        end
+    )
+    return false
+end
+
+-- Never log packet contents here: plaintext can contain a detection witness and tag is raw binary.
+-- The type/length pair is sufficient to distinguish Cfx argument corruption from a malformed
+-- heartbeat body without turning a diagnostics path into another source of sensitive client data.
+local function describeHeartbeatPacketValue(value)
+    local valueType = type(value)
+    if valueType ~= 'string' then return valueType end
+    return valueType .. ':' .. tostring(#value)
+end
+
+local function logMalformedHeartbeatPacket(src, stage, plaintext, tag)
+    logPlayerWarn(src, ('Rejected malformed heartbeat packet (%s; plaintext=%s; tag=%s)'):format(
+        stage,
+        describeHeartbeatPacketValue(plaintext),
+        describeHeartbeatPacketValue(tag)
+    ))
+end
+
+do
+local HEARTBEAT_SECURITY_PULSE_MAX = 1000000000000
+local HEARTBEAT_FAST_SECURITY_PULSE_TIMEOUT_MS = 30000
+local HEARTBEAT_CROSS_CHECK_PULSE_TIMEOUT_MS = 75000
+local HEARTBEAT_NATIVE_WATCH_PULSE_TIMEOUT_MS = 6000
+local HEARTBEAT_SECURITY_PULSE_FIELDS = {
+    { key = 'heartbeat', label = 'heartbeat-context', timeout = HEARTBEAT_FAST_SECURITY_PULSE_TIMEOUT_MS },
+    { key = 'chunk', label = 'chunk-environment', timeout = HEARTBEAT_FAST_SECURITY_PULSE_TIMEOUT_MS },
+    { key = 'global', label = 'global-watchdog', timeout = HEARTBEAT_FAST_SECURITY_PULSE_TIMEOUT_MS },
+    { key = 'nativeExec', label = 'native-exec-watchdog', timeout = HEARTBEAT_FAST_SECURITY_PULSE_TIMEOUT_MS },
+    { key = 'crossCheck', label = 'native-cross-check', timeout = HEARTBEAT_CROSS_CHECK_PULSE_TIMEOUT_MS },
+    { key = 'gameplay', label = 'gameplay-thread', timeout = HEARTBEAT_FAST_SECURITY_PULSE_TIMEOUT_MS },
+    { key = 'gameplayDecision', label = 'gameplay-decision-gate', timeout = HEARTBEAT_FAST_SECURITY_PULSE_TIMEOUT_MS },
+}
+
+local function isValidHeartbeatSecurityPulse(value)
+    return type(value) == 'number'
+        and value == math.floor(value)
+        and value >= 0
+        and value <= HEARTBEAT_SECURITY_PULSE_MAX
+end
+
+-- Pulse values are covered by the same one-time Poly1305 tag as the rest of heartbeat v9. They do
+-- not attempt to prove that an entirely hostile client is honest; they make selectively suspending
+-- one of the normal Wails protection coroutines visible while the main heartbeat coroutine keeps
+-- running. Regression is authenticated protocol tampering. A pulse that merely stops progressing
+-- can also be caused by a genuine scheduler/Luraph stall, so it only isolates and forces a reconnect.
+local function validateHeartbeatSecurityPulses(src, acceptedTimer, pulseValues)
+    local batch = heartbeatKeyBatches[src]
+    if not batch then return false, 'regression', 'missing-key-batch' end
+    local state = batch.securityPulses
+    if not state then
+        state = {}
+        for _, field in ipairs(HEARTBEAT_SECURITY_PULSE_FIELDS) do
+            state[field.key] = {
+                value = pulseValues[field.key],
+                lastAdvancedAt = acceptedTimer,
+                -- A value inherited from an older in-memory client session is not fresh liveness.
+                -- Every lane must advance at least once after this server-side session baseline.
+                advanced = false,
+            }
+        end
+        batch.securityPulses = state
+        local allAdvanced = true
+        for _, field in ipairs(HEARTBEAT_SECURITY_PULSE_FIELDS) do
+            if not state[field.key].advanced then allAdvanced = false; break end
+        end
+        return true, nil, nil, allAdvanced
+    end
+
+    -- Inspect the complete authenticated tuple before mutating any field. This keeps a rejected
+    -- packet from partially advancing the server baseline.
+    for _, field in ipairs(HEARTBEAT_SECURITY_PULSE_FIELDS) do
+        local previous = state[field.key]
+        local current = pulseValues[field.key]
+        if not previous then
+            return false, 'regression', field.label
+        end
+        if current < previous.value then
+            return false, 'regression', field.label
+        end
+
+        local elapsed = WailsSessionSecurityPrivate.timerElapsed(acceptedTimer, previous.lastAdvancedAt)
+        if current == previous.value
+            and elapsed > field.timeout
+        then
+            return false, 'stalled', field.label
+        end
+    end
+
+    for _, field in ipairs(HEARTBEAT_SECURITY_PULSE_FIELDS) do
+        local previous = state[field.key]
+        local current = pulseValues[field.key]
+        if current > previous.value then
+            previous.advanced = true
+            previous.value = current
+            previous.lastAdvancedAt = acceptedTimer
+        end
+    end
+
+    local allAdvanced = true
+    for _, field in ipairs(HEARTBEAT_SECURITY_PULSE_FIELDS) do
+        if not state[field.key].advanced then allAdvanced = false; break end
+    end
+    return true, nil, nil, allAdvanced
+end
+
+local function validateNativeWatchPulse(
+    src,
+    acceptedTimer,
+    revision,
+    enabled,
+    pulse,
+    expectedRevision,
+    expectedEnabled
+)
+    local batch = heartbeatKeyBatches[src]
+    if not batch then return false, 'regression' end
+    if revision ~= expectedRevision or enabled ~= expectedEnabled then
+        -- The policy-lag state machine below owns resend/containment for this case. Never let a
+        -- stale cross-event heartbeat mutate the current revision's liveness baseline.
+        return true
+    end
+    if not expectedEnabled then
+        batch.nativeWatchPulse = nil
+        return true
+    end
+
+    local state = batch.nativeWatchPulse
+    if not state or state.revision ~= revision then
+        batch.nativeWatchPulse = {
+            revision = revision,
+            value = pulse,
+            lastAdvancedAt = acceptedTimer,
+        }
+        return true
+    end
+    if pulse < state.value then return false, 'regression' end
+    if pulse == state.value
+        and WailsSessionSecurityPrivate.timerElapsed(acceptedTimer, state.lastAdvancedAt)
+            > HEARTBEAT_NATIVE_WATCH_PULSE_TIMEOUT_MS
+    then
+        return false, 'stalled'
+    end
+    if pulse > state.value then
+        state.value = pulse
+        state.lastAdvancedAt = acceptedTimer
+    end
     return true
 end
 
@@ -2980,35 +5584,121 @@ AddEventHandler('machmaldieseseinedingoderso', function(plaintext, tag)
     -- No session yet (still connecting) - not evidence of tampering, the client hasn't received
     -- any keys to authenticate with at all.
     if not sessionTokens[src] then return end
-    if not allowRequest(src, 'heartbeat') then return end
-
-    if type(plaintext) ~= 'string' or #plaintext == 0 or #plaintext > 512 or type(tag) ~= 'string' or #tag ~= 16 then
-        reportAndBanPlayer(src, 'AntiCheatTamper', 'Malformed client heartbeat packet', true)
+    if type(plaintext) ~= 'string'
+        or #plaintext == 0
+        or #plaintext > 1024
+    then
+        if allowRequest(src, 'heartbeatMalformedLog') then
+            logMalformedHeartbeatPacket(src, 'argument-shape', plaintext, tag)
+        end
         return
     end
 
-    -- v3: "v3|<counter>|<tamperCount>|<firstFinding>|<oldestPendingReportWitness>|<luaLiveStateCounter>".
-    -- v2: "v2|<counter>|<tamperCount>|<firstFinding>|<oldestPendingReportWitness>".
-    -- v1 fallback: "<counter>:<tamperCount>:<firstFinding>" for already-running clients during a
-    -- resource hot-reload. Parse/shape-check before authentication only to select the one-time key;
+    -- Bind before charging the public event's bucket. Old resource chunks and anonymous public junk
+    -- are ignored without mutating the replacement session; its heartbeat deadline still fails
+    -- closed independently.
+    local identityToken, identityTransportSessionId, identityTransportSessionEpochPart =
+        plaintext:match('^v9|([%w]+)|([0-9a-f]+)|(%d+)|')
+    local identityTransportSessionEpoch = tonumber(identityTransportSessionEpochPart)
+    if not WailsSessionSecurityPrivate.matchesCurrentPublicSession(
+        src,
+        identityToken,
+        identityTransportSessionId,
+        identityTransportSessionEpoch
+    ) then
+        return
+    end
+    if not allowRequest(src, 'heartbeat') then
+        return WailsSessionSecurityPrivate.disconnectClientSession(
+            src,
+            '[WailsAC]\nHeartbeat packet rate exceeded.\nPlease reconnect.'
+        )
+    end
+    if type(tag) ~= 'string'
+        or #tag ~= 32
+        or tag:match('^[0-9a-f]+$') == nil
+    then
+        logMalformedHeartbeatPacket(src, 'argument-shape', plaintext, tag)
+        return WailsSessionSecurityPrivate.disconnectClientSession(
+            src,
+            '[WailsAC]\nMalformed client heartbeat packet.\nPlease reconnect.'
+        )
+    end
+
+    -- Current protocol only. Accepting legacy shapes here would let a caller with the
+    -- current session's one-time heartbeat keys deliberately omit the protection-thread witnesses.
+    -- Parse/shape-check before authentication only to select the position-indexed one-time key;
     -- nothing is trusted or acted on until the Poly1305 tag matches below.
-    local counterPart, tamperCountPart, tamperFinding, reportWitness, liveStateCounterPart
-    counterPart, tamperCountPart, tamperFinding, reportWitness, liveStateCounterPart =
-        plaintext:match('^v3|(%d+)|(%d+)|([^|]*)|([^|]*)|(%d+)$')
-    if not counterPart then
-        counterPart, tamperCountPart, tamperFinding, reportWitness =
-            plaintext:match('^v2|(%d+)|(%d+)|([^|]*)|([^|]*)$')
-    end
-    if not counterPart then
-        counterPart, tamperCountPart, tamperFinding = plaintext:match('^(%d+):(%d+):(.+)$')
-        reportWitness = '-'
-    end
+    local sessionPart, transportSessionIdPart, transportSessionEpochPart,
+        bootGeneration, browserGenerationPart, counterPart, tamperCountPart,
+        tamperFinding, reportWitness, liveStateCounterPart, clientReadyPart, configRevisionPart,
+        configFingerprintPart, proofRevisionPart, proofEnabledPart, nativeWatchRevisionPart,
+        nativeWatchEnabledPart, nativeWatchPulsePart, heartbeatPulsePart, chunkPulsePart, globalPulsePart,
+        nativeExecPulsePart, crossCheckPulsePart, gameplayPulsePart, gameplayDecisionPulsePart =
+        plaintext:match(
+            '^v9|([%w]+)|([0-9a-f]+)|(%d+)|([%w]+)|([0-9a-f%-]+)|(%d+)|(%d+)|([^|]*)|([^|]*)|(%d+)|([01])|'
+                .. '(%d+)|(%d+:%d+)|(%d+)|([01])|(%d+)|([01])|(%d+)|'
+                .. '(%d+)|(%d+)|(%d+)|(%d+)|(%d+)|(%d+)|(%d+)$'
+        )
+    local transportSessionEpoch = tonumber(transportSessionEpochPart)
     local counter = tonumber(counterPart)
     local tamperCount = tonumber(tamperCountPart)
-    local liveStateCounter = liveStateCounterPart and tonumber(liveStateCounterPart) or nil
-    if not counter
+    local liveStateCounter = tonumber(liveStateCounterPart)
+    local clientReadyWitness = clientReadyPart == '1'
+    local configRevision = tonumber(configRevisionPart)
+    local proofRevision = tonumber(proofRevisionPart)
+    local proofEnabled = proofEnabledPart == '1'
+    local nativeWatchRevision = tonumber(nativeWatchRevisionPart)
+    local nativeWatchEnabled = nativeWatchEnabledPart == '1'
+    local nativeWatchPulse = tonumber(nativeWatchPulsePart)
+    local heartbeatPulse = tonumber(heartbeatPulsePart)
+    local chunkPulse = tonumber(chunkPulsePart)
+    local globalPulse = tonumber(globalPulsePart)
+    local nativeExecPulse = tonumber(nativeExecPulsePart)
+    local crossCheckPulse = tonumber(crossCheckPulsePart)
+    local gameplayPulse = tonumber(gameplayPulsePart)
+    local gameplayDecisionPulse = tonumber(gameplayDecisionPulsePart)
+    local browserGeneration = browserGenerationPart ~= '-' and browserGenerationPart or nil
+    if type(sessionPart) ~= 'string'
+        or #sessionPart ~= 32
+        or sessionPart ~= identityToken
+        or transportSessionIdPart ~= identityTransportSessionId
+        or transportSessionEpoch ~= identityTransportSessionEpoch
+        or not WailsSessionSecurityPrivate.validClientBootGeneration(bootGeneration)
+        or not WailsSessionSecurityPrivate.validBrowserGeneration(browserGeneration)
+        or not counter
+        or counter ~= math.floor(counter)
+        or counter < 1
         or not tamperCount
-        or (liveStateCounterPart ~= nil and (not liveStateCounter or liveStateCounter < 0 or liveStateCounter > 1000000000000))
+        or tamperCount ~= math.floor(tamperCount)
+        or not liveStateCounter
+        or liveStateCounter ~= math.floor(liveStateCounter)
+        or liveStateCounter < 0
+        or liveStateCounter > HEARTBEAT_SECURITY_PULSE_MAX
+        or not configRevision
+        or configRevision ~= math.floor(configRevision)
+        or configRevision < 1
+        or configRevision > HEARTBEAT_SECURITY_PULSE_MAX
+        or type(configFingerprintPart) ~= 'string'
+        or #configFingerprintPart < 3
+        or #configFingerprintPart > 21
+        or configFingerprintPart:match('^%d+:%d+$') == nil
+        or not proofRevision
+        or proofRevision ~= math.floor(proofRevision)
+        or proofRevision < 1
+        or proofRevision > HEARTBEAT_SECURITY_PULSE_MAX
+        or not nativeWatchRevision
+        or nativeWatchRevision ~= math.floor(nativeWatchRevision)
+        or nativeWatchRevision < 0
+        or nativeWatchRevision > HEARTBEAT_SECURITY_PULSE_MAX
+        or not isValidHeartbeatSecurityPulse(nativeWatchPulse)
+        or not isValidHeartbeatSecurityPulse(heartbeatPulse)
+        or not isValidHeartbeatSecurityPulse(chunkPulse)
+        or not isValidHeartbeatSecurityPulse(globalPulse)
+        or not isValidHeartbeatSecurityPulse(nativeExecPulse)
+        or not isValidHeartbeatSecurityPulse(crossCheckPulse)
+        or not isValidHeartbeatSecurityPulse(gameplayPulse)
+        or not isValidHeartbeatSecurityPulse(gameplayDecisionPulse)
         or tamperCount < 0
         or tamperCount > 16
         or #tamperFinding > 160
@@ -3018,28 +5708,65 @@ AddEventHandler('machmaldieseseinedingoderso', function(plaintext, tag)
         or (tamperCount == 0 and tamperFinding ~= '-')
         or (tamperCount > 0 and tamperFinding == '-')
     then
-        reportAndBanPlayer(src, 'AntiCheatTamper', 'Malformed client heartbeat packet', true)
-        return
+        logMalformedHeartbeatPacket(src, 'plaintext-shape', plaintext, tag)
+        return WailsSessionSecurityPrivate.disconnectClientSession(
+            src,
+            '[WailsAC]\nMalformed client heartbeat packet.\nPlease reconnect.'
+        )
     end
 
     local key = heartbeatKeyForCounter(src, counter)
-    if not key then return end -- key not (yet) available server-side (see handleHeartbeatKeyRequest above) - not the player's fault
+    if not key then
+        return WailsSessionSecurityPrivate.disconnectClientSession(
+            src,
+            '[WailsAC]\nClient heartbeat key sequence is invalid.\nPlease reconnect.'
+        )
+    end
 
-    -- A forged or bit-flipped plaintext is rejected outright here, before it's ever treated as a
-    -- real counter/tamper-flag pair.
+    -- Keep the Cfx boundary text-only: both client and server compare strict lowercase hex.
     local tagOk, expectedTag = pcall(poly1305Mac, plaintext, key)
-    if not tagOk or expectedTag ~= tag then
-        reportAndBanPlayer(src, 'AntiCheatTamper', 'Client heartbeat failed to authenticate', true)
-        return
+    expectedTag = tagOk and WailsSessionSecurityPrivate.bytesToHex(expectedTag) or nil
+    if not expectedTag or expectedTag ~= tag then
+        return WailsSessionSecurityPrivate.disconnectClientSession(
+            src,
+            '[WailsAC]\nClient heartbeat authentication failed.\nPlease reconnect.'
+        )
+    end
+
+    local boundBootGeneration = WailsSessionSecurityPrivate.clientBootGenerations[src]
+    if not boundBootGeneration then
+        WailsSessionSecurityPrivate.clientBootGenerations[src] = bootGeneration
+    elseif boundBootGeneration ~= bootGeneration then
+        return WailsSessionSecurityPrivate.disconnectClientSession(
+            src,
+            '[WailsAC]\nClient resource generation changed.\nPlease reconnect.'
+        )
+    end
+    local boundBrowserGeneration = WailsSessionSecurityPrivate.clientBrowserGenerations[src]
+    if browserGeneration then
+        if not boundBrowserGeneration then
+            -- Covers the narrow ordering race where this authenticated heartbeat arrives before
+            -- the initial capability-binding requestInit event.
+            WailsSessionSecurityPrivate.clientBrowserGenerations[src] = browserGeneration
+        elseif boundBrowserGeneration ~= browserGeneration then
+            return WailsSessionSecurityPrivate.disconnectClientSession(
+                src,
+                '[WailsAC]\nClient browser generation changed.\nPlease reconnect.'
+            )
+        end
+    elseif boundBrowserGeneration then
+        return WailsSessionSecurityPrivate.disconnectClientSession(
+            src,
+            '[WailsAC]\nClient browser generation regressed.\nPlease reconnect.'
+        )
     end
 
     local lastCounter = heartbeatCounters[src]
     if not lastCounter or counter <= lastCounter then
-        -- Also catches a captured-and-replayed packet: a replayed (plaintext, tag) pair is only
-        -- ever valid for the counter value it already carries, which can never be greater than one
-        -- already accepted.
-        reportAndBanPlayer(src, 'AntiCheatTamper', 'Client heartbeat replay or out-of-order counter', true)
-        return
+        return WailsSessionSecurityPrivate.disconnectClientSession(
+            src,
+            '[WailsAC]\nClient heartbeat replayed or arrived out of order.\nPlease reconnect.'
+        )
     end
 
     -- A valid one-time key authenticates a counter, but it does not by itself make an arbitrarily
@@ -3052,73 +5779,200 @@ AddEventHandler('machmaldieseseinedingoderso', function(plaintext, tag)
     local lastCounterAt = heartbeatLastCounterAt[src]
     local maxCounterAdvance = HEARTBEAT_COUNTER_INITIAL_MAX
     if lastCounterAt then
-        local elapsed = acceptedTimer - lastCounterAt
-        if elapsed < 0 then elapsed = 0 end -- GetGameTimer wrap/clock anomaly: fail conservative
-        maxCounterAdvance = math.floor(elapsed / HEARTBEAT_SEND_INTERVAL_MS) + HEARTBEAT_COUNTER_JUMP_SLACK
+        local elapsed = WailsSessionSecurityPrivate.timerElapsed(acceptedTimer, lastCounterAt)
+        maxCounterAdvance = math.max(
+            1,
+            math.floor(elapsed / HEARTBEAT_SEND_INTERVAL_MS) + HEARTBEAT_COUNTER_JUMP_SLACK
+        )
+    else
+        local heartbeatBatch = heartbeatKeyBatches[src]
+        local elapsedSinceIssue = heartbeatBatch and heartbeatBatch.issuedAt
+            and WailsSessionSecurityPrivate.timerElapsed(acceptedTimer, heartbeatBatch.issuedAt)
+            or 0
+        maxCounterAdvance = math.max(
+            HEARTBEAT_COUNTER_INITIAL_MAX,
+            math.floor(elapsedSinceIssue / HEARTBEAT_SEND_INTERVAL_MS) + HEARTBEAT_COUNTER_JUMP_SLACK
+        )
+        maxCounterAdvance = math.min(
+            maxCounterAdvance,
+            HEARTBEAT_COUNTER_INITIAL_MAX
+                + math.floor(HEARTBEAT_FIRST_MISS_GRACE_MS / HEARTBEAT_SEND_INTERVAL_MS)
+        )
     end
     if counterAdvance > maxCounterAdvance then
-        reportAndBanPlayer(
+        return WailsSessionSecurityPrivate.disconnectClientSession(
             src,
-            'AntiCheatTamper',
-            ('Client heartbeat counter jumped by %d (max %d)'):format(counterAdvance, maxCounterAdvance),
-            true
+            '[WailsAC]\nClient heartbeat counter jumped outside its time window.\nPlease reconnect.'
         )
+    end
+
+    local pulseOk, pulseFailure, pulseLabel, securityPulsesReady = validateHeartbeatSecurityPulses(src, acceptedTimer, {
+        heartbeat = heartbeatPulse,
+        chunk = chunkPulse,
+        global = globalPulse,
+        nativeExec = nativeExecPulse,
+        crossCheck = crossCheckPulse,
+        gameplay = gameplayPulse,
+        gameplayDecision = gameplayDecisionPulse,
+    })
+    if not pulseOk then
+        if pulseFailure == 'regression' then
+            reportAndBanPlayer(
+                src,
+                'AntiCheatTamper',
+                ('Authenticated client heartbeat security pulse regressed: %s'):format(pulseLabel),
+                true
+            )
+        else
+            -- A real local scheduler stall is indistinguishable from selectively stopping this
+            -- coroutine. Contain first, then reconnect-only; never persist a ban for liveness alone.
+            WailsSessionSecurityPrivate.disconnectClientSession(
+                src,
+                ('[WailsAC]\nClient protection watchdog stalled (%s).\nPlease reconnect.'):format(pulseLabel)
+            )
+        end
         return
+    end
+
+    local expectedNativeWatchRevision =
+        (Wails.NativeWatch and Wails.NativeWatch.revisions and Wails.NativeWatch.revisions[src]) or 0
+    local expectedNativeWatchEnabled = Wails.NativeWatch ~= nil
+        and Wails.NativeWatch.active ~= nil
+        and Wails.NativeWatch.active[src] == true
+    local nativeWatchPulseOk, nativeWatchPulseFailure = validateNativeWatchPulse(
+        src,
+        acceptedTimer,
+        nativeWatchRevision,
+        nativeWatchEnabled,
+        nativeWatchPulse,
+        expectedNativeWatchRevision,
+        expectedNativeWatchEnabled
+    )
+    if not nativeWatchPulseOk then
+        if nativeWatchPulseFailure == 'regression' then
+            reportAndBanPlayer(
+                src,
+                'AntiCheatTamper',
+                'Authenticated client native-watch pulse regressed',
+                true
+            )
+        else
+            WailsSessionSecurityPrivate.disconnectClientSession(
+                src,
+                '[WailsAC]\nClient native-watch protection stalled.\nPlease reconnect.'
+            )
+        end
+        return
+    end
+
+    local livenessState = getCrossChannelLiveness(src)
+    if livenessState.clientReadyConfirmed and not clientReadyWitness then
+        reportAndBanPlayer(src, 'AntiCheatTamper', 'Authenticated client protection readiness regressed', true)
+        return
+    end
+    if clientReadyWitness
+        and (not livenessState.clientReadyIssued
+            or livenessState.heartbeatTotal < REQUIRED_HEARTBEAT_SUCCESSES
+            or not livenessState.liveStateEstablished
+            or not securityPulsesReady)
+    then
+        reportAndBanPlayer(src, 'AntiCheatTamper', 'Client protection readiness witness arrived before eligibility', true)
+        return
+    end
+
+    if configRevision > WailsSessionSecurityPrivate.detectionConfigRevision
+        or proofRevision > WailsSessionSecurityPrivate.gameplayProofRevision
+        or nativeWatchRevision > expectedNativeWatchRevision
+    then
+        reportAndBanPlayer(src, 'AntiCheatTamper', 'Authenticated client policy revision is ahead of the server', true)
+        return
+    end
+    if configRevision == WailsSessionSecurityPrivate.detectionConfigRevision
+        and configFingerprintPart ~= WailsSessionSecurityPrivate.detectionConfigFingerprint(detectionConfig)
+    then
+        reportAndBanPlayer(src, 'AntiCheatTamper', 'Authenticated client detection policy fingerprint mismatched', true)
+        return
+    end
+    if proofRevision == WailsSessionSecurityPrivate.gameplayProofRevision
+        and proofEnabled ~= gameplayProofEnabled
+    then
+        reportAndBanPlayer(src, 'AntiCheatTamper', 'Authenticated client gameplay-proof policy mismatched', true)
+        return
+    end
+    if nativeWatchRevision == expectedNativeWatchRevision
+        and nativeWatchEnabled ~= expectedNativeWatchEnabled
+    then
+        reportAndBanPlayer(src, 'AntiCheatTamper', 'Authenticated client native-watch policy mismatched', true)
+        return
+    end
+    local policyCurrent = configRevision == WailsSessionSecurityPrivate.detectionConfigRevision
+        and proofRevision == WailsSessionSecurityPrivate.gameplayProofRevision
+        and nativeWatchRevision == expectedNativeWatchRevision
+        and nativeWatchEnabled == expectedNativeWatchEnabled
+    local heartbeatBatch = heartbeatKeyBatches[src]
+    if not policyCurrent then
+        -- Reset the grace budget only when the SERVER'S expected policy changes. Keying this by
+        -- client-reported stale values let a MAC-capable client alternate two old revisions and
+        -- keep policyLagCount at one forever. They remained isolated, but the bounded fail-closed
+        -- deadline itself was bypassable.
+        local policyLagKey = tostring(WailsSessionSecurityPrivate.detectionConfigRevision)
+            .. ':' .. tostring(WailsSessionSecurityPrivate.gameplayProofRevision)
+            .. ':' .. tostring(expectedNativeWatchRevision)
+            .. ':' .. tostring(expectedNativeWatchEnabled)
+        if heartbeatBatch.policyLagKey ~= policyLagKey then
+            heartbeatBatch.policyLagKey = policyLagKey
+            heartbeatBatch.policyLagCount = 0
+        end
+        heartbeatBatch.policyLagCount = (heartbeatBatch.policyLagCount or 0) + 1
+        if configRevision < WailsSessionSecurityPrivate.detectionConfigRevision then
+            WailsSessionSecurityPrivate.pushDetectionConfig(src)
+        end
+        if proofRevision < WailsSessionSecurityPrivate.gameplayProofRevision then
+            WailsSessionSecurityPrivate.pushGameplayProof(src)
+        end
+        if nativeWatchRevision < expectedNativeWatchRevision
+            and Wails.NativeWatch
+            and Wails.NativeWatch.pushState
+        then
+            Wails.NativeWatch.pushState(src)
+        end
+        if not heartbeatContainment.isolate(src) then
+            return WailsSessionSecurityPrivate.disconnectClientSession(
+                src,
+                '[WailsAC]\nClient policy isolation failed.\nPlease reconnect.'
+            )
+        end
+        if heartbeatBatch.policyLagCount >= 5 then
+            return WailsSessionSecurityPrivate.disconnectClientSession(
+                src,
+                '[WailsAC]\nClient protection policy did not synchronize.\nPlease reconnect.'
+            )
+        end
+    else
+        heartbeatBatch.policyLagKey = nil
+        heartbeatBatch.policyLagCount = nil
     end
 
     heartbeatCounters[src] = counter
     heartbeatLastCounterAt[src] = acceptedTimer
-    local isFirstHeartbeat = not heartbeatLastSeenAt[src]
-    local acceptedAt = os.time() * 1000
+    local acceptedAt = acceptedTimer
     heartbeatLastSeenAt[src] = acceptedAt
-    maybeRefillHeartbeatKeys(src, heartbeatKeyBatches[src], counter)
-    -- A real accepted heartbeat always wins over a pending timeout probe. Its browser-side
-    -- messages are no longer relevant and can never produce a late ban for an already-recovered
-    -- client.
-    heartbeatWebrtcProbes[src] = nil
-
-    if noteAcceptedHeartbeat(src, acceptedAt) then
-        reportAndBanPlayer(
-            src,
-            'AntiCheatTamper',
-            'Two valid client heartbeats arrived after the authenticated live-state channel went stale',
-            true
-        )
-        return
-    end
-
-    if liveStateCounter then
-        heartbeatLiveStateCounters[src] = liveStateCounter
-        local acceptedLiveStateCounter = secureLiveStateCounters[src]
-        if acceptedLiveStateCounter and acceptedLiveStateCounter > liveStateCounter + LIVE_STATE_HEARTBEAT_COUNTER_SLACK then
-            reportAndBanPlayer(
-                src,
-                'AntiCheatTamper',
-                ('Encrypted live_state advanced without matching authenticated Lua heartbeat witness (live_state=%d heartbeat=%d)'):format(
-                    acceptedLiveStateCounter,
-                    liveStateCounter
-                ),
-                true
-            )
-            return
+    local usedKeyIndex = heartbeatBatch and (counter - heartbeatBatch.startCounter) or 0
+    if heartbeatBatch and usedKeyIndex >= 256 then
+        local remainingKeys = {}
+        for i = usedKeyIndex + 1, #heartbeatBatch.keys do
+            remainingKeys[#remainingKeys + 1] = heartbeatBatch.keys[i]
         end
+        heartbeatBatch.keys = remainingKeys
+        heartbeatBatch.startCounter = counter
     end
+    maybeRefillHeartbeatKeys(src, heartbeatBatch, counter)
 
-    if not handleHeartbeatDetectionReportWitness(src, reportWitness) then
-        return
-    end
-
-    -- First accepted heartbeat releases the join-time isolation (see newTransportWatchState/
-    -- markSpawnedIfMoved/the heartbeatDeadline kick above) - this is the "real sign of life" the
-    -- heartbeat itself was isolating against not having yet.
-    if isFirstHeartbeat then
-        local state = transportWatch[src]
-        if state and state.spawnIsolation then
-            restorePlayerFromSoloSession(src, state.spawnIsolation)
-            state.spawnIsolation = nil
-        end
-    end
-
+    -- Authenticated findings are terminal for this packet. Enforce them before ANY liveness
+    -- containment can be restored: otherwise a ready player whose heartbeat was already isolated
+    -- briefly re-entered their original routing bucket before reportAndBanPlayer established the
+    -- stronger ban isolation. There is no yield in that path today, but fail-closed ordering keeps a
+    -- future await/error from turning that implementation detail into an uncontained window.
     if tamperCount > 0 then
         reportAndBanPlayer(
             src,
@@ -3126,21 +5980,86 @@ AddEventHandler('machmaldieseseinedingoderso', function(plaintext, tag)
             ('Client heartbeat tamper finding: %s (%d finding(s) latched)'):format(tamperFinding, tamperCount),
             true
         )
+        return
     end
+    if not handleHeartbeatDetectionReportWitness(src, reportWitness) then
+        return
+    end
+
+    -- A real accepted heartbeat always wins over a pending timeout probe. Its browser-side
+    -- messages are no longer relevant and can never produce a late ban for an already-recovered
+    -- client.
+    heartbeatWebrtcProbes[src] = nil
+    heartbeatMissPending[src] = nil
+    -- Containment starts on the first stale-heartbeat observation, before the second confirmation
+    -- pass decides whether to kick or ban. An accepted authenticated heartbeat is the only path
+    -- that releases this liveness isolation.
+    if policyCurrent and not heartbeatContainment.restore(src) then
+        return WailsSessionSecurityPrivate.disconnectClientSession(
+            src,
+            '[WailsAC]\nClient protection isolation could not be released.\nPlease reconnect.'
+        )
+    end
+
+    if noteAcceptedHeartbeat(src, acceptedAt, clientReadyWitness, securityPulsesReady, policyCurrent) then
+        -- Cross-lane asymmetry proves a broken protection lane, not why it broke. Contain and
+        -- reconnect; reserve permanent bans for authenticated tamper findings/regressions.
+        return WailsSessionSecurityPrivate.disconnectClientSession(
+            src,
+            '[WailsAC] Client protection channels desynchronized. Please reconnect.'
+        )
+    end
+
+    if liveStateCounter then
+        heartbeatLiveStateCounters[src] = liveStateCounter
+        local acceptedLiveStateCounter = secureLiveStateCounters[src]
+        if acceptedLiveStateCounter
+            and acceptedLiveStateCounter >
+                liveStateCounter + WailsSessionSecurityPrivate.liveStateHeartbeatCounterSlack
+        then
+            -- live_state and heartbeat use independent encrypted Cfx event lanes. A large lead is
+            -- proof that this session can no longer be trusted, but lag/reordering alone cannot
+            -- distinguish a bypass from a congested client. Keep the player contained and force a
+            -- completely fresh session; permanent bans remain reserved for authenticated tamper
+            -- findings, counter regressions and forged protocol data.
+            WailsSessionSecurityPrivate.disconnectClientSession(
+                src,
+                '[WailsAC] Client protection channels desynchronized. Please reconnect.'
+            )
+            return
+        end
+    end
+
+    -- Release only after the client has MAC-confirmed the repeated ready event. That state also
+    -- requires both authenticated client lanes and all protection-thread pulses to have advanced.
+    if livenessState.clientReadyConfirmed and policyCurrent then
+        local state = transportWatch[src]
+        if state and state.spawnIsolation then
+            if not restorePlayerFromSoloSession(src, state.spawnIsolation) then
+                return WailsSessionSecurityPrivate.disconnectClientSession(
+                    src,
+                    '[WailsAC]\nClient bootstrap isolation could not be released.\nPlease reconnect.'
+                )
+            end
+            state.spawnIsolation = nil
+        end
+    end
+
 end)
+end
 
 -- A total heartbeat loss stays reconnect-only unless the encrypted live_state carrier independently
 -- proves the client remains active. In that asymmetric case didLiveStateOutliveHeartbeat() has
--- already required two fresh AES-GCM frames after the last Poly1305 heartbeat, making selective
--- heartbeat suppression ban evidence. If neither channel is demonstrably active, contain the
+-- already required two fresh AES-GCM frames after the last Poly1305 heartbeat. Either asymmetry is
+-- a broken protection session, but not proof of its cause, so both paths isolate + reconnect. If
+-- neither channel is demonstrably active, contain the
 -- player immediately after this second confirmation pass: waiting for a NEW WebRTC stream gave a
 -- stopped client roughly another 15 seconds of unrestricted play without increasing confidence.
 --
 -- Confirm-before-act (2026-07-24, added when HEARTBEAT_SEND_INTERVAL_MS/this threshold were
 -- lowered): a single borderline pass no longer kicks immediately - it must still be true on
--- the NEXT check pass, CLIENT_HEARTBEAT_CHECK_INTERVAL_MS later, before anything happens. Mirrors
--- the retry-confirmation pattern scheduleTransportTamperBan already uses for the AES-GCM transport
--- (TRANSPORT_ACK_TIMEOUT_MS). Cutting the absolute slack in half (7000ms -> 2800ms) to get faster
+-- the NEXT check pass, CLIENT_HEARTBEAT_CHECK_INTERVAL_MS later, before anything happens. Cutting
+-- the absolute slack in half (7000ms -> 2800ms) to get faster
 -- typical-case detection meant a single real hitch (asset streaming, a brief server lag spike -
 -- this project has hit exactly this false-positive class before, see TRANSPORT_INIT_TIMEOUT_MS's
 -- own history) could now plausibly exceed it; this buys back one full check interval of safety
@@ -3149,48 +6068,104 @@ end)
 CreateThread(function()
     while true do
         Wait(CLIENT_HEARTBEAT_CHECK_INTERVAL_MS)
-        local now = os.time() * 1000
+        local now = GetGameTimer()
         for src, lastSeenAt in pairs(heartbeatLastSeenAt) do
-            if now - lastSeenAt > CLIENT_HEARTBEAT_MISS_THRESHOLD_MS then
+            local checkOk, checkError = pcall(function()
+            if WailsSessionSecurityPrivate.timerElapsed(now, lastSeenAt) > CLIENT_HEARTBEAT_MISS_THRESHOLD_MS then
                 if heartbeatMissPending[src] == lastSeenAt then
                     -- Still no fresher heartbeat since the previous pass first noticed this - confirmed.
                     heartbeatMissPending[src] = nil
                     if didLiveStateOutliveHeartbeat(src, lastSeenAt, now) then
                         heartbeatWebrtcProbes[src] = nil
                         heartbeatLastSeenAt[src] = nil
-                        reportAndBanPlayer(
+                        WailsSessionSecurityPrivate.disconnectClientSession(
                             src,
-                            'AntiCheatTamper',
-                            'Two fresh authenticated live-state frames arrived after the client heartbeat stopped',
-                            true
+                            '[WailsAC]\nClient protection channels desynchronized.\nPlease reconnect.'
                         )
                     else
                         heartbeatWebrtcProbes[src] = nil
                         heartbeatLastSeenAt[src] = nil
-                        DropPlayer(src, '[WailsAC]\nHeartbeat timed out.\nPlease reconnect.')
+                        WailsSessionSecurityPrivate.disconnectClientSession(
+                            src,
+                            '[WailsAC]\nHeartbeat timed out.\nPlease reconnect.'
+                        )
                     end
                 else
                     -- First time observed past threshold for this lastSeenAt value - give it one
-                    -- more check interval before acting. A genuine subsequent heartbeat updates
-                    -- heartbeatLastSeenAt[src] (and therefore lastSeenAt next pass), which makes
-                    -- this comparison fail naturally and restarts the confirmation window.
+                    -- more check interval before enforcing a reconnect. Contain the player now so
+                    -- the confirmation window is not usable as unprotected gameplay time. A genuine
+                    -- subsequent heartbeat restores the original routing bucket immediately.
                     heartbeatMissPending[src] = lastSeenAt
+                    if not heartbeatContainment.isolate(src) then
+                        WailsSessionSecurityPrivate.disconnectClientSession(
+                            src,
+                            '[WailsAC]\nHeartbeat containment failed.\nPlease reconnect.'
+                        )
+                    end
                 end
             else
                 heartbeatMissPending[src] = nil
+                -- A fresh heartbeat is not necessarily a CURRENT-policy heartbeat. The v9 handler
+                -- deliberately isolates stale detection/proof/native-watch revisions and keeps a
+                -- bounded resend budget in this batch. Restoring solely because lastSeenAt is fresh
+                -- used to undo that policy isolation between every heartbeat, leaving repeated
+                -- normal-bucket windows until policyLagCount finally disconnected the client.
+                local heartbeatBatch = heartbeatKeyBatches[src]
+                local policyLagActive = heartbeatBatch ~= nil
+                    and heartbeatBatch.policyLagCount ~= nil
+                if not policyLagActive and not heartbeatContainment.restore(src) then
+                    WailsSessionSecurityPrivate.disconnectClientSession(
+                        src,
+                        '[WailsAC]\nHeartbeat containment could not be released.\nPlease reconnect.'
+                    )
+                end
+            end
+            end)
+            if not checkOk then
+                logPlayerWarn(src, ('Heartbeat monitor recovered from an internal check error: %s'):format(
+                    tostring(checkError):sub(1, 160)
+                ))
             end
         end
     end
 end)
 
-AddEventHandler('wails:transport:v2:violation', function(capability, src, reason, detail)
+AddEventHandler('wails:transport:v2:violation', function(
+    capability,
+    src,
+    reason,
+    detail,
+    authenticated,
+    transportSessionId,
+    transportSessionEpoch
+)
     if not guardInternalEvent(capability, 'wails:transport:v2:violation') then return end
     src = tonumber(src)
     if not src or GetPlayerName(src) == nil then return end
     local state = transportWatch[src]
-    if not state then return end
-    logPlayerDev(src, ('secure transport violation src=%s reason=%s detail=%s'):format(src, tostring(reason), tostring(detail)))
-    scheduleTransportTamperBan(src, state, 'Encrypted anticheat transport integrity violation: ' .. tostring(reason))
+    if not state or state.banning then return end
+    if transportSessionId ~= state.transportSessionId
+        or transportSessionEpoch ~= state.transportSessionEpoch
+        or state.connectionEpoch ~= WailsSessionSecurityPrivate.connectionEpochs[src]
+    then
+        logPlayerDev(src, 'ignored stale secure-transport violation for a replaced connection')
+        return
+    end
+    logPlayerDev(src, ('secure transport violation src=%s reason=%s detail=%s authenticated=%s'):format(
+        src,
+        tostring(reason),
+        tostring(detail),
+        tostring(authenticated == true)
+    ))
+    -- Authentication proves only which session produced these bytes. It does not prove why a
+    -- schema/type/size mismatch happened: mixed rollout artifacts and legitimate queue regressions
+    -- produce the same observation. Every transport parser/rate/format fault therefore replaces
+    -- the session; permanent enforcement is reserved for a separately validated tamper witness.
+    disconnectForTransportProtocolFault(
+        src,
+        state,
+        ('%s (authenticated=%s)'):format(tostring(reason), tostring(authenticated == true))
+    )
 end)
 
 -- Every challenge and every real report uses the same opaque AES-GCM carrier lanes. A hook at the
@@ -3210,7 +6185,6 @@ CreateThread(function()
                 if state.spawned and not state.ready then
                     state.initDeadline = now + TRANSPORT_INIT_TIMEOUT_MS
                 end
-                state.banning = false
             end
         else
             -- Covers resource restarts: playerJoining does not fire again for players who were
@@ -3243,7 +6217,10 @@ CreateThread(function()
                     -- same symptom. Fail closed by disconnecting, never by recording a ban. Once
                     -- transport_ready was received, the client heartbeat above owns ongoing
                     -- liveness - this branch's only remaining job is the one-shot bootstrap gate.
-                    if not state.banning and not state.ready and now >= state.initDeadline then
+                    if not state.banning
+                        and not state.ready
+                        and WailsSessionSecurityPrivate.timerReached(now, state.initDeadline)
+                    then
                         state.banning = true
                         DropPlayer(src, '[WailsAC]\nHeartbeat could not start (2).\nPlease reconnect.')
                     end
@@ -3253,13 +6230,15 @@ CreateThread(function()
                     -- content-heavy server, and a stalled heartbeat must still be caught either way.
                     -- Kick, not ban - a client that never gets its first heartbeat through within the
                     -- grace window is not distinguishable from an ordinary bootstrap failure.
-                    if not state.banning and state.spawnIsolation and not heartbeatLastSeenAt[src]
-                        and now >= state.heartbeatDeadline
+                    local liveness = crossChannelLiveness[src]
+                    if not state.banning
+                        and (not liveness or not liveness.clientReadyConfirmed)
+                        and WailsSessionSecurityPrivate.timerReached(now, state.heartbeatDeadline)
                     then
-                        restorePlayerFromSoloSession(src, state.spawnIsolation)
-                        state.spawnIsolation = nil
+                        -- Keep the player contained through DropPlayer. Restoring first created a
+                        -- short normal-bucket window at the exact fail-close boundary.
                         state.banning = true
-                        DropPlayer(src, '[WailsAC]\nHeartbeat could not start (3).\nPlease reconnect.')
+                        DropPlayer(src, '[WailsAC]\nClient protection did not become ready.\nPlease reconnect.')
                     end
                 end
             end
@@ -3271,42 +6250,116 @@ end)
 -- tampering. This diagnostic path only allows a client to disconnect itself; suppressing it does
 -- not bypass protection because the server-owned initDeadline above independently fails closed.
 RegisterNetEvent('wails:transportInitFailed')
-AddEventHandler('wails:transportInitFailed', function(code, detail)
+AddEventHandler('wails:transportInitFailed', function(
+    code,
+    detail,
+    token,
+    transportSessionId,
+    transportSessionEpoch
+)
     local src = source
     local state = transportWatch[src]
-    if not state or state.ready or state.banning then return end
-    state.banning = true
+    if not WailsSessionSecurityPrivate.matchesCurrentPublicSession(
+        src,
+        token,
+        transportSessionId,
+        transportSessionEpoch
+    ) or state.ready then
+        return
+    end
     logPlayerWarn(src, ('Secure client transport failed to initialize for %s: %s (%s)'):format(
-        tostring(src), tostring(code), tostring(detail)
+        tostring(src),
+        WailsSessionSecurityPrivate.boundedPublicDiagnostic(code, 96),
+        WailsSessionSecurityPrivate.boundedPublicDiagnostic(detail, 160)
     ))
-    DropPlayer(src, '[WailsAC]\nHeartbeat could not start (4).\nPlease reconnect.')
+    WailsSessionSecurityPrivate.disconnectClientSession(
+        src,
+        '[WailsAC]\nHeartbeat could not start (4).\nPlease reconnect.'
+    )
 end)
 
---- A detectionType is "known" iff the Panel-delivered config (the authoritative source, also
---- echoed to the client at wails:init) contains it. This replaces a second hardcoded copy of the
---- toggle list, whose drift would turn a newly-added Panel type into a false-positive tamper ban.
-local function isKnownDetectionType(detectionType)
-    return type(detectionType) == 'string' and detectionConfig[detectionType] ~= nil
-end
+-- Authoritative S2C envelopes are validated again in Lua. A malformed server-originated update is
+-- an operational protocol failure, never evidence that the player cheated; the client can only
+-- use this event to disconnect itself.
+RegisterNetEvent('wails:clientProtocolFailure')
+AddEventHandler('wails:clientProtocolFailure', function(
+    code,
+    detail,
+    token,
+    transportSessionId,
+    transportSessionEpoch
+)
+    local src = source
+    if not WailsSessionSecurityPrivate.matchesCurrentPublicSession(
+        src,
+        token,
+        transportSessionId,
+        transportSessionEpoch
+    ) then
+        return
+    end
+    logPlayerWarn(src, ('Client rejected an authoritative protection update: %s (%s)'):format(
+        WailsSessionSecurityPrivate.boundedPublicDiagnostic(code, 96),
+        WailsSessionSecurityPrivate.boundedPublicDiagnostic(detail, 160)
+    ))
+    WailsSessionSecurityPrivate.disconnectClientSession(
+        src,
+        '[WailsAC]\nClient protection update failed.\nPlease reconnect.'
+    )
+end)
 
 local function isClientDetectionReady(src)
     local state = crossChannelLiveness[src]
-    return state ~= nil and state.heartbeatTotal >= REQUIRED_HEARTBEAT_SUCCESSES
+    return state ~= nil and state.clientReadyIssued == true
 end
 
 local function handleSecureDetectionReport(src, body)
     if type(body) ~= 'table' then
-        reportAndBanPlayer(src, 'AntiCheatTamper', 'Malformed encrypted detection report', true)
+        WailsSessionSecurityPrivate.disconnectClientSession(
+            src,
+            '[WailsAC]\nMalformed encrypted detection report.\nPlease reconnect.'
+        )
         return
-    end
-
-    local reportId = markReceivedDetectionReportId(src, body.reportId)
-    if reportId then
-        sendSecureControl(src, 'detection_report_ack', { reportId = reportId })
     end
 
     local detectionType = body.detectionType
     local reason = body.reason
+    local reportId = normalizeDetectionReportId(body.reportId)
+    local reportRevision = tonumber(body.configRevision)
+    if not reportId
+        or type(detectionType) ~= 'string'
+        or #detectionType == 0
+        or #detectionType > 64
+        or type(reason) ~= 'string'
+        or #reason == 0
+        or #reason > 512
+        or not reportRevision
+        or reportRevision ~= math.floor(reportRevision)
+        or reportRevision < 1
+        or reportRevision > 1000000000000
+    then
+        WailsSessionSecurityPrivate.disconnectClientSession(
+            src,
+            '[WailsAC]\nMalformed encrypted detection report.\nPlease reconnect.'
+        )
+        return
+    end
+
+    -- Infrastructure tamper reports never depend on gameplay readiness, a configurable type list,
+    -- or the ordinary detection rate bucket. banInProgress is the dedupe boundary.
+    if detectionType == 'AntiCheatTamper' then
+        reportAndBanPlayer(
+            src,
+            detectionType,
+            reason,
+            true,
+            function()
+                acknowledgeDurableDetectionReport(src, reportId)
+            end
+        )
+        return
+    end
+
     if detectionType ~= 'AntiCheatTamper' and not isClientDetectionReady(src) then
         logPlayerDev(src, 'ignoring detection report from ' .. src .. ': client heartbeat initialization incomplete')
         return
@@ -3316,31 +6369,50 @@ local function handleSecureDetectionReport(src, body)
         return
     end
 
-    if not isKnownDetectionType(detectionType) then
-        -- Can't classify against an empty config (pre-connect, or a server with no detections
-        -- configured) — do NOT ban on that, it would be a false positive during the startup window.
-        if next(detectionConfig) == nil then
-            logPlayerDev(src, 'ignoring detection report from ' .. src .. ': no detection config loaded yet')
-            return
-        end
-
-        -- Config IS loaded and this type isn't in it: a valid encrypted session reported a type the
-        -- legit client would never send — forged protocol. Ban via the server-generated
-        -- AntiCheatTamper path; the forged detectionType goes into the reason but is clamped by
-        -- sanitizeReason inside reportAndBanPlayer, so it can't blow up length or smuggle a blob.
-        logPlayerDev(src, 'banning ' .. src .. ': forged detection report, unknown detectionType ' .. tostring(detectionType))
-        reportAndBanPlayer(
+    if reportRevision > WailsSessionSecurityPrivate.detectionConfigRevision then
+        WailsSessionSecurityPrivate.disconnectClientSession(
             src,
-            'AntiCheatTamper',
-            ('Forged detection report: unknown detectionType "%s" sent over a valid secure session'):format(tostring(detectionType)),
-            true
+            '[WailsAC]\nClient protection policy is invalid.\nPlease reconnect.'
         )
         return
     end
 
-    -- Every AntiCheatTamper report is a guaranteed immediate ban: never wait in an evidence
-    -- isolation bucket and never restore the player merely because ingress is temporarily down.
-    reportAndBanPlayer(src, detectionType, reason, detectionType == 'AntiCheatTamper')
+    local reportConfig = WailsSessionSecurityPrivate.resolveDetectionConfig(
+        reportRevision,
+        detectionConfig
+    )
+    if not reportConfig then
+        -- No ACK until an exact policy revision admitted the report. Otherwise the client clears
+        -- its durable witness even though the server deliberately refused to persist/enforce it.
+        WailsSessionSecurityPrivate.disconnectClientSession(
+            src,
+            '[WailsAC]\nClient protection policy changed during a report.\nPlease reconnect.'
+        )
+        return
+    end
+
+    if reportConfig[detectionType] ~= true then
+        -- A disabled/unknown type proves a mixed or invalid policy session, but not its cause.
+        -- Replace the session; never convert protocol drift into a permanent player record.
+        logPlayerDev(src, 'disconnecting ' .. src .. ': disabled/unknown detection type ' .. tostring(detectionType))
+        WailsSessionSecurityPrivate.disconnectClientSession(
+            src,
+            '[WailsAC]\nClient protection policy is invalid.\nPlease reconnect.'
+        )
+        return
+    end
+
+    -- AntiCheatTamper returned through the unconditional branch above. This remaining path is a
+    -- validated/config-enabled gameplay report and follows the normal evidence policy.
+    reportAndBanPlayer(
+        src,
+        detectionType,
+        reason,
+        false,
+        function()
+            acknowledgeDurableDetectionReport(src, reportId)
+        end
+    )
 end
 
 -- handleNativeProvenanceObservation / native_provenance_observation REMOVED 2026-07-25 along with
@@ -3367,16 +6439,25 @@ AddEventHandler('wails:transport:v2:message', function(capability, src, messageT
 
     local bodyOk, body = pcall(json.decode, bodyJson)
     local metaOk, meta = pcall(json.decode, metaJson)
+    local state = transportWatch[src]
+    if not state or state.banning then return end
+    if not metaOk
+        or type(meta) ~= 'table'
+        or meta.sessionId ~= state.transportSessionId
+        or meta.epoch ~= state.transportSessionEpoch
+        or state.connectionEpoch ~= WailsSessionSecurityPrivate.connectionEpochs[src]
+    then
+        logPlayerDev(src, 'ignored stale secure-transport message for a replaced connection')
+        return
+    end
     if not bodyOk or type(body) ~= 'table' or not metaOk or type(meta) ~= 'table' then
-        local state = transportWatch[src]
-        if state then scheduleTransportTamperBan(src, state, 'Secure transport delivered an invalid internal message') end
+        disconnectForTransportProtocolFault(src, state, 'invalid internal message')
         return
     end
 
     local handler = secureMessageHandlers[messageType]
     if not handler then
-        local state = transportWatch[src]
-        if state then scheduleTransportTamperBan(src, state, 'Secure transport delivered an unknown message type') end
+        disconnectForTransportProtocolFault(src, state, 'unknown internal message type')
         return
     end
     handler(src, body, meta)
@@ -3394,14 +6475,15 @@ end)
 RegisterServerEvent('wails:bootstrapCompromised')
 AddEventHandler('wails:bootstrapCompromised', function(primitiveName)
     local src = source
+    local primitive = WailsSessionSecurityPrivate.boundedPublicDiagnostic(primitiveName, 96)
     -- No rate-limit gate: this is a guaranteed-ban signal and must never be droppable. Flood
     -- protection is reportAndBanPlayer's per-src banInProgress dedupe instead.
     -- dropIfOffline=true — so a compromised client is removed even if the ingress socket is momentarily down.
-    logPlayerDev(src, 'bootstrap compromise reported by ' .. src .. ': ' .. tostring(primitiveName))
+    logPlayerDev(src, 'bootstrap compromise reported by ' .. src .. ': ' .. primitive)
     reportAndBanPlayer(
         src,
         'AntiCheatTamper',
-        ('Core Lua primitive "%s" was already compromised before the client could initialize'):format(tostring(primitiveName)),
+        ('Core Lua primitive "%s" was already compromised before the client could initialize'):format(primitive),
         true
     )
 end)
@@ -3422,10 +6504,14 @@ AddEventHandler('wails:nativeTampered', function(context, key)
     -- context/key are clamped by sanitizeReason inside reportAndBanPlayer.
     local summary
     if context == 'aggregate' and type(key) == 'string' then
-        summary = key:gsub('[^%w%._:%-,]', '?'):sub(1, 220)
+        summary = WailsSessionSecurityPrivate.boundedPublicDiagnostic(key, 220)
+            :gsub('[^%w%._:%-,]', '?')
         if summary == '' then summary = 'empty-aggregate' end
     else
-        summary = ('invalid-report:%s:%s'):format(tostring(context), tostring(key)):sub(1, 220)
+        summary = ('invalid-report:%s:%s'):format(
+            WailsSessionSecurityPrivate.boundedPublicDiagnostic(context, 48),
+            WailsSessionSecurityPrivate.boundedPublicDiagnostic(key, 128)
+        )
     end
     logPlayerDev(src, ('native tamper reported by %s: %s'):format(tostring(src), summary))
     reportAndBanPlayer(
@@ -3436,28 +6522,35 @@ AddEventHandler('wails:nativeTampered', function(context, key)
     )
 end)
 
--- Fired by client.lua's wrapped CreateThread body (every thread in this resource is wrapped, not
--- just the security infrastructure) when an otherwise-uncaught Lua error occurs - Citizen's
--- scheduler would otherwise just print it to F8 and silently kill that one thread. User decision
--- (2026-07-25), explicit and deliberate: ban on the very first occurrence, no grace period for a
--- repeat, no scope limit to just Wails' own hardened code - this also covers a bug in a future
--- user-authored detection pasted directly into client.lua, not only a tamper-induced crash. Same
--- guaranteed-ban shape as bootstrapCompromised/nativeTampered: no session-token check (source is
--- always the real triggering connection, so this can only ever ban the actual sender), no
--- rate-limit gate (a flood of the same error must not be able to drain a bucket and suppress its
--- own ban), no config/IsEnabled gate (a crash is unconditionally worth acting on). Separate
--- detectionType from AntiCheatTamper (not a confirmed tamper signature, could be a genuine bug in
--- our own or the user's own code) so Panel admins can tell the two apart at a glance.
+-- A wrapped client thread error proves only that this build/runtime failed, not that the player
+-- caused it. Accept the diagnostic exclusively from the current token + transport identity, keep
+-- the player isolated and replace the session. Turning an ordinary Lua bug into a durable ban made
+-- rollout regressions indistinguishable from an explicit tamper witness.
 RegisterServerEvent('wails:scriptError')
-AddEventHandler('wails:scriptError', function(sourceLabel, message)
+AddEventHandler('wails:scriptError', function(
+    sourceLabel,
+    message,
+    token,
+    transportSessionId,
+    transportSessionEpoch
+)
     local src = source
-    local detail = ('%s: %s'):format(tostring(sourceLabel), tostring(message)):sub(1, 220)
-    logPlayerDev(src, ('script error reported by %s: %s'):format(tostring(src), detail))
-    reportAndBanPlayer(
+    if not WailsSessionSecurityPrivate.matchesCurrentPublicSession(
         src,
-        'AntiCheatError',
-        ('Uncaught script error in: %s'):format(detail),
-        true
+        token,
+        transportSessionId,
+        transportSessionEpoch
+    ) then
+        return
+    end
+    local detail = ('%s: %s'):format(
+        WailsSessionSecurityPrivate.boundedPublicDiagnostic(sourceLabel, 64),
+        WailsSessionSecurityPrivate.boundedPublicDiagnostic(message, 152)
+    )
+    logPlayerWarn(src, ('authenticated client runtime fault for %s: %s'):format(tostring(src), detail))
+    WailsSessionSecurityPrivate.disconnectClientSession(
+        src,
+        '[WailsAC]\nClient protection runtime failed.\nPlease reconnect.'
     )
 end)
 
@@ -3484,18 +6577,75 @@ end, true)
 -- caller must already execute inside another FXServer resource, and the target is always resolved
 -- server-side. BanPlayer only acknowledges that the normal pipeline was scheduled; persistence,
 -- local caching, evidence policy, offline queueing and DropPlayer stay centralized there.
+--
+-- A resource boundary is not an authorization boundary: any installed resource can call exports.
+-- Require an explicit ACE grant per integration capability so a compromised unrelated script
+-- cannot turn Wails into a permanent-ban/log-flood oracle:
+--   add_ace resource.<name> wails.integration.ban allow
+--   add_ace resource.<name> wails.integration.log allow
+function WailsSessionSecurityPrivate.integrationAuthorized(invokingResource, aceObject)
+    if type(invokingResource) ~= 'string'
+        or #invokingResource < 1
+        or #invokingResource > 128
+        or type(aceObject) ~= 'string'
+    then
+        return false
+    end
+    local ok, allowed = trustedPcall(
+        trustedIsPrincipalAceAllowed,
+        'resource.' .. invokingResource,
+        aceObject
+    )
+    return ok and allowed == true
+end
+
+function WailsSessionSecurityPrivate.allowIntegrationRequest(invokingResource, class, burst, windowMs)
+    local key = invokingResource .. '\0' .. class
+    local now = GetGameTimer()
+    local bucket = WailsSessionSecurityPrivate.integrationRateBuckets[key]
+    if not bucket
+        or WailsSessionSecurityPrivate.timerElapsed(now, bucket.startedAt) >= windowMs
+    then
+        bucket = { startedAt = now, remaining = burst }
+        WailsSessionSecurityPrivate.integrationRateBuckets[key] = bucket
+    end
+    if bucket.remaining <= 0 then return false end
+    bucket.remaining = bucket.remaining - 1
+    return true
+end
+
 exports('BanPlayer', function(serverId, reason)
-    local invokingResource = GetInvokingResource()
+    local invokingResource = trustedGetInvokingResource()
     local targetId = tonumber(serverId)
     if type(invokingResource) ~= 'string' or invokingResource == '' then
         return false, 'server_resource_required'
+    end
+    if not WailsSessionSecurityPrivate.integrationAuthorized(
+        invokingResource,
+        'wails.integration.ban'
+    ) then
+        return false, 'resource_not_authorized'
+    end
+    if not WailsSessionSecurityPrivate.allowIntegrationRequest(
+        invokingResource,
+        'ban',
+        8,
+        10000
+    ) then
+        return false, 'rate_limited'
     end
     if not targetId or GetPlayerName(targetId) == nil then
         return false, 'player_not_connected'
     end
 
     local detail = type(reason) == 'string' and reason or 'External resource ban'
+    local connectionEpoch = WailsSessionSecurityPrivate.ensureConnectionEpoch(targetId)
     CreateThread(function()
+        if WailsSessionSecurityPrivate.connectionEpochs[targetId] ~= connectionEpoch
+            or GetPlayerName(targetId) == nil
+        then
+            return
+        end
         reportAndBanPlayer(
             targetId,
             'ExternalResource',
@@ -3528,6 +6678,21 @@ end)
 -- Exports for detections/other resources that want to log without banning
 -- ---------------------------------------------------------------------------
 exports('WailsLog', function(severity, category, message, playerName)
+    local invokingResource = trustedGetInvokingResource()
+    if not WailsSessionSecurityPrivate.integrationAuthorized(
+        invokingResource,
+        'wails.integration.log'
+    ) then
+        return false, 'resource_not_authorized'
+    end
+    if not WailsSessionSecurityPrivate.allowIntegrationRequest(
+        invokingResource,
+        'log',
+        60,
+        10000
+    ) then
+        return false, 'rate_limited'
+    end
     if not ingress():wailsIsConnected() then return false, 'ingress_offline' end
     if severity ~= 'info' and severity ~= 'warning' and severity ~= 'detection' and severity ~= 'critical' then
         return false, 'invalid_severity'
@@ -3638,6 +6803,8 @@ local function readTrustedPlayerState(playerId)
     return {
         id = tonumber(playerId),
         license = GetPlayerIdentifierByType(playerId, 'license') or ('unknown:' .. playerId),
+        connectionEpoch = WailsSessionSecurityPrivate.ensureConnectionEpoch(tonumber(playerId)),
+        resourceBootId = WailsSessionSecurityPrivate.resourceBootId,
         name = GetPlayerName(playerId),
         ping = GetPlayerPing(playerId),
         health = health,
@@ -3769,6 +6936,7 @@ end)
 -- (e.g. '5' / 'true' / 'null'), so a subsequent field index like data.streamId would raise
 -- "attempt to index a number value". Return nil unless the payload decodes to a table.
 local function decodeJsonTable(payloadJson)
+    if type(payloadJson) ~= 'string' or #payloadJson == 0 or #payloadJson > 196608 then return nil end
     local ok, data = pcall(json.decode, payloadJson)
     if not ok or type(data) ~= 'table' then return nil end
     return data
@@ -3778,63 +6946,85 @@ end
 -- open server session does not keep a stale gameplay-proof setting until its next reconnect.
 AddEventHandler('wails:push:configuration:update', function(capability, payloadJson)
     if not guardInternalEvent(capability, 'wails:push:configuration:update') then return end
+    if not WailsSessionSecurityPrivate.authConfigurationReady then
+        WailsSessionSecurityPrivate.resyncAfterControlPlaneFault(
+            'configuration push raced the authenticated snapshot'
+        )
+        return
+    end
     local data = decodeJsonTable(payloadJson)
-    if not data then return end
-    if data.configuration ~= nil then
-        if type(data.configuration) ~= 'table' then
-            logDev('rejected malformed detection configuration update')
+    local function rejectUpdate(reason)
+        logDev('rejected authenticated configuration update: ' .. tostring(reason))
+        WailsSessionSecurityPrivate.resyncAfterControlPlaneFault(
+            'authenticated configuration update was malformed'
+        )
+    end
+    if not data or data.type ~= 'configuration:update' then
+        rejectUpdate('invalid envelope')
+        return
+    end
+
+    local allowedFields = {
+        type = true,
+        policyRevision = true,
+        configuration = true,
+        runtimeSettings = true,
+        gameplayProofEnabled = true,
+    }
+    for key in pairs(data) do
+        if not allowedFields[key] then
+            rejectUpdate('unknown field')
             return
         end
-        local cleanConfig = {}
-        local configCount = 0
-        for key, value in pairs(data.configuration) do
-            if type(key) ~= 'string' or #key < 1 or #key > 64 or type(value) ~= 'boolean' then
-                logDev('rejected malformed detection configuration entry')
-                return
-            end
-            configCount = configCount + 1
-            if configCount > 128 then
-                logDev('rejected oversized detection configuration update')
-                return
-            end
-            cleanConfig[key] = value
-        end
-        detectionConfig = cleanConfig
-        for _, playerId in ipairs(GetPlayers()) do
-            local target = tonumber(playerId)
-            if target then
-                sendSecureControl(target, 'detection_config_update', { configuration = detectionConfig }, 1)
-            end
-        end
-        logDev('detection configuration updated')
     end
-    if type(data.runtimeSettings) == 'table' then
-        Wails.RuntimeSettings = data.runtimeSettings
-        logDev('runtime settings updated')
+
+    local policy = WailsSessionSecurityPrivate.validatePolicySnapshot(data)
+    if not policy then
+        rejectUpdate('invalid field value')
+        return
     end
-    if type(data.gameplayProofEnabled) == 'boolean' then
-        gameplayProofEnabled = data.gameplayProofEnabled
-        if not gameplayProofEnabled then
-            -- Resolve and clear any capture that was waiting for a now-disabled upload. This lets the
-            -- ban continue immediately and prevents a queued finalize from attaching stale evidence.
-            for captureSrc, capture in pairs(pendingEvidenceCaptures) do
-                pendingEvidenceCaptures[captureSrc] = nil
-                capture.promise:resolve(nil)
-            end
-        end
-        for _, playerId in ipairs(GetPlayers()) do
-            local target = tonumber(playerId)
-            if target then
-                sendSecureControl(target, 'gameplay_proof_update', { enabled = gameplayProofEnabled }, 1)
-            end
-        end
-        logDev('gameplay proof updated: ' .. tostring(gameplayProofEnabled))
+
+    local currentRevision = WailsSessionSecurityPrivate.controlPlanePolicyRevision
+    if policy.policyRevision <= currentRevision then
+        logDev(
+            ('ignored stale/duplicate policy push: received=%d current=%d'):format(
+                policy.policyRevision,
+                currentRevision
+            )
+        )
+        return
     end
+    if policy.policyRevision ~= currentRevision + 1 then
+        -- A missing revision proves at least one downstream notification was lost. Do not guess
+        -- which partial state is newest: close admission immediately and ask the DB-backed
+        -- getPolicy path for one full authoritative snapshot.
+        WailsSessionSecurityPrivate.policySynchronized = false
+        lockProtectionGate('authenticated policy revision gap')
+        CreateThread(function()
+            WailsSessionSecurityPrivate.synchronizePolicy()
+        end)
+        return
+    end
+
+    WailsSessionSecurityPrivate.commitPolicySnapshot(policy, true)
+    WailsSessionSecurityPrivate.policySynchronized = true
+    logDev('policy updated at revision ' .. tostring(policy.policyRevision))
 end)
 
 -- NUI -> client -> server evidence relay. Every phase must match a capture the server itself
 -- initiated for this exact source; a client can never upload arbitrary evidence for another
 -- player or attach a clip to a ban of its choosing.
+function WailsSessionSecurityPrivate.failEvidenceCapture(src, capture, reason)
+    if pendingEvidenceCaptures[src] ~= capture then return false end
+    pendingEvidenceCaptures[src] = nil
+    pcall(function()
+        ingress():wailsTransportSetEvidenceWindow(src, capture.captureId, false)
+    end)
+    logDev(('evidence capture aborted src=%s: %s'):format(tostring(src), tostring(reason)))
+    capture.promise:resolve(nil)
+    return true
+end
+
 local function handleSecureEvidenceUpload(src, data)
     if not gameplayProofEnabled then
         logDev('evidence upload REJECTED src=' .. tostring(src) .. ': gameplay proof disabled')
@@ -3874,8 +7064,13 @@ local function handleSecureEvidenceUpload(src, data)
     ))
 
     if data.phase == 'begin' then
-        if type(data.mimeType) ~= 'string' or #data.mimeType > 64 then
+        if capture.phase ~= 'awaiting_begin'
+            or type(data.mimeType) ~= 'string'
+            or #data.mimeType < 1
+            or #data.mimeType > 64
+        then
             logDev('evidence upload REJECTED src=' .. tostring(src) .. ': begin phase invalid mimeType')
+            WailsSessionSecurityPrivate.failEvidenceCapture(src, capture, 'invalid or duplicate begin phase')
             return
         end
         local payload = json.encode({
@@ -3890,19 +7085,41 @@ local function handleSecureEvidenceUpload(src, data)
         local ok, deliveredOrErr = pcall(function() return ingress():wailsEvidenceStart(payload) end)
         if not ok then
             logDev('evidence upload begin phase THREW src=' .. tostring(src) .. ': ' .. tostring(deliveredOrErr))
+            WailsSessionSecurityPrivate.failEvidenceCapture(src, capture, 'begin relay threw')
         elseif deliveredOrErr == false then
             logDev('evidence upload begin phase NOT SENT src=' .. tostring(src) .. ': ingress WebSocket not connected')
+            WailsSessionSecurityPrivate.failEvidenceCapture(src, capture, 'begin relay backpressured')
+        else
+            capture.phase = 'streaming'
         end
     elseif data.phase == 'chunk' then
-        if type(data.chunkIndex) ~= 'number' or data.chunkIndex < 0 or data.chunkIndex ~= math.floor(data.chunkIndex) then
+        if capture.phase ~= 'streaming'
+            or type(data.chunkIndex) ~= 'number'
+            or data.chunkIndex < 0
+            or data.chunkIndex ~= math.floor(data.chunkIndex)
+            or data.chunkIndex ~= capture.nextChunk
+            or data.chunkIndex >= 512
+        then
             logDev('evidence upload REJECTED src=' .. tostring(src) .. ': chunk phase invalid chunkIndex ' .. tostring(data.chunkIndex))
+            WailsSessionSecurityPrivate.failEvidenceCapture(src, capture, 'out-of-order or invalid chunk')
             return
         end
         -- ui.js's EVIDENCE_UPLOAD_CHUNK_BYTES (2KB raw, shrunk 2026-07-22 - see ui.js for why)
         -- base64-encodes to ~2732 chars max; 4000 leaves margin on the decrypted plaintext without
         -- allowing a chunk large enough to blow the Secure Transport v2 wire-frame budget again.
-        if type(data.chunkBase64) ~= 'string' or #data.chunkBase64 == 0 or #data.chunkBase64 > 4000 then
+        if type(data.chunkBase64) ~= 'string'
+            or #data.chunkBase64 == 0
+            or #data.chunkBase64 > 4000
+            or data.chunkBase64:match('^[A-Za-z0-9+/]+=?=?$') == nil
+            or capture.base64Bytes + #data.chunkBase64
+                > WailsSessionSecurityPrivate.maxEvidenceCaptureBase64Bytes
+        then
             logDev('evidence upload REJECTED src=' .. tostring(src) .. ': chunk phase invalid chunkBase64 length ' .. tostring(data.chunkBase64 and #data.chunkBase64))
+            WailsSessionSecurityPrivate.failEvidenceCapture(
+                src,
+                capture,
+                'chunk encoding or capture byte budget invalid'
+            )
             return
         end
         local payload = json.encode({
@@ -3913,17 +7130,28 @@ local function handleSecureEvidenceUpload(src, data)
         local ok, deliveredOrErr = pcall(function() return ingress():wailsEvidenceChunk(payload) end)
         if not ok then
             logDev('evidence upload chunk ' .. tostring(data.chunkIndex) .. ' THREW src=' .. tostring(src) .. ': ' .. tostring(deliveredOrErr))
+            WailsSessionSecurityPrivate.failEvidenceCapture(src, capture, 'chunk relay threw')
         elseif deliveredOrErr == false then
             logDev('evidence upload chunk ' .. tostring(data.chunkIndex) .. ' NOT SENT src=' .. tostring(src) .. ': ingress WebSocket not connected')
+            WailsSessionSecurityPrivate.failEvidenceCapture(src, capture, 'chunk relay backpressured')
+        else
+            capture.base64Bytes = capture.base64Bytes + #data.chunkBase64
+            capture.nextChunk = capture.nextChunk + 1
         end
     elseif data.phase == 'finalize' then
-        -- 8MB max clip / 2KB chunks (see EVIDENCE_MAX_UPLOAD_BYTES/EVIDENCE_UPLOAD_CHUNK_BYTES in
-        -- ui.js, shrunk 2026-07-22 to fit under the Secure Transport v2 encryption envelope) =
-        -- 4096 chunks max; 4200 leaves a small margin.
-        if type(data.totalChunks) ~= 'number' or data.totalChunks < 0 or data.totalChunks > 4200 then
+        -- 1MiB max clip / 2KiB chunks (see ui.js and ingress handlers) = 512 chunks.
+        if capture.phase ~= 'streaming'
+            or type(data.totalChunks) ~= 'number'
+            or data.totalChunks < 0
+            or data.totalChunks > 512
+            or data.totalChunks ~= math.floor(data.totalChunks)
+            or data.totalChunks ~= capture.nextChunk
+        then
             logDev('evidence upload REJECTED src=' .. tostring(src) .. ': finalize phase invalid totalChunks ' .. tostring(data.totalChunks))
+            WailsSessionSecurityPrivate.failEvidenceCapture(src, capture, 'invalid finalize phase')
             return
         end
+        capture.phase = 'finalizing'
         -- No separate screenshot phase anymore (removed 2026-07-22): ingress-api derives the
         -- ban-detail thumbnail from the clip's own first frame server-side, so the ban itself
         -- (blocked on this whole round-trip, see requestBanEvidence below) no longer waits on a
@@ -3936,17 +7164,48 @@ local function handleSecureEvidenceUpload(src, data)
             ingress():wailsEvidenceFinalize(payloadJson, requestId)
         end, 15000, payload)
 
+        -- callIngress yields. The old connection may drop and a new player can reuse this numeric
+        -- source with its own capture before the finalize ACK returns. Only the exact capture object
+        -- that started this await may clear/resolve the slot; playerDropped/timeout already resolve
+        -- the old promise independently.
+        local stillCurrentCapture = pendingEvidenceCaptures[src] == capture
+        local windowCloseOk, windowClosed = pcall(function()
+            return ingress():wailsTransportSetEvidenceWindow(src, capture.captureId, false)
+        end)
+        if stillCurrentCapture and (not windowCloseOk or windowClosed ~= true) then
+            logDev('failed to close evidence transport window for ' .. tostring(src))
+        end
+        if not stillCurrentCapture then return end
         pendingEvidenceCaptures[src] = nil
-        if result.ok and result.data and type(result.data.evidenceUrl) == 'string' then
-            logDev('evidence upload finalize OK src=' .. tostring(src) .. ': ' .. tostring(result.data.evidenceUrl))
+        local resultData = type(result) == 'table' and result.ok == true
+            and type(result.data) == 'table'
+            and result.data
+            or nil
+        local evidenceUrl = resultData and resultData.evidenceUrl or nil
+        local evidenceHash = resultData and resultData.evidenceHash or nil
+        local evidenceValid = type(evidenceUrl) == 'string'
+            and #evidenceUrl >= 1
+            and #evidenceUrl <= 4096
+            and evidenceUrl:match('^https?://[^%s]+$') ~= nil
+            and not evidenceUrl:find('[%z\r\n]')
+            and type(evidenceHash) == 'string'
+            and #evidenceHash >= 1
+            and #evidenceHash <= 256
+            and evidenceHash:find('%S') ~= nil
+            and not evidenceHash:find('[%z\r\n]')
+        if evidenceValid then
+            logDev('evidence upload finalize OK src=' .. tostring(src) .. ': ' .. evidenceUrl)
             capture.promise:resolve({
-                evidenceUrl = result.data.evidenceUrl,
-                evidenceHash = type(result.data.evidenceHash) == 'string' and result.data.evidenceHash or nil,
+                evidenceUrl = evidenceUrl,
+                evidenceHash = evidenceHash,
             })
         else
-            logDev('evidence capture failed for ' .. tostring(src) .. ': ' .. tostring(result.error or 'finalize_failed'))
+            local resultError = type(result) == 'table' and result.error or 'finalize_failed'
+            logDev('evidence capture failed for ' .. tostring(src) .. ': ' .. tostring(resultError))
             capture.promise:resolve(nil)
         end
+    else
+        WailsSessionSecurityPrivate.failEvidenceCapture(src, capture, 'unknown evidence phase')
     end
 end
 secureMessageHandlers.evidence_upload = handleSecureEvidenceUpload
@@ -4065,7 +7324,7 @@ local function handleSecureLiveState(src, data)
         local previousIdentifierSignature = clientLiveState[src] and clientLiveState[src].identifierSignature or nil
         secureLiveStateCounters[src] = luaCounter
         clientLiveState[src] = state
-        noteAcceptedLiveState(src, os.time() * 1000)
+        noteAcceptedLiveState(src, GetGameTimer())
         collectLiveStateDevLogs(src, data.devLogs)
         -- Player diagnostics share this already authenticated lane instead of opening another
         -- client-triggered event. The actual panel upload runs in a separate thread so ingress
@@ -4078,23 +7337,336 @@ local function handleSecureLiveState(src, data)
 end
 secureMessageHandlers.live_state = handleSecureLiveState
 
-local function relayToTargetPlayer(payloadJson, messageType)
+function WailsSessionSecurityPrivate.validWebrtcStreamId(streamId)
+    return type(streamId) == 'string'
+        and #streamId == 36
+        and streamId:sub(9, 9) == '-'
+        and streamId:sub(14, 14) == '-'
+        and streamId:sub(19, 19) == '-'
+        and streamId:sub(24, 24) == '-'
+        and streamId:match('^[0-9a-f%-]+$') ~= nil
+        and #streamId:gsub('-', '') == 32
+end
+
+function WailsSessionSecurityPrivate.pruneWebrtcStreams(src, now)
+    local state = WailsSessionSecurityPrivate.webrtcClientSessions[src]
+    if not state then return nil end
+    for streamId, stream in pairs(state.streams) do
+        local elapsed = WailsSessionSecurityPrivate.timerElapsed(now, stream.lastSeenAt)
+        local expired = (
+            (stream.phase == nil or stream.phase == 'signaling')
+            and elapsed > WailsSessionSecurityPrivate.webrtcSignalingTtlMs
+        ) or (
+            stream.phase == 'closing'
+            and elapsed > WailsSessionSecurityPrivate.webrtcClosingTtlMs
+        )
+        if expired then
+            -- A registry lease may expire, but the NUI PeerConnection does not disappear with the
+            -- Lua table entry. Close it through the encrypted channel before releasing the slot;
+            -- otherwise four forgotten five-minute streams can coexist with four newly-issued ones.
+            local stopped = sendSecureControl(src, 'webrtc_stop_stream', { streamId = streamId })
+            state.streams[streamId] = nil
+            state.streamCount = math.max(0, state.streamCount - 1)
+            if not stopped then
+                state.cleanupFailed = true
+                WailsSessionSecurityPrivate.disconnectClientSession(
+                    src,
+                    '[WailsAC]\nWebRTC stream cleanup failed.\nPlease reconnect.'
+                )
+                return state
+            end
+        end
+    end
+    return state
+end
+
+function WailsSessionSecurityPrivate.registerWebrtcStream(src, streamId)
+    if not WailsSessionSecurityPrivate.validWebrtcStreamId(streamId) then
+        return nil, 'invalid stream id'
+    end
+    local now = GetGameTimer()
+    local state = WailsSessionSecurityPrivate.pruneWebrtcStreams(src, now)
+    if not state then
+        state = {
+            streams = {},
+            streamCount = 0,
+            inFlight = 0,
+            queue = {},
+            queuedBytes = 0,
+            drainRunning = false,
+            cleanupFailed = false,
+        }
+        WailsSessionSecurityPrivate.webrtcClientSessions[src] = state
+    end
+    if state.cleanupFailed then return nil, 'stream cleanup failed' end
+    local stream = state.streams[streamId]
+    if stream then
+        if stream.phase == 'signaling' then stream.lastSeenAt = now end
+        return stream
+    end
+    if state.streamCount >= WailsSessionSecurityPrivate.webrtcMaxActiveStreams then
+        return nil, 'active stream limit reached'
+    end
+    stream = { lastSeenAt = now, phase = 'signaling' }
+    state.streams[streamId] = stream
+    state.streamCount = state.streamCount + 1
+    return stream
+end
+
+function WailsSessionSecurityPrivate.requireWebrtcStream(src, streamId)
+    if not WailsSessionSecurityPrivate.validWebrtcStreamId(streamId) then return nil end
+    local state = WailsSessionSecurityPrivate.pruneWebrtcStreams(src, GetGameTimer())
+    if state and state.cleanupFailed then return nil, state end
+    local stream = state and state.streams[streamId] or nil
+    return stream, state
+end
+
+function WailsSessionSecurityPrivate.removeWebrtcStream(src, streamId)
+    local state = WailsSessionSecurityPrivate.webrtcClientSessions[src]
+    if not state or not state.streams[streamId] then return end
+    state.streams[streamId] = nil
+    state.streamCount = math.max(0, state.streamCount - 1)
+end
+
+function WailsSessionSecurityPrivate.purgeWebrtcQueueForStream(state, streamId)
+    if type(state) ~= 'table' or type(state.queue) ~= 'table' then return end
+    local retained = {}
+    local retainedBytes = 0
+    for _, item in ipairs(state.queue) do
+        if item.streamId ~= streamId then
+            retained[#retained + 1] = item
+            retainedBytes = retainedBytes + #item.payload
+        end
+    end
+    state.queue = retained
+    state.queuedBytes = retainedBytes
+end
+
+function WailsSessionSecurityPrivate.abortWebrtcStream(src, state, streamId, reason)
+    if WailsSessionSecurityPrivate.webrtcClientSessions[src] ~= state then return end
+    WailsSessionSecurityPrivate.purgeWebrtcQueueForStream(state, streamId)
+    if not state.streams[streamId] then return end
+    local stopped = sendSecureControl(src, 'webrtc_stop_stream', { streamId = streamId })
+    WailsSessionSecurityPrivate.removeWebrtcStream(src, streamId)
+    if not stopped and GetPlayerName(src) ~= nil then
+        WailsSessionSecurityPrivate.disconnectClientSession(
+            src,
+            '[WailsAC]\nWebRTC signaling failed.\nPlease reconnect.'
+        )
+    end
+    logDev(('webrtc: aborted stream %s for %s: %s'):format(
+        tostring(streamId),
+        tostring(src),
+        tostring(reason)
+    ))
+end
+
+function WailsSessionSecurityPrivate.drainWebrtcQueue(src, state)
+    while WailsSessionSecurityPrivate.webrtcClientSessions[src] == state
+        and #state.queue > 0
+    do
+        local item = table.remove(state.queue, 1)
+        state.queuedBytes = math.max(0, state.queuedBytes - #item.payload)
+        state.inFlight = 1
+        local result = callIngress(
+            function(payloadJson, requestId)
+                ingress():wailsSyncWebrtcEvent(payloadJson, requestId)
+            end,
+            10000,
+            item.payload
+        )
+        state.inFlight = 0
+        if WailsSessionSecurityPrivate.webrtcClientSessions[src] ~= state then return end
+        if type(result) ~= 'table' or result.ok ~= true then
+            local resultError = type(result) == 'table' and result.error or 'invalid result'
+            logDev(('failed to relay WebRTC client event (%s): %s'):format(
+                tostring(item.eventType),
+                tostring(resultError or 'unknown error')
+            ))
+            WailsSessionSecurityPrivate.abortWebrtcStream(
+                src,
+                state,
+                item.streamId,
+                'ingress relay failed'
+            )
+        end
+    end
+    if WailsSessionSecurityPrivate.webrtcClientSessions[src] == state then
+        state.drainRunning = false
+    end
+end
+
+function WailsSessionSecurityPrivate.enqueueWebrtcEvent(src, state, item)
+    if WailsSessionSecurityPrivate.webrtcClientSessions[src] ~= state
+        or type(item) ~= 'table'
+        or type(item.payload) ~= 'string'
+    then
+        return false
+    end
+    if #state.queue >= WailsSessionSecurityPrivate.webrtcMaxQueuedEvents
+        or state.queuedBytes + #item.payload
+            > WailsSessionSecurityPrivate.webrtcMaxQueuedBytes
+    then
+        return false
+    end
+    state.queue[#state.queue + 1] = item
+    state.queuedBytes = state.queuedBytes + #item.payload
+    if not state.drainRunning then
+        state.drainRunning = true
+        CreateThread(function()
+            WailsSessionSecurityPrivate.drainWebrtcQueue(src, state)
+        end)
+    end
+    return true
+end
+
+function WailsSessionSecurityPrivate.hasOnlyTableKeys(value, allowed)
+    if type(value) ~= 'table' then return false end
+    for key in pairs(value) do
+        if allowed[key] ~= true then return false end
+    end
+    return true
+end
+
+function WailsSessionSecurityPrivate.isJsonNull(value)
+    if value == nil then return true end
+    if type(json) ~= 'table' then return false end
+    local sentinel = trustedRawget(json, 'null')
+    return sentinel ~= nil and value == sentinel
+end
+
+function WailsSessionSecurityPrivate.validWebrtcClientEvent(eventType, data)
+    if type(data) ~= 'table'
+        or not WailsSessionSecurityPrivate.validWebrtcStreamId(data.streamId)
+    then
+        return false
+    end
+    if eventType == 'answer' then
+        return WailsSessionSecurityPrivate.hasOnlyTableKeys(data, { streamId = true, answer = true })
+            and type(data.answer) == 'table'
+            and WailsSessionSecurityPrivate.hasOnlyTableKeys(data.answer, { type = true, sdp = true })
+            and data.answer.type == 'answer'
+            and type(data.answer.sdp) == 'string'
+            and #data.answer.sdp >= 1
+            and #data.answer.sdp <= 96 * 1024
+    end
+    if eventType == 'ice_candidate' then
+        if not WailsSessionSecurityPrivate.hasOnlyTableKeys(
+            data,
+            { streamId = true, candidate = true }
+        ) or type(data.candidate) ~= 'table'
+            or not WailsSessionSecurityPrivate.hasOnlyTableKeys(data.candidate, {
+                candidate = true,
+                sdpMid = true,
+                sdpMLineIndex = true,
+                usernameFragment = true,
+            })
+            or type(data.candidate.candidate) ~= 'string'
+            or #data.candidate.candidate < 1
+            or #data.candidate.candidate > 16384
+        then
+            return false
+        end
+        if not WailsSessionSecurityPrivate.isJsonNull(data.candidate.sdpMid)
+            and (type(data.candidate.sdpMid) ~= 'string' or #data.candidate.sdpMid > 256)
+        then
+            return false
+        end
+        if not WailsSessionSecurityPrivate.isJsonNull(data.candidate.sdpMLineIndex)
+            and (type(data.candidate.sdpMLineIndex) ~= 'number'
+                or data.candidate.sdpMLineIndex ~= math.floor(data.candidate.sdpMLineIndex)
+                or data.candidate.sdpMLineIndex < 0
+                or data.candidate.sdpMLineIndex > 65535)
+        then
+            return false
+        end
+        return WailsSessionSecurityPrivate.isJsonNull(data.candidate.usernameFragment)
+            or (type(data.candidate.usernameFragment) == 'string'
+                and #data.candidate.usernameFragment <= 256)
+    end
+    if eventType == 'stream_started' then
+        return WailsSessionSecurityPrivate.hasOnlyTableKeys(data, { streamId = true })
+    end
+    if eventType == 'stream_stopped' then
+        return WailsSessionSecurityPrivate.hasOnlyTableKeys(
+            data,
+            { streamId = true, reason = true }
+        ) and (data.reason == nil
+            or (type(data.reason) == 'string' and #data.reason >= 1 and #data.reason <= 256))
+    end
+    if eventType == 'stream_error' then
+        return WailsSessionSecurityPrivate.hasOnlyTableKeys(
+            data,
+            { streamId = true, error = true }
+        ) and type(data.error) == 'string'
+            and #data.error >= 1
+            and #data.error <= 512
+    end
+    return false
+end
+
+local function relayToTargetPlayer(payloadJson, messageType, streamAction)
     local data = decodeJsonTable(payloadJson)
     if not data then
         logDev(('webrtc: bad push payload for %s'):format(messageType))
         return
     end
 
-    local playerId = tonumber(data.playerId)
+    local playerId, targetError = WailsSessionSecurityPrivate.resolveBoundPlayerTarget(data, 'playerId')
     if not playerId then
-        logDev(('webrtc: push for %s missing a valid playerId'):format(messageType))
+        logDev(('webrtc: rejected %s push: %s'):format(messageType, tostring(targetError)))
         return
+    end
+    if not WailsSessionSecurityPrivate.validWebrtcStreamId(data.streamId) then
+        logDev(('webrtc: rejected %s push with invalid stream id'):format(messageType))
+        return false
+    end
+    local registeredNew = false
+    if streamAction == 'start' then
+        local existing = WailsSessionSecurityPrivate.requireWebrtcStream(playerId, data.streamId)
+        local stream, streamError =
+            WailsSessionSecurityPrivate.registerWebrtcStream(playerId, data.streamId)
+        if not stream then
+            logDev(('webrtc: rejected %s push: %s'):format(messageType, tostring(streamError)))
+            return false
+        end
+        registeredNew = existing == nil
+    elseif streamAction == 'stop' then
+        -- An authorized stop must remain valid for an active issued stream even after the
+        -- signaling lease elapsed. Normal active streams have no signaling traffic after setup;
+        -- pruning them before this lookup used to discard the only binding and leave the NUI peer
+        -- running forever.
+        local playerState = WailsSessionSecurityPrivate.webrtcClientSessions[playerId]
+        if not playerState or not playerState.streams[data.streamId] then
+            logDev(('webrtc: rejected %s push for unissued stream'):format(messageType))
+            return false
+        end
+    else
+        local stream = WailsSessionSecurityPrivate.requireWebrtcStream(playerId, data.streamId)
+        if not stream or stream.phase == 'closing' then
+            logDev(('webrtc: rejected %s push for unissued or closing stream'):format(messageType))
+            return false
+        end
+        if stream.phase == 'signaling' then stream.lastSeenAt = GetGameTimer() end
     end
 
     -- Re-encode inside the encrypted per-player control session; no static client event remains.
     if not sendSecureControl(playerId, messageType, data) then
+        if registeredNew then
+            WailsSessionSecurityPrivate.removeWebrtcStream(playerId, data.streamId)
+        end
         logDev(('webrtc: encrypted push failed for %s to %s'):format(messageType, tostring(playerId)))
+        return false
     end
+    if streamAction == 'stop' then
+        local playerState = WailsSessionSecurityPrivate.webrtcClientSessions[playerId]
+        local stream = playerState and playerState.streams[data.streamId] or nil
+        if stream then
+            stream.phase = 'closing'
+            stream.lastSeenAt = GetGameTimer()
+        end
+    end
+    return true
 end
 
 AddEventHandler('wails:push:webrtc:start_stream_request', function(capability, payloadJson)
@@ -4109,18 +7681,24 @@ AddEventHandler('wails:push:webrtc:start_stream_request', function(capability, p
     -- stream id before it reaches the NUI, so a later connected status must match both values.
     -- Ordinary staff-initiated multistream traffic has no probeId and keeps its old behavior.
     if data.probeId ~= nil then
-        local playerId = tonumber(data.playerId)
+        local playerId = WailsSessionSecurityPrivate.resolveBoundPlayerTarget(data, 'playerId')
         local probe = playerId and heartbeatWebrtcProbes[playerId] or nil
         if type(data.probeId) ~= 'string' or type(data.streamId) ~= 'string'
             or not probe or probe.probeId ~= data.probeId
+            or probe.playerLicense ~= data.playerLicense
+            or probe.connectionEpoch ~= data.connectionEpoch
+            or probe.resourceBootId ~= data.resourceBootId
             or os.time() * 1000 > probe.deadlineAt
         then
             logDev('webrtc: rejected mismatched or expired heartbeat probe stream request')
             return
         end
-        probe.streamId = data.streamId
+        if relayToTargetPlayer(payloadJson, 'webrtc_start_stream', 'start') then
+            probe.streamId = data.streamId
+        end
+        return
     end
-    relayToTargetPlayer(payloadJson, 'webrtc_start_stream')
+    relayToTargetPlayer(payloadJson, 'webrtc_start_stream', 'start')
 end)
 
 AddEventHandler('wails:push:webrtc:offer', function(capability, payloadJson)
@@ -4135,43 +7713,90 @@ end)
 
 AddEventHandler('wails:push:webrtc:stop_stream', function(capability, payloadJson)
     if not guardInternalEvent(capability, 'wails:push:webrtc:stop_stream') then return end
-    relayToTargetPlayer(payloadJson, 'webrtc_stop_stream')
+    relayToTargetPlayer(payloadJson, 'webrtc_stop_stream', 'stop')
 end)
 
 local function handleSecureWebrtcClientEvent(src, body)
-    if not allowRequest(src, 'webrtc') then return end
-    if type(body) ~= 'table' or type(body.eventType) ~= 'string' or #body.eventType > 64 or type(body.data) ~= 'table' then
+    if not allowRequest(src, 'webrtc') then
+        WailsSessionSecurityPrivate.disconnectClientSession(
+            src,
+            '[WailsAC]\nWebRTC signaling rate exceeded.\nPlease reconnect.'
+        )
+        return
+    end
+    if not WailsSessionSecurityPrivate.hasOnlyTableKeys(
+        body,
+        { eventType = true, data = true }
+    ) or type(body.eventType) ~= 'string'
+        or #body.eventType > 64
+        or type(body.data) ~= 'table'
+    then
         logDev('webrtc: invalid decrypted client payload')
         return
     end
     local eventType = body.eventType
     local data = body.data
-    if type(data.streamId) ~= 'string' or #data.streamId > 128 then
+    local stream, playerState =
+        WailsSessionSecurityPrivate.requireWebrtcStream(src, data.streamId)
+    if not stream then
         logDev(('webrtc: bad client event payload (%s)'):format(tostring(eventType)))
         return
     end
 
     if eventType == 'heartbeat_probe_health' then
+        if stream.phase == 'closing' then return end
         handleHeartbeatWebrtcProbeHealth(src, data)
         return
     end
+    if not WailsSessionSecurityPrivate.validWebrtcClientEvent(eventType, data) then
+        logDev(('webrtc: rejected invalid or unsupported client event (%s)'):format(
+            tostring(eventType)
+        ))
+        return
+    end
+    if stream.phase == 'closing'
+        and eventType ~= 'stream_stopped'
+        and eventType ~= 'stream_error'
+    then
+        logDev(('webrtc: rejected non-terminal event for closing stream %s'):format(
+            tostring(data.streamId)
+        ))
+        return
+    end
+    if stream.phase == 'signaling' then stream.lastSeenAt = GetGameTimer() end
 
-    local payload = json.encode({
+    local payloadOk, payload = pcall(json.encode, {
         eventType = eventType,
         streamId = data.streamId,
         data = data,
     })
+    if not payloadOk or type(payload) ~= 'string' or #payload > 128 * 1024 then
+        logDev(('webrtc: failed to encode bounded client event (%s)'):format(tostring(eventType)))
+        return
+    end
 
-    local result = callIngress(
-        function(payloadJson, requestId)
-            ingress():wailsSyncWebrtcEvent(payloadJson, requestId)
-        end,
-        10000,
-        payload
-    )
-
-    if not result.ok then
-        logDev(('failed to relay WebRTC client event (%s): %s'):format(tostring(eventType), tostring(result.error or 'unknown error')))
+    local queued = WailsSessionSecurityPrivate.enqueueWebrtcEvent(src, playerState, {
+        eventType = eventType,
+        streamId = data.streamId,
+        payload = payload,
+    })
+    if not queued then
+        -- Never silently drop a valid answer/Trickle-ICE burst. A bounded overflow aborts this
+        -- server-issued stream, releases its queue entries and closes the NUI peer.
+        WailsSessionSecurityPrivate.abortWebrtcStream(
+            src,
+            playerState,
+            data.streamId,
+            'bounded signaling queue overflow'
+        )
+        return
+    end
+    if eventType == 'stream_started' then
+        stream.phase = 'active'
+        stream.lastSeenAt = GetGameTimer()
+    end
+    if eventType == 'stream_stopped' or eventType == 'stream_error' then
+        WailsSessionSecurityPrivate.removeWebrtcStream(src, data.streamId)
     end
 end
 secureMessageHandlers.webrtc_client_event = handleSecureWebrtcClientEvent
@@ -4186,13 +7811,22 @@ AddEventHandler('wails:push:player:ban', function(capability, payloadJson)
     local data = decodeJsonTable(payloadJson)
     if not data then return end
 
-    local serverId = tonumber(data.serverId)
-    if not serverId or GetPlayerName(serverId) == nil then
-        logDev('player:ban push for a non-connected server id: ' .. tostring(data and data.serverId))
+    local serverId, targetError = WailsSessionSecurityPrivate.resolveBoundPlayerTarget(data, 'serverId')
+    if not serverId then
+        logDev('player:ban rejected stale target: ' .. tostring(targetError))
         return
     end
 
-    local reason = (type(data.reason) == 'string' and #data.reason > 0) and data.reason or 'Manual ban'
+    if type(data.reason) ~= 'string'
+        or #data.reason < 1
+        or #data.reason > 300
+        or data.reason:find('[%z\r\n]')
+        or data.reason:find('%S') == nil
+    then
+        logDev('player:ban rejected malformed reason')
+        return
+    end
+    local reason = data.reason
     reportAndBanPlayer(serverId, 'Manuell', reason, true)
 end)
 
@@ -4232,6 +7866,9 @@ Wails.NativeWatch = Wails.NativeWatch or {
 
 -- [serverId] = true while a watch session is active for that player.
 Wails.NativeWatch.active = {}
+-- Monotonic per-player control revision. This is sent both in the atomic wails:init envelope and
+-- on live toggles, so a delayed/stale server event cannot re-enable or disable the watcher.
+Wails.NativeWatch.revisions = {}
 -- [serverId] = { [nativeName] = lastReportedValue } — cache of the client's own latest reports,
 -- read by the cross-check loop below.
 Wails.NativeWatch.lastClientValue = {}
@@ -4249,24 +7886,60 @@ Wails.NativeWatch.crossCheckNatives = {
     IsPedSwimming = function(ped) return IsPedSwimming(ped) end,
 }
 
+function Wails.NativeWatch.nextRevision(serverId)
+    local revision = (Wails.NativeWatch.revisions[serverId] or 0) + 1
+    if revision > 1000000000000 then return nil end
+    Wails.NativeWatch.revisions[serverId] = revision
+    return revision
+end
+
+function Wails.NativeWatch.pushState(serverId)
+    local token = sessionTokens[serverId]
+    local revision = Wails.NativeWatch.revisions[serverId]
+    if not token or not revision then return false end
+    TriggerClientEvent(
+        'wails:native-watch:update',
+        serverId,
+        token,
+        revision,
+        Wails.NativeWatch.active[serverId] == true
+    )
+    return true
+end
+
 function Wails.NativeWatch.stop(serverId)
     if Wails.NativeWatch.active[serverId] then
-        sendSecureControl(serverId, 'native_watch_set_enabled', { enabled = false })
+        Wails.NativeWatch.active[serverId] = nil
+        if not Wails.NativeWatch.nextRevision(serverId) or not Wails.NativeWatch.pushState(serverId) then
+            local state = transportWatch[serverId]
+            if state then state.banning = true end
+            if GetPlayerName(serverId) ~= nil then
+                DropPlayer(serverId, '[WailsAC]\nNative-watch control synchronization failed.\nPlease reconnect.')
+            end
+        end
     end
-    Wails.NativeWatch.active[serverId] = nil
     Wails.NativeWatch.lastClientValue[serverId] = nil
     Wails.NativeWatch.mismatchSince[serverId] = nil
     Wails.NativeWatch.mismatchReported[serverId] = nil
 end
 
 function Wails.NativeWatch.start(serverId)
-    if not sendSecureControl(serverId, 'native_watch_set_enabled', { enabled = true }) then
+    local state = transportWatch[serverId]
+    if not sessionTokens[serverId] or not state or not state.ready or state.banning then
         return false
     end
+    if Wails.NativeWatch.active[serverId] then return Wails.NativeWatch.pushState(serverId) end
     Wails.NativeWatch.active[serverId] = true
     Wails.NativeWatch.lastClientValue[serverId] = {}
     Wails.NativeWatch.mismatchSince[serverId] = {}
     Wails.NativeWatch.mismatchReported[serverId] = {}
+    if not Wails.NativeWatch.nextRevision(serverId) or not Wails.NativeWatch.pushState(serverId) then
+        Wails.NativeWatch.active[serverId] = nil
+        Wails.NativeWatch.lastClientValue[serverId] = nil
+        Wails.NativeWatch.mismatchSince[serverId] = nil
+        Wails.NativeWatch.mismatchReported[serverId] = nil
+        return false
+    end
     return true
 end
 
@@ -4316,14 +7989,17 @@ AddEventHandler('wails:push:player:watchNatives', function(capability, payloadJs
     local data = decodeJsonTable(payloadJson)
     if not data then return end
 
-    local serverId = tonumber(data.serverId)
-    if not serverId then return end
+    local serverId, targetError = WailsSessionSecurityPrivate.resolveBoundPlayerTarget(data, 'serverId')
+    if not serverId then
+        logDev('watchNatives: rejected stale target: ' .. tostring(targetError))
+        return
+    end
+    if type(data.enabled) ~= 'boolean' then
+        logDev('watchNatives: rejected malformed enabled flag')
+        return
+    end
 
     if data.enabled then
-        if GetPlayerName(serverId) == nil then
-            logDev('watchNatives: target not connected: ' .. tostring(serverId))
-            return
-        end
         if Wails.NativeWatch.start(serverId) then
             logDev('watchNatives: started for ' .. tostring(serverId))
         else
@@ -4368,7 +8044,9 @@ end
 secureMessageHandlers.native_watch = Wails.NativeWatch.handleSecure
 
 AddEventHandler('playerDropped', function()
-    Wails.NativeWatch.stop(source)
+    local src = source
+    Wails.NativeWatch.stop(src)
+    Wails.NativeWatch.revisions[src] = nil
 end)
 
 -- Server-authoritative cross-check loop: compares the watched client's latest self-reported value
@@ -4394,7 +8072,10 @@ CreateThread(function()
                                 if not Wails.NativeWatch.mismatchSince[serverId][nativeName] then
                                     Wails.NativeWatch.mismatchSince[serverId][nativeName] = now
                                 elseif not (Wails.NativeWatch.mismatchReported[serverId] and Wails.NativeWatch.mismatchReported[serverId][nativeName]) then
-                                    if (now - Wails.NativeWatch.mismatchSince[serverId][nativeName]) >= Wails.NativeWatch.MISMATCH_THRESHOLD_MS then
+                                    if WailsSessionSecurityPrivate.timerElapsed(
+                                        now,
+                                        Wails.NativeWatch.mismatchSince[serverId][nativeName]
+                                    ) >= Wails.NativeWatch.MISMATCH_THRESHOLD_MS then
                                         Wails.NativeWatch.mismatchReported[serverId] = Wails.NativeWatch.mismatchReported[serverId] or {}
                                         Wails.NativeWatch.mismatchReported[serverId][nativeName] = true
                                         -- native-watch test print, silenced 2026-07-23 (was already DEV-gated via logDev)
@@ -4438,7 +8119,13 @@ end -- native-watch scope
 AddEventHandler('wails:push:console:execute', function(capability, payloadJson)
     if not guardInternalEvent(capability, 'wails:push:console:execute') then return end
     local data = decodeJsonTable(payloadJson)
-    if not data or type(data.command) ~= 'string' then
+    if not data
+        or type(data.command) ~= 'string'
+        or #data.command < 1
+        or #data.command > 1024
+        or data.command:find('[%z\r\n]')
+        or data.command:find('%S') == nil
+    then
         logDev('console: bad execute payload')
         return
     end

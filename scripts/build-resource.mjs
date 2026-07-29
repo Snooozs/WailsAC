@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // Build tooling ONLY — no resource runtime/detection logic lives here.
 //
-// Produces a deploy-ready copy of the Wails/ FiveM resource in dist/Wails/.
+// Produces a production-staged copy of Wails/ in dist/Wails/. It is NOT deploy-ready until both
+// Lua chunks have been replaced by their manually generated Luraph outputs (see checklist below).
 //
 //   node scripts/build-resource.mjs          -> prod build (obfuscates all resource JS, default)
 //   node scripts/build-resource.mjs --prod   -> same, explicit
@@ -29,6 +30,8 @@
 import { fileURLToPath } from "node:url";
 import path from "node:path";
 import fs from "node:fs";
+import { builtinModules } from "node:module";
+import { build as esbuild } from "esbuild";
 import JsConfuser from "js-confuser";
 
 const __filename = fileURLToPath(import.meta.url);
@@ -37,6 +40,8 @@ const REPO_ROOT = path.resolve(__dirname, "..");
 
 const SRC_DIR = path.join(REPO_ROOT, "Wails");
 const OUT_DIR = path.join(REPO_ROOT, "dist", "Wails");
+const WS_PACKAGE_DIR = path.join(REPO_ROOT, "node_modules", "ws");
+const SERVER_BUNDLE_INPUT_SUFFIX = ".wails-build-input.cjs";
 
 const SERVER_JS_RELS = [
   path.join("stuff", "server", "ingress.js"),
@@ -48,6 +53,18 @@ const LURAPH_FILES_REL = [
   path.join("stuff", "client", "client.lua"),
   path.join("stuff", "server", "server.lua"),
 ];
+const RUNTIME_STATE_RELS = new Set([
+  path.normalize(path.join("stuff", "server", ".offline-ban-spool.json")),
+  path.normalize(path.join("stuff", "server", ".offline-ban-spool.a.json")),
+  path.normalize(path.join("stuff", "server", ".offline-ban-spool.b.json")),
+  path.normalize(path.join("stuff", "server", ".offline-ban-spool.fault")),
+]);
+
+function shouldCopyResourceEntry(sourcePath) {
+  const relativePath = path.normalize(path.relative(SRC_DIR, sourcePath));
+  return !RUNTIME_STATE_RELS.has(relativePath)
+    && !relativePath.endsWith(".wails-update-stage");
+}
 
 function parseMode(argv) {
   const hasDev = argv.includes("--dev");
@@ -101,11 +118,94 @@ const JS_CONFUSER_BROWSER_OPTIONS = {
   minify: true,
 };
 
+const NODE_BUILTINS = new Set(
+  builtinModules.flatMap((name) => [name, name.replace(/^node:/, ""), `node:${name.replace(/^node:/, "")}`]),
+);
+
+async function bundleServerRuntime() {
+  const wsManifestPath = path.join(WS_PACKAGE_DIR, "package.json");
+  const wsLicensePath = path.join(WS_PACKAGE_DIR, "LICENSE");
+  if (!fs.existsSync(wsManifestPath) || !fs.existsSync(wsLicensePath)) {
+    throw new Error("Locked ws build dependency is incomplete. Run npm ci before building.");
+  }
+  const wsManifest = JSON.parse(fs.readFileSync(wsManifestPath, "utf8"));
+  if (wsManifest.name !== "ws" || wsManifest.version !== "8.21.0") {
+    throw new Error(`Unexpected ws build dependency: ${wsManifest.name}@${wsManifest.version}`);
+  }
+
+  const targetPath = path.join(OUT_DIR, SERVER_JS_RELS[0]);
+  const bundleInputPath = `${targetPath}${SERVER_BUNDLE_INPUT_SUFFIX}`;
+  const bundleOutputPath = `${targetPath}.wails-build-output.js`;
+  fs.copyFileSync(targetPath, bundleInputPath);
+
+  let result;
+  let bundleCompleted = false;
+  try {
+    result = await esbuild({
+      entryPoints: [bundleInputPath],
+      outfile: bundleOutputPath,
+      absWorkingDir: REPO_ROOT,
+      bundle: true,
+      platform: "node",
+      format: "cjs",
+      target: "node22",
+      legalComments: "none",
+      minifySyntax: true,
+      treeShaking: true,
+      metafile: true,
+      logLevel: "silent",
+      // ws conditionally loads native accelerators when present. Those optional packages would
+      // reintroduce an unsigned, separately executable dependency before Lua's integrity preflight.
+      // Pin the pure-JS paths so the final resource has exactly one executable server-JS artifact.
+      define: {
+        "process.env.WS_NO_BUFFER_UTIL": "true",
+        "process.env.WS_NO_UTF_8_VALIDATE": "true",
+      },
+    });
+    bundleCompleted = true;
+  } finally {
+    if (fs.existsSync(bundleInputPath)) fs.rmSync(bundleInputPath);
+    if (!bundleCompleted && fs.existsSync(bundleOutputPath)) fs.rmSync(bundleOutputPath);
+  }
+
+  const bundledInputs = Object.keys(result.metafile.inputs).map((input) => input.replaceAll("\\", "/"));
+  if (!bundledInputs.some((input) => /(?:^|\/)node_modules\/ws\/index\.js$/.test(input))) {
+    throw new Error("Server runtime bundle did not embed the locked ws entrypoint.");
+  }
+
+  const outputMetadata = Object.values(result.metafile.outputs)[0];
+  const unexpectedExternal = outputMetadata.imports.find(
+    (entry) => entry.external && !NODE_BUILTINS.has(entry.path),
+  );
+  if (unexpectedExternal) {
+    throw new Error(`Unsigned external server runtime dependency remained: ${unexpectedExternal.path}`);
+  }
+
+  const bundledSource = fs.readFileSync(bundleOutputPath, "utf8");
+  if (/\brequire\s*\(\s*["'](?:ws|bufferutil|utf-8-validate)["']\s*\)/.test(bundledSource)) {
+    fs.rmSync(bundleOutputPath);
+    throw new Error("Server runtime bundle still contains a loose WebSocket dependency.");
+  }
+  fs.renameSync(bundleOutputPath, targetPath);
+
+  const thirdPartyNotice = [
+    "Wails resource - third-party notices",
+    "=====================================",
+    "",
+    `ws ${wsManifest.version}`,
+    "",
+    fs.readFileSync(wsLicensePath, "utf8").trim(),
+    "",
+  ].join("\n");
+  fs.writeFileSync(path.join(OUT_DIR, "THIRD-PARTY-NOTICES.txt"), thirdPartyNotice, "utf8");
+}
+
 const OBFUSCATION_TODO_TEXT = `Wails resource — manual Luraph obfuscation checklist
 =====================================================
 
-ingress.js and ui.js (which now also contains the secure-transport browser runtime) in this
-dist/ folder have ALREADY been obfuscated automatically (js-confuser).
+ingress.js (including its bundled, pure-JS ws runtime) and ui.js (which now also contains the
+secure-transport browser runtime) in this dist/ folder have ALREADY been obfuscated automatically
+(js-confuser).
 
 The two Lua files below are still the VERBATIM source copies. Luraph is a paid web-based
 service (no local API key configured for this build), so obfuscating them is a manual step:
@@ -137,7 +237,13 @@ async function main() {
 
   fs.rmSync(OUT_DIR, { recursive: true, force: true });
   fs.mkdirSync(path.dirname(OUT_DIR), { recursive: true });
-  fs.cpSync(SRC_DIR, OUT_DIR, { recursive: true });
+  // Runtime ban-spool state belongs to one concrete FXServer installation. Never bake a local
+  // pending-ban queue or its fail-closed fault marker into a distributable resource bundle.
+  fs.cpSync(SRC_DIR, OUT_DIR, { recursive: true, filter: shouldCopyResourceEntry });
+  // The WebSocket implementation must execute before Lua can ask the Panel for an integrity
+  // verdict. Therefore it cannot remain a separately mutable node_modules tree. Embed the exact
+  // lockfile-resolved ws implementation into the single ingress.js artifact in every build mode.
+  await bundleServerRuntime();
 
   const fileCount = countFiles(OUT_DIR);
 
@@ -149,7 +255,8 @@ async function main() {
     console.log(`Source:  ${SRC_DIR}`);
     console.log(`Output:  ${OUT_DIR}`);
     console.log(`Files copied: ${fileCount}`);
-    console.log(`resource JS obfuscated: no (dev mode copies everything verbatim)`);
+    console.log("ingress.js runtime bundled: yes (ws embedded; no runtime node_modules)");
+    console.log("resource JS obfuscated: no (dev mode)");
     console.log("=".repeat(70));
     return;
   }
@@ -177,7 +284,7 @@ async function main() {
   console.log(`Source:  ${SRC_DIR}`);
   console.log(`Output:  ${OUT_DIR}`);
   console.log(`Files copied: ${fileCount}`);
-  console.log(`ingress.js obfuscated: yes (js-confuser, target=node)`);
+  console.log("ingress.js bundled + obfuscated: yes (ws embedded, js-confuser target=node)");
   console.log(`ui.js (incl. secure-transport runtime) obfuscated: yes (js-confuser, target=browser)`);
   console.log("");
   console.log("!".repeat(70));

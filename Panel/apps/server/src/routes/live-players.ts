@@ -1,8 +1,12 @@
 import { Router } from "express";
 import { z } from "zod";
 import Redis from "ioredis";
-import { getLicenseForPermission, getOwnedLicense } from "../lib/license-access.js";
-import { publishDownstreamEvent } from "../realtime/hub.js";
+import { getLicenseForPermission } from "../lib/license-access.js";
+import {
+  matchesLivePlayerTarget,
+  resolveLivePlayerTarget,
+} from "../lib/live-player-target.js";
+import { publishDownstreamEventRequired } from "../realtime/hub.js";
 
 const REDIS_URL = process.env.REDIS_URL ?? "redis://localhost:56379";
 const redis = new Redis(REDIS_URL);
@@ -13,14 +17,23 @@ export const livePlayersRouter = Router();
  *  literal template here rather than a shared import since the two apps don't share runtime
  *  code, only the `packages/types` wire shape. */
 livePlayersRouter.get("/licenses/:id/live-players", async (req, res) => {
-  const license = await getOwnedLicense(req.params.id, req.user!);
+  const license = await getLicenseForPermission(
+    req.params.id,
+    req.user!,
+    "PLAYERS_LOOKUP"
+  );
   if (!license) return res.status(404).json({ error: "not_found" });
 
   const raw = await redis.get(`license:${license.id}:live-players`);
   res.json(raw ? JSON.parse(raw) : []);
 });
 
-const banLivePlayerSchema = z.object({ reason: z.string().trim().min(1).max(300) });
+const banLivePlayerSchema = z.object({
+  reason: z.string().trim().min(1).max(300),
+  playerLicense: z.string().min(1).max(256),
+  connectionEpoch: z.number().int().min(1).max(Number.MAX_SAFE_INTEGER),
+  resourceBootId: z.string().regex(/^[a-f0-9]{64}$/),
+}).strict();
 
 /**
  * Bans a currently-connected player straight off the live list — same downstream channel
@@ -35,11 +48,38 @@ livePlayersRouter.post("/licenses/:id/live-players/:serverId/ban", async (req, r
   if (!license) return res.status(404).json({ error: "not_found" });
 
   const serverId = Number(req.params.serverId);
-  if (!Number.isInteger(serverId) || serverId < 0) return res.status(400).json({ error: "invalid_server_id" });
+  if (!Number.isInteger(serverId) || serverId < 1 || serverId > 65_535) {
+    return res.status(400).json({ error: "invalid_server_id" });
+  }
 
   const parsed = banLivePlayerSchema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: "invalid_body" });
 
-  publishDownstreamEvent(license.id, { type: "player:ban", serverId, reason: parsed.data.reason });
+  const target = await resolveLivePlayerTarget(license.id, serverId);
+  if (
+    !target
+    || !matchesLivePlayerTarget(target, {
+      playerId: serverId,
+      playerLicense: parsed.data.playerLicense,
+      connectionEpoch: parsed.data.connectionEpoch,
+      resourceBootId: parsed.data.resourceBootId,
+    })
+  ) {
+    return res.status(409).json({ error: "stale_player_target" });
+  }
+
+  try {
+    await publishDownstreamEventRequired(license.id, {
+      type: "player:ban",
+      serverId: target.playerId,
+      playerLicense: target.playerLicense,
+      connectionEpoch: target.connectionEpoch,
+      resourceBootId: target.resourceBootId,
+      reason: parsed.data.reason,
+    });
+  } catch (error) {
+    console.error(`Failed to dispatch live ban for ${license.id}/${target.playerId}`, error);
+    return res.status(503).json({ error: "downstream_unavailable" });
+  }
   res.json({ ok: true });
 });

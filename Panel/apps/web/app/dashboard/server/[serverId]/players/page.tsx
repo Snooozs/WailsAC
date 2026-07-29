@@ -56,7 +56,13 @@ function BanLivePlayerDialog({ licenseId, player }: { licenseId: string; player:
 
   const onSubmit = handleSubmit((data) => {
     banLivePlayer.mutate(
-      { serverId: player.id, reason: data.reason.trim() },
+      {
+        serverId: player.id,
+        playerLicense: player.license,
+        connectionEpoch: player.connectionEpoch,
+        resourceBootId: player.resourceBootId,
+        reason: data.reason.trim(),
+      },
       {
         onSuccess: () => {
           toast.success(`${player.name} banned`);
@@ -132,7 +138,13 @@ function NativeWatchToggleButton({
   function handleClick() {
     const nextEnabled = !isWatching;
     toggleNativeWatch.mutate(
-      { serverId: player.id, enabled: nextEnabled },
+      {
+        serverId: player.id,
+        playerLicense: player.license,
+        connectionEpoch: player.connectionEpoch,
+        resourceBootId: player.resourceBootId,
+        enabled: nextEnabled,
+      },
       {
         onSuccess: () => onToggle(nextEnabled),
       }

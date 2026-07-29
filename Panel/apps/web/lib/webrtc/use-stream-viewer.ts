@@ -33,11 +33,14 @@ function log(...args: unknown[]) {
  */
 export function useStreamViewer(
   licenseId: string,
-  playerId: number,
+  target: api.StreamPlayerTarget,
   enabled: boolean,
   preauthorizedStream?: PreauthorizedStream
 ) {
-  const connectionKey = enabled ? `${licenseId}:${playerId}` : "disabled";
+  const { playerId, playerLicense, connectionEpoch, resourceBootId } = target;
+  const connectionKey = enabled
+    ? `${licenseId}:${playerId}:${playerLicense}:${connectionEpoch}:${resourceBootId}`
+    : "disabled";
   const [streamState, setStreamState] = useState<{ key: string; stream: MediaStream | null }>({
     key: connectionKey,
     stream: null,
@@ -97,7 +100,13 @@ export function useStreamViewer(
         // Normal multistream cards request their own stream. The heartbeat-recovery component has
         // already atomically claimed a server-issued probe, so it must use exactly that stream id
         // rather than issuing a second unrelated request.
-        const { streamId, iceServers } = preauthorizedStream ?? (await api.requestStream(licenseId, playerId));
+        const { streamId, iceServers } = preauthorizedStream
+          ?? (await api.requestStream(licenseId, {
+            playerId,
+            playerLicense,
+            connectionEpoch,
+            resourceBootId,
+          }));
         if (cancelled) return;
         streamIdRef.current = streamId;
         log("requested stream", streamId, "iceServers:", iceServers);
@@ -128,7 +137,7 @@ export function useStreamViewer(
         pc.onicecandidate = (event) => {
           if (event.candidate) {
             log("local ICE candidate:", event.candidate.candidate);
-            api.sendStreamIceCandidate(licenseId, playerId, streamId, event.candidate.toJSON()).catch((err) =>
+            api.sendStreamIceCandidate(licenseId, streamId, event.candidate.toJSON()).catch((err) =>
               console.warn("[Wails/stream-viewer] Failed to send ICE candidate:", err)
             );
           } else {
@@ -139,7 +148,7 @@ export function useStreamViewer(
         const offer = await pc.createOffer();
         await pc.setLocalDescription(offer);
         log("local description (offer) set, sending to FiveM");
-        await api.sendStreamOffer(licenseId, playerId, streamId, { type: offer.type, sdp: offer.sdp! });
+        await api.sendStreamOffer(licenseId, streamId, { type: offer.type, sdp: offer.sdp! });
       } catch (err) {
         console.error("[Wails/stream-viewer] Failed to start stream:", err);
         if (!cancelled) setCurrentStatus("error");
@@ -155,14 +164,23 @@ export function useStreamViewer(
       webrtcEvents.removeEventListener("webrtc:stream_stopped", onStreamStopped);
 
       if (streamIdRef.current) {
-        api.stopStream(licenseId, playerId, streamIdRef.current).catch(() => {});
+        api.stopStream(licenseId, streamIdRef.current).catch(() => {});
       }
       pcRef.current?.close();
       pcRef.current = null;
       streamIdRef.current = null;
       setCurrentStream(null);
     };
-  }, [licenseId, playerId, enabled, connectionKey, preauthorizedStream?.streamId]);
+  }, [
+    licenseId,
+    playerId,
+    playerLicense,
+    connectionEpoch,
+    resourceBootId,
+    enabled,
+    connectionKey,
+    preauthorizedStream,
+  ]);
 
   return { stream, status };
 }

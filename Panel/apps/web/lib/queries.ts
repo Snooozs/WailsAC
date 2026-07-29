@@ -112,7 +112,13 @@ export function useLivePlayers(licenseId: string) {
 export function useBanLivePlayer(licenseId: string) {
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: (input: { serverId: number; reason: string }) =>
+    mutationFn: (input: {
+      serverId: number;
+      playerLicense: string;
+      connectionEpoch: number;
+      resourceBootId: string;
+      reason: string;
+    }) =>
       api.banLivePlayer({ licenseId, ...input }),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ["bans", licenseId] });
@@ -126,7 +132,13 @@ export function useBanLivePlayer(licenseId: string) {
 // redundant. Errors do need one since the toggle button gives no other feedback on failure.
 export function useToggleNativeWatch(licenseId: string) {
   return useMutation({
-    mutationFn: (input: { serverId: number; enabled: boolean }) =>
+    mutationFn: (input: {
+      serverId: number;
+      playerLicense: string;
+      connectionEpoch: number;
+      resourceBootId: string;
+      enabled: boolean;
+    }) =>
       api.toggleNativeWatch({ licenseId, ...input }),
     onError: () => toast.error("Could not toggle native watcher"),
   });

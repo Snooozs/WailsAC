@@ -157,14 +157,14 @@ Panel/
     neues `stuff/shared/config.lua` (oder Äquivalent) ohne Rückfrage wieder einführen.
   - **Standing rule: nach JEDER Änderung an `Wails/` sofort nach
     `C:\Users\Admin\Desktop\FVM\txData\FiveMBasicServerCFXDefault_52D040.base\resources\Wails\`
-    synchen** (`fxmanifest.lua` + `stuff/`, z.B. `cp -r Wails/{fxmanifest.lua,stuff}
-    ".../resources/Wails/"`), nicht erst wenn explizit danach gefragt wird — der Ordner dort ist
-    eine reine Kopie, kein Symlink, sonst testet der User versehentlich einen veralteten Stand.
-    Server selbst nicht neu starten/refreshen (bleibt Sache des Users), nur die Dateien
-    bereitstellen und sagen was er ausführen soll.
-    offene Frage, ob FiveMs eingebettete Node-Runtime das globale `WebSocket` (Standard seit
-    Node 22) hat; falls `WebSocket is not defined` im Server-Log auftaucht, braucht
-    `stuff/server/ingress.js` einen handgerollten WS-Client über `net`/`tls`/`crypto` statt.
+    synchen**, aber nicht mehr den rohen `Wails/`-Baum: zuerst `npm run build:resource:dev`
+    ausführen und dann `dist/Wails/` kopieren. Auch der Dev-Build lässt Lua/UI lesbar, bettet aber
+    bereits die gelockte `ws`-Runtime in `ingress.js` ein; eine lose `node_modules/ws`-Kopie würde
+    vor dem Lua-Integritäts-Preflight ausführbaren, nicht mitgemessenen Code laden. Der Zielordner
+    ist eine reine Kopie, kein Symlink, sonst testet der User versehentlich einen veralteten Stand.
+    Im kopierten lokalen Testserver danach den dort bewusst deaktivierten Auto-Update-Schalter
+    erneut deaktivieren. Server selbst nicht neu starten/refreshen (bleibt Sache des Users), nur
+    die Dateien bereitstellen und sagen, was er ausführen soll.
   - **Bekannter Bug in FXServers Lua↔JS-Bridge (gefunden 2026-07-12 beim ersten echten Testlauf,
     zweite/finale Erkenntnis nach weiterem Testen):** ursprünglich dachten wir, nur rejectete
     JS-Promises würden von `Citizen.Await()` verschluckt (kommt als `nil` zurück statt als
@@ -462,11 +462,11 @@ KEINE Vertrauensgrenze – der Client kennt sein eigenes Token). Die Härtung si
 - **detectionType-Validierung dynamisch, nicht hardcodiert.** Ein gemeldeter Typ gilt als bekannt,
   wenn er in der **vom Panel gelieferten** `detectionConfig` steht (dieselbe Config, die per
   `wails:init` an den Client geht) – KEINE zweite hartcodierte Kopie der Toggle-Liste mehr, die
-  driften und einen neuen Panel-Typ zum False-Positive-Ban machen würde. Unbekannter Typ mit
-  gültigem Token = gefälschtes Protokoll → `AntiCheatTamper`-Ban. **Ausnahme:** ist `detectionConfig`
-  noch leer (vor dem ersten `connect()`), wird NICHT gebannt (kein False-Positive im Startfenster).
+  driften und einen neuen Panel-Typ zum False-Positive-Ban machen würde. Ein unbekannter oder in
+  dieser Revision deaktivierter Typ ersetzt die gemischte/kaputte Session per Reconnect; er ist
+  allein kein `AntiCheatTamper`-Ban-Witness.
 - **Rate-Limiting pro Event-Klasse.** `allowRequest(src, class)` nutzt getrennte Token-Buckets
-  (`detection`: 12/10s, `webrtc`: 60/10s), damit ein WebRTC-Signaling-Burst (Trickle-ICE) keine
+  (`detection`: 12/10s, `webrtc`: 32/10s), damit ein WebRTC-Signaling-Burst (Trickle-ICE) keine
   Detection-Reports aushungert und umgekehrt. Ein voller Window refillt auf `burst` (keine
   fraktionale Akkumulation).
 - **Tamper-/Bootstrap-Signale sind unverwerfbar.** `wails:bootstrapCompromised` und
@@ -642,11 +642,14 @@ KEINE Vertrauensgrenze – der Client kennt sein eigenes Token). Die Härtung si
   Server→Client-Bootstrap. Heartbeat-Challenges, Evidence-Capture, WebRTC-Steuerung und Native-Watch
   laufen als Message-Kinds im AES-GCM-Control-Frame; die früheren statischen Clientevents sind nicht
   mehr registriert.
-- **Integritäts-Rollout ist versionsabhängig.** Das Ingress prüft bei 0.1.x weiterhin die drei
-  Legacy-Dateien, ab 0.2.0 jedoch zusätzlich `client.lua` und `web/ui.js` (enthält seit 2026-07-22
-  auch den vormals separaten Secure-Transport-Code). Dadurch werden bestehende Installationen beim
-  Panel-Rollout nicht falsch gesperrt, während der neue Transport vollständig Teil des signierten
-  Bundles ist.
+- **Integrität akzeptiert nur noch die neueste aktive gebündelte Version (Stand 2026-07-29).**
+  Der vom Resource-Client gemeldete Versionsstring wählt nie selbst eine ältere Referenz aus.
+  Bekannte ältere Releases erhalten `UPDATE_REQUIRED`, eine fehlende aktuelle Bundle-Referenz
+  erhält `REFERENCE_MISSING`; beides hält das Protection-Gate geschlossen, ohne die Lizenz
+  fälschlich zu blacklisten. Unbekannte Versionen und echte Dateiabweichungen bleiben
+  Anti-Crack-Signale. Die Pfad-Allowlist hängt weiterhin von der serverseitig ausgewählten
+  aktuellen Referenz ab: 0.1.x prüft die drei Legacy-Dateien, ab 0.2.0 zusätzlich `client.lua`
+  und `web/ui.js`.
 - **Regressionstests:** `npm run test:security` parst beide Lua-Chunks und fixiert die Security-
   Verträge; `npm run test:transport` prüft echte WebCrypto↔Node-AES-GCM-Roundtrips, Auth-Tag-
   Manipulation, Replay-Fenster und simulierte CFX-Carrier-Bindings. Der loopback-gesicherte
@@ -662,6 +665,68 @@ KEINE Vertrauensgrenze – der Client kennt sein eigenes Token). Die Härtung si
   erzwingt inzwischen strukturell die Signatur `publishLicenseEvent(licenseId, type, data)` und
   baut den Envelope selbst; ein künftiger Handler kann client-kontrollierte Daten dadurch nicht
   mehr in den Routing-Slot spreaden.
+
+## Security-Härtung 2026-07-29
+
+- **Heartbeat-Protokoll v9:** Der Client beantwortet serverseitige Challenges mit einem strikt
+  geformten, positionsgebundenen Poly1305-Tag. Die 320 Schlüsselpositionen werden gebatcht
+  übertragen; Sequenz-, Replay-, Sprung- und Wrap-Grenzen werden serverseitig geprüft. Der
+  authentifizierte Payload führt zusätzlich Thread-Pulse, Tamper-Latch, Detection-Report-Witness,
+  Native-Watch- und Config-Witness zusammen. Ein formal ungültiges Paket wird verworfen und öffnet
+  keinen alternativen Legacy-Pfad.
+- **Transport- und Heartbeat-Sessionbindung:** Heartbeat v9 MACt Token, AES-Transport-Session-ID
+  und -Epoch gemeinsam mit allen bisherigen Witnesses. Unbekannte alte Sessions werden vor dem
+  Rate-Bucket still verworfen. Auch `transportInitFailed`, `clientProtocolFailure` und
+  `scriptError` muessen exakt an dieses Tupel gebunden sein; Scriptfehler sind Runtime-Faults mit
+  Isolation/Reconnect und niemals selbst ein permanenter Ban.
+- **Transportfehler sind keine Ban-Evidenz:** Auch nach erfolgreichem AES-GCM-Auth beweist ein
+  falscher Message-Typ, Body, Format oder Groessenlimit nur eine kaputte/gemischte Runtime-Session.
+  Diese Faelle isolieren und reconnecten ausschliesslich. Dauerhafte `AntiCheatTamper`-Bans duerfen
+  nur aus separat validierten Tamper-Witnesses entstehen.
+- **Restart-feste Downstream-Ziele:** Jeder Live-Player traegt neben `playerLicense` und
+  `connectionEpoch` eine zufaellige 64-Hex-`resourceBootId`. Panel, Redis und FXServer muessen das
+  vollstaendige Tupel bei Ban-, Native-Watch-, WebRTC- und Probe-Pushes exakt zurueckbinden.
+- **WebRTC-/Evidence-Backpressure:** Client-WebRTC akzeptiert nur serverseitig ausgestellte UUID-
+  Stream-IDs und eine explizite Event-Allowlist; pro Spieler gelten vier aktive Streams, eine
+  geordnete Queue mit maximal 32 Events/1 MiB, genau ein Ingress-Await und ein eigener Rate-Bucket.
+  Aktive Streams verfallen nicht durch reine Signaling-Inaktivitaet; alte Signaling-/Closing-Leases
+  werden erst nach einem verschluesselten Stop freigegeben. Evidence erlaubt maximal vier globale
+  Captures, 1 MiB/512 geordnete Chunks und bricht bei WebSocket-`bufferedAmount`/Byte-Budget
+  best-effort ab. Eine zweite Capture darf den ersten Promise-/Window-Slot nie ueberschreiben; der
+  Basis-Ban ist davor bereits A/B-durable.
+- **Ingress-ACK-Reserve und Persistenz:** Nichtkritische Requests duerfen nur 104 der 128 globalen
+  ACK-Slots belegen; 24 bleiben kritischen Heartbeat/Ban/Policy/Integrity/Update/Finalize-Aufrufen
+  reserviert. Der Record-Loss-Fault-Marker gilt erst nach byte-exaktem Readback als geschrieben;
+  eine vorhandene Nullbyte-/Leerdatei ist beim Neustart ein harter Fault statt „kein Marker“; die
+  A/B-Spool bleibt die versionierte Last-Good-Kette.
+- **Anti-Unisolated Thread-Enrollment:** Nur der private Scheduler-Wrapper trägt Coroutines in
+  `Trusted.WailsCoroutines` ein. Nachdem am absoluten Ende des fusionierten Chunks alle statischen
+  Wails-Threads angelegt wurden, werden `CreateThread`, `Citizen.CreateThread` und die öffentliche
+  Native-View synchron auf einen Deny-Wrapper gesetzt. Der frühere verzögerte `Wait(0)`-Lock war
+  ein reales Scheduler-Race: ein bereits laufender Executor-Thread konnte in diesem Fenster ein
+  eigenes Kind als Wails-Thread enrollen. Ein vor Bootstrap gespeicherter Raw-Scheduler kann danach
+  weiterhin einen fremden Thread starten, ihn aber nicht in die private Registry eintragen.
+- **Versionierte Policy-Snapshots:** `License.policyRevision` steigt atomar mit jeder Änderung an
+  Configuration, Runtime-Settings oder Gameplay-Proof. Redis ist nur ein Wake-up-Hinweis; Ingress
+  lädt immer einen vollständigen Snapshot aus Postgres. Jede Heartbeat-Antwort trägt ebenfalls den
+  DB-Stand. Lua akzeptiert nur monotone Revisionen, schließt bei Lücken das Gate und reconciled über
+  `getPolicy`; verzögerte oder verlorene Publishes können keinen alten Mischzustand aktivieren.
+- **Ban-Admission und Offline-Reconciliation:** Lokale Ban-Entscheidungen werden in einer
+  begrenzten, atomar geschriebenen Offline-Spool persistiert. Nach Reconnect bleibt Admission
+  geschlossen, bis ein autoritativer Ban-Snapshot geladen, die Queue erfolgreich ausgespielt und
+  Socket-Epoch sowie Cache-Mutationsrevision erneut geprüft wurden. Ein alter Async-Refresh kann
+  dadurch weder einen neuen Socket noch einen gleichzeitig entstandenen lokalen Ban überschreiben.
+- **WebSocket-/Session-Grenze:** Session-Tokens sind 64-stellige Hex-Werte und werden mit Redis
+  `GETDEL` atomar genau einmal verbraucht. Ingress begrenzt Frame-Größe und Rate, validiert
+  Envelopes strikt und bindet ACKs/Pushes an exakt den authentifizierten Socket-Versuch.
+  Downstream-Pushes bleiben bis zur bestätigten Lua-Initialisierung gepuffert; Lizenzstatus und
+  IP-Pin werden während der Session erneut geprüft.
+- **Unvermeidbare Client-Grenze:** Diese Maßnahmen erkennen und erschweren Manipulationen innerhalb
+  der Lua-Resource, beweisen aber nicht, dass ein vollständig kontrollierter Client-Prozess den
+  Chunk unverändert ausführt. Ein vor dem Bootstrap gespeicherter Raw-Scheduler, ein Hook unterhalb
+  der Lua-VM oder vollständige Prozesskontrolle kann rein clientseitig nicht mathematisch
+  ausgeschlossen werden. Ban-/Admission-Persistenz und OneSync-Lesewege bleiben deshalb
+  serverautoritativ; Client-Witnesses sind zusätzliche Evidenz, keine alleinige Vertrauenswurzel.
 
 ## Ban-/Log-Detail nur für Panel-Admins (Stand 2026-07-22, von Claude)
 
@@ -719,10 +784,26 @@ deployed/getestet.
 
 - Lua wird mit **Luraph** obfuskiert, JS mit **js-confuser** – beides immer vor Deploy/Test
   anwenden.
-- `npm run build:resource` obfuskiert beide JS-Runtimes (`ingress.js`, `ui.js` – enthält seit
-  2026-07-22 auch den Secure-Transport-Browser-Code, vorher eine eigene `secure-transport.js`) in
-  `dist/Wails`; die zwei Lua-Chunks bleiben für den manuellen Luraph-Schritt markiert. `npm run
-  build:resource:dev` kopiert bewusst ohne Obfuskation.
+- `npm run build:resource` bettet zuerst die exakt gelockte Pure-JS-Implementierung von `ws`
+  per esbuild direkt in `ingress.js` ein und obfuskiert danach beide JS-Runtimes (`ingress.js`,
+  `ui.js` – enthält seit 2026-07-22 auch den Secure-Transport-Browser-Code, vorher eine eigene
+  `secure-transport.js`) in `dist/Wails`; die zwei Lua-Chunks bleiben für den manuellen
+  Luraph-Schritt markiert. Optionale lose `bufferutil`/`utf-8-validate`-Module sind im Bundle
+  fest deaktiviert und der Build bricht ab, falls irgendeine andere externe Nicht-Node-
+  Runtime-Abhängigkeit übrig bleibt. Das Auslieferungsartefakt enthält deshalb bewusst kein
+  ausführbares `node_modules` neben `ingress.js`; die MIT-Attribution bleibt separat in
+  `THIRD-PARTY-NOTICES.txt` erhalten. `npm run build:resource:dev` bündelt denselben Runtime-Code,
+  lässt ihn aber bewusst unobfuskiert.
+- Der Boot-Updater aktiviert ein signiertes Bundle in zwei Phasen: exakte Snapshots der aktiven
+  Dateien, bytegenau gelesene `*.wails-update-stage`-Siblings, danach einzeln byteverifizierte
+  Aktivierung mit Rückwärts-Rollback bei jedem Fehler und abschließender Vollsatz-Prüfung.
+  `fxmanifest.lua` (und damit die sichtbare Zielversion) wird absichtlich zuletzt geschrieben,
+  damit ein Host-Abbruch vor dem Commit beim nächsten Boot erneut ein Update anfordert. Die
+  Stage-Dateien sind nicht ausführbar und werden weder committed noch in `dist/` kopiert.
+- Der serverseitige Release-Integritätsbericht umfasst den vollständigen ausführbaren/UI-Pfad:
+  `fxmanifest.lua`, beide Lua-Chunks, das bereits gebündelte `ingress.js`, `web/ui.js` und
+  `web/ui.html`. Neue geladene Resource-Dateien dürfen nicht eingeführt werden, ohne sie zugleich
+  in Update-Allowlist, signierten Bundle-Referenz und Integritätsdateiliste aufzunehmen.
 - **Hinweis für Codex:** Nie darauf hinweisen, dass Code "unobfuskiert" sei – das ist im
   Entwicklungsstand erwartet und wird vor Produktivbetrieb automatisch obfuskiert.
 

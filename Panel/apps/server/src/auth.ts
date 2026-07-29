@@ -3,8 +3,9 @@ import { prismaAdapter } from "better-auth/adapters/prisma";
 import { twoFactor } from "better-auth/plugins";
 import { db } from "@wails/database";
 import { hashPassword, verifyPassword } from "@wails/crypto";
+import { getTrustedWebOrigins } from "./lib/trusted-origins.js";
 
-const trustedOrigins = (process.env.WEB_ORIGIN ?? "http://localhost:3000").split(",");
+const trustedOrigins = getTrustedWebOrigins();
 const discordClientId = process.env.DISCORD_CLIENT_ID;
 const discordClientSecret = process.env.DISCORD_CLIENT_SECRET;
 const trustedProxies = (process.env.TRUSTED_PROXY_SUBNET ?? "")

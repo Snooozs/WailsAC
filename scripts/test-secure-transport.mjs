@@ -48,15 +48,32 @@ function loadTransportCore(bindings = {}) {
   const source = fs.readFileSync(transportFile, "utf8");
   const cjsModule = { exports: {} };
   const execute = new Function("require", "module", "exports", "global", "onNet", "emit", "emitNet", source);
-  execute(
-    require,
-    cjsModule,
-    bindings.exports || (() => {}),
-    bindings.global || { WebSocket: function TestWebSocket() {} },
-    bindings.onNet,
-    bindings.emit,
-    bindings.emitNet,
-  );
+  const processListenersBefore = {
+    unhandledRejection: new Set(process.listeners("unhandledRejection")),
+    uncaughtException: new Set(process.listeners("uncaughtException")),
+  };
+  try {
+    execute(
+      require,
+      cjsModule,
+      bindings.exports || (() => {}),
+      bindings.global || { WebSocket: function TestWebSocket() {} },
+      bindings.onNet,
+      bindings.emit,
+      bindings.emitNet,
+    );
+  } finally {
+    // ingress.js intentionally installs process-level fail-closed handlers in FXServer. They must
+    // not swallow assertion failures from this test process (and repeated module loads must not
+    // accumulate listeners), so retain only listeners that predated this isolated load.
+    for (const eventName of ["unhandledRejection", "uncaughtException"]) {
+      for (const listener of process.listeners(eventName)) {
+        if (!processListenersBefore[eventName].has(listener)) {
+          process.removeListener(eventName, listener);
+        }
+      }
+    }
+  }
   return cjsModule.exports;
 }
 
@@ -140,6 +157,77 @@ tamperedObject.c = tamperedBytes.toString("base64");
 const tampered = transport.decryptClientFrame(42, 2, JSON.stringify(tamperedObject));
 assert.equal(tampered.ok, false);
 assert.equal(tampered.error, "auth_failed");
+assert.equal(tampered.authenticated, false);
+
+let rateLimitedEvidence;
+for (let index = 0; index < 5; index += 1) {
+  rateLimitedEvidence = transport.decryptClientFrame(
+    42,
+    0,
+    await clientFrame(
+      "evidence_upload",
+      { captureId: "1-2-3", phase: "chunk", index, data: "YQ==" },
+      0,
+    ),
+  );
+  if (index < 4) assert.equal(rateLimitedEvidence.ok, true);
+}
+assert.equal(rateLimitedEvidence.ok, false);
+assert.equal(rateLimitedEvidence.error, "message_kind_rate_exceeded");
+assert.equal(
+  rateLimitedEvidence.authenticated,
+  false,
+  "a valid but over-budget peer is reconnect-only evidence",
+);
+
+assert.equal(transport.setEvidenceWindow(42, "1-2-3", true), true);
+for (let index = 0; index < 5; index += 1) {
+  const withinCaptureWindow = transport.decryptClientFrame(
+    42,
+    0,
+    await clientFrame(
+      "evidence_upload",
+      { captureId: "1-2-3", phase: "chunk", index, data: "YQ==" },
+      0,
+    ),
+  );
+  assert.equal(withinCaptureWindow.ok, true);
+}
+assert.equal(transport.setEvidenceWindow(42, "9-9-9", false), false);
+assert.equal(session.evidenceWindow.captureId, "1-2-3");
+assert.equal(transport.setEvidenceWindow(42, "1-2-3", false), true);
+assert.equal(session.evidenceWindow, null);
+
+const forgedKind = transport.decryptClientFrame(
+  42,
+  1,
+  await clientFrame("forged_kind", {}, 1),
+);
+assert.equal(forgedKind.ok, false);
+assert.equal(forgedKind.error, "unsupported_message_type");
+assert.equal(forgedKind.authenticated, true);
+
+const oversizedAuthenticatedPlaintext = transport.decryptClientFrame(
+  42,
+  1,
+  await clientFrame("webrtc_client_event", { blob: "x".repeat(121 * 1024) }, 1),
+);
+assert.equal(oversizedAuthenticatedPlaintext.ok, false);
+assert.equal(oversizedAuthenticatedPlaintext.error, "plaintext_too_large");
+assert.equal(oversizedAuthenticatedPlaintext.authenticated, true);
+
+const oversizedCiphertextObject = JSON.parse(
+  await clientFrame("detection_report", { detectionType: "test", reason: "test" }, 1),
+);
+oversizedCiphertextObject.c = Buffer.alloc(128 * 1024 + 1).toString("base64");
+const oversizedCiphertext = transport.decryptClientFrame(
+  42,
+  1,
+  JSON.stringify(oversizedCiphertextObject),
+);
+assert.equal(oversizedCiphertext.ok, false);
+assert.equal(oversizedCiphertext.error, "invalid_ciphertext");
+assert.equal(oversizedCiphertext.authenticated, false);
 
 const serverFrameJson = transport.encryptServerFrame(session, "heartbeat_challenge", { nonce: "server-nonce" }, 0);
 const serverFrame = JSON.parse(serverFrameJson);
@@ -153,12 +241,36 @@ const serverPlaintext = await crypto.webcrypto.subtle.decrypt(
 const serverMessage = JSON.parse(decoder.decode(serverPlaintext));
 assert.equal(serverMessage.t, "heartbeat_challenge");
 assert.equal(serverMessage.b.nonce, "server-nonce");
+assert.equal(
+  transport.encryptServerFrame(
+    session,
+    "webrtc_offer",
+    { blob: "x".repeat(121 * 1024) },
+    0,
+  ),
+  null,
+  "S2C plaintext must fail closed before it can exceed the browser ciphertext cap",
+);
 
 const replayWindow = { max: 100n, bitmap: 1n };
 assert.equal(transport.canAcceptSequence(replayWindow, 100n), false);
 assert.equal(transport.canAcceptSequence(replayWindow, 99n), true);
 transport.commitSequence(replayWindow, 99n);
 assert.equal(transport.canAcceptSequence(replayWindow, 99n), false);
+
+const firstEvidenceSession = transport.newSession(43);
+assert.equal(transport.setEvidenceWindow(43, "10-20-30", true), true);
+assert.equal(firstEvidenceSession.evidenceWindow.captureId, "10-20-30");
+transport.destroySession(43);
+const reusedSourceSession = transport.newSession(43);
+assert.equal(transport.setEvidenceWindow(43, "40-50-60", true), true);
+assert.equal(
+  transport.setEvidenceWindow(43, "10-20-30", false),
+  false,
+  "a timeout from an old source/session must not close the replacement capture",
+);
+assert.equal(reusedSourceSession.evidenceWindow.captureId, "40-50-60");
+assert.equal(transport.setEvidenceWindow(43, "40-50-60", false), true);
 
 // Simulated CFX runtime: proves the synchronous exports are registered, the dynamic carrier
 // handler binds the authoritative global.source, and S2C control emits on the configured lane.
@@ -183,6 +295,7 @@ loadTransportCore({
 
 assert.ok(cfxExports.has("wailsTransportCreateSession"));
 assert.ok(cfxExports.has("wailsTransportSendControl"));
+assert.ok(cfxExports.has("wailsTransportSetEvidenceWindow"));
 assert.ok(cfxExports.has("wailsInternalCapability"));
 const internalEventCapability = cfxExports.get("wailsInternalCapability")();
 const cfxConfig = JSON.parse(cfxExports.get("wailsTransportCreateSession")(77));
@@ -190,6 +303,18 @@ assert.ok(netHandlers.has(cfxConfig.c2sLanes[0]));
 invokingResource = "UntrustedResource";
 assert.equal(cfxExports.get("wailsTransportCreateSession")(77), null);
 invokingResource = "Wails";
+assert.equal(
+  cfxExports.get("wailsTransportSetEvidenceWindow")(77, "70-80-90", true),
+  true,
+);
+assert.equal(
+  cfxExports.get("wailsTransportSetEvidenceWindow")(77, "70-80-91", false),
+  false,
+);
+assert.equal(
+  cfxExports.get("wailsTransportSetEvidenceWindow")(77, "70-80-90", false),
+  true,
+);
 
 async function makeFrameForConfig(targetConfig, kind, body, laneIndex) {
   const raw = Buffer.from(targetConfig.secretBase64, "base64");
@@ -246,6 +371,7 @@ assert.equal(outboundEvents[0][1], 77);
 const browserSession = transport.newSession(91);
 const browserConfig = transport.publicSessionConfig(browserSession);
 const messageListeners = [];
+const browserEventListeners = new Map();
 const nuiCalls = [];
 const nuiResponses = new Map();
 const browserContext = vm.createContext({
@@ -260,6 +386,12 @@ const browserContext = vm.createContext({
   Math,
   Date,
   Promise,
+  CustomEvent: class CustomEvent {
+    constructor(type, options = {}) {
+      this.type = type;
+      this.detail = options.detail;
+    }
+  },
   setTimeout,
   clearTimeout,
   btoa: (value) => Buffer.from(value, "binary").toString("base64"),
@@ -277,7 +409,17 @@ const browserContext = vm.createContext({
   },
   window: {
     addEventListener: (type, listener) => {
-      if (type === "message") messageListeners.push(listener);
+      if (type === "message") {
+        messageListeners.push(listener);
+        return;
+      }
+      const listeners = browserEventListeners.get(type) || [];
+      listeners.push(listener);
+      browserEventListeners.set(type, listeners);
+    },
+    dispatchEvent: (event) => {
+      for (const listener of browserEventListeners.get(event.type) || []) listener(event);
+      return true;
     },
   },
 });
@@ -318,6 +460,8 @@ postNuiMessage({
   type: "secure_transport_send",
   browserCapability,
   data: {
+    sessionId: browserConfig.sessionId,
+    epoch: browserConfig.epoch,
     messageType: "detection_report",
     payload: { detectionType: "Teleport", reason: "browser-runtime" },
     priority: "critical",
@@ -329,6 +473,35 @@ const browserDecrypted = transport.decryptClientFrame(91, 1, packetCall.body.fra
 assert.equal(browserDecrypted.ok, true);
 assert.equal(browserDecrypted.kind, "detection_report");
 assert.equal(browserDecrypted.body.reason, "browser-runtime");
+
+// Evidence uses a per-item receipt so its NUI callback cannot acknowledge only the enqueue while
+// the bounded browser queue later drops the actual encrypted network frame.
+const receiptEvents = [];
+browserContext.window.addEventListener(
+  "wails:secure-transport-send-complete",
+  (event) => receiptEvents.push(event.detail),
+);
+const callsBeforeReceiptPacket = nuiCalls.length;
+postNuiMessage({
+  type: "secure_transport_send",
+  browserCapability,
+  data: {
+    sessionId: browserConfig.sessionId,
+    epoch: browserConfig.epoch,
+    messageType: "evidence_upload",
+    payload: { captureId: "capture", phase: "begin", mimeType: "video/webm" },
+    priority: "bulk",
+    receiptId: "0123456789abcdef0123456789abcdef",
+  },
+});
+await waitForNuiCall("secure_transport_packet", callsBeforeReceiptPacket);
+const receiptDeadline = Date.now() + 3000;
+while (receiptEvents.length === 0 && Date.now() < receiptDeadline) {
+  await new Promise((resolve) => setTimeout(resolve, 5));
+}
+assert.equal(receiptEvents[0].receiptId, "0123456789abcdef0123456789abcdef");
+assert.equal(receiptEvents[0].success, true);
+assert.equal(receiptEvents[0].error, "");
 
 const controlFrame = transport.encryptServerFrame(
   browserSession,
@@ -359,10 +532,57 @@ postNuiMessage({
 const retriedControlCall = await waitForNuiCall("secure_transport_control", callsBeforeControlRetry);
 assert.equal(retriedControlCall.body.payload.nonce, "browser-control");
 
+// A send already queued by Lua under the previous session must never be encrypted after a
+// reconnect/rotation with the new key. The browser rejects the stale tuple before encryption and
+// reports the per-item failure without emitting another secure packet.
+const rotatedBrowserSession = transport.newSession(92);
+const rotatedBrowserConfig = transport.publicSessionConfig(rotatedBrowserSession);
+const callsBeforeRotation = nuiCalls.length;
+postNuiMessage({
+  type: "secure_transport_init",
+  browserCapability,
+  data: { configJson: JSON.stringify(rotatedBrowserConfig) },
+});
+await waitForNuiCall("secure_transport_ready", callsBeforeRotation);
+const packetsBeforeStaleSend = nuiCalls.filter(
+  (call) => call.name === "secure_transport_packet",
+).length;
+const statusesBeforeStaleSend = nuiCalls.filter(
+  (call) => call.name === "secure_transport_status",
+).length;
+const receiptsBeforeStaleSend = receiptEvents.length;
+postNuiMessage({
+  type: "secure_transport_send",
+  browserCapability,
+  data: {
+    sessionId: browserConfig.sessionId,
+    epoch: browserConfig.epoch,
+    messageType: "evidence_upload",
+    payload: { captureId: "stale", phase: "begin", mimeType: "video/webm" },
+    priority: "bulk",
+    receiptId: "abcdef0123456789abcdef0123456789",
+  },
+});
+const staleReceiptDeadline = Date.now() + 3000;
+while (receiptEvents.length === receiptsBeforeStaleSend && Date.now() < staleReceiptDeadline) {
+  await new Promise((resolve) => setTimeout(resolve, 5));
+}
+assert.equal(receiptEvents[receiptsBeforeStaleSend].success, false);
+assert.equal(receiptEvents[receiptsBeforeStaleSend].error, "stale_send_session");
+assert.equal(
+  nuiCalls.filter((call) => call.name === "secure_transport_packet").length,
+  packetsBeforeStaleSend,
+);
+assert.equal(
+  nuiCalls.filter((call) => call.name === "secure_transport_status").length,
+  statusesBeforeStaleSend,
+);
+
 const ownedBuffers = [session.secret, session.c2sKey, session.s2cKey, session.c2sPrefix, session.s2cPrefix];
 assert.equal(transport.destroySession(42), true);
 assert.ok(ownedBuffers.every((buffer) => buffer.every((value) => value === 0)));
 assert.equal(transport.destroySession(91), true);
+assert.equal(transport.destroySession(92), true);
 
 console.log(
   `Wails secure transport source/runtime vectors: PASS (${path.relative(ROOT, transportFile)}, ${path.relative(ROOT, browserTransportFile)})`,

@@ -1,0 +1,351 @@
+#!/usr/bin/env node
+
+import assert from "node:assert/strict";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import nodeVm from "node:vm";
+import { spawnSync } from "node:child_process";
+import { builtinModules, createRequire } from "node:module";
+import { fileURLToPath } from "node:url";
+import { lua, lauxlib, lualib, to_jsstring, to_luastring } from "fengari";
+
+const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const read = (relativePath) => fs.readFileSync(path.join(repoRoot, relativePath), "utf8");
+
+function blockBetween(source, startMarker, endMarker) {
+  const start = source.indexOf(startMarker);
+  const end = source.indexOf(endMarker, start);
+  assert.notEqual(start, -1, `missing start marker: ${startMarker}`);
+  assert.notEqual(end, -1, `missing end marker: ${endMarker}`);
+  return source.slice(start, end);
+}
+
+const server = read("Wails/stuff/server/server.lua");
+const ingress = read("Wails/stuff/server/ingress.js");
+const manifest = read("Wails/fxmanifest.lua");
+const buildScript = read("scripts/build-resource.mjs");
+const updateBlock = blockBetween(
+  server,
+  "local UPDATE_REQUIRED_FILES = {",
+  "-- Native/environment shape checks",
+);
+const integrityBlock = blockBetween(
+  server,
+  "local INTEGRITY_CHECK_FILES = {",
+  "local function verifyIntegrity()",
+);
+
+const requiredPaths = [
+  "stuff/client/client.lua",
+  "web/ui.html",
+  "web/ui.js",
+  "stuff/server/ingress.js",
+  "stuff/server/server.lua",
+  "fxmanifest.lua",
+];
+for (const requiredPath of requiredPaths) {
+  assert.match(updateBlock, new RegExp(`'${requiredPath.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}'`));
+  assert.match(integrityBlock, new RegExp(`'${requiredPath.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}'`));
+}
+assert.ok(
+  updateBlock.indexOf("'fxmanifest.lua'") > updateBlock.indexOf("'stuff/server/server.lua'"),
+  "fxmanifest/version commit must be the last activated signed file",
+);
+assert.match(updateBlock, /local stagePath = f\.path \.\. '\.wails-update-stage'/);
+assert.match(updateBlock, /writeUpdateFileExactly\(\s*stagePath,\s*f\.content/s);
+assert.match(updateBlock, /rollbackActivatedUpdate\(\s*originalFiles,\s*attemptedPaths/s);
+assert.match(updateBlock, /finalReadback ~= stagedFiles\[f\.path\]/);
+assert.match(updateBlock, /manifestVersion ~= result\.version/);
+
+assert.match(ingress, /const WebSocket = require\('ws'\)/);
+assert.match(ingress, /const nodeCrypto = require\('node:crypto'\)/);
+assert.doesNotMatch(ingress, /\bconst crypto\s*=/);
+assert.doesNotMatch(
+  ingress,
+  /^(?!\s*\/\/).*require\('(?:crypto|http|https|child_process)'\)/m,
+);
+assert.doesNotMatch(ingress, /global\.WebSocket/);
+assert.doesNotMatch(ingress, /WebSocket not available/);
+assert.match(manifest, /node_version '22'/);
+assert.match(
+  server,
+  /AddEventHandler\('playerConnecting',[\s\S]*?end\)\s+do\s+local players = GetPlayers\(\)/,
+);
+assert.doesNotMatch(server, /end\)\s*\(function\(players\)/);
+assert.match(buildScript, /import \{ build as esbuild \} from "esbuild"/);
+assert.match(buildScript, /target: "node22"/);
+assert.match(buildScript, /"process\.env\.WS_NO_BUFFER_UTIL": "true"/);
+assert.match(buildScript, /"process\.env\.WS_NO_UTF_8_VALIDATE": "true"/);
+assert.match(buildScript, /Unsigned external server runtime dependency remained/);
+assert.doesNotMatch(buildScript, /fs\.cpSync\(WS_PACKAGE_DIR/);
+
+// Exercise the exact Lua updater implementation with an in-memory SaveResourceFile/
+// LoadResourceFile pair. This proves staging failure leaves active bytes untouched and an
+// activation failure rolls every already-written file back byte-for-byte.
+const luaVector = `
+local resourceName = 'Wails'
+local WAILS_VERSION = '0.2.1'
+local storage = {}
+local updateResult = nil
+local WailsSessionSecurityPrivate = {}
+local failStagePath = nil
+local failActivationPath = nil
+local activationFailureConsumed = false
+local saveCalls = 0
+local ensureCalls = 0
+local hardLocks = {}
+
+local function resetStorage()
+    storage = {}
+    for _, path in ipairs({
+        'stuff/client/client.lua',
+        'web/ui.html',
+        'web/ui.js',
+        'stuff/server/ingress.js',
+        'stuff/server/server.lua',
+        'fxmanifest.lua',
+    }) do
+        storage[path] = 'old:' .. path
+    end
+    failStagePath = nil
+    failActivationPath = nil
+    activationFailureConsumed = false
+    saveCalls = 0
+    ensureCalls = 0
+    hardLocks = {}
+end
+
+local function newFiles(version)
+    return {
+        { path = 'stuff/client/client.lua', content = 'new:stuff/client/client.lua' },
+        { path = 'web/ui.html', content = 'new:web/ui.html' },
+        { path = 'web/ui.js', content = 'new:web/ui.js' },
+        { path = 'stuff/server/ingress.js', content = 'new:stuff/server/ingress.js' },
+        { path = 'stuff/server/server.lua', content = 'new:stuff/server/server.lua' },
+        { path = 'fxmanifest.lua', content = "version '" .. version .. "'\\n" },
+    }
+end
+
+local function trustedSaveResourceFile(_, filePath, content)
+    saveCalls = saveCalls + 1
+    if filePath == failStagePath then return false end
+    if filePath == failActivationPath
+        and content == 'new:' .. filePath
+        and not activationFailureConsumed
+    then
+        activationFailureConsumed = true
+        return false
+    end
+    storage[filePath] = content
+    return true
+end
+
+local function trustedLoadResourceFile(_, filePath)
+    return storage[filePath]
+end
+
+local function callIngress()
+    return updateResult
+end
+
+local function ingress()
+    return { wailsGetUpdate = function() end }
+end
+
+local function logDev() end
+local function logWarn() end
+local function logOk() end
+local function lockProtectionGate(reason)
+    hardLocks[#hardLocks + 1] = reason
+end
+local trustedExecuteCommand = function()
+    ensureCalls = ensureCalls + 1
+end
+local Citizen = {
+    SetTimeout = function(_, callback) callback() end,
+}
+
+${updateBlock}
+
+resetStorage()
+updateResult = { ok = true, upToDate = false, version = '0.2.2', files = newFiles('0.2.2') }
+local scheduled, complete = checkForUpdate()
+assert(scheduled == true and complete == true)
+assert(ensureCalls == 1)
+for _, file in ipairs(updateResult.files) do
+    assert(storage[file.path] == file.content)
+    assert(storage[file.path .. '.wails-update-stage'] == file.content)
+end
+
+resetStorage()
+updateResult = { ok = true, upToDate = false, version = '0.2.2', files = newFiles('0.2.2') }
+failStagePath = 'web/ui.html.wails-update-stage'
+scheduled, complete = checkForUpdate()
+assert(scheduled == false and complete == false)
+assert(ensureCalls == 0)
+for _, file in ipairs(updateResult.files) do
+    assert(storage[file.path] == 'old:' .. file.path)
+end
+
+resetStorage()
+updateResult = { ok = true, upToDate = false, version = '0.2.2', files = newFiles('0.2.2') }
+failActivationPath = 'web/ui.js'
+scheduled, complete = checkForUpdate()
+assert(scheduled == false and complete == false)
+assert(activationFailureConsumed == true)
+assert(ensureCalls == 0)
+assert(#hardLocks == 0)
+for _, file in ipairs(updateResult.files) do
+    assert(storage[file.path] == 'old:' .. file.path)
+end
+
+resetStorage()
+updateResult = { ok = true, upToDate = false, version = '0.2.3', files = newFiles('0.2.2') }
+scheduled, complete = checkForUpdate()
+assert(scheduled == false and complete == false)
+assert(saveCalls == 0)
+
+local sparse = newFiles('0.2.2')
+sparse[2] = nil
+local validated = validateUpdateFiles(sparse)
+assert(validated == nil)
+return true
+`;
+
+const vm = lauxlib.luaL_newstate();
+lualib.luaL_openlibs(vm);
+const loadStatus = lauxlib.luaL_loadstring(vm, to_luastring(luaVector));
+const loadError = loadStatus === lua.LUA_OK ? "" : to_jsstring(lua.lua_tostring(vm, -1));
+assert.equal(loadStatus, lua.LUA_OK, `updater vector must compile: ${loadError}`);
+const runStatus = lua.lua_pcall(vm, 0, 1, 0);
+const runError = runStatus === lua.LUA_OK ? "" : to_jsstring(lua.lua_tostring(vm, -1));
+assert.equal(runStatus, lua.LUA_OK, `updater vector must run: ${runError}`);
+assert.equal(lua.lua_toboolean(vm, -1), true);
+lua.lua_close(vm);
+
+const luraphPaths = ["stuff/client/client.lua", "stuff/server/server.lua"];
+const sourceLuaHashes = () => Object.fromEntries(
+  luraphPaths.map((relativePath) => [
+    relativePath,
+    crypto.createHash("sha256")
+      .update(fs.readFileSync(path.join(repoRoot, "Wails", relativePath)))
+      .digest("hex"),
+  ]),
+);
+let stableSourceHashes = null;
+for (let attempt = 1; attempt <= 3; attempt += 1) {
+  const hashesBeforeBuild = sourceLuaHashes();
+  const build = spawnSync(process.execPath, ["scripts/build-resource.mjs"], {
+    cwd: repoRoot,
+    encoding: "utf8",
+    maxBuffer: 16 * 1024 * 1024,
+  });
+  assert.equal(
+    build.status,
+    0,
+    `production resource build must pass:\n${build.stdout}\n${build.stderr}`,
+  );
+  const hashesAfterBuild = sourceLuaHashes();
+  if (JSON.stringify(hashesBeforeBuild) === JSON.stringify(hashesAfterBuild)) {
+    stableSourceHashes = hashesAfterBuild;
+    break;
+  }
+}
+assert.ok(stableSourceHashes, "Lua sources kept changing during three consecutive artifact builds");
+
+const distRoot = path.join(repoRoot, "dist", "Wails");
+const distIngressPath = path.join(distRoot, "stuff", "server", "ingress.js");
+const distIngress = fs.readFileSync(distIngressPath, "utf8");
+assert.ok(distIngress.length > 100_000, "obfuscated ingress.js must contain the bundled ws runtime");
+assert.equal(fs.existsSync(path.join(distRoot, "node_modules")), false);
+assert.equal(fs.existsSync(path.join(distRoot, "web", "ui.html")), true);
+assert.match(
+  fs.readFileSync(path.join(distRoot, "THIRD-PARTY-NOTICES.txt"), "utf8"),
+  /ws 8\.21\.0[\s\S]*Copyright \(c\) 2011 Einar Otto Stangvik[\s\S]*Permission is hereby granted/,
+);
+assert.doesNotMatch(
+  distIngress,
+  /\brequire\s*\(\s*["'](?:ws|bufferutil|utf-8-validate)["']\s*\)/,
+);
+assert.match(
+  fs.readFileSync(path.join(distRoot, "fxmanifest.lua"), "utf8"),
+  /node_version '22'/,
+);
+
+const syntax = spawnSync(process.execPath, ["--check", distIngressPath], {
+  cwd: repoRoot,
+  encoding: "utf8",
+});
+assert.equal(syntax.status, 0, `built ingress.js syntax failed:\n${syntax.stderr}`);
+
+const nativeRequire = createRequire(import.meta.url);
+const allowedBuiltins = new Set(
+  builtinModules.flatMap((name) => [name, name.replace(/^node:/, ""), `node:${name.replace(/^node:/, "")}`]),
+);
+const registeredExports = new Map();
+const runtimeSandbox = {
+  Buffer,
+  URL,
+  TextDecoder,
+  TextEncoder,
+  clearInterval,
+  clearTimeout,
+  console: { error() {}, log() {} },
+  exports(name, handler) {
+    registeredExports.set(name, handler);
+  },
+  GetCurrentResourceName: () => "Wails",
+  GetInvokingResource: () => "Wails",
+  onNet() {},
+  process: {
+    env: {},
+    execArgv: [],
+    on() {},
+    platform: process.platform,
+    versions: process.versions,
+  },
+  require(specifier) {
+    assert.ok(allowedBuiltins.has(specifier), `built artifact required loose module: ${specifier}`);
+    return nativeRequire(specifier);
+  },
+  setInterval,
+  setTimeout,
+  source: 0,
+  TriggerEvent() {},
+};
+// Cfx executes the resource artifact as a global script. Node 22 exposes a getter-only Web Crypto
+// global under this exact name, so a bundled top-level `var crypto = require(...)` silently keeps
+// the wrong object and crashes on randomBytes. Reproduce that host shape in the artifact test.
+Object.defineProperty(runtimeSandbox, "crypto", {
+  configurable: true,
+  enumerable: true,
+  get: () => crypto.webcrypto,
+});
+runtimeSandbox.global = runtimeSandbox;
+nodeVm.runInNewContext(distIngress, runtimeSandbox, {
+  filename: distIngressPath,
+  timeout: 5_000,
+});
+assert.equal(typeof registeredExports.get("wailsConnect"), "function");
+assert.equal(typeof registeredExports.get("wailsTransportCreateSession"), "function");
+
+for (const relativePath of luraphPaths) {
+  const distBytes = fs.readFileSync(path.join(distRoot, relativePath));
+  assert.equal(
+    crypto.createHash("sha256").update(distBytes).digest("hex"),
+    stableSourceHashes[relativePath],
+    `${relativePath} must remain byte-exact pending manual Luraph`,
+  );
+}
+
+for (const relativePath of [
+  "stuff/server/.offline-ban-spool.json",
+  "stuff/server/.offline-ban-spool.a.json",
+  "stuff/server/.offline-ban-spool.b.json",
+  "stuff/server/.offline-ban-spool.fault",
+]) {
+  assert.equal(fs.existsSync(path.join(distRoot, relativePath)), false);
+}
+
+console.log("resource artifact/update trust tests: PASS");

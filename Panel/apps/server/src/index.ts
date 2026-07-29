@@ -8,6 +8,7 @@ import { requireAdmin, requireAuth } from "./middleware/require-auth.js";
 import { apiAuthMiddleware } from "./middleware/api-auth.middleware.js";
 import { attachRealtimeHub } from "./realtime/hub.js";
 import { discordAuditMiddleware } from "./lib/discord-webhooks.js";
+import { getTrustedWebOrigins } from "./lib/trusted-origins.js";
 import { startTicketCleanupJob } from "./lib/ticket-cleanup.js";
 import { v1Router } from "./routes/v1/index.js";
 
@@ -32,7 +33,6 @@ import { paymentsRouter, handleHeleketWebhook } from "./routes/payments.js";
 import { legacyAuthRouter } from "./routes/legacy-auth.js";
 
 const PORT = Number(process.env.PORT ?? 3001);
-const WEB_ORIGIN = process.env.WEB_ORIGIN ?? "http://localhost:3000";
 const TRUSTED_PROXY_SUBNET = process.env.TRUSTED_PROXY_SUBNET;
 
 const app = express();
@@ -41,7 +41,7 @@ if (TRUSTED_PROXY_SUBNET) {
   app.set("trust proxy", TRUSTED_PROXY_SUBNET);
 }
 
-app.use(cors({ origin: WEB_ORIGIN.split(","), credentials: true, maxAge: 600 }));
+app.use(cors({ origin: getTrustedWebOrigins(), credentials: true, maxAge: 600 }));
 
 // Keep JSON parsing scoped so the better-auth handler below still receives its raw body.
 app.use("/api/auth/legacy-key", express.json(), legacyAuthRouter);

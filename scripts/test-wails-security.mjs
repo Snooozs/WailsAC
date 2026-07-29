@@ -21,8 +21,22 @@ const nuiHtml = read("Wails/web/ui.html");
 const nui = read("Wails/web/ui.js");
 const ingressHandlers = read("Panel/apps/ingress-api/src/handlers.ts");
 const ingressWs = read("Panel/apps/ingress-api/src/ws.ts");
+const ingressSocketOwnership = read("Panel/apps/ingress-api/src/socket-ownership.ts");
+const ingressBoundedWsSend = read("Panel/apps/ingress-api/src/bounded-ws-send.ts");
+const ingressWsInboundFence = read("Panel/apps/ingress-api/src/ws-inbound-fence.ts");
+const ingressWsProtocol = read("Panel/apps/ingress-api/src/ws-protocol.ts");
+const ingressAuth = read("Panel/apps/ingress-api/src/routes/auth.ts");
+const ingressPolicy = read("Panel/apps/ingress-api/src/policy.ts");
+const ingressSessionToken = read("Panel/apps/ingress-api/src/session-token.ts");
+const ingressRateLimit = read("Panel/apps/ingress-api/src/rate-limit.ts");
 const evidenceRoute = read("Panel/apps/server/src/routes/evidence.ts");
 const licenseRoutes = read("Panel/apps/server/src/routes/licenses.ts");
+const licensePolicy = read("Panel/apps/server/src/lib/license-policy.ts");
+const consoleRoute = read("Panel/apps/server/src/routes/console.ts");
+const membersRoute = read("Panel/apps/server/src/routes/members.ts");
+const licenseAccess = read("Panel/apps/server/src/lib/license-access.ts");
+const databaseSchema = read("Panel/packages/database/prisma/schema.prisma");
+const sharedTypes = read("Panel/packages/types/src/index.ts");
 const bansPage = read("Panel/apps/web/app/dashboard/server/[serverId]/bans/page.tsx");
 const executorPayload = read("scripts/executor-bypass-payload.lua");
 
@@ -35,6 +49,21 @@ for (const [name, source] of [
     () => luaparse.parse(source, { luaVersion: "5.3" }),
     `${name} must remain valid Lua syntax`,
   );
+}
+
+// luaparse validates grammar but does not enforce the real VM's 200-active-local ceiling. Compile
+// the complete chunks in a Lua VM too; this caught a server heartbeat refactor that was syntactically
+// valid yet could not load in FiveM at all.
+for (const [name, source] of [
+  ["client.lua", client],
+  ["server.lua", server],
+]) {
+  const compileVm = lauxlib.luaL_newstate();
+  lualib.luaL_openlibs(compileVm);
+  const compileStatus = lauxlib.luaL_loadstring(compileVm, to_luastring(source));
+  const compileError = compileStatus === lua.LUA_OK ? "" : to_jsstring(lua.lua_tostring(compileVm, -1));
+  lua.lua_close(compileVm);
+  assert.equal(compileStatus, lua.LUA_OK, `${name} must compile in a real Lua VM: ${compileError}`);
 }
 
 function blockBetween(source, start, end) {
@@ -79,35 +108,682 @@ const reportHandler = blockBetween(
 );
 assert.match(
   reportHandler,
-  /reportAndBanPlayer\(src, detectionType, reason, detectionType == 'AntiCheatTamper'\)/,
+  /reportAndBanPlayer\(\s*src,\s*detectionType,\s*reason,\s*false,\s*function\(\)\s*acknowledgeDurableDetectionReport\(src, reportId\)/,
 );
+const antiTamperReportStart = reportHandler.indexOf("if detectionType == 'AntiCheatTamper' then");
+const normalReportReadyGateStart = reportHandler.indexOf("if detectionType ~= 'AntiCheatTamper'");
+const detectionRateGateStart = reportHandler.indexOf("if not allowRequest(src, 'detection') then");
+assert.notEqual(antiTamperReportStart, -1, "missing unconditional AntiCheatTamper report branch");
+assert.notEqual(normalReportReadyGateStart, -1, "missing normal report readiness gate");
+assert.notEqual(detectionRateGateStart, -1, "missing normal detection rate gate");
+assert.ok(
+  antiTamperReportStart < normalReportReadyGateStart
+    && normalReportReadyGateStart < detectionRateGateStart,
+  "infrastructure tamper reports must be handled before the configurable/rate-limited gameplay path",
+);
+const antiTamperReportBlock = reportHandler.slice(antiTamperReportStart, normalReportReadyGateStart);
+assert.match(
+  antiTamperReportBlock,
+  /reportAndBanPlayer\(\s*src,\s*detectionType,\s*reason,\s*true,\s*function\(\)\s*acknowledgeDurableDetectionReport\(src, reportId\)/,
+);
+assert.doesNotMatch(antiTamperReportBlock, /TriggerClientEvent\(\s*'wails:detection-report:ack'/);
+assert.doesNotMatch(antiTamperReportBlock, /allowRequest|isKnownDetectionType|isClientDetectionReady/);
+const normalReportPersistStart = reportHandler.lastIndexOf("reportAndBanPlayer(");
+const normalReportDurableAckStart = reportHandler.lastIndexOf("acknowledgeDurableDetectionReport(src, reportId)");
+const normalReportRevisionGateStart = reportHandler.indexOf(
+  "if reportRevision > WailsSessionSecurityPrivate.detectionConfigRevision then",
+);
+const normalReportTypeGateStart = reportHandler.indexOf("if reportConfig[detectionType] ~= true then");
+assert.ok(
+  normalReportReadyGateStart < detectionRateGateStart
+    && detectionRateGateStart < normalReportRevisionGateStart
+    && normalReportRevisionGateStart < normalReportTypeGateStart
+    && normalReportTypeGateStart < normalReportPersistStart
+    && normalReportPersistStart < normalReportDurableAckStart,
+  "normal reports must pass readiness, rate, policy-revision and enabled-type validation before persistence and durable ACK",
+);
+assert.doesNotMatch(reportHandler, /TriggerClientEvent\(\s*'wails:detection-report:ack'/);
+assert.match(
+  server,
+  /local function acknowledgeDurableDetectionReport\(src, reportId\)[\s\S]*markReceivedDetectionReportId\(src, reportId\)[\s\S]*TriggerClientEvent\(\s*'wails:detection-report:ack'/,
+);
+assert.match(reportHandler, /local reportRevision = tonumber\(body\.configRevision\)/);
 assert.doesNotMatch(server, /RegisterServerEvent\('wails:reportDetection'\)/);
+assert.match(server, /detectionConfigHistoryTtlMs = 120000/);
+assert.match(server, /detectionConfigHistoryMax = 32/);
+assert.match(server, /function WailsSessionSecurityPrivate\.recordDetectionConfigSnapshot\(config, revision\)/);
+assert.match(server, /function WailsSessionSecurityPrivate\.resolveDetectionConfig\(revision, currentConfig\)/);
 
-// Saving Panel detection toggles must push the complete normalized configuration over the existing
-// authenticated downstream socket, update the server source of truth, then replace the client's
-// private config plus integrity baselines without restarting or rotating its session.
+// An invited dashboard member must never turn a normal permission into control of the FXServer or
+// mint a stronger member role. Both operations are owner/platform-admin-only trust boundaries.
+assert.match(licenseAccess, /export async function getLicenseForOwnerOrPlatformAdmin\(/);
+assert.match(consoleRoute, /getLicenseForOwnerOrPlatformAdmin\(req\.params\.id, req\.user!\)/);
+assert.doesNotMatch(consoleRoute, /getLicenseForPermission\(req\.params\.id, req\.user!, "RUN_COMMANDS"\)/);
+assert.match(membersRoute, /const PERMISSION_VALUES = \["ALL", "MANAGE_BANS", "PLAYERS_LOOKUP", "VIEW_LOGS", "CONFIGURATION"\] as const/);
+assert.doesNotMatch(membersRoute, /getLicenseForPermission\(/);
+assert.match(membersRoute, /getLicenseForOwnerOrPlatformAdmin\(/);
+
+// Every runtime-policy mutation increments one database-owned revision in the same SQL UPDATE.
+// Redis is only a wake-up signal: ingress reloads one full authoritative snapshot from Postgres,
+// while auth, WebSocket connect, heartbeat and getPolicy all carry the same four-field contract.
+assert.match(databaseSchema, /policyRevision\s+Int\s+@default\(1\)/);
+assert.match(
+  sharedTypes,
+  /export type LicensePolicySnapshot = \{\s*policyRevision: number;\s*configuration: LicenseConfiguration;\s*runtimeSettings: RuntimeLicenseSettings;\s*gameplayProofEnabled: boolean;\s*\}/,
+);
+assert.match(sharedTypes, /Number\.isSafeInteger\(license\.policyRevision\)/);
+assert.match(sharedTypes, /license\.policyRevision < 1/);
+assert.match(
+  licensePolicy,
+  /policyRevision: \{ increment: 1 \}/,
+  "policy data and its monotone revision must commit atomically in one License update",
+);
+assert.match(
+  licensePolicy,
+  /publishDownstreamWakeupRequired\(license\.id, \{\s*type: "configuration:update",\s*\.\.\.snapshot,\s*\}\)/,
+  "configuration changes are DB-authoritative wake-ups, not socket-delivery commands",
+);
 const configurationRouteStart = licenseRoutes.indexOf('licensesRouter.patch("/licenses/:id/configuration"');
 assert.notEqual(configurationRouteStart, -1, "missing license configuration update route");
 const configurationRoute = licenseRoutes.slice(configurationRouteStart);
+assert.match(configurationRoute, /updateLicenseWithPolicyRevision\(\s*license\.id,\s*\{ configuration \},\s*true\s*\)/);
 assert.match(
   configurationRoute,
-  /publishDownstreamEvent\(license\.id,\s*\{\s*type: "configuration:update",\s*configuration/,
+  /publishLicensePolicySnapshot\(updated\)/,
 );
+const runtimeSettingsRoute = blockBetween(
+  licenseRoutes,
+  'licensesRouter.patch("/licenses/:id/settings"',
+  "const configurationSchema",
+);
+assert.match(
+  runtimeSettingsRoute,
+  /updateLicenseWithPolicyRevision\(\s*license\.id,\s*\{ settings \},\s*true\s*\)/,
+);
+assert.match(runtimeSettingsRoute, /publishLicensePolicySnapshot\(updated\)/);
+const licenseSettingsRoute = blockBetween(
+  licenseRoutes,
+  'licensesRouter.patch("/licenses/:id",',
+  'licensesRouter.get("/licenses/:id/configuration"',
+);
+assert.match(licenseSettingsRoute, /const policyChanged = parsed\.data\.gameplayProofEnabled !== undefined/);
+assert.match(licenseSettingsRoute, /updateLicenseWithPolicyRevision\(/);
+assert.match(licenseSettingsRoute, /publishLicensePolicySnapshot\(updated\)/);
+assert.match(ingressPolicy, /db\.license\.findUnique\(\{[\s\S]*policyRevision: true/);
+assert.match(ingressPolicy, /configuration: true/);
+assert.match(ingressPolicy, /settings: true/);
+assert.match(ingressPolicy, /gameplayProofEnabled: true/);
+assert.match(ingressPolicy, /toLicensePolicySnapshot\(license\)/);
+assert.match(ingressAuth, /const policy = toLicensePolicySnapshot\(license\)/);
+assert.match(ingressAuth, /\.\.\.policy/);
+assert.match(ingressSessionToken, /Pick<Redis, "eval">/);
+assert.match(ingressSessionToken, /const SESSION_TOKEN_PATTERN = \/\^\[a-f0-9\]\{64\}\$\//);
+assert.match(
+  ingressSessionToken,
+  /if \(!isValidSessionToken\(token\) \|\| !expectedLicenseId\) return \{ status: "unknown" \}/,
+);
+assert.match(
+  ingressSessionToken,
+  /await redis\.eval\([\s\S]*REDEEM_FOR_LICENSE_SCRIPT[\s\S]*pendingSessionKey\(token\)[\s\S]*redeemedSessionKey\(token\)[\s\S]*expectedLicenseId/,
+  "pending session tokens must be consumed and license-bound by one atomic Redis operation",
+);
+assert.ok(
+  ingressSessionToken.indexOf("!isValidSessionToken(token)")
+    < ingressSessionToken.indexOf("redis.eval("),
+  "malformed/attacker-sized session tokens must never reach Redis key construction",
+);
+assert.match(ingressSessionToken, /pending ~= ARGV\[1\]/);
+assert.match(ingressSessionToken, /redis\.call\("DEL", KEYS\[1\]\)/);
+assert.match(ingressSessionToken, /redis\.call\("SET", KEYS\[2\], ARGV\[1\], "EX", ARGV\[2\]\)/);
+assert.match(ingressWs, /redeemSessionToken\(redis, credential\.token, license\.id\)/);
+assert.match(
+  ingressWs,
+  /const credential = sessionCredentialFromUpgradeHeaders\([\s\S]*if \(!credential\) \{[\s\S]*socket\.destroy\(\)[\s\S]*return/,
+);
+assert.ok(
+  ingressWs.indexOf("sessionCredentialFromUpgradeHeaders(")
+    < ingressWs.indexOf("findLicenseByCallerIp(callerIp)")
+    && ingressWs.indexOf("findLicenseByCallerIp(callerIp)")
+      < ingressWs.indexOf("redeemSessionToken(redis, credential.token, license.id)"),
+  "the raw upgrade path must validate credentials and caller license before Redis redemption",
+);
+assert.doesNotMatch(ingressWs, /redis\.(?:get|del)\(pendingSessionKey\(/);
+assert.match(
+  ingressWsProtocol,
+  /const MESSAGE_TYPES_WITHOUT_PAYLOAD = new Set\(\["getBans", "getPolicy"\] as const\)/,
+);
+assert.match(ingressWs, /case "getPolicy":\s*return handlePolicyReconciliation\(license\.id\)/);
+assert.match(
+  ingressWs,
+  /case "heartbeat": \{[\s\S]*handleHeartbeat\(license, message\.payload\)[\s\S]*toLicensePolicySnapshot\(license\)[\s\S]*return \{ ok: true, data: snapshot \}/,
+);
+
+// The authenticated WebSocket routing envelope is bounded before parsing and validated strictly
+// before ws.ts reads any attacker-controlled routing field. Keep these source-level contracts in
+// the umbrella security suite in addition to ws-protocol.test.ts's value vectors.
+assert.match(
+  ingressWsProtocol,
+  /export const INGRESS_WS_MAX_PAYLOAD_BYTES = 3 \* 1024 \* 1024/,
+);
+assert.match(
+  ingressWsProtocol,
+  /new WebSocketServer\(\{\s*noServer: true,\s*maxPayload: INGRESS_WS_MAX_PAYLOAD_BYTES,\s*\}\)/,
+);
+const ingressEnvelopeParserBlock = blockBetween(
+  ingressWsProtocol,
+  "function isPlainObject(value: unknown)",
+  "export function createIngressWebSocketServer()",
+);
+assert.match(
+  ingressEnvelopeParserBlock,
+  /value === null \|\| typeof value !== "object" \|\| Array\.isArray\(value\)/,
+);
+assert.match(
+  ingressEnvelopeParserBlock,
+  /prototype === Object\.prototype \|\| prototype === null/,
+);
+assert.match(
+  ingressEnvelopeParserBlock,
+  /Object\.keys\(value\)\.some\(\(key\) => !ALLOWED_ENVELOPE_KEYS\.has\(key\)\)/,
+);
+assert.match(ingressEnvelopeParserBlock, /typeof value\.type !== "string"/);
+assert.match(
+  ingressEnvelopeParserBlock,
+  /\(hasPayloadType && !hasPayload\) \|\| \(hasNoPayloadType && hasPayload\)/,
+);
+assert.match(
+  ingressEnvelopeParserBlock,
+  /typeof value\.requestId !== "string"[\s\S]*value\.requestId\.length < 26[\s\S]*value\.requestId\.length > 80[\s\S]*!REQUEST_ID_PATTERN\.test\(value\.requestId\)/,
+);
+assert.match(
+  ingressWsProtocol,
+  /export async function runUpgradeSafely\([\s\S]*await operation\(\)[\s\S]*if \(!socket\.destroyed\) socket\.destroy\(\)/,
+);
+assert.match(
+  ingressWsProtocol,
+  /export function attachWebSocketErrorCleanup\([\s\S]*ws\.on\("error"[\s\S]*ws\.close\(1011, "transport_error"\)[\s\S]*ws\.terminate\(\)/,
+);
+assert.match(
+  ingressWsProtocol,
+  /export function attachRawUpgradeErrorGuard\([\s\S]*socket\.once\("error", handleError[\s\S]*socket\.once\("close", handleClose\)[\s\S]*return release/,
+);
+assert.match(
+  ingressWsProtocol,
+  /export function claimIngressUpgrade\([\s\S]*url\.pathname !== "\/ws"[\s\S]*socket\.destroy\(\)/,
+);
+assert.match(ingressWs, /const wss = createIngressWebSocketServer\(\)/);
+assert.match(
+  ingressWs,
+  /const releaseRawSocketGuard = attachRawUpgradeErrorGuard\(socket\)[\s\S]*const url = claimIngressUpgrade\(socket, req\.url\)/,
+);
+assert.match(ingressWs, /void runUpgradeSafely\(socket, async \(\) => \{/);
+assert.match(
+  ingressWs,
+  /releaseRawSocketGuard\(\);\s*\n\s*wss\.handleUpgrade\(/,
+  "raw upgrade error ownership must transfer immediately before ws.handleUpgrade",
+);
+assert.match(ingressWs, /attachWebSocketErrorCleanup\(ws\)/);
+assert.match(ingressWs, /const parsedMessage = parseIncomingMessage\(raw\.toString\(\)\)/);
+const invalidEnvelopeBlock = blockBetween(
+  ingressWs,
+  "if (!parsedMessage.ok) {",
+  "const message: IncomingMessage = parsedMessage.message;",
+);
+assert.match(
+  invalidEnvelopeBlock,
+  /parsedMessage\.error === "invalid_json"[\s\S]*await blacklistLicense\(/,
+);
+assert.match(
+  invalidEnvelopeBlock,
+  /ws\.send\(JSON\.stringify\(\{ type: "error", error: parsedMessage\.error \}\)\)[\s\S]*ws\.close\(1008, "invalid_message_envelope"\)/,
+);
+
+// The two per-socket traffic classes have independent fixed-window buckets. Wall-clock rollback
+// must rebase an exhausted bucket instead of pinning it empty until the prior timestamp catches up.
+assert.match(
+  ingressRateLimit,
+  /return \{ tokens: capacity, lastRefillAt: now \}/,
+);
+assert.match(ingressRateLimit, /const elapsed = now - bucket\.lastRefillAt/);
+assert.match(
+  ingressRateLimit,
+  /if \(elapsed < 0 \|\| elapsed >= windowMs\) \{\s*bucket\.tokens = capacity;\s*bucket\.lastRefillAt = now/,
+);
+assert.match(
+  ingressRateLimit,
+  /if \(bucket\.tokens <= 0\) return false;\s*bucket\.tokens -= 1;\s*return true/,
+);
+assert.match(
+  ingressWs,
+  /const msgRateBucket = createFixedWindowTokenBucket\([\s\S]*const evidenceRateBucket = createFixedWindowTokenBucket\(/,
+);
+assert.match(
+  ingressWs,
+  /const isEvidenceMessage = EVIDENCE_MESSAGE_TYPES\.has\(message\.type\)[\s\S]*isEvidenceMessage\s*\?\s*consumeFixedWindowToken\(\s*evidenceRateBucket[\s\S]*:\s*consumeFixedWindowToken\(\s*msgRateBucket/,
+);
+const ingressDownstreamPolicyBlock = blockBetween(
+  ingressWs,
+  'if (decoded.event.type === "configuration:update") {',
+  "const policyState = socketPolicyStates.get(licenseId);",
+);
+assert.match(ingressDownstreamPolicyBlock, /requestPolicyRefresh\(licenseId\)/);
+assert.doesNotMatch(
+  ingressDownstreamPolicyBlock,
+  /ws\.send\(message\)/,
+  "an untrusted/delayed Redis payload must never be forwarded as policy",
+);
+assert.match(ingressWs, /const MAX_PENDING_DOWNSTREAM_EVENTS = 64/);
+assert.match(ingressWs, /const MAX_PENDING_DOWNSTREAM_BYTES = 2 \* 1024 \* 1024/);
+assert.match(
+  ingressWs,
+  /if \(!policyState\.downstreamReady\)[\s\S]*reservePendingWork\(policyState\.pendingDownstreamBudget, messageBytes\)[\s\S]*pendingDownstream\.push\(\{\s*message: decoded\.forwardMessage,\s*bytes: messageBytes,\s*delivery: decoded\.delivery,\s*target: decoded\.target/,
+);
+const ingressEnableDownstreamBlock = blockBetween(
+  ingressWs,
+  "const enableDownstreamPushes = async (): Promise<boolean> => {",
+  "// Messages on this connection must be handled strictly in arrival order",
+);
+assert.match(ingressEnableDownstreamBlock, /policyState\.pushReady = true/);
+assert.ok(
+  ingressEnableDownstreamBlock.indexOf("await drainPolicyRefreshes(policyState)")
+    < ingressEnableDownstreamBlock.indexOf("policyState.pendingDownstream.shift()"),
+  "Panel ingress must reconcile authoritative policy before flushing queued non-policy pushes",
+);
+assert.match(
+  ingressEnableDownstreamBlock,
+  /while \(policyState\.pendingDownstream\.length > 0\) \{\s*const pending = policyState\.pendingDownstream\.shift\(\)![\s\S]*await forwardToCurrentSocket\([\s\S]*releasePendingWork\(policyState\.pendingDownstreamBudget, pending\.bytes\)/,
+);
+assert.match(ingressEnableDownstreamBlock, /policyState\.downstreamReady = true/);
+assert.match(ingressWs, /if \(!\(await enableDownstreamPushes\(\)\)\) return/);
+assert.match(ingressSocketOwnership, /redis\.eval\(\s*ACQUIRE_SCRIPT/);
+assert.match(ingressSocketOwnership, /redis\.eval\(\s*RENEW_SCRIPT/);
+assert.match(ingressSocketOwnership, /redis\.eval\(\s*RELEASE_SCRIPT/);
+assert.match(ingressSocketOwnership, /redis\.eval\(\s*PUBLISH_IF_CURRENT_SCRIPT/);
+assert.match(
+  ingressWs,
+  /publishIfSocketOwnerCurrent\(\s*redis,\s*state\.ownership,\s*delivery\.ackChannel/,
+);
+assert.match(ingressWs, /const ownership = await acquireSocketOwnership\(redis, license\.id\)[\s\S]*wss\.handleUpgrade/);
+assert.match(ingressWs, /socketOwnershipMatchesTarget\(state\.ownership, target\)[\s\S]*await verifySocketOwnership\(state\)/);
+assert.match(ingressBoundedWsSend, /DOWNSTREAM_SEND_CALLBACK_TIMEOUT_MS = 2_000/);
+assert.match(
+  ingressBoundedWsSend,
+  /setTimeout\(\(\) => \{[\s\S]*ws\.terminate\(\)[\s\S]*settle\(timeoutError\)/,
+);
+assert.match(ingressWsInboundFence, /let open = true[\s\S]*isOpen: \(\) => open[\s\S]*open = false/);
+const sessionInvalidationBlock = blockBetween(
+  ingressWs,
+  'if (decoded.event.type === "session:invalidate") {',
+  "if (!decoded.delivery || !decoded.target) return;",
+);
+assert.ok(
+  sessionInvalidationBlock.indexOf("policyState.inboundFence.seal()")
+    < sessionInvalidationBlock.indexOf("acknowledgeDownstreamDelivery("),
+  "session invalidation must seal inbound work before its asynchronous ACK",
+);
+assert.match(
+  sessionInvalidationBlock,
+  /acknowledgeDownstreamDelivery\(\s*policyState,\s*decoded\.delivery,\s*decoded\.target,\s*true\s*\)/,
+  "only the exact targeted invalidation ACK may run after the inbound fence was sealed",
+);
+assert.match(sessionInvalidationBlock, /ws\.terminate\(\)/);
+assert.match(ingressWs, /if \(!acceptingMessages \|\| !policyState\.inboundFence\.isOpen\(\)\) return/);
+assert.match(
+  ingressWs,
+  /socketOwnershipMatchesTarget\(state\.ownership, target\)[\s\S]*canAcknowledgeThroughInboundFence\(state\.inboundFence, allowSealedInbound\)[\s\S]*await verifySocketOwnership\(state\)/,
+);
+const policySyncFailureBlock = blockBetween(
+  ingressWs,
+  "function closeForPolicySyncFailure(",
+  "async function drainPolicyRefreshes(",
+);
+assert.match(policySyncFailureBlock, /state\.inboundFence\.seal\(\)/);
+assert.match(policySyncFailureBlock, /state\.ws\.terminate\(\)/);
+assert.match(
+  ingressWs,
+  /const snapshot = await loadLicensePolicySnapshot\(state\.licenseId\)[\s\S]*type: "configuration:update",\s*\.\.\.snapshot/,
+);
+assert.match(
+  ingressWs,
+  /const snapshot = await loadLicensePolicySnapshot\(license\.id\)[\s\S]*type: "connected",[\s\S]*\.\.\.snapshot/,
+);
+
 const configurationPushHandler = blockBetween(
   server,
   "AddEventHandler('wails:push:configuration:update'",
   "-- NUI -> client -> server evidence relay",
 );
-assert.match(configurationPushHandler, /detectionConfig = cleanConfig/);
-assert.match(configurationPushHandler, /sendSecureControl\(target, 'detection_config_update'/);
+assert.match(server, /local WailsSessionSecurityPrivate = \{/);
+assert.doesNotMatch(server, /\nWailsSessionSecurityPrivate = \{/);
+assert.match(
+  configurationPushHandler,
+  /if not WailsSessionSecurityPrivate\.authConfigurationReady then[\s\S]*resyncAfterControlPlaneFault/,
+);
+assert.match(configurationPushHandler, /local function rejectUpdate\(reason\)/);
+assert.match(configurationPushHandler, /validatePolicySnapshot\(data\)/);
+assert.match(configurationPushHandler, /policy\.policyRevision <= currentRevision/);
+assert.match(configurationPushHandler, /ignored stale\/duplicate policy push/);
+assert.match(configurationPushHandler, /policy\.policyRevision ~= currentRevision \+ 1/);
+assert.ok(
+  configurationPushHandler.indexOf("validatePolicySnapshot(data)")
+    < configurationPushHandler.indexOf("commitPolicySnapshot(policy, true)"),
+  "a hot update must validate the complete snapshot before atomically committing any policy",
+);
+assert.match(
+  configurationPushHandler,
+  /policySynchronized = false\s*\n\s*lockProtectionGate\('authenticated policy revision gap'\)/,
+);
+assert.match(
+  configurationPushHandler,
+  /CreateThread\(function\(\)\s*\n\s*WailsSessionSecurityPrivate\.synchronizePolicy\(\)/,
+);
+assert.match(configurationPushHandler, /WailsSessionSecurityPrivate\.commitPolicySnapshot\(policy, true\)/);
+
+const policyValidationBlock = blockBetween(
+  server,
+  "function WailsSessionSecurityPrivate.validatePolicySnapshot(snapshot)",
+  "local function getCrossChannelLiveness(src)",
+);
+assert.match(policyValidationBlock, /snapshot\.policyRevision < 1/);
+assert.match(policyValidationBlock, /validateDetectionConfiguration\(snapshot\.configuration\)/);
+assert.match(policyValidationBlock, /validateRuntimeSettings\(snapshot\.runtimeSettings\)/);
+assert.match(policyValidationBlock, /type\(snapshot\.gameplayProofEnabled\) ~= 'boolean'/);
+assert.match(policyValidationBlock, /detectionConfig = snapshot\.configuration/);
+assert.match(policyValidationBlock, /Wails\.RuntimeSettings = snapshot\.runtimeSettings/);
+assert.match(policyValidationBlock, /gameplayProofEnabled = snapshot\.gameplayProofEnabled/);
+assert.match(
+  policyValidationBlock,
+  /controlPlanePolicyRevision = snapshot\.policyRevision/,
+);
+assert.match(policyValidationBlock, /WailsSessionSecurityPrivate\.broadcastClientPolicy\(\)/);
+
+const connectBlock = blockBetween(
+  server,
+  "local function connect()",
+  "WailsSessionSecurityPrivate.synchronizePolicy = function()",
+);
+assert.match(connectBlock, /local resyncGeneration = WailsSessionSecurityPrivate\.controlPlaneResyncGeneration/);
+assert.match(
+  connectBlock,
+  /controlPlaneResyncGeneration ~= resyncGeneration[\s\S]*wailsDisconnect\('superseded_auth'\)[\s\S]*connection_superseded_during_auth/,
+);
+assert.match(connectBlock, /validatePolicySnapshot\(result\)/);
+assert.match(connectBlock, /authenticatedPolicy\.policyRevision[\s\S]*< WailsSessionSecurityPrivate\.controlPlanePolicyRevision/);
+assert.match(connectBlock, /commitPolicySnapshot\(authenticatedPolicy, reconnecting\)/);
+assert.match(connectBlock, /authConfigurationReady = true/);
+assert.match(connectBlock, /policySynchronized = true/);
+assert.match(connectBlock, /type\(result\.connectionAttemptId\) ~= 'string'/);
+assert.match(connectBlock, /#result\.connectionAttemptId ~= 24/);
+assert.match(connectBlock, /not result\.connectionAttemptId:match\('\^\[0-9a-f\]\+\$'\)/);
+const luaPolicyCommitPosition = connectBlock.indexOf(
+  "WailsSessionSecurityPrivate.commitPolicySnapshot(authenticatedPolicy, reconnecting)",
+);
+const luaAuthReadyPosition = connectBlock.indexOf(
+  "WailsSessionSecurityPrivate.authConfigurationReady = true",
+);
+const luaMarkAuthReadyPosition = connectBlock.indexOf(
+  "ingress():wailsMarkAuthReady(result.connectionAttemptId)",
+);
+const luaPostCommitGenerationFencePosition = connectBlock.lastIndexOf(
+  "WailsSessionSecurityPrivate.controlPlaneResyncGeneration ~= resyncGeneration",
+);
+assert.ok(
+  luaPolicyCommitPosition !== -1
+    && luaAuthReadyPosition > luaPolicyCommitPosition
+    && luaMarkAuthReadyPosition > luaAuthReadyPosition
+    && luaPostCommitGenerationFencePosition > luaMarkAuthReadyPosition,
+  "Lua must commit the authenticated snapshot/readiness before releasing buffered pushes, then detect a re-entrant resync",
+);
+assert.match(connectBlock, /markedReady ~= true[\s\S]*resyncAfterControlPlaneFault/);
+assert.match(connectBlock, /connection_superseded_after_auth_commit/);
+
+const nodeAbortConnectBlock = blockBetween(
+  nodeTransport,
+  "function abortConnectAttempt(attempt, reason)",
+  "function connect(version)",
+);
+const nodeSendBlock = blockBetween(
+  nodeTransport,
+  "function send(type, payload)",
+  "function sendUnacknowledged(type, payload)",
+);
+const nodeSettlePendingBlock = blockBetween(
+  nodeTransport,
+  "function settlePending(originSocket, requestId, type, ok, value)",
+  "function abortConnectAttempt(attempt, reason)",
+);
+const nodeUpdateAckValidationBlock = blockBetween(
+  nodeTransport,
+  "function canonicalBase64Bytes(value, maxBytes, allowEmpty = false)",
+  "function websocketMessageText(data)",
+);
+const nodeConnectBlock = blockBetween(
+  nodeTransport,
+  "function connect(version)",
+  "function deliverResult(requestId, result)",
+);
+const nodeMarkAuthReadyBlock = blockBetween(
+  nodeTransport,
+  "registerPrivateExport('wailsMarkAuthReady'",
+  "registerPrivateExport('wailsDisconnect'",
+);
+const nodeGetUpdateBlock = blockBetween(
+  nodeTransport,
+  "registerPrivateExport('wailsGetUpdate'",
+  "const WailsTransportV2 = (() => {",
+);
+const nodeIntegrityReportBlock = blockBetween(
+  nodeTransport,
+  "registerPrivateExport('wailsReportIntegrity'",
+  "registerPrivateExport('wailsGetUpdate'",
+);
+assert.match(nodeTransport, /const MAX_BUFFERED_PRECOMMIT_PUSHES = 64/);
+assert.match(nodeTransport, /const MAX_BUFFERED_PRECOMMIT_PUSH_BYTES = 2 \* 1024 \* 1024/);
+assert.match(nodeTransport, /const MAX_PENDING_ACKS = 128/);
+assert.match(nodeTransport, /const MAX_OUTBOUND_REQUEST_BYTES = 512 \* 1024/);
+assert.match(nodeTransport, /const MAX_REPORT_INTEGRITY_REQUEST_BYTES = 2 \* 1024 \* 1024/);
+assert.match(nodeSendBlock, /const targetSocket = socket/);
+assert.match(nodeSendBlock, /MAX_PENDING_ACKS - RESERVED_CRITICAL_ACKS/);
+assert.match(
+  nodeSendBlock,
+  /type === 'reportIntegrity'[\s\S]*MAX_REPORT_INTEGRITY_REQUEST_BYTES[\s\S]*MAX_OUTBOUND_REQUEST_BYTES[\s\S]*Buffer\.byteLength\(serialized, 'utf8'\) > outboundLimit[\s\S]*outbound_message_too_large/,
+);
+assert.match(ingressWsProtocol, /INGRESS_ROUTINE_FRAME_MAX_BYTES = 512 \* 1024/);
+assert.match(ingressWsProtocol, /INGRESS_INTEGRITY_FRAME_MAX_BYTES = 2 \* 1024 \* 1024/);
+assert.match(
+  ingressWsProtocol,
+  /message\.type === "reportIntegrity"[\s\S]*return INGRESS_INTEGRITY_FRAME_MAX_BYTES/,
+);
+assert.match(ingressWs, /isIncomingMessageFrameSizeAllowed\(message, rawBytes\)/);
+assert.match(
+  nodeIntegrityReportBlock,
+  /Buffer\.byteLength\(payloadJson, 'utf8'\) > MAX_REPORT_INTEGRITY_REQUEST_BYTES/,
+);
+assert.match(nodeIntegrityReportBlock, /invalid_integrity_payload/);
+
+const currentIntegrityPayload = {
+  version: "0.2.1",
+  files: [
+    { path: "fxmanifest.lua", content: manifest },
+    { path: "stuff/server/server.lua", content: server },
+    { path: "stuff/server/ingress.js", content: nodeTransport },
+    { path: "stuff/client/client.lua", content: client },
+    { path: "web/ui.js", content: nui },
+  ],
+};
+const currentIntegrityWireBytes = Buffer.byteLength(JSON.stringify({
+  type: "reportIntegrity",
+  requestId: `${"a".repeat(24)}-1`,
+  payload: currentIntegrityPayload,
+}), "utf8");
+assert.ok(
+  currentIntegrityWireBytes > 512 * 1024,
+  "the real integrity payload must exercise its narrow large-frame exception",
+);
+assert.ok(
+  currentIntegrityWireBytes <= 2 * 1024 * 1024,
+  "the real integrity payload must remain within the bounded 2 MiB exception",
+);
+assert.match(
+  nodeSendBlock,
+  /pendingById\.set\(requestId, \{ type, socket: targetSocket, resolve, reject, expiresAt \}\)/,
+);
+assert.match(
+  nodeSendBlock,
+  /try \{[\s\S]*targetSocket\.send\([\s\S]*\} catch \(error\) \{[\s\S]*pendingById\.delete\(requestId\)[\s\S]*clearTimeout\(expiresAt\)[\s\S]*reject\(error\)/,
+);
+assert.match(nodeSettlePendingBlock, /pending\.socket !== originSocket/);
+assert.match(nodeSettlePendingBlock, /socket !== originSocket/);
+assert.match(
+  nodeUpdateAckValidationBlock,
+  /if \(value\.upToDate\) \{\s*return hasOnlyKeys\(value, new Set\(\['upToDate'\]\)\)/,
+);
+assert.match(
+  nodeUpdateAckValidationBlock,
+  /hasOnlyKeys\(value, new Set\(\['upToDate', 'bundle'\]\)\)[\s\S]*validUpdateBundle\(value\.bundle\)/,
+);
+assert.match(
+  nodeSettlePendingBlock,
+  /type === 'getUpdate'[\s\S]*!validGetUpdateAck\(value\)[\s\S]*invalid_get_update_ack[\s\S]*abortSocketIfCurrent\(originSocket, 'invalid_get_update_ack'\)/,
+);
+assert.match(
+  nodeSettlePendingBlock,
+  /value\.upToDate === false && !verifyBundle\(value\.bundle\)[\s\S]*invalid_update_bundle_signature[\s\S]*abortSocketIfCurrent\(originSocket, 'invalid_update_bundle_signature'\)/,
+);
+assert.match(nodeGetUpdateBlock, /if \(!validGetUpdateAck\(data\)\)/);
+assert.match(nodeGetUpdateBlock, /if \(data\.upToDate === true\)/);
+assert.doesNotMatch(nodeGetUpdateBlock, /!data\s*\|\|\s*data\.upToDate/);
+assert.match(nodeConnectBlock, /id: nodeCrypto\.randomBytes\(12\)\.toString\('hex'\)/);
+assert.match(nodeConnectBlock, /if \(activeConnectAttempt !== attempt\) throw new Error\('connect_attempt_superseded'\)/);
+assert.match(nodeConnectBlock, /connectionAttemptId: attempt\.id/);
+assert.match(
+  nodeConnectBlock,
+  /activeConnectAttempt === attempt && !attempt\.luaReady[\s\S]*pendingPushes\.length >= MAX_BUFFERED_PRECOMMIT_PUSHES[\s\S]*pendingPushBytes \+ serializedBytes > MAX_BUFFERED_PRECOMMIT_PUSH_BYTES[\s\S]*pendingPushes\.push\(serialized\)[\s\S]*pendingPushBytes \+= serializedBytes/,
+);
+assert.match(
+  nodeConnectBlock,
+  /activeConnectAttempt !== attempt[\s\S]*attempt\.ws !== ws[\s\S]*socket !== ws[\s\S]*ws\.readyState !== 1[\s\S]*stale_connect_attempt/,
+);
+assert.match(nodeConnectBlock, /settlePending\(ws, message\.requestId/);
+assert.match(
+  nodeConnectBlock,
+  /const rawMessage = websocketMessageText\(event\.data\)[\s\S]*JSON\.parse\(rawMessage\)[\s\S]*catch \(_\) \{[\s\S]*abortConnectAttempt\(attempt, 'invalid_json'\)[\s\S]*return/,
+);
+assert.match(
+  nodeConnectBlock,
+  /!message[\s\S]*typeof message !== 'object'[\s\S]*Array\.isArray\(message\)[\s\S]*typeof message\.type !== 'string'[\s\S]*abortConnectAttempt\(attempt, 'invalid_message_envelope'\)[\s\S]*return/,
+);
+assert.match(
+  nodeConnectBlock,
+  /withTimeout\(operation, 10000, 'connect'\)\.catch\(\(error\) => \{\s*abortConnectAttempt\(attempt, 'connect_failed'\)/,
+);
+assert.match(nodeAbortConnectBlock, /if \(activeConnectAttempt === attempt\) activeConnectAttempt = null/);
+assert.match(nodeAbortConnectBlock, /attempt\.pendingPushes\.length = 0/);
+assert.match(nodeAbortConnectBlock, /attempt\.pendingPushBytes = 0/);
+assert.match(nodeAbortConnectBlock, /if \(socket === attempt\.ws\)[\s\S]*socket = null[\s\S]*sessionInfo = null/);
+assert.match(nodeMarkAuthReadyBlock, /attempt\.id !== attemptId/);
+assert.match(nodeMarkAuthReadyBlock, /attempt\.luaReady = true/);
+assert.match(nodeMarkAuthReadyBlock, /attempt\.pendingPushes\.splice\(0\)/);
+assert.match(nodeMarkAuthReadyBlock, /attempt\.pendingPushBytes = 0/);
+assert.match(nodeMarkAuthReadyBlock, /TriggerEvent\('wails:push:' \+ message\.type/);
+
+const policySyncBlock = blockBetween(
+  server,
+  "WailsSessionSecurityPrivate.synchronizePolicy = function()",
+  "local function logInitialConnectFailure(failure)",
+);
+assert.match(policySyncBlock, /ingress\(\):wailsGetPolicy\(requestId\)/);
+assert.match(
+  policySyncBlock,
+  /local minimumRevision = WailsSessionSecurityPrivate\.controlPlanePolicyRevision[\s\S]*acceptAuthoritativePolicySnapshot\(\s*result\.data,\s*minimumRevision\s*\)/,
+);
+const authoritativePolicyAcceptBlock = blockBetween(
+  server,
+  "WailsSessionSecurityPrivate.acceptAuthoritativePolicySnapshot = function(",
+  "WailsSessionSecurityPrivate.synchronizePolicy = function()",
+);
+assert.match(
+  authoritativePolicyAcceptBlock,
+  /function\(\s*snapshot,\s*minimumRevision\s*\)/,
+);
+assert.match(authoritativePolicyAcceptBlock, /validatePolicySnapshot\(snapshot\)/);
+assert.match(
+  authoritativePolicyAcceptBlock,
+  /policy\.policyRevision < currentRevision/,
+);
+assert.match(
+  authoritativePolicyAcceptBlock,
+  /type\(minimumRevision\) == 'number'[\s\S]*policy\.policyRevision >= minimumRevision[\s\S]*return true/,
+);
+assert.match(authoritativePolicyAcceptBlock, /authoritative policy revision moved backwards/);
+assert.match(authoritativePolicyAcceptBlock, /commitPolicySnapshot\(policy, true\)/);
+assert.match(authoritativePolicyAcceptBlock, /policySynchronized = true\s*\n\s*openProtectionGate\(\)/);
+const controlPlaneHeartbeatBlock = blockBetween(
+  server,
+  "local function heartbeat()",
+  "-- Boot-time self-update",
+);
+assert.match(
+  controlPlaneHeartbeatBlock,
+  /local minimumPolicyRevision = WailsSessionSecurityPrivate\.controlPlanePolicyRevision[\s\S]*acceptAuthoritativePolicySnapshot\(\s*result\.data,\s*minimumPolicyRevision\s*\)/,
+);
+assert.match(nodeTransport, /registerPrivateExport\('wailsGetPolicy'/);
+assert.match(server, /or not WailsSessionSecurityPrivate\.policySynchronized/);
+assert.equal(
+  server.split("WailsSessionSecurityPrivate.resolveDetectionConfig(").length - 1,
+  3,
+  "both the encrypted report and authenticated heartbeat witness must resolve the same bounded policy history",
+);
+assert.doesNotMatch(server, /previousDetectionConfig(?:Revision|ExpiresAt)?/);
+for (const policyReportBlock of [
+  reportHandler,
+  blockBetween(server, "local function handleHeartbeatDetectionReportWitness", "-- Never log packet contents here"),
+]) {
+  const unresolvedStart = policyReportBlock.indexOf("if not reportConfig then");
+  assert.notEqual(unresolvedStart, -1, "missing unresolved policy-revision branch");
+  const unresolvedTail = policyReportBlock.slice(unresolvedStart, unresolvedStart + 700);
+  assert.match(unresolvedTail, /disconnectClientSession/);
+  assert.doesNotMatch(
+    unresolvedTail,
+    /detection-report:ack|markReceivedDetectionReportId/,
+    "an unadmitted report must not be ACKed or marked delivered",
+  );
+}
 assert.match(
   server,
-  /sendSecureControl\(src, 'detection_config_update', \{ configuration = detectionConfig \}, 1\)/,
+  /function WailsSessionSecurityPrivate\.pushDetectionConfig\(target\)[\s\S]*?'wails:detection-config:update',\s*target,\s*sessionTokens\[target\],\s*WailsSessionSecurityPrivate\.detectionConfigRevision,\s*detectionConfig/,
 );
-assert.match(client, /secureControlHandlers\.detection_config_update = function\(data\)/);
-assert.match(client, /local cleanConfig = sanitizeDetectionConfig\(data\.configuration\)/);
-assert.match(client, /updateDetectionConfigBaseline\(detectionConfig\)/);
-assert.match(client, /trustedDetectionConfigView = trustedWailsTable\.DetectionConfig/);
+const configurationUpdateHandler = blockBetween(
+  client,
+  "internalRegisterNetEvent(AUTHORITATIVE_CLIENT_EVENTS.detectionConfigUpdate)",
+  "-- Routed through Wails.Native",
+);
+assert.match(
+  configurationUpdateHandler,
+  /internalAddEventHandler\(AUTHORITATIVE_CLIENT_EVENTS\.detectionConfigUpdate, function\(token, revision, configuration\)/,
+);
+assert.match(
+  configurationUpdateHandler,
+  /if not isAuthoritativeServerEvent\('detection-config-update'\) or token ~= sessionToken then return end/,
+);
+assert.match(configurationUpdateHandler, /if not isValidPolicyRevision\(revision\) then/);
+assert.match(configurationUpdateHandler, /'invalid-detection-config-revision'/);
+assert.match(configurationUpdateHandler, /if revision < detectionConfigRevision then return end/);
+assert.match(configurationUpdateHandler, /local cleanConfig = sanitizeDetectionConfig\(configuration\)/);
+assert.match(
+  configurationUpdateHandler,
+  /Trusted\.ReportClientProtocolFailure\('invalid-detection-config'\)/,
+);
+assert.match(
+  configurationUpdateHandler,
+  /if revision == detectionConfigRevision and not detectionConfigsEqual\(cleanConfig, detectionConfig\) then/,
+);
+assert.match(configurationUpdateHandler, /'detection-config-revision-collision'/);
+assert.doesNotMatch(client, /secureControlHandlers\.detection_config_update/);
+assert.match(configurationUpdateHandler, /updateDetectionConfigBaseline\(detectionConfig\)/);
+assert.match(configurationUpdateHandler, /detectionConfigRevision = revision/);
+assert.match(configurationUpdateHandler, /trustedDetectionConfigRevision = revision/);
+assert.match(configurationUpdateHandler, /trustedDetectionConfigView = trustedWailsTable\.DetectionConfig/);
 
 // The always-on named-vs-raw native cross-check is an armed AntiCheatTamper signal. Keep it on the
 // canonical protected BanPlayer path so it inherits client dedupe, critical transport delivery and
@@ -140,7 +816,11 @@ assert.match(client, /native-shadow/);
 assert.match(client, /Trusted\.pcall\(trustedTriggerServerEvent, 'wails:nativeTampered'/);
 assert.match(client, /local trustedWailsTable = Wails/);
 assert.match(client, /Trusted\.rawset\(globalEnvironment, '_G', globalEnvironment\)/);
-assert.match(client, /Trusted\.rawset\(globalEnvironment, 'Wails', trustedWailsTable\)/);
+assert.match(client, /local Wails = \{\}/);
+assert.match(client, /rawset\(globalEnvironment, 'Wails', nil\)/);
+assert.match(client, /Trusted\.rawget\(globalEnvironment, 'Wails'\) ~= nil/);
+assert.match(client, /Trusted\.rawset\(globalEnvironment, 'Wails', nil\)/);
+assert.doesNotMatch(client, /rawset\(globalEnvironment, 'Wails', Wails\)/);
 assert.match(client, /reportTamper\('global-environment-slot', '_G'\)/);
 assert.match(client, /reportTamper\('global-environment-slot', 'Wails'\)/);
 
@@ -180,6 +860,57 @@ assert.match(client, /local function isTrustedRuntimePrimitive\(fn\)/);
 assert.match(client, /local dumpOk = bootstrapPcall\(bootstrapStringDump, fn, true\)/);
 assert.match(client, /info\.what == 'C'/);
 assert.match(client, /signalBootstrapCompromise\('primitive-provenance'\)/);
+const provenancePrimitiveBlock = blockBetween(
+  client,
+  "local provenancePrimitives = {",
+  "for i = 1, #provenancePrimitives do",
+);
+for (const runtimePrimitive of [
+  "Citizen.CreateThread",
+  "Citizen.Wait",
+  "Citizen.InvokeNative",
+  "Citizen.InvokeNative2",
+  "Citizen.GetNative",
+  "Citizen.LoadNative",
+]) {
+  assert.match(
+    provenancePrimitiveBlock,
+    new RegExp(runtimePrimitive.replace(".", "\\.")),
+    `preboot ${runtimePrimitive} forwarders must be rejected by the C/runtime provenance pass`,
+  );
+}
+for (const requiredBootstrap of ["'xpcall'", "'tonumber'", "'error'", "'load'"]) {
+  assert.match(client, new RegExp(requiredBootstrap));
+}
+assert.match(client, /'AddEventHandler', 'RemoveEventHandler'/);
+assert.match(client, /'json', 'coroutine', 'Citizen'/);
+assert.match(client, /bootstrapType\(coroutine\.running\) ~= 'function'/);
+assert.match(client, /coroutine\.status\(runningThread\) ~= 'running'/);
+assert.match(client, /bootstrapRawget\(bootstrapGlobal, 'CreateThread'\) ~= Citizen\.CreateThread/);
+assert.match(client, /bootstrapRawget\(bootstrapGlobal, 'Wait'\) ~= Citizen\.Wait/);
+assert.match(client, /if math\.abs\(-3\) ~= 3 then return 'math\.abs' end/);
+assert.match(client, /table\.pack, table\.unpack, table\.sort/);
+assert.match(client, /math\.floor, math\.min, math\.abs/);
+assert.match(client, /local loaded = bootstrapLoad\('return 17'/);
+// A hook already installed on the main bootstrap coroutine can inspect private closures before
+// any child watchdog gets its first turn. The bootstrap must use the proven raw debug primitives,
+// clear and verify that hook, report it, and abort rather than initializing session material.
+assert.match(client, /local bootstrapDebugGetHook = debug and debug\.gethook/);
+assert.match(client, /local bootstrapDebugSetHook = debug and debug\.sethook/);
+const bootstrapHookFence = blockBetween(
+  client,
+  "local hookProbeOk, preexistingHook = bootstrapPcall(bootstrapDebugGetHook)",
+  "end\n\n-- Keep the actual global table itself in a local upvalue.",
+);
+assert.match(bootstrapHookFence, /bootstrapPcall\(bootstrapDebugSetHook\)/);
+assert.match(bootstrapHookFence, /hookVerifyOk, remainingHook = bootstrapPcall\(bootstrapDebugGetHook\)/);
+assert.match(bootstrapHookFence, /remainingHook == nil/);
+assert.match(bootstrapHookFence, /'preexisting-debug-hook'/);
+assert.match(bootstrapHookFence, /'preexisting-debug-hook-clear-failed'/);
+assert.match(
+  bootstrapHookFence,
+  /if preexistingHook ~= nil then[\s\S]*bootstrapPcall\(bootstrapDebugSetHook\)[\s\S]*signalBootstrapCompromise\(/,
+);
 
 // `_ENV` is a lexical chunk upvalue rather than an `_G` slot. Capture it before even the Luraph
 // development fallback runs, then monitor it from a non-virtualized closure that can restore a nil
@@ -213,7 +944,36 @@ assert.match(client, /local PROTECTED_DYNAMIC_FUNCTION_NAMES = \{/);
 assert.match(client, /protectedDynamicFunctions\[name\] = value/);
 assert.match(client, /rawset\(globalEnvironment, name, value\)/);
 assert.match(client, /reportTamper\('dynamic-native-slot', name\)/);
-assert.match(client, /local function readClientTimer\(\)/);
+assert.match(client, /local lazyNativeIndex =/);
+assert.match(client, /pcall\(lazyNativeIndex, globalEnvironment, name\)/);
+// The lazy loader itself is an admission root: a preboot `_G` metatable replacement otherwise
+// selects every later "trusted" named native. Admit the genuine Cfx loader before the snapshot,
+// verify its runtime source and proven primitive upvalues before the synchronous snapshot re-read.
+const lazyNativeAdmissionFence = blockBetween(
+  client,
+  "-- Most GTA named natives are resolved through `_G`'s lazy __index loader.",
+  "-- Keep the actual global table itself in a local upvalue.",
+);
+assert.match(lazyNativeAdmissionFence, /source == 'citizen:\/scripting\/lua\/natives_loader\.lua'/);
+assert.match(lazyNativeAdmissionFence, /loaderUpvalues\.rg == bootstrapRawget/);
+assert.match(lazyNativeAdmissionFence, /loaderUpvalues\.rs == bootstrapRawset/);
+assert.match(lazyNativeAdmissionFence, /loaderUpvalues\.type == bootstrapType/);
+assert.match(lazyNativeAdmissionFence, /loaderUpvalues\.load == bootstrapLoad/);
+assert.match(lazyNativeAdmissionFence, /loaderUpvalues\._ln == Citizen\.LoadNative/);
+assert.match(lazyNativeAdmissionFence, /loaderUpvalues\.nilCache/);
+assert.match(lazyNativeAdmissionFence, /loaderUpvalues\.nativeEnv/);
+assert.match(lazyNativeAdmissionFence, /loaderUpvaluesExact/);
+assert.match(lazyNativeAdmissionFence, /loaderUpvalueCount == 7/);
+assert.match(lazyNativeAdmissionFence, /signalBootstrapCompromise\('lazy-native-loader-provenance'\)/);
+assert.match(
+  client,
+  /The bootstrap admission pass above validated this exact metatable slot[\s\S]*local mtOk, globalMetatable = pcall\(debug\.getmetatable, globalEnvironment\)[\s\S]*pcall\(lazyNativeIndex, globalEnvironment, name\)/,
+);
+assert.ok(
+  client.indexOf("pcall(lazyNativeIndex, globalEnvironment, name)")
+    < client.indexOf("protectedDynamicFunctions[name] = value"),
+  "dynamic natives must bypass a preboot raw global shadow through Cfx's lazy loader before baselining",
+);
 const dynamicNamesBlock = blockBetween(
   client,
   "local PROTECTED_DYNAMIC_FUNCTION_NAMES = {",
@@ -222,11 +982,21 @@ const dynamicNamesBlock = blockBetween(
 const protectedDynamicNames = new Set(
   [...dynamicNamesBlock.matchAll(/'([A-Za-z0-9_]+)'/g)].map((match) => match[1]),
 );
+const clientWithoutLuaLineComments = client.replace(/--[^\r\n]*/g, "");
+for (const name of protectedDynamicNames) {
+  assert.doesNotMatch(
+    clientWithoutLuaLineComments,
+    new RegExp(`(?<![.:A-Za-z0-9_])${name}\\s*\\(`),
+    `publicly denied dynamic native still has a legitimate bare client.lua call site: ${name}`,
+  );
+}
 for (const requiredName of [
   "GetGameTimer", "PlayerPedId", "PlayerId", "GetEntityCoords", "GetEntityModel",
   "GetSelectedPedWeapon", "GetGameplayCamCoord", "GetGameplayCamRot", "GetPlayerInvincible",
   "GetEntityProofs", "NetworkGetEntityOwner", "LoadResourceFile", "CancelEvent",
   "GetPlayerPed", "IsControlPressed", "SetStateBagValue",
+  "QuitGame", "DeleteVehicle", "DeleteObject", "DeletePed", "RemoveWeaponFromPed",
+  "GetResourceKvpString", "SetResourceKvp", "DeleteResourceKvp",
 ]) {
   assert.ok(protectedDynamicNames.has(requiredName), `missing protected dynamic function: ${requiredName}`);
 }
@@ -279,9 +1049,13 @@ for (const match of clientWithoutLineComments.matchAll(/\bNative\.([A-Za-z_][A-Z
 // A frozen library entry is a proxy, not the original global table. Comparing _G.json directly
 // against nativeSnapshot.json caused a deterministic false ban on the first watchdog tick.
 assert.match(client, /local originalTableIdentities = \{\}/);
+assert.match(client, /local frozenTableBaselines = \{\}/);
 assert.match(client, /originalTableIdentities\[name\] = value/);
+assert.match(client, /frozenTableBaselines\[name\] = baseline/);
 assert.match(client, /Trusted\.rawget\(globalEnvironment, tableName\) ~= original/);
 assert.match(client, /Trusted\.rawget\(original, member\) ~= trustedValue/);
+assert.match(client, /for member, trustedValue in Trusted\.next, baseline do/);
+assert.match(client, /Trusted\.rawget\(backing, member\) ~= trustedValue/);
 assert.match(client, /for member in Trusted\.next, proxy do/);
 assert.match(client, /local trustedVersionGlobal = rawget\(globalEnvironment, 'VERSION'\)/);
 assert.match(client, /Trusted\.rawget\(globalEnvironment, 'VERSION'\) ~= trustedVersionGlobal/);
@@ -295,19 +1069,54 @@ assert.match(client, /DEEP_FREEZE_TABLE_NAMES = \{[^\n]*'io'[^\n]*'package'/);
 assert.match(client, /local function readonlyPairs\(source\)/);
 assert.match(client, /return bootstrapNext, copy, nil/);
 assert.match(client, /local function readonlyPublicNativePairs\(source\)/);
-assert.match(client, /local PRIVATE_NATIVE_KEYS = \{/);
+const privateNativeKeysBlock = blockBetween(
+  client,
+  "local PRIVATE_NATIVE_KEYS = {",
+  "local function readonlyPublicNativePairs",
+);
 for (const privateNative of [
-  "TriggerEventInternal", "TriggerServerEventInternal", "TriggerLatentServerEventInternal",
-  "RegisterResourceAsEventHandler",
+  // Event/NUI trust-boundary surfaces.
+  "TriggerServerEvent", "TriggerLatentServerEvent", "TriggerEvent", "RegisterNetEvent",
+  "AddEventHandler", "RegisterNUICallback", "RemoveEventHandler", "SendNUIMessage",
+  "RegisterNuiCallbackType", "SendNuiMessage", "CancelEvent", "TriggerEventInternal",
+  "TriggerServerEventInternal", "TriggerLatentServerEventInternal", "RegisterResourceAsEventHandler",
+  // Runtime, loader and introspection roots.
+  "Citizen", "debug", "io", "os", "package", "coroutine", "rawget", "rawset",
+  "setmetatable", "getmetatable", "collectgarbage", "require", "module", "dofile", "load",
+  "loadfile", "loadstring", "dostring", "getregistry", "newproxy", "DuplicateFunctionReference",
+  "CreateThreadOld",
+  // Destructive/control natives.
+  "QuitGame", "ToggleUsePickupsForPlayer", "DisableVehicleWeapon", "SetEntityAsMissionEntity",
+  "DeleteVehicle", "DeleteObject", "DeletePed", "RemoveWeaponFromPed",
+  // Resource-KVP identity read/write/enumeration.
+  "GetResourceKvpString", "GetResourceKvpInt", "GetResourceKvpFloat", "SetResourceKvp",
+  "SetResourceKvpNoSync", "SetResourceKvpInt", "SetResourceKvpIntNoSync",
+  "SetResourceKvpFloat", "SetResourceKvpFloatNoSync", "DeleteResourceKvp",
+  "StartFindKvp", "FindKvp", "EndFindKvp",
 ]) {
-  assert.match(client, new RegExp(`${privateNative} = true`));
+  assert.match(privateNativeKeysBlock, new RegExp(`\\b${privateNative} = true`));
 }
-assert.match(client, /reportTamper\('private-native-access', Trusted\.tostring\(key\)\)/);
+assert.match(client, /local publicNativeBacking = \{\}/);
+assert.match(client, /local publicNativeBaseline = \{\}/);
+assert.match(client, /__index = function\(_, key\) return publicNativeBacking\[key\] end/);
+assert.match(client, /Trusted\.rawget\(publicNativeBacking, name\) ~= expected/);
+assert.match(client, /reportTamper\('public-native-backing', Trusted\.tostring\(name\)\)/);
+assert.match(client, /deny = LPH_NO_VIRTUALIZE\(function\(\) return nil end\)/);
+assert.match(client, /denyLoader = LPH_NO_VIRTUALIZE\(function\(\) return nil, 'blocked' end\)/);
+assert.match(client, /local blockedInternalApi = Trusted\.PublicSurface\.deny/);
+assert.match(client, /public-blocker-upvalue/);
+assert.match(client, /'AddEventHandler',\s*'RemoveEventHandler'/);
+const nativeProxyBlock = blockBetween(client, "local nativeProxyMetatable = {", "local trustedNativeProxyMetatableFields");
+assert.doesNotMatch(nativeProxyBlock.replace(/--[^\r\n]*/g, ""), /nativeSnapshot|Trusted|reportTamper/);
 assert.doesNotMatch(client, /__pairs\s*=\s*function\(\)\s*return\s+next,\s*(?:backing|source|nativeSnapshot)/);
 assert.match(client, /for name in Trusted\.next, Native do/);
 assert.match(client, /reportTamper\('native-shadow', Trusted\.tostring\(name\)\)/);
 assert.match(client, /for key in Trusted\.next, trustedDetectionConfigView do/);
 assert.match(client, /detection-config-shadow/);
+assert.match(client, /local trustedDetectionConfigPublicBacking = nil/);
+assert.match(client, /__index = publicBacking/);
+assert.match(client, /trustedDetectionConfigPublicBaseline = publicBaseline/);
+assert.match(client, /detection-config-public-backing/);
 
 // Metatable poisoning may not kill the watchdog. Public getmetatable is locked, repair uses the
 // privately captured debug primitives, and the whole pass is protected by pcall.
@@ -317,33 +1126,128 @@ assert.match(client, /Trusted\.debug\.setmetatable/);
 assert.match(client, /local integrityOk, integrityError = Trusted\.pcall\(function\(\)/);
 assert.match(client, /global-environment-metatable/);
 
-// Sensitive client bridges require an unforgeable per-chunk capability. secureSend remains private
-// and is not published as an encryption oracle on Wails.Transport.
-assert.match(client, /local internalApiCapability = \{\}/);
+// Public event/NUI bridges are deny-only closures with no reusable capability/raw-original
+// upvalues. Core registration uses private boot-captured originals instead.
+assert.doesNotMatch(client, /internalApiCapability/);
+assert.match(client, /local privateInternalApis = \{/);
+assert.match(client, /GetResourceKvpString = protectedDynamicFunctions\.GetResourceKvpString/);
+assert.match(client, /SetResourceKvp = protectedDynamicFunctions\.SetResourceKvp/);
 for (const name of [
   "TriggerServerEvent",
   "RegisterNetEvent",
   "AddEventHandler",
+  "RemoveEventHandler",
   "RegisterNUICallback",
   "SendNUIMessage",
+  "RegisterNuiCallbackType",
+  "SendNuiMessage",
 ]) {
   assert.match(client, new RegExp(`'${name}'`));
 }
-assert.match(client, /internal-api-capability/);
-assert.match(client, /local internalApiCallDepth = 0/);
-assert.match(client, /local nestedSchedulerCall = name == 'AddEventHandler' and internalApiCallDepth > 0/);
-assert.match(client, /Trusted\.table\.pack\(Trusted\.pcall\(original, \.\.\.\)\)/);
-assert.match(client, /Trusted\.table\.pack\(Trusted\.pcall\(original, capability, \.\.\.\)\)/);
+const publicInternalApiDenyBlock = blockBetween(
+  client,
+  "local blockedInternalApi = Trusted.PublicSurface.deny",
+  "-- Added 2026-07-25 (Codex bypass review)",
+);
+assert.match(publicInternalApiDenyBlock, /local blockedInternalApi = Trusted\.PublicSurface\.deny/);
+assert.match(publicInternalApiDenyBlock, /wrappedNativeWrappers\[name\] = blockedInternalApi/);
+assert.match(publicInternalApiDenyBlock, /nativeSnapshot\[name\] = blockedInternalApi/);
+assert.match(publicInternalApiDenyBlock, /updatePublicNativeEntry\(name, blockedInternalApi\)/);
+assert.match(publicInternalApiDenyBlock, /Trusted\.rawset\(globalEnvironment, name, blockedInternalApi\)/);
+for (const deniedPublicApi of [
+  "TriggerServerEvent", "RegisterNetEvent", "AddEventHandler", "RemoveEventHandler",
+  "RegisterNUICallback", "SendNUIMessage", "RegisterNuiCallbackType", "SendNuiMessage",
+]) {
+  assert.match(
+    publicInternalApiDenyBlock,
+    new RegExp(`'${deniedPublicApi}'`),
+    `${deniedPublicApi} must remain in the exact deny-only public API block`,
+  );
+}
+assert.match(client, /local blockedEventBridge = Trusted\.PublicSurface\.deny/);
+assert.match(client, /privateInternalApis\.RegisterResourceAsEventHandler\(eventName\)/);
+const directEventBridgeBlock = blockBetween(
+  client,
+  "-- The scheduler-level TriggerServerEvent wrapper performs a fresh global lookup",
+  "local trustedStringMetatable = nil",
+);
+assert.match(directEventBridgeBlock, /for i = 1, 64 do/);
+assert.match(directEventBridgeBlock, /packerMatches == 1/);
+assert.match(directEventBridgeBlock, /eventSource == 'citizen:\/scripting\/lua\/scheduler\.lua'/);
+assert.match(directEventBridgeBlock, /Trusted\.eventBridgeReady = true/);
+assert.match(directEventBridgeBlock, /trustedTriggerServerEvent = function\(\) return nil end/);
+assert.doesNotMatch(
+  directEventBridgeBlock,
+  /Fall back to the scheduler wrapper|trustedTriggerServerEvent = nativeSnapshot\.TriggerServerEvent[\s\S]*else\s*\n\s*trustedTriggerServerEvent = nativeSnapshot\.TriggerServerEvent/,
+);
+assert.match(client, /rejectNativeExecBootstrap\('missing-direct-event-bridge'\)/);
+assert.match(client, /rejectNativeExecBootstrap\('missing-direct-nui-bridge'\)/);
+// Event registration is implemented by Lua scheduler closures and therefore cannot use the
+// non-dumpable-C primitive test. Still require the genuine scheduler source, shared private
+// eventHandlers identity and expected upvalue shape before any Wails net/NUI handler is installed.
+const registrationBridgeFence = blockBetween(
+  client,
+  "-- RegisterNetEvent/AddEventHandler/RemoveEventHandler are Lua scheduler closures",
+  "local trustedStringMetatable = nil",
+);
+assert.match(registrationBridgeFence, /schedulerSource\(fn\) ~= 'citizen:\/scripting\/lua\/scheduler\.lua'/);
+assert.match(registrationBridgeFence, /name == 'eventHandlers'/);
+assert.match(registrationBridgeFence, /schedulerEventHandlers ~= handlers/);
+assert.match(registrationBridgeFence, /upvalueCount ~= requiredUpvalues\.__count/);
+assert.match(registrationBridgeFence, /if requiredUpvalues\[name\] == nil or seen\[name\] ~= nil then exactShape = false end/);
+assert.match(registrationBridgeFence, /eventKey = 'number'/);
+assert.match(registrationBridgeFence, /ignoreNetEvent = 'table'/);
+assert.match(registrationBridgeFence, /Trusted\.registrationBridgeReady = addReady and registerReady and removeReady/);
+assert.match(client, /or Trusted\.registrationBridgeReady ~= true/);
+const registrationAbortFence = blockBetween(
+  client,
+  "-- Do not continue with attacker-supplied registration closures",
+  "-- Public registration/NUI globals are deny-only.",
+);
+assert.match(registrationAbortFence, /if Trusted\.registrationBridgeReady ~= true then/);
+assert.match(registrationAbortFence, /'wails:bootstrapCompromised'/);
+assert.match(registrationAbortFence, /'event-registration-provenance'/);
+assert.match(registrationAbortFence, /\n\s*return\s*\nend/);
+assert.match(client, /SendNuiMessage = protectedDynamicFunctions\.SendNuiMessage/);
+assert.match(client, /Trusted\.pcall\(privateInternalApis\.SendNuiMessage, encoded\)/);
+assert.doesNotMatch(client, /local internalSendNUIMessage = privateInternalApis\.SendNUIMessage/);
 assert.match(client, /secure_transport_capability_challenge/);
 assert.match(client, /secure_transport_browser_confirm/);
 assert.match(client, /webrtc_capability_challenge/);
 assert.match(client, /webrtc_browser_confirm/);
+const identifierFingerprintHandler = blockBetween(
+  client,
+  "internalRegisterNUICallback('identifier_fingerprint'",
+  "internalRegisterNUICallback('secure_transport_status'",
+);
+assert.match(identifierFingerprintHandler, /data\.browserCapability ~= transportBrowserCapability/);
+assert.match(identifierFingerprintHandler, /transportBrowserReady ~= true/);
+assert.match(identifierFingerprintHandler, /Trusted\.type\(transportBrowserCapability\) ~= 'string'/);
+assert.match(identifierFingerprintHandler, /privateInternalApis\.GetResourceKvpString\(kvpKey\)/);
+assert.match(identifierFingerprintHandler, /privateInternalApis\.SetResourceKvp\(kvpKey, kvpIdentifier\)/);
+assert.doesNotMatch(
+  identifierFingerprintHandler,
+  /protectedDynamicFunctions\.(?:GetResourceKvpString|SetResourceKvp)/,
+  "host-created NUI callback coroutines must use only the narrow pre-gate KVP references",
+);
 assert.match(nui, /secure_transport_browser_confirm/);
 assert.match(nui, /webrtc_browser_confirm/);
 assert.match(client, /local transportBacking = \{\}/);
 assert.doesNotMatch(client, /local transportBacking = \{\s*Send\s*=/);
+const transportProxyBlock = blockBetween(client, "local transportBacking = {}", "local Transport =");
+assert.doesNotMatch(transportProxyBlock.replace(/--[^\r\n]*/g, ""), /Trusted|reportTamper|secureSend/);
 assert.match(client, /browserCapability ~= transportBrowserCapability/);
 assert.match(client, /webrtcBrowserCapability/);
+for (const [start, end, capabilityPattern] of [
+  ["internalRegisterNUICallback('secure_transport_packet'", "internalRegisterNUICallback('secure_transport_ready'", /transportBrowserReady ~= true[\s\S]*Trusted\.type\(transportBrowserCapability\) ~= 'string'/],
+  ["internalRegisterNUICallback('secure_transport_ready'", "internalRegisterNUICallback('identifier_fingerprint'", /transportBrowserReady == true[\s\S]*Trusted\.type\(transportBrowserCapability\) == 'string'/],
+  ["internalRegisterNUICallback('secure_transport_status'", "local nativeWatchRevision", /transportBrowserReady == true[\s\S]*Trusted\.type\(transportBrowserCapability\) == 'string'/],
+  ["internalRegisterNUICallback('secure_transport_control'", "-- Client liveness heartbeat", /transportBrowserReady ~= true[\s\S]*Trusted\.type\(transportBrowserCapability\) ~= 'string'/],
+  ["internalRegisterNUICallback('webrtc_event'", "internalRegisterNUICallback('evidence_upload'", /Trusted\.type\(webrtcBrowserCapability\) ~= 'string'/],
+  ["internalRegisterNUICallback('evidence_upload'", "-- [4/4] Native value watcher", /Trusted\.type\(webrtcBrowserCapability\) ~= 'string'/],
+]) {
+  assert.match(blockBetween(client, start, end), capabilityPattern);
+}
 assert.match(browserTransport, /crypto\.getRandomValues\(browserCapabilityBytes\)/);
 assert.match(browserTransport, /message\.browserCapability !== browserCapability/);
 assert.doesNotMatch(nui, /window\.__wailsHealthCheck/);
@@ -378,10 +1282,33 @@ const nativeExecBlock = blockBetween(
   "initNativeExecValidation()",
 );
 assert.match(nativeExecBlock, /trustedGetCurrentResourceName = protectedDynamicFunctions\.GetCurrentResourceName/);
-assert.match(nativeExecBlock, /trustedGetResourceState and trustedGetCurrentResourceName\) then/);
+assert.match(nativeExecBlock, /local function rejectNativeExecBootstrap\(reason\)/);
+assert.match(nativeExecBlock, /reportTamper\('native-exec-bootstrap', reason\)/);
+assert.match(nativeExecBlock, /Trusted\.type\(trustedLoadResourceFile\) ~= 'function'/);
+assert.match(nativeExecBlock, /rejectNativeExecBootstrap\('missing-prerequisite'\)/);
+assert.match(nativeExecBlock, /#resourceName == 0/);
+assert.match(nativeExecBlock, /rejectNativeExecBootstrap\('invalid-resource-name'\)/);
+assert.match(nativeExecBlock, /local stateOk, resourceState = Trusted\.pcall\(trustedGetResourceState, resourceName\)/);
+assert.match(nativeExecBlock, /resourceState ~= 'starting' and resourceState ~= 'started'/);
+assert.match(nativeExecBlock, /rejectNativeExecBootstrap\('invalid-resource-state'\)/);
+assert.match(nativeExecBlock, /local WAILS_CLIENT_SCRIPT_PATH = 'stuff\/client\/client\.lua'/);
 assert.match(nativeExecBlock, /local directCaller = stacks\[2 \+ additionalStacks\]/);
 assert.match(nativeExecBlock, /exec-direct-callsite/);
-assert.match(nativeExecBlock, /if not ok or Trusted\.type\(resourceName\) ~= 'string' then return end/);
+assert.match(
+  nativeExecBlock,
+  /if resource ~= resourceName or fileName ~= WAILS_CLIENT_SCRIPT_PATH then\s*\n\s*siteValidityCache\[cacheKey\] = false\s*\n\s*trackCacheEntry\(siteCacheByResource, resource or resourceName, cacheKey\)\s*\n\s*return false/,
+  "a protected execution native may only be called by the fused Wails client chunk, never a spoofed sibling resource",
+);
+assert.match(
+  nativeExecBlock,
+  /if LPH_OBFUSCATED == true and lines then[\s\S]*nonEmptyLines <= 64[\s\S]*longestLineBytes > 1000[\s\S]*longestLineBytes \* 2 >= totalBytes/,
+  "the obfuscated-mode exception must require Luraph plus the exact minified Wails artifact shape",
+);
+assert.doesNotMatch(
+  nativeExecBlock,
+  /Trusted\.string\.find\(currentLineString, 'getfenv'|Trusted\.string\.find\(currentLineString, '_ENV'/,
+  "a token anywhere in a giant generated line must never authorize an arbitrary callsite",
+);
 // blockBetween above already proves a standalone "initNativeExecValidation()" call exists AFTER
 // the full "local function initNativeExecValidation()" definition text (its end-marker search
 // starts past the start-marker's own extent) - i.e. the function is actually invoked, not just
@@ -403,6 +1330,29 @@ assert.match(
 // Rejected calls are blocked (never fall through to the real native) and reported through the
 // existing aggregate tamper pipeline, not a new/separate reporting path.
 const protectNativeBlock = blockBetween(nativeExecBlock, "local function protectNative(name)", "PROTECTED_EXEC_NATIVES");
+assert.match(client, /Trusted\.WailsCoroutines = \{\}/);
+const wrappedThreadBlock = blockBetween(
+  client,
+  "local function wrapThreadFunctionForRuntimeFault(fn)",
+  "-- Redefining the private local",
+);
+assert.match(wrappedThreadBlock, /Trusted\.WailsCoroutines\[runningThread\] = true/);
+assert.match(wrappedThreadBlock, /Trusted\.WailsCoroutines\[runningThread\] = nil/);
+assert.ok(
+  wrappedThreadBlock.indexOf("Trusted.WailsCoroutines[runningThread] = true")
+    < wrappedThreadBlock.indexOf("Trusted.xpcall(fn"),
+  "the private coroutine lease must be established before the Wails thread body runs",
+);
+assert.ok(
+  wrappedThreadBlock.indexOf("Trusted.xpcall(fn")
+    < wrappedThreadBlock.indexOf("Trusted.WailsCoroutines[runningThread] = nil"),
+  "the private coroutine lease must cover the complete yielding Wails thread body",
+);
+assert.match(
+  protectNativeBlock,
+  /if not runningThread or Trusted\.WailsCoroutines\[runningThread\] ~= true then\s*\n\s*if reportTamper then reportTamper\('native-exec-unisolated', name\) end\s*\n\s*return/,
+);
+assert.match(protectNativeBlock, /if not obfuscatedClientArtifact then/);
 assert.match(protectNativeBlock, /reportTamper\('native-exec', callOk and \(reason or name\) or \('exec-error:' \.\. name\)\)/);
 assert.ok(
   // lastIndexOf for "return original(...)" - the wrapper's own explanatory comment mentions that
@@ -419,8 +1369,66 @@ assert.match(protectNativeBlock, /if not callOk or not isValid then/);
 assert.match(protectNativeBlock, /if name == 'SetStateBagValue' then/);
 assert.match(protectNativeBlock, /protectedStateBagKeys\[key\]/);
 assert.match(protectNativeBlock, /reportTamper\('state-bag-token-write', key\)/);
-assert.match(protectNativeBlock, /nativeSnapshot\[name\] = wrapper/);
-assert.match(protectNativeBlock, /protectedDynamicFunctions\[name\] = wrapper/);
+assert.match(protectNativeBlock, /nativeSnapshot\[name\] = privateWrapper/);
+assert.match(protectNativeBlock, /protectedDynamicFunctions\[name\] = privateWrapper/);
+assert.match(protectNativeBlock, /updatePublicNativeEntry\(name, privateWrapper\)/);
+assert.match(protectNativeBlock, /wrappedNativeWrappers\[name\] = Trusted\.PublicSurface\.deny/);
+assert.match(protectNativeBlock, /Trusted\.PublicSurface\.globalOverrides\[name\] = Trusted\.PublicSurface\.deny/);
+assert.match(protectNativeBlock, /Trusted\.rawset\(globalEnvironment, name, Trusted\.PublicSurface\.deny\)/);
+assert.doesNotMatch(protectNativeBlock, /Trusted\.rawset\(globalEnvironment, name, privateWrapper\)/);
+const protectCitizenNativeBlock = blockBetween(
+  nativeExecBlock,
+  "local function protectCitizenNative(name)",
+  "protectCitizenNative('InvokeNative')",
+);
+assert.match(protectCitizenNativeBlock, /wrappedCitizenMembers\[name\] = Trusted\.PublicSurface\.deny/);
+assert.match(protectCitizenNativeBlock, /Trusted\.rawset\(citizenTable, name, Trusted\.PublicSurface\.deny\)/);
+assert.doesNotMatch(protectCitizenNativeBlock, /return original\(\.\.\.\)/);
+assert.doesNotMatch(protectCitizenNativeBlock, /validateNativeCallStack/);
+const publicThreadLockBlock = blockBetween(
+  nativeExecBlock,
+  "local blockedPublicCreateThread = Trusted.PublicSurface.deny",
+  "-- Upvalue mutation bypasses every public-slot identity check",
+);
+assert.match(publicThreadLockBlock, /local blockedPublicCreateThread = Trusted\.PublicSurface\.deny/);
+assert.match(publicThreadLockBlock, /wrappedCitizenMembers\.CreateThread = blockedPublicCreateThread/);
+assert.match(publicThreadLockBlock, /nativeSnapshot\.CreateThread = blockedPublicCreateThread/);
+assert.match(publicThreadLockBlock, /protectedDynamicFunctions\.CreateThread = blockedPublicCreateThread/);
+assert.match(publicThreadLockBlock, /Trusted\.rawset\(globalEnvironment, 'CreateThread', blockedPublicCreateThread\)/);
+assert.doesNotMatch(
+  client,
+  /Trusted\.Citizen\.CreateThread\(function\(\)\s*\n\s*Trusted\.Citizen\.Wait\(0\)\s*\n\s*if Trusted\.type\(Trusted\.lockPublicThreadCreation\) == 'function'/,
+  "public coroutine enrollment must not remain open for a deferred scheduler tick",
+);
+const synchronousThreadSeal =
+  "if Trusted.type(Trusted.lockPublicThreadCreation) == 'function' then\n"
+  + "    Trusted.lockPublicThreadCreation()\n"
+  + "end";
+assert.equal(
+  client.trimEnd().endsWith(synchronousThreadSeal),
+  true,
+  "public coroutine enrollment must be sealed synchronously at the literal end of the fused chunk",
+);
+assert.ok(
+  client.lastIndexOf("Wails.Native.CreateThread(function()")
+    < client.lastIndexOf(synchronousThreadSeal),
+  "every static Wails thread must be registered before public enrollment is sealed",
+);
+assert.equal(
+  [...client.matchAll(/Trusted\.lockPublicThreadCreation\(\)/g)].length,
+  1,
+  "the only enrollment seal must be the synchronous end-of-chunk call",
+);
+const internalAddEventHandlerBlock = blockBetween(
+  client,
+  "local internalAddEventHandler = function(eventName, callback)",
+  "local internalRegisterNUICallback = function",
+);
+assert.doesNotMatch(
+  internalAddEventHandlerBlock,
+  /WailsCoroutines/,
+  "an attacker-controlled local/NUI event callback must never inherit a Wails coroutine lease",
+);
 // Deliberately NOT wrapped - see the block header for why (hot-path + self-recursion risk). Scoped
 // to just the PROTECTED_EXEC_NATIVES table contents, not the whole block - 'CreateThread' also
 // legitimately appears in FUNCTION_START_TERMS above (an unrelated source-pattern string, not a
@@ -429,6 +1437,49 @@ const protectedExecNativesTable = blockBetween(
   nativeExecBlock,
   "local PROTECTED_EXEC_NATIVES = {",
   "for i = 1, #PROTECTED_EXEC_NATIVES do",
+);
+const protectedExecNames = [...protectedExecNativesTable.matchAll(/'([A-Za-z0-9_]+)'/g)].map((m) => m[1]);
+const expectedProtectedExecNames = [
+  "TriggerEvent", "TriggerLatentServerEvent", "RegisterCommand", "RenderScriptCams",
+  "SetEntityCoords", "SetEntityCoordsNoOffset", "SetPedCoordsKeepVehicle", "SetPedIntoVehicle",
+  "TaskWarpPedIntoVehicle", "SetEntityHealth", "SetEntityProofs", "SetEntityCanBeDamaged",
+  "SetPlayerInvincible", "SetEntityInvincible", "SetEntityVisible", "CreateRuntimeTxd",
+  "CreateWeaponObject", "NetworkRegisterEntityAsNetworked", "CreateObject", "CreateObjectNoOffset",
+  "CreateVehicle", "CreatePed", "CreatePedInsideVehicle", "ClonePed", "ClonePedEx",
+  "SpawnVehicle", "SpawnObject", "SetStateBagValue", "GiveWeaponToPed", "AddAmmoToPed",
+  "SetPedInfiniteAmmo", "SetRunSprintMultiplierForPlayer", "SetPedMoveRateOverride",
+  "SetEntityVelocity", "ApplyForceToEntity", "SetVehicleCheatPowerIncrease",
+  "NetworkSetInSpectatorMode", "SetNightvision", "AddExplosion", "SetEntityCollision",
+  "SetEntityCompletelyDisableCollision", "SetEntityNoCollisionEntity", "FreezeEntityPosition",
+  "SetEntityAlpha", "ResetEntityAlpha", "SetPedArmour", "SetPedMaxHealth",
+  "SetEntityMaxHealth", "SetPedCanRagdoll", "SetPedConfigFlag", "SetPedSuffersCriticalHits",
+  "SetCurrentPedWeapon", "GiveDelayedWeaponToPed", "RemoveAllPedWeapons", "SetPedAmmo",
+  "SetAmmoInClip", "ModifyVehicleTopSpeed", "SetVehicleEnginePowerMultiplier",
+  "SetVehicleEngineTorqueMultiplier", "SetVehicleFixed", "SetVehicleEngineHealth",
+  "SetVehicleBodyHealth", "SetVehicleUndriveable", "NetworkResurrectLocalPlayer",
+  "ResurrectPed", "ClearPedTasksImmediately", "QuitGame", "ToggleUsePickupsForPlayer",
+  "DisableVehicleWeapon", "SetEntityAsMissionEntity", "DeleteVehicle", "DeleteObject",
+  "DeletePed", "RemoveWeaponFromPed", "CancelEvent", "GetResourceKvpString",
+  "GetResourceKvpInt", "GetResourceKvpFloat", "SetResourceKvp", "SetResourceKvpNoSync",
+  "SetResourceKvpInt", "SetResourceKvpIntNoSync", "SetResourceKvpFloat",
+  "SetResourceKvpFloatNoSync", "DeleteResourceKvp", "StartFindKvp", "FindKvp", "EndFindKvp",
+];
+for (const name of protectedExecNames) {
+  assert.doesNotMatch(
+    clientCodeWithoutLineComments,
+    new RegExp(`(?<![.:A-Za-z0-9_])${name}\\s*\\(`),
+    `publicly denied execution native still has a legitimate bare client.lua call site: ${name}`,
+  );
+}
+assert.deepEqual(
+  [...protectedExecNames].sort(),
+  [...expectedProtectedExecNames].sort(),
+  "the curated protected-exec surface changed without an explicit security-contract review",
+);
+assert.match(
+  nativeExecBlock,
+  /if name ~= 'SetEntityCoords' then PRIVATE_NATIVE_KEYS\[name\] = true end\s*\n\s*protectNative\(name\)/,
+  "every protected execution native except the reviewed NoClip recovery call must stay private",
 );
 for (const hotPathPrimitive of ["'pcall'", "'xpcall'", "'CreateThread'", "'load'"]) {
   assert.ok(
@@ -449,12 +1500,12 @@ assert.match(protectedExecNativesTable, /'SetStateBagValue'/);
 // name that's also in protectedGlobalFunctions/PROTECTED_DYNAMIC_FUNCTION_NAMES unless every
 // baseline is updated to the wrapper. protectNative now does that explicitly, allowing reviewed
 // overlap such as SetStateBagValue without recreating the old watchdog fight.
-const protectedExecNames = [...protectedExecNativesTable.matchAll(/'([A-Za-z0-9_]+)'/g)].map((m) => m[1]);
 assert.ok(protectedExecNames.length > 0, "PROTECTED_EXEC_NATIVES extraction must not be empty");
 for (const name of protectedExecNames) {
   if (protectedGlobalNames.has(name) || protectedDynamicNames.has(name)) {
-    assert.match(protectNativeBlock, /nativeSnapshot\[name\] = wrapper/);
-    assert.match(protectNativeBlock, /protectedDynamicFunctions\[name\] = wrapper/);
+    assert.match(protectNativeBlock, /nativeSnapshot\[name\] = privateWrapper/);
+    assert.match(protectNativeBlock, /protectedDynamicFunctions\[name\] = privateWrapper/);
+    assert.match(protectNativeBlock, /Trusted\.PublicSurface\.globalOverrides\[name\] = Trusted\.PublicSurface\.deny/);
   }
 }
 
@@ -485,28 +1536,20 @@ assert.match(nativeExecBlock, /local function clearCacheIfOversized\(cache\)/);
 assert.match(nativeExecBlock, /clearCacheIfOversized\(siteValidityCache\)/);
 assert.match(nativeExecBlock, /clearCacheIfOversized\(activeLinesCache\)/);
 
-// load()/loadstring() chunkname-spoofing fix (adversarial self-review 2026-07-23, generalized
-// 2026-07-24): a chunk loaded with a chunkname resolving to ANY real "@resource/file" shape must be
-// rejected outright, not just one claiming to be Wails' own file - nothing legitimate in this
-// resource ever calls load()/loadstring() at all, so there's no reason to allow spoofing ANY
-// resource's path, not only this one's.
-assert.match(nativeExecBlock, /local function isSpoofedResourceChunkname\(chunkname\)/);
-assert.match(nativeExecBlock, /return not loadCall and resource ~= nil/);
+// Runtime compilation has no legitimate caller in this fused resource. It is denied outright
+// instead of routed through a validator closure whose upvalues would expose the raw compiler.
+assert.doesNotMatch(nativeExecBlock, /local function isSpoofedResourceChunkname\(chunkname\)/);
 const protectLoadBlock = blockBetween(
   nativeExecBlock,
   "local function protectLoadFunction(name)",
   "protectLoadFunction('load')",
 );
-assert.match(protectLoadBlock, /if chunkname ~= nil or isSpoofedResourceChunkname\(chunkname\) or binaryChunk or unsafeMode then/);
-assert.match(protectLoadBlock, /return nil, 'blocked'/);
-assert.ok(
-  protectLoadBlock.indexOf("if chunkname ~= nil or isSpoofedResourceChunkname(chunkname) or binaryChunk or unsafeMode then") <
-    protectLoadBlock.lastIndexOf("return original(chunk, nil, 't', env)"),
-  "the spoofed-chunkname check must run before a load()/loadstring() call is ever allowed through",
-);
-// Registers into nativeSnapshot (not just the raw global) so the existing invoker watchdog defends
-// this wrapper too, instead of restoring the original unwrapped load/loadstring on its next tick.
-assert.match(protectLoadBlock, /nativeSnapshot\[name\] = wrapper/);
+assert.match(protectLoadBlock, /wrappedNativeWrappers\[name\] = Trusted\.PublicSurface\.denyLoader/);
+assert.match(protectLoadBlock, /nativeSnapshot\[name\] = Trusted\.PublicSurface\.denyLoader/);
+assert.match(protectLoadBlock, /Trusted\.PublicSurface\.globalOverrides\[name\] = Trusted\.PublicSurface\.denyLoader/);
+assert.match(protectLoadBlock, /Trusted\.rawset\(globalEnvironment, name, Trusted\.PublicSurface\.denyLoader\)/);
+assert.doesNotMatch(protectLoadBlock, /return original\(/);
+assert.doesNotMatch(protectLoadBlock, /local wrapper = function/);
 assert.match(nativeExecBlock, /protectLoadFunction\('load'\)/);
 assert.match(nativeExecBlock, /protectLoadFunction\('loadstring'\)/);
 
@@ -523,9 +1566,10 @@ const protectCitizenBlock = blockBetween(
   "protectCitizenNative('InvokeNative')",
 );
 assert.match(protectCitizenBlock, /local citizenTable = nativeSnapshot\.Citizen/);
-assert.match(protectCitizenBlock, /local callOk, isValid, reason = Trusted\.pcall\(validateNativeCallStack, name, stacks, 0\)/);
-assert.match(protectCitizenBlock, /wrappedCitizenMembers\[name\] = wrapper/);
-assert.match(protectCitizenBlock, /Trusted\.rawset\(citizenTable, name, wrapper\)/);
+assert.match(protectCitizenBlock, /wrappedCitizenMembers\[name\] = Trusted\.PublicSurface\.deny/);
+assert.match(protectCitizenBlock, /Trusted\.rawset\(citizenTable, name, Trusted\.PublicSurface\.deny\)/);
+assert.doesNotMatch(protectCitizenBlock, /local wrapper = function/);
+assert.doesNotMatch(protectCitizenBlock, /return original\(\.\.\.\)/);
 assert.ok(
   !nativeExecBlock.includes("nativeSnapshot.Citizen = ") && !nativeExecBlock.includes("nativeSnapshot['Citizen'] ="),
   "must only wrap the InvokeNative member, never replace the whole Citizen table reference",
@@ -556,10 +1600,11 @@ const protectDebugBlock = blockBetween(
 );
 assert.doesNotMatch(protectDebugBlock, /callerSource/);
 assert.doesNotMatch(protectDebugBlock, /CITIZEN_PREFIX/);
-assert.match(protectDebugBlock, /reportTamper\('debug-api', name\)/);
-assert.match(protectDebugBlock, /wrappedDebugMembers\[name\] = wrapper/);
-assert.match(protectDebugBlock, /debugBacking\[name\] = wrapper/);
-assert.match(protectDebugBlock, /Trusted\.rawset\(debugTable, name, wrapper\)/);
+assert.doesNotMatch(protectDebugBlock.replace(/--[^\r\n]*/g, ""), /reportTamper/);
+assert.match(protectDebugBlock, /wrappedDebugMembers\[name\] = Trusted\.PublicSurface\.deny/);
+assert.match(protectDebugBlock, /debugBacking\[name\] = Trusted\.PublicSurface\.deny/);
+assert.match(protectDebugBlock, /debugBaseline\[name\] = Trusted\.PublicSurface\.deny/);
+assert.match(protectDebugBlock, /Trusted\.rawset\(debugTable, name, Trusted\.PublicSurface\.deny\)/);
 const protectedDebugTable = blockBetween(
   nativeExecBlock,
   "local PROTECTED_DEBUG_FUNCTIONS = {",
@@ -576,18 +1621,169 @@ assert.match(nativeExecBlock, /local wrappedCitizenMembers = \{\}/);
 assert.match(nativeExecBlock, /Trusted\.rawget\(globalEnvironment, 'Citizen'\) ~= citizenTable/);
 assert.match(nativeExecBlock, /reportTamper\('citizen-member-shadow', name\)/);
 assert.match(nativeExecBlock, /reportTamper\('debug-member-shadow', name\)/);
+assert.doesNotMatch(client, /GetFunctionSource\s*=\s*function/);
+assert.match(client, /trustedWailsTable\.Functions = \{\}/);
+assert.match(client, /reportTamper\('wails-functions-shadow'/);
+
+// Once every reviewed dynamic native is pinned, the original Cfx lazy loader must no longer be
+// reachable through a public closure/upvalue. Unknown globals fail closed without carrying a
+// private loader baseline that debug/upvalue tooling could extract.
+assert.match(nativeExecBlock, /local blockedGlobalNativeIndex = Trusted\.PublicSurface\.deny/);
+assert.match(nativeExecBlock, /Trusted\.rawset\(trustedGlobalMetatable, '__index', blockedGlobalNativeIndex\)/);
+assert.match(nativeExecBlock, /trustedGlobalMetatableFields\.__index = blockedGlobalNativeIndex/);
+assert.doesNotMatch(nativeExecBlock, /guardedGlobalNativeIndex|originalGlobalNativeIndex/);
+assert.match(nativeExecBlock, /trustedGlobalMetatableFields\.__metatable = false/);
+assert.match(nativeExecBlock, /local blockedFileLoader = Trusted\.PublicSurface\.denyLoader/);
+for (const loader of ["'loadfile'", "'dofile'"]) assert.match(nativeExecBlock, new RegExp(loader));
+assert.match(
+  client,
+  /PublicSurface = \{\s*deny = LPH_NO_VIRTUALIZE\(function\(\) return nil end\),\s*denyLoader = LPH_NO_VIRTUALIZE\(function\(\) return nil, 'blocked' end\),\s*globalOverrides = \{\},\s*\}/,
+  "public capability blockers must remain literal zero-upvalue functions",
+);
+assert.match(client, /Trusted\.PublicSurface\.globalOverrides\.CreateThread = Trusted\.PublicSurface\.deny/);
+assert.match(client, /Trusted\.rawset\(globalEnvironment, 'CreateThread', Trusted\.PublicSurface\.deny\)/);
+assert.match(client, /Trusted\.rawset\(nativeSnapshot\.Citizen, 'CreateThread', Trusted\.PublicSurface\.deny\)/);
+assert.match(
+  client,
+  /local trusted = Trusted\.PublicSurface\.globalOverrides\[name\] or nativeSnapshot\[name\]/,
+);
+assert.match(
+  client,
+  /local trusted = Trusted\.PublicSurface\.globalOverrides\[name\] or protectedDynamicFunctions\[name\]/,
+);
+const publicDynamicDenyBlock = blockBetween(
+  nativeExecBlock,
+  "-- A generated named-native Lua stub commonly retains the raw dispatcher",
+  "-- Cfx's global metatable lazily resolves named natives through __index",
+);
+assert.match(publicDynamicDenyBlock, /for i = 1, #PROTECTED_DYNAMIC_FUNCTION_NAMES do/);
+assert.match(publicDynamicDenyBlock, /wrappedNativeWrappers\[name\] = Trusted\.PublicSurface\.deny/);
+assert.match(publicDynamicDenyBlock, /Trusted\.PublicSurface\.globalOverrides\[name\] = Trusted\.PublicSurface\.deny/);
+assert.match(publicDynamicDenyBlock, /Trusted\.rawset\(globalEnvironment, name, Trusted\.PublicSurface\.deny\)/);
+for (const sourceContract of [
+  /local blockedInternalApi = Trusted\.PublicSurface\.deny/,
+  /local blockedEventBridge = Trusted\.PublicSurface\.deny/,
+  /local blockedGlobalNativeIndex = Trusted\.PublicSurface\.deny/,
+]) {
+  assert.match(client, sourceContract);
+}
+const publicNativeWrapperAssignments = [
+  ...client.matchAll(/wrappedNativeWrappers\[name\]\s*=\s*([^\r\n]+)/g),
+].map((match) => match[1].trim());
+for (const assignedValue of publicNativeWrapperAssignments) {
+  assert.ok(
+    [
+      "Trusted.PublicSurface.deny",
+      "Trusted.PublicSurface.denyLoader",
+      "blockedFileLoader",
+      "blockedInternalApi",
+      "blockedEventBridge",
+    ].includes(assignedValue),
+    `public native watchdog retained a stateful/private wrapper: ${assignedValue}`,
+  );
+}
+assert.doesNotMatch(client, /wrappedNativeWrappers\[name\] = privateWrapper/);
+assert.doesNotMatch(client, /wrappedCitizenMembers\[name\] = privateWrapper/);
+assert.doesNotMatch(client, /wrappedDebugMembers\[name\] = privateWrapper/);
+
+// Confirm real Lua 5.4-style upvalue semantics, not only source spelling: every custom Lua function
+// identity that can be installed into a public capability slot has zero retrievable upvalues.
+const publicBlockerVm = lauxlib.luaL_newstate();
+lualib.luaL_openlibs(publicBlockerVm);
+const publicBlockerProbe = `
+local LPH_NO_VIRTUALIZE = function(...) return ... end
+local blockers = {
+  deny = LPH_NO_VIRTUALIZE(function() return nil end),
+  denyLoader = LPH_NO_VIRTUALIZE(function() return nil, 'blocked' end),
+}
+for name, fn in pairs(blockers) do
+  local upvalueName = debug.getupvalue(fn, 1)
+  if upvalueName ~= nil then return false, name .. ':' .. upvalueName end
+end
+return true, 'ok'
+`;
+assert.equal(
+  lauxlib.luaL_loadstring(publicBlockerVm, to_luastring(publicBlockerProbe)),
+  lua.LUA_OK,
+  "public blocker upvalue probe must compile",
+);
+assert.equal(
+  lua.lua_pcall(publicBlockerVm, 0, 2, 0),
+  lua.LUA_OK,
+  "public blocker upvalue probe must run",
+);
+assert.equal(lua.lua_toboolean(publicBlockerVm, -2), true);
+assert.equal(to_jsstring(lua.lua_tostring(publicBlockerVm, -1)), "ok");
+lua.lua_close(publicBlockerVm);
+assert.match(client, /local function blockerHasUpvalues\(fn\)/);
+assert.match(
+  client,
+  /local inspected, upvalueName = Trusted\.pcall\(Trusted\.debug\.getupvalue, fn, 1\)/,
+);
+assert.match(
+  client,
+  /if blockerHasUpvalues\(Trusted\.PublicSurface\.deny\)\s*or blockerHasUpvalues\(Trusted\.PublicSurface\.denyLoader\)/,
+);
+assert.match(
+  client,
+  /Trusted\.pcall\(trustedTriggerServerEvent, 'wails:bootstrapCompromised', 'public-blocker-upvalue'\)/,
+);
+assert.ok(
+  client.indexOf("if blockerHasUpvalues(Trusted.PublicSurface.deny)")
+    < client.indexOf("Trusted.rawset(globalEnvironment, 'CreateThread', Trusted.PublicSurface.deny)"),
+  "post-Luraph blocker identities must be verified before any public slot can expose them",
+);
+const preResolvedNativeGateBlock = blockBetween(
+  nativeExecBlock,
+  "local function protectPreResolvedNative(name, original)",
+  "--- Wraps globalEnvironment[name]",
+);
+assert.match(preResolvedNativeGateBlock, /Trusted\.WailsCoroutines\[runningThread\] ~= true/);
+assert.match(preResolvedNativeGateBlock, /reportTamper\('native-exec-unisolated', name\)/);
+assert.match(preResolvedNativeGateBlock, /return original\(\.\.\.\)/);
+assert.match(preResolvedNativeGateBlock, /wrappedNativeWrappers\[name\] = Trusted\.PublicSurface\.deny/);
+assert.match(preResolvedNativeGateBlock, /nativeSnapshot\[name\] = privateWrapper/);
+assert.match(preResolvedNativeGateBlock, /updatePublicNativeEntry\(name, privateWrapper\)/);
+assert.match(preResolvedNativeGateBlock, /Trusted\.PublicSurface\.globalOverrides\[name\] = Trusted\.PublicSurface\.deny/);
+assert.match(preResolvedNativeGateBlock, /Trusted\.rawset\(globalEnvironment, name, Trusted\.PublicSurface\.deny\)/);
+assert.doesNotMatch(preResolvedNativeGateBlock, /Trusted\.rawset\(globalEnvironment, name, privateWrapper\)/);
+assert.match(preResolvedNativeGateBlock, /info\.source == '@' \.\. name \.\. '\.lua'/);
+assert.match(preResolvedNativeGateBlock, /protectedDynamicFunctions\[name\] == nil/);
+
+// Cross-check failures must fail closed: malformed boolean results and unknown result types cannot
+// compare equal, while repeated missing/throwing paths become a tamper finding.
+assert.match(nativeCrossCheck, /namedBoolean ~= nil and rawBoolean ~= nil and namedBoolean == rawBoolean/);
+assert.match(nativeCrossCheck, /Trusted\.type\(namedValue\) == 'number'/);
+assert.match(nativeCrossCheck, /Trusted\.type\(rawValue\) == 'number'/);
+assert.match(nativeCrossCheck, /return false\s*\n\s*end\s*\n\s*-- These markers/);
+assert.match(nativeCrossCheck, /noteWeakExecutionAnomaly\('native-cross-check-call', target\.name\)/);
+assert.doesNotMatch(nativeCrossCheck, /local checkCompleted = false/);
+assert.match(nativeCrossCheck, /if executionContextOk then/);
+assert.doesNotMatch(nativeCrossCheck, /if executionContextOk and checkCompleted then/);
+assert.match(nativeCrossCheck, /securityThreadPulses\.nativeCrossCheck = securityThreadPulses\.nativeCrossCheck \+ 1/);
 
 // POCs 1-3 and 9-10: the public helpers' actual function bodies and their private state are
 // baselined and repaired. This explicitly covers in-place edits of the extracted detectionConfig
 // table, setupvalue(secureSend = noop), setupvalue(sessionToken = nil), and the "same function
 // identity, changed behaviour" case without relying on Luraph's Lua-5.1-only LPH_NO_UPVALUES macro.
 assert.match(client, /local trustedSessionToken = nil/);
+assert.doesNotMatch(client, /trustedWailsTable\.SessionToken\s*=/);
+assert.match(client, /Trusted\.rawget\(trustedWailsTable, 'SessionToken'\) ~= nil/);
+assert.match(client, /Trusted\.rawset\(trustedWailsTable, 'SessionToken', nil\)/);
 assert.match(client, /local trustedSecureSend = secureSend/);
 assert.match(client, /local trustedDetectionConfigSnapshot = \{\}/);
 assert.match(client, /updateDetectionConfigBaseline\(detectionConfig\)/);
 assert.match(client, /trustedWailsTable\.BanPlayer = trustedBanPlayerBody/);
 assert.match(client, /trustedWailsTable\.IsEnabled = trustedIsEnabledBody/);
-assert.match(client, /local isDetectionEnabled = trustedIsEnabledBody/);
+const gameplayDecisionLeaseBlock = blockBetween(
+  client,
+  "trustedWailsTable.IsEnabled = trustedIsEnabledBody",
+  "-- Keep the compatibility table identity",
+);
+assert.match(
+  gameplayDecisionLeaseBlock,
+  /local isDetectionEnabled = function\(detectionType\)\s*\n\s*securityThreadPulses\.gameplayDecision = securityThreadPulses\.gameplayDecision \+ 1\s*\n\s*return trustedIsEnabledBody\(detectionType\)/,
+);
 assert.match(client, /local clientFullyInitialized = false/);
 assert.match(client, /if detectionType == 'AntiCheatTamper' then return true end/);
 assert.match(client, /if not clientFullyInitialized then return false end/);
@@ -596,15 +1792,105 @@ assert.match(client, /local REQUIRED_HEARTBEAT_SUCCESSES = 3/);
 assert.match(client, /isAuthoritativeServerEvent\('heartbeat-ready'\)/);
 assert.match(client, /clientFullyInitialized = true/);
 assert.match(client, /isDetectionEnabled\('NoClip'\)/);
-assert.match(client, /local protectedWailsSlots = \{ Native = true, BanPlayer = true/);
+assert.match(client, /local trustedWailsNewIndex = nativeSnapshot\.rawset/);
 assert.match(client, /Wails\.BanPlayer\('NoClip',/);
 assert.doesNotMatch(client, /Wails\.Report/);
 assert.doesNotMatch(client, /reportDetection/);
 assert.match(client, /local detectionReportAlreadySent = false/);
-assert.match(client, /if not sessionToken or detectionReportAlreadySent then return end/);
 assert.match(client, /detectionReportAlreadySent = true/);
 assert.match(client, /trustedDetectionReportAlreadySent = true/);
 assert.match(client, /BanPlayer\.detectionReportAlreadySent/);
+const trustedBanPlayerBlock = blockBetween(
+  client,
+  "local trustedBanPlayerBody = function(detectionType, reason)",
+  "trustedWailsTable.BanPlayer = trustedBanPlayerBody",
+);
+assert.match(
+  trustedBanPlayerBlock,
+  /if detectionType ~= 'AntiCheatTamper' and not clientFullyInitialized then return end/,
+);
+assert.match(trustedBanPlayerBlock, /local reportPending = #pendingDetectionReports > 0/);
+assert.match(
+  trustedBanPlayerBlock,
+  /if detectionReportAlreadySent ~= reportPending\s*\n\s*or trustedDetectionReportAlreadySent ~= reportPending/,
+);
+assert.match(trustedBanPlayerBlock, /reportTamper\('detection-report-state', 'latch-invariant'\)/);
+assert.match(trustedBanPlayerBlock, /if not sessionToken or reportPending then return end/);
+assert.match(trustedBanPlayerBlock, /configRevision = detectionConfigRevision/);
+assert.ok(
+  trustedBanPlayerBlock.indexOf("if detectionType ~= 'AntiCheatTamper' and not clientFullyInitialized then return end")
+    < trustedBanPlayerBlock.indexOf("notePendingDetectionReport(detectionType, reason)")
+    && trustedBanPlayerBlock.indexOf("detectionReportAlreadySent = true")
+    < trustedBanPlayerBlock.indexOf("secureSend('detection_report'"),
+  "normal gameplay reports must be ready-gated before they enter the witness queue, and the local latch must be owned before delivery",
+);
+assert.doesNotMatch(trustedBanPlayerBlock, /clearPendingDetectionReport/);
+assert.match(client, /internalRegisterNetEvent\(AUTHORITATIVE_CLIENT_EVENTS\.detectionReportAck\)/);
+const reportAckHandler = blockBetween(
+  client,
+  "internalAddEventHandler(AUTHORITATIVE_CLIENT_EVENTS.detectionReportAck",
+  "internalRegisterNetEvent(AUTHORITATIVE_CLIENT_EVENTS.detectionConfigUpdate)",
+);
+assert.match(
+  reportAckHandler,
+  /if not isAuthoritativeServerEvent\('detection-report-ack'\) or token ~= sessionToken then return end/,
+);
+assert.match(reportAckHandler, /if clearPendingDetectionReport\(reportId\) then/);
+assert.ok(
+  reportAckHandler.indexOf("clearPendingDetectionReport(reportId)")
+    < reportAckHandler.indexOf("detectionReportAlreadySent = false"),
+  "only an ACK for the exact pending report may release the client one-shot latch",
+);
+assert.doesNotMatch(client, /secureControlHandlers\.detection_report_ack/);
+const clientDetectionWitnessBlock = blockBetween(
+  client,
+  "local function notePendingDetectionReport(detectionType, reason)",
+  "if preexistingWailsValue ~= nil",
+);
+assert.match(clientDetectionWitnessBlock, /createdHeartbeatTick = securityThreadPulses\.heartbeat/);
+assert.match(clientDetectionWitnessBlock, /local reportPending = #pendingDetectionReports > 0/);
+assert.match(clientDetectionWitnessBlock, /reportTamper\('detection-report-state', 'heartbeat-latch-invariant'\)/);
+assert.match(
+  clientDetectionWitnessBlock,
+  /witness = reportId \.\. ',' \.\. Trusted\.tostring\(detectionConfigRevision\)/,
+);
+assert.match(client, /local DETECTION_REPORT_HEARTBEAT_GRACE_TICKS = 2/);
+assert.match(
+  clientDetectionWitnessBlock,
+  /securityThreadPulses\.heartbeat - \(entry\.createdHeartbeatTick or securityThreadPulses\.heartbeat\)\s*\n\s*>= DETECTION_REPORT_HEARTBEAT_GRACE_TICKS/,
+);
+assert.match(clientDetectionWitnessBlock, /return entry\.witness/);
+assert.match(clientDetectionWitnessBlock, /return '-'/);
+assert.doesNotMatch(client, /DETECTION_REPORT_HEARTBEAT_GRACE_MS/);
+const serverDetectionWitnessHandler = blockBetween(
+  server,
+  "local function handleHeartbeatDetectionReportWitness(src, reportWitness)",
+  "-- Never log packet contents here",
+);
+assert.match(serverDetectionWitnessHandler, /if reportWitness == '-' then return true end/);
+assert.match(
+  serverDetectionWitnessHandler,
+  /reportWitness:match\('\^\(%d\+\),\(%d\+\),\(\[\^,\]\+\),\(\[\^,\]\*\)\$'\)/,
+  "the fallback witness must bind the report to its detection-policy revision",
+);
+assert.match(serverDetectionWitnessHandler, /if hasReceivedDetectionReportId\(src, reportId\) then/);
+assert.match(serverDetectionWitnessHandler, /reportState\.ackWitnessCounts\[reportId\] >= 5/);
+assert.match(serverDetectionWitnessHandler, /Client protection acknowledgement stalled/);
+assert.match(
+  serverDetectionWitnessHandler,
+  /TriggerClientEvent\('wails:detection-report:ack', src, sessionTokens\[src\], reportId\)/,
+  "a received report witness must get an idempotent, session-bound ACK",
+);
+assert.match(
+  serverDetectionWitnessHandler,
+  /reportAndBanPlayer\(\s*src,\s*detectionType,\s*reasonText,\s*false,\s*function\(\)\s*acknowledgeDurableDetectionReport\(src, reportId\)/,
+  "a suppressed encrypted gameplay report must be enforced as the original policy-bound detection",
+);
+assert.match(
+  serverDetectionWitnessHandler,
+  /reportAndBanPlayer\(\s*src,\s*'AntiCheatTamper',[\s\S]*true,\s*function\(\)\s*acknowledgeDurableDetectionReport\(src, reportId\)/,
+  "an authenticated infrastructure-tamper fallback must remain guaranteed",
+);
 assert.match(noclipDraft, /local universalncwarns = 0/);
 assert.match(noclipDraft, /local universalncWindowStartedAt = Wails\.Native\.GetGameTimer\(\)/);
 assert.match(noclipDraft, /local now = Wails\.Native\.GetGameTimer\(\)/);
@@ -631,7 +1917,16 @@ assert.doesNotMatch(client, /LPH_NO_UPVALUES\(trusted(?:BanPlayerBody|IsEnabledB
 assert.match(client, /local publicClosureBaselines = \{/);
 assert.match(client, /restoreNamedUpvalue\(trustedBanPlayerBody, 'BanPlayer', 'sessionToken', trustedSessionToken\)/);
 assert.match(client, /restoreNamedUpvalue\(trustedBanPlayerBody, 'BanPlayer', 'secureSend', trustedSecureSend\)/);
+assert.match(client, /restoreNamedUpvalue\(trustedBanPlayerBody, 'BanPlayer', 'detectionConfigRevision', trustedDetectionConfigRevision\)/);
 assert.match(client, /restoreNamedUpvalue\(trustedIsEnabledBody, 'IsEnabled', 'detectionConfig', trustedDetectionConfig\)/);
+assert.match(
+  client,
+  /if detectionConfigRevision ~= trustedDetectionConfigRevision then\s*\n\s*detectionConfigRevision = trustedDetectionConfigRevision/,
+);
+assert.match(
+  client,
+  /if gameplayProofRevision ~= trustedGameplayProofRevision then\s*\n\s*gameplayProofRevision = trustedGameplayProofRevision/,
+);
 assert.match(client, /for key, expected in Trusted\.next, trustedDetectionConfigSnapshot do/);
 assert.match(client, /reportTamper\('detection-config-upvalue', Trusted\.tostring\(key\)\)/);
 assert.match(client, /captureStableUpvalues\(trustedBanPlayer, \{[\s\S]*detectionReportAlreadySent = true,[\s\S]*\}\)/);
@@ -643,7 +1938,7 @@ assert.match(client, /label = 'chunkEnvironmentGuard'/);
 assert.match(client, /local context = expected\.name == '_ENV'/);
 assert.match(client, /'critical-closure-environment'/);
 assert.match(client, /reportTamper\(context, closure\.label/);
-assert.match(client, /if verifyTrustedPublicClosures then verifyTrustedPublicClosures\(\) end/);
+assert.match(client, /watchdogContextOk = verifyTrustedPublicClosures\(\) == true/);
 
 // Private debug roots must be checked independently from the public debug-table wrappers. Weak
 // execution-context anomalies are intentionally thresholded: only Wails-owned security threads
@@ -653,9 +1948,25 @@ assert.match(client, /local function verifyTrustedDebugReferences\(\)/);
 assert.match(client, /Trusted\.debug\.getinfo ~= trustedDebugReferenceBaseline\.getinfo/);
 assert.match(client, /reportTamper\('debug-private-reference', 'identity'\)/);
 assert.match(client, /local WEAK_EXECUTION_ANOMALY_THRESHOLD = 3/);
-assert.match(client, /local function verifySecurityCoroutineContext\(context\)/);
-assert.match(client, /Trusted\.coroutine\.status, runningThread/);
 assert.match(client, /reportTamper\('execution-anomaly-threshold', id\)/);
+const securityCoroutineContextBlock = blockBetween(
+  client,
+  "local function verifySecurityCoroutineContext(context)",
+  "local function sanitizeHeartbeatField",
+);
+assert.match(securityCoroutineContextBlock, /Trusted\.coroutine\.status, runningThread/);
+for (const rejectedContext of [
+  "noteWeakExecutionAnomaly(context, 'coroutine-prerequisite')",
+  "noteWeakExecutionAnomaly(context, 'coroutine-running')",
+  "noteWeakExecutionAnomaly(context, 'coroutine-status')",
+]) {
+  assert.match(
+    securityCoroutineContextBlock,
+    new RegExp(`${rejectedContext.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\s*\\n\\s*return false`),
+    `${rejectedContext} must immediately return false so its caller cannot advance a liveness pulse`,
+  );
+}
+assert.match(securityCoroutineContextBlock, /clearWeakExecutionAnomaly\(context, 'coroutine-status'\)\s*\n\s*return true/);
 assert.match(client, /verifySecurityCoroutineContext\('chunk-environment'\)/);
 assert.match(client, /verifyTrustedDebugReferences\(\)/);
 assert.match(client, /verifySecurityCoroutineContext\('wails-watchdog'\)/);
@@ -665,19 +1976,86 @@ assert.match(client, /verifySecurityCoroutineContext\('wails-watchdog'\)/);
 // attacker-controlled payloads or baselining a new session.
 const initHandler = blockBetween(
   client,
-  "internalAddEventHandler(internalApiCapability, 'wails:init'",
+  "internalAddEventHandler('wails:init'",
   "-- Bootstrap recovery is intentionally static",
 );
 assert.match(client, /local function isAuthoritativeServerEvent\(eventName\)/);
 assert.match(client, /Trusted\.rawget\(globalEnvironment, 'source'\) ~= 65535/);
 assert.match(client, /reportTamper\('server-event-source', eventName\)/);
 assert.match(client, /local getInvokingResource = protectedDynamicFunctions\.GetInvokingResource/);
+assert.match(client, /Trusted\.type\(getInvokingResource\) ~= 'function'/);
+assert.match(client, /local clientBootGeneration = Trusted\.string\.gsub\(/);
+assert.match(
+  client,
+  /Trusted\.tostring\(\{\}\) \.\. Trusted\.tostring\(Trusted\.coroutine\.running\(\)\) \.\. Trusted\.tostring\(readClientTimer\(\)\)/,
+);
+assert.match(client, /if #clientBootGeneration < 16 then/);
+assert.match(client, /if #clientBootGeneration > 64 then/);
 assert.match(initHandler, /if not isAuthoritativeServerEvent\('wails:init'\) then/);
+assert.match(
+  initHandler,
+  /Trusted\.type\(token\) ~= 'string'\s*\n\s*or #token ~= 32\s*\n\s*or Trusted\.string\.match\(token, '\^\[A-Za-z0-9\]\+\$'\) == nil\s*\n\s*or not cleanConfig\s*\n\s*or Trusted\.type\(gameplayProof\) ~= 'boolean'\s*\n\s*or not isValidPolicyRevision\(configRevision\)\s*\n\s*or not isValidPolicyRevision\(proofRevision\)/,
+);
+assert.match(initHandler, /'invalid-init-envelope'/);
+assert.match(
+  initHandler,
+  /if sessionToken == token\s*\n\s*and \(configRevision < detectionConfigRevision or proofRevision < gameplayProofRevision\)/,
+);
+assert.match(
+  initHandler,
+  /configRevision == detectionConfigRevision\s*\n\s*and not detectionConfigsEqual\(cleanConfig, detectionConfig\)/,
+);
+assert.match(initHandler, /'init-config-revision-collision'/);
+assert.match(
+  initHandler,
+  /proofRevision == gameplayProofRevision\s*\n\s*and gameplayProof ~= gameplayProofEnabled/,
+);
+assert.match(initHandler, /'init-gameplay-proof-revision-collision'/);
+assert.match(initHandler, /gameplayProofEnabled = gameplayProof == true/);
+assert.match(initHandler, /detectionConfigRevision = configRevision/);
+assert.match(initHandler, /trustedDetectionConfigRevision = configRevision/);
+assert.match(initHandler, /gameplayProofRevision = proofRevision/);
+assert.match(initHandler, /trustedGameplayProofRevision = proofRevision/);
+assert.match(
+  initHandler,
+  /if nativeWatchRevisionEnvelope >= nativeWatchRevision then/,
+  "the atomic init envelope must restore an already-active native watch after a client resource restart",
+);
+assert.match(
+  initHandler,
+  /nativeWatchRevisionEnvelope == nativeWatchRevision\s*\n\s*and nativeWatchEnabledEnvelope ~= nativeWatchExpectedEnabled/,
+);
+assert.match(initHandler, /'native-watch-init-revision-collision'/);
+assert.match(initHandler, /nativeWatchRevision = nativeWatchRevisionEnvelope/);
+assert.match(initHandler, /nativeWatchExpectedEnabled = nativeWatchEnabledEnvelope/);
+assert.match(initHandler, /if setNativeWatchEnabled then setNativeWatchEnabled\(nativeWatchEnabledEnvelope\) end/);
+assert.match(initHandler, /'invalid-heartbeat-key-batch'/);
+assert.match(initHandler, /'invalid-transport-config'/);
 assert.match(client, /isAuthoritativeServerEvent\('transport-control:' \.\. laneName\)/);
+assert.match(
+  client,
+  /internalTriggerServerEvent\('wails:requestInit', clientBootGeneration, transportBrowserCapability\)/,
+);
 assert.ok(
   initHandler.indexOf("isAuthoritativeServerEvent('wails:init')") < initHandler.indexOf("sessionToken = token"),
   "a local wails:init must be rejected before it can become the trusted session baseline",
 );
+const nativeWatchInitCollisionPosition = initHandler.indexOf(
+  "nativeWatchRevisionEnvelope == nativeWatchRevision",
+);
+for (const forbiddenEarlyCommit of [
+  "installTransportConfig(transportConfigJson)",
+  "sessionToken = token",
+  "trustedSessionToken = token",
+  "detectionConfig = cleanConfig",
+  "nativeWatchRevision = nativeWatchRevisionEnvelope",
+]) {
+  assert.ok(
+    nativeWatchInitCollisionPosition !== -1
+      && nativeWatchInitCollisionPosition < initHandler.indexOf(forbiddenEarlyCommit),
+    `native-watch revision collisions must be rejected before ${forbiddenEarlyCommit}`,
+  );
+}
 
 // POCs 7-8: string method syntax uses the shared string metatable, and debug hooks can alter
 // execution without replacing any public Wails slot. Both now have explicit integrity guards.
@@ -688,10 +2066,64 @@ assert.match(client, /local trustedCitizenMetatable = nil/);
 assert.match(client, /'citizen-metatable'/);
 assert.match(client, /'sethook', 'gethook'/);
 assert.match(client, /Trusted\.pcall\(Trusted\.debug\.sethook\)/);
-assert.match(client, /local function clearCurrentDebugHook\(context\)/);
+const clearCurrentDebugHookBlock = blockBetween(
+  client,
+  "local function clearCurrentDebugHook(context)",
+  "-- Keep this tiny guard outside Luraph virtualization",
+);
+assert.match(clearCurrentDebugHookBlock, /context \.\. ':missing'\)\s*end\s*\n\s*return false/);
+assert.match(clearCurrentDebugHookBlock, /context \.\. ':get-failed'\)\s*end\s*\n\s*return false/);
+assert.match(clearCurrentDebugHookBlock, /return clearOk and verifyOk and remainingHook == nil/);
+assert.match(clearCurrentDebugHookBlock, /return true\s*\n\s*end/);
 assert.match(client, /clearCurrentDebugHook\('wails-watchdog'\)/);
 assert.match(client, /clearCurrentDebugHook\('heartbeat'\)/);
 assert.match(client, /clearCurrentDebugHook\('native-watch'\)/);
+assert.match(client, /if hook ~= nil then/);
+assert.match(client, /remainingHook == nil and 'debug-hook' or 'debug-hook-api'/);
+assert.match(client, /context \.\. ':clear-failed'/);
+const reportScriptErrorBlock = blockBetween(
+  client,
+  "local function reportScriptError(sourceLabel, message)",
+  "-- Uses the shared Trusted.debug.getinfo",
+);
+assert.match(reportScriptErrorBlock, /Trusted\.ReportAuthenticatedScriptError/);
+assert.doesNotMatch(reportScriptErrorBlock, /reportTamper|trustedTriggerServerEvent/);
+assert.match(client, /securityThreadPulses\.chunkEnvironment = securityThreadPulses\.chunkEnvironment \+ 1/);
+assert.match(client, /securityThreadPulses\.globalWatchdog = securityThreadPulses\.globalWatchdog \+ 1/);
+assert.match(client, /securityThreadPulses\.nativeExecWatchdog = securityThreadPulses\.nativeExecWatchdog \+ 1/);
+assert.match(
+  chunkEnvironmentGuard,
+  /if guardPass then\s*\n\s*securityThreadPulses\.chunkEnvironment = securityThreadPulses\.chunkEnvironment \+ 1/,
+);
+assert.match(
+  nativeExecBlock,
+  /elseif executionContextOk then\s*\n\s*securityThreadPulses\.nativeExecWatchdog = securityThreadPulses\.nativeExecWatchdog \+ 1/,
+);
+assert.match(
+  nativeCrossCheck,
+  /if executionContextOk then\s*\n\s*securityThreadPulses\.nativeCrossCheck = securityThreadPulses\.nativeCrossCheck \+ 1/,
+);
+const globalWatchdogPulseBlock = blockBetween(
+  client,
+  "local watchdogContextOk = false",
+  "-- [1b/4] Native-call stack validation",
+);
+assert.match(globalWatchdogPulseBlock, /watchdogContextOk = verifyTrustedPublicClosures\(\) == true/);
+assert.match(
+  globalWatchdogPulseBlock,
+  /elseif watchdogContextOk then\s*\n\s*securityThreadPulses\.globalWatchdog = securityThreadPulses\.globalWatchdog \+ 1/,
+);
+const trustedPublicClosureVerifier = blockBetween(
+  client,
+  "verifyTrustedPublicClosures = function()",
+  "-- [3/3] Client WebRTC glue",
+);
+assert.match(
+  trustedPublicClosureVerifier,
+  /local executionContextOk = verifySecurityCoroutineContext\('wails-watchdog'\)/,
+);
+assert.match(trustedPublicClosureVerifier, /local hookOk = clearCurrentDebugHook\('wails-watchdog'\)/);
+assert.match(trustedPublicClosureVerifier, /return executionContextOk and hookOk/);
 
 // loadCall auto-pass fix (found during adversarial self-review 2026-07-23, fixed 2026-07-24): a
 // caller whose own containing function comes from an anonymous/dynamically-loaded chunk (no real
@@ -719,6 +2151,19 @@ const unresolvedSourceBlock = blockBetween(validateActiveLinesBlock, "if not res
 assert.match(unresolvedSourceBlock, /activeLinesCache\[cacheKey\] = \{ isValid = false, hash = activeLinesHash \}/);
 assert.match(unresolvedSourceBlock, /trackCacheEntry\(activeLinesCacheByResource, resourceName, cacheKey\)/);
 assert.match(unresolvedSourceBlock, /return false/);
+assert.match(nativeExecBlock, /local C_COMMENT_OPEN = '\/' \.\. '\*'/);
+const currentClientHasExecutableCCommentToken = client
+  .replace(/\r\n?/g, "\n")
+  .split("\n")
+  .some((line) => {
+    const trimmed = line.trim();
+    return !trimmed.startsWith("--") && trimmed.includes("/*");
+  });
+assert.equal(
+  currentClientHasExecutableCCommentToken,
+  false,
+  "the active-lines scanner must not detect its own C-comment token literal",
+);
 
 const staticTamperHandler = blockBetween(
   server,
@@ -796,33 +2241,174 @@ for (const requiredPath of [
 }
 assert.match(server, /not UPDATE_ALLOWED_FILES\[file\.path\]/);
 assert.match(server, /missing_update_file:/);
-assert.match(server, /trustedSaveResourceFile\(resourceName, f\.path, f\.content, -1\)/);
+const signedUpdaterBlock = blockBetween(
+  server,
+  "local UPDATE_REQUIRED_FILES = {",
+  "-- Native/environment shape checks",
+);
+assert.match(signedUpdaterBlock, /local stagePath = f\.path \.\. '\.wails-update-stage'/);
+assert.match(
+  signedUpdaterBlock,
+  /WailsSessionSecurityPrivate\.writeUpdateFileExactly\(\s*stagePath,\s*f\.content/s,
+);
+assert.match(
+  signedUpdaterBlock,
+  /WailsSessionSecurityPrivate\.rollbackActivatedUpdate\(\s*originalFiles,\s*attemptedPaths/s,
+);
+assert.match(signedUpdaterBlock, /finalReadback ~= stagedFiles\[f\.path\]/);
+assert.ok(
+  signedUpdaterBlock.indexOf("'fxmanifest.lua'")
+    > signedUpdaterBlock.indexOf("'stuff/server/server.lua'"),
+  "fxmanifest/version must commit only after all other signed update files",
+);
+const localIntegrityFileBlock = blockBetween(
+  server,
+  "local INTEGRITY_CHECK_FILES = {",
+  "local function verifyIntegrity()",
+);
+assert.match(localIntegrityFileBlock, /'web\/ui\.html'/);
 
 // ACKs are correlated by a unique request id, not a message-type FIFO that becomes permanently
 // shifted after one timeout.
 assert.match(nodeTransport, /const pendingById = new Map\(\)/);
 assert.doesNotMatch(nodeTransport, /pendingByType/);
 assert.match(nodeTransport, /\{ type, requestId, payload \}/);
-assert.match(ingressWs, /requestId\?: string/);
+assert.match(ingressWsProtocol, /requestId\?: string/);
 assert.match(ingressWs, /requestId: message\.requestId/);
-const banPipeline = blockBetween(server, "local function reportAndBanPlayer", "local function scheduleTransportTamperBan");
+const banPipeline = blockBetween(
+  server,
+  "local function reportAndBanPlayer",
+  "local function disconnectForTransportProtocolFault",
+);
 assert.match(server, /local BAN_SOLO_BUCKET_BASE = 2000000000/);
-assert.match(server, /SetRoutingBucketEntityLockdownMode, soloBucket, 'strict'/);
-assert.match(server, /SetRoutingBucketPopulationEnabled, soloBucket, false/);
-assert.match(server, /SetPlayerRoutingBucket, src, soloBucket/);
+assert.match(server, /SetRoutingBucketEntityLockdownMode, targetBucket, 'strict'/);
+assert.match(server, /SetRoutingBucketPopulationEnabled, targetBucket, false/);
+assert.match(server, /SetPlayerRoutingBucket, src, targetBucket/);
+const identifierSyncBlock = blockBetween(
+  server,
+  "function Wails.SyncPlayerIdentifiers",
+  "-- Ban enforcement at the door:",
+);
+assert.match(identifierSyncBlock, /local connectionEpoch = WailsSessionSecurityPrivate\.ensureConnectionEpoch\(src\)/);
+assert.match(
+  identifierSyncBlock,
+  /WailsSessionSecurityPrivate\.connectionEpochs\[src\] == connectionEpoch[\s\S]*DropPlayer\(src,/,
+);
+assert.match(identifierSyncBlock, /local includeIpInBan = Wails\.RuntimeSettings\.BanIpAddress ~= false/);
+assert.match(identifierSyncBlock, /if includeIpInBan or identifier\.type ~= 'IP' then/);
+const transportProtocolFaultBlock = blockBetween(
+  server,
+  "local function disconnectForTransportProtocolFault",
+  "-- WebRTC heartbeat-liveness probe",
+);
+assert.match(transportProtocolFaultBlock, /WailsSessionSecurityPrivate\.disconnectClientSession/);
+assert.match(transportProtocolFaultBlock, /Secure client transport failed/);
+assert.doesNotMatch(transportProtocolFaultBlock, /reportAndBanPlayer|queueOfflineBan|banPlayer/);
+const evidenceUploadHandler = blockBetween(
+  server,
+  "local function handleSecureEvidenceUpload(src, data)",
+  "secureMessageHandlers.evidence_upload = handleSecureEvidenceUpload",
+);
+const evidenceChunkBytesMatch = nui.match(
+  /const EVIDENCE_UPLOAD_CHUNK_BYTES = (\d+) \* 1024/,
+);
+const evidenceMaxBytesMatch = nui.match(
+  /const EVIDENCE_MAX_UPLOAD_BYTES = (\d+) \* 1024 \* 1024/,
+);
+const serverEvidenceBurstMatch = server.match(
+  /evidence = \{ burst = (\d+), window = 10000 \}/,
+);
+const ingressEvidenceBurstMatch = ingressWs.match(
+  /const EVIDENCE_RATE_BURST = (\d+)/,
+);
 assert.ok(
-  banPipeline.indexOf("if not enforcedImmediately then")
-    < banPipeline.indexOf("banIsolation = placePlayerInSoloSession(src, BAN_SOLO_BUCKET_BASE)")
-    && banPipeline.indexOf("banIsolation = placePlayerInSoloSession(src, BAN_SOLO_BUCKET_BASE)")
-      < banPipeline.indexOf("evidence = requestBanEvidence(src, detectionType, reason)"),
+  evidenceChunkBytesMatch
+    && evidenceMaxBytesMatch
+    && serverEvidenceBurstMatch
+    && ingressEvidenceBurstMatch,
+  "missing cross-layer evidence chunk/rate constants",
+);
+const evidenceChunkBytes = Number(evidenceChunkBytesMatch[1]) * 1024;
+const evidenceMaxBytes = Number(evidenceMaxBytesMatch[1]) * 1024 * 1024;
+const evidenceMaxChunkCount = Math.ceil(evidenceMaxBytes / evidenceChunkBytes);
+const serverEvidenceBurst = Number(serverEvidenceBurstMatch[1]);
+const ingressEvidenceBurst = Number(ingressEvidenceBurstMatch[1]);
+assert.equal(evidenceChunkBytes, 2 * 1024);
+assert.equal(evidenceMaxBytes, 1 * 1024 * 1024);
+assert.equal(evidenceMaxChunkCount, 512);
+assert.equal(serverEvidenceBurst, 520);
+assert.equal(ingressEvidenceBurst, 520);
+assert.equal(
+  serverEvidenceBurst,
+  ingressEvidenceBurst,
+  "FXServer and ingress evidence buckets must enforce one shared burst contract",
+);
+assert.ok(
+  serverEvidenceBurst >= evidenceMaxChunkCount + 2,
+  "the evidence bucket must admit every max-size chunk plus begin/finalize",
+);
+assert.match(evidenceUploadHandler, /data\.totalChunks > 512/);
+const evidenceFinalizeAwait = evidenceUploadHandler.indexOf("ingress():wailsEvidenceFinalize");
+const evidenceIdentityGuard = evidenceUploadHandler.indexOf(
+  "if not stillCurrentCapture then return end",
+);
+const evidenceSlotClear = evidenceUploadHandler.lastIndexOf("pendingEvidenceCaptures[src] = nil");
+assert.ok(
+  evidenceFinalizeAwait !== -1
+    && evidenceIdentityGuard > evidenceFinalizeAwait
+    && evidenceSlotClear > evidenceIdentityGuard,
+  "an old async evidence finalize may clear only the exact capture object that started its await",
+);
+const banExportBlock = blockBetween(
+  server,
+  "exports('BanPlayer'",
+  "exports('GetTrustedPlayerState'",
+);
+assert.match(banExportBlock, /ensureConnectionEpoch\(targetId\)/);
+assert.match(banExportBlock, /connectionEpochs\[targetId\] ~= connectionEpoch/);
+assert.ok(
+  banPipeline.indexOf("local banIsolation = placePlayerInSoloSession(src, BAN_SOLO_BUCKET_BASE, 'ban', 300)")
+    < banPipeline.indexOf("local evidence = requestBanEvidence(src, banRecord.detectionType, banRecord.reason)"),
   "ban target must enter its solo routing bucket before evidence collection",
 );
-assert.match(banPipeline, /restorePlayerFromSoloSession\(src, banIsolation\)/);
+assert.doesNotMatch(
+  banPipeline,
+  /restorePlayerFromSoloSession\(src, banIsolation\)/,
+  "an accepted local ban signal must fail closed and must never be restored after an ingress failure",
+);
+assert.match(banPipeline, /local connectionEpoch = WailsSessionSecurityPrivate\.ensureConnectionEpoch\(src\)/);
+assert.match(banPipeline, /existingOperation\.superseded = true/);
+assert.match(banPipeline, /WailsSessionSecurityPrivate\.connectionEpochs\[src\] == connectionEpoch/);
+assert.match(
+  banPipeline,
+  /local evidence = requestBanEvidence\(src, banRecord\.detectionType, banRecord\.reason\)[\s\S]*if operation\.superseded then return end/,
+  "disconnecting while optional evidence is pending must not veto an already-accepted ban record",
+);
+assert.doesNotMatch(
+  banPipeline,
+  /requestBanEvidence\(src, banRecord\.detectionType, banRecord\.reason\)\s*\n\s*if not sameConnection\(\) then return end/,
+);
+assert.match(
+  banPipeline,
+  /if operation\.superseded then return end\s*\n\s*local result = callIngress\(/,
+  "ban persistence after evidence must depend on supersession, not on the player's continued connection",
+);
+assert.doesNotMatch(
+  banPipeline,
+  /if not sameConnection\(\) then return end\s*\n\s*local result = callIngress\(/,
+);
+assert.match(banPipeline, /queueOfflineBan\(banRecord\)[\s\S]*?if markTerminal\(\) then[\s\S]*?DropPlayer/);
 // Regression (2026-07-24, user-reported): the FXServer console log() lines used to print the full
 // reason - the Panel (already gated to admins via serializeBan) is now the ONLY place the full
 // reason is shown anywhere, not the operator console either. Locking in detectionType there too.
-assert.match(banPipeline, /log\(\('\^1BANNED \(offline, queued\)\^7 %s \^8\|\^7 %s'\):format\(playerName, detectionType\)\)/);
-assert.match(banPipeline, /log\(\('\^1The Player %s Was banned for %s'\):format\(playerName, detectionType\)\)/);
+assert.match(
+  banPipeline,
+  /log\(\('\^1BANNED \(offline, queued\)\^7 %s \^8\|\^7 %s'\):format\(\s*playerName,\s*banRecord\.detectionType\s*\)\)/,
+);
+assert.match(
+  banPipeline,
+  /log\(\('\^1The Player %s Was banned for %s'\):format\(\s*playerName,\s*banRecord\.detectionType\s*\)\)/,
+);
 assert.doesNotMatch(
   banPipeline,
   /:format\(playerName, reason\)/,
@@ -849,13 +2435,15 @@ assert.match(
   /if not protectionGateOpen then\s*\n\s*lockProtectionGate\(reason\)\s*\n\s*return\s*\n\s*end/,
   "enterOfflineModeOrLockGate must fall back to the hard lockdown when there is no open session to preserve",
 );
-assert.match(offlineModeBlock, /now >= OFFLINE_STATE\.deadline/);
-assert.ok(
-  (() => {
-    const idx = offlineModeBlock.lastIndexOf("if now >= OFFLINE_STATE.deadline then");
-    return idx !== -1 && offlineModeBlock.indexOf("lockProtectionGate(reason)", idx) > idx;
-  })(),
-  "offline mode must still escalate to the hard lockdown once the grace window elapses",
+assert.match(offlineModeBlock, /WailsSessionSecurityPrivate\.timerReached\(now, OFFLINE_STATE\.deadline\)/);
+assert.match(
+  offlineModeBlock,
+  /if not OFFLINE_STATE\.deadlineEnforced[\s\S]*WailsSessionSecurityPrivate\.timerReached\(now, OFFLINE_STATE\.deadline\)[\s\S]*OFFLINE_STATE\.deadlineEnforced = true[\s\S]*lockProtectionGate\(reason\)/,
+);
+assert.match(
+  offlineModeBlock,
+  /CreateThread\(function\(\)\s*\n\s*while true do\s*\n\s*Wait\(1000\)[\s\S]*OFFLINE_STATE\.active[\s\S]*not OFFLINE_STATE\.deadlineEnforced[\s\S]*timerReached\(GetGameTimer\(\), OFFLINE_STATE\.deadline\)[\s\S]*lockProtectionGate\('offline protection grace expired'\)/,
+  "offline deadline enforcement must run independently of a blocked fetch/queue flush",
 );
 // Connectivity-loss triggers use the soft entry point...
 for (const snippet of [
@@ -871,7 +2459,7 @@ assert.equal(
 );
 // ...security/config triggers must NOT be softened by offline mode.
 for (const snippet of [
-  "lockProtectionGate('server tamper: ' .. reason)",
+  "lockProtectionGate('server tamper: ' .. reason, true)",
   "lockProtectionGate('license server is unavailable')",
 ]) {
   assert.ok(server.includes(snippet), `expected hard lockdown to remain for: ${snippet}`);
@@ -882,7 +2470,16 @@ const commandPermissionPreflight = blockBetween(
   "local WAILS_VERSION = GetResourceMetadata(resourceName, 'version', 0)",
 );
 assert.match(commandPermissionPreflight, /if not trustedIsPrincipalAceAllowed\('resource\.Wails', 'command'\) then/);
-assert.match(commandPermissionPreflight, /while true do\s*\n\s*end/);
+assert.doesNotMatch(
+  commandPermissionPreflight,
+  /while true do\s*\n\s*end/,
+  "a missing ACE permission must fail closed without pinning the FXServer scheduler in a busy loop",
+);
+assert.match(
+  commandPermissionPreflight,
+  /if not trustedIsPrincipalAceAllowed\('resource\.Wails', 'command'\) then[\s\S]*?\n\s*return\s*\n\s*end/,
+  "the server chunk must stop before registering handlers/threads when the required ACE is absent",
+);
 assert.doesNotMatch(commandPermissionPreflight, /ExecuteCommand\(/);
 assert.ok(
   server.indexOf("if not trustedIsPrincipalAceAllowed('resource.Wails', 'command') then")
@@ -896,31 +2493,777 @@ const requiredPermissionsBlock = blockBetween(
 );
 assert.match(requiredPermissionsBlock, /add_unsafe_child_process_permission "Wails"/);
 assert.doesNotMatch(requiredPermissionsBlock, /IsPrincipalAceAllowed|ExecuteCommand/);
+assert.match(requiredPermissionsBlock, /requiredServerPermissionsReady = true/);
+assert.match(requiredPermissionsBlock, /lockProtectionGate\('required server\.cfg permissions are missing', true\)/);
+
+const protectionLockBlock = blockBetween(
+  server,
+  "local function lockProtectionGate(reason, hard)",
+  "local OFFLINE_STATE = {",
+);
+assert.match(
+  protectionLockBlock,
+  /if hard == true and not WailsSessionSecurityPrivate\.protectionHardLockReason then/,
+);
+const reportServerTamperBlock = blockBetween(
+  server,
+  "local function reportServerTamper(reason)",
+  "local function latchPendingServerTamper(reason)",
+);
+assert.match(reportServerTamperBlock, /lockProtectionGate\('server tamper: ' \.\. reason, true\)/);
+assert.match(
+  server,
+  /local function latchPendingServerTamper\(reason\)[\s\S]*lockProtectionGate\('server tamper pending report: ' \.\. reason, true\)/,
+);
+assert.equal(
+  server.match(/WailsSessionSecurityPrivate\.protectionHardLockReason\s*=/g)?.length ?? 0,
+  1,
+  "a latched hard-lock reason must have no runtime clear/reset assignment",
+);
+
+const integrityVerificationBlock = blockBetween(
+  server,
+  "local function verifyIntegrity()",
+  "WailsSessionSecurityPrivate.completeBootPreflight = function()",
+);
+assert.match(integrityVerificationBlock, /trustedLoadResourceFile\(resourceName, path\)/);
+assert.match(integrityVerificationBlock, /verdict == 'BLACKLISTED'/);
+assert.match(integrityVerificationBlock, /data\.antiCrackEnforced == true/);
+assert.match(
+  integrityVerificationBlock,
+  /lockProtectionGate\('resource integrity mismatch confirmed by Panel', true\)/,
+);
+assert.match(integrityVerificationBlock, /verdict == 'ADMIN_EXEMPTED'/);
+assert.doesNotMatch(
+  integrityVerificationBlock,
+  /NOT_APPLICABLE/,
+  "a missing integrity reference is not proof and must never open the protection gate",
+);
+assert.match(
+  integrityVerificationBlock,
+  /verdict == 'UPDATE_REQUIRED'[\s\S]*data\.verified == false[\s\S]*data\.antiCrackEnforced == false[\s\S]*type\(data\.requiredVersion\) == 'string'[\s\S]*lockProtectionGate\([\s\S]*'resource update required before protection can start: ' \.\. data\.requiredVersion[\s\S]*true[\s\S]*\)[\s\S]*return false/,
+);
+assert.match(
+  integrityVerificationBlock,
+  /verdict == 'REFERENCE_MISSING'[\s\S]*data\.verified == false[\s\S]*data\.antiCrackEnforced == false[\s\S]*lockProtectionGate\('resource integrity reference is unavailable', true\)[\s\S]*return false/,
+);
+assert.match(integrityVerificationBlock, /WailsSessionSecurityPrivate\.integrityAccepted = true/);
+assert.match(
+  integrityVerificationBlock,
+  /WailsSessionSecurityPrivate\.resyncAfterControlPlaneFault\(\s*'resource integrity verdict was malformed'\s*\)/,
+);
+
+// Run the exact production verdict parser in Lua. This protects the negative capability of the
+// integrity protocol: retired/unknown verdict names and incomplete new verdicts must not inherit
+// the old NOT_APPLICABLE acceptance path, while the two explicit availability verdicts close the
+// gate without falsely turning into an anti-crack blacklist.
+const integrityVerdictVm = lauxlib.luaL_newstate();
+lualib.luaL_openlibs(integrityVerdictVm);
+const integrityVerdictVector = `
+  local currentResult = nil
+  local hardLockReason = nil
+  local offlineReason = nil
+  local resyncReason = nil
+  local gateOpen = true
+  local resourceName = "Wails"
+  local WAILS_VERSION = "0.2.1"
+  local INTEGRITY_CHECK_FILES = { "fxmanifest.lua" }
+  local json = {
+    encode = function() return "{}" end,
+  }
+  local WailsSessionSecurityPrivate = {
+    integrityAccepted = true,
+  }
+  function WailsSessionSecurityPrivate.resyncAfterControlPlaneFault(reason)
+    resyncReason = reason
+    gateOpen = false
+  end
+  local function trustedLoadResourceFile() return "trusted-resource-content" end
+  local function ingress()
+    return {
+      wailsReportIntegrity = function() end,
+    }
+  end
+  local function callIngress() return currentResult end
+  local function logDev() end
+  local function lockProtectionGate(reason, hard)
+    gateOpen = false
+    if hard == true then hardLockReason = reason end
+  end
+  local function enterOfflineModeOrLockGate(reason)
+    gateOpen = false
+    offlineReason = reason
+  end
+  ${integrityVerificationBlock}
+
+  local function reset(result)
+    currentResult = result
+    hardLockReason = nil
+    offlineReason = nil
+    resyncReason = nil
+    gateOpen = true
+    WailsSessionSecurityPrivate.integrityAccepted = true
+  end
+
+  reset({
+    ok = true,
+    data = {
+      integrityVerdict = "NOT_APPLICABLE",
+      verified = false,
+      antiCrackEnforced = false,
+    },
+  })
+  assert(not verifyIntegrity())
+  assert(WailsSessionSecurityPrivate.integrityAccepted == false)
+  assert(gateOpen == false)
+  assert(hardLockReason == nil and offlineReason == nil)
+  assert(resyncReason == "resource integrity verdict was malformed")
+
+  reset({
+    ok = true,
+    data = {
+      integrityVerdict = "UPDATE_REQUIRED",
+      verified = false,
+      antiCrackEnforced = false,
+      requiredVersion = "0.2.2",
+    },
+  })
+  assert(not verifyIntegrity())
+  assert(WailsSessionSecurityPrivate.integrityAccepted == false)
+  assert(gateOpen == false)
+  assert(hardLockReason == "resource update required before protection can start: 0.2.2")
+  assert(offlineReason == nil and resyncReason == nil)
+
+  reset({
+    ok = true,
+    data = {
+      integrityVerdict = "REFERENCE_MISSING",
+      verified = false,
+      antiCrackEnforced = false,
+    },
+  })
+  assert(not verifyIntegrity())
+  assert(WailsSessionSecurityPrivate.integrityAccepted == false)
+  assert(gateOpen == false)
+  assert(hardLockReason == "resource integrity reference is unavailable")
+  assert(offlineReason == nil and resyncReason == nil)
+
+  -- A structurally incomplete UPDATE_REQUIRED verdict is not allowed to select a softer branch.
+  reset({
+    ok = true,
+    data = {
+      integrityVerdict = "UPDATE_REQUIRED",
+      verified = false,
+      antiCrackEnforced = false,
+    },
+  })
+  assert(not verifyIntegrity())
+  assert(WailsSessionSecurityPrivate.integrityAccepted == false)
+  assert(gateOpen == false)
+  assert(hardLockReason == nil and offlineReason == nil)
+  assert(resyncReason == "resource integrity verdict was malformed")
+
+  reset({
+    ok = true,
+    data = {
+      integrityVerdict = "VERIFIED",
+      verified = true,
+      antiCrackEnforced = false,
+    },
+  })
+  assert(verifyIntegrity())
+  assert(WailsSessionSecurityPrivate.integrityAccepted == true)
+  assert(gateOpen == true)
+  assert(hardLockReason == nil and offlineReason == nil and resyncReason == nil)
+
+  reset({
+    ok = true,
+    data = {
+      integrityVerdict = "ADMIN_EXEMPTED",
+      verified = false,
+      antiCrackEnforced = false,
+    },
+  })
+  assert(verifyIntegrity())
+  assert(WailsSessionSecurityPrivate.integrityAccepted == true)
+  assert(gateOpen == true)
+  assert(hardLockReason == nil and offlineReason == nil and resyncReason == nil)
+  return true
+`;
+assert.equal(
+  lauxlib.luaL_loadstring(integrityVerdictVm, to_luastring(integrityVerdictVector)),
+  lua.LUA_OK,
+  "production integrity-verdict vector must compile",
+);
+assert.equal(
+  lua.lua_pcall(integrityVerdictVm, 0, 1, 0),
+  lua.LUA_OK,
+  "production integrity-verdict vector must run",
+);
+assert.equal(lua.lua_toboolean(integrityVerdictVm, -1), true);
+lua.lua_close(integrityVerdictVm);
+
+const controlPlaneResyncBlock = blockBetween(
+  server,
+  "WailsSessionSecurityPrivate.resyncAfterControlPlaneFault = function(reason)",
+  "-- Fetch and queued-ban uploads",
+);
+assert.match(controlPlaneResyncBlock, /controlPlaneResyncGeneration \+ 1/);
+assert.match(controlPlaneResyncBlock, /authConfigurationReady = false/);
+assert.match(controlPlaneResyncBlock, /integrityAccepted = false/);
+assert.match(controlPlaneResyncBlock, /bootPreflightComplete = false/);
+assert.match(controlPlaneResyncBlock, /bootPreflightGeneration = nil/);
+assert.match(controlPlaneResyncBlock, /wailsDisconnect\('control_plane_resync'\)/);
+assert.match(controlPlaneResyncBlock, /lockProtectionGate\(reason or 'authenticated control-plane update was malformed'\)/);
+assert.doesNotMatch(
+  controlPlaneResyncBlock,
+  /enterOfflineModeOrLockGate/,
+  "an authenticated malformed control-plane message must close protection immediately, without offline grace",
+);
+const bootPreflightBlock = blockBetween(
+  server,
+  "WailsSessionSecurityPrivate.completeBootPreflight = function()",
+  "-- Pulls the license's ban list",
+);
+assert.match(server, /bootPreflightGeneration = nil/);
+assert.ok(
+  bootPreflightBlock.indexOf("not WailsSessionSecurityPrivate.authConfigurationReady")
+    < bootPreflightBlock.indexOf("if WailsSessionSecurityPrivate.bootPreflightComplete"),
+  "a reconnect cannot reuse completed boot preflight before its fresh auth config is validated",
+);
+assert.match(bootPreflightBlock, /local updateScheduled, updateCheckComplete = checkForUpdate\(\)/);
+assert.match(bootPreflightBlock, /if not verifyIntegrity\(\) then return false end/);
+assert.match(
+  bootPreflightBlock,
+  /local preflightGeneration = WailsSessionSecurityPrivate\.controlPlaneResyncGeneration/,
+);
+assert.match(
+  bootPreflightBlock,
+  /bootPreflightComplete\s*\n\s*and WailsSessionSecurityPrivate\.bootPreflightGeneration == preflightGeneration/,
+);
+const verifyIntegrityPosition = bootPreflightBlock.indexOf("if not verifyIntegrity() then return false end");
+const generationFencePosition = bootPreflightBlock.indexOf(
+  "WailsSessionSecurityPrivate.controlPlaneResyncGeneration ~= preflightGeneration",
+);
+const preflightCommitPosition = bootPreflightBlock.indexOf(
+  "WailsSessionSecurityPrivate.bootPreflightComplete = true",
+);
+assert.ok(
+  verifyIntegrityPosition !== -1
+    && generationFencePosition > verifyIntegrityPosition
+    && preflightCommitPosition > generationFencePosition,
+  "a yielded integrity check may commit boot readiness only after rechecking its captured control-plane generation",
+);
+assert.match(
+  bootPreflightBlock,
+  /bootPreflightComplete = true\s*\n\s*WailsSessionSecurityPrivate\.bootPreflightGeneration = preflightGeneration/,
+);
+assert.match(nodeTransport, /registerPrivateExport\('wailsDisconnect'/);
+assert.match(
+  ingressHandlers,
+  /integrityVerdict: antiCrackEnforced \? "BLACKLISTED" : "ADMIN_EXEMPTED"/,
+);
+assert.match(ingressHandlers, /"REFERENCE_MISSING" \| "UPDATE_REQUIRED"/);
+assert.match(ingressHandlers, /integrityVerdict: verdict/);
+assert.match(ingressHandlers, /integrityVerdict: "VERIFIED"/);
+const ingressIntegrityHandlerBlock = blockBetween(
+  ingressHandlers,
+  "export async function handleReportIntegrity",
+  "const nativeWatchChangeSchema",
+);
+assert.match(
+  ingressIntegrityHandlerBlock,
+  /const versions = await db\.version\.findMany\(\{\s*include: \{ bundle: true \}/,
+);
+assert.match(
+  ingressIntegrityHandlerBlock,
+  /const latestReference = latestWailsVersion\(\s*versions\.filter\(\(candidate\) => candidate\.isActive && candidate\.bundle\)\s*\)/,
+);
+assert.match(
+  ingressIntegrityHandlerBlock,
+  /if \(!latestReference\?\.bundle\) \{[\s\S]*"REFERENCE_MISSING"/,
+);
+assert.match(
+  ingressIntegrityHandlerBlock,
+  /if \(!version\) \{[\s\S]*blacklistUnlessAdminOwned\([\s\S]*unknown version/,
+);
+assert.match(
+  ingressIntegrityHandlerBlock,
+  /if \(version\.version !== latestReference\.version\) \{[\s\S]*"UPDATE_REQUIRED"[\s\S]*latestReference\.version/,
+);
+assert.match(
+  ingressIntegrityHandlerBlock,
+  /compareWailsVersions\(latestReference\.version, "0\.2\.0"\)[\s\S]*TRANSPORT_V2_REQUIRED_INTEGRITY_PATHS/,
+);
+assert.match(
+  ingressIntegrityHandlerBlock,
+  /const reference = latestReference\.bundle\.files/,
+);
+assert.doesNotMatch(
+  ingressIntegrityHandlerBlock,
+  /compareWailsVersions\(parsed\.data\.version, "0\.2\.0"\)/,
+  "a client-selected legacy version must not choose a weaker integrity allow-list",
+);
+assert.match(
+  ingressWs,
+  /if \(antiCrackEnforced\) \{[\s\S]*ws\.close\(1008, "anti_crack_violation"\)/,
+);
 // A ban that lands while offline is enforced locally and queued, not silently dropped or just
 // kicked-with-no-record like before this change.
 const offlineBanBlock = blockBetween(
-  server,
+  banPipeline,
   "if not ingress():wailsIsConnected() then",
-  "-- Evidence-enabled bans are isolated",
+  "-- Evidence is an update to an already-safe basis record.",
 );
-assert.match(offlineBanBlock, /bannedIdentifiers\[id\] = \{ category = detectionType \}/);
-assert.match(offlineBanBlock, /queueOfflineBan\(\{/);
-assert.match(offlineBanBlock, /DropPlayer\(src, \('Wails Anticheat: %s'\):format\(detectionType\)\)/);
+assert.match(
+  banPipeline,
+  /queueOfflineBan\(banRecord\)[\s\S]*WailsSessionSecurityPrivate\.cacheBannedIdentifier\(\s*id,\s*\{ category = banRecord\.detectionType \}\s*\)[\s\S]*if not ingress\(\):wailsIsConnected\(\) then/,
+);
+assert.ok(
+  banPipeline.indexOf("staged, banRecord = queueOfflineBan(banRecord)")
+    < banPipeline.indexOf("if not ingress():wailsIsConnected() then"),
+  "the complete basis ban must be durably staged before the offline branch can ACK or drop",
+);
+assert.match(
+  offlineBanBlock,
+  /DropPlayer\(src, \('Wails Anticheat: %s'\):format\(banRecord\.detectionType\)\)/,
+);
 assert.ok(
   !/if dropIfOffline then/.test(offlineBanBlock),
   "offline enforcement must be unconditional, not gated behind dropIfOffline (that flag only matters once ingress is reachable)",
 );
-// Reconnect must flush the queued bans and clear offline mode as part of the same confirmed-back
-// signal openProtectionGate already relies on.
-const refreshBanListSuccessTail = blockBetween(server, "bannedIdentifiers = set", "return true");
+// Reconnect must publish the pending-ban overlay, finish the queue flush, and only then reopen
+// admission. A connected WebSocket plus a stale pre-flush snapshot is not a confirmed recovery.
+const refreshBanListSuccessTail = blockBetween(server, "local authoritativeSet = set", "return true");
 assert.match(refreshBanListSuccessTail, /openProtectionGate\(\)/);
 assert.match(refreshBanListSuccessTail, /flushOfflineBanQueue\(\)/);
 assert.ok(
-  refreshBanListSuccessTail.indexOf("openProtectionGate()") < refreshBanListSuccessTail.indexOf("flushOfflineBanQueue()"),
-  "the gate should be confirmed open again before replaying queued offline bans",
+  refreshBanListSuccessTail.indexOf("flushOfflineBanQueue()") < refreshBanListSuccessTail.indexOf("openProtectionGate()"),
+  "queued offline bans must finish persisting before admission reopens",
+);
+assert.match(
+  server,
+  /OFFLINE_STATE\.mergeReconciliationOverlay\(mergedSet, authoritativeSet\)[\s\S]*bannedIdentifiers = mergedSet/,
+);
+assert.ok(
+  refreshBanListSuccessTail.indexOf("flushOfflineBanQueue()")
+    < refreshBanListSuccessTail.indexOf(
+      "OFFLINE_STATE.mergeReconciliationOverlay(mergedSet, authoritativeSet)",
+    ),
+  "the staged overlay must be rebuilt only after the queue flush has updated its durable state",
+);
+assert.doesNotMatch(
+  refreshBanListSuccessTail,
+  /OFFLINE_STATE\.mergeReconciliationOverlay\(bannedIdentifiers,/,
+  "reconciliation must not mutate the published ban cache before the final generation fence",
+);
+assert.match(server, /OFFLINE_STATE\.markRecordUploaded = function\(record\)/);
+assert.match(
+  server,
+  /OFFLINE_STATE\.reconcileIdentifiers\[value\] = \{\s*cacheEntry = cacheEntry,\s*pending = true,\s*\}/,
+);
+assert.match(
+  server,
+  /overlay\.pending = false\s*\n\s*overlay\.expiresAt = expiresAt/,
+);
+assert.match(
+  server,
+  /elseif overlay\.pending ~= true[\s\S]*timerReached\(GetGameTimer\(\), overlay\.expiresAt\)/,
+);
+assert.match(refreshBanListSuccessTail, /if not flushOfflineBanQueue\(\) then/);
+assert.match(refreshBanListSuccessTail, /enterOfflineModeOrLockGate\('queued ban reconciliation failed'\)/);
+assert.match(server, /enterOfflineModeOrLockGate\('ban list refresh failed'\)/);
+const admissionReadiness = blockBetween(
+  server,
+  "WailsSessionSecurityPrivate.isProtectionReadyForAdmission = function(requireOpenGate)",
+  "local function openProtectionGate()",
+);
+assert.match(admissionReadiness, /or not banListLoaded/);
+assert.match(admissionReadiness, /or OFFLINE_STATE\.active/);
+assert.match(admissionReadiness, /or not WailsSessionSecurityPrivate\.authConfigurationReady/);
+assert.match(admissionReadiness, /or not WailsSessionSecurityPrivate\.integrityAccepted/);
+assert.match(admissionReadiness, /or not WailsSessionSecurityPrivate\.bootPreflightComplete/);
+assert.match(admissionReadiness, /or WailsSessionSecurityPrivate\.protectionHardLockReason/);
+assert.equal(
+  server.split("WailsSessionSecurityPrivate.isProtectionReadyForAdmission(true)").length - 1,
+  3,
+  "playerConnecting, playerJoining and requestInit must share the complete readiness predicate",
+);
+const offlineQueueBlock = blockBetween(
+  server,
+  "local function queueOfflineBan(record)",
+  "-- Soft counterpart to lockProtectionGate",
+);
+assert.match(offlineQueueBlock, /OFFLINE_STATE\.cacheRecordForReconciliation\(record\)/);
+assert.match(offlineQueueBlock, /lockProtectionGate\('offline ban queue capacity exceeded'\)/);
+assert.doesNotMatch(
+  offlineQueueBlock,
+  /table\.remove\(OFFLINE_STATE\.pendingBans, 1\)/,
+  "queue pressure must fail closed instead of evicting an unpersisted ban",
+);
+assert.match(offlineQueueBlock, /failed to encode queued offline ban, keeping it queued/);
+assert.match(offlineQueueBlock, /return #OFFLINE_STATE\.pendingBans == 0/);
+assert.match(server, /spoolPath = 'stuff\/server\/\.offline-ban-spool\.json'/);
+assert.match(
+  server,
+  /spoolPaths = \{\s*'stuff\/server\/\.offline-ban-spool\.a\.json',\s*'stuff\/server\/\.offline-ban-spool\.b\.json',\s*\}/,
+);
+assert.match(server, /faultPath = 'stuff\/server\/\.offline-ban-spool\.fault'/);
+assert.match(server, /OFFLINE_STATE\.persistSpool = function\(atRiskRecord\)/);
+assert.match(server, /OFFLINE_STATE\.loadSpool = function\(\)/);
+assert.match(
+  server,
+  /pcall\(\s*trustedSaveResourceFile,\s*resourceName,\s*OFFLINE_STATE\.spoolPaths\[targetSlot\],\s*snapshotPayload,\s*-1\s*\)/,
+);
+assert.match(
+  server,
+  /pcall\(\s*trustedLoadResourceFile,\s*resourceName,\s*OFFLINE_STATE\.spoolPaths\[targetSlot\]\s*\)/,
+);
+assert.match(server, /verifiedPayload ~= snapshotPayload/);
+assert.match(server, /verifiedGeneration ~= generation/);
+assert.match(server, /verifiedState ~= statePayload/);
+assert.match(
+  server,
+  /envelope\.checksum ~= OFFLINE_STATE\.spoolChecksum\(envelope\.state\)/,
+);
+assert.match(
+  server,
+  /for slot, path in ipairs\(OFFLINE_STATE\.spoolPaths\) do[\s\S]*candidate\.generation > selected\.generation/,
+);
+assert.match(
+  server,
+  /pcall\(\s*trustedSaveResourceFile,\s*resourceName,\s*OFFLINE_STATE\.faultPath,\s*marker,\s*-1\s*\)/,
+);
+assert.match(
+  server,
+  /pcall\(\s*trustedLoadResourceFile,\s*resourceName,\s*OFFLINE_STATE\.faultPath\s*\)/,
+);
+const persistSpoolBlock = blockBetween(
+  server,
+  "OFFLINE_STATE.persistSpool = function(atRiskRecord)",
+  "OFFLINE_STATE.loadSpool = function()",
+);
+assert.doesNotMatch(
+  persistSpoolBlock,
+  /OFFLINE_STATE\.spoolPath(?!s)/,
+  "new snapshots must alternate between verified A/B slots; the legacy path is read-only migration input",
+);
+assert.match(
+  persistSpoolBlock,
+  /offline ban spool could not be encoded',\s*\n\s*atRiskRecord/,
+  "an encode failure must preserve the exact record whose queue mutation was not made durable",
+);
+assert.match(
+  persistSpoolBlock,
+  /offline ban spool could not be persisted',\s*\n\s*atRiskRecord/,
+  "a SaveResourceFile failure must preserve the exact record whose queue mutation was not made durable",
+);
+assert.match(server, /if not OFFLINE_STATE\.loadSpool\(\) then/);
+assert.match(server, /if not OFFLINE_STATE\.spoolHealthy then/);
+assert.match(
+  offlineQueueBlock,
+  /OFFLINE_STATE\.queueOverflowed = true\s*\n\s*OFFLINE_STATE\.overflowRecord = record\s*\n\s*if not OFFLINE_STATE\.persistSpool\(record\) then return false, nil end/,
+);
+assert.match(server, /overflowRecord = OFFLINE_STATE\.overflowRecord/);
+assert.match(server, /faultRecord = OFFLINE_STATE\.faultRecord/);
+assert.match(server, /OFFLINE_STATE\.latchRecordLossFault = function\(reason, record\)/);
+assert.match(
+  offlineQueueBlock,
+  /OFFLINE_STATE\.latchRecordLossFault\(\s*'second distinct record exceeded the durable offline ban queue',\s*record\s*\)/,
+);
+assert.match(
+  server,
+  /lockProtectionGate\('offline ban persistence requires operator reconciliation', true\)/,
+);
+assert.match(
+  offlineQueueBlock,
+  /OFFLINE_STATE\.pendingBans\[#OFFLINE_STATE\.pendingBans \+ 1\] =\s*\n?\s*OFFLINE_STATE\.overflowRecord[\s\S]*OFFLINE_STATE\.queueOverflowed = false/,
+  "the distinct overflow ban must be durable and promoted once a confirmed upload makes room",
+);
+assert.match(
+  offlineQueueBlock,
+  /if OFFLINE_STATE\.validBanAckData\(result\) then[\s\S]*OFFLINE_STATE\.removeDurableRecord\(record\)/,
+  "a queued ban may leave the crash-durable spool only after ingress acknowledged it",
+);
+assert.ok(
+  offlineQueueBlock.indexOf("if not OFFLINE_STATE.persistSpool(record) then")
+    < offlineQueueBlock.indexOf("OFFLINE_STATE.markRecordUploaded(record)"),
+  "the reconciliation overlay may start its bounded post-upload TTL only after the shortened spool is durable",
+);
+const refreshBanListBlock = blockBetween(
+  server,
+  "refreshBanList = function(connectionEpoch, cacheMutationRevision)",
+  "WailsSessionSecurityPrivate.refreshBanListSafely = function()",
+);
+const banCacheMutationBlock = blockBetween(
+  server,
+  "WailsSessionSecurityPrivate.cacheBannedIdentifier = function(identifier, cacheEntry)",
+  "-- ---------------------------------------------------------------------------\n-- Console output",
+);
+assert.match(server, /controlPlaneConnectionEpoch = 0/);
+assert.match(server, /banRefreshInFlight = false/);
+assert.match(server, /banCacheMutationRevision = 0/);
+assert.match(
+  server,
+  /WailsSessionSecurityPrivate\.cacheBannedIdentifier = function\(identifier, cacheEntry\)[\s\S]*bannedIdentifiers\[identifier\] = cacheEntry[\s\S]*banCacheMutationRevision \+ 1/,
+);
+assert.equal(
+  [...server.matchAll(/bannedIdentifiers\[[^\]]+\]\s*=/g)].length,
+  1,
+  "every point mutation of the admission ban cache must advance the shared mutation revision",
+);
+assert.match(
+  connectBlock,
+  /controlPlaneConnectionEpoch =\s*\n\s*WailsSessionSecurityPrivate\.controlPlaneConnectionEpoch \+ 1/,
+);
+assert.ok(
+  connectBlock.lastIndexOf(
+    "WailsSessionSecurityPrivate.controlPlaneResyncGeneration ~= resyncGeneration",
+  ) < connectBlock.indexOf(
+    "WailsSessionSecurityPrivate.controlPlaneConnectionEpoch =",
+  ),
+  "a socket may acquire its ban-refresh epoch only after the final post-commit resync fence",
+);
+assert.match(
+  refreshBanListBlock,
+  /connectionEpoch ~= WailsSessionSecurityPrivate\.controlPlaneConnectionEpoch[\s\S]*cacheMutationRevision ~= WailsSessionSecurityPrivate\.banCacheMutationRevision/,
+);
+assert.match(refreshBanListBlock, /local snapshotOk, set, count = pcall\(function\(\)/);
+assert.match(refreshBanListBlock, /for index, ban in pairs\(result\.data\) do/);
+assert.match(refreshBanListBlock, /for identifierIndex, identifier in pairs\(ban\.identifiers\) do/);
+assert.match(refreshBanListBlock, /malformed ban snapshot record/);
+assert.match(refreshBanListBlock, /malformed ban identifier snapshot/);
+assert.match(
+  refreshBanListBlock,
+  /resyncAfterControlPlaneFault\(\s*'malformed ban list response'\s*\)/,
+);
+assert.match(
+  refreshBanListBlock,
+  /resyncAfterControlPlaneFault\(\s*'malformed ban list snapshot'\s*\)/,
+);
+assert.doesNotMatch(
+  refreshBanListBlock,
+  /enterOfflineModeOrLockGate\('malformed ban list (?:response|snapshot)'\)/,
+  "malformed authenticated snapshots must lock immediately instead of receiving connectivity grace",
+);
+const banFlushPosition = refreshBanListBlock.indexOf("if not flushOfflineBanQueue() then");
+const banFinalFencePosition = refreshBanListBlock.lastIndexOf(
+  "if connectionEpoch ~= WailsSessionSecurityPrivate.controlPlaneConnectionEpoch",
+);
+const banCachePublishPosition = refreshBanListBlock.indexOf("bannedIdentifiers = mergedSet");
+const banGateOpenPosition = refreshBanListBlock.indexOf("openProtectionGate()");
+assert.ok(
+  banFlushPosition !== -1
+    && banFinalFencePosition > banFlushPosition
+    && banCachePublishPosition > banFinalFencePosition
+    && banGateOpenPosition > banCachePublishPosition,
+  "a fetched ban snapshot must stay staged through queue flush and the final socket/mutation fence",
+);
+const safeBanRefreshBlock = blockBetween(
+  server,
+  "WailsSessionSecurityPrivate.refreshBanListSafely = function()",
+  "function Wails:drawLogo()",
+);
+assert.match(safeBanRefreshBlock, /if WailsSessionSecurityPrivate\.banRefreshInFlight then return false end/);
+assert.match(safeBanRefreshBlock, /WailsSessionSecurityPrivate\.banRefreshInFlight = true/);
+assert.match(
+  safeBanRefreshBlock,
+  /local connectionEpoch = WailsSessionSecurityPrivate\.controlPlaneConnectionEpoch/,
+);
+assert.match(
+  safeBanRefreshBlock,
+  /local cacheMutationRevision = WailsSessionSecurityPrivate\.banCacheMutationRevision/,
+);
+assert.match(
+  safeBanRefreshBlock,
+  /pcall\(\s*refreshBanList,\s*connectionEpoch,\s*cacheMutationRevision\s*\)/,
+);
+assert.match(safeBanRefreshBlock, /WailsSessionSecurityPrivate\.banRefreshInFlight = false/);
+assert.match(safeBanRefreshBlock, /lockProtectionGate\('ban list refresh crashed'\)/);
+assert.equal(
+  server.split("refreshBanList()").length - 1,
+  0,
+  "all refresh call sites must go through the fail-closed pcall wrapper",
 );
 
-assert.match(server, /if not state\.banning and not state\.ready and now >= state\.initDeadline then/);
+// Execute the exact ban snapshot + single-flight wrapper. The simulated yield boundaries mutate
+// the committed socket epoch or append a real local ban while the snapshot is in flight. Every
+// stale attempt must preserve the cache that existed at that moment; only a subsequent fresh retry
+// may replace it and reopen admission.
+const banRefreshVm = lauxlib.luaL_newstate();
+lualib.luaL_openlibs(banRefreshVm);
+const banRefreshVector = `
+  local oldEntry = { category = "old-cache" }
+  local bannedIdentifiers = { ["license:old"] = oldEntry }
+  local banListLoaded = true
+  local mode = "none"
+  local ingressConnected = true
+  local gateOpens = 0
+  local ingressCalls = 0
+  local flushCalls = 0
+  local nestedRefreshResult = nil
+  local offlineReasons = {}
+  local hardLocks = {}
+  local WailsSessionSecurityPrivate = {
+    controlPlaneConnectionEpoch = 1,
+    banCacheMutationRevision = 0,
+    authConfigurationReady = true,
+    banRefreshInFlight = false,
+  }
+  local OFFLINE_STATE = {
+    spoolHealthy = true,
+    active = true,
+    deadlineEnforced = true,
+  }
+  function OFFLINE_STATE.mergeReconciliationOverlay() end
+  function WailsSessionSecurityPrivate.resyncAfterControlPlaneFault(reason)
+    error("unexpected resync: " .. tostring(reason))
+  end
+  ${banCacheMutationBlock}
+
+  local authoritativeSnapshot = {
+    {
+      id = "ban-fresh",
+      detectionType = "AntiCheatTamper",
+      playerLicense = "license:fresh",
+      identifiers = {
+        { type = "LICENSE", value = "license:fresh" },
+      },
+    },
+  }
+  local ingressClient = {
+    wailsIsConnected = function() return ingressConnected end,
+    wailsFetchBans = function() end,
+  }
+  local function ingress() return ingressClient end
+  local function callIngress(callback)
+    ingressCalls = ingressCalls + 1
+    callback("request-" .. tostring(ingressCalls))
+    if mode == "fetch-reconnect" then
+      WailsSessionSecurityPrivate.controlPlaneConnectionEpoch =
+        WailsSessionSecurityPrivate.controlPlaneConnectionEpoch + 1
+    elseif mode == "fetch-local-ban" then
+      WailsSessionSecurityPrivate.cacheBannedIdentifier(
+        "license:local-fetch",
+        { category = "local-fetch" }
+      )
+    end
+    return { ok = true, data = authoritativeSnapshot }
+  end
+  local function flushOfflineBanQueue()
+    flushCalls = flushCalls + 1
+    if mode == "flush-reconnect" then
+      WailsSessionSecurityPrivate.controlPlaneConnectionEpoch =
+        WailsSessionSecurityPrivate.controlPlaneConnectionEpoch + 1
+    elseif mode == "flush-local-ban" then
+      WailsSessionSecurityPrivate.cacheBannedIdentifier(
+        "license:local-flush",
+        { category = "local-flush" }
+      )
+    elseif mode == "fresh-reentrant" then
+      nestedRefreshResult = WailsSessionSecurityPrivate.refreshBanListSafely()
+    end
+    return true
+  end
+  local function enterOfflineModeOrLockGate(reason)
+    offlineReasons[#offlineReasons + 1] = reason
+  end
+  local function lockProtectionGate(reason)
+    hardLocks[#hardLocks + 1] = reason
+  end
+  local function openProtectionGate()
+    gateOpens = gateOpens + 1
+    return true
+  end
+  local function logDev() end
+  local function logOk() end
+  ${refreshBanListBlock}
+  ${safeBanRefreshBlock}
+
+  local function resetScenario(nextEpoch)
+    oldEntry = { category = "old-cache" }
+    bannedIdentifiers = { ["license:old"] = oldEntry }
+    banListLoaded = true
+    WailsSessionSecurityPrivate.controlPlaneConnectionEpoch = nextEpoch
+    WailsSessionSecurityPrivate.banCacheMutationRevision = 0
+    WailsSessionSecurityPrivate.authConfigurationReady = true
+    WailsSessionSecurityPrivate.banRefreshInFlight = false
+    OFFLINE_STATE.spoolHealthy = true
+    OFFLINE_STATE.active = true
+    OFFLINE_STATE.deadlineEnforced = true
+    ingressConnected = true
+    gateOpens = 0
+    ingressCalls = 0
+    flushCalls = 0
+    nestedRefreshResult = nil
+    offlineReasons = {}
+    hardLocks = {}
+  end
+  local function assertOldCacheOnly()
+    assert(bannedIdentifiers["license:old"] == oldEntry)
+    assert(bannedIdentifiers["license:fresh"] == nil)
+  end
+
+  resetScenario(10)
+  mode = "fetch-reconnect"
+  assert(not WailsSessionSecurityPrivate.refreshBanListSafely())
+  assertOldCacheOnly()
+  assert(gateOpens == 0 and flushCalls == 0)
+  assert(WailsSessionSecurityPrivate.banRefreshInFlight == false)
+
+  resetScenario(20)
+  mode = "flush-reconnect"
+  assert(not WailsSessionSecurityPrivate.refreshBanListSafely())
+  assertOldCacheOnly()
+  assert(gateOpens == 0 and flushCalls == 1)
+
+  resetScenario(30)
+  mode = "fetch-local-ban"
+  assert(not WailsSessionSecurityPrivate.refreshBanListSafely())
+  assertOldCacheOnly()
+  assert(bannedIdentifiers["license:local-fetch"].category == "local-fetch")
+  assert(WailsSessionSecurityPrivate.banCacheMutationRevision == 1)
+  assert(gateOpens == 0 and flushCalls == 0)
+
+  resetScenario(40)
+  mode = "flush-local-ban"
+  assert(not WailsSessionSecurityPrivate.refreshBanListSafely())
+  assertOldCacheOnly()
+  assert(bannedIdentifiers["license:local-flush"].category == "local-flush")
+  assert(WailsSessionSecurityPrivate.banCacheMutationRevision == 1)
+  assert(gateOpens == 0 and flushCalls == 1)
+
+  resetScenario(50)
+  mode = "fresh-reentrant"
+  assert(WailsSessionSecurityPrivate.refreshBanListSafely())
+  assert(nestedRefreshResult == false)
+  assert(ingressCalls == 1 and flushCalls == 1)
+  assert(bannedIdentifiers["license:old"] == nil)
+  assert(bannedIdentifiers["license:fresh"].category == "AntiCheatTamper")
+  assert(banListLoaded == true)
+  assert(WailsSessionSecurityPrivate.banCacheMutationRevision == 1)
+  assert(WailsSessionSecurityPrivate.banRefreshInFlight == false)
+  assert(OFFLINE_STATE.active == false and OFFLINE_STATE.deadlineEnforced == false)
+  assert(gateOpens == 1)
+  return true
+`;
+assert.equal(
+  lauxlib.luaL_loadstring(banRefreshVm, to_luastring(banRefreshVector)),
+  lua.LUA_OK,
+  "production ban-refresh epoch/mutation vector must compile",
+);
+assert.equal(
+  lua.lua_pcall(banRefreshVm, 0, 1, 0),
+  lua.LUA_OK,
+  "production ban-refresh epoch/mutation vector must run",
+);
+assert.equal(lua.lua_toboolean(banRefreshVm, -1), true);
+lua.lua_close(banRefreshVm);
+
+assert.match(
+  server,
+  /if not state\.banning\s*\n\s*and not state\.ready\s*\n\s*and WailsSessionSecurityPrivate\.timerReached\(now, state\.initDeadline\)\s*\n\s*then/,
+);
 assert.match(server, /Heartbeat could not start \(2\)/);
 assert.match(server, /secure transport ready for/);
 
@@ -934,14 +3277,29 @@ assert.match(server, /secure transport ready for/);
 // AES-GCM transport carriers.
 assert.match(
   nodeTransport,
-  /heartbeatKeyBatch: Array\.from\(\{ length: HEARTBEAT_KEY_INITIAL_BATCH_SIZE \}, \(\) => crypto\.randomBytes\(32\)\)/,
+  /heartbeatKeyBatch: Array\.from\(\{ length: HEARTBEAT_KEY_INITIAL_BATCH_SIZE \}, \(\) => nodeCrypto\.randomBytes\(32\)\)/,
 );
 assert.match(nodeTransport, /registerPrivateExport\('wailsHeartbeatKeyBatch'/);
 assert.match(nodeTransport, /registerPrivateExport\('wailsHeartbeatKeyRefill'/);
+const nodeHeartbeatRefillBlock = blockBetween(
+  nodeTransport,
+  "registerPrivateExport('wailsHeartbeatKeyRefill'",
+  "registerPrivateExport('wailsTransportDestroySession'",
+);
+assert.match(nodeHeartbeatRefillBlock, /const fresh = Array\.from\(\{ length: HEARTBEAT_KEY_REFILL_BATCH_SIZE \}/);
+assert.match(nodeHeartbeatRefillBlock, /for \(const key of fresh\) key\.fill\(0\)/);
+assert.doesNotMatch(
+  nodeHeartbeatRefillBlock,
+  /heartbeatKeyBatch\.(?:push|splice)|session\.heartbeatKeyBatch\s*=/,
+  "Node must not retain every live refill; Lua owns the append/compaction state",
+);
 assert.match(server, /local heartbeatKeyBatches = \{\}/);
 assert.match(server, /local heartbeatCounters = \{\}/);
 assert.match(server, /ingress\(\):wailsHeartbeatKeyBatch\(src\)/);
-assert.match(server, /TriggerClientEvent\('wails:init', src, token, detectionConfig, transportConfigJson, heartbeatKeyBatchJson, gameplayProofEnabled\)/);
+assert.match(
+  server,
+  /TriggerClientEvent\(\s*'wails:init',\s*src,\s*token,\s*detectionConfig,\s*transportConfigJson,\s*heartbeatKeyBatchJson,\s*gameplayProofEnabled,\s*WailsSessionSecurityPrivate\.detectionConfigRevision,\s*WailsSessionSecurityPrivate\.gameplayProofRevision,\s*\(Wails\.NativeWatch and Wails\.NativeWatch\.revisions and Wails\.NativeWatch\.revisions\[src\]\) or 0,\s*Wails\.NativeWatch ~= nil[\s\S]*Wails\.NativeWatch\.active\[src\] == true\s*\)/,
+);
 assert.match(client, /local heartbeatKeyBatch = \{\}/);
 assert.doesNotMatch(client, /ghbzsregf783t2zgrfezdugfv827rg287fb27gfs8dfb83beguiheriughsg79r8ze73g389rbge7gvf387/, "the old hardcoded heartbeat key must not remain in the client");
 assert.doesNotMatch(server, /ghbzsregf783t2zgrfezdugfv827rg287fb27gfs8dfb83beguiheriughsg79r8ze73g389rbge7gvf387/, "the old hardcoded heartbeat key must not remain server-side");
@@ -949,7 +3307,7 @@ assert.doesNotMatch(client, /nonce = "823560150328"/, "the old hardcoded, reused
 // No cipher/nonce at all anymore - the counter has nothing to hide, only to authenticate.
 assert.doesNotMatch(client, /chacha20_block/, "the ChaCha20 heartbeat cipher must not be reintroduced client-side");
 assert.doesNotMatch(server, /chacha20_block/, "the ChaCha20 heartbeat cipher must not be reintroduced server-side");
-assert.match(client, /local tag = poly1305Mac\(plaintext, key\)/);
+assert.match(client, /local tag = bytesToHex\(poly1305Mac\(plaintext, key\)\)/);
 assert.match(client, /Trusted\.pcall\(zumserver, 'machmaldieseseinedingoderso', plaintext, tag\)/);
 // Poly1305 auth tag: validated against the RFC 8439 §2.5.2 published test vector, cross-checked
 // byte-for-byte between the client and server copies, and explicit tamper-rejection cases - see
@@ -959,9 +3317,12 @@ assert.match(client, /local poly1305Mac = LPH_JIT_MAX\(function\(msg, otk\)/);
 assert.match(server, /local poly1305Mac = LPH_JIT_MAX\(function\(msg, otk\)/);
 assert.match(server, /local function heartbeatKeyForCounter\(src, counter\)/);
 assert.match(server, /local index = counter - batch\.startCounter/);
-assert.match(server, /if type\(plaintext\) ~= 'string' or #plaintext == 0 or #plaintext > 512 or type\(tag\) ~= 'string' or #tag ~= 16 then/);
+assert.match(server, /or #plaintext > 1024/);
+assert.match(server, /or #tag ~= 32/);
+assert.match(server, /or tag:match\('\^\[0-9a-f\]\+\$'\) == nil/);
 assert.match(server, /local tagOk, expectedTag = pcall\(poly1305Mac, plaintext, key\)/);
-assert.match(server, /if not tagOk or expectedTag ~= tag then/);
+assert.match(server, /expectedTag = tagOk and WailsSessionSecurityPrivate\.bytesToHex\(expectedTag\) or nil/);
+assert.match(server, /if not expectedTag or expectedTag ~= tag then/);
 
 // Regression guard (originally found 2026-07-24 for the single-key design; still applies to the
 // batch version): ingress.js hands back HEX strings, which must be decoded to raw 32-byte keys
@@ -970,23 +3331,113 @@ assert.match(server, /if not tagOk or expectedTag ~= tag then/);
 assert.match(server, /local raw = hexToBytesServer\(hexArray\[i\]\)/);
 assert.match(server, /if not raw or #raw ~= 32 then return nil end/);
 
+const sendClientInitBlock = blockBetween(
+  server,
+  "local function sendClientInit(src, rotateToken)",
+  "local function requestBanEvidence",
+);
+const sendClientTokenRotationBlock = blockBetween(
+  sendClientInitBlock,
+  "if rotateToken or not token then",
+  "elseif not transportWatch[src] then",
+);
+for (const resetState of [
+  "crossChannelLiveness", "heartbeatKeyBatches", "heartbeatCounters", "heartbeatLastCounterAt",
+  "heartbeatLastSeenAt", "heartbeatMissPending", "receivedDetectionReportIds",
+  "heartbeatLiveStateCounters", "secureLiveStateCounters", "heartbeatWebrtcProbes",
+]) {
+  assert.match(
+    sendClientTokenRotationBlock,
+    new RegExp(`${resetState}\\[src\\] = nil`),
+    `token rotation must reset ${resetState}`,
+  );
+}
+assert.match(sendClientTokenRotationBlock, /ingress\(\):wailsTransportDestroySession\(src\)/);
 const sendClientInitHeartbeatBlock = blockBetween(
   server,
   "local heartbeatKeyBatchJson = ingress():wailsHeartbeatKeyBatch(src)",
-  "TriggerClientEvent('wails:init'",
+  "    TriggerClientEvent(",
 );
 assert.match(sendClientInitHeartbeatBlock, /local decodedKeys = decodeHeartbeatKeyBatchJson\(heartbeatKeyBatchJson\)/);
-assert.match(sendClientInitHeartbeatBlock, /if not existing or existing\.keys\[1\] ~= decodedKeys\[1\] then/);
+const serverSameTokenKeyMismatchBlock = blockBetween(
+  sendClientInitHeartbeatBlock,
+  "if existing and existing.fingerprint ~= decodedKeys[1] then",
+  "if not existing then",
+);
+assert.match(serverSameTokenKeyMismatchBlock, /heartbeatContainment\.isolate\(src\)/);
+assert.match(serverSameTokenKeyMismatchBlock, /if state then state\.banning = true end/);
+assert.match(serverSameTokenKeyMismatchBlock, /ingress\(\):wailsTransportDestroySession\(src\)/);
+assert.match(serverSameTokenKeyMismatchBlock, /Client protection session changed/);
+assert.match(serverSameTokenKeyMismatchBlock, /return/);
+assert.doesNotMatch(serverSameTokenKeyMismatchBlock, /heartbeatKeyBatches\[src\]\s*=/);
+const serverHeartbeatKeyInstallBlock = blockBetween(
+  sendClientInitHeartbeatBlock,
+  "if not existing then",
+  "-- heartbeatLastSeenAt is deliberately NOT seeded here",
+);
+assert.match(
+  serverHeartbeatKeyInstallBlock,
+  /heartbeatKeyBatches\[src\] = \{\s*keys = decodedKeys,\s*startCounter = 0,\s*fingerprint = decodedKeys\[1\],\s*issuedAt = GetGameTimer\(\),\s*\}/,
+);
+assert.match(serverHeartbeatKeyInstallBlock, /heartbeatCounters\[src\] = 0/);
 assert.ok(
-  sendClientInitHeartbeatBlock.indexOf("if not existing or existing.keys[1] ~= decodedKeys[1] then")
+  sendClientInitHeartbeatBlock.indexOf("if not existing then")
     < sendClientInitHeartbeatBlock.indexOf("heartbeatCounters[src] = 0"),
   "heartbeatCounters[src] = 0 must be gated behind the batch-changed check, not run unconditionally",
+);
+assert.match(sendClientInitHeartbeatBlock, /ingress\(\):wailsTransportDestroySession\(src\)/);
+assert.match(sendClientInitHeartbeatBlock, /Heartbeat key initialization failed/);
+assert.ok(
+  sendClientInitHeartbeatBlock.lastIndexOf("return")
+    > sendClientInitHeartbeatBlock.lastIndexOf("Heartbeat key initialization failed"),
+  "a malformed server heartbeat batch must disconnect and stop before wails:init is emitted",
 );
 const clientHeartbeatInitBlock = blockBetween(
   client,
   "local decodeOk, hexKeys = Trusted.pcall(Trusted.json.decode, heartbeatKeyBatchJson)",
   "ensureHeartbeatThreadStarted()",
 );
+const clientSameTokenKeyMismatchBlock = blockBetween(
+  clientHeartbeatInitBlock,
+  "if sessionToken == token",
+  "if not installTransportConfig(transportConfigJson) then",
+);
+assert.match(clientSameTokenKeyMismatchBlock, /heartbeatSessionFingerprint ~= nil/);
+assert.match(clientSameTokenKeyMismatchBlock, /heartbeatSessionFingerprint ~= decodedKeys\[1\]/);
+assert.match(
+  clientSameTokenKeyMismatchBlock,
+  /Trusted\.ReportClientProtocolFailure\('heartbeat-batch-without-session-rotation'\)/,
+);
+assert.match(clientSameTokenKeyMismatchBlock, /return/);
+assert.ok(
+  clientHeartbeatInitBlock.indexOf("heartbeat-batch-without-session-rotation")
+    < clientHeartbeatInitBlock.indexOf("installTransportConfig(transportConfigJson)")
+    && clientHeartbeatInitBlock.indexOf("installTransportConfig(transportConfigJson)")
+      < clientHeartbeatInitBlock.indexOf("sessionToken = token"),
+  "same-token key-domain changes must fail before transport/session state is committed",
+);
+const clientSessionRotationCommitBlock = blockBetween(
+  clientHeartbeatInitBlock,
+  "if sessionToken ~= token then",
+  "sessionToken = token",
+);
+for (const sessionReset of [
+  "detectionReportAlreadySent = false",
+  "trustedDetectionReportAlreadySent = false",
+  "clientFullyInitialized = false",
+  "trustedClientFullyInitialized = false",
+]) {
+  assert.ok(
+    clientSessionRotationCommitBlock.includes(sessionReset),
+    `client token rotation must reset ${sessionReset}`,
+  );
+}
+assert.doesNotMatch(
+  clientSessionRotationCommitBlock,
+  /pendingDetectionReports = \{\}|pendingDetectionReportSet = \{\}/,
+  "a token change must not erase a report that has not received its exact server ACK",
+);
+assert.match(clientSessionRotationCommitBlock, /if #pendingDetectionReports == 0 then/);
 assert.match(clientHeartbeatInitBlock, /if heartbeatSessionFingerprint ~= decodedKeys\[1\] then/);
 assert.ok(
   clientHeartbeatInitBlock.indexOf("if heartbeatSessionFingerprint ~= decodedKeys[1] then")
@@ -1003,11 +3454,66 @@ assert.doesNotMatch(server, /heartbeat_key_request = function\(src\)/);
 assert.doesNotMatch(server, /local function handleHeartbeatKeyRequest\(src\)/);
 assert.match(server, /ingress\(\):wailsHeartbeatKeyRefill\(src\)/);
 assert.match(client, /local HEARTBEAT_KEY_REFILL_EVENT = 'wails:heartbeat:key-refill'/);
-assert.match(client, /internalRegisterNetEvent\(internalApiCapability, HEARTBEAT_KEY_REFILL_EVENT\)/);
+assert.match(client, /internalRegisterNetEvent\(HEARTBEAT_KEY_REFILL_EVENT\)/);
 assert.match(client, /isAuthoritativeServerEvent\('heartbeat-key-refill'\)/);
 assert.match(server, /local HEARTBEAT_KEY_REFILL_EVENT = 'wails:heartbeat:key-refill'/);
-assert.match(server, /local function maybeRefillHeartbeatKeys\(src, batch, counter\)/);
-assert.match(server, /TriggerClientEvent\(HEARTBEAT_KEY_REFILL_EVENT, src, refillJson\)/);
+const serverHeartbeatRefillBlock = blockBetween(
+  server,
+  "local function maybeRefillHeartbeatKeys(src, batch, counter)",
+  "local function normalizeDetectionReportId",
+);
+assert.match(serverHeartbeatRefillBlock, /local pending = batch\.pendingRefill/);
+assert.match(serverHeartbeatRefillBlock, /if counter >= pending\.firstCounter then/);
+assert.match(
+  serverHeartbeatRefillBlock,
+  /local resendElapsed = WailsSessionSecurityPrivate\.timerElapsed\(now, pending\.lastSentAt\)\s*\n\s*if resendElapsed >= 5000 then/,
+);
+assert.match(
+  serverHeartbeatRefillBlock,
+  /TriggerClientEvent\(\s*HEARTBEAT_KEY_REFILL_EVENT,\s*src,\s*sessionTokens\[src\],\s*pending\.firstCounter,\s*pending\.json\s*\)/,
+  "a pending refill retry must resend the exact same session-bound offset and JSON",
+);
+assert.match(
+  serverHeartbeatRefillBlock,
+  /pending\.lastSentAt = now\s*\n\s*end\s*\n\s*return/,
+  "while a refill is pending the server must never generate a second overlapping batch",
+);
+assert.match(serverHeartbeatRefillBlock, /if attemptElapsed and attemptElapsed < 10000 then return end/);
+assert.match(serverHeartbeatRefillBlock, /firstCounter = firstCounter,\s*\n\s*json = refillJson,\s*\n\s*lastSentAt = now/);
+assert.match(
+  serverHeartbeatRefillBlock,
+  /TriggerClientEvent\(HEARTBEAT_KEY_REFILL_EVENT, src, sessionTokens\[src\], firstCounter, refillJson\)/,
+);
+const clientHeartbeatRefillHandler = blockBetween(
+  client,
+  "internalRegisterNetEvent(HEARTBEAT_KEY_REFILL_EVENT)",
+  "internalRegisterNetEvent(HEARTBEAT_READY_EVENT)",
+);
+assert.match(clientHeartbeatRefillHandler, /function\(token, firstCounter, refillJson\)/);
+assert.match(
+  clientHeartbeatRefillHandler,
+  /if not isAuthoritativeServerEvent\('heartbeat-key-refill'\) then return end\s*\n\s*if token ~= sessionToken then return end/,
+);
+assert.match(
+  clientHeartbeatRefillHandler,
+  /Trusted\.type\(firstCounter\) ~= 'number'[\s\S]*firstCounter ~= Trusted\.math\.floor\(firstCounter\)[\s\S]*firstCounter < 1/,
+);
+assert.match(clientHeartbeatRefillHandler, /'invalid-heartbeat-refill-offset'/);
+assert.match(clientHeartbeatRefillHandler, /local expectedFirstCounter = heartbeatBatchStartCounter \+ #heartbeatKeyBatch \+ 1/);
+assert.match(clientHeartbeatRefillHandler, /if firstCounter < expectedFirstCounter then return end/);
+assert.match(clientHeartbeatRefillHandler, /if firstCounter ~= expectedFirstCounter then/);
+assert.match(clientHeartbeatRefillHandler, /'gapped-heartbeat-refill'/);
+assert.match(clientHeartbeatRefillHandler, /'invalid-heartbeat-refill'/);
+assert.match(clientHeartbeatRefillHandler, /heartbeatKeyBatch\[#heartbeatKeyBatch \+ 1\] = decodedKeys\[i\]/);
+
+const clientProtocolFailureHandler = blockBetween(
+  server,
+  "RegisterNetEvent('wails:clientProtocolFailure')",
+  "local function isClientDetectionReady",
+);
+assert.match(clientProtocolFailureHandler, /local src = source/);
+assert.match(clientProtocolFailureHandler, /Client protection update failed/);
+assert.doesNotMatch(clientProtocolFailureHandler, /reportAndBanPlayer|queueOfflineBan|banPlayer/);
 
 // A valid one-time key must not authorize an arbitrary far-future counter. The server derives a
 // time-based jump budget with a small jitter allowance and caps the first packet independently.
@@ -1027,65 +3533,274 @@ assert.match(server, /local heartbeatLastCounterAt = \{\}/);
 const playerJoiningHandler = blockBetween(server, "AddEventHandler('playerJoining', function()", "RegisterNetEvent('wails:requestInit')");
 assert.match(playerJoiningHandler, /sendClientInit\(src, false\)/);
 assert.doesNotMatch(playerJoiningHandler, /sendClientInit\(src, true\)/);
+assert.match(
+  playerJoiningHandler,
+  /WailsSessionSecurityPrivate\.isProtectionReadyForAdmission\(true\)/,
+);
+
+const requestInitHandler = blockBetween(
+  server,
+  "RegisterNetEvent('wails:requestInit')",
+  "AddEventHandler('playerDropped', function()",
+);
+assert.match(requestInitHandler, /previousBoot ~= nil and previousBoot ~= bootGeneration/);
+assert.match(requestInitHandler, /previousBrowser ~= browserGeneration/);
+assert.match(requestInitHandler, /Client protection generation changed/);
+assert.match(requestInitHandler, /sendClientInit\(src, false\)/);
+assert.doesNotMatch(
+  requestInitHandler,
+  /sendClientInit\(src, true\)|local rotate\s*=/,
+  "a client-supplied generation mismatch must never authorize in-place session rotation",
+);
+const generationMismatchStart = requestInitHandler.indexOf("if (previousBoot ~= nil");
+const generationCommitStart = requestInitHandler.indexOf(
+  "WailsSessionSecurityPrivate.clientBootGenerations[src] = bootGeneration",
+);
+assert.ok(
+  generationMismatchStart !== -1
+    && generationCommitStart !== -1
+    && generationMismatchStart < generationCommitStart,
+  "generation mismatches must be rejected before either generation map is committed",
+);
 
 const heartbeatEventHandler = blockBetween(
   server,
   "AddEventHandler('machmaldieseseinedingoderso', function(plaintext, tag)",
   "-- A total heartbeat loss stays reconnect-only unless the encrypted live_state carrier independently",
 );
+assert.match(
+  client,
+  /return trustedTriggerServerEventInternal\(eventName, payload, payload:len\(\)\)/,
+  "the direct Cfx event path must use msgpack's native buffer length, matching scheduler.lua",
+);
+assert.doesNotMatch(
+  client,
+  /return trustedTriggerServerEventInternal\(eventName, payload, #payload\)/,
+  "the generic Lua length operator must not size a binary msgpack buffer",
+);
+assert.match(server, /local function describeHeartbeatPacketValue\(value\)/);
+assert.match(server, /local function logMalformedHeartbeatPacket\(src, stage, plaintext, tag\)/);
+assert.match(heartbeatEventHandler, /logMalformedHeartbeatPacket\(src, 'argument-shape', plaintext, tag\)/);
+assert.match(heartbeatEventHandler, /logMalformedHeartbeatPacket\(src, 'plaintext-shape', plaintext, tag\)/);
+assert.match(
+  server,
+  /Rejected malformed heartbeat packet \(%s; plaintext=%s; tag=%s\)/,
+  "malformed heartbeat diagnostics must retain only the redacted type/length summary",
+);
 assert.match(heartbeatEventHandler, /local counterAdvance = counter - lastCounter/);
 assert.match(heartbeatEventHandler, /local maxCounterAdvance = HEARTBEAT_COUNTER_INITIAL_MAX/);
 assert.match(heartbeatEventHandler, /if counterAdvance > maxCounterAdvance then/);
-assert.match(heartbeatEventHandler, /Client heartbeat counter jumped by %d \(max %d\)/);
+assert.match(heartbeatEventHandler, /Client heartbeat counter jumped outside its time window/);
+assert.match(heartbeatEventHandler, /timerElapsed\(acceptedTimer, heartbeatBatch\.issuedAt\)/);
 assert.match(heartbeatEventHandler, /heartbeatLastCounterAt\[src\] = acceptedTimer/);
 assert.match(heartbeatEventHandler, /if not sessionTokens\[src\] then return end/);
-assert.match(heartbeatEventHandler, /if not allowRequest\(src, 'heartbeat'\) then return end/);
+const heartbeatRateExhaustionBlock = blockBetween(
+  heartbeatEventHandler,
+  "if not allowRequest(src, 'heartbeat') then",
+  "if type(tag) ~= 'string'",
+);
+assert.match(heartbeatRateExhaustionBlock, /WailsSessionSecurityPrivate\.disconnectClientSession/);
+assert.match(heartbeatRateExhaustionBlock, /Heartbeat packet rate exceeded/);
+assert.match(heartbeatRateExhaustionBlock, /return/);
 assert.match(server, /heartbeat = \{ burst = 15, window = 10000 \}/);
 assert.match(heartbeatEventHandler, /counter <= lastCounter/, "a replayed or out-of-order counter must be rejected");
-assert.match(heartbeatEventHandler, /reportAndBanPlayer\(src, 'AntiCheatTamper', 'Client heartbeat replay or out-of-order counter', true\)/);
-assert.match(heartbeatEventHandler, /reportAndBanPlayer\(src, 'AntiCheatTamper', 'Client heartbeat failed to authenticate', true\)/);
+assert.match(heartbeatEventHandler, /Client heartbeat replayed or arrived out of order/);
+assert.match(heartbeatEventHandler, /Client heartbeat authentication failed/);
+assert.doesNotMatch(
+  heartbeatEventHandler.slice(0, heartbeatEventHandler.indexOf("local boundBootGeneration")),
+  /reportAndBanPlayer\(src, 'AntiCheatTamper', 'Client heartbeat failed to authenticate'/,
+);
 assert.match(heartbeatEventHandler, /heartbeatCounters\[src\] = counter/);
-assert.match(heartbeatEventHandler, /local acceptedAt = os\.time\(\) \* 1000/);
+assert.match(heartbeatEventHandler, /local acceptedAt = acceptedTimer/);
 assert.match(heartbeatEventHandler, /heartbeatLastSeenAt\[src\] = acceptedAt/);
 assert.match(heartbeatEventHandler, /heartbeatWebrtcProbes\[src\] = nil/);
-assert.match(heartbeatEventHandler, /if noteAcceptedHeartbeat\(src, acceptedAt\) then/);
+assert.match(heartbeatEventHandler, /heartbeatMissPending\[src\] = nil/);
+assert.match(heartbeatEventHandler, /heartbeatContainment\.restore\(src\)/);
+assert.match(
+  heartbeatEventHandler,
+  /if noteAcceptedHeartbeat\(src, acceptedAt, clientReadyWitness, securityPulsesReady, policyCurrent\) then/,
+);
 assert.match(server, /local HEARTBEAT_READY_EVENT = 'wails:heartbeat:ready'/);
 assert.match(server, /local REQUIRED_HEARTBEAT_SUCCESSES = 3/);
-assert.match(server, /state\.heartbeatTotal = state\.heartbeatTotal \+ 1/);
-assert.match(server, /if state\.heartbeatTotal == REQUIRED_HEARTBEAT_SUCCESSES then/);
-assert.match(server, /TriggerClientEvent\(HEARTBEAT_READY_EVENT, src, state\.heartbeatTotal\)/);
+const noteAcceptedHeartbeatBlock = blockBetween(
+  server,
+  "local function noteAcceptedHeartbeat(src, acceptedAt, clientReadyWitness, securityPulsesReady, policyCurrent)",
+  "local function noteAcceptedLiveState",
+);
+assert.match(noteAcceptedHeartbeatBlock, /state\.heartbeatTotal = state\.heartbeatTotal \+ 1/);
+assert.match(noteAcceptedHeartbeatBlock, /if clientReadyWitness then\s*\n\s*state\.clientReadyConfirmed = true/);
+assert.match(
+  noteAcceptedHeartbeatBlock,
+  /if state\.heartbeatTotal >= REQUIRED_HEARTBEAT_SUCCESSES\s*\n\s*and state\.liveStateEstablished\s*\n\s*and securityPulsesReady\s*\n\s*and policyCurrent\s*\n\s*and not state\.clientReadyConfirmed/,
+);
+assert.doesNotMatch(noteAcceptedHeartbeatBlock, /heartbeatTotal == REQUIRED_HEARTBEAT_SUCCESSES/);
+assert.match(noteAcceptedHeartbeatBlock, /state\.clientReadyIssued = true/);
+assert.match(
+  noteAcceptedHeartbeatBlock,
+  /TriggerClientEvent\(HEARTBEAT_READY_EVENT, src, sessionTokens\[src\], state\.heartbeatTotal\)/,
+);
 assert.match(server, /local function isClientDetectionReady\(src\)/);
-assert.match(server, /detectionType ~= 'AntiCheatTamper' and not isClientDetectionReady\(src\)/);
-assert.match(heartbeatEventHandler, /Two valid client heartbeats arrived after the authenticated live-state channel went stale/);
-assert.match(heartbeatEventHandler, /reportAndBanPlayer\(\s*src,\s*'AntiCheatTamper'/);
-assert.match(heartbeatEventHandler, /plaintext:match\('\^v3\|\(%d\+\)\|\(%d\+\)\|\(\[\^\|\]\*\)\|\(\[\^\|\]\*\)\|\(%d\+\)\$'\)/);
-assert.match(heartbeatEventHandler, /plaintext:match\('\^\(%d\+\):\(%d\+\):\(\.\+\)\$'\)/);
-assert.match(heartbeatEventHandler, /local liveStateCounter = liveStateCounterPart and tonumber\(liveStateCounterPart\) or nil/);
+assert.match(server, /return state ~= nil and state\.clientReadyIssued == true/);
+assert.match(reportHandler, /if detectionType == 'AntiCheatTamper' then/);
+assert.match(reportHandler, /not isClientDetectionReady\(src\)/);
+assert.match(heartbeatEventHandler, /Client protection channels desynchronized\. Please reconnect/);
+const heartbeatIdentityBindingBlock = blockBetween(
+  heartbeatEventHandler,
+  "-- Bind before charging the public event's bucket.",
+  "if not allowRequest(src, 'heartbeat') then",
+);
+assert.match(
+  heartbeatIdentityBindingBlock,
+  /plaintext:match\('\^v9\|\(\[%w\]\+\)\|\(\[0-9a-f\]\+\)\|\(%d\+\)\|'\)/,
+);
+assert.match(heartbeatIdentityBindingBlock, /WailsSessionSecurityPrivate\.matchesCurrentPublicSession\(/);
+assert.match(heartbeatIdentityBindingBlock, /identityToken,/);
+assert.match(heartbeatIdentityBindingBlock, /identityTransportSessionId,/);
+assert.match(heartbeatIdentityBindingBlock, /identityTransportSessionEpoch/);
+assert.match(heartbeatIdentityBindingBlock, /then\s*\n\s*return\s*\n\s*end/);
+assert.doesNotMatch(heartbeatIdentityBindingBlock, /reportAndBanPlayer|disconnectClientSession/);
+assert.ok(
+  heartbeatEventHandler.includes(
+    "'^v9|([%w]+)|([0-9a-f]+)|(%d+)|([%w]+)|([0-9a-f%-]+)|(%d+)|(%d+)|([^|]*)|([^|]*)|(%d+)|([01])|'",
+  ),
+  "server must parse only the session-, generation-, policy- and native-watch-bound v9 heartbeat tuple",
+);
+assert.doesNotMatch(heartbeatEventHandler, /plaintext:match\('\^v[1-8]\|/);
+assert.match(heartbeatEventHandler, /type\(sessionPart\) ~= 'string'\s*\n\s*or #sessionPart ~= 32/);
+assert.match(heartbeatEventHandler, /sessionPart ~= identityToken/);
+assert.match(heartbeatEventHandler, /transportSessionIdPart ~= identityTransportSessionId/);
+assert.match(heartbeatEventHandler, /transportSessionEpoch ~= identityTransportSessionEpoch/);
+assert.match(heartbeatEventHandler, /validClientBootGeneration\(bootGeneration\)/);
+assert.match(heartbeatEventHandler, /validBrowserGeneration\(browserGeneration\)/);
+assert.match(heartbeatEventHandler, /local heartbeatPulse = tonumber\(heartbeatPulsePart\)/);
+assert.match(heartbeatEventHandler, /local gameplayPulse = tonumber\(gameplayPulsePart\)/);
+assert.match(heartbeatEventHandler, /local gameplayDecisionPulse = tonumber\(gameplayDecisionPulsePart\)/);
+assert.match(heartbeatEventHandler, /isValidHeartbeatSecurityPulse\(gameplayPulse\)/);
+assert.match(heartbeatEventHandler, /local nativeWatchPulse = tonumber\(nativeWatchPulsePart\)/);
+assert.match(heartbeatEventHandler, /isValidHeartbeatSecurityPulse\(nativeWatchPulse\)/);
+assert.match(heartbeatEventHandler, /configFingerprintPart:match\('\^%d\+:%d\+\$'\) == nil/);
+assert.match(heartbeatEventHandler, /local liveStateCounter = tonumber\(liveStateCounterPart\)/);
+assert.match(heartbeatEventHandler, /local clientReadyWitness = clientReadyPart == '1'/);
+assert.ok(
+  heartbeatEventHandler.indexOf("WailsSessionSecurityPrivate.matchesCurrentPublicSession(")
+    < heartbeatEventHandler.indexOf("if not allowRequest(src, 'heartbeat') then")
+    && heartbeatEventHandler.indexOf("if not allowRequest(src, 'heartbeat') then")
+      < heartbeatEventHandler.indexOf("local key = heartbeatKeyForCounter(src, counter)")
+    && heartbeatEventHandler.indexOf("local key = heartbeatKeyForCounter(src, counter)")
+      < heartbeatEventHandler.indexOf("pcall(poly1305Mac, plaintext, key)"),
+  "old-session packets must be ignored before rate accounting, key selection or MAC comparison",
+);
+assert.match(heartbeatEventHandler, /Client protection readiness witness arrived before eligibility/);
+const heartbeatSecurityPulseBlock = blockBetween(
+  server,
+  "local HEARTBEAT_SECURITY_PULSE_MAX = 1000000000000",
+  "RegisterNetEvent('machmaldieseseinedingoderso')",
+);
+assert.match(heartbeatSecurityPulseBlock, /local state = batch\.securityPulses/);
+assert.match(heartbeatSecurityPulseBlock, /batch\.securityPulses = state/);
+assert.match(heartbeatSecurityPulseBlock, /advanced = false/);
+assert.match(heartbeatSecurityPulseBlock, /return true, nil, nil, allAdvanced/);
+assert.match(heartbeatSecurityPulseBlock, /local HEARTBEAT_FAST_SECURITY_PULSE_TIMEOUT_MS = 30000/);
+assert.match(heartbeatSecurityPulseBlock, /local HEARTBEAT_CROSS_CHECK_PULSE_TIMEOUT_MS = 75000/);
+assert.match(heartbeatSecurityPulseBlock, /local HEARTBEAT_NATIVE_WATCH_PULSE_TIMEOUT_MS = 6000/);
+assert.match(
+  heartbeatSecurityPulseBlock,
+  /\{ key = 'gameplay', label = 'gameplay-thread', timeout = HEARTBEAT_FAST_SECURITY_PULSE_TIMEOUT_MS \}/,
+);
+assert.match(
+  heartbeatSecurityPulseBlock,
+  /\{ key = 'gameplayDecision', label = 'gameplay-decision-gate', timeout = HEARTBEAT_FAST_SECURITY_PULSE_TIMEOUT_MS \}/,
+);
+for (const pulseKey of ["heartbeat", "chunk", "global", "nativeExec", "crossCheck", "gameplay", "gameplayDecision"]) {
+  assert.match(heartbeatSecurityPulseBlock, new RegExp(`key = '${pulseKey}'`));
+}
+assert.match(
+  heartbeatSecurityPulseBlock,
+  /if current > previous\.value then\s*\n\s*previous\.advanced = true/,
+  "a carried nonzero pulse is not fresh session liveness; only post-baseline advancement earns readiness",
+);
+assert.match(heartbeatEventHandler, /validateHeartbeatSecurityPulses\(src, acceptedTimer/);
+assert.match(heartbeatEventHandler, /Authenticated client heartbeat security pulse regressed/);
+assert.match(heartbeatSecurityPulseBlock, /local function validateNativeWatchPulse\(/);
+assert.match(heartbeatSecurityPulseBlock, /batch\.nativeWatchPulse/);
+assert.match(heartbeatEventHandler, /validateNativeWatchPulse\(/);
+assert.match(heartbeatEventHandler, /Authenticated client native-watch pulse regressed/);
+assert.match(heartbeatEventHandler, /Client native-watch protection stalled/);
+assert.match(heartbeatEventHandler, /Authenticated client detection policy fingerprint mismatched/);
+assert.match(heartbeatEventHandler, /Authenticated client gameplay-proof policy mismatched/);
+assert.match(heartbeatEventHandler, /Authenticated client native-watch policy mismatched/);
+const heartbeatPolicyLagBlock = blockBetween(
+  heartbeatEventHandler,
+  "if not policyCurrent then",
+  "heartbeatCounters[src] = counter",
+);
+assert.match(
+  heartbeatPolicyLagBlock,
+  /local policyLagKey = tostring\(WailsSessionSecurityPrivate\.detectionConfigRevision\)/,
+);
+assert.doesNotMatch(
+  heartbeatPolicyLagBlock,
+  /local policyLagKey = tostring\(configRevision\)/,
+  "client-controlled stale revisions must not reset the bounded policy-lag deadline",
+);
+assert.match(
+  heartbeatEventHandler,
+  /if livenessState\.clientReadyConfirmed and not clientReadyWitness then\s*\n\s*reportAndBanPlayer\(src, 'AntiCheatTamper', 'Authenticated client protection readiness regressed', true\)/,
+);
+assert.match(heartbeatEventHandler, /heartbeatContainment\.isolate\(src\)/);
+assert.match(heartbeatEventHandler, /Client protection watchdog stalled/);
 assert.match(heartbeatEventHandler, /heartbeatLiveStateCounters\[src\] = liveStateCounter/);
-assert.match(heartbeatEventHandler, /acceptedLiveStateCounter > liveStateCounter \+ LIVE_STATE_HEARTBEAT_COUNTER_SLACK/);
-assert.match(heartbeatEventHandler, /Encrypted live_state advanced without matching authenticated Lua heartbeat witness/);
+assert.match(
+  heartbeatEventHandler,
+  /liveStateCounter \+ WailsSessionSecurityPrivate\.liveStateHeartbeatCounterSlack/,
+);
+assert.match(
+  heartbeatEventHandler,
+  /acceptedLiveStateCounter[\s\S]*liveStateHeartbeatCounterSlack[\s\S]*disconnectClientSession\([\s\S]*Client protection channels desynchronized/,
+);
+assert.doesNotMatch(
+  heartbeatEventHandler,
+  /Encrypted live_state advanced without matching authenticated Lua heartbeat witness/,
+  "cross-lane lag is containment/reconnect evidence, not sufficient proof for a permanent malformed-packet ban",
+);
 assert.match(heartbeatEventHandler, /tamperFinding:find\(/);
 assert.match(heartbeatEventHandler, /if tamperCount > 0 then/);
 assert.match(heartbeatEventHandler, /'Client heartbeat tamper finding: %s \(%d finding\(s\) latched\)'/);
+assert.match(
+  heartbeatEventHandler,
+  /if not handleHeartbeatDetectionReportWitness\(src, reportWitness\) then\s*\n\s*return\s*\n\s*end/,
+);
+assert.ok(
+  heartbeatEventHandler.indexOf("pcall(poly1305Mac, plaintext, key)")
+    < heartbeatEventHandler.indexOf("handleHeartbeatDetectionReportWitness(src, reportWitness)"),
+  "the detection-report witness may only act after v8 Poly1305 authentication",
+);
+assert.ok(
+  heartbeatEventHandler.indexOf("if tamperCount > 0 then")
+    < heartbeatEventHandler.indexOf("handleHeartbeatDetectionReportWitness(src, reportWitness)")
+    && heartbeatEventHandler.indexOf("handleHeartbeatDetectionReportWitness(src, reportWitness)")
+      < heartbeatEventHandler.indexOf("if policyCurrent and not heartbeatContainment.restore(src) then"),
+  "authenticated tamper/report findings must enter enforcement before heartbeat containment can be released",
+);
+assert.match(
+  heartbeatEventHandler,
+  /if heartbeatBatch and usedKeyIndex >= 256 then[\s\S]*heartbeatBatch\.keys = remainingKeys\s*\n\s*heartbeatBatch\.startCounter = counter/,
+);
 
 // Regression (2026-07-24, confirmed live false ban on join): sendClientInit must NOT seed
 // heartbeatLastSeenAt at connect time. A freshly-connecting player on a content-heavy server can
 // easily take longer than the ongoing miss threshold just to finish streaming in and start ticking
 // Lua threads; seeding a "last seen" timestamp before any real heartbeat ever arrived made the
 // periodic miss-check indistinguishable from "stopped heartbeating" and banned people on join.
-const sendClientInitBlock = blockBetween(server, "local function sendClientInit(src, rotateToken)", "local function requestBanEvidence");
 assert.doesNotMatch(
   sendClientInitBlock,
   /heartbeatLastSeenAt\[src\] = os\.time\(\)/,
   "sendClientInit must not seed heartbeatLastSeenAt - it must only ever be set by a real accepted heartbeat",
 );
-assert.match(sendClientInitBlock, /heartbeatKeyBatches\[src\] = \{ keys = decodedKeys, startCounter = 0 \}/);
 assert.match(sendClientInitBlock, /crossChannelLiveness\[src\] = nil/);
 
-// A joining player stays isolated (spawnIsolation) until their first accepted heartbeat, not just
-// until ped movement is detected - the transport carrier and the heartbeat use separate keys/crypto
-// and can legitimately become ready at different times. markSpawnedIfMoved must not release
-// isolation unconditionally once movement is detected.
+// A joining or already-spawned player stays isolated until the full heartbeat/live-state/security
+// readiness witness is MAC-confirmed, not merely until movement or one heartbeat is observed.
 assert.match(server, /local HEARTBEAT_FIRST_MISS_GRACE_MS = 30000/);
 const markSpawnedBlock = blockBetween(server, "local function markSpawnedIfMoved(src, state, now)", "local function sendClientInit");
 assert.doesNotMatch(
@@ -1094,37 +3809,110 @@ assert.doesNotMatch(
   "markSpawnedIfMoved must not release spawnIsolation on its own - only the heartbeat handler or the heartbeatDeadline kick may",
 );
 assert.match(markSpawnedBlock, /state\.heartbeatDeadline = now \+ HEARTBEAT_FIRST_MISS_GRACE_MS/);
-assert.match(heartbeatEventHandler, /local isFirstHeartbeat = not heartbeatLastSeenAt\[src\]/);
-assert.match(heartbeatEventHandler, /restorePlayerFromSoloSession\(src, state\.spawnIsolation\)/);
+const newTransportWatchStateBlock = blockBetween(
+  server,
+  "local function newTransportWatchState(src)",
+  "-- This runs synchronously while the resource chunk is still loading",
+);
+const existingPedIsolationBlock = blockBetween(
+  newTransportWatchStateBlock,
+  "if existingPed and existingPed ~= 0 then",
+  "else",
+);
+assert.match(existingPedIsolationBlock, /state\.spawned = true/);
+assert.match(existingPedIsolationBlock, /state\.initDeadline = now \+ TRANSPORT_INIT_TIMEOUT_MS/);
+assert.match(existingPedIsolationBlock, /state\.heartbeatDeadline = now \+ HEARTBEAT_FIRST_MISS_GRACE_MS/);
+assert.match(
+  existingPedIsolationBlock,
+  /state\.spawnIsolation = placePlayerInSoloSession\(src, SPAWN_SOLO_BUCKET_BASE, 'bootstrap', 100\)/,
+);
+assert.match(newTransportWatchStateBlock, /if not state\.spawnIsolation or not state\.spawnIsolation\.active then/);
+assert.match(newTransportWatchStateBlock, /Client protection isolation failed/);
+const restartPlayerPreseedBlock = blockBetween(
+  server,
+  "-- This runs synchronously while the resource chunk is still loading",
+  "heartbeatContainment.isolate = function(src)",
+);
+assert.match(restartPlayerPreseedBlock, /for _, playerId in ipairs\(GetPlayers\(\)\) do/);
+assert.match(restartPlayerPreseedBlock, /transportWatch\[src\] = newTransportWatchState\(src\)/);
+const readyIsolationReleaseBlock = blockBetween(
+  heartbeatEventHandler,
+  "if livenessState.clientReadyConfirmed and policyCurrent then",
+  "end)\nend",
+);
+assert.match(readyIsolationReleaseBlock, /restorePlayerFromSoloSession\(src, state\.spawnIsolation\)/);
+assert.ok(
+  heartbeatEventHandler.indexOf("if tamperCount > 0 then")
+    < heartbeatEventHandler.indexOf("if livenessState.clientReadyConfirmed and policyCurrent then"),
+  "an authenticated tamper finding must enter the ban pipeline before bootstrap isolation can be released",
+);
+assert.equal(
+  [...heartbeatEventHandler.matchAll(/restorePlayerFromSoloSession\(src, state\.spawnIsolation\)/g)].length,
+  1,
+  "the heartbeat handler may release spawn isolation only inside the MAC-confirmed readiness block",
+);
 
 // The heartbeatDeadline kick must not be nested under "not state.ready" - the encrypted transport
 // can become ready well before a player has actually spawned/heartbeated on a content-heavy server.
 const watchdogLoopTail = blockBetween(
   server,
-  "if not state.banning and not state.ready and now >= state.initDeadline then",
+  "-- A client that never completed WebCrypto/NUI bootstrap is unprotected",
   "-- Browser-side WebCrypto initialization failures",
 );
-assert.match(watchdogLoopTail, /state\.spawnIsolation and not heartbeatLastSeenAt\[src\]/);
-assert.match(watchdogLoopTail, /Heartbeat could not start \(3\)/);
+assert.match(
+  watchdogLoopTail,
+  /if not state\.banning\s*\n\s*and not state\.ready\s*\n\s*and WailsSessionSecurityPrivate\.timerReached\(now, state\.initDeadline\)/,
+);
+assert.match(watchdogLoopTail, /not liveness or not liveness\.clientReadyConfirmed/);
+assert.match(
+  watchdogLoopTail,
+  /WailsSessionSecurityPrivate\.timerReached\(now, state\.heartbeatDeadline\)/,
+);
+assert.match(watchdogLoopTail, /Client protection did not become ready/);
 assert.match(
   watchdogLoopTail,
   /Please reconnect\.'\)\s*\n\s*end\s*\n\s*\n\s*-- Deliberately NOT nested under "not state\.ready"/,
   "the heartbeatDeadline kick must be a sibling of the initDeadline check (closed with its own 'end' first), not nested inside it",
 );
 
-// A total heartbeat loss is kick-only, but selective suppression is ban evidence only after both
-// channels were established, the missing channel crossed its stale window, and the remaining
-// channel supplied two independently authenticated fresh frames.
-const heartbeatMissLoop = blockBetween(
+// A total heartbeat loss and selective one-lane suppression are both reconnect-only. The latter is
+// enforced only after both channels were established, the missing lane crossed its stale window,
+// and the remaining lane supplied two independently authenticated fresh frames.
+const heartbeatMonitorLoop = blockBetween(
   server,
-  "CLIENT_HEARTBEAT_MISS_THRESHOLD_MS then",
+  "-- A total heartbeat loss stays reconnect-only",
   "AddEventHandler('wails:transport:v2:violation'",
 );
-assert.match(heartbeatMissLoop, /DropPlayer\(src, '\[WailsAC\]\\nHeartbeat timed out\.\\nPlease reconnect\.'\)/);
+assert.match(
+  heartbeatMonitorLoop,
+  /for src, lastSeenAt in pairs\(heartbeatLastSeenAt\) do\s*\n\s*local checkOk, checkError = pcall\(function\(\)/,
+  "one malformed player's monitor state must not kill the entire heartbeat watchdog thread",
+);
+assert.match(heartbeatMonitorLoop, /if not checkOk then/);
+assert.match(heartbeatMonitorLoop, /Heartbeat monitor recovered from an internal check error/);
+const heartbeatMissLoop = blockBetween(
+  server,
+  "if WailsSessionSecurityPrivate.timerElapsed(now, lastSeenAt) > CLIENT_HEARTBEAT_MISS_THRESHOLD_MS then",
+  "AddEventHandler('wails:transport:v2:violation'",
+);
+assert.match(heartbeatMissLoop, /WailsSessionSecurityPrivate\.disconnectClientSession\([\s\S]*Heartbeat timed out/);
 assert.match(heartbeatMissLoop, /didLiveStateOutliveHeartbeat\(src, lastSeenAt, now\)/);
-assert.match(heartbeatMissLoop, /Two fresh authenticated live-state frames arrived after the client heartbeat stopped/);
+assert.match(heartbeatMissLoop, /Client protection channels desynchronized/);
+assert.doesNotMatch(heartbeatMissLoop, /reportAndBanPlayer/);
+assert.match(server, /local heartbeatContainment = \{[\s\S]*bucketBase = 2050000000/);
+assert.match(server, /heartbeatContainment\.isolate = function\(src\)/);
+assert.match(server, /heartbeatContainment\.restore = function\(src\)/);
+assert.match(
+  heartbeatMissLoop,
+  /heartbeatMissPending\[src\] = lastSeenAt\s*\n\s*if not heartbeatContainment\.isolate\(src\) then/,
+);
+assert.match(
+  heartbeatMissLoop,
+  /heartbeatMissPending\[src\] = nil[\s\S]*local heartbeatBatch = heartbeatKeyBatches\[src\][\s\S]*local policyLagActive = heartbeatBatch ~= nil\s*\n\s*and heartbeatBatch\.policyLagCount ~= nil\s*\n\s*if not policyLagActive and not heartbeatContainment\.restore\(src\) then/,
+  "the timeout monitor must never undo isolation owned by a stale authenticated policy heartbeat",
+);
 assert.doesNotMatch(heartbeatMissLoop, /startHeartbeatWebrtcProbe\(src, lastSeenAt\)/);
-assert.match(server, /local WEBRTC_HEARTBEAT_PROBE_REQUIRED_HEALTH_CHECKS = 2/);
+assert.match(server, /webrtcHeartbeatProbeRequiredHealthChecks = 2/);
 assert.match(server, /wailsRequestHeartbeatWebrtcProbe/);
 assert.match(nodeTransport, /registerPrivateExport\('wailsRequestHeartbeatWebrtcProbe'/);
 assert.match(ingressHandlers, /handleHeartbeatWebrtcProbeRequest/);
@@ -1140,8 +3928,11 @@ assert.match(nui, /setTimeout\(\(\) => reportHeartbeatProbeHealth\(streamId\), 2
 assert.match(server, /if eventType == 'heartbeat_probe_health' then/);
 assert.match(server, /data\.probeId ~= probe\.probeId/);
 assert.match(server, /data\.streamId ~= probe\.streamId/);
-assert.match(server, /sequence ~= WEBRTC_HEARTBEAT_PROBE_REQUIRED_HEALTH_CHECKS/);
-assert.match(server, /probe\.healthChecks ~= WEBRTC_HEARTBEAT_PROBE_REQUIRED_HEALTH_CHECKS - 1/);
+assert.match(server, /sequence ~= WailsSessionSecurityPrivate\.webrtcHeartbeatProbeRequiredHealthChecks/);
+assert.match(
+  server,
+  /probe\.healthChecks ~=\s*\n?\s*WailsSessionSecurityPrivate\.webrtcHeartbeatProbeRequiredHealthChecks - 1/,
+);
 assert.match(server, /Client liveness channels desynchronized\. Please reconnect/);
 assert.doesNotMatch(server, /Heartbeat stopped while a Panel-requested WebRTC liveness probe remained connected/);
 assert.match(client, /probeId = data\.probeId/);
@@ -1152,25 +3943,102 @@ const secureLiveStateHandler = blockBetween(
   "secureMessageHandlers.live_state = handleSecureLiveState",
 );
 assert.match(client, /local liveStateCounter = 0/);
-assert.match(client, /local plaintext = 'v3\|'/);
-assert.match(client, /\.\. '\|' \.\. Trusted\.tostring\(liveStateCounter\)/);
+const clientHeartbeatThreadBlock = blockBetween(
+  client,
+  "local function ensureHeartbeatThreadStarted()",
+  "-- Key refills deliberately bypass the NUI/AES control route",
+);
+assert.match(
+  clientHeartbeatThreadBlock,
+  /local heartbeatContextOk = clearCurrentDebugHook\('heartbeat'\)\s*\n\s*and verifySecurityCoroutineContext\('heartbeat'\)/,
+);
+assert.match(
+  clientHeartbeatThreadBlock,
+  /if heartbeatContextOk then\s*\n\s*securityThreadPulses\.heartbeat = securityThreadPulses\.heartbeat \+ 1/,
+);
+assert.match(clientHeartbeatThreadBlock, /local plaintext = 'v9\|'/);
+assert.match(clientHeartbeatThreadBlock, /\.\. sessionToken/);
+assert.match(clientHeartbeatThreadBlock, /\.\. '\|' \.\. transportSessionId/);
+assert.match(clientHeartbeatThreadBlock, /\.\. '\|' \.\. Trusted\.tostring\(transportEpoch\)/);
+assert.match(clientHeartbeatThreadBlock, /\.\. '\|' \.\. clientBootGeneration/);
+assert.match(clientHeartbeatThreadBlock, /\.\. '\|' \.\. \(heartbeatBrowserCapability or '-'\)/);
+assert.match(clientHeartbeatThreadBlock, /\.\. '\|' \.\. heartbeatDetectionReportWitness\(\)/);
+assert.match(clientHeartbeatThreadBlock, /\.\. '\|' \.\. Trusted\.tostring\(liveStateCounter\)/);
+assert.match(clientHeartbeatThreadBlock, /\.\. '\|' \.\. \(clientFullyInitialized and '1' or '0'\)/);
+assert.match(clientHeartbeatThreadBlock, /\.\. '\|' \.\. Trusted\.tostring\(detectionConfigRevision\)/);
+assert.match(clientHeartbeatThreadBlock, /\.\. '\|' \.\. detectionConfigFingerprint\(detectionConfig\)/);
+assert.match(clientHeartbeatThreadBlock, /\.\. '\|' \.\. Trusted\.tostring\(gameplayProofRevision\)/);
+assert.match(clientHeartbeatThreadBlock, /\.\. '\|' \.\. \(gameplayProofEnabled and '1' or '0'\)/);
+assert.match(clientHeartbeatThreadBlock, /\.\. '\|' \.\. Trusted\.tostring\(nativeWatchRevision\)/);
+assert.match(clientHeartbeatThreadBlock, /\.\. '\|' \.\. \(nativeWatchExpectedEnabled and '1' or '0'\)/);
+for (const pulse of [
+  "heartbeat", "chunkEnvironment", "globalWatchdog", "nativeExecWatchdog", "nativeCrossCheck",
+  "gameplayThread", "gameplayDecision", "nativeWatch",
+]) {
+  assert.match(clientHeartbeatThreadBlock, new RegExp(`securityThreadPulses\\.${pulse}`));
+}
+assert.match(clientHeartbeatThreadBlock, /local tag = bytesToHex\(poly1305Mac\(plaintext, key\)\)/);
+const clientPolicyFingerprintBlock = blockBetween(
+  client,
+  "local function detectionConfigFingerprint(config)",
+  "local function isValidPolicyRevision",
+);
+const serverPolicyFingerprintBlock = blockBetween(
+  server,
+  "function WailsSessionSecurityPrivate.detectionConfigFingerprint(config)",
+  "function WailsSessionSecurityPrivate.bytesToHex",
+);
+for (const fingerprintBlock of [clientPolicyFingerprintBlock, serverPolicyFingerprintBlock]) {
+  assert.match(fingerprintBlock, /local hash1, hash2 = 104729, 130363/);
+  assert.match(fingerprintBlock, /hash1 = \(hash1 \* 131 \+ value\) % 2147483647/);
+  assert.match(fingerprintBlock, /hash2 = \(hash2 \* 137 \+ value\) % 2147483629/);
+  assert.match(fingerprintBlock, /mix\(#key\)/);
+  assert.match(fingerprintBlock, /257 or 263/);
+}
+assert.match(heartbeatEventHandler, /configFingerprintPart ~= WailsSessionSecurityPrivate\.detectionConfigFingerprint\(detectionConfig\)/);
+assert.match(
+  clientHeartbeatThreadBlock,
+  /if keyIndex >= 256 then[\s\S]*heartbeatKeyBatch = remainingKeys\s*\n\s*heartbeatBatchStartCounter = heartbeatCounter/,
+);
+const gameplayLeaseBlock = blockBetween(
+  client,
+  "local securityThreadPulses = {",
+  "local MAX_PENDING_LIVE_STATE_DEVLOGS",
+);
+assert.match(gameplayLeaseBlock, /gameplayThread = 0/);
+assert.match(gameplayLeaseBlock, /gameplayDecision = 0/);
+assert.match(gameplayLeaseBlock, /nativeWatch = 0/);
+assert.match(
+  gameplayLeaseBlock,
+  /updatePublicNativeEntry\('Wait', function\(duration\)\s*\n\s*securityThreadPulses\.gameplayThread = securityThreadPulses\.gameplayThread \+ 1\s*\n\s*return Trusted\.Citizen\.Wait\(duration\)/,
+);
+assert.match(
+  client,
+  /local isDetectionEnabled = function\(detectionType\)\s*\n\s*securityThreadPulses\.gameplayDecision = securityThreadPulses\.gameplayDecision \+ 1\s*\n\s*return trustedIsEnabledBody\(detectionType\)/,
+);
+assert.match(noclipDraft, /Wails\.Native\.CreateThread\(function\(\)/);
+assert.match(noclipDraft, /Wails\.Native\.Wait\(10000\)/);
+assert.match(noclipDraft, /Wails\.Native\.Wait\(1000\)/);
 assert.match(client, /local nextLiveStateCounter = liveStateCounter \+ 1/);
 assert.match(client, /luaCounter = Trusted\.tostring\(nextLiveStateCounter\)/);
 assert.match(client, /if secureSend\('live_state', state, 'normal'\) then\s*liveStateCounter = nextLiveStateCounter/);
 assert.match(server, /local heartbeatLiveStateCounters = \{\}/);
 assert.match(server, /local secureLiveStateCounters = \{\}/);
-assert.match(server, /local LIVE_STATE_HEARTBEAT_COUNTER_SLACK = 8/);
+assert.match(server, /liveStateHeartbeatCounterSlack = 8/);
 assert.match(secureLiveStateHandler, /local luaCounter = type\(data\) == 'table' and data\.luaCounter or nil/);
 assert.match(secureLiveStateHandler, /luaCounter <= lastLuaCounter/);
 assert.match(secureLiveStateHandler, /secureLiveStateCounters\[src\] = luaCounter/);
 assert.match(secureLiveStateHandler, /clientLiveState\[src\] = state/);
-assert.match(secureLiveStateHandler, /noteAcceptedLiveState\(src, os\.time\(\) \* 1000\)/);
+assert.match(secureLiveStateHandler, /noteAcceptedLiveState\(src, GetGameTimer\(\)\)/);
 assert.match(server, /local CROSS_CHANNEL_REQUIRED_SUCCESSES = 2/);
 assert.match(server, /local CROSS_CHANNEL_LIVE_STATE_FRESHNESS_MS = 2500/);
 assert.match(server, /local function didLiveStateOutliveHeartbeat\(src, lastHeartbeatAt, now\)/);
 assert.match(server, /state\.heartbeatEstablished/);
 assert.match(server, /state\.liveStateSuccessesSinceHeartbeat >= CROSS_CHANNEL_REQUIRED_SUCCESSES/);
-assert.match(server, /acceptedAt - state\.lastLiveStateAt <= CLIENT_HEARTBEAT_MISS_THRESHOLD_MS/);
+assert.match(
+  server,
+  /WailsSessionSecurityPrivate\.timerElapsed\(now, state\.lastLiveStateAt\)\s*<= CROSS_CHANNEL_LIVE_STATE_FRESHNESS_MS/,
+);
 assert.match(server, /crossChannelLiveness\[src\] = nil/);
 
 // Confirm-before-act (2026-07-24, added when the send interval was lowered and cut the absolute
@@ -1181,13 +4049,14 @@ assert.match(server, /crossChannelLiveness\[src\] = nil/);
 assert.match(server, /local heartbeatMissPending = \{\}/);
 assert.match(heartbeatMissLoop, /if heartbeatMissPending\[src\] == lastSeenAt then/);
 assert.match(heartbeatMissLoop, /heartbeatMissPending\[src\] = lastSeenAt/);
+const heartbeatTimeoutReason = "'[WailsAC]\\nHeartbeat timed out.\\nPlease reconnect.'";
 assert.ok(
   heartbeatMissLoop.indexOf("if heartbeatMissPending[src] == lastSeenAt then")
-    < heartbeatMissLoop.indexOf("DropPlayer(src, '[WailsAC]\\nHeartbeat timed out.\\nPlease reconnect.')"),
+    < heartbeatMissLoop.indexOf(heartbeatTimeoutReason),
   "the kick must be gated behind the confirm check, not run on the first observation",
 );
 assert.ok(
-  heartbeatMissLoop.indexOf("DropPlayer(src, '[WailsAC]\\nHeartbeat timed out.\\nPlease reconnect.')")
+  heartbeatMissLoop.indexOf(heartbeatTimeoutReason)
     < heartbeatMissLoop.indexOf("heartbeatMissPending[src] = lastSeenAt"),
   "marking a first observation must be the ELSE of the confirm check, i.e. appear after the confirmed branch's own kick/ban calls in source order",
 );
@@ -1203,13 +4072,51 @@ assert.doesNotMatch(client, /heartbeatRefillRequestedAt/);
 // and the shadow cleared again before ever showing up as a lasting mismatch. secureSend is a plain
 // local function - nothing outside this closure can shadow or replace it at the Lua level.
 assert.match(client, /secureSend\('detection_report'/);
+assert.match(client, /configRevision = detectionConfigRevision/);
 assert.doesNotMatch(client, /Transport\.Send\(/);
 assert.match(client, /secure_transport_browser_ready/);
 assert.match(client, /postPendingTransportInit/);
+const secureSendBlock = blockBetween(
+  client,
+  "local function secureSend(messageType, payload, priority, lane, receiptId)",
+  "local trustedSecureSend = secureSend",
+);
+assert.match(secureSendBlock, /sessionId = transportSessionId/);
+assert.match(secureSendBlock, /epoch = transportEpoch/);
+assert.match(secureSendBlock, /return internalSendNUIMessage\(\{/);
+const sessionBoundFailureBlock = blockBetween(
+  client,
+  "Trusted.ReportSessionBoundFailure = function(eventName, code, detail)",
+  "local function postPendingTransportInit()",
+);
+assert.match(
+  sessionBoundFailureBlock,
+  /Trusted\.type\(sessionToken\) ~= 'string'[\s\S]*Trusted\.type\(transportSessionId\) ~= 'string'[\s\S]*Trusted\.type\(transportEpoch\) ~= 'number'/,
+);
+assert.match(
+  sessionBoundFailureBlock,
+  /internalTriggerServerEvent,\s*\n\s*eventName,[\s\S]*sessionToken,\s*\n\s*transportSessionId,\s*\n\s*transportEpoch/,
+);
+assert.match(sessionBoundFailureBlock, /'wails:transportInitFailed'/);
+assert.match(sessionBoundFailureBlock, /'wails:clientProtocolFailure'/);
+assert.match(sessionBoundFailureBlock, /'wails:scriptError'/);
 assert.match(browserTransport, /nuiCallback\('secure_transport_browser_ready'/);
 assert.match(browserTransport, /result\.success === false/);
+assert.match(browserTransport, /data\.sessionId !== active\.id\s*\n\s*\|\| data\.epoch !== active\.epoch/);
+assert.match(browserTransport, /throw new Error\('stale_send_session'\)/);
 assert.match(browserTransport, /await nuiCallback\('secure_transport_control'/);
 assert.match(browserTransport, /await nuiCallback\('secure_transport_control'[\s\S]*commit\(active\.s2cReplay, sequence\)/);
+const transportInstallBlock = blockBetween(
+  client,
+  "local function installTransportConfig(configJson)",
+  "-- SendNUIMessage is not a queued delivery mechanism",
+);
+assert.match(transportInstallBlock, /local replacingTransportSession = transportSessionId ~= nil/);
+assert.match(transportInstallBlock, /Trusted\.pcall\(privateInternalApis\.RemoveEventHandler, registration\.handler\)/);
+assert.match(transportInstallBlock, /transportSessionId ~= laneSessionId or transportEpoch ~= laneSessionEpoch/);
+assert.match(transportInstallBlock, /handler = handlerRegistration/);
+assert.match(transportInstallBlock, /sessionId = laneSessionId/);
+assert.match(transportInstallBlock, /epoch = laneSessionEpoch/);
 
 // Ban evidence is exactly 3 seconds of pre-roll plus 2 seconds of post-roll. The client no longer
 // captures/uploads a separate screenshot at all (removed 2026-07-22): ingress-api derives the
@@ -1219,6 +4126,15 @@ assert.match(browserTransport, /await nuiCallback\('secure_transport_control'[\s
 // single-finalize-event payload that silently disappeared inside FXServer either.
 assert.match(nui, /const EVIDENCE_BUFFER_MS = 3_000/);
 assert.match(nui, /const EVIDENCE_POST_ROLL_MS = 2_000/);
+assert.match(nui, /function applyGameplayProofSetting\(enabled\)/);
+assert.match(nui, /if \(gameplayProofEnabled\) \{[\s\S]*startEvidenceRecorder\(\)/);
+assert.match(nui, /else \{[\s\S]*stopEvidenceRecorder\(\)/);
+assert.match(nui, /function createEvidenceRecorderInstance\(stream\) \{\s*\n\s*if \(!gameplayProofEnabled\) return/);
+assert.match(nui, /function stopEvidenceRecorder\(\)/);
+assert.match(nui, /evidenceSegmentChunks = \[\]/);
+assert.match(nui, /if \(!gameplayProofEnabled\) throw new Error\('gameplay_proof_disabled'\)/);
+assert.match(nui, /if \(captureId === evidenceCaptureId\) return evidenceCaptureInFlight/);
+assert.match(nui, /capture rejected; another capture is already in flight/);
 assert.doesNotMatch(nui, /canvasScreenshotBlob/);
 assert.doesNotMatch(nui, /screenshotBase64/);
 assert.doesNotMatch(server, /screenshotBase64/);
@@ -1239,16 +4155,17 @@ assert.match(readyHandler, /if not state\.ready then[\s\S]*state\.initDeadline =
 const initFailureHandler = blockBetween(
   server,
   "RegisterNetEvent('wails:transportInitFailed')",
-  'local function isKnownDetectionType',
+  "RegisterNetEvent('wails:clientProtocolFailure')",
 );
-assert.match(initFailureHandler, /DropPlayer\(/);
+assert.match(initFailureHandler, /matchesCurrentPublicSession\(/);
+assert.match(initFailureHandler, /disconnectClientSession\(/);
+assert.doesNotMatch(initFailureHandler, /DropPlayer\(/);
 assert.doesNotMatch(initFailureHandler, /reportAndBanPlayer\(/);
 
-// Only bootstrap, emergency tamper, and the client liveness heartbeat retain static events. Every
-// ordinary C2S application path (detections, evidence, webrtc, live state) must use the encrypted
-// dispatcher, with no legacy downgrade handler left registered. The heartbeat is a deliberate,
-// disclosed exception (see client.lua/server.lua's own header comments on it) - it carries its own
-// Poly1305 authentication end to end and does not depend on the AES-GCM transport session at all.
+// Static C2S events are reserved for bootstrap/restart recovery, bootstrap/protocol failure,
+// emergency tamper and the independently Poly1305-authenticated heartbeat. Every ordinary
+// application path (detections, evidence, WebRTC, live state) must use the encrypted dispatcher,
+// with no legacy downgrade handler left registered.
 assert.match(client, /local sessionToken = nil/);
 for (const legacyEvent of [
   "wails:reportDetection",
@@ -1261,7 +4178,7 @@ for (const legacyEvent of [
   assert.doesNotMatch(client, new RegExp(`TriggerServerEvent\\('${legacyEvent.replace(/[.*+?^${}()|[\\]\\]/g, "\\$&")}`));
   assert.doesNotMatch(server, new RegExp(`RegisterServerEvent\\('${legacyEvent.replace(/[.*+?^${}()|[\\]\\]/g, "\\$&")}`));
 }
-assert.match(client, /internalTriggerServerEvent\(internalApiCapability, data\.eventName, data\.frameJson\)/);
+assert.match(client, /internalTriggerServerEvent\(data\.eventName, data\.frameJson\)/);
 assert.match(server, /secureMessageHandlers\.evidence_upload/);
 assert.match(server, /secureMessageHandlers\.live_state/);
 assert.match(server, /secureMessageHandlers\.webrtc_client_event/);
@@ -1269,22 +4186,1794 @@ assert.match(server, /secureMessageHandlers\.native_watch/);
 assert.match(server, /RegisterNetEvent\('machmaldieseseinedingoderso'\)/);
 assert.match(client, /local zumserver = trustedTriggerServerEvent/);
 assert.match(client, /Trusted\.pcall\(zumserver, 'machmaldieseseinedingoderso'/);
+for (const reservedStaticEvent of [
+  "wails:requestInit", "wails:clientProtocolFailure", "wails:transportInitFailed",
+  "wails:nativeTampered", "machmaldieseseinedingoderso",
+]) {
+  assert.ok(
+    client.includes(`'${reservedStaticEvent}'`) && server.includes(`'${reservedStaticEvent}'`),
+    `missing reviewed static bootstrap/tamper/heartbeat event: ${reservedStaticEvent}`,
+  );
+}
 
-// wails:init remains the only literal bootstrap event name. The heartbeat refill uses a dedicated
-// constant-backed server->client event and is independently source-checked on the client.
-const staticServerToClientEvents = [...server.matchAll(/TriggerClientEvent\('([^']+)'/g)].map((match) => match[1]);
-assert.deepEqual(staticServerToClientEvents, ["wails:init"]);
+// Only the reviewed bootstrap/policy/report-ACK events may be sent through literal S2C names.
+// The heartbeat ready/refill names are private constants and are asserted separately below.
+const staticServerToClientEvents = [
+  ...new Set([...server.matchAll(/TriggerClientEvent\(\s*'([^']+)'/g)].map((match) => match[1])),
+].sort();
+assert.deepEqual(staticServerToClientEvents, [
+  "wails:detection-config:update",
+  "wails:detection-report:ack",
+  "wails:gameplay-proof:update",
+  "wails:init",
+  "wails:native-watch:update",
+]);
 const staticClientRegistrations = [
-  ...client.matchAll(/internalRegisterNetEvent\(internalApiCapability,\s*'([^']+)'/g),
+  ...client.matchAll(/internalRegisterNetEvent\(\s*'([^']+)'/g),
 ].map((match) => match[1]);
 assert.deepEqual(staticClientRegistrations, ["wails:init"]);
+for (const [eventName, clientKey] of [
+  ["wails:detection-report:ack", "detectionReportAck"],
+  ["wails:detection-config:update", "detectionConfigUpdate"],
+  ["wails:gameplay-proof:update", "gameplayProofUpdate"],
+  ["wails:native-watch:update", "nativeWatchUpdate"],
+]) {
+  assert.match(server, new RegExp(`['"]${eventName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}['"]`));
+  assert.match(client, new RegExp(`${clientKey}\\s*=\\s*['"]${eventName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}['"]`));
+  assert.match(client, new RegExp(`internalRegisterNetEvent\\(AUTHORITATIVE_CLIENT_EVENTS\\.${clientKey}\\)`));
+}
+const clientHeartbeatReadyHandler = blockBetween(
+  client,
+  "internalRegisterNetEvent(HEARTBEAT_READY_EVENT)",
+  "internalRegisterNetEvent(AUTHORITATIVE_CLIENT_EVENTS.detectionReportAck)",
+);
+assert.match(clientHeartbeatReadyHandler, /function\(token, successCount\)/);
+assert.match(
+  clientHeartbeatReadyHandler,
+  /if not isAuthoritativeServerEvent\('heartbeat-ready'\) then return end\s*\n\s*if token ~= sessionToken then return end/,
+);
+assert.match(
+  clientHeartbeatReadyHandler,
+  /Trusted\.type\(successCount\) ~= 'number'[\s\S]*successCount < REQUIRED_HEARTBEAT_SUCCESSES[\s\S]*successCount ~= Trusted\.math\.floor\(successCount\)/,
+);
+assert.match(clientHeartbeatReadyHandler, /clientFullyInitialized = true/);
+assert.match(clientHeartbeatReadyHandler, /trustedClientFullyInitialized = true/);
+assert.match(client, /internalRegisterNetEvent\(HEARTBEAT_KEY_REFILL_EVENT\)/);
+const gameplayProofUpdateHandler = blockBetween(
+  client,
+  "internalRegisterNetEvent(AUTHORITATIVE_CLIENT_EVENTS.gameplayProofUpdate)",
+  "local function issueWebrtcBrowserChallenge",
+);
+assert.match(
+  gameplayProofUpdateHandler,
+  /internalAddEventHandler\(AUTHORITATIVE_CLIENT_EVENTS\.gameplayProofUpdate, function\(token, revision, enabled\)/,
+);
+assert.match(
+  gameplayProofUpdateHandler,
+  /if not isAuthoritativeServerEvent\('gameplay-proof-update'\) or token ~= sessionToken then return end/,
+);
+assert.match(
+  gameplayProofUpdateHandler,
+  /if not isValidPolicyRevision\(revision\) or Trusted\.type\(enabled\) ~= 'boolean' then/,
+);
+assert.match(
+  gameplayProofUpdateHandler,
+  /Trusted\.ReportClientProtocolFailure\('invalid-gameplay-proof'\)/,
+);
+assert.match(gameplayProofUpdateHandler, /if revision < gameplayProofRevision then return end/);
+assert.match(
+  gameplayProofUpdateHandler,
+  /if revision == gameplayProofRevision and enabled ~= gameplayProofEnabled then/,
+);
+assert.match(gameplayProofUpdateHandler, /'gameplay-proof-revision-collision'/);
+assert.match(gameplayProofUpdateHandler, /gameplayProofEnabled = enabled/);
+assert.match(gameplayProofUpdateHandler, /trustedGameplayProofEnabled = enabled/);
+assert.match(gameplayProofUpdateHandler, /gameplayProofRevision = revision/);
+assert.match(gameplayProofUpdateHandler, /trustedGameplayProofRevision = revision/);
+assert.match(client, /local trustedGameplayProofEnabled = false/);
+assert.match(client, /trustedGameplayProofEnabled = gameplayProofEnabled/);
+assert.match(
+  client,
+  /if gameplayProofEnabled ~= trustedGameplayProofEnabled then\s*\n\s*gameplayProofEnabled = trustedGameplayProofEnabled\s*\n\s*if reportTamper then reportTamper\('closure-upvalue', 'evidence\.gameplayProofEnabled'\) end/,
+);
 for (const controlKind of [
-  "detection_config_update", "gameplay_proof_update", "evidence_capture", "webrtc_start_stream", "webrtc_offer",
-  "webrtc_ice_candidate", "webrtc_stop_stream", "native_watch_set_enabled",
+  "evidence_capture", "webrtc_start_stream", "webrtc_offer",
+  "webrtc_ice_candidate", "webrtc_stop_stream",
 ]) {
   assert.match(server, new RegExp(`['"]${controlKind}['"]`));
   assert.match(client, new RegExp(`secureControlHandlers\\.${controlKind}`));
 }
+for (const retiredControlKind of [
+  "detection_config_update", "gameplay_proof_update", "detection_report_ack",
+  "native_watch_set_enabled",
+]) {
+  assert.doesNotMatch(client, new RegExp(`secureControlHandlers\\.${retiredControlKind}`));
+}
+const nativeWatchUpdateHandler = blockBetween(
+  client,
+  "internalRegisterNetEvent(AUTHORITATIVE_CLIENT_EVENTS.nativeWatchUpdate)",
+  "---------------------Anti Noclip",
+);
+assert.match(
+  nativeWatchUpdateHandler,
+  /if not isAuthoritativeServerEvent\('native-watch-update'\) or token ~= sessionToken then return end/,
+);
+assert.match(nativeWatchUpdateHandler, /if revision < nativeWatchRevision then return end/);
+assert.match(nativeWatchUpdateHandler, /if revision == nativeWatchRevision then/);
+assert.match(nativeWatchUpdateHandler, /'native-watch-revision-collision'/);
+assert.match(nativeWatchUpdateHandler, /nativeWatchExpectedEnabled = enabled/);
+assert.match(nativeWatchUpdateHandler, /setNativeWatchEnabled\(enabled\)/);
+const nativeWatchWorkerBlock = blockBetween(
+  client,
+  "local nativeWatchAvailable = nil",
+  "internalRegisterNetEvent(AUTHORITATIVE_CLIENT_EVENTS.nativeWatchUpdate)",
+);
+assert.doesNotMatch(nativeWatchWorkerBlock, /local nativeWatchWorkerGeneration/);
+assert.match(
+  nativeWatchWorkerBlock,
+  /securityThreadPulses\.nativeWatchGeneration = securityThreadPulses\.nativeWatchGeneration \+ 1/,
+);
+assert.match(
+  nativeWatchWorkerBlock,
+  /securityThreadPulses\.nativeWatchGeneration ~= workerGeneration/,
+);
+assert.match(
+  nativeWatchWorkerBlock,
+  /if not enabled then[\s\S]*securityThreadPulses\.nativeWatchGeneration = securityThreadPulses\.nativeWatchGeneration \+ 1\s*\n\s*nativeWatchRunning = false/,
+);
+assert.match(
+  nativeWatchWorkerBlock,
+  /securityThreadPulses\.nativeWatchGeneration = securityThreadPulses\.nativeWatchGeneration \+ 1\s*\n\s*local workerGeneration = securityThreadPulses\.nativeWatchGeneration\s*\n\s*nativeWatchRunning = true/,
+);
+assert.match(
+  nativeWatchWorkerBlock,
+  /while nativeWatchRunning and securityThreadPulses\.nativeWatchGeneration == workerGeneration do/,
+);
+assert.match(
+  nativeWatchWorkerBlock,
+  /Trusted\.Citizen\.Wait\(NATIVE_WATCH_INTERVAL_MS\)\s*\n\s*if not nativeWatchRunning\s*\n\s*or securityThreadPulses\.nativeWatchGeneration ~= workerGeneration/,
+  "a disabled/re-enabled native-watch worker must not wake into the new worker generation",
+);
+assert.match(
+  client,
+  /local nativeWatchContextOk = clearCurrentDebugHook\('native-watch'\)\s*\n\s*and verifySecurityCoroutineContext\('native-watch'\)/,
+);
+assert.match(client, /securityThreadPulses\.nativeWatch = securityThreadPulses\.nativeWatch \+ 1/);
+assert.match(server, /Wails\.NativeWatch\.revisions = \{\}/);
+assert.match(server, /function Wails\.NativeWatch\.nextRevision\(serverId\)/);
+assert.match(server, /function Wails\.NativeWatch\.pushState\(serverId\)/);
+assert.match(
+  server,
+  /TriggerClientEvent\(\s*'wails:native-watch:update',\s*serverId,\s*token,\s*revision,\s*Wails\.NativeWatch\.active\[serverId\] == true\s*\)/,
+);
+assert.doesNotMatch(
+  server,
+  /sendSecureControl\(serverId, 'native_watch_set_enabled'/,
+  "the NUI plaintext-control path must not own the native-watch security switch",
+);
+assert.match(heartbeatEventHandler, /nativeWatchRevision < expectedNativeWatchRevision/);
+assert.match(heartbeatEventHandler, /Wails\.NativeWatch\.pushState\(src\)/);
+assert.match(
+  heartbeatEventHandler,
+  /and nativeWatchRevision == expectedNativeWatchRevision\s*\n\s*and nativeWatchEnabled == expectedNativeWatchEnabled/,
+);
+assert.doesNotMatch(
+  server,
+  /state\.banning = false/,
+  "a closed protection gate must never clear an already-terminal disconnect/ban state",
+);
+
+// Run the exact production connect/abort/mark-ready functions against a deterministic fake
+// WebSocket runtime. This covers two races source ordering alone cannot prove:
+//  1. a `connected` frame arriving after the 10s connect timeout must stay aborted; and
+//  2. pushes arriving after WS connect but before Lua commits auth are FIFO-buffered until the
+//     matching 24-hex attempt is marked ready (with bounded overflow failing closed).
+const nodeWithTimeoutBlock = blockBetween(
+  nodeTransport,
+  "function withTimeout(promise, ms, label)",
+  "function safe(promise)",
+);
+
+function createIngressConnectRuntime() {
+  const timers = [];
+  const sockets = [];
+  const pushedEvents = [];
+  let randomByte = 0x40;
+
+  class FakeWebSocket {
+    constructor() {
+      this.readyState = 0;
+      this.listeners = new Map();
+      this.closeCalls = [];
+      this.sent = [];
+      sockets.push(this);
+    }
+
+    addEventListener(type, handler, options = {}) {
+      const listeners = this.listeners.get(type) ?? [];
+      listeners.push({ handler, once: options.once === true });
+      this.listeners.set(type, listeners);
+    }
+
+    emit(type, event = {}) {
+      const listeners = [...(this.listeners.get(type) ?? [])];
+      for (const listener of listeners) {
+        if (listener.once) {
+          const current = this.listeners.get(type) ?? [];
+          this.listeners.set(type, current.filter((item) => item !== listener));
+        }
+        listener.handler(event);
+      }
+    }
+
+    close(code, reason) {
+      this.closeCalls.push({ code, reason });
+      this.readyState = 3;
+      this.emit("close", { code, reason });
+    }
+
+    terminate() {
+      this.readyState = 3;
+    }
+
+    send(payload) {
+      if (this.throwOnSend) throw new Error("simulated send failure");
+      this.sent.push(payload);
+    }
+  }
+
+  const fakeSetTimeout = (callback, ms) => {
+    const timer = { callback, ms, cleared: false };
+    timers.push(timer);
+    return timer;
+  };
+  const fakeClearTimeout = (timer) => {
+    if (timer) timer.cleared = true;
+  };
+  const cryptoStub = {
+    randomBytes(length) {
+      randomByte = (randomByte + 1) & 0xff;
+      return Buffer.alloc(length, randomByte);
+    },
+  };
+
+  const factory = new Function(
+    "deps",
+    `
+      const {
+      WebSocket, nodeCrypto, setTimeout, clearTimeout, TriggerEvent,
+      } = deps;
+      const wsUrl = "wss://unit.invalid";
+      const ingressHeaders = {};
+      const internalEventCapability = "unit-capability";
+      const websocketSupportsHeaders = true;
+      const MAX_INGRESS_WS_MESSAGE_BYTES = 3 * 1024 * 1024;
+      const MAX_CONNECTED_MESSAGE_BYTES = 64 * 1024;
+      const MAX_DOWNSTREAM_PUSH_BYTES = 128 * 1024;
+      const MAX_OUTBOUND_REQUEST_BYTES = 512 * 1024;
+      const MAX_REPORT_INTEGRITY_REQUEST_BYTES = 2 * 1024 * 1024;
+      const MAX_PENDING_ACKS = 128;
+      const RESERVED_CRITICAL_ACKS = 24;
+      const MAX_UPDATE_BUNDLE_FILES = 250;
+      const MAX_UPDATE_BUNDLE_BASE64_BYTES = 2_700_000;
+      const CRITICAL_ACK_TIMEOUT_MS = Object.freeze({
+        heartbeat: 9000,
+        getUpdate: 14000,
+        reportIntegrity: 14000,
+      });
+      const MAX_BUFFERED_PRECOMMIT_PUSHES = 64;
+      const MAX_BUFFERED_PRECOMMIT_PUSH_BYTES = 2 * 1024 * 1024;
+      const ALLOWED_DOWNSTREAM_PUSH_TYPES = new Set([
+        "configuration:update",
+        "webrtc:offer",
+      ]);
+      const pendingById = new Map();
+      const evidenceOutboundByCaptureId = new Map();
+    const outboundRequestPrefix = nodeCrypto.randomBytes(12).toString("hex");
+      let outboundRequestCounter = 0n;
+      let socket = null;
+      let sessionInfo = null;
+      let activeConnectAttempt = null;
+      const privateExports = {};
+      function registerPrivateExport(name, handler) {
+        privateExports[name] = handler;
+      }
+      function log() {}
+      function authRequest() {
+        return Promise.resolve({
+          sessionToken: "session-token",
+          latestVersion: "0.2.1",
+        });
+      }
+      function websocketMessageText(data) {
+        if (typeof data !== "string") return null;
+        return Buffer.byteLength(data, "utf8") <= MAX_INGRESS_WS_MESSAGE_BYTES
+          ? data
+          : null;
+      }
+      function isPlainObject(value) {
+        if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+        const prototype = Object.getPrototypeOf(value);
+        return prototype === Object.prototype || prototype === null;
+      }
+      function hasOnlyKeys(value, allowed) {
+        return isPlainObject(value)
+          && Object.keys(value).every((key) => allowed.has(key));
+      }
+      ${nodeUpdateAckValidationBlock}
+      function verifyBundle() {
+        return true;
+      }
+      function validRequestId(value) {
+        return typeof value === "string" && /^[0-9a-f]{24}-[1-9][0-9]*$/.test(value);
+      }
+      function validConnectedMessage(message) {
+        return hasOnlyKeys(message, new Set([
+          "type",
+          "serverName",
+          "policyRevision",
+          "configuration",
+          "runtimeSettings",
+          "gameplayProofEnabled",
+        ]))
+          && message.type === "connected"
+          && typeof message.serverName === "string"
+          && Number.isSafeInteger(message.policyRevision)
+          && message.policyRevision >= 1
+          && message.configuration
+          && typeof message.configuration === "object"
+          && !Array.isArray(message.configuration)
+          && message.runtimeSettings
+          && typeof message.runtimeSettings === "object"
+          && !Array.isArray(message.runtimeSettings)
+          && typeof message.gameplayProofEnabled === "boolean";
+      }
+      ${nodeSendBlock}
+      ${nodeSettlePendingBlock}
+      ${nodeWithTimeoutBlock}
+      ${nodeAbortConnectBlock}
+      ${nodeConnectBlock}
+      ${nodeMarkAuthReadyBlock}
+      return {
+        connect,
+        send,
+        markAuthReady: privateExports.wailsMarkAuthReady,
+        validGetUpdateAck,
+        pendingCount: () => pendingById.size,
+        state: () => ({ socket, sessionInfo, activeConnectAttempt }),
+      };
+    `,
+  );
+
+  const runtime = factory({
+    WebSocket: FakeWebSocket,
+  nodeCrypto: cryptoStub,
+    setTimeout: fakeSetTimeout,
+    clearTimeout: fakeClearTimeout,
+    TriggerEvent: (name, capability, payload) => {
+      pushedEvents.push({ name, capability, payload: JSON.parse(payload) });
+    },
+  });
+  return { runtime, timers, sockets, pushedEvents };
+}
+
+async function flushConnectMicrotasks() {
+  await Promise.resolve();
+  await Promise.resolve();
+}
+
+const updateAckValidationHarness = createIngressConnectRuntime();
+const structurallyValidUpdateBundle = {
+  version: "0.2.2",
+  files: [
+    {
+      path: "fxmanifest.lua",
+      contentBase64: "",
+    },
+  ],
+  signature: Buffer.alloc(64, 0x5a).toString("base64"),
+};
+assert.equal(
+  updateAckValidationHarness.runtime.validGetUpdateAck({ upToDate: true }),
+  true,
+);
+assert.equal(
+  updateAckValidationHarness.runtime.validGetUpdateAck({
+    upToDate: false,
+    bundle: structurallyValidUpdateBundle,
+  }),
+  true,
+);
+for (const malformedAck of [
+  undefined,
+  null,
+  {},
+  { upToDate: true, bundle: structurallyValidUpdateBundle },
+  { upToDate: false },
+  { upToDate: false, bundle: structurallyValidUpdateBundle, extra: true },
+  {
+    upToDate: false,
+    bundle: {
+      ...structurallyValidUpdateBundle,
+      files: [{ path: "../server.lua", contentBase64: "" }],
+    },
+  },
+]) {
+  assert.equal(
+    updateAckValidationHarness.runtime.validGetUpdateAck(malformedAck),
+    false,
+    "malformed update acknowledgements must be rejected structurally",
+  );
+}
+
+const integrityLimitHarness = createIngressConnectRuntime();
+const integrityLimitConnect = integrityLimitHarness.runtime.connect("0.2.1");
+await flushConnectMicrotasks();
+const integrityLimitSocket = integrityLimitHarness.sockets[0];
+integrityLimitSocket.readyState = 1;
+integrityLimitSocket.emit("message", {
+  data: JSON.stringify({
+    type: "connected",
+    serverName: "integrity-limits",
+    policyRevision: 2,
+    configuration: {},
+    runtimeSettings: {},
+    gameplayProofEnabled: false,
+  }),
+});
+const integrityLimitAuth = await integrityLimitConnect;
+assert.equal(
+  integrityLimitHarness.runtime.markAuthReady(integrityLimitAuth.connectionAttemptId),
+  true,
+);
+await assert.rejects(
+  integrityLimitHarness.runtime.send("healthReport", {
+    blob: "x".repeat(600 * 1024),
+  }),
+  /outbound_message_too_large/,
+);
+const acceptedLargeIntegrity = integrityLimitHarness.runtime.send("reportIntegrity", {
+  blob: "x".repeat(600 * 1024),
+});
+const acceptedLargeIntegrityFrame = JSON.parse(integrityLimitSocket.sent.at(-1));
+assert.ok(
+  Buffer.byteLength(integrityLimitSocket.sent.at(-1), "utf8") > 512 * 1024,
+);
+integrityLimitSocket.emit("message", {
+  data: JSON.stringify({
+    type: "reportIntegrity:ack",
+    requestId: acceptedLargeIntegrityFrame.requestId,
+    data: { verified: true },
+  }),
+});
+await acceptedLargeIntegrity;
+await assert.rejects(
+  integrityLimitHarness.runtime.send("reportIntegrity", {
+    blob: "x".repeat(2 * 1024 * 1024),
+  }),
+  /outbound_message_too_large/,
+);
+assert.equal(integrityLimitHarness.runtime.pendingCount(), 0);
+
+// A malformed authenticated getUpdate ACK is a critical control-plane fault. Execute the exact
+// production send/settle/abort blocks to prove it rejects the request and tears down the socket,
+// rather than being interpreted as "already up to date".
+const malformedUpdateHarness = createIngressConnectRuntime();
+const malformedUpdateConnect = malformedUpdateHarness.runtime.connect("0.2.1");
+await flushConnectMicrotasks();
+const malformedUpdateSocket = malformedUpdateHarness.sockets[0];
+malformedUpdateSocket.readyState = 1;
+malformedUpdateSocket.emit("message", {
+  data: JSON.stringify({
+    type: "connected",
+    serverName: "malformed-update",
+    policyRevision: 2,
+    configuration: {},
+    runtimeSettings: {},
+    gameplayProofEnabled: false,
+  }),
+});
+const malformedUpdateAuth = await malformedUpdateConnect;
+assert.equal(
+  malformedUpdateHarness.runtime.markAuthReady(malformedUpdateAuth.connectionAttemptId),
+  true,
+);
+const malformedUpdateRequest = malformedUpdateHarness.runtime.send("getUpdate", {
+  currentVersion: "0.2.1",
+});
+const malformedUpdateOutbound = JSON.parse(malformedUpdateSocket.sent.at(-1));
+const malformedUpdateRejection = assert.rejects(
+  malformedUpdateRequest,
+  /invalid_get_update_ack/,
+);
+malformedUpdateSocket.emit("message", {
+  data: JSON.stringify({
+    type: "getUpdate:ack",
+    requestId: malformedUpdateOutbound.requestId,
+    data: { upToDate: false },
+  }),
+});
+await malformedUpdateRejection;
+assert.equal(malformedUpdateHarness.runtime.pendingCount(), 0);
+assert.equal(malformedUpdateHarness.runtime.state().socket, null);
+assert.equal(malformedUpdateHarness.runtime.state().sessionInfo, null);
+assert.equal(malformedUpdateHarness.runtime.state().activeConnectAttempt, null);
+assert.ok(
+  malformedUpdateSocket.closeCalls.some(
+    (call) => call.reason === "invalid_get_update_ack",
+  ),
+);
+
+const lateConnectHarness = createIngressConnectRuntime();
+const lateConnectResult = lateConnectHarness.runtime.connect("0.2.1");
+await flushConnectMicrotasks();
+assert.equal(lateConnectHarness.sockets.length, 1);
+const lateSocket = lateConnectHarness.sockets[0];
+lateSocket.readyState = 1;
+const connectTimeout = lateConnectHarness.timers.find(
+  (timer) => timer.ms === 10000 && !timer.cleared,
+);
+assert.ok(connectTimeout, "production connect runtime must arm its timeout");
+connectTimeout.callback();
+await assert.rejects(lateConnectResult, /connect_timeout after 10000ms/);
+assert.equal(lateConnectHarness.runtime.state().socket, null);
+assert.equal(lateConnectHarness.runtime.state().sessionInfo, null);
+assert.equal(lateConnectHarness.runtime.state().activeConnectAttempt, null);
+assert.ok(lateSocket.closeCalls.some((call) => call.reason === "connect_failed"));
+lateSocket.emit("message", {
+  data: JSON.stringify({
+    type: "connected",
+    serverName: "late",
+    policyRevision: 2,
+    configuration: {},
+    runtimeSettings: {},
+    gameplayProofEnabled: false,
+  }),
+});
+assert.equal(lateConnectHarness.runtime.state().socket, null);
+assert.equal(lateConnectHarness.runtime.state().sessionInfo, null);
+assert.equal(lateConnectHarness.pushedEvents.length, 0);
+
+const pushBufferHarness = createIngressConnectRuntime();
+const bufferedConnect = pushBufferHarness.runtime.connect("0.2.1");
+await flushConnectMicrotasks();
+assert.equal(pushBufferHarness.sockets.length, 1);
+const bufferedSocket = pushBufferHarness.sockets[0];
+bufferedSocket.readyState = 1;
+bufferedSocket.emit("message", {
+  data: JSON.stringify({
+    type: "connected",
+    serverName: "buffered",
+    policyRevision: 2,
+    configuration: {},
+    runtimeSettings: {},
+    gameplayProofEnabled: false,
+  }),
+});
+const bufferedAuth = await bufferedConnect;
+assert.match(bufferedAuth.connectionAttemptId, /^[0-9a-f]{24}$/);
+for (const sequence of [1, 2]) {
+  bufferedSocket.emit("message", {
+    data: JSON.stringify({
+      type: "configuration:update",
+      sequence,
+    }),
+  });
+}
+assert.equal(pushBufferHarness.pushedEvents.length, 0);
+assert.equal(pushBufferHarness.runtime.markAuthReady("0".repeat(24)), false);
+assert.equal(pushBufferHarness.pushedEvents.length, 0);
+assert.equal(
+  pushBufferHarness.runtime.markAuthReady(bufferedAuth.connectionAttemptId),
+  true,
+);
+assert.deepEqual(
+  pushBufferHarness.pushedEvents.map((event) => event.payload.sequence),
+  [1, 2],
+);
+bufferedSocket.emit("message", {
+  data: JSON.stringify({
+    type: "configuration:update",
+    sequence: 3,
+  }),
+});
+assert.deepEqual(
+  pushBufferHarness.pushedEvents.map((event) => event.payload.sequence),
+  [1, 2, 3],
+);
+assert.equal(
+  pushBufferHarness.runtime.markAuthReady(bufferedAuth.connectionAttemptId),
+  false,
+  "the commit capability is one-shot for one exact connection attempt",
+);
+
+const overflowHarness = createIngressConnectRuntime();
+const overflowConnect = overflowHarness.runtime.connect("0.2.1");
+await flushConnectMicrotasks();
+const overflowSocket = overflowHarness.sockets[0];
+overflowSocket.readyState = 1;
+overflowSocket.emit("message", {
+  data: JSON.stringify({
+    type: "connected",
+    serverName: "overflow",
+    policyRevision: 2,
+    configuration: {},
+    runtimeSettings: {},
+    gameplayProofEnabled: false,
+  }),
+});
+await overflowConnect;
+for (let sequence = 1; sequence <= 65; sequence += 1) {
+  overflowSocket.emit("message", {
+    data: JSON.stringify({
+      type: "configuration:update",
+      sequence,
+    }),
+  });
+}
+assert.equal(overflowHarness.runtime.state().socket, null);
+assert.equal(overflowHarness.runtime.state().activeConnectAttempt, null);
+assert.equal(overflowHarness.pushedEvents.length, 0);
+assert.ok(
+  overflowSocket.closeCalls.some((call) => call.reason === "precommit_push_overflow"),
+);
+
+// A frame already queued on an old WebSocket can run after the replacement socket has committed.
+// Exercise both dispatch lanes with the production functions: neither an allowed push nor an ACK
+// carrying the replacement requestId may cross socket ownership, and synchronous send failure must
+// leave no immortal pending ACK entry/timer behind.
+const socketOwnershipHarness = createIngressConnectRuntime();
+const oldConnect = socketOwnershipHarness.runtime.connect("0.2.1");
+await flushConnectMicrotasks();
+const oldSocket = socketOwnershipHarness.sockets[0];
+oldSocket.readyState = 1;
+oldSocket.emit("message", {
+  data: JSON.stringify({
+    type: "connected",
+    serverName: "old",
+    policyRevision: 2,
+    configuration: {},
+    runtimeSettings: {},
+    gameplayProofEnabled: false,
+  }),
+});
+const oldAuth = await oldConnect;
+assert.equal(
+  socketOwnershipHarness.runtime.markAuthReady(oldAuth.connectionAttemptId),
+  true,
+);
+
+const replacementConnect = socketOwnershipHarness.runtime.connect("0.2.1");
+await flushConnectMicrotasks();
+const replacementSocket = socketOwnershipHarness.sockets[1];
+replacementSocket.readyState = 1;
+replacementSocket.emit("message", {
+  data: JSON.stringify({
+    type: "connected",
+    serverName: "replacement",
+    policyRevision: 3,
+    configuration: {},
+    runtimeSettings: {},
+    gameplayProofEnabled: false,
+  }),
+});
+const replacementAuth = await replacementConnect;
+assert.equal(
+  socketOwnershipHarness.runtime.markAuthReady(replacementAuth.connectionAttemptId),
+  true,
+);
+
+const pendingHeartbeat = socketOwnershipHarness.runtime.send("heartbeat", { sequence: 1 });
+const outboundHeartbeat = JSON.parse(replacementSocket.sent.at(-1));
+assert.equal(socketOwnershipHarness.runtime.pendingCount(), 1);
+oldSocket.emit("message", {
+  data: JSON.stringify({
+    type: "configuration:update",
+    sequence: "stale-old-socket-push",
+  }),
+});
+oldSocket.emit("message", {
+  data: JSON.stringify({
+    type: "heartbeat:ack",
+    requestId: outboundHeartbeat.requestId,
+    data: { socket: "old" },
+  }),
+});
+assert.equal(socketOwnershipHarness.pushedEvents.length, 0);
+assert.equal(
+  socketOwnershipHarness.runtime.pendingCount(),
+  1,
+  "a superseded socket must not settle a request owned by the replacement",
+);
+replacementSocket.emit("message", {
+  data: JSON.stringify({
+    type: "heartbeat:ack",
+    requestId: outboundHeartbeat.requestId,
+    data: { socket: "replacement" },
+  }),
+});
+assert.deepEqual(await pendingHeartbeat, { data: { socket: "replacement" } });
+assert.equal(socketOwnershipHarness.runtime.pendingCount(), 0);
+
+replacementSocket.throwOnSend = true;
+const timerCountBeforeThrow = socketOwnershipHarness.timers.length;
+await assert.rejects(
+  socketOwnershipHarness.runtime.send("healthReport", { sequence: 2 }),
+  /simulated send failure/,
+);
+assert.equal(socketOwnershipHarness.runtime.pendingCount(), 0);
+const failedSendTimers = socketOwnershipHarness.timers.slice(timerCountBeforeThrow);
+assert.equal(failedSendTimers.length, 1);
+assert.equal(failedSendTimers[0].ms, 30000);
+assert.equal(failedSendTimers[0].cleared, true);
+
+// Once the socket has authenticated, malformed control-plane frames are terminal. In particular,
+// data that contains a pending requestId but has no valid typed envelope must neither settle that
+// ACK nor reach Lua as a push. Exercise all JSON/envelope shape branches against the exact
+// production connect/abort/send/settle functions.
+const malformedAuthenticatedFrames = [
+  {
+    label: "malformed JSON",
+    closeReason: "invalid_json",
+    frame: () => "{",
+  },
+  {
+    label: "null envelope",
+    closeReason: "invalid_message_envelope",
+    frame: () => "null",
+  },
+  {
+    label: "array envelope",
+    closeReason: "invalid_message_envelope",
+    frame: (requestId) => JSON.stringify([
+      {
+        type: "heartbeat:ack",
+        requestId,
+        data: { bypass: true },
+      },
+      {
+        type: "configuration:update",
+        sequence: "array-bypass",
+      },
+    ]),
+  },
+  {
+    label: "missing type",
+    closeReason: "invalid_message_envelope",
+    frame: (requestId) => JSON.stringify({
+      requestId,
+      data: { bypass: true },
+      nestedPush: {
+        type: "configuration:update",
+        sequence: "missing-type-bypass",
+      },
+    }),
+  },
+];
+
+for (const vector of malformedAuthenticatedFrames) {
+  const harness = createIngressConnectRuntime();
+  const connectResult = harness.runtime.connect("0.2.1");
+  await flushConnectMicrotasks();
+  const authenticatedSocket = harness.sockets[0];
+  authenticatedSocket.readyState = 1;
+  authenticatedSocket.emit("message", {
+    data: JSON.stringify({
+      type: "connected",
+      serverName: `malformed-${vector.label}`,
+      policyRevision: 4,
+      configuration: {},
+      runtimeSettings: {},
+      gameplayProofEnabled: false,
+    }),
+  });
+  const authenticated = await connectResult;
+  assert.equal(
+    harness.runtime.markAuthReady(authenticated.connectionAttemptId),
+    true,
+    `${vector.label}: connection must be committed before the malformed frame`,
+  );
+
+  const pendingRequest = harness.runtime.send("heartbeat", { vector: vector.label });
+  const outboundRequest = JSON.parse(authenticatedSocket.sent.at(-1));
+  const pendingRejection = assert.rejects(
+    pendingRequest,
+    /socket_closed/,
+    `${vector.label}: malformed frame must reject every pending request`,
+  );
+  authenticatedSocket.emit("message", {
+    data: vector.frame(outboundRequest.requestId),
+  });
+  await pendingRejection;
+
+  assert.equal(harness.runtime.pendingCount(), 0, `${vector.label}: pending map must be empty`);
+  assert.equal(harness.runtime.state().socket, null, `${vector.label}: socket must be torn down`);
+  assert.equal(harness.runtime.state().sessionInfo, null, `${vector.label}: session must be cleared`);
+  assert.equal(
+    harness.runtime.state().activeConnectAttempt,
+    null,
+    `${vector.label}: authenticated attempt must be invalidated`,
+  );
+  assert.ok(
+    authenticatedSocket.closeCalls.some((call) => call.reason === vector.closeReason),
+    `${vector.label}: socket must close with ${vector.closeReason}`,
+  );
+  assert.equal(
+    harness.pushedEvents.length,
+    0,
+    `${vector.label}: malformed envelope must not dispatch a downstream push`,
+  );
+
+  // Frames already queued behind the terminal malformed one remain powerless after teardown.
+  authenticatedSocket.emit("message", {
+    data: JSON.stringify({
+      type: "configuration:update",
+      sequence: "after-terminal-malformed-frame",
+    }),
+  });
+  authenticatedSocket.emit("message", {
+    data: JSON.stringify({
+      type: "heartbeat:ack",
+      requestId: outboundRequest.requestId,
+      data: { bypass: true },
+    }),
+  });
+  assert.equal(harness.pushedEvents.length, 0);
+  assert.equal(harness.runtime.pendingCount(), 0);
+}
+
+// Execute the exact production init handler at the equal-native-watch-revision collision branch.
+// This is intentionally a runtime assertion: merely finding the guard in source does not prove it
+// returns before transport-lane installation or before any piece of the previous session mutates.
+const nativeWatchInitVm = lauxlib.luaL_newstate();
+lualib.luaL_openlibs(nativeWatchInitVm);
+const nativeWatchInitVector = `
+  local registeredInit = nil
+  local protocolFailures = {}
+  local transportInstallCalls = 0
+  local nativeWatchApplyCalls = 0
+  local originalToken = string.rep("a", 32)
+  local originalTrustedToken = originalToken
+  local originalConfig = { Initial = true }
+  local sessionToken = originalToken
+  local trustedSessionToken = originalTrustedToken
+  local detectionConfig = originalConfig
+  local detectionConfigRevision = 7
+  local trustedDetectionConfigRevision = 7
+  local gameplayProofEnabled = false
+  local trustedGameplayProofEnabled = false
+  local gameplayProofRevision = 8
+  local trustedGameplayProofRevision = 8
+  local nativeWatchRevision = 5
+  local nativeWatchExpectedEnabled = false
+  local Trusted = {
+    type = type,
+    math = { floor = math.floor },
+    string = { match = string.match },
+    pcall = pcall,
+    ReportClientProtocolFailure = function(reason)
+      protocolFailures[#protocolFailures + 1] = { "wails:clientProtocolFailure", reason }
+    end,
+  }
+  local function internalAddEventHandler(_, handler) registeredInit = handler end
+  local function internalTriggerServerEvent(eventName, reason)
+    protocolFailures[#protocolFailures + 1] = { eventName, reason }
+  end
+  local function isAuthoritativeServerEvent() return true end
+  local function sanitizeDetectionConfig(value) return value end
+  local function isValidPolicyRevision(value)
+    return type(value) == "number" and value == math.floor(value) and value >= 0
+  end
+  local function detectionConfigsEqual() return true end
+  local function installTransportConfig()
+    transportInstallCalls = transportInstallCalls + 1
+    return true
+  end
+  local function setNativeWatchEnabled()
+    nativeWatchApplyCalls = nativeWatchApplyCalls + 1
+  end
+  ${initHandler}
+
+  assert(type(registeredInit) == "function")
+  registeredInit(
+    originalToken,
+    { Initial = true },
+    "transport-config-must-not-install",
+    "heartbeat-batch-must-not-decode",
+    false,
+    7,
+    8,
+    5,
+    true
+  )
+  assert(#protocolFailures == 1)
+  assert(protocolFailures[1][1] == "wails:clientProtocolFailure")
+  assert(protocolFailures[1][2] == "native-watch-init-revision-collision")
+  assert(transportInstallCalls == 0)
+  assert(nativeWatchApplyCalls == 0)
+  assert(sessionToken == originalToken)
+  assert(trustedSessionToken == originalTrustedToken)
+  assert(detectionConfig == originalConfig)
+  assert(detectionConfigRevision == 7 and trustedDetectionConfigRevision == 7)
+  assert(gameplayProofEnabled == false and trustedGameplayProofEnabled == false)
+  assert(gameplayProofRevision == 8 and trustedGameplayProofRevision == 8)
+  assert(nativeWatchRevision == 5 and nativeWatchExpectedEnabled == false)
+  return true
+`;
+assert.equal(
+  lauxlib.luaL_loadstring(nativeWatchInitVm, to_luastring(nativeWatchInitVector)),
+  lua.LUA_OK,
+  "production native-watch init-collision vector must compile",
+);
+assert.equal(
+  lua.lua_pcall(nativeWatchInitVm, 0, 1, 0),
+  lua.LUA_OK,
+  "production native-watch init-collision vector must run",
+);
+assert.equal(lua.lua_toboolean(nativeWatchInitVm, -1), true);
+lua.lua_close(nativeWatchInitVm);
+
+// Execute the production full-policy validator/commit/reconciliation path. Local Redis pushes are
+// separately constrained to current+1 above; this DB-backed authoritative path may intentionally
+// bridge a lost-notification gap, but stale/duplicate/malformed snapshots must never partially
+// rewrite any of the three policy components.
+const policyVm = lauxlib.luaL_newstate();
+lualib.luaL_openlibs(policyVm);
+const policyVector = `
+  local detectionConfig = { Initial = true }
+  local gameplayProofEnabled = false
+  local pendingEvidenceCaptures = {}
+  local history = {}
+  local broadcasts = 0
+  local resyncs = {}
+  local gateOpens = 0
+  local Wails = {
+    RuntimeSettings = { valid = true, label = "initial" },
+  }
+  local WailsSessionSecurityPrivate = {
+    controlPlanePolicyRevision = 1,
+    detectionConfigRevision = 10,
+    gameplayProofRevision = 20,
+    policySynchronized = true,
+  }
+  function WailsSessionSecurityPrivate.validateDetectionConfiguration(value)
+    if type(value) ~= "table" then return nil end
+    local copy = {}
+    for key, enabled in pairs(value) do
+      if type(key) ~= "string" or type(enabled) ~= "boolean" then return nil end
+      copy[key] = enabled
+    end
+    return copy
+  end
+  function WailsSessionSecurityPrivate.validateRuntimeSettings(value)
+    if type(value) ~= "table" or value.valid ~= true or type(value.label) ~= "string" then
+      return nil
+    end
+    return { valid = true, label = value.label }
+  end
+  function WailsSessionSecurityPrivate.recordDetectionConfigSnapshot(config, revision)
+    history[#history + 1] = { config = config, revision = revision }
+  end
+  function WailsSessionSecurityPrivate.broadcastClientPolicy()
+    broadcasts = broadcasts + 1
+  end
+  function WailsSessionSecurityPrivate.resyncAfterControlPlaneFault(reason)
+    resyncs[#resyncs + 1] = reason
+    WailsSessionSecurityPrivate.policySynchronized = false
+  end
+  local function openProtectionGate()
+    gateOpens = gateOpens + 1
+    return true
+  end
+  local function logDev() end
+  local function GetPlayers() return {} end
+  ${policyValidationBlock}
+  ${authoritativePolicyAcceptBlock}
+
+  local revision2 = {
+    policyRevision = 2,
+    configuration = { Speed = true },
+    runtimeSettings = { valid = true, label = "revision-2" },
+    gameplayProofEnabled = true,
+  }
+  assert(WailsSessionSecurityPrivate.acceptAuthoritativePolicySnapshot(revision2, 1))
+  assert(WailsSessionSecurityPrivate.controlPlanePolicyRevision == 2)
+  assert(detectionConfig.Speed == true and detectionConfig.Initial == nil)
+  assert(Wails.RuntimeSettings.label == "revision-2")
+  assert(gameplayProofEnabled == true)
+  assert(WailsSessionSecurityPrivate.detectionConfigRevision == 11)
+  assert(WailsSessionSecurityPrivate.gameplayProofRevision == 21)
+  assert(#history == 1 and broadcasts == 1)
+
+  local staleRevision1 = {
+    policyRevision = 1,
+    configuration = { Stale = true },
+    runtimeSettings = { valid = true, label = "stale" },
+    gameplayProofEnabled = false,
+  }
+  assert(not WailsSessionSecurityPrivate.acceptAuthoritativePolicySnapshot(staleRevision1, 2))
+  assert(WailsSessionSecurityPrivate.controlPlanePolicyRevision == 2)
+  assert(detectionConfig.Speed == true and detectionConfig.Stale == nil)
+  assert(Wails.RuntimeSettings.label == "revision-2")
+  assert(gameplayProofEnabled == true)
+  assert(#history == 1 and broadcasts == 1)
+
+  local duplicateRevision2 = {
+    policyRevision = 2,
+    configuration = { Collision = true },
+    runtimeSettings = { valid = true, label = "collision" },
+    gameplayProofEnabled = false,
+  }
+  assert(WailsSessionSecurityPrivate.acceptAuthoritativePolicySnapshot(duplicateRevision2, 2))
+  assert(WailsSessionSecurityPrivate.controlPlanePolicyRevision == 2)
+  assert(detectionConfig.Speed == true and detectionConfig.Collision == nil)
+  assert(Wails.RuntimeSettings.label == "revision-2")
+  assert(gameplayProofEnabled == true)
+  assert(#history == 1 and broadcasts == 1)
+
+  -- A request starts at revision 2. Before its ACK arrives, a valid push advances the local
+  -- policy to revision 3. The now-old revision-2 ACK still satisfies the request's lower bound and
+  -- therefore must be ignored as concurrent stale data, not treated as an authenticated rollback.
+  local concurrentRevision3 = {
+    policyRevision = 3,
+    configuration = { Concurrent = true },
+    runtimeSettings = { valid = true, label = "revision-3-push" },
+    gameplayProofEnabled = true,
+  }
+  assert(WailsSessionSecurityPrivate.commitPolicySnapshot(concurrentRevision3, true))
+  assert(WailsSessionSecurityPrivate.controlPlanePolicyRevision == 3)
+  local resyncsBeforeOvertakenAck = #resyncs
+  local historyBeforeOvertakenAck = #history
+  local broadcastsBeforeOvertakenAck = broadcasts
+  assert(WailsSessionSecurityPrivate.acceptAuthoritativePolicySnapshot(revision2, 2))
+  assert(WailsSessionSecurityPrivate.controlPlanePolicyRevision == 3)
+  assert(detectionConfig.Concurrent == true and detectionConfig.Speed == nil)
+  assert(Wails.RuntimeSettings.label == "revision-3-push")
+  assert(gameplayProofEnabled == true)
+  assert(#resyncs == resyncsBeforeOvertakenAck)
+  assert(#history == historyBeforeOvertakenAck)
+  assert(broadcasts == broadcastsBeforeOvertakenAck)
+
+  local authoritativeRevision4 = {
+    policyRevision = 4,
+    configuration = { Teleport = true, Speed = false },
+    runtimeSettings = { valid = true, label = "revision-4" },
+    gameplayProofEnabled = false,
+  }
+  assert(WailsSessionSecurityPrivate.acceptAuthoritativePolicySnapshot(authoritativeRevision4, 3))
+  assert(WailsSessionSecurityPrivate.controlPlanePolicyRevision == 4)
+  assert(detectionConfig.Teleport == true and detectionConfig.Speed == false)
+  assert(Wails.RuntimeSettings.label == "revision-4")
+  assert(gameplayProofEnabled == false)
+  assert(WailsSessionSecurityPrivate.detectionConfigRevision == 13)
+  assert(WailsSessionSecurityPrivate.gameplayProofRevision == 23)
+  assert(#history == 3 and broadcasts == 3)
+
+  local malformedRevision5 = {
+    policyRevision = 5,
+    configuration = { Partial = true },
+    runtimeSettings = { valid = false, label = "malformed" },
+    gameplayProofEnabled = true,
+  }
+  assert(not WailsSessionSecurityPrivate.acceptAuthoritativePolicySnapshot(malformedRevision5, 4))
+  assert(WailsSessionSecurityPrivate.controlPlanePolicyRevision == 4)
+  assert(detectionConfig.Teleport == true and detectionConfig.Partial == nil)
+  assert(Wails.RuntimeSettings.label == "revision-4")
+  assert(gameplayProofEnabled == false)
+  assert(#history == 3 and broadcasts == 3)
+  assert(#resyncs == 2)
+  assert(gateOpens >= 3)
+  return true
+`;
+assert.equal(
+  lauxlib.luaL_loadstring(policyVm, to_luastring(policyVector)),
+  lua.LUA_OK,
+  "production authoritative policy-state vector must compile",
+);
+assert.equal(
+  lua.lua_pcall(policyVm, 0, 1, 0),
+  lua.LUA_OK,
+  "production authoritative policy-state vector must run",
+);
+assert.equal(lua.lua_toboolean(policyVm, -1), true);
+lua.lua_close(policyVm);
+
+// Execute the production reconciliation-overlay semantics. A locally queued row stays pinned
+// without a TTL until upload is acknowledged. After that acknowledgement it remains pinned for
+// the bounded reconciliation window, and only a raw Panel snapshot or expiry may retire it.
+const overlayFunctionBlock = blockBetween(
+  server,
+  "OFFLINE_STATE.cacheRecordForReconciliation = function(record)",
+  "OFFLINE_STATE.recordKey = function(record)",
+);
+const overlayVm = lauxlib.luaL_newstate();
+lualib.luaL_openlibs(overlayVm);
+const overlayVector = `
+  local now = 100
+  local function GetGameTimer() return now end
+  local WailsSessionSecurityPrivate = {
+    timerReached = function(current, deadline) return current >= deadline end,
+  }
+  local OFFLINE_STATE = { reconcileIdentifiers = {} }
+  ${overlayFunctionBlock}
+
+  local queued = {
+    playerLicense = "license:queued",
+    detectionType = "AntiCheatTamper",
+    banIdentifiers = {
+      { type = "DISCORD", value = "discord:queued" },
+    },
+  }
+  OFFLINE_STATE.cacheRecordForReconciliation(queued)
+  assert(OFFLINE_STATE.reconcileIdentifiers["license:queued"].pending == true)
+  assert(OFFLINE_STATE.reconcileIdentifiers["discord:queued"].pending == true)
+
+  local rawSnapshot = {}
+  local merged = {}
+  assert(OFFLINE_STATE.mergeReconciliationOverlay(merged, rawSnapshot))
+  assert(merged["license:queued"].category == "AntiCheatTamper")
+  assert(OFFLINE_STATE.reconcileIdentifiers["license:queued"] ~= nil)
+  now = 1000000
+  assert(OFFLINE_STATE.mergeReconciliationOverlay({}, rawSnapshot))
+  assert(OFFLINE_STATE.reconcileIdentifiers["license:queued"] ~= nil)
+
+  now = 200
+  OFFLINE_STATE.markRecordUploaded(queued)
+  assert(OFFLINE_STATE.reconcileIdentifiers["license:queued"].pending == false)
+  assert(OFFLINE_STATE.reconcileIdentifiers["license:queued"].expiresAt == 300200)
+  now = 300199
+  assert(OFFLINE_STATE.mergeReconciliationOverlay({}, rawSnapshot))
+  assert(OFFLINE_STATE.reconcileIdentifiers["license:queued"] ~= nil)
+  now = 300200
+  assert(OFFLINE_STATE.mergeReconciliationOverlay({}, rawSnapshot))
+  assert(OFFLINE_STATE.reconcileIdentifiers["license:queued"] == nil)
+  assert(OFFLINE_STATE.reconcileIdentifiers["discord:queued"] == nil)
+
+  OFFLINE_STATE.cacheRecordForReconciliation(queued)
+  rawSnapshot["license:queued"] = { category = "AntiCheatTamper", banId = "remote" }
+  assert(OFFLINE_STATE.mergeReconciliationOverlay({}, rawSnapshot))
+  assert(OFFLINE_STATE.reconcileIdentifiers["license:queued"] == nil)
+  return true
+`;
+assert.equal(
+  lauxlib.luaL_loadstring(overlayVm, to_luastring(overlayVector)),
+  lua.LUA_OK,
+  "production reconciliation-overlay vector must compile",
+);
+assert.equal(
+  lua.lua_pcall(overlayVm, 0, 1, 0),
+  lua.LUA_OK,
+  "production reconciliation-overlay vector must run",
+);
+assert.equal(lua.lua_toboolean(overlayVm, -1), true);
+lua.lua_close(overlayVm);
+
+// Run the exact production dense-array and record validators. Lua's length operator is undefined
+// for sparse tables, so the implementation must corroborate `#value` by visiting every key; holes,
+// zero/fractional indexes and associative side keys are all malformed spool input.
+const offlineSpoolValidatorBlock = blockBetween(
+  server,
+  "OFFLINE_STATE.isDenseArray = function(value, maxLength)",
+  "OFFLINE_STATE.latchRecordLossFault = function(reason, record)",
+);
+const denseArrayVm = lauxlib.luaL_newstate();
+lualib.luaL_openlibs(denseArrayVm);
+const denseArrayVector = `
+  local OFFLINE_STATE = {}
+  ${offlineSpoolValidatorBlock}
+  assert(OFFLINE_STATE.isDenseArray({}, 0))
+  assert(OFFLINE_STATE.isDenseArray({ "a", "b" }, 2))
+  assert(not OFFLINE_STATE.isDenseArray({ "a", "b" }, 1))
+  assert(not OFFLINE_STATE.isDenseArray({ [1] = "a", [3] = "c" }, 3))
+  assert(not OFFLINE_STATE.isDenseArray({ [0] = "zero", [1] = "a" }, 2))
+  assert(not OFFLINE_STATE.isDenseArray({ [1] = "a", [1.5] = "fraction" }, 2))
+  assert(not OFFLINE_STATE.isDenseArray({ [1] = "a", side = "value" }, 2))
+
+  local function validRecord()
+    return {
+      playerLicense = "license:dense",
+      playerName = "Dense",
+      reason = "vector",
+      detectionType = "AntiCheatTamper",
+      identifiers = {
+        { type = "LICENSE", value = "license:dense" },
+      },
+      banIdentifiers = {
+        { type = "LICENSE", value = "license:dense" },
+      },
+    }
+  end
+  assert(OFFLINE_STATE.validSpoolRecord(validRecord()))
+  local sparseIdentifiers = validRecord()
+  sparseIdentifiers.identifiers = {
+    [1] = { type = "LICENSE", value = "license:dense" },
+    [3] = { type = "DISCORD", value = "discord:dense" },
+  }
+  assert(not OFFLINE_STATE.validSpoolRecord(sparseIdentifiers))
+  local associativeIdentifiers = validRecord()
+  associativeIdentifiers.banIdentifiers.extra =
+    { type = "DISCORD", value = "discord:dense" }
+  assert(not OFFLINE_STATE.validSpoolRecord(associativeIdentifiers))
+  return true
+`;
+assert.equal(
+  lauxlib.luaL_loadstring(denseArrayVm, to_luastring(denseArrayVector)),
+  lua.LUA_OK,
+  "production dense spool-array vector must compile",
+);
+assert.equal(
+  lua.lua_pcall(denseArrayVm, 0, 1, 0),
+  lua.LUA_OK,
+  "production dense spool-array vector must run",
+);
+assert.equal(lua.lua_toboolean(denseArrayVm, -1), true);
+lua.lua_close(denseArrayVm);
+
+// Exercise both documented SaveResourceFile failure shapes against the exact production spool
+// functions. Returning false and throwing must each create a separate durable marker containing
+// the at-risk ban, latch the hard gate in memory first, and restore that latch after a fresh state
+// reload even though the main spool write never completed.
+const offlineSpoolFunctionsBlock = blockBetween(
+  server,
+  "OFFLINE_STATE.isDenseArray = function(value, maxLength)",
+  "OFFLINE_STATE.cacheRecordForReconciliation = function(record)",
+);
+const spoolFailureVm = lauxlib.luaL_newstate();
+lualib.luaL_openlibs(spoolFailureVm);
+const spoolFailureVector = `
+  local resourceName = "Wails"
+  local storage = {}
+  local codecValues = {}
+  local codecCounter = 0
+  local failSpoolMode = nil
+  local hardLocks = {}
+  local cacheCalls = 0
+
+  local function clone(value, seen)
+    if type(value) ~= "table" then return value end
+    seen = seen or {}
+    if seen[value] then return seen[value] end
+    local copy = {}
+    seen[value] = copy
+    for key, child in pairs(value) do
+      copy[clone(key, seen)] = clone(child, seen)
+    end
+    return copy
+  end
+
+  local json = {}
+  function json.encode(value)
+    codecCounter = codecCounter + 1
+    local token = "encoded:" .. tostring(codecCounter)
+    codecValues[token] = clone(value)
+    return token
+  end
+  function json.decode(token)
+    local value = codecValues[token]
+    if value == nil then error("unknown encoded token") end
+    return clone(value)
+  end
+
+  local function trustedSaveResourceFile(_, filePath, payload)
+    if filePath == "stuff/server/.offline-ban-spool.a.json"
+        or filePath == "stuff/server/.offline-ban-spool.b.json"
+    then
+      if failSpoolMode == "false" then return false end
+      if failSpoolMode == "throw" then error("simulated SaveResourceFile failure") end
+    end
+    storage[filePath] = payload
+    return true
+  end
+  local function trustedLoadResourceFile(_, filePath)
+    return storage[filePath]
+  end
+  local function GetGameTimer() return 1000 end
+  local function lockProtectionGate(reason, hard)
+    hardLocks[#hardLocks + 1] = { reason = reason, hard = hard }
+  end
+  local function makeState()
+    return {
+      spoolPath = "stuff/server/.offline-ban-spool.json",
+      spoolPaths = {
+        "stuff/server/.offline-ban-spool.a.json",
+        "stuff/server/.offline-ban-spool.b.json",
+      },
+      spoolGeneration = 0,
+      spoolActiveSlot = nil,
+      removedRecords = setmetatable({}, { __mode = "k" }),
+      faultPath = "stuff/server/.offline-ban-spool.fault",
+      spoolHealthy = true,
+      active = false,
+      graceMs = 120000,
+      deadline = 0,
+      deadlineEnforced = false,
+      announced = false,
+      pendingBans = {},
+      banQueueMax = 200,
+      queueOverflowed = false,
+      overflowRecord = nil,
+      reconcileIdentifiers = {},
+      faultLatched = false,
+      faultReason = nil,
+      faultRecord = nil,
+    }
+  end
+
+  local OFFLINE_STATE = makeState()
+  function OFFLINE_STATE.cacheRecordForReconciliation()
+    cacheCalls = cacheCalls + 1
+  end
+  ${offlineSpoolFunctionsBlock}
+  local implementations = {
+    isDenseArray = OFFLINE_STATE.isDenseArray,
+    validSpoolRecord = OFFLINE_STATE.validSpoolRecord,
+    spoolChecksum = OFFLINE_STATE.spoolChecksum,
+    validStoredSpoolState = OFFLINE_STATE.validStoredSpoolState,
+    decodeSpoolSnapshot = OFFLINE_STATE.decodeSpoolSnapshot,
+    applyStoredSpoolState = OFFLINE_STATE.applyStoredSpoolState,
+    latchRecordLossFault = OFFLINE_STATE.latchRecordLossFault,
+    persistSpool = OFFLINE_STATE.persistSpool,
+    loadSpool = OFFLINE_STATE.loadSpool,
+  }
+  local function freshState()
+    OFFLINE_STATE = makeState()
+    for key, fn in pairs(implementations) do OFFLINE_STATE[key] = fn end
+    function OFFLINE_STATE.cacheRecordForReconciliation()
+      cacheCalls = cacheCalls + 1
+    end
+  end
+  local function atRiskRecord(suffix)
+    return {
+      playerLicense = "license:" .. suffix,
+      playerName = "Player " .. suffix,
+      reason = "persistence vector",
+      detectionType = "AntiCheatTamper",
+      identifiers = {
+        { type = "LICENSE", value = "license:" .. suffix },
+      },
+      banIdentifiers = {
+        { type = "LICENSE", value = "license:" .. suffix },
+      },
+    }
+  end
+
+  for _, mode in ipairs({ "false", "throw" }) do
+    storage = {}
+    hardLocks = {}
+    cacheCalls = 0
+    freshState()
+    local record = atRiskRecord(mode)
+    failSpoolMode = mode
+    assert(not OFFLINE_STATE.persistSpool(record))
+    assert(OFFLINE_STATE.spoolHealthy == false)
+    assert(OFFLINE_STATE.faultLatched == true)
+    assert(OFFLINE_STATE.faultRecord == record)
+    assert(storage[OFFLINE_STATE.spoolPath] == nil)
+    assert(type(storage[OFFLINE_STATE.faultPath]) == "string")
+    assert(#hardLocks >= 1)
+    assert(hardLocks[1].hard == true)
+
+    failSpoolMode = nil
+    hardLocks = {}
+    freshState()
+    assert(OFFLINE_STATE.loadSpool())
+    assert(OFFLINE_STATE.faultLatched == true)
+    assert(OFFLINE_STATE.faultReason == "offline ban spool could not be persisted")
+    assert(OFFLINE_STATE.faultRecord.playerLicense == record.playerLicense)
+    assert(OFFLINE_STATE.active == true)
+    assert(OFFLINE_STATE.deadlineEnforced == true)
+    assert(OFFLINE_STATE.spoolHealthy == true)
+    assert(cacheCalls >= 1)
+    assert(#hardLocks >= 1 and hardLocks[1].hard == true)
+  end
+  return true
+`;
+assert.equal(
+  lauxlib.luaL_loadstring(spoolFailureVm, to_luastring(spoolFailureVector)),
+  lua.LUA_OK,
+  "production SaveResourceFile failure/marker reload vector must compile",
+);
+const spoolFailureStatus = lua.lua_pcall(spoolFailureVm, 0, 1, 0);
+const spoolFailureError = spoolFailureStatus === lua.LUA_OK
+  ? ""
+  : to_jsstring(lua.lua_tostring(spoolFailureVm, -1));
+assert.equal(
+  spoolFailureStatus,
+  lua.LUA_OK,
+  `production SaveResourceFile failure/marker reload vector must run: ${spoolFailureError}`,
+);
+assert.equal(lua.lua_toboolean(spoolFailureVm, -1), true);
+lua.lua_close(spoolFailureVm);
+
+// Execute the production queue-capacity branch with a tiny capacity: one durable pending slot,
+// one durable overflow slot, dedupe/upgrade in those slots, then a distinct third identity which
+// must latch the restart-stable operator fault instead of overwriting either record.
+const offlineQueueFunctionBlock = blockBetween(
+  server,
+  "OFFLINE_STATE.recordKey = function(record)",
+  "-- Replays every queued offline ban",
+);
+const offlineQueueVm = lauxlib.luaL_newstate();
+lualib.luaL_openlibs(offlineQueueVm);
+const offlineQueueVector = `
+  local lockReasons = {}
+  local persistCalls = 0
+  local persistRisks = {}
+  local OFFLINE_STATE = {
+    active = false,
+    graceMs = 120000,
+    deadline = 0,
+    deadlineEnforced = false,
+    announced = false,
+    pendingBans = {
+      { playerLicense = "license:a", detectionType = "SpeedHack", banIdentifiers = {} },
+    },
+    banQueueMax = 1,
+    queueOverflowed = false,
+    overflowRecord = nil,
+    faultLatched = false,
+  }
+  function OFFLINE_STATE.cacheRecordForReconciliation() end
+  function OFFLINE_STATE.validSpoolRecord(record)
+    return type(record) == "table"
+      and type(record.playerLicense) == "string"
+      and type(record.detectionType) == "string"
+      and type(record.banIdentifiers) == "table"
+  end
+  function OFFLINE_STATE.persistSpool(atRiskRecord)
+    persistCalls = persistCalls + 1
+    persistRisks[persistCalls] = atRiskRecord or false
+    return true
+  end
+  function OFFLINE_STATE.latchRecordLossFault(reason, record)
+    OFFLINE_STATE.faultLatched = true
+    OFFLINE_STATE.faultReason = reason
+    OFFLINE_STATE.faultRecord = record
+    return true
+  end
+  local function GetGameTimer() return 100 end
+  local function lockProtectionGate(reason) lockReasons[#lockReasons + 1] = reason end
+  ${offlineQueueFunctionBlock}
+  local overflow = {
+    playerLicense = "license:b",
+    detectionType = "SpeedHack",
+    banIdentifiers = {},
+  }
+  local overflowAccepted, acceptedOverflow = queueOfflineBan(overflow)
+  assert(overflowAccepted and acceptedOverflow == overflow)
+  assert(OFFLINE_STATE.queueOverflowed)
+  assert(OFFLINE_STATE.overflowRecord == overflow)
+  local upgraded = {
+    playerLicense = "license:b",
+    detectionType = "AntiCheatTamper",
+    banIdentifiers = {},
+  }
+  assert(queueOfflineBan(upgraded))
+  assert(OFFLINE_STATE.overflowRecord == upgraded)
+  assert(queueOfflineBan({
+    playerLicense = "license:b",
+    detectionType = "SpeedHack",
+    banIdentifiers = {},
+  }))
+  local fault = {
+    playerLicense = "license:c",
+    detectionType = "AntiCheatTamper",
+    banIdentifiers = {},
+  }
+  assert(not queueOfflineBan(fault))
+  assert(OFFLINE_STATE.faultLatched)
+  assert(OFFLINE_STATE.faultRecord == fault)
+  assert(OFFLINE_STATE.pendingBans[1].playerLicense == "license:a")
+  assert(OFFLINE_STATE.overflowRecord.playerLicense == "license:b")
+  assert(persistCalls >= 3)
+  assert(persistRisks[1] == overflow)
+  assert(persistRisks[2] == upgraded)
+  assert(persistRisks[persistCalls] == false)
+  return true
+`;
+assert.equal(
+  lauxlib.luaL_loadstring(offlineQueueVm, to_luastring(offlineQueueVector)),
+  lua.LUA_OK,
+  "production offline queue-capacity vector must compile",
+);
+const offlineQueueStatus = lua.lua_pcall(offlineQueueVm, 0, 1, 0);
+const offlineQueueError = offlineQueueStatus === lua.LUA_OK
+  ? ""
+  : to_jsstring(lua.lua_tostring(offlineQueueVm, -1));
+assert.equal(
+  offlineQueueStatus,
+  lua.LUA_OK,
+  `production offline queue-capacity vector must run: ${offlineQueueError}`,
+);
+assert.equal(lua.lua_toboolean(offlineQueueVm, -1), true);
+lua.lua_close(offlineQueueVm);
+
+// Execute the production control-plane resync and gate implementations. A malformed authenticated
+// push must invalidate every prior readiness bit, disconnect the socket and drop current players
+// in the same call. Separately, a hard lock keeps its first cause and cannot be reopened by later
+// successful connectivity/readiness state.
+const admissionAndOpenGateBlock = blockBetween(
+  server,
+  "WailsSessionSecurityPrivate.isProtectionReadyForAdmission = function(requireOpenGate)",
+  "-- Auth handshake + WebSocket session",
+);
+const controlPlaneVm = lauxlib.luaL_newstate();
+lualib.luaL_openlibs(controlPlaneVm);
+const controlPlaneVector = `
+  local protectionGateOpen = true
+  local protectionLockdownAnnounced = false
+  local banListLoaded = true
+  local dropped = {}
+  local disconnectReasons = {}
+  local warnings = {}
+  local okLogs = 0
+  local transportWatch = {
+    [11] = { banning = false },
+    [12] = { banning = false },
+  }
+  local OFFLINE_STATE = {
+    active = false,
+    spoolHealthy = true,
+    pendingBans = {},
+    queueOverflowed = false,
+    faultLatched = false,
+  }
+  local WailsSessionSecurityPrivate = {
+    controlPlaneResyncGeneration = 9,
+    authConfigurationReady = true,
+    integrityAccepted = true,
+    bootPreflightComplete = true,
+    bootPreflightGeneration = 9,
+    protectionHardLockReason = nil,
+    requiredServerPermissionsReady = true,
+    updatePending = false,
+  }
+  local function GetPlayers() return { "11", "12" } end
+  local function DropPlayer(src, reason)
+    dropped[#dropped + 1] = { src = src, reason = reason }
+  end
+  local function logWarn(message) warnings[#warnings + 1] = message end
+  local function logOk() okLogs = okLogs + 1 end
+  local ingressClient = {
+    wailsIsConnected = function() return true end,
+    wailsDisconnect = function(_, reason)
+      disconnectReasons[#disconnectReasons + 1] = reason
+      return true
+    end,
+  }
+  local function ingress() return ingressClient end
+  ${protectionLockBlock}
+  ${controlPlaneResyncBlock}
+  ${admissionAndOpenGateBlock}
+
+  WailsSessionSecurityPrivate.resyncAfterControlPlaneFault("malformed authenticated push")
+  assert(WailsSessionSecurityPrivate.controlPlaneResyncGeneration == 10)
+  assert(WailsSessionSecurityPrivate.authConfigurationReady == false)
+  assert(WailsSessionSecurityPrivate.integrityAccepted == false)
+  assert(WailsSessionSecurityPrivate.bootPreflightComplete == false)
+  assert(WailsSessionSecurityPrivate.bootPreflightGeneration == nil)
+  assert(protectionGateOpen == false)
+  assert(disconnectReasons[1] == "control_plane_resync")
+  assert(#dropped == 2)
+  assert(transportWatch[11].banning and transportWatch[12].banning)
+
+  WailsSessionSecurityPrivate.requiredServerPermissionsReady = true
+  WailsSessionSecurityPrivate.authConfigurationReady = true
+  WailsSessionSecurityPrivate.integrityAccepted = true
+  WailsSessionSecurityPrivate.bootPreflightComplete = true
+  WailsSessionSecurityPrivate.bootPreflightGeneration = 10
+  protectionGateOpen = true
+  lockProtectionGate("first fatal cause", true)
+  assert(WailsSessionSecurityPrivate.protectionHardLockReason == "first fatal cause")
+  lockProtectionGate("later fatal cause", true)
+  assert(WailsSessionSecurityPrivate.protectionHardLockReason == "first fatal cause")
+  assert(not openProtectionGate())
+  assert(protectionGateOpen == false)
+  assert(okLogs == 0)
+  return true
+`;
+assert.equal(
+  lauxlib.luaL_loadstring(controlPlaneVm, to_luastring(controlPlaneVector)),
+  lua.LUA_OK,
+  "production immediate control-plane/hard-lock vector must compile",
+);
+assert.equal(
+  lua.lua_pcall(controlPlaneVm, 0, 1, 0),
+  lua.LUA_OK,
+  "production immediate control-plane/hard-lock vector must run",
+);
+assert.equal(lua.lua_toboolean(controlPlaneVm, -1), true);
+lua.lua_close(controlPlaneVm);
+
+// Execute the production boot-preflight generation fence. The integrity round-trip may yield while
+// a control-plane resync happens; that stale invocation must not commit readiness into the newer
+// authenticated session. A fresh invocation may commit only its own captured generation.
+const preflightVm = lauxlib.luaL_newstate();
+lualib.luaL_openlibs(preflightVm);
+const preflightVector = `
+  local AUTO_UPDATE = false
+  local mutateGenerationDuringIntegrity = false
+  local lockReasons = {}
+  local WailsSessionSecurityPrivate = {
+    protectionHardLockReason = nil,
+    updatePending = false,
+    requiredServerPermissionsReady = true,
+    authConfigurationReady = true,
+    integrityAccepted = false,
+    bootPreflightComplete = false,
+    bootPreflightGeneration = nil,
+    bootPreflightInFlight = false,
+    controlPlaneResyncGeneration = 40,
+  }
+  local ingressClient = {
+    wailsIsConnected = function() return true end,
+  }
+  local function ingress() return ingressClient end
+  local function checkForUpdate() return false, true end
+  local function enterOfflineModeOrLockGate(reason)
+    lockReasons[#lockReasons + 1] = reason
+  end
+  local function lockProtectionGate(reason)
+    lockReasons[#lockReasons + 1] = reason
+  end
+  local function verifyIntegrity()
+    WailsSessionSecurityPrivate.integrityAccepted = true
+    if mutateGenerationDuringIntegrity then
+      WailsSessionSecurityPrivate.controlPlaneResyncGeneration =
+        WailsSessionSecurityPrivate.controlPlaneResyncGeneration + 1
+    end
+    return true
+  end
+  ${bootPreflightBlock}
+
+  mutateGenerationDuringIntegrity = true
+  assert(not WailsSessionSecurityPrivate.completeBootPreflight())
+  assert(WailsSessionSecurityPrivate.controlPlaneResyncGeneration == 41)
+  assert(WailsSessionSecurityPrivate.integrityAccepted == false)
+  assert(WailsSessionSecurityPrivate.bootPreflightComplete == false)
+  assert(WailsSessionSecurityPrivate.bootPreflightGeneration == nil)
+  assert(WailsSessionSecurityPrivate.bootPreflightInFlight == false)
+
+  mutateGenerationDuringIntegrity = false
+  assert(WailsSessionSecurityPrivate.completeBootPreflight())
+  assert(WailsSessionSecurityPrivate.bootPreflightComplete == true)
+  assert(WailsSessionSecurityPrivate.bootPreflightGeneration == 41)
+  assert(WailsSessionSecurityPrivate.integrityAccepted == true)
+
+  WailsSessionSecurityPrivate.controlPlaneResyncGeneration = 42
+  assert(WailsSessionSecurityPrivate.completeBootPreflight())
+  assert(WailsSessionSecurityPrivate.bootPreflightGeneration == 42)
+  return true
+`;
+assert.equal(
+  lauxlib.luaL_loadstring(preflightVm, to_luastring(preflightVector)),
+  lua.LUA_OK,
+  "production boot-preflight generation vector must compile",
+);
+assert.equal(
+  lua.lua_pcall(preflightVm, 0, 1, 0),
+  lua.LUA_OK,
+  "production boot-preflight generation vector must run",
+);
+assert.equal(lua.lua_toboolean(preflightVm, -1), true);
+lua.lua_close(preflightVm);
+
+// Execute the real production isolation manager against a stubbed routing-bucket runtime. This
+// covers ownership/release ordering that source-pattern assertions cannot prove.
+const isolationManagerBlock = blockBetween(
+  server,
+  "WailsSessionSecurityPrivate.isolations = {}",
+  "-- Transport liveness is a server-owned anti-bypass signal",
+);
+assert.match(isolationManagerBlock, /claims = \{\}/);
+assert.match(isolationManagerBlock, /entry\.claims\[claimId\] = true/);
+assert.match(isolationManagerBlock, /entry\.claims\[isolation\.claimId\] = nil/);
+
+const isolationVm = lauxlib.luaL_newstate();
+lualib.luaL_openlibs(isolationVm);
+const isolationVector = `
+  local BAN_SOLO_BUCKET_BASE = 2000000000
+  local heartbeatContainment = { bucketBase = 2050000000 }
+  local SPAWN_SOLO_BUCKET_BASE = 2100000000
+  local names = { [7] = "player" }
+  local buckets = { [7] = 42 }
+  local moveCalls = 0
+  local failNextMove = false
+  local function logDev() end
+  local function GetPlayerName(src) return names[src] end
+  local function GetPlayerRoutingBucket(src) return buckets[src] end
+  local function SetRoutingBucketEntityLockdownMode() end
+  local function SetRoutingBucketPopulationEnabled() end
+  local function SetPlayerRoutingBucket(src, bucket)
+    moveCalls = moveCalls + 1
+    if failNextMove then
+      failNextMove = false
+      error("move failed")
+    end
+    buckets[src] = bucket
+  end
+  local WailsSessionSecurityPrivate = {
+    connectionEpochs = { [7] = 1 },
+    nextConnectionEpoch = 1,
+    nextIsolationClaimId = 0,
+  }
+  function WailsSessionSecurityPrivate.ensureConnectionEpoch(src)
+    local epoch = WailsSessionSecurityPrivate.connectionEpochs[src]
+    if epoch then return epoch end
+    WailsSessionSecurityPrivate.nextConnectionEpoch =
+      WailsSessionSecurityPrivate.nextConnectionEpoch + 1
+    epoch = WailsSessionSecurityPrivate.nextConnectionEpoch
+    WailsSessionSecurityPrivate.connectionEpochs[src] = epoch
+    return epoch
+  end
+  ${isolationManagerBlock}
+
+  local function reset(epoch)
+    WailsSessionSecurityPrivate.isolations = {}
+    WailsSessionSecurityPrivate.connectionEpochs[7] = epoch
+    buckets[7] = 42
+    failNextMove = false
+  end
+
+  reset(1)
+  local bootstrap = placePlayerInSoloSession(7, SPAWN_SOLO_BUCKET_BASE, "bootstrap", 100)
+  local heartbeat = placePlayerInSoloSession(7, heartbeatContainment.bucketBase, "heartbeat", 200)
+  local ban = placePlayerInSoloSession(7, BAN_SOLO_BUCKET_BASE, "ban", 300)
+  assert(bootstrap.active and heartbeat.active and ban.active)
+  assert(buckets[7] == BAN_SOLO_BUCKET_BASE + 7)
+  assert(restorePlayerFromSoloSession(7, heartbeat))
+  assert(buckets[7] == BAN_SOLO_BUCKET_BASE + 7)
+  assert(restorePlayerFromSoloSession(7, bootstrap))
+  assert(buckets[7] == BAN_SOLO_BUCKET_BASE + 7)
+  assert(restorePlayerFromSoloSession(7, ban))
+  assert(buckets[7] == 42)
+
+  reset(2)
+  local first = placePlayerInSoloSession(7, BAN_SOLO_BUCKET_BASE, "ban", 300)
+  local second = placePlayerInSoloSession(7, BAN_SOLO_BUCKET_BASE, "ban", 300)
+  assert(first.active and second.active and first.claimId ~= second.claimId)
+  assert(restorePlayerFromSoloSession(7, first))
+  assert(not first.active and second.active)
+  assert(buckets[7] == BAN_SOLO_BUCKET_BASE + 7)
+  assert(restorePlayerFromSoloSession(7, second))
+  assert(buckets[7] == 42)
+
+  reset(3)
+  local stale = placePlayerInSoloSession(7, BAN_SOLO_BUCKET_BASE, "ban", 300)
+  WailsSessionSecurityPrivate.connectionEpochs[7] = 4
+  local callsBeforeStaleRestore = moveCalls
+  assert(not restorePlayerFromSoloSession(7, stale))
+  assert(moveCalls == callsBeforeStaleRestore)
+
+  reset(5)
+  failNextMove = true
+  local failedPlace = placePlayerInSoloSession(7, BAN_SOLO_BUCKET_BASE, "ban", 300)
+  assert(not failedPlace.active)
+  assert(WailsSessionSecurityPrivate.isolations[7] == nil)
+  assert(buckets[7] == 42)
+
+  reset(6)
+  local owned = placePlayerInSoloSession(7, BAN_SOLO_BUCKET_BASE, "ban", 300)
+  failNextMove = true
+  assert(not restorePlayerFromSoloSession(7, owned))
+  assert(owned.active)
+  assert(WailsSessionSecurityPrivate.isolations[7].reasons.ban.claims[owned.claimId])
+  assert(restorePlayerFromSoloSession(7, owned))
+  assert(buckets[7] == 42)
+  return true
+`;
+assert.equal(
+  lauxlib.luaL_loadstring(isolationVm, to_luastring(isolationVector)),
+  lua.LUA_OK,
+  "production isolation ownership vector must compile",
+);
+assert.equal(
+  lua.lua_pcall(isolationVm, 0, 1, 0),
+  lua.LUA_OK,
+  "production isolation ownership vector must run",
+);
+assert.equal(lua.lua_toboolean(isolationVm, -1), true);
+lua.lua_close(isolationVm);
 
 // Actual Lua semantics regression: pairs(proxy) may expose only a disposable state copy. This is
 // the concrete exploit shape which the old `return next, backing, nil` implementation failed.
@@ -1353,10 +6042,15 @@ const environmentVector = `
   local trustedChunkEnvironment = _ENV
   local reports = {}
   local append = table.insert
-  local Trusted = { Citizen = { Wait = function() end }, pcall = pcall }
-  local readClientTimer = function() return 0 end
+  local Trusted = {
+    Citizen = { Wait = function() end },
+    math = { floor = math.floor },
+    pcall = pcall,
+  }
+  local securityThreadPulses = { chunkEnvironment = 0 }
   local CHUNK_ENVIRONMENT_HOOK_CHECK_INTERVAL_MS = 1000
-  local clearCurrentDebugHook = function() end
+  local clearCurrentDebugHook = function() return true end
+  local verifySecurityCoroutineContext = function() return true end
   local reportTamper = function(context, key) append(reports, context .. ':' .. key) end
   local trustedTriggerServerEvent = function(eventName, context, key)
     append(reports, eventName .. ':' .. context .. ':' .. key)

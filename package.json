@@ -2,18 +2,21 @@
   "name": "wails-resource-build",
   "version": "0.1.0",
   "private": true,
-  "description": "Build tooling for the Wails FiveM resource (Wails/) — produces a deploy-ready dist/Wails/ with the ingress-api JS obfuscated via js-confuser. Independent of Panel/'s npm workspaces on purpose (do not merge).",
+  "description": "Build tooling for the Wails FiveM resource (Wails/) — stages dist/Wails with bundled/obfuscated JS; manual Luraph replacement is still required before deployment. Independent of Panel/'s npm workspaces on purpose (do not merge).",
   "type": "module",
   "scripts": {
     "build:resource": "node scripts/build-resource.mjs",
     "build:resource:dev": "node scripts/build-resource.mjs --dev",
-    "test:security": "node scripts/test-wails-security.mjs && node scripts/test-secure-transport.mjs && node scripts/test-heartbeat-crypto.mjs",
+    "test:security": "node scripts/test-wails-security.mjs && node scripts/test-secure-transport.mjs && node scripts/test-heartbeat-crypto.mjs && node scripts/test-resource-artifact.mjs",
+    "test:artifact": "node scripts/test-resource-artifact.mjs",
     "test:transport": "node scripts/test-secure-transport.mjs",
     "test:heartbeat": "node scripts/test-heartbeat-crypto.mjs"
   },
   "devDependencies": {
+    "esbuild": "0.28.1",
     "fengari": "^0.1.5",
     "js-confuser": "^2.1.3",
-    "luaparse": "^0.3.1"
+    "luaparse": "^0.3.1",
+    "ws": "8.21.0"
   }
 }

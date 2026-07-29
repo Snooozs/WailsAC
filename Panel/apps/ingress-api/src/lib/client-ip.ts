@@ -15,8 +15,8 @@ export function resolveCallerIp(
   trustedProxySubnet = process.env.TRUSTED_PROXY_SUBNET
 ): string {
   const remoteAddress = req.socket.remoteAddress ?? "";
-  if (!trustedProxySubnet) return normalizeIp(remoteAddress);
+  if (!trustedProxySubnet) return normalizeIp(remoteAddress) ?? "";
 
   const trust = proxyaddr.compile(trustedProxySubnet);
-  return normalizeIp(proxyaddr(req, trust));
+  return normalizeIp(proxyaddr(req, trust)) ?? "";
 }

@@ -4,19 +4,21 @@ import Redis from "ioredis";
 import rateLimit from "express-rate-limit";
 import { db } from "@wails/database";
 import { generateSessionToken } from "@wails/crypto";
-import { latestWailsVersion, toRuntimeLicenseSettings } from "@wails/types";
+import {
+  isValidWailsVersion,
+  latestWailsVersion,
+  toLicensePolicySnapshot,
+} from "@wails/types";
 import { resolveCallerIp } from "../lib/client-ip.js";
 import { findLicenseByCallerIp } from "../lib/license-check.js";
+import { resolveCallerRateLimitKey } from "../lib/rate-limit-key.js";
+import { pendingSessionKey } from "../session-token.js";
 
 export const authRouter = Router();
 
 const REDIS_URL = process.env.REDIS_URL ?? "redis://localhost:56379";
 const redis = new Redis(REDIS_URL);
 const PENDING_SESSION_TTL_SECONDS = 300; // 5 minutes to open the WebSocket before the token dies
-// Anti-Crack: how long a spent token's licenseId stays around under redeemedSessionKey purely so
-// ws.ts can recognize a REUSE of that same (already single-use) token as a replay attempt and
-// blacklist the license, instead of the reuse silently looking identical to "unknown token".
-export const REDEEMED_SESSION_TTL_SECONDS = 300;
 
 // /auth is unauthenticated by design (no license key, no signature — see module docblock below)
 // and does a DB lookup per call, so it's an easy target for a request flood. Keyed on req.ip,
@@ -28,20 +30,15 @@ const authRateLimiter = rateLimit({
   limit: 10,
   standardHeaders: true,
   legacyHeaders: false,
+  keyGenerator: (req) => resolveCallerRateLimitKey(req),
 });
 
-export function pendingSessionKey(token: string): string {
-  return `ingress:pending-session:${token}`;
-}
 
-/** Anti-Crack: written by ws.ts right after a token is redeemed (pendingSessionKey deleted), so a
- *  later WS upgrade attempt with the SAME token can be told apart from a token that was simply
- *  never valid — see ws.ts's upgrade handler. */
-export function redeemedSessionKey(token: string): string {
-  return `ingress:redeemed-session:${token}`;
-}
 
-const authSchema = z.object({ version: z.string(), serverName: z.string().trim().min(1).max(100).optional() });
+const authSchema = z.object({
+  version: z.string().trim().max(64).refine(isValidWailsVersion),
+  serverName: z.string().trim().min(1).max(100).optional(),
+});
 
 /**
  * Bootstrap step: no license key, no signature — the FiveM server just calls this from
@@ -76,12 +73,11 @@ authRouter.post("/auth", authRateLimiter, async (req, res) => {
   const latest = latestWailsVersion(releases);
   const sessionToken = generateSessionToken();
   await redis.set(pendingSessionKey(sessionToken), license.id, "EX", PENDING_SESSION_TTL_SECONDS);
+  const policy = toLicensePolicySnapshot(license);
 
   res.json({
     serverName: license.serverName,
-    configuration: license.configuration,
-    runtimeSettings: toRuntimeLicenseSettings(license.settings),
-    gameplayProofEnabled: license.gameplayProofEnabled,
+    ...policy,
     latestVersion: latest?.version ?? parsed.data.version,
     sessionToken,
   });

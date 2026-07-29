@@ -16,6 +16,11 @@
   const MAX_UINT64 = (1n << 64n) - 1n;
   const REPLAY_BITS = 64n;
   const REPLAY_MASK = (1n << REPLAY_BITS) - 1n;
+  const MAX_FRAME_JSON_BYTES = 192 * 1024;
+  const MAX_CIPHERTEXT_BYTES = 128 * 1024;
+  const MAX_PLAINTEXT_BYTES = 120 * 1024;
+  const MAX_QUEUED_CONTROL_FRAMES = 128;
+  const SEND_QUEUE_LIMITS = { critical: 64, normal: 256, bulk: 512 };
   const encoder = new TextEncoder();
   const decoder = new TextDecoder('utf-8', { fatal: true });
   const browserCapabilityBytes = new Uint8Array(32);
@@ -26,9 +31,11 @@
   let session = null;
   let generation = 0;
   let controlQueue = Promise.resolve();
+  let controlQueueDepth = 0;
   const sendQueues = { critical: [], normal: [], bulk: [] };
   let sendPumpRunning = false;
   let lastStatusAt = 0;
+  let lastStatusSession = '';
 
   function publishGameplayProofConfig(enabled) {
     if (typeof enabled !== 'boolean') return;
@@ -106,11 +113,24 @@
     return result;
   }
 
-  function reportStatus(code, detail) {
+  function reportStatus(code, detail, identity) {
+    const statusSession = identity || session;
+    const sessionId = statusSession && (
+      typeof statusSession.sessionId === 'string' ? statusSession.sessionId : statusSession.id
+    );
+    const epoch = statusSession && statusSession.epoch;
+    if (typeof sessionId !== 'string' || !Number.isSafeInteger(epoch) || epoch < 1) return;
+    const statusSessionKey = sessionId + ':' + epoch;
     const now = Date.now();
-    if (now - lastStatusAt < 2000) return;
+    if (statusSessionKey === lastStatusSession && now - lastStatusAt < 2000) return;
     lastStatusAt = now;
-    nuiCallback('secure_transport_status', { code: String(code).slice(0, 64), detail: String(detail || '').slice(0, 160) }).catch(() => {});
+    lastStatusSession = statusSessionKey;
+    nuiCallback('secure_transport_status', {
+      code: String(code).slice(0, 64),
+      detail: String(detail || '').slice(0, 160),
+      sessionId,
+      epoch,
+    }).catch(() => {});
   }
 
   function randomHex(byteLength) {
@@ -300,7 +320,13 @@
   async function sendEncrypted(data) {
     const active = session;
     if (!active) throw new Error('not_initialized');
-    if (!data || typeof data.messageType !== 'string' || !/^[a-z0-9_:-]{1,64}$/.test(data.messageType)) {
+    if (!data
+      || data.sessionId !== active.id
+      || data.epoch !== active.epoch
+    ) {
+      throw new Error('stale_send_session');
+    }
+    if (typeof data.messageType !== 'string' || !/^[a-z0-9_:-]{1,64}$/.test(data.messageType)) {
       throw new Error('invalid_message_type');
     }
     if (data.payload === null || typeof data.payload !== 'object') throw new Error('invalid_payload');
@@ -319,11 +345,14 @@
     active.c2sNext += 1n;
     const iv = ivFor(active.c2sPrefix, sequence);
     const aad = buildAad(active.id, active.epoch, sequence.toString(), laneIndex);
+    const plaintext = paddedMessage(data.messageType, data.payload);
+    if (plaintext.byteLength > MAX_PLAINTEXT_BYTES) throw new Error('plaintext_too_large');
     const ciphertext = new Uint8Array(await crypto.subtle.encrypt(
       { name: 'AES-GCM', iv, additionalData: aad, tagLength: 128 },
       active.c2sKey,
-      paddedMessage(data.messageType, data.payload),
+      plaintext,
     ));
+    if (ciphertext.byteLength > MAX_CIPHERTEXT_BYTES) throw new Error('ciphertext_too_large');
     if (!session || session.generation !== active.generation) throw new Error('session_rotated');
 
     const frameJson = JSON.stringify({
@@ -335,6 +364,7 @@
       i: bytesToBase64(iv),
       c: bytesToBase64(ciphertext),
     });
+    if (frameJson.length > MAX_FRAME_JSON_BYTES) throw new Error('frame_too_large');
     await nuiCallback('secure_transport_packet', {
       sessionId: active.id,
       eventName: active.c2sLanes[laneIndex],
@@ -347,9 +377,26 @@
     if (!active || !data || !Number.isInteger(data.lane) || data.lane < 1 || data.lane > active.s2cLanes.length) {
       throw new Error('invalid_control_route');
     }
+    if (typeof data.frameJson !== 'string' || data.frameJson.length > MAX_FRAME_JSON_BYTES) {
+      throw new Error('control_frame_size');
+    }
     const laneIndex = data.lane - 1;
     const frame = JSON.parse(data.frameJson);
-    if (!frame || frame.v !== PROTOCOL_VERSION || frame.sid !== active.id || frame.e !== active.epoch || frame.l !== laneIndex) {
+    if (!frame
+      || typeof frame !== 'object'
+      || Array.isArray(frame)
+      || Object.keys(frame).sort().join(',') !== 'c,e,i,l,q,sid,v'
+      || frame.v !== PROTOCOL_VERSION
+      || frame.sid !== active.id
+      || frame.e !== active.epoch
+      || frame.l !== laneIndex
+      || typeof frame.i !== 'string'
+      || !/^[A-Za-z0-9+/]{16}$/.test(frame.i)
+      || typeof frame.c !== 'string'
+      || frame.c.length > Math.ceil(MAX_CIPHERTEXT_BYTES / 3) * 4
+      || frame.c.length % 4 !== 0
+      || !/^[A-Za-z0-9+/]*={0,2}$/.test(frame.c)
+    ) {
       throw new Error('control_session_mismatch');
     }
     const sequence = parseSequence(frame.q);
@@ -358,14 +405,25 @@
     const expectedIv = ivFor(active.s2cPrefix, sequence);
     if (iv.length !== expectedIv.length || !iv.every((value, index) => value === expectedIv[index])) throw new Error('control_iv');
     const ciphertext = base64ToBytes(frame.c);
+    if (ciphertext.byteLength > MAX_CIPHERTEXT_BYTES) throw new Error('control_ciphertext_size');
     const aad = buildAad(active.id, active.epoch, sequence.toString(), laneIndex);
     const plaintext = await crypto.subtle.decrypt(
       { name: 'AES-GCM', iv, additionalData: aad, tagLength: 128 },
       active.s2cKey,
       ciphertext,
     );
+    if (plaintext.byteLength > MAX_PLAINTEXT_BYTES) throw new Error('control_plaintext_size');
     const message = JSON.parse(decoder.decode(plaintext));
-    if (!message || typeof message.t !== 'string' || message.b === null || typeof message.b !== 'object') {
+    if (!message
+      || typeof message !== 'object'
+      || Array.isArray(message)
+      || Object.keys(message).sort().join(',') !== 'b,p,t'
+      || typeof message.t !== 'string'
+      || !/^[a-z0-9_:-]{1,64}$/.test(message.t)
+      || message.b === null
+      || typeof message.b !== 'object'
+      || typeof message.p !== 'string'
+    ) {
       throw new Error('control_plaintext');
     }
     await nuiCallback('secure_transport_control', {
@@ -378,9 +436,31 @@
   }
 
   function enqueueControl(operation, statusCode) {
+    if (controlQueueDepth >= MAX_QUEUED_CONTROL_FRAMES) {
+      reportStatus('control_queue_overflow', statusCode);
+      return;
+    }
+    controlQueueDepth += 1;
     controlQueue = controlQueue
       .then(operation)
-      .catch((error) => reportStatus(statusCode, error && error.message ? error.message : String(error)));
+      .catch((error) => reportStatus(statusCode, error && error.message ? error.message : String(error)))
+      .then(() => {
+        controlQueueDepth -= 1;
+      });
+  }
+
+  function completeQueuedSend(data, success, error) {
+    if (!data
+      || typeof data.receiptId !== 'string'
+      || !/^[0-9a-f]{32}$/.test(data.receiptId)
+    ) return;
+    window.dispatchEvent(new CustomEvent('wails:secure-transport-send-complete', {
+      detail: {
+        receiptId: data.receiptId,
+        success: success === true,
+        error: String(error || '').slice(0, 96),
+      },
+    }));
   }
 
   function enqueueSend(data) {
@@ -389,6 +469,15 @@
       : data && data.priority === 'bulk'
         ? 'bulk'
         : 'normal';
+    let payloadBytes = MAX_PLAINTEXT_BYTES + 1;
+    try {
+      payloadBytes = encoder.encode(JSON.stringify(data && data.payload)).byteLength;
+    } catch {}
+    if (payloadBytes > (96 * 1024) || sendQueues[priority].length >= SEND_QUEUE_LIMITS[priority]) {
+      reportStatus('send_queue_overflow', priority, data);
+      completeQueuedSend(data, false, 'send_queue_overflow');
+      return;
+    }
     sendQueues[priority].push(data);
     pumpSends();
   }
@@ -403,8 +492,16 @@
           // An init message posted before this send may still be deriving its CryptoKeys.
           await controlQueue;
           await sendEncrypted(data);
+          completeQueuedSend(data, true);
         } catch (error) {
-          reportStatus('send_failed', error && error.message ? error.message : String(error));
+          const errorMessage = error && error.message ? error.message : String(error);
+          // A queued old-session send is expected during an atomic rotation. Reject it and notify
+          // its receipt owner, but never turn that harmless stale work item into a protocol fault
+          // against the newly-installed session.
+          if (errorMessage !== 'stale_send_session' && errorMessage !== 'session_rotated') {
+            reportStatus('send_failed', errorMessage, data);
+          }
+          completeQueuedSend(data, false, errorMessage);
         }
       }
     } finally {
@@ -483,10 +580,20 @@
   // Evidence is opt-in. The secure-transport bootstrap publishes the authenticated setting before
   // this block receives any capture request; default false also covers old/stale NUI messages.
   let gameplayProofEnabled = window.__wailsGameplayProofEnabled === true;
+  function applyGameplayProofSetting(enabled) {
+    gameplayProofEnabled = enabled === true;
+    if (gameplayProofEnabled) {
+      startEvidenceRecorder().catch((error) => {
+        console.error('[Wails] failed to start evidence recorder:', error);
+      });
+    } else {
+      stopEvidenceRecorder();
+      evidenceLog('gameplay proof disabled; recorder stopped and buffered evidence cleared');
+    }
+  }
   window.addEventListener('wails:gameplay-proof-config', (event) => {
     if (typeof event.detail !== 'boolean') return;
-    gameplayProofEnabled = event.detail;
-    if (!gameplayProofEnabled) evidenceLog('gameplay proof disabled; evidence uploads blocked');
+    applyGameplayProofSetting(event.detail);
   });
 
   // =========================================================================
@@ -861,7 +968,55 @@
   // over actual FXServer networking, so this regressed silently exactly like the first time.
   // 2KB raw leaves comparable margin AFTER the v2 envelope instead of before it.
   const EVIDENCE_UPLOAD_CHUNK_BYTES = 2 * 1024;
-  const EVIDENCE_MAX_UPLOAD_BYTES = 8 * 1024 * 1024;
+  // Five seconds at 400kbps is roughly 250KB. One MiB leaves ample codec/container margin while
+  // keeping the worst-case 2KB upload at 512 sequential, backpressured frames; the former 8MiB
+  // ceiling implied 4096 frames and could not finish inside the server's 25s capture deadline.
+  const EVIDENCE_MAX_UPLOAD_BYTES = 1 * 1024 * 1024;
+  const EVIDENCE_SEND_RECEIPT_TIMEOUT_MS = 10_000;
+  const evidenceSendReceipts = new Map();
+
+  window.addEventListener('wails:secure-transport-send-complete', (event) => {
+    const detail = event && event.detail;
+    if (!detail || typeof detail.receiptId !== 'string') return;
+    const pending = evidenceSendReceipts.get(detail.receiptId);
+    if (!pending) return;
+    evidenceSendReceipts.delete(detail.receiptId);
+    clearTimeout(pending.timeoutId);
+    if (detail.success === true) {
+      pending.resolve();
+    } else {
+      pending.reject(new Error('secure_transport_send_' + String(detail.error || 'failed')));
+    }
+  });
+
+  function createEvidenceSendReceipt() {
+    const bytes = new Uint8Array(16);
+    crypto.getRandomValues(bytes);
+    const receiptId = Array.from(bytes, (value) => value.toString(16).padStart(2, '0')).join('');
+    bytes.fill(0);
+    let entry;
+    const promise = new Promise((resolve, reject) => {
+      entry = {
+        resolve,
+        reject,
+        timeoutId: setTimeout(() => {
+          evidenceSendReceipts.delete(receiptId);
+          reject(new Error('secure_transport_send_timeout'));
+        }, EVIDENCE_SEND_RECEIPT_TIMEOUT_MS),
+      };
+      evidenceSendReceipts.set(receiptId, entry);
+    });
+    return {
+      receiptId,
+      promise,
+      cancel() {
+        if (evidenceSendReceipts.get(receiptId) !== entry) return;
+        evidenceSendReceipts.delete(receiptId);
+        clearTimeout(entry.timeoutId);
+        entry.reject(new Error('secure_transport_send_cancelled'));
+      },
+    };
+  }
 
   let evidenceRecorder = null;
   let evidenceMimeType = 'video/webm';
@@ -888,6 +1043,7 @@
   // periodic rotation below never swaps out the segment a capture is actively reading from.
   let evidenceCaptureActive = false;
   let evidenceCaptureInFlight = null;
+  let evidenceCaptureId = null;
 
   function selectEvidenceMimeType() {
     const candidates = ['video/webm;codecs=vp8', 'video/webm'];
@@ -895,6 +1051,7 @@
   }
 
   function createEvidenceRecorderInstance(stream) {
+    if (!gameplayProofEnabled) return;
     evidenceSegmentChunks = [];
     const mimeType = selectEvidenceMimeType();
     evidenceMimeType = mimeType || 'video/webm';
@@ -913,7 +1070,7 @@
   // Stops the current segment's recorder (if any) and starts a fresh one on the same stream, once
   // the old one has actually finished flushing - never called while evidenceCaptureActive.
   function rotateEvidenceSegment() {
-    if (!mediaStream) return;
+    if (!gameplayProofEnabled || !mediaStream) return;
     if (!evidenceRecorder || evidenceRecorder.state === 'inactive') {
       createEvidenceRecorderInstance(mediaStream);
       return;
@@ -931,7 +1088,27 @@
     }, EVIDENCE_BUFFER_MS);
   }
 
+  function stopEvidenceRecorder() {
+    if (evidenceRotationTimer) {
+      clearInterval(evidenceRotationTimer);
+      evidenceRotationTimer = null;
+    }
+    const recorder = evidenceRecorder;
+    evidenceRecorder = null;
+    evidenceSegmentChunks = [];
+    if (recorder && recorder.state !== 'inactive') {
+      recorder.ondataavailable = null;
+      recorder.onstop = null;
+      recorder.onerror = null;
+      try {
+        recorder.stop();
+      } catch {}
+    }
+    if (!evidenceCaptureActive) stopCapturingIfIdle();
+  }
+
   async function startEvidenceRecorder() {
+    if (!gameplayProofEnabled) return;
     if (evidenceRecorder && evidenceRecorder.state !== 'inactive') return;
     if (!window.MediaRecorder) {
       console.warn('[Wails] MediaRecorder is unavailable; evidence capture is disabled');
@@ -939,6 +1116,10 @@
     }
 
     const stream = await ensureCapturing();
+    if (!gameplayProofEnabled) {
+      stopCapturingIfIdle();
+      return;
+    }
     createEvidenceRecorderInstance(stream);
     scheduleEvidenceRotation();
     log('evidence ring buffer started:', captureWidth + 'x' + captureHeight, captureFps + 'fps');
@@ -980,18 +1161,31 @@
 
   async function postEvidenceUpload(data) {
     if (!gameplayProofEnabled) throw new Error('gameplay_proof_disabled');
-    const response = await fetch(`https://${GetParentResourceName()}/evidence_upload`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json; charset=UTF-8' },
-      body: JSON.stringify({ ...data, browserCapability: webrtcBrowserCapability }),
-    });
-    if (!response.ok) throw new Error('evidence_upload_' + response.status);
-    // client.lua's NUI callback now reports success=false (with a reason) when it knows it never
-    // called TriggerServerEvent at all (missing SessionToken, malformed payload) - the fetch
-    // itself still resolves 200 either way since that's just the NUI bridge round-trip, so the
-    // real answer is in the body, not the HTTP status.
-    const body = await response.json();
-    if (!body || body.success !== true) throw new Error('evidence_upload_rejected_' + (body && body.error));
+    const receipt = createEvidenceSendReceipt();
+    try {
+      const callbackResult = fetch(`https://${GetParentResourceName()}/evidence_upload`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json; charset=UTF-8' },
+        body: JSON.stringify({
+          ...data,
+          browserCapability: webrtcBrowserCapability,
+          sendReceipt: receipt.receiptId,
+        }),
+      }).then(async (response) => {
+        if (!response.ok) throw new Error('evidence_upload_' + response.status);
+        const body = await response.json();
+        if (!body || body.success !== true) {
+          throw new Error('evidence_upload_rejected_' + (body && body.error));
+        }
+      });
+      // Lua's callback proves that it accepted the request; the receipt proves ui.js then completed
+      // WebCrypto and the `secure_transport_packet` NUI callback. Only both together advance the
+      // chunk loop, providing real bounded backpressure instead of a misleading enqueue ACK.
+      await Promise.all([callbackResult, receipt.promise]);
+    } catch (error) {
+      receipt.cancel();
+      throw error;
+    }
   }
 
   async function uploadEvidenceBlob(captureId, blob) {
@@ -1070,7 +1264,8 @@
       // This segment just got used (and may now be well past EVIDENCE_BUFFER_MS long, since
       // rotation was frozen for the whole capture) - rotate immediately so the next capture starts
       // from a fresh, short segment instead of an already-stale, oversized one.
-      rotateEvidenceSegment();
+      if (gameplayProofEnabled) rotateEvidenceSegment();
+      else stopEvidenceRecorder();
     }
   }
 
@@ -1079,11 +1274,21 @@
       evidenceLog('capture skipped; gameplay proof disabled');
       return Promise.resolve(false);
     }
-    if (evidenceCaptureInFlight) return evidenceCaptureInFlight;
-    evidenceCaptureInFlight = uploadEvidence(captureId)
+    if (evidenceCaptureInFlight) {
+      if (captureId === evidenceCaptureId) return evidenceCaptureInFlight;
+      evidenceLog('capture rejected; another capture is already in flight', evidenceCaptureId);
+      return Promise.resolve(false);
+    }
+    evidenceCaptureId = captureId;
+    const operation = uploadEvidence(captureId)
       .then(() => log('evidence capture uploaded:', captureId))
-      .catch((err) => console.error('[Wails] evidence capture failed:', err))
-      .finally(() => { evidenceCaptureInFlight = null; });
+      .catch((err) => console.error('[Wails] evidence capture failed:', err));
+    evidenceCaptureInFlight = operation.finally(() => {
+      if (evidenceCaptureInFlight) {
+        evidenceCaptureInFlight = null;
+        evidenceCaptureId = null;
+      }
+    });
     return evidenceCaptureInFlight;
   }
 
@@ -1421,8 +1626,7 @@
         break;
       case 'gameplay_proof_config':
         if (typeof data.enabled === 'boolean') {
-          gameplayProofEnabled = data.enabled;
-          if (!gameplayProofEnabled) evidenceLog('gameplay proof disabled; evidence uploads blocked');
+          applyGameplayProofSetting(data.enabled);
         }
         break;
       default:

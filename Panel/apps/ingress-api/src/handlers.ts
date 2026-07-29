@@ -31,14 +31,15 @@ export function livePlayersKey(licenseId: string): string {
 
 const identifierSchema = z.object({
   type: z.enum(["STEAM", "DISCORD", "LICENSE", "LICENSE2", "FIVEM", "HWID", "IP", "XBL", "LIVE", "OTHER"]),
-  value: z.string(),
-});
+  value: z.string().min(1).max(512),
+}).strict();
 
 export type HandlerResult = { ok: true; data?: unknown } | { ok: false; error: string };
 
-/** Unsupported message types and schema errors are legitimate during a rolling deploy when a
- * newer resource reaches an older ingress image. Permanent bans require a stronger, unambiguous
- * signal; malformed JSON is handled separately in ws.ts. */
+/** Handler-level schema errors are legitimate during a rolling deploy when a newer resource
+ * reaches an older ingress image, so none currently trigger a permanent license ban. The
+ * transport shell in ws.ts is separate: malformed JSON/envelopes close the authenticated socket
+ * fail-closed, while only syntax-invalid JSON retains the explicit anti-crack blacklist. */
 export const TAMPER_ERROR_CODES = new Set<string>();
 
 export function isTamperError(errorCode: string): boolean {
@@ -48,7 +49,7 @@ export function isTamperError(errorCode: string): boolean {
 /**
  * Single choke point for permanently blacklisting a license over an anti-crack trigger — called
  * both by the client's own self-report (handleBlacklist below) and by ws.ts's server-side
- * detections (malformed frame, session-token replay, IP mismatch). Kept
+ * detections (for example, a syntax-invalid authenticated frame). Kept
  * here rather than duplicated per call site so every trigger produces the identical DB write and
  * log line.
  */
@@ -67,10 +68,10 @@ export async function blacklistLicense(licenseId: string, reason: string): Promi
 
 const heartbeatSchema = z.object({
   isOnline: z.boolean(),
-  playerCount: z.number().int().min(0),
-  maxSlots: z.number().int().min(1),
-  version: z.string(),
-});
+  playerCount: z.number().int().min(0).max(4096),
+  maxSlots: z.number().int().min(1).max(4096),
+  version: z.string().min(1).max(64),
+}).strict();
 
 export async function handleHeartbeat(license: License, payload: unknown): Promise<HandlerResult> {
   const parsed = heartbeatSchema.safeParse(payload);
@@ -87,9 +88,12 @@ export async function handleHeartbeat(license: License, payload: unknown): Promi
 }
 
 const healthReportSchema = z.object({
-  version: z.string().min(1),
-  checks: z.record(z.string(), z.boolean()),
-});
+  version: z.string().min(1).max(64),
+  checks: z.record(
+    z.string().min(1).max(64).regex(/^[A-Za-z0-9_.:-]+$/),
+    z.boolean()
+  ).refine((checks) => Object.keys(checks).length <= 128),
+}).strict();
 
 /**
  * Server-side self-check telemetry (Wails/CLAUDE.md's invoker/anti-tamper hardening reporting
@@ -117,13 +121,15 @@ export async function handleHealthReport(license: License, payload: unknown): Pr
 }
 
 const playerUpsertSchema = z.object({
-  playerLicense: z.string().min(1),
-  playerName: z.string().min(1),
-  identifiers: z.array(identifierSchema),
+  playerLicense: z.string().min(1).max(256),
+  playerName: z.string().min(1).max(128),
+  identifiers: z.array(identifierSchema).min(1).max(32),
   // Accepted during rolling upgrades from older resources, but never trusted for accounting.
-  playTimeMinutes: z.number().int().min(0).optional(),
-});
-const playersBatchSchema = z.object({ players: z.array(playerUpsertSchema).max(200) });
+  playTimeMinutes: z.number().int().min(0).max(100_000_000).optional(),
+}).strict();
+const playersBatchSchema = z.object({
+  players: z.array(playerUpsertSchema).max(32),
+}).strict();
 
 function isClientFingerprint(value: string): boolean {
   return /^(?:fid|sid|sid2):[0-9a-f]{64}$/.test(value);
@@ -286,21 +292,33 @@ export async function handlePlayers(license: License, payload: unknown): Promise
 }
 
 const livePlayerSchema = z.object({
-  id: z.number().int(),
-  license: z.string().min(1),
-  name: z.string().min(1),
-  ping: z.number().int().min(0),
-  health: z.number().min(0),
-  armor: z.number().min(0),
-  heading: z.number(),
-  position: z.object({ x: z.number(), y: z.number(), z: z.number() }),
+  id: z.number().int().min(1).max(65_535),
+  license: z.string().min(1).max(256),
+  name: z.string().min(1).max(128),
+  connectionEpoch: z.number().int().min(1).max(Number.MAX_SAFE_INTEGER),
+  resourceBootId: z.string().regex(/^[a-f0-9]{64}$/),
+  ping: z.number().int().min(0).max(60_000),
+  health: z.number().finite().min(0).max(10_000),
+  armor: z.number().finite().min(0).max(10_000),
+  heading: z.number().finite().min(-3_600).max(3_600),
+  position: z.object({
+    x: z.number().finite().min(-100_000).max(100_000),
+    y: z.number().finite().min(-100_000).max(100_000),
+    z: z.number().finite().min(-100_000).max(100_000),
+  }).strict(),
   status: z.enum(["ON_FOOT", "IN_VEHICLE", "SWIMMING", "DEAD"]),
-  speed: z.number().optional(),
-  weapon: z.string().optional(),
-  ammo: z.number().optional(),
-  vehicle: z.object({ model: z.string().optional(), speed: z.number().optional(), health: z.number().optional() }).optional(),
-});
-const playerStateBatchSchema = z.object({ players: z.array(livePlayerSchema).max(512) });
+  speed: z.number().finite().min(0).max(10_000).optional(),
+  weapon: z.string().max(128).optional(),
+  ammo: z.number().int().min(0).max(2_147_483_647).optional(),
+  vehicle: z.object({
+    model: z.string().max(128).optional(),
+    speed: z.number().finite().min(0).max(10_000).optional(),
+    health: z.number().finite().min(-10_000).max(100_000).optional(),
+  }).strict().optional(),
+}).strict();
+const playerStateBatchSchema = z.object({
+  players: z.array(livePlayerSchema).max(512),
+}).strict();
 
 async function openPlayerSession(
   license: License,
@@ -448,20 +466,20 @@ export async function handlePlayerState(license: License, payload: unknown): Pro
 }
 
 const reportBanSchema = z.object({
-  playerLicense: z.string().min(1),
-  playerName: z.string().min(1),
-  identifiers: z.array(identifierSchema),
+  playerLicense: z.string().min(1).max(256),
+  playerName: z.string().min(1).max(128),
+  identifiers: z.array(identifierSchema).min(1).max(32),
   // New resources send the enforcement receipt separately so e.g. BanIpAddress=false can omit
   // IP without losing that identifier from the player's historical profile. Older resources
   // fall back to the full identifier list during a rolling upgrade.
-  banIdentifiers: z.array(identifierSchema).optional(),
-  reason: z.string().min(1),
-  detectionType: z.string().min(1),
-  evidenceUrl: z.string().url().optional(),
+  banIdentifiers: z.array(identifierSchema).min(1).max(32).optional(),
+  reason: z.string().min(1).max(512),
+  detectionType: z.string().min(1).max(128),
+  evidenceUrl: z.string().url().max(2_048).optional(),
   ruleVersion: z.string().trim().min(1).max(64).optional(),
   evidenceHash: z.string().regex(/^[a-f0-9]{64}$/i).optional(),
-  expiresAtUnix: z.number().int().positive().optional(),
-});
+  expiresAtUnix: z.number().int().positive().max(4_102_444_800).optional(),
+}).strict();
 
 export async function handleBan(license: License, payload: unknown): Promise<HandlerResult> {
   const parsed = reportBanSchema.safeParse(payload);
@@ -568,11 +586,13 @@ export async function handleGetBans(license: License): Promise<HandlerResult> {
 
 const logEntrySchema = z.object({
   severity: z.enum(["info", "warning", "detection", "critical"]),
-  category: z.string().min(1),
-  message: z.string().min(1),
-  playerName: z.string().optional(),
-});
-const logsBatchSchema = z.object({ logs: z.array(logEntrySchema).max(200) });
+  category: z.string().min(1).max(100),
+  message: z.string().min(1).max(2_048),
+  playerName: z.string().max(128).optional(),
+}).strict();
+const logsBatchSchema = z.object({
+  logs: z.array(logEntrySchema).max(200),
+}).strict();
 
 export async function handleLogs(license: License, payload: unknown): Promise<HandlerResult> {
   const parsed = logsBatchSchema.safeParse(payload);
@@ -587,16 +607,38 @@ export async function handleLogs(license: License, payload: unknown): Promise<Ha
   return { ok: true };
 }
 
+const base64EnvelopeField = z.string().regex(/^[A-Za-z0-9+/]*={0,2}$/);
 const devLogsSchema = z.object({
-  encryptedKey: z.string().min(1),
-  iv: z.string().min(1),
-  ciphertext: z.string().min(1),
-  authTag: z.string().min(1),
-  severityCounts: z.record(z.string(), z.number().int().min(0)),
-  entryCount: z.number().int().min(1),
+  encryptedKey: base64EnvelopeField.min(1).max(4_096),
+  iv: base64EnvelopeField.min(1).max(64),
+  ciphertext: base64EnvelopeField.min(1).max(480_000),
+  authTag: base64EnvelopeField.min(1).max(64),
+  severityCounts: z.record(
+    z.string().min(1).max(32).regex(/^[A-Za-z0-9_.:-]+$/),
+    z.number().int().min(0).max(200)
+  ).refine((counts) => Object.keys(counts).length <= 16),
+  entryCount: z.number().int().min(1).max(200),
   scope: z.enum(["SERVER", "PLAYER"]).optional().default("SERVER"),
   playerLicense: z.string().min(1).max(256).optional(),
   playerName: z.string().min(1).max(128).optional(),
+}).strict().superRefine((value, context) => {
+  const severityTotal = Object.values(value.severityCounts)
+    .reduce((total, count) => total + count, 0);
+  if (severityTotal !== value.entryCount) {
+    context.addIssue({
+      code: "custom",
+      path: ["severityCounts"],
+      message: "severity counts must equal entryCount",
+    });
+  }
+  const hasPlayerIdentity = Boolean(value.playerLicense && value.playerName);
+  if ((value.scope === "PLAYER") !== hasPlayerIdentity) {
+    context.addIssue({
+      code: "custom",
+      path: ["scope"],
+      message: "player identity must be present exactly for PLAYER scope",
+    });
+  }
 });
 
 /**
@@ -643,7 +685,9 @@ export async function handleDevLogs(license: License, payload: unknown): Promise
   return { ok: true };
 }
 
-const blacklistSchema = z.object({ reason: z.string().min(1).max(200) });
+const blacklistSchema = z.object({
+  reason: z.string().min(1).max(200),
+}).strict();
 
 /**
  * Anti-crack trigger: the FiveM server resource calls this when it detects tampering with
@@ -658,11 +702,13 @@ export async function handleBlacklist(license: License, payload: unknown): Promi
   const parsed = blacklistSchema.safeParse(payload);
   if (!parsed.success) return { ok: false, error: "invalid_body" };
 
-  await blacklistUnlessAdminOwned(license, parsed.data.reason);
-  return { ok: true };
+  const antiCrackEnforced = await blacklistUnlessAdminOwned(license, parsed.data.reason);
+  return { ok: true, data: { antiCrackEnforced } };
 }
 
-const getUpdateSchema = z.object({ currentVersion: z.string().min(1) });
+const getUpdateSchema = z.object({
+  currentVersion: z.string().min(1).max(64),
+}).strict();
 
 /**
  * Auto-updater (Batch 3 #7): the FiveM client reports its own version (read from
@@ -710,11 +756,11 @@ export async function handleGetUpdate(license: License, payload: unknown): Promi
 const reportIntegrityFileSchema = z.object({
   path: z.string().min(1).max(200),
   content: z.string().max(2_000_000),
-});
+}).strict();
 const reportIntegritySchema = z.object({
-  version: z.string().min(1).max(50),
+  version: z.string().min(1).max(64),
   files: z.array(reportIntegrityFileSchema).min(1).max(10),
-});
+}).strict();
 
 const LEGACY_REQUIRED_INTEGRITY_PATHS = [
   "fxmanifest.lua",
@@ -741,7 +787,10 @@ const TRANSPORT_V2_REQUIRED_INTEGRITY_PATHS = [
  * bypass this - the exemption is decided entirely server-side, from data the client never sees or
  * controls. Every OTHER license (i.e. every real customer) is still blacklisted exactly as before.
  */
-async function blacklistUnlessAdminOwned(license: License, reason: string): Promise<void> {
+async function exemptIntegrityForAdminOwned(
+  license: License,
+  reason: string
+): Promise<boolean> {
   const owner = await db.user.findUnique({ where: { id: license.ownerId }, select: { isAdmin: true } });
   if (owner?.isAdmin) {
     console.warn(`[anti-crack] integrity mismatch on admin-owned license ${license.id} (not blacklisted, dev testing assumed): ${reason}`);
@@ -750,9 +799,42 @@ async function blacklistUnlessAdminOwned(license: License, reason: string): Prom
       reason,
       detectedAt: new Date().toISOString(),
     });
-    return;
+    return true;
   }
+  return false;
+}
+
+async function blacklistUnlessAdminOwned(license: License, reason: string): Promise<boolean> {
+  if (await exemptIntegrityForAdminOwned(license, reason)) return false;
   await blacklistLicense(license.id, reason);
+  return true;
+}
+
+async function unavailableIntegrityReferenceVerdict(
+  license: License,
+  verdict: "REFERENCE_MISSING" | "UPDATE_REQUIRED",
+  reason: string,
+  requiredVersion?: string
+): Promise<HandlerResult> {
+  if (await exemptIntegrityForAdminOwned(license, reason)) {
+    return {
+      ok: true,
+      data: {
+        verified: false,
+        antiCrackEnforced: false,
+        integrityVerdict: "ADMIN_EXEMPTED",
+      },
+    };
+  }
+  return {
+    ok: true,
+    data: {
+      verified: false,
+      antiCrackEnforced: false,
+      integrityVerdict: verdict,
+      ...(requiredVersion ? { requiredVersion } : {}),
+    },
+  };
 }
 
 /**
@@ -760,40 +842,67 @@ async function blacklistUnlessAdminOwned(license: License, reason: string): Prom
  * files (manifest, server/client core, ingress, and ui.js - which also contains the browser-side
  * secure-transport runtime, see AGENTS.md) at boot; compared here
  * directly against VersionBundle.files, the same signed reference the auto-updater already
- * stores for that exact version — no new table, no signature re-verification needed since the
- * comparison is against our own DB, not client-supplied trust. No VersionBundle for the reported
- * version yet (e.g. first-ever release before a bundle was uploaded) -> skip, never blacklist on
- * missing reference data.
+ * stores for the latest active bundled version. Missing reference data and known older releases
+ * close the protection gate without a false blacklist; only a real byte mismatch (or a fabricated
+ * version while a valid reference exists) becomes an anti-crack verdict.
  */
 export async function handleReportIntegrity(license: License, payload: unknown): Promise<HandlerResult> {
   const parsed = reportIntegritySchema.safeParse(payload);
   if (!parsed.success) return { ok: false, error: "invalid_body" };
 
-  const version = await db.version.findUnique({
-    where: { version: parsed.data.version },
+  // One DB snapshot determines both "is this a known release?" and the only reference currently
+  // accepted for protection. Looking up the client-reported row alone lets an attacker pin itself
+  // to any known legacy/bundleless version and select a weaker path allow-list.
+  const versions = await db.version.findMany({
     include: { bundle: true },
   });
-  // A real client only ever reports a version string that was actually shipped (fxmanifest.lua's
-  // version field, read via GetResourceMetadata - see AGENTS.md). A version with no matching
-  // Version row at all isn't "an old pre-bundle release" (the legitimate reason to skip below) -
-  // it's fabricated, and a cracked client reporting one is the whole bypass this check exists to
-  // catch: previously *any* unmatched version string (including a made-up one) silently skipped
-  // the check forever, so a compromised client just had to lie about its version to never be
-  // checked again.
-  if (!version) {
-    await blacklistUnlessAdminOwned(license, `integrity check failed: unknown version "${parsed.data.version}"`);
-    return { ok: true, data: { verified: false } };
+  const latestReference = latestWailsVersion(
+    versions.filter((candidate) => candidate.isActive && candidate.bundle)
+  );
+  if (!latestReference?.bundle) {
+    return unavailableIntegrityReferenceVerdict(
+      license,
+      "REFERENCE_MISSING",
+      "integrity reference missing: no active bundled release"
+    );
   }
-  if (!version.bundle) return { ok: true, data: { verified: null } };
 
-  // Transport v2 (0.2.0+) adds two runtime files to the trust boundary. Keep the legacy set for
-  // already deployed 0.1.x resources so the ingress rollout cannot falsely blacklist them.
+  const version = versions.find((candidate) => candidate.version === parsed.data.version);
+  // A real client only ever reports a version string that was actually shipped (fxmanifest.lua's
+  // version field, read via GetResourceMetadata - see AGENTS.md). Once a valid current reference
+  // exists, a version with no matching Version row at all is fabricated and remains a real
+  // anti-crack signal.
+  if (!version) {
+    const antiCrackEnforced = await blacklistUnlessAdminOwned(
+      license,
+      `integrity check failed: unknown version "${parsed.data.version}"`
+    );
+    return {
+      ok: true,
+      data: {
+        verified: false,
+        antiCrackEnforced,
+        integrityVerdict: antiCrackEnforced ? "BLACKLISTED" : "ADMIN_EXEMPTED",
+      },
+    };
+  }
+  if (version.version !== latestReference.version) {
+    return unavailableIntegrityReferenceVerdict(
+      license,
+      "UPDATE_REQUIRED",
+      `integrity check requires current release ${latestReference.version}, reported ${version.version}`,
+      latestReference.version
+    );
+  }
+
+  // Path selection comes from the server-selected current reference, never from a client-chosen
+  // legacy version string.
   const requiredIntegrityPaths: readonly string[] =
-    compareWailsVersions(parsed.data.version, "0.2.0") >= 0
+    compareWailsVersions(latestReference.version, "0.2.0") >= 0
       ? TRANSPORT_V2_REQUIRED_INTEGRITY_PATHS
       : LEGACY_REQUIRED_INTEGRITY_PATHS;
 
-  const reference = version.bundle.files as Array<{ path: string; contentBase64: string }>;
+  const reference = latestReference.bundle.files as Array<{ path: string; contentBase64: string }>;
   const referenceByPath = new Map(reference.map((f) => [f.path, f.contentBase64]));
   const reportedByPath = new Map<string, string[]>();
   for (const file of parsed.data.files) {
@@ -825,23 +934,40 @@ export async function handleReportIntegrity(license: License, payload: unknown):
   }
 
   if (mismatches.length > 0) {
-    await blacklistUnlessAdminOwned(license, `integrity check failed: ${mismatches.join(", ")}`);
-    return { ok: true, data: { verified: false } };
+    const antiCrackEnforced = await blacklistUnlessAdminOwned(
+      license,
+      `integrity check failed: ${mismatches.join(", ")}`
+    );
+    return {
+      ok: true,
+      data: {
+        verified: false,
+        antiCrackEnforced,
+        integrityVerdict: antiCrackEnforced ? "BLACKLISTED" : "ADMIN_EXEMPTED",
+      },
+    };
   }
-  return { ok: true, data: { verified: true } };
+  return {
+    ok: true,
+    data: {
+      verified: true,
+      antiCrackEnforced: false,
+      integrityVerdict: "VERIFIED",
+    },
+  };
 }
 
 const nativeWatchChangeSchema = z.object({
   native: z.string().min(1).max(64),
-  from: z.union([z.boolean(), z.number(), z.string()]).nullable().optional(),
-  to: z.union([z.boolean(), z.number(), z.string()]),
+  from: z.union([z.boolean(), z.number().finite(), z.string().max(512)]).nullable().optional(),
+  to: z.union([z.boolean(), z.number().finite(), z.string().max(512)]),
   mismatch: z.boolean().optional(),
-  mismatchDurationMs: z.number().optional(),
-});
+  mismatchDurationMs: z.number().finite().min(0).max(86_400_000).optional(),
+}).strict();
 const nativeWatchSchema = z.object({
-  serverId: z.number().int(),
+  serverId: z.number().int().min(1).max(65_535),
   changes: z.array(nativeWatchChangeSchema).max(50),
-});
+}).strict();
 
 /**
  * Wails-staff-only diagnostic feature (native value watcher, see apps/server/src/routes/admin.ts's
@@ -863,11 +989,50 @@ export async function handleNativeWatch(license: License, payload: unknown): Pro
   return { ok: true };
 }
 
-const webrtcClientEventSchema = z.object({
-  eventType: z.enum(["answer", "ice_candidate", "stream_started", "stream_stopped"]),
-  streamId: z.string().min(1),
-  data: z.record(z.string(), z.unknown()),
-});
+const streamIdSchema = z.string().min(1).max(128);
+const rtcAnswerSchema = z.object({
+  type: z.literal("answer"),
+  sdp: z.string().min(1).max(96 * 1024),
+}).strict();
+const rtcCandidateSchema = z.object({
+  candidate: z.string().min(1).max(16_384),
+  sdpMid: z.string().max(256).nullable().optional(),
+  sdpMLineIndex: z.number().int().min(0).max(65_535).nullable().optional(),
+  usernameFragment: z.string().max(256).nullable().optional(),
+}).strict();
+const webrtcClientEventSchema = z.discriminatedUnion("eventType", [
+  z.object({
+    eventType: z.literal("answer"),
+    streamId: streamIdSchema,
+    data: z.object({ streamId: streamIdSchema, answer: rtcAnswerSchema }).strict(),
+  }).strict(),
+  z.object({
+    eventType: z.literal("ice_candidate"),
+    streamId: streamIdSchema,
+    data: z.object({ streamId: streamIdSchema, candidate: rtcCandidateSchema }).strict(),
+  }).strict(),
+  z.object({
+    eventType: z.literal("stream_started"),
+    streamId: streamIdSchema,
+    data: z.object({ streamId: streamIdSchema }).strict(),
+  }).strict(),
+  z.object({
+    eventType: z.literal("stream_stopped"),
+    streamId: streamIdSchema,
+    data: z.object({
+      streamId: streamIdSchema,
+      reason: z.string().min(1).max(256).optional(),
+    }).strict(),
+  }).strict(),
+  z.object({
+    eventType: z.literal("stream_error"),
+    streamId: streamIdSchema,
+    data: z.object({
+      streamId: streamIdSchema,
+      error: z.string().min(1).max(512),
+    }).strict(),
+  }).strict(),
+]).refine((value) => value.streamId === value.data.streamId);
 
 /**
  * FiveM -> browser leg of WebRTC signaling (the FiveM client answering a spectate request).
@@ -879,12 +1044,9 @@ export async function handleWebrtcClientEvent(license: License, payload: unknown
   const parsed = webrtcClientEventSchema.safeParse(payload);
   if (!parsed.success) return { ok: false, error: "invalid_body" };
 
-  // publishLicenseEvent's envelope `type` is a trusted param here (built from the validated
-  // eventType, never from client input directly), so it can't be forged. `parsed.data.data` is
-  // fully client-controlled (z.record(z.string(), z.unknown())) — it's spread FIRST and the
-  // trusted `streamId` spread LAST, so the client can't override the one routing field that
-  // lives inside `data`. Neither routing field (envelope `type` nor `data.streamId`) is
-  // client-forgeable; the client blob is only ever read for the matching webrtc type.
+  // publishLicenseEvent's envelope `type` is built from the validated discriminant. Every
+  // event-specific `data` object is strict and the trusted outer `streamId` is spread last, so
+  // neither routing field can be forged or shadowed by an unexpected client property.
   publishLicenseEvent(license.id, `webrtc:${parsed.data.eventType}`, {
     ...parsed.data.data,
     streamId: parsed.data.streamId,
@@ -893,12 +1055,15 @@ export async function handleWebrtcClientEvent(license: License, payload: unknown
 }
 
 const heartbeatWebrtcProbeRequestSchema = z.object({
-  playerId: z.number().int().positive(),
+  playerId: z.number().int().min(1).max(65_535),
+  playerLicense: z.string().min(1).max(256),
+  connectionEpoch: z.number().int().min(1).max(Number.MAX_SAFE_INTEGER),
+  resourceBootId: z.string().regex(/^[a-f0-9]{64}$/),
   // Generated by the FXServer and later matched there again before a connected signal can count.
   // This is a correlation value, not a credential, but a bounded opaque shape keeps Redis/WS
   // payloads from becoming an arbitrary-size relay.
   probeId: z.string().min(12).max(128),
-});
+}).strict();
 
 /**
  * Server-owned request to start one short WebRTC liveness probe after a confirmed heartbeat miss.
@@ -922,13 +1087,12 @@ export async function handleHeartbeatWebrtcProbeRequest(license: License, payloa
 
 const EVIDENCE_STORAGE_DIR = path.resolve(process.env.EVIDENCE_STORAGE_DIR ?? path.join(process.cwd(), "data", "evidence"));
 const EVIDENCE_PANEL_API_URL = (process.env.PANEL_API_URL ?? "http://localhost:3001").replace(/\/$/, "");
-const EVIDENCE_MAX_BYTES = 8 * 1024 * 1024;
+const EVIDENCE_MAX_BYTES = 1024 * 1024;
 const EVIDENCE_CAPTURE_ID = EVIDENCE_CAPTURE_ID_REGEX;
 const EVIDENCE_BASE64 = /^[A-Za-z0-9+/]*={0,2}$/;
 const EVIDENCE_FILES = new Set<string>(EVIDENCE_FILE_NAMES);
-// No aggregate cap existed before — a single ban wave hitting many players at once could spawn
-// unbounded concurrent up-to-8MB captures for one license. Small enough to bound worst-case disk/
-// memory use, generous enough that legitimate simultaneous bans (rare) aren't rejected.
+// A single ban wave must not spawn an unbounded number of concurrent 1 MiB captures for one
+// license. This cap bounds aggregate disk/memory pressure while still allowing a short burst.
 const EVIDENCE_MAX_CONCURRENT_PER_LICENSE = 10;
 const execFileAsync = promisify(execFile);
 
@@ -987,13 +1151,13 @@ function evidenceKey(licenseId: string, captureId: string): string {
 
 const evidenceStartSchema = z.object({
   captureId: z.string().regex(EVIDENCE_CAPTURE_ID),
-  playerId: z.number().int().nonnegative(),
+  playerId: z.number().int().min(1).max(65_535),
   playerName: z.string().min(1).max(128),
   playerLicense: z.string().min(1).max(256),
   detectionType: z.string().min(1).max(128),
   reason: z.string().min(1).max(512),
   mimeType: z.string().min(1).max(64),
-});
+}).strict();
 
 /** Counts captures currently tracked for this license (evidenceUploads keys are `${licenseId}:${captureId}`). */
 function countActiveCaptures(licenseId: string): number {
@@ -1016,25 +1180,46 @@ export async function handleEvidenceStart(license: License, payload: unknown): P
   }
 
   const directory = path.join(EVIDENCE_STORAGE_DIR, license.id, parsed.data.captureId);
-  await mkdir(directory, { recursive: true });
+  await mkdir(path.dirname(directory), { recursive: true });
+  try {
+    // Atomic, cross-process collision guard. `recursive: true` would silently reopen a completed
+    // capture directory and let a reused id overwrite its partial file while an old screenshot
+    // task or cleanup timer still references the same path.
+    await mkdir(directory);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "EEXIST") {
+      return { ok: false, error: "capture_exists" };
+    }
+    throw error;
+  }
   const clipPartPath = path.join(directory, "clip.webm.part");
-  await writeFile(clipPartPath, Buffer.alloc(0));
+  try {
+    await writeFile(clipPartPath, Buffer.alloc(0), { flag: "wx" });
+  } catch (error) {
+    await rm(directory, { recursive: true, force: true }).catch(() => {});
+    throw error;
+  }
 
-  evidenceUploads.set(key, {
+  const capture: PendingEvidenceUpload = {
     directory,
     clipPartPath,
     nextChunk: 0,
     bytes: 0,
     writeChain: Promise.resolve(),
     metadata: { ...parsed.data, startedAt: new Date().toISOString() },
-  });
+  };
+  evidenceUploads.set(key, capture);
   // Abandoned capture (client crash, dropped connection, the finalize/give-up timeout race) must
   // not leak disk space forever — this previously only cleared the in-memory bookkeeping entry
   // and left the directory + partial clip file on disk permanently. `force: true` makes this a
   // no-op if the directory was already removed by a (hypothetically) successful finalize that
   // raced this same timeout.
   const cleanupTimer = setTimeout(() => {
-    if (!evidenceUploads.delete(key)) return;
+    // Capture ids are server-generated and should be unique, but bind cleanup to this exact
+    // object anyway: a delayed timer from a finalized capture must never delete a newer upload
+    // that reused the same key.
+    if (evidenceUploads.get(key) !== capture) return;
+    evidenceUploads.delete(key);
     rm(directory, { recursive: true, force: true }).catch((err) => {
       console.error(`Failed to clean up abandoned evidence capture ${key}`, err);
     });
@@ -1051,7 +1236,7 @@ const evidenceChunkSchema = z.object({
   // base64-encodes to ~2732 chars max, chosen to stay well under FXServer's reliable-network-
   // event size ceiling once wrapped in the encrypted transport frame.
   chunkBase64: z.string().min(1).max(4_000).regex(EVIDENCE_BASE64),
-});
+}).strict();
 
 export async function handleEvidenceChunk(license: License, payload: unknown): Promise<HandlerResult> {
   const parsed = evidenceChunkSchema.safeParse(payload);
@@ -1072,7 +1257,10 @@ export async function handleEvidenceChunk(license: License, payload: unknown): P
   try {
     await capture.writeChain;
   } catch {
-    evidenceUploads.delete(key);
+    if (evidenceUploads.get(key) === capture) {
+      evidenceUploads.delete(key);
+      await rm(capture.directory, { recursive: true, force: true }).catch(() => {});
+    }
     return { ok: false, error: "evidence_write_failed" };
   }
   return { ok: true };
@@ -1080,10 +1268,9 @@ export async function handleEvidenceChunk(license: License, payload: unknown): P
 
 const evidenceFinalizeSchema = z.object({
   captureId: z.string().regex(EVIDENCE_CAPTURE_ID),
-  // 8MB EVIDENCE_MAX_BYTES / 2KB chunks = 4096 max (see evidenceChunkSchema's comment); 4200
-  // leaves a small margin, matching server.lua's totalChunks gate.
-  totalChunks: z.number().int().min(0).max(4200),
-});
+  // One MiB / 2KiB chunks = 512. Keep this aligned with the client and FXServer gates.
+  totalChunks: z.number().int().min(0).max(512),
+}).strict();
 
 /** Derives the ban-detail thumbnail from the clip's own first frame instead of the client
  *  capturing and uploading a separate screenshot. Deliberately best-effort and never awaited by
@@ -1163,9 +1350,12 @@ export async function handleEvidenceFinalize(license: License, payload: unknown)
       },
     };
   } catch {
+    if (evidenceUploads.get(key) === capture) {
+      await rm(capture.directory, { recursive: true, force: true }).catch(() => {});
+    }
     return { ok: false, error: "evidence_finalize_failed" };
   } finally {
-    evidenceUploads.delete(key);
+    if (evidenceUploads.get(key) === capture) evidenceUploads.delete(key);
   }
 }
 

@@ -82,13 +82,24 @@ export default function MultistreamPage() {
             <StreamViewer
               licenseId={params.serverId}
               playerId={selectedPlayers[0].id}
+              playerLicense={selectedPlayers[0].license}
+              connectionEpoch={selectedPlayers[0].connectionEpoch}
+              resourceBootId={selectedPlayers[0].resourceBootId}
               playerName={selectedPlayers[0].name}
               large
             />
           ) : (
             <div className={streamGridClassName(selectedPlayers.length)}>
               {selectedPlayers.map((player) => (
-                <StreamViewer key={player.id} licenseId={params.serverId} playerId={player.id} playerName={player.name} />
+                <StreamViewer
+                  key={`${player.id}:${player.connectionEpoch}:${player.resourceBootId}`}
+                  licenseId={params.serverId}
+                  playerId={player.id}
+                  playerLicense={player.license}
+                  connectionEpoch={player.connectionEpoch}
+                  resourceBootId={player.resourceBootId}
+                  playerName={player.name}
+                />
               ))}
             </div>
           )}

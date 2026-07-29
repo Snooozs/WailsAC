@@ -6,10 +6,76 @@ import {
   sign as edSign,
   verify as edVerify,
 } from "node:crypto";
+import { isIP } from "node:net";
 import { promisify } from "node:util";
 import { hash as argon2Hash, verify as argon2Verify } from "@node-rs/argon2";
 
 const scrypt = promisify(scryptCallback);
+
+function expandCanonicalIpv6(address: string): number[] | null {
+  const halves = address.split("::");
+  if (halves.length > 2) return null;
+
+  const left = halves[0] ? halves[0].split(":") : [];
+  const right = halves.length === 2 && halves[1] ? halves[1].split(":") : [];
+  const missing = 8 - left.length - right.length;
+  if (missing < 0 || (halves.length === 1 && missing !== 0)) return null;
+
+  const groups = [
+    ...left,
+    ...Array.from({ length: missing }, () => "0"),
+    ...right,
+  ].map((group) => Number.parseInt(group, 16));
+  return groups.length === 8 && groups.every((group) => Number.isInteger(group))
+    ? groups
+    : null;
+}
+
+function mappedIpv4FromCanonicalIpv6(address: string): string | null {
+  const groups = expandCanonicalIpv6(address);
+  if (
+    !groups
+    || groups.slice(0, 5).some((group) => group !== 0)
+    || groups[5] !== 0xffff
+  ) {
+    return null;
+  }
+
+  return [
+    groups[6]! >>> 8,
+    groups[6]! & 0xff,
+    groups[7]! >>> 8,
+    groups[7]! & 0xff,
+  ].join(".");
+}
+
+/**
+ * Validates and canonicalizes a bare IPv4/IPv6 address (never a host, CIDR, zone id, or
+ * host:port). Node's `isIP` is the validation authority; URL's IPv6 serializer then supplies one
+ * lowercase/compressed representation so semantically identical database pins compare exactly.
+ * IPv4-mapped IPv6 and the two loopback spellings collapse to their IPv4 form as well.
+ */
+export function canonicalizeIpAddress(value: string): string | null {
+  const input = value.trim();
+  const family = isIP(input);
+  if (family === 4) {
+    // isIP already rejects ambiguous legacy spellings such as 010.0.0.1.
+    return input.split(".").map((part) => String(Number(part))).join(".");
+  }
+  if (family !== 6) return null;
+
+  let canonical: string;
+  try {
+    const hostname = new URL(`http://[${input}]/`).hostname;
+    canonical = hostname.slice(1, -1).toLowerCase();
+  } catch {
+    return null;
+  }
+
+  const mappedIpv4 = mappedIpv4FromCanonicalIpv6(canonical);
+  if (mappedIpv4) return mappedIpv4;
+  return canonical === "::1" ? "127.0.0.1" : canonical;
+}
 
 /**
  * Password hashing for better-auth's custom `password.hash`/`password.verify` config

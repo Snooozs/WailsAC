@@ -23,6 +23,7 @@ export type License = {
   isBanned: boolean;
   banReason: string | null;
   gameplayProofEnabled: boolean;
+  policyRevision: number;
   createdAt: string;
 };
 
@@ -66,6 +67,13 @@ export type LivePlayerState = {
   id: number; // FXServer server-side player id — stable for the connection's lifetime only,
   // not a persistent identity (use `license` to cross-link to the historical Player record).
   license: string;
+  // Server-issued per-connection generation. Every downstream action must bind this together
+  // with `id` and `license`, otherwise a delayed command can hit a different player after FiveM
+  // reuses the numeric source id.
+  connectionEpoch: number;
+  // Per-resource-start nonce. connectionEpoch restarts with the resource, so the complete
+  // downstream identity is (id, license, connectionEpoch, resourceBootId).
+  resourceBootId: string;
   name: string;
   ping: number;
   health: number; // normalized 0-100
@@ -405,6 +413,16 @@ export type RuntimeLicenseSettings = {
   IgnoredScripts: string[];
 };
 
+/** One indivisible, versioned runtime-policy snapshot. Partial updates are deliberately not part
+ * of this contract: a reconnect, delayed Redis notification, or reconciliation request always
+ * yields all three policy components from the same committed License row. */
+export type LicensePolicySnapshot = {
+  policyRevision: number;
+  configuration: LicenseConfiguration;
+  runtimeSettings: RuntimeLicenseSettings;
+  gameplayProofEnabled: boolean;
+};
+
 export const RUNTIME_LICENSE_SETTINGS_DEFAULTS: Readonly<RuntimeLicenseSettings> = Object.freeze({
   EnableBans: true,
   DisableBypassesForAdmins: false,
@@ -466,6 +484,38 @@ export function toRuntimeLicenseSettings(settings: unknown): RuntimeLicenseSetti
   return result as RuntimeLicenseSettings;
 }
 
+/** Canonical serializer shared by Panel writes and ingress reads. Prisma's `Int` is JSON-safe,
+ * but retain explicit runtime guards so a rolling deployment or malformed test fixture cannot
+ * silently emit revision zero and make a newer client policy appear current. */
+export function toLicensePolicySnapshot(license: {
+  policyRevision: number;
+  configuration: unknown;
+  settings: unknown;
+  gameplayProofEnabled: boolean;
+}): LicensePolicySnapshot {
+  if (!Number.isSafeInteger(license.policyRevision) || license.policyRevision < 1) {
+    throw new TypeError("invalid_policy_revision");
+  }
+  if (typeof license.gameplayProofEnabled !== "boolean") {
+    throw new TypeError("invalid_gameplay_proof_policy");
+  }
+  if (
+    !license.configuration
+    || typeof license.configuration !== "object"
+    || Array.isArray(license.configuration)
+    || Object.values(license.configuration).some((value) => typeof value !== "boolean")
+  ) {
+    throw new TypeError("invalid_license_configuration");
+  }
+
+  return {
+    policyRevision: license.policyRevision,
+    configuration: { ...(license.configuration as LicenseConfiguration) },
+    runtimeSettings: toRuntimeLicenseSettings(license.settings),
+    gameplayProofEnabled: license.gameplayProofEnabled,
+  };
+}
+
 // ---------------------------------------------------------------------------
 // Ingress-API payloads (contract for the future FiveM client, Wails/)
 // ---------------------------------------------------------------------------
@@ -479,6 +529,7 @@ export type IngressAuthResponse = {
   configuration: LicenseConfiguration;
   runtimeSettings: RuntimeLicenseSettings;
   gameplayProofEnabled: boolean;
+  policyRevision: number;
   latestVersion: string;
 };
 
@@ -573,7 +624,18 @@ export type WebrtcSignalEvent =
   | { type: "webrtc:answer"; data: { streamId: string; answer: unknown } }
   | { type: "webrtc:ice_candidate"; data: { streamId: string; candidate: unknown } }
   | { type: "webrtc:stream_started"; data: { streamId: string } }
-  | { type: "webrtc:stream_stopped"; data: { streamId: string; reason?: string } };
+  | { type: "webrtc:stream_stopped"; data: { streamId: string; reason?: string } }
+  | { type: "webrtc:stream_error"; data: { streamId: string; error: string } }
+  | {
+      type: "webrtc:heartbeat_liveness_probe_request";
+      data: {
+        playerId: number;
+        playerLicense: string;
+        connectionEpoch: number;
+        resourceBootId: string;
+        probeId: string;
+      };
+    };
 
 /** Every message published on `license:{id}:events` — the unified envelope is always
  *  `{ type, data }`, see publishLicenseEvent in apps/ingress-api/src/realtime.ts and
@@ -584,3 +646,5 @@ export type LicenseEvent =
   | { type: "log:created"; data: { log: ServerLog } }
   | { type: "players:live"; data: { players: LivePlayerState[] } }
   | WebrtcSignalEvent;
+
+export * from "./downstream-delivery.js";

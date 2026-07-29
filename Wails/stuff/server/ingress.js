@@ -1,34 +1,18 @@
-const http = require('http');
-const https = require('https');
-const crypto = require('crypto');
+const http = require('node:http');
+const https = require('node:https');
+// FXServer executes bundled resource scripts in the global context instead of Node's CommonJS
+// wrapper. Node 22 already exposes a getter-only `globalThis.crypto` (Web Crypto), so a top-level
+// `var crypto = require(...)` emitted by esbuild silently keeps that global object and has no
+// `randomBytes`. Use a collision-proof binding name for the classic Node crypto module.
+const nodeCrypto = require('node:crypto');
 
-// =============================================================================
-// WebSocket polyfill for Node.js (FiveM environment)
-// =============================================================================
-// FiveM's Node.js runtime has no native WebSocket. The ws package
-// must either be installed globally or bundled as a local dependency.
-// Fallback: if ws cannot be found, an error is thrown with a useful message
-// instead of failing silently.
-// =============================================================================
-let WebSocket;
-try {
-    // Try to load the ws package (either globally or from node_modules)
-    WebSocket = require('ws');
-} catch (e) {
-    // Fallback: check whether a global WebSocket exists (for example in some
-    // FiveM builds or when it has been set manually)
-    if (typeof global.WebSocket === 'function') {
-        WebSocket = global.WebSocket;
-    } else {
-        // No WebSocket available: log a clear error without terminating the
-        // process, but leave the exports unusable.
-        console.error('[Wails/ingress.js] CRITICAL: WebSocket not available. Please install ws package: npm install ws');
-        // Define a dummy that throws an error when called
-        WebSocket = function() {
-            throw new Error('WebSocket not available. Install ws package.');
-        };
-    }
-}
+// Production builds embed the exact lockfile-resolved, pure-JS ws implementation into this one
+// ingress.js artifact before js-confuser runs. There is intentionally no global-WebSocket or dummy
+// fallback: both would silently change the authenticated upgrade implementation and the global
+// variant cannot attach the required Cloudflare identity headers. This literal require is the
+// build-time bundler entrypoint; running the raw source checkout remains a development-only path.
+const WebSocket = require('ws');
+const websocketSupportsHeaders = true;
 
 // Hardcoded, NOT a convar — customers only ever receive the pre-built, obfuscated resource, so the
 // ingress endpoint is baked in at build time (no server.cfg knob to fat-finger or tamper with).
@@ -46,9 +30,44 @@ const ingressHeaders = Object.freeze({
 
 let socket = null;
 let sessionInfo = null;
+let activeConnectAttempt = null;
+const MAX_BUFFERED_PRECOMMIT_PUSHES = 64;
+const MAX_BUFFERED_PRECOMMIT_PUSH_BYTES = 2 * 1024 * 1024;
+const MAX_AUTH_RESPONSE_BYTES = 64 * 1024;
+const MAX_CONNECTED_MESSAGE_BYTES = 64 * 1024;
+const AUTH_REQUEST_TIMEOUT_MS = 8000;
+const MAX_INGRESS_WS_MESSAGE_BYTES = 3 * 1024 * 1024;
+const MAX_DOWNSTREAM_PUSH_BYTES = 128 * 1024;
+const MAX_PENDING_ACKS = 128;
+const RESERVED_CRITICAL_ACKS = 24;
+const MAX_OUTBOUND_REQUEST_BYTES = 512 * 1024;
+// Resource integrity is the one deliberate large request: it carries the five exact local files
+// so the Panel can compare them against the signed release. Keep this exception below the
+// WebSocket's 3 MiB maxPayload and never apply it to routine traffic.
+const MAX_REPORT_INTEGRITY_REQUEST_BYTES = 2 * 1024 * 1024;
+const MAX_OUTBOUND_UNACKNOWLEDGED_BYTES = 16 * 1024;
+const MAX_SOCKET_BUFFERED_BYTES = 2 * 1024 * 1024;
+const MAX_ACTIVE_EVIDENCE_CAPTURES = 4;
+const MAX_EVIDENCE_CAPTURE_WIRE_BYTES = 2 * 1024 * 1024;
+const MAX_EVIDENCE_CAPTURE_CHUNKS = 512;
+const MAX_EVIDENCE_CAPTURE_AGE_MS = 60_000;
+const MAX_UPDATE_BUNDLE_FILES = 250;
+const MAX_UPDATE_BUNDLE_BASE64_BYTES = 2_700_000;
+const CRITICAL_ACK_TIMEOUT_MS = Object.freeze({
+    heartbeat: 9000,
+    ban: 9000,
+    getBans: 9000,
+    getPolicy: 9000,
+    getUpdate: 14000,
+    reportIntegrity: 14000,
+    evidenceFinalize: 14000,
+    blacklist: 9000,
+});
 const pendingById = new Map();
-const outboundRequestPrefix = crypto.randomBytes(12).toString('hex');
-let outboundRequestCounter = 0;
+const evidenceOutboundByCaptureId = new Map();
+const outboundRequestPrefix = nodeCrypto.randomBytes(12).toString('hex');
+const resourceBootId = nodeCrypto.randomBytes(32).toString('hex');
+let outboundRequestCounter = 0n;
 const ALLOWED_DOWNSTREAM_PUSH_TYPES = new Set([
     'configuration:update',
     'webrtc:start_stream_request',
@@ -60,6 +79,199 @@ const ALLOWED_DOWNSTREAM_PUSH_TYPES = new Set([
     'console:execute',
 ]);
 
+function isPlainObject(value) {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+    const prototype = Object.getPrototypeOf(value);
+    return prototype === Object.prototype || prototype === null;
+}
+
+function hasOnlyKeys(value, allowed) {
+    return isPlainObject(value) && Object.keys(value).every((key) => allowed.has(key));
+}
+
+function validRequestId(value) {
+    return typeof value === 'string'
+        && value.length >= 1
+        && value.length <= 128
+        && /^[a-z0-9-]+$/.test(value);
+}
+
+const RUNTIME_BOOLEAN_SETTING_KEYS = new Set([
+    'EnableBans',
+    'DisableBypassesForAdmins',
+    'BanIpAddress',
+    'LogConnectionsToConsole',
+    'LogOnConnect',
+    'LogOnDisconnect',
+    'AntiVPN',
+    'AntiXSSInjections',
+    'AntiConnectionDupe',
+    'RequireDiscord',
+    'RequireAlphanumericName',
+    'EnableAntiBackdoors',
+    'StopServerWhenDetected',
+]);
+const RUNTIME_SETTING_KEYS = new Set([
+    ...RUNTIME_BOOLEAN_SETTING_KEYS,
+    'BanDuration',
+    'BanMessage',
+    'CommandPrefix',
+    'IgnoredScripts',
+]);
+
+function validRuntimeSettings(value) {
+    return hasOnlyKeys(value, RUNTIME_SETTING_KEYS)
+        && Object.keys(value).length === RUNTIME_SETTING_KEYS.size
+        && [...RUNTIME_BOOLEAN_SETTING_KEYS].every((key) => typeof value[key] === 'boolean')
+        && Number.isSafeInteger(value.BanDuration)
+        && value.BanDuration >= 0
+        && value.BanDuration <= 36500
+        && typeof value.BanMessage === 'string'
+        && value.BanMessage.length >= 1
+        && value.BanMessage.length <= 512
+        && typeof value.CommandPrefix === 'string'
+        && value.CommandPrefix.length >= 1
+        && value.CommandPrefix.length <= 16
+        && Array.isArray(value.IgnoredScripts)
+        && value.IgnoredScripts.length <= 256
+        && value.IgnoredScripts.every((entry) =>
+            typeof entry === 'string' && entry.length >= 1 && entry.length <= 128);
+}
+
+function validPolicySnapshot(value) {
+    if (!isPlainObject(value)
+        || !Number.isSafeInteger(value.policyRevision)
+        || value.policyRevision < 1
+        || value.policyRevision > 2147483647
+        || typeof value.gameplayProofEnabled !== 'boolean'
+        || !isPlainObject(value.configuration)
+        || Object.keys(value.configuration).length > 128
+        || Object.entries(value.configuration).some(([key, enabled]) =>
+            key.length < 1 || key.length > 64 || typeof enabled !== 'boolean')
+        || !validRuntimeSettings(value.runtimeSettings)) {
+        return false;
+    }
+    return true;
+}
+
+function validAuthResponse(value) {
+    return hasOnlyKeys(value, new Set([
+        'serverName',
+        'policyRevision',
+        'configuration',
+        'runtimeSettings',
+        'gameplayProofEnabled',
+        'latestVersion',
+        'sessionToken',
+    ]))
+        && typeof value.serverName === 'string'
+        && value.serverName.length >= 1
+        && value.serverName.length <= 100
+        && typeof value.latestVersion === 'string'
+        && value.latestVersion.length >= 1
+        && value.latestVersion.length <= 64
+        && /^[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.-]+)?$/.test(value.latestVersion)
+        && typeof value.sessionToken === 'string'
+        && /^[a-f0-9]{64}$/.test(value.sessionToken)
+        && validPolicySnapshot(value);
+}
+
+function validConnectedMessage(value) {
+    return hasOnlyKeys(value, new Set([
+        'type',
+        'serverName',
+        'policyRevision',
+        'configuration',
+        'runtimeSettings',
+        'gameplayProofEnabled',
+    ]))
+        && value.type === 'connected'
+        && typeof value.serverName === 'string'
+        && value.serverName.length >= 1
+        && value.serverName.length <= 100
+        && validPolicySnapshot(value);
+}
+
+function canonicalBase64Bytes(value, maxBytes, allowEmpty = false) {
+    if (typeof value !== 'string'
+        || (!allowEmpty && value.length === 0)
+        || value.length % 4 !== 0
+        || !/^[A-Za-z0-9+/]*={0,2}$/.test(value)) {
+        return null;
+    }
+    const decoded = Buffer.from(value, 'base64');
+    if (decoded.length > maxBytes || decoded.toString('base64') !== value) return null;
+    return decoded;
+}
+
+function validUpdateBundle(bundle) {
+    if (!hasOnlyKeys(bundle, new Set(['version', 'files', 'signature']))
+        || typeof bundle.version !== 'string'
+        || bundle.version.length < 1
+        || bundle.version.length > 64
+        || !/^[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.-]+)?$/.test(bundle.version)
+        || !Array.isArray(bundle.files)
+        || bundle.files.length < 1
+        || bundle.files.length > MAX_UPDATE_BUNDLE_FILES
+        || !canonicalBase64Bytes(bundle.signature, 64)
+        || canonicalBase64Bytes(bundle.signature, 64).length !== 64) {
+        return false;
+    }
+    const paths = new Set();
+    let encodedBytes = 0;
+    for (const file of bundle.files) {
+        if (!hasOnlyKeys(file, new Set(['path', 'contentBase64']))
+            || typeof file.path !== 'string'
+            || file.path.length < 1
+            || Buffer.byteLength(file.path, 'utf8') > 200
+            || file.path.startsWith('/')
+            || file.path.includes('\\')
+            || file.path.includes('\0')
+            || file.path.split('/').some((segment) => !segment || segment === '.' || segment === '..')
+            || paths.has(file.path)
+            || typeof file.contentBase64 !== 'string') {
+            return false;
+        }
+        paths.add(file.path);
+        encodedBytes += Buffer.byteLength(file.contentBase64, 'utf8');
+        if (encodedBytes > MAX_UPDATE_BUNDLE_BASE64_BYTES
+            || !canonicalBase64Bytes(file.contentBase64, MAX_UPDATE_BUNDLE_BASE64_BYTES, true)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+function validGetUpdateAck(value) {
+    if (!isPlainObject(value) || typeof value.upToDate !== 'boolean') return false;
+    if (value.upToDate) {
+        return hasOnlyKeys(value, new Set(['upToDate']));
+    }
+    return hasOnlyKeys(value, new Set(['upToDate', 'bundle']))
+        && validUpdateBundle(value.bundle);
+}
+
+function websocketMessageText(data) {
+    let bytes;
+    let text;
+    if (typeof data === 'string') {
+        bytes = Buffer.byteLength(data, 'utf8');
+        text = data;
+    } else if (Buffer.isBuffer(data)) {
+        bytes = data.length;
+        text = data.toString('utf8');
+    } else if (data instanceof ArrayBuffer) {
+        bytes = data.byteLength;
+        text = Buffer.from(data).toString('utf8');
+    } else if (ArrayBuffer.isView(data)) {
+        bytes = data.byteLength;
+        text = Buffer.from(data.buffer, data.byteOffset, data.byteLength).toString('utf8');
+    } else {
+        return null;
+    }
+    return bytes <= MAX_INGRESS_WS_MESSAGE_BYTES ? text : null;
+}
+
 // CFX exports are process-local but callable by every server resource. Wails' ingress exports are
 // private implementation details and include transport/session secrets, so every invocation must
 // originate from this resource. The same per-boot capability authenticates JS->Lua local events;
@@ -68,7 +280,7 @@ const registerCfxExport = exports;
 const currentResourceName = typeof global.GetCurrentResourceName === 'function'
     ? global.GetCurrentResourceName()
     : null;
-const internalEventCapability = crypto.randomBytes(32).toString('hex');
+const internalEventCapability = nodeCrypto.randomBytes(32).toString('hex');
 
 function isSameResourceInvocation() {
     if (!currentResourceName || typeof global.GetInvokingResource !== 'function') return false;
@@ -121,7 +333,7 @@ process.on('uncaughtException', (err) => log('UNCAUGHT EXCEPTION:', err && err.s
 // =============================================================================
 let _execSync = null;
 try {
-    _execSync = require('child_process').execSync;
+    _execSync = require('node:child_process').execSync;
 } catch (e) {}
 
 registerPrivateExport('wailsHasUnsafeChildProcessPermission', () => {
@@ -224,6 +436,17 @@ function safe(promise) {
 function authRequest(version) {
     log('auth: sending POST', new URL('/auth', ingressUrl).toString());
     return new Promise((resolve, reject) => {
+        let settled = false;
+        const resolveOnce = (value) => {
+            if (settled) return;
+            settled = true;
+            resolve(value);
+        };
+        const rejectOnce = (error) => {
+            if (settled) return;
+            settled = true;
+            reject(error);
+        };
         const serverName = GetConvar('sv_hostname', '');
         const body = JSON.stringify(serverName ? { version, serverName } : { version });
         const url = new URL('/auth', ingressUrl);
@@ -239,34 +462,62 @@ function authRequest(version) {
                 }
             },
             (res) => {
-                let raw = '';
+                const chunks = [];
+                let responseBytes = 0;
                 res.on('data', (chunk) => {
-                    raw += chunk;
+                    if (settled) return;
+                    const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+                    responseBytes += buffer.length;
+                    if (responseBytes > MAX_AUTH_RESPONSE_BYTES) {
+                        rejectOnce(new Error('auth_response_too_large'));
+                        res.destroy();
+                        return;
+                    }
+                    chunks.push(buffer);
                 });
                 res.on('end', () => {
-                    log('auth: response', res.statusCode, raw);
+                    if (settled) return;
+                    const raw = Buffer.concat(chunks, responseBytes).toString('utf8');
+                    // The successful body contains the one-time WebSocket credential. Never put
+                    // it in FXServer logs; error details are still surfaced by the rejection below.
+                    log('auth: response', res.statusCode);
                     let parsed = null;
                     try {
                         parsed = JSON.parse(raw);
                     } catch (e) {
                         /* leave null */
                     }
-                    if (res.statusCode >= 200 && res.statusCode < 300 && parsed) {
-                        resolve(parsed);
+                    if (
+                        typeof res.statusCode === 'number'
+                        && res.statusCode >= 200
+                        && res.statusCode < 300
+                    ) {
+                        if (!validAuthResponse(parsed)) {
+                            rejectOnce(new Error('auth_response_malformed'));
+                            return;
+                        }
+                        resolveOnce(parsed);
                     } else {
-                        const detail = parsed && parsed.error ? parsed.error : raw;
+                        const detailValue = parsed && typeof parsed.error === 'string'
+                            ? parsed.error
+                            : raw;
+                        const detail = String(detailValue || 'unknown_error').slice(0, 512);
                         const ipHint = parsed && parsed.callerIp ? ` (this server's IP: ${parsed.callerIp} — set it on the license in the Panel)` : '';
                         const authError = new Error(`auth failed: ${detail}${ipHint}`);
                         authError.errorCode = detail;
                         if (parsed && parsed.callerIp) authError.callerIp = parsed.callerIp;
-                        reject(authError);
+                        rejectOnce(authError);
                     }
                 });
+                res.on('error', rejectOnce);
             }
         );
         req.on('error', (err) => {
             log('auth: request error', err);
-            reject(err);
+            rejectOnce(err);
+        });
+        req.setTimeout(AUTH_REQUEST_TIMEOUT_MS, () => {
+            req.destroy(new Error('auth_request_timeout'));
         });
         req.write(body);
         req.end();
@@ -275,81 +526,400 @@ function authRequest(version) {
 
 function send(type, payload) {
     return new Promise((resolve, reject) => {
-        if (!socket || socket.readyState !== 1 /* OPEN */) {
+        const targetSocket = socket;
+        if (!targetSocket || targetSocket.readyState !== 1 /* OPEN */) {
             reject(new Error('not_connected'));
             return;
         }
-        outboundRequestCounter += 1;
+        const critical = Object.prototype.hasOwnProperty.call(CRITICAL_ACK_TIMEOUT_MS, type);
+        const pendingLimit = critical
+            ? MAX_PENDING_ACKS
+            : MAX_PENDING_ACKS - RESERVED_CRITICAL_ACKS;
+        if (pendingById.size >= pendingLimit) {
+            reject(new Error('pending_ack_limit_exceeded'));
+            // Ordinary sync/WebRTC traffic is capped below the global ceiling so it can never
+            // consume the slots reserved for ban/integrity/policy liveness. Only exhaustion of
+            // the full critical pool is a control-plane fault worth replacing this socket for.
+            if (critical && pendingById.size >= MAX_PENDING_ACKS) {
+                abortSocketIfCurrent(targetSocket, 'pending_ack_limit_exceeded');
+            }
+            return;
+        }
+        outboundRequestCounter += 1n;
         const requestId = `${outboundRequestPrefix}-${outboundRequestCounter.toString(36)}`;
+        let serialized;
+        try {
+            serialized = JSON.stringify(payload === undefined
+                ? { type, requestId }
+                : { type, requestId, payload });
+        } catch (_) {
+            reject(new Error('outbound_message_not_serializable'));
+            return;
+        }
+        const outboundLimit = type === 'reportIntegrity'
+            ? MAX_REPORT_INTEGRITY_REQUEST_BYTES
+            : MAX_OUTBOUND_REQUEST_BYTES;
+        if (Buffer.byteLength(serialized, 'utf8') > outboundLimit) {
+            reject(new Error('outbound_message_too_large'));
+            return;
+        }
+        const ackTimeoutMs = CRITICAL_ACK_TIMEOUT_MS[type] || 30000;
         const expiresAt = setTimeout(() => {
             const pending = pendingById.get(requestId);
             if (!pending) return;
             pendingById.delete(requestId);
             pending.reject(new Error(`${type}_ack_timeout`));
-        }, 30000);
-        pendingById.set(requestId, { type, resolve, reject, expiresAt });
-        socket.send(JSON.stringify(payload === undefined
-            ? { type, requestId }
-            : { type, requestId, payload }));
+            if (CRITICAL_ACK_TIMEOUT_MS[type]) {
+                abortSocketIfCurrent(targetSocket, `${type}_ack_timeout`);
+            }
+        }, ackTimeoutMs);
+        pendingById.set(requestId, { type, socket: targetSocket, resolve, reject, expiresAt });
+        try {
+            targetSocket.send(serialized);
+        } catch (error) {
+            pendingById.delete(requestId);
+            clearTimeout(expiresAt);
+            reject(error);
+            if (CRITICAL_ACK_TIMEOUT_MS[type]) {
+                abortSocketIfCurrent(targetSocket, `${type}_send_failed`);
+            }
+        }
     });
 }
 
-// Evidence chunks are deliberately fire-and-forget: the WebSocket keeps frame order, while the
-// finalization request below waits for ingress to flush the whole capture to disk and returns its
-// protected Panel URL. Waiting on every 18KB chunk would stall the FiveM event loop for seconds.
+function socketCanAcceptUnacknowledged(targetSocket) {
+    if (!targetSocket || targetSocket.readyState !== 1 /* OPEN */) return false;
+    const buffered = Number(targetSocket.bufferedAmount || 0);
+    return Number.isFinite(buffered)
+        && buffered >= 0
+        && buffered <= MAX_SOCKET_BUFFERED_BYTES;
+}
+
+// Evidence chunks remain fire-and-forget at the remote ACK layer, but they are not allowed to
+// become an unbounded local-memory queue. The ws bufferedAmount gate below provides immediate
+// process backpressure; the per-capture byte/chunk ledger and global capture ceiling ensure four
+// slow captures cannot multiply that queue without bound.
+function serializeUnacknowledged(type, payload) {
+    let serialized;
+    try {
+        serialized = JSON.stringify({ type, payload });
+    } catch (_) {
+        return null;
+    }
+    const bytes = Buffer.byteLength(serialized, 'utf8');
+    if (bytes > MAX_OUTBOUND_UNACKNOWLEDGED_BYTES) return null;
+    return { serialized, bytes };
+}
+
 function sendUnacknowledged(type, payload) {
-    if (!socket || socket.readyState !== 1 /* OPEN */) return false;
-    socket.send(JSON.stringify({ type, payload }));
+    const targetSocket = socket;
+    if (!socketCanAcceptUnacknowledged(targetSocket)) return false;
+    try {
+        const encoded = serializeUnacknowledged(type, payload);
+        if (!encoded) return false;
+        targetSocket.send(encoded.serialized);
+        return true;
+    } catch (_) {
+        return false;
+    }
+}
+
+function validEvidenceCaptureId(value) {
+    return typeof value === 'string'
+        && value.length >= 5
+        && value.length <= 96
+        && /^\d+-\d+-\d+$/.test(value);
+}
+
+function pruneEvidenceOutbound(now = Date.now()) {
+    for (const [captureId, capture] of evidenceOutboundByCaptureId.entries()) {
+        if (capture.socket !== socket
+            || now - capture.createdAt < 0
+            || now - capture.createdAt > MAX_EVIDENCE_CAPTURE_AGE_MS) {
+            evidenceOutboundByCaptureId.delete(captureId);
+        }
+    }
+}
+
+function evidenceStart(payload) {
+    const targetSocket = socket;
+    pruneEvidenceOutbound();
+    if (!isPlainObject(payload)
+        || !validEvidenceCaptureId(payload.captureId)
+        || evidenceOutboundByCaptureId.has(payload.captureId)
+        || evidenceOutboundByCaptureId.size >= MAX_ACTIVE_EVIDENCE_CAPTURES
+        || !socketCanAcceptUnacknowledged(targetSocket)) {
+        return false;
+    }
+    const encoded = serializeUnacknowledged('evidenceStart', payload);
+    if (!encoded || encoded.bytes > MAX_EVIDENCE_CAPTURE_WIRE_BYTES) return false;
+    const capture = {
+        socket: targetSocket,
+        wireBytes: encoded.bytes,
+        nextChunk: 0,
+        createdAt: Date.now(),
+    };
+    evidenceOutboundByCaptureId.set(payload.captureId, capture);
+    try {
+        targetSocket.send(encoded.serialized);
+        return true;
+    } catch (_) {
+        evidenceOutboundByCaptureId.delete(payload.captureId);
+        return false;
+    }
+}
+
+function evidenceChunk(payload) {
+    const targetSocket = socket;
+    pruneEvidenceOutbound();
+    if (!isPlainObject(payload)
+        || !validEvidenceCaptureId(payload.captureId)
+        || !Number.isInteger(payload.chunkIndex)
+        || payload.chunkIndex < 0
+        || payload.chunkIndex >= MAX_EVIDENCE_CAPTURE_CHUNKS
+        || typeof payload.chunkBase64 !== 'string'
+        || payload.chunkBase64.length < 1
+        || payload.chunkBase64.length > 4000) {
+        return false;
+    }
+    const capture = evidenceOutboundByCaptureId.get(payload.captureId);
+    if (!capture
+        || capture.socket !== targetSocket
+        || capture.nextChunk !== payload.chunkIndex
+        || !socketCanAcceptUnacknowledged(targetSocket)) {
+        return false;
+    }
+    const encoded = serializeUnacknowledged('evidenceChunk', payload);
+    if (!encoded
+        || capture.wireBytes + encoded.bytes > MAX_EVIDENCE_CAPTURE_WIRE_BYTES) {
+        return false;
+    }
+    try {
+        targetSocket.send(encoded.serialized);
+        capture.wireBytes += encoded.bytes;
+        capture.nextChunk += 1;
+        return true;
+    } catch (_) {
+        return false;
+    }
+}
+
+function evidenceFinalize(payload) {
+    pruneEvidenceOutbound();
+    if (!isPlainObject(payload)
+        || !validEvidenceCaptureId(payload.captureId)
+        || !Number.isInteger(payload.totalChunks)
+        || payload.totalChunks < 0
+        || payload.totalChunks > MAX_EVIDENCE_CAPTURE_CHUNKS) {
+        return Promise.reject(new Error('invalid_evidence_finalize'));
+    }
+    const capture = evidenceOutboundByCaptureId.get(payload.captureId);
+    if (!capture
+        || capture.socket !== socket
+        || capture.nextChunk !== payload.totalChunks
+        || !socketCanAcceptUnacknowledged(socket)) {
+        evidenceOutboundByCaptureId.delete(payload.captureId);
+        return Promise.reject(new Error('evidence_capture_not_active'));
+    }
+    evidenceOutboundByCaptureId.delete(payload.captureId);
+    return send('evidenceFinalize', payload);
+}
+
+function settlePending(originSocket, requestId, type, ok, value) {
+    if (typeof requestId !== 'string') return;
+    const pending = pendingById.get(requestId);
+    if (!pending
+        || pending.type !== type
+        || pending.socket !== originSocket
+        || socket !== originSocket) {
+        return;
+    }
+    pendingById.delete(requestId);
+    clearTimeout(pending.expiresAt);
+    if (ok) {
+        if (type === 'getUpdate') {
+            if (!validGetUpdateAck(value)) {
+                pending.reject(new Error('invalid_get_update_ack'));
+                abortSocketIfCurrent(originSocket, 'invalid_get_update_ack');
+                return;
+            }
+            if (value.upToDate === false && !verifyBundle(value.bundle)) {
+                pending.reject(new Error('invalid_update_bundle_signature'));
+                abortSocketIfCurrent(originSocket, 'invalid_update_bundle_signature');
+                return;
+            }
+        }
+        if (
+            type === 'ban'
+            && (
+                !isPlainObject(value)
+                || !hasOnlyKeys(value, new Set(['banId', 'appealDiscordUrl']))
+                || typeof value.banId !== 'string'
+                || value.banId.length < 1
+                || value.banId.length > 128
+                || (
+                    value.appealDiscordUrl !== undefined
+                    && value.appealDiscordUrl !== null
+                    && (
+                        typeof value.appealDiscordUrl !== 'string'
+                        || value.appealDiscordUrl.length > 2048
+                    )
+                )
+            )
+        ) {
+            pending.reject(new Error('invalid_ban_ack'));
+            abortSocketIfCurrent(originSocket, 'invalid_ban_ack');
+            return;
+        }
+        pending.resolve({ data: value });
+    } else {
+        pending.reject(new Error(typeof value === 'string' ? value.slice(0, 512) : 'remote_error'));
+    }
+}
+
+function rejectAllPending(reason) {
+    for (const [requestId, pending] of pendingById.entries()) {
+        pendingById.delete(requestId);
+        clearTimeout(pending.expiresAt);
+        pending.reject(new Error(reason));
+    }
+    evidenceOutboundByCaptureId.clear();
+}
+
+function abortConnectAttempt(attempt, reason) {
+    if (!attempt) return;
+    if (activeConnectAttempt === attempt) activeConnectAttempt = null;
+    attempt.pendingPushes.length = 0;
+    attempt.pendingPushBytes = 0;
+    if (socket === attempt.ws) {
+        socket = null;
+        sessionInfo = null;
+        rejectAllPending('socket_closed');
+    }
+    if (attempt.ws) {
+        try {
+            attempt.ws.close(1000, String(reason || 'connect_aborted').slice(0, 100));
+        } catch (_) {
+            try { attempt.ws.terminate(); } catch (_) {}
+        }
+    }
+}
+
+function abortSocketIfCurrent(targetSocket, reason) {
+    if (!targetSocket) return false;
+    const attempt = activeConnectAttempt;
+    if (attempt && attempt.ws === targetSocket) {
+        abortConnectAttempt(attempt, reason);
+        return true;
+    }
+    if (socket !== targetSocket) return false;
+    socket = null;
+    sessionInfo = null;
+    rejectAllPending('socket_closed');
+    try {
+        targetSocket.close(1011, String(reason || 'socket_fault').slice(0, 100));
+    } catch (_) {
+        try { targetSocket.terminate(); } catch (_) {}
+    }
     return true;
 }
 
-function settlePending(requestId, type, ok, value) {
-    if (typeof requestId !== 'string') return;
-    const pending = pendingById.get(requestId);
-    if (!pending || pending.type !== type) return;
-    pendingById.delete(requestId);
-    clearTimeout(pending.expiresAt);
-    if (ok) pending.resolve({ data: value });
-    else pending.reject(new Error(value));
-}
-
 function connect(version) {
-    return authRequest(version).then((auth) => {
-        log('auth ok, session token acquired, opening websocket', `${wsUrl}/ws?sessionToken=...`);
+    if (activeConnectAttempt) {
+        abortConnectAttempt(activeConnectAttempt, 'superseded_connect_attempt');
+    }
+    const attempt = {
+        id: nodeCrypto.randomBytes(12).toString('hex'),
+        ws: null,
+        luaReady: false,
+        pendingPushes: [],
+        pendingPushBytes: 0
+    };
+    activeConnectAttempt = attempt;
+
+    const operation = authRequest(version).then((auth) => {
+        if (activeConnectAttempt !== attempt) throw new Error('connect_attempt_superseded');
+        log('auth ok, session token acquired, opening websocket', `${wsUrl}/ws`);
         return new Promise((resolve, reject) => {
             let ws;
+            const expectedProtocol = `wails-v3.auth.${auth.sessionToken}`;
             try {
-                ws = new WebSocket(`${wsUrl}/ws?sessionToken=${auth.sessionToken}`, {
-                    headers: ingressHeaders
-                });
+                if (websocketSupportsHeaders) {
+                    ws = new WebSocket(`${wsUrl}/ws`, {
+                        maxPayload: MAX_INGRESS_WS_MESSAGE_BYTES,
+                        perMessageDeflate: false,
+                        headers: {
+                            ...ingressHeaders,
+                            Authorization: `Bearer ${auth.sessionToken}`
+                        }
+                    });
+                } else {
+                    // The standards WebSocket constructor ignores Node `ws` options and cannot
+                    // send Authorization. Carry the one-time token as one strict subprotocol;
+                    // ingress-api validates and echoes exactly this value during the upgrade.
+                    ws = new WebSocket(
+                        `${wsUrl}/ws`,
+                        expectedProtocol
+                    );
+                }
             } catch (err) {
                 log('failed to construct WebSocket:', err);
                 reject(err);
                 return;
             }
+            attempt.ws = ws;
+            // `ws` wraps every addEventListener registration in its own MessageEvent object.
+            // The once-listener and the general listener therefore receive different wrapper
+            // identities for the same wire frame; comparing the Event objects would make the
+            // freshly accepted `connected` frame look like a duplicate and close the socket.
+            let skipNextGeneralMessage = false;
 
             const onFirstMessage = (event) => {
-                log('websocket: first message', event.data);
+                if (activeConnectAttempt !== attempt) {
+                    try { ws.close(1000, 'stale_connect_attempt'); } catch (_) {}
+                    return;
+                }
+                const rawMessage = websocketMessageText(event.data);
+                if (rawMessage === null) {
+                    abortConnectAttempt(attempt, 'first_message_too_large');
+                    reject(new Error('first websocket message exceeded limit'));
+                    return;
+                }
+                if (Buffer.byteLength(rawMessage, 'utf8') > MAX_CONNECTED_MESSAGE_BYTES) {
+                    abortConnectAttempt(attempt, 'first_message_too_large');
+                    reject(new Error('first websocket message exceeded connected-message limit'));
+                    return;
+                }
+                log('websocket: first message received');
                 let message;
                 try {
-                    message = JSON.parse(event.data);
+                    message = JSON.parse(rawMessage);
                 } catch (e) {
-                    reject(new Error(`first message not JSON: ${event.data}`));
+                    abortConnectAttempt(attempt, 'invalid_first_message');
+                    reject(new Error('first websocket message was not JSON'));
                     return;
                 }
-                if (message.type !== 'connected') {
-                    reject(new Error(`unexpected first message: ${message.type}`));
+                if (!validConnectedMessage(message)) {
+                    abortConnectAttempt(attempt, 'invalid_connected_message');
+                    reject(new Error('unexpected first websocket message'));
                     return;
                 }
+                // The general listener below is already registered and receives this same first
+                // dispatch after the once-listener. Skip exactly that accepted frame; only a later
+                // second `connected` frame is a protocol violation.
+                skipNextGeneralMessage = true;
                 sessionInfo = {
                     serverName: message.serverName,
+                    policyRevision: message.policyRevision,
                     configuration: message.configuration,
                     runtimeSettings: message.runtimeSettings,
-                    gameplayProofEnabled: message.gameplayProofEnabled === true
+                    gameplayProofEnabled: message.gameplayProofEnabled
                 };
                 socket = ws;
                 resolve({
+                    connectionAttemptId: attempt.id,
                     serverName: sessionInfo.serverName,
+                    policyRevision: sessionInfo.policyRevision,
                     configuration: sessionInfo.configuration,
                     runtimeSettings: sessionInfo.runtimeSettings,
                     gameplayProofEnabled: sessionInfo.gameplayProofEnabled,
@@ -357,7 +927,14 @@ function connect(version) {
                 });
             };
 
-            ws.addEventListener('open', () => log('websocket: open event fired'), { once: true });
+            ws.addEventListener('open', () => {
+                if (!websocketSupportsHeaders && ws.protocol !== expectedProtocol) {
+                    abortConnectAttempt(attempt, 'websocket_protocol_mismatch');
+                    reject(new Error('websocket_protocol_mismatch'));
+                    return;
+                }
+                log('websocket: open event fired');
+            }, { once: true });
             ws.addEventListener('message', onFirstMessage, { once: true });
             ws.addEventListener('error', (event) => {
                 log('websocket: error event', event.message || event);
@@ -366,44 +943,118 @@ function connect(version) {
 
             ws.addEventListener('message', (event) => {
                 if (event.data === undefined) return;
+                if (skipNextGeneralMessage) {
+                    skipNextGeneralMessage = false;
+                    return;
+                }
+                // Every dispatch, including ACKs, is owned by the exact socket/attempt that
+                // authenticated it. An already-queued event from a superseded socket must not
+                // settle a new request or inject an unsolicited push into the replacement Lua
+                // session.
+                if (activeConnectAttempt !== attempt
+                    || attempt.ws !== ws
+                    || socket !== ws
+                    || ws.readyState !== 1) {
+                    try { ws.close(1000, 'stale_connect_attempt'); } catch (_) {}
+                    return;
+                }
                 let message;
+                const rawMessage = websocketMessageText(event.data);
+                if (rawMessage === null) {
+                    log('websocket: rejected oversized or unsupported message');
+                    abortConnectAttempt(attempt, 'message_too_large');
+                    return;
+                }
                 try {
-                    message = JSON.parse(event.data);
+                    message = JSON.parse(rawMessage);
                 } catch (_) {
                     log('websocket: rejected malformed JSON message');
-                    ws.close(1008, 'invalid_json');
+                    abortConnectAttempt(attempt, 'invalid_json');
                     return;
                 }
-                if (!message || typeof message.type !== 'string') {
-                    log('websocket: rejected message without a type');
+                if (!message
+                    || typeof message !== 'object'
+                    || Array.isArray(message)
+                    || typeof message.type !== 'string'
+                    || message.type.length < 1
+                    || message.type.length > 128
+                    || !/^[A-Za-z0-9:_-]+$/.test(message.type)) {
+                    log('websocket: rejected malformed message envelope');
+                    abortConnectAttempt(attempt, 'invalid_message_envelope');
                     return;
                 }
-                if (message.type === 'connected') return; // handled above, once
+                if (message.type === 'connected') {
+                    abortConnectAttempt(attempt, 'duplicate_connected_message');
+                    return;
+                }
                 if (message.type === 'error') {
-                    settlePending(message.requestId, message.for, false, message.error);
+                    if (
+                        !hasOnlyKeys(message, new Set(['type', 'requestId', 'for', 'error']))
+                        || !validRequestId(message.requestId)
+                        || typeof message.for !== 'string'
+                        || message.for.length < 1
+                        || message.for.length > 64
+                        || typeof message.error !== 'string'
+                        || message.error.length < 1
+                        || message.error.length > 512
+                    ) {
+                        abortConnectAttempt(attempt, 'invalid_error_response');
+                        return;
+                    }
+                    settlePending(ws, message.requestId, message.for, false, message.error);
                 } else if (message.type.endsWith(':ack')) {
-                    settlePending(message.requestId, message.type.slice(0, -4), true, message.data);
+                    if (
+                        !hasOnlyKeys(message, new Set(['type', 'requestId', 'data']))
+                        || !validRequestId(message.requestId)
+                    ) {
+                        abortConnectAttempt(attempt, 'invalid_ack_response');
+                        return;
+                    }
+                    settlePending(ws, message.requestId, message.type.slice(0, -4), true, message.data);
                 } else {
                     if (!ALLOWED_DOWNSTREAM_PUSH_TYPES.has(message.type)) {
                         log('ignored unknown downstream push type:', message.type);
                         return;
                     }
                     log('push message received:', message.type);
-                    TriggerEvent('wails:push:' + message.type, internalEventCapability, JSON.stringify(message));
+                    const serialized = JSON.stringify(message);
+                    const serializedBytes = Buffer.byteLength(serialized, 'utf8');
+                    if (serializedBytes > MAX_DOWNSTREAM_PUSH_BYTES) {
+                        abortConnectAttempt(attempt, 'downstream_push_too_large');
+                        return;
+                    }
+                    if (activeConnectAttempt === attempt && !attempt.luaReady) {
+                        if (
+                            attempt.pendingPushes.length >= MAX_BUFFERED_PRECOMMIT_PUSHES
+                            || attempt.pendingPushBytes + serializedBytes > MAX_BUFFERED_PRECOMMIT_PUSH_BYTES
+                        ) {
+                            abortConnectAttempt(attempt, 'precommit_push_overflow');
+                            return;
+                        }
+                        attempt.pendingPushes.push(serialized);
+                        attempt.pendingPushBytes += serializedBytes;
+                        return;
+                    }
+                    TriggerEvent('wails:push:' + message.type, internalEventCapability, serialized);
                 }
             });
 
             ws.addEventListener('close', (event) => {
                 log('websocket: closed', event && event.code, event && event.reason);
-                socket = null;
-                sessionInfo = null;
-                for (const [requestId, pending] of pendingById.entries()) {
-                    pendingById.delete(requestId);
-                    clearTimeout(pending.expiresAt);
-                    pending.reject(new Error('socket_closed'));
+                // A deliberately closed stale socket must never clear a newer connection that
+                // completed while its close event was still queued.
+                if (activeConnectAttempt === attempt) activeConnectAttempt = null;
+                if (socket === ws) {
+                    socket = null;
+                    sessionInfo = null;
+                    rejectAllPending('socket_closed');
                 }
             });
         });
+    });
+    return withTimeout(operation, 10000, 'connect').catch((error) => {
+        abortConnectAttempt(attempt, 'connect_failed');
+        throw error;
     });
 }
 
@@ -440,8 +1091,9 @@ function canonicalUpdateBytes(version, files) {
 
 function verifyBundle(bundle) {
     try {
+        if (!validUpdateBundle(bundle)) return false;
         const canonicalBytes = canonicalUpdateBytes(bundle.version, bundle.files);
-        return crypto.verify(null, canonicalBytes, WAILS_UPDATE_PUBLIC_KEY, Buffer.from(bundle.signature, 'base64'));
+        return nodeCrypto.verify(null, canonicalBytes, WAILS_UPDATE_PUBLIC_KEY, Buffer.from(bundle.signature, 'base64'));
     } catch (e) {
         log('verifyBundle: error verifying signature:', e);
         return false;
@@ -485,13 +1137,13 @@ L3a88+yvIoswQ0W01ca8OGazSV0J1ruYWJWzteli5mJVPBMfbT/nhihtZEoLAovG
 // or customer-specific data) is behind the RSA-wrapped key.
 function encryptDevLogBatch(entries, scope = 'SERVER', playerLicense, playerName) {
     const plaintext = Buffer.from(JSON.stringify(entries), 'utf8');
-    const aesKey = crypto.randomBytes(32);
-    const iv = crypto.randomBytes(12);
-    const cipher = crypto.createCipheriv('aes-256-gcm', aesKey, iv);
+    const aesKey = nodeCrypto.randomBytes(32);
+    const iv = nodeCrypto.randomBytes(12);
+    const cipher = nodeCrypto.createCipheriv('aes-256-gcm', aesKey, iv);
     const ciphertext = Buffer.concat([cipher.update(plaintext), cipher.final()]);
     const authTag = cipher.getAuthTag();
-    const encryptedKey = crypto.publicEncrypt(
-        { key: WAILS_DEVLOG_PUBLIC_KEY, padding: crypto.constants.RSA_PKCS1_OAEP_PADDING, oaepHash: 'sha256' },
+    const encryptedKey = nodeCrypto.publicEncrypt(
+        { key: WAILS_DEVLOG_PUBLIC_KEY, padding: nodeCrypto.constants.RSA_PKCS1_OAEP_PADDING, oaepHash: 'sha256' },
         aesKey
     );
     aesKey.fill(0);
@@ -522,8 +1174,55 @@ function encryptDevLogBatch(entries, scope = 'SERVER', playerLicense, playerName
     return envelope;
 }
 
-registerPrivateExport('wailsConnect', (version, requestId) => deliver(requestId, withTimeout(connect(version), 10000, 'connect')));
+registerPrivateExport('wailsConnect', (version, requestId) => deliver(requestId, connect(version)));
 registerPrivateExport('wailsIsConnected', () => socket !== null && socket.readyState === 1);
+registerPrivateExport('wailsResourceBootId', () => resourceBootId);
+registerPrivateExport('wailsMarkAuthReady', (attemptId) => {
+    const attempt = activeConnectAttempt;
+    if (!attempt
+        || !socket
+        || attempt.ws !== socket
+        || attempt.id !== attemptId
+        || socket.readyState !== 1
+        || attempt.luaReady) {
+        return false;
+    }
+    attempt.luaReady = true;
+    const pendingPushes = attempt.pendingPushes.splice(0);
+    attempt.pendingPushBytes = 0;
+    for (const serialized of pendingPushes) {
+        let message;
+        try {
+            message = JSON.parse(serialized);
+        } catch (_) {
+            abortConnectAttempt(attempt, 'invalid_buffered_push');
+            return false;
+        }
+        if (!message || !ALLOWED_DOWNSTREAM_PUSH_TYPES.has(message.type)) {
+            abortConnectAttempt(attempt, 'invalid_buffered_push');
+            return false;
+        }
+        TriggerEvent('wails:push:' + message.type, internalEventCapability, serialized);
+    }
+    return true;
+});
+registerPrivateExport('wailsDisconnect', (reason) => {
+    if (activeConnectAttempt) {
+        abortConnectAttempt(activeConnectAttempt, reason || 'local_resync');
+        return true;
+    }
+    const active = socket;
+    socket = null;
+    sessionInfo = null;
+    rejectAllPending('socket_closed');
+    if (!active) return true;
+    try {
+        active.close(1000, String(reason || 'local_resync').slice(0, 100));
+    } catch (_) {
+        try { active.terminate(); } catch (_) {}
+    }
+    return true;
+});
 registerPrivateExport('wailsHeartbeat', (isOnline, playerCount, maxSlots, version, requestId) =>
     deliver(requestId, withTimeout(send('heartbeat', { isOnline, playerCount, maxSlots, version }), 10000, 'heartbeat'))
 );
@@ -533,10 +1232,10 @@ registerPrivateExport('wailsSyncPlayers', (playersJson, requestId) =>
 registerPrivateExport('wailsSyncLiveState', (playersJson, requestId) =>
     deliver(requestId, withTimeout(send('playerState', { players: JSON.parse(playersJson) }), 10000, 'playerState'))
 );
-registerPrivateExport('wailsEvidenceStart', (payloadJson) => sendUnacknowledged('evidenceStart', JSON.parse(payloadJson)));
-registerPrivateExport('wailsEvidenceChunk', (payloadJson) => sendUnacknowledged('evidenceChunk', JSON.parse(payloadJson)));
+registerPrivateExport('wailsEvidenceStart', (payloadJson) => evidenceStart(JSON.parse(payloadJson)));
+registerPrivateExport('wailsEvidenceChunk', (payloadJson) => evidenceChunk(JSON.parse(payloadJson)));
 registerPrivateExport('wailsEvidenceFinalize', (payloadJson, requestId) =>
-    deliver(requestId, withTimeout(send('evidenceFinalize', JSON.parse(payloadJson)), 15000, 'evidenceFinalize'))
+    deliver(requestId, withTimeout(evidenceFinalize(JSON.parse(payloadJson)), 15000, 'evidenceFinalize'))
 );
 registerPrivateExport('wailsSyncWebrtcEvent', (eventJson, requestId) =>
     deliver(requestId, withTimeout(send('webrtcClientEvent', JSON.parse(eventJson)), 10000, 'webrtcClientEvent'))
@@ -552,6 +1251,9 @@ registerPrivateExport('wailsReportBan', (banJson, requestId) =>
 );
 registerPrivateExport('wailsFetchBans', (requestId) =>
     deliver(requestId, withTimeout(send('getBans'), 10000, 'getBans'))
+);
+registerPrivateExport('wailsGetPolicy', (requestId) =>
+    deliver(requestId, withTimeout(send('getPolicy'), 10000, 'getPolicy'))
 );
 registerPrivateExport('wailsReportLogs', (logsJson, requestId) =>
     deliver(requestId, withTimeout(send('logs', { logs: JSON.parse(logsJson) }), 10000, 'logs'))
@@ -592,9 +1294,30 @@ registerPrivateExport('wailsBlacklist', (reason, requestId) =>
 // files and reports them here; the Panel compares against the signed release bundle it already
 // has on file and blacklists the license on any mismatch. Pure transport, no crypto here — the
 // comparison is entirely server-side against the Panel's own DB (see Panel CLAUDE.md).
-registerPrivateExport('wailsReportIntegrity', (payloadJson, requestId) =>
-    deliver(requestId, withTimeout(send('reportIntegrity', JSON.parse(payloadJson)), 15000, 'reportIntegrity'))
-);
+registerPrivateExport('wailsReportIntegrity', (payloadJson, requestId) => {
+    let payload;
+    try {
+        if (
+            typeof payloadJson !== 'string'
+            || Buffer.byteLength(payloadJson, 'utf8') > MAX_REPORT_INTEGRITY_REQUEST_BYTES
+        ) {
+            throw new Error('integrity_payload_too_large');
+        }
+        payload = JSON.parse(payloadJson);
+    } catch (error) {
+        deliverResult(requestId, {
+            ok: false,
+            error: error && error.message === 'integrity_payload_too_large'
+                ? 'integrity_payload_too_large'
+                : 'invalid_integrity_payload'
+        });
+        return;
+    }
+    deliver(
+        requestId,
+        withTimeout(send('reportIntegrity', payload), 15000, 'reportIntegrity')
+    );
+});
 
 // Deliberately NOT using deliver()/safe() here: an invalid signature is a successful round-trip
 // (the Panel answered fine), not a rejected promise, so it needs its own { ok: false, error }
@@ -605,12 +1328,16 @@ registerPrivateExport('wailsGetUpdate', (currentVersion, requestId) => {
         (ack) => {
             try {
                 const data = ack && ack.data;
-                if (!data || data.upToDate) {
+                if (!validGetUpdateAck(data)) {
+                    deliverResult(requestId, { ok: false, error: 'invalid update acknowledgement' });
+                    return;
+                }
+                if (data.upToDate === true) {
                     deliverResult(requestId, { ok: true, upToDate: true });
                     return;
                 }
                 const bundle = data.bundle;
-                if (!bundle || !verifyBundle(bundle)) {
+                if (!verifyBundle(bundle)) {
                     log('wailsGetUpdate: bundle signature verification FAILED, rejecting update');
                     deliverResult(requestId, { ok: false, error: 'bundle signature verification failed' });
                     return;
@@ -645,10 +1372,22 @@ const WailsTransportV2 = (() => {
     const IV_PREFIX_BYTES = 4;
     const REPLAY_WINDOW_BITS = 64n;
     const REPLAY_MASK = (1n << REPLAY_WINDOW_BITS) - 1n;
-    const MAX_FRAME_JSON_BYTES = 3 * 1024 * 1024;
-    const MAX_CIPHERTEXT_BYTES = 2 * 1024 * 1024;
-    const MAX_FRAMES_PER_WINDOW = 2400;
+    const MAX_FRAME_JSON_BYTES = 192 * 1024;
+    // `frame.c` includes the 16-byte GCM tag. Keep the full decoded field within the browser's
+    // matching 128 KiB cap, and leave headroom for the encrypted/plaintext envelope.
+    const MAX_CIPHERTEXT_BYTES = 128 * 1024;
+    const MAX_PLAINTEXT_BYTES = 120 * 1024;
+    const MAX_FRAMES_PER_WINDOW = 1200;
+    const MAX_FRAME_BYTES_PER_WINDOW = 4 * 1024 * 1024;
     const FRAME_RATE_WINDOW_MS = 10000;
+    const KIND_LIMITS = Object.freeze({
+        transport_ready: Object.freeze({ maxBytes: 8 * 1024, burst: 6 }),
+        live_state: Object.freeze({ maxBytes: 64 * 1024, burst: 20 }),
+        detection_report: Object.freeze({ maxBytes: 16 * 1024, burst: 12 }),
+        webrtc_client_event: Object.freeze({ maxBytes: 128 * 1024, burst: 60 }),
+        evidence_upload: Object.freeze({ maxBytes: 16 * 1024, burst: 4, evidenceBurst: 520 }),
+        native_watch: Object.freeze({ maxBytes: 64 * 1024, burst: 60 }),
+    });
     const MAX_UINT64 = (1n << 64n) - 1n;
     // Keep carrier names within conservative lengths while retaining distinct lanes for selective
     // event-hook tests. A lane number in a timeout only identifies the last routed challenge; it
@@ -671,7 +1410,7 @@ const WailsTransportV2 = (() => {
 
     function randomEventName(length) {
         let value = '';
-        while (value.length < length) value += crypto.randomBytes(length).toString('hex');
+        while (value.length < length) value += nodeCrypto.randomBytes(length).toString('hex');
         return value.slice(0, length);
     }
 
@@ -682,11 +1421,11 @@ const WailsTransportV2 = (() => {
     const sessions = new Map();
 
     function randomUint64Start() {
-        return BigInt('0x' + crypto.randomBytes(6).toString('hex')) + 1n;
+        return BigInt('0x' + nodeCrypto.randomBytes(6).toString('hex')) + 1n;
     }
 
     function deriveKey(secret, sessionId, direction) {
-        return Buffer.from(crypto.hkdfSync(
+        return Buffer.from(nodeCrypto.hkdfSync(
             'sha256',
             secret,
             Buffer.from(sessionId, 'hex'),
@@ -707,7 +1446,7 @@ const WailsTransportV2 = (() => {
     }
 
     function timingSafeBufferEqual(a, b) {
-        return Buffer.isBuffer(a) && Buffer.isBuffer(b) && a.length === b.length && crypto.timingSafeEqual(a, b);
+        return Buffer.isBuffer(a) && Buffer.isBuffer(b) && a.length === b.length && nodeCrypto.timingSafeEqual(a, b);
     }
 
     function strictBase64(value, maxBytes) {
@@ -756,18 +1495,18 @@ const WailsTransportV2 = (() => {
             || Math.ceil((encoded.length + 32) / 1024) * 1024;
         const needed = Math.max(0, target - encoded.length - 2);
         if (needed > 0) {
-            message.p = crypto.randomBytes(Math.ceil(needed * 0.75) + 2).toString('base64').slice(0, needed);
+            message.p = nodeCrypto.randomBytes(Math.ceil(needed * 0.75) + 2).toString('base64').slice(0, needed);
             encoded = JSON.stringify(message);
         }
         return Buffer.from(encoded, 'utf8');
     }
 
     function newSession(src) {
-        const secret = crypto.randomBytes(32);
-        const sessionId = crypto.randomBytes(16).toString('hex');
+        const secret = nodeCrypto.randomBytes(32);
+        const sessionId = nodeCrypto.randomBytes(16).toString('hex');
         const c2sStart = randomUint64Start();
         const s2cStart = randomUint64Start();
-        const epoch = crypto.randomBytes(4).readUInt32BE(0) || 1;
+        const epoch = nodeCrypto.randomBytes(4).readUInt32BE(0) || 1;
         const session = {
             src,
             sessionId,
@@ -775,14 +1514,17 @@ const WailsTransportV2 = (() => {
             secret,
             c2sKey: deriveKey(secret, sessionId, 'c2s'),
             s2cKey: deriveKey(secret, sessionId, 's2c'),
-            c2sPrefix: crypto.randomBytes(IV_PREFIX_BYTES),
-            s2cPrefix: crypto.randomBytes(IV_PREFIX_BYTES),
+            c2sPrefix: nodeCrypto.randomBytes(IV_PREFIX_BYTES),
+            s2cPrefix: nodeCrypto.randomBytes(IV_PREFIX_BYTES),
             c2sStart,
             s2cNext: s2cStart,
             s2cStart,
             c2sReplay: { max: c2sStart - 1n, bitmap: 0n },
             frameWindowAt: Date.now(),
             frameCount: 0,
+            frameBytes: 0,
+            kindWindows: new Map(),
+            evidenceWindow: null,
             // One-time Poly1305 key batch for the client's own liveness heartbeat (separate from the
             // AES-GCM transport above) - real per-session CSPRNG output instead of a hardcoded
             // constant or a derived key. Node's crypto.randomBytes, same trust level as the
@@ -791,7 +1533,7 @@ const WailsTransportV2 = (() => {
             // sendClientInit re-fire (see wailsHeartbeatKeyBatch below) returns the same batch
             // instead of silently rotating it out from under an already-running heartbeat thread -
             // the same bug class server.lua's own comment on this describes for the old design.
-            heartbeatKeyBatch: Array.from({ length: HEARTBEAT_KEY_INITIAL_BATCH_SIZE }, () => crypto.randomBytes(32)),
+            heartbeatKeyBatch: Array.from({ length: HEARTBEAT_KEY_INITIAL_BATCH_SIZE }, () => nodeCrypto.randomBytes(32)),
         };
         sessions.set(src, session);
         return session;
@@ -805,6 +1547,10 @@ const WailsTransportV2 = (() => {
     function destroySession(src) {
         const session = sessions.get(src);
         if (!session) return false;
+        if (session.evidenceWindow) {
+            evidenceOutboundByCaptureId.delete(session.evidenceWindow.captureId);
+            session.evidenceWindow = null;
+        }
         session.secret.fill(0);
         session.c2sKey.fill(0);
         session.s2cKey.fill(0);
@@ -812,6 +1558,37 @@ const WailsTransportV2 = (() => {
         session.s2cPrefix.fill(0);
         for (const key of session.heartbeatKeyBatch) key.fill(0);
         sessions.delete(src);
+        return true;
+    }
+
+    function setEvidenceWindow(src, captureId, enabled) {
+        const session = sessions.get(src);
+        if (!session) return false;
+        if (typeof captureId !== 'string'
+            || captureId.length > 96
+            || !/^\d+-\d+-\d+$/.test(captureId)
+            || typeof enabled !== 'boolean') {
+            return false;
+        }
+        if (!enabled) {
+            if (
+                !session.evidenceWindow
+                || session.evidenceWindow.epoch !== session.epoch
+                || session.evidenceWindow.captureId !== captureId
+            ) {
+                return false;
+            }
+            session.evidenceWindow = null;
+            session.kindWindows.delete('evidence_upload:window');
+            evidenceOutboundByCaptureId.delete(captureId);
+            return true;
+        }
+        if (session.evidenceWindow) {
+            return session.evidenceWindow.epoch === session.epoch
+                && session.evidenceWindow.captureId === captureId;
+        }
+        session.evidenceWindow = { captureId, epoch: session.epoch };
+        session.kindWindows.delete('evidence_upload:window');
         return true;
     }
 
@@ -830,14 +1607,42 @@ const WailsTransportV2 = (() => {
         };
     }
 
-    function rateAllowed(session) {
+    function rateAllowed(session, frameBytes) {
         const now = Date.now();
-        if (now - session.frameWindowAt >= FRAME_RATE_WINDOW_MS) {
+        const elapsed = now - session.frameWindowAt;
+        // Wall-clock corrections must not pin a session inside an old exhausted window. A
+        // backwards NTP/manual clock step starts a fresh bounded window just like an elapsed one.
+        if (elapsed < 0 || elapsed >= FRAME_RATE_WINDOW_MS) {
             session.frameWindowAt = now;
             session.frameCount = 0;
+            session.frameBytes = 0;
         }
+        if (session.frameBytes + frameBytes > MAX_FRAME_BYTES_PER_WINDOW) return false;
         session.frameCount += 1;
+        session.frameBytes += frameBytes;
         return session.frameCount <= MAX_FRAMES_PER_WINDOW;
+    }
+
+    function kindRateAllowed(session, kind, body, plaintextBytes) {
+        const limit = KIND_LIMITS[kind];
+        if (!limit) return { ok: false, error: 'unsupported_message_type' };
+        if (plaintextBytes > limit.maxBytes) return { ok: false, error: 'message_kind_too_large' };
+        const evidenceWindowMatches = kind === 'evidence_upload'
+            && session.evidenceWindow
+            && session.evidenceWindow.epoch === session.epoch
+            && isPlainObject(body)
+            && body.captureId === session.evidenceWindow.captureId;
+        const burst = evidenceWindowMatches ? limit.evidenceBurst : limit.burst;
+        const now = Date.now();
+        const bucketKey = evidenceWindowMatches ? `${kind}:window` : kind;
+        let bucket = session.kindWindows.get(bucketKey);
+        if (!bucket || now - bucket.windowAt < 0 || now - bucket.windowAt >= FRAME_RATE_WINDOW_MS) {
+            bucket = { windowAt: now, count: 0 };
+            session.kindWindows.set(bucketKey, bucket);
+        }
+        if (bucket.count >= burst) return { ok: false, error: 'message_kind_rate_exceeded' };
+        bucket.count += 1;
+        return { ok: true };
     }
 
     function encryptServerFrame(session, kind, body, laneIndex) {
@@ -848,11 +1653,14 @@ const WailsTransportV2 = (() => {
 
         const iv = ivFor(session.s2cPrefix, sequence);
         const aad = buildAad(session.sessionId, session.epoch, sequence.toString(), laneIndex);
-        const cipher = crypto.createCipheriv('aes-256-gcm', session.s2cKey, iv, { authTagLength: AUTH_TAG_BYTES });
+        const plaintext = paddedPlaintext(kind, body);
+        if (plaintext.length > MAX_PLAINTEXT_BYTES) return null;
+        const cipher = nodeCrypto.createCipheriv('aes-256-gcm', session.s2cKey, iv, { authTagLength: AUTH_TAG_BYTES });
         cipher.setAAD(aad);
-        const encrypted = Buffer.concat([cipher.update(paddedPlaintext(kind, body)), cipher.final()]);
+        const encrypted = Buffer.concat([cipher.update(plaintext), cipher.final()]);
         const ciphertext = Buffer.concat([encrypted, cipher.getAuthTag()]);
-        return JSON.stringify({
+        if (ciphertext.length > MAX_CIPHERTEXT_BYTES) return null;
+        const frameJson = JSON.stringify({
             v: PROTOCOL_VERSION,
             sid: session.sessionId,
             e: session.epoch,
@@ -861,44 +1669,65 @@ const WailsTransportV2 = (() => {
             i: iv.toString('base64'),
             c: ciphertext.toString('base64'),
         });
+        return Buffer.byteLength(frameJson, 'utf8') <= MAX_FRAME_JSON_BYTES ? frameJson : null;
     }
 
-    function emitViolation(src, reason, detail) {
+    function emitViolation(src, reason, detail, authenticated, sessionId, sessionEpoch) {
         if (typeof emit !== 'function') return;
             emit(
                 'wails:transport:v2:violation',
                 internalEventCapability,
                 src,
                 String(reason).slice(0, 64),
-                String(detail || '').slice(0, 160)
+                String(detail || '').slice(0, 160),
+                authenticated === true,
+                typeof sessionId === 'string' ? sessionId : null,
+                Number.isInteger(sessionEpoch) ? sessionEpoch : null
             );
     }
 
     function decryptClientFrame(src, laneIndex, frameJson) {
-        const session = sessions.get(src);
-        if (!session) return { ok: false, ignored: true, error: 'no_session' };
-        if (!rateAllowed(session)) return { ok: false, error: 'frame_rate_exceeded' };
         if (typeof frameJson !== 'string' || frameJson.length === 0 || frameJson.length > MAX_FRAME_JSON_BYTES) {
-            return { ok: false, error: 'invalid_frame_size' };
+            return { ok: false, authenticated: false, error: 'invalid_frame_size' };
+        }
+        const frameBytes = Buffer.byteLength(frameJson, 'utf8');
+        if (frameBytes > MAX_FRAME_JSON_BYTES) {
+            return { ok: false, authenticated: false, error: 'invalid_frame_size' };
+        }
+        const session = sessions.get(src);
+        if (!session) return { ok: false, authenticated: false, ignored: true, error: 'no_session' };
+        if (!rateAllowed(session, frameBytes)) {
+            return { ok: false, authenticated: false, error: 'frame_rate_exceeded' };
         }
 
         let frame;
-        try { frame = JSON.parse(frameJson); } catch (_) { return { ok: false, error: 'invalid_frame_json' }; }
-        if (!frame || frame.v !== PROTOCOL_VERSION || frame.sid !== session.sessionId || frame.e !== session.epoch) {
-            return { ok: false, ignored: true, error: 'session_mismatch' };
+        try { frame = JSON.parse(frameJson); } catch (_) {
+            return { ok: false, authenticated: false, error: 'invalid_frame_json' };
         }
-        if (frame.l !== laneIndex) return { ok: false, error: 'lane_mismatch' };
+        if (!hasOnlyKeys(frame, new Set(['v', 'sid', 'e', 'q', 'l', 'i', 'c']))) {
+            return { ok: false, authenticated: false, error: 'invalid_frame_envelope' };
+        }
+        if (!frame || frame.v !== PROTOCOL_VERSION || frame.sid !== session.sessionId || frame.e !== session.epoch) {
+            return { ok: false, authenticated: false, ignored: true, error: 'session_mismatch' };
+        }
+        if (frame.l !== laneIndex) return { ok: false, authenticated: false, error: 'lane_mismatch' };
 
         const sequence = parseSequence(frame.q);
-        if (sequence === null || sequence < session.c2sStart) return { ok: false, error: 'invalid_sequence' };
-        if (!canAcceptSequence(session.c2sReplay, sequence)) return { ok: false, error: 'replay' };
+        if (sequence === null || sequence < session.c2sStart) {
+            return { ok: false, authenticated: false, error: 'invalid_sequence' };
+        }
+        if (!canAcceptSequence(session.c2sReplay, sequence)) {
+            return { ok: false, authenticated: false, error: 'replay' };
+        }
 
         const iv = strictBase64(frame.i, 12);
-        const ciphertextAndTag = strictBase64(frame.c, MAX_CIPHERTEXT_BYTES + AUTH_TAG_BYTES);
+        const ciphertextAndTag = strictBase64(frame.c, MAX_CIPHERTEXT_BYTES);
         if (!iv || iv.length !== 12 || !ciphertextAndTag || ciphertextAndTag.length <= AUTH_TAG_BYTES) {
-            return { ok: false, error: 'invalid_ciphertext' };
+            return { ok: false, authenticated: false, error: 'invalid_ciphertext' };
         }
-        if (!timingSafeBufferEqual(iv, ivFor(session.c2sPrefix, sequence))) return { ok: false, error: 'iv_mismatch' };
+        if (!timingSafeBufferEqual(iv, ivFor(session.c2sPrefix, sequence))) {
+            return { ok: false, authenticated: false, error: 'iv_mismatch' };
+        }
 
         const ciphertext = ciphertextAndTag.subarray(0, ciphertextAndTag.length - AUTH_TAG_BYTES);
         const tag = ciphertextAndTag.subarray(ciphertextAndTag.length - AUTH_TAG_BYTES);
@@ -906,20 +1735,43 @@ const WailsTransportV2 = (() => {
 
         let plaintext;
         try {
-            const decipher = crypto.createDecipheriv('aes-256-gcm', session.c2sKey, iv, { authTagLength: AUTH_TAG_BYTES });
+            const decipher = nodeCrypto.createDecipheriv('aes-256-gcm', session.c2sKey, iv, { authTagLength: AUTH_TAG_BYTES });
             decipher.setAAD(aad);
             decipher.setAuthTag(tag);
             plaintext = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
         } catch (_) {
-            return { ok: false, error: 'auth_failed' };
+            return { ok: false, authenticated: false, error: 'auth_failed' };
+        }
+        if (plaintext.length > MAX_PLAINTEXT_BYTES) {
+            return { ok: false, authenticated: true, error: 'plaintext_too_large' };
         }
 
         let message;
-        try { message = JSON.parse(plaintext.toString('utf8')); } catch (_) { return { ok: false, error: 'invalid_plaintext' }; }
-        if (!message || typeof message.t !== 'string' || !/^[a-z0-9_:-]{1,64}$/.test(message.t)) {
-            return { ok: false, error: 'invalid_message_type' };
+        try { message = JSON.parse(plaintext.toString('utf8')); } catch (_) {
+            return { ok: false, authenticated: true, error: 'invalid_plaintext' };
         }
-        if (message.b === null || typeof message.b !== 'object') return { ok: false, error: 'invalid_message_body' };
+        if (
+            !hasOnlyKeys(message, new Set(['t', 'b', 'p']))
+            || typeof message.p !== 'string'
+            || typeof message.t !== 'string'
+            || !/^[a-z0-9_:-]{1,64}$/.test(message.t)
+        ) {
+            return { ok: false, authenticated: true, error: 'invalid_message_type' };
+        }
+        if (!isPlainObject(message.b)) {
+            return { ok: false, authenticated: true, error: 'invalid_message_body' };
+        }
+        const kindBudget = kindRateAllowed(session, message.t, message.b, plaintext.length);
+        if (!kindBudget.ok) {
+            // A valid peer can exceed a rate bucket because of queue retries or a rolling-deploy
+            // regression. It is reconnect-only evidence, never sufficient for permanent
+            // enforcement. Authenticated semantic/size violations remain enforceable.
+            return {
+                ok: false,
+                authenticated: kindBudget.error !== 'message_kind_rate_exceeded',
+                error: kindBudget.error,
+            };
+        }
 
         commitSequence(session.c2sReplay, sequence);
         return {
@@ -931,6 +1783,7 @@ const WailsTransportV2 = (() => {
     }
 
     function handleClientFrame(src, laneIndex, frameJson) {
+        const eventSession = sessions.get(src);
         const result = decryptClientFrame(src, laneIndex, frameJson);
         if (result.ok) {
             if (typeof emit === 'function') {
@@ -945,7 +1798,16 @@ const WailsTransportV2 = (() => {
             }
             return result;
         }
-        if (!result.ignored) emitViolation(src, result.error, `lane=${laneIndex + 1}`);
+        if (!result.ignored) {
+            emitViolation(
+                src,
+                result.error,
+                `lane=${laneIndex + 1}`,
+                result.authenticated === true,
+                eventSession?.sessionId,
+                eventSession?.epoch
+            );
+        }
         return result;
     }
 
@@ -968,16 +1830,25 @@ const WailsTransportV2 = (() => {
     // Called by server.lua after an already-authenticated heartbeat reaches the low-water mark -
     // never by the NUI/AES control route. Always appends genuinely fresh keys, unlike the
     // idempotent initial batch above. Returns only the newly appended keys, not the full history;
-    // server.lua appends the raw keys before sending this JSON directly to the client.
+    // server.lua appends the raw keys before sending this JSON directly to the client. Do not also
+    // retain every refill in this Node session: redundant wailsHeartbeatKeyBatch calls only need
+    // the immutable initial fingerprint/batch, while Lua owns the live append/compaction state.
     registerPrivateExport('wailsHeartbeatKeyRefill', (sourceValue) => {
         const session = sessions.get(Number(sourceValue));
         if (!session) return null;
-        const fresh = Array.from({ length: HEARTBEAT_KEY_REFILL_BATCH_SIZE }, () => crypto.randomBytes(32));
-        session.heartbeatKeyBatch.push(...fresh);
-        return JSON.stringify(fresh.map((k) => k.toString('hex')));
+        const fresh = Array.from({ length: HEARTBEAT_KEY_REFILL_BATCH_SIZE }, () => nodeCrypto.randomBytes(32));
+        const payload = JSON.stringify(fresh.map((k) => k.toString('hex')));
+        for (const key of fresh) key.fill(0);
+        return payload;
     });
     registerPrivateExport('wailsTransportDestroySession', (sourceValue) => destroySession(Number(sourceValue)));
     registerPrivateExport('wailsTransportHasSession', (sourceValue) => sessions.has(Number(sourceValue)));
+    // Evidence gets a higher per-kind burst only while server.lua has explicitly opened this
+    // exact capture on this exact transport session. An injected client cannot call private CFX
+    // exports cross-resource or select its own high-budget capture id.
+    registerPrivateExport('wailsTransportSetEvidenceWindow', (sourceValue, captureId, enabled) =>
+        setEvidenceWindow(Number(sourceValue), captureId, enabled)
+    );
     registerPrivateExport('wailsTransportSendControl', (sourceValue, kind, bodyJson, laneValue) => {
         const src = Number(sourceValue);
         const session = sessions.get(src);
@@ -1014,6 +1885,7 @@ const WailsTransportV2 = (() => {
         newSession,
         getOrCreateSession,
         destroySession,
+        setEvidenceWindow,
         publicSessionConfig,
         encryptServerFrame,
         decryptClientFrame,

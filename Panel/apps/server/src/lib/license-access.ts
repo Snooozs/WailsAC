@@ -32,6 +32,21 @@ export async function getOwnedLicense(licenseId: string, user: NonNullable<Reque
 }
 
 /**
+ * Privileged server-control operations must not be delegated through the normal member permission
+ * model. A member with a broad dashboard permission could otherwise turn that one grant into an
+ * FXServer compromise (for example by stopping the anticheat through the remote console, or by
+ * granting an accomplice a stronger role). Platform staff still retain their explicit admin path.
+ */
+export async function getLicenseForOwnerOrPlatformAdmin(
+  licenseId: string,
+  user: NonNullable<Request["user"]>
+) {
+  return db.license.findFirst({
+    where: user.isAdmin ? { id: licenseId } : { id: licenseId, ownerId: user.id },
+  });
+}
+
+/**
  * Returns a license only when the user is the owner, or an explicitly invited member holding
  * `permission` (or "ANY"/"ALL" per hasPermission's wildcard rules). This is the enforcement point
  * for every per-license action a low-privilege invited member should NOT get by default - before
@@ -88,4 +103,62 @@ export function isLicenseAdminTier(
  *  already-fetched license+members shape from getLicenseForPermission. */
 export async function isLicenseAdmin(licenseId: string, user: NonNullable<Request["user"]>): Promise<boolean> {
   return (await getLicenseForPermission(licenseId, user, "MANAGE_ADMINS")) !== null;
+}
+
+/**
+ * One-query access snapshot for a realtime dashboard socket. Membership and detail permission
+ * come from the same License read and can be revalidated together for a long-lived connection.
+ */
+export async function getRealtimeLicenseAccess(
+  licenseId: string,
+  user: NonNullable<Request["user"]>
+): Promise<{
+  fullAccess: boolean;
+  permissions: Permission[];
+  canSeeReason: boolean;
+} | null> {
+  if (user.isAdmin) {
+    const license = await db.license.findUnique({
+      where: { id: licenseId },
+      select: { id: true },
+    });
+    return license
+      ? { fullAccess: true, permissions: [], canSeeReason: true }
+      : null;
+  }
+
+  const discordIds = await resolveDiscordIds(user.id);
+  const memberWhere = {
+    OR: [
+      { userId: user.id },
+      ...(discordIds.length > 0 ? [{ discordId: { in: discordIds } }] : []),
+    ],
+  };
+  const license = await db.license.findFirst({
+    where: {
+      id: licenseId,
+      OR: [
+        { ownerId: user.id },
+        { members: { some: { userId: user.id } } },
+        ...(discordIds.length > 0
+          ? [{ members: { some: { discordId: { in: discordIds } } } }]
+          : []),
+      ],
+    },
+    select: {
+      ownerId: true,
+      members: {
+        where: memberWhere,
+        select: { permissions: true },
+      },
+    },
+  });
+  if (!license) return null;
+  const fullAccess = license.ownerId === user.id;
+  const permissions = license.members[0]?.permissions ?? [];
+  return {
+    fullAccess,
+    permissions,
+    canSeeReason: fullAccess || hasPermission(permissions, "MANAGE_ADMINS"),
+  };
 }

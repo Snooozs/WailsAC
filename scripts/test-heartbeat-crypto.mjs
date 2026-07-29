@@ -222,4 +222,363 @@ assert.ok(
 );
 console.log("Tamper rejection (flipped plaintext byte changes the tag): PASS");
 
+// --- Part 5: exact production v9 serializer -> MAC -> production parser wire roundtrip --------
+
+const clientFingerprintBlock = extract(
+  client,
+  "local function detectionConfigFingerprint(config)",
+  "local function isValidPolicyRevision",
+);
+const serverFingerprintBlock = extract(
+  server,
+  "function WailsSessionSecurityPrivate.detectionConfigFingerprint(config)",
+  "function WailsSessionSecurityPrivate.recordDetectionConfigSnapshot",
+);
+const clientV9SerializerBlock = extract(
+  client,
+  "                local plaintext = 'v9|'",
+  "                -- Keep the Cfx/msgpack boundary text-only.",
+);
+const serverV9ParserBlock = extract(
+  server,
+  "    local sessionPart, transportSessionIdPart, transportSessionEpochPart,",
+  "    if type(sessionPart) ~= 'string'",
+);
+const serverGenerationValidationBlock = extract(
+  server,
+  "function WailsSessionSecurityPrivate.validClientBootGeneration",
+  "function WailsSessionSecurityPrivate.detectionConfigFingerprint",
+);
+const serverHeartbeatPulseShapeBlock = extract(
+  server,
+  "local HEARTBEAT_SECURITY_PULSE_MAX",
+  "local function validateHeartbeatSecurityPulses",
+);
+const serverV9ShapeGuardBlock = extract(
+  server,
+  "    local sessionPart, transportSessionIdPart, transportSessionEpochPart,",
+  "    local key = heartbeatKeyForCounter(src, counter)",
+);
+
+function fingerprintWithLua(fingerprintBlock, assignments, isServer) {
+  const script = `
+local Trusted = {
+    next = next,
+    tostring = tostring,
+    table = { sort = table.sort },
+    string = { byte = string.byte },
+}
+local WailsSessionSecurityPrivate = {}
+${fingerprintBlock}
+local config = {}
+${assignments.map(([key, value]) => `config[${luaStringLiteral(Buffer.from(key, "utf8"))}] = ${value ? "true" : "false"}`).join("\n")}
+return ${isServer ? "WailsSessionSecurityPrivate.detectionConfigFingerprint" : "detectionConfigFingerprint"}(config)
+`;
+  return runLua(script);
+}
+
+const configOrderA = [["NoClip", true], ["AntiTamper", false], ["Zeta", true]];
+const configOrderB = [...configOrderA].reverse();
+const clientFingerprint = fingerprintWithLua(clientFingerprintBlock, configOrderA, false);
+const serverFingerprint = fingerprintWithLua(serverFingerprintBlock, configOrderA, true);
+assert.equal(clientFingerprint, serverFingerprint, "client/server config fingerprints must match");
+assert.equal(
+  fingerprintWithLua(clientFingerprintBlock, configOrderB, false),
+  clientFingerprint,
+  "client fingerprint must be independent of table insertion/iteration order",
+);
+assert.equal(
+  fingerprintWithLua(serverFingerprintBlock, configOrderB, true),
+  serverFingerprint,
+  "server fingerprint must be independent of table insertion/iteration order",
+);
+assert.notEqual(
+  fingerprintWithLua(clientFingerprintBlock, [["NoClip", false], ["AntiTamper", false], ["Zeta", true]], false),
+  clientFingerprint,
+  "changing a policy boolean must change the fingerprint",
+);
+assert.notEqual(
+  fingerprintWithLua(clientFingerprintBlock, [["NoClipX", true], ["AntiTamper", false], ["Zeta", true]], false),
+  clientFingerprint,
+  "changing a policy key/length must change the fingerprint",
+);
+
+function serializeV9WithProductionLua() {
+  const script = `
+local Trusted = {
+    tostring = tostring,
+    next = next,
+    table = { sort = table.sort },
+    string = { byte = string.byte },
+}
+${clientFingerprintBlock}
+local sessionToken = "0123456789abcdef0123456789abcdef"
+local transportSessionId = "${"b2".repeat(16)}"
+local transportEpoch = 77
+local clientBootGeneration = "BootGenerationA17"
+local heartbeatBrowserCapability = "${"a1".repeat(32)}"
+local heartbeatCounter = 101
+local tamperCount = 2
+local liveStateCounter = 303
+local clientFullyInitialized = true
+local detectionConfigRevision = 404
+local detectionConfig = { NoClip = true, AntiTamper = false, Zeta = true }
+local gameplayProofRevision = 505
+local gameplayProofEnabled = false
+local nativeWatchRevision = 606
+local nativeWatchExpectedEnabled = true
+local securityThreadPulses = {
+    nativeWatch = 707,
+    heartbeat = 808,
+    chunkEnvironment = 909,
+    globalWatchdog = 1001,
+    nativeExecWatchdog = 1102,
+    nativeCrossCheck = 1203,
+    gameplayThread = 1304,
+    gameplayDecision = 1405,
+}
+local function heartbeatTamperReason() return "tamper:A" end
+local function heartbeatDetectionReportWitness() return "77,404,NoClip,reason-code" end
+${clientV9SerializerBlock}
+return plaintext
+`;
+  return runLua(script);
+}
+
+function parseV9WithProductionLua(plaintext) {
+  const script = `
+${serverV9ParserBlock}
+if sessionPart == nil then return "NIL" end
+return table.concat({
+    sessionPart,
+    transportSessionIdPart,
+    tostring(transportSessionEpoch),
+    bootGeneration,
+    browserGenerationPart,
+    tostring(counter),
+    tostring(tamperCount),
+    tamperFinding,
+    reportWitness,
+    tostring(liveStateCounter),
+    clientReadyWitness and "1" or "0",
+    tostring(configRevision),
+    configFingerprintPart,
+    tostring(proofRevision),
+    proofEnabled and "1" or "0",
+    tostring(nativeWatchRevision),
+    nativeWatchEnabled and "1" or "0",
+    tostring(nativeWatchPulse),
+    tostring(heartbeatPulse),
+    tostring(chunkPulse),
+    tostring(globalPulse),
+    tostring(nativeExecPulse),
+    tostring(crossCheckPulse),
+    tostring(gameplayPulse),
+    tostring(gameplayDecisionPulse),
+}, string.char(31))
+`;
+  return runLua(`local plaintext = ${luaStringLiteral(Buffer.from(plaintext, "utf8"))}\n${script}`);
+}
+
+function validateV9ShapeWithProductionLua(plaintext) {
+  const script = `
+local WailsSessionSecurityPrivate = {}
+${serverGenerationValidationBlock}
+${serverHeartbeatPulseShapeBlock}
+local function logMalformedHeartbeatPacket() end
+WailsSessionSecurityPrivate.disconnectClientSession = function()
+    return "REJECT"
+end
+local src = 1
+local tag = string.rep("0", 32)
+local identityToken = "0123456789abcdef0123456789abcdef"
+local identityTransportSessionId = "${"b2".repeat(16)}"
+local identityTransportSessionEpoch = 77
+${serverV9ShapeGuardBlock}
+return "ACCEPT"
+`;
+  return runLua(`local plaintext = ${luaStringLiteral(Buffer.from(plaintext, "utf8"))}\n${script}`);
+}
+
+function replaceV9Field(plaintext, index, value) {
+  const fields = plaintext.split("|");
+  assert.equal(fields.length, 26, "v9 test fixture must contain the prefix plus 25 fields");
+  fields[index] = value;
+  return fields.join("|");
+}
+
+const productionV9Plaintext = serializeV9WithProductionLua();
+const expectedV9Fields = [
+  "0123456789abcdef0123456789abcdef",
+  "b2".repeat(16),
+  "77",
+  "BootGenerationA17",
+  "a1".repeat(32),
+  "101",
+  "2",
+  "tamper:A",
+  "77,404,NoClip,reason-code",
+  "303",
+  "1",
+  "404",
+  clientFingerprint,
+  "505",
+  "0",
+  "606",
+  "1",
+  "707",
+  "808",
+  "909",
+  "1001",
+  "1102",
+  "1203",
+  "1304",
+  "1405",
+];
+assert.deepEqual(
+  parseV9WithProductionLua(productionV9Plaintext).split(String.fromCharCode(31)),
+  expectedV9Fields,
+  "production v9 serializer/parser field order drifted",
+);
+
+const productionWireKey = crypto.randomBytes(32);
+const productionWireBytes = Buffer.from(productionV9Plaintext, "utf8");
+const productionClientTag = macWithLua(clientPolyBlock, productionWireKey, productionWireBytes);
+const productionServerTag = macWithLua(serverPolyAndLookup, productionWireKey, productionWireBytes);
+assert.equal(
+  productionClientTag.toString("hex"),
+  productionServerTag.toString("hex"),
+  "the exact serialized v9 frame must authenticate identically on client and server",
+);
+assert.equal(
+  parseV9WithProductionLua(productionV9Plaintext.replace(/\|[^|]+$/, "")),
+  "NIL",
+  "a v9 frame missing its last witness field must not parse",
+);
+assert.equal(
+  parseV9WithProductionLua(`${productionV9Plaintext}|extra`),
+  "NIL",
+  "a v9 frame with an extra field must not parse",
+);
+assert.equal(
+  parseV9WithProductionLua(productionV9Plaintext.replace(/^v9\|/, "v8|")),
+  "NIL",
+  "a legacy protocol prefix must not enter the v9 parser",
+);
+const reorderedFields = productionV9Plaintext.split("|");
+[reorderedFields[18], reorderedFields[19]] = [reorderedFields[19], reorderedFields[18]];
+const reorderedPlaintext = reorderedFields.join("|");
+assert.notEqual(
+  macWithLua(serverPolyAndLookup, productionWireKey, Buffer.from(reorderedPlaintext, "utf8")).toString("hex"),
+  productionClientTag.toString("hex"),
+  "reordering two syntactically valid witnesses must invalidate the original frame tag",
+);
+assert.equal(
+  validateV9ShapeWithProductionLua(productionV9Plaintext),
+  "ACCEPT",
+  "the production v9 fixture must pass the exact server shape guard",
+);
+for (const [label, invalidPlaintext] of [
+  ["proofEnabled outside the binary domain", replaceV9Field(productionV9Plaintext, 15, "2")],
+  ["nativeWatchEnabled outside the binary domain", replaceV9Field(productionV9Plaintext, 17, "2")],
+  ["config revision above the protocol maximum", replaceV9Field(productionV9Plaintext, 12, "1000000000001")],
+  ["heartbeat pulse above the protocol maximum", replaceV9Field(productionV9Plaintext, 19, "1000000000001")],
+  ["zero tamper count with a finding", replaceV9Field(productionV9Plaintext, 7, "0")],
+  [
+    "positive tamper count without a finding",
+    replaceV9Field(replaceV9Field(productionV9Plaintext, 7, "1"), 8, "-"),
+  ],
+]) {
+  assert.equal(
+    validateV9ShapeWithProductionLua(invalidPlaintext),
+    "REJECT",
+    `production v9 shape guard must reject ${label}`,
+  );
+}
+
+// --- Part 6: exact bounded policy-history semantics (multiple updates, copy, TTL, wrap) --------
+
+const serverPolicyHistoryBlock = extract(
+  server,
+  "function WailsSessionSecurityPrivate.timerDelta",
+  "function WailsSessionSecurityPrivate.bytesToHex",
+);
+const policyHistoryResult = runLua(`
+local now = 100
+local function GetGameTimer() return now end
+local WailsSessionSecurityPrivate = {
+    timerModulus = 4294967296,
+    timerHalfRange = 2147483648,
+    connectionEpochs = {},
+    nextConnectionEpoch = 0,
+    detectionConfigRevision = 10,
+    detectionConfigHistory = {},
+    detectionConfigHistoryTtlMs = 120000,
+    detectionConfigHistoryMax = 32,
+}
+${serverPolicyHistoryBlock}
+
+local revision10 = { NoClip = true }
+WailsSessionSecurityPrivate.recordDetectionConfigSnapshot(revision10, 10)
+revision10.NoClip = false
+WailsSessionSecurityPrivate.detectionConfigRevision = 11
+local revision11 = { NoClip = false, AntiTamper = true }
+WailsSessionSecurityPrivate.recordDetectionConfigSnapshot(revision11, 11)
+WailsSessionSecurityPrivate.detectionConfigRevision = 12
+local current = { NoClip = true, AntiTamper = true, Zeta = false }
+local resolved10 = WailsSessionSecurityPrivate.resolveDetectionConfig(10, current)
+local resolved11 = WailsSessionSecurityPrivate.resolveDetectionConfig(11, current)
+local resolved12 = WailsSessionSecurityPrivate.resolveDetectionConfig(12, current)
+local copyHeld = resolved10 and resolved10.NoClip == true
+local multiUpdateHeld = resolved11 and resolved11.NoClip == false and resolved11.AntiTamper == true
+local currentHeld = resolved12 == current
+
+now = 120100
+local expiredAtBoundary = WailsSessionSecurityPrivate.resolveDetectionConfig(10, current) == nil
+
+WailsSessionSecurityPrivate.detectionConfigHistory = {}
+WailsSessionSecurityPrivate.detectionConfigHistoryMax = 3
+WailsSessionSecurityPrivate.detectionConfigHistoryTtlMs = 1000000
+now = 200000
+for revision = 1, 4 do
+    WailsSessionSecurityPrivate.recordDetectionConfigSnapshot({ [tostring(revision)] = true }, revision)
+end
+WailsSessionSecurityPrivate.detectionConfigRevision = 5
+local evictedOldest = WailsSessionSecurityPrivate.resolveDetectionConfig(1, {}) == nil
+local retainedNext = WailsSessionSecurityPrivate.resolveDetectionConfig(2, {}) ~= nil
+local bounded = #WailsSessionSecurityPrivate.detectionConfigHistory == 3
+
+WailsSessionSecurityPrivate.detectionConfigHistory = {}
+WailsSessionSecurityPrivate.detectionConfigHistoryMax = 32
+WailsSessionSecurityPrivate.detectionConfigHistoryTtlMs = 200
+WailsSessionSecurityPrivate.detectionConfigRevision = 20
+now = 4294967200
+WailsSessionSecurityPrivate.recordDetectionConfigSnapshot({ Wrap = true }, 19)
+now = 50
+local wrapStillValid = WailsSessionSecurityPrivate.resolveDetectionConfig(19, {}) ~= nil
+now = 200
+local wrapExpired = WailsSessionSecurityPrivate.resolveDetectionConfig(19, {}) == nil
+
+return table.concat({
+    tostring(copyHeld),
+    tostring(multiUpdateHeld),
+    tostring(currentHeld),
+    tostring(expiredAtBoundary),
+    tostring(evictedOldest),
+    tostring(retainedNext),
+    tostring(bounded),
+    tostring(wrapStillValid),
+    tostring(wrapExpired),
+}, ",")
+`);
+assert.equal(
+  policyHistoryResult,
+  "true,true,true,true,true,true,true,true,true",
+  "bounded config history must preserve exact snapshots across updates, eviction, TTL and timer wrap",
+);
+
+console.log("Config fingerprint client/server semantics + ordering/mutation vectors: PASS");
+console.log("Heartbeat v9 production serializer/MAC/parser wire roundtrip: PASS");
+console.log("Heartbeat v9 production shape guard negative semantics: PASS");
+console.log("Bounded policy revision history semantics (copy/TTL/eviction/wrap): PASS");
 console.log("\nWails heartbeat authentication end-to-end validation (real Lua VM + RFC oracle): PASS");

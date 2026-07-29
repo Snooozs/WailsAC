@@ -27,18 +27,22 @@ import { formatDate } from "@/lib/format";
 import type { Member, Permission } from "@/lib/types";
 import { useAddMember, useLookupDiscordUser, useMembers, useRemoveMember, useUpdateMemberPermissions } from "@/lib/queries";
 
-// Ported from the pre-rewrite project's Permission enum/labels (admins/page.tsx) - trimmed to the
-// permissions this rewrite's backend actually enforces (see license-access.ts's
-// getLicenseForPermission and each route's gate).
+// Delegated members get dashboard-only permissions. Membership administration and arbitrary
+// FXServer commands are owner/platform-admin-only server controls and intentionally have no
+// checkbox here.
 const PERMISSION_OPTIONS: { value: Permission; label: string; description: string }[] = [
-  { value: "ALL", label: "All permissions", description: "Full owner-equivalent access to everything below" },
-  { value: "MANAGE_ADMINS", label: "Manage admins", description: "Add, remove, and edit other members' permissions" },
+  { value: "ALL", label: "All dashboard permissions", description: "Full access to the delegatable dashboard actions below" },
   { value: "MANAGE_BANS", label: "Manage bans", description: "View, create, and delete bans" },
   { value: "PLAYERS_LOOKUP", label: "Player lookup", description: "Search and view player records" },
   { value: "VIEW_LOGS", label: "View logs", description: "View server logs" },
-  { value: "RUN_COMMANDS", label: "Run commands", description: "Execute remote console commands on the FiveM server" },
   { value: "CONFIGURATION", label: "Configuration", description: "Change server settings and detection configuration" },
 ];
+
+const DELEGATABLE_PERMISSIONS = new Set<Permission>(PERMISSION_OPTIONS.map((option) => option.value));
+
+function delegatablePermissions(permissions: Permission[]): Permission[] {
+  return permissions.filter((permission) => DELEGATABLE_PERMISSIONS.has(permission));
+}
 
 function PermissionChecklist({
   selected,
@@ -170,7 +174,7 @@ function AddMemberDialog({ licenseId }: { licenseId: string }) {
 
 function EditPermissionsDialog({ licenseId, member }: { licenseId: string; member: Member }) {
   const [open, setOpen] = useState(false);
-  const [permissions, setPermissions] = useState<Permission[]>(member.permissions);
+  const [permissions, setPermissions] = useState<Permission[]>(delegatablePermissions(member.permissions));
   const updatePermissions = useUpdateMemberPermissions(licenseId);
 
   return (
@@ -178,7 +182,7 @@ function EditPermissionsDialog({ licenseId, member }: { licenseId: string; membe
       open={open}
       onOpenChange={(o) => {
         setOpen(o);
-        if (o) setPermissions(member.permissions);
+        if (o) setPermissions(delegatablePermissions(member.permissions));
       }}
     >
       <DialogTrigger render={<Button variant="ghost" size="icon-sm" className="rounded-none" />}>

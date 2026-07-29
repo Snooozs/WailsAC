@@ -1,2 +1,7 @@
 /dist
 /node_modules
+/Wails/stuff/server/.offline-ban-spool.json
+/Wails/stuff/server/.offline-ban-spool.a.json
+/Wails/stuff/server/.offline-ban-spool.b.json
+/Wails/stuff/server/.offline-ban-spool.fault
+/Wails/**/*.wails-update-stage

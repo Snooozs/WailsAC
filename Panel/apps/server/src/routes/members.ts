@@ -1,14 +1,17 @@
 import { Router } from "express";
 import { z } from "zod";
 import { db, type Permission as DbPermission } from "@wails/database";
-import { getLicenseForPermission, getOwnedLicense } from "../lib/license-access.js";
+import { getLicenseForOwnerOrPlatformAdmin } from "../lib/license-access.js";
 import { isDiscordConfigured, lookupDiscordUser } from "../lib/discord.js";
 import { serializeMember } from "../serialize.js";
 
 export const membersRouter = Router();
 
 const DISCORD_ID_REGEX = /^\d{15,21}$/;
-const PERMISSION_VALUES = ["ALL", "MANAGE_ADMINS", "MANAGE_BANS", "PLAYERS_LOOKUP", "VIEW_LOGS", "RUN_COMMANDS", "CONFIGURATION"] as const;
+// Member permissions are deliberately non-root. Role administration and arbitrary FXServer
+// command execution are owner/platform-admin operations, so a compromised delegated member cannot
+// turn one dashboard permission into full server control.
+const PERMISSION_VALUES = ["ALL", "MANAGE_BANS", "PLAYERS_LOOKUP", "VIEW_LOGS", "CONFIGURATION"] as const;
 const permissionsSchema = z.array(z.enum(PERMISSION_VALUES)).default([]);
 
 membersRouter.get("/discord/lookup/:discordId", async (req, res) => {
@@ -25,11 +28,10 @@ membersRouter.get("/discord/lookup/:discordId", async (req, res) => {
   }
 });
 
-// Viewing/adding/removing members and editing their permissions is gated to the owner or a
-// member holding MANAGE_ADMINS - ported from the pre-rewrite project's addServerMember.ts /
-// removeServerMember.ts / updateServerMember.ts, which used the exact same gate.
+// Membership changes define the authorization boundary itself. They are therefore restricted to
+// the license owner or platform staff; delegated members may never mint stronger permissions.
 membersRouter.get("/licenses/:id/members", async (req, res) => {
-  const license = await getLicenseForPermission(req.params.id, req.user!, "MANAGE_ADMINS");
+  const license = await getLicenseForOwnerOrPlatformAdmin(req.params.id, req.user!);
   if (!license) return res.status(404).json({ error: "not_found" });
   const members = await db.member.findMany({ where: { licenseId: license.id }, orderBy: { addedAt: "asc" } });
   res.json(members.map(serializeMember));
@@ -42,7 +44,7 @@ const addMemberSchema = z.object({
 });
 
 membersRouter.post("/licenses/:id/members", async (req, res) => {
-  const license = await getLicenseForPermission(req.params.id, req.user!, "MANAGE_ADMINS");
+  const license = await getLicenseForOwnerOrPlatformAdmin(req.params.id, req.user!);
   if (!license) return res.status(404).json({ error: "not_found" });
 
   const parsed = addMemberSchema.safeParse(req.body);
@@ -82,14 +84,8 @@ const updateMemberPermissionsSchema = z.object({ permissions: permissionsSchema 
 membersRouter.patch("/members/:id", async (req, res) => {
   const member = await db.member.findUnique({ where: { id: req.params.id } });
   if (!member) return res.status(404).json({ error: "not_found" });
-  const license = await getLicenseForPermission(member.licenseId, req.user!, "MANAGE_ADMINS");
+  const license = await getLicenseForOwnerOrPlatformAdmin(member.licenseId, req.user!);
   if (!license) return res.status(404).json({ error: "not_found" });
-
-  // Non-owners (i.e. a MANAGE_ADMINS member, not the owner) can't edit their own permissions -
-  // otherwise they could grant themselves ALL. Matches the old project's updateServerMember.ts.
-  if (license.ownerId !== req.user!.id && member.userId === req.user!.id) {
-    return res.status(403).json({ error: "cannot_modify_own_permissions" });
-  }
 
   const parsed = updateMemberPermissionsSchema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: "invalid_body" });
@@ -104,7 +100,7 @@ membersRouter.patch("/members/:id", async (req, res) => {
 membersRouter.delete("/members/:id", async (req, res) => {
   const member = await db.member.findUnique({ where: { id: req.params.id } });
   if (!member) return res.status(404).json({ error: "not_found" });
-  const license = await getLicenseForPermission(member.licenseId, req.user!, "MANAGE_ADMINS");
+  const license = await getLicenseForOwnerOrPlatformAdmin(member.licenseId, req.user!);
   if (!license) return res.status(404).json({ error: "not_found" });
   await db.member.delete({ where: { id: member.id } });
   res.status(204).end();
