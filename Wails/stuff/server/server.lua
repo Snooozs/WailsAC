@@ -1140,9 +1140,10 @@ end
 -- a socket reconnect alone therefore cannot admit anyone while fetch/queue reconciliation is still
 -- pending. Offline mode only changes when EXISTING players are kicked.
 --
--- A ban that happens during this window (e.g. a tamper/bootstrap signal, or in future a user-written
--- detection) is enforced locally right away - kicked and cached in bannedIdentifiers, exactly like a
--- normal ban - and queued here instead of being lost. The queue is mirrored into a bounded resource
+-- A ban that happens during this window (for example a proven authenticated runtime mutation or a
+-- user-written detection) is enforced locally right away - kicked and cached in bannedIdentifiers,
+-- exactly like a normal ban - and queued here instead of being lost. Pre-session bootstrap
+-- rejections never enter this durable queue. The queue is mirrored into a bounded resource
 -- file before admission can reopen, so a resource/FXServer restart during the outage cannot erase
 -- an accepted ban. Replay remains at-least-once: a crash after the Panel committed but before the
 -- local spool rewrite can create a duplicate Panel row, but never a missing enforcement record.
@@ -5330,6 +5331,97 @@ WailsSessionSecurityPrivate.disconnectClientSession = function(src, message)
     return false
 end
 
+-- Permanent client bans require a concrete post-baseline mutation/action code. Everything else is
+-- still fail-closed (isolation + reconnect), but runtime metadata, liveness, protocol drift and
+-- unknown future codes can never fall through into the durable ban pipeline by default.
+WailsSessionSecurityPrivate.provenClientTamperContexts = {
+    ['chunk-environment-upvalue'] = true,
+    ['global-environment-metatable'] = true,
+    ['global-environment-slot'] = true,
+    ['wails-private-state-leak'] = true,
+    ['public-native-backing'] = true,
+    ['public-native-extra'] = true,
+    ['global-native-slot'] = true,
+    ['dynamic-native-slot'] = true,
+    ['global-library-slot'] = true,
+    ['global-library-member'] = true,
+    ['global-library-extra'] = true,
+    ['library-public-backing'] = true,
+    ['library-public-extra'] = true,
+    ['library-shadow'] = true,
+    ['native-proxy-metatable'] = true,
+    ['library-proxy-metatable'] = true,
+    ['string-metatable'] = true,
+    ['transport-proxy-metatable'] = true,
+    ['detection-config-metatable'] = true,
+    ['citizen-metatable'] = true,
+    ['wails-native-slot'] = true,
+    ['native-shadow'] = true,
+    ['wails-api-slot'] = true,
+    ['transport-shadow'] = true,
+    ['wails-functions-shadow'] = true,
+    ['detection-config-shadow'] = true,
+    ['detection-config-public-backing'] = true,
+    ['detection-config-public-extra'] = true,
+    ['wails-metatable'] = true,
+    ['wails-metatable-field'] = true,
+    ['native-exec-shadow'] = true,
+    ['citizen-member-shadow'] = true,
+    ['debug-member-shadow'] = true,
+    ['closure-upvalue'] = true,
+    ['detection-config-upvalue'] = true,
+    ['state-bag-token-write'] = true,
+    ['debug-hook'] = true,
+}
+
+WailsSessionSecurityPrivate.classifyClientTamperSummary = function(summary)
+    if type(summary) ~= 'string' or summary == '' or #summary > 220 then
+        return false, nil
+    end
+    for finding in summary:gmatch('[^,]+') do
+        local context, detail = finding:match('^([%w%-]+):(.*)$')
+        if context == 'debug-private-reference' and detail == 'identity' then
+            return true, finding
+        end
+        if context and WailsSessionSecurityPrivate.provenClientTamperContexts[context] == true then
+            return true, finding
+        end
+    end
+    return false, nil
+end
+
+WailsSessionSecurityPrivate.enforceAuthenticatedClientTamper = function(src, summary, carrier)
+    local proven, evidence = WailsSessionSecurityPrivate.classifyClientTamperSummary(summary)
+    if not proven then
+        -- Keep the player-facing reason generic, but always print the exact authenticated finding
+        -- for the server operator. DEV-only logging hid clean-runtime compatibility regressions and
+        -- forced every false-reconnect investigation to infer the finding from timing alone.
+        logPlayerWarn(
+            src,
+            ('disconnecting %s after inconclusive client integrity finding via %s: %s'):format(
+                tostring(src),
+                tostring(carrier),
+                tostring(summary)
+            )
+        )
+        return WailsSessionSecurityPrivate.disconnectClientSession(
+            src,
+            '[WailsAC]\nClient protection reported an incompatible or unsafe runtime state.\nPlease reconnect.'
+        )
+    end
+
+    reportAndBanPlayer(
+        src,
+        'AntiCheatTamper',
+        ('Authenticated protected client runtime mutation (%s via %s)'):format(
+            evidence,
+            tostring(carrier)
+        ),
+        true
+    )
+    return false
+end
+
 local function handleHeartbeatDetectionReportWitness(src, reportWitness)
     if reportWitness == '-' then return true end
     if type(reportWitness) ~= 'string' or #reportWitness > 180 then
@@ -5373,16 +5465,21 @@ local function handleHeartbeatDetectionReportWitness(src, reportWitness)
 
     local reasonText = reason ~= '' and reason or 'no-reason'
     if detectionType == 'AntiCheatTamper' then
-        reportAndBanPlayer(
+        -- This witness authenticates delivery, not the semantic truth of an arbitrary reason chosen
+        -- through the public Wails.BanPlayer API. Runtime mutation uses the dedicated, allowlisted
+        -- heartbeat tamper field instead. Unknown/legacy AntiCheatTamper reports remain fail-closed
+        -- without creating a durable player record.
+        logPlayerDev(
             src,
-            'AntiCheatTamper',
-            ('Authenticated heartbeat fallback reported client tamper: %s'):format(reasonText),
-            true,
-            function()
-                acknowledgeDurableDetectionReport(src, reportId)
-            end
+            ('disconnecting %s after legacy heartbeat AntiCheatTamper report: %s'):format(
+                tostring(src),
+                reasonText
+            )
         )
-        return false
+        return WailsSessionSecurityPrivate.disconnectClientSession(
+            src,
+            '[WailsAC]\nClient protection reported an unsafe runtime state.\nPlease reconnect.'
+        )
     end
 
     if reportRevision > WailsSessionSecurityPrivate.detectionConfigRevision then
@@ -5816,21 +5913,16 @@ AddEventHandler('machmaldieseseinedingoderso', function(plaintext, tag)
         gameplayDecision = gameplayDecisionPulse,
     })
     if not pulseOk then
-        if pulseFailure == 'regression' then
-            reportAndBanPlayer(
-                src,
-                'AntiCheatTamper',
-                ('Authenticated client heartbeat security pulse regressed: %s'):format(pulseLabel),
-                true
+        -- A valid MAC proves the packet belongs to this session, not why a pulse regressed/stalled.
+        -- Artifact rollout, server-side baseline loss and a stopped client thread are deliberately
+        -- handled by the same fail-closed reconnect policy; none is durable player-ban evidence.
+        WailsSessionSecurityPrivate.disconnectClientSession(
+            src,
+            ('[WailsAC]\nClient protection watchdog became invalid (%s: %s).\nPlease reconnect.'):format(
+                pulseLabel,
+                pulseFailure
             )
-        else
-            -- A real local scheduler stall is indistinguishable from selectively stopping this
-            -- coroutine. Contain first, then reconnect-only; never persist a ban for liveness alone.
-            WailsSessionSecurityPrivate.disconnectClientSession(
-                src,
-                ('[WailsAC]\nClient protection watchdog stalled (%s).\nPlease reconnect.'):format(pulseLabel)
-            )
-        end
+        )
         return
     end
 
@@ -5849,26 +5941,21 @@ AddEventHandler('machmaldieseseinedingoderso', function(plaintext, tag)
         expectedNativeWatchEnabled
     )
     if not nativeWatchPulseOk then
-        if nativeWatchPulseFailure == 'regression' then
-            reportAndBanPlayer(
-                src,
-                'AntiCheatTamper',
-                'Authenticated client native-watch pulse regressed',
-                true
+        WailsSessionSecurityPrivate.disconnectClientSession(
+            src,
+            ('[WailsAC]\nClient native-watch protection became invalid (%s).\nPlease reconnect.'):format(
+                nativeWatchPulseFailure
             )
-        else
-            WailsSessionSecurityPrivate.disconnectClientSession(
-                src,
-                '[WailsAC]\nClient native-watch protection stalled.\nPlease reconnect.'
-            )
-        end
+        )
         return
     end
 
     local livenessState = getCrossChannelLiveness(src)
     if livenessState.clientReadyConfirmed and not clientReadyWitness then
-        reportAndBanPlayer(src, 'AntiCheatTamper', 'Authenticated client protection readiness regressed', true)
-        return
+        return WailsSessionSecurityPrivate.disconnectClientSession(
+            src,
+            '[WailsAC]\nClient protection readiness regressed.\nPlease reconnect.'
+        )
     end
     if clientReadyWitness
         and (not livenessState.clientReadyIssued
@@ -5876,34 +5963,44 @@ AddEventHandler('machmaldieseseinedingoderso', function(plaintext, tag)
             or not livenessState.liveStateEstablished
             or not securityPulsesReady)
     then
-        reportAndBanPlayer(src, 'AntiCheatTamper', 'Client protection readiness witness arrived before eligibility', true)
-        return
+        return WailsSessionSecurityPrivate.disconnectClientSession(
+            src,
+            '[WailsAC]\nClient protection readiness was out of sequence.\nPlease reconnect.'
+        )
     end
 
     if configRevision > WailsSessionSecurityPrivate.detectionConfigRevision
         or proofRevision > WailsSessionSecurityPrivate.gameplayProofRevision
         or nativeWatchRevision > expectedNativeWatchRevision
     then
-        reportAndBanPlayer(src, 'AntiCheatTamper', 'Authenticated client policy revision is ahead of the server', true)
-        return
+        return WailsSessionSecurityPrivate.disconnectClientSession(
+            src,
+            '[WailsAC]\nClient protection policy revision is invalid.\nPlease reconnect.'
+        )
     end
     if configRevision == WailsSessionSecurityPrivate.detectionConfigRevision
         and configFingerprintPart ~= WailsSessionSecurityPrivate.detectionConfigFingerprint(detectionConfig)
     then
-        reportAndBanPlayer(src, 'AntiCheatTamper', 'Authenticated client detection policy fingerprint mismatched', true)
-        return
+        return WailsSessionSecurityPrivate.disconnectClientSession(
+            src,
+            '[WailsAC]\nClient protection policy fingerprint mismatched.\nPlease reconnect.'
+        )
     end
     if proofRevision == WailsSessionSecurityPrivate.gameplayProofRevision
         and proofEnabled ~= gameplayProofEnabled
     then
-        reportAndBanPlayer(src, 'AntiCheatTamper', 'Authenticated client gameplay-proof policy mismatched', true)
-        return
+        return WailsSessionSecurityPrivate.disconnectClientSession(
+            src,
+            '[WailsAC]\nClient evidence policy mismatched.\nPlease reconnect.'
+        )
     end
     if nativeWatchRevision == expectedNativeWatchRevision
         and nativeWatchEnabled ~= expectedNativeWatchEnabled
     then
-        reportAndBanPlayer(src, 'AntiCheatTamper', 'Authenticated client native-watch policy mismatched', true)
-        return
+        return WailsSessionSecurityPrivate.disconnectClientSession(
+            src,
+            '[WailsAC]\nClient native-watch policy mismatched.\nPlease reconnect.'
+        )
     end
     local policyCurrent = configRevision == WailsSessionSecurityPrivate.detectionConfigRevision
         and proofRevision == WailsSessionSecurityPrivate.gameplayProofRevision
@@ -5974,13 +6071,11 @@ AddEventHandler('machmaldieseseinedingoderso', function(plaintext, tag)
     -- stronger ban isolation. There is no yield in that path today, but fail-closed ordering keeps a
     -- future await/error from turning that implementation detail into an uncontained window.
     if tamperCount > 0 then
-        reportAndBanPlayer(
+        return WailsSessionSecurityPrivate.enforceAuthenticatedClientTamper(
             src,
-            'AntiCheatTamper',
-            ('Client heartbeat tamper finding: %s (%d finding(s) latched)'):format(tamperFinding, tamperCount),
-            true
+            tamperFinding,
+            ('heartbeat/%d'):format(tamperCount)
         )
-        return
     end
     if not handleHeartbeatDetectionReportWitness(src, reportWitness) then
         return
@@ -5991,9 +6086,9 @@ AddEventHandler('machmaldieseseinedingoderso', function(plaintext, tag)
     -- client.
     heartbeatWebrtcProbes[src] = nil
     heartbeatMissPending[src] = nil
-    -- Containment starts on the first stale-heartbeat observation, before the second confirmation
-    -- pass decides whether to kick or ban. An accepted authenticated heartbeat is the only path
-    -- that releases this liveness isolation.
+    -- Containment starts on the first stale-heartbeat observation, before the confirmation pass
+    -- decides whether a reconnect is necessary. Liveness ambiguity is never durable ban evidence.
+    -- An accepted authenticated heartbeat is the only path that releases this isolation.
     if policyCurrent and not heartbeatContainment.restore(src) then
         return WailsSessionSecurityPrivate.disconnectClientSession(
             src,
@@ -6020,8 +6115,8 @@ AddEventHandler('machmaldieseseinedingoderso', function(plaintext, tag)
             -- live_state and heartbeat use independent encrypted Cfx event lanes. A large lead is
             -- proof that this session can no longer be trusted, but lag/reordering alone cannot
             -- distinguish a bypass from a congested client. Keep the player contained and force a
-            -- completely fresh session; permanent bans remain reserved for authenticated tamper
-            -- findings, counter regressions and forged protocol data.
+            -- completely fresh session; permanent bans remain reserved for allowlisted,
+            -- authenticated post-baseline runtime mutations.
             WailsSessionSecurityPrivate.disconnectClientSession(
                 src,
                 '[WailsAC] Client protection channels desynchronized. Please reconnect.'
@@ -6345,17 +6440,21 @@ local function handleSecureDetectionReport(src, body)
         return
     end
 
-    -- Infrastructure tamper reports never depend on gameplay readiness, a configurable type list,
-    -- or the ordinary detection rate bucket. banInProgress is the dedupe boundary.
+    -- The encrypted lane authenticates the current session, but the public client API still chooses
+    -- this free-form reason. Concrete runtime mutations use the fixed-code heartbeat tamper field
+    -- and its server allowlist. A legacy/arbitrary AntiCheatTamper report is therefore contained and
+    -- disconnected, never persisted by default.
     if detectionType == 'AntiCheatTamper' then
-        reportAndBanPlayer(
+        logPlayerDev(
             src,
-            detectionType,
-            reason,
-            true,
-            function()
-                acknowledgeDurableDetectionReport(src, reportId)
-            end
+            ('disconnecting %s after legacy secure AntiCheatTamper report: %s'):format(
+                tostring(src),
+                WailsSessionSecurityPrivate.boundedPublicDiagnostic(reason, 160)
+            )
+        )
+        WailsSessionSecurityPrivate.disconnectClientSession(
+            src,
+            '[WailsAC]\nClient protection reported an unsafe runtime state.\nPlease reconnect.'
         )
         return
     end
@@ -6463,45 +6562,30 @@ AddEventHandler('wails:transport:v2:message', function(capability, src, messageT
     handler(src, body, meta)
 end)
 
--- Fired by the client invoker block when the core Lua environment (setmetatable/pairs/etc.) is
--- already not behaving like real functions at the very first tick — i.e. something tampered
--- with this client's Lua environment before our own native invoker could even initialize.
--- Deliberately no session-token check: this fires before playerJoining's token has even been
--- issued to this client, by design. Safe without one regardless — `source` is always the real
--- triggering connection, so this can only ever ban the player who actually sent it, never
--- someone else. The signal itself (this happening at all, this early) is severe and specific
--- enough to act on directly, unlike a gameplay detection type — no "is this enabled" gate,
--- always bans.
+-- Fired when the first client admission pass cannot establish a trustworthy runtime. This event
+-- intentionally exists before session credentials do, so it can only reject the connection; it
+-- must never write a durable player ban.
 RegisterServerEvent('wails:bootstrapCompromised')
 AddEventHandler('wails:bootstrapCompromised', function(primitiveName)
     local src = source
     local primitive = WailsSessionSecurityPrivate.boundedPublicDiagnostic(primitiveName, 96)
-    -- No rate-limit gate: this is a guaranteed-ban signal and must never be droppable. Flood
-    -- protection is reportAndBanPlayer's per-src banInProgress dedupe instead.
-    -- dropIfOffline=true — so a compromised client is removed even if the ingress socket is momentarily down.
-    logPlayerDev(src, 'bootstrap compromise reported by ' .. src .. ': ' .. primitive)
-    reportAndBanPlayer(
+    -- This is a pre-session, client-authored capability/metadata diagnostic. It can reject an
+    -- untrusted runtime, but it cannot distinguish injection from Cfx/Luraph contract drift.
+    logPlayerDev(src, 'rejecting client bootstrap for ' .. src .. ': ' .. primitive)
+    WailsSessionSecurityPrivate.disconnectClientSession(
         src,
-        'AntiCheatTamper',
-        ('Core Lua primitive "%s" was already compromised before the client could initialize'):format(primitive),
-        true
+        ('[WailsAC]\nClient runtime could not be admitted (%s).\nPlease reconnect.'):format(primitive)
     )
 end)
 
--- Fired by the client invoker block's tamper reporter when a blocked overwrite attempt is
--- detected AFTER the native snapshot froze: something in this resource's Lua environment tried
--- to reassign an already-frozen native, a frozen standard-library table member (e.g.
--- string.format), or the Wails.Native slot itself. A legitimate resource never does this, so an
--- attempt is high-signal on its own. Like wails:bootstrapCompromised: no session-token check
--- (this can fire before playerJoining issues a token, and `source` is always the real triggering
--- connection so it can only ban the actual sender), always bans, no config gate. The client side
--- throttles these (5s per context|key) so this handler won't be flooded by a tight mutation loop.
+-- Early static carrier for post-bootstrap findings. It isolates immediately; durable action waits
+-- for the authenticated heartbeat copy and the server-side hard-context allowlist.
 RegisterServerEvent('wails:nativeTampered')
 AddEventHandler('wails:nativeTampered', function(context, key)
     local src = source
-    -- No rate-limit gate (guaranteed-ban signal, see bootstrapCompromised). The client already
-    -- throttles these 5s per context|key, and banInProgress dedupes the rest; the client-supplied
-    -- context/key are clamped by sanitizeReason inside reportAndBanPlayer.
+    -- This public/static event is only an early containment carrier. Any client resource can emit
+    -- it for its own connection; the independently authenticated heartbeat is the authority for
+    -- classifying a fixed finding as durable mutation evidence or reconnect-only ambiguity.
     local summary
     if context == 'aggregate' and type(key) == 'string' then
         summary = WailsSessionSecurityPrivate.boundedPublicDiagnostic(key, 220)
@@ -6513,13 +6597,13 @@ AddEventHandler('wails:nativeTampered', function(context, key)
             WailsSessionSecurityPrivate.boundedPublicDiagnostic(key, 128)
         )
     end
-    logPlayerDev(src, ('native tamper reported by %s: %s'):format(tostring(src), summary))
-    reportAndBanPlayer(
-        src,
-        'AntiCheatTamper',
-        ('Attempted overwrite of protected client runtime slots after snapshot (%s)'):format(summary),
-        true
-    )
+    logPlayerDev(src, ('legacy native-tamper carrier from %s: %s'):format(tostring(src), summary))
+    if not heartbeatContainment.isolate(src) then
+        WailsSessionSecurityPrivate.disconnectClientSession(
+            src,
+            '[WailsAC]\nClient integrity isolation failed.\nPlease reconnect.'
+        )
+    end
 end)
 
 -- A wrapped client thread error proves only that this build/runtime failed, not that the player

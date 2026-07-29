@@ -647,4 +647,7 @@ export type LicenseEvent =
   | { type: "players:live"; data: { players: LivePlayerState[] } }
   | WebrtcSignalEvent;
 
-export * from "./downstream-delivery.js";
+// This workspace package intentionally runs straight from TypeScript under Node 24 (see the
+// ingress/server Dockerfiles). Unlike tsc, Node's native TS loader does not remap a `.js`
+// specifier back to a sibling `.ts` source file, so the runtime extension must be explicit.
+export * from "./downstream-delivery.ts";

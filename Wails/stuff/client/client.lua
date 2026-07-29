@@ -82,7 +82,9 @@ end
 --    The real mitigation is server-authoritative cross-checking — see the server file's
 --    live-state section (readPlayerState via OneSync).
 -- 2. Tampering that happens *before* this block's first tick. The guard immediately below
---    reports that to the server as an immediate ban (server `wails:bootstrapCompromised`).
+--    reports that to the server so the untrusted session stays isolated and is disconnected.
+--    Bootstrap metadata/capability checks are deliberately not permanent-ban evidence: the client
+--    cannot distinguish an injector from a Cfx/Luraph runtime contract change at this point.
 -- ----------------------------------------------------------------------------
 
 do
@@ -114,7 +116,7 @@ do
     local function signalBootstrapCompromise(name)
         -- Calling a non-nil but non-callable replacement will intentionally stop this chunk. When
         -- the genuine bridge still exists, the event is emitted synchronously before the chunk
-        -- returns and the server applies the unconditional bootstrap-compromise ban.
+        -- returns and the server rejects the untrusted session without creating a durable ban.
         if bootstrapTriggerServerEvent ~= nil then
             bootstrapTriggerServerEvent('wails:bootstrapCompromised', name)
             return
@@ -242,10 +244,10 @@ do
     -- original all-or-nothing boolean collapsed every one of these into the single reason
     -- "library-semantics", which made a real Luraph-build false-positive (2026-07-25, string.dump
     -- turned out to still be one guess among several possible causes, see below) undiagnosable from
-    -- the ban record alone. The tag flows through signalBootstrapCompromise -> the existing
-    -- wails:bootstrapCompromised -> reportAndBanPlayer pipeline unchanged (already length/UTF-8
-    -- clamped by sanitizeReason, already admin-only per the Ban.reason redaction rules) - no new
-    -- exposure, just a more specific value in a field that was already going to be sent.
+    -- the incident record alone. The tag flows through signalBootstrapCompromise to the existing
+    -- wails:bootstrapCompromised rejection path, where it is bounded for diagnostics but can never
+    -- create a durable ban. This adds no new exposure; it only makes the already-sent rejection
+    -- reason actionable.
     local libraryProbeOk, libraryProbeFailure = bootstrapPcall(function()
         if string.sub('Wails', 1, 1) ~= 'W' then return 'string.sub' end
         if string.byte('A') ~= 65 then return 'string.byte' end
@@ -389,32 +391,61 @@ do
     end
 
     local provenancePrimitives = {
-        bootstrapType, bootstrapPcall, bootstrapXpcall, bootstrapRawget, bootstrapRawset,
-        bootstrapSetMetatable, bootstrapGetMetatable, bootstrapPairs, bootstrapNextPrimitive,
-        bootstrapIpairs, bootstrapTostring, bootstrapTonumber, bootstrapError, bootstrapLoad,
-        string.byte, string.char, string.sub, string.format, string.find, string.match, string.gsub,
-        bootstrapStringDump,
-        table.concat, table.insert, table.remove, table.pack, table.unpack, table.sort,
-        math.floor, math.min, math.abs,
-        coroutine.running, coroutine.status,
-        bootstrapDebugGetInfo, debug.getupvalue, debug.setupvalue,
-        bootstrapDebugGetHook, bootstrapDebugSetHook,
-        -- These are host/runtime primitives, not generated GTA named-native stubs. A preboot Lua
-        -- forwarder in any of these slots could otherwise become Wails' trusted scheduler/native
-        -- root, observe every private thread closure, or make the named-vs-raw native cross-check
-        -- compare two attacker-controlled paths. Genuine Cfx implementations are non-dumpable C
-        -- closures; keep generated game natives out of this provenance set because those are
-        -- legitimately Lua functions on current artifacts.
-        Citizen.CreateThread, Citizen.Wait, Citizen.InvokeNative, Citizen.InvokeNative2,
-        Citizen.GetNative, Citizen.LoadNative,
+        { 'type', bootstrapType },
+        { 'pcall', bootstrapPcall },
+        { 'rawget', bootstrapRawget },
+        { 'rawset', bootstrapRawset },
+        { 'setmetatable', bootstrapSetMetatable },
+        { 'getmetatable', bootstrapGetMetatable },
+        { 'pairs', bootstrapPairs },
+        { 'next', bootstrapNextPrimitive },
+        { 'ipairs', bootstrapIpairs },
+        { 'tostring', bootstrapTostring },
+        { 'string.byte', string.byte },
+        { 'string.char', string.char },
+        { 'string.sub', string.sub },
+        { 'string.format', string.format },
+        { 'string.find', string.find },
+        { 'string.match', string.match },
+        { 'string.gsub', string.gsub },
+        { 'string.dump', bootstrapStringDump },
+        { 'table.concat', table.concat },
+        { 'table.insert', table.insert },
+        { 'table.remove', table.remove },
+        { 'math.floor', math.floor },
+        { 'math.min', math.min },
+        { 'debug.getinfo', bootstrapDebugGetInfo },
+        { 'debug.getupvalue', debug.getupvalue },
     }
     for i = 1, #provenancePrimitives do
-        if not isTrustedRuntimePrimitive(provenancePrimitives[i]) then
-            signalBootstrapCompromise('primitive-provenance')
+        local primitive = provenancePrimitives[i]
+        if not isTrustedRuntimePrimitive(primitive[2]) then
+            signalBootstrapCompromise('primitive-provenance:' .. primitive[1])
             return
         end
     end
 
+    -- Keep newly-added runtime slots out of the strict C-closure admission list until their effective
+    -- representation has passed a real client join in both dev and Luraph builds. The raw Cfx source
+    -- registers Citizen.* bridges as C functions, but raw-runtime shape does not prove what
+    -- debug.getinfo/string.dump will observe after artifact-specific runtime interposition and
+    -- obfuscation. The 2026-07-29 build added xpcall/tonumber/error/load, table.pack/unpack/sort,
+    -- math.abs, coroutine.running/status, and six Citizen.* bridges to this list at once; a clean
+    -- live join then failed under the unnamed aggregate "primitive-provenance", so the offending
+    -- slot cannot be reconstructed. Their type/behavior/alias checks above remain in force, as do
+    -- the exact lazy-loader source/upvalue fence below, frozen runtime snapshot/watchdogs, and the
+    -- independent named-vs-raw native cross-check. Only the strict provenance set that had already
+    -- survived live joins remains armed here.
+
+    -- Cfx intentionally opens a restricted debug library (`lua_fx_opendebug`), not Lua's full
+    -- stock debug library. Current stock clients expose getinfo/getmetatable/getupvalue/
+    -- setmetatable/traceback, but not setupvalue/gethook/sethook. Absence of those three members is
+    -- therefore the expected clean-client capability shape, not evidence of preboot tampering.
+    --
+    -- A runtime that exposes BOTH hook primitives gets the stronger hook fence below. A partial or
+    -- malformed pair is still rejected fail-closed because it cannot be checked safely, but the
+    -- server treats every bootstrap rejection as reconnect-only rather than a permanent ban.
+    --
     -- A hook installed on this resource's main bootstrap coroutine runs before any of the
     -- long-lived watchdog threads exist. It can observe each subsequently-created private closure,
     -- recover its upvalues and selectively rewrite event/report state before the per-thread
@@ -422,20 +453,29 @@ do
     -- therefore too late. Clear the genuine current-thread hook first, verify the clear, report the
     -- preboot compromise synchronously, and abort this chunk so no private session/key material is
     -- initialized under an already-observed execution context.
-    local hookProbeOk, preexistingHook = bootstrapPcall(bootstrapDebugGetHook)
-    if hookProbeOk ~= true then
-        signalBootstrapCompromise('bootstrap-debug-hook-probe')
+    local bootstrapGetHookType = bootstrapType(bootstrapDebugGetHook)
+    local bootstrapSetHookType = bootstrapType(bootstrapDebugSetHook)
+    if bootstrapGetHookType == 'nil' and bootstrapSetHookType == 'nil' then
+        -- Expected stock-Cfx capability shape.
+    elseif bootstrapGetHookType ~= 'function' or bootstrapSetHookType ~= 'function' then
+        signalBootstrapCompromise('bootstrap-debug-hook-api')
         return
-    end
-    if preexistingHook ~= nil then
-        local hookClearOk = bootstrapPcall(bootstrapDebugSetHook)
-        local hookVerifyOk, remainingHook = bootstrapPcall(bootstrapDebugGetHook)
-        signalBootstrapCompromise(
-            hookClearOk == true and hookVerifyOk == true and remainingHook == nil
-                and 'preexisting-debug-hook'
-                or 'preexisting-debug-hook-clear-failed'
-        )
-        return
+    else
+        local hookProbeOk, preexistingHook = bootstrapPcall(bootstrapDebugGetHook)
+        if hookProbeOk ~= true then
+            signalBootstrapCompromise('bootstrap-debug-hook-probe')
+            return
+        end
+        if preexistingHook ~= nil then
+            local hookClearOk = bootstrapPcall(bootstrapDebugSetHook)
+            local hookVerifyOk, remainingHook = bootstrapPcall(bootstrapDebugGetHook)
+            signalBootstrapCompromise(
+                hookClearOk == true and hookVerifyOk == true and remainingHook == nil
+                    and 'preexisting-debug-hook'
+                    or 'preexisting-debug-hook-clear-failed'
+            )
+            return
+        end
     end
 
     -- Most GTA named natives are resolved through `_G`'s lazy __index loader. Trusting whatever
@@ -581,6 +621,7 @@ local PRIVATE_NATIVE_KEYS = {
     getregistry = true,
     newproxy = true,
     DuplicateFunctionReference = true,
+    DeleteFunctionReference = true,
     CreateThreadOld = true,
 
     -- Destructive/control natives are needed only by Wails' private call-gate (if at all),
@@ -612,6 +653,19 @@ local PRIVATE_NATIVE_KEYS = {
     FindKvp = true,
     EndFindKvp = true,
 }
+
+-- Cfx's MsgPack function-reference extension performs these two lookups through this resource's
+-- live `_G` whenever it decodes a callback and later releases it during garbage collection. They
+-- are named native stubs, so pairs(_G) does not see them until the first lookup. Sealing the lazy
+-- loader before resolving them made DuplicateFunctionReference nil during ordinary event decoding;
+-- denying them after resolution would likewise corrupt Cfx's reference counts.
+--
+-- Keep the exact admitted Cfx identities live and watchdog-protected, but exclude both helpers from
+-- the public Wails.Native proxy above. A forwarding wrapper would be weaker because its original
+-- function becomes an extractable upvalue; these narrow ref-count operations expose no Wails token
+-- or transport capability themselves. The sealing loop uses an explicit two-name comparison
+-- instead of another top-level table because this fused Lua chunk is already at Lua's 200-local
+-- compilation ceiling.
 
 local function readonlyPublicNativePairs(source)
     local copy = {}
@@ -677,6 +731,7 @@ local PROTECTED_DYNAMIC_FUNCTION_NAMES = {
     'GetGameTimer', 'GetCurrentResourceName', 'PlayerPedId', 'PlayerId', 'GetPlayerPed', 'QuitGame',
     'TriggerEventInternal', 'TriggerServerEventInternal', 'TriggerLatentServerEventInternal',
     'RegisterResourceAsEventHandler', 'RegisterNuiCallbackType', 'SendNuiMessage',
+    'DuplicateFunctionReference', 'DeleteFunctionReference',
     'GetVehiclePedIsIn', 'NetworkGetEntityOwner', 'GetEntityModel', 'GetResourceState',
     'GetInvokingResource', 'LoadResourceFile', 'GetNumResourceMetadata', 'ToggleUsePickupsForPlayer',
     'GetGameplayCamRot', 'GetGameplayCamCoord', 'IsControlPressed',
@@ -807,7 +862,7 @@ local trustedTriggerServerEvent = nativeSnapshot.TriggerServerEvent
 -- verified and used BEFORE this table or even nativeSnapshot fully exist, as an intentionally
 -- independent second root of trust); and every "state cell" elsewhere in this file
 -- (trustedBanPlayer/trustedTransport/trustedWailsTable/trustedIsEnabled/trustedFunctions/
--- trustedSessionToken/trustedDetectionConfig/trustedSecureSend/trustedDebugReferenceBaseline/the
+-- trustedSessionState/trustedDetectionConfig/trustedSecureSend/trustedDebugReferenceBaseline/the
 -- metatable-baseline variables) - those are not interchangeable utility shortcuts, each is one
 -- specific, meaningfully-named state holder the watchdog compares against, and folding them in here
 -- would reduce clarity, not improve it.
@@ -911,6 +966,20 @@ local Trusted = {
         globalOverrides = {},
     },
 }
+
+-- These helpers must be raw-resolved before the lazy native loader is sealed. A runtime/artifact
+-- without either capability cannot safely decode or release Cfx function references, so reject the
+-- session now with a bounded bootstrap diagnostic instead of crashing scheduler.lua on first use.
+if Trusted.type(protectedDynamicFunctions.DuplicateFunctionReference) ~= 'function'
+    or Trusted.type(protectedDynamicFunctions.DeleteFunctionReference) ~= 'function'
+then
+    Trusted.pcall(
+        trustedTriggerServerEvent,
+        'wails:bootstrapCompromised',
+        'function-reference-runtime-missing'
+    )
+    return
+end
 
 -- Validate the ACTUAL post-obfuscation blocker identities before even the temporary public
 -- CreateThread slot below can expose one. LPH_NO_VIRTUALIZE is expected to preserve zero Lua
@@ -1155,7 +1224,7 @@ do
         return Trusted.string.gsub(source, '\\', '/')
     end
 
-    local function inspectSchedulerRegistration(fn, requiredUpvalues)
+    local function inspectSchedulerRegistration(fn, requiredUpvalues, requiredIdentities)
         if schedulerSource(fn) ~= 'citizen:/scripting/lua/scheduler.lua'
             or Trusted.type(Trusted.debug.getupvalue) ~= 'function'
         then
@@ -1189,6 +1258,11 @@ do
         for name, expectedType in Trusted.next, requiredUpvalues do
             if name ~= '__count' and Trusted.type(seen[name]) ~= expectedType then return false end
         end
+        if requiredIdentities then
+            for name, expectedValue in Trusted.next, requiredIdentities do
+                if seen[name] ~= expectedValue then return false end
+            end
+        end
         if schedulerEventHandlers ~= nil and schedulerEventHandlers ~= handlers then return false end
         schedulerEventHandlers = handlers
         return true
@@ -1208,8 +1282,13 @@ do
     })
     local removeReady = inspectSchedulerRegistration(privateInternalApis.RemoveEventHandler, {
         __count = 2,
-        _ENV = 'table',
+        error = 'function',
         eventHandlers = 'table',
+    }, {
+        -- Cfx localizes Lua's original `error` at scheduler.lua load time and RemoveEventHandler
+        -- closes over that local. It does not access any global and therefore has no `_ENV`
+        -- upvalue. Requiring `_ENV` here rejected every clean current Cfx client.
+        error = Trusted.error,
     })
     Trusted.registrationBridgeReady = addReady and registerReady and removeReady
 end
@@ -1379,10 +1458,10 @@ local function verifySecurityCoroutineContext(context)
     return true
 end
 
--- Re-check the private debug roots periodically, not just their public wrappers. Comparing the
--- local cells catches a debug.setupvalue attack against an already-running Wails closure; probing
--- getinfo's own C metadata additionally catches a Lua-level forwarding substitute that was placed
--- in a private cell before a public-table repair ran.
+-- Re-check the private debug roots periodically, not just their public wrappers. Identity drift
+-- against this already-established baseline is direct post-bootstrap mutation evidence. Do not
+-- repeatedly reinterpret debug.getinfo's own source metadata here: Cfx/Luraph may legitimately
+-- alter that metadata contract, while identity comparison remains deterministic.
 local function verifyTrustedDebugReferences()
     local repaired = false
     if Trusted.debug.getinfo ~= trustedDebugReferenceBaseline.getinfo then
@@ -1414,13 +1493,6 @@ local function verifyTrustedDebugReferences()
         repaired = true
     end
     if repaired and reportTamper then reportTamper('debug-private-reference', 'identity') end
-
-    local expectedGetInfo = trustedDebugReferenceBaseline.getinfo
-    if Trusted.type(expectedGetInfo) ~= 'function' then return end
-    local infoOk, info = Trusted.pcall(expectedGetInfo, expectedGetInfo, 'S')
-    if not infoOk or Trusted.type(info) ~= 'table' or info.what ~= 'C' or info.short_src ~= '[C]' then
-        if reportTamper then reportTamper('debug-private-reference', 'getinfo-semantics') end
-    end
 end
 
 -- The heartbeat is a backup carrier for an already-latched tamper signal. A count alone is useless
@@ -1520,7 +1592,13 @@ if preexistingWailsValue ~= nil then reportTamper('bootstrap-global', 'preexisti
 -- heartbeat/native-watch threads observable and interruptible through a pre-captured raw debug
 -- reference, so every long-running security thread calls this helper from inside its own context.
 local function clearCurrentDebugHook(context)
-    if Trusted.type(Trusted.debug.gethook) ~= 'function' or Trusted.type(Trusted.debug.sethook) ~= 'function' then
+    local getHookType = Trusted.type(Trusted.debug.gethook)
+    local setHookType = Trusted.type(Trusted.debug.sethook)
+    if getHookType == 'nil' and setHookType == 'nil' then
+        -- Stock Cfx deliberately omits both APIs. There is no hook capability to inspect or clear.
+        return true
+    end
+    if getHookType ~= 'function' or setHookType ~= 'function' then
         if reportTamper then reportTamper('debug-hook-api', context .. ':missing') end
         return false
     end
@@ -1649,7 +1727,7 @@ local protectedGlobalFunctions = {
     'assert', 'collectgarbage', 'dofile', 'error', 'load', 'loadfile', 'print', 'rawequal',
     'rawlen', 'select', 'tonumber', 'require', 'xpcall', 'unpack', 'loadstring', 'module',
     'joaat', 'dostring', 'getallocator', 'getregistry', 'newproxy', 'version', 'warn',
-    'DuplicateFunctionReference', 'CreateThreadOld',
+    'DuplicateFunctionReference', 'DeleteFunctionReference', 'CreateThreadOld',
     'clock', 'date', 'difftime', 'execute', 'exit', 'getenv', 'remove', 'rename', 'setlocale',
     'time', 'tmpname', 'open', 'close', 'flush', 'input', 'lines', 'output', 'popen', 'read',
     'tmpfile', 'write', 'byte', 'char', 'dump', 'find', 'format', 'gmatch', 'gsub', 'len',
@@ -1955,8 +2033,7 @@ Trusted.Citizen.CreateThread(function()
         flushTamperReport()
         end)
         if not integrityOk then
-            if reportTamper then reportTamper('watchdog-error', Trusted.tostring(integrityError)) end
-            Trusted.pcall(flushTamperReport)
+            reportScriptError('global-watchdog', integrityError)
         elseif watchdogContextOk then
             securityThreadPulses.globalWatchdog = securityThreadPulses.globalWatchdog + 1
         end
@@ -2007,11 +2084,9 @@ end)
 --   invoker watchdog above — keeps this addition self-contained for the rework pass instead of
 --   threading new state through the existing, already-dense watchdog body.
 --
--- KNOWN FRAGILITY, CARRIED OVER ON PURPOSE (see the code-review discussion this was ported from):
--- SCHEDULER_CALL_PATTERNS below hard-codes exact line numbers inside FXServer's OWN internal
--- scheduler.lua/deferred.lua. A Cfx.re artifact update that shifts those lines will silently start
--- rejecting legitimate calls that route through them. This is the single biggest reason this is
--- explicitly a first pass, not the final design.
+-- Host scheduler line-number whitelists were removed: they are private Cfx implementation details,
+-- not a stable security contract. The durable boundary is the private coroutine lease plus exact
+-- runtime-slot ownership; development-only source checks are limited to this resource's own file.
 -- ----------------------------------------------------------------------------
 
 -- REMOVED 2026-07-25 (native-provenance-by-C-check, was here as checkNativeProvenance +
@@ -2055,7 +2130,10 @@ local function initNativeExecValidation()
     -- benign feature downgrade. Keep the client running so the ordinary heartbeat/transport path
     -- can report the latched finding, but never make the disabled validator invisible.
     local function rejectNativeExecBootstrap(reason)
-        if reportTamper then reportTamper('native-exec-bootstrap', reason) end
+        -- Missing/private host capabilities are a fail-closed runtime admission failure, not proof
+        -- that the player changed them. Without this validator the native-exec pulse never becomes
+        -- healthy, so the server keeps the player isolated and reconnects the session.
+        reportScriptError('native-exec-bootstrap', reason)
     end
 
     local requiredDynamicBridges = {
@@ -2137,27 +2215,6 @@ local function initNativeExecValidation()
     local CITIZEN_PREFIX = 'citizen:/scripting/lua/'
     local CITIZEN_PREFIX_LEN = #CITIZEN_PREFIX
 
-    -- Ported verbatim from the original's schedulerExecution table - see the fragility note above.
-    local SCHEDULER_CALL_PATTERNS = {
-        ['citizen:/scripting/lua/scheduler.lua'] = {
-            ['getupvalue:213'] = true, ['getupvalue:225'] = true, ['xpcall:483'] = true,
-            ['pcall:718'] = true, ['TriggerEvent:708'] = true, ['ref:484'] = true,
-            ['nil:484'] = true, ['handler:172'] = true, ['nil:172'] = true, ['nil:67'] = true,
-            ['fn:67'] = true, ['wrap:71'] = true, ['nil:574'] = true, ['nil:576'] = true,
-            ['cbHandler:784'] = true, ['cbHandler:797'] = true, ['error:713'] = true,
-        },
-        ['citizen:/scripting/lua/deferred.lua'] = {
-            ['pcall:40'] = true, ['pcall:75'] = true, ['pcall:77'] = true, ['pcall:93'] = true,
-            ['pcall:130'] = true, ['promise:65'] = true, ['promise:96'] = true,
-            ['nonpromisecb:56'] = true, ['fire:111'] = true, ['nil:21'] = true, ['nil:75'] = true,
-            ['nil:23'] = true, ['nil:142'] = true, ['nil:144'] = true, ['finish:101'] = true,
-        },
-        ['citizen:/scripting/lua/graph.lua'] = {},
-        ['citizen:/scripting/lua/natives_loader.lua'] = {},
-        ['citizen:/scripting/lua/json.lua'] = {},
-        ['citizen:/scripting/lua/MessagePack.lua'] = {},
-    }
-
     local BLACKLISTED_SOURCES = { ['[string ""]'] = true }
     local FUNCTION_START_TERMS = { 'function', 'CreateThread', 'SetTimeout', 'AddEventHandler' }
 
@@ -2174,9 +2231,6 @@ local function initNativeExecValidation()
     local fileLinesCache = {}
     local fileCacheOrder = {}
     local FILE_CACHE_MAX_SIZE = 100
-    -- Detection #6 self-calibration (rework 2026-07-23) - see its own comment further down for why.
-    local schedulerPatternConfirmations = 0
-    local SCHEDULER_PATTERN_CONFIRM_THRESHOLD = 3
     local siteCacheByResource = {}
     local activeLinesCacheByResource = {}
 
@@ -2281,29 +2335,12 @@ local function initNativeExecValidation()
     -- callsites from a token such as `_ENV`/`getfenv` inside one huge generated line made the
     -- validator both bypassable and prone to banning legitimate production calls.
     --
-    -- Detect the production shape from BOTH Luraph's build marker and the exact on-disk Wails
-    -- client artifact. In that shape, the private coroutine-enrolment gate remains mandatory but
-    -- the inherently destroyed source-line proof is not consulted. A separately-created
-    -- coroutine still cannot pass merely by spoofing debug source metadata.
-    local obfuscatedClientArtifact = false
-    do
-        local lines = getCachedFileLines(resourceName, WAILS_CLIENT_SCRIPT_PATH)
-        if LPH_OBFUSCATED == true and lines then
-            local nonEmptyLines = 0
-            local totalBytes = 0
-            local longestLineBytes = 0
-            for _, line in Trusted.ipairs(lines) do
-                local lineLength = #line
-                totalBytes = totalBytes + lineLength
-                if lineLength > longestLineBytes then longestLineBytes = lineLength end
-                if Trusted.string.match(line, '%S') then nonEmptyLines = nonEmptyLines + 1 end
-            end
-            obfuscatedClientArtifact = nonEmptyLines > 0
-                and nonEmptyLines <= 64
-                and longestLineBytes > 1000
-                and longestLineBytes * 2 >= totalBytes
-        end
-    end
+    -- The build marker is the authoritative switch for source-line validation. Guessing Luraph
+    -- from line counts/line lengths made protection behavior depend on the obfuscator's output
+    -- formatting and could route a legitimate production build through development-only source
+    -- checks. The private coroutine lease remains mandatory in both modes, so setting this flag
+    -- cannot make an external coroutine authorized.
+    local obfuscatedClientArtifact = LPH_OBFUSCATED == true
 
     -- debug.getinfo doesn't count lines inside C-style /* */ comments the way the raw file does,
     -- so the "slow path" below remaps a reported line number onto the real file line when a file
@@ -2512,45 +2549,12 @@ local function initNativeExecValidation()
             return false, 'exec-direct-callsite:' .. funcName
         end
 
-        -- DETECTION #6: scheduler execution pattern validation, self-calibrating (rework
-        -- 2026-07-23). SCHEDULER_CALL_PATTERNS hardcodes exact line numbers inside FXServer's OWN
-        -- scheduler.lua/deferred.lua. Unlike every other source this validator checks, that one
-        -- isn't a resource file - LoadResourceFile can't read it, so there's no way to re-verify it
-        -- against real content the way isCallSiteValid does everywhere else. A Cfx.re artifact
-        -- update can silently shift those line numbers, and because almost all event/promise-driven
-        -- code passes through the scheduler at some point, a stale whitelist would otherwise turn
-        -- this into a standing false-positive machine that rejects legitimate calls forever.
-        --
-        -- Fix: don't trust the whitelist unconditionally. A mismatch only actually rejects a call
-        -- once THIS running build has empirically reconfirmed at least
-        -- SCHEDULER_PATTERN_CONFIRM_THRESHOLD of its own whitelist entries by observing them
-        -- matched for real. Before that (a fresh boot, or a build where the whitelist has gone
-        -- stale against a newer FXServer artifact), a mismatch is silently ignored instead of
-        -- blocking a legitimate call - a stale local copy of this one detection degrades to "off",
-        -- it never degrades to "reject everything". The other detections below are unaffected and
-        -- keep enforcing regardless.
-        local sawConfirmedSchedulerPattern = false
-        local sawSchedulerMismatch = false
-        for i, stackInfo in Trusted.ipairs(stacks) do
-            if stackInfo then
-                local underLevel = stacks[i - 1] or {}
-                local schedulerPatterns = SCHEDULER_CALL_PATTERNS[stackInfo.short_src]
-                if schedulerPatterns and underLevel then
-                    local patternKey = (underLevel.name or 'nil') .. ':' .. stackInfo.currentline
-                    if schedulerPatterns[patternKey] then
-                        sawConfirmedSchedulerPattern = true
-                    else
-                        sawSchedulerMismatch = true
-                    end
-                end
-            end
-        end
-        if sawConfirmedSchedulerPattern and schedulerPatternConfirmations < SCHEDULER_PATTERN_CONFIRM_THRESHOLD then
-            schedulerPatternConfirmations = schedulerPatternConfirmations + 1
-        end
-        if sawSchedulerMismatch and schedulerPatternConfirmations >= SCHEDULER_PATTERN_CONFIRM_THRESHOLD then
-            return false, 'exec#6:' .. funcName
-        end
+        -- Retired detection #6: exact line tuples inside Cfx's scheduler.lua/deferred.lua are not
+        -- an API contract and shifted in newer artifacts. A few coincidental matches could arm the
+        -- old global calibration counter and then reject every legitimate callback using a shifted
+        -- tuple. Resource ownership, private coroutine enrolment, exact protected-slot fencing and
+        -- the remaining callsite checks provide the stable boundaries; host file line numbers do
+        -- not participate in enforcement.
 
         -- DETECTION #7: Luraph obfuscation bypass attempt.
         if info.source and Trusted.string.find(info.source, 'Luraph', 1, true) then
@@ -2677,7 +2681,9 @@ local function initNativeExecValidation()
         for i = 1, stackBufferSize do stackBuffer[i] = nil end
         stackBufferSize = 0
         for i = startLevel, startLevel + 24 do
-            local info = Trusted.debug.getinfo(i, 'Snl')
+            -- Capital L requests the active-line table used by validateActiveLines. Lowercase `l`
+            -- only supplies currentline and made the later boundary proof fail by construction.
+            local info = Trusted.debug.getinfo(i, 'SnlL')
             if not info then break end
             stackBuffer[i - startLevel + 1] = info
             stackBufferSize = i - startLevel + 1
@@ -3128,9 +3134,20 @@ local function initNativeExecValidation()
     for i = 1, #PROTECTED_DYNAMIC_FUNCTION_NAMES do
         local name = PROTECTED_DYNAMIC_FUNCTION_NAMES[i]
         if Trusted.type(protectedDynamicFunctions[name]) == 'function' then
-            wrappedNativeWrappers[name] = Trusted.PublicSurface.deny
-            Trusted.PublicSurface.globalOverrides[name] = Trusted.PublicSurface.deny
-            Trusted.rawset(globalEnvironment, name, Trusted.PublicSurface.deny)
+            if name == 'DuplicateFunctionReference' or name == 'DeleteFunctionReference' then
+                -- MsgPack decoding and its __gc finalizer run before/outside Wails callback leases.
+                -- Keep the raw runtime helper instead of routing it through a stack/coroutine gate.
+                local runtimeOriginal = protectedDynamicFunctions[name]
+                wrappedNativeWrappers[name] = runtimeOriginal
+                nativeSnapshot[name] = runtimeOriginal
+                Trusted.PublicSurface.globalOverrides[name] = runtimeOriginal
+                updatePublicNativeEntry(name, runtimeOriginal)
+                Trusted.rawset(globalEnvironment, name, runtimeOriginal)
+            else
+                wrappedNativeWrappers[name] = Trusted.PublicSurface.deny
+                Trusted.PublicSurface.globalOverrides[name] = Trusted.PublicSurface.deny
+                Trusted.rawset(globalEnvironment, name, Trusted.PublicSurface.deny)
+            end
         end
     end
 
@@ -3225,8 +3242,7 @@ local function initNativeExecValidation()
             flushTamperReport()
             end)
             if not tickOk then
-                if reportTamper then reportTamper('native-exec-watchdog-error', Trusted.tostring(tickError)) end
-                Trusted.pcall(flushTamperReport)
+                reportScriptError('native-exec-watchdog', tickError)
             elseif executionContextOk then
                 securityThreadPulses.nativeExecWatchdog = securityThreadPulses.nativeExecWatchdog + 1
             end
@@ -3257,10 +3273,18 @@ local internalTriggerServerEvent = trustedTriggerServerEvent
 local internalRegisterNetEvent = privateInternalApis.RegisterNetEvent
 local internalAddEventHandler = function(eventName, callback)
     local registration = privateInternalApis.AddEventHandler(eventName, function(...)
+        -- Cfx runs event/NUI callbacks in scheduler-owned coroutines, not through our private
+        -- CreateThread wrapper. Lease that already-private callback coroutine only for the exact
+        -- registered callback duration; otherwise legitimate Wails handlers calling a protected
+        -- native are indistinguishable from unisolated executor threads.
+        local runningThread = Trusted.coroutine.running and Trusted.coroutine.running() or nil
+        local previousLease = runningThread and Trusted.WailsCoroutines[runningThread] or nil
+        if runningThread then Trusted.WailsCoroutines[runningThread] = true end
         local results = Trusted.table.pack(Trusted.xpcall(callback, function(err)
             reportScriptError('event:' .. Trusted.tostring(eventName), err)
             return err
         end, ...))
+        if runningThread and previousLease ~= true then Trusted.WailsCoroutines[runningThread] = nil end
         if results[1] ~= true then return end
         return Trusted.table.unpack(results, 2, results.n)
     end)
@@ -3277,12 +3301,12 @@ end
 local internalSendNUIMessage = function(message)
     local encodeOk, encoded = Trusted.pcall(Trusted.json.encode, message)
     if not encodeOk or Trusted.type(encoded) ~= 'string' then
-        if reportTamper then reportTamper('nui-send', 'json-encode-failed') end
+        reportScriptError('nui-send', 'json-encode-failed')
         return false
     end
     local sendOk = Trusted.pcall(privateInternalApis.SendNuiMessage, encoded)
     if not sendOk then
-        if reportTamper then reportTamper('nui-send', 'raw-send-failed') end
+        reportScriptError('nui-send', 'raw-send-failed')
         return false
     end
     return true
@@ -3319,7 +3343,14 @@ end
 -- ----------------------------------------------------------------------------
 
 local sessionToken = nil -- private only; never published on Wails
-local trustedSessionToken = nil -- separate cell used to repair debug.setupvalue(sessionToken = nil)
+-- One private identity keeps the legitimate live session/transport values which change during
+-- wails:init. Reusing this slot instead of adding another top-level local also keeps the fused chunk
+-- within Lua 5.4's 200-local compilation limit.
+local trustedSessionState = {
+    token = nil,
+    transportSessionId = nil,
+    transportEpoch = nil,
+}
 
 -- detectionConfig is the actual source of truth IsEnabled reads from - never exposed directly on
 -- any public table, so no amount of tampering with Wails.DetectionConfig (replace the slot, mutate
@@ -3541,10 +3572,12 @@ local trustedSecureSend = secureSend -- separate upvalue cell for closure-integr
 -- NetworkGetFirstEntityOwner are intentionally excluded: they have no corresponding GTA 64-bit
 -- hash that can be used as an independent client raw call.
 --
--- Armed as an AntiCheatTamper ban signal: a mismatch routes through the same protected
--- Wails.BanPlayer body as every other client ban. That gives it the shared already-reported lock,
--- critical secure-transport delivery and the authenticated heartbeat witness fallback instead of a
--- second log-only message path. The server remains authoritative for persistence and enforcement.
+-- A single mismatch is never a ban signal. Sequential getters can race a changing value and native
+-- result conventions can drift between artifacts. The worker keeps the same target selected and
+-- only latches `native-cross-check-confirmed` after three consecutive mismatches; any clean match
+-- resets that target. The server currently treats this reworked signal as quarantine/reconnect-only
+-- until its exact target/calling conventions pass a fresh live artifact test; the server-side
+-- hard-context allowlist remains the only authority that can later arm it.
 -- Measured cost on a real server, 2026-07-25: ~0.12ms per tick at the original 5s interval/
 -- all-3-natives-per-tick design - more than double the ENTIRE rest of the anticheat's periodic cost
 -- (the heartbeat alone was ~0.05ms). Native calls are comparatively expensive in FiveM. User
@@ -3677,14 +3710,16 @@ then
     end
     Trusted.Citizen.CreateThread(function()
         local nextTargetIndex = 1
+        local mismatchStreaks = {}
+        local REQUIRED_CONSECUTIVE_MISMATCHES = 3
         while true do
             local executionContextOk = clearCurrentDebugHook('native-cross-check')
                 and verifySecurityCoroutineContext('native-cross-check')
             local pedOk, ped = Trusted.pcall(nativeSnapshot.PlayerPedId)
             if pedOk and Trusted.type(ped) == 'number' and ped ~= 0 then
+                clearWeakExecutionAnomaly('native-cross-check-call', 'player-ped')
                 local targets = nativeCrossCheckConfig.targets
                 local target = targets[nextTargetIndex]
-                nextTargetIndex = nextTargetIndex % #targets + 1
                 local namedFn = nativeSnapshot[target.name]
                 if Trusted.type(namedFn) == 'function' then
                     local namedOk, namedValue = Trusted.pcall(namedFn, ped)
@@ -3693,36 +3728,37 @@ then
                         clearWeakExecutionAnomaly('native-cross-check-call', target.name)
                         if nativeCrossCheckValuesMatch(target.result, namedValue, rawValue) then
                             clearWeakExecutionAnomaly('native-cross-check', target.name)
+                            mismatchStreaks[target.name] = nil
+                            nextTargetIndex = nextTargetIndex % #targets + 1
                         else
-                            local mismatchReason = Trusted.string.format(
-                                'Native cross-check mismatch (%s): named=%s raw=%s',
-                                target.name,
-                                Trusted.tostring(namedValue),
-                                Trusted.tostring(rawValue)
-                            )
-                            -- Always latch the independent heartbeat/static tamper witness. A
-                            -- queued detection report can still be delayed, rate-limited or lose
-                            -- its ACK; the cross-check result itself must never disappear with it.
-                            if reportTamper then reportTamper('native-cross-check-mismatch', target.name) end
-                            local banOk = sessionToken
-                                and not detectionReportAlreadySent
-                                and Trusted.type(trustedBanPlayer) == 'function'
-                                and Trusted.pcall(trustedBanPlayer, 'AntiCheatTamper', mismatchReason)
-                            if (not banOk or not detectionReportAlreadySent) and reportTamper then
-                                -- If init/transport is not ready, another report already owns the
-                                -- one-shot slot, or the send failed, preserve this independent finding
-                                -- in the heartbeat tamper channel instead of silently losing it.
-                                reportTamper('native-cross-check-ban-path', target.name)
+                            local streak = (mismatchStreaks[target.name] or 0) + 1
+                            mismatchStreaks[target.name] = streak
+                            if streak >= REQUIRED_CONSECUTIVE_MISMATCHES then
+                                -- One raw/named disagreement is not durable-ban proof: sequential
+                                -- getters can race state changes and native result conventions can
+                                -- drift with an artifact. Keep the same target selected and require
+                                -- three consecutive mismatches. A clean comparison resets the
+                                -- streak; call failures are availability diagnostics, never cheat
+                                -- evidence.
+                                if reportTamper then
+                                    reportTamper('native-cross-check-confirmed', target.name)
+                                end
+                                mismatchStreaks[target.name] = nil
+                                nextTargetIndex = nextTargetIndex % #targets + 1
                             end
                         end
                     else
-                        noteWeakExecutionAnomaly('native-cross-check-call', target.name)
+                        mismatchStreaks[target.name] = nil
+                        nextTargetIndex = nextTargetIndex % #targets + 1
                     end
                 else
-                    noteWeakExecutionAnomaly('native-cross-check-call', target.name)
+                    mismatchStreaks[target.name] = nil
+                    nextTargetIndex = nextTargetIndex % #targets + 1
                 end
             else
-                noteWeakExecutionAnomaly('native-cross-check-call', 'player-ped')
+                -- PlayerPedId can legitimately be unavailable during spawn/model transitions.
+                -- Do not accumulate misses across the whole session into a fake tamper finding.
+                clearWeakExecutionAnomaly('native-cross-check-call', 'player-ped')
             end
             -- This is a scheduler lease, not a promise that every artifact exposes every raw/native
             -- result on every tick. Call failures already feed the weak-anomaly/tamper path above;
@@ -3735,7 +3771,7 @@ then
         end
     end)
 else
-    if reportTamper then reportTamper('native-cross-check-bootstrap', 'missing-prerequisite') end
+    reportScriptError('native-cross-check-bootstrap', 'missing-prerequisite')
 end
 
 -- Devlog drain thread for the native-provenance-by-debug.getinfo check REMOVED 2026-07-25 along
@@ -3894,6 +3930,8 @@ local function installTransportConfig(configJson)
 
     transportSessionId = config.sessionId
     transportEpoch = config.epoch
+    trustedSessionState.transportSessionId = config.sessionId
+    trustedSessionState.transportEpoch = config.epoch
     transportLastFailure = nil
     c2sLaneSet = nextC2sLaneSet
     pendingTransportConfigJson = configJson
@@ -4582,6 +4620,7 @@ internalAddEventHandler('wails:init', function(
         Trusted.ReportClientProtocolFailure('invalid-init-envelope')
         return
     end
+    local tokenChanged = sessionToken ~= token
     if sessionToken == token
         and (configRevision < detectionConfigRevision or proofRevision < gameplayProofRevision)
     then
@@ -4604,7 +4643,8 @@ internalAddEventHandler('wails:init', function(
     -- Validate the independent native-watch revision before installTransportConfig registers
     -- lanes or mutates transport state. Previously an equal-revision collision was discovered
     -- only after token/config/transport had already committed, leaving a malformed init half-live.
-    if nativeWatchRevisionEnvelope == nativeWatchRevision
+    if not tokenChanged
+        and nativeWatchRevisionEnvelope == nativeWatchRevision
         and nativeWatchEnabledEnvelope ~= nativeWatchExpectedEnabled
     then
         Trusted.ReportClientProtocolFailure('native-watch-init-revision-collision')
@@ -4633,7 +4673,7 @@ internalAddEventHandler('wails:init', function(
 
     -- Commit the new session only after every component validated. A malformed init must never
     -- become the new trusted token/config baseline and then fail later in transport/key parsing.
-    if sessionToken ~= token then
+    if tokenChanged then
         -- A server token change is not proof that an already-latched local report was delivered.
         -- Keep its heartbeat witness until the new server session explicitly ACKs it. Clearing this
         -- queue here let a forced requestInit rotation erase a detection between secure-send loss
@@ -4654,7 +4694,7 @@ internalAddEventHandler('wails:init', function(
         heartbeatBrowserCapability = transportBrowserCapability
     end
     sessionToken = token
-    trustedSessionToken = token
+    trustedSessionState.token = token
     -- Real config lands in the private local; the public slot only ever gets a fresh readonly
     -- view over it. wails:init can legitimately fire more than once (reconnect, config push),
     -- which is exactly why DetectionConfig isn't in protectedWailsSlots - see its declaration.
@@ -4671,7 +4711,7 @@ internalAddEventHandler('wails:init', function(
     -- This state rides inside the atomic init envelope so a client-resource restart cannot
     -- silently lose an already-active staff diagnostic. Live changes use the separately
     -- source-checked authoritative event registered beside the watcher implementation below.
-    if nativeWatchRevisionEnvelope >= nativeWatchRevision then
+    if tokenChanged or nativeWatchRevisionEnvelope >= nativeWatchRevision then
         nativeWatchRevision = nativeWatchRevisionEnvelope
         nativeWatchExpectedEnabled = nativeWatchEnabledEnvelope
         if setNativeWatchEnabled then setNativeWatchEnabled(nativeWatchEnabledEnvelope) end
@@ -4869,6 +4909,7 @@ local publicClosureBaselines = {
         -- report while Wails.BanPlayer itself still has the correct function identity.
         upvalues = captureStableUpvalues(trustedSecureSend, {
             transportSessionId = true,
+            transportEpoch = true,
             transportBrowserReady = true,
             transportBrowserCapability = true,
         }),
@@ -4886,33 +4927,44 @@ local publicClosureBaselines = {
 }
 
 local function restoreNamedUpvalue(fn, functionName, targetName, expectedValue)
-    if Trusted.type(Trusted.debug.getupvalue) ~= 'function'
-        or Trusted.type(Trusted.debug.setupvalue) ~= 'function'
-    then
-        return
-    end
+    if Trusted.type(Trusted.debug.getupvalue) ~= 'function' then return true end
     for i = 1, 30 do
-        local name, value = Trusted.debug.getupvalue(fn, i)
-        if not name then return end
+        local readOk, name, value = Trusted.pcall(Trusted.debug.getupvalue, fn, i)
+        if not readOk then return false end
+        if not name then return true end
         if name == targetName then
             if value ~= expectedValue then
-                Trusted.debug.setupvalue(fn, i, expectedValue)
                 if reportTamper then reportTamper('closure-upvalue', functionName .. '.' .. targetName) end
+                if Trusted.type(Trusted.debug.setupvalue) ~= 'function' then return false end
+                local repairOk = Trusted.pcall(Trusted.debug.setupvalue, fn, i, expectedValue)
+                local verifyOk, verifyName, verifyValue =
+                    Trusted.pcall(Trusted.debug.getupvalue, fn, i)
+                return repairOk and verifyOk and verifyName == targetName and verifyValue == expectedValue
             end
-            return
+            return true
         end
     end
+    return true
 end
 
 verifyTrustedPublicClosures = function()
     verifyTrustedDebugReferences()
     local executionContextOk = verifySecurityCoroutineContext('wails-watchdog')
+    local closureIntegrityOk = true
 
     -- Repair shared lexical cells first. setupvalue on either private body updates the same cell
     -- every other Wails closure sees, which is why comparing only the public function is useless.
-    if sessionToken ~= trustedSessionToken then
-        sessionToken = trustedSessionToken
+    if sessionToken ~= trustedSessionState.token then
+        sessionToken = trustedSessionState.token
         if reportTamper then reportTamper('closure-upvalue', 'BanPlayer.sessionToken') end
+    end
+    if transportSessionId ~= trustedSessionState.transportSessionId then
+        transportSessionId = trustedSessionState.transportSessionId
+        if reportTamper then reportTamper('closure-upvalue', 'secureSend.transportSessionId') end
+    end
+    if transportEpoch ~= trustedSessionState.transportEpoch then
+        transportEpoch = trustedSessionState.transportEpoch
+        if reportTamper then reportTamper('closure-upvalue', 'secureSend.transportEpoch') end
     end
     if secureSend ~= trustedSecureSend then
         secureSend = trustedSecureSend
@@ -4943,17 +4995,63 @@ verifyTrustedPublicClosures = function()
         if reportTamper then reportTamper('closure-upvalue', 'evidence.gameplayProofEnabled') end
     end
 
-    restoreNamedUpvalue(trustedBanPlayerBody, 'BanPlayer', 'sessionToken', trustedSessionToken)
-    restoreNamedUpvalue(trustedBanPlayerBody, 'BanPlayer', 'secureSend', trustedSecureSend)
-    restoreNamedUpvalue(trustedBanPlayerBody, 'BanPlayer', 'detectionReportAlreadySent', trustedDetectionReportAlreadySent)
-    restoreNamedUpvalue(trustedBanPlayerBody, 'BanPlayer', 'trustedDetectionReportAlreadySent', trustedDetectionReportAlreadySent)
-    restoreNamedUpvalue(trustedBanPlayerBody, 'BanPlayer', 'clientFullyInitialized', trustedClientFullyInitialized)
-    restoreNamedUpvalue(trustedBanPlayerBody, 'BanPlayer', 'trustedClientFullyInitialized', trustedClientFullyInitialized)
-    restoreNamedUpvalue(trustedBanPlayerBody, 'BanPlayer', 'detectionConfigRevision', trustedDetectionConfigRevision)
-    restoreNamedUpvalue(trustedBanPlayerBody, 'BanPlayer', 'trustedDetectionConfigRevision', trustedDetectionConfigRevision)
-    restoreNamedUpvalue(trustedIsEnabledBody, 'IsEnabled', 'detectionConfig', trustedDetectionConfig)
-    restoreNamedUpvalue(trustedIsEnabledBody, 'IsEnabled', 'clientFullyInitialized', trustedClientFullyInitialized)
-    restoreNamedUpvalue(trustedIsEnabledBody, 'IsEnabled', 'trustedClientFullyInitialized', trustedClientFullyInitialized)
+    closureIntegrityOk = restoreNamedUpvalue(
+        trustedBanPlayerBody, 'BanPlayer', 'sessionToken', trustedSessionState.token
+    ) and closureIntegrityOk
+    closureIntegrityOk = restoreNamedUpvalue(
+        trustedBanPlayerBody, 'BanPlayer', 'secureSend', trustedSecureSend
+    ) and closureIntegrityOk
+    closureIntegrityOk = restoreNamedUpvalue(
+        trustedBanPlayerBody, 'BanPlayer', 'detectionReportAlreadySent', trustedDetectionReportAlreadySent
+    ) and closureIntegrityOk
+    closureIntegrityOk = restoreNamedUpvalue(
+        trustedBanPlayerBody,
+        'BanPlayer',
+        'trustedDetectionReportAlreadySent',
+        trustedDetectionReportAlreadySent
+    ) and closureIntegrityOk
+    closureIntegrityOk = restoreNamedUpvalue(
+        trustedBanPlayerBody, 'BanPlayer', 'clientFullyInitialized', trustedClientFullyInitialized
+    ) and closureIntegrityOk
+    closureIntegrityOk = restoreNamedUpvalue(
+        trustedBanPlayerBody,
+        'BanPlayer',
+        'trustedClientFullyInitialized',
+        trustedClientFullyInitialized
+    ) and closureIntegrityOk
+    closureIntegrityOk = restoreNamedUpvalue(
+        trustedBanPlayerBody, 'BanPlayer', 'detectionConfigRevision', trustedDetectionConfigRevision
+    ) and closureIntegrityOk
+    closureIntegrityOk = restoreNamedUpvalue(
+        trustedBanPlayerBody,
+        'BanPlayer',
+        'trustedDetectionConfigRevision',
+        trustedDetectionConfigRevision
+    ) and closureIntegrityOk
+    closureIntegrityOk = restoreNamedUpvalue(
+        trustedIsEnabledBody, 'IsEnabled', 'detectionConfig', trustedDetectionConfig
+    ) and closureIntegrityOk
+    closureIntegrityOk = restoreNamedUpvalue(
+        trustedIsEnabledBody, 'IsEnabled', 'clientFullyInitialized', trustedClientFullyInitialized
+    ) and closureIntegrityOk
+    closureIntegrityOk = restoreNamedUpvalue(
+        trustedIsEnabledBody,
+        'IsEnabled',
+        'trustedClientFullyInitialized',
+        trustedClientFullyInitialized
+    ) and closureIntegrityOk
+    closureIntegrityOk = restoreNamedUpvalue(
+        trustedSecureSend,
+        'secureSend',
+        'transportSessionId',
+        trustedSessionState.transportSessionId
+    ) and closureIntegrityOk
+    closureIntegrityOk = restoreNamedUpvalue(
+        trustedSecureSend,
+        'secureSend',
+        'transportEpoch',
+        trustedSessionState.transportEpoch
+    ) and closureIntegrityOk
 
     -- Restore in-place edits such as `for k in pairs(config) do config[k] = false end`.
     for key, expected in Trusted.next, trustedDetectionConfigSnapshot do
@@ -4971,28 +5069,40 @@ verifyTrustedPublicClosures = function()
 
     -- Verify every upvalue exposed by the public functions themselves. Normal callers cannot
     -- introspect these (debug APIs are guarded above); this closes the pre-captured-debug case.
-    if Trusted.type(Trusted.debug.getupvalue) == 'function'
-        and Trusted.type(Trusted.debug.setupvalue) == 'function'
-    then
+    if Trusted.type(Trusted.debug.getupvalue) == 'function' then
         for i = 1, #publicClosureBaselines do
             local closure = publicClosureBaselines[i]
             for index, expected in Trusted.next, closure.upvalues do
-                local currentName, currentValue = Trusted.debug.getupvalue(closure.fn, index)
-                if currentName ~= expected.name or currentValue ~= expected.value then
-                    Trusted.debug.setupvalue(closure.fn, index, expected.value)
+                local readOk, currentName, currentValue =
+                    Trusted.pcall(Trusted.debug.getupvalue, closure.fn, index)
+                if not readOk or currentName ~= expected.name or currentValue ~= expected.value then
                     if reportTamper then
                         local context = expected.name == '_ENV'
                             and 'critical-closure-environment'
                             or 'public-closure-upvalue'
                         reportTamper(context, closure.label .. '.' .. Trusted.tostring(expected.name))
                     end
+                    local repairOk = false
+                    if readOk
+                        and currentName == expected.name
+                        and Trusted.type(Trusted.debug.setupvalue) == 'function'
+                    then
+                        repairOk = Trusted.pcall(Trusted.debug.setupvalue, closure.fn, index, expected.value)
+                        local verifyOk, verifyName, verifyValue =
+                            Trusted.pcall(Trusted.debug.getupvalue, closure.fn, index)
+                        repairOk = repairOk
+                            and verifyOk
+                            and verifyName == expected.name
+                            and verifyValue == expected.value
+                    end
+                    if not repairOk then closureIntegrityOk = false end
                 end
             end
         end
     end
 
     local hookOk = clearCurrentDebugHook('wails-watchdog')
-    return executionContextOk and hookOk
+    return executionContextOk and hookOk and closureIntegrityOk
 end
 
 -- ----------------------------------------------------------------------------
