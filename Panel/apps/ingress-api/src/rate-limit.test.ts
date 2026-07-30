@@ -59,6 +59,7 @@ describe("fixed-window ingress rate buckets", () => {
       getPolicy: { capacity: 6, windowMs: 60_000 },
       getUpdate: { capacity: 2, windowMs: 60_000 },
       reportIntegrity: { capacity: 2, windowMs: 60_000 },
+      evidenceUpload: { capacity: 240, windowMs: 60_000 },
     });
     for (const limit of Object.values(MESSAGE_WORK_RATE_LIMITS)) {
       expect(limit.capacity).toBeGreaterThan(0);

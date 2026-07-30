@@ -2,7 +2,7 @@ import { z } from "zod";
 import Redis from "ioredis";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { appendFile, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, mkdtemp, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
 import { db, type License } from "@wails/database";
@@ -1088,8 +1088,11 @@ export async function handleHeartbeatWebrtcProbeRequest(license: License, payloa
 const EVIDENCE_STORAGE_DIR = path.resolve(process.env.EVIDENCE_STORAGE_DIR ?? path.join(process.cwd(), "data", "evidence"));
 const EVIDENCE_PANEL_API_URL = (process.env.PANEL_API_URL ?? "http://localhost:3001").replace(/\/$/, "");
 const EVIDENCE_MAX_BYTES = 1024 * 1024;
+const EVIDENCE_MAX_BASE64_CHARS = Math.ceil(EVIDENCE_MAX_BYTES / 3) * 4;
 const EVIDENCE_CAPTURE_ID = EVIDENCE_CAPTURE_ID_REGEX;
 const EVIDENCE_BASE64 = /^[A-Za-z0-9+/]*={0,2}$/;
+const EVIDENCE_SHA256 = /^[a-f0-9]{64}$/;
+const EVIDENCE_STARTED_AT = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
 const EVIDENCE_FILES = new Set<string>(EVIDENCE_FILE_NAMES);
 // A single ban wave must not spawn an unbounded number of concurrent 1 MiB captures for one
 // license. This cap bounds aggregate disk/memory pressure while still allowing a short burst.
@@ -1158,6 +1161,34 @@ const evidenceStartSchema = z.object({
   reason: z.string().min(1).max(512),
   mimeType: z.string().min(1).max(64),
 }).strict();
+
+const evidenceUploadSchema = z.object({
+  captureId: z.string().regex(EVIDENCE_CAPTURE_ID),
+  playerId: z.number().int().min(1).max(65_535),
+  playerName: z.string().min(1).max(128),
+  playerLicense: z.string().min(1).max(256),
+  detectionType: z.string().min(1).max(128),
+  reason: z.string().min(1).max(512),
+  mimeType: z.string().min(1).max(64),
+  startedAt: z.string().min(20).max(64).regex(EVIDENCE_STARTED_AT),
+  totalChunks: z.number().int().min(1).max(512),
+  clipSha256: z.string().regex(EVIDENCE_SHA256),
+  clipBase64: z.string().min(1).max(EVIDENCE_MAX_BASE64_CHARS).regex(EVIDENCE_BASE64),
+}).strict();
+
+type PersistedEvidenceMetadata = Omit<z.infer<typeof evidenceUploadSchema>, "clipBase64">;
+const EVIDENCE_IMMUTABLE_METADATA_KEYS = [
+  "captureId",
+  "playerId",
+  "playerName",
+  "playerLicense",
+  "detectionType",
+  "reason",
+  "mimeType",
+  "startedAt",
+  "totalChunks",
+  "clipSha256",
+] as const satisfies readonly (keyof PersistedEvidenceMetadata)[];
 
 /** Counts captures currently tracked for this license (evidenceUploads keys are `${licenseId}:${captureId}`). */
 function countActiveCaptures(licenseId: string): number {
@@ -1273,27 +1304,271 @@ const evidenceFinalizeSchema = z.object({
 }).strict();
 
 /** Derives the ban-detail thumbnail from the clip's own first frame instead of the client
- *  capturing and uploading a separate screenshot. Deliberately best-effort and never awaited by
- *  the caller: a missing/failed thumbnail must never delay or fail the evidence capture, since
- *  server.lua's requestBanEvidence blocks the actual ban+kick on handleEvidenceFinalize
- *  returning - see AGENTS.md, removed 2026-07-22 specifically to get that ban decision faster. */
-async function extractFirstFrameScreenshot(clipPath: string, screenshotPath: string): Promise<boolean> {
-  try {
-    await execFileAsync("ffmpeg", ["-y", "-i", clipPath, "-frames:v", "1", "-q:v", "80", screenshotPath], {
-      timeout: 10_000,
-    });
-    return true;
-  } catch (err) {
-    console.error(`Failed to extract evidence screenshot from ${clipPath}`, err);
-    return false;
-  }
+ * capturing and uploading a separate screenshot. It is always invoked by the bounded background
+ * scheduler below; neither evidence handler awaits it. */
+async function extractFirstFrameScreenshot(clipPath: string, screenshotPath: string): Promise<void> {
+  await execFileAsync("ffmpeg", ["-y", "-i", clipPath, "-frames:v", "1", "-q:v", "80", screenshotPath], {
+    timeout: 10_000,
+  });
 }
 
 async function markManifestScreenshotAvailable(directory: string): Promise<void> {
   const manifestPath = path.join(directory, "manifest.json");
   const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
   manifest.screenshotAvailable = true;
-  await writeFile(manifestPath, JSON.stringify(manifest, null, 2));
+  const temporaryPath = `${manifestPath}.${process.pid}.${Date.now()}.tmp`;
+  try {
+    await writeFile(temporaryPath, JSON.stringify(manifest, null, 2), { flag: "wx" });
+    await rename(temporaryPath, manifestPath);
+  } finally {
+    await rm(temporaryPath, { force: true }).catch(() => {});
+  }
+}
+
+export type EvidenceScreenshotJob = {
+  key: string;
+  directory: string;
+  clipPath: string;
+  screenshotPath: string;
+};
+
+/** A process-global two-worker FIFO prevents outage replay from spawning one ffmpeg process per
+ * persisted capture at once. Enqueue is synchronous and returns no Promise by design, keeping
+ * upload/finalize acknowledgements independent from optional screenshot work. */
+export function createEvidenceScreenshotScheduler(
+  worker: (job: EvidenceScreenshotJob) => Promise<void>
+): (job: EvidenceScreenshotJob) => void {
+  const maxPendingJobs = 256;
+  const pending: EvidenceScreenshotJob[] = [];
+  let activeWorkers = 0;
+
+  const drain = (): void => {
+    while (activeWorkers < 2) {
+      const job = pending.shift();
+      if (!job) return;
+      activeWorkers += 1;
+      void Promise.resolve()
+        .then(() => worker(job))
+        .catch((error) => {
+          console.error(`Background screenshot extraction failed for ${job.key}`, error);
+        })
+        .finally(() => {
+          activeWorkers -= 1;
+          drain();
+        });
+    }
+  };
+
+  return (job) => {
+    if (pending.length >= maxPendingJobs) {
+      console.warn(`Skipping evidence screenshot because the background queue is full: ${job.key}`);
+      return;
+    }
+    pending.push(job);
+    drain();
+  };
+}
+
+const scheduleEvidenceScreenshot = createEvidenceScreenshotScheduler(async (job) => {
+  await extractFirstFrameScreenshot(job.clipPath, job.screenshotPath);
+  await markManifestScreenshotAvailable(job.directory);
+});
+
+type PersistedEvidenceInspection =
+  | { status: "missing" }
+  | { status: "conflict" }
+  | { status: "match"; data: { evidenceUrl: string; evidenceHash: string } };
+
+function evidenceHashes(clip: Buffer): { clipSha256: string; evidenceHash: string } {
+  return {
+    clipSha256: createHash("sha256").update(clip).digest("hex"),
+    evidenceHash: createHash("sha256")
+      .update("wails-evidence-v1\0")
+      .update(clip)
+      .digest("hex"),
+  };
+}
+
+function evidenceResponseData(
+  licenseId: string,
+  captureId: string,
+  evidenceHash: string
+): { evidenceUrl: string; evidenceHash: string } {
+  return {
+    evidenceUrl: `${EVIDENCE_PANEL_API_URL}/api/licenses/${licenseId}/evidence/${captureId}`,
+    evidenceHash,
+  };
+}
+
+async function inspectPersistedEvidence(
+  licenseId: string,
+  directory: string,
+  expectedMetadata: PersistedEvidenceMetadata,
+  expectedEvidenceHash: string
+): Promise<PersistedEvidenceInspection> {
+  try {
+    const [clip, manifestJson] = await Promise.all([
+      readFile(path.join(directory, "clip.webm")),
+      readFile(path.join(directory, "manifest.json"), "utf8"),
+    ]);
+    const persistedHashes = evidenceHashes(clip);
+    const manifest: unknown = JSON.parse(manifestJson);
+    const manifestRecord =
+      manifest !== null && typeof manifest === "object" && !Array.isArray(manifest)
+        ? manifest as Record<string, unknown>
+        : null;
+    if (
+      !manifestRecord
+      || EVIDENCE_IMMUTABLE_METADATA_KEYS.some(
+        (key) => manifestRecord[key] !== expectedMetadata[key]
+      )
+      || manifestRecord.videoBytes !== clip.length
+      || manifestRecord.evidenceHash !== expectedEvidenceHash
+      || persistedHashes.clipSha256 !== expectedMetadata.clipSha256
+      || persistedHashes.evidenceHash !== expectedEvidenceHash
+    ) {
+      return { status: "conflict" };
+    }
+    return {
+      status: "match",
+      data: evidenceResponseData(
+        licenseId,
+        expectedMetadata.captureId,
+        expectedEvidenceHash
+      ),
+    };
+  } catch (error) {
+    if (error instanceof SyntaxError) return { status: "conflict" };
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    try {
+      await stat(directory);
+      // A directory with only one file (or an old .part upload) is reserved and must never be
+      // replaced by a one-shot retry using the same captureId.
+      return { status: "conflict" };
+    } catch (statError) {
+      if ((statError as NodeJS.ErrnoException).code === "ENOENT") {
+        return { status: "missing" };
+      }
+      throw statError;
+    }
+  }
+}
+
+/** Persist a complete locally-spooled capture in one confirmed request. A staging directory in
+ * the same parent is renamed into place only after both files are complete. The final directory
+ * is immutable: a retry with the same captureId succeeds only when every attribution field and
+ * the clip's raw/domain-separated hashes match what is already on disk. */
+export async function handleEvidenceUpload(
+  license: License,
+  payload: unknown
+): Promise<HandlerResult> {
+  const parsed = evidenceUploadSchema.safeParse(payload);
+  if (!parsed.success) return { ok: false, error: "invalid_body" };
+  if (!(await isGameplayProofEnabled(license))) {
+    return { ok: false, error: "gameplay_proof_disabled" };
+  }
+
+  let clip: Buffer;
+  try {
+    clip = Buffer.from(parsed.data.clipBase64, "base64");
+  } catch {
+    return { ok: false, error: "invalid_body" };
+  }
+  if (clip.length < 1 || clip.toString("base64") !== parsed.data.clipBase64) {
+    clip.fill(0);
+    return { ok: false, error: "invalid_body" };
+  }
+  if (clip.length > EVIDENCE_MAX_BYTES) {
+    clip.fill(0);
+    return { ok: false, error: "evidence_too_large" };
+  }
+
+  const hashes = evidenceHashes(clip);
+  if (hashes.clipSha256 !== parsed.data.clipSha256) {
+    clip.fill(0);
+    return { ok: false, error: "evidence_hash_mismatch" };
+  }
+
+  const metadata: PersistedEvidenceMetadata = {
+    captureId: parsed.data.captureId,
+    playerId: parsed.data.playerId,
+    playerName: parsed.data.playerName,
+    playerLicense: parsed.data.playerLicense,
+    detectionType: parsed.data.detectionType,
+    reason: parsed.data.reason,
+    mimeType: parsed.data.mimeType,
+    startedAt: parsed.data.startedAt,
+    totalChunks: parsed.data.totalChunks,
+    clipSha256: parsed.data.clipSha256,
+  };
+  const licenseDirectory = path.join(EVIDENCE_STORAGE_DIR, license.id);
+  const directory = path.join(licenseDirectory, parsed.data.captureId);
+  let stagingDirectory: string | null = null;
+  try {
+    await mkdir(licenseDirectory, { recursive: true });
+    const existing = await inspectPersistedEvidence(
+      license.id,
+      directory,
+      metadata,
+      hashes.evidenceHash
+    );
+    if (existing.status === "match") return { ok: true, data: existing.data };
+    if (existing.status === "conflict") return { ok: false, error: "evidence_conflict" };
+
+    stagingDirectory = await mkdtemp(path.join(licenseDirectory, `.${parsed.data.captureId}-`));
+    const clipPath = path.join(stagingDirectory, "clip.webm");
+    const manifestPath = path.join(stagingDirectory, "manifest.json");
+    await writeFile(clipPath, clip, { flag: "wx" });
+    await writeFile(manifestPath, JSON.stringify({
+      ...metadata,
+      completedAt: new Date().toISOString(),
+      videoBytes: clip.length,
+      screenshotAvailable: false,
+      evidenceHash: hashes.evidenceHash,
+    }, null, 2), { flag: "wx" });
+
+    try {
+      await rename(stagingDirectory, directory);
+      stagingDirectory = null;
+    } catch (renameError) {
+      const concurrent = await inspectPersistedEvidence(
+        license.id,
+        directory,
+        metadata,
+        hashes.evidenceHash
+      );
+      if (concurrent.status === "match") return { ok: true, data: concurrent.data };
+      if (concurrent.status === "conflict") {
+        return { ok: false, error: "evidence_conflict" };
+      }
+      throw renameError;
+    }
+
+    const persistedClipPath = path.join(directory, "clip.webm");
+    const screenshotPath = path.join(directory, "screenshot.webp");
+    scheduleEvidenceScreenshot({
+      key: evidenceKey(license.id, parsed.data.captureId),
+      directory,
+      clipPath: persistedClipPath,
+      screenshotPath,
+    });
+
+    return {
+      ok: true,
+      data: evidenceResponseData(license.id, parsed.data.captureId, hashes.evidenceHash),
+    };
+  } catch (error) {
+    console.error(
+      `Failed to persist evidence upload ${evidenceKey(license.id, parsed.data.captureId)}`,
+      error
+    );
+    return { ok: false, error: "evidence_write_failed" };
+  } finally {
+    clip.fill(0);
+    if (stagingDirectory) {
+      await rm(stagingDirectory, { recursive: true, force: true }).catch(() => {});
+    }
+  }
 }
 
 export async function handleEvidenceFinalize(license: License, payload: unknown): Promise<HandlerResult> {
@@ -1336,11 +1611,12 @@ export async function handleEvidenceFinalize(license: License, payload: unknown)
     }, null, 2));
 
     const evidenceDirectory = capture.directory;
-    extractFirstFrameScreenshot(clipPath, screenshotPath)
-      .then(async (ok) => {
-        if (ok) await markManifestScreenshotAvailable(evidenceDirectory);
-      })
-      .catch((err) => console.error(`Background screenshot extraction failed for ${key}`, err));
+    scheduleEvidenceScreenshot({
+      key,
+      directory: evidenceDirectory,
+      clipPath,
+      screenshotPath,
+    });
 
     return {
       ok: true,

@@ -1,5 +1,7 @@
 const http = require('node:http');
 const https = require('node:https');
+const nodeFs = require('node:fs');
+const nodePath = require('node:path');
 // FXServer executes bundled resource scripts in the global context instead of Node's CommonJS
 // wrapper. Node 22 already exposes a getter-only `globalThis.crypto` (Web Crypto), so a top-level
 // `var crypto = require(...)` emitted by esbuild silently keeps that global object and has no
@@ -36,6 +38,10 @@ const MAX_BUFFERED_PRECOMMIT_PUSH_BYTES = 2 * 1024 * 1024;
 const MAX_AUTH_RESPONSE_BYTES = 64 * 1024;
 const MAX_CONNECTED_MESSAGE_BYTES = 64 * 1024;
 const AUTH_REQUEST_TIMEOUT_MS = 8000;
+const AUTH_RATE_LIMIT_DEFAULT_RETRY_MS = 15000;
+const AUTH_RATE_LIMIT_MAX_RETRY_MS = 5 * 60 * 1000;
+const EVIDENCE_UPLOAD_PROTOCOL_HEADER = 'x-wails-evidence-upload';
+const EVIDENCE_UPLOAD_PROTOCOL_ONE_SHOT_V1 = 'one-shot-v1';
 const MAX_INGRESS_WS_MESSAGE_BYTES = 3 * 1024 * 1024;
 const MAX_DOWNSTREAM_PUSH_BYTES = 128 * 1024;
 const MAX_PENDING_ACKS = 128;
@@ -48,9 +54,15 @@ const MAX_REPORT_INTEGRITY_REQUEST_BYTES = 2 * 1024 * 1024;
 const MAX_OUTBOUND_UNACKNOWLEDGED_BYTES = 16 * 1024;
 const MAX_SOCKET_BUFFERED_BYTES = 2 * 1024 * 1024;
 const MAX_ACTIVE_EVIDENCE_CAPTURES = 4;
-const MAX_EVIDENCE_CAPTURE_WIRE_BYTES = 2 * 1024 * 1024;
-const MAX_EVIDENCE_CAPTURE_CHUNKS = 512;
-const MAX_EVIDENCE_CAPTURE_AGE_MS = 60_000;
+const MAX_EVIDENCE_CAPTURE_BYTES = 1 * 1024 * 1024;
+const MAX_EVIDENCE_CHUNK_BYTES = 64 * 1024;
+const MAX_EVIDENCE_CAPTURE_CHUNKS = 16;
+const MAX_EVIDENCE_CAPTURE_AGE_MS = 90_000;
+const MAX_EVIDENCE_SPOOL_ENTRIES = 205;
+const MAX_EVIDENCE_SPOOL_BYTES = 256 * 1024 * 1024;
+const EVIDENCE_INCOMPLETE_TTL_MS = 15 * 60 * 1000;
+const EVIDENCE_ORPHAN_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const MAX_EVIDENCE_UPLOAD_REQUEST_BYTES = 2 * 1024 * 1024;
 const MAX_UPDATE_BUNDLE_FILES = 250;
 const MAX_UPDATE_BUNDLE_BASE64_BYTES = 2_700_000;
 const CRITICAL_ACK_TIMEOUT_MS = Object.freeze({
@@ -60,11 +72,12 @@ const CRITICAL_ACK_TIMEOUT_MS = Object.freeze({
     getPolicy: 9000,
     getUpdate: 14000,
     reportIntegrity: 14000,
-    evidenceFinalize: 14000,
+    evidenceUpload: 30000,
     blacklist: 9000,
 });
 const pendingById = new Map();
-const evidenceOutboundByCaptureId = new Map();
+const localEvidenceCaptures = new Map();
+const localEvidenceUploads = new Map();
 const outboundRequestPrefix = nodeCrypto.randomBytes(12).toString('hex');
 const resourceBootId = nodeCrypto.randomBytes(32).toString('hex');
 let outboundRequestCounter = 0n;
@@ -251,6 +264,17 @@ function validGetUpdateAck(value) {
         && validUpdateBundle(value.bundle);
 }
 
+function validEvidenceUploadAck(value) {
+    return isPlainObject(value)
+        && hasOnlyKeys(value, new Set(['evidenceUrl', 'evidenceHash']))
+        && typeof value.evidenceUrl === 'string'
+        && value.evidenceUrl.length >= 1
+        && value.evidenceUrl.length <= 2048
+        && /^https?:\/\/[^\s]+$/.test(value.evidenceUrl)
+        && typeof value.evidenceHash === 'string'
+        && /^[a-f0-9]{64}$/.test(value.evidenceHash);
+}
+
 function websocketMessageText(data) {
     let bytes;
     let text;
@@ -428,9 +452,50 @@ function safe(promise) {
             ok: false,
             error: (err && err.message) || String(err),
             ...(err && typeof err.errorCode === 'string' ? { errorCode: err.errorCode } : {}),
-            ...(err && typeof err.callerIp === 'string' ? { callerIp: err.callerIp } : {})
+            ...(err && typeof err.callerIp === 'string' ? { callerIp: err.callerIp } : {}),
+            ...(err
+                && Number.isInteger(err.retryAfterMs)
+                && err.retryAfterMs >= 250
+                && err.retryAfterMs <= AUTH_RATE_LIMIT_MAX_RETRY_MS
+                ? { retryAfterMs: err.retryAfterMs }
+                : {})
         })
     );
+}
+
+function retryAfterMilliseconds(headers) {
+    const header = headers && headers['retry-after'];
+    const raw = Array.isArray(header) ? header[0] : header;
+    if (typeof raw !== 'string' || raw.length < 1 || raw.length > 128) return null;
+    const value = raw.trim();
+    let milliseconds = null;
+    if (/^\d{1,6}(?:\.\d{1,3})?$/.test(value)) {
+        milliseconds = Math.ceil(Number(value) * 1000);
+    } else {
+        const deadline = Date.parse(value);
+        if (Number.isFinite(deadline)) milliseconds = deadline - Date.now();
+    }
+    if (!Number.isFinite(milliseconds)) return null;
+    return Math.max(250, Math.min(
+        Math.ceil(milliseconds),
+        AUTH_RATE_LIMIT_MAX_RETRY_MS
+    ));
+}
+
+// Capability negotiation deliberately lives in an HTTP response header instead of the strict
+// auth/connected JSON schemas. An older resource ignores the header, while a newer resource
+// talking to an older ingress sees no header and selects the already-supported legacy chunk
+// protocol without first sending an unknown WebSocket message that forces a reconnect.
+let cachedEvidenceUploadProtocol = 'legacy';
+let cachedEvidenceUploadProtocolPinnedLegacy = false;
+
+function selectCachedEvidenceUploadProtocol(headers) {
+    if (cachedEvidenceUploadProtocolPinnedLegacy) return;
+    const header = headers && headers[EVIDENCE_UPLOAD_PROTOCOL_HEADER];
+    const value = Array.isArray(header) ? null : header;
+    cachedEvidenceUploadProtocol = value === EVIDENCE_UPLOAD_PROTOCOL_ONE_SHOT_V1
+        ? 'one-shot'
+        : 'legacy';
 }
 
 function authRequest(version) {
@@ -496,15 +561,24 @@ function authRequest(version) {
                             rejectOnce(new Error('auth_response_malformed'));
                             return;
                         }
+                        selectCachedEvidenceUploadProtocol(res.headers);
                         resolveOnce(parsed);
                     } else {
-                        const detailValue = parsed && typeof parsed.error === 'string'
-                            ? parsed.error
-                            : raw;
+                        const rateLimited = res.statusCode === 429;
+                        const detailValue = rateLimited
+                            ? 'auth_rate_limited'
+                            : parsed && typeof parsed.error === 'string'
+                                ? parsed.error
+                                : raw;
                         const detail = String(detailValue || 'unknown_error').slice(0, 512);
                         const ipHint = parsed && parsed.callerIp ? ` (this server's IP: ${parsed.callerIp} — set it on the license in the Panel)` : '';
                         const authError = new Error(`auth failed: ${detail}${ipHint}`);
-                        authError.errorCode = detail;
+                        authError.errorCode = rateLimited ? 'rate_limited' : detail;
+                        if (rateLimited) {
+                            authError.retryAfterMs =
+                                retryAfterMilliseconds(res.headers)
+                                || AUTH_RATE_LIMIT_DEFAULT_RETRY_MS;
+                        }
                         if (parsed && parsed.callerIp) authError.callerIp = parsed.callerIp;
                         rejectOnce(authError);
                     }
@@ -558,10 +632,22 @@ function send(type, payload) {
         }
         const outboundLimit = type === 'reportIntegrity'
             ? MAX_REPORT_INTEGRITY_REQUEST_BYTES
-            : MAX_OUTBOUND_REQUEST_BYTES;
-        if (Buffer.byteLength(serialized, 'utf8') > outboundLimit) {
+            : type === 'evidenceUpload'
+                ? MAX_EVIDENCE_UPLOAD_REQUEST_BYTES
+                : MAX_OUTBOUND_REQUEST_BYTES;
+        const serializedBytes = Buffer.byteLength(serialized, 'utf8');
+        if (serializedBytes > outboundLimit) {
             reject(new Error('outbound_message_too_large'));
             return;
+        }
+        if (type === 'evidenceUpload') {
+            const buffered = Number(targetSocket.bufferedAmount || 0);
+            if (!Number.isFinite(buffered)
+                || buffered < 0
+                || buffered + serializedBytes > MAX_SOCKET_BUFFERED_BYTES) {
+                reject(new Error('evidence_upload_backpressured'));
+                return;
+            }
         }
         const ackTimeoutMs = CRITICAL_ACK_TIMEOUT_MS[type] || 30000;
         const expiresAt = setTimeout(() => {
@@ -587,41 +673,29 @@ function send(type, payload) {
     });
 }
 
-function socketCanAcceptUnacknowledged(targetSocket) {
-    if (!targetSocket || targetSocket.readyState !== 1 /* OPEN */) return false;
-    const buffered = Number(targetSocket.bufferedAmount || 0);
-    return Number.isFinite(buffered)
-        && buffered >= 0
-        && buffered <= MAX_SOCKET_BUFFERED_BYTES;
-}
+// Defense in depth for a mixed rolling deployment: the /auth request may hit a new instance while
+// its WebSocket lands on an older instance. Pin the process to legacy only after that exact
+// authenticated old-server rejection. An ordinary transport loss must still retry the idempotent
+// one-shot request because the remote file may already have been committed before its ACK was lost.
+const LEGACY_CACHED_EVIDENCE_CHUNK_BYTES = 2 * 1024;
+// Keep multiple old-protocol chunks in flight so a 1 MiB replay pays disk throughput plus roughly
+// one network round-trip per window, not one round-trip for every one of its 512 chunks. Twenty-four
+// stays far below send()'s 104 non-critical ACK slots and the old ingress image's 520-message /
+// 8 MiB evidence queue, leaving ample headroom for control-plane traffic.
+const LEGACY_CACHED_EVIDENCE_ACK_WINDOW = 24;
 
-// Evidence chunks remain fire-and-forget at the remote ACK layer, but they are not allowed to
-// become an unbounded local-memory queue. The ws bufferedAmount gate below provides immediate
-// process backpressure; the per-capture byte/chunk ledger and global capture ceiling ensure four
-// slow captures cannot multiply that queue without bound.
-function serializeUnacknowledged(type, payload) {
-    let serialized;
-    try {
-        serialized = JSON.stringify({ type, payload });
-    } catch (_) {
-        return null;
+function requireLegacyCachedEvidenceUpload(originSocket) {
+    let foundPendingUpload = false;
+    for (const pending of pendingById.values()) {
+        if (pending.socket === originSocket && pending.type === 'evidenceUpload') {
+            foundPendingUpload = true;
+            break;
+        }
     }
-    const bytes = Buffer.byteLength(serialized, 'utf8');
-    if (bytes > MAX_OUTBOUND_UNACKNOWLEDGED_BYTES) return null;
-    return { serialized, bytes };
-}
-
-function sendUnacknowledged(type, payload) {
-    const targetSocket = socket;
-    if (!socketCanAcceptUnacknowledged(targetSocket)) return false;
-    try {
-        const encoded = serializeUnacknowledged(type, payload);
-        if (!encoded) return false;
-        targetSocket.send(encoded.serialized);
-        return true;
-    } catch (_) {
-        return false;
-    }
+    if (!foundPendingUpload) return false;
+    cachedEvidenceUploadProtocol = 'legacy';
+    cachedEvidenceUploadProtocolPinnedLegacy = true;
+    return true;
 }
 
 function validEvidenceCaptureId(value) {
@@ -631,98 +705,570 @@ function validEvidenceCaptureId(value) {
         && /^\d+-\d+-\d+$/.test(value);
 }
 
-function pruneEvidenceOutbound(now = Date.now()) {
-    for (const [captureId, capture] of evidenceOutboundByCaptureId.entries()) {
-        if (capture.socket !== socket
-            || now - capture.createdAt < 0
-            || now - capture.createdAt > MAX_EVIDENCE_CAPTURE_AGE_MS) {
-            evidenceOutboundByCaptureId.delete(captureId);
+function createEvidenceCaptureId(playerId, timerValue) {
+    if (!Number.isInteger(playerId)
+        || playerId < 1
+        || playerId > 65535
+        || !Number.isInteger(timerValue)
+        || timerValue < 0
+        || timerValue > 4294967295) {
+        return null;
+    }
+    const randomSuffix = nodeCrypto.randomBytes(8).readBigUInt64BE(0).toString(10);
+    return `${playerId}-${timerValue}-${randomSuffix}`;
+}
+
+function evidenceError(message, errorCode) {
+    const error = new Error(message);
+    error.errorCode = errorCode;
+    return error;
+}
+
+function validEvidenceStartPayload(payload) {
+    return isPlainObject(payload)
+        && hasOnlyKeys(payload, new Set([
+            'captureId',
+            'playerId',
+            'playerName',
+            'playerLicense',
+            'detectionType',
+            'reason',
+            'mimeType',
+        ]))
+        && validEvidenceCaptureId(payload.captureId)
+        && Number.isInteger(payload.playerId)
+        && payload.playerId >= 1
+        && payload.playerId <= 65535
+        && typeof payload.playerName === 'string'
+        && payload.playerName.length >= 1
+        && payload.playerName.length <= 128
+        && typeof payload.playerLicense === 'string'
+        && payload.playerLicense.length >= 1
+        && payload.playerLicense.length <= 256
+        && typeof payload.detectionType === 'string'
+        && payload.detectionType.length >= 1
+        && payload.detectionType.length <= 128
+        && typeof payload.reason === 'string'
+        && payload.reason.length >= 1
+        && payload.reason.length <= 512
+        && typeof payload.mimeType === 'string'
+        && payload.mimeType.length >= 1
+        && payload.mimeType.length <= 64;
+}
+
+let localEvidenceSpoolRoot = null;
+
+function fsyncDirectory(directory) {
+    // Windows does not allow opening directories through fs.openSync. On POSIX, syncing the file
+    // alone is not sufficient: the rename/mkdir directory entry also has to reach stable storage.
+    if (process.platform === 'win32') return;
+    let fd = null;
+    try {
+        fd = nodeFs.openSync(directory, 'r');
+        nodeFs.fsyncSync(fd);
+    } finally {
+        if (fd !== null) {
+            try { nodeFs.closeSync(fd); } catch (_) {}
         }
     }
 }
 
-function evidenceStart(payload) {
-    const targetSocket = socket;
-    pruneEvidenceOutbound();
-    if (!isPlainObject(payload)
-        || !validEvidenceCaptureId(payload.captureId)
-        || evidenceOutboundByCaptureId.has(payload.captureId)
-        || evidenceOutboundByCaptureId.size >= MAX_ACTIVE_EVIDENCE_CAPTURES
-        || !socketCanAcceptUnacknowledged(targetSocket)) {
-        return false;
+function evidenceSpoolRoot() {
+    if (localEvidenceSpoolRoot) return localEvidenceSpoolRoot;
+    if (!currentResourceName || typeof global.GetResourcePath !== 'function') {
+        throw evidenceError('evidence_spool_path_unavailable', 'local_evidence_unavailable');
     }
-    const encoded = serializeUnacknowledged('evidenceStart', payload);
-    if (!encoded || encoded.bytes > MAX_EVIDENCE_CAPTURE_WIRE_BYTES) return false;
-    const capture = {
-        socket: targetSocket,
-        wireBytes: encoded.bytes,
-        nextChunk: 0,
-        createdAt: Date.now(),
+    const resourcePath = global.GetResourcePath(currentResourceName);
+    if (typeof resourcePath !== 'string' || resourcePath.length < 1) {
+        throw evidenceError('evidence_spool_path_unavailable', 'local_evidence_unavailable');
+    }
+    localEvidenceSpoolRoot = nodePath.resolve(
+        resourcePath,
+        'stuff',
+        'server',
+        '.evidence-spool'
+    );
+    nodeFs.mkdirSync(localEvidenceSpoolRoot, { recursive: true, mode: 0o700 });
+    fsyncDirectory(nodePath.dirname(localEvidenceSpoolRoot));
+    fsyncDirectory(localEvidenceSpoolRoot);
+    return localEvidenceSpoolRoot;
+}
+
+function evidencePaths(captureId) {
+    if (!validEvidenceCaptureId(captureId)) {
+        throw evidenceError('invalid_evidence_capture_id', 'local_evidence_invalid');
+    }
+    const root = evidenceSpoolRoot();
+    const directory = nodePath.resolve(root, captureId);
+    const relative = nodePath.relative(root, directory);
+    if (!relative || relative.startsWith('..') || nodePath.isAbsolute(relative)) {
+        throw evidenceError('invalid_evidence_capture_path', 'local_evidence_invalid');
+    }
+    return {
+        directory,
+        metadata: nodePath.join(directory, 'metadata.json'),
+        part: nodePath.join(directory, 'clip.webm.part'),
+        clip: nodePath.join(directory, 'clip.webm'),
+        manifest: nodePath.join(directory, 'complete.json'),
     };
-    evidenceOutboundByCaptureId.set(payload.captureId, capture);
+}
+
+function closeLocalEvidenceCapture(capture) {
+    if (!capture || capture.fd === null) return;
+    try { nodeFs.closeSync(capture.fd); } catch (_) {}
+    capture.fd = null;
+}
+
+function removeLocalEvidenceDirectory(paths) {
     try {
-        targetSocket.send(encoded.serialized);
+        nodeFs.rmSync(paths.directory, { recursive: true, force: true });
+        fsyncDirectory(nodePath.dirname(paths.directory));
         return true;
     } catch (_) {
-        evidenceOutboundByCaptureId.delete(payload.captureId);
         return false;
     }
 }
 
+function abortLocalEvidenceCapture(captureId) {
+    if (!validEvidenceCaptureId(captureId)) return false;
+    if (localEvidenceUploads.has(captureId)) return false;
+    const capture = localEvidenceCaptures.get(captureId);
+    if (capture) {
+        localEvidenceCaptures.delete(captureId);
+        closeLocalEvidenceCapture(capture);
+        return removeLocalEvidenceDirectory(capture.paths);
+    }
+    let paths;
+    try {
+        paths = evidencePaths(captureId);
+    } catch (_) {
+        return false;
+    }
+    // A completed clip may already be referenced by the durable ban spool. Abort is only allowed
+    // to remove an unfinished capture; completed evidence is retired explicitly after its remote
+    // URL/hash have themselves been persisted.
+    if (nodeFs.existsSync(paths.manifest) && nodeFs.existsSync(paths.clip)) return true;
+    return removeLocalEvidenceDirectory(paths);
+}
+
+function pruneLocalEvidenceCaptures(now = Date.now()) {
+    for (const [captureId, capture] of localEvidenceCaptures.entries()) {
+        if (now - capture.createdAt < 0
+            || now - capture.createdAt > MAX_EVIDENCE_CAPTURE_AGE_MS) {
+            localEvidenceCaptures.delete(captureId);
+            closeLocalEvidenceCapture(capture);
+            removeLocalEvidenceDirectory(capture.paths);
+        }
+    }
+}
+
+function evidenceSpoolUsage(now = Date.now()) {
+    const root = evidenceSpoolRoot();
+    let entries = 0;
+    let bytes = 0;
+    for (const entry of nodeFs.readdirSync(root, { withFileTypes: true })) {
+        if (!entry.isDirectory() || !validEvidenceCaptureId(entry.name)) continue;
+        const paths = evidencePaths(entry.name);
+        if (!localEvidenceCaptures.has(entry.name)) {
+            let newestMtime = 0;
+            let complete = false;
+            try {
+                complete = nodeFs.existsSync(paths.manifest) && nodeFs.existsSync(paths.clip);
+                const probe = complete ? paths.manifest : paths.directory;
+                newestMtime = nodeFs.statSync(probe).mtimeMs;
+            } catch (_) {}
+            const ttl = complete ? EVIDENCE_ORPHAN_TTL_MS : EVIDENCE_INCOMPLETE_TTL_MS;
+            if (newestMtime > 0 && now - newestMtime > ttl) {
+                removeLocalEvidenceDirectory(paths);
+                continue;
+            }
+        }
+        entries += 1;
+        for (const filePath of [paths.part, paths.clip, paths.metadata, paths.manifest]) {
+            try { bytes += nodeFs.statSync(filePath).size; } catch (_) {}
+        }
+    }
+    return { entries, bytes };
+}
+
+function writeVerifiedJson(filePath, value) {
+    const payload = JSON.stringify(value);
+    const temporary = `${filePath}.${resourceBootId}.tmp`;
+    let fd = null;
+    try {
+        fd = nodeFs.openSync(temporary, 'wx', 0o600);
+        nodeFs.writeFileSync(fd, payload, 'utf8');
+        nodeFs.fsyncSync(fd);
+        nodeFs.closeSync(fd);
+        fd = null;
+        nodeFs.renameSync(temporary, filePath);
+        fsyncDirectory(nodePath.dirname(filePath));
+        return nodeFs.readFileSync(filePath, 'utf8') === payload;
+    } finally {
+        if (fd !== null) {
+            try { nodeFs.closeSync(fd); } catch (_) {}
+        }
+        try { nodeFs.rmSync(temporary, { force: true }); } catch (_) {}
+    }
+}
+
+function evidenceStart(payload) {
+    pruneLocalEvidenceCaptures();
+    if (!validEvidenceStartPayload(payload)
+        || localEvidenceCaptures.has(payload.captureId)
+        || localEvidenceCaptures.size >= MAX_ACTIVE_EVIDENCE_CAPTURES) {
+        return false;
+    }
+    let paths;
+    let capture = null;
+    try {
+        const usage = evidenceSpoolUsage();
+        if (usage.entries >= MAX_EVIDENCE_SPOOL_ENTRIES
+            || usage.bytes >= MAX_EVIDENCE_SPOOL_BYTES) {
+            return false;
+        }
+        paths = evidencePaths(payload.captureId);
+        if (nodeFs.existsSync(paths.directory)) {
+            // Capture ids are generated from source/timer/high-entropy suffix. A collision is not
+            // allowed to overwrite either a completed clip or an active/stale record.
+            return false;
+        }
+        nodeFs.mkdirSync(paths.directory, { mode: 0o700 });
+        fsyncDirectory(nodePath.dirname(paths.directory));
+        const startedAt = new Date().toISOString();
+        if (!writeVerifiedJson(paths.metadata, {
+            version: 1,
+            ...payload,
+            startedAt,
+        })) {
+            throw evidenceError('evidence_metadata_write_failed', 'local_evidence_write_failed');
+        }
+        const fd = nodeFs.openSync(paths.part, 'wx', 0o600);
+        fsyncDirectory(paths.directory);
+        capture = {
+            captureId: payload.captureId,
+            metadata: { ...payload, startedAt },
+            paths,
+            fd,
+            bytes: 0,
+            nextChunk: 0,
+            createdAt: Date.now(),
+        };
+        localEvidenceCaptures.set(payload.captureId, capture);
+        return true;
+    } catch (error) {
+        if (capture) closeLocalEvidenceCapture(capture);
+        if (paths) removeLocalEvidenceDirectory(paths);
+        log('local evidence start failed:', error && error.message || error);
+        return false;
+    }
+}
+
+function decodeEvidenceChunk(value) {
+    if (typeof value !== 'string'
+        || value.length < 1
+        || value.length > 90000
+        || !/^[A-Za-z0-9+/]+={0,2}$/.test(value)) {
+        return null;
+    }
+    let chunk;
+    try {
+        chunk = Buffer.from(value, 'base64');
+    } catch (_) {
+        return null;
+    }
+    if (chunk.length < 1
+        || chunk.length > MAX_EVIDENCE_CHUNK_BYTES
+        || chunk.toString('base64') !== value) {
+        return null;
+    }
+    return chunk;
+}
+
 function evidenceChunk(payload) {
-    const targetSocket = socket;
-    pruneEvidenceOutbound();
+    pruneLocalEvidenceCaptures();
     if (!isPlainObject(payload)
+        || !hasOnlyKeys(payload, new Set(['captureId', 'chunkIndex', 'chunkBase64']))
         || !validEvidenceCaptureId(payload.captureId)
         || !Number.isInteger(payload.chunkIndex)
         || payload.chunkIndex < 0
-        || payload.chunkIndex >= MAX_EVIDENCE_CAPTURE_CHUNKS
-        || typeof payload.chunkBase64 !== 'string'
-        || payload.chunkBase64.length < 1
-        || payload.chunkBase64.length > 4000) {
+        || payload.chunkIndex >= MAX_EVIDENCE_CAPTURE_CHUNKS) {
         return false;
     }
-    const capture = evidenceOutboundByCaptureId.get(payload.captureId);
+    const capture = localEvidenceCaptures.get(payload.captureId);
+    const chunk = decodeEvidenceChunk(payload.chunkBase64);
     if (!capture
-        || capture.socket !== targetSocket
+        || capture.fd === null
         || capture.nextChunk !== payload.chunkIndex
-        || !socketCanAcceptUnacknowledged(targetSocket)) {
-        return false;
-    }
-    const encoded = serializeUnacknowledged('evidenceChunk', payload);
-    if (!encoded
-        || capture.wireBytes + encoded.bytes > MAX_EVIDENCE_CAPTURE_WIRE_BYTES) {
+        || !chunk
+        || capture.bytes + chunk.length > MAX_EVIDENCE_CAPTURE_BYTES) {
         return false;
     }
     try {
-        targetSocket.send(encoded.serialized);
-        capture.wireBytes += encoded.bytes;
+        const written = nodeFs.writeSync(capture.fd, chunk, 0, chunk.length, null);
+        if (written !== chunk.length) throw new Error('short evidence spool write');
+        capture.bytes += chunk.length;
         capture.nextChunk += 1;
         return true;
-    } catch (_) {
+    } catch (error) {
+        localEvidenceCaptures.delete(payload.captureId);
+        closeLocalEvidenceCapture(capture);
+        removeLocalEvidenceDirectory(capture.paths);
+        log('local evidence chunk failed:', error && error.message || error);
         return false;
+    } finally {
+        chunk.fill(0);
     }
 }
 
 function evidenceFinalize(payload) {
-    pruneEvidenceOutbound();
+    pruneLocalEvidenceCaptures();
     if (!isPlainObject(payload)
+        || !hasOnlyKeys(payload, new Set(['captureId', 'totalChunks']))
         || !validEvidenceCaptureId(payload.captureId)
         || !Number.isInteger(payload.totalChunks)
-        || payload.totalChunks < 0
+        || payload.totalChunks < 1
         || payload.totalChunks > MAX_EVIDENCE_CAPTURE_CHUNKS) {
-        return Promise.reject(new Error('invalid_evidence_finalize'));
+        return Promise.reject(evidenceError(
+            'invalid_evidence_finalize',
+            'local_evidence_invalid'
+        ));
     }
-    const capture = evidenceOutboundByCaptureId.get(payload.captureId);
+    const capture = localEvidenceCaptures.get(payload.captureId);
     if (!capture
-        || capture.socket !== socket
+        || capture.fd === null
         || capture.nextChunk !== payload.totalChunks
-        || !socketCanAcceptUnacknowledged(socket)) {
-        evidenceOutboundByCaptureId.delete(payload.captureId);
-        return Promise.reject(new Error('evidence_capture_not_active'));
+        || capture.bytes < 1
+        || capture.bytes > MAX_EVIDENCE_CAPTURE_BYTES) {
+        return Promise.reject(evidenceError(
+            'evidence_capture_not_active',
+            'local_evidence_incomplete'
+        ));
     }
-    evidenceOutboundByCaptureId.delete(payload.captureId);
-    return send('evidenceFinalize', payload);
+    try {
+        nodeFs.fsyncSync(capture.fd);
+        closeLocalEvidenceCapture(capture);
+        nodeFs.renameSync(capture.paths.part, capture.paths.clip);
+        fsyncDirectory(capture.paths.directory);
+        const clip = nodeFs.readFileSync(capture.paths.clip);
+        const clipSha256 = nodeCrypto.createHash('sha256').update(clip).digest('hex');
+        const evidenceHash = nodeCrypto.createHash('sha256')
+            .update('wails-evidence-v1\0')
+            .update(clip)
+            .digest('hex');
+        clip.fill(0);
+        const manifest = {
+            version: 1,
+            complete: true,
+            ...capture.metadata,
+            completedAt: new Date().toISOString(),
+            videoBytes: capture.bytes,
+            totalChunks: capture.nextChunk,
+            clipSha256,
+            evidenceHash,
+        };
+        if (!writeVerifiedJson(capture.paths.manifest, manifest)) {
+            throw evidenceError(
+                'evidence_manifest_write_failed',
+                'local_evidence_write_failed'
+            );
+        }
+        localEvidenceCaptures.delete(payload.captureId);
+        return Promise.resolve({
+            data: {
+                captureId: payload.captureId,
+                cached: true,
+                videoBytes: capture.bytes,
+                evidenceHash,
+            },
+        });
+    } catch (error) {
+        localEvidenceCaptures.delete(payload.captureId);
+        closeLocalEvidenceCapture(capture);
+        removeLocalEvidenceDirectory(capture.paths);
+        return Promise.reject(error);
+    }
+}
+
+function validLocalEvidenceManifest(value, captureId) {
+    return isPlainObject(value)
+        && value.version === 1
+        && value.complete === true
+        && value.captureId === captureId
+        && validEvidenceStartPayload({
+            captureId: value.captureId,
+            playerId: value.playerId,
+            playerName: value.playerName,
+            playerLicense: value.playerLicense,
+            detectionType: value.detectionType,
+            reason: value.reason,
+            mimeType: value.mimeType,
+        })
+        && typeof value.startedAt === 'string'
+        && value.startedAt.length >= 20
+        && value.startedAt.length <= 64
+        && Number.isInteger(value.videoBytes)
+        && value.videoBytes >= 1
+        && value.videoBytes <= MAX_EVIDENCE_CAPTURE_BYTES
+        && Number.isInteger(value.totalChunks)
+        && value.totalChunks >= 1
+        && value.totalChunks <= MAX_EVIDENCE_CAPTURE_CHUNKS
+        && typeof value.clipSha256 === 'string'
+        && /^[a-f0-9]{64}$/.test(value.clipSha256)
+        && typeof value.evidenceHash === 'string'
+        && /^[a-f0-9]{64}$/.test(value.evidenceHash);
+}
+
+async function uploadCachedEvidenceLegacy(manifest, clip) {
+    await send('evidenceStart', {
+        captureId: manifest.captureId,
+        playerId: manifest.playerId,
+        playerName: manifest.playerName,
+        playerLicense: manifest.playerLicense,
+        detectionType: manifest.detectionType,
+        reason: manifest.reason,
+        mimeType: manifest.mimeType,
+    });
+    const totalChunks = Math.ceil(clip.length / LEGACY_CACHED_EVIDENCE_CHUNK_BYTES);
+    if (totalChunks < 1 || totalChunks > 512) {
+        throw evidenceError('local_evidence_invalid', 'local_evidence_invalid');
+    }
+    for (
+        let windowStart = 0;
+        windowStart < totalChunks;
+        windowStart += LEGACY_CACHED_EVIDENCE_ACK_WINDOW
+    ) {
+        const windowEnd = Math.min(
+            windowStart + LEGACY_CACHED_EVIDENCE_ACK_WINDOW,
+            totalChunks
+        );
+        const acknowledgements = [];
+        for (let chunkIndex = windowStart; chunkIndex < windowEnd; chunkIndex += 1) {
+            const start = chunkIndex * LEGACY_CACHED_EVIDENCE_CHUNK_BYTES;
+            const end = Math.min(start + LEGACY_CACHED_EVIDENCE_CHUNK_BYTES, clip.length);
+            acknowledgements.push(send('evidenceChunk', {
+                captureId: manifest.captureId,
+                chunkIndex,
+                chunkBase64: clip.subarray(start, end).toString('base64'),
+            }));
+        }
+        await Promise.all(acknowledgements);
+    }
+    return send('evidenceFinalize', {
+        captureId: manifest.captureId,
+        totalChunks,
+    });
+}
+
+async function uploadCachedEvidenceOnce(captureId) {
+    if (!validEvidenceCaptureId(captureId)) {
+        throw evidenceError('invalid_evidence_capture_id', 'local_evidence_invalid');
+    }
+    const paths = evidencePaths(captureId);
+    if (localEvidenceCaptures.has(captureId)) {
+        throw evidenceError('local_evidence_in_progress', 'local_evidence_in_progress');
+    }
+    let manifest;
+    let clip;
+    let manifestText;
+    try {
+        manifestText = await nodeFs.promises.readFile(paths.manifest, 'utf8');
+    } catch (error) {
+        if (error && error.code === 'ENOENT') {
+            if (nodeFs.existsSync(paths.directory)) {
+                throw evidenceError('local_evidence_incomplete', 'local_evidence_incomplete');
+            }
+            throw evidenceError('local_evidence_missing', 'local_evidence_missing');
+        }
+        throw evidenceError('local_evidence_read_failed', 'local_evidence_read_failed');
+    }
+    try {
+        manifest = JSON.parse(manifestText);
+    } catch (_) {
+        throw evidenceError('local_evidence_corrupt', 'local_evidence_corrupt');
+    }
+    try {
+        clip = await nodeFs.promises.readFile(paths.clip);
+    } catch (error) {
+        if (error && error.code === 'ENOENT') {
+            throw evidenceError('local_evidence_corrupt', 'local_evidence_corrupt');
+        }
+        throw evidenceError('local_evidence_read_failed', 'local_evidence_read_failed');
+    }
+    try {
+        if (!validLocalEvidenceManifest(manifest, captureId)
+            || clip.length !== manifest.videoBytes) {
+            throw evidenceError('local_evidence_corrupt', 'local_evidence_corrupt');
+        }
+        const clipSha256 = nodeCrypto.createHash('sha256').update(clip).digest('hex');
+        const evidenceHash = nodeCrypto.createHash('sha256')
+            .update('wails-evidence-v1\0')
+            .update(clip)
+            .digest('hex');
+        if (clipSha256 !== manifest.clipSha256 || evidenceHash !== manifest.evidenceHash) {
+            throw evidenceError('local_evidence_hash_mismatch', 'local_evidence_corrupt');
+        }
+        const response = cachedEvidenceUploadProtocol === 'legacy'
+            ? await uploadCachedEvidenceLegacy(manifest, clip)
+            : await send('evidenceUpload', {
+                captureId,
+                playerId: manifest.playerId,
+                playerName: manifest.playerName,
+                playerLicense: manifest.playerLicense,
+                detectionType: manifest.detectionType,
+                reason: manifest.reason,
+                mimeType: manifest.mimeType,
+                startedAt: manifest.startedAt,
+                totalChunks: manifest.totalChunks,
+                clipSha256,
+                clipBase64: clip.toString('base64'),
+            });
+        if (!response
+            || !validEvidenceUploadAck(response.data)
+            || response.data.evidenceHash !== manifest.evidenceHash) {
+            throw evidenceError(
+                'remote_evidence_hash_mismatch',
+                'remote_evidence_conflict'
+            );
+        }
+        return response;
+    } finally {
+        if (clip) clip.fill(0);
+    }
+}
+
+function uploadCachedEvidence(captureId) {
+    if (!validEvidenceCaptureId(captureId)) {
+        return Promise.reject(evidenceError(
+            'invalid_evidence_capture_id',
+            'local_evidence_invalid'
+        ));
+    }
+    const existing = localEvidenceUploads.get(captureId);
+    if (existing) return existing;
+    const operation = uploadCachedEvidenceOnce(captureId);
+    localEvidenceUploads.set(captureId, operation);
+    return operation.finally(() => {
+        if (localEvidenceUploads.get(captureId) === operation) {
+            localEvidenceUploads.delete(captureId);
+        }
+    });
+}
+
+function deleteCachedEvidence(captureId) {
+    if (!validEvidenceCaptureId(captureId)
+        || localEvidenceCaptures.has(captureId)
+        || localEvidenceUploads.has(captureId)) {
+        return false;
+    }
+    let paths;
+    try {
+        paths = evidencePaths(captureId);
+    } catch (_) {
+        return false;
+    }
+    if (!nodeFs.existsSync(paths.directory)) return true;
+    return removeLocalEvidenceDirectory(paths);
 }
 
 function settlePending(originSocket, requestId, type, ok, value) {
@@ -748,6 +1294,11 @@ function settlePending(originSocket, requestId, type, ok, value) {
                 abortSocketIfCurrent(originSocket, 'invalid_update_bundle_signature');
                 return;
             }
+        }
+        if (type === 'evidenceUpload' && !validEvidenceUploadAck(value)) {
+            pending.reject(new Error('invalid_evidence_upload_ack'));
+            abortSocketIfCurrent(originSocket, 'invalid_evidence_upload_ack');
+            return;
         }
         if (
             type === 'ban'
@@ -783,7 +1334,6 @@ function rejectAllPending(reason) {
         clearTimeout(pending.expiresAt);
         pending.reject(new Error(reason));
     }
-    evidenceOutboundByCaptureId.clear();
 }
 
 function abortConnectAttempt(attempt, reason) {
@@ -988,6 +1538,18 @@ function connect(version) {
                     return;
                 }
                 if (message.type === 'error') {
+                    // Before evidenceUpload existed, ingress-api rejected an unknown message type
+                    // before it could associate the error with a requestId, then closed with 1008.
+                    // Accept only that exact authenticated legacy shape while a one-shot evidence
+                    // request is pending. All other malformed error envelopes remain fail-closed.
+                    if (
+                        hasOnlyKeys(message, new Set(['type', 'error']))
+                        && message.error === 'invalid_message_type'
+                        && requireLegacyCachedEvidenceUpload(ws)
+                    ) {
+                        abortConnectAttempt(attempt, 'legacy_evidence_upload_required');
+                        return;
+                    }
                     if (
                         !hasOnlyKeys(message, new Set(['type', 'requestId', 'for', 'error']))
                         || !validRequestId(message.requestId)
@@ -1234,9 +1796,17 @@ registerPrivateExport('wailsSyncLiveState', (playersJson, requestId) =>
 );
 registerPrivateExport('wailsEvidenceStart', (payloadJson) => evidenceStart(JSON.parse(payloadJson)));
 registerPrivateExport('wailsEvidenceChunk', (payloadJson) => evidenceChunk(JSON.parse(payloadJson)));
+registerPrivateExport('wailsCreateEvidenceCaptureId', (playerId, timerValue) =>
+    createEvidenceCaptureId(Number(playerId), Number(timerValue))
+);
 registerPrivateExport('wailsEvidenceFinalize', (payloadJson, requestId) =>
     deliver(requestId, withTimeout(evidenceFinalize(JSON.parse(payloadJson)), 15000, 'evidenceFinalize'))
 );
+registerPrivateExport('wailsEvidenceAbort', (captureId) => abortLocalEvidenceCapture(captureId));
+registerPrivateExport('wailsEvidenceUploadCached', (captureId, requestId) =>
+    deliver(requestId, withTimeout(uploadCachedEvidence(captureId), 35000, 'evidenceUpload'))
+);
+registerPrivateExport('wailsEvidenceDeleteCached', (captureId) => deleteCachedEvidence(captureId));
 registerPrivateExport('wailsSyncWebrtcEvent', (eventJson, requestId) =>
     deliver(requestId, withTimeout(send('webrtcClientEvent', JSON.parse(eventJson)), 10000, 'webrtcClientEvent'))
 );
@@ -1385,7 +1955,7 @@ const WailsTransportV2 = (() => {
         live_state: Object.freeze({ maxBytes: 64 * 1024, burst: 20 }),
         detection_report: Object.freeze({ maxBytes: 16 * 1024, burst: 12 }),
         webrtc_client_event: Object.freeze({ maxBytes: 128 * 1024, burst: 60 }),
-        evidence_upload: Object.freeze({ maxBytes: 16 * 1024, burst: 4, evidenceBurst: 520 }),
+        evidence_upload: Object.freeze({ maxBytes: 96 * 1024, burst: 4, evidenceBurst: 20 }),
         native_watch: Object.freeze({ maxBytes: 64 * 1024, burst: 60 }),
     });
     const MAX_UINT64 = (1n << 64n) - 1n;
@@ -1548,7 +2118,7 @@ const WailsTransportV2 = (() => {
         const session = sessions.get(src);
         if (!session) return false;
         if (session.evidenceWindow) {
-            evidenceOutboundByCaptureId.delete(session.evidenceWindow.captureId);
+            abortLocalEvidenceCapture(session.evidenceWindow.captureId);
             session.evidenceWindow = null;
         }
         session.secret.fill(0);
@@ -1580,7 +2150,7 @@ const WailsTransportV2 = (() => {
             }
             session.evidenceWindow = null;
             session.kindWindows.delete('evidence_upload:window');
-            evidenceOutboundByCaptureId.delete(captureId);
+            abortLocalEvidenceCapture(captureId);
             return true;
         }
         if (session.evidenceWindow) {

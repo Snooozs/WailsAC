@@ -6,8 +6,10 @@ import WebSocket from "ws";
 import {
   attachRawUpgradeErrorGuard,
   claimIngressUpgrade,
+  createRequestResponse,
   createIngressWebSocketServer,
   INGRESS_EVIDENCE_FRAME_MAX_BYTES,
+  INGRESS_EVIDENCE_UPLOAD_FRAME_MAX_BYTES,
   INGRESS_INTEGRITY_FRAME_MAX_BYTES,
   INGRESS_ROUTINE_FRAME_MAX_BYTES,
   INGRESS_WS_MAX_PAYLOAD_BYTES,
@@ -123,7 +125,67 @@ describe("ingress WebSocket protocol shell", () => {
     });
   });
 
-  it("grants the 2 MiB exception only to reportIntegrity and rejects exact oversize boundaries", () => {
+  it("requires a request id for the confirmed one-shot evidence message", () => {
+    const payload = { captureId: "1-2-3" };
+    expect(parseIncomingMessage(JSON.stringify({
+      type: "evidenceUpload",
+      requestId: REQUEST_ID,
+      payload,
+    }))).toEqual({
+      ok: true,
+      message: { type: "evidenceUpload", requestId: REQUEST_ID, payload },
+    });
+    expect(parseIncomingMessage(JSON.stringify({
+      type: "evidenceUpload",
+      payload,
+    }))).toEqual({ ok: false, error: "invalid_request_id" });
+
+    // Legacy start/chunk frames remain deliberately fire-and-forget during rolling upgrades.
+    expect(parseIncomingMessage(JSON.stringify({
+      type: "evidenceChunk",
+      payload,
+    }))).toEqual({
+      ok: true,
+      message: { type: "evidenceChunk", payload },
+    });
+  });
+
+  it("only creates ACK/error envelopes for messages carrying a request id", () => {
+    const fireAndForget = {
+      type: "evidenceChunk" as const,
+      payload: {},
+    };
+    expect(createRequestResponse(fireAndForget, { ok: true })).toBeNull();
+    expect(createRequestResponse(fireAndForget, {
+      ok: false,
+      error: "invalid_capture_state",
+    })).toBeNull();
+
+    const confirmed = {
+      type: "evidenceUpload" as const,
+      requestId: REQUEST_ID,
+      payload: {},
+    };
+    expect(createRequestResponse(confirmed, {
+      ok: true,
+      data: { evidenceHash: "a".repeat(64) },
+    })).toEqual({
+      type: "evidenceUpload:ack",
+      requestId: REQUEST_ID,
+      data: { evidenceHash: "a".repeat(64) },
+    });
+    expect(createRequestResponse(confirmed, {
+      ok: false,
+      error: "invalid_body",
+    })).toEqual({
+      type: "error",
+      error: "invalid_body",
+      for: "evidenceUpload",
+      requestId: REQUEST_ID,
+    });
+  });
+
+  it("grants 2 MiB exceptions only to integrity and one-shot evidence", () => {
     const routine = {
       type: "heartbeat" as const,
       payload: {},
@@ -134,6 +196,10 @@ describe("ingress WebSocket protocol shell", () => {
     };
     const evidence = {
       type: "evidenceChunk" as const,
+      payload: {},
+    };
+    const evidenceUpload = {
+      type: "evidenceUpload" as const,
       payload: {},
     };
 
@@ -156,6 +222,14 @@ describe("ingress WebSocket protocol shell", () => {
     expect(isIncomingMessageFrameSizeAllowed(
       evidence,
       INGRESS_EVIDENCE_FRAME_MAX_BYTES + 1
+    )).toBe(false);
+    expect(isIncomingMessageFrameSizeAllowed(
+      evidenceUpload,
+      INGRESS_EVIDENCE_UPLOAD_FRAME_MAX_BYTES
+    )).toBe(true);
+    expect(isIncomingMessageFrameSizeAllowed(
+      evidenceUpload,
+      INGRESS_EVIDENCE_UPLOAD_FRAME_MAX_BYTES + 1
     )).toBe(false);
   });
 

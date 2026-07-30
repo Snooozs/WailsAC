@@ -49,7 +49,9 @@ import {
 import {
   attachRawUpgradeErrorGuard,
   claimIngressUpgrade,
+  createRequestResponse,
   createIngressWebSocketServer,
+  INGRESS_EVIDENCE_UPLOAD_FRAME_MAX_BYTES,
   INGRESS_INTEGRITY_FRAME_MAX_BYTES,
   isIncomingMessageFrameSizeAllowed,
   parseIncomingMessage,
@@ -76,6 +78,7 @@ import {
   handleEvidenceChunk,
   handleEvidenceFinalize,
   handleEvidenceStart,
+  handleEvidenceUpload,
   handleHeartbeatWebrtcProbeRequest,
   handleLogs,
   handleNativeWatch,
@@ -126,8 +129,15 @@ const PREAUTH_UPGRADE_RATE_MAX_KEYS = 10_000;
 const MAX_PENDING_ROUTINE_MESSAGES = 128;
 const MAX_PENDING_ROUTINE_BYTES = 2 * 1024 * 1024;
 const MAX_PENDING_EVIDENCE_MESSAGES = 520;
-const MAX_PENDING_EVIDENCE_BYTES = 2 * 1024 * 1024;
-const EVIDENCE_MESSAGE_TYPES = new Set(["evidenceStart", "evidenceChunk", "evidenceFinalize"]);
+// Four server-side captures may finish close together. Retain at most four maximum-size one-shot
+// frames while the per-socket queue serializes their disk writes.
+const MAX_PENDING_EVIDENCE_BYTES = 8 * 1024 * 1024;
+const EVIDENCE_MESSAGE_TYPES = new Set([
+  "evidenceStart",
+  "evidenceChunk",
+  "evidenceFinalize",
+  "evidenceUpload",
+]);
 const _workRateLimitTypeCheck: Partial<Record<IncomingMessage["type"], {
   capacity: number;
   windowMs: number;
@@ -571,6 +581,8 @@ async function routeMessage(license: License, message: IncomingMessage): Promise
       return handleEvidenceChunk(license, message.payload);
     case "evidenceFinalize":
       return handleEvidenceFinalize(license, message.payload);
+    case "evidenceUpload":
+      return handleEvidenceUpload(license, message.payload);
     case "getBans":
       return handleGetBans(license);
     case "getPolicy":
@@ -900,10 +912,16 @@ export function attachIngressWebSocket(server: Server) {
         }
 
         const rawBytes = rawDataByteLength(raw);
-        // The WebSocket receiver already caps frames at 3 MiB. Refuse anything beyond the one
-        // 2 MiB integrity exception before paying JSON.parse cost; the parsed message below then
-        // selects the tighter 512 KiB routine or 16 KiB evidence limit.
-        if (rawBytes > INGRESS_INTEGRITY_FRAME_MAX_BYTES) {
+        // The WebSocket receiver already caps frames at 3 MiB. Refuse anything beyond the largest
+        // 2 MiB application exception before paying JSON.parse cost; the parsed message below
+        // then selects the tighter per-message limit.
+        if (
+          rawBytes
+          > Math.max(
+            INGRESS_INTEGRITY_FRAME_MAX_BYTES,
+            INGRESS_EVIDENCE_UPLOAD_FRAME_MAX_BYTES
+          )
+        ) {
           acceptingMessages = false;
           if (ws.readyState === ws.OPEN) ws.close(1009, "message_too_large");
           return;
@@ -920,7 +938,6 @@ export function attachIngressWebSocket(server: Server) {
               );
             }
             if (ws.readyState === ws.OPEN) {
-              ws.send(JSON.stringify({ type: "error", error: parsedMessage.error }));
               ws.close(1008, "invalid_message_envelope");
             }
           })().catch((error) => {
@@ -1016,12 +1033,11 @@ export function attachIngressWebSocket(server: Server) {
             console.error(`Unhandled ingress handler error for license ${activeLicense.id}, message ${message.type}:`, error);
             if (!policyState.inboundFence.isOpen()) return;
             if (!(await verifySocketOwnership(policyState))) return;
-            ws.send(JSON.stringify({
-              type: "error",
+            const response = createRequestResponse(message, {
+              ok: false,
               error: "internal_error",
-              for: message.type,
-              ...(message.requestId ? { requestId: message.requestId } : {}),
-            }));
+            });
+            if (response) ws.send(JSON.stringify(response));
             return;
           }
           if (!policyState.inboundFence.isOpen()) return;
@@ -1033,11 +1049,8 @@ export function attachIngressWebSocket(server: Server) {
               && result.data !== null
               && "antiCrackEnforced" in result.data
               && result.data.antiCrackEnforced === true;
-            ws.send(JSON.stringify({
-              type: `${message.type}:ack`,
-              ...(message.requestId ? { requestId: message.requestId } : {}),
-              ...(result.data ? { data: result.data } : {}),
-            }));
+            const response = createRequestResponse(message, result);
+            if (response) ws.send(JSON.stringify(response));
             if (antiCrackEnforced) {
               // The DB verdict is already committed. End the authenticated trust session as
               // defense in depth so a blacklisted resource cannot keep fetching fresh state.
@@ -1046,12 +1059,8 @@ export function attachIngressWebSocket(server: Server) {
             return;
           }
 
-          ws.send(JSON.stringify({
-            type: "error",
-            error: result.error,
-            for: message.type,
-            ...(message.requestId ? { requestId: message.requestId } : {}),
-          }));
+          const response = createRequestResponse(message, result);
+          if (response) ws.send(JSON.stringify(response));
 
           if (isTamperError(result.error)) {
             // Only codes backed by an unambiguous tamper signal belong here. Unsupported message

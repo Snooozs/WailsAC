@@ -832,6 +832,7 @@ local privateInternalApis = {
     SendNuiMessage = protectedDynamicFunctions.SendNuiMessage,
     RegisterNuiCallbackType = protectedDynamicFunctions.RegisterNuiCallbackType,
     RegisterResourceAsEventHandler = protectedDynamicFunctions.RegisterResourceAsEventHandler,
+    TriggerLatentServerEventInternal = protectedDynamicFunctions.TriggerLatentServerEventInternal,
     GetResourceKvpString = protectedDynamicFunctions.GetResourceKvpString,
     SetResourceKvp = protectedDynamicFunctions.SetResourceKvp,
 }
@@ -1143,6 +1144,7 @@ do
     local lengthOk = packOk and Trusted.pcall(function() return packedProbe:len() end) or false
     if Trusted.type(trustedTriggerServerEventInternal) == 'function'
         and Trusted.type(trustedMsgpackPackArgs) == 'function'
+        and Trusted.type(privateInternalApis.TriggerLatentServerEventInternal) == 'function'
         and packerMatches == 1
         and eventEnvironmentValid
         and eventSourceValid
@@ -1154,6 +1156,15 @@ do
             -- (the Poly1305 heartbeat tag routinely contains NUL bytes), so Lua's generic length
             -- operator is not the transport contract here. scheduler.lua uses payload:len() too.
             return trustedTriggerServerEventInternal(eventName, payload, payload:len())
+        end
+        privateInternalApis.TriggerLatentServerEvent = function(eventName, bps, ...)
+            local payload = trustedMsgpackPackArgs(...)
+            return privateInternalApis.TriggerLatentServerEventInternal(
+                eventName,
+                payload,
+                payload:len(),
+                Trusted.tonumber(bps)
+            )
         end
         Trusted.eventBridgeReady = true
     else
@@ -3527,7 +3538,7 @@ local function postPendingTransportInit()
     })
 end
 
-local function secureSend(messageType, payload, priority, lane, receiptId)
+local function secureSend(messageType, payload, priority, lane, receiptId, delivery)
     if not transportSessionId
         or not transportBrowserReady
         or Trusted.type(transportBrowserCapability) ~= 'string'
@@ -3547,6 +3558,7 @@ local function secureSend(messageType, payload, priority, lane, receiptId)
             priority = priority or 'normal',
             lane = lane,
             receiptId = receiptId,
+            delivery = delivery == 'latent' and 'latent' or 'reliable',
         },
     })
 end
@@ -4027,12 +4039,30 @@ internalRegisterNUICallback('secure_transport_packet', function(data, cb)
         or not c2sLaneSet[data.eventName]
         or Trusted.type(data.frameJson) ~= 'string'
         or #data.frameJson > Trusted.maxSecureTransportFrameBytes
+        or (data.delivery ~= 'reliable' and data.delivery ~= 'latent')
     then
         cb({ success = false, error = 'invalid_secure_packet' })
         return
     end
     transportLastFailure = nil
-    internalTriggerServerEvent(data.eventName, data.frameJson)
+    local sentOk
+    if data.delivery == 'latent' then
+        -- Cfx's latent carrier is explicitly designed for multi-KiB payloads and internally meters
+        -- bytes instead of filling the normal reliable-event queue. The encrypted frame and dynamic
+        -- session event name are unchanged; only the Cfx delivery primitive differs.
+        sentOk = Trusted.pcall(
+            privateInternalApis.TriggerLatentServerEvent,
+            data.eventName,
+            512 * 1024,
+            data.frameJson
+        )
+    else
+        sentOk = Trusted.pcall(internalTriggerServerEvent, data.eventName, data.frameJson)
+    end
+    if not sentOk then
+        cb({ success = false, error = 'network_send_failed' })
+        return
+    end
     cb({ success = true })
 end)
 
@@ -5215,8 +5245,25 @@ end)
 -- TriggerServerEvent was never called at all (no SessionToken yet, or a malformed NUI payload) -
 -- ui.js had no way to tell "sent, might have been dropped" apart from "never sent", which cost
 -- real debugging time chasing the wrong half of the pipeline.
+internalRegisterNUICallback('evidence_dev_log', function(data, cb)
+    if Trusted.type(data) ~= 'table'
+        or Trusted.type(webrtcBrowserCapability) ~= 'string'
+        or data.browserCapability ~= webrtcBrowserCapability
+        or Trusted.type(data.message) ~= 'string'
+        or #data.message < 1
+        or #data.message > 480
+    then
+        cb({ success = false, error = 'invalid_payload' })
+        return
+    end
+    local message = Trusted.string.gsub(data.message, '[%z\r\n]', ' ')
+    queueLiveStateDevLog('dev', 'evidence: ' .. message)
+    cb({ success = true })
+end)
+
 internalRegisterNUICallback('evidence_upload', function(data, cb)
-    if not gameplayProofEnabled then
+    local isCaptureAbort = Trusted.type(data) == 'table' and data.phase == 'abort'
+    if not gameplayProofEnabled and not isCaptureAbort then
         cb({ success = false, error = 'gameplay_proof_disabled' })
         return
     end
@@ -5244,10 +5291,31 @@ internalRegisterNUICallback('evidence_upload', function(data, cb)
         chunkIndex = data.chunkIndex,
         chunkBase64 = data.chunkBase64,
         totalChunks = data.totalChunks,
+        failureCode = data.failureCode,
     }
-    local sent = secureSend('evidence_upload', payload, 'bulk', nil, data.sendReceipt)
+    local sent = secureSend('evidence_upload', payload, 'bulk', nil, data.sendReceipt, 'latent')
     cb(sent and { success = true } or { success = false, error = 'transport_unavailable' })
 end)
+
+secureControlHandlers.evidence_upload_ack = function(data)
+    if Trusted.type(data.captureId) ~= 'string'
+        or #data.captureId > 128
+        or Trusted.string.match(data.captureId, '^%d+%-%d+%-%d+$') == nil
+        or Trusted.type(data.nextChunk) ~= 'number'
+        or data.nextChunk ~= Trusted.math.floor(data.nextChunk)
+        or data.nextChunk < 1
+        or data.nextChunk > 16
+    then
+        return false, 'invalid_evidence_upload_ack'
+    end
+    return sendWebrtcNuiMessage({
+        type = 'evidence_upload_ack',
+        data = {
+            captureId = data.captureId,
+            nextChunk = data.nextChunk,
+        },
+    })
+end
 
 secureControlHandlers.evidence_capture = function(data)
     if not gameplayProofEnabled then return false, 'gameplay_proof_disabled' end

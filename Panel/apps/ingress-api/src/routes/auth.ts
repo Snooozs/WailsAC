@@ -75,6 +75,10 @@ authRouter.post("/auth", authRateLimiter, async (req, res) => {
   await redis.set(pendingSessionKey(sessionToken), license.id, "EX", PENDING_SESSION_TTL_SECONDS);
   const policy = toLicensePolicySnapshot(license);
 
+  // Kept out of the strict auth JSON body so an ingress deployment can be rolled out before the
+  // resource update without making older resources reject an otherwise valid auth response.
+  // New resources use absence of this header as a deterministic legacy-evidence fallback.
+  res.setHeader("X-Wails-Evidence-Upload", "one-shot-v1");
   res.json({
     serverName: license.serverName,
     ...policy,

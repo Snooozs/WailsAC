@@ -5,6 +5,7 @@ export const INGRESS_WS_MAX_PAYLOAD_BYTES = 3 * 1024 * 1024;
 export const INGRESS_ROUTINE_FRAME_MAX_BYTES = 512 * 1024;
 export const INGRESS_INTEGRITY_FRAME_MAX_BYTES = 2 * 1024 * 1024;
 export const INGRESS_EVIDENCE_FRAME_MAX_BYTES = 16 * 1024;
+export const INGRESS_EVIDENCE_UPLOAD_FRAME_MAX_BYTES = 2 * 1024 * 1024;
 
 const MESSAGE_TYPES_WITH_PAYLOAD = new Set([
   "heartbeat",
@@ -21,6 +22,7 @@ const MESSAGE_TYPES_WITH_PAYLOAD = new Set([
   "evidenceStart",
   "evidenceChunk",
   "evidenceFinalize",
+  "evidenceUpload",
   "getUpdate",
   "reportIntegrity",
 ] as const);
@@ -45,6 +47,7 @@ export type IncomingMessage = {
   | { type: "evidenceStart"; payload: unknown }
   | { type: "evidenceChunk"; payload: unknown }
   | { type: "evidenceFinalize"; payload: unknown }
+  | { type: "evidenceUpload"; payload: unknown }
   | { type: "getBans" }
   | { type: "getPolicy" }
   | { type: "getUpdate"; payload: unknown }
@@ -62,10 +65,12 @@ export type IncomingMessageParseResult =
         | "invalid_request_id";
     };
 
-/** One narrow large-frame exception for the boot integrity payload. Every other routine message
- * remains capped at 512 KiB; evidence chunks use their still-smaller dedicated ceiling. */
+/** Two narrow large-frame exceptions exist: boot integrity and the confirmed one-shot evidence
+ * upload. Every routine message remains capped at 512 KiB; legacy evidence chunks keep their
+ * still-smaller dedicated ceiling. */
 export function incomingMessageFrameLimit(message: IncomingMessage): number {
   if (message.type === "reportIntegrity") return INGRESS_INTEGRITY_FRAME_MAX_BYTES;
+  if (message.type === "evidenceUpload") return INGRESS_EVIDENCE_UPLOAD_FRAME_MAX_BYTES;
   if (
     message.type === "evidenceStart"
     || message.type === "evidenceChunk"
@@ -136,7 +141,37 @@ export function parseIncomingMessage(raw: string): IncomingMessageParseResult {
   ) {
     return { ok: false, error: "invalid_request_id" };
   }
+  if (value.type === "evidenceUpload" && value.requestId === undefined) {
+    return { ok: false, error: "invalid_request_id" };
+  }
   return { ok: true, message: value as IncomingMessage };
+}
+
+type RequestHandlerResult =
+  | { ok: true; data?: unknown }
+  | { ok: false; error: string };
+
+/** Fire-and-forget frames deliberately have no requestId and therefore must never receive an
+ * ACK/error envelope. ingress.js treats any response without a known requestId as a protocol
+ * violation, so returning null here is part of the wire contract, not merely an optimization. */
+export function createRequestResponse(
+  message: IncomingMessage,
+  result: RequestHandlerResult
+): Record<string, unknown> | null {
+  if (!message.requestId) return null;
+  if (result.ok) {
+    return {
+      type: `${message.type}:ack`,
+      requestId: message.requestId,
+      ...(result.data !== undefined ? { data: result.data } : {}),
+    };
+  }
+  return {
+    type: "error",
+    error: result.error,
+    for: message.type,
+    requestId: message.requestId,
+  };
 }
 
 export function createIngressWebSocketServer(): WebSocketServer {

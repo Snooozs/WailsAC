@@ -101,10 +101,12 @@ import {
   handleEvidenceStart,
   handleEvidenceChunk,
   handleEvidenceFinalize,
+  handleEvidenceUpload,
+  createEvidenceScreenshotScheduler,
   setGameplayProofEnabled,
 } from "./handlers.js";
 import { canonicalBundleBytes, signBundle, verifyBundleSignature } from "@wails/crypto";
-import { generateKeyPairSync } from "node:crypto";
+import { createHash, generateKeyPairSync } from "node:crypto";
 
 const fakeLicense = { id: "lic-1", appealDiscordUrl: "https://discord.gg/wails-test" } as unknown as License;
 const RESOURCE_BOOT_ID = "b".repeat(64);
@@ -1440,5 +1442,216 @@ describe("chunked ban evidence", () => {
     } finally {
       await rm(directory, { recursive: true, force: true });
     }
+  });
+});
+
+describe("background evidence screenshot scheduler", () => {
+  it("runs at most two workers, preserves FIFO order, and continues after a rejection", async () => {
+    const started: string[] = [];
+    const releases = new Map<string, {
+      resolve: () => void;
+      reject: (error: Error) => void;
+    }>();
+    let active = 0;
+    let maximumActive = 0;
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+    const schedule = createEvidenceScreenshotScheduler((job) => {
+      started.push(job.key);
+      active += 1;
+      maximumActive = Math.max(maximumActive, active);
+      return new Promise<void>((resolve, reject) => {
+        releases.set(job.key, { resolve, reject });
+      }).finally(() => {
+        active -= 1;
+      });
+    });
+    const job = (key: string) => ({
+      key,
+      directory: `directory-${key}`,
+      clipPath: `clip-${key}`,
+      screenshotPath: `screenshot-${key}`,
+    });
+
+    try {
+      expect(schedule(job("first"))).toBeUndefined();
+      schedule(job("second"));
+      schedule(job("third"));
+      schedule(job("fourth"));
+
+      await vi.waitFor(() => expect(started).toEqual(["first", "second"]));
+      expect(maximumActive).toBe(2);
+
+      releases.get("first")?.resolve();
+      await vi.waitFor(() => expect(started).toEqual(["first", "second", "third"]));
+
+      releases.get("second")?.reject(new Error("ffmpeg failed"));
+      await vi.waitFor(() => expect(started).toEqual([
+        "first",
+        "second",
+        "third",
+        "fourth",
+      ]));
+      expect(consoleError).toHaveBeenCalledWith(
+        "Background screenshot extraction failed for second",
+        expect.objectContaining({ message: "ffmpeg failed" })
+      );
+
+      releases.get("third")?.resolve();
+      releases.get("fourth")?.resolve();
+      await vi.waitFor(() => expect(active).toBe(0));
+      expect(maximumActive).toBe(2);
+    } finally {
+      consoleError.mockRestore();
+    }
+  });
+});
+
+describe("confirmed one-shot ban evidence", () => {
+  const startedAt = "2026-07-29T12:34:56.789Z";
+
+  function evidenceDirectory(captureId: string): string {
+    return path.resolve(
+      process.env.EVIDENCE_STORAGE_DIR ?? path.join(process.cwd(), "data", "evidence"),
+      fakeLicense.id,
+      captureId,
+    );
+  }
+
+  function uploadPayload(captureId: string, video: Buffer): Record<string, unknown> {
+    return {
+      captureId,
+      playerId: 999,
+      playerName: "EvidenceTester",
+      playerLicense: "license:evidence-test",
+      detectionType: "Manual",
+      reason: "one-shot evidence integration test",
+      mimeType: "video/webm",
+      startedAt,
+      totalChunks: 1,
+      clipSha256: createHash("sha256").update(video).digest("hex"),
+      clipBase64: video.toString("base64"),
+    };
+  }
+
+  it("atomically stores a clip and returns the persisted URL/hash for an identical retry", async () => {
+    const captureId = "999-223456-654321";
+    const directory = evidenceDirectory(captureId);
+    const video = Buffer.from("one-shot-test-webm-video-bytes");
+    const payload = uploadPayload(captureId, video);
+    const evidenceHash = createHash("sha256")
+      .update("wails-evidence-v1\0")
+      .update(video)
+      .digest("hex");
+    await rm(directory, { recursive: true, force: true });
+
+    try {
+      const first = await handleEvidenceUpload(fakeLicense, payload);
+      expect(first).toEqual({
+        ok: true,
+        data: {
+          evidenceUrl: `http://localhost:3001/api/licenses/${fakeLicense.id}/evidence/${captureId}`,
+          evidenceHash,
+        },
+      });
+      expect(await readFile(path.join(directory, "clip.webm"))).toEqual(video);
+
+      const manifest = JSON.parse(await readFile(path.join(directory, "manifest.json"), "utf8"));
+      expect(manifest).toMatchObject({
+        captureId,
+        startedAt,
+        totalChunks: 1,
+        clipSha256: payload.clipSha256,
+        videoBytes: video.length,
+        screenshotAvailable: false,
+        evidenceHash,
+      });
+      expect(manifest).not.toHaveProperty("clipBase64");
+
+      // A lost ACK must be harmless: the immutable persisted bytes are verified and the exact
+      // same URL/hash are returned without reopening or overwriting the capture directory.
+      expect(await handleEvidenceUpload(fakeLicense, payload)).toEqual(first);
+
+      for (const changedMetadata of [
+        { playerId: 1000 },
+        { playerName: "DifferentPlayer" },
+        { playerLicense: "license:different-player" },
+        { detectionType: "DifferentDetection" },
+        { reason: "different reason" },
+        { mimeType: "video/webm;codecs=vp8" },
+        { startedAt: "2026-07-29T12:34:57.789Z" },
+        { totalChunks: 2 },
+      ]) {
+        expect(await handleEvidenceUpload(fakeLicense, {
+          ...payload,
+          ...changedMetadata,
+        })).toEqual({ ok: false, error: "evidence_conflict" });
+      }
+
+      const conflictingVideo = Buffer.from("different-one-shot-video");
+      expect(await handleEvidenceUpload(
+        fakeLicense,
+        uploadPayload(captureId, conflictingVideo)
+      )).toEqual({ ok: false, error: "evidence_conflict" });
+      expect(await readFile(path.join(directory, "clip.webm"))).toEqual(video);
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  it("resolves concurrent identical writes idempotently through the final-directory rename", async () => {
+    const captureId = "999-223456-654322";
+    const directory = evidenceDirectory(captureId);
+    const video = Buffer.from("concurrent-one-shot-test-video");
+    const payload = uploadPayload(captureId, video);
+    await rm(directory, { recursive: true, force: true });
+
+    try {
+      const [first, second] = await Promise.all([
+        handleEvidenceUpload(fakeLicense, payload),
+        handleEvidenceUpload(fakeLicense, payload),
+      ]);
+      expect(first).toMatchObject({
+        ok: true,
+        data: { evidenceHash: expect.stringMatching(/^[a-f0-9]{64}$/) },
+      });
+      expect(second).toEqual(first);
+      expect(await readFile(path.join(directory, "clip.webm"))).toEqual(video);
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  it("strictly rejects unknown fields, non-canonical bytes, hash mismatches, and oversized clips", async () => {
+    const captureId = "999-223456-654323";
+    const video = Buffer.from("strict-one-shot-video");
+    const payload = uploadPayload(captureId, video);
+
+    expect(await handleEvidenceUpload(fakeLicense, {
+      ...payload,
+      unexpected: true,
+    })).toEqual({ ok: false, error: "invalid_body" });
+    expect(await handleEvidenceUpload(fakeLicense, {
+      ...uploadPayload(captureId, Buffer.from([1])),
+      clipBase64: "AQ",
+    })).toEqual({ ok: false, error: "invalid_body" });
+    expect(await handleEvidenceUpload(fakeLicense, {
+      ...payload,
+      clipSha256: "0".repeat(64),
+    })).toEqual({ ok: false, error: "evidence_hash_mismatch" });
+
+    const oversized = Buffer.alloc(1024 * 1024 + 1, 0x61);
+    expect(await handleEvidenceUpload(
+      fakeLicense,
+      uploadPayload(captureId, oversized)
+    )).toEqual({ ok: false, error: "evidence_too_large" });
+  });
+
+  it("fails closed when gameplay proof is disabled", async () => {
+    dbMock.license.findUnique.mockResolvedValue({ gameplayProofEnabled: false });
+    const video = Buffer.from("disabled-one-shot-video");
+    expect(await handleEvidenceUpload(
+      fakeLicense,
+      uploadPayload("999-223456-654324", video)
+    )).toEqual({ ok: false, error: "gameplay_proof_disabled" });
   });
 });

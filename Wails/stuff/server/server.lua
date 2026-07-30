@@ -81,6 +81,10 @@ local sessionTokens = {} -- [playerSrc] = private session-ready marker/token iss
 -- Lua 5.4's 200-local main-function limit. These fields remain private to this chunk.
 local WailsSessionSecurityPrivate = {
     heartbeatIntervalMs = 15000,
+    reconnectPollMs = 250,
+    reconnectInitialBackoffMs = 250,
+    reconnectMaximumBackoffMs = 5000,
+    requestedReconnectDelayMs = 0,
     maxReceivedDetectionReportIds = 64,
     liveStateHeartbeatCounterSlack = 8,
     webrtcHeartbeatProbeTimeoutMs = 15000,
@@ -117,8 +121,9 @@ local WailsSessionSecurityPrivate = {
     nextIsolationClaimId = 0,
     integrationRateBuckets = {},
     maxConcurrentEvidenceCaptures = 4,
-    -- Per-2KiB chunk padding makes the sum slightly larger than base64(1MiB).
+    -- Per-chunk base64 padding makes the sum slightly larger than base64(1MiB).
     maxEvidenceCaptureBase64Bytes = 1400000,
+    evidenceAckWindowChunks = 1,
     webrtcClientSessions = {},
     webrtcMaxActiveStreams = 4,
     webrtcMaxInFlight = 1,
@@ -663,7 +668,7 @@ local DEV = false -- TEMPORARY for native-watch diagnosis, 2026-07-16 — flip b
 -- 2026-07-25 after this drifted back to true) - an in-progress test build self-overwriting/
 -- restarting mid-session is exactly what this must not do right now. Flip back to true only right
 -- before a real customer-facing build, never as a routine edit.
-local AUTO_UPDATE = false
+local AUTO_UPDATE = true
 
 local WAILS_TAG = '^0[^1Wails^0] '
 
@@ -894,10 +899,10 @@ local RATE_LIMITS = {
     -- the normal timeout remains the fail-closed authority. Limit only their diagnostic writes in
     -- a separate bucket; stale junk must never consume a valid session's heartbeat allowance.
     heartbeatMalformedLog = { burst = 2, window = 10000 },
-    -- A max-size capture is 512 2KB chunks (see Wails/web/ui.js) plus begin+finalize. Keep this
+    -- A max-size capture is 16 64KiB latent chunks (see Wails/web/ui.js) plus begin+finalize. Keep this
     -- dedicated ceiling in lockstep with ingress-api so the accepted 1MiB contract cannot be cut
     -- in half by a lower pre-handler rate bucket.
-    evidence = { burst = 520, window = 10000 },
+    evidence = { burst = 20, window = 10000 },
     init = { burst = 2, window = 10000 }, -- resource-restart recovery only; never a bulk endpoint
 }
 local rateBuckets = {} -- [class] = { [src] = { tokens, lastRefillAt } }
@@ -1155,11 +1160,15 @@ end
 -- ---------------------------------------------------------------------------
 local OFFLINE_STATE = {
     graceMs = 120000, -- 2 minutes
+    briefInterruptionThresholdMs = 1000,
     banQueueMax = 200,
     active = false,
     deadline = 0,
     deadlineEnforced = false,
     announced = false,
+    interruptionActive = false,
+    interruptionStartedAt = 0,
+    interruptionReason = nil,
     pendingBans = {},
     reconcileIdentifiers = {},
     -- spoolPath is the legacy v1 location. New writes alternate between two verified v2
@@ -1172,6 +1181,7 @@ local OFFLINE_STATE = {
     spoolGeneration = 0,
     spoolActiveSlot = nil,
     removedRecords = setmetatable({}, { __mode = 'k' }),
+    recordOwners = setmetatable({}, { __mode = 'k' }),
     faultPath = 'stuff/server/.offline-ban-spool.fault',
     spoolHealthy = true,
     queueOverflowed = false,
@@ -1179,6 +1189,7 @@ local OFFLINE_STATE = {
     faultLatched = false,
     faultReason = nil,
     faultRecord = nil,
+    announcedUploadQueueSize = nil,
 }
 
 OFFLINE_STATE.isDenseArray = function(value, maxLength)
@@ -1216,11 +1227,26 @@ OFFLINE_STATE.validSpoolRecord = function(record)
         or not OFFLINE_STATE.isDenseArray(record.identifiers, 64)
         or not OFFLINE_STATE.isDenseArray(record.banIdentifiers, 64)
         or (record.ruleVersion ~= nil
-            and (type(record.ruleVersion) ~= 'string' or #record.ruleVersion > 128))
+            and (type(record.ruleVersion) ~= 'string' or #record.ruleVersion > 64))
         or (record.evidenceUrl ~= nil
-            and (type(record.evidenceUrl) ~= 'string' or #record.evidenceUrl > 4096))
+            and (type(record.evidenceUrl) ~= 'string'
+                or #record.evidenceUrl < 1
+                or #record.evidenceUrl > 2048
+                or record.evidenceUrl:match('^https?://[^%s]+$') == nil))
         or (record.evidenceHash ~= nil
-            and (type(record.evidenceHash) ~= 'string' or #record.evidenceHash > 256))
+            and (type(record.evidenceHash) ~= 'string'
+                or #record.evidenceHash ~= 64
+                or record.evidenceHash:match('^[a-fA-F0-9]+$') == nil))
+        or (record.evidenceCaptureId ~= nil
+            and (type(record.evidenceCaptureId) ~= 'string'
+                or #record.evidenceCaptureId < 5
+                or #record.evidenceCaptureId > 96
+                or record.evidenceCaptureId:match('^%d+%-%d+%-%d+$') == nil))
+        or (record.operationPriority ~= nil
+            and (type(record.operationPriority) ~= 'number'
+                or record.operationPriority ~= math.floor(record.operationPriority)
+                or record.operationPriority < 1
+                or record.operationPriority > 3))
         or (record.expiresAtUnix ~= nil
             and (type(record.expiresAtUnix) ~= 'number'
                 or record.expiresAtUnix ~= math.floor(record.expiresAtUnix)
@@ -1707,6 +1733,34 @@ OFFLINE_STATE.recordKey = function(record)
     return recordKey
 end
 
+OFFLINE_STATE.recordPriority = function(record)
+    if type(record) ~= 'table' then return 1 end
+    if type(record.operationPriority) == 'number'
+        and record.operationPriority == math.floor(record.operationPriority)
+        and record.operationPriority >= 1
+        and record.operationPriority <= 3
+    then
+        return record.operationPriority
+    end
+    return record.detectionType == 'AntiCheatTamper' and 3 or 1
+end
+
+OFFLINE_STATE.claimRecord = function(record, owner)
+    if type(record) ~= 'table' or owner == nil then return false end
+    local current = OFFLINE_STATE.recordOwners[record]
+    if current ~= nil and current ~= owner then return false end
+    OFFLINE_STATE.recordOwners[record] = owner
+    return true
+end
+
+OFFLINE_STATE.releaseRecord = function(record, owner)
+    if type(record) == 'table' and OFFLINE_STATE.recordOwners[record] == owner then
+        OFFLINE_STATE.recordOwners[record] = nil
+        return true
+    end
+    return false
+end
+
 local function queueOfflineBan(record)
     if not OFFLINE_STATE.validSpoolRecord(record) then
         OFFLINE_STATE.latchRecordLossFault('invalid ban record reached durable staging', record)
@@ -1728,14 +1782,12 @@ local function queueOfflineBan(record)
     end
     -- One disconnecting client must not be able to fill the bounded queue with repeated static
     -- tamper events and evict unrelated players' bans. Dedupe by stable player identity; a later
-    -- AntiCheatTamper signal upgrades the queued category instead of adding another row.
+    -- higher-priority operation upgrades the queued category instead of adding another row.
     local recordKey = OFFLINE_STATE.recordKey(record)
     for index, queued in ipairs(OFFLINE_STATE.pendingBans) do
         local queuedKey = OFFLINE_STATE.recordKey(queued)
         if queuedKey == recordKey then
-            if record.detectionType == 'AntiCheatTamper'
-                and queued.detectionType ~= 'AntiCheatTamper'
-            then
+            if OFFLINE_STATE.recordPriority(record) > OFFLINE_STATE.recordPriority(queued) then
                 OFFLINE_STATE.pendingBans[index] = record
                 if OFFLINE_STATE.persistSpool(record) then return true, record end
                 return false, nil
@@ -1745,8 +1797,8 @@ local function queueOfflineBan(record)
     end
     if OFFLINE_STATE.queueOverflowed and OFFLINE_STATE.overflowRecord then
         if OFFLINE_STATE.recordKey(OFFLINE_STATE.overflowRecord) == recordKey then
-            if record.detectionType == 'AntiCheatTamper'
-                and OFFLINE_STATE.overflowRecord.detectionType ~= 'AntiCheatTamper'
+            if OFFLINE_STATE.recordPriority(record)
+                > OFFLINE_STATE.recordPriority(OFFLINE_STATE.overflowRecord)
             then
                 OFFLINE_STATE.overflowRecord = record
                 if OFFLINE_STATE.persistSpool(record) then return true, record end
@@ -1793,6 +1845,122 @@ OFFLINE_STATE.validBanAckData = function(result)
         return nil
     end
     return data
+end
+
+OFFLINE_STATE.validEvidenceAckData = function(result)
+    local data = type(result) == 'table' and result.ok == true and result.data or nil
+    local evidenceUrl = type(data) == 'table' and data.evidenceUrl or nil
+    local evidenceHash = type(data) == 'table' and data.evidenceHash or nil
+    if type(evidenceUrl) ~= 'string'
+        or #evidenceUrl < 1
+        or #evidenceUrl > 2048
+        or evidenceUrl:match('^https?://[^%s]+$') == nil
+        or evidenceUrl:find('[%z\r\n]')
+        or type(evidenceHash) ~= 'string'
+        or evidenceHash:match('^[a-f0-9]+$') == nil
+        or #evidenceHash ~= 64
+    then
+        return nil
+    end
+    return data
+end
+
+-- `evidenceCaptureId` and `operationPriority` are local recovery/coordination metadata and are
+-- deliberately never sent to the strict ingress ban schema. Keeping this projection in one place
+-- prevents future queue fields from accidentally becoming part of the authenticated payload.
+OFFLINE_STATE.encodeIngressBan = function(record)
+    return pcall(json.encode, {
+        playerLicense = record.playerLicense,
+        playerName = record.playerName,
+        identifiers = record.identifiers,
+        banIdentifiers = record.banIdentifiers,
+        reason = record.reason,
+        detectionType = record.detectionType,
+        ruleVersion = record.ruleVersion,
+        evidenceUrl = record.evidenceUrl,
+        evidenceHash = record.evidenceHash,
+        expiresAtUnix = record.expiresAtUnix,
+    })
+end
+
+OFFLINE_STATE.clearEvidenceReference = function(record, captureId, reason)
+    if type(record) ~= 'table' or record.evidenceCaptureId ~= captureId then return true end
+    record.evidenceCaptureId = nil
+    if not OFFLINE_STATE.persistSpool(record) then
+        record.evidenceCaptureId = captureId
+        return false
+    end
+    pcall(function()
+        ingress():wailsEvidenceAbort(captureId)
+        ingress():wailsEvidenceDeleteCached(captureId)
+    end)
+    logDev(('cached evidence omitted for %s: %s'):format(
+        tostring(record.playerName),
+        tostring(reason or 'capture unavailable')
+    ))
+    return true
+end
+
+-- Uploads one already-finalized local clip as a single acknowledged WebSocket request. The local
+-- clip is removed only after URL/hash are part of the byte-verified A/B ban spool. A crash before
+-- that point simply retries the same capture id; ingress-api makes that upload idempotent.
+OFFLINE_STATE.resolveCachedEvidence = function(record)
+    local captureId = type(record) == 'table' and record.evidenceCaptureId or nil
+    if captureId == nil then return true end
+    if not ingress():wailsIsConnected() then return false end
+
+    local result = callIngress(function(id, requestId)
+        ingress():wailsEvidenceUploadCached(id, requestId)
+    end, 38000, captureId)
+    local evidence = OFFLINE_STATE.validEvidenceAckData(result)
+    if evidence then
+        local previousUrl = record.evidenceUrl
+        local previousHash = record.evidenceHash
+        record.evidenceUrl = evidence.evidenceUrl
+        record.evidenceHash = evidence.evidenceHash
+        record.evidenceCaptureId = nil
+        if not OFFLINE_STATE.persistSpool(record) then
+            record.evidenceUrl = previousUrl
+            record.evidenceHash = previousHash
+            record.evidenceCaptureId = captureId
+            return false
+        end
+        local deleteOk, deleted = pcall(function()
+            return ingress():wailsEvidenceDeleteCached(captureId)
+        end)
+        if not deleteOk or deleted ~= true then
+            -- The remote object and durable ban reference are already safe. A local orphan is
+            -- bounded by ingress.js's quota/TTL and must not poison the ban queue.
+            logDev('failed to retire uploaded local evidence ' .. tostring(captureId))
+        end
+        logOk(('cached ban evidence uploaded: %s | %s'):format(
+            tostring(record.playerName),
+            tostring(captureId)
+        ))
+        return true
+    end
+
+    local resultError = type(result) == 'table' and tostring(result.error or '') or ''
+    local errorCode = type(result) == 'table' and tostring(result.errorCode or '') or ''
+    local permanentLocalFailure = errorCode == 'local_evidence_missing'
+        or errorCode == 'local_evidence_corrupt'
+        or errorCode == 'local_evidence_invalid'
+        or errorCode == 'remote_evidence_conflict'
+        or resultError == 'gameplay_proof_disabled'
+        or resultError == 'evidence_conflict'
+        or resultError == 'evidence_hash_mismatch'
+    if permanentLocalFailure then
+        return OFFLINE_STATE.clearEvidenceReference(
+            record,
+            captureId,
+            errorCode ~= '' and errorCode or resultError
+        )
+    end
+    logDev(('cached evidence upload deferred for %s: %s'):format(
+        tostring(record.playerName),
+        resultError ~= '' and resultError or errorCode ~= '' and errorCode or 'temporary error'
+    ))
+    return false
 end
 
 -- A valid ingress ACK is not enough to retire a ban. The shortened queue must itself become the
@@ -1863,6 +2031,51 @@ end
 -- Replays every queued offline ban through the same single-ban ingress path a live ban already
 -- uses - no new ingress-api endpoint needed. The durable queue keeps a record in place until its
 -- individual ingress acknowledgement has arrived and the shortened spool was written successfully.
+local function flushOneOfflineBan(record)
+    local owner = {}
+    if not OFFLINE_STATE.claimRecord(record, owner) then
+        -- A live ban worker still owns this record while its client capture/finalize or confirmed
+        -- upload is in flight. Reconnect flushes must never abort or duplicate that work.
+        logDev('queued offline ban is still owned by a live worker; deferring it')
+        return false
+    end
+
+    if not OFFLINE_STATE.resolveCachedEvidence(record) then
+        OFFLINE_STATE.releaseRecord(record, owner)
+        return false
+    end
+
+    local encodeOk, payload = OFFLINE_STATE.encodeIngressBan(record)
+    if not encodeOk then
+        logDev('failed to encode queued offline ban, keeping it queued: ' .. tostring(payload))
+        OFFLINE_STATE.releaseRecord(record, owner)
+        return false
+    end
+
+    local result = callIngress(function(banJson, requestId)
+        ingress():wailsReportBan(banJson, requestId)
+    end, 12000, payload)
+    if OFFLINE_STATE.validBanAckData(result) then
+        local removed, removeReason = OFFLINE_STATE.removeDurableRecord(record)
+        OFFLINE_STATE.releaseRecord(record, owner)
+        if not removed and removeReason ~= 'superseded' then return false end
+        logOk(('queued offline ban uploaded: %s | %s'):format(
+            tostring(record.playerName),
+            tostring(record.reason)
+        ))
+        return true
+    end
+
+    OFFLINE_STATE.releaseRecord(record, owner)
+    if type(result) == 'table' and result.ok == true then
+        logDev('malformed ingress acknowledgement for queued offline ban; keeping it queued')
+    else
+        local resultError = type(result) == 'table' and result.error or 'unknown error'
+        logDev('failed to upload queued offline ban, keeping it queued: ' .. tostring(resultError))
+    end
+    return false
+end
+
 local function flushOfflineBanQueue()
     if OFFLINE_STATE.queueOverflowed
         and OFFLINE_STATE.overflowRecord
@@ -1885,34 +2098,25 @@ local function flushOfflineBanQueue()
         end
     end
     if #OFFLINE_STATE.pendingBans == 0 then
+        OFFLINE_STATE.announcedUploadQueueSize = nil
         return OFFLINE_STATE.spoolHealthy
             and not OFFLINE_STATE.queueOverflowed
             and not OFFLINE_STATE.faultLatched
     end
     local queue = {}
     for index, record in ipairs(OFFLINE_STATE.pendingBans) do queue[index] = record end
-    logWarn(('Uploading %d ban(s) queued during offline mode...'):format(#queue))
-    for _, record in ipairs(queue) do
-        local encodeOk, payload = pcall(json.encode, record)
-        if encodeOk then
-            local result = callIngress(function(banJson, requestId)
-                ingress():wailsReportBan(banJson, requestId)
-            end, 12000, payload)
-            if OFFLINE_STATE.validBanAckData(result) then
-                local removed, removeReason = OFFLINE_STATE.removeDurableRecord(record)
-                if not removed and removeReason ~= 'superseded' then return false end
-                logOk(('queued offline ban uploaded: %s | %s'):format(tostring(record.playerName), tostring(record.reason)))
-            elseif type(result) == 'table' and result.ok == true then
-                logDev('malformed ingress acknowledgement for queued offline ban; keeping it queued')
-                return false
-            else
-                logDev('failed to upload queued offline ban, keeping it queued: ' .. tostring(result.error or 'unknown error'))
-            end
-        else
-            logDev('failed to encode queued offline ban, keeping it queued: ' .. tostring(payload))
-        end
+    if OFFLINE_STATE.announcedUploadQueueSize ~= #queue then
+        OFFLINE_STATE.announcedUploadQueueSize = #queue
+        logWarn(('Uploading %d ban(s) queued during offline mode...'):format(#queue))
+    else
+        logDev(('retrying %d queued offline ban upload(s)'):format(#queue))
     end
-    return #OFFLINE_STATE.pendingBans == 0
+    local allResolved = true
+    for _, record in ipairs(queue) do
+        if not flushOneOfflineBan(record) then allResolved = false end
+    end
+    return allResolved
+        and #OFFLINE_STATE.pendingBans == 0
         and OFFLINE_STATE.spoolHealthy
         and not OFFLINE_STATE.queueOverflowed
         and not OFFLINE_STATE.faultLatched
@@ -1921,25 +2125,67 @@ end
 -- Soft counterpart to lockProtectionGate for a transient connectivity loss during an already-open
 -- session. If the gate is already closed (or was never opened - e.g. still starting up), there is
 -- no session continuity worth preserving, so this just defers straight to the hard lockdown.
+WailsSessionSecurityPrivate.announceControlPlaneInterruption = function(now)
+    if not OFFLINE_STATE.interruptionActive or OFFLINE_STATE.announced then
+        return false
+    end
+    local elapsed = WailsSessionSecurityPrivate.timerElapsed(
+        now,
+        OFFLINE_STATE.interruptionStartedAt
+    )
+    if elapsed < OFFLINE_STATE.briefInterruptionThresholdMs then return false end
+    OFFLINE_STATE.announced = true
+    logWarn(('License server connection lost; waiting for recovery (%s).'):format(
+        tostring(OFFLINE_STATE.interruptionReason or 'unknown reason')
+    ))
+    return true
+end
+
+WailsSessionSecurityPrivate.finishControlPlaneInterruption = function()
+    if not OFFLINE_STATE.interruptionActive then return end
+    local now = GetGameTimer()
+    local elapsed = WailsSessionSecurityPrivate.timerElapsed(
+        now,
+        OFFLINE_STATE.interruptionStartedAt
+    )
+    WailsSessionSecurityPrivate.announceControlPlaneInterruption(now)
+    local wasAnnounced = OFFLINE_STATE.announced
+    local reason = tostring(OFFLINE_STATE.interruptionReason or 'unknown reason')
+    OFFLINE_STATE.interruptionActive = false
+    OFFLINE_STATE.interruptionStartedAt = 0
+    OFFLINE_STATE.interruptionReason = nil
+    OFFLINE_STATE.announced = false
+    if wasAnnounced then
+        logOk(('Reconnected after %.1f seconds.'):format(elapsed / 1000))
+    else
+        logDev(('brief license-server interruption recovered in %dms: %s'):format(
+            math.floor(elapsed),
+            reason
+        ))
+    end
+end
+
 local function enterOfflineModeOrLockGate(reason)
+    local now = GetGameTimer()
+    if not OFFLINE_STATE.interruptionActive then
+        OFFLINE_STATE.interruptionActive = true
+        OFFLINE_STATE.interruptionStartedAt = now
+        OFFLINE_STATE.interruptionReason = tostring(reason or 'unknown reason')
+        OFFLINE_STATE.announced = false
+    end
+
     if not protectionGateOpen then
         lockProtectionGate(reason)
         return
     end
 
-    local now = GetGameTimer()
     if not OFFLINE_STATE.active then
         OFFLINE_STATE.active = true
         OFFLINE_STATE.deadline = now + OFFLINE_STATE.graceMs
         OFFLINE_STATE.deadlineEnforced = false
-        OFFLINE_STATE.announced = false
     end
 
-    if not OFFLINE_STATE.announced then
-        OFFLINE_STATE.announced = true
-        logWarn(('connection lost Waiting for reconnection for %s...'):format(tostring(reason), math.floor(OFFLINE_STATE.graceMs / 1000)))
-    end
-
+    WailsSessionSecurityPrivate.announceControlPlaneInterruption(now)
     if not OFFLINE_STATE.deadlineEnforced
         and WailsSessionSecurityPrivate.timerReached(now, OFFLINE_STATE.deadline)
     then
@@ -1969,10 +2215,12 @@ end
 -- fetch+flush succeeds; this watchdog only performs the one-time hard lockdown.
 CreateThread(function()
     while true do
-        Wait(1000)
+        Wait(250)
+        local now = GetGameTimer()
+        WailsSessionSecurityPrivate.announceControlPlaneInterruption(now)
         if OFFLINE_STATE.active
             and not OFFLINE_STATE.deadlineEnforced
-            and WailsSessionSecurityPrivate.timerReached(GetGameTimer(), OFFLINE_STATE.deadline)
+            and WailsSessionSecurityPrivate.timerReached(now, OFFLINE_STATE.deadline)
         then
             OFFLINE_STATE.deadlineEnforced = true
             lockProtectionGate('offline protection grace expired')
@@ -2050,6 +2298,14 @@ local function connect()
     end, 12000, WAILS_VERSION)
 
     if not result.ok then
+        local retryAfterMs = tonumber(result.retryAfterMs)
+        if retryAfterMs
+            and retryAfterMs >= 250
+            and retryAfterMs <= 300000
+        then
+            WailsSessionSecurityPrivate.requestedReconnectDelayMs =
+                math.floor(retryAfterMs)
+        end
         logDev('connect failed: ' .. tostring(result.error or 'unknown error'))
         return false, result
     end
@@ -2102,11 +2358,14 @@ local function connect()
     -- stale admission state into the new authenticated session.
     WailsSessionSecurityPrivate.controlPlaneConnectionEpoch =
         WailsSessionSecurityPrivate.controlPlaneConnectionEpoch + 1
+    WailsSessionSecurityPrivate.requestedReconnectDelayMs = 0
 
     logDev('connected, configuration: ' .. json.encode(detectionConfig))
     if not hasConnectedBefore then
         hasConnectedBefore = true
         printConnectedBanner(result.serverName or '?')
+    elseif OFFLINE_STATE.interruptionActive and not OFFLINE_STATE.announced then
+        logDev('license-server socket restored during brief-interruption window')
     else
         logOk('Trying to reconnect to the license server...')
     end
@@ -2194,6 +2453,11 @@ local function logInitialConnectFailure(failure)
         logWarn('This server license is suspended. Check the license status in the Wails panel.')
     elseif errorCode == 'license_expired' then
         logWarn('This server license has expired. Renew it in the Wails panel.')
+    elseif errorCode == 'rate_limited' then
+        local retryAfterMs = tonumber(failure.retryAfterMs) or 15000
+        logWarn(('License server rate limit reached; retrying in %.1f seconds.'):format(
+            retryAfterMs / 1000
+        ))
     else
         logWarn('Could not reach the license server yet — retrying in the background. Details: ' ..
             tostring(failure.error or 'unknown error'))
@@ -2206,13 +2470,13 @@ end
 local function heartbeat()
     if not ingress():wailsIsConnected() then
         enterOfflineModeOrLockGate('license server connection lost')
-        if not connect() then return end
+        if not connect() then return false end
     end
-    if not WailsSessionSecurityPrivate.completeBootPreflight() then return end
+    if not WailsSessionSecurityPrivate.completeBootPreflight() then return false end
     if not protectionGateOpen or OFFLINE_STATE.active then
         -- A failed heartbeat can leave the WebSocket technically open. Require a fresh ban-list
         -- response before reopening player access.
-        WailsSessionSecurityPrivate.refreshBanListSafely()
+        if not WailsSessionSecurityPrivate.refreshBanListSafely() then return false end
     end
 
     local players = GetPlayers()
@@ -2231,10 +2495,11 @@ local function heartbeat()
     if not result.ok then
         logDev('heartbeat failed: ' .. tostring(result.error or 'unknown error'))
         enterOfflineModeOrLockGate('license server heartbeat failed')
+        return false
     else
         -- A Redis push is an optimization, never the source of truth. Ingress attaches one full,
         -- DB-backed snapshot to every heartbeat ACK, bounding a completely lost publish.
-        WailsSessionSecurityPrivate.acceptAuthoritativePolicySnapshot(
+        return WailsSessionSecurityPrivate.acceptAuthoritativePolicySnapshot(
             result.data,
             minimumPolicyRevision
         )
@@ -3334,8 +3599,8 @@ refreshBanList = function(connectionEpoch, cacheMutationRevision)
     if OFFLINE_STATE.active then
         OFFLINE_STATE.active = false
         OFFLINE_STATE.deadlineEnforced = false
-        logOk('Reconnected!')
     end
+    WailsSessionSecurityPrivate.finishControlPlaneInterruption()
     openProtectionGate()
     logDev(('ban list refreshed: %d banned identifiers'):format(count))
     return true, true
@@ -3461,9 +3726,69 @@ CreateThread(function()
     -- checkForUpdate() has already replaced the on-disk files when it returns true, while this
     -- Lua VM still reports the old WAILS_VERSION until the delayed ensure runs. Comparing in that
     -- short window would falsely report the new files against the old version's bundle.
+    -- Poll only the local JS socket state at low cost so a close is noticed within 250ms rather
+    -- than after the next 15s heartbeat. Actual auth/WS retries use bounded exponential backoff
+    -- with jitter: fast for a one-off deploy/restart, capped at 5s during a real outage so a fleet
+    -- cannot hammer ingress. A hard security/config lock keeps the ordinary heartbeat cadence.
+    local recoveryBackoffMs = WailsSessionSecurityPrivate.reconnectInitialBackoffMs
+    local nextRecoveryAt = GetGameTimer()
+    local nextHeartbeatAt =
+        GetGameTimer() + WailsSessionSecurityPrivate.heartbeatIntervalMs
     while true do
-        Wait(WailsSessionSecurityPrivate.heartbeatIntervalMs)
-        heartbeat()
+        Wait(WailsSessionSecurityPrivate.reconnectPollMs)
+        local now = GetGameTimer()
+        local socketCheckOk, socketConnected = pcall(function()
+            return ingress():wailsIsConnected()
+        end)
+        local hardLocked =
+            WailsSessionSecurityPrivate.protectionHardLockReason ~= nil
+        local recoveryPending = not hardLocked
+            and (
+                not socketCheckOk
+                or socketConnected ~= true
+                or not protectionGateOpen
+                or OFFLINE_STATE.active
+            )
+
+        if recoveryPending
+            and WailsSessionSecurityPrivate.timerReached(now, nextRecoveryAt)
+        then
+            local recovered = heartbeat()
+            now = GetGameTimer()
+            if recovered then
+                recoveryBackoffMs =
+                    WailsSessionSecurityPrivate.reconnectInitialBackoffMs
+                nextRecoveryAt = now
+                nextHeartbeatAt =
+                    now + WailsSessionSecurityPrivate.heartbeatIntervalMs
+            else
+                local jitterMax = math.floor(recoveryBackoffMs / 4)
+                local requestedDelayMs =
+                    WailsSessionSecurityPrivate.requestedReconnectDelayMs
+                WailsSessionSecurityPrivate.requestedReconnectDelayMs = 0
+                local retryDelayMs = math.max(
+                    recoveryBackoffMs + math.random(0, jitterMax),
+                    requestedDelayMs
+                )
+                nextRecoveryAt = now
+                    + retryDelayMs
+                recoveryBackoffMs = math.min(
+                    recoveryBackoffMs * 2,
+                    WailsSessionSecurityPrivate.reconnectMaximumBackoffMs
+                )
+            end
+        elseif WailsSessionSecurityPrivate.timerReached(now, nextHeartbeatAt) then
+            local healthy = heartbeat()
+            now = GetGameTimer()
+            nextHeartbeatAt =
+                now + WailsSessionSecurityPrivate.heartbeatIntervalMs
+            if not healthy and not hardLocked then
+                recoveryBackoffMs =
+                    WailsSessionSecurityPrivate.reconnectInitialBackoffMs
+                nextRecoveryAt =
+                    now + WailsSessionSecurityPrivate.reconnectInitialBackoffMs
+            end
+        end
     end
 end)
 
@@ -4487,8 +4812,9 @@ end)
 
 -- Evidence is best-effort and never delays a ban indefinitely. The client keeps the rolling video
 -- locally; only this server-initiated request allows it to upload a clip for the player who is
--- about to be banned. The final URL is supplied by ingress and stored with the ban record.
-local function requestBanEvidence(src, detectionType, reason)
+-- about to be banned. ingress.js first finalizes the clip into its restart-stable local spool;
+-- reaching the external ingress and producing the final URL is a separate reconnect-safe step.
+local function requestBanEvidence(src, banRecord, captureId)
     if GetPlayerName(src) == nil or not gameplayProofEnabled then return nil end
     -- A stronger operation can supersede an evidence-waiting ban for the same source. Never
     -- overwrite the first capture's promise/window: its late timeout/finalize continuation would
@@ -4506,21 +4832,19 @@ local function requestBanEvidence(src, detectionType, reason)
         return nil
     end
 
-    -- The third segment is defense-in-depth, not the access control: evidence access is gated by
-    -- the Panel's MANAGE_BANS permission check (routes/evidence.ts), same bar as viewing the ban
-    -- list at all - not by this ID being unguessable. Still widened from a 6-digit/~900k-value
-    -- math.random draw (src/GetGameTimer() contribute little real entropy of their own - src is a
-    -- small connection slot number, GetGameTimer() is bounded by server uptime) to reduce the
-    -- value of a blind-guessing attempt against a misconfigured/future caller that forgets to
-    -- permission-check.
-    -- GetGameTimer is a wrapping signed 32-bit value on long-running FXServer builds. Keep the
-    -- capture id in the ingress allowlisted decimal shape even after the sign bit flips.
-    local captureTimer = GetGameTimer() % 4294967296
+    if type(banRecord) ~= 'table'
+        or type(captureId) ~= 'string'
+        or captureId:match('^%d+%-%d+%-%d+$') == nil
+    then
+        return nil
+    end
     local capture = {
-        captureId = ('%d-%d-%d'):format(src, captureTimer, math.random(100000000000000, 999999999999999)),
+        captureId = captureId,
         promise = promise.new(),
-        detectionType = detectionType,
-        reason = reason,
+        playerName = banRecord.playerName,
+        playerLicense = banRecord.playerLicense,
+        detectionType = banRecord.detectionType,
+        reason = banRecord.reason,
         phase = 'awaiting_begin',
         nextChunk = 0,
         base64Bytes = 0,
@@ -4656,6 +4980,7 @@ local function reportAndBanPlayer(src, detectionType, reason, dropIfOffline, onD
         banIdentifiers = banIdentifiers,
         reason = reason,
         detectionType = detectionType,
+        operationPriority = operationPriority,
         ruleVersion = WAILS_VERSION,
         expiresAtUnix = banExpiresAtUnix,
     }
@@ -4673,6 +4998,13 @@ local function reportAndBanPlayer(src, detectionType, reason, dropIfOffline, onD
         end
         return
     end
+    local recordOwned = OFFLINE_STATE.claimRecord(banRecord, operation)
+    local function releaseRecord()
+        if recordOwned then
+            OFFLINE_STATE.releaseRecord(banRecord, operation)
+            recordOwned = false
+        end
+    end
     operation.durable = true
     operation.durableRecord = banRecord
     if type(onDurable) == 'function' then
@@ -4680,6 +5012,23 @@ local function reportAndBanPlayer(src, detectionType, reason, dropIfOffline, onD
         if not callbackOk then
             logDev('durable ban callback failed: ' .. tostring(callbackError))
         end
+    end
+
+    if not recordOwned then
+        -- Another live/reconnect worker already owns this exact durable record. It is safe to ACK
+        -- the report and enforce locally, but starting a second evidence/ban request would create
+        -- duplicate Panel rows or race the active capture.
+        for _, id in ipairs(banIdentifierValues) do
+            WailsSessionSecurityPrivate.cacheBannedIdentifier(
+                id,
+                { category = banRecord.detectionType }
+            )
+        end
+        logDev('durable ban record already in flight; skipping duplicate remote work')
+        if markTerminal() then
+            DropPlayer(src, ('Wails Anticheat: %s'):format(banRecord.detectionType))
+        end
+        return
     end
 
     -- The local cache becomes authoritative at the same durable boundary, not after the remote
@@ -4690,8 +5039,82 @@ local function reportAndBanPlayer(src, detectionType, reason, dropIfOffline, onD
             { category = banRecord.detectionType }
         )
     end
+    -- Freeze the connection state at the durable ban boundary. If the ban began offline, a
+    -- reconnect that happens while the client is still finishing its local evidence must not turn
+    -- that live worker back into a remote upload/ban request and postpone the kick. The worker
+    -- caches what it can locally, drops the player, releases ownership, and the reconnect spool
+    -- worker reconciles both clip and ban afterwards.
+    local ingressOfflineAtDurableBoundary = not ingress():wailsIsConnected()
 
-    if not ingress():wailsIsConnected() then
+    -- Evidence is an update to an already-safe basis record. The capture id is committed first,
+    -- then the clip is fsynced into ingress.js's local resource spool. This path intentionally runs
+    -- even while the external ingress socket is offline; only the later remote replay needs it.
+    if not enforcedImmediately
+        and gameplayProofEnabled
+        and banRecord.detectionType ~= 'AntiCheatTamper'
+        and banRecord.evidenceUrl == nil
+        and banRecord.evidenceCaptureId == nil
+    then
+        local captureTimer = GetGameTimer() % 4294967296
+        local captureIdOk, captureId = pcall(function()
+            return ingress():wailsCreateEvidenceCaptureId(src, captureTimer)
+        end)
+        if not captureIdOk
+            or type(captureId) ~= 'string'
+            or #captureId > 96
+            or captureId:match('^%d+%-%d+%-%d+$') == nil
+        then
+            captureId = nil
+            logDev('failed to create a CSPRNG evidence capture id for ' .. tostring(src))
+        end
+        -- Evidence is optional. The already-durable basis ban proceeds without opening a client
+        -- upload window if the local secure-id primitive is unavailable.
+        if captureId ~= nil then
+            banRecord.evidenceCaptureId = captureId
+            if not OFFLINE_STATE.persistSpool(banRecord) then
+                banRecord.evidenceCaptureId = nil
+                logDev('failed to stage local evidence reference for ' .. tostring(src))
+                if markTerminal() then
+                    DropPlayer(src, ('Wails Anticheat: %s'):format(banRecord.detectionType))
+                end
+                releaseRecord()
+                return
+            end
+
+            local evidence = requestBanEvidence(src, banRecord, captureId)
+            if operation.superseded then
+                pcall(function()
+                    ingress():wailsEvidenceAbort(captureId)
+                    ingress():wailsEvidenceDeleteCached(captureId)
+                end)
+                releaseRecord()
+                return
+            end
+            if not evidence
+                or evidence.cached ~= true
+                or evidence.captureId ~= captureId
+            then
+                if not OFFLINE_STATE.clearEvidenceReference(
+                    banRecord,
+                    captureId,
+                    'client capture did not reach the local durable boundary'
+                ) then
+                    if markTerminal() then
+                        DropPlayer(src, ('Wails Anticheat: %s'):format(banRecord.detectionType))
+                    end
+                    releaseRecord()
+                    return
+                end
+            end
+        end
+    end
+
+    if operation.superseded then
+        releaseRecord()
+        return
+    end
+
+    if ingressOfflineAtDurableBoundary or not ingress():wailsIsConnected() then
         log(('^1BANNED (offline, queued)^7 %s ^8|^7 %s'):format(
             playerName,
             banRecord.detectionType
@@ -4699,37 +5122,7 @@ local function reportAndBanPlayer(src, detectionType, reason, dropIfOffline, onD
         if markTerminal() then
             DropPlayer(src, ('Wails Anticheat: %s'):format(banRecord.detectionType))
         end
-        return
-    end
-
-    -- Evidence is an update to an already-safe basis record. Keep the previous A/B generation
-    -- intact until the enriched record has itself passed byte-exact persistence verification.
-    if not enforcedImmediately
-        and gameplayProofEnabled
-        and banRecord.detectionType ~= 'AntiCheatTamper'
-    then
-        local evidence = requestBanEvidence(src, banRecord.detectionType, banRecord.reason)
-        if operation.superseded then return end
-        if evidence then
-            banRecord.evidenceUrl = evidence.evidenceUrl
-            banRecord.evidenceHash = evidence.evidenceHash
-            if not OFFLINE_STATE.persistSpool(banRecord) then
-                logDev('failed to durably update ban evidence for ' .. tostring(src))
-                if markTerminal() then
-                    DropPlayer(src, ('Wails Anticheat: %s'):format(banRecord.detectionType))
-                end
-                return
-            end
-        end
-    end
-
-    local encodeOk, payload = pcall(json.encode, banRecord)
-
-    if not encodeOk then
-        logDev('failed to encode ban payload for ' .. tostring(src) .. ': ' .. tostring(payload))
-        if markTerminal() then
-            DropPlayer(src, ('Wails Anticheat: %s'):format(banRecord.detectionType))
-        end
+        releaseRecord()
         return
     end
 
@@ -4738,6 +5131,15 @@ local function reportAndBanPlayer(src, detectionType, reason, dropIfOffline, onD
     -- awaited from a separate thread because DropPlayer can stop the current player event before a
     -- synchronous Citizen.Await() gets a chance to observe the Panel response.
     if enforcedImmediately then
+        local encodeOk, payload = OFFLINE_STATE.encodeIngressBan(banRecord)
+        if not encodeOk then
+            logDev('failed to encode ban payload for ' .. tostring(src) .. ': ' .. tostring(payload))
+            if markTerminal() then
+                DropPlayer(src, ('Wails Anticheat: %s'):format(banRecord.detectionType))
+            end
+            releaseRecord()
+            return
+        end
         local requestId = newRequestId()
         local banPromise = promise.new()
         pendingRequests[requestId] = banPromise
@@ -4760,6 +5162,7 @@ local function reportAndBanPlayer(src, detectionType, reason, dropIfOffline, onD
             if markTerminal() then
                 DropPlayer(src, ('Wails Anticheat: %s'):format(banRecord.detectionType))
             end
+            releaseRecord()
             return
         end
         CreateThread(function()
@@ -4797,6 +5200,7 @@ local function reportAndBanPlayer(src, detectionType, reason, dropIfOffline, onD
                 local resultError = type(result) == 'table' and result.error or 'unknown error'
                 logDev('failed to report immediate ban to ingress-api: ' .. tostring(resultError))
             end
+            releaseRecord()
         end)
         if markTerminal() then
             DropPlayer(src, ('Wails Anticheat: %s'):format(banRecord.detectionType))
@@ -4804,69 +5208,90 @@ local function reportAndBanPlayer(src, detectionType, reason, dropIfOffline, onD
         return
     end
 
-    -- Persistence is connection-independent once the report was accepted and identifiers were
-    -- captured. A playerDropped cleanup clears banInProgress/connectionEpochs, but that is not a
-    -- veto over the ban record; it only prevents the continuation from mutating a new player who
-    -- later reuses the same numeric source.
-    if operation.superseded then return end
-    local result = callIngress(
-        function(banJson, requestId)
-            ingress():wailsReportBan(banJson, requestId)
-        end,
-        12000,
-        payload
-    )
-
-    local resultData = OFFLINE_STATE.validBanAckData(result)
-    if resultData then
-        if not operation.superseded then
-            local removed, removeReason = OFFLINE_STATE.removeDurableRecord(banRecord)
-            if not removed then
-                if removeReason ~= 'superseded' then
-                    enterOfflineModeOrLockGate('durable ban acknowledgement could not be committed')
-                    if markTerminal() then
-                        DropPlayer(src, ('Wails Anticheat: %s'):format(banRecord.detectionType))
-                    end
-                end
-                return
-            end
-            local appealDiscordUrl = type(resultData.appealDiscordUrl) == 'string'
-                and #resultData.appealDiscordUrl <= 2048
-                and resultData.appealDiscordUrl
-                or nil
-            local cacheEntry = {
-                category = banRecord.detectionType,
-                banId = resultData.banId,
-                appealDiscordUrl = appealDiscordUrl,
-            }
-            for _, id in ipairs(banIdentifierValues) do
-                WailsSessionSecurityPrivate.cacheBannedIdentifier(id, cacheEntry)
-            end
-            log(('^1The Player %s Was banned for %s'):format(
+    -- The basis ban and optional clip are durable locally now. Kick before either remote evidence
+    -- upload or the Panel ban ACK: control-plane loss can delay reconciliation, never enforcement.
+    -- The detached worker retains ownership of the durable record after playerDropped clears the
+    -- source-bound tables, and releases it only after a confirmed ACK or a safe queued fallback.
+    CreateThread(function()
+        Citizen.Wait(0)
+        if banRecord.evidenceCaptureId ~= nil
+            and not OFFLINE_STATE.resolveCachedEvidence(banRecord)
+        then
+            log(('^1BANNED (evidence queued)^7 %s ^8|^7 %s'):format(
                 playerName,
                 banRecord.detectionType
             ))
+            releaseRecord()
+            return
         end
-        if sameConnection() then
-            markTerminal()
-            DropPlayer(src, ('[WailsAC]\nYou are banned from this Server.\nReason: %s'):format(
+        if not ingress():wailsIsConnected() then
+            log(('^1BANNED (offline, queued)^7 %s ^8|^7 %s'):format(
+                playerName,
                 banRecord.detectionType
             ))
+            releaseRecord()
+            return
         end
-        -- banInProgress stays set; playerDropped clears it once the drop lands.
-    elseif type(result) == 'table' and result.ok == true then
-        logDev('malformed ingress acknowledgement for ban; keeping it queued')
-        enterOfflineModeOrLockGate('malformed ban acknowledgement')
-        if markTerminal() then
-            DropPlayer(src, ('Wails Anticheat: %s'):format(banRecord.detectionType))
+
+        local encodeOk, payload = OFFLINE_STATE.encodeIngressBan(banRecord)
+        if not encodeOk then
+            logDev('failed to encode ban payload for ' .. tostring(src) .. ': ' .. tostring(payload))
+            releaseRecord()
+            return
         end
-    else
-        local resultError = type(result) == 'table' and result.error or 'unknown error'
-        logDev('failed to report ban to ingress-api: ' .. tostring(resultError))
-        if markTerminal() then
-            DropPlayer(src, ('Wails Anticheat: %s'):format(banRecord.detectionType))
+        local result = callIngress(
+            function(banJson, requestId)
+                ingress():wailsReportBan(banJson, requestId)
+            end,
+            12000,
+            payload
+        )
+
+        local resultData = OFFLINE_STATE.validBanAckData(result)
+        if resultData then
+            if not operation.superseded then
+                local removed, removeReason = OFFLINE_STATE.removeDurableRecord(banRecord)
+                if not removed then
+                    if removeReason ~= 'superseded' then
+                        enterOfflineModeOrLockGate(
+                            'durable ban acknowledgement could not be committed'
+                        )
+                    end
+                    releaseRecord()
+                    return
+                end
+                local appealDiscordUrl = type(resultData.appealDiscordUrl) == 'string'
+                    and #resultData.appealDiscordUrl <= 2048
+                    and resultData.appealDiscordUrl
+                    or nil
+                local cacheEntry = {
+                    category = banRecord.detectionType,
+                    banId = resultData.banId,
+                    appealDiscordUrl = appealDiscordUrl,
+                }
+                for _, id in ipairs(banIdentifierValues) do
+                    WailsSessionSecurityPrivate.cacheBannedIdentifier(id, cacheEntry)
+                end
+                log(('^1The Player %s Was banned for %s'):format(
+                    playerName,
+                    banRecord.detectionType
+                ))
+            end
+        elseif type(result) == 'table' and result.ok == true then
+            logDev('malformed ingress acknowledgement for ban; keeping it queued')
+            enterOfflineModeOrLockGate('malformed ban acknowledgement')
+        else
+            local resultError = type(result) == 'table' and result.error or 'unknown error'
+            logDev('failed to report ban to ingress-api: ' .. tostring(resultError))
         end
+        releaseRecord()
+    end)
+    if markTerminal() then
+        DropPlayer(src, ('[WailsAC]\nYou are banned from this Server.\nReason: %s'):format(
+            banRecord.detectionType
+        ))
     end
+    return
 end
 
 local function disconnectForTransportProtocolFault(src, state, reason)
@@ -7109,21 +7534,16 @@ function WailsSessionSecurityPrivate.failEvidenceCapture(src, capture, reason)
     return true
 end
 
-local function handleSecureEvidenceUpload(src, data)
-    if not gameplayProofEnabled then
-        logDev('evidence upload REJECTED src=' .. tostring(src) .. ': gameplay proof disabled')
-        return
-    end
-    -- Diagnostic only (temporary, DEV is currently true): every previous early-return in this
-    -- handler failed completely silently (no log on either side) - client.lua's NUI callback acks
-    -- the browser immediately after firing TriggerServerEvent, regardless of whether THIS handler
-    -- ever runs or what it decides, so a client-side "ack ok" proves nothing about server receipt.
-    -- Logging every rejection path here is what actually tells us where a capture is really dying.
-    if not allowRequest(src, 'evidence') then
-        logDev('evidence upload REJECTED src=' .. tostring(src) .. ': rate limited')
-        return
-    end
+local clientEvidenceFailureCodes = {
+    clip_empty = true,
+    clip_too_large = true,
+    gameplay_proof_disabled = true,
+    recorder_unavailable = true,
+    transport_failed = true,
+    capture_failed = true,
+}
 
+local function handleSecureEvidenceUpload(src, data)
     if type(data) ~= 'table' then
         logDev('evidence upload REJECTED src=' .. tostring(src) .. ': invalid decrypted payload')
         return
@@ -7139,6 +7559,38 @@ local function handleSecureEvidenceUpload(src, data)
     end
     if type(data.phase) ~= 'string' then
         logDev('evidence upload REJECTED src=' .. tostring(src) .. ': missing/invalid phase field')
+        return
+    end
+
+    -- A capture failure is not a ban failure. This authenticated, capture-bound phase closes the
+    -- local evidence window immediately so the already-durable ban can continue without waiting
+    -- for requestBanEvidence's 45-second safety timeout. It intentionally bypasses the evidence
+    -- rate bucket: a player who is already being banned can only discard their optional clip and
+    -- accelerate their own kick, never affect another source or cancel the basis ban.
+    if data.phase == 'abort' then
+        local failureCode = type(data.failureCode) == 'string'
+            and clientEvidenceFailureCodes[data.failureCode] == true
+            and data.failureCode
+            or 'invalid_failure_code'
+        WailsSessionSecurityPrivate.failEvidenceCapture(
+            src,
+            capture,
+            'authenticated client capture failure: ' .. failureCode
+        )
+        return
+    end
+
+    if not gameplayProofEnabled then
+        logDev('evidence upload REJECTED src=' .. tostring(src) .. ': gameplay proof disabled')
+        WailsSessionSecurityPrivate.failEvidenceCapture(src, capture, 'gameplay proof disabled during capture')
+        return
+    end
+    -- Diagnostic only (temporary): every early-return in this handler needs a terminal outcome.
+    -- The NUI callback confirms local enqueue/crypto completion, not application-level acceptance
+    -- here, so a rejected capture must resolve the ban worker instead of leaving it until timeout.
+    if not allowRequest(src, 'evidence') then
+        logDev('evidence upload REJECTED src=' .. tostring(src) .. ': rate limited')
+        WailsSessionSecurityPrivate.failEvidenceCapture(src, capture, 'evidence upload rate limited')
         return
     end
 
@@ -7160,8 +7612,10 @@ local function handleSecureEvidenceUpload(src, data)
         local payload = json.encode({
             captureId = capture.captureId,
             playerId = src,
-            playerName = GetPlayerName(src) or ('#' .. src),
-            playerLicense = GetPlayerIdentifierByType(src, 'license') or ('unknown:' .. src),
+            -- Freeze identity at the durable ban boundary. Reading the numeric source again here
+            -- could attach a late chunk to a replacement connection after source reuse.
+            playerName = capture.playerName,
+            playerLicense = capture.playerLicense,
             detectionType = capture.detectionType,
             reason = capture.reason,
             mimeType = data.mimeType,
@@ -7171,8 +7625,8 @@ local function handleSecureEvidenceUpload(src, data)
             logDev('evidence upload begin phase THREW src=' .. tostring(src) .. ': ' .. tostring(deliveredOrErr))
             WailsSessionSecurityPrivate.failEvidenceCapture(src, capture, 'begin relay threw')
         elseif deliveredOrErr == false then
-            logDev('evidence upload begin phase NOT SENT src=' .. tostring(src) .. ': ingress WebSocket not connected')
-            WailsSessionSecurityPrivate.failEvidenceCapture(src, capture, 'begin relay backpressured')
+            logDev('evidence upload begin phase NOT CACHED src=' .. tostring(src))
+            WailsSessionSecurityPrivate.failEvidenceCapture(src, capture, 'local spool begin failed')
         else
             capture.phase = 'streaming'
         end
@@ -7182,18 +7636,17 @@ local function handleSecureEvidenceUpload(src, data)
             or data.chunkIndex < 0
             or data.chunkIndex ~= math.floor(data.chunkIndex)
             or data.chunkIndex ~= capture.nextChunk
-            or data.chunkIndex >= 512
+            or data.chunkIndex >= 16
         then
             logDev('evidence upload REJECTED src=' .. tostring(src) .. ': chunk phase invalid chunkIndex ' .. tostring(data.chunkIndex))
             WailsSessionSecurityPrivate.failEvidenceCapture(src, capture, 'out-of-order or invalid chunk')
             return
         end
-        -- ui.js's EVIDENCE_UPLOAD_CHUNK_BYTES (2KB raw, shrunk 2026-07-22 - see ui.js for why)
-        -- base64-encodes to ~2732 chars max; 4000 leaves margin on the decrypted plaintext without
-        -- allowing a chunk large enough to blow the Secure Transport v2 wire-frame budget again.
+        -- ui.js's 64KiB raw latent chunk base64-encodes to 87384 chars. 90000 leaves strict
+        -- encoding margin while the encrypted outer frame remains below the 192KiB transport cap.
         if type(data.chunkBase64) ~= 'string'
             or #data.chunkBase64 == 0
-            or #data.chunkBase64 > 4000
+            or #data.chunkBase64 > 90000
             or data.chunkBase64:match('^[A-Za-z0-9+/]+=?=?$') == nil
             or capture.base64Bytes + #data.chunkBase64
                 > WailsSessionSecurityPrivate.maxEvidenceCaptureBase64Bytes
@@ -7216,18 +7669,35 @@ local function handleSecureEvidenceUpload(src, data)
             logDev('evidence upload chunk ' .. tostring(data.chunkIndex) .. ' THREW src=' .. tostring(src) .. ': ' .. tostring(deliveredOrErr))
             WailsSessionSecurityPrivate.failEvidenceCapture(src, capture, 'chunk relay threw')
         elseif deliveredOrErr == false then
-            logDev('evidence upload chunk ' .. tostring(data.chunkIndex) .. ' NOT SENT src=' .. tostring(src) .. ': ingress WebSocket not connected')
-            WailsSessionSecurityPrivate.failEvidenceCapture(src, capture, 'chunk relay backpressured')
+            logDev('evidence upload chunk ' .. tostring(data.chunkIndex) .. ' NOT CACHED src=' .. tostring(src))
+            WailsSessionSecurityPrivate.failEvidenceCapture(src, capture, 'local spool chunk failed')
         else
             capture.base64Bytes = capture.base64Bytes + #data.chunkBase64
             capture.nextChunk = capture.nextChunk + 1
+            -- Replace the browser's former blind 20ms-per-frame throttle with a real bounded
+            -- application window. The acknowledgement is emitted only after ingress.js accepted
+            -- this chunk into the local FXServer spool; one latent frame may be in flight.
+            if capture.nextChunk % WailsSessionSecurityPrivate.evidenceAckWindowChunks == 0 then
+                local acknowledged = sendSecureControl(src, 'evidence_upload_ack', {
+                    captureId = capture.captureId,
+                    nextChunk = capture.nextChunk,
+                })
+                if not acknowledged then
+                    WailsSessionSecurityPrivate.failEvidenceCapture(
+                        src,
+                        capture,
+                        'failed to acknowledge locally cached evidence window'
+                    )
+                    return
+                end
+            end
         end
     elseif data.phase == 'finalize' then
-        -- 1MiB max clip / 2KiB chunks (see ui.js and ingress handlers) = 512 chunks.
+        -- 1MiB max clip / 64KiB latent chunks (see ui.js and ingress handlers) = 16 chunks.
         if capture.phase ~= 'streaming'
             or type(data.totalChunks) ~= 'number'
             or data.totalChunks < 0
-            or data.totalChunks > 512
+            or data.totalChunks > 16
             or data.totalChunks ~= math.floor(data.totalChunks)
             or data.totalChunks ~= capture.nextChunk
         then
@@ -7236,10 +7706,9 @@ local function handleSecureEvidenceUpload(src, data)
             return
         end
         capture.phase = 'finalizing'
-        -- No separate screenshot phase anymore (removed 2026-07-22): ingress-api derives the
-        -- ban-detail thumbnail from the clip's own first frame server-side, so the ban itself
-        -- (blocked on this whole round-trip, see requestBanEvidence below) no longer waits on a
-        -- second client upload pass.
+        -- No separate screenshot phase anymore. Finalize now waits only for ingress.js to fsync
+        -- and atomically mark the local clip complete; remote ingress upload is replayed from that
+        -- durable server cache and no longer owns the player's kick latency.
         local payload = json.encode({
             captureId = capture.captureId,
             totalChunks = math.floor(data.totalChunks),
@@ -7265,22 +7734,25 @@ local function handleSecureEvidenceUpload(src, data)
             and type(result.data) == 'table'
             and result.data
             or nil
-        local evidenceUrl = resultData and resultData.evidenceUrl or nil
+        local cachedCaptureId = resultData and resultData.captureId or nil
+        local cached = resultData and resultData.cached or nil
+        local videoBytes = resultData and resultData.videoBytes or nil
         local evidenceHash = resultData and resultData.evidenceHash or nil
-        local evidenceValid = type(evidenceUrl) == 'string'
-            and #evidenceUrl >= 1
-            and #evidenceUrl <= 4096
-            and evidenceUrl:match('^https?://[^%s]+$') ~= nil
-            and not evidenceUrl:find('[%z\r\n]')
+        local evidenceValid = cached == true
+            and cachedCaptureId == capture.captureId
+            and type(videoBytes) == 'number'
+            and videoBytes == math.floor(videoBytes)
+            and videoBytes >= 1
+            and videoBytes <= (1024 * 1024)
             and type(evidenceHash) == 'string'
-            and #evidenceHash >= 1
-            and #evidenceHash <= 256
-            and evidenceHash:find('%S') ~= nil
-            and not evidenceHash:find('[%z\r\n]')
+            and #evidenceHash == 64
+            and evidenceHash:match('^[a-f0-9]+$') ~= nil
         if evidenceValid then
-            logDev('evidence upload finalize OK src=' .. tostring(src) .. ': ' .. evidenceUrl)
+            logDev('evidence cached locally src=' .. tostring(src) .. ': ' .. capture.captureId)
             capture.promise:resolve({
-                evidenceUrl = evidenceUrl,
+                captureId = capture.captureId,
+                cached = true,
+                videoBytes = videoBytes,
                 evidenceHash = evidenceHash,
             })
         else

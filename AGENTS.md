@@ -554,6 +554,34 @@ KEINE Vertrauensgrenze – der Client kennt sein eigenes Token). Die Härtung si
   Qualität schon aktiv) bleibt die laufende Evidence-Session ungestört. Bei einem echten Wechsel
   hängt sich der Evidence-Recorder sofort um (`rotateEvidenceSegment()`), außer während eines
   laufenden Captures. Noch nicht live getestet.
+- **Offline-/Restart-fester Evidence-Spool (Stand 2026-07-30).** Die 2-KiB-Cfx-Chunks gehen nicht
+  mehr direkt an den externen Lizenz-WebSocket. `stuff/server/ingress.js` schreibt sie zuerst unter
+  `stuff/server/.evidence-spool/<captureId>/clip.webm.part`, hält höchstens vier aktive Captures,
+  `fsync`t den fertigen Clip und markiert ihn über ein byte-genau verifiziertes `complete.json`
+  lokal als fertig. `server.lua`s bestehende A/B-Ban-Spool persistiert `evidenceCaptureId` bereits
+  vor dem Client-Request. Deshalb läuft die Aufnahme auch bei getrenntem Ingress weiter und der
+  isolierte Spieler kann nach der **lokalen** Durable-Grenze gekickt werden; Player-Drop oder ein
+  FXServer-/Resource-Neustart verliert einen bereits finalisierten Clip nicht.
+  Beim nächsten verbundenen Queue-Flush sendet `wailsEvidenceUploadCached` den validierten Clip als
+  eine bestätigte `evidenceUpload`-Nachricht (max. 1 MiB roh, max. 2-MiB-WS-Frame) statt bis zu 514
+  Remote-Nachrichten. Ingress-API schreibt Clip+Manifest erst in ein Staging-Verzeichnis und benennt
+  dieses atomar um. Ein Retry derselben `(licenseId,captureId)` liefert nur bei identischem
+  Clip-Hash und identischen unveränderlichen Metadaten dieselbe URL/Hash zurück; jede Abweichung ist
+  `evidence_conflict` und überschreibt nichts. Erst nachdem URL/Hash wieder in der verifizierten
+  Ban-Spool stehen, darf die lokale Kopie gelöscht werden. Grenzen: 205 lokale Einträge/256 MiB,
+  unvollständige Orphans 15 Minuten, fertige nicht referenzierte Orphans 7 Tage; Dateien werden auf
+  unterstützten Plattformen mit privaten Modi angelegt. Ein record-weites Owner-Fence hält Live-
+  Capture, Cache-Upload und Ban-ACK zusammen: ein paralleler Reconnect-Flush überspringt diesen
+  Record, arbeitet aber andere Bans weiter ab. `ingress.js` dedupliziert zusätzlich parallele
+  Uploads derselben Capture-ID; aktive/unvollständige Captures und lokale I/O-Fehler bleiben
+  retrybar und werden nicht als fehlende Evidence gelöscht.
+  Gleichzeitig ist der deterministische alte Disconnect behoben: requestId-lose Legacy-
+  `evidenceStart`/`evidenceChunk`-Frames erhalten vom Panel weder ACK noch Error, weil ingress.js ein
+  unkorreliertes `*:ack` zu Recht als Protokollfehler behandelt. Ein `evidenceUpload` hat dagegen
+  zwingend eine Request-ID und genau einen validierten Final-ACK. Qualitätswechsel des gemeinsamen
+  Multistream-Captures werden während einer Evidence-Aufnahme bis zu deren `finally` verschoben,
+  damit kein Track mitten im Post-Roll beendet wird. Source-/Panel-Tests sind Pflicht; ein echter
+  FXServer+Cloudflare-Reconnect-Test bleibt zusätzlich notwendig.
 - **Kein allgemeines Evidence-/Validator-Gate vor Gameplay-Reports.** Ein bekannter, aktivierter
   Detection-Typ mit gültigem Token läuft direkt in `reportAndBanPlayer`. Der am 2026-07-22
   zurückgerollte Versuch mit einer leeren `Wails.DetectionValidators`-Registry unterdrückte sonst

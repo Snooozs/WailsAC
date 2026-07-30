@@ -79,6 +79,11 @@ assert.match(buildScript, /"process\.env\.WS_NO_BUFFER_UTIL": "true"/);
 assert.match(buildScript, /"process\.env\.WS_NO_UTF_8_VALIDATE": "true"/);
 assert.match(buildScript, /Unsigned external server runtime dependency remained/);
 assert.doesNotMatch(buildScript, /fs\.cpSync\(WS_PACKAGE_DIR/);
+assert.match(buildScript, /path\.join\("stuff", "server", "\.evidence-spool"\)/);
+assert.match(
+  buildScript,
+  /relativePath === runtimeDirectory[\s\S]*relativePath\.startsWith\(`\$\{runtimeDirectory\}\$\{path\.sep\}`\)/,
+);
 
 // Exercise the exact Lua updater implementation with an in-memory SaveResourceFile/
 // LoadResourceFile pair. This proves staging failure leaves active bytes untouched and an
@@ -344,6 +349,7 @@ for (const relativePath of [
   "stuff/server/.offline-ban-spool.a.json",
   "stuff/server/.offline-ban-spool.b.json",
   "stuff/server/.offline-ban-spool.fault",
+  "stuff/server/.evidence-spool",
 ]) {
   assert.equal(fs.existsSync(path.join(distRoot, relativePath)), false);
 }

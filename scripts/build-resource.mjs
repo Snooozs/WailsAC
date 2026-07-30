@@ -59,10 +59,16 @@ const RUNTIME_STATE_RELS = new Set([
   path.normalize(path.join("stuff", "server", ".offline-ban-spool.b.json")),
   path.normalize(path.join("stuff", "server", ".offline-ban-spool.fault")),
 ]);
+const RUNTIME_STATE_DIR_RELS = [
+  path.normalize(path.join("stuff", "server", ".evidence-spool")),
+];
 
 function shouldCopyResourceEntry(sourcePath) {
   const relativePath = path.normalize(path.relative(SRC_DIR, sourcePath));
   return !RUNTIME_STATE_RELS.has(relativePath)
+    && !RUNTIME_STATE_DIR_RELS.some((runtimeDirectory) =>
+      relativePath === runtimeDirectory
+      || relativePath.startsWith(`${runtimeDirectory}${path.sep}`))
     && !relativePath.endsWith(".wails-update-stage");
 }
 
@@ -237,8 +243,8 @@ async function main() {
 
   fs.rmSync(OUT_DIR, { recursive: true, force: true });
   fs.mkdirSync(path.dirname(OUT_DIR), { recursive: true });
-  // Runtime ban-spool state belongs to one concrete FXServer installation. Never bake a local
-  // pending-ban queue or its fail-closed fault marker into a distributable resource bundle.
+  // Runtime ban/evidence spool state belongs to one concrete FXServer installation. Never bake a
+  // pending-ban queue, fault marker or raw player video into a distributable resource bundle.
   fs.cpSync(SRC_DIR, OUT_DIR, { recursive: true, filter: shouldCopyResourceEntry });
   // The WebSocket implementation must execute before Lua can ask the Panel for an integrity
   // verdict. Therefore it cannot remain a separately mutable node_modules tree. Embed the exact

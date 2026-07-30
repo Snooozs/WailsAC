@@ -369,6 +369,7 @@
       sessionId: active.id,
       eventName: active.c2sLanes[laneIndex],
       frameJson,
+      delivery: data.delivery === 'latent' ? 'latent' : 'reliable',
     });
   }
 
@@ -584,7 +585,7 @@
     gameplayProofEnabled = enabled === true;
     if (gameplayProofEnabled) {
       startEvidenceRecorder().catch((error) => {
-        console.error('[Wails] failed to start evidence recorder:', error);
+        evidenceLog('failed to start evidence recorder', error);
       });
     } else {
       stopEvidenceRecorder();
@@ -755,6 +756,9 @@
   let captureHeight = NORMAL_CAPTURE_HEIGHT;
   let captureFps = NORMAL_CAPTURE_FPS;
   let captureBoosted = false;
+  // Quality changes rebuild the shared canvas/stream. Keep the last requested state while an
+  // evidence capture owns the current recorder segment, then apply it after that clip is complete.
+  let pendingCaptureBoosted = null;
   let captureCanvas = null;
   let gameView = null;
   let mediaStream = null;
@@ -949,6 +953,13 @@
   const EVIDENCE_BUFFER_MS = 3_000;
   const EVIDENCE_POST_ROLL_MS = 2_000;
   const EVIDENCE_SLICE_MS = 500;
+  // Evidence has its own downscaled track. FiveM CEF produced ~4.4Mbps from the shared 720p/1080p
+  // spectator stream even with videoBitsPerSecond=400000, making a fresh two-second clip exceed the
+  // complete 1MiB spool contract. Downscaling before MediaRecorder bounds both encoder work and
+  // output size without degrading the staff-facing live stream.
+  const EVIDENCE_CAPTURE_WIDTH = 640;
+  const EVIDENCE_CAPTURE_HEIGHT = 360;
+  const EVIDENCE_CAPTURE_FPS = 10;
   const EVIDENCE_VIDEO_BITS_PER_SECOND = 400_000;
   // Must stay small even after base64 inflates it (~4/3x) plus the JSON envelope + session token
   // riding along in the same TriggerServerEvent call (see client.lua's evidence_upload relay) -
@@ -966,14 +977,29 @@
   // again, then wrapped in {v,sid,e,q,l,i,c}), pushing the real wire frame back close to/over the
   // same ceiling the 2026-07-18 fix was tuned against - and no test here ever sends a real frame
   // over actual FXServer networking, so this regressed silently exactly like the first time.
-  // 2KB raw leaves comparable margin AFTER the v2 envelope instead of before it.
-  const EVIDENCE_UPLOAD_CHUNK_BYTES = 2 * 1024;
+  // Evidence now uses Cfx's metered latent-event carrier instead of the normal reliable-event
+  // queue. A 64KiB raw chunk becomes ~117KiB after both base64/encryption envelopes, still below
+  // Secure Transport's 192KiB frame cap and small enough to keep one acknowledged transfer in
+  // flight without approaching the reliable-event overflow path at all.
+  const EVIDENCE_UPLOAD_CHUNK_BYTES = 64 * 1024;
   // Five seconds at 400kbps is roughly 250KB. One MiB leaves ample codec/container margin while
   // keeping the worst-case 2KB upload at 512 sequential, backpressured frames; the former 8MiB
   // ceiling implied 4096 frames and could not finish inside the server's 25s capture deadline.
   const EVIDENCE_MAX_UPLOAD_BYTES = 1 * 1024 * 1024;
+  // MediaRecorder's bitrate option is only a hint in CEF. A live client produced a 1.32MiB
+  // five-second clip despite the 400kbps request. If the current self-contained WebM segment is
+  // already larger than this at capture time, restart the recorder before opening the upload.
+  // That deliberately trades some pre-roll for a valid clip that stays inside the hard 1MiB
+  // transport/spool contract. Raw WebM chunks cannot be trimmed without corrupting the stream.
+  const EVIDENCE_PREROLL_BYTE_BUDGET = 384 * 1024;
+  const EVIDENCE_STREAM_POLL_MS = 25;
+  // Keep the proven-safe 2KiB wire frame, but replace the old blind 20ms delay after every frame
+  // with real FXServer disk-cache acknowledgements every small window.
+  const EVIDENCE_ACK_WINDOW_CHUNKS = 1;
+  const EVIDENCE_SERVER_ACK_TIMEOUT_MS = 10_000;
   const EVIDENCE_SEND_RECEIPT_TIMEOUT_MS = 10_000;
   const evidenceSendReceipts = new Map();
+  const evidenceServerAckStates = new Map();
 
   window.addEventListener('wails:secure-transport-send-complete', (event) => {
     const detail = event && event.detail;
@@ -1018,7 +1044,71 @@
     };
   }
 
+  function acceptEvidenceServerAck(captureId, nextChunk) {
+    if (
+      typeof captureId !== 'string'
+      || !Number.isInteger(nextChunk)
+      || nextChunk < 1
+      || nextChunk > (EVIDENCE_MAX_UPLOAD_BYTES / EVIDENCE_UPLOAD_CHUNK_BYTES)
+    ) {
+      return;
+    }
+    let state = evidenceServerAckStates.get(captureId);
+    if (!state) {
+      state = { highest: 0, waiters: [] };
+      evidenceServerAckStates.set(captureId, state);
+    }
+    if (nextChunk <= state.highest) return;
+    state.highest = nextChunk;
+    const pending = [];
+    for (const waiter of state.waiters) {
+      if (state.highest >= waiter.target) {
+        clearTimeout(waiter.timeoutId);
+        waiter.resolve();
+      } else {
+        pending.push(waiter);
+      }
+    }
+    state.waiters = pending;
+  }
+
+  function waitForEvidenceServerAck(captureId, target) {
+    let state = evidenceServerAckStates.get(captureId);
+    if (!state) {
+      state = { highest: 0, waiters: [] };
+      evidenceServerAckStates.set(captureId, state);
+    }
+    if (state.highest >= target) return Promise.resolve();
+    return new Promise((resolve, reject) => {
+      const waiter = {
+        target,
+        resolve,
+        reject,
+        timeoutId: setTimeout(() => {
+          const current = evidenceServerAckStates.get(captureId);
+          if (current) current.waiters = current.waiters.filter((entry) => entry !== waiter);
+          reject(new Error('evidence_server_ack_timeout'));
+        }, EVIDENCE_SERVER_ACK_TIMEOUT_MS),
+      };
+      state.waiters.push(waiter);
+    });
+  }
+
+  function clearEvidenceServerAckState(captureId) {
+    const state = evidenceServerAckStates.get(captureId);
+    evidenceServerAckStates.delete(captureId);
+    if (!state) return;
+    for (const waiter of state.waiters) {
+      clearTimeout(waiter.timeoutId);
+      waiter.reject(new Error('evidence_server_ack_cancelled'));
+    }
+  }
+
   let evidenceRecorder = null;
+  let evidenceCanvas = null;
+  let evidenceCanvasContext = null;
+  let evidenceMediaStream = null;
+  let evidenceRenderTimer = null;
   let evidenceMimeType = 'video/webm';
   // Chunks belonging ONLY to the current recorder segment, in emission order - never a mix of two
   // different MediaRecorder instances. WebM/MediaRecorder chunks can't be spliced across instances:
@@ -1050,6 +1140,63 @@
     return candidates.find((type) => window.MediaRecorder && MediaRecorder.isTypeSupported(type)) || '';
   }
 
+  async function ensureEvidenceMediaStream() {
+    await ensureCapturing();
+    const existingTrack = evidenceMediaStream && evidenceMediaStream.getVideoTracks()[0];
+    if (existingTrack && existingTrack.readyState === 'live') return evidenceMediaStream;
+
+    if (evidenceRenderTimer) {
+      clearInterval(evidenceRenderTimer);
+      evidenceRenderTimer = null;
+    }
+    if (evidenceMediaStream) {
+      evidenceMediaStream.getTracks().forEach((track) => track.stop());
+      evidenceMediaStream = null;
+    }
+
+    evidenceCanvas = document.createElement('canvas');
+    evidenceCanvas.width = EVIDENCE_CAPTURE_WIDTH;
+    evidenceCanvas.height = EVIDENCE_CAPTURE_HEIGHT;
+    evidenceCanvasContext = evidenceCanvas.getContext('2d', {
+      alpha: false,
+      desynchronized: true,
+    });
+    if (!evidenceCanvasContext) throw new Error('evidence_canvas_unavailable');
+
+    const drawEvidenceFrame = () => {
+      if (!captureCanvas || !evidenceCanvasContext) return;
+      try {
+        evidenceCanvasContext.drawImage(
+          captureCanvas,
+          0,
+          0,
+          EVIDENCE_CAPTURE_WIDTH,
+          EVIDENCE_CAPTURE_HEIGHT,
+        );
+      } catch {}
+    };
+    drawEvidenceFrame();
+    evidenceRenderTimer = setInterval(drawEvidenceFrame, Math.floor(1000 / EVIDENCE_CAPTURE_FPS));
+    evidenceMediaStream = evidenceCanvas.captureStream(EVIDENCE_CAPTURE_FPS);
+    return evidenceMediaStream;
+  }
+
+  function stopEvidenceMediaStream() {
+    if (evidenceRenderTimer) {
+      clearInterval(evidenceRenderTimer);
+      evidenceRenderTimer = null;
+    }
+    if (evidenceMediaStream) {
+      evidenceMediaStream.getTracks().forEach((track) => track.stop());
+      evidenceMediaStream = null;
+    }
+    evidenceCanvasContext = null;
+    if (evidenceCanvas) {
+      evidenceCanvas.remove();
+      evidenceCanvas = null;
+    }
+  }
+
   function createEvidenceRecorderInstance(stream) {
     if (!gameplayProofEnabled) return;
     evidenceSegmentChunks = [];
@@ -1063,21 +1210,58 @@
       if (!event.data || event.data.size === 0) return;
       evidenceSegmentChunks.push(event.data);
     };
-    evidenceRecorder.onerror = (event) => console.error('[Wails] evidence recorder error:', event.error || event);
+    evidenceRecorder.onerror = (event) => evidenceLog(
+      'evidence recorder error',
+      event.error || event,
+    );
     evidenceRecorder.start(EVIDENCE_SLICE_MS);
   }
 
   // Stops the current segment's recorder (if any) and starts a fresh one on the same stream, once
   // the old one has actually finished flushing - never called while evidenceCaptureActive.
   function rotateEvidenceSegment() {
-    if (!gameplayProofEnabled || !mediaStream) return;
+    if (!gameplayProofEnabled || !evidenceMediaStream) return;
     if (!evidenceRecorder || evidenceRecorder.state === 'inactive') {
-      createEvidenceRecorderInstance(mediaStream);
+      createEvidenceRecorderInstance(evidenceMediaStream);
       return;
     }
     const finished = evidenceRecorder;
-    finished.onstop = () => createEvidenceRecorderInstance(mediaStream);
+    finished.onstop = () => createEvidenceRecorderInstance(evidenceMediaStream);
     finished.stop();
+  }
+
+  function evidenceSegmentByteLength() {
+    return evidenceSegmentChunks.reduce((total, chunk) => total + (chunk ? chunk.size : 0), 0);
+  }
+
+  // Capture-only rotation with a completion signal. The normal timer can fire-and-forget, but a
+  // budget reset must not send `begin` until the new recorder instance (and therefore a new valid
+  // WebM header) exists.
+  function resetEvidenceSegmentForCapture() {
+    if (!gameplayProofEnabled || !evidenceMediaStream) {
+      return Promise.reject(new Error('evidence_recorder_unavailable'));
+    }
+    if (!evidenceRecorder || evidenceRecorder.state === 'inactive') {
+      createEvidenceRecorderInstance(evidenceMediaStream);
+      return Promise.resolve();
+    }
+
+    const finished = evidenceRecorder;
+    return new Promise((resolve, reject) => {
+      finished.onstop = () => {
+        try {
+          createEvidenceRecorderInstance(evidenceMediaStream);
+          resolve();
+        } catch (error) {
+          reject(error);
+        }
+      };
+      try {
+        finished.stop();
+      } catch (error) {
+        reject(error);
+      }
+    });
   }
 
   function scheduleEvidenceRotation() {
@@ -1104,6 +1288,7 @@
         recorder.stop();
       } catch {}
     }
+    stopEvidenceMediaStream();
     if (!evidenceCaptureActive) stopCapturingIfIdle();
   }
 
@@ -1111,30 +1296,22 @@
     if (!gameplayProofEnabled) return;
     if (evidenceRecorder && evidenceRecorder.state !== 'inactive') return;
     if (!window.MediaRecorder) {
-      console.warn('[Wails] MediaRecorder is unavailable; evidence capture is disabled');
+      evidenceLog('MediaRecorder is unavailable; evidence capture is disabled');
       return;
     }
 
-    const stream = await ensureCapturing();
+    const stream = await ensureEvidenceMediaStream();
     if (!gameplayProofEnabled) {
       stopCapturingIfIdle();
       return;
     }
     createEvidenceRecorderInstance(stream);
     scheduleEvidenceRotation();
-    log('evidence ring buffer started:', captureWidth + 'x' + captureHeight, captureFps + 'fps');
-  }
-
-  function blobToBase64(blob) {
-    return new Promise((resolve, reject) => {
-      const reader = new FileReader();
-      reader.onerror = () => reject(reader.error || new Error('file_read_failed'));
-      reader.onload = () => {
-        const dataUrl = String(reader.result || '');
-        resolve(dataUrl.slice(dataUrl.indexOf(',') + 1));
-      };
-      reader.readAsDataURL(blob);
-    });
+    log(
+      'evidence ring buffer started:',
+      EVIDENCE_CAPTURE_WIDTH + 'x' + EVIDENCE_CAPTURE_HEIGHT,
+      EVIDENCE_CAPTURE_FPS + 'fps',
+    );
   }
 
   function flushEvidenceRecorder() {
@@ -1159,8 +1336,10 @@
     });
   }
 
-  async function postEvidenceUpload(data) {
-    if (!gameplayProofEnabled) throw new Error('gameplay_proof_disabled');
+  async function postEvidenceUpload(data, options = {}) {
+    if (!gameplayProofEnabled && options.allowWhenDisabled !== true) {
+      throw new Error('gameplay_proof_disabled');
+    }
     const receipt = createEvidenceSendReceipt();
     try {
       const callbackResult = fetch(`https://${GetParentResourceName()}/evidence_upload`, {
@@ -1188,42 +1367,159 @@
     }
   }
 
-  async function uploadEvidenceBlob(captureId, blob) {
-    const expectedChunks = Math.ceil(blob.size / EVIDENCE_UPLOAD_CHUNK_BYTES);
-    let chunkIndex = 0;
-    for (let offset = 0; offset < blob.size; offset += EVIDENCE_UPLOAD_CHUNK_BYTES) {
-      if (!gameplayProofEnabled) throw new Error('gameplay_proof_disabled');
-      const part = blob.slice(offset, Math.min(offset + EVIDENCE_UPLOAD_CHUNK_BYTES, blob.size));
-      const chunkBase64 = await blobToBase64(part);
-      evidenceLog('sending chunk', chunkIndex, 'of', expectedChunks, 'base64Len=' + chunkBase64.length);
-      await postEvidenceUpload({
-        captureId,
-        phase: 'chunk',
-        chunkIndex,
-        chunkBase64,
-      });
-      chunkIndex += 1;
-      await sleep(EVIDENCE_CHUNK_PACING_MS);
+  function evidenceFailureCode(error) {
+    const message = error && error.message ? error.message : String(error || '');
+    if (message === 'evidence_clip_size_0') return 'clip_empty';
+    if (message.startsWith('evidence_clip_size_')) return 'clip_too_large';
+    if (message === 'gameplay_proof_disabled') return 'gameplay_proof_disabled';
+    if (message.includes('recorder') || message.includes('MediaRecorder')) {
+      return 'recorder_unavailable';
     }
-    return chunkIndex;
+    if (
+      message.includes('evidence_upload_')
+      || message.includes('secure_transport_')
+      || message.includes('send_receipt_')
+    ) {
+      return 'transport_failed';
+    }
+    return 'capture_failed';
   }
 
-  // Diagnostic only (temporary): logs land in the F8 client console since this NUI's
-  // console.log is CEF-backed. Lets us see exactly which chunk index was in flight when a kick
-  // happens, instead of guessing at FXServer's reliable-event size ceiling blind a third time.
+  async function reportEvidenceFailure(captureId, error) {
+    const failureCode = evidenceFailureCode(error);
+    await postEvidenceUpload(
+      {
+        captureId,
+        phase: 'abort',
+        failureCode,
+      },
+      { allowWhenDisabled: true },
+    );
+    evidenceLog('server notified of capture abort', captureId, failureCode);
+  }
+
+  function evidenceBytesToBase64(bytes) {
+    let binary = '';
+    const batchSize = 0x8000;
+    for (let offset = 0; offset < bytes.length; offset += batchSize) {
+      binary += String.fromCharCode.apply(
+        null,
+        bytes.subarray(offset, Math.min(offset + batchSize, bytes.length)),
+      );
+    }
+    return btoa(binary);
+  }
+
+  // Evidence diagnostics are deliberately routed into the authenticated player dev-log stream.
+  // Never use console.* here: CEF mirrors it into the player's F8 console and leaks upload timing,
+  // chunk sizes and failure detail. Keep progress bounded even for the legacy 512-chunk path.
   const EVIDENCE_DEBUG = true;
+  const EVIDENCE_CHUNK_LOG_INTERVAL = 64;
   function evidenceLog(...args) {
-    if (EVIDENCE_DEBUG) console.log('[Wails][evidence]', ...args);
+    if (!EVIDENCE_DEBUG) return;
+    const message = args.map((value) => {
+      if (value && typeof value.message === 'string') return value.message;
+      if (typeof value === 'string') return value;
+      try {
+        const serialized = JSON.stringify(value);
+        if (typeof serialized === 'string') return serialized;
+      } catch {}
+      try {
+        return String(value);
+      } catch {
+        return '[unprintable]';
+      }
+    }).join(' ').replace(/[\u0000\r\n]/g, ' ').slice(0, 480);
+    if (!message) return;
+    fetch(`https://${GetParentResourceName()}/evidence_dev_log`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json; charset=UTF-8' },
+      body: JSON.stringify({
+        browserCapability: webrtcBrowserCapability,
+        message,
+      }),
+    }).catch(() => {});
   }
 
-  // Small pacing gap between chunk sends: postEvidenceUpload's fetch resolves as soon as
-  // client.lua's NUI callback fires its ack (immediate, not a real network round-trip
-  // confirmation), so a tight for-loop can queue many TriggerServerEvent calls faster than
-  // FXServer flushes them - if the overflow check is on cumulative reliable-event bytes per tick
-  // rather than strictly per-event, shrinking chunk size alone (the first fix attempt) wouldn't
-  // help since it just replaced fewer-large-events with more-small-events fired just as fast.
-  // This spaces sends out so each has time to actually clear before the next is queued.
-  const EVIDENCE_CHUNK_PACING_MS = 20;
+  function createEvidenceStreamUploader(captureId) {
+    let carry = new Uint8Array(0);
+    let chunkIndex = 0;
+    let videoBytes = 0;
+
+    const sendChunk = async (bytes) => {
+      if (!gameplayProofEnabled) throw new Error('gameplay_proof_disabled');
+      const chunkBase64 = evidenceBytesToBase64(bytes);
+      const chunkNumber = chunkIndex + 1;
+      if (chunkNumber === 1 || chunkNumber % EVIDENCE_CHUNK_LOG_INTERVAL === 0) {
+        evidenceLog('sending streaming chunk', chunkNumber, 'base64Len=' + chunkBase64.length);
+      }
+      try {
+        await postEvidenceUpload({
+          captureId,
+          phase: 'chunk',
+          chunkIndex,
+          chunkBase64,
+        });
+      } catch (error) {
+        evidenceLog(
+          'streaming chunk failed',
+          chunkNumber,
+          error && error.message ? error.message : String(error),
+        );
+        throw error;
+      }
+      chunkIndex += 1;
+      if (chunkIndex % EVIDENCE_ACK_WINDOW_CHUNKS === 0) {
+        await waitForEvidenceServerAck(captureId, chunkIndex);
+      }
+    };
+
+    return {
+      async append(blob) {
+        const incoming = new Uint8Array(await blob.arrayBuffer());
+        if (videoBytes + incoming.byteLength > EVIDENCE_MAX_UPLOAD_BYTES) {
+          const oversizedBytes = videoBytes + incoming.byteLength;
+          incoming.fill(0);
+          throw new Error('evidence_clip_size_' + oversizedBytes);
+        }
+        videoBytes += incoming.byteLength;
+
+        let combined = incoming;
+        if (carry.byteLength > 0) {
+          combined = new Uint8Array(carry.byteLength + incoming.byteLength);
+          combined.set(carry, 0);
+          combined.set(incoming, carry.byteLength);
+          carry.fill(0);
+          incoming.fill(0);
+        }
+
+        const fullBytes = Math.floor(combined.byteLength / EVIDENCE_UPLOAD_CHUNK_BYTES)
+          * EVIDENCE_UPLOAD_CHUNK_BYTES;
+        try {
+          for (let offset = 0; offset < fullBytes; offset += EVIDENCE_UPLOAD_CHUNK_BYTES) {
+            await sendChunk(combined.subarray(offset, offset + EVIDENCE_UPLOAD_CHUNK_BYTES));
+          }
+          carry = combined.slice(fullBytes);
+        } finally {
+          combined.fill(0);
+        }
+      },
+
+      async finalize() {
+        if (videoBytes === 0) throw new Error('evidence_clip_size_0');
+        if (carry.byteLength > 0) {
+          const finalChunk = carry;
+          carry = new Uint8Array(0);
+          try {
+            await sendChunk(finalChunk);
+          } finally {
+            finalChunk.fill(0);
+          }
+        }
+        return { totalChunks: chunkIndex, videoBytes };
+      },
+    };
+  }
 
   async function uploadEvidence(captureId) {
     if (!gameplayProofEnabled) return;
@@ -1232,40 +1528,91 @@
     // evidenceSegmentChunks below always refers to one single, self-contained recorder instance
     // from its own start through the end of the post-roll wait - never spliced with another.
     evidenceCaptureActive = true;
+    let postRollPromise = null;
     try {
-      await sleep(EVIDENCE_POST_ROLL_MS);
       await flushEvidenceRecorder();
-
-      const videoBlob = new Blob(evidenceSegmentChunks, { type: evidenceMimeType });
-      if (!gameplayProofEnabled) return;
-      if (videoBlob.size === 0 || videoBlob.size > EVIDENCE_MAX_UPLOAD_BYTES) {
-        throw new Error('evidence_clip_size_' + videoBlob.size);
+      const bufferedBytes = evidenceSegmentByteLength();
+      if (bufferedBytes > EVIDENCE_PREROLL_BYTE_BUDGET) {
+        evidenceLog(
+          'pre-roll exceeded byte budget; starting a fresh valid segment',
+          captureId,
+          'bufferedBytes=' + bufferedBytes,
+        );
+        await resetEvidenceSegmentForCapture();
       }
 
-      // No separate screenshot capture/upload anymore (removed 2026-07-22): ingress-api derives
-      // the ban-detail thumbnail from this same clip's own first frame server-side, so the ban
-      // itself - which server.lua's requestBanEvidence blocks on this whole round-trip finishing -
-      // no longer waits on a second upload pass for it.
-      evidenceLog('starting upload', captureId, 'videoBytes=' + videoBlob.size);
-
+      // Open the local FXServer spool immediately. MediaRecorder is still producing the two-second
+      // post-roll while the already-buffered, self-contained WebM bytes are sent. No external
+      // ingress connection is involved in begin/chunk/finalize.
+      let postRollComplete = false;
+      postRollPromise = (async () => {
+        await sleep(EVIDENCE_POST_ROLL_MS);
+        await flushEvidenceRecorder();
+        postRollComplete = true;
+      })();
       await postEvidenceUpload({ captureId, phase: 'begin', mimeType: evidenceMimeType });
-      evidenceLog('begin phase sent ok');
 
-      const totalChunks = await uploadEvidenceBlob(captureId, videoBlob);
-      evidenceLog('sending finalize', 'videoChunks=' + totalChunks);
+      const uploader = createEvidenceStreamUploader(captureId);
+      let segmentChunkIndex = 0;
+      while (!postRollComplete || segmentChunkIndex < evidenceSegmentChunks.length) {
+        while (segmentChunkIndex < evidenceSegmentChunks.length) {
+          const recorderChunk = evidenceSegmentChunks[segmentChunkIndex];
+          segmentChunkIndex += 1;
+          await uploader.append(recorderChunk);
+        }
+        if (!postRollComplete) {
+          await Promise.race([postRollPromise, sleep(EVIDENCE_STREAM_POLL_MS)]);
+        }
+      }
+      await postRollPromise;
+      const completed = await uploader.finalize();
       await postEvidenceUpload({
         captureId,
         phase: 'finalize',
-        totalChunks,
+        totalChunks: completed.totalChunks,
         mimeType: evidenceMimeType,
       });
+      evidenceLog(
+        'server cache completed',
+        captureId,
+        'videoBytes=' + completed.videoBytes,
+        'videoChunks=' + completed.totalChunks,
+      );
+    } catch (error) {
+      // Do not rotate the recorder while the post-roll task can still call flushEvidenceRecorder()
+      // against it. This wait is bounded by EVIDENCE_POST_ROLL_MS and keeps segment ownership sound.
+      if (postRollPromise) {
+        try {
+          await postRollPromise;
+        } catch {}
+      }
+      throw error;
     } finally {
+      const deferredCaptureBoosted = pendingCaptureBoosted;
+      pendingCaptureBoosted = null;
       evidenceCaptureActive = false;
+      if (deferredCaptureBoosted !== null) {
+        try {
+          await applyCaptureQualityNow(deferredCaptureBoosted);
+        } catch (error) {
+          evidenceLog('failed to apply deferred capture quality', error);
+        }
+      }
       // This segment just got used (and may now be well past EVIDENCE_BUFFER_MS long, since
       // rotation was frozen for the whole capture) - rotate immediately so the next capture starts
       // from a fresh, short segment instead of an already-stale, oversized one.
-      if (gameplayProofEnabled) rotateEvidenceSegment();
-      else stopEvidenceRecorder();
+      if (gameplayProofEnabled) {
+        if (evidenceMediaStream) {
+          rotateEvidenceSegment();
+        } else {
+          stopEvidenceRecorder();
+          startEvidenceRecorder().catch((error) => {
+            evidenceLog('failed to restore evidence recorder', error);
+          });
+        }
+      } else {
+        stopEvidenceRecorder();
+      }
     }
   }
 
@@ -1281,9 +1628,21 @@
     }
     evidenceCaptureId = captureId;
     const operation = uploadEvidence(captureId)
-      .then(() => log('evidence capture uploaded:', captureId))
-      .catch((err) => console.error('[Wails] evidence capture failed:', err));
+      .then(() => log('evidence capture transfer finished:', captureId))
+      .catch(async (err) => {
+        evidenceLog('upload failed', captureId, err && err.message ? err.message : String(err));
+        try {
+          await reportEvidenceFailure(captureId, err);
+        } catch (abortError) {
+          evidenceLog(
+            'failed to notify server of capture abort',
+            captureId,
+            abortError && abortError.message ? abortError.message : String(abortError),
+          );
+        }
+      });
     evidenceCaptureInFlight = operation.finally(() => {
+      clearEvidenceServerAckState(captureId);
       if (evidenceCaptureInFlight) {
         evidenceCaptureInFlight = null;
         evidenceCaptureId = null;
@@ -1320,27 +1679,37 @@
     lastHealthCheckOk = false;
   }
 
-  /** Switches between the always-on baseline quality and the boosted quality used while at least
-   * one multistream viewer is watching. A no-op if already at the requested quality (so a second
-   * viewer connecting while already boosted doesn't needlessly rebuild capture or interrupt the
-   * evidence recorder's current segment). Otherwise tears down and rebuilds the whole capture at
-   * the new resolution/fps, then immediately moves the evidence recorder onto the fresh stream
-   * (its previous stream/track just got stopped by the teardown) rather than leaving it silently
-   * idle until the next scheduled rotation - never while a capture is actively mid-upload.
-   */
-  async function setCaptureQuality(boosted) {
-    if (captureBoosted === boosted) return ensureCapturing();
+  async function applyCaptureQualityNow(boosted) {
+    const requestedBoosted = boosted === true;
+    if (captureBoosted === requestedBoosted) {
+      return { stream: await ensureCapturing(), changed: false };
+    }
 
-    captureBoosted = boosted;
-    captureWidth = boosted ? BOOSTED_CAPTURE_WIDTH : NORMAL_CAPTURE_WIDTH;
-    captureHeight = boosted ? BOOSTED_CAPTURE_HEIGHT : NORMAL_CAPTURE_HEIGHT;
-    captureFps = boosted ? BOOSTED_CAPTURE_FPS : NORMAL_CAPTURE_FPS;
-    log('capture quality ->', boosted ? '1080p45fps (boosted, viewer watching)' : '720p15fps (normal baseline)');
-
+    captureBoosted = requestedBoosted;
+    captureWidth = requestedBoosted ? BOOSTED_CAPTURE_WIDTH : NORMAL_CAPTURE_WIDTH;
+    captureHeight = requestedBoosted ? BOOSTED_CAPTURE_HEIGHT : NORMAL_CAPTURE_HEIGHT;
+    captureFps = requestedBoosted ? BOOSTED_CAPTURE_FPS : NORMAL_CAPTURE_FPS;
+    log('capture quality ->', requestedBoosted ? '1080p45fps (boosted, viewer watching)' : '720p15fps (normal baseline)');
     teardownCapture();
     const stream = await ensureCapturing();
-    if (!evidenceCaptureActive) rotateEvidenceSegment();
-    return stream;
+    return { stream, changed: true };
+  }
+
+  /** Switches between the always-on baseline quality and the boosted quality used while at least
+   * one multistream viewer is watching. Rebuilding the stream during an evidence upload would stop
+   * that recorder's track and truncate its post-roll. Such requests therefore collapse into one
+   * last desired state, which uploadEvidence's finally block applies after releasing the segment.
+   */
+  async function setCaptureQuality(boosted) {
+    const requestedBoosted = boosted === true;
+    if (evidenceCaptureActive) {
+      pendingCaptureBoosted = requestedBoosted;
+      return ensureCapturing();
+    }
+
+    const result = await applyCaptureQualityNow(requestedBoosted);
+    if (result.changed) rotateEvidenceSegment();
+    return result.stream;
   }
 
   function stopCapturingIfIdle() {
@@ -1623,6 +1992,9 @@
         break;
       case 'capture_evidence':
         captureEvidence(data.captureId);
+        break;
+      case 'evidence_upload_ack':
+        acceptEvidenceServerAck(data.captureId, data.nextChunk);
         break;
       case 'gameplay_proof_config':
         if (typeof data.enabled === 'boolean') {

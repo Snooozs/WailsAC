@@ -1,7 +1,9 @@
 #!/usr/bin/env node
 
 import assert from "node:assert/strict";
+import crypto from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import luaparse from "luaparse";
@@ -214,6 +216,11 @@ assert.match(ingressPolicy, /gameplayProofEnabled: true/);
 assert.match(ingressPolicy, /toLicensePolicySnapshot\(license\)/);
 assert.match(ingressAuth, /const policy = toLicensePolicySnapshot\(license\)/);
 assert.match(ingressAuth, /\.\.\.policy/);
+assert.match(
+  ingressAuth,
+  /res\.setHeader\("X-Wails-Evidence-Upload", "one-shot-v1"\)[\s\S]*res\.json\(/,
+  "one-shot evidence support must be advertised outside the strict legacy auth JSON schema",
+);
 assert.match(ingressSessionToken, /Pick<Redis, "eval">/);
 assert.match(ingressSessionToken, /const SESSION_TOKEN_PATTERN = \/\^\[a-f0-9\]\{64\}\$\//);
 assert.match(
@@ -331,10 +338,12 @@ assert.match(
   invalidEnvelopeBlock,
   /parsedMessage\.error === "invalid_json"[\s\S]*await blacklistLicense\(/,
 );
-assert.match(
+assert.doesNotMatch(
   invalidEnvelopeBlock,
-  /ws\.send\(JSON\.stringify\(\{ type: "error", error: parsedMessage\.error \}\)\)[\s\S]*ws\.close\(1008, "invalid_message_envelope"\)/,
+  /ws\.send\(/,
+  "a malformed/requestId-less client frame must be closed, not answered with an uncorrelatable Panel response",
 );
+assert.match(invalidEnvelopeBlock, /ws\.close\(1008, "invalid_message_envelope"\)/);
 
 // The two per-socket traffic classes have independent fixed-window buckets. Wall-clock rollback
 // must rebase an exhausted bucket instead of pinning it empty until the prior timestamp catches up.
@@ -543,7 +552,7 @@ const nodeAbortConnectBlock = blockBetween(
 const nodeSendBlock = blockBetween(
   nodeTransport,
   "function send(type, payload)",
-  "function sendUnacknowledged(type, payload)",
+  "function validEvidenceCaptureId(value)",
 );
 const nodeSettlePendingBlock = blockBetween(
   nodeTransport,
@@ -580,11 +589,16 @@ assert.match(nodeTransport, /const MAX_BUFFERED_PRECOMMIT_PUSH_BYTES = 2 \* 1024
 assert.match(nodeTransport, /const MAX_PENDING_ACKS = 128/);
 assert.match(nodeTransport, /const MAX_OUTBOUND_REQUEST_BYTES = 512 \* 1024/);
 assert.match(nodeTransport, /const MAX_REPORT_INTEGRITY_REQUEST_BYTES = 2 \* 1024 \* 1024/);
+assert.match(nodeTransport, /const MAX_EVIDENCE_UPLOAD_REQUEST_BYTES = 2 \* 1024 \* 1024/);
 assert.match(nodeSendBlock, /const targetSocket = socket/);
 assert.match(nodeSendBlock, /MAX_PENDING_ACKS - RESERVED_CRITICAL_ACKS/);
 assert.match(
   nodeSendBlock,
-  /type === 'reportIntegrity'[\s\S]*MAX_REPORT_INTEGRITY_REQUEST_BYTES[\s\S]*MAX_OUTBOUND_REQUEST_BYTES[\s\S]*Buffer\.byteLength\(serialized, 'utf8'\) > outboundLimit[\s\S]*outbound_message_too_large/,
+  /type === 'reportIntegrity'[\s\S]*MAX_REPORT_INTEGRITY_REQUEST_BYTES[\s\S]*type === 'evidenceUpload'[\s\S]*MAX_EVIDENCE_UPLOAD_REQUEST_BYTES[\s\S]*MAX_OUTBOUND_REQUEST_BYTES[\s\S]*const serializedBytes = Buffer\.byteLength\(serialized, 'utf8'\)[\s\S]*serializedBytes > outboundLimit[\s\S]*outbound_message_too_large/,
+);
+assert.match(
+  nodeSendBlock,
+  /type === 'evidenceUpload'[\s\S]*buffered \+ serializedBytes > MAX_SOCKET_BUFFERED_BYTES[\s\S]*evidence_upload_backpressured/,
 );
 assert.match(ingressWsProtocol, /INGRESS_ROUTINE_FRAME_MAX_BYTES = 512 \* 1024/);
 assert.match(ingressWsProtocol, /INGRESS_INTEGRITY_FRAME_MAX_BYTES = 2 \* 1024 \* 1024/);
@@ -725,6 +739,47 @@ assert.match(
   controlPlaneHeartbeatBlock,
   /local minimumPolicyRevision = WailsSessionSecurityPrivate\.controlPlanePolicyRevision[\s\S]*acceptAuthoritativePolicySnapshot\(\s*result\.data,\s*minimumPolicyRevision\s*\)/,
 );
+assert.match(controlPlaneHeartbeatBlock, /if not connect\(\) then return false end/);
+assert.match(
+  controlPlaneHeartbeatBlock,
+  /if not WailsSessionSecurityPrivate\.refreshBanListSafely\(\) then return false end/,
+);
+assert.match(server, /reconnectPollMs = 250/);
+assert.match(server, /reconnectInitialBackoffMs = 250/);
+assert.match(server, /reconnectMaximumBackoffMs = 5000/);
+assert.match(server, /requestedReconnectDelayMs = 0/);
+assert.match(
+  server,
+  /Wait\(WailsSessionSecurityPrivate\.reconnectPollMs\)[\s\S]*wailsIsConnected\(\)[\s\S]*recoveryPending[\s\S]*timerReached\(now, nextRecoveryAt\)[\s\S]*requestedReconnectDelayMs[\s\S]*math\.max\([\s\S]*recoveryBackoffMs[\s\S]*requestedDelayMs[\s\S]*recoveryBackoffMs \* 2/,
+);
+assert.match(
+  nodeTransport,
+  /function retryAfterMilliseconds\(headers\)[\s\S]*headers\['retry-after'\][\s\S]*Date\.parse\(value\)[\s\S]*AUTH_RATE_LIMIT_MAX_RETRY_MS/,
+);
+assert.match(
+  nodeTransport,
+  /res\.statusCode === 429[\s\S]*authError\.errorCode = rateLimited \? 'rate_limited'[\s\S]*retryAfterMilliseconds\(res\.headers\)[\s\S]*AUTH_RATE_LIMIT_DEFAULT_RETRY_MS/,
+);
+assert.match(
+  nodeTransport,
+  /Number\.isInteger\(err\.retryAfterMs\)[\s\S]*retryAfterMs: err\.retryAfterMs/,
+);
+const retryAfterParserBlock = blockBetween(
+  nodeTransport,
+  "function retryAfterMilliseconds(headers)",
+  "function authRequest(version)",
+);
+const retryAfterMilliseconds = new Function(
+  `
+    const AUTH_RATE_LIMIT_MAX_RETRY_MS = 5 * 60 * 1000;
+    ${retryAfterParserBlock}
+    return retryAfterMilliseconds;
+  `,
+)();
+assert.equal(retryAfterMilliseconds({ "retry-after": "2" }), 2000);
+assert.equal(retryAfterMilliseconds({ "retry-after": "0" }), 250);
+assert.equal(retryAfterMilliseconds({ "retry-after": "999999" }), 300000);
+assert.equal(retryAfterMilliseconds({ "retry-after": "not-a-delay" }), null);
 assert.match(nodeTransport, /registerPrivateExport\('wailsGetPolicy'/);
 assert.match(server, /or not WailsSessionSecurityPrivate\.policySynchronized/);
 assert.equal(
@@ -2441,7 +2496,18 @@ assert.match(nodeTransport, /const pendingById = new Map\(\)/);
 assert.doesNotMatch(nodeTransport, /pendingByType/);
 assert.match(nodeTransport, /\{ type, requestId, payload \}/);
 assert.match(ingressWsProtocol, /requestId\?: string/);
-assert.match(ingressWs, /requestId: message\.requestId/);
+assert.match(
+  ingressWsProtocol,
+  /export function createRequestResponse\([\s\S]*if \(!message\.requestId\) return null/,
+);
+assert.match(
+  ingressWsProtocol,
+  /type: `\$\{message\.type\}:ack`,[\s\S]*requestId: message\.requestId[\s\S]*type: "error"[\s\S]*requestId: message\.requestId/,
+);
+assert.match(
+  ingressWs,
+  /const response = createRequestResponse\(message, result\);\s*\n\s*if \(response\) ws\.send\(JSON\.stringify\(response\)\)/,
+);
 const banPipeline = blockBetween(
   server,
   "local function reportAndBanPlayer",
@@ -2476,6 +2542,11 @@ const evidenceUploadHandler = blockBetween(
   "local function handleSecureEvidenceUpload(src, data)",
   "secureMessageHandlers.evidence_upload = handleSecureEvidenceUpload",
 );
+const evidenceClientFailureCodes = blockBetween(
+  server,
+  "local clientEvidenceFailureCodes = {",
+  "local function handleSecureEvidenceUpload(src, data)",
+);
 const evidenceChunkBytesMatch = nui.match(
   /const EVIDENCE_UPLOAD_CHUNK_BYTES = (\d+) \* 1024/,
 );
@@ -2500,21 +2571,573 @@ const evidenceMaxBytes = Number(evidenceMaxBytesMatch[1]) * 1024 * 1024;
 const evidenceMaxChunkCount = Math.ceil(evidenceMaxBytes / evidenceChunkBytes);
 const serverEvidenceBurst = Number(serverEvidenceBurstMatch[1]);
 const ingressEvidenceBurst = Number(ingressEvidenceBurstMatch[1]);
-assert.equal(evidenceChunkBytes, 2 * 1024);
+assert.equal(evidenceChunkBytes, 64 * 1024);
 assert.equal(evidenceMaxBytes, 1 * 1024 * 1024);
-assert.equal(evidenceMaxChunkCount, 512);
-assert.equal(serverEvidenceBurst, 520);
+assert.equal(evidenceMaxChunkCount, 16);
+assert.equal(serverEvidenceBurst, 20);
+// ingress-api retains the legacy evidenceStart/evidenceChunk protocol for older resources, whose
+// 2KiB chunks still need the historical 520-message socket budget. The current resource finalizes
+// locally and sends one evidenceUpload frame, so only its FXServer-side 16-chunk budget shrinks.
 assert.equal(ingressEvidenceBurst, 520);
-assert.equal(
-  serverEvidenceBurst,
-  ingressEvidenceBurst,
-  "FXServer and ingress evidence buckets must enforce one shared burst contract",
-);
 assert.ok(
   serverEvidenceBurst >= evidenceMaxChunkCount + 2,
   "the evidence bucket must admit every max-size chunk plus begin/finalize",
 );
-assert.match(evidenceUploadHandler, /data\.totalChunks > 512/);
+assert.match(evidenceUploadHandler, /data\.totalChunks > 16/);
+assert.match(
+  evidenceClientFailureCodes,
+  /clip_empty = true[\s\S]*clip_too_large = true[\s\S]*recorder_unavailable = true[\s\S]*transport_failed = true/,
+);
+assert.match(
+  evidenceUploadHandler,
+  /if data\.phase == 'abort' then[\s\S]*clientEvidenceFailureCodes\[data\.failureCode\][\s\S]*failEvidenceCapture/,
+);
+assert.ok(
+  evidenceUploadHandler.indexOf("if data.phase == 'abort' then")
+    < evidenceUploadHandler.indexOf("if not allowRequest(src, 'evidence') then"),
+  "an authenticated capture abort must resolve the ban worker even after the bulk evidence budget is exhausted",
+);
+assert.match(
+  blockBetween(client, "internalRegisterNUICallback('evidence_upload'", "-- [4/4] Native value watcher"),
+  /isCaptureAbort[\s\S]*failureCode = data\.failureCode/,
+);
+assert.match(nui, /const EVIDENCE_PREROLL_BYTE_BUDGET = 384 \* 1024/);
+assert.match(nui, /const EVIDENCE_CAPTURE_WIDTH = 640/);
+assert.match(nui, /const EVIDENCE_CAPTURE_HEIGHT = 360/);
+assert.match(nui, /const EVIDENCE_CAPTURE_FPS = 10/);
+assert.match(nui, /const EVIDENCE_ACK_WINDOW_CHUNKS = 1/);
+assert.match(server, /evidenceAckWindowChunks = 1/);
+assert.match(
+  nui,
+  /function createEvidenceStreamUploader\(captureId\)[\s\S]*phase: 'chunk'[\s\S]*async append\(blob\)[\s\S]*EVIDENCE_MAX_UPLOAD_BYTES/,
+);
+assert.match(
+  nui,
+  /async function ensureEvidenceMediaStream\(\)[\s\S]*drawImage\([\s\S]*EVIDENCE_CAPTURE_WIDTH[\s\S]*captureStream\(EVIDENCE_CAPTURE_FPS\)/,
+);
+assert.match(
+  nui,
+  /chunkIndex % EVIDENCE_ACK_WINDOW_CHUNKS === 0[\s\S]*waitForEvidenceServerAck\(captureId, chunkIndex\)/,
+);
+assert.doesNotMatch(nui, /EVIDENCE_CHUNK_PACING_MS/);
+assert.match(browserTransport, /delivery: data\.delivery === 'latent' \? 'latent' : 'reliable'/);
+assert.match(
+  client,
+  /privateInternalApis\.TriggerLatentServerEvent[\s\S]*512 \* 1024[\s\S]*data\.frameJson/,
+);
+assert.match(
+  blockBetween(client, "internalRegisterNUICallback('evidence_upload'", "-- [4/4] Native value watcher"),
+  /secureSend\('evidence_upload', payload, 'bulk', nil, data\.sendReceipt, 'latent'\)/,
+);
+const evidenceDevLogCallback = blockBetween(
+  client,
+  "internalRegisterNUICallback('evidence_dev_log'",
+  "internalRegisterNUICallback('evidence_upload'",
+);
+assert.match(
+  evidenceDevLogCallback,
+  /data\.browserCapability ~= webrtcBrowserCapability[\s\S]*#data\.message > 480[\s\S]*queueLiveStateDevLog\('dev', 'evidence: ' \.\. message\)/,
+);
+assert.match(
+  nui,
+  /fetch\(`https:\/\/\$\{GetParentResourceName\(\)\}\/evidence_dev_log`[\s\S]*browserCapability: webrtcBrowserCapability[\s\S]*\.catch\(\(\) => \{\}\)/,
+);
+assert.doesNotMatch(
+  nui,
+  /console\.(?:log|warn|error)\([^)]*(?:evidence|MediaRecorder)/i,
+  "evidence diagnostics must never leak into the player's F8 console",
+);
+assert.match(
+  nui,
+  /postRollPromise = \(async \(\) => \{[\s\S]*postEvidenceUpload\(\{ captureId, phase: 'begin'[\s\S]*uploader\.append\(recorderChunk\)[\s\S]*phase: 'finalize'/,
+);
+assert.match(
+  nui,
+  /async function reportEvidenceFailure\(captureId, error\)[\s\S]*phase: 'abort'[\s\S]*failureCode[\s\S]*allowWhenDisabled: true/,
+);
+assert.match(
+  nui,
+  /\.catch\(async \(err\) => \{[\s\S]*await reportEvidenceFailure\(captureId, err\)/,
+);
+assert.match(
+  blockBetween(client, "secureControlHandlers.evidence_upload_ack", "secureControlHandlers.evidence_capture"),
+  /nextChunk[\s\S]*Trusted\.math\.floor[\s\S]*type = 'evidence_upload_ack'/,
+);
+assert.match(
+  evidenceUploadHandler,
+  /capture\.nextChunk % WailsSessionSecurityPrivate\.evidenceAckWindowChunks == 0[\s\S]*sendSecureControl\(src, 'evidence_upload_ack'[\s\S]*failed to acknowledge locally cached evidence window/,
+);
+const liveBanPipeline = blockBetween(
+  server,
+  "local function reportAndBanPlayer(src, detectionType, reason, dropIfOffline, onDurable)",
+  "RegisterServerEvent('wails:bootstrapCompromised')",
+);
+assert.match(
+  liveBanPipeline,
+  /local ingressOfflineAtDurableBoundary = not ingress\(\):wailsIsConnected\(\)[\s\S]*if ingressOfflineAtDurableBoundary or not ingress\(\):wailsIsConnected\(\) then[\s\S]*DropPlayer\(src,[\s\S]*releaseRecord\(\)[\s\S]*return/,
+);
+const nodeEvidenceAckValidationBlock = blockBetween(
+  nodeTransport,
+  "function validEvidenceUploadAck(value)",
+  "function websocketMessageText(data)",
+);
+const nodeLocalEvidenceBlock = blockBetween(
+  nodeTransport,
+  "function validEvidenceCaptureId(value)",
+  "function settlePending(originSocket, requestId, type, ok, value)",
+);
+const nodeLocalCaptureBlock = blockBetween(
+  nodeTransport,
+  "function evidenceStart(payload)",
+  "function validLocalEvidenceManifest(value, captureId)",
+);
+const nodeCachedEvidenceUploadBlock = blockBetween(
+  nodeTransport,
+  "async function uploadCachedEvidenceLegacy(manifest, clip)",
+  "function deleteCachedEvidence(captureId)",
+);
+const nodeEvidenceExportBlock = blockBetween(
+  nodeTransport,
+  "registerPrivateExport('wailsEvidenceStart'",
+  "registerPrivateExport('wailsSyncWebrtcEvent'",
+);
+assert.match(nodeEvidenceAckValidationBlock, /value\.evidenceUrl\.length <= 2048/);
+assert.match(nodeTransport, /const nodeFs = require\('node:fs'\)/);
+assert.match(nodeTransport, /const nodePath = require\('node:path'\)/);
+assert.match(nodeTransport, /const MAX_ACTIVE_EVIDENCE_CAPTURES = 4/);
+assert.match(nodeTransport, /const MAX_EVIDENCE_CAPTURE_BYTES = 1 \* 1024 \* 1024/);
+assert.match(nodeTransport, /const MAX_EVIDENCE_CHUNK_BYTES = 64 \* 1024/);
+assert.match(nodeTransport, /const MAX_EVIDENCE_SPOOL_ENTRIES = 205/);
+assert.match(nodeTransport, /const MAX_EVIDENCE_SPOOL_BYTES = 256 \* 1024 \* 1024/);
+assert.match(nodeTransport, /const EVIDENCE_INCOMPLETE_TTL_MS = 15 \* 60 \* 1000/);
+assert.match(nodeTransport, /const EVIDENCE_ORPHAN_TTL_MS = 7 \* 24 \* 60 \* 60 \* 1000/);
+assert.match(nodeLocalEvidenceBlock, /nodePath\.relative\(root, directory\)/);
+assert.match(nodeLocalEvidenceBlock, /relative\.startsWith\('\.\.'\)/);
+assert.match(nodeLocalEvidenceBlock, /nodeFs\.fsyncSync\(fd\)/);
+assert.match(nodeLocalEvidenceBlock, /nodeFs\.renameSync\(temporary, filePath\)/);
+assert.match(nodeLocalEvidenceBlock, /function fsyncDirectory\(directory\)/);
+assert.match(nodeLocalEvidenceBlock, /fsyncDirectory\(nodePath\.dirname\(filePath\)\)/);
+assert.match(nodeLocalCaptureBlock, /nodeFs\.fsyncSync\(capture\.fd\)/);
+assert.match(nodeLocalCaptureBlock, /nodeFs\.renameSync\(capture\.paths\.part, capture\.paths\.clip\)/);
+assert.match(nodeLocalCaptureBlock, /fsyncDirectory\(capture\.paths\.directory\)/);
+assert.match(nodeLocalCaptureBlock, /\.update\('wails-evidence-v1\\0'\)/);
+assert.doesNotMatch(
+  nodeLocalCaptureBlock,
+  /\bsend\(|\bsocket\b|sendUnacknowledged/,
+  "Evidence Start/Chunk/Finalize must stop at the durable local spool and never write to the remote socket",
+);
+assert.match(
+  nodeCachedEvidenceUploadBlock,
+  /cachedEvidenceUploadProtocol === 'legacy'[\s\S]*uploadCachedEvidenceLegacy\(manifest, clip\)[\s\S]*send\('evidenceUpload', \{[\s\S]*clipSha256,[\s\S]*clipBase64: clip\.toString\('base64'\)/,
+);
+assert.match(
+  nodeCachedEvidenceUploadBlock,
+  /send\('evidenceStart'[\s\S]*LEGACY_CACHED_EVIDENCE_ACK_WINDOW[\s\S]*acknowledgements\.push\(send\('evidenceChunk'[\s\S]*Promise\.all\(acknowledgements\)[\s\S]*send\('evidenceFinalize'/,
+);
+assert.match(nodeTransport, /const LEGACY_CACHED_EVIDENCE_ACK_WINDOW = 24/);
+assert.match(nodeTransport, /let cachedEvidenceUploadProtocol = 'legacy'/);
+assert.match(
+  nodeTransport,
+  /function selectCachedEvidenceUploadProtocol\(headers\)[\s\S]*value === EVIDENCE_UPLOAD_PROTOCOL_ONE_SHOT_V1[\s\S]*\? 'one-shot'[\s\S]*: 'legacy'/,
+);
+assert.match(
+  nodeTransport,
+  /selectCachedEvidenceUploadProtocol\(res\.headers\)[\s\S]*resolveOnce\(parsed\)/,
+);
+const nodeEvidenceProtocolSelectionBlock = blockBetween(
+  nodeTransport,
+  "let cachedEvidenceUploadProtocol = 'legacy';",
+  "function authRequest(version)",
+);
+const evidenceProtocolRuntime = new Function(`
+  const EVIDENCE_UPLOAD_PROTOCOL_HEADER = "x-wails-evidence-upload";
+  const EVIDENCE_UPLOAD_PROTOCOL_ONE_SHOT_V1 = "one-shot-v1";
+  ${nodeEvidenceProtocolSelectionBlock}
+  return {
+    current: () => cachedEvidenceUploadProtocol,
+    select: selectCachedEvidenceUploadProtocol,
+    pinLegacy: () => {
+      cachedEvidenceUploadProtocol = "legacy";
+      cachedEvidenceUploadProtocolPinnedLegacy = true;
+    },
+  };
+`)();
+assert.equal(evidenceProtocolRuntime.current(), "legacy");
+evidenceProtocolRuntime.select({});
+assert.equal(evidenceProtocolRuntime.current(), "legacy");
+evidenceProtocolRuntime.select({ "x-wails-evidence-upload": "one-shot-v1" });
+assert.equal(evidenceProtocolRuntime.current(), "one-shot");
+evidenceProtocolRuntime.select({ "x-wails-evidence-upload": ["one-shot-v1"] });
+assert.equal(evidenceProtocolRuntime.current(), "legacy");
+evidenceProtocolRuntime.pinLegacy();
+evidenceProtocolRuntime.select({ "x-wails-evidence-upload": "one-shot-v1" });
+assert.equal(evidenceProtocolRuntime.current(), "legacy");
+assert.match(
+  nodeTransport,
+  /cachedEvidenceUploadProtocolPinnedLegacy = true[\s\S]*message\.error === 'invalid_message_type'[\s\S]*requireLegacyCachedEvidenceUpload\(ws\)[\s\S]*abortConnectAttempt\(attempt, 'legacy_evidence_upload_required'\)/,
+);
+assert.match(nodeCachedEvidenceUploadBlock, /const existing = localEvidenceUploads\.get\(captureId\)/);
+assert.match(nodeCachedEvidenceUploadBlock, /localEvidenceUploads\.set\(captureId, operation\)/);
+assert.match(nodeCachedEvidenceUploadBlock, /local_evidence_in_progress/);
+assert.match(nodeCachedEvidenceUploadBlock, /local_evidence_read_failed/);
+assert.doesNotMatch(nodeTransport, /function sendUnacknowledged/);
+for (const exportName of [
+  "wailsEvidenceStart",
+  "wailsEvidenceChunk",
+  "wailsEvidenceFinalize",
+  "wailsEvidenceAbort",
+  "wailsEvidenceUploadCached",
+  "wailsEvidenceDeleteCached",
+]) {
+  assert.match(nodeEvidenceExportBlock, new RegExp(`registerPrivateExport\\('${exportName}'`));
+}
+
+function createLocalEvidenceRuntime(resourcePath, options = {}) {
+  const remoteCalls = [];
+  const factory = new Function(
+    "deps",
+    `
+      const {
+        nodeFs, nodePath, nodeCrypto, resourcePath, remoteCalls, sendImpl,
+        maxEntries, maxBytes,
+      } = deps;
+      const currentResourceName = "Wails";
+      const resourceBootId = "ab".repeat(32);
+      const global = { GetResourcePath: () => resourcePath };
+      const MAX_ACTIVE_EVIDENCE_CAPTURES = 4;
+      const MAX_EVIDENCE_CAPTURE_BYTES = 1 * 1024 * 1024;
+      const MAX_EVIDENCE_CHUNK_BYTES = 64 * 1024;
+      const MAX_EVIDENCE_CAPTURE_CHUNKS = 16;
+      const MAX_EVIDENCE_CAPTURE_AGE_MS = 90_000;
+      const MAX_EVIDENCE_SPOOL_ENTRIES = maxEntries;
+      const MAX_EVIDENCE_SPOOL_BYTES = maxBytes;
+      const EVIDENCE_INCOMPLETE_TTL_MS = 15 * 60 * 1000;
+      const EVIDENCE_ORPHAN_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+      let cachedEvidenceUploadProtocol = "one-shot";
+      const LEGACY_CACHED_EVIDENCE_CHUNK_BYTES = 2 * 1024;
+      const LEGACY_CACHED_EVIDENCE_ACK_WINDOW = 24;
+      const localEvidenceCaptures = new Map();
+      const localEvidenceUploads = new Map();
+      function log() {}
+      function isPlainObject(value) {
+        if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+        const prototype = Object.getPrototypeOf(value);
+        return prototype === Object.prototype || prototype === null;
+      }
+      function hasOnlyKeys(value, allowed) {
+        return isPlainObject(value)
+          && Object.keys(value).every((key) => allowed.has(key));
+      }
+      ${nodeEvidenceAckValidationBlock}
+      function send(type, payload) {
+        remoteCalls.push({ type, payload });
+        return sendImpl(type, payload);
+      }
+      ${nodeLocalEvidenceBlock}
+      return {
+        evidenceStart,
+        evidenceChunk,
+        evidenceFinalize,
+        uploadCachedEvidence,
+        deleteCachedEvidence,
+        abortLocalEvidenceCapture,
+        evidencePaths,
+        evidenceSpoolUsage,
+        activeCount: () => localEvidenceCaptures.size,
+        useLegacyUpload: () => { cachedEvidenceUploadProtocol = "legacy"; },
+      };
+    `,
+  );
+  const runtime = factory({
+    nodeFs: fs,
+    nodePath: path,
+    nodeCrypto: crypto,
+    resourcePath,
+    remoteCalls,
+    maxEntries: options.maxEntries ?? 205,
+    maxBytes: options.maxBytes ?? 256 * 1024 * 1024,
+    sendImpl: options.sendImpl ?? (async (_type, payload) => {
+      const clip = Buffer.from(payload.clipBase64, "base64");
+      const evidenceHash = crypto
+        .createHash("sha256")
+        .update("wails-evidence-v1\0")
+        .update(clip)
+        .digest("hex");
+      clip.fill(0);
+      return {
+        data: {
+          evidenceUrl: `https://panel.invalid/evidence/${payload.captureId}`,
+          evidenceHash,
+        },
+      };
+    }),
+  });
+  return { runtime, remoteCalls };
+}
+
+const localEvidenceTestRoot = fs.mkdtempSync(
+  path.join(os.tmpdir(), "wails-local-evidence-regression-"),
+);
+try {
+  const resourcePath = path.join(localEvidenceTestRoot, "resource");
+  fs.mkdirSync(resourcePath, { recursive: true });
+  const { runtime, remoteCalls } = createLocalEvidenceRuntime(resourcePath);
+  const captureId = "7-12345-123456789012345";
+  const startPayload = {
+    captureId,
+    playerId: 7,
+    playerName: "Offline Player",
+    playerLicense: "license:offline",
+    detectionType: "RegressionVector",
+    reason: "local evidence durability vector",
+    mimeType: "video/webm",
+  };
+  assert.equal(runtime.evidenceStart(startPayload), true);
+  assert.equal(runtime.evidenceStart(startPayload), false, "a capture id must never be overwritten");
+  assert.equal(runtime.activeCount(), 1);
+  assert.equal(
+    runtime.evidenceChunk({
+      captureId,
+      chunkIndex: 0,
+      chunkBase64: Buffer.alloc((64 * 1024) + 1, 0x41).toString("base64"),
+    }),
+    false,
+    "decoded chunks above 64 KiB must be rejected",
+  );
+  const clip = Buffer.from("offline-evidence-replay-vector", "utf8");
+  assert.equal(runtime.evidenceChunk({
+    captureId,
+    chunkIndex: 0,
+    chunkBase64: clip.toString("base64"),
+  }), true);
+  assert.equal(
+    runtime.evidenceChunk({
+      captureId,
+      chunkIndex: 0,
+      chunkBase64: clip.toString("base64"),
+    }),
+    false,
+    "duplicate/out-of-order chunks must not advance the durable file",
+  );
+  const finalized = await runtime.evidenceFinalize({ captureId, totalChunks: 1 });
+  assert.equal(finalized.data.cached, true);
+  assert.equal(finalized.data.captureId, captureId);
+  assert.equal(finalized.data.videoBytes, clip.length);
+  const evidencePaths = runtime.evidencePaths(captureId);
+  const manifest = JSON.parse(fs.readFileSync(evidencePaths.manifest, "utf8"));
+  const expectedClipHash = crypto.createHash("sha256").update(clip).digest("hex");
+  const expectedEvidenceHash = crypto
+    .createHash("sha256")
+    .update("wails-evidence-v1\0")
+    .update(clip)
+    .digest("hex");
+  assert.equal(manifest.clipSha256, expectedClipHash);
+  assert.equal(manifest.evidenceHash, expectedEvidenceHash);
+  assert.equal(finalized.data.evidenceHash, expectedEvidenceHash);
+  assert.equal(
+    runtime.abortLocalEvidenceCapture(captureId),
+    true,
+    "abort is idempotent for a completed capture",
+  );
+  assert.equal(
+    fs.existsSync(evidencePaths.directory),
+    true,
+    "abort must not delete completed evidence already referenced by the A/B ban spool",
+  );
+  const uploadResult = await runtime.uploadCachedEvidence(captureId);
+  assert.equal(uploadResult.data.evidenceHash, expectedEvidenceHash);
+  assert.equal(remoteCalls.length, 1);
+  assert.equal(remoteCalls[0].type, "evidenceUpload");
+  assert.equal(remoteCalls[0].payload.captureId, captureId);
+  assert.equal(remoteCalls[0].payload.clipSha256, expectedClipHash);
+  assert.equal(
+    Buffer.from(remoteCalls[0].payload.clipBase64, "base64").equals(clip),
+    true,
+  );
+  assert.equal(runtime.deleteCachedEvidence(captureId), true);
+  assert.equal(fs.existsSync(evidencePaths.directory), false);
+  assert.equal(runtime.deleteCachedEvidence(captureId), true, "cache deletion must be idempotent");
+
+  const legacyPath = path.join(localEvidenceTestRoot, "legacy-upload");
+  fs.mkdirSync(legacyPath, { recursive: true });
+  const legacyClipParts = [];
+  let legacyChunksInFlight = 0;
+  let legacyMaxChunksInFlight = 0;
+  const { runtime: legacyRuntime, remoteCalls: legacyCalls } =
+    createLocalEvidenceRuntime(legacyPath, {
+      sendImpl: async (type, payload) => {
+        if (type === "evidenceStart") {
+          legacyClipParts.length = 0;
+          return { data: undefined };
+        }
+        if (type === "evidenceChunk") {
+          legacyChunksInFlight += 1;
+          legacyMaxChunksInFlight = Math.max(
+            legacyMaxChunksInFlight,
+            legacyChunksInFlight,
+          );
+          legacyClipParts[payload.chunkIndex] =
+            Buffer.from(payload.chunkBase64, "base64");
+          await new Promise((resolve) => setImmediate(resolve));
+          legacyChunksInFlight -= 1;
+          return { data: undefined };
+        }
+        assert.equal(type, "evidenceFinalize");
+        const assembled = Buffer.concat(legacyClipParts);
+        const evidenceHash = crypto
+          .createHash("sha256")
+          .update("wails-evidence-v1\0")
+          .update(assembled)
+          .digest("hex");
+        assembled.fill(0);
+        return {
+          data: {
+            evidenceUrl: `https://panel.invalid/evidence/${payload.captureId}`,
+            evidenceHash,
+          },
+        };
+      },
+    });
+  const legacyId = "14-12349-123456789012351";
+  const legacyClip = Buffer.alloc((2 * 1024 * 25) + 17, 0x4c);
+  assert.equal(
+    legacyRuntime.evidenceStart({ ...startPayload, captureId: legacyId, playerId: 14 }),
+    true,
+  );
+  assert.equal(legacyRuntime.evidenceChunk({
+    captureId: legacyId,
+    chunkIndex: 0,
+    chunkBase64: legacyClip.toString("base64"),
+  }), true);
+  await legacyRuntime.evidenceFinalize({ captureId: legacyId, totalChunks: 1 });
+  legacyRuntime.useLegacyUpload();
+  const legacyResult = await legacyRuntime.uploadCachedEvidence(legacyId);
+  assert.equal(
+    legacyResult.data.evidenceHash,
+    crypto
+      .createHash("sha256")
+      .update("wails-evidence-v1\0")
+      .update(legacyClip)
+      .digest("hex"),
+  );
+  assert.equal(legacyCalls[0].type, "evidenceStart");
+  assert.equal(legacyCalls.at(-1).type, "evidenceFinalize");
+  const legacyChunkCalls =
+    legacyCalls.filter((call) => call.type === "evidenceChunk");
+  assert.equal(legacyChunkCalls.length, 26);
+  assert.equal(legacyChunkCalls.at(-1).payload.chunkIndex, 25);
+  assert.equal(
+    Buffer.from(legacyChunkCalls.at(-1).payload.chunkBase64, "base64").length,
+    17,
+  );
+  assert.equal(
+    legacyMaxChunksInFlight,
+    24,
+    "legacy evidence replay must pipeline exactly one bounded ACK window",
+  );
+  assert.equal(legacyRuntime.deleteCachedEvidence(legacyId), true);
+
+  const concurrentPath = path.join(localEvidenceTestRoot, "concurrent-upload");
+  fs.mkdirSync(concurrentPath, { recursive: true });
+  let releaseConcurrentUpload;
+  const concurrentRemote = new Promise((resolve) => {
+    releaseConcurrentUpload = resolve;
+  });
+  const { runtime: concurrentRuntime, remoteCalls: concurrentCalls } =
+    createLocalEvidenceRuntime(concurrentPath, {
+      sendImpl: () => concurrentRemote,
+    });
+  const concurrentId = "13-12348-123456789012350";
+  assert.equal(
+    concurrentRuntime.evidenceStart({ ...startPayload, captureId: concurrentId, playerId: 13 }),
+    true,
+  );
+  assert.equal(concurrentRuntime.evidenceChunk({
+    captureId: concurrentId,
+    chunkIndex: 0,
+    chunkBase64: clip.toString("base64"),
+  }), true);
+  await concurrentRuntime.evidenceFinalize({ captureId: concurrentId, totalChunks: 1 });
+  const firstConcurrentUpload = concurrentRuntime.uploadCachedEvidence(concurrentId);
+  const secondConcurrentUpload = concurrentRuntime.uploadCachedEvidence(concurrentId);
+  for (let attempt = 0; attempt < 100 && concurrentCalls.length === 0; attempt += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 1));
+  }
+  assert.equal(concurrentCalls.length, 1, "same capture id must have one remote upload in flight");
+  assert.equal(
+    concurrentRuntime.deleteCachedEvidence(concurrentId),
+    false,
+    "an in-flight upload must pin its local clip",
+  );
+  releaseConcurrentUpload({
+    data: {
+      evidenceUrl: `https://panel.invalid/evidence/${concurrentId}`,
+      evidenceHash: expectedEvidenceHash,
+    },
+  });
+  const concurrentResults = await Promise.all([firstConcurrentUpload, secondConcurrentUpload]);
+  assert.equal(concurrentResults[0].data.evidenceHash, expectedEvidenceHash);
+  assert.equal(concurrentResults[1].data.evidenceHash, expectedEvidenceHash);
+  assert.equal(concurrentRuntime.deleteCachedEvidence(concurrentId), true);
+
+  const corruptId = "8-12346-123456789012346";
+  assert.equal(runtime.evidenceStart({ ...startPayload, captureId: corruptId, playerId: 8 }), true);
+  assert.equal(runtime.evidenceChunk({
+    captureId: corruptId,
+    chunkIndex: 0,
+    chunkBase64: clip.toString("base64"),
+  }), true);
+  await runtime.evidenceFinalize({ captureId: corruptId, totalChunks: 1 });
+  const corruptPaths = runtime.evidencePaths(corruptId);
+  fs.writeFileSync(corruptPaths.clip, Buffer.alloc(clip.length, 0x5a));
+  const callsBeforeCorruptUpload = remoteCalls.length;
+  await assert.rejects(
+    runtime.uploadCachedEvidence(corruptId),
+    (error) => error?.errorCode === "local_evidence_corrupt",
+    "tampered cached bytes must fail before any remote upload",
+  );
+  assert.equal(remoteCalls.length, callsBeforeCorruptUpload);
+  assert.equal(runtime.deleteCachedEvidence(corruptId), true);
+
+  const activeId = "9-12347-123456789012347";
+  assert.equal(runtime.evidenceStart({ ...startPayload, captureId: activeId, playerId: 9 }), true);
+  await assert.rejects(
+    runtime.uploadCachedEvidence(activeId),
+    (error) => error?.errorCode === "local_evidence_in_progress",
+    "reconnect replay must defer rather than delete an active client capture",
+  );
+  assert.equal(runtime.deleteCachedEvidence(activeId), false);
+  assert.equal(runtime.abortLocalEvidenceCapture(activeId), true);
+  assert.equal(fs.existsSync(runtime.evidencePaths(activeId).directory), false);
+  assert.throws(
+    () => runtime.evidencePaths("../outside"),
+    (error) => error?.errorCode === "local_evidence_invalid",
+    "capture ids must never escape the spool root",
+  );
+
+  const entryQuotaPath = path.join(localEvidenceTestRoot, "entry-quota");
+  fs.mkdirSync(entryQuotaPath, { recursive: true });
+  const { runtime: entryQuotaRuntime } = createLocalEvidenceRuntime(entryQuotaPath, {
+    maxEntries: 1,
+  });
+  const quotaOne = { ...startPayload, captureId: "10-1-123456789012348", playerId: 10 };
+  const quotaTwo = { ...startPayload, captureId: "11-2-123456789012349", playerId: 11 };
+  assert.equal(entryQuotaRuntime.evidenceStart(quotaOne), true);
+  assert.equal(entryQuotaRuntime.evidenceStart(quotaTwo), false);
+  assert.equal(entryQuotaRuntime.abortLocalEvidenceCapture(quotaOne.captureId), true);
+
+  const byteQuotaPath = path.join(localEvidenceTestRoot, "byte-quota");
+  fs.mkdirSync(byteQuotaPath, { recursive: true });
+  const { runtime: byteQuotaRuntime } = createLocalEvidenceRuntime(byteQuotaPath, {
+    maxBytes: 1,
+  });
+  assert.equal(byteQuotaRuntime.evidenceStart(quotaOne), true);
+  assert.equal(byteQuotaRuntime.evidenceStart(quotaTwo), false);
+  assert.equal(byteQuotaRuntime.abortLocalEvidenceCapture(quotaOne.captureId), true);
+} finally {
+  fs.rmSync(localEvidenceTestRoot, { recursive: true, force: true });
+}
+
 const evidenceFinalizeAwait = evidenceUploadHandler.indexOf("ingress():wailsEvidenceFinalize");
 const evidenceIdentityGuard = evidenceUploadHandler.indexOf(
   "if not stillCurrentCapture then return end",
@@ -2524,7 +3147,7 @@ assert.ok(
   evidenceFinalizeAwait !== -1
     && evidenceIdentityGuard > evidenceFinalizeAwait
     && evidenceSlotClear > evidenceIdentityGuard,
-  "an old async evidence finalize may clear only the exact capture object that started its await",
+  "an old async local-cache finalize may clear only the exact capture object that started its await",
 );
 const banExportBlock = blockBetween(
   server,
@@ -2533,9 +3156,190 @@ const banExportBlock = blockBetween(
 );
 assert.match(banExportBlock, /ensureConnectionEpoch\(targetId\)/);
 assert.match(banExportBlock, /connectionEpochs\[targetId\] ~= connectionEpoch/);
+const offlineBanReplayBlock = blockBetween(
+  server,
+  "local function flushOneOfflineBan(record)",
+  "-- Soft counterpart to lockProtectionGate",
+);
+const cachedEvidenceFunctionsBlock = blockBetween(
+  server,
+  "OFFLINE_STATE.validEvidenceAckData = function(result)",
+  "-- A valid ingress ACK is not enough to retire a ban",
+);
+const replayEvidencePosition = offlineBanReplayBlock.indexOf(
+  "OFFLINE_STATE.resolveCachedEvidence(record)",
+);
+const replayProjectionPosition = offlineBanReplayBlock.indexOf(
+  "OFFLINE_STATE.encodeIngressBan(record)",
+);
+const replayBanPosition = offlineBanReplayBlock.indexOf("ingress():wailsReportBan");
+assert.ok(
+  replayEvidencePosition !== -1
+    && replayProjectionPosition > replayEvidencePosition
+    && replayBanPosition > replayProjectionPosition,
+  "offline replay must resolve cached evidence before projecting and sending the remote ban",
+);
+assert.match(
+  cachedEvidenceFunctionsBlock,
+  /OFFLINE_STATE\.encodeIngressBan = function\(record\)[\s\S]*evidenceUrl = record\.evidenceUrl,[\s\S]*evidenceHash = record\.evidenceHash/,
+);
+assert.doesNotMatch(
+  blockBetween(
+    cachedEvidenceFunctionsBlock,
+    "OFFLINE_STATE.encodeIngressBan = function(record)",
+    "OFFLINE_STATE.clearEvidenceReference = function(record, captureId, reason)",
+  ),
+  /evidenceCaptureId\s*=/,
+  "local evidenceCaptureId recovery metadata must never enter the strict remote ban JSON",
+);
+assert.doesNotMatch(
+  blockBetween(
+    cachedEvidenceFunctionsBlock,
+    "OFFLINE_STATE.encodeIngressBan = function(record)",
+    "OFFLINE_STATE.clearEvidenceReference = function(record, captureId, reason)",
+  ),
+  /operationPriority\s*=/,
+  "local operation priority must never enter the strict remote ban JSON",
+);
+assert.match(offlineBanReplayBlock, /OFFLINE_STATE\.claimRecord\(record, owner\)/);
+assert.match(offlineBanReplayBlock, /OFFLINE_STATE\.releaseRecord\(record, owner\)/);
+assert.match(offlineBanReplayBlock, /local allResolved = true/);
+assert.match(
+  cachedEvidenceFunctionsBlock,
+  /record\.evidenceUrl = evidence\.evidenceUrl[\s\S]*record\.evidenceHash = evidence\.evidenceHash[\s\S]*record\.evidenceCaptureId = nil[\s\S]*OFFLINE_STATE\.persistSpool\(record\)[\s\S]*wailsEvidenceDeleteCached\(captureId\)/,
+  "cached bytes may be deleted only after URL/hash and capture-id removal cross the verified A/B boundary",
+);
+const cachedEvidenceVm = lauxlib.luaL_newstate();
+lualib.luaL_openlibs(cachedEvidenceVm);
+const cachedEvidenceVector = `
+  local calls = {}
+  local persistOk = true
+  local projected = nil
+  local nextResult = nil
+  local OFFLINE_STATE = {}
+  local json = {
+    encode = function(value)
+      projected = value
+      return "projected"
+    end,
+  }
+  local function logDev() end
+  local function logOk() end
+  local ingressApi = {}
+  function ingressApi:wailsIsConnected()
+    calls[#calls + 1] = "connected"
+    return true
+  end
+  function ingressApi:wailsEvidenceUploadCached(captureId)
+    calls[#calls + 1] = "upload:" .. captureId
+    return true
+  end
+  function ingressApi:wailsEvidenceDeleteCached(captureId)
+    calls[#calls + 1] = "delete:" .. captureId
+    return true
+  end
+  function ingressApi:wailsEvidenceAbort(captureId)
+    calls[#calls + 1] = "abort:" .. captureId
+    return true
+  end
+  local function ingress() return ingressApi end
+  local function callIngress(callback, _, captureId)
+    callback(captureId, "request-id")
+    return nextResult
+  end
+  function OFFLINE_STATE.persistSpool()
+    calls[#calls + 1] = "persist"
+    return persistOk
+  end
+
+  ${cachedEvidenceFunctionsBlock}
+
+  local projectedRecord = {
+    playerLicense = "license:projection",
+    playerName = "Projection",
+    identifiers = {},
+    banIdentifiers = {},
+    reason = "projection vector",
+    detectionType = "RegressionVector",
+    ruleVersion = "0.2.1",
+    evidenceUrl = "https://panel.invalid/evidence/projection",
+    evidenceHash = "${"a".repeat(64)}",
+    evidenceCaptureId = "1-2-123456789012345",
+    expiresAtUnix = 123,
+  }
+  local encodeOk, encoded = OFFLINE_STATE.encodeIngressBan(projectedRecord)
+  assert(encodeOk and encoded == "projected")
+  assert(projected.evidenceUrl == projectedRecord.evidenceUrl)
+  assert(projected.evidenceHash == projectedRecord.evidenceHash)
+  assert(projected.evidenceCaptureId == nil)
+
+  local captureId = "2-3-123456789012346"
+  local record = {
+    playerName = "Durable boundary",
+    evidenceCaptureId = captureId,
+  }
+  nextResult = {
+    ok = true,
+    data = {
+      evidenceUrl = "https://panel.invalid/evidence/durable",
+      evidenceHash = "${"b".repeat(64)}",
+    },
+  }
+  persistOk = false
+  calls = {}
+  assert(not OFFLINE_STATE.resolveCachedEvidence(record))
+  assert(record.evidenceCaptureId == captureId)
+  assert(record.evidenceUrl == nil and record.evidenceHash == nil)
+  assert(table.concat(calls, ",") == "connected,upload:" .. captureId .. ",persist")
+
+  persistOk = true
+  calls = {}
+  assert(OFFLINE_STATE.resolveCachedEvidence(record))
+  assert(record.evidenceCaptureId == nil)
+  assert(record.evidenceUrl == nextResult.data.evidenceUrl)
+  assert(record.evidenceHash == nextResult.data.evidenceHash)
+  assert(table.concat(calls, ",") ==
+    "connected,upload:" .. captureId .. ",persist,delete:" .. captureId)
+
+  local clearId = "3-4-123456789012347"
+  local clearRecord = {
+    playerName = "Clear boundary",
+    evidenceCaptureId = clearId,
+  }
+  persistOk = false
+  calls = {}
+  assert(not OFFLINE_STATE.clearEvidenceReference(clearRecord, clearId, "test"))
+  assert(clearRecord.evidenceCaptureId == clearId)
+  assert(table.concat(calls, ",") == "persist")
+
+  persistOk = true
+  calls = {}
+  assert(OFFLINE_STATE.clearEvidenceReference(clearRecord, clearId, "test"))
+  assert(clearRecord.evidenceCaptureId == nil)
+  assert(table.concat(calls, ",") ==
+    "persist,abort:" .. clearId .. ",delete:" .. clearId)
+  return true
+`;
+assert.equal(
+  lauxlib.luaL_loadstring(cachedEvidenceVm, to_luastring(cachedEvidenceVector)),
+  lua.LUA_OK,
+  "cached-evidence durable-boundary vector must compile",
+);
+const cachedEvidenceStatus = lua.lua_pcall(cachedEvidenceVm, 0, 1, 0);
+const cachedEvidenceError = cachedEvidenceStatus === lua.LUA_OK
+  ? ""
+  : to_jsstring(lua.lua_tostring(cachedEvidenceVm, -1));
+assert.equal(
+  cachedEvidenceStatus,
+  lua.LUA_OK,
+  `cached-evidence durable-boundary vector must run: ${cachedEvidenceError}`,
+);
+assert.equal(lua.lua_toboolean(cachedEvidenceVm, -1), true);
+lua.lua_close(cachedEvidenceVm);
+
 assert.ok(
   banPipeline.indexOf("local banIsolation = placePlayerInSoloSession(src, BAN_SOLO_BUCKET_BASE, 'ban', 300)")
-    < banPipeline.indexOf("local evidence = requestBanEvidence(src, banRecord.detectionType, banRecord.reason)"),
+    < banPipeline.indexOf("local evidence = requestBanEvidence(src, banRecord, captureId)"),
   "ban target must enter its solo routing bucket before evidence collection",
 );
 assert.doesNotMatch(
@@ -2548,21 +3352,74 @@ assert.match(banPipeline, /existingOperation\.superseded = true/);
 assert.match(banPipeline, /WailsSessionSecurityPrivate\.connectionEpochs\[src\] == connectionEpoch/);
 assert.match(
   banPipeline,
-  /local evidence = requestBanEvidence\(src, banRecord\.detectionType, banRecord\.reason\)[\s\S]*if operation\.superseded then return end/,
+  /banRecord\.evidenceCaptureId = captureId[\s\S]*OFFLINE_STATE\.persistSpool\(banRecord\)[\s\S]*local evidence = requestBanEvidence\(src, banRecord, captureId\)[\s\S]*if operation\.superseded then/,
+  "the capture id must enter the A/B ban spool before offline-capable client collection starts",
+);
+assert.match(
+  banPipeline,
+  /queueOfflineBan\(banRecord\)[\s\S]*OFFLINE_STATE\.claimRecord\(banRecord, operation\)[\s\S]*requestBanEvidence\(src, banRecord, captureId\)/,
+  "a live worker must own the durable record before any capture await lets reconnect flush run",
+);
+assert.match(
+  banPipeline,
+  /CreateThread\(function\(\)[\s\S]*Citizen\.Await\(banPromise\)[\s\S]*releaseRecord\(\)[\s\S]*end\)/,
+  "the immediate-ban worker must retain record ownership until its asynchronous ACK settles",
+);
+assert.match(
+  banPipeline,
+  /local evidence = requestBanEvidence\(src, banRecord, captureId\)[\s\S]*OFFLINE_STATE\.resolveCachedEvidence\(banRecord\)[\s\S]*if not ingress\(\):wailsIsConnected\(\) then/,
+  "offline collection must finish locally before remote availability is consulted",
+);
+assert.match(
+  banPipeline,
+  /OFFLINE_STATE\.resolveCachedEvidence\(banRecord\)[\s\S]*OFFLINE_STATE\.encodeIngressBan\(banRecord\)[\s\S]*wailsReportBan/,
+  "live delivery must attach cached evidence and strip local fields before reporting the ban",
+);
+assert.match(
+  blockBetween(
+    server,
+    "local function requestBanEvidence(src, banRecord, captureId)",
+    "local function reportAndBanPlayer",
+  ),
+  /playerName = banRecord\.playerName,[\s\S]*playerLicense = banRecord\.playerLicense/,
+  "evidence identity must be frozen from the durable ban record, never re-read after source reuse",
+);
+assert.match(
+  evidenceUploadHandler,
+  /playerName = capture\.playerName,[\s\S]*playerLicense = capture\.playerLicense/,
+);
+assert.match(
+  evidenceUploadHandler,
+  /cached == true[\s\S]*cachedCaptureId == capture\.captureId[\s\S]*capture\.promise:resolve\(\{[\s\S]*cached = true/,
+  "client finalize must accept only a matching durable-local cache receipt",
+);
+assert.doesNotMatch(
+  evidenceUploadHandler,
+  /evidenceUrl = resultData|resultData\.evidenceUrl/,
+  "client finalize no longer owns remote evidence URL creation",
+);
+assert.match(
+  banPipeline,
+  /local evidence = requestBanEvidence\(src, banRecord, captureId\)[\s\S]*if operation\.superseded then/,
   "disconnecting while optional evidence is pending must not veto an already-accepted ban record",
 );
 assert.doesNotMatch(
   banPipeline,
-  /requestBanEvidence\(src, banRecord\.detectionType, banRecord\.reason\)\s*\n\s*if not sameConnection\(\) then return end/,
+  /requestBanEvidence\(src, banRecord, captureId\)\s*\n\s*if not sameConnection\(\) then return end/,
 );
 assert.match(
   banPipeline,
-  /if operation\.superseded then return end\s*\n\s*local result = callIngress\(/,
+  /if operation\.superseded then[\s\S]*releaseRecord\(\)[\s\S]*return[\s\S]*CreateThread\(function\(\)[\s\S]*local result = callIngress\(/,
   "ban persistence after evidence must depend on supersession, not on the player's continued connection",
 );
 assert.doesNotMatch(
   banPipeline,
   /if not sameConnection\(\) then return end\s*\n\s*local result = callIngress\(/,
+);
+assert.match(
+  banPipeline,
+  /CreateThread\(function\(\)\s*Citizen\.Wait\(0\)[\s\S]*OFFLINE_STATE\.resolveCachedEvidence\(banRecord\)[\s\S]*wailsReportBan[\s\S]*end\)\s*if markTerminal\(\) then\s*DropPlayer\(/,
+  "the detached remote worker must yield before the already-durable local kick",
 );
 assert.match(banPipeline, /queueOfflineBan\(banRecord\)[\s\S]*?if markTerminal\(\) then[\s\S]*?DropPlayer/);
 // Regression (2026-07-24, user-reported): the FXServer console log() lines used to print the full
@@ -2592,6 +3449,7 @@ assert.ok(
 // (lockProtectionGate) - but only for genuine connectivity blips. Security/config issues must keep
 // going straight to the hard lockdown, so both directions are locked in here.
 assert.match(server, /local OFFLINE_STATE = \{[\s\S]*?graceMs = 120000/);
+assert.match(server, /briefInterruptionThresholdMs = 1000/);
 const offlineModeBlock = blockBetween(
   server,
   "local function enterOfflineModeOrLockGate(reason)",
@@ -2609,8 +3467,25 @@ assert.match(
 );
 assert.match(
   offlineModeBlock,
-  /CreateThread\(function\(\)\s*\n\s*while true do\s*\n\s*Wait\(1000\)[\s\S]*OFFLINE_STATE\.active[\s\S]*not OFFLINE_STATE\.deadlineEnforced[\s\S]*timerReached\(GetGameTimer\(\), OFFLINE_STATE\.deadline\)[\s\S]*lockProtectionGate\('offline protection grace expired'\)/,
+  /CreateThread\(function\(\)\s*\n\s*while true do\s*\n\s*Wait\(250\)[\s\S]*announceControlPlaneInterruption\(now\)[\s\S]*OFFLINE_STATE\.active[\s\S]*not OFFLINE_STATE\.deadlineEnforced[\s\S]*timerReached\(now, OFFLINE_STATE\.deadline\)[\s\S]*lockProtectionGate\('offline protection grace expired'\)/,
   "offline deadline enforcement must run independently of a blocked fetch/queue flush",
+);
+assert.match(
+  server,
+  /WailsSessionSecurityPrivate\.announceControlPlaneInterruption = function\(now\)[\s\S]*elapsed < OFFLINE_STATE\.briefInterruptionThresholdMs[\s\S]*License server connection lost/,
+);
+assert.match(
+  server,
+  /WailsSessionSecurityPrivate\.finishControlPlaneInterruption = function\(\)[\s\S]*announceControlPlaneInterruption\(now\)[\s\S]*if wasAnnounced then[\s\S]*Reconnected after[\s\S]*else[\s\S]*logDev\([\s\S]*brief license-server interruption/,
+);
+assert.doesNotMatch(
+  offlineModeBlock,
+  /connection lost Waiting for reconnection/,
+  "sub-second interruptions must not print the old eager disconnect warning",
+);
+assert.match(
+  connectBlock,
+  /OFFLINE_STATE\.interruptionActive and not OFFLINE_STATE\.announced[\s\S]*logDev\('license-server socket restored during brief-interruption window'\)[\s\S]*Trying to reconnect/,
 );
 // Connectivity-loss triggers use the soft entry point...
 for (const snippet of [
@@ -2975,20 +3850,22 @@ assert.match(
   ingressWs,
   /if \(antiCrackEnforced\) \{[\s\S]*ws\.close\(1008, "anti_crack_violation"\)/,
 );
-// A ban that lands while offline is enforced locally and queued, not silently dropped or just
-// kicked-with-no-record like before this change.
+// A ban that lands while offline is staged first, may finish its optional local capture without a
+// socket, and is then enforced locally instead of being silently dropped or kicked-with-no-record.
 const offlineBanBlock = blockBetween(
   banPipeline,
-  "if not ingress():wailsIsConnected() then",
-  "-- Evidence is an update to an already-safe basis record.",
+  "if ingressOfflineAtDurableBoundary or not ingress():wailsIsConnected() then",
+  "-- Immediate enforcement must not wait for evidence or a solo bucket.",
 );
 assert.match(
   banPipeline,
-  /queueOfflineBan\(banRecord\)[\s\S]*WailsSessionSecurityPrivate\.cacheBannedIdentifier\(\s*id,\s*\{ category = banRecord\.detectionType \}\s*\)[\s\S]*if not ingress\(\):wailsIsConnected\(\) then/,
+  /queueOfflineBan\(banRecord\)[\s\S]*WailsSessionSecurityPrivate\.cacheBannedIdentifier\(\s*id,\s*\{ category = banRecord\.detectionType \}\s*\)[\s\S]*requestBanEvidence\(src, banRecord, captureId\)[\s\S]*if ingressOfflineAtDurableBoundary or not ingress\(\):wailsIsConnected\(\) then/,
 );
 assert.ok(
   banPipeline.indexOf("staged, banRecord = queueOfflineBan(banRecord)")
-    < banPipeline.indexOf("if not ingress():wailsIsConnected() then"),
+    < banPipeline.indexOf(
+      "if ingressOfflineAtDurableBoundary or not ingress():wailsIsConnected() then",
+    ),
   "the complete basis ban must be durably staged before the offline branch can ACK or drop",
 );
 assert.match(
@@ -3069,7 +3946,10 @@ assert.doesNotMatch(
   "queue pressure must fail closed instead of evicting an unpersisted ban",
 );
 assert.match(offlineQueueBlock, /failed to encode queued offline ban, keeping it queued/);
-assert.match(offlineQueueBlock, /return #OFFLINE_STATE\.pendingBans == 0/);
+assert.match(
+  offlineQueueBlock,
+  /return allResolved[\s\S]*and #OFFLINE_STATE\.pendingBans == 0/,
+);
 assert.match(server, /spoolPath = 'stuff\/server\/\.offline-ban-spool\.json'/);
 assert.match(
   server,
@@ -3294,6 +4174,7 @@ const banRefreshVector = `
   function WailsSessionSecurityPrivate.resyncAfterControlPlaneFault(reason)
     error("unexpected resync: " .. tostring(reason))
   end
+  function WailsSessionSecurityPrivate.finishControlPlaneInterruption() end
   ${banCacheMutationBlock}
 
   local authoritativeSnapshot = {
@@ -4256,7 +5137,7 @@ assert.match(client, /secure_transport_browser_ready/);
 assert.match(client, /postPendingTransportInit/);
 const secureSendBlock = blockBetween(
   client,
-  "local function secureSend(messageType, payload, priority, lane, receiptId)",
+  "local function secureSend(messageType, payload, priority, lane, receiptId, delivery)",
   "local trustedSecureSend = secureSend",
 );
 assert.match(secureSendBlock, /sessionId = transportSessionId/);
@@ -4296,7 +5177,10 @@ assert.match(transportInstallBlock, /handler = handlerRegistration/);
 assert.match(transportInstallBlock, /sessionId = laneSessionId/);
 assert.match(transportInstallBlock, /epoch = laneSessionEpoch/);
 
-// Ban evidence is exactly 3 seconds of pre-roll plus 2 seconds of post-roll. The client no longer
+// Ban evidence keeps up to one valid three-second recorder segment plus two seconds of post-roll.
+// The evidence encoder uses its own bounded 360p10 track; the shared spectator track made even a
+// fresh two-second clip exceed the complete 1MiB local spool contract in live CEF.
+// The client no longer
 // captures/uploads a separate screenshot at all (removed 2026-07-22): ingress-api derives the
 // ban-detail thumbnail from the uploaded clip's own first frame server-side (via ffmpeg), purely
 // so the ban - which server.lua's requestBanEvidence blocks on the whole evidence round-trip
@@ -4304,6 +5188,7 @@ assert.match(transportInstallBlock, /epoch = laneSessionEpoch/);
 // single-finalize-event payload that silently disappeared inside FXServer either.
 assert.match(nui, /const EVIDENCE_BUFFER_MS = 3_000/);
 assert.match(nui, /const EVIDENCE_POST_ROLL_MS = 2_000/);
+assert.match(nui, /evidenceCanvas\.captureStream\(EVIDENCE_CAPTURE_FPS\)/);
 assert.match(nui, /function applyGameplayProofSetting\(enabled\)/);
 assert.match(nui, /if \(gameplayProofEnabled\) \{[\s\S]*startEvidenceRecorder\(\)/);
 assert.match(nui, /else \{[\s\S]*stopEvidenceRecorder\(\)/);
@@ -4356,7 +5241,8 @@ for (const legacyEvent of [
   assert.doesNotMatch(client, new RegExp(`TriggerServerEvent\\('${legacyEvent.replace(/[.*+?^${}()|[\\]\\]/g, "\\$&")}`));
   assert.doesNotMatch(server, new RegExp(`RegisterServerEvent\\('${legacyEvent.replace(/[.*+?^${}()|[\\]\\]/g, "\\$&")}`));
 }
-assert.match(client, /internalTriggerServerEvent\(data\.eventName, data\.frameJson\)/);
+assert.match(client, /Trusted\.pcall\(internalTriggerServerEvent, data\.eventName, data\.frameJson\)/);
+assert.match(client, /TriggerLatentServerEventInternal[\s\S]*payload:len\(\)[\s\S]*Trusted\.tonumber\(bps\)/);
 assert.match(server, /secureMessageHandlers\.evidence_upload/);
 assert.match(server, /secureMessageHandlers\.live_state/);
 assert.match(server, /secureMessageHandlers\.webrtc_client_event/);
@@ -4627,10 +5513,12 @@ function createIngressConnectRuntime() {
       const websocketSupportsHeaders = true;
       const MAX_INGRESS_WS_MESSAGE_BYTES = 3 * 1024 * 1024;
       const MAX_CONNECTED_MESSAGE_BYTES = 64 * 1024;
-      const MAX_DOWNSTREAM_PUSH_BYTES = 128 * 1024;
-      const MAX_OUTBOUND_REQUEST_BYTES = 512 * 1024;
-      const MAX_REPORT_INTEGRITY_REQUEST_BYTES = 2 * 1024 * 1024;
-      const MAX_PENDING_ACKS = 128;
+       const MAX_DOWNSTREAM_PUSH_BYTES = 128 * 1024;
+       const MAX_SOCKET_BUFFERED_BYTES = 2 * 1024 * 1024;
+       const MAX_OUTBOUND_REQUEST_BYTES = 512 * 1024;
+       const MAX_REPORT_INTEGRITY_REQUEST_BYTES = 2 * 1024 * 1024;
+       const MAX_EVIDENCE_UPLOAD_REQUEST_BYTES = 2 * 1024 * 1024;
+       const MAX_PENDING_ACKS = 128;
       const RESERVED_CRITICAL_ACKS = 24;
       const MAX_UPDATE_BUNDLE_FILES = 250;
       const MAX_UPDATE_BUNDLE_BASE64_BYTES = 2_700_000;
@@ -4644,10 +5532,9 @@ function createIngressConnectRuntime() {
       const ALLOWED_DOWNSTREAM_PUSH_TYPES = new Set([
         "configuration:update",
         "webrtc:offer",
-      ]);
-      const pendingById = new Map();
-      const evidenceOutboundByCaptureId = new Map();
-    const outboundRequestPrefix = nodeCrypto.randomBytes(12).toString("hex");
+       ]);
+       const pendingById = new Map();
+       const outboundRequestPrefix = nodeCrypto.randomBytes(12).toString("hex");
       let outboundRequestCounter = 0n;
       let socket = null;
       let sessionInfo = null;
@@ -5562,6 +6449,26 @@ const denseArrayVector = `
     }
   end
   assert(OFFLINE_STATE.validSpoolRecord(validRecord()))
+  local evidenceRecord = validRecord()
+  evidenceRecord.evidenceCaptureId = "12-34-123456789012345"
+  evidenceRecord.operationPriority = 2
+  assert(OFFLINE_STATE.validSpoolRecord(evidenceRecord))
+  for _, invalidCaptureId in ipairs({
+    "",
+    "../escape",
+    "12-34",
+    "12-34-notdecimal",
+    "12/34/123456789012345",
+  }) do
+    local invalidEvidenceRecord = validRecord()
+    invalidEvidenceRecord.evidenceCaptureId = invalidCaptureId
+    assert(not OFFLINE_STATE.validSpoolRecord(invalidEvidenceRecord))
+  end
+  for _, invalidPriority in ipairs({ 0, 4, 1.5, "2" }) do
+    local invalidPriorityRecord = validRecord()
+    invalidPriorityRecord.operationPriority = invalidPriority
+    assert(not OFFLINE_STATE.validSpoolRecord(invalidPriorityRecord))
+  end
   local sparseIdentifiers = validRecord()
   sparseIdentifiers.identifiers = {
     [1] = { type = "LICENSE", value = "license:dense" },
@@ -5784,12 +6691,18 @@ const offlineQueueVector = `
     deadlineEnforced = false,
     announced = false,
     pendingBans = {
-      { playerLicense = "license:a", detectionType = "SpeedHack", banIdentifiers = {} },
+      {
+        playerLicense = "license:a",
+        detectionType = "SpeedHack",
+        operationPriority = 1,
+        banIdentifiers = {},
+      },
     },
     banQueueMax = 1,
     queueOverflowed = false,
     overflowRecord = nil,
     faultLatched = false,
+    recordOwners = setmetatable({}, { __mode = "k" }),
   }
   function OFFLINE_STATE.cacheRecordForReconciliation() end
   function OFFLINE_STATE.validSpoolRecord(record)
@@ -5812,6 +6725,37 @@ const offlineQueueVector = `
   local function GetGameTimer() return 100 end
   local function lockProtectionGate(reason) lockReasons[#lockReasons + 1] = reason end
   ${offlineQueueFunctionBlock}
+  local ownerRecord = {
+    playerLicense = "license:owner",
+    detectionType = "SpeedHack",
+    operationPriority = 1,
+    banIdentifiers = {},
+  }
+  local ownerA = {}
+  local ownerB = {}
+  assert(OFFLINE_STATE.claimRecord(ownerRecord, ownerA))
+  assert(not OFFLINE_STATE.claimRecord(ownerRecord, ownerB))
+  assert(not OFFLINE_STATE.releaseRecord(ownerRecord, ownerB))
+  assert(OFFLINE_STATE.claimRecord(ownerRecord, ownerA))
+  assert(OFFLINE_STATE.releaseRecord(ownerRecord, ownerA))
+  assert(OFFLINE_STATE.claimRecord(ownerRecord, ownerB))
+  assert(OFFLINE_STATE.releaseRecord(ownerRecord, ownerB))
+  local manualUpgrade = {
+    playerLicense = "license:a",
+    detectionType = "Manuell",
+    operationPriority = 2,
+    banIdentifiers = {},
+  }
+  assert(queueOfflineBan(manualUpgrade))
+  assert(OFFLINE_STATE.pendingBans[1] == manualUpgrade)
+  local weakerGameplay = {
+    playerLicense = "license:a",
+    detectionType = "SpeedHack",
+    operationPriority = 1,
+    banIdentifiers = {},
+  }
+  local weakerAccepted, acceptedExisting = queueOfflineBan(weakerGameplay)
+  assert(weakerAccepted and acceptedExisting == manualUpgrade)
   local overflow = {
     playerLicense = "license:b",
     detectionType = "SpeedHack",
@@ -5842,10 +6786,12 @@ const offlineQueueVector = `
   assert(OFFLINE_STATE.faultLatched)
   assert(OFFLINE_STATE.faultRecord == fault)
   assert(OFFLINE_STATE.pendingBans[1].playerLicense == "license:a")
+  assert(OFFLINE_STATE.pendingBans[1].operationPriority == 2)
   assert(OFFLINE_STATE.overflowRecord.playerLicense == "license:b")
   assert(persistCalls >= 3)
-  assert(persistRisks[1] == overflow)
-  assert(persistRisks[2] == upgraded)
+  assert(persistRisks[1] == manualUpgrade)
+  assert(persistRisks[2] == overflow)
+  assert(persistRisks[3] == upgraded)
   assert(persistRisks[persistCalls] == false)
   return true
 `;
