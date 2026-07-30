@@ -1048,14 +1048,16 @@
     if (
       typeof captureId !== 'string'
       || !Number.isInteger(nextChunk)
-      || nextChunk < 1
+      || nextChunk < 0
       || nextChunk > (EVIDENCE_MAX_UPLOAD_BYTES / EVIDENCE_UPLOAD_CHUNK_BYTES)
     ) {
       return;
     }
     let state = evidenceServerAckStates.get(captureId);
     if (!state) {
-      state = { highest: 0, waiters: [] };
+      // -1 means no server boundary has been acknowledged. Zero is the explicit durable-begin
+      // ACK; positive values are the next accepted chunk index.
+      state = { highest: -1, waiters: [] };
       evidenceServerAckStates.set(captureId, state);
     }
     if (nextChunk <= state.highest) return;
@@ -1075,7 +1077,7 @@
   function waitForEvidenceServerAck(captureId, target) {
     let state = evidenceServerAckStates.get(captureId);
     if (!state) {
-      state = { highest: 0, waiters: [] };
+      state = { highest: -1, waiters: [] };
       evidenceServerAckStates.set(captureId, state);
     }
     if (state.highest >= target) return Promise.resolve();
@@ -1551,6 +1553,10 @@
         postRollComplete = true;
       })();
       await postEvidenceUpload({ captureId, phase: 'begin', mimeType: evidenceMimeType });
+      // begin and chunk zero are distinct latent transfers and Cfx only acknowledges local
+      // enqueue. Wait until the server has actually opened/fsynced the capture before allowing
+      // the first video chunk onto the wire.
+      await waitForEvidenceServerAck(captureId, 0);
 
       const uploader = createEvidenceStreamUploader(captureId);
       let segmentChunkIndex = 0;

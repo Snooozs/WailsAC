@@ -2105,21 +2105,45 @@ local function flushOfflineBanQueue()
     end
     local queue = {}
     for index, record in ipairs(OFFLINE_STATE.pendingBans) do queue[index] = record end
-    if OFFLINE_STATE.announcedUploadQueueSize ~= #queue then
-        OFFLINE_STATE.announcedUploadQueueSize = #queue
-        logWarn(('Uploading %d ban(s) queued during offline mode...'):format(#queue))
+    -- Every ban is staged in this durable queue before its live worker starts evidence/remote
+    -- work. Seeing a queued record therefore does NOT mean the control plane is offline. Only
+    -- replay records which no live worker owns; treating the expected ownership window as a
+    -- reconciliation failure used to manufacture a fake connection loss on every online ban.
+    local replayQueue = {}
+    for _, record in ipairs(queue) do
+        if OFFLINE_STATE.recordOwners[record] == nil then
+            replayQueue[#replayQueue + 1] = record
+        end
+    end
+    if #replayQueue == 0 then
+        local busyMarker = -#queue
+        if OFFLINE_STATE.announcedUploadQueueSize ~= busyMarker then
+            OFFLINE_STATE.announcedUploadQueueSize = busyMarker
+            logDev(('deferring %d durably staged ban(s) owned by live worker(s)'):format(#queue))
+        end
+        return false, 'busy'
+    end
+    if OFFLINE_STATE.announcedUploadQueueSize ~= #replayQueue then
+        OFFLINE_STATE.announcedUploadQueueSize = #replayQueue
+        logWarn(('Reconciling %d durably queued ban(s)...'):format(#replayQueue))
     else
-        logDev(('retrying %d queued offline ban upload(s)'):format(#queue))
+        logDev(('retrying %d durable ban reconciliation upload(s)'):format(#replayQueue))
     end
     local allResolved = true
-    for _, record in ipairs(queue) do
+    for _, record in ipairs(replayQueue) do
         if not flushOneOfflineBan(record) then allResolved = false end
     end
-    return allResolved
-        and #OFFLINE_STATE.pendingBans == 0
-        and OFFLINE_STATE.spoolHealthy
-        and not OFFLINE_STATE.queueOverflowed
-        and not OFFLINE_STATE.faultLatched
+    if not allResolved
+        or not OFFLINE_STATE.spoolHealthy
+        or OFFLINE_STATE.queueOverflowed
+        or OFFLINE_STATE.faultLatched
+    then
+        return false, 'failed'
+    end
+    if #OFFLINE_STATE.pendingBans ~= 0 then
+        return false, 'busy'
+    end
+    return true
 end
 
 -- Soft counterpart to lockProtectionGate for a transient connectivity loss during an already-open
@@ -3577,8 +3601,13 @@ refreshBanList = function(connectionEpoch, cacheMutationRevision)
 
     -- Admission remains closed while this yields through serial uploads. A failed/partial flush
     -- leaves OFFLINE_STATE.active set and the queue/identifier overlay intact.
-    if not flushOfflineBanQueue() then
-        enterOfflineModeOrLockGate('queued ban reconciliation failed')
+    local queueFlushed, queueStatus = flushOfflineBanQueue()
+    if not queueFlushed then
+        if queueStatus ~= 'busy' then
+            enterOfflineModeOrLockGate('queued ban reconciliation failed')
+        else
+            logDev('ban-list publication deferred while a live ban worker owns a durable record')
+        end
         return false
     end
     OFFLINE_STATE.mergeReconciliationOverlay(mergedSet, authoritativeSet)
@@ -7629,6 +7658,22 @@ local function handleSecureEvidenceUpload(src, data)
             WailsSessionSecurityPrivate.failEvidenceCapture(src, capture, 'local spool begin failed')
         else
             capture.phase = 'streaming'
+            -- All evidence phases use separate latent transfers. A local NUI send receipt proves
+            -- only that Cfx accepted the transfer, not that the server processed it before the
+            -- next transfer. Explicitly acknowledge the durable begin boundary before ui.js sends
+            -- chunk zero, otherwise a faster chunk can overtake begin and abort a valid capture.
+            local acknowledged = sendSecureControl(src, 'evidence_upload_ack', {
+                captureId = capture.captureId,
+                nextChunk = capture.nextChunk,
+            })
+            if not acknowledged then
+                WailsSessionSecurityPrivate.failEvidenceCapture(
+                    src,
+                    capture,
+                    'failed to acknowledge locally cached evidence begin'
+                )
+                return
+            end
         end
     elseif data.phase == 'chunk' then
         if capture.phase ~= 'streaming'

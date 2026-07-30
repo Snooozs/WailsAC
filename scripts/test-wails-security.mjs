@@ -2619,6 +2619,13 @@ assert.match(
   nui,
   /chunkIndex % EVIDENCE_ACK_WINDOW_CHUNKS === 0[\s\S]*waitForEvidenceServerAck\(captureId, chunkIndex\)/,
 );
+assert.match(
+  nui,
+  /postEvidenceUpload\(\{ captureId, phase: 'begin'[\s\S]*waitForEvidenceServerAck\(captureId, 0\)[\s\S]*createEvidenceStreamUploader\(captureId\)/,
+  "chunk zero must wait for an application-level durable-begin ACK because latent transfers may overtake one another",
+);
+assert.match(nui, /state = \{ highest: -1, waiters: \[\] \}/);
+assert.match(nui, /\|\| nextChunk < 0/);
 assert.doesNotMatch(nui, /EVIDENCE_CHUNK_PACING_MS/);
 assert.match(browserTransport, /delivery: data\.delivery === 'latent' \? 'latent' : 'reliable'/);
 assert.match(
@@ -2661,11 +2668,16 @@ assert.match(
 );
 assert.match(
   blockBetween(client, "secureControlHandlers.evidence_upload_ack", "secureControlHandlers.evidence_capture"),
-  /nextChunk[\s\S]*Trusted\.math\.floor[\s\S]*type = 'evidence_upload_ack'/,
+  /nextChunk[\s\S]*Trusted\.math\.floor[\s\S]*data\.nextChunk < 0[\s\S]*type = 'evidence_upload_ack'/,
 );
 assert.match(
   evidenceUploadHandler,
   /capture\.nextChunk % WailsSessionSecurityPrivate\.evidenceAckWindowChunks == 0[\s\S]*sendSecureControl\(src, 'evidence_upload_ack'[\s\S]*failed to acknowledge locally cached evidence window/,
+);
+assert.match(
+  evidenceUploadHandler,
+  /capture\.phase = 'streaming'[\s\S]*sendSecureControl\(src, 'evidence_upload_ack', \{[\s\S]*nextChunk = capture\.nextChunk[\s\S]*failed to acknowledge locally cached evidence begin/,
+  "the server must ACK the begin phase before accepting chunk zero",
 );
 const liveBanPipeline = blockBetween(
   server,
@@ -3204,6 +3216,16 @@ assert.doesNotMatch(
 assert.match(offlineBanReplayBlock, /OFFLINE_STATE\.claimRecord\(record, owner\)/);
 assert.match(offlineBanReplayBlock, /OFFLINE_STATE\.releaseRecord\(record, owner\)/);
 assert.match(offlineBanReplayBlock, /local allResolved = true/);
+assert.match(
+  offlineBanReplayBlock,
+  /OFFLINE_STATE\.recordOwners\[record\] == nil[\s\S]*return false, 'busy'/,
+  "a live-owned durable record must defer replay instead of being mislabeled as an offline failure",
+);
+assert.doesNotMatch(
+  offlineBanReplayBlock,
+  /Uploading %d ban\(s\) queued during offline mode/,
+  "the general durable queue must not claim that every online ban happened in offline mode",
+);
 assert.match(
   cachedEvidenceFunctionsBlock,
   /record\.evidenceUrl = evidence\.evidenceUrl[\s\S]*record\.evidenceHash = evidence\.evidenceHash[\s\S]*record\.evidenceCaptureId = nil[\s\S]*OFFLINE_STATE\.persistSpool\(record\)[\s\S]*wailsEvidenceDeleteCached\(captureId\)/,
@@ -3914,7 +3936,10 @@ assert.match(
   server,
   /elseif overlay\.pending ~= true[\s\S]*timerReached\(GetGameTimer\(\), overlay\.expiresAt\)/,
 );
-assert.match(refreshBanListSuccessTail, /if not flushOfflineBanQueue\(\) then/);
+assert.match(
+  refreshBanListSuccessTail,
+  /local queueFlushed, queueStatus = flushOfflineBanQueue\(\)[\s\S]*if not queueFlushed then[\s\S]*queueStatus ~= 'busy'[\s\S]*enterOfflineModeOrLockGate\('queued ban reconciliation failed'\)/,
+);
 assert.match(refreshBanListSuccessTail, /enterOfflineModeOrLockGate\('queued ban reconciliation failed'\)/);
 assert.match(server, /enterOfflineModeOrLockGate\('ban list refresh failed'\)/);
 const admissionReadiness = blockBetween(
@@ -3948,7 +3973,7 @@ assert.doesNotMatch(
 assert.match(offlineQueueBlock, /failed to encode queued offline ban, keeping it queued/);
 assert.match(
   offlineQueueBlock,
-  /return allResolved[\s\S]*and #OFFLINE_STATE\.pendingBans == 0/,
+  /if not allResolved[\s\S]*return false, 'failed'[\s\S]*if #OFFLINE_STATE\.pendingBans ~= 0 then[\s\S]*return false, 'busy'[\s\S]*return true/,
 );
 assert.match(server, /spoolPath = 'stuff\/server\/\.offline-ban-spool\.json'/);
 assert.match(
@@ -4101,7 +4126,9 @@ assert.doesNotMatch(
   /enterOfflineModeOrLockGate\('malformed ban list (?:response|snapshot)'\)/,
   "malformed authenticated snapshots must lock immediately instead of receiving connectivity grace",
 );
-const banFlushPosition = refreshBanListBlock.indexOf("if not flushOfflineBanQueue() then");
+const banFlushPosition = refreshBanListBlock.indexOf(
+  "local queueFlushed, queueStatus = flushOfflineBanQueue()",
+);
 const banFinalFencePosition = refreshBanListBlock.lastIndexOf(
   "if connectionEpoch ~= WailsSessionSecurityPrivate.controlPlaneConnectionEpoch",
 );
