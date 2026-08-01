@@ -3,9 +3,13 @@ import { z } from "zod";
 import { canonicalizeIpAddress } from "@wails/crypto";
 import { db, Prisma } from "@wails/database";
 import {
+  DEFAULT_LICENSE_CONFIGURATION,
+  isLegacyDetectionPolicy,
+  legacyDetectionPolicyCompatibilityErrors,
   latestWailsVersion,
   type LicenseConfiguration,
   type LicenseSettings,
+  type LegacyDetectionPolicy,
 } from "@wails/types";
 import {
   getAccessibleLicenseWhere,
@@ -173,6 +177,7 @@ licensesRouter.patch("/licenses/:id", async (req, res) => {
 
   const nextServerIp = parsed.data.serverIp !== undefined ? parsed.data.serverIp || null : undefined;
   const ipChanged = nextServerIp !== undefined && nextServerIp !== license.serverIp;
+  const previousIpSessionNeedsInvalidation = license.serverIp !== null && ipChanged;
 
   try {
     if (nextServerIp) {
@@ -213,7 +218,7 @@ licensesRouter.patch("/licenses/:id", async (req, res) => {
     // now-stale in-memory copy of this license (the session is never re-checked against the DB
     // after connect - see apps/ingress-api/src/ws.ts). Without this, it would keep running on the
     // old IP indefinitely alongside whatever now legitimately connects from the new one.
-    if (ipChanged) {
+    if (previousIpSessionNeedsInvalidation) {
       try {
         await publishDownstreamEventRequired(license.id, {
           type: "session:invalidate",
@@ -261,6 +266,7 @@ const settingValueSchema = z.union([
   z.number().finite(),
   z.string().max(2048),
   z.array(z.string().max(256)).max(256),
+  z.custom((value) => isLegacyDetectionPolicy(value), "invalid_legacy_detection_policy"),
   z.null(),
 ]);
 const settingsSchemaV2 = z
@@ -294,6 +300,19 @@ licensesRouter.patch("/licenses/:id/settings", async (req, res) => {
   const parsed = settingsSchemaV2.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: "invalid_body", details: parsed.error.flatten() });
   const settings = withLicenseSettingsDefaults(parsed.data as LicenseSettings);
+  const configuration = withLicenseConfigurationDefaults(
+    license.configuration as LicenseConfiguration
+  );
+  const compatibilityErrors = legacyDetectionPolicyCompatibilityErrors(
+    configuration,
+    settings.LegacyDetectionPolicy as LegacyDetectionPolicy
+  );
+  if (compatibilityErrors.length > 0) {
+    return res.status(400).json({
+      error: "legacy_policy_incompatible",
+      details: compatibilityErrors,
+    });
+  }
   const updated = await updateLicenseWithPolicyRevision(
     license.id,
     { settings },
@@ -312,7 +331,13 @@ licensesRouter.patch("/licenses/:id/settings", async (req, res) => {
   res.json(withLicenseSettingsDefaults((updated.settings ?? {}) as LicenseSettings));
 });
 
-const configurationSchema = z.record(z.string(), z.boolean());
+const configurationKeys = new Set(Object.keys(DEFAULT_LICENSE_CONFIGURATION));
+const configurationSchema = z
+  .record(z.string().min(1).max(64), z.boolean())
+  .refine(
+    (configuration) => Object.keys(configuration).every((key) => configurationKeys.has(key)),
+    { message: "unknown_detection" }
+  );
 
 licensesRouter.patch("/licenses/:id/configuration", async (req, res) => {
   const license = await getLicenseForPermission(req.params.id, req.user!, "CONFIGURATION");
@@ -322,6 +347,17 @@ licensesRouter.patch("/licenses/:id/configuration", async (req, res) => {
   if (!parsed.success) return res.status(400).json({ error: "invalid_body" });
 
   const configuration = withLicenseConfigurationDefaults(parsed.data);
+  const settings = withLicenseSettingsDefaults((license.settings ?? {}) as LicenseSettings);
+  const compatibilityErrors = legacyDetectionPolicyCompatibilityErrors(
+    configuration,
+    settings.LegacyDetectionPolicy as LegacyDetectionPolicy
+  );
+  if (compatibilityErrors.length > 0) {
+    return res.status(400).json({
+      error: "legacy_policy_incompatible",
+      details: compatibilityErrors,
+    });
+  }
   const updated = await updateLicenseWithPolicyRevision(
     license.id,
     { configuration },

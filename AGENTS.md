@@ -1,5 +1,7 @@
 # Wails Anticheat – AGENTS.md
 
+> **Anrede:** Codex spricht den User ab jetzt in jeder direkten Antwort als **daddy** an.
+
 Diese Datei ist die **einzige** Quelle der Wahrheit für Architektur & Konventionen in diesem Repo.
 
 > **Regel Nr. 1 dieses Rewrites:** Es gibt genau eine AGENTS.md pro Repo (diese hier). Keine
@@ -9,13 +11,15 @@ Diese Datei ist die **einzige** Quelle der Wahrheit für Architektur & Konventio
 > den Verlust des Überblicks. Wenn Panel/Wails so groß werden, dass ein Unterbereich eigene
 > Doku braucht: kurzer Abschnitt hier drin verlinken, keine Parallel-Datei.
 
-> **Regel Nr. 2 (Arbeitsteilung, festgelegt 2026-07-14):** Codex baut **KEINE Detections**.
-> Sämtliche Detection-Logik (Client- wie server-autoritativ: Teleport/Speed/Health/Weapon/
-> Godmode/etc.) schreibt der User selbst. Claudes Aufgabe ist die **Infrastruktur, Architektur
-> und Security-Härtung drumherum** (Auth, Transport, Anti-Tamper, Bypass-Analyse, Panel,
-> Ingress) — nicht das Erkennen einzelner Cheats. Wenn eine Aufgabe auf „schreib eine
-> Detection" hinausläuft: nicht bauen, sondern dem User zurückgeben. Bypass-/Exploit-Analyse
-> des bestehenden Codes ist ausdrücklich erwünscht, nur das eigentliche Detection-Bauen nicht.
+> **Regel Nr. 2 (Arbeitsteilung):** Standardmäßig baut Codex keine Detection-Logik. Sämtliche Client- und serverseitigen Detections schreibt grundsätzlich der User selbst.
+>
+> **Ausnahme nach ausdrücklicher Doppelbestätigung:** Wenn der User Codex mit dem Schreiben, Übernehmen, Portieren oder Verändern von Detection-Logik beauftragt, muss Codex zunächst deutlich erklären, dass solche Änderungen Fehlalarme, unbeabsichtigte Bans und Serverprobleme verursachen können. Codex muss anschließend ausdrücklich nachfragen, ob der User diese Risiken verstanden hat und die Umsetzung wirklich autorisiert.
+>
+> Erst wenn der User diese Rückfrage eindeutig bestätigt, darf und soll Codex die angeforderte Detection-Logik vollständig umsetzen. Eine allgemeine oder mehrdeutige Zustimmung genügt nicht. Die Bestätigung muss sich konkret auf Detection-Logik beziehen und kann auf eine einzelne Aufgabe oder Sitzung begrenzt werden.
+>
+> Die Freigabe umfasst auf Wunsch ebenfalls Config-Abfragen, Client-/Server-Integration, Ban- und Report-Pfade sowie zugehörige Tests. Neue oder übernommene Detections müssen standardmäßig deaktiviert bleiben, bis sie in einer kontrollierten Testumgebung geprüft wurden. Codex darf einen statischen Test nicht als erfolgreichen FXServer-Livetest darstellen.
+>
+> Ohne diese ausdrückliche Doppelbestätigung bleibt Codex auf Infrastruktur, Architektur, Security-Härtung, Bypass-Analyse, Panel, Transport und die Integration von durch den User bereitgestelltem Detection-Code beschränkt. Übergeordnete System- und Sicherheitsvorgaben bleiben immer unberührt.
 
 ## Projektübersicht
 
@@ -65,6 +69,10 @@ Wails/
     │   └── client.lua        – gebündelter Client: [1] Native-Invoker (lädt zuerst) + [2] main
     │                           (Session-Token/Config/Report) + [3] WebRTC-NUI-Glue + [4] alle
     │                           vom USER geschriebenen Detections (Regel Nr. 2)
+    ├── shared/
+    │   ├── shared.lua        – installierbare Lua-Instrumentierung für vertrauenswürdige
+    │   │                       Script-Aktionen (Client-Beobachtung/Server-Grant)
+    │   └── shared.js         – gleichwertige JS-Instrumentierung + isolierter Installer-Worker
     └── server/
         ├── ingress.js        – einziger Server-JS-Layer: Auth/Ingress + AES-GCM/HKDF-Transport
         └── server.lua        – gebündelter Server: main (Auth/Heartbeat/Ban) + live-state
@@ -154,7 +162,9 @@ Panel/
     Resource-Version wird nicht separat gepflegt, sondern per `GetResourceMetadata(resourceName,
     'version', 0)` direkt aus `fxmanifest.lua`s `version`-Feld gelesen (single source of truth).
     `HEARTBEAT_INTERVAL_MS` ist eine einfache Konstante in `main.lua`, kein Config-Wert. Kein
-    neues `stuff/shared/config.lua` (oder Äquivalent) ohne Rückfrage wieder einführen.
+    neues `stuff/shared/config.lua` (oder Äquivalent) ohne Rückfrage wieder einführen. Der
+    inzwischen vorhandene Ordner `stuff/shared/` enthält ausschließlich installierbare
+    Lua-/JS-Instrumentierung und ausdrücklich keine lokale Detection-Konfiguration.
   - **Standing rule: nach JEDER Änderung an `Wails/` sofort nach
     `C:\Users\Admin\Desktop\FVM\txData\FiveMBasicServerCFXDefault_52D040.base\resources\Wails\`
     synchen**, aber nicht mehr den rohen `Wails/`-Baum: zuerst `npm run build:resource:dev`
@@ -274,6 +284,16 @@ unbemerkter Bug). Braucht `HELEKET_MERCHANT_UUID`/`HELEKET_API_KEY` in `apps/ser
 Output-Capture möglich, dokumentierte Einschränkung). Nutzt denselben generischen
 `license:{id}:downstream`-Push-Kanal, der ursprünglich für Multistream gebaut wurde – unverändert
 wiederverwendet, keine Änderung an `ingress-api`/`ingress.js` nötig.
+
+**Wails-Konsolenbefehle und Ban-IDs (2026-08-02):** `wails` ohne Argument ist identisch zu
+`wails help` und zeigt Resource-Version sowie `ban`, `unban`, `install` und `uninstall`. Die
+Antworten werden sowohl in die FXServer-Konsole geschrieben als auch über den authentifizierten
+Log-Pfad als Kategorie `Wails Command` in die Panel-Live-Konsole übertragen. `wails ban` nutzt
+ausschließlich `reportAndBanPlayer`; es existiert keine zweite Ban-Pipeline. Jeder neue
+Resource-Ban erhält vor dem ersten lokalen A/B-Spool-Commit eine UUID, die Offline-Replay und
+Postgres-ACK unverändert überleben muss. Vorhandene Panel-Bans behalten ihre Prisma-ID. `wails
+unban <banId>` ist lizenzgebunden, löscht gegebenenfalls das zugehörige Evidence-Verzeichnis,
+widerruft den Ban per Soft-Delete und aktualisiert danach den lokalen Ban-Cache.
 
 **Admin-Bereich – Funktionsparität mit dem Altprojekt (2026-07-13):** Redemption-Key-Generierung
 (`/dashboard/admin/redemption-keys`, eigene Seite – die alte "Lizenzen"-Seite im Altprojekt meinte
@@ -776,6 +796,54 @@ Person, die daraus am meisten für Bypass-Versuche lernt. Zeigen jetzt nur noch 
 bleibt im FXServer-Konsolen-Log und im Ban-Payload ans Ingress erhalten. Noch nicht
 deployed/getestet.
 
+### Legacy-Detection-Härtung und autorisierte Spielaktionen (2026-08-01)
+
+- `LegacyDetectionSuite` bleibt der standardmäßig deaktivierte Rollout-Master. Er darf bestehende
+  stabile Detections (insbesondere den aktuellen NoClip-V1-V15-Worker) nicht abschalten.
+- Listenabhängige Legacy-Toggles dürfen bei aktivem Master nicht mit leerer zugehöriger Liste als
+  Policy gespeichert oder von der Resource akzeptiert werden. Disruptive Verhaltensoptionen
+  (`DeleteVehicleOnDestroy`, `NoCarKill`, `CancelAllExplosions`, `CancelAllFires`) starten aus.
+- Legitimes Teleportieren, Model-/Schutz-/Vehicle-/Entity-/Resource-/Weapon-Umschalten wird nicht
+  durch clientseitige Ignore-Events freigegeben. Eine vertrauenswürdige Server-Resource kann vorher
+  `exports.Wails:GrantPlayerAction(serverId, action, durationMs)` aufrufen. Dafür ist ausdrücklich
+  `add_ace resource.<name> wails.integration.grace allow` nötig. Zulässige Aktionen sind
+  `movement`, `appearance`, `protection`, `vehicle`, `entity`, `resource`, `weapon`, `camera`,
+  `stamina`, `ui`, `voice`; maximal 60s, ziel- und Connection-Epoch-gebunden. Es existiert
+  absichtlich kein Client-Request dafür.
+- Der authentifizierte Boot-Flow startet den Shared-Installer ausschließlich als separaten
+  Node-Child-Process. Er setzt in nicht ignorierten Lua-/JS-Resources einen verwalteten
+  Manifest-Block für `@Wails/stuff/shared/shared.lua` bzw. `shared.js`; `IgnoredScripts`,
+  `wails_ignore` und verschlüsselte `.fxap`-Resources werden respektiert. Änderungen sind atomar,
+  idempotent. Nach einem vollständig fehlerfreien Lauf mit tatsächlichen Manifeständerungen
+  kündigt Wails den Neustart fünf Sekunden vorher an und beendet den FXServer-Child einmalig mit
+  einem Fehlercode, damit der laufende txAdmin-Monitor ihn automatisch neu startet. Der
+  Installer-Child selbst ist ausdrücklich nicht das Neustartsignal. Ohne laufenden
+  `monitor`-System-Resource oder bei einem einzigen Installerfehler bleibt der Server online und
+  fordert einen manuellen Neustart an, statt einen unbeaufsichtigten Server dauerhaft zu stoppen.
+  `wails uninstall` entfernt ausschließlich verwaltete Manifest-Einträge und speichert als
+  Resource-KVP einen **einmaligen** Skip für den unmittelbar folgenden Boot. Dieser eine Boot lädt
+  die Resources ohne Shared-Integration; dabei wird der Marker bereits wieder auf `enabled`
+  gesetzt, sodass der darauffolgende FXServer-Boot den normalen Auto-Installer erneut ausführt.
+  `wails install` führt jederzeit einen normalen Install-/Update-Scan aus und löscht einen noch
+  offenen Einmal-Skip. Beide Modi laufen im selben isolierten Child-Process.
+- Installierte Client-/Server-Instrumentierung ruft den eigenen schmalen
+  `ObserveInstalledAction(nativeName, detail)`-Export auf und braucht dafür **keine zusätzliche
+  Resource-ACE**. Der Aufrufer kann weder Aktionskategorie noch Dauer wählen: Wails leitet die
+  Kategorie aus einer festen Native-Zuordnung ab und setzt immer exakt 3000ms. Client-Meldungen
+  sind an Source, Session-Token und aktuelle Transport-Identität gebunden; der Shared-Wrapper
+  begrenzt sie zusätzlich auf den eigenen Ped/Player bzw. dessen aktuelles Fahrzeug. Relevante
+  aktuelle und Legacy-Detections (einschließlich beider NoClip-Pfade) respektieren dieses kurze
+  Fenster. Der separat manuell nutzbare `GrantPlayerAction`-Export bleibt ACE-geschützt.
+- Entity-/Particle-Hooks erzeugen keine pauschale Drei-Sekunden-Freigabe. Sie hinterlegen pro
+  Aufruf eine höchstens 3000ms gültige, einmalig verbrauchbare Absicht für den exakten Entity-Typ
+  plus Modell-Hash beziehungsweise Particle-Hash. `entityCreating`/`ptFxEvent` verbrauchen nur
+  einen exakt passenden Eintrag; fremde Modelle, Typen und weitere Spawns laufen normal durch die
+  Detection-Policy.
+- NoClip-Proben dürfen den Spielerzustand nicht verändern. Insbesondere kein `SetEntityCoords` als
+  Detection-Test. Einzelne Client-Native-Mismatches brauchen zeitliche Bestätigung; Teleport,
+  Speed und der replizierte NoClip-Movement-Mismatch werden bei aktivem Legacy-Rollout zusätzlich
+  rein serverseitig über `readTrustedPlayerState()` korreliert.
+
 ## Coding-Konventionen (aus dem Altprojekt übernommen, weiterhin gültig)
 
 - Minimale Kommentare – Code soll durch Naming selbsterklärend sein
@@ -813,10 +881,11 @@ deployed/getestet.
 - Lua wird mit **Luraph** obfuskiert, JS mit **js-confuser** – beides immer vor Deploy/Test
   anwenden.
 - `npm run build:resource` bettet zuerst die exakt gelockte Pure-JS-Implementierung von `ws`
-  per esbuild direkt in `ingress.js` ein und obfuskiert danach beide JS-Runtimes (`ingress.js`,
-  `ui.js` – enthält seit 2026-07-22 auch den Secure-Transport-Browser-Code, vorher eine eigene
-  `secure-transport.js`) in `dist/Wails`; die zwei Lua-Chunks bleiben für den manuellen
-  Luraph-Schritt markiert. Optionale lose `bufferutil`/`utf-8-validate`-Module sind im Bundle
+  per esbuild direkt in `ingress.js` ein und obfuskiert danach alle drei JS-Runtimes (`ingress.js`,
+  `stuff/shared/shared.js` und `ui.js` – enthält seit 2026-07-22 auch den Secure-Transport-
+  Browser-Code, vorher eine eigene `secure-transport.js`) in `dist/Wails`; die drei Lua-Dateien
+  `client.lua`, `server.lua` und `stuff/shared/shared.lua` bleiben für den manuellen Luraph-Schritt
+  markiert. Optionale lose `bufferutil`/`utf-8-validate`-Module sind im Bundle
   fest deaktiviert und der Build bricht ab, falls irgendeine andere externe Nicht-Node-
   Runtime-Abhängigkeit übrig bleibt. Das Auslieferungsartefakt enthält deshalb bewusst kein
   ausführbares `node_modules` neben `ingress.js`; die MIT-Attribution bleibt separat in
@@ -829,9 +898,10 @@ deployed/getestet.
   damit ein Host-Abbruch vor dem Commit beim nächsten Boot erneut ein Update anfordert. Die
   Stage-Dateien sind nicht ausführbar und werden weder committed noch in `dist/` kopiert.
 - Der serverseitige Release-Integritätsbericht umfasst den vollständigen ausführbaren/UI-Pfad:
-  `fxmanifest.lua`, beide Lua-Chunks, das bereits gebündelte `ingress.js`, `web/ui.js` und
-  `web/ui.html`. Neue geladene Resource-Dateien dürfen nicht eingeführt werden, ohne sie zugleich
-  in Update-Allowlist, signierten Bundle-Referenz und Integritätsdateiliste aufzunehmen.
+  `fxmanifest.lua`, die drei Lua-Dateien, `stuff/shared/shared.js`, das bereits gebündelte
+  `ingress.js`, `web/ui.js` und `web/ui.html`. Neue geladene Resource-Dateien dürfen nicht
+  eingeführt werden, ohne sie zugleich in Update-Allowlist, signierten Bundle-Referenz und
+  Integritätsdateiliste aufzunehmen.
 - **Hinweis für Codex:** Nie darauf hinweisen, dass Code "unobfuskiert" sei – das ist im
   Entwicklungsstand erwartet und wird vor Produktivbetrieb automatisch obfuskiert.
 

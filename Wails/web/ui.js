@@ -2032,4 +2032,50 @@
       });
   }
   announceWebrtcBrowserReady(0);
+
+  // Legacy NUI DevTools detector. FiveM mirrors every NUI console call into F8, so ask Lua whether
+  // both existing rollout gates are armed before emitting the inspection object. This keeps the
+  // default-disabled detector completely silent while preserving it when explicitly enabled.
+  let legacyDevtoolsSignalInFlight = false;
+  function signalLegacyDevtoolsInspection() {
+    if (legacyDevtoolsSignalInFlight) return;
+    legacyDevtoolsSignalInFlight = true;
+    fetch(`https://${GetParentResourceName()}/legacy_devtools`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json; charset=UTF-8' },
+      body: '{}',
+    })
+      .catch(() => {})
+      .finally(() => {
+        setTimeout(() => {
+          legacyDevtoolsSignalInFlight = false;
+        }, 10000);
+      });
+  }
+
+  const legacyDevtoolsProbe = Object.create(new Error(), {
+    message: {
+      configurable: false,
+      get() {
+        signalLegacyDevtoolsInspection();
+        return '';
+      },
+    },
+  });
+
+  async function runLegacyDevtoolsProbe() {
+    try {
+      const response = await fetch(`https://${GetParentResourceName()}/legacy_devtools_config`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json; charset=UTF-8' },
+        body: '{}',
+      });
+      if (!response.ok) return;
+      const body = await response.json();
+      if (body && body.success === true && body.enabled === true) {
+        console.log(legacyDevtoolsProbe);
+      }
+    } catch (_) {}
+  }
+  setInterval(runLegacyDevtoolsProbe, 10000);
 })();

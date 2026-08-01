@@ -3,6 +3,7 @@
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import nodeVm from "node:vm";
 import { spawnSync } from "node:child_process";
@@ -40,6 +41,8 @@ const requiredPaths = [
   "stuff/client/client.lua",
   "web/ui.html",
   "web/ui.js",
+  "stuff/shared/shared.lua",
+  "stuff/shared/shared.js",
   "stuff/server/ingress.js",
   "stuff/server/server.lua",
   "fxmanifest.lua",
@@ -107,6 +110,8 @@ local function resetStorage()
         'stuff/client/client.lua',
         'web/ui.html',
         'web/ui.js',
+        'stuff/shared/shared.lua',
+        'stuff/shared/shared.js',
         'stuff/server/ingress.js',
         'stuff/server/server.lua',
         'fxmanifest.lua',
@@ -126,6 +131,8 @@ local function newFiles(version)
         { path = 'stuff/client/client.lua', content = 'new:stuff/client/client.lua' },
         { path = 'web/ui.html', content = 'new:web/ui.html' },
         { path = 'web/ui.js', content = 'new:web/ui.js' },
+        { path = 'stuff/shared/shared.lua', content = 'new:stuff/shared/shared.lua' },
+        { path = 'stuff/shared/shared.js', content = 'new:stuff/shared/shared.js' },
         { path = 'stuff/server/ingress.js', content = 'new:stuff/server/ingress.js' },
         { path = 'stuff/server/server.lua', content = 'new:stuff/server/server.lua' },
         { path = 'fxmanifest.lua', content = "version '" .. version .. "'\\n" },
@@ -229,7 +236,7 @@ assert.equal(runStatus, lua.LUA_OK, `updater vector must run: ${runError}`);
 assert.equal(lua.lua_toboolean(vm, -1), true);
 lua.lua_close(vm);
 
-const luraphPaths = ["stuff/client/client.lua", "stuff/server/server.lua"];
+const luraphPaths = ["stuff/client/client.lua", "stuff/server/server.lua", "stuff/shared/shared.lua"];
 const sourceLuaHashes = () => Object.fromEntries(
   luraphPaths.map((relativePath) => [
     relativePath,
@@ -261,7 +268,9 @@ assert.ok(stableSourceHashes, "Lua sources kept changing during three consecutiv
 
 const distRoot = path.join(repoRoot, "dist", "Wails");
 const distIngressPath = path.join(distRoot, "stuff", "server", "ingress.js");
+const distSharedJsPath = path.join(distRoot, "stuff", "shared", "shared.js");
 const distIngress = fs.readFileSync(distIngressPath, "utf8");
+const distSharedJs = fs.readFileSync(distSharedJsPath, "utf8");
 assert.ok(distIngress.length > 100_000, "obfuscated ingress.js must contain the bundled ws runtime");
 assert.equal(fs.existsSync(path.join(distRoot, "node_modules")), false);
 assert.equal(fs.existsSync(path.join(distRoot, "web", "ui.html")), true);
@@ -283,6 +292,92 @@ const syntax = spawnSync(process.execPath, ["--check", distIngressPath], {
   encoding: "utf8",
 });
 assert.equal(syntax.status, 0, `built ingress.js syntax failed:\n${syntax.stderr}`);
+const sharedSyntax = spawnSync(process.execPath, ["--check", distSharedJsPath], {
+  cwd: repoRoot,
+  encoding: "utf8",
+});
+assert.equal(sharedSyntax.status, 0, `built shared.js syntax failed:\n${sharedSyntax.stderr}`);
+
+const builtSharedObservations = [];
+const builtSharedClientSandbox = {
+  Date,
+  Map,
+  exports: {
+    Wails: {
+      ObserveInstalledAction(nativeName, detail) {
+        builtSharedObservations.push({ nativeName, detail });
+        return true;
+      },
+    },
+  },
+  GetGameTimer: () => 1000,
+  GetVehiclePedIsIn: () => 55,
+  IsDuplicityVersion: () => false,
+  PlayerId: () => 4,
+  PlayerPedId: () => 44,
+  SetVehicleFixed: () => true,
+};
+builtSharedClientSandbox.globalThis = builtSharedClientSandbox;
+nodeVm.runInNewContext(distSharedJs, builtSharedClientSandbox, {
+  filename: distSharedJsPath,
+  timeout: 5_000,
+});
+builtSharedClientSandbox.SetVehicleFixed(55);
+assert.deepEqual(builtSharedObservations, [{
+  nativeName: "SetVehicleFixed",
+  detail: undefined,
+}]);
+
+const builtInstallerFixtureRoot = fs.mkdtempSync(path.join(os.tmpdir(), "wails-built-installer-"));
+try {
+  const resourcePath = path.join(builtInstallerFixtureRoot, "fixture");
+  fs.mkdirSync(resourcePath);
+  const manifestPath = path.join(resourcePath, "fxmanifest.lua");
+  fs.writeFileSync(manifestPath, "fx_version 'cerulean'\nclient_script 'client.lua'\n", "utf8");
+  const installer = spawnSync(process.execPath, [distSharedJsPath, "--wails-install"], {
+    cwd: repoRoot,
+    encoding: "utf8",
+    input: JSON.stringify({
+      mode: "install",
+      ignoredResources: [],
+      resources: [{
+        name: "fixture",
+        path: resourcePath,
+        manifest: "fxmanifest.lua",
+        hasLua: true,
+        hasJs: false,
+        ignore: false,
+      }],
+    }),
+    maxBuffer: 1024 * 1024,
+  });
+  assert.equal(installer.status, 0, `obfuscated shared installer failed:\n${installer.stdout}\n${installer.stderr}`);
+  assert.equal(JSON.parse(installer.stdout).installed, 1);
+  assert.match(fs.readFileSync(manifestPath, "utf8"), /@Wails\/stuff\/shared\/shared\.lua/);
+
+  const uninstaller = spawnSync(process.execPath, [distSharedJsPath, "--wails-install"], {
+    cwd: repoRoot,
+    encoding: "utf8",
+    input: JSON.stringify({
+      mode: "uninstall",
+      ignoredResources: [],
+      resources: [{
+        name: "fixture",
+        path: resourcePath,
+        manifest: "fxmanifest.lua",
+        hasLua: true,
+        hasJs: false,
+        ignore: false,
+      }],
+    }),
+    maxBuffer: 1024 * 1024,
+  });
+  assert.equal(uninstaller.status, 0, `obfuscated shared uninstaller failed:\n${uninstaller.stdout}\n${uninstaller.stderr}`);
+  assert.equal(JSON.parse(uninstaller.stdout).removed, 1);
+  assert.doesNotMatch(fs.readFileSync(manifestPath, "utf8"), /@Wails\/stuff\//);
+} finally {
+  fs.rmSync(builtInstallerFixtureRoot, { recursive: true, force: true });
+}
 
 const nativeRequire = createRequire(import.meta.url);
 const allowedBuiltins = new Set(

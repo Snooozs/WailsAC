@@ -466,6 +466,9 @@ export async function handlePlayerState(license: License, payload: unknown): Pro
 }
 
 const reportBanSchema = z.object({
+  // New Wails resources allocate this before durable local staging so the same immutable receipt
+  // survives offline replay. Optional keeps rolling upgrades and pre-existing spool records valid.
+  banId: z.string().uuid().optional(),
   playerLicense: z.string().min(1).max(256),
   playerName: z.string().min(1).max(128),
   identifiers: z.array(identifierSchema).min(1).max(32),
@@ -481,10 +484,51 @@ const reportBanSchema = z.object({
   expiresAtUnix: z.number().int().positive().max(4_102_444_800).optional(),
 }).strict();
 
+type ReportBanData = z.infer<typeof reportBanSchema>;
+
+async function findExistingBanReceipt(
+  license: License,
+  data: ReportBanData
+): Promise<HandlerResult | null> {
+  if (!data.banId) return null;
+  const existing = await db.ban.findUnique({
+    where: { id: data.banId },
+    include: { player: true, identifiers: true },
+  });
+  if (!existing) return null;
+
+  const expectedIdentifiers = new Set(
+    (data.banIdentifiers ?? data.identifiers).map(({ type, value }) => `${type}\u0000${value}`)
+  );
+  const actualIdentifiers = new Set(
+    existing.identifiers.map(({ type, value }) => `${type}\u0000${value}`)
+  );
+  const existingExpiry = existing.expiresAt
+    ? Math.floor(existing.expiresAt.getTime() / 1000)
+    : undefined;
+  const matches = existing.licenseId === license.id
+    && existing.player.playerLicense === data.playerLicense
+    && existing.reason === data.reason
+    && existing.detectionType === data.detectionType
+    && (existing.evidenceUrl ?? undefined) === data.evidenceUrl
+    && (existing.ruleVersion ?? undefined) === data.ruleVersion
+    && (existing.evidenceHash ?? undefined) === data.evidenceHash
+    && existingExpiry === data.expiresAtUnix
+    && actualIdentifiers.size === expectedIdentifiers.size
+    && [...expectedIdentifiers].every((identifier) => actualIdentifiers.has(identifier));
+  if (!matches) return { ok: false, error: "ban_id_conflict" };
+  return {
+    ok: true,
+    data: { banId: existing.id, appealDiscordUrl: existing.appealDiscordUrl },
+  };
+}
+
 export async function handleBan(license: License, payload: unknown): Promise<HandlerResult> {
   const parsed = reportBanSchema.safeParse(payload);
   if (!parsed.success) return { ok: false, error: "invalid_body" };
   const data = parsed.data;
+  const existingReceipt = await findExistingBanReceipt(license, data);
+  if (existingReceipt) return existingReceipt;
   const snapshotIdentifiers = [
     ...new Map(
       (data.banIdentifiers ?? data.identifiers).map((identifier) => [
@@ -527,25 +571,78 @@ export async function handleBan(license: License, payload: unknown): Promise<Han
     });
   }
 
-  const ban = await db.ban.create({
-    data: {
-      licenseId: license.id,
-      playerId: player.id,
-      reason: data.reason,
-      detectionType: data.detectionType,
-      evidenceUrl: data.evidenceUrl,
-      ruleVersion: data.ruleVersion,
-      evidenceHash: data.evidenceHash,
-      expiresAt: data.expiresAtUnix ? new Date(data.expiresAtUnix * 1000) : null,
-      appealDiscordUrl: license.appealDiscordUrl,
-      bannedBy: "Wails Anticheat",
-      identifiers: { create: snapshotIdentifiers },
-    },
-    include: { player: true, identifiers: true, identifierAliases: true },
-  });
+  let ban;
+  try {
+    ban = await db.ban.create({
+      data: {
+        id: data.banId,
+        licenseId: license.id,
+        playerId: player.id,
+        reason: data.reason,
+        detectionType: data.detectionType,
+        evidenceUrl: data.evidenceUrl,
+        ruleVersion: data.ruleVersion,
+        evidenceHash: data.evidenceHash,
+        expiresAt: data.expiresAtUnix ? new Date(data.expiresAtUnix * 1000) : null,
+        appealDiscordUrl: license.appealDiscordUrl,
+        bannedBy: "Wails Anticheat",
+        identifiers: { create: snapshotIdentifiers },
+      },
+      include: { player: true, identifiers: true, identifierAliases: true },
+    });
+  } catch (error) {
+    // A crash after Postgres committed but before the ACK reached FXServer replays the same local
+    // receipt. Resolve that race idempotently; every other database failure still propagates.
+    const replayReceipt = await findExistingBanReceipt(license, data);
+    if (replayReceipt) return replayReceipt;
+    throw error;
+  }
 
   publishLicenseEvent(license.id, "ban:created", { ban });
   return { ok: true, data: { banId: ban.id, appealDiscordUrl: ban.appealDiscordUrl } };
+}
+
+const unbanSchema = z.object({
+  banId: z.string().min(1).max(128).regex(/^[A-Za-z0-9_-]+$/),
+}).strict();
+
+export async function handleUnban(license: License, payload: unknown): Promise<HandlerResult> {
+  const parsed = unbanSchema.safeParse(payload);
+  if (!parsed.success) return { ok: false, error: "invalid_body" };
+
+  const ban = await db.ban.findUnique({
+    where: { id: parsed.data.banId },
+    include: { player: true },
+  });
+  if (!ban || ban.licenseId !== license.id || ban.revokedAt !== null) {
+    return { ok: false, error: "ban_not_found" };
+  }
+
+  if (ban.evidenceUrl) {
+    const match = /\/api\/licenses\/[^/]+\/evidence\/([^/?#]+)$/.exec(ban.evidenceUrl);
+    let captureId: string | null = null;
+    try {
+      captureId = match?.[1] ? decodeURIComponent(match[1]) : null;
+    } catch {
+      captureId = null;
+    }
+    const directory = captureId ? getEvidenceDirectoryPath(license.id, captureId) : null;
+    if (!directory) return { ok: false, error: "evidence_cleanup_failed" };
+    await rm(directory, { recursive: true, force: true });
+  }
+
+  const revokedAt = new Date();
+  const revoked = await db.ban.updateMany({
+    where: { id: ban.id, licenseId: license.id, revokedAt: null },
+    data: { revokedAt, revokedBy: "Wails Console" },
+  });
+  if (revoked.count !== 1) return { ok: false, error: "ban_not_found" };
+
+  publishLicenseEvent(license.id, "ban:deleted", { banId: ban.id });
+  return {
+    ok: true,
+    data: { banId: ban.id, playerName: ban.player.playerName },
+  };
 }
 
 // Feeds server.lua's refreshBanList - the reconnect-rejection message shown to a still-banned

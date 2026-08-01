@@ -39,6 +39,10 @@ describe("authoritative ingress policy snapshots", () => {
       configuration: { Teleport: true, NoClip: false },
       runtimeSettings: expect.objectContaining({ EnableBans: true }),
       gameplayProofEnabled: false,
+      legacyDetectionPolicy: expect.objectContaining({
+        ProjectilesLimitIn5Seconds: 8,
+        VehicleWindowMs: 5000,
+      }),
     });
     expect(dbMock.license.findUnique).toHaveBeenCalledWith({
       where: { id: "license-1" },

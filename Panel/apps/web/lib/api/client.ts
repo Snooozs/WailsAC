@@ -36,7 +36,8 @@ const API_URL = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:3001";
 export class ApiError extends Error {
   constructor(
     public status: number,
-    message: string
+    message: string,
+    public body?: Record<string, unknown>
   ) {
     super(message);
   }
@@ -55,7 +56,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   if (res.status === 204) return undefined as T;
   if (!res.ok) {
     const body = await res.json().catch(() => ({}));
-    throw new ApiError(res.status, body.error ?? res.statusText);
+    throw new ApiError(res.status, body.error ?? res.statusText, body);
   }
   return res.json();
 }
@@ -72,7 +73,7 @@ async function requestMultipart<T>(path: string, formData: FormData): Promise<T>
   if (res.status === 204) return undefined as T;
   if (!res.ok) {
     const body = await res.json().catch(() => ({}));
-    throw new ApiError(res.status, body.error ?? res.statusText);
+    throw new ApiError(res.status, body.error ?? res.statusText, body);
   }
   return res.json();
 }

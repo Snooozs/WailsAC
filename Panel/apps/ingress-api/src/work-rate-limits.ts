@@ -3,6 +3,9 @@ export const MESSAGE_WORK_RATE_LIMITS = {
   // headroom while preventing a tiny payload from becoming an unlimited ServerInfo write.
   heartbeat: { capacity: 6, windowMs: 60_000 },
   healthReport: { capacity: 4, windowMs: 60_000 },
+  // Console moderation is human-driven. A separate cap prevents a compromised licensed server
+  // from turning authenticated unban lookups into an unbounded database-write path.
+  unban: { capacity: 20, windowMs: 60_000 },
   // Ban cache refresh runs every 10 seconds. Eight per minute covers that cadence and one
   // immediate recovery refresh without allowing repeated full relational reads.
   getBans: { capacity: 8, windowMs: 60_000 },

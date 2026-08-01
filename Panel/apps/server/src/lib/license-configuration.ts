@@ -1,4 +1,7 @@
 import {
+  DEFAULT_LICENSE_CONFIGURATION,
+  defaultLegacyDetectionPolicy,
+  isLegacyDetectionPolicy,
   RUNTIME_LICENSE_SETTINGS_DEFAULTS,
   type LicenseConfiguration,
   type LicenseSettings,
@@ -10,35 +13,14 @@ import {
  * start disabled. Returning a fresh object prevents callers from accidentally mutating the
  * shared template.
  */
-const DEFAULTS: Readonly<LicenseConfiguration> = Object.freeze({
-  Teleport: true,
-  NoClip: true,
-  SpeedHack: true,
-  Invisible: true,
-  GiveWeapon: true,
-  InfiniteAmmo: true,
-  AimBot: true,
-  ExplosiveBullets: true,
-  SpawnVehicle: true,
-  SpawnPed: true,
-  SpawnObject: true,
-  SpawnExplosion: true,
-  InvisibleExplosion: true,
-  SpawnParticle: true,
-  AttachedParticle: true,
-  SilentAim: false,
-  Magneto: false,
-  "Anti-Invincible V2": false,
-});
-
 export function defaultLicenseConfiguration(): LicenseConfiguration {
-  return { ...DEFAULTS };
+  return { ...DEFAULT_LICENSE_CONFIGURATION };
 }
 
 export function withLicenseConfigurationDefaults(
   configuration: LicenseConfiguration
 ): LicenseConfiguration {
-  return { ...DEFAULTS, ...configuration };
+  return { ...DEFAULT_LICENSE_CONFIGURATION, ...configuration };
 }
 
 const SETTINGS_DEFAULTS: Readonly<LicenseSettings> = Object.freeze({
@@ -57,10 +39,15 @@ const SETTINGS_DEFAULTS: Readonly<LicenseSettings> = Object.freeze({
   LogUnbansToDiscord: false,
   LogConnectionsToDiscord: false,
   ...RUNTIME_LICENSE_SETTINGS_DEFAULTS,
+  LegacyDetectionPolicy: defaultLegacyDetectionPolicy(),
 });
 
 export function defaultLicenseSettings(): LicenseSettings {
-  return { ...SETTINGS_DEFAULTS, IgnoredScripts: [] };
+  return {
+    ...SETTINGS_DEFAULTS,
+    IgnoredScripts: [],
+    LegacyDetectionPolicy: defaultLegacyDetectionPolicy(),
+  };
 }
 
 export function withLicenseSettingsDefaults(settings: LicenseSettings): LicenseSettings {
@@ -71,7 +58,16 @@ export function withLicenseSettingsDefaults(settings: LicenseSettings): LicenseS
       Object.prototype.hasOwnProperty.call(SETTINGS_DEFAULTS, key)
     )
   ) as LicenseSettings;
-  return { ...SETTINGS_DEFAULTS, ...supportedSettings };
+  return {
+    ...SETTINGS_DEFAULTS,
+    ...supportedSettings,
+    IgnoredScripts: Array.isArray(supportedSettings.IgnoredScripts)
+      ? [...supportedSettings.IgnoredScripts]
+      : [],
+    LegacyDetectionPolicy: isLegacyDetectionPolicy(supportedSettings.LegacyDetectionPolicy)
+      ? supportedSettings.LegacyDetectionPolicy
+      : defaultLegacyDetectionPolicy(),
+  };
 }
 
 export const licenseSettingKeys = new Set(Object.keys(SETTINGS_DEFAULTS));

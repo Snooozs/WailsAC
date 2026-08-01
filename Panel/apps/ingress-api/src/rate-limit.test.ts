@@ -55,6 +55,7 @@ describe("fixed-window ingress rate buckets", () => {
   it("gives bodyless and hash/bundle work independent finite budgets", () => {
     expect(MESSAGE_WORK_RATE_LIMITS).toMatchObject({
       heartbeat: { capacity: 6, windowMs: 60_000 },
+      unban: { capacity: 20, windowMs: 60_000 },
       getBans: { capacity: 8, windowMs: 60_000 },
       getPolicy: { capacity: 6, windowMs: 60_000 },
       getUpdate: { capacity: 2, windowMs: 60_000 },

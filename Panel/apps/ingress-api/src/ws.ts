@@ -69,6 +69,7 @@ import {
   blacklistLicense,
   closeOpenPlayerSessions,
   handleBan,
+  handleUnban,
   handleBlacklist,
   handleGetBans,
   handleGetUpdate,
@@ -563,6 +564,8 @@ async function routeMessage(license: License, message: IncomingMessage): Promise
       return handlePlayerState(license, message.payload);
     case "ban":
       return handleBan(license, message.payload);
+    case "unban":
+      return handleUnban(license, message.payload);
     case "logs":
       return handleLogs(license, message.payload);
     case "devLogs":

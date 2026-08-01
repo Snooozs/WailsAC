@@ -733,7 +733,9 @@ local PROTECTED_DYNAMIC_FUNCTION_NAMES = {
     'RegisterResourceAsEventHandler', 'RegisterNuiCallbackType', 'SendNuiMessage',
     'DuplicateFunctionReference', 'DeleteFunctionReference',
     'GetVehiclePedIsIn', 'NetworkGetEntityOwner', 'GetEntityModel', 'GetResourceState',
-    'GetInvokingResource', 'LoadResourceFile', 'GetNumResourceMetadata', 'ToggleUsePickupsForPlayer',
+    'GetVehicleCauseOfDestruction', 'SetWeaponDamageModifier',
+    'GetInvokingResource', 'GetResourceMetadata', 'LoadResourceFile', 'GetNumResourceMetadata',
+    'ToggleUsePickupsForPlayer',
     'GetGameplayCamRot', 'GetGameplayCamCoord', 'IsControlPressed',
     'IsPedArmed', 'IsPedJumping', 'IsPedDoingBeastJump',
     'NetworkIsInSpectatorMode', 'HasPedGotWeapon', 'GetVehicleNumberPlateText', 'GetWeaponDamageType',
@@ -746,6 +748,32 @@ local PROTECTED_DYNAMIC_FUNCTION_NAMES = {
     'GetEntitySpeed', 'GetAmmoInPedWeapon', 'IsPedInAnyVehicle', 'GetEntityHealth', 'GetPedArmour',
     'GetEntityMatrix', 'GetFinalRenderedCamCoord', 'GetFollowPedCamViewMode',
     'GetEntityCollisionDisabled',
+    'GetRenderingCam', 'IsCinematicCamRendering', 'IsCinematicIdleCamRendering',
+    'IsPlayerSwitchInProgress', 'IsCutscenePlaying', 'IsPauseMenuActive',
+    'IsEntityVisible', 'IsEntityVisibleToScript', 'GetEntityAlpha', 'GetUsingnightvision',
+    'GetUsingseethrough', 'GetEntityMaxHealth', 'GetPlayerSprintStaminaRemaining',
+    'GetEntityProofs', 'IsEntityPositionFrozen', 'GetPedInVehicleSeat',
+    'GetVehicleTopSpeedModifier', 'GetVehicleCheatPowerIncrease', 'GetVehicleGravityAmount',
+    'GetCurrentPedWeapon', 'GetBestPedWeapon', 'GetWeaponObjectFromPed',
+    'GetWeaponRecoilShakeAmplitude', 'GetAmmoInClip', 'GetMaxAmmo',
+    'GetEntityPlayerIsFreeAimingAt', 'NetworkGetPlayerIndexFromPed', 'IsEntityAPed',
+    'IsPedAPlayer', 'IsPlayerFreeAiming', 'GetPedLastWeaponImpactCoord',
+    'GetWeapontypeGroup', 'GetDisabledControlNormal', 'GetGameplayCamRelativeHeading',
+    'GetGameplayCamFov', 'GetCollisionNormalOfLastHitForEntity', 'IsUsingKeyboard',
+    'IsGameplayCamShaking', 'IsPedInCover', 'GetModelDimensions', 'HasModelLoaded',
+    'RequestModel', 'HasStreamedTextureDictLoaded', 'SetStreamedTextureDictAsNoLongerNeeded',
+    'UpdateOnscreenKeyboard', 'GetNumResources', 'GetResourceByFindIndex',
+    'GetPlayerServerId', 'GetHashKey', 'GetGamePool', 'GetEntityAttachedTo',
+    'GetPedType', 'GetGroundZFor_3dCoord', 'NetworkGetTalkerProximity', 'MumbleGetTalkerProximity',
+    'GetEntityBoneIndexByName', 'GetWorldPositionOfEntityBone', 'GetPedBoneCoords',
+    'GetScreenCoordFromWorldCoord', 'GetCamActiveViewModeContext', 'GetFinalRenderedCamRot',
+    'IsEntityOnScreen', 'IsEntityOccluded', 'IsVehicleStopped', 'IsVehicleOnAllWheels',
+    'GetVehiclePedIsEntering', 'GetPedParachuteState', 'IsEntityAttached', 'GetClosestVehicle',
+    'GetSeatPedIsTryingToEnter',
+    'NetworkGetNetworkIdFromEntity', 'GetNetworkTime', 'SetEntityCoords',
+    'GetControlNormal', 'GetTimeSinceLastInput', 'GetNuiCursorPosition', 'GetActiveScreenResolution',
+    'SetCursorLocation', 'IsNuiFocused', 'IsHudComponentActive', 'IsDisabledControlPressed',
+    'IsWarningMessageActive', 'GetWarningMessageTitleHash', 'IsPlayerControlOn',
     'IsPedFalling', 'IsPedRagdoll', 'CanPedRagdoll', 'IsPedRunning', 'IsPedSprinting', 'IsPedStrafing', 'IsPedWalking',
     'IsPedStopped', 'IsPedSwimming', 'IsPedSwimmingUnderWater', 'IsPedDiving', 'IsPedClimbing',
     'IsPlayerClimbing', 'IsEntityInAir', 'IsPedRunningRagdollTask', 'IsEntityInWater',
@@ -3361,6 +3389,12 @@ local trustedSessionState = {
     token = nil,
     transportSessionId = nil,
     transportEpoch = nil,
+    legacyDetectionPolicy = {},
+    actionGrants = {},
+    actionGrantRevision = 0,
+    installedActionObservations = {},
+    installedActionBuckets = {},
+    installedNetworkObservationTimes = {},
 }
 
 -- detectionConfig is the actual source of truth IsEnabled reads from - never exposed directly on
@@ -3400,6 +3434,100 @@ local function sanitizeDetectionConfig(config)
     return clean
 end
 
+Trusted.sanitizeLegacyDetectionPolicy = function(policy)
+    if Trusted.type(policy) ~= 'table' then return nil end
+    local schema = {
+        ClientReviveEvent = 'string', IgnoredEvents = 'stringList',
+        IgnoredExecutionPatterns = 'stringList', AddonWeapons = 'stringList',
+        BlackListedWeapons = 'stringList', WhiteListedProjectiles = 'stringList',
+        ProjectilesLimitIn5Seconds = 'number', ProjectileWindowMs = 'number',
+        LogProjectileSpawnsToConsole = 'boolean', BlackListedVehicles = 'stringList',
+        WhiteListedVehicles = 'stringList', VehiclesLimitIn5Seconds = 'number',
+        VehicleWindowMs = 'number', DeleteVehicleOnDestroy = 'boolean', NoCarKill = 'boolean',
+        LogVehicleSpawnsToConsole = 'boolean', BlackListedPeds = 'stringList',
+        WhiteListedPeds = 'stringList', PedsLimitIn5Seconds = 'number', PedWindowMs = 'number',
+        DisableNPCPopulation = 'boolean', LogPedSpawnsToConsole = 'boolean',
+        BlackListedObjects = 'stringList', WhiteListedObjects = 'stringList',
+        ObjectsLimitIn5Seconds = 'number', ObjectWindowMs = 'number',
+        LogObjectSpawnsToConsole = 'boolean', BlackListedExplosions = 'numberList',
+        ExplosionsLimitIn5Seconds = 'number', ExplosionWindowMs = 'number',
+        CancelAllExplosions = 'boolean', CancelAllFires = 'boolean',
+        LogExplosionSpawnsToConsole = 'boolean', WhiteListedParticles = 'stringList',
+        MaxParticleScale = 'number', LogParticleSpawnsToConsole = 'boolean',
+        SuspiciousDropReasons = 'stringList', ChatPayloadFragments = 'stringList',
+    }
+    local clean, seen = {}, 0
+    for key, value in Trusted.next, policy do
+        local expected = schema[key]
+        if not expected then return nil end
+        if expected == 'boolean' then
+            if Trusted.type(value) ~= 'boolean' then return nil end
+            clean[key] = value
+        elseif expected == 'number' then
+            if Trusted.type(value) ~= 'number' or value < 0 or value > 600000 then return nil end
+            if (Trusted.string.match(key, 'LimitIn5Seconds$')
+                or Trusted.string.match(key, 'WindowMs$')) and value < 1
+            then
+                return nil
+            end
+            clean[key] = value
+        elseif expected == 'string' then
+            if Trusted.type(value) ~= 'string' or #value > 256 then return nil end
+            clean[key] = value
+        else
+            if Trusted.type(value) ~= 'table' or #value > 512 then return nil end
+            local copied, entries = {}, 0
+            for index, entry in Trusted.next, value do
+                if Trusted.type(index) ~= 'number' or index ~= Trusted.math.floor(index)
+                    or index < 1 or index > #value
+                    or (expected == 'stringList' and (Trusted.type(entry) ~= 'string'
+                        or #entry < 1 or #entry > 128))
+                    or (expected == 'numberList' and (Trusted.type(entry) ~= 'number'
+                        or entry ~= Trusted.math.floor(entry) or entry < -2147483648
+                        or entry > 4294967295))
+                then
+                    return nil
+                end
+                entries = entries + 1
+                copied[index] = entry
+            end
+            if entries ~= #value then return nil end
+            clean[key] = copied
+        end
+        seen = seen + 1
+    end
+    local expectedCount = 0
+    for key in Trusted.next, schema do
+        expectedCount = expectedCount + 1
+        if clean[key] == nil then return nil end
+    end
+    return seen == expectedCount and clean or nil
+end
+
+Trusted.legacyDetectionPolicyCompatible = function(config, policy)
+    if Trusted.type(config) ~= 'table' or Trusted.type(policy) ~= 'table' then return false end
+    if config.LegacyDetectionSuite ~= true then return true end
+    local requirements = {
+        WeaponBlacklist = 'BlackListedWeapons',
+        ProjectileWhitelist = 'WhiteListedProjectiles',
+        VehicleBlacklist = 'BlackListedVehicles',
+        VehicleWhitelist = 'WhiteListedVehicles',
+        PedBlacklist = 'BlackListedPeds',
+        PedWhitelist = 'WhiteListedPeds',
+        ObjectBlacklist = 'BlackListedObjects',
+        ObjectWhitelist = 'WhiteListedObjects',
+        ExplosionBlacklist = 'BlackListedExplosions',
+        ParticleWhitelist = 'WhiteListedParticles',
+    }
+    for toggle, listKey in Trusted.next, requirements do
+        if config[toggle] == true then
+            local values = policy[listKey]
+            if Trusted.type(values) ~= 'table' or #values == 0 then return false end
+        end
+    end
+    return true
+end
+
 local function detectionConfigsEqual(a, b)
     for key, value in Trusted.next, a do
         if Trusted.rawget(b, key) ~= value then return false end
@@ -3415,22 +3543,42 @@ end
 -- together, then keep echoing the unchanged revision. Recompute two deterministic 31-bit rolling
 -- witnesses from the ACTUAL decision table on every heartbeat. Poly1305 authenticates the resulting
 -- field; this is an integrity witness, not a replacement cryptographic primitive.
-local function detectionConfigFingerprint(config)
-    local keys = {}
-    for key in Trusted.next, config do keys[#keys + 1] = key end
-    Trusted.table.sort(keys)
-
+local function detectionConfigFingerprint(config, legacyPolicy)
     local hash1, hash2 = 104729, 130363
     local function mix(value)
         hash1 = (hash1 * 131 + value) % 2147483647
         hash2 = (hash2 * 137 + value) % 2147483629
     end
-    for index = 1, #keys do
-        local key = keys[index]
-        mix(#key)
-        for byteIndex = 1, #key do mix(Trusted.string.byte(key, byteIndex)) end
-        mix(config[key] == true and 257 or 263)
+    local function visit(value)
+        local valueType = Trusted.type(value)
+        if valueType == 'boolean' then
+            mix(value and 257 or 263)
+        elseif valueType == 'number' then
+            local encoded = Trusted.string.format('%.6f', value)
+            for index = 1, #encoded do mix(Trusted.string.byte(encoded, index)) end
+        elseif valueType == 'string' then
+            mix(#value)
+            for index = 1, #value do mix(Trusted.string.byte(value, index)) end
+        elseif valueType == 'table' then
+            local keys = {}
+            for key in Trusted.next, value do
+                if Trusted.type(key) ~= 'string' and Trusted.type(key) ~= 'number' then return false end
+                keys[#keys + 1] = key
+            end
+            Trusted.table.sort(keys, function(left, right)
+                return Trusted.type(left) == Trusted.type(right) and left < right
+                    or Trusted.type(left) < Trusted.type(right)
+            end)
+            mix(#keys)
+            for index = 1, #keys do
+                if not visit(keys[index]) or not visit(value[keys[index]]) then return false end
+            end
+        else
+            return false
+        end
+        return true
     end
+    if not visit(config) or not visit(legacyPolicy) then return nil end
     return Trusted.tostring(hash1) .. ':' .. Trusted.tostring(hash2)
 end
 
@@ -4226,6 +4374,7 @@ local AUTHORITATIVE_CLIENT_EVENTS = {
     detectionConfigUpdate = 'wails:detection-config:update',
     gameplayProofUpdate = 'wails:gameplay-proof:update',
     nativeWatchUpdate = 'wails:native-watch:update',
+    actionGrantUpdate = 'wails:action-grant:update',
 }
 local REQUIRED_HEARTBEAT_SUCCESSES = 3
 local heartbeatKeyBatch = {} -- [i] = raw 32-byte one-time key; index (counter - heartbeatBatchStartCounter)
@@ -4482,7 +4631,10 @@ local function ensureHeartbeatThreadStarted()
                     .. '|' .. Trusted.tostring(liveStateCounter)
                     .. '|' .. (clientFullyInitialized and '1' or '0')
                     .. '|' .. Trusted.tostring(detectionConfigRevision)
-                    .. '|' .. detectionConfigFingerprint(detectionConfig)
+                    .. '|' .. detectionConfigFingerprint(
+                        detectionConfig,
+                        trustedSessionState.legacyDetectionPolicy
+                    )
                     .. '|' .. Trusted.tostring(gameplayProofRevision)
                     .. '|' .. (gameplayProofEnabled and '1' or '0')
                     .. '|' .. Trusted.tostring(nativeWatchRevision)
@@ -4586,7 +4738,12 @@ internalAddEventHandler(AUTHORITATIVE_CLIENT_EVENTS.detectionReportAck, function
 end)
 
 internalRegisterNetEvent(AUTHORITATIVE_CLIENT_EVENTS.detectionConfigUpdate)
-internalAddEventHandler(AUTHORITATIVE_CLIENT_EVENTS.detectionConfigUpdate, function(token, revision, configuration)
+internalAddEventHandler(AUTHORITATIVE_CLIENT_EVENTS.detectionConfigUpdate, function(
+    token,
+    revision,
+    configuration,
+    legacyPolicy
+)
     if not isAuthoritativeServerEvent('detection-config-update') or token ~= sessionToken then return end
     if not isValidPolicyRevision(revision) then
         Trusted.ReportClientProtocolFailure('invalid-detection-config-revision')
@@ -4594,11 +4751,18 @@ internalAddEventHandler(AUTHORITATIVE_CLIENT_EVENTS.detectionConfigUpdate, funct
     end
     if revision < detectionConfigRevision then return end -- delayed duplicate from an older snapshot
     local cleanConfig = sanitizeDetectionConfig(configuration)
-    if not cleanConfig then
+    local cleanLegacyPolicy = Trusted.sanitizeLegacyDetectionPolicy(legacyPolicy)
+    if not cleanConfig or not cleanLegacyPolicy
+        or not Trusted.legacyDetectionPolicyCompatible(cleanConfig, cleanLegacyPolicy)
+    then
         Trusted.ReportClientProtocolFailure('invalid-detection-config')
         return
     end
-    if revision == detectionConfigRevision and not detectionConfigsEqual(cleanConfig, detectionConfig) then
+    if revision == detectionConfigRevision and (
+        not detectionConfigsEqual(cleanConfig, detectionConfig)
+        or detectionConfigFingerprint(cleanConfig, cleanLegacyPolicy)
+            ~= detectionConfigFingerprint(detectionConfig, trustedSessionState.legacyDetectionPolicy)
+    ) then
         Trusted.ReportClientProtocolFailure('detection-config-revision-collision')
         return
     end
@@ -4606,11 +4770,215 @@ internalAddEventHandler(AUTHORITATIVE_CLIENT_EVENTS.detectionConfigUpdate, funct
     -- current authenticated session, not a new session. Replace the private source of truth and
     -- every integrity baseline/view together inside this non-yielding handler.
     detectionConfig = cleanConfig
+    trustedSessionState.legacyDetectionPolicy = cleanLegacyPolicy
     updateDetectionConfigBaseline(detectionConfig)
     detectionConfigRevision = revision
     trustedDetectionConfigRevision = revision
     trustedWailsTable.DetectionConfig = makeReadonlyConfigView(detectionConfig)
     trustedDetectionConfigView = trustedWailsTable.DetectionConfig
+end)
+
+Trusted.allowedActionGrants = {
+    movement = true,
+    appearance = true,
+    protection = true,
+    vehicle = true,
+    entity = true,
+    resource = true,
+    weapon = true,
+    camera = true,
+    stamina = true,
+    ui = true,
+    voice = true,
+}
+Trusted.installedActionNativeCategories = {
+    SetEntityCoords = 'movement', SetEntityCoordsNoOffset = 'movement',
+    SetPedCoordsKeepVehicle = 'movement', SetPedIntoVehicle = 'movement',
+    TaskWarpPedIntoVehicle = 'movement', StartPlayerTeleport = 'movement',
+    SetPlayerModel = 'appearance', SetVehicleNumberPlateText = 'appearance',
+    SetDefaultVehicleNumberPlateTextPattern = 'appearance',
+    SetEntityVisible = 'appearance', SetEntityHealth = 'protection',
+    ResurrectPed = 'protection', ReviveInjuredPed = 'protection',
+    NetworkResurrectLocalPlayer = 'protection', SetEntityProofs = 'protection',
+    SetEntityCanBeDamaged = 'protection', SetEntityInvincible = 'protection',
+    SetPlayerInvincible = 'protection', SetVehicleFixed = 'vehicle',
+    SetVehicleDeformationFixed = 'vehicle', SetVehicleEngineHealth = 'vehicle',
+    SetVehicleBodyHealth = 'vehicle', SetVehiclePetrolTankHealth = 'vehicle',
+    ModifyVehicleTopSpeed = 'vehicle', SetVehicleEnginePowerMultiplier = 'vehicle',
+    SetVehicleCheatPowerIncrease = 'vehicle', SetVehicleEngineTorqueMultiplier = 'vehicle',
+    SetVehicleGravityAmount = 'vehicle', SetVehicleHandlingFloat = 'vehicle',
+    AddAmmoToPed = 'weapon', AddAmmoToPedByType = 'weapon', RefillAmmoInstantly = 'weapon',
+    SetAmmoInClip = 'weapon', SetPedAmmo = 'weapon', SetPedAmmoByType = 'weapon',
+    GiveWeaponToPed = 'weapon', RemoveAllPedWeapons = 'weapon', RemoveWeaponFromPed = 'weapon',
+    AddPedAmmo = 'weapon', PedSkipNextReloading = 'weapon', CreateWeaponObject = 'weapon',
+    SetWeaponDamageModifier = 'weapon', SetWeaponDamageModifierThisFrame = 'weapon',
+    N_0x4757f00bc6323cfe = 'weapon',
+    CreateObject = 'entity', CreateObjectNoOffset = 'entity', CreateVehicle = 'entity',
+    CreatePed = 'entity', CreatePedInsideVehicle = 'entity', ClonePed = 'entity',
+    ClonePedEx = 'entity', NetworkRegisterEntityAsNetworked = 'entity',
+    StartNetworkedParticleFxLoopedOnEntity = 'entity',
+    StartNetworkedParticleFxLoopedOnEntityBone = 'entity',
+    StartNetworkedParticleFxNonLoopedAtCoord = 'entity',
+    StartNetworkedParticleFxNonLoopedOnEntity = 'entity',
+    StartNetworkedParticleFxNonLoopedOnEntityBone = 'entity',
+    StartNetworkedParticleFxNonLoopedOnPedBone = 'entity',
+    CreateCam = 'camera', CreateCamera = 'camera', CreateCamWithParams = 'camera',
+    CreateCameraWithParams = 'camera', DestroyCam = 'camera', DestroyAllCams = 'camera',
+    RenderScriptCams = 'camera', NetworkSetInSpectatorMode = 'camera',
+    NetworkSetInSpectatorModeExtended = 'camera',
+    RestorePlayerStamina = 'stamina', ResetPlayerStamina = 'stamina',
+    DisplayOnscreenKeyboard = 'ui', DisplayOnscreenKeyboardWithLongerInitialString = 'ui',
+    UpdateOnscreenKeyboard = 'ui', SetMouseCursorActiveThisFrame = 'ui',
+    ShowCursorThisFrame = 'ui', DisableAllControlActions = 'ui', DisableControlAction = 'ui',
+    RequestStreamedTextureDict = 'ui', DrawSprite = 'ui', CreateRuntimeTxd = 'ui',
+    RequestScaleformMovie = 'ui', RequestScaleformMovie_2 = 'ui',
+    MumbleSetTalkerProximity = 'voice', NetworkSetTalkerProximity = 'voice',
+    MumbleSetAudioOutputDistance = 'voice',
+}
+Trusted.installedIntentNativeKinds = {
+    CreateObject = 3, CreateObjectNoOffset = 3, CreateVehicle = 2,
+    CreatePed = 1, CreatePedInsideVehicle = 1, ClonePed = 1, ClonePedEx = 1,
+    StartNetworkedParticleFxLoopedOnEntity = 'particle',
+    StartNetworkedParticleFxLoopedOnEntityBone = 'particle',
+    StartNetworkedParticleFxNonLoopedAtCoord = 'particle',
+    StartNetworkedParticleFxNonLoopedOnEntity = 'particle',
+    StartNetworkedParticleFxNonLoopedOnEntityBone = 'particle',
+    StartNetworkedParticleFxNonLoopedOnPedBone = 'particle',
+}
+Trusted.HasActionGrant = function(action)
+    if Trusted.type(action) ~= 'string' or Trusted.allowedActionGrants[action] ~= true then return false end
+    local expiresAt = trustedSessionState.actionGrants[action]
+    if Trusted.type(expiresAt) ~= 'number' then return false end
+    local now = Wails.Native.GetGameTimer()
+    local remaining = (expiresAt - now) % 4294967296
+    if remaining == 0 or remaining >= 2147483648 then
+        trustedSessionState.actionGrants[action] = nil
+        return false
+    end
+    return true
+end
+
+Trusted.HasInstalledActionObservation = function(action)
+    if Trusted.type(action) ~= 'string' or Trusted.allowedActionGrants[action] ~= true then return false end
+    local expiresAt = trustedSessionState.installedActionObservations[action]
+    if Trusted.type(expiresAt) ~= 'number' then return false end
+    local now = Wails.Native.GetGameTimer()
+    local remaining = (expiresAt - now) % 4294967296
+    if remaining == 0 or remaining >= 2147483648 then
+        trustedSessionState.installedActionObservations[action] = nil
+        return false
+    end
+    return true
+end
+
+Trusted.HasAnyActionGrace = function(action)
+    return Trusted.HasActionGrant(action) or Trusted.HasInstalledActionObservation(action)
+end
+
+Trusted.NormalizeInstalledIntentValue = function(value)
+    if Trusted.type(value) == 'string' then
+        if #value < 1 or #value > 96 or value:find('[%z\r\n]') then return nil end
+        local hashOk, hash = Trusted.pcall(Wails.Native.GetHashKey, value)
+        if not hashOk then return nil end
+        value = hash
+    end
+    if Trusted.type(value) ~= 'number' or value ~= value
+        or value ~= Trusted.math.floor(value) or value < -2147483648 or value > 4294967295
+    then
+        return nil
+    end
+    return value % 4294967296
+end
+
+Trusted.registerInstalledActionExport = nativeSnapshot.exports
+if Trusted.registerInstalledActionExport then
+    Trusted.pcall(Trusted.registerInstalledActionExport, 'ObserveInstalledAction', function(nativeName, detail)
+        local invokingResource = protectedDynamicFunctions.GetInvokingResource()
+        local action = Trusted.type(nativeName) == 'string'
+            and Trusted.installedActionNativeCategories[nativeName] or nil
+        if Trusted.type(invokingResource) ~= 'string' or invokingResource == '' or invokingResource == 'Wails'
+            or Trusted.type(nativeName) ~= 'string'
+            or Trusted.type(action) ~= 'string' or Trusted.allowedActionGrants[action] ~= true
+        then
+            return false
+        end
+        local markerOk, marker = Trusted.pcall(
+            protectedDynamicFunctions.GetResourceMetadata,
+            invokingResource,
+            'wails_shared_integration',
+            0
+        )
+        if not markerOk or marker ~= '1' then return false end
+        local stateOk, resourceState = Trusted.pcall(protectedDynamicFunctions.GetResourceState, invokingResource)
+        if not stateOk or resourceState ~= 'started' and resourceState ~= 'starting' then return false end
+
+        local now = Wails.Native.GetGameTimer()
+        local bucket = trustedSessionState.installedActionBuckets[invokingResource]
+        if not bucket or now < bucket.startedAt or now - bucket.startedAt > 10000 then
+            bucket = { startedAt = now, count = 0 }
+            trustedSessionState.installedActionBuckets[invokingResource] = bucket
+        end
+        bucket.count = bucket.count + 1
+        if bucket.count > 80 then return false end
+        trustedSessionState.installedActionObservations[action] = (now + 3000) % 4294967296
+
+        local intentKind = Trusted.installedIntentNativeKinds[nativeName]
+        if intentKind ~= nil then
+            local normalizedDetail = Trusted.NormalizeInstalledIntentValue(detail)
+            if normalizedDetail == nil then return false end
+            if sessionToken and transportSessionId and transportEpoch then
+                internalTriggerServerEvent(
+                    'wails:installedActionObservation',
+                    nativeName,
+                    normalizedDetail,
+                    sessionToken,
+                    transportSessionId,
+                    transportEpoch
+                )
+            end
+        elseif action ~= 'entity' then
+            local lastSentAt = trustedSessionState.installedNetworkObservationTimes[action]
+            if not lastSentAt or now < lastSentAt or now - lastSentAt >= 500 then
+                trustedSessionState.installedNetworkObservationTimes[action] = now
+                if sessionToken and transportSessionId and transportEpoch then
+                    internalTriggerServerEvent(
+                        'wails:installedActionObservation',
+                        nativeName,
+                        nil,
+                        sessionToken,
+                        transportSessionId,
+                        transportEpoch
+                    )
+                end
+            end
+        end
+        return true
+    end)
+end
+
+internalRegisterNetEvent(AUTHORITATIVE_CLIENT_EVENTS.actionGrantUpdate)
+internalAddEventHandler(AUTHORITATIVE_CLIENT_EVENTS.actionGrantUpdate, function(
+    token,
+    revision,
+    action,
+    durationMs
+)
+    if not isAuthoritativeServerEvent('action-grant-update') or token ~= sessionToken then return end
+    if Trusted.type(revision) ~= 'number' or revision ~= Trusted.math.floor(revision)
+        or revision <= trustedSessionState.actionGrantRevision or revision > 1000000000000
+        or Trusted.type(action) ~= 'string' or Trusted.allowedActionGrants[action] ~= true
+        or Trusted.type(durationMs) ~= 'number' or durationMs ~= Trusted.math.floor(durationMs)
+        or durationMs < 0 or durationMs > 60000
+    then
+        Trusted.ReportClientProtocolFailure('invalid-action-grant')
+        return
+    end
+    trustedSessionState.actionGrantRevision = revision
+    if durationMs == 0 then
+        trustedSessionState.actionGrants[action] = nil
+    else
+        trustedSessionState.actionGrants[action] = (Wails.Native.GetGameTimer() + durationMs) % 4294967296
+    end
 end)
 
 -- Routed through Wails.Native (see invoker block above) rather than bare globals — a same-
@@ -4626,7 +4994,8 @@ internalAddEventHandler('wails:init', function(
     configRevision,
     proofRevision,
     nativeWatchRevisionEnvelope,
-    nativeWatchEnabledEnvelope
+    nativeWatchEnabledEnvelope,
+    legacyPolicyEnvelope
 )
     -- Cfx net events are also locally triggerable. For a server -> client event the runtime sets
     -- source to the reserved net id 65535; anything else is a same-context injection attempt.
@@ -4634,10 +5003,13 @@ internalAddEventHandler('wails:init', function(
         return
     end
     local cleanConfig = sanitizeDetectionConfig(config)
+    local cleanLegacyPolicy = Trusted.sanitizeLegacyDetectionPolicy(legacyPolicyEnvelope)
     if Trusted.type(token) ~= 'string'
         or #token ~= 32
         or Trusted.string.match(token, '^[A-Za-z0-9]+$') == nil
         or not cleanConfig
+        or not cleanLegacyPolicy
+        or not Trusted.legacyDetectionPolicyCompatible(cleanConfig, cleanLegacyPolicy)
         or Trusted.type(gameplayProof) ~= 'boolean'
         or not isValidPolicyRevision(configRevision)
         or not isValidPolicyRevision(proofRevision)
@@ -4658,7 +5030,11 @@ internalAddEventHandler('wails:init', function(
     end
     if sessionToken == token
         and configRevision == detectionConfigRevision
-        and not detectionConfigsEqual(cleanConfig, detectionConfig)
+        and (
+            not detectionConfigsEqual(cleanConfig, detectionConfig)
+            or detectionConfigFingerprint(cleanConfig, cleanLegacyPolicy)
+                ~= detectionConfigFingerprint(detectionConfig, trustedSessionState.legacyDetectionPolicy)
+        )
     then
         Trusted.ReportClientProtocolFailure('init-config-revision-collision')
         return
@@ -4725,10 +5101,18 @@ internalAddEventHandler('wails:init', function(
     end
     sessionToken = token
     trustedSessionState.token = token
+    if tokenChanged then
+        trustedSessionState.actionGrants = {}
+        trustedSessionState.actionGrantRevision = 0
+        trustedSessionState.installedActionObservations = {}
+        trustedSessionState.installedActionBuckets = {}
+        trustedSessionState.installedNetworkObservationTimes = {}
+    end
     -- Real config lands in the private local; the public slot only ever gets a fresh readonly
     -- view over it. wails:init can legitimately fire more than once (reconnect, config push),
     -- which is exactly why DetectionConfig isn't in protectedWailsSlots - see its declaration.
     detectionConfig = cleanConfig
+    trustedSessionState.legacyDetectionPolicy = cleanLegacyPolicy
     updateDetectionConfigBaseline(detectionConfig)
     detectionConfigRevision = configRevision
     trustedDetectionConfigRevision = configRevision
@@ -5587,6 +5971,1104 @@ internalAddEventHandler(AUTHORITATIVE_CLIENT_EVENTS.nativeWatchUpdate, function(
     end
 end)
 
+-- ----------------------------------------------------------------------------
+-- Legacy gameplay detection suite
+--
+-- Rewritten from the active checks in the predecessor resource. The suite is deliberately
+-- double-gated: `LegacyDetectionSuite` is the rollout switch and every individual report type has
+-- its own Panel toggle. The master switch defaults to false so merely deploying this port cannot
+-- arm dozens of previously absent ban paths on licenses whose historical per-type values are true.
+-- Anti-tamper and the already-live NoClip block below are intentionally outside this rollout gate.
+-- ----------------------------------------------------------------------------
+LPH_NO_VIRTUALIZE(function()
+    local suite = {
+        states = {
+            lastCoords = nil,
+            lastVehicleCoords = nil,
+            lastVehicle = 0,
+            lastVehiclePlate = nil,
+            lastHealth = nil,
+            lastModel = nil,
+            modelMismatch = 0,
+            freecam = 0,
+            speed = 0,
+            invisible = 0,
+            invincible = 0,
+            proofs = 0,
+            ragdoll = 0,
+            spectate = 0,
+            nightVision = 0,
+            stamina = 0,
+            inputBox = 0,
+            weaponAmmo = {},
+            weaponDamage = {},
+            knownResources = {},
+            knownVehicles = {},
+            textureBaseline = {},
+            aimSnap = 0,
+            silentAim = 0,
+            lastCamRot = nil,
+            executorFlags = {},
+            executorLastMouseX = 0,
+            executorLastMouseY = 0,
+            executorLastMouseMove = 0,
+            executorLastInsert = 0,
+            executorLastPageUp = 0,
+            executorLastPageDown = 0,
+            executorLastCamCoords = nil,
+            devToolsReported = false,
+            lastVehicleHijackEvent = 0,
+            vehicleHijackStrikes = 0,
+            vehicleHijackStrikeStarted = 0,
+            currentPed = 0,
+            wasDead = false,
+            strikes = {},
+            strikeTimes = {},
+            vehiclePoolBaselineReady = false,
+            lastShotAt = 0,
+            lastShotWeapon = 0,
+            lastShotAmmo = -1,
+            lastShotClip = -1,
+            policyRevision = 0,
+        },
+        menuTextures = {
+            '__REAPER18__', 'darkside', 'dopatest', 'hugeware2', 'hugeware', 'aafov', 'VallMenu',
+            'meow2', 'deadline', 'ISMMENU', 'MedusaBannerGif', 'absolute', 'absolute2', 'absolute3',
+            'absolute4', 'HydroMenu', 'wave', 'wave1', 'rampage_tr_main', 'rampage_tr_animated',
+            'MenyooExtras', 'kekhack_fivem_premium', 'burrito_bus', 'burrito_menu',
+        },
+        afkTasks = { 12, 47, 92, 93, 94, 95, 100, 101, 151, 221, 222 },
+    }
+
+    local function enabled(name)
+        return isDetectionEnabled('LegacyDetectionSuite') and isDetectionEnabled(name)
+    end
+
+    local function native(name, fallback, ...)
+        local fn = Wails.Native[name]
+        if Trusted.type(fn) ~= 'function' then return fallback end
+        local ok, value = Trusted.pcall(fn, ...)
+        if not ok then return fallback end
+        return value
+    end
+
+    local function report(name, reason)
+        if not enabled(name) then return end
+        Wails.BanPlayer(name, reason)
+    end
+
+    local function hasGrant(action)
+        return Trusted.type(Trusted.HasActionGrant) == 'function' and Trusted.HasActionGrant(action)
+            or Trusted.type(Trusted.HasInstalledActionObservation) == 'function'
+                and Trusted.HasInstalledActionObservation(action)
+    end
+
+    local function resetStrike(key)
+        suite.states.strikes[key] = nil
+        suite.states.strikeTimes[key] = nil
+    end
+
+    local function confirm(name, key, threshold, windowMs, reason, grant)
+        if not enabled(name) or (grant and hasGrant(grant)) then
+            resetStrike(key)
+            return false
+        end
+        local now = native('GetGameTimer', 0)
+        local startedAt = suite.states.strikeTimes[key]
+        if not startedAt or now < startedAt or now - startedAt > windowMs then
+            suite.states.strikeTimes[key] = now
+            suite.states.strikes[key] = 0
+        end
+        suite.states.strikes[key] = (suite.states.strikes[key] or 0) + 1
+        if suite.states.strikes[key] < threshold then return false end
+        resetStrike(key)
+        report(name, reason)
+        return true
+    end
+
+    local function policyHashName(listName, hash)
+        local values = trustedSessionState.legacyDetectionPolicy[listName]
+        if Trusted.type(values) ~= 'table' then return nil end
+        for index = 1, #values do
+            if native('GetHashKey', nil, values[index]) == hash then return values[index] end
+        end
+        return nil
+    end
+
+    internalRegisterNUICallback('legacy_devtools', function(_, cb)
+        if Trusted.type(cb) == 'function' then
+            Trusted.pcall(cb, { success = true })
+        end
+        if enabled('AntiDevTools') and not suite.states.devToolsReported then
+            suite.states.devToolsReported = true
+            report('AntiDevTools', 'NUI developer tools inspected a protected console probe')
+        end
+    end)
+
+    -- FiveM mirrors NUI console output into F8. Let the page query both existing rollout gates
+    -- before it emits the inspection probe, so the default-disabled legacy detector is completely
+    -- silent instead of printing `[object Object]` every ten seconds.
+    internalRegisterNUICallback('legacy_devtools_config', function(_, cb)
+        if Trusted.type(cb) == 'function' then
+            Trusted.pcall(cb, {
+                success = true,
+                enabled = enabled('AntiDevTools'),
+            })
+        end
+    end)
+
+    Wails.Native.CreateThread(function()
+        while true do
+            Wails.Native.Wait(enabled('AntiVanity') and 1000 or 10000)
+            if enabled('AntiVanity') then
+                local citizenTable = originalTableIdentities.Citizen
+                if Trusted.type(citizenTable) == 'table'
+                    and Trusted.rawget(citizenTable, 'Bongs') ~= nil
+                then
+                    report('AntiVanity', 'Legacy Citizen.Bongs executor marker was present')
+                end
+            end
+        end
+    end)
+
+    local function resetRuntimeState()
+        local state = suite.states
+        state.lastCoords = nil
+        state.lastVehicleCoords = nil
+        state.lastVehicle = 0
+        state.lastVehiclePlate = nil
+        state.lastHealth = nil
+        state.lastModel = nil
+        state.modelMismatch = 0
+        state.freecam = 0
+        state.speed = 0
+        state.invisible = 0
+        state.invincible = 0
+        state.proofs = 0
+        state.ragdoll = 0
+        state.spectate = 0
+        state.nightVision = 0
+        state.stamina = 0
+        state.inputBox = 0
+        state.aimSnap = 0
+        state.silentAim = 0
+        state.lastCamRot = nil
+        state.executorFlags = {}
+        state.executorLastMouseX = 0
+        state.executorLastMouseY = 0
+        state.executorLastMouseMove = 0
+        state.executorLastInsert = 0
+        state.executorLastPageUp = 0
+        state.executorLastPageDown = 0
+        state.executorLastCamCoords = nil
+        state.devToolsReported = false
+        state.lastVehicleHijackEvent = 0
+        state.vehicleHijackStrikes = 0
+        state.vehicleHijackStrikeStarted = 0
+        state.weaponAmmo = {}
+        state.weaponDamage = {}
+        state.knownVehicles = {}
+        state.vehiclePoolBaselineReady = false
+        state.lastShotAt = 0
+        state.lastShotWeapon = 0
+        state.lastShotAmmo = -1
+        state.lastShotClip = -1
+        state.strikes = {}
+        state.strikeTimes = {}
+        state.currentPed = 0
+        state.wasDead = false
+        state.policyRevision = detectionConfigRevision
+    end
+
+    local function playerCanMoveNormally(ped)
+        return native('IsPedFalling', false, ped)
+            or native('IsPedRagdoll', false, ped)
+            or native('IsPedClimbing', false, ped)
+            or native('IsPedJumping', false, ped)
+            or native('IsPedSwimming', false, ped)
+            or native('IsPedSwimmingUnderWater', false, ped)
+            or native('IsPedInParachuteFreeFall', false, ped)
+            or native('IsPedGettingIntoAVehicle', false, ped)
+    end
+
+    local resourceCount = native('GetNumResources', 0)
+    for index = 0, resourceCount - 1 do
+        local resourceName = native('GetResourceByFindIndex', nil, index)
+        if resourceName then suite.states.knownResources[resourceName] = true end
+    end
+
+    for i = 1, #suite.menuTextures do
+        local texture = suite.menuTextures[i]
+        native('SetStreamedTextureDictAsNoLongerNeeded', nil, texture)
+        suite.states.textureBaseline[texture] = native('HasStreamedTextureDictLoaded', false, texture)
+    end
+
+    internalAddEventHandler('onClientResourceStart', function(resourceName)
+        if Trusted.type(resourceName) ~= 'string' then return end
+        if enabled('AntiResourceInjection') and not suite.states.knownResources[resourceName]
+            and not hasGrant('resource')
+        then
+            confirm(
+                'AntiResourceInjection', 'resource-start', 2, 10000,
+                'Repeated unexpected client resource start: ' .. resourceName, 'resource'
+            )
+        end
+        suite.states.knownResources[resourceName] = true
+    end)
+
+    internalAddEventHandler('onClientResourceStop', function(resourceName)
+        if Trusted.type(resourceName) ~= 'string' then return end
+        if enabled('AntiResourceStop') and suite.states.knownResources[resourceName]
+            and not hasGrant('resource')
+        then
+            confirm(
+                'AntiResourceStop', 'resource-stop', 2, 10000,
+                'Repeated client resource stop: ' .. resourceName, 'resource'
+            )
+        end
+    end)
+
+    internalAddEventHandler('gameEventTriggered', function(eventName, eventData)
+        if not isDetectionEnabled('LegacyDetectionSuite') or Trusted.type(eventName) ~= 'string' then return end
+
+        if eventName == 'CEventNetworkVehicleUndrivable'
+            and trustedSessionState.legacyDetectionPolicy.DeleteVehicleOnDestroy == true
+            and Trusted.type(eventData) == 'table'
+        then
+            local vehicle = eventData[1]
+            local playerId = native('PlayerId', -1)
+            if native('DoesEntityExist', false, vehicle)
+                and native('NetworkGetEntityOwner', -2, vehicle) == playerId
+                and native('GetVehicleCauseOfDestruction', 0, vehicle) == 539292904
+            then
+                native('SetEntityAsMissionEntity', nil, vehicle, true, true)
+                native('DeleteVehicle', nil, vehicle)
+            end
+            return
+        end
+
+        if eventName == 'CEventNetworkPlayerEnteredVehicle' then
+            if enabled('AntiTeleportInVehicle') and Trusted.type(eventData) == 'table' then
+                Trusted.pcall(function()
+                    local state = suite.states
+                    local ped = native('PlayerPedId', 0)
+                    local playerId = native('PlayerId', -1)
+                    local enteringPed = eventData[1]
+                    local vehicle = eventData[2]
+                    if ped == 0 or (enteringPed ~= ped and enteringPed ~= playerId)
+                        or not native('DoesEntityExist', false, vehicle)
+                        or native('GetSeatPedIsTryingToEnter', -1, ped) ~= -3
+                        or native('GetPedInVehicleSeat', 0, vehicle, -1) ~= 0
+                    then
+                        return
+                    end
+
+                    local now = native('GetGameTimer', 0)
+                    if now - state.lastVehicleHijackEvent < 100 then
+                        if state.vehicleHijackStrikeStarted == 0
+                            or now < state.vehicleHijackStrikeStarted
+                            or now - state.vehicleHijackStrikeStarted > 10000
+                        then
+                            state.vehicleHijackStrikeStarted = now
+                            state.vehicleHijackStrikes = 0
+                        end
+                        state.vehicleHijackStrikes = state.vehicleHijackStrikes + 1
+                        state.lastVehicleHijackEvent = 0
+                        if state.vehicleHijackStrikes >= 3 then
+                            state.vehicleHijackStrikes = 0
+                            state.vehicleHijackStrikeStarted = now
+                            report('AntiTeleportInVehicle', 'Legacy vehicle-hijack event duplication detected')
+                        end
+                    else
+                        state.lastVehicleHijackEvent = now
+                    end
+                end)
+            end
+            return
+        end
+
+        if eventName ~= 'CEventGunShot' then return end
+
+        local ped = native('PlayerPedId', 0)
+        if ped == 0 or native('IsPedDeadOrDying', false, ped, true) then
+            suite.states.weaponAmmo = {}
+            return
+        end
+        if suite.states.currentPed ~= ped or suite.states.policyRevision ~= detectionConfigRevision then
+            resetRuntimeState()
+            suite.states.currentPed = ped
+            suite.states.policyRevision = detectionConfigRevision
+        end
+        local weapon = native('GetSelectedPedWeapon', 0, ped)
+        if weapon == 0 or weapon == -1569615261 then return end
+
+        if enabled('AntiSpoofedBullets') and not native('HasPedGotWeapon', true, ped, weapon, false) then
+            confirm(
+                'AntiSpoofedBullets', 'unowned-shot:' .. Trusted.tostring(weapon), 3, 5000,
+                'Three shots were emitted with an unowned weapon: ' .. Trusted.tostring(weapon), 'weapon'
+            )
+            return
+        end
+
+        local ammo = native('GetAmmoInPedWeapon', -1, ped, weapon)
+        local clipCallOk, hasClip, clip = Trusted.pcall(Wails.Native.GetAmmoInClip, ped, weapon)
+        clip = clipCallOk and (hasClip == true or hasClip == 1) and Trusted.tonumber(clip) or -1
+        local shotAt = native('GetGameTimer', 0)
+        if weapon == suite.states.lastShotWeapon
+            and ammo == suite.states.lastShotAmmo and clip == suite.states.lastShotClip
+            and shotAt >= suite.states.lastShotAt and shotAt - suite.states.lastShotAt <= 25
+        then
+            return
+        end
+        suite.states.lastShotAt = shotAt
+        suite.states.lastShotWeapon = weapon
+        suite.states.lastShotAmmo = ammo
+        suite.states.lastShotClip = clip
+        local previous = suite.states.weaponAmmo[weapon]
+        if previous then
+            if enabled('InfiniteAmmo') and ammo > 0 and ammo >= previous.ammo then
+                confirm(
+                    'InfiniteAmmo', 'ammo-total:' .. Trusted.tostring(weapon), 3, 5000,
+                    'Weapon ammo did not decrease across three shots: ' .. Trusted.tostring(weapon), 'weapon'
+                )
+            elseif enabled('AntiNoReload') and clip >= 0 and clip == previous.clip and ammo < previous.ammo then
+                resetStrike('ammo-total:' .. Trusted.tostring(weapon))
+                confirm(
+                    'AntiNoReload', 'ammo-clip:' .. Trusted.tostring(weapon), 3, 5000,
+                    'Clip did not decrease across three shots: ' .. Trusted.tostring(weapon), 'weapon'
+                )
+            else
+                resetStrike('ammo-total:' .. Trusted.tostring(weapon))
+                resetStrike('ammo-clip:' .. Trusted.tostring(weapon))
+            end
+        end
+        suite.states.weaponAmmo[weapon] = { ammo = ammo, clip = clip }
+
+        if enabled('SilentAim') then
+            local impactCallOk, hasImpact, impact =
+                Trusted.pcall(Wails.Native.GetPedLastWeaponImpactCoord, ped)
+            local camera = native('GetGameplayCamCoord', nil)
+            local rotation = native('GetGameplayCamRot', nil, 2)
+            if impactCallOk and (hasImpact == true or hasImpact == 1) and impact and camera and rotation then
+                local dx, dy, dz = impact.x - camera.x, impact.y - camera.y, impact.z - camera.z
+                local magnitude = Trusted.math.sqrt(dx * dx + dy * dy + dz * dz)
+                if magnitude > 0.01 then
+                    local pitch = rotation.x * 0.017453292519943
+                    local yaw = rotation.z * 0.017453292519943
+                    local fx = -Trusted.math.sin(yaw) * Trusted.math.cos(pitch)
+                    local fy = Trusted.math.cos(yaw) * Trusted.math.cos(pitch)
+                    local fz = Trusted.math.sin(pitch)
+                    local dot = (dx * fx + dy * fy + dz * fz) / magnitude
+                    suite.states.silentAim = dot < 0.82 and (suite.states.silentAim + 1) or 0
+                    if suite.states.silentAim >= 3 then
+                        report('SilentAim', Trusted.string.format('Impact deviated from camera ray (dot %.3f)', dot))
+                    end
+                end
+            end
+        end
+    end)
+
+    Wails.Native.CreateThread(function()
+        local modifiersApplied = false
+        while true do
+            local active = isDetectionEnabled('LegacyDetectionSuite')
+                and trustedSessionState.legacyDetectionPolicy.NoCarKill == true
+            Wails.Native.Wait(active and 1000 or 10000)
+            local rammed = native('GetHashKey', 0, 'WEAPON_RAMMED_BY_CAR')
+            local runOver = native('GetHashKey', 0, 'WEAPON_RUN_OVER_BY_CAR')
+            if active then
+                if rammed ~= 0 then native('SetWeaponDamageModifier', nil, rammed, 0.0) end
+                if runOver ~= 0 then native('SetWeaponDamageModifier', nil, runOver, 0.0) end
+                modifiersApplied = true
+            elseif modifiersApplied then
+                if rammed ~= 0 then native('SetWeaponDamageModifier', nil, rammed, 1.0) end
+                if runOver ~= 0 then native('SetWeaponDamageModifier', nil, runOver, 1.0) end
+                modifiersApplied = false
+            end
+        end
+    end)
+
+    local executorToggleByFlag = {
+        ['1'] = 'E1',
+        ['2'] = 'E2',
+        HX = 'E3',
+        ['4'] = 'E4',
+        EULEN = 'E5',
+        ['6'] = 'E6',
+    }
+
+    local function anyLegacyExecutorCheckEnabled()
+        return enabled('E1') or enabled('E2') or enabled('E3')
+            or enabled('E4') or enabled('E5') or enabled('E6')
+    end
+
+    local function resetOtherExecutorFlags(keep)
+        for flag in Trusted.pairs(suite.states.executorFlags) do
+            if flag ~= keep then suite.states.executorFlags[flag] = nil end
+        end
+    end
+
+    local function legacyExecutorFlag(flag)
+        local toggle = executorToggleByFlag[flag]
+        if not toggle or not enabled(toggle) then return end
+        resetOtherExecutorFlags(flag)
+        local count = (suite.states.executorFlags[flag] or 0) + 1
+        suite.states.executorFlags[flag] = count
+        if count >= 3 then
+            suite.states.executorFlags[flag] = 0
+            report(toggle, 'Legacy executor/overlay cursor heuristic repeated three times (' .. flag .. ')')
+        end
+    end
+
+    Wails.Native.CreateThread(function()
+        while true do
+            Wails.Native.Wait(anyLegacyExecutorCheckEnabled() and 100 or 10000)
+            if not anyLegacyExecutorCheckEnabled() then
+                suite.states.executorFlags = {}
+            else
+                Trusted.pcall(function()
+                    local cursorOk, beforeX, beforeY = Trusted.pcall(Wails.Native.GetNuiCursorPosition)
+                    local screenOk, screenX, screenY = Trusted.pcall(Wails.Native.GetActiveScreenResolution)
+                    if not cursorOk or not screenOk
+                        or Trusted.type(beforeX) ~= 'number' or Trusted.type(beforeY) ~= 'number'
+                        or Trusted.type(screenX) ~= 'number' or Trusted.type(screenY) ~= 'number'
+                        or screenX <= 0 or screenY <= 0
+                    then
+                        resetOtherExecutorFlags(nil)
+                        return
+                    end
+
+                    local state = suite.states
+                    local now = native('GetGameTimer', 0)
+                    local controlX = native('GetControlNormal', 0, 0, 1)
+                    local controlY = native('GetControlNormal', 0, 0, 2)
+                    local gameMouseMoving = controlX ~= 0 or controlY ~= 0
+                    local timeSinceInput = native('GetTimeSinceLastInput', 1000)
+                    local camCoords = native('GetGameplayCamCoord', nil)
+                    local mouseDx = beforeX - state.executorLastMouseX
+                    local mouseDy = beforeY - state.executorLastMouseY
+                    local mouseDistance = Trusted.math.sqrt(mouseDx * mouseDx + mouseDy * mouseDy)
+
+                    if gameMouseMoving then state.executorLastMouseMove = now end
+                    if native('GetControlNormal', 0, 0, 121) ~= 0 then state.executorLastInsert = now end
+                    if native('GetControlNormal', 0, 0, 10) ~= 0 then state.executorLastPageUp = now end
+                    if native('GetControlNormal', 0, 0, 11) ~= 0 then state.executorLastPageDown = now end
+
+                    local situationValid = beforeX > 0 and beforeY > 0 and beforeX < screenX and beforeY < screenY
+                        and mouseDistance >= 10
+                        and not native('IsNuiFocused', false)
+                        and not native('IsPauseMenuActive', false)
+                        and not native('IsHudComponentActive', false, 19)
+                        and not native('IsHudComponentActive', false, 16)
+                        and not native('IsDisabledControlPressed', false, 0, 106)
+                        and not native('IsWarningMessageActive', false)
+                        and native('GetControlNormal', 0, 2, 239) ~= 0.5
+                        and native('GetControlNormal', 0, 2, 240) ~= 0.5
+                        and native('IsPlayerControlOn', true, native('PlayerId', -1))
+                        and native('IsUsingKeyboard', true, 0)
+                        and native('UpdateOnscreenKeyboard', 1) ~= 0
+
+                    local cameraStill = false
+                    if camCoords and state.executorLastCamCoords then
+                        cameraStill = #(camCoords - state.executorLastCamCoords) < 0.001
+                    end
+
+                    if situationValid then
+                        native('SetCursorLocation', nil, 0.5, 0.5)
+                        local movedOk, afterX, afterY = Trusted.pcall(Wails.Native.GetNuiCursorPosition)
+                        native('SetCursorLocation', nil, beforeX / screenX, beforeY / screenY)
+                        if movedOk and Trusted.type(afterX) == 'number' and Trusted.type(afterY) == 'number' then
+                            local centerDx = afterX - (screenX / 2)
+                            local centerDy = afterY - (screenY / 2)
+                            local middleDistance = Trusted.math.sqrt(centerDx * centerDx + centerDy * centerDy)
+                            local mouseStillFor = now - state.executorLastMouseMove
+
+                            if not gameMouseMoving and timeSinceInput < 50 then
+                                if middleDistance > 100 then
+                                    legacyExecutorFlag('1')
+                                elseif middleDistance == 0 and mouseStillFor > 1000 and cameraStill then
+                                    if state.executorLastPageUp > now - 10000 then
+                                        legacyExecutorFlag('HX')
+                                    elseif state.executorLastInsert > now - 10000
+                                        or state.executorLastPageDown > now - 10000
+                                    then
+                                        legacyExecutorFlag('2')
+                                    end
+                                else
+                                    resetOtherExecutorFlags(nil)
+                                end
+                            elseif not gameMouseMoving and timeSinceInput > 500 and cameraStill then
+                                if middleDistance == 0 and mouseStillFor > 1000 then
+                                    if state.executorLastPageUp > now - 5000 then
+                                        legacyExecutorFlag('HX')
+                                    elseif state.executorLastInsert > now - 5000 then
+                                        legacyExecutorFlag('4')
+                                    end
+                                elseif middleDistance > 100 and mouseStillFor > 1000
+                                    and state.executorLastInsert > now - 5000
+                                then
+                                    legacyExecutorFlag('EULEN')
+                                end
+                            elseif gameMouseMoving and timeSinceInput < 50
+                                and middleDistance == 0 and not cameraStill
+                                and state.executorLastInsert > now - 2500
+                            then
+                                legacyExecutorFlag('6')
+                            else
+                                resetOtherExecutorFlags(nil)
+                            end
+                        end
+                    else
+                        resetOtherExecutorFlags(nil)
+                    end
+
+                    state.executorLastMouseX = beforeX
+                    state.executorLastMouseY = beforeY
+                    state.executorLastCamCoords = camCoords
+                end)
+            end
+        end
+    end)
+
+    Wails.Native.CreateThread(function()
+        while true do
+            Wails.Native.Wait(1000)
+            if not isDetectionEnabled('LegacyDetectionSuite') then
+                resetRuntimeState()
+            else
+                Trusted.pcall(function()
+                    local state = suite.states
+                    if state.policyRevision ~= detectionConfigRevision then resetRuntimeState() end
+                    local ped = native('PlayerPedId', 0)
+                    local playerId = native('PlayerId', -1)
+                    if ped == 0 or playerId < 0 or not native('DoesEntityExist', false, ped) then
+                        resetRuntimeState()
+                        return
+                    end
+
+                    local dead = native('IsPedDeadOrDying', false, ped, true)
+                    if state.currentPed ~= ped or state.wasDead ~= dead then
+                        resetRuntimeState()
+                        state.currentPed = ped
+                        state.wasDead = dead
+                        state.lastCoords = native('GetEntityCoords', nil, ped)
+                        state.lastHealth = native('GetEntityHealth', 0, ped)
+                        state.lastModel = native('GetEntityModel', 0, ped)
+                        return
+                    end
+                    local coords = native('GetEntityCoords', nil, ped)
+                    local speed = native('GetEntitySpeed', 0, ped)
+                    local inVehicle = native('IsPedInAnyVehicle', false, ped, false)
+                    local legitimateMovement = playerCanMoveNormally(ped)
+
+                    if coords and state.lastCoords and enabled('Teleport') and not dead and not inVehicle
+                        and not legitimateMovement and #(coords - state.lastCoords) > 250.0
+                    then
+                        confirm(
+                            'Teleport', 'teleport', 2, 8000,
+                            Trusted.string.format(
+                                'Repeated on-foot displacement exceeded 250m (%.1fm)',
+                                #(coords - state.lastCoords)
+                            ),
+                            'movement'
+                        )
+                    else
+                        resetStrike('teleport')
+                    end
+                    state.lastCoords = coords
+
+                    if enabled('SpeedHack') and not hasGrant('movement') and not dead and not inVehicle
+                        and not legitimateMovement and speed > 12.0
+                    then
+                        state.speed = state.speed + 1
+                    else
+                        state.speed = 0
+                    end
+                    if state.speed >= 3 then
+                        report('SpeedHack', Trusted.string.format('On-foot speed exceeded limit (%.2fm/s)', speed))
+                    end
+
+                    if enabled('AntiFreeCam') and not hasGrant('camera') and coords and not dead
+                        and not native('NetworkIsInSpectatorMode', false)
+                        and not native('IsCinematicCamRendering', false)
+                        and not native('IsCinematicIdleCamRendering', false)
+                        and not native('IsPlayerSwitchInProgress', false)
+                        and not native('IsCutscenePlaying', false)
+                    then
+                        local camera = native('GetFinalRenderedCamCoord', nil)
+                        local limit = inVehicle and 55.0 or 30.0
+                        if camera and #(camera - coords) > limit then state.freecam = state.freecam + 1 else state.freecam = 0 end
+                    else
+                        state.freecam = 0
+                    end
+                    if state.freecam >= 2 then report('AntiFreeCam', 'Rendered camera remained detached from the player') end
+
+                    if enabled('Invisible') and not hasGrant('appearance') and not dead then
+                        local invisible = not native('IsEntityVisible', true, ped)
+                            or not native('IsEntityVisibleToScript', true, ped)
+                            or native('GetEntityAlpha', 255, ped) < 180
+                        state.invisible = invisible and (state.invisible + 1) or 0
+                    else
+                        state.invisible = 0
+                    end
+                    if state.invisible >= 3 then report('Invisible', 'Player entity stayed invisible or transparent') end
+
+                    if enabled('AntiInvincible') and not hasGrant('protection') and not dead
+                        and not native('IsEntityPositionFrozen', false, ped)
+                    then
+                        local invincible = native('GetPlayerInvincible', false, playerId)
+                            or native('GetPlayerInvincible_2', false, playerId)
+                            or not native('GetEntityCanBeDamaged', true, ped)
+                        state.invincible = invincible and (state.invincible + 1) or 0
+                    else
+                        state.invincible = 0
+                    end
+                    if state.invincible >= 2 then report('AntiInvincible', 'Invincibility flags remained enabled') end
+
+                    if enabled('AntiOverrideHealthStats') and not hasGrant('protection') and not dead then
+                        local health = native('GetEntityHealth', 0, ped)
+                        local maxHealth = native('GetEntityMaxHealth', 0, ped)
+                        local armour = native('GetPedArmour', 0, ped)
+                        if health > 200 or maxHealth > 200 or armour > 100 then
+                            confirm(
+                                'AntiOverrideHealthStats', 'health-stats', 3, 6000,
+                                Trusted.string.format(
+                                    'Repeated invalid health stats health=%d max=%d armour=%d',
+                                    health, maxHealth, armour
+                                ),
+                                'protection'
+                            )
+                        else
+                            resetStrike('health-stats')
+                        end
+                    end
+
+                    if enabled('AntiInfiniteRefill') and not hasGrant('protection') and not dead then
+                        local health = native('GetEntityHealth', 0, ped)
+                        if state.lastHealth and health - state.lastHealth >= 40 then
+                            confirm(
+                                'AntiInfiniteRefill', 'health-refill', 2, 8000,
+                                Trusted.string.format(
+                                    'Repeated health increase by %d in one second',
+                                    health - state.lastHealth
+                                ),
+                                'protection'
+                            )
+                        else
+                            resetStrike('health-refill')
+                        end
+                        state.lastHealth = health
+                    else
+                        state.lastHealth = native('GetEntityHealth', 0, ped)
+                    end
+
+                    if enabled('AntiNoCombatDamages') and not hasGrant('protection') and not dead then
+                        local ok, bulletProof, _, explosionProof, _, meleeProof =
+                            Trusted.pcall(Wails.Native.GetEntityProofs, ped)
+                        local proofed = ok and (bulletProof == true or bulletProof == 1
+                            or explosionProof == true or explosionProof == 1
+                            or meleeProof == true or meleeProof == 1)
+                        state.proofs = proofed and (state.proofs + 1) or 0
+                    else
+                        state.proofs = 0
+                    end
+                    if state.proofs >= 2 then report('AntiNoCombatDamages', 'Combat damage proof flags remained enabled') end
+
+                    if enabled('AntiNoRagdoll') and not dead and native('IsPedOnFoot', false, ped)
+                        and not native('IsPedCuffed', false, ped)
+                    then
+                        state.ragdoll = not native('CanPedRagdoll', true, ped) and (state.ragdoll + 1) or 0
+                    else
+                        state.ragdoll = 0
+                    end
+                    if state.ragdoll >= 3 then report('AntiNoRagdoll', 'Player could not ragdoll for three samples') end
+
+                    if enabled('AntiSpectate') and not hasGrant('camera') then
+                        state.spectate = native('NetworkIsInSpectatorMode', false)
+                            and (state.spectate + 1) or 0
+                    else
+                        state.spectate = 0
+                    end
+                    if state.spectate >= 2 then report('AntiSpectate', 'Network spectator mode stayed active') end
+
+                    if enabled('AntiSuperJump') and native('IsPedDoingBeastJump', false, ped) then
+                        confirm('AntiSuperJump', 'super-jump', 2, 5000, 'Repeated beast-jump task was active', 'movement')
+                    else
+                        resetStrike('super-jump')
+                    end
+
+                    if enabled('AntiInfiniteStamina') and not hasGrant('stamina')
+                        and native('IsPedSprinting', false, ped)
+                    then
+                        local stamina = native('GetPlayerSprintStaminaRemaining', 0, playerId)
+                        state.stamina = stamina >= 99.5 and (state.stamina + 1) or 0
+                    else
+                        state.stamina = 0
+                    end
+                    if state.stamina >= 8 then report('AntiInfiniteStamina', 'Sprint stamina remained full for eight seconds') end
+
+                    if enabled('AntiNightVisions') then
+                        local active = native('GetUsingnightvision', false) or native('GetUsingseethrough', false)
+                        state.nightVision = active and (state.nightVision + 1) or 0
+                    else
+                        state.nightVision = 0
+                    end
+                    if state.nightVision >= 2 then report('AntiNightVisions', 'Night or thermal vision remained active') end
+
+                    if enabled('AntiPedModelChange') and not hasGrant('appearance') then
+                        local model = native('GetEntityModel', 0, ped)
+                        if not state.lastModel or state.lastModel == 0 then
+                            state.lastModel = model
+                            state.modelMismatch = 0
+                        elseif model ~= state.lastModel then
+                            state.modelMismatch = state.modelMismatch + 1
+                        else
+                            state.modelMismatch = 0
+                        end
+                        if state.modelMismatch >= 3 then
+                            report('AntiPedModelChange', 'Player ped model changed without a suite grace signal')
+                        end
+                    else
+                        state.lastModel = native('GetEntityModel', 0, ped)
+                        state.modelMismatch = 0
+                    end
+
+                    if enabled('AntiAFKBypass') then
+                        local afkTaskActive = false
+                        for i = 1, #suite.afkTasks do
+                            if native('GetIsTaskActive', false, ped, suite.afkTasks[i]) then
+                                afkTaskActive = true
+                                confirm(
+                                    'AntiAFKBypass', 'afk-task', 3, 6000,
+                                    'Repeated AFK/wander task active: ' .. Trusted.tostring(suite.afkTasks[i])
+                                )
+                                break
+                            end
+                        end
+                        if not afkTaskActive then resetStrike('afk-task') end
+                    end
+
+                    if enabled('AntiInputBox') and not hasGrant('ui') then
+                        state.inputBox = native('UpdateOnscreenKeyboard', 1) == 0
+                            and (state.inputBox + 1) or 0
+                    else
+                        state.inputBox = 0
+                    end
+                    if state.inputBox >= 2 then report('AntiInputBox', 'Unannounced onscreen keyboard remained open') end
+
+                    local holding, weapon = false, native('GetSelectedPedWeapon', 0, ped)
+                    local weaponCallOk, weaponHolding, currentWeapon =
+                        Trusted.pcall(Wails.Native.GetCurrentPedWeapon, ped, true)
+                    if weaponCallOk then
+                        holding = weaponHolding == true or weaponHolding == 1
+                        weapon = currentWeapon or weapon
+                    end
+                    if holding and weapon ~= 0 and weapon ~= -1569615261 then
+                        local blacklistedWeapon = policyHashName('BlackListedWeapons', weapon)
+                        if enabled('WeaponBlacklist') and blacklistedWeapon then
+                            report('WeaponBlacklist', 'Blacklisted weapon equipped: ' .. blacklistedWeapon)
+                        end
+
+                        local damageType = native('GetWeaponDamageType', 0, weapon)
+                        local weaponGroup = native('GetWeapontypeGroup', 0, weapon)
+                        local unexpectedExplosive = (damageType == 5 or damageType == 6 or damageType == 13)
+                            and weaponGroup ~= native('GetHashKey', 0, 'GROUP_HEAVY')
+                        local unexpectedStun = damageType == 4 and weaponGroup ~= 690389602
+                        if enabled('ExplosiveBullets') and (unexpectedExplosive or unexpectedStun) then
+                            confirm(
+                                'ExplosiveBullets', 'explosive-bullets:' .. Trusted.tostring(weapon), 3, 6000,
+                                (unexpectedStun and 'Unexpected stunning bullet damage type on weapon: '
+                                    or 'Unexpected explosive damage type on weapon: ') .. Trusted.tostring(weapon),
+                                'weapon'
+                            )
+                        end
+
+                        if enabled('AntiNoRecoil') and damageType == 3
+                            and native('GetWeaponRecoilShakeAmplitude', 1.0, weapon) <= 0.0
+                        then
+                            confirm(
+                                'AntiNoRecoil', 'no-recoil:' .. Trusted.tostring(weapon), 3, 6000,
+                                'Weapon recoil amplitude stayed zero: ' .. Trusted.tostring(weapon), 'weapon'
+                            )
+                        end
+
+                        if enabled('AntiAmmoCheating') and damageType == 3 then
+                            local ammo = native('GetAmmoInPedWeapon', 0, ped, weapon)
+                            local maxCallOk, hasMaximum, maxAmmo =
+                                Trusted.pcall(Wails.Native.GetMaxAmmo, ped, weapon)
+                            if maxCallOk and (hasMaximum == true or hasMaximum == 1)
+                                and Trusted.type(maxAmmo) == 'number' and maxAmmo >= 0 and ammo > maxAmmo
+                            then
+                                confirm(
+                                    'AntiAmmoCheating', 'ammo-maximum:' .. Trusted.tostring(weapon), 3, 6000,
+                                    Trusted.string.format(
+                                        'Weapon ammo repeatedly exceeded maximum (%d/%d)',
+                                        ammo, maxAmmo
+                                    ), 'weapon'
+                                )
+                            end
+                        end
+
+                        if (enabled('AntiWeaponDamagesModifier') or enabled('AntiWeaponComponentModifier'))
+                            and not hasGrant('weapon')
+                        then
+                            local damage = native('GetWeaponDamage', nil, weapon)
+                            if Trusted.type(damage) == 'number' and damage > 0 then
+                                local baseline = state.weaponDamage[weapon]
+                                if baseline then
+                                    if enabled('AntiWeaponDamagesModifier') and damage > baseline * 1.5 + 1.0 then
+                                        confirm(
+                                            'AntiWeaponDamagesModifier', 'weapon-damage:' .. Trusted.tostring(weapon),
+                                            3, 8000, Trusted.string.format(
+                                                'Weapon damage repeatedly changed from %.2f to %.2f',
+                                                baseline, damage
+                                            ), 'weapon'
+                                        )
+                                    elseif enabled('AntiWeaponComponentModifier') and Trusted.math.abs(damage - baseline) > 0.1 then
+                                        confirm(
+                                            'AntiWeaponComponentModifier', 'weapon-component:' .. Trusted.tostring(weapon),
+                                            3, 8000, Trusted.string.format(
+                                                'Weapon component damage repeatedly changed from %.2f to %.2f',
+                                                baseline, damage
+                                            ), 'weapon'
+                                        )
+                                    end
+                                else
+                                    state.weaponDamage[weapon] = damage
+                                end
+                            end
+                        end
+                    end
+
+                    if enabled('AntiHitboxModifier') and native('HasModelLoaded', false, 1885233650) then
+                        local dimensionsOk, minimum, maximum = Trusted.pcall(Wails.Native.GetModelDimensions, 1885233650)
+                        if dimensionsOk and minimum and maximum then
+                            local expectedMinimum = native('vector3', nil, -0.6095175, -0.25, -1.3)
+                            local expectedMaximum = native('vector3', nil, 0.6099811, 0.25, 0.945)
+                            local minOffset = expectedMinimum and #(minimum - expectedMinimum) or 0
+                            local maxOffset = expectedMaximum and #(maximum - expectedMaximum) or 0
+                            if expectedMinimum and expectedMaximum and (minOffset > 0.01 or maxOffset > 0.01) then
+                                confirm(
+                                    'AntiHitboxModifier', 'hitbox', 3, 6000,
+                                    Trusted.string.format(
+                                        'Freemode hitbox stayed changed (%.4f/%.4f)',
+                                        minOffset, maxOffset
+                                    )
+                                )
+                            end
+                        end
+                    elseif enabled('AntiHitboxModifier') then
+                        native('RequestModel', nil, 1885233650)
+                    end
+
+                    if inVehicle then
+                        local vehicle = native('GetVehiclePedIsIn', 0, ped, false)
+                        local vehicleCoords = vehicle ~= 0 and native('GetEntityCoords', nil, vehicle) or nil
+                        local previousVehicle = state.lastVehicle
+                        if enabled('AntiTeleportInVehicle') and vehicle == previousVehicle
+                            and vehicleCoords and state.lastVehicleCoords
+                            and #(vehicleCoords - state.lastVehicleCoords) > 400.0
+                        then
+                            confirm(
+                                'AntiTeleportInVehicle', 'vehicle-teleport', 2, 8000,
+                                Trusted.string.format(
+                                    'Vehicle repeatedly displaced %.1fm in one second',
+                                    #(vehicleCoords - state.lastVehicleCoords)
+                                ), 'movement'
+                            )
+                        else
+                            resetStrike('vehicle-teleport')
+                        end
+                        if native('GetPedInVehicleSeat', 0, vehicle, -1) == ped then
+                            if enabled('AntiSpeedModifier') then
+                                local modifier = native('GetVehicleTopSpeedModifier', 1.0, vehicle)
+                                local power = native('GetVehicleCheatPowerIncrease', 1.0, vehicle)
+                                if modifier > 1.25 or power > 1.25 then
+                                    confirm(
+                                        'AntiSpeedModifier', 'vehicle-speed-modifier', 3, 6000,
+                                        Trusted.string.format(
+                                            'Vehicle speed/power modifier stayed changed (%.2f/%.2f)',
+                                            modifier, power
+                                        ), 'vehicle'
+                                    )
+                                else
+                                    resetStrike('vehicle-speed-modifier')
+                                end
+                            end
+                            if enabled('AntiHandlingModifier') then
+                                local gravity = native('GetVehicleGravityAmount', 9.8, vehicle)
+                                if gravity < 1.0 or gravity > 20.0 then
+                                    confirm(
+                                        'AntiHandlingModifier', 'vehicle-handling', 3, 6000,
+                                        Trusted.string.format(
+                                            'Vehicle gravity stayed outside the expected range (%.2f)',
+                                            gravity
+                                        ), 'vehicle'
+                                    )
+                                else
+                                    resetStrike('vehicle-handling')
+                                end
+                            end
+                        end
+
+                        if enabled('AntiVehiclePlateChanger') then
+                            local plate = native('GetVehicleNumberPlateText', nil, vehicle)
+                            if vehicle == previousVehicle and state.lastVehiclePlate
+                                and plate and plate ~= state.lastVehiclePlate
+                            then
+                                confirm(
+                                    'AntiVehiclePlateChanger', 'vehicle-plate', 2, 6000,
+                                    'Vehicle plate changed repeatedly while occupied', 'appearance'
+                                )
+                            else
+                                resetStrike('vehicle-plate')
+                            end
+                            state.lastVehiclePlate = plate
+                        end
+                        state.lastVehicle = vehicle
+                        state.lastVehicleCoords = vehicleCoords
+
+                        if enabled('AntiAttachVehicles') and native('GetEntityAttachedTo', 0, vehicle) ~= 0 then
+                            confirm(
+                                'AntiAttachVehicles', 'attached-vehicle', 3, 6000,
+                                'Occupied vehicle stayed attached to another entity', 'entity'
+                            )
+                        end
+                    else
+                        state.lastVehicle = 0
+                        state.lastVehicleCoords = nil
+                        state.lastVehiclePlate = nil
+                    end
+
+                    if enabled('Magneto') or enabled('AntiSpawnIsolatedVehicles') then
+                        local vehicles = native('GetGamePool', {}, 'CVehicle')
+                        if Trusted.type(vehicles) == 'table' then
+                            local currentVehicles = {}
+                            for _, vehicle in Trusted.ipairs(vehicles) do
+                                currentVehicles[vehicle] = true
+                                if enabled('Magneto') and native('GetEntityAttachedTo', 0, vehicle) == ped then
+                                    confirm(
+                                        'Magneto', 'magneto', 3, 6000,
+                                        'Vehicles stayed attached to the local player ped', 'entity'
+                                    )
+                                end
+                                if enabled('AntiSpawnIsolatedVehicles') and state.vehiclePoolBaselineReady
+                                    and not state.knownVehicles[vehicle]
+                                then
+                                    state.knownVehicles[vehicle] = true
+                                    local owner = native('NetworkGetEntityOwner', -1, vehicle)
+                                    if owner == playerId and native('GetPedInVehicleSeat', 0, vehicle, -1) == ped
+                                        and not hasGrant('entity')
+                                    then
+                                        confirm(
+                                            'AntiSpawnIsolatedVehicles', 'isolated-vehicle', 3, 5000,
+                                            'Three locally-owned vehicles appeared outside the activation pool', 'entity'
+                                        )
+                                    end
+                                end
+                            end
+                            for vehicle in Trusted.next, state.knownVehicles do
+                                if not currentVehicles[vehicle] then state.knownVehicles[vehicle] = nil end
+                            end
+                            for vehicle in Trusted.next, currentVehicles do state.knownVehicles[vehicle] = true end
+                            state.vehiclePoolBaselineReady = true
+                        end
+                    else
+                        state.knownVehicles = {}
+                        state.vehiclePoolBaselineReady = false
+                        resetStrike('isolated-vehicle')
+                    end
+
+                    if enabled('AntiVoiceExploits') then
+                        local networkRange = native('NetworkGetTalkerProximity', 0)
+                        local mumbleRange = native('MumbleGetTalkerProximity', 0)
+                        if (Trusted.type(networkRange) == 'number' and networkRange >= 20 and networkRange < 3e38)
+                            or (Trusted.type(mumbleRange) == 'number' and mumbleRange >= 20 and mumbleRange < 3e38)
+                        then
+                            confirm(
+                                'AntiVoiceExploits', 'voice-range', 3, 6000,
+                                Trusted.string.format(
+                                    'Voice range repeatedly exceeded limit (%.2f/%.2f)',
+                                    networkRange or 0, mumbleRange or 0
+                                ),
+                                'voice'
+                            )
+                        else
+                            resetStrike('voice-range')
+                        end
+                    end
+                end)
+            end
+        end
+    end)
+
+    Wails.Native.CreateThread(function()
+        while true do
+            Wails.Native.Wait(100)
+            if isDetectionEnabled('LegacyDetectionSuite') and isDetectionEnabled('AimBot') then
+                Trusted.pcall(function()
+                    local ped = native('PlayerPedId', 0)
+                    local playerId = native('PlayerId', -1)
+                    if ped == 0 or playerId < 0 or not native('IsPlayerFreeAiming', false, playerId) then
+                        suite.states.aimSnap = 0
+                        suite.states.lastCamRot = nil
+                        return
+                    end
+                    local rotation = native('GetGameplayCamRot', nil, 2)
+                    if rotation and suite.states.lastCamRot then
+                        local yawDelta = Trusted.math.abs((rotation.z - suite.states.lastCamRot.z + 180.0) % 360.0 - 180.0)
+                        local pitchDelta = Trusted.math.abs((rotation.x - suite.states.lastCamRot.x + 180.0) % 360.0 - 180.0)
+                        local delta = yawDelta + pitchDelta
+                        local inputX = Trusted.math.max(
+                            Trusted.math.abs(native('GetControlNormal', 0, 0, 1)),
+                            Trusted.math.abs(native('GetDisabledControlNormal', 0, 0, 1))
+                        )
+                        local inputY = Trusted.math.max(
+                            Trusted.math.abs(native('GetControlNormal', 0, 0, 2)),
+                            Trusted.math.abs(native('GetDisabledControlNormal', 0, 0, 2))
+                        )
+                        local input = inputX + inputY
+                        suite.states.aimSnap = delta > 12.0 and input < 0.001
+                            and (suite.states.aimSnap + 1) or 0
+                        if suite.states.aimSnap >= 3 then
+                            report('AimBot', Trusted.string.format(
+                                'Repeated camera snap without matching aim input (delta %.2f)',
+                                delta
+                            ))
+                        end
+                    end
+                    suite.states.lastCamRot = rotation
+                end)
+            else
+                suite.states.aimSnap = 0
+                suite.states.lastCamRot = nil
+            end
+        end
+    end)
+
+    Wails.Native.CreateThread(function()
+        while true do
+            Wails.Native.Wait(10000)
+            if enabled('AntiLuaMenu') then
+                Trusted.pcall(function()
+                    for i = 1, #suite.menuTextures do
+                        local texture = suite.menuTextures[i]
+                        if not suite.states.textureBaseline[texture]
+                            and native('HasStreamedTextureDictLoaded', false, texture)
+                        then
+                            confirm(
+                                'AntiLuaMenu', 'menu-texture:' .. texture, 2, 25000,
+                                'Blacklisted texture dictionary stayed loaded: ' .. texture
+                            )
+                            break
+                        end
+                    end
+                end)
+            end
+        end
+    end)
+end)()
+
 
 
 
@@ -5606,167 +7088,488 @@ end)
 
 
 Wails.Native.CreateThread(function()
-    local uzuinccounter = 0
-    local universalncwarns = 0
-    local universalncWindowStartedAt = Wails.Native.GetGameTimer()
-    local entitycoordsdiese = nil
-    local v15SusanoSamples = 0
-    local v15LastCoords = nil
+    local state = {
+        ped = 0,
+        strikes = {},
+        strikeTimes = {},
+        safeCoords = nil,
+        universalWarns = 0,
+        universalWindowAt = 0,
+        lastCoords = nil,
+    }
+
+    local function resetCurrentNoClip(ped)
+        state.ped = ped or 0
+        state.strikes = {}
+        state.strikeTimes = {}
+        state.safeCoords = nil
+        state.universalWarns = 0
+        state.universalWindowAt = Wails.Native.GetGameTimer()
+        state.lastCoords = nil
+    end
+
+    local function currentNoClipStrike(variant, threshold, windowMs, reason)
+        if Trusted.type(Trusted.HasAnyActionGrace) == 'function' and Trusted.HasAnyActionGrace('movement') then
+            state.strikes = {}
+            state.strikeTimes = {}
+            return
+        end
+        local now = Wails.Native.GetGameTimer()
+        local startedAt = state.strikeTimes[variant]
+        if not startedAt or now < startedAt or now - startedAt > windowMs then
+            state.strikeTimes[variant] = now
+            state.strikes[variant] = 0
+        end
+        state.strikes[variant] = (state.strikes[variant] or 0) + 1
+        if state.strikes[variant] >= threshold then
+            state.strikes[variant] = 0
+            state.strikeTimes[variant] = now
+            Wails.BanPlayer('NoClip', reason)
+        end
+    end
 
     while true do
         if not isDetectionEnabled('NoClip') then
-            uzuinccounter = 0
-            v15SusanoSamples = 0
-            v15LastCoords = nil
+            resetCurrentNoClip(0)
             Wails.Native.Wait(10000)
         else
             Wails.Native.Wait(1000)
-            local ped = Wails.Native.PlayerPedId()
-            local playerId = Wails.Native.PlayerId()
-            local height = Wails.Native.GetEntityHeightAboveGround(ped)
-
-            local vel = Wails.Native.GetEntityVelocity(ped)
-            local currentEntityCoords = Wails.Native.GetEntityCoords(ped)
-            local now = Wails.Native.GetGameTimer()
-
-            if now - universalncWindowStartedAt >= 30000 then
-                universalncWindowStartedAt = now
-                universalncwarns = 0
-            end
-            if not entitycoordsdiese then entitycoordsdiese = currentEntityCoords end
-
-            if Wails.Native.IsPedClimbing(ped)
-                and not Wails.Native.IsPlayerClimbing(playerId)
-                and Wails.Native.GetEntityCollisionDisabled(ped)
-                and not Wails.Native.IsPedInAnyVehicle(ped, false)
-            then
-                Wails.BanPlayer('NoClip', "Player tried to use noclip (V1)")
-            end
-
-            local right, forward, up, position = Wails.Native.GetEntityMatrix(ped)
-            if entitycoordsdiese ~= position
-                and #(entitycoordsdiese - Wails.Native.GetFinalRenderedCamCoord()) == 0
-                and Wails.Native.GetFollowPedCamViewMode() ~= 0
-            then
-                Wails.BanPlayer('NoClip', "Player tried to use noclip (V2)")
-            end
-
---[[             if not Wails.Native.IsEntityInAir(ped)
-                and Wails.Native.IsPedFalling(ped)
-                and not Wails.Native.IsPedRunningRagdollTask(ped)
-                and not Wails.Native.IsPedRagdoll(ped)
-            then
-                Wails.BanPlayer('NoClip', "Player tried to use noclip (V3)")
-            end ]]
-
-            if Wails.Native.IsPedRagdoll(ped) and Wails.Native.GetEntityCollisionDisabled(ped) and Wails.Native.IsPedFalling(ped) and not Wails.Native.IsPedRunningRagdollTask(ped) then
-                Wails.BanPlayer('NoClip', "Player tried to use noclip (V4)")
-            end
-
-            if not Wails.Native.IsEntityInWater(ped) and Wails.Native.IsPedSwimming(ped) then
-                Wails.BanPlayer('NoClip', "Player tried to use noclip (V5)")
-            end
-
-            if Wails.Native.IsPedFalling(ped) and not Wails.Native.GetIsTaskActive(ped, 423) then
-                Wails.BanPlayer('NoClip', "Player tried to use noclip (V6)")
-            end
-
-            if Wails.Native.IsPedFalling(ped) and Wails.Native.IsPedRagdoll(ped) and Wails.Native.IsPedRunningRagdollTask(ped) and not Wails.Native.CanPedRagdoll(ped) then
-                print("detected")
-                Wails.BanPlayer('NoClip', "Player tried to use noclip (V7)")
-            end
-
-            if Wails.Native.IsPedRagdoll(ped) and Wails.Native.IsPedFalling(ped) and not Wails.Native.IsPedRunningRagdollTask(ped) then
-                Wails.BanPlayer('NoClip', "Player tried to use noclip (V8)")
-            end
-
-            if Wails.Native.IsPedFalling(ped)
-                and Wails.Native.IsPedOnFoot(ped)
-                and not Wails.Native.IsPedRunningRagdollTask(ped)
-                and not Wails.Native.IsPedRagdoll(ped)
-                and vel.z == 0 and vel.y == 0 and vel.x == 0
-            then
-                Wails.BanPlayer('NoClip', "Player tried to use noclip (V9)")
-            end
-
-            if (Wails.Native.IsPedRunning(ped) or Wails.Native.IsPedWalking(ped))
-                and Wails.Native.IsPedFalling(ped)
-                and Wails.Native.IsPedRagdoll(ped)
-                and Wails.Native.IsPedRunningRagdollTask(ped)
-                and Wails.Native.CanPedRagdoll(ped)
-            then
-                Wails.BanPlayer('NoClip', "Player tried to use noclip (V10 / Eulen)")
-            end
-
-            local v11Anomaly = not Wails.Native.IsEntityInAir(ped)
-                and Wails.Native.IsPedFalling(ped)
-                and Wails.Native.IsPedRunningRagdollTask(ped)
-                and not Wails.Native.IsPedRagdoll(ped)
-            if v11Anomaly then
-                uzuinccounter = uzuinccounter + 1
-            else
-                uzuinccounter = 0
-            end
-
-            if uzuinccounter >= 2 then
-                Wails.BanPlayer('NoClip', "Player tried to use noclip (V11)")
-            end
-
-            if height > 5
-                and Wails.Native.IsPedOnFoot(ped)
-                and not Wails.Native.IsEntityInWater(ped)
-                and not Wails.Native.IsPedJumping(ped)
-                and not Wails.Native.IsPedFalling(ped)
-                and not Wails.Native.IsPedRagdoll(ped)
-                and not Wails.Native.IsPedRunningRagdollTask(ped)
-                and (Wails.Native.IsPedWalking(ped) or Wails.Native.IsPedRunning(ped))
-            then
-                if universalncwarns < 2 then
-                    if entitycoordsdiese then
-                        Wails.Native.SetEntityCoords(ped, entitycoordsdiese.x, entitycoordsdiese.y, entitycoordsdiese.z, false, false, false, false)
-                    end
-                    universalncwarns = universalncwarns + 1
-                    if #(Wails.Native.GetEntityCoords(ped) - entitycoordsdiese) > 10 then
-                        Wails.BanPlayer('NoClip', "Player tried to use noclip (V13)")
-                    end
-                    if universalncwarns >= 2 then
-                        Wails.BanPlayer('NoClip', "Player tried to use noclip (V14)")
-                    end
+            Trusted.pcall(function()
+                local ped = Wails.Native.PlayerPedId()
+                local playerId = Wails.Native.PlayerId()
+                if ped == 0 or not Wails.Native.DoesEntityExist(ped)
+                    or Wails.Native.IsPedDeadOrDying(ped, true)
+                    or Wails.Native.IsPedInAnyVehicle(ped, false)
+                    or Wails.Native.IsCutscenePlaying()
+                    or Wails.Native.IsPlayerSwitchInProgress()
+                    or (Trusted.type(Trusted.HasAnyActionGrace) == 'function' and Trusted.HasAnyActionGrace('movement'))
+                then
+                    resetCurrentNoClip(ped)
+                    return
                 end
-            end
+                if state.ped ~= ped then resetCurrentNoClip(ped) end
 
-            if universalncwarns < 1 then
-                entitycoordsdiese = currentEntityCoords
-            end
+                local height = Wails.Native.GetEntityHeightAboveGround(ped)
+                local vel = Wails.Native.GetEntityVelocity(ped)
+                local coords = Wails.Native.GetEntityCoords(ped)
+                local now = Wails.Native.GetGameTimer()
+                if now - state.universalWindowAt >= 30000 then
+                    state.universalWindowAt = now
+                    state.universalWarns = 0
+                end
+                if not state.safeCoords then state.safeCoords = coords end
 
-            local v15LegitimateMovement = Wails.Native.IsPedClimbing(ped)
-                or Wails.Native.IsPlayerClimbing(playerId)
-                or Wails.Native.IsPedVaulting(ped)
-                or Wails.Native.IsPedJumping(ped)
-                or Wails.Native.IsPedFalling(ped)
-                or Wails.Native.IsPedRagdoll(ped)
-                or Wails.Native.IsPedRunningRagdollTask(ped)
-                or Wails.Native.IsPedSwimming(ped)
-                or Wails.Native.IsPedGettingUp(ped)
-            local v15MovementDistance = v15LastCoords and #(currentEntityCoords - v15LastCoords) or 0
-            v15LastCoords = currentEntityCoords
+                if Wails.Native.IsPedClimbing(ped)
+                    and not Wails.Native.IsPlayerClimbing(playerId)
+                    and Wails.Native.GetEntityCollisionDisabled(ped)
+                then
+                    currentNoClipStrike('V1', 2, 5000, 'Player tried to use noclip (V1)')
+                end
 
-            if Wails.Native.IsPedOnFoot(ped)
-                and Wails.Native.GetEntityCollisionDisabled(ped)
-                and not v15LegitimateMovement
-                and v15MovementDistance >= 1.0
-            then
-                v15SusanoSamples = v15SusanoSamples + 1
-            else
-                v15SusanoSamples = 0
-            end
+                local _, _, _, matrixPosition = Wails.Native.GetEntityMatrix(ped)
+                local camera = Wails.Native.GetFinalRenderedCamCoord()
+                if matrixPosition and camera and state.safeCoords
+                    and #(state.safeCoords - matrixPosition) > 0.05
+                    and #(state.safeCoords - camera) < 0.05
+                    and Wails.Native.GetFollowPedCamViewMode() ~= 0
+                then
+                    currentNoClipStrike('V2', 3, 6000, 'Player tried to use noclip (V2)')
+                end
 
-            if v15SusanoSamples >= 2 then
-                Wails.BanPlayer("NoClip", "Player tried to use noclip (V15 / Susano)")
-            end
+                if Wails.Native.IsPedRagdoll(ped) and Wails.Native.GetEntityCollisionDisabled(ped)
+                    and Wails.Native.IsPedFalling(ped) and not Wails.Native.IsPedRunningRagdollTask(ped)
+                then
+                    currentNoClipStrike('V4', 3, 6000, 'Player tried to use noclip (V4)')
+                end
+                if not Wails.Native.IsEntityInWater(ped) and Wails.Native.IsPedSwimming(ped) then
+                    currentNoClipStrike('V5', 3, 6000, 'Player tried to use noclip (V5)')
+                end
+                if Wails.Native.IsPedFalling(ped) and not Wails.Native.GetIsTaskActive(ped, 423) then
+                    currentNoClipStrike('V6', 3, 6000, 'Player tried to use noclip (V6)')
+                end
+                if Wails.Native.IsPedFalling(ped) and Wails.Native.IsPedRagdoll(ped)
+                    and Wails.Native.IsPedRunningRagdollTask(ped) and not Wails.Native.CanPedRagdoll(ped)
+                then
+                    currentNoClipStrike('V7', 3, 6000, 'Player tried to use noclip (V7)')
+                end
+                if Wails.Native.IsPedRagdoll(ped) and Wails.Native.IsPedFalling(ped)
+                    and not Wails.Native.IsPedRunningRagdollTask(ped)
+                then
+                    currentNoClipStrike('V8', 3, 6000, 'Player tried to use noclip (V8)')
+                end
+                if Wails.Native.IsPedFalling(ped) and Wails.Native.IsPedOnFoot(ped)
+                    and not Wails.Native.IsPedRunningRagdollTask(ped) and not Wails.Native.IsPedRagdoll(ped)
+                    and Trusted.math.abs(vel.z) < 0.02 and Trusted.math.abs(vel.y) < 0.02
+                    and Trusted.math.abs(vel.x) < 0.02
+                then
+                    currentNoClipStrike('V9', 3, 6000, 'Player tried to use noclip (V9)')
+                end
+                if (Wails.Native.IsPedRunning(ped) or Wails.Native.IsPedWalking(ped))
+                    and Wails.Native.IsPedFalling(ped) and Wails.Native.IsPedRagdoll(ped)
+                    and Wails.Native.IsPedRunningRagdollTask(ped) and Wails.Native.CanPedRagdoll(ped)
+                then
+                    currentNoClipStrike('V10', 3, 6000, 'Player tried to use noclip (V10 / Eulen)')
+                end
+                if not Wails.Native.IsEntityInAir(ped) and Wails.Native.IsPedFalling(ped)
+                    and Wails.Native.IsPedRunningRagdollTask(ped) and not Wails.Native.IsPedRagdoll(ped)
+                then
+                    currentNoClipStrike('V11', 2, 5000, 'Player tried to use noclip (V11)')
+                end
+
+                local universalAnomaly = height > 5 and Wails.Native.IsPedOnFoot(ped)
+                    and not Wails.Native.IsEntityInWater(ped) and not Wails.Native.IsPedJumping(ped)
+                    and not Wails.Native.IsPedFalling(ped) and not Wails.Native.IsPedRagdoll(ped)
+                    and not Wails.Native.IsPedRunningRagdollTask(ped)
+                    and (Wails.Native.IsPedWalking(ped) or Wails.Native.IsPedRunning(ped))
+                if universalAnomaly then
+                    state.universalWarns = state.universalWarns + 1
+                    if state.safeCoords and #(coords - state.safeCoords) > 10.0 then
+                        currentNoClipStrike('V13', 2, 6000, 'Player tried to use noclip (V13)')
+                    end
+                    if state.universalWarns >= 3 then
+                        state.universalWarns = 0
+                        currentNoClipStrike('V14', 1, 30000, 'Player tried to use noclip (V14)')
+                    end
+                else
+                    state.safeCoords = coords
+                end
+
+                local legitimate = Wails.Native.IsPedClimbing(ped) or Wails.Native.IsPlayerClimbing(playerId)
+                    or Wails.Native.IsPedVaulting(ped) or Wails.Native.IsPedJumping(ped)
+                    or Wails.Native.IsPedFalling(ped) or Wails.Native.IsPedRagdoll(ped)
+                    or Wails.Native.IsPedRunningRagdollTask(ped) or Wails.Native.IsPedSwimming(ped)
+                    or Wails.Native.IsPedGettingUp(ped)
+                local movement = state.lastCoords and #(coords - state.lastCoords) or 0
+                state.lastCoords = coords
+                if Wails.Native.IsPedOnFoot(ped) and Wails.Native.GetEntityCollisionDisabled(ped)
+                    and not legitimate and movement >= 1.0
+                then
+                    currentNoClipStrike('V15', 3, 6000, 'Player tried to use noclip (V15 / Susano)')
+                end
+            end)
         end
     end
 end)
+
+-- The predecessor NoClip family remains a separate worker so the current V1-V15 checks above stay
+-- byte-for-byte independent. These checks share the `NoClip` policy switch and additionally require
+-- the legacy-suite rollout master; enabling the master adds them instead of replacing either block.
+LPH_NO_VIRTUALIZE(function()
+    local legacyNc = {
+        counters = {},
+        counterTimes = {},
+        lastCoords = nil,
+        lastSpeed = 0,
+        lastStateValid = false,
+        lastSample = nil,
+        suspectA = 0,
+        suspectB = 0,
+        lastSafeCoords = nil,
+        lastSafeTime = 0,
+        warns = 0,
+        lastWarnTime = 0,
+        ped = 0,
+        wasInVehicle = false,
+        lastSampleAt = 0,
+    }
+
+    local function legacyNcEnabled()
+        return isDetectionEnabled('LegacyDetectionSuite') and isDetectionEnabled('NoClip')
+    end
+
+    local function legacyNcNative(name, fallback, ...)
+        local fn = Wails.Native[name]
+        if Trusted.type(fn) ~= 'function' then return fallback end
+        local ok, value = Trusted.pcall(fn, ...)
+        return ok and value or fallback
+    end
+
+    local function legacyNcStrike(name, threshold, windowMs, reason)
+        local now = legacyNcNative('GetGameTimer', 0)
+        local startedAt = legacyNc.counterTimes[name]
+        if not startedAt or now < startedAt or now - startedAt > windowMs then
+            legacyNc.counterTimes[name] = now
+            legacyNc.counters[name] = 0
+        end
+        legacyNc.counters[name] = (legacyNc.counters[name] or 0) + 1
+        if legacyNc.counters[name] >= threshold then
+            legacyNc.counters[name] = 0
+            legacyNc.counterTimes[name] = now
+            Wails.BanPlayer('NoClip', reason)
+        end
+    end
+
+    local function resetLegacyNc()
+        legacyNc.counters = {}
+        legacyNc.counterTimes = {}
+        legacyNc.lastCoords = nil
+        legacyNc.lastSpeed = 0
+        legacyNc.lastStateValid = false
+        legacyNc.lastSample = nil
+        legacyNc.suspectA = 0
+        legacyNc.suspectB = 0
+        legacyNc.lastSafeCoords = nil
+        legacyNc.lastSafeTime = 0
+        legacyNc.warns = 0
+        legacyNc.lastWarnTime = 0
+        legacyNc.ped = 0
+        legacyNc.wasInVehicle = false
+        legacyNc.lastSampleAt = 0
+    end
+
+    local function legitimateLegacyMovement(ped)
+        return legacyNcNative('IsPedJumping', false, ped)
+            or legacyNcNative('IsPedFalling', false, ped)
+            or legacyNcNative('IsPedRagdoll', false, ped)
+            or legacyNcNative('IsPedRunningRagdollTask', false, ped)
+            or legacyNcNative('IsPedClimbing', false, ped)
+            or legacyNcNative('IsPedVaulting', false, ped)
+            or legacyNcNative('IsPedSwimming', false, ped)
+            or legacyNcNative('IsPedSwimmingUnderWater', false, ped)
+            or legacyNcNative('IsPedGettingUp', false, ped)
+            or legacyNcNative('IsPedInParachuteFreeFall', false, ped)
+    end
+
+    Wails.Native.CreateThread(function()
+        while true do
+            if not legacyNcEnabled() then
+                resetLegacyNc()
+                Wails.Native.Wait(10000)
+            else
+                Wails.Native.Wait(2000)
+                Trusted.pcall(function()
+                    local ped = legacyNcNative('PlayerPedId', 0)
+                    if ped == 0 or not legacyNcNative('DoesEntityExist', false, ped) then return end
+                    local coords = legacyNcNative('GetEntityCoords', nil, ped)
+                    if not coords then return end
+                    local playerId = legacyNcNative('PlayerId', -1)
+                    local speed = legacyNcNative('GetEntitySpeed', 0, ped)
+                    local height = legacyNcNative('GetEntityHeightAboveGround', 0, ped)
+                    local dead = legacyNcNative('IsPedDeadOrDying', false, ped, true)
+                    local inVehicle = legacyNcNative('IsPedInAnyVehicle', false, ped, false)
+                    local vehicle = inVehicle and legacyNcNative('GetVehiclePedIsIn', 0, ped, false) or 0
+                    local onFoot = legacyNcNative('IsPedOnFoot', false, ped)
+                    local falling = legacyNcNative('IsPedFalling', false, ped)
+                    local ragdoll = legacyNcNative('IsPedRagdoll', false, ped)
+                    local runningRagdoll = legacyNcNative('IsPedRunningRagdollTask', false, ped)
+                    local climbing = legacyNcNative('IsPedClimbing', false, ped)
+                    local jumping = legacyNcNative('IsPedJumping', false, ped)
+                    local onVehicle = legacyNcNative('IsPedOnVehicle', false, ped)
+                    local attached = legacyNcNative('IsEntityAttached', false, ped)
+                    local enteringVehicle = legacyNcNative('GetVehiclePedIsEntering', 0, ped)
+                    local pedType = legacyNcNative('GetPedType', 0, ped)
+                    local granted = Trusted.type(Trusted.HasAnyActionGrace) == 'function'
+                        and Trusted.HasAnyActionGrace('movement')
+                    if dead or granted or legacyNcNative('IsCutscenePlaying', false)
+                        or legacyNcNative('IsPlayerSwitchInProgress', false)
+                    then
+                        resetLegacyNc()
+                        legacyNc.ped = ped
+                        legacyNc.wasInVehicle = inVehicle
+                        return
+                    end
+                    if legacyNc.ped ~= ped or legacyNc.wasInVehicle ~= inVehicle then
+                        resetLegacyNc()
+                        legacyNc.ped = ped
+                        legacyNc.wasInVehicle = inVehicle
+                        legacyNc.lastSample = coords
+                        legacyNc.lastSampleAt = legacyNcNative('GetGameTimer', 0)
+                        return
+                    end
+
+                    local groundOk, foundGround, groundZ =
+                        Trusted.pcall(Wails.Native.GetGroundZFor_3dCoord, coords.x, coords.y, coords.z, false)
+                    if groundOk and foundGround and Trusted.type(groundZ) == 'number' then
+                        local calculatedHeight = coords.z - groundZ
+                        local heightDifference = Trusted.math.abs(height - calculatedHeight)
+                        if heightDifference > 0.75 and not inVehicle and not dead and not onVehicle
+                            and not jumping and not climbing and not falling and not ragdoll
+                        then
+                            legacyNcStrike(
+                                'height-bypass',
+                                3,
+                                10000,
+                                Trusted.string.format(
+                                    'Legacy NoClip height bypass (stable difference %.3f)',
+                                    heightDifference
+                                )
+                            )
+                        end
+                    end
+
+                    if inVehicle and vehicle == 0 and not legacyNcNative('GetPedConfigFlag', false, ped, 62, true) then
+                        legacyNcStrike('vehicle-bypass', 2, 10000, 'Legacy NoClip vehicle handle bypass')
+                    end
+                    if inVehicle and legacyNcNative('GetVehiclePedIsIn', 0, ped, false) == 0 then
+                        legacyNcStrike('vehicle-state-bypass', 3, 10000, 'Legacy NoClip vehicle-state bypass')
+                    end
+                    if falling and not legacyNcNative('GetIsTaskActive', false, ped, 423)
+                        and (not runningRagdoll or not ragdoll)
+                    then
+                        legacyNcStrike('fall-bypass', 3, 10000, 'Legacy NoClip fall-task bypass')
+                    end
+                    if falling and ragdoll and runningRagdoll and not legacyNcNative('CanPedRagdoll', true, ped) then
+                        legacyNcStrike('ragdoll-bypass', 3, 10000, 'Legacy NoClip ragdoll bypass')
+                    end
+                    if falling and not legacyNcNative('GetPedConfigFlag', true, ped, 76)
+                        and (runningRagdoll or ragdoll)
+                        and not legacyNcNative('CanPedRagdoll', true, ped)
+                    then
+                        legacyNcStrike('fall-config-bypass', 3, 10000, 'Legacy NoClip fall/config-flag bypass')
+                    end
+
+                    local previous = legacyNc.lastSample
+                    local sampleNow = legacyNcNative('GetGameTimer', 0)
+                    local sampleSeconds = legacyNc.lastSampleAt > 0
+                        and Trusted.math.max(0.001, (sampleNow - legacyNc.lastSampleAt) / 1000.0) or 0
+                    local displacement = previous and sampleSeconds > 0
+                        and #(coords - previous) / sampleSeconds or 0
+                    local exemptAB = inVehicle or dead or falling or jumping or ragdoll or climbing
+                        or legacyNcNative('IsPedSwimming', false, ped) or not onFoot or onVehicle
+                    if exemptAB then
+                        if legacyNc.suspectA > 0 then legacyNc.suspectA = legacyNc.suspectA - 1 end
+                        if legacyNc.suspectB > 0 then legacyNc.suspectB = legacyNc.suspectB - 1 end
+                        if onVehicle and displacement > 5.0 and speed < 1.5
+                            and legacyNcNative('GetClosestVehicle', 0, coords.x, coords.y, coords.z, 8.0, 0, 70) == 0
+                        then
+                            legacyNcStrike('on-vehicle-bypass', 3, 8000, 'Legacy NoClip on-vehicle spoof')
+                        end
+                    else
+                        if previous and displacement > 5.0 and speed < 1.5 then
+                            legacyNc.suspectA = legacyNc.suspectA + 1
+                        elseif legacyNc.suspectA > 0 then
+                            legacyNc.suspectA = legacyNc.suspectA - 1
+                        end
+                        if legacyNc.suspectA >= 2 then
+                            legacyNc.suspectA = 0
+                            legacyNcStrike(
+                                'displacement-mismatch', 2, 10000,
+                                Trusted.string.format(
+                                    'Legacy NoClip displacement mismatch (rate %.1f speed %.2f)',
+                                    displacement, speed
+                                )
+                            )
+                        end
+
+                        if height < 0.05 and speed > 0.5 then
+                            legacyNc.suspectB = legacyNc.suspectB + 1
+                        elseif legacyNc.suspectB > 0 then
+                            legacyNc.suspectB = legacyNc.suspectB - 1
+                        end
+                        if legacyNc.suspectB >= 2 then
+                            legacyNc.suspectB = 0
+                            legacyNcStrike(
+                                'height-speed-mismatch', 2, 10000,
+                                Trusted.string.format(
+                                    'Legacy NoClip height/speed mismatch (height %.4f speed %.2f)',
+                                    height, speed
+                                )
+                            )
+                        end
+                    end
+                    legacyNc.lastSample = coords
+                    legacyNc.lastSampleAt = sampleNow
+
+                    local now = legacyNcNative('GetGameTimer', 0)
+                    local universalExempt = not onFoot or legacyNcNative('IsEntityInWater', false, ped)
+                        or legitimateLegacyMovement(ped) or dead
+                    local walking = legacyNcNative('IsPedWalking', false, ped)
+                        or legacyNcNative('IsPedRunning', false, ped)
+                    if universalExempt or not walking then
+                        if height < 1.5 then
+                            legacyNc.lastSafeCoords = coords
+                            legacyNc.lastSafeTime = now
+                        end
+                        if universalExempt then legacyNc.warns = 0 end
+                    else
+                        if height > 3.5 and now - legacyNc.lastWarnTime >= 1500 then
+                            legacyNc.warns = legacyNc.warns + 1
+                            legacyNc.lastWarnTime = now
+                            if legacyNc.warns >= 3 then
+                                legacyNc.warns = 0
+                                legacyNcStrike(
+                                    'universal-height', 2, 15000,
+                                    'Legacy universal NoClip height path'
+                                )
+                            end
+                        elseif height < 1.5 then
+                            legacyNc.lastSafeCoords = coords
+                            legacyNc.lastSafeTime = now
+                            legacyNc.warns = 0
+                        end
+
+                        if legacyNc.lastSafeCoords then
+                            local moved = #(coords - legacyNc.lastSafeCoords)
+                            local timeDelta = (now - legacyNc.lastSafeTime) / 1000.0
+                            local maximumExpected = (speed + 0.5) * timeDelta * 1.3
+                            if timeDelta > 0.1 and moved > maximumExpected and moved > 5.0 then
+                                legacyNcStrike(
+                                    'universal-envelope', 2, 10000,
+                                    'Legacy universal NoClip movement envelope'
+                                )
+                                legacyNc.lastSafeCoords = coords
+                                legacyNc.lastSafeTime = now
+                                legacyNc.warns = 0
+                            end
+                        end
+                    end
+
+                    local entityAttached = legacyNcNative('GetEntityAttachedTo', 0, ped)
+                    if entityAttached > 0
+                        and legacyNcNative('IsEntityPositionFrozen', false, ped)
+                        and #(coords - legacyNcNative('GetEntityCoords', coords, entityAttached)) < 0.02
+                        and legacyNcNative('NetworkGetNetworkIdFromEntity', -1, entityAttached)
+                            == legacyNcNative('NetworkGetNetworkIdFromEntity', -2, ped)
+                    then
+                        legacyNcStrike(
+                            'attached-entity', 3, 10000,
+                            'Legacy attached-entity NoClip bypass'
+                        )
+                    end
+
+                    local vehicleStateValid = not inVehicle
+                    if inVehicle and vehicle ~= 0 then
+                        vehicleStateValid = legacyNcNative('GetPedInVehicleSeat', 0, vehicle, -1) == ped
+                            and not dead
+                            and legacyNcNative('GetEntitySpeed', 0, vehicle) < 3
+                            and legacyNcNative('IsVehicleStopped', false, vehicle)
+                            and (
+                                not legacyNcNative('IsVehicleOnAllWheels', true, vehicle)
+                                or legacyNcNative('IsEntityPositionFrozen', false, vehicle)
+                                or legacyNcNative('GetEntityCollisionDisabled', false, vehicle)
+                            )
+                    end
+                    local currentStateValid = vehicleStateValid
+                        and not onVehicle
+                        and (not falling or speed == 0.0)
+                        and not attached
+                        and not legacyNcNative('IsCutscenePlaying', false)
+                        and pedType ~= 28
+                        and (
+                            legacyNcNative('IsEntityPositionFrozen', false, ped)
+                            or legacyNcNative('GetEntityCollisionDisabled', false, ped)
+                            or (height > 4.0 and speed < 1)
+                        )
+                        and enteringVehicle == 0
+                        and not legacyNcNative('IsPedInParachuteFreeFall', false, ped)
+                    if legacyNc.lastStateValid and currentStateValid and legacyNc.lastCoords
+                        and (Trusted.math.abs(legacyNc.lastSpeed - speed) < 0.05
+                            or (speed < 1.2 and legacyNc.lastSpeed < 1.2))
+                        and #(legacyNc.lastCoords - coords) > 15
+                    then
+                        legacyNcStrike(
+                            'frozen-collision', 2, 10000,
+                            'Legacy frozen/collision-state NoClip displacement'
+                        )
+                    end
+                    legacyNc.lastCoords = coords
+                    legacyNc.lastSpeed = speed
+                    legacyNc.lastStateValid = currentStateValid
+                end)
+            end
+        end
+    end)
+end)()
 
 -- Seal coroutine enrollment synchronously at the literal end of the fused chunk. Every legitimate
 -- static Wails thread above has already been handed to the private scheduler wrapper, even though

@@ -68,6 +68,7 @@ const MAX_UPDATE_BUNDLE_BASE64_BYTES = 2_700_000;
 const CRITICAL_ACK_TIMEOUT_MS = Object.freeze({
     heartbeat: 9000,
     ban: 9000,
+    unban: 9000,
     getBans: 9000,
     getPolicy: 9000,
     getUpdate: 14000,
@@ -151,6 +152,27 @@ function validRuntimeSettings(value) {
             typeof entry === 'string' && entry.length >= 1 && entry.length <= 128);
 }
 
+// Rollout compatibility: a resource may be updated before ingress-api. The previous policy
+// contract has no legacyDetectionPolicy field, while the new contract carries one complete object.
+// Accept absence here (server.lua supplies a disabled-only fallback), but keep a received object
+// tightly bounded before it crosses the JS -> Lua bridge. Lua performs the exact key/schema check.
+function validLegacyDetectionPolicy(value) {
+    if (value === undefined) return true;
+    if (!isPlainObject(value) || Object.keys(value).length > 64) return false;
+    return Object.entries(value).every(([key, entry]) => {
+        if (key.length < 1 || key.length > 64) return false;
+        if (typeof entry === 'boolean') return true;
+        if (typeof entry === 'number') {
+            return Number.isFinite(entry) && entry >= -2147483648 && entry <= 4294967295;
+        }
+        if (typeof entry === 'string') return entry.length <= 256;
+        if (!Array.isArray(entry) || entry.length > 512) return false;
+        return entry.every((item) =>
+            (typeof item === 'string' && item.length >= 1 && item.length <= 128)
+            || (Number.isSafeInteger(item) && item >= -2147483648 && item <= 4294967295));
+    });
+}
+
 function validPolicySnapshot(value) {
     if (!isPlainObject(value)
         || !Number.isSafeInteger(value.policyRevision)
@@ -161,7 +183,8 @@ function validPolicySnapshot(value) {
         || Object.keys(value.configuration).length > 128
         || Object.entries(value.configuration).some(([key, enabled]) =>
             key.length < 1 || key.length > 64 || typeof enabled !== 'boolean')
-        || !validRuntimeSettings(value.runtimeSettings)) {
+        || !validRuntimeSettings(value.runtimeSettings)
+        || !validLegacyDetectionPolicy(value.legacyDetectionPolicy)) {
         return false;
     }
     return true;
@@ -174,6 +197,7 @@ function validAuthResponse(value) {
         'configuration',
         'runtimeSettings',
         'gameplayProofEnabled',
+        'legacyDetectionPolicy',
         'latestVersion',
         'sessionToken',
     ]))
@@ -197,6 +221,7 @@ function validConnectedMessage(value) {
         'configuration',
         'runtimeSettings',
         'gameplayProofEnabled',
+        'legacyDetectionPolicy',
     ]))
         && value.type === 'connected'
         && typeof value.serverName === 'string'
@@ -337,6 +362,7 @@ function log(...args) {
 
 registerPrivateExport('wailsSetLogMode', (dev) => { DEV_MODE = !!dev; });
 registerPrivateExport('wailsInternalCapability', () => internalEventCapability);
+registerPrivateExport('wailsCreateBanId', () => nodeCrypto.randomUUID());
 
 process.on('unhandledRejection', (err) => log('UNHANDLED REJECTION:', err && err.stack || err));
 process.on('uncaughtException', (err) => log('UNCAUGHT EXCEPTION:', err && err.stack || err));
@@ -355,9 +381,11 @@ process.on('uncaughtException', (err) => log('UNCAUGHT EXCEPTION:', err && err.s
 // server.lua checks the synchronous capability export below before auth and keeps the protection
 // gate closed when the permission is missing; silently skipping this scan is not allowed.
 // =============================================================================
+let _childProcess = null;
 let _execSync = null;
 try {
-    _execSync = require('node:child_process').execSync;
+    _childProcess = require('node:child_process');
+    _execSync = _childProcess.execSync;
 } catch (e) {}
 
 registerPrivateExport('wailsHasUnsafeChildProcessPermission', () => {
@@ -369,6 +397,198 @@ registerPrivateExport('wailsHasUnsafeChildProcessPermission', () => {
         return true;
     } catch (e) {
         return false;
+    }
+});
+
+const SHARED_INSTALLER_MAX_INPUT_BYTES = 4 * 1024 * 1024;
+const SHARED_INSTALLER_MAX_OUTPUT_BYTES = 256 * 1024;
+const SHARED_INSTALLER_TIMEOUT_MS = 30000;
+const SHARED_INSTALLER_RESTART_DELAY_MS = 5000;
+let sharedInstallerInFlight = false;
+let sharedInstallerRestartScheduled = false;
+
+// The installer itself runs in a short-lived child process. Exiting that child cannot recycle
+// FXServer, so the authenticated Lua parent explicitly calls this same-resource-only export after
+// a completely successful manifest update. A non-zero host-process exit is deliberate: txAdmin's
+// documented automatic recovery covers a crashed FXServer, while a normal `quit` is a clean stop
+// and is not an automatic restart request. Lua only calls this while the txAdmin monitor resource
+// is running, so an unmanaged server is never silently left offline.
+const trustedProcessExit = typeof process.exit === 'function'
+    ? process.exit.bind(process)
+    : null;
+registerPrivateExport('wailsRestartAfterSharedInstall', () => {
+    if (typeof trustedProcessExit !== 'function') return false;
+    if (sharedInstallerRestartScheduled) return true;
+    sharedInstallerRestartScheduled = true;
+    setTimeout(() => trustedProcessExit(1), SHARED_INSTALLER_RESTART_DELAY_MS);
+    return true;
+});
+
+function collectSharedInstallerInventory(ignoredResources) {
+    if (typeof global.GetNumResources !== 'function'
+        || typeof global.GetResourceByFindIndex !== 'function'
+        || typeof global.GetResourcePath !== 'function'
+        || typeof global.GetNumResourceMetadata !== 'function'
+        || typeof global.GetResourceMetadata !== 'function') {
+        throw new Error('resource_inventory_api_unavailable');
+    }
+    const total = Number(global.GetNumResources());
+    if (!Number.isSafeInteger(total) || total < 0 || total > 2048) {
+        throw new Error('invalid_resource_inventory_size');
+    }
+    const resources = [];
+    for (let index = 0; index < total; index += 1) {
+        const name = global.GetResourceByFindIndex(index);
+        if (typeof name !== 'string' || !/^[A-Za-z0-9_.-]{1,128}$/.test(name)) continue;
+        const resourcePath = global.GetResourcePath(name);
+        if (typeof resourcePath !== 'string' || resourcePath.length < 1 || resourcePath.length > 2048) continue;
+        const fxmanifestPath = nodePath.join(resourcePath, 'fxmanifest.lua');
+        const legacyManifestPath = nodePath.join(resourcePath, '__resource.lua');
+        const manifest = nodeFs.existsSync(fxmanifestPath)
+            ? 'fxmanifest.lua'
+            : nodeFs.existsSync(legacyManifestPath) ? '__resource.lua' : null;
+        if (!manifest) continue;
+
+        let hasLua = false;
+        let hasJs = false;
+        for (const metadataKey of ['client_script', 'server_script', 'shared_script']) {
+            const count = Number(global.GetNumResourceMetadata(name, metadataKey));
+            if (!Number.isSafeInteger(count) || count < 0 || count > 1024) {
+                throw new Error('invalid_resource_metadata_count');
+            }
+            for (let metadataIndex = 0; metadataIndex < count; metadataIndex += 1) {
+                const value = global.GetResourceMetadata(name, metadataKey, metadataIndex);
+                if (typeof value !== 'string' || value.length > 1024) continue;
+                const normalized = value.toLowerCase();
+                if (normalized.includes('.lua') || normalized.endsWith('*')) hasLua = true;
+                if (normalized.includes('.js') || normalized.endsWith('*')) hasJs = true;
+            }
+        }
+        const ignoreCount = Number(global.GetNumResourceMetadata(name, 'wails_ignore'));
+        let ignore = false;
+        if (Number.isSafeInteger(ignoreCount) && ignoreCount > 0 && ignoreCount <= 32) {
+            for (let metadataIndex = 0; metadataIndex < ignoreCount; metadataIndex += 1) {
+                const value = global.GetResourceMetadata(name, 'wails_ignore', metadataIndex);
+                if (value !== false && value !== 'false' && value !== '0' && value !== 'no') ignore = true;
+            }
+        }
+        resources.push({ name, path: resourcePath, manifest, hasLua, hasJs, ignore });
+    }
+    return { ignoredResources, resources };
+}
+
+function validateSharedInstallerResult(value) {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+    const result = {};
+    for (const key of ['installed', 'updated', 'removed', 'unchanged', 'skipped']) {
+        if (!Number.isSafeInteger(value[key]) || value[key] < 0 || value[key] > 2048) return null;
+        result[key] = value[key];
+    }
+    if (!Array.isArray(value.errors) || value.errors.length > 64) return null;
+    result.errors = [];
+    for (const entry of value.errors) {
+        if (!entry || typeof entry !== 'object' || Array.isArray(entry)
+            || typeof entry.resource !== 'string' || entry.resource.length < 1 || entry.resource.length > 128
+            || typeof entry.error !== 'string' || entry.error.length < 1 || entry.error.length > 160) {
+            return null;
+        }
+        result.errors.push({ resource: entry.resource, error: entry.error });
+    }
+    return result;
+}
+
+registerPrivateExport('wailsRunSharedInstaller', (mode, ignoredResourcesJson, requestId) => {
+    if (sharedInstallerInFlight) {
+        deliverResult(requestId, { ok: false, error: 'shared_installer_busy' });
+        return;
+    }
+    try {
+        if (!_childProcess || typeof _childProcess.spawn !== 'function') throw new Error('child_process_unavailable');
+        if (mode !== 'install' && mode !== 'uninstall') throw new Error('invalid_shared_installer_mode');
+        if (typeof ignoredResourcesJson !== 'string'
+            || Buffer.byteLength(ignoredResourcesJson, 'utf8') > 64 * 1024) {
+            throw new Error('invalid_ignored_resources');
+        }
+        const ignoredResources = JSON.parse(ignoredResourcesJson);
+        if (!Array.isArray(ignoredResources) || ignoredResources.length > 256
+            || ignoredResources.some((value) => typeof value !== 'string' || !/^[A-Za-z0-9_.-]{1,128}$/.test(value))) {
+            throw new Error('invalid_ignored_resources');
+        }
+        const inventory = { ...collectSharedInstallerInventory(ignoredResources), mode };
+        const input = JSON.stringify(inventory);
+        if (Buffer.byteLength(input, 'utf8') > SHARED_INSTALLER_MAX_INPUT_BYTES) {
+            throw new Error('shared_installer_inventory_too_large');
+        }
+        const currentResourceName = global.GetCurrentResourceName();
+        const currentResourcePath = global.GetResourcePath(currentResourceName);
+        const installerPath = nodePath.join(currentResourcePath, 'stuff', 'shared', 'shared.js');
+        if (!nodeFs.existsSync(installerPath)) throw new Error('shared_installer_missing');
+        const executableName = nodePath.basename(process.execPath || '').toLowerCase();
+        const nodeExecutable = executableName === 'node' || executableName === 'node.exe'
+            ? process.execPath
+            : 'node';
+        sharedInstallerInFlight = true;
+        const child = _childProcess.spawn(nodeExecutable, [installerPath, '--wails-install'], {
+            windowsHide: true,
+            shell: false,
+            stdio: ['pipe', 'pipe', 'pipe'],
+        });
+        let stdout = '';
+        let stderr = '';
+        let outputBytes = 0;
+        let settled = false;
+        const finish = (result) => {
+            if (settled) return;
+            settled = true;
+            sharedInstallerInFlight = false;
+            clearTimeout(timeout);
+            deliverResult(requestId, result);
+        };
+        const timeout = setTimeout(() => {
+            try { child.kill(); } catch (_) {}
+            finish({ ok: false, error: 'shared_installer_timeout' });
+        }, SHARED_INSTALLER_TIMEOUT_MS);
+        child.stdout.setEncoding('utf8');
+        child.stderr.setEncoding('utf8');
+        child.stdout.on('data', (chunk) => {
+            outputBytes += Buffer.byteLength(chunk, 'utf8');
+            if (outputBytes <= SHARED_INSTALLER_MAX_OUTPUT_BYTES) stdout += chunk;
+            else try { child.kill(); } catch (_) {}
+        });
+        child.stderr.on('data', (chunk) => {
+            if (Buffer.byteLength(stderr, 'utf8') < 4096) stderr += chunk;
+        });
+        child.on('error', (error) => finish({
+            ok: false,
+            error: error && error.code === 'ENOENT' ? 'shared_installer_node_unavailable' : 'shared_installer_spawn_failed',
+        }));
+        child.on('close', (code) => {
+            if (settled) return;
+            if (outputBytes > SHARED_INSTALLER_MAX_OUTPUT_BYTES) {
+                finish({ ok: false, error: 'shared_installer_output_too_large' });
+                return;
+            }
+            if (code !== 0) {
+                const message = stderr.trim().replace(/\s+/g, '_').slice(0, 160);
+                finish({ ok: false, error: message || 'shared_installer_failed' });
+                return;
+            }
+            try {
+                const result = validateSharedInstallerResult(JSON.parse(stdout));
+                if (!result) throw new Error('invalid_result');
+                finish({ ok: true, data: result });
+            } catch (_) {
+                finish({ ok: false, error: 'shared_installer_invalid_result' });
+            }
+        });
+        child.stdin.on('error', () => {});
+        child.stdin.end(input);
+    } catch (error) {
+        sharedInstallerInFlight = false;
+        deliverResult(requestId, {
+            ok: false,
+            error: error && typeof error.message === 'string' ? error.message : 'shared_installer_failed',
+        });
     }
 });
 
@@ -1817,7 +2037,10 @@ registerPrivateExport('wailsRequestHeartbeatWebrtcProbe', (probeJson, requestId)
     deliver(requestId, withTimeout(send('webrtcLivenessProbeRequest', JSON.parse(probeJson)), 10000, 'webrtcLivenessProbeRequest'))
 );
 registerPrivateExport('wailsReportBan', (banJson, requestId) =>
-    deliver(requestId, withTimeout(send('ban', JSON.parse(banJson)), 10000, 'ban'))
+  deliver(requestId, withTimeout(send('ban', JSON.parse(banJson)), 10000, 'ban'))
+);
+registerPrivateExport('wailsUnban', (banId, requestId) =>
+  deliver(requestId, withTimeout(send('unban', { banId }), 10000, 'unban'))
 );
 registerPrivateExport('wailsFetchBans', (requestId) =>
     deliver(requestId, withTimeout(send('getBans'), 10000, 'getBans'))

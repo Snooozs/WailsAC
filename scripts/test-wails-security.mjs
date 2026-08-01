@@ -18,6 +18,8 @@ const read = (relativePath) =>
 const manifest = read("Wails/fxmanifest.lua");
 const client = read("Wails/stuff/client/client.lua");
 const server = read("Wails/stuff/server/server.lua");
+const sharedLua = read("Wails/stuff/shared/shared.lua");
+const sharedJs = read("Wails/stuff/shared/shared.js");
 const nodeTransport = read("Wails/stuff/server/ingress.js");
 const nuiHtml = read("Wails/web/ui.html");
 const nui = read("Wails/web/ui.js");
@@ -165,11 +167,11 @@ assert.match(membersRoute, /getLicenseForOwnerOrPlatformAdmin\(/);
 
 // Every runtime-policy mutation increments one database-owned revision in the same SQL UPDATE.
 // Redis is only a wake-up signal: ingress reloads one full authoritative snapshot from Postgres,
-// while auth, WebSocket connect, heartbeat and getPolicy all carry the same four-field contract.
+// while auth, WebSocket connect, heartbeat and getPolicy all carry the same five-field contract.
 assert.match(databaseSchema, /policyRevision\s+Int\s+@default\(1\)/);
 assert.match(
   sharedTypes,
-  /export type LicensePolicySnapshot = \{\s*policyRevision: number;\s*configuration: LicenseConfiguration;\s*runtimeSettings: RuntimeLicenseSettings;\s*gameplayProofEnabled: boolean;\s*\}/,
+  /export type LicensePolicySnapshot = \{\s*policyRevision: number;\s*configuration: LicenseConfiguration;\s*runtimeSettings: RuntimeLicenseSettings;\s*gameplayProofEnabled: boolean;\s*legacyDetectionPolicy: LegacyDetectionPolicy;\s*\}/,
 );
 assert.match(sharedTypes, /Number\.isSafeInteger\(license\.policyRevision\)/);
 assert.match(sharedTypes, /license\.policyRevision < 1/);
@@ -495,6 +497,14 @@ assert.match(policyValidationBlock, /snapshot\.policyRevision < 1/);
 assert.match(policyValidationBlock, /validateDetectionConfiguration\(snapshot\.configuration\)/);
 assert.match(policyValidationBlock, /validateRuntimeSettings\(snapshot\.runtimeSettings\)/);
 assert.match(policyValidationBlock, /type\(snapshot\.gameplayProofEnabled\) ~= 'boolean'/);
+assert.match(
+  policyValidationBlock,
+  /snapshot\.legacyDetectionPolicy == nil[\s\S]*cleanConfig\.LegacyDetectionSuite == true[\s\S]*return nil/,
+);
+assert.match(
+  policyValidationBlock,
+  /snapshot\.legacyDetectionPolicy[\s\S]*or WailsSessionSecurityPrivate\.disabledLegacyDetectionPolicyFallback\(\)/,
+);
 assert.match(policyValidationBlock, /detectionConfig = snapshot\.configuration/);
 assert.match(policyValidationBlock, /Wails\.RuntimeSettings = snapshot\.runtimeSettings/);
 assert.match(policyValidationBlock, /gameplayProofEnabled = snapshot\.gameplayProofEnabled/);
@@ -746,8 +756,12 @@ assert.match(
 );
 assert.match(server, /reconnectPollMs = 250/);
 assert.match(server, /reconnectInitialBackoffMs = 250/);
-assert.match(server, /reconnectMaximumBackoffMs = 5000/);
+assert.match(server, /reconnectMaximumBackoffMs = 15000/);
 assert.match(server, /requestedReconnectDelayMs = 0/);
+assert.match(
+  server,
+  /local nextRecoveryAt = GetGameTimer\(\)\s*\n\s*\+ WailsSessionSecurityPrivate\.reconnectInitialBackoffMs/,
+);
 assert.match(
   server,
   /Wait\(WailsSessionSecurityPrivate\.reconnectPollMs\)[\s\S]*wailsIsConnected\(\)[\s\S]*recoveryPending[\s\S]*timerReached\(now, nextRecoveryAt\)[\s\S]*requestedReconnectDelayMs[\s\S]*math\.max\([\s\S]*recoveryBackoffMs[\s\S]*requestedDelayMs[\s\S]*recoveryBackoffMs \* 2/,
@@ -763,6 +777,35 @@ assert.match(
 assert.match(
   nodeTransport,
   /Number\.isInteger\(err\.retryAfterMs\)[\s\S]*retryAfterMs: err\.retryAfterMs/,
+);
+assert.match(
+  nodeTransport,
+  /function validLegacyDetectionPolicy\(value\)[\s\S]*if \(value === undefined\) return true;[\s\S]*Object\.keys\(value\)\.length > 64/,
+);
+assert.match(
+  nodeTransport,
+  /function validPolicySnapshot\(value\)[\s\S]*validLegacyDetectionPolicy\(value\.legacyDetectionPolicy\)/,
+);
+assert.match(
+  nodeTransport,
+  /function validAuthResponse\(value\)[\s\S]*'legacyDetectionPolicy'[\s\S]*validPolicySnapshot\(value\)/,
+);
+assert.match(
+  nodeTransport,
+  /function validConnectedMessage\(value\)[\s\S]*'legacyDetectionPolicy'[\s\S]*validPolicySnapshot\(value\)/,
+);
+assert.doesNotMatch(
+  nui,
+  /setInterval\(\(\) => console\.log\(legacyDevtoolsProbe\)/,
+  "the default-disabled legacy DevTools detector must not spam the FiveM F8 console",
+);
+assert.match(
+  nui,
+  /fetch\(`https:\/\/\$\{GetParentResourceName\(\)\}\/legacy_devtools_config`[\s\S]*body\.enabled === true[\s\S]*console\.log\(legacyDevtoolsProbe\)/,
+);
+assert.match(
+  client,
+  /internalRegisterNUICallback\('legacy_devtools_config'[\s\S]*enabled = enabled\('AntiDevTools'\)/,
 );
 const retryAfterParserBlock = blockBetween(
   nodeTransport,
@@ -804,7 +847,7 @@ for (const policyReportBlock of [
 }
 assert.match(
   server,
-  /function WailsSessionSecurityPrivate\.pushDetectionConfig\(target\)[\s\S]*?'wails:detection-config:update',\s*target,\s*sessionTokens\[target\],\s*WailsSessionSecurityPrivate\.detectionConfigRevision,\s*detectionConfig/,
+  /function WailsSessionSecurityPrivate\.pushDetectionConfig\(target\)[\s\S]*?'wails:detection-config:update',\s*target,\s*sessionTokens\[target\],\s*WailsSessionSecurityPrivate\.detectionConfigRevision,\s*detectionConfig,\s*WailsSessionSecurityPrivate\.legacyDetectionPolicy/,
 );
 const configurationUpdateHandler = blockBetween(
   client,
@@ -813,7 +856,7 @@ const configurationUpdateHandler = blockBetween(
 );
 assert.match(
   configurationUpdateHandler,
-  /internalAddEventHandler\(AUTHORITATIVE_CLIENT_EVENTS\.detectionConfigUpdate, function\(token, revision, configuration\)/,
+  /internalAddEventHandler\(AUTHORITATIVE_CLIENT_EVENTS\.detectionConfigUpdate, function\(\s*token,\s*revision,\s*configuration,\s*legacyPolicy/,
 );
 assert.match(
   configurationUpdateHandler,
@@ -823,13 +866,14 @@ assert.match(configurationUpdateHandler, /if not isValidPolicyRevision\(revision
 assert.match(configurationUpdateHandler, /'invalid-detection-config-revision'/);
 assert.match(configurationUpdateHandler, /if revision < detectionConfigRevision then return end/);
 assert.match(configurationUpdateHandler, /local cleanConfig = sanitizeDetectionConfig\(configuration\)/);
+assert.match(configurationUpdateHandler, /Trusted\.sanitizeLegacyDetectionPolicy\(legacyPolicy\)/);
 assert.match(
   configurationUpdateHandler,
   /Trusted\.ReportClientProtocolFailure\('invalid-detection-config'\)/,
 );
 assert.match(
   configurationUpdateHandler,
-  /if revision == detectionConfigRevision and not detectionConfigsEqual\(cleanConfig, detectionConfig\) then/,
+  /if revision == detectionConfigRevision and \([\s\S]*not detectionConfigsEqual\(cleanConfig, detectionConfig\)[\s\S]*detectionConfigFingerprint\(cleanConfig, cleanLegacyPolicy\)/,
 );
 assert.match(configurationUpdateHandler, /'detection-config-revision-collision'/);
 assert.doesNotMatch(client, /secureControlHandlers\.detection_config_update/);
@@ -866,7 +910,7 @@ assert.doesNotMatch(bootstrapCompromiseHandler, /reportAndBanPlayer|queueOffline
 const staticTamperContainmentHandler = blockBetween(
   server,
   "RegisterServerEvent('wails:nativeTampered')",
-  "wailsban",
+  "RegisterServerEvent('wails:scriptError')",
 );
 assert.match(staticTamperContainmentHandler, /heartbeatContainment\.isolate\(src\)/);
 assert.doesNotMatch(staticTamperContainmentHandler, /reportAndBanPlayer|queueOfflineBan/);
@@ -1170,7 +1214,7 @@ for (const requiredName of [
 // The user-owned Noclip block is reviewed separately from the executable native-call baseline.
 // This works whether the block is temporarily disabled with --[[ ... ]] or active in a local test.
 const clientLineEnding = client.includes("\r\n") ? "\r\n" : "\n";
-const noclipStartText = `Wails.Native.CreateThread(function()${clientLineEnding}    local uzuinccounter`;
+const noclipStartText = `Wails.Native.CreateThread(function()${clientLineEnding}    local state = {`;
 const noclipStartIndex = client.indexOf(noclipStartText);
 assert.notEqual(noclipStartIndex, -1, `missing Noclip block start: ${noclipStartText}`);
 const noclipEndText = `${clientLineEnding}end)${clientLineEnding}`;
@@ -1182,6 +1226,9 @@ const clientWithoutNoclip = client.slice(0, noclipStartIndex)
 const clientWithoutLineComments = clientWithoutNoclip.replace(/--[^\r\n]*/g, "");
 const allowedNativeMembers = new Set([
   "AddEventHandler", "CreateThread", "debug", "getmetatable", "ipairs", "json", "pcall", "print",
+  "GetAmmoInClip", "GetCurrentPedWeapon", "GetEntityProofs", "GetGroundZFor_3dCoord",
+  "GetActiveScreenResolution", "GetHashKey", "GetMaxAmmo", "GetModelDimensions", "GetNuiCursorPosition",
+  "GetPedLastWeaponImpactCoord", "GetGameTimer",
   "RegisterNetEvent", "RegisterNUICallback", "SendNUIMessage", "setmetatable", "string",
   "table", "tonumber", "tostring", "TriggerServerEvent", "type", "Wait",
 ]);
@@ -2086,28 +2133,24 @@ const legacyTamperWitnessBlock = serverDetectionWitnessHandler.slice(
 );
 assert.match(legacyTamperWitnessBlock, /WailsSessionSecurityPrivate\.disconnectClientSession\(/);
 assert.doesNotMatch(legacyTamperWitnessBlock, /reportAndBanPlayer|acknowledgeDurableDetectionReport/);
-assert.match(noclipDraft, /local universalncwarns = 0/);
-assert.match(noclipDraft, /local universalncWindowStartedAt = Wails\.Native\.GetGameTimer\(\)/);
+assert.match(noclipDraft, /universalWarns = 0/);
+assert.match(noclipDraft, /universalWindowAt = Wails\.Native\.GetGameTimer\(\)/);
 assert.match(noclipDraft, /local now = Wails\.Native\.GetGameTimer\(\)/);
-assert.match(noclipDraft, /if now - universalncWindowStartedAt >= 30000/);
-assert.match(noclipDraft, /local v11Anomaly =/);
-assert.match(noclipDraft, /if uzuinccounter >= 2 then/);
+assert.match(noclipDraft, /if now - state\.universalWindowAt >= 30000/);
+assert.match(noclipDraft, /currentNoClipStrike\('V11', 2, 5000/);
 assert.match(noclipDraft, /IsPedFalling\(ped\)[\s\S]*IsPedRagdoll\(ped\)[\s\S]*IsPedRunningRagdollTask\(ped\)[\s\S]*not Wails\.Native\.CanPedRagdoll\(ped\)/);
-assert.match(noclipDraft, /Wails\.BanPlayer\('NoClip', "Player tried to use noclip \(V7\)"\)/);
+assert.match(noclipDraft, /currentNoClipStrike\('V7', 3, 6000, 'Player tried to use noclip \(V7\)'\)/);
 assert.match(noclipDraft, /IsPedRunning\(ped\) or Wails\.Native\.IsPedWalking\(ped\)/);
-assert.match(noclipDraft, /IsPedRunningRagdollTask\(ped\)[\s\S]*Wails\.Native\.CanPedRagdoll\(ped\)[\s\S]*Wails\.BanPlayer\('NoClip', "Player tried to use noclip \(V10 \/ Eulen\)"\)/);
-assert.match(noclipDraft, /local v15SusanoSamples = 0/);
-assert.match(noclipDraft, /local v15LastCoords = nil/);
+assert.match(noclipDraft, /IsPedRunningRagdollTask\(ped\)[\s\S]*Wails\.Native\.CanPedRagdoll\(ped\)[\s\S]*currentNoClipStrike\('V10'/);
+assert.match(noclipDraft, /lastCoords = nil/);
 assert.match(noclipDraft, /GetEntityCollisionDisabled\(ped\)/);
-assert.match(noclipDraft, /v15MovementDistance >= 1\.0/);
-assert.match(noclipDraft, /if v15SusanoSamples >= 2 then/);
-assert.match(noclipDraft, /Wails\.BanPlayer\("NoClip", "Player tried to use noclip \(V15 \/ Susano\)"\)/);
+assert.match(noclipDraft, /movement >= 1\.0/);
+assert.match(noclipDraft, /currentNoClipStrike\('V15', 3, 6000, 'Player tried to use noclip \(V15 \/ Susano\)'\)/);
 assert.match(noclipDraft, /IsPedClimbing\(ped\)[\s\S]*IsPlayerClimbing\(playerId\)/);
 assert.doesNotMatch(noclipDraft, /Wait\(30000\)/);
-assert.doesNotMatch(noclipDraft, /universalncReported/);
+assert.doesNotMatch(noclipDraft, /SetEntityCoords/);
+assert.doesNotMatch(noclipDraft, /vel\.[xyz] == 0/);
 assert.doesNotMatch(noclipDraft, /local weapondamage/);
-assert.doesNotMatch(noclipDraft, /local universalncwarns = 0\s*\n\s*local universalnctime/);
-assert.doesNotMatch(noclipDraft, /universalnctime/);
 assert.doesNotMatch(client, /LPH_NO_UPVALUES\(trusted(?:BanPlayerBody|IsEnabledBody)\)/);
 assert.match(client, /local publicClosureBaselines = \{/);
 assert.match(
@@ -2210,7 +2253,7 @@ assert.match(client, /if #clientBootGeneration > 64 then/);
 assert.match(initHandler, /if not isAuthoritativeServerEvent\('wails:init'\) then/);
 assert.match(
   initHandler,
-  /Trusted\.type\(token\) ~= 'string'\s*\n\s*or #token ~= 32\s*\n\s*or Trusted\.string\.match\(token, '\^\[A-Za-z0-9\]\+\$'\) == nil\s*\n\s*or not cleanConfig\s*\n\s*or Trusted\.type\(gameplayProof\) ~= 'boolean'\s*\n\s*or not isValidPolicyRevision\(configRevision\)\s*\n\s*or not isValidPolicyRevision\(proofRevision\)/,
+  /Trusted\.type\(token\) ~= 'string'\s*\n\s*or #token ~= 32\s*\n\s*or Trusted\.string\.match\(token, '\^\[A-Za-z0-9\]\+\$'\) == nil\s*\n\s*or not cleanConfig\s*\n\s*or not cleanLegacyPolicy\s*\n\s*or not Trusted\.legacyDetectionPolicyCompatible\(cleanConfig, cleanLegacyPolicy\)\s*\n\s*or Trusted\.type\(gameplayProof\) ~= 'boolean'\s*\n\s*or not isValidPolicyRevision\(configRevision\)\s*\n\s*or not isValidPolicyRevision\(proofRevision\)/,
 );
 assert.match(initHandler, /'invalid-init-envelope'/);
 assert.match(initHandler, /local tokenChanged = sessionToken ~= token/);
@@ -2220,7 +2263,7 @@ assert.match(
 );
 assert.match(
   initHandler,
-  /configRevision == detectionConfigRevision\s*\n\s*and not detectionConfigsEqual\(cleanConfig, detectionConfig\)/,
+  /configRevision == detectionConfigRevision\s*\n\s*and \([\s\S]*not detectionConfigsEqual\(cleanConfig, detectionConfig\)[\s\S]*detectionConfigFingerprint\(cleanConfig, cleanLegacyPolicy\)/,
 );
 assert.match(initHandler, /'init-config-revision-collision'/);
 assert.match(
@@ -2389,7 +2432,7 @@ assert.equal(
 const staticTamperHandler = blockBetween(
   server,
   "RegisterServerEvent('wails:nativeTampered')",
-  "wailsban",
+  "RegisterServerEvent('wails:scriptError')",
 );
 assert.match(staticTamperHandler, /context == 'aggregate'/);
 assert.match(staticTamperHandler, /heartbeatContainment\.isolate\(src\)/);
@@ -3449,11 +3492,11 @@ assert.match(banPipeline, /queueOfflineBan\(banRecord\)[\s\S]*?if markTerminal\(
 // reason is shown anywhere, not the operator console either. Locking in detectionType there too.
 assert.match(
   banPipeline,
-  /log\(\('\^1BANNED \(offline, queued\)\^7 %s \^8\|\^7 %s'\):format\(\s*playerName,\s*banRecord\.detectionType\s*\)\)/,
+  /log\(\('\^1BANNED \(offline, queued\)\^7 %s \^8\|\^7 %s \^8\|\^7 BAN-ID: %s'\):format\(\s*playerName,\s*banRecord\.detectionType,\s*banRecord\.banId\s*\)\)/,
 );
 assert.match(
   banPipeline,
-  /log\(\('\^1The Player %s Was banned for %s'\):format\(\s*playerName,\s*banRecord\.detectionType\s*\)\)/,
+  /log\(\('\^1The Player %s Was banned for %s\^7 \| BAN-ID: %s'\):format\(\s*playerName,\s*banRecord\.detectionType,\s*banRecord\.banId\s*\)\)/,
 );
 assert.doesNotMatch(
   banPipeline,
@@ -3881,7 +3924,7 @@ const offlineBanBlock = blockBetween(
 );
 assert.match(
   banPipeline,
-  /queueOfflineBan\(banRecord\)[\s\S]*WailsSessionSecurityPrivate\.cacheBannedIdentifier\(\s*id,\s*\{ category = banRecord\.detectionType \}\s*\)[\s\S]*requestBanEvidence\(src, banRecord, captureId\)[\s\S]*if ingressOfflineAtDurableBoundary or not ingress\(\):wailsIsConnected\(\) then/,
+  /queueOfflineBan\(banRecord\)[\s\S]*WailsSessionSecurityPrivate\.cacheBannedIdentifier\(\s*id,\s*\{ category = banRecord\.detectionType, banId = banRecord\.banId \}\s*\)[\s\S]*requestBanEvidence\(src, banRecord, captureId\)[\s\S]*if ingressOfflineAtDurableBoundary or not ingress\(\):wailsIsConnected\(\) then/,
 );
 assert.ok(
   banPipeline.indexOf("staged, banRecord = queueOfflineBan(banRecord)")
@@ -4054,7 +4097,7 @@ assert.match(
 );
 assert.match(
   offlineQueueBlock,
-  /if OFFLINE_STATE\.validBanAckData\(result\) then[\s\S]*OFFLINE_STATE\.removeDurableRecord\(record\)/,
+  /if OFFLINE_STATE\.validBanAckData\(result, record\.banId\) then[\s\S]*OFFLINE_STATE\.removeDurableRecord\(record\)/,
   "a queued ban may leave the crash-durable spool only after ingress acknowledged it",
 );
 assert.ok(
@@ -4381,7 +4424,7 @@ assert.match(server, /local heartbeatCounters = \{\}/);
 assert.match(server, /ingress\(\):wailsHeartbeatKeyBatch\(src\)/);
 assert.match(
   server,
-  /TriggerClientEvent\(\s*'wails:init',\s*src,\s*token,\s*detectionConfig,\s*transportConfigJson,\s*heartbeatKeyBatchJson,\s*gameplayProofEnabled,\s*WailsSessionSecurityPrivate\.detectionConfigRevision,\s*WailsSessionSecurityPrivate\.gameplayProofRevision,\s*\(Wails\.NativeWatch and Wails\.NativeWatch\.revisions and Wails\.NativeWatch\.revisions\[src\]\) or 0,\s*Wails\.NativeWatch ~= nil[\s\S]*Wails\.NativeWatch\.active\[src\] == true\s*\)/,
+  /TriggerClientEvent\(\s*'wails:init',\s*src,\s*token,\s*detectionConfig,\s*transportConfigJson,\s*heartbeatKeyBatchJson,\s*gameplayProofEnabled,\s*WailsSessionSecurityPrivate\.detectionConfigRevision,\s*WailsSessionSecurityPrivate\.gameplayProofRevision,\s*\(Wails\.NativeWatch and Wails\.NativeWatch\.revisions and Wails\.NativeWatch\.revisions\[src\]\) or 0,\s*Wails\.NativeWatch ~= nil[\s\S]*Wails\.NativeWatch\.active\[src\] == true,\s*WailsSessionSecurityPrivate\.legacyDetectionPolicy\s*\)/,
 );
 assert.match(client, /local heartbeatKeyBatch = \{\}/);
 assert.doesNotMatch(client, /ghbzsregf783t2zgrfezdugfv827rg287fb27gfs8dfb83beguiheriughsg79r8ze73g389rbge7gvf387/, "the old hardcoded heartbeat key must not remain in the client");
@@ -5052,7 +5095,7 @@ assert.match(clientHeartbeatThreadBlock, /\.\. '\|' \.\. heartbeatDetectionRepor
 assert.match(clientHeartbeatThreadBlock, /\.\. '\|' \.\. Trusted\.tostring\(liveStateCounter\)/);
 assert.match(clientHeartbeatThreadBlock, /\.\. '\|' \.\. \(clientFullyInitialized and '1' or '0'\)/);
 assert.match(clientHeartbeatThreadBlock, /\.\. '\|' \.\. Trusted\.tostring\(detectionConfigRevision\)/);
-assert.match(clientHeartbeatThreadBlock, /\.\. '\|' \.\. detectionConfigFingerprint\(detectionConfig\)/);
+assert.match(clientHeartbeatThreadBlock, /\.\. '\|' \.\. detectionConfigFingerprint\(\s*detectionConfig,\s*trustedSessionState\.legacyDetectionPolicy\s*\)/);
 assert.match(clientHeartbeatThreadBlock, /\.\. '\|' \.\. Trusted\.tostring\(gameplayProofRevision\)/);
 assert.match(clientHeartbeatThreadBlock, /\.\. '\|' \.\. \(gameplayProofEnabled and '1' or '0'\)/);
 assert.match(clientHeartbeatThreadBlock, /\.\. '\|' \.\. Trusted\.tostring\(nativeWatchRevision\)/);
@@ -5066,22 +5109,23 @@ for (const pulse of [
 assert.match(clientHeartbeatThreadBlock, /local tag = bytesToHex\(poly1305Mac\(plaintext, key\)\)/);
 const clientPolicyFingerprintBlock = blockBetween(
   client,
-  "local function detectionConfigFingerprint(config)",
+  "local function detectionConfigFingerprint(config, legacyPolicy)",
   "local function isValidPolicyRevision",
 );
 const serverPolicyFingerprintBlock = blockBetween(
   server,
-  "function WailsSessionSecurityPrivate.detectionConfigFingerprint(config)",
+  "function WailsSessionSecurityPrivate.detectionConfigFingerprint(config, legacyPolicy)",
   "function WailsSessionSecurityPrivate.bytesToHex",
 );
 for (const fingerprintBlock of [clientPolicyFingerprintBlock, serverPolicyFingerprintBlock]) {
   assert.match(fingerprintBlock, /local hash1, hash2 = 104729, 130363/);
   assert.match(fingerprintBlock, /hash1 = \(hash1 \* 131 \+ value\) % 2147483647/);
   assert.match(fingerprintBlock, /hash2 = \(hash2 \* 137 \+ value\) % 2147483629/);
-  assert.match(fingerprintBlock, /mix\(#key\)/);
+  assert.match(fingerprintBlock, /local function visit\(value\)/);
+  assert.match(fingerprintBlock, /mix\(#value\)/);
   assert.match(fingerprintBlock, /257 or 263/);
 }
-assert.match(heartbeatEventHandler, /configFingerprintPart ~= WailsSessionSecurityPrivate\.detectionConfigFingerprint\(detectionConfig\)/);
+assert.match(heartbeatEventHandler, /configFingerprintPart ~= WailsSessionSecurityPrivate\.detectionConfigFingerprint\(\s*detectionConfig,\s*WailsSessionSecurityPrivate\.legacyDetectionPolicy\s*\)/);
 assert.match(
   clientHeartbeatThreadBlock,
   /if keyIndex >= 256 then[\s\S]*heartbeatKeyBatch = remainingKeys\s*\n\s*heartbeatBatchStartCounter = heartbeatCounter/,
@@ -5293,6 +5337,7 @@ const staticServerToClientEvents = [
   ...new Set([...server.matchAll(/TriggerClientEvent\(\s*'([^']+)'/g)].map((match) => match[1])),
 ].sort();
 assert.deepEqual(staticServerToClientEvents, [
+  "wails:action-grant:update",
   "wails:detection-config:update",
   "wails:detection-report:ack",
   "wails:gameplay-proof:update",
@@ -5308,11 +5353,175 @@ for (const [eventName, clientKey] of [
   ["wails:detection-config:update", "detectionConfigUpdate"],
   ["wails:gameplay-proof:update", "gameplayProofUpdate"],
   ["wails:native-watch:update", "nativeWatchUpdate"],
+  ["wails:action-grant:update", "actionGrantUpdate"],
 ]) {
   assert.match(server, new RegExp(`['"]${eventName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}['"]`));
   assert.match(client, new RegExp(`${clientKey}\\s*=\\s*['"]${eventName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}['"]`));
   assert.match(client, new RegExp(`internalRegisterNetEvent\\(AUTHORITATIVE_CLIENT_EVENTS\\.${clientKey}\\)`));
 }
+const actionGrantHandler = blockBetween(
+  client,
+  "internalRegisterNetEvent(AUTHORITATIVE_CLIENT_EVENTS.actionGrantUpdate)",
+  "-- Routed through Wails.Native",
+);
+assert.match(actionGrantHandler, /isAuthoritativeServerEvent\('action-grant-update'\)/);
+assert.match(actionGrantHandler, /token ~= sessionToken/);
+assert.match(actionGrantHandler, /durationMs < 0 or durationMs > 60000/);
+assert.match(actionGrantHandler, /revision <= trustedSessionState\.actionGrantRevision/);
+assert.match(server, /'wails\.integration\.grace'/);
+assert.match(server, /exports\('GrantPlayerAction'/);
+assert.doesNotMatch(server, /RegisterNetEvent\('wails:action-grant/);
+assert.match(server, /installedActionDurationMs\s*=\s*3000/);
+assert.match(server, /RegisterNetEvent\('wails:installedActionObservation'/);
+assert.match(server, /matchesCurrentPublicSession\([\s\S]*?allowRequest\(src, 'installed'\)/);
+assert.match(server, /exports\('ObserveInstalledAction'/);
+assert.match(server, /isInstalledIntegrationResource\(invokingResource\)/);
+assert.match(server, /installedActionNativeCategories\[nativeName\]/);
+assert.match(server, /recordInstalledEntityIntent\(\s*0,/);
+assert.match(server, /consumeInstalledEntityIntent\(sender, entityType, model\)/);
+assert.match(server, /consumeInstalledEntityIntent\(sender, 'particle', data\.effectHash\)/);
+assert.match(client, /installedActionObservations\[action\]\s*=\s*\(now \+ 3000\)/);
+assert.match(client, /'wails:installedActionObservation'/);
+assert.match(client, /Trusted\.HasAnyActionGrace\('movement'\)/);
+assert.doesNotMatch(sharedLua, /GrantPlayerAction/);
+assert.doesNotMatch(sharedJs, /GrantPlayerAction/);
+assert.match(sharedLua, /exports\.Wails:ObserveInstalledAction\(nativeName, target\)/);
+assert.match(sharedJs, /wailsExports\.ObserveInstalledAction\(nativeName, playerId\)/);
+const sharedInstallerFlow = blockBetween(
+  server,
+  "WailsSessionSecurityPrivate.runSharedInstaller = function(mode)",
+  "WailsSessionSecurityPrivate.completeBootPreflight = function()",
+);
+assert.match(sharedInstallerFlow, /mode ~= 'install' and mode ~= 'uninstall'/);
+assert.match(sharedInstallerFlow, /wailsRunSharedInstaller\(installerMode, ignoredJson, requestId\)/);
+assert.match(sharedInstallerFlow, /local desiredState = mode == 'install' and 'enabled' or 'skip-once'/);
+assert.match(sharedInstallerFlow, /setSharedInstallerState\(desiredState\)/);
+assert.match(sharedInstallerFlow, /changed > 0 and #errors == 0/);
+assert.match(sharedInstallerFlow, /GetResourceState\('monitor'\) ~= 'started'/);
+assert.match(sharedInstallerFlow, /ingress\(\):wailsRestartAfterSharedInstall\(\)/);
+assert.match(sharedInstallerFlow, /data\.restartScheduled = true/);
+assert.match(sharedInstallerFlow, /logWarn\(statusLine\)/);
+assert.match(sharedInstallerFlow, /FXServer restarts in 5 seconds/);
+assert.match(sharedInstallerFlow, /Restart skipped because errors remain/);
+assert.match(server, /GetResourceKvpString,[\s\S]*sharedInstallerStateKvp/);
+assert.match(server, /SetResourceKvp,[\s\S]*sharedInstallerStateKvp,[\s\S]*state/);
+assert.match(server, /state == 'skip-once' or state == 'disabled'/);
+assert.match(server, /setSharedInstallerState\('enabled'\)/);
+assert.match(server, /if WailsSessionSecurityPrivate\.consumeSharedInstallerAutoRun\(\) then[\s\S]*runSharedInstaller\('install'\)/);
+assert.doesNotMatch(server, /CreateThread\(WailsSessionSecurityPrivate\.runSharedInstaller\)/);
+assert.match(nodeTransport, /const trustedProcessExit = typeof process\.exit === 'function'[\s\S]*process\.exit\.bind\(process\)[\s\S]*: null/);
+const sharedInstallerRestartExport = blockBetween(
+  nodeTransport,
+  "registerPrivateExport('wailsRestartAfterSharedInstall'",
+  "function collectSharedInstallerInventory",
+);
+assert.match(sharedInstallerRestartExport, /if \(sharedInstallerRestartScheduled\) return true/);
+assert.match(sharedInstallerRestartExport, /if \(typeof trustedProcessExit !== 'function'\) return false/);
+assert.match(sharedInstallerRestartExport, /setTimeout\(\(\) => trustedProcessExit\(1\), SHARED_INSTALLER_RESTART_DELAY_MS\)/);
+assert.match(nodeTransport, /const SHARED_INSTALLER_RESTART_DELAY_MS = 5000/);
+assert.match(nodeTransport, /registerPrivateExport\('wailsCreateBanId',[\s\S]*nodeCrypto\.randomUUID\(\)/);
+assert.match(nodeTransport, /registerPrivateExport\('wailsUnban',[\s\S]*send\('unban', \{ banId \}\)/);
+assert.match(ingressHandlers, /banId: z\.string\(\)\.uuid\(\)\.optional\(\)/);
+assert.match(ingressHandlers, /async function findExistingBanReceipt\(/);
+assert.match(ingressHandlers, /data: \{[\s\S]*id: data\.banId,[\s\S]*licenseId: license\.id/);
+assert.match(ingressHandlers, /export async function handleUnban\(/);
+assert.match(ingressHandlers, /where: \{ id: ban\.id, licenseId: license\.id, revokedAt: null \}/);
+assert.match(ingressWsProtocol, /"unban"/);
+assert.match(ingressWs, /case "unban":[\s\S]*handleUnban\(license, message\.payload\)/);
+assert.match(server, /OFFLINE_STATE\.ensureBanId = function\(record\)/);
+assert.match(server, /banId = record\.banId,[\s\S]*playerLicense = record\.playerLicense/);
+assert.match(server, /validBanAckData\(result, banRecord\.banId\)/);
+const wailsCommandSurface = blockBetween(
+  server,
+  "RegisterCommand('wails',",
+  "-- Keep the old console-only alias",
+);
+assert.match(wailsCommandSurface, /if source ~= 0 then return end/);
+assert.match(wailsCommandSurface, /command == 'ban'/);
+assert.match(wailsCommandSurface, /runManualBanCommand\(args, 'wails ban'\)/);
+assert.match(wailsCommandSurface, /command == 'unban'/);
+assert.match(wailsCommandSurface, /ingress\(\):wailsUnban\(id, requestId\)/);
+assert.match(wailsCommandSurface, /command == 'install' or command == 'uninstall'/);
+assert.match(wailsCommandSurface, /runSharedInstaller\(command\)/);
+assert.match(server, /The Player %s Was manually banned for %s \| BAN-ID: %s/);
+assert.match(wailsCommandSurface, /output\[2\] = 'FXServer restart scheduled\.'/);
+assert.match(server, /reportAndBanPlayer\(targetId, 'Manuell', reason, true,/);
+assert.match(server, /local reason = sanitizeReason\(/);
+const manualBanReasonPreviewBlock = blockBetween(
+  server,
+  "WailsSessionSecurityPrivate.manualBanReasonPreview = function(value)",
+  "WailsSessionSecurityPrivate.runManualBanCommand = function(args, usageCommand)",
+);
+const manualBanReasonVm = lauxlib.luaL_newstate();
+lualib.luaL_openlibs(manualBanReasonVm);
+const manualBanReasonVector = `
+  local WailsSessionSecurityPrivate = {}
+  ${manualBanReasonPreviewBlock}
+  assert(WailsSessionSecurityPrivate.manualBanReasonPreview("1234567890") == "1234567890")
+  assert(WailsSessionSecurityPrivate.manualBanReasonPreview("12345678901") == "1234567890...")
+  assert(WailsSessionSecurityPrivate.manualBanReasonPreview("ä234567890X") == "ä234567890...")
+  return true
+`;
+assert.equal(
+  lauxlib.luaL_loadstring(manualBanReasonVm, to_luastring(manualBanReasonVector)),
+  lua.LUA_OK,
+  "manual ban reason preview vector must compile",
+);
+assert.equal(
+  lua.lua_pcall(manualBanReasonVm, 0, 1, 0),
+  lua.LUA_OK,
+  "manual ban reason preview vector must run",
+);
+assert.equal(lua.lua_toboolean(manualBanReasonVm, -1), true);
+lua.lua_close(manualBanReasonVm);
+const sharedInstallerStateFlow = blockBetween(
+  server,
+  "WailsSessionSecurityPrivate.setSharedInstallerState = function(state)",
+  "WailsSessionSecurityPrivate.runSharedInstaller = function(mode)",
+);
+const sharedInstallerStateVm = lauxlib.luaL_newstate();
+lualib.luaL_openlibs(sharedInstallerStateVm);
+const sharedInstallerStateVector = `
+  local storedState = "disabled"
+  local warnings = 0
+  local WailsSessionSecurityPrivate = {
+    sharedInstallerStateKvp = "wails:shared-installer-state",
+    sharedInstallerSkipAutomaticForBoot = false,
+  }
+  local function GetResourceKvpString(key)
+    assert(key == WailsSessionSecurityPrivate.sharedInstallerStateKvp)
+    return storedState
+  end
+  local function SetResourceKvp(key, value)
+    assert(key == WailsSessionSecurityPrivate.sharedInstallerStateKvp)
+    storedState = value
+  end
+  local function logWarn() warnings = warnings + 1 end
+  ${sharedInstallerStateFlow}
+  assert(not WailsSessionSecurityPrivate.consumeSharedInstallerAutoRun())
+  assert(storedState == "enabled")
+  assert(WailsSessionSecurityPrivate.sharedInstallerSkipAutomaticForBoot == true)
+  assert(WailsSessionSecurityPrivate.consumeSharedInstallerAutoRun())
+  assert(WailsSessionSecurityPrivate.sharedInstallerSkipAutomaticForBoot == false)
+  assert(WailsSessionSecurityPrivate.setSharedInstallerState("skip-once"))
+  assert(not WailsSessionSecurityPrivate.consumeSharedInstallerAutoRun())
+  assert(storedState == "enabled")
+  assert(WailsSessionSecurityPrivate.consumeSharedInstallerAutoRun())
+  assert(warnings == 0)
+  return true
+`;
+assert.equal(
+  lauxlib.luaL_loadstring(sharedInstallerStateVm, to_luastring(sharedInstallerStateVector)),
+  lua.LUA_OK,
+  "shared installer one-shot state vector must compile",
+);
+assert.equal(
+  lua.lua_pcall(sharedInstallerStateVm, 0, 1, 0),
+  lua.LUA_OK,
+  "shared installer one-shot state vector must run",
+);
+assert.equal(lua.lua_toboolean(sharedInstallerStateVm, -1), true);
+lua.lua_close(sharedInstallerStateVm);
 const clientHeartbeatReadyHandler = blockBetween(
   client,
   "internalRegisterNetEvent(HEARTBEAT_READY_EVENT)",
@@ -6128,7 +6337,8 @@ const nativeWatchInitVector = `
   local originalTrustedToken = originalToken
   local originalConfig = { Initial = true }
   local sessionToken = originalToken
-  local trustedSessionState = { token = originalTrustedToken }
+  local originalLegacyPolicy = { ClientReviveEvent = "" }
+  local trustedSessionState = { token = originalTrustedToken, legacyDetectionPolicy = originalLegacyPolicy }
   local detectionConfig = originalConfig
   local detectionConfigRevision = 7
   local trustedDetectionConfigRevision = 7
@@ -6153,10 +6363,13 @@ const nativeWatchInitVector = `
   end
   local function isAuthoritativeServerEvent() return true end
   local function sanitizeDetectionConfig(value) return value end
+  Trusted.sanitizeLegacyDetectionPolicy = function(value) return value end
+  Trusted.legacyDetectionPolicyCompatible = function() return true end
   local function isValidPolicyRevision(value)
     return type(value) == "number" and value == math.floor(value) and value >= 0
   end
   local function detectionConfigsEqual() return true end
+  local function detectionConfigFingerprint() return "1:1" end
   local function installTransportConfig()
     transportInstallCalls = transportInstallCalls + 1
     return true
@@ -6176,7 +6389,8 @@ const nativeWatchInitVector = `
     7,
     8,
     5,
-    true
+    true,
+    originalLegacyPolicy
   )
   assert(#protocolFailures == 1)
   assert(protocolFailures[1][1] == "wails:clientProtocolFailure")
@@ -6227,6 +6441,7 @@ const policyVector = `
     detectionConfigRevision = 10,
     gameplayProofRevision = 20,
     policySynchronized = true,
+    legacyDetectionPolicy = { label = "initial" },
   }
   function WailsSessionSecurityPrivate.validateDetectionConfiguration(value)
     if type(value) ~= "table" then return nil end
@@ -6243,6 +6458,14 @@ const policyVector = `
     end
     return { valid = true, label = value.label }
   end
+  function WailsSessionSecurityPrivate.validateLegacyDetectionPolicy(value)
+    if type(value) ~= "table" or type(value.label) ~= "string" then return nil end
+    return { label = value.label }
+  end
+  function WailsSessionSecurityPrivate.disabledLegacyDetectionPolicyFallback()
+    return { label = "disabled-fallback" }
+  end
+  function WailsSessionSecurityPrivate.legacyDetectionPolicyCompatible() return true end
   function WailsSessionSecurityPrivate.recordDetectionConfigSnapshot(config, revision)
     history[#history + 1] = { config = config, revision = revision }
   end
@@ -6262,11 +6485,25 @@ const policyVector = `
   ${policyValidationBlock}
   ${authoritativePolicyAcceptBlock}
 
+  local oldIngressPolicy = {
+    policyRevision = 2,
+    configuration = { LegacyDetectionSuite = false },
+    runtimeSettings = { valid = true, label = "old-ingress" },
+    gameplayProofEnabled = false,
+  }
+  local normalizedOldIngressPolicy =
+    WailsSessionSecurityPrivate.validatePolicySnapshot(oldIngressPolicy)
+  assert(normalizedOldIngressPolicy ~= nil)
+  assert(normalizedOldIngressPolicy.legacyDetectionPolicy.label == "disabled-fallback")
+  oldIngressPolicy.configuration.LegacyDetectionSuite = true
+  assert(WailsSessionSecurityPrivate.validatePolicySnapshot(oldIngressPolicy) == nil)
+
   local revision2 = {
     policyRevision = 2,
     configuration = { Speed = true },
     runtimeSettings = { valid = true, label = "revision-2" },
     gameplayProofEnabled = true,
+    legacyDetectionPolicy = { label = "revision-2" },
   }
   assert(WailsSessionSecurityPrivate.acceptAuthoritativePolicySnapshot(revision2, 1))
   assert(WailsSessionSecurityPrivate.controlPlanePolicyRevision == 2)
@@ -6282,6 +6519,7 @@ const policyVector = `
     configuration = { Stale = true },
     runtimeSettings = { valid = true, label = "stale" },
     gameplayProofEnabled = false,
+    legacyDetectionPolicy = { label = "stale" },
   }
   assert(not WailsSessionSecurityPrivate.acceptAuthoritativePolicySnapshot(staleRevision1, 2))
   assert(WailsSessionSecurityPrivate.controlPlanePolicyRevision == 2)
@@ -6295,6 +6533,7 @@ const policyVector = `
     configuration = { Collision = true },
     runtimeSettings = { valid = true, label = "collision" },
     gameplayProofEnabled = false,
+    legacyDetectionPolicy = { label = "collision" },
   }
   assert(WailsSessionSecurityPrivate.acceptAuthoritativePolicySnapshot(duplicateRevision2, 2))
   assert(WailsSessionSecurityPrivate.controlPlanePolicyRevision == 2)
@@ -6311,6 +6550,7 @@ const policyVector = `
     configuration = { Concurrent = true },
     runtimeSettings = { valid = true, label = "revision-3-push" },
     gameplayProofEnabled = true,
+    legacyDetectionPolicy = { label = "revision-3-push" },
   }
   assert(WailsSessionSecurityPrivate.commitPolicySnapshot(concurrentRevision3, true))
   assert(WailsSessionSecurityPrivate.controlPlanePolicyRevision == 3)
@@ -6331,6 +6571,7 @@ const policyVector = `
     configuration = { Teleport = true, Speed = false },
     runtimeSettings = { valid = true, label = "revision-4" },
     gameplayProofEnabled = false,
+    legacyDetectionPolicy = { label = "revision-4" },
   }
   assert(WailsSessionSecurityPrivate.acceptAuthoritativePolicySnapshot(authoritativeRevision4, 3))
   assert(WailsSessionSecurityPrivate.controlPlanePolicyRevision == 4)
@@ -6346,6 +6587,7 @@ const policyVector = `
     configuration = { Partial = true },
     runtimeSettings = { valid = false, label = "malformed" },
     gameplayProofEnabled = true,
+    legacyDetectionPolicy = { label = "malformed" },
   }
   assert(not WailsSessionSecurityPrivate.acceptAuthoritativePolicySnapshot(malformedRevision5, 4))
   assert(WailsSessionSecurityPrivate.controlPlanePolicyRevision == 4)
@@ -6386,10 +6628,14 @@ const overlayVector = `
   local WailsSessionSecurityPrivate = {
     timerReached = function(current, deadline) return current >= deadline end,
   }
-  local OFFLINE_STATE = { reconcileIdentifiers = {} }
+  local OFFLINE_STATE = {
+    reconcileIdentifiers = {},
+    validBanId = function(value) return type(value) == "string" end,
+  }
   ${overlayFunctionBlock}
 
   local queued = {
+    banId = "local-ban-id",
     playerLicense = "license:queued",
     detectionType = "AntiCheatTamper",
     banIdentifiers = {
@@ -6404,6 +6650,7 @@ const overlayVector = `
   local merged = {}
   assert(OFFLINE_STATE.mergeReconciliationOverlay(merged, rawSnapshot))
   assert(merged["license:queued"].category == "AntiCheatTamper")
+  assert(merged["license:queued"].banId == "local-ban-id")
   assert(OFFLINE_STATE.reconcileIdentifiers["license:queued"] ~= nil)
   now = 1000000
   assert(OFFLINE_STATE.mergeReconciliationOverlay({}, rawSnapshot))
@@ -6615,8 +6862,19 @@ const spoolFailureVector = `
   function OFFLINE_STATE.cacheRecordForReconciliation()
     cacheCalls = cacheCalls + 1
   end
+  function OFFLINE_STATE.validBanId(value)
+    return type(value) == "string" and #value == 36
+  end
+  function OFFLINE_STATE.ensureBanId(record)
+    if OFFLINE_STATE.validBanId(record.banId) then return true, false end
+    if record.banId ~= nil then return false, false end
+    record.banId = "123e4567-e89b-42d3-a456-426614174000"
+    return true, true
+  end
   ${offlineSpoolFunctionsBlock}
   local implementations = {
+    validBanId = OFFLINE_STATE.validBanId,
+    ensureBanId = OFFLINE_STATE.ensureBanId,
     isDenseArray = OFFLINE_STATE.isDenseArray,
     validSpoolRecord = OFFLINE_STATE.validSpoolRecord,
     spoolChecksum = OFFLINE_STATE.spoolChecksum,
@@ -6732,6 +6990,13 @@ const offlineQueueVector = `
     recordOwners = setmetatable({}, { __mode = "k" }),
   }
   function OFFLINE_STATE.cacheRecordForReconciliation() end
+  local nextBanId = 0
+  function OFFLINE_STATE.ensureBanId(record)
+    if record.banId ~= nil then return true, false end
+    nextBanId = nextBanId + 1
+    record.banId = "ban-" .. tostring(nextBanId)
+    return true, true
+  end
   function OFFLINE_STATE.validSpoolRecord(record)
     return type(record) == "table"
       and type(record.playerLicense) == "string"
@@ -7625,5 +7890,56 @@ assert.equal(lua.lua_toboolean(tamperClassifierVm, -3), true);
 assert.equal(lua.lua_toboolean(tamperClassifierVm, -2), false);
 assert.equal(lua.lua_toboolean(tamperClassifierVm, -1), false);
 lua.lua_close(tamperClassifierVm);
+
+// The legacy port has one shared, reviewable catalog. Keep every UI item unique, defaulted and
+// backed by an implementation reference so a later Panel-only rename cannot silently de-arm a
+// client/server check. The rollout master must stay off until the real FXServer test matrix passes.
+const detectionGroupsBlock = blockBetween(
+  sharedTypes,
+  "export const DETECTION_GROUPS = [",
+  "export const BETA_DETECTION_TYPES",
+);
+const legacyDetectionItems = [...detectionGroupsBlock.matchAll(/items:\s*\[([\s\S]*?)\]/g)]
+  .flatMap((match) => [...match[1].matchAll(/"([^"]+)"/g)].map((item) => item[1]));
+assert.ok(legacyDetectionItems.length >= 89, "legacy/current detection catalog unexpectedly shrank");
+assert.equal(new Set(legacyDetectionItems).size, legacyDetectionItems.length, "duplicate detection catalog item");
+const defaultDetectionBlock = blockBetween(
+  sharedTypes,
+  "export const DEFAULT_LICENSE_CONFIGURATION",
+  "/** Non-detection server settings",
+);
+for (const item of legacyDetectionItems) {
+  const escaped = item.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  assert.match(
+    defaultDetectionBlock,
+    new RegExp(`(?:^|\\n)\\s*(?:${escaped}|"${escaped}"):\\s*(?:true|false),`, "m"),
+    `missing default for detection catalog item: ${item}`,
+  );
+  assert.ok(
+    client.includes(`'${item}'`) || client.includes(`"${item}"`)
+      || server.includes(`'${item}'`) || server.includes(`"${item}"`),
+    `missing client/server implementation reference for detection catalog item: ${item}`,
+  );
+}
+assert.match(defaultDetectionBlock, /LegacyDetectionSuite:\s*false/);
+assert.match(client, /isDetectionEnabled\('LegacyDetectionSuite'\) and isDetectionEnabled\(name\)/);
+assert.match(server, /detectionConfig\[MASTER_TOGGLE\] == true\s*\n\s*and detectionConfig\[name\] == true/);
+
+// The predecessor NoClip family is additive: the existing V1-V15 worker remains first and the
+// separately master-gated legacy worker follows it. It must never replace or wrap the current block.
+const currentNoClipWorker = noclipStartIndex;
+const legacyNoClipWorker = client.indexOf("-- The predecessor NoClip family remains a separate worker");
+assert.ok(currentNoClipWorker >= 0, "current V1-V15 NoClip worker missing");
+assert.ok(legacyNoClipWorker > currentNoClipWorker, "legacy NoClip worker must follow current V1-V15");
+assert.match(client.slice(legacyNoClipWorker), /isDetectionEnabled\('LegacyDetectionSuite'\) and isDetectionEnabled\('NoClip'\)/);
+
+// These predecessor names are intentionally not optional gameplay toggles: their stronger rewrite
+// replacements are mandatory trust-boundary controls. AntiDeleteVehicles is excluded because its
+// only predecessor handler was commented out and therefore never an active detection.
+assert.match(client, /local function validateNativeCallStack\(/); // AntiUnisolatedInjection
+assert.match(client, /local function isAuthoritativeServerEvent\(/); // AntiTriggerServerEvent
+assert.match(server, /local function guardInternalEvent\(/); // AntiTriggerClientEvent/server internals
+assert.match(ingressHandlers, /clientMatchCount >= 2/); // AntiSpoofer client-fingerprint corroboration
+assert.match(server, /BLOCKED BAN EVASION/); // AntiSpoofer enforcement
 
 console.log("Wails security regression contracts: PASS");

@@ -226,12 +226,12 @@ console.log("Tamper rejection (flipped plaintext byte changes the tag): PASS");
 
 const clientFingerprintBlock = extract(
   client,
-  "local function detectionConfigFingerprint(config)",
+  "local function detectionConfigFingerprint(config, legacyPolicy)",
   "local function isValidPolicyRevision",
 );
 const serverFingerprintBlock = extract(
   server,
-  "function WailsSessionSecurityPrivate.detectionConfigFingerprint(config)",
+  "function WailsSessionSecurityPrivate.detectionConfigFingerprint(config, legacyPolicy)",
   "function WailsSessionSecurityPrivate.recordDetectionConfigSnapshot",
 );
 const clientV9SerializerBlock = extract(
@@ -260,19 +260,21 @@ const serverV9ShapeGuardBlock = extract(
   "    local key = heartbeatKeyForCounter(src, counter)",
 );
 
-function fingerprintWithLua(fingerprintBlock, assignments, isServer) {
+function fingerprintWithLua(fingerprintBlock, assignments, isServer, legacyPolicyLua = "{}") {
   const script = `
 local Trusted = {
     next = next,
+    type = type,
     tostring = tostring,
     table = { sort = table.sort },
-    string = { byte = string.byte },
+    string = { byte = string.byte, format = string.format },
 }
 local WailsSessionSecurityPrivate = {}
 ${fingerprintBlock}
 local config = {}
 ${assignments.map(([key, value]) => `config[${luaStringLiteral(Buffer.from(key, "utf8"))}] = ${value ? "true" : "false"}`).join("\n")}
-return ${isServer ? "WailsSessionSecurityPrivate.detectionConfigFingerprint" : "detectionConfigFingerprint"}(config)
+local legacyPolicy = ${legacyPolicyLua}
+return ${isServer ? "WailsSessionSecurityPrivate.detectionConfigFingerprint" : "detectionConfigFingerprint"}(config, legacyPolicy)
 `;
   return runLua(script);
 }
@@ -302,14 +304,20 @@ assert.notEqual(
   clientFingerprint,
   "changing a policy key/length must change the fingerprint",
 );
+assert.notEqual(
+  fingerprintWithLua(clientFingerprintBlock, configOrderA, false, "{ WeaponBlacklist = { 'WEAPON_RPG' } }"),
+  clientFingerprint,
+  "changing the nested legacy policy must change the fingerprint",
+);
 
 function serializeV9WithProductionLua() {
   const script = `
 local Trusted = {
     tostring = tostring,
     next = next,
+    type = type,
     table = { sort = table.sort },
-    string = { byte = string.byte },
+    string = { byte = string.byte, format = string.format },
 }
 ${clientFingerprintBlock}
 local sessionToken = "0123456789abcdef0123456789abcdef"
@@ -323,6 +331,7 @@ local liveStateCounter = 303
 local clientFullyInitialized = true
 local detectionConfigRevision = 404
 local detectionConfig = { NoClip = true, AntiTamper = false, Zeta = true }
+local trustedSessionState = { legacyDetectionPolicy = {} }
 local gameplayProofRevision = 505
 local gameplayProofEnabled = false
 local nativeWatchRevision = 606

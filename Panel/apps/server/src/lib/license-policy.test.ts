@@ -84,6 +84,10 @@ describe("authoritative license policy", () => {
       configuration: { Teleport: true, NoClip: false },
       runtimeSettings: expect.objectContaining({ EnableBans: true }),
       gameplayProofEnabled: false,
+      legacyDetectionPolicy: expect.objectContaining({
+        ProjectilesLimitIn5Seconds: 8,
+        BlackListedWeapons: expect.arrayContaining(["weapon_rpg"]),
+      }),
     });
 
     let settled = false;
@@ -101,5 +105,15 @@ describe("authoritative license policy", () => {
     expect(licensePolicySnapshot(updatedLicense as never).runtimeSettings).not.toHaveProperty(
       "MainWebhook"
     );
+  });
+
+  it("supplies a complete disabled-rollout legacy policy for pre-migration rows", () => {
+    const snapshot = licensePolicySnapshot(updatedLicense as never);
+    expect(snapshot.legacyDetectionPolicy.WhiteListedProjectiles).toEqual([
+      "weapon_bzgas",
+      "weapon_snowball",
+      "weapon_smokegrenade",
+    ]);
+    expect(snapshot.legacyDetectionPolicy.VehicleWindowMs).toBe(5000);
   });
 });

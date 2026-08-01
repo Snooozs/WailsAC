@@ -12,6 +12,8 @@ ui_page 'web/ui.html'
 files {
     'web/ui.html',
     'web/ui.js',
+    'stuff/shared/shared.lua',
+    'stuff/shared/shared.js',
 }
 
 client_scripts {

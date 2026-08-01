@@ -23,6 +23,7 @@ import {
 import { getSystemMetrics } from "../lib/system-metrics.js";
 import { getAccessibleLicenseWhere, getOwnedLicense } from "../lib/license-access.js";
 import { isUpdateSigningConfigured, signUpdateBundle } from "../lib/update-signing.js";
+import { findUnobfuscatedLuaFiles } from "../lib/release-obfuscation.js";
 import {
   publishDownstreamEvent,
   publishDownstreamEventRequired,
@@ -427,6 +428,18 @@ async function publishRelease(
   const stamped = stampManifestVersion(files, version.version);
   if (!stamped) return { ok: false, status: 400, body: { error: "invalid_fxmanifest_version" } };
   files = stamped;
+  const unobfuscatedLuaFiles = findUnobfuscatedLuaFiles(files);
+  if (unobfuscatedLuaFiles.length > 0) {
+    return {
+      ok: false,
+      status: 400,
+      body: {
+        error: "unobfuscated_lua_files",
+        files: unobfuscatedLuaFiles,
+        message: "All Lua files except fxmanifest.lua must be protected with Luraph before publishing.",
+      },
+    };
+  }
   const totalSize = files.reduce((total, file) => total + Buffer.byteLength(file.contentBase64, "base64"), 0);
   if (files.length === 0) return { ok: false, status: 400, body: { error: "empty_release" } };
   if (files.length > MAX_RELEASE_FILES || totalSize > MAX_RELEASE_SIZE) {

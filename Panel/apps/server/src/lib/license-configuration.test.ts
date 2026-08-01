@@ -1,5 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { toRuntimeLicenseSettings } from "@wails/types";
+import {
+  defaultLegacyDetectionPolicy,
+  isLegacyDetectionPolicy,
+  legacyDetectionPolicyCompatibilityErrors,
+  toRuntimeLicenseSettings,
+} from "@wails/types";
 
 import {
   defaultLicenseSettings,
@@ -44,5 +49,58 @@ describe("license settings", () => {
         MainWebhook: "https://discord.com/api/webhooks/123/secret",
       })
     ).not.toHaveProperty("MainWebhook");
+  });
+
+  it("validates and persists every legacy list, limit and time window as one block", () => {
+    const policy = defaultLegacyDetectionPolicy();
+    policy.BlackListedPeds = ["a_m_m_skater_01"];
+    policy.PedsLimitIn5Seconds = 7;
+    policy.PedWindowMs = 4200;
+    expect(isLegacyDetectionPolicy(policy)).toBe(true);
+    expect(withLicenseSettingsDefaults({ LegacyDetectionPolicy: policy })).toMatchObject({
+      LegacyDetectionPolicy: {
+        BlackListedPeds: ["a_m_m_skater_01"],
+        PedsLimitIn5Seconds: 7,
+        PedWindowMs: 4200,
+      },
+    });
+
+    expect(isLegacyDetectionPolicy({ ...policy, PedWindowMs: 0 })).toBe(false);
+    expect(isLegacyDetectionPolicy({ ...policy, UnknownLegacyField: true })).toBe(false);
+  });
+
+  it("keeps disruptive legacy behavior off and rejects armed empty lists", () => {
+    const policy = defaultLegacyDetectionPolicy();
+    expect(policy).toMatchObject({
+      DeleteVehicleOnDestroy: false,
+      NoCarKill: false,
+      CancelAllExplosions: false,
+      CancelAllFires: false,
+    });
+
+    expect(
+      legacyDetectionPolicyCompatibilityErrors(
+        { LegacyDetectionSuite: true, VehicleWhitelist: true, PedBlacklist: true },
+        policy
+      )
+    ).toEqual([
+      "VehicleWhitelist_requires_WhiteListedVehicles",
+      "PedBlacklist_requires_BlackListedPeds",
+    ]);
+    expect(
+      legacyDetectionPolicyCompatibilityErrors(
+        { LegacyDetectionSuite: false, VehicleWhitelist: true },
+        policy
+      )
+    ).toEqual([]);
+
+    policy.WhiteListedVehicles = ["sultan"];
+    policy.BlackListedPeds = ["a_c_chimp"];
+    expect(
+      legacyDetectionPolicyCompatibilityErrors(
+        { LegacyDetectionSuite: true, VehicleWhitelist: true, PedBlacklist: true },
+        policy
+      )
+    ).toEqual([]);
   });
 });

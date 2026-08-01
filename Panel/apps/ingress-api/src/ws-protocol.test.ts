@@ -123,6 +123,20 @@ describe("ingress WebSocket protocol shell", () => {
         payload: { isOnline: true },
       },
     });
+
+    const unbanPayload = { banId: "123e4567-e89b-42d3-a456-426614174000" };
+    expect(parseIncomingMessage(JSON.stringify({
+      type: "unban",
+      requestId: REQUEST_ID,
+      payload: unbanPayload,
+    }))).toEqual({
+      ok: true,
+      message: {
+        type: "unban",
+        requestId: REQUEST_ID,
+        payload: unbanPayload,
+      },
+    });
   });
 
   it("requires a request id for the confirmed one-shot evidence message", () => {

@@ -45,7 +45,7 @@ const { redisMock, dbMock, publishLicenseEventMock } = vi.hoisted(() => {
         create: vi.fn(),
         updateMany: vi.fn(),
       },
-      ban: { create: vi.fn(), findMany: vi.fn() },
+      ban: { create: vi.fn(), findMany: vi.fn(), findUnique: vi.fn(), updateMany: vi.fn() },
       serverLog: { create: vi.fn() },
       devLogBatch: { create: vi.fn() },
       license: { update: vi.fn(), findUnique: vi.fn() },
@@ -86,6 +86,7 @@ import {
   handlePlayers,
   handlePlayerState,
   handleBan,
+  handleUnban,
   handleGetBans,
   handleGetUpdate,
   handleReportIntegrity,
@@ -163,6 +164,8 @@ beforeEach(() => {
   dbMock.playerSession.updateMany.mockResolvedValue({ count: 1 });
   dbMock.ban.create.mockResolvedValue(banRecord);
   dbMock.ban.findMany.mockResolvedValue([]);
+  dbMock.ban.findUnique.mockResolvedValue(null);
+  dbMock.ban.updateMany.mockResolvedValue({ count: 1 });
   dbMock.serverLog.create.mockImplementation(async ({ data }: { data: Record<string, unknown> }) => ({
     id: `log-${Math.random()}`,
     ...data,
@@ -766,6 +769,109 @@ describe("success paths — published event shape", () => {
       ok: true,
       data: { banId: "ban-1", appealDiscordUrl: "https://discord.gg/wails-test" },
     });
+  });
+
+  it("persists a resource-allocated Ban ID and acknowledges that exact immutable receipt", async () => {
+    const banId = "123e4567-e89b-42d3-a456-426614174000";
+    const payload = {
+      banId,
+      playerLicense: "license:abc",
+      playerName: "Cheatzor",
+      identifiers: [{ type: "LICENSE", value: "license:abc" }],
+      reason: "Manual ban",
+      detectionType: "Manuell",
+    };
+    const created = {
+      ...banRecord,
+      id: banId,
+      reason: payload.reason,
+      detectionType: payload.detectionType,
+      appealDiscordUrl: fakeLicense.appealDiscordUrl,
+    };
+    dbMock.ban.create.mockResolvedValueOnce(created);
+
+    const result = await handleBan(fakeLicense, payload);
+
+    expect(dbMock.ban.create).toHaveBeenCalledWith(expect.objectContaining({
+      data: expect.objectContaining({ id: banId }),
+    }));
+    expect(result).toEqual({
+      ok: true,
+      data: { banId, appealDiscordUrl: fakeLicense.appealDiscordUrl },
+    });
+  });
+
+  it("returns the same Ban ID without duplicating a committed receipt replay", async () => {
+    const banId = "123e4567-e89b-42d3-a456-426614174000";
+    const payload = {
+      banId,
+      playerLicense: "license:abc",
+      playerName: "Cheatzor",
+      identifiers: [{ type: "LICENSE", value: "license:abc" }],
+      reason: "Manual ban",
+      detectionType: "Manuell",
+    };
+    dbMock.ban.findUnique.mockResolvedValueOnce({
+      id: banId,
+      licenseId: "lic-1",
+      reason: payload.reason,
+      detectionType: payload.detectionType,
+      evidenceUrl: null,
+      ruleVersion: null,
+      evidenceHash: null,
+      expiresAt: null,
+      appealDiscordUrl: fakeLicense.appealDiscordUrl,
+      player: { playerLicense: payload.playerLicense },
+      identifiers: payload.identifiers,
+    });
+
+    const result = await handleBan(fakeLicense, payload);
+
+    expect(result).toEqual({
+      ok: true,
+      data: { banId, appealDiscordUrl: fakeLicense.appealDiscordUrl },
+    });
+    expect(dbMock.player.upsert).not.toHaveBeenCalled();
+    expect(dbMock.ban.create).not.toHaveBeenCalled();
+    expect(publishLicenseEventMock).not.toHaveBeenCalled();
+  });
+
+  it("soft-revokes an active Ban ID only inside the authenticated license", async () => {
+    const banId = "123e4567-e89b-42d3-a456-426614174000";
+    dbMock.ban.findUnique.mockResolvedValueOnce({
+      id: banId,
+      licenseId: "lic-1",
+      revokedAt: null,
+      evidenceUrl: null,
+      player: { playerName: "Cheatzor" },
+    });
+
+    const result = await handleUnban(fakeLicense, { banId });
+
+    expect(dbMock.ban.updateMany).toHaveBeenCalledWith({
+      where: { id: banId, licenseId: "lic-1", revokedAt: null },
+      data: { revokedAt: expect.any(Date), revokedBy: "Wails Console" },
+    });
+    expect(publishLicenseEventMock).toHaveBeenCalledWith("lic-1", "ban:deleted", { banId });
+    expect(result).toEqual({ ok: true, data: { banId, playerName: "Cheatzor" } });
+  });
+
+  it("does not reveal or revoke a Ban ID belonging to another license", async () => {
+    const banId = "123e4567-e89b-42d3-a456-426614174000";
+    dbMock.ban.findUnique.mockResolvedValueOnce({
+      id: banId,
+      licenseId: "lic-other",
+      revokedAt: null,
+      evidenceUrl: null,
+      player: { playerName: "Other" },
+    });
+
+    expect(await handleUnban(fakeLicense, { banId })).toEqual({
+      ok: false,
+      error: "ban_not_found",
+    });
+    expect(dbMock.ban.updateMany).not.toHaveBeenCalled();
+    expect(publishLicenseEventMock).not.toHaveBeenCalled();
   });
 
   it("handleLogs publishes one log:created event per log entry", async () => {

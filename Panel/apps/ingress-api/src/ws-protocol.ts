@@ -13,6 +13,7 @@ const MESSAGE_TYPES_WITH_PAYLOAD = new Set([
   "players",
   "playerState",
   "ban",
+  "unban",
   "logs",
   "devLogs",
   "blacklist",
@@ -38,6 +39,7 @@ export type IncomingMessage = {
   | { type: "players"; payload: unknown }
   | { type: "playerState"; payload: unknown }
   | { type: "ban"; payload: unknown }
+  | { type: "unban"; payload: unknown }
   | { type: "logs"; payload: unknown }
   | { type: "devLogs"; payload: unknown }
   | { type: "blacklist"; payload: unknown }

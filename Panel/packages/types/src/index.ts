@@ -381,13 +381,237 @@ export type ServerMetricPoint = {
   banCount: number;
 };
 
+export * from "./legacy-detection-policy";
+export * from "./lua-obfuscation";
+import {
+  toLegacyDetectionPolicy,
+  type LegacyDetectionPolicy,
+} from "./legacy-detection-policy";
+
 /** Detection toggles for one server, keyed by detection name (e.g. "Teleport", "NoClip"). */
 export type LicenseConfiguration = Record<string, boolean>;
+
+export const DETECTION_GROUPS = [
+  {
+    title: "Rollout",
+    items: ["LegacyDetectionSuite"],
+  },
+  {
+    title: "Executor / NUI (Legacy)",
+    items: ["E1", "E2", "E3", "E4", "E5", "E6", "AntiDevTools"],
+  },
+  {
+    title: "Main",
+    items: [
+      "Teleport",
+      "NoClip",
+      "SpeedHack",
+      "Invisible",
+      "AntiLuaMenu",
+      "AntiFreeCam",
+      "AntiNoRagdoll",
+      "AntiSpectate",
+      "AntiSuperJump",
+      "AntiInfiniteStamina",
+      "AntiPedModelChange",
+      "AntiNightVisions",
+      "AntiAFKBypass",
+      "AntiInputBox",
+      "AntiInfiniteRefill",
+      "AntiOverrideHealthStats",
+      "AntiInvincible",
+      "AntiNoCombatDamages",
+      "AntiResourceStop",
+      "AntiResourceInjection",
+      "AntiClearTasks",
+      "AntiVoiceExploits",
+    ],
+  },
+  {
+    title: "Weapons",
+    items: [
+      "GiveWeapon",
+      "InfiniteAmmo",
+      "AimBot",
+      "ExplosiveBullets",
+      "AntiWeaponSpawner",
+      "AntiRemoveWeapons",
+      "AntiSpoofedBullets",
+      "AntiKill",
+      "WeaponBlacklist",
+      "AntiWeaponComponentModifier",
+      "AntiWeaponDamagesModifier",
+      "AntiAmmoCheating",
+      "AntiNoReload",
+      "AntiSuperPunch",
+      "AntiHitboxModifier",
+      "AntiNoRecoil",
+      "ProjectileWhitelist",
+      "ProjectileLimiter",
+    ],
+  },
+  {
+    title: "Entities",
+    items: [
+      "SpawnVehicle",
+      "SpawnPed",
+      "SpawnObject",
+      "AntiSpawnIsolatedVehicles",
+      "VehicleBlacklist",
+      "VehicleWhitelist",
+      "VehicleLimiter",
+      "AntiThrowVehicles",
+      "AntiTeleportInVehicle",
+      "AntiSpeedModifier",
+      "AntiHandlingModifier",
+      "AntiVehiclePlateChanger",
+      "PedBlacklist",
+      "PedWhitelist",
+      "PedLimiter",
+      "ObjectBlacklist",
+      "ObjectWhitelist",
+      "ObjectLimiter",
+      "AntiPickupSpawn",
+      "AntiRequestControl",
+      "AntiSoundExploits",
+      "AntiRagdollExploit",
+      "AntiBombVehicles",
+    ],
+  },
+  {
+    title: "Explosions / particles",
+    items: [
+      "SpawnExplosion",
+      "InvisibleExplosion",
+      "InaudibleExplosion",
+      "ExplosionBlacklist",
+      "ExplosionLimiter",
+      "SpawnParticle",
+      "ParticleWhitelist",
+      "AttachedParticle",
+      "ParticleScale",
+    ],
+  },
+  {
+    title: "Special / Beta",
+    items: [
+      "SilentAim", "Magneto", "AntiAttachVehicles", "Anti-Invincible V2",
+      "SpawnVehicleAI", "SpawnPedAI", "SuspiciousDropReason", "ChatCrashPayload", "AntiVanity",
+    ],
+  },
+] as const;
+
+export const BETA_DETECTION_TYPES = new Set<string>([
+  "LegacyDetectionSuite",
+  "E1",
+  "E2",
+  "E3",
+  "E4",
+  "E5",
+  "E6",
+  "AntiDevTools",
+  "SilentAim",
+  "Magneto",
+  "AntiAttachVehicles",
+  "Anti-Invincible V2",
+]);
+
+export const DEFAULT_LICENSE_CONFIGURATION: Readonly<LicenseConfiguration> = Object.freeze({
+  Teleport: true,
+  NoClip: true,
+  SpeedHack: true,
+  Invisible: true,
+  GiveWeapon: true,
+  InfiniteAmmo: true,
+  AimBot: true,
+  ExplosiveBullets: true,
+  SpawnVehicle: true,
+  SpawnPed: true,
+  SpawnObject: true,
+  SpawnExplosion: true,
+  InvisibleExplosion: true,
+  SpawnParticle: true,
+  AttachedParticle: true,
+  SilentAim: false,
+  Magneto: false,
+  "Anti-Invincible V2": false,
+  LegacyDetectionSuite: false,
+  E1: false,
+  E2: false,
+  E3: false,
+  E4: false,
+  E5: false,
+  E6: false,
+  AntiDevTools: false,
+  AntiLuaMenu: false,
+  AntiFreeCam: false,
+  AntiNoRagdoll: false,
+  AntiSpectate: false,
+  AntiSuperJump: false,
+  AntiInfiniteStamina: false,
+  AntiPedModelChange: false,
+  AntiNightVisions: false,
+  AntiAFKBypass: false,
+  AntiInputBox: false,
+  AntiInfiniteRefill: false,
+  AntiOverrideHealthStats: false,
+  AntiInvincible: false,
+  AntiNoCombatDamages: false,
+  AntiResourceStop: false,
+  AntiResourceInjection: false,
+  AntiClearTasks: false,
+  AntiVoiceExploits: false,
+  AntiWeaponSpawner: false,
+  AntiRemoveWeapons: false,
+  AntiSpoofedBullets: false,
+  AntiKill: false,
+  WeaponBlacklist: false,
+  AntiWeaponComponentModifier: false,
+  AntiWeaponDamagesModifier: false,
+  AntiAmmoCheating: false,
+  AntiNoReload: false,
+  AntiSuperPunch: false,
+  AntiHitboxModifier: false,
+  AntiNoRecoil: false,
+  ProjectileWhitelist: false,
+  ProjectileLimiter: false,
+  AntiSpawnIsolatedVehicles: false,
+  VehicleBlacklist: false,
+  VehicleWhitelist: false,
+  VehicleLimiter: false,
+  AntiThrowVehicles: false,
+  AntiTeleportInVehicle: false,
+  AntiSpeedModifier: false,
+  AntiHandlingModifier: false,
+  AntiVehiclePlateChanger: false,
+  PedBlacklist: false,
+  PedWhitelist: false,
+  PedLimiter: false,
+  ObjectBlacklist: false,
+  ObjectWhitelist: false,
+  ObjectLimiter: false,
+  AntiPickupSpawn: false,
+  AntiRequestControl: false,
+  AntiSoundExploits: false,
+  AntiRagdollExploit: false,
+  AntiBombVehicles: false,
+  InaudibleExplosion: false,
+  ExplosionBlacklist: false,
+  ExplosionLimiter: false,
+  ParticleWhitelist: false,
+  ParticleScale: false,
+  AntiAttachVehicles: false,
+  SpawnVehicleAI: false,
+  SpawnPedAI: false,
+  SuspiciousDropReason: false,
+  ChatCrashPayload: false,
+  AntiVanity: false,
+});
 
 /** Non-detection server settings edited from the Configuration tab. These are deliberately
  * separate from LicenseConfiguration: the FiveM client accepts boolean detection toggles only,
  * while webhook URLs, limits, prefixes and lists must never enter that init payload. */
-export type LicenseSettingValue = boolean | number | string | string[] | null;
+export type LicenseSettingValue = boolean | number | string | string[] | LegacyDetectionPolicy | null;
 export type LicenseSettings = Record<string, LicenseSettingValue>;
 
 /** Validated, non-secret settings that the FXServer resource is allowed to receive. Webhook URLs
@@ -421,6 +645,7 @@ export type LicensePolicySnapshot = {
   configuration: LicenseConfiguration;
   runtimeSettings: RuntimeLicenseSettings;
   gameplayProofEnabled: boolean;
+  legacyDetectionPolicy: LegacyDetectionPolicy;
 };
 
 export const RUNTIME_LICENSE_SETTINGS_DEFAULTS: Readonly<RuntimeLicenseSettings> = Object.freeze({
@@ -513,6 +738,7 @@ export function toLicensePolicySnapshot(license: {
     configuration: { ...(license.configuration as LicenseConfiguration) },
     runtimeSettings: toRuntimeLicenseSettings(license.settings),
     gameplayProofEnabled: license.gameplayProofEnabled,
+    legacyDetectionPolicy: toLegacyDetectionPolicy(license.settings),
   };
 }
 
@@ -529,6 +755,7 @@ export type IngressAuthResponse = {
   configuration: LicenseConfiguration;
   runtimeSettings: RuntimeLicenseSettings;
   gameplayProofEnabled: boolean;
+  legacyDetectionPolicy: LegacyDetectionPolicy;
   policyRevision: number;
   latestVersion: string;
 };

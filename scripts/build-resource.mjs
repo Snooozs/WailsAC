@@ -10,6 +10,7 @@
 //
 // Obfuscation split (see AGENTS.md "Build & Obfuscation"):
 //   - Wails/stuff/server/ingress.js  -> js-confuser (target=node), prod only.
+//   - Wails/stuff/shared/shared.js   -> js-confuser (universal CFX/Node subset), prod only.
 //   - Wails/web/ui.js                -> js-confuser (target=browser), prod only. Also contains the
 //     secure-transport browser runtime (merged into this file 2026-07-22, see its own top-of-file
 //     marker comments — was previously a separate web/secure-transport.js). Deliberately a LIGHTER
@@ -19,8 +20,9 @@
 //     execution order and are the transforms most likely to disturb that sequence, so they're left
 //     off here.
 //   - Wails/stuff/client/client.lua
-//     Wails/stuff/server/server.lua -> Luraph, MANUAL step. The user has no Luraph API key and
-//       runs these two files through Luraph's web UI by hand before a real deploy. This script
+//     Wails/stuff/server/server.lua
+//     Wails/stuff/shared/shared.lua -> Luraph, MANUAL step. The user has no Luraph API key and
+//       runs these three files through Luraph's web UI by hand before a real deploy. This script
 //       copies them verbatim into dist/ and prints/writes a checklist for that manual step; it
 //       does not attempt to call Luraph.
 //
@@ -49,9 +51,13 @@ const SERVER_JS_RELS = [
 const BROWSER_JS_RELS = [
   path.join("web", "ui.js"),
 ];
+const SHARED_JS_RELS = [
+  path.join("stuff", "shared", "shared.js"),
+];
 const LURAPH_FILES_REL = [
   path.join("stuff", "client", "client.lua"),
   path.join("stuff", "server", "server.lua"),
+  path.join("stuff", "shared", "shared.lua"),
 ];
 const RUNTIME_STATE_RELS = new Set([
   path.normalize(path.join("stuff", "server", ".offline-ban-spool.json")),
@@ -124,6 +130,11 @@ const JS_CONFUSER_BROWSER_OPTIONS = {
   minify: true,
 };
 
+const JS_CONFUSER_SHARED_OPTIONS = {
+  ...JS_CONFUSER_BROWSER_OPTIONS,
+  target: "node",
+};
+
 const NODE_BUILTINS = new Set(
   builtinModules.flatMap((name) => [name, name.replace(/^node:/, ""), `node:${name.replace(/^node:/, "")}`]),
 );
@@ -142,13 +153,14 @@ async function bundleServerRuntime() {
   const targetPath = path.join(OUT_DIR, SERVER_JS_RELS[0]);
   const bundleInputPath = `${targetPath}${SERVER_BUNDLE_INPUT_SUFFIX}`;
   const bundleOutputPath = `${targetPath}.wails-build-output.js`;
+  const bundleInputRelativePath = path.relative(REPO_ROOT, bundleInputPath).replaceAll("\\", "/");
   fs.copyFileSync(targetPath, bundleInputPath);
 
   let result;
   let bundleCompleted = false;
   try {
     result = await esbuild({
-      entryPoints: [bundleInputPath],
+      entryPoints: [bundleInputRelativePath],
       outfile: bundleOutputPath,
       absWorkingDir: REPO_ROOT,
       bundle: true,
@@ -209,15 +221,16 @@ async function bundleServerRuntime() {
 const OBFUSCATION_TODO_TEXT = `Wails resource — manual Luraph obfuscation checklist
 =====================================================
 
-ingress.js (including its bundled, pure-JS ws runtime) and ui.js (which now also contains the
-secure-transport browser runtime) in this dist/ folder have ALREADY been obfuscated automatically
-(js-confuser).
+ingress.js (including its bundled, pure-JS ws runtime), shared.js and ui.js (which now also contains
+the secure-transport browser runtime) in this dist/ folder have ALREADY been obfuscated
+automatically (js-confuser).
 
-The two Lua files below are still the VERBATIM source copies. Luraph is a paid web-based
+The three Lua files below are still the VERBATIM source copies. Luraph is a paid web-based
 service (no local API key configured for this build), so obfuscating them is a manual step:
 
   [ ] stuff/client/client.lua
   [ ] stuff/server/server.lua
+  [ ] stuff/shared/shared.lua
 
 Steps:
   1. Upload each file above to Luraph's web UI (https://luraph.com) individually.
@@ -228,7 +241,8 @@ Steps:
      in this dist/Wails/ folder (same relative path, same filename):
        dist/Wails/stuff/client/client.lua
        dist/Wails/stuff/server/server.lua
-  4. Only after both replacements are done is dist/Wails/ actually deploy-ready.
+       dist/Wails/stuff/shared/shared.lua
+  4. Only after all three replacements are done is dist/Wails/ actually deploy-ready.
 
 Do not deploy dist/Wails/ with the verbatim .lua files still in place — that ships unobfuscated
 client/server logic.
@@ -282,6 +296,13 @@ async function main() {
     fs.writeFileSync(targetPath, result.code, "utf8");
   }
 
+  for (const relativePath of SHARED_JS_RELS) {
+    const targetPath = path.join(OUT_DIR, relativePath);
+    const source = fs.readFileSync(targetPath, "utf8");
+    const result = await JsConfuser.obfuscate(source, JS_CONFUSER_SHARED_OPTIONS);
+    fs.writeFileSync(targetPath, result.code, "utf8");
+  }
+
   fs.writeFileSync(path.join(OUT_DIR, "OBFUSCATION-TODO.txt"), OBFUSCATION_TODO_TEXT, "utf8");
 
   console.log("=".repeat(70));
@@ -291,6 +312,7 @@ async function main() {
   console.log(`Output:  ${OUT_DIR}`);
   console.log(`Files copied: ${fileCount}`);
   console.log("ingress.js bundled + obfuscated: yes (ws embedded, js-confuser target=node)");
+  console.log("shared.js obfuscated: yes (js-confuser universal CFX/Node subset)");
   console.log(`ui.js (incl. secure-transport runtime) obfuscated: yes (js-confuser, target=browser)`);
   console.log("");
   console.log("!".repeat(70));
@@ -304,7 +326,7 @@ async function main() {
   }
   console.log("");
   console.log(`See ${path.join("dist", "Wails", "OBFUSCATION-TODO.txt")} for the full checklist.`);
-  console.log("Do NOT deploy dist/Wails/ until both files above have been replaced.");
+  console.log("Do NOT deploy dist/Wails/ until all three files above have been replaced.");
   console.log("!".repeat(70));
 }
 

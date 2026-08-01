@@ -1,6 +1,6 @@
 "use client";
 
-import { FileUp, FolderOpen, FolderUp, Loader2, Plus, Trash2 } from "lucide-react";
+import { FileUp, FolderOpen, FolderUp, Loader2, Plus, ShieldAlert, Trash2 } from "lucide-react";
 import { useState, type DragEvent } from "react";
 import { toast } from "sonner";
 
@@ -20,6 +20,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Textarea } from "@/components/ui/textarea";
+import { ApiError } from "@/lib/api/client";
 import { formatDate } from "@/lib/format";
 import {
   useAdminVersions,
@@ -31,7 +32,11 @@ import {
   useUploadReleaseFiles,
   useRollbackVersion,
 } from "@/lib/queries";
-import type { Version } from "@/lib/types";
+import {
+  isLuraphObfuscatedLua,
+  requiresLuaObfuscation,
+  type Version,
+} from "@/lib/types";
 
 type QueuedFile = { file: File; path: string };
 
@@ -44,6 +49,48 @@ function formatBytes(bytes: number) {
 function resourcePath(file: File) {
   const relative = file.webkitRelativePath || file.name;
   return relative.replace(/\\/g, "/").replace(/^Wails\//i, "");
+}
+
+async function findUnobfuscatedLuaFiles(files: QueuedFile[]) {
+  const checks = await Promise.all(files.map(async (entry) => {
+    if (!requiresLuaObfuscation(entry.path)) return null;
+    try {
+      return isLuraphObfuscatedLua(await entry.file.text()) ? null : entry.path;
+    } catch {
+      return entry.path;
+    }
+  }));
+  return checks.filter((path): path is string => path !== null).sort((a, b) => a.localeCompare(b));
+}
+
+function LuaObfuscationWarning({ files }: { files: string[] }) {
+  if (files.length === 0) return null;
+  return (
+    <div role="alert" className="border border-destructive/50 bg-destructive/10 p-3 text-destructive">
+      <div className="flex items-start gap-2">
+        <ShieldAlert className="mt-0.5 size-4 shrink-0" />
+        <div className="min-w-0 space-y-1">
+          <p className="text-sm font-medium">Upload blocked: Lua files are not Luraph-obfuscated.</p>
+          <p className="text-xs">
+            Protect every .lua file before publishing. Only the root fxmanifest.lua may remain readable.
+          </p>
+          <p className="break-all font-mono text-xs">{files.join(", ")}</p>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function uploadFailureMessage(error: unknown, fallback: string) {
+  return error instanceof Error && error.message === "unobfuscated_lua_files"
+    ? "Upload blocked: the final release contains Lua files that are not Luraph-obfuscated."
+    : fallback;
+}
+
+function unobfuscatedFilesFromUploadError(error: unknown): string[] {
+  if (!(error instanceof ApiError) || error.message !== "unobfuscated_lua_files") return [];
+  const files = error.body?.files;
+  return Array.isArray(files) ? files.filter((path): path is string => typeof path === "string") : [];
 }
 
 function PushVersionDialog() {
@@ -124,13 +171,21 @@ function PushVersionDialog() {
 function PushHotfixDialog() {
   const [open, setOpen] = useState(false);
   const [queued, setQueued] = useState<QueuedFile[]>([]);
+  const [unobfuscatedLuaFiles, setUnobfuscatedLuaFiles] = useState<string[]>([]);
   const pushHotfix = usePushHotfix();
 
-  const queueFiles = (fileList: FileList | null) => {
+  const queueFiles = async (fileList: FileList | null) => {
     if (!fileList) return;
     const next = Array.from(fileList)
       .filter((file) => !file.name.endsWith("OBFUSCATION-TODO.txt"))
       .map((file) => ({ file, path: resourcePath(file) }));
+    const invalidLuaFiles = await findUnobfuscatedLuaFiles(next);
+    if (invalidLuaFiles.length > 0) {
+      setUnobfuscatedLuaFiles(invalidLuaFiles);
+      toast.error("Lua upload blocked. Obfuscate the listed files with Luraph first.");
+      return;
+    }
+    setUnobfuscatedLuaFiles([]);
     setQueued((current) => {
       const merged = new Map(current.map((entry) => [entry.path, entry]));
       next.forEach((entry) => merged.set(entry.path, entry));
@@ -143,7 +198,10 @@ function PushHotfixDialog() {
       open={open}
       onOpenChange={(next) => {
         setOpen(next);
-        if (!next) setQueued([]);
+        if (!next) {
+          setQueued([]);
+          setUnobfuscatedLuaFiles([]);
+        }
       }}
     >
       <DialogTrigger render={<Button variant="outline" className="rounded-none" />}>
@@ -164,7 +222,7 @@ function PushHotfixDialog() {
           onDragOver={(event) => event.preventDefault()}
           onDrop={(event) => {
             event.preventDefault();
-            queueFiles(event.dataTransfer.files);
+            void queueFiles(event.dataTransfer.files);
           }}
         >
           <p className="text-sm font-medium">Drop file(s) here</p>
@@ -172,7 +230,7 @@ function PushHotfixDialog() {
           <div className="mt-4 flex flex-wrap justify-center gap-2">
             <Label className="inline-flex h-9 cursor-pointer items-center gap-2 border px-3 text-sm font-medium">
               <FileUp className="size-4" /> Select files
-              <input type="file" multiple className="hidden" onChange={(event) => queueFiles(event.currentTarget.files)} />
+              <input type="file" multiple className="hidden" onChange={(event) => void queueFiles(event.currentTarget.files)} />
             </Label>
             <Label className="inline-flex h-9 cursor-pointer items-center gap-2 border px-3 text-sm font-medium">
               <FolderUp className="size-4" /> Select folder
@@ -180,18 +238,20 @@ function PushHotfixDialog() {
                 type="file"
                 multiple
                 className="hidden"
-                onChange={(event) => queueFiles(event.currentTarget.files)}
+                onChange={(event) => void queueFiles(event.currentTarget.files)}
                 {...({ webkitdirectory: "", directory: "" } as Record<string, string>)}
               />
             </Label>
           </div>
         </div>
 
+        <LuaObfuscationWarning files={unobfuscatedLuaFiles} />
+
         {queued.length > 0 && (
           <div className="space-y-2">
             <div className="flex items-center justify-between">
               <p className="text-sm font-medium">Ready to upload ({queued.length})</p>
-              <Button variant="ghost" size="sm" onClick={() => setQueued([])}>Clear</Button>
+              <Button variant="ghost" size="sm" onClick={() => { setQueued([]); setUnobfuscatedLuaFiles([]); }}>Clear</Button>
             </div>
             <div className="max-h-32 overflow-y-auto border">
               {queued.map((entry) => (
@@ -207,15 +267,19 @@ function PushHotfixDialog() {
         <DialogFooter>
           <Button
             className="rounded-none"
-            disabled={queued.length === 0 || pushHotfix.isPending}
+            disabled={queued.length === 0 || unobfuscatedLuaFiles.length > 0 || pushHotfix.isPending}
             onClick={() =>
               pushHotfix.mutate(queued, {
                 onSuccess: (result) => {
                   toast.success(`Hotfix published as v${result.version}`);
                   setQueued([]);
+                  setUnobfuscatedLuaFiles([]);
                   setOpen(false);
                 },
-                onError: () => toast.error("Hotfix failed. Check the file paths and signing configuration."),
+                onError: (error) => {
+                  setUnobfuscatedLuaFiles(unobfuscatedFilesFromUploadError(error));
+                  toast.error(uploadFailureMessage(error, "Hotfix failed. Check the file paths and signing configuration."));
+                },
               })
             }
           >
@@ -231,16 +295,24 @@ function PushHotfixDialog() {
 function ReleaseFilesDialog({ version }: { version: Version }) {
   const [open, setOpen] = useState(false);
   const [queued, setQueued] = useState<QueuedFile[]>([]);
+  const [unobfuscatedLuaFiles, setUnobfuscatedLuaFiles] = useState<string[]>([]);
   const [replaceAll, setReplaceAll] = useState(false);
   const stored = useReleaseFiles(version.version, open);
   const upload = useUploadReleaseFiles(version.version);
   const remove = useDeleteReleaseFiles(version.version);
 
-  const queueFiles = (fileList: FileList | null) => {
+  const queueFiles = async (fileList: FileList | null) => {
     if (!fileList) return;
     const next = Array.from(fileList)
       .filter((file) => !file.name.endsWith("OBFUSCATION-TODO.txt"))
       .map((file) => ({ file, path: resourcePath(file) }));
+    const invalidLuaFiles = await findUnobfuscatedLuaFiles(next);
+    if (invalidLuaFiles.length > 0) {
+      setUnobfuscatedLuaFiles(invalidLuaFiles);
+      toast.error("Lua upload blocked. Obfuscate the listed files with Luraph first.");
+      return;
+    }
+    setUnobfuscatedLuaFiles([]);
     setQueued((current) => {
       const merged = new Map(current.map((entry) => [entry.path, entry]));
       next.forEach((entry) => merged.set(entry.path, entry));
@@ -250,7 +322,7 @@ function ReleaseFilesDialog({ version }: { version: Version }) {
 
   const handleDrop = (event: DragEvent<HTMLDivElement>) => {
     event.preventDefault();
-    queueFiles(event.dataTransfer.files);
+    void queueFiles(event.dataTransfer.files);
   };
 
   // A version with any stored files already has a signed bundle — the backend now rejects
@@ -266,6 +338,7 @@ function ReleaseFilesDialog({ version }: { version: Version }) {
         setOpen(next);
         if (!next) {
           setQueued([]);
+          setUnobfuscatedLuaFiles([]);
           setReplaceAll(false);
         }
       }}
@@ -297,7 +370,7 @@ function ReleaseFilesDialog({ version }: { version: Version }) {
             <div className="mt-4 flex flex-wrap justify-center gap-2">
               <Label className="inline-flex h-9 cursor-pointer items-center gap-2 border px-3 text-sm font-medium">
                 <FileUp className="size-4" /> Select files
-                <input type="file" multiple className="hidden" onChange={(event) => queueFiles(event.currentTarget.files)} />
+                <input type="file" multiple className="hidden" onChange={(event) => void queueFiles(event.currentTarget.files)} />
               </Label>
               <Label className="inline-flex h-9 cursor-pointer items-center gap-2 border px-3 text-sm font-medium">
                 <FolderUp className="size-4" /> Select folder
@@ -305,7 +378,7 @@ function ReleaseFilesDialog({ version }: { version: Version }) {
                   type="file"
                   multiple
                   className="hidden"
-                  onChange={(event) => queueFiles(event.currentTarget.files)}
+                  onChange={(event) => void queueFiles(event.currentTarget.files)}
                   {...({ webkitdirectory: "", directory: "" } as Record<string, string>)}
                 />
               </Label>
@@ -313,11 +386,13 @@ function ReleaseFilesDialog({ version }: { version: Version }) {
           </div>
         )}
 
+        <LuaObfuscationWarning files={unobfuscatedLuaFiles} />
+
         {!isPublished && queued.length > 0 && (
           <div className="space-y-2">
             <div className="flex items-center justify-between">
               <p className="text-sm font-medium">Ready to upload ({queued.length})</p>
-              <Button variant="ghost" size="sm" onClick={() => setQueued([])}>Clear</Button>
+              <Button variant="ghost" size="sm" onClick={() => { setQueued([]); setUnobfuscatedLuaFiles([]); }}>Clear</Button>
             </div>
             <div className="max-h-32 overflow-y-auto border">
               {queued.map((entry) => (
@@ -372,7 +447,7 @@ function ReleaseFilesDialog({ version }: { version: Version }) {
           <DialogFooter>
             <Button
               className="rounded-none"
-              disabled={queued.length === 0 || upload.isPending}
+              disabled={queued.length === 0 || unobfuscatedLuaFiles.length > 0 || upload.isPending}
               onClick={() =>
                 upload.mutate(
                   { files: queued, replaceAll },
@@ -380,9 +455,13 @@ function ReleaseFilesDialog({ version }: { version: Version }) {
                     onSuccess: () => {
                       toast.success(`Release v${version.version} signed and published`);
                       setQueued([]);
+                      setUnobfuscatedLuaFiles([]);
                       setReplaceAll(false);
                     },
-                    onError: () => toast.error("Upload failed. Check the file paths and signing configuration."),
+                    onError: (error) => {
+                      setUnobfuscatedLuaFiles(unobfuscatedFilesFromUploadError(error));
+                      toast.error(uploadFailureMessage(error, "Upload failed. Check the file paths and signing configuration."));
+                    },
                   }
                 )
               }

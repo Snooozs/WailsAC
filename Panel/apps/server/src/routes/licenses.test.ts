@@ -201,6 +201,75 @@ describe("license settings authorization", () => {
     expect(publishDownstreamEventRequiredMock).not.toHaveBeenCalled();
   });
 
+  it("sets the first server IP without trying to invalidate a nonexistent previous session", async () => {
+    getLicenseForPermissionMock.mockResolvedValue({
+      id: "license-1",
+      ownerId: "owner-1",
+      serverIp: null,
+    });
+    getLicenseForOwnerOrPlatformAdminMock.mockResolvedValue({
+      id: "license-1",
+      ownerId: "owner-1",
+    });
+    updateLicenseWithPolicyRevisionMock.mockResolvedValue({
+      id: "license-1",
+      licenseKey: "WAILS-TEST-KEY",
+      serverName: "Wails Test",
+      serverIp: "198.51.100.20",
+      bannerUrl: null,
+      appealDiscordUrl: null,
+      licenseType: "BASIC",
+      expiresAt: null,
+      isBanned: false,
+      banReason: null,
+      gameplayProofEnabled: true,
+      policyRevision: 1,
+      createdAt: new Date("2026-08-01T00:00:00.000Z"),
+    });
+    publishDownstreamEventRequiredMock.mockRejectedValue(
+      new Error("no_downstream_subscriber:license-1")
+    );
+
+    const app = express();
+    app.use(express.json());
+    app.use((req, _res, next) => {
+      req.user = {
+        id: "owner-1",
+        username: "owner",
+        email: "owner@example.test",
+        isAdmin: false,
+      };
+      next();
+    });
+    app.use(licensesRouter);
+
+    await new Promise<void>((resolve, reject) => {
+      httpServer = app.listen(0, "127.0.0.1", (error?: Error) => {
+        if (error) reject(error);
+        else resolve();
+      });
+    });
+    const address = httpServer!.address();
+    if (!address || typeof address === "string") throw new Error("missing_test_address");
+
+    const response = await fetch(
+      `http://127.0.0.1:${address.port}/licenses/license-1`,
+      {
+        method: "PATCH",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ serverIp: "198.51.100.20" }),
+      }
+    );
+
+    expect(response.status).toBe(200);
+    await expect(response.json()).resolves.toEqual(
+      expect.objectContaining({ serverIp: "198.51.100.20" })
+    );
+    expect(updateLicenseWithPolicyRevisionMock).toHaveBeenCalledOnce();
+    expect(publishDownstreamEventRequiredMock).not.toHaveBeenCalled();
+    expect(publishLicensePolicySnapshotMock).not.toHaveBeenCalled();
+  });
+
   it("does not report a successful IP repin when immediate session invalidation fails", async () => {
     getLicenseForOwnerOrPlatformAdminMock.mockResolvedValue({
       id: "license-1",

@@ -11,6 +11,7 @@ import { Label } from "@/components/ui/label";
 import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Switch } from "@/components/ui/switch";
+import { Textarea } from "@/components/ui/textarea";
 import {
   useConfiguration,
   useLicense,
@@ -19,20 +20,17 @@ import {
   useUpdateLicenseSettings,
   useUpdateLicenseSettingsFields,
 } from "@/lib/queries";
-import type { LicenseConfiguration, LicenseSettings } from "@/lib/types";
-
-type DetectionGroup = { title: string; items: string[] };
-
-const GROUPS: DetectionGroup[] = [
-  { title: "Main", items: ["Teleport", "NoClip", "SpeedHack", "Invisible"] },
-  { title: "Weapons", items: ["GiveWeapon", "InfiniteAmmo", "AimBot", "ExplosiveBullets"] },
-  { title: "Entities", items: ["SpawnVehicle", "SpawnPed", "SpawnObject"] },
-  { title: "Explosions", items: ["SpawnExplosion", "InvisibleExplosion"] },
-  { title: "Particles", items: ["SpawnParticle", "AttachedParticle"] },
-  { title: "Special / Beta", items: ["SilentAim", "Magneto", "Anti-Invincible V2"] },
-];
-
-const BETA_ITEMS = new Set(["Magneto", "Anti-Invincible V2", "SilentAim"]);
+import {
+  BETA_DETECTION_TYPES,
+  DEFAULT_LEGACY_DETECTION_POLICY,
+  DEFAULT_LICENSE_CONFIGURATION,
+  legacyDetectionPolicyCompatibilityErrors,
+  DETECTION_GROUPS,
+  LEGACY_POLICY_GROUPS,
+  type LegacyDetectionPolicy,
+  type LicenseConfiguration,
+  type LicenseSettings,
+} from "@/lib/types";
 
 const SETTINGS_GROUPS = [
   {
@@ -89,13 +87,7 @@ const SETTINGS_GROUPS = [
 ] as const;
 
 function withDefaults(configuration: LicenseConfiguration): LicenseConfiguration {
-  const result: LicenseConfiguration = { ...configuration };
-  for (const group of GROUPS) {
-    for (const item of group.items) {
-      if (result[item] === undefined) result[item] = !BETA_ITEMS.has(item);
-    }
-  }
-  return result;
+  return { ...DEFAULT_LICENSE_CONFIGURATION, ...configuration };
 }
 
 export default function ConfigurationPage() {
@@ -114,15 +106,42 @@ export default function ConfigurationPage() {
     values: {},
   });
   const [settingsDraft, setSettingsDraft] = useState<Record<string, unknown>>({});
+  const [legacyPolicyDraft, setLegacyPolicyDraft] = useState<Partial<LegacyDetectionPolicy>>({});
   const draftValues = draft.licenseId === params.serverId ? draft.values : {};
   const state = { ...(configuration ? withDefaults(configuration) : {}), ...draftValues };
   const mergedSettings = { ...(settings ?? {}), ...settingsDraft };
+  const storedLegacyPolicy = settings?.LegacyDetectionPolicy as LegacyDetectionPolicy | undefined;
+  const legacyPolicy = {
+    ...DEFAULT_LEGACY_DETECTION_POLICY,
+    ...(storedLegacyPolicy ?? {}),
+    ...legacyPolicyDraft,
+  } as LegacyDetectionPolicy;
+  const legacyCompatibilityErrors = legacyDetectionPolicyCompatibilityErrors(state, legacyPolicy);
 
   const setSetting = (key: string, type: string, value: string | boolean) => {
     let next: unknown = value;
     if (type === "number") next = value === "" ? 0 : Number(value);
     if (type === "list") next = String(value).split(",").map((item) => item.trim()).filter(Boolean);
     setSettingsDraft((current) => ({ ...current, [key]: next }));
+  };
+
+  const setLegacyPolicyValue = (key: keyof LegacyDetectionPolicy, raw: string | boolean) => {
+    const template = DEFAULT_LEGACY_DETECTION_POLICY[key];
+    let value: LegacyDetectionPolicy[keyof LegacyDetectionPolicy];
+    if (typeof template === "boolean") {
+      value = Boolean(raw);
+    } else if (typeof template === "number") {
+      const minimum = key.endsWith("LimitIn5Seconds") || key.endsWith("WindowMs") ? 1 : 0;
+      value = Math.max(minimum, Number(raw) || minimum);
+    } else if (Array.isArray(template)) {
+      const entries = String(raw).split(/[\n,]/).map((entry) => entry.trim()).filter(Boolean);
+      value = (template.length > 0 && typeof template[0] === "number"
+        ? entries.map(Number).filter(Number.isSafeInteger)
+        : entries) as LegacyDetectionPolicy[keyof LegacyDetectionPolicy];
+    } else {
+      value = String(raw).slice(0, 256);
+    }
+    setLegacyPolicyDraft((current) => ({ ...current, [key]: value }));
   };
 
   return (
@@ -133,7 +152,7 @@ export default function ConfigurationPage() {
         actions={
           <Button
             className="rounded-none"
-            disabled={updateConfiguration.isPending || isLoading}
+            disabled={updateConfiguration.isPending || isLoading || legacyCompatibilityErrors.length > 0}
             onClick={() =>
               updateConfiguration.mutate(state, {
                 onSuccess: () => {
@@ -167,6 +186,14 @@ export default function ConfigurationPage() {
             <Button className="w-fit rounded-none" disabled={updateSettings.isPending} onClick={() => updateSettings.mutate({ serverName: serverName ?? undefined, serverIp: serverIp ?? undefined, appealDiscordUrl: appealDiscordUrl ?? undefined }, { onSuccess: () => { setServerName(null); setServerIp(null); setAppealDiscordUrl(null); toast.success("Server settings saved"); }, onError: () => toast.error("Could not save server settings") })}>Save server settings</Button>
           </CardContent>
         </Card>
+        {legacyCompatibilityErrors.length > 0 ? (
+          <Card className="border-destructive">
+            <CardContent className="pt-6 text-sm text-destructive">
+              Legacy rollout cannot be saved: every enabled blacklist or whitelist needs at least one entry.
+              {" "}{legacyCompatibilityErrors.join(", ")}
+            </CardContent>
+          </Card>
+        ) : null}
         <div className="grid gap-4 md:grid-cols-2">
           {SETTINGS_GROUPS.map((group) => (
             <Card key={group.title}>
@@ -186,7 +213,32 @@ export default function ConfigurationPage() {
           ))}
         </div>
         <div className="grid gap-4 md:grid-cols-2">
-          {GROUPS.map((group) => (
+          {LEGACY_POLICY_GROUPS.map((group) => (
+            <Card key={group.title}>
+              <CardHeader><CardTitle className="text-base">{group.title}</CardTitle></CardHeader>
+              <CardContent className="space-y-4">
+                {group.fields.map((field) => {
+                  const template = DEFAULT_LEGACY_DETECTION_POLICY[field];
+                  const value = legacyPolicy[field];
+                  const label = field.replace(/([a-z0-9])([A-Z])/g, "$1 $2");
+                  if (typeof template === "boolean") {
+                    return <div key={field} className="flex items-center justify-between gap-3"><Label>{label}</Label><Switch checked={Boolean(value)} onCheckedChange={(checked) => setLegacyPolicyValue(field, checked)} /></div>;
+                  }
+                  if (Array.isArray(template)) {
+                    return <div key={field} className="space-y-2"><Label>{label}</Label><Textarea className="min-h-24 rounded-none font-mono text-xs" value={(value as Array<string | number>).join("\n")} onChange={(event) => setLegacyPolicyValue(field, event.target.value)} /></div>;
+                  }
+                  return <div key={field} className="space-y-2"><Label>{label}</Label><Input type={typeof template === "number" ? "number" : "text"} min={typeof template === "number" ? 0 : undefined} value={String(value ?? "")} onChange={(event) => setLegacyPolicyValue(field, event.target.value)} className="rounded-none" /></div>;
+                })}
+                <Button className="rounded-none" disabled={updateLegacySettings.isPending || legacyCompatibilityErrors.length > 0} onClick={() => updateLegacySettings.mutate(
+                  { ...mergedSettings, LegacyDetectionPolicy: legacyPolicy } as LicenseSettings,
+                  { onSuccess: () => { setLegacyPolicyDraft({}); toast.success("Legacy detection policy saved"); }, onError: () => toast.error("Could not save legacy detection policy") }
+                )}>{updateLegacySettings.isPending ? "Saving…" : "Save legacy policy"}</Button>
+              </CardContent>
+            </Card>
+          ))}
+        </div>
+        <div className="grid gap-4 md:grid-cols-2">
+          {DETECTION_GROUPS.map((group) => (
             <Card key={group.title}>
               <CardHeader>
                 <CardTitle className="text-base">{group.title}</CardTitle>
@@ -196,7 +248,7 @@ export default function ConfigurationPage() {
                   <div key={item} className="flex items-center justify-between">
                     <Label htmlFor={item} className="font-normal">
                       {item}
-                      {BETA_ITEMS.has(item) && <span className="ml-2 text-xs text-primary">Beta</span>}
+                      {BETA_DETECTION_TYPES.has(item) && <span className="ml-2 text-xs text-primary">Beta</span>}
                     </Label>
                     <Switch
                       id={item}
