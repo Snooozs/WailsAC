@@ -381,12 +381,12 @@ export type ServerMetricPoint = {
   banCount: number;
 };
 
-export * from "./legacy-detection-policy";
-export * from "./lua-obfuscation";
+export * from "./legacy-detection-policy.ts";
+export * from "./lua-obfuscation.ts";
 import {
   toLegacyDetectionPolicy,
   type LegacyDetectionPolicy,
-} from "./legacy-detection-policy";
+} from "./legacy-detection-policy.ts";
 
 /** Detection toggles for one server, keyed by detection name (e.g. "Teleport", "NoClip"). */
 export type LicenseConfiguration = Record<string, boolean>;
