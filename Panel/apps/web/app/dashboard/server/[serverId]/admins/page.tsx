@@ -81,7 +81,7 @@ function AddMemberDialog({ licenseId }: { licenseId: string }) {
   const [open, setOpen] = useState(false);
   const [discordId, setDiscordId] = useState("");
   const [permissions, setPermissions] = useState<Permission[]>([]);
-  const lookup = useLookupDiscordUser(discordId);
+  const lookup = useLookupDiscordUser(licenseId, discordId);
   const addMember = useAddMember(licenseId);
 
   const reset = () => {

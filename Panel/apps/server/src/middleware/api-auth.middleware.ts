@@ -42,6 +42,7 @@ export async function apiAuthMiddleware(req: Request, res: Response, next: NextF
   if (!apiKey || !secretOk) return fail(res, 401, "INVALID_CREDENTIALS");
 
   if (apiKey.status !== "ACTIVE") return fail(res, 403, "KEY_INACTIVE");
+  if (apiKey.license.isBanned) return fail(res, 403, "LICENSE_BANNED");
   if (apiKey.license.expiresAt && apiKey.license.expiresAt < new Date()) return fail(res, 403, "KEY_EXPIRED");
 
   const hasPaidPlan = apiKey.paidHourlyLimit !== null && !!apiKey.paidPlanExpiresAt && apiKey.paidPlanExpiresAt > new Date();

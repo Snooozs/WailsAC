@@ -625,7 +625,7 @@ function redactAuditValue(value: unknown, depth = 0): unknown {
 
   const result: Record<string, unknown> = {};
   for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
-    result[key] = /password|secret|token|webhook|licensekey|recovery|totp|authorization/i.test(key)
+    result[key] = /password|secret|token|webhook|licensekey|recovery|totp|authorization|code$/i.test(key)
       ? "[redacted]"
       : redactAuditValue(entry, depth + 1);
   }

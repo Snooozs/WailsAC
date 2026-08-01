@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 const { dbMock } = vi.hoisted(() => ({
   dbMock: {
     account: { findMany: vi.fn() },
+    user: { findUnique: vi.fn() },
     license: {
       findFirst: vi.fn(),
       findUnique: vi.fn(),
@@ -23,6 +24,7 @@ describe("realtime license access snapshots", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     dbMock.account.findMany.mockResolvedValue([]);
+    dbMock.user.findUnique.mockResolvedValue({ isAdmin: false, isBanned: false });
   });
 
   it("retains a permissionless member as a member but grants no event permissions", async () => {
@@ -64,5 +66,22 @@ describe("realtime license access snapshots", () => {
   it("fails closed once the membership query no longer finds the license", async () => {
     dbMock.license.findFirst.mockResolvedValue(null);
     await expect(getRealtimeLicenseAccess("license-1", member)).resolves.toBeNull();
+  });
+
+  it("does not retain a stale admin role after database demotion", async () => {
+    dbMock.license.findFirst.mockResolvedValue(null);
+    await expect(getRealtimeLicenseAccess("license-1", {
+      id: "member-1",
+      username: "former-admin",
+      email: "former-admin@example.test",
+      isAdmin: true,
+    })).resolves.toBeNull();
+    expect(dbMock.license.findUnique).not.toHaveBeenCalled();
+  });
+
+  it("fails closed for a banned account before resolving license access", async () => {
+    dbMock.user.findUnique.mockResolvedValue({ isAdmin: false, isBanned: true });
+    await expect(getRealtimeLicenseAccess("license-1", member)).resolves.toBeNull();
+    expect(dbMock.license.findFirst).not.toHaveBeenCalled();
   });
 });

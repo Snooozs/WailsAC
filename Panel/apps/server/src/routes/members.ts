@@ -14,7 +14,9 @@ const DISCORD_ID_REGEX = /^\d{15,21}$/;
 const PERMISSION_VALUES = ["ALL", "MANAGE_BANS", "PLAYERS_LOOKUP", "VIEW_LOGS", "CONFIGURATION"] as const;
 const permissionsSchema = z.array(z.enum(PERMISSION_VALUES)).default([]);
 
-membersRouter.get("/discord/lookup/:discordId", async (req, res) => {
+membersRouter.get("/licenses/:id/discord/lookup/:discordId", async (req, res) => {
+  const license = await getLicenseForOwnerOrPlatformAdmin(req.params.id, req.user!);
+  if (!license) return res.status(404).json({ error: "not_found" });
   if (!DISCORD_ID_REGEX.test(req.params.discordId)) return res.status(400).json({ error: "invalid_discord_id" });
   if (!isDiscordConfigured()) return res.status(503).json({ error: "discord_not_configured" });
 

@@ -7,13 +7,15 @@ import { enqueueGlobalDiscordLog } from "../lib/discord-webhooks.js";
 
 export const chatRouter = Router();
 
-chatRouter.get("/chat/messages", async (_req, res) => {
+chatRouter.get("/chat/messages", async (req, res) => {
   const messages = await db.chatMessage.findMany({
     include: { author: true },
     orderBy: { createdAt: "asc" },
     take: 100,
   });
-  res.json(messages.map(serializeChatMessage));
+  res.json(messages.map((message) => serializeChatMessage(message, {
+    includeModerationFields: req.user!.isAdmin,
+  })));
 });
 
 // Flood control: max 5 messages per 10s per user. Independent from the /v1 API's rate limiter
@@ -79,7 +81,9 @@ chatRouter.post("/chat/messages", async (req, res) => {
     ],
     timestamp: message.createdAt.toISOString(),
   });
-  res.status(201).json(serializeChatMessage(message));
+  res.status(201).json(serializeChatMessage(message, {
+    includeModerationFields: req.user!.isAdmin,
+  }));
 });
 
 chatRouter.delete("/chat/messages/:id", async (req, res) => {

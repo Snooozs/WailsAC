@@ -5,6 +5,8 @@ import { toNodeHandler } from "better-auth/node";
 
 import { auth } from "./auth.js";
 import { requireAdmin, requireAuth } from "./middleware/require-auth.js";
+import { requireTrustedOrigin } from "./middleware/require-trusted-origin.js";
+import { securityHeaders } from "./middleware/security-headers.js";
 import { apiAuthMiddleware } from "./middleware/api-auth.middleware.js";
 import { attachRealtimeHub } from "./realtime/hub.js";
 import { discordAuditMiddleware } from "./lib/discord-webhooks.js";
@@ -36,6 +38,8 @@ const PORT = Number(process.env.PORT ?? 3001);
 const TRUSTED_PROXY_SUBNET = process.env.TRUSTED_PROXY_SUBNET;
 
 const app = express();
+app.disable("x-powered-by");
+app.use(securityHeaders);
 
 if (TRUSTED_PROXY_SUBNET) {
   app.set("trust proxy", TRUSTED_PROXY_SUBNET);
@@ -44,8 +48,8 @@ if (TRUSTED_PROXY_SUBNET) {
 app.use(cors({ origin: getTrustedWebOrigins(), credentials: true, maxAge: 600 }));
 
 // Keep JSON parsing scoped so the better-auth handler below still receives its raw body.
-app.use("/api/auth/legacy-key", express.json(), legacyAuthRouter);
-app.use("/api/auth/account-key", express.json(), legacyAuthRouter);
+app.use("/api/auth/legacy-key", requireTrustedOrigin, express.json(), legacyAuthRouter);
+app.use("/api/auth/account-key", requireTrustedOrigin, express.json(), legacyAuthRouter);
 
 // better-auth needs the raw (un-parsed) request body — mount before express.json().
 app.all("/api/auth/*splat", toNodeHandler(auth));
@@ -55,6 +59,10 @@ app.all("/api/auth/*splat", toNodeHandler(auth));
 app.post("/api/payments/webhook/heleket", express.raw({ type: "*/*" }), handleHeleketWebhook);
 
 app.use(express.json());
+
+// Better Auth performs its own trusted-origin checks and the signed Heleket webhook was mounted
+// above. Every remaining cookie-authenticated mutation under /api must come from the Panel.
+app.use("/api", requireTrustedOrigin);
 
 // Captures successful and failed state-changing Panel actions after downstream auth/routes have
 // populated req.user and produced their final status. Dedicated ticket/chat webhooks are excluded

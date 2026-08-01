@@ -1,4 +1,5 @@
 import { betterAuth } from "better-auth";
+import { APIError } from "better-auth/api";
 import { prismaAdapter } from "better-auth/adapters/prisma";
 import { twoFactor } from "better-auth/plugins";
 import { db } from "@wails/database";
@@ -12,6 +13,20 @@ const trustedProxies = (process.env.TRUSTED_PROXY_SUBNET ?? "")
   .split(",")
   .map((value) => value.trim())
   .filter(Boolean);
+
+export const privilegedUserAdditionalFields = {
+  isAdmin: { type: "boolean", required: false, defaultValue: false, input: false },
+  isBanned: { type: "boolean", required: false, defaultValue: false, input: false },
+} as const;
+
+/** Defense in depth for every Better Auth-internal user update. Administrative role/account-ban
+ * changes use the explicitly admin-gated Prisma routes and never pass through this hook. */
+export function stripPrivilegedAuthUserUpdate<T extends Record<string, unknown>>(data: T): Omit<T, "isAdmin" | "isBanned"> {
+  const safe = { ...data };
+  delete safe.isAdmin;
+  delete safe.isBanned;
+  return safe;
+}
 
 function discordUsername(profile: { id: string; username?: string | null; global_name?: string | null }): string {
   const base = (profile.username ?? profile.global_name ?? "discord-user")
@@ -50,9 +65,26 @@ export const auth = betterAuth({
   } : undefined,
   plugins: [twoFactor()],
   databaseHooks: {
+    user: {
+      update: {
+        async before(user) {
+          return { data: stripPrivilegedAuthUserUpdate(user) };
+        },
+      },
+    },
     session: {
       create: {
         async before(session) {
+          const securityState = await db.user.findUnique({
+            where: { id: session.userId },
+            select: { isBanned: true },
+          });
+          if (securityState?.isBanned) {
+            throw new APIError("FORBIDDEN", {
+              code: "BANNED_USER",
+              message: "This account is banned.",
+            });
+          }
           return { data: { ...session, ipAddress: null, userAgent: null } };
         },
       },
@@ -61,8 +93,7 @@ export const auth = betterAuth({
   user: {
     additionalFields: {
       username: { type: "string", required: true },
-      isAdmin: { type: "boolean", required: false, defaultValue: false },
-      isBanned: { type: "boolean", required: false, defaultValue: false },
+      ...privilegedUserAdditionalFields,
     },
   },
   advanced: {

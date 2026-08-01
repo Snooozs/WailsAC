@@ -38,10 +38,15 @@ import type {
 } from "@wails/types";
 import { computeDailyLimit } from "./lib/api-key-limits.js";
 
-export function serializeLicense(license: DbLicense): License {
+export function serializeLicense(
+  license: DbLicense,
+  options: { includeLicenseKey?: boolean } = {}
+): License {
   return {
     id: license.id,
-    licenseKey: license.licenseKey,
+    // The runtime no longer authenticates with this legacy key. Keep it confined to the
+    // dedicated platform-admin inventory instead of returning it to every invited member.
+    licenseKey: options.includeLicenseKey ? license.licenseKey : "[redacted]",
     serverName: license.serverName,
     serverIp: license.serverIp,
     bannerUrl: license.bannerUrl,
@@ -182,7 +187,9 @@ export function serializeTicketMessage(
     id: message.id,
     ticketId: message.ticketId,
     authorName: message.author.username,
-    authorImage: message.author.image,
+    // OAuth avatar URLs embed the Discord snowflake. Ticket participants only need a visual
+    // fallback, not the other participant's external account identifier.
+    authorImage: null,
     isStaff: message.isStaff,
     content: message.content,
     createdAt: message.createdAt.toISOString(),
@@ -205,13 +212,16 @@ export function serializeTicketTranscript(transcript: DbTicketTranscript): Ticke
 }
 
 export function serializeChatMessage(
-  message: DbChatMessage & { author: DbUser }
+  message: DbChatMessage & { author: DbUser },
+  options: { includeModerationFields?: boolean } = {}
 ): ChatMessage {
   return {
     id: message.id,
-    authorId: message.authorId,
+    authorId: options.includeModerationFields ? message.authorId : null,
     authorName: message.author.username,
-    authorImage: message.author.image,
+    // Discord CDN avatar URLs contain the user's Discord ID in the path. Community chat exposes
+    // neither that URL nor the internal author id to ordinary users.
+    authorImage: null,
     isStaff: message.isStaff,
     content: message.content,
     createdAt: message.createdAt.toISOString(),

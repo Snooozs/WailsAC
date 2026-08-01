@@ -1,0 +1,62 @@
+import type { Server } from "node:http";
+import express from "express";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+const { getLicenseMock, lookupDiscordUserMock } = vi.hoisted(() => ({
+  getLicenseMock: vi.fn(),
+  lookupDiscordUserMock: vi.fn(),
+}));
+
+vi.mock("../lib/license-access.js", () => ({
+  getLicenseForOwnerOrPlatformAdmin: getLicenseMock,
+}));
+vi.mock("../lib/discord.js", () => ({
+  isDiscordConfigured: () => true,
+  lookupDiscordUser: lookupDiscordUserMock,
+}));
+vi.mock("@wails/database", () => ({ db: {} }));
+
+import { membersRouter } from "./members.js";
+
+let server: Server | null = null;
+afterEach(async () => {
+  if (!server) return;
+  await new Promise<void>((resolve, reject) => server!.close((error) => error ? reject(error) : resolve()));
+  server = null;
+});
+
+async function startServer(): Promise<string> {
+  const app = express();
+  app.use((req, _res, next) => {
+    req.user = { id: "user-1", username: "user", email: "user@example.test", isAdmin: false };
+    next();
+  });
+  app.use(membersRouter);
+  await new Promise<void>((resolve, reject) => {
+    server = app.listen(0, "127.0.0.1", (error?: Error) => error ? reject(error) : resolve());
+    server.once("error", reject);
+  });
+  const address = server!.address();
+  if (!address || typeof address === "string") throw new Error("missing listener");
+  return `http://127.0.0.1:${address.port}`;
+}
+
+describe("Discord member lookup scope", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    lookupDiscordUserMock.mockResolvedValue({ id: "1263091979307454496", username: "target" });
+  });
+
+  it("does not expose the legacy global lookup route", async () => {
+    const response = await fetch(`${await startServer()}/discord/lookup/1263091979307454496`);
+    expect(response.status).toBe(404);
+    expect(lookupDiscordUserMock).not.toHaveBeenCalled();
+  });
+
+  it("checks owner/platform-admin scope before querying Discord", async () => {
+    getLicenseMock.mockResolvedValue(null);
+    const response = await fetch(`${await startServer()}/licenses/license-1/discord/lookup/1263091979307454496`);
+    expect(response.status).toBe(404);
+    expect(lookupDiscordUserMock).not.toHaveBeenCalled();
+  });
+});

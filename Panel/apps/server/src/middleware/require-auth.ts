@@ -1,4 +1,5 @@
 import type { NextFunction, Request, Response } from "express";
+import { db } from "@wails/database";
 import { auth } from "../auth.js";
 
 declare module "express-serve-static-core" {
@@ -22,12 +23,25 @@ export async function requireAuth(req: Request, res: Response, next: NextFunctio
     res.status(401).json({ error: "unauthorized" });
     return;
   }
-  const user = session.user as typeof session.user & { username: string; isAdmin: boolean };
+  // Never trust role/ban flags cached in an existing session cookie. This DB read is the
+  // authoritative security state, so demotion and bans take effect on the next request.
+  const user = await db.user.findUnique({
+    where: { id: session.user.id },
+    select: { id: true, username: true, email: true, isAdmin: true, isBanned: true },
+  });
+  if (!user) {
+    res.status(401).json({ error: "unauthorized" });
+    return;
+  }
+  if (user.isBanned) {
+    res.status(403).json({ error: "account_banned" });
+    return;
+  }
   req.user = {
     id: user.id,
     username: user.username,
     email: user.email,
-    isAdmin: user.isAdmin ?? false,
+    isAdmin: user.isAdmin,
   };
   next();
 }

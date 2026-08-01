@@ -48,6 +48,7 @@ paymentsRouter.post("/payments/plans/:planId/checkout", async (req, res) => {
   let apiKeyId: string | null = null;
   let priceEur: number;
   let couponId: string | null = null;
+  let couponSnapshot: { discountType: string; discountAmount: number } | null = null;
 
   priceEur = LICENSE_PLANS[planId].priceEur;
 
@@ -62,12 +63,63 @@ paymentsRouter.post("/payments/plans/:planId/checkout", async (req, res) => {
       return res.status(400).json({ error: "coupon_not_valid_for_version" });
     }
     couponId = coupon.id;
+    couponSnapshot = { discountType: coupon.discountType, discountAmount: coupon.discountAmount };
     priceEur = coupon.discountType === "PERCENTAGE"
       ? Math.max(0.01, priceEur * (1 - coupon.discountAmount / 100))
       : Math.max(0.01, priceEur - coupon.discountAmount);
   }
 
   const orderId = randomUUID();
+
+  // Reserve a limited-use coupon before asking the provider to create an invoice. A row lock
+  // serializes concurrent checkouts for the same coupon; otherwise maxUses=1 could mint many
+  // discounted invoices before any of them reached the paid webhook and incremented usedCount.
+  try {
+    await db.$transaction(async (tx) => {
+      if (couponId) {
+        await tx.$queryRaw`SELECT "id" FROM "coupons" WHERE "id" = ${couponId} FOR UPDATE`;
+        const [coupon, activeReservations] = await Promise.all([
+          tx.coupon.findUnique({ where: { id: couponId } }),
+          tx.pendingPayment.count({
+            where: {
+              couponId,
+              isCompleted: false,
+              isFailed: false,
+              createdAt: { gt: new Date(Date.now() - 65 * 60_000) },
+            },
+          }),
+        ]);
+        if (
+          !coupon
+          || !coupon.isActive
+          || (coupon.expiresAt && coupon.expiresAt <= new Date())
+          || coupon.discountType !== couponSnapshot?.discountType
+          || coupon.discountAmount !== couponSnapshot?.discountAmount
+          || (coupon.maxUses !== null && coupon.usedCount + activeReservations >= coupon.maxUses)
+        ) {
+          throw new Error("coupon_unavailable");
+        }
+      }
+
+      await tx.pendingPayment.create({
+        data: {
+          orderId,
+          provider: "heleket",
+          planId,
+          ownerId: req.user!.id,
+          apiKeyId,
+          couponId,
+          amount: Math.round(priceEur * 100),
+          currency: "EUR",
+        },
+      });
+    });
+  } catch (error) {
+    if (error instanceof Error && error.message === "coupon_unavailable") {
+      return res.status(409).json({ error: "coupon_unavailable" });
+    }
+    throw error;
+  }
 
   let invoice;
   try {
@@ -79,22 +131,16 @@ paymentsRouter.post("/payments/plans/:planId/checkout", async (req, res) => {
     });
   } catch (error) {
     console.error("Heleket invoice creation failed:", error);
+    await db.pendingPayment.updateMany({
+      where: { orderId, isCompleted: false },
+      data: { isFailed: true },
+    });
     return res.status(502).json({ error: "payment_creation_failed" });
   }
 
-  await db.pendingPayment.create({
-    data: {
-      orderId,
-      heleketUuid: invoice.uuid,
-      provider: "heleket",
-      planId,
-      ownerId: req.user!.id,
-      apiKeyId,
-      couponId,
-      // PendingPayment.amount is an integer column; keep exact coupon decimals as euro cents.
-      amount: Math.round(priceEur * 100),
-      currency: "EUR",
-    },
+  await db.pendingPayment.update({
+    where: { orderId },
+    data: { heleketUuid: invoice.uuid },
   });
 
   res.status(201).json({
@@ -145,12 +191,12 @@ export async function handleHeleketWebhook(req: Request, res: Response) {
     const heleketUuid = payload.uuid as string | undefined;
 
     if (!sign || !orderId) return res.status(400).json({ error: "missing_fields" });
-    if (!verifyHeleketSignature(rawBody, sign)) {
+    if (!verifyHeleketSignature(payload, sign)) {
       console.error("Heleket webhook: invalid signature for order", orderId);
       return res.status(400).json({ error: "invalid_signature" });
     }
 
-    if (status === "paid" || status === "paid_over") {
+    if ((status === "paid" || status === "paid_over") && payload.is_final === true) {
       await deliverPayment(orderId, heleketUuid);
     } else if (status && ["fail", "wrong_amount", "cancel", "system_fail"].includes(status)) {
       await db.pendingPayment.updateMany({ where: { orderId, isCompleted: false }, data: { isFailed: true } });
@@ -164,28 +210,26 @@ export async function handleHeleketWebhook(req: Request, res: Response) {
 }
 
 async function deliverPayment(orderId: string, heleketUuid?: string) {
-  // Atomic claim before doing any delivery work: Heleket (like most payment gateways) retries
-  // webhook delivery on a non-2xx/timeout response, and can legitimately fire the same "paid"
-  // callback twice. The old code read isCompleted, decided, and only wrote it true at the very
-  // end - two concurrent deliveries for the same order_id could both read isCompleted: false
-  // before either write landed, both proceed, and both create a license (or double-credit an API
-  // key) for a single payment. The where: { isCompleted: false } below is a single atomic
-  // UPDATE - Postgres row-level locking means only one concurrent caller can ever match it.
-  const claim = await db.pendingPayment.updateMany({
-    where: { orderId, isCompleted: false },
-    data: { isCompleted: true },
-  });
-  if (claim.count === 0) return;
+  // Claim and delivery share one transaction. If license creation fails, isCompleted rolls back
+  // too, so a provider retry can recover instead of leaving a paid order undelivered forever.
+  await db.$transaction(async (tx) => {
+    const claim = await tx.pendingPayment.updateMany({
+      where: { orderId, isCompleted: false, isFailed: false },
+      data: { isCompleted: true },
+    });
+    if (claim.count === 0) return;
 
-  const payment = await db.pendingPayment.findUniqueOrThrow({ where: { orderId } });
+    const payment = await tx.pendingPayment.findUniqueOrThrow({ where: { orderId } });
+    if (payment.heleketUuid && heleketUuid && payment.heleketUuid !== heleketUuid) {
+      throw new Error("heleket_uuid_mismatch");
+    }
 
-  if (isLicensePlanId(payment.planId)) {
-    const plan = LICENSE_PLANS[payment.planId];
-    const expiresAt = plan.durationDays === null ? null : new Date(Date.now() + plan.durationDays * 86_400_000);
-    const licenseKey = generateLicenseKey();
+    if (isLicensePlanId(payment.planId)) {
+      const plan = LICENSE_PLANS[payment.planId];
+      const expiresAt = plan.durationDays === null ? null : new Date(Date.now() + plan.durationDays * 86_400_000);
+      const licenseKey = generateLicenseKey();
 
-    await db.$transaction([
-      db.license.create({
+      await tx.license.create({
         data: {
           licenseKey,
           licenseType: "BASIC",
@@ -194,30 +238,37 @@ async function deliverPayment(orderId: string, heleketUuid?: string) {
           configuration: defaultLicenseConfiguration(),
           settings: defaultLicenseSettings(),
         },
-      }),
-      db.pendingPayment.update({
+      });
+      await tx.pendingPayment.update({
         where: { orderId },
         data: { deliveredLicenseKey: licenseKey, ...(heleketUuid ? { heleketUuid } : {}) },
-      }),
-    ]);
-    if (payment.couponId) await db.coupon.update({ where: { id: payment.couponId }, data: { usedCount: { increment: 1 } } });
-    console.log(`Heleket: license ${licenseKey} delivered for order ${orderId}`);
-  } else if (isApiPlanId(payment.planId) && payment.apiKeyId) {
-    const plan = API_PLANS[payment.planId];
-    const paidPlanExpiresAt = new Date(Date.now() + API_PLAN_DURATION_DAYS * 86_400_000);
+      });
+      if (payment.couponId) {
+        await tx.coupon.update({
+          where: { id: payment.couponId },
+          data: { usedCount: { increment: 1 } },
+        });
+      }
+      console.log(`Heleket: license ${licenseKey} delivered for order ${orderId}`);
+      return;
+    }
 
-    await db.$transaction([
-      db.aPIKey.update({
+    if (isApiPlanId(payment.planId) && payment.apiKeyId) {
+      const plan = API_PLANS[payment.planId];
+      const paidPlanExpiresAt = new Date(Date.now() + API_PLAN_DURATION_DAYS * 86_400_000);
+
+      await tx.aPIKey.update({
         where: { id: payment.apiKeyId },
         data: { paidHourlyLimit: plan.hourlyLimit, paidPlanExpiresAt },
-      }),
-      db.pendingPayment.update({
+      });
+      await tx.pendingPayment.update({
         where: { orderId },
         data: { ...(heleketUuid ? { heleketUuid } : {}) },
-      }),
-    ]);
-    console.log(`Heleket: API plan ${payment.planId} applied to key ${payment.apiKeyId} for order ${orderId}`);
-  } else {
-    console.error("Heleket: unresolvable pending payment for order", orderId, payment.planId, payment.apiKeyId);
-  }
+      });
+      console.log(`Heleket: API plan ${payment.planId} applied to key ${payment.apiKeyId} for order ${orderId}`);
+      return;
+    }
+
+    throw new Error(`unresolvable_pending_payment:${orderId}`);
+  });
 }

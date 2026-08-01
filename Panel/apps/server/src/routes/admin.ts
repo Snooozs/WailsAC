@@ -647,7 +647,11 @@ adminRouter.patch("/admin/users/:id/toggle-ban", async (req, res) => {
   const user = await db.user.findUnique({ where: { id: req.params.id } });
   if (!user) return res.status(404).json({ error: "not_found" });
   if (user.id === req.user!.id) return res.status(400).json({ error: "cannot_ban_self" });
-  await db.user.update({ where: { id: user.id }, data: { isBanned: !user.isBanned } });
+  const banning = !user.isBanned;
+  await db.$transaction([
+    db.user.update({ where: { id: user.id }, data: { isBanned: banning } }),
+    ...(banning ? [db.session.deleteMany({ where: { userId: user.id } })] : []),
+  ]);
   res.status(204).end();
 });
 
@@ -655,7 +659,11 @@ adminRouter.patch("/admin/users/:id/toggle-admin", async (req, res) => {
   const user = await db.user.findUnique({ where: { id: req.params.id } });
   if (!user) return res.status(404).json({ error: "not_found" });
   if (user.id === req.user!.id) return res.status(400).json({ error: "cannot_demote_self" });
-  await db.user.update({ where: { id: user.id }, data: { isAdmin: !user.isAdmin } });
+  const promoting = !user.isAdmin;
+  await db.$transaction([
+    db.user.update({ where: { id: user.id }, data: { isAdmin: promoting } }),
+    ...(!promoting ? [db.session.deleteMany({ where: { userId: user.id } })] : []),
+  ]);
   res.status(204).end();
 });
 
@@ -682,7 +690,7 @@ adminRouter.get("/admin/licenses", async (_req, res) => {
   });
   res.json(
     licenses.map((license) => ({
-      ...serializeLicense(license),
+      ...serializeLicense(license, { includeLicenseKey: true }),
       serverInfo: license.serverInfo ? serializeServerInfo(license.serverInfo) : null,
     }))
   );

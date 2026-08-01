@@ -117,7 +117,15 @@ export async function getRealtimeLicenseAccess(
   permissions: Permission[];
   canSeeReason: boolean;
 } | null> {
-  if (user.isAdmin) {
+  // A long-lived WebSocket cannot keep trusting the role captured during its initial upgrade.
+  // Re-read both privileged flags on every periodic access revalidation.
+  const securityState = await db.user.findUnique({
+    where: { id: user.id },
+    select: { isAdmin: true, isBanned: true },
+  });
+  if (!securityState || securityState.isBanned) return null;
+
+  if (securityState.isAdmin) {
     const license = await db.license.findUnique({
       where: { id: licenseId },
       select: { id: true },

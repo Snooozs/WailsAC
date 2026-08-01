@@ -5,10 +5,13 @@ import { authRouter } from "./routes/auth.js";
 import { evidenceRouter } from "./routes/evidence.js";
 import { attachIngressWebSocket } from "./ws.js";
 import { startIngressMaintenance } from "./maintenance.js";
+import { ingressSecurityHeaders } from "./security-headers.js";
 
 const PORT = Number(process.env.PORT ?? 3002);
 
 const app = express();
+app.disable("x-powered-by");
+app.use(ingressSecurityHeaders);
 
 // The IP-pinning check in lib/license-check.ts relies on req.ip reflecting the real TCP peer of
 // the FiveM server that called /auth — trusting X-Forwarded-For blindly (`trust proxy: true`)

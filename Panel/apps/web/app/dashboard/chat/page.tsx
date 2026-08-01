@@ -87,12 +87,12 @@ export default function ChatPage() {
                     >
                       <Trash2 className="size-4" /> Delete
                     </DropdownMenuItem>
-                    {MUTE_OPTIONS.map((option) => (
+                    {message.authorId && MUTE_OPTIONS.map((option) => (
                       <DropdownMenuItem
                         key={option.minutes}
                         onClick={() =>
                           muteUser.mutate(
-                            { userId: message.authorId, minutes: option.minutes },
+                            { userId: message.authorId!, minutes: option.minutes },
                             {
                               onSuccess: () => toast.success(`${message.authorName} muted`),
                               onError: () => toast.error("Could not mute user"),

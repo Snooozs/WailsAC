@@ -217,11 +217,11 @@ export function useRemoveMember(licenseId: string) {
   });
 }
 
-export function useLookupDiscordUser(discordId: string) {
+export function useLookupDiscordUser(licenseId: string, discordId: string) {
   return useQuery({
-    queryKey: ["discord-lookup", discordId],
-    queryFn: () => api.lookupDiscordUser(discordId),
-    enabled: discordId.length >= 15,
+    queryKey: ["discord-lookup", licenseId, discordId],
+    queryFn: () => api.lookupDiscordUser(licenseId, discordId),
+    enabled: Boolean(licenseId) && discordId.length >= 15,
     retry: false,
   });
 }

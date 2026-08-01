@@ -47,7 +47,7 @@ licensesRouter.get("/licenses", async (req, res) => {
     },
     orderBy: { createdAt: "desc" },
   });
-  res.json(licenses.map(serializeLicense));
+  res.json(licenses.map((license) => serializeLicense(license)));
 });
 
 licensesRouter.get("/licenses/server-info", async (req, res) => {

@@ -24,13 +24,23 @@ export function computeHeleketSign(body: string, apiKey: string): string {
   return createHash("md5").update(Buffer.from(body).toString("base64") + apiKey).digest("hex");
 }
 
-/** Heleket's webhook signs a slash-escaped variant of the raw body before base64/md5 — this
- *  quirk must be replicated exactly or every webhook signature check fails. */
-export function verifyHeleketSignature(rawBody: string, receivedSign: string): boolean {
+/** Heleket removes the `sign` property, JSON-encodes the remaining object in received key order,
+ * and slash-escapes that JSON before base64+MD5. */
+export function computeHeleketWebhookSign(
+  payload: Record<string, unknown>,
+  apiKey: string
+): string {
+  const unsigned = { ...payload };
+  delete unsigned.sign;
+  const normalized = JSON.stringify(unsigned).replace(/\//g, "\\/");
+  return createHash("md5")
+    .update(Buffer.from(normalized).toString("base64") + apiKey)
+    .digest("hex");
+}
+
+export function verifyHeleketSignature(payload: Record<string, unknown>, receivedSign: string): boolean {
   if (!HELEKET_API_KEY) return false;
-  const normalized = rawBody.replace(/\//g, "\\/");
-  const base64Body = Buffer.from(normalized).toString("base64");
-  const computedSign = createHash("md5").update(base64Body + HELEKET_API_KEY).digest("hex");
+  const computedSign = computeHeleketWebhookSign(payload, HELEKET_API_KEY);
   return constantTimeEqual(computedSign, receivedSign);
 }
 
