@@ -40,6 +40,7 @@ model User {
   chatMessages  ChatMessage[]   @relation("ChatMsgAuthor")
   redeemedKeys  RedemptionKey[]
   pendingPayments PendingPayment[]
+  temporaryServerAccesses TemporaryServerAccess[]
 
   @@map("user")
 }
@@ -153,9 +154,28 @@ model License {
   bans          Ban[]
   players       Player[]
   apiKeys       APIKey[]
+  temporaryServerAccesses TemporaryServerAccess[]
 
   @@index([ownerId])
   @@map("licenses")
+}
+
+// Platform admins deliberately receive no implicit access to customer servers in the regular
+// dashboard. A staff member must grant themselves a short-lived access window from the dedicated
+// admin area; every normal per-license route and realtime socket checks this expiry.
+model TemporaryServerAccess {
+  id        String   @id @default(cuid())
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  licenseId String
+  license   License  @relation(fields: [licenseId], references: [id], onDelete: Cascade)
+  expiresAt DateTime
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([userId, licenseId])
+  @@index([expiresAt])
+  @@map("temporary_server_access")
 }
 
 // A one-time code that grants a brand-new License of `licenseType` when redeemed via

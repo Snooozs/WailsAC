@@ -21,7 +21,7 @@ import {
   serializeVersion,
 } from "../serialize.js";
 import { getSystemMetrics } from "../lib/system-metrics.js";
-import { getAccessibleLicenseWhere } from "../lib/license-access.js";
+import { getAccessibleLicenseWhere, getOwnedLicense } from "../lib/license-access.js";
 import { isUpdateSigningConfigured, signUpdateBundle } from "../lib/update-signing.js";
 import {
   publishDownstreamEvent,
@@ -41,10 +41,7 @@ adminRouter.get("/admin/system-metrics", async (_req, res) => {
 });
 
 adminRouter.get("/admin/servers/:licenseId/audit-events", async (req, res) => {
-  const license = await db.license.findUnique({
-    where: { id: req.params.licenseId },
-    select: { id: true },
-  });
+  const license = await getOwnedLicense(req.params.licenseId, req.user!);
   if (!license) return res.status(404).json({ error: "not_found" });
 
   const events = await db.auditEvent.findMany({
@@ -651,6 +648,7 @@ adminRouter.patch("/admin/users/:id/toggle-ban", async (req, res) => {
   await db.$transaction([
     db.user.update({ where: { id: user.id }, data: { isBanned: banning } }),
     ...(banning ? [db.session.deleteMany({ where: { userId: user.id } })] : []),
+    ...(banning ? [db.temporaryServerAccess.deleteMany({ where: { userId: user.id } })] : []),
   ]);
   res.status(204).end();
 });
@@ -663,6 +661,7 @@ adminRouter.patch("/admin/users/:id/toggle-admin", async (req, res) => {
   await db.$transaction([
     db.user.update({ where: { id: user.id }, data: { isAdmin: promoting } }),
     ...(!promoting ? [db.session.deleteMany({ where: { userId: user.id } })] : []),
+    ...(!promoting ? [db.temporaryServerAccess.deleteMany({ where: { userId: user.id } })] : []),
   ]);
   res.status(204).end();
 });
@@ -808,17 +807,15 @@ const nativeWatchSchema = z.object({
 /**
  * Wails-staff-only diagnostic toggle (native value watcher, see Wails/CLAUDE.md) — mounted under
  * this same admin router as everything else here, so it inherits index.ts's
- * `requireAuth, requireAdmin` chain. Deliberately NOT license-ownership-scoped like
- * routes/console.ts's getOwnedLicense pattern: this is a staff tool that must work on ANY
- * license regardless of who owns it, and — more importantly — must NOT be triggerable by the
- * license's own owner via a guessed URL. Looks the license up directly (like /admin/server-health
- * above), no ownership check.
+ * `requireAuth, requireAdmin` chain. It additionally uses the regular dashboard scope: staff
+ * must first grant themselves a temporary window for this exact customer server in the admin
+ * panel. The requireAdmin mount still prevents an ordinary owner from guessing this URL.
  */
 adminRouter.post("/admin/licenses/:licenseId/native-watch", async (req, res) => {
   const parsed = nativeWatchSchema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: "invalid_body" });
 
-  const license = await db.license.findUnique({ where: { id: req.params.licenseId } });
+  const license = await getOwnedLicense(req.params.licenseId, req.user!);
   if (!license) return res.status(404).json({ error: "not_found" });
 
   const target = await resolveLivePlayerTarget(license.id, parsed.data.serverId);

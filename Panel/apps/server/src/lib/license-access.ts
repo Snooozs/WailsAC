@@ -2,156 +2,182 @@ import { db, type Prisma } from "@wails/database";
 import { hasPermission, type Permission } from "@wails/types";
 import type { Request } from "express";
 
+type LicenseUser = Pick<NonNullable<Request["user"]>, "id" | "isAdmin">;
+
 async function resolveDiscordIds(userId: string): Promise<string[]> {
-  const accounts = await db.account.findMany({ where: { userId, providerId: "discord" }, select: { accountId: true } });
+  const accounts = await db.account.findMany({
+    where: { userId, providerId: "discord" },
+    select: { accountId: true },
+  });
   return accounts.map((account) => account.accountId);
 }
 
-/** Builds the normal dashboard scope. Staff status deliberately grants no implicit server
- * access: an admin can use dedicated /admin routes for staff work, while the regular server
- * dashboard remains limited to licenses they own or were explicitly added to. */
-export async function getAccessibleLicenseWhere(
-  user: Pick<NonNullable<Request["user"]>, "id">
-): Promise<Prisma.LicenseWhereInput> {
-  const discordIds = await resolveDiscordIds(user.id);
-
+function permanentLicenseWhere(userId: string, discordIds: string[]): Prisma.LicenseWhereInput {
   return {
     OR: [
-      { ownerId: user.id },
-      { members: { some: { userId: user.id } } },
-      ...(discordIds.length > 0 ? [{ members: { some: { discordId: { in: discordIds } } } }] : []),
+      { ownerId: userId },
+      { members: { some: { userId } } },
+      ...(discordIds.length > 0
+        ? [{ members: { some: { discordId: { in: discordIds } } } }]
+        : []),
     ],
   };
 }
 
-/** Returns a license only when it is in the requesting user's normal dashboard scope. */
+function temporaryAdminAccessWhere(
+  user: LicenseUser,
+  now: Date,
+): Prisma.LicenseWhereInput | null {
+  if (!user.isAdmin) return null;
+  return {
+    temporaryServerAccesses: {
+      some: {
+        userId: user.id,
+        expiresAt: { gt: now },
+        user: { isAdmin: true, isBanned: false },
+      },
+    },
+  };
+}
+
+/** Scope granted by ownership or explicit membership only. Platform-admin status is irrelevant. */
+export async function getPermanentAccessibleLicenseWhere(
+  user: Pick<LicenseUser, "id">,
+): Promise<Prisma.LicenseWhereInput> {
+  return permanentLicenseWhere(user.id, await resolveDiscordIds(user.id));
+}
+
+/** Builds the regular dashboard scope. Admins see customer servers only while a temporary access
+ * window created in the dedicated admin area is active. */
+export async function getAccessibleLicenseWhere(
+  user: LicenseUser,
+): Promise<Prisma.LicenseWhereInput> {
+  const permanent = await getPermanentAccessibleLicenseWhere(user);
+  const temporary = temporaryAdminAccessWhere(user, new Date());
+  return temporary ? { OR: [permanent, temporary] } : permanent;
+}
+
+/** Returns a license only when it is in the requesting user's regular dashboard scope. */
 export async function getOwnedLicense(licenseId: string, user: NonNullable<Request["user"]>) {
   return db.license.findFirst({
-    where: user.isAdmin ? { id: licenseId } : { id: licenseId, ...(await getAccessibleLicenseWhere(user)) },
+    where: { id: licenseId, ...(await getAccessibleLicenseWhere(user)) },
   });
 }
 
-/**
- * Privileged server-control operations must not be delegated through the normal member permission
- * model. A member with a broad dashboard permission could otherwise turn that one grant into an
- * FXServer compromise (for example by stopping the anticheat through the remote console, or by
- * granting an accomplice a stronger role). Platform staff still retain their explicit admin path.
- */
+/** Privileged server-control operations are owner-only, except for a platform admin holding an
+ * active temporary access window for this exact server. Ordinary members cannot escalate their
+ * delegated permissions into FXServer console or membership control. */
 export async function getLicenseForOwnerOrPlatformAdmin(
   licenseId: string,
-  user: NonNullable<Request["user"]>
+  user: NonNullable<Request["user"]>,
 ) {
+  const temporary = temporaryAdminAccessWhere(user, new Date());
   return db.license.findFirst({
-    where: user.isAdmin ? { id: licenseId } : { id: licenseId, ownerId: user.id },
+    where: {
+      id: licenseId,
+      OR: [{ ownerId: user.id }, ...(temporary ? [temporary] : [])],
+    },
   });
 }
 
-/**
- * Returns a license only when the user is the owner, or an explicitly invited member holding
- * `permission` (or "ANY"/"ALL" per hasPermission's wildcard rules). This is the enforcement point
- * for every per-license action a low-privilege invited member should NOT get by default - before
- * this existed, Member.permissions was schema/UI-only and every member got owner-equivalent
- * access to console execute, ban management, webrtc spectate, and member management alike.
- */
+/** Returns a license for its owner, a member holding the requested permission, or a platform
+ * admin with an active temporary access window. Admin status alone never bypasses this gate. */
 export async function getLicenseForPermission(
   licenseId: string,
   user: NonNullable<Request["user"]>,
-  permission: Permission | "ANY"
+  permission: Permission | "ANY",
 ) {
-  if (user.isAdmin) {
-    return db.license.findUnique({ where: { id: licenseId }, include: { members: { select: { permissions: true } } } });
-  }
+  const now = new Date();
   const discordIds = await resolveDiscordIds(user.id);
-  const license = await db.license.findFirst({
-    where: {
-      id: licenseId,
-      OR: [
-        { ownerId: user.id },
-        { members: { some: { userId: user.id } } },
-        ...(discordIds.length > 0 ? [{ members: { some: { discordId: { in: discordIds } } } }] : []),
-      ],
-    },
-    include: {
-      members: {
-        where: { OR: [{ userId: user.id }, ...(discordIds.length > 0 ? [{ discordId: { in: discordIds } }] : [])] },
-        select: { permissions: true },
-      },
-    },
-  });
-  if (!license) return null;
-  if (user.isAdmin) return license;
-  if (license.ownerId === user.id) return license;
-  if (!hasPermission(license.members[0]?.permissions ?? [], permission)) return null;
-  return license;
-}
-
-/**
- * "Panel admin" tier for ban-reason/log-detail visibility: the owner, or a member holding
- * MANAGE_ADMINS (or ALL). Distinct from `getLicenseForPermission("MANAGE_ADMINS")`'s 404-or-
- * license gate - this is a plain boolean for routes/hub code that already has access (e.g. via
- * MANAGE_BANS/VIEW_LOGS) and needs a *second*, non-blocking decision about how much detail to
- * include in the response, not whether to allow the request at all.
- */
-export function isLicenseAdminTier(
-  license: { ownerId: string; members: { permissions: Permission[] }[] },
-  userId: string
-): boolean {
-  return license.ownerId === userId || hasPermission(license.members[0]?.permissions ?? [], "MANAGE_ADMINS");
-}
-
-/** Async variant for call sites (the realtime WS upgrade) that only have a licenseId, not an
- *  already-fetched license+members shape from getLicenseForPermission. */
-export async function isLicenseAdmin(licenseId: string, user: NonNullable<Request["user"]>): Promise<boolean> {
-  return (await getLicenseForPermission(licenseId, user, "MANAGE_ADMINS")) !== null;
-}
-
-/**
- * One-query access snapshot for a realtime dashboard socket. Membership and detail permission
- * come from the same License read and can be revalidated together for a long-lived connection.
- */
-export async function getRealtimeLicenseAccess(
-  licenseId: string,
-  user: NonNullable<Request["user"]>
-): Promise<{
-  fullAccess: boolean;
-  permissions: Permission[];
-  canSeeReason: boolean;
-} | null> {
-  // A long-lived WebSocket cannot keep trusting the role captured during its initial upgrade.
-  // Re-read both privileged flags on every periodic access revalidation.
-  const securityState = await db.user.findUnique({
-    where: { id: user.id },
-    select: { isAdmin: true, isBanned: true },
-  });
-  if (!securityState || securityState.isBanned) return null;
-
-  if (securityState.isAdmin) {
-    const license = await db.license.findUnique({
-      where: { id: licenseId },
-      select: { id: true },
-    });
-    return license
-      ? { fullAccess: true, permissions: [], canSeeReason: true }
-      : null;
-  }
-
-  const discordIds = await resolveDiscordIds(user.id);
+  const permanent = permanentLicenseWhere(user.id, discordIds);
+  const temporary = temporaryAdminAccessWhere(user, now);
   const memberWhere = {
     OR: [
       { userId: user.id },
       ...(discordIds.length > 0 ? [{ discordId: { in: discordIds } }] : []),
     ],
   };
+
   const license = await db.license.findFirst({
     where: {
       id: licenseId,
-      OR: [
-        { ownerId: user.id },
-        { members: { some: { userId: user.id } } },
-        ...(discordIds.length > 0
-          ? [{ members: { some: { discordId: { in: discordIds } } } }]
-          : []),
-      ],
+      ...(temporary ? { OR: [permanent, temporary] } : permanent),
+    },
+    include: {
+      members: {
+        where: memberWhere,
+        select: { permissions: true },
+      },
+      temporaryServerAccesses: {
+        where: {
+          userId: user.id,
+          expiresAt: { gt: now },
+          user: { isAdmin: true, isBanned: false },
+        },
+        select: { id: true },
+      },
+    },
+  });
+  if (!license) return null;
+  if (license.ownerId === user.id) return license;
+  if (user.isAdmin && license.temporaryServerAccesses.length > 0) return license;
+  if (!hasPermission(license.members[0]?.permissions ?? [], permission)) return null;
+  return license;
+}
+
+/** Detail-visibility tier for a license already returned by getLicenseForPermission. */
+export function isLicenseAdminTier(
+  license: {
+    ownerId: string;
+    members: { permissions: Permission[] }[];
+    temporaryServerAccesses?: { id: string }[];
+  },
+  userId: string,
+): boolean {
+  return license.ownerId === userId
+    || (license.temporaryServerAccesses?.length ?? 0) > 0
+    || hasPermission(license.members[0]?.permissions ?? [], "MANAGE_ADMINS");
+}
+
+export async function isLicenseAdmin(
+  licenseId: string,
+  user: NonNullable<Request["user"]>,
+): Promise<boolean> {
+  return (await getLicenseForPermission(licenseId, user, "MANAGE_ADMINS")) !== null;
+}
+
+/** One-query access snapshot for a realtime dashboard socket. The temporary expiry is evaluated
+ * again on every periodic revalidation, so an already-open socket loses access automatically. */
+export async function getRealtimeLicenseAccess(
+  licenseId: string,
+  user: NonNullable<Request["user"]>,
+): Promise<{
+  fullAccess: boolean;
+  permissions: Permission[];
+  canSeeReason: boolean;
+} | null> {
+  const securityState = await db.user.findUnique({
+    where: { id: user.id },
+    select: { isAdmin: true, isBanned: true },
+  });
+  if (!securityState || securityState.isBanned) return null;
+
+  const currentUser = { id: user.id, isAdmin: securityState.isAdmin };
+  const now = new Date();
+  const discordIds = await resolveDiscordIds(user.id);
+  const permanent = permanentLicenseWhere(user.id, discordIds);
+  const temporary = temporaryAdminAccessWhere(currentUser, now);
+  const memberWhere = {
+    OR: [
+      { userId: user.id },
+      ...(discordIds.length > 0 ? [{ discordId: { in: discordIds } }] : []),
+    ],
+  };
+
+  const license = await db.license.findFirst({
+    where: {
+      id: licenseId,
+      ...(temporary ? { OR: [permanent, temporary] } : permanent),
     },
     select: {
       ownerId: true,
@@ -159,10 +185,21 @@ export async function getRealtimeLicenseAccess(
         where: memberWhere,
         select: { permissions: true },
       },
+      temporaryServerAccesses: {
+        where: {
+          userId: user.id,
+          expiresAt: { gt: now },
+          user: { isAdmin: true, isBanned: false },
+        },
+        select: { id: true },
+      },
     },
   });
   if (!license) return null;
-  const fullAccess = license.ownerId === user.id;
+
+  const temporaryFullAccess = securityState.isAdmin
+    && license.temporaryServerAccesses.length > 0;
+  const fullAccess = license.ownerId === user.id || temporaryFullAccess;
   const permissions = license.members[0]?.permissions ?? [];
   return {
     fullAccess,

@@ -522,6 +522,48 @@ export function useAdminLicenses() {
   return useQuery({ queryKey: ["admin-licenses"], queryFn: api.getAdminLicenses });
 }
 
+export function useTemporaryServerAccess(id: string) {
+  return useQuery({
+    queryKey: ["temporary-server-access", id],
+    queryFn: () => api.getTemporaryServerAccess(id),
+    refetchInterval: 15_000,
+  });
+}
+
+function invalidateServerAccessQueries(queryClient: ReturnType<typeof useQueryClient>, id: string) {
+  queryClient.invalidateQueries({ queryKey: ["licenses"] });
+  queryClient.invalidateQueries({ queryKey: ["server-info-list"] });
+  queryClient.invalidateQueries({ queryKey: ["global-stats"] });
+  queryClient.invalidateQueries({ queryKey: ["license", id] });
+  queryClient.invalidateQueries({ queryKey: ["server-info", id] });
+}
+
+export function useGrantTemporaryServerAccess(id: string) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (minutes: api.TemporaryServerAccessMinutes) => api.grantTemporaryServerAccess(id, minutes),
+    onSuccess: (status) => {
+      queryClient.setQueryData(["temporary-server-access", id], status);
+      invalidateServerAccessQueries(queryClient, id);
+    },
+  });
+}
+
+export function useRevokeTemporaryServerAccess(id: string) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: () => api.revokeTemporaryServerAccess(id),
+    onSuccess: () => {
+      queryClient.setQueryData<api.TemporaryServerAccessStatus>(["temporary-server-access", id], (current) => current ? {
+        ...current,
+        hasDashboardAccess: current.hasPermanentAccess,
+        temporaryAccessExpiresAt: null,
+      } : current);
+      invalidateServerAccessQueries(queryClient, id);
+    },
+  });
+}
+
 export function useDeleteLicense() {
   const queryClient = useQueryClient();
   return useMutation({

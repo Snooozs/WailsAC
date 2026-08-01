@@ -28,7 +28,7 @@ bansRouter.get("/licenses/:id/bans", async (req, res) => {
   });
   // MANAGE_BANS alone only grants category-level visibility; the free-text reason (detection
   // internals, or another operator's private staff notes) additionally needs MANAGE_ADMINS/owner.
-  const canSeeReason = req.user!.isAdmin || isLicenseAdminTier(license, req.user!.id);
+  const canSeeReason = isLicenseAdminTier(license, req.user!.id);
   res.json(bans.map((ban) => serializeBan(ban, canSeeReason)));
 });
 
@@ -71,7 +71,7 @@ bansRouter.post("/licenses/:id/bans", async (req, res) => {
   // regardless of role, so per-recipient redaction happens in the hub itself (see
   // realtime/hub.ts), not here. The HTTP response to *this* caller still respects their own tier.
   publishLicenseEvent(license.id, "ban:created", { ban: serializeBan(ban, true) });
-  res.status(201).json(serializeBan(ban, req.user!.isAdmin || isLicenseAdminTier(license, req.user!.id)));
+  res.status(201).json(serializeBan(ban, isLicenseAdminTier(license, req.user!.id)));
 });
 
 bansRouter.delete("/bans/:id", async (req, res) => {

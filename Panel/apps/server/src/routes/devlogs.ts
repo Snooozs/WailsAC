@@ -1,6 +1,7 @@
 import { Router } from "express";
 import { db } from "@wails/database";
 import { decryptDevLogBatch, isDevLogDecryptionConfigured, type DevLogEntry } from "../lib/devlog-crypto.js";
+import { getOwnedLicense } from "../lib/license-access.js";
 
 export const devlogsRouter = Router();
 
@@ -67,6 +68,8 @@ function aggregateEntries(
 devlogsRouter.get("/admin/servers/:id/devlogs", async (req, res) => {
   if (!req.user!.isAdmin) return res.status(403).json({ error: "forbidden" });
   if (!isDevLogDecryptionConfigured()) return res.status(503).json({ error: "devlog_decryption_not_configured" });
+  const license = await getOwnedLicense(req.params.id, req.user!);
+  if (!license) return res.status(404).json({ error: "not_found" });
 
   const scope = req.query.scope === "PLAYER" ? "PLAYER" : "SERVER";
   const batches = await db.devLogBatch.findMany({

@@ -1,8 +1,9 @@
 "use client";
 
-import { ArrowLeft, CheckCircle2, ChevronDown, FileText, ShieldCheck, Users, XCircle } from "lucide-react";
+import { ArrowLeft, CheckCircle2, ChevronDown, Clock3, FileText, ShieldCheck, Users, XCircle } from "lucide-react";
 import { useParams, useRouter, useSearchParams } from "next/navigation";
 import { useState } from "react";
+import { toast } from "sonner";
 
 import { PageHeader } from "@/components/page-header";
 import { ChecksSummaryBadge, OnlineBadge, SeverityBadge, VersionStatusBadge } from "@/components/status-badge";
@@ -15,7 +16,18 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { useSession } from "@/lib/auth-client";
 import { formatDate, formatPlaytime, formatRelative } from "@/lib/format";
-import { useLicense, useLogs, usePlayers, useServerAuditEvents, useServerDevLogs, useServerHealth, useServerInfo } from "@/lib/queries";
+import {
+  useGrantTemporaryServerAccess,
+  useLicense,
+  useLogs,
+  usePlayers,
+  useRevokeTemporaryServerAccess,
+  useServerAuditEvents,
+  useServerDevLogs,
+  useServerHealth,
+  useServerInfo,
+  useTemporaryServerAccess,
+} from "@/lib/queries";
 
 type DevLogScope = "SERVER" | "PLAYER";
 
@@ -281,9 +293,25 @@ export default function AdminServerDetailsPage() {
   const router = useRouter();
   const searchParams = useSearchParams();
   const { data: session } = useSession();
-  const { data: license } = useLicense(serverId);
+  const { data: access, isLoading: accessLoading, isError: accessError } = useTemporaryServerAccess(serverId);
+  const grantAccess = useGrantTemporaryServerAccess(serverId);
+  const revokeAccess = useRevokeTemporaryServerAccess(serverId);
   const [devLogScope, setDevLogScope] = useState<DevLogScope>("SERVER");
   const initialTab = searchParams.get("tab") === "devlogs" ? "devlogs" : "overview";
+
+  const grant = (minutes: 15 | 30 | 60) => {
+    grantAccess.mutate(minutes, {
+      onSuccess: () => toast.success(`Dashboard access granted for ${minutes} minutes`),
+      onError: () => toast.error("Could not grant temporary dashboard access"),
+    });
+  };
+
+  const revoke = () => {
+    revokeAccess.mutate(undefined, {
+      onSuccess: () => toast.success("Temporary dashboard access revoked"),
+      onError: () => toast.error("Could not revoke temporary dashboard access"),
+    });
+  };
 
   if (session && !session.user.isAdmin) {
     return <p className="flex-1 p-6 text-sm text-muted-foreground">This staff view is only available to Wails admins.</p>;
@@ -292,16 +320,77 @@ export default function AdminServerDetailsPage() {
   return (
     <div className="flex-1 space-y-4 p-4 md:p-6">
       <PageHeader
-        title={license?.serverName ?? "Server administration"}
-        description="Staff-only inspection. This does not grant customer dashboard access."
+        title={access?.serverName ?? "Server administration"}
+        description="Customer data is hidden until you grant yourself a short-lived access window."
         actions={
-          <Button variant="outline" className="rounded-none" onClick={() => router.push("/dashboard/admin/servers")}>
-            <ArrowLeft className="size-4" /> All servers
-          </Button>
+          <div className="flex flex-wrap items-center gap-2">
+            {access?.hasDashboardAccess && (
+              <Button className="rounded-none" onClick={() => router.push(`/dashboard/server/${serverId}`)}>
+                Open customer dashboard
+              </Button>
+            )}
+            {access?.temporaryAccessExpiresAt && (
+              <Button
+                variant="destructive"
+                className="rounded-none"
+                disabled={revokeAccess.isPending}
+                onClick={revoke}
+              >
+                Revoke access
+              </Button>
+            )}
+            <Button variant="outline" className="rounded-none" onClick={() => router.push("/dashboard/admin/servers")}>
+              <ArrowLeft className="size-4" /> All servers
+            </Button>
+          </div>
         }
       />
 
-      <Tabs defaultValue={initialTab}>
+      {accessLoading ? (
+        <Skeleton className="h-56 w-full" />
+      ) : accessError || !access ? (
+        <Card>
+          <CardHeader><CardTitle>Server unavailable</CardTitle></CardHeader>
+          <CardContent className="text-sm text-muted-foreground">
+            The server no longer exists or its access status could not be loaded.
+          </CardContent>
+        </Card>
+      ) : !access.hasDashboardAccess ? (
+        <Card>
+          <CardHeader>
+            <CardTitle className="flex items-center gap-2"><Clock3 className="size-5" /> Temporary dashboard access</CardTitle>
+          </CardHeader>
+          <CardContent className="space-y-4">
+            <p className="max-w-2xl text-sm text-muted-foreground">
+              Admin status alone does not expose this customer&apos;s server in the normal dashboard.
+              Grant yourself an expiring window to investigate it. The server disappears again when the window ends.
+            </p>
+            <div className="flex flex-wrap gap-2">
+              {([15, 30, 60] as const).map((minutes) => (
+                <Button
+                  key={minutes}
+                  variant={minutes === 30 ? "default" : "outline"}
+                  className="rounded-none"
+                  disabled={grantAccess.isPending}
+                  onClick={() => grant(minutes)}
+                >
+                  {minutes} minutes
+                </Button>
+              ))}
+            </div>
+          </CardContent>
+        </Card>
+      ) : (
+      <>
+        <div className="flex flex-wrap items-center gap-2 border border-border bg-card px-3 py-2 text-sm">
+          <ShieldCheck className="size-4 text-emerald-500" />
+          {access.hasPermanentAccess ? (
+            <span>You already have permanent access as this server&apos;s owner or member.</span>
+          ) : (
+            <span>Temporary access expires {formatDate(access.temporaryAccessExpiresAt!)} ({formatRelative(access.temporaryAccessExpiresAt!)}).</span>
+          )}
+        </div>
+        <Tabs defaultValue={initialTab}>
         <TabsList className="rounded-none">
           <TabsTrigger value="overview" className="rounded-none"><ShieldCheck className="size-4" /> Overview</TabsTrigger>
           <TabsTrigger value="logs" className="rounded-none"><FileText className="size-4" /> Logs</TabsTrigger>
@@ -329,7 +418,9 @@ export default function AdminServerDetailsPage() {
           </div>
           <DevLogEntries serverId={serverId} scope={devLogScope} />
         </TabsContent>
-      </Tabs>
+        </Tabs>
+      </>
+      )}
     </div>
   );
 }

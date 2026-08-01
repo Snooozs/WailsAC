@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 const {
   generateTurnCredentialsMock,
   getLicenseForPermissionMock,
+  getOwnedLicenseMock,
   licenseFindUniqueMock,
   matchesLivePlayerTargetMock,
   publishDownstreamEventMock,
@@ -17,6 +18,7 @@ const {
 } = vi.hoisted(() => ({
   generateTurnCredentialsMock: vi.fn(),
   getLicenseForPermissionMock: vi.fn(),
+  getOwnedLicenseMock: vi.fn(),
   licenseFindUniqueMock: vi.fn(),
   matchesLivePlayerTargetMock: vi.fn(),
   publishDownstreamEventMock: vi.fn(),
@@ -48,6 +50,7 @@ vi.mock("ioredis", () => ({
 }));
 vi.mock("../lib/license-access.js", () => ({
   getLicenseForPermission: getLicenseForPermissionMock,
+  getOwnedLicense: getOwnedLicenseMock,
 }));
 vi.mock("../lib/turn-credentials.js", () => ({
   generateTurnCredentials: generateTurnCredentialsMock,
@@ -106,6 +109,7 @@ describe("live player and stream permissions", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     getLicenseForPermissionMock.mockResolvedValue(null);
+    getOwnedLicenseMock.mockResolvedValue({ id: "license-1" });
     licenseFindUniqueMock.mockResolvedValue({ id: "license-1" });
     matchesLivePlayerTargetMock.mockReturnValue(true);
     publishDownstreamEventRequiredMock.mockResolvedValue(1);
@@ -433,6 +437,28 @@ describe("live player and stream permissions", () => {
       resourceBootId: RESOURCE_BOOT_ID,
       enabled: true,
     });
+  });
+
+  it("requires dashboard access before native-watch can inspect a customer server", async () => {
+    getOwnedLicenseMock.mockResolvedValueOnce(null);
+    const baseUrl = await startServer();
+    const response = await fetch(
+      `${baseUrl}/admin/licenses/license-1/native-watch`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          serverId: 42,
+          playerLicense: "license:player",
+          connectionEpoch: 7,
+          resourceBootId: RESOURCE_BOOT_ID,
+          enabled: true,
+        }),
+      }
+    );
+
+    expect(response.status).toBe(404);
+    expect(publishDownstreamEventRequiredMock).not.toHaveBeenCalled();
   });
 
   it("returns 503 instead of claiming native-watch was dispatched without ingress", async () => {

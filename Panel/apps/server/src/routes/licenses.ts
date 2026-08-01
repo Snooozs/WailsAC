@@ -37,7 +37,7 @@ export const licensesRouter = Router();
 
 licensesRouter.get("/licenses", async (req, res) => {
   const search = typeof req.query.search === "string" ? req.query.search.trim() : "";
-  const baseWhere = req.user!.isAdmin ? {} : await getAccessibleLicenseWhere(req.user!);
+  const baseWhere = await getAccessibleLicenseWhere(req.user!);
   const licenses = await db.license.findMany({
     where: {
       ...baseWhere,
@@ -51,7 +51,7 @@ licensesRouter.get("/licenses", async (req, res) => {
 });
 
 licensesRouter.get("/licenses/server-info", async (req, res) => {
-  const licenseWhere = req.user!.isAdmin ? {} : await getAccessibleLicenseWhere(req.user!);
+  const licenseWhere = await getAccessibleLicenseWhere(req.user!);
   const infos = await db.serverInfo.findMany({
     where: { license: licenseWhere },
     orderBy: { licenseId: "asc" },

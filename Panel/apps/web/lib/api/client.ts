@@ -695,6 +695,34 @@ export async function getAdminLicenses(): Promise<AdminLicense[]> {
   return request("/admin/licenses");
 }
 
+export type TemporaryServerAccessStatus = {
+  licenseId: string;
+  serverName: string;
+  hasPermanentAccess: boolean;
+  hasDashboardAccess: boolean;
+  temporaryAccessExpiresAt: string | null;
+};
+
+export type TemporaryServerAccessMinutes = 15 | 30 | 60;
+
+export async function getTemporaryServerAccess(id: string): Promise<TemporaryServerAccessStatus> {
+  return request(`/admin/licenses/${id}/temporary-access`);
+}
+
+export async function grantTemporaryServerAccess(
+  id: string,
+  minutes: TemporaryServerAccessMinutes,
+): Promise<TemporaryServerAccessStatus> {
+  return request(`/admin/licenses/${id}/temporary-access`, {
+    method: "POST",
+    body: JSON.stringify({ minutes }),
+  });
+}
+
+export async function revokeTemporaryServerAccess(id: string): Promise<void> {
+  return request(`/admin/licenses/${id}/temporary-access`, { method: "DELETE" });
+}
+
 export async function toggleLicenseBan(id: string, banReason?: string): Promise<void> {
   return request(`/admin/licenses/${id}/toggle-ban`, { method: "PATCH", body: JSON.stringify({ banReason }) });
 }

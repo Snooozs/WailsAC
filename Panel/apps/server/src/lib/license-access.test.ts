@@ -13,7 +13,11 @@ const { dbMock } = vi.hoisted(() => ({
 
 vi.mock("@wails/database", () => ({ db: dbMock }));
 
-import { getRealtimeLicenseAccess } from "./license-access.js";
+import {
+  getLicenseForPermission,
+  getOwnedLicense,
+  getRealtimeLicenseAccess,
+} from "./license-access.js";
 
 const member = {
   id: "member-1",
@@ -31,6 +35,7 @@ describe("realtime license access snapshots", () => {
     dbMock.license.findFirst.mockResolvedValue({
       ownerId: "owner-1",
       members: [{ permissions: [] }],
+      temporaryServerAccesses: [],
     });
 
     await expect(getRealtimeLicenseAccess("license-1", member)).resolves.toEqual({
@@ -45,10 +50,12 @@ describe("realtime license access snapshots", () => {
       .mockResolvedValueOnce({
         ownerId: "owner-1",
         members: [{ permissions: ["VIEW_LOGS", "PLAYERS_LOOKUP"] }],
+        temporaryServerAccesses: [],
       })
       .mockResolvedValueOnce({
         ownerId: "owner-1",
         members: [{ permissions: ["PLAYERS_LOOKUP"] }],
+        temporaryServerAccesses: [],
       });
 
     await expect(getRealtimeLicenseAccess("license-1", member)).resolves.toEqual({
@@ -77,6 +84,75 @@ describe("realtime license access snapshots", () => {
       isAdmin: true,
     })).resolves.toBeNull();
     expect(dbMock.license.findUnique).not.toHaveBeenCalled();
+  });
+
+  it("does not give a platform admin global realtime access", async () => {
+    dbMock.user.findUnique.mockResolvedValue({ isAdmin: true, isBanned: false });
+    dbMock.license.findFirst.mockResolvedValue(null);
+
+    await expect(getRealtimeLicenseAccess("license-1", {
+      id: "admin-1",
+      username: "admin",
+      email: "admin@example.test",
+      isAdmin: true,
+    })).resolves.toBeNull();
+
+    expect(dbMock.license.findUnique).not.toHaveBeenCalled();
+    expect(dbMock.license.findFirst).toHaveBeenCalledWith(expect.objectContaining({
+      where: expect.objectContaining({ id: "license-1", OR: expect.any(Array) }),
+    }));
+  });
+
+  it("grants full realtime access only while an admin access window is active", async () => {
+    dbMock.user.findUnique.mockResolvedValue({ isAdmin: true, isBanned: false });
+    dbMock.license.findFirst.mockResolvedValue({
+      ownerId: "owner-1",
+      members: [],
+      temporaryServerAccesses: [{ id: "temporary-1" }],
+    });
+
+    await expect(getRealtimeLicenseAccess("license-1", {
+      id: "admin-1",
+      username: "admin",
+      email: "admin@example.test",
+      isAdmin: true,
+    })).resolves.toEqual({
+      fullAccess: true,
+      permissions: [],
+      canSeeReason: true,
+    });
+  });
+
+  it("scopes ordinary license reads even for platform admins", async () => {
+    dbMock.license.findFirst.mockResolvedValue(null);
+    const admin = {
+      id: "admin-1",
+      username: "admin",
+      email: "admin@example.test",
+      isAdmin: true,
+    } as never;
+
+    await expect(getOwnedLicense("license-1", admin)).resolves.toBeNull();
+    expect(dbMock.license.findUnique).not.toHaveBeenCalled();
+    expect(dbMock.license.findFirst).toHaveBeenCalledWith(expect.objectContaining({
+      where: expect.objectContaining({ id: "license-1", OR: expect.any(Array) }),
+    }));
+  });
+
+  it("requires an active temporary row for admin permission routes", async () => {
+    dbMock.license.findFirst.mockResolvedValue({
+      ownerId: "owner-1",
+      members: [],
+      temporaryServerAccesses: [],
+    });
+    const admin = {
+      id: "admin-1",
+      username: "admin",
+      email: "admin@example.test",
+      isAdmin: true,
+    } as never;
+
+    await expect(getLicenseForPermission("license-1", admin, "VIEW_LOGS")).resolves.toBeNull();
   });
 
   it("fails closed for a banned account before resolving license access", async () => {
