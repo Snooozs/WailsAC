@@ -3,7 +3,6 @@ import { APIError } from "better-auth/api";
 import { prismaAdapter } from "better-auth/adapters/prisma";
 import { twoFactor } from "better-auth/plugins";
 import { db } from "@wails/database";
-import { hashPassword, verifyPassword } from "@wails/crypto";
 import { getTrustedWebOrigins } from "./lib/trusted-origins.js";
 
 const trustedOrigins = getTrustedWebOrigins();
@@ -28,25 +27,17 @@ export function stripPrivilegedAuthUserUpdate<T extends Record<string, unknown>>
   return safe;
 }
 
-function discordUsername(profile: { id: string; username?: string | null; global_name?: string | null }): string {
-  const base = (profile.username ?? profile.global_name ?? "discord-user")
-    .toLowerCase()
-    .replace(/[^a-z0-9_-]/g, "-")
-    .replace(/-+/g, "-")
-    .replace(/^-|-$/g, "")
-    .slice(0, 20) || "discord-user";
-  return `${base}-${profile.id.slice(-6)}`.slice(0, 32);
+export function discordUsername(profile: { username?: string | null }): string {
+  const username = profile.username?.trim().toLowerCase();
+  if (!username) throw new Error("discord_username_missing");
+  return username.slice(0, 32);
 }
 
 export const auth = betterAuth({
   database: prismaAdapter(db, { provider: "postgresql" }),
   trustedOrigins,
   emailAndPassword: {
-    enabled: true,
-    password: {
-      hash: hashPassword,
-      verify: ({ hash, password }) => verifyPassword(password, hash),
-    },
+    enabled: false,
   },
   socialProviders: discordClientId && discordClientSecret ? {
     discord: {

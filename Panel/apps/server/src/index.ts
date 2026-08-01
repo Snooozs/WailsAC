@@ -32,7 +32,6 @@ import { adminRouter } from "./routes/admin.js";
 import { devlogsRouter } from "./routes/devlogs.js";
 import { redeemRouter } from "./routes/redeem.js";
 import { paymentsRouter, handleHeleketWebhook } from "./routes/payments.js";
-import { legacyAuthRouter } from "./routes/legacy-auth.js";
 
 const PORT = Number(process.env.PORT ?? 3001);
 const TRUSTED_PROXY_SUBNET = process.env.TRUSTED_PROXY_SUBNET;
@@ -46,10 +45,6 @@ if (TRUSTED_PROXY_SUBNET) {
 }
 
 app.use(cors({ origin: getTrustedWebOrigins(), credentials: true, maxAge: 600 }));
-
-// Keep JSON parsing scoped so the better-auth handler below still receives its raw body.
-app.use("/api/auth/legacy-key", requireTrustedOrigin, express.json(), legacyAuthRouter);
-app.use("/api/auth/account-key", requireTrustedOrigin, express.json(), legacyAuthRouter);
 
 // better-auth needs the raw (un-parsed) request body — mount before express.json().
 app.all("/api/auth/*splat", toNodeHandler(auth));

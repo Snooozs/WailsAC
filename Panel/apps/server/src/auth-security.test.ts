@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { parseUserInput } from "better-auth/db";
 import {
   auth,
+  discordUsername,
   privilegedUserAdditionalFields,
   stripPrivilegedAuthUserUpdate,
 } from "./auth.js";
@@ -27,5 +28,27 @@ describe("Better Auth privileged user fields", () => {
     }, "update")).toThrow(/isAdmin is not allowed to be set/);
     expect(parseUserInput(auth.options, { username: "normal-user" }, "update"))
       .toEqual({ username: "normal-user" });
+  });
+
+  it("exposes Discord as the only sign-in method", () => {
+    expect(auth.options.emailAndPassword?.enabled).toBe(false);
+  });
+
+  it.each(["sign-in/email", "sign-up/email"])("rejects %s", async (path) => {
+    const response = await auth.handler(new Request(`http://localhost/api/auth/${path}`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        email: "key-user@example.invalid",
+        password: "not-a-real-password",
+        name: "Key User",
+      }),
+    }));
+    expect(response.status).toBe(400);
+  });
+
+  it("uses the Discord handle without appending numeric account data", () => {
+    expect(discordUsername({ username: "Snoozs_" })).toBe("snoozs_");
+    expect(discordUsername({ username: "name.with.dots" })).toBe("name.with.dots");
   });
 });

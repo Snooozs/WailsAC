@@ -7,4 +7,4 @@ export const authClient = createAuthClient({
   plugins: [twoFactorClient(), inferAdditionalFields<typeof auth>()],
 });
 
-export const { useSession, signIn, signUp, signOut } = authClient;
+export const { useSession, signIn, signOut } = authClient;
