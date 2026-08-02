@@ -336,6 +336,128 @@ describe("license settings authorization", () => {
     expect(publishLicensePolicySnapshotMock).not.toHaveBeenCalled();
   });
 
+  it("accepts an offline IP repin and still publishes a simultaneous policy change", async () => {
+    getLicenseForOwnerOrPlatformAdminMock.mockResolvedValue({
+      id: "license-1",
+      ownerId: "owner-1",
+    });
+    updateLicenseWithPolicyRevisionMock.mockResolvedValue({
+      id: "license-1",
+      licenseKey: "WAILS-TEST-KEY",
+      serverName: "Wails Test",
+      serverIp: "198.51.100.20",
+      bannerUrl: null,
+      appealDiscordUrl: null,
+      licenseType: "BASIC",
+      expiresAt: null,
+      isBanned: false,
+      banReason: null,
+      gameplayProofEnabled: false,
+      policyRevision: 1,
+      createdAt: new Date("2026-08-01T00:00:00.000Z"),
+    });
+    publishDownstreamEventRequiredMock.mockRejectedValue(
+      new Error("no_active_downstream_owner:license-1")
+    );
+
+    const app = express();
+    app.use(express.json());
+    app.use((req, _res, next) => {
+      req.user = {
+        id: "owner-1",
+        username: "owner",
+        email: "owner@example.test",
+        isAdmin: false,
+      };
+      next();
+    });
+    app.use(licensesRouter);
+
+    await new Promise<void>((resolve, reject) => {
+      httpServer = app.listen(0, "127.0.0.1", (error?: Error) => {
+        if (error) reject(error);
+        else resolve();
+      });
+    });
+    const address = httpServer!.address();
+    if (!address || typeof address === "string") throw new Error("missing_test_address");
+
+    const response = await fetch(
+      `http://127.0.0.1:${address.port}/licenses/license-1`,
+      {
+        method: "PATCH",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ serverIp: "198.51.100.20", gameplayProofEnabled: false }),
+      }
+    );
+
+    expect(response.status).toBe(200);
+    await expect(response.json()).resolves.toEqual(
+      expect.objectContaining({ serverIp: "198.51.100.20" })
+    );
+    expect(publishDownstreamEventRequiredMock).toHaveBeenCalledWith(
+      "license-1",
+      { type: "session:invalidate", reason: "server_ip_changed" }
+    );
+    expect(publishLicensePolicySnapshotMock).toHaveBeenCalledOnce();
+  });
+
+  it("retries required invalidation when the submitted IP already equals the committed pin", async () => {
+    getLicenseForOwnerOrPlatformAdminMock.mockResolvedValue({
+      id: "license-1",
+      ownerId: "owner-1",
+    });
+    updateLicenseWithPolicyRevisionMock.mockResolvedValue({
+      id: "license-1",
+      ownerId: "owner-1",
+      serverIp: "203.0.113.10",
+      policyRevision: 1,
+    });
+    publishDownstreamEventRequiredMock.mockRejectedValue(
+      new Error("downstream_delivery_timeout:license-1")
+    );
+
+    const app = express();
+    app.use(express.json());
+    app.use((req, _res, next) => {
+      req.user = {
+        id: "owner-1",
+        username: "owner",
+        email: "owner@example.test",
+        isAdmin: false,
+      };
+      next();
+    });
+    app.use(licensesRouter);
+
+    await new Promise<void>((resolve, reject) => {
+      httpServer = app.listen(0, "127.0.0.1", (error?: Error) => {
+        if (error) reject(error);
+        else resolve();
+      });
+    });
+    const address = httpServer!.address();
+    if (!address || typeof address === "string") throw new Error("missing_test_address");
+
+    const response = await fetch(
+      `http://127.0.0.1:${address.port}/licenses/license-1`,
+      {
+        method: "PATCH",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ serverIp: "203.0.113.10" }),
+      }
+    );
+
+    expect(response.status).toBe(503);
+    await expect(response.json()).resolves.toEqual({
+      error: "session_invalidation_failed",
+    });
+    expect(publishDownstreamEventRequiredMock).toHaveBeenCalledWith(
+      "license-1",
+      { type: "session:invalidate", reason: "server_ip_changed" }
+    );
+  });
+
   it("saves legacy toggles and their lists as one compatible policy revision", async () => {
     const settings = defaultLicenseSettings();
     const legacyPolicy = defaultLegacyDetectionPolicy();

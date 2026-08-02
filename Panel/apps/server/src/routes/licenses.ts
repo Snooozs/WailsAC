@@ -159,6 +159,11 @@ const settingsSchema = z.object({
   gameplayProofEnabled: z.boolean().optional(),
 });
 
+function isMissingActiveDownstreamOwner(error: unknown, licenseId: string): boolean {
+  return error instanceof Error
+    && error.message === `no_active_downstream_owner:${licenseId}`;
+}
+
 licensesRouter.patch("/licenses/:id", async (req, res) => {
   const license = await getLicenseForPermission(req.params.id, req.user!, "CONFIGURATION");
   if (!license) return res.status(404).json({ error: "not_found" });
@@ -176,8 +181,10 @@ licensesRouter.patch("/licenses/:id", async (req, res) => {
   }
 
   const nextServerIp = parsed.data.serverIp !== undefined ? parsed.data.serverIp || null : undefined;
-  const ipChanged = nextServerIp !== undefined && nextServerIp !== license.serverIp;
-  const previousIpSessionNeedsInvalidation = license.serverIp !== null && ipChanged;
+  // Re-attempt invalidation when a submitted pin already equals the committed value. A previous
+  // request can commit the DB change and then fail delivery; treating the retry as a no-op would
+  // let that real delivery failure be bypassed by clicking Save twice.
+  const previousIpSessionNeedsInvalidation = license.serverIp !== null && nextServerIp !== undefined;
 
   try {
     if (nextServerIp) {
@@ -225,11 +232,16 @@ licensesRouter.patch("/licenses/:id", async (req, res) => {
           reason: "server_ip_changed",
         });
       } catch (error) {
-        // The DB pin is already authoritative and ingress revalidates it independently every
-        // 15 seconds. Still report that immediate revocation was not delivered; silently
-        // returning success here would overstate the trust-boundary change.
-        console.error(`Failed to invalidate active session for ${license.id}`, error);
-        return res.status(503).json({ error: "session_invalidation_failed" });
+        // An offline server has no stale socket to revoke. That is the successful terminal state,
+        // not a delivery failure: the DB pin is already authoritative and a future connection is
+        // authenticated against the new IP. Active-owner delivery failures still fail closed.
+        if (!isMissingActiveDownstreamOwner(error, license.id)) {
+          // The DB pin is already authoritative and ingress revalidates it independently every
+          // 15 seconds. Still report that immediate revocation was not delivered; silently
+          // returning success here would overstate the trust-boundary change.
+          console.error(`Failed to invalidate active session for ${license.id}`, error);
+          return res.status(503).json({ error: "session_invalidation_failed" });
+        }
       }
     }
     if (policyChanged) {
