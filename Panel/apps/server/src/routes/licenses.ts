@@ -339,6 +339,57 @@ const configurationSchema = z
     { message: "unknown_detection" }
   );
 
+const policyUpdateSchema = z.object({
+  configuration: configurationSchema,
+  settings: settingsSchemaV2,
+}).strict();
+
+/** Configuration toggles and their editable legacy lists form one policy. Saving them through
+ * one route prevents a valid final state from being rejected because one of the two older,
+ * separate endpoints observed an invalid intermediate state. */
+licensesRouter.patch("/licenses/:id/policy", async (req, res) => {
+  const license = await getLicenseForPermission(req.params.id, req.user!, "CONFIGURATION");
+  if (!license) return res.status(404).json({ error: "not_found" });
+
+  const parsed = policyUpdateSchema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: "invalid_body", details: parsed.error.flatten() });
+  }
+
+  const configuration = withLicenseConfigurationDefaults(parsed.data.configuration);
+  const settings = withLicenseSettingsDefaults(parsed.data.settings as LicenseSettings);
+  const compatibilityErrors = legacyDetectionPolicyCompatibilityErrors(
+    configuration,
+    settings.LegacyDetectionPolicy as LegacyDetectionPolicy
+  );
+  if (compatibilityErrors.length > 0) {
+    return res.status(400).json({
+      error: "legacy_policy_incompatible",
+      details: compatibilityErrors,
+    });
+  }
+
+  const updated = await updateLicenseWithPolicyRevision(
+    license.id,
+    { configuration, settings },
+    true
+  );
+  invalidateLicenseWebhookCache(license.id);
+  try {
+    await publishLicensePolicySnapshot(updated);
+  } catch (error) {
+    console.error(`Failed to publish policy revision ${updated.policyRevision} for ${license.id}`, error);
+    return res.status(503).json({
+      error: "policy_publish_failed",
+      policyRevision: updated.policyRevision,
+    });
+  }
+  res.json({
+    configuration: withLicenseConfigurationDefaults(updated.configuration as LicenseConfiguration),
+    settings: withLicenseSettingsDefaults((updated.settings ?? {}) as LicenseSettings),
+  });
+});
+
 licensesRouter.patch("/licenses/:id/configuration", async (req, res) => {
   const license = await getLicenseForPermission(req.params.id, req.user!, "CONFIGURATION");
   if (!license) return res.status(404).json({ error: "not_found" });

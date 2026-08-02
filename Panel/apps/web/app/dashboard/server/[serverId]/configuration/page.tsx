@@ -42,17 +42,17 @@ import {
   useConfiguration,
   useLicense,
   useLicenseSettings,
-  useUpdateConfiguration,
   useUpdateLicenseSettings,
-  useUpdateLicenseSettingsFields,
+  useUpdatePolicy,
 } from "@/lib/queries";
 import {
   BETA_DETECTION_TYPES,
   DEFAULT_LEGACY_DETECTION_POLICY,
   DEFAULT_LICENSE_CONFIGURATION,
   DETECTION_GROUPS,
+  disableLegacyDetectionsWithEmptyLists,
+  LEGACY_LIST_REQUIREMENTS,
   LEGACY_POLICY_GROUPS,
-  legacyDetectionPolicyCompatibilityErrors,
   type LegacyDetectionPolicy,
   type LicenseConfiguration,
   type LicenseSettings,
@@ -252,9 +252,8 @@ export default function ConfigurationPage() {
   const { data: configuration, isLoading: configurationLoading } = useConfiguration(params.serverId);
   const { data: license, isLoading: licenseLoading } = useLicense(params.serverId);
   const { data: settings, isLoading: settingsLoading } = useLicenseSettings(params.serverId);
-  const updateConfiguration = useUpdateConfiguration(params.serverId);
   const updateSettings = useUpdateLicenseSettings(params.serverId);
-  const updateSettingsFields = useUpdateLicenseSettingsFields(params.serverId);
+  const updatePolicy = useUpdatePolicy(params.serverId);
   const [activeTab, setActiveTab] = useState("main");
   const [searchQuery, setSearchQuery] = useState("");
   const [serverName, setServerName] = useState<string | null>(null);
@@ -269,7 +268,7 @@ export default function ConfigurationPage() {
   const [legacyPolicyDraft, setLegacyPolicyDraft] = useState<Partial<LegacyDetectionPolicy>>({});
 
   const draftValues = draft.licenseId === params.serverId ? draft.values : {};
-  const state = { ...(configuration ? withDefaults(configuration) : {}), ...draftValues };
+  const rawState = { ...(configuration ? withDefaults(configuration) : {}), ...draftValues };
   const mergedSettings = { ...(settings ?? {}), ...settingsDraft };
   const storedLegacyPolicy = settings?.LegacyDetectionPolicy as LegacyDetectionPolicy | undefined;
   const legacyPolicy = {
@@ -277,14 +276,17 @@ export default function ConfigurationPage() {
     ...(storedLegacyPolicy ?? {}),
     ...legacyPolicyDraft,
   } as LegacyDetectionPolicy;
-  const legacyCompatibilityErrors = legacyDetectionPolicyCompatibilityErrors(state, legacyPolicy);
+  const legacyRepair = disableLegacyDetectionsWithEmptyLists(rawState, legacyPolicy);
+  const state = legacyRepair.configuration as LicenseConfiguration;
   const isLoading = configurationLoading || licenseLoading || settingsLoading;
-  const isSaving = updateConfiguration.isPending || updateSettings.isPending || updateSettingsFields.isPending;
+  const isSaving = updateSettings.isPending || updatePolicy.isPending;
   const hasServerChanges = serverName !== null || serverIp !== null || appealDiscordUrl !== null || gameplayProofEnabled !== null;
-  const hasPendingChanges = hasServerChanges
-    || Object.keys(draftValues).length > 0
+  const hasPolicyChanges = Object.keys(draftValues).length > 0
     || Object.keys(settingsDraft).length > 0
-    || Object.keys(legacyPolicyDraft).length > 0;
+    || Object.keys(legacyPolicyDraft).length > 0
+    || legacyRepair.disabled.length > 0;
+  const hasPendingChanges = hasServerChanges
+    || hasPolicyChanges;
 
   const setSetting = (key: string, type: string, value: string | boolean) => {
     let next: unknown = value;
@@ -313,6 +315,15 @@ export default function ConfigurationPage() {
   };
 
   const setDetection = (item: string, checked: boolean) => {
+    const requiredList = LEGACY_LIST_REQUIREMENTS.find(([toggle]) => toggle === item)?.[1];
+    if (checked && state.LegacyDetectionSuite === true && requiredList) {
+      const entries = legacyPolicy[requiredList];
+      if (!Array.isArray(entries) || entries.length === 0) {
+        toast.error(`${humanize(item)} needs at least one entry in ${humanize(requiredList)}.`);
+        setActiveTab("legacy");
+        return;
+      }
+    }
     setDraft((current) => ({
       licenseId: params.serverId,
       values: {
@@ -333,7 +344,7 @@ export default function ConfigurationPage() {
   };
 
   const saveChanges = async () => {
-    if (legacyCompatibilityErrors.length > 0) return;
+    if (isLoading) return;
     try {
       if (hasServerChanges) {
         await updateSettings.mutateAsync({
@@ -343,17 +354,19 @@ export default function ConfigurationPage() {
           gameplayProofEnabled: gameplayProofEnabled ?? undefined,
         });
       }
-      if (Object.keys(settingsDraft).length > 0 || Object.keys(legacyPolicyDraft).length > 0) {
-        await updateSettingsFields.mutateAsync({
-          ...mergedSettings,
-          LegacyDetectionPolicy: legacyPolicy,
-        } as LicenseSettings);
-      }
-      if (Object.keys(draftValues).length > 0) {
-        await updateConfiguration.mutateAsync(state);
+      if (hasPolicyChanges) {
+        await updatePolicy.mutateAsync({
+          configuration: state,
+          settings: {
+            ...mergedSettings,
+            LegacyDetectionPolicy: legacyPolicy,
+          } as LicenseSettings,
+        });
       }
       cancelChanges();
-      toast.success("Configuration saved");
+      toast.success("Configuration saved", legacyRepair.disabled.length > 0 ? {
+        description: `${legacyRepair.disabled.length} empty-list legacy detection${legacyRepair.disabled.length === 1 ? " was" : "s were"} switched off safely.`,
+      } : undefined);
     } catch {
       toast.error("Could not save configuration");
     }
@@ -518,18 +531,18 @@ export default function ConfigurationPage() {
         <div className="flex items-center gap-3 border-l-[3px] border-l-yellow-500 bg-card p-3 ring-1 ring-foreground/10">
           <AlertTriangle className="size-4 text-yellow-500" />
           <p className="flex-1 text-sm">You have unsaved configuration changes.</p>
-          <Button size="sm" disabled={isSaving || legacyCompatibilityErrors.length > 0} onClick={saveChanges}>
+          <Button size="sm" disabled={isSaving || isLoading} onClick={saveChanges}>
             {isSaving ? <Loader2 className="size-4 animate-spin" /> : <Check className="size-4" />}
             Save
           </Button>
         </div>
       ) : null}
 
-      {legacyCompatibilityErrors.length > 0 ? (
-        <div className="flex items-start gap-3 border border-destructive/60 bg-destructive/10 p-3 text-sm text-destructive">
+      {legacyRepair.disabled.length > 0 ? (
+        <div className="flex items-start gap-3 border border-yellow-500/60 bg-yellow-500/10 p-3 text-sm text-yellow-200">
           <AlertTriangle className="mt-0.5 size-4 shrink-0" />
           <p>
-            Legacy rollout cannot be saved: every enabled blacklist or whitelist needs at least one entry. {legacyCompatibilityErrors.join(", ")}
+            {legacyRepair.disabled.length} legacy detection{legacyRepair.disabled.length === 1 ? "" : "s"} use empty lists and will be saved as disabled: {legacyRepair.disabled.map(({ toggle }) => humanize(toggle)).join(", ")}. Add entries under Legacy policy before enabling them.
           </p>
         </div>
       ) : null}
@@ -550,7 +563,7 @@ export default function ConfigurationPage() {
               <X className="size-4" />
               Cancel changes
             </Button>
-            <Button size="sm" disabled={!hasPendingChanges || isSaving || legacyCompatibilityErrors.length > 0} onClick={saveChanges}>
+            <Button size="sm" disabled={!hasPendingChanges || isSaving || isLoading} onClick={saveChanges}>
               {isSaving ? <Loader2 className="size-4 animate-spin" /> : <Check className="size-4" />}
               Save changes
             </Button>

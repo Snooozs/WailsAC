@@ -87,6 +87,20 @@ export function useUpdateLicenseSettingsFields(licenseId: string) {
   });
 }
 
+export function useUpdatePolicy(licenseId: string) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (policy: {
+      configuration: LicenseConfiguration;
+      settings: import("@/lib/types").LicenseSettings;
+    }) => api.updatePolicy(licenseId, policy),
+    onSuccess: (policy) => {
+      queryClient.setQueryData(["configuration", licenseId], policy.configuration);
+      queryClient.setQueryData(["license-settings", licenseId], policy.settings);
+    },
+  });
+}
+
 export function usePlayers(licenseId: string, search?: string) {
   return useQuery({
     queryKey: ["players", licenseId, search ?? ""],

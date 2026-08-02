@@ -181,6 +181,16 @@ export async function updateServerConfigurationSettings(
   });
 }
 
+export async function updatePolicy(
+  licenseId: string,
+  policy: { configuration: LicenseConfiguration; settings: LicenseSettings }
+): Promise<{ configuration: LicenseConfiguration; settings: LicenseSettings }> {
+  return request(`/licenses/${licenseId}/policy`, {
+    method: "PATCH",
+    body: JSON.stringify(policy),
+  });
+}
+
 // ---------------------------------------------------------------------------
 // Players
 // ---------------------------------------------------------------------------

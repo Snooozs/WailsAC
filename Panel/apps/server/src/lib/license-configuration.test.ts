@@ -1,7 +1,9 @@
 import { describe, expect, it } from "vitest";
 import {
   defaultLegacyDetectionPolicy,
+  disableLegacyDetectionsWithEmptyLists,
   isLegacyDetectionPolicy,
+  legacyDetectionPolicyCompatibilityIssues,
   legacyDetectionPolicyCompatibilityErrors,
   toRuntimeLicenseSettings,
 } from "@wails/types";
@@ -87,6 +89,34 @@ describe("license settings", () => {
       "VehicleWhitelist_requires_WhiteListedVehicles",
       "PedBlacklist_requires_BlackListedPeds",
     ]);
+    expect(
+      legacyDetectionPolicyCompatibilityIssues(
+        { LegacyDetectionSuite: true, VehicleWhitelist: true, PedBlacklist: true },
+        policy
+      )
+    ).toEqual([
+      { toggle: "VehicleWhitelist", listKey: "WhiteListedVehicles" },
+      { toggle: "PedBlacklist", listKey: "BlackListedPeds" },
+    ]);
+
+    const repaired = disableLegacyDetectionsWithEmptyLists(
+      {
+        LegacyDetectionSuite: true,
+        VehicleWhitelist: true,
+        PedBlacklist: true,
+        Teleport: true,
+      },
+      policy
+    );
+    expect(repaired.configuration).toMatchObject({
+      LegacyDetectionSuite: true,
+      VehicleWhitelist: false,
+      PedBlacklist: false,
+      Teleport: true,
+    });
+    expect(
+      legacyDetectionPolicyCompatibilityErrors(repaired.configuration, policy)
+    ).toEqual([]);
     expect(
       legacyDetectionPolicyCompatibilityErrors(
         { LegacyDetectionSuite: false, VehicleWhitelist: true },

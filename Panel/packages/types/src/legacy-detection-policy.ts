@@ -182,7 +182,7 @@ export function toLegacyDetectionPolicy(settings: unknown): LegacyDetectionPolic
   } as LegacyDetectionPolicy : defaultLegacyDetectionPolicy();
 }
 
-const LEGACY_LIST_REQUIREMENTS = [
+export const LEGACY_LIST_REQUIREMENTS = [
   ["WeaponBlacklist", "BlackListedWeapons"],
   ["ProjectileWhitelist", "WhiteListedProjectiles"],
   ["VehicleBlacklist", "BlackListedVehicles"],
@@ -195,6 +195,44 @@ const LEGACY_LIST_REQUIREMENTS = [
   ["ParticleWhitelist", "WhiteListedParticles"],
 ] as const satisfies ReadonlyArray<readonly [string, keyof LegacyDetectionPolicy]>;
 
+export type LegacyDetectionPolicyCompatibilityIssue = {
+  toggle: (typeof LEGACY_LIST_REQUIREMENTS)[number][0];
+  listKey: (typeof LEGACY_LIST_REQUIREMENTS)[number][1];
+};
+
+export function legacyDetectionPolicyCompatibilityIssues(
+  configuration: Record<string, boolean>,
+  policy: LegacyDetectionPolicy,
+): LegacyDetectionPolicyCompatibilityIssue[] {
+  if (configuration.LegacyDetectionSuite !== true) return [];
+  const issues: LegacyDetectionPolicyCompatibilityIssue[] = [];
+  for (const [toggle, listKey] of LEGACY_LIST_REQUIREMENTS) {
+    const values = policy[listKey];
+    if (configuration[toggle] === true && (!Array.isArray(values) || values.length === 0)) {
+      issues.push({ toggle, listKey });
+    }
+  }
+  return issues;
+}
+
+/** Returns a safe snapshot without inventing blacklist/allowlist entries. This is used by the
+ * dashboard to repair older or unfinished drafts: only the list-dependent legacy switches are
+ * disarmed, while stable detections and the legacy rollout master keep their selected state. */
+export function disableLegacyDetectionsWithEmptyLists(
+  configuration: Record<string, boolean>,
+  policy: LegacyDetectionPolicy,
+): { configuration: Record<string, boolean>; disabled: LegacyDetectionPolicyCompatibilityIssue[] } {
+  const disabled = legacyDetectionPolicyCompatibilityIssues(configuration, policy);
+  if (disabled.length === 0) return { configuration, disabled };
+  return {
+    configuration: {
+      ...configuration,
+      ...Object.fromEntries(disabled.map(({ toggle }) => [toggle, false])),
+    },
+    disabled,
+  };
+}
+
 /**
  * Validates the semantic relationship between legacy toggles and their editable lists. An empty
  * allowlist would reject every matching game event, while an empty blacklist would only create a
@@ -204,15 +242,6 @@ export function legacyDetectionPolicyCompatibilityErrors(
   configuration: Record<string, boolean>,
   policy: LegacyDetectionPolicy,
 ): string[] {
-  if (configuration.LegacyDetectionSuite !== true) return [];
-  const errors: string[] = [];
-  for (const [toggle, listKey] of LEGACY_LIST_REQUIREMENTS) {
-    if (configuration[toggle] === true) {
-      const values = policy[listKey];
-      if (!Array.isArray(values) || values.length === 0) {
-        errors.push(`${toggle}_requires_${listKey}`);
-      }
-    }
-  }
-  return errors;
+  return legacyDetectionPolicyCompatibilityIssues(configuration, policy)
+    .map(({ toggle, listKey }) => `${toggle}_requires_${listKey}`);
 }

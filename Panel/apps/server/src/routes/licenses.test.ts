@@ -1,6 +1,7 @@
 import type { Server } from "node:http";
 import express from "express";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { defaultLegacyDetectionPolicy } from "@wails/types";
 
 const {
   getLicenseForPermissionMock,
@@ -47,6 +48,11 @@ vi.mock("../realtime/hub.js", () => ({
 }));
 
 import { licensesRouter } from "./licenses.js";
+import {
+  defaultLicenseSettings,
+  withLicenseConfigurationDefaults,
+  withLicenseSettingsDefaults,
+} from "../lib/license-configuration.js";
 
 let httpServer: Server | null = null;
 
@@ -325,6 +331,118 @@ describe("license settings authorization", () => {
       "license-1",
       { type: "session:invalidate", reason: "server_ip_changed" }
     );
+    expect(publishLicensePolicySnapshotMock).not.toHaveBeenCalled();
+  });
+
+  it("saves legacy toggles and their lists as one compatible policy revision", async () => {
+    const settings = defaultLicenseSettings();
+    const legacyPolicy = defaultLegacyDetectionPolicy();
+    legacyPolicy.WhiteListedVehicles = ["sultan"];
+    settings.LegacyDetectionPolicy = legacyPolicy;
+    const configuration = withLicenseConfigurationDefaults({
+      LegacyDetectionSuite: true,
+      VehicleWhitelist: true,
+    });
+    const normalizedSettings = withLicenseSettingsDefaults(settings);
+    updateLicenseWithPolicyRevisionMock.mockResolvedValue({
+      id: "license-1",
+      policyRevision: 4,
+      configuration,
+      settings: normalizedSettings,
+    });
+    publishLicensePolicySnapshotMock.mockResolvedValue(1);
+
+    const app = express();
+    app.use(express.json());
+    app.use((req, _res, next) => {
+      req.user = {
+        id: "owner-1",
+        username: "owner",
+        email: "owner@example.test",
+        isAdmin: false,
+      };
+      next();
+    });
+    app.use(licensesRouter);
+    await new Promise<void>((resolve, reject) => {
+      httpServer = app.listen(0, "127.0.0.1", (error?: Error) => {
+        if (error) reject(error);
+        else resolve();
+      });
+    });
+    const address = httpServer!.address();
+    if (!address || typeof address === "string") throw new Error("missing_test_address");
+
+    const response = await fetch(
+      `http://127.0.0.1:${address.port}/licenses/license-1/policy`,
+      {
+        method: "PATCH",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ configuration, settings }),
+      }
+    );
+
+    expect(response.status).toBe(200);
+    await expect(response.json()).resolves.toMatchObject({
+      configuration: {
+        LegacyDetectionSuite: true,
+        VehicleWhitelist: true,
+      },
+      settings: {
+        LegacyDetectionPolicy: { WhiteListedVehicles: ["sultan"] },
+      },
+    });
+    expect(updateLicenseWithPolicyRevisionMock).toHaveBeenCalledWith(
+      "license-1",
+      { configuration, settings: normalizedSettings },
+      true
+    );
+    expect(publishLicensePolicySnapshotMock).toHaveBeenCalledOnce();
+  });
+
+  it("rejects an atomic policy snapshot that arms an empty legacy list", async () => {
+    const settings = defaultLicenseSettings();
+    const configuration = withLicenseConfigurationDefaults({
+      LegacyDetectionSuite: true,
+      VehicleWhitelist: true,
+    });
+
+    const app = express();
+    app.use(express.json());
+    app.use((req, _res, next) => {
+      req.user = {
+        id: "owner-1",
+        username: "owner",
+        email: "owner@example.test",
+        isAdmin: false,
+      };
+      next();
+    });
+    app.use(licensesRouter);
+    await new Promise<void>((resolve, reject) => {
+      httpServer = app.listen(0, "127.0.0.1", (error?: Error) => {
+        if (error) reject(error);
+        else resolve();
+      });
+    });
+    const address = httpServer!.address();
+    if (!address || typeof address === "string") throw new Error("missing_test_address");
+
+    const response = await fetch(
+      `http://127.0.0.1:${address.port}/licenses/license-1/policy`,
+      {
+        method: "PATCH",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ configuration, settings }),
+      }
+    );
+
+    expect(response.status).toBe(400);
+    await expect(response.json()).resolves.toEqual({
+      error: "legacy_policy_incompatible",
+      details: ["VehicleWhitelist_requires_WhiteListedVehicles"],
+    });
+    expect(updateLicenseWithPolicyRevisionMock).not.toHaveBeenCalled();
     expect(publishLicensePolicySnapshotMock).not.toHaveBeenCalled();
   });
 });
