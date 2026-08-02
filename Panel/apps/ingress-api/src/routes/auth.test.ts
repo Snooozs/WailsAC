@@ -68,7 +68,7 @@ beforeEach(() => {
 });
 
 describe("HTTP installation authentication", () => {
-  it("issues only a bound one-time bootstrap token after a valid Ed25519 challenge proof", async () => {
+  it("automatically enrolls the first Ed25519 identity and issues only a bound one-time token", async () => {
     const { privateKey, publicKey } = generateKeyPairSync("ed25519");
     const publicDer = publicKey.export({ format: "der", type: "spki" });
     const publicKeyBase64 = publicDer.toString("base64");
@@ -79,13 +79,19 @@ describe("HTTP installation authentication", () => {
       serverName: "Stored name",
       isBanned: false,
       expiresAt: null,
-      installationPublicKey: publicKeyBase64,
-      installationKeyId: keyId,
-      installationEnrolledAt: new Date("2026-08-01T00:00:00.000Z"),
+      installationPublicKey: null as string | null,
+      installationKeyId: null as string | null,
+      installationEnrolledAt: null as Date | null,
       installationEnrollmentExpiresAt: null as Date | null,
       installationRotationPending: false,
     };
     dbMock.license.findUnique.mockImplementation(async () => license);
+    dbMock.license.updateMany.mockImplementation(async ({ data }: {
+      data: Partial<typeof license>;
+    }) => {
+      Object.assign(license, data);
+      return { count: 1 };
+    });
     dbMock.version.findMany.mockResolvedValue([{ version: "0.2.2" }]);
     const app = express();
     app.use(authRouter);
@@ -146,6 +152,18 @@ describe("HTTP installation authentication", () => {
     expect(authBody).not.toHaveProperty("configuration");
     expect(authBody).not.toHaveProperty("settings");
     expect(authBody).not.toHaveProperty("licenseKey");
+    expect(dbMock.license.updateMany).toHaveBeenCalledWith(expect.objectContaining({
+      where: expect.objectContaining({
+        installationKeyId: null,
+        installationPublicKey: null,
+        installationRotationPending: false,
+      }),
+      data: expect.objectContaining({
+        installationKeyId: keyId,
+        installationPublicKey: publicKeyBase64,
+        installationRotationPending: false,
+      }),
+    }));
     expect(issuedSessions).toEqual([
       expect.objectContaining({
         licenseId: "license-1",
@@ -175,7 +193,7 @@ describe("HTTP installation authentication", () => {
       installationPublicKey: null,
       installationKeyId: null,
       installationEnrolledAt: null,
-      installationEnrollmentExpiresAt: new Date(Date.now() + 5 * 60_000),
+      installationEnrollmentExpiresAt: null,
       installationRotationPending: false,
       policyRevision: 7,
       configuration: {},
@@ -222,15 +240,15 @@ describe("HTTP installation authentication", () => {
     ]);
   });
 
-  it("rejects legacy bootstrap without both an open enrollment and a newer signed release", async () => {
+  it("rejects legacy bootstrap without a newer release or after an identity is enrolled", async () => {
     const license = {
       id: "license-legacy",
       serverIp: "127.0.0.1",
       serverName: "Stored legacy name",
       isBanned: false,
       expiresAt: null,
-      installationPublicKey: null,
-      installationKeyId: null,
+      installationPublicKey: null as string | null,
+      installationKeyId: null as string | null,
       installationEnrolledAt: null,
       installationEnrollmentExpiresAt: null as Date | null,
       installationRotationPending: false,
@@ -240,7 +258,7 @@ describe("HTTP installation authentication", () => {
       gameplayProofEnabled: false,
     };
     dbMock.license.findUnique.mockImplementation(async () => license);
-    dbMock.version.findMany.mockResolvedValue([{ version: "0.2.2" }]);
+    dbMock.version.findMany.mockResolvedValue([{ version: "0.2.1" }]);
     const app = express();
     app.use(authRouter);
     await new Promise<void>((resolve, reject) => {
@@ -253,16 +271,6 @@ describe("HTTP installation authentication", () => {
     if (!address || typeof address === "string") throw new Error("missing_test_address");
     const url = `http://127.0.0.1:${address.port}/auth`;
 
-    const closed = await fetch(url, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ version: "0.2.1" }),
-    });
-    expect(closed.status).toBe(403);
-    await expect(closed.json()).resolves.toEqual({ error: "installation_enrollment_required" });
-
-    license.installationEnrollmentExpiresAt = new Date(Date.now() + 5 * 60_000);
-    dbMock.version.findMany.mockResolvedValue([{ version: "0.2.1" }]);
     const notNewer = await fetch(url, {
       method: "POST",
       headers: { "content-type": "application/json" },
@@ -270,6 +278,17 @@ describe("HTTP installation authentication", () => {
     });
     expect(notNewer.status).toBe(426);
     await expect(notNewer.json()).resolves.toEqual({ error: "protocol_upgrade_required" });
+
+    license.installationKeyId = "a".repeat(64);
+    license.installationPublicKey = "enrolled-key";
+    dbMock.version.findMany.mockResolvedValue([{ version: "0.2.2" }]);
+    const alreadyEnrolled = await fetch(url, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ version: "0.2.1" }),
+    });
+    expect(alreadyEnrolled.status).toBe(403);
+    await expect(alreadyEnrolled.json()).resolves.toEqual({ error: "installation_identity_mismatch" });
     expect(issuedSessions).toHaveLength(0);
   });
 });

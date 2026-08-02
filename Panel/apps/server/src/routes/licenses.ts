@@ -259,7 +259,7 @@ licensesRouter.patch("/licenses/:id", async (req, res) => {
 });
 
 const installationEnrollmentSchema = z.object({
-  rotate: z.boolean(),
+  rotate: z.literal(true),
 }).strict();
 
 licensesRouter.post("/licenses/:id/installation-enrollment", async (req, res) => {
@@ -269,19 +269,13 @@ licensesRouter.post("/licenses/:id/installation-enrollment", async (req, res) =>
   if (!parsed.success) return res.status(400).json({ error: "invalid_body" });
 
   const hasIdentity = Boolean(license.installationKeyId && license.installationPublicKey);
-  if (hasIdentity !== parsed.data.rotate) {
-    return res.status(409).json({
-      error: hasIdentity
-        ? "installation_already_enrolled"
-        : "installation_not_enrolled",
-    });
-  }
+  if (!hasIdentity) return res.status(409).json({ error: "installation_not_enrolled" });
 
   const updated = await db.license.update({
     where: { id: license.id },
     data: {
       installationEnrollmentExpiresAt: new Date(Date.now() + 5 * 60_000),
-      installationRotationPending: parsed.data.rotate,
+      installationRotationPending: true,
     },
   });
   res.json(serializeLicense(updated));

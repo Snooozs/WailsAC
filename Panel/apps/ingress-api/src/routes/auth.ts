@@ -27,7 +27,7 @@ import { resolveCallerIp } from "../lib/client-ip.js";
 import { findLicenseByCallerIp, normalizeIp } from "../lib/license-check.js";
 import { resolveCallerRateLimitKey } from "../lib/rate-limit-key.js";
 import {
-  hasOpenInitialInstallationEnrollment,
+  isUnenrolledInstallationIdentity,
   resolveInstallationEnrollmentMode,
 } from "../installation-enrollment.js";
 import { consumeRedisFixedWindow } from "../redis-rate-limit.js";
@@ -218,14 +218,13 @@ authRouter.post("/auth", preparseRateLimit, authJson, async (req, res) => {
 
     // A v3 resource cannot perform the new key proof yet, but cutting it off would also cut it
     // off from the signed updater that installs v4. Permit exactly one migration capability:
-    // while the owner has explicitly opened the initial five-minute enrollment window, an
-    // unbound IP-pinned installation may obtain a short update-only socket for a strictly newer
+    // an unbound IP-pinned installation may obtain a short update-only socket for a strictly newer
     // signed bundle. It receives no normal message capability and this path becomes impossible
-    // as soon as the v4 key enrolls.
+    // as soon as the v4 key enrolls automatically on its first successful proof.
     const resolved = await resolveLicense(req, res);
     if (!resolved) return;
-    if (!hasOpenInitialInstallationEnrollment(resolved.license, new Date())) {
-      return res.status(403).json({ error: "installation_enrollment_required" });
+    if (!isUnenrolledInstallationIdentity(resolved.license)) {
+      return res.status(403).json({ error: "installation_identity_mismatch" });
     }
     const releases = await db.version.findMany({
       where: { bundle: { isNot: null }, isActive: true },
@@ -309,7 +308,7 @@ authRouter.post("/auth", preparseRateLimit, authJson, async (req, res) => {
         id: resolved.license.id,
         installationKeyId: null,
         installationPublicKey: null,
-        installationEnrollmentExpiresAt: { gt: now },
+        installationRotationPending: false,
       },
       data: {
         installationKeyId: identity.keyId,

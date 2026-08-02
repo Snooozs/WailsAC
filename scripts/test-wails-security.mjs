@@ -385,12 +385,12 @@ assert.doesNotMatch(
   /toLicensePolicySnapshot|configuration:\s*license\.configuration|settings:\s*license\.settings/,
   "v4 HTTP authentication must return only bootstrap data; policy crosses the authenticated socket",
 );
-assert.match(ingressAuth, /hasOpenInitialInstallationEnrollment\(resolved\.license, new Date\(\)\)/);
+assert.match(ingressAuth, /isUnenrolledInstallationIdentity\(resolved\.license\)/);
 assert.match(ingressAuth, /compareWailsVersions\(latest\.version, legacy\.data\.version\) <= 0/);
 assert.match(
   ingressAuth,
   /protocolVersion: LEGACY_UPDATE_PROTOCOL_VERSION,[\s\S]*policySchemaVersion: 0,[\s\S]*sessionMode: "update_only"/,
-  "legacy auth may exist only as the initial-enrollment signed-update bridge",
+  "legacy auth may exist only as the automatic first-enrollment signed-update bridge",
 );
 assert.match(ingressAuth, /authRouter\.post\("\/auth\/challenge"/);
 assert.match(ingressAuth, /verifyAuthProof\(proofFields, parsed\.data\.signature, identity\)/);

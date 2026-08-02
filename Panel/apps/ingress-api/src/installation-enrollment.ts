@@ -10,22 +10,17 @@ export type InstallationEnrollmentDecision =
         | "installation_identity_mismatch";
     };
 
-export function hasOpenInitialInstallationEnrollment(
+export function isUnenrolledInstallationIdentity(
   license: {
     installationKeyId: string | null;
     installationPublicKey: string | null;
     installationEnrollmentExpiresAt: Date | null;
     installationRotationPending: boolean;
   },
-  now: Date
 ): boolean {
   return !license.installationKeyId
     && !license.installationPublicKey
-    && license.installationRotationPending === false
-    && Boolean(
-      license.installationEnrollmentExpiresAt
-      && license.installationEnrollmentExpiresAt > now
-    );
+    && license.installationRotationPending === false;
 }
 
 export function resolveInstallationEnrollmentMode(
@@ -44,10 +39,14 @@ export function resolveInstallationEnrollmentMode(
     && license.installationEnrollmentExpiresAt > now
   );
   const hasIdentity = Boolean(license.installationKeyId && license.installationPublicKey);
+  const hasPartialIdentity = Boolean(license.installationKeyId) !== Boolean(license.installationPublicKey);
+  if (hasPartialIdentity) {
+    return { ok: false, error: "installation_identity_mismatch" };
+  }
   if (!hasIdentity) {
-    return hasOpenInitialInstallationEnrollment(license, now)
+    return isUnenrolledInstallationIdentity(license)
       ? { ok: true, mode: "enroll" }
-      : { ok: false, error: "installation_enrollment_required" };
+      : { ok: false, error: "installation_identity_mismatch" };
   }
 
   const currentMatches = license.installationKeyId === keyId

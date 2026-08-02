@@ -8,8 +8,8 @@ import {
 
 export const AUTH_PROTOCOL_VERSION = 4;
 // Protocol v3 is accepted only as a tightly-scoped, IP-pinned bootstrap for downloading a
-// strictly newer signed resource while an initial five-minute enrollment window is open. It is
-// never a normal control-plane session and is intentionally omitted from the supported list.
+// strictly newer signed resource for an installation that has not enrolled its first identity.
+// It is never a normal control-plane session and is intentionally omitted from the supported list.
 export const LEGACY_UPDATE_PROTOCOL_VERSION = 3;
 export const POLICY_SCHEMA_VERSION = 1;
 export const SUPPORTED_AUTH_PROTOCOL_VERSIONS = Object.freeze([AUTH_PROTOCOL_VERSION]);

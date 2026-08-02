@@ -22,7 +22,7 @@ import { sendWithCallbackTimeout } from "./bounded-ws-send.js";
 import { resolveCallerIp } from "./lib/client-ip.js";
 import { findLicenseByCallerIp, normalizeIp } from "./lib/license-check.js";
 import { resolveCallerRateLimitKey } from "./lib/rate-limit-key.js";
-import { hasOpenInitialInstallationEnrollment } from "./installation-enrollment.js";
+import { isUnenrolledInstallationIdentity } from "./installation-enrollment.js";
 import { createOwnershipTransferGuard } from "./ownership-transfer-guard.js";
 import {
   loadLicensePolicySnapshot,
@@ -709,7 +709,7 @@ export function attachIngressWebSocket(server: Server) {
       ? authenticatedSession.sessionMode === "update_only"
         && authenticatedSession.policySchemaVersion === 0
         && authenticatedSession.installationKeyId === null
-        && hasOpenInitialInstallationEnrollment(license, new Date())
+        && isUnenrolledInstallationIdentity(license)
       : authenticatedSession.protocolVersion === AUTH_PROTOCOL_VERSION
         && authenticatedSession.policySchemaVersion === POLICY_SCHEMA_VERSION
         && authenticatedSession.installationKeyId === license.installationKeyId;
@@ -804,7 +804,7 @@ export function attachIngressWebSocket(server: Server) {
               ? await findLicenseByCallerIp(callerIp).then((check) =>
                 check.ok
                   && check.license.id === activeLicense.id
-                  && hasOpenInitialInstallationEnrollment(check.license, new Date())
+                  && isUnenrolledInstallationIdentity(check.license)
                   ? check.license
                   : null
               )
@@ -888,7 +888,7 @@ export function attachIngressWebSocket(server: Server) {
             ? await findLicenseByCallerIp(callerIp).then((check) =>
               check.ok
                 && check.license.id === license.id
-                && hasOpenInitialInstallationEnrollment(check.license, new Date())
+                && isUnenrolledInstallationIdentity(check.license)
                 ? check.license
                 : null
             )

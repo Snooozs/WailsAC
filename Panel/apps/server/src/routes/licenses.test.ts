@@ -231,14 +231,13 @@ describe("license settings authorization", () => {
     expect(publishDownstreamEventRequiredMock).not.toHaveBeenCalled();
   });
 
-  it("opens a bounded first-installation enrollment only for the owner", async () => {
+  it("does not expose a manual first-installation enrollment mode", async () => {
     getLicenseForOwnerOrPlatformAdminMock.mockResolvedValue({
       id: "license-1",
       ownerId: "owner-1",
       installationKeyId: null,
       installationPublicKey: null,
     });
-    const startedAt = Date.now();
     const app = express();
     app.use(express.json());
     app.use((req, _res, next) => {
@@ -269,16 +268,9 @@ describe("license settings authorization", () => {
       }
     );
 
-    expect(response.status).toBe(200);
-    const body = await response.json() as Record<string, unknown>;
-    expect(body.licenseKey).toBe("[redacted]");
-    expect(body).not.toHaveProperty("installationPublicKey");
-    expect(dbMock.license.update).toHaveBeenCalledOnce();
-    const update = dbMock.license.update.mock.calls[0]![0];
-    expect(update.data.installationRotationPending).toBe(false);
-    const expiresAt = update.data.installationEnrollmentExpiresAt as Date;
-    expect(expiresAt.getTime()).toBeGreaterThanOrEqual(startedAt + 5 * 60_000);
-    expect(expiresAt.getTime()).toBeLessThanOrEqual(Date.now() + 5 * 60_000);
+    expect(response.status).toBe(400);
+    await expect(response.json()).resolves.toEqual({ error: "invalid_body" });
+    expect(dbMock.license.update).not.toHaveBeenCalled();
   });
 
   it("requires the explicit rotation mode and preserves the enrolled public identity", async () => {
@@ -325,7 +317,7 @@ describe("license settings authorization", () => {
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ rotate: false }),
     });
-    expect(rejected.status).toBe(409);
+    expect(rejected.status).toBe(400);
     expect(dbMock.license.update).not.toHaveBeenCalled();
 
     const accepted = await fetch(url, {

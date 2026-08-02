@@ -124,9 +124,11 @@ function InstallationIdentityCard({ licenseId }: { licenseId: string }) {
   const expiresAt = license?.installationEnrollmentExpiresAt
     ? new Date(license.installationEnrollmentExpiresAt).getTime()
     : 0;
-  const enrollmentActive = expiresAt > now;
-  const secondsRemaining = Math.max(0, Math.ceil((expiresAt - now) / 1_000));
   const enrolled = Boolean(license?.installationKeyId);
+  const rotationActive = enrolled
+    && license?.installationRotationPending === true
+    && expiresAt > now;
+  const secondsRemaining = Math.max(0, Math.ceil((expiresAt - now) / 1_000));
   const pending = startEnrollment.isPending || cancelEnrollment.isPending;
 
   return (
@@ -151,12 +153,12 @@ function InstallationIdentityCard({ licenseId }: { licenseId: string }) {
               )}
               <div className="min-w-0 space-y-1">
                 <p className="text-sm font-medium">
-                  {enrolled ? "Cryptographic identity enrolled" : "Enrollment required"}
+                  {enrolled ? "Cryptographic identity enrolled" : "Automatic enrollment ready"}
                 </p>
                 <p className="text-xs text-muted-foreground">
                   {enrolled
                     ? `Key ID ${license?.installationKeyId?.slice(0, 12)}…`
-                    : "Wails stays fail-closed until an enrollment window is opened and the resource starts."}
+                    : "The first valid Wails start from the pinned server IP enrolls this installation automatically."}
                 </p>
                 {license?.installationEnrolledAt && (
                   <p className="text-xs text-muted-foreground">
@@ -166,15 +168,19 @@ function InstallationIdentityCard({ licenseId }: { licenseId: string }) {
               </div>
             </div>
 
-            {enrollmentActive && (
+            {rotationActive && (
               <div className="border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-sm text-amber-500">
-                {license?.installationRotationPending ? "Rotation" : "Enrollment"} window open for {secondsRemaining}s.
-                Start or restart Wails now. The window closes after the first valid enrollment.
+                Rotation window open for {secondsRemaining}s. Start or restart Wails now.
+                The window closes after the new identity is enrolled.
               </div>
             )}
 
             <div className="flex flex-wrap gap-2">
-              {enrollmentActive ? (
+              {!enrolled ? (
+                <p className="text-xs text-muted-foreground">
+                  No action is required here. Start Wails and the identity will be bound automatically.
+                </p>
+              ) : rotationActive ? (
                 <Button
                   variant="outline"
                   className="rounded-none"
@@ -191,24 +197,18 @@ function InstallationIdentityCard({ licenseId }: { licenseId: string }) {
                   className="rounded-none"
                   disabled={pending}
                   onClick={() => {
-                    if (enrolled && !window.confirm(
+                    if (!window.confirm(
                       "Rotate the installation identity? Wails will generate a new key on its next authentication."
                     )) return;
-                    startEnrollment.mutate(enrolled, {
-                      onSuccess: () => toast.success(
-                        enrolled
-                          ? "Rotation window open for 5 minutes"
-                          : "Enrollment window open for 5 minutes"
-                      ),
+                    startEnrollment.mutate(true, {
+                      onSuccess: () => toast.success("Rotation window open for 5 minutes"),
                       onError: () => toast.error("Could not open the enrollment window"),
                     });
                   }}
                 >
                   {startEnrollment.isPending
                     ? "Opening…"
-                    : enrolled
-                      ? "Rotate identity"
-                      : "Open 5-minute enrollment"}
+                    : "Rotate identity"}
                 </Button>
               )}
             </div>

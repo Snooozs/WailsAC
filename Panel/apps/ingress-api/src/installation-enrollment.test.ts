@@ -6,7 +6,7 @@ const OPEN = new Date(NOW.getTime() + 300_000);
 const EXPIRED = new Date(NOW.getTime() - 1);
 
 describe("installation enrollment decisions", () => {
-  it("requires an explicit live window for first enrollment", () => {
+  it("enrolls the first complete identity automatically", () => {
     const base = {
       installationKeyId: null,
       installationPublicKey: null,
@@ -14,10 +14,22 @@ describe("installation enrollment decisions", () => {
     };
     expect(resolveInstallationEnrollmentMode(
       { ...base, installationEnrollmentExpiresAt: null }, "a".repeat(64), "key-a", NOW
-    )).toEqual({ ok: false, error: "installation_enrollment_required" });
+    )).toEqual({ ok: true, mode: "enroll" });
     expect(resolveInstallationEnrollmentMode(
       { ...base, installationEnrollmentExpiresAt: OPEN }, "a".repeat(64), "key-a", NOW
     )).toEqual({ ok: true, mode: "enroll" });
+  });
+
+  it("fails closed for a partially stored identity", () => {
+    expect(resolveInstallationEnrollmentMode({
+      installationKeyId: "a".repeat(64),
+      installationPublicKey: null,
+      installationEnrollmentExpiresAt: null,
+      installationRotationPending: false,
+    }, "a".repeat(64), "key-a", NOW)).toEqual({
+      ok: false,
+      error: "installation_identity_mismatch",
+    });
   });
 
   it("accepts only the enrolled identity outside rotation", () => {
