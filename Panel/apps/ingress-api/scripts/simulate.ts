@@ -10,8 +10,15 @@
 //
 // Usage: npm run simulate --workspace=@wails/ingress-api
 
+import { createHash, generateKeyPairSync, sign } from "node:crypto";
 import { WebSocket } from "ws";
 import { db } from "@wails/database";
+import { latestWailsVersion } from "@wails/types";
+import {
+  AUTH_PROTOCOL_VERSION,
+  POLICY_SCHEMA_VERSION,
+  canonicalAuthProofBytes,
+} from "../src/auth-protocol.js";
 
 const INGRESS_URL = process.env.INGRESS_URL ?? "http://localhost:3002";
 const WS_URL = INGRESS_URL.replace(/^http/, "ws");
@@ -25,6 +32,7 @@ function randomHex(length: number) {
 
 /** Sends one message and waits for its matching `<type>:ack` (or `error`) reply. */
 function send(ws: WebSocket, type: string, payload?: unknown): Promise<unknown> {
+  const requestId = `${randomHex(24)}-sim`;
   return new Promise((resolve, reject) => {
     const onMessage = (raw: Buffer) => {
       const message = JSON.parse(raw.toString());
@@ -37,7 +45,9 @@ function send(ws: WebSocket, type: string, payload?: unknown): Promise<unknown> 
       }
     };
     ws.on("message", onMessage);
-    ws.send(JSON.stringify(payload === undefined ? { type } : { type, payload }));
+    ws.send(JSON.stringify(payload === undefined
+      ? { type, requestId }
+      : { type, requestId, payload }));
   });
 }
 
@@ -53,16 +63,62 @@ async function main() {
     console.log(`Expecting to auth as: ${candidates.map((l) => l.serverName).join(", ")}`);
   }
 
+  const license = candidates[0];
+  if (!license) throw new Error("missing_loopback_license");
+  const releases = await db.version.findMany({
+    where: { bundle: { isNot: null }, isActive: true },
+    select: { version: true },
+  });
+  const version = latestWailsVersion(releases)?.version ?? "0.1.0-sim";
+  const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+  const publicDer = publicKey.export({ format: "der", type: "spki" });
+  const publicKeyBase64 = publicDer.toString("base64");
+  const keyId = createHash("sha256").update(publicDer).digest("hex");
+  const bootId = randomHex(64);
+  await db.license.update({
+    where: { id: license.id },
+    data: {
+      installationPublicKey: publicKeyBase64,
+      installationKeyId: keyId,
+      installationEnrolledAt: new Date(),
+      installationEnrollmentExpiresAt: null,
+      installationRotationPending: false,
+    },
+  });
+  const common = {
+    version,
+    protocolVersion: AUTH_PROTOCOL_VERSION,
+    policySchemaVersion: POLICY_SCHEMA_VERSION,
+    bootId,
+    keyId,
+    publicKey: publicKeyBase64,
+    serverName: "Wails simulator",
+  };
+  const challengeRes = await fetch(`${INGRESS_URL}/auth/challenge`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(common),
+  });
+  const challengeBody = await challengeRes.json() as { challenge?: string; error?: string };
+  if (!challengeRes.ok || !challengeBody.challenge) {
+    throw new Error(`auth challenge -> ${challengeRes.status}: ${JSON.stringify(challengeBody)}`);
+  }
+  const proof = { ...common, challenge: challengeBody.challenge };
   const authRes = await fetch(`${INGRESS_URL}/auth`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ version: "0.1.0-sim" }),
+    body: JSON.stringify({
+      ...proof,
+      signature: sign(null, canonicalAuthProofBytes(proof), privateKey).toString("base64"),
+    }),
   });
   const authBody = await authRes.json();
   if (!authRes.ok) throw new Error(`auth -> ${authRes.status}: ${JSON.stringify(authBody)}`);
   console.log("auth:", authBody);
 
-  const ws = new WebSocket(`${WS_URL}/ws?sessionToken=${authBody.sessionToken}`);
+  const ws = new WebSocket(`${WS_URL}/ws`, {
+    headers: { Authorization: `Bearer ${authBody.sessionToken}` },
+  });
   await new Promise<void>((resolve, reject) => {
     ws.once("open", () => resolve());
     ws.once("error", reject);

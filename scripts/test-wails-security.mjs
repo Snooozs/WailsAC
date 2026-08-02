@@ -30,8 +30,10 @@ const ingressBoundedWsSend = read("Panel/apps/ingress-api/src/bounded-ws-send.ts
 const ingressWsInboundFence = read("Panel/apps/ingress-api/src/ws-inbound-fence.ts");
 const ingressWsProtocol = read("Panel/apps/ingress-api/src/ws-protocol.ts");
 const ingressAuth = read("Panel/apps/ingress-api/src/routes/auth.ts");
+const ingressAuthProtocol = read("Panel/apps/ingress-api/src/auth-protocol.ts");
 const ingressPolicy = read("Panel/apps/ingress-api/src/policy.ts");
 const ingressSessionToken = read("Panel/apps/ingress-api/src/session-token.ts");
+const ingressReadiness = read("Panel/apps/ingress-api/src/readiness.ts");
 const ingressRateLimit = read("Panel/apps/ingress-api/src/rate-limit.ts");
 const evidenceRoute = read("Panel/apps/server/src/routes/evidence.ts");
 const licenseRoutes = read("Panel/apps/server/src/routes/licenses.ts");
@@ -104,7 +106,7 @@ assert.match(browserTransport, /function announceBrowserReady\(attempt = 0\)/);
 assert.match(browserTransport, /if \(attempt >= 20\)/);
 assert.match(browserTransport, /setTimeout\(\(\) => announceBrowserReady\(attempt \+ 1\), 250\)/);
 
-assert.match(manifest, /version\s+['"]0\.2\.1['"]/, "resource version must be 0.2.1");
+assert.match(manifest, /version\s+['"]0\.2\.2['"]/, "resource version must be 0.2.2");
 assert.match(manifest, /stuff\/server\/ingress\.js/);
 assert.doesNotMatch(manifest, /stuff\/server\/transport\.js/);
 assert.doesNotMatch(manifest, /web\/secure-transport\.js/, "secure-transport.js was merged into ui.js and no longer ships as its own file");
@@ -373,8 +375,51 @@ assert.match(ingressPolicy, /configuration: true/);
 assert.match(ingressPolicy, /settings: true/);
 assert.match(ingressPolicy, /gameplayProofEnabled: true/);
 assert.match(ingressPolicy, /toLicensePolicySnapshot\(license\)/);
-assert.match(ingressAuth, /const policy = toLicensePolicySnapshot\(license\)/);
-assert.match(ingressAuth, /\.\.\.policy/);
+const v4ProofAuthStart = ingressAuth.indexOf(
+  '  if (protocolError(res, parsed.data.protocolVersion, parsed.data.policySchemaVersion)) return;',
+  ingressAuth.indexOf('authRouter.post("/auth"'),
+);
+assert.notEqual(v4ProofAuthStart, -1, "missing v4 proof-auth branch");
+assert.doesNotMatch(
+  ingressAuth.slice(v4ProofAuthStart),
+  /toLicensePolicySnapshot|configuration:\s*license\.configuration|settings:\s*license\.settings/,
+  "v4 HTTP authentication must return only bootstrap data; policy crosses the authenticated socket",
+);
+assert.match(ingressAuth, /hasOpenInitialInstallationEnrollment\(resolved\.license, new Date\(\)\)/);
+assert.match(ingressAuth, /compareWailsVersions\(latest\.version, legacy\.data\.version\) <= 0/);
+assert.match(
+  ingressAuth,
+  /protocolVersion: LEGACY_UPDATE_PROTOCOL_VERSION,[\s\S]*policySchemaVersion: 0,[\s\S]*sessionMode: "update_only"/,
+  "legacy auth may exist only as the initial-enrollment signed-update bridge",
+);
+assert.match(ingressAuth, /authRouter\.post\("\/auth\/challenge"/);
+assert.match(ingressAuth, /verifyAuthProof\(proofFields, parsed\.data\.signature, identity\)/);
+assert.match(ingressAuth, /installationEnrollmentExpiresAt: \{ gt: now \}/);
+assert.match(ingressAuth, /issuePendingSessionToken\(authRedis, sessionToken, \{/);
+assert.match(ingressAuthProtocol, /AUTH_PROTOCOL_VERSION = 4/);
+assert.match(ingressAuthProtocol, /createPublicKey/);
+assert.match(ingressAuthProtocol, /verify\(null, canonicalAuthProofBytes\(fields\), identity\.key/);
+assert.match(ingressReadiness, /SELECT "installationKeyId" FROM "licenses" LIMIT 0/);
+assert.match(ingressReadiness, /ingressRedis\.ping\(\)/);
+assert.match(ingressReadiness, /authRedis\.ping\(\)/);
+assert.match(nodeTransport, /const INSTALLATION_PRIVATE_KEY_KVP = 'wails:ingress-installation-private-key-v1'/);
+assert.match(nodeTransport, /SetResourceKvp\(INSTALLATION_PRIVATE_KEY_KVP, encoded\)/);
+assert.match(nodeTransport, /GetResourceKvpString\(INSTALLATION_PRIVATE_KEY_KVP\) !== encoded/);
+assert.match(nodeTransport, /nodeCrypto\.sign\(\s*null,\s*canonicalAuthProofBytes\(proof\),\s*identity\.privateKey/);
+assert.match(nodeTransport, /process\.on\('unhandledRejection'[\s\S]*latchNodeRuntimeFault/);
+assert.match(nodeTransport, /process\.on\('uncaughtException'[\s\S]*latchNodeRuntimeFault/);
+assert.match(nodeTransport, /TriggerEvent\('wails:internal:fatal', internalEventCapability/);
+assert.match(
+  server,
+  /AddEventHandler\('wails:internal:fatal'[\s\S]*isTrustedInternalEvent\(capability\)[\s\S]*lock\(tostring\(reason or 'ingress runtime fault'\), true\)/,
+);
+assert.match(ingressWs, /sessionMode === "update_only" && message\.type !== "getUpdate"/);
+assert.match(ingressWs, /authenticatedSession\.installationKeyId === license\.installationKeyId/);
+assert.match(ingressWs, /revalidateLicenseSession\(\s*activeLicense\.id,\s*callerIp,\s*authenticatedSession\.installationKeyId/);
+assert.match(server, /installation_enrollment_required = 'installation identity enrollment is required'/);
+assert.match(server, /result\.protocolVersion ~= 4/);
+assert.match(server, /result\.policySchemaVersion ~= 1/);
+assert.match(server, /result\.sessionMode ~= 'full' and result\.sessionMode ~= 'update_only'/);
 assert.match(
   ingressAuth,
   /res\.setHeader\("X-Wails-Evidence-Upload", "one-shot-v1"\)[\s\S]*res\.json\(/,
@@ -396,9 +441,15 @@ assert.ok(
     < ingressSessionToken.indexOf("redis.eval("),
   "malformed/attacker-sized session tokens must never reach Redis key construction",
 );
-assert.match(ingressSessionToken, /pending ~= ARGV\[1\]/);
+assert.match(ingressSessionToken, /decoded\.licenseId ~= ARGV\[1\]/);
 assert.match(ingressSessionToken, /redis\.call\("DEL", KEYS\[1\]\)/);
 assert.match(ingressSessionToken, /redis\.call\("SET", KEYS\[2\], ARGV\[1\], "EX", ARGV\[2\]\)/);
+assert.match(ingressSessionToken, /sessionTokenDigest\(token\)/);
+assert.doesNotMatch(
+  ingressSessionToken,
+  /`ingress:(?:pending|redeemed)-session:\$\{token\}`/,
+  "raw bearer tokens must never become Redis key names",
+);
 assert.match(ingressWs, /redeemSessionToken\(redis, credential\.token, license\.id\)/);
 assert.match(
   ingressWs,
@@ -550,9 +601,12 @@ const ingressEnableDownstreamBlock = blockBetween(
   "// Messages on this connection must be handled strictly in arrival order",
 );
 assert.match(ingressEnableDownstreamBlock, /policyState\.pushReady = true/);
+const fullSessionDownstreamBlock = ingressEnableDownstreamBlock.slice(
+  ingressEnableDownstreamBlock.indexOf("// Policy is always reconciled"),
+);
 assert.ok(
-  ingressEnableDownstreamBlock.indexOf("await drainPolicyRefreshes(policyState)")
-    < ingressEnableDownstreamBlock.indexOf("policyState.pendingDownstream.shift()"),
+  fullSessionDownstreamBlock.indexOf("await drainPolicyRefreshes(policyState)")
+    < fullSessionDownstreamBlock.indexOf("policyState.pendingDownstream.shift()"),
   "Panel ingress must reconcile authoritative policy before flushing queued non-policy pushes",
 );
 assert.match(
@@ -569,7 +623,10 @@ assert.match(
   ingressWs,
   /publishIfSocketOwnerCurrent\(\s*redis,\s*state\.ownership,\s*delivery\.ackChannel/,
 );
-assert.match(ingressWs, /const ownership = await acquireSocketOwnership\(redis, license\.id\)[\s\S]*wss\.handleUpgrade/);
+assert.match(
+  ingressWs,
+  /const ownership = await acquireSocketOwnership\(\s*redis,\s*license\.id,\s*authenticatedSession\.bootId\s*\)[\s\S]*wss\.handleUpgrade/,
+);
 assert.match(ingressWs, /socketOwnershipMatchesTarget\(state\.ownership, target\)[\s\S]*await verifySocketOwnership\(state\)/);
 assert.match(ingressBoundedWsSend, /DOWNSTREAM_SEND_CALLBACK_TIMEOUT_MS = 2_000/);
 assert.match(
@@ -926,7 +983,7 @@ assert.match(
 );
 assert.match(
   nodeTransport,
-  /res\.statusCode === 429[\s\S]*authError\.errorCode = rateLimited \? 'rate_limited'[\s\S]*retryAfterMilliseconds\(res\.headers\)[\s\S]*AUTH_RATE_LIMIT_DEFAULT_RETRY_MS/,
+  /const rateLimited = res\.statusCode === 429[\s\S]*const errorCode = rateLimited[\s\S]*\? 'rate_limited'[\s\S]*retryAfterMs: retryAfterMilliseconds\(res\.headers\)[\s\S]*AUTH_RATE_LIMIT_DEFAULT_RETRY_MS/,
 );
 assert.match(
   nodeTransport,
@@ -942,7 +999,11 @@ assert.match(
 );
 assert.match(
   nodeTransport,
-  /function validAuthResponse\(value\)[\s\S]*'legacyDetectionPolicy'[\s\S]*validPolicySnapshot\(value\)/,
+  /function validAuthResponse\(value\)[\s\S]*'sessionMode'[\s\S]*'capabilities'[\s\S]*AUTH_CAPABILITIES\.every/,
+);
+assert.doesNotMatch(
+  blockBetween(nodeTransport, "function validAuthResponse(value)", "function validAuthChallengeResponse(value)"),
+  /configuration|runtimeSettings|legacyDetectionPolicy/,
 );
 assert.match(
   nodeTransport,
@@ -964,7 +1025,7 @@ assert.match(
 const retryAfterParserBlock = blockBetween(
   nodeTransport,
   "function retryAfterMilliseconds(headers)",
-  "function authRequest(version)",
+  "// Capability negotiation deliberately lives",
 );
 const retryAfterMilliseconds = new Function(
   `
@@ -2954,12 +3015,12 @@ assert.match(
 );
 assert.match(
   nodeTransport,
-  /selectCachedEvidenceUploadProtocol\(res\.headers\)[\s\S]*resolveOnce\(parsed\)/,
+  /const authResponse = await postAuthJson\('\/auth'[\s\S]*selectCachedEvidenceUploadProtocol\(authResponse\.headers\)[\s\S]*return authResponse\.body/,
 );
 const nodeEvidenceProtocolSelectionBlock = blockBetween(
   nodeTransport,
   "let cachedEvidenceUploadProtocol = 'legacy';",
-  "function authRequest(version)",
+  "const AUTH_ERROR_CODES",
 );
 const evidenceProtocolRuntime = new Function(`
   const EVIDENCE_UPLOAD_PROTOCOL_HEADER = "x-wails-evidence-upload";
@@ -3978,7 +4039,7 @@ assert.match(controlPlaneResyncBlock, /integrityAccepted = false/);
 assert.match(controlPlaneResyncBlock, /bootPreflightComplete = false/);
 assert.match(controlPlaneResyncBlock, /bootPreflightGeneration = nil/);
 assert.match(controlPlaneResyncBlock, /wailsDisconnect\('control_plane_resync'\)/);
-assert.match(controlPlaneResyncBlock, /lockProtectionGate\(reason or 'authenticated control-plane update was malformed'\)/);
+assert.match(controlPlaneResyncBlock, /lockProtectionGate\(reason or 'authenticated control-plane update was malformed', true\)/);
 assert.doesNotMatch(
   controlPlaneResyncBlock,
   /enterOfflineModeOrLockGate/,
@@ -5910,6 +5971,8 @@ function createIngressConnectRuntime() {
       } = deps;
       const wsUrl = "wss://unit.invalid";
       const ingressHeaders = {};
+      const AUTH_PROTOCOL_VERSION = 4;
+      const POLICY_SCHEMA_VERSION = 1;
       const internalEventCapability = "unit-capability";
       const websocketSupportsHeaders = true;
       const MAX_INGRESS_WS_MESSAGE_BYTES = 3 * 1024 * 1024;
@@ -5977,13 +6040,20 @@ function createIngressConnectRuntime() {
         return hasOnlyKeys(message, new Set([
           "type",
           "serverName",
+          "protocolVersion",
+          "policySchemaVersion",
+          "sessionMode",
           "policyRevision",
           "configuration",
           "runtimeSettings",
           "gameplayProofEnabled",
+          "legacyDetectionPolicy",
         ]))
           && message.type === "connected"
           && typeof message.serverName === "string"
+          && message.protocolVersion === AUTH_PROTOCOL_VERSION
+          && message.policySchemaVersion === POLICY_SCHEMA_VERSION
+          && (message.sessionMode === "full" || message.sessionMode === "update_only")
           && Number.isSafeInteger(message.policyRevision)
           && message.policyRevision >= 1
           && message.configuration
@@ -6081,6 +6151,9 @@ integrityLimitSocket.emit("message", {
   data: JSON.stringify({
     type: "connected",
     serverName: "integrity-limits",
+    protocolVersion: 4,
+    policySchemaVersion: 1,
+    sessionMode: "full",
     policyRevision: 2,
     configuration: {},
     runtimeSettings: {},
@@ -6133,6 +6206,9 @@ malformedUpdateSocket.emit("message", {
   data: JSON.stringify({
     type: "connected",
     serverName: "malformed-update",
+    protocolVersion: 4,
+    policySchemaVersion: 1,
+    sessionMode: "full",
     policyRevision: 2,
     configuration: {},
     runtimeSettings: {},
@@ -6190,6 +6266,9 @@ lateSocket.emit("message", {
   data: JSON.stringify({
     type: "connected",
     serverName: "late",
+    protocolVersion: 4,
+    policySchemaVersion: 1,
+    sessionMode: "full",
     policyRevision: 2,
     configuration: {},
     runtimeSettings: {},
@@ -6210,14 +6289,23 @@ bufferedSocket.emit("message", {
   data: JSON.stringify({
     type: "connected",
     serverName: "buffered",
+    protocolVersion: 4,
+    policySchemaVersion: 1,
+    sessionMode: "full",
     policyRevision: 2,
     configuration: {},
     runtimeSettings: {},
     gameplayProofEnabled: false,
+    legacyDetectionPolicy: { marker: "preserved-through-connect" },
   }),
 });
 const bufferedAuth = await bufferedConnect;
 assert.match(bufferedAuth.connectionAttemptId, /^[0-9a-f]{24}$/);
+assert.deepEqual(
+  bufferedAuth.legacyDetectionPolicy,
+  { marker: "preserved-through-connect" },
+  "the authenticated legacy policy must survive the WebSocket-to-Lua bridge",
+);
 for (const sequence of [1, 2]) {
   bufferedSocket.emit("message", {
     data: JSON.stringify({
@@ -6262,6 +6350,9 @@ overflowSocket.emit("message", {
   data: JSON.stringify({
     type: "connected",
     serverName: "overflow",
+    protocolVersion: 4,
+    policySchemaVersion: 1,
+    sessionMode: "full",
     policyRevision: 2,
     configuration: {},
     runtimeSettings: {},
@@ -6297,6 +6388,9 @@ oldSocket.emit("message", {
   data: JSON.stringify({
     type: "connected",
     serverName: "old",
+    protocolVersion: 4,
+    policySchemaVersion: 1,
+    sessionMode: "full",
     policyRevision: 2,
     configuration: {},
     runtimeSettings: {},
@@ -6317,6 +6411,9 @@ replacementSocket.emit("message", {
   data: JSON.stringify({
     type: "connected",
     serverName: "replacement",
+    protocolVersion: 4,
+    policySchemaVersion: 1,
+    sessionMode: "full",
     policyRevision: 3,
     configuration: {},
     runtimeSettings: {},
@@ -6427,6 +6524,9 @@ for (const vector of malformedAuthenticatedFrames) {
     data: JSON.stringify({
       type: "connected",
       serverName: `malformed-${vector.label}`,
+      protocolVersion: 4,
+      policySchemaVersion: 1,
+      sessionMode: "full",
       policyRevision: 4,
       configuration: {},
       runtimeSettings: {},
@@ -7336,6 +7436,7 @@ const controlPlaneVector = `
   assert(WailsSessionSecurityPrivate.bootPreflightComplete == false)
   assert(WailsSessionSecurityPrivate.bootPreflightGeneration == nil)
   assert(protectionGateOpen == false)
+  assert(WailsSessionSecurityPrivate.protectionHardLockReason == "malformed authenticated push")
   assert(disconnectReasons[1] == "control_plane_resync")
   assert(#dropped == 2)
   assert(transportWatch[11].banning and transportWatch[12].banning)
@@ -7347,9 +7448,9 @@ const controlPlaneVector = `
   WailsSessionSecurityPrivate.bootPreflightGeneration = 10
   protectionGateOpen = true
   lockProtectionGate("first fatal cause", true)
-  assert(WailsSessionSecurityPrivate.protectionHardLockReason == "first fatal cause")
+  assert(WailsSessionSecurityPrivate.protectionHardLockReason == "malformed authenticated push")
   lockProtectionGate("later fatal cause", true)
-  assert(WailsSessionSecurityPrivate.protectionHardLockReason == "first fatal cause")
+  assert(WailsSessionSecurityPrivate.protectionHardLockReason == "malformed authenticated push")
   assert(not openProtectionGate())
   assert(protectionGateOpen == false)
   assert(okLogs == 0)
@@ -8122,7 +8223,7 @@ assert.doesNotMatch(sharedTypes, /DisableBypassesForAdmins/);
 assert.doesNotMatch(configurationPage, /DisableBypassesForAdmins/);
 assert.match(
   nodeTransport,
-  /ROLLING_RUNTIME_SETTING_KEYS[\s\S]*'DisableBypassesForAdmins'[\s\S]*typeof value\.DisableBypassesForAdmins === 'boolean'/,
+  /ROLLING_RUNTIME_SETTING_KEYS[\s\S]*'SecurityCoverageAcknowledgedFingerprint'[\s\S]*'DisableBypassesForAdmins'[\s\S]*\^\[0-9a-f\]\{64\}\$[\s\S]*typeof value\.DisableBypassesForAdmins === 'boolean'/,
 );
 assert.match(
   server,

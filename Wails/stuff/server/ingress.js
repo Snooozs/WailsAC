@@ -29,13 +29,22 @@ const ingressHeaders = Object.freeze({
     'User-Agent': 'WAILSONTOPBABY',
     'X-Wails-Verify': '1'
 });
+const AUTH_PROTOCOL_VERSION = 4;
+const POLICY_SCHEMA_VERSION = 1;
+const AUTH_CAPABILITIES = Object.freeze([
+    'installation-ed25519-v1',
+    'policy-over-websocket-v1',
+    'signed-update-only-v1',
+    'evidence-one-shot-v1'
+]);
+const INSTALLATION_PRIVATE_KEY_KVP = 'wails:ingress-installation-private-key-v1';
 
 let socket = null;
 let sessionInfo = null;
 let activeConnectAttempt = null;
 const MAX_BUFFERED_PRECOMMIT_PUSHES = 64;
 const MAX_BUFFERED_PRECOMMIT_PUSH_BYTES = 2 * 1024 * 1024;
-const MAX_AUTH_RESPONSE_BYTES = 64 * 1024;
+const MAX_AUTH_RESPONSE_BYTES = 16 * 1024;
 const MAX_CONNECTED_MESSAGE_BYTES = 64 * 1024;
 const AUTH_REQUEST_TIMEOUT_MS = 8000;
 const AUTH_RATE_LIMIT_DEFAULT_RETRY_MS = 15000;
@@ -133,15 +142,15 @@ const RUNTIME_SETTING_KEYS = new Set([
 ]);
 const ROLLING_RUNTIME_SETTING_KEYS = new Set([
     ...RUNTIME_SETTING_KEYS,
+    'SecurityCoverageAcknowledgedFingerprint',
     'DisableBypassesForAdmins',
 ]);
 
 function validRuntimeSettings(value) {
     const keyCount = isPlainObject(value) ? Object.keys(value).length : 0;
     return hasOnlyKeys(value, ROLLING_RUNTIME_SETTING_KEYS)
-        && (keyCount === RUNTIME_SETTING_KEYS.size
-            || (keyCount === RUNTIME_SETTING_KEYS.size + 1
-                && typeof value.DisableBypassesForAdmins === 'boolean'))
+        && keyCount >= RUNTIME_SETTING_KEYS.size
+        && keyCount <= ROLLING_RUNTIME_SETTING_KEYS.size
         && [...RUNTIME_BOOLEAN_SETTING_KEYS].every((key) => typeof value[key] === 'boolean')
         && Number.isSafeInteger(value.BanDuration)
         && value.BanDuration >= 0
@@ -155,7 +164,13 @@ function validRuntimeSettings(value) {
         && Array.isArray(value.IgnoredScripts)
         && value.IgnoredScripts.length <= 256
         && value.IgnoredScripts.every((entry) =>
-            typeof entry === 'string' && entry.length >= 1 && entry.length <= 128);
+            typeof entry === 'string' && entry.length >= 1 && entry.length <= 128)
+        && (value.SecurityCoverageAcknowledgedFingerprint === undefined
+            || (typeof value.SecurityCoverageAcknowledgedFingerprint === 'string'
+                && (value.SecurityCoverageAcknowledgedFingerprint.length === 0
+                    || /^[0-9a-f]{64}$/.test(value.SecurityCoverageAcknowledgedFingerprint))))
+        && (value.DisableBypassesForAdmins === undefined
+            || typeof value.DisableBypassesForAdmins === 'boolean');
 }
 
 // Rollout compatibility: a resource may be updated before ingress-api. The previous policy
@@ -198,31 +213,50 @@ function validPolicySnapshot(value) {
 
 function validAuthResponse(value) {
     return hasOnlyKeys(value, new Set([
-        'serverName',
-        'policyRevision',
-        'configuration',
-        'runtimeSettings',
-        'gameplayProofEnabled',
-        'legacyDetectionPolicy',
         'latestVersion',
         'sessionToken',
+        'protocolVersion',
+        'policySchemaVersion',
+        'sessionMode',
+        'capabilities'
     ]))
-        && typeof value.serverName === 'string'
-        && value.serverName.length >= 1
-        && value.serverName.length <= 100
         && typeof value.latestVersion === 'string'
         && value.latestVersion.length >= 1
         && value.latestVersion.length <= 64
         && /^[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.-]+)?$/.test(value.latestVersion)
         && typeof value.sessionToken === 'string'
         && /^[a-f0-9]{64}$/.test(value.sessionToken)
-        && validPolicySnapshot(value);
+        && value.protocolVersion === AUTH_PROTOCOL_VERSION
+        && value.policySchemaVersion === POLICY_SCHEMA_VERSION
+        && (value.sessionMode === 'full' || value.sessionMode === 'update_only')
+        && Array.isArray(value.capabilities)
+        && value.capabilities.length === AUTH_CAPABILITIES.length
+        && AUTH_CAPABILITIES.every((capability, index) => value.capabilities[index] === capability);
+}
+
+function validAuthChallengeResponse(value) {
+    return hasOnlyKeys(value, new Set([
+        'challenge',
+        'expiresInSeconds',
+        'protocolVersion',
+        'policySchemaVersion'
+    ]))
+        && typeof value.challenge === 'string'
+        && /^[a-f0-9]{64}$/.test(value.challenge)
+        && Number.isSafeInteger(value.expiresInSeconds)
+        && value.expiresInSeconds >= 5
+        && value.expiresInSeconds <= 60
+        && value.protocolVersion === AUTH_PROTOCOL_VERSION
+        && value.policySchemaVersion === POLICY_SCHEMA_VERSION;
 }
 
 function validConnectedMessage(value) {
     return hasOnlyKeys(value, new Set([
         'type',
         'serverName',
+        'protocolVersion',
+        'policySchemaVersion',
+        'sessionMode',
         'policyRevision',
         'configuration',
         'runtimeSettings',
@@ -233,6 +267,9 @@ function validConnectedMessage(value) {
         && typeof value.serverName === 'string'
         && value.serverName.length >= 1
         && value.serverName.length <= 100
+        && value.protocolVersion === AUTH_PROTOCOL_VERSION
+        && value.policySchemaVersion === POLICY_SCHEMA_VERSION
+        && (value.sessionMode === 'full' || value.sessionMode === 'update_only')
         && validPolicySnapshot(value);
 }
 
@@ -370,8 +407,21 @@ registerPrivateExport('wailsSetLogMode', (dev) => { DEV_MODE = !!dev; });
 registerPrivateExport('wailsInternalCapability', () => internalEventCapability);
 registerPrivateExport('wailsCreateBanId', () => nodeCrypto.randomUUID());
 
-process.on('unhandledRejection', (err) => log('UNHANDLED REJECTION:', err && err.stack || err));
-process.on('uncaughtException', (err) => log('UNCAUGHT EXCEPTION:', err && err.stack || err));
+let runtimeFatalLatched = false;
+function latchNodeRuntimeFault(kind, err) {
+    if (runtimeFatalLatched) return;
+    runtimeFatalLatched = true;
+    log(kind + ':', err && err.stack || err);
+    console.error('[Wails] Ingress runtime fault; protection gate closed.');
+    if (activeConnectAttempt) abortConnectAttempt(activeConnectAttempt, 'node_runtime_fault');
+    else if (socket) abortSocketIfCurrent(socket, 'node_runtime_fault');
+    rejectAllPending('node_runtime_fault');
+    try {
+        TriggerEvent('wails:internal:fatal', internalEventCapability, 'node_runtime_fault');
+    } catch (_) {}
+}
+process.on('unhandledRejection', (err) => latchNodeRuntimeFault('UNHANDLED REJECTION', err));
+process.on('uncaughtException', (err) => latchNodeRuntimeFault('UNCAUGHT EXCEPTION', err));
 
 // =============================================================================
 // Debug/analysis-tool detection (server-side anti-tamper, ported from the pre-rewrite project's
@@ -804,8 +854,35 @@ function selectCachedEvidenceUploadProtocol(headers) {
         : 'legacy';
 }
 
-function authRequest(version) {
-    log('auth: sending POST', new URL('/auth', ingressUrl).toString());
+const AUTH_ERROR_CODES = new Set([
+    'no_license_for_ip',
+    'ambiguous_license_for_ip',
+    'license_banned',
+    'license_expired',
+    'rate_limited',
+    'service_unavailable',
+    'protocol_upgrade_required',
+    'policy_schema_upgrade_required',
+    'invalid_installation_identity',
+    'installation_enrollment_required',
+    'installation_identity_mismatch',
+    'installation_key_rotation_required',
+    'installation_proof_rejected',
+    'installation_enrollment_state_changed',
+    'auth_challenge_expired',
+    'auth_challenge_invalid'
+]);
+
+function codedAuthError(code, message, metadata = {}) {
+    const error = new Error(message || code);
+    error.errorCode = code;
+    if (typeof metadata.callerIp === 'string') error.callerIp = metadata.callerIp;
+    if (Number.isInteger(metadata.retryAfterMs)) error.retryAfterMs = metadata.retryAfterMs;
+    return error;
+}
+
+function postAuthJson(pathname, bodyValue) {
+    const body = JSON.stringify(bodyValue);
     return new Promise((resolve, reject) => {
         let settled = false;
         const resolveOnce = (value) => {
@@ -818,9 +895,7 @@ function authRequest(version) {
             settled = true;
             reject(error);
         };
-        const serverName = GetConvar('sv_hostname', '');
-        const body = JSON.stringify(serverName ? { version, serverName } : { version });
-        const url = new URL('/auth', ingressUrl);
+        const url = new URL(pathname, ingressUrl);
         const transport = url.protocol === 'https:' ? https : http;
         const req = transport.request(
             url,
@@ -863,30 +938,29 @@ function authRequest(version) {
                         && res.statusCode >= 200
                         && res.statusCode < 300
                     ) {
-                        if (!validAuthResponse(parsed)) {
-                            rejectOnce(new Error('auth_response_malformed'));
-                            return;
-                        }
-                        selectCachedEvidenceUploadProtocol(res.headers);
-                        resolveOnce(parsed);
+                        resolveOnce({ body: parsed, headers: res.headers });
                     } else {
                         const rateLimited = res.statusCode === 429;
-                        const detailValue = rateLimited
-                            ? 'auth_rate_limited'
-                            : parsed && typeof parsed.error === 'string'
-                                ? parsed.error
-                                : raw;
-                        const detail = String(detailValue || 'unknown_error').slice(0, 512);
-                        const ipHint = parsed && parsed.callerIp ? ` (this server's IP: ${parsed.callerIp} — set it on the license in the Panel)` : '';
-                        const authError = new Error(`auth failed: ${detail}${ipHint}`);
-                        authError.errorCode = rateLimited ? 'rate_limited' : detail;
-                        if (rateLimited) {
-                            authError.retryAfterMs =
-                                retryAfterMilliseconds(res.headers)
-                                || AUTH_RATE_LIMIT_DEFAULT_RETRY_MS;
-                        }
-                        if (parsed && parsed.callerIp) authError.callerIp = parsed.callerIp;
-                        rejectOnce(authError);
+                        const suppliedCode = isPlainObject(parsed) && typeof parsed.error === 'string'
+                            ? parsed.error
+                            : '';
+                        const errorCode = rateLimited
+                            ? 'rate_limited'
+                            : AUTH_ERROR_CODES.has(suppliedCode)
+                                ? suppliedCode
+                                : `auth_http_${Number(res.statusCode) || 0}`;
+                        const callerIp = isPlainObject(parsed)
+                            && typeof parsed.callerIp === 'string'
+                            && parsed.callerIp.length <= 64
+                            ? parsed.callerIp
+                            : undefined;
+                        rejectOnce(codedAuthError(errorCode, `auth failed: ${errorCode}`, {
+                            callerIp,
+                            ...(rateLimited ? {
+                                retryAfterMs: retryAfterMilliseconds(res.headers)
+                                    || AUTH_RATE_LIMIT_DEFAULT_RETRY_MS
+                            } : {})
+                        }));
                     }
                 });
                 res.on('error', rejectOnce);
@@ -902,6 +976,141 @@ function authRequest(version) {
         req.write(body);
         req.end();
     });
+}
+
+let installationIdentity = null;
+
+function buildInstallationIdentity(privateKey) {
+    const publicKey = nodeCrypto.createPublicKey(privateKey);
+    if (privateKey.asymmetricKeyType !== 'ed25519' || publicKey.asymmetricKeyType !== 'ed25519') {
+        throw codedAuthError(
+            'installation_identity_storage_invalid',
+            'installation identity is not Ed25519'
+        );
+    }
+    const publicDer = publicKey.export({ format: 'der', type: 'spki' });
+    return Object.freeze({
+        privateKey,
+        publicKey: publicDer.toString('base64'),
+        keyId: nodeCrypto.createHash('sha256').update(publicDer).digest('hex')
+    });
+}
+
+function persistInstallationPrivateKey(privateKey) {
+    if (typeof SetResourceKvp !== 'function' || typeof GetResourceKvpString !== 'function') {
+        throw codedAuthError(
+            'installation_identity_storage_invalid',
+            'FXServer resource KVP is unavailable'
+        );
+    }
+    const privateDer = privateKey.export({ format: 'der', type: 'pkcs8' });
+    const encoded = privateDer.toString('base64');
+    SetResourceKvp(INSTALLATION_PRIVATE_KEY_KVP, encoded);
+    if (GetResourceKvpString(INSTALLATION_PRIVATE_KEY_KVP) !== encoded) {
+        throw codedAuthError(
+            'installation_identity_storage_invalid',
+            'installation identity KVP readback failed'
+        );
+    }
+}
+
+function getInstallationIdentity(forceRotate = false) {
+    if (!forceRotate && installationIdentity) return installationIdentity;
+    if (typeof GetResourceKvpString !== 'function' || typeof SetResourceKvp !== 'function') {
+        throw codedAuthError(
+            'installation_identity_storage_invalid',
+            'FXServer resource KVP is unavailable'
+        );
+    }
+    const stored = forceRotate ? null : GetResourceKvpString(INSTALLATION_PRIVATE_KEY_KVP);
+    if (stored !== null && stored !== undefined && stored !== '') {
+        const bytes = canonicalBase64Bytes(stored, 128);
+        if (!bytes) {
+            throw codedAuthError(
+                'installation_identity_storage_invalid',
+                'stored installation identity is malformed'
+            );
+        }
+        try {
+            installationIdentity = buildInstallationIdentity(nodeCrypto.createPrivateKey({
+                key: bytes,
+                format: 'der',
+                type: 'pkcs8'
+            }));
+            return installationIdentity;
+        } catch (error) {
+            if (error && error.errorCode === 'installation_identity_storage_invalid') throw error;
+            throw codedAuthError(
+                'installation_identity_storage_invalid',
+                'stored installation identity could not be loaded'
+            );
+        }
+    }
+    const generated = nodeCrypto.generateKeyPairSync('ed25519');
+    persistInstallationPrivateKey(generated.privateKey);
+    installationIdentity = buildInstallationIdentity(generated.privateKey);
+    return installationIdentity;
+}
+
+function canonicalAuthProofBytes(fields) {
+    return Buffer.from(JSON.stringify({
+        purpose: 'wails-ingress-auth-v4',
+        challenge: fields.challenge,
+        version: fields.version,
+        protocolVersion: fields.protocolVersion,
+        policySchemaVersion: fields.policySchemaVersion,
+        bootId: fields.bootId,
+        keyId: fields.keyId,
+        publicKey: fields.publicKey,
+        serverName: fields.serverName || ''
+    }), 'utf8');
+}
+
+async function authRequest(version, rotationAttempted = false) {
+    let identity = getInstallationIdentity(false);
+    const rawServerName = String(GetConvar('sv_hostname', '') || '').trim().slice(0, 100);
+    const common = {
+        version,
+        protocolVersion: AUTH_PROTOCOL_VERSION,
+        policySchemaVersion: POLICY_SCHEMA_VERSION,
+        bootId: resourceBootId,
+        keyId: identity.keyId,
+        publicKey: identity.publicKey,
+        ...(rawServerName ? { serverName: rawServerName } : {})
+    };
+
+    let challengeResponse;
+    try {
+        challengeResponse = await postAuthJson('/auth/challenge', common);
+    } catch (error) {
+        if (
+            error
+            && error.errorCode === 'installation_key_rotation_required'
+            && !rotationAttempted
+        ) {
+            identity = getInstallationIdentity(true);
+            return authRequest(version, true);
+        }
+        throw error;
+    }
+    if (!validAuthChallengeResponse(challengeResponse.body)) {
+        throw codedAuthError('auth_protocol_malformed', 'auth challenge response was malformed');
+    }
+    const proof = {
+        ...common,
+        challenge: challengeResponse.body.challenge
+    };
+    const signature = nodeCrypto.sign(
+        null,
+        canonicalAuthProofBytes(proof),
+        identity.privateKey
+    ).toString('base64');
+    const authResponse = await postAuthJson('/auth', { ...proof, signature });
+    if (!validAuthResponse(authResponse.body)) {
+        throw codedAuthError('auth_protocol_malformed', 'auth response was malformed');
+    }
+    selectCachedEvidenceUploadProtocol(authResponse.headers);
+    return authResponse.body;
 }
 
 function send(type, payload) {
@@ -1698,7 +1907,7 @@ function connect(version) {
         log('auth ok, session token acquired, opening websocket', `${wsUrl}/ws`);
         return new Promise((resolve, reject) => {
             let ws;
-            const expectedProtocol = `wails-v3.auth.${auth.sessionToken}`;
+            const expectedProtocol = `wails-v${AUTH_PROTOCOL_VERSION}.auth.${auth.sessionToken}`;
             try {
                 if (websocketSupportsHeaders) {
                     ws = new WebSocket(`${wsUrl}/ws`, {
@@ -1757,7 +1966,10 @@ function connect(version) {
                 }
                 if (!validConnectedMessage(message)) {
                     abortConnectAttempt(attempt, 'invalid_connected_message');
-                    reject(new Error('unexpected first websocket message'));
+                    reject(codedAuthError(
+                        'auth_protocol_malformed',
+                        'unexpected first websocket message'
+                    ));
                     return;
                 }
                 // The general listener below is already registered and receives this same first
@@ -1766,19 +1978,27 @@ function connect(version) {
                 skipNextGeneralMessage = true;
                 sessionInfo = {
                     serverName: message.serverName,
+                    protocolVersion: message.protocolVersion,
+                    policySchemaVersion: message.policySchemaVersion,
+                    sessionMode: message.sessionMode,
                     policyRevision: message.policyRevision,
                     configuration: message.configuration,
                     runtimeSettings: message.runtimeSettings,
-                    gameplayProofEnabled: message.gameplayProofEnabled
+                    gameplayProofEnabled: message.gameplayProofEnabled,
+                    legacyDetectionPolicy: message.legacyDetectionPolicy
                 };
                 socket = ws;
                 resolve({
                     connectionAttemptId: attempt.id,
                     serverName: sessionInfo.serverName,
+                    protocolVersion: sessionInfo.protocolVersion,
+                    policySchemaVersion: sessionInfo.policySchemaVersion,
+                    sessionMode: sessionInfo.sessionMode,
                     policyRevision: sessionInfo.policyRevision,
                     configuration: sessionInfo.configuration,
                     runtimeSettings: sessionInfo.runtimeSettings,
                     gameplayProofEnabled: sessionInfo.gameplayProofEnabled,
+                    legacyDetectionPolicy: sessionInfo.legacyDetectionPolicy,
                     latestVersion: auth.latestVersion
                 });
             };
@@ -2756,6 +2976,7 @@ const WailsTransportV2 = (() => {
         PROTOCOL_VERSION,
         C2S_LANES,
         S2C_LANES,
+        validRuntimeSettings,
         deriveKey,
         buildAad,
         ivFor,

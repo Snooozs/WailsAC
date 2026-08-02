@@ -102,6 +102,20 @@ export async function updateLicenseSettings(
   return request(`/licenses/${id}`, { method: "PATCH", body: JSON.stringify(settings) });
 }
 
+export async function startInstallationEnrollment(
+  id: string,
+  rotate: boolean
+): Promise<License> {
+  return request(`/licenses/${id}/installation-enrollment`, {
+    method: "POST",
+    body: JSON.stringify({ rotate }),
+  });
+}
+
+export async function cancelInstallationEnrollment(id: string): Promise<License> {
+  return request(`/licenses/${id}/installation-enrollment`, { method: "DELETE" });
+}
+
 export async function getServerInfo(licenseId: string): Promise<ServerInfo | null> {
   try {
     return await request(`/licenses/${licenseId}/info`);

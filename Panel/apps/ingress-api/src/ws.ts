@@ -3,6 +3,12 @@ import Redis from "ioredis";
 import type { RawData } from "ws";
 import { db, type License } from "@wails/database";
 import {
+  AUTH_PROTOCOL_VERSION,
+  LEGACY_UPDATE_PROTOCOL_VERSION,
+  POLICY_SCHEMA_VERSION,
+  type IngressSessionMode,
+} from "./auth-protocol.js";
+import {
   INGRESS_SOCKET_OWNER_TAKEOVER_CHANNEL_PREFIX,
   toLicensePolicySnapshot,
   type DownstreamDeliveryMetadata,
@@ -14,8 +20,9 @@ import {
 } from "./downstream-delivery.js";
 import { sendWithCallbackTimeout } from "./bounded-ws-send.js";
 import { resolveCallerIp } from "./lib/client-ip.js";
-import { findLicenseByCallerIp } from "./lib/license-check.js";
+import { findLicenseByCallerIp, normalizeIp } from "./lib/license-check.js";
 import { resolveCallerRateLimitKey } from "./lib/rate-limit-key.js";
+import { hasOpenInitialInstallationEnrollment } from "./installation-enrollment.js";
 import { createOwnershipTransferGuard } from "./ownership-transfer-guard.js";
 import {
   loadLicensePolicySnapshot,
@@ -94,8 +101,10 @@ import {
 } from "./handlers.js";
 
 const REDIS_URL = process.env.REDIS_URL ?? "redis://localhost:56379";
-const redis = new Redis(REDIS_URL);
-const downstreamSubscriber = new Redis(REDIS_URL);
+export const ingressRedis = new Redis(REDIS_URL);
+export const ingressDownstreamSubscriber = new Redis(REDIS_URL);
+const redis = ingressRedis;
+const downstreamSubscriber = ingressDownstreamSubscriber;
 
 const DOWNSTREAM_PREFIX = "license:";
 const DOWNSTREAM_SUFFIX = ":downstream";
@@ -159,6 +168,9 @@ const fivemSockets = new Map<string, import("ws").WebSocket>();
 
 type SocketPolicyState = {
   licenseId: string;
+  bootId: string;
+  installationKeyId: string | null;
+  sessionMode: IngressSessionMode;
   ws: import("ws").WebSocket;
   ownership: SocketOwnership;
   ownershipLost: boolean;
@@ -325,7 +337,7 @@ function startPolicyRefresh(state: SocketPolicyState): void {
  * arriving during an in-flight query trigger another read instead of being coalesced away. */
 function requestPolicyRefresh(licenseId: string): void {
   const state = socketPolicyStates.get(licenseId);
-  if (!state || !state.inboundFence.isOpen()) return;
+  if (!state || state.sessionMode !== "full" || !state.inboundFence.isOpen()) return;
   state.refreshRequested += 1;
   startPolicyRefresh(state);
 }
@@ -545,7 +557,15 @@ async function handlePolicyReconciliation(licenseId: string): Promise<HandlerRes
   return { ok: true, data: snapshot };
 }
 
-async function routeMessage(license: License, message: IncomingMessage): Promise<HandlerResult> {
+async function routeMessage(
+  license: License,
+  message: IncomingMessage,
+  sessionMode: IngressSessionMode,
+  protocolVersion: number
+): Promise<HandlerResult> {
+  if (sessionMode === "update_only" && message.type !== "getUpdate") {
+    return { ok: false, error: "update_only_session" };
+  }
   switch (message.type) {
     case "heartbeat": {
       const heartbeat = await handleHeartbeat(license, message.payload);
@@ -590,8 +610,21 @@ async function routeMessage(license: License, message: IncomingMessage): Promise
       return handleGetBans(license);
     case "getPolicy":
       return handlePolicyReconciliation(license.id);
-    case "getUpdate":
-      return handleGetUpdate(license, message.payload);
+    case "getUpdate": {
+      const update = await handleGetUpdate(license, message.payload);
+      if (
+        protocolVersion === LEGACY_UPDATE_PROTOCOL_VERSION
+        && (
+          !update.ok
+          || !update.data
+          || typeof update.data !== "object"
+          || (update.data as { upToDate?: unknown }).upToDate !== false
+        )
+      ) {
+        return { ok: false, error: "protocol_upgrade_required" };
+      }
+      return update;
+    }
     case "reportIntegrity":
       return handleReportIntegrity(license, message.payload);
     default:
@@ -600,11 +633,12 @@ async function routeMessage(license: License, message: IncomingMessage): Promise
 }
 
 /**
- * The ingress-api's session layer: a FiveM server calls POST /auth (IP-pinned, no signature)
- * to get a one-time sessionToken, then must open this WebSocket within 5 minutes using it. Once
- * connected, the token is consumed — the socket itself is the credential for its whole
+ * The ingress-api's session layer: a FiveM server proves its enrolled Ed25519 installation key
+ * through a single-use challenge while the source IP remains pinned to the license. POST /auth
+ * returns a one-time token that must be opened within 45 seconds. Once connected, the token is
+ * consumed — the socket itself is the credential for its whole
  * lifetime, no further signing needed per message. Closing the socket ends the session; the
- * FiveM client must re-auth to get a fresh token for a new connection (see Root-CLAUDE.md).
+ * FiveM client must re-auth to get a fresh token for a new connection (see AGENTS.md).
  */
 export function attachIngressWebSocket(server: Server) {
   const wss = createIngressWebSocketServer();
@@ -668,8 +702,36 @@ export function attachIngressWebSocket(server: Server) {
       return;
     }
 
+    const authenticatedSession = redemption.session;
+    const legacyUpdateSession =
+      authenticatedSession.protocolVersion === LEGACY_UPDATE_PROTOCOL_VERSION;
+    const validProtocolBinding = legacyUpdateSession
+      ? authenticatedSession.sessionMode === "update_only"
+        && authenticatedSession.policySchemaVersion === 0
+        && authenticatedSession.installationKeyId === null
+        && hasOpenInitialInstallationEnrollment(license, new Date())
+      : authenticatedSession.protocolVersion === AUTH_PROTOCOL_VERSION
+        && authenticatedSession.policySchemaVersion === POLICY_SCHEMA_VERSION
+        && authenticatedSession.installationKeyId === license.installationKeyId;
+    if (
+      authenticatedSession.callerIp !== normalizeIp(callerIp)
+      || !validProtocolBinding
+      || (
+        credential.protocolVersion !== undefined
+        && credential.protocolVersion !== authenticatedSession.protocolVersion
+      )
+    ) {
+      console.warn(`[ingress-auth] rejected stale installation session for license ${license.id}`);
+      socket.destroy();
+      return;
+    }
+
     // Successful redemption is now bound atomically to this already-validated license id.
-    const ownership = await acquireSocketOwnership(redis, license.id);
+    const ownership = await acquireSocketOwnership(
+      redis,
+      license.id,
+      authenticatedSession.bootId
+    );
     let ownershipTransferred = false;
     const ownershipTransferGuard = createOwnershipTransferGuard(
       socket,
@@ -703,6 +765,9 @@ export function attachIngressWebSocket(server: Server) {
       fivemSockets.set(license.id, ws);
       const policyState: SocketPolicyState = {
         licenseId: license.id,
+        bootId: authenticatedSession.bootId,
+        installationKeyId: authenticatedSession.installationKeyId,
+        sessionMode: authenticatedSession.sessionMode,
         ws,
         ownership,
         ownershipLost: false,
@@ -735,7 +800,19 @@ export function attachIngressWebSocket(server: Server) {
         const revalidation: Promise<boolean> = (async () => {
           try {
             if (!(await verifySocketOwnership(policyState))) return false;
-            const current = await revalidateLicenseSession(activeLicense.id, callerIp);
+            const current = legacyUpdateSession
+              ? await findLicenseByCallerIp(callerIp).then((check) =>
+                check.ok
+                  && check.license.id === activeLicense.id
+                  && hasOpenInitialInstallationEnrollment(check.license, new Date())
+                  ? check.license
+                  : null
+              )
+              : await revalidateLicenseSession(
+                activeLicense.id,
+                callerIp,
+                authenticatedSession.installationKeyId!
+              );
             if (!current) {
               policyState.inboundFence.seal();
               if (isCurrentPolicySocket(policyState) && ws.readyState === ws.OPEN) {
@@ -807,7 +884,19 @@ export function attachIngressWebSocket(server: Server) {
       const connectionReady: Promise<void> = (async () => {
         try {
           if (!(await verifySocketOwnership(policyState))) return;
-          const current = await revalidateLicenseSession(license.id, callerIp);
+          const current = legacyUpdateSession
+            ? await findLicenseByCallerIp(callerIp).then((check) =>
+              check.ok
+                && check.license.id === license.id
+                && hasOpenInitialInstallationEnrollment(check.license, new Date())
+                ? check.license
+                : null
+            )
+            : await revalidateLicenseSession(
+              license.id,
+              callerIp,
+              authenticatedSession.installationKeyId!
+            );
           if (!current) {
             policyState.inboundFence.seal();
             if (isCurrentPolicySocket(policyState)) ws.terminate();
@@ -833,11 +922,20 @@ export function attachIngressWebSocket(server: Server) {
             || ws.readyState !== ws.OPEN
           ) return;
           setGameplayProofEnabled(license.id, snapshot.gameplayProofEnabled);
-          ws.send(JSON.stringify({
-            type: "connected",
-            serverName: current.serverName,
-            ...snapshot,
-          }));
+          ws.send(JSON.stringify(legacyUpdateSession
+            ? {
+              type: "connected",
+              serverName: current.serverName,
+              ...snapshot,
+            }
+            : {
+              type: "connected",
+              serverName: current.serverName,
+              protocolVersion: AUTH_PROTOCOL_VERSION,
+              policySchemaVersion: POLICY_SCHEMA_VERSION,
+              sessionMode: authenticatedSession.sessionMode,
+              ...snapshot,
+            }));
           policyState.lastSentRevision = snapshot.policyRevision;
           policyState.ready = true;
           // Do not emit any push yet. `connected` resolving inside ingress.js precedes delivery of
@@ -855,6 +953,29 @@ export function attachIngressWebSocket(server: Server) {
         if (!connectionInitialized || !isCurrentPolicySocket(policyState)) return false;
         policyState.pushReady = true;
         try {
+          if (
+            authenticatedSession.serverName
+            && authenticatedSession.serverName !== activeLicense.serverName
+          ) {
+            const updatedName = await db.license.updateMany({
+              where: {
+                id: activeLicense.id,
+                installationKeyId: authenticatedSession.installationKeyId,
+              },
+              data: { serverName: authenticatedSession.serverName },
+            });
+            if (updatedName.count !== 1) throw new Error("server_name_session_fence_failed");
+            activeLicense = { ...activeLicense, serverName: authenticatedSession.serverName };
+          }
+          if (policyState.sessionMode === "update_only") {
+            while (policyState.pendingDownstream.length > 0) {
+              const pending = policyState.pendingDownstream.shift()!;
+              releasePendingWork(policyState.pendingDownstreamBudget, pending.bytes);
+            }
+            policyState.downstreamReady = true;
+            policyState.initializing = false;
+            return true;
+          }
           // Policy is always reconciled before any queued console/WebRTC/native-watch command.
           await drainPolicyRefreshes(policyState);
           if (
@@ -1028,7 +1149,12 @@ export function attachIngressWebSocket(server: Server) {
 
           let result: HandlerResult;
           try {
-            result = await routeMessage(activeLicense, message);
+            result = await routeMessage(
+              activeLicense,
+              message,
+              authenticatedSession.sessionMode,
+              authenticatedSession.protocolVersion
+            );
           } catch (error) {
             // A database/network failure must still settle the FiveM request. Leaving it to the
             // outer queue catch only logs the exception and makes the caller wait for its timeout,

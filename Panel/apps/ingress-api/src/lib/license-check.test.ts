@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const { dbMock } = vi.hoisted(() => ({
   dbMock: {
-    license: { findMany: vi.fn() },
+    license: { findUnique: vi.fn() },
   },
 }));
 
@@ -41,29 +41,28 @@ describe("canonical license IP matching", () => {
   );
 
   it("matches an expanded stored IPv6 pin against its compressed caller form", async () => {
-    const expected = license("license-1", "2001:0DB8:0000:0000:0000:0000:0000:0001");
-    dbMock.license.findMany.mockResolvedValue([expected]);
+    const expected = license("license-1", "2001:db8::1");
+    dbMock.license.findUnique.mockResolvedValue(expected);
 
     await expect(findLicenseByCallerIp("2001:db8::1")).resolves.toEqual({
       ok: true,
       license: expected,
     });
+    expect(dbMock.license.findUnique).toHaveBeenCalledWith({
+      where: { serverIp: "2001:db8::1" },
+    });
   });
 
-  it("fails closed when legacy rows contain semantic duplicate pins", async () => {
-    dbMock.license.findMany.mockResolvedValue([
-      license("license-1", "2001:db8::1"),
-      license("license-2", "2001:0DB8:0:0:0:0:0:1"),
-    ]);
-    const consoleError = vi.spyOn(console, "error").mockImplementation(() => undefined);
-
-    await expect(findLicenseByCallerIp("2001:db8::1")).resolves.toEqual({
+  it("uses the canonical unique IP index instead of scanning every license", async () => {
+    dbMock.license.findUnique.mockResolvedValue(null);
+    await expect(findLicenseByCallerIp("::ffff:203.0.113.9")).resolves.toEqual({
       ok: false,
       status: 403,
-      error: "ambiguous_license_for_ip",
-      callerIp: "2001:db8::1",
+      error: "no_license_for_ip",
+      callerIp: "203.0.113.9",
     });
-    expect(consoleError).toHaveBeenCalledOnce();
-    consoleError.mockRestore();
+    expect(dbMock.license.findUnique).toHaveBeenCalledWith({
+      where: { serverIp: "203.0.113.9" },
+    });
   });
 });

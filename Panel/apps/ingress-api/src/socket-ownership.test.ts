@@ -9,6 +9,7 @@ import {
   publishIfSocketOwnerCurrent,
   releaseSocketOwnership,
   renewSocketOwnership,
+  ingressSocketBootKey,
   socketOwnershipMatchesTarget,
 } from "./socket-ownership.js";
 
@@ -30,23 +31,28 @@ class FakeOwnershipRedis {
     ...args: Array<string | number>
   ): Promise<unknown> {
     const strings = args.map(String);
-    if (keyCount === 2 && script.includes('redis.call("INCR"')) {
-      const [leaseKey, generationKey, ownerToken, , takeoverChannel] = strings;
+    if (keyCount === 3 && script.includes('redis.call("INCR"')) {
+      const [leaseKey, generationKey, bootKey, bootId, ownerToken, , takeoverChannel] = strings;
+      const current = this.values.get(leaseKey!);
+      if (current && this.values.get(bootKey!) !== bootId) return null;
       const generation = (this.generations.get(generationKey!) ?? 0) + 1;
       this.generations.set(generationKey!, generation);
       const owner = `${generation}:${ownerToken}`;
       this.values.set(leaseKey!, owner);
+      this.values.set(bootKey!, bootId!);
       this.publications.push({ channel: takeoverChannel!, message: owner });
       return owner;
     }
-    if (keyCount === 1 && script.includes('redis.call("PEXPIRE"')) {
-      const [leaseKey, expected] = strings;
-      return this.values.get(leaseKey!) === expected ? 1 : 0;
+    if (keyCount === 2 && script.includes('redis.call("PEXPIRE"')) {
+      const [leaseKey, bootKey, expected, bootId] = strings;
+      return this.values.get(leaseKey!) === expected
+        && this.values.get(bootKey!) === bootId ? 1 : 0;
     }
-    if (keyCount === 1 && script.includes('redis.call("DEL"')) {
-      const [leaseKey, expected] = strings;
-      if (this.values.get(leaseKey!) !== expected) return 0;
+    if (keyCount === 2 && script.includes('redis.call("DEL"')) {
+      const [leaseKey, bootKey, expected, bootId] = strings;
+      if (this.values.get(leaseKey!) !== expected || this.values.get(bootKey!) !== bootId) return 0;
       this.values.delete(leaseKey!);
+      this.values.delete(bootKey!);
       return 1;
     }
     if (keyCount === 1 && script.includes('redis.call("PUBLISH"')) {
@@ -62,12 +68,14 @@ class FakeOwnershipRedis {
 const LICENSE_ID = "license-1";
 const TOKEN_A = "a".repeat(64);
 const TOKEN_B = "b".repeat(64);
+const BOOT_A = "c".repeat(64);
+const BOOT_B = "d".repeat(64);
 
 describe("cross-replica socket ownership", () => {
   it("atomically fences A when B takes over with a newer generation", async () => {
     const redis = new FakeOwnershipRedis();
-    const ownerA = await acquireSocketOwnership(redis as never, LICENSE_ID, TOKEN_A);
-    const ownerB = await acquireSocketOwnership(redis as never, LICENSE_ID, TOKEN_B);
+    const ownerA = await acquireSocketOwnership(redis as never, LICENSE_ID, BOOT_A, TOKEN_A);
+    const ownerB = await acquireSocketOwnership(redis as never, LICENSE_ID, BOOT_A, TOKEN_B);
 
     expect(ownerA).toMatchObject({ generation: "1", ownerToken: TOKEN_A });
     expect(ownerB).toMatchObject({ generation: "2", ownerToken: TOKEN_B });
@@ -87,10 +95,24 @@ describe("cross-replica socket ownership", () => {
     expect(socketOwnershipMatchesTarget(ownerB, ownerB)).toBe(true);
   });
 
+  it("rejects takeover from another resource boot until the active lease is released", async () => {
+    const redis = new FakeOwnershipRedis();
+    const ownerA = await acquireSocketOwnership(redis as never, LICENSE_ID, BOOT_A, TOKEN_A);
+    await expect(
+      acquireSocketOwnership(redis as never, LICENSE_ID, BOOT_B, TOKEN_B)
+    ).rejects.toThrow("concurrent_boot_active");
+    expect(redis.values.get(ingressSocketOwnerKey(LICENSE_ID))).toBe(ownerA.value);
+    expect(redis.values.get(ingressSocketBootKey(LICENSE_ID))).toBe(BOOT_A);
+    expect(await releaseSocketOwnership(redis as never, ownerA)).toBe(true);
+    await expect(
+      acquireSocketOwnership(redis as never, LICENSE_ID, BOOT_B, TOKEN_B)
+    ).resolves.toMatchObject({ bootId: BOOT_B });
+  });
+
   it("uses the lease key rather than stale Pub/Sub ordering as ownership truth", async () => {
     const redis = new FakeOwnershipRedis();
-    const ownerA = await acquireSocketOwnership(redis as never, LICENSE_ID, TOKEN_A);
-    const ownerB = await acquireSocketOwnership(redis as never, LICENSE_ID, TOKEN_B);
+    const ownerA = await acquireSocketOwnership(redis as never, LICENSE_ID, BOOT_A, TOKEN_A);
+    const ownerB = await acquireSocketOwnership(redis as never, LICENSE_ID, BOOT_A, TOKEN_B);
     const closeA = vi.fn();
     const closeB = vi.fn();
 
@@ -104,8 +126,8 @@ describe("cross-replica socket ownership", () => {
 
   it("does not let stale renew or cleanup overwrite/delete the new owner", async () => {
     const redis = new FakeOwnershipRedis();
-    const ownerA = await acquireSocketOwnership(redis as never, LICENSE_ID, TOKEN_A);
-    const ownerB = await acquireSocketOwnership(redis as never, LICENSE_ID, TOKEN_B);
+    const ownerA = await acquireSocketOwnership(redis as never, LICENSE_ID, BOOT_A, TOKEN_A);
+    const ownerB = await acquireSocketOwnership(redis as never, LICENSE_ID, BOOT_A, TOKEN_B);
 
     expect(await renewSocketOwnership(redis as never, ownerA)).toBe(false);
     expect(await releaseSocketOwnership(redis as never, ownerA)).toBe(false);
@@ -117,8 +139,8 @@ describe("cross-replica socket ownership", () => {
 
   it("atomically prevents stale owners from publishing delivery ACKs", async () => {
     const redis = new FakeOwnershipRedis();
-    const ownerA = await acquireSocketOwnership(redis as never, LICENSE_ID, TOKEN_A);
-    const ownerB = await acquireSocketOwnership(redis as never, LICENSE_ID, TOKEN_B);
+    const ownerA = await acquireSocketOwnership(redis as never, LICENSE_ID, BOOT_A, TOKEN_A);
+    const ownerB = await acquireSocketOwnership(redis as never, LICENSE_ID, BOOT_A, TOKEN_B);
     redis.publications.length = 0;
 
     expect(await publishIfSocketOwnerCurrent(
@@ -144,7 +166,7 @@ describe("cross-replica socket ownership", () => {
 
   it("fails closed on lease expiry and Redis verification errors", async () => {
     const redis = new FakeOwnershipRedis();
-    const owner = await acquireSocketOwnership(redis as never, LICENSE_ID, TOKEN_A);
+    const owner = await acquireSocketOwnership(redis as never, LICENSE_ID, BOOT_A, TOKEN_A);
     const onLost = vi.fn();
 
     redis.values.delete(ingressSocketOwnerKey(LICENSE_ID));

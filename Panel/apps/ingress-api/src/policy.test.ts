@@ -82,16 +82,17 @@ describe("authoritative ingress policy snapshots", () => {
       id: "license-1",
       isBanned: false,
       expiresAt: new Date(Date.now() + 60_000),
-      serverIp: "::ffff:203.0.113.7",
+      serverIp: "203.0.113.7",
+      installationKeyId: "a".repeat(64),
       policyRevision: 4,
     };
-    dbMock.license.findMany.mockResolvedValue([current]);
+    dbMock.license.findUnique.mockResolvedValue(current);
 
     await expect(
-      revalidateLicenseSession("license-1", "203.0.113.7")
+      revalidateLicenseSession("license-1", "203.0.113.7", "a".repeat(64))
     ).resolves.toBe(current);
-    expect(dbMock.license.findMany).toHaveBeenCalledWith({
-      where: { serverIp: { not: null } },
+    expect(dbMock.license.findUnique).toHaveBeenCalledWith({
+      where: { serverIp: "203.0.113.7" },
     });
   });
 
@@ -101,16 +102,37 @@ describe("authoritative ingress policy snapshots", () => {
     { isBanned: false, expiresAt: null, serverIp: "198.51.100.8" },
     { isBanned: false, expiresAt: null, serverIp: null },
   ])("rejects heartbeat reconciliation after license trust drift: %o", async (current) => {
-    dbMock.license.findMany.mockResolvedValue([{ id: "license-1", ...current }]);
+    dbMock.license.findUnique.mockResolvedValue(
+      current.serverIp === "203.0.113.7"
+        ? {
+            id: "license-1",
+            installationKeyId: "a".repeat(64),
+            ...current,
+          }
+        : null
+    );
     await expect(
-      revalidateLicenseSession("license-1", "203.0.113.7")
+      revalidateLicenseSession("license-1", "203.0.113.7", "a".repeat(64))
+    ).resolves.toBeNull();
+  });
+
+  it("rejects a session after installation-key rotation", async () => {
+    dbMock.license.findUnique.mockResolvedValue({
+      id: "license-1",
+      isBanned: false,
+      expiresAt: null,
+      serverIp: "203.0.113.7",
+      installationKeyId: "b".repeat(64),
+    });
+    await expect(
+      revalidateLicenseSession("license-1", "203.0.113.7", "a".repeat(64))
     ).resolves.toBeNull();
   });
 
   it("propagates a database failure to the upgrade safety wrapper", async () => {
-    dbMock.license.findMany.mockRejectedValueOnce(new Error("database unavailable"));
+    dbMock.license.findUnique.mockRejectedValueOnce(new Error("database unavailable"));
     await expect(
-      revalidateLicenseSession("license-1", "203.0.113.7")
+      revalidateLicenseSession("license-1", "203.0.113.7", "a".repeat(64))
     ).rejects.toThrow("database unavailable");
   });
 });

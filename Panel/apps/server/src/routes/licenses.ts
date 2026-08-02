@@ -188,20 +188,11 @@ licensesRouter.patch("/licenses/:id", async (req, res) => {
 
   try {
     if (nextServerIp) {
-      const existingPins = await db.license.findMany({
-        where: {
-          id: { not: license.id },
-          serverIp: { not: null },
-        },
-        select: { id: true, serverIp: true },
+      const existingPin = await db.license.findUnique({
+        where: { serverIp: nextServerIp },
+        select: { id: true },
       });
-      if (
-        existingPins.some(
-          (candidate) =>
-            candidate.serverIp !== null
-            && canonicalizeIpAddress(candidate.serverIp) === nextServerIp
-        )
-      ) {
+      if (existingPin && existingPin.id !== license.id) {
         return res.status(409).json({ error: "ip_already_in_use" });
       }
     }
@@ -265,6 +256,48 @@ licensesRouter.patch("/licenses/:id", async (req, res) => {
     }
     throw err;
   }
+});
+
+const installationEnrollmentSchema = z.object({
+  rotate: z.boolean(),
+}).strict();
+
+licensesRouter.post("/licenses/:id/installation-enrollment", async (req, res) => {
+  const license = await getLicenseForOwnerOrPlatformAdmin(req.params.id, req.user!);
+  if (!license) return res.status(404).json({ error: "not_found" });
+  const parsed = installationEnrollmentSchema.safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error: "invalid_body" });
+
+  const hasIdentity = Boolean(license.installationKeyId && license.installationPublicKey);
+  if (hasIdentity !== parsed.data.rotate) {
+    return res.status(409).json({
+      error: hasIdentity
+        ? "installation_already_enrolled"
+        : "installation_not_enrolled",
+    });
+  }
+
+  const updated = await db.license.update({
+    where: { id: license.id },
+    data: {
+      installationEnrollmentExpiresAt: new Date(Date.now() + 5 * 60_000),
+      installationRotationPending: parsed.data.rotate,
+    },
+  });
+  res.json(serializeLicense(updated));
+});
+
+licensesRouter.delete("/licenses/:id/installation-enrollment", async (req, res) => {
+  const license = await getLicenseForOwnerOrPlatformAdmin(req.params.id, req.user!);
+  if (!license) return res.status(404).json({ error: "not_found" });
+  const updated = await db.license.update({
+    where: { id: license.id },
+    data: {
+      installationEnrollmentExpiresAt: null,
+      installationRotationPending: false,
+    },
+  });
+  res.json(serializeLicense(updated));
 });
 
 licensesRouter.get("/licenses/:id/configuration", async (req, res) => {

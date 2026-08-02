@@ -17,30 +17,47 @@ type OwnershipRedis = Pick<Redis, "eval" | "get">;
 
 export type SocketOwnership = DownstreamSocketTarget & {
   licenseId: string;
+  bootId: string;
   value: string;
 };
 
+export function ingressSocketBootKey(licenseId: string): string {
+  return `ingress:socket-boot:${licenseId}`;
+}
+
 const ACQUIRE_SCRIPT = `
+local current = redis.call("GET", KEYS[1])
+if current then
+  local currentBoot = redis.call("GET", KEYS[3])
+  if not currentBoot or currentBoot ~= ARGV[1] then
+    return false
+  end
+end
 local generation = redis.call("INCR", KEYS[2])
-local owner = tostring(generation) .. ":" .. ARGV[1]
-redis.call("SET", KEYS[1], owner, "PX", ARGV[2])
-redis.call("PUBLISH", ARGV[3], owner)
+local owner = tostring(generation) .. ":" .. ARGV[2]
+redis.call("SET", KEYS[1], owner, "PX", ARGV[3])
+redis.call("SET", KEYS[3], ARGV[1], "PX", ARGV[3])
+redis.call("PUBLISH", ARGV[4], owner)
 return owner
 `;
 
 const RENEW_SCRIPT = `
-if redis.call("GET", KEYS[1]) ~= ARGV[1] then
+if redis.call("GET", KEYS[1]) ~= ARGV[1]
+  or redis.call("GET", KEYS[2]) ~= ARGV[2] then
   return 0
 end
-redis.call("PEXPIRE", KEYS[1], ARGV[2])
+redis.call("PEXPIRE", KEYS[1], ARGV[3])
+redis.call("PEXPIRE", KEYS[2], ARGV[3])
 return 1
 `;
 
 const RELEASE_SCRIPT = `
-if redis.call("GET", KEYS[1]) ~= ARGV[1] then
+if redis.call("GET", KEYS[1]) ~= ARGV[1]
+  or redis.call("GET", KEYS[2]) ~= ARGV[2] then
   return 0
 end
 redis.call("DEL", KEYS[1])
+redis.call("DEL", KEYS[2])
 return 1
 `;
 
@@ -53,23 +70,26 @@ return redis.call("PUBLISH", ARGV[2], ARGV[3])
 
 function ownershipFromValue(
   licenseId: string,
+  bootId: string,
   value: unknown
 ): SocketOwnership {
   const target = parseIngressSocketOwner(value);
   if (!target || typeof value !== "string") {
     throw new Error("invalid_socket_ownership_response");
   }
-  return { licenseId, ...target, value };
+  return { licenseId, bootId, ...target, value };
 }
 
 export async function acquireSocketOwnership(
   redis: OwnershipRedis,
   licenseId: string,
+  bootId: string,
   ownerToken = randomBytes(32).toString("hex"),
   leaseTtlMs = SOCKET_OWNERSHIP_LEASE_TTL_MS
 ): Promise<SocketOwnership> {
   if (
     !isDownstreamLicenseId(licenseId)
+    || !/^[a-f0-9]{64}$/.test(bootId)
     || !/^[a-f0-9]{64}$/.test(ownerToken)
     || !Number.isSafeInteger(leaseTtlMs)
     || leaseTtlMs < 1_000
@@ -79,14 +99,17 @@ export async function acquireSocketOwnership(
   }
   const value = await redis.eval(
     ACQUIRE_SCRIPT,
-    2,
+    3,
     ingressSocketOwnerKey(licenseId),
     ingressSocketOwnerGenerationKey(licenseId),
+    ingressSocketBootKey(licenseId),
+    bootId,
     ownerToken,
     String(leaseTtlMs),
     ingressSocketOwnerTakeoverChannel(licenseId)
   );
-  return ownershipFromValue(licenseId, value);
+  if (value === null) throw new Error("concurrent_boot_active");
+  return ownershipFromValue(licenseId, bootId, value);
 }
 
 export async function isSocketOwnershipCurrent(
@@ -117,9 +140,11 @@ export async function renewSocketOwnership(
 ): Promise<boolean> {
   const result = Number(await redis.eval(
     RENEW_SCRIPT,
-    1,
+    2,
     ingressSocketOwnerKey(ownership.licenseId),
+    ingressSocketBootKey(ownership.licenseId),
     ownership.value,
+    ownership.bootId,
     String(leaseTtlMs)
   ));
   return result === 1;
@@ -131,9 +156,11 @@ export async function releaseSocketOwnership(
 ): Promise<boolean> {
   const result = Number(await redis.eval(
     RELEASE_SCRIPT,
-    1,
+    2,
     ingressSocketOwnerKey(ownership.licenseId),
-    ownership.value
+    ingressSocketBootKey(ownership.licenseId),
+    ownership.value,
+    ownership.bootId
   ));
   return result === 1;
 }

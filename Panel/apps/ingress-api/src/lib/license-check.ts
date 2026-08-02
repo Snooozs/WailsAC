@@ -20,12 +20,10 @@ export type LicenseCheckResult =
   | { ok: false; status: number; error: string; callerIp?: string };
 
 /**
- * Shared gate for both the HTTP /auth bootstrap and the WebSocket upgrade. There's no license
- * key sent by the client at all anymore, let alone a shared secret — the caller's source IP
- * *is* the credential: whichever License has this exact serverIp (unique in the schema) is the
- * one that gets authenticated, provided it's not banned/expired. No IP pinned to any license =
- * no match = rejected. See Root-CLAUDE.md for why (customer sets the IP once in the Panel,
- * nothing to configure on the FiveM server beyond that).
+ * Shared license selector for HTTP bootstrap and the WebSocket upgrade. No license key or shared
+ * secret is sent by the resource: the canonical source IP selects one unique eligible License,
+ * then the auth protocol separately requires proof from that License's enrolled installation key.
+ * An IP match by itself is therefore never a completed authentication.
  */
 export async function findLicenseByCallerIp(callerIp: string): Promise<LicenseCheckResult> {
   const normalized = normalizeIp(callerIp);
@@ -33,14 +31,8 @@ export async function findLicenseByCallerIp(callerIp: string): Promise<LicenseCh
     return { ok: false, status: 403, error: "no_license_for_ip", callerIp: "unknown" };
   }
 
-  const candidates = await db.license.findMany({ where: { serverIp: { not: null } } });
-  const matches = candidates.filter(
-    (candidate) =>
-      candidate.serverIp !== null
-      && normalizeIp(candidate.serverIp) === normalized
-  );
-
-  if (matches.length === 0) {
+  const license = await db.license.findUnique({ where: { serverIp: normalized } });
+  if (!license) {
     return {
       ok: false,
       status: 403,
@@ -48,22 +40,6 @@ export async function findLicenseByCallerIp(callerIp: string): Promise<LicenseCh
       callerIp: displayIp(callerIp),
     };
   }
-  // Older rows can predate canonical writes and the database's raw-string unique constraint.
-  // Picking the first semantic match would authenticate and route commands under an arbitrary
-  // license, so ambiguity is an operator-visible fail-closed state.
-  if (matches.length !== 1) {
-    console.error(
-      `Ambiguous license IP pin for ${normalized}: ${matches.map((match) => match.id).join(", ")}`
-    );
-    return {
-      ok: false,
-      status: 403,
-      error: "ambiguous_license_for_ip",
-      callerIp: displayIp(callerIp),
-    };
-  }
-
-  const license = matches[0]!;
   if (license.isBanned) return { ok: false, status: 403, error: "license_banned" };
   if (license.expiresAt && license.expiresAt < new Date()) {
     return { ok: false, status: 403, error: "license_expired" };

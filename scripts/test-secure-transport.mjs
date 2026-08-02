@@ -78,6 +78,51 @@ function loadTransportCore(bindings = {}) {
 }
 
 const transport = loadTransportCore();
+const baseRuntimeSettings = {
+  EnableBans: true,
+  BanIpAddress: false,
+  LogConnectionsToConsole: true,
+  LogOnConnect: true,
+  LogOnDisconnect: true,
+  AntiVPN: false,
+  AntiXSSInjections: true,
+  AntiConnectionDupe: true,
+  RequireDiscord: false,
+  RequireAlphanumericName: false,
+  EnableAntiBackdoors: true,
+  StopServerWhenDetected: false,
+  BanDuration: 0,
+  BanMessage: "You have been banned from this server.",
+  CommandPrefix: "!",
+  IgnoredScripts: [],
+};
+assert.equal(transport.validRuntimeSettings(baseRuntimeSettings), true);
+assert.equal(
+  transport.validRuntimeSettings({
+    ...baseRuntimeSettings,
+    SecurityCoverageAcknowledgedFingerprint: "",
+  }),
+  true,
+);
+assert.equal(
+  transport.validRuntimeSettings({
+    ...baseRuntimeSettings,
+    SecurityCoverageAcknowledgedFingerprint: "a".repeat(64),
+    DisableBypassesForAdmins: false,
+  }),
+  true,
+);
+assert.equal(
+  transport.validRuntimeSettings({
+    ...baseRuntimeSettings,
+    SecurityCoverageAcknowledgedFingerprint: "malformed",
+  }),
+  false,
+);
+assert.equal(
+  transport.validRuntimeSettings({ ...baseRuntimeSettings, UnexpectedSetting: true }),
+  false,
+);
 const session = transport.newSession(42);
 const config = transport.publicSessionConfig(session);
 

@@ -122,6 +122,7 @@ local WailsSessionSecurityPrivate = {
     legacyDetectionPolicy = {},
     detectionConfigHistoryMax = 32,
     protectionHardLockReason = nil,
+    controlPlaneSessionMode = nil,
     -- Runtime gameplay exemptions are granted only by FXServer ACE. Dashboard ownership/member
     -- roles are deliberately unrelated, and this trusted server native is never exposed to the
     -- client or copied into the policy snapshot.
@@ -1873,6 +1874,14 @@ AddEventHandler('wails:internal:result', function(capability, requestId, resultJ
     p:resolve(ok and decoded or { ok = false, error = 'bad result JSON: ' .. tostring(resultJson) })
 end)
 
+AddEventHandler('wails:internal:fatal', function(capability, reason)
+    if not isTrustedInternalEvent(capability) then return end
+    local lock = WailsSessionSecurityPrivate.lockProtectionGate
+    if type(lock) == 'function' then
+        lock(tostring(reason or 'ingress runtime fault'), true)
+    end
+end)
+
 -- Best-effort, not security-critical (unlike bans): a lost batch on a failed flush just means
 -- staff see a gap in diagnostic history, not a missed detection. Buffer is only cleared on a
 -- successful flush - see pushDevLog's own comment on why a failed attempt keeps the entries.
@@ -1972,6 +1981,7 @@ local function lockProtectionGate(reason, hard)
         end
     end
 end
+WailsSessionSecurityPrivate.lockProtectionGate = lockProtectionGate
 
 -- ---------------------------------------------------------------------------
 -- Offline mode (2026-07-23, user-designed): a transient connectivity loss (heartbeat failure,
@@ -3126,12 +3136,14 @@ WailsSessionSecurityPrivate.resyncAfterControlPlaneFault = function(reason)
     WailsSessionSecurityPrivate.authConfigurationReady = false
     WailsSessionSecurityPrivate.policySynchronized = false
     WailsSessionSecurityPrivate.integrityAccepted = false
+    WailsSessionSecurityPrivate.controlPlaneSessionMode = nil
     WailsSessionSecurityPrivate.bootPreflightComplete = false
     WailsSessionSecurityPrivate.bootPreflightGeneration = nil
     pcall(function() ingress():wailsDisconnect('control_plane_resync') end)
     -- An authenticated-but-malformed response is not a connectivity blip. Immediately remove
-    -- every player from the now-untrusted session; only a complete fresh auth + snapshot may reopen.
-    lockProtectionGate(reason or 'authenticated control-plane update was malformed')
+    -- every player from the now-untrusted session. The fatal latch deliberately requires an
+    -- operator-controlled resource restart before a fresh auth + snapshot may reopen the gate.
+    lockProtectionGate(reason or 'authenticated control-plane update was malformed', true)
 end
 
 -- Fetch and queued-ban uploads can each await ingress, and a 200-record replay may therefore keep
@@ -3232,6 +3244,16 @@ local function connect()
             WailsSessionSecurityPrivate.requestedReconnectDelayMs =
                 math.floor(retryAfterMs)
         end
+        local hardAuthErrors = {
+            installation_enrollment_required = 'installation identity enrollment is required',
+            installation_identity_mismatch = 'installation identity does not match this license',
+            installation_identity_storage_invalid = 'installation identity storage is invalid',
+            protocol_upgrade_required = 'resource authentication protocol is unsupported',
+            policy_schema_upgrade_required = 'resource policy schema is unsupported',
+            auth_protocol_malformed = 'authenticated control-plane protocol was malformed',
+        }
+        local hardReason = hardAuthErrors[tostring(result.errorCode or '')]
+        if hardReason then lockProtectionGate(hardReason, true) end
         logDev('connect failed: ' .. tostring(result.error or 'unknown error'))
         return false, result
     end
@@ -3250,6 +3272,9 @@ local function connect()
         or type(result.connectionAttemptId) ~= 'string'
         or #result.connectionAttemptId ~= 24
         or not result.connectionAttemptId:match('^[0-9a-f]+$')
+        or result.protocolVersion ~= 4
+        or result.policySchemaVersion ~= 1
+        or (result.sessionMode ~= 'full' and result.sessionMode ~= 'update_only')
         or (WailsSessionSecurityPrivate.controlPlanePolicyRevision > 0
             and authenticatedPolicy.policyRevision
                 < WailsSessionSecurityPrivate.controlPlanePolicyRevision)
@@ -3263,6 +3288,7 @@ local function connect()
     -- The Panel revision is authoritative and monotone across every policy field. Local client
     -- revisions remain separate because they also preserve in-flight report compatibility.
     WailsSessionSecurityPrivate.commitPolicySnapshot(authenticatedPolicy, reconnecting)
+    WailsSessionSecurityPrivate.controlPlaneSessionMode = result.sessionMode
     WailsSessionSecurityPrivate.authConfigurationReady = true
     WailsSessionSecurityPrivate.policySynchronized = true
     local readyOk, markedReady = pcall(function()
@@ -3384,6 +3410,17 @@ local function logInitialConnectFailure(failure)
         logWarn(('License server rate limit reached; retrying in %.1f seconds.'):format(
             retryAfterMs / 1000
         ))
+    elseif errorCode == 'installation_enrollment_required' then
+        logWarn('Installation enrollment is required. Open the 5-minute window in the Wails panel, then restart Wails.')
+    elseif errorCode == 'installation_identity_mismatch' then
+        logWarn('This Wails installation does not match the identity enrolled for the license.')
+    elseif errorCode == 'installation_identity_storage_invalid' then
+        logWarn('The local Wails installation identity could not be loaded safely.')
+    elseif errorCode == 'protocol_upgrade_required'
+        or errorCode == 'policy_schema_upgrade_required'
+        or errorCode == 'auth_protocol_malformed'
+    then
+        logWarn('This Wails resource and the license server use incompatible auth protocols. Install the latest signed resource build.')
     else
         logWarn('Could not reach the license server yet — retrying in the background. Details: ' ..
             tostring(failure.error or 'unknown error'))
@@ -4448,6 +4485,12 @@ WailsSessionSecurityPrivate.completeBootPreflight = function()
 
     WailsSessionSecurityPrivate.bootPreflightInFlight = true
     local preflightOk, completed = pcall(function()
+        if WailsSessionSecurityPrivate.controlPlaneSessionMode == 'update_only'
+            and not AUTO_UPDATE
+        then
+            lockProtectionGate('signed resource update is required but auto-update is disabled', true)
+            return false
+        end
         if AUTO_UPDATE then
             local updateScheduled, updateCheckComplete = checkForUpdate()
             if not updateCheckComplete then
@@ -4457,6 +4500,10 @@ WailsSessionSecurityPrivate.completeBootPreflight = function()
             if updateScheduled then
                 WailsSessionSecurityPrivate.updatePending = true
                 lockProtectionGate('verified resource update is pending restart')
+                return false
+            end
+            if WailsSessionSecurityPrivate.controlPlaneSessionMode == 'update_only' then
+                lockProtectionGate('update-only session returned no signed update', true)
                 return false
             end
         end

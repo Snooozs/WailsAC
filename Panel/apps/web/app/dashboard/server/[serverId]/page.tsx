@@ -1,10 +1,10 @@
 "use client";
 
 import { useParams } from "next/navigation";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Area, AreaChart, CartesianGrid, XAxis } from "recharts";
 import { toast } from "sonner";
-import { ShieldAlert } from "lucide-react";
+import { KeyRound, ShieldAlert, ShieldCheck } from "lucide-react";
 
 import { ChecksSummaryBadge, SeverityBadge, VersionStatusBadge } from "@/components/status-badge";
 import { Badge } from "@/components/ui/badge";
@@ -30,6 +30,8 @@ import {
   useServerHealth,
   useServerInfo,
   useServerMetrics,
+  useStartInstallationEnrollment,
+  useCancelInstallationEnrollment,
   useUpdateLicenseSettings,
 } from "@/lib/queries";
 
@@ -50,8 +52,8 @@ function ServerDetailsCard({ licenseId }: { licenseId: string }) {
       <CardHeader>
         <CardTitle>Server-IP</CardTitle>
         <CardDescription>
-          The anticheat authenticates at startup from this IP only. Every other IP is rejected,
-          even with a valid license key.
+          This IP selects the license at startup. Every other IP is rejected, and the selected
+          license must still be proven by its enrolled installation identity.
         </CardDescription>
       </CardHeader>
       <CardContent className="space-y-3">
@@ -101,6 +103,114 @@ function ServerDetailsCard({ licenseId }: { licenseId: string }) {
               >
                 {updateSettings.isPending ? "Saving…" : "Save"}
               </Button>
+            </div>
+          </>
+        )}
+      </CardContent>
+    </Card>
+  );
+}
+
+function InstallationIdentityCard({ licenseId }: { licenseId: string }) {
+  const { data: license, isLoading } = useLicense(licenseId);
+  const startEnrollment = useStartInstallationEnrollment(licenseId);
+  const cancelEnrollment = useCancelInstallationEnrollment(licenseId);
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    const timer = window.setInterval(() => setNow(Date.now()), 1_000);
+    return () => window.clearInterval(timer);
+  }, []);
+
+  const expiresAt = license?.installationEnrollmentExpiresAt
+    ? new Date(license.installationEnrollmentExpiresAt).getTime()
+    : 0;
+  const enrollmentActive = expiresAt > now;
+  const secondsRemaining = Math.max(0, Math.ceil((expiresAt - now) / 1_000));
+  const enrolled = Boolean(license?.installationKeyId);
+  const pending = startEnrollment.isPending || cancelEnrollment.isPending;
+
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle>Installation identity</CardTitle>
+        <CardDescription>
+          Binds this license to one cryptographic Wails installation in addition to the server IP.
+          No key or secret has to be copied into server.cfg.
+        </CardDescription>
+      </CardHeader>
+      <CardContent className="space-y-3">
+        {isLoading ? (
+          <Skeleton className="h-20 w-full" />
+        ) : (
+          <>
+            <div className="flex items-start gap-3 border px-3 py-3">
+              {enrolled ? (
+                <ShieldCheck className="mt-0.5 size-5 shrink-0 text-emerald-500" />
+              ) : (
+                <KeyRound className="mt-0.5 size-5 shrink-0 text-amber-500" />
+              )}
+              <div className="min-w-0 space-y-1">
+                <p className="text-sm font-medium">
+                  {enrolled ? "Cryptographic identity enrolled" : "Enrollment required"}
+                </p>
+                <p className="text-xs text-muted-foreground">
+                  {enrolled
+                    ? `Key ID ${license?.installationKeyId?.slice(0, 12)}…`
+                    : "Wails stays fail-closed until an enrollment window is opened and the resource starts."}
+                </p>
+                {license?.installationEnrolledAt && (
+                  <p className="text-xs text-muted-foreground">
+                    Enrolled {formatRelative(license.installationEnrolledAt)}
+                  </p>
+                )}
+              </div>
+            </div>
+
+            {enrollmentActive && (
+              <div className="border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-sm text-amber-500">
+                {license?.installationRotationPending ? "Rotation" : "Enrollment"} window open for {secondsRemaining}s.
+                Start or restart Wails now. The window closes after the first valid enrollment.
+              </div>
+            )}
+
+            <div className="flex flex-wrap gap-2">
+              {enrollmentActive ? (
+                <Button
+                  variant="outline"
+                  className="rounded-none"
+                  disabled={pending}
+                  onClick={() => cancelEnrollment.mutate(undefined, {
+                    onSuccess: () => toast.success("Enrollment window closed"),
+                    onError: () => toast.error("Could not close the enrollment window"),
+                  })}
+                >
+                  {cancelEnrollment.isPending ? "Closing…" : "Cancel window"}
+                </Button>
+              ) : (
+                <Button
+                  className="rounded-none"
+                  disabled={pending}
+                  onClick={() => {
+                    if (enrolled && !window.confirm(
+                      "Rotate the installation identity? Wails will generate a new key on its next authentication."
+                    )) return;
+                    startEnrollment.mutate(enrolled, {
+                      onSuccess: () => toast.success(
+                        enrolled
+                          ? "Rotation window open for 5 minutes"
+                          : "Enrollment window open for 5 minutes"
+                      ),
+                      onError: () => toast.error("Could not open the enrollment window"),
+                    });
+                  }}
+                >
+                  {startEnrollment.isPending
+                    ? "Opening…"
+                    : enrolled
+                      ? "Rotate identity"
+                      : "Open 5-minute enrollment"}
+                </Button>
+              )}
             </div>
           </>
         )}
@@ -235,6 +345,7 @@ export default function ServerOverviewPage() {
   return (
     <div className="flex-1 space-y-6 p-4 md:p-6">
       <ServerDetailsCard licenseId={params.serverId} />
+      <InstallationIdentityCard licenseId={params.serverId} />
       <BanReceiptSettingsCard licenseId={params.serverId} />
 
       <div className="grid gap-4 sm:grid-cols-4">

@@ -17,7 +17,7 @@ const {
   publishLicensePolicySnapshotMock: vi.fn(),
   publishDownstreamEventRequiredMock: vi.fn(),
   dbMock: {
-    license: { findMany: vi.fn() },
+    license: { findUnique: vi.fn(), update: vi.fn() },
     serverInfo: { findUnique: vi.fn() },
   },
 }));
@@ -57,6 +57,30 @@ import {
 
 let httpServer: Server | null = null;
 
+function serializedLicense(overrides: Record<string, unknown> = {}) {
+  return {
+    id: "license-1",
+    licenseKey: "WAILS-TEST-KEY",
+    serverName: "Wails Test",
+    serverIp: "203.0.113.10",
+    installationPublicKey: null,
+    installationKeyId: null,
+    installationEnrolledAt: null,
+    installationEnrollmentExpiresAt: null,
+    installationRotationPending: false,
+    bannerUrl: null,
+    appealDiscordUrl: null,
+    licenseType: "BASIC",
+    expiresAt: null,
+    isBanned: false,
+    banReason: null,
+    gameplayProofEnabled: true,
+    policyRevision: 1,
+    createdAt: new Date("2026-08-01T00:00:00.000Z"),
+    ...overrides,
+  };
+}
+
 afterEach(async () => {
   if (!httpServer) return;
   await new Promise<void>((resolve, reject) => {
@@ -68,7 +92,10 @@ afterEach(async () => {
 describe("license settings authorization", () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    dbMock.license.findMany.mockResolvedValue([]);
+    dbMock.license.findUnique.mockResolvedValue(null);
+    dbMock.license.update.mockImplementation(async ({ data }: { data: Record<string, unknown> }) =>
+      serializedLicense(data)
+    );
     dbMock.serverInfo.findUnique.mockResolvedValue(null);
     getLicenseForPermissionMock.mockResolvedValue({
       id: "license-1",
@@ -123,12 +150,7 @@ describe("license settings authorization", () => {
       id: "license-1",
       ownerId: "owner-1",
     });
-    dbMock.license.findMany.mockResolvedValue([
-      {
-        id: "license-2",
-        serverIp: "2001:0DB8:0000:0000:0000:0000:0000:0001",
-      },
-    ]);
+    dbMock.license.findUnique.mockResolvedValue({ id: "license-2" });
     const app = express();
     app.use(express.json());
     app.use((req, _res, next) => {
@@ -209,6 +231,115 @@ describe("license settings authorization", () => {
     expect(publishDownstreamEventRequiredMock).not.toHaveBeenCalled();
   });
 
+  it("opens a bounded first-installation enrollment only for the owner", async () => {
+    getLicenseForOwnerOrPlatformAdminMock.mockResolvedValue({
+      id: "license-1",
+      ownerId: "owner-1",
+      installationKeyId: null,
+      installationPublicKey: null,
+    });
+    const startedAt = Date.now();
+    const app = express();
+    app.use(express.json());
+    app.use((req, _res, next) => {
+      req.user = {
+        id: "owner-1",
+        username: "owner",
+        email: "owner@example.test",
+        isAdmin: false,
+      };
+      next();
+    });
+    app.use(licensesRouter);
+    await new Promise<void>((resolve, reject) => {
+      httpServer = app.listen(0, "127.0.0.1", (error?: Error) => {
+        if (error) reject(error);
+        else resolve();
+      });
+    });
+    const address = httpServer!.address();
+    if (!address || typeof address === "string") throw new Error("missing_test_address");
+
+    const response = await fetch(
+      `http://127.0.0.1:${address.port}/licenses/license-1/installation-enrollment`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ rotate: false }),
+      }
+    );
+
+    expect(response.status).toBe(200);
+    const body = await response.json() as Record<string, unknown>;
+    expect(body.licenseKey).toBe("[redacted]");
+    expect(body).not.toHaveProperty("installationPublicKey");
+    expect(dbMock.license.update).toHaveBeenCalledOnce();
+    const update = dbMock.license.update.mock.calls[0]![0];
+    expect(update.data.installationRotationPending).toBe(false);
+    const expiresAt = update.data.installationEnrollmentExpiresAt as Date;
+    expect(expiresAt.getTime()).toBeGreaterThanOrEqual(startedAt + 5 * 60_000);
+    expect(expiresAt.getTime()).toBeLessThanOrEqual(Date.now() + 5 * 60_000);
+  });
+
+  it("requires the explicit rotation mode and preserves the enrolled public identity", async () => {
+    const keyId = "a".repeat(64);
+    const publicKey = "MCowBQYDK2VwAyEA" + "A".repeat(44);
+    getLicenseForOwnerOrPlatformAdminMock.mockResolvedValue({
+      id: "license-1",
+      ownerId: "owner-1",
+      installationKeyId: keyId,
+      installationPublicKey: publicKey,
+    });
+    dbMock.license.update.mockImplementation(async ({ data }: { data: Record<string, unknown> }) =>
+      serializedLicense({
+        installationPublicKey: publicKey,
+        installationKeyId: keyId,
+        installationEnrolledAt: new Date("2026-08-01T12:00:00.000Z"),
+        ...data,
+      })
+    );
+    const app = express();
+    app.use(express.json());
+    app.use((req, _res, next) => {
+      req.user = {
+        id: "owner-1",
+        username: "owner",
+        email: "owner@example.test",
+        isAdmin: false,
+      };
+      next();
+    });
+    app.use(licensesRouter);
+    await new Promise<void>((resolve, reject) => {
+      httpServer = app.listen(0, "127.0.0.1", (error?: Error) => {
+        if (error) reject(error);
+        else resolve();
+      });
+    });
+    const address = httpServer!.address();
+    if (!address || typeof address === "string") throw new Error("missing_test_address");
+    const url = `http://127.0.0.1:${address.port}/licenses/license-1/installation-enrollment`;
+
+    const rejected = await fetch(url, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ rotate: false }),
+    });
+    expect(rejected.status).toBe(409);
+    expect(dbMock.license.update).not.toHaveBeenCalled();
+
+    const accepted = await fetch(url, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ rotate: true }),
+    });
+    expect(accepted.status).toBe(200);
+    const body = await accepted.json() as Record<string, unknown>;
+    expect(body.installationKeyId).toBe(keyId);
+    expect(body.installationRotationPending).toBe(true);
+    expect(body).not.toHaveProperty("installationPublicKey");
+  });
+
   it("sets the first server IP without trying to invalidate a nonexistent previous session", async () => {
     getLicenseForPermissionMock.mockResolvedValue({
       id: "license-1",
@@ -219,21 +350,9 @@ describe("license settings authorization", () => {
       id: "license-1",
       ownerId: "owner-1",
     });
-    updateLicenseWithPolicyRevisionMock.mockResolvedValue({
-      id: "license-1",
-      licenseKey: "WAILS-TEST-KEY",
-      serverName: "Wails Test",
-      serverIp: "198.51.100.20",
-      bannerUrl: null,
-      appealDiscordUrl: null,
-      licenseType: "BASIC",
-      expiresAt: null,
-      isBanned: false,
-      banReason: null,
-      gameplayProofEnabled: true,
-      policyRevision: 1,
-      createdAt: new Date("2026-08-01T00:00:00.000Z"),
-    });
+    updateLicenseWithPolicyRevisionMock.mockResolvedValue(
+      serializedLicense({ serverIp: "198.51.100.20" })
+    );
     publishDownstreamEventRequiredMock.mockRejectedValue(
       new Error("no_downstream_subscriber:license-1")
     );
@@ -341,21 +460,9 @@ describe("license settings authorization", () => {
       id: "license-1",
       ownerId: "owner-1",
     });
-    updateLicenseWithPolicyRevisionMock.mockResolvedValue({
-      id: "license-1",
-      licenseKey: "WAILS-TEST-KEY",
-      serverName: "Wails Test",
-      serverIp: "198.51.100.20",
-      bannerUrl: null,
-      appealDiscordUrl: null,
-      licenseType: "BASIC",
-      expiresAt: null,
-      isBanned: false,
-      banReason: null,
-      gameplayProofEnabled: false,
-      policyRevision: 1,
-      createdAt: new Date("2026-08-01T00:00:00.000Z"),
-    });
+    updateLicenseWithPolicyRevisionMock.mockResolvedValue(
+      serializedLicense({ serverIp: "198.51.100.20", gameplayProofEnabled: false })
+    );
     publishDownstreamEventRequiredMock.mockRejectedValue(
       new Error("no_active_downstream_owner:license-1")
     );

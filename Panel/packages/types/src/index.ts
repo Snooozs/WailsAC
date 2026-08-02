@@ -16,6 +16,10 @@ export type License = {
   licenseKey: string;
   serverName: string;
   serverIp: string | null;
+  installationKeyId: string | null;
+  installationEnrolledAt: string | null;
+  installationEnrollmentExpiresAt: string | null;
+  installationRotationPending: boolean;
   bannerUrl: string | null;
   appealDiscordUrl: string | null;
   licenseType: LicenseType;

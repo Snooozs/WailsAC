@@ -26,8 +26,13 @@ export async function loadLicensePolicySnapshot(
  * heartbeat, bounding a lost `session:invalidate` notification by the heartbeat interval. */
 export async function revalidateLicenseSession(
   licenseId: string,
-  callerIp: string
+  callerIp: string,
+  installationKeyId: string
 ): Promise<License | null> {
   const check = await findLicenseByCallerIp(callerIp);
-  return check.ok && check.license.id === licenseId ? check.license : null;
+  return check.ok
+    && check.license.id === licenseId
+    && check.license.installationKeyId === installationKeyId
+    ? check.license
+    : null;
 }
