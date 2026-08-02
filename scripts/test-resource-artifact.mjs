@@ -325,7 +325,7 @@ nodeVm.runInNewContext(distSharedJs, builtSharedClientSandbox, {
 builtSharedClientSandbox.SetVehicleFixed(55);
 assert.deepEqual(builtSharedObservations, [{
   nativeName: "SetVehicleFixed",
-  detail: undefined,
+  detail: 55,
 }]);
 
 const builtInstallerFixtureRoot = fs.mkdtempSync(path.join(os.tmpdir(), "wails-built-installer-"));

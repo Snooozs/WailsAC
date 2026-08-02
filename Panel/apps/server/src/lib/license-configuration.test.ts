@@ -9,12 +9,32 @@ import {
 } from "@wails/types";
 
 import {
+  defaultLicenseConfiguration,
   defaultLicenseSettings,
   licenseSettingKeys,
+  withLicenseConfigurationDefaults,
   withLicenseSettingsDefaults,
 } from "./license-configuration.js";
 
 describe("license settings", () => {
+  it("strips non-configurable self-protection keys from customer policy", () => {
+    expect(defaultLicenseConfiguration()).not.toHaveProperty("AntiVanity");
+    const normalized = withLicenseConfigurationDefaults({
+      AntiVanity: false,
+      AntiCheatTamper: false,
+      AntiUnisolatedInjection: false,
+      LegacyDetectionSuite: true,
+    });
+    expect(normalized).not.toHaveProperty("AntiVanity");
+    expect(normalized).not.toHaveProperty("AntiCheatTamper");
+    expect(normalized).not.toHaveProperty("AntiUnisolatedInjection");
+    expect(normalized).not.toHaveProperty("LegacyDetectionSuite");
+    expect(withLicenseSettingsDefaults({ DisableBypassesForAdmins: true }))
+      .not.toHaveProperty("DisableBypassesForAdmins");
+    expect(toRuntimeLicenseSettings({ DisableBypassesForAdmins: true }))
+      .not.toHaveProperty("DisableBypassesForAdmins");
+  });
+
   it("does not expose or accept the removed trust score setting", () => {
     expect(defaultLicenseSettings()).not.toHaveProperty("MaxThreatScore");
     expect(licenseSettingKeys.has("MaxThreatScore")).toBe(false);
@@ -82,7 +102,7 @@ describe("license settings", () => {
 
     expect(
       legacyDetectionPolicyCompatibilityErrors(
-        { LegacyDetectionSuite: true, VehicleWhitelist: true, PedBlacklist: true },
+        { VehicleWhitelist: true, PedBlacklist: true },
         policy
       )
     ).toEqual([
@@ -91,7 +111,7 @@ describe("license settings", () => {
     ]);
     expect(
       legacyDetectionPolicyCompatibilityIssues(
-        { LegacyDetectionSuite: true, VehicleWhitelist: true, PedBlacklist: true },
+        { VehicleWhitelist: true, PedBlacklist: true },
         policy
       )
     ).toEqual([
@@ -101,7 +121,6 @@ describe("license settings", () => {
 
     const repaired = disableLegacyDetectionsWithEmptyLists(
       {
-        LegacyDetectionSuite: true,
         VehicleWhitelist: true,
         PedBlacklist: true,
         Teleport: true,
@@ -109,7 +128,6 @@ describe("license settings", () => {
       policy
     );
     expect(repaired.configuration).toMatchObject({
-      LegacyDetectionSuite: true,
       VehicleWhitelist: false,
       PedBlacklist: false,
       Teleport: true,
@@ -119,16 +137,16 @@ describe("license settings", () => {
     ).toEqual([]);
     expect(
       legacyDetectionPolicyCompatibilityErrors(
-        { LegacyDetectionSuite: false, VehicleWhitelist: true },
+        { VehicleWhitelist: true },
         policy
       )
-    ).toEqual([]);
+    ).toEqual(["VehicleWhitelist_requires_WhiteListedVehicles"]);
 
     policy.WhiteListedVehicles = ["sultan"];
     policy.BlackListedPeds = ["a_c_chimp"];
     expect(
       legacyDetectionPolicyCompatibilityErrors(
-        { LegacyDetectionSuite: true, VehicleWhitelist: true, PedBlacklist: true },
+        { VehicleWhitelist: true, PedBlacklist: true },
         policy
       )
     ).toEqual([]);

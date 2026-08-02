@@ -26,7 +26,12 @@ describe("authoritative ingress policy snapshots", () => {
   it("loads revision and every policy component in one query", async () => {
     dbMock.license.findUnique.mockResolvedValue({
       policyRevision: 12,
-      configuration: { Teleport: true, NoClip: false },
+      configuration: {
+        Teleport: true,
+        NoClip: false,
+        AntiVanity: false,
+        LegacyDetectionSuite: true,
+      },
       settings: {
         EnableBans: true,
         MainWebhook: "https://discord.com/api/webhooks/private",

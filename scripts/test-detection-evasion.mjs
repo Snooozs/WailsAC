@@ -1,0 +1,116 @@
+#!/usr/bin/env node
+
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const client = fs.readFileSync(path.join(root, "Wails", "stuff", "client", "client.lua"), "utf8");
+const server = fs.readFileSync(path.join(root, "Wails", "stuff", "server", "server.lua"), "utf8");
+
+// Sampling is deliberately bounded, not frame-wide. This frustrates a fixed restore cadence while
+// keeping the established confirmation windows and ignore conditions unchanged.
+assert.match(client, /Trusted\.Citizen\.Wait\(Trusted\.math\.random\(1100, 1400\)\)/);
+assert.match(client, /Wails\.Native\.Wait\(Trusted\.math\.random\(850, 1150\)\)/);
+assert.match(client, /Wails\.Native\.Wait\(Trusted\.math\.random\(1700, 2300\)\)/);
+assert.match(server, /nextMovementDelayMs = math\.random\(850, 1150\)/);
+assert.match(server, /nextMovementDelayMs = math\.random\(850, 1150\)/g);
+
+// Both NoClip implementations must stay additive and on the same independent gameplay switch.
+assert.match(client, /currentNoClipStrike\('V15'/);
+assert.match(client, /local function legacyNcEnabled\(\)[\s\S]*isDetectionEnabled\('NoClip'\)/);
+assert.match(server, /'noclip-horizontal', 3, 10000/);
+assert.match(server, /distance > 10 and movementRate > 12 and current\.speed < 1\.5/);
+
+function movementFindings(sample) {
+  if (sample.granted || sample.status !== "ON_FOOT" || sample.health <= 0 || !sample.sameGeneration) {
+    return [];
+  }
+  const movementRate = sample.distance / Math.max(0.001, sample.elapsedSeconds);
+  const findings = [];
+  if (sample.distance > 250) findings.push("teleport");
+  if (sample.speed > 15 && movementRate > 12) findings.push("speed");
+  if (movementRate > 8 && sample.speed < 1.5 && Math.abs(sample.dz) > 1.5) findings.push("noclip");
+  if (sample.distance > 10 && movementRate > 12 && sample.speed < 1.5 && Math.abs(sample.dz) <= 1.5) {
+    findings.push("noclip-horizontal");
+  }
+  return findings;
+}
+
+const base = {
+  elapsedSeconds: 1,
+  granted: false,
+  health: 200,
+  sameGeneration: true,
+  status: "ON_FOOT",
+};
+assert.deepEqual(movementFindings({ ...base, distance: 13, dz: 0, speed: 0.2 }), ["noclip-horizontal"]);
+assert.deepEqual(movementFindings({ ...base, distance: 13, dz: 2, speed: 0.2 }), ["noclip"]);
+assert.deepEqual(movementFindings({ ...base, distance: 20, dz: 0, speed: 20 }), ["speed"]);
+assert.deepEqual(movementFindings({ ...base, distance: 13, dz: 0, speed: 0.2, granted: true }), []);
+assert.deepEqual(movementFindings({ ...base, distance: 13, dz: 0, speed: 0.2, sameGeneration: false }), []);
+
+function confirmedAfter(samples, finding, threshold) {
+  let series = 0;
+  for (const sample of samples) {
+    if (movementFindings(sample).includes(finding)) series += 1;
+    else series = 0;
+    if (series >= threshold) return true;
+  }
+  return false;
+}
+const horizontalToggle = { ...base, distance: 13, dz: 0, speed: 0.2 };
+assert.equal(confirmedAfter([horizontalToggle, horizontalToggle], "noclip-horizontal", 3), false);
+assert.equal(confirmedAfter([horizontalToggle, horizontalToggle, horizontalToggle], "noclip-horizontal", 3), true);
+assert.equal(confirmedAfter([
+  horizontalToggle,
+  { ...base, distance: 1, dz: 0, speed: 1 },
+  horizontalToggle,
+  horizontalToggle,
+], "noclip-horizontal", 3), false, "a clean server sample resets this gameplay strike series");
+
+// Model the production aggregate policy. A whitelisted value still consumes the aggregate budget;
+// a model/event allowlist is a parameter filter, never ownership, distance or role authority.
+function aggregateGuard(events) {
+  const familyLimits = { projectile: 72, explosion: 60, particle: 90, entity: 240, damage: 300, control: 60, sound: 180 };
+  const families = {};
+  let total = 0;
+  return events.map((family) => {
+    total += 1;
+    families[family] = (families[family] ?? 0) + 1;
+    return total > 360 || families[family] > familyLimits[family];
+  });
+}
+assert.equal(aggregateGuard(Array(72).fill("projectile")).at(-1), false);
+assert.equal(aggregateGuard(Array(73).fill("projectile")).at(-1), true);
+assert.equal(aggregateGuard([
+  ...Array(60).fill("projectile"),
+  ...Array(60).fill("explosion"),
+  ...Array(60).fill("particle"),
+  ...Array(60).fill("entity"),
+  ...Array(60).fill("damage"),
+  ...Array(61).fill("sound"),
+]).at(-1), true, "distributed low-and-slow traffic must hit the cross-family total");
+
+function authorizeWhitelistedOperation({ listed, payloadValid, permission, ownerMatches, distance }) {
+  return listed && payloadValid && permission && ownerMatches && distance <= 5;
+}
+assert.equal(authorizeWhitelistedOperation({
+  listed: true,
+  payloadValid: true,
+  permission: false,
+  ownerMatches: false,
+  distance: 500,
+}), false);
+
+function assertOrdered(earlier, later) {
+  const first = server.indexOf(earlier);
+  const second = server.indexOf(later, first + 1);
+  assert.ok(first >= 0 && second > first, `${earlier} must precede ${later}`);
+}
+assertOrdered("aggregateRateExceeded(sender, 'projectile', 72)", "policyHashContains('WhiteListedProjectiles'");
+assertOrdered("aggregateRateExceeded(sender, 'particle', 90)", "policyHashContains('WhiteListedParticles'");
+assertOrdered("aggregateRateExceeded(sender, 'entity', 240)", "policyHashContains('WhiteListedVehicles'");
+
+console.log("detection evasion, jitter, whitelist and low-and-slow vectors: PASS");

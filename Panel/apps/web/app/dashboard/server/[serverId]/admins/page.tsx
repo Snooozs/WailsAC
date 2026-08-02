@@ -27,9 +27,8 @@ import { formatDate } from "@/lib/format";
 import type { Member, Permission } from "@/lib/types";
 import { useAddMember, useLookupDiscordUser, useMembers, useRemoveMember, useUpdateMemberPermissions } from "@/lib/queries";
 
-// Delegated members get dashboard-only permissions. Membership administration and arbitrary
-// FXServer commands are owner/platform-admin-only server controls and intentionally have no
-// checkbox here.
+// Delegated members get dashboard-only permissions. No option, including ALL, grants Wails.Bypass
+// or exempts a player from detections; that can only be assigned as an FXServer ACE.
 const PERMISSION_OPTIONS: { value: Permission; label: string; description: string }[] = [
   { value: "ALL", label: "All dashboard permissions", description: "Full access to the delegatable dashboard actions below" },
   { value: "MANAGE_BANS", label: "Manage bans", description: "View, create, and delete bans" },

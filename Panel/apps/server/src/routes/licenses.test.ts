@@ -18,6 +18,7 @@ const {
   publishDownstreamEventRequiredMock: vi.fn(),
   dbMock: {
     license: { findMany: vi.fn() },
+    serverInfo: { findUnique: vi.fn() },
   },
 }));
 
@@ -68,6 +69,7 @@ describe("license settings authorization", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     dbMock.license.findMany.mockResolvedValue([]);
+    dbMock.serverInfo.findUnique.mockResolvedValue(null);
     getLicenseForPermissionMock.mockResolvedValue({
       id: "license-1",
       ownerId: "owner-1",
@@ -340,7 +342,6 @@ describe("license settings authorization", () => {
     legacyPolicy.WhiteListedVehicles = ["sultan"];
     settings.LegacyDetectionPolicy = legacyPolicy;
     const configuration = withLicenseConfigurationDefaults({
-      LegacyDetectionSuite: true,
       VehicleWhitelist: true,
     });
     const normalizedSettings = withLicenseSettingsDefaults(settings);
@@ -385,7 +386,6 @@ describe("license settings authorization", () => {
     expect(response.status).toBe(200);
     await expect(response.json()).resolves.toMatchObject({
       configuration: {
-        LegacyDetectionSuite: true,
         VehicleWhitelist: true,
       },
       settings: {
@@ -400,10 +400,76 @@ describe("license settings authorization", () => {
     expect(publishLicensePolicySnapshotMock).toHaveBeenCalledOnce();
   });
 
+  it("requires the exact current installer coverage fingerprint before a risky rollout", async () => {
+    const fingerprint = "a".repeat(64);
+    const configuration = withLicenseConfigurationDefaults({});
+    const settings = defaultLicenseSettings();
+    dbMock.serverInfo.findUnique.mockResolvedValue({
+      securityCoverage: {
+        version: 1,
+        fingerprint,
+        requiresAcknowledgement: true,
+      },
+    });
+
+    const app = express();
+    app.use(express.json());
+    app.use((req, _res, next) => {
+      req.user = {
+        id: "owner-1",
+        username: "owner",
+        email: "owner@example.test",
+        isAdmin: false,
+      };
+      next();
+    });
+    app.use(licensesRouter);
+    await new Promise<void>((resolve, reject) => {
+      httpServer = app.listen(0, "127.0.0.1", (error?: Error) => {
+        if (error) reject(error);
+        else resolve();
+      });
+    });
+    const address = httpServer!.address();
+    if (!address || typeof address === "string") throw new Error("missing_test_address");
+    const url = `http://127.0.0.1:${address.port}/licenses/license-1/policy`;
+
+    const rejected = await fetch(url, {
+      method: "PATCH",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ configuration, settings }),
+    });
+    expect(rejected.status).toBe(409);
+    await expect(rejected.json()).resolves.toEqual({
+      error: "security_coverage_acknowledgement_required",
+    });
+    expect(updateLicenseWithPolicyRevisionMock).not.toHaveBeenCalled();
+
+    settings.SecurityCoverageAcknowledgedFingerprint = fingerprint;
+    const normalizedSettings = withLicenseSettingsDefaults(settings);
+    updateLicenseWithPolicyRevisionMock.mockResolvedValue({
+      id: "license-1",
+      policyRevision: 5,
+      configuration,
+      settings: normalizedSettings,
+    });
+    publishLicensePolicySnapshotMock.mockResolvedValue(1);
+    const accepted = await fetch(url, {
+      method: "PATCH",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ configuration, settings }),
+    });
+    expect(accepted.status).toBe(200);
+    expect(updateLicenseWithPolicyRevisionMock).toHaveBeenCalledWith(
+      "license-1",
+      { configuration, settings: normalizedSettings },
+      true
+    );
+  });
+
   it("rejects an atomic policy snapshot that arms an empty legacy list", async () => {
     const settings = defaultLicenseSettings();
     const configuration = withLicenseConfigurationDefaults({
-      LegacyDetectionSuite: true,
       VehicleWhitelist: true,
     });
 

@@ -20,7 +20,15 @@ export function defaultLicenseConfiguration(): LicenseConfiguration {
 export function withLicenseConfigurationDefaults(
   configuration: LicenseConfiguration
 ): LicenseConfiguration {
-  return { ...DEFAULT_LICENSE_CONFIGURATION, ...configuration };
+  const supportedConfiguration = Object.fromEntries(
+    Object.entries(configuration).filter(([key]) =>
+      Object.prototype.hasOwnProperty.call(DEFAULT_LICENSE_CONFIGURATION, key)
+    )
+  ) as LicenseConfiguration;
+  return {
+    ...DEFAULT_LICENSE_CONFIGURATION,
+    ...supportedConfiguration,
+  };
 }
 
 const SETTINGS_DEFAULTS: Readonly<LicenseSettings> = Object.freeze({

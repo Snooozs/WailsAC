@@ -542,6 +542,33 @@ describe("schema validation rejects malformed payloads before any DB/Redis call"
     expect(publishLicenseEventMock).not.toHaveBeenCalled();
   });
 
+  it("handleHealthReport rejects unbounded installer coverage", async () => {
+    const result = await handleHealthReport(fakeLicense, {
+      version: "1.0.0",
+      checks: {},
+      securityCoverage: {
+        version: 1,
+        fingerprint: "a".repeat(64),
+        totals: { total: 97, instrumented: 97, ignored: 0, escrow: 0, unsupported: 0, failed: 0, dynamic: 0 },
+        truncated: false,
+        requiresAcknowledgement: false,
+        resources: Array.from({ length: 97 }, (_, index) => ({
+          name: `resource-${index}`,
+          status: "instrumented",
+          sourceHash: "b".repeat(64),
+          dynamicOutgoing: 0,
+          dynamicHandlers: 0,
+          truncated: false,
+          events: [],
+          criticalEvents: [],
+          requiresAcknowledgement: false,
+        })),
+      },
+    });
+    expect(result).toEqual({ ok: false, error: "invalid_body" });
+    expect(dbMock.serverInfo.upsert).not.toHaveBeenCalled();
+  });
+
   it("enforces finite per-type collection and string bounds before doing work", async () => {
     const tooManyIdentifiers = Array.from({ length: 33 }, (_, index) => ({
       type: "OTHER",
@@ -982,6 +1009,39 @@ describe("handleHealthReport — success path", () => {
       checks: { invokerIntact: true, nativesFrozen: false },
       reportedAt: expect.any(String),
     });
+  });
+
+  it("stores and publishes a bounded installer security inventory", async () => {
+    const coverage = {
+      version: 1 as const,
+      fingerprint: "a".repeat(64),
+      totals: { total: 1, instrumented: 0, ignored: 1, escrow: 0, unsupported: 0, failed: 0, dynamic: 1 },
+      truncated: false,
+      requiresAcknowledgement: true,
+      resources: [{
+        name: "legacy_inventory",
+        status: "ignored" as const,
+        sourceHash: "b".repeat(64),
+        dynamicOutgoing: 1,
+        dynamicHandlers: 0,
+        truncated: false,
+        events: ["inventory:take"],
+        criticalEvents: ["inventory:take"],
+        requiresAcknowledgement: true,
+      }],
+    };
+    expect(await handleHealthReport(fakeLicense, {
+      version: "1.4.2",
+      checks: { installerCoverageComplete: false },
+      securityCoverage: coverage,
+    })).toEqual({ ok: true });
+    expect(dbMock.serverInfo.upsert).toHaveBeenCalledWith(expect.objectContaining({
+      create: expect.objectContaining({ securityCoverage: coverage }),
+      update: expect.objectContaining({ securityCoverage: coverage }),
+    }));
+    expect(publishLicenseEventMock).toHaveBeenCalledWith("lic-1", "server:health", expect.objectContaining({
+      securityCoverage: coverage,
+    }));
   });
 
   it("accepts an empty checks map (open map, no required keys)", async () => {

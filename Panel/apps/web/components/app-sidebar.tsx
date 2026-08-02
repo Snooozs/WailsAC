@@ -2,6 +2,7 @@
 
 import {
   Ban,
+  BookOpen,
   Download,
   Drama,
   FileText,
@@ -43,6 +44,7 @@ import type { License } from "@/lib/types";
 
 const mainNav = [
   { title: "Dashboard", url: "/dashboard", icon: LayoutDashboard },
+  { title: "Docs", url: "/docs", icon: BookOpen },
   { title: "Redeem", url: "/dashboard/redeem", icon: Gift },
   { title: "Download", url: "/dashboard/download", icon: Download },
   { title: "Models", url: "/dashboard/models", icon: Drama },

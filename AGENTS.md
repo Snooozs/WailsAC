@@ -796,11 +796,28 @@ Person, die daraus am meisten für Bypass-Versuche lernt. Zeigen jetzt nur noch 
 bleibt im FXServer-Konsolen-Log und im Ban-Payload ans Ingress erhalten. Noch nicht
 deployed/getestet.
 
-### Legacy-Detection-Härtung und autorisierte Spielaktionen (2026-08-01)
+### Legacy-Detection-Härtung und autorisierte Spielaktionen (2026-08-01, aktualisiert 2026-08-02)
 
-- `LegacyDetectionSuite` bleibt der standardmäßig deaktivierte Rollout-Master. Er darf bestehende
-  stabile Detections (insbesondere den aktuellen NoClip-V1-V15-Worker) nicht abschalten.
-- Listenabhängige Legacy-Toggles dürfen bei aktivem Master nicht mit leerer zugehöriger Liste als
+- Es gibt keinen Legacy-Rollout-Master mehr. Jede Gameplay-/Cheat-Detection wird ausschließlich
+  durch ihren eigenen Config-Schalter gesteuert; bestehende und übernommene NoClip-Pfade laufen
+  additiv über denselben `NoClip`-Schalter.
+- Der Selbstschutz des Anticheats ist niemals Kunden-Policy: Bootstrap-/Native-/Upvalue-Tamper,
+  Native-Execution-Guards, Heartbeat/Liveness, Transport/Auth/Replay-Schutz, Policy-/Artefakt-
+  Integrität, Protection-Gate, Anti-Crack sowie Report-/Ban-Pipeline-Härtung laufen permanent,
+  haben keinen Panel-/Config-Schalter und dürfen auch für Admins nicht deaktiviert werden.
+  `AntiVanity` ist ebenfalls permanent aktiv und wird nicht einmal als erzwungenes `true` im
+  Policy-Snapshot transportiert. Alte/gefälschte Config-Schlüssel für diese Schutzpfade werden
+  beim Normalisieren verworfen.
+- `Wails.Bypass` ist die einzige vollständige Gameplay-Detection-Ausnahme. Sie wird live und
+  ausschließlich serverseitig über `IsPlayerAceAllowed(source, 'Wails.Bypass')` geprüft. Sie
+  verhindert Client-Report-Bans, serverautoritative Gameplay-Detection-Bans und zugehörige
+  `CancelEvent()`-Eingriffe, gilt aber ausdrücklich **nicht** für Heartbeat/Liveness, Anti-Tamper,
+  Anti-Vanity, Anti-Bypass, Transport/Auth/Replay, Policy-/Artefakt-Integrität, Protection-Gate,
+  manuelle Bans oder autorisierte Bans anderer Server-Resources. Lizenz-Owner, Plattform-Admins,
+  Panel-Member und deren `ALL`-Dashboardrecht erhalten nie automatisch einen Runtime-Bypass.
+  Zuweisung erfolgt nur in der FXServer-ACE-Konfiguration, zum Beispiel mit
+  `add_ace identifier.license:<identifier> Wails.Bypass allow`.
+- Listenabhängige Legacy-Toggles dürfen nicht mit leerer zugehöriger Liste als
   Policy gespeichert oder von der Resource akzeptiert werden. Disruptive Verhaltensoptionen
   (`DeleteVehicleOnDestroy`, `NoCarKill`, `CancelAllExplosions`, `CancelAllFires`) starten aus.
 - Legitimes Teleportieren, Model-/Schutz-/Vehicle-/Entity-/Resource-/Weapon-Umschalten wird nicht

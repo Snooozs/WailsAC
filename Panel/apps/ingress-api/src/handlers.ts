@@ -93,6 +93,32 @@ const healthReportSchema = z.object({
     z.string().min(1).max(64).regex(/^[A-Za-z0-9_.:-]+$/),
     z.boolean()
   ).refine((checks) => Object.keys(checks).length <= 128),
+  securityCoverage: z.object({
+    version: z.literal(1),
+    fingerprint: z.string().regex(/^[0-9a-f]{64}$/),
+    totals: z.object({
+      total: z.number().int().min(0).max(2048),
+      instrumented: z.number().int().min(0).max(2048),
+      ignored: z.number().int().min(0).max(2048),
+      escrow: z.number().int().min(0).max(2048),
+      unsupported: z.number().int().min(0).max(2048),
+      failed: z.number().int().min(0).max(2048),
+      dynamic: z.number().int().min(0).max(2048),
+    }).strict(),
+    truncated: z.boolean(),
+    requiresAcknowledgement: z.boolean(),
+    resources: z.array(z.object({
+      name: z.string().regex(/^[A-Za-z0-9_.-]{1,128}$/),
+      status: z.enum(["instrumented", "ignored", "escrow", "unsupported", "uninstalled", "failed"]),
+      sourceHash: z.string().regex(/^(?:[0-9a-f]{64}|unavailable)$/),
+      dynamicOutgoing: z.number().int().min(0).max(4096),
+      dynamicHandlers: z.number().int().min(0).max(4096),
+      truncated: z.boolean(),
+      events: z.array(z.string().min(1).max(160).regex(/^[^\0\r\n]+$/)).max(16),
+      criticalEvents: z.array(z.string().min(1).max(160).regex(/^[^\0\r\n]+$/)).max(16),
+      requiresAcknowledgement: z.boolean(),
+    }).strict()).max(96),
+  }).strict().nullable().optional(),
 }).strict();
 
 /**
@@ -106,15 +132,28 @@ export async function handleHealthReport(license: License, payload: unknown): Pr
   const parsed = healthReportSchema.safeParse(payload);
   if (!parsed.success) return { ok: false, error: "invalid_body" };
 
+  const securityCoverage = parsed.data.securityCoverage ?? undefined;
   await db.serverInfo.upsert({
     where: { licenseId: license.id },
-    create: { licenseId: license.id, version: parsed.data.version, health: parsed.data.checks, lastActiveAt: new Date() },
-    update: { version: parsed.data.version, health: parsed.data.checks, lastActiveAt: new Date() },
+    create: {
+      licenseId: license.id,
+      version: parsed.data.version,
+      health: parsed.data.checks,
+      ...(securityCoverage ? { securityCoverage } : {}),
+      lastActiveAt: new Date(),
+    },
+    update: {
+      version: parsed.data.version,
+      health: parsed.data.checks,
+      ...(securityCoverage ? { securityCoverage } : {}),
+      lastActiveAt: new Date(),
+    },
   });
 
   publishLicenseEvent(license.id, "server:health", {
     version: parsed.data.version,
     checks: parsed.data.checks,
+    ...(securityCoverage ? { securityCoverage } : {}),
     reportedAt: new Date().toISOString(),
   });
   return { ok: true };

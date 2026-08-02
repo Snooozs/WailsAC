@@ -204,7 +204,6 @@ export function legacyDetectionPolicyCompatibilityIssues(
   configuration: Record<string, boolean>,
   policy: LegacyDetectionPolicy,
 ): LegacyDetectionPolicyCompatibilityIssue[] {
-  if (configuration.LegacyDetectionSuite !== true) return [];
   const issues: LegacyDetectionPolicyCompatibilityIssue[] = [];
   for (const [toggle, listKey] of LEGACY_LIST_REQUIREMENTS) {
     const values = policy[listKey];
@@ -216,8 +215,8 @@ export function legacyDetectionPolicyCompatibilityIssues(
 }
 
 /** Returns a safe snapshot without inventing blacklist/allowlist entries. This is used by the
- * dashboard to repair older or unfinished drafts: only the list-dependent legacy switches are
- * disarmed, while stable detections and the legacy rollout master keep their selected state. */
+ * dashboard to repair older or unfinished drafts by disarming only the affected list-dependent
+ * detection switches. */
 export function disableLegacyDetectionsWithEmptyLists(
   configuration: Record<string, boolean>,
   policy: LegacyDetectionPolicy,
@@ -236,7 +235,7 @@ export function disableLegacyDetectionsWithEmptyLists(
 /**
  * Validates the semantic relationship between legacy toggles and their editable lists. An empty
  * allowlist would reject every matching game event, while an empty blacklist would only create a
- * misleading enabled switch. The relationship matters only while the rollout master is armed.
+ * misleading enabled switch. Every detection is validated independently.
  */
 export function legacyDetectionPolicyCompatibilityErrors(
   configuration: Record<string, boolean>,

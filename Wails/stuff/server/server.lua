@@ -74,6 +74,21 @@ if not trustedIsPrincipalAceAllowed('resource.Wails', 'command') then
     return
 end
 
+for _, aceObject in ipairs({
+    'Wails.Bypass',
+    'wails.integration.grace',
+    'wails.integration.ban',
+    'wails.integration.log',
+    'command',
+}) do
+    if trustedIsPrincipalAceAllowed('builtin.everyone', aceObject) then
+        print(('[Wails] Security warning: builtin.everyone has broad ACE "%s"; remove that grant.'):format(aceObject))
+    end
+end
+if trustedIsPrincipalAceAllowed('group.admin', 'Wails.Bypass') then
+    print('[Wails] Security warning: group.admin has Wails.Bypass; only explicitly trusted players should receive it.')
+end
+
 local WAILS_VERSION = GetResourceMetadata(resourceName, 'version', 0) -- single source of truth: fxmanifest.lua's version field, not a separate config
 
 local sessionTokens = {} -- [playerSrc] = private session-ready marker/token issued with wails:init
@@ -107,6 +122,11 @@ local WailsSessionSecurityPrivate = {
     legacyDetectionPolicy = {},
     detectionConfigHistoryMax = 32,
     protectionHardLockReason = nil,
+    -- Runtime gameplay exemptions are granted only by FXServer ACE. Dashboard ownership/member
+    -- roles are deliberately unrelated, and this trusted server native is never exposed to the
+    -- client or copied into the policy snapshot.
+    isPlayerAceAllowed = IsPlayerAceAllowed,
+    gameplayBypassAce = 'Wails.Bypass',
     requiredServerPermissionsReady = false,
     authConfigurationReady = false,
     policySynchronized = false,
@@ -118,6 +138,11 @@ local WailsSessionSecurityPrivate = {
     sharedInstallerPolicyRevision = 0,
     sharedInstallerStateKvp = 'wails:shared-installer-state',
     sharedInstallerSkipAutomaticForBoot = false,
+    sharedInstallerCoverage = nil,
+    sharedInstallerResourceCatalog = {},
+    sharedInstallerCoverageRevision = 0,
+    installedEventPolicyBuckets = {},
+    installedEventRejectLogs = {},
     updatePending = false,
     controlPlaneResyncGeneration = 0,
     controlPlaneConnectionEpoch = 0,
@@ -130,6 +155,7 @@ local WailsSessionSecurityPrivate = {
     actionGrants = {},
     installedActionDurationMs = 3000,
     installedEntityIntents = {},
+    installedServerEventIntents = {},
     allowedActionGrants = {
         movement = true,
         appearance = true,
@@ -231,6 +257,16 @@ function WailsSessionSecurityPrivate.ensureConnectionEpoch(src)
     epoch = WailsSessionSecurityPrivate.nextConnectionEpoch
     WailsSessionSecurityPrivate.connectionEpochs[src] = epoch
     return epoch
+end
+function WailsSessionSecurityPrivate.hasGameplayBypass(src)
+    src = tonumber(src)
+    if not src or src <= 0 or GetPlayerName(src) == nil then return false end
+    local ok, allowed = trustedPcall(
+        WailsSessionSecurityPrivate.isPlayerAceAllowed,
+        src,
+        WailsSessionSecurityPrivate.gameplayBypassAce
+    )
+    return ok and allowed == true
 end
 function WailsSessionSecurityPrivate.resolveBoundPlayerTarget(data, idField)
     if type(data) ~= 'table' or type(idField) ~= 'string' then
@@ -342,7 +378,17 @@ function WailsSessionSecurityPrivate.validateDetectionConfiguration(config)
         end
         count = count + 1
         if count > 128 then return nil end
-        clean[key] = value
+        -- Mandatory trust-boundary controls never enter editable policy. Ignore old rolling
+        -- snapshots carrying these names so they cannot act as hidden self-protection switches.
+        if key ~= 'AntiCheatTamper'
+            and key ~= 'AntiVanity'
+            and key ~= 'AntiUnisolatedInjection'
+            and key ~= 'AntiTriggerServerEvent'
+            and key ~= 'AntiTriggerClientEvent'
+            and key ~= 'AntiSpoofer'
+        then
+            clean[key] = value
+        end
     end
     return clean
 end
@@ -350,7 +396,6 @@ function WailsSessionSecurityPrivate.validateRuntimeSettings(settings)
     if type(settings) ~= 'table' then return nil end
     local booleanKeys = {
         EnableBans = true,
-        DisableBypassesForAdmins = true,
         BanIpAddress = true,
         LogConnectionsToConsole = true,
         LogOnConnect = true,
@@ -405,12 +450,26 @@ function WailsSessionSecurityPrivate.validateRuntimeSettings(settings)
             end
             if entries ~= #value then return nil end
             clean[key] = copied
+        elseif key == 'SecurityCoverageAcknowledgedFingerprint' then
+            if type(value) ~= 'string' or #value ~= 0 and (
+                #value ~= 64 or value:match('^[0-9a-f]+$') == nil
+            ) then
+                return nil
+            end
+            clean[key] = value
+        elseif key == 'DisableBypassesForAdmins' then
+            -- Rolling compatibility only. The old Panel may still send this boolean while the
+            -- resource updates first; validate and discard it, never expose or enforce it.
+            if type(value) ~= 'boolean' then return nil end
         else
             return nil
         end
         seen = seen + 1
     end
-    if seen ~= 17 then return nil end
+    if seen ~= 16 and seen ~= 17 and seen ~= 18 then return nil end
+    if clean.SecurityCoverageAcknowledgedFingerprint == nil then
+        clean.SecurityCoverageAcknowledgedFingerprint = ''
+    end
     for key in pairs(booleanKeys) do
         if clean[key] == nil then return nil end
     end
@@ -418,6 +477,7 @@ function WailsSessionSecurityPrivate.validateRuntimeSettings(settings)
         or clean.BanMessage == nil
         or clean.CommandPrefix == nil
         or clean.IgnoredScripts == nil
+        or clean.SecurityCoverageAcknowledgedFingerprint == nil
     then
         return nil
     end
@@ -488,7 +548,6 @@ function WailsSessionSecurityPrivate.validateLegacyDetectionPolicy(policy)
 end
 function WailsSessionSecurityPrivate.legacyDetectionPolicyCompatible(config, policy)
     if type(config) ~= 'table' or type(policy) ~= 'table' then return false end
-    if config.LegacyDetectionSuite ~= true then return true end
     local requirements = {
         WeaponBlacklist = 'BlackListedWeapons',
         ProjectileWhitelist = 'WhiteListedProjectiles',
@@ -511,10 +570,9 @@ function WailsSessionSecurityPrivate.legacyDetectionPolicyCompatible(config, pol
 end
 
 -- Safe compatibility policy for the short rollout window where the Resource is newer than the
--- deployed ingress-api. It is accepted only when the legacy master is not armed. Every list is
--- deliberately inert and every rate/window remains non-zero so the exact policy validator and
--- client heartbeat fingerprint continue to operate normally. Once ingress sends the new field,
--- this fallback is replaced atomically by the full Panel policy snapshot.
+-- deployed ingress-api. Every list and behavior switch is deliberately inert, while rate/window
+-- values remain non-zero so exact validation and heartbeat fingerprinting continue to work. Any
+-- individually enabled list-dependent detection is rejected by the compatibility check below.
 function WailsSessionSecurityPrivate.disabledLegacyDetectionPolicyFallback()
     return {
         ClientReviveEvent = '', IgnoredEvents = {}, IgnoredExecutionPatterns = {}, AddonWeapons = {},
@@ -676,7 +734,7 @@ function WailsSessionSecurityPrivate.pushGameplayProof(target)
         gameplayProofEnabled
     )
 end
-function WailsSessionSecurityPrivate.pushActionGrant(target, action, durationMs, revision)
+function WailsSessionSecurityPrivate.pushActionGrant(target, action, durationMs, revision, grant)
     if not target or not sessionTokens[target] then return false end
     TriggerClientEvent(
         'wails:action-grant:update',
@@ -684,7 +742,11 @@ function WailsSessionSecurityPrivate.pushActionGrant(target, action, durationMs,
         sessionTokens[target],
         revision,
         action,
-        durationMs
+        durationMs,
+        grant and grant.remainingUses or 0,
+        grant and grant.nativeName or nil,
+        grant and grant.detail or nil,
+        grant and grant.resource or nil
     )
     return true
 end
@@ -696,34 +758,47 @@ function WailsSessionSecurityPrivate.hasActionGrant(target, action)
     then
         return false
     end
-    local deadline = state.actions[action]
-    if type(deadline) ~= 'number' then return false end
-    if WailsSessionSecurityPrivate.timerReached(GetGameTimer(), deadline) then
+    local grant = state.actions[action]
+    if type(grant) ~= 'table' or type(grant.expiresAt) ~= 'number'
+        or type(grant.remainingUses) ~= 'number' or grant.remainingUses < 1
+    then
+        return false
+    end
+    if type(grant.resource) == 'string' and grant.resource ~= ''
+        and not WailsSessionSecurityPrivate.isInstalledIntegrationResource(grant.resource)
+    then
         state.actions[action] = nil
         return false
     end
+    if WailsSessionSecurityPrivate.timerReached(GetGameTimer(), grant.expiresAt) then
+        state.actions[action] = nil
+        return false
+    end
+    grant.remainingUses = grant.remainingUses - 1
+    if grant.remainingUses <= 0 then state.actions[action] = nil end
     return true
 end
 function WailsSessionSecurityPrivate.pushActiveActionGrants(target)
     local state = WailsSessionSecurityPrivate.actionGrants[target]
     if not state or state.connectionEpoch ~= WailsSessionSecurityPrivate.connectionEpochs[target] then return end
     local now = GetGameTimer()
-    for action, deadline in pairs(state.actions) do
-        local remaining = WailsSessionSecurityPrivate.timerDelta(deadline, now)
-        if remaining > 0 and remaining <= 60000 then
+    for action, grant in pairs(state.actions) do
+        local remaining = type(grant) == 'table' and type(grant.expiresAt) == 'number'
+            and WailsSessionSecurityPrivate.timerDelta(grant.expiresAt, now) or 0
+        if remaining > 0 and remaining <= 5000 then
             state.revision = state.revision + 1
-            WailsSessionSecurityPrivate.pushActionGrant(target, action, math.floor(remaining), state.revision)
+            WailsSessionSecurityPrivate.pushActionGrant(target, action, math.floor(remaining), state.revision, grant)
         else
             state.actions[action] = nil
         end
     end
 end
-function WailsSessionSecurityPrivate.grantPlayerAction(target, action, durationMs)
+function WailsSessionSecurityPrivate.grantPlayerAction(target, action, durationMs, scope)
     target = tonumber(target)
     if not target or GetPlayerName(target) == nil
         or WailsSessionSecurityPrivate.allowedActionGrants[action] ~= true
         or type(durationMs) ~= 'number' or durationMs ~= math.floor(durationMs)
-        or durationMs < 0 or durationMs > 60000
+        or durationMs < 0 or durationMs > 5000
     then
         return false
     end
@@ -737,9 +812,24 @@ function WailsSessionSecurityPrivate.grantPlayerAction(target, action, durationM
     if durationMs == 0 then
         state.actions[action] = nil
     else
-        state.actions[action] = (GetGameTimer() + durationMs) % WailsSessionSecurityPrivate.timerModulus
+        scope = type(scope) == 'table' and scope or {}
+        local remainingUses = tonumber(scope.remainingUses) or 1
+        if remainingUses ~= math.floor(remainingUses) or remainingUses < 1 or remainingUses > 8 then return false end
+        state.actions[action] = {
+            expiresAt = (GetGameTimer() + durationMs) % WailsSessionSecurityPrivate.timerModulus,
+            remainingUses = remainingUses,
+            nativeName = type(scope.nativeName) == 'string' and scope.nativeName:sub(1, 96) or nil,
+            detail = scope.detail,
+            resource = type(scope.resource) == 'string' and scope.resource:sub(1, 128) or nil,
+        }
     end
-    return WailsSessionSecurityPrivate.pushActionGrant(target, action, durationMs, state.revision)
+    return WailsSessionSecurityPrivate.pushActionGrant(
+        target,
+        action,
+        durationMs,
+        state.revision,
+        state.actions[action]
+    )
 end
 function WailsSessionSecurityPrivate.normalizeInstalledIntentValue(value)
     if type(value) == 'string' then
@@ -825,6 +915,383 @@ function WailsSessionSecurityPrivate.isInstalledIntegrationResource(invokingReso
     end
     return true
 end
+
+function WailsSessionSecurityPrivate.normalizeInstalledSourcePath(value)
+    if type(value) ~= 'string' or #value < 1 or #value > 512 or value:find('[%z\r\n]')
+        or value:find('../', 1, true)
+    then
+        return nil
+    end
+    value = value:gsub('\\', '/'):gsub('^%./', '')
+    return value
+end
+
+function WailsSessionSecurityPrivate.normalizeInstalledRpcName(value)
+    if value == nil or value == '' then return nil end
+    if type(value) ~= 'string' or #value > 160 or value:find('[%z\r\n]') then return false end
+    return value
+end
+
+function WailsSessionSecurityPrivate.applySharedInstallerCoverage(coverage)
+    if type(coverage) ~= 'table' or coverage.version ~= 1 or type(coverage.resources) ~= 'table'
+        or type(coverage.totals) ~= 'table' or type(coverage.truncated) ~= 'boolean'
+        or type(coverage.fingerprint) ~= 'string' or #coverage.fingerprint ~= 64
+        or coverage.fingerprint:match('^[0-9a-f]+$') == nil
+    then
+        return false
+    end
+    local catalog = {}
+    for index = 1, math.min(#coverage.resources, 256) do
+        local entry = coverage.resources[index]
+        if type(entry) ~= 'table' or type(entry.name) ~= 'string' or #entry.name < 1 or #entry.name > 128
+            or type(entry.status) ~= 'string' or type(entry.sourceHash) ~= 'string'
+        then
+            return false
+        end
+        local resource = {
+            status = entry.status,
+            sourceHash = entry.sourceHash,
+            lua = entry.lua == true,
+            js = entry.js == true,
+            dynamicOutgoing = tonumber(entry.dynamicOutgoing) or 0,
+            dynamicHandlers = tonumber(entry.dynamicHandlers) or 0,
+            truncated = entry.truncated == true,
+            outgoing = {},
+            handlers = {},
+            rpcOutgoing = {},
+            rpcHandlers = {},
+        }
+        local function indexCalls(values, target, maximum, includeCallsite)
+            if type(values) ~= 'table' or #values > maximum then return false end
+            for callIndex = 1, #values do
+                local call = values[callIndex]
+                local sourcePath = type(call) == 'table'
+                    and WailsSessionSecurityPrivate.normalizeInstalledSourcePath(call.file) or nil
+                local sourceLine = type(call) == 'table' and tonumber(call.line) or nil
+                if not sourcePath or (call.runtime ~= 'lua' and call.runtime ~= 'js')
+                    or type(call.name) ~= 'string' or #call.name < 1 or #call.name > 160
+                    or call.name:find('[%z\r\n]')
+                    or not sourceLine or sourceLine ~= math.floor(sourceLine)
+                    or sourceLine < 1 or sourceLine > 10000000
+                then
+                    return false
+                end
+                local key = call.runtime .. '\0' .. call.name
+                if includeCallsite then key = key .. '\0' .. sourcePath .. '\0' .. tostring(sourceLine) end
+                target[key] = true
+            end
+            return true
+        end
+        if not indexCalls(entry.outgoing, resource.outgoing, 128, true)
+            or not indexCalls(entry.handlers, resource.handlers, 128, false)
+            or not indexCalls(entry.rpcOutgoing, resource.rpcOutgoing, 64, true)
+            or not indexCalls(entry.rpcHandlers, resource.rpcHandlers, 64, false)
+        then
+            return false
+        end
+        catalog[entry.name] = resource
+    end
+    WailsSessionSecurityPrivate.sharedInstallerCoverage = coverage
+    WailsSessionSecurityPrivate.sharedInstallerResourceCatalog = catalog
+    WailsSessionSecurityPrivate.sharedInstallerCoverageRevision =
+        WailsSessionSecurityPrivate.sharedInstallerCoverageRevision + 1
+    return true
+end
+
+function WailsSessionSecurityPrivate.isCriticalInstalledEventName(eventName)
+    if type(eventName) ~= 'string' then return true end
+    local normalized = eventName:lower()
+    for _, marker in ipairs({
+        'admin', 'money', 'cash', 'bank', 'billing', 'inventory', 'item', 'weapon', 'vehicle',
+        'garage', 'job', 'group', 'permission', 'role', 'ban', 'kick', 'delete', 'give', 'remove',
+        'purchase', 'reward', 'transfer', 'spawn',
+    }) do
+        if normalized:find(marker, 1, true) then return true end
+    end
+    return false
+end
+
+function WailsSessionSecurityPrivate.installedEventCallsiteVerified(
+    originResource,
+    runtimeKind,
+    eventName,
+    sourceFile,
+    sourceLine,
+    rpcName
+)
+    local resource = WailsSessionSecurityPrivate.sharedInstallerResourceCatalog[originResource]
+    if not resource or resource.status ~= 'instrumented' then return false end
+    if rpcName then
+        local rpcKey = runtimeKind .. '\0' .. rpcName .. '\0' .. sourceFile .. '\0' .. tostring(sourceLine)
+        return resource.rpcOutgoing[rpcKey] == true
+    end
+    local key = runtimeKind .. '\0' .. eventName .. '\0' .. sourceFile .. '\0' .. tostring(sourceLine)
+    return resource.outgoing[key] == true
+end
+
+function WailsSessionSecurityPrivate.installedEventDestinationVerified(invokingResource, runtimeKind, eventName)
+    local resource = WailsSessionSecurityPrivate.sharedInstallerResourceCatalog[invokingResource]
+    if not resource or resource.status ~= 'instrumented' then return false end
+    return resource.handlers[runtimeKind .. '\0' .. eventName] == true
+end
+
+function WailsSessionSecurityPrivate.installedRpcDestinationVerified(rpcName)
+    local luaKey = 'lua\0' .. rpcName
+    local jsKey = 'js\0' .. rpcName
+    for _, resource in pairs(WailsSessionSecurityPrivate.sharedInstallerResourceCatalog) do
+        if resource.status == 'instrumented'
+            and (resource.rpcHandlers[luaKey] == true or resource.rpcHandlers[jsKey] == true)
+        then
+            return true
+        end
+    end
+    return false
+end
+
+function WailsSessionSecurityPrivate.isSharedCoverageAcknowledgedForCriticalEvents()
+    local coverage = WailsSessionSecurityPrivate.sharedInstallerCoverage
+    if type(coverage) ~= 'table' or type(coverage.resources) ~= 'table'
+        or type(coverage.fingerprint) ~= 'string'
+    then
+        return false
+    end
+    local requiresAcknowledgement = coverage.truncated == true
+    for index = 1, #coverage.resources do
+        local resource = coverage.resources[index]
+        if type(resource) ~= 'table' or resource.status ~= 'instrumented'
+            or resource.truncated == true
+            or (tonumber(resource.dynamicOutgoing) or 0) > 0
+            or (tonumber(resource.dynamicHandlers) or 0) > 0
+        then
+            requiresAcknowledgement = true
+            break
+        end
+    end
+    if not requiresAcknowledgement then return true end
+    return Wails.RuntimeSettings.SecurityCoverageAcknowledgedFingerprint == coverage.fingerprint
+end
+
+function WailsSessionSecurityPrivate.allowInstalledEventPolicy(
+    src,
+    originResource,
+    invokingResource,
+    eventName,
+    rpcName,
+    payload
+)
+    if type(payload) ~= 'table' or payload.valid ~= true
+        or type(payload.count) ~= 'number' or payload.count ~= math.floor(payload.count)
+        or payload.count < 0 or payload.count > 32
+        or type(payload.bytes) ~= 'number' or payload.bytes ~= math.floor(payload.bytes)
+        or payload.bytes < 0 or payload.bytes > 65536
+        or type(payload.depth) ~= 'number' or payload.depth ~= math.floor(payload.depth)
+        or payload.depth < 0 or payload.depth > 6
+    then
+        return false, 'payload'
+    end
+    local criticalEvent = WailsSessionSecurityPrivate.isCriticalInstalledEventName(eventName)
+        or rpcName ~= nil and WailsSessionSecurityPrivate.isCriticalInstalledEventName(rpcName)
+    if criticalEvent then
+        if not WailsSessionSecurityPrivate.isSharedCoverageAcknowledgedForCriticalEvents() then
+            return false, 'coverage-unacknowledged'
+        end
+        if payload.count > 16 or payload.bytes > 16384 or payload.depth > 4 then
+            return false, 'critical-payload'
+        end
+        local transportState = transportWatch[src]
+        local ped = GetPlayerPed(src)
+        if not transportState or transportState.ready ~= true or sessionTokens[src] == nil
+            or not ped or ped == 0 or not DoesEntityExist(ped)
+            or NetworkGetEntityOwner(ped) ~= src
+            or type(GetPlayerRoutingBucket(src)) ~= 'number'
+        then
+            return false, 'critical-player-state'
+        end
+    end
+    local now = GetGameTimer()
+    local function consumeBucket(key, limit, windowMs)
+        local bucket = WailsSessionSecurityPrivate.installedEventPolicyBuckets[key]
+        if not bucket or now < bucket.startedAt or now - bucket.startedAt >= windowMs then
+            bucket = { startedAt = now, count = 0 }
+            WailsSessionSecurityPrivate.installedEventPolicyBuckets[key] = bucket
+        end
+        bucket.count = bucket.count + 1
+        return bucket.count <= limit
+    end
+    if not consumeBucket(tostring(src) .. '\0aggregate', 120, 5000) then return false, 'aggregate-rate' end
+    local exactKey = table.concat({
+        tostring(src), originResource, invokingResource, eventName, rpcName or '-'
+    }, '\0')
+    if not consumeBucket(exactKey, criticalEvent and 20 or 40, 5000) then return false, 'event-rate' end
+    return true
+end
+
+function WailsSessionSecurityPrivate.noteInstalledEventRejection(src, reason, eventName, resource)
+    local key = table.concat({ tostring(src), tostring(reason), tostring(eventName), tostring(resource) }, '\0')
+    local now = GetGameTimer()
+    local last = WailsSessionSecurityPrivate.installedEventRejectLogs[key]
+    if last and now >= last and now - last < 5000 then return end
+    WailsSessionSecurityPrivate.installedEventRejectLogs[key] = now
+    if type(WailsSessionSecurityPrivate.logInstalledEventReject) == 'function' then
+        WailsSessionSecurityPrivate.logInstalledEventReject(src, reason, eventName, resource)
+    end
+end
+
+function WailsSessionSecurityPrivate.recordInstalledServerEventIntent(
+    src,
+    originResource,
+    runtimeKind,
+    eventName,
+    sourceFile,
+    sourceLine,
+    rpcName,
+    sequence
+)
+    if type(src) ~= 'number' or src <= 0
+        or runtimeKind ~= 'lua' and runtimeKind ~= 'js'
+        or type(eventName) ~= 'string' or #eventName < 1 or #eventName > 160
+        or eventName:find('[%z\r\n]') ~= nil
+        or not WailsSessionSecurityPrivate.normalizeInstalledSourcePath(sourceFile)
+        or WailsSessionSecurityPrivate.normalizeInstalledRpcName(rpcName) == false
+        or type(sourceLine) ~= 'number' or sourceLine ~= math.floor(sourceLine)
+        or sourceLine < 1 or sourceLine > 10000000
+        or type(sequence) ~= 'number' or sequence ~= math.floor(sequence)
+        or sequence < 1 or sequence > 9007199254740991
+        or not WailsSessionSecurityPrivate.isInstalledIntegrationResource(originResource)
+    then
+        return false
+    end
+    sourceFile = WailsSessionSecurityPrivate.normalizeInstalledSourcePath(sourceFile)
+    rpcName = WailsSessionSecurityPrivate.normalizeInstalledRpcName(rpcName)
+    local connectionEpoch = WailsSessionSecurityPrivate.connectionEpochs[src]
+    if connectionEpoch == nil then return false end
+    local state = WailsSessionSecurityPrivate.installedServerEventIntents[src]
+    if not state or state.connectionEpoch ~= connectionEpoch then
+        state = { connectionEpoch = connectionEpoch, events = {}, eventCount = 0, sequences = {} }
+        WailsSessionSecurityPrivate.installedServerEventIntents[src] = state
+    end
+    local bridgeKey = originResource .. '\0' .. runtimeKind
+    local lastSequence = state.sequences[bridgeKey] or 0
+    if sequence <= lastSequence then return false end
+    state.sequences[bridgeKey] = sequence
+    local callsiteVerified = WailsSessionSecurityPrivate.installedEventCallsiteVerified(
+        originResource,
+        runtimeKind,
+        eventName,
+        sourceFile,
+        sourceLine,
+        rpcName
+    )
+    local sensitiveRoute = rpcName ~= nil
+        or WailsSessionSecurityPrivate.isCriticalInstalledEventName(eventName)
+    if not callsiteVerified and sensitiveRoute then
+        WailsSessionSecurityPrivate.noteInstalledEventRejection(src, 'unverified-critical-callsite', eventName, originResource)
+        return false
+    end
+
+    local now = GetGameTimer()
+    local queue = state.events[eventName]
+    if not queue then
+        if state.eventCount >= 128 then return false end
+        queue = {}
+        state.events[eventName] = queue
+        state.eventCount = state.eventCount + 1
+    end
+    for index = #queue, 1, -1 do
+        if WailsSessionSecurityPrivate.timerReached(now, queue[index].expiresAt) then
+            table.remove(queue, index)
+        end
+    end
+    while #queue >= 8 do table.remove(queue, 1) end
+    queue[#queue + 1] = {
+        expiresAt = (now + 1500) % WailsSessionSecurityPrivate.timerModulus,
+        originResource = originResource,
+        originRuntime = runtimeKind,
+        sourceFile = sourceFile,
+        sourceLine = sourceLine,
+        rpcName = rpcName,
+        sequence = sequence,
+        callsiteVerified = callsiteVerified,
+        consumedResources = {},
+    }
+    return true
+end
+function WailsSessionSecurityPrivate.consumeInstalledServerEventIntent(src, invokingResource, runtimeKind, eventName, payload)
+    if type(src) ~= 'number' or src <= 0
+        or runtimeKind ~= 'lua' and runtimeKind ~= 'js'
+        or type(eventName) ~= 'string' or #eventName < 1 or #eventName > 160
+        or eventName:find('[%z\r\n]') ~= nil
+        or not WailsSessionSecurityPrivate.isInstalledIntegrationResource(invokingResource)
+    then
+        return false
+    end
+    local rpcName = type(payload) == 'table'
+        and WailsSessionSecurityPrivate.normalizeInstalledRpcName(payload.rpcName) or nil
+    if type(payload) == 'table' and payload.rpcName ~= nil and rpcName == false then return false end
+    local state = WailsSessionSecurityPrivate.installedServerEventIntents[src]
+    if not state or state.connectionEpoch ~= WailsSessionSecurityPrivate.connectionEpochs[src] then
+        return false
+    end
+    local queue = state.events[eventName]
+    if not queue then return false end
+    local now = GetGameTimer()
+    for index = #queue, 1, -1 do
+        local intent = queue[index]
+        if WailsSessionSecurityPrivate.timerReached(now, intent.expiresAt) then
+            table.remove(queue, index)
+        end
+    end
+    if #queue == 0 then
+        state.events[eventName] = nil
+        state.eventCount = math.max(0, state.eventCount - 1)
+        return false
+    end
+    for index = 1, #queue do
+        local intent = queue[index]
+        if intent.rpcName == rpcName and intent.consumedResources[invokingResource] ~= true then
+            local destinationVerified = WailsSessionSecurityPrivate.installedEventDestinationVerified(
+                invokingResource,
+                runtimeKind,
+                eventName
+            )
+            local rpcDestinationVerified = rpcName == nil
+                or WailsSessionSecurityPrivate.installedRpcDestinationVerified(rpcName)
+            local sensitiveRoute = rpcName ~= nil
+                or WailsSessionSecurityPrivate.isCriticalInstalledEventName(eventName)
+            if (not intent.callsiteVerified or not destinationVerified or not rpcDestinationVerified)
+                and sensitiveRoute
+            then
+                WailsSessionSecurityPrivate.noteInstalledEventRejection(
+                    src,
+                    'unverified-critical-route',
+                    eventName,
+                    invokingResource
+                )
+                return false
+            end
+            local policyAllowed, policyReason = WailsSessionSecurityPrivate.allowInstalledEventPolicy(
+                src,
+                intent.originResource,
+                invokingResource,
+                eventName,
+                rpcName,
+                payload
+            )
+            if not policyAllowed then
+                WailsSessionSecurityPrivate.noteInstalledEventRejection(
+                    src,
+                    policyReason,
+                    eventName,
+                    invokingResource
+                )
+                return false
+            end
+            intent.consumedResources[invokingResource] = true
+            return true
+        end
+    end
+    return false
+end
 function WailsSessionSecurityPrivate.broadcastClientPolicy()
     for _, playerId in ipairs(GetPlayers()) do
         local target = tonumber(playerId)
@@ -848,13 +1315,6 @@ function WailsSessionSecurityPrivate.validatePolicySnapshot(snapshot)
         WailsSessionSecurityPrivate.validateDetectionConfiguration(snapshot.configuration)
     local cleanRuntimeSettings =
         WailsSessionSecurityPrivate.validateRuntimeSettings(snapshot.runtimeSettings)
-    if snapshot.legacyDetectionPolicy == nil
-        and cleanConfig
-        and cleanConfig.LegacyDetectionSuite == true
-    then
-        -- Never let an older control plane arm detections whose lists/thresholds it cannot send.
-        return nil
-    end
     local legacyPolicySource = snapshot.legacyDetectionPolicy
         or WailsSessionSecurityPrivate.disabledLegacyDetectionPolicyFallback()
     local cleanLegacyPolicy =
@@ -1105,6 +1565,13 @@ local function logWarn(msg) print(WAILS_TAG .. '^1' .. msg .. '^7'); pushDevLog(
 local function logDev(msg) if DEV then print('^8[Wails:dev]^7 ' .. tostring(msg)) end; pushDevLog('dev', msg) end
 local function logPlayerDev(src, msg) logDev(msg); pushPlayerDevLog(src, 'dev', msg) end
 local function logPlayerWarn(src, msg) logWarn(msg); pushPlayerDevLog(src, 'warn', msg) end
+WailsSessionSecurityPrivate.logInstalledEventReject = function(src, reason, eventName, resource)
+    logPlayerDev(src, ('installed event blocked: %s | %s | %s'):format(
+        tostring(reason),
+        WailsSessionSecurityPrivate.sanitizeLogText(eventName, 80),
+        WailsSessionSecurityPrivate.sanitizeLogText(resource, 80)
+    ))
+end
 
 local function truncate(s, n)
     s = tostring(s)
@@ -1252,8 +1719,10 @@ local banInProgress = {}
 local RATE_LIMITS = {
     detection = { burst = 12, window = 10000 },
     installed = { burst = 80, window = 10000 },
+    installedEvent = { burst = 512, window = 10000 },
     webrtc = { burst = 32, window = 10000 }, -- bounded trickle ICE; active/in-flight caps apply too
     nativewatch = { burst = 60, window = 10000 }, -- ~6/s sustained, margin over the ~4/s client report cadence
+    nativeinvariant = { burst = 12, window = 60000 }, -- thresholded telemetry, never per-sample
     livestate = { burst = 12, window = 10000 }, -- one display-only snapshot per second
     -- Client sends one heartbeat every 2s (~5/10s, lowered from 5s/~2 the same day the crypto got
     -- cheap enough to afford it) - a burst of 15 keeps the same 3x margin for jitter and a rapid
@@ -3904,6 +4373,10 @@ WailsSessionSecurityPrivate.runSharedInstaller = function(mode)
     end
 
     local data = result.data
+    if not WailsSessionSecurityPrivate.applySharedInstallerCoverage(data.coverage) then
+        logWarn('Shared installer returned an invalid security inventory.')
+        return false
+    end
     data.restartRequired = false
     data.restartScheduled = false
     local changed = (tonumber(data.installed) or 0)
@@ -4462,16 +4935,89 @@ end)
 local HEALTH_REPORT_INTERVAL_MS = 60000
 
 local function buildHealthChecks()
+    local coverage = WailsSessionSecurityPrivate.sharedInstallerCoverage
+    local totals = type(coverage) == 'table' and coverage.totals or nil
+    local coverageReady = type(totals) == 'table'
+    local coverageComplete = coverageReady
+        and coverage.truncated ~= true
+        and tonumber(totals.failed) == 0
+        and tonumber(totals.ignored) == 0
+        and tonumber(totals.escrow) == 0
+        and tonumber(totals.dynamic) == 0
     return {
         configLoaded = next(detectionConfig) ~= nil, -- Panel detection config received
         banListReady = banListLoaded,                 -- ban list successfully loaded from the Panel
-        -- Add further self-checks / auth checks here (boolean values only).
+        installerCoverageReady = coverageReady,
+        installerCoverageComplete = coverageComplete,
     }
+end
+
+WailsSessionSecurityPrivate.buildInstallerSecurityCoverageReport = function()
+    local coverage = WailsSessionSecurityPrivate.sharedInstallerCoverage
+    if type(coverage) ~= 'table' or type(coverage.resources) ~= 'table'
+        or type(coverage.fingerprint) ~= 'string'
+    then
+        return nil
+    end
+    local report = {
+        version = 1,
+        fingerprint = coverage.fingerprint,
+        totals = coverage.totals,
+        truncated = coverage.truncated == true or #coverage.resources > 96,
+        requiresAcknowledgement = coverage.truncated == true,
+        resources = {},
+    }
+    for index = 1, math.min(#coverage.resources, 96) do
+        local source = coverage.resources[index]
+        local entry = {
+            name = source.name,
+            status = source.status,
+            sourceHash = source.sourceHash,
+            dynamicOutgoing = tonumber(source.dynamicOutgoing) or 0,
+            dynamicHandlers = tonumber(source.dynamicHandlers) or 0,
+            truncated = source.truncated == true,
+            events = {},
+            criticalEvents = {},
+        }
+        local seenEvents, seenCritical = {}, {}
+        local function addCalls(calls)
+            if type(calls) ~= 'table' then return end
+            for callIndex = 1, #calls do
+                local call = calls[callIndex]
+                local name = type(call) == 'table' and call.name or nil
+                if type(name) == 'string' and not seenEvents[name] and #entry.events < 16 then
+                    seenEvents[name] = true
+                    entry.events[#entry.events + 1] = name
+                end
+                if type(name) == 'string' and WailsSessionSecurityPrivate.isCriticalInstalledEventName(name)
+                    and not seenCritical[name] and #entry.criticalEvents < 16
+                then
+                    seenCritical[name] = true
+                    entry.criticalEvents[#entry.criticalEvents + 1] = name
+                end
+            end
+        end
+        addCalls(source.outgoing)
+        addCalls(source.handlers)
+        addCalls(source.rpcOutgoing)
+        addCalls(source.rpcHandlers)
+        local uninstrumented = source.status ~= 'instrumented'
+        local unknownCalls = entry.dynamicOutgoing > 0 or entry.dynamicHandlers > 0
+            or source.truncated == true
+        entry.requiresAcknowledgement = uninstrumented or unknownCalls
+        if entry.requiresAcknowledgement then report.requiresAcknowledgement = true end
+        report.resources[#report.resources + 1] = entry
+    end
+    return report
 end
 
 local function sendHealthReport()
     if not ingress():wailsIsConnected() then return end
-    local payload = json.encode({ version = WAILS_VERSION, checks = buildHealthChecks() })
+    local payload = json.encode({
+        version = WAILS_VERSION,
+        checks = buildHealthChecks(),
+        securityCoverage = WailsSessionSecurityPrivate.buildInstallerSecurityCoverageReport(),
+    })
     local result = callIngress(function(p, requestId)
         ingress():wailsReportHealth(p, requestId)
     end, 12000, payload)
@@ -4925,6 +5471,7 @@ local function sendClientInit(src, rotateToken)
         local previousToken = token
         token = generateToken()
         sessionTokens[src] = token
+        WailsSessionSecurityPrivate.installedServerEventIntents[src] = nil
         if previousToken then
             WailsSessionSecurityPrivate.previousTokens[src] = {
                 token = previousToken,
@@ -5211,6 +5758,29 @@ end
 -- deferrals.done: it's a rich overlay shown alongside the
 -- deferral, but the connection is only actually finalized/rejected once done() runs with the
 -- fallbackText, which is also what a client that can't render Adaptive Cards falls back to.
+WailsSessionSecurityPrivate.validateAdmissionIdentifiers = function(identifiers)
+    if type(identifiers) ~= 'table' or #identifiers < 1 or #identifiers > 64 then
+        return false, 'missing-identifiers'
+    end
+    local primaryLicense = nil
+    for index = 1, #identifiers do
+        local identifier = identifiers[index]
+        if type(identifier) ~= 'table' or type(identifier.type) ~= 'string'
+            or type(identifier.value) ~= 'string' or #identifier.value < 1 or #identifier.value > 512
+        then
+            return false, 'malformed-identifier'
+        end
+        if identifier.type == 'LICENSE' then
+            if primaryLicense and primaryLicense ~= identifier.value then
+                return false, 'contradictory-license-identifiers'
+            end
+            primaryLicense = identifier.value
+        end
+    end
+    if not primaryLicense then return false, 'missing-license-identifier' end
+    return true
+end
+
 AddEventHandler('playerConnecting', function(name, setKickReason, deferrals)
     local src = source
     deferrals.defer()
@@ -5221,7 +5791,19 @@ AddEventHandler('playerConnecting', function(name, setKickReason, deferrals)
         return
     end
 
-    for _, identifier in ipairs(Wails.GetPlayerSecurityIdentifiers(src)) do
+    local securityIdentifiers = Wails.GetPlayerSecurityIdentifiers(src)
+    local identifiersValid, identifierReason =
+        WailsSessionSecurityPrivate.validateAdmissionIdentifiers(securityIdentifiers)
+    if not identifiersValid then
+        logDev(('connection rejected for unverifiable identifiers src=%s reason=%s'):format(
+            tostring(src),
+            tostring(identifierReason)
+        ))
+        deferrals.done('[WailsAC] Your FiveM identifiers could not be verified. Please restart FiveM and reconnect.')
+        return
+    end
+
+    for _, identifier in ipairs(securityIdentifiers) do
         local id = identifier.value
         -- bannedIdentifiers stores { category, banId, appealDiscordUrl }, never the full ban
         -- reason - see refreshBanList/reportAndBanPlayer. The banned player themselves is exactly
@@ -5353,6 +5935,7 @@ AddEventHandler('playerDropped', function()
     WailsSessionSecurityPrivate.connectionEpochs[src] = nil
     WailsSessionSecurityPrivate.actionGrants[src] = nil
     WailsSessionSecurityPrivate.installedEntityIntents[src] = nil
+    WailsSessionSecurityPrivate.installedServerEventIntents[src] = nil
     WailsSessionSecurityPrivate.isolations[src] = nil
     transportWatch[src] = nil
     clientLiveState[src] = nil
@@ -6590,16 +7173,25 @@ local function handleHeartbeatDetectionReportWitness(src, reportWitness)
             '[WailsAC]\nClient protection policy changed during a report.\nPlease reconnect.'
         )
     end
+    local alwaysOnReport = detectionType == 'AntiVanity'
     local readyState = crossChannelLiveness[src]
     if not readyState
         or readyState.clientReadyIssued ~= true
         or type(detectionType) ~= 'string'
-        or reportConfig[detectionType] ~= true
+        or (not alwaysOnReport and reportConfig[detectionType] ~= true)
     then
         return WailsSessionSecurityPrivate.disconnectClientSession(
             src,
             '[WailsAC]\nInvalid heartbeat report witness.\nPlease reconnect.'
         )
+    end
+
+    -- ACE bypass is an enforcement exemption for admitted gameplay detections only. The report
+    -- still had to cross the authenticated heartbeat carrier and match an enabled policy revision.
+    -- AntiVanity is self-protection and therefore intentionally never reaches this branch.
+    if not alwaysOnReport and WailsSessionSecurityPrivate.hasGameplayBypass(src) then
+        acknowledgeDurableDetectionReport(src, reportId)
+        return true
     end
 
     -- The Poly1305 heartbeat is an independently authenticated fallback carrier. If the encrypted
@@ -7502,6 +8094,7 @@ end)
 -- than a reusable blanket grant. There is deliberately no client-selected target or duration.
 RegisterNetEvent('wails:installedActionObservation')
 AddEventHandler('wails:installedActionObservation', function(
+    originResource,
     nativeName,
     detail,
     token,
@@ -7514,18 +8107,71 @@ AddEventHandler('wails:installedActionObservation', function(
         token,
         transportSessionId,
         transportSessionEpoch
-    ) or not allowRequest(src, 'installed') or type(nativeName) ~= 'string' then
+    ) or not allowRequest(src, 'installed') or type(nativeName) ~= 'string'
+        or not WailsSessionSecurityPrivate.isInstalledIntegrationResource(originResource)
+    then
         return
     end
     local action = WailsSessionSecurityPrivate.installedActionNativeCategories[nativeName]
     if type(action) ~= 'string' then return end
     if WailsSessionSecurityPrivate.installedIntentNativeKinds[nativeName] ~= nil then
-        WailsSessionSecurityPrivate.recordInstalledEntityIntent(src, nativeName, detail, 'client:' .. tostring(src))
+        WailsSessionSecurityPrivate.recordInstalledEntityIntent(src, nativeName, detail, originResource)
     elseif action ~= 'entity' then
         WailsSessionSecurityPrivate.grantPlayerAction(
             src,
             action,
-            WailsSessionSecurityPrivate.installedActionDurationMs
+            WailsSessionSecurityPrivate.installedActionDurationMs,
+            {
+                remainingUses = 1,
+                nativeName = nativeName,
+                detail = detail,
+                resource = originResource,
+            }
+        )
+    end
+end)
+
+-- Managed client resources must announce the exact outbound event immediately before Cfx queues
+-- it. The announcement is bound to the live Wails token + transport identity and can only create a
+-- short, resource-scoped intent. The installed server handler consumes that intent before calling
+-- the resource callback; raw executor events have no intent and are dropped by shared.lua/js.
+RegisterNetEvent('wails:installedServerEventIntent')
+AddEventHandler('wails:installedServerEventIntent', function(
+    originResource,
+    runtimeKind,
+    eventName,
+    sourceFile,
+    sourceLine,
+    rpcName,
+    sequence,
+    token,
+    transportSessionId,
+    transportSessionEpoch
+)
+    local src = source
+    if not WailsSessionSecurityPrivate.matchesCurrentPublicSession(
+        src,
+        token,
+        transportSessionId,
+        transportSessionEpoch
+    ) or not allowRequest(src, 'installedEvent') then
+        return
+    end
+    if not WailsSessionSecurityPrivate.recordInstalledServerEventIntent(
+        src,
+        originResource,
+        runtimeKind,
+        eventName,
+        sourceFile,
+        sourceLine,
+        rpcName,
+        sequence
+    ) then
+        WailsSessionSecurityPrivate.noteInstalledEventRejection(
+            src,
+            'invalid-intent',
+            eventName,
+            originResource
         )
     end
 end)
@@ -7617,7 +8263,8 @@ local function handleSecureDetectionReport(src, body)
         return
     end
 
-    if reportConfig[detectionType] ~= true then
+    local alwaysOnReport = detectionType == 'AntiVanity'
+    if not alwaysOnReport and reportConfig[detectionType] ~= true then
         -- A disabled/unknown type proves a mixed or invalid policy session, but not its cause.
         -- Replace the session; never convert protocol drift into a permanent player record.
         logPlayerDev(src, 'disconnecting ' .. src .. ': disabled/unknown detection type ' .. tostring(detectionType))
@@ -7628,8 +8275,15 @@ local function handleSecureDetectionReport(src, body)
         return
     end
 
-    -- AntiCheatTamper returned through the unconditional branch above. This remaining path is a
-    -- validated/config-enabled gameplay report and follows the normal evidence policy.
+    -- Keep transport, readiness, rate-limit and policy validation authoritative even for ACE
+    -- holders. Only the final gameplay enforcement is bypassed; AntiVanity remains always-on.
+    if not alwaysOnReport and WailsSessionSecurityPrivate.hasGameplayBypass(src) then
+        acknowledgeDurableDetectionReport(src, reportId)
+        return
+    end
+
+    -- AntiCheatTamper returned through the unconditional containment branch above. AntiVanity is
+    -- admitted independently of customer policy; every remaining type must be config-enabled.
     reportAndBanPlayer(
         src,
         detectionType,
@@ -8109,11 +8763,43 @@ exports('ObserveInstalledAction', function(nativeName, targetOrDetail)
     if not WailsSessionSecurityPrivate.grantPlayerAction(
         targetId,
         action,
-        WailsSessionSecurityPrivate.installedActionDurationMs
+        WailsSessionSecurityPrivate.installedActionDurationMs,
+        {
+            remainingUses = 1,
+            nativeName = nativeName,
+            detail = targetOrDetail,
+            resource = invokingResource,
+        }
     ) then
         return false, 'delivery_failed'
     end
     return true
+end)
+
+-- Called only by the managed server-side handler wrapper. The invoking resource is derived by Cfx,
+-- never supplied by the client, and must carry the installer marker. A valid intent may be consumed
+-- once by each installed resource that registered the event, which preserves the rare case where
+-- two resources intentionally listen to the same network event while preventing replay in either.
+exports('ConsumeInstalledServerEvent', function(eventName, serverId, runtimeKind, payload)
+    local invokingResource = trustedGetInvokingResource()
+    local targetId = tonumber(serverId)
+    if not targetId or targetId ~= math.floor(targetId) or GetPlayerName(targetId) == nil then
+        return false
+    end
+    local allowed = WailsSessionSecurityPrivate.consumeInstalledServerEventIntent(
+        targetId,
+        invokingResource,
+        runtimeKind,
+        eventName,
+        payload
+    )
+    if not allowed then
+        logPlayerDev(targetId, ('blocked unauthorised installed event %s for %s'):format(
+            tostring(eventName),
+            tostring(invokingResource)
+        ))
+    end
+    return allowed
 end)
 
 -- Server-authoritative short-lived authorization for legitimate scripted state changes. The
@@ -8141,10 +8827,13 @@ exports('GrantPlayerAction', function(serverId, action, durationMs)
     local targetId = tonumber(serverId)
     local duration = tonumber(durationMs)
     if not targetId or GetPlayerName(targetId) == nil then return false, 'player_not_connected' end
-    if not duration or duration ~= math.floor(duration) or duration < 0 or duration > 60000 then
+    if not duration or duration ~= math.floor(duration) or duration < 0 or duration > 5000 then
         return false, 'invalid_duration'
     end
-    if not WailsSessionSecurityPrivate.grantPlayerAction(targetId, action, duration) then
+    if not WailsSessionSecurityPrivate.grantPlayerAction(targetId, action, duration, {
+        remainingUses = 1,
+        resource = invokingResource,
+    }) then
         return false, 'delivery_failed'
     end
     return true
@@ -9610,6 +10299,70 @@ function Wails.NativeWatch.handleSecure(src, body)
 end
 secureMessageHandlers.native_watch = Wails.NativeWatch.handleSecure
 
+-- Native-invariant findings are client telemetry, not ban proof. Keep the accepted shape tiny,
+-- correlate only with non-sensitive server context and persist it through the protected devlog
+-- path. The independent server-side gameplay workers remain the only enforcement authority.
+secureMessageHandlers.native_invariant = function(src, body)
+    if not allowRequest(src, 'nativeinvariant') or type(body) ~= 'table' then return end
+    local allowedRules = {
+        ['vehicle-handle-exists'] = true,
+        ['vehicle-state-equality'] = true,
+        ['vehicle-onfoot-exclusive'] = true,
+        ['underwater-water-implication'] = true,
+        ['speed-velocity-equality'] = true,
+        ['coordinate-delta-sequence'] = true,
+        ['health-range'] = true,
+        ['fatal-death-implication'] = true,
+        ['ped-player-climbing-implication'] = true,
+        ['armed-selected-weapon-implication'] = true,
+        ['server-speed-cross-check'] = true,
+    }
+    local allowedClassifications = { stable = true, transitional = true, ['telemetry-only'] = true }
+    local allowedSecurityClasses = { integrity = true, gameplay = true }
+    if type(body.rule) ~= 'string' or allowedRules[body.rule] ~= true
+        or type(body.classification) ~= 'string' or allowedClassifications[body.classification] ~= true
+        or type(body.securityClass) ~= 'string' or allowedSecurityClasses[body.securityClass] ~= true
+        or type(body.left) ~= 'string' or #body.left > 96
+        or type(body.right) ~= 'string' or #body.right > 96
+        or type(body.resetReason) ~= 'string' or #body.resetReason > 32
+    then
+        return
+    end
+    for _, key in ipairs({
+        'entityGeneration', 'connectionGeneration', 'policyRevision', 'sampleAt', 'series', 'elapsedMs',
+    }) do
+        local value = body[key]
+        if type(value) ~= 'number' or value ~= math.floor(value) or value < 0 or value > 1000000000000 then
+            return
+        end
+    end
+    if body.series < 1 or body.series > 100 or body.elapsedMs > 1000 then return end
+
+    local ped = GetPlayerPed(src)
+    local pedExists = ped and ped ~= 0 and DoesEntityExist(ped)
+    local ownerMatches = pedExists and NetworkGetEntityOwner(ped) == src or false
+    local routingBucket = GetPlayerRoutingBucket(src)
+    logPlayerDev(src, ('native-invariant telemetry rule=%s class=%s/%s values=%s|%s '
+        .. 'entityGen=%d connectionGen=%d policy=%d sample=%d series=%d reset=%s elapsed=%dms '
+        .. 'serverPed=%s owner=%s bucket=%s'):format(
+        body.rule,
+        body.securityClass,
+        body.classification,
+        body.left,
+        body.right,
+        body.entityGeneration,
+        body.connectionGeneration,
+        body.policyRevision,
+        body.sampleAt,
+        body.series,
+        body.resetReason,
+        body.elapsedMs,
+        tostring(pedExists == true),
+        tostring(ownerMatches == true),
+        tostring(routingBucket)
+    ))
+end
+
 AddEventHandler('playerDropped', function()
     local src = source
     Wails.NativeWatch.stop(src)
@@ -9730,11 +10483,11 @@ end)
 --
 -- Active predecessor checks are rewritten onto the current policy and ban pipeline. No legacy
 -- ban event, state bag, config transport or client-selected target survives this port. Every path
--- is double-gated by the rollout master and its individual Panel toggle. The master defaults off.
+-- is gated only by its own Panel toggle.
 -- =============================================================================
 LPH_NO_VIRTUALIZE(function()
-    local MASTER_TOGGLE = 'LegacyDetectionSuite'
     local rateWindows = {}
+    local aggregateRateWindows = {}
     local entityCounts = {}
     local invincibleShots = {}
     local spoofedBulletStrikes = {}
@@ -9764,13 +10517,17 @@ LPH_NO_VIRTUALIZE(function()
 
     local function enabled(name)
         return WailsSessionSecurityPrivate.authConfigurationReady
-            and detectionConfig[MASTER_TOGGLE] == true
             and detectionConfig[name] == true
     end
 
     local function validPlayer(src)
         src = tonumber(src)
         return src and src > 0 and GetPlayerName(src) ~= nil and src or nil
+    end
+
+    local function bypassed(src)
+        src = validPlayer(src)
+        return src ~= nil and WailsSessionSecurityPrivate.hasGameplayBypass(src)
     end
 
     local function policyNumber(name)
@@ -9801,7 +10558,7 @@ LPH_NO_VIRTUALIZE(function()
 
     local function ban(src, detectionType, reason)
         src = validPlayer(src)
-        if not src or not enabled(detectionType) then return false end
+        if not src or bypassed(src) or not enabled(detectionType) then return false end
         reportAndBanPlayer(src, detectionType, reason, false)
         return true
     end
@@ -9824,8 +10581,35 @@ LPH_NO_VIRTUALIZE(function()
         return state.count > limit, state.count
     end
 
+    -- Long-window aggregate guard for distributed low-and-slow abuse. It never bans by itself;
+    -- generous limits only cancel the excess operation and write one bounded player devlog. The
+    -- category-specific detections below still own all enforcement decisions and their switches.
+    local function aggregateRateExceeded(src, family, familyLimit)
+        src = validPlayer(src)
+        if not src then return false, 0 end
+        local now = GetGameTimer()
+        local state = aggregateRateWindows[src]
+        if not state or now < state.startedAt or now - state.startedAt >= 60000 then
+            state = { startedAt = now, total = 0, families = {}, logged = {} }
+            aggregateRateWindows[src] = state
+        end
+        state.total = state.total + 1
+        state.families[family] = (state.families[family] or 0) + 1
+        local exceeded = state.total > 360 or state.families[family] > familyLimit
+        if exceeded and state.logged[family] ~= true then
+            state.logged[family] = true
+            logPlayerDev(src, ('cancelled aggregate low-rate %s spam family=%d total=%d/60s'):format(
+                family,
+                state.families[family],
+                state.total
+            ))
+        end
+        return exceeded, state.families[family]
+    end
+
     local function clearPlayerState(src)
         rateWindows[src] = nil
+        aggregateRateWindows[src] = nil
         entityCounts[src] = nil
         invincibleShots[src] = nil
         spoofedBulletStrikes[src] = nil
@@ -9863,6 +10647,7 @@ LPH_NO_VIRTUALIZE(function()
             playerName = GetPlayerName(src),
             identifiers = Wails.GetPlayerSecurityIdentifiers(src, true),
             connectionEpoch = WailsSessionSecurityPrivate.ensureConnectionEpoch(src),
+            gameplayBypass = bypassed(src),
         }
     end
 
@@ -9874,10 +10659,11 @@ LPH_NO_VIRTUALIZE(function()
     -- trusted state reader above; client telemetry never enters these decisions.
     CreateThread(function()
         local lastMovementAt = 0
+        local nextMovementDelayMs = math.random(850, 1150)
         while true do
             Wait(250)
             local revision = WailsSessionSecurityPrivate.detectionConfigRevision
-            if observedConfigRevision ~= revision or detectionConfig[MASTER_TOGGLE] ~= true then
+            if observedConfigRevision ~= revision then
                 rateWindows = {}
                 entityCounts = {}
                 invincibleShots = {}
@@ -9888,13 +10674,19 @@ LPH_NO_VIRTUALIZE(function()
                 soundDedup = {}
                 observedConfigRevision = revision
             end
-            if detectionConfig[MASTER_TOGGLE] == true then
-                local now = GetGameTimer()
-                local sampleMovement = now < lastMovementAt or now - lastMovementAt >= 1000
-                if sampleMovement then lastMovementAt = now end
+            local now = GetGameTimer()
+                local sampleMovement = now < lastMovementAt or now - lastMovementAt >= nextMovementDelayMs
+                if sampleMovement then
+                    lastMovementAt = now
+                    nextMovementDelayMs = math.random(850, 1150)
+                end
                 for _, playerId in ipairs(GetPlayers()) do
                     local src = tonumber(playerId)
-                    local ped = src and GetPlayerPed(src) or 0
+                    local isBypassed = src and bypassed(src) or false
+                    if src and dropSnapshots[src] then
+                        dropSnapshots[src].gameplayBypass = isBypassed
+                    end
+                    local ped = src and not isBypassed and GetPlayerPed(src) or 0
                     if src and ped and ped ~= 0 and DoesEntityExist(ped) then
                         if enabled('AntiSpoofedBullets') then
                             local selected = GetSelectedPedWeapon(ped)
@@ -9955,6 +10747,22 @@ LPH_NO_VIRTUALIZE(function()
                                 elseif serverMovementStrikes[src] then
                                     serverMovementStrikes[src].noclip = nil
                                 end
+                                -- A horizontal toggle-and-restore path can keep dz close to zero.
+                                -- Repeated large coordinate deltas with nearly stationary replicated
+                                -- velocity are a separate server-observed contradiction. Three hits,
+                                -- the existing movement-grant gate above and the ordinary NoClip
+                                -- switch keep legitimate scripted teleports out of this path.
+                                if enabled('NoClip') and type(current.speed) == 'number'
+                                    and distance > 10 and movementRate > 12 and current.speed < 1.5
+                                    and math.abs(dz) <= 1.5
+                                then
+                                    local confirmed = strikeState(serverMovementStrikes, src, 'noclip-horizontal', 3, 10000)
+                                    if confirmed then
+                                        ban(src, 'NoClip', ('Server confirmed horizontal movement/replication mismatch %.2fm/s'):format(movementRate))
+                                    end
+                                elseif serverMovementStrikes[src] then
+                                    serverMovementStrikes[src]['noclip-horizontal'] = nil
+                                end
                                 current.sampledAt = now
                                 trustedMovement[src] = current
                             end
@@ -9964,7 +10772,6 @@ LPH_NO_VIRTUALIZE(function()
                         clearPlayerState(src)
                     end
                 end
-            end
         end
     end)
 
@@ -9979,6 +10786,8 @@ LPH_NO_VIRTUALIZE(function()
 
     AddEventHandler('clearPedTasksEvent', function(sender, data)
         if not enabled('AntiClearTasks') or type(data) ~= 'table' then return end
+        sender = validPlayer(sender)
+        if not sender or bypassed(sender) then return end
         local owner = foreignPlayerPed(sender, data.pedId)
         if not owner then return end
         CancelEvent()
@@ -9986,7 +10795,8 @@ LPH_NO_VIRTUALIZE(function()
     end)
 
     AddEventHandler('giveWeaponEvent', function(sender, data)
-        if type(data) ~= 'table' or detectionConfig[MASTER_TOGGLE] ~= true then return end
+        sender = validPlayer(sender)
+        if not sender or bypassed(sender) or type(data) ~= 'table' then return end
         local ped = type(data.pedId) == 'number' and NetworkGetEntityFromNetworkId(data.pedId) or 0
         local owner = ped ~= 0 and DoesEntityExist(ped) and IsPedAPlayer(ped)
             and NetworkGetEntityOwner(ped) or nil
@@ -10006,6 +10816,8 @@ LPH_NO_VIRTUALIZE(function()
 
     local function handleRemoveWeapon(sender, data)
         if not enabled('AntiRemoveWeapons') or type(data) ~= 'table' then return end
+        sender = validPlayer(sender)
+        if not sender or bypassed(sender) then return end
         local owner = foreignPlayerPed(sender, data.pedId)
         if not owner then return end
         CancelEvent()
@@ -10016,8 +10828,14 @@ LPH_NO_VIRTUALIZE(function()
 
     AddEventHandler('startProjectileEvent', function(sender, data)
         sender = validPlayer(sender)
-        if not sender or type(data) ~= 'table' or detectionConfig[MASTER_TOGGLE] ~= true then return end
+        if not sender or bypassed(sender) or type(data) ~= 'table' then return end
         if WailsSessionSecurityPrivate.hasActionGrant(sender, 'weapon') then return end
+        if (enabled('ProjectileWhitelist') or enabled('ProjectileLimiter'))
+            and aggregateRateExceeded(sender, 'projectile', 72)
+        then
+            CancelEvent()
+            return
+        end
         local weaponHash = data.weaponHash
         local projectileAllowed = policyHashContains('WhiteListedProjectiles', weaponHash)
         if enabled('ProjectileWhitelist') and not projectileAllowed then
@@ -10043,8 +10861,15 @@ LPH_NO_VIRTUALIZE(function()
 
     AddEventHandler('explosionEvent', function(sender, data)
         sender = validPlayer(sender)
-        if not sender or type(data) ~= 'table' or detectionConfig[MASTER_TOGGLE] ~= true then return end
+        if not sender or bypassed(sender) or type(data) ~= 'table' then return end
         if WailsSessionSecurityPrivate.hasActionGrant(sender, 'entity') then return end
+        if (enabled('ExplosionBlacklist') or enabled('InvisibleExplosion') or enabled('InaudibleExplosion')
+            or enabled('ExplosionLimiter') or enabled('SpawnExplosion'))
+            and aggregateRateExceeded(sender, 'explosion', 60)
+        then
+            CancelEvent()
+            return
+        end
         local explosionType = tonumber(data.explosionType)
         if not explosionType then return end
 
@@ -10100,18 +10925,23 @@ LPH_NO_VIRTUALIZE(function()
     end)
 
     AddEventHandler('fireEvent', function(sender)
-        if detectionConfig[MASTER_TOGGLE] ~= true
-            or WailsSessionSecurityPrivate.legacyDetectionPolicy.CancelAllFires ~= true
-        then
+        if WailsSessionSecurityPrivate.legacyDetectionPolicy.CancelAllFires ~= true then
             return
         end
-        if validPlayer(sender) then CancelEvent() end
+        sender = validPlayer(sender)
+        if sender and not bypassed(sender) then CancelEvent() end
     end)
 
     AddEventHandler('ptFxEvent', function(sender, data)
         sender = validPlayer(sender)
-        if not sender or type(data) ~= 'table' or detectionConfig[MASTER_TOGGLE] ~= true then return end
+        if not sender or bypassed(sender) or type(data) ~= 'table' then return end
         if WailsSessionSecurityPrivate.hasActionGrant(sender, 'entity') then return end
+        if (enabled('ParticleWhitelist') or enabled('AttachedParticle') or enabled('ParticleScale')
+            or enabled('SpawnParticle')) and aggregateRateExceeded(sender, 'particle', 90)
+        then
+            CancelEvent()
+            return
+        end
         if WailsSessionSecurityPrivate.consumeInstalledEntityIntent(sender, 'particle', data.effectHash) then return end
         local particleAllowed = policyHashContains('WhiteListedParticles', data.effectHash)
         if enabled('ParticleWhitelist') and not particleAllowed then
@@ -10149,7 +10979,13 @@ LPH_NO_VIRTUALIZE(function()
 
     AddEventHandler('weaponDamageEvent', function(sender, data)
         sender = validPlayer(sender)
-        if not sender or type(data) ~= 'table' or detectionConfig[MASTER_TOGGLE] ~= true then return end
+        if not sender or bypassed(sender) or type(data) ~= 'table' then return end
+        if (enabled('AntiKill') or enabled('AntiSuperPunch') or enabled('AntiSpoofedBullets')
+            or enabled('Anti-Invincible V2')) and aggregateRateExceeded(sender, 'damage', 300)
+        then
+            CancelEvent()
+            return
+        end
         local weaponType = tonumber(data.weaponType) or 0
         local damage = tonumber(data.weaponDamage) or 0
         local flags = tonumber(data.damageFlags) or 0
@@ -10263,6 +11099,7 @@ LPH_NO_VIRTUALIZE(function()
             local target = targetPed and targetPed ~= 0 and DoesEntityExist(targetPed)
                 and IsPedAPlayer(targetPed) and validPlayer(NetworkGetEntityOwner(targetPed)) or nil
             if target and target ~= sender and not IsEntityDead(targetPed)
+                and not bypassed(target)
                 and not WailsSessionSecurityPrivate.hasActionGrant(target, 'protection')
             then
                 local before = GetEntityHealth(targetPed) + GetPedArmour(targetPed)
@@ -10288,6 +11125,7 @@ LPH_NO_VIRTUALIZE(function()
                         or GetPlayerName(target) == nil
                         or not DoesEntityExist(targetPed)
                         or IsEntityDead(targetPed)
+                        or bypassed(target)
                         or WailsSessionSecurityPrivate.hasActionGrant(target, 'protection')
                     then
                         return
@@ -10334,9 +11172,9 @@ LPH_NO_VIRTUALIZE(function()
     end
 
     AddEventHandler('entityCreating', function(entity)
-        if detectionConfig[MASTER_TOGGLE] ~= true or not entity or entity == 0 or not DoesEntityExist(entity) then return end
+        if not entity or entity == 0 or not DoesEntityExist(entity) then return end
         local sender = validPlayer(NetworkGetEntityOwner(entity))
-        if not sender then return end
+        if not sender or bypassed(sender) then return end
         local firstOwner = NetworkGetFirstEntityOwner(entity)
         if firstOwner and firstOwner ~= sender then return end
 
@@ -10347,6 +11185,15 @@ LPH_NO_VIRTUALIZE(function()
         if WailsSessionSecurityPrivate.hasActionGrant(sender, 'entity')
             or WailsSessionSecurityPrivate.consumeInstalledEntityIntent(sender, entityType, model)
         then
+            return
+        end
+        if (enabled('VehicleLimiter') or enabled('VehicleBlacklist') or enabled('VehicleWhitelist')
+            or enabled('PedLimiter') or enabled('PedBlacklist') or enabled('PedWhitelist')
+            or enabled('ObjectLimiter') or enabled('ObjectBlacklist') or enabled('ObjectWhitelist')
+            or enabled('SpawnVehicle') or enabled('SpawnPed') or enabled('SpawnObject'))
+            and aggregateRateExceeded(sender, 'entity', 240)
+        then
+            CancelEvent()
             return
         end
 
@@ -10501,7 +11348,11 @@ LPH_NO_VIRTUALIZE(function()
     AddEventHandler('startNetworkSyncedSceneEvent', function(sender, data)
         if not enabled('AntiRequestControl') or type(data) ~= 'table' then return end
         sender = validPlayer(sender)
-        if not sender then return end
+        if not sender or bypassed(sender) then return end
+        if aggregateRateExceeded(sender, 'control-request', 60) then
+            CancelEvent()
+            return
+        end
         local pedEntities = data.pedEntities
         local firstPed = type(pedEntities) == 'table' and pedEntities[1] or nil
         if type(firstPed) ~= 'table' then return end
@@ -10545,7 +11396,11 @@ LPH_NO_VIRTUALIZE(function()
     local function handleSoundExploit(sender, data)
         if not enabled('AntiSoundExploits') then return end
         sender = validPlayer(sender)
-        if not sender or type(data) ~= 'table' then return end
+        if not sender or bypassed(sender) or type(data) ~= 'table' then return end
+        if aggregateRateExceeded(sender, 'sound', 180) then
+            CancelEvent()
+            return
+        end
         local now = GetGameTimer()
         local signature = table.concat({
             tostring(data.soundId),
@@ -10572,7 +11427,7 @@ LPH_NO_VIRTUALIZE(function()
     local function handleBombVehicle(sender, data)
         if not enabled('AntiBombVehicles') then return end
         sender = validPlayer(sender)
-        if not sender then return end
+        if not sender or bypassed(sender) then return end
         if WailsSessionSecurityPrivate.hasActionGrant(sender, 'entity') then return end
         CancelEvent()
         local exceeded, count = exceedsRate(sender, 'bomb-vehicle', 2, 5000)
@@ -10586,7 +11441,7 @@ LPH_NO_VIRTUALIZE(function()
     local function handleRagdollExploit(sender, data)
         if not enabled('AntiRagdollExploit') then return end
         sender = validPlayer(sender)
-        if not sender then return end
+        if not sender or bypassed(sender) then return end
         if WailsSessionSecurityPrivate.hasActionGrant(sender, 'entity') then return end
         CancelEvent()
         local exceeded, count = exceedsRate(sender, 'ragdoll-request', 2, 5000)
@@ -10604,7 +11459,7 @@ LPH_NO_VIRTUALIZE(function()
             return
         end
         sender = validPlayer(sender)
-        if not sender then return end
+        if not sender or bypassed(sender) then return end
         if WailsSessionSecurityPrivate.hasActionGrant(sender, 'entity') then return end
         CancelEvent()
         local exceeded, count = exceedsRate(sender, 'exclusive-driver', 2, 5000)
@@ -10618,7 +11473,7 @@ LPH_NO_VIRTUALIZE(function()
     AddEventHandler('chatMessage', function(sender, _, message)
         if not enabled('ChatCrashPayload') or type(message) ~= 'string' then return end
         sender = validPlayer(sender)
-        if not sender then return end
+        if not sender or bypassed(sender) then return end
         local lowered = string.lower(message)
         local fragments = WailsSessionSecurityPrivate.legacyDetectionPolicy.ChatPayloadFragments
         if type(fragments) ~= 'table' or #fragments == 0 then return end
@@ -10633,8 +11488,7 @@ LPH_NO_VIRTUALIZE(function()
         local src = tonumber(source)
         if not src then return end
         local snapshot = dropSnapshots[src]
-        if detectionConfig[MASTER_TOGGLE] == true
-            and detectionConfig.SuspiciousDropReason == true
+        if detectionConfig.SuspiciousDropReason == true
             and type(reason) == 'string'
         then
             local suspicious = false
@@ -10649,7 +11503,7 @@ LPH_NO_VIRTUALIZE(function()
                     end
                 end
             end
-            if suspicious and snapshot then
+            if suspicious and snapshot and snapshot.gameplayBypass ~= true then
                 WailsSessionSecurityPrivate.stageDisconnectedBan(
                     snapshot,
                     'SuspiciousDropReason',

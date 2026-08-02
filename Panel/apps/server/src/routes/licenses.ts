@@ -288,6 +288,23 @@ const settingsSchemaV2 = z
     }
   });
 
+async function hasCurrentSecurityCoverageAcknowledgement(
+  licenseId: string,
+  settings: LicenseSettings,
+): Promise<boolean> {
+  const info = await db.serverInfo.findUnique({
+    where: { licenseId },
+    select: { securityCoverage: true },
+  });
+  const coverage = info?.securityCoverage;
+  if (!coverage || typeof coverage !== "object" || Array.isArray(coverage)) return true;
+  const record = coverage as Record<string, unknown>;
+  if (record.requiresAcknowledgement !== true) return true;
+  const fingerprint = record.fingerprint;
+  return typeof fingerprint === "string"
+    && settings.SecurityCoverageAcknowledgedFingerprint === fingerprint;
+}
+
 licensesRouter.get("/licenses/:id/settings", async (req, res) => {
   const license = await getLicenseForPermission(req.params.id, req.user!, "CONFIGURATION");
   if (!license) return res.status(404).json({ error: "not_found" });
@@ -300,6 +317,9 @@ licensesRouter.patch("/licenses/:id/settings", async (req, res) => {
   const parsed = settingsSchemaV2.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: "invalid_body", details: parsed.error.flatten() });
   const settings = withLicenseSettingsDefaults(parsed.data as LicenseSettings);
+  if (!await hasCurrentSecurityCoverageAcknowledgement(license.id, settings)) {
+    return res.status(409).json({ error: "security_coverage_acknowledgement_required" });
+  }
   const configuration = withLicenseConfigurationDefaults(
     license.configuration as LicenseConfiguration
   );
@@ -358,6 +378,9 @@ licensesRouter.patch("/licenses/:id/policy", async (req, res) => {
 
   const configuration = withLicenseConfigurationDefaults(parsed.data.configuration);
   const settings = withLicenseSettingsDefaults(parsed.data.settings as LicenseSettings);
+  if (!await hasCurrentSecurityCoverageAcknowledgement(license.id, settings)) {
+    return res.status(409).json({ error: "security_coverage_acknowledgement_required" });
+  }
   const compatibilityErrors = legacyDetectionPolicyCompatibilityErrors(
     configuration,
     settings.LegacyDetectionPolicy as LegacyDetectionPolicy
@@ -399,6 +422,9 @@ licensesRouter.patch("/licenses/:id/configuration", async (req, res) => {
 
   const configuration = withLicenseConfigurationDefaults(parsed.data);
   const settings = withLicenseSettingsDefaults((license.settings ?? {}) as LicenseSettings);
+  if (!await hasCurrentSecurityCoverageAcknowledgement(license.id, settings)) {
+    return res.status(409).json({ error: "security_coverage_acknowledgement_required" });
+  }
   const compatibilityErrors = legacyDetectionPolicyCompatibilityErrors(
     configuration,
     settings.LegacyDetectionPolicy as LegacyDetectionPolicy

@@ -112,7 +112,6 @@ function validRequestId(value) {
 
 const RUNTIME_BOOLEAN_SETTING_KEYS = new Set([
     'EnableBans',
-    'DisableBypassesForAdmins',
     'BanIpAddress',
     'LogConnectionsToConsole',
     'LogOnConnect',
@@ -132,10 +131,17 @@ const RUNTIME_SETTING_KEYS = new Set([
     'CommandPrefix',
     'IgnoredScripts',
 ]);
+const ROLLING_RUNTIME_SETTING_KEYS = new Set([
+    ...RUNTIME_SETTING_KEYS,
+    'DisableBypassesForAdmins',
+]);
 
 function validRuntimeSettings(value) {
-    return hasOnlyKeys(value, RUNTIME_SETTING_KEYS)
-        && Object.keys(value).length === RUNTIME_SETTING_KEYS.size
+    const keyCount = isPlainObject(value) ? Object.keys(value).length : 0;
+    return hasOnlyKeys(value, ROLLING_RUNTIME_SETTING_KEYS)
+        && (keyCount === RUNTIME_SETTING_KEYS.size
+            || (keyCount === RUNTIME_SETTING_KEYS.size + 1
+                && typeof value.DisableBypassesForAdmins === 'boolean'))
         && [...RUNTIME_BOOLEAN_SETTING_KEYS].every((key) => typeof value[key] === 'boolean')
         && Number.isSafeInteger(value.BanDuration)
         && value.BanDuration >= 0
@@ -451,6 +457,7 @@ function collectSharedInstallerInventory(ignoredResources) {
 
         let hasLua = false;
         let hasJs = false;
+        const scriptMetadata = { client: [], server: [], shared: [] };
         for (const metadataKey of ['client_script', 'server_script', 'shared_script']) {
             const count = Number(global.GetNumResourceMetadata(name, metadataKey));
             if (!Number.isSafeInteger(count) || count < 0 || count > 1024) {
@@ -462,6 +469,10 @@ function collectSharedInstallerInventory(ignoredResources) {
                 const normalized = value.toLowerCase();
                 if (normalized.includes('.lua') || normalized.endsWith('*')) hasLua = true;
                 if (normalized.includes('.js') || normalized.endsWith('*')) hasJs = true;
+                const lane = metadataKey === 'client_script'
+                    ? 'client'
+                    : metadataKey === 'server_script' ? 'server' : 'shared';
+                if (scriptMetadata[lane].length < 1024) scriptMetadata[lane].push(value);
             }
         }
         const ignoreCount = Number(global.GetNumResourceMetadata(name, 'wails_ignore'));
@@ -472,7 +483,15 @@ function collectSharedInstallerInventory(ignoredResources) {
                 if (value !== false && value !== 'false' && value !== '0' && value !== 'no') ignore = true;
             }
         }
-        resources.push({ name, path: resourcePath, manifest, hasLua, hasJs, ignore });
+        resources.push({
+            name,
+            path: resourcePath,
+            manifest,
+            hasLua,
+            hasJs,
+            ignore,
+            scripts: scriptMetadata,
+        });
     }
     return { ignoredResources, resources };
 }
@@ -494,6 +513,73 @@ function validateSharedInstallerResult(value) {
         }
         result.errors.push({ resource: entry.resource, error: entry.error });
     }
+    if (!value.coverage || typeof value.coverage !== 'object' || Array.isArray(value.coverage)
+        || value.coverage.version !== 1
+        || typeof value.coverage.fingerprint !== 'string'
+        || !/^[0-9a-f]{64}$/.test(value.coverage.fingerprint)
+        || !value.coverage.totals || typeof value.coverage.totals !== 'object'
+        || !Array.isArray(value.coverage.resources) || value.coverage.resources.length > 256
+        || typeof value.coverage.truncated !== 'boolean') {
+        return null;
+    }
+    const totals = {};
+    for (const key of ['total', 'instrumented', 'ignored', 'escrow', 'unsupported', 'failed', 'dynamic']) {
+        const count = value.coverage.totals[key];
+        if (!Number.isSafeInteger(count) || count < 0 || count > 2048) return null;
+        totals[key] = count;
+    }
+    const coverageResources = [];
+    for (const entry of value.coverage.resources) {
+        if (!entry || typeof entry !== 'object' || Array.isArray(entry)
+            || typeof entry.name !== 'string' || !/^[A-Za-z0-9_.-]{1,128}$/.test(entry.name)
+            || !['instrumented', 'ignored', 'escrow', 'unsupported', 'uninstalled', 'failed'].includes(entry.status)
+            || typeof entry.lua !== 'boolean' || typeof entry.js !== 'boolean'
+            || typeof entry.sourceHash !== 'string' || !/^(?:[0-9a-f]{64}|unavailable)$/.test(entry.sourceHash)
+            || !Array.isArray(entry.outgoing) || entry.outgoing.length > 128
+            || !Array.isArray(entry.handlers) || entry.handlers.length > 128
+            || !Array.isArray(entry.rpcOutgoing) || entry.rpcOutgoing.length > 64
+            || !Array.isArray(entry.rpcHandlers) || entry.rpcHandlers.length > 64
+            || !Number.isSafeInteger(entry.dynamicOutgoing) || entry.dynamicOutgoing < 0 || entry.dynamicOutgoing > 4096
+            || !Number.isSafeInteger(entry.dynamicHandlers) || entry.dynamicHandlers < 0 || entry.dynamicHandlers > 4096
+            || typeof entry.truncated !== 'boolean') {
+            return null;
+        }
+        const validateCalls = (calls, maximum) => {
+            if (calls.length > maximum) return false;
+            return calls.every((call) => call && typeof call === 'object' && !Array.isArray(call)
+                && typeof call.name === 'string' && call.name.length >= 1 && call.name.length <= 160
+                && !/[\0\r\n]/.test(call.name)
+                && (call.runtime === 'lua' || call.runtime === 'js')
+                && typeof call.file === 'string' && call.file.length >= 1 && call.file.length <= 512
+                && !call.file.includes('..') && !/[\0\r\n]/.test(call.file)
+                && Number.isSafeInteger(call.line) && call.line >= 1 && call.line <= 10_000_000);
+        };
+        if (!validateCalls(entry.outgoing, 128) || !validateCalls(entry.handlers, 128)
+            || !validateCalls(entry.rpcOutgoing, 64) || !validateCalls(entry.rpcHandlers, 64)) {
+            return null;
+        }
+        coverageResources.push({
+            name: entry.name,
+            status: entry.status,
+            lua: entry.lua,
+            js: entry.js,
+            sourceHash: entry.sourceHash,
+            outgoing: entry.outgoing,
+            handlers: entry.handlers,
+            rpcOutgoing: entry.rpcOutgoing,
+            rpcHandlers: entry.rpcHandlers,
+            dynamicOutgoing: entry.dynamicOutgoing,
+            dynamicHandlers: entry.dynamicHandlers,
+            truncated: entry.truncated,
+        });
+    }
+    result.coverage = {
+        version: 1,
+        fingerprint: value.coverage.fingerprint,
+        totals,
+        resources: coverageResources,
+        truncated: value.coverage.truncated,
+    };
     return result;
 }
 

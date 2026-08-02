@@ -6,6 +6,7 @@ import { Button } from "@/components/ui/button";
 
 const LINKS = [
   { href: "/", label: "Home" },
+  { href: "/docs", label: "Docs" },
   { href: "/shop", label: "Pricing" },
   { href: "/transparency", label: "Transparency" },
   { href: "/tos", label: "Terms" },

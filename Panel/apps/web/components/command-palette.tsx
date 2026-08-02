@@ -2,6 +2,7 @@
 
 import {
   Ban,
+  BookOpen,
   Gift,
   LayoutDashboard,
   MessageSquare,
@@ -55,6 +56,9 @@ export function CommandPalette() {
         <CommandGroup heading="Navigation">
           <CommandItem onSelect={() => go("/dashboard")}>
             <LayoutDashboard /> Dashboard
+          </CommandItem>
+          <CommandItem onSelect={() => go("/docs")}>
+            <BookOpen /> Documentation
           </CommandItem>
           <CommandItem onSelect={() => go("/dashboard/tickets")}>
             <Ticket /> Support tickets

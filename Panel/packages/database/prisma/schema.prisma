@@ -208,6 +208,9 @@ model ServerInfo {
   // an open string->boolean map (e.g. { "nativesFrozen": true, "invokerIntact": true }) — the
   // client extends this over time, so it's stored as-is (Json), never a fixed set of columns.
   health       Json?
+  // Latest bounded installer/event inventory shown to the license operator. This contains only
+  // resource names, hashes, statuses and event names; never event payloads or transport secrets.
+  securityCoverage Json?
 
   @@map("server_infos")
 }
@@ -267,11 +270,9 @@ model AuditEvent {
 // Members (server admins with per-server permissions)
 // ---------------------------------------------------------------------------
 
-// Ported from the pre-rewrite project's Permission model (WailsAC/Panel) - same wildcard
-// semantics (ALL grants everything, checked in lib/permissions.ts's hasPermission) and the same
-// per-action granularity, trimmed to permissions that map to a route this rewrite actually has
-// (the old project also had PLAYERS_KICK/UNBAN_ALL/DOWNLOAD_FILES/BYPASS, none of which have a
-// corresponding feature here yet - add them back if/when those features exist, not preemptively).
+// Dashboard authorization only: ALL grants every permission in this enum, never an FXServer ACE
+// or a detection bypass. The predecessor's BYPASS member permission is intentionally not modeled;
+// runtime gameplay bypass is exclusively the server-owned Wails.Bypass ACE.
 enum Permission {
   ALL
   MANAGE_ADMINS

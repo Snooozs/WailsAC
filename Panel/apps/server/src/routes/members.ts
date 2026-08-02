@@ -8,9 +8,8 @@ import { serializeMember } from "../serialize.js";
 export const membersRouter = Router();
 
 const DISCORD_ID_REGEX = /^\d{15,21}$/;
-// Member permissions are deliberately non-root. Role administration and arbitrary FXServer
-// command execution are owner/platform-admin operations, so a compromised delegated member cannot
-// turn one dashboard permission into full server control.
+// Member permissions are deliberately dashboard-only. Neither an individual permission nor ALL
+// maps to Wails.Bypass; only the FXServer ACE system can grant that runtime exemption.
 const PERMISSION_VALUES = ["ALL", "MANAGE_BANS", "PLAYERS_LOOKUP", "VIEW_LOGS", "CONFIGURATION"] as const;
 const permissionsSchema = z.array(z.enum(PERMISSION_VALUES)).default([]);
 

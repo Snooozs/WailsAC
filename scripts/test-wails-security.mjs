@@ -41,8 +41,16 @@ const membersRoute = read("Panel/apps/server/src/routes/members.ts");
 const licenseAccess = read("Panel/apps/server/src/lib/license-access.ts");
 const databaseSchema = read("Panel/packages/database/prisma/schema.prisma");
 const sharedTypes = read("Panel/packages/types/src/index.ts");
+const legacyPolicyTypes = read("Panel/packages/types/src/legacy-detection-policy.ts");
+const configurationPage = read("Panel/apps/web/app/dashboard/server/[serverId]/configuration/page.tsx");
+const adminsPage = read("Panel/apps/web/app/dashboard/server/[serverId]/admins/page.tsx");
+const docsPage = read("Panel/apps/web/app/docs/page.tsx");
+const publicNav = read("Panel/apps/web/components/public-nav.tsx");
+const appSidebar = read("Panel/apps/web/components/app-sidebar.tsx");
+const commandPalette = read("Panel/apps/web/components/command-palette.tsx");
 const bansPage = read("Panel/apps/web/app/dashboard/server/[serverId]/bans/page.tsx");
 const executorPayload = read("scripts/executor-bypass-payload.lua");
+const todos = read("todos.md");
 
 for (const [name, source] of [
   ["client.lua", client],
@@ -135,14 +143,25 @@ const normalReportDurableAckStart = reportHandler.lastIndexOf("acknowledgeDurabl
 const normalReportRevisionGateStart = reportHandler.indexOf(
   "if reportRevision > WailsSessionSecurityPrivate.detectionConfigRevision then",
 );
-const normalReportTypeGateStart = reportHandler.indexOf("if reportConfig[detectionType] ~= true then");
+const normalReportTypeGateStart = reportHandler.indexOf(
+  "if not alwaysOnReport and reportConfig[detectionType] ~= true then",
+);
+const normalReportBypassStart = reportHandler.indexOf(
+  "if not alwaysOnReport and WailsSessionSecurityPrivate.hasGameplayBypass(src) then",
+);
 assert.ok(
   normalReportReadyGateStart < detectionRateGateStart
     && detectionRateGateStart < normalReportRevisionGateStart
     && normalReportRevisionGateStart < normalReportTypeGateStart
-    && normalReportTypeGateStart < normalReportPersistStart
+    && normalReportTypeGateStart < normalReportBypassStart
+    && normalReportBypassStart < normalReportPersistStart
     && normalReportPersistStart < normalReportDurableAckStart,
-  "normal reports must pass readiness, rate, policy-revision and enabled-type validation before persistence and durable ACK",
+  "normal reports must pass readiness, rate and policy validation before ACE bypass or persistence",
+);
+assert.match(
+  reportHandler.slice(normalReportBypassStart, normalReportPersistStart),
+  /acknowledgeDurableDetectionReport\(src, reportId\)[\s\S]*return/,
+  "a bypassed admitted report must be acknowledged without entering the ban pipeline",
 );
 assert.doesNotMatch(reportHandler, /TriggerClientEvent\(\s*'wails:detection-report:ack'/);
 assert.match(
@@ -156,6 +175,91 @@ assert.match(server, /detectionConfigHistoryMax = 32/);
 assert.match(server, /function WailsSessionSecurityPrivate\.recordDetectionConfigSnapshot\(config, revision\)/);
 assert.match(server, /function WailsSessionSecurityPrivate\.resolveDetectionConfig\(revision, currentConfig\)/);
 
+// Wails.Bypass is a live server-owned ACE decision, never a Panel role or client-supplied state.
+// It exempts only policy-admitted gameplay detections; internal protection branches remain ahead
+// of the bypass and never consult it.
+assert.match(server, /isPlayerAceAllowed = IsPlayerAceAllowed/);
+assert.match(server, /gameplayBypassAce = 'Wails\.Bypass'/);
+const gameplayBypassHelper = blockBetween(
+  server,
+  "function WailsSessionSecurityPrivate.hasGameplayBypass(src)",
+  "function WailsSessionSecurityPrivate.resolveBoundPlayerTarget",
+);
+assert.match(gameplayBypassHelper, /trustedPcall\(\s*WailsSessionSecurityPrivate\.isPlayerAceAllowed,\s*src,\s*WailsSessionSecurityPrivate\.gameplayBypassAce/);
+assert.doesNotMatch(gameplayBypassHelper, /ownerId|Member|isAdmin|state\[/);
+assert.doesNotMatch(antiTamperReportBlock, /hasGameplayBypass/);
+assert.equal(
+  (server.match(/hasGameplayBypass\(/g) ?? []).length,
+  4,
+  "ACE bypass checks must stay confined to the helper, two admitted report lanes and legacy gameplay suite",
+);
+const sharedBanPipeline = blockBetween(
+  server,
+  "local function reportAndBanPlayer",
+  "-- Disconnect detections run after FXServer",
+);
+assert.doesNotMatch(
+  sharedBanPipeline,
+  /hasGameplayBypass/,
+  "manual, external-resource and internal-protection bans must not be bypassed centrally",
+);
+
+const heartbeatReportWitness = blockBetween(
+  server,
+  "local function handleHeartbeatDetectionReportWitness",
+  "-- Never log packet contents here",
+);
+const heartbeatTamperGate = heartbeatReportWitness.indexOf("if detectionType == 'AntiCheatTamper' then");
+const heartbeatTypeGate = heartbeatReportWitness.indexOf("or (not alwaysOnReport and reportConfig[detectionType] ~= true)");
+const heartbeatBypassGate = heartbeatReportWitness.indexOf("if not alwaysOnReport and WailsSessionSecurityPrivate.hasGameplayBypass(src) then");
+const heartbeatGameplayBan = heartbeatReportWitness.lastIndexOf("reportAndBanPlayer(");
+assert.ok(
+  heartbeatTamperGate !== -1
+    && heartbeatTamperGate < heartbeatTypeGate
+    && heartbeatTypeGate < heartbeatBypassGate
+    && heartbeatBypassGate < heartbeatGameplayBan,
+  "heartbeat witnesses must contain tamper and validate policy before applying gameplay ACE bypass",
+);
+assert.match(
+  heartbeatReportWitness.slice(heartbeatBypassGate, heartbeatGameplayBan),
+  /acknowledgeDurableDetectionReport\(src, reportId\)[\s\S]*return true/,
+);
+
+const legacyDetectionSuite = server.slice(server.indexOf("-- Legacy server-authoritative detection suite"));
+assert.match(
+  legacyDetectionSuite,
+  /local function ban\(src, detectionType, reason\)[\s\S]*if not src or bypassed\(src\) or not enabled\(detectionType\) then return false end/,
+);
+assert.match(legacyDetectionSuite, /local ped = src and not isBypassed and GetPlayerPed\(src\) or 0/);
+assert.match(
+  legacyDetectionSuite,
+  /AddEventHandler\('fireEvent'[\s\S]*if sender and not bypassed\(sender\) then CancelEvent\(\) end/,
+);
+for (const eventBlockStart of [
+  "AddEventHandler('clearPedTasksEvent'",
+  "AddEventHandler('giveWeaponEvent'",
+  "local function handleRemoveWeapon",
+  "AddEventHandler('startProjectileEvent'",
+  "AddEventHandler('explosionEvent'",
+  "AddEventHandler('ptFxEvent'",
+  "AddEventHandler('weaponDamageEvent'",
+  "AddEventHandler('entityCreating'",
+  "AddEventHandler('startNetworkSyncedSceneEvent'",
+  "local function handleSoundExploit",
+  "local function handleBombVehicle",
+  "local function handleRagdollExploit",
+  "local function handleEntityStateChange",
+  "AddEventHandler('chatMessage'",
+]) {
+  const blockStart = legacyDetectionSuite.indexOf(eventBlockStart);
+  assert.notEqual(blockStart, -1, `missing legacy event block: ${eventBlockStart}`);
+  const cancelAt = legacyDetectionSuite.indexOf("CancelEvent()", blockStart);
+  const bypassAt = legacyDetectionSuite.indexOf("bypassed(sender)", blockStart);
+  assert.ok(bypassAt !== -1 && bypassAt < cancelAt, `${eventBlockStart} must bypass before cancellation`);
+}
+assert.match(legacyDetectionSuite, /target and target ~= sender[\s\S]*and not bypassed\(target\)/);
+assert.match(legacyDetectionSuite, /snapshot and snapshot\.gameplayBypass ~= true/);
+
 // An invited dashboard member must never turn a normal permission into control of the FXServer or
 // mint a stronger member role. Both operations are owner/platform-admin-only trust boundaries.
 assert.match(licenseAccess, /export async function getLicenseForOwnerOrPlatformAdmin\(/);
@@ -164,6 +268,59 @@ assert.doesNotMatch(consoleRoute, /getLicenseForPermission\(req\.params\.id, req
 assert.match(membersRoute, /const PERMISSION_VALUES = \["ALL", "MANAGE_BANS", "PLAYERS_LOOKUP", "VIEW_LOGS", "CONFIGURATION"\] as const/);
 assert.doesNotMatch(membersRoute, /getLicenseForPermission\(/);
 assert.match(membersRoute, /getLicenseForOwnerOrPlatformAdmin\(/);
+const sharedPermissionType = sharedTypes.match(/export type Permission = ([^;]+);/)?.[1] ?? "";
+const databasePermissionEnum = blockBetween(databaseSchema, "enum Permission {", "model Member {");
+const adminPermissionOptions = blockBetween(adminsPage, "const PERMISSION_OPTIONS", "const DELEGATABLE_PERMISSIONS");
+assert.doesNotMatch(sharedPermissionType, /BYPASS/);
+assert.doesNotMatch(databasePermissionEnum, /^\s*BYPASS\s*$/m);
+assert.doesNotMatch(adminPermissionOptions, /value:\s*["']BYPASS["']/);
+assert.match(todos, /`Wails\.MenuPerms`/);
+assert.match(todos, /bewusst noch keine\s+Laufzeitprüfung/);
+assert.doesNotMatch(server, /Wails\.MenuPerms/);
+assert.doesNotMatch(client, /Wails\.MenuPerms/);
+
+// Public operational documentation must track the actual install and authorization contracts.
+// These are deliberately source-level assertions: a stale command or over-broad bypass statement
+// is an operational/security defect even when the application still compiles.
+assert.match(publicNav, /href: "\/docs", label: "Docs"/);
+assert.match(appSidebar, /title: "Docs", url: "\/docs"/);
+assert.match(commandPalette, /go\("\/docs"\)/);
+assert.match(
+  docsPage,
+  /add_ace resource\.Wails command allow\nadd_unsafe_child_process_permission \"Wails\"\n\nensure Wails/,
+);
+for (const command of [
+  "wails help",
+  "wails version",
+  "wails ban <serverId> [reason]",
+  "wails unban <banId>",
+  "wails install",
+  "wails uninstall",
+]) {
+  assert.ok(docsPage.includes(command), `documentation is missing command: ${command}`);
+}
+assert.match(docsPage, /add_ace identifier\.license:YOUR_LICENSE_IDENTIFIER Wails\.Bypass allow/);
+assert.match(docsPage, /License ownership and Panel administrator roles never create an anticheat bypass/);
+for (const protection of [
+  "heartbeat/liveness",
+  "Anti-Tamper",
+  "Anti-Vanity",
+  "Anti-Bypass",
+  "transport/auth/replay",
+  "manual bans",
+]) {
+  assert.ok(docsPage.includes(protection), `documentation is missing Wails.Bypass exclusion: ${protection}`);
+}
+assert.match(docsPage, /Wails\.MenuPerms[\s\S]*currently has no runtime check and grants nothing/);
+assert.match(docsPage, /do not need their own ACE entry/);
+assert.match(docsPage, /next boot skips automatic installation once; the following boot resumes normal automatic installation/);
+assert.match(docsPage, /Only the root[\s\S]*fxmanifest\.lua[\s\S]*may remain readable/);
+for (const action of [
+  "movement", "appearance", "protection", "vehicle", "entity", "resource",
+  "weapon", "camera", "stamina", "ui", "voice",
+]) {
+  assert.ok(docsPage.includes(`"${action}"`), `documentation is missing action grant: ${action}`);
+}
 
 // Every runtime-policy mutation increments one database-owned revision in the same SQL UPDATE.
 // Redis is only a wake-up signal: ingress reloads one full authoritative snapshot from Postgres,
@@ -497,10 +654,7 @@ assert.match(policyValidationBlock, /snapshot\.policyRevision < 1/);
 assert.match(policyValidationBlock, /validateDetectionConfiguration\(snapshot\.configuration\)/);
 assert.match(policyValidationBlock, /validateRuntimeSettings\(snapshot\.runtimeSettings\)/);
 assert.match(policyValidationBlock, /type\(snapshot\.gameplayProofEnabled\) ~= 'boolean'/);
-assert.match(
-  policyValidationBlock,
-  /snapshot\.legacyDetectionPolicy == nil[\s\S]*cleanConfig\.LegacyDetectionSuite == true[\s\S]*return nil/,
-);
+assert.doesNotMatch(policyValidationBlock, /LegacyDetectionSuite/);
 assert.match(
   policyValidationBlock,
   /snapshot\.legacyDetectionPolicy[\s\S]*or WailsSessionSecurityPrivate\.disabledLegacyDetectionPolicyFallback\(\)/,
@@ -2020,7 +2174,10 @@ assert.match(
   /local isDetectionEnabled = function\(detectionType\)\s*\n\s*securityThreadPulses\.gameplayDecision = securityThreadPulses\.gameplayDecision \+ 1\s*\n\s*return trustedIsEnabledBody\(detectionType\)/,
 );
 assert.match(client, /local clientFullyInitialized = false/);
-assert.match(client, /if detectionType == 'AntiCheatTamper' then return true end/);
+assert.match(
+  client,
+  /if detectionType == 'AntiCheatTamper' or detectionType == 'AntiVanity' then return true end/,
+);
 assert.match(client, /if not clientFullyInitialized then return false end/);
 assert.match(client, /local HEARTBEAT_READY_EVENT = 'wails:heartbeat:ready'/);
 assert.match(client, /local REQUIRED_HEARTBEAT_SUCCESSES = 3/);
@@ -5148,7 +5305,7 @@ assert.match(
 );
 assert.match(noclipDraft, /Wails\.Native\.CreateThread\(function\(\)/);
 assert.match(noclipDraft, /Wails\.Native\.Wait\(10000\)/);
-assert.match(noclipDraft, /Wails\.Native\.Wait\(1000\)/);
+assert.match(noclipDraft, /Wails\.Native\.Wait\(Trusted\.math\.random\(850, 1150\)\)/);
 assert.match(client, /local nextLiveStateCounter = liveStateCounter \+ 1/);
 assert.match(client, /luaCounter = Trusted\.tostring\(nextLiveStateCounter\)/);
 assert.match(client, /if secureSend\('live_state', state, 'normal'\) then\s*liveStateCounter = nextLiveStateCounter/);
@@ -5366,7 +5523,8 @@ const actionGrantHandler = blockBetween(
 );
 assert.match(actionGrantHandler, /isAuthoritativeServerEvent\('action-grant-update'\)/);
 assert.match(actionGrantHandler, /token ~= sessionToken/);
-assert.match(actionGrantHandler, /durationMs < 0 or durationMs > 60000/);
+assert.match(actionGrantHandler, /durationMs < 0 or durationMs > 5000/);
+assert.match(actionGrantHandler, /remainingUses < 0 or remainingUses > 8/);
 assert.match(actionGrantHandler, /revision <= trustedSessionState\.actionGrantRevision/);
 assert.match(server, /'wails\.integration\.grace'/);
 assert.match(server, /exports\('GrantPlayerAction'/);
@@ -5380,13 +5538,20 @@ assert.match(server, /installedActionNativeCategories\[nativeName\]/);
 assert.match(server, /recordInstalledEntityIntent\(\s*0,/);
 assert.match(server, /consumeInstalledEntityIntent\(sender, entityType, model\)/);
 assert.match(server, /consumeInstalledEntityIntent\(sender, 'particle', data\.effectHash\)/);
-assert.match(client, /installedActionObservations\[action\]\s*=\s*\(now \+ 3000\)/);
+assert.match(client, /while #observations >= 8 do Trusted\.table\.remove\(observations, 1\) end/);
+assert.match(client, /expiresAt\s*=\s*\(now \+ 3000\) % 4294967296/);
+assert.match(client, /remainingUses\s*=\s*1/);
+assert.match(client, /observation\.remainingUses\s*=\s*observation\.remainingUses - 1/);
+assert.match(client, /trustedSessionState\.installedActionObservations\s*=\s*\{\}/);
 assert.match(client, /'wails:installedActionObservation'/);
 assert.match(client, /Trusted\.HasAnyActionGrace\('movement'\)/);
 assert.doesNotMatch(sharedLua, /GrantPlayerAction/);
 assert.doesNotMatch(sharedJs, /GrantPlayerAction/);
 assert.match(sharedLua, /exports\.Wails:ObserveInstalledAction\(nativeName, target\)/);
 assert.match(sharedJs, /wailsExports\.ObserveInstalledAction\(nativeName, playerId\)/);
+assert.match(server, /durationMs < 0 or durationMs > 5000/);
+assert.match(server, /remainingUses = 1,[\s\S]*?nativeName = nativeName,[\s\S]*?resource = originResource/);
+assert.match(server, /remainingUses = 1,[\s\S]*?resource = invokingResource/);
 const sharedInstallerFlow = blockBetween(
   server,
   "WailsSessionSecurityPrivate.runSharedInstaller = function(mode)",
@@ -6465,7 +6630,9 @@ const policyVector = `
   function WailsSessionSecurityPrivate.disabledLegacyDetectionPolicyFallback()
     return { label = "disabled-fallback" }
   end
-  function WailsSessionSecurityPrivate.legacyDetectionPolicyCompatible() return true end
+  function WailsSessionSecurityPrivate.legacyDetectionPolicyCompatible(config, policy)
+    return config.VehicleWhitelist ~= true or policy.label ~= "disabled-fallback"
+  end
   function WailsSessionSecurityPrivate.recordDetectionConfigSnapshot(config, revision)
     history[#history + 1] = { config = config, revision = revision }
   end
@@ -6487,7 +6654,7 @@ const policyVector = `
 
   local oldIngressPolicy = {
     policyRevision = 2,
-    configuration = { LegacyDetectionSuite = false },
+    configuration = { Teleport = true },
     runtimeSettings = { valid = true, label = "old-ingress" },
     gameplayProofEnabled = false,
   }
@@ -6495,7 +6662,7 @@ const policyVector = `
     WailsSessionSecurityPrivate.validatePolicySnapshot(oldIngressPolicy)
   assert(normalizedOldIngressPolicy ~= nil)
   assert(normalizedOldIngressPolicy.legacyDetectionPolicy.label == "disabled-fallback")
-  oldIngressPolicy.configuration.LegacyDetectionSuite = true
+  oldIngressPolicy.configuration.VehicleWhitelist = true
   assert(WailsSessionSecurityPrivate.validatePolicySnapshot(oldIngressPolicy) == nil)
 
   local revision2 = {
@@ -7893,7 +8060,7 @@ lua.lua_close(tamperClassifierVm);
 
 // The legacy port has one shared, reviewable catalog. Keep every UI item unique, defaulted and
 // backed by an implementation reference so a later Panel-only rename cannot silently de-arm a
-// client/server check. The rollout master must stay off until the real FXServer test matrix passes.
+// client/server check. Every catalog entry is controlled only by its own switch.
 const detectionGroupsBlock = blockBetween(
   sharedTypes,
   "export const DETECTION_GROUPS = [",
@@ -7901,7 +8068,7 @@ const detectionGroupsBlock = blockBetween(
 );
 const legacyDetectionItems = [...detectionGroupsBlock.matchAll(/items:\s*\[([\s\S]*?)\]/g)]
   .flatMap((match) => [...match[1].matchAll(/"([^"]+)"/g)].map((item) => item[1]));
-assert.ok(legacyDetectionItems.length >= 89, "legacy/current detection catalog unexpectedly shrank");
+assert.equal(legacyDetectionItems.length, 87, "legacy/current detection catalog unexpectedly changed");
 assert.equal(new Set(legacyDetectionItems).size, legacyDetectionItems.length, "duplicate detection catalog item");
 const defaultDetectionBlock = blockBetween(
   sharedTypes,
@@ -7920,18 +8087,74 @@ for (const item of legacyDetectionItems) {
       || server.includes(`'${item}'`) || server.includes(`"${item}"`),
     `missing client/server implementation reference for detection catalog item: ${item}`,
   );
+  assert.ok(configurationPage.includes(`"${item}"`), `missing editable Panel control for detection: ${item}`);
 }
-assert.match(defaultDetectionBlock, /LegacyDetectionSuite:\s*false/);
-assert.match(client, /isDetectionEnabled\('LegacyDetectionSuite'\) and isDetectionEnabled\(name\)/);
-assert.match(server, /detectionConfig\[MASTER_TOGGLE\] == true\s*\n\s*and detectionConfig\[name\] == true/);
+for (const category of ["Main", "Weapons", "Entities", "Explosions", "Premium", "Beta", "Settings"]) {
+  assert.ok(configurationPage.includes(`value: "${category}"`), `missing predecessor-style configuration tab: ${category}`);
+}
+const legacyPolicyDefaultBlock = blockBetween(
+  legacyPolicyTypes,
+  "export const DEFAULT_LEGACY_DETECTION_POLICY",
+  "export const LEGACY_POLICY_GROUPS",
+);
+for (const match of legacyPolicyDefaultBlock.matchAll(/^\s{2}([A-Za-z][A-Za-z0-9]+):/gm)) {
+  assert.ok(configurationPage.includes(`"${match[1]}"`), `missing editable Panel legacy policy field: ${match[1]}`);
+}
+const nonConfigurableProtectionKeys = [
+  "AntiCheatTamper",
+  "AntiVanity",
+  "AntiUnisolatedInjection",
+  "AntiTriggerServerEvent",
+  "AntiTriggerClientEvent",
+  "AntiSpoofer",
+];
+const configurationSectionsBlock = blockBetween(
+  configurationPage,
+  "const CONFIGURATION_SECTIONS",
+  "const CONFIGURATION_CATEGORY_ICONS",
+);
+for (const protectionKey of nonConfigurableProtectionKeys) {
+  assert.doesNotMatch(defaultDetectionBlock, new RegExp(`${protectionKey}:`));
+  assert.doesNotMatch(detectionGroupsBlock, new RegExp(`"${protectionKey}"`));
+  assert.doesNotMatch(configurationSectionsBlock, new RegExp(`"${protectionKey}"`));
+}
+assert.doesNotMatch(sharedTypes, /DisableBypassesForAdmins/);
+assert.doesNotMatch(configurationPage, /DisableBypassesForAdmins/);
+assert.match(
+  nodeTransport,
+  /ROLLING_RUNTIME_SETTING_KEYS[\s\S]*'DisableBypassesForAdmins'[\s\S]*typeof value\.DisableBypassesForAdmins === 'boolean'/,
+);
+assert.match(
+  server,
+  /elseif key == 'DisableBypassesForAdmins' then[\s\S]*Rolling compatibility only[\s\S]*if type\(value\) ~= 'boolean' then return nil end/,
+);
+assert.match(client, /local function enabled\(name\)\s*\n\s*return isDetectionEnabled\(name\)/);
+assert.match(server, /local function enabled\(name\)[\s\S]*authConfigurationReady[\s\S]*detectionConfig\[name\] == true/);
+assert.doesNotMatch(client, /LegacyDetectionSuite/);
+assert.doesNotMatch(server, /LegacyDetectionSuite|MASTER_TOGGLE/);
+assert.doesNotMatch(sharedTypes, /LegacyDetectionSuite/);
+assert.doesNotMatch(configurationPage, /LegacyDetectionSuite/);
+assert.doesNotMatch(legacyPolicyTypes, /LegacyDetectionSuite/);
+assert.match(client, /key ~= 'AntiCheatTamper'[\s\S]*key ~= 'AntiVanity'[\s\S]*key ~= 'AntiSpoofer'/);
+assert.match(client, /Wails\.Native\.Wait\(1000\)[\s\S]*Wails\.BanPlayer\('AntiVanity', 'Legacy Citizen\.Bongs executor marker was present'\)/);
+assert.doesNotMatch(client, /enabled\('AntiVanity'\)/);
+assert.match(server, /key ~= 'AntiCheatTamper'[\s\S]*key ~= 'AntiVanity'[\s\S]*key ~= 'AntiSpoofer'/);
+assert.doesNotMatch(client, /clean\.AntiVanity\s*=/);
+assert.doesNotMatch(server, /cleanConfig\.AntiVanity\s*=/);
+assert.equal(
+  (server.match(/local alwaysOnReport = detectionType == 'AntiVanity'/g) ?? []).length,
+  2,
+  "AntiVanity must bypass customer policy in both secure and heartbeat report lanes",
+);
+assert.match(server, /not alwaysOnReport and reportConfig\[detectionType\] ~= true/);
 
 // The predecessor NoClip family is additive: the existing V1-V15 worker remains first and the
-// separately master-gated legacy worker follows it. It must never replace or wrap the current block.
+// separately toggle-gated legacy worker follows it. It must never replace or wrap the current block.
 const currentNoClipWorker = noclipStartIndex;
 const legacyNoClipWorker = client.indexOf("-- The predecessor NoClip family remains a separate worker");
 assert.ok(currentNoClipWorker >= 0, "current V1-V15 NoClip worker missing");
 assert.ok(legacyNoClipWorker > currentNoClipWorker, "legacy NoClip worker must follow current V1-V15");
-assert.match(client.slice(legacyNoClipWorker), /isDetectionEnabled\('LegacyDetectionSuite'\) and isDetectionEnabled\('NoClip'\)/);
+assert.match(client.slice(legacyNoClipWorker), /return isDetectionEnabled\('NoClip'\)/);
 
 // These predecessor names are intentionally not optional gameplay toggles: their stronger rewrite
 // replacements are mandatory trust-boundary controls. AntiDeleteVehicles is excluded because its

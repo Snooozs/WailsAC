@@ -1,4 +1,4 @@
-import { ArrowRight, Ban, EyeOff, Zap } from "lucide-react";
+import { ArrowRight, Ban, BookOpen, EyeOff, Zap } from "lucide-react";
 import Link from "next/link";
 
 import { PublicNav } from "@/components/public-nav";
@@ -35,12 +35,15 @@ export default function LandingPage() {
           Wails protects your FiveM server from cheaters — reliably, efficiently, and with a
           dashboard that gives you everything you need to stay in control.
         </p>
-        <div className="mt-8 flex justify-center gap-3">
+        <div className="mt-8 flex flex-wrap justify-center gap-3">
           <Button size="lg" className="rounded-none" nativeButton={false} render={<Link href="/register" />}>
             Get started <ArrowRight className="size-4" />
           </Button>
           <Button size="lg" variant="outline" className="rounded-none" nativeButton={false} render={<Link href="/shop" />}>
             View pricing
+          </Button>
+          <Button size="lg" variant="ghost" className="rounded-none" nativeButton={false} render={<Link href="/docs" />}>
+            Read docs <BookOpen className="size-4" />
           </Button>
         </div>
       </section>

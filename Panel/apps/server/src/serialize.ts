@@ -35,6 +35,7 @@ import type {
   Coupon,
   User,
   RedemptionKey,
+  InstallerSecurityCoverage,
 } from "@wails/types";
 import { computeDailyLimit } from "./lib/api-key-limits.js";
 
@@ -69,6 +70,7 @@ export function serializeServerInfo(info: DbServerInfo): ServerInfo {
     maxSlots: info.maxSlots,
     version: info.version ?? "–",
     lastActiveAt: (info.lastActiveAt ?? info.updatedAt).toISOString(),
+    securityCoverage: (info.securityCoverage as InstallerSecurityCoverage | null) ?? null,
   };
 }
 

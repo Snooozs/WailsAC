@@ -3,22 +3,22 @@
 import {
   AlertTriangle,
   Ban,
-  Bomb,
   Check,
   FileWarning,
-  History,
   Info,
   Loader2,
+  RotateCcw,
   Search,
   Server,
   Settings,
   Shield,
+  ShieldAlert,
   ShieldCheck,
   X,
   type LucideIcon,
 } from "lucide-react";
 import { useParams } from "next/navigation";
-import { useState } from "react";
+import { useState, type ClipboardEvent, type KeyboardEvent } from "react";
 import { toast } from "sonner";
 
 import { PageHeader } from "@/components/page-header";
@@ -36,12 +36,12 @@ import { Label } from "@/components/ui/label";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Switch } from "@/components/ui/switch";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { Textarea } from "@/components/ui/textarea";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import {
   useConfiguration,
   useLicense,
   useLicenseSettings,
+  useServerInfo,
   useUpdateLicenseSettings,
   useUpdatePolicy,
 } from "@/lib/queries";
@@ -49,10 +49,8 @@ import {
   BETA_DETECTION_TYPES,
   DEFAULT_LEGACY_DETECTION_POLICY,
   DEFAULT_LICENSE_CONFIGURATION,
-  DETECTION_GROUPS,
   disableLegacyDetectionsWithEmptyLists,
   LEGACY_LIST_REQUIREMENTS,
-  LEGACY_POLICY_GROUPS,
   type LegacyDetectionPolicy,
   type LicenseConfiguration,
   type LicenseSettings,
@@ -80,7 +78,6 @@ const SETTINGS_GROUPS = [
     description: "Configure enforcement, evidence and ban duration",
     fields: [
       ["EnableBans", "Enable bans", "boolean"],
-      ["DisableBypassesForAdmins", "Disable bypasses for admins", "boolean"],
       ["EnableScreenShots", "Capture screenshots", "boolean"],
       ["EnableGameplayRecord", "Capture gameplay video", "boolean"],
       ["BanDuration", "Ban duration (days, 0 = permanent)", "number"],
@@ -121,36 +118,216 @@ const CONFIG_TABS: ReadonlyArray<{
   label: string;
   icon: LucideIcon;
 }> = [
-  { value: "main", label: "Main", icon: ShieldCheck },
-  { value: "weapons", label: "Weapons", icon: Ban },
-  { value: "entities", label: "Entities", icon: Shield },
-  { value: "explosions", label: "Explosions", icon: Bomb },
-  { value: "special", label: "Special / Beta", icon: FileWarning },
-  { value: "legacy", label: "Legacy policy", icon: History },
-  { value: "settings", label: "Settings", icon: Settings },
-  { value: "server", label: "Server", icon: Server },
+  { value: "Main", label: "Main", icon: ShieldCheck },
+  { value: "Weapons", label: "Weapons", icon: Ban },
+  { value: "Entities", label: "Entities", icon: Shield },
+  { value: "Explosions", label: "Explosions", icon: ShieldAlert },
+  { value: "Premium", label: "Premium", icon: ShieldCheck },
+  { value: "Beta", label: "Beta", icon: FileWarning },
+  { value: "Settings", label: "Settings", icon: Settings },
 ];
 
-const TAB_DETECTION_GROUPS: Record<string, ReadonlyArray<string>> = {
-  main: ["Rollout", "Executor / NUI (Legacy)", "Main"],
-  weapons: ["Weapons"],
-  entities: ["Entities"],
-  explosions: ["Explosions / particles"],
-  special: ["Special / Beta"],
+type ConfigurationSection = {
+  category: (typeof CONFIG_TABS)[number]["value"];
+  title: string;
+  description: string;
+  detections?: ReadonlyArray<string>;
+  policy?: ReadonlyArray<keyof LegacyDetectionPolicy>;
 };
 
-const GROUP_DESCRIPTIONS: Record<string, string> = {
-  Rollout: "Arm legacy detections independently from stable protection",
-  "Executor / NUI (Legacy)": "Detect legacy executor and NUI manipulation paths",
-  Main: "Client state, movement, health and resource protection",
-  Weapons: "Weapon, projectile and combat manipulation protection",
-  Entities: "Vehicle, ped and object creation and manipulation controls",
-  "Explosions / particles": "Explosion and particle creation controls",
-  "Special / Beta": "Experimental and uncommon legacy detection paths",
-};
+const CONFIGURATION_SECTIONS: ReadonlyArray<ConfigurationSection> = [
+  {
+    category: "Main",
+    title: "Executors Detections",
+    description: "Detect and block cheat executors and exploits",
+    detections: ["E1", "E2", "E3", "E4", "E5", "E6", "AntiDevTools"],
+  },
+  {
+    category: "Main",
+    title: "Client Detections",
+    description: "Prevent client-side cheats and exploits",
+    detections: [
+      "AntiLuaMenu", "Teleport", "NoClip", "AntiFreeCam", "SpeedHack", "AntiNoRagdoll",
+      "AntiSpectate", "Invisible", "AntiSuperJump", "AntiInfiniteStamina",
+      "AntiPedModelChange", "AntiNightVisions", "AntiAFKBypass", "AntiInputBox",
+    ],
+  },
+  {
+    category: "Main",
+    title: "Health Detections",
+    description: "Block health and damage manipulation",
+    detections: [
+      "AntiInfiniteRefill", "AntiOverrideHealthStats", "AntiInvincible",
+      "Anti-Invincible V2", "AntiNoCombatDamages",
+    ],
+    policy: ["ClientReviveEvent"],
+  },
+  {
+    category: "Main",
+    title: "Events Detections",
+    description: "Protect against event triggering exploits",
+    policy: ["IgnoredEvents"],
+  },
+  {
+    category: "Main",
+    title: "Misc Detections",
+    description: "Resource, task and voice protection",
+    detections: [
+      "AntiResourceStop", "AntiResourceInjection", "AntiClearTasks", "AntiVoiceExploits",
+    ],
+  },
+  {
+    category: "Weapons",
+    title: "Weapons Detections",
+    description: "Control weapon spawning and management",
+    detections: [
+      "AntiWeaponSpawner", "GiveWeapon", "AntiRemoveWeapons", "AntiSpoofedBullets",
+      "AntiKill", "WeaponBlacklist",
+    ],
+    policy: ["AddonWeapons", "BlackListedWeapons"],
+  },
+  {
+    category: "Weapons",
+    title: "Weapons Cheats",
+    description: "Prevent weapon property and combat manipulation",
+    detections: [
+      "AimBot", "AntiWeaponComponentModifier", "AntiWeaponDamagesModifier",
+      "AntiAmmoCheating", "InfiniteAmmo", "AntiNoReload", "ExplosiveBullets",
+      "AntiSuperPunch", "AntiHitboxModifier", "AntiNoRecoil",
+    ],
+  },
+  {
+    category: "Weapons",
+    title: "Projectiles",
+    description: "Manage projectile usage and limitations",
+    detections: ["ProjectileWhitelist", "ProjectileLimiter"],
+    policy: [
+      "WhiteListedProjectiles", "ProjectilesLimitIn5Seconds", "ProjectileWindowMs",
+      "LogProjectileSpawnsToConsole",
+    ],
+  },
+  {
+    category: "Entities",
+    title: "Vehicles Detections",
+    description: "Control vehicle spawning and manipulation",
+    detections: [
+      "SpawnVehicle", "SpawnVehicleAI", "AntiSpawnIsolatedVehicles", "VehicleBlacklist",
+      "VehicleWhitelist", "VehicleLimiter", "AntiThrowVehicles", "AntiTeleportInVehicle",
+      "AntiSpeedModifier", "AntiHandlingModifier", "AntiVehiclePlateChanger",
+    ],
+    policy: [
+      "BlackListedVehicles", "WhiteListedVehicles", "VehiclesLimitIn5Seconds",
+      "VehicleWindowMs", "LogVehicleSpawnsToConsole", "NoCarKill", "DeleteVehicleOnDestroy",
+    ],
+  },
+  {
+    category: "Entities",
+    title: "Peds Detections",
+    description: "Manage ped spawning and limitations",
+    detections: ["SpawnPed", "SpawnPedAI", "PedBlacklist", "PedWhitelist", "PedLimiter"],
+    policy: [
+      "BlackListedPeds", "WhiteListedPeds", "PedsLimitIn5Seconds", "PedWindowMs",
+      "DisableNPCPopulation", "LogPedSpawnsToConsole",
+    ],
+  },
+  {
+    category: "Entities",
+    title: "Objects Detections",
+    description: "Control object spawning and management",
+    detections: [
+      "SpawnObject", "ObjectBlacklist", "ObjectWhitelist", "ObjectLimiter", "AntiPickupSpawn",
+    ],
+    policy: [
+      "BlackListedObjects", "WhiteListedObjects", "ObjectsLimitIn5Seconds", "ObjectWindowMs",
+      "LogObjectSpawnsToConsole",
+    ],
+  },
+  {
+    category: "Explosions",
+    title: "Explosions Detections",
+    description: "Manage explosion detection and prevention",
+    detections: [
+      "SpawnExplosion", "ExplosionBlacklist", "InvisibleExplosion", "InaudibleExplosion",
+      "ExplosionLimiter",
+    ],
+    policy: [
+      "BlackListedExplosions", "ExplosionsLimitIn5Seconds", "ExplosionWindowMs",
+      "CancelAllExplosions", "CancelAllFires", "LogExplosionSpawnsToConsole",
+    ],
+  },
+  {
+    category: "Explosions",
+    title: "Particles Detections",
+    description: "Control particle effects and limitations",
+    detections: ["SpawnParticle", "ParticleWhitelist", "AttachedParticle", "ParticleScale"],
+    policy: ["WhiteListedParticles", "MaxParticleScale", "LogParticleSpawnsToConsole"],
+  },
+  {
+    category: "Premium",
+    title: "Premium Features",
+    description: "Advanced protection features",
+    detections: ["AntiRequestControl", "AntiSoundExploits", "AntiRagdollExploit", "AntiBombVehicles"],
+  },
+  {
+    category: "Beta",
+    title: "Experimental Features",
+    description: "Beta features under controlled rollout",
+    detections: ["SilentAim", "Magneto", "AntiAttachVehicles"],
+    policy: ["IgnoredExecutionPatterns"],
+  },
+  {
+    category: "Beta",
+    title: "Legacy Special Paths",
+    description: "Unconventional payload and disconnect signatures",
+    detections: ["SuspiciousDropReason", "ChatCrashPayload"],
+    policy: ["SuspiciousDropReasons", "ChatPayloadFragments"],
+  },
+];
+
+const CONFIGURATION_CATEGORY_ICONS: Record<string, LucideIcon> = Object.fromEntries(
+  CONFIG_TABS.map(({ value, icon }) => [value, icon]),
+) as Record<string, LucideIcon>;
+
+const SETTINGS_DEFAULTS: Readonly<Record<string, string | number | boolean | string[]>> = Object.freeze({
+  EnableDiscordLogs: false,
+  ShowIpAddress: true,
+  MainWebhook: "",
+  EntitiesWebhook: "",
+  ExplosionsWebhook: "",
+  WeaponsWebhook: "",
+  UnbansWebhook: "",
+  ConnectionsWebhook: "",
+  CommunityLogsWebhook: "",
+  AntiCrackWebhook: "",
+  EnableBans: true,
+  EnableScreenShots: true,
+  EnableGameplayRecord: true,
+  BanDuration: 0,
+  BanIpAddress: false,
+  BanMessage: "You have been banned from this server.",
+  LogUnbansToDiscord: false,
+  LogConnectionsToDiscord: false,
+  LogConnectionsToConsole: true,
+  LogOnConnect: true,
+  LogOnDisconnect: true,
+  AntiVPN: false,
+  AntiXSSInjections: true,
+  AntiConnectionDupe: true,
+  RequireDiscord: false,
+  RequireAlphanumericName: false,
+  EnableAntiBackdoors: true,
+  StopServerWhenDetected: false,
+  CommandPrefix: "!",
+  IgnoredScripts: [],
+});
 
 function withDefaults(configuration: LicenseConfiguration): LicenseConfiguration {
-  return { ...DEFAULT_LICENSE_CONFIGURATION, ...configuration };
+  const supportedConfiguration = Object.fromEntries(
+    Object.entries(configuration).filter(([key]) =>
+      Object.prototype.hasOwnProperty.call(DEFAULT_LICENSE_CONFIGURATION, key)
+    )
+  );
+  return { ...DEFAULT_LICENSE_CONFIGURATION, ...supportedConfiguration };
 }
 
 function humanize(value: string) {
@@ -163,9 +340,6 @@ function humanize(value: string) {
 }
 
 function optionDescription(key: string) {
-  if (key === "LegacyDetectionSuite") {
-    return "Master switch for legacy detections only. Stable detections remain active independently.";
-  }
   if (key.endsWith("WindowMs")) return "Rolling observation window in milliseconds.";
   if (key.endsWith("LimitIn5Seconds")) return "Maximum allowed actions inside the configured window.";
   if (key.startsWith("BlackListed")) return "Configured values that are rejected by the matching detection.";
@@ -203,8 +377,8 @@ function SectionCard({
   children: React.ReactNode;
 }) {
   return (
-    <Card className="mb-4 break-inside-avoid">
-      <CardHeader>
+    <Card className="break-inside-avoid">
+      <CardHeader className="pb-3">
         <CardTitle className="flex items-center gap-2 text-lg">
           <Icon className="size-5 text-primary" />
           {title}
@@ -212,7 +386,7 @@ function SectionCard({
         <CardDescription>{description}</CardDescription>
       </CardHeader>
       <CardContent>
-        <div className="overflow-hidden border border-border/70">{children}</div>
+        <div className="overflow-hidden rounded-md border border-border/70">{children}</div>
       </CardContent>
     </Card>
   );
@@ -234,7 +408,7 @@ function BooleanOption({
   onCheckedChange: (checked: boolean) => void;
 }) {
   return (
-    <div className="flex min-h-11 items-center justify-between gap-4 border-b border-border/70 px-3 py-2 last:border-b-0 hover:bg-muted/30">
+    <div className="flex items-center justify-between gap-4 border-b border-border/70 px-3 py-2 last:border-b-0 hover:bg-muted/30">
       <div className="flex min-w-0 items-center gap-2">
         <Label htmlFor={id} className="truncate font-medium">
           {label}
@@ -247,14 +421,117 @@ function BooleanOption({
   );
 }
 
+function ListOptionEditor({
+  id,
+  label,
+  description,
+  values,
+  numberList,
+  onChange,
+}: {
+  id: string;
+  label: string;
+  description: string;
+  values: Array<string | number>;
+  numberList: boolean;
+  onChange: (values: Array<string | number>) => void;
+}) {
+  const [newItem, setNewItem] = useState("");
+  const maxItems = 512;
+
+  const addItems = (rawItems: string[]) => {
+    const existing = new Set(values.map((value) => String(value).toLowerCase()));
+    const additions: Array<string | number> = [];
+    for (const rawItem of rawItems) {
+      const trimmed = rawItem.trim();
+      if (!trimmed || trimmed.length > 128) continue;
+      const value = numberList ? Number(trimmed) : trimmed;
+      if (numberList && (!Number.isSafeInteger(value) || Number(value) < -2_147_483_648 || Number(value) > 4_294_967_295)) {
+        continue;
+      }
+      const identity = String(value).toLowerCase();
+      if (existing.has(identity)) continue;
+      existing.add(identity);
+      additions.push(value);
+      if (values.length + additions.length >= maxItems) break;
+    }
+    if (additions.length === 0) {
+      if (rawItems.some((item) => item.trim())) toast.error(`No valid ${numberList ? "integer" : "list"} entries were added.`);
+      return;
+    }
+    onChange([...values, ...additions]);
+    setNewItem("");
+  };
+
+  const handlePaste = (event: ClipboardEvent<HTMLInputElement>) => {
+    const pasted = event.clipboardData.getData("text");
+    const entries = pasted.split(/[,\n\r]+/).map((entry) => entry.trim()).filter(Boolean);
+    if (entries.length <= 1) return;
+    event.preventDefault();
+    addItems(entries);
+  };
+
+  const handleKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
+    if (event.key !== "Enter") return;
+    event.preventDefault();
+    addItems([newItem]);
+  };
+
+  return (
+    <div className="border-b border-border/70 last:border-b-0">
+      <div className="flex items-center gap-2 px-3 pt-3">
+        <Label htmlFor={id} className="font-medium">{label}</Label>
+        <InfoHint label={label} description={description} />
+      </div>
+      <div className="space-y-2 p-3">
+        <div className="flex flex-col gap-2 sm:flex-row">
+          <Input
+            id={id}
+            value={newItem}
+            onChange={(event) => setNewItem(event.target.value)}
+            onPaste={handlePaste}
+            onKeyDown={handleKeyDown}
+            placeholder="Add item or paste comma/newline separated items..."
+            className="flex-1"
+          />
+          <Button type="button" variant="outline" size="sm" onClick={() => addItems([newItem])}>Add</Button>
+          <Button type="button" variant="outline" size="sm" disabled={values.length === 0} onClick={() => onChange([])}>Clear All</Button>
+        </div>
+        <div className="flex items-center justify-between text-xs text-muted-foreground">
+          <span>{values.length} / {maxItems} items</span>
+          <span>{values.reduce<number>((total, value) => total + String(value).length, 0).toLocaleString()} characters</span>
+        </div>
+        <div className="flex max-h-40 min-h-8 flex-wrap gap-2 overflow-y-auto p-1">
+          {values.length === 0 ? (
+            <span className="text-sm italic text-muted-foreground">No items added</span>
+          ) : values.map((value, index) => (
+            <Badge key={`${String(value)}-${index}`} variant="secondary" className="flex items-center gap-1 px-2 py-1">
+              {String(value)}
+              <button
+                type="button"
+                aria-label={`Remove ${String(value)}`}
+                className="ml-1 rounded-full hover:bg-muted"
+                onClick={() => onChange(values.filter((_, valueIndex) => valueIndex !== index))}
+              >
+                <X className="size-3" />
+              </button>
+            </Badge>
+          ))}
+        </div>
+      </div>
+    </div>
+  );
+}
+
 export default function ConfigurationPage() {
   const params = useParams<{ serverId: string }>();
   const { data: configuration, isLoading: configurationLoading } = useConfiguration(params.serverId);
   const { data: license, isLoading: licenseLoading } = useLicense(params.serverId);
   const { data: settings, isLoading: settingsLoading } = useLicenseSettings(params.serverId);
+  const { data: serverInfo, isLoading: serverInfoLoading } = useServerInfo(params.serverId);
   const updateSettings = useUpdateLicenseSettings(params.serverId);
   const updatePolicy = useUpdatePolicy(params.serverId);
-  const [activeTab, setActiveTab] = useState("main");
+  const [activeTab, setActiveTab] = useState("Main");
   const [searchQuery, setSearchQuery] = useState("");
   const [serverName, setServerName] = useState<string | null>(null);
   const [serverIp, setServerIp] = useState<string | null>(null);
@@ -266,6 +543,7 @@ export default function ConfigurationPage() {
   });
   const [settingsDraft, setSettingsDraft] = useState<Record<string, unknown>>({});
   const [legacyPolicyDraft, setLegacyPolicyDraft] = useState<Partial<LegacyDetectionPolicy>>({});
+  const [acknowledgedCoverageFingerprint, setAcknowledgedCoverageFingerprint] = useState<string | null>(null);
 
   const draftValues = draft.licenseId === params.serverId ? draft.values : {};
   const rawState = { ...(configuration ? withDefaults(configuration) : {}), ...draftValues };
@@ -278,13 +556,22 @@ export default function ConfigurationPage() {
   } as LegacyDetectionPolicy;
   const legacyRepair = disableLegacyDetectionsWithEmptyLists(rawState, legacyPolicy);
   const state = legacyRepair.configuration as LicenseConfiguration;
-  const isLoading = configurationLoading || licenseLoading || settingsLoading;
+  const securityCoverage = serverInfo?.securityCoverage ?? null;
+  const storedCoverageAcknowledgement = typeof settings?.SecurityCoverageAcknowledgedFingerprint === "string"
+    ? settings.SecurityCoverageAcknowledgedFingerprint : "";
+  const coverageNeedsAcknowledgement = securityCoverage?.requiresAcknowledgement === true
+    && storedCoverageAcknowledgement !== securityCoverage.fingerprint;
+  const coverageAcknowledgedInDraft = securityCoverage != null
+    && acknowledgedCoverageFingerprint === securityCoverage.fingerprint;
+  const riskyCoverageResources = securityCoverage?.resources.filter((resource) => resource.requiresAcknowledgement) ?? [];
+  const isLoading = configurationLoading || licenseLoading || settingsLoading || serverInfoLoading;
   const isSaving = updateSettings.isPending || updatePolicy.isPending;
   const hasServerChanges = serverName !== null || serverIp !== null || appealDiscordUrl !== null || gameplayProofEnabled !== null;
   const hasPolicyChanges = Object.keys(draftValues).length > 0
     || Object.keys(settingsDraft).length > 0
     || Object.keys(legacyPolicyDraft).length > 0
-    || legacyRepair.disabled.length > 0;
+    || legacyRepair.disabled.length > 0
+    || coverageAcknowledgedInDraft;
   const hasPendingChanges = hasServerChanges
     || hasPolicyChanges;
 
@@ -314,13 +601,21 @@ export default function ConfigurationPage() {
     setLegacyPolicyDraft((current) => ({ ...current, [key]: value }));
   };
 
+  const setLegacyPolicyList = (key: keyof LegacyDetectionPolicy, value: Array<string | number>) => {
+    setLegacyPolicyDraft((current) => ({
+      ...current,
+      [key]: value,
+    }));
+  };
+
   const setDetection = (item: string, checked: boolean) => {
     const requiredList = LEGACY_LIST_REQUIREMENTS.find(([toggle]) => toggle === item)?.[1];
-    if (checked && state.LegacyDetectionSuite === true && requiredList) {
+    if (checked && requiredList) {
       const entries = legacyPolicy[requiredList];
       if (!Array.isArray(entries) || entries.length === 0) {
         toast.error(`${humanize(item)} needs at least one entry in ${humanize(requiredList)}.`);
-        setActiveTab("legacy");
+        const policySection = CONFIGURATION_SECTIONS.find((section) => section.policy?.includes(requiredList));
+        if (policySection) setActiveTab(policySection.category);
         return;
       }
     }
@@ -337,14 +632,37 @@ export default function ConfigurationPage() {
     setDraft({ licenseId: params.serverId, values: {} });
     setSettingsDraft({});
     setLegacyPolicyDraft({});
+    setAcknowledgedCoverageFingerprint(null);
     setServerName(null);
     setServerIp(null);
     setAppealDiscordUrl(null);
     setGameplayProofEnabled(null);
   };
 
+  const resetToDefaults = () => {
+    setDraft({
+      licenseId: params.serverId,
+      values: { ...DEFAULT_LICENSE_CONFIGURATION },
+    });
+    setSettingsDraft({
+      ...SETTINGS_DEFAULTS,
+      IgnoredScripts: [],
+    });
+    setLegacyPolicyDraft(Object.fromEntries(
+      Object.entries(DEFAULT_LEGACY_DETECTION_POLICY).map(([key, value]) => [
+        key,
+        Array.isArray(value) ? [...value] : value,
+      ]),
+    ) as Partial<LegacyDetectionPolicy>);
+    setGameplayProofEnabled(true);
+  };
+
   const saveChanges = async () => {
     if (isLoading) return;
+    if (coverageNeedsAcknowledgement && !coverageAcknowledgedInDraft) {
+      toast.error("Review and acknowledge the current installer coverage before saving this rollout.");
+      return;
+    }
     try {
       if (hasServerChanges) {
         await updateSettings.mutateAsync({
@@ -360,6 +678,9 @@ export default function ConfigurationPage() {
           settings: {
             ...mergedSettings,
             LegacyDetectionPolicy: legacyPolicy,
+            ...(coverageAcknowledgedInDraft && securityCoverage
+              ? { SecurityCoverageAcknowledgedFingerprint: securityCoverage.fingerprint }
+              : {}),
           } as LicenseSettings,
         });
       }
@@ -372,17 +693,62 @@ export default function ConfigurationPage() {
     }
   };
 
-  const renderDetectionGroup = (group: (typeof DETECTION_GROUPS)[number]) => {
-    const items = group.items.filter((item) => matchesQuery(searchQuery, item, humanize(item), group.title));
-    if (items.length === 0) return null;
-    const Icon = group.title === "Weapons" ? Ban
-      : group.title === "Entities" ? Shield
-      : group.title === "Explosions / particles" ? Bomb
-      : group.title === "Special / Beta" || group.title === "Executor / NUI (Legacy)" ? FileWarning
-      : ShieldCheck;
+  const renderPolicyField = (field: keyof LegacyDetectionPolicy) => {
+    const template = DEFAULT_LEGACY_DETECTION_POLICY[field];
+    const value = legacyPolicy[field];
+    const label = humanize(field);
+    if (typeof template === "boolean") {
+      return (
+        <BooleanOption
+          key={field}
+          id={`legacy-${field}`}
+          label={label}
+          description={optionDescription(field)}
+          checked={Boolean(value)}
+          onCheckedChange={(checked) => setLegacyPolicyValue(field, checked)}
+        />
+      );
+    }
+    if (Array.isArray(template)) {
+      return (
+        <ListOptionEditor
+          key={field}
+          id={`legacy-${field}`}
+          label={label}
+          description={optionDescription(field)}
+          values={value as Array<string | number>}
+          numberList={field === "BlackListedExplosions"}
+          onChange={(entries) => setLegacyPolicyList(field, entries)}
+        />
+      );
+    }
     return (
-      <SectionCard key={group.title} title={group.title} description={GROUP_DESCRIPTIONS[group.title] ?? "Detection controls"} icon={Icon}>
-        {items.map((item) => (
+      <div key={field} className="space-y-2 border-b border-border/70 p-3 last:border-b-0">
+        <div className="flex items-center gap-2">
+          <Label htmlFor={`legacy-${field}`}>{label}</Label>
+          <InfoHint label={label} description={optionDescription(field)} />
+        </div>
+        <Input
+          id={`legacy-${field}`}
+          type={typeof template === "number" ? "number" : "text"}
+          min={typeof template === "number" ? 0 : undefined}
+          value={String(value ?? "")}
+          onChange={(event) => setLegacyPolicyValue(field, event.target.value)}
+        />
+      </div>
+    );
+  };
+
+  const renderConfigurationSection = (section: ConfigurationSection, query = "") => {
+    const detections = (section.detections ?? []).filter((item) =>
+      matchesQuery(query, item, humanize(item), section.title, section.description));
+    const policyFields = (section.policy ?? []).filter((field) =>
+      matchesQuery(query, field, humanize(field), section.title, section.description));
+    if (detections.length === 0 && policyFields.length === 0) return null;
+    const Icon = CONFIGURATION_CATEGORY_ICONS[section.category] ?? ShieldCheck;
+    return (
+      <SectionCard key={`${section.category}-${section.title}`} title={section.title} description={section.description} icon={Icon}>
+        {detections.map((item) => (
           <BooleanOption
             key={item}
             id={`detection-${item}`}
@@ -393,6 +759,7 @@ export default function ConfigurationPage() {
             onCheckedChange={(checked) => setDetection(item, checked)}
           />
         ))}
+        {policyFields.map(renderPolicyField)}
       </SectionCard>
     );
   };
@@ -416,7 +783,23 @@ export default function ConfigurationPage() {
               />
             );
           }
-          const inputValue = type === "list" ? (Array.isArray(value) ? value.join(", ") : "") : String(value ?? "");
+          if (type === "list") {
+            return (
+              <ListOptionEditor
+                key={key}
+                id={`setting-${key}`}
+                label={label}
+                description={optionDescription(key)}
+                values={Array.isArray(value) ? value as string[] : []}
+                numberList={false}
+                onChange={(entries) => setSettingsDraft((current) => ({
+                  ...current,
+                  [key]: entries.map(String),
+                }))}
+              />
+            );
+          }
+          const inputValue = String(value ?? "");
           return (
             <div key={key} className="space-y-2 border-b border-border/70 p-3 last:border-b-0">
               <div className="flex items-center gap-2">
@@ -430,56 +813,6 @@ export default function ConfigurationPage() {
                 value={inputValue}
                 onChange={(event) => setSetting(key, type, event.target.value)}
               />
-            </div>
-          );
-        })}
-      </SectionCard>
-    );
-  };
-
-  const renderLegacyGroup = (group: (typeof LEGACY_POLICY_GROUPS)[number]) => {
-    const fields = group.fields.filter((field) => matchesQuery(searchQuery, field, humanize(field), group.title));
-    if (fields.length === 0) return null;
-    return (
-      <SectionCard key={group.title} title={group.title} description="Editable legacy lists, thresholds and behavior" icon={History}>
-        {fields.map((field) => {
-          const template = DEFAULT_LEGACY_DETECTION_POLICY[field];
-          const value = legacyPolicy[field];
-          const label = humanize(field);
-          if (typeof template === "boolean") {
-            return (
-              <BooleanOption
-                key={field}
-                id={`legacy-${field}`}
-                label={label}
-                description={optionDescription(field)}
-                checked={Boolean(value)}
-                onCheckedChange={(checked) => setLegacyPolicyValue(field, checked)}
-              />
-            );
-          }
-          return (
-            <div key={field} className="space-y-2 border-b border-border/70 p-3 last:border-b-0">
-              <div className="flex items-center gap-2">
-                <Label htmlFor={`legacy-${field}`}>{label}</Label>
-                <InfoHint label={label} description={optionDescription(field)} />
-              </div>
-              {Array.isArray(template) ? (
-                <Textarea
-                  id={`legacy-${field}`}
-                  className="min-h-24 font-mono text-xs"
-                  value={(value as Array<string | number>).join("\n")}
-                  onChange={(event) => setLegacyPolicyValue(field, event.target.value)}
-                />
-              ) : (
-                <Input
-                  id={`legacy-${field}`}
-                  type={typeof template === "number" ? "number" : "text"}
-                  min={typeof template === "number" ? 0 : undefined}
-                  value={String(value ?? "")}
-                  onChange={(event) => setLegacyPolicyValue(field, event.target.value)}
-                />
-              )}
             </div>
           );
         })}
@@ -513,14 +846,16 @@ export default function ConfigurationPage() {
     </SectionCard>
   );
 
-  const detectionGroupsForTab = (tab: string) => DETECTION_GROUPS.filter((group) => TAB_DETECTION_GROUPS[tab]?.includes(group.title));
-  const filteredDetectionGroups = DETECTION_GROUPS.filter((group) => group.items.some((item) => matchesQuery(searchQuery, item, humanize(item), group.title)));
+  const filteredConfigurationSections = CONFIGURATION_SECTIONS.filter((section) =>
+    (section.detections ?? []).some((item) => matchesQuery(searchQuery, item, humanize(item), section.title, section.description))
+    || (section.policy ?? []).some((field) => matchesQuery(searchQuery, field, humanize(field), section.title, section.description))
+  );
   const filteredSettingsGroups = SETTINGS_GROUPS.filter((group) => group.fields.some(([key, label]) => matchesQuery(searchQuery, key, label, group.title)));
-  const filteredLegacyGroups = LEGACY_POLICY_GROUPS.filter((group) => group.fields.some((field) => matchesQuery(searchQuery, field, humanize(field), group.title)));
   const serverSearchMatch = matchesQuery(searchQuery, "server settings", "server name", "server ip", "appeal discord url", "gameplay proof");
-  const searchResultCount = filteredDetectionGroups.reduce((total, group) => total + group.items.filter((item) => matchesQuery(searchQuery, item, humanize(item), group.title)).length, 0)
+  const searchResultCount = filteredConfigurationSections.reduce((total, section) => total
+    + (section.detections ?? []).filter((item) => matchesQuery(searchQuery, item, humanize(item), section.title, section.description)).length
+    + (section.policy ?? []).filter((field) => matchesQuery(searchQuery, field, humanize(field), section.title, section.description)).length, 0)
     + filteredSettingsGroups.reduce((total, group) => total + group.fields.filter(([key, label]) => matchesQuery(searchQuery, key, label, group.title)).length, 0)
-    + filteredLegacyGroups.reduce((total, group) => total + group.fields.filter((field) => matchesQuery(searchQuery, field, humanize(field), group.title)).length, 0)
     + (serverSearchMatch ? 4 : 0);
 
   return (
@@ -542,8 +877,59 @@ export default function ConfigurationPage() {
         <div className="flex items-start gap-3 border border-yellow-500/60 bg-yellow-500/10 p-3 text-sm text-yellow-200">
           <AlertTriangle className="mt-0.5 size-4 shrink-0" />
           <p>
-            {legacyRepair.disabled.length} legacy detection{legacyRepair.disabled.length === 1 ? "" : "s"} use empty lists and will be saved as disabled: {legacyRepair.disabled.map(({ toggle }) => humanize(toggle)).join(", ")}. Add entries under Legacy policy before enabling them.
+            {legacyRepair.disabled.length} legacy detection{legacyRepair.disabled.length === 1 ? "" : "s"} use empty lists and will be saved as disabled: {legacyRepair.disabled.map(({ toggle }) => humanize(toggle)).join(", ")}. Add entries in the matching category before enabling them.
           </p>
+        </div>
+      ) : null}
+
+      {securityCoverage?.requiresAcknowledgement ? (
+        <div className="space-y-3 border border-amber-500/60 bg-amber-500/10 p-4 text-sm">
+          <div className="flex items-start gap-3">
+            <ShieldAlert className="mt-0.5 size-5 shrink-0 text-amber-400" />
+            <div className="min-w-0 flex-1">
+              <p className="font-semibold text-amber-100">Installer coverage needs review</p>
+              <p className="mt-1 leading-6 text-amber-100/80">
+                Fingerprint <code className="font-mono text-xs">{securityCoverage.fingerprint.slice(0, 12)}â€¦</code> contains ignored,
+                escrowed, failed, dynamic or truncated paths. A changed fingerprint must be acknowledged before policy rollout.
+              </p>
+              <div className="mt-3 grid gap-2 md:grid-cols-2">
+                {riskyCoverageResources.slice(0, 12).map((resource) => (
+                  <div key={resource.name} className="border border-amber-500/30 bg-black/20 p-3">
+                    <div className="flex items-center justify-between gap-2">
+                      <code className="truncate font-mono text-xs text-foreground">{resource.name}</code>
+                      <Badge variant="outline">{resource.status}</Badge>
+                    </div>
+                    <p className="mt-2 text-xs text-muted-foreground">
+                      {resource.events.length > 0 ? `Events: ${resource.events.join(", ")}` : "Event list unavailable"}
+                    </p>
+                    {resource.criticalEvents.length > 0 ? (
+                      <p className="mt-1 text-xs text-amber-300">Critical: {resource.criticalEvents.join(", ")}</p>
+                    ) : null}
+                    {resource.dynamicOutgoing + resource.dynamicHandlers > 0 ? (
+                      <p className="mt-1 text-xs text-amber-300">
+                        {resource.dynamicOutgoing + resource.dynamicHandlers} dynamic callsite(s) cannot be statically verified.
+                      </p>
+                    ) : null}
+                  </div>
+                ))}
+              </div>
+              {riskyCoverageResources.length > 12 || securityCoverage.truncated ? (
+                <p className="mt-2 text-xs text-amber-200">Additional resources or callsites were truncated from this view.</p>
+              ) : null}
+            </div>
+          </div>
+          {coverageNeedsAcknowledgement ? (
+            <Button
+              type="button"
+              variant={coverageAcknowledgedInDraft ? "secondary" : "outline"}
+              onClick={() => setAcknowledgedCoverageFingerprint(securityCoverage.fingerprint)}
+            >
+              <Check className="size-4" />
+              {coverageAcknowledgedInDraft ? "Coverage acknowledged for next save" : "I reviewed this coverage"}
+            </Button>
+          ) : (
+            <p className="text-xs text-emerald-300">This exact coverage fingerprint is acknowledged.</p>
+          )}
         </div>
       ) : null}
 
@@ -558,15 +944,23 @@ export default function ConfigurationPage() {
               className="pl-9"
             />
           </div>
-          <div className="flex flex-wrap justify-end gap-2">
-            <Button variant="outline" size="sm" disabled={!hasPendingChanges || isSaving} onClick={cancelChanges}>
-              <X className="size-4" />
-              Cancel changes
-            </Button>
-            <Button size="sm" disabled={!hasPendingChanges || isSaving || isLoading} onClick={saveChanges}>
-              {isSaving ? <Loader2 className="size-4 animate-spin" /> : <Check className="size-4" />}
-              Save changes
-            </Button>
+          <div className="flex flex-col justify-between gap-2 sm:flex-row">
+            <div className="flex flex-wrap gap-2">
+              <Button variant="outline" size="sm" disabled={isSaving || isLoading} onClick={resetToDefaults}>
+                <RotateCcw className="size-4" />
+                Reset
+              </Button>
+            </div>
+            <div className="flex flex-wrap gap-2">
+              <Button variant="outline" size="sm" disabled={!hasPendingChanges || isSaving} onClick={cancelChanges}>
+                <X className="size-4" />
+                Cancel changes
+              </Button>
+              <Button size="sm" disabled={!hasPendingChanges || isSaving || isLoading} onClick={saveChanges}>
+                {isSaving ? <Loader2 className="size-4 animate-spin" /> : <Check className="size-4" />}
+                Save changes
+              </Button>
+            </div>
           </div>
         </CardContent>
       </Card>
@@ -584,9 +978,8 @@ export default function ConfigurationPage() {
             </div>
             <div className="columns-1 gap-4 md:columns-2 xl:columns-3">
               {serverSearchMatch ? renderServerSettings() : null}
-              {filteredDetectionGroups.map(renderDetectionGroup)}
+              {filteredConfigurationSections.map((section) => renderConfigurationSection(section, searchQuery))}
               {filteredSettingsGroups.map(renderSettingsGroup)}
-              {filteredLegacyGroups.map(renderLegacyGroup)}
             </div>
           </div>
         ) : (
@@ -615,15 +1008,11 @@ export default function ConfigurationPage() {
 
           {CONFIG_TABS.map(({ value }) => (
             <TabsContent key={value} value={value}>
-              {value === "server" ? (
-                <div className="max-w-4xl">{renderServerSettings()}</div>
-              ) : value === "settings" ? (
-                <div className="columns-1 gap-4 md:columns-2 xl:columns-3">{SETTINGS_GROUPS.map(renderSettingsGroup)}</div>
-              ) : value === "legacy" ? (
-                <div className="columns-1 gap-4 md:columns-2 xl:columns-3">{LEGACY_POLICY_GROUPS.map(renderLegacyGroup)}</div>
-              ) : (
-                <div className="columns-1 gap-4 md:columns-2 xl:columns-3">{detectionGroupsForTab(value).map(renderDetectionGroup)}</div>
-              )}
+              <div className="columns-1 gap-4 space-y-4 md:columns-2 xl:columns-3">
+                {CONFIGURATION_SECTIONS.filter((section) => section.category === value).map((section) => renderConfigurationSection(section))}
+                {value === "Settings" ? SETTINGS_GROUPS.map(renderSettingsGroup) : null}
+                {value === "Settings" ? renderServerSettings() : null}
+              </div>
             </TabsContent>
           ))}
         </Tabs>

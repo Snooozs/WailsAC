@@ -37,6 +37,37 @@ export type RedemptionKey = {
   createdAt: string;
 };
 
+export type InstallerSecurityCoverageTotals = {
+  total: number;
+  instrumented: number;
+  ignored: number;
+  escrow: number;
+  unsupported: number;
+  failed: number;
+  dynamic: number;
+};
+
+export type InstallerSecurityCoverageResource = {
+  name: string;
+  status: "instrumented" | "ignored" | "escrow" | "unsupported" | "uninstalled" | "failed";
+  sourceHash: string;
+  dynamicOutgoing: number;
+  dynamicHandlers: number;
+  truncated: boolean;
+  events: string[];
+  criticalEvents: string[];
+  requiresAcknowledgement: boolean;
+};
+
+export type InstallerSecurityCoverage = {
+  version: 1;
+  fingerprint: string;
+  totals: InstallerSecurityCoverageTotals;
+  truncated: boolean;
+  requiresAcknowledgement: boolean;
+  resources: InstallerSecurityCoverageResource[];
+};
+
 export type ServerInfo = {
   licenseId: string;
   isOnline: boolean;
@@ -44,6 +75,7 @@ export type ServerInfo = {
   maxSlots: number;
   version: string;
   lastActiveAt: string;
+  securityCoverage: InstallerSecurityCoverage | null;
 };
 
 export type Player = {
@@ -156,8 +188,8 @@ export type AuditEvent = {
   createdAt: string;
 };
 
-// Ported from the pre-rewrite project's Permission model - "ALL" is a wildcard granting every
-// permission (see hasPermission below), matching WailsAC/Panel's lib/utils.ts semantics exactly.
+// "ALL" is only a wildcard inside this dashboard-permission union. It never grants an FXServer
+// ACE such as Wails.Bypass and does not exempt the license owner or a Member from detections.
 export type Permission = "ALL" | "MANAGE_ADMINS" | "MANAGE_BANS" | "PLAYERS_LOOKUP" | "VIEW_LOGS" | "RUN_COMMANDS" | "CONFIGURATION";
 
 export function hasPermission(permissions: Permission[], permission: Permission | "ANY"): boolean {
@@ -393,10 +425,6 @@ export type LicenseConfiguration = Record<string, boolean>;
 
 export const DETECTION_GROUPS = [
   {
-    title: "Rollout",
-    items: ["LegacyDetectionSuite"],
-  },
-  {
     title: "Executor / NUI (Legacy)",
     items: ["E1", "E2", "E3", "E4", "E5", "E6", "AntiDevTools"],
   },
@@ -496,13 +524,12 @@ export const DETECTION_GROUPS = [
     title: "Special / Beta",
     items: [
       "SilentAim", "Magneto", "AntiAttachVehicles", "Anti-Invincible V2",
-      "SpawnVehicleAI", "SpawnPedAI", "SuspiciousDropReason", "ChatCrashPayload", "AntiVanity",
+      "SpawnVehicleAI", "SpawnPedAI", "SuspiciousDropReason", "ChatCrashPayload",
     ],
   },
 ] as const;
 
 export const BETA_DETECTION_TYPES = new Set<string>([
-  "LegacyDetectionSuite",
   "E1",
   "E2",
   "E3",
@@ -535,7 +562,6 @@ export const DEFAULT_LICENSE_CONFIGURATION: Readonly<LicenseConfiguration> = Obj
   SilentAim: false,
   Magneto: false,
   "Anti-Invincible V2": false,
-  LegacyDetectionSuite: false,
   E1: false,
   E2: false,
   E3: false,
@@ -605,7 +631,6 @@ export const DEFAULT_LICENSE_CONFIGURATION: Readonly<LicenseConfiguration> = Obj
   SpawnPedAI: false,
   SuspiciousDropReason: false,
   ChatCrashPayload: false,
-  AntiVanity: false,
 });
 
 /** Non-detection server settings edited from the Configuration tab. These are deliberately
@@ -619,7 +644,6 @@ export type LicenseSettings = Record<string, LicenseSettingValue>;
  * in `LicenseConfiguration`; this object only carries infrastructure and connection policy. */
 export type RuntimeLicenseSettings = {
   EnableBans: boolean;
-  DisableBypassesForAdmins: boolean;
   BanDuration: number;
   BanIpAddress: boolean;
   BanMessage: string;
@@ -635,6 +659,7 @@ export type RuntimeLicenseSettings = {
   StopServerWhenDetected: boolean;
   CommandPrefix: string;
   IgnoredScripts: string[];
+  SecurityCoverageAcknowledgedFingerprint: string;
 };
 
 /** One indivisible, versioned runtime-policy snapshot. Partial updates are deliberately not part
@@ -650,7 +675,6 @@ export type LicensePolicySnapshot = {
 
 export const RUNTIME_LICENSE_SETTINGS_DEFAULTS: Readonly<RuntimeLicenseSettings> = Object.freeze({
   EnableBans: true,
-  DisableBypassesForAdmins: false,
   BanDuration: 0,
   BanIpAddress: false,
   BanMessage: "You have been banned from this server.",
@@ -666,6 +690,7 @@ export const RUNTIME_LICENSE_SETTINGS_DEFAULTS: Readonly<RuntimeLicenseSettings>
   StopServerWhenDetected: false,
   CommandPrefix: "!",
   IgnoredScripts: [],
+  SecurityCoverageAcknowledgedFingerprint: "",
 });
 
 /** Converts untrusted Prisma JSON into the bounded runtime contract. This is the only path used
@@ -692,9 +717,10 @@ export function toRuntimeLicenseSettings(settings: unknown): RuntimeLicenseSetti
     }
     if (typeof defaultValue === "string") {
       if (typeof value !== "string") continue;
-      const maxLength = key === "BanMessage" ? 512 : 16;
+      const maxLength = key === "BanMessage" ? 512
+        : key === "SecurityCoverageAcknowledgedFingerprint" ? 64 : 16;
       const bounded = value.trim().slice(0, maxLength);
-      if (bounded) result[key] = bounded;
+      if (bounded || key === "SecurityCoverageAcknowledgedFingerprint") result[key] = bounded;
       continue;
     }
     if (Array.isArray(defaultValue) && Array.isArray(value)) {
@@ -733,9 +759,16 @@ export function toLicensePolicySnapshot(license: {
     throw new TypeError("invalid_license_configuration");
   }
 
+  const storedConfiguration = license.configuration as LicenseConfiguration;
+  const configuration = Object.fromEntries(
+    Object.entries(storedConfiguration).filter(([key]) =>
+      Object.prototype.hasOwnProperty.call(DEFAULT_LICENSE_CONFIGURATION, key)
+    )
+  ) as LicenseConfiguration;
+
   return {
     policyRevision: license.policyRevision,
-    configuration: { ...(license.configuration as LicenseConfiguration) },
+    configuration,
     runtimeSettings: toRuntimeLicenseSettings(license.settings),
     gameplayProofEnabled: license.gameplayProofEnabled,
     legacyDetectionPolicy: toLegacyDetectionPolicy(license.settings),
@@ -807,6 +840,7 @@ export type IngressPlayerStateBatch = {
 export type ServerHealthReport = {
   version: string;
   checks: Record<string, boolean>;
+  securityCoverage?: InstallerSecurityCoverage | null;
 };
 
 /** Per-license health snapshot for a future admin aggregate ("how many servers on latest

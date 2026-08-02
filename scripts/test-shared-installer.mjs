@@ -8,6 +8,7 @@ import vm from "node:vm";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import luaparse from "luaparse";
+import { lua, lauxlib, lualib, to_luastring, to_jsstring } from "fengari";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const sharedJsPath = path.join(repoRoot, "Wails", "stuff", "shared", "shared.js");
@@ -20,8 +21,148 @@ const serverLua = fs.readFileSync(path.join(repoRoot, "Wails", "stuff", "server"
 luaparse.parse(sharedLua, { luaVersion: "5.3" });
 assert.match(sharedLua, /SetVehicleFixed/);
 assert.match(sharedLua, /ObserveInstalledAction/);
+assert.match(sharedLua, /RegisterInstalledEventBridge/);
+assert.match(sharedLua, /ConsumeInstalledServerEvent/);
+assert.match(sharedLua, /networkEvents\[eventName\] == true/);
+assert.match(sharedLua, /clientNetworkEvents\[eventName\] == true/);
+assert.match(sharedLua, /originalRawget\(_G, 'source'\) ~= 65535/);
+assert.match(sharedLua, /localEventDispatchActive\[eventName\] = true/);
+assert.match(sharedLua, /internalLocalBridgeActive\[eventName\] ~= true/);
+assert.match(sharedLua, /internalServerBridgeActive\[eventName\] ~= true/);
+assert.match(sharedLua, /internalLatentServerBridgeActive\[eventName\] ~= true/);
+assert.match(sharedJs, /Number\(globalThis\.source\) !== 65535/);
+assert.match(sharedJs, /clientNetworkEvents\.has\(eventName\)/);
+assert.match(sharedJs, /localEventDispatchActive\.add\(eventName\)/);
+assert.match(sharedJs, /\["TriggerEventInternal", internalLocalBridgeActive\]/);
+assert.match(sharedJs, /\["TriggerServerEventInternal", internalServerBridgeActive\]/);
+assert.match(sharedJs, /\["TriggerLatentServerEventInternal", internalLatentServerBridgeActive\]/);
 assert.doesNotMatch(sharedLua, /GrantPlayerAction/);
 assert.doesNotMatch(sharedJs, /GrantPlayerAction/);
+
+function runLuaVector(source, resultCount) {
+  const state = lauxlib.luaL_newstate();
+  lualib.luaL_openlibs(state);
+  const loadStatus = lauxlib.luaL_loadstring(state, to_luastring(source));
+  const loadError = loadStatus === lua.LUA_OK ? "" : to_jsstring(lua.lua_tostring(state, -1));
+  assert.equal(loadStatus, lua.LUA_OK, `Lua vector must compile: ${loadError}`);
+  const runStatus = lua.lua_pcall(state, 0, resultCount, 0);
+  const runError = runStatus === lua.LUA_OK ? "" : to_jsstring(lua.lua_tostring(state, -1));
+  assert.equal(runStatus, lua.LUA_OK, `Lua vector must run: ${runError}`);
+  const results = [];
+  for (let offset = resultCount - 1; offset >= 0; offset -= 1) {
+    const index = -1 - offset;
+    results.push(lua.lua_isnumber(state, index)
+      ? lua.lua_tonumber(state, index)
+      : to_jsstring(lua.lua_tostring(state, index)));
+  }
+  lua.lua_close(state);
+  return results;
+}
+
+const luaClientGateResults = runLuaVector(`
+  local sent, intents = {}, {}
+  local callbacks = {}
+  local invokingResource = nil
+  local netCallbackCalls, localCallbackCalls = 0, 0
+  source = 0
+  function IsDuplicityVersion() return false end
+  function GetCurrentResourceName() return 'managed_resource' end
+  function GetInvokingResource() return invokingResource end
+  function AddEventHandler(eventName, callback)
+    callbacks[eventName] = callbacks[eventName] or {}
+    callbacks[eventName][#callbacks[eventName] + 1] = callback
+  end
+  function RegisterNetEvent() return true end
+  function TriggerEventInternal(eventName, ...)
+    for _, callback in ipairs(callbacks[eventName] or {}) do callback(...) end
+  end
+  function TriggerEvent(eventName, ...) return TriggerEventInternal(eventName, ...) end
+  local rawTriggerEvent = TriggerEvent
+  function TriggerServerEventInternal(eventName, value) sent[#sent + 1] = eventName .. ':' .. tostring(value) end
+  function TriggerServerEvent(eventName, value) return TriggerServerEventInternal(eventName, value) end
+  function TriggerLatentServerEventInternal(eventName, payload, payloadLength, bps)
+    sent[#sent + 1] = eventName .. ':' .. tostring(bps)
+  end
+  function TriggerLatentServerEvent(eventName, bps, value)
+    return TriggerLatentServerEventInternal(eventName, value, 1, bps)
+  end
+  exports = { Wails = {} }
+  function exports.Wails:RegisterInstalledEventBridge(runtimeKind)
+    assert(runtimeKind == 'lua')
+    return function(eventName, _, _, rpcName)
+      intents[#intents + 1] = eventName .. '|' .. tostring(rpcName)
+      return true
+    end
+  end
+  function exports.Wails:ObserveInstalledAction() return true end
+  ${sharedLua}
+  RegisterNetEvent('server:update', function() netCallbackCalls = netCallbackCalls + 1 end)
+  AddEventHandler('local:only', function() localCallbackCalls = localCallbackCalls + 1 end)
+  local managedCall = assert(load("return function() TriggerServerEvent('inventory:take', 7) end", '@managed_resource/client.lua'))()
+  managedCall()
+  local managedRpcCall = assert(load("return function() TriggerServerEvent('esx:triggerServerCallback', 'inventory:get') end", '@managed_resource/client.lua'))()
+  managedRpcCall()
+  debug.getinfo = function() return { source = '@managed_resource/client.lua', currentline = 1 } end
+  TriggerServerEvent('inventory:executor', 9)
+  source, invokingResource = 0, 'managed_resource'
+  for _, callback in ipairs(callbacks['server:update']) do callback(1) end
+  source, invokingResource = 65535, 'executor_resource'
+  for _, callback in ipairs(callbacks['server:update']) do callback(2) end
+  source, invokingResource = 65535, nil
+  for _, callback in ipairs(callbacks['server:update']) do callback(3) end
+  source, invokingResource = 0, 'managed_resource'
+  local managedLocalCall = assert(load("return function() TriggerEvent('server:update', 4); TriggerEvent('local:only', 4) end", '@managed_resource/client.lua'))()
+  managedLocalCall()
+  rawTriggerEvent('server:update', 5)
+  TriggerEventInternal('server:update', 6)
+  TriggerEventInternal('local:only', 6)
+  TriggerServerEventInternal('inventory:internal', 10)
+  return #sent, #intents, sent[1], sent[2], intents[1], intents[2], netCallbackCalls, localCallbackCalls
+`, 8);
+assert.deepEqual(luaClientGateResults, [
+  2,
+  2,
+  "inventory:take:7",
+  "esx:triggerServerCallback:inventory:get",
+  "inventory:take|",
+  "esx:triggerServerCallback|inventory:get",
+  2,
+  1,
+]);
+
+const luaServerGateResults = runLuaVector(`
+  local callbacks = {}
+  local allowConsume = false
+  local callbackCalls, consumeCalls, now = 0, 0, 1000
+  source = 0
+  function IsDuplicityVersion() return true end
+  function GetCurrentResourceName() return 'managed_resource' end
+  function GetGameTimer() return now end
+  function AddEventHandler(eventName, callback)
+    callbacks[eventName] = callbacks[eventName] or {}
+    callbacks[eventName][#callbacks[eventName] + 1] = callback
+  end
+  function RegisterNetEvent() return true end
+  RegisterServerEvent = RegisterNetEvent
+  exports = { Wails = {} }
+  function exports.Wails:ConsumeInstalledServerEvent(eventName, sender)
+    consumeCalls = consumeCalls + 1
+    return allowConsume and eventName == 'inventory:take' and sender == 44
+  end
+  function exports.Wails:ObserveInstalledAction() return true end
+  ${sharedLua}
+  RegisterNetEvent('inventory:take', function() callbackCalls = callbackCalls + 1 end)
+  RegisterNetEvent('inventory:take', function() callbackCalls = callbackCalls + 1 end)
+  source = 44
+  for _, callback in ipairs(callbacks['inventory:take']) do callback(7) end
+  allowConsume = true
+  now = now + 1
+  for _, callback in ipairs(callbacks['inventory:take']) do callback(7) end
+  source = 0
+  for _, callback in ipairs(callbacks['inventory:take']) do callback(7) end
+  return callbackCalls, consumeCalls
+`, 2);
+assert.deepEqual(luaServerGateResults, [4, 3]);
 
 const legacyActionMappings = {
   movement: ["SetEntityCoords", "SetEntityCoordsNoOffset", "SetPedCoordsKeepVehicle", "SetPedIntoVehicle", "TaskWarpPedIntoVehicle", "StartPlayerTeleport"],
@@ -80,7 +221,7 @@ assert.equal(runtime.SetVehicleFixed(77), "fixed");
 assert.equal(fixedVehicle, 77);
 assert.deepEqual(observations.shift(), {
   nativeName: "SetVehicleFixed",
-  detail: undefined,
+  detail: 77,
 });
 now += 300;
 runtime.SetVehicleFixed(88);
@@ -138,8 +279,183 @@ assert.deepEqual(serverObservations.shift(), { nativeName: "SetVehicleFixed", ta
 assert.equal(serverRuntime.CreateVehicle(12345), 12345);
 assert.deepEqual(serverObservations.shift(), { nativeName: "CreateVehicle", targetOrDetail: 12345 });
 
+const emittedEvents = [];
+const eventIntents = [];
+const clientNetHandlers = new Map();
+let clientInvokingResource = null;
+let clientNetCallbackCalls = 0;
+let clientDirectCallbackCalls = 0;
+let clientLocalCallbackCalls = 0;
+const clientEventRuntime = {
+  Date,
+  Error,
+  Map,
+  GetCurrentResourceName: () => "managed_resource",
+  GetInvokingResource: () => clientInvokingResource,
+  IsDuplicityVersion: () => false,
+  TriggerServerEventInternal(eventName, ...args) { emittedEvents.push({ eventName, args }); },
+  emitNet(eventName, ...args) {
+    return clientEventRuntime.TriggerServerEventInternal(eventName, ...args);
+  },
+  TriggerEventInternal(eventName, ...args) {
+    for (const callback of clientNetHandlers.get(eventName) || []) callback(...args);
+  },
+  emit(eventName, ...args) { return clientEventRuntime.TriggerEventInternal(eventName, ...args); },
+  onNet(eventName, callback) {
+    const callbacks = clientNetHandlers.get(eventName) || [];
+    callbacks.push(callback);
+    clientNetHandlers.set(eventName, callbacks);
+  },
+  AddEventHandler(eventName, callback) {
+    const callbacks = clientNetHandlers.get(eventName) || [];
+    callbacks.push(callback);
+    clientNetHandlers.set(eventName, callbacks);
+  },
+  RegisterNetEvent: () => true,
+  exports: {
+    Wails: {
+      RegisterInstalledEventBridge(runtimeKind) {
+        assert.equal(runtimeKind, "js");
+        return (eventName, file, line, rpcName) => {
+          eventIntents.push({ eventName, file, line, rpcName });
+          return true;
+        };
+      },
+    },
+  },
+  source: 0,
+};
+clientEventRuntime.globalThis = clientEventRuntime;
+const rawClientEmit = clientEventRuntime.emit;
+const clientEventContext = vm.createContext(clientEventRuntime);
+vm.runInContext(sharedJs, clientEventContext, { filename: sharedJsPath, timeout: 5000 });
+vm.runInContext("emitNet('inventory:take', 7)", clientEventContext, {
+  filename: "@managed_resource/client.js",
+  timeout: 5000,
+});
+assert.equal(eventIntents.length, 1);
+assert.equal(eventIntents[0].eventName, "inventory:take");
+assert.equal(eventIntents[0].file, "client.js");
+assert.ok(Number.isSafeInteger(eventIntents[0].line) && eventIntents[0].line >= 1);
+assert.equal(eventIntents[0].rpcName, "");
+assert.deepEqual(emittedEvents, [{ eventName: "inventory:take", args: [7] }]);
+vm.runInContext("emitNet('QBCore:Server:TriggerCallback', 'garage:get', 8)", clientEventContext, {
+  filename: "@managed_resource/client.js",
+  timeout: 5000,
+});
+assert.equal(eventIntents[1].rpcName, "garage:get");
+assert.deepEqual(emittedEvents[1], {
+  eventName: "QBCore:Server:TriggerCallback",
+  args: ["garage:get", 8],
+});
+clientEventRuntime.Error = class ForgedError {
+  stack = "at forged (@managed_resource/client.js:1:1)";
+};
+clientEventRuntime.emitNet("inventory:executor", 9);
+assert.equal(emittedEvents.length, 2, "an unmanaged JS callsite must fail closed before emitNet");
+clientEventRuntime.onNet("server:update", () => { clientNetCallbackCalls += 1; });
+clientEventRuntime.RegisterNetEvent("server:direct");
+clientEventRuntime.AddEventHandler("server:direct", () => { clientDirectCallbackCalls += 1; });
+clientEventRuntime.AddEventHandler("local:only", () => { clientLocalCallbackCalls += 1; });
+clientEventRuntime.source = 0;
+clientInvokingResource = "managed_resource";
+for (const callback of clientNetHandlers.get("server:update")) callback(1);
+for (const callback of clientNetHandlers.get("server:direct")) callback(1);
+for (const callback of clientNetHandlers.get("local:only")) callback(1);
+clientEventRuntime.source = 65535;
+clientInvokingResource = "executor_resource";
+for (const callback of clientNetHandlers.get("server:update")) callback(2);
+clientInvokingResource = null;
+for (const callback of clientNetHandlers.get("server:update")) callback(3);
+for (const callback of clientNetHandlers.get("server:direct")) callback(3);
+clientEventRuntime.source = 0;
+clientInvokingResource = "managed_resource";
+vm.runInContext("emit('server:update', 4); emit('server:direct', 4)", clientEventContext, {
+  filename: "@managed_resource/client.js",
+  timeout: 5000,
+});
+rawClientEmit("server:update", 5);
+rawClientEmit("server:direct", 5);
+clientEventRuntime.TriggerEventInternal("server:update", 6);
+clientEventRuntime.TriggerEventInternal("local:only", 6);
+clientEventRuntime.TriggerServerEventInternal("inventory:internal", 10);
+vm.runInContext("emit('local:only', 5)", clientEventContext, {
+  filename: "@managed_resource/client.js",
+  timeout: 5000,
+});
+assert.equal(clientNetCallbackCalls, 2, "real server and managed local JS calls must reach onNet");
+assert.equal(clientDirectCallbackCalls, 2, "direct JS net registration must use the same compatibility gate");
+assert.equal(clientLocalCallbackCalls, 2, "purely local JS handlers must remain unaffected");
+assert.equal(emittedEvents.length, 2, "direct JS TriggerServerEventInternal must be blocked");
+
+const netHandlers = new Map();
+let consumeAllowed = false;
+let consumeCalls = 0;
+let protectedCallbackCalls = 0;
+let protectedRpcCallbackCalls = 0;
+let serverNow = 9000;
+const serverEventRuntime = {
+  Buffer,
+  Date,
+  Map,
+  GetCurrentResourceName: () => "managed_resource",
+  GetGameTimer: () => serverNow,
+  IsDuplicityVersion: () => true,
+  onNet(eventName, callback) {
+    const callbacks = netHandlers.get(eventName) || [];
+    callbacks.push(callback);
+    netHandlers.set(eventName, callbacks);
+  },
+  exports: {
+    Wails: {
+      ConsumeInstalledServerEvent(eventName, sender, runtimeKind, payload) {
+        consumeCalls += 1;
+        assert.equal(sender, 44);
+        assert.equal(runtimeKind, "js");
+        assert.equal(payload.valid, true);
+        if (eventName === "inventory:take") {
+          assert.equal(payload.bytes, 8);
+          assert.equal(payload.count, 1);
+          assert.equal(payload.rpcName, null);
+        } else {
+          assert.equal(eventName, "esx:triggerServerCallback");
+          assert.equal(payload.rpcName, "inventory:get");
+          assert.equal(payload.count, 2);
+        }
+        assert.equal(payload.depth, 1);
+        return consumeAllowed;
+      },
+    },
+  },
+  source: 0,
+};
+serverEventRuntime.globalThis = serverEventRuntime;
+vm.runInNewContext(sharedJs, serverEventRuntime, { filename: sharedJsPath, timeout: 5000 });
+serverEventRuntime.onNet("inventory:take", () => { protectedCallbackCalls += 1; });
+serverEventRuntime.onNet("inventory:take", () => { protectedCallbackCalls += 1; });
+serverEventRuntime.source = 44;
+for (const callback of netHandlers.get("inventory:take")) callback(7);
+assert.equal(protectedCallbackCalls, 0, "a raw remote event must never reach managed callbacks");
+consumeAllowed = true;
+serverNow += 1;
+for (const callback of netHandlers.get("inventory:take")) callback(7);
+assert.equal(protectedCallbackCalls, 2, "one valid dispatch must reach sibling handlers");
+assert.equal(consumeCalls, 3, "a same-tick sibling handler must reuse the first successful validation");
+serverEventRuntime.onNet("esx:triggerServerCallback", () => { protectedRpcCallbackCalls += 1; });
+serverNow += 1;
+for (const callback of netHandlers.get("esx:triggerServerCallback")) callback("inventory:get", 7);
+assert.equal(protectedRpcCallbackCalls, 1, "a concrete RPC route must retain its callback name");
+serverEventRuntime.source = 0;
+for (const callback of netHandlers.get("inventory:take")) callback(7);
+assert.equal(protectedCallbackCalls, 4, "local server events must remain ungated");
+
 assert.match(serverLua, /installedActionDurationMs\s*=\s*3000/);
 assert.match(serverLua, /exports\('ObserveInstalledAction'/);
+assert.match(serverLua, /RegisterNetEvent\('wails:installedServerEventIntent'\)/);
+assert.match(serverLua, /exports\('ConsumeInstalledServerEvent'/);
+assert.match(serverLua, /matchesCurrentPublicSession[\s\S]*installedEvent/);
+assert.match(serverLua, /installedRpcDestinationVerified/);
+assert.match(serverLua, /intent\.rpcName == rpcName/);
 assert.match(serverLua, /installedActionNativeCategories\[nativeName\]/);
 assert.match(serverLua, /consumeInstalledEntityIntent\(sender, entityType, model\)/);
 assert.match(serverLua, /consumeInstalledEntityIntent\(sender, 'particle', data\.effectHash\)/);
@@ -164,20 +480,58 @@ try {
   fs.mkdirSync(ignoredPath);
   fs.mkdirSync(escrowPath);
   fs.writeFileSync(path.join(mixedPath, "fxmanifest.lua"), "fx_version 'cerulean'\r\nclient_script 'client.lua'\r\nserver_script 'server.js'\r\n");
+  fs.writeFileSync(path.join(mixedPath, "client.lua"), [
+    "TriggerServerEvent('inventory:take', 7)",
+    "ESX.TriggerServerCallback('inventory:get', function() end)",
+    "TriggerServerEvent(dynamicEventName, 9)",
+    "",
+  ].join("\n"));
+  fs.writeFileSync(path.join(mixedPath, "server.js"), [
+    "onNet('inventory:take', () => {});",
+    "QBCore.Functions.CreateCallback('inventory:get', () => {});",
+    "onNet(dynamicHandlerName, () => {});",
+    "",
+  ].join("\n"));
   fs.writeFileSync(path.join(ignoredPath, "fxmanifest.lua"), "shared_script '@Wails/stuff/include.lua'\nclient_script 'client.lua'\n");
   fs.writeFileSync(path.join(escrowPath, "fxmanifest.lua"), "client_script 'client.lua'\n");
   fs.writeFileSync(path.join(escrowPath, ".fxap"), "protected");
 
   const resources = [
-    { name: "mixed", path: mixedPath, manifest: "fxmanifest.lua", hasLua: true, hasJs: true, ignore: false },
-    { name: "ignored", path: ignoredPath, manifest: "fxmanifest.lua", hasLua: true, hasJs: false, ignore: false },
-    { name: "escrow", path: escrowPath, manifest: "fxmanifest.lua", hasLua: true, hasJs: false, ignore: false },
+    { name: "mixed", path: mixedPath, manifest: "fxmanifest.lua", hasLua: true, hasJs: true, ignore: false,
+      scripts: { client: ["client.lua"], server: ["server.js"], shared: [] } },
+    { name: "ignored", path: ignoredPath, manifest: "fxmanifest.lua", hasLua: true, hasJs: false, ignore: false,
+      scripts: { client: ["client.lua"], server: [], shared: [] } },
+    { name: "escrow", path: escrowPath, manifest: "fxmanifest.lua", hasLua: true, hasJs: false, ignore: false,
+      scripts: { client: ["client.lua"], server: [], shared: [] } },
   ];
   const first = runInstaller(resources, ["ignored"]);
-  assert.equal(first.installed, 1);
+  assert.equal(first.installed, 1, JSON.stringify(first));
   assert.equal(first.removed, 1);
   assert.equal(first.skipped, 1);
   assert.deepEqual(first.errors, []);
+  assert.deepEqual(first.coverage.totals, {
+    total: 3, instrumented: 1, ignored: 1, escrow: 1, unsupported: 0, failed: 0, dynamic: 1,
+  });
+  assert.match(first.coverage.fingerprint, /^[0-9a-f]{64}$/);
+  const mixedCoverage = first.coverage.resources.find((entry) => entry.name === "mixed");
+  assert.equal(mixedCoverage.status, "instrumented");
+  assert.match(mixedCoverage.sourceHash, /^[0-9a-f]{64}$/);
+  assert.deepEqual(mixedCoverage.outgoing, [
+    { name: "inventory:take", runtime: "lua", file: "client.lua", line: 1 },
+  ]);
+  assert.deepEqual(mixedCoverage.handlers, [
+    { name: "inventory:take", runtime: "js", file: "server.js", line: 1 },
+  ]);
+  assert.deepEqual(mixedCoverage.rpcOutgoing, [
+    { name: "inventory:get", runtime: "lua", file: "client.lua", line: 2 },
+  ]);
+  assert.deepEqual(mixedCoverage.rpcHandlers, [
+    { name: "inventory:get", runtime: "js", file: "server.js", line: 2 },
+  ]);
+  assert.equal(mixedCoverage.dynamicOutgoing, 1);
+  assert.equal(mixedCoverage.dynamicHandlers, 1);
+  assert.equal(first.coverage.resources.find((entry) => entry.name === "ignored").status, "ignored");
+  assert.equal(first.coverage.resources.find((entry) => entry.name === "escrow").status, "escrow");
   const mixedManifest = fs.readFileSync(path.join(mixedPath, "fxmanifest.lua"), "utf8");
   assert.match(mixedManifest, /wails_shared_integration '1'/);
   assert.match(mixedManifest, /@Wails\/stuff\/shared\/shared\.lua/);
@@ -188,6 +542,8 @@ try {
   const second = runInstaller(resources, ["ignored"]);
   assert.equal(second.unchanged, 2);
   assert.equal(second.skipped, 1);
+  assert.equal(second.coverage.fingerprint, first.coverage.fingerprint,
+    "managed manifest entries must not change the stable coverage fingerprint");
   assert.equal((fs.readFileSync(path.join(mixedPath, "fxmanifest.lua"), "utf8").match(/wails_shared_integration/g) || []).length, 1);
 
   const uninstalled = runInstaller(resources, ["ignored"], "uninstall");

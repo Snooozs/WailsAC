@@ -1,8 +1,25 @@
-const detection = (target) => ({ status: "ported", kind: "detection", target });
-const policy = (target) => ({ status: "ported", kind: "policy", target });
-const setting = (target) => ({ status: "retained", kind: "setting", target });
-const replaced = (target) => ({ status: "replaced", kind: "security", target });
-const retired = (target) => ({ status: "retired", kind: "dead-code", target });
+const SERVER_PREVENTION_DETECTIONS = new Set([
+  "AntiClearTasks", "AntiWeaponSpawner", "GiveWeapon", "AntiRemoveWeapons", "ProjectileWhitelist",
+  "ProjectileLimiter", "ExplosionBlacklist", "InvisibleExplosion", "InaudibleExplosion",
+  "ExplosionLimiter", "SpawnExplosion", "ParticleWhitelist", "AttachedParticle", "ParticleScale",
+  "SpawnParticle", "AntiKill", "AntiSuperPunch", "AntiSpoofedBullets", "Anti-Invincible V2",
+  "AntiPickupSpawn", "VehicleBlacklist", "VehicleWhitelist", "VehicleLimiter", "SpawnVehicle",
+  "PedBlacklist", "PedWhitelist", "PedLimiter", "SpawnPed", "ObjectBlacklist", "ObjectWhitelist",
+  "ObjectLimiter", "SpawnObject", "AntiRequestControl", "AntiSoundExploits", "AntiRagdollExploit",
+  "AntiBombVehicles",
+]);
+const detection = (target) => ({
+  status: "ported",
+  kind: "detection",
+  target,
+  effect: SERVER_PREVENTION_DETECTIONS.has(target) ? "cancel-and-ban" : "report-and-ban",
+  authority: SERVER_PREVENTION_DETECTIONS.has(target) ? "server-authoritative" : "client-correlated",
+  bypass: "Wails.Bypass-gameplay-only",
+});
+const policy = (target) => ({ status: "ported", kind: "policy", target, effect: "config-only" });
+const setting = (target) => ({ status: "retained", kind: "setting", target, effect: "config-only" });
+const replaced = (target) => ({ status: "replaced", kind: "security", target, effect: "always-on" });
+const retired = (target) => ({ status: "retired", kind: "dead-code", target, effect: "none" });
 
 export const LEGACY_CONFIG_MATRIX = Object.freeze({
   E1: detection("E1"), E2: detection("E2"), E3: detection("E3"),
@@ -18,8 +35,8 @@ export const LEGACY_CONFIG_MATRIX = Object.freeze({
   ClientReviveEvent: retired("non-detection dead-player revive side effect; field retained for migration only"),
   AntiOverrideHealthStats: detection("AntiOverrideHealthStats"), AntiInvincible: detection("AntiInvincible"),
   AntiInvincibleV2: detection("Anti-Invincible V2"), AntiNoCombatDamages: detection("AntiNoCombatDamages"),
-  AntiTriggerServerEventAI: replaced("authenticated dynamic client-to-server carrier"),
-  AntiTriggerClientEventAI: replaced("source-checked authoritative server events"),
+  AntiTriggerServerEventAI: replaced("authenticated Wails carrier plus permanent installed-resource handler intents"),
+  AntiTriggerClientEventAI: replaced("source-checked Wails and installed-resource client net callbacks"),
   AntiTriggerExportAI: replaced("fused chunk and private closure boundaries"),
   AntiResourceStop: detection("AntiResourceStop"), AntiResourceInjection: detection("AntiResourceInjection"),
   AntiClearTasks: detection("AntiClearTasks"), AntiDevTools: detection("AntiDevTools"),
@@ -80,7 +97,7 @@ export const LEGACY_CONFIG_MATRIX = Object.freeze({
   ExplosionsWebhook: setting("ExplosionsWebhook"), WeaponsWebhook: setting("WeaponsWebhook"),
   UnbansWebhook: setting("UnbansWebhook"), ConnectionsWebhook: setting("ConnectionsWebhook"),
   CommunityLogsWebhook: setting("CommunityLogsWebhook"), EnableBans: setting("EnableBans"),
-  DisableBypassesForAdmins: setting("DisableBypassesForAdmins"), EnableScreenShots: setting("EnableScreenShots"),
+  DisableBypassesForAdmins: retired("self-protection is never admin-bypassable or configurable"), EnableScreenShots: setting("EnableScreenShots"),
   EnableGameplayRecord: setting("EnableGameplayRecord"), BanDuration: setting("BanDuration"),
   BanIpAddress: setting("BanIpAddress"), BanMessage: setting("BanMessage"),
   LogUnbansToDiscord: setting("LogUnbansToDiscord"), LogConnectionsToDiscord: setting("LogConnectionsToDiscord"),

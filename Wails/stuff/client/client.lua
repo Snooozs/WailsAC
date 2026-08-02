@@ -3395,6 +3395,9 @@ local trustedSessionState = {
     installedActionObservations = {},
     installedActionBuckets = {},
     installedNetworkObservationTimes = {},
+    installedEventBridges = {},
+    installedEventBridgeBuckets = {},
+    installedEventBridgeSequences = {},
 }
 
 -- detectionConfig is the actual source of truth IsEnabled reads from - never exposed directly on
@@ -3429,7 +3432,17 @@ local function sanitizeDetectionConfig(config)
         if value ~= true and value ~= false then return nil end
         count = count + 1
         if count > 128 then return nil end
-        clean[key] = value
+        -- Mandatory trust-boundary controls are not customer policy. Strip rolling/legacy keys
+        -- instead of allowing a stored `false` to become an off switch for self-protection.
+        if key ~= 'AntiCheatTamper'
+            and key ~= 'AntiVanity'
+            and key ~= 'AntiUnisolatedInjection'
+            and key ~= 'AntiTriggerServerEvent'
+            and key ~= 'AntiTriggerClientEvent'
+            and key ~= 'AntiSpoofer'
+        then
+            clean[key] = value
+        end
     end
     return clean
 end
@@ -3506,7 +3519,6 @@ end
 
 Trusted.legacyDetectionPolicyCompatible = function(config, policy)
     if Trusted.type(config) ~= 'table' or Trusted.type(policy) ~= 'table' then return false end
-    if config.LegacyDetectionSuite ~= true then return true end
     local requirements = {
         WeaponBlacklist = 'BlackListedWeapons',
         ProjectileWhitelist = 'WhiteListedProjectiles',
@@ -4847,28 +4859,63 @@ Trusted.installedIntentNativeKinds = {
 }
 Trusted.HasActionGrant = function(action)
     if Trusted.type(action) ~= 'string' or Trusted.allowedActionGrants[action] ~= true then return false end
-    local expiresAt = trustedSessionState.actionGrants[action]
-    if Trusted.type(expiresAt) ~= 'number' then return false end
+    local grant = trustedSessionState.actionGrants[action]
+    if Trusted.type(grant) ~= 'table' or Trusted.type(grant.expiresAt) ~= 'number'
+        or Trusted.type(grant.remainingUses) ~= 'number' or grant.remainingUses < 1
+    then
+        return false
+    end
     local now = Wails.Native.GetGameTimer()
-    local remaining = (expiresAt - now) % 4294967296
+    local remaining = (grant.expiresAt - now) % 4294967296
     if remaining == 0 or remaining >= 2147483648 then
         trustedSessionState.actionGrants[action] = nil
         return false
     end
+    if Trusted.type(grant.resource) == 'string' and grant.resource ~= '' then
+        local stateOk, resourceState = Trusted.pcall(protectedDynamicFunctions.GetResourceState, grant.resource)
+        if not stateOk or resourceState ~= 'started' and resourceState ~= 'starting' then
+            trustedSessionState.actionGrants[action] = nil
+            return false
+        end
+    end
+    grant.remainingUses = grant.remainingUses - 1
+    if grant.remainingUses <= 0 then trustedSessionState.actionGrants[action] = nil end
     return true
 end
 
 Trusted.HasInstalledActionObservation = function(action)
     if Trusted.type(action) ~= 'string' or Trusted.allowedActionGrants[action] ~= true then return false end
-    local expiresAt = trustedSessionState.installedActionObservations[action]
-    if Trusted.type(expiresAt) ~= 'number' then return false end
+    local observations = trustedSessionState.installedActionObservations[action]
+    if Trusted.type(observations) ~= 'table' then return false end
     local now = Wails.Native.GetGameTimer()
-    local remaining = (expiresAt - now) % 4294967296
-    if remaining == 0 or remaining >= 2147483648 then
-        trustedSessionState.installedActionObservations[action] = nil
-        return false
+    for index = #observations, 1, -1 do
+        local observation = observations[index]
+        local remaining = Trusted.type(observation) == 'table' and Trusted.type(observation.expiresAt) == 'number'
+            and (observation.expiresAt - now) % 4294967296 or 0
+        if remaining == 0 or remaining >= 2147483648
+            or Trusted.type(observation.remainingUses) ~= 'number' or observation.remainingUses < 1
+        then
+            Trusted.table.remove(observations, index)
+        else
+            if Trusted.type(observation.resource) == 'string' and observation.resource ~= '' then
+                local stateOk, resourceState = Trusted.pcall(
+                    protectedDynamicFunctions.GetResourceState,
+                    observation.resource
+                )
+                if not stateOk or resourceState ~= 'started' and resourceState ~= 'starting' then
+                    Trusted.table.remove(observations, index)
+                    goto continueInstalledObservation
+                end
+            end
+            observation.remainingUses = observation.remainingUses - 1
+            if observation.remainingUses <= 0 then Trusted.table.remove(observations, index) end
+            if #observations == 0 then trustedSessionState.installedActionObservations[action] = nil end
+            return true
+        end
+        ::continueInstalledObservation::
     end
-    return true
+    trustedSessionState.installedActionObservations[action] = nil
+    return false
 end
 
 Trusted.HasAnyActionGrace = function(action)
@@ -4892,6 +4939,84 @@ end
 
 Trusted.registerInstalledActionExport = nativeSnapshot.exports
 if Trusted.registerInstalledActionExport then
+    Trusted.pcall(Trusted.registerInstalledActionExport, 'RegisterInstalledEventBridge', function(runtimeKind)
+        local invokingResource = protectedDynamicFunctions.GetInvokingResource()
+        if Trusted.type(invokingResource) ~= 'string' or invokingResource == '' or invokingResource == 'Wails'
+            or runtimeKind ~= 'lua' and runtimeKind ~= 'js'
+        then
+            return false
+        end
+        local markerOk, marker = Trusted.pcall(
+            protectedDynamicFunctions.GetResourceMetadata,
+            invokingResource,
+            'wails_shared_integration',
+            0
+        )
+        if not markerOk or marker ~= '1' then return false end
+        local stateOk, resourceState = Trusted.pcall(protectedDynamicFunctions.GetResourceState, invokingResource)
+        if not stateOk or resourceState ~= 'started' and resourceState ~= 'starting' then return false end
+
+        local bridgeKey = invokingResource .. '\0' .. runtimeKind
+        if trustedSessionState.installedEventBridges[bridgeKey] ~= nil then
+            -- The managed shared script is prepended to the manifest and gets the opaque callable
+            -- exactly once. A later executor/export call cannot retrieve the existing capability.
+            return false
+        end
+
+        local bridge = function(eventName, sourceFile, sourceLine, rpcName)
+            if Trusted.type(eventName) ~= 'string' or #eventName < 1 or #eventName > 160
+                or Trusted.string.find(eventName, '[%z\r\n]') ~= nil
+                or Trusted.type(sourceFile) ~= 'string' or #sourceFile < 1 or #sourceFile > 512
+                or Trusted.string.find(sourceFile, '[%z\r\n]') ~= nil
+                or Trusted.string.find(sourceFile, '../', 1, true) ~= nil
+                or Trusted.type(sourceLine) ~= 'number' or sourceLine ~= Trusted.math.floor(sourceLine)
+                or sourceLine < 1 or sourceLine > 10000000
+                or Trusted.type(rpcName) ~= 'string' or #rpcName > 160
+                or Trusted.string.find(rpcName, '[%z\r\n]') ~= nil
+            then
+                return false
+            end
+            local liveOk, liveState = Trusted.pcall(protectedDynamicFunctions.GetResourceState, invokingResource)
+            if not liveOk or liveState ~= 'started' and liveState ~= 'starting' then return false end
+            if Trusted.type(sessionToken) ~= 'string'
+                or Trusted.type(transportSessionId) ~= 'string'
+                or Trusted.type(transportEpoch) ~= 'number'
+            then
+                return false
+            end
+
+            local now = Wails.Native.GetGameTimer()
+            local bucket = trustedSessionState.installedEventBridgeBuckets[bridgeKey]
+            if not bucket or now < bucket.startedAt or now - bucket.startedAt > 10000 then
+                bucket = { startedAt = now, count = 0 }
+                trustedSessionState.installedEventBridgeBuckets[bridgeKey] = bucket
+            end
+            bucket.count = bucket.count + 1
+            if bucket.count > 512 then return false end
+
+            local sequence = (trustedSessionState.installedEventBridgeSequences[bridgeKey] or 0) + 1
+            if sequence > 9007199254740991 then return false end
+            trustedSessionState.installedEventBridgeSequences[bridgeKey] = sequence
+
+            internalTriggerServerEvent(
+                'wails:installedServerEventIntent',
+                invokingResource,
+                runtimeKind,
+                eventName,
+                sourceFile,
+                sourceLine,
+                rpcName,
+                sequence,
+                sessionToken,
+                transportSessionId,
+                transportEpoch
+            )
+            return true
+        end
+        trustedSessionState.installedEventBridges[bridgeKey] = bridge
+        return bridge
+    end)
+
     Trusted.pcall(Trusted.registerInstalledActionExport, 'ObserveInstalledAction', function(nativeName, detail)
         local invokingResource = protectedDynamicFunctions.GetInvokingResource()
         local action = Trusted.type(nativeName) == 'string'
@@ -4920,7 +5045,19 @@ if Trusted.registerInstalledActionExport then
         end
         bucket.count = bucket.count + 1
         if bucket.count > 80 then return false end
-        trustedSessionState.installedActionObservations[action] = (now + 3000) % 4294967296
+        local observations = trustedSessionState.installedActionObservations[action]
+        if Trusted.type(observations) ~= 'table' then
+            observations = {}
+            trustedSessionState.installedActionObservations[action] = observations
+        end
+        while #observations >= 8 do Trusted.table.remove(observations, 1) end
+        observations[#observations + 1] = {
+            nativeName = nativeName,
+            detail = detail,
+            resource = invokingResource,
+            expiresAt = (now + 3000) % 4294967296,
+            remainingUses = 1,
+        }
 
         local intentKind = Trusted.installedIntentNativeKinds[nativeName]
         if intentKind ~= nil then
@@ -4929,6 +5066,7 @@ if Trusted.registerInstalledActionExport then
             if sessionToken and transportSessionId and transportEpoch then
                 internalTriggerServerEvent(
                     'wails:installedActionObservation',
+                    invokingResource,
                     nativeName,
                     normalizedDetail,
                     sessionToken,
@@ -4943,6 +5081,7 @@ if Trusted.registerInstalledActionExport then
                 if sessionToken and transportSessionId and transportEpoch then
                     internalTriggerServerEvent(
                         'wails:installedActionObservation',
+                        invokingResource,
                         nativeName,
                         nil,
                         sessionToken,
@@ -4956,19 +5095,37 @@ if Trusted.registerInstalledActionExport then
     end)
 end
 
+internalAddEventHandler('onClientResourceStop', function(stoppedResource)
+    if Trusted.type(stoppedResource) ~= 'string' or stoppedResource == '' then return end
+    for _, runtimeKind in Trusted.ipairs({ 'lua', 'js' }) do
+        local bridgeKey = stoppedResource .. '\0' .. runtimeKind
+        trustedSessionState.installedEventBridges[bridgeKey] = nil
+        trustedSessionState.installedEventBridgeBuckets[bridgeKey] = nil
+        trustedSessionState.installedEventBridgeSequences[bridgeKey] = nil
+    end
+end)
+
 internalRegisterNetEvent(AUTHORITATIVE_CLIENT_EVENTS.actionGrantUpdate)
 internalAddEventHandler(AUTHORITATIVE_CLIENT_EVENTS.actionGrantUpdate, function(
     token,
     revision,
     action,
-    durationMs
+    durationMs,
+    remainingUses,
+    nativeName,
+    detail,
+    originResource
 )
     if not isAuthoritativeServerEvent('action-grant-update') or token ~= sessionToken then return end
     if Trusted.type(revision) ~= 'number' or revision ~= Trusted.math.floor(revision)
         or revision <= trustedSessionState.actionGrantRevision or revision > 1000000000000
         or Trusted.type(action) ~= 'string' or Trusted.allowedActionGrants[action] ~= true
         or Trusted.type(durationMs) ~= 'number' or durationMs ~= Trusted.math.floor(durationMs)
-        or durationMs < 0 or durationMs > 60000
+        or durationMs < 0 or durationMs > 5000
+        or Trusted.type(remainingUses) ~= 'number' or remainingUses ~= Trusted.math.floor(remainingUses)
+        or remainingUses < 0 or remainingUses > 8
+        or nativeName ~= nil and (Trusted.type(nativeName) ~= 'string' or #nativeName > 96)
+        or originResource ~= nil and (Trusted.type(originResource) ~= 'string' or #originResource > 128)
     then
         Trusted.ReportClientProtocolFailure('invalid-action-grant')
         return
@@ -4977,7 +5134,13 @@ internalAddEventHandler(AUTHORITATIVE_CLIENT_EVENTS.actionGrantUpdate, function(
     if durationMs == 0 then
         trustedSessionState.actionGrants[action] = nil
     else
-        trustedSessionState.actionGrants[action] = (Wails.Native.GetGameTimer() + durationMs) % 4294967296
+        trustedSessionState.actionGrants[action] = {
+            expiresAt = (Wails.Native.GetGameTimer() + durationMs) % 4294967296,
+            remainingUses = remainingUses,
+            nativeName = nativeName,
+            detail = detail,
+            resource = originResource,
+        }
     end
 end)
 
@@ -5107,6 +5270,8 @@ internalAddEventHandler('wails:init', function(
         trustedSessionState.installedActionObservations = {}
         trustedSessionState.installedActionBuckets = {}
         trustedSessionState.installedNetworkObservationTimes = {}
+        trustedSessionState.installedEventBridgeBuckets = {}
+        trustedSessionState.installedEventBridgeSequences = {}
     end
     -- Real config lands in the private local; the public slot only ever gets a fresh readonly
     -- view over it. wails:init can legitimately fire more than once (reconnect, config push),
@@ -5254,7 +5419,7 @@ trustedBanPlayer = trustedWailsTable.BanPlayer
 -- Reads the private detectionConfig, never trustedWailsTable.DetectionConfig - see that variable's
 -- declaration for why the public slot can never be trusted for this, even fully replaced.
 local trustedIsEnabledBody = function(detectionType)
-    if detectionType == 'AntiCheatTamper' then return true end
+    if detectionType == 'AntiCheatTamper' or detectionType == 'AntiVanity' then return true end
     if not clientFullyInitialized then return false end
     return detectionConfig[detectionType] == true
 end
@@ -5972,13 +6137,384 @@ internalAddEventHandler(AUTHORITATIVE_CLIENT_EVENTS.nativeWatchUpdate, function(
 end)
 
 -- ----------------------------------------------------------------------------
+-- Native invariant engine (telemetry-only until its legitimate-state matrix passes live).
+--
+-- Each rotating rule captures every value it compares in one entity/policy generation. The
+-- declarative evaluator deliberately supports more rule kinds than are currently armed so future
+-- additions do not grow one-off strike machines. Call-stack/native identity failures stay in the
+-- always-on anti-tamper path above; gameplay contradictions remain behind their own detection
+-- switch. No rule below bans, kicks or grants a bypass.
+-- ----------------------------------------------------------------------------
+Trusted.pcall(function()
+    local catalog = {}
+    local function catalogNative(name, argumentForm, resultType, hash, stability, cost, serverSource)
+        local previous = catalog[name] or {}
+        catalog[name] = {
+            argumentForm = argumentForm,
+            resultType = resultType,
+            clientHash = hash or false,
+            stability = stability,
+            cost = cost,
+            serverSource = serverSource or 'none',
+            protectedReference = previous.protectedReference == true,
+            rawCrossCheck = previous.rawCrossCheck == true,
+            nativeWatch = previous.nativeWatch == true,
+            invariant = previous.invariant == true,
+        }
+    end
+    -- Consolidate every protected getter/predicate reference, even where a raw hash or server
+    -- equivalent has not been verified yet. Unknown metadata is explicit, never guessed.
+    for _, name in Trusted.ipairs(PROTECTED_DYNAMIC_FUNCTION_NAMES) do
+        if Trusted.type(name) == 'string'
+            and (name:match('^Get') or name:match('^Is') or name:match('^Has')
+                or name:match('^Does') or name:match('^Can') or name:match('^NetworkGet')
+                or name == 'PlayerPedId' or name == 'PlayerId')
+        then
+            catalogNative(name, 'unverified', 'unverified', false, 'telemetry-only', 'unmeasured', 'none')
+            catalog[name].protectedReference = true
+        end
+    end
+    for _, target in Trusted.ipairs(nativeCrossCheckConfig.targets) do
+        local serverSource = 'none'
+        if target.name == 'GetEntityCoords' or target.name == 'GetEntityHealth'
+            or target.name == 'GetEntityModel'
+        then
+            serverSource = target.name
+        end
+        catalogNative(
+            target.name,
+            target.secondArgument ~= nil and '(entity,value)' or '(entity)',
+            target.result,
+            target.hash,
+            'stable',
+            'measured-low',
+            serverSource
+        )
+        catalog[target.name].rawCrossCheck = true
+        catalog[target.name].protectedReference = true
+    end
+    for _, entry in Trusted.ipairs(NATIVE_WATCH_LIST) do
+        if not catalog[entry.name] then
+            catalogNative(entry.name, 'watch-context', 'boolean-or-scalar', false,
+                'telemetry-only', 'low', 'none')
+        end
+        catalog[entry.name].nativeWatch = true
+        catalog[entry.name].protectedReference = true
+    end
+    catalogNative('PlayerPedId', '()', 'entity', false, 'stable', 'low', 'GetPlayerPed')
+    catalogNative('PlayerId', '()', 'player', false, 'stable', 'low', 'source')
+    catalogNative('GetEntityModel', '(entity)', 'hash', 0x9F47B058362C84B5, 'stable', 'low', 'GetEntityModel')
+    catalogNative('GetVehiclePedIsIn', '(ped,false)', 'entity', false, 'transitional', 'low', 'GetVehiclePedIsIn')
+    catalogNative('DoesEntityExist', '(entity)', 'boolean', 0x7239B21A38F536BA, 'stable', 'low', 'DoesEntityExist')
+    catalogNative('IsPedInAnyVehicle', '(ped,false)', 'boolean', 0x997ABD671D25CA0B, 'transitional', 'low', 'GetVehiclePedIsIn')
+    catalogNative('IsPedOnFoot', '(ped)', 'boolean', false, 'transitional', 'low', 'none')
+    catalogNative('IsPedSwimming', '(ped)', 'boolean', false, 'transitional', 'low', 'none')
+    catalogNative('IsPedSwimmingUnderWater', '(ped)', 'boolean', false, 'transitional', 'low', 'none')
+    catalogNative('IsEntityInWater', '(entity)', 'boolean', false, 'transitional', 'low', 'none')
+    catalogNative('GetEntitySpeed', '(entity)', 'float', 0xD5037BA82E12416F, 'stable', 'low', 'velocity')
+    catalogNative('GetEntityVelocity', '(entity)', 'vector3', 0x4805D2B1D8CF94A9, 'stable', 'low', 'velocity')
+    catalogNative('GetEntityCoords', '(entity,false)', 'vector3', 0x3FEF770D40960D5A, 'stable', 'low', 'GetEntityCoords')
+    catalogNative('GetEntityHealth', '(entity)', 'integer', 0xEEF059FAD016D209, 'stable', 'low', 'GetEntityHealth')
+    catalogNative('IsPedDeadOrDying', '(ped,true)', 'boolean', false, 'transitional', 'low', 'GetEntityHealth')
+    catalogNative('IsPedFatallyInjured', '(ped)', 'boolean', false, 'transitional', 'low', 'GetEntityHealth')
+    catalogNative('IsEntityDead', '(entity)', 'boolean', false, 'transitional', 'low', 'GetEntityHealth')
+    catalogNative('IsPedClimbing', '(ped)', 'boolean', false, 'transitional', 'low', 'none')
+    catalogNative('IsPlayerClimbing', '(player)', 'boolean', false, 'transitional', 'low', 'none')
+    catalogNative('IsPedArmed', '(ped,7)', 'boolean', false, 'transitional', 'low', 'none')
+    catalogNative('GetSelectedPedWeapon', '(ped)', 'hash', false, 'transitional', 'low', 'GetSelectedPedWeapon')
+    for _, name in Trusted.ipairs({
+        'PlayerPedId', 'PlayerId', 'GetEntityModel', 'GetVehiclePedIsIn', 'DoesEntityExist',
+        'IsPedInAnyVehicle', 'IsPedOnFoot', 'IsPedSwimming', 'IsPedSwimmingUnderWater',
+        'IsEntityInWater', 'GetEntitySpeed', 'GetEntityVelocity', 'GetEntityCoords',
+        'GetEntityHealth', 'IsPedDeadOrDying', 'IsPedFatallyInjured', 'IsEntityDead',
+        'IsPedClimbing', 'IsPlayerClimbing', 'IsPedArmed', 'GetSelectedPedWeapon',
+    }) do
+        catalog[name].invariant = true
+        catalog[name].protectedReference = true
+    end
+    Trusted.NativeInvariantCatalog = catalog
+
+    local function pinned(name, ...)
+        local entry = catalog[name]
+        local fn = entry and protectedDynamicFunctions[name] or nil
+        if Trusted.type(fn) ~= 'function' then return nil end
+        local ok, value = Trusted.pcall(fn, ...)
+        if not ok then return nil end
+        return value
+    end
+
+    local function finiteNumber(value)
+        return Trusted.type(value) == 'number' and value == value
+            and value ~= Trusted.math.huge and value ~= -Trusted.math.huge
+    end
+
+    local function vectorMagnitude(value)
+        if Trusted.type(value) ~= 'vector3' and Trusted.type(value) ~= 'table' then return nil end
+        local x, y, z = value.x, value.y, value.z
+        if not finiteNumber(x) or not finiteNumber(y) or not finiteNumber(z) then return nil end
+        return Trusted.math.sqrt(x * x + y * y + z * z)
+    end
+
+    local function compactValue(value)
+        local valueType = Trusted.type(value)
+        if valueType == 'boolean' or valueType == 'number' or valueType == 'string' then
+            return Trusted.tostring(value):sub(1, 96)
+        end
+        if valueType == 'vector3' or valueType == 'table' then
+            local x, y, z = value.x, value.y, value.z
+            if finiteNumber(x) and finiteNumber(y) and finiteNumber(z) then
+                return Trusted.string.format('%.3f,%.3f,%.3f', x, y, z)
+            end
+        end
+        return valueType
+    end
+
+    local function evaluateRule(rule, values, history)
+        if rule.kind == 'equality' then
+            local left, right = values[rule.left], values[rule.right]
+            if finiteNumber(left) and finiteNumber(right) and rule.epsilon then
+                return Trusted.math.abs(left - right) > rule.epsilon
+            end
+            return left ~= right
+        end
+        if rule.kind == 'implication' then
+            return values[rule.left] == true and values[rule.right] ~= true
+        end
+        if rule.kind == 'exclusive' then
+            return values[rule.left] == true and values[rule.right] == true
+        end
+        if rule.kind == 'range' then
+            local value = values[rule.value]
+            return not finiteNumber(value) or value < rule.minimum or value > rule.maximum
+        end
+        if rule.kind == 'sequence' then
+            if Trusted.type(rule.sequence) ~= 'function' then return false end
+            return rule.sequence(values, history) == true
+        end
+        if rule.kind == 'cross-check' then
+            local clientValue, serverValue = values[rule.client], values[rule.server]
+            if serverValue == nil then return false end
+            if finiteNumber(clientValue) and finiteNumber(serverValue) then
+                return Trusted.math.abs(clientValue - serverValue) > (rule.epsilon or 0)
+            end
+            return clientValue ~= serverValue
+        end
+        return false
+    end
+
+    local rules = {
+        {
+            name = 'vehicle-handle-exists', kind = 'implication', left = 'vehiclePresent', right = 'vehicleExists',
+            classification = 'stable', securityClass = 'integrity', confirmations = 3, windowMs = 12000,
+            sample = function(ctx)
+                local vehicle = pinned('GetVehiclePedIsIn', ctx.ped, false) or 0
+                return { vehicle = vehicle, vehiclePresent = vehicle ~= 0,
+                    vehicleExists = vehicle == 0 or pinned('DoesEntityExist', vehicle) == true }
+            end,
+        },
+        {
+            name = 'vehicle-state-equality', kind = 'equality', left = 'inVehicle', right = 'vehiclePresent',
+            classification = 'transitional', securityClass = 'gameplay', detection = 'NoClip',
+            confirmations = 3, windowMs = 12000,
+            sample = function(ctx)
+                local vehicle = pinned('GetVehiclePedIsIn', ctx.ped, false) or 0
+                return { vehicle = vehicle, vehiclePresent = vehicle ~= 0,
+                    inVehicle = pinned('IsPedInAnyVehicle', ctx.ped, false) == true }
+            end,
+        },
+        {
+            name = 'vehicle-onfoot-exclusive', kind = 'exclusive', left = 'inVehicle', right = 'onFoot',
+            classification = 'transitional', securityClass = 'gameplay', detection = 'NoClip',
+            confirmations = 3, windowMs = 12000,
+            sample = function(ctx) return {
+                inVehicle = pinned('IsPedInAnyVehicle', ctx.ped, false) == true,
+                onFoot = pinned('IsPedOnFoot', ctx.ped) == true,
+            } end,
+        },
+        {
+            name = 'underwater-water-implication', kind = 'implication', left = 'underwater', right = 'waterState',
+            classification = 'transitional', securityClass = 'gameplay', detection = 'NoClip',
+            confirmations = 3, windowMs = 15000,
+            sample = function(ctx)
+                local swimming = pinned('IsPedSwimming', ctx.ped) == true
+                local inWater = pinned('IsEntityInWater', ctx.ped) == true
+                return { underwater = pinned('IsPedSwimmingUnderWater', ctx.ped) == true,
+                    swimming = swimming, inWater = inWater, waterState = swimming or inWater }
+            end,
+        },
+        {
+            name = 'speed-velocity-equality', kind = 'equality', left = 'speed', right = 'velocityMagnitude', epsilon = 2.0,
+            classification = 'stable', securityClass = 'gameplay', detection = 'NoClip',
+            confirmations = 3, windowMs = 15000,
+            sample = function(ctx) return {
+                speed = pinned('GetEntitySpeed', ctx.ped),
+                velocityMagnitude = vectorMagnitude(pinned('GetEntityVelocity', ctx.ped)),
+            } end,
+        },
+        {
+            name = 'coordinate-delta-sequence', kind = 'sequence',
+            classification = 'telemetry-only', securityClass = 'gameplay', detection = 'NoClip',
+            confirmations = 2, windowMs = 20000,
+            sample = function(ctx) return {
+                coords = pinned('GetEntityCoords', ctx.ped, false),
+                speed = pinned('GetEntitySpeed', ctx.ped),
+            } end,
+            sequence = function(values, history)
+                if not history or not history.coords or not values.coords or not finiteNumber(values.speed) then return false end
+                local dt = (values.sampleAt - history.sampleAt) % 4294967296
+                if dt < 250 or dt > 30000 then return false end
+                local delta = vectorMagnitude(values.coords - history.coords)
+                if not finiteNumber(delta) then return false end
+                values.coordinateDelta = delta
+                values.allowedDelta = values.speed * (dt / 1000) + 12.0
+                return delta > values.allowedDelta
+            end,
+        },
+        {
+            name = 'health-range', kind = 'range', value = 'health', minimum = 0, maximum = 10000,
+            classification = 'stable', securityClass = 'integrity', confirmations = 3, windowMs = 15000,
+            sample = function(ctx) return { health = pinned('GetEntityHealth', ctx.ped) } end,
+        },
+        {
+            name = 'fatal-death-implication', kind = 'implication', left = 'fatal', right = 'deadState',
+            classification = 'transitional', securityClass = 'gameplay', detection = 'AntiInvincible',
+            confirmations = 3, windowMs = 15000,
+            sample = function(ctx)
+                local deadOrDying = pinned('IsPedDeadOrDying', ctx.ped, true) == true
+                local entityDead = pinned('IsEntityDead', ctx.ped) == true
+                return { fatal = pinned('IsPedFatallyInjured', ctx.ped) == true,
+                    deadOrDying = deadOrDying, entityDead = entityDead, deadState = deadOrDying or entityDead }
+            end,
+        },
+        {
+            -- Existing NoClip contradiction, kept telemetry-only here. The original V1 rule below
+            -- remains untouched and separately regression-tested.
+            name = 'ped-player-climbing-implication', kind = 'implication', left = 'pedClimbing', right = 'playerClimbing',
+            classification = 'telemetry-only', securityClass = 'gameplay', detection = 'NoClip',
+            confirmations = 3, windowMs = 15000,
+            sample = function(ctx) return {
+                pedClimbing = pinned('IsPedClimbing', ctx.ped) == true,
+                playerClimbing = pinned('IsPlayerClimbing', ctx.playerId) == true,
+            } end,
+        },
+        {
+            -- IsPedArmed returns a boolean; comparing it with the numeric flag values 2/4 was the
+            -- legacy bug. A zero selected hash while the same ped reports armed is useful
+            -- anti-bypass telemetry, but not sufficient ban proof and must never mutate weapons.
+            name = 'armed-selected-weapon-implication', kind = 'implication',
+            left = 'armed', right = 'selectedWeaponPresent',
+            classification = 'telemetry-only', securityClass = 'integrity',
+            confirmations = 3, windowMs = 8000,
+            sample = function(ctx)
+                local selectedWeapon = pinned('GetSelectedPedWeapon', ctx.ped)
+                return {
+                    armed = pinned('IsPedArmed', ctx.ped, 7) == true,
+                    selectedWeapon = selectedWeapon,
+                    selectedWeaponPresent = finiteNumber(selectedWeapon) and selectedWeapon ~= 0,
+                }
+            end,
+        },
+        {
+            -- Declares the supported client/server comparison form. The client has no authoritative
+            -- server value in this sample, so it can never fire by itself.
+            name = 'server-speed-cross-check', kind = 'cross-check', client = 'speed', server = 'serverSpeed', epsilon = 3.0,
+            classification = 'telemetry-only', securityClass = 'gameplay', detection = 'NoClip',
+            confirmations = 3, windowMs = 15000,
+            sample = function(ctx) return { speed = pinned('GetEntitySpeed', ctx.ped), serverSpeed = nil } end,
+        },
+    }
+
+    local states = {}
+    local entityGeneration, connectionGeneration = 0, 0
+    local lastPed, lastModel, lastVehicle, lastSession = 0, 0, 0, nil
+    local nextRule = 1
+    local diagnosticCooldownMs = 30000
+
+    Trusted.Citizen.CreateThread(function()
+        while true do
+            -- A narrow jitter prevents an executor from reliably restoring a forged native value
+            -- between two predictable samples. Rule windows use GetGameTimer(), so this changes
+            -- neither their confirmation count nor any gameplay ignore condition.
+            Trusted.Citizen.Wait(Trusted.math.random(1100, 1400))
+            local startedAt = Wails.Native.GetGameTimer()
+            local ped = pinned('PlayerPedId') or 0
+            local playerId = pinned('PlayerId') or -1
+            local model = ped ~= 0 and (pinned('GetEntityModel', ped) or 0) or 0
+            local vehicle = ped ~= 0 and (pinned('GetVehiclePedIsIn', ped, false) or 0) or 0
+            if sessionToken ~= lastSession then
+                connectionGeneration = connectionGeneration + 1
+                lastSession = sessionToken
+                states = {}
+            end
+            if ped ~= lastPed or model ~= lastModel or vehicle ~= lastVehicle then
+                entityGeneration = entityGeneration + 1
+                lastPed, lastModel, lastVehicle = ped, model, vehicle
+                states = {}
+            end
+            local rule = rules[nextRule]
+            nextRule = nextRule % #rules + 1
+            local enabled = rule.securityClass == 'integrity'
+                or not rule.detection or isDetectionEnabled(rule.detection)
+            if enabled and ped ~= 0 and playerId >= 0 then
+                local values = rule.sample({ ped = ped, playerId = playerId, model = model, vehicle = vehicle }) or {}
+                values.sampleAt = startedAt
+                local state = states[rule.name]
+                if not state then
+                    state = { series = 0, firstAt = startedAt, lastResetReason = 'generation', history = nil }
+                    states[rule.name] = state
+                end
+                local violation = evaluateRule(rule, values, state.history)
+                state.history = values
+                if violation then
+                    if state.series == 0 or (startedAt - state.firstAt) % 4294967296 > rule.windowMs then
+                        local resetReason = state.series == 0 and 'series-start' or 'window'
+                        state.series = 1
+                        state.firstAt = startedAt
+                        state.lastResetReason = resetReason
+                    else
+                        state.series = state.series + 1
+                    end
+                    if state.series >= rule.confirmations
+                        and (not state.lastReportedAt
+                            or (startedAt - state.lastReportedAt) % 4294967296 >= diagnosticCooldownMs)
+                        and sessionToken
+                    then
+                        state.lastReportedAt = startedAt
+                        local leftKey = rule.left or rule.value or rule.client or 'coordinateDelta'
+                        local rightKey = rule.right or rule.server or 'allowedDelta'
+                        secureSend('native_invariant', {
+                            rule = rule.name,
+                            classification = rule.classification,
+                            securityClass = rule.securityClass,
+                            left = compactValue(values[leftKey]),
+                            right = compactValue(values[rightKey]),
+                            entityGeneration = entityGeneration,
+                            connectionGeneration = connectionGeneration,
+                            policyRevision = detectionConfigRevision,
+                            sampleAt = startedAt,
+                            series = state.series,
+                            resetReason = state.lastResetReason,
+                            elapsedMs = (Wails.Native.GetGameTimer() - startedAt) % 4294967296,
+                        }, 'normal')
+                    end
+                else
+                    state.series = 0
+                    state.firstAt = startedAt
+                    state.lastResetReason = 'clean-sample'
+                end
+            else
+                states[rule.name] = nil
+            end
+        end
+    end)
+end)
+
+-- ----------------------------------------------------------------------------
 -- Legacy gameplay detection suite
 --
--- Rewritten from the active checks in the predecessor resource. The suite is deliberately
--- double-gated: `LegacyDetectionSuite` is the rollout switch and every individual report type has
--- its own Panel toggle. The master switch defaults to false so merely deploying this port cannot
--- arm dozens of previously absent ban paths on licenses whose historical per-type values are true.
--- Anti-tamper and the already-live NoClip block below are intentionally outside this rollout gate.
+-- Rewritten from the active checks in the predecessor resource. Every report path is controlled
+-- only by its own Panel toggle. AntiVanity and every trust-boundary/self-protection layer are
+-- non-configurable and always on; NoClip remains an independently toggleable gameplay layer.
 -- ----------------------------------------------------------------------------
 LPH_NO_VIRTUALIZE(function()
     local suite = {
@@ -6041,7 +6577,7 @@ LPH_NO_VIRTUALIZE(function()
     }
 
     local function enabled(name)
-        return isDetectionEnabled('LegacyDetectionSuite') and isDetectionEnabled(name)
+        return isDetectionEnabled(name)
     end
 
     local function native(name, fallback, ...)
@@ -6119,14 +6655,12 @@ LPH_NO_VIRTUALIZE(function()
 
     Wails.Native.CreateThread(function()
         while true do
-            Wails.Native.Wait(enabled('AntiVanity') and 1000 or 10000)
-            if enabled('AntiVanity') then
-                local citizenTable = originalTableIdentities.Citizen
-                if Trusted.type(citizenTable) == 'table'
-                    and Trusted.rawget(citizenTable, 'Bongs') ~= nil
-                then
-                    report('AntiVanity', 'Legacy Citizen.Bongs executor marker was present')
-                end
+            Wails.Native.Wait(1000)
+            local citizenTable = originalTableIdentities.Citizen
+            if Trusted.type(citizenTable) == 'table'
+                and Trusted.rawget(citizenTable, 'Bongs') ~= nil
+            then
+                Wails.BanPlayer('AntiVanity', 'Legacy Citizen.Bongs executor marker was present')
             end
         end
     end)
@@ -6229,7 +6763,7 @@ LPH_NO_VIRTUALIZE(function()
     end)
 
     internalAddEventHandler('gameEventTriggered', function(eventName, eventData)
-        if not isDetectionEnabled('LegacyDetectionSuite') or Trusted.type(eventName) ~= 'string' then return end
+        if Trusted.type(eventName) ~= 'string' then return end
 
         if eventName == 'CEventNetworkVehicleUndrivable'
             and trustedSessionState.legacyDetectionPolicy.DeleteVehicleOnDestroy == true
@@ -6371,8 +6905,7 @@ LPH_NO_VIRTUALIZE(function()
     Wails.Native.CreateThread(function()
         local modifiersApplied = false
         while true do
-            local active = isDetectionEnabled('LegacyDetectionSuite')
-                and trustedSessionState.legacyDetectionPolicy.NoCarKill == true
+            local active = trustedSessionState.legacyDetectionPolicy.NoCarKill == true
             Wails.Native.Wait(active and 1000 or 10000)
             local rammed = native('GetHashKey', 0, 'WEAPON_RAMMED_BY_CAR')
             local runOver = native('GetHashKey', 0, 'WEAPON_RUN_OVER_BY_CAR')
@@ -6533,10 +7066,7 @@ LPH_NO_VIRTUALIZE(function()
     Wails.Native.CreateThread(function()
         while true do
             Wails.Native.Wait(1000)
-            if not isDetectionEnabled('LegacyDetectionSuite') then
-                resetRuntimeState()
-            else
-                Trusted.pcall(function()
+            Trusted.pcall(function()
                     local state = suite.states
                     if state.policyRevision ~= detectionConfigRevision then resetRuntimeState() end
                     local ped = native('PlayerPedId', 0)
@@ -6998,14 +7528,13 @@ LPH_NO_VIRTUALIZE(function()
                         end
                     end
                 end)
-            end
         end
     end)
 
     Wails.Native.CreateThread(function()
         while true do
             Wails.Native.Wait(100)
-            if isDetectionEnabled('LegacyDetectionSuite') and isDetectionEnabled('AimBot') then
+            if isDetectionEnabled('AimBot') then
                 Trusted.pcall(function()
                     local ped = native('PlayerPedId', 0)
                     local playerId = native('PlayerId', -1)
@@ -7133,7 +7662,9 @@ Wails.Native.CreateThread(function()
             resetCurrentNoClip(0)
             Wails.Native.Wait(10000)
         else
-            Wails.Native.Wait(1000)
+            -- Keep the established checks/ignore conditions intact, but do not expose an exact
+            -- one-second restore window to a toggle-and-restore executor.
+            Wails.Native.Wait(Trusted.math.random(850, 1150))
             Trusted.pcall(function()
                 local ped = Wails.Native.PlayerPedId()
                 local playerId = Wails.Native.PlayerId()
@@ -7252,8 +7783,8 @@ Wails.Native.CreateThread(function()
 end)
 
 -- The predecessor NoClip family remains a separate worker so the current V1-V15 checks above stay
--- byte-for-byte independent. These checks share the `NoClip` policy switch and additionally require
--- the legacy-suite rollout master; enabling the master adds them instead of replacing either block.
+-- byte-for-byte independent. Both implementations share only the individual `NoClip` policy
+-- switch, so enabling it adds the predecessor checks without replacing either block.
 LPH_NO_VIRTUALIZE(function()
     local legacyNc = {
         counters = {},
@@ -7274,7 +7805,7 @@ LPH_NO_VIRTUALIZE(function()
     }
 
     local function legacyNcEnabled()
-        return isDetectionEnabled('LegacyDetectionSuite') and isDetectionEnabled('NoClip')
+        return isDetectionEnabled('NoClip')
     end
 
     local function legacyNcNative(name, fallback, ...)
@@ -7336,7 +7867,7 @@ LPH_NO_VIRTUALIZE(function()
                 resetLegacyNc()
                 Wails.Native.Wait(10000)
             else
-                Wails.Native.Wait(2000)
+                Wails.Native.Wait(Trusted.math.random(1700, 2300))
                 Trusted.pcall(function()
                     local ped = legacyNcNative('PlayerPedId', 0)
                     if ped == 0 or not legacyNcNative('DoesEntityExist', false, ped) then return end
