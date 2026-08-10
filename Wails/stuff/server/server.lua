@@ -1337,8 +1337,13 @@ function WailsSessionSecurityPrivate.commitPolicySnapshot(snapshot, broadcast)
     if type(snapshot) ~= 'table' then return false end
     local previousConfig = detectionConfig
     local previousConfigRevision = WailsSessionSecurityPrivate.detectionConfigRevision
+    -- Evidence is temporarily hard-disabled at the resource boundary. The Panel value is still
+    -- parsed as part of the signed policy envelope for compatibility, but it must not be able to
+    -- re-enable capture or put a gameplay ban back onto the evidence-await path. Re-enabling this
+    -- feature later is an explicit source change, not a Panel toggle.
+    local effectiveGameplayProofEnabled = false
     local disablePendingEvidence = gameplayProofEnabled
-        and snapshot.gameplayProofEnabled == false
+        and not effectiveGameplayProofEnabled
 
     if broadcast then
         WailsSessionSecurityPrivate.recordDetectionConfigSnapshot(
@@ -1349,7 +1354,7 @@ function WailsSessionSecurityPrivate.commitPolicySnapshot(snapshot, broadcast)
     detectionConfig = snapshot.configuration
     WailsSessionSecurityPrivate.legacyDetectionPolicy = snapshot.legacyDetectionPolicy
     Wails.RuntimeSettings = snapshot.runtimeSettings
-    gameplayProofEnabled = snapshot.gameplayProofEnabled
+    gameplayProofEnabled = effectiveGameplayProofEnabled
     WailsSessionSecurityPrivate.controlPlanePolicyRevision = snapshot.policyRevision
 
     if not broadcast then return true end

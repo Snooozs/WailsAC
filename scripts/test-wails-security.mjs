@@ -718,7 +718,11 @@ assert.match(
 );
 assert.match(policyValidationBlock, /detectionConfig = snapshot\.configuration/);
 assert.match(policyValidationBlock, /Wails\.RuntimeSettings = snapshot\.runtimeSettings/);
-assert.match(policyValidationBlock, /gameplayProofEnabled = snapshot\.gameplayProofEnabled/);
+assert.match(
+  policyValidationBlock,
+  /local effectiveGameplayProofEnabled = false[\s\S]*gameplayProofEnabled = effectiveGameplayProofEnabled/,
+  "evidence must remain hard-disabled even if a signed Panel policy requests it",
+);
 assert.match(
   policyValidationBlock,
   /controlPlanePolicyRevision = snapshot\.policyRevision/,
