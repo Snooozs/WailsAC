@@ -702,7 +702,9 @@ adminRouter.get("/admin/licenses", async (_req, res) => {
   });
   res.json(
     licenses.map((license) => ({
-      ...serializeLicense(license, { includeLicenseKey: true }),
+      ...serializeLicense(license, {
+        includeLicenseKey: true,
+      }),
       serverInfo: license.serverInfo ? serializeServerInfo(license.serverInfo) : null,
     }))
   );

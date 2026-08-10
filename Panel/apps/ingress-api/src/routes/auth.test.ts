@@ -156,7 +156,6 @@ describe("HTTP installation authentication", () => {
       where: expect.objectContaining({
         installationKeyId: null,
         installationPublicKey: null,
-        installationRotationPending: false,
       }),
       data: expect.objectContaining({
         installationKeyId: keyId,

@@ -142,7 +142,6 @@ const RUNTIME_SETTING_KEYS = new Set([
 ]);
 const ROLLING_RUNTIME_SETTING_KEYS = new Set([
     ...RUNTIME_SETTING_KEYS,
-    'SecurityCoverageAcknowledgedFingerprint',
     'DisableBypassesForAdmins',
 ]);
 
@@ -165,10 +164,6 @@ function validRuntimeSettings(value) {
         && value.IgnoredScripts.length <= 256
         && value.IgnoredScripts.every((entry) =>
             typeof entry === 'string' && entry.length >= 1 && entry.length <= 128)
-        && (value.SecurityCoverageAcknowledgedFingerprint === undefined
-            || (typeof value.SecurityCoverageAcknowledgedFingerprint === 'string'
-                && (value.SecurityCoverageAcknowledgedFingerprint.length === 0
-                    || /^[0-9a-f]{64}$/.test(value.SecurityCoverageAcknowledgedFingerprint))))
         && (value.DisableBypassesForAdmins === undefined
             || typeof value.DisableBypassesForAdmins === 'boolean');
 }

@@ -172,13 +172,8 @@ authRouter.post("/auth/challenge", preparseRateLimit, authJson, async (req, res)
   const mode = resolveInstallationEnrollmentMode(
     resolved.license,
     identity.keyId,
-    identity.publicKey,
-    new Date()
+    identity.publicKey
   );
-  if (!mode.ok) {
-    const status = mode.error === "installation_key_rotation_required" ? 409 : 403;
-    return res.status(status).json({ error: mode.error });
-  }
 
   const challenge = randomBytes(32).toString("hex");
   const record: ChallengeRecord = {
@@ -308,7 +303,6 @@ authRouter.post("/auth", preparseRateLimit, authJson, async (req, res) => {
         id: resolved.license.id,
         installationKeyId: null,
         installationPublicKey: null,
-        installationRotationPending: false,
       },
       data: {
         installationKeyId: identity.keyId,
@@ -325,9 +319,7 @@ authRouter.post("/auth", preparseRateLimit, authJson, async (req, res) => {
     const update = await db.license.updateMany({
       where: {
         id: resolved.license.id,
-        installationKeyId: challenge.previousKeyId,
-        installationRotationPending: true,
-        installationEnrollmentExpiresAt: { gt: now },
+        ...(challenge.previousKeyId ? { installationKeyId: challenge.previousKeyId } : {}),
       },
       data: {
         installationKeyId: identity.keyId,

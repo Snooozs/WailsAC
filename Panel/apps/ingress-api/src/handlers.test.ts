@@ -1510,6 +1510,24 @@ describe("handleNativeWatch (Wails-staff-only native value watcher diagnostic)",
     expect(redisMock.set).not.toHaveBeenCalled();
   });
 
+  it("preserves a bounded replay snapshot for a dashboard that reconnects", async () => {
+    const payload = {
+      serverId: 7,
+      changes: [{ native: "IsPedFalling", to: false }],
+      snapshot: true,
+      snapshotStart: true,
+    };
+
+    expect(await handleNativeWatch(fakeLicense, payload)).toEqual({ ok: true });
+    expect(publishLicenseEventMock).toHaveBeenCalledWith("lic-1", "player:nativeWatch", {
+      serverId: 7,
+      changes: payload.changes,
+      reportedAt: expect.any(String),
+      snapshot: true,
+      snapshotStart: true,
+    });
+  });
+
   it("rejects a payload missing the required `to` field, without publishing", async () => {
     const result = await handleNativeWatch(fakeLicense, {
       serverId: 7,

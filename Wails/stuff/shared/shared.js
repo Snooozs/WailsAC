@@ -436,10 +436,79 @@ function installRuntimeHooks() {
   const lastObservation = new Map();
   const currentResourceName = typeof GetCurrentResourceName === "function" ? GetCurrentResourceName() : "";
 
-  function validEventName(eventName) {
-    return typeof eventName === "string" && eventName.length >= 1 && eventName.length <= 160
-      && !/[\0\r\n]/.test(eventName);
-  }
+function validEventName(eventName) {
+  return typeof eventName === "string" && eventName.length >= 1 && eventName.length <= 160
+    && !/[\0\r\n]/.test(eventName);
+}
+
+// Match WaveShield's native-route exclusions for FiveM bootstrap and control-plane events. These
+// events must be able to initialize map/session/spawn state before protected business traffic.
+const ignoredEventExact = new Set([
+  "ox_lib:validateCallback",
+  "onResourceStarting",
+  "mumbleDisconnected",
+  "entityDamaged",
+  "onClientResourceStart",
+  "onResourceStop",
+  "gameEventTriggered",
+  "onClientResourceStop",
+  "populationPedCreating",
+  "mumbleConnected",
+  "onServerResourceStart",
+  "onServerResourceStop",
+  "onResourceListRefresh",
+  "playerConnecting",
+  "playerDropped",
+  "playerJoining",
+  "rconCommand",
+  "weaponDamageEvent",
+  "vehicleComponentControlEvent",
+  "ptFxEvent",
+  "removeAllWeaponsEvent",
+  "removeWeaponEvent",
+  "startProjectileEvent",
+  "giveWeaponEvent",
+  "clearPedTasksEvent",
+  "fireEvent",
+  "respawnPlayerPedEvent",
+  "explosionEvent",
+  "entityCreated",
+  "entityCreating",
+  "entityRemoved",
+  "playerEnteredScope",
+  "playerLeftScope",
+  "hostingSession",
+  "hostedSession",
+  "sessionHostResult",
+  "getMapDirectives",
+  "playerSpawned",
+  "onClientMapStart",
+  "onClientMapStop",
+  "onClientGameTypeStart",
+  "onClientGameTypeStop",
+  "onMapStart",
+  "onMapStop",
+  "onGameTypeStart",
+  "onGameTypeStop",
+  "CEvent",
+]);
+const ignoredEventPrefixes = [
+  "__cfx_export_Wails_",
+  "__cfx_export_WaveShield_",
+  "__cfx_internal:",
+  "__cfx_nui:",
+  "txaLogger:",
+  "txsv:",
+  "baseevents:",
+  "mapmanager:",
+  "pmc__callback_retval:",
+  "_WS:webrtc:",
+];
+
+function isIgnoredEvent(eventName) {
+  return validEventName(eventName) && (ignoredEventExact.has(eventName)
+    || ignoredEventPrefixes.some((prefix) => eventName.startsWith(prefix)));
+}
 
   function installedRpcName(eventName, args) {
     if (!validEventName(eventName) || !Array.isArray(args)) return null;
@@ -523,7 +592,7 @@ function installRuntimeHooks() {
     const originalAddEventHandler = globalThis.AddEventHandler;
     if (typeof originalAddEventHandler === "function") {
       globalThis.AddEventHandler = function (eventName, callback) {
-        return originalAddEventHandler(eventName, validEventName(eventName)
+        return originalAddEventHandler(eventName, validEventName(eventName) && !isIgnoredEvent(eventName)
           ? guardedHandler(eventName, callback)
           : callback);
       };
@@ -533,7 +602,7 @@ function installRuntimeHooks() {
       const originalRegister = globalThis[registerName];
       if (typeof originalRegister !== "function") continue;
       globalThis[registerName] = function (eventName, callback) {
-        if (!validEventName(eventName)) return originalRegister(eventName, callback);
+        if (!validEventName(eventName) || isIgnoredEvent(eventName)) return originalRegister(eventName, callback);
         networkEvents.add(eventName);
         const registration = originalRegister(eventName);
         if (typeof callback === "function" && typeof originalAddEventHandler === "function") {
@@ -546,7 +615,7 @@ function installRuntimeHooks() {
     const originalOnNet = globalThis.onNet;
     if (typeof originalOnNet === "function") {
       globalThis.onNet = function (eventName, callback) {
-        if (!validEventName(eventName)) return originalOnNet(eventName, callback);
+        if (!validEventName(eventName) || isIgnoredEvent(eventName)) return originalOnNet(eventName, callback);
         networkEvents.add(eventName);
         return originalOnNet(eventName, guardedHandler(eventName, callback));
       };
@@ -554,9 +623,6 @@ function installRuntimeHooks() {
   } else {
     const clientNetworkEvents = new Set();
     const localEventDispatchActive = new Set();
-    const internalLocalBridgeActive = new Set();
-    const internalServerBridgeActive = new Set();
-    const internalLatentServerBridgeActive = new Set();
 
     function managedCallerInfo() {
       if (!currentResourceName) return null;
@@ -583,6 +649,14 @@ function installRuntimeHooks() {
       return null;
     }
 
+    function trustedCfxExportLookup(eventName) {
+      if (!validEventName(eventName) || !eventName.startsWith("__cfx_export_")) return false;
+      let stack = "";
+      try { stack = String(new trustedError().stack || "").replaceAll("\\", "/"); } catch (_) { return false; }
+      // FiveM's V8 export proxy resolves legacy exports through emit() at main.js:588.
+      return /citizen:\/scripting\/v8\/main\.js:588(?::\d+)?\)?(?:\s|$)/.test(stack);
+    }
+
     function authoritativeServerCallback() {
       if (Number(globalThis.source) !== 65535 || typeof GetInvokingResource !== "function") return false;
       try {
@@ -606,7 +680,7 @@ function installRuntimeHooks() {
     const originalClientAddEventHandler = globalThis.AddEventHandler;
     if (typeof originalClientAddEventHandler === "function") {
       globalThis.AddEventHandler = function (eventName, callback) {
-        return originalClientAddEventHandler(eventName, validEventName(eventName)
+        return originalClientAddEventHandler(eventName, validEventName(eventName) && !isIgnoredEvent(eventName)
           ? guardedClientHandler(eventName, callback)
           : callback);
       };
@@ -615,7 +689,9 @@ function installRuntimeHooks() {
     const originalClientRegisterNetEvent = globalThis.RegisterNetEvent;
     if (typeof originalClientRegisterNetEvent === "function") {
       globalThis.RegisterNetEvent = function (eventName, callback) {
-        if (!validEventName(eventName)) return originalClientRegisterNetEvent(eventName, callback);
+        if (!validEventName(eventName) || isIgnoredEvent(eventName)) {
+          return originalClientRegisterNetEvent(eventName, callback);
+        }
         clientNetworkEvents.add(eventName);
         const registration = originalClientRegisterNetEvent(eventName);
         if (typeof callback === "function" && typeof originalClientAddEventHandler === "function") {
@@ -628,22 +704,9 @@ function installRuntimeHooks() {
     const originalClientOnNet = globalThis.onNet;
     if (typeof originalClientOnNet === "function") {
       globalThis.onNet = function (eventName, callback) {
-        if (!validEventName(eventName)) return originalClientOnNet(eventName, callback);
+        if (!validEventName(eventName) || isIgnoredEvent(eventName)) return originalClientOnNet(eventName, callback);
         clientNetworkEvents.add(eventName);
         return originalClientOnNet(eventName, guardedClientHandler(eventName, callback));
-      };
-    }
-
-    for (const [internalName, activeEvents] of [
-      ["TriggerEventInternal", internalLocalBridgeActive],
-      ["TriggerServerEventInternal", internalServerBridgeActive],
-      ["TriggerLatentServerEventInternal", internalLatentServerBridgeActive],
-    ]) {
-      const originalInternal = globalThis[internalName];
-      if (typeof originalInternal !== "function") continue;
-      globalThis[internalName] = function (eventName, ...args) {
-        if (!activeEvents.has(eventName)) return undefined;
-        return originalInternal(eventName, ...args);
       };
     }
 
@@ -651,70 +714,85 @@ function installRuntimeHooks() {
       const originalLocalTrigger = globalThis[localTriggerName];
       if (typeof originalLocalTrigger !== "function") continue;
       globalThis[localTriggerName] = function (eventName, ...args) {
-        if (!validEventName(eventName) || !managedCallerInfo()) return undefined;
+        if (!validEventName(eventName)) return undefined;
+        if (isIgnoredEvent(eventName)) return originalLocalTrigger(eventName, ...args);
+        if (!managedCallerInfo() && !trustedCfxExportLookup(eventName)) return undefined;
         const nestedDispatch = localEventDispatchActive.has(eventName);
-        const nestedBridge = internalLocalBridgeActive.has(eventName);
         if (clientNetworkEvents.has(eventName)) localEventDispatchActive.add(eventName);
-        internalLocalBridgeActive.add(eventName);
         try {
           return originalLocalTrigger(eventName, ...args);
         } finally {
           if (!nestedDispatch) localEventDispatchActive.delete(eventName);
-          if (!nestedBridge) internalLocalBridgeActive.delete(eventName);
         }
       };
     }
 
     let installedEventAuthorizer = null;
+    const installedEventAuthorizerProbeRetryMs = 250;
+    let nextInstalledEventAuthorizerProbeAt = 0;
 
     function acquireInstalledEventAuthorizer() {
       if (typeof installedEventAuthorizer === "function") return installedEventAuthorizer;
+      // Wails can be earlier in server.cfg yet still be loading its client export while a
+      // managed framework fires its first callback. Do not let every queued event hammer the
+      // export; a bounded 250ms retry is sufficient for resource bootstrap.
+      const now = installedEventNow();
+      if (Number.isFinite(now) && now < nextInstalledEventAuthorizerProbeAt) return null;
+      if (Number.isFinite(now)) nextInstalledEventAuthorizerProbeAt = now + installedEventAuthorizerProbeRetryMs;
       try {
         const wailsExports = globalThis.exports && globalThis.exports.Wails;
         const authorizer = wailsExports
           && typeof wailsExports.RegisterInstalledEventBridge === "function"
           && wailsExports.RegisterInstalledEventBridge("js");
-        if (typeof authorizer === "function") installedEventAuthorizer = authorizer;
+        if (typeof authorizer === "function") {
+          installedEventAuthorizer = authorizer;
+          nextInstalledEventAuthorizerProbeAt = 0;
+        }
       } catch (_) {}
       return installedEventAuthorizer;
     }
 
-    function authorizeInstalledServerEvent(eventName, args) {
+    function installedEventNow() {
+      try {
+        return typeof GetGameTimer === "function" ? GetGameTimer() : Date.now();
+      } catch (_) {
+        return null;
+      }
+    }
+
+    function authorizeInstalledServerEvent(eventName, args, caller = managedCallerInfo()) {
       if (!validEventName(eventName)) return false;
       const rpcName = installedRpcName(eventName, args);
       if (rpcName === false) return false;
-      const caller = managedCallerInfo();
       if (!caller) return false;
       const authorizer = acquireInstalledEventAuthorizer();
-      if (typeof authorizer !== "function") return false;
-      try { return authorizer(eventName, caller.file, caller.line, rpcName || "") === true; } catch (_) { return false; }
+      // The Wails export may not exist for the first few client frames. This is an expected
+      // bootstrap state for a validated managed call, not a policy denial.
+      if (typeof authorizer !== "function") return "pending";
+      try { return authorizer(eventName, caller.file, caller.line, rpcName || ""); } catch (_) { return false; }
     }
 
     for (const triggerName of ["emitNet", "TriggerServerEvent"]) {
       const originalTrigger = globalThis[triggerName];
       if (typeof originalTrigger !== "function") continue;
       globalThis[triggerName] = function (eventName, ...args) {
-        if (!authorizeInstalledServerEvent(eventName, args)) return undefined;
-        const nestedBridge = internalServerBridgeActive.has(eventName);
-        internalServerBridgeActive.add(eventName);
-        try {
-          return originalTrigger(eventName, ...args);
-        } finally {
-          if (!nestedBridge) internalServerBridgeActive.delete(eventName);
-        }
+        if (isIgnoredEvent(eventName)) return originalTrigger(eventName, ...args);
+        const caller = managedCallerInfo();
+        const authorization = authorizeInstalledServerEvent(eventName, args, caller);
+        if (authorization === true || authorization === "pending") return originalTrigger(eventName, ...args);
+        return undefined;
       };
     }
     const originalLatentTrigger = globalThis.TriggerLatentServerEvent;
     if (typeof originalLatentTrigger === "function") {
       globalThis.TriggerLatentServerEvent = function (eventName, bps, ...args) {
-        if (!authorizeInstalledServerEvent(eventName, args)) return undefined;
-        const nestedBridge = internalLatentServerBridgeActive.has(eventName);
-        internalLatentServerBridgeActive.add(eventName);
-        try {
+        if (isIgnoredEvent(eventName)) return originalLatentTrigger(eventName, bps, ...args);
+        const caller = managedCallerInfo();
+        const authorization = authorizeInstalledServerEvent(eventName, args, caller);
+        if (authorization === true || authorization === "pending") {
           return originalLatentTrigger(eventName, bps, ...args);
-        } finally {
-          if (!nestedBridge) internalLatentServerBridgeActive.delete(eventName);
         }
+        return undefined;
       };
     }
   }

@@ -50,11 +50,6 @@ export function serializeLicense(
     licenseKey: options.includeLicenseKey ? license.licenseKey : "[redacted]",
     serverName: license.serverName,
     serverIp: license.serverIp,
-    installationKeyId: license.installationKeyId,
-    installationEnrolledAt: license.installationEnrolledAt?.toISOString() ?? null,
-    installationEnrollmentExpiresAt:
-      license.installationEnrollmentExpiresAt?.toISOString() ?? null,
-    installationRotationPending: license.installationRotationPending,
     bannerUrl: license.bannerUrl,
     appealDiscordUrl: license.appealDiscordUrl,
     licenseType: license.licenseType,

@@ -16,10 +16,6 @@ export type License = {
   licenseKey: string;
   serverName: string;
   serverIp: string | null;
-  installationKeyId: string | null;
-  installationEnrolledAt: string | null;
-  installationEnrollmentExpiresAt: string | null;
-  installationRotationPending: boolean;
   bannerUrl: string | null;
   appealDiscordUrl: string | null;
   licenseType: LicenseType;
@@ -548,14 +544,14 @@ export const BETA_DETECTION_TYPES = new Set<string>([
 ]);
 
 export const DEFAULT_LICENSE_CONFIGURATION: Readonly<LicenseConfiguration> = Object.freeze({
-  Teleport: true,
+  Teleport: false,
   NoClip: true,
-  SpeedHack: true,
-  Invisible: true,
+  SpeedHack: false,
+  Invisible: false,
   GiveWeapon: true,
-  InfiniteAmmo: true,
+  InfiniteAmmo: false,
   AimBot: true,
-  ExplosiveBullets: true,
+  ExplosiveBullets: false,
   SpawnVehicle: true,
   SpawnPed: true,
   SpawnObject: true,
@@ -663,7 +659,6 @@ export type RuntimeLicenseSettings = {
   StopServerWhenDetected: boolean;
   CommandPrefix: string;
   IgnoredScripts: string[];
-  SecurityCoverageAcknowledgedFingerprint: string;
 };
 
 /** One indivisible, versioned runtime-policy snapshot. Partial updates are deliberately not part
@@ -694,7 +689,6 @@ export const RUNTIME_LICENSE_SETTINGS_DEFAULTS: Readonly<RuntimeLicenseSettings>
   StopServerWhenDetected: false,
   CommandPrefix: "!",
   IgnoredScripts: [],
-  SecurityCoverageAcknowledgedFingerprint: "",
 });
 
 /** Converts untrusted Prisma JSON into the bounded runtime contract. This is the only path used
@@ -721,10 +715,9 @@ export function toRuntimeLicenseSettings(settings: unknown): RuntimeLicenseSetti
     }
     if (typeof defaultValue === "string") {
       if (typeof value !== "string") continue;
-      const maxLength = key === "BanMessage" ? 512
-        : key === "SecurityCoverageAcknowledgedFingerprint" ? 64 : 16;
+      const maxLength = key === "BanMessage" ? 512 : 16;
       const bounded = value.trim().slice(0, maxLength);
-      if (bounded || key === "SecurityCoverageAcknowledgedFingerprint") result[key] = bounded;
+      if (bounded) result[key] = bounded;
       continue;
     }
     if (Array.isArray(defaultValue) && Array.isArray(value)) {

@@ -1103,6 +1103,8 @@ const nativeWatchChangeSchema = z.object({
 const nativeWatchSchema = z.object({
   serverId: z.number().int().min(1).max(65_535),
   changes: z.array(nativeWatchChangeSchema).max(50),
+  snapshot: z.boolean().optional(),
+  snapshotStart: z.boolean().optional(),
 }).strict();
 
 /**
@@ -1116,11 +1118,13 @@ const nativeWatchSchema = z.object({
 export async function handleNativeWatch(license: License, payload: unknown): Promise<HandlerResult> {
   const parsed = nativeWatchSchema.safeParse(payload);
   if (!parsed.success) return { ok: false, error: "invalid_body" };
+  const snapshot = parsed.data.snapshot === true;
 
   publishLicenseEvent(license.id, "player:nativeWatch", {
     serverId: parsed.data.serverId,
     changes: parsed.data.changes,
     reportedAt: new Date().toISOString(),
+    ...(snapshot ? { snapshot: true, snapshotStart: parsed.data.snapshotStart === true } : {}),
   });
   return { ok: true };
 }

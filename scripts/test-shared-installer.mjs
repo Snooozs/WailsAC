@@ -27,15 +27,24 @@ assert.match(sharedLua, /networkEvents\[eventName\] == true/);
 assert.match(sharedLua, /clientNetworkEvents\[eventName\] == true/);
 assert.match(sharedLua, /originalRawget\(_G, 'source'\) ~= 65535/);
 assert.match(sharedLua, /localEventDispatchActive\[eventName\] = true/);
-assert.match(sharedLua, /internalLocalBridgeActive\[eventName\] ~= true/);
-assert.match(sharedLua, /internalServerBridgeActive\[eventName\] ~= true/);
-assert.match(sharedLua, /internalLatentServerBridgeActive\[eventName\] ~= true/);
+assert.doesNotMatch(sharedLua, /^\s*Trigger(?:LatentServer|Server)?EventInternal\s*=/m);
+assert.doesNotMatch(sharedLua, /pendingInstalledServerEvents/);
+assert.match(sharedLua, /allowed or state == 'pending'.*dispatchInstalledServerEvent/);
 assert.match(sharedJs, /Number\(globalThis\.source\) !== 65535/);
 assert.match(sharedJs, /clientNetworkEvents\.has\(eventName\)/);
 assert.match(sharedJs, /localEventDispatchActive\.add\(eventName\)/);
-assert.match(sharedJs, /\["TriggerEventInternal", internalLocalBridgeActive\]/);
-assert.match(sharedJs, /\["TriggerServerEventInternal", internalServerBridgeActive\]/);
-assert.match(sharedJs, /\["TriggerLatentServerEventInternal", internalLatentServerBridgeActive\]/);
+assert.doesNotMatch(sharedJs, /globalThis\[internalName\]\s*=/);
+assert.doesNotMatch(sharedJs, /pendingInstalledServerEvents/);
+assert.match(sharedJs, /authorization === true \|\| authorization === "pending".*originalTrigger/);
+for (const bootstrapEvent of ["hostingSession", "hostedSession", "sessionHostResult", "getMapDirectives", "playerSpawned", "onClientMapStart"]) {
+  assert.ok(sharedLua.includes(`['${bootstrapEvent}'] = true`), `${bootstrapEvent} must bypass Lua trigger protection`);
+  assert.ok(sharedJs.includes(`"${bootstrapEvent}"`), `${bootstrapEvent} must bypass JS trigger protection`);
+}
+for (const bootstrapPrefix of ["__cfx_internal:", "baseevents:", "mapmanager:"]) {
+  assert.ok(sharedLua.includes(`'${bootstrapPrefix}'`), `${bootstrapPrefix} must bypass Lua trigger protection`);
+  assert.ok(sharedJs.includes(`"${bootstrapPrefix}"`), `${bootstrapPrefix} must bypass JS trigger protection`);
+}
+assert.match(clientLua, /return 'pending'/);
 assert.doesNotMatch(sharedLua, /GrantPlayerAction/);
 assert.doesNotMatch(sharedJs, /GrantPlayerAction/);
 
@@ -86,6 +95,9 @@ const luaClientGateResults = runLuaVector(`
   function TriggerLatentServerEvent(eventName, bps, value)
     return TriggerLatentServerEventInternal(eventName, value, 1, bps)
   end
+  local rawTriggerEventInternal = TriggerEventInternal
+  local rawTriggerServerEventInternal = TriggerServerEventInternal
+  local rawTriggerLatentServerEventInternal = TriggerLatentServerEventInternal
   exports = { Wails = {} }
   function exports.Wails:RegisterInstalledEventBridge(runtimeKind)
     assert(runtimeKind == 'lua')
@@ -117,17 +129,146 @@ const luaClientGateResults = runLuaVector(`
   TriggerEventInternal('server:update', 6)
   TriggerEventInternal('local:only', 6)
   TriggerServerEventInternal('inventory:internal', 10)
-  return #sent, #intents, sent[1], sent[2], intents[1], intents[2], netCallbackCalls, localCallbackCalls
-`, 8);
+  return #sent, #intents, sent[1], sent[2], sent[3], intents[1], intents[2], netCallbackCalls, localCallbackCalls,
+    TriggerEventInternal == rawTriggerEventInternal and TriggerServerEventInternal == rawTriggerServerEventInternal
+      and TriggerLatentServerEventInternal == rawTriggerLatentServerEventInternal and 'preserved' or 'replaced'
+`, 10);
 assert.deepEqual(luaClientGateResults, [
-  2,
+  3,
   2,
   "inventory:take:7",
   "esx:triggerServerCallback:inventory:get",
+  "inventory:internal:10",
   "inventory:take|",
   "esx:triggerServerCallback|inventory:get",
   2,
+  2,
+  "preserved",
+]);
+
+const luaBootstrapBypassResults = runLuaVector(`
+  local callbacks, sent = {}, {}
+  local callbackCalls, bridgeCalls = 0, 0
+  local mapDirectiveCalls = 0
+  local exportCall = false
+  function IsDuplicityVersion() return false end
+  function GetCurrentResourceName() return 'managed_resource' end
+  function GetInvokingResource() return nil end
+  function AddEventHandler(eventName, callback)
+    callbacks[eventName] = callbacks[eventName] or {}
+    callbacks[eventName][#callbacks[eventName] + 1] = callback
+  end
+  function RegisterNetEvent(eventName, callback)
+    if type(callback) == 'function' then AddEventHandler(eventName, callback) end
+    return true
+  end
+  function TriggerEventInternal(eventName, ...)
+    for _, callback in ipairs(callbacks[eventName] or {}) do callback(...) end
+  end
+  function TriggerEvent(eventName, ...) return TriggerEventInternal(eventName, ...) end
+  function TriggerServerEventInternal(eventName, value) sent[#sent + 1] = eventName .. ':' .. tostring(value) end
+  function TriggerServerEvent(eventName, value) return TriggerServerEventInternal(eventName, value) end
+  exports = { Wails = {} }
+  function exports.Wails:RegisterInstalledEventBridge()
+    bridgeCalls = bridgeCalls + 1
+    return function() return false end
+  end
+  function exports.Wails:ObserveInstalledAction() return true end
+  ${sharedLua}
+  AddEventHandler('onClientMapStart', function() callbackCalls = callbackCalls + 1 end)
+  AddEventHandler('getMapDirectives', function(add)
+    add('spawnpoint', function() mapDirectiveCalls = mapDirectiveCalls + 1 end)
+  end)
+  AddEventHandler('__cfx_export_spawnmanager_setAutoSpawn', function(setCB)
+    setCB(function(value) exportCall = value end)
+  end)
+  TriggerEvent('getMapDirectives', function(key, callback)
+    if key == 'spawnpoint' then callback() end
+  end)
+  TriggerEvent('onClientMapStart')
+  TriggerServerEvent('mapmanager:changeGameType', 11)
+  local schedulerLookup = assert(load(string.rep(string.char(10), 706) .. [[return function(eventName, cb)
+  TriggerEvent(eventName, cb)
+end]], '@citizen:/scripting/lua/scheduler.lua'))()
+  local resolvedExport = nil
+  schedulerLookup('__cfx_export_spawnmanager_setAutoSpawn', function(fn) resolvedExport = fn end)
+  if resolvedExport then resolvedExport(true) end
+  return callbackCalls, mapDirectiveCalls, #sent, sent[1], bridgeCalls,
+    exportCall and 'export-resolved' or 'export-missing'
+`, 6);
+assert.deepEqual(luaBootstrapBypassResults, [
   1,
+  1,
+  1,
+  "mapmanager:changeGameType:11",
+  0,
+  "export-resolved",
+]);
+
+const luaPendingSessionResults = runLuaVector(`
+  local sent, bridgeCalls = {}, 0
+  local ready = false
+  function IsDuplicityVersion() return false end
+  function GetCurrentResourceName() return 'managed_resource' end
+  function GetGameTimer() return 1000 end
+  function GetInvokingResource() return nil end
+  function TriggerServerEventInternal(eventName, value) sent[#sent + 1] = eventName .. ':' .. tostring(value) end
+  function TriggerServerEvent(eventName, value) return TriggerServerEventInternal(eventName, value) end
+  exports = { Wails = {} }
+  function exports.Wails:RegisterInstalledEventBridge(runtimeKind)
+    assert(runtimeKind == 'lua')
+    return function()
+      bridgeCalls = bridgeCalls + 1
+      return ready and true or 'pending'
+    end
+  end
+  function exports.Wails:ObserveInstalledAction() return true end
+  ${sharedLua}
+  local managedCall = assert(load("return function() TriggerServerEvent('inventory:take', 7) end", '@managed_resource/client.lua'))()
+  managedCall()
+  local before = #sent
+  ready = true
+  managedCall()
+  return before, #sent, bridgeCalls, sent[1], sent[2]
+`, 5);
+assert.deepEqual(luaPendingSessionResults, [
+  1,
+  2,
+  2,
+  "inventory:take:7",
+  "inventory:take:7",
+]);
+
+const luaLateBridgeResults = runLuaVector(`
+  local sent, now = {}, 1000
+  local bridgeAvailable = false
+  function IsDuplicityVersion() return false end
+  function GetCurrentResourceName() return 'managed_resource' end
+  function GetGameTimer() return now end
+  function GetInvokingResource() return nil end
+  function TriggerServerEventInternal(eventName, value) sent[#sent + 1] = eventName .. ':' .. tostring(value) end
+  function TriggerServerEvent(eventName, value) return TriggerServerEventInternal(eventName, value) end
+  exports = { Wails = {} }
+  function exports.Wails:RegisterInstalledEventBridge(runtimeKind)
+    if not bridgeAvailable then return nil end
+    assert(runtimeKind == 'lua')
+    return function() return true end
+  end
+  function exports.Wails:ObserveInstalledAction() return true end
+  ${sharedLua}
+  local managedCall = assert(load("return function() TriggerServerEvent('inventory:late-bridge', 7) end", '@managed_resource/client.lua'))()
+  managedCall()
+  local before = #sent
+  bridgeAvailable = true
+  now = now + 250
+  managedCall()
+  return before, #sent, sent[1], sent[2]
+`, 4);
+assert.deepEqual(luaLateBridgeResults, [
+  1,
+  2,
+  "inventory:late-bridge:7",
+  "inventory:late-bridge:7",
 ]);
 
 const luaServerGateResults = runLuaVector(`
@@ -286,6 +427,8 @@ let clientInvokingResource = null;
 let clientNetCallbackCalls = 0;
 let clientDirectCallbackCalls = 0;
 let clientLocalCallbackCalls = 0;
+let clientBootstrapCallbackCalls = 0;
+let clientExportCall = false;
 const clientEventRuntime = {
   Date,
   Error,
@@ -327,8 +470,27 @@ const clientEventRuntime = {
 };
 clientEventRuntime.globalThis = clientEventRuntime;
 const rawClientEmit = clientEventRuntime.emit;
+const rawClientTriggerEventInternal = clientEventRuntime.TriggerEventInternal;
+const rawClientTriggerServerEventInternal = clientEventRuntime.TriggerServerEventInternal;
 const clientEventContext = vm.createContext(clientEventRuntime);
 vm.runInContext(sharedJs, clientEventContext, { filename: sharedJsPath, timeout: 5000 });
+assert.equal(clientEventRuntime.TriggerEventInternal, rawClientTriggerEventInternal,
+  "Wails must preserve FiveM's JS local-event scheduler primitive");
+assert.equal(clientEventRuntime.TriggerServerEventInternal, rawClientTriggerServerEventInternal,
+  "Wails must preserve FiveM's JS network scheduler primitive");
+clientEventRuntime.AddEventHandler("__cfx_export_spawnmanager_setAutoSpawn", (setCB) => {
+  setCB((value) => { clientExportCall = value; });
+});
+vm.runInContext(`
+  let resolvedExport;
+  emit("__cfx_export_spawnmanager_setAutoSpawn", (fn) => { resolvedExport = fn; });
+  if (resolvedExport) resolvedExport(true);
+`, clientEventContext, {
+  filename: "citizen:/scripting/v8/main.js",
+  lineOffset: 585,
+  timeout: 5000,
+});
+assert.equal(clientExportCall, true, "FiveM's V8 export proxy must retain its native emit route");
 vm.runInContext("emitNet('inventory:take', 7)", clientEventContext, {
   filename: "@managed_resource/client.js",
   timeout: 5000,
@@ -353,10 +515,18 @@ clientEventRuntime.Error = class ForgedError {
 };
 clientEventRuntime.emitNet("inventory:executor", 9);
 assert.equal(emittedEvents.length, 2, "an unmanaged JS callsite must fail closed before emitNet");
+clientEventRuntime.emit("onClientMapStart", 1);
+clientEventRuntime.emitNet("mapmanager:changeGameType", 11);
+assert.equal(clientBootstrapCallbackCalls, 0, "bootstrap callback has not been registered yet");
+assert.deepEqual(emittedEvents[2], { eventName: "mapmanager:changeGameType", args: [11] },
+  "FiveM mapmanager traffic must use its native network route");
 clientEventRuntime.onNet("server:update", () => { clientNetCallbackCalls += 1; });
 clientEventRuntime.RegisterNetEvent("server:direct");
 clientEventRuntime.AddEventHandler("server:direct", () => { clientDirectCallbackCalls += 1; });
 clientEventRuntime.AddEventHandler("local:only", () => { clientLocalCallbackCalls += 1; });
+clientEventRuntime.AddEventHandler("onClientMapStart", () => { clientBootstrapCallbackCalls += 1; });
+clientEventRuntime.emit("onClientMapStart", 2);
+assert.equal(clientBootstrapCallbackCalls, 1, "FiveM map bootstrap must bypass the client callsite gate");
 clientEventRuntime.source = 0;
 clientInvokingResource = "managed_resource";
 for (const callback of clientNetHandlers.get("server:update")) callback(1);
@@ -385,14 +555,93 @@ vm.runInContext("emit('local:only', 5)", clientEventContext, {
 });
 assert.equal(clientNetCallbackCalls, 2, "real server and managed local JS calls must reach onNet");
 assert.equal(clientDirectCallbackCalls, 2, "direct JS net registration must use the same compatibility gate");
-assert.equal(clientLocalCallbackCalls, 2, "purely local JS handlers must remain unaffected");
-assert.equal(emittedEvents.length, 2, "direct JS TriggerServerEventInternal must be blocked");
+assert.equal(clientLocalCallbackCalls, 3, "purely local JS scheduler dispatch must remain unaffected");
+assert.deepEqual(emittedEvents[3], { eventName: "inventory:internal", args: [10] },
+  "FiveM's direct JS scheduler primitive must remain untouched");
+
+const pendingEmittedEvents = [];
+let pendingBridgeReady = false;
+const pendingClientRuntime = {
+  Date,
+  Error,
+  Map,
+  GetCurrentResourceName: () => "managed_resource",
+  GetGameTimer: () => 1000,
+  GetInvokingResource: () => null,
+  IsDuplicityVersion: () => false,
+  TriggerServerEventInternal(eventName, ...args) { pendingEmittedEvents.push({ eventName, args }); },
+  emitNet(eventName, ...args) {
+    return pendingClientRuntime.TriggerServerEventInternal(eventName, ...args);
+  },
+  exports: {
+    Wails: {
+      RegisterInstalledEventBridge() {
+        return () => (pendingBridgeReady ? true : "pending");
+      },
+    },
+  },
+  source: 0,
+};
+pendingClientRuntime.globalThis = pendingClientRuntime;
+const pendingClientContext = vm.createContext(pendingClientRuntime);
+vm.runInContext(sharedJs, pendingClientContext, { filename: sharedJsPath, timeout: 5000 });
+vm.runInContext("emitNet('inventory:startup', 9)", pendingClientContext, {
+  filename: "@managed_resource/startup.js",
+  timeout: 5000,
+});
+assert.deepEqual(pendingEmittedEvents, [{ eventName: "inventory:startup", args: [9] }],
+  "a managed startup event must use the original route while protection is pending");
+pendingBridgeReady = true;
+vm.runInContext("emitNet('inventory:ready', 10)", pendingClientContext, {
+  filename: "@managed_resource/startup.js",
+  timeout: 5000,
+});
+assert.deepEqual(pendingEmittedEvents[1], { eventName: "inventory:ready", args: [10] });
+
+const lateBridgeEmittedEvents = [];
+let lateBridgeNow = 1000;
+let lateBridgeAvailable = false;
+const lateBridgeRuntime = {
+  Date,
+  Error,
+  Map,
+  GetCurrentResourceName: () => "managed_resource",
+  GetGameTimer: () => lateBridgeNow,
+  GetInvokingResource: () => null,
+  IsDuplicityVersion: () => false,
+  TriggerServerEventInternal(eventName, ...args) { lateBridgeEmittedEvents.push({ eventName, args }); },
+  emitNet(eventName, ...args) {
+    return lateBridgeRuntime.TriggerServerEventInternal(eventName, ...args);
+  },
+  exports: { Wails: {} },
+  source: 0,
+};
+lateBridgeRuntime.exports.Wails.RegisterInstalledEventBridge = () => (
+  lateBridgeAvailable ? () => true : null
+);
+lateBridgeRuntime.globalThis = lateBridgeRuntime;
+const lateBridgeContext = vm.createContext(lateBridgeRuntime);
+vm.runInContext(sharedJs, lateBridgeContext, { filename: sharedJsPath, timeout: 5000 });
+vm.runInContext("emitNet('inventory:late-bridge', 9)", lateBridgeContext, {
+  filename: "@managed_resource/startup.js",
+  timeout: 5000,
+});
+assert.deepEqual(lateBridgeEmittedEvents, [{ eventName: "inventory:late-bridge", args: [9] }],
+  "a missing Wails bridge must not stall a managed startup event");
+lateBridgeAvailable = true;
+lateBridgeNow += 250;
+vm.runInContext("emitNet('inventory:protected', 10)", lateBridgeContext, {
+  filename: "@managed_resource/startup.js",
+  timeout: 5000,
+});
+assert.deepEqual(lateBridgeEmittedEvents[1], { eventName: "inventory:protected", args: [10] });
 
 const netHandlers = new Map();
 let consumeAllowed = false;
 let consumeCalls = 0;
 let protectedCallbackCalls = 0;
 let protectedRpcCallbackCalls = 0;
+let serverBootstrapCallbackCalls = 0;
 let serverNow = 9000;
 const serverEventRuntime = {
   Buffer,
@@ -445,6 +694,11 @@ serverEventRuntime.onNet("esx:triggerServerCallback", () => { protectedRpcCallba
 serverNow += 1;
 for (const callback of netHandlers.get("esx:triggerServerCallback")) callback("inventory:get", 7);
 assert.equal(protectedRpcCallbackCalls, 1, "a concrete RPC route must retain its callback name");
+const consumeCallsBeforeBootstrap = consumeCalls;
+serverEventRuntime.onNet("mapmanager:roundComplete", () => { serverBootstrapCallbackCalls += 1; });
+for (const callback of netHandlers.get("mapmanager:roundComplete")) callback(7);
+assert.equal(serverBootstrapCallbackCalls, 1, "FiveM map bootstrap handlers must stay on their native route");
+assert.equal(consumeCalls, consumeCallsBeforeBootstrap, "bootstrap handlers must not require a Wails intent");
 serverEventRuntime.source = 0;
 for (const callback of netHandlers.get("inventory:take")) callback(7);
 assert.equal(protectedCallbackCalls, 4, "local server events must remain ungated");
@@ -454,6 +708,8 @@ assert.match(serverLua, /exports\('ObserveInstalledAction'/);
 assert.match(serverLua, /RegisterNetEvent\('wails:installedServerEventIntent'\)/);
 assert.match(serverLua, /exports\('ConsumeInstalledServerEvent'/);
 assert.match(serverLua, /matchesCurrentPublicSession[\s\S]*installedEvent/);
+assert.match(serverLua, /isInstalledEventProtectionReady[\s\S]*clientReadyConfirmed == true/);
+assert.match(serverLua, /if not WailsSessionSecurityPrivate\.isInstalledEventProtectionReady\(targetId\) then return true end/);
 assert.match(serverLua, /installedRpcDestinationVerified/);
 assert.match(serverLua, /intent\.rpcName == rpcName/);
 assert.match(serverLua, /installedActionNativeCategories\[nativeName\]/);

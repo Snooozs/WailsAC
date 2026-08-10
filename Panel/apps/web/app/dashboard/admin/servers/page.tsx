@@ -36,7 +36,13 @@ import { Label } from "@/components/ui/label";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { formatDate } from "@/lib/format";
-import { useAdminLicenses, useDeleteLicense, useModifyLicenseDuration, useResetLicenseIp, useToggleLicenseBan } from "@/lib/queries";
+import {
+  useAdminLicenses,
+  useDeleteLicense,
+  useModifyLicenseDuration,
+  useResetLicenseIp,
+  useToggleLicenseBan,
+} from "@/lib/queries";
 import type { AdminLicense, DurationUnit } from "@/lib/api/client";
 
 const DURATION_LABEL: Record<DurationUnit, string> = {
@@ -246,7 +252,9 @@ export default function AdminServersPage() {
   const { data: licenses, isLoading } = useAdminLicenses();
   const [search, setSearch] = useState("");
   const filtered = (licenses ?? []).filter((license) =>
-    `${license.serverName} ${license.licenseKey} ${license.serverIp ?? ""}`.toLowerCase().includes(search.toLowerCase())
+    `${license.serverName} ${license.licenseKey} ${license.serverIp ?? ""}`
+      .toLowerCase()
+      .includes(search.toLowerCase())
   );
 
   return (

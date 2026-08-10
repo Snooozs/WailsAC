@@ -12,13 +12,13 @@ const server = fs.readFileSync(path.join(root, "Wails", "stuff", "server", "serv
 // Sampling is deliberately bounded, not frame-wide. This frustrates a fixed restore cadence while
 // keeping the established confirmation windows and ignore conditions unchanged.
 assert.match(client, /Trusted\.Citizen\.Wait\(Trusted\.math\.random\(1100, 1400\)\)/);
-assert.match(client, /Wails\.Native\.Wait\(Trusted\.math\.random\(850, 1150\)\)/);
-assert.match(client, /Wails\.Native\.Wait\(Trusted\.math\.random\(1700, 2300\)\)/);
+assert.match(client, /waitForGameplayDetection\(Trusted\.math\.random\(850, 1150\)\)/);
+assert.match(client, /waitForGameplayDetection\(Trusted\.math\.random\(1700, 2300\)\)/);
 assert.match(server, /nextMovementDelayMs = math\.random\(850, 1150\)/);
 assert.match(server, /nextMovementDelayMs = math\.random\(850, 1150\)/g);
 
 // Both NoClip implementations must stay additive and on the same independent gameplay switch.
-assert.match(client, /currentNoClipStrike\('V15'/);
+assert.match(client, /trustedBanPlayer\('NoClip', 'Player tried to use noclip \(V15 \/ Susano\)'\)/);
 assert.match(client, /local function legacyNcEnabled\(\)[\s\S]*isDetectionEnabled\('NoClip'\)/);
 assert.match(server, /'noclip-horizontal', 3, 10000/);
 assert.match(server, /distance > 10 and movementRate > 12 and current\.speed < 1\.5/);

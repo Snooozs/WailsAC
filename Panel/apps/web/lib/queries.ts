@@ -25,25 +25,6 @@ export function useUpdateLicenseSettings(id: string) {
   });
 }
 
-export function useStartInstallationEnrollment(id: string) {
-  const queryClient = useQueryClient();
-  return useMutation({
-    mutationFn: (rotate: boolean) => api.startInstallationEnrollment(id, rotate),
-    onSuccess: (license) => {
-      queryClient.setQueryData(["license", id], license);
-      queryClient.invalidateQueries({ queryKey: ["licenses"] });
-    },
-  });
-}
-
-export function useCancelInstallationEnrollment(id: string) {
-  const queryClient = useQueryClient();
-  return useMutation({
-    mutationFn: () => api.cancelInstallationEnrollment(id),
-    onSuccess: (license) => queryClient.setQueryData(["license", id], license),
-  });
-}
-
 export function useServerInfo(licenseId: string) {
   const liveChannelConnected = useLiveChannelConnected(licenseId);
   return useQuery({

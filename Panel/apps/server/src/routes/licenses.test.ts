@@ -231,7 +231,7 @@ describe("license settings authorization", () => {
     expect(publishDownstreamEventRequiredMock).not.toHaveBeenCalled();
   });
 
-  it("does not expose a manual first-installation enrollment mode", async () => {
+  it("does not expose installation identity control routes", async () => {
     getLicenseForOwnerOrPlatformAdminMock.mockResolvedValue({
       id: "license-1",
       ownerId: "owner-1",
@@ -268,68 +268,16 @@ describe("license settings authorization", () => {
       }
     );
 
-    expect(response.status).toBe(400);
-    await expect(response.json()).resolves.toEqual({ error: "invalid_body" });
-    expect(dbMock.license.update).not.toHaveBeenCalled();
-  });
+    expect(response.status).toBe(404);
 
-  it("requires the explicit rotation mode and preserves the enrolled public identity", async () => {
-    const keyId = "a".repeat(64);
-    const publicKey = "MCowBQYDK2VwAyEA" + "A".repeat(44);
-    getLicenseForOwnerOrPlatformAdminMock.mockResolvedValue({
-      id: "license-1",
-      ownerId: "owner-1",
-      installationKeyId: keyId,
-      installationPublicKey: publicKey,
-    });
-    dbMock.license.update.mockImplementation(async ({ data }: { data: Record<string, unknown> }) =>
-      serializedLicense({
-        installationPublicKey: publicKey,
-        installationKeyId: keyId,
-        installationEnrolledAt: new Date("2026-08-01T12:00:00.000Z"),
-        ...data,
-      })
+    const cancelResponse = await fetch(
+      `http://127.0.0.1:${address.port}/licenses/license-1/installation-enrollment`,
+      { method: "DELETE" }
     );
-    const app = express();
-    app.use(express.json());
-    app.use((req, _res, next) => {
-      req.user = {
-        id: "owner-1",
-        username: "owner",
-        email: "owner@example.test",
-        isAdmin: false,
-      };
-      next();
-    });
-    app.use(licensesRouter);
-    await new Promise<void>((resolve, reject) => {
-      httpServer = app.listen(0, "127.0.0.1", (error?: Error) => {
-        if (error) reject(error);
-        else resolve();
-      });
-    });
-    const address = httpServer!.address();
-    if (!address || typeof address === "string") throw new Error("missing_test_address");
-    const url = `http://127.0.0.1:${address.port}/licenses/license-1/installation-enrollment`;
+    expect(cancelResponse.status).toBe(404);
 
-    const rejected = await fetch(url, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ rotate: false }),
-    });
-    expect(rejected.status).toBe(400);
+    expect(getLicenseForOwnerOrPlatformAdminMock).not.toHaveBeenCalled();
     expect(dbMock.license.update).not.toHaveBeenCalled();
-
-    const accepted = await fetch(url, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ rotate: true }),
-    });
-    expect(accepted.status).toBe(200);
-    const body = await accepted.json() as Record<string, unknown>;
-    expect(body.installationKeyId).toBe(keyId);
-    expect(body.installationRotationPending).toBe(true);
-    expect(body).not.toHaveProperty("installationPublicKey");
   });
 
   it("sets the first server IP without trying to invalidate a nonexistent previous session", async () => {
@@ -621,17 +569,9 @@ describe("license settings authorization", () => {
     expect(publishLicensePolicySnapshotMock).toHaveBeenCalledOnce();
   });
 
-  it("requires the exact current installer coverage fingerprint before a risky rollout", async () => {
-    const fingerprint = "a".repeat(64);
+  it("allows a policy rollout regardless of installer coverage metadata", async () => {
     const configuration = withLicenseConfigurationDefaults({});
     const settings = defaultLicenseSettings();
-    dbMock.serverInfo.findUnique.mockResolvedValue({
-      securityCoverage: {
-        version: 1,
-        fingerprint,
-        requiresAcknowledgement: true,
-      },
-    });
 
     const app = express();
     app.use(express.json());
@@ -655,18 +595,6 @@ describe("license settings authorization", () => {
     if (!address || typeof address === "string") throw new Error("missing_test_address");
     const url = `http://127.0.0.1:${address.port}/licenses/license-1/policy`;
 
-    const rejected = await fetch(url, {
-      method: "PATCH",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ configuration, settings }),
-    });
-    expect(rejected.status).toBe(409);
-    await expect(rejected.json()).resolves.toEqual({
-      error: "security_coverage_acknowledgement_required",
-    });
-    expect(updateLicenseWithPolicyRevisionMock).not.toHaveBeenCalled();
-
-    settings.SecurityCoverageAcknowledgedFingerprint = fingerprint;
     const normalizedSettings = withLicenseSettingsDefaults(settings);
     updateLicenseWithPolicyRevisionMock.mockResolvedValue({
       id: "license-1",

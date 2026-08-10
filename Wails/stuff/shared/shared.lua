@@ -2,20 +2,17 @@ local isServer = IsDuplicityVersion()
 local lastObservation = {}
 
 -- Every managed resource loads this file before its own scripts. Keep the public FiveM event API
--- compatible, but put the actual server callback behind Wails's authenticated per-call intent.
--- A raw executor TriggerServerEvent/TriggerLatentServerEvent therefore reaches the registered net
--- event name, but never reaches the resource callback. Local server TriggerEvent calls keep their
+-- compatible and switch it in two phases, matching WaveShield's startup behavior: the original
+-- event path remains live until Wails confirms this player's protected path, then every callback is
+-- put behind Wails's authenticated per-call intent. Local server TriggerEvent calls keep their
 -- normal source=0 path and are deliberately not gated.
 local currentResourceName = GetCurrentResourceName()
 local originalAddEventHandler = AddEventHandler
 local originalRegisterNetEvent = RegisterNetEvent
 local originalRegisterServerEvent = RegisterServerEvent
 local originalTriggerEvent = TriggerEvent
-local originalTriggerEventInternal = TriggerEventInternal
 local originalTriggerServerEvent = TriggerServerEvent
-local originalTriggerServerEventInternal = TriggerServerEventInternal
 local originalTriggerLatentServerEvent = TriggerLatentServerEvent
-local originalTriggerLatentServerEventInternal = TriggerLatentServerEventInternal
 local originalGetInvokingResource = GetInvokingResource
 local originalRawget = rawget
 local originalPcall = pcall
@@ -30,12 +27,88 @@ local originalMathFloor = math.floor
 local originalTablePack = table.pack
 local originalTableUnpack = table.unpack
 local originalSelect = select
+local originalGetGameTimer = GetGameTimer
 
 local function validEventName(eventName)
     return type(eventName) == 'string'
         and #eventName >= 1
         and #eventName <= 160
         and eventName:find('[%z\r\n]') == nil
+end
+
+-- Keep FiveM's bootstrap/control-plane events on their native route. WaveShield excludes these
+-- exact events and prefixes as well; protecting them can stop map/session initialization before
+-- the player's framework has reached a state where protected business events can be authorized.
+local ignoredEventExact = {
+    ['ox_lib:validateCallback'] = true,
+    ['onResourceStarting'] = true,
+    ['mumbleDisconnected'] = true,
+    ['entityDamaged'] = true,
+    ['onClientResourceStart'] = true,
+    ['onResourceStop'] = true,
+    ['gameEventTriggered'] = true,
+    ['onClientResourceStop'] = true,
+    ['populationPedCreating'] = true,
+    ['mumbleConnected'] = true,
+    ['onServerResourceStart'] = true,
+    ['onServerResourceStop'] = true,
+    ['onResourceListRefresh'] = true,
+    ['playerConnecting'] = true,
+    ['playerDropped'] = true,
+    ['playerJoining'] = true,
+    ['rconCommand'] = true,
+    ['weaponDamageEvent'] = true,
+    ['vehicleComponentControlEvent'] = true,
+    ['ptFxEvent'] = true,
+    ['removeAllWeaponsEvent'] = true,
+    ['removeWeaponEvent'] = true,
+    ['startProjectileEvent'] = true,
+    ['giveWeaponEvent'] = true,
+    ['clearPedTasksEvent'] = true,
+    ['fireEvent'] = true,
+    ['respawnPlayerPedEvent'] = true,
+    ['explosionEvent'] = true,
+    ['entityCreated'] = true,
+    ['entityCreating'] = true,
+    ['entityRemoved'] = true,
+    ['playerEnteredScope'] = true,
+    ['playerLeftScope'] = true,
+    ['hostingSession'] = true,
+    ['hostedSession'] = true,
+    ['sessionHostResult'] = true,
+    ['getMapDirectives'] = true,
+    ['playerSpawned'] = true,
+    ['onClientMapStart'] = true,
+    ['onClientMapStop'] = true,
+    ['onClientGameTypeStart'] = true,
+    ['onClientGameTypeStop'] = true,
+    ['onMapStart'] = true,
+    ['onMapStop'] = true,
+    ['onGameTypeStart'] = true,
+    ['onGameTypeStop'] = true,
+    ['CEvent'] = true,
+}
+local ignoredEventPrefixes = {
+    '__cfx_export_Wails_',
+    '__cfx_export_WaveShield_',
+    '__cfx_internal:',
+    '__cfx_nui:',
+    'txaLogger:',
+    'txsv:',
+    'baseevents:',
+    'mapmanager:',
+    'pmc__callback_retval:',
+    '_WS:webrtc:',
+}
+
+local function isIgnoredEvent(eventName)
+    if not validEventName(eventName) then return false end
+    if ignoredEventExact[eventName] == true then return true end
+    for index = 1, #ignoredEventPrefixes do
+        local prefix = ignoredEventPrefixes[index]
+        if originalStringSub(eventName, 1, #prefix) == prefix then return true end
+    end
+    return false
 end
 
 -- Framework callback systems multiplex many business actions over one Cfx event. Bind the
@@ -134,7 +207,7 @@ if isServer then
 
     if type(originalAddEventHandler) == 'function' then
         AddEventHandler = function(eventName, callback)
-            if not validEventName(eventName) then
+            if not validEventName(eventName) or isIgnoredEvent(eventName) then
                 return originalAddEventHandler(eventName, callback)
             end
             return originalAddEventHandler(eventName, guardedHandler(eventName, callback))
@@ -142,7 +215,9 @@ if isServer then
     end
 
     local function registerProtectedNetEvent(registerFunction, eventName, callback)
-        if not validEventName(eventName) then return registerFunction(eventName, callback) end
+        if not validEventName(eventName) or isIgnoredEvent(eventName) then
+            return registerFunction(eventName, callback)
+        end
         networkEvents[eventName] = true
         local registration = registerFunction(eventName)
         if type(callback) == 'function' then
@@ -164,14 +239,13 @@ if isServer then
 else
     local clientNetworkEvents = {}
     local localEventDispatchActive = {}
-    local internalLocalBridgeActive = {}
-    local internalServerBridgeActive = {}
-    local internalLatentServerBridgeActive = {}
 
     local function managedCallerInfo()
         if originalType(originalDebugGetInfo) ~= 'function' then return false end
         local expectedPrefix = '@' .. currentResourceName .. '/'
-        for level = 3, 12 do
+        -- WaveShield gathers the complete Lua stack (up to 100 frames). Export proxies and
+        -- framework callback layers can put the originating resource beyond a shallow scan.
+        for level = 3, 100 do
             local info = originalDebugGetInfo(level, 'Sl')
             if not info then break end
             local sourceName = info.source
@@ -191,6 +265,34 @@ else
                 then
                     return { file = relativeSource, line = line }
                 end
+            end
+        end
+        return false
+    end
+
+    local function trustedCfxExportLookup(eventName)
+        if not validEventName(eventName)
+            or originalStringSub(eventName, 1, 13) ~= '__cfx_export_'
+            or originalType(originalDebugGetInfo) ~= 'function'
+        then
+            return false
+        end
+        -- FiveM's Lua export proxy resolves an export through TriggerEvent at scheduler.lua:708.
+        -- WaveShield explicitly allows that exact scheduler pattern. It is not a network event
+        -- and an ordinary script calling TriggerEvent directly cannot manufacture this frame.
+        for level = 3, 12 do
+            local info = originalDebugGetInfo(level, 'Sl')
+            if not info then break end
+            local sourceName = info.short_src or info.source
+            if originalType(sourceName) == 'string'
+                and originalStringSub(sourceName, 1, 1) == '@'
+            then
+                sourceName = originalStringSub(sourceName, 2)
+            end
+            if sourceName == 'citizen:/scripting/lua/scheduler.lua'
+                and tonumber(info.currentline) == 708
+            then
+                return true
             end
         end
         return false
@@ -221,7 +323,7 @@ else
 
     if type(originalAddEventHandler) == 'function' then
         AddEventHandler = function(eventName, callback)
-            if not validEventName(eventName) then
+            if not validEventName(eventName) or isIgnoredEvent(eventName) then
                 return originalAddEventHandler(eventName, callback)
             end
             return originalAddEventHandler(eventName, guardedClientHandler(eventName, callback))
@@ -229,7 +331,9 @@ else
     end
     if type(originalRegisterNetEvent) == 'function' then
         RegisterNetEvent = function(eventName, callback)
-            if not validEventName(eventName) then return originalRegisterNetEvent(eventName, callback) end
+            if not validEventName(eventName) or isIgnoredEvent(eventName) then
+                return originalRegisterNetEvent(eventName, callback)
+            end
             clientNetworkEvents[eventName] = true
             local registration = originalRegisterNetEvent(eventName)
             if type(callback) == 'function' then
@@ -239,34 +343,14 @@ else
         end
     end
 
-    if type(originalTriggerEventInternal) == 'function' then
-        TriggerEventInternal = function(eventName, ...)
-            if internalLocalBridgeActive[eventName] ~= true then return nil end
-            return originalTriggerEventInternal(eventName, ...)
-        end
-    end
-    if type(originalTriggerServerEventInternal) == 'function' then
-        TriggerServerEventInternal = function(eventName, ...)
-            if internalServerBridgeActive[eventName] ~= true then return nil end
-            return originalTriggerServerEventInternal(eventName, ...)
-        end
-    end
-    if type(originalTriggerLatentServerEventInternal) == 'function' then
-        TriggerLatentServerEventInternal = function(eventName, ...)
-            if internalLatentServerBridgeActive[eventName] ~= true then return nil end
-            return originalTriggerLatentServerEventInternal(eventName, ...)
-        end
-    end
-
     if type(originalTriggerEvent) == 'function' then
         TriggerEvent = function(eventName, ...)
-            if not validEventName(eventName) or not managedCallerInfo() then return nil end
-            local previousBridge = internalLocalBridgeActive[eventName]
+            if not validEventName(eventName) then return nil end
+            if isIgnoredEvent(eventName) then return originalTriggerEvent(eventName, ...) end
+            if not managedCallerInfo() and not trustedCfxExportLookup(eventName) then return nil end
             local previousDispatch = localEventDispatchActive[eventName]
-            internalLocalBridgeActive[eventName] = true
             if clientNetworkEvents[eventName] == true then localEventDispatchActive[eventName] = true end
             local results = originalTablePack(originalPcall(originalTriggerEvent, eventName, ...))
-            internalLocalBridgeActive[eventName] = previousBridge
             localEventDispatchActive[eventName] = previousDispatch
             if results[1] ~= true then originalError(results[2], 0) end
             return originalTableUnpack(results, 2, results.n)
@@ -274,48 +358,92 @@ else
     end
 
     local installedEventAuthorizer = nil
+    local installedEventAuthorizerProbeRetryMs = 250
+    local lastInstalledEventAuthorizerProbeAt = nil
 
     local function acquireInstalledEventAuthorizer()
         if type(installedEventAuthorizer) == 'function' then return installedEventAuthorizer end
+        -- Wails can be earlier in server.cfg yet still be loading its client export while a
+        -- managed framework fires its first callback. Probe at most four times per second: this
+        -- avoids a 64-entry startup queue hammering the export, while allowing the queued call
+        -- to survive until the bridge exists.
+        if type(originalGetGameTimer) == 'function' then
+            local now = originalGetGameTimer()
+            if type(now) == 'number' and lastInstalledEventAuthorizerProbeAt ~= nil then
+                local elapsed = now >= lastInstalledEventAuthorizerProbeAt
+                    and now - lastInstalledEventAuthorizerProbeAt
+                    or 4294967296 - lastInstalledEventAuthorizerProbeAt + now
+                if elapsed < installedEventAuthorizerProbeRetryMs then return nil end
+            end
+            if type(now) == 'number' then lastInstalledEventAuthorizerProbeAt = now end
+        end
         local ok, authorizer = pcall(function()
             return exports.Wails:RegisterInstalledEventBridge('lua')
         end)
-        if ok and type(authorizer) == 'function' then installedEventAuthorizer = authorizer end
+        if ok and type(authorizer) == 'function' then
+            installedEventAuthorizer = authorizer
+            lastInstalledEventAuthorizerProbeAt = nil
+        end
         return installedEventAuthorizer
     end
 
-    local function authorizeInstalledServerEvent(eventName, ...)
+    local function authorizeInstalledServerEvent(eventName, caller, packedArgs)
         if not validEventName(eventName) then return false end
-        local rpcName = installedRpcName(eventName, ...)
+        local rpcName = installedRpcName(eventName, originalTableUnpack(packedArgs, 1, packedArgs.n))
         if rpcName == false then return false end
-        local caller = managedCallerInfo()
         if type(caller) ~= 'table' then return false end
         local authorizer = acquireInstalledEventAuthorizer()
-        if type(authorizer) ~= 'function' then return false end
-        local ok, allowed = pcall(authorizer, eventName, caller.file, caller.line, rpcName or '')
-        return ok and allowed == true
+        -- WaveShield deliberately keeps its original event route live until tokenization is ready.
+        -- Mirror that behavior here: a validated managed call uses the original route immediately
+        -- while Wails is bootstrapping; it is never held in a retry queue that can stall a framework.
+        if type(authorizer) ~= 'function' then return nil, 'pending' end
+        local results = originalTablePack(originalPcall(authorizer, eventName, caller.file, caller.line, rpcName or ''))
+        if results[1] ~= true then return false end
+        if results[2] == true then return true end
+        if results[2] == 'pending' then return nil, 'pending' end
+        return false
+    end
+
+    local function dispatchInstalledServerEvent(record)
+        local originalTrigger = record.latent and originalTriggerLatentServerEvent or originalTriggerServerEvent
+        if type(originalTrigger) ~= 'function' then return nil end
+        local results
+        if record.latent then
+            results = originalTablePack(originalPcall(
+                originalTrigger,
+                record.eventName,
+                record.bps,
+                originalTableUnpack(record.args, 1, record.args.n)
+            ))
+        else
+            results = originalTablePack(originalPcall(
+                originalTrigger,
+                record.eventName,
+                originalTableUnpack(record.args, 1, record.args.n)
+            ))
+        end
+        if results[1] ~= true then originalError(results[2], 0) end
+        return originalTableUnpack(results, 2, results.n)
     end
 
     if type(originalTriggerServerEvent) == 'function' then
         TriggerServerEvent = function(eventName, ...)
-            if not authorizeInstalledServerEvent(eventName, ...) then return nil end
-            local previous = internalServerBridgeActive[eventName]
-            internalServerBridgeActive[eventName] = true
-            local results = originalTablePack(originalPcall(originalTriggerServerEvent, eventName, ...))
-            internalServerBridgeActive[eventName] = previous
-            if results[1] ~= true then originalError(results[2], 0) end
-            return originalTableUnpack(results, 2, results.n)
+            if isIgnoredEvent(eventName) then return originalTriggerServerEvent(eventName, ...) end
+            local caller = managedCallerInfo()
+            local record = { eventName = eventName, caller = caller, args = originalTablePack(...), latent = false }
+            local allowed, state = authorizeInstalledServerEvent(eventName, caller, record.args)
+            if allowed or state == 'pending' then return dispatchInstalledServerEvent(record) end
+            return nil
         end
     end
     if type(originalTriggerLatentServerEvent) == 'function' then
         TriggerLatentServerEvent = function(eventName, bps, ...)
-            if not authorizeInstalledServerEvent(eventName, ...) then return nil end
-            local previous = internalLatentServerBridgeActive[eventName]
-            internalLatentServerBridgeActive[eventName] = true
-            local results = originalTablePack(originalPcall(originalTriggerLatentServerEvent, eventName, bps, ...))
-            internalLatentServerBridgeActive[eventName] = previous
-            if results[1] ~= true then originalError(results[2], 0) end
-            return originalTableUnpack(results, 2, results.n)
+            if isIgnoredEvent(eventName) then return originalTriggerLatentServerEvent(eventName, bps, ...) end
+            local caller = managedCallerInfo()
+            local record = { eventName = eventName, caller = caller, args = originalTablePack(...), bps = bps, latent = true }
+            local allowed, state = authorizeInstalledServerEvent(eventName, caller, record.args)
+            if allowed or state == 'pending' then return dispatchInstalledServerEvent(record) end
+            return nil
         end
     end
 end

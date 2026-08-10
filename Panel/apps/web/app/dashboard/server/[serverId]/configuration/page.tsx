@@ -41,7 +41,6 @@ import {
   useConfiguration,
   useLicense,
   useLicenseSettings,
-  useServerInfo,
   useUpdateLicenseSettings,
   useUpdatePolicy,
 } from "@/lib/queries";
@@ -528,7 +527,6 @@ export default function ConfigurationPage() {
   const { data: configuration, isLoading: configurationLoading } = useConfiguration(params.serverId);
   const { data: license, isLoading: licenseLoading } = useLicense(params.serverId);
   const { data: settings, isLoading: settingsLoading } = useLicenseSettings(params.serverId);
-  const { data: serverInfo, isLoading: serverInfoLoading } = useServerInfo(params.serverId);
   const updateSettings = useUpdateLicenseSettings(params.serverId);
   const updatePolicy = useUpdatePolicy(params.serverId);
   const [activeTab, setActiveTab] = useState("Main");
@@ -543,7 +541,6 @@ export default function ConfigurationPage() {
   });
   const [settingsDraft, setSettingsDraft] = useState<Record<string, unknown>>({});
   const [legacyPolicyDraft, setLegacyPolicyDraft] = useState<Partial<LegacyDetectionPolicy>>({});
-  const [acknowledgedCoverageFingerprint, setAcknowledgedCoverageFingerprint] = useState<string | null>(null);
 
   const draftValues = draft.licenseId === params.serverId ? draft.values : {};
   const rawState = { ...(configuration ? withDefaults(configuration) : {}), ...draftValues };
@@ -556,22 +553,13 @@ export default function ConfigurationPage() {
   } as LegacyDetectionPolicy;
   const legacyRepair = disableLegacyDetectionsWithEmptyLists(rawState, legacyPolicy);
   const state = legacyRepair.configuration as LicenseConfiguration;
-  const securityCoverage = serverInfo?.securityCoverage ?? null;
-  const storedCoverageAcknowledgement = typeof settings?.SecurityCoverageAcknowledgedFingerprint === "string"
-    ? settings.SecurityCoverageAcknowledgedFingerprint : "";
-  const coverageNeedsAcknowledgement = securityCoverage?.requiresAcknowledgement === true
-    && storedCoverageAcknowledgement !== securityCoverage.fingerprint;
-  const coverageAcknowledgedInDraft = securityCoverage != null
-    && acknowledgedCoverageFingerprint === securityCoverage.fingerprint;
-  const riskyCoverageResources = securityCoverage?.resources.filter((resource) => resource.requiresAcknowledgement) ?? [];
-  const isLoading = configurationLoading || licenseLoading || settingsLoading || serverInfoLoading;
+  const isLoading = configurationLoading || licenseLoading || settingsLoading;
   const isSaving = updateSettings.isPending || updatePolicy.isPending;
   const hasServerChanges = serverName !== null || serverIp !== null || appealDiscordUrl !== null || gameplayProofEnabled !== null;
   const hasPolicyChanges = Object.keys(draftValues).length > 0
     || Object.keys(settingsDraft).length > 0
     || Object.keys(legacyPolicyDraft).length > 0
-    || legacyRepair.disabled.length > 0
-    || coverageAcknowledgedInDraft;
+    || legacyRepair.disabled.length > 0;
   const hasPendingChanges = hasServerChanges
     || hasPolicyChanges;
 
@@ -632,7 +620,6 @@ export default function ConfigurationPage() {
     setDraft({ licenseId: params.serverId, values: {} });
     setSettingsDraft({});
     setLegacyPolicyDraft({});
-    setAcknowledgedCoverageFingerprint(null);
     setServerName(null);
     setServerIp(null);
     setAppealDiscordUrl(null);
@@ -659,10 +646,6 @@ export default function ConfigurationPage() {
 
   const saveChanges = async () => {
     if (isLoading) return;
-    if (coverageNeedsAcknowledgement && !coverageAcknowledgedInDraft) {
-      toast.error("Review and acknowledge the current installer coverage before saving this rollout.");
-      return;
-    }
     try {
       if (hasServerChanges) {
         await updateSettings.mutateAsync({
@@ -678,9 +661,6 @@ export default function ConfigurationPage() {
           settings: {
             ...mergedSettings,
             LegacyDetectionPolicy: legacyPolicy,
-            ...(coverageAcknowledgedInDraft && securityCoverage
-              ? { SecurityCoverageAcknowledgedFingerprint: securityCoverage.fingerprint }
-              : {}),
           } as LicenseSettings,
         });
       }
@@ -879,57 +859,6 @@ export default function ConfigurationPage() {
           <p>
             {legacyRepair.disabled.length} legacy detection{legacyRepair.disabled.length === 1 ? "" : "s"} use empty lists and will be saved as disabled: {legacyRepair.disabled.map(({ toggle }) => humanize(toggle)).join(", ")}. Add entries in the matching category before enabling them.
           </p>
-        </div>
-      ) : null}
-
-      {securityCoverage?.requiresAcknowledgement ? (
-        <div className="space-y-3 border border-amber-500/60 bg-amber-500/10 p-4 text-sm">
-          <div className="flex items-start gap-3">
-            <ShieldAlert className="mt-0.5 size-5 shrink-0 text-amber-400" />
-            <div className="min-w-0 flex-1">
-              <p className="font-semibold text-amber-100">Installer coverage needs review</p>
-              <p className="mt-1 leading-6 text-amber-100/80">
-                Fingerprint <code className="font-mono text-xs">{securityCoverage.fingerprint.slice(0, 12)}â€¦</code> contains ignored,
-                escrowed, failed, dynamic or truncated paths. A changed fingerprint must be acknowledged before policy rollout.
-              </p>
-              <div className="mt-3 grid gap-2 md:grid-cols-2">
-                {riskyCoverageResources.slice(0, 12).map((resource) => (
-                  <div key={resource.name} className="border border-amber-500/30 bg-black/20 p-3">
-                    <div className="flex items-center justify-between gap-2">
-                      <code className="truncate font-mono text-xs text-foreground">{resource.name}</code>
-                      <Badge variant="outline">{resource.status}</Badge>
-                    </div>
-                    <p className="mt-2 text-xs text-muted-foreground">
-                      {resource.events.length > 0 ? `Events: ${resource.events.join(", ")}` : "Event list unavailable"}
-                    </p>
-                    {resource.criticalEvents.length > 0 ? (
-                      <p className="mt-1 text-xs text-amber-300">Critical: {resource.criticalEvents.join(", ")}</p>
-                    ) : null}
-                    {resource.dynamicOutgoing + resource.dynamicHandlers > 0 ? (
-                      <p className="mt-1 text-xs text-amber-300">
-                        {resource.dynamicOutgoing + resource.dynamicHandlers} dynamic callsite(s) cannot be statically verified.
-                      </p>
-                    ) : null}
-                  </div>
-                ))}
-              </div>
-              {riskyCoverageResources.length > 12 || securityCoverage.truncated ? (
-                <p className="mt-2 text-xs text-amber-200">Additional resources or callsites were truncated from this view.</p>
-              ) : null}
-            </div>
-          </div>
-          {coverageNeedsAcknowledgement ? (
-            <Button
-              type="button"
-              variant={coverageAcknowledgedInDraft ? "secondary" : "outline"}
-              onClick={() => setAcknowledgedCoverageFingerprint(securityCoverage.fingerprint)}
-            >
-              <Check className="size-4" />
-              {coverageAcknowledgedInDraft ? "Coverage acknowledged for next save" : "I reviewed this coverage"}
-            </Button>
-          ) : (
-            <p className="text-xs text-emerald-300">This exact coverage fingerprint is acknowledged.</p>
-          )}
         </div>
       ) : null}
 

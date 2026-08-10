@@ -20,7 +20,13 @@ type ServerHealthEvent = {
 export type NativeWatchEntry = NativeWatchChange & { reportedAt: string; serverId: number };
 type NativeWatchEvent = {
   type: "player:nativeWatch";
-  data: { serverId: number; changes: NativeWatchChange[]; reportedAt: string };
+  data: {
+    serverId: number;
+    changes: NativeWatchChange[];
+    reportedAt: string;
+    snapshot?: boolean;
+    snapshotStart?: boolean;
+  };
 };
 
 // Every message on this channel is the same unified envelope `{ type, data }` (see
@@ -73,13 +79,41 @@ export function useLiveChannel(licenseId: string | undefined) {
   useEffect(() => {
     if (!licenseId) return;
 
-    const ws = new WebSocket(`${WS_URL}/ws?licenseId=${licenseId}`);
-    socketRef.current = ws;
-    ws.onopen = () => setLiveChannelConnected(licenseId, true);
-    ws.onerror = () => setLiveChannelConnected(licenseId, false);
-    ws.onclose = () => setLiveChannelConnected(licenseId, false);
+    let disposed = false;
+    let reconnectAttempt = 0;
+    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 
-    ws.onmessage = (event) => {
+    const reconnect = () => {
+      if (disposed || reconnectTimer !== null) return;
+      const delay = Math.min(1_000 * (2 ** reconnectAttempt), 15_000);
+      reconnectAttempt = Math.min(reconnectAttempt + 1, 4);
+      reconnectTimer = setTimeout(() => {
+        reconnectTimer = null;
+        connect();
+      }, delay);
+    };
+
+    const connect = () => {
+      if (disposed) return;
+      const ws = new WebSocket(`${WS_URL}/ws?licenseId=${licenseId}`);
+      socketRef.current = ws;
+      ws.onopen = () => {
+        reconnectAttempt = 0;
+        setLiveChannelConnected(licenseId, true);
+      };
+      ws.onerror = () => {
+        setLiveChannelConnected(licenseId, false);
+        // Browsers normally follow an error with close. Closing explicitly covers CEF variants
+        // that leave an errored socket half-open and would otherwise never enter the retry path.
+        if (ws.readyState === WebSocket.CONNECTING || ws.readyState === WebSocket.OPEN) ws.close();
+      };
+      ws.onclose = () => {
+        if (socketRef.current === ws) socketRef.current = null;
+        setLiveChannelConnected(licenseId, false);
+        reconnect();
+      };
+
+      ws.onmessage = (event) => {
       let data: LicenseEvent | ServerHealthEvent | NativeWatchEvent;
       try {
         data = JSON.parse(event.data);
@@ -126,7 +160,7 @@ export function useLiveChannel(licenseId: string | undefined) {
         const { serverId, changes, reportedAt } = data.data;
         const entries: NativeWatchEntry[] = changes.map((change) => ({ ...change, reportedAt, serverId }));
         queryClient.setQueryData<NativeWatchEntry[]>(["native-watch", licenseId, serverId], (prev) =>
-          [...entries, ...(prev ?? [])].slice(0, 200)
+          data.data.snapshotStart ? entries : [...entries, ...(prev ?? [])].slice(0, 200)
         );
       }
 
@@ -141,12 +175,18 @@ export function useLiveChannel(licenseId: string | undefined) {
           queryClient.setQueryData<ServerLog[]>(queryKey, [data.data.log, ...prev].slice(0, 200));
         }
       }
+      };
     };
 
+    connect();
+
     return () => {
+      disposed = true;
+      if (reconnectTimer !== null) clearTimeout(reconnectTimer);
       setLiveChannelConnected(licenseId, false);
-      ws.close();
+      const ws = socketRef.current;
       socketRef.current = null;
+      ws?.close();
     };
   }, [licenseId, queryClient]);
 }

@@ -102,7 +102,7 @@ assert.equal(
     ...baseRuntimeSettings,
     SecurityCoverageAcknowledgedFingerprint: "",
   }),
-  true,
+  false,
 );
 assert.equal(
   transport.validRuntimeSettings({
@@ -110,7 +110,7 @@ assert.equal(
     SecurityCoverageAcknowledgedFingerprint: "a".repeat(64),
     DisableBypassesForAdmins: false,
   }),
-  true,
+  false,
 );
 assert.equal(
   transport.validRuntimeSettings({

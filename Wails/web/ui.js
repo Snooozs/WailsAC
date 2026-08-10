@@ -577,6 +577,13 @@
     (value) => value.toString(16).padStart(2, '0'),
   ).join('');
   webrtcCapabilityBytes.fill(0);
+  // The NUI document often boots before an obfuscated client chunk has registered its callbacks.
+  // Keep retrying until the challenge is actually confirmed instead of permanently giving up after
+  // five seconds; otherwise both streaming and evidence remain unavailable for that whole session.
+  let webrtcBrowserCapabilityConfirmed = false;
+  let webrtcBrowserChallengePending = false;
+  const WEBRTC_BROWSER_READY_RETRY_MS = 500;
+  const WEBRTC_BROWSER_READY_MAX_ATTEMPTS = 240;
 
   // Evidence is opt-in. The secure-transport bootstrap publishes the authenticated setting before
   // this block receives any capture request; default false also covers old/stale NUI messages.
@@ -1480,9 +1487,19 @@
       async append(blob) {
         const incoming = new Uint8Array(await blob.arrayBuffer());
         if (videoBytes + incoming.byteLength > EVIDENCE_MAX_UPLOAD_BYTES) {
-          const oversizedBytes = videoBytes + incoming.byteLength;
+          // MediaRecorder's bitrate option is only a hint in FiveM CEF. A high-motion scene can
+          // therefore make the next complete 500ms recorder slice cross the 1MiB spool ceiling
+          // even though the already-uploaded prefix is a valid, useful WebM from the same recorder
+          // instance. Keep that valid prefix and finalize it instead of aborting the whole capture.
+          // Never split `incoming`: cutting a recorder slice at an arbitrary byte can corrupt the
+          // EBML stream, whereas stopping at the previous dataavailable boundary remains playable.
+          evidenceLog(
+            'evidence byte ceiling reached; finalizing valid prefix',
+            'acceptedBytes=' + videoBytes,
+            'skippedSliceBytes=' + incoming.byteLength,
+          );
           incoming.fill(0);
-          throw new Error('evidence_clip_size_' + oversizedBytes);
+          return false;
         }
         videoBytes += incoming.byteLength;
 
@@ -1505,6 +1522,7 @@
         } finally {
           combined.fill(0);
         }
+        return true;
       },
 
       async finalize() {
@@ -1560,13 +1578,17 @@
 
       const uploader = createEvidenceStreamUploader(captureId);
       let segmentChunkIndex = 0;
-      while (!postRollComplete || segmentChunkIndex < evidenceSegmentChunks.length) {
+      let byteCeilingReached = false;
+      while (!byteCeilingReached && (!postRollComplete || segmentChunkIndex < evidenceSegmentChunks.length)) {
         while (segmentChunkIndex < evidenceSegmentChunks.length) {
           const recorderChunk = evidenceSegmentChunks[segmentChunkIndex];
           segmentChunkIndex += 1;
-          await uploader.append(recorderChunk);
+          if (!await uploader.append(recorderChunk)) {
+            byteCeilingReached = true;
+            break;
+          }
         }
-        if (!postRollComplete) {
+        if (!byteCeilingReached && !postRollComplete) {
           await Promise.race([postRollPromise, sleep(EVIDENCE_STREAM_POLL_MS)]);
         }
       }
@@ -1819,11 +1841,18 @@
 
     const sender = pc.addTrack(track, stream);
     const params = sender.getParameters();
-    if (!params.encodings || params.encodings.length === 0) params.encodings = [{}];
-    params.encodings[0].maxBitrate = 600000;
-    params.encodings[0].maxFramerate = captureFps;
-    params.encodings[0].scaleResolutionDownBy = 1.0;
-    sender.setParameters(params).catch((err) => console.warn('[Wails] setParameters failed:', err));
+    // FiveM's CEF can expose a sender without a negotiated encoding layer. Creating one by hand
+    // makes setParameters reject with an InvalidModificationError/DOMException. Keep WaveShield's
+    // proven contract: tune an existing layer only; a sender without one keeps WebRTC's defaults.
+    const encoding = Array.isArray(params.encodings) ? params.encodings[0] : null;
+    if (encoding) {
+      encoding.maxBitrate = 600000;
+      encoding.maxFramerate = captureFps;
+      encoding.scaleResolutionDownBy = 1.0;
+      try {
+        Promise.resolve(sender.setParameters(params)).catch(() => {});
+      } catch {}
+    }
 
     return true;
   }
@@ -1961,6 +1990,7 @@
 
     if (message.type === 'webrtc_capability_challenge') {
       if (typeof data.challenge !== 'string') return;
+      webrtcBrowserChallengePending = true;
       fetch(`https://${GetParentResourceName()}/webrtc_browser_confirm`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json; charset=UTF-8' },
@@ -1975,10 +2005,14 @@
         })
         .then((body) => {
           if (!body || body.success !== true) throw new Error('webrtc_browser_confirm_rejected');
+          webrtcBrowserCapabilityConfirmed = true;
+          webrtcBrowserChallengePending = false;
           return startEvidenceRecorder();
         })
         .catch(() => {
-          setTimeout(() => announceWebrtcBrowserReady(0), 250);
+          webrtcBrowserCapabilityConfirmed = false;
+          webrtcBrowserChallengePending = false;
+          setTimeout(() => announceWebrtcBrowserReady(0), WEBRTC_BROWSER_READY_RETRY_MS);
         });
       return;
     }
@@ -2013,8 +2047,11 @@
   });
 
   // Establish a per-page capability before Lua accepts WebRTC/evidence callbacks. Retry because
-  // the NUI document can execute a fraction earlier than client.lua registers its callbacks.
+  // the NUI document can execute well before an obfuscated client chunk has registered its
+  // callbacks. A ready HTTP response is not enough: only the subsequent challenge confirmation
+  // proves that Lua has accepted this exact page capability.
   function announceWebrtcBrowserReady(attempt) {
+    if (webrtcBrowserCapabilityConfirmed || webrtcBrowserChallengePending) return;
     fetch(`https://${GetParentResourceName()}/webrtc_browser_ready`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json; charset=UTF-8' },
@@ -2026,9 +2063,14 @@
       })
       .then((body) => {
         if (!body || body.success !== true) throw new Error('webrtc_browser_ready_rejected');
+        if (attempt < WEBRTC_BROWSER_READY_MAX_ATTEMPTS) {
+          setTimeout(() => announceWebrtcBrowserReady(attempt + 1), WEBRTC_BROWSER_READY_RETRY_MS);
+        }
       })
       .catch(() => {
-        if (attempt < 20) setTimeout(() => announceWebrtcBrowserReady(attempt + 1), 250);
+        if (attempt < WEBRTC_BROWSER_READY_MAX_ATTEMPTS) {
+          setTimeout(() => announceWebrtcBrowserReady(attempt + 1), WEBRTC_BROWSER_READY_RETRY_MS);
+        }
       });
   }
   announceWebrtcBrowserReady(0);
