@@ -520,6 +520,23 @@ function collectSharedInstallerInventory(ignoredResources) {
                 if (scriptMetadata[lane].length < 1024) scriptMetadata[lane].push(value);
             }
         }
+        // Custom client loaders keep their bootstrap in shared_script but execute the real Lua
+        // files from manifest metadata. Include those exact declared files in the client security
+        // inventory so their runtime `@@clientloader: <path>` callsites can be verified normally.
+        const clientloaderCount = Number(global.GetNumResourceMetadata(name, 'clientloader'));
+        if (!Number.isSafeInteger(clientloaderCount) || clientloaderCount < 0 || clientloaderCount > 1024) {
+            throw new Error('invalid_clientloader_metadata_count');
+        }
+        for (let metadataIndex = 0; metadataIndex < clientloaderCount; metadataIndex += 1) {
+            const value = global.GetResourceMetadata(name, 'clientloader', metadataIndex);
+            if (typeof value !== 'string' || value.length > 1024) continue;
+            const normalized = value.toLowerCase();
+            // The Paradise-style loader executes only its `.lua` entries in the Cfx client VM;
+            // `.js` entries are NUI files and must not cause a shared Cfx JS hook or inventory hit.
+            if (!normalized.endsWith('.lua')) continue;
+            hasLua = true;
+            if (scriptMetadata.client.length < 1024) scriptMetadata.client.push(value);
+        }
         const ignoreCount = Number(global.GetNumResourceMetadata(name, 'wails_ignore'));
         let ignore = false;
         if (Number.isSafeInteger(ignoreCount) && ignoreCount > 0 && ignoreCount <= 32) {

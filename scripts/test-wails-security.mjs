@@ -2128,7 +2128,7 @@ const expectedProtectedExecNames = [
   "SetVehicleBodyHealth", "SetVehicleUndriveable", "NetworkResurrectLocalPlayer",
   "ResurrectPed", "ClearPedTasksImmediately", "QuitGame", "ToggleUsePickupsForPlayer",
   "DisableVehicleWeapon", "SetEntityAsMissionEntity", "DeleteVehicle", "DeleteObject",
-  "DeletePed", "RemoveWeaponFromPed", "CancelEvent", "GetResourceKvpString",
+  "DeletePed", "RemoveWeaponFromPed", "GetResourceKvpString",
   "GetResourceKvpInt", "GetResourceKvpFloat", "SetResourceKvp", "SetResourceKvpNoSync",
   "SetResourceKvpInt", "SetResourceKvpIntNoSync", "SetResourceKvpFloat",
   "SetResourceKvpFloatNoSync", "DeleteResourceKvp", "StartFindKvp", "FindKvp", "EndFindKvp",
@@ -2144,6 +2144,18 @@ assert.deepEqual(
   [...protectedExecNames].sort(),
   [...expectedProtectedExecNames].sort(),
   "the curated protected-exec surface changed without an explicit security-contract review",
+);
+assert.ok(
+  !protectedExecNames.includes("CancelEvent"),
+  "CancelEvent must not use the source-sensitive native-exec wrapper; FiveM can dispatch it without a stable Lua frame",
+);
+assert.ok(
+  protectedDynamicNames.has("CancelEvent"),
+  "CancelEvent must remain pinned by the dynamic-native integrity baseline",
+);
+assert.match(
+  nativeExecBlock,
+  /CancelEvent remains pinned and private, but must not use the native-exec stack gate/,
 );
 assert.match(
   nativeExecBlock,
@@ -5455,8 +5467,54 @@ assert.match(
   existingPedIsolationBlock,
   /state\.spawnIsolation = placePlayerInSoloSession\(src, SPAWN_SOLO_BUCKET_BASE, 'bootstrap', 100\)/,
 );
+assert.match(
+  newTransportWatchStateBlock,
+  /bootstrapIsolationReassertAt = now \+ WailsSessionSecurityPrivate\.BOOTSTRAP_ISOLATION_REASSERT_MS/,
+);
+assert.match(newTransportWatchStateBlock, /bootstrapIsolationChecks = 0/);
 assert.match(newTransportWatchStateBlock, /if not state\.spawnIsolation or not state\.spawnIsolation\.active then/);
 assert.match(newTransportWatchStateBlock, /Client protection isolation failed/);
+const bootstrapIsolationReassertBlock = blockBetween(
+  server,
+  "WailsSessionSecurityPrivate.reassertBootstrapIsolation = function(src, state, now)",
+  "local function hexToBytesServer",
+);
+assert.match(server, /WailsSessionSecurityPrivate\.BOOTSTRAP_ISOLATION_REASSERT_MS = 2000/);
+assert.match(server, /WailsSessionSecurityPrivate\.BOOTSTRAP_ISOLATION_ROTATE_EVERY_CHECKS = 3/);
+assert.match(bootstrapIsolationReassertBlock, /liveness and liveness\.clientReadyConfirmed/);
+assert.match(
+  bootstrapIsolationReassertBlock,
+  /timerReached\(now, state\.bootstrapIsolationReassertAt\)/,
+);
+assert.match(
+  bootstrapIsolationReassertBlock,
+  /state\.bootstrapIsolationReassertAt = now \+ WailsSessionSecurityPrivate\.BOOTSTRAP_ISOLATION_REASSERT_MS/,
+);
+assert.match(
+  bootstrapIsolationReassertBlock,
+  /state\.bootstrapIsolationChecks = \(tonumber\(state\.bootstrapIsolationChecks\) or 0\) \+ 1/,
+);
+assert.match(
+  bootstrapIsolationReassertBlock,
+  /state\.bootstrapIsolationChecks % WailsSessionSecurityPrivate\.BOOTSTRAP_ISOLATION_ROTATE_EVERY_CHECKS == 0/,
+);
+assert.match(bootstrapIsolationReassertBlock, /local randomOffset = math\.random\(0, 65535\)/);
+assert.match(bootstrapIsolationReassertBlock, /entry\.bucket = rotatedBucket/);
+assert.match(bootstrapIsolationReassertBlock, /isolation\.soloBucket = rotatedBucket/);
+assert.match(
+  bootstrapIsolationReassertBlock,
+  /entry\.bucket = previousBucket[\s\S]*isolation\.soloBucket = previousBucket[\s\S]*return false/,
+  "a failed bucket rotation must restore the existing claim before failing closed",
+);
+assert.match(
+  bootstrapIsolationReassertBlock,
+  /if readOk and currentBucket == targetBucket then return true end/,
+  "the 2-second guard must not churn a player who is already in the chosen solo bucket",
+);
+assert.match(
+  bootstrapIsolationReassertBlock,
+  /return WailsSessionSecurityPrivate\.applyIsolationTarget\(src, isolationState, targetBucket\)/,
+);
 const restartPlayerPreseedBlock = blockBetween(
   server,
   "-- This runs synchronously while the resource chunk is still loading",
@@ -5494,6 +5552,10 @@ assert.match(
   /if not state\.banning\s*\n\s*and not state\.ready\s*\n\s*and WailsSessionSecurityPrivate\.timerReached\(now, state\.initDeadline\)/,
 );
 assert.match(watchdogLoopTail, /not liveness or not liveness\.clientReadyConfirmed/);
+assert.match(
+  server,
+  /local liveness = crossChannelLiveness\[src\][\s\S]*not WailsSessionSecurityPrivate\.reassertBootstrapIsolation\(src, state, now\)[\s\S]*Client protection isolation could not be reasserted/,
+);
 assert.match(
   watchdogLoopTail,
   /WailsSessionSecurityPrivate\.timerReached\(now, state\.heartbeatDeadline\)/,
@@ -5649,7 +5711,13 @@ assert.match(
   /local isDetectionEnabled = function\(detectionType\)\s*\n\s*securityThreadPulses\.gameplayDecision = securityThreadPulses\.gameplayDecision \+ 1\s*\n\s*return trustedIsEnabledBody\(detectionType\)/,
 );
 assert.match(noclipDraft, /Trusted\.Citizen\.CreateThread\(function\(\)/);
-assert.match(noclipDraft, /waitForGameplayDetection\(10000\)/);
+assert.match(noclipDraft, /waitForNoClipActivation\(\)/);
+assert.match(
+  client,
+  /local function waitForNoClipActivation\(\)\s*if not clientFullyInitialized then\s*waitForGameplayDetection\(100\)\s*return\s*end\s*waitForGameplayDetection\(10000\)/,
+  "NoClip must poll only during heartbeat bootstrap, then preserve its normal disabled-policy idle interval",
+);
+assert.match(predecessorNoClip, /waitForNoClipActivation\(\)/);
 assert.match(noclipDraft, /waitForGameplayDetection\(Trusted\.math\.random\(850, 1150\)\)/);
 assert.match(client, /local nextLiveStateCounter = liveStateCounter \+ 1/);
 assert.match(client, /luaCounter = Trusted\.tostring\(nextLiveStateCounter\)/);

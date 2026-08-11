@@ -5289,6 +5289,15 @@ local TRANSPORT_SPAWN_TIMEOUT_MS = 30000
 local TRANSPORT_SPAWN_MOVE_THRESHOLD_SQ = 0.0025 -- 0.05 units moved, squared (skips a sqrt every tick)
 local TRANSPORT_SPAWN_HEADING_THRESHOLD_DEG = 1.0
 local TRANSPORT_LOOP_INTERVAL_MS = 100
+-- A client that is still completing the authenticated Ready witness must remain contained even
+-- if another server-side component moved its routing bucket. Verify that invariant periodically;
+-- do not create a second isolation claim every time, because Ready releases exactly the original
+-- bootstrap claim.
+WailsSessionSecurityPrivate.BOOTSTRAP_ISOLATION_REASSERT_MS = 2000
+-- Rotate the bootstrap bucket after three periodic readback checks. The server owns the bucket
+-- assignment and verifies the native readback; a client cannot satisfy the guard by merely
+-- presenting the old, fixed bucket value.
+WailsSessionSecurityPrivate.BOOTSTRAP_ISOLATION_ROTATE_EVERY_CHECKS = 3
 -- A freshly-spawned player stays in their solo isolation bucket until their FIRST client heartbeat
 -- arrives (released in the heartbeat event handler below), not just until the transport carrier
 -- boots - the heartbeat has its own key/crypto and can legitimately still be a few seconds behind
@@ -5335,6 +5344,10 @@ local function newTransportWatchState(src)
         spawnBaselinePos = nil,
         spawnBaselineHeading = nil,
         spawnIsolation = nil,
+        -- The initial placement above already includes a server-side readback. Start periodic
+        -- verification two seconds later, so the third scheduled verification rotates at 6s.
+        bootstrapIsolationReassertAt = now + WailsSessionSecurityPrivate.BOOTSTRAP_ISOLATION_REASSERT_MS,
+        bootstrapIsolationChecks = 0,
         -- An already-verified player is moved here as soon as an established heartbeat first
         -- crosses its stale threshold. This contains the connection while the second confirmation
         -- pass distinguishes a real sustained loss from one ordinary hitch; it is not a ban signal.
@@ -5451,6 +5464,88 @@ local function markSpawnedIfMoved(src, state, now)
     -- seconds behind). Release happens in the heartbeat event handler on the first accepted
     -- heartbeat, or via the heartbeatDeadline kick below if one never arrives - both own
     -- state.spawnIsolation from here on, this function no longer touches it after this point.
+end
+
+-- The bootstrap claim is created once in newTransportWatchState/sendClientInit. Reasserting with
+-- placePlayerInSoloSession() would allocate another claim on every interval and leave the player
+-- stranded after the single Ready release. Instead, verify the chosen bucket and repair only a
+-- genuine escape while the server still lacks the MAC-confirmed Ready witness.
+WailsSessionSecurityPrivate.reassertBootstrapIsolation = function(src, state, now)
+    local liveness = crossChannelLiveness[src]
+    if state.banning or (liveness and liveness.clientReadyConfirmed) then return true end
+    if type(state.bootstrapIsolationReassertAt) == 'number'
+        and not WailsSessionSecurityPrivate.timerReached(now, state.bootstrapIsolationReassertAt)
+    then
+        return true
+    end
+    state.bootstrapIsolationReassertAt = now + WailsSessionSecurityPrivate.BOOTSTRAP_ISOLATION_REASSERT_MS
+
+    local isolation = state.spawnIsolation
+    if not isolation or not isolation.active then
+        state.spawnIsolation = placePlayerInSoloSession(src, SPAWN_SOLO_BUCKET_BASE, 'bootstrap', 100)
+        return state.spawnIsolation.active == true
+    end
+
+    local isolationState = WailsSessionSecurityPrivate.isolations[src]
+    local entry = isolationState
+        and type(isolationState.reasons) == 'table'
+        and isolationState.reasons[isolation.reason]
+    if not isolationState
+        or isolationState.connectionEpoch ~= isolation.connectionEpoch
+        or not entry
+        or type(entry.claims) ~= 'table'
+        or entry.claims[isolation.claimId] ~= true
+    then
+        return false
+    end
+
+    -- Every third periodic readback moves the still-unverified player into a fresh exclusive
+    -- bootstrap bucket. Keep the existing claim: replacing it would leave earlier claims behind
+    -- and prevent the one Ready release from restoring the player.
+    state.bootstrapIsolationChecks = (tonumber(state.bootstrapIsolationChecks) or 0) + 1
+    if state.bootstrapIsolationChecks % WailsSessionSecurityPrivate.BOOTSTRAP_ISOLATION_ROTATE_EVERY_CHECKS == 0 then
+        local previousBucket = entry.bucket
+        local rotatedBucket = nil
+        local randomOffset = math.random(0, 65535)
+        for offset = 0, 65535 do
+            local candidate = SPAWN_SOLO_BUCKET_BASE + ((randomOffset + offset) % 65536)
+            if candidate ~= previousBucket then
+                local occupied = false
+                for otherSrc, otherState in pairs(WailsSessionSecurityPrivate.isolations) do
+                    if otherSrc ~= src and type(otherState) == 'table' and type(otherState.reasons) == 'table' then
+                        for _, otherEntry in pairs(otherState.reasons) do
+                            if type(otherEntry) == 'table' and otherEntry.bucket == candidate then
+                                occupied = true
+                                break
+                            end
+                        end
+                    end
+                    if occupied then break end
+                end
+                if not occupied then
+                    rotatedBucket = candidate
+                    break
+                end
+            end
+        end
+        if not rotatedBucket then return false end
+
+        entry.bucket = rotatedBucket
+        isolation.soloBucket = rotatedBucket
+        local rotationTarget = WailsSessionSecurityPrivate.selectIsolationTarget(isolationState)
+        if WailsSessionSecurityPrivate.applyIsolationTarget(src, isolationState, rotationTarget) then
+            return true
+        end
+
+        entry.bucket = previousBucket
+        isolation.soloBucket = previousBucket
+        return false
+    end
+
+    local targetBucket = WailsSessionSecurityPrivate.selectIsolationTarget(isolationState)
+    local readOk, currentBucket = pcall(GetPlayerRoutingBucket, src)
+    if readOk and currentBucket == targetBucket then return true end
+    return WailsSessionSecurityPrivate.applyIsolationTarget(src, isolationState, targetBucket)
 end
 
 local function hexToBytesServer(hex)
@@ -8038,6 +8133,12 @@ CreateThread(function()
                         markSpawnedIfMoved(src, state, now)
                     end
 
+                    local liveness = crossChannelLiveness[src]
+                    if not state.banning and not WailsSessionSecurityPrivate.reassertBootstrapIsolation(src, state, now) then
+                        state.banning = true
+                        DropPlayer(src, '[WailsAC]\nClient protection isolation could not be reasserted. Please reconnect.')
+                    end
+
                     -- A client that never completed WebCrypto/NUI bootstrap is unprotected, but it
                     -- is not evidence of cheating: CEF compatibility or a startup race can cause the
                     -- same symptom. Fail closed by disconnecting, never by recording a ban. Once
@@ -8056,7 +8157,6 @@ CreateThread(function()
                     -- content-heavy server, and a stalled heartbeat must still be caught either way.
                     -- Kick, not ban - a client that never gets its first heartbeat through within the
                     -- grace window is not distinguishable from an ordinary bootstrap failure.
-                    local liveness = crossChannelLiveness[src]
                     if not state.banning
                         and (not liveness or not liveness.clientReadyConfirmed)
                         and WailsSessionSecurityPrivate.timerReached(now, state.heartbeatDeadline)

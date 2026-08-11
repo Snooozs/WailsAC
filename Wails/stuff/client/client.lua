@@ -2952,7 +2952,14 @@ local function initNativeExecValidation()
         -- not pass through the later Citizen.InvokeNative wrapper.
         'QuitGame', 'ToggleUsePickupsForPlayer', 'DisableVehicleWeapon',
         'SetEntityAsMissionEntity', 'DeleteVehicle', 'DeleteObject', 'DeletePed',
-        'RemoveWeaponFromPed', 'CancelEvent',
+        'RemoveWeaponFromPed',
+        -- CancelEvent remains pinned and private, but must not use the native-exec stack gate.
+        -- FiveM can invoke its client event-cancellation path through an opaque host callback with
+        -- no stable Lua source/line. Treating that shape as a direct executor source produced the
+        -- live false reconnect `exec-direct-source:CancelEvent` even after all managed-resource
+        -- hooks were uninstalled. The ordinary identity watchdog and the server-authoritative
+        -- transport/heartbeat checks remain in force; only this non-attributable stack heuristic
+        -- is removed.
         -- Wails' identifier bootstrap calls the private pre-captured references. No user detection
         -- needs resource-KVP mutation or enumeration.
         'GetResourceKvpString', 'GetResourceKvpInt', 'GetResourceKvpFloat',
@@ -8235,6 +8242,19 @@ end)()
 ---------------------Anti Noclip--------------------------------
 ----------------------------------------------------------------
 
+-- While a fresh session is still waiting for the authenticated heartbeat-ready event, every
+-- gameplay predicate correctly returns false. Do not put NoClip into its normal ten-second
+-- disabled-policy sleep during that short bootstrap window: it would add up to ten seconds after
+-- readiness before either independent NoClip worker can begin its already-configured cadence.
+-- Once ready, genuinely disabled NoClip keeps the low-cost ten-second idle interval unchanged.
+local function waitForNoClipActivation()
+    if not clientFullyInitialized then
+        waitForGameplayDetection(100)
+        return
+    end
+    waitForGameplayDetection(10000)
+end
+
 
 
 
@@ -8266,7 +8286,7 @@ Trusted.Citizen.CreateThread(function()
     while true do
         if not isDetectionEnabled('NoClip') then
             resetCurrentNoClip(0)
-            waitForGameplayDetection(10000)
+            waitForNoClipActivation()
         else
             -- Keep the established checks/ignore conditions intact, but do not expose an exact
             -- one-second restore window to a toggle-and-restore executor.
@@ -8476,7 +8496,7 @@ LPH_NO_VIRTUALIZE(function()
         while true do
             if not legacyNcEnabled() then
                 resetLegacyNc()
-                waitForGameplayDetection(10000)
+                waitForNoClipActivation()
             else
                 waitForGameplayDetection(Trusted.math.random(1700, 2300))
                 Trusted.pcall(function()

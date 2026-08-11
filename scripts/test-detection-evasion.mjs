@@ -14,6 +14,10 @@ const server = fs.readFileSync(path.join(root, "Wails", "stuff", "server", "serv
 assert.match(client, /Trusted\.Citizen\.Wait\(Trusted\.math\.random\(1100, 1400\)\)/);
 assert.match(client, /waitForGameplayDetection\(Trusted\.math\.random\(850, 1150\)\)/);
 assert.match(client, /waitForGameplayDetection\(Trusted\.math\.random\(1700, 2300\)\)/);
+assert.match(
+  client,
+  /local function waitForNoClipActivation\(\)\s*if not clientFullyInitialized then\s*waitForGameplayDetection\(100\)\s*return\s*end\s*waitForGameplayDetection\(10000\)/,
+);
 assert.match(server, /nextMovementDelayMs = math\.random\(850, 1150\)/);
 assert.match(server, /nextMovementDelayMs = math\.random\(850, 1150\)/g);
 

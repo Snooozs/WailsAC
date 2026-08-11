@@ -15,6 +15,7 @@ const sharedJsPath = path.join(repoRoot, "Wails", "stuff", "shared", "shared.js"
 const sharedLuaPath = path.join(repoRoot, "Wails", "stuff", "shared", "shared.lua");
 const sharedJs = fs.readFileSync(sharedJsPath, "utf8");
 const sharedLua = fs.readFileSync(sharedLuaPath, "utf8");
+const ingressJs = fs.readFileSync(path.join(repoRoot, "Wails", "stuff", "server", "ingress.js"), "utf8");
 const clientLua = fs.readFileSync(path.join(repoRoot, "Wails", "stuff", "client", "client.lua"), "utf8");
 const serverLua = fs.readFileSync(path.join(repoRoot, "Wails", "stuff", "server", "server.lua"), "utf8");
 
@@ -30,6 +31,9 @@ assert.match(sharedLua, /localEventDispatchActive\[eventName\] = true/);
 assert.doesNotMatch(sharedLua, /^\s*Trigger(?:LatentServer|Server)?EventInternal\s*=/m);
 assert.doesNotMatch(sharedLua, /pendingInstalledServerEvents/);
 assert.match(sharedLua, /allowed or state == 'pending'.*dispatchInstalledServerEvent/);
+assert.match(sharedLua, /declaredClientloaderSources/);
+assert.match(sharedLua, /@@clientloader: /);
+assert.match(ingressJs, /GetNumResourceMetadata\(name, 'clientloader'\)/);
 assert.match(sharedJs, /Number\(globalThis\.source\) !== 65535/);
 assert.match(sharedJs, /clientNetworkEvents\.has\(eventName\)/);
 assert.match(sharedJs, /localEventDispatchActive\.add\(eventName\)/);
@@ -269,6 +273,76 @@ assert.deepEqual(luaLateBridgeResults, [
   2,
   "inventory:late-bridge:7",
   "inventory:late-bridge:7",
+]);
+
+const luaDeclaredClientloaderResults = runLuaVector(`
+  local sent, intents = {}, {}
+  function IsDuplicityVersion() return false end
+  function GetCurrentResourceName() return 'managed_resource' end
+  function GetInvokingResource() return nil end
+  function GetNumResourceMetadata(_, key) return key == 'clientloader' and 1 or 0 end
+  function GetResourceMetadata(_, key, index)
+    if key == 'clientloader' and index == 0 then return 'scripts/core/client/main.lua' end
+  end
+  function TriggerServerEventInternal(eventName) sent[#sent + 1] = eventName end
+  function TriggerServerEvent(eventName) return TriggerServerEventInternal(eventName) end
+  exports = { Wails = {} }
+  function exports.Wails:RegisterInstalledEventBridge(runtimeKind)
+    assert(runtimeKind == 'lua')
+    return function(eventName, file, line)
+      intents[#intents + 1] = eventName .. '|' .. file .. '|' .. tostring(line)
+      return true
+    end
+  end
+  function exports.Wails:ObserveInstalledAction() return true end
+  ${sharedLua}
+  local declared = assert(load(
+    "return function() TriggerServerEvent('randale:player:requestLoad') end",
+    '@@clientloader: scripts/core/client/main.lua'
+  ))()
+  declared()
+  local undeclared = assert(load(
+    "return function() TriggerServerEvent('randale:player:forgedLoad') end",
+    '@@clientloader: scripts/core/client/forged.lua'
+  ))()
+  undeclared()
+  return #sent, #intents, sent[1], intents[1]
+`, 4);
+assert.deepEqual(luaDeclaredClientloaderResults, [
+  1,
+  1,
+  "randale:player:requestLoad",
+  "randale:player:requestLoad|scripts/core/client/main.lua|1",
+]);
+
+const luaCfxDoubleAtSourceResults = runLuaVector(`
+  local sent, intents = {}, {}
+  function IsDuplicityVersion() return false end
+  function GetCurrentResourceName() return 'managed_resource' end
+  function GetInvokingResource() return nil end
+  function TriggerServerEventInternal(eventName) sent[#sent + 1] = eventName end
+  function TriggerServerEvent(eventName) return TriggerServerEventInternal(eventName) end
+  exports = { Wails = {} }
+  function exports.Wails:RegisterInstalledEventBridge()
+    return function(eventName, file, line)
+      intents[#intents + 1] = eventName .. '|' .. file .. '|' .. tostring(line)
+      return true
+    end
+  end
+  function exports.Wails:ObserveInstalledAction() return true end
+  ${sharedLua}
+  local cfxLoaded = assert(load(
+    "return function() TriggerServerEvent('__clientloader_managed_resource') end",
+    '@@managed_resource/clientloader/clientloader.lua'
+  ))()
+  cfxLoaded()
+  return #sent, #intents, sent[1], intents[1]
+`, 4);
+assert.deepEqual(luaCfxDoubleAtSourceResults, [
+  1,
+  1,
+  "__clientloader_managed_resource",
+  "__clientloader_managed_resource|clientloader/clientloader.lua|1",
 ]);
 
 const luaServerGateResults = runLuaVector(`
@@ -732,9 +806,13 @@ try {
   const mixedPath = path.join(fixtureRoot, "mixed");
   const ignoredPath = path.join(fixtureRoot, "ignored");
   const escrowPath = path.join(fixtureRoot, "escrow");
+  const clientloaderPath = path.join(fixtureRoot, "clientloader");
   fs.mkdirSync(mixedPath);
   fs.mkdirSync(ignoredPath);
   fs.mkdirSync(escrowPath);
+  fs.mkdirSync(clientloaderPath);
+  fs.mkdirSync(path.join(clientloaderPath, "clientloader"));
+  fs.mkdirSync(path.join(clientloaderPath, "scripts", "core", "client"), { recursive: true });
   fs.writeFileSync(path.join(mixedPath, "fxmanifest.lua"), "fx_version 'cerulean'\r\nclient_script 'client.lua'\r\nserver_script 'server.js'\r\n");
   fs.writeFileSync(path.join(mixedPath, "client.lua"), [
     "TriggerServerEvent('inventory:take', 7)",
@@ -751,6 +829,17 @@ try {
   fs.writeFileSync(path.join(ignoredPath, "fxmanifest.lua"), "shared_script '@Wails/stuff/include.lua'\nclient_script 'client.lua'\n");
   fs.writeFileSync(path.join(escrowPath, "fxmanifest.lua"), "client_script 'client.lua'\n");
   fs.writeFileSync(path.join(escrowPath, ".fxap"), "protected");
+  fs.writeFileSync(path.join(clientloaderPath, "fxmanifest.lua"), [
+    "shared_script 'clientloader/clientloader.lua'",
+    "clientloader 'scripts/core/client/main.lua'",
+    "server_script 'server.lua'",
+    "",
+  ].join("\n"));
+  fs.writeFileSync(path.join(clientloaderPath, "clientloader", "clientloader.lua"), "TriggerServerEvent(loaderEventName)\n");
+  fs.writeFileSync(path.join(clientloaderPath, "scripts", "core", "client", "main.lua"),
+    "TriggerServerEvent('randale:player:requestLoad')\n");
+  fs.writeFileSync(path.join(clientloaderPath, "server.lua"),
+    "RegisterNetEvent('randale:player:requestLoad')\n");
 
   const resources = [
     { name: "mixed", path: mixedPath, manifest: "fxmanifest.lua", hasLua: true, hasJs: true, ignore: false,
@@ -759,14 +848,16 @@ try {
       scripts: { client: ["client.lua"], server: [], shared: [] } },
     { name: "escrow", path: escrowPath, manifest: "fxmanifest.lua", hasLua: true, hasJs: false, ignore: false,
       scripts: { client: ["client.lua"], server: [], shared: [] } },
+    { name: "clientloader", path: clientloaderPath, manifest: "fxmanifest.lua", hasLua: true, hasJs: false, ignore: false,
+      scripts: { client: ["scripts/core/client/main.lua"], server: ["server.lua"], shared: ["clientloader/clientloader.lua"] } },
   ];
   const first = runInstaller(resources, ["ignored"]);
-  assert.equal(first.installed, 1, JSON.stringify(first));
+  assert.equal(first.installed, 2, JSON.stringify(first));
   assert.equal(first.removed, 1);
   assert.equal(first.skipped, 1);
   assert.deepEqual(first.errors, []);
   assert.deepEqual(first.coverage.totals, {
-    total: 3, instrumented: 1, ignored: 1, escrow: 1, unsupported: 0, failed: 0, dynamic: 1,
+    total: 4, instrumented: 2, ignored: 1, escrow: 1, unsupported: 0, failed: 0, dynamic: 2,
   });
   assert.match(first.coverage.fingerprint, /^[0-9a-f]{64}$/);
   const mixedCoverage = first.coverage.resources.find((entry) => entry.name === "mixed");
@@ -788,6 +879,13 @@ try {
   assert.equal(mixedCoverage.dynamicHandlers, 1);
   assert.equal(first.coverage.resources.find((entry) => entry.name === "ignored").status, "ignored");
   assert.equal(first.coverage.resources.find((entry) => entry.name === "escrow").status, "escrow");
+  const clientloaderCoverage = first.coverage.resources.find((entry) => entry.name === "clientloader");
+  assert.deepEqual(clientloaderCoverage.outgoing, [
+    { name: "randale:player:requestLoad", runtime: "lua", file: "scripts/core/client/main.lua", line: 1 },
+  ]);
+  assert.deepEqual(clientloaderCoverage.handlers, [
+    { name: "randale:player:requestLoad", runtime: "lua", file: "server.lua", line: 1 },
+  ]);
   const mixedManifest = fs.readFileSync(path.join(mixedPath, "fxmanifest.lua"), "utf8");
   assert.match(mixedManifest, /wails_shared_integration '1'/);
   assert.match(mixedManifest, /@Wails\/stuff\/shared\/shared\.lua/);
@@ -796,21 +894,21 @@ try {
   assert.doesNotMatch(fs.readFileSync(path.join(ignoredPath, "fxmanifest.lua"), "utf8"), /@Wails\/stuff\//);
 
   const second = runInstaller(resources, ["ignored"]);
-  assert.equal(second.unchanged, 2);
+  assert.equal(second.unchanged, 3);
   assert.equal(second.skipped, 1);
   assert.equal(second.coverage.fingerprint, first.coverage.fingerprint,
     "managed manifest entries must not change the stable coverage fingerprint");
   assert.equal((fs.readFileSync(path.join(mixedPath, "fxmanifest.lua"), "utf8").match(/wails_shared_integration/g) || []).length, 1);
 
   const uninstalled = runInstaller(resources, ["ignored"], "uninstall");
-  assert.equal(uninstalled.removed, 1);
+  assert.equal(uninstalled.removed, 2);
   assert.equal(uninstalled.unchanged, 1);
   assert.equal(uninstalled.skipped, 1);
   assert.deepEqual(uninstalled.errors, []);
   assert.doesNotMatch(fs.readFileSync(path.join(mixedPath, "fxmanifest.lua"), "utf8"), /@Wails\/stuff\//);
 
   const secondUninstall = runInstaller(resources, ["ignored"], "uninstall");
-  assert.equal(secondUninstall.unchanged, 2);
+  assert.equal(secondUninstall.unchanged, 3);
   assert.equal(secondUninstall.skipped, 1);
   assert.deepEqual(secondUninstall.errors, []);
 } finally {

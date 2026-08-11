@@ -28,6 +28,8 @@ local originalTablePack = table.pack
 local originalTableUnpack = table.unpack
 local originalSelect = select
 local originalGetGameTimer = GetGameTimer
+local originalGetNumResourceMetadata = GetNumResourceMetadata
+local originalGetResourceMetadata = GetResourceMetadata
 
 local function validEventName(eventName)
     return type(eventName) == 'string'
@@ -239,6 +241,55 @@ if isServer then
 else
     local clientNetworkEvents = {}
     local localEventDispatchActive = {}
+    local declaredClientloaderSources = {}
+
+    local function normalizeDeclaredClientSource(value)
+        if originalType(value) ~= 'string' or #value < 1 or #value > 512
+            or originalStringFind(value, '[%z\r\n]') ~= nil
+        then
+            return nil
+        end
+        value = originalStringGsub(value, '\\', '/')
+        value = originalStringGsub(value, '^%./', '')
+        if originalStringSub(value, 1, 1) == '@'
+            or originalStringSub(value, 1, 1) == '/'
+            or originalStringFind(value, '^%a:') ~= nil
+            or value == '..'
+            or originalStringSub(value, 1, 3) == '../'
+            or originalStringFind(value, '/../', 1, true) ~= nil
+            or originalStringSub(value, -3) == '/..'
+        then
+            return nil
+        end
+        return value
+    end
+
+    -- Some frameworks expose only a small bootstrap file as shared_script and declare the actual
+    -- client Lua files through custom `clientloader` metadata. FiveM then executes those declared
+    -- files with sources such as `@@clientloader: scripts/core/client/main.lua`, not `@core/...`.
+    -- Bind only exact, manifest-declared paths to this resource; an arbitrary executor-selected
+    -- chunk name must not become a managed caller merely by using the clientloader prefix.
+    if originalType(originalGetNumResourceMetadata) == 'function'
+        and originalType(originalGetResourceMetadata) == 'function'
+    then
+        local countOk, count = originalPcall(originalGetNumResourceMetadata, currentResourceName, 'clientloader')
+        if countOk and originalType(count) == 'number'
+            and count == originalMathFloor(count) and count >= 0 and count <= 1024
+        then
+            for index = 0, count - 1 do
+                local metadataOk, sourcePath = originalPcall(
+                    originalGetResourceMetadata,
+                    currentResourceName,
+                    'clientloader',
+                    index
+                )
+                sourcePath = metadataOk and normalizeDeclaredClientSource(sourcePath) or nil
+                if sourcePath and originalStringLower(originalStringSub(sourcePath, -4)) == '.lua' then
+                    declaredClientloaderSources[sourcePath] = true
+                end
+            end
+        end
+    end
 
     local function managedCallerInfo()
         if originalType(originalDebugGetInfo) ~= 'function' then return false end
@@ -249,6 +300,17 @@ else
             local info = originalDebugGetInfo(level, 'Sl')
             if not info then break end
             local sourceName = info.source
+            -- Cfx names ordinary resource chunks with a double-at Lua source (`@@core/file.lua`)
+            -- so debug.short_src is rendered as `@core/file.lua`. Keep the full, non-truncated
+            -- source for callsite lines but normalize that one Cfx display marker before matching
+            -- the owning resource. A declared `@@clientloader: ...` chunk is a separate format and
+            -- remains bound to its exact manifest metadata below.
+            if originalType(sourceName) == 'string'
+                and originalStringSub(sourceName, 1, 2) == '@@'
+                and originalStringSub(sourceName, 1, 16) ~= '@@clientloader: '
+            then
+                sourceName = originalStringSub(sourceName, 2)
+            end
             if originalType(sourceName) == 'string'
                 and originalStringSub(sourceName, 1, #expectedPrefix) == expectedPrefix
             then
@@ -261,6 +323,17 @@ else
                 if #relativeSource >= 1 and #relativeSource <= 512
                     and not originalStringFind(relativeSource, '[%z\r\n]')
                     and not originalStringFind(relativeSource, '../', 1, true)
+                    and line and line == originalMathFloor(line) and line >= 1 and line <= 10000000
+                then
+                    return { file = relativeSource, line = line }
+                end
+            end
+            if originalType(sourceName) == 'string'
+                and originalStringSub(sourceName, 1, 16) == '@@clientloader: '
+            then
+                local relativeSource = normalizeDeclaredClientSource(originalStringSub(sourceName, 17))
+                local line = tonumber(info.currentline)
+                if relativeSource and declaredClientloaderSources[relativeSource] == true
                     and line and line == originalMathFloor(line) and line >= 1 and line <= 10000000
                 then
                     return { file = relativeSource, line = line }
