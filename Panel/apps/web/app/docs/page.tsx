@@ -205,10 +205,11 @@ export default function DocsPage() {
               id="server-cfg"
               kicker="02 · Required capabilities"
               title="server.cfg"
-              description="Both lines must be loaded before Wails starts. The first permits Wails to run its protected server command flow; the second permits the isolated installer worker."
+              description="All required permissions must be loaded before Wails starts. They permit the protected command flow and the isolated installer runtime."
             >
               <CodeBlock label="server.cfg">{`add_ace resource.Wails command allow
 add_unsafe_child_process_permission "Wails"
+add_unsafe_worker_permission "Wails"
 
 ensure Wails`}</CodeBlock>
               <div className="mt-4 grid gap-4 md:grid-cols-2">
@@ -216,7 +217,10 @@ ensure Wails`}</CodeBlock>
                   Resources instrumented by the managed installer do not need their own ACE entry. The installed hook accepts only Wails&apos; fixed native allowlist and fixed short authorization window.
                 </Note>
                 <Note title="Restart after permission changes" warning>
-                  When either required line was missing, update server.cfg and restart the complete FXServer process. Do not rely on only <code className="font-mono text-foreground">restart Wails</code>.
+                  When a required line was missing, update server.cfg and restart the complete FXServer process. Do not rely on only <code className="font-mono text-foreground">restart Wails</code>.
+                </Note>
+                <Note title="Automatic permission migration">
+                  Existing installations that already grant the Wails child-process permission can add the missing worker permission automatically. When txAdmin is active, Wails schedules the required complete FXServer restart automatically.
                 </Note>
               </div>
             </DocsSection>

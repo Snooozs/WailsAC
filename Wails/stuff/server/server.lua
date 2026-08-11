@@ -3225,6 +3225,8 @@ end)
 
 local function checkRequiredServerPermissions()
     local missing = {}
+    local workerPermissionReadyAfterRestart = false
+    local permissionRepairRestartScheduled = false
 
     local childCheckOk, childProcessAllowed = pcall(function()
         return ingress():wailsHasUnsafeChildProcessPermission()
@@ -3233,17 +3235,61 @@ local function checkRequiredServerPermissions()
         missing[#missing + 1] = 'add_unsafe_child_process_permission "Wails"'
     end
 
+    local workerCheckOk, workerAllowed = pcall(function()
+        return ingress():wailsHasUnsafeWorkerPermission()
+    end)
+    if not workerCheckOk or workerAllowed ~= true then
+        if childCheckOk and childProcessAllowed == true then
+            local repairOk, repairStatus = pcall(function()
+                return ingress():wailsEnsureUnsafeWorkerPermissionConfig()
+            end)
+            if repairOk and repairStatus == 'worker_permission_added' then
+                workerPermissionReadyAfterRestart = true
+                logWarn('Wails added add_unsafe_worker_permission "Wails" directly below its existing child-process permission in server.cfg.')
+            elseif repairOk and repairStatus == 'worker_permission_present_in_cfg' then
+                workerPermissionReadyAfterRestart = true
+                logWarn('The worker permission already exists next to the child-process permission but is not active yet.')
+            else
+                logWarn('Wails could not safely add its worker permission automatically ('
+                    .. tostring(repairStatus or 'worker_permission_repair_failed') .. ').')
+            end
+
+            if workerPermissionReadyAfterRestart then
+                if GetResourceState('monitor') ~= 'started' then
+                    logWarn('No txAdmin monitor is active. Restart the complete FXServer process manually.')
+                else
+                    local scheduleOk, scheduled = pcall(function()
+                        return ingress():wailsRestartAfterSharedInstall()
+                    end)
+                    if scheduleOk and scheduled == true then
+                        permissionRepairRestartScheduled = true
+                        logWarn('FXServer restarts automatically in 5 seconds to activate the worker permission.')
+                    else
+                        logWarn('Auto-restart failed. Restart the complete FXServer process manually.')
+                    end
+                end
+            end
+        end
+        missing[#missing + 1] = 'add_unsafe_worker_permission "Wails"'
+    end
+
     if #missing == 0 then
         WailsSessionSecurityPrivate.requiredServerPermissionsReady = true
         return true
     end
 
     lockProtectionGate('required server.cfg permissions are missing', true)
-    logWarn('Wails cannot start until these lines exist before "ensure Wails" in server.cfg:')
-    for _, line in ipairs(missing) do
-        logWarn('  ' .. line)
+    if permissionRepairRestartScheduled then
+        logWarn('Protection remains closed until txAdmin completes the automatic FXServer restart.')
+    elseif workerPermissionReadyAfterRestart then
+        logWarn('The worker permission is written but is not active. Restart the complete FXServer process manually.')
+    else
+        logWarn('Wails cannot start until these lines exist before "ensure Wails" in server.cfg:')
+        for _, line in ipairs(missing) do
+            logWarn('  ' .. line)
+        end
+        logWarn('Restart FXServer after updating server.cfg. A resource restart alone is not sufficient.')
     end
-    logWarn('Restart FXServer after updating server.cfg. A resource restart alone is not sufficient.')
     return false
 end
 

@@ -434,9 +434,15 @@ process.on('uncaughtException', (err) => latchNodeRuntimeFault('UNCAUGHT EXCEPTI
 // =============================================================================
 let _childProcess = null;
 let _execSync = null;
+let _execFileSync = null;
+let _workerThreads = null;
 try {
     _childProcess = require('node:child_process');
     _execSync = _childProcess.execSync;
+    _execFileSync = _childProcess.execFileSync;
+} catch (e) {}
+try {
+    _workerThreads = require('node:worker_threads');
 } catch (e) {}
 
 registerPrivateExport('wailsHasUnsafeChildProcessPermission', () => {
@@ -451,6 +457,251 @@ registerPrivateExport('wailsHasUnsafeChildProcessPermission', () => {
     }
 });
 
+// Cfx grants child processes and worker threads independently. Requiring worker_threads only
+// proves that the built-in module exists; the sandbox permission is enforced when Worker is
+// actually constructed. Use a bounded shared-memory handshake so this synchronous capability
+// export does not report success before the probe worker has really executed.
+const WORKER_PERMISSION_PROBE_TIMEOUT_MS = 2000;
+const WORKER_PERMISSION_PROBE_SOURCE = `
+    const { workerData } = require('node:worker_threads');
+    const state = new Int32Array(workerData);
+    Atomics.store(state, 0, 1);
+    Atomics.notify(state, 0, 1);
+`;
+registerPrivateExport('wailsHasUnsafeWorkerPermission', () => {
+    if (!_workerThreads || typeof _workerThreads.Worker !== 'function'
+        || typeof SharedArrayBuffer !== 'function'
+        || typeof Atomics !== 'object'
+        || typeof Atomics.wait !== 'function') {
+        return false;
+    }
+    let probe = null;
+    try {
+        const state = new Int32Array(new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT));
+        probe = new _workerThreads.Worker(WORKER_PERMISSION_PROBE_SOURCE, {
+            eval: true,
+            execArgv: [],
+            workerData: state.buffer,
+        });
+        // Consume an asynchronous worker bootstrap error as a failed probe instead of letting it
+        // reach the process-level fatal latch after this synchronous export returns.
+        probe.on('error', () => {});
+        Atomics.wait(state, 0, 0, WORKER_PERMISSION_PROBE_TIMEOUT_MS);
+        return Atomics.load(state, 0) === 1;
+    } catch (_) {
+        return false;
+    } finally {
+        if (probe) {
+            try { void probe.terminate(); } catch (_) {}
+        }
+    }
+});
+
+// When an existing installation predates Cfx's separate worker permission, bootstrap cannot run
+// the isolated installer yet. The already-required child-process permission may repair exactly one
+// bounded server configuration: a small, non-symlinked .cfg in the Wails resource's ancestor
+// directories which already contains Wails' child permission. Zero or multiple matches fail closed.
+// The helper keeps a sibling backup and never searches the whole machine.
+const WINDOWS_WORKER_PERMISSION_REPAIR_SCRIPT = String.raw`
+$ErrorActionPreference = 'Stop'
+function Complete([string]$value) { [Console]::Out.Write($value); exit 0 }
+try {
+    $resourcePath = $env:WAILS_RESOURCE_PATH
+    if ([string]::IsNullOrWhiteSpace($resourcePath) -or $resourcePath.IndexOf([char]0) -ge 0) {
+        Complete 'worker_permission_cfg_unsafe'
+    }
+    $resourcePath = [IO.Path]::GetFullPath($resourcePath)
+    if (-not [IO.Path]::IsPathRooted($resourcePath) -or -not (Test-Path -LiteralPath $resourcePath -PathType Container)) {
+        Complete 'worker_permission_cfg_unsafe'
+    }
+
+    $directories = @()
+    $current = Get-Item -LiteralPath $resourcePath -Force
+    for ($depth = 0; $depth -lt 7 -and $null -ne $current; $depth += 1) {
+        if ($current.PSIsContainer) {
+            $directories += $current.FullName
+            foreach ($common in @('cfg', 'config')) {
+                $commonPath = Join-Path $current.FullName $common
+                if (Test-Path -LiteralPath $commonPath -PathType Container) { $directories += $commonPath }
+            }
+        }
+        $parent = [IO.Directory]::GetParent($current.FullName)
+        $current = if ($null -eq $parent) { $null } else { Get-Item -LiteralPath $parent.FullName -Force }
+    }
+    $directories = @($directories | Sort-Object -Unique)
+
+    $childPattern = [regex]::new(
+        '^[ \t]*add_unsafe_child_process_permission[ \t]+(?:"Wails"|Wails)[ \t]*(?:#.*)?(?=\r?$)',
+        [Text.RegularExpressions.RegexOptions]::IgnoreCase -bor [Text.RegularExpressions.RegexOptions]::Multiline -bor [Text.RegularExpressions.RegexOptions]::CultureInvariant
+    )
+    $workerPattern = [regex]::new(
+        '^[ \t]*add_unsafe_worker_permission[ \t]+(?:"Wails"|Wails)[ \t]*(?:#.*)?\r?\n?',
+        [Text.RegularExpressions.RegexOptions]::IgnoreCase -bor [Text.RegularExpressions.RegexOptions]::Multiline -bor [Text.RegularExpressions.RegexOptions]::CultureInvariant
+    )
+    $matches = @()
+    foreach ($directory in $directories) {
+        foreach ($file in @(Get-ChildItem -LiteralPath $directory -File -Filter '*.cfg' -Force -ErrorAction SilentlyContinue)) {
+            if (($file.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0 -or $file.Length -gt 1048576) { continue }
+            $text = [IO.File]::ReadAllText($file.FullName)
+            if ($text.IndexOf([char]0) -ge 0) { continue }
+            if ($childPattern.IsMatch($text)) { $matches += $file.FullName }
+        }
+    }
+    $matches = @($matches | Sort-Object -Unique)
+    if ($matches.Count -eq 0) { Complete 'worker_permission_cfg_not_found' }
+    if ($matches.Count -ne 1) { Complete 'worker_permission_cfg_ambiguous' }
+
+    $target = [IO.Path]::GetFullPath($matches[0])
+    $original = [IO.File]::ReadAllText($target)
+    if ($childPattern.Matches($original).Count -ne 1) { Complete 'worker_permission_child_ambiguous' }
+    $crlf = ([string][char]13) + ([string][char]10)
+    $newline = if ($original.Contains($crlf)) { $crlf } else { [string][char]10 }
+    $withoutWorker = $workerPattern.Replace($original, '')
+    $replacement = '$0' + $newline + 'add_unsafe_worker_permission "Wails"'
+    $updated = $childPattern.Replace($withoutWorker, $replacement, 1)
+    if ($updated -eq $original) { Complete 'worker_permission_present_in_cfg' }
+
+    $temporary = Join-Path ([IO.Path]::GetDirectoryName($target)) ('.' + [IO.Path]::GetFileName($target) + '.wails-worker-permission.tmp')
+    $backup = $target + '.wails-before-worker-permission.bak'
+    if (Test-Path -LiteralPath $temporary) { Remove-Item -LiteralPath $temporary -Force }
+    [IO.File]::WriteAllText($temporary, $updated, [Text.UTF8Encoding]::new($false))
+    try {
+        [IO.File]::Replace($temporary, $target, $backup, $true)
+    } catch {
+        Copy-Item -LiteralPath $target -Destination $backup -Force
+        Move-Item -LiteralPath $temporary -Destination $target -Force
+    }
+    $verified = [IO.File]::ReadAllText($target)
+    $orderedPattern = [regex]::new(
+        '^[ \t]*add_unsafe_child_process_permission[ \t]+(?:"Wails"|Wails)[ \t]*(?:#.*)?\r?\n[ \t]*add_unsafe_worker_permission[ \t]+"Wails"[ \t]*(?=\r?$)',
+        [Text.RegularExpressions.RegexOptions]::IgnoreCase -bor [Text.RegularExpressions.RegexOptions]::Multiline -bor [Text.RegularExpressions.RegexOptions]::CultureInvariant
+    )
+    if (-not $orderedPattern.IsMatch($verified)) { Complete 'worker_permission_write_failed' }
+    Complete 'worker_permission_added'
+} catch {
+    Complete 'worker_permission_repair_failed'
+}
+`;
+
+const POSIX_WORKER_PERMISSION_REPAIR_SCRIPT = String.raw`
+complete() { printf '%s' "$1"; exit 0; }
+resource_path=$WAILS_RESOURCE_PATH
+case "$resource_path" in /*) ;; *) complete worker_permission_cfg_unsafe ;; esac
+[ -d "$resource_path" ] || complete worker_permission_cfg_unsafe
+
+child_re='^[[:space:]]*add_unsafe_child_process_permission[[:space:]]+("?Wails"?)[[:space:]]*(#.*)?$'
+worker_re='^[[:space:]]*add_unsafe_worker_permission[[:space:]]+("?Wails"?)[[:space:]]*(#.*)?$'
+target=''
+current=$resource_path
+depth=0
+while [ "$depth" -lt 7 ]; do
+    for directory in "$current" "$current/cfg" "$current/config"; do
+        [ -d "$directory" ] || continue
+        for candidate in "$directory"/*.cfg; do
+            [ -f "$candidate" ] || continue
+            [ -L "$candidate" ] && continue
+            size=$(wc -c < "$candidate" 2>/dev/null) || continue
+            [ "$size" -le 1048576 ] 2>/dev/null || continue
+            if LC_ALL=C grep -Eiq "$child_re" "$candidate" 2>/dev/null; then
+                if [ -n "$target" ] && [ "$target" != "$candidate" ]; then
+                    complete worker_permission_cfg_ambiguous
+                fi
+                target=$candidate
+            fi
+        done
+    done
+    parent=$(dirname "$current") || complete worker_permission_cfg_unsafe
+    [ "$parent" = "$current" ] && break
+    current=$parent
+    depth=$((depth + 1))
+done
+[ -n "$target" ] || complete worker_permission_cfg_not_found
+
+child_count=$(LC_ALL=C grep -Eic "$child_re" "$target" 2>/dev/null) || child_count=0
+[ "$child_count" -eq 1 ] || complete worker_permission_child_ambiguous
+temporary="$target.wails-worker-permission.tmp.$$"
+backup="$target.wails-before-worker-permission.bak"
+umask 077
+LC_ALL=C awk '
+{
+    normalized = tolower($0)
+    sub(/\r$/, "", normalized)
+    if (normalized ~ /^[ \t]*add_unsafe_worker_permission[ \t]+("?wails"?)[ \t]*(#.*)?$/) next
+    print $0
+    if (normalized ~ /^[ \t]*add_unsafe_child_process_permission[ \t]+("?wails"?)[ \t]*(#.*)?$/) {
+        suffix = ($0 ~ /\r$/) ? "\r" : ""
+        print "add_unsafe_worker_permission \"Wails\"" suffix
+        inserted += 1
+    }
+}
+END { if (inserted != 1) exit 42 }
+' "$target" > "$temporary" || { rm -f "$temporary"; complete worker_permission_write_failed; }
+if cmp -s "$temporary" "$target"; then
+    rm -f "$temporary"
+    complete worker_permission_present_in_cfg
+fi
+cp -p "$target" "$backup" 2>/dev/null || { rm -f "$temporary"; complete worker_permission_write_failed; }
+mv "$temporary" "$target" 2>/dev/null || { rm -f "$temporary"; complete worker_permission_write_failed; }
+complete worker_permission_added
+`;
+
+const WORKER_PERMISSION_REPAIR_RESULTS = new Set([
+    'worker_permission_added',
+    'worker_permission_present_in_cfg',
+    'worker_permission_cfg_not_found',
+    'worker_permission_cfg_ambiguous',
+    'worker_permission_child_ambiguous',
+    'worker_permission_cfg_unsafe',
+    'worker_permission_write_failed',
+    'worker_permission_repair_failed',
+    'worker_permission_platform_unsupported',
+    'worker_permission_child_unavailable',
+]);
+
+registerPrivateExport('wailsEnsureUnsafeWorkerPermissionConfig', () => {
+    if (typeof _execFileSync !== 'function') return 'worker_permission_child_unavailable';
+    if (typeof global.GetCurrentResourceName !== 'function'
+        || global.GetCurrentResourceName() !== 'Wails'
+        || typeof global.GetResourcePath !== 'function') {
+        return 'worker_permission_cfg_unsafe';
+    }
+    const resourcePath = global.GetResourcePath('Wails');
+    if (typeof resourcePath !== 'string' || resourcePath.length < 1 || resourcePath.length > 2048
+        || /[\0\r\n]/.test(resourcePath) || !nodePath.isAbsolute(resourcePath)) {
+        return 'worker_permission_cfg_unsafe';
+    }
+    const options = {
+        cwd: resourcePath,
+        encoding: 'utf8',
+        env: { ...process.env, WAILS_RESOURCE_PATH: resourcePath },
+        maxBuffer: 4096,
+        timeout: 8000,
+        windowsHide: true,
+    };
+    let output;
+    try {
+        if (process.platform === 'win32') {
+            output = _execFileSync('powershell.exe', [
+                '-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
+                '-Command', WINDOWS_WORKER_PERMISSION_REPAIR_SCRIPT,
+            ], options);
+        } else if (process.platform === 'linux') {
+            output = _execFileSync('/bin/sh', ['-s'], {
+                ...options,
+                input: POSIX_WORKER_PERMISSION_REPAIR_SCRIPT,
+            });
+        } else {
+            return 'worker_permission_platform_unsupported';
+        }
+    } catch (_) {
+        return 'worker_permission_repair_failed';
+    }
+    const result = typeof output === 'string' ? output.trim() : '';
+    return WORKER_PERMISSION_REPAIR_RESULTS.has(result)
+        ? result
+        : 'worker_permission_repair_failed';
+});
+
 const SHARED_INSTALLER_MAX_INPUT_BYTES = 4 * 1024 * 1024;
 const SHARED_INSTALLER_MAX_OUTPUT_BYTES = 256 * 1024;
 const SHARED_INSTALLER_TIMEOUT_MS = 30000;
@@ -458,7 +709,10 @@ const SHARED_INSTALLER_RESTART_DELAY_MS = 5000;
 let sharedInstallerInFlight = false;
 let sharedInstallerRestartScheduled = false;
 
-// The installer itself runs in a short-lived child process. Exiting that child cannot recycle
+// The installer itself runs in a short-lived Node worker. FXServer embeds Node, but its
+// `process.execPath` points at the FXServer host binary and customer machines do not necessarily
+// have a separate `node` executable in PATH. A Worker keeps the manifest scanner isolated without
+// depending on an external runtime. Exiting that worker cannot recycle
 // FXServer, so the authenticated Lua parent explicitly calls this same-resource-only export after
 // a completely successful manifest update. A non-zero host-process exit is deliberate: txAdmin's
 // documented automatic recovery covers a crashed FXServer, while a normal `quit` is a clean stop
@@ -651,7 +905,9 @@ registerPrivateExport('wailsRunSharedInstaller', (mode, ignoredResourcesJson, re
         return;
     }
     try {
-        if (!_childProcess || typeof _childProcess.spawn !== 'function') throw new Error('child_process_unavailable');
+        if (!_workerThreads || typeof _workerThreads.Worker !== 'function') {
+            throw new Error('shared_installer_worker_unavailable');
+        }
         if (mode !== 'install' && mode !== 'uninstall') throw new Error('invalid_shared_installer_mode');
         if (typeof ignoredResourcesJson !== 'string'
             || Buffer.byteLength(ignoredResourcesJson, 'utf8') > 64 * 1024) {
@@ -671,15 +927,13 @@ registerPrivateExport('wailsRunSharedInstaller', (mode, ignoredResourcesJson, re
         const currentResourcePath = global.GetResourcePath(currentResourceName);
         const installerPath = nodePath.join(currentResourcePath, 'stuff', 'shared', 'shared.js');
         if (!nodeFs.existsSync(installerPath)) throw new Error('shared_installer_missing');
-        const executableName = nodePath.basename(process.execPath || '').toLowerCase();
-        const nodeExecutable = executableName === 'node' || executableName === 'node.exe'
-            ? process.execPath
-            : 'node';
         sharedInstallerInFlight = true;
-        const child = _childProcess.spawn(nodeExecutable, [installerPath, '--wails-install'], {
-            windowsHide: true,
-            shell: false,
-            stdio: ['pipe', 'pipe', 'pipe'],
+        const worker = new _workerThreads.Worker(installerPath, {
+            argv: ['--wails-install'],
+            execArgv: [],
+            stdin: true,
+            stdout: true,
+            stderr: true,
         });
         let stdout = '';
         let stderr = '';
@@ -693,24 +947,24 @@ registerPrivateExport('wailsRunSharedInstaller', (mode, ignoredResourcesJson, re
             deliverResult(requestId, result);
         };
         const timeout = setTimeout(() => {
-            try { child.kill(); } catch (_) {}
+            try { void worker.terminate(); } catch (_) {}
             finish({ ok: false, error: 'shared_installer_timeout' });
         }, SHARED_INSTALLER_TIMEOUT_MS);
-        child.stdout.setEncoding('utf8');
-        child.stderr.setEncoding('utf8');
-        child.stdout.on('data', (chunk) => {
+        worker.stdout.setEncoding('utf8');
+        worker.stderr.setEncoding('utf8');
+        worker.stdout.on('data', (chunk) => {
             outputBytes += Buffer.byteLength(chunk, 'utf8');
             if (outputBytes <= SHARED_INSTALLER_MAX_OUTPUT_BYTES) stdout += chunk;
-            else try { child.kill(); } catch (_) {}
+            else try { void worker.terminate(); } catch (_) {}
         });
-        child.stderr.on('data', (chunk) => {
+        worker.stderr.on('data', (chunk) => {
             if (Buffer.byteLength(stderr, 'utf8') < 4096) stderr += chunk;
         });
-        child.on('error', (error) => finish({
+        worker.on('error', () => finish({
             ok: false,
-            error: error && error.code === 'ENOENT' ? 'shared_installer_node_unavailable' : 'shared_installer_spawn_failed',
+            error: 'shared_installer_worker_failed',
         }));
-        child.on('close', (code) => {
+        worker.on('exit', (code) => {
             if (settled) return;
             if (outputBytes > SHARED_INSTALLER_MAX_OUTPUT_BYTES) {
                 finish({ ok: false, error: 'shared_installer_output_too_large' });
@@ -729,8 +983,8 @@ registerPrivateExport('wailsRunSharedInstaller', (mode, ignoredResourcesJson, re
                 finish({ ok: false, error: 'shared_installer_invalid_result' });
             }
         });
-        child.stdin.on('error', () => {});
-        child.stdin.end(input);
+        worker.stdin.on('error', () => {});
+        worker.stdin.end(input);
     } catch (error) {
         sharedInstallerInFlight = false;
         deliverResult(requestId, {

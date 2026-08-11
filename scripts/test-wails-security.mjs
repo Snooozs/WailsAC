@@ -6,6 +6,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { Worker } from "node:worker_threads";
 import luaparse from "luaparse";
 import { lua, lauxlib, lualib, to_luastring, to_jsstring } from "fengari";
 
@@ -494,7 +495,7 @@ assert.match(appSidebar, /title: "Docs", url: "\/docs"/);
 assert.match(commandPalette, /go\("\/docs"\)/);
 assert.match(
   docsPage,
-  /add_ace resource\.Wails command allow\nadd_unsafe_child_process_permission \"Wails\"\n\nensure Wails/,
+  /add_ace resource\.Wails command allow\nadd_unsafe_child_process_permission \"Wails\"\nadd_unsafe_worker_permission \"Wails\"\n\nensure Wails/,
 );
 for (const command of [
   "wails help",
@@ -603,6 +604,15 @@ assert.match(ingressAuth, /enrollmentMode: mode\.mode/);
 assert.match(ingressAuth, /\.\.\.\(challenge\.previousKeyId \? \{ installationKeyId: challenge\.previousKeyId \} : \{\}\)/);
 assert.doesNotMatch(ingressAuth, /installationEnrollmentExpiresAt: \{ gt: now \}/);
 assert.match(ingressAuth, /issuePendingSessionToken\(authRedis, sessionToken, \{/);
+assert.match(
+  ingressAuth,
+  /async function resolveAuthenticatedSessionMode\([\s\S]*db\.user\.findUnique\([\s\S]*select: \{ isAdmin: true \}[\s\S]*owner\?\.isAdmin \? "full" : "update_only"/,
+  "only the server-side owner admin role may exempt an outdated development resource from update-only mode",
+);
+assert.match(
+  ingressAuth,
+  /resolveAuthenticatedSessionMode\(license\.ownerId, updateRequired\)/,
+);
 assert.match(ingressAuthProtocol, /AUTH_PROTOCOL_VERSION = 4/);
 assert.match(ingressAuthProtocol, /createPublicKey/);
 assert.match(ingressAuthProtocol, /verify\(null, canonicalAuthProofBytes\(fields\), identity\.key/);
@@ -4082,6 +4092,16 @@ const requiredPermissionsBlock = blockBetween(
   "local function openProtectionGate()",
 );
 assert.match(requiredPermissionsBlock, /add_unsafe_child_process_permission "Wails"/);
+assert.match(requiredPermissionsBlock, /wailsHasUnsafeWorkerPermission\(\)/);
+assert.match(requiredPermissionsBlock, /add_unsafe_worker_permission "Wails"/);
+assert.match(requiredPermissionsBlock, /wailsEnsureUnsafeWorkerPermissionConfig\(\)/);
+assert.match(requiredPermissionsBlock, /repairStatus == 'worker_permission_added'/);
+assert.match(requiredPermissionsBlock, /workerPermissionReadyAfterRestart = true/);
+assert.match(requiredPermissionsBlock, /GetResourceState\('monitor'\) ~= 'started'/);
+assert.match(requiredPermissionsBlock, /wailsRestartAfterSharedInstall\(\)/);
+assert.match(requiredPermissionsBlock, /permissionRepairRestartScheduled = true/);
+assert.match(requiredPermissionsBlock, /FXServer restarts automatically in 5 seconds to activate the worker permission/);
+assert.match(requiredPermissionsBlock, /Protection remains closed until txAdmin completes the automatic FXServer restart/);
 assert.doesNotMatch(requiredPermissionsBlock, /IsPrincipalAceAllowed|ExecuteCommand/);
 assert.match(requiredPermissionsBlock, /requiredServerPermissionsReady = true/);
 assert.match(requiredPermissionsBlock, /lockProtectionGate\('required server\.cfg permissions are missing', true\)/);
@@ -6105,6 +6125,44 @@ assert.match(sharedInstallerRestartExport, /if \(sharedInstallerRestartScheduled
 assert.match(sharedInstallerRestartExport, /if \(typeof trustedProcessExit !== 'function'\) return false/);
 assert.match(sharedInstallerRestartExport, /setTimeout\(\(\) => trustedProcessExit\(1\), SHARED_INSTALLER_RESTART_DELAY_MS\)/);
 assert.match(nodeTransport, /const SHARED_INSTALLER_RESTART_DELAY_MS = 5000/);
+assert.match(nodeTransport, /require\('node:worker_threads'\)/);
+assert.match(nodeTransport, /registerPrivateExport\('wailsHasUnsafeWorkerPermission'/);
+assert.match(nodeTransport, /new _workerThreads\.Worker\(WORKER_PERMISSION_PROBE_SOURCE/);
+assert.match(nodeTransport, /Atomics\.wait\(state, 0, 0, WORKER_PERMISSION_PROBE_TIMEOUT_MS\)/);
+assert.match(nodeTransport, /return Atomics\.load\(state, 0\) === 1/);
+assert.match(nodeTransport, /registerPrivateExport\('wailsEnsureUnsafeWorkerPermissionConfig'/);
+assert.match(nodeTransport, /typeof _execFileSync !== 'function'/);
+assert.match(nodeTransport, /global\.GetCurrentResourceName\(\) !== 'Wails'/);
+assert.match(nodeTransport, /WINDOWS_WORKER_PERMISSION_REPAIR_SCRIPT/);
+assert.match(nodeTransport, /POSIX_WORKER_PERMISSION_REPAIR_SCRIPT/);
+assert.match(nodeTransport, /worker_permission_cfg_ambiguous/);
+assert.match(nodeTransport, /new _workerThreads\.Worker\(installerPath, \{/);
+assert.match(nodeTransport, /argv: \['--wails-install'\]/);
+assert.match(nodeTransport, /stdin: true,[\s\S]*stdout: true,[\s\S]*stderr: true/);
+assert.doesNotMatch(nodeTransport, /_childProcess\.spawn\(nodeExecutable/);
+
+const workerPermissionProbeState = new Int32Array(
+  new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT),
+);
+const workerPermissionProbe = new Worker(`
+  const { workerData } = require('node:worker_threads');
+  const state = new Int32Array(workerData);
+  Atomics.store(state, 0, 1);
+  Atomics.notify(state, 0, 1);
+`, {
+  eval: true,
+  execArgv: [],
+  workerData: workerPermissionProbeState.buffer,
+});
+workerPermissionProbe.on("error", () => {});
+Atomics.wait(workerPermissionProbeState, 0, 0, 2000);
+assert.equal(
+  Atomics.load(workerPermissionProbeState, 0),
+  1,
+  "worker permission capability probe must observe actual worker execution",
+);
+await workerPermissionProbe.terminate();
+
 assert.match(nodeTransport, /registerPrivateExport\('wailsCreateBanId',[\s\S]*nodeCrypto\.randomUUID\(\)/);
 assert.match(nodeTransport, /registerPrivateExport\('wailsUnban',[\s\S]*send\('unban', \{ banId \}\)/);
 assert.match(ingressHandlers, /banId: z\.string\(\)\.uuid\(\)\.optional\(\)/);

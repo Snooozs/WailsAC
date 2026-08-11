@@ -124,10 +124,18 @@ Panel/
   Der Endpunkt ist kein Convar mehr. `Wails/stuff/server/ingress.js` verbindet sich fest mit
   `https://ingress.wailsac.eu` (WebSocket: `wss://ingress.wailsac.eu`); es gibt keinen
   Ingress-/Lizenz-Convar. `server.cfg` braucht aber zwingend
-  `add_ace resource.Wails command allow` und `add_unsafe_child_process_permission "Wails"` vor
-  `ensure Wails`. `server.lua` prüft beides vor Auth/Update über echte Capability-Probes
-  (erlaubnispflichtiger interner `ExecuteCommand` und harmloser `execSync`-Aufruf) und hält das
-  Protection-Gate bei einer Fehlkonfiguration geschlossen. Ablauf:
+  `add_ace resource.Wails command allow`, `add_unsafe_child_process_permission "Wails"` und
+  `add_unsafe_worker_permission "Wails"` vor `ensure Wails`. `server.lua` prüft alle drei vor
+  Auth/Update über echte Capability-Probes (ACE-Prüfung, harmloser `execSync`-Aufruf und ein
+  begrenzter Worker-Start) und hält das
+  Protection-Gate bei einer Fehlkonfiguration geschlossen. Fehlt bei einer älteren Installation
+  nur die Worker-Permission, darf der bereits freigeschaltete Child-Prozess ausschließlich eine
+  eindeutig gefundene, kleine, nicht verlinkte `.cfg` in den begrenzten Elternverzeichnissen der
+  Wails-Resource anpassen, sofern sie bereits Wails' Child-Permission enthält. Er legt eine
+  Backup-Datei an und fügt die Worker-Zeile direkt darunter ein. Läuft txAdmins `monitor`-Resource,
+  plant Wails danach über den bestehenden kontrollierten Exit-Pfad automatisch einen vollständigen
+  FXServer-Neustart; ohne Supervisor bleibt es fail-closed und verlangt den Neustart manuell. Bei
+  keinem oder mehreren Treffern wird nichts verändert. Ablauf:
   1. `POST /auth` (kein License-Key, keine Signatur) — `apps/ingress-api` sucht die passende
      `License` rein über die Absender-IP des Requests (`License.serverIp` ist `@unique`, siehe
      `lib/license-check.ts` → `findLicenseByCallerIp`). Kein Treffer/gebannt/abgelaufen → 403.
@@ -175,6 +183,14 @@ Panel/
     Im kopierten lokalen Testserver danach den dort bewusst deaktivierten Auto-Update-Schalter
     erneut deaktivieren. Server selbst nicht neu starten/refreshen (bleibt Sache des Users), nur
     die Dateien bereitstellen und sagen, was er ausführen soll.
+    Eine absichtlich ältere oder unveröffentlichte lokale Resource erhält nur dann trotzdem eine
+    volle Ingress-Session, wenn ihre Lizenz einem in der Datenbank als Admin markierten
+    Wails-Account gehört. Diese Ausnahme wird ausschließlich serverseitig in `routes/auth.ts`
+    entschieden und entspricht dem bestehenden `ADMIN_EXEMPTED`-Integritätsurteil; sie ist weder
+    per Resource, Auth-Payload, Convar noch `server.cfg` anforderbar. Kundenlizenzen bleiben bei
+    einer veralteten Version strikt `update_only`. Mit aktiviertem Auto-Update aktualisiert sich
+    auch eine Admin-Lizenz weiterhin normal, weil `getUpdate` im vollen Sitzungsmodus verfügbar
+    bleibt.
   - **Bekannter Bug in FXServers Lua↔JS-Bridge (gefunden 2026-07-12 beim ersten echten Testlauf,
     zweite/finale Erkenntnis nach weiterem Testen):** ursprünglich dachten wir, nur rejectete
     JS-Promises würden von `Citizen.Await()` verschluckt (kommt als `nil` zurück statt als

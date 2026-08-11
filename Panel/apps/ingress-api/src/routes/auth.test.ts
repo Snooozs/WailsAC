@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 const { dbMock, redisMock, redisValues, issuedSessions } = vi.hoisted(() => ({
   dbMock: {
     license: { findUnique: vi.fn(), updateMany: vi.fn() },
+    user: { findUnique: vi.fn() },
     version: { findMany: vi.fn() },
   },
   redisValues: new Map<string, string>(),
@@ -68,13 +69,14 @@ beforeEach(() => {
 });
 
 describe("HTTP installation authentication", () => {
-  it("automatically enrolls the first Ed25519 identity and issues only a bound one-time token", async () => {
+  it("enrolls the first Ed25519 identity and gives an outdated admin-owned dev resource a full session", async () => {
     const { privateKey, publicKey } = generateKeyPairSync("ed25519");
     const publicDer = publicKey.export({ format: "der", type: "spki" });
     const publicKeyBase64 = publicDer.toString("base64");
     const keyId = createHash("sha256").update(publicDer).digest("hex");
     const license = {
       id: "license-1",
+      ownerId: "owner-admin",
       serverIp: "127.0.0.1",
       serverName: "Stored name",
       isBanned: false,
@@ -86,13 +88,14 @@ describe("HTTP installation authentication", () => {
       installationRotationPending: false,
     };
     dbMock.license.findUnique.mockImplementation(async () => license);
+    dbMock.user.findUnique.mockResolvedValue({ isAdmin: true });
     dbMock.license.updateMany.mockImplementation(async ({ data }: {
       data: Partial<typeof license>;
     }) => {
       Object.assign(license, data);
       return { count: 1 };
     });
-    dbMock.version.findMany.mockResolvedValue([{ version: "0.2.2" }]);
+    dbMock.version.findMany.mockResolvedValue([{ version: "0.2.3" }]);
     const app = express();
     app.use(authRouter);
     await new Promise<void>((resolve, reject) => {
@@ -142,7 +145,7 @@ describe("HTTP installation authentication", () => {
     expect(authResponse.status).toBe(200);
     const authBody = await authResponse.json() as Record<string, unknown>;
     expect(authBody).toMatchObject({
-      latestVersion: "0.2.2",
+      latestVersion: "0.2.3",
       protocolVersion: AUTH_PROTOCOL_VERSION,
       policySchemaVersion: POLICY_SCHEMA_VERSION,
       sessionMode: "full",
@@ -172,6 +175,10 @@ describe("HTTP installation authentication", () => {
         sessionMode: "full",
       }),
     ]);
+    expect(dbMock.user.findUnique).toHaveBeenCalledWith({
+      where: { id: "owner-admin" },
+      select: { isAdmin: true },
+    });
 
     const replay = await fetch(`${baseUrl}/auth`, {
       method: "POST",
@@ -180,6 +187,77 @@ describe("HTTP installation authentication", () => {
     });
     expect(replay.status).toBe(401);
     await expect(replay.json()).resolves.toEqual({ error: "auth_challenge_expired" });
+  });
+
+  it("keeps an outdated customer resource in the signed-update-only session", async () => {
+    const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+    const publicDer = publicKey.export({ format: "der", type: "spki" });
+    const publicKeyBase64 = publicDer.toString("base64");
+    const keyId = createHash("sha256").update(publicDer).digest("hex");
+    const license = {
+      id: "license-customer",
+      ownerId: "owner-customer",
+      serverIp: "127.0.0.1",
+      serverName: "Customer server",
+      isBanned: false,
+      expiresAt: null,
+      installationPublicKey: publicKeyBase64,
+      installationKeyId: keyId,
+      installationEnrolledAt: new Date(),
+      installationEnrollmentExpiresAt: null,
+      installationRotationPending: false,
+    };
+    dbMock.license.findUnique.mockImplementation(async () => license);
+    dbMock.user.findUnique.mockResolvedValue({ isAdmin: false });
+    dbMock.version.findMany.mockResolvedValue([{ version: "0.2.3" }]);
+
+    const app = express();
+    app.use(authRouter);
+    await new Promise<void>((resolve, reject) => {
+      httpServer = app.listen(0, "127.0.0.1", (error?: Error) => {
+        if (error) reject(error);
+        else resolve();
+      });
+    });
+    const address = httpServer!.address();
+    if (!address || typeof address === "string") throw new Error("missing_test_address");
+    const baseUrl = `http://127.0.0.1:${address.port}`;
+    const common = {
+      version: "0.2.2",
+      protocolVersion: AUTH_PROTOCOL_VERSION,
+      policySchemaVersion: POLICY_SCHEMA_VERSION,
+      bootId: "c".repeat(64),
+      keyId,
+      publicKey: publicKeyBase64,
+      serverName: "Customer server",
+    };
+    const challengeResponse = await fetch(`${baseUrl}/auth/challenge`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(common),
+    });
+    expect(challengeResponse.status).toBe(200);
+    const challengeBody = await challengeResponse.json() as { challenge: string };
+    const proof: AuthProofFields = { ...common, challenge: challengeBody.challenge };
+    const signature = sign(null, canonicalAuthProofBytes(proof), privateKey).toString("base64");
+    const authResponse = await fetch(`${baseUrl}/auth`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ ...proof, signature }),
+    });
+    expect(authResponse.status).toBe(200);
+    await expect(authResponse.json()).resolves.toMatchObject({
+      latestVersion: "0.2.3",
+      sessionMode: "update_only",
+    });
+    expect(issuedSessions).toEqual([
+      expect.objectContaining({
+        licenseId: "license-customer",
+        installationKeyId: keyId,
+        clientVersion: "0.2.2",
+        sessionMode: "update_only",
+      }),
+    ]);
   });
 
   it("gives an unenrolled v3 resource only a short signed-update migration session", async () => {

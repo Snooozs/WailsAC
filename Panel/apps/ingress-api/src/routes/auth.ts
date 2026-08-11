@@ -157,6 +157,21 @@ async function resolveLicense(req: Request, res: Response) {
   return { callerIp, license: check.license };
 }
 
+async function resolveAuthenticatedSessionMode(
+  ownerId: string,
+  updateRequired: boolean
+): Promise<IngressSessionMode> {
+  if (!updateRequired) return "full";
+
+  // Local development intentionally runs an unpackaged resource with AUTO_UPDATE disabled. The
+  // matching integrity exemption is already decided from the license owner's database role; make
+  // the update session follow that same server-owned trust boundary. Nothing in the auth payload,
+  // resource files, environment, or server.cfg can request this exemption. Customer licenses stay
+  // update-only until they run the latest signed release.
+  const owner = await db.user.findUnique({ where: { id: ownerId }, select: { isAdmin: true } });
+  return owner?.isAdmin ? "full" : "update_only";
+}
+
 const authJson = express.json({ limit: "8kb", strict: true });
 authRouter.use(noStore);
 
@@ -355,7 +370,7 @@ authRouter.post("/auth", preparseRateLimit, authJson, async (req, res) => {
     latest && compareWailsVersions(latest.version, parsed.data.version) > 0
   );
   const latestVersion = updateRequired ? latest!.version : parsed.data.version;
-  const sessionMode: IngressSessionMode = updateRequired ? "update_only" : "full";
+  const sessionMode = await resolveAuthenticatedSessionMode(license.ownerId, updateRequired);
   const sessionToken = generateSessionToken();
   await issuePendingSessionToken(authRedis, sessionToken, {
     licenseId: license.id,
