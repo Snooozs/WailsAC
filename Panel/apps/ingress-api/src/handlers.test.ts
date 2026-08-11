@@ -1194,6 +1194,20 @@ describe("Anti-Crack - resource integrity report", () => {
     path,
     contentBase64: Buffer.from(content, "utf8").toString("base64"),
   }));
+  const autoClientLoaderContents = {
+    ...transportV2Contents,
+    "stuff/clientloader/clientloader.lua": "clientloader",
+    "stuff/shared/shared.lua": "shared-lua",
+    "stuff/shared/shared.js": "shared-js",
+  };
+  const autoClientLoaderFiles = Object.entries(autoClientLoaderContents).map(([path, content]) => ({
+    path,
+    content,
+  }));
+  const autoClientLoaderBundleFiles = Object.entries(autoClientLoaderContents).map(([path, content]) => ({
+    path,
+    contentBase64: Buffer.from(content, "utf8").toString("base64"),
+  }));
 
   const release = (
     version: string,
@@ -1296,6 +1310,31 @@ describe("Anti-Crack - resource integrity report", () => {
         isBanned: true,
         banReason:
           "Anti-Crack: integrity check failed: stuff/client/client.lua, web/ui.html, web/ui.js",
+      },
+    });
+  });
+
+  it("requires the Auto Clientloader and shared runtime in 0.2.23 integrity reports", async () => {
+    dbMock.version.findMany.mockResolvedValue([
+      release("0.2.23", autoClientLoaderBundleFiles),
+    ]);
+
+    const verified = await handleReportIntegrity(fakeLicense, {
+      version: "0.2.23",
+      files: autoClientLoaderFiles,
+    });
+    expectIntegrityVerdict(verified, "VERIFIED");
+
+    const missingLoader = await handleReportIntegrity(fakeLicense, {
+      version: "0.2.23",
+      files: transportV2Files,
+    });
+    expectIntegrityVerdict(missingLoader, "BLACKLISTED");
+    expect(dbMock.license.update).toHaveBeenLastCalledWith({
+      where: { id: "lic-1" },
+      data: {
+        isBanned: true,
+        banReason: "Anti-Crack: integrity check failed: stuff/clientloader/clientloader.lua, stuff/shared/shared.lua, stuff/shared/shared.js",
       },
     });
   });

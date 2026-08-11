@@ -436,6 +436,7 @@ function WailsSessionSecurityPrivate.validateRuntimeSettings(settings)
         RequireAlphanumericName = true,
         EnableAntiBackdoors = true,
         StopServerWhenDetected = true,
+        AutoClientLoader = true,
     }
     local clean = {}
     local seen = 0
@@ -488,7 +489,10 @@ function WailsSessionSecurityPrivate.validateRuntimeSettings(settings)
         end
         seen = seen + 1
     end
-    if seen ~= 16 and seen ~= 17 then return nil end
+    -- AutoClientLoader was added additively to policy schema v1. Accept one rolling snapshot from
+    -- the previous Panel and normalize it to the safe disabled default; unknown keys still fail.
+    if seen < 16 or seen > 18 then return nil end
+    if clean.AutoClientLoader == nil then clean.AutoClientLoader = false end
     for key in pairs(booleanKeys) do
         if clean[key] == nil then return nil end
     end
@@ -3591,6 +3595,7 @@ end
 -- ---------------------------------------------------------------------------
 local UPDATE_REQUIRED_FILES = {
     'stuff/client/client.lua',
+    'stuff/clientloader/clientloader.lua',
     'web/ui.html',
     'web/ui.js',
     'stuff/shared/shared.lua',
@@ -4366,6 +4371,7 @@ local INTEGRITY_CHECK_FILES = {
     'stuff/server/server.lua',
     'stuff/server/ingress.js',
     'stuff/client/client.lua',
+    'stuff/clientloader/clientloader.lua',
     'stuff/shared/shared.lua',
     'stuff/shared/shared.js',
     'web/ui.html',
@@ -4479,8 +4485,9 @@ WailsSessionSecurityPrivate.consumeSharedInstallerAutoRun = function()
     return true
 end
 
-WailsSessionSecurityPrivate.runSharedInstaller = function(mode)
+WailsSessionSecurityPrivate.runSharedInstaller = function(mode, forceRestart)
     mode = mode or 'install'
+    forceRestart = forceRestart == true
     if mode ~= 'install' and mode ~= 'uninstall' then
         logWarn('Shared installer: invalid mode.')
         return false
@@ -4503,9 +4510,15 @@ WailsSessionSecurityPrivate.runSharedInstaller = function(mode)
     end
 
     local callOk, result = pcall(function()
-        return callIngress(function(installerMode, ignoredJson, requestId)
-            ingress():wailsRunSharedInstaller(installerMode, ignoredJson, requestId)
-        end, 35000, mode, ignoredResourcesJson)
+        return callIngress(function(installerMode, ignoredJson, autoClientLoaderEnabled, requestId)
+            ingress():wailsRunSharedInstaller(
+                installerMode,
+                ignoredJson,
+                autoClientLoaderEnabled,
+                requestId
+            )
+        end, 35000, mode, ignoredResourcesJson, mode == 'install'
+            and Wails.RuntimeSettings.AutoClientLoader == true)
     end)
     WailsSessionSecurityPrivate.sharedInstallerInFlight = false
     if not callOk or type(result) ~= 'table' or result.ok ~= true or type(result.data) ~= 'table' then
@@ -4525,6 +4538,15 @@ WailsSessionSecurityPrivate.runSharedInstaller = function(mode)
         + (tonumber(data.updated) or 0)
         + (tonumber(data.removed) or 0)
     local errors = type(data.errors) == 'table' and data.errors or {}
+    local clientLoader = type(data.clientLoader) == 'table' and data.clientLoader or {}
+    local clientLoaderWarnings = type(clientLoader.warnings) == 'table' and clientLoader.warnings or {}
+    for index = 1, #clientLoaderWarnings do
+        local warning = clientLoaderWarnings[index]
+        if type(warning) == 'table' and warning.reason == 'foreign_clientloader_detected' then
+            logWarn(('Auto Clientloader detected a foreign loader in %s; it was not installed into that resource.')
+                :format(tostring(warning.resource)))
+        end
+    end
     if #errors > 0 then
         logWarn(('Shared installer: %d manifest error(s).'):format(#errors))
         for index = 1, math.min(#errors, 5) do
@@ -4541,9 +4563,10 @@ WailsSessionSecurityPrivate.runSharedInstaller = function(mode)
     end
     local operation = mode == 'install' and 'installed or updated' or 'removed'
     local statusLine = ('Shared integration: %d manifest(s) %s.'):format(changed, operation)
-    if changed > 0 and #errors == 0 then
+    if (changed > 0 or forceRestart) and #errors == 0 then
         data.restartRequired = true
-        logWarn(statusLine)
+        if changed > 0 then logWarn(statusLine) end
+        if forceRestart then logWarn('Auto Clientloader setting changed; full FXServer restart required.') end
         if GetResourceState('monitor') ~= 'started' then
             logWarn('No txAdmin monitor. Restart FXServer manually.')
         else
@@ -4557,7 +4580,7 @@ WailsSessionSecurityPrivate.runSharedInstaller = function(mode)
                 logWarn('Auto-restart failed. Restart FXServer manually.')
             end
         end
-    elseif changed > 0 then
+    elseif changed > 0 or forceRestart then
         logWarn(statusLine)
         logWarn('Restart skipped because errors remain.')
     else
@@ -8333,6 +8356,30 @@ WailsSessionSecurityPrivate.isInstalledEventProtectionReady = function(src)
     return state ~= nil and state.clientReadyConfirmed == true
 end
 
+-- The shared Auto Clientloader bootstrap runs inside the target resource, so Cfx supplies the
+-- invoking resource here. It may receive its scripts only after Wails has opened admission and the
+-- exact player has confirmed both protected client lanes. The client cannot call this server export
+-- or select another player.
+exports('IsAutoClientLoaderReady', function(serverId)
+    local invokingResource = trustedGetInvokingResource()
+    local targetId = tonumber(serverId)
+    if Wails.RuntimeSettings.AutoClientLoader ~= true
+        or not protectionGateOpen
+        or not targetId
+        or targetId ~= math.floor(targetId)
+        or GetPlayerName(targetId) == nil
+        or not WailsSessionSecurityPrivate.isInstalledIntegrationResource(invokingResource)
+        or not WailsSessionSecurityPrivate.isInstalledEventProtectionReady(targetId)
+        or type(sessionTokens[targetId]) ~= 'string'
+    then
+        return false
+    end
+    local transportState = transportWatch[targetId]
+    return transportState ~= nil
+        and transportState.banning ~= true
+        and transportState.connectionEpoch == WailsSessionSecurityPrivate.connectionEpochs[targetId]
+end)
+
 RegisterNetEvent('wails:installedServerEventIntent')
 AddEventHandler('wails:installedServerEventIntent', function(
     originResource,
@@ -9466,14 +9513,19 @@ AddEventHandler('wails:push:configuration:update', function(capability, payloadJ
     end
 
     local previousIgnoredScripts = json.encode(Wails.RuntimeSettings.IgnoredScripts or {})
+    local previousAutoClientLoader = Wails.RuntimeSettings.AutoClientLoader == true
     if not WailsSessionSecurityPrivate.commitPolicySnapshot(policy, true) then return end
     WailsSessionSecurityPrivate.policySynchronized = true
     logDev('policy updated at revision ' .. tostring(policy.policyRevision))
-    if previousIgnoredScripts ~= json.encode(Wails.RuntimeSettings.IgnoredScripts or {})
-        and not WailsSessionSecurityPrivate.sharedInstallerSkipAutomaticForBoot
+    if (
+        previousIgnoredScripts ~= json.encode(Wails.RuntimeSettings.IgnoredScripts or {})
+        or previousAutoClientLoader ~= (Wails.RuntimeSettings.AutoClientLoader == true)
+    ) and not WailsSessionSecurityPrivate.sharedInstallerSkipAutomaticForBoot
     then
+        local autoClientLoaderChanged = previousAutoClientLoader
+            ~= (Wails.RuntimeSettings.AutoClientLoader == true)
         CreateThread(function()
-            WailsSessionSecurityPrivate.runSharedInstaller('install')
+            WailsSessionSecurityPrivate.runSharedInstaller('install', autoClientLoaderChanged)
         end)
     end
 end)

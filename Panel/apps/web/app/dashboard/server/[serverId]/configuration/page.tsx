@@ -22,8 +22,20 @@ import { useState, type ClipboardEvent, type KeyboardEvent } from "react";
 import { toast } from "sonner";
 
 import { PageHeader } from "@/components/page-header";
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogMedia,
+  AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Checkbox } from "@/components/ui/checkbox";
 import {
   Card,
   CardContent,
@@ -316,8 +328,23 @@ const SETTINGS_DEFAULTS: Readonly<Record<string, string | number | boolean | str
   RequireAlphanumericName: false,
   EnableAntiBackdoors: true,
   StopServerWhenDetected: false,
+  AutoClientLoader: false,
   CommandPrefix: "!",
   IgnoredScripts: [],
+});
+
+type AutoClientLoaderAcknowledgements = {
+  beta: boolean;
+  backup: boolean;
+  responsibility: boolean;
+  reporting: boolean;
+};
+
+const emptyAutoClientLoaderAcknowledgements = (): AutoClientLoaderAcknowledgements => ({
+  beta: false,
+  backup: false,
+  responsibility: false,
+  reporting: false,
 });
 
 function withDefaults(configuration: LicenseConfiguration): LicenseConfiguration {
@@ -339,6 +366,9 @@ function humanize(value: string) {
 }
 
 function optionDescription(key: string) {
+  if (key === "AutoClientLoader") {
+    return "Loads compatible Lua client scripts through Wails after protected client initialization.";
+  }
   if (key.endsWith("WindowMs")) return "Rolling observation window in milliseconds.";
   if (key.endsWith("LimitIn5Seconds")) return "Maximum allowed actions inside the configured window.";
   if (key.startsWith("BlackListed")) return "Configured values that are rejected by the matching detection.";
@@ -535,6 +565,9 @@ export default function ConfigurationPage() {
   const [serverIp, setServerIp] = useState<string | null>(null);
   const [appealDiscordUrl, setAppealDiscordUrl] = useState<string | null>(null);
   const [gameplayProofEnabled, setGameplayProofEnabled] = useState<boolean | null>(null);
+  const [autoClientLoaderDialogOpen, setAutoClientLoaderDialogOpen] = useState(false);
+  const [autoClientLoaderAcknowledgements, setAutoClientLoaderAcknowledgements] =
+    useState<AutoClientLoaderAcknowledgements>(emptyAutoClientLoaderAcknowledgements);
   const [draft, setDraft] = useState<{ licenseId: string; values: LicenseConfiguration }>({
     licenseId: params.serverId,
     values: {},
@@ -568,6 +601,36 @@ export default function ConfigurationPage() {
     if (type === "number") next = value === "" ? 0 : Number(value);
     if (type === "list") next = String(value).split(",").map((item) => item.trim()).filter(Boolean);
     setSettingsDraft((current) => ({ ...current, [key]: next }));
+  };
+
+  const setAutoClientLoader = (checked: boolean) => {
+    if (checked) {
+      setAutoClientLoaderAcknowledgements(emptyAutoClientLoaderAcknowledgements());
+      setAutoClientLoaderDialogOpen(true);
+      return;
+    }
+    setSetting("AutoClientLoader", "boolean", false);
+  };
+
+  const allAutoClientLoaderWarningsAccepted = Object.values(autoClientLoaderAcknowledgements)
+    .every(Boolean);
+
+  const setAutoClientLoaderAcknowledgement = (
+    key: keyof AutoClientLoaderAcknowledgements,
+    checked: boolean,
+  ) => {
+    setAutoClientLoaderAcknowledgements((current) => ({ ...current, [key]: checked }));
+  };
+
+  const setAutoClientLoaderDialogState = (open: boolean) => {
+    setAutoClientLoaderDialogOpen(open);
+    if (!open) setAutoClientLoaderAcknowledgements(emptyAutoClientLoaderAcknowledgements());
+  };
+
+  const confirmAutoClientLoader = () => {
+    if (!allAutoClientLoaderWarningsAccepted) return;
+    setSetting("AutoClientLoader", "boolean", true);
+    setAutoClientLoaderDialogState(false);
   };
 
   const setLegacyPolicyValue = (key: keyof LegacyDetectionPolicy, raw: string | boolean) => {
@@ -826,21 +889,108 @@ export default function ConfigurationPage() {
     </SectionCard>
   );
 
+  const renderBetaFeatures = () => (
+    <SectionCard
+      title="Beta Features"
+      description="Experimental infrastructure features under controlled rollout"
+      icon={FileWarning}
+    >
+      <BooleanOption
+        id="setting-AutoClientLoader"
+        label="Auto Clientloader"
+        description={optionDescription("AutoClientLoader")}
+        beta
+        checked={Boolean(mergedSettings.AutoClientLoader)}
+        onCheckedChange={setAutoClientLoader}
+      />
+    </SectionCard>
+  );
+
   const filteredConfigurationSections = CONFIGURATION_SECTIONS.filter((section) =>
     (section.detections ?? []).some((item) => matchesQuery(searchQuery, item, humanize(item), section.title, section.description))
     || (section.policy ?? []).some((field) => matchesQuery(searchQuery, field, humanize(field), section.title, section.description))
   );
   const filteredSettingsGroups = SETTINGS_GROUPS.filter((group) => group.fields.some(([key, label]) => matchesQuery(searchQuery, key, label, group.title)));
   const serverSearchMatch = matchesQuery(searchQuery, "server settings", "server name", "server ip", "appeal discord url", "gameplay proof");
+  const autoClientLoaderSearchMatch = matchesQuery(
+    searchQuery,
+    "auto clientloader",
+    "beta client loader",
+    "lua scripts",
+    "experimental infrastructure",
+  );
   const searchResultCount = filteredConfigurationSections.reduce((total, section) => total
     + (section.detections ?? []).filter((item) => matchesQuery(searchQuery, item, humanize(item), section.title, section.description)).length
     + (section.policy ?? []).filter((field) => matchesQuery(searchQuery, field, humanize(field), section.title, section.description)).length, 0)
     + filteredSettingsGroups.reduce((total, group) => total + group.fields.filter(([key, label]) => matchesQuery(searchQuery, key, label, group.title)).length, 0)
-    + (serverSearchMatch ? 4 : 0);
+    + (serverSearchMatch ? 4 : 0)
+    + (autoClientLoaderSearchMatch ? 1 : 0);
 
   return (
     <div className="flex-1 space-y-4 p-4 md:p-6">
       <PageHeader title="Configuration" description="Configure every protection layer for this server" />
+
+      <AlertDialog open={autoClientLoaderDialogOpen} onOpenChange={setAutoClientLoaderDialogState}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogMedia className="bg-yellow-500/15 text-yellow-500">
+              <AlertTriangle />
+            </AlertDialogMedia>
+            <AlertDialogTitle>Enable Auto Clientloader Beta?</AlertDialogTitle>
+            <AlertDialogDescription>
+              Auto Clientloader is an experimental beta feature. It currently supports Lua client
+              scripts only. JavaScript, C#, NUI and shared scripts continue using FiveM&apos;s standard
+              loader. Enabling this feature modifies compatible resource manifests and requires a
+              full FXServer restart. We recommend enabling it only after creating a complete backup
+              of your server and resources.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <div className="space-y-3 border border-yellow-500/30 bg-yellow-500/5 p-3">
+            {([
+              {
+                key: "beta",
+                text: "I understand that Auto Clientloader is experimental, currently supports Lua client scripts only, and may cause incompatibilities or startup errors.",
+              },
+              {
+                key: "backup",
+                text: "I have created a complete, restorable backup of my server, resources and configuration before enabling this feature.",
+              },
+              {
+                key: "responsibility",
+                text: "I understand that Wails and its developers are not responsible for data loss, damaged resources, downtime or other problems caused by this beta feature.",
+              },
+              {
+                key: "reporting",
+                text: "I agree to report errors and incompatibilities directly, including relevant logs and reproduction steps, so Auto Clientloader can be improved.",
+              },
+            ] as const).map((warning) => {
+              const id = `auto-clientloader-warning-${warning.key}`;
+              return (
+                <div key={warning.key} className="flex items-start gap-3">
+                  <Checkbox
+                    id={id}
+                    className="mt-0.5"
+                    checked={autoClientLoaderAcknowledgements[warning.key]}
+                    onCheckedChange={(checked) => setAutoClientLoaderAcknowledgement(warning.key, checked === true)}
+                  />
+                  <Label htmlFor={id} className="cursor-pointer text-sm leading-5 font-normal">
+                    {warning.text}
+                  </Label>
+                </div>
+              );
+            })}
+          </div>
+          <AlertDialogFooter>
+            <AlertDialogCancel>Cancel</AlertDialogCancel>
+            <AlertDialogAction
+              disabled={!allAutoClientLoaderWarningsAccepted}
+              onClick={confirmAutoClientLoader}
+            >
+              Accept all and enable beta
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
 
       {hasPendingChanges ? (
         <div className="flex items-center gap-3 border-l-[3px] border-l-yellow-500 bg-card p-3 ring-1 ring-foreground/10">
@@ -907,6 +1057,7 @@ export default function ConfigurationPage() {
             </div>
             <div className="columns-1 gap-4 md:columns-2 xl:columns-3">
               {serverSearchMatch ? renderServerSettings() : null}
+              {autoClientLoaderSearchMatch ? renderBetaFeatures() : null}
               {filteredConfigurationSections.map((section) => renderConfigurationSection(section, searchQuery))}
               {filteredSettingsGroups.map(renderSettingsGroup)}
             </div>
@@ -939,6 +1090,7 @@ export default function ConfigurationPage() {
             <TabsContent key={value} value={value}>
               <div className="columns-1 gap-4 space-y-4 md:columns-2 xl:columns-3">
                 {CONFIGURATION_SECTIONS.filter((section) => section.category === value).map((section) => renderConfigurationSection(section))}
+                {value === "Beta" ? renderBetaFeatures() : null}
                 {value === "Settings" ? SETTINGS_GROUPS.map(renderSettingsGroup) : null}
                 {value === "Settings" ? renderServerSettings() : null}
               </div>

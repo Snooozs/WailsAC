@@ -6,6 +6,12 @@ const MANAGED_BLOCK_END = "-- /Wails shared integration";
 const INSTALL_MARKER = "1";
 const SHARED_LUA_PATH = "@Wails/stuff/shared/shared.lua";
 const SHARED_JS_PATH = "@Wails/stuff/shared/shared.js";
+const CLIENTLOADER_BLOCK_START = "-- Wails auto clientloader (managed)";
+const CLIENTLOADER_BLOCK_END = "-- /Wails auto clientloader";
+const CLIENTLOADER_MARKER = "1";
+const CLIENTLOADER_PATH = "@Wails/stuff/clientloader/clientloader.lua";
+const CLIENTLOADER_STATE_FILE = ".wails-clientloader-state.json";
+const CLIENTLOADER_STATE_VERSION = 1;
 const MAX_INSTALLER_INPUT_BYTES = 4 * 1024 * 1024;
 const MAX_COVERAGE_RESOURCES = 256;
 const MAX_RESOURCE_SOURCE_FILES = 4096;
@@ -116,7 +122,7 @@ function countCallSites(source, pattern) {
   return count;
 }
 
-function scanResourceSecurityInventory(nodeFs, nodePath, nodeCrypto, resource, resourcePath, manifestPath) {
+function scanResourceSecurityInventory(nodeFs, nodePath, nodeCrypto, resource, resourcePath, manifestPath, manifestSource) {
   const collected = collectResourceSourceFiles(nodeFs, nodePath, resourcePath);
   const scripts = resource.scripts && typeof resource.scripts === "object" ? resource.scripts : {};
   const clientReferences = [...(Array.isArray(scripts.client) ? scripts.client : []),
@@ -179,7 +185,10 @@ function scanResourceSecurityInventory(nodeFs, nodePath, nodeCrypto, resource, r
       truncated = true;
     }
   }
-  hash.update(removeManagedManifestEntries(nodeFs.readFileSync(manifestPath, "utf8")).content);
+  const inventoryManifest = typeof manifestSource === "string"
+    ? manifestSource
+    : nodeFs.readFileSync(manifestPath, "utf8");
+  hash.update(removeAutoClientLoaderBlock(removeManagedManifestEntries(inventoryManifest).content));
   return {
     sourceHash: hash.digest("hex"), outgoing, handlers, rpcOutgoing, rpcHandlers,
     dynamicOutgoing: Math.min(4096, dynamicOutgoing),
@@ -214,6 +223,311 @@ function buildManagedManifest(source, needsLua, needsJs) {
   if (needsJs) lines.push(`shared_script '${SHARED_JS_PATH}'`);
   lines.push(MANAGED_BLOCK_END, "");
   return `${lines.join(newline)}${content}`;
+}
+
+function sha256Text(nodeCrypto, value) {
+  return nodeCrypto.createHash("sha256").update(value, "utf8").digest("hex");
+}
+
+function skipLuaLongBracket(source, index) {
+  if (source[index] !== "[") return null;
+  let cursor = index + 1;
+  while (source[cursor] === "=") cursor += 1;
+  if (source[cursor] !== "[") return null;
+  const equals = cursor - index - 1;
+  const close = `]${"=".repeat(equals)}]`;
+  const end = source.indexOf(close, cursor + 1);
+  return end === -1 ? source.length : end + close.length;
+}
+
+function skipLuaTrivia(source, index) {
+  let cursor = index;
+  while (cursor < source.length) {
+    if (/\s/.test(source[cursor])) { cursor += 1; continue; }
+    if (source[cursor] === "-" && source[cursor + 1] === "-") {
+      const longEnd = skipLuaLongBracket(source, cursor + 2);
+      if (longEnd !== null) { cursor = longEnd; continue; }
+      const newline = source.indexOf("\n", cursor + 2);
+      cursor = newline === -1 ? source.length : newline + 1;
+      continue;
+    }
+    break;
+  }
+  return cursor;
+}
+
+function parseLuaQuotedString(source, index) {
+  const quote = source[index];
+  if (quote !== "'" && quote !== '"') return null;
+  let cursor = index + 1;
+  let value = "";
+  while (cursor < source.length) {
+    const character = source[cursor];
+    if (character === quote) return { value, end: cursor + 1 };
+    if (character === "\\") {
+      cursor += 1;
+      if (cursor >= source.length) return null;
+      const escaped = source[cursor];
+      const mapped = { n: "\n", r: "\r", t: "\t", "\\": "\\", "'": "'", '"': '"' }[escaped];
+      value += mapped === undefined ? escaped : mapped;
+      cursor += 1;
+      continue;
+    }
+    if (character === "\r" || character === "\n") return null;
+    value += character;
+    cursor += 1;
+  }
+  return null;
+}
+
+function parseStaticManifestValue(source, index) {
+  let cursor = skipLuaTrivia(source, index);
+  let parenthesized = false;
+  if (source[cursor] === "(") {
+    parenthesized = true;
+    cursor = skipLuaTrivia(source, cursor + 1);
+  }
+  const single = parseLuaQuotedString(source, cursor);
+  let values;
+  if (single) {
+    values = [single.value];
+    cursor = single.end;
+  } else if (source[cursor] === "{") {
+    values = [];
+    cursor += 1;
+    while (cursor < source.length) {
+      cursor = skipLuaTrivia(source, cursor);
+      if (source[cursor] === "}") { cursor += 1; break; }
+      const parsed = parseLuaQuotedString(source, cursor);
+      if (!parsed) return null;
+      values.push(parsed.value);
+      cursor = skipLuaTrivia(source, parsed.end);
+      if (source[cursor] === "," || source[cursor] === ";") cursor += 1;
+      else if (source[cursor] !== "}") return null;
+    }
+    if (source[cursor - 1] !== "}") return null;
+  } else {
+    return null;
+  }
+  if (parenthesized) {
+    cursor = skipLuaTrivia(source, cursor);
+    if (source[cursor] !== ")") return null;
+    cursor += 1;
+  }
+  let separator = cursor;
+  while (source[separator] === " " || source[separator] === "\t") separator += 1;
+  if (source[separator] === "," || source[separator] === ";") cursor = separator + 1;
+  return { values, end: cursor };
+}
+
+function scanStaticManifestDeclarations(source, names) {
+  const declarations = [];
+  let cursor = 0;
+  while (cursor < source.length) {
+    const character = source[cursor];
+    if (character === "'" || character === '"') {
+      const parsed = parseLuaQuotedString(source, cursor);
+      cursor = parsed ? parsed.end : source.length;
+      continue;
+    }
+    if (character === "[") {
+      const longEnd = skipLuaLongBracket(source, cursor);
+      if (longEnd !== null) { cursor = longEnd; continue; }
+    }
+    if (character === "-" && source[cursor + 1] === "-") {
+      cursor = skipLuaTrivia(source, cursor);
+      continue;
+    }
+    if (/[A-Za-z_]/.test(character)) {
+      let end = cursor + 1;
+      while (end < source.length && /[A-Za-z0-9_]/.test(source[end])) end += 1;
+      const name = source.slice(cursor, end);
+      if (names.has(name)) {
+        const parsed = parseStaticManifestValue(source, end);
+        if (!parsed) return { declarations, dynamic: true, dynamicName: name };
+        declarations.push({ name, start: cursor, end: parsed.end, values: parsed.values });
+        cursor = parsed.end;
+        continue;
+      }
+      cursor = end;
+      continue;
+    }
+    cursor += 1;
+  }
+  return { declarations, dynamic: false };
+}
+
+function quoteManifestValue(value) {
+  return `'${value.replaceAll("\\", "\\\\").replaceAll("'", "\\'")}'`;
+}
+
+function manifestListDeclaration(name, values, newline) {
+  if (values.length === 0) return "";
+  return [
+    `${name} {`,
+    ...values.map((value) => `    ${quoteManifestValue(value)},`),
+    `}`,
+    "",
+  ].join(newline);
+}
+
+function replaceStaticManifestDeclarations(source, scan, replacement) {
+  if (scan.dynamic || scan.declarations.length === 0) return null;
+  let output = "";
+  let cursor = 0;
+  let inserted = false;
+  for (const declaration of scan.declarations) {
+    output += source.slice(cursor, declaration.start);
+    if (!inserted) {
+      output += replacement;
+      inserted = true;
+    }
+    cursor = declaration.end;
+  }
+  output += source.slice(cursor);
+  return output;
+}
+
+function removeAutoClientLoaderBlock(source) {
+  const newline = source.includes("\r\n") ? "\r\n" : "\n";
+  return source.replace(
+    /(?:^|\r?\n)-- Wails auto clientloader \(managed\)\r?\n[\s\S]*?-- \/Wails auto clientloader(?:\r?\n|$)/g,
+    newline,
+  ).replace(/^\s*(?:\r?\n)+/, "");
+}
+
+function buildAutoClientLoaderBlock(entries, newline) {
+  return [
+    CLIENTLOADER_BLOCK_START,
+    `wails_auto_clientloader '${CLIENTLOADER_MARKER}'`,
+    `shared_script '${CLIENTLOADER_PATH}'`,
+    manifestListDeclaration("clientloader", entries, newline).trimEnd(),
+    CLIENTLOADER_BLOCK_END,
+    "",
+  ].join(newline);
+}
+
+function expandLuaClientReferences(nodeFs, nodePath, resourcePath, references) {
+  const collected = collectResourceSourceFiles(nodeFs, nodePath, resourcePath);
+  const luaFiles = collected.files.filter((file) => file.relative.toLowerCase().endsWith(".lua"));
+  const converted = [];
+  const remaining = [];
+  for (const reference of references) {
+    const normalized = normalizeScriptReference(reference);
+    if (!normalized || normalized.startsWith("@")) {
+      remaining.push(reference);
+      continue;
+    }
+    const lower = normalized.toLowerCase();
+    const luaReference = lower.endsWith(".lua") || (normalized.includes("*") && lower.includes(".lua"));
+    if (!luaReference) {
+      remaining.push(reference);
+      continue;
+    }
+    const matches = normalized.includes("*")
+      ? luaFiles.filter((file) => scriptReferenceMatches(normalized, file.relative)).map((file) => file.relative)
+      : nodeFs.existsSync(nodePath.join(resourcePath, normalized)) ? [normalized] : [];
+    if (matches.length === 0) throw new Error("auto_clientloader_lua_reference_unresolved");
+    for (const file of matches) {
+      converted.push(file);
+    }
+  }
+  return { converted, remaining };
+}
+
+function knownCoreClientLoader(nodeFs, nodePath, resource, resourcePath, source) {
+  if (resource.name !== "core") return null;
+  const clientloaderScan = scanStaticManifestDeclarations(source, new Set(["clientloader"]));
+  const sharedScan = scanStaticManifestDeclarations(source, new Set(["shared_script", "shared_scripts"]));
+  if (clientloaderScan.dynamic || sharedScan.dynamic || clientloaderScan.declarations.length === 0) return null;
+  const entries = clientloaderScan.declarations.flatMap((entry) => entry.values);
+  const localBootstrap = sharedScan.declarations.flatMap((entry) => entry.values).find((value) =>
+    typeof value === "string" && /(?:^|\/)clientloader\/clientloader\.lua$/i.test(value)
+      && !value.startsWith("@"));
+  if (!localBootstrap) return null;
+  const normalized = normalizeScriptReference(localBootstrap);
+  if (!normalized) return null;
+  let loaderSource;
+  try { loaderSource = nodeFs.readFileSync(nodePath.join(resourcePath, normalized), "utf8"); }
+  catch (_) { return null; }
+  return loaderSource.includes("paradise_clientloader_bps")
+    && loaderSource.includes("@@clientloader: ")
+    && loaderSource.includes("__clientloader_")
+    ? { localBootstrap: normalized, entries }
+    : null;
+}
+
+function buildGenericAutoClientLoader(nodeFs, nodePath, source, resourcePath) {
+  const newline = source.includes("\r\n") ? "\r\n" : "\n";
+  const clientScan = scanStaticManifestDeclarations(source, new Set(["client_script", "client_scripts"]));
+  if (clientScan.dynamic) throw new Error("auto_clientloader_dynamic_client_scripts");
+  if (clientScan.declarations.length === 0) return { content: source, entries: [], changed: false };
+  const references = clientScan.declarations.flatMap((entry) => entry.values);
+  const expanded = expandLuaClientReferences(nodeFs, nodePath, resourcePath, references);
+  if (expanded.converted.length === 0) return { content: source, entries: [], changed: false };
+  const replacement = manifestListDeclaration("client_scripts", expanded.remaining, newline);
+  const withoutClientDeclarations = replaceStaticManifestDeclarations(source, clientScan, replacement);
+  if (withoutClientDeclarations === null) throw new Error("auto_clientloader_manifest_rewrite_failed");
+  const block = buildAutoClientLoaderBlock(expanded.converted, newline);
+  return { content: `${block}${removeAutoClientLoaderBlock(withoutClientDeclarations)}`, entries: expanded.converted, changed: true };
+}
+
+function buildKnownCoreAutoClientLoader(source, knownLoader) {
+  const newline = source.includes("\r\n") ? "\r\n" : "\n";
+  const clientloaderScan = scanStaticManifestDeclarations(source, new Set(["clientloader"]));
+  const sharedScan = scanStaticManifestDeclarations(source, new Set(["shared_script", "shared_scripts"]));
+  if (clientloaderScan.dynamic || sharedScan.dynamic || clientloaderScan.declarations.length === 0) {
+    throw new Error("auto_clientloader_core_manifest_dynamic");
+  }
+  const sharedReferences = sharedScan.declarations.flatMap((entry) => entry.values);
+  const remainingShared = sharedReferences.filter((value) =>
+    normalizeScriptReference(value)?.toLowerCase() !== knownLoader.localBootstrap.toLowerCase());
+  let rewritten = replaceStaticManifestDeclarations(
+    source,
+    sharedScan,
+    manifestListDeclaration("shared_scripts", remainingShared, newline),
+  );
+  if (rewritten === null) throw new Error("auto_clientloader_core_shared_rewrite_failed");
+  const rescannedClientloader = scanStaticManifestDeclarations(rewritten, new Set(["clientloader"]));
+  rewritten = replaceStaticManifestDeclarations(rewritten, rescannedClientloader, "");
+  if (rewritten === null) throw new Error("auto_clientloader_core_metadata_rewrite_failed");
+  const entries = knownLoader.entries.filter((value) => typeof value === "string" && value.length <= 1024);
+  if (entries.length === 0 || entries.some((value) => !normalizeScriptReference(value))) {
+    throw new Error("auto_clientloader_core_entries_invalid");
+  }
+  return { content: `${buildAutoClientLoaderBlock(entries, newline)}${removeAutoClientLoaderBlock(rewritten)}`, entries, changed: true };
+}
+
+function readClientLoaderState(nodeFs, nodeCrypto, statePath, manifestName) {
+  if (!nodeFs.existsSync(statePath)) return null;
+  const raw = nodeFs.readFileSync(statePath, "utf8");
+  if (Buffer.byteLength(raw, "utf8") > 4 * 1024 * 1024) throw new Error("auto_clientloader_state_too_large");
+  let state;
+  try { state = JSON.parse(raw); } catch (_) { throw new Error("auto_clientloader_state_invalid"); }
+  if (!state || state.version !== CLIENTLOADER_STATE_VERSION || state.manifest !== manifestName
+      || typeof state.originalBase64 !== "string" || typeof state.originalSha256 !== "string"
+      || typeof state.installedSha256 !== "string" || !/^[0-9a-f]{64}$/.test(state.originalSha256)
+      || !/^[0-9a-f]{64}$/.test(state.installedSha256)
+      || (state.previousSha256 !== undefined && !/^[0-9a-f]{64}$/.test(state.previousSha256))) {
+    throw new Error("auto_clientloader_state_invalid");
+  }
+  const original = Buffer.from(state.originalBase64, "base64").toString("utf8");
+  if (Buffer.from(original, "utf8").toString("base64") !== state.originalBase64
+      || sha256Text(nodeCrypto, original) !== state.originalSha256) {
+    throw new Error("auto_clientloader_state_invalid");
+  }
+  return { ...state, original, raw };
+}
+
+function writeClientLoaderState(nodeFs, statePath, state) {
+  const tempPath = `${statePath}.stage-${process.pid}`;
+  const content = JSON.stringify(state);
+  nodeFs.writeFileSync(tempPath, content, "utf8");
+  if (nodeFs.readFileSync(tempPath, "utf8") !== content) {
+    nodeFs.rmSync(tempPath, { force: true });
+    throw new Error("auto_clientloader_state_readback_failed");
+  }
+  nodeFs.renameSync(tempPath, statePath);
 }
 
 function replaceFileWithRollback(nodeFs, nodePath, manifestPath, content) {
@@ -253,7 +567,9 @@ async function runInstaller(input) {
   ]);
   if (!input || typeof input !== "object" || Array.isArray(input)) throw new Error("invalid_input");
   if (input.mode !== "install" && input.mode !== "uninstall") throw new Error("invalid_mode");
+  if (typeof input.autoClientLoader !== "boolean") throw new Error("invalid_auto_clientloader_setting");
   const uninstall = input.mode === "uninstall";
+  const autoClientLoaderEnabled = !uninstall && input.autoClientLoader === true;
   const ignored = Array.isArray(input.ignoredResources) ? input.ignoredResources : [];
   if (ignored.length > 256) throw new Error("ignored_resources_too_large");
   const ignoredResources = new Set();
@@ -268,6 +584,9 @@ async function runInstaller(input) {
 
   const summary = {
     installed: 0, updated: 0, removed: 0, unchanged: 0, skipped: 0, errors: [],
+    clientLoader: {
+      installed: 0, restored: 0, unchanged: 0, skipped: 0, warnings: [],
+    },
     coverage: {
       version: 1,
       totals: { total: 0, instrumented: 0, ignored: 0, escrow: 0, unsupported: 0, failed: 0, dynamic: 0 },
@@ -333,10 +652,33 @@ async function runInstaller(input) {
         continue;
       }
       const original = nodeFs.readFileSync(manifestPath, "utf8");
+      const originalHash = sha256Text(nodeCrypto, original);
+      const statePath = nodePath.join(resourcePath, CLIENTLOADER_STATE_FILE);
+      const clientLoaderState = readClientLoaderState(nodeFs, nodeCrypto, statePath, resource.manifest);
+      let baseManifest;
+      if (clientLoaderState) {
+        if (originalHash !== clientLoaderState.installedSha256
+            && originalHash !== clientLoaderState.originalSha256
+            && originalHash !== clientLoaderState.previousSha256) {
+          throw new Error("auto_clientloader_manifest_changed");
+        }
+        baseManifest = clientLoaderState.original;
+      } else {
+        const hasOrphanedAutoClientLoader = original.includes(CLIENTLOADER_BLOCK_START)
+          || /wails_auto_clientloader\s+['"]1['"]/i.test(original)
+          || original.toLowerCase().includes(CLIENTLOADER_PATH.toLowerCase());
+        if (hasOrphanedAutoClientLoader) throw new Error("auto_clientloader_state_missing");
+        const hasSharedManagedEntry = original.includes(MANAGED_BLOCK_START)
+          || /wails_shared_integration/i.test(original)
+          || /@Wails\/stuff\/(?:shared\/shared\.(?:lua|js)|include\.lua|wails\.(?:lua|js)|client\/include\.lua|server\/include\.lua)/i.test(original);
+        baseManifest = hasSharedManagedEntry ? removeManagedManifestEntries(original).content : original;
+      }
       const ignoredResource = resource.ignore === true || ignoredResources.has(name.toLowerCase());
       const needsLua = !uninstall && !ignoredResource && resource.hasLua === true;
       const needsJs = !uninstall && !ignoredResource && resource.hasJs === true;
-      const scan = scanResourceSecurityInventory(nodeFs, nodePath, nodeCrypto, resource, resourcePath, manifestPath);
+      const scan = scanResourceSecurityInventory(
+        nodeFs, nodePath, nodeCrypto, resource, resourcePath, manifestPath, baseManifest,
+      );
       const status = uninstall
         ? "uninstalled"
         : ignoredResource ? "ignored" : needsLua || needsJs ? "instrumented" : "unsupported";
@@ -347,13 +689,65 @@ async function runInstaller(input) {
         js: resource.hasJs === true,
         ...scan,
       });
-      const next = buildManagedManifest(original, needsLua, needsJs);
+      const wantsAutoClientLoader = autoClientLoaderEnabled && !ignoredResource;
+      let transformedManifest = baseManifest;
+      let autoClientLoaderManaged = false;
+      if (wantsAutoClientLoader) {
+        const existingClientLoader = scanStaticManifestDeclarations(baseManifest, new Set(["clientloader"]));
+        const hasForeignOrKnownLoader = existingClientLoader.dynamic
+          || existingClientLoader.declarations.length > 0;
+        let transformation;
+        if (hasForeignOrKnownLoader) {
+          const knownLoader = knownCoreClientLoader(nodeFs, nodePath, resource, resourcePath, baseManifest);
+          if (knownLoader) {
+            transformation = buildKnownCoreAutoClientLoader(baseManifest, knownLoader);
+          } else {
+            summary.clientLoader.skipped += 1;
+            if (summary.clientLoader.warnings.length < 64) {
+              summary.clientLoader.warnings.push({
+                resource: name,
+                reason: "foreign_clientloader_detected",
+              });
+            }
+          }
+        } else {
+          transformation = buildGenericAutoClientLoader(nodeFs, nodePath, baseManifest, resourcePath);
+        }
+        if (transformation && transformation.changed) {
+          transformedManifest = transformation.content;
+          autoClientLoaderManaged = true;
+        } else if (!hasForeignOrKnownLoader) {
+          summary.clientLoader.skipped += 1;
+        }
+      }
+      const next = buildManagedManifest(transformedManifest, needsLua, needsJs);
+      const nextHash = sha256Text(nodeCrypto, next);
+      if (autoClientLoaderManaged) {
+        const nextState = {
+          version: CLIENTLOADER_STATE_VERSION,
+          manifest: resource.manifest,
+          originalBase64: Buffer.from(baseManifest, "utf8").toString("base64"),
+          originalSha256: sha256Text(nodeCrypto, baseManifest),
+          installedSha256: nextHash,
+          previousSha256: originalHash,
+        };
+        if (!clientLoaderState || clientLoaderState.installedSha256 !== nextHash
+            || clientLoaderState.originalSha256 !== nextState.originalSha256) {
+          writeClientLoaderState(nodeFs, statePath, nextState);
+        }
+        if (next === original) summary.clientLoader.unchanged += 1;
+        else summary.clientLoader.installed += 1;
+      } else if (clientLoaderState) {
+        summary.clientLoader.restored += 1;
+      }
       if (next === original) {
+        if (!autoClientLoaderManaged && clientLoaderState) nodeFs.rmSync(statePath, { force: true });
         summary.unchanged += 1;
         continue;
       }
       const hadManagedEntry = /@Wails\/stuff\//i.test(original) || /wails_shared_integration/i.test(original);
       replaceFileWithRollback(nodeFs, nodePath, manifestPath, next);
+      if (!autoClientLoaderManaged && clientLoaderState) nodeFs.rmSync(statePath, { force: true });
       if (ignoredResource || (!needsLua && !needsJs)) summary.removed += 1;
       else if (hadManagedEntry) summary.updated += 1;
       else summary.installed += 1;
@@ -493,6 +887,7 @@ const ignoredEventExact = new Set([
   "CEvent",
 ]);
 const ignoredEventPrefixes = [
+  "__wails_clientloader:",
   "__cfx_export_Wails_",
   "__cfx_export_WaveShield_",
   "__cfx_internal:",

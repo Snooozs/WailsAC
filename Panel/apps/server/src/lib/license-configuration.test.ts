@@ -57,6 +57,7 @@ describe("license settings", () => {
       toRuntimeLicenseSettings({
         BanDuration: 12.9,
         BanMessage: "  Banned  ",
+        AutoClientLoader: true,
         MainWebhook: "https://discord.com/api/webhooks/123/secret",
         UnknownFutureSetting: true,
         IgnoredScripts: [" safe_resource ", 42, "x".repeat(200)],
@@ -64,6 +65,7 @@ describe("license settings", () => {
     ).toMatchObject({
       BanDuration: 12,
       BanMessage: "Banned",
+      AutoClientLoader: true,
       IgnoredScripts: ["safe_resource", "x".repeat(128)],
     });
     expect(

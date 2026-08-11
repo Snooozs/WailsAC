@@ -21,8 +21,9 @@
 //     off here.
 //   - Wails/stuff/client/client.lua
 //     Wails/stuff/server/server.lua
-//     Wails/stuff/shared/shared.lua -> Luraph, MANUAL step. The user has no Luraph API key and
-//       runs these three files through Luraph's web UI by hand before a real deploy. This script
+//     Wails/stuff/shared/shared.lua
+//     Wails/stuff/clientloader/clientloader.lua -> Luraph, MANUAL step. The user has no Luraph API key and
+//       runs these four files through Luraph's web UI by hand before a real deploy. This script
 //       copies them verbatim into dist/ and prints/writes a checklist for that manual step; it
 //       does not attempt to call Luraph.
 //
@@ -56,6 +57,7 @@ const SHARED_JS_RELS = [
 ];
 const LURAPH_FILES_REL = [
   path.join("stuff", "client", "client.lua"),
+  path.join("stuff", "clientloader", "clientloader.lua"),
   path.join("stuff", "server", "server.lua"),
   path.join("stuff", "shared", "shared.lua"),
 ];
@@ -225,10 +227,11 @@ ingress.js (including its bundled, pure-JS ws runtime), shared.js and ui.js (whi
 the secure-transport browser runtime) in this dist/ folder have ALREADY been obfuscated
 automatically (js-confuser).
 
-The three Lua files below are still the VERBATIM source copies. Luraph is a paid web-based
+The four Lua files below are still the VERBATIM source copies. Luraph is a paid web-based
 service (no local API key configured for this build), so obfuscating them is a manual step:
 
   [ ] stuff/client/client.lua
+  [ ] stuff/clientloader/clientloader.lua
   [ ] stuff/server/server.lua
   [ ] stuff/shared/shared.lua
 
@@ -240,9 +243,10 @@ Steps:
   3. Download the obfuscated output for each file and REPLACE the corresponding verbatim file
      in this dist/Wails/ folder (same relative path, same filename):
        dist/Wails/stuff/client/client.lua
+       dist/Wails/stuff/clientloader/clientloader.lua
        dist/Wails/stuff/server/server.lua
        dist/Wails/stuff/shared/shared.lua
-  4. Only after all three replacements are done is dist/Wails/ actually deploy-ready.
+  4. Only after all four replacements are done is dist/Wails/ actually deploy-ready.
 
 Do not deploy dist/Wails/ with the verbatim .lua files still in place — that ships unobfuscated
 client/server logic.

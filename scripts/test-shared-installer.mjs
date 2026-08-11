@@ -15,11 +15,23 @@ const sharedJsPath = path.join(repoRoot, "Wails", "stuff", "shared", "shared.js"
 const sharedLuaPath = path.join(repoRoot, "Wails", "stuff", "shared", "shared.lua");
 const sharedJs = fs.readFileSync(sharedJsPath, "utf8");
 const sharedLua = fs.readFileSync(sharedLuaPath, "utf8");
+const clientloaderLua = fs.readFileSync(
+  path.join(repoRoot, "Wails", "stuff", "clientloader", "clientloader.lua"),
+  "utf8",
+);
 const ingressJs = fs.readFileSync(path.join(repoRoot, "Wails", "stuff", "server", "ingress.js"), "utf8");
 const clientLua = fs.readFileSync(path.join(repoRoot, "Wails", "stuff", "client", "client.lua"), "utf8");
 const serverLua = fs.readFileSync(path.join(repoRoot, "Wails", "stuff", "server", "server.lua"), "utf8");
 
 luaparse.parse(sharedLua, { luaVersion: "5.3" });
+luaparse.parse(clientloaderLua, { luaVersion: "5.3" });
+assert.match(clientloaderLua, /IsAutoClientLoaderReady/);
+assert.match(clientloaderLua, /60000/);
+assert.match(clientloaderLua, /DropPlayer/);
+assert.match(clientloaderLua, /AddEventHandler\('playerJoining'/);
+assert.match(clientloaderLua, /AddEventHandler\(successEvent/);
+assert.match(clientloaderLua, /TriggerServerEvent\(successEvent, deliveryToken\)/);
+assert.doesNotMatch(clientloaderLua, /Ban|reportDetection|QuitGame/i);
 assert.match(sharedLua, /SetVehicleFixed/);
 assert.match(sharedLua, /ObserveInstalledAction/);
 assert.match(sharedLua, /RegisterInstalledEventBridge/);
@@ -48,6 +60,8 @@ for (const bootstrapPrefix of ["__cfx_internal:", "baseevents:", "mapmanager:"])
   assert.ok(sharedLua.includes(`'${bootstrapPrefix}'`), `${bootstrapPrefix} must bypass Lua trigger protection`);
   assert.ok(sharedJs.includes(`"${bootstrapPrefix}"`), `${bootstrapPrefix} must bypass JS trigger protection`);
 }
+assert.ok(sharedLua.includes("'__wails_clientloader:'"), "Wails loader events must bypass Lua trigger protection");
+assert.ok(sharedJs.includes('"__wails_clientloader:"'), "Wails loader events must bypass JS trigger protection");
 assert.match(clientLua, /return 'pending'/);
 assert.doesNotMatch(sharedLua, /GrantPlayerAction/);
 assert.doesNotMatch(sharedJs, /GrantPlayerAction/);
@@ -790,11 +804,11 @@ assert.match(serverLua, /installedActionNativeCategories\[nativeName\]/);
 assert.match(serverLua, /consumeInstalledEntityIntent\(sender, entityType, model\)/);
 assert.match(serverLua, /consumeInstalledEntityIntent\(sender, 'particle', data\.effectHash\)/);
 
-function runInstaller(resources, ignoredResources = [], mode = "install") {
+function runInstaller(resources, ignoredResources = [], mode = "install", autoClientLoader = false) {
   const child = spawnSync(process.execPath, [sharedJsPath, "--wails-install"], {
     cwd: repoRoot,
     encoding: "utf8",
-    input: JSON.stringify({ mode, resources, ignoredResources }),
+    input: JSON.stringify({ mode, resources, ignoredResources, autoClientLoader }),
     maxBuffer: 1024 * 1024,
   });
   assert.equal(child.status, 0, `installer child failed:\n${child.stdout}\n${child.stderr}`);
@@ -913,6 +927,155 @@ try {
   assert.deepEqual(secondUninstall.errors, []);
 } finally {
   fs.rmSync(fixtureRoot, { recursive: true, force: true });
+}
+
+const autoLoaderFixtureRoot = fs.mkdtempSync(path.join(os.tmpdir(), "wails-auto-clientloader-"));
+try {
+  const genericPath = path.join(autoLoaderFixtureRoot, "generic");
+  const corePath = path.join(autoLoaderFixtureRoot, "core");
+  const foreignPath = path.join(autoLoaderFixtureRoot, "foreign");
+  const driftPath = path.join(autoLoaderFixtureRoot, "drift");
+  for (const resourcePath of [genericPath, corePath, foreignPath, driftPath]) {
+    fs.mkdirSync(resourcePath, { recursive: true });
+  }
+
+  fs.mkdirSync(path.join(genericPath, "client"));
+  fs.writeFileSync(path.join(genericPath, "client", "a.lua"), "print('a')\n");
+  fs.writeFileSync(path.join(genericPath, "client", "b.lua"), "print('b')\n");
+  fs.writeFileSync(path.join(genericPath, "client.js"), "console.log('js');\n");
+  const genericOriginal = [
+    "fx_version 'cerulean'",
+    "client_scripts {",
+    "    'client/*.lua',",
+    "    'client.js',",
+    "}",
+    "ui_page 'web/index.html'",
+    "",
+  ].join("\n");
+  fs.writeFileSync(path.join(genericPath, "fxmanifest.lua"), genericOriginal);
+
+  fs.mkdirSync(path.join(corePath, "clientloader"));
+  fs.mkdirSync(path.join(corePath, "scripts", "client"), { recursive: true });
+  fs.mkdirSync(path.join(corePath, "frontend"));
+  fs.writeFileSync(path.join(corePath, "clientloader", "clientloader.lua"), [
+    "local bps = GetConvarInt('paradise_clientloader_bps', 1)",
+    "local chunk = '@@clientloader: '",
+    "RegisterNetEvent('__clientloader_core')",
+    "",
+  ].join("\n"));
+  fs.writeFileSync(path.join(corePath, "scripts", "client", "main.lua"), "print('core')\n");
+  fs.writeFileSync(path.join(corePath, "frontend", "index.html"), "<html></html>\n");
+  fs.writeFileSync(path.join(corePath, "frontend", "ui.js"), "console.log('ui');\n");
+  fs.writeFileSync(path.join(corePath, "fxmanifest.lua"), [
+    "fx_version 'cerulean'",
+    "shared_script 'clientloader/clientloader.lua'",
+    "clientloader {",
+    "    'scripts/client/main.lua',",
+    "    'frontend/index.html',",
+    "    'frontend/ui.js',",
+    "}",
+    "ui_page 'frontend/index.html'",
+    "",
+  ].join("\n"));
+
+  fs.writeFileSync(path.join(foreignPath, "foreign_loader.lua"), "print('foreign')\n");
+  fs.writeFileSync(path.join(foreignPath, "client.lua"), "print('client')\n");
+  fs.writeFileSync(path.join(foreignPath, "fxmanifest.lua"), [
+    "fx_version 'cerulean'",
+    "shared_script 'foreign_loader.lua'",
+    "clientloader 'client.lua'",
+    "",
+  ].join("\n"));
+
+  fs.writeFileSync(path.join(driftPath, "client.lua"), "print('drift')\n");
+  fs.writeFileSync(path.join(driftPath, "fxmanifest.lua"), [
+    "fx_version 'cerulean'",
+    "client_script 'client.lua'",
+    "",
+  ].join("\n"));
+
+  const genericResource = {
+    name: "generic", path: genericPath, manifest: "fxmanifest.lua", hasLua: true, hasJs: true, ignore: false,
+    scripts: { client: ["client/*.lua", "client.js"], server: [], shared: [] },
+    clientloader: { entries: [] },
+  };
+  const coreResource = {
+    name: "core", path: corePath, manifest: "fxmanifest.lua", hasLua: true, hasJs: false, ignore: false,
+    scripts: { client: ["scripts/client/main.lua"], server: [], shared: ["clientloader/clientloader.lua"] },
+    clientloader: { entries: ["scripts/client/main.lua", "frontend/index.html", "frontend/ui.js"] },
+  };
+  const foreignResource = {
+    name: "foreign", path: foreignPath, manifest: "fxmanifest.lua", hasLua: true, hasJs: false, ignore: false,
+    scripts: { client: ["client.lua"], server: [], shared: ["foreign_loader.lua"] },
+    clientloader: { entries: ["client.lua"] },
+  };
+  const driftResource = {
+    name: "drift", path: driftPath, manifest: "fxmanifest.lua", hasLua: true, hasJs: false, ignore: false,
+    scripts: { client: ["client.lua"], server: [], shared: [] },
+    clientloader: { entries: [] },
+  };
+
+  const genericInstall = runInstaller([genericResource], [], "install", true);
+  assert.deepEqual(genericInstall.errors, []);
+  assert.equal(genericInstall.clientLoader.installed, 1);
+  const genericInstalledManifest = fs.readFileSync(path.join(genericPath, "fxmanifest.lua"), "utf8");
+  assert.match(genericInstalledManifest, /wails_auto_clientloader '1'/);
+  assert.match(genericInstalledManifest, /shared_script '@Wails\/stuff\/clientloader\/clientloader\.lua'/);
+  assert.match(genericInstalledManifest, /clientloader \{[\s\S]*'client\/a\.lua'[\s\S]*'client\/b\.lua'/);
+  assert.match(genericInstalledManifest, /client_scripts \{[\s\S]*'client\.js'/);
+  assert.match(genericInstalledManifest, /ui_page 'web\/index\.html'/);
+  assert.ok(fs.existsSync(path.join(genericPath, ".wails-clientloader-state.json")));
+
+  const genericSecond = runInstaller([genericResource], [], "install", true);
+  assert.deepEqual(genericSecond.errors, []);
+  assert.equal(genericSecond.clientLoader.unchanged, 1);
+  assert.equal(fs.readFileSync(path.join(genericPath, "fxmanifest.lua"), "utf8"), genericInstalledManifest);
+
+  const genericDisabled = runInstaller([genericResource], [], "install", false);
+  assert.deepEqual(genericDisabled.errors, []);
+  assert.equal(genericDisabled.clientLoader.restored, 1);
+  const genericDisabledManifest = fs.readFileSync(path.join(genericPath, "fxmanifest.lua"), "utf8");
+  assert.doesNotMatch(genericDisabledManifest, /wails_auto_clientloader|@Wails\/stuff\/clientloader/);
+  assert.match(genericDisabledManifest, /'client\/\*\.lua'/);
+  assert.match(genericDisabledManifest, /@Wails\/stuff\/shared\/shared\.lua/);
+  assert.ok(!fs.existsSync(path.join(genericPath, ".wails-clientloader-state.json")));
+
+  const genericUninstalled = runInstaller([genericResource], [], "uninstall", false);
+  assert.deepEqual(genericUninstalled.errors, []);
+  assert.equal(fs.readFileSync(path.join(genericPath, "fxmanifest.lua"), "utf8"), genericOriginal);
+
+  const coreInstall = runInstaller([coreResource], [], "install", true);
+  assert.deepEqual(coreInstall.errors, []);
+  assert.equal(coreInstall.clientLoader.installed, 1);
+  const coreManifest = fs.readFileSync(path.join(corePath, "fxmanifest.lua"), "utf8");
+  assert.match(coreManifest, /@Wails\/stuff\/clientloader\/clientloader\.lua/);
+  assert.doesNotMatch(coreManifest, /shared_script 'clientloader\/clientloader\.lua'/);
+  for (const entry of ["scripts/client/main.lua", "frontend/index.html", "frontend/ui.js"]) {
+    assert.ok(coreManifest.includes(`'${entry}'`), `known Core entry ${entry} must be preserved`);
+  }
+
+  const foreignInstall = runInstaller([foreignResource], [], "install", true);
+  assert.deepEqual(foreignInstall.errors, []);
+  assert.deepEqual(foreignInstall.clientLoader.warnings, [{
+    resource: "foreign", reason: "foreign_clientloader_detected",
+  }]);
+  const foreignManifest = fs.readFileSync(path.join(foreignPath, "fxmanifest.lua"), "utf8");
+  assert.match(foreignManifest, /shared_script 'foreign_loader\.lua'/);
+  assert.match(foreignManifest, /clientloader 'client\.lua'/);
+  assert.doesNotMatch(foreignManifest, /wails_auto_clientloader|@Wails\/stuff\/clientloader/);
+  assert.match(foreignManifest, /@Wails\/stuff\/shared\/shared\.lua/);
+
+  const driftInstall = runInstaller([driftResource], [], "install", true);
+  assert.deepEqual(driftInstall.errors, []);
+  const driftManifestPath = path.join(driftPath, "fxmanifest.lua");
+  fs.appendFileSync(driftManifestPath, "-- customer edit\n");
+  const drifted = fs.readFileSync(driftManifestPath, "utf8");
+  const driftResult = runInstaller([driftResource], [], "install", true);
+  assert.deepEqual(driftResult.errors, [{ resource: "drift", error: "auto_clientloader_manifest_changed" }]);
+  assert.equal(fs.readFileSync(driftManifestPath, "utf8"), drifted,
+    "manifest drift must never be overwritten automatically");
+} finally {
+  fs.rmSync(autoLoaderFixtureRoot, { recursive: true, force: true });
 }
 
 console.log("shared integration/child installer tests: PASS");

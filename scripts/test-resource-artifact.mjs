@@ -39,6 +39,7 @@ const integrityBlock = blockBetween(
 
 const requiredPaths = [
   "stuff/client/client.lua",
+  "stuff/clientloader/clientloader.lua",
   "web/ui.html",
   "web/ui.js",
   "stuff/shared/shared.lua",
@@ -108,6 +109,7 @@ local function resetStorage()
     storage = {}
     for _, path in ipairs({
         'stuff/client/client.lua',
+        'stuff/clientloader/clientloader.lua',
         'web/ui.html',
         'web/ui.js',
         'stuff/shared/shared.lua',
@@ -129,6 +131,7 @@ end
 local function newFiles(version)
     return {
         { path = 'stuff/client/client.lua', content = 'new:stuff/client/client.lua' },
+        { path = 'stuff/clientloader/clientloader.lua', content = 'new:stuff/clientloader/clientloader.lua' },
         { path = 'web/ui.html', content = 'new:web/ui.html' },
         { path = 'web/ui.js', content = 'new:web/ui.js' },
         { path = 'stuff/shared/shared.lua', content = 'new:stuff/shared/shared.lua' },
@@ -236,7 +239,12 @@ assert.equal(runStatus, lua.LUA_OK, `updater vector must run: ${runError}`);
 assert.equal(lua.lua_toboolean(vm, -1), true);
 lua.lua_close(vm);
 
-const luraphPaths = ["stuff/client/client.lua", "stuff/server/server.lua", "stuff/shared/shared.lua"];
+const luraphPaths = [
+  "stuff/client/client.lua",
+  "stuff/clientloader/clientloader.lua",
+  "stuff/server/server.lua",
+  "stuff/shared/shared.lua",
+];
 const sourceLuaHashes = () => Object.fromEntries(
   luraphPaths.map((relativePath) => [
     relativePath,
@@ -339,6 +347,7 @@ try {
     encoding: "utf8",
     input: JSON.stringify({
       mode: "install",
+      autoClientLoader: false,
       ignoredResources: [],
       resources: [{
         name: "fixture",
@@ -360,6 +369,7 @@ try {
     encoding: "utf8",
     input: JSON.stringify({
       mode: "uninstall",
+      autoClientLoader: false,
       ignoredResources: [],
       resources: [{
         name: "fixture",

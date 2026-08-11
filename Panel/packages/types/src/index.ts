@@ -657,6 +657,7 @@ export type RuntimeLicenseSettings = {
   RequireAlphanumericName: boolean;
   EnableAntiBackdoors: boolean;
   StopServerWhenDetected: boolean;
+  AutoClientLoader: boolean;
   CommandPrefix: string;
   IgnoredScripts: string[];
 };
@@ -687,6 +688,7 @@ export const RUNTIME_LICENSE_SETTINGS_DEFAULTS: Readonly<RuntimeLicenseSettings>
   RequireAlphanumericName: false,
   EnableAntiBackdoors: true,
   StopServerWhenDetected: false,
+  AutoClientLoader: false,
   CommandPrefix: "!",
   IgnoredScripts: [],
 });

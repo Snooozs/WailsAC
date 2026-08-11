@@ -69,6 +69,9 @@ Wails/
     │   └── client.lua        – gebündelter Client: [1] Native-Invoker (lädt zuerst) + [2] main
     │                           (Session-Token/Config/Report) + [3] WebRTC-NUI-Glue + [4] alle
     │                           vom USER geschriebenen Detections (Regel Nr. 2)
+    ├── clientloader/
+    │   └── clientloader.lua  – installierbarer Beta-Lua-Loader; wartet auf geschützte Wails-
+    │                           Initialisierung und lädt Ziel-Resource-Skripte in deren Kontext
     ├── shared/
     │   ├── shared.lua        – installierbare Lua-Instrumentierung für vertrauenswürdige
     │   │                       Script-Aktionen (Client-Beobachtung/Server-Grant)
@@ -843,14 +846,14 @@ deployed/getestet.
   `movement`, `appearance`, `protection`, `vehicle`, `entity`, `resource`, `weapon`, `camera`,
   `stamina`, `ui`, `voice`; maximal 60s, ziel- und Connection-Epoch-gebunden. Es existiert
   absichtlich kein Client-Request dafür.
-- Der authentifizierte Boot-Flow startet den Shared-Installer ausschließlich als separaten
-  Node-Child-Process. Er setzt in nicht ignorierten Lua-/JS-Resources einen verwalteten
+- Der authentifizierte Boot-Flow startet den Shared-Installer ausschließlich als isolierten
+  Node-Worker. Er setzt in nicht ignorierten Lua-/JS-Resources einen verwalteten
   Manifest-Block für `@Wails/stuff/shared/shared.lua` bzw. `shared.js`; `IgnoredScripts`,
   `wails_ignore` und verschlüsselte `.fxap`-Resources werden respektiert. Änderungen sind atomar,
   idempotent. Nach einem vollständig fehlerfreien Lauf mit tatsächlichen Manifeständerungen
   kündigt Wails den Neustart fünf Sekunden vorher an und beendet den FXServer-Child einmalig mit
   einem Fehlercode, damit der laufende txAdmin-Monitor ihn automatisch neu startet. Der
-  Installer-Child selbst ist ausdrücklich nicht das Neustartsignal. Ohne laufenden
+  Installer-Worker selbst ist ausdrücklich nicht das Neustartsignal. Ohne laufenden
   `monitor`-System-Resource oder bei einem einzigen Installerfehler bleibt der Server online und
   fordert einen manuellen Neustart an, statt einen unbeaufsichtigten Server dauerhaft zu stoppen.
   `wails uninstall` entfernt ausschließlich verwaltete Manifest-Einträge und speichert als
@@ -858,7 +861,19 @@ deployed/getestet.
   die Resources ohne Shared-Integration; dabei wird der Marker bereits wieder auf `enabled`
   gesetzt, sodass der darauffolgende FXServer-Boot den normalen Auto-Installer erneut ausführt.
   `wails install` führt jederzeit einen normalen Install-/Update-Scan aus und löscht einen noch
-  offenen Einmal-Skip. Beide Modi laufen im selben isolierten Child-Process.
+  offenen Einmal-Skip. Beide Modi laufen im selben isolierten Worker.
+- `RuntimeLicenseSettings.AutoClientLoader` ist ein standardmäßig deaktiviertes Beta-Feature. Das
+  Panel verlangt bei jedem Einschalten eine ausdrückliche Lua-only-Bestätigung. Der Installer
+  konvertiert ausschließlich statische lokale Lua-`client_script(s)`; JS, C#, NUI und Shared-Skripte
+  bleiben im normalen FiveM-Loader. Die bekannte eigene `core` wird anhand ihres konkreten
+  Paradise-Loader-Fingerprints migriert und behält dabei auch ihre vorhandenen NUI-Metadaten.
+  Jeder andere vorhandene `clientloader` bleibt unverändert und erzeugt serverseitig eine klare
+  Warnung. Pro veränderter Resource speichert `.wails-clientloader-state.json` das Original samt
+  SHA-256-Hashes; Ausschalten/Uninstall stellt es wieder her, während fremder Manifest-Drift
+  fail-closed nicht überschrieben wird. Der installierte Loader erhält Payloads erst nach offenem
+  Protection-Gate und bestätigter Client-Session. Fehlt die Bereitschaft oder der Load-ACK 60s,
+  folgt nur ein kontrollierter Reconnect-Kick, niemals ein Ban. Aktivieren und Deaktivieren nutzen
+  denselben vollständigen FXServer-Neustart nach fünf Sekunden wie andere Manifeständerungen.
 - Installierte Client-/Server-Instrumentierung ruft den eigenen schmalen
   `ObserveInstalledAction(nativeName, detail)`-Export auf und braucht dafür **keine zusätzliche
   Resource-ACE**. Der Aufrufer kann weder Aktionskategorie noch Dauer wählen: Wails leitet die
@@ -916,8 +931,9 @@ deployed/getestet.
 - `npm run build:resource` bettet zuerst die exakt gelockte Pure-JS-Implementierung von `ws`
   per esbuild direkt in `ingress.js` ein und obfuskiert danach alle drei JS-Runtimes (`ingress.js`,
   `stuff/shared/shared.js` und `ui.js` – enthält seit 2026-07-22 auch den Secure-Transport-
-  Browser-Code, vorher eine eigene `secure-transport.js`) in `dist/Wails`; die drei Lua-Dateien
-  `client.lua`, `server.lua` und `stuff/shared/shared.lua` bleiben für den manuellen Luraph-Schritt
+  Browser-Code, vorher eine eigene `secure-transport.js`) in `dist/Wails`; die vier Lua-Dateien
+  `client.lua`, `server.lua`, `stuff/shared/shared.lua` und `stuff/clientloader/clientloader.lua`
+  bleiben für den manuellen Luraph-Schritt
   markiert. Optionale lose `bufferutil`/`utf-8-validate`-Module sind im Bundle
   fest deaktiviert und der Build bricht ab, falls irgendeine andere externe Nicht-Node-
   Runtime-Abhängigkeit übrig bleibt. Das Auslieferungsartefakt enthält deshalb bewusst kein
@@ -931,7 +947,7 @@ deployed/getestet.
   damit ein Host-Abbruch vor dem Commit beim nächsten Boot erneut ein Update anfordert. Die
   Stage-Dateien sind nicht ausführbar und werden weder committed noch in `dist/` kopiert.
 - Der serverseitige Release-Integritätsbericht umfasst den vollständigen ausführbaren/UI-Pfad:
-  `fxmanifest.lua`, die drei Lua-Dateien, `stuff/shared/shared.js`, das bereits gebündelte
+  `fxmanifest.lua`, die vier Lua-Dateien, `stuff/shared/shared.js`, das bereits gebündelte
   `ingress.js`, `web/ui.js` und `web/ui.html`. Neue geladene Resource-Dateien dürfen nicht
   eingeführt werden, ohne sie zugleich in Update-Allowlist, signierten Bundle-Referenz und
   Integritätsdateiliste aufzunehmen.

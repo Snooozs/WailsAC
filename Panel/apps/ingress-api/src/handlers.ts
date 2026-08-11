@@ -914,6 +914,13 @@ const TRANSPORT_V2_REQUIRED_INTEGRITY_PATHS = [
   "web/ui.js",
 ] as const;
 
+const AUTO_CLIENTLOADER_REQUIRED_INTEGRITY_PATHS = [
+  ...TRANSPORT_V2_REQUIRED_INTEGRITY_PATHS,
+  "stuff/clientloader/clientloader.lua",
+  "stuff/shared/shared.lua",
+  "stuff/shared/shared.js",
+] as const;
+
 /**
  * Blacklists on a real integrity mismatch, UNLESS the license belongs to a Wails admin/dev
  * account - an admin actively developing locally reports a mismatch on every edit (the file
@@ -1034,9 +1041,11 @@ export async function handleReportIntegrity(license: License, payload: unknown):
   // Path selection comes from the server-selected current reference, never from a client-chosen
   // legacy version string.
   const requiredIntegrityPaths: readonly string[] =
-    compareWailsVersions(latestReference.version, "0.2.0") >= 0
-      ? TRANSPORT_V2_REQUIRED_INTEGRITY_PATHS
-      : LEGACY_REQUIRED_INTEGRITY_PATHS;
+    compareWailsVersions(latestReference.version, "0.2.23") >= 0
+      ? AUTO_CLIENTLOADER_REQUIRED_INTEGRITY_PATHS
+      : compareWailsVersions(latestReference.version, "0.2.0") >= 0
+        ? TRANSPORT_V2_REQUIRED_INTEGRITY_PATHS
+        : LEGACY_REQUIRED_INTEGRITY_PATHS;
 
   const reference = latestReference.bundle.files as Array<{ path: string; contentBase64: string }>;
   const referenceByPath = new Map(reference.map((f) => [f.path, f.contentBase64]));

@@ -312,7 +312,7 @@ assert.match(browserTransport, /function announceBrowserReady\(attempt = 0\)/);
 assert.match(browserTransport, /if \(attempt >= 20\)/);
 assert.match(browserTransport, /setTimeout\(\(\) => announceBrowserReady\(attempt \+ 1\), 250\)/);
 
-assert.match(manifest, /version\s+['"]0\.2\.22['"]/, "resource version must be 0.2.22");
+assert.match(manifest, /version\s+['"]0\.2\.23['"]/, "resource version must be 0.2.23");
 assert.match(manifest, /stuff\/server\/ingress\.js/);
 assert.doesNotMatch(manifest, /stuff\/server\/transport\.js/);
 assert.doesNotMatch(manifest, /web\/secure-transport\.js/, "secure-transport.js was merged into ui.js and no longer ships as its own file");
@@ -2991,6 +2991,9 @@ for (const requiredPath of [
   "stuff/server/server.lua",
   "stuff/server/ingress.js",
   "stuff/client/client.lua",
+  "stuff/clientloader/clientloader.lua",
+  "stuff/shared/shared.lua",
+  "stuff/shared/shared.js",
   "web/ui.html",
   "web/ui.js",
 ]) {
@@ -6095,14 +6098,20 @@ assert.match(client, /if hasGrant ~= trustedLegacyLocalGuard\.hasGrant then[\s\S
 assert.match(client, /if suite\.states ~= trustedLegacyLocalGuard\.states then[\s\S]*?repairLegacyLocal\('suite\.states'\)/);
 const sharedInstallerFlow = blockBetween(
   server,
-  "WailsSessionSecurityPrivate.runSharedInstaller = function(mode)",
+  "WailsSessionSecurityPrivate.runSharedInstaller = function(mode, forceRestart)",
   "WailsSessionSecurityPrivate.completeBootPreflight = function()",
 );
 assert.match(sharedInstallerFlow, /mode ~= 'install' and mode ~= 'uninstall'/);
-assert.match(sharedInstallerFlow, /wailsRunSharedInstaller\(installerMode, ignoredJson, requestId\)/);
+assert.match(sharedInstallerFlow, /forceRestart = forceRestart == true/);
+assert.match(
+  sharedInstallerFlow,
+  /wailsRunSharedInstaller\(\s*installerMode,\s*ignoredJson,\s*autoClientLoaderEnabled,\s*requestId\s*\)/,
+);
+assert.match(sharedInstallerFlow, /Wails\.RuntimeSettings\.AutoClientLoader == true/);
+assert.match(sharedInstallerFlow, /foreign_clientloader_detected/);
 assert.match(sharedInstallerFlow, /local desiredState = mode == 'install' and 'enabled' or 'skip-once'/);
 assert.match(sharedInstallerFlow, /setSharedInstallerState\(desiredState\)/);
-assert.match(sharedInstallerFlow, /changed > 0 and #errors == 0/);
+assert.match(sharedInstallerFlow, /\(changed > 0 or forceRestart\) and #errors == 0/);
 assert.match(sharedInstallerFlow, /GetResourceState\('monitor'\) ~= 'started'/);
 assert.match(sharedInstallerFlow, /ingress\(\):wailsRestartAfterSharedInstall\(\)/);
 assert.match(sharedInstallerFlow, /data\.restartScheduled = true/);
@@ -6114,6 +6123,7 @@ assert.match(server, /SetResourceKvp,[\s\S]*sharedInstallerStateKvp,[\s\S]*state
 assert.match(server, /state == 'skip-once' or state == 'disabled'/);
 assert.match(server, /setSharedInstallerState\('enabled'\)/);
 assert.match(server, /if WailsSessionSecurityPrivate\.consumeSharedInstallerAutoRun\(\) then[\s\S]*runSharedInstaller\('install'\)/);
+assert.match(server, /runSharedInstaller\('install', autoClientLoaderChanged\)/);
 assert.doesNotMatch(server, /CreateThread\(WailsSessionSecurityPrivate\.runSharedInstaller\)/);
 assert.match(nodeTransport, /const trustedProcessExit = typeof process\.exit === 'function'[\s\S]*process\.exit\.bind\(process\)[\s\S]*: null/);
 const sharedInstallerRestartExport = blockBetween(
@@ -6221,7 +6231,7 @@ lua.lua_close(manualBanReasonVm);
 const sharedInstallerStateFlow = blockBetween(
   server,
   "WailsSessionSecurityPrivate.setSharedInstallerState = function(state)",
-  "WailsSessionSecurityPrivate.runSharedInstaller = function(mode)",
+  "WailsSessionSecurityPrivate.runSharedInstaller = function(mode, forceRestart)",
 );
 const sharedInstallerStateVm = lauxlib.luaL_newstate();
 lualib.luaL_openlibs(sharedInstallerStateVm);

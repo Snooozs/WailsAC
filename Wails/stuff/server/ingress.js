@@ -132,6 +132,7 @@ const RUNTIME_BOOLEAN_SETTING_KEYS = new Set([
     'RequireAlphanumericName',
     'EnableAntiBackdoors',
     'StopServerWhenDetected',
+    'AutoClientLoader',
 ]);
 const RUNTIME_SETTING_KEYS = new Set([
     ...RUNTIME_BOOLEAN_SETTING_KEYS,
@@ -148,9 +149,12 @@ const ROLLING_RUNTIME_SETTING_KEYS = new Set([
 function validRuntimeSettings(value) {
     const keyCount = isPlainObject(value) ? Object.keys(value).length : 0;
     return hasOnlyKeys(value, ROLLING_RUNTIME_SETTING_KEYS)
-        && keyCount >= RUNTIME_SETTING_KEYS.size
+        && keyCount >= RUNTIME_SETTING_KEYS.size - 1
         && keyCount <= ROLLING_RUNTIME_SETTING_KEYS.size
-        && [...RUNTIME_BOOLEAN_SETTING_KEYS].every((key) => typeof value[key] === 'boolean')
+        && [...RUNTIME_BOOLEAN_SETTING_KEYS].every((key) =>
+            key === 'AutoClientLoader'
+                ? value[key] === undefined || typeof value[key] === 'boolean'
+                : typeof value[key] === 'boolean')
         && Number.isSafeInteger(value.BanDuration)
         && value.BanDuration >= 0
         && value.BanDuration <= 36500
@@ -781,9 +785,11 @@ function collectSharedInstallerInventory(ignoredResources) {
         if (!Number.isSafeInteger(clientloaderCount) || clientloaderCount < 0 || clientloaderCount > 1024) {
             throw new Error('invalid_clientloader_metadata_count');
         }
+        const clientloaderEntries = [];
         for (let metadataIndex = 0; metadataIndex < clientloaderCount; metadataIndex += 1) {
             const value = global.GetResourceMetadata(name, 'clientloader', metadataIndex);
             if (typeof value !== 'string' || value.length > 1024) continue;
+            clientloaderEntries.push(value);
             const normalized = value.toLowerCase();
             // The Paradise-style loader executes only its `.lua` entries in the Cfx client VM;
             // `.js` entries are NUI files and must not cause a shared Cfx JS hook or inventory hit.
@@ -807,6 +813,7 @@ function collectSharedInstallerInventory(ignoredResources) {
             hasJs,
             ignore,
             scripts: scriptMetadata,
+            clientloader: { entries: clientloaderEntries },
         });
     }
     return { ignoredResources, resources };
@@ -828,6 +835,24 @@ function validateSharedInstallerResult(value) {
             return null;
         }
         result.errors.push({ resource: entry.resource, error: entry.error });
+    }
+    if (!value.clientLoader || typeof value.clientLoader !== 'object' || Array.isArray(value.clientLoader)
+        || !Array.isArray(value.clientLoader.warnings) || value.clientLoader.warnings.length > 64) {
+        return null;
+    }
+    result.clientLoader = { warnings: [] };
+    for (const key of ['installed', 'restored', 'unchanged', 'skipped']) {
+        const count = value.clientLoader[key];
+        if (!Number.isSafeInteger(count) || count < 0 || count > 2048) return null;
+        result.clientLoader[key] = count;
+    }
+    for (const entry of value.clientLoader.warnings) {
+        if (!entry || typeof entry !== 'object' || Array.isArray(entry)
+            || typeof entry.resource !== 'string' || !/^[A-Za-z0-9_.-]{1,128}$/.test(entry.resource)
+            || entry.reason !== 'foreign_clientloader_detected') {
+            return null;
+        }
+        result.clientLoader.warnings.push({ resource: entry.resource, reason: entry.reason });
     }
     if (!value.coverage || typeof value.coverage !== 'object' || Array.isArray(value.coverage)
         || value.coverage.version !== 1
@@ -899,7 +924,7 @@ function validateSharedInstallerResult(value) {
     return result;
 }
 
-registerPrivateExport('wailsRunSharedInstaller', (mode, ignoredResourcesJson, requestId) => {
+registerPrivateExport('wailsRunSharedInstaller', (mode, ignoredResourcesJson, autoClientLoaderEnabled, requestId) => {
     if (sharedInstallerInFlight) {
         deliverResult(requestId, { ok: false, error: 'shared_installer_busy' });
         return;
@@ -909,6 +934,7 @@ registerPrivateExport('wailsRunSharedInstaller', (mode, ignoredResourcesJson, re
             throw new Error('shared_installer_worker_unavailable');
         }
         if (mode !== 'install' && mode !== 'uninstall') throw new Error('invalid_shared_installer_mode');
+        if (typeof autoClientLoaderEnabled !== 'boolean') throw new Error('invalid_auto_clientloader_setting');
         if (typeof ignoredResourcesJson !== 'string'
             || Buffer.byteLength(ignoredResourcesJson, 'utf8') > 64 * 1024) {
             throw new Error('invalid_ignored_resources');
@@ -918,7 +944,11 @@ registerPrivateExport('wailsRunSharedInstaller', (mode, ignoredResourcesJson, re
             || ignoredResources.some((value) => typeof value !== 'string' || !/^[A-Za-z0-9_.-]{1,128}$/.test(value))) {
             throw new Error('invalid_ignored_resources');
         }
-        const inventory = { ...collectSharedInstallerInventory(ignoredResources), mode };
+        const inventory = {
+            ...collectSharedInstallerInventory(ignoredResources),
+            mode,
+            autoClientLoader: mode === 'install' && autoClientLoaderEnabled,
+        };
         const input = JSON.stringify(inventory);
         if (Buffer.byteLength(input, 'utf8') > SHARED_INSTALLER_MAX_INPUT_BYTES) {
             throw new Error('shared_installer_inventory_too_large');

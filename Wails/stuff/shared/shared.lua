@@ -91,6 +91,7 @@ local ignoredEventExact = {
     ['CEvent'] = true,
 }
 local ignoredEventPrefixes = {
+    '__wails_clientloader:',
     '__cfx_export_Wails_',
     '__cfx_export_WaveShield_',
     '__cfx_internal:',

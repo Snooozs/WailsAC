@@ -327,6 +327,9 @@ const REQUIRED_RELEASE_FILES = [
   "stuff/server/ingress.js",
   "stuff/server/server.lua",
   "stuff/client/client.lua",
+  "stuff/clientloader/clientloader.lua",
+  "stuff/shared/shared.lua",
+  "stuff/shared/shared.js",
   "web/ui.html",
   "web/ui.js",
 ] as const;
