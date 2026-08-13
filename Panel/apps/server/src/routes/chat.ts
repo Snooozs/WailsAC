@@ -24,6 +24,7 @@ chatRouter.get("/chat/messages", async (req, res) => {
   });
   res.json(messages.map((message) => serializeChatMessage(message, {
     includeModerationFields: req.user!.isAdmin,
+    viewerUserId: req.user!.id,
   })));
 });
 
@@ -96,17 +97,19 @@ chatRouter.post("/chat/messages", async (req, res) => {
   });
   res.status(201).json(serializeChatMessage(message, {
     includeModerationFields: req.user!.isAdmin,
+    viewerUserId: req.user!.id,
   }));
 });
 
 chatRouter.delete("/chat/messages/:id", async (req, res) => {
-  if (!req.user!.isAdmin) return res.status(403).json({ error: "forbidden" });
-
   const message = await db.chatMessage.findUnique({
     where: { id: req.params.id },
     include: { author: true },
   });
   if (!message) return res.status(404).json({ error: "not_found" });
+  if (!req.user!.isAdmin && message.authorId !== req.user!.id) {
+    return res.status(403).json({ error: "forbidden" });
+  }
 
   await db.chatMessage.delete({ where: { id: message.id } });
   enqueueGlobalDiscordLog("chat", {

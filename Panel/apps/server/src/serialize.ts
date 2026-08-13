@@ -222,7 +222,7 @@ export function serializeTicketTranscript(transcript: DbTicketTranscript): Ticke
 
 export function serializeChatMessage(
   message: DbChatMessage & { author: DbUser },
-  options: { includeModerationFields?: boolean } = {}
+  options: { includeModerationFields?: boolean; viewerUserId?: string } = {}
 ): ChatMessage {
   return {
     id: message.id,
@@ -230,9 +230,13 @@ export function serializeChatMessage(
     authorName: !options.includeModerationFields && message.isStaff
       ? "Wails Staff"
       : message.author.username,
-    // Discord CDN avatar URLs contain the user's Discord ID in the path. Community chat exposes
-    // neither that URL nor the internal author id to ordinary users.
-    authorImage: null,
+    authorImage: message.author.image,
+    // Ownership is resolved server-side so ordinary users can delete their own messages without
+    // exposing internal author IDs for every community-chat participant.
+    canDelete: Boolean(
+      options.includeModerationFields ||
+      (options.viewerUserId && options.viewerUserId === message.authorId)
+    ),
     isStaff: message.isStaff,
     content: neutralizeHtmlMarkup(message.content),
     createdAt: message.createdAt.toISOString(),

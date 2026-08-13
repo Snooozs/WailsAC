@@ -8,7 +8,7 @@ const author = {
 };
 
 describe("public author serialization", () => {
-  it("does not expose chat author identifiers or Discord avatar URLs to normal users", () => {
+  it("shows Discord avatars without exposing internal author IDs to normal users", () => {
     const result = serializeChatMessage({
       id: "message-1",
       authorId: author.id,
@@ -16,10 +16,23 @@ describe("public author serialization", () => {
       isStaff: false,
       content: "hello",
       createdAt: new Date("2026-08-01T00:00:00Z"),
-    } as never);
+    } as never, { viewerUserId: "another-user" });
     expect(result.authorId).toBeNull();
-    expect(result.authorImage).toBeNull();
-    expect(JSON.stringify(result)).not.toContain("1263091979307454496");
+    expect(result.authorImage).toBe(author.image);
+    expect(result.canDelete).toBe(false);
+  });
+
+  it("marks only the viewer's own message as deletable", () => {
+    const result = serializeChatMessage({
+      id: "message-1",
+      authorId: author.id,
+      author,
+      isStaff: false,
+      content: "hello",
+      createdAt: new Date("2026-08-01T00:00:00Z"),
+    } as never, { viewerUserId: author.id });
+    expect(result.authorId).toBeNull();
+    expect(result.canDelete).toBe(true);
   });
 
   it("aliases staff identities and neutralizes legacy stored markup for normal chat users", () => {
@@ -47,7 +60,8 @@ describe("public author serialization", () => {
       createdAt: new Date("2026-08-01T00:00:00Z"),
     } as never, { includeModerationFields: true });
     expect(result.authorId).toBe("user-1");
-    expect(result.authorImage).toBeNull();
+    expect(result.authorImage).toBe(author.image);
+    expect(result.canDelete).toBe(true);
   });
 
   it("does not expose OAuth avatar identifiers through ticket messages", () => {

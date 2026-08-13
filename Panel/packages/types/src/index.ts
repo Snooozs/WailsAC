@@ -253,6 +253,7 @@ export type ChatMessage = {
   authorId: string | null;
   authorName: string;
   authorImage: string | null;
+  canDelete: boolean;
   isStaff: boolean;
   content: string;
   createdAt: string;

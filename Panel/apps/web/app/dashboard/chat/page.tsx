@@ -69,25 +69,35 @@ export default function ChatPage() {
                 </div>
                 <p className="text-sm">{message.content}</p>
               </div>
-              {isAdmin && (
+              {message.canDelete && (
                 <DropdownMenu>
                   <DropdownMenuTrigger
-                    render={<Button variant="ghost" size="icon-sm" className="opacity-0 group-hover:opacity-100" />}
+                    render={
+                      <Button
+                        variant="ghost"
+                        size="icon-sm"
+                        className="md:opacity-0 md:group-hover:opacity-100 md:focus-visible:opacity-100"
+                        aria-label={`Actions for ${message.authorName}'s message`}
+                      />
+                    }
                   >
                     <MoreVertical className="size-4" />
                   </DropdownMenuTrigger>
                   <DropdownMenuContent align="end">
-                    <DropdownMenuItem
-                      onClick={() =>
-                        deleteMessage.mutate(message.id, {
-                          onSuccess: () => toast.success("Message deleted"),
-                          onError: () => toast.error("Could not delete message"),
-                        })
-                      }
-                    >
-                      <Trash2 className="size-4" /> Delete
-                    </DropdownMenuItem>
-                    {message.authorId && MUTE_OPTIONS.map((option) => (
+                    {message.canDelete && (
+                      <DropdownMenuItem
+                        disabled={deleteMessage.isPending}
+                        onClick={() =>
+                          deleteMessage.mutate(message.id, {
+                            onSuccess: () => toast.success("Message deleted"),
+                            onError: () => toast.error("Could not delete message"),
+                          })
+                        }
+                      >
+                        <Trash2 className="size-4" /> Delete
+                      </DropdownMenuItem>
+                    )}
+                    {isAdmin && message.authorId && MUTE_OPTIONS.map((option) => (
                       <DropdownMenuItem
                         key={option.minutes}
                         onClick={() =>
