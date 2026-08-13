@@ -4,6 +4,7 @@ const {
   AiSupportService,
   REQUEST_HUMAN_SUPPORT_TOOL,
   classifyHandoffIntent,
+  friendlyGreetingResponse,
   safeToolReason,
   sanitizeAiResponse,
   splitDiscordResponse,
@@ -115,6 +116,22 @@ test("explicit English and German human requests are high-confidence handoffs", 
   assert.equal(classifyHandoffIntent("I don't want to talk to a human"), null);
   assert.equal(classifyHandoffIntent("What does my ban say?"), null);
   assert.equal(classifyHandoffIntent("Please remove my ban"), "privileged_action_required");
+});
+
+test("standalone greetings receive a friendly response without assuming an error", async () => {
+  assert.equal(friendlyGreetingResponse("Hallo"), "Hallo! Wie kann ich dir bei WailsAC helfen?");
+  assert.equal(friendlyGreetingResponse("Hello!"), "Hello! How can I help you with WailsAC?");
+  assert.equal(friendlyGreetingResponse("Hallo, ich habe einen Fehler"), null);
+
+  const fixture = service();
+  const incoming = message("Hallo");
+  await fixture.ai.handleMessage(incoming);
+
+  assert.equal(fixture.nvidiaCalls(), 0);
+  assert.deepEqual(incoming.channelMessages.map((entry) => entry.content), [
+    "Hallo! Wie kann ich dir bei WailsAC helfen?",
+  ]);
+  assert.equal(incoming.channelMessages[0].content.toLowerCase().includes("fehler"), false);
 });
 
 test("the AI tool accepts only its narrow reason and no injected Discord identifiers", () => {
