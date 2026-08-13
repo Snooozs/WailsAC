@@ -1,8 +1,12 @@
 const fs = require("node:fs/promises");
 const path = require("node:path");
 
+const AI_SUPPORT = "AI_SUPPORT";
+const HUMAN_SUPPORT = "HUMAN_SUPPORT";
+const SUPPORT_MODES = new Set([AI_SUPPORT, HUMAN_SUPPORT]);
+
 function emptyStore() {
-  return { version: 1, tickets: {}, rules: null };
+  return { version: 2, tickets: {}, rules: null };
 }
 
 function normalizeRules(value) {
@@ -44,11 +48,15 @@ function normalizeStore(value) {
         guildId: ticket.guildId,
         ownerId: ticket.ownerId,
         createdAt: typeof ticket.createdAt === "string" ? ticket.createdAt : new Date().toISOString(),
+        supportMode: SUPPORT_MODES.has(ticket.supportMode) ? ticket.supportMode : null,
+        handoffAt: typeof ticket.handoffAt === "string" ? ticket.handoffAt : null,
+        handoffBy: /^\d{16,22}$/.test(ticket.handoffBy || "") ? ticket.handoffBy : null,
+        handoffTrigger: typeof ticket.handoffTrigger === "string" ? ticket.handoffTrigger.slice(0, 32) : null,
       };
     }
   }
 
-  return { version: 1, tickets, rules: normalizeRules(value.rules) };
+  return { version: 2, tickets, rules: normalizeRules(value.rules) };
 }
 
 class TicketStore {
@@ -81,6 +89,10 @@ class TicketStore {
     return Object.values(this.data.tickets).filter((ticket) => ticket.guildId === guildId);
   }
 
+  listAll() {
+    return Object.values(this.data.tickets);
+  }
+
   getRules() {
     return this.data.rules;
   }
@@ -93,8 +105,46 @@ class TicketStore {
 
   async add(ticket) {
     return this.mutate(() => {
-      this.data.tickets[ticket.channelId] = ticket;
+      this.data.tickets[ticket.channelId] = {
+        ...ticket,
+        supportMode: SUPPORT_MODES.has(ticket.supportMode) ? ticket.supportMode : null,
+      };
     });
+  }
+
+  async setSupportMode(channelId, supportMode) {
+    if (!SUPPORT_MODES.has(supportMode)) throw new Error("Invalid ticket support mode.");
+    let updated = null;
+    await this.mutate(() => {
+      const current = this.data.tickets[channelId];
+      if (!current) return;
+      updated = { ...current, supportMode };
+      this.data.tickets[channelId] = updated;
+    });
+    return updated;
+  }
+
+  async transitionToHuman(channelId, metadata = {}) {
+    let result = { status: "not_found", ticket: null };
+    await this.mutate(() => {
+      const current = this.data.tickets[channelId];
+      if (!current) return;
+      if (current.supportMode !== AI_SUPPORT) {
+        result = { status: current.supportMode === HUMAN_SUPPORT ? "already_escalated" : "not_ai", ticket: current };
+        return;
+      }
+
+      const ticket = {
+        ...current,
+        supportMode: HUMAN_SUPPORT,
+        handoffAt: new Date().toISOString(),
+        handoffBy: /^\d{16,22}$/.test(metadata.actorId || "") ? metadata.actorId : null,
+        handoffTrigger: typeof metadata.trigger === "string" ? metadata.trigger.slice(0, 32) : null,
+      };
+      this.data.tickets[channelId] = ticket;
+      result = { status: "transitioned", ticket };
+    });
+    return result;
   }
 
   async remove(channelId) {
@@ -119,4 +169,4 @@ class TicketStore {
   }
 }
 
-module.exports = { TicketStore };
+module.exports = { AI_SUPPORT, HUMAN_SUPPORT, TicketStore };

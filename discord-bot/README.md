@@ -12,7 +12,13 @@ Copy-Item .env.example .env
 npm start
 ```
 
-Aktiviere im Discord Developer Portal fuer die Anwendung **Server Members Intent**. Der Bot braucht mindestens die Berechtigungen `View Channels`, `Read Message History`, `Send Messages`, `Embed Links`, `Attach Files`, `Manage Roles` (nur Verifikation) und `Manage Channels` (nur Tickets). Seine hoechste Rolle muss ueber der Verified-Rolle liegen.
+Aktiviere im Discord Developer Portal fuer die Anwendung **Server Members Intent** und fuer AI-Ticketnachrichten **Message Content Intent**. Der Bot braucht kein `Administrator`. Er braucht mindestens:
+
+- `View Channels`, `Read Message History`, `Send Messages`, `Embed Links` und `Attach Files`
+- `Manage Roles` nur fuer die bestehende Verifikation; seine hoechste Rolle muss ueber der Verified-Rolle liegen
+- `Manage Channels` fuer Ticket-Erstellung, Loeschung und den Wechsel von der AI- in die Human-Kategorie
+
+Die Discord-Anwendung selbst verwendet die Gateway-Intents `Guilds`, `Guild Members`, `Guild Message Reactions`, `Guild Messages` und `Message Content`.
 
 `DISCORD_GUILD_ID` sorgt beim Einrichten fuer sofort sichtbare Guild-Commands. Ohne den Wert werden globale Commands registriert, deren Verteilung bei Discord dauern kann.
 
@@ -28,3 +34,25 @@ Aktiviere im Discord Developer Portal fuer die Anwendung **Server Members Intent
 Die bisherigen MySQL-Schreibbefehle werden bewusst nicht uebernommen: Das Wails-Panel nutzt ein anderes PostgreSQL/Prisma-Modell und stellt Admin-Aenderungen ueber die abgesicherte Panel-Oberflaeche bereit. Der Bot verwendet daher keine Datenbank-Root-Zugangsdaten und keine veralteten Tabellen.
 
 Ticket-Zuordnungen und die Rules-Gate liegen lokal in `data/tickets.json`, werden atomar gespeichert und nach einem Neustart weiter ueber die gleichen Button-IDs verarbeitet. Das Logo unter `assets/wails-logo.png` wird als Discord-Anhang in den Embeds verwendet.
+
+## AI-Support und Human-Handoff
+
+Der vorhandene Bot bleibt ein einzelner Prozess. Mit gesetztem `NVIDIA_API_KEY` entstehen neue Tickets in `AI_TICKET_CATEGORY_ID`; normale Nachrichten des Ticket-Erstellers werden mit dem konfigurierten Nemotron-Modell beantwortet. Bot-, Webhook-, Staff- und fremde Nachrichten loesen keine AI-Antwort aus.
+
+```env
+AI_TICKET_CATEGORY_ID=123456789012345678
+HUMAN_TICKET_CATEGORY_ID=223456789012345678
+SUPPORT_ROLE_IDS=323456789012345678
+
+NVIDIA_BASE_URL=https://integrate.api.nvidia.com/v1
+NVIDIA_MODEL=nvidia/nemotron-3-ultra-550b-a55b
+NVIDIA_API_KEY=
+```
+
+Bei aktivierter NVIDIA-Integration sind beide unterschiedlichen Kategorie-IDs und mindestens eine Supportrolle Pflicht. Ohne `NVIDIA_API_KEY` bleibt das bisherige Human-Ticketsystem funktionsfaehig und verwendet `TICKET_CATEGORY_ID` beziehungsweise die automatisch angelegte Human-Kategorie.
+
+Der bestehende `Close Ticket`-Button bleibt erhalten. `Talk to a human` und klar formulierte Anfragen in Deutsch oder Englisch benutzen dieselbe serverseitige Handoff-Funktion. Diese setzt zuerst den persistenten Status auf `HUMAN_SUPPORT`, verschiebt danach den Channel und pingt ausschliesslich `SUPPORT_ROLE_IDS`. Schlaegt die Verschiebung fehl, bleibt AI trotzdem ausgeschaltet. Gleichzeitige Button-/Text-Anfragen werden pro Ticket serialisiert und erzeugen nur eine Transition und einen Support-Ping.
+
+Bestehende Ticketdateien werden beim Start auf Store-Version 2 migriert. Ein Legacy-Ticket in der explizit konfigurierten AI-Kategorie wird zu `AI_SUPPORT`; jeder unbekannte oder nicht eindeutig zuordenbare Altbestand wird fail-closed zu `HUMAN_SUPPORT`. Human-Tickets werden vor Kontextaufbau und vor jedem NVIDIA-Aufruf ignoriert.
+
+Das Modell erhaelt nur das schmale Tool `request_human_support` mit einem vordefinierten Grund. Es kann weder Channel-, Guild-, Kategorie- noch Rollen-IDs angeben. Die vorhandene Wails-API bleibt auf feste read-only `/wails`-Slash-Commands beschraenkt und wird dem Modell nicht als generischer Request-, SQL- oder Admin-Zugang bereitgestellt. Es existieren insbesondere keine AI-Tools fuer Unban, Ban-Erstellung, Lizenz-Aenderung, Account-Aenderung oder beliebige HTTP-Aufrufe.

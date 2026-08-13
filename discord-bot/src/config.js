@@ -17,11 +17,19 @@ function positiveInteger(value, fallback) {
   return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : fallback;
 }
 
+function discordId(value, name) {
+  const normalized = optional(value);
+  if (normalized && !/^\d{16,22}$/.test(normalized)) throw new Error(`${name} must be a Discord ID.`);
+  return normalized;
+}
+
 function loadConfig(env = process.env) {
   const apiBaseUrl = optional(env.WAILS_API_BASE_URL)?.replace(/\/+$/, "") || null;
   const apiKey = optional(env.WAILS_API_KEY);
   const apiSecret = optional(env.WAILS_API_SECRET);
   const rulesChannelId = optional(env.RULES_CHANNEL_ID);
+  const nvidiaApiKey = optional(env.NVIDIA_API_KEY);
+  const nvidiaBaseUrl = optional(env.NVIDIA_BASE_URL)?.replace(/\/+$/, "") || "https://integrate.api.nvidia.com/v1";
 
   if ((apiBaseUrl || apiKey || apiSecret) && !(apiBaseUrl && apiKey && apiSecret)) {
     throw new Error("WAILS_API_BASE_URL, WAILS_API_KEY and WAILS_API_SECRET must be configured together.");
@@ -51,12 +59,23 @@ function loadConfig(env = process.env) {
           secret: apiSecret,
         }
       : null,
+    ai: {
+      enabled: Boolean(nvidiaApiKey),
+      baseUrl: nvidiaBaseUrl,
+      model: optional(env.NVIDIA_MODEL) || "nvidia/nemotron-3-ultra-550b-a55b",
+      apiKey: nvidiaApiKey,
+      maxContextMessages: Math.min(30, positiveInteger(env.NVIDIA_CONTEXT_MESSAGES, 16)),
+      requestsPerMinute: Math.min(30, positiveInteger(env.NVIDIA_REQUESTS_PER_MINUTE, 6)),
+      timeoutMs: Math.min(120_000, positiveInteger(env.NVIDIA_TIMEOUT_MS, 45_000)),
+    },
     rules: {
       channelId: rulesChannelId,
       emoji: optional(env.RULES_EMOJI) || "✅",
     },
     tickets: {
-      categoryId: optional(env.TICKET_CATEGORY_ID),
+      categoryId: discordId(env.TICKET_CATEGORY_ID, "TICKET_CATEGORY_ID"),
+      aiCategoryId: discordId(env.AI_TICKET_CATEGORY_ID, "AI_TICKET_CATEGORY_ID"),
+      humanCategoryId: discordId(env.HUMAN_TICKET_CATEGORY_ID, "HUMAN_TICKET_CATEGORY_ID"),
       limit: Math.min(10, positiveInteger(env.TICKET_LIMIT, 2)),
       storePath: path.resolve(__dirname, "..", "data", "tickets.json"),
     },
@@ -66,6 +85,16 @@ function loadConfig(env = process.env) {
 function assertStartupConfig(config) {
   if (!config.discord.token) throw new Error("DISCORD_TOKEN is required.");
   if (!config.discord.clientId) throw new Error("DISCORD_CLIENT_ID is required.");
+  if (config.ai.enabled) {
+    if (!config.tickets.aiCategoryId) throw new Error("AI_TICKET_CATEGORY_ID is required when NVIDIA_API_KEY is configured.");
+    if (!config.tickets.humanCategoryId) throw new Error("HUMAN_TICKET_CATEGORY_ID is required when NVIDIA_API_KEY is configured.");
+    if (config.tickets.aiCategoryId === config.tickets.humanCategoryId) {
+      throw new Error("AI_TICKET_CATEGORY_ID and HUMAN_TICKET_CATEGORY_ID must identify different categories.");
+    }
+    if (!config.discord.supportRoleIds.length) {
+      throw new Error("SUPPORT_ROLE_IDS must contain at least one role when NVIDIA_API_KEY is configured.");
+    }
+  }
 }
 
 module.exports = { assertStartupConfig, loadConfig };

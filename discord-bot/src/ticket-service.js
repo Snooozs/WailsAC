@@ -7,9 +7,11 @@ const {
 } = require("discord.js");
 const { brandEmbed, createEmbed, logoAttachment } = require("./brand");
 const { isStaff } = require("./permissions");
+const { AI_SUPPORT, HUMAN_SUPPORT } = require("./ticket-store");
 
 const TICKET_CREATE_ID = "wails:ticket:create";
 const TICKET_CLOSE_ID = "wails:ticket:close";
+const TICKET_HUMAN_HANDOFF_ID = "wails:ticket:human-handoff";
 const VERIFY_ID = "wails:verify";
 
 const TICKET_PERMISSIONS = [
@@ -28,12 +30,18 @@ function ticketPanelComponents() {
   ];
 }
 
-function closeTicketComponents() {
+function ticketControlComponents() {
   return [
     new ActionRowBuilder().addComponents(
       new ButtonBuilder().setCustomId(TICKET_CLOSE_ID).setLabel("Close Ticket").setEmoji("🔒").setStyle(ButtonStyle.Secondary),
+      new ButtonBuilder().setCustomId(TICKET_HUMAN_HANDOFF_ID).setLabel("Talk to a human").setStyle(ButtonStyle.Primary),
     ),
   ];
+}
+
+function logTicketEvent(event, details = {}, level = "log") {
+  const writer = typeof console[level] === "function" ? console[level].bind(console) : console.log.bind(console);
+  writer(JSON.stringify({ event, timestamp: new Date().toISOString(), ...details }));
 }
 
 function verifyComponents() {
@@ -55,25 +63,86 @@ class TicketService {
     this.config = config;
     this.rulesGate = rulesGate;
     this.store = store;
+    this.handoffLocks = new Map();
   }
 
-  async getTicketCategory(guild) {
-    const configuredId = this.config.tickets.categoryId;
+  async configuredCategory(guild, configuredId, environmentName) {
     if (configuredId) {
       const category = await guild.channels.fetch(configuredId).catch(() => null);
       if (!category || category.type !== ChannelType.GuildCategory) {
-        throw new Error("TICKET_CATEGORY_ID does not identify a category in this guild.");
+        throw new Error(`${environmentName} does not identify a category in this guild.`);
       }
       return category;
     }
+    return null;
+  }
 
-    const existing = guild.channels.cache.find((channel) => channel.type === ChannelType.GuildCategory && channel.name === "Wails Tickets");
+  async getTicketCategory(guild, supportMode) {
+    if (supportMode === AI_SUPPORT) {
+      const configured = await this.configuredCategory(guild, this.config.tickets.aiCategoryId, "AI_TICKET_CATEGORY_ID");
+      if (configured) return configured;
+      const existing = guild.channels.cache.find(
+        (channel) => channel.type === ChannelType.GuildCategory && channel.name === "Wails AI Tickets",
+      );
+      if (existing) return existing;
+      return guild.channels.create({ name: "Wails AI Tickets", type: ChannelType.GuildCategory, reason: "Wails AI ticket system setup" });
+    }
+
+    const configured = await this.configuredCategory(
+      guild,
+      this.config.tickets.humanCategoryId || this.config.tickets.categoryId,
+      this.config.tickets.humanCategoryId ? "HUMAN_TICKET_CATEGORY_ID" : "TICKET_CATEGORY_ID",
+    );
+    if (configured) return configured;
+
+    const existing = guild.channels.cache.find(
+      (channel) => channel.type === ChannelType.GuildCategory && ["Wails Human Tickets", "Wails Tickets"].includes(channel.name),
+    );
     if (existing) return existing;
-    return guild.channels.create({ name: "Wails Tickets", type: ChannelType.GuildCategory, reason: "Wails ticket system setup" });
+    return guild.channels.create({ name: "Wails Human Tickets", type: ChannelType.GuildCategory, reason: "Wails human ticket system setup" });
+  }
+
+  async initialize() {
+    for (const record of this.store.listAll()) {
+      if (record.supportMode === AI_SUPPORT || record.supportMode === HUMAN_SUPPORT) continue;
+      const guild = this.client.guilds.cache.get(record.guildId) || (await this.client.guilds.fetch(record.guildId).catch(() => null));
+      const channel = guild ? await guild.channels.fetch(record.channelId).catch(() => null) : null;
+      const supportMode = this.config.ai.enabled
+        && this.config.tickets.aiCategoryId
+        && channel?.parentId === this.config.tickets.aiCategoryId
+        ? AI_SUPPORT
+        : HUMAN_SUPPORT;
+      await this.store.setSupportMode(record.channelId, supportMode);
+      logTicketEvent("ticket_support_mode_migrated", {
+        guildId: record.guildId,
+        channelId: record.channelId,
+        ticketId: record.channelId,
+        supportMode,
+      });
+    }
+  }
+
+  async withHandoffLock(channelId, operation) {
+    const previous = this.handoffLocks.get(channelId) || Promise.resolve();
+    const current = previous.catch(() => undefined).then(operation);
+    this.handoffLocks.set(channelId, current);
+    try {
+      return await current;
+    } finally {
+      if (this.handoffLocks.get(channelId) === current) this.handoffLocks.delete(channelId);
+    }
   }
 
   isOpenTicketChannel(channel) {
     return channel?.type === ChannelType.GuildText && channel.name.startsWith("ticket-");
+  }
+
+  getTicket(channelId) {
+    return this.store.get(channelId);
+  }
+
+  isAiEnabled(channelId) {
+    return this.store.get(channelId)?.supportMode === AI_SUPPORT;
   }
 
   async openTicketsFor(guild, userId) {
@@ -100,7 +169,8 @@ class TicketService {
       return interaction.editReply(`You already have ${this.config.tickets.limit} open ticket(s). Please close one first.`);
     }
 
-    const category = await this.getTicketCategory(guild);
+    const supportMode = this.config.ai.enabled ? AI_SUPPORT : HUMAN_SUPPORT;
+    const category = await this.getTicketCategory(guild, supportMode);
     const overwrites = [
       { id: guild.roles.everyone.id, deny: [PermissionFlagsBits.ViewChannel] },
       { id: interaction.user.id, allow: TICKET_PERMISSIONS },
@@ -125,25 +195,142 @@ class TicketService {
       guildId: guild.id,
       ownerId: interaction.user.id,
       createdAt: new Date().toISOString(),
+      supportMode,
+      handoffAt: null,
+      handoffBy: null,
+      handoffTrigger: null,
     });
 
     const description = [
       `Hello ${interaction.user}, describe your request in as much detail as possible.`,
       "Attach screenshots, logs, or relevant server information when helpful.",
-      "A member of the Wails team will respond here.",
+      supportMode === AI_SUPPORT
+        ? "Our AI support assistant will respond here. Use the human-support button whenever you want a team member."
+        : "A member of the Wails team will respond here.",
     ];
     if (this.config.links.termsUrl) description.push(`By opening this ticket you accept our [Terms of Service](${this.config.links.termsUrl}).`);
 
     const embed = brandEmbed(createEmbed().setTitle("Wails Support Ticket").setDescription(description.join("\n\n")));
-    const staffMentions = [...this.config.discord.supportRoleIds, ...this.config.discord.adminRoleIds].map((id) => `<@&${id}>`).join(" ");
+    const supportRoleIds = supportMode === HUMAN_SUPPORT ? [...new Set(this.config.discord.supportRoleIds)] : [];
+    const staffMentions = supportRoleIds.map((id) => `<@&${id}>`).join(" ");
     await channel.send({
       content: [interaction.user.toString(), staffMentions].filter(Boolean).join(" "),
       embeds: [embed],
-      components: closeTicketComponents(),
+      components: ticketControlComponents(),
       files: [logoAttachment()],
+      allowedMentions: { users: [interaction.user.id], roles: supportRoleIds, parse: [] },
     });
 
     return interaction.editReply(`Your ticket has been created: ${channel}`);
+  }
+
+  async handoffTicketToHuman({ guild, channel, actorId, member, trigger, reason }) {
+    const channelId = channel?.id;
+    if (!guild || !channelId) return { status: "not_ticket" };
+
+    return this.withHandoffLock(channelId, async () => {
+      const record = this.store.get(channelId);
+      const details = {
+        guildId: guild.id,
+        channelId,
+        ticketId: channelId,
+        userId: actorId,
+        trigger,
+      };
+      if (!record || record.guildId !== guild.id || !this.isOpenTicketChannel(channel)) {
+        logTicketEvent("ticket_handoff_invalid_ticket", details, "warn");
+        return { status: "not_ticket" };
+      }
+
+      const authorized = record.ownerId === actorId || (member && isStaff(member, this.config));
+      if (!authorized) {
+        logTicketEvent("ticket_handoff_permission_denied", details, "warn");
+        return { status: "permission_denied" };
+      }
+
+      logTicketEvent("ticket_handoff_started", details);
+      const transition = await this.store.transitionToHuman(channelId, { actorId, trigger });
+      if (transition.status !== "transitioned") {
+        logTicketEvent("ticket_handoff_already_completed", details);
+        return { status: transition.status === "already_escalated" ? "already_escalated" : "not_ai" };
+      }
+
+      let categoryMoved = false;
+      try {
+        const category = await this.getTicketCategory(guild, HUMAN_SUPPORT);
+        if (channel.parentId !== category.id) {
+          await channel.setParent(category.id, {
+            lockPermissions: false,
+            reason: `Wails human support handoff (${trigger})`,
+          });
+        }
+        categoryMoved = true;
+      } catch (error) {
+        logTicketEvent("ticket_category_move_failed", {
+          ...details,
+          error: error instanceof Error ? error.message : String(error),
+        }, "error");
+      }
+
+      const supportRoleIds = [...new Set(this.config.discord.supportRoleIds)];
+      const roleMentions = supportRoleIds.map((id) => `<@&${id}>`).join(" ");
+      const confirmation = "I've transferred this ticket to the support team. A team member can continue with you here.";
+      let notificationSent = false;
+      try {
+        await channel.send({
+          content: [roleMentions, confirmation].filter(Boolean).join("\n"),
+          allowedMentions: { roles: supportRoleIds, users: [], parse: [] },
+        });
+        notificationSent = true;
+      } catch (error) {
+        logTicketEvent("ticket_handoff_notification_failed", {
+          ...details,
+          error: error instanceof Error ? error.message : String(error),
+        }, "error");
+      }
+
+      logTicketEvent("ticket_handoff_completed", {
+        ...details,
+        reason: ["user_requested_human", "privileged_action_required", "unable_to_resolve"].includes(reason)
+          ? reason
+          : "user_requested_human",
+        categoryMoved,
+        notificationSent,
+      });
+      return { status: "transitioned", categoryMoved, notificationSent };
+    });
+  }
+
+  async handoffMessageToHuman(message, { trigger, reason }) {
+    return this.handoffTicketToHuman({
+      guild: message.guild,
+      channel: message.channel,
+      actorId: message.author.id,
+      member: message.member,
+      trigger,
+      reason,
+    });
+  }
+
+  async handoffButton(interaction) {
+    await interaction.deferReply({ ephemeral: true });
+    const result = await this.handoffTicketToHuman({
+      guild: interaction.guild,
+      channel: interaction.channel,
+      actorId: interaction.user.id,
+      member: interaction.member,
+      trigger: interaction.member && isStaff(interaction.member, this.config) ? "staff" : "button",
+      reason: "user_requested_human",
+    });
+    if (result.status === "transitioned") {
+      const suffix = result.categoryMoved ? "" : " The support team was notified, but the channel could not be moved automatically.";
+      return interaction.editReply(`This ticket is now assigned to human support.${suffix}`);
+    }
+    if (result.status === "already_escalated" || result.status === "not_ai") {
+      return interaction.editReply("This ticket is already assigned to human support.");
+    }
+    if (result.status === "permission_denied") return interaction.editReply("You do not have permission to escalate this ticket.");
+    return interaction.editReply("This button can only be used inside an active Wails ticket.");
   }
 
   async closeTicket(interaction) {
@@ -274,6 +461,7 @@ class TicketService {
   async handleButton(interaction) {
     if (interaction.customId === TICKET_CREATE_ID) return this.createTicket(interaction);
     if (interaction.customId === TICKET_CLOSE_ID) return this.closeTicket(interaction);
+    if (interaction.customId === TICKET_HUMAN_HANDOFF_ID) return this.handoffButton(interaction);
     if (interaction.customId === VERIFY_ID) return this.verify(interaction);
     return undefined;
   }
@@ -291,4 +479,11 @@ class TicketService {
   }
 }
 
-module.exports = { TicketService };
+module.exports = {
+  TICKET_CLOSE_ID,
+  TICKET_CREATE_ID,
+  TICKET_HUMAN_HANDOFF_ID,
+  VERIFY_ID,
+  TicketService,
+  ticketControlComponents,
+};

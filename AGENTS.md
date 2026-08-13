@@ -943,6 +943,36 @@ deployed/getestet.
   Speed und der replizierte NoClip-Movement-Mismatch werden bei aktivem Legacy-Rollout zusätzlich
   rein serverseitig über `readTrustedPlayerState()` korreliert.
 
+## Discord-Bot: AI-Tickets und Human-Handoff (Stand 2026-08-13)
+
+- `discord-bot/` bleibt ein einzelner Discord.js-Prozess fuer Verifikation, Tickets, Slash-Commands
+  und AI-Support. Kein zweiter Bot und kein paralleles Ticketsystem. `TicketService` bleibt der
+  zentrale Owner fuer Ticket-Erstellung, Close, Verifikation und Handoff.
+- Ticket-Store-Version 2 persistiert den autoritativen Modus `AI_SUPPORT`/`HUMAN_SUPPORT` atomar in
+  `data/tickets.json`. Legacy-Tickets werden nur dann zu AI migriert, wenn sie eindeutig in der
+  konfigurierten `AI_TICKET_CATEGORY_ID` liegen; unbekannte Altzustaende werden fail-closed Human.
+- Mit `NVIDIA_API_KEY` sind getrennte `AI_TICKET_CATEGORY_ID`/`HUMAN_TICKET_CATEGORY_ID` und
+  mindestens eine `SUPPORT_ROLE_IDS`-Rolle Pflicht. Ohne NVIDIA-Key bleibt der bestehende
+  Human-Ticketbetrieb rueckwaertskompatibel aktiv.
+- Button und natuerliche Sprachuebergabe muessen immer dieselbe verriegelte
+  `handoffTicketToHuman()`-Operation verwenden. Diese persistiert Human **vor** Discord-Side-Effects.
+  Ein fehlgeschlagener Kategorie-Move darf AI niemals reaktivieren; parallele/repetierte Handoffs
+  duerfen weder mehrfach verschieben noch mehrfach pingen oder bestaetigen.
+- Der AI-Message-Handler prueft den persistenten Modus vor Kontextaufbau und NVIDIA-Aufruf sowie
+  erneut vor Tool-/Antwortausgabe. Nur Nachrichten des Ticket-Owners triggern AI; Bots, Webhooks,
+  Staff und fremde Mitglieder werden ignoriert. Human-Tickets behalten Close/sonstige Bot-Funktionen,
+  aber erzeugen exakt null AI-Aufrufe und null AI-Antworten.
+- Nemotron erhaelt ausschliesslich das serverseitige Tool `request_human_support` mit einem festen
+  Reason-Enum. Das Modell kann keine Guild-/Channel-/Kategorie-/Rollen-IDs waehlen und erhaelt weder
+  generisches HTTP/SQL/Code-Execution noch Panel-Schreibtools. Die vorhandenen Wails-API-Aufrufe
+  bleiben feste read-only Slash-Commands und werden nicht automatisch Modell-Tools.
+- Benoetigte Gateway-Intents: Guilds, GuildMembers, GuildMessageReactions, GuildMessages und
+  MessageContent. Keine Administrator-Rolle verlangen; `ManageChannels` nur fuer Tickets/Handoff,
+  `ManageRoles` nur fuer Verifikation, dazu View/Read/Send/Embed/Attach.
+- Bot-Regressionen liegen unter `discord-bot/test/` und muessen Ticket-Erstellung, Close,
+  Verifikation, Owner-/Staff-Filter, natürliche Uebergabe, Handoff-Race, Move-Fehler, Prompt-
+  Injection und Human-Silence abdecken.
+
 ## Coding-Konventionen (aus dem Altprojekt übernommen, weiterhin gültig)
 
 - Minimale Kommentare – Code soll durch Naming selbsterklärend sein

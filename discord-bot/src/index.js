@@ -2,7 +2,9 @@ require("dotenv").config();
 
 const { ActivityType, Client, Events, GatewayIntentBits, Partials, REST, Routes } = require("discord.js");
 const { assertStartupConfig, loadConfig } = require("./config");
+const { AiSupportService } = require("./ai-support-service");
 const { createCommands } = require("./commands");
+const { NvidiaClient } = require("./nvidia-client");
 const { PanelClient } = require("./panel-client");
 const { RulesGate } = require("./rules-gate");
 const { TicketService } = require("./ticket-service");
@@ -37,12 +39,20 @@ async function main() {
   assertStartupConfig(config);
 
   const client = new Client({
-    intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMembers, GatewayIntentBits.GuildMessageReactions],
+    intents: [
+      GatewayIntentBits.Guilds,
+      GatewayIntentBits.GuildMembers,
+      GatewayIntentBits.GuildMessageReactions,
+      GatewayIntentBits.GuildMessages,
+      GatewayIntentBits.MessageContent,
+    ],
     partials: [Partials.Channel, Partials.Message, Partials.Reaction, Partials.User],
   });
   const store = new TicketStore(config.tickets.storePath);
   const rulesGate = new RulesGate({ client, config, store });
   const ticketService = new TicketService({ client, config, rulesGate, store });
+  const nvidiaClient = new NvidiaClient(config.ai);
+  const aiSupportService = new AiSupportService({ client, config, nvidiaClient, ticketService });
   const panelClient = new PanelClient(config.panelApi);
   const commands = createCommands({ client, config, panelClient, rulesGate, ticketService });
   const cooldowns = new Map();
@@ -53,6 +63,7 @@ async function main() {
 
     try {
       await store.init();
+      await ticketService.initialize();
       const initializedRules = await rulesGate.initialize();
       if (initializedRules) console.log("Initialized the rules gate from the newest message in the configured rules channel.");
       const reconciliation = await rulesGate.reconcile();
@@ -87,6 +98,12 @@ async function main() {
     rulesGate
       .handleReactionsCleared(reaction.message)
       .catch((error) => console.error("Rules emoji clear handling failed:", error instanceof Error ? error.message : error));
+  });
+
+  client.on(Events.MessageCreate, (message) => {
+    aiSupportService
+      .handleMessage(message)
+      .catch((error) => console.error("AI ticket handling failed:", error instanceof Error ? error.message : error));
   });
 
   client.on(Events.InteractionCreate, async (interaction) => {
