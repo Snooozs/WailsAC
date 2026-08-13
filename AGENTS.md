@@ -911,6 +911,28 @@ deployed/getestet.
   begrenzt sie zusätzlich auf den eigenen Ped/Player bzw. dessen aktuelles Fahrzeug. Relevante
   aktuelle und Legacy-Detections (einschließlich beider NoClip-Pfade) respektieren dieses kurze
   Fenster. Der separat manuell nutzbare `GrantPlayerAction`-Export bleibt ACE-geschützt.
+- Der Anti-Backdoor-Wrapper gibt `mysql_connection_string` nicht pauschal fuer Framework-Namen
+  frei. Der Installer inventarisiert stattdessen bytegenau bekannte, eingebettete oxmysql-Builds.
+  Zur Bootstrap-Zeit verifiziert der isolierte Node-Layer denselben SHA-256 erneut, verlangt den
+  Provider als ersten lokalen JS-Serverloader und lehnt Resources mit eigenen Shared-JS-Dateien
+  ab. Pro Resource-Start ist dann genau ein Zugriff aus dem JS-Wrapper erlaubt; jeder weitere
+  Zugriff bleibt ein normaler Anti-Backdoor-Fund. Damit kann ein legitimer eingebetteter Provider
+  seine Pool-Konfiguration lesen, ohne die gesamte Resource dauerhaft fuer SQL-Secrets zu whitelisten.
+- Anti-Backdoor-Interception ist nur nach einem authentifizierten Policy-Snapshot und nur bei
+  `EnableAntiBackdoors == true` aktiv; der leere Bootstrap-Stand darf nie als aktiviert gelten.
+  Ebenso setzt Wails keine pauschalen FXServer-Gameplay-Blocker (`sv_filterRequestControl`,
+  deaktivierte Network-Sounds/Phone-Explosions/Script-Entity-States, Ragdoll-Sanitizer oder
+  `block_net_game_event`) mehr. Nur die reine Net-Game-Event-Beobachtung bleibt an; jede
+  Cancellation sitzt im zugehoerigen Handler hinter dem exakten Detection-/Legacy-Schalter.
+  Die allgemeinen `entityCreating`-Sanitizer greifen ebenfalls erst, wenn mindestens eine
+  Schutzoption fuer den konkreten Entity-Typ (oder bewusst `DisableNPCPopulation`) aktiv ist.
+  Persistente Bans und IP-Aufnahme verlangen ebenfalls den exakten Wert `true`; ein fehlender
+  Bootstrap-Wert darf weder einen Ban erzeugen noch eine IP in dessen Identifier aufnehmen.
+- Das Panel zeigt keine wirkungslosen Evidence-/Command-Prefix-Schalter. Evidence bleibt an der
+  Resource-Grenze bewusst hart deaktiviert, bis sie durch eine spaetere Source-Aenderung wieder
+  freigegeben wird. `ShowIpAddress` steuert dagegen wirklich sowohl die Server-IP als auch
+  Player-IP-Identifier in allen erzeugten Discord-Embeds. `EnableBans` wird als Ban-vs.-Kick und
+  `StopServerWhenDetected` ausdrücklich als Anti-Backdoor-Verhalten beschriftet.
 - Entity-/Particle-Hooks erzeugen keine pauschale Drei-Sekunden-Freigabe. Sie hinterlegen pro
   Aufruf eine höchstens 3000ms gültige, einmalig verbrauchbare Absicht für den exakten Entity-Typ
   plus Modell-Hash beziehungsweise Particle-Hash. `entityCreating`/`ptFxEvent` verbrauchen nur

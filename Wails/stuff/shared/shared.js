@@ -42,6 +42,9 @@ const MAX_RESOURCE_SOURCE_BYTES = 16 * 1024 * 1024;
 const MAX_EVENT_CALLS_PER_RESOURCE = 128;
 const MAX_RPC_CALLS_PER_RESOURCE = 64;
 const MAX_COVERAGE_CALL_RECORDS = 512;
+const TRUSTED_EMBEDDED_OXMYSQL_SHA256 = new Set([
+  "d2c43b0b7d0d4778d2b24a9b81f2892bdca2a598aa83aaeca77258e97e6492e6",
+]);
 
 function isInstallerChild() {
   return typeof process === "object"
@@ -145,6 +148,34 @@ function countCallSites(source, pattern) {
   return count;
 }
 
+function trustedMysqlProviderReference(scripts) {
+  const shared = Array.isArray(scripts.shared) ? scripts.shared : [];
+  for (const reference of shared) {
+    if (typeof reference !== "string") continue;
+    const lower = reference.replaceAll("\\", "/").toLowerCase();
+    if (lower === SHARED_JS_PATH.toLowerCase() || lower === SHARED_LUA_PATH.toLowerCase()) continue;
+    if (/\.(?:js|mjs|cjs)$/i.test(lower) || lower.includes("*")) return null;
+  }
+  const server = Array.isArray(scripts.server) ? scripts.server : [];
+  for (const reference of server) {
+    const normalized = normalizeScriptReference(reference);
+    if (!normalized) {
+      if (typeof reference === "string" && /\.(?:js|mjs|cjs)$/i.test(reference)) return null;
+      continue;
+    }
+    if (normalized.includes("*")) return null;
+    if (/\.(?:js|mjs|cjs)$/i.test(normalized)) return normalized;
+  }
+  return null;
+}
+
+function isKnownMysqlProviderBytes(nodeCrypto, bytes, trustedHashes = TRUSTED_EMBEDDED_OXMYSQL_SHA256) {
+  if (!bytes || typeof bytes.length !== "number" || bytes.length < 1 || bytes.length > 2 * 1024 * 1024) {
+    return false;
+  }
+  return trustedHashes.has(nodeCrypto.createHash("sha256").update(bytes).digest("hex"));
+}
+
 function scanResourceSecurityInventory(nodeFs, nodePath, nodeCrypto, resource, resourcePath, manifestPath, manifestSource) {
   const collected = collectResourceSourceFiles(nodeFs, nodePath, resourcePath);
   const scripts = resource.scripts && typeof resource.scripts === "object" ? resource.scripts : {};
@@ -160,6 +191,8 @@ function scanResourceSecurityInventory(nodeFs, nodePath, nodeCrypto, resource, r
   let dynamicOutgoing = 0;
   let dynamicHandlers = 0;
   let truncated = collected.truncated;
+  let mysqlProvider = false;
+  const mysqlProviderReference = trustedMysqlProviderReference(scripts);
 
   const luaOutgoingPatterns = [/(TriggerServerEvent|TriggerLatentServerEvent)\s*\(\s*(['"])([^'"]+)\2/g];
   const jsOutgoingPatterns = [/(emitNet|TriggerServerEvent|TriggerLatentServerEvent)\s*\(\s*(['"`])([^'"`$]+)\2/g];
@@ -177,8 +210,17 @@ function scanResourceSecurityInventory(nodeFs, nodePath, nodeCrypto, resource, r
     const inServer = serverReferences.some((reference) => scriptReferenceMatches(reference, file.relative));
     if (!inClient && !inServer) continue;
     let source;
-    try { source = nodeFs.readFileSync(file.fullPath, "utf8"); }
+    let sourceBytes;
+    try {
+      sourceBytes = nodeFs.readFileSync(file.fullPath);
+      source = sourceBytes.toString("utf8");
+    }
     catch (_) { truncated = true; continue; }
+    if (inServer && mysqlProviderReference
+        && scriptReferenceMatches(mysqlProviderReference, file.relative)
+        && isKnownMysqlProviderBytes(nodeCrypto, sourceBytes)) {
+      mysqlProvider = true;
+    }
     hash.update(file.relative).update("\0").update(source).update("\0");
     const runtime = file.relative.toLowerCase().endsWith(".lua") ? "lua" : "js";
     if (inClient) {
@@ -216,7 +258,7 @@ function scanResourceSecurityInventory(nodeFs, nodePath, nodeCrypto, resource, r
     sourceHash: hash.digest("hex"), outgoing, handlers, rpcOutgoing, rpcHandlers,
     dynamicOutgoing: Math.min(4096, dynamicOutgoing),
     dynamicHandlers: Math.min(4096, dynamicHandlers),
-    truncated,
+    truncated, mysqlProvider,
   };
 }
 
@@ -613,7 +655,7 @@ async function runInstaller(input) {
         pushCoverage({
           name, status: "failed", lua: resource.hasLua === true, js: resource.hasJs === true,
           sourceHash: "unavailable", outgoing: [], handlers: [], rpcOutgoing: [], rpcHandlers: [],
-          dynamicOutgoing: 0, dynamicHandlers: 0, truncated: true,
+          dynamicOutgoing: 0, dynamicHandlers: 0, truncated: true, mysqlProvider: false,
         });
         continue;
       }
@@ -622,7 +664,7 @@ async function runInstaller(input) {
         pushCoverage({
           name, status: "escrow", lua: resource.hasLua === true, js: resource.hasJs === true,
           sourceHash: "unavailable", outgoing: [], handlers: [], rpcOutgoing: [], rpcHandlers: [],
-          dynamicOutgoing: 0, dynamicHandlers: 0, truncated: true,
+          dynamicOutgoing: 0, dynamicHandlers: 0, truncated: true, mysqlProvider: false,
         });
         continue;
       }
@@ -741,7 +783,7 @@ async function runInstaller(input) {
           js: resource && resource.hasJs === true,
           sourceHash: "unavailable",
           outgoing: [], handlers: [], rpcOutgoing: [], rpcHandlers: [],
-          dynamicOutgoing: 0, dynamicHandlers: 0, truncated: true,
+          dynamicOutgoing: 0, dynamicHandlers: 0, truncated: true, mysqlProvider: false,
         });
       }
       if (summary.errors.length < 64) {
@@ -766,6 +808,7 @@ async function runInstaller(input) {
       dynamicOutgoing: entry.dynamicOutgoing,
       dynamicHandlers: entry.dynamicHandlers,
       truncated: entry.truncated,
+      mysqlProvider: entry.mysqlProvider === true,
     }))
     .sort((a, b) => a.name.localeCompare(b.name));
   summary.coverage.fingerprint = nodeCrypto.createHash("sha256").update(JSON.stringify({
@@ -918,7 +961,7 @@ function isIgnoredEvent(eventName) {
           const wailsExports = globalThis.exports && globalThis.exports.Wails;
           blocked = Boolean(wailsExports
             && typeof wailsExports.CheckInstalledConvarAccess === "function"
-            && wailsExports.CheckInstalledConvarAccess(varName) === true);
+            && wailsExports.CheckInstalledConvarAccess(varName, "js") === true);
         } catch (_) {}
         return blocked ? "" : originalGetConvar(varName, ...args);
       };

@@ -170,6 +170,7 @@ local WailsSessionSecurityPrivate = {
     connectedAdmissionNames = {},
     resourceCatalogBroadcastPending = false,
     antiBackdoorStopScheduled = false,
+    trustedMysqlConvarReads = {},
     allowedActionGrants = {
         movement = true,
         appearance = true,
@@ -304,30 +305,13 @@ local WailsSessionSecurityPrivate = {
     webrtcSignalingTtlMs = 300000,
     webrtcClosingTtlMs = 15000,
 }
-function WailsSessionSecurityPrivate.applyFxServerNetworkHardening()
-    SetConvar('sv_filterRequestControl', '4')
-    SetConvar('sv_enableNetworkedPhoneExplosions', 'false')
-    SetConvar('sv_enableNetworkedSounds', 'false')
-    SetConvar('sv_enableNetworkedScriptEntityStates', 'false')
-    SetConvarReplicated('game_sanitizeRagdollEvents', 'true')
+function WailsSessionSecurityPrivate.enableFxServerNetworkEventObservation()
+    -- This convar only exposes the server-side net-game-event callbacks consumed below. It does
+    -- not filter or cancel gameplay by itself. Every cancellation remains behind the exact
+    -- authenticated Detection/Legacy-Policy switch in its corresponding event handler.
     SetConvar('sv_experimentalNetGameEventHandler', 'true')
-
-    local version = tonumber((string.lower(GetConvar('version', '')):match('v1%.0%.0%.(%d+)')))
-    if not version or version < 16276 then return end
-    local blocked = {
-        [3002107268] = 'NETWORK_GIVE_PICKUP_REWARDS_EVENT',
-        [1537535389] = 'PLAYER_TAUNT_EVENT',
-        [2639765290] = 'NETWORK_PLAY_AIRDEFENSE_FIRE_EVENT',
-        [1992295566] = 'BLOCK_WEAPON_SELECTION',
-        [2654380799] = 'NETWORK_SPECIAL_FIRE_EQUIPPED_WEAPON',
-        [1167173304] = 'GIVE_PICKUP_REWARDS_EVENT',
-        [935852904] = 'RAGDOLL_REQUEST_EVENT',
-    }
-    for eventHash, eventName in pairs(blocked) do
-        trustedExecuteCommand('block_net_game_event ' .. tostring(version >= 16563 and eventName or eventHash))
-    end
 end
-WailsSessionSecurityPrivate.applyFxServerNetworkHardening()
+WailsSessionSecurityPrivate.enableFxServerNetworkEventObservation()
 function WailsSessionSecurityPrivate.timerDelta(later, earlier)
     local delta = ((later % WailsSessionSecurityPrivate.timerModulus) - (earlier % WailsSessionSecurityPrivate.timerModulus))
         % WailsSessionSecurityPrivate.timerModulus
@@ -1240,6 +1224,7 @@ function WailsSessionSecurityPrivate.applySharedInstallerCoverage(coverage)
             dynamicOutgoing = tonumber(entry.dynamicOutgoing) or 0,
             dynamicHandlers = tonumber(entry.dynamicHandlers) or 0,
             truncated = entry.truncated == true,
+            mysqlProvider = entry.mysqlProvider == true,
             outgoing = {},
             handlers = {},
             rpcOutgoing = {},
@@ -6308,7 +6293,7 @@ function Wails.SyncPlayerIdentifiers(src, includeClientFingerprints)
             banId = match.banId,
             appealDiscordUrl = match.appealDiscordUrl,
         }
-        local includeIpInBan = Wails.RuntimeSettings.BanIpAddress ~= false
+        local includeIpInBan = Wails.RuntimeSettings.BanIpAddress == true
         for _, identifier in ipairs(identifiers) do
             if includeIpInBan or identifier.type ~= 'IP' then
                 WailsSessionSecurityPrivate.cacheBannedIdentifier(
@@ -6814,9 +6799,9 @@ local function reportAndBanPlayer(src, detectionType, reason, dropIfOffline, onD
         DropPlayer(src, configuredBanMessage .. '\nReason: ' .. tostring(currentDetectionType))
     end
 
-    -- Match WaveShield's enforcement contract: disabling bans switches detections to kick-only.
-    -- This runs before a durable operation is created, so the setting cannot leave a hidden ban.
-    if Wails.RuntimeSettings.EnableBans == false then
+    -- Match WaveShield's enforcement contract: only an authenticated exact-true value persists a
+    -- ban. Disabled or unavailable policy switches detections to kick-only before durable state.
+    if Wails.RuntimeSettings.EnableBans ~= true then
         logPlayerWarn(src, ('kick-only detection: type=%s reason=%s'):format(
             tostring(detectionType),
             WailsSessionSecurityPrivate.boundedPublicDiagnostic(reason, 160)
@@ -6879,7 +6864,7 @@ local function reportAndBanPlayer(src, detectionType, reason, dropIfOffline, onD
     local identifiers = Wails.GetPlayerSecurityIdentifiers(src, true)
     local banIdentifiers = {}
     local banIdentifierValues = {}
-    local includeIpInBan = Wails.RuntimeSettings.BanIpAddress ~= false
+    local includeIpInBan = Wails.RuntimeSettings.BanIpAddress == true
     for _, identifier in ipairs(identifiers) do
         if includeIpInBan or identifier.type ~= 'IP' then
             banIdentifiers[#banIdentifiers + 1] = identifier
@@ -7247,7 +7232,7 @@ function WailsSessionSecurityPrivate.stageDisconnectedBan(snapshot, detectionTyp
     local identifierValues = {}
     for _, identifier in ipairs(snapshot.identifiers) do
         if type(identifier) == 'table' and type(identifier.value) == 'string'
-            and (Wails.RuntimeSettings.BanIpAddress ~= false or identifier.type ~= 'IP')
+            and (Wails.RuntimeSettings.BanIpAddress == true or identifier.type ~= 'IP')
         then
             banIdentifiers[#banIdentifiers + 1] = identifier
             identifierValues[#identifierValues + 1] = identifier.value
@@ -9940,7 +9925,7 @@ exports('ObserveInstalledAction', function(nativeName, targetOrDetail, detail)
 end)
 
 function WailsSessionSecurityPrivate.handleInstalledBackdoorFinding(invokingResource, kind, detail)
-    if Wails.RuntimeSettings.EnableAntiBackdoors == false then return false end
+    if not WailsSessionSecurityPrivate.antiBackdoorEnabled() then return false end
     logWarn(('Blocked suspicious %s access from installed resource %s (%s).'):format(
         tostring(kind),
         tostring(invokingResource),
@@ -9956,6 +9941,11 @@ function WailsSessionSecurityPrivate.handleInstalledBackdoorFinding(invokingReso
         end)
     end
     return true
+end
+
+function WailsSessionSecurityPrivate.antiBackdoorEnabled()
+    return WailsSessionSecurityPrivate.authConfigurationReady == true
+        and Wails.RuntimeSettings.EnableAntiBackdoors == true
 end
 
 function WailsSessionSecurityPrivate.matchesInstalledEventPattern(eventName, pattern)
@@ -9987,10 +9977,32 @@ exports('IsInstalledEventIgnored', function(eventName)
     return false
 end)
 
-exports('CheckInstalledConvarAccess', function(varName)
+function WailsSessionSecurityPrivate.consumeTrustedMysqlProviderAccess(invokingResource, runtime)
+    if runtime ~= 'js' or WailsSessionSecurityPrivate.trustedMysqlConvarReads[invokingResource] then
+        return false
+    end
+    local catalogEntry = WailsSessionSecurityPrivate.sharedInstallerResourceCatalog[invokingResource]
+    if catalogEntry and catalogEntry.mysqlProvider ~= true then return false end
+    local verifyOk, verified = trustedPcall(function()
+        return ingress():wailsIsTrustedMysqlProvider(invokingResource)
+    end)
+    if not verifyOk or verified ~= true then return false end
+    WailsSessionSecurityPrivate.trustedMysqlConvarReads[invokingResource] = true
+    return true
+end
+
+function WailsSessionSecurityPrivate.resetTrustedMysqlProviderAccess(changedResource)
+    if type(changedResource) == 'string' then
+        WailsSessionSecurityPrivate.trustedMysqlConvarReads[changedResource] = nil
+    end
+end
+AddEventHandler('onResourceStarting', WailsSessionSecurityPrivate.resetTrustedMysqlProviderAccess)
+AddEventHandler('onResourceStop', WailsSessionSecurityPrivate.resetTrustedMysqlProviderAccess)
+
+exports('CheckInstalledConvarAccess', function(varName, runtime)
     local invokingResource = trustedGetInvokingResource()
     if not WailsSessionSecurityPrivate.isInstalledIntegrationResource(invokingResource)
-        or Wails.RuntimeSettings.EnableAntiBackdoors == false or type(varName) ~= 'string'
+        or not WailsSessionSecurityPrivate.antiBackdoorEnabled() or type(varName) ~= 'string'
     then
         return false
     end
@@ -10000,6 +10012,9 @@ exports('CheckInstalledConvarAccess', function(varName)
         and not normalizedResource:find('multichar', 1, true)
         and not normalizedResource:find('character', 1, true)
     then
+        if WailsSessionSecurityPrivate.consumeTrustedMysqlProviderAccess(invokingResource, runtime) then
+            return false
+        end
         return WailsSessionSecurityPrivate.handleInstalledBackdoorFinding(
             invokingResource, 'SQL credential', normalizedConvar
         )
@@ -10015,7 +10030,7 @@ end)
 exports('CheckInstalledHttpRequest', function(url)
     local invokingResource = trustedGetInvokingResource()
     if not WailsSessionSecurityPrivate.isInstalledIntegrationResource(invokingResource)
-        or Wails.RuntimeSettings.EnableAntiBackdoors == false or type(url) ~= 'string'
+        or not WailsSessionSecurityPrivate.antiBackdoorEnabled() or type(url) ~= 'string'
         or #url < 1 or #url > 4096
     then
         return false
@@ -12626,17 +12641,45 @@ LPH_NO_VIRTUALIZE(function()
         return false, count
     end
 
+    local function entityFamilyEnabled(entityType)
+        if entityType == 2 then
+            return enabled('SpawnVehicle')
+                or enabled('SpawnVehicleAI')
+                or enabled('VehicleBlacklist')
+                or enabled('VehicleWhitelist')
+                or enabled('VehicleLimiter')
+                or enabled('AntiThrowVehicles')
+                or WailsSessionSecurityPrivate.legacyDetectionPolicy.DisableNPCPopulation == true
+        end
+        if entityType == 1 then
+            return enabled('SpawnPed')
+                or enabled('SpawnPedAI')
+                or enabled('PedBlacklist')
+                or enabled('PedWhitelist')
+                or enabled('PedLimiter')
+                or WailsSessionSecurityPrivate.legacyDetectionPolicy.DisableNPCPopulation == true
+        end
+        if entityType == 3 then
+            return enabled('SpawnObject')
+                or enabled('ObjectBlacklist')
+                or enabled('ObjectWhitelist')
+                or enabled('ObjectLimiter')
+        end
+        return entityType == 0 and enabled('AntiPickupSpawn')
+    end
+
     AddEventHandler('entityCreating', function(entity)
         if not entity or entity == 0 or not DoesEntityExist(entity) then return end
         local sender = validPlayer(NetworkGetEntityOwner(entity))
         if not sender or bypassed(sender) then return end
+        local entityType = GetEntityType(entity)
+        if not entityFamilyEnabled(entityType) then return end
         local firstOwner = NetworkGetFirstEntityOwner(entity)
         if firstOwner ~= sender then
             CancelEvent()
             return
         end
 
-        local entityType = GetEntityType(entity)
         local populationType = GetEntityPopulationType(entity)
         local isVehicle = entityType == 2
         local isPed = entityType == 1

@@ -710,8 +710,78 @@ const SHARED_INSTALLER_MAX_INPUT_BYTES = 4 * 1024 * 1024;
 const SHARED_INSTALLER_MAX_OUTPUT_BYTES = 256 * 1024;
 const SHARED_INSTALLER_TIMEOUT_MS = 30000;
 const SHARED_INSTALLER_RESTART_DELAY_MS = 5000;
+const TRUSTED_EMBEDDED_OXMYSQL_SHA256 = new Set([
+    'd2c43b0b7d0d4778d2b24a9b81f2892bdca2a598aa83aaeca77258e97e6492e6',
+]);
 let sharedInstallerInFlight = false;
 let sharedInstallerRestartScheduled = false;
+
+function normalizeTrustedMysqlScriptReference(value) {
+    if (typeof value !== 'string' || value.length < 1 || value.length > 1024) return null;
+    const normalized = value.replaceAll('\\', '/').replace(/^\.\//, '');
+    if (normalized.startsWith('@') || normalized.startsWith('/') || normalized.includes('\0')
+        || normalized.includes('*') || normalized.split('/').includes('..')
+        || /^[A-Za-z]:/.test(normalized) || !/\.(?:js|mjs|cjs)$/i.test(normalized)) {
+        return null;
+    }
+    return normalized;
+}
+
+function trustedMysqlProviderMetadataReference(resource) {
+    for (const metadataKey of ['shared_script', 'server_script']) {
+        const count = Number(global.GetNumResourceMetadata(resource, metadataKey));
+        if (!Number.isSafeInteger(count) || count < 0 || count > 1024) return null;
+        for (let index = 0; index < count; index += 1) {
+            const value = global.GetResourceMetadata(resource, metadataKey, index);
+            if (typeof value !== 'string') continue;
+            const lower = value.replaceAll('\\', '/').toLowerCase();
+            if (metadataKey === 'shared_script') {
+                if (lower === '@wails/stuff/shared/shared.js'
+                    || lower === '@wails/stuff/shared/shared.lua') continue;
+                if (/\.(?:js|mjs|cjs)$/i.test(lower) || lower.includes('*')) return null;
+                continue;
+            }
+            const normalized = normalizeTrustedMysqlScriptReference(value);
+            if (normalized) return normalized;
+            if (/\.(?:js|mjs|cjs)$/i.test(lower) || lower.includes('*')) return null;
+        }
+    }
+    return null;
+}
+
+function isTrustedMysqlProviderResource(resource, trustedHashes = TRUSTED_EMBEDDED_OXMYSQL_SHA256) {
+    if (typeof resource !== 'string' || !/^[A-Za-z0-9_.-]{1,128}$/.test(resource)
+        || resource === currentResourceName
+        || typeof global.GetResourcePath !== 'function'
+        || typeof global.GetNumResourceMetadata !== 'function'
+        || typeof global.GetResourceMetadata !== 'function') {
+        return false;
+    }
+    try {
+        const resourcePath = global.GetResourcePath(resource);
+        if (typeof resourcePath !== 'string' || resourcePath.length < 1 || resourcePath.length > 2048) return false;
+        const providerReference = trustedMysqlProviderMetadataReference(resource);
+        if (!providerReference) return false;
+        const trustedRoot = nodeFs.realpathSync(resourcePath);
+        const candidate = nodePath.resolve(trustedRoot, providerReference);
+        const relative = nodePath.relative(trustedRoot, candidate);
+        if (!relative || relative.startsWith('..') || nodePath.isAbsolute(relative)) return false;
+        const stat = nodeFs.lstatSync(candidate);
+        if (!stat.isFile() || stat.isSymbolicLink() || stat.size < 1 || stat.size > 2 * 1024 * 1024) return false;
+        const realCandidate = nodeFs.realpathSync(candidate);
+        const realRelative = nodePath.relative(trustedRoot, realCandidate);
+        if (!realRelative || realRelative.startsWith('..') || nodePath.isAbsolute(realRelative)) return false;
+        const bytes = nodeFs.readFileSync(realCandidate);
+        if (bytes.length !== stat.size) return false;
+        const digest = nodeCrypto.createHash('sha256').update(bytes).digest('hex');
+        return trustedHashes.has(digest);
+    } catch (_) {
+        return false;
+    }
+}
+
+registerPrivateExport('wailsIsTrustedMysqlProvider', (resource) =>
+    isTrustedMysqlProviderResource(resource));
 
 // The installer itself runs in a short-lived Node worker. FXServer embeds Node, but its
 // `process.execPath` points at the FXServer host binary and customer machines do not necessarily
@@ -899,6 +969,7 @@ function validateSharedInstallerResult(value) {
             || !validateCalls(entry.rpcOutgoing, 64) || !validateCalls(entry.rpcHandlers, 64)) {
             return null;
         }
+        if (entry.mysqlProvider !== undefined && typeof entry.mysqlProvider !== 'boolean') return null;
         coverageResources.push({
             name: entry.name,
             status: entry.status,
@@ -912,6 +983,7 @@ function validateSharedInstallerResult(value) {
             dynamicOutgoing: entry.dynamicOutgoing,
             dynamicHandlers: entry.dynamicHandlers,
             truncated: entry.truncated,
+            mysqlProvider: entry.mysqlProvider === true,
         });
     }
     result.coverage = {

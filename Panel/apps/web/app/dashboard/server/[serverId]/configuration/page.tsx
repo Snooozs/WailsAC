@@ -86,11 +86,9 @@ const SETTINGS_GROUPS = [
   },
   {
     title: "Ban system",
-    description: "Configure enforcement, evidence and ban duration",
+    description: "Configure enforcement and ban duration",
     fields: [
-      ["EnableBans", "Enable bans", "boolean"],
-      ["EnableScreenShots", "Capture screenshots", "boolean"],
-      ["EnableGameplayRecord", "Capture gameplay video", "boolean"],
+      ["EnableBans", "Persist detection bans (off = kick only)", "boolean"],
       ["BanDuration", "Ban duration (days, 0 = permanent)", "number"],
       ["BanIpAddress", "Ban IP address", "boolean"],
       ["BanMessage", "Ban message", "string"],
@@ -117,8 +115,7 @@ const SETTINGS_GROUPS = [
     description: "General server and resource behavior",
     fields: [
       ["EnableAntiBackdoors", "Enable anti-backdoors", "boolean"],
-      ["StopServerWhenDetected", "Stop server on detection", "boolean"],
-      ["CommandPrefix", "Command prefix", "string"],
+      ["StopServerWhenDetected", "Stop server on backdoor detection", "boolean"],
       ["IgnoredScripts", "Ignored scripts (comma separated)", "list"],
     ],
   },
@@ -310,8 +307,6 @@ const SETTINGS_DEFAULTS: Readonly<Record<string, string | number | boolean | str
   CommunityLogsWebhook: "",
   AntiCrackWebhook: "",
   EnableBans: true,
-  EnableScreenShots: true,
-  EnableGameplayRecord: true,
   BanDuration: 0,
   BanIpAddress: false,
   BanMessage: "You have been banned from this server.",
@@ -328,7 +323,6 @@ const SETTINGS_DEFAULTS: Readonly<Record<string, string | number | boolean | str
   EnableAntiBackdoors: true,
   StopServerWhenDetected: false,
   AutoClientLoader: false,
-  CommandPrefix: "!",
   IgnoredScripts: [],
 });
 
@@ -563,7 +557,6 @@ export default function ConfigurationPage() {
   const [serverName, setServerName] = useState<string | null>(null);
   const [serverIp, setServerIp] = useState<string | null>(null);
   const [appealDiscordUrl, setAppealDiscordUrl] = useState<string | null>(null);
-  const [gameplayProofEnabled, setGameplayProofEnabled] = useState<boolean | null>(null);
   const [autoClientLoaderDialogOpen, setAutoClientLoaderDialogOpen] = useState(false);
   const [autoClientLoaderAcknowledgements, setAutoClientLoaderAcknowledgements] =
     useState<AutoClientLoaderAcknowledgements>(emptyAutoClientLoaderAcknowledgements);
@@ -587,7 +580,7 @@ export default function ConfigurationPage() {
   const state = legacyRepair.configuration as LicenseConfiguration;
   const isLoading = configurationLoading || licenseLoading || settingsLoading;
   const isSaving = updateSettings.isPending || updatePolicy.isPending;
-  const hasServerChanges = serverName !== null || serverIp !== null || appealDiscordUrl !== null || gameplayProofEnabled !== null;
+  const hasServerChanges = serverName !== null || serverIp !== null || appealDiscordUrl !== null;
   const hasPolicyChanges = Object.keys(draftValues).length > 0
     || Object.keys(settingsDraft).length > 0
     || Object.keys(legacyPolicyDraft).length > 0
@@ -685,7 +678,6 @@ export default function ConfigurationPage() {
     setServerName(null);
     setServerIp(null);
     setAppealDiscordUrl(null);
-    setGameplayProofEnabled(null);
   };
 
   const resetToDefaults = () => {
@@ -703,7 +695,6 @@ export default function ConfigurationPage() {
         Array.isArray(value) ? [...value] : value,
       ]),
     ) as Partial<LegacyDetectionPolicy>);
-    setGameplayProofEnabled(true);
   };
 
   const saveChanges = async () => {
@@ -714,7 +705,6 @@ export default function ConfigurationPage() {
           serverName: serverName ?? undefined,
           serverIp: serverIp ?? undefined,
           appealDiscordUrl: appealDiscordUrl ?? undefined,
-          gameplayProofEnabled: gameplayProofEnabled ?? undefined,
         });
       }
       if (hasPolicyChanges) {
@@ -863,7 +853,7 @@ export default function ConfigurationPage() {
   };
 
   const renderServerSettings = () => (
-    <SectionCard title="Server settings" description="Identity, network binding and evidence preferences" icon={Server}>
+    <SectionCard title="Server settings" description="Identity and network binding" icon={Server}>
       <div className="grid gap-4 p-4 md:grid-cols-2">
         <div className="space-y-2">
           <Label htmlFor="server-name">Server name</Label>
@@ -878,13 +868,6 @@ export default function ConfigurationPage() {
           <Input id="appeal-url" value={appealDiscordUrl ?? license?.appealDiscordUrl ?? ""} onChange={(event) => setAppealDiscordUrl(event.target.value)} />
         </div>
       </div>
-      <BooleanOption
-        id="gameplay-proof"
-        label="Gameplay proof (video + screenshot)"
-        description="Capture both evidence formats for supported bans."
-        checked={gameplayProofEnabled ?? license?.gameplayProofEnabled ?? true}
-        onCheckedChange={setGameplayProofEnabled}
-      />
     </SectionCard>
   );
 
@@ -910,7 +893,7 @@ export default function ConfigurationPage() {
     || (section.policy ?? []).some((field) => matchesQuery(searchQuery, field, humanize(field), section.title, section.description))
   );
   const filteredSettingsGroups = SETTINGS_GROUPS.filter((group) => group.fields.some(([key, label]) => matchesQuery(searchQuery, key, label, group.title)));
-  const serverSearchMatch = matchesQuery(searchQuery, "server settings", "server name", "server ip", "appeal discord url", "gameplay proof");
+  const serverSearchMatch = matchesQuery(searchQuery, "server settings", "server name", "server ip", "appeal discord url");
   const autoClientLoaderSearchMatch = matchesQuery(
     searchQuery,
     "auto clientloader",
@@ -922,7 +905,7 @@ export default function ConfigurationPage() {
     + (section.detections ?? []).filter((item) => matchesQuery(searchQuery, item, humanize(item), section.title, section.description)).length
     + (section.policy ?? []).filter((field) => matchesQuery(searchQuery, field, humanize(field), section.title, section.description)).length, 0)
     + filteredSettingsGroups.reduce((total, group) => total + group.fields.filter(([key, label]) => matchesQuery(searchQuery, key, label, group.title)).length, 0)
-    + (serverSearchMatch ? 4 : 0)
+    + (serverSearchMatch ? 3 : 0)
     + (autoClientLoaderSearchMatch ? 1 : 0);
 
   return (

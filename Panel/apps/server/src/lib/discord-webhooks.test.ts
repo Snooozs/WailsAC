@@ -194,6 +194,58 @@ describe("Discord webhook delivery", () => {
     }
   });
 
+  it("removes both server and player IP fields when ShowIpAddress is disabled", async () => {
+    const fetchMock = successfulFetch();
+    vi.stubGlobal("fetch", fetchMock);
+    process.env.DISCORD_WEBHOOK_BANS = globalBanUrl;
+    process.env.DISCORD_WEBHOOK_PUBLIC_BANS = publicBanUrl;
+    dbMock.license.findUnique.mockResolvedValue({
+      id: "license-ip-hidden-test",
+      serverName: "Wails Test",
+      serverIp: "203.0.113.10",
+      settings: {
+        EnableDiscordLogs: true,
+        ShowIpAddress: false,
+        MainWebhook: licenseBanUrl,
+      },
+    });
+
+    await observeLicenseDiscordEvent("license-ip-hidden-test", {
+      type: "ban:created",
+      data: {
+        ban: {
+          id: "ban-ip-hidden",
+          playerId: "player-ip-hidden",
+          playerName: "Privacy Test",
+          reason: "Detection fired",
+          detectionType: "AntiCheatTamper",
+          bannedBy: "Wails",
+          bannedAt: "2026-08-13T20:00:00.000Z",
+          expiresAt: null,
+          player: {
+            playerLicense: "license:primary",
+            identifiers: [
+              { type: "DISCORD", value: "discord:533330827287724050" },
+              { type: "IP", value: "ip:203.0.113.55" },
+              { type: "FIVEM", value: "fivem:12345" },
+            ],
+          },
+        },
+      },
+    });
+    await flushDiscordWebhookQueue();
+
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    for (const [, init] of fetchMock.mock.calls) {
+      const body = String(init.body);
+      expect(body).not.toContain("Server IP");
+      expect(body).not.toContain("203.0.113.10");
+      expect(body).not.toContain("ip:203.0.113.55");
+      expect(body).toContain("discord:533330827287724050");
+      expect(body).toContain("fivem:12345");
+    }
+  });
+
   it("uses changed per-license webhook settings immediately after cache invalidation", async () => {
     const fetchMock = successfulFetch();
     vi.stubGlobal("fetch", fetchMock);

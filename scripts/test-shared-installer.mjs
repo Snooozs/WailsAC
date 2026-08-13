@@ -42,6 +42,7 @@ assert.match(sharedLua, /ObserveInstalledAction/);
 assert.match(sharedLua, /RenderScriptCams'.*toggle = render, ease = ease, easeTime = easeTime/s);
 assert.match(sharedLua, /IsInstalledEventIgnored/);
 assert.match(sharedLua, /CheckInstalledConvarAccess/);
+assert.match(sharedLua, /CheckInstalledConvarAccess\(varName, 'lua'\)/);
 assert.match(sharedLua, /CheckInstalledHttpRequest/);
 assert.match(sharedLua, /WailsIsAlive/);
 assert.match(sharedLua, /local function observationDetailKey/);
@@ -63,6 +64,7 @@ assert.match(sharedJs, /clientNetworkEvents\.has\(eventName\)/);
 assert.match(sharedJs, /localEventDispatchActive\.add\(eventName\)/);
 assert.match(sharedJs, /IsInstalledEventIgnored/);
 assert.match(sharedJs, /CheckInstalledConvarAccess/);
+assert.match(sharedJs, /CheckInstalledConvarAccess\(varName, "js"\)/);
 assert.match(sharedJs, /CheckInstalledHttpRequest/);
 assert.match(sharedJs, /WailsIsAlive/);
 assert.match(sharedJs, /RenderScriptCams".*toggle: render, ease, easeTime/s);
@@ -99,6 +101,10 @@ assert.doesNotMatch(sharedJs, /paradise_clientloader_bps/);
 assert.match(clientLua, /return 'pending'/);
 assert.match(serverLua, /autoClientLoaderBootstraps = \{\}/);
 assert.match(serverLua, /function WailsSessionSecurityPrivate\.matchesInstalledEventPattern/);
+assert.match(serverLua, /function WailsSessionSecurityPrivate\.consumeTrustedMysqlProviderAccess/);
+assert.match(serverLua, /wailsIsTrustedMysqlProvider\(invokingResource\)/);
+assert.match(serverLua, /AddEventHandler\('onResourceStarting', WailsSessionSecurityPrivate\.resetTrustedMysqlProviderAccess\)/);
+assert.match(ingressJs, /registerPrivateExport\('wailsIsTrustedMysqlProvider'/);
 assert.match(serverLua, /exports\('IsInstalledEventIgnored'/);
 assert.match(serverLua, /entry\.group == rule\.group/);
 assert.match(serverLua, /SetVehicleHandlingFloat = \{ detection = 'AntiHandlingModifier'/);
@@ -120,6 +126,111 @@ assert.match(serverLua, /AddEventHandler\('playerJoining',[\s\S]*trackAutoClient
 assert.match(serverLua, /Auto Clientloader timed out for player %d; missing: %s/);
 assert.doesNotMatch(sharedLua, /GrantPlayerAction/);
 assert.doesNotMatch(sharedJs, /GrantPlayerAction/);
+
+const mysqlWorkerHelperStart = sharedJs.indexOf("function trustedMysqlProviderReference");
+const mysqlWorkerHelperEnd = sharedJs.indexOf("function scanResourceSecurityInventory", mysqlWorkerHelperStart);
+assert.ok(mysqlWorkerHelperStart >= 0 && mysqlWorkerHelperEnd > mysqlWorkerHelperStart);
+const mysqlWorkerHelpers = new Function("nodeCrypto", `
+  const SHARED_JS_PATH = "@Wails/stuff/shared/shared.js";
+  const SHARED_LUA_PATH = "@Wails/stuff/shared/shared.lua";
+  const TRUSTED_EMBEDDED_OXMYSQL_SHA256 = new Set();
+  function normalizeScriptReference(value) {
+    if (typeof value !== "string" || value.length < 1 || value.length > 1024) return null;
+    const normalized = value.replaceAll("\\\\", "/").replace(/^\\.\\//, "");
+    if (normalized.startsWith("@") || normalized.startsWith("/") || normalized.includes("\\0")
+        || normalized.split("/").includes("..") || /^[A-Za-z]:/.test(normalized)) return null;
+    return normalized;
+  }
+  ${sharedJs.slice(mysqlWorkerHelperStart, mysqlWorkerHelperEnd)}
+  return { trustedMysqlProviderReference, isKnownMysqlProviderBytes };
+`)(crypto);
+const mysqlProviderFixture = Buffer.from("known oxmysql provider fixture", "utf8");
+const mysqlProviderFixtureHash = crypto.createHash("sha256").update(mysqlProviderFixture).digest("hex");
+assert.equal(mysqlWorkerHelpers.trustedMysqlProviderReference({
+  shared: ["@Wails/stuff/shared/shared.lua", "@Wails/stuff/shared/shared.js", "clientloader/clientloader.lua"],
+  server: ["server.lua", "scripts/database/server/oxmysql_build.js", "later.js"],
+}), "scripts/database/server/oxmysql_build.js");
+assert.equal(mysqlWorkerHelpers.trustedMysqlProviderReference({
+  shared: ["bootstrap.js"], server: ["oxmysql_build.js"],
+}), null, "a local shared JS file must invalidate provider bootstrap trust");
+assert.equal(mysqlWorkerHelpers.isKnownMysqlProviderBytes(
+  crypto, mysqlProviderFixture, new Set([mysqlProviderFixtureHash]),
+), true);
+assert.equal(mysqlWorkerHelpers.isKnownMysqlProviderBytes(
+  crypto, Buffer.concat([mysqlProviderFixture, Buffer.from("tampered")]), new Set([mysqlProviderFixtureHash]),
+), false);
+
+const mysqlIngressHelperStart = ingressJs.indexOf("function normalizeTrustedMysqlScriptReference");
+const mysqlIngressHelperEnd = ingressJs.indexOf(
+  "registerPrivateExport('wailsIsTrustedMysqlProvider'", mysqlIngressHelperStart,
+);
+assert.ok(mysqlIngressHelperStart >= 0 && mysqlIngressHelperEnd > mysqlIngressHelperStart);
+const mysqlVerifierRoot = fs.mkdtempSync(path.join(os.tmpdir(), "wails-mysql-provider-"));
+try {
+  const providerRelative = "scripts/database/server/oxmysql_build.js";
+  const providerPath = path.join(mysqlVerifierRoot, ...providerRelative.split("/"));
+  fs.mkdirSync(path.dirname(providerPath), { recursive: true });
+  fs.writeFileSync(providerPath, mysqlProviderFixture);
+  const metadata = {
+    shared_script: ["@Wails/stuff/shared/shared.lua", "@Wails/stuff/shared/shared.js", "clientloader/clientloader.lua"],
+    server_script: ["server.lua", providerRelative, "later.js"],
+  };
+  const fakeGlobal = {
+    GetResourcePath: (resource) => resource === "core" ? mysqlVerifierRoot : null,
+    GetNumResourceMetadata: (_resource, key) => (metadata[key] || []).length,
+    GetResourceMetadata: (_resource, key, index) => (metadata[key] || [])[index],
+  };
+  const verifyMysqlProvider = new Function(
+    "nodeFs", "nodePath", "nodeCrypto", "global", "currentResourceName",
+    `${ingressJs.slice(mysqlIngressHelperStart, mysqlIngressHelperEnd)}; return isTrustedMysqlProviderResource;`,
+  )(fs, path, crypto, fakeGlobal, "Wails");
+  assert.equal(verifyMysqlProvider("core", new Set([mysqlProviderFixtureHash])), true);
+  metadata.shared_script.push("malicious.js");
+  assert.equal(verifyMysqlProvider("core", new Set([mysqlProviderFixtureHash])), false);
+  metadata.shared_script.pop();
+  fs.appendFileSync(providerPath, "tampered");
+  assert.equal(verifyMysqlProvider("core", new Set([mysqlProviderFixtureHash])), false);
+} finally {
+  fs.rmSync(mysqlVerifierRoot, { recursive: true, force: true });
+}
+
+const mysqlAccessStart = serverLua.indexOf(
+  "function WailsSessionSecurityPrivate.consumeTrustedMysqlProviderAccess",
+);
+const mysqlAccessEnd = serverLua.indexOf(
+  "function WailsSessionSecurityPrivate.resetTrustedMysqlProviderAccess", mysqlAccessStart,
+);
+assert.ok(mysqlAccessStart >= 0 && mysqlAccessEnd > mysqlAccessStart);
+const mysqlAccessResults = runLuaVector(`
+  local verifierCalls = 0
+  local verifierResult = true
+  WailsSessionSecurityPrivate = {
+    trustedMysqlConvarReads = {},
+    sharedInstallerResourceCatalog = {},
+  }
+  trustedPcall = pcall
+  function ingress()
+    return {
+      wailsIsTrustedMysqlProvider = function(_, resource)
+        verifierCalls = verifierCalls + 1
+        return verifierResult and resource == 'core'
+      end,
+    }
+  end
+  ${serverLua.slice(mysqlAccessStart, mysqlAccessEnd)}
+  local first = WailsSessionSecurityPrivate.consumeTrustedMysqlProviderAccess('core', 'js')
+  local second = WailsSessionSecurityPrivate.consumeTrustedMysqlProviderAccess('core', 'js')
+  WailsSessionSecurityPrivate.trustedMysqlConvarReads.core = nil
+  local luaRead = WailsSessionSecurityPrivate.consumeTrustedMysqlProviderAccess('core', 'lua')
+  WailsSessionSecurityPrivate.sharedInstallerResourceCatalog.core = { mysqlProvider = false }
+  local catalogRejected = WailsSessionSecurityPrivate.consumeTrustedMysqlProviderAccess('core', 'js')
+  WailsSessionSecurityPrivate.sharedInstallerResourceCatalog.core = { mysqlProvider = true }
+  verifierResult = false
+  local hashRejected = WailsSessionSecurityPrivate.consumeTrustedMysqlProviderAccess('core', 'js')
+  return first and 1 or 0, second and 1 or 0, luaRead and 1 or 0,
+    catalogRejected and 1 or 0, hashRejected and 1 or 0, verifierCalls
+`, 6);
+assert.deepEqual(mysqlAccessResults, [1, 0, 0, 0, 0, 2]);
 
 function runLuaVector(source, resultCount) {
   const state = lauxlib.luaL_newstate();
@@ -1086,6 +1197,7 @@ try {
   assert.match(first.coverage.fingerprint, /^[0-9a-f]{64}$/);
   const mixedCoverage = first.coverage.resources.find((entry) => entry.name === "mixed");
   assert.equal(mixedCoverage.status, "instrumented");
+  assert.equal(mixedCoverage.mysqlProvider, false);
   assert.match(mixedCoverage.sourceHash, /^[0-9a-f]{64}$/);
   assert.deepEqual(mixedCoverage.outgoing, [
     { name: "inventory:take", runtime: "lua", file: "client.lua", line: 1 },

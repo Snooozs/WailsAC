@@ -251,7 +251,7 @@ if isServer then
         GetConvar = function(varName, ...)
             local blocked = false
             originalPcall(function()
-                blocked = exports.Wails:CheckInstalledConvarAccess(varName) == true
+                blocked = exports.Wails:CheckInstalledConvarAccess(varName, 'lua') == true
             end)
             if blocked then return '' end
             return originalGetConvar(varName, ...)

@@ -217,7 +217,7 @@ for (const toggle of ["Teleport", "SpeedHack", "Invisible", "InfiniteAmmo", "Exp
 // seven-vehicles-per-second ban counter.
 const spawnVehicleAiDetection = blockBetween(
   server,
-  "if entityType == 2 then",
+  "-- Match WaveShield's AI-population boundary",
   "local vehicleBlacklisted",
 );
 assert.match(
@@ -463,6 +463,31 @@ assert.match(
 );
 
 const legacyDetectionSuite = server.slice(server.indexOf("-- Legacy server-authoritative detection suite"));
+assert.doesNotMatch(server, /sv_filterRequestControl|sv_enableNetworkedPhoneExplosions/);
+assert.doesNotMatch(server, /sv_enableNetworkedSounds|sv_enableNetworkedScriptEntityStates/);
+assert.doesNotMatch(server, /game_sanitizeRagdollEvents|block_net_game_event/);
+assert.match(
+  server,
+  /function WailsSessionSecurityPrivate\.enableFxServerNetworkEventObservation\(\)[\s\S]*SetConvar\('sv_experimentalNetGameEventHandler', 'true'\)/,
+  "FXServer event observation may remain always-on, but global gameplay blocking must not",
+);
+assert.match(
+  server,
+  /function WailsSessionSecurityPrivate\.antiBackdoorEnabled\(\)[\s\S]*authConfigurationReady == true[\s\S]*EnableAntiBackdoors == true/,
+  "anti-backdoor interception must require an authenticated exact-true setting",
+);
+assert.doesNotMatch(server, /RuntimeSettings\.BanIpAddress ~= false/);
+assert.doesNotMatch(server, /RuntimeSettings\.EnableBans == false/);
+assert.match(server, /RuntimeSettings\.BanIpAddress == true/);
+assert.match(server, /RuntimeSettings\.EnableBans ~= true/);
+assert.match(
+  server,
+  /CheckInstalledConvarAccess[\s\S]*not WailsSessionSecurityPrivate\.antiBackdoorEnabled\(\)/,
+);
+assert.match(
+  server,
+  /CheckInstalledHttpRequest[\s\S]*not WailsSessionSecurityPrivate\.antiBackdoorEnabled\(\)/,
+);
 assert.match(
   legacyDetectionSuite,
   /local function ban\(src, detectionType, reason\)[\s\S]*if not src or bypassed\(src\) or not enabled\(detectionType\) then return false end/,
@@ -3095,7 +3120,7 @@ assert.match(
   identifierSyncBlock,
   /WailsSessionSecurityPrivate\.connectionEpochs\[src\] == connectionEpoch[\s\S]*DropPlayer\(src,/,
 );
-assert.match(identifierSyncBlock, /local includeIpInBan = Wails\.RuntimeSettings\.BanIpAddress ~= false/);
+assert.match(identifierSyncBlock, /local includeIpInBan = Wails\.RuntimeSettings\.BanIpAddress == true/);
 assert.match(identifierSyncBlock, /if includeIpInBan or identifier\.type ~= 'IP' then/);
 const transportProtocolFaultBlock = blockBetween(
   server,
@@ -6076,6 +6101,17 @@ const entityCreatingHandler = blockBetween(
   "AddEventHandler('entityCreating'",
   "AddEventHandler('startNetworkSyncedSceneEvent'",
 );
+const entityFamilyGate = entityCreatingHandler.indexOf("if not entityFamilyEnabled(entityType) then return end");
+const firstOwnerCancellation = entityCreatingHandler.indexOf("if firstOwner ~= sender then");
+const populationZeroCancellation = entityCreatingHandler.indexOf("and populationType == 0 then");
+const modelZeroCancellation = entityCreatingHandler.indexOf("if model == 0 and entityType ~= 0 then");
+assert.ok(
+  entityFamilyGate !== -1
+    && entityFamilyGate < firstOwnerCancellation
+    && firstOwnerCancellation < populationZeroCancellation
+    && populationZeroCancellation < modelZeroCancellation,
+  "entity sanitizers must not cancel entities before an authenticated family policy is enabled",
+);
 const spawnObjectHandler = blockBetween(
   entityCreatingHandler,
   "if enabled('SpawnObject') and not hasEntityProvenance then",
@@ -6088,6 +6124,14 @@ assert.doesNotMatch(
 );
 assert.match(spawnObjectHandler, /CancelEvent\(\)[\s\S]*?return ban\(sender, 'SpawnObject'/);
 assert.match(spawnObjectHandler, /Created an unattributed player-owned object/);
+assert.doesNotMatch(
+  configurationPage,
+  /\["(?:EnableScreenShots|EnableGameplayRecord|CommandPrefix)",/,
+  "dead settings must not be presented as working controls",
+);
+assert.doesNotMatch(configurationPage, /id="gameplay-proof"/);
+assert.match(configurationPage, /Persist detection bans \(off = kick only\)/);
+assert.match(configurationPage, /Stop server on backdoor detection/);
 assert.match(client, /while #observations >= 8 do Trusted\.table\.remove\(observations, 1\) end/);
 assert.match(client, /expiresAt\s*=\s*\(now \+ 3000\) % 4294967296/);
 assert.match(client, /remainingUses\s*=\s*1/);
@@ -6197,6 +6241,29 @@ assert.deepEqual(
   validateSharedInstallerResultVector(validExistingLoaderResult)?.clientLoader.warnings,
   validExistingLoaderResult.clientLoader.warnings,
   "installer bridge must accept the worker's existing-loader warning contract",
+);
+const invalidMysqlProviderResult = JSON.parse(JSON.stringify(validExistingLoaderResult));
+invalidMysqlProviderResult.coverage.totals.total = 1;
+invalidMysqlProviderResult.coverage.totals.instrumented = 1;
+invalidMysqlProviderResult.coverage.resources.push({
+  name: "core",
+  status: "instrumented",
+  lua: true,
+  js: true,
+  sourceHash: "b".repeat(64),
+  outgoing: [],
+  handlers: [],
+  rpcOutgoing: [],
+  rpcHandlers: [],
+  dynamicOutgoing: 0,
+  dynamicHandlers: 0,
+  truncated: false,
+  mysqlProvider: "true",
+});
+assert.equal(
+  validateSharedInstallerResultVector(invalidMysqlProviderResult),
+  null,
+  "installer bridge must reject non-boolean mysql provider trust",
 );
 const obsoleteForeignLoaderResult = JSON.parse(JSON.stringify(validExistingLoaderResult));
 obsoleteForeignLoaderResult.clientLoader.warnings[0].reason = "foreign_clientloader_detected";

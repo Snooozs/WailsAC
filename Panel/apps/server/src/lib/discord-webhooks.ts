@@ -277,11 +277,14 @@ function licenseWebhook(
 }
 
 function serverFields(context: LicenseWebhookContext): DiscordField[] {
-  return [
+  const fields: DiscordField[] = [
     { name: "Server", value: context.serverName, inline: true },
     { name: "License ID", value: context.id, inline: true },
-    { name: "Server IP", value: cleanText(context.serverIp), inline: true },
   ];
+  if (context.settings.ShowIpAddress === true) {
+    fields.push({ name: "Server IP", value: cleanText(context.serverIp), inline: true });
+  }
+  return fields;
 }
 
 function record(value: unknown): Record<string, unknown> | null {
@@ -300,9 +303,17 @@ function identifierList(value: unknown): Array<{ type: string; value: string }> 
   });
 }
 
-function identifiersText(identifiers: Array<{ type: string; value: string }>): string {
-  if (identifiers.length === 0) return "—";
-  return identifiers.map((identifier) => `${identifier.type}: ${identifier.value}`).join("\n");
+function identifiersText(
+  identifiers: Array<{ type: string; value: string }>,
+  showIpAddress: boolean,
+): string {
+  const visibleIdentifiers = showIpAddress
+    ? identifiers
+    : identifiers.filter((identifier) => identifier.type.toUpperCase() !== "IP");
+  if (visibleIdentifiers.length === 0) return "—";
+  return visibleIdentifiers
+    .map((identifier) => `${identifier.type}: ${identifier.value}`)
+    .join("\n");
 }
 
 function dateText(value: unknown, fallback: string): string {
@@ -348,7 +359,11 @@ function banMessage(
       { name: "Detection", value: ban.detectionType, inline: true },
       { name: "Banned by", value: ban.bannedBy, inline: true },
       { name: "Reason", value: ban.reason, inline: false },
-      { name: "Identifiers", value: identifiersText(ban.identifiers), inline: false },
+      {
+        name: "Identifiers",
+        value: identifiersText(ban.identifiers, context.settings.ShowIpAddress === true),
+        inline: false,
+      },
       { name: "Rule version", value: ban.ruleVersion, inline: true },
       { name: "Expires", value: ban.expiresAt, inline: true },
       { name: "Evidence URL", value: ban.evidenceUrl, inline: false },
@@ -401,7 +416,11 @@ async function dispatchBanDeleted(licenseId: string, data: Record<string, unknow
       { name: "Player ID", value: ban.playerId, inline: true },
       { name: "Ban ID", value: ban.id, inline: false },
       { name: "Original reason", value: ban.reason, inline: false },
-      { name: "Identifiers", value: identifiersText(ban.identifiers), inline: false },
+      {
+        name: "Identifiers",
+        value: identifiersText(ban.identifiers, context.settings.ShowIpAddress === true),
+        inline: false,
+      },
       { name: "Revoked by", value: cleanText(ban.revokedBy), inline: true },
     ],
     timestamp: ban.revokedAt?.toISOString() ?? new Date().toISOString(),
@@ -472,7 +491,14 @@ async function dispatchPlayerConnection(
       { name: "Player", value: cleanText(value.name ?? player?.playerName), inline: true },
       { name: "Server player ID", value: cleanText(value.id), inline: true },
       { name: "Primary license", value: playerLicense, inline: false },
-      { name: "Identifiers", value: identifiersText(player?.identifiers ?? []), inline: false },
+      {
+        name: "Identifiers",
+        value: identifiersText(
+          player?.identifiers ?? [],
+          context.settings.ShowIpAddress === true,
+        ),
+        inline: false,
+      },
       { name: "Ping", value: cleanText(value.ping), inline: true },
       { name: "Health / Armor", value: `${cleanText(value.health)} / ${cleanText(value.armor)}`, inline: true },
       { name: "Status", value: cleanText(value.status), inline: true },
