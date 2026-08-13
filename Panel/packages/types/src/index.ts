@@ -525,6 +525,7 @@ export const DETECTION_GROUPS = [
     items: [
       "SilentAim", "Magneto", "AntiAttachVehicles", "Anti-Invincible V2",
       "SpawnVehicleAI", "SpawnPedAI", "SuspiciousDropReason", "ChatCrashPayload",
+      "StateBagCrashPayload",
     ],
   },
 ] as const;
@@ -541,6 +542,7 @@ export const BETA_DETECTION_TYPES = new Set<string>([
   "Magneto",
   "AntiAttachVehicles",
   "Anti-Invincible V2",
+  "StateBagCrashPayload",
 ]);
 
 export const DEFAULT_LICENSE_CONFIGURATION: Readonly<LicenseConfiguration> = Object.freeze({
@@ -548,17 +550,17 @@ export const DEFAULT_LICENSE_CONFIGURATION: Readonly<LicenseConfiguration> = Obj
   NoClip: true,
   SpeedHack: false,
   Invisible: false,
-  GiveWeapon: true,
+  GiveWeapon: false,
   InfiniteAmmo: false,
-  AimBot: true,
+  AimBot: false,
   ExplosiveBullets: false,
-  SpawnVehicle: true,
-  SpawnPed: true,
-  SpawnObject: true,
-  SpawnExplosion: true,
-  InvisibleExplosion: true,
-  SpawnParticle: true,
-  AttachedParticle: true,
+  SpawnVehicle: false,
+  SpawnPed: false,
+  SpawnObject: false,
+  SpawnExplosion: false,
+  InvisibleExplosion: false,
+  SpawnParticle: false,
+  AttachedParticle: false,
   SilentAim: false,
   Magneto: false,
   "Anti-Invincible V2": false,
@@ -631,6 +633,7 @@ export const DEFAULT_LICENSE_CONFIGURATION: Readonly<LicenseConfiguration> = Obj
   SpawnPedAI: false,
   SuspiciousDropReason: false,
   ChatCrashPayload: false,
+  StateBagCrashPayload: false,
 });
 
 /** Non-detection server settings edited from the Configuration tab. These are deliberately

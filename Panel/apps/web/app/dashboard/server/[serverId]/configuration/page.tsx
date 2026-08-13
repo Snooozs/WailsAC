@@ -284,13 +284,12 @@ const CONFIGURATION_SECTIONS: ReadonlyArray<ConfigurationSection> = [
     title: "Experimental Features",
     description: "Beta features under controlled rollout",
     detections: ["SilentAim", "Magneto", "AntiAttachVehicles"],
-    policy: ["IgnoredExecutionPatterns"],
   },
   {
     category: "Beta",
     title: "Legacy Special Paths",
     description: "Unconventional payload and disconnect signatures",
-    detections: ["SuspiciousDropReason", "ChatCrashPayload"],
+    detections: ["SuspiciousDropReason", "ChatCrashPayload", "StateBagCrashPayload"],
     policy: ["SuspiciousDropReasons", "ChatPayloadFragments"],
   },
 ];

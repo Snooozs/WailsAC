@@ -24,7 +24,7 @@ for (const contract of [
   /aggregateRateExceeded\(sender, 'sound', 180\)/,
   /state\.total > 360/,
   /NetworkGetFirstEntityOwner\(entity\)/,
-  /firstOwner and firstOwner ~= sender then return/,
+  /if firstOwner ~= sender then[\s\S]*CancelEvent\(\)[\s\S]*return/,
   /NetworkGetEntityOwner\(ped\)/,
   /owner == tonumber\(sender\)/,
   /GetPlayerRoutingBucket\(src\)/,
@@ -54,10 +54,14 @@ assertOrdered(server, "aggregateRateExceeded(sender, 'projectile', 72)", "policy
 assertOrdered(server, "aggregateRateExceeded(sender, 'particle', 90)", "policyHashContains('WhiteListedParticles'");
 assertOrdered(server, "aggregateRateExceeded(sender, 'entity', 240)", "policyHashContains('WhiteListedVehicles'");
 
-// State-bag inventory: Wails pins SetStateBagValue for identity protection, but no client-writable
-// state bag is consumed as gameplay authority in either runtime file.
+// State-bag inventory: Wails pins writes for identity protection. The sole read is a disabled-by-
+// default crash-payload witness restricted to the local player's replicated bag; it never grants
+// gameplay authority. Server gameplay logic still consumes no state-bag value.
 assert.match(client, /'SetStateBagValue'/);
-assert.doesNotMatch(client, /AddStateBagChangeHandler/);
+assert.match(client, /AddStateBagChangeHandler/);
+assert.match(client, /'lib:progressProps'/);
+assert.match(client, /replicated ~= true/);
+assert.match(client, /sourcePlayer ~= native\('PlayerId', -2\)/);
 assert.doesNotMatch(server, /AddStateBagChangeHandler/);
 assert.doesNotMatch(server, /GlobalState\s*\[/);
 

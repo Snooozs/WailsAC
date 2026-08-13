@@ -849,7 +849,7 @@ function validateSharedInstallerResult(value) {
     for (const entry of value.clientLoader.warnings) {
         if (!entry || typeof entry !== 'object' || Array.isArray(entry)
             || typeof entry.resource !== 'string' || !/^[A-Za-z0-9_.-]{1,128}$/.test(entry.resource)
-            || entry.reason !== 'foreign_clientloader_detected') {
+            || entry.reason !== 'existing_clientloader_detected') {
             return null;
         }
         result.clientLoader.warnings.push({ resource: entry.resource, reason: entry.reason });

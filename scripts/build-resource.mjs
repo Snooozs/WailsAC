@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 // Build tooling ONLY — no resource runtime/detection logic lives here.
 //
-// Produces a production-staged copy of Wails/ in dist/Wails/. It is NOT deploy-ready until both
-// Lua chunks have been replaced by their manually generated Luraph outputs (see checklist below).
+// Produces a production-staged copy of Wails/ in dist/Wails/. It is NOT deploy-ready until the
+// three protected Lua chunks have been replaced by their manually generated Luraph outputs.
 //
 //   node scripts/build-resource.mjs          -> prod build (obfuscates all resource JS, default)
 //   node scripts/build-resource.mjs --prod   -> same, explicit
@@ -21,11 +21,13 @@
 //     off here.
 //   - Wails/stuff/client/client.lua
 //     Wails/stuff/server/server.lua
-//     Wails/stuff/shared/shared.lua
-//     Wails/stuff/clientloader/clientloader.lua -> Luraph, MANUAL step. The user has no Luraph API key and
-//       runs these four files through Luraph's web UI by hand before a real deploy. This script
+//     Wails/stuff/shared/shared.lua -> Luraph, MANUAL step. The user has no Luraph API key and
+//       runs these three files through Luraph's web UI by hand before a real deploy. This script
 //       copies them verbatim into dist/ and prints/writes a checklist for that manual step; it
 //       does not attempt to call Luraph.
+//   - Wails/stuff/clientloader/clientloader.lua -> deliberately stays VERBATIM. It is a tiny
+//       bootstrap copied into every managed target resource. Virtualizing it once per target was
+//       the root cause of a silent request-loop stall and "Awaiting scripts". Do not Luraph it.
 //
 // This script does NOT sync anything to the FVM test server — that existing workflow
 // (raw Wails/ -> resources/Wails/ for fast iteration) is unaffected and unrelated to dist/.
@@ -44,7 +46,6 @@ const REPO_ROOT = path.resolve(__dirname, "..");
 const SRC_DIR = path.join(REPO_ROOT, "Wails");
 const OUT_DIR = path.join(REPO_ROOT, "dist", "Wails");
 const WS_PACKAGE_DIR = path.join(REPO_ROOT, "node_modules", "ws");
-const SERVER_BUNDLE_INPUT_SUFFIX = ".wails-build-input.cjs";
 
 const SERVER_JS_RELS = [
   path.join("stuff", "server", "ingress.js"),
@@ -57,7 +58,6 @@ const SHARED_JS_RELS = [
 ];
 const LURAPH_FILES_REL = [
   path.join("stuff", "client", "client.lua"),
-  path.join("stuff", "clientloader", "clientloader.lua"),
   path.join("stuff", "server", "server.lua"),
   path.join("stuff", "shared", "shared.lua"),
 ];
@@ -153,16 +153,49 @@ async function bundleServerRuntime() {
   }
 
   const targetPath = path.join(OUT_DIR, SERVER_JS_RELS[0]);
-  const bundleInputPath = `${targetPath}${SERVER_BUNDLE_INPUT_SUFFIX}`;
   const bundleOutputPath = `${targetPath}.wails-build-output.js`;
-  const bundleInputRelativePath = path.relative(REPO_ROOT, bundleInputPath).replaceAll("\\", "/");
-  fs.copyFileSync(targetPath, bundleInputPath);
+  const bundleInput = fs.readFileSync(targetPath, "utf8");
+  const wsVirtualNamespace = "wails-locked-ws";
+  const lockedWsPlugin = {
+    name: "wails-locked-ws",
+    setup(build) {
+      build.onResolve({ filter: /^ws$/ }, () => ({
+        path: path.join(WS_PACKAGE_DIR, "index.js"),
+        namespace: wsVirtualNamespace,
+      }));
+      build.onResolve({ filter: /^\./, namespace: wsVirtualNamespace }, (args) => {
+        let resolved = path.resolve(path.dirname(args.importer), args.path);
+        if (!path.extname(resolved)) resolved += ".js";
+        return { path: resolved, namespace: wsVirtualNamespace };
+      });
+      build.onResolve({ filter: /.*/, namespace: wsVirtualNamespace }, (args) => {
+        if (NODE_BUILTINS.has(args.path)) return { path: args.path, external: true };
+        if (args.path === "bufferutil" || args.path === "utf-8-validate") {
+          return { path: args.path, external: true };
+        }
+        return { errors: [{ text: `Unexpected locked ws dependency: ${args.path}` }] };
+      });
+      build.onLoad({ filter: /.*/, namespace: wsVirtualNamespace }, (args) => ({
+        contents: fs.readFileSync(args.path, "utf8"),
+        loader: "js",
+        resolveDir: path.dirname(args.path),
+      }));
+    },
+  };
 
   let result;
   let bundleCompleted = false;
   try {
     result = await esbuild({
-      entryPoints: [bundleInputRelativePath],
+      // Feeding the already-staged file through stdin avoids esbuild probing above the workspace
+      // for an entry path on Windows. resolveDir still gives package imports one exact, trusted
+      // root and the alias below pins `ws` to the locked dependency.
+      stdin: {
+        contents: bundleInput,
+        resolveDir: REPO_ROOT,
+        sourcefile: SERVER_JS_RELS[0].replaceAll("\\", "/"),
+        loader: "js",
+      },
       outfile: bundleOutputPath,
       absWorkingDir: REPO_ROOT,
       bundle: true,
@@ -174,6 +207,7 @@ async function bundleServerRuntime() {
       treeShaking: true,
       metafile: true,
       logLevel: "silent",
+      plugins: [lockedWsPlugin],
       // ws conditionally loads native accelerators when present. Those optional packages would
       // reintroduce an unsigned, separately executable dependency before Lua's integrity preflight.
       // Pin the pure-JS paths so the final resource has exactly one executable server-JS artifact.
@@ -184,7 +218,6 @@ async function bundleServerRuntime() {
     });
     bundleCompleted = true;
   } finally {
-    if (fs.existsSync(bundleInputPath)) fs.rmSync(bundleInputPath);
     if (!bundleCompleted && fs.existsSync(bundleOutputPath)) fs.rmSync(bundleOutputPath);
   }
 
@@ -227,13 +260,16 @@ ingress.js (including its bundled, pure-JS ws runtime), shared.js and ui.js (whi
 the secure-transport browser runtime) in this dist/ folder have ALREADY been obfuscated
 automatically (js-confuser).
 
-The four Lua files below are still the VERBATIM source copies. Luraph is a paid web-based
+The three protected Lua files below are still the VERBATIM source copies. Luraph is a paid web-based
 service (no local API key configured for this build), so obfuscating them is a manual step:
 
   [ ] stuff/client/client.lua
-  [ ] stuff/clientloader/clientloader.lua
   [ ] stuff/server/server.lua
   [ ] stuff/shared/shared.lua
+
+IMPORTANT: stuff/clientloader/clientloader.lua must remain verbatim and must NOT be uploaded to
+Luraph. It is intentionally a tiny bootstrap; virtualizing it once in every target resource can
+stall its first server request and leave clients at "Awaiting scripts".
 
 Steps:
   1. Upload each file above to Luraph's web UI (https://luraph.com) individually.
@@ -243,10 +279,9 @@ Steps:
   3. Download the obfuscated output for each file and REPLACE the corresponding verbatim file
      in this dist/Wails/ folder (same relative path, same filename):
        dist/Wails/stuff/client/client.lua
-       dist/Wails/stuff/clientloader/clientloader.lua
        dist/Wails/stuff/server/server.lua
        dist/Wails/stuff/shared/shared.lua
-  4. Only after all four replacements are done is dist/Wails/ actually deploy-ready.
+  4. Only after all three replacements are done is dist/Wails/ actually deploy-ready.
 
 Do not deploy dist/Wails/ with the verbatim .lua files still in place — that ships unobfuscated
 client/server logic.

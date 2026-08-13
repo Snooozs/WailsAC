@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 
 import assert from "node:assert/strict";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -25,15 +26,26 @@ const serverLua = fs.readFileSync(path.join(repoRoot, "Wails", "stuff", "server"
 
 luaparse.parse(sharedLua, { luaVersion: "5.3" });
 luaparse.parse(clientloaderLua, { luaVersion: "5.3" });
-assert.match(clientloaderLua, /IsAutoClientLoaderReady/);
+assert.match(clientloaderLua, /if IsDuplicityVersion\(\) then return end/);
+assert.match(clientloaderLua, /local requestEvent = '__wails_clientloader:request'/);
 assert.match(clientloaderLua, /60000/);
-assert.match(clientloaderLua, /DropPlayer/);
-assert.match(clientloaderLua, /AddEventHandler\('playerJoining'/);
-assert.match(clientloaderLua, /AddEventHandler\(successEvent/);
-assert.match(clientloaderLua, /TriggerServerEvent\(successEvent, deliveryToken\)/);
+assert.match(clientloaderLua, /TriggerServerEvent\(requestEvent, resourceName\)/);
+assert.match(clientloaderLua, /TriggerServerEvent\(successEvent, resourceName, deliveryToken\)/);
+assert.match(clientloaderLua, /TriggerServerEvent\(bootstrapEvent, resourceName, deliveryToken\)/);
+assert.match(clientloaderLua, /acknowledgedBootstrapToken ~= deliveryToken/);
+assert.match(clientloaderLua, /bootstrap_timeout/);
+assert.match(clientloaderLua, /if loaded or loading or failed/);
+assert.doesNotMatch(clientloaderLua, /GetNumResourceMetadata|DropPlayer|exports\.Wails|\bLPH_[A-Z_]+\b/);
 assert.doesNotMatch(clientloaderLua, /Ban|reportDetection|QuitGame/i);
 assert.match(sharedLua, /SetVehicleFixed/);
 assert.match(sharedLua, /ObserveInstalledAction/);
+assert.match(sharedLua, /RenderScriptCams'.*toggle = render, ease = ease, easeTime = easeTime/s);
+assert.match(sharedLua, /IsInstalledEventIgnored/);
+assert.match(sharedLua, /CheckInstalledConvarAccess/);
+assert.match(sharedLua, /CheckInstalledHttpRequest/);
+assert.match(sharedLua, /WailsIsAlive/);
+assert.match(sharedLua, /local function observationDetailKey/);
+assert.match(sharedLua, /previous\.detail == detailKey/);
 assert.match(sharedLua, /RegisterInstalledEventBridge/);
 assert.match(sharedLua, /ConsumeInstalledServerEvent/);
 assert.match(sharedLua, /networkEvents\[eventName\] == true/);
@@ -49,6 +61,13 @@ assert.match(ingressJs, /GetNumResourceMetadata\(name, 'clientloader'\)/);
 assert.match(sharedJs, /Number\(globalThis\.source\) !== 65535/);
 assert.match(sharedJs, /clientNetworkEvents\.has\(eventName\)/);
 assert.match(sharedJs, /localEventDispatchActive\.add\(eventName\)/);
+assert.match(sharedJs, /IsInstalledEventIgnored/);
+assert.match(sharedJs, /CheckInstalledConvarAccess/);
+assert.match(sharedJs, /CheckInstalledHttpRequest/);
+assert.match(sharedJs, /WailsIsAlive/);
+assert.match(sharedJs, /RenderScriptCams".*toggle: render, ease, easeTime/s);
+assert.match(sharedJs, /function observationDetailKey/);
+assert.match(sharedJs, /previous\.detail === detailKey/);
 assert.doesNotMatch(sharedJs, /globalThis\[internalName\]\s*=/);
 assert.doesNotMatch(sharedJs, /pendingInstalledServerEvents/);
 assert.match(sharedJs, /authorization === true \|\| authorization === "pending".*originalTrigger/);
@@ -62,7 +81,43 @@ for (const bootstrapPrefix of ["__cfx_internal:", "baseevents:", "mapmanager:"])
 }
 assert.ok(sharedLua.includes("'__wails_clientloader:'"), "Wails loader events must bypass Lua trigger protection");
 assert.ok(sharedJs.includes('"__wails_clientloader:"'), "Wails loader events must bypass JS trigger protection");
+assert.match(sharedJs, /HARD_IGNORED_RESOURCES = new Set\(\["monitor"\]\)/,
+  "txAdmin monitor must be excluded independently of remote configuration");
+for (const criticalResource of [
+  "mapmanager", "spawnmanager", "basic-gamemode", "hardcap", "sessionmanager", "chat", "baseevents",
+]) {
+  assert.match(
+    sharedJs,
+    new RegExp(`AUTO_CLIENTLOADER_IGNORED_RESOURCES[\\s\\S]*"${criticalResource}"`),
+    `${criticalResource} must retain its native Cfx client-script loader`,
+  );
+}
+assert.match(sharedJs, /`client_script '\$\{CLIENTLOADER_PATH\}'`/);
+assert.doesNotMatch(sharedJs, /function knownCoreClientLoader/);
+assert.doesNotMatch(sharedJs, /function buildKnownCoreAutoClientLoader/);
+assert.doesNotMatch(sharedJs, /paradise_clientloader_bps/);
 assert.match(clientLua, /return 'pending'/);
+assert.match(serverLua, /autoClientLoaderBootstraps = \{\}/);
+assert.match(serverLua, /function WailsSessionSecurityPrivate\.matchesInstalledEventPattern/);
+assert.match(serverLua, /exports\('IsInstalledEventIgnored'/);
+assert.match(serverLua, /entry\.group == rule\.group/);
+assert.match(serverLua, /SetVehicleHandlingFloat = \{ detection = 'AntiHandlingModifier'/);
+assert.match(sharedLua, /local detail = vehicleStateDetail\(vehicle, value\)[\s\S]*detail\.field = field/);
+assert.match(sharedJs, /\.\.\.vehicleStateDetail\(vehicle, value\), field/);
+assert.match(serverLua, /scope = 'vehicle'/);
+assert.match(serverLua, /currentPlayerVehicleNetworkId/);
+assert.match(serverLua, /currentNetworkId == entry\.entityNetId/);
+assert.match(serverLua, /function WailsSessionSecurityPrivate\.reviveRecentVictims/);
+assert.match(clientLua, /mustSynchronizeState = Trusted\.InstalledPersistentObservationNatives\[nativeName\] == true/);
+assert.match(serverLua, /function WailsSessionSecurityPrivate\.allowAutoClientLoaderBootstrapEvent/);
+assert.match(serverLua, /entry\.phase = 'strict'/);
+assert.match(serverLua, /resource\.outgoing/);
+assert.match(serverLua, /isCriticalInstalledEventName\(eventName\)/);
+assert.match(serverLua, /RegisterNetEvent\(WailsSessionSecurityPrivate\.autoClientLoaderBroker\.requestEvent\)/);
+assert.match(serverLua, /WailsSessionSecurityPrivate\.prepareAutoClientLoaderPayload = function/);
+assert.match(serverLua, /WailsSessionSecurityPrivate\.isAutoClientLoaderSessionReady = function/);
+assert.match(serverLua, /AddEventHandler\('playerJoining',[\s\S]*trackAutoClientLoaderPlayer/);
+assert.match(serverLua, /Auto Clientloader timed out for player %d; missing: %s/);
 assert.doesNotMatch(sharedLua, /GrantPlayerAction/);
 assert.doesNotMatch(sharedJs, /GrantPlayerAction/);
 
@@ -85,6 +140,154 @@ function runLuaVector(source, resultCount) {
   lua.lua_close(state);
   return results;
 }
+
+const clientloaderRuntimeResults = runLuaVector(`
+  local handlers, threads = {}, {}
+  local timer, requests, bootstraps, successes, failures = 0, 0, 0, 0, 0
+  local payloadCode = "clientloaderTestExecuted = (clientloaderTestExecuted or 0) + 1\\n"
+  local function payloadHash(value)
+    local hash = 5381
+    for index = 1, #value do
+      hash = ((hash * 33) + string.byte(value, index)) % 0xFFFFFFFF
+    end
+    return hash
+  end
+  function IsDuplicityVersion() return false end
+  function GetCurrentResourceName() return 'generic' end
+  function GetInvokingResource() return nil end
+  function GetGameTimer() return timer end
+  function Wait(milliseconds) timer = timer + milliseconds end
+  function RegisterNetEvent(_) end
+  function AddEventHandler(name, callback) handlers[name] = callback end
+  function CreateThread(callback) threads[#threads + 1] = callback end
+  function print(_) end
+  source = 0
+  function TriggerServerEvent(name, first, second)
+    if name == '__wails_clientloader:request' then
+      requests = requests + 1
+      source = 65535
+      handlers['__wails_clientloader:payload:generic']({{
+        fileName = 'client/main.lua',
+        fileCode = payloadCode,
+        checksum = payloadHash(payloadCode),
+      }}, '0123456789abcdef0123456789abcdef')
+      source = 0
+    elseif name == '__wails_clientloader:bootstrap' then
+      bootstraps = bootstraps + 1
+      source = 65535
+      handlers['__wails_clientloader:bootstrap-ack'](
+        first,
+        second
+      )
+      source = 0
+    elseif name == '__wails_clientloader:success' then
+      successes = successes + 1
+      source = 65535
+      handlers['__wails_clientloader:payload:generic']({{
+        fileName = 'client/main.lua',
+        fileCode = payloadCode,
+        checksum = payloadHash(payloadCode),
+      }}, second)
+      source = 0
+    elseif name == '__wails_clientloader:failure' then
+      failures = failures + 1
+    end
+  end
+  ${clientloaderLua}
+  assert(#threads == 1)
+  threads[1]()
+  return requests, bootstraps, successes, failures, clientloaderTestExecuted or 0
+`, 5);
+assert.deepEqual(
+  clientloaderRuntimeResults,
+  [1, 1, 1, 0, 1],
+  "the tiny client bootstrap must request, ACK, execute exactly once, and report success",
+);
+
+const autoBootstrapStart = serverLua.indexOf(
+  "function WailsSessionSecurityPrivate.isAutoClientLoaderResource",
+);
+const autoBootstrapEnd = serverLua.indexOf(
+  "function WailsSessionSecurityPrivate.allowInstalledEventPolicy",
+  autoBootstrapStart,
+);
+assert.ok(autoBootstrapStart >= 0 && autoBootstrapEnd > autoBootstrapStart);
+const autoBootstrapLua = serverLua.slice(autoBootstrapStart, autoBootstrapEnd);
+const autoBootstrapResults = runLuaVector(`
+  local now, playerConnected = 1000, true
+  Wails = { RuntimeSettings = { AutoClientLoader = true } }
+  WailsSessionSecurityPrivate = {
+    timerModulus = 2147483648,
+    connectionEpochs = { [44] = 7 },
+    autoClientLoaderBootstraps = {},
+    sharedInstallerResourceCatalog = {
+      core = {
+        status = 'instrumented',
+        outgoing = { ['lua\\0randale:player:requestLoad\\0client.lua\\01'] = true },
+        handlers = { ['lua\\0randale:player:requestLoad'] = true },
+      },
+    },
+  }
+  function GetGameTimer() return now end
+  function GetPlayerName(player) return playerConnected and player == 44 and 'Player' or nil end
+  function GetResourceMetadata(resource, key)
+    return resource == 'core' and key == 'wails_auto_clientloader' and '1' or nil
+  end
+  trustedPcall = pcall
+  function WailsSessionSecurityPrivate.isInstalledIntegrationResource(resource)
+    return resource == 'core'
+  end
+  function WailsSessionSecurityPrivate.timerReached(current, deadline)
+    return current >= deadline
+  end
+  function WailsSessionSecurityPrivate.normalizeInstalledRpcName(value)
+    if value == nil or value == '' then return nil end
+    return value
+  end
+  function WailsSessionSecurityPrivate.isCriticalInstalledEventName(eventName)
+    return eventName:find('inventory', 1, true) ~= nil
+  end
+  function WailsSessionSecurityPrivate.installedEventDestinationVerified(resource, runtime, eventName)
+    local item = WailsSessionSecurityPrivate.sharedInstallerResourceCatalog[resource]
+    return item ~= nil and item.handlers[runtime .. '\\0' .. eventName] == true
+  end
+  function WailsSessionSecurityPrivate.allowInstalledEventPolicy(_, _, _, _, _, payload)
+    return type(payload) == 'table' and payload.valid == true
+  end
+  ${autoBootstrapLua}
+  local payload = { valid = true }
+  local opened = WailsSessionSecurityPrivate.beginAutoClientLoaderBootstrap(44, 'core')
+  local known = WailsSessionSecurityPrivate.allowAutoClientLoaderBootstrapEvent(
+    44, 'core', 'lua', 'randale:player:requestLoad', payload
+  )
+  local critical = WailsSessionSecurityPrivate.allowAutoClientLoaderBootstrapEvent(
+    44, 'core', 'lua', 'inventory:give', payload
+  )
+  local unknown = WailsSessionSecurityPrivate.allowAutoClientLoaderBootstrapEvent(
+    44, 'core', 'lua', 'randale:unknown', payload
+  )
+  local draining = WailsSessionSecurityPrivate.completeAutoClientLoaderBootstrap(44, 'core', false)
+    and WailsSessionSecurityPrivate.allowAutoClientLoaderBootstrapEvent(
+      44, 'core', 'lua', 'randale:player:requestLoad', payload
+    )
+  WailsSessionSecurityPrivate.promoteAutoClientLoaderBootstrap(44, 'core')
+  local strict = WailsSessionSecurityPrivate.allowAutoClientLoaderBootstrapEvent(
+    44, 'core', 'lua', 'randale:player:requestLoad', payload
+  )
+  WailsSessionSecurityPrivate.beginAutoClientLoaderBootstrap(44, 'core')
+  now = 12000
+  local expired = WailsSessionSecurityPrivate.allowAutoClientLoaderBootstrapEvent(
+    44, 'core', 'lua', 'randale:player:requestLoad', payload
+  )
+  WailsSessionSecurityPrivate.beginAutoClientLoaderBootstrap(44, 'core')
+  WailsSessionSecurityPrivate.connectionEpochs[44] = 8
+  local stale = WailsSessionSecurityPrivate.allowAutoClientLoaderBootstrapEvent(
+    44, 'core', 'lua', 'randale:player:requestLoad', payload
+  )
+  return opened and 1 or 0, known and 1 or 0, critical and 1 or 0, unknown and 1 or 0,
+    draining and 1 or 0, strict and 1 or 0, expired and 1 or 0, stale and 1 or 0
+`, 8);
+assert.deepEqual(autoBootstrapResults, [1, 1, 0, 0, 1, 0, 0, 0]);
 
 const luaClientGateResults = runLuaVector(`
   local sent, intents = {}, {}
@@ -400,7 +603,7 @@ const legacyActionMappings = {
   stamina: ["RestorePlayerStamina", "ResetPlayerStamina"],
   vehicle: ["SetVehicleFixed", "SetVehicleDeformationFixed", "SetVehicleEngineHealth", "SetVehicleBodyHealth", "SetVehiclePetrolTankHealth", "ModifyVehicleTopSpeed", "SetVehicleEnginePowerMultiplier", "SetVehicleCheatPowerIncrease", "SetVehicleEngineTorqueMultiplier", "SetVehicleGravityAmount", "SetVehicleHandlingFloat"],
   weapon: ["AddAmmoToPed", "AddAmmoToPedByType", "AddPedAmmo", "RefillAmmoInstantly", "PedSkipNextReloading", "SetAmmoInClip", "SetPedAmmo", "SetPedAmmoByType", "GiveWeaponToPed", "RemoveAllPedWeapons", "RemoveWeaponFromPed", "SetWeaponDamageModifier", "SetWeaponDamageModifierThisFrame", "N_0x4757f00bc6323cfe", "CreateWeaponObject"],
-  entity: ["CreateObject", "CreateObjectNoOffset", "CreateVehicle", "CreatePed", "CreatePedInsideVehicle", "ClonePed", "ClonePedEx", "NetworkRegisterEntityAsNetworked", "StartNetworkedParticleFxLoopedOnEntity", "StartNetworkedParticleFxLoopedOnEntityBone", "StartNetworkedParticleFxNonLoopedAtCoord", "StartNetworkedParticleFxNonLoopedOnEntity", "StartNetworkedParticleFxNonLoopedOnEntityBone", "StartNetworkedParticleFxNonLoopedOnPedBone"],
+  entity: ["CreateObject", "CreateObjectNoOffset", "CreateVehicle", "CreatePed", "CreatePedInsideVehicle", "ClonePed", "ClonePedEx", "NetworkRegisterEntityAsNetworked", "AddExplosion", "AddOwnedExplosion", "StartNetworkedParticleFxLoopedOnEntity", "StartNetworkedParticleFxLoopedOnEntityBone", "StartNetworkedParticleFxNonLoopedAtCoord", "StartNetworkedParticleFxNonLoopedOnEntity", "StartNetworkedParticleFxNonLoopedOnEntityBone", "StartNetworkedParticleFxNonLoopedOnPedBone"],
   camera: ["CreateCam", "CreateCamera", "CreateCamWithParams", "CreateCameraWithParams", "DestroyCam", "DestroyAllCams", "RenderScriptCams", "NetworkSetInSpectatorMode", "NetworkSetInSpectatorModeExtended"],
   ui: ["DisplayOnscreenKeyboard", "DisplayOnscreenKeyboardWithLongerInitialString", "UpdateOnscreenKeyboard", "SetMouseCursorActiveThisFrame", "ShowCursorThisFrame", "DisableAllControlActions", "DisableControlAction", "RequestStreamedTextureDict", "DrawSprite", "CreateRuntimeTxd", "RequestScaleformMovie", "RequestScaleformMovie_2"],
   voice: ["MumbleSetTalkerProximity", "NetworkSetTalkerProximity", "MumbleSetAudioOutputDistance"],
@@ -436,6 +639,7 @@ const runtime = {
     },
   },
   GetGameTimer: () => now,
+  NetworkGetNetworkIdFromEntity: (entity) => entity + 1000,
   GetVehiclePedIsIn: () => 77,
   IsDuplicityVersion: () => false,
   PlayerId: () => 5,
@@ -443,6 +647,7 @@ const runtime = {
   CreateVehicle(model) { return model; },
   SetEntityCoords(entity) { return entity; },
   SetVehicleFixed(vehicle) { fixedVehicle = vehicle; return "fixed"; },
+  SetVehicleEnginePowerMultiplier(_vehicle, value) { return value; },
 };
 runtime.globalThis = runtime;
 vm.runInNewContext(sharedJs, runtime, { filename: sharedJsPath, timeout: 5000 });
@@ -452,6 +657,11 @@ assert.deepEqual(observations.shift(), {
   nativeName: "SetVehicleFixed",
   detail: 77,
 });
+assert.equal(runtime.SetVehicleEnginePowerMultiplier(77, 2.5), 2.5);
+const vehicleModifierObservation = observations.shift();
+assert.equal(vehicleModifierObservation.nativeName, "SetVehicleEnginePowerMultiplier");
+assert.equal(vehicleModifierObservation.detail.entityNetId, 1077);
+assert.equal(vehicleModifierObservation.detail.value, 2.5);
 now += 300;
 runtime.SetVehicleFixed(88);
 assert.equal(observations.length, 0, "non-local vehicles must not create a bypass observation");
@@ -935,7 +1145,9 @@ try {
   const corePath = path.join(autoLoaderFixtureRoot, "core");
   const foreignPath = path.join(autoLoaderFixtureRoot, "foreign");
   const driftPath = path.join(autoLoaderFixtureRoot, "drift");
-  for (const resourcePath of [genericPath, corePath, foreignPath, driftPath]) {
+  const monitorPath = path.join(autoLoaderFixtureRoot, "monitor");
+  const spawnmanagerPath = path.join(autoLoaderFixtureRoot, "spawnmanager");
+  for (const resourcePath of [genericPath, corePath, foreignPath, driftPath, monitorPath, spawnmanagerPath]) {
     fs.mkdirSync(resourcePath, { recursive: true });
   }
 
@@ -966,7 +1178,7 @@ try {
   fs.writeFileSync(path.join(corePath, "scripts", "client", "main.lua"), "print('core')\n");
   fs.writeFileSync(path.join(corePath, "frontend", "index.html"), "<html></html>\n");
   fs.writeFileSync(path.join(corePath, "frontend", "ui.js"), "console.log('ui');\n");
-  fs.writeFileSync(path.join(corePath, "fxmanifest.lua"), [
+  const coreOriginal = [
     "fx_version 'cerulean'",
     "shared_script 'clientloader/clientloader.lua'",
     "clientloader {",
@@ -976,7 +1188,8 @@ try {
     "}",
     "ui_page 'frontend/index.html'",
     "",
-  ].join("\n"));
+  ].join("\n");
+  fs.writeFileSync(path.join(corePath, "fxmanifest.lua"), coreOriginal);
 
   fs.writeFileSync(path.join(foreignPath, "foreign_loader.lua"), "print('foreign')\n");
   fs.writeFileSync(path.join(foreignPath, "client.lua"), "print('client')\n");
@@ -993,6 +1206,69 @@ try {
     "client_script 'client.lua'",
     "",
   ].join("\n"));
+
+  fs.writeFileSync(path.join(monitorPath, "client.lua"), "print('monitor')\n");
+  const monitorOriginal = [
+    "fx_version 'cerulean'",
+    "game 'common'",
+    "client_script 'client.lua'",
+    "",
+  ].join("\n");
+  const monitorPreviouslyInstalled = [
+    "-- Wails shared integration (managed)",
+    "wails_shared_integration '1'",
+    "shared_script '@Wails/stuff/shared/shared.lua'",
+    "-- /Wails shared integration",
+    "-- Wails auto clientloader (managed)",
+    "wails_auto_clientloader '1'",
+    "shared_script '@Wails/stuff/clientloader/clientloader.lua'",
+    "clientloader { 'client.lua' }",
+    "-- /Wails auto clientloader",
+    "fx_version 'cerulean'",
+    "game 'common'",
+    "",
+  ].join("\n");
+  fs.writeFileSync(path.join(monitorPath, "fxmanifest.lua"), monitorPreviouslyInstalled);
+  const sha256 = (value) => crypto.createHash("sha256").update(value, "utf8").digest("hex");
+  fs.writeFileSync(path.join(monitorPath, ".wails-clientloader-state.json"), JSON.stringify({
+    version: 1,
+    manifest: "fxmanifest.lua",
+    originalBase64: Buffer.from(monitorOriginal, "utf8").toString("base64"),
+    originalSha256: sha256(monitorOriginal),
+    installedSha256: sha256(monitorPreviouslyInstalled),
+    previousSha256: sha256(monitorOriginal),
+  }));
+
+  fs.writeFileSync(path.join(spawnmanagerPath, "spawnmanager.lua"), "print('spawnmanager')\n");
+  const spawnmanagerOriginal = [
+    "fx_version 'cerulean'",
+    "game 'gta5'",
+    "client_script 'spawnmanager.lua'",
+    "",
+  ].join("\n");
+  const spawnmanagerPreviouslyInstalled = [
+    "-- Wails shared integration (managed)",
+    "wails_shared_integration '1'",
+    "shared_script '@Wails/stuff/shared/shared.lua'",
+    "-- /Wails shared integration",
+    "-- Wails auto clientloader (managed)",
+    "wails_auto_clientloader '1'",
+    "shared_script '@Wails/stuff/clientloader/clientloader.lua'",
+    "clientloader { 'spawnmanager.lua' }",
+    "-- /Wails auto clientloader",
+    "fx_version 'cerulean'",
+    "game 'gta5'",
+    "",
+  ].join("\n");
+  fs.writeFileSync(path.join(spawnmanagerPath, "fxmanifest.lua"), spawnmanagerPreviouslyInstalled);
+  fs.writeFileSync(path.join(spawnmanagerPath, ".wails-clientloader-state.json"), JSON.stringify({
+    version: 1,
+    manifest: "fxmanifest.lua",
+    originalBase64: Buffer.from(spawnmanagerOriginal, "utf8").toString("base64"),
+    originalSha256: sha256(spawnmanagerOriginal),
+    installedSha256: sha256(spawnmanagerPreviouslyInstalled),
+    previousSha256: sha256(spawnmanagerOriginal),
+  }));
 
   const genericResource = {
     name: "generic", path: genericPath, manifest: "fxmanifest.lua", hasLua: true, hasJs: true, ignore: false,
@@ -1014,13 +1290,52 @@ try {
     scripts: { client: ["client.lua"], server: [], shared: [] },
     clientloader: { entries: [] },
   };
+  const monitorResource = {
+    name: "monitor", path: monitorPath, manifest: "fxmanifest.lua", hasLua: true, hasJs: false, ignore: false,
+    scripts: { client: ["client.lua"], server: [], shared: [] },
+    clientloader: { entries: [] },
+  };
+  const spawnmanagerResource = {
+    name: "spawnmanager", path: spawnmanagerPath, manifest: "fxmanifest.lua", hasLua: true, hasJs: false, ignore: false,
+    scripts: { client: ["spawnmanager.lua"], server: [], shared: [] },
+    clientloader: { entries: [] },
+  };
+
+  const monitorRestore = runInstaller([monitorResource], [], "install", true);
+  assert.deepEqual(monitorRestore.errors, []);
+  assert.equal(monitorRestore.clientLoader.restored, 1);
+  assert.equal(monitorRestore.removed, 1);
+  assert.equal(monitorRestore.coverage.resources[0]?.status, "ignored");
+  assert.equal(fs.readFileSync(path.join(monitorPath, "fxmanifest.lua"), "utf8"), monitorOriginal,
+    "an older Wails installation in monitor must be restored byte-for-byte");
+  assert.ok(!fs.existsSync(path.join(monitorPath, ".wails-clientloader-state.json")),
+    "restored monitor state must be removed");
+
+  const monitorSecond = runInstaller([monitorResource], [], "install", true);
+  assert.deepEqual(monitorSecond.errors, []);
+  assert.equal(monitorSecond.clientLoader.installed, 0);
+  assert.equal(monitorSecond.coverage.resources[0]?.status, "ignored");
+  assert.equal(fs.readFileSync(path.join(monitorPath, "fxmanifest.lua"), "utf8"), monitorOriginal,
+    "monitor must remain untouched even while Auto Clientloader is enabled");
+
+  const spawnmanagerRestore = runInstaller([spawnmanagerResource], [], "install", true);
+  assert.deepEqual(spawnmanagerRestore.errors, []);
+  assert.equal(spawnmanagerRestore.clientLoader.restored, 1);
+  assert.equal(spawnmanagerRestore.clientLoader.installed, 0);
+  assert.equal(spawnmanagerRestore.coverage.resources[0]?.status, "instrumented");
+  const spawnmanagerRestoredManifest = fs.readFileSync(path.join(spawnmanagerPath, "fxmanifest.lua"), "utf8");
+  assert.match(spawnmanagerRestoredManifest, /client_script 'spawnmanager\.lua'/);
+  assert.match(spawnmanagerRestoredManifest, /@Wails\/stuff\/shared\/shared\.lua/);
+  assert.doesNotMatch(spawnmanagerRestoredManifest, /wails_auto_clientloader|@Wails\/stuff\/clientloader/);
+  assert.ok(!fs.existsSync(path.join(spawnmanagerPath, ".wails-clientloader-state.json")),
+    "the obsolete spawnmanager loader state must be removed after restoring its Cfx script");
 
   const genericInstall = runInstaller([genericResource], [], "install", true);
   assert.deepEqual(genericInstall.errors, []);
   assert.equal(genericInstall.clientLoader.installed, 1);
   const genericInstalledManifest = fs.readFileSync(path.join(genericPath, "fxmanifest.lua"), "utf8");
   assert.match(genericInstalledManifest, /wails_auto_clientloader '1'/);
-  assert.match(genericInstalledManifest, /shared_script '@Wails\/stuff\/clientloader\/clientloader\.lua'/);
+  assert.match(genericInstalledManifest, /client_script '@Wails\/stuff\/clientloader\/clientloader\.lua'/);
   assert.match(genericInstalledManifest, /clientloader \{[\s\S]*'client\/a\.lua'[\s\S]*'client\/b\.lua'/);
   assert.match(genericInstalledManifest, /client_scripts \{[\s\S]*'client\.js'/);
   assert.match(genericInstalledManifest, /ui_page 'web\/index\.html'/);
@@ -1046,18 +1361,67 @@ try {
 
   const coreInstall = runInstaller([coreResource], [], "install", true);
   assert.deepEqual(coreInstall.errors, []);
-  assert.equal(coreInstall.clientLoader.installed, 1);
+  assert.equal(coreInstall.clientLoader.installed, 0);
+  assert.equal(coreInstall.clientLoader.skipped, 1);
+  assert.deepEqual(coreInstall.clientLoader.warnings, [{
+    resource: "core", reason: "existing_clientloader_detected",
+  }]);
   const coreManifest = fs.readFileSync(path.join(corePath, "fxmanifest.lua"), "utf8");
-  assert.match(coreManifest, /@Wails\/stuff\/clientloader\/clientloader\.lua/);
-  assert.doesNotMatch(coreManifest, /shared_script 'clientloader\/clientloader\.lua'/);
+  assert.match(coreManifest, /shared_script 'clientloader\/clientloader\.lua'/);
+  assert.match(coreManifest, /clientloader \{/);
+  assert.doesNotMatch(coreManifest, /wails_auto_clientloader|@Wails\/stuff\/clientloader/);
+  assert.match(coreManifest, /@Wails\/stuff\/shared\/shared\.lua/);
+  assert.ok(!fs.existsSync(path.join(corePath, ".wails-clientloader-state.json")));
   for (const entry of ["scripts/client/main.lua", "frontend/index.html", "frontend/ui.js"]) {
-    assert.ok(coreManifest.includes(`'${entry}'`), `known Core entry ${entry} must be preserved`);
+    assert.ok(coreManifest.includes(`'${entry}'`), `existing Core loader entry ${entry} must be preserved`);
   }
+
+  // Upgrade regression: builds before 0.2.26 replaced this recognized Core loader and persisted
+  // the byte-exact original. A normal install must now restore that original loader, retain only
+  // the Wails shared block, and remove the obsolete managed state without disabling the feature.
+  const legacyManagedCore = [
+    "-- Wails shared integration (managed)",
+    "wails_shared_integration '1'",
+    "shared_script '@Wails/stuff/shared/shared.lua'",
+    "-- /Wails shared integration",
+    "-- Wails auto clientloader (managed)",
+    "wails_auto_clientloader '1'",
+    "shared_script '@Wails/stuff/clientloader/clientloader.lua'",
+    "clientloader {",
+    "    'scripts/client/main.lua',",
+    "    'frontend/index.html',",
+    "    'frontend/ui.js',",
+    "}",
+    "-- /Wails auto clientloader",
+    "fx_version 'cerulean'",
+    "ui_page 'frontend/index.html'",
+    "",
+  ].join("\n");
+  fs.writeFileSync(path.join(corePath, "fxmanifest.lua"), legacyManagedCore);
+  fs.writeFileSync(path.join(corePath, ".wails-clientloader-state.json"), JSON.stringify({
+    version: 1,
+    manifest: "fxmanifest.lua",
+    originalBase64: Buffer.from(coreOriginal, "utf8").toString("base64"),
+    originalSha256: sha256(coreOriginal),
+    installedSha256: sha256(legacyManagedCore),
+    previousSha256: sha256(coreOriginal),
+  }));
+  const coreUpgrade = runInstaller([coreResource], [], "install", true);
+  assert.deepEqual(coreUpgrade.errors, []);
+  assert.equal(coreUpgrade.clientLoader.restored, 1);
+  assert.equal(coreUpgrade.clientLoader.skipped, 1);
+  assert.deepEqual(coreUpgrade.clientLoader.warnings, [{
+    resource: "core", reason: "existing_clientloader_detected",
+  }]);
+  assert.equal(fs.readFileSync(path.join(corePath, "fxmanifest.lua"), "utf8"), coreManifest,
+    "an earlier Wails Core migration must restore the resource-owned loader and keep shared integration");
+  assert.ok(!fs.existsSync(path.join(corePath, ".wails-clientloader-state.json")),
+    "the obsolete Wails loader state must be removed after restoring the Core loader");
 
   const foreignInstall = runInstaller([foreignResource], [], "install", true);
   assert.deepEqual(foreignInstall.errors, []);
   assert.deepEqual(foreignInstall.clientLoader.warnings, [{
-    resource: "foreign", reason: "foreign_clientloader_detected",
+    resource: "foreign", reason: "existing_clientloader_detected",
   }]);
   const foreignManifest = fs.readFileSync(path.join(foreignPath, "fxmanifest.lua"), "utf8");
   assert.match(foreignManifest, /shared_script 'foreign_loader\.lua'/);

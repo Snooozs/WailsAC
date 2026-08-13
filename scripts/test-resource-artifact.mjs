@@ -241,10 +241,13 @@ lua.lua_close(vm);
 
 const luraphPaths = [
   "stuff/client/client.lua",
-  "stuff/clientloader/clientloader.lua",
   "stuff/server/server.lua",
   "stuff/shared/shared.lua",
 ];
+const bootstrapPath = "stuff/clientloader/clientloader.lua";
+const luraphListBlock = blockBetween(buildScript, "const LURAPH_FILES_REL = [", "const RUNTIME_STATE_RELS");
+assert.doesNotMatch(luraphListBlock, /clientloader[\\/]clientloader\.lua/);
+assert.match(buildScript, /clientloader\/clientloader\.lua must remain verbatim/);
 const sourceLuaHashes = () => Object.fromEntries(
   luraphPaths.map((relativePath) => [
     relativePath,
@@ -277,8 +280,12 @@ assert.ok(stableSourceHashes, "Lua sources kept changing during three consecutiv
 const distRoot = path.join(repoRoot, "dist", "Wails");
 const distIngressPath = path.join(distRoot, "stuff", "server", "ingress.js");
 const distSharedJsPath = path.join(distRoot, "stuff", "shared", "shared.js");
+const sourceBootstrap = fs.readFileSync(path.join(repoRoot, "Wails", bootstrapPath), "utf8");
+const distBootstrap = fs.readFileSync(path.join(distRoot, bootstrapPath), "utf8");
 const distIngress = fs.readFileSync(distIngressPath, "utf8");
 const distSharedJs = fs.readFileSync(distSharedJsPath, "utf8");
+assert.equal(distBootstrap, sourceBootstrap, "the tiny Auto Clientloader bootstrap must stay verbatim");
+assert.doesNotMatch(distBootstrap, /\bLPH_[A-Z_]+\b/, "the per-resource bootstrap must not contain a Luraph VM");
 assert.ok(distIngress.length > 100_000, "obfuscated ingress.js must contain the bundled ws runtime");
 assert.equal(fs.existsSync(path.join(distRoot, "node_modules")), false);
 assert.equal(fs.existsSync(path.join(distRoot, "web", "ui.html")), true);

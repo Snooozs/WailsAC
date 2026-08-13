@@ -741,6 +741,14 @@ KEINE Vertrauensgrenze – der Client kennt sein eigenes Token). Die Härtung si
   authentifizierte Payload führt zusätzlich Thread-Pulse, Tamper-Latch, Detection-Report-Witness,
   Native-Watch- und Config-Witness zusammen. Ein formal ungültiges Paket wird verworfen und öffnet
   keinen alternativen Legacy-Pfad.
+- **Heartbeat-Hotpath unter Luraph:** Poly1305, Hex-Encoding und der vollständige Config-Witness
+  laufen über `LPH_JIT_MAX`; Control-Flow und Enforcement bleiben virtualisiert. Der Config-Witness
+  enumeriert und hasht weiterhin bei jedem Zwei-Sekunden-Heartbeat die tatsächlich aktiven Tabellen,
+  cached aber deren validierte kanonische Key-Reihenfolge pro Tabellenidentität. Unveränderte
+  Black-/Whitelists werden dadurch nicht erneut alloziert/sortiert; Key-Änderungen invalidieren den
+  Plan und bleiben im authentifizierten Fingerprint sichtbar. Das Panel-Live-State-Sampling wird
+  rein zeitlich vom Heartbeat-Arbeitsfenster getrennt. Bei aktivem Native-Watch erscheinen im
+  60-Sekunden-Profil zusätzlich `heartbeat-config`, `heartbeat-mac` und `heartbeat-send`.
 - **Transport- und Heartbeat-Sessionbindung:** Heartbeat v9 MACt Token, AES-Transport-Session-ID
   und -Epoch gemeinsam mit allen bisherigen Witnesses. Unbekannte alte Sessions werden vor dem
   Rate-Bucket still verworfen. Auch `transportInitFailed`, `clientProtocolFailure` und
@@ -862,18 +870,39 @@ deployed/getestet.
   gesetzt, sodass der darauffolgende FXServer-Boot den normalen Auto-Installer erneut ausführt.
   `wails install` führt jederzeit einen normalen Install-/Update-Scan aus und löscht einen noch
   offenen Einmal-Skip. Beide Modi laufen im selben isolierten Worker.
+- Die txAdmin-Systemresource `monitor` ist im Installer hart ausgeschlossen. Weder Shared-
+  Instrumentierung noch Auto Clientloader dürfen unabhängig von Panel-Config oder Remote-Ignore-
+  Liste jemals dort installiert werden. Findet ein neuer Installer einen gültigen alten
+  `.wails-clientloader-state.json`-Stand in `monitor`, stellt er das Originalmanifest wieder her
+  und entfernt den verwalteten State.
 - `RuntimeLicenseSettings.AutoClientLoader` ist ein standardmäßig deaktiviertes Beta-Feature. Das
   Panel verlangt bei jedem Einschalten eine ausdrückliche Lua-only-Bestätigung. Der Installer
   konvertiert ausschließlich statische lokale Lua-`client_script(s)`; JS, C#, NUI und Shared-Skripte
-  bleiben im normalen FiveM-Loader. Die bekannte eigene `core` wird anhand ihres konkreten
-  Paradise-Loader-Fingerprints migriert und behält dabei auch ihre vorhandenen NUI-Metadaten.
-  Jeder andere vorhandene `clientloader` bleibt unverändert und erzeugt serverseitig eine klare
-  Warnung. Pro veränderter Resource speichert `.wails-clientloader-state.json` das Original samt
+  bleiben im normalen FiveM-Loader. Jede Resource mit bereits vorhandener `clientloader`-Metadata
+  wird unabhängig von Name oder bekanntem Fingerprint vollständig vom Auto Clientloader
+  übersprungen; ihr eigener Loader bleibt unverändert und Wails gibt serverseitig eine klare
+  Warnung aus. Das gilt ausdrücklich auch für die eigene `core`, deren Loader einen eigenen
+  Security-Hello-, Event-Signing-, NUI- und Framework-Bootstrap besitzt. Pro veränderter Resource
+  speichert `.wails-clientloader-state.json` das Original samt
   SHA-256-Hashes; Ausschalten/Uninstall stellt es wieder her, während fremder Manifest-Drift
-  fail-closed nicht überschrieben wird. Der installierte Loader erhält Payloads erst nach offenem
-  Protection-Gate und bestätigter Client-Session. Fehlt die Bereitschaft oder der Load-ACK 60s,
+  fail-closed nicht überschrieben wird. Die Cfx-Bootstrap-Ressourcen `mapmanager`, `spawnmanager`,
+  `basic-gamemode`, `hardcap`, `sessionmanager`, `chat`, `baseevents`, `rconlog` und `runcode`
+  werden nie zum Auto Clientloader migriert, bleiben aber normal shared-instrumentiert. Alte
+  verwaltete Loader-Stände in diesen Resources werden beim nächsten Installer-Lauf bytegenau
+  zurückgebaut. Der kleine installierte Client-Bootstrap fragt ausschließlich den zentralen
+  Broker in Wails ab; dieser liest und cached die manifest-deklarierten Lua-Dateien serverseitig.
+  Payloads werden erst nach offenem Protection-Gate und gültiger Wails-Session geliefert. Fehlt
+  die Bereitschaft, der erste Request oder der Load-ACK 60s,
   folgt nur ein kontrollierter Reconnect-Kick, niemals ein Ban. Aktivieren und Deaktivieren nutzen
   denselben vollständigen FXServer-Neustart nach fünf Sekunden wie andere Manifeständerungen.
+  Direkt vor dem Ausführen eines Payloads bestätigt der zentrale Wails-Broker dessen einmaligen
+  Delivery-Token und öffnet dadurch für genau diesen Spieler und diese Resource höchstens zehn
+  Sekunden lang einen Bootstrap-Übergang. Dieser akzeptiert ausschließlich statisch inventarisierte,
+  unkritische, nicht gemultiplexte Events, deren Sender und Handler beide zur selben instrumentierten
+  Resource gehören; nach Load-ACK bleiben davon höchstens drei Sekunden zum Leeren neu gestarteter
+  Threads. Der erste passende authentifizierte Event-Intent gilt als Bridge-Handshake und schaltet
+  die Resource sofort dauerhaft auf die strikte Intent-Prüfung. Abgelaufene, fehlgeschlagene,
+  fremde, dynamische, kritische und RPC-Routen bleiben fail-closed.
 - Installierte Client-/Server-Instrumentierung ruft den eigenen schmalen
   `ObserveInstalledAction(nativeName, detail)`-Export auf und braucht dafür **keine zusätzliche
   Resource-ACE**. Der Aufrufer kann weder Aktionskategorie noch Dauer wählen: Wails leitet die
@@ -931,15 +960,20 @@ deployed/getestet.
 - `npm run build:resource` bettet zuerst die exakt gelockte Pure-JS-Implementierung von `ws`
   per esbuild direkt in `ingress.js` ein und obfuskiert danach alle drei JS-Runtimes (`ingress.js`,
   `stuff/shared/shared.js` und `ui.js` – enthält seit 2026-07-22 auch den Secure-Transport-
-  Browser-Code, vorher eine eigene `secure-transport.js`) in `dist/Wails`; die vier Lua-Dateien
-  `client.lua`, `server.lua`, `stuff/shared/shared.lua` und `stuff/clientloader/clientloader.lua`
-  bleiben für den manuellen Luraph-Schritt
+  Browser-Code, vorher eine eigene `secure-transport.js`) in `dist/Wails`; die drei geschützten
+  Lua-Dateien `client.lua`, `server.lua` und `stuff/shared/shared.lua` bleiben für den manuellen
+  Luraph-Schritt
   markiert. Optionale lose `bufferutil`/`utf-8-validate`-Module sind im Bundle
   fest deaktiviert und der Build bricht ab, falls irgendeine andere externe Nicht-Node-
   Runtime-Abhängigkeit übrig bleibt. Das Auslieferungsartefakt enthält deshalb bewusst kein
   ausführbares `node_modules` neben `ingress.js`; die MIT-Attribution bleibt separat in
   `THIRD-PARTY-NOTICES.txt` erhalten. `npm run build:resource:dev` bündelt denselben Runtime-Code,
   lässt ihn aber bewusst unobfuskiert.
+- `stuff/clientloader/clientloader.lua` bleibt absichtlich als kleiner lesbarer Bootstrap außerhalb
+  von Luraph und wird bytegleich ins Artefakt kopiert. Eine pro Zielresource vervielfachte Luraph-VM
+  kann bereits den ersten Broker-Request verzögern oder komplett verschlucken und dadurch
+  `Awaiting scripts` verursachen. Security- und Payload-Logik liegt zentral in `server.lua`, nicht
+  im Bootstrap.
 - Der Boot-Updater aktiviert ein signiertes Bundle in zwei Phasen: exakte Snapshots der aktiven
   Dateien, bytegenau gelesene `*.wails-update-stage`-Siblings, danach einzeln byteverifizierte
   Aktivierung mit Rückwärts-Rollback bei jedem Fehler und abschließender Vollsatz-Prüfung.

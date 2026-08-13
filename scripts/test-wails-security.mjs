@@ -277,6 +277,35 @@ const installedEventConsumer = blockBetween(
   "-- Server-authoritative short-lived authorization",
 );
 assert.match(installedEventConsumer, /if not WailsSessionSecurityPrivate\.isInstalledEventProtectionReady\(targetId\) then return true end/);
+assert.match(installedEventConsumer, /consumeInstalledServerEventIntent\(/);
+assert.match(installedEventConsumer, /promoteAutoClientLoaderBootstrap\(targetId, invokingResource\)/);
+assert.match(installedEventConsumer, /allowAutoClientLoaderBootstrapEvent\(/);
+assert.ok(
+  installedEventConsumer.indexOf("consumeInstalledServerEventIntent(")
+    < installedEventConsumer.indexOf("allowAutoClientLoaderBootstrapEvent("),
+  "an exact intent must win before the bounded bootstrap fallback is considered",
+);
+const autoClientLoaderBootstrap = blockBetween(
+  server,
+  "function WailsSessionSecurityPrivate.isAutoClientLoaderResource",
+  "function WailsSessionSecurityPrivate.allowInstalledEventPolicy",
+);
+assert.match(autoClientLoaderBootstrap, /wails_auto_clientloader/);
+assert.match(autoClientLoaderBootstrap, /phase = 'bootstrap'/);
+assert.match(autoClientLoaderBootstrap, /GetGameTimer\(\) \+ 10000/);
+assert.match(autoClientLoaderBootstrap, /phase = 'draining'/);
+assert.match(autoClientLoaderBootstrap, /GetGameTimer\(\) \+ 3000/);
+assert.match(autoClientLoaderBootstrap, /rpcName ~= nil or WailsSessionSecurityPrivate\.isCriticalInstalledEventName\(eventName\)/);
+assert.match(autoClientLoaderBootstrap, /installedEventDestinationVerified\(/);
+assert.match(autoClientLoaderBootstrap, /resource\.outgoing/);
+assert.match(autoClientLoaderBootstrap, /allowInstalledEventPolicy\(/);
+for (const transitionExport of [
+  "BeginAutoClientLoaderBootstrap",
+  "CompleteAutoClientLoaderBootstrap",
+  "CancelAutoClientLoaderBootstrap",
+]) {
+  assert.match(server, new RegExp(`exports\\('${transitionExport}'`));
+}
 assert.match(sharedLua, /allowed or state == 'pending'.*dispatchInstalledServerEvent/);
 assert.match(sharedJs, /authorization === true \|\| authorization === "pending".*originalTrigger/);
 assert.doesNotMatch(sharedLua, /^\s*Trigger(?:LatentServer|Server)?EventInternal\s*=/m);
@@ -312,7 +341,7 @@ assert.match(browserTransport, /function announceBrowserReady\(attempt = 0\)/);
 assert.match(browserTransport, /if \(attempt >= 20\)/);
 assert.match(browserTransport, /setTimeout\(\(\) => announceBrowserReady\(attempt \+ 1\), 250\)/);
 
-assert.match(manifest, /version\s+['"]0\.2\.23['"]/, "resource version must be 0.2.23");
+assert.match(manifest, /version\s+['"]0\.2\.27['"]/, "resource version must be 0.2.27");
 assert.match(manifest, /stuff\/server\/ingress\.js/);
 assert.doesNotMatch(manifest, /stuff\/server\/transport\.js/);
 assert.doesNotMatch(manifest, /web\/secure-transport\.js/, "secure-transport.js was merged into ui.js and no longer ships as its own file");
@@ -398,8 +427,8 @@ assert.doesNotMatch(gameplayBypassHelper, /ownerId|Member|isAdmin|state\[/);
 assert.doesNotMatch(antiTamperReportBlock, /hasGameplayBypass/);
 assert.equal(
   (server.match(/hasGameplayBypass\(/g) ?? []).length,
-  4,
-  "ACE bypass checks must stay confined to the helper, two admitted report lanes and legacy gameplay suite",
+  5,
+  "ACE bypass checks must stay confined to the helper, admission policy, two report lanes and legacy gameplay suite",
 );
 const sharedBanPipeline = blockBetween(
   server,
@@ -457,7 +486,7 @@ for (const eventBlockStart of [
   "local function handleBombVehicle",
   "local function handleRagdollExploit",
   "local function handleEntityStateChange",
-  "AddEventHandler('chatMessage'",
+  "local function checkChatCrashPayload",
 ]) {
   const blockStart = legacyDetectionSuite.indexOf(eventBlockStart);
   assert.notEqual(blockStart, -1, `missing legacy event block: ${eventBlockStart}`);
@@ -4471,8 +4500,10 @@ assert.ok(
 );
 assert.match(
   offlineBanBlock,
-  /DropPlayer\(src, \('Wails Anticheat: %s'\):format\(banRecord\.detectionType\)\)/,
+  /dropForDetection\(banRecord\.detectionType\)/,
 );
+assert.match(banPipeline, /local configuredBanMessage = type\(Wails\.RuntimeSettings\.BanMessage\) == 'string'/);
+assert.match(banPipeline, /DropPlayer\(src, configuredBanMessage \.\. '\\nReason: ' \.\. tostring\(currentDetectionType\)\)/);
 assert.ok(
   !/if dropIfOffline then/.test(offlineBanBlock),
   "offline enforcement must be unconditional, not gated behind dropIfOffline (that flag only matters once ingress is reachable)",
@@ -4977,6 +5008,10 @@ assert.match(client, /Trusted\.pcall\(zumserver, 'machmaldieseseinedingoderso', 
 // just matching source text like the checks here.
 assert.match(client, /local poly1305Mac = LPH_JIT_MAX\(function\(msg, otk\)/);
 assert.match(server, /local poly1305Mac = LPH_JIT_MAX\(function\(msg, otk\)/);
+assert.match(client, /local detectionConfigFingerprint = LPH_JIT_MAX\(function\(config, legacyPolicy\)/);
+assert.match(server, /WailsSessionSecurityPrivate\.detectionConfigFingerprint = LPH_JIT_MAX\(function\(config, legacyPolicy\)/);
+assert.match(client, /local bytesToHex = LPH_JIT_MAX\(function\(value\)/);
+assert.match(server, /WailsSessionSecurityPrivate\.bytesToHex = LPH_JIT_MAX\(function\(value\)/);
 assert.match(server, /local function heartbeatKeyForCounter\(src, counter\)/);
 assert.match(server, /local index = counter - batch\.startCounter/);
 assert.match(server, /or #plaintext > 1024/);
@@ -5671,21 +5706,22 @@ assert.match(
   clientHeartbeatThreadBlock,
   /if heartbeatContextOk then\s*\n\s*securityThreadPulses\.heartbeat = securityThreadPulses\.heartbeat \+ 1/,
 );
-assert.match(clientHeartbeatThreadBlock, /local plaintext = 'v9\|'/);
-assert.match(clientHeartbeatThreadBlock, /\.\. sessionToken/);
-assert.match(clientHeartbeatThreadBlock, /\.\. '\|' \.\. transportSessionId/);
-assert.match(clientHeartbeatThreadBlock, /\.\. '\|' \.\. Trusted\.tostring\(transportEpoch\)/);
-assert.match(clientHeartbeatThreadBlock, /\.\. '\|' \.\. clientBootGeneration/);
-assert.match(clientHeartbeatThreadBlock, /\.\. '\|' \.\. \(heartbeatBrowserCapability or '-'\)/);
-assert.match(clientHeartbeatThreadBlock, /\.\. '\|' \.\. heartbeatDetectionReportWitness\(\)/);
-assert.match(clientHeartbeatThreadBlock, /\.\. '\|' \.\. Trusted\.tostring\(liveStateCounter\)/);
-assert.match(clientHeartbeatThreadBlock, /\.\. '\|' \.\. \(clientFullyInitialized and '1' or '0'\)/);
-assert.match(clientHeartbeatThreadBlock, /\.\. '\|' \.\. Trusted\.tostring\(detectionConfigRevision\)/);
-assert.match(clientHeartbeatThreadBlock, /\.\. '\|' \.\. detectionConfigFingerprint\(\s*detectionConfig,\s*trustedSessionState\.legacyDetectionPolicy\s*\)/);
-assert.match(clientHeartbeatThreadBlock, /\.\. '\|' \.\. Trusted\.tostring\(gameplayProofRevision\)/);
-assert.match(clientHeartbeatThreadBlock, /\.\. '\|' \.\. \(gameplayProofEnabled and '1' or '0'\)/);
-assert.match(clientHeartbeatThreadBlock, /\.\. '\|' \.\. Trusted\.tostring\(nativeWatchRevision\)/);
-assert.match(clientHeartbeatThreadBlock, /\.\. '\|' \.\. \(nativeWatchExpectedEnabled and '1' or '0'\)/);
+assert.match(clientHeartbeatThreadBlock, /local configFingerprint = detectionConfigFingerprint\(\s*detectionConfig,\s*trustedSessionState\.legacyDetectionPolicy\s*\)/);
+assert.match(clientHeartbeatThreadBlock, /local plaintext = 'v9\|' \.\. Trusted\.table\.concat\(\{/);
+for (const field of [
+  "sessionToken", "transportSessionId", "Trusted.tostring(transportEpoch)", "clientBootGeneration",
+  "heartbeatBrowserCapability or '-'", "heartbeatDetectionReportWitness()",
+  "Trusted.tostring(liveStateCounter)", "clientFullyInitialized and '1' or '0'",
+  "Trusted.tostring(detectionConfigRevision)", "configFingerprint",
+  "Trusted.tostring(gameplayProofRevision)", "gameplayProofEnabled and '1' or '0'",
+  "Trusted.tostring(nativeWatchRevision)", "nativeWatchExpectedEnabled and '1' or '0'",
+]) {
+  assert.ok(clientHeartbeatThreadBlock.includes(field), `heartbeat serializer must contain ${field}`);
+}
+assert.match(clientHeartbeatThreadBlock, /\}, '\|'\)/);
+assert.match(clientHeartbeatThreadBlock, /clientProfiler\.record\('heartbeat-config'/);
+assert.match(clientHeartbeatThreadBlock, /clientProfiler\.record\('heartbeat-mac'/);
+assert.match(clientHeartbeatThreadBlock, /clientProfiler\.record\('heartbeat-send'/);
 for (const pulse of [
   "heartbeat", "chunkEnvironment", "globalWatchdog", "nativeExecWatchdog", "nativeCrossCheck",
   "gameplayThread", "gameplayDecision", "nativeWatch",
@@ -5695,18 +5731,19 @@ for (const pulse of [
 assert.match(clientHeartbeatThreadBlock, /local tag = bytesToHex\(poly1305Mac\(plaintext, key\)\)/);
 const clientPolicyFingerprintBlock = blockBetween(
   client,
-  "local function detectionConfigFingerprint(config, legacyPolicy)",
+  "local detectionConfigFingerprint = LPH_JIT_MAX(function(config, legacyPolicy)",
   "local function isValidPolicyRevision",
 );
 const serverPolicyFingerprintBlock = blockBetween(
   server,
-  "function WailsSessionSecurityPrivate.detectionConfigFingerprint(config, legacyPolicy)",
-  "function WailsSessionSecurityPrivate.bytesToHex",
+  "WailsSessionSecurityPrivate.detectionConfigFingerprint = LPH_JIT_MAX(function(config, legacyPolicy)",
+  "WailsSessionSecurityPrivate.bytesToHex = LPH_JIT_MAX(function(value)",
 );
 for (const fingerprintBlock of [clientPolicyFingerprintBlock, serverPolicyFingerprintBlock]) {
   assert.match(fingerprintBlock, /local hash1, hash2 = 104729, 130363/);
   assert.match(fingerprintBlock, /hash1 = \(hash1 \* 131 \+ value\) % 2147483647/);
   assert.match(fingerprintBlock, /hash2 = \(hash2 \* 137 \+ value\) % 2147483629/);
+  assert.match(fingerprintBlock, /local function orderedKeys\(value\)/);
   assert.match(fingerprintBlock, /local function visit\(value\)/);
   assert.match(fingerprintBlock, /mix\(#value\)/);
   assert.match(fingerprintBlock, /257 or 263/);
@@ -5726,7 +5763,7 @@ assert.match(gameplayLeaseBlock, /gameplayDecision = 0/);
 assert.match(gameplayLeaseBlock, /nativeWatch = 0/);
 assert.match(
   gameplayLeaseBlock,
-  /local function waitForGameplayDetection\(duration\)\s*\n\s*securityThreadPulses\.gameplayThread = securityThreadPulses\.gameplayThread \+ 1\s*\n\s*return Trusted\.Citizen\.Wait\(duration\)/,
+  /local function waitForGameplayDetection\(workerName, duration\)[\s\S]*securityThreadPulses\.gameplayWorkers\[workerName\][\s\S]*if allAdvanced then[\s\S]*securityThreadPulses\.gameplayThread = securityThreadPulses\.gameplayThread \+ 1[\s\S]*return Trusted\.Citizen\.Wait\(duration\)/,
 );
 assert.match(gameplayLeaseBlock, /updatePublicNativeEntry\('Wait', Trusted\.PublicSurface\.deny\)/);
 assert.match(
@@ -5734,14 +5771,14 @@ assert.match(
   /local isDetectionEnabled = function\(detectionType\)\s*\n\s*securityThreadPulses\.gameplayDecision = securityThreadPulses\.gameplayDecision \+ 1\s*\n\s*return trustedIsEnabledBody\(detectionType\)/,
 );
 assert.match(noclipDraft, /Trusted\.Citizen\.CreateThread\(function\(\)/);
-assert.match(noclipDraft, /waitForNoClipActivation\(\)/);
+assert.match(noclipDraft, /waitForNoClipActivation\('noClipV1V15'\)/);
 assert.match(
   client,
-  /local function waitForNoClipActivation\(\)\s*if not clientFullyInitialized then\s*waitForGameplayDetection\(100\)\s*return\s*end\s*waitForGameplayDetection\(10000\)/,
+  /local function waitForNoClipActivation\(workerName\)\s*if not clientFullyInitialized then\s*waitForGameplayDetection\(workerName, 100\)\s*return\s*end\s*waitForGameplayDetection\(workerName, 10000\)/,
   "NoClip must poll only during heartbeat bootstrap, then preserve its normal disabled-policy idle interval",
 );
-assert.match(predecessorNoClip, /waitForNoClipActivation\(\)/);
-assert.match(noclipDraft, /waitForGameplayDetection\(Trusted\.math\.random\(850, 1150\)\)/);
+assert.match(predecessorNoClip, /waitForNoClipActivation\('noClipLegacy'\)/);
+assert.match(noclipDraft, /waitForGameplayDetection\('noClipV1V15', Trusted\.math\.random\(850, 1150\)\)/);
 assert.match(client, /local nextLiveStateCounter = liveStateCounter \+ 1/);
 assert.match(client, /luaCounter = Trusted\.tostring\(nextLiveStateCounter\)/);
 assert.match(client, /if secureSend\('live_state', state, 'normal'\) then\s*liveStateCounter = nextLiveStateCounter/);
@@ -5989,7 +6026,10 @@ assert.deepEqual(staticServerToClientEvents, [
   "wails:detection-report:ack",
   "wails:gameplay-proof:update",
   "wails:init",
+  "wails:installed-weapon:update",
   "wails:native-watch:update",
+  "wails:resource-catalog:update",
+  "wails:spoofed-bullet:check",
 ]);
 const staticClientRegistrations = [
   ...client.matchAll(/internalRegisterNetEvent\(\s*'([^']+)'/g),
@@ -6001,6 +6041,9 @@ for (const [eventName, clientKey] of [
   ["wails:gameplay-proof:update", "gameplayProofUpdate"],
   ["wails:native-watch:update", "nativeWatchUpdate"],
   ["wails:action-grant:update", "actionGrantUpdate"],
+  ["wails:installed-weapon:update", "installedWeaponUpdate"],
+  ["wails:resource-catalog:update", "resourceCatalogUpdate"],
+  ["wails:spoofed-bullet:check", "spoofedBulletCheck"],
 ]) {
   assert.match(server, new RegExp(`['"]${eventName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}['"]`));
   assert.match(client, new RegExp(`${clientKey}\\s*=\\s*['"]${eventName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}['"]`));
@@ -6035,7 +6078,7 @@ const entityCreatingHandler = blockBetween(
 );
 const spawnObjectHandler = blockBetween(
   entityCreatingHandler,
-  "if enabled('SpawnObject') then",
+  "if enabled('SpawnObject') and not hasEntityProvenance then",
   "if WailsSessionSecurityPrivate.legacyDetectionPolicy.LogObjectSpawnsToConsole",
 );
 assert.doesNotMatch(
@@ -6054,8 +6097,8 @@ assert.match(client, /'wails:installedActionObservation'/);
 assert.match(client, /Trusted\.HasAnyActionGrace\('movement'\)/);
 assert.doesNotMatch(sharedLua, /GrantPlayerAction/);
 assert.doesNotMatch(sharedJs, /GrantPlayerAction/);
-assert.match(sharedLua, /exports\.Wails:ObserveInstalledAction\(nativeName, target\)/);
-assert.match(sharedJs, /wailsExports\.ObserveInstalledAction\(nativeName, playerId\)/);
+assert.match(sharedLua, /exports\.Wails:ObserveInstalledAction\(nativeName, target, detail\)/);
+assert.match(sharedJs, /wailsExports\.ObserveInstalledAction\(nativeName, playerId, detail\)/);
 assert.match(server, /durationMs < 0 or durationMs > 5000/);
 assert.match(server, /remainingUses = 1,[\s\S]*?nativeName = nativeName,[\s\S]*?resource = originResource/);
 assert.match(server, /remainingUses = 1,[\s\S]*?resource = invokingResource/);
@@ -6108,7 +6151,60 @@ assert.match(
   /wailsRunSharedInstaller\(\s*installerMode,\s*ignoredJson,\s*autoClientLoaderEnabled,\s*requestId\s*\)/,
 );
 assert.match(sharedInstallerFlow, /Wails\.RuntimeSettings\.AutoClientLoader == true/);
-assert.match(sharedInstallerFlow, /foreign_clientloader_detected/);
+assert.match(sharedInstallerFlow, /existing_clientloader_detected/);
+assert.doesNotMatch(sharedJs, /function knownCoreClientLoader/);
+assert.doesNotMatch(sharedJs, /function buildKnownCoreAutoClientLoader/);
+assert.doesNotMatch(sharedJs, /paradise_clientloader_bps/);
+const sharedInstallerResultValidatorSource = blockBetween(
+  nodeTransport,
+  "function validateSharedInstallerResult(value)",
+  "registerPrivateExport('wailsRunSharedInstaller'",
+);
+const validateSharedInstallerResultVector = new Function(
+  `${sharedInstallerResultValidatorSource}; return validateSharedInstallerResult;`,
+)();
+const validExistingLoaderResult = {
+  installed: 0,
+  updated: 1,
+  removed: 0,
+  unchanged: 0,
+  skipped: 0,
+  errors: [],
+  clientLoader: {
+    installed: 0,
+    restored: 1,
+    unchanged: 0,
+    skipped: 1,
+    warnings: [{ resource: "core", reason: "existing_clientloader_detected" }],
+  },
+  coverage: {
+    version: 1,
+    fingerprint: "a".repeat(64),
+    totals: {
+      total: 0,
+      instrumented: 0,
+      ignored: 0,
+      escrow: 0,
+      unsupported: 0,
+      failed: 0,
+      dynamic: 0,
+    },
+    resources: [],
+    truncated: false,
+  },
+};
+assert.deepEqual(
+  validateSharedInstallerResultVector(validExistingLoaderResult)?.clientLoader.warnings,
+  validExistingLoaderResult.clientLoader.warnings,
+  "installer bridge must accept the worker's existing-loader warning contract",
+);
+const obsoleteForeignLoaderResult = JSON.parse(JSON.stringify(validExistingLoaderResult));
+obsoleteForeignLoaderResult.clientLoader.warnings[0].reason = "foreign_clientloader_detected";
+assert.equal(
+  validateSharedInstallerResultVector(obsoleteForeignLoaderResult),
+  null,
+  "installer bridge must reject obsolete warning values",
+);
 assert.match(sharedInstallerFlow, /local desiredState = mode == 'install' and 'enabled' or 'skip-once'/);
 assert.match(sharedInstallerFlow, /setSharedInstallerState\(desiredState\)/);
 assert.match(sharedInstallerFlow, /\(changed > 0 or forceRestart\) and #errors == 0/);
@@ -8722,7 +8818,7 @@ const detectionGroupsBlock = blockBetween(
 );
 const legacyDetectionItems = [...detectionGroupsBlock.matchAll(/items:\s*\[([\s\S]*?)\]/g)]
   .flatMap((match) => [...match[1].matchAll(/"([^"]+)"/g)].map((item) => item[1]));
-assert.equal(legacyDetectionItems.length, 87, "legacy/current detection catalog unexpectedly changed");
+assert.equal(legacyDetectionItems.length, 88, "legacy/current detection catalog unexpectedly changed");
 assert.equal(new Set(legacyDetectionItems).size, legacyDetectionItems.length, "duplicate detection catalog item");
 const defaultDetectionBlock = blockBetween(
   sharedTypes,
@@ -8752,6 +8848,7 @@ const legacyPolicyDefaultBlock = blockBetween(
   "export const LEGACY_POLICY_GROUPS",
 );
 for (const match of legacyPolicyDefaultBlock.matchAll(/^\s{2}([A-Za-z][A-Za-z0-9]+):/gm)) {
+  if (match[1] === "IgnoredExecutionPatterns") continue;
   assert.ok(configurationPage.includes(`"${match[1]}"`), `missing editable Panel legacy policy field: ${match[1]}`);
 }
 const nonConfigurableProtectionKeys = [
@@ -8792,9 +8889,10 @@ assert.doesNotMatch(client, /LegacyDetectionSuite/);
 assert.doesNotMatch(server, /LegacyDetectionSuite|MASTER_TOGGLE/);
 assert.doesNotMatch(sharedTypes, /LegacyDetectionSuite/);
 assert.doesNotMatch(configurationPage, /LegacyDetectionSuite/);
+assert.doesNotMatch(configurationSectionsBlock, /IgnoredExecutionPatterns/);
 assert.doesNotMatch(legacyPolicyTypes, /LegacyDetectionSuite/);
 assert.match(client, /key ~= 'AntiCheatTamper'[\s\S]*key ~= 'AntiVanity'[\s\S]*key ~= 'AntiSpoofer'/);
-assert.match(client, /waitForGameplayDetection\(1000\)[\s\S]*trustedBanPlayer\('AntiVanity', 'Legacy Citizen\.Bongs executor marker was present'\)/);
+assert.match(client, /waitForGameplayDetection\('vanity', 1000\)[\s\S]*trustedBanPlayer\('AntiVanity', 'Legacy Citizen\.Bongs executor marker was present'\)/);
 assert.doesNotMatch(client, /enabled\('AntiVanity'\)/);
 assert.match(server, /key ~= 'AntiCheatTamper'[\s\S]*key ~= 'AntiVanity'[\s\S]*key ~= 'AntiSpoofer'/);
 assert.doesNotMatch(client, /clean\.AntiVanity\s*=/);

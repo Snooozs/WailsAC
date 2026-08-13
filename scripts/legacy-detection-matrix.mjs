@@ -21,20 +21,64 @@ const setting = (target) => ({ status: "retained", kind: "setting", target, effe
 const replaced = (target) => ({ status: "replaced", kind: "security", target, effect: "always-on" });
 const retired = (target) => ({ status: "retired", kind: "dead-code", target, effect: "none" });
 
+// Frozen from WaveShield_Panel_v2/config/defaultConfig.json. Keeping this separate from the
+// migration matrix prevents a supplemental runtime key from silently replacing a real Panel key
+// while the total count happens to stay unchanged.
+export const LEGACY_PANEL_V2_DEFAULT_KEYS = Object.freeze(`
+E1 E2 E3 E4 E5 E6 AntiRedEngine AntiLuaMenu AntiTeleport AntiNoClip AntiFreeCam AntiSpeedHack
+AntiNoRagdoll AntiSpectate AntiInvisible AntiSuperJump AntiInfiniteStamina AntiPedModelChange
+AntiNightVisions AntiAFKBypass AntiBlips AntiInputBox AntiInfiniteRefill ClientReviveEvent
+AntiOverrideHealthStats AntiInvincible AntiNoCombatDamages AntiTriggerClientEvent AntiTriggerServerEvent
+AntiTriggerServerEventAI AntiTriggerClientEventAI AntiResourceStop AntiResourceInjection AntiClearTasks
+AntiDevTools IgnoredEvents AntiAimBot AntiWeaponSpawner AddonWeapons AntiGiveWeapons AntiRemoveWeapons
+AntiSpoofedBullets AntiKill EnableWeaponsBlackList BlackListedWeapons AntiWeaponComponentModifier
+AntiWeaponDamagesModifier AntiAmmoCheating AntiInfiniteAmmo AntiNoReload AntiExplosiveBullets AntiSuperPunch
+AntiHitboxModifier AntiNoRecoil EnableProjectilesWhiteList WhiteListedProjectiles EnableProjectilesLimiter
+ProjectilesLimitIn5Seconds LogProjectileSpawnsToConsole EnableVehiclesAI EnableVehiclesAIv2
+AntiSpawnIsolatedVehicles EnableVehiclesBlackList EnableObjectsBlackList EnablePedsBlackList BlackListedPeds
+BlackListedObjects BlackListedVehicles DeleteVehicleOnDestroy AntiThrowVehicles EnableVehiclesLimiter
+AntiDeleteVehicles VehiclesLimitIn5Seconds LogVehicleSpawnsToConsole NoCarKill AntiTeleportInVehicle
+AntiSpeedModifier AntiHandlingModifier AntiVehicleDamagesModifier EnablePedsAI EnablePedsAIv2
+DisableNPCPopulation EnablePedsWhiteList WhiteListedPeds EnablePedsLimiter PedsLimitIn5Seconds
+LogPedSpawnsToConsole AntiVehiclePlateChanger EnableObjectsAI EnableObjectsWhiteList WhiteListedObjects
+AntiPickupSpawn EnableObjectsLimiter ObjectsLimitIn5Seconds LogObjectSpawnsToConsole EnableExplosionsAI
+EnableParticlesAI EnableExplosionsBlackList BlackListedExplosions DetectInvisibleExplosions
+DetectInaudibleExplosions EnableExplosionsLimiter ExplosionsLimitIn5Seconds CancelAllExplosions CancelAllFires
+LogExplosionSpawnsToConsole EnableParticlesWhiteList WhiteListedParticles DetectParticlesAttachedToEntity
+MaxParticleScale LogParticleSpawnsToConsole BlockAllLuaModMenus AntiRequestControl AntiSoundExploits
+AntiRagdollExploit AntiBombVehicles DisableAimBot AntiUnisolatedInjection AntiMagneto AntiAttachVehicles
+AntiSilentAim EnableDiscordLogs ShowIpAddress MainWebhook EntitiesWebhook ExplosionsWebhook WeaponsWebhook
+UnbansWebhook ConnectionsWebhook ScreenshotsWebhook CommunityLogsWebhook EnableBans EnableScreenShots
+EnableGameplayRecord BanDuration BanIpAddress BanMessage LogBansToConsole LogUnbansToDiscord
+LogConnectionsToDiscord LogConnectionsToConsole LogOnConnect LogOnDisconnect AntiVPN AntiXSSInjections
+AntiConnectionDupe RequireDiscord RequireAlphanumericName EnableAntiBackdoors StopServerWhenDetected
+CommandPrefix IgnoredScripts
+`.trim().split(/\s+/));
+
+export const LEGACY_RUNTIME_SUPPLEMENTAL_KEYS = Object.freeze([
+  "AntiInvincibleV2", "AntiTriggerExportAI", "AntiSpoofer", "AntiVoiceExploits",
+  "EnableVehiclesWhiteList", "WhiteListedVehicles", "IgnoredExecutionPatterns",
+  "DisableBypassesForAdmins", "MaxThreatScore",
+]);
+
 export const LEGACY_CONFIG_MATRIX = Object.freeze({
-  E1: detection("E1"), E2: detection("E2"), E3: detection("E3"),
-  E4: detection("E4"), E5: detection("E5"), E6: detection("E6"),
+  E1: retired("commented WaveShield V4 cursor branch"), E2: detection("E2"), E3: detection("E3"),
+  E4: detection("E4"), E5: retired("commented WaveShield V4 EULEN cursor branch"), E6: detection("E6"),
+  AntiRedEngine: replaced("SuspiciousDropReason poppedRuntime disconnect marker"),
   AntiLuaMenu: detection("AntiLuaMenu"), AntiTeleport: detection("Teleport"),
   AntiNoClip: detection("NoClip"), AntiFreeCam: detection("AntiFreeCam"),
   AntiSpeedHack: detection("SpeedHack"), AntiNoRagdoll: detection("AntiNoRagdoll"),
   AntiSpectate: detection("AntiSpectate"), AntiInvisible: detection("Invisible"),
   AntiSuperJump: detection("AntiSuperJump"), AntiInfiniteStamina: detection("AntiInfiniteStamina"),
   AntiPedModelChange: detection("AntiPedModelChange"), AntiNightVisions: detection("AntiNightVisions"),
-  AntiAFKBypass: detection("AntiAFKBypass"), AntiInputBox: detection("AntiInputBox"),
+  AntiAFKBypass: detection("AntiAFKBypass"), AntiBlips: retired("unused by WaveShield V4 runtime"),
+  AntiInputBox: detection("AntiInputBox"),
   AntiInfiniteRefill: detection("AntiInfiniteRefill"),
-  ClientReviveEvent: retired("non-detection dead-player revive side effect; field retained for migration only"),
+  ClientReviveEvent: policy("ClientReviveEvent"),
   AntiOverrideHealthStats: detection("AntiOverrideHealthStats"), AntiInvincible: detection("AntiInvincible"),
   AntiInvincibleV2: detection("Anti-Invincible V2"), AntiNoCombatDamages: detection("AntiNoCombatDamages"),
+  AntiTriggerClientEvent: replaced("always-on source-checked client event boundary"),
+  AntiTriggerServerEvent: replaced("authenticated secure-transport event boundary"),
   AntiTriggerServerEventAI: replaced("authenticated Wails carrier plus permanent installed-resource handler intents"),
   AntiTriggerClientEventAI: replaced("source-checked Wails and installed-resource client net callbacks"),
   AntiTriggerExportAI: replaced("fused chunk and private closure boundaries"),
@@ -42,10 +86,10 @@ export const LEGACY_CONFIG_MATRIX = Object.freeze({
   AntiClearTasks: detection("AntiClearTasks"), AntiDevTools: detection("AntiDevTools"),
   AntiSpoofer: replaced("server identifier corroboration and ban-evasion enforcement"),
   AntiVoiceExploits: detection("AntiVoiceExploits"),
-  IgnoredEvents: replaced("authenticated carrier does not expose a configurable event bypass list"),
+  IgnoredEvents: policy("IgnoredEvents"),
 
   AntiAimBot: detection("AimBot"), AntiWeaponSpawner: detection("AntiWeaponSpawner"),
-  AddonWeapons: replaced("hash-agnostic live weapon state covers addon weapons without enumeration"), AntiGiveWeapons: detection("GiveWeapon"),
+  AddonWeapons: policy("AddonWeapons"), AntiGiveWeapons: detection("GiveWeapon"),
   AntiRemoveWeapons: detection("AntiRemoveWeapons"), AntiSpoofedBullets: detection("AntiSpoofedBullets"),
   AntiKill: detection("AntiKill"), EnableWeaponsBlackList: detection("WeaponBlacklist"),
   BlackListedWeapons: policy("BlackListedWeapons"), AntiWeaponComponentModifier: detection("AntiWeaponComponentModifier"),
@@ -68,6 +112,7 @@ export const LEGACY_CONFIG_MATRIX = Object.freeze({
   VehiclesLimitIn5Seconds: policy("VehiclesLimitIn5Seconds"), LogVehicleSpawnsToConsole: policy("LogVehicleSpawnsToConsole"),
   NoCarKill: policy("NoCarKill"), AntiTeleportInVehicle: detection("AntiTeleportInVehicle"),
   AntiSpeedModifier: detection("AntiSpeedModifier"), AntiHandlingModifier: detection("AntiHandlingModifier"),
+  AntiVehicleDamagesModifier: retired("unused by WaveShield V4 runtime"),
   EnablePedsAI: detection("SpawnPed"), EnablePedsAIv2: detection("SpawnPedAI"),
   DisableNPCPopulation: policy("DisableNPCPopulation"), EnablePedsWhiteList: detection("PedWhitelist"),
   WhiteListedPeds: policy("WhiteListedPeds"), EnablePedsLimiter: detection("PedLimiter"),
@@ -86,8 +131,10 @@ export const LEGACY_CONFIG_MATRIX = Object.freeze({
   WhiteListedParticles: policy("WhiteListedParticles"), DetectParticlesAttachedToEntity: detection("AttachedParticle"),
   MaxParticleScale: policy("MaxParticleScale"), LogParticleSpawnsToConsole: policy("LogParticleSpawnsToConsole"),
 
+  BlockAllLuaModMenus: replaced("mandatory anti-tamper plus optional AntiLuaMenu"),
   AntiRequestControl: detection("AntiRequestControl"), AntiSoundExploits: detection("AntiSoundExploits"),
   AntiRagdollExploit: detection("AntiRagdollExploit"), AntiBombVehicles: detection("AntiBombVehicles"),
+  DisableAimBot: retired("unused by WaveShield V4 runtime"),
   AntiUnisolatedInjection: replaced("mandatory native call-stack and coroutine validation"),
   IgnoredExecutionPatterns: replaced("mandatory anti-tamper does not accept policy-controlled bypass hashes"), AntiMagneto: detection("Magneto"),
   AntiAttachVehicles: detection("AntiAttachVehicles"), AntiSilentAim: detection("SilentAim"),
@@ -96,10 +143,12 @@ export const LEGACY_CONFIG_MATRIX = Object.freeze({
   MainWebhook: setting("MainWebhook"), EntitiesWebhook: setting("EntitiesWebhook"),
   ExplosionsWebhook: setting("ExplosionsWebhook"), WeaponsWebhook: setting("WeaponsWebhook"),
   UnbansWebhook: setting("UnbansWebhook"), ConnectionsWebhook: setting("ConnectionsWebhook"),
+  ScreenshotsWebhook: replaced("Panel-owned evidence storage"),
   CommunityLogsWebhook: setting("CommunityLogsWebhook"), EnableBans: setting("EnableBans"),
   DisableBypassesForAdmins: retired("self-protection is never admin-bypassable or configurable"), EnableScreenShots: setting("EnableScreenShots"),
   EnableGameplayRecord: setting("EnableGameplayRecord"), BanDuration: setting("BanDuration"),
   BanIpAddress: setting("BanIpAddress"), BanMessage: setting("BanMessage"),
+  LogBansToConsole: replaced("authenticated Wails command and ban logging"),
   LogUnbansToDiscord: setting("LogUnbansToDiscord"), LogConnectionsToDiscord: setting("LogConnectionsToDiscord"),
   LogConnectionsToConsole: setting("LogConnectionsToConsole"), LogOnConnect: setting("LogOnConnect"),
   LogOnDisconnect: setting("LogOnDisconnect"), MaxThreatScore: retired("replaced by exact per-detection evidence"),
@@ -122,4 +171,9 @@ export const LEGACY_SPECIAL_PATH_MATRIX = Object.freeze([
   { old: "SetExclusiveDriver script entity state", status: "ported", target: "AntiRequestControl" },
   { old: "duplicate vehicle-enter hijack event", status: "ported", target: "AntiTeleportInVehicle" },
   { old: "derived PreBlackListedObjects cache", status: "replaced", target: "typed BlackListedObjects policy hashing" },
+  { old: "ambient AI entityCreating short-circuit", status: "ported", target: "population types outside player/script ownership" },
+  { old: "freecam LastCamEaseTime and LastTeleportedTimer grace", status: "ported", target: "installed-action ten-second grace" },
+  { old: "commented E1 and E5 executor branches", status: "retired", target: "no report path" },
+  { old: "lib:progressProps replicated crash payload", status: "ported", target: "StateBagCrashPayload without client self-DoS" },
+  { old: "CEventShockingExplosion and CEventShockingFire vehicle cleanup", status: "ported", target: "DeleteVehicleOnDestroy" },
 ]);

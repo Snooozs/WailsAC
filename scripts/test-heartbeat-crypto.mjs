@@ -226,17 +226,17 @@ console.log("Tamper rejection (flipped plaintext byte changes the tag): PASS");
 
 const clientFingerprintBlock = extract(
   client,
-  "local function detectionConfigFingerprint(config, legacyPolicy)",
+  "local detectionConfigFingerprint = LPH_JIT_MAX(function(config, legacyPolicy)",
   "local function isValidPolicyRevision",
 );
 const serverFingerprintBlock = extract(
   server,
-  "function WailsSessionSecurityPrivate.detectionConfigFingerprint(config, legacyPolicy)",
+  "WailsSessionSecurityPrivate.detectionConfigFingerprint = LPH_JIT_MAX(function(config, legacyPolicy)",
   "function WailsSessionSecurityPrivate.recordDetectionConfigSnapshot",
 );
 const clientV9SerializerBlock = extract(
   client,
-  "                local plaintext = 'v9|'",
+  "                local configProfileStartedAt = nativeWatchExpectedEnabled and readClientTimer() or 0",
   "                -- Keep the Cfx/msgpack boundary text-only.",
 );
 const serverV9ParserBlock = extract(
@@ -247,7 +247,7 @@ const serverV9ParserBlock = extract(
 const serverGenerationValidationBlock = extract(
   server,
   "function WailsSessionSecurityPrivate.validClientBootGeneration",
-  "function WailsSessionSecurityPrivate.detectionConfigFingerprint",
+  "WailsSessionSecurityPrivate.detectionFingerprintKeyPlans = setmetatable({}, { __mode = 'k' })",
 );
 const serverHeartbeatPulseShapeBlock = extract(
   server,
@@ -269,7 +269,9 @@ local Trusted = {
     table = { sort = table.sort },
     string = { byte = string.byte, format = string.format },
 }
-local WailsSessionSecurityPrivate = {}
+Trusted.detectionFingerprintKeyPlans = {}
+local WailsSessionSecurityPrivate = { detectionFingerprintKeyPlans = {} }
+local function LPH_JIT_MAX(fn) return fn end
 ${fingerprintBlock}
 local config = {}
 ${assignments.map(([key, value]) => `config[${luaStringLiteral(Buffer.from(key, "utf8"))}] = ${value ? "true" : "false"}`).join("\n")}
@@ -310,15 +312,69 @@ assert.notEqual(
   "changing the nested legacy policy must change the fingerprint",
 );
 
+function fingerprintCacheVector(fingerprintBlock, isServer) {
+  return runLua(`
+local sortCalls = 0
+local originalSort = table.sort
+local function countedSort(values, comparator)
+    sortCalls = sortCalls + 1
+    return originalSort(values, comparator)
+end
+table.sort = countedSort
+local Trusted = {
+    next = next,
+    type = type,
+    tostring = tostring,
+    table = { sort = countedSort },
+    string = { byte = string.byte, format = string.format },
+    detectionFingerprintKeyPlans = {},
+}
+local WailsSessionSecurityPrivate = { detectionFingerprintKeyPlans = {} }
+local function LPH_JIT_MAX(fn) return fn end
+${fingerprintBlock}
+local fingerprint = ${isServer ? "WailsSessionSecurityPrivate.detectionConfigFingerprint" : "detectionConfigFingerprint"}
+local config = { NoClip = true, AntiTamper = false }
+local legacyPolicy = { WeaponBlacklist = { 'WEAPON_RPG', 'WEAPON_RAILGUN' } }
+local first = fingerprint(config, legacyPolicy)
+local firstSortCalls = sortCalls
+local second = fingerprint(config, legacyPolicy)
+local secondSortCalls = sortCalls
+config.NoClip = false
+local valueMutation = fingerprint(config, legacyPolicy)
+config.Extra = true
+local keyMutation = fingerprint(config, legacyPolicy)
+local keyMutationSortCalls = sortCalls
+return table.concat({
+    first, second, valueMutation, keyMutation,
+    tostring(firstSortCalls), tostring(secondSortCalls), tostring(keyMutationSortCalls),
+}, '|')
+`);
+}
+
+for (const [label, block, isServer] of [
+  ["client", clientFingerprintBlock, false],
+  ["server", serverFingerprintBlock, true],
+]) {
+  const [first, second, valueMutation, keyMutation, firstSorts, secondSorts, keyMutationSorts]
+    = fingerprintCacheVector(block, isServer).split("|");
+  assert.equal(second, first, `${label} cached key plan must preserve the exact fingerprint`);
+  assert.notEqual(valueMutation, first, `${label} cache must not hide a value mutation`);
+  assert.notEqual(keyMutation, valueMutation, `${label} cache must not hide a key-set mutation`);
+  assert.equal(secondSorts, firstSorts, `${label} unchanged tables must not be sorted again`);
+  assert.ok(Number(keyMutationSorts) > Number(secondSorts), `${label} changed key sets must rebuild their plan`);
+}
+
 function serializeV9WithProductionLua() {
   const script = `
 local Trusted = {
     tostring = tostring,
     next = next,
     type = type,
-    table = { sort = table.sort },
+    table = { sort = table.sort, concat = table.concat },
     string = { byte = string.byte, format = string.format },
 }
+Trusted.detectionFingerprintKeyPlans = {}
+local function LPH_JIT_MAX(fn) return fn end
 ${clientFingerprintBlock}
 local sessionToken = "0123456789abcdef0123456789abcdef"
 local transportSessionId = "${"b2".repeat(16)}"
@@ -348,6 +404,8 @@ local securityThreadPulses = {
 }
 local function heartbeatTamperReason() return "tamper:A" end
 local function heartbeatDetectionReportWitness() return "77,404,NoClip,reason-code" end
+local function readClientTimer() return 100 end
+Trusted.clientProfiler = { record = function() end }
 ${clientV9SerializerBlock}
 return plaintext
 `;
@@ -510,11 +568,12 @@ for (const [label, invalidPlaintext] of [
 const serverPolicyHistoryBlock = extract(
   server,
   "function WailsSessionSecurityPrivate.timerDelta",
-  "function WailsSessionSecurityPrivate.bytesToHex",
+  "WailsSessionSecurityPrivate.bytesToHex = LPH_JIT_MAX(function(value)",
 );
 const policyHistoryResult = runLua(`
 local now = 100
 local function GetGameTimer() return now end
+local function LPH_JIT_MAX(fn) return fn end
 local WailsSessionSecurityPrivate = {
     timerModulus = 4294967296,
     timerHalfRange = 2147483648,

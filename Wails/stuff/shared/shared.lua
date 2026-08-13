@@ -18,6 +18,7 @@ local originalRawget = rawget
 local originalPcall = pcall
 local originalError = error
 local originalType = type
+local originalTostring = tostring
 local originalDebugGetInfo = originalType(debug) == 'table' and debug.getinfo or nil
 local originalStringSub = string.sub
 local originalStringGsub = string.gsub
@@ -28,6 +29,8 @@ local originalTablePack = table.pack
 local originalTableUnpack = table.unpack
 local originalSelect = select
 local originalGetGameTimer = GetGameTimer
+local originalGetConvar = GetConvar
+local originalPerformHttpRequest = PerformHttpRequest
 local originalGetNumResourceMetadata = GetNumResourceMetadata
 local originalGetResourceMetadata = GetResourceMetadata
 
@@ -111,6 +114,11 @@ local function isIgnoredEvent(eventName)
         local prefix = ignoredEventPrefixes[index]
         if originalStringSub(eventName, 1, #prefix) == prefix then return true end
     end
+    local configuredIgnored = false
+    originalPcall(function()
+        configuredIgnored = exports.Wails:IsInstalledEventIgnored(eventName) == true
+    end)
+    if configuredIgnored then return true end
     return false
 end
 
@@ -237,6 +245,26 @@ if isServer then
     if type(originalRegisterServerEvent) == 'function' then
         RegisterServerEvent = function(eventName, callback)
             return registerProtectedNetEvent(originalRegisterServerEvent, eventName, callback)
+        end
+    end
+    if type(originalGetConvar) == 'function' then
+        GetConvar = function(varName, ...)
+            local blocked = false
+            originalPcall(function()
+                blocked = exports.Wails:CheckInstalledConvarAccess(varName) == true
+            end)
+            if blocked then return '' end
+            return originalGetConvar(varName, ...)
+        end
+    end
+    if type(originalPerformHttpRequest) == 'function' then
+        PerformHttpRequest = function(url, callback, method, data, headers, ...)
+            local blocked = false
+            originalPcall(function()
+                blocked = exports.Wails:CheckInstalledHttpRequest(url) == true
+            end)
+            if blocked then return nil end
+            return originalPerformHttpRequest(url, callback, method, data, headers, ...)
         end
     end
 else
@@ -522,12 +550,59 @@ else
     end
 end
 
+local persistentObservationNatives = {
+    SetEntityVisible = true, SetEntityAlpha = true, ResetEntityAlpha = true,
+    SetEntityProofs = true, SetEntityCanBeDamaged = true, SetEntityInvincible = true,
+    SetPlayerInvincible = true, SetPedCanRagdoll = true, SetPedCanRagdollFromPlayerImpact = true,
+    NetworkSetInSpectatorMode = true, NetworkSetInSpectatorModeExtended = true,
+    RenderScriptCams = true, SetNightvision = true, SetSeethrough = true,
+    ModifyVehicleTopSpeed = true, SetVehicleEnginePowerMultiplier = true,
+    SetVehicleCheatPowerIncrease = true, SetVehicleEngineTorqueMultiplier = true,
+    SetVehicleGravityAmount = true, SetVehicleHandlingFloat = true,
+    GiveWeaponToPed = true, RemoveWeaponFromPed = true, RemoveAllPedWeapons = true,
+    SetWeaponDamageModifier = true, SetWeaponDamageModifierThisFrame = true,
+    N_0x4757f00bc6323cfe = true, MumbleSetTalkerProximity = true,
+    NetworkSetTalkerProximity = true, MumbleSetAudioOutputDistance = true,
+}
+
+local function observationDetailKey(nativeName, detail)
+    if originalType(detail) == 'table' and detail.entityNetId ~= nil then
+        return originalTostring(detail.entityNetId) .. ':' .. originalTostring(detail.value)
+    end
+    if nativeName == 'SetEntityProofs' and originalType(detail) == 'table' then
+        return originalTostring(detail.bulletProof) .. ':' .. originalTostring(detail.fireProof)
+            .. ':' .. originalTostring(detail.explosionProof) .. ':' .. originalTostring(detail.collisionProof)
+            .. ':' .. originalTostring(detail.meleeProof) .. ':' .. originalTostring(detail.steamProof)
+            .. ':' .. originalTostring(detail.p7) .. ':' .. originalTostring(detail.drownProof)
+    end
+    if nativeName == 'SetVehicleHandlingFloat' and originalType(detail) == 'table' then
+        return originalTostring(detail.field) .. ':' .. originalTostring(detail.value)
+    end
+    return originalTostring(detail)
+end
+
+local function vehicleStateDetail(vehicle, value)
+    local entityNetId = nil
+    if originalType(NetworkGetNetworkIdFromEntity) == 'function' and vehicle and vehicle ~= 0 then
+        local ok, result = originalPcall(NetworkGetNetworkIdFromEntity, vehicle)
+        if ok then entityNetId = tonumber(result) end
+    end
+    return { entityNetId = entityNetId, value = value }
+end
+
 local function observe(action, nativeName, target, detail)
     local now = GetGameTimer()
     if action ~= 'entity' then
-        local previous = lastObservation[action] or 0
-        if now >= previous and now - previous < 250 then return end
-        lastObservation[action] = now
+        local observationKey = action .. '\0' .. nativeName
+        local detailKey = observationDetailKey(nativeName, detail)
+        local previous = lastObservation[observationKey]
+        local minimumInterval = persistentObservationNatives[nativeName] == true and 1000 or 250
+        if originalType(previous) == 'table' and previous.detail == detailKey
+            and now >= previous.at and now - previous.at < minimumInterval
+        then
+            return
+        end
+        lastObservation[observationKey] = { at = now, detail = detailKey }
     end
     if isServer then
         if action == 'entity' then
@@ -539,7 +614,7 @@ local function observe(action, nativeName, target, detail)
         target = tonumber(target)
         if not target or target <= 0 or GetPlayerName(target) == nil then return end
         pcall(function()
-            exports.Wails:ObserveInstalledAction(nativeName, target)
+            exports.Wails:ObserveInstalledAction(nativeName, target, detail)
         end)
         return
     end
@@ -593,7 +668,7 @@ local function vehicleTarget(vehicle)
         and vehicle or nil
 end
 
-local function installHook(nativeName, action, predicate)
+local function installHook(nativeName, action, predicate, detailResolver)
     local original = _G[nativeName]
     if type(original) ~= 'function' then return end
     _G[nativeName] = function(...)
@@ -602,7 +677,12 @@ local function installHook(nativeName, action, predicate)
             local ok, result = pcall(predicate, ...)
             target = ok and result or nil
         end
-        if target then observe(action, nativeName, target) end
+        local detail = nil
+        if detailResolver then
+            local detailOk, resolvedDetail = pcall(detailResolver, ...)
+            if detailOk then detail = resolvedDetail end
+        end
+        if target then observe(action, nativeName, target, detail) end
         return original(...)
     end
 end
@@ -633,16 +713,31 @@ installHook('StartPlayerTeleport', 'movement', playerTarget)
 installHook('SetPlayerModel', 'appearance', playerTarget)
 installHook('SetVehicleNumberPlateText', 'appearance', vehicleTarget)
 if not isServer then installHook('SetDefaultVehicleNumberPlateTextPattern', 'appearance') end
-installHook('SetEntityVisible', 'appearance', playerPedTarget)
+installHook('SetEntityVisible', 'appearance', playerPedTarget, function(_, toggle) return toggle end)
+installHook('SetEntityAlpha', 'appearance', playerPedTarget, function(_, alpha) return alpha end)
+installHook('ResetEntityAlpha', 'appearance', playerPedTarget, function() return false end)
+installHook('SetPedCanRagdoll', 'appearance', playerPedTarget, function(_, toggle) return toggle end)
+installHook('SetPedCanRagdollFromPlayerImpact', 'appearance', playerPedTarget, function(_, toggle) return toggle end)
 
 for _, nativeName in ipairs({
-    'SetEntityHealth', 'ResurrectPed', 'ReviveInjuredPed', 'SetEntityProofs',
-    'SetEntityCanBeDamaged', 'SetEntityInvincible',
+    'SetEntityHealth', 'ResurrectPed', 'ReviveInjuredPed',
 }) do
     installHook(nativeName, 'protection', playerPedTarget)
 end
+installHook('SetEntityProofs', 'protection', playerPedTarget, function(
+    _, bulletProof, fireProof, explosionProof, collisionProof, meleeProof,
+    steamProof, p7, drownProof
+)
+    return {
+        bulletProof = bulletProof, fireProof = fireProof, explosionProof = explosionProof,
+        collisionProof = collisionProof, meleeProof = meleeProof, steamProof = steamProof,
+        p7 = p7, drownProof = drownProof,
+    }
+end)
+installHook('SetEntityCanBeDamaged', 'protection', playerPedTarget, function(_, toggle) return toggle end)
+installHook('SetEntityInvincible', 'protection', playerPedTarget, function(_, toggle) return toggle end)
 if not isServer then installHook('NetworkResurrectLocalPlayer', 'protection') end
-installHook('SetPlayerInvincible', 'protection', playerTarget)
+installHook('SetPlayerInvincible', 'protection', playerTarget, function(_, toggle) return toggle end)
 
 for _, nativeName in ipairs({ 'RestorePlayerStamina', 'ResetPlayerStamina' }) do
     installHook(nativeName, 'stamina', playerTarget)
@@ -650,21 +745,32 @@ end
 
 for _, nativeName in ipairs({
     'SetVehicleFixed', 'SetVehicleDeformationFixed', 'SetVehicleEngineHealth',
-    'SetVehicleBodyHealth', 'SetVehiclePetrolTankHealth', 'ModifyVehicleTopSpeed',
-    'SetVehicleEnginePowerMultiplier', 'SetVehicleCheatPowerIncrease',
-    'SetVehicleEngineTorqueMultiplier', 'SetVehicleGravityAmount', 'SetVehicleHandlingFloat',
+    'SetVehicleBodyHealth', 'SetVehiclePetrolTankHealth',
 }) do
     installHook(nativeName, 'vehicle', vehicleTarget)
 end
+for _, nativeName in ipairs({
+    'ModifyVehicleTopSpeed', 'SetVehicleEnginePowerMultiplier', 'SetVehicleCheatPowerIncrease',
+    'SetVehicleEngineTorqueMultiplier', 'SetVehicleGravityAmount',
+}) do
+    installHook(nativeName, 'vehicle', vehicleTarget, vehicleStateDetail)
+end
+installHook('SetVehicleHandlingFloat', 'vehicle', vehicleTarget, function(vehicle, _, field, value)
+    local detail = vehicleStateDetail(vehicle, value)
+    detail.field = field
+    return detail
+end)
 
 for _, nativeName in ipairs({
     'AddAmmoToPed', 'AddAmmoToPedByType', 'AddPedAmmo', 'RefillAmmoInstantly',
     'PedSkipNextReloading', 'SetAmmoInClip',
-    'SetPedAmmo', 'SetPedAmmoByType', 'GiveWeaponToPed', 'RemoveAllPedWeapons',
-    'RemoveWeaponFromPed',
+    'SetPedAmmo', 'SetPedAmmoByType',
 }) do
     installHook(nativeName, 'weapon', playerPedTarget)
 end
+installHook('GiveWeaponToPed', 'weapon', playerPedTarget, function(_, weaponHash) return weaponHash end)
+installHook('RemoveWeaponFromPed', 'weapon', playerPedTarget, function(_, weaponHash) return weaponHash end)
+installHook('RemoveAllPedWeapons', 'weapon', playerPedTarget, function() return true end)
 
 installEntityIntentHook('CreateObject', function(model) return model end)
 installEntityIntentHook('CreateObjectNoOffset', function(model) return model end)
@@ -676,13 +782,17 @@ installEntityIntentHook('ClonePedEx', entityModel)
 
 if not isServer then
     for _, nativeName in ipairs({
-        'SetWeaponDamageModifier', 'SetWeaponDamageModifierThisFrame',
-        'N_0x4757f00bc6323cfe', 'CreateWeaponObject',
+        'SetWeaponDamageModifier', 'SetWeaponDamageModifierThisFrame', 'N_0x4757f00bc6323cfe',
     }) do
-        installHook(nativeName, 'weapon')
+        installHook(nativeName, 'weapon', nil, function(weaponHash, value)
+            return { weaponHash = weaponHash, value = value }
+        end)
     end
+    installHook('CreateWeaponObject', 'weapon')
 
     installHook('NetworkRegisterEntityAsNetworked', 'entity')
+    installEntityIntentHook('AddExplosion', function(_, _, _, explosionType) return explosionType end)
+    installEntityIntentHook('AddOwnedExplosion', function(_, _, _, _, explosionType) return explosionType end)
     for _, nativeName in ipairs({
         'StartNetworkedParticleFxLoopedOnEntity', 'StartNetworkedParticleFxLoopedOnEntityBone',
         'StartNetworkedParticleFxNonLoopedAtCoord', 'StartNetworkedParticleFxNonLoopedOnEntity',
@@ -693,28 +803,48 @@ if not isServer then
 
     for _, nativeName in ipairs({
         'CreateCam', 'CreateCamera', 'CreateCamWithParams', 'CreateCameraWithParams',
-        'DestroyCam', 'DestroyAllCams', 'RenderScriptCams',
+        'DestroyCam', 'DestroyAllCams',
     }) do
         installHook(nativeName, 'camera')
     end
-    local function enablingSpectator(toggle)
-        return toggle == true or toggle == 1
-    end
-    installHook('NetworkSetInSpectatorMode', 'camera', enablingSpectator)
-    installHook('NetworkSetInSpectatorModeExtended', 'camera', enablingSpectator)
+    installHook('RenderScriptCams', 'camera', nil, function(render, ease, easeTime)
+        return { toggle = render, ease = ease, easeTime = easeTime }
+    end)
+    installHook('NetworkSetInSpectatorMode', 'camera', nil, function(toggle) return toggle end)
+    installHook('NetworkSetInSpectatorModeExtended', 'camera', nil, function(toggle) return toggle end)
+    installHook('SetNightvision', 'camera', nil, function(toggle) return toggle end)
+    installHook('SetSeethrough', 'camera', nil, function(toggle) return toggle end)
 
     for _, nativeName in ipairs({
         'DisplayOnscreenKeyboard', 'DisplayOnscreenKeyboardWithLongerInitialString',
         'UpdateOnscreenKeyboard', 'SetMouseCursorActiveThisFrame', 'ShowCursorThisFrame',
-        'DisableAllControlActions', 'DisableControlAction', 'RequestStreamedTextureDict',
-        'DrawSprite', 'CreateRuntimeTxd', 'RequestScaleformMovie', 'RequestScaleformMovie_2',
+        'DisableAllControlActions', 'DisableControlAction', 'RequestScaleformMovie', 'RequestScaleformMovie_2',
     }) do
         installHook(nativeName, 'ui')
     end
+    installHook('RequestStreamedTextureDict', 'ui', nil, function(textureDict) return textureDict end)
+    installHook('DrawSprite', 'ui', nil, function(textureDict) return textureDict end)
+    installHook('CreateRuntimeTxd', 'ui', nil, function(textureDict) return textureDict end)
 
     for _, nativeName in ipairs({
         'MumbleSetTalkerProximity', 'NetworkSetTalkerProximity', 'MumbleSetAudioOutputDistance',
     }) do
-        installHook(nativeName, 'voice')
+        installHook(nativeName, 'voice', nil, function(distance) return distance end)
+    end
+
+    local wailsAliveHeartbeat = type(originalGetGameTimer) == 'function' and originalGetGameTimer() or 0
+    originalPcall(function()
+        exports('WailsIsAlive', function()
+            return true, wailsAliveHeartbeat
+        end)
+    end)
+    if originalType(CreateThread) == 'function' and originalType(Wait) == 'function' then
+        CreateThread(function()
+            while true do
+                Wait(1000)
+                wailsAliveHeartbeat = originalType(originalGetGameTimer) == 'function'
+                    and originalGetGameTimer() or 0
+            end
+        end)
     end
 end

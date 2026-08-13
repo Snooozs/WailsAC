@@ -144,7 +144,7 @@ model License {
   // ingress always resolves the authoritative snapshot from this row and clients reject stale
   // revisions, so lost/reordered notifications cannot roll policy back.
   policyRevision    Int         @default(1)
-  configuration     Json        @default("{\"Teleport\":true,\"NoClip\":true,\"SpeedHack\":true,\"Invisible\":true,\"GiveWeapon\":true,\"InfiniteAmmo\":true,\"AimBot\":true,\"ExplosiveBullets\":true,\"SpawnVehicle\":true,\"SpawnPed\":true,\"SpawnObject\":true,\"SpawnExplosion\":true,\"InvisibleExplosion\":true,\"SpawnParticle\":true,\"AttachedParticle\":true,\"SilentAim\":false,\"Magneto\":false,\"Anti-Invincible V2\":false}") // detection toggles, see /dashboard/server/[id]/configuration
+  configuration     Json        @default("{\"Teleport\":false,\"NoClip\":true,\"SpeedHack\":false,\"Invisible\":false,\"GiveWeapon\":false,\"InfiniteAmmo\":false,\"AimBot\":false,\"ExplosiveBullets\":false,\"SpawnVehicle\":false,\"SpawnPed\":false,\"SpawnObject\":false,\"SpawnExplosion\":false,\"InvisibleExplosion\":false,\"SpawnParticle\":false,\"AttachedParticle\":false,\"SilentAim\":false,\"Magneto\":false,\"Anti-Invincible V2\":false}") // detection toggles, see /dashboard/server/[id]/configuration
   settings          Json        @default("{}") // non-detection configuration fields
   ownerId           String
   createdAt         DateTime    @default(now())

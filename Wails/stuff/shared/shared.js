@@ -12,6 +12,29 @@ const CLIENTLOADER_MARKER = "1";
 const CLIENTLOADER_PATH = "@Wails/stuff/clientloader/clientloader.lua";
 const CLIENTLOADER_STATE_FILE = ".wails-clientloader-state.json";
 const CLIENTLOADER_STATE_VERSION = 1;
+// txAdmin's monitor resource is part of the FXServer artifact, starts before ordinary resources,
+// and must remain byte-identical to the shipped system resource.  This exclusion is deliberately
+// hard-coded instead of relying on the remotely supplied ignore list so neither shared
+// instrumentation nor Auto Clientloader can ever be installed into it.  Existing managed state is
+// still processed below, which lets the installer restore a monitor manifest modified by an older
+// Wails build.
+const HARD_IGNORED_RESOURCES = new Set(["monitor"]);
+// These resources form Cfx's own join/spawn/session bootstrap. Auto Clientloader is a beta feature
+// and must never replace the scripts that FiveM itself needs to finish "Awaiting scripts". Shared
+// event/action instrumentation is still installed normally; only client-script ownership is kept
+// with Cfx for this small, deterministic set.
+const AUTO_CLIENTLOADER_IGNORED_RESOURCES = new Set([
+  "monitor",
+  "mapmanager",
+  "spawnmanager",
+  "basic-gamemode",
+  "hardcap",
+  "sessionmanager",
+  "chat",
+  "baseevents",
+  "rconlog",
+  "runcode",
+]);
 const MAX_INSTALLER_INPUT_BYTES = 4 * 1024 * 1024;
 const MAX_COVERAGE_RESOURCES = 256;
 const MAX_RESOURCE_SOURCE_FILES = 4096;
@@ -400,7 +423,7 @@ function buildAutoClientLoaderBlock(entries, newline) {
   return [
     CLIENTLOADER_BLOCK_START,
     `wails_auto_clientloader '${CLIENTLOADER_MARKER}'`,
-    `shared_script '${CLIENTLOADER_PATH}'`,
+    `client_script '${CLIENTLOADER_PATH}'`,
     manifestListDeclaration("clientloader", entries, newline).trimEnd(),
     CLIENTLOADER_BLOCK_END,
     "",
@@ -435,28 +458,6 @@ function expandLuaClientReferences(nodeFs, nodePath, resourcePath, references) {
   return { converted, remaining };
 }
 
-function knownCoreClientLoader(nodeFs, nodePath, resource, resourcePath, source) {
-  if (resource.name !== "core") return null;
-  const clientloaderScan = scanStaticManifestDeclarations(source, new Set(["clientloader"]));
-  const sharedScan = scanStaticManifestDeclarations(source, new Set(["shared_script", "shared_scripts"]));
-  if (clientloaderScan.dynamic || sharedScan.dynamic || clientloaderScan.declarations.length === 0) return null;
-  const entries = clientloaderScan.declarations.flatMap((entry) => entry.values);
-  const localBootstrap = sharedScan.declarations.flatMap((entry) => entry.values).find((value) =>
-    typeof value === "string" && /(?:^|\/)clientloader\/clientloader\.lua$/i.test(value)
-      && !value.startsWith("@"));
-  if (!localBootstrap) return null;
-  const normalized = normalizeScriptReference(localBootstrap);
-  if (!normalized) return null;
-  let loaderSource;
-  try { loaderSource = nodeFs.readFileSync(nodePath.join(resourcePath, normalized), "utf8"); }
-  catch (_) { return null; }
-  return loaderSource.includes("paradise_clientloader_bps")
-    && loaderSource.includes("@@clientloader: ")
-    && loaderSource.includes("__clientloader_")
-    ? { localBootstrap: normalized, entries }
-    : null;
-}
-
 function buildGenericAutoClientLoader(nodeFs, nodePath, source, resourcePath) {
   const newline = source.includes("\r\n") ? "\r\n" : "\n";
   const clientScan = scanStaticManifestDeclarations(source, new Set(["client_script", "client_scripts"]));
@@ -470,32 +471,6 @@ function buildGenericAutoClientLoader(nodeFs, nodePath, source, resourcePath) {
   if (withoutClientDeclarations === null) throw new Error("auto_clientloader_manifest_rewrite_failed");
   const block = buildAutoClientLoaderBlock(expanded.converted, newline);
   return { content: `${block}${removeAutoClientLoaderBlock(withoutClientDeclarations)}`, entries: expanded.converted, changed: true };
-}
-
-function buildKnownCoreAutoClientLoader(source, knownLoader) {
-  const newline = source.includes("\r\n") ? "\r\n" : "\n";
-  const clientloaderScan = scanStaticManifestDeclarations(source, new Set(["clientloader"]));
-  const sharedScan = scanStaticManifestDeclarations(source, new Set(["shared_script", "shared_scripts"]));
-  if (clientloaderScan.dynamic || sharedScan.dynamic || clientloaderScan.declarations.length === 0) {
-    throw new Error("auto_clientloader_core_manifest_dynamic");
-  }
-  const sharedReferences = sharedScan.declarations.flatMap((entry) => entry.values);
-  const remainingShared = sharedReferences.filter((value) =>
-    normalizeScriptReference(value)?.toLowerCase() !== knownLoader.localBootstrap.toLowerCase());
-  let rewritten = replaceStaticManifestDeclarations(
-    source,
-    sharedScan,
-    manifestListDeclaration("shared_scripts", remainingShared, newline),
-  );
-  if (rewritten === null) throw new Error("auto_clientloader_core_shared_rewrite_failed");
-  const rescannedClientloader = scanStaticManifestDeclarations(rewritten, new Set(["clientloader"]));
-  rewritten = replaceStaticManifestDeclarations(rewritten, rescannedClientloader, "");
-  if (rewritten === null) throw new Error("auto_clientloader_core_metadata_rewrite_failed");
-  const entries = knownLoader.entries.filter((value) => typeof value === "string" && value.length <= 1024);
-  if (entries.length === 0 || entries.some((value) => !normalizeScriptReference(value))) {
-    throw new Error("auto_clientloader_core_entries_invalid");
-  }
-  return { content: `${buildAutoClientLoaderBlock(entries, newline)}${removeAutoClientLoaderBlock(rewritten)}`, entries, changed: true };
 }
 
 function readClientLoaderState(nodeFs, nodeCrypto, statePath, manifestName) {
@@ -673,7 +648,10 @@ async function runInstaller(input) {
           || /@Wails\/stuff\/(?:shared\/shared\.(?:lua|js)|include\.lua|wails\.(?:lua|js)|client\/include\.lua|server\/include\.lua)/i.test(original);
         baseManifest = hasSharedManagedEntry ? removeManagedManifestEntries(original).content : original;
       }
-      const ignoredResource = resource.ignore === true || ignoredResources.has(name.toLowerCase());
+      const normalizedName = name.toLowerCase();
+      const ignoredResource = HARD_IGNORED_RESOURCES.has(normalizedName)
+        || resource.ignore === true
+        || ignoredResources.has(normalizedName);
       const needsLua = !uninstall && !ignoredResource && resource.hasLua === true;
       const needsJs = !uninstall && !ignoredResource && resource.hasJs === true;
       const scan = scanResourceSecurityInventory(
@@ -689,26 +667,27 @@ async function runInstaller(input) {
         js: resource.hasJs === true,
         ...scan,
       });
-      const wantsAutoClientLoader = autoClientLoaderEnabled && !ignoredResource;
+      const wantsAutoClientLoader = autoClientLoaderEnabled
+        && !ignoredResource
+        && !AUTO_CLIENTLOADER_IGNORED_RESOURCES.has(normalizedName);
       let transformedManifest = baseManifest;
       let autoClientLoaderManaged = false;
       if (wantsAutoClientLoader) {
         const existingClientLoader = scanStaticManifestDeclarations(baseManifest, new Set(["clientloader"]));
-        const hasForeignOrKnownLoader = existingClientLoader.dynamic
+        const hasExistingClientLoader = existingClientLoader.dynamic
           || existingClientLoader.declarations.length > 0;
         let transformation;
-        if (hasForeignOrKnownLoader) {
-          const knownLoader = knownCoreClientLoader(nodeFs, nodePath, resource, resourcePath, baseManifest);
-          if (knownLoader) {
-            transformation = buildKnownCoreAutoClientLoader(baseManifest, knownLoader);
-          } else {
-            summary.clientLoader.skipped += 1;
-            if (summary.clientLoader.warnings.length < 64) {
-              summary.clientLoader.warnings.push({
-                resource: name,
-                reason: "foreign_clientloader_detected",
-              });
-            }
+        if (hasExistingClientLoader) {
+          // A loader is part of the target resource's own bootstrap and trust model. Replacing even
+          // a recognized loader can reorder its security hello, event signing, NUI and framework
+          // initialization. Auto Clientloader therefore never takes ownership of a resource that
+          // already declares clientloader metadata; only Wails shared instrumentation is added.
+          summary.clientLoader.skipped += 1;
+          if (summary.clientLoader.warnings.length < 64) {
+            summary.clientLoader.warnings.push({
+              resource: name,
+              reason: "existing_clientloader_detected",
+            });
           }
         } else {
           transformation = buildGenericAutoClientLoader(nodeFs, nodePath, baseManifest, resourcePath);
@@ -716,7 +695,7 @@ async function runInstaller(input) {
         if (transformation && transformation.changed) {
           transformedManifest = transformation.content;
           autoClientLoaderManaged = true;
-        } else if (!hasForeignOrKnownLoader) {
+        } else if (!hasExistingClientLoader) {
           summary.clientLoader.skipped += 1;
         }
       }
@@ -901,8 +880,16 @@ const ignoredEventPrefixes = [
 ];
 
 function isIgnoredEvent(eventName) {
-  return validEventName(eventName) && (ignoredEventExact.has(eventName)
-    || ignoredEventPrefixes.some((prefix) => eventName.startsWith(prefix)));
+  if (!validEventName(eventName)) return false;
+  if (ignoredEventExact.has(eventName)
+      || ignoredEventPrefixes.some((prefix) => eventName.startsWith(prefix))) return true;
+  try {
+    const wailsExports = globalThis.exports && globalThis.exports.Wails;
+    return Boolean(wailsExports && typeof wailsExports.IsInstalledEventIgnored === "function"
+      && wailsExports.IsInstalledEventIgnored(eventName) === true);
+  } catch (_) {
+    return false;
+  }
 }
 
   function installedRpcName(eventName, args) {
@@ -923,6 +910,34 @@ function isIgnoredEvent(eventName) {
   // Both paths validate the authenticated intent before the resource callback runs. Local server
   // events have source=0 and retain their original behavior.
   if (isServer) {
+    const originalGetConvar = globalThis.GetConvar;
+    if (typeof originalGetConvar === "function") {
+      globalThis.GetConvar = function (varName, ...args) {
+        let blocked = false;
+        try {
+          const wailsExports = globalThis.exports && globalThis.exports.Wails;
+          blocked = Boolean(wailsExports
+            && typeof wailsExports.CheckInstalledConvarAccess === "function"
+            && wailsExports.CheckInstalledConvarAccess(varName) === true);
+        } catch (_) {}
+        return blocked ? "" : originalGetConvar(varName, ...args);
+      };
+    }
+    const originalPerformHttpRequest = globalThis.PerformHttpRequest;
+    if (typeof originalPerformHttpRequest === "function") {
+      globalThis.PerformHttpRequest = function (url, callback, method, data, headers, ...args) {
+        let blocked = false;
+        try {
+          const wailsExports = globalThis.exports && globalThis.exports.Wails;
+          blocked = Boolean(wailsExports
+            && typeof wailsExports.CheckInstalledHttpRequest === "function"
+            && wailsExports.CheckInstalledHttpRequest(url) === true);
+        } catch (_) {}
+        if (blocked) return undefined;
+        return originalPerformHttpRequest(url, callback, method, data, headers, ...args);
+      };
+    }
+
     const networkEvents = new Set();
     const validatedDispatchTick = new Map();
 
@@ -1192,14 +1207,37 @@ function isIgnoredEvent(eventName) {
     }
   }
 
+  const persistentObservationNatives = new Set([
+    "SetEntityVisible", "SetEntityAlpha", "ResetEntityAlpha", "SetEntityProofs",
+    "SetEntityCanBeDamaged", "SetEntityInvincible", "SetPlayerInvincible",
+    "SetPedCanRagdoll", "SetPedCanRagdollFromPlayerImpact", "NetworkSetInSpectatorMode",
+    "NetworkSetInSpectatorModeExtended", "RenderScriptCams", "SetNightvision", "SetSeethrough",
+    "ModifyVehicleTopSpeed", "SetVehicleEnginePowerMultiplier", "SetVehicleCheatPowerIncrease",
+    "SetVehicleEngineTorqueMultiplier", "SetVehicleGravityAmount", "SetVehicleHandlingFloat",
+    "GiveWeaponToPed", "RemoveWeaponFromPed", "RemoveAllPedWeapons",
+    "SetWeaponDamageModifier", "SetWeaponDamageModifierThisFrame", "N_0x4757f00bc6323cfe",
+    "MumbleSetTalkerProximity", "NetworkSetTalkerProximity", "MumbleSetAudioOutputDistance",
+  ]);
+
+  function observationDetailKey(detail) {
+    if (detail && typeof detail === "object") {
+      try { return JSON.stringify(detail); } catch (_) { return "[unserializable]"; }
+    }
+    return `${typeof detail}:${String(detail)}`;
+  }
+
   function observe(action, nativeName, target, detail) {
     const wailsExports = globalThis.exports && globalThis.exports.Wails;
     if (!wailsExports || typeof wailsExports.ObserveInstalledAction !== "function") return;
     const now = typeof GetGameTimer === "function" ? GetGameTimer() : Date.now();
     if (action !== "entity") {
-      const previous = lastObservation.get(action) || 0;
-      if (now >= previous && now - previous < 250) return;
-      lastObservation.set(action, now);
+      const observationKey = `${action}\0${nativeName}`;
+      const detailKey = observationDetailKey(detail);
+      const previous = lastObservation.get(observationKey);
+      const minimumInterval = persistentObservationNatives.has(nativeName) ? 1000 : 250;
+      if (previous && previous.detail === detailKey && now >= previous.at
+          && now - previous.at < minimumInterval) return;
+      lastObservation.set(observationKey, { at: now, detail: detailKey });
     }
     if (isServer) {
       if (action === "entity") {
@@ -1209,7 +1247,7 @@ function isIgnoredEvent(eventName) {
       const playerId = Number(target);
       if (!Number.isSafeInteger(playerId) || playerId <= 0
           || typeof GetPlayerName !== "function" || GetPlayerName(playerId) == null) return;
-      try { wailsExports.ObserveInstalledAction(nativeName, playerId); } catch (_) {}
+      try { wailsExports.ObserveInstalledAction(nativeName, playerId, detail); } catch (_) {}
       return;
     }
     try { wailsExports.ObserveInstalledAction(nativeName, detail ?? target); } catch (_) {}
@@ -1246,13 +1284,15 @@ function isIgnoredEvent(eventName) {
     return vehicle !== 0 && vehicle === GetVehiclePedIsIn(ped, false) ? vehicle : null;
   }
 
-  function wrap(name, action, predicate) {
+  function wrap(name, action, predicate, detailResolver) {
     const original = globalThis[name];
     if (typeof original !== "function") return;
     globalThis[name] = function (...args) {
       let matches = false;
       try { matches = predicate ? predicate(...args) : true; } catch (_) {}
-      if (matches) observe(action, name, matches);
+      let detail;
+      try { detail = detailResolver ? detailResolver(...args) : undefined; } catch (_) {}
+      if (matches) observe(action, name, matches, detail);
       return original(...args);
     };
   }
@@ -1273,6 +1313,14 @@ function isIgnoredEvent(eventName) {
     return GetEntityModel(entity);
   }
 
+  function vehicleStateDetail(vehicle, value) {
+    let entityNetId = null;
+    if (typeof NetworkGetNetworkIdFromEntity === "function" && vehicle) {
+      try { entityNetId = Number(NetworkGetNetworkIdFromEntity(vehicle)); } catch (_) {}
+    }
+    return { entityNetId, value };
+  }
+
   for (const name of ["SetEntityCoords", "SetEntityCoordsNoOffset", "SetPedCoordsKeepVehicle", "SetPedIntoVehicle", "TaskWarpPedIntoVehicle"]) {
     wrap(name, "movement", playerPedTarget);
   }
@@ -1280,28 +1328,44 @@ function isIgnoredEvent(eventName) {
   wrap("SetPlayerModel", "appearance", playerTarget);
   wrap("SetVehicleNumberPlateText", "appearance", vehicleTarget);
   if (!isServer) wrap("SetDefaultVehicleNumberPlateTextPattern", "appearance");
-  wrap("SetEntityVisible", "appearance", playerPedTarget);
-  for (const name of ["SetEntityHealth", "ResurrectPed", "ReviveInjuredPed", "SetEntityProofs", "SetEntityCanBeDamaged", "SetEntityInvincible"]) {
+  wrap("SetEntityVisible", "appearance", playerPedTarget, (_entity, toggle) => toggle);
+  wrap("SetEntityAlpha", "appearance", playerPedTarget, (_entity, alpha) => alpha);
+  wrap("ResetEntityAlpha", "appearance", playerPedTarget, () => false);
+  wrap("SetPedCanRagdoll", "appearance", playerPedTarget, (_ped, toggle) => toggle);
+  wrap("SetPedCanRagdollFromPlayerImpact", "appearance", playerPedTarget, (_ped, toggle) => toggle);
+  for (const name of ["SetEntityHealth", "ResurrectPed", "ReviveInjuredPed"]) {
     wrap(name, "protection", playerPedTarget);
   }
+  wrap("SetEntityProofs", "protection", playerPedTarget,
+    (_entity, bulletProof, fireProof, explosionProof, collisionProof, meleeProof, steamProof, p7, drownProof) => ({
+      bulletProof, fireProof, explosionProof, collisionProof, meleeProof, steamProof, p7, drownProof,
+    }));
+  wrap("SetEntityCanBeDamaged", "protection", playerPedTarget, (_entity, toggle) => toggle);
+  wrap("SetEntityInvincible", "protection", playerPedTarget, (_entity, toggle) => toggle);
   if (!isServer) wrap("NetworkResurrectLocalPlayer", "protection");
-  wrap("SetPlayerInvincible", "protection", playerTarget);
+  wrap("SetPlayerInvincible", "protection", playerTarget, (_player, toggle) => toggle);
   for (const name of ["RestorePlayerStamina", "ResetPlayerStamina"]) {
     wrap(name, "stamina", playerTarget);
   }
   for (const name of [
     "SetVehicleFixed", "SetVehicleDeformationFixed", "SetVehicleEngineHealth", "SetVehicleBodyHealth",
-    "SetVehiclePetrolTankHealth", "ModifyVehicleTopSpeed", "SetVehicleEnginePowerMultiplier",
-    "SetVehicleCheatPowerIncrease", "SetVehicleEngineTorqueMultiplier", "SetVehicleGravityAmount",
-    "SetVehicleHandlingFloat",
+    "SetVehiclePetrolTankHealth",
   ]) wrap(name, "vehicle", vehicleTarget);
+  for (const name of [
+    "ModifyVehicleTopSpeed", "SetVehicleEnginePowerMultiplier", "SetVehicleCheatPowerIncrease",
+    "SetVehicleEngineTorqueMultiplier", "SetVehicleGravityAmount",
+  ]) wrap(name, "vehicle", vehicleTarget, vehicleStateDetail);
+  wrap("SetVehicleHandlingFloat", "vehicle", vehicleTarget,
+    (vehicle, _className, field, value) => ({ ...vehicleStateDetail(vehicle, value), field }));
   for (const name of [
     "AddAmmoToPed", "AddAmmoToPedByType", "AddPedAmmo", "RefillAmmoInstantly",
     "PedSkipNextReloading", "SetAmmoInClip", "SetPedAmmo", "SetPedAmmoByType",
-    "GiveWeaponToPed", "RemoveAllPedWeapons", "RemoveWeaponFromPed",
   ]) {
     wrap(name, "weapon", playerPedTarget);
   }
+  wrap("GiveWeaponToPed", "weapon", playerPedTarget, (_ped, weaponHash) => weaponHash);
+  wrap("RemoveWeaponFromPed", "weapon", playerPedTarget, (_ped, weaponHash) => weaponHash);
+  wrap("RemoveAllPedWeapons", "weapon", playerPedTarget, () => true);
   for (const [name, resolver] of [
     ["CreateObject", (model) => model],
     ["CreateObjectNoOffset", (model) => model],
@@ -1314,9 +1378,11 @@ function isIgnoredEvent(eventName) {
   if (!isServer) {
     for (const name of [
       "SetWeaponDamageModifier", "SetWeaponDamageModifierThisFrame", "N_0x4757f00bc6323cfe",
-      "CreateWeaponObject",
-    ]) wrap(name, "weapon");
+    ]) wrap(name, "weapon", undefined, (weaponHash, value) => ({ weaponHash, value }));
+    wrap("CreateWeaponObject", "weapon");
     wrap("NetworkRegisterEntityAsNetworked", "entity");
+    wrapEntityIntent("AddExplosion", (_x, _y, _z, explosionType) => explosionType);
+    wrapEntityIntent("AddOwnedExplosion", (_ped, _x, _y, _z, explosionType) => explosionType);
     for (const name of [
       "StartNetworkedParticleFxLoopedOnEntity", "StartNetworkedParticleFxLoopedOnEntityBone",
       "StartNetworkedParticleFxNonLoopedAtCoord", "StartNetworkedParticleFxNonLoopedOnEntity",
@@ -1324,19 +1390,36 @@ function isIgnoredEvent(eventName) {
     ]) wrapEntityIntent(name, (effectName) => effectName);
     for (const name of [
       "CreateCam", "CreateCamera", "CreateCamWithParams", "CreateCameraWithParams", "DestroyCam",
-      "DestroyAllCams", "RenderScriptCams",
+      "DestroyAllCams",
     ]) wrap(name, "camera");
-    for (const name of ["NetworkSetInSpectatorMode", "NetworkSetInSpectatorModeExtended"]) {
-      wrap(name, "camera", (toggle) => toggle === true || toggle === 1);
-    }
+    wrap("RenderScriptCams", "camera", undefined, (render, ease, easeTime) => ({
+      toggle: render, ease, easeTime,
+    }));
+    wrap("NetworkSetInSpectatorMode", "camera", undefined, (toggle) => toggle);
+    wrap("NetworkSetInSpectatorModeExtended", "camera", undefined, (toggle) => toggle);
+    wrap("SetNightvision", "camera", undefined, (toggle) => toggle);
+    wrap("SetSeethrough", "camera", undefined, (toggle) => toggle);
     for (const name of [
       "DisplayOnscreenKeyboard", "DisplayOnscreenKeyboardWithLongerInitialString", "UpdateOnscreenKeyboard",
       "SetMouseCursorActiveThisFrame", "ShowCursorThisFrame", "DisableAllControlActions",
-      "DisableControlAction", "RequestStreamedTextureDict", "DrawSprite", "CreateRuntimeTxd",
+      "DisableControlAction",
       "RequestScaleformMovie", "RequestScaleformMovie_2",
     ]) wrap(name, "ui");
+    wrap("RequestStreamedTextureDict", "ui", undefined, (textureDict) => textureDict);
+    wrap("DrawSprite", "ui", undefined, (textureDict) => textureDict);
+    wrap("CreateRuntimeTxd", "ui", undefined, (textureDict) => textureDict);
     for (const name of ["MumbleSetTalkerProximity", "NetworkSetTalkerProximity", "MumbleSetAudioOutputDistance"]) {
-      wrap(name, "voice");
+      wrap(name, "voice", undefined, (distance) => distance);
+    }
+
+    let wailsAliveHeartbeat = typeof GetGameTimer === "function" ? GetGameTimer() : Date.now();
+    if (typeof globalThis.exports === "function") {
+      globalThis.exports("WailsIsAlive", () => [true, wailsAliveHeartbeat]);
+    }
+    if (typeof setInterval === "function") {
+      setInterval(() => {
+        wailsAliveHeartbeat = typeof GetGameTimer === "function" ? GetGameTimer() : Date.now();
+      }, 1000);
     }
   }
 }

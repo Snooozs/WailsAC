@@ -2,7 +2,12 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { LEGACY_CONFIG_MATRIX, LEGACY_SPECIAL_PATH_MATRIX } from "./legacy-detection-matrix.mjs";
+import {
+  LEGACY_CONFIG_MATRIX,
+  LEGACY_PANEL_V2_DEFAULT_KEYS,
+  LEGACY_RUNTIME_SUPPLEMENTAL_KEYS,
+  LEGACY_SPECIAL_PATH_MATRIX,
+} from "./legacy-detection-matrix.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const sharedTypes = fs.readFileSync(path.join(root, "Panel/packages/types/src/index.ts"), "utf8");
@@ -10,9 +15,19 @@ const legacyPolicy = fs.readFileSync(path.join(root, "Panel/packages/types/src/l
 const settings = fs.readFileSync(path.join(root, "Panel/apps/server/src/lib/license-configuration.ts"), "utf8");
 const client = fs.readFileSync(path.join(root, "Wails/stuff/client/client.lua"), "utf8");
 const server = fs.readFileSync(path.join(root, "Wails/stuff/server/server.lua"), "utf8");
+const sharedLua = fs.readFileSync(path.join(root, "Wails/stuff/shared/shared.lua"), "utf8");
+const sharedJs = fs.readFileSync(path.join(root, "Wails/stuff/shared/shared.js"), "utf8");
 
 const entries = Object.entries(LEGACY_CONFIG_MATRIX);
-assert.equal(entries.length, 152, "legacy Panel config inventory must remain exhaustive");
+assert.equal(LEGACY_PANEL_V2_DEFAULT_KEYS.length, 152, "frozen legacy Panel inventory changed");
+assert.equal(new Set(LEGACY_PANEL_V2_DEFAULT_KEYS).size, 152, "duplicate legacy Panel key");
+const expectedMatrixKeys = new Set([...LEGACY_PANEL_V2_DEFAULT_KEYS, ...LEGACY_RUNTIME_SUPPLEMENTAL_KEYS]);
+assert.equal(expectedMatrixKeys.size, 161, "legacy Panel/runtime inventory overlaps unexpectedly");
+assert.deepEqual(
+  entries.map(([key]) => key).sort(),
+  [...expectedMatrixKeys].sort(),
+  "migration matrix must include every frozen Panel key and every runtime supplemental key",
+);
 assert.equal(new Set(entries.map(([key]) => key)).size, entries.length, "duplicate legacy config key");
 
 for (const [oldKey, mapping] of entries) {
@@ -31,6 +46,7 @@ assert.equal(new Set(LEGACY_SPECIAL_PATH_MATRIX.map((entry) => entry.old)).size,
 assert.ok(client.includes("Citizen.Bongs executor marker"));
 assert.ok(server.includes("Legacy malicious disconnect reason"));
 assert.ok(server.includes("Legacy chat crash/XSS payload"));
+assert.match(server, /RegisterNetEvent\('3dme:shareDisplay'\)/);
 assert.ok(server.includes("WS_wails_requestPhoneExplosionEvent"));
 assert.ok(server.includes("WS_wails_ragdollRequestEvent"));
 assert.ok(server.includes("SetExclusiveDriver"));
@@ -43,30 +59,133 @@ assert.match(server, /policyHashContains\('BlackListedObjects', model\)/);
 assert.match(server, /policyNumber\('ProjectilesLimitIn5Seconds'\)/);
 assert.match(server, /policyNumber\('ExplosionWindowMs'\)/);
 assert.ok(client.indexOf("-- The predecessor NoClip family remains a separate worker") > client.indexOf("Player tried to use noclip (V15 / Susano)"));
+assert.match(client, /eventName == 'CEventGunShotBulletImpact'/);
 assert.match(client, /if eventName ~= 'CEventGunShot' then return end/);
-assert.doesNotMatch(client, /eventName ~= 'CEventGunShot' and eventName ~= 'CEventNetworkEntityDamage'/);
+assert.match(client, /internalAddEventHandler\('CEventGunShot'/);
+assert.match(client, /internalAddEventHandler\('CEventGunShotBulletImpact'/);
+assert.match(client, /internalAddEventHandler\('CEventShockingExplosion'/);
+assert.match(client, /internalAddEventHandler\('CEventShockingFire'/);
+assert.match(client, /deleteOwnedDestroyedVehicle\(vehicle\)/);
+assert.match(client, /native\('GetInvokingResource', nil\) ~= nil/);
+assert.match(client, /now - state\.lastShotTime >= 50/);
+assert.match(client, /trajectoryDeviation > 3\.0/);
+assert.match(client, /screenDeviation > 210/);
+assert.match(client, /recentSuspicious >= 3/);
+assert.match(client, /shot\.mouseVelocity or 0\) > 100/);
 assert.match(client, /state\.vehiclePoolBaselineReady/);
 assert.match(client, /yawDelta = Trusted\.math\.abs/);
+assert.match(client, /'AimBot', 'aimbot-steady-fov', 5, 5000/);
+for (const weaponNative of [
+  "GetWeaponComponentDamageModifier", "GetWeaponComponentAccuracyModifier",
+  "GetWeaponComponentRangeDamageModifier", "GetWeaponComponentRangeModifier",
+  "GetWeaponDamageModifier", "GetPlayerWeaponDamageModifier", "GetPlayerWeaponDefenseModifier",
+  "GetPlayerWeaponDefenseModifier_2", "GetPlayerMeleeWeaponDefenseModifier",
+  "GetPlayerMeleeWeaponDamageModifier",
+]) {
+  assert.ok(client.includes(`'${weaponNative}'`), `missing WaveShield weapon modifier native ${weaponNative}`);
+}
+assert.match(client, /WEAPON_PISTOL = 26\.0/);
+assert.match(client, /damageModifier > 1\.1/);
+assert.match(client, /accuracyModifier > 1\.2/);
+assert.match(client, /rangeDamageModifier > 1\.0/);
+assert.match(client, /rangeModifier > 1\.0/);
+for (const spoofId of [1, 2, 3, 4, 5, 7, 8]) {
+  assert.ok(client.includes(`contradiction #${spoofId}`), `missing weapon spoof contradiction #${spoofId}`);
+}
+assert.match(client, /shotAt - suite\.states\.lastShotAt < 500/);
+assert.match(client, /report\('InfiniteAmmo', 'Weapon ammo did not decrease between consecutive shots/);
+assert.match(client, /report\('AntiNoReload', 'Weapon clip stayed unchanged while reserve ammo changed/);
+assert.match(client, /privateDetectionNative\.StatGetInt/);
+assert.match(client, /state\.staminaNextCheckAt = detectionNow \+ 2000/);
+assert.match(client, /state\.staminaSampleValid/);
+for (const strikeKey of [
+  "ammo-total:", "health-refill", "vehicle-teleport", "vehicle-speed-modifier",
+  "vehicle-handling", "vehicle-plate", "voice-range",
+]) {
+  assert.doesNotMatch(
+    client,
+    new RegExp(`else\\s+resetStrike\\('${strikeKey.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`),
+    `${strikeKey} strikes must survive clean samples inside their active window`,
+  );
+}
+assert.match(client, /native\('GetEntityScript', nil, vehicle\)/);
+assert.match(client, /script == '_cfx_internal' or not resourceKnown/);
+assert.match(client, /state\.ownedVehicles\[vehicle\] = detectionNow/);
+assert.match(client, /Trusted\.ConsumeInstalledEntityObservation\(model\)/);
+assert.match(client, /state\.authorizedIsolatedVehicles\[vehicle\] = true/);
+assert.match(client, /native\('IsVehiclePreviouslyOwnedByPlayer'/);
+assert.match(client, /modifier > boostLimit/);
+assert.match(client, /Trusted\.math\.floor\(gravity\) > Trusted\.math\.floor\(25\.0\)/);
+assert.match(client, /Trusted\.IsInstalledTextureAllowed\(texture\)/);
+assert.match(client, /'PICKUP_' \.\. suite\.standardWeaponNames\[index\]/);
+assert.match(client, /native\('ToggleUsePickupsForPlayer'/);
+assert.match(client, /report\('AntiVehiclePlateChanger', Trusted\.string\.format/);
+assert.match(server, /exactBlacklistedAnimation or broadAnimationRange/);
+assert.match(server, /attachBone == 24 or attachBone == 28/);
+assert.match(server, /consumeInstalledEntityIntent\(sender, 'explosion', explosionType\)/);
+assert.match(server, /mode == 'weapon-modifier'/);
+assert.match(server, /mode == 'voice-range'/);
+assert.match(server, /SetVehicleHandlingFloat = \{ detection = 'AntiHandlingModifier'/);
+assert.match(sharedLua, /installEntityIntentHook\('AddExplosion'/);
+assert.match(sharedLua, /weaponHash = weaponHash, value = value/);
+assert.match(sharedLua, /installHook\('RequestStreamedTextureDict'.*textureDict/s);
+assert.match(sharedLua, /installHook\(nativeName, 'voice'.*return distance/s);
+assert.match(sharedJs, /wrapEntityIntent\("AddExplosion"/);
+assert.match(sharedJs, /\(weaponHash, value\) => \(\{ weaponHash, value \}\)/);
+assert.match(sharedLua, /RenderScriptCams'.*toggle = render, ease = ease, easeTime = easeTime/s);
+assert.match(sharedJs, /RenderScriptCams".*toggle: render, ease, easeTime/s);
+assert.match(server, /local toggle = type\(detail\) == 'table' and detail\.toggle or detail/);
+assert.match(client, /trustedSessionState\.lastInstalledCamEaseAt = now/);
+assert.match(client, /trustedSessionState\.lastInstalledTeleportAt = now/);
+assert.match(client, /local cameraEaseSettled = camEaseElapsed > 10000/);
+assert.match(client, /local teleportSettled = teleportElapsed > 10000/);
+assert.match(server, /if \(isPed or isVehicle\) and isAmbientAi and not isNonNeededEntity then return end/);
+assert.doesNotMatch(client, /legacyExecutorFlag\('1'\)/);
+assert.doesNotMatch(client, /legacyExecutorFlag\('EULEN'\)/);
+const stateBagStart = client.indexOf("local addStateBagChangeHandler = privatePinnedNative('AddStateBagChangeHandler')");
+assert.ok(stateBagStart >= 0, "missing protected lib:progressProps statebag handler");
+const stateBagEnd = client.indexOf("Trusted.Citizen.CreateThread(function()", stateBagStart);
+const stateBagHandler = client.slice(stateBagStart, stateBagEnd);
+assert.match(stateBagHandler, /'lib:progressProps'/);
+assert.match(stateBagHandler, /replicated ~= true/);
+assert.match(stateBagHandler, /#value <= 10/);
+assert.match(stateBagHandler, /sourcePlayer ~= native\('PlayerId', -2\)/);
+assert.match(stateBagHandler, /report\(\s*'StateBagCrashPayload'/s);
+assert.doesNotMatch(stateBagHandler, /\bQuitGame\s*\(|while\s+true\s+do/);
 assert.match(client, /trustedBanPlayer\('NoClip', 'Player tried to use noclip \(V15 \/ Susano\)'\)/);
 assert.doesNotMatch(client, /currentNoClipStrike\('V15'/);
 const noClipWorkers = client.slice(client.indexOf("---------------------Anti Noclip"));
 assert.doesNotMatch(noClipWorkers, /SetEntityCoords/);
 assert.doesNotMatch(noClipWorkers, /print\("detected"\)/);
-assert.match(server, /return state\.count > limit, state\.count/);
+assert.match(server, /return state\.count >= limit, state\.count/);
 assert.match(server, /stageDisconnectedBan/);
 assert.match(server, /GrantPlayerAction/);
 assert.match(server, /Server confirmed repeated .*on-foot displacement/);
 assert.match(server, /'weapon-mismatch',\s*3,\s*2500/s);
 assert.match(server, /four damaging events without a health\/armour decrease/);
 assert.match(server, /pushActiveActionGrants/);
+for (const disabledByDefault of [
+  "GiveWeapon", "InfiniteAmmo", "AimBot", "ExplosiveBullets", "SpawnVehicle", "SpawnPed",
+  "SpawnObject", "SpawnExplosion", "InvisibleExplosion", "SpawnParticle", "AttachedParticle",
+  "SilentAim", "AntiLuaMenu", "AntiInfiniteStamina", "AntiWeaponSpawner",
+  "AntiWeaponComponentModifier", "AntiWeaponDamagesModifier", "AntiNoReload", "AntiPickupSpawn",
+  "AntiRequestControl", "AntiSpawnIsolatedVehicles", "AntiAttachVehicles", "AntiSpeedModifier",
+  "AntiHandlingModifier", "AntiVoiceExploits", "ChatCrashPayload", "StateBagCrashPayload",
+]) {
+  assert.match(
+    sharedTypes,
+    new RegExp(`(?:^|\\n)\\s*(?:"${disabledByDefault}"|${disabledByDefault}): false,`),
+    `${disabledByDefault} must remain disabled until controlled FXServer validation`,
+  );
+}
 
-// Boundary contract: a configured rate is the number of events allowed inside the window; only
-// the next event exceeds it. This mirrors the production `state.count > limit` comparison above.
+// WaveShield's boundary treats the configured count as the triggering event, not as an extra
+// free operation. This mirrors the production `state.count >= limit` comparison above.
 const rateWindow = { startedAt: 0, count: 0 };
-const exceedsConfiguredRate = (limit) => ++rateWindow.count > limit;
-for (let index = 0; index < 5; index += 1) {
+const exceedsConfiguredRate = (limit) => ++rateWindow.count >= limit;
+for (let index = 0; index < 4; index += 1) {
   assert.equal(exceedsConfiguredRate(5), false, `event ${index + 1} must remain within the limit`);
 }
-assert.equal(exceedsConfiguredRate(5), true, "limit + 1 must exceed the rate window");
+assert.equal(exceedsConfiguredRate(5), true, "the configured limit must trigger the rate window");
 
 console.log("Legacy detection Alt->Neu coverage matrix: PASS");
