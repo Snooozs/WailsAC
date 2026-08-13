@@ -5269,6 +5269,32 @@ assert.match(
   playerJoiningHandler,
   /WailsSessionSecurityPrivate\.isProtectionReadyForAdmission\(true\)/,
 );
+assert.match(
+  playerJoiningHandler,
+  /log\(\('\^3%s\^7 \[%s\] joined the server\.'\):format\(tostring\(connectedName\), tostring\(src\)\)\)/,
+  "successful connection logs must use playerJoining's final server ID",
+);
+const admissionHandler = blockBetween(
+  server,
+  "AddEventHandler('playerConnecting', function(name, setKickReason, deferrals)",
+  "-- Fail-closed, not fail-silent: playerConnecting can approve a player",
+);
+assert.doesNotMatch(
+  admissionHandler,
+  /is connecting to the server/,
+  "playerConnecting's temporary connection handle must not be logged as a server ID",
+);
+
+// Regression (2026-08-14, confirmed clean-client false reconnect): the generic legacy native()
+// helper calls through pcall. native-exec then sees pcall's source-less C frame as the immediate
+// caller and latches exec-direct-source. This protected side-effect native must use the lexical
+// private projection directly so its validator sees the real client.lua callsite.
+assert.match(
+  client,
+  /^\s*privateDetectionNative\.ToggleUsePickupsForPlayer\(playerId, state\.pickupHashes\[index\], false\)$/m,
+);
+assert.doesNotMatch(client, /native\('ToggleUsePickupsForPlayer'/);
+assert.doesNotMatch(client, /Trusted\.pcall\(privateDetectionNative\.ToggleUsePickupsForPlayer/);
 
 const requestInitHandler = blockBetween(
   server,

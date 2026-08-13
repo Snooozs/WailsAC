@@ -6447,12 +6447,6 @@ AddEventHandler('playerConnecting', function(name, setKickReason, deferrals)
         end
     end
 
-    if Wails.RuntimeSettings.LogConnectionsToConsole == true
-        and Wails.RuntimeSettings.LogOnConnect == true
-    then
-        log(('^3%s^7 [%s] is connecting to the server.'):format(tostring(name), tostring(src)))
-    end
-
     for _, identifier in ipairs(securityIdentifiers) do
         local id = identifier.value
         -- bannedIdentifiers stores { category, banId, appealDiscordUrl }, never the full ban
@@ -6508,11 +6502,19 @@ end)
 -- makes this call idempotent when something else (the watchdog) already initialized this src first.
 AddEventHandler('playerJoining', function()
     local src = source
+    local connectedName = GetPlayerName(src) or ('player:' .. tostring(src))
     local playerLicense = GetPlayerIdentifierByType(src, 'license')
     if type(playerLicense) == 'string' and playerLicense ~= '' then
         WailsSessionSecurityPrivate.connectedAdmissionLicenses[playerLicense] = src
     end
-    WailsSessionSecurityPrivate.connectedAdmissionNames[src] = GetPlayerName(src) or ('player:' .. tostring(src))
+    WailsSessionSecurityPrivate.connectedAdmissionNames[src] = connectedName
+    -- playerConnecting exposes a temporary connection handle (commonly 65536), not the final
+    -- NetID. playerJoining is the first lifecycle event whose source is the real server ID.
+    if Wails.RuntimeSettings.LogConnectionsToConsole == true
+        and Wails.RuntimeSettings.LogOnConnect == true
+    then
+        log(('^3%s^7 [%s] joined the server.'):format(tostring(connectedName), tostring(src)))
+    end
     if WailsSessionSecurityPrivate.isProtectionReadyForAdmission(true) then
         sendClientInit(src, false)
 

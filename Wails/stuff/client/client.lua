@@ -8932,7 +8932,13 @@ LPH_NO_VIRTUALIZE(function()
                             end
                         end
                         for index = 1, #state.pickupHashes do
-                            native('ToggleUsePickupsForPlayer', nil, playerId, state.pickupHashes[index], false)
+                            -- This side-effect native is protected by native-exec's source/stack gate.
+                            -- Do not route it through native(): that helper invokes through pcall, so
+                            -- the gate sees pcall's source-less C frame as the direct caller and
+                            -- latches exec-direct-source on a clean client. The lexical projection
+                            -- still resolves the same private guarded wrapper, while this direct call
+                            -- preserves the real client.lua callsite for validation.
+                            privateDetectionNative.ToggleUsePickupsForPlayer(playerId, state.pickupHashes[index], false)
                         end
                     elseif not enabled('AntiPickupSpawn') then
                         state.pickupNextCheckAt = 0
