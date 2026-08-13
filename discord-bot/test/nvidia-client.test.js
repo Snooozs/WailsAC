@@ -9,7 +9,6 @@ function config() {
     model: "nvidia/nemotron-3-ultra-550b-a55b",
     apiKey: "nvapi-test-secret",
     maxTokens: 8_192,
-    reasoningBudget: 2_048,
     maxContinuations: 2,
     maxRetries: 2,
     retryBaseMs: 1_000,
@@ -40,8 +39,8 @@ test("NVIDIA requests use the fixed OpenAI-compatible endpoint and tool schema",
   assert.deepEqual(body.tools, tools);
   assert.equal(body.tool_choice, "auto");
   assert.equal(body.max_tokens, 8_192);
-  assert.equal(body.reasoning_budget, 2_048);
-  assert.deepEqual(body.chat_template_kwargs, { enable_thinking: true, force_nonempty_content: true });
+  assert.equal(Object.hasOwn(body, "reasoning_budget"), false);
+  assert.deepEqual(body.chat_template_kwargs, { enable_thinking: false, force_nonempty_content: true });
   assert.equal(body.stream, false);
 });
 
@@ -147,6 +146,32 @@ test("NVIDIA rate limits honor Retry-After before retrying", async () => {
   const result = await client.chat([{ role: "user", content: "Help" }], []);
   assert.equal(result.content, "Okay");
   assert.deepEqual(delays, [2_000]);
+});
+
+test("reasoning without a final answer is retried and never treated as display content", async () => {
+  let calls = 0;
+  const limited = { ...config(), maxRetries: 1 };
+  const client = new NvidiaClient(limited, async () => {
+    calls += 1;
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({
+        choices: [{
+          finish_reason: "stop",
+          message: { content: "", reasoning_content: "private chain of thought" },
+        }],
+      }),
+    };
+  }, async () => undefined);
+
+  await assert.rejects(
+    () => client.chat([{ role: "user", content: "Help" }], []),
+    (error) => error instanceof NvidiaApiError
+      && error.code === "missing_final_answer"
+      && error.attempts === 2,
+  );
+  assert.equal(calls, 2);
 });
 
 test("NVIDIA chat concurrency is capped across tickets", async () => {

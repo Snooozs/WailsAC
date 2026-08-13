@@ -132,6 +132,11 @@ test("the AI tool accepts only its narrow reason and no injected Discord identif
     sanitizeAiResponse("@everyone <@&123456789012345678> <@223456789012345678> <#323456789012345678>"),
     "everyone support team Discord user Discord channel",
   );
+  assert.equal(
+    sanitizeAiResponse("<think>private reasoning that must not be sent</think>Final answer only."),
+    "Final answer only.",
+  );
+  assert.equal(sanitizeAiResponse("<think>unterminated private reasoning"), "");
 });
 
 test("long AI responses are split at readable Discord boundaries instead of sliced mid-sentence", () => {
@@ -173,9 +178,17 @@ test("normal owner messages receive one safe NVIDIA response", async () => {
   assert.equal(incoming.channelMessages.length, 1);
   assert.equal(incoming.channelMessages[0].content, "Please share the exact error.");
   assert.deepEqual(incoming.channelMessages[0].allowedMentions.parse, []);
+  assert.equal(incoming.channelMessages.some((entry) => /thinking/i.test(entry.content)), false);
 });
 
-test("a long answer edits the placeholder and sends the remaining Discord parts", async () => {
+test("only the final answer is sent when the model wraps private thinking in content", async () => {
+  const fixture = service({ assistant: { content: "<think>internal chain of thought</think>The final answer." } });
+  const incoming = message("Please answer this.");
+  await fixture.ai.handleMessage(incoming);
+  assert.deepEqual(incoming.channelMessages.map((entry) => entry.content), ["The final answer."]);
+});
+
+test("a long final answer is sent in multiple Discord parts without a placeholder", async () => {
   const fixture = service({ assistant: { content: `${"A".repeat(1800)} ${"B".repeat(300)}` } });
   const incoming = message("Please explain in detail.");
   await fixture.ai.handleMessage(incoming);

@@ -90,6 +90,12 @@ function safeToolReason(toolCall) {
 function sanitizeAiResponse(content) {
   if (typeof content !== "string") return "";
   return content
+    // Some reasoning models still wrap chain-of-thought in the normal content field even when
+    // the API exposes a separate reasoning field. Never publish that internal thinking.
+    .replace(/<think>[\s\S]*?<\/think>/gi, "")
+    // Fail closed when an upstream response starts an unterminated thinking block: there is no
+    // reliably distinguishable final answer after it.
+    .replace(/<think>[\s\S]*$/gi, "")
     .replace(/@everyone/gi, "everyone")
     .replace(/@here/gi, "here")
     .replace(/<@&\d{16,22}>/g, "support team")
@@ -123,28 +129,17 @@ function splitDiscordResponse(content) {
   return chunks;
 }
 
-async function discardPendingReply(pendingReply) {
-  if (typeof pendingReply?.delete === "function") await pendingReply.delete().catch(() => undefined);
-}
-
 async function sendTicketMessage(message, payload) {
   if (typeof message.channel?.send !== "function") return null;
   return message.channel.send(payload).catch(() => null);
 }
 
-async function publishAiResponse(message, pendingReply, content) {
+async function publishAiResponse(message, content) {
   const chunks = splitDiscordResponse(content);
-  if (!chunks.length) {
-    await discardPendingReply(pendingReply);
-    return;
-  }
+  if (!chunks.length) return;
 
   const payload = (chunk) => ({ content: chunk, allowedMentions: { repliedUser: false, parse: [] } });
-  let edited = false;
-  if (typeof pendingReply?.edit === "function") {
-    edited = await pendingReply.edit(payload(chunks[0])).then(() => true).catch(() => false);
-  }
-  if (!edited) await sendTicketMessage(message, payload(chunks[0]));
+  await sendTicketMessage(message, payload(chunks[0]));
   for (const chunk of chunks.slice(1)) {
     await sendTicketMessage(message, payload(chunk));
   }
@@ -227,13 +222,6 @@ class AiSupportService {
     const context = await this.conversation(message, ticket);
     if (!this.ticketService.isAiEnabled(message.channel.id)) return;
 
-    // Do not use Message#reply here. A moderation bot or the user can delete the source message
-    // while NVIDIA is working, which makes Discord reject the message_reference as UNKNOWN_MESSAGE.
-    const pendingReply = await sendTicketMessage(message, {
-      content: "Wails AI is thinking…",
-      allowedMentions: { parse: [] },
-    });
-
     let assistant;
     try {
       assistant = await this.nvidiaClient.chat(context, [REQUEST_HUMAN_SUPPORT_TOOL]);
@@ -254,18 +242,12 @@ class AiSupportService {
           content: "AI support is temporarily unavailable. Please try again shortly or use **Talk to a human**.",
           allowedMentions: { parse: [] },
         };
-        if (typeof pendingReply?.edit === "function") await pendingReply.edit(failure).catch(() => undefined);
-        else await sendTicketMessage(message, failure);
-      } else {
-        await discardPendingReply(pendingReply);
+        await sendTicketMessage(message, failure);
       }
       return;
     }
 
-    if (!this.ticketService.isAiEnabled(message.channel.id)) {
-      await discardPendingReply(pendingReply);
-      return;
-    }
+    if (!this.ticketService.isAiEnabled(message.channel.id)) return;
     const handoffCall = Array.isArray(assistant.tool_calls)
       ? assistant.tool_calls.find((toolCall) => toolCall?.function?.name === "request_human_support")
       : null;
@@ -281,10 +263,8 @@ class AiSupportService {
           userId: message.author.id,
           tool: "request_human_support",
         }));
-        await discardPendingReply(pendingReply);
         return;
       }
-      await discardPendingReply(pendingReply);
       await this.ticketService.handoffMessageToHuman(message, {
         trigger: reason === "user_requested_human" ? "ai_user_request" : "ai_escalation",
         reason,
@@ -293,11 +273,23 @@ class AiSupportService {
     }
 
     const content = sanitizeAiResponse(assistant.content);
-    if (!content || !this.ticketService.isAiEnabled(message.channel.id)) {
-      await discardPendingReply(pendingReply);
+    if (!this.ticketService.isAiEnabled(message.channel.id)) return;
+    if (!content) {
+      console.warn(JSON.stringify({
+        event: "ticket_ai_empty_final_answer",
+        timestamp: new Date().toISOString(),
+        guildId: message.guild.id,
+        channelId: message.channel.id,
+        ticketId: message.channel.id,
+        userId: message.author.id,
+      }));
+      await sendTicketMessage(message, {
+        content: "AI support did not return a final answer. Please try again or use **Talk to a human**.",
+        allowedMentions: { parse: [] },
+      });
       return;
     }
-    await publishAiResponse(message, pendingReply, content);
+    await publishAiResponse(message, content);
   }
 
   async handleMessage(message) {

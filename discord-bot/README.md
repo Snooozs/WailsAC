@@ -49,7 +49,6 @@ NVIDIA_MODEL=nvidia/nemotron-3-ultra-550b-a55b
 NVIDIA_API_KEY=
 NVIDIA_CONTEXT_MESSAGES=30
 NVIDIA_MAX_TOKENS=8192
-NVIDIA_REASONING_BUDGET=2048
 NVIDIA_MAX_RETRIES=2
 NVIDIA_RETRY_BASE_MS=1000
 NVIDIA_MAX_CONCURRENT_REQUESTS=3
@@ -57,10 +56,11 @@ NVIDIA_TIMEOUT_MS=120000
 ```
 
 Der Bot wartet standardmaessig bis zu zwei Minuten auf Nemotron, verwendet die letzten 30
-Ticketnachrichten als Kontext und erlaubt 8192 Ausgabetokens inklusive Reasoning. Endet eine
-Antwort wegen des Tokenlimits, setzt der Bot sie bis zu zweimal automatisch fort. Waehrenddessen
-steht eine Platzhalternachricht im Ticket; die fertige Antwort ersetzt sie und wird bei Bedarf auf
-mehrere Discord-Nachrichten verteilt. Der Kontext kann mit `NVIDIA_CONTEXT_MESSAGES` bis 100 und
+Ticketnachrichten als Kontext und erlaubt 8192 Ausgabetokens. Sichtbares Modell-Reasoning ist
+deaktiviert und es wird keine Thinking-Platzhalternachricht ins Ticket geschrieben. Endet eine
+Antwort wegen des Tokenlimits, setzt der Bot sie bis zu zweimal automatisch fort und verteilt die
+fertige Antwort bei Bedarf auf mehrere Discord-Nachrichten. Der Kontext kann mit
+`NVIDIA_CONTEXT_MESSAGES` bis 100 und
 das Ausgabelimit mit `NVIDIA_MAX_TOKENS` bis 16384 erhoeht werden.
 Voruebergehende Netzwerk-, Timeout-, Rate-Limit- und 5xx-Fehler werden standardmaessig zweimal
 mit exponentiellem Backoff wiederholt. Maximal drei Chats greifen gleichzeitig auf NVIDIA zu,

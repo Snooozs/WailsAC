@@ -67,7 +67,6 @@ function loadConfig(env = process.env) {
       apiKey: nvidiaApiKey,
       maxContextMessages: Math.min(100, positiveInteger(env.NVIDIA_CONTEXT_MESSAGES, 30)),
       maxTokens: nvidiaMaxTokens,
-      reasoningBudget: Math.min(nvidiaMaxTokens - 256, positiveInteger(env.NVIDIA_REASONING_BUDGET, 2_048)),
       maxContinuations: 2,
       maxRetries: Math.min(4, positiveInteger(env.NVIDIA_MAX_RETRIES, 2)),
       retryBaseMs: Math.min(10_000, Math.max(250, positiveInteger(env.NVIDIA_RETRY_BASE_MS, 1_000))),

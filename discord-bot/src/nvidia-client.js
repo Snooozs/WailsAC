@@ -72,10 +72,9 @@ class NvidiaClient {
           top_p: 0.95,
           max_tokens: this.config.maxTokens,
           chat_template_kwargs: {
-            enable_thinking: true,
+            enable_thinking: false,
             force_nonempty_content: true,
           },
-          reasoning_budget: this.config.reasoningBudget,
           stream: false,
         }),
         signal: AbortSignal.timeout(this.config.timeoutMs),
@@ -118,6 +117,15 @@ class NvidiaClient {
     if (!message || typeof message !== "object") {
       throw new NvidiaApiError("NVIDIA support returned no assistant message.", {
         code: "missing_assistant_message",
+        retryable: true,
+        status: response.status,
+      });
+    }
+    const hasFinalContent = typeof message.content === "string" && message.content.trim().length > 0;
+    const hasToolCall = Array.isArray(message.tool_calls) && message.tool_calls.length > 0;
+    if (!hasFinalContent && !hasToolCall) {
+      throw new NvidiaApiError("NVIDIA support returned no final assistant answer.", {
+        code: "missing_final_answer",
         retryable: true,
         status: response.status,
       });

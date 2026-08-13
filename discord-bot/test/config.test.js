@@ -27,7 +27,6 @@ test("AI support requires two distinct categories and a support role", () => {
   assert.equal(config.ai.model, "nvidia/nemotron-3-ultra-550b-a55b");
   assert.equal(config.ai.maxContextMessages, 30);
   assert.equal(config.ai.maxTokens, 8_192);
-  assert.equal(config.ai.reasoningBudget, 2_048);
   assert.equal(config.ai.maxRetries, 2);
   assert.equal(config.ai.retryBaseMs, 1_000);
   assert.equal(config.ai.maxConcurrentRequests, 3);
@@ -44,7 +43,6 @@ test("AI token, context, reasoning, and timeout settings stay within safe bounds
     NVIDIA_API_KEY: "secret",
     NVIDIA_CONTEXT_MESSAGES: "999",
     NVIDIA_MAX_TOKENS: "999999",
-    NVIDIA_REASONING_BUDGET: "999999",
     NVIDIA_MAX_RETRIES: "999",
     NVIDIA_RETRY_BASE_MS: "999999",
     NVIDIA_MAX_CONCURRENT_REQUESTS: "999",
@@ -53,7 +51,6 @@ test("AI token, context, reasoning, and timeout settings stay within safe bounds
 
   assert.equal(config.ai.maxContextMessages, 100);
   assert.equal(config.ai.maxTokens, 16_384);
-  assert.equal(config.ai.reasoningBudget, 16_128);
   assert.equal(config.ai.maxRetries, 4);
   assert.equal(config.ai.retryBaseMs, 10_000);
   assert.equal(config.ai.maxConcurrentRequests, 10);
