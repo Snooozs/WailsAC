@@ -3,6 +3,7 @@ const {
   ButtonBuilder,
   ButtonStyle,
   ChannelType,
+  MessageFlags,
   PermissionFlagsBits,
 } = require("discord.js");
 const { brandEmbed, createEmbed, logoAttachment } = require("./brand");
@@ -34,7 +35,7 @@ function ticketControlComponents() {
   return [
     new ActionRowBuilder().addComponents(
       new ButtonBuilder().setCustomId(TICKET_CLOSE_ID).setLabel("Close Ticket").setEmoji("🔒").setStyle(ButtonStyle.Secondary),
-      new ButtonBuilder().setCustomId(TICKET_HUMAN_HANDOFF_ID).setLabel("Talk to a human").setStyle(ButtonStyle.Primary),
+      new ButtonBuilder().setCustomId(TICKET_HUMAN_HANDOFF_ID).setLabel("Talk to a human").setStyle(ButtonStyle.Danger),
     ),
   ];
 }
@@ -161,9 +162,9 @@ class TicketService {
 
   async createTicket(interaction) {
     const guild = interaction.guild;
-    if (!guild) return interaction.reply({ content: "Tickets are only available inside a Discord server.", ephemeral: true });
+    if (!guild) return interaction.reply({ content: "Tickets are only available inside a Discord server.", flags: MessageFlags.Ephemeral });
 
-    await interaction.deferReply({ ephemeral: true });
+    await interaction.deferReply({ flags: MessageFlags.Ephemeral });
     const openTickets = await this.openTicketsFor(guild, interaction.user.id);
     if (openTickets.length >= this.config.tickets.limit) {
       return interaction.editReply(`You already have ${this.config.tickets.limit} open ticket(s). Please close one first.`);
@@ -313,7 +314,7 @@ class TicketService {
   }
 
   async handoffButton(interaction) {
-    await interaction.deferReply({ ephemeral: true });
+    await interaction.deferReply({ flags: MessageFlags.Ephemeral });
     const result = await this.handoffTicketToHuman({
       guild: interaction.guild,
       channel: interaction.channel,
@@ -337,24 +338,25 @@ class TicketService {
     const channel = interaction.channel;
     const record = this.store.get(channel?.id);
     if (!record || !this.isOpenTicketChannel(channel)) {
-      return interaction.reply({ content: "This command can only be used inside an active Wails ticket.", ephemeral: true });
+      return interaction.reply({ content: "This command can only be used inside an active Wails ticket.", flags: MessageFlags.Ephemeral });
     }
 
     const canClose = record.ownerId === interaction.user.id || isStaff(interaction.member, this.config);
-    if (!canClose) return interaction.reply({ content: "You do not have permission to close this ticket.", ephemeral: true });
+    if (!canClose) return interaction.reply({ content: "You do not have permission to close this ticket.", flags: MessageFlags.Ephemeral });
 
-    await interaction.deferReply({ ephemeral: true });
+    await interaction.deferReply({ flags: MessageFlags.Ephemeral });
     await this.store.remove(channel.id);
+    await interaction.editReply("Ticket closed.");
     await channel.delete(`Wails ticket closed by ${interaction.user.tag}`);
-    return interaction.editReply("Ticket closed.");
+    return undefined;
   }
 
   async closeAllTickets(interaction) {
     if (!isStaff(interaction.member, this.config)) {
-      return interaction.reply({ content: "You do not have permission to close tickets.", ephemeral: true });
+      return interaction.reply({ content: "You do not have permission to close tickets.", flags: MessageFlags.Ephemeral });
     }
 
-    await interaction.deferReply({ ephemeral: true });
+    await interaction.deferReply({ flags: MessageFlags.Ephemeral });
     let closed = 0;
     for (const record of this.store.listByGuild(interaction.guild.id)) {
       const channel = await interaction.guild.channels.fetch(record.channelId).catch(() => null);
@@ -369,7 +371,7 @@ class TicketService {
 
   async showMyTickets(interaction) {
     const tickets = await this.openTicketsFor(interaction.guild, interaction.user.id);
-    if (!tickets.length) return interaction.reply({ content: "You currently have no open tickets.", ephemeral: true });
+    if (!tickets.length) return interaction.reply({ content: "You currently have no open tickets.", flags: MessageFlags.Ephemeral });
 
     const embed = brandEmbed(
       createEmbed()
@@ -377,15 +379,15 @@ class TicketService {
         .setDescription(tickets.map(({ channel }) => `• ${channel}`).join("\n"))
         .addFields({ name: "Open tickets", value: `${tickets.length}/${this.config.tickets.limit}`, inline: true }),
     );
-    return interaction.reply({ embeds: [embed], files: [logoAttachment()], ephemeral: true });
+    return interaction.reply({ embeds: [embed], files: [logoAttachment()], flags: MessageFlags.Ephemeral });
   }
 
   async showAllTickets(interaction) {
     if (!isStaff(interaction.member, this.config)) {
-      return interaction.reply({ content: "You do not have permission to view all tickets.", ephemeral: true });
+      return interaction.reply({ content: "You do not have permission to view all tickets.", flags: MessageFlags.Ephemeral });
     }
 
-    await interaction.deferReply({ ephemeral: true });
+    await interaction.deferReply({ flags: MessageFlags.Ephemeral });
     const records = this.store.listByGuild(interaction.guild.id);
     const tickets = [];
     for (const record of records) {
@@ -406,11 +408,11 @@ class TicketService {
 
   async setupTicketPanel(interaction, targetChannel) {
     if (!isStaff(interaction.member, this.config)) {
-      return interaction.reply({ content: "You do not have permission to set up tickets.", ephemeral: true });
+      return interaction.reply({ content: "You do not have permission to set up tickets.", flags: MessageFlags.Ephemeral });
     }
 
     const channel = targetChannel || interaction.channel;
-    if (!channel?.isTextBased()) return interaction.reply({ content: "Choose a text channel for the ticket panel.", ephemeral: true });
+    if (!channel?.isTextBased()) return interaction.reply({ content: "Choose a text channel for the ticket panel.", flags: MessageFlags.Ephemeral });
 
     const description = [
       "Need help with Wails? Create a private support ticket.",
@@ -420,33 +422,33 @@ class TicketService {
     if (this.config.links.termsUrl) description.push(`[Terms of Service](${this.config.links.termsUrl})`);
     const embed = brandEmbed(createEmbed().setTitle("Wails Support").setDescription(description.join("\n\n")), "Wails • Ticket System");
     await channel.send({ embeds: [embed], components: ticketPanelComponents(), files: [logoAttachment()] });
-    return interaction.reply({ content: `Ticket panel sent to ${channel}.`, ephemeral: true });
+    return interaction.reply({ content: `Ticket panel sent to ${channel}.`, flags: MessageFlags.Ephemeral });
   }
 
   async setupVerifyPanel(interaction, targetChannel) {
     if (!isStaff(interaction.member, this.config)) {
-      return interaction.reply({ content: "You do not have permission to set up verification.", ephemeral: true });
+      return interaction.reply({ content: "You do not have permission to set up verification.", flags: MessageFlags.Ephemeral });
     }
     if (!this.config.discord.verifiedRoleId) {
-      return interaction.reply({ content: "VERIFIED_ROLE_ID must be configured before verification can be set up.", ephemeral: true });
+      return interaction.reply({ content: "VERIFIED_ROLE_ID must be configured before verification can be set up.", flags: MessageFlags.Ephemeral });
     }
 
     const channel = targetChannel || interaction.channel;
-    if (!channel?.isTextBased()) return interaction.reply({ content: "Choose a text channel for the verification panel.", ephemeral: true });
+    if (!channel?.isTextBased()) return interaction.reply({ content: "Choose a text channel for the verification panel.", flags: MessageFlags.Ephemeral });
 
     const embed = brandEmbed(
       createEmbed().setTitle("Verify for Wails").setDescription("Click the button below to verify and access the server."),
       "Wails • Verification",
     );
     await channel.send({ embeds: [embed], components: verifyComponents(), files: [logoAttachment()] });
-    return interaction.reply({ content: `Verification panel sent to ${channel}.`, ephemeral: true });
+    return interaction.reply({ content: `Verification panel sent to ${channel}.`, flags: MessageFlags.Ephemeral });
   }
 
   async verify(interaction) {
     const roleId = this.config.discord.verifiedRoleId;
-    if (!roleId) return interaction.reply({ content: "Verification is not configured yet.", ephemeral: true });
+    if (!roleId) return interaction.reply({ content: "Verification is not configured yet.", flags: MessageFlags.Ephemeral });
 
-    await interaction.deferReply({ ephemeral: true });
+    await interaction.deferReply({ flags: MessageFlags.Ephemeral });
     const rulesCheck = await this.rulesGate.canVerify(interaction.user.id);
     if (!rulesCheck.ok) return interaction.editReply(rulesCheck.message);
 

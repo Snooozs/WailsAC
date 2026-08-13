@@ -6,6 +6,7 @@ const {
   classifyHandoffIntent,
   safeToolReason,
   sanitizeAiResponse,
+  splitDiscordResponse,
 } = require("../src/ai-support-service");
 const { AI_SUPPORT, HUMAN_SUPPORT } = require("../src/ticket-store");
 
@@ -16,6 +17,22 @@ const BOT_ID = "423456789012345678";
 
 function message(content, overrides = {}) {
   const replies = [];
+  const channelMessages = [];
+  const send = async (payload) => {
+    let current = payload;
+    channelMessages.push(current);
+    return {
+      edit: async (next) => {
+        const index = channelMessages.indexOf(current);
+        if (index >= 0) channelMessages[index] = next;
+        current = next;
+      },
+      delete: async () => {
+        const index = channelMessages.indexOf(current);
+        if (index >= 0) channelMessages.splice(index, 1);
+      },
+    };
+  };
   const value = {
     id: "523456789012345678",
     guild: { id: GUILD_ID },
@@ -23,16 +40,32 @@ function message(content, overrides = {}) {
       id: CHANNEL_ID,
       messages: { fetch: async () => new Map([["523456789012345678", value]]) },
       sendTyping: async () => undefined,
+      send,
     },
     author: { id: OWNER_ID, bot: false },
     member: {},
     content,
     createdTimestamp: Date.now(),
     webhookId: null,
-    reply: async (payload) => replies.push(payload),
+    reply: async (payload) => {
+      let current = payload;
+      replies.push(current);
+      return {
+        edit: async (next) => {
+          const index = replies.indexOf(current);
+          if (index >= 0) replies[index] = next;
+          current = next;
+        },
+        delete: async () => {
+          const index = replies.indexOf(current);
+          if (index >= 0) replies.splice(index, 1);
+        },
+      };
+    },
     ...overrides,
   };
   value.replies = replies;
+  value.channelMessages = channelMessages;
   return value;
 }
 
@@ -101,6 +134,14 @@ test("the AI tool accepts only its narrow reason and no injected Discord identif
   );
 });
 
+test("long AI responses are split at readable Discord boundaries instead of sliced mid-sentence", () => {
+  const content = `${"A".repeat(1800)} ${"B".repeat(300)}`;
+  const chunks = splitDiscordResponse(content);
+  assert.equal(chunks.length, 2);
+  assert.ok(chunks.every((chunk) => chunk.length <= 1900));
+  assert.equal(chunks.join(" "), content);
+});
+
 test("human tickets are ignored before context creation or NVIDIA calls", async () => {
   const fixture = service({ mode: HUMAN_SUPPORT });
   const incoming = message("Are you still there?", {
@@ -128,9 +169,41 @@ test("normal owner messages receive one safe NVIDIA response", async () => {
   const incoming = message("My license says invalid. What should I check?");
   await fixture.ai.handleMessage(incoming);
   assert.equal(fixture.nvidiaCalls(), 1);
-  assert.equal(incoming.replies.length, 1);
-  assert.equal(incoming.replies[0].content, "Please share the exact error.");
-  assert.deepEqual(incoming.replies[0].allowedMentions.parse, []);
+  assert.equal(incoming.replies.length, 0);
+  assert.equal(incoming.channelMessages.length, 1);
+  assert.equal(incoming.channelMessages[0].content, "Please share the exact error.");
+  assert.deepEqual(incoming.channelMessages[0].allowedMentions.parse, []);
+});
+
+test("a long answer edits the placeholder and sends the remaining Discord parts", async () => {
+  const fixture = service({ assistant: { content: `${"A".repeat(1800)} ${"B".repeat(300)}` } });
+  const incoming = message("Please explain in detail.");
+  await fixture.ai.handleMessage(incoming);
+  assert.equal(incoming.replies.length, 0);
+  assert.equal(incoming.channelMessages.length, 2);
+  assert.ok(incoming.channelMessages.every((entry) => entry.content.length <= 1900));
+});
+
+test("AI output does not reference the source message after Discord deletes it", async () => {
+  const fixture = service();
+  const incoming = message("This source message may disappear.", {
+    reply: async () => assert.fail("AI support must not create a Discord message_reference"),
+  });
+  await fixture.ai.handleMessage(incoming);
+  assert.equal(incoming.channelMessages.length, 1);
+  assert.equal(incoming.channelMessages[0].content, "Please share the exact error.");
+});
+
+test("messages with an unavailable author are ignored while building AI context", async () => {
+  const fixture = service();
+  const incoming = message("Please help.");
+  incoming.channel.messages.fetch = async () => new Map([
+    ["missing-author", { content: "deleted account", author: null, createdTimestamp: 1 }],
+    [incoming.id, incoming],
+  ]);
+  await fixture.ai.handleMessage(incoming);
+  assert.equal(fixture.nvidiaCalls(), 1);
+  assert.equal(incoming.channelMessages.length, 1);
 });
 
 test("staff and unrelated members do not trigger AI in somebody else's ticket", async () => {

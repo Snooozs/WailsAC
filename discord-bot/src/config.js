@@ -30,6 +30,7 @@ function loadConfig(env = process.env) {
   const rulesChannelId = optional(env.RULES_CHANNEL_ID);
   const nvidiaApiKey = optional(env.NVIDIA_API_KEY);
   const nvidiaBaseUrl = optional(env.NVIDIA_BASE_URL)?.replace(/\/+$/, "") || "https://integrate.api.nvidia.com/v1";
+  const nvidiaMaxTokens = Math.min(16_384, Math.max(512, positiveInteger(env.NVIDIA_MAX_TOKENS, 8_192)));
 
   if ((apiBaseUrl || apiKey || apiSecret) && !(apiBaseUrl && apiKey && apiSecret)) {
     throw new Error("WAILS_API_BASE_URL, WAILS_API_KEY and WAILS_API_SECRET must be configured together.");
@@ -64,9 +65,15 @@ function loadConfig(env = process.env) {
       baseUrl: nvidiaBaseUrl,
       model: optional(env.NVIDIA_MODEL) || "nvidia/nemotron-3-ultra-550b-a55b",
       apiKey: nvidiaApiKey,
-      maxContextMessages: Math.min(30, positiveInteger(env.NVIDIA_CONTEXT_MESSAGES, 16)),
+      maxContextMessages: Math.min(100, positiveInteger(env.NVIDIA_CONTEXT_MESSAGES, 30)),
+      maxTokens: nvidiaMaxTokens,
+      reasoningBudget: Math.min(nvidiaMaxTokens - 256, positiveInteger(env.NVIDIA_REASONING_BUDGET, 2_048)),
+      maxContinuations: 2,
+      maxRetries: Math.min(4, positiveInteger(env.NVIDIA_MAX_RETRIES, 2)),
+      retryBaseMs: Math.min(10_000, Math.max(250, positiveInteger(env.NVIDIA_RETRY_BASE_MS, 1_000))),
+      maxConcurrentRequests: Math.min(10, positiveInteger(env.NVIDIA_MAX_CONCURRENT_REQUESTS, 3)),
       requestsPerMinute: Math.min(30, positiveInteger(env.NVIDIA_REQUESTS_PER_MINUTE, 6)),
-      timeoutMs: Math.min(120_000, positiveInteger(env.NVIDIA_TIMEOUT_MS, 45_000)),
+      timeoutMs: Math.min(300_000, Math.max(60_000, positiveInteger(env.NVIDIA_TIMEOUT_MS, 120_000))),
     },
     rules: {
       channelId: rulesChannelId,

@@ -228,22 +228,24 @@ test("existing close-ticket and verification behavior remains available", async 
   const { service, store } = await fixture(t);
   await addAiTicket(store);
   let deleted = 0;
+  const closeOrder = [];
   const channel = {
     id: CHANNEL_ID,
     name: "ticket-owner-abcde",
     type: ChannelType.GuildText,
-    delete: async () => { deleted += 1; },
+    delete: async () => { closeOrder.push("delete"); deleted += 1; },
   };
   const closeInteraction = {
     channel,
     user: { id: OWNER_ID, tag: "Owner#0001" },
     member: {},
     deferReply: async () => undefined,
-    editReply: async () => undefined,
+    editReply: async () => { closeOrder.push("editReply"); },
     reply: async () => undefined,
   };
   await service.closeTicket(closeInteraction);
   assert.equal(deleted, 1);
+  assert.deepEqual(closeOrder, ["editReply", "delete"]);
   assert.equal(store.get(CHANNEL_ID), null);
 
   let roleAdds = 0;

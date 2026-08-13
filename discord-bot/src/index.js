@@ -1,7 +1,8 @@
 require("dotenv").config();
 
-const { ActivityType, Client, Events, GatewayIntentBits, Partials, REST, Routes } = require("discord.js");
+const { ActivityType, Client, Events, GatewayIntentBits, MessageFlags, Partials, REST, Routes } = require("discord.js");
 const { assertStartupConfig, loadConfig } = require("./config");
+const { discordErrorCode, isStaleDiscordResourceError } = require("./discord-errors");
 const { AiSupportService } = require("./ai-support-service");
 const { createCommands } = require("./commands");
 const { NvidiaClient } = require("./nvidia-client");
@@ -27,7 +28,7 @@ function applyCooldown(interaction, cooldowns) {
   const until = cooldowns.get(key) || 0;
   if (until > now) {
     const seconds = Math.ceil((until - now) / 1000);
-    interaction.reply({ content: `Please wait ${seconds} second(s) before using this command again.`, ephemeral: true }).catch(() => undefined);
+    interaction.reply({ content: `Please wait ${seconds} second(s) before using this command again.`, flags: MessageFlags.Ephemeral }).catch(() => undefined);
     return true;
   }
   cooldowns.set(key, now + 2_000);
@@ -119,8 +120,18 @@ async function main() {
       if (!command) return;
       await command.execute(interaction);
     } catch (error) {
+      if (isStaleDiscordResourceError(error)) {
+        console.warn(JSON.stringify({
+          event: "stale_interaction_response_ignored",
+          timestamp: new Date().toISOString(),
+          code: discordErrorCode(error),
+          command: interaction.isChatInputCommand() ? interaction.commandName : null,
+          customId: interaction.isButton() ? interaction.customId : null,
+        }));
+        return;
+      }
       console.error("Interaction failed:", error instanceof Error ? error.message : error);
-      const payload = { content: "An unexpected error occurred. Please try again later.", ephemeral: true };
+      const payload = { content: "An unexpected error occurred. Please try again later.", flags: MessageFlags.Ephemeral };
       if (interaction.isRepliable()) {
         if (interaction.deferred || interaction.replied) await interaction.followUp(payload).catch(() => undefined);
         else await interaction.reply(payload).catch(() => undefined);

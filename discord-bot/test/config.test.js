@@ -25,8 +25,42 @@ test("AI support requires two distinct categories and a support role", () => {
   assert.equal(config.ai.enabled, true);
   assert.equal(config.ai.baseUrl, "https://integrate.api.nvidia.com/v1");
   assert.equal(config.ai.model, "nvidia/nemotron-3-ultra-550b-a55b");
+  assert.equal(config.ai.maxContextMessages, 30);
+  assert.equal(config.ai.maxTokens, 8_192);
+  assert.equal(config.ai.reasoningBudget, 2_048);
+  assert.equal(config.ai.maxRetries, 2);
+  assert.equal(config.ai.retryBaseMs, 1_000);
+  assert.equal(config.ai.maxConcurrentRequests, 3);
+  assert.equal(config.ai.timeoutMs, 120_000);
   assert.doesNotThrow(() => assertStartupConfig(config));
 
   const missingCategories = loadConfig({ ...BASE_ENV, NVIDIA_API_KEY: "secret", SUPPORT_ROLE_IDS: "423456789012345678" });
   assert.throws(() => assertStartupConfig(missingCategories), /AI_TICKET_CATEGORY_ID/);
+});
+
+test("AI token, context, reasoning, and timeout settings stay within safe bounds", () => {
+  const config = loadConfig({
+    ...BASE_ENV,
+    NVIDIA_API_KEY: "secret",
+    NVIDIA_CONTEXT_MESSAGES: "999",
+    NVIDIA_MAX_TOKENS: "999999",
+    NVIDIA_REASONING_BUDGET: "999999",
+    NVIDIA_MAX_RETRIES: "999",
+    NVIDIA_RETRY_BASE_MS: "999999",
+    NVIDIA_MAX_CONCURRENT_REQUESTS: "999",
+    NVIDIA_TIMEOUT_MS: "999999",
+  });
+
+  assert.equal(config.ai.maxContextMessages, 100);
+  assert.equal(config.ai.maxTokens, 16_384);
+  assert.equal(config.ai.reasoningBudget, 16_128);
+  assert.equal(config.ai.maxRetries, 4);
+  assert.equal(config.ai.retryBaseMs, 10_000);
+  assert.equal(config.ai.maxConcurrentRequests, 10);
+  assert.equal(config.ai.timeoutMs, 300_000);
+});
+
+test("AI timeout cannot be configured below a useful cloud-inference floor", () => {
+  const config = loadConfig({ ...BASE_ENV, NVIDIA_API_KEY: "secret", NVIDIA_TIMEOUT_MS: "1000" });
+  assert.equal(config.ai.timeoutMs, 60_000);
 });

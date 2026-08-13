@@ -1,6 +1,9 @@
 const { AI_SUPPORT, HUMAN_SUPPORT } = require("./ticket-store");
 const { WAILS_SUPPORT_KNOWLEDGE } = require("./support-knowledge");
 
+const DISCORD_RESPONSE_CHARS = 1900;
+const MAX_DISCORD_RESPONSE_PARTS = 4;
+
 const REQUEST_HUMAN_SUPPORT_TOOL = {
   type: "function",
   function: {
@@ -92,8 +95,59 @@ function sanitizeAiResponse(content) {
     .replace(/<@&\d{16,22}>/g, "support team")
     .replace(/<@!?\d{16,22}>/g, "Discord user")
     .replace(/<#\d{16,22}>/g, "Discord channel")
-    .trim()
-    .slice(0, 1900);
+    .trim();
+}
+
+function splitDiscordResponse(content) {
+  const chunks = [];
+  let remaining = content.trim();
+  while (remaining && chunks.length < MAX_DISCORD_RESPONSE_PARTS) {
+    if (remaining.length <= DISCORD_RESPONSE_CHARS) {
+      chunks.push(remaining);
+      remaining = "";
+      break;
+    }
+
+    let splitAt = remaining.lastIndexOf("\n\n", DISCORD_RESPONSE_CHARS);
+    if (splitAt < DISCORD_RESPONSE_CHARS / 2) splitAt = remaining.lastIndexOf("\n", DISCORD_RESPONSE_CHARS);
+    if (splitAt < DISCORD_RESPONSE_CHARS / 2) splitAt = remaining.lastIndexOf(" ", DISCORD_RESPONSE_CHARS);
+    if (splitAt < DISCORD_RESPONSE_CHARS / 2) splitAt = DISCORD_RESPONSE_CHARS;
+    chunks.push(remaining.slice(0, splitAt).trim());
+    remaining = remaining.slice(splitAt).trim();
+  }
+
+  if (remaining && chunks.length) {
+    const last = chunks.length - 1;
+    chunks[last] = `${chunks[last].slice(0, DISCORD_RESPONSE_CHARS - 1).trimEnd()}…`;
+  }
+  return chunks;
+}
+
+async function discardPendingReply(pendingReply) {
+  if (typeof pendingReply?.delete === "function") await pendingReply.delete().catch(() => undefined);
+}
+
+async function sendTicketMessage(message, payload) {
+  if (typeof message.channel?.send !== "function") return null;
+  return message.channel.send(payload).catch(() => null);
+}
+
+async function publishAiResponse(message, pendingReply, content) {
+  const chunks = splitDiscordResponse(content);
+  if (!chunks.length) {
+    await discardPendingReply(pendingReply);
+    return;
+  }
+
+  const payload = (chunk) => ({ content: chunk, allowedMentions: { repliedUser: false, parse: [] } });
+  let edited = false;
+  if (typeof pendingReply?.edit === "function") {
+    edited = await pendingReply.edit(payload(chunks[0])).then(() => true).catch(() => false);
+  }
+  if (!edited) await sendTicketMessage(message, payload(chunks[0]));
+  for (const chunk of chunks.slice(1)) {
+    await sendTicketMessage(message, payload(chunk));
+  }
 }
 
 class AiSupportService {
@@ -132,10 +186,12 @@ class AiSupportService {
     const fetched = await message.channel.messages.fetch({ limit: this.config.ai.maxContextMessages }).catch(() => null);
     const history = fetched ? [...fetched.values()].sort((left, right) => left.createdTimestamp - right.createdTimestamp) : [];
     const messages = [{ role: "system", content: SYSTEM_PROMPT }];
+    const botUserId = this.client.user?.id;
     for (const entry of history) {
-      if (!entry.content?.trim()) continue;
-      if (entry.author.id === ticket.ownerId) messages.push({ role: "user", content: entry.content.slice(0, 4000) });
-      else if (entry.author.id === this.client.user.id && !entry.embeds?.length && !entry.components?.length) {
+      const authorId = entry?.author?.id;
+      if (!authorId || !entry.content?.trim()) continue;
+      if (authorId === ticket.ownerId) messages.push({ role: "user", content: entry.content.slice(0, 4000) });
+      else if (botUserId && authorId === botUserId && !entry.embeds?.length && !entry.components?.length) {
         messages.push({ role: "assistant", content: entry.content.slice(0, 4000) });
       }
     }
@@ -160,9 +216,9 @@ class AiSupportService {
     }
 
     if (!this.allowRequest(message.channel.id, message.author.id)) {
-      await message.reply({
+      await sendTicketMessage(message, {
         content: "You're sending support requests too quickly. Please wait a moment or use **Talk to a human**.",
-        allowedMentions: { repliedUser: false, parse: [] },
+        allowedMentions: { parse: [] },
       });
       return;
     }
@@ -170,6 +226,13 @@ class AiSupportService {
     await message.channel.sendTyping().catch(() => undefined);
     const context = await this.conversation(message, ticket);
     if (!this.ticketService.isAiEnabled(message.channel.id)) return;
+
+    // Do not use Message#reply here. A moderation bot or the user can delete the source message
+    // while NVIDIA is working, which makes Discord reject the message_reference as UNKNOWN_MESSAGE.
+    const pendingReply = await sendTicketMessage(message, {
+      content: "Wails AI is thinking…",
+      allowedMentions: { parse: [] },
+    });
 
     let assistant;
     try {
@@ -183,17 +246,26 @@ class AiSupportService {
         ticketId: message.channel.id,
         userId: message.author.id,
         error: error instanceof Error ? error.message : String(error),
+        code: typeof error?.code === "string" ? error.code : "unknown",
+        attempts: Number.isInteger(error?.attempts) ? error.attempts : 1,
       }));
       if (this.ticketService.isAiEnabled(message.channel.id)) {
-        await message.reply({
+        const failure = {
           content: "AI support is temporarily unavailable. Please try again shortly or use **Talk to a human**.",
-          allowedMentions: { repliedUser: false, parse: [] },
-        }).catch(() => undefined);
+          allowedMentions: { parse: [] },
+        };
+        if (typeof pendingReply?.edit === "function") await pendingReply.edit(failure).catch(() => undefined);
+        else await sendTicketMessage(message, failure);
+      } else {
+        await discardPendingReply(pendingReply);
       }
       return;
     }
 
-    if (!this.ticketService.isAiEnabled(message.channel.id)) return;
+    if (!this.ticketService.isAiEnabled(message.channel.id)) {
+      await discardPendingReply(pendingReply);
+      return;
+    }
     const handoffCall = Array.isArray(assistant.tool_calls)
       ? assistant.tool_calls.find((toolCall) => toolCall?.function?.name === "request_human_support")
       : null;
@@ -209,8 +281,10 @@ class AiSupportService {
           userId: message.author.id,
           tool: "request_human_support",
         }));
+        await discardPendingReply(pendingReply);
         return;
       }
+      await discardPendingReply(pendingReply);
       await this.ticketService.handoffMessageToHuman(message, {
         trigger: reason === "user_requested_human" ? "ai_user_request" : "ai_escalation",
         reason,
@@ -219,13 +293,16 @@ class AiSupportService {
     }
 
     const content = sanitizeAiResponse(assistant.content);
-    if (!content || !this.ticketService.isAiEnabled(message.channel.id)) return;
-    await message.reply({ content, allowedMentions: { repliedUser: false, parse: [] } });
+    if (!content || !this.ticketService.isAiEnabled(message.channel.id)) {
+      await discardPendingReply(pendingReply);
+      return;
+    }
+    await publishAiResponse(message, pendingReply, content);
   }
 
   async handleMessage(message) {
     if (!this.config.ai.enabled || !this.nvidiaClient.configured) return;
-    if (!message.guild || !message.channel || message.author?.bot || message.webhookId) return;
+    if (!message.guild?.id || !message.channel?.id || !message.author?.id || message.author.bot || message.webhookId) return;
     if (typeof message.content !== "string" || !message.content.trim()) return;
     const ticket = this.ticketService.getTicket(message.channel.id);
     if (!ticket || ticket.supportMode !== AI_SUPPORT) return;
@@ -245,6 +322,7 @@ module.exports = {
   AiSupportService,
   REQUEST_HUMAN_SUPPORT_TOOL,
   classifyHandoffIntent,
+  splitDiscordResponse,
   safeToolReason,
   sanitizeAiResponse,
 };

@@ -1,6 +1,7 @@
 const {
   ChannelType,
   EmbedBuilder,
+  MessageFlags,
   SlashCommandBuilder,
 } = require("discord.js");
 const { brandEmbed, createEmbed, logoAttachment } = require("./brand");
@@ -28,7 +29,7 @@ function formatDate(value) {
 
 async function requireStaff(interaction, config) {
   if (isStaff(interaction.member, config)) return true;
-  await interaction.reply({ content: "You do not have permission to use this command.", ephemeral: true });
+  await interaction.reply({ content: "You do not have permission to use this command.", flags: MessageFlags.Ephemeral });
   return false;
 }
 
@@ -73,9 +74,9 @@ function createCommands({ client, config, panelClient, rulesGate, ticketService 
         .addStringOption((option) => option.setName("emoji").setDescription("Required reaction (defaults to ✅)").setMaxLength(64)),
       execute: async (interaction) => {
         if (!isBotOwner(interaction.user, interaction.member, config)) {
-          return interaction.reply({ content: "Only the configured bot owner or a Discord administrator can set the rules gate.", ephemeral: true });
+          return interaction.reply({ content: "Only the configured bot owner or a Discord administrator can set the rules gate.", flags: MessageFlags.Ephemeral });
         }
-        await interaction.deferReply({ ephemeral: true });
+        await interaction.deferReply({ flags: MessageFlags.Ephemeral });
         const rule = await rulesGate.configure(
           interaction.guild,
           interaction.options.getChannel("channel", true),
@@ -112,19 +113,19 @@ function createCommands({ client, config, panelClient, rulesGate, ticketService 
         .addStringOption((option) => option.setName("color").setDescription("Optional six-digit hex color, e.g. E10600").setMaxLength(7)),
       execute: async (interaction) => {
         if (!isBotOwner(interaction.user, interaction.member, config)) {
-          return interaction.reply({ content: "Only the configured bot owner or a Discord administrator can use this command.", ephemeral: true });
+          return interaction.reply({ content: "Only the configured bot owner or a Discord administrator can use this command.", flags: MessageFlags.Ephemeral });
         }
         const colorValue = interaction.options.getString("color");
         const color = parseEmbedColor(colorValue);
         if (colorValue && color === null) {
-          return interaction.reply({ content: "Use a six-digit hex color such as #E10600.", ephemeral: true });
+          return interaction.reply({ content: "Use a six-digit hex color such as #E10600.", flags: MessageFlags.Ephemeral });
         }
         const target = interaction.options.getChannel("channel", true);
         const embed = new EmbedBuilder().setColor(color ?? 0xe10600).setDescription(interaction.options.getString("message", true));
         if (interaction.options.getString("title")) embed.setTitle(interaction.options.getString("title"));
         brandEmbed(embed, `Wails • Sent by ${interaction.user.displayName}`);
         await target.send({ embeds: [embed], files: [logoAttachment()] });
-        return interaction.reply({ content: `Message sent to ${target}.`, ephemeral: true });
+        return interaction.reply({ content: `Message sent to ${target}.`, flags: MessageFlags.Ephemeral });
       },
     },
     {
@@ -198,9 +199,9 @@ function createCommands({ client, config, panelClient, rulesGate, ticketService 
         .addSubcommand((subcommand) => subcommand.setName("api-usage").setDescription("Show API-key quota usage")),
       execute: async (interaction) => {
         if (!(await requireStaff(interaction, config))) return;
-        if (!panelClient.configured) return interaction.reply({ content: panelNotConfiguredMessage(), ephemeral: true });
+        if (!panelClient.configured) return interaction.reply({ content: panelNotConfiguredMessage(), flags: MessageFlags.Ephemeral });
 
-        await interaction.deferReply({ ephemeral: true });
+        await interaction.deferReply({ flags: MessageFlags.Ephemeral });
         const subcommand = interaction.options.getSubcommand();
         if (subcommand === "stats") {
           const stats = await panelClient.stats();
