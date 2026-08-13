@@ -1,6 +1,6 @@
 -- Changed and newly ported detection semantics stay off until they have passed a controlled
 -- FXServer test. Preserve every unrelated customer value while closing only this rollout set.
-UPDATE "License"
+UPDATE "licenses"
 SET "configuration" = "configuration" || '{
   "GiveWeapon": false,
   "InfiniteAmmo": false,
@@ -30,7 +30,7 @@ SET "configuration" = "configuration" || '{
   "AttachedParticle": false
 }'::jsonb;
 
-ALTER TABLE "License"
+ALTER TABLE "licenses"
 ALTER COLUMN "configuration" SET DEFAULT '{
   "Teleport": false,
   "NoClip": true,
