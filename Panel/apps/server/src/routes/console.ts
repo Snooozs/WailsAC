@@ -3,7 +3,7 @@ import { z } from "zod";
 import { getLicenseForOwnerOrPlatformAdmin } from "../lib/license-access.js";
 import { publishDownstreamEventRequired } from "../realtime/hub.js";
 
-export const consoleRouter = Router();
+export const consoleRouter = Router({ caseSensitive: true });
 
 const executeSchema = z.object({ command: z.string().trim().min(1).max(500) });
 

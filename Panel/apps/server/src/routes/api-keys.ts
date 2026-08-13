@@ -5,7 +5,7 @@ import { generateApiKeyPair, hashSecret } from "@wails/crypto";
 import { serializeApiKey } from "../serialize.js";
 import { getOwnedLicense } from "../lib/license-access.js";
 
-export const apiKeysRouter = Router();
+export const apiKeysRouter = Router({ caseSensitive: true });
 const API_KEYS_ENABLED = false;
 
 function disabled(res: import("express").Response) {

@@ -57,6 +57,24 @@ export async function getAccessibleLicenseWhere(
   return temporary ? { OR: [permanent, temporary] } : permanent;
 }
 
+/** Community/customer-only feature gate. Platform staff are allowed for moderation; every other
+ * account needs at least one accessible, unbanned, unexpired license. */
+export async function hasActiveAccessibleLicense(user: LicenseUser): Promise<boolean> {
+  if (user.isAdmin) return true;
+  const accessible = await getPermanentAccessibleLicenseWhere(user);
+  const license = await db.license.findFirst({
+    where: {
+      AND: [
+        accessible,
+        { isBanned: false },
+        { OR: [{ expiresAt: null }, { expiresAt: { gt: new Date() } }] },
+      ],
+    },
+    select: { id: true },
+  });
+  return license !== null;
+}
+
 /** Returns a license only when it is in the requesting user's regular dashboard scope. */
 export async function getOwnedLicense(licenseId: string, user: NonNullable<Request["user"]>) {
   return db.license.findFirst({

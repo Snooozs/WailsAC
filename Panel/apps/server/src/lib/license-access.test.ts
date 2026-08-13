@@ -17,6 +17,7 @@ import {
   getLicenseForPermission,
   getOwnedLicense,
   getRealtimeLicenseAccess,
+  hasActiveAccessibleLicense,
 } from "./license-access.js";
 
 const member = {
@@ -158,6 +159,32 @@ describe("realtime license access snapshots", () => {
   it("fails closed for a banned account before resolving license access", async () => {
     dbMock.user.findUnique.mockResolvedValue({ isAdmin: false, isBanned: true });
     await expect(getRealtimeLicenseAccess("license-1", member)).resolves.toBeNull();
+    expect(dbMock.license.findFirst).not.toHaveBeenCalled();
+  });
+
+  it("requires an active accessible license for customer-only features", async () => {
+    dbMock.license.findFirst.mockResolvedValue({ id: "license-1" });
+    await expect(hasActiveAccessibleLicense(member)).resolves.toBe(true);
+    expect(dbMock.license.findFirst).toHaveBeenCalledWith({
+      where: {
+        AND: [
+          {
+            OR: [
+              { ownerId: "member-1" },
+              { members: { some: { userId: "member-1" } } },
+            ],
+          },
+          { isBanned: false },
+          { OR: [{ expiresAt: null }, { expiresAt: { gt: expect.any(Date) } }] },
+        ],
+      },
+      select: { id: true },
+    });
+  });
+
+  it("allows platform staff to moderate customer-only features without enumerating licenses", async () => {
+    await expect(hasActiveAccessibleLicense({ id: "admin-1", isAdmin: true }))
+      .resolves.toBe(true);
     expect(dbMock.license.findFirst).not.toHaveBeenCalled();
   });
 });

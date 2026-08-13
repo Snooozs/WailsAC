@@ -11,7 +11,7 @@ import {
 import { generateTurnCredentials } from "../lib/turn-credentials.js";
 import { publishDownstreamEventRequired } from "../realtime/hub.js";
 
-export const webrtcRouter = Router();
+export const webrtcRouter = Router({ caseSensitive: true });
 const webrtcState = new Redis(process.env.REDIS_URL ?? "redis://localhost:56379");
 const STREAM_TARGET_TTL_SECONDS = 3_600;
 const streamIdSchema = z.string().uuid();

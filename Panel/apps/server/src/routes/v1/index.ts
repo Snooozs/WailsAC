@@ -4,7 +4,7 @@ import { db } from "@wails/database";
 import type { GlobalStats } from "@wails/types";
 import { serializeBan } from "../../serialize.js";
 
-export const v1Router = Router();
+export const v1Router = Router({ caseSensitive: true });
 
 // req.apiKey is attached by apiAuthMiddleware (mounted ahead of this router in index.ts) — every
 // route below can assume it's present.

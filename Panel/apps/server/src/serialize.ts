@@ -38,6 +38,7 @@ import type {
   InstallerSecurityCoverage,
 } from "@wails/types";
 import { computeDailyLimit } from "./lib/api-key-limits.js";
+import { neutralizeHtmlMarkup } from "./lib/plain-text.js";
 
 export function serializeLicense(
   license: DbLicense,
@@ -173,7 +174,7 @@ export function serializeTicket(
 ): Ticket {
   return {
     id: ticket.id,
-    title: ticket.title,
+    title: neutralizeHtmlMarkup(ticket.title),
     status: ticket.status,
     authorName: ticket.author.username,
     createdAt: ticket.createdAt.toISOString(),
@@ -193,19 +194,25 @@ export function serializeTicketMessage(
     // fallback, not the other participant's external account identifier.
     authorImage: null,
     isStaff: message.isStaff,
-    content: message.content,
+    content: neutralizeHtmlMarkup(message.content),
     createdAt: message.createdAt.toISOString(),
   };
 }
 
 export function serializeTicketTranscript(transcript: DbTicketTranscript): TicketTranscript {
+  const messages = Array.isArray(transcript.messages)
+    ? (transcript.messages as TicketTranscript["messages"]).map((message) => ({
+        ...message,
+        content: neutralizeHtmlMarkup(message.content),
+      }))
+    : [];
   return {
     id: transcript.id,
     originalTicketId: transcript.originalTicketId,
-    title: transcript.title,
+    title: neutralizeHtmlMarkup(transcript.title),
     authorName: transcript.authorName,
     status: transcript.status,
-    messages: transcript.messages as TicketTranscript["messages"],
+    messages,
     deletedByName: transcript.deletedByName,
     deletedAt: transcript.deletedAt.toISOString(),
     ticketCreatedAt: transcript.ticketCreatedAt.toISOString(),
@@ -220,12 +227,14 @@ export function serializeChatMessage(
   return {
     id: message.id,
     authorId: options.includeModerationFields ? message.authorId : null,
-    authorName: message.author.username,
+    authorName: !options.includeModerationFields && message.isStaff
+      ? "Wails Staff"
+      : message.author.username,
     // Discord CDN avatar URLs contain the user's Discord ID in the path. Community chat exposes
     // neither that URL nor the internal author id to ordinary users.
     authorImage: null,
     isStaff: message.isStaff,
-    content: message.content,
+    content: neutralizeHtmlMarkup(message.content),
     createdAt: message.createdAt.toISOString(),
   };
 }

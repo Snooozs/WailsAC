@@ -22,6 +22,21 @@ describe("public author serialization", () => {
     expect(JSON.stringify(result)).not.toContain("1263091979307454496");
   });
 
+  it("aliases staff identities and neutralizes legacy stored markup for normal chat users", () => {
+    const result = serializeChatMessage({
+      id: "message-2",
+      authorId: "staff-1",
+      author: { ...author, id: "staff-1", username: "private-staff-handle" },
+      isStaff: true,
+      content: '<img src=x onerror="alert(1)">',
+      createdAt: new Date("2026-08-01T00:00:00.000Z"),
+    } as never);
+    expect(result.authorName).toBe("Wails Staff");
+    expect(result.content).not.toContain("<");
+    expect(result.content).not.toContain(">");
+    expect(result.content).toContain("＜img");
+  });
+
   it("keeps the internal id only for the moderation view", () => {
     const result = serializeChatMessage({
       id: "message-1",

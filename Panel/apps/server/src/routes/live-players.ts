@@ -11,7 +11,7 @@ import { publishDownstreamEventRequired } from "../realtime/hub.js";
 const REDIS_URL = process.env.REDIS_URL ?? "redis://localhost:56379";
 const redis = new Redis(REDIS_URL);
 
-export const livePlayersRouter = Router();
+export const livePlayersRouter = Router({ caseSensitive: true });
 
 /** Same key convention as apps/ingress-api/src/handlers.ts's livePlayersKey() — kept as a
  *  literal template here rather than a shared import since the two apps don't share runtime

@@ -3,7 +3,7 @@ import { z } from "zod";
 import { db } from "@wails/database";
 import { getPermanentAccessibleLicenseWhere } from "../lib/license-access.js";
 
-export const adminAccessRouter = Router();
+export const adminAccessRouter = Router({ caseSensitive: true });
 
 const grantSchema = z.object({
   minutes: z.union([z.literal(15), z.literal(30), z.literal(60)]),

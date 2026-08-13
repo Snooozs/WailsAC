@@ -2,7 +2,8 @@ import type { Server } from "node:http";
 import express from "express";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-const { dbMock } = vi.hoisted(() => ({
+const { dbMock, hasActiveAccessibleLicenseMock } = vi.hoisted(() => ({
+  hasActiveAccessibleLicenseMock: vi.fn(),
   dbMock: {
     license: { findFirst: vi.fn() },
     version: { findMany: vi.fn() },
@@ -11,6 +12,9 @@ const { dbMock } = vi.hoisted(() => ({
 }));
 
 vi.mock("@wails/database", () => ({ db: dbMock }));
+vi.mock("../lib/license-access.js", () => ({
+  hasActiveAccessibleLicense: hasActiveAccessibleLicenseMock,
+}));
 
 import { versionsRouter } from "./versions.js";
 
@@ -41,10 +45,20 @@ describe("resource download entitlement", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     dbMock.license.findFirst.mockResolvedValue(null);
+    hasActiveAccessibleLicenseMock.mockResolvedValue(true);
     dbMock.version.findMany.mockResolvedValue([{ id: "version-1", version: "0.2.21" }]);
     dbMock.versionBundle.findUnique.mockResolvedValue({
       files: [{ path: "fxmanifest.lua", contentBase64: Buffer.from("version '0.2.21'").toString("base64") }],
     });
+  });
+
+  it("does not disclose release history to an account without an active accessible license", async () => {
+    hasActiveAccessibleLicenseMock.mockResolvedValue(false);
+    const response = await fetch(`${await startServer()}/versions`);
+    expect(response.status).toBe(403);
+    expect(response.headers.get("cache-control")).toBe("private, no-store");
+    await expect(response.json()).resolves.toEqual({ error: "active_license_required" });
+    expect(dbMock.version.findMany).not.toHaveBeenCalled();
   });
 
   it("denies an authenticated account without an active owned license", async () => {

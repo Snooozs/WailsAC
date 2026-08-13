@@ -3,7 +3,7 @@ import { db } from "@wails/database";
 import { decryptDevLogBatch, isDevLogDecryptionConfigured, type DevLogEntry } from "../lib/devlog-crypto.js";
 import { getOwnedLicense } from "../lib/license-access.js";
 
-export const devlogsRouter = Router();
+export const devlogsRouter = Router({ caseSensitive: true });
 
 type AggregatedDevLogEntry = {
   id: string;

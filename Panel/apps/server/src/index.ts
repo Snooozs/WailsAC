@@ -7,6 +7,11 @@ import { auth } from "./auth.js";
 import { requireAdmin, requireAuth } from "./middleware/require-auth.js";
 import { requireTrustedOrigin } from "./middleware/require-trusted-origin.js";
 import { securityHeaders } from "./middleware/security-headers.js";
+import { requireCanonicalApiPath } from "./middleware/canonical-api-path.js";
+import {
+  parseTrustedProxySubnets,
+  stripUntrustedForwardingHeaders,
+} from "./middleware/trusted-proxy.js";
 import { apiAuthMiddleware } from "./middleware/api-auth.middleware.js";
 import { attachRealtimeHub } from "./realtime/hub.js";
 import { discordAuditMiddleware } from "./lib/discord-webhooks.js";
@@ -35,17 +40,17 @@ import { redeemRouter } from "./routes/redeem.js";
 import { paymentsRouter, handleHeleketWebhook } from "./routes/payments.js";
 
 const PORT = Number(process.env.PORT ?? 3001);
-const TRUSTED_PROXY_SUBNET = process.env.TRUSTED_PROXY_SUBNET;
+const trustedProxySubnets = parseTrustedProxySubnets(process.env.TRUSTED_PROXY_SUBNET);
 
 const app = express();
 app.disable("x-powered-by");
+app.set("case sensitive routing", true);
 app.use(securityHeaders);
-
-if (TRUSTED_PROXY_SUBNET) {
-  app.set("trust proxy", TRUSTED_PROXY_SUBNET);
-}
+app.set("trust proxy", trustedProxySubnets.length > 0 ? trustedProxySubnets : false);
 
 app.use(cors({ origin: getTrustedWebOrigins(), credentials: true, maxAge: 600 }));
+app.use(stripUntrustedForwardingHeaders(app.get("trust proxy fn") as ((address: string, hop: number) => boolean) | undefined));
+app.use(requireCanonicalApiPath);
 
 // better-auth needs the raw (un-parsed) request body — mount before express.json().
 app.all("/api/auth/*splat", toNodeHandler(auth));

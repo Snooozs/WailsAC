@@ -4,8 +4,17 @@ import { db } from "@wails/database";
 import { serializeChatMessage } from "../serialize.js";
 import { createRateLimiter } from "../lib/rate-limit.js";
 import { enqueueGlobalDiscordLog } from "../lib/discord-webhooks.js";
+import { hasActiveAccessibleLicense } from "../lib/license-access.js";
+import { containsNoHtmlMarkup } from "../lib/plain-text.js";
 
-export const chatRouter = Router();
+export const chatRouter = Router({ caseSensitive: true });
+
+chatRouter.use("/chat", async (req, res, next) => {
+  if (!(await hasActiveAccessibleLicense(req.user!))) {
+    return res.status(403).json({ error: "active_license_required" });
+  }
+  next();
+});
 
 chatRouter.get("/chat/messages", async (req, res) => {
   const messages = await db.chatMessage.findMany({
@@ -46,7 +55,11 @@ function violatesAutomod(content: string): boolean {
   return wordPattern.test(content);
 }
 
-const sendSchema = z.object({ content: z.string().min(1).max(1000) });
+export const chatMessageSchema = z.object({
+  content: z.string().trim().min(1).max(1000).refine(containsNoHtmlMarkup, {
+    message: "html_not_allowed",
+  }),
+}).strict();
 
 chatRouter.post("/chat/messages", async (req, res) => {
   const user = await db.user.findUnique({ where: { id: req.user!.id }, select: { chatMutedUntil: true } });
@@ -54,7 +67,7 @@ chatRouter.post("/chat/messages", async (req, res) => {
     return res.status(403).json({ error: "muted", mutedUntil: user.chatMutedUntil.toISOString() });
   }
 
-  const parsed = sendSchema.safeParse(req.body);
+  const parsed = chatMessageSchema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: "invalid_body" });
 
   // Rate-limit before running automod: the flood limiter is a cheap Map lookup, while automod

@@ -4,8 +4,9 @@ import { db } from "@wails/database";
 import { compareWailsVersions, latestWailsVersion, type UpdateBundleFile } from "@wails/types";
 import { serializeVersion } from "../serialize.js";
 import { createRateLimiter } from "../lib/rate-limit.js";
+import { hasActiveAccessibleLicense } from "../lib/license-access.js";
 
-export const versionsRouter = Router();
+export const versionsRouter = Router({ caseSensitive: true });
 const MAX_DOWNLOAD_FILES = 250;
 const MAX_DOWNLOAD_BYTES = 100 * 1024 * 1024;
 const DOWNLOAD_LIMIT = 5;
@@ -33,7 +34,11 @@ export async function hasResourceDownloadEntitlement(user: { id: string; isAdmin
   return license !== null;
 }
 
-versionsRouter.get("/versions", async (_req, res) => {
+versionsRouter.get("/versions", async (req, res) => {
+  if (!(await hasActiveAccessibleLicense(req.user!))) {
+    res.setHeader("Cache-Control", "private, no-store");
+    return res.status(403).json({ error: "active_license_required" });
+  }
   const versions = await db.version.findMany({
     where: { bundle: { isNot: null } },
     include: { bundle: { select: { id: true } } },

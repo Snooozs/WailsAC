@@ -1,17 +1,35 @@
 import { betterAuth } from "better-auth";
-import { APIError } from "better-auth/api";
+import { APIError, createAuthMiddleware } from "better-auth/api";
 import { prismaAdapter } from "better-auth/adapters/prisma";
 import { twoFactor } from "better-auth/plugins";
 import { db } from "@wails/database";
 import { getTrustedWebOrigins } from "./lib/trusted-origins.js";
+import { parseTrustedProxySubnets } from "./middleware/trusted-proxy.js";
 
 const trustedOrigins = getTrustedWebOrigins();
 const discordClientId = process.env.DISCORD_CLIENT_ID;
 const discordClientSecret = process.env.DISCORD_CLIENT_SECRET;
-const trustedProxies = (process.env.TRUSTED_PROXY_SUBNET ?? "")
-  .split(",")
-  .map((value) => value.trim())
-  .filter(Boolean);
+const trustedProxies = parseTrustedProxySubnets(process.env.TRUSTED_PROXY_SUBNET);
+
+type BrowserSession = Record<string, unknown>;
+
+/** A Better Auth session token is a bearer credential and must stay confined to its HttpOnly
+ * cookie. Browser responses only need non-sensitive metadata. */
+export function redactBrowserSession(session: BrowserSession): BrowserSession {
+  const safe: BrowserSession = {};
+  for (const key of ["id", "expiresAt", "createdAt", "updatedAt"]) {
+    if (session[key] !== undefined) safe[key] = session[key];
+  }
+  return safe;
+}
+
+async function returnedJson(value: unknown): Promise<unknown> {
+  if (value instanceof Response) {
+    if (value.status !== 200) return null;
+    return value.clone().json().catch(() => null);
+  }
+  return value;
+}
 
 export const privilegedUserAdditionalFields = {
   isAdmin: { type: "boolean", required: false, defaultValue: false, input: false },
@@ -55,6 +73,36 @@ export const auth = betterAuth({
     },
   } : undefined,
   plugins: [twoFactor()],
+  hooks: {
+    after: createAuthMiddleware(async (ctx) => {
+      if (ctx.path !== "/get-session" && ctx.path !== "/list-sessions") return;
+      const returned = await returnedJson(ctx.context.returned);
+      if (ctx.path === "/get-session") {
+        if (!returned || typeof returned !== "object" || Array.isArray(returned)) return;
+        const sessionResponse = returned as { session?: unknown; user?: unknown };
+        if (!sessionResponse.session || typeof sessionResponse.session !== "object") return;
+        return ctx.json({
+          ...sessionResponse,
+          session: redactBrowserSession(sessionResponse.session as BrowserSession),
+        });
+      }
+      if (!Array.isArray(returned)) return;
+      return ctx.json(returned.map((session) =>
+        session && typeof session === "object"
+          ? redactBrowserSession(session as BrowserSession)
+          : {}
+      ));
+    }),
+  },
+  rateLimit: {
+    enabled: true,
+    window: 60,
+    max: 120,
+    customRules: {
+      "/sign-in/social": { window: 60, max: 10 },
+      "/list-sessions": { window: 60, max: 20 },
+    },
+  },
   databaseHooks: {
     user: {
       update: {
@@ -89,7 +137,11 @@ export const auth = betterAuth({
   },
   advanced: {
     crossSubDomainCookies: { enabled: false },
-    ...(trustedProxies.length > 0 ? { ipAddress: { trustedProxies } } : {}),
+    useSecureCookies: process.env.NODE_ENV === "production",
+    ipAddress: {
+      ipAddressHeaders: ["x-forwarded-for"],
+      ...(trustedProxies.length > 0 ? { trustedProxies } : {}),
+    },
   },
 });
 

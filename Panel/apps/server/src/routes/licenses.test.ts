@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { defaultLegacyDetectionPolicy } from "@wails/types";
 
 const {
+  getAccessibleLicenseWhereMock,
   getLicenseForPermissionMock,
   getLicenseForOwnerOrPlatformAdminMock,
   updateLicenseWithPolicyRevisionMock,
@@ -11,13 +12,14 @@ const {
   publishDownstreamEventRequiredMock,
   dbMock,
 } = vi.hoisted(() => ({
+  getAccessibleLicenseWhereMock: vi.fn(),
   getLicenseForPermissionMock: vi.fn(),
   getLicenseForOwnerOrPlatformAdminMock: vi.fn(),
   updateLicenseWithPolicyRevisionMock: vi.fn(),
   publishLicensePolicySnapshotMock: vi.fn(),
   publishDownstreamEventRequiredMock: vi.fn(),
   dbMock: {
-    license: { findUnique: vi.fn(), update: vi.fn() },
+    license: { findMany: vi.fn(), findUnique: vi.fn(), update: vi.fn() },
     serverInfo: { findUnique: vi.fn() },
   },
 }));
@@ -29,7 +31,7 @@ vi.mock("@wails/database", () => ({
   },
 }));
 vi.mock("../lib/license-access.js", () => ({
-  getAccessibleLicenseWhere: vi.fn(),
+  getAccessibleLicenseWhere: getAccessibleLicenseWhereMock,
   getOwnedLicense: vi.fn(),
   getLicenseForPermission: getLicenseForPermissionMock,
   getLicenseForOwnerOrPlatformAdmin: getLicenseForOwnerOrPlatformAdminMock,
@@ -93,6 +95,7 @@ describe("license settings authorization", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     dbMock.license.findUnique.mockResolvedValue(null);
+    dbMock.license.findMany.mockResolvedValue([]);
     dbMock.license.update.mockImplementation(async ({ data }: { data: Record<string, unknown> }) =>
       serializedLicense(data)
     );
@@ -104,6 +107,59 @@ describe("license settings authorization", () => {
     });
     // The caller is an invited CONFIGURATION member, not the license owner.
     getLicenseForOwnerOrPlatformAdminMock.mockResolvedValue(null);
+    getAccessibleLicenseWhereMock.mockResolvedValue({
+      OR: [
+        { ownerId: "member-1" },
+        { members: { some: { userId: "member-1" } } },
+      ],
+    });
+  });
+
+  it("keeps the tenant scope when a license search is supplied", async () => {
+    const accessScope = {
+      OR: [
+        { ownerId: "member-1" },
+        { members: { some: { userId: "member-1" } } },
+      ],
+    };
+    getAccessibleLicenseWhereMock.mockResolvedValue(accessScope);
+
+    const app = express();
+    app.use((req, _res, next) => {
+      req.user = {
+        id: "member-1",
+        username: "member",
+        email: "member@example.test",
+        isAdmin: false,
+      };
+      next();
+    });
+    app.use(licensesRouter);
+    await new Promise<void>((resolve, reject) => {
+      httpServer = app.listen(0, "127.0.0.1", (error?: Error) => {
+        if (error) reject(error);
+        else resolve();
+      });
+    });
+    const address = httpServer!.address();
+    if (!address || typeof address === "string") throw new Error("missing_test_address");
+
+    const response = await fetch(
+      `http://127.0.0.1:${address.port}/licenses?search=%25`
+    );
+
+    expect(response.status).toBe(200);
+    expect(dbMock.license.findMany).toHaveBeenCalledWith({
+      where: {
+        AND: [
+          accessScope,
+          { serverName: { contains: "%", mode: "insensitive" } },
+        ],
+      },
+      orderBy: { createdAt: "desc" },
+    });
+    expect(JSON.stringify(dbMock.license.findMany.mock.calls[0]?.[0]))
+      .not.toContain("licenseKey");
   });
 
   it("rejects malformed IPv6 instead of accepting colon-only strings", async () => {

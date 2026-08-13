@@ -3,7 +3,7 @@ import { db } from "@wails/database";
 import type { GlobalStats } from "@wails/types";
 import { getAccessibleLicenseWhere } from "../lib/license-access.js";
 
-export const statsRouter = Router();
+export const statsRouter = Router({ caseSensitive: true });
 
 statsRouter.get("/stats/global", async (req, res) => {
   // This normal dashboard endpoint stays scoped even for staff accounts. Dedicated /admin

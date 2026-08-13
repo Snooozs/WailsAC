@@ -5,7 +5,7 @@ import { getLicenseForOwnerOrPlatformAdmin } from "../lib/license-access.js";
 import { isDiscordConfigured, lookupDiscordUser } from "../lib/discord.js";
 import { serializeMember } from "../serialize.js";
 
-export const membersRouter = Router();
+export const membersRouter = Router({ caseSensitive: true });
 
 const DISCORD_ID_REGEX = /^\d{15,21}$/;
 // Member permissions are deliberately dashboard-only. Neither an individual permission nor ALL

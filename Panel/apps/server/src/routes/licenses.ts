@@ -37,18 +37,24 @@ import {
 import { publishDownstreamEventRequired } from "../realtime/hub.js";
 import { serializeLicense, serializeServerInfo, serializeServerMetric } from "../serialize.js";
 
-export const licensesRouter = Router();
+export const licensesRouter = Router({ caseSensitive: true });
 
 licensesRouter.get("/licenses", async (req, res) => {
   const search = typeof req.query.search === "string" ? req.query.search.trim() : "";
   const baseWhere = await getAccessibleLicenseWhere(req.user!);
   const licenses = await db.license.findMany({
-    where: {
-      ...baseWhere,
-      ...(search
-        ? { OR: [{ serverName: { contains: search, mode: "insensitive" as const } }, { licenseKey: { contains: search, mode: "insensitive" as const } }] }
-        : {}),
-    },
+    // `baseWhere` itself contains an OR (owner/member/temporary staff access). Spreading a
+    // search OR beside it used to overwrite that authorization OR completely, turning the
+    // search parameter into a cross-tenant IDOR. Keep authorization and search as independent
+    // AND operands so no filter supplied by the caller can replace the tenant boundary.
+    where: search
+      ? {
+          AND: [
+            baseWhere,
+            { serverName: { contains: search, mode: "insensitive" as const } },
+          ],
+        }
+      : baseWhere,
     orderBy: { createdAt: "desc" },
   });
   res.json(licenses.map((license) => serializeLicense(license)));

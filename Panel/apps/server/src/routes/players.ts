@@ -3,7 +3,7 @@ import { db } from "@wails/database";
 import { getLicenseForPermission } from "../lib/license-access.js";
 import { serializePlayer } from "../serialize.js";
 
-export const playersRouter = Router();
+export const playersRouter = Router({ caseSensitive: true });
 
 playersRouter.get("/licenses/:id/players", async (req, res) => {
   const license = await getLicenseForPermission(req.params.id, req.user!, "PLAYERS_LOOKUP");

@@ -1,5 +1,15 @@
 /dist
 /node_modules
+
+# Local SSH/deployment credentials must never enter Git.
+/ssh/
+/.ssh/
+**/*.ppk
+**/id_dsa
+**/id_ecdsa
+**/id_ed25519
+**/id_rsa
+
 /Wails/stuff/server/.offline-ban-spool.json
 /Wails/stuff/server/.offline-ban-spool.a.json
 /Wails/stuff/server/.offline-ban-spool.b.json

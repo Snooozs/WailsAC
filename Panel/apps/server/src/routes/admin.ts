@@ -35,7 +35,7 @@ import {
   resolveLivePlayerTarget,
 } from "../lib/live-player-target.js";
 
-export const adminRouter = Router();
+export const adminRouter = Router({ caseSensitive: true });
 
 adminRouter.get("/admin/system-metrics", async (_req, res) => {
   res.json(await getSystemMetrics());

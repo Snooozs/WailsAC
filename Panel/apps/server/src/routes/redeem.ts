@@ -5,7 +5,7 @@ import { generateLicenseKey } from "@wails/crypto";
 import { defaultLicenseConfiguration, defaultLicenseSettings } from "../lib/license-configuration.js";
 import { serializeLicense } from "../serialize.js";
 
-export const redeemRouter = Router();
+export const redeemRouter = Router({ caseSensitive: true });
 
 const DEFAULT_DURATION_DAYS = 365;
 

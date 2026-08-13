@@ -15,7 +15,7 @@ import {
 } from "../lib/plans.js";
 import { createHeleketInvoice, isHeleketConfigured, verifyHeleketSignature, HELEKET_ALLOWED_IP, HELEKET_CURRENCIES } from "../lib/heleket.js";
 
-export const paymentsRouter = Router();
+export const paymentsRouter = Router({ caseSensitive: true });
 
 paymentsRouter.get("/payments/plans", (_req, res) => {
   res.json({

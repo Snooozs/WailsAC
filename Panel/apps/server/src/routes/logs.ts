@@ -3,7 +3,7 @@ import { db } from "@wails/database";
 import { getLicenseForPermission, isLicenseAdminTier } from "../lib/license-access.js";
 import { serializeLog } from "../serialize.js";
 
-export const logsRouter = Router();
+export const logsRouter = Router({ caseSensitive: true });
 
 const VALID_SEVERITIES = new Set(["info", "warning", "detection", "critical"]);
 

@@ -4,8 +4,9 @@ import { db } from "@wails/database";
 import { serializeTicket, serializeTicketMessage, serializeTicketTranscript } from "../serialize.js";
 import { archiveAndDeleteTicket } from "../lib/ticket-transcript.js";
 import { enqueueGlobalDiscordLog, ticketPanelUrl } from "../lib/discord-webhooks.js";
+import { containsNoHtmlMarkup } from "../lib/plain-text.js";
 
-export const ticketsRouter = Router();
+export const ticketsRouter = Router({ caseSensitive: true });
 
 const ticketInclude = {
   author: true,
@@ -68,10 +69,14 @@ ticketsRouter.get("/ticket-transcripts/:id", async (req, res) => {
   res.json(serializeTicketTranscript(transcript));
 });
 
-const createTicketSchema = z.object({
-  title: z.string().trim().min(3).max(120),
-  content: z.string().trim().min(1).max(4000),
-});
+export const createTicketSchema = z.object({
+  title: z.string().trim().min(3).max(120).refine(containsNoHtmlMarkup, {
+    message: "html_not_allowed",
+  }),
+  content: z.string().trim().min(1).max(4000).refine(containsNoHtmlMarkup, {
+    message: "html_not_allowed",
+  }),
+}).strict();
 
 ticketsRouter.post("/tickets", async (req, res) => {
   const parsed = createTicketSchema.safeParse(req.body);
@@ -108,14 +113,18 @@ ticketsRouter.post("/tickets", async (req, res) => {
   res.status(201).json(serializeTicket(ticket));
 });
 
-const replySchema = z.object({ content: z.string().min(1).max(4000) });
+export const ticketReplySchema = z.object({
+  content: z.string().trim().min(1).max(4000).refine(containsNoHtmlMarkup, {
+    message: "html_not_allowed",
+  }),
+}).strict();
 
 ticketsRouter.post("/tickets/:id/messages", async (req, res) => {
   const ticket = await db.ticket.findUnique({ where: { id: req.params.id } });
   if (!ticket) return res.status(404).json({ error: "not_found" });
   if (!req.user!.isAdmin && ticket.authorId !== req.user!.id) return res.status(404).json({ error: "not_found" });
 
-  const parsed = replySchema.safeParse(req.body);
+  const parsed = ticketReplySchema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: "invalid_body" });
 
   // A staff reply on a fresh ticket counts as picking it up — matches common support-tool

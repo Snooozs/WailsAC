@@ -4,6 +4,7 @@ import {
   auth,
   discordUsername,
   privilegedUserAdditionalFields,
+  redactBrowserSession,
   stripPrivilegedAuthUserUpdate,
 } from "./auth.js";
 
@@ -50,5 +51,27 @@ describe("Better Auth privileged user fields", () => {
   it("uses the Discord handle without appending numeric account data", () => {
     expect(discordUsername({ username: "Snoozs_" })).toBe("snoozs_");
     expect(discordUsername({ username: "name.with.dots" })).toBe("name.with.dots");
+  });
+
+  it("never serializes bearer tokens or user linkage in browser session metadata", () => {
+    expect(redactBrowserSession({
+      id: "session-id",
+      token: "raw-bearer-token",
+      userId: "user-1",
+      ipAddress: "203.0.113.1",
+      userAgent: "browser",
+      expiresAt: "2026-09-01T00:00:00.000Z",
+      createdAt: "2026-08-01T00:00:00.000Z",
+      updatedAt: "2026-08-02T00:00:00.000Z",
+    })).toEqual({
+      id: "session-id",
+      expiresAt: "2026-09-01T00:00:00.000Z",
+      createdAt: "2026-08-01T00:00:00.000Z",
+      updatedAt: "2026-08-02T00:00:00.000Z",
+    });
+  });
+
+  it("keeps Better Auth rate limiting enabled independent of NODE_ENV", () => {
+    expect(auth.options.rateLimit?.enabled).toBe(true);
   });
 });

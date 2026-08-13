@@ -7,7 +7,7 @@ import { publishLicenseEvent } from "../realtime/hub.js";
 import { getInternalEvidenceToken } from "@wails/crypto";
 import { EVIDENCE_CAPTURE_ID_REGEX } from "@wails/types";
 
-export const bansRouter = Router();
+export const bansRouter = Router({ caseSensitive: true });
 
 // MANAGE_BANS gates viewing too, not just creating/deleting - matches the old project's
 // getBans.ts, which required the same permission (a member without it sees nothing here).

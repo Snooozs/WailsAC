@@ -4,7 +4,7 @@ import { getInternalEvidenceToken } from "@wails/crypto";
 import { EVIDENCE_CAPTURE_ID_REGEX, EVIDENCE_FILE_NAMES } from "@wails/types";
 import { getLicenseForPermission, isLicenseAdminTier } from "../lib/license-access.js";
 
-export const evidenceRouter = Router();
+export const evidenceRouter = Router({ caseSensitive: true });
 
 const captureIdSchema = z.string().regex(EVIDENCE_CAPTURE_ID_REGEX);
 const fileNameSchema = z.enum(EVIDENCE_FILE_NAMES);
