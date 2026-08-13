@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 const { dbMock, hasActiveAccessibleLicenseMock, enqueueGlobalDiscordLogMock } = vi.hoisted(() => ({
   dbMock: {
     chatMessage: {
+      findMany: vi.fn(),
       findUnique: vi.fn(),
       delete: vi.fn(),
     },
@@ -56,7 +57,7 @@ async function startServer(user: { id: string; isAdmin: boolean }): Promise<stri
 const message = {
   id: "message-1",
   authorId: "owner-1",
-  author: { id: "owner-1", username: "owner" },
+  author: { id: "owner-1", username: "owner", image: null },
   isStaff: false,
   content: "hello",
   createdAt: new Date("2026-08-01T00:00:00Z"),
@@ -96,5 +97,31 @@ describe("community chat message deletion", () => {
 
     expect(response.status).toBe(204);
     expect(dbMock.chatMessage.delete).toHaveBeenCalledWith({ where: { id: "message-1" } });
+  });
+});
+
+describe("community chat message listing", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    hasActiveAccessibleLicenseMock.mockResolvedValue(true);
+  });
+
+  it("loads the latest 100 messages and returns them in chronological order", async () => {
+    const newer = { ...message, id: "message-2", createdAt: new Date("2026-08-02T00:00:00Z") };
+    const older = { ...message, id: "message-1", createdAt: new Date("2026-08-01T00:00:00Z") };
+    dbMock.chatMessage.findMany.mockResolvedValue([newer, older]);
+
+    const response = await fetch(`${await startServer({ id: "owner-1", isAdmin: false })}/chat/messages`);
+
+    expect(response.status).toBe(200);
+    await expect(response.json()).resolves.toMatchObject([
+      { id: "message-1", canDelete: true },
+      { id: "message-2", canDelete: true },
+    ]);
+    expect(dbMock.chatMessage.findMany).toHaveBeenCalledWith({
+      include: { author: true },
+      orderBy: { createdAt: "desc" },
+      take: 100,
+    });
   });
 });

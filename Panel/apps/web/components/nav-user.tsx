@@ -28,6 +28,7 @@ export function NavUser({
 }) {
   const { isMobile } = useSidebar();
   const router = useRouter();
+  const initials = user.username.slice(0, 2).toUpperCase();
 
   async function handleSignOut() {
     await authClient.signOut();
@@ -46,7 +47,7 @@ export function NavUser({
               />
             }
           >
-            <UserAvatar image={user.image} className="h-8 w-8 rounded-none" />
+            <UserAvatar image={user.image} className="h-8 w-8 rounded-none" fallback={initials} />
             <div className="grid flex-1 text-left text-sm leading-tight">
               <span className="truncate font-semibold">{user.username}</span>
               <span className="truncate text-xs text-muted-foreground">{user.email}</span>
@@ -60,7 +61,7 @@ export function NavUser({
           >
             <DropdownMenuLabel className="p-0 font-normal">
               <div className="flex items-center gap-2 px-1 py-1.5 text-left text-sm">
-                <UserAvatar image={user.image} className="h-8 w-8 rounded-none" />
+                <UserAvatar image={user.image} className="h-8 w-8 rounded-none" fallback={initials} />
                 <div className="grid flex-1 text-left text-sm leading-tight">
                   <span className="truncate font-semibold">{user.username}</span>
                   <span className="truncate text-xs text-muted-foreground">{user.email}</span>

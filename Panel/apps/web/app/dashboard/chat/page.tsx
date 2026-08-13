@@ -36,11 +36,12 @@ export default function ChatPage() {
   }, [messages]);
 
   function submit() {
-    if (!content.trim()) return;
-    sendMessage.mutate(content, {
+    const message = content.trim();
+    if (!message || sendMessage.isPending) return;
+    sendMessage.mutate(message, {
+      onSuccess: () => setContent(""),
       onError: (error) => toast.error(error instanceof Error ? error.message : "Message rejected"),
     });
-    setContent("");
   }
 
   return (
@@ -124,11 +125,16 @@ export default function ChatPage() {
         <Input
           value={content}
           onChange={(e) => setContent(e.target.value)}
-          onKeyDown={(e) => e.key === "Enter" && submit()}
+          onKeyDown={(e) => {
+            if (e.key !== "Enter") return;
+            e.preventDefault();
+            submit();
+          }}
           placeholder="Write a message…"
           className="rounded-none"
+          disabled={sendMessage.isPending}
         />
-        <Button className="rounded-none" onClick={submit} disabled={!content.trim()}>
+        <Button className="rounded-none" onClick={submit} disabled={!content.trim() || sendMessage.isPending}>
           Send
         </Button>
       </div>

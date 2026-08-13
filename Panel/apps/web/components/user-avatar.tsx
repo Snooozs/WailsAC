@@ -5,10 +5,8 @@ import type { ReactNode } from "react";
 
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 
-/** Shared avatar-with-fallback used anywhere a message/user picture shows up (sidebar, chat,
- *  tickets). Renders the real picture (Discord avatar, via better-auth's User.image) when set;
- *  `fallback` defaults to the Wails logo (sidebar's own-user spot) but chat/ticket message lists
- *  pass initials instead, matching their existing look for authors with no picture set. */
+/** Shared avatar-with-fallback used anywhere a message/user picture shows up. Renders the real
+ * Discord picture when set; callers representing a person pass initials as their fallback. */
 export function UserAvatar({
   image,
   fallback,

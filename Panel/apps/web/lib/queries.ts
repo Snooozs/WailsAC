@@ -2,7 +2,8 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
 
 import * as api from "@/lib/api/client";
-import type { LicenseConfiguration, Permission, ServerLog, TicketStatus } from "@/lib/types";
+import { removeChatMessage, upsertChatMessage } from "@/lib/chat-cache";
+import type { ChatMessage, LicenseConfiguration, Permission, ServerLog, TicketStatus } from "@/lib/types";
 import { useLiveChannelConnected, type NativeWatchEntry } from "@/lib/use-live-channel";
 
 export function useLicenses(search?: string) {
@@ -322,7 +323,12 @@ export function useSendChatMessage() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: (content: string) => api.sendChatMessage(content),
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["chat-messages"] }),
+    onSuccess: (message) => {
+      queryClient.setQueryData<ChatMessage[]>(["chat-messages"], (messages) =>
+        upsertChatMessage(messages, message)
+      );
+      queryClient.invalidateQueries({ queryKey: ["chat-messages"] });
+    },
   });
 }
 
@@ -330,7 +336,12 @@ export function useDeleteChatMessage() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: (id: string) => api.deleteChatMessage(id),
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["chat-messages"] }),
+    onSuccess: (_result, id) => {
+      queryClient.setQueryData<ChatMessage[]>(["chat-messages"], (messages) =>
+        removeChatMessage(messages, id)
+      );
+      queryClient.invalidateQueries({ queryKey: ["chat-messages"] });
+    },
   });
 }
 

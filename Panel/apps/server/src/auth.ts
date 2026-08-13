@@ -5,6 +5,8 @@ import { twoFactor } from "better-auth/plugins";
 import { db } from "@wails/database";
 import { getTrustedWebOrigins } from "./lib/trusted-origins.js";
 import { parseTrustedProxySubnets } from "./middleware/trusted-proxy.js";
+import { discordAvatarUrl } from "./lib/discord.js";
+import { hydrateSessionUserAvatar } from "./lib/session-avatar.js";
 
 const trustedOrigins = getTrustedWebOrigins();
 const discordClientId = process.env.DISCORD_CLIENT_ID;
@@ -66,9 +68,7 @@ export const auth = betterAuth({
         username: discordUsername(profile),
         email: profile.email ?? `${profile.id}@discord.invalid`,
         emailVerified: Boolean(profile.verified),
-        image: profile.avatar
-          ? `https://cdn.discordapp.com/avatars/${profile.id}/${profile.avatar}.png`
-          : undefined,
+        image: discordAvatarUrl(profile.id, profile.avatar) ?? undefined,
       }),
     },
   } : undefined,
@@ -81,8 +81,10 @@ export const auth = betterAuth({
         if (!returned || typeof returned !== "object" || Array.isArray(returned)) return;
         const sessionResponse = returned as { session?: unknown; user?: unknown };
         if (!sessionResponse.session || typeof sessionResponse.session !== "object") return;
+        const user = await hydrateSessionUserAvatar(sessionResponse.user);
         return ctx.json({
           ...sessionResponse,
+          user,
           session: redactBrowserSession(sessionResponse.session as BrowserSession),
         });
       }

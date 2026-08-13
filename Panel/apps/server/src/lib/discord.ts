@@ -6,6 +6,15 @@ export function isDiscordConfigured(): boolean {
 
 export type DiscordUserPreview = { id: string; username: string; displayName: string; avatar: string | null };
 
+/** Returns either the user's custom Discord avatar or Discord's deterministic default avatar. */
+export function discordAvatarUrl(discordId: string, avatarHash: string | null | undefined): string | null {
+  if (!/^\d{17,20}$/.test(discordId)) return null;
+  if (avatarHash) return `https://cdn.discordapp.com/avatars/${discordId}/${avatarHash}.png`;
+
+  const defaultIndex = Number((BigInt(discordId) >> BigInt(22)) % BigInt(6));
+  return `https://cdn.discordapp.com/embed/avatars/${defaultIndex}.png`;
+}
+
 /** Resolves a Discord snowflake to a profile via the bot token — a bare REST GET, no
  *  discord.js Client/gateway connection needed for a one-off user lookup. */
 export async function lookupDiscordUser(discordId: string): Promise<DiscordUserPreview | null> {
@@ -22,6 +31,6 @@ export async function lookupDiscordUser(discordId: string): Promise<DiscordUserP
     id: data.id,
     username: data.username,
     displayName: data.global_name ?? data.username,
-    avatar: data.avatar ? `https://cdn.discordapp.com/avatars/${data.id}/${data.avatar}.png` : null,
+    avatar: discordAvatarUrl(data.id, data.avatar),
   };
 }

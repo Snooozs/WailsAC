@@ -19,10 +19,10 @@ chatRouter.use("/chat", async (req, res, next) => {
 chatRouter.get("/chat/messages", async (req, res) => {
   const messages = await db.chatMessage.findMany({
     include: { author: true },
-    orderBy: { createdAt: "asc" },
+    orderBy: { createdAt: "desc" },
     take: 100,
   });
-  res.json(messages.map((message) => serializeChatMessage(message, {
+  res.json(messages.reverse().map((message) => serializeChatMessage(message, {
     includeModerationFields: req.user!.isAdmin,
     viewerUserId: req.user!.id,
   })));
