@@ -14,7 +14,7 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(HERE, "..");
 
 const read = (relativePath) =>
-  fs.readFileSync(path.join(ROOT, relativePath), "utf8");
+  fs.readFileSync(path.join(ROOT, relativePath), "utf8").replace(/\r\n?/g, "\n");
 
 const manifest = read("Wails/fxmanifest.lua");
 const client = read("Wails/stuff/client/client.lua");
@@ -66,24 +66,32 @@ for (const [name, source] of [
   );
 }
 
-// Detection workers must never reach a missing protected math primitive. These calls frequently
-// sit inside pcall-protected FiveM callbacks, where a nil call would otherwise be swallowed and
-// silently disable the affected detection (for example AimBot, SilentAim or legacy NoClip).
-const trustedMathStart = client.indexOf("    math = {");
-const trustedMathEnd = client.indexOf("    maxSecureTransportFrameBytes", trustedMathStart);
-assert.notEqual(trustedMathStart, -1, "client Trusted.math table must exist");
-assert.notEqual(trustedMathEnd, -1, "client Trusted.math table must end before scalar captures");
-const trustedMathBlock = client.slice(trustedMathStart, trustedMathEnd);
-const trustedMathCaptures = new Set(
-  [...trustedMathBlock.matchAll(/^\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*nativeSnapshot\.math\.[A-Za-z_][A-Za-z0-9_]*/gm)]
-    .map((match) => match[1]),
-);
-const trustedMathReferences = new Set(
-  [...client.matchAll(/Trusted\.math\.([A-Za-z_][A-Za-z0-9_]*)/g)]
-    .map((match) => match[1]),
-);
-for (const name of trustedMathReferences) {
-  assert.ok(trustedMathCaptures.has(name), `Trusted.math.${name} must be captured before detection workers start`);
+// Workers must never reach a missing protected utility primitive. These calls frequently sit
+// inside pcall-protected FiveM callbacks, where a nil call would otherwise be swallowed and
+// silently disable the affected protection. Keep every Trusted namespace reference backed by a
+// boot-time capture; this catches omissions such as using Trusted.string.lower without defining it.
+const trustedUtilityStart = client.indexOf("local Trusted = {");
+const trustedUtilityEnd = client.indexOf("-- These helpers must be raw-resolved", trustedUtilityStart);
+assert.notEqual(trustedUtilityStart, -1, "client Trusted table must exist");
+assert.notEqual(trustedUtilityEnd, -1, "client Trusted table must have a bounded end marker");
+const trustedUtilityBlock = client.slice(trustedUtilityStart, trustedUtilityEnd);
+for (const namespace of ["json", "table", "string", "math", "debug", "coroutine", "Citizen"]) {
+  const namespacePattern = new RegExp(`^    ${namespace} = \\{([\\s\\S]*?)^    \\},`, "m");
+  const namespaceMatch = trustedUtilityBlock.match(namespacePattern);
+  assert.ok(namespaceMatch, `client Trusted.${namespace} table must exist`);
+  const captures = new Set(
+    [...namespaceMatch[1].matchAll(new RegExp(
+      `^\\s+([A-Za-z_][A-Za-z0-9_]*)\\s*=.*nativeSnapshot\\.${namespace}\\.[A-Za-z_][A-Za-z0-9_]*`,
+      "gm",
+    ))].map((match) => match[1]),
+  );
+  const references = new Set(
+    [...client.matchAll(new RegExp(`Trusted\\.${namespace}\\.([A-Za-z_][A-Za-z0-9_]*)`, "g"))]
+      .map((match) => match[1]),
+  );
+  for (const name of references) {
+    assert.ok(captures.has(name), `Trusted.${namespace}.${name} must be captured before workers start`);
+  }
 }
 
 // luaparse validates grammar but does not enforce the real VM's 200-active-local ceiling. Compile
@@ -1473,6 +1481,7 @@ assert.match(client, /local primitiveProbeOk, primitiveProbePassed = bootstrapPc
 assert.match(client, /signalBootstrapCompromise\('primitive-semantics'\)/);
 assert.match(client, /bootstrapRawset\(probeTable, probeKey, probeValue\)/);
 assert.match(client, /local libraryProbeOk, libraryProbeFailure = bootstrapPcall\(function\(\)/);
+assert.match(client, /if string\.lower\('WAILS'\) ~= 'wails' then return 'string\.lower' end/);
 // Per-condition failure tags (2026-07-25 diagnostic pass, after a real Luraph build false-banned
 // under the old single opaque 'library-semantics' reason with no way to tell which check actually
 // failed) - both the thrown-pcall-error path and the named-condition path must still report under
@@ -1510,6 +1519,7 @@ const provenancePrimitiveBlock = blockBetween(
 for (const stablePrimitive of [
   "'type'",
   "'pcall'",
+  "'string.lower'",
   "'string.dump'",
   "'table.remove'",
   "'math.min'",

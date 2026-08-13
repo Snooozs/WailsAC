@@ -254,6 +254,7 @@ do
         if string.char(65) ~= 'A' then return 'string.char' end
         if string.format('%s', 'Wails') ~= 'Wails' then return 'string.format' end
         if string.find('Wails', 'ai', 1, true) ~= 2 then return 'string.find' end
+        if string.lower('WAILS') ~= 'wails' then return 'string.lower' end
         if string.match('Wails', '^W') ~= 'W' then return 'string.match' end
         if string.gsub('Wails', 'W', 'V') ~= 'Vails' then return 'string.gsub' end
         if table.concat({ 'W', 'ails' }) ~= 'Wails' then return 'table.concat' end
@@ -406,6 +407,7 @@ do
         { 'string.sub', string.sub },
         { 'string.format', string.format },
         { 'string.find', string.find },
+        { 'string.lower', string.lower },
         { 'string.match', string.match },
         { 'string.gsub', string.gsub },
         { 'string.dump', bootstrapStringDump },
@@ -953,6 +955,7 @@ local Trusted = {
         char = nativeSnapshot.string.char,
         format = nativeSnapshot.string.format,
         find = nativeSnapshot.string.find,
+        lower = nativeSnapshot.string.lower,
         match = nativeSnapshot.string.match,
         gsub = nativeSnapshot.string.gsub,
     },
