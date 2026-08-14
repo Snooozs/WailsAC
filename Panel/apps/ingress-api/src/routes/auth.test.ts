@@ -84,7 +84,7 @@ describe("HTTP installation authentication", () => {
       installationPublicKey: null as string | null,
       installationKeyId: null as string | null,
       installationEnrolledAt: null as Date | null,
-      installationEnrollmentExpiresAt: null as Date | null,
+      installationEnrollmentExpiresAt: new Date(Date.now() + 60_000) as Date | null,
       installationRotationPending: false,
     };
     dbMock.license.findUnique.mockImplementation(async () => license);
@@ -159,6 +159,8 @@ describe("HTTP installation authentication", () => {
       where: expect.objectContaining({
         installationKeyId: null,
         installationPublicKey: null,
+        installationRotationPending: false,
+        installationEnrollmentExpiresAt: { gt: expect.any(Date) },
       }),
       data: expect.objectContaining({
         installationKeyId: keyId,
@@ -270,7 +272,7 @@ describe("HTTP installation authentication", () => {
       installationPublicKey: null,
       installationKeyId: null,
       installationEnrolledAt: null,
-      installationEnrollmentExpiresAt: null,
+      installationEnrollmentExpiresAt: new Date(Date.now() + 60_000),
       installationRotationPending: false,
       policyRevision: 7,
       configuration: {},
@@ -327,7 +329,7 @@ describe("HTTP installation authentication", () => {
       installationPublicKey: null as string | null,
       installationKeyId: null as string | null,
       installationEnrolledAt: null,
-      installationEnrollmentExpiresAt: null as Date | null,
+      installationEnrollmentExpiresAt: new Date(Date.now() + 60_000) as Date | null,
       installationRotationPending: false,
       policyRevision: 1,
       configuration: {},
@@ -366,6 +368,131 @@ describe("HTTP installation authentication", () => {
     });
     expect(alreadyEnrolled.status).toBe(403);
     await expect(alreadyEnrolled.json()).resolves.toEqual({ error: "installation_identity_mismatch" });
+    expect(issuedSessions).toHaveLength(0);
+  });
+
+  it("rejects an unapproved replacement identity before issuing a challenge", async () => {
+    const current = generateKeyPairSync("ed25519").publicKey.export({
+      format: "der",
+      type: "spki",
+    });
+    const replacement = generateKeyPairSync("ed25519").publicKey.export({
+      format: "der",
+      type: "spki",
+    });
+    dbMock.license.findUnique.mockResolvedValue({
+      id: "license-locked",
+      serverIp: "127.0.0.1",
+      serverName: "Locked server",
+      isBanned: false,
+      expiresAt: null,
+      installationPublicKey: current.toString("base64"),
+      installationKeyId: createHash("sha256").update(current).digest("hex"),
+      installationEnrolledAt: new Date(),
+      installationEnrollmentExpiresAt: null,
+      installationRotationPending: false,
+    });
+
+    const app = express();
+    app.use(authRouter);
+    await new Promise<void>((resolve, reject) => {
+      httpServer = app.listen(0, "127.0.0.1", (error?: Error) => {
+        if (error) reject(error);
+        else resolve();
+      });
+    });
+    const address = httpServer!.address();
+    if (!address || typeof address === "string") throw new Error("missing_test_address");
+
+    const response = await fetch(`http://127.0.0.1:${address.port}/auth/challenge`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        version: "0.2.3",
+        protocolVersion: AUTH_PROTOCOL_VERSION,
+        policySchemaVersion: POLICY_SCHEMA_VERSION,
+        bootId: "d".repeat(64),
+        keyId: createHash("sha256").update(replacement).digest("hex"),
+        publicKey: replacement.toString("base64"),
+      }),
+    });
+
+    expect(response.status).toBe(403);
+    await expect(response.json()).resolves.toEqual({
+      error: "installation_identity_mismatch",
+    });
+    expect(redisMock.set).not.toHaveBeenCalledWith(
+      expect.stringContaining("ingress:auth-challenge:"),
+      expect.anything(),
+      expect.anything(),
+      expect.anything(),
+      expect.anything()
+    );
+    expect(issuedSessions).toHaveLength(0);
+  });
+
+  it("does not let a challenge issued before rotation mint a stale session", async () => {
+    const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+    const publicDer = publicKey.export({ format: "der", type: "spki" });
+    const publicKeyBase64 = publicDer.toString("base64");
+    const keyId = createHash("sha256").update(publicDer).digest("hex");
+    const license = {
+      id: "license-race",
+      ownerId: "owner-race",
+      serverIp: "127.0.0.1",
+      serverName: "Race server",
+      isBanned: false,
+      expiresAt: null,
+      installationPublicKey: publicKeyBase64,
+      installationKeyId: keyId,
+      installationEnrolledAt: new Date(),
+      installationEnrollmentExpiresAt: null as Date | null,
+      installationRotationPending: false,
+    };
+    dbMock.license.findUnique.mockImplementation(async () => license);
+
+    const app = express();
+    app.use(authRouter);
+    await new Promise<void>((resolve, reject) => {
+      httpServer = app.listen(0, "127.0.0.1", (error?: Error) => {
+        if (error) reject(error);
+        else resolve();
+      });
+    });
+    const address = httpServer!.address();
+    if (!address || typeof address === "string") throw new Error("missing_test_address");
+    const baseUrl = `http://127.0.0.1:${address.port}`;
+    const common = {
+      version: "0.2.3",
+      protocolVersion: AUTH_PROTOCOL_VERSION,
+      policySchemaVersion: POLICY_SCHEMA_VERSION,
+      bootId: "e".repeat(64),
+      keyId,
+      publicKey: publicKeyBase64,
+    };
+
+    const challengeResponse = await fetch(`${baseUrl}/auth/challenge`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(common),
+    });
+    expect(challengeResponse.status).toBe(200);
+    const challenge = (await challengeResponse.json() as { challenge: string }).challenge;
+
+    license.installationRotationPending = true;
+    license.installationEnrollmentExpiresAt = new Date(Date.now() + 60_000);
+    const proof: AuthProofFields = { ...common, challenge };
+    const signature = sign(null, canonicalAuthProofBytes(proof), privateKey).toString("base64");
+    const authResponse = await fetch(`${baseUrl}/auth`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ ...proof, signature }),
+    });
+
+    expect(authResponse.status).toBe(409);
+    await expect(authResponse.json()).resolves.toEqual({
+      error: "installation_key_rotation_required",
+    });
     expect(issuedSessions).toHaveLength(0);
   });
 });

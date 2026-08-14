@@ -129,6 +129,39 @@ describe("authoritative ingress policy snapshots", () => {
     ).resolves.toBeNull();
   });
 
+  it("revokes the current key as soon as an active rotation window opens", async () => {
+    dbMock.license.findUnique.mockResolvedValue({
+      id: "license-1",
+      isBanned: false,
+      expiresAt: null,
+      serverIp: "203.0.113.7",
+      installationKeyId: "a".repeat(64),
+      installationPublicKey: "enrolled-public-key",
+      installationRotationPending: true,
+      installationEnrollmentExpiresAt: new Date(Date.now() + 60_000),
+    });
+    await expect(
+      revalidateLicenseSession("license-1", "203.0.113.7", "a".repeat(64))
+    ).resolves.toBeNull();
+  });
+
+  it("does not leave a license locked after an abandoned rotation window expires", async () => {
+    const current = {
+      id: "license-1",
+      isBanned: false,
+      expiresAt: null,
+      serverIp: "203.0.113.7",
+      installationKeyId: "a".repeat(64),
+      installationPublicKey: "enrolled-public-key",
+      installationRotationPending: true,
+      installationEnrollmentExpiresAt: new Date(Date.now() - 1),
+    };
+    dbMock.license.findUnique.mockResolvedValue(current);
+    await expect(
+      revalidateLicenseSession("license-1", "203.0.113.7", "a".repeat(64))
+    ).resolves.toBe(current);
+  });
+
   it("propagates a database failure to the upgrade safety wrapper", async () => {
     dbMock.license.findUnique.mockRejectedValueOnce(new Error("database unavailable"));
     await expect(

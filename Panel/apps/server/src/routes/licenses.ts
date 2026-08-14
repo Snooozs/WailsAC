@@ -170,6 +170,48 @@ function isMissingActiveDownstreamOwner(error: unknown, licenseId: string): bool
     && error.message === `no_active_downstream_owner:${licenseId}`;
 }
 
+const INSTALLATION_ENROLLMENT_WINDOW_MS = 5 * 60_000;
+const installationEnrollmentSchema = z.object({
+  rotate: z.boolean(),
+}).strict();
+
+type InstallationIdentityStatusSource = {
+  installationKeyId: string | null;
+  installationPublicKey: string | null;
+  installationEnrolledAt: Date | null;
+  installationEnrollmentExpiresAt: Date | null;
+  installationRotationPending: boolean;
+};
+
+function serializeInstallationIdentityStatus(license: InstallationIdentityStatusSource) {
+  const hasKeyId = Boolean(license.installationKeyId);
+  const hasPublicKey = Boolean(license.installationPublicKey);
+  return {
+    state: hasKeyId === hasPublicKey
+      ? hasKeyId ? "enrolled" as const : "unenrolled" as const
+      : "inconsistent" as const,
+    enrolledAt: license.installationEnrolledAt?.toISOString() ?? null,
+    enrollmentExpiresAt: license.installationEnrollmentExpiresAt?.toISOString() ?? null,
+    rotationPending: license.installationRotationPending,
+  };
+}
+
+async function invalidateInstallationSession(licenseId: string, reason: string): Promise<boolean> {
+  try {
+    await publishDownstreamEventRequired(licenseId, {
+      type: "session:invalidate",
+      reason,
+    });
+    return true;
+  } catch (error) {
+    // No owner means the server is offline, so there is no live session to revoke. The database
+    // state remains authoritative for every future HTTP challenge and WebSocket upgrade.
+    if (isMissingActiveDownstreamOwner(error, licenseId)) return true;
+    console.error(`Failed to invalidate installation session for ${licenseId}`, error);
+    return false;
+  }
+}
+
 licensesRouter.patch("/licenses/:id", async (req, res) => {
   const license = await getLicenseForPermission(req.params.id, req.user!, "CONFIGURATION");
   if (!license) return res.status(404).json({ error: "not_found" });
@@ -262,6 +304,66 @@ licensesRouter.patch("/licenses/:id", async (req, res) => {
     }
     throw err;
   }
+});
+
+licensesRouter.get("/licenses/:id/installation-enrollment", async (req, res) => {
+  const license = await getLicenseForOwnerOrPlatformAdmin(req.params.id, req.user!);
+  if (!license) return res.status(404).json({ error: "not_found" });
+  res.json(serializeInstallationIdentityStatus(license));
+});
+
+licensesRouter.post("/licenses/:id/installation-enrollment", async (req, res) => {
+  const license = await getLicenseForOwnerOrPlatformAdmin(req.params.id, req.user!);
+  if (!license) return res.status(404).json({ error: "not_found" });
+  const parsed = installationEnrollmentSchema.safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error: "invalid_body" });
+
+  const hasKeyId = Boolean(license.installationKeyId);
+  const hasPublicKey = Boolean(license.installationPublicKey);
+  if (hasKeyId !== hasPublicKey) {
+    return res.status(409).json({ error: "installation_identity_inconsistent" });
+  }
+  const enrolled = hasKeyId && hasPublicKey;
+  if (enrolled !== parsed.data.rotate) {
+    return res.status(409).json({
+      error: enrolled
+        ? "installation_already_enrolled"
+        : "installation_not_enrolled",
+    });
+  }
+
+  const updated = await db.license.update({
+    where: { id: license.id },
+    data: {
+      installationEnrollmentExpiresAt: new Date(
+        Date.now() + INSTALLATION_ENROLLMENT_WINDOW_MS
+      ),
+      installationRotationPending: parsed.data.rotate,
+    },
+  });
+  if (!(await invalidateInstallationSession(
+    license.id,
+    parsed.data.rotate ? "installation_rotation_opened" : "installation_enrollment_opened"
+  ))) {
+    return res.status(503).json({ error: "session_invalidation_failed" });
+  }
+  res.json(serializeInstallationIdentityStatus(updated));
+});
+
+licensesRouter.delete("/licenses/:id/installation-enrollment", async (req, res) => {
+  const license = await getLicenseForOwnerOrPlatformAdmin(req.params.id, req.user!);
+  if (!license) return res.status(404).json({ error: "not_found" });
+  const updated = await db.license.update({
+    where: { id: license.id },
+    data: {
+      installationEnrollmentExpiresAt: null,
+      installationRotationPending: false,
+    },
+  });
+  if (!(await invalidateInstallationSession(license.id, "installation_enrollment_closed"))) {
+    return res.status(503).json({ error: "session_invalidation_failed" });
+  }
+  res.json(serializeInstallationIdentityStatus(updated));
 });
 
 licensesRouter.get("/licenses/:id/configuration", async (req, res) => {

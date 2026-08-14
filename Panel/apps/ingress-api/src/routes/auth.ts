@@ -27,6 +27,7 @@ import { resolveCallerIp } from "../lib/client-ip.js";
 import { findLicenseByCallerIp, normalizeIp } from "../lib/license-check.js";
 import { resolveCallerRateLimitKey } from "../lib/rate-limit-key.js";
 import {
+  hasActiveInstallationRotation,
   isUnenrolledInstallationIdentity,
   resolveInstallationEnrollmentMode,
 } from "../installation-enrollment.js";
@@ -187,8 +188,13 @@ authRouter.post("/auth/challenge", preparseRateLimit, authJson, async (req, res)
   const mode = resolveInstallationEnrollmentMode(
     resolved.license,
     identity.keyId,
-    identity.publicKey
+    identity.publicKey,
+    new Date()
   );
+  if (!mode.ok) {
+    return res.status(mode.error === "installation_key_rotation_required" ? 409 : 403)
+      .json({ error: mode.error });
+  }
 
   const challenge = randomBytes(32).toString("hex");
   const record: ChallengeRecord = {
@@ -318,6 +324,8 @@ authRouter.post("/auth", preparseRateLimit, authJson, async (req, res) => {
         id: resolved.license.id,
         installationKeyId: null,
         installationPublicKey: null,
+        installationRotationPending: false,
+        installationEnrollmentExpiresAt: { gt: now },
       },
       data: {
         installationKeyId: identity.keyId,
@@ -331,10 +339,15 @@ authRouter.post("/auth", preparseRateLimit, authJson, async (req, res) => {
       return res.status(409).json({ error: "installation_enrollment_state_changed" });
     }
   } else if (challenge.enrollmentMode === "rotate") {
+    if (!challenge.previousKeyId) {
+      return res.status(409).json({ error: "installation_enrollment_state_changed" });
+    }
     const update = await db.license.updateMany({
       where: {
         id: resolved.license.id,
-        ...(challenge.previousKeyId ? { installationKeyId: challenge.previousKeyId } : {}),
+        installationKeyId: challenge.previousKeyId,
+        installationRotationPending: true,
+        installationEnrollmentExpiresAt: { gt: now },
       },
       data: {
         installationKeyId: identity.keyId,
@@ -347,11 +360,22 @@ authRouter.post("/auth", preparseRateLimit, authJson, async (req, res) => {
     if (update.count !== 1) {
       return res.status(409).json({ error: "installation_enrollment_state_changed" });
     }
-  } else if (
-    resolved.license.installationKeyId !== identity.keyId
-    || resolved.license.installationPublicKey !== identity.publicKey
-  ) {
-    return res.status(403).json({ error: "installation_identity_mismatch" });
+  } else {
+    // Re-evaluate against the fresh row loaded for the proof request. A rotation window may have
+    // opened after the challenge was issued; such a stale challenge must not mint a session.
+    const currentMode = resolveInstallationEnrollmentMode(
+      resolved.license,
+      identity.keyId,
+      identity.publicKey,
+      now
+    );
+    if (!currentMode.ok || currentMode.mode !== "existing") {
+      const error = currentMode.ok
+        ? "installation_enrollment_state_changed"
+        : currentMode.error;
+      return res.status(error === "installation_key_rotation_required" ? 409 : 403)
+        .json({ error });
+    }
   }
 
   const license = await db.license.findUnique({ where: { id: resolved.license.id } });
@@ -359,6 +383,7 @@ authRouter.post("/auth", preparseRateLimit, authJson, async (req, res) => {
     !license
     || license.installationKeyId !== identity.keyId
     || license.installationPublicKey !== identity.publicKey
+    || hasActiveInstallationRotation(license, now)
   ) return res.status(403).json({ error: "installation_identity_mismatch" });
 
   const releases = await db.version.findMany({

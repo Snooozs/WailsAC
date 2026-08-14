@@ -22,7 +22,10 @@ import { sendWithCallbackTimeout } from "./bounded-ws-send.js";
 import { resolveCallerIp } from "./lib/client-ip.js";
 import { findLicenseByCallerIp, normalizeIp } from "./lib/license-check.js";
 import { resolveCallerRateLimitKey } from "./lib/rate-limit-key.js";
-import { isUnenrolledInstallationIdentity } from "./installation-enrollment.js";
+import {
+  hasActiveInstallationRotation,
+  isUnenrolledInstallationIdentity,
+} from "./installation-enrollment.js";
 import { createOwnershipTransferGuard } from "./ownership-transfer-guard.js";
 import {
   loadLicensePolicySnapshot,
@@ -712,7 +715,8 @@ export function attachIngressWebSocket(server: Server) {
         && isUnenrolledInstallationIdentity(license)
       : authenticatedSession.protocolVersion === AUTH_PROTOCOL_VERSION
         && authenticatedSession.policySchemaVersion === POLICY_SCHEMA_VERSION
-        && authenticatedSession.installationKeyId === license.installationKeyId;
+        && authenticatedSession.installationKeyId === license.installationKeyId
+        && !hasActiveInstallationRotation(license);
     if (
       authenticatedSession.callerIp !== normalizeIp(callerIp)
       || !validProtocolBinding

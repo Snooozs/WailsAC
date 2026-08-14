@@ -691,9 +691,11 @@ assert.match(
 );
 assert.match(ingressAuth, /authRouter\.post\("\/auth\/challenge"/);
 assert.match(ingressAuth, /verifyAuthProof\(proofFields, parsed\.data\.signature, identity\)/);
+assert.match(ingressAuth, /if \(!mode\.ok\)/);
 assert.match(ingressAuth, /enrollmentMode: mode\.mode/);
-assert.match(ingressAuth, /\.\.\.\(challenge\.previousKeyId \? \{ installationKeyId: challenge\.previousKeyId \} : \{\}\)/);
-assert.doesNotMatch(ingressAuth, /installationEnrollmentExpiresAt: \{ gt: now \}/);
+assert.match(ingressAuth, /installationKeyId: challenge\.previousKeyId/);
+assert.match(ingressAuth, /installationRotationPending: true,[\s\S]*installationEnrollmentExpiresAt: \{ gt: now \}/);
+assert.match(ingressAuth, /installationKeyId: null,[\s\S]*installationPublicKey: null,[\s\S]*installationRotationPending: false,[\s\S]*installationEnrollmentExpiresAt: \{ gt: now \}/);
 assert.match(ingressAuth, /issuePendingSessionToken\(authRedis, sessionToken, \{/);
 assert.match(
   ingressAuth,
@@ -723,7 +725,22 @@ assert.match(
 );
 assert.match(ingressWs, /sessionMode === "update_only" && message\.type !== "getUpdate"/);
 assert.match(ingressWs, /authenticatedSession\.installationKeyId === license\.installationKeyId/);
+assert.match(ingressWs, /!hasActiveInstallationRotation\(license\)/);
 assert.match(ingressWs, /revalidateLicenseSession\(\s*activeLicense\.id,\s*callerIp,\s*authenticatedSession\.installationKeyId/);
+assert.match(ingressPolicy, /!hasActiveInstallationRotation\(check\.license\)/);
+assert.match(licenseRoutes, /licensesRouter\.post\("\/licenses\/:id\/installation-enrollment"/);
+assert.match(licenseRoutes, /getLicenseForOwnerOrPlatformAdmin\(req\.params\.id, req\.user!\)/);
+assert.match(licenseRoutes, /installationEnrollmentExpiresAt: new Date\([\s\S]*INSTALLATION_ENROLLMENT_WINDOW_MS/);
+assert.match(licenseRoutes, /type: "session:invalidate",[\s\S]*reason/);
+assert.doesNotMatch(
+  blockBetween(
+    licenseRoutes,
+    'function serializeInstallationIdentityStatus',
+    'async function invalidateInstallationSession',
+  ),
+  /installationKeyId:\s*license|installationPublicKey:\s*license/,
+  "the owner status endpoint must not expose installation key material",
+);
 assert.match(server, /installation_enrollment_required = 'installation identity enrollment is required'/);
 assert.match(server, /result\.protocolVersion ~= 4/);
 assert.match(server, /result\.policySchemaVersion ~= 1/);
