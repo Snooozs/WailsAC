@@ -162,10 +162,9 @@ Panel/
     zwingend gleich auf).
   - `packages/crypto`s `encryptIngressSecret`/`decryptIngressSecret`/`INGRESS_MASTER_KEY` sind
     dadurch komplett entfallen (kein dauerhaftes Secret mehr, das ver-/entschlüsselt werden müsste).
-  - **Getestet gegen den echten FiveM-Server** (`C:\Users\Admin\Desktop\FVM\txData\...\resources\Wails`
-    — kein Symlink, manuelles Kopieren nach Code-Änderungen an `Wails/` nötig!). Backend-Seite
-    (ingress-api, HTTP+WS) ist end-to-end verifiziert über `simulate.ts`. Die FiveM-Lua/JS-Seite
-    selbst konnte nur syntax-geprüft werden (`node --check`), nicht tatsächlich durchlaufen —
+  - **FiveM-Teststand:** Die Backend-Seite (ingress-api, HTTP+WS) ist end-to-end über
+    `simulate.ts` verifiziert. Die FiveM-Lua/JS-Seite selbst konnte nur syntax-geprüft werden
+    (`node --check`), nicht tatsächlich durchlaufen.
   - **Kein lokales Config-File (`stuff/shared/config.lua` bewusst entfernt, 2026-07-12).**
     Detection-Toggles kommen ausschließlich aus `License.configuration` übers Panel (Antwort auf
     `/auth`, siehe oben) – `detectionConfig` startet in `main.lua` als leere Tabelle `{}` (nichts
@@ -176,16 +175,7 @@ Panel/
     neues `stuff/shared/config.lua` (oder Äquivalent) ohne Rückfrage wieder einführen. Der
     inzwischen vorhandene Ordner `stuff/shared/` enthält ausschließlich installierbare
     Lua-/JS-Instrumentierung und ausdrücklich keine lokale Detection-Konfiguration.
-  - **Standing rule: nach JEDER Änderung an `Wails/` sofort nach
-    `C:\Users\Admin\Desktop\FVM\txData\FiveMBasicServerCFXDefault_52D040.base\resources\Wails\`
-    synchen**, aber nicht mehr den rohen `Wails/`-Baum: zuerst `npm run build:resource:dev`
-    ausführen und dann `dist/Wails/` kopieren. Auch der Dev-Build lässt Lua/UI lesbar, bettet aber
-    bereits die gelockte `ws`-Runtime in `ingress.js` ein; eine lose `node_modules/ws`-Kopie würde
-    vor dem Lua-Integritäts-Preflight ausführbaren, nicht mitgemessenen Code laden. Der Zielordner
-    ist eine reine Kopie, kein Symlink, sonst testet der User versehentlich einen veralteten Stand.
-    Im kopierten lokalen Testserver danach den dort bewusst deaktivierten Auto-Update-Schalter
-    erneut deaktivieren. Server selbst nicht neu starten/refreshen (bleibt Sache des Users), nur
-    die Dateien bereitstellen und sagen, was er ausführen soll.
+  - **Admin-Update-Ausnahme:**
     Eine absichtlich ältere oder unveröffentlichte lokale Resource erhält nur dann trotzdem eine
     volle Ingress-Session, wenn ihre Lizenz einem in der Datenbank als Admin markierten
     Wails-Account gehört. Diese Ausnahme wird ausschließlich serverseitig in `routes/auth.ts`

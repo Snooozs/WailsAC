@@ -2795,7 +2795,10 @@ local function initNativeExecValidation()
         -- DETECTION #4: tailcall-optimization exploitation.
         if not info2.name and info2.namewhat == '' then
             local isValidFunctionCall = isCallSiteValid(info.short_src, info.currentline, '(')
-            if (not isValidFunctionCall and info4.name ~= 'ref' and info4.name ~= 'wrap') or resourceName == 'Wails' then
+            -- This validator runs inside Wails itself. Treating resourceName == 'Wails' as an
+            -- automatic rejection made every legitimate anonymous/tail-called Wails frame fail
+            -- this branch even when its source callsite had already been verified above.
+            if (not isValidFunctionCall and info4.name ~= 'ref' and info4.name ~= 'wrap') or resourceName ~= 'Wails' then
                 return false, 'exec#4:' .. funcName
             end
             return true

@@ -1,5 +1,6 @@
 /dist
 /node_modules
+/AGENTS.md
 
 # Local SSH/deployment credentials must never enter Git.
 /ssh/

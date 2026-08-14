@@ -2104,6 +2104,16 @@ assert.ok(
 // uncaught error skip straight to the real native. Found during adversarial self-review 2026-07-23.
 assert.match(protectNativeBlock, /local callOk, isValid, reason = Trusted\.pcall\(validateNativeCallStack, name, stacks, 0\)/);
 assert.match(protectNativeBlock, /if not callOk or not isValid then/);
+assert.match(
+  nativeExecBlock,
+  /\(not isValidFunctionCall and info4\.name ~= 'ref' and info4\.name ~= 'wrap'\) or resourceName ~= 'Wails'/,
+  "tailcall validation must not reject a verified anonymous frame merely because it belongs to Wails",
+);
+assert.doesNotMatch(
+  nativeExecBlock,
+  /\bor resourceName == 'Wails'/,
+  "the Wails resource identity must not make detection #4 unconditionally fail",
+);
 assert.match(protectNativeBlock, /if name == 'SetStateBagValue' then/);
 assert.match(protectNativeBlock, /protectedStateBagKeys\[key\]/);
 assert.match(protectNativeBlock, /reportTamper\('state-bag-token-write', key\)/);
