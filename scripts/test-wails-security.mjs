@@ -303,7 +303,8 @@ assert.equal(
 );
 
 // Managed startup calls may submit a session-bound intent before the later heartbeat readiness
-// milestone. Pre-ready delivery itself is never an allow-all lane.
+// milestone. Until that synchronized switch, their bounded original Cfx route stays live so the
+// framework bootstrap itself cannot deadlock on "Awaiting scripts".
 const installedEventBridge = blockBetween(
   client,
   "Trusted.pcall(Trusted.registerInstalledActionExport, 'RegisterInstalledEventBridge'",
@@ -328,20 +329,18 @@ const installedEventConsumer = blockBetween(
 );
 assert.match(
   installedEventConsumer,
-  /not WailsSessionSecurityPrivate\.isInstalledEventProtectionReady\(targetId\)[\s\S]*allowClientloaderBootstrapEvent\([\s\S]*return true/,
-  "the pre-ready compatibility route must remain limited to manifest-declared clientloaders",
+  /if not WailsSessionSecurityPrivate\.isInstalledEventProtectionReady\(targetId\) then[\s\S]*payload\.valid ~= true[\s\S]*return true/,
+  "the bounded original event route must remain live until the authenticated ready switch",
 );
-assert.doesNotMatch(installedEventConsumer, /if not WailsSessionSecurityPrivate\.isInstalledEventProtectionReady\(targetId\) then return true/);
 assert.match(installedEventConsumer, /consumeInstalledServerEventIntent\(/);
 assert.match(installedEventConsumer, /promoteAutoClientLoaderBootstrap\(targetId, invokingResource\)/);
-assert.match(installedEventConsumer, /allowClientloaderBootstrapEvent\(/);
 assert.match(installedEventConsumer, /allowAutoClientLoaderBootstrapEvent\(/);
 assert.ok(
   installedEventConsumer.indexOf("consumeInstalledServerEventIntent(")
-    < installedEventConsumer.indexOf("allowClientloaderBootstrapEvent(")
-    && installedEventConsumer.indexOf("allowClientloaderBootstrapEvent(")
+    < installedEventConsumer.indexOf("isInstalledEventProtectionReady(targetId)")
+    && installedEventConsumer.indexOf("isInstalledEventProtectionReady(targetId)")
     < installedEventConsumer.indexOf("allowAutoClientLoaderBootstrapEvent("),
-  "an exact intent must win before either bounded bootstrap fallback is considered",
+  "an exact intent must win before the bounded pre-ready and AutoClientLoader fallbacks",
 );
 const installedIntentRecorder = blockBetween(
   server,
@@ -387,13 +386,12 @@ for (const transitionExport of [
 ]) {
   assert.match(server, new RegExp(`exports\\('${transitionExport}'`));
 }
-assert.match(sharedLua, /pendingInstalledServerEventMax = 64/);
-assert.match(sharedLua, /if allowed == true then[\s\S]*originalPcall\(dispatchInstalledServerEvent, record\)/);
-assert.match(sharedLua, /wails_clientloader_compat/);
-assert.match(sharedLua, /if clientloaderBootstrapCompat then[\s\S]*if state == 'pending' then return dispatchInstalledServerEvent\(record\) end/);
-assert.match(sharedJs, /pendingInstalledServerEventMax = 64/);
-assert.match(sharedJs, /if \(authorization === true\) \{[\s\S]*dispatchInstalledServerEvent\(record\)/);
-assert.match(sharedJs, /if \(clientloaderBootstrapCompat\) \{[\s\S]*authorization === "pending"/);
+assert.doesNotMatch(sharedLua, /pendingInstalledServerEvents|queueInstalledServerEvent/);
+assert.match(sharedLua, /bootstrapAllowed == true or bootstrapState == 'pending'[\s\S]*dispatchInstalledServerEvent\(record\)/);
+assert.doesNotMatch(sharedLua, /clientloaderBootstrapCompat|wails_clientloader_compat/);
+assert.doesNotMatch(sharedJs, /pendingInstalledServerEvents|queueInstalledServerEvent/);
+assert.match(sharedJs, /bootstrapAuthorization === true \|\| bootstrapAuthorization === "pending"/);
+assert.doesNotMatch(sharedJs, /clientloaderBootstrapCompat|wails_clientloader_compat/);
 assert.doesNotMatch(sharedLua, /^\s*Trigger(?:LatentServer|Server)?EventInternal\s*=/m);
 assert.doesNotMatch(sharedJs, /globalThis\[internalName\]\s*=/);
 assert.match(sharedLua, /\['onClientMapStart'\] = true/);

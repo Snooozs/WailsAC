@@ -2,10 +2,10 @@ local isServer = IsDuplicityVersion()
 local lastObservation = {}
 
 -- Every managed resource loads this file before its own scripts. Keep the public FiveM event API
--- compatible while putting protected traffic behind Wails's authenticated per-call intent. Calls
--- made before that intent bridge is ready are held in a small, expiring FIFO instead of entering an
--- unauthenticated startup lane. Local server TriggerEvent calls keep their normal source=0 path and
--- are deliberately not gated.
+-- compatible and switch it in two phases: the original route stays live while the Wails session is
+-- bootstrapping, then every call requires its exact authenticated intent. Holding framework start
+-- traffic until the later ready milestone deadlocks FiveM on "Awaiting scripts". Local server
+-- TriggerEvent calls keep their normal source=0 path and are deliberately not gated.
 local currentResourceName = GetCurrentResourceName()
 local originalAddEventHandler = AddEventHandler
 local originalRemoveEventHandler = RemoveEventHandler
@@ -28,7 +28,6 @@ local originalStringLower = string.lower
 local originalMathFloor = math.floor
 local originalTablePack = table.pack
 local originalTableUnpack = table.unpack
-local originalTableRemove = table.remove
 local originalSelect = select
 local originalGetGameTimer = GetGameTimer
 local originalCreateThread = CreateThread
@@ -373,7 +372,6 @@ else
     local clientNetworkEvents = {}
     local localEventDispatchActive = {}
     local declaredClientloaderSources = {}
-    local clientloaderBootstrapCompat = false
 
     local function normalizeDeclaredClientSource(value)
         if originalType(value) ~= 'string' or #value < 1 or #value > 512
@@ -404,13 +402,6 @@ else
     if originalType(originalGetNumResourceMetadata) == 'function'
         and originalType(originalGetResourceMetadata) == 'function'
     then
-        local markerOk, marker = originalPcall(
-            originalGetResourceMetadata,
-            currentResourceName,
-            'wails_clientloader_compat',
-            0
-        )
-        clientloaderBootstrapCompat = markerOk and marker == '1'
         local countOk, count = originalPcall(originalGetNumResourceMetadata, currentResourceName, 'clientloader')
         if countOk and originalType(count) == 'number'
             and count == originalMathFloor(count) and count >= 0 and count <= 1024
@@ -576,9 +567,8 @@ else
     local function acquireInstalledEventAuthorizer()
         if type(installedEventAuthorizer) == 'function' then return installedEventAuthorizer end
         -- Wails can be earlier in server.cfg yet still be loading its client export while a
-        -- managed framework fires its first callback. Probe at most four times per second: this
-        -- avoids a 64-entry startup queue hammering the export, while allowing the queued call
-        -- to survive until the bridge exists.
+        -- managed framework fires its first callback. Probe at most four times per second while
+        -- that call continues over the server-owned bootstrap route.
         if type(originalGetGameTimer) == 'function' then
             local now = originalGetGameTimer()
             if type(now) == 'number' and lastInstalledEventAuthorizerProbeAt ~= nil then
@@ -605,8 +595,8 @@ else
         if rpcName == false then return false end
         if type(caller) ~= 'table' then return false end
         local authorizer = acquireInstalledEventAuthorizer()
-        -- Missing bridge/session state is temporary, but it must never become an unauthenticated
-        -- passthrough lane. The bounded FIFO below retries this exact captured call instead.
+        -- Missing bridge/session state is the first phase of the join. The caller keeps its native
+        -- route until the server's authenticated ready witness closes that bootstrap phase.
         if type(authorizer) ~= 'function' then return nil, 'pending' end
         local results = originalTablePack(originalPcall(authorizer, eventName, caller.file, caller.line, rpcName or ''))
         if results[1] ~= true then return false end
@@ -637,112 +627,19 @@ else
         return originalTableUnpack(results, 2, results.n)
     end
 
-    local pendingInstalledServerEvents = {}
-    local pendingInstalledServerEventMax = 64
-    local pendingInstalledServerEventTtlMs = 10000
-    local pendingInstalledServerEventRetryMs = 100
-    local pendingInstalledServerEventFlushActive = false
-    local pendingInstalledServerEventWorkerRunning = false
-
-    local function installedEventNow()
-        if type(originalGetGameTimer) ~= 'function' then return 0 end
-        local ok, now = originalPcall(originalGetGameTimer)
-        if ok and type(now) == 'number' then return now end
-        return 0
-    end
-
-    local function installedEventElapsed(now, queuedAt)
-        if type(now) ~= 'number' or type(queuedAt) ~= 'number' then return 0 end
-        if now >= queuedAt then return now - queuedAt end
-        return 4294967296 - queuedAt + now
-    end
-
-    local function flushPendingInstalledServerEvents(propagateDispatchFailure)
-        if pendingInstalledServerEventFlushActive then return nil end
-        pendingInstalledServerEventFlushActive = true
-        local firstDispatchFailure = nil
-        local hasDispatchFailure = false
-        local ok, failure = originalPcall(function()
-            while #pendingInstalledServerEvents > 0 do
-                local record = pendingInstalledServerEvents[1]
-                if installedEventElapsed(installedEventNow(), record.queuedAt)
-                    >= pendingInstalledServerEventTtlMs
-                then
-                    originalTableRemove(pendingInstalledServerEvents, 1)
-                else
-                    local allowed, state = authorizeInstalledServerEvent(
-                        record.eventName,
-                        record.caller,
-                        record.args
-                    )
-                    if allowed == true then
-                        originalTableRemove(pendingInstalledServerEvents, 1)
-                        -- A serialization/runtime error in one delayed call must not strand every
-                        -- valid FIFO entry behind it. The failing record is already removed.
-                        local dispatchOk, dispatchFailure = originalPcall(dispatchInstalledServerEvent, record)
-                        if not dispatchOk and not hasDispatchFailure then
-                            hasDispatchFailure = true
-                            firstDispatchFailure = dispatchFailure
-                        end
-                    elseif state == 'pending' then
-                        break
-                    else
-                        -- A definitive policy denial can never become valid by waiting. Remove it
-                        -- so later authorized calls retain FIFO order without being starved.
-                        originalTableRemove(pendingInstalledServerEvents, 1)
-                    end
-                end
-            end
-        end)
-        pendingInstalledServerEventFlushActive = false
-        if not ok then originalError(failure, 0) end
-        if propagateDispatchFailure and hasDispatchFailure then originalError(firstDispatchFailure, 0) end
-        return nil
-    end
-
-    local function ensurePendingInstalledServerEventWorker()
-        if pendingInstalledServerEventWorkerRunning
-            or #pendingInstalledServerEvents == 0
-            or type(originalCreateThread) ~= 'function'
-            or type(originalWait) ~= 'function'
-        then
-            return
+    local function authorizeAndDispatchInstalledServerEvent(record)
+        -- The original event path must remain live until Wails has delivered the session-bound
+        -- bridge. Otherwise framework startup requests are held behind the very player bootstrap
+        -- they are required to complete, leaving FiveM on "Awaiting scripts". The server owns the
+        -- synchronized switch and accepts this path only while protection is not ready.
+        local bootstrapAllowed, bootstrapState = authorizeInstalledServerEvent(
+            record.eventName,
+            record.caller,
+            record.args
+        )
+        if bootstrapAllowed == true or bootstrapState == 'pending' then
+            return dispatchInstalledServerEvent(record)
         end
-        pendingInstalledServerEventWorkerRunning = true
-        originalCreateThread(function()
-            local ok, failure = originalPcall(function()
-                while #pendingInstalledServerEvents > 0 do
-                    flushPendingInstalledServerEvents(false)
-                    if #pendingInstalledServerEvents > 0 then
-                        originalWait(pendingInstalledServerEventRetryMs)
-                    end
-                end
-            end)
-            pendingInstalledServerEventWorkerRunning = false
-            if #pendingInstalledServerEvents > 0 then ensurePendingInstalledServerEventWorker() end
-            if not ok then originalError(failure, 0) end
-        end)
-    end
-
-    local function queueInstalledServerEvent(record)
-        -- First release any older calls whose authorization has become available. If the head is
-        -- still pending and the queue is full, drop the newest call and preserve FIFO ordering.
-        flushPendingInstalledServerEvents(false)
-        -- A resource that declared its own loader cannot start until its first loader request has
-        -- completed. Holding that request behind the Wails session creates an Awaiting-scripts
-        -- dependency cycle. The server accepts this route only for the manifest-marked resource,
-        -- only during its short bootstrap window, and only after catalog/payload policy checks.
-        if clientloaderBootstrapCompat then
-            local allowed, state = authorizeInstalledServerEvent(record.eventName, record.caller, record.args)
-            if allowed == true then return dispatchInstalledServerEvent(record) end
-            if state == 'pending' then return dispatchInstalledServerEvent(record) end
-            return nil
-        end
-        if #pendingInstalledServerEvents >= pendingInstalledServerEventMax then return nil end
-        record.queuedAt = installedEventNow()
-        pendingInstalledServerEvents[#pendingInstalledServerEvents + 1] = record
-        flushPendingInstalledServerEvents(true)
-        ensurePendingInstalledServerEventWorker()
         return nil
     end
 
@@ -751,7 +648,7 @@ else
             if isIgnoredEvent(eventName) then return originalTriggerServerEvent(eventName, ...) end
             local caller = managedCallerInfo()
             local record = { eventName = eventName, caller = caller, args = originalTablePack(...), latent = false }
-            return queueInstalledServerEvent(record)
+            return authorizeAndDispatchInstalledServerEvent(record)
         end
     end
     if type(originalTriggerLatentServerEvent) == 'function' then
@@ -759,7 +656,7 @@ else
             if isIgnoredEvent(eventName) then return originalTriggerLatentServerEvent(eventName, bps, ...) end
             local caller = managedCallerInfo()
             local record = { eventName = eventName, caller = caller, args = originalTablePack(...), bps = bps, latent = true }
-            return queueInstalledServerEvent(record)
+            return authorizeAndDispatchInstalledServerEvent(record)
         end
     end
 end

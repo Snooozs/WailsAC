@@ -62,11 +62,10 @@ assert.doesNotMatch(sharedLua, /^\s*Trigger(?:LatentServer|Server)?EventInternal
 assert.doesNotMatch(sharedLua, /validatedDispatchTick/);
 assert.match(sharedLua, /local function dispatchProtectedEvent/);
 assert.match(sharedLua, /originalCitizenCreateThreadNow\(function\(\)/);
-assert.match(sharedLua, /pendingInstalledServerEventMax = 64/);
-assert.match(sharedLua, /local function queueInstalledServerEvent/);
-assert.match(sharedLua, /if allowed == true then[\s\S]*originalPcall\(dispatchInstalledServerEvent, record\)/);
-assert.match(sharedLua, /wails_clientloader_compat/);
-assert.match(sharedLua, /if clientloaderBootstrapCompat then[\s\S]*if state == 'pending' then return dispatchInstalledServerEvent\(record\) end/);
+assert.doesNotMatch(sharedLua, /pendingInstalledServerEvents|queueInstalledServerEvent/);
+assert.match(sharedLua, /local function authorizeAndDispatchInstalledServerEvent/);
+assert.match(sharedLua, /bootstrapAllowed == true or bootstrapState == 'pending'[\s\S]*dispatchInstalledServerEvent\(record\)/);
+assert.doesNotMatch(sharedLua, /clientloaderBootstrapCompat|wails_clientloader_compat/);
 assert.match(sharedLua, /declaredClientloaderSources/);
 assert.match(sharedLua, /@@clientloader: /);
 assert.match(ingressJs, /GetNumResourceMetadata\(name, 'clientloader'\)/);
@@ -84,12 +83,11 @@ assert.match(sharedJs, /previous\.detail === detailKey/);
 assert.doesNotMatch(sharedJs, /globalThis\[internalName\]\s*=/);
 assert.doesNotMatch(sharedJs, /validatedDispatchTick/);
 assert.match(sharedJs, /function dispatchProtectedEvent/);
-assert.match(sharedJs, /pendingInstalledServerEventMax = 64/);
-assert.match(sharedJs, /function queueInstalledServerEvent/);
+assert.doesNotMatch(sharedJs, /pendingInstalledServerEvents|queueInstalledServerEvent/);
+assert.match(sharedJs, /function authorizeAndDispatchInstalledServerEvent/);
 assert.match(sharedJs, /installedEventElapsed\(now, lastInstalledEventAuthorizerProbeAt\)/);
-assert.match(sharedJs, /if \(authorization === true\) \{[\s\S]*dispatchInstalledServerEvent\(record\)/);
-assert.match(sharedJs, /wails_clientloader_compat/);
-assert.match(sharedJs, /if \(clientloaderBootstrapCompat\) \{[\s\S]*authorization === "pending"/);
+assert.match(sharedJs, /bootstrapAuthorization === true \|\| bootstrapAuthorization === "pending"/);
+assert.doesNotMatch(sharedJs, /clientloaderBootstrapCompat|wails_clientloader_compat/);
 for (const bootstrapEvent of ["hostingSession", "hostedSession", "sessionHostResult", "getMapDirectives", "playerSpawned", "onClientMapStart"]) {
   assert.ok(sharedLua.includes(`['${bootstrapEvent}'] = true`), `${bootstrapEvent} must bypass Lua trigger protection`);
   assert.ok(sharedJs.includes(`"${bootstrapEvent}"`), `${bootstrapEvent} must bypass JS trigger protection`);
@@ -133,8 +131,7 @@ assert.match(serverLua, /currentNetworkId == entry\.entityNetId/);
 assert.match(serverLua, /function WailsSessionSecurityPrivate\.reviveRecentVictims/);
 assert.match(clientLua, /mustSynchronizeState = Trusted\.InstalledPersistentObservationNatives\[nativeName\] == true/);
 assert.match(serverLua, /function WailsSessionSecurityPrivate\.allowAutoClientLoaderBootstrapEvent/);
-assert.match(serverLua, /function WailsSessionSecurityPrivate\.allowClientloaderBootstrapEvent/);
-assert.match(serverLua, /wails_clientloader_compat/);
+assert.doesNotMatch(serverLua, /allowClientloaderBootstrapEvent|wails_clientloader_compat/);
 assert.match(serverLua, /entry\.phase = 'strict'/);
 assert.match(serverLua, /resource\.outgoing/);
 assert.match(serverLua, /isCriticalInstalledEventName\(eventName\)/);
@@ -419,72 +416,6 @@ const autoBootstrapResults = runLuaVector(`
 `, 8);
 assert.deepEqual(autoBootstrapResults, [1, 1, 0, 0, 1, 0, 0, 0]);
 
-const clientloaderCompatBootstrapStart = serverLua.indexOf(
-  "function WailsSessionSecurityPrivate.isClientloaderBootstrapCompatResource",
-);
-const clientloaderCompatBootstrapEnd = serverLua.indexOf(
-  "function WailsSessionSecurityPrivate.beginAutoClientLoaderBootstrap",
-  clientloaderCompatBootstrapStart,
-);
-assert.ok(clientloaderCompatBootstrapStart >= 0 && clientloaderCompatBootstrapEnd > clientloaderCompatBootstrapStart);
-const clientloaderCompatBootstrapLua = serverLua.slice(
-  clientloaderCompatBootstrapStart,
-  clientloaderCompatBootstrapEnd,
-);
-const clientloaderCompatBootstrapResults = runLuaVector(`
-  local now, destinationVerified = 1000, true
-  WailsSessionSecurityPrivate = {
-    timerModulus = 2147483648,
-    connectionEpochs = { [44] = 7 },
-    installedClientloaderBootstraps = {},
-    sharedInstallerResourceCatalog = {
-      core = {
-        status = 'instrumented',
-        outgoing = { ['lua\\0__clientloader_core\\0loader.lua\\01'] = true },
-      },
-    },
-  }
-  function GetGameTimer() return now end
-  function GetResourceMetadata(resource, key)
-    return resource == 'core' and key == 'wails_clientloader_compat' and '1' or nil
-  end
-  function GetNumResourceMetadata(resource, key)
-    return resource == 'core' and key == 'clientloader' and 1 or 0
-  end
-  trustedPcall = pcall
-  function WailsSessionSecurityPrivate.isInstalledIntegrationResource(resource) return resource == 'core' end
-  function WailsSessionSecurityPrivate.normalizeInstalledRpcName(value)
-    if value == nil or value == '' then return nil end
-    return value
-  end
-  function WailsSessionSecurityPrivate.isCriticalInstalledEventName(_) return false end
-  function WailsSessionSecurityPrivate.installedEventDestinationVerified(_, runtime, eventName)
-    return destinationVerified and runtime == 'lua' and eventName == '__clientloader_core'
-  end
-  function WailsSessionSecurityPrivate.timerReached(current, deadline) return current >= deadline end
-  function WailsSessionSecurityPrivate.allowInstalledEventPolicy(_, _, _, _, _, payload)
-    return type(payload) == 'table' and payload.valid == true
-  end
-  ${clientloaderCompatBootstrapLua}
-  local payload = { valid = true }
-  local first = WailsSessionSecurityPrivate.allowClientloaderBootstrapEvent(
-    44, 'core', 'lua', '__clientloader_core', payload
-  )
-  local rpc = WailsSessionSecurityPrivate.allowClientloaderBootstrapEvent(
-    44, 'core', 'lua', '__clientloader_core', { valid = true, rpcName = 'money:give' }
-  )
-  now = 11001
-  local expired = WailsSessionSecurityPrivate.allowClientloaderBootstrapEvent(
-    44, 'core', 'lua', '__clientloader_core', payload
-  )
-  destinationVerified = false
-  local unknown = WailsSessionSecurityPrivate.allowClientloaderBootstrapEvent(
-    44, 'core', 'lua', '__clientloader_core', payload
-  )
-  return first and 1 or 0, rpc and 1 or 0, expired and 1 or 0, unknown and 1 or 0
-`, 4);
-assert.deepEqual(clientloaderCompatBootstrapResults, [1, 0, 0, 0]);
-
 const luaClientGateResults = runLuaVector(`
   local sent, intents = {}, {}
   local callbacks = {}
@@ -649,9 +580,9 @@ const luaPendingSessionResults = runLuaVector(`
   return before, #sent, bridgeCalls, sent[1], sent[2]
 `, 5);
 assert.deepEqual(luaPendingSessionResults, [
-  0,
+  1,
   2,
-  3,
+  2,
   "inventory:take:7",
   "inventory:take:7",
 ]);
@@ -664,7 +595,6 @@ const luaExistingClientloaderBootstrapResults = runLuaVector(`
   function GetInvokingResource() return nil end
   function GetNumResourceMetadata(_, key) return key == 'clientloader' and 1 or 0 end
   function GetResourceMetadata(_, key)
-    if key == 'wails_clientloader_compat' then return '1' end
     if key == 'clientloader' then return 'scripts/core/client/main.lua' end
     return nil
   end
@@ -718,7 +648,7 @@ const luaLateBridgeResults = runLuaVector(`
   return before, #sent, sent[1], sent[2]
 `, 4);
 assert.deepEqual(luaLateBridgeResults, [
-  0,
+  1,
   2,
   "inventory:late-bridge:7",
   "inventory:late-bridge:7",
@@ -753,12 +683,12 @@ const luaBoundedPendingQueueResults = runLuaVector(`
   return before, #sent, sent[1], sent[64], sent[65], sawDroppedNewest and 1 or 0
 `, 6);
 assert.deepEqual(luaBoundedPendingQueueResults, [
-  0,
   65,
+  66,
   1,
   64,
-  66,
-  0,
+  65,
+  1,
 ]);
 
 const luaPendingWorkerResults = runLuaVector(`
@@ -793,12 +723,9 @@ const luaPendingWorkerResults = runLuaVector(`
   managedCall()
   local before = #sent
   ready = true
-  local worker = threads[#threads]
-  local ok, failure = coroutine.resume(worker)
-  if not ok then error(failure) end
-  return before, #sent, sent[1], authorizationCalls, coroutine.status(worker)
+  return before, #sent, sent[1], authorizationCalls, #threads
 `, 5);
-assert.deepEqual(luaPendingWorkerResults, [0, 1, 7, 3, "dead"]);
+assert.deepEqual(luaPendingWorkerResults, [1, 1, 7, 1, 1]);
 
 const luaPendingTtlResults = runLuaVector(`
   local sent, threads = {}, {}
@@ -827,14 +754,11 @@ const luaPendingTtlResults = runLuaVector(`
   ))()
   managedCall(1)
   now = 11001
-  local worker = threads[#threads]
-  local ok, failure = coroutine.resume(worker)
-  if not ok then error(failure) end
   ready = true
   managedCall(2)
-  return #sent, sent[1], coroutine.status(worker)
-`, 3);
-assert.deepEqual(luaPendingTtlResults, [1, 2, "dead"]);
+  return #sent, sent[1], sent[2], #threads
+`, 4);
+assert.deepEqual(luaPendingTtlResults, [2, 1, 2, 1]);
 
 const luaPendingFailureIsolationResults = runLuaVector(`
   local sent, threads = {}, {}
@@ -864,15 +788,11 @@ const luaPendingFailureIsolationResults = runLuaVector(`
     "return function(value) TriggerServerEvent('inventory:failing-startup', value) end",
     '@managed_resource/client.lua'
   ))()
-  managedCall(1)
+  local firstOk = pcall(managedCall, 1)
   managedCall(2)
-  ready = true
-  local worker = threads[#threads]
-  local ok, failure = coroutine.resume(worker)
-  if not ok then error(failure) end
-  return #sent, sent[1], coroutine.status(worker)
-`, 3);
-assert.deepEqual(luaPendingFailureIsolationResults, [1, 2, "dead"]);
+  return firstOk and 1 or 0, #sent, sent[1], #threads
+`, 4);
+assert.deepEqual(luaPendingFailureIsolationResults, [0, 1, 2, 1]);
 
 const luaDeclaredClientloaderResults = runLuaVector(`
   local sent, intents = {}, {}
@@ -1302,7 +1222,6 @@ const legacyLoaderClientRuntime = {
   GetCurrentResourceName: () => "core",
   GetGameTimer: () => 1000,
   GetInvokingResource: () => null,
-  GetResourceMetadata: (_resource, key) => key === "wails_clientloader_compat" ? "1" : null,
   IsDuplicityVersion: () => false,
   TriggerServerEventInternal(eventName, ...args) { legacyLoaderEmittedEvents.push({ eventName, args }); },
   emitNet(eventName, ...args) {
@@ -1323,7 +1242,7 @@ vm.runInContext("emitNet('__clientloader_core', 9)", legacyLoaderClientContext, 
   timeout: 5000,
 });
 assert.deepEqual(legacyLoaderEmittedEvents, [{ eventName: "__clientloader_core", args: [9] }],
-  "a manifest-marked existing JS loader must not wait for a later Wails session");
+  "an existing JS loader must not wait for a later Wails session");
 
 const pendingEmittedEvents = [];
 const pendingFlushTimers = [];
@@ -1361,12 +1280,11 @@ vm.runInContext("emitNet('inventory:startup', 9)", pendingClientContext, {
   filename: "@managed_resource/startup.js",
   timeout: 5000,
 });
-assert.deepEqual(pendingEmittedEvents, [],
-  "a managed startup event must remain queued while protection is pending");
-pendingBridgeReady = true;
-pendingFlushTimers.shift().callback();
 assert.deepEqual(pendingEmittedEvents, [{ eventName: "inventory:startup", args: [9] }],
-  "the retry timer must flush an authorized call without another event invocation");
+  "managed startup traffic must retain its original route while protection is pending");
+assert.equal(pendingFlushTimers.length, 0,
+  "the bootstrap route must not depend on a retry timer that can deadlock startup");
+pendingBridgeReady = true;
 vm.runInContext("emitNet('inventory:ready', 10)", pendingClientContext, {
   filename: "@managed_resource/startup.js",
   timeout: 5000,
@@ -1374,7 +1292,7 @@ vm.runInContext("emitNet('inventory:ready', 10)", pendingClientContext, {
 assert.deepEqual(pendingEmittedEvents, [
   { eventName: "inventory:startup", args: [9] },
   { eventName: "inventory:ready", args: [10] },
-], "authorized startup traffic must flush in FIFO order");
+], "the same wrapper must continue through the authenticated bridge once available");
 
 const lateBridgeEmittedEvents = [];
 let lateBridgeNow = 4_294_967_200;
@@ -1404,8 +1322,9 @@ vm.runInContext("emitNet('inventory:late-bridge', 9)", lateBridgeContext, {
   filename: "@managed_resource/startup.js",
   timeout: 5000,
 });
-assert.deepEqual(lateBridgeEmittedEvents, [],
-  "a missing Wails bridge must not create a passthrough lane");
+assert.deepEqual(lateBridgeEmittedEvents, [
+  { eventName: "inventory:late-bridge", args: [9] },
+], "a missing Wails bridge must not hold the framework bootstrap");
 lateBridgeAvailable = true;
 lateBridgeNow = 154;
 vm.runInContext("emitNet('inventory:protected', 10)", lateBridgeContext, {
@@ -1415,7 +1334,7 @@ vm.runInContext("emitNet('inventory:protected', 10)", lateBridgeContext, {
 assert.deepEqual(lateBridgeEmittedEvents, [
   { eventName: "inventory:late-bridge", args: [9] },
   { eventName: "inventory:protected", args: [10] },
-], "a late bridge must authorize and flush captured calls in FIFO order");
+], "a late bridge must take over subsequent calls without replaying bootstrap traffic");
 
 const boundedPendingEvents = [];
 let boundedPendingReady = false;
@@ -1446,16 +1365,16 @@ for (let value = 1; value <= 65; value += 1) {
     timeout: 5000,
   });
 }
-assert.deepEqual(boundedPendingEvents, [], "pending traffic must never dispatch before authorization");
+assert.equal(boundedPendingEvents.length, 65,
+  "pre-ready startup traffic must not be silently capped by the obsolete FIFO");
 boundedPendingReady = true;
 vm.runInContext("emitNet('inventory:bounded-startup', 66)", boundedPendingContext, {
   filename: "@managed_resource/startup.js",
   timeout: 5000,
 });
-assert.equal(boundedPendingEvents.length, 65, "the startup FIFO must remain bounded at 64 entries");
+assert.equal(boundedPendingEvents.length, 66);
 assert.deepEqual(boundedPendingEvents.slice(0, 3), [1, 2, 3]);
-assert.deepEqual(boundedPendingEvents.slice(-2), [64, 66]);
-assert.equal(boundedPendingEvents.includes(65), false, "a full FIFO must drop the newest call");
+assert.deepEqual(boundedPendingEvents.slice(-2), [65, 66]);
 
 const expiringPendingEvents = [];
 const expiringPendingTimers = [];
@@ -1492,14 +1411,14 @@ vm.runInContext("emitNet('inventory:expiring-startup', 1)", expiringPendingConte
   timeout: 5000,
 });
 expiringPendingNow = 11_001;
-expiringPendingTimers.shift().callback();
-assert.deepEqual(expiringPendingEvents, [], "a pending JS call must expire after ten seconds");
+assert.equal(expiringPendingTimers.length, 0);
+assert.deepEqual(expiringPendingEvents, [1], "bootstrap traffic must not expire before delivery");
 expiringPendingReady = true;
 vm.runInContext("emitNet('inventory:expiring-startup', 2)", expiringPendingContext, {
   filename: "@managed_resource/startup.js",
   timeout: 5000,
 });
-assert.deepEqual(expiringPendingEvents, [2], "an expired call must never accompany later traffic");
+assert.deepEqual(expiringPendingEvents, [1, 2]);
 
 const failingPendingEvents = [];
 const failingPendingTimers = [];
@@ -1533,16 +1452,17 @@ const failingPendingRuntime = {
 failingPendingRuntime.globalThis = failingPendingRuntime;
 const failingPendingContext = vm.createContext(failingPendingRuntime);
 vm.runInContext(sharedJs, failingPendingContext, { filename: sharedJsPath, timeout: 5000 });
-for (const value of [1, 2]) {
-  vm.runInContext(`emitNet('inventory:failing-startup', ${value})`, failingPendingContext, {
-    filename: "@managed_resource/startup.js",
-    timeout: 5000,
-  });
-}
-failingPendingReady = true;
-failingPendingTimers.shift().callback();
+assert.throws(() => vm.runInContext("emitNet('inventory:failing-startup', 1)", failingPendingContext, {
+  filename: "@managed_resource/startup.js",
+  timeout: 5000,
+}), /unserializable startup payload/);
+vm.runInContext("emitNet('inventory:failing-startup', 2)", failingPendingContext, {
+  filename: "@managed_resource/startup.js",
+  timeout: 5000,
+});
+assert.equal(failingPendingTimers.length, 0);
 assert.deepEqual(failingPendingEvents, [2],
-  "one delayed trigger failure must not strand a later authorized JS call");
+  "one bootstrap trigger failure must not strand a later call");
 
 const netHandlers = new Map();
 let consumeAllowed = false;
@@ -1647,18 +1567,53 @@ const installedEventConsumerEnd = serverLua.indexOf(
 const installedEventConsumer = serverLua.slice(installedEventConsumerStart, installedEventConsumerEnd);
 assert.match(
   installedEventConsumer,
-  /not WailsSessionSecurityPrivate\.isInstalledEventProtectionReady\(targetId\)[\s\S]*allowClientloaderBootstrapEvent\([\s\S]*return true/,
-  "the only pre-ready route must be the bounded manifest-declared clientloader compatibility path",
+  /if not WailsSessionSecurityPrivate\.isInstalledEventProtectionReady\(targetId\) then[\s\S]*payload\.valid ~= true[\s\S]*return true/,
+  "the bounded original route must stay live until the authenticated ready switch",
 );
-assert.doesNotMatch(installedEventConsumer, /if not WailsSessionSecurityPrivate\.isInstalledEventProtectionReady\(targetId\) then return true/);
 assert.ok(
   installedEventConsumer.indexOf("consumeInstalledServerEventIntent(")
-    < installedEventConsumer.indexOf("allowClientloaderBootstrapEvent(")
-    && installedEventConsumer.indexOf("allowClientloaderBootstrapEvent(")
+    < installedEventConsumer.indexOf("isInstalledEventProtectionReady(targetId)")
+    && installedEventConsumer.indexOf("isInstalledEventProtectionReady(targetId)")
     < installedEventConsumer.indexOf("allowAutoClientLoaderBootstrapEvent("),
-  "an authenticated intent must precede both bounded bootstrap compatibility fallbacks",
+  "an authenticated intent must precede both bounded bootstrap fallbacks",
 );
 assert.match(installedEventConsumer, /return false\s*\nend\)/);
+const installedEventBootstrapResults = runLuaVector(`
+  local consumer, ready, intentAllowed, autoAllowed = nil, false, false, false
+  exports = function(name, callback)
+    if name == 'ConsumeInstalledServerEvent' then consumer = callback end
+  end
+  function trustedGetInvokingResource() return 'framework' end
+  function GetPlayerName(src) return src == 44 and 'Player' or nil end
+  WailsSessionSecurityPrivate = {}
+  function WailsSessionSecurityPrivate.isInstalledIntegrationResource(resource)
+    return resource == 'framework'
+  end
+  function WailsSessionSecurityPrivate.consumeInstalledServerEventIntent()
+    return intentAllowed
+  end
+  function WailsSessionSecurityPrivate.promoteAutoClientLoaderBootstrap() return true end
+  function WailsSessionSecurityPrivate.isInstalledEventProtectionReady() return ready end
+  function WailsSessionSecurityPrivate.allowAutoClientLoaderBootstrapEvent() return autoAllowed end
+  function logPlayerDev() end
+  ${installedEventConsumer}
+  local valid = { valid = true, count = 2, bytes = 24, depth = 1, rpcName = 'framework:load' }
+  local preReadyRpc = consumer('esx:triggerServerCallback', 44, 'lua', valid)
+  local malformed = consumer('esx:triggerServerCallback', 44, 'lua', {
+    valid = false, count = 2, bytes = 24, depth = 1, rpcName = 'framework:load'
+  })
+  local malformedRpc = consumer('esx:triggerServerCallback', 44, 'lua', {
+    valid = true, count = 2, bytes = 24, depth = 1, rpcName = false
+  })
+  ready = true
+  local readyWithoutIntent = consumer('esx:triggerServerCallback', 44, 'lua', valid)
+  intentAllowed = true
+  local readyWithIntent = consumer('esx:triggerServerCallback', 44, 'lua', valid)
+  return preReadyRpc and 1 or 0, malformed and 1 or 0, malformedRpc and 1 or 0,
+    readyWithoutIntent and 1 or 0, readyWithIntent and 1 or 0
+`, 5);
+assert.deepEqual(installedEventBootstrapResults, [1, 0, 0, 0, 1],
+  "framework RPC startup must pass only before the authenticated ready switch or with an exact intent");
 assert.match(serverLua, /installedRpcDestinationVerified/);
 assert.match(serverLua, /intent\.rpcName == rpcName/);
 assert.match(serverLua, /installedActionNativeCategories\[nativeName\]/);
@@ -2024,7 +1979,7 @@ try {
   assert.match(coreManifest, /clientloader \{/);
   assert.doesNotMatch(coreManifest, /wails_auto_clientloader|@Wails\/stuff\/clientloader/);
   assert.match(coreManifest, /@Wails\/stuff\/shared\/shared\.lua/);
-  assert.match(coreManifest, /wails_clientloader_compat '1'/);
+  assert.doesNotMatch(coreManifest, /wails_clientloader_compat/);
   assert.ok(!fs.existsSync(path.join(corePath, ".wails-clientloader-state.json")));
   for (const entry of ["scripts/client/main.lua", "frontend/index.html", "frontend/ui.js"]) {
     assert.ok(coreManifest.includes(`'${entry}'`), `existing Core loader entry ${entry} must be preserved`);

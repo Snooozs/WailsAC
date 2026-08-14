@@ -10,7 +10,6 @@ const CLIENTLOADER_BLOCK_START = "-- Wails auto clientloader (managed)";
 const CLIENTLOADER_BLOCK_END = "-- /Wails auto clientloader";
 const CLIENTLOADER_MARKER = "1";
 const CLIENTLOADER_PATH = "@Wails/stuff/clientloader/clientloader.lua";
-const CLIENTLOADER_COMPAT_MARKER = "1";
 const CLIENTLOADER_STATE_FILE = ".wails-clientloader-state.json";
 const CLIENTLOADER_STATE_VERSION = 1;
 // txAdmin's monitor resource is part of the FXServer artifact, starts before ordinary resources,
@@ -279,14 +278,13 @@ function removeManagedManifestEntries(source) {
   return { content: cleaned.replace(/^\s*(?:\r?\n)+/, ""), newline };
 }
 
-function buildManagedManifest(source, needsLua, needsJs, needsClientloaderCompat) {
+function buildManagedManifest(source, needsLua, needsJs) {
   const { content, newline } = removeManagedManifestEntries(source);
   if (!needsLua && !needsJs) return content;
   const lines = [
     MANAGED_BLOCK_START,
     `wails_shared_integration '${INSTALL_MARKER}'`,
   ];
-  if (needsClientloaderCompat) lines.push(`wails_clientloader_compat '${CLIENTLOADER_COMPAT_MARKER}'`);
   if (needsLua) lines.push(`shared_script '${SHARED_LUA_PATH}'`);
   if (needsJs) lines.push(`shared_script '${SHARED_JS_PATH}'`);
   lines.push(MANAGED_BLOCK_END, "");
@@ -715,12 +713,12 @@ async function runInstaller(input) {
       const wantsAutoClientLoader = autoClientLoaderEnabled
         && !ignoredResource
         && !AUTO_CLIENTLOADER_IGNORED_RESOURCES.has(normalizedName);
-      const existingClientLoader = scanStaticManifestDeclarations(baseManifest, new Set(["clientloader"]));
-      const hasExistingClientLoader = existingClientLoader.dynamic
-        || existingClientLoader.declarations.length > 0;
       let transformedManifest = baseManifest;
       let autoClientLoaderManaged = false;
       if (wantsAutoClientLoader) {
+        const existingClientLoader = scanStaticManifestDeclarations(baseManifest, new Set(["clientloader"]));
+        const hasExistingClientLoader = existingClientLoader.dynamic
+          || existingClientLoader.declarations.length > 0;
         let transformation;
         if (hasExistingClientLoader) {
           // A loader is part of the target resource's own bootstrap and trust model. Replacing even
@@ -744,15 +742,7 @@ async function runInstaller(input) {
           summary.clientLoader.skipped += 1;
         }
       }
-      // A resource that already owns a clientloader has an order-sensitive bootstrap of its own.
-      // Keep the Wails hooks, but mark this narrow compatibility case so the runtime can pass only
-      // its catalogued, non-sensitive initial loader requests before the Wails session exists.
-      const next = buildManagedManifest(
-        transformedManifest,
-        needsLua,
-        needsJs,
-        !uninstall && !ignoredResource && hasExistingClientLoader,
-      );
+      const next = buildManagedManifest(transformedManifest, needsLua, needsJs);
       const nextHash = sha256Text(nodeCrypto, next);
       if (autoClientLoaderManaged) {
         const nextState = {
@@ -862,8 +852,6 @@ function installRuntimeHooks() {
   const trustedError = Error;
   const trustedDateNow = Date.now.bind(Date);
   const originalGetGameTimer = globalThis.GetGameTimer;
-  const originalGetResourceMetadata = globalThis.GetResourceMetadata;
-  const originalSetTimeout = globalThis.setTimeout;
   const lastObservation = new Map();
   const currentResourceName = typeof GetCurrentResourceName === "function" ? GetCurrentResourceName() : "";
 
@@ -1190,12 +1178,6 @@ function isIgnoredEvent(eventName) {
   } else {
     const clientNetworkEvents = new Set();
     const localEventDispatchActive = new Set();
-    let clientloaderBootstrapCompat = false;
-    try {
-      clientloaderBootstrapCompat = typeof originalGetResourceMetadata === "function"
-        && originalGetResourceMetadata(currentResourceName, "wails_clientloader_compat", 0) === "1";
-    } catch (_) {}
-
     function managedCallerInfo() {
       if (!currentResourceName) return null;
       let stack = "";
@@ -1306,8 +1288,8 @@ function isIgnoredEvent(eventName) {
     function acquireInstalledEventAuthorizer() {
       if (typeof installedEventAuthorizer === "function") return installedEventAuthorizer;
       // Wails can be earlier in server.cfg yet still be loading its client export while a
-      // managed framework fires its first callback. Do not let every queued event hammer the
-      // export; a bounded 250ms retry is sufficient for resource bootstrap.
+      // managed framework fires its first callback. Bound export probes to four per second while
+      // calls continue over the server-owned bootstrap route.
       const now = installedEventNow();
       if (Number.isFinite(now) && Number.isFinite(lastInstalledEventAuthorizerProbeAt)
           && installedEventElapsed(now, lastInstalledEventAuthorizerProbeAt)
@@ -1340,18 +1322,11 @@ function isIgnoredEvent(eventName) {
       if (rpcName === false) return false;
       if (!caller) return false;
       const authorizer = acquireInstalledEventAuthorizer();
-      // Missing bridge/session state is temporary, but never an unauthenticated passthrough.
-      // The bounded FIFO below retries this exact captured call until it can be authorized.
+      // Missing bridge/session state is the first join phase. Keep the native route live until the
+      // server's authenticated ready witness closes that bootstrap phase.
       if (typeof authorizer !== "function") return "pending";
       try { return authorizer(eventName, caller.file, caller.line, rpcName || ""); } catch (_) { return false; }
     }
-
-    const pendingInstalledServerEvents = [];
-    const pendingInstalledServerEventMax = 64;
-    const pendingInstalledServerEventTtlMs = 10_000;
-    const pendingInstalledServerEventRetryMs = 100;
-    let pendingInstalledServerEventFlushActive = false;
-    let pendingInstalledServerEventTimer = null;
 
     function installedEventElapsed(now, queuedAt) {
       if (!Number.isFinite(now) || !Number.isFinite(queuedAt)) return 0;
@@ -1366,72 +1341,18 @@ function isIgnoredEvent(eventName) {
       return trigger(record.eventName, ...record.args);
     }
 
-    function flushPendingInstalledServerEvents(propagateDispatchFailure = false) {
-      if (pendingInstalledServerEventFlushActive) return;
-      pendingInstalledServerEventFlushActive = true;
-      let firstDispatchFailure;
-      let hasDispatchFailure = false;
-      try {
-        while (pendingInstalledServerEvents.length > 0) {
-          const record = pendingInstalledServerEvents[0];
-          if (installedEventElapsed(installedEventNow(), record.queuedAt)
-              >= pendingInstalledServerEventTtlMs) {
-            pendingInstalledServerEvents.shift();
-            continue;
-          }
-          const authorization = authorizeInstalledServerEvent(record.eventName, record.args, record.caller);
-          if (authorization === true) {
-            pendingInstalledServerEvents.shift();
-            try { dispatchInstalledServerEvent(record); } catch (error) {
-              if (!hasDispatchFailure) { hasDispatchFailure = true; firstDispatchFailure = error; }
-            }
-            continue;
-          }
-          if (authorization === "pending") break;
-          // Definitive denials cannot become valid by waiting and must not starve later calls.
-          pendingInstalledServerEvents.shift();
-        }
-      } finally {
-        pendingInstalledServerEventFlushActive = false;
+    function authorizeAndDispatchInstalledServerEvent(record) {
+      // Preserve FiveM's original route until Wails has delivered the session-bound bridge. Holding
+      // framework startup requests behind their own player bootstrap causes "Awaiting scripts".
+      // The server owns the synchronized switch and closes this lane once protection is ready.
+      const bootstrapAuthorization = authorizeInstalledServerEvent(
+        record.eventName,
+        record.args,
+        record.caller,
+      );
+      if (bootstrapAuthorization === true || bootstrapAuthorization === "pending") {
+        return dispatchInstalledServerEvent(record);
       }
-      if (propagateDispatchFailure && hasDispatchFailure) throw firstDispatchFailure;
-    }
-
-    function schedulePendingInstalledServerEventFlush() {
-      if (pendingInstalledServerEventTimer !== null
-          || pendingInstalledServerEvents.length === 0
-          || typeof originalSetTimeout !== "function") return;
-      pendingInstalledServerEventTimer = originalSetTimeout(() => {
-        pendingInstalledServerEventTimer = null;
-        try { flushPendingInstalledServerEvents(false); } finally {
-          schedulePendingInstalledServerEventFlush();
-        }
-      }, pendingInstalledServerEventRetryMs);
-      if (pendingInstalledServerEventTimer
-          && typeof pendingInstalledServerEventTimer.unref === "function") {
-        pendingInstalledServerEventTimer.unref();
-      }
-    }
-
-    function queueInstalledServerEvent(record) {
-      // Release authorized older calls first. A full queue drops only the newest call, retaining
-      // bounded memory and the order of every already-captured startup event.
-      flushPendingInstalledServerEvents(false);
-      // An existing resource loader has to receive its own first, catalogued bootstrap reply
-      // before the protected Wails session can exist. The server allows this marker-bound route
-      // only inside its short bootstrap window and still validates the event/payload catalog.
-      if (clientloaderBootstrapCompat) {
-        const authorization = authorizeInstalledServerEvent(record.eventName, record.args, record.caller);
-        if (authorization === true || authorization === "pending") {
-          return dispatchInstalledServerEvent(record);
-        }
-        return undefined;
-      }
-      if (pendingInstalledServerEvents.length >= pendingInstalledServerEventMax) return undefined;
-      record.queuedAt = installedEventNow();
-      pendingInstalledServerEvents.push(record);
-      flushPendingInstalledServerEvents(true);
-      schedulePendingInstalledServerEventFlush();
       return undefined;
     }
 
@@ -1441,7 +1362,9 @@ function isIgnoredEvent(eventName) {
       globalThis[triggerName] = function (eventName, ...args) {
         if (isIgnoredEvent(eventName)) return originalTrigger(eventName, ...args);
         const caller = managedCallerInfo();
-        return queueInstalledServerEvent({ eventName, args, caller, latent: false, trigger: originalTrigger });
+        return authorizeAndDispatchInstalledServerEvent({
+          eventName, args, caller, latent: false, trigger: originalTrigger,
+        });
       };
     }
     const originalLatentTrigger = globalThis.TriggerLatentServerEvent;
@@ -1449,7 +1372,7 @@ function isIgnoredEvent(eventName) {
       globalThis.TriggerLatentServerEvent = function (eventName, bps, ...args) {
         if (isIgnoredEvent(eventName)) return originalLatentTrigger(eventName, bps, ...args);
         const caller = managedCallerInfo();
-        return queueInstalledServerEvent({
+        return authorizeAndDispatchInstalledServerEvent({
           eventName, args, caller, latent: true, bps, trigger: originalLatentTrigger,
         });
       };
