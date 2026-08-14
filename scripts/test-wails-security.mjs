@@ -9972,6 +9972,26 @@ const stableUpvalueCaptureBlock = blockBetween(
   "local function captureStableUpvalues(fn, excludedNames)",
   "local publicClosureBaselines = {",
 );
+const isEnabledClosureBaselineBlock = blockBetween(
+  client,
+  "label = 'IsEnabled',",
+  "label = 'isDetectionEnabled',",
+);
+const isEnabledLiveRepairBlock = blockBetween(
+  client,
+  "if trustedDetectionConfig ~= trustedSessionState.detectionConfig then",
+  "if detectionConfigRevision ~= trustedDetectionConfigRevision then",
+);
+assert.match(isEnabledClosureBaselineBlock, /trustedDetectionConfig = true/);
+assert.match(isEnabledClosureBaselineBlock, /trustedDetectionConfigSnapshot = true/);
+assert.match(
+  isEnabledLiveRepairBlock,
+  /trustedDetectionConfig = trustedSessionState\.detectionConfig/,
+);
+assert.match(
+  isEnabledLiveRepairBlock,
+  /trustedDetectionConfigSnapshot = trustedSessionState\.detectionConfigSnapshot/,
+);
 const liveSessionRepairBlock = blockBetween(
   client,
   "if sessionToken ~= trustedSessionState.token then",
@@ -10058,6 +10078,93 @@ assert.equal(
   "closure-upvalue:secureSend.transportEpoch",
 );
 lua.lua_close(transportEpochRuntimeVm);
+
+// A valid wails:init replaces the private config table and its immutable snapshot together. Both
+// are legitimate live IsEnabled upvalues, not boot-time constants. The old public-closure baseline
+// froze their initial empty tables, then emitted public-closure-upvalue on heartbeat/2 and
+// disconnected every clean client. The session-owned mirrors retain an independent current value
+// for a later malicious upvalue replacement.
+const isEnabledConfigVm = lauxlib.luaL_newstate();
+lualib.luaL_openlibs(isEnabledConfigVm);
+const isEnabledConfigVector = `
+  local findings = {}
+  local function reportTamper(context, detail)
+    findings[#findings + 1] = context .. ':' .. detail
+  end
+  local Trusted = {
+    type = type,
+    rawget = rawget,
+    rawset = rawset,
+    tostring = tostring,
+    debug = { getupvalue = debug.getupvalue },
+  }
+  local detectionConfig = {}
+  local trustedDetectionConfig = detectionConfig
+  local trustedDetectionConfigSnapshot = {}
+  local trustedSessionState = {
+    detectionConfig = detectionConfig,
+    detectionConfigSnapshot = trustedDetectionConfigSnapshot,
+  }
+  local clientFullyInitialized = false
+  local trustedClientFullyInitialized = false
+  local function updateDetectionConfigBaseline(config)
+    local snapshot = {}
+    for key, value in next, config do snapshot[key] = value end
+    trustedDetectionConfig = config
+    trustedDetectionConfigSnapshot = snapshot
+    trustedSessionState.detectionConfig = config
+    trustedSessionState.detectionConfigSnapshot = snapshot
+  end
+  ${trustedIsEnabledBlock}
+  local trustedIsEnabled = trustedIsEnabledBody
+  ${stableUpvalueCaptureBlock}
+  local baseline = captureStableUpvalues(trustedIsEnabled, {
+    detectionConfig = true,
+    trustedDetectionConfig = true,
+    trustedDetectionConfigSnapshot = true,
+    clientFullyInitialized = true,
+    trustedClientFullyInitialized = true,
+  })
+
+  detectionConfig = { Teleport = true, NoClip = false }
+  updateDetectionConfigBaseline(detectionConfig)
+  clientFullyInitialized = true
+  trustedClientFullyInitialized = true
+  local staticDrift = false
+  local mutableWasCaptured = false
+  for index, expected in pairs(baseline) do
+    if expected.name == 'trustedDetectionConfig' or expected.name == 'trustedDetectionConfigSnapshot' then
+      mutableWasCaptured = true
+    end
+    local name, value = debug.getupvalue(trustedIsEnabled, index)
+    if name ~= expected.name or value ~= expected.value then staticDrift = true end
+  end
+  local enabledAfterInit = trustedIsEnabled('Teleport')
+  local findingsAfterInit = #findings
+
+  -- An in-place upvalue replacement after init is restored from the separately retained current
+  -- session mirrors, while a normal authenticated init never generates the false-positive.
+  trustedDetectionConfig = { Teleport = false }
+  trustedDetectionConfigSnapshot = { Teleport = false }
+  ${isEnabledLiveRepairBlock}
+  local enabledAfterRepair = trustedIsEnabled('Teleport')
+  return enabledAfterInit, not staticDrift, not mutableWasCaptured,
+    findingsAfterInit == 0, enabledAfterRepair, #findings == 2
+`;
+assert.equal(
+  lauxlib.luaL_loadstring(isEnabledConfigVm, to_luastring(isEnabledConfigVector)),
+  lua.LUA_OK,
+  "IsEnabled live config-upvalue vector must compile",
+);
+assert.equal(
+  lua.lua_pcall(isEnabledConfigVm, 0, 6, 0),
+  lua.LUA_OK,
+  "IsEnabled live config-upvalue vector must run",
+);
+for (let stackIndex = -6; stackIndex <= -1; stackIndex += 1) {
+  assert.equal(lua.lua_toboolean(isEnabledConfigVm, stackIndex), true);
+}
+lua.lua_close(isEnabledConfigVm);
 
 // Run the exact production registration admission block against closures shaped like Cfx's
 // scheduler.lua. RemoveEventHandler deliberately closes over localized `error` + eventHandlers

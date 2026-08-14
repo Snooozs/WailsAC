@@ -5856,6 +5856,8 @@ local trustedSessionState = {
 local detectionConfig = {} -- nothing enabled until the server relays real config via wails:init
 local trustedDetectionConfig = detectionConfig
 local trustedDetectionConfigSnapshot = {}
+trustedSessionState.detectionConfig = detectionConfig
+trustedSessionState.detectionConfigSnapshot = trustedDetectionConfigSnapshot
 -- Evidence is opt-in and starts disabled until the server-authenticated init carries the Panel
 -- setting. This is also checked by the NUI callback and the encrypted evidence-control handler.
 local gameplayProofEnabled = false
@@ -5868,6 +5870,8 @@ local function updateDetectionConfigBaseline(config)
     for key, value in Trusted.next, config do snapshot[key] = value end
     trustedDetectionConfig = config
     trustedDetectionConfigSnapshot = snapshot
+    trustedSessionState.detectionConfig = config
+    trustedSessionState.detectionConfigSnapshot = snapshot
 end
 
 local function sanitizeDetectionConfig(config)
@@ -8445,6 +8449,8 @@ local publicClosureBaselines = {
         -- detectionConfig is replaced whenever a valid server init/config update arrives.
         upvalues = captureStableUpvalues(trustedIsEnabled, {
             detectionConfig = true,
+            trustedDetectionConfig = true,
+            trustedDetectionConfigSnapshot = true,
             clientFullyInitialized = true,
             trustedClientFullyInitialized = true,
         }),
@@ -8539,6 +8545,16 @@ verifyTrustedPublicClosures = function()
         isDetectionEnabled = trustedIsDetectionEnabled
         if reportTamper then reportTamper('closure-upvalue', 'legacy-gate.isDetectionEnabled') end
     end
+    if trustedDetectionConfig ~= trustedSessionState.detectionConfig then
+        trustedDetectionConfig = trustedSessionState.detectionConfig
+        if reportTamper then reportTamper('closure-upvalue', 'IsEnabled.trustedDetectionConfig') end
+    end
+    if trustedDetectionConfigSnapshot ~= trustedSessionState.detectionConfigSnapshot then
+        trustedDetectionConfigSnapshot = trustedSessionState.detectionConfigSnapshot
+        if reportTamper then
+            reportTamper('closure-upvalue', 'IsEnabled.trustedDetectionConfigSnapshot')
+        end
+    end
     if detectionConfig ~= trustedDetectionConfig then
         detectionConfig = trustedDetectionConfig
         if reportTamper then reportTamper('closure-upvalue', 'IsEnabled.detectionConfig') end
@@ -8591,6 +8607,18 @@ verifyTrustedPublicClosures = function()
     ) and closureIntegrityOk
     closureIntegrityOk = restoreNamedUpvalue(
         trustedIsEnabledBody, 'IsEnabled', 'detectionConfig', trustedDetectionConfig
+    ) and closureIntegrityOk
+    closureIntegrityOk = restoreNamedUpvalue(
+        trustedIsEnabledBody,
+        'IsEnabled',
+        'trustedDetectionConfig',
+        trustedSessionState.detectionConfig
+    ) and closureIntegrityOk
+    closureIntegrityOk = restoreNamedUpvalue(
+        trustedIsEnabledBody,
+        'IsEnabled',
+        'trustedDetectionConfigSnapshot',
+        trustedSessionState.detectionConfigSnapshot
     ) and closureIntegrityOk
     closureIntegrityOk = restoreNamedUpvalue(
         trustedIsEnabledBody, 'IsEnabled', 'clientFullyInitialized', trustedClientFullyInitialized
