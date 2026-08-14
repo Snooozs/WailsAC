@@ -67,7 +67,7 @@ assert.match(client, /internalAddEventHandler\('CEventShockingExplosion'/);
 assert.match(client, /internalAddEventHandler\('CEventShockingFire'/);
 assert.match(client, /deleteOwnedDestroyedVehicle\(vehicle\)/);
 assert.match(client, /native\('GetInvokingResource', nil\) ~= nil/);
-assert.match(client, /now - state\.lastShotTime >= 50/);
+assert.match(client, /\(now - state\.lastShotTime\) % 4294967296 >= 50/);
 assert.match(client, /trajectoryDeviation > 3\.0/);
 assert.match(client, /screenDeviation > 210/);
 assert.match(client, /recentSuspicious >= 3/);
@@ -92,8 +92,9 @@ assert.match(client, /rangeModifier > 1\.0/);
 for (const spoofId of [1, 2, 3, 4, 5, 7, 8]) {
   assert.ok(client.includes(`contradiction #${spoofId}`), `missing weapon spoof contradiction #${spoofId}`);
 }
-assert.match(client, /shotAt - suite\.states\.lastShotAt < 500/);
-assert.match(client, /report\('InfiniteAmmo', 'Weapon ammo did not decrease between consecutive shots/);
+assert.match(client, /sampleElapsed > 25 and sampleElapsed <= 15000/);
+assert.match(client, /if infiniteCount >= 3 then/);
+assert.match(client, /report\('InfiniteAmmo', 'Weapon ammo did not decrease across three shots:/);
 assert.match(client, /report\('AntiNoReload', 'Weapon clip stayed unchanged while reserve ammo changed/);
 assert.match(client, /enabled\('AntiInfiniteStamina'\) and not hasGrant\('stamina'\)/);
 assert.match(client, /native\('IsPedSprinting', false, ped\)/);
