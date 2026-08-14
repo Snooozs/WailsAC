@@ -1815,7 +1815,7 @@ for (const match of clientCodeWithoutLineComments.matchAll(/(?<![\.:A-Za-z0-9_])
 const protectedGlobalsBlock = blockBetween(
   client,
   "local protectedGlobalFunctions = {",
-  "threadRuntime.create(function()",
+  "local function repairProtectedMetatable",
 );
 const protectedGlobalNames = new Set(
   [...protectedGlobalsBlock.matchAll(/'([A-Za-z0-9_]+)'/g)].map((match) => match[1]),
@@ -1827,6 +1827,47 @@ for (const requiredName of [
 ]) {
   assert.ok(protectedGlobalNames.has(requiredName), `missing protected global function: ${requiredName}`);
 }
+assert.match(
+  protectedGlobalsBlock,
+  /Trusted\.rawget\(globalEnvironment, name\) == value/,
+  "only values that still occupy a real global slot may join the public-global watchdog",
+);
+
+// nativeSnapshot also carries private Wails authority mirrors. They are deliberately not globals;
+// adding one to protectedGlobalFunctions makes the watchdog write its own missing _G slot and then
+// report global-native-slot on a clean join. Exercise the production enumeration with both shapes.
+const protectedGlobalsVm = lauxlib.luaL_newstate();
+lualib.luaL_openlibs(protectedGlobalsVm);
+const protectedGlobalsVector = `
+  local publicBridge = function() end
+  local privatePulseReader = function() return 0 end
+  local globalEnvironment = { PublicBridge = publicBridge }
+  local nativeSnapshot = {
+    PublicBridge = publicBridge,
+    __wailsGameplayThreadPulseReader = privatePulseReader,
+    __wailsPrivateAuthority = function() end,
+  }
+  local Trusted = { next = next, type = type, rawget = rawget }
+  ${protectedGlobalsBlock}
+  return protectedGlobalFunctionSet.PublicBridge == true,
+    protectedGlobalFunctionSet.__wailsGameplayThreadPulseReader == nil,
+    protectedGlobalFunctionSet.__wailsPrivateAuthority == nil,
+    globalEnvironment.__wailsGameplayThreadPulseReader == nil
+`;
+assert.equal(
+  lauxlib.luaL_loadstring(protectedGlobalsVm, to_luastring(protectedGlobalsVector)),
+  lua.LUA_OK,
+  "private native-snapshot authority filter must compile",
+);
+assert.equal(
+  lua.lua_pcall(protectedGlobalsVm, 0, 4, 0),
+  lua.LUA_OK,
+  "private native-snapshot authority filter must run",
+);
+for (let stackIndex = -4; stackIndex <= -1; stackIndex += 1) {
+  assert.equal(lua.lua_toboolean(protectedGlobalsVm, stackIndex), true);
+}
+lua.lua_close(protectedGlobalsVm);
 // The user-owned Noclip block is reviewed separately from the executable native-call baseline.
 // This works whether the block is temporarily disabled with --[[ ... ]] or active in a local test.
 const clientLineEnding = client.includes("\r\n") ? "\r\n" : "\n";

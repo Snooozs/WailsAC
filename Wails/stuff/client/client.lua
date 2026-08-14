@@ -3149,13 +3149,21 @@ local protectedGlobalFunctions = {
 -- The static list above preserves explicit review intent, but FiveM artifacts add/remove globals
 -- over time. Protect every function that was actually enumerable at this boot as well, so a new
 -- Cfx runtime helper cannot silently sit outside the watchdog merely because its name was unknown
--- when this file was written.
+-- when this file was written. `nativeSnapshot` also holds a few Wails-private authority mirrors;
+-- they are intentionally never globals. Adding one of those helpers to this loop made the
+-- watchdog create a missing `_G.__wails…` slot and report its own write as global-native-slot on
+-- a clean join. Only a snapshot function that still occupies the same real global slot belongs
+-- to the public-global watchdog.
 local protectedGlobalFunctionSet = {}
 for i = 1, #protectedGlobalFunctions do
     protectedGlobalFunctionSet[protectedGlobalFunctions[i]] = true
 end
 for name, value in Trusted.next, nativeSnapshot do
-    if Trusted.type(value) == 'function' and not protectedGlobalFunctionSet[name] then
+    if Trusted.type(name) == 'string'
+        and Trusted.type(value) == 'function'
+        and Trusted.rawget(globalEnvironment, name) == value
+        and not protectedGlobalFunctionSet[name]
+    then
         protectedGlobalFunctionSet[name] = true
         protectedGlobalFunctions[#protectedGlobalFunctions + 1] = name
     end
