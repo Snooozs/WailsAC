@@ -11,7 +11,7 @@ const server = fs.readFileSync(path.join(root, "Wails", "stuff", "server", "serv
 
 // Sampling is deliberately bounded, not frame-wide. This frustrates a fixed restore cadence while
 // keeping the established confirmation windows and ignore conditions unchanged.
-assert.match(client, /Trusted\.Citizen\.Wait\(Trusted\.math\.random\(1100, 1400\)\)/);
+assert.match(client, /waitForGameplayDetection\('nativeInvariant', Trusted\.math\.random\(1100, 1400\)\)/);
 assert.match(client, /waitForGameplayDetection\('noClipV1V15', Trusted\.math\.random\(850, 1150\)\)/);
 assert.match(client, /waitForGameplayDetection\('noClipLegacy', Trusted\.math\.random\(1700, 2300\)\)/);
 assert.match(
@@ -35,7 +35,7 @@ function movementFindings(sample) {
   }
   const movementRate = sample.distance / Math.max(0.001, sample.elapsedSeconds);
   const findings = [];
-  if (sample.distance > 250) findings.push("teleport");
+  if (sample.distance > 50) findings.push("teleport");
   if (sample.speed > 15 && movementRate > 12) findings.push("speed");
   if (movementRate > 8 && sample.speed < 1.5 && Math.abs(sample.dz) > 1.5) findings.push("noclip");
   if (sample.distance > 10 && movementRate > 12 && sample.speed < 1.5 && Math.abs(sample.dz) <= 1.5) {
@@ -66,6 +66,35 @@ function confirmedAfter(samples, finding, threshold) {
   }
   return false;
 }
+function teleportConfirmedWithinWindow(samples, threshold = 2, windowMs = 8000) {
+  let startedAt = null;
+  let count = 0;
+  for (const sample of samples) {
+    if (sample.at - (startedAt ?? sample.at) > windowMs) {
+      startedAt = null;
+      count = 0;
+    }
+    if (movementFindings(sample).includes("teleport")) {
+      if (startedAt === null) startedAt = sample.at;
+      count += 1;
+      if (count >= threshold) return true;
+    }
+  }
+  return false;
+}
+const teleportHit = { ...base, distance: 60, dz: 0, speed: 0.2 };
+assert.equal(teleportConfirmedWithinWindow([
+  { ...teleportHit, at: 0 },
+  { ...base, distance: 1, dz: 0, speed: 1, at: 1000 },
+  { ...teleportHit, at: 7000 },
+]), true, "a clean sample between two >50m hits must not erase the first strike inside 8s");
+function finiteTrustedPosition(sample) {
+  return sample != null
+    && [sample.x, sample.y, sample.z].every((value) => Number.isFinite(value));
+}
+assert.equal(finiteTrustedPosition({ x: Number.NaN, y: 0, z: 0 }), false);
+assert.equal(finiteTrustedPosition({ x: Number.POSITIVE_INFINITY, y: 0, z: 0 }), false);
+assert.equal(finiteTrustedPosition({ x: 200, y: 0, z: 0 }), true);
 const horizontalToggle = { ...base, distance: 13, dz: 0, speed: 0.2 };
 assert.equal(confirmedAfter([horizontalToggle, horizontalToggle], "noclip-horizontal", 3), false);
 assert.equal(confirmedAfter([horizontalToggle, horizontalToggle, horizontalToggle], "noclip-horizontal", 3), true);

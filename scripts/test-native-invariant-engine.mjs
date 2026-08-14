@@ -4,10 +4,12 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { lua, lauxlib, lualib, to_luastring, to_jsstring } from "fengari";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const client = fs.readFileSync(path.join(repoRoot, "Wails", "stuff", "client", "client.lua"), "utf8");
 const server = fs.readFileSync(path.join(repoRoot, "Wails", "stuff", "server", "server.lua"), "utf8");
+const ingress = fs.readFileSync(path.join(repoRoot, "Wails", "stuff", "server", "ingress.js"), "utf8");
 
 for (const kind of ["equality", "implication", "exclusive", "range", "sequence", "cross-check"]) {
   assert.match(client, new RegExp(`rule\\.kind == '${kind.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}'`));
@@ -31,12 +33,19 @@ for (const rule of [
 
 assert.match(client, /classification = 'telemetry-only'/);
 assert.match(client, /secureSend\('native_invariant'/);
+assert.match(
+  ingress,
+  /native_invariant:\s*Object\.freeze\(\{ maxBytes: 16 \* 1024, burst: 12 \}\)/,
+  "native-invariant telemetry must be admitted by the encrypted ingress kind allowlist",
+);
 assert.doesNotMatch(client.match(/-- Native invariant engine[\s\S]*?-- Legacy gameplay detection suite/)?.[0] ?? "", /BanPlayer|reportTamper/);
 assert.match(client, /entityGeneration = entityGeneration/);
 assert.match(client, /connectionGeneration = connectionGeneration/);
 assert.match(client, /policyRevision = detectionConfigRevision/);
-assert.match(client, /nextRule = nextRule % #rules \+ 1/);
-assert.match(client, /Trusted\.Citizen\.Wait\(Trusted\.math\.random\(1100, 1400\)\)/);
+assert.match(client, /for ruleIndex = 1, #rules do\s*\n\s*local rule = rules\[ruleIndex\]/);
+assert.doesNotMatch(client, /local nextRule = 1|nextRule = nextRule % #rules/);
+assert.match(client, /waitForGameplayDetection\('nativeInvariant', Trusted\.math\.random\(1100, 1400\)\)/);
+assert.match(client, /nativeInvariant = \{ pulse = 0, committed = 0 \}/);
 assert.match(client, /catalogNative\('IsPedArmed', '\(ped,7\)', 'boolean'/);
 assert.match(client, /catalogNative\('GetSelectedPedWeapon', '\(ped\)', 'hash'/);
 assert.match(client, /armed = pinned\('IsPedArmed', ctx\.ped, 7\) == true/);
@@ -86,10 +95,58 @@ assert.equal(evaluate({ kind: "range", value: "health", minimum: 0, maximum: 10_
 assert.equal(evaluate({ kind: "equality", left: "speed", right: "velocity", epsilon: 2 }, { speed: 20, velocity: 1 }), true);
 assert.equal(evaluate({ kind: "equality", left: "speed", right: "velocity", epsilon: 2 }, { speed: 20, velocity: 19.5 }), false);
 
+// A native hook may return a plain Lua-style object rather than CitizenFX's vector userdata. The
+// sequence rule must remain total for both representations and must not depend on overloaded
+// subtraction, which would terminate the long-running invariant worker for ordinary tables.
+const coordinateHelperMatch = client.match(
+  /^    local function coordinateDistance\(current, previous\)[\s\S]*?^    end/m,
+);
+assert.ok(coordinateHelperMatch, "coordinateDistance helper must remain extractable for a Lua runtime vector");
+const coordinateVm = lauxlib.luaL_newstate();
+lualib.luaL_openlibs(coordinateVm);
+const coordinateRuntime = `
+local Trusted = { type = type, math = { huge = math.huge, sqrt = math.sqrt } }
+local function finiteNumber(value)
+    return Trusted.type(value) == 'number' and value == value
+        and value ~= Trusted.math.huge and value ~= -Trusted.math.huge
+end
+local function vectorMagnitude(value)
+    if Trusted.type(value) ~= 'vector3' and Trusted.type(value) ~= 'table' then return nil end
+    local x, y, z = value.x, value.y, value.z
+    if not finiteNumber(x) or not finiteNumber(y) or not finiteNumber(z) then return nil end
+    return Trusted.math.sqrt(x * x + y * y + z * z)
+end
+${coordinateHelperMatch[0]}
+assert(coordinateDistance({ x = 4, y = 6, z = 3 }, { x = 1, y = 2, z = 3 }) == 5)
+assert(coordinateDistance({ x = 4, y = 'bad', z = 3 }, { x = 1, y = 2, z = 3 }) == nil)
+assert(coordinateDistance({ x = 4, y = 6, z = 3 }, { x = 1, y = 2, z = 3 }) == 5)
+`;
+const coordinateStatus = lauxlib.luaL_dostring(coordinateVm, to_luastring(coordinateRuntime));
+const coordinateError = coordinateStatus === lua.LUA_OK
+  ? "" : to_jsstring(lua.lua_tostring(coordinateVm, -1));
+lua.lua_close(coordinateVm);
+assert.equal(coordinateStatus, lua.LUA_OK, `plain-table coordinate runtime vector failed: ${coordinateError}`);
+const coordinateRuleStart = client.indexOf("name = 'coordinate-delta-sequence'");
+const coordinateRuleEnd = client.indexOf("name = 'health-range'", coordinateRuleStart);
+assert.notEqual(coordinateRuleStart, -1);
+assert.notEqual(coordinateRuleEnd, -1);
+const coordinateRule = client.slice(coordinateRuleStart, coordinateRuleEnd);
+assert.match(coordinateRule, /local delta = coordinateDistance\(values\.coords, history\.coords\)/);
+assert.doesNotMatch(coordinateRule, /values\.coords\s*-\s*history\.coords/);
+
 // An isolated fake is observable; a fully consistent fake remains client-indistinguishable until
 // an independent server value is available. This is the deliberate trust-boundary behavior.
 const crossCheck = { kind: "cross-check", client: "client", server: "server", epsilon: 3 };
 assert.equal(evaluate(crossCheck, { client: 250, server: 3 }), true);
 assert.equal(evaluate(crossCheck, { client: 250, server: undefined }), false);
+
+// Cadence regression: every rule is sampled per 1.1-1.4s cycle. Even at maximum jitter, the
+// third consecutive observation lands at 2.8s and therefore fits the smallest 8s rule window.
+const maximumJitterMs = 1_400;
+const smallestThreeSampleWindowMs = 8_000;
+assert.ok(
+  maximumJitterMs * (3 - 1) < smallestThreeSampleWindowMs,
+  "three invariant samples must be reachable inside the narrowest confirmation window",
+);
 
 console.log("native invariant catalog/evaluator attack vectors: PASS");

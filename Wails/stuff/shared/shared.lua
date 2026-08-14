@@ -2,12 +2,13 @@ local isServer = IsDuplicityVersion()
 local lastObservation = {}
 
 -- Every managed resource loads this file before its own scripts. Keep the public FiveM event API
--- compatible and switch it in two phases, matching WaveShield's startup behavior: the original
--- event path remains live until Wails confirms this player's protected path, then every callback is
--- put behind Wails's authenticated per-call intent. Local server TriggerEvent calls keep their
--- normal source=0 path and are deliberately not gated.
+-- compatible while putting protected traffic behind Wails's authenticated per-call intent. Calls
+-- made before that intent bridge is ready are held in a small, expiring FIFO instead of entering an
+-- unauthenticated startup lane. Local server TriggerEvent calls keep their normal source=0 path and
+-- are deliberately not gated.
 local currentResourceName = GetCurrentResourceName()
 local originalAddEventHandler = AddEventHandler
+local originalRemoveEventHandler = RemoveEventHandler
 local originalRegisterNetEvent = RegisterNetEvent
 local originalRegisterServerEvent = RegisterServerEvent
 local originalTriggerEvent = TriggerEvent
@@ -27,8 +28,12 @@ local originalStringLower = string.lower
 local originalMathFloor = math.floor
 local originalTablePack = table.pack
 local originalTableUnpack = table.unpack
+local originalTableRemove = table.remove
 local originalSelect = select
 local originalGetGameTimer = GetGameTimer
+local originalCreateThread = CreateThread
+local originalWait = Wait
+local originalCitizenCreateThreadNow = originalType(Citizen) == 'table' and Citizen.CreateThreadNow or nil
 local originalGetConvar = GetConvar
 local originalPerformHttpRequest = PerformHttpRequest
 local originalGetNumResourceMetadata = GetNumResourceMetadata
@@ -143,7 +148,11 @@ end
 
 if isServer then
     local networkEvents = {}
-    local validatedDispatchTick = {}
+    local protectedEventCallbacks = {}
+    local protectedEventCallbacksDirty = {}
+    local protectedEventDispatchers = {}
+    local protectedHandlerEntries = {}
+    local nextProtectedHandlerHandle = -1
 
     local function describePayload(...)
         local packed = originalTablePack(...)
@@ -186,34 +195,96 @@ if isServer then
         return { count = packed.n, bytes = bytes, depth = maxDepth, valid = valid }
     end
 
-    local function guardedHandler(eventName, callback)
-        if type(callback) ~= 'function' then return callback end
-        return function(...)
-            local sender = tonumber(source)
-            if sender and sender > 0 and networkEvents[eventName] == true then
-                local now = GetGameTimer()
-                local cacheKey = tostring(sender) .. '\0' .. eventName
-                if validatedDispatchTick[cacheKey] ~= now then
-                    local allowed = false
-                    local payload = describePayload(...)
-                    payload.rpcName = installedRpcName(eventName, ...)
-                    pcall(function()
-                        allowed = exports.Wails:ConsumeInstalledServerEvent(
-                            eventName,
-                            sender,
-                            'lua',
-                            payload
-                        ) == true
-                    end)
-                    if not allowed then return end
-                    -- Multiple handlers for the same event in one resource run in the same Cfx
-                    -- scheduler tick. Validate the network dispatch once, then let those sibling
-                    -- callbacks observe the same legitimate call without granting another tick.
-                    validatedDispatchTick[cacheKey] = now
+    local function dispatchProtectedEvent(eventName, ...)
+        local sender = tonumber(source)
+        if sender and sender > 0 and networkEvents[eventName] == true then
+            local allowed = false
+            local payload = describePayload(...)
+            payload.rpcName = installedRpcName(eventName, ...)
+            originalPcall(function()
+                allowed = exports.Wails:ConsumeInstalledServerEvent(
+                    eventName,
+                    sender,
+                    'lua',
+                    payload
+                ) == true
+            end)
+            -- This dispatcher is invoked once for every real Cfx event delivery. Authorizing
+            -- here (rather than in each sibling handler with a same-tick cache) means a replay
+            -- in the same scheduler tick still needs and consumes its own intent.
+            if not allowed then return nil end
+        end
+
+        local callbacks = protectedEventCallbacks[eventName]
+        if type(callbacks) ~= 'table' then return nil end
+        if protectedEventCallbacksDirty[eventName] == true then
+            local activeCallbacks = {}
+            for index = 1, #callbacks do
+                local entry = callbacks[index]
+                if type(entry) == 'table' and entry.active == true then
+                    activeCallbacks[#activeCallbacks + 1] = entry
                 end
             end
-            return callback(...)
+            callbacks = activeCallbacks
+            protectedEventCallbacks[eventName] = callbacks
+            protectedEventCallbacksDirty[eventName] = nil
         end
+
+        local packedArgs = originalTablePack(...)
+        local callbackCount = #callbacks
+        for index = 1, callbackCount do
+            local entry = callbacks[index]
+            if entry.active == true then
+                local callback = entry.callback
+                if type(originalCitizenCreateThreadNow) == 'function' then
+                    -- FiveM's native event routine starts every registered handler in its own
+                    -- CreateThreadNow coroutine. Preserve that yield/error isolation after the
+                    -- one-per-dispatch authorization step instead of serializing siblings here.
+                    originalCitizenCreateThreadNow(function()
+                        callback(originalTableUnpack(packedArgs, 1, packedArgs.n))
+                    end, 'event ' .. eventName .. ' [wails-installed-dispatch]')
+                else
+                    -- Non-FiveM test/fallback runtimes may not expose the scheduler primitive.
+                    callback(originalTableUnpack(packedArgs, 1, packedArgs.n))
+                end
+            end
+        end
+        return nil
+    end
+
+    local function ensureProtectedDispatcher(eventName)
+        if protectedEventDispatchers[eventName] ~= nil then return true end
+        if type(originalAddEventHandler) ~= 'function' then return false end
+        protectedEventDispatchers[eventName] = true
+        local ok, registration = originalPcall(
+            originalAddEventHandler,
+            eventName,
+            function(...) return dispatchProtectedEvent(eventName, ...) end
+        )
+        if not ok then
+            protectedEventDispatchers[eventName] = nil
+            originalError(registration, 0)
+        end
+        protectedEventDispatchers[eventName] = registration or true
+        return true
+    end
+
+    local function addProtectedEventHandler(eventName, callback)
+        if type(callback) ~= 'function' then
+            return originalAddEventHandler(eventName, callback)
+        end
+        if not ensureProtectedDispatcher(eventName) then return nil end
+        local handle = { key = nextProtectedHandlerHandle, name = eventName }
+        nextProtectedHandlerHandle = nextProtectedHandlerHandle - 1
+        local entry = { active = true, callback = callback, eventName = eventName, handle = handle }
+        local callbacks = protectedEventCallbacks[eventName]
+        if type(callbacks) ~= 'table' then
+            callbacks = {}
+            protectedEventCallbacks[eventName] = callbacks
+        end
+        callbacks[#callbacks + 1] = entry
+        protectedHandlerEntries[handle] = entry
+        return handle
     end
 
     if type(originalAddEventHandler) == 'function' then
@@ -221,7 +292,38 @@ if isServer then
             if not validEventName(eventName) or isIgnoredEvent(eventName) then
                 return originalAddEventHandler(eventName, callback)
             end
-            return originalAddEventHandler(eventName, guardedHandler(eventName, callback))
+            return addProtectedEventHandler(eventName, callback)
+        end
+    end
+
+    if type(originalRemoveEventHandler) == 'function' then
+        RemoveEventHandler = function(handle)
+            local entry = protectedHandlerEntries[handle]
+            if type(entry) == 'table' then
+                entry.active = false
+                protectedHandlerEntries[handle] = nil
+                local hasActiveCallbacks = false
+                for index = 1, #(protectedEventCallbacks[entry.eventName] or {}) do
+                    local sibling = protectedEventCallbacks[entry.eventName][index]
+                    if type(sibling) == 'table' and sibling.active == true then
+                        hasActiveCallbacks = true
+                        break
+                    end
+                end
+                if hasActiveCallbacks then
+                    protectedEventCallbacksDirty[entry.eventName] = true
+                else
+                    protectedEventCallbacks[entry.eventName] = nil
+                    protectedEventCallbacksDirty[entry.eventName] = nil
+                    local dispatcherHandle = protectedEventDispatchers[entry.eventName]
+                    if dispatcherHandle ~= true then
+                        originalRemoveEventHandler(dispatcherHandle)
+                        protectedEventDispatchers[entry.eventName] = nil
+                    end
+                end
+                return nil
+            end
+            return originalRemoveEventHandler(handle)
         end
     end
 
@@ -232,7 +334,7 @@ if isServer then
         networkEvents[eventName] = true
         local registration = registerFunction(eventName)
         if type(callback) == 'function' then
-            return originalAddEventHandler(eventName, guardedHandler(eventName, callback))
+            return addProtectedEventHandler(eventName, callback)
         end
         return registration
     end
@@ -495,9 +597,8 @@ else
         if rpcName == false then return false end
         if type(caller) ~= 'table' then return false end
         local authorizer = acquireInstalledEventAuthorizer()
-        -- WaveShield deliberately keeps its original event route live until tokenization is ready.
-        -- Mirror that behavior here: a validated managed call uses the original route immediately
-        -- while Wails is bootstrapping; it is never held in a retry queue that can stall a framework.
+        -- Missing bridge/session state is temporary, but it must never become an unauthenticated
+        -- passthrough lane. The bounded FIFO below retries this exact captured call instead.
         if type(authorizer) ~= 'function' then return nil, 'pending' end
         local results = originalTablePack(originalPcall(authorizer, eventName, caller.file, caller.line, rpcName or ''))
         if results[1] ~= true then return false end
@@ -528,14 +629,111 @@ else
         return originalTableUnpack(results, 2, results.n)
     end
 
+    local pendingInstalledServerEvents = {}
+    local pendingInstalledServerEventMax = 64
+    local pendingInstalledServerEventTtlMs = 10000
+    local pendingInstalledServerEventRetryMs = 100
+    local pendingInstalledServerEventFlushActive = false
+    local pendingInstalledServerEventWorkerRunning = false
+
+    local function installedEventNow()
+        if type(originalGetGameTimer) ~= 'function' then return 0 end
+        local ok, now = originalPcall(originalGetGameTimer)
+        if ok and type(now) == 'number' then return now end
+        return 0
+    end
+
+    local function installedEventElapsed(now, queuedAt)
+        if type(now) ~= 'number' or type(queuedAt) ~= 'number' then return 0 end
+        if now >= queuedAt then return now - queuedAt end
+        return 4294967296 - queuedAt + now
+    end
+
+    local function flushPendingInstalledServerEvents(propagateDispatchFailure)
+        if pendingInstalledServerEventFlushActive then return nil end
+        pendingInstalledServerEventFlushActive = true
+        local firstDispatchFailure = nil
+        local hasDispatchFailure = false
+        local ok, failure = originalPcall(function()
+            while #pendingInstalledServerEvents > 0 do
+                local record = pendingInstalledServerEvents[1]
+                if installedEventElapsed(installedEventNow(), record.queuedAt)
+                    >= pendingInstalledServerEventTtlMs
+                then
+                    originalTableRemove(pendingInstalledServerEvents, 1)
+                else
+                    local allowed, state = authorizeInstalledServerEvent(
+                        record.eventName,
+                        record.caller,
+                        record.args
+                    )
+                    if allowed == true then
+                        originalTableRemove(pendingInstalledServerEvents, 1)
+                        -- A serialization/runtime error in one delayed call must not strand every
+                        -- valid FIFO entry behind it. The failing record is already removed.
+                        local dispatchOk, dispatchFailure = originalPcall(dispatchInstalledServerEvent, record)
+                        if not dispatchOk and not hasDispatchFailure then
+                            hasDispatchFailure = true
+                            firstDispatchFailure = dispatchFailure
+                        end
+                    elseif state == 'pending' then
+                        break
+                    else
+                        -- A definitive policy denial can never become valid by waiting. Remove it
+                        -- so later authorized calls retain FIFO order without being starved.
+                        originalTableRemove(pendingInstalledServerEvents, 1)
+                    end
+                end
+            end
+        end)
+        pendingInstalledServerEventFlushActive = false
+        if not ok then originalError(failure, 0) end
+        if propagateDispatchFailure and hasDispatchFailure then originalError(firstDispatchFailure, 0) end
+        return nil
+    end
+
+    local function ensurePendingInstalledServerEventWorker()
+        if pendingInstalledServerEventWorkerRunning
+            or #pendingInstalledServerEvents == 0
+            or type(originalCreateThread) ~= 'function'
+            or type(originalWait) ~= 'function'
+        then
+            return
+        end
+        pendingInstalledServerEventWorkerRunning = true
+        originalCreateThread(function()
+            local ok, failure = originalPcall(function()
+                while #pendingInstalledServerEvents > 0 do
+                    flushPendingInstalledServerEvents(false)
+                    if #pendingInstalledServerEvents > 0 then
+                        originalWait(pendingInstalledServerEventRetryMs)
+                    end
+                end
+            end)
+            pendingInstalledServerEventWorkerRunning = false
+            if #pendingInstalledServerEvents > 0 then ensurePendingInstalledServerEventWorker() end
+            if not ok then originalError(failure, 0) end
+        end)
+    end
+
+    local function queueInstalledServerEvent(record)
+        -- First release any older calls whose authorization has become available. If the head is
+        -- still pending and the queue is full, drop the newest call and preserve FIFO ordering.
+        flushPendingInstalledServerEvents(false)
+        if #pendingInstalledServerEvents >= pendingInstalledServerEventMax then return nil end
+        record.queuedAt = installedEventNow()
+        pendingInstalledServerEvents[#pendingInstalledServerEvents + 1] = record
+        flushPendingInstalledServerEvents(true)
+        ensurePendingInstalledServerEventWorker()
+        return nil
+    end
+
     if type(originalTriggerServerEvent) == 'function' then
         TriggerServerEvent = function(eventName, ...)
             if isIgnoredEvent(eventName) then return originalTriggerServerEvent(eventName, ...) end
             local caller = managedCallerInfo()
             local record = { eventName = eventName, caller = caller, args = originalTablePack(...), latent = false }
-            local allowed, state = authorizeInstalledServerEvent(eventName, caller, record.args)
-            if allowed or state == 'pending' then return dispatchInstalledServerEvent(record) end
-            return nil
+            return queueInstalledServerEvent(record)
         end
     end
     if type(originalTriggerLatentServerEvent) == 'function' then
@@ -543,9 +741,7 @@ else
             if isIgnoredEvent(eventName) then return originalTriggerLatentServerEvent(eventName, bps, ...) end
             local caller = managedCallerInfo()
             local record = { eventName = eventName, caller = caller, args = originalTablePack(...), bps = bps, latent = true }
-            local allowed, state = authorizeInstalledServerEvent(eventName, caller, record.args)
-            if allowed or state == 'pending' then return dispatchInstalledServerEvent(record) end
-            return nil
+            return queueInstalledServerEvent(record)
         end
     end
 end

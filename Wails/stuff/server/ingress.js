@@ -2854,6 +2854,7 @@ const WailsTransportV2 = (() => {
         webrtc_client_event: Object.freeze({ maxBytes: 128 * 1024, burst: 60 }),
         evidence_upload: Object.freeze({ maxBytes: 96 * 1024, burst: 4, evidenceBurst: 20 }),
         native_watch: Object.freeze({ maxBytes: 64 * 1024, burst: 60 }),
+        native_invariant: Object.freeze({ maxBytes: 16 * 1024, burst: 12 }),
     });
     const MAX_UINT64 = (1n << 64n) - 1n;
     // Keep carrier names within conservative lengths while retaining distinct lanes for selective

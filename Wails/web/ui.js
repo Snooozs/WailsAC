@@ -540,7 +540,7 @@
   // a bounded number of times instead of silently leaving the transport uninitialised forever.
   function announceBrowserReady(attempt = 0) {
     nuiCallback('secure_transport_browser_ready', {}).catch((error) => {
-      if (attempt >= 20) {
+      if (attempt >= 240) {
         reportStatus('browser_ready_failed', error && error.message ? error.message : String(error));
         return;
       }
@@ -2080,12 +2080,12 @@
   // default-disabled detector completely silent while preserving it when explicitly enabled.
   let legacyDevtoolsSignalInFlight = false;
   function signalLegacyDevtoolsInspection() {
-    if (legacyDevtoolsSignalInFlight) return;
+    if (legacyDevtoolsSignalInFlight || !webrtcBrowserCapabilityConfirmed) return;
     legacyDevtoolsSignalInFlight = true;
     fetch(`https://${GetParentResourceName()}/legacy_devtools`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json; charset=UTF-8' },
-      body: '{}',
+      body: JSON.stringify({ browserCapability: webrtcBrowserCapability }),
     })
       .catch(() => {})
       .finally(() => {
@@ -2106,11 +2106,12 @@
   });
 
   async function runLegacyDevtoolsProbe() {
+    if (!webrtcBrowserCapabilityConfirmed) return;
     try {
       const response = await fetch(`https://${GetParentResourceName()}/legacy_devtools_config`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json; charset=UTF-8' },
-        body: '{}',
+        body: JSON.stringify({ browserCapability: webrtcBrowserCapability }),
       });
       if (!response.ok) return;
       const body = await response.json();

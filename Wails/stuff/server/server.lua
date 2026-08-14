@@ -161,6 +161,11 @@ local WailsSessionSecurityPrivate = {
     -- matching client report during the already-issued grant duration.
     clientReportActionWindows = {},
     installedActionDurationMs = 3000,
+    clientReportDeliveryGraceMs = 5000,
+    alwaysOnClientReportTypes = {
+        AntiVanity = true,
+        AntiTriggerClientEvent = true,
+    },
     installedPersistentStates = {},
     deadPlayersByAttacker = {},
     installedEntityIntents = {},
@@ -199,10 +204,12 @@ local WailsSessionSecurityPrivate = {
         AntiInvincible = { protection = true }, AntiOverrideHealthStats = { protection = true },
         AntiInfiniteRefill = { protection = true }, AntiNoCombatDamages = { protection = true },
         AntiInfiniteStamina = { stamina = true }, AntiInputBox = { ui = true },
+        AntiLuaMenu = { ui = true }, AntiVoiceExploits = { voice = true },
         AimBot = { camera = true }, SilentAim = { camera = true, weapon = true },
         ExplosiveBullets = { weapon = true }, AntiNoRecoil = { weapon = true },
         AntiAmmoCheating = { weapon = true }, InfiniteAmmo = { weapon = true }, AntiNoReload = { weapon = true },
         AntiWeaponDamagesModifier = { weapon = true }, AntiWeaponComponentModifier = { weapon = true },
+        AntiWeaponSpawner = { weapon = true }, AntiSpoofedBullets = { weapon = true },
         AntiSpeedModifier = { vehicle = true }, AntiHandlingModifier = { vehicle = true },
         AntiAttachVehicles = { entity = true }, Magneto = { entity = true },
         AntiSpawnIsolatedVehicles = { entity = true },
@@ -1037,6 +1044,10 @@ function WailsSessionSecurityPrivate.hasClientReportActionWindow(target, detecti
     end
     return false
 end
+function WailsSessionSecurityPrivate.isAlwaysOnClientReport(detectionType)
+    return type(detectionType) == 'string'
+        and WailsSessionSecurityPrivate.alwaysOnClientReportTypes[detectionType] == true
+end
 function WailsSessionSecurityPrivate.pushActiveActionGrants(target)
     local state = WailsSessionSecurityPrivate.actionGrants[target]
     if not state or state.connectionEpoch ~= WailsSessionSecurityPrivate.connectionEpochs[target] then return end
@@ -1089,7 +1100,11 @@ function WailsSessionSecurityPrivate.grantPlayerAction(target, action, durationM
             reportWindows = {}
             WailsSessionSecurityPrivate.clientReportActionWindows[target] = reportWindows
         end
-        reportWindows[action] = { connectionEpoch = epoch, expiresAt = expiresAt }
+        reportWindows[action] = {
+            connectionEpoch = epoch,
+            expiresAt = (expiresAt + WailsSessionSecurityPrivate.clientReportDeliveryGraceMs)
+                % WailsSessionSecurityPrivate.timerModulus,
+        }
     end
     return WailsSessionSecurityPrivate.pushActionGrant(
         target,
@@ -1546,7 +1561,6 @@ function WailsSessionSecurityPrivate.recordInstalledServerEventIntent(
     local bridgeKey = originResource .. '\0' .. runtimeKind
     local lastSequence = state.sequences[bridgeKey] or 0
     if sequence <= lastSequence then return false end
-    state.sequences[bridgeKey] = sequence
     local callsiteVerified = WailsSessionSecurityPrivate.installedEventCallsiteVerified(
         originResource,
         runtimeKind,
@@ -1555,10 +1569,8 @@ function WailsSessionSecurityPrivate.recordInstalledServerEventIntent(
         sourceLine,
         rpcName
     )
-    local sensitiveRoute = rpcName ~= nil
-        or WailsSessionSecurityPrivate.isCriticalInstalledEventName(eventName)
-    if not callsiteVerified and sensitiveRoute then
-        WailsSessionSecurityPrivate.noteInstalledEventRejection(src, 'unverified-critical-callsite', eventName, originResource)
+    if not callsiteVerified then
+        WailsSessionSecurityPrivate.noteInstalledEventRejection(src, 'unverified-callsite', eventName, originResource)
         return false
     end
 
@@ -1576,6 +1588,9 @@ function WailsSessionSecurityPrivate.recordInstalledServerEventIntent(
         end
     end
     while #queue >= 8 do table.remove(queue, 1) end
+    -- Advance the bridge sequence only after the complete catalog/callsite check succeeded and the
+    -- intent can actually be queued. Invalid high sequences must not poison subsequent valid calls.
+    state.sequences[bridgeKey] = sequence
     queue[#queue + 1] = {
         expiresAt = (now + 1500) % WailsSessionSecurityPrivate.timerModulus,
         originResource = originResource,
@@ -1629,14 +1644,10 @@ function WailsSessionSecurityPrivate.consumeInstalledServerEventIntent(src, invo
             )
             local rpcDestinationVerified = rpcName == nil
                 or WailsSessionSecurityPrivate.installedRpcDestinationVerified(rpcName)
-            local sensitiveRoute = rpcName ~= nil
-                or WailsSessionSecurityPrivate.isCriticalInstalledEventName(eventName)
-            if (not intent.callsiteVerified or not destinationVerified or not rpcDestinationVerified)
-                and sensitiveRoute
-            then
+            if not intent.callsiteVerified or not destinationVerified or not rpcDestinationVerified then
                 WailsSessionSecurityPrivate.noteInstalledEventRejection(
                     src,
-                    'unverified-critical-route',
+                    'unverified-route',
                     eventName,
                     invokingResource
                 )
@@ -7901,7 +7912,7 @@ local function handleHeartbeatDetectionReportWitness(src, reportWitness)
             '[WailsAC]\nClient protection policy changed during a report.\nPlease reconnect.'
         )
     end
-    local alwaysOnReport = detectionType == 'AntiVanity' or detectionType == 'AntiTriggerClientEvent'
+    local alwaysOnReport = WailsSessionSecurityPrivate.isAlwaysOnClientReport(detectionType)
     local readyState = crossChannelLiveness[src]
     if not readyState
         or readyState.clientReadyIssued ~= true
@@ -7916,7 +7927,7 @@ local function handleHeartbeatDetectionReportWitness(src, reportWitness)
 
     -- ACE bypass is an enforcement exemption for admitted gameplay detections only. The report
     -- still had to cross the authenticated heartbeat carrier and match an enabled policy revision.
-    -- AntiVanity is self-protection and therefore intentionally never reaches this branch.
+    -- Always-on self-protection reports intentionally never reach this branch.
     if not alwaysOnReport and WailsSessionSecurityPrivate.hasGameplayBypass(src) then
         acknowledgeDurableDetectionReport(src, reportId)
         return true
@@ -7928,6 +7939,21 @@ local function handleHeartbeatDetectionReportWitness(src, reportWitness)
     if not alwaysOnReport
         and WailsSessionSecurityPrivate.hasClientReportActionWindow(src, detectionType)
     then
+        acknowledgeDurableDetectionReport(src, reportId)
+        return true
+    end
+
+    -- Keep the heartbeat fallback semantically identical to the encrypted report lane below:
+    -- a client Teleport delta is a candidate only. It must never become a durable ban merely
+    -- because the primary carrier was delayed or selectively lost; the OneSync sampler owns
+    -- enforcement after repeated server-observed displacement outside a movement grant.
+    if detectionType == 'Teleport' then
+        logPlayerDev(
+            src,
+            ('client Teleport candidate via heartbeat (awaiting server corroboration): %s'):format(
+                WailsSessionSecurityPrivate.boundedPublicDiagnostic(reasonText, 160)
+            )
+        )
         acknowledgeDurableDetectionReport(src, reportId)
         return true
     end
@@ -8857,23 +8883,12 @@ AddEventHandler('wails:installedActionObservation', function(
     end
     local action = WailsSessionSecurityPrivate.installedActionNativeCategories[nativeName]
     if type(action) ~= 'string' then return end
-    if WailsSessionSecurityPrivate.installedIntentNativeKinds[nativeName] ~= nil then
-        WailsSessionSecurityPrivate.recordInstalledEntityIntent(src, nativeName, detail, originResource)
-    elseif WailsSessionSecurityPrivate.installedPersistentNativeRules[nativeName] ~= nil then
-        WailsSessionSecurityPrivate.recordInstalledPersistentState(src, nativeName, detail, originResource)
-    elseif action ~= 'entity' then
-        WailsSessionSecurityPrivate.grantPlayerAction(
-            src,
-            action,
-            WailsSessionSecurityPrivate.installedActionDurationMs,
-            {
-                remainingUses = 1,
-                nativeName = nativeName,
-                detail = detail,
-                resource = originResource,
-            }
-        )
-    end
+    -- This event originates on a player-controlled client. A metadata marker proves only that the
+    -- named resource is installed; it does not prove that its wrapped native actually ran. Keep
+    -- the validated message as bounded telemetry, but never turn it into an action grant,
+    -- persistent exception or entity intent. Authoritative integrations use the server-side
+    -- ObserveInstalledAction/GrantPlayerAction exports, whose invoking resource is derived inside
+    -- the server VM.
 end)
 
 -- Managed client resources must announce the exact outbound event immediately before Cfx queues
@@ -9273,8 +9288,7 @@ AddEventHandler('wails:installedServerEventIntent', function(
     transportSessionEpoch
 )
     local src = source
-    if not WailsSessionSecurityPrivate.isInstalledEventProtectionReady(src)
-        or not WailsSessionSecurityPrivate.matchesCurrentPublicSession(
+    if not WailsSessionSecurityPrivate.matchesCurrentPublicSession(
         src,
         token,
         transportSessionId,
@@ -9388,7 +9402,7 @@ local function handleSecureDetectionReport(src, body)
         return
     end
 
-    local alwaysOnReport = detectionType == 'AntiVanity'
+    local alwaysOnReport = WailsSessionSecurityPrivate.isAlwaysOnClientReport(detectionType)
     if not alwaysOnReport and reportConfig[detectionType] ~= true then
         -- A disabled/unknown type proves a mixed or invalid policy session, but not its cause.
         -- Replace the session; never convert protocol drift into a permanent player record.
@@ -9401,7 +9415,7 @@ local function handleSecureDetectionReport(src, body)
     end
 
     -- Keep transport, readiness, rate-limit and policy validation authoritative even for ACE
-    -- holders. Only the final gameplay enforcement is bypassed; AntiVanity remains always-on.
+    -- holders. Only the final gameplay enforcement is bypassed; self-protection remains always-on.
     if not alwaysOnReport and WailsSessionSecurityPrivate.hasGameplayBypass(src) then
         acknowledgeDurableDetectionReport(src, reportId)
         return
@@ -9415,8 +9429,24 @@ local function handleSecureDetectionReport(src, body)
         return
     end
 
-    -- AntiCheatTamper returned through the unconditional containment branch above. AntiVanity is
-    -- admitted independently of customer policy; every remaining type must be config-enabled.
+    -- A client-side coordinate delta is useful evidence, but it cannot distinguish a cheat from
+    -- a legitimate cutscene or a client-only framework teleport reliably enough to persist a ban.
+    -- Keep the candidate visible in dev logs and ACK its durable client witness; the independent
+    -- OneSync movement sampler below is the enforcement authority and requires repeated,
+    -- server-observed displacement outside a server-issued movement grant.
+    if detectionType == 'Teleport' then
+        logPlayerDev(
+            src,
+            ('client Teleport candidate (awaiting server corroboration): %s'):format(
+                WailsSessionSecurityPrivate.boundedPublicDiagnostic(reason, 160)
+            )
+        )
+        acknowledgeDurableDetectionReport(src, reportId)
+        return
+    end
+
+    -- AntiCheatTamper returned through the unconditional containment branch above. The shared
+    -- self-protection set is admitted independently of customer policy; all other types need config.
     reportAndBanPlayer(
         src,
         detectionType,
@@ -10069,11 +10099,9 @@ exports('ConsumeInstalledServerEvent', function(eventName, serverId, runtimeKind
     then
         return false
     end
-    -- WaveShield keeps the original handler active until event tokenization is ready, then rejects
-    -- that old path. Wails mirrors the same two-phase switch per player: startup callbacks pass
-    -- immediately until the client has confirmed its protected session, after which an exact
-    -- authenticated intent is mandatory. This prevents ESX/QBCore "Awaiting scripts" deadlocks.
-    if not WailsSessionSecurityPrivate.isInstalledEventProtectionReady(targetId) then return true end
+    -- Session-bound intents are accepted as soon as the protected session exists, even before the
+    -- later readiness milestone. Without one, only the resource-scoped AutoClientLoader bootstrap
+    -- below may pass; ordinary pre-ready traffic must not become an unauthenticated allow-all lane.
     local allowed = WailsSessionSecurityPrivate.consumeInstalledServerEventIntent(
         targetId,
         invokingResource,
@@ -10241,7 +10269,11 @@ local function readTrustedPlayerState(playerId)
     if not targetId or targetId < 1 then return nil end
 
     local pedOk, ped = trustedPcall(GetPlayerPed, targetId)
-    if not pedOk or type(ped) ~= 'number' or ped == 0 then return nil end
+    if not pedOk or type(ped) ~= 'number' or ped ~= ped
+        or math.abs(ped) >= math.huge or ped == 0
+    then
+        return nil
+    end
 
     local coordsOk, coords = trustedPcall(GetEntityCoords, ped)
     if not coordsOk or not coords then return nil end
@@ -10250,6 +10282,8 @@ local function readTrustedPlayerState(playerId)
     end)
     if not vectorOk
         or type(x) ~= 'number' or type(y) ~= 'number' or type(z) ~= 'number'
+        or x ~= x or y ~= y or z ~= z
+        or math.abs(x) >= math.huge or math.abs(y) >= math.huge or math.abs(z) >= math.huge
     then
         return nil
     end
@@ -10259,7 +10293,8 @@ local function readTrustedPlayerState(playerId)
     -- does not expose one of them server-side. The live dashboard is display-only; an omitted
     -- value therefore has a safe neutral fallback and is never used by a detection or a ban.
     local healthOk, rawHealth = trustedPcall(GetEntityHealth, ped)
-    local health = healthOk and type(rawHealth) == 'number'
+    local health = healthOk and type(rawHealth) == 'number' and rawHealth == rawHealth
+        and math.abs(rawHealth) < math.huge
         and math.max(0, rawHealth - 100)
         or 0
 
@@ -10280,7 +10315,11 @@ local function readTrustedPlayerState(playerId)
     local speed = nil
     if type(GetEntitySpeed) == 'function' then
         local ok, result = pcall(GetEntitySpeed, ped)
-        if ok then speed = result end
+        if ok and type(result) == 'number' and result == result
+            and math.abs(result) < math.huge
+        then
+            speed = result
+        end
     end
 
     local weapon = nil
@@ -11865,6 +11904,7 @@ LPH_NO_VIRTUALIZE(function()
     local entityCounts = {}
     local invincibleShots = {}
     local spoofedBulletStrikes = {}
+    local spoofedBulletChallengeSequences = {}
     local weaponHistory = {}
     local trustedMovement = {}
     local serverMovementStrikes = {}
@@ -12042,6 +12082,7 @@ LPH_NO_VIRTUALIZE(function()
         entityCounts[src] = nil
         invincibleShots[src] = nil
         spoofedBulletStrikes[src] = nil
+        spoofedBulletChallengeSequences[src] = nil
         weaponHistory[src] = nil
         trustedMovement[src] = nil
         serverMovementStrikes[src] = nil
@@ -12097,6 +12138,7 @@ LPH_NO_VIRTUALIZE(function()
                 entityCounts = {}
                 invincibleShots = {}
                 spoofedBulletStrikes = {}
+                spoofedBulletChallengeSequences = {}
                 weaponHistory = {}
                 trustedMovement = {}
                 serverMovementStrikes = {}
@@ -12132,8 +12174,7 @@ LPH_NO_VIRTUALIZE(function()
                         if sampleMovement and (enabled('Teleport') or enabled('SpeedHack') or enabled('NoClip')) then
                             local current = readTrustedPlayerState(src)
                             local previous = trustedMovement[src]
-                            local granted = WailsSessionSecurityPrivate.hasActionGrant(src, 'movement')
-                            if not current or granted or current.status ~= 'ON_FOOT'
+                            if not current or current.status ~= 'ON_FOOT'
                                 or current.health <= 0 or not previous
                                 or previous.connectionEpoch ~= current.connectionEpoch
                                 or previous.ped ~= current.ped or previous.status ~= 'ON_FOOT'
@@ -12148,32 +12189,43 @@ LPH_NO_VIRTUALIZE(function()
                                 local dz = current.position.z - previous.position.z
                                 local distance = math.sqrt(dx * dx + dy * dy + dz * dz)
                                 local movementRate = distance / elapsed
-                                if enabled('Teleport') and distance > 250 then
+                                local teleportCandidate = enabled('Teleport') and distance > 50
+                                local speedCandidate = enabled('SpeedHack') and type(current.speed) == 'number'
+                                    and current.speed > 15 and movementRate > 12
+                                local verticalNoClipCandidate = enabled('NoClip') and type(current.speed) == 'number'
+                                    and movementRate > 8 and current.speed < 1.5 and math.abs(dz) > 1.5
+                                local horizontalNoClipCandidate = enabled('NoClip') and type(current.speed) == 'number'
+                                    and distance > 10 and movementRate > 12 and current.speed < 1.5
+                                    and math.abs(dz) <= 1.5
+                                local movementCandidate = teleportCandidate or speedCandidate
+                                    or verticalNoClipCandidate or horizontalNoClipCandidate
+                                -- Grants are one-shot capabilities for an actual protected action.
+                                -- Do not consume one on a baseline or clean sample before the
+                                -- framework's delayed client teleport has replicated to OneSync.
+                                local granted = movementCandidate
+                                    and WailsSessionSecurityPrivate.hasActionGrant(src, 'movement')
+                                if granted then
+                                    serverMovementStrikes[src] = nil
+                                elseif teleportCandidate then
                                     local confirmed = strikeState(serverMovementStrikes, src, 'teleport', 2, 8000)
                                     if confirmed then
                                         ban(src, 'Teleport', ('Server confirmed repeated %.1fm on-foot displacement'):format(distance))
                                     end
-                                elseif serverMovementStrikes[src] then
-                                    serverMovementStrikes[src].teleport = nil
                                 end
-                                if enabled('SpeedHack') and type(current.speed) == 'number'
-                                    and current.speed > 15 and movementRate > 12
-                                then
+                                if not granted and speedCandidate then
                                     local confirmed = strikeState(serverMovementStrikes, src, 'speed', 4, 8000)
                                     if confirmed then
                                         ban(src, 'SpeedHack', ('Server confirmed sustained on-foot speed %.2fm/s'):format(current.speed))
                                     end
-                                elseif serverMovementStrikes[src] then
+                                elseif not granted and serverMovementStrikes[src] then
                                     serverMovementStrikes[src].speed = nil
                                 end
-                                if enabled('NoClip') and type(current.speed) == 'number'
-                                    and movementRate > 8 and current.speed < 1.5 and math.abs(dz) > 1.5
-                                then
+                                if not granted and verticalNoClipCandidate then
                                     local confirmed = strikeState(serverMovementStrikes, src, 'noclip', 3, 10000)
                                     if confirmed then
                                         ban(src, 'NoClip', ('Server confirmed movement/replication mismatch %.2fm/s'):format(movementRate))
                                     end
-                                elseif serverMovementStrikes[src] then
+                                elseif not granted and serverMovementStrikes[src] then
                                     serverMovementStrikes[src].noclip = nil
                                 end
                                 -- A horizontal toggle-and-restore path can keep dz close to zero.
@@ -12181,15 +12233,12 @@ LPH_NO_VIRTUALIZE(function()
                                 -- velocity are a separate server-observed contradiction. Three hits,
                                 -- the existing movement-grant gate above and the ordinary NoClip
                                 -- switch keep legitimate scripted teleports out of this path.
-                                if enabled('NoClip') and type(current.speed) == 'number'
-                                    and distance > 10 and movementRate > 12 and current.speed < 1.5
-                                    and math.abs(dz) <= 1.5
-                                then
+                                if not granted and horizontalNoClipCandidate then
                                     local confirmed = strikeState(serverMovementStrikes, src, 'noclip-horizontal', 3, 10000)
                                     if confirmed then
                                         ban(src, 'NoClip', ('Server confirmed horizontal movement/replication mismatch %.2fm/s'):format(movementRate))
                                     end
-                                elseif serverMovementStrikes[src] then
+                                elseif not granted and serverMovementStrikes[src] then
                                     serverMovementStrikes[src]['noclip-horizontal'] = nil
                                 end
                                 current.sampledAt = now
@@ -12516,11 +12565,10 @@ LPH_NO_VIRTUALIZE(function()
             local previousFresh = history
                 and history.connectionEpoch == WailsSessionSecurityPrivate.connectionEpochs[sender]
                 and WailsSessionSecurityPrivate.timerElapsed(GetGameTimer(), history.changedAt) <= 750
-            if normalizedPayload ~= normalizedSelected
+            local stableWeaponMismatch = normalizedPayload ~= normalizedSelected
                 and (not previousFresh or normalizedPayload ~= normalizedPrevious)
-            then
-                CancelEvent()
-                local confirmed = strikeState(
+            if stableWeaponMismatch then
+                local confirmed, evidenceCount = strikeState(
                     spoofedBulletStrikes,
                     sender,
                     'weapon-mismatch',
@@ -12528,22 +12576,31 @@ LPH_NO_VIRTUALIZE(function()
                     2500
                 )
                 if confirmed then
-                    return ban(sender, 'AntiSpoofedBullets', ('Repeated weapon mismatch payload=%s server=%s'):format(
-                        tostring(weaponType), tostring(selectedWeapon)
-                    ))
+                    -- Server-selected weapon replication and the damage event can arrive in a
+                    -- different order during a rapid legitimate switch. The third stable server
+                    -- mismatch may cancel the shot, but is not permanent ban proof by itself. The
+                    -- independently scheduled client sample below must corroborate two consecutive
+                    -- candidates before the normal authenticated report path can enforce.
+                    CancelEvent()
+                end
+                if evidenceCount >= 2
+                    and (flags ~= 513 or data.willKill == true or hitComponent == 0
+                        or normalizedPayload == 911657153)
+                then
+                    local challengeId = (spoofedBulletChallengeSequences[sender] or 0) + 1
+                    if challengeId > 9007199254740991 then challengeId = 1 end
+                    spoofedBulletChallengeSequences[sender] = challengeId
+                    TriggerClientEvent(
+                        'wails:spoofed-bullet:check',
+                        sender,
+                        sessionTokens[sender],
+                        normalizedSelected,
+                        normalizedPayload,
+                        challengeId
+                    )
                 end
             else
                 spoofedBulletStrikes[sender] = nil
-            end
-            if flags ~= 513 or data.willKill == true or hitComponent == 0 or normalizedPayload == 911657153 then
-                TriggerClientEvent(
-                    'wails:spoofed-bullet:check',
-                    sender,
-                    sessionTokens[sender],
-                    normalizedSelected,
-                    normalizedPayload,
-                    damageTime
-                )
             end
         end
 

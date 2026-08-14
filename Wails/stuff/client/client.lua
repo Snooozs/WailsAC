@@ -637,6 +637,11 @@ local PRIVATE_NATIVE_KEYS = {
     DeleteObject = true,
     DeletePed = true,
     RemoveWeaponFromPed = true,
+    DeleteEntity = true,
+    DetachEntity = true,
+    SetWeaponDamageModifier = true,
+    ClearPedLastWeaponDamage = true,
+    ClearEntityLastWeaponDamage = true,
 
     -- Resource KVP is used only by Wails' private device-identifier bootstrap. Publishing either
     -- the reader or any writer/delete/enumerator lets same-context code rotate or harvest that
@@ -1409,15 +1414,6 @@ local function privatePinnedNative(name)
     return fn
 end
 
--- Read-only lexical projection for the legacy suite's direct multi-return native calls. Unlike
--- Wails.Native, this object is never exported through the compatibility table and it stores no raw
--- native entries of its own; each lookup resolves immediately through privatePinnedNative().
-local privateDetectionNative = Trusted.setmetatable({}, {
-    __index = function(_, name) return privatePinnedNative(name) end,
-    __newindex = function() end,
-    __metatable = false,
-})
-
 local MAX_LATCHED_TAMPER_FINDINGS = 16
 local MAX_HEARTBEAT_TAMPER_REASON_LENGTH = 160
 local MAX_HEARTBEAT_DETECTION_TYPE_LENGTH = 48
@@ -1460,6 +1456,7 @@ local securityThreadPulses = {
     -- single detector therefore stalls the authenticated aggregate instead of being hidden by the
     -- remaining workers.
     gameplayWorkers = {
+        nativeInvariant = { pulse = 0, committed = 0 },
         vanity = { pulse = 0, committed = 0 },
         legacyLocalGuard = { pulse = 0, committed = 0 },
         executorSampler = { pulse = 0, committed = 0 },
@@ -1662,25 +1659,39 @@ local function heartbeatTamperReason()
 end
 
 local function notePendingDetectionReport(detectionType, reason)
-    pendingDetectionReportSequence = pendingDetectionReportSequence + 1
-    local reportId = Trusted.tostring(pendingDetectionReportSequence)
     local typeText = sanitizeHeartbeatField(detectionType or 'unknown', MAX_HEARTBEAT_DETECTION_TYPE_LENGTH, false)
     local reasonText = sanitizeHeartbeatField(reason or '', MAX_HEARTBEAT_DETECTION_REASON_LENGTH, false)
 
-    if #pendingDetectionReports >= MAX_PENDING_DETECTION_REPORTS then
-        local removed = Trusted.table.remove(pendingDetectionReports, 1)
-        if removed and removed.id then pendingDetectionReportSet[removed.id] = nil end
+    -- A still-pending identical finding already owns both delivery lanes. Treat it as accepted by
+    -- the local queue instead of allocating another id on every detector tick. Different findings
+    -- remain independent, so one slow ACK can no longer silence the rest of the detector suite.
+    for index = 1, #pendingDetectionReports do
+        local pending = pendingDetectionReports[index]
+        if pending and pending.detectionType == typeText and pending.reason == reasonText then
+            return pending.id, false
+        end
     end
 
+    -- Never evict an unacknowledged finding. The previous ring-buffer behaviour removed the
+    -- oldest (and therefore usually most urgent) heartbeat witness when the queue filled. Keep the
+    -- bounded queue fail-closed and let callers retry after an authenticated ACK frees a slot.
+    if #pendingDetectionReports >= MAX_PENDING_DETECTION_REPORTS then
+        return nil, false
+    end
+
+    pendingDetectionReportSequence = pendingDetectionReportSequence + 1
+    local reportId = Trusted.tostring(pendingDetectionReportSequence)
     local entry = {
         id = reportId,
+        detectionType = typeText,
+        reason = reasonText,
         createdHeartbeatTick = securityThreadPulses.heartbeat,
         witness = reportId .. ',' .. Trusted.tostring(detectionConfigRevision)
             .. ',' .. typeText .. ',' .. reasonText,
     }
     pendingDetectionReportSet[reportId] = entry
     pendingDetectionReports[#pendingDetectionReports + 1] = entry
-    return reportId
+    return reportId, true
 end
 
 local function clearPendingDetectionReport(reportId)
@@ -1798,7 +1809,18 @@ Trusted.pcall(Trusted.Citizen.CreateThread, chunkEnvironmentGuard)
 
 local function flushTamperReport()
     if #pendingTamperFindings == 0 or Trusted.type(trustedTriggerServerEvent) ~= 'function' then return end
-    Trusted.pcall(Trusted.table.sort, pendingTamperFindings)
+    -- Do not pass private findings to an unproven higher-order sorting implementation. The
+    -- finding cap is sixteen, so a tiny in-place insertion sort is bounded and removes that
+    -- callback/data exfiltration surface without changing the deterministic aggregate format.
+    for index = 2, #pendingTamperFindings do
+        local value = pendingTamperFindings[index]
+        local cursor = index - 1
+        while cursor >= 1 and pendingTamperFindings[cursor] > value do
+            pendingTamperFindings[cursor + 1] = pendingTamperFindings[cursor]
+            cursor = cursor - 1
+        end
+        pendingTamperFindings[cursor + 1] = value
+    end
     local summary = Trusted.table.concat(pendingTamperFindings, ',')
     if #summary > 220 then summary = Trusted.string.sub(summary, 1, 220) end
     pendingTamperFindings = {}
@@ -2998,7 +3020,8 @@ local function initNativeExecValidation()
         -- not pass through the later Citizen.InvokeNative wrapper.
         'QuitGame', 'ToggleUsePickupsForPlayer', 'DisableVehicleWeapon',
         'SetEntityAsMissionEntity', 'DeleteVehicle', 'DeleteObject', 'DeletePed',
-        'RemoveWeaponFromPed',
+        'RemoveWeaponFromPed', 'DeleteEntity', 'DetachEntity',
+        'SetWeaponDamageModifier', 'ClearPedLastWeaponDamage', 'ClearEntityLastWeaponDamage',
         -- CancelEvent remains pinned and private, but must not use the native-exec stack gate.
         -- FiveM can invoke its client event-cancellation path through an opaque host callback with
         -- no stable Lua source/line. Treating that shape as a direct executor source produced the
@@ -3501,7 +3524,6 @@ local trustedSessionState = {
     legacyDetectionPolicy = {},
     actionGrants = {},
     actionGrantRevision = 0,
-    installedActionObservations = {},
     installedActionBuckets = {},
     installedNetworkObservationTimes = {},
     installedAllowedWeapons = {},
@@ -3512,8 +3534,6 @@ local trustedSessionState = {
     installedEventBridges = {},
     installedEventBridgeBuckets = {},
     installedEventBridgeSequences = {},
-    lastInstalledTeleportAt = 0,
-    lastInstalledCamEaseAt = 0,
 }
 
 -- detectionConfig is the actual source of truth IsEnabled reads from - never exposed directly on
@@ -3748,10 +3768,23 @@ local detectionConfigFingerprint = LPH_JIT_MAX(function(config, legacyPolicy)
             keys[#keys + 1] = key
             lookup[key] = true
         end
-        Trusted.table.sort(keys, function(left, right)
-            return Trusted.type(left) == Trusted.type(right) and left < right
-                or Trusted.type(left) < Trusted.type(right)
-        end)
+        -- Keep private fingerprint state away from the non-proven higher-order sorting slot.
+        -- Config tables are capped, so deterministic insertion sorting is safely bounded here.
+        for index = 2, #keys do
+            local key = keys[index]
+            local keyType = Trusted.type(key)
+            local cursor = index - 1
+            while cursor >= 1 do
+                local previous = keys[cursor]
+                local previousType = Trusted.type(previous)
+                local comesAfter = previousType == keyType and previous > key
+                    or previousType > keyType
+                if not comesAfter then break end
+                keys[cursor + 1] = previous
+                cursor = cursor - 1
+            end
+            keys[cursor + 1] = key
+        end
         Trusted.detectionFingerprintKeyPlans[value] = {
             keys = keys,
             lookup = lookup,
@@ -4307,19 +4340,40 @@ end
 -- comments) installed its message listener; only then do we post the cached bootstrap. A NUI
 -- reload repeats the callback and receives the same live session.
 local function issueTransportBrowserChallenge(candidate)
+    if Trusted.type(sessionToken) ~= 'string'
+        or Trusted.type(transportSessionId) ~= 'string'
+        or Trusted.type(transportEpoch) ~= 'number'
+    then
+        return false
+    end
+    local now = readClientTimer()
+    if Trusted.type(transportBrowserChallenge) == 'table' then
+        local age = (now - transportBrowserChallenge.issuedAt) % 4294967296
+        if age <= 2000 and transportBrowserCandidate ~= candidate then return false end
+    end
     transportBrowserChallengeCounter = transportBrowserChallengeCounter + 1
     transportBrowserCandidate = candidate
-    transportBrowserChallenge = Trusted.string.format(
-        '%s:%d:%d',
-        transportSessionId or 'bootstrap',
-        readClientTimer(),
+    local challengeValue = Trusted.string.format(
+        '%s:%d:%s:%s:%d',
+        transportSessionId,
+        transportEpoch,
+        sessionToken,
+        candidate,
         transportBrowserChallengeCounter
     )
+    transportBrowserChallenge = {
+        value = challengeValue,
+        issuedAt = now,
+        attempts = 0,
+        sessionId = transportSessionId,
+        epoch = transportEpoch,
+    }
     internalSendNUIMessage({
         type = 'secure_transport_capability_challenge',
         browserCapability = candidate,
-        data = { challenge = transportBrowserChallenge },
+        data = { challenge = challengeValue },
     })
+    return true
 end
 
 internalRegisterNUICallback('secure_transport_browser_ready', function(data, cb)
@@ -4331,20 +4385,41 @@ internalRegisterNUICallback('secure_transport_browser_ready', function(data, cb)
         cb({ success = false, error = 'invalid_browser_capability' })
         return
     end
+    if Trusted.type(sessionToken) ~= 'string' or Trusted.type(transportSessionId) ~= 'string' then
+        cb({ success = false, error = 'transport_session_pending' })
+        return
+    end
     -- Do not trust a callback merely because it supplied a well-shaped capability: __cfx_nui
     -- callbacks are local events underneath and an injected chunk can invoke that route too. Prove
     -- the caller owns this resource's actual NUI document by sending a challenge that only
     -- SendNUIMessage delivers to that document; the page must echo it through the confirm callback.
-    issueTransportBrowserChallenge(data.browserCapability)
+    if not issueTransportBrowserChallenge(data.browserCapability) then
+        cb({ success = false, error = 'browser_challenge_pending' })
+        return
+    end
     cb({ success = true, challengePosted = true })
 end)
 
 internalRegisterNUICallback('secure_transport_browser_confirm', function(data, cb)
-    if Trusted.type(data) ~= 'table'
+    local challenge = transportBrowserChallenge
+    local challengeAge = Trusted.type(challenge) == 'table'
+        and (readClientTimer() - challenge.issuedAt) % 4294967296 or 4294967295
+    if Trusted.type(data) ~= 'table' or Trusted.type(challenge) ~= 'table'
         or data.browserCapability ~= transportBrowserCandidate
         or Trusted.type(data.challenge) ~= 'string'
-        or data.challenge ~= transportBrowserChallenge
+        or data.challenge ~= challenge.value
+        or challengeAge > 2000
+        or challenge.sessionId ~= transportSessionId
+        or challenge.epoch ~= transportEpoch
+        or challenge.attempts >= 3
     then
+        if Trusted.type(challenge) == 'table' then
+            challenge.attempts = challenge.attempts + 1
+            if challenge.attempts >= 3 or challengeAge > 2000 then
+                transportBrowserCandidate = nil
+                transportBrowserChallenge = nil
+            end
+        end
         cb({ success = false, error = 'invalid_browser_challenge' })
         return
     end
@@ -5015,8 +5090,9 @@ internalAddEventHandler(AUTHORITATIVE_CLIENT_EVENTS.detectionReportAck, function
     -- Delayed duplicate ACKs are harmless. Only the exact still-pending report may release the
     -- one-shot; an arbitrary report id must never unlock it.
     if clearPendingDetectionReport(reportId) then
-        detectionReportAlreadySent = false
-        trustedDetectionReportAlreadySent = false
+        local reportPending = #pendingDetectionReports > 0
+        detectionReportAlreadySent = reportPending
+        trustedDetectionReportAlreadySent = reportPending
     end
 end)
 
@@ -5160,74 +5236,19 @@ Trusted.HasActionGrant = function(action)
 end
 
 Trusted.HasInstalledActionObservation = function(action)
-    if Trusted.type(action) ~= 'string' or Trusted.allowedActionGrants[action] ~= true then return false end
-    local observations = trustedSessionState.installedActionObservations[action]
-    if Trusted.type(observations) ~= 'table' then return false end
-    local now = privatePinnedNative('GetGameTimer')()
-    for index = #observations, 1, -1 do
-        local observation = observations[index]
-        local remaining = Trusted.type(observation) == 'table' and Trusted.type(observation.expiresAt) == 'number'
-            and (observation.expiresAt - now) % 4294967296 or 0
-        if remaining == 0 or remaining >= 2147483648
-            or Trusted.type(observation.remainingUses) ~= 'number' or observation.remainingUses < 1
-        then
-            Trusted.table.remove(observations, index)
-        else
-            if Trusted.type(observation.resource) == 'string' and observation.resource ~= '' then
-                local stateOk, resourceState = Trusted.pcall(
-                    protectedDynamicFunctions.GetResourceState,
-                    observation.resource
-                )
-                if not stateOk or resourceState ~= 'started' and resourceState ~= 'starting' then
-                    Trusted.table.remove(observations, index)
-                    goto continueInstalledObservation
-                end
-            end
-            observation.remainingUses = observation.remainingUses - 1
-            if observation.remainingUses <= 0 then Trusted.table.remove(observations, index) end
-            if #observations == 0 then trustedSessionState.installedActionObservations[action] = nil end
-            return true
-        end
-        ::continueInstalledObservation::
-    end
-    trustedSessionState.installedActionObservations[action] = nil
+    -- A client resource can call ObserveInstalledAction directly, so its declaration is telemetry,
+    -- never enforcement authority. Only the server-issued action-grant event may suppress a check.
     return false
 end
 
 Trusted.ConsumeInstalledEntityObservation = function(model)
-    local normalizedModel = Trusted.NormalizeInstalledIntentValue(model)
-    if normalizedModel == nil then return false end
-    local observations = trustedSessionState.installedActionObservations.entity
-    if Trusted.type(observations) ~= 'table' then return false end
-    local now = privatePinnedNative('GetGameTimer')()
-    for index = #observations, 1, -1 do
-        local observation = observations[index]
-        local remaining = Trusted.type(observation) == 'table' and Trusted.type(observation.expiresAt) == 'number'
-            and (observation.expiresAt - now) % 4294967296 or 0
-        local resourceLive = false
-        if remaining > 0 and remaining < 2147483648
-            and Trusted.type(observation.resource) == 'string' and observation.resource ~= ''
-        then
-            local stateOk, resourceState = Trusted.pcall(
-                protectedDynamicFunctions.GetResourceState,
-                observation.resource
-            )
-            resourceLive = stateOk and (resourceState == 'started' or resourceState == 'starting')
-        end
-        if not resourceLive then
-            Trusted.table.remove(observations, index)
-        elseif Trusted.NormalizeInstalledIntentValue(observation.detail) == normalizedModel then
-            Trusted.table.remove(observations, index)
-            if #observations == 0 then trustedSessionState.installedActionObservations.entity = nil end
-            return true
-        end
-    end
-    if #observations == 0 then trustedSessionState.installedActionObservations.entity = nil end
+    -- Exact model claims from the client have the same trust problem as blanket action claims.
+    -- Server resources can create authoritative entity intents through the server-side export.
     return false
 end
 
 Trusted.HasAnyActionGrace = function(action)
-    return Trusted.HasActionGrant(action) or Trusted.HasInstalledActionObservation(action)
+    return Trusted.HasActionGrant(action)
 end
 
 Trusted.NormalizeInstalledIntentValue = function(value)
@@ -5536,34 +5557,8 @@ if Trusted.registerInstalledActionExport then
         end
         bucket.count = bucket.count + 1
         if bucket.count > 80 then return false end
-        if action == 'movement' then
-            -- WaveShield suppresses only the camera-distance path after an explicitly observed
-            -- resource teleport. Keep the timestamp private and accept it only from an installed,
-            -- metadata-marked resource which already passed the checks above.
-            trustedSessionState.lastInstalledTeleportAt = now
-        elseif nativeName == 'RenderScriptCams' and Trusted.type(detail) == 'table'
-            and (detail.ease == true or detail.ease == 1)
-            and Trusted.type(detail.easeTime) == 'number' and detail.easeTime > 0
-        then
-            trustedSessionState.lastInstalledCamEaseAt = now
-        end
-        local observations = trustedSessionState.installedActionObservations[action]
-        if Trusted.type(observations) ~= 'table' then
-            observations = {}
-            trustedSessionState.installedActionObservations[action] = observations
-        end
-        while #observations >= 8 do Trusted.table.remove(observations, 1) end
-        observations[#observations + 1] = {
-            nativeName = nativeName,
-            detail = detail,
-            resource = invokingResource,
-            expiresAt = (now + 3000) % 4294967296,
-            remainingUses = 1,
-        }
-
-        Trusted.UpdateInstalledWeaponAuthorization(nativeName, detail, invokingResource)
-        Trusted.UpdateInstalledTextureAuthorization(nativeName, detail, invokingResource)
-
+        -- Forward the observation for bounded diagnostics only. Do not mutate any local ignore,
+        -- weapon, texture or entity-authorization state from a client-callable export.
         local intentKind = Trusted.installedIntentNativeKinds[nativeName]
         if intentKind ~= nil then
             local normalizedDetail = Trusted.NormalizeInstalledIntentValue(detail)
@@ -5786,7 +5781,6 @@ internalAddEventHandler('wails:init', function(
     if tokenChanged then
         trustedSessionState.actionGrants = {}
         trustedSessionState.actionGrantRevision = 0
-        trustedSessionState.installedActionObservations = {}
         trustedSessionState.installedActionBuckets = {}
         trustedSessionState.installedNetworkObservationTimes = {}
         trustedSessionState.installedAllowedWeapons = {}
@@ -5796,8 +5790,6 @@ internalAddEventHandler('wails:init', function(
         trustedSessionState.resourceCatalogGraceUntil = 0
         trustedSessionState.installedEventBridgeBuckets = {}
         trustedSessionState.installedEventBridgeSequences = {}
-        trustedSessionState.lastInstalledTeleportAt = 0
-        trustedSessionState.lastInstalledCamEaseAt = 0
     end
     -- Real config lands in the private local; the public slot only ever gets a fresh readonly
     -- view over it. wails:init can legitimately fire more than once (reconnect, config push),
@@ -5933,12 +5925,14 @@ local trustedBanPlayerBody = function(detectionType, reason)
         trustedDetectionReportAlreadySent = reportPending
         if reportTamper then reportTamper('detection-report-state', 'latch-invariant') end
     end
-    if not sessionToken or reportPending then return end
-    if detectionType ~= 'AntiCheatTamper' and not clientFullyInitialized then return end
-    local reportId = notePendingDetectionReport(detectionType, reason)
-    -- Own the one-shot slot as soon as the local finding exists. A transient/forced secureSend
-    -- failure must not delete the only heartbeat witness or allow repeated calls to churn the
-    -- bounded pending queue. Only an authenticated server ACK clears this state.
+    if not sessionToken then return false end
+    if detectionType ~= 'AntiCheatTamper' and not clientFullyInitialized then return false end
+    local reportId, isNewReport = notePendingDetectionReport(detectionType, reason)
+    if not reportId then return false end
+    if not isNewReport then return true end
+    -- Own the aggregate pending latch as soon as this local finding exists. A transient/forced
+    -- secureSend failure must not delete its independent heartbeat witness. Only an authenticated
+    -- ACK for each exact id removes it; other findings can use the remaining bounded queue slots.
     detectionReportAlreadySent = true
     trustedDetectionReportAlreadySent = true
     secureSend('detection_report', {
@@ -5947,6 +5941,7 @@ local trustedBanPlayerBody = function(detectionType, reason)
         reason = reason,
         configRevision = detectionConfigRevision,
     }, 'critical')
+    return true
 end
 -- Do not use LPH_NO_UPVALUES here: Luraph only permits that macro for Lua runtimes with
 -- getfenv/setfenv, while FiveM runs Lua 5.4. These bodies are instead protected by the stable
@@ -6283,39 +6278,81 @@ internalAddEventHandler(AUTHORITATIVE_CLIENT_EVENTS.gameplayProofUpdate, functio
 end)
 
 local function issueWebrtcBrowserChallenge(candidate)
+    if transportBrowserReady ~= true
+        or Trusted.type(transportBrowserCapability) ~= 'string'
+        or Trusted.type(sessionToken) ~= 'string'
+        or Trusted.type(transportSessionId) ~= 'string'
+        or Trusted.type(transportEpoch) ~= 'number'
+    then
+        return false
+    end
+    local now = readClientTimer()
+    if Trusted.type(webrtcBrowserChallenge) == 'table' then
+        local age = (now - webrtcBrowserChallenge.issuedAt) % 4294967296
+        if age <= 2000 and webrtcBrowserCandidate ~= candidate then return false end
+    end
     webrtcBrowserChallengeCounter = webrtcBrowserChallengeCounter + 1
     webrtcBrowserCandidate = candidate
-    webrtcBrowserChallenge = Trusted.string.format(
-        '%s:%d:%d',
-        transportSessionId or 'bootstrap',
-        readClientTimer(),
+    local challengeValue = Trusted.string.format(
+        '%s:%d:%s:%s:%s:%d',
+        transportSessionId,
+        transportEpoch,
+        sessionToken,
+        transportBrowserCapability,
+        candidate,
         webrtcBrowserChallengeCounter
     )
+    webrtcBrowserChallenge = {
+        value = challengeValue,
+        issuedAt = now,
+        attempts = 0,
+        sessionId = transportSessionId,
+        epoch = transportEpoch,
+    }
     internalSendNUIMessage({
         type = 'webrtc_capability_challenge',
         browserCapability = candidate,
-        data = { challenge = webrtcBrowserChallenge },
+        data = { challenge = challengeValue },
     })
+    return true
 end
 
 internalRegisterNUICallback('webrtc_browser_ready', function(data, cb)
     if Trusted.type(data) ~= 'table'
         or Trusted.type(data.browserCapability) ~= 'string'
         or #data.browserCapability ~= 64
+        or not Trusted.string.match(data.browserCapability, '^[0-9a-f]+$')
     then
         cb({ success = false, error = 'invalid_browser_capability' })
         return
     end
-    issueWebrtcBrowserChallenge(data.browserCapability)
+    if not issueWebrtcBrowserChallenge(data.browserCapability) then
+        cb({ success = false, error = 'transport_browser_pending' })
+        return
+    end
     cb({ success = true, challengePosted = true })
 end)
 
 internalRegisterNUICallback('webrtc_browser_confirm', function(data, cb)
-    if Trusted.type(data) ~= 'table'
+    local challenge = webrtcBrowserChallenge
+    local challengeAge = Trusted.type(challenge) == 'table'
+        and (readClientTimer() - challenge.issuedAt) % 4294967296 or 4294967295
+    if Trusted.type(data) ~= 'table' or Trusted.type(challenge) ~= 'table'
         or data.browserCapability ~= webrtcBrowserCandidate
         or Trusted.type(data.challenge) ~= 'string'
-        or data.challenge ~= webrtcBrowserChallenge
+        or data.challenge ~= challenge.value
+        or challengeAge > 2000
+        or challenge.sessionId ~= transportSessionId
+        or challenge.epoch ~= transportEpoch
+        or challenge.attempts >= 3
     then
+        if Trusted.type(challenge) == 'table' then
+            challenge.attempts = challenge.attempts + 1
+            if challenge.attempts >= 3 or challengeAge > 2000 then
+                webrtcBrowserCandidate = nil
+                webrtcBrowserChallenge = nil
+            end
+        end
         cb({ success = false, error = 'invalid_browser_challenge' })
         return
     end
@@ -6877,6 +6914,16 @@ Trusted.pcall(function()
         return Trusted.math.sqrt(x * x + y * y + z * z)
     end
 
+    local function coordinateDistance(current, previous)
+        if vectorMagnitude(current) == nil or vectorMagnitude(previous) == nil then return nil end
+        -- Numeric components work for both CitizenFX vectors and plain Lua tables. Never invoke a
+        -- potentially absent/forged vector subtraction metamethod inside this long-running worker.
+        local dx = current.x - previous.x
+        local dy = current.y - previous.y
+        local dz = current.z - previous.z
+        return Trusted.math.sqrt(dx * dx + dy * dy + dz * dz)
+    end
+
     local function compactValue(value)
         local valueType = Trusted.type(value)
         if valueType == 'boolean' or valueType == 'number' or valueType == 'string' then
@@ -6982,10 +7029,10 @@ Trusted.pcall(function()
                 speed = pinned('GetEntitySpeed', ctx.ped),
             } end,
             sequence = function(values, history)
-                if not history or not history.coords or not values.coords or not finiteNumber(values.speed) then return false end
+                if not history or not finiteNumber(values.speed) then return false end
                 local dt = (values.sampleAt - history.sampleAt) % 4294967296
                 if dt < 250 or dt > 30000 then return false end
-                local delta = vectorMagnitude(values.coords - history.coords)
+                local delta = coordinateDistance(values.coords, history.coords)
                 if not finiteNumber(delta) then return false end
                 values.coordinateDelta = delta
                 values.allowedDelta = values.speed * (dt / 1000) + 12.0
@@ -7049,7 +7096,6 @@ Trusted.pcall(function()
     local states = {}
     local entityGeneration, connectionGeneration = 0, 0
     local lastPed, lastModel, lastVehicle, lastSession = 0, 0, 0, nil
-    local nextRule = 1
     local diagnosticCooldownMs = 30000
 
     Trusted.Citizen.CreateThread(function()
@@ -7057,7 +7103,7 @@ Trusted.pcall(function()
             -- A narrow jitter prevents an executor from reliably restoring a forged native value
             -- between two predictable samples. Rule windows use GetGameTimer(), so this changes
             -- neither their confirmation count nor any gameplay ignore condition.
-            Trusted.Citizen.Wait(Trusted.math.random(1100, 1400))
+            waitForGameplayDetection('nativeInvariant', Trusted.math.random(1100, 1400))
             local startedAt = readClientTimer()
             local ped = pinned('PlayerPedId') or 0
             local playerId = pinned('PlayerId') or -1
@@ -7073,59 +7119,65 @@ Trusted.pcall(function()
                 lastPed, lastModel, lastVehicle = ped, model, vehicle
                 states = {}
             end
-            local rule = rules[nextRule]
-            nextRule = nextRule % #rules + 1
-            local enabled = rule.securityClass == 'integrity'
-                or not rule.detection or isDetectionEnabled(rule.detection)
-            if enabled and ped ~= 0 and playerId >= 0 then
-                local values = rule.sample({ ped = ped, playerId = playerId, model = model, vehicle = vehicle }) or {}
-                values.sampleAt = startedAt
-                local state = states[rule.name]
-                if not state then
-                    state = { series = 0, firstAt = startedAt, lastResetReason = 'generation', history = nil }
-                    states[rule.name] = state
-                end
-                local violation = evaluateRule(rule, values, state.history)
-                state.history = values
-                if violation then
-                    if state.series == 0 or (startedAt - state.firstAt) % 4294967296 > rule.windowMs then
-                        local resetReason = state.series == 0 and 'series-start' or 'window'
-                        state.series = 1
-                        state.firstAt = startedAt
-                        state.lastResetReason = resetReason
-                    else
-                        state.series = state.series + 1
+            -- Sample every enabled rule in the same jittered cycle. The former one-rule round robin
+            -- revisited a rule only every 12.1-15.4 seconds; three-confirmation windows of 8-15
+            -- seconds could therefore never reach their threshold. These rules are bounded,
+            -- read-only telemetry (eleven catalog entries), so a complete pass is both cheap and
+            -- makes the configured confirmation windows meaningful.
+            for ruleIndex = 1, #rules do
+                local rule = rules[ruleIndex]
+                local enabled = rule.securityClass == 'integrity'
+                    or not rule.detection or isDetectionEnabled(rule.detection)
+                if enabled and ped ~= 0 and playerId >= 0 then
+                    local values = rule.sample({ ped = ped, playerId = playerId, model = model, vehicle = vehicle }) or {}
+                    values.sampleAt = startedAt
+                    local state = states[rule.name]
+                    if not state then
+                        state = { series = 0, firstAt = startedAt, lastResetReason = 'generation', history = nil }
+                        states[rule.name] = state
                     end
-                    if state.series >= rule.confirmations
-                        and (not state.lastReportedAt
-                            or (startedAt - state.lastReportedAt) % 4294967296 >= diagnosticCooldownMs)
-                        and sessionToken
-                    then
-                        state.lastReportedAt = startedAt
-                        local leftKey = rule.left or rule.value or rule.client or 'coordinateDelta'
-                        local rightKey = rule.right or rule.server or 'allowedDelta'
-                        secureSend('native_invariant', {
-                            rule = rule.name,
-                            classification = rule.classification,
-                            securityClass = rule.securityClass,
-                            left = compactValue(values[leftKey]),
-                            right = compactValue(values[rightKey]),
-                            entityGeneration = entityGeneration,
-                            connectionGeneration = connectionGeneration,
-                            policyRevision = detectionConfigRevision,
-                            sampleAt = startedAt,
-                            series = state.series,
-                            resetReason = state.lastResetReason,
-                            elapsedMs = (readClientTimer() - startedAt) % 4294967296,
-                        }, 'normal')
+                    local violation = evaluateRule(rule, values, state.history)
+                    state.history = values
+                    if violation then
+                        if state.series == 0 or (startedAt - state.firstAt) % 4294967296 > rule.windowMs then
+                            local resetReason = state.series == 0 and 'series-start' or 'window'
+                            state.series = 1
+                            state.firstAt = startedAt
+                            state.lastResetReason = resetReason
+                        else
+                            state.series = state.series + 1
+                        end
+                        if state.series >= rule.confirmations
+                            and (not state.lastReportedAt
+                                or (startedAt - state.lastReportedAt) % 4294967296 >= diagnosticCooldownMs)
+                            and sessionToken
+                        then
+                            state.lastReportedAt = startedAt
+                            local leftKey = rule.left or rule.value or rule.client or 'coordinateDelta'
+                            local rightKey = rule.right or rule.server or 'allowedDelta'
+                            secureSend('native_invariant', {
+                                rule = rule.name,
+                                classification = rule.classification,
+                                securityClass = rule.securityClass,
+                                left = compactValue(values[leftKey]),
+                                right = compactValue(values[rightKey]),
+                                entityGeneration = entityGeneration,
+                                connectionGeneration = connectionGeneration,
+                                policyRevision = detectionConfigRevision,
+                                sampleAt = startedAt,
+                                series = state.series,
+                                resetReason = state.lastResetReason,
+                                elapsedMs = (readClientTimer() - startedAt) % 4294967296,
+                            }, 'normal')
+                        end
+                    else
+                        state.series = 0
+                        state.firstAt = startedAt
+                        state.lastResetReason = 'clean-sample'
                     end
                 else
-                    state.series = 0
-                    state.firstAt = startedAt
-                    state.lastResetReason = 'clean-sample'
+                    states[rule.name] = nil
                 end
-            else
-                states[rule.name] = nil
             end
         end
     end)
@@ -7142,6 +7194,8 @@ LPH_NO_VIRTUALIZE(function()
     local suite = {
         states = {
             lastCoords = nil,
+            lastCoordsAt = 0,
+            lastMovementSpeed = 0.0,
             lastVehicleCoords = nil,
             lastVehicle = 0,
             lastVehiclePlate = nil,
@@ -7153,6 +7207,7 @@ LPH_NO_VIRTUALIZE(function()
             freecamLastRotation = nil,
             teleportStateValid = false,
             teleportInVehicle = false,
+            teleportGraceUntil = 0,
             speedNextCheckAt = 0,
             invisibleNextCheckAt = 0,
             ragdollNextCheckAt = 0,
@@ -7178,6 +7233,7 @@ LPH_NO_VIRTUALIZE(function()
             weaponInventoryBaselineReady = false,
             pickupNextCheckAt = 0,
             pickupHashes = nil,
+            pickupSuppressionApplied = false,
             allowedWeapons = {},
             knownResources = {},
             knownVehicles = {},
@@ -7221,6 +7277,7 @@ LPH_NO_VIRTUALIZE(function()
             vehicleHijackStrikeStarted = 0,
             currentPed = 0,
             wasDead = false,
+            pendingModelTransition = nil,
             strikes = {},
             strikeTimes = {},
             vehiclePoolBaselineReady = false,
@@ -7228,8 +7285,9 @@ LPH_NO_VIRTUALIZE(function()
             lastShotWeapon = 0,
             lastShotAmmo = -1,
             lastShotClip = -1,
-            staminaNextCheckAt = 0,
-            staminaSampleValid = false,
+            spoofedBulletConfirmations = 0,
+            spoofedBulletConfirmationAt = 0,
+            spoofedBulletLastChallengeId = 0,
             policyRevision = 0,
         },
         menuTextures = {
@@ -7411,9 +7469,33 @@ LPH_NO_VIRTUALIZE(function()
         privatePinnedNative('RemoveWeaponFromPed')(ped, weaponHash)
     end
 
+    local function clearLastWeaponDamage(entity)
+        if Trusted.type(privatePinnedNative('ClearPedLastWeaponDamage')) == 'function' then
+            privatePinnedNative('ClearPedLastWeaponDamage')(entity)
+        end
+        if Trusted.type(privatePinnedNative('ClearEntityLastWeaponDamage')) == 'function' then
+            privatePinnedNative('ClearEntityLastWeaponDamage')(entity)
+        end
+    end
+
+    local function setWeaponDamageModifier(weaponHash, modifier)
+        if Trusted.type(privatePinnedNative('SetWeaponDamageModifier')) ~= 'function' then return end
+        privatePinnedNative('SetWeaponDamageModifier')(weaponHash, modifier)
+    end
+
+    local function detachAndDeleteEntity(entity)
+        if Trusted.type(privatePinnedNative('DetachEntity')) == 'function' then
+            privatePinnedNative('DetachEntity')(entity, true, true)
+        end
+        markEntityAsMission(entity)
+        if Trusted.type(privatePinnedNative('DeleteEntity')) == 'function' then
+            privatePinnedNative('DeleteEntity')(entity)
+        end
+    end
+
     local function report(name, reason)
-        if not enabled(name) then return end
-        trustedBanPlayer(name, reason)
+        if not enabled(name) then return false end
+        return trustedBanPlayer(name, reason) == true
     end
 
     -- WaveShield's client honeypots remain a permanent Wails trust-boundary
@@ -7446,19 +7528,20 @@ LPH_NO_VIRTUALIZE(function()
         token,
         selectedServerWeapon,
         spoofedWeapon,
-        damageTime
+        challengeId
     )
         if not isAuthoritativeServerEvent('spoofed-bullet-check') or token ~= sessionToken then return end
         if not enabled('AntiSpoofedBullets')
             or Trusted.type(selectedServerWeapon) ~= 'number'
             or Trusted.type(spoofedWeapon) ~= 'number'
-            or Trusted.type(damageTime) ~= 'number'
+            or Trusted.type(challengeId) ~= 'number'
+            or challengeId ~= Trusted.math.floor(challengeId)
+            or challengeId <= suite.states.spoofedBulletLastChallengeId
+            or challengeId > 9007199254740991
         then
             return
         end
-        local now = native('GetNetworkTime', 0)
-        local age = now - damageTime
-        if age < 0 or age > 500 then return end
+        suite.states.spoofedBulletLastChallengeId = challengeId
         local ped = native('PlayerPedId', 0)
         if ped == 0 or native('IsPedDeadOrDying', true, ped, true)
             or native('IsPedRunningMeleeTask', false, ped)
@@ -7467,24 +7550,35 @@ LPH_NO_VIRTUALIZE(function()
         then
             return
         end
-        local currentOk, _, currentWeapon = Trusted.pcall(privateDetectionNative.GetCurrentPedWeapon, ped, true)
+        local currentOk, _, currentWeapon = Trusted.pcall(privatePinnedNative('GetCurrentPedWeapon'), ped, true)
         if not currentOk or Trusted.type(currentWeapon) ~= 'number' then return end
         if currentWeapon < 0 then currentWeapon = currentWeapon + 4294967296 end
         if spoofedWeapon < 0 then spoofedWeapon = spoofedWeapon + 4294967296 end
         if selectedServerWeapon < 0 then selectedServerWeapon = selectedServerWeapon + 4294967296 end
         local damageKind = native('GetWeaponDamageType', 0, spoofedWeapon)
-        if currentWeapon ~= selectedServerWeapon and currentWeapon ~= spoofedWeapon
-            and not native('HasPedGotWeapon', true, ped, spoofedWeapon, false)
+        if currentWeapon == selectedServerWeapon and spoofedWeapon ~= selectedServerWeapon
             and (damageKind == 3 or damageKind == 10)
         then
-            report(
+            local confirmationAt = native('GetGameTimer', 0)
+            local confirmationAge = (confirmationAt - suite.states.spoofedBulletConfirmationAt) % 4294967296
+            suite.states.spoofedBulletConfirmations = confirmationAge <= 2500
+                and suite.states.spoofedBulletConfirmations + 1 or 1
+            suite.states.spoofedBulletConfirmationAt = confirmationAt
+            if suite.states.spoofedBulletConfirmations >= 2 and report(
                 'AntiSpoofedBullets',
-                ('Confirmed spoofed bullet payload=%s current=%s server=%s'):format(
+                Trusted.string.format(
+                    'Repeated server/client-confirmed spoofed bullet payload=%s current=%s server=%s',
                     Trusted.tostring(spoofedWeapon),
                     Trusted.tostring(currentWeapon),
                     Trusted.tostring(selectedServerWeapon)
                 )
-            )
+            ) then
+                suite.states.spoofedBulletConfirmations = 0
+                suite.states.spoofedBulletConfirmationAt = 0
+            end
+        else
+            suite.states.spoofedBulletConfirmations = 0
+            suite.states.spoofedBulletConfirmationAt = 0
         end
     end)
 
@@ -7514,9 +7608,11 @@ LPH_NO_VIRTUALIZE(function()
         end
         suite.states.strikes[key] = (suite.states.strikes[key] or 0) + 1
         if suite.states.strikes[key] < threshold then return false end
-        resetStrike(key)
-        report(name, reason)
-        return true
+        if report(name, reason) then
+            resetStrike(key)
+            return true
+        end
+        return false
     end
 
     local function policyHashName(listName, hash)
@@ -7564,20 +7660,80 @@ LPH_NO_VIRTUALIZE(function()
         return catalog
     end
 
-    internalRegisterNUICallback('legacy_devtools', function(_, cb)
+    local function stateBagPayloadExceedsBounds(root)
+        if Trusted.type(root) ~= 'table' then return false end
+        local stack = { { value = root, depth = 1 } }
+        local stackCount = 1
+        local seen = {}
+        local totalNodes = 0
+        local totalStringBytes = 0
+        while stackCount > 0 do
+            local frame = stack[stackCount]
+            stack[stackCount] = nil
+            stackCount = stackCount - 1
+            local current = frame.value
+            if not seen[current] then
+                seen[current] = true
+                local key = nil
+                local entryCount = 0
+                while true do
+                    local nextKey, nextValue = Trusted.next(current, key)
+                    key = nextKey
+                    if key == nil then break end
+                    entryCount = entryCount + 1
+                    totalNodes = totalNodes + 1
+                    if frame.depth == 1 and entryCount > 10 or totalNodes > 64 then return true end
+                    if Trusted.type(key) == 'string' then
+                        totalStringBytes = totalStringBytes + #key
+                    end
+                    local valueType = Trusted.type(nextValue)
+                    if valueType == 'string' then
+                        totalStringBytes = totalStringBytes + #nextValue
+                    elseif valueType == 'table' then
+                        if frame.depth >= 4 then return true end
+                        stackCount = stackCount + 1
+                        stack[stackCount] = { value = nextValue, depth = frame.depth + 1 }
+                    end
+                    if totalStringBytes > 8192 then return true end
+                end
+            end
+        end
+        return false
+    end
+
+    local function hasAuthorizedLegacyDevtoolsBrowser(data)
+        return Trusted.type(data) == 'table'
+            and Trusted.type(webrtcBrowserCapability) == 'string'
+            and data.browserCapability == webrtcBrowserCapability
+    end
+
+    internalRegisterNUICallback('legacy_devtools', function(data, cb)
+        if not hasAuthorizedLegacyDevtoolsBrowser(data) then
+            if Trusted.type(cb) == 'function' then
+                Trusted.pcall(cb, { success = false, error = 'invalid_browser_capability' })
+            end
+            return
+        end
         if Trusted.type(cb) == 'function' then
             Trusted.pcall(cb, { success = true })
         end
-        if enabled('AntiDevTools') and not suite.states.devToolsReported then
+        if enabled('AntiDevTools') and not suite.states.devToolsReported
+            and report('AntiDevTools', 'NUI developer tools inspected a protected console probe')
+        then
             suite.states.devToolsReported = true
-            report('AntiDevTools', 'NUI developer tools inspected a protected console probe')
         end
     end)
 
     -- FiveM mirrors NUI console output into F8. Let the page query both existing rollout gates
     -- before it emits the inspection probe, so the default-disabled legacy detector is completely
     -- silent instead of printing `[object Object]` every ten seconds.
-    internalRegisterNUICallback('legacy_devtools_config', function(_, cb)
+    internalRegisterNUICallback('legacy_devtools_config', function(data, cb)
+        if not hasAuthorizedLegacyDevtoolsBrowser(data) then
+            if Trusted.type(cb) == 'function' then
+                Trusted.pcall(cb, { success = false, error = 'invalid_browser_capability' })
+            end
+            return
+        end
         if Trusted.type(cb) == 'function' then
             Trusted.pcall(cb, {
                 success = true,
@@ -7601,17 +7757,21 @@ LPH_NO_VIRTUALIZE(function()
     local function resetRuntimeState()
         local state = suite.states
         state.lastCoords = nil
+        state.lastCoordsAt = 0
+        state.lastMovementSpeed = 0.0
         state.lastVehicleCoords = nil
         state.lastVehicle = 0
         state.lastVehiclePlate = nil
         state.lastHealth = nil
         state.lastModel = nil
         state.modelMismatch = 0
+        state.pendingModelTransition = nil
         state.freecam = 0
         state.freecamNextCheckAt = 0
         state.freecamLastRotation = nil
         state.teleportStateValid = false
         state.teleportInVehicle = false
+        state.teleportGraceUntil = 0
         state.speedNextCheckAt = 0
         state.invisibleNextCheckAt = 0
         state.ragdollNextCheckAt = 0
@@ -7649,10 +7809,7 @@ LPH_NO_VIRTUALIZE(function()
         state.weaponDamageNextCheckAt = 0
         state.weaponAmmoNextCheckAt = 0
         state.weaponInventoryNextCheckAt = 0
-        state.weaponInventoryBaselineReady = false
         state.pickupNextCheckAt = 0
-        state.pickupHashes = nil
-        state.allowedWeapons = {}
         state.weaponCatalog = nil
         state.knownVehicles = {}
         state.ownedVehicles = {}
@@ -7662,8 +7819,9 @@ LPH_NO_VIRTUALIZE(function()
         state.lastShotWeapon = 0
         state.lastShotAmmo = -1
         state.lastShotClip = -1
-        state.staminaNextCheckAt = 0
-        state.staminaSampleValid = false
+        state.spoofedBulletConfirmations = 0
+        state.spoofedBulletConfirmationAt = 0
+        state.spoofedBulletLastChallengeId = 0
         state.silentAimData = {
             lastShotTime = 0,
             shotFired = false,
@@ -7715,10 +7873,15 @@ LPH_NO_VIRTUALIZE(function()
         resetRuntimeState = resetRuntimeState,
         normalizedWeaponHash = normalizedWeaponHash,
         buildWeaponCatalog = buildWeaponCatalog,
+        stateBagPayloadExceedsBounds = stateBagPayloadExceedsBounds,
+        hasAuthorizedLegacyDevtoolsBrowser = hasAuthorizedLegacyDevtoolsBrowser,
         togglePickupForPlayer = togglePickupForPlayer,
         deleteVehicle = deleteVehicle,
         markEntityAsMission = markEntityAsMission,
         removeWeaponFromPed = removeWeaponFromPed,
+        clearLastWeaponDamage = clearLastWeaponDamage,
+        setWeaponDamageModifier = setWeaponDamageModifier,
+        detachAndDeleteEntity = detachAndDeleteEntity,
     }
     local function repairLegacyLocal(name)
         if reportTamper then reportTamper('legacy-local', name) end
@@ -7794,6 +7957,14 @@ LPH_NO_VIRTUALIZE(function()
                 buildWeaponCatalog = trustedLegacyLocalGuard.buildWeaponCatalog
                 repairLegacyLocal('buildWeaponCatalog')
             end
+            if stateBagPayloadExceedsBounds ~= trustedLegacyLocalGuard.stateBagPayloadExceedsBounds then
+                stateBagPayloadExceedsBounds = trustedLegacyLocalGuard.stateBagPayloadExceedsBounds
+                repairLegacyLocal('stateBagPayloadExceedsBounds')
+            end
+            if hasAuthorizedLegacyDevtoolsBrowser ~= trustedLegacyLocalGuard.hasAuthorizedLegacyDevtoolsBrowser then
+                hasAuthorizedLegacyDevtoolsBrowser = trustedLegacyLocalGuard.hasAuthorizedLegacyDevtoolsBrowser
+                repairLegacyLocal('hasAuthorizedLegacyDevtoolsBrowser')
+            end
             if togglePickupForPlayer ~= trustedLegacyLocalGuard.togglePickupForPlayer then
                 togglePickupForPlayer = trustedLegacyLocalGuard.togglePickupForPlayer
                 repairLegacyLocal('togglePickupForPlayer')
@@ -7809,6 +7980,18 @@ LPH_NO_VIRTUALIZE(function()
             if removeWeaponFromPed ~= trustedLegacyLocalGuard.removeWeaponFromPed then
                 removeWeaponFromPed = trustedLegacyLocalGuard.removeWeaponFromPed
                 repairLegacyLocal('removeWeaponFromPed')
+            end
+            if clearLastWeaponDamage ~= trustedLegacyLocalGuard.clearLastWeaponDamage then
+                clearLastWeaponDamage = trustedLegacyLocalGuard.clearLastWeaponDamage
+                repairLegacyLocal('clearLastWeaponDamage')
+            end
+            if setWeaponDamageModifier ~= trustedLegacyLocalGuard.setWeaponDamageModifier then
+                setWeaponDamageModifier = trustedLegacyLocalGuard.setWeaponDamageModifier
+                repairLegacyLocal('setWeaponDamageModifier')
+            end
+            if detachAndDeleteEntity ~= trustedLegacyLocalGuard.detachAndDeleteEntity then
+                detachAndDeleteEntity = trustedLegacyLocalGuard.detachAndDeleteEntity
+                repairLegacyLocal('detachAndDeleteEntity')
             end
             if not verifySecurityCoroutineContext('legacy-local-guard')
                 or not clearCurrentDebugHook('legacy-local-guard')
@@ -7851,6 +8034,8 @@ LPH_NO_VIRTUALIZE(function()
 
     internalAddEventHandler('onClientResourceStart', function(resourceName)
         if Trusted.type(resourceName) ~= 'string' then return end
+        resetStrike('resource-stop:' .. resourceName)
+        resetStrike('resource-heartbeat:' .. resourceName)
         local now = native('GetGameTimer', 0)
         local graceRemaining = (trustedSessionState.resourceCatalogGraceUntil - now) % 4294967296
         local catalogGrace = graceRemaining > 0 and graceRemaining < 2147483648
@@ -7873,6 +8058,19 @@ LPH_NO_VIRTUALIZE(function()
 
     internalAddEventHandler('onClientResourceStop', function(resourceName)
         if Trusted.type(resourceName) ~= 'string' then return end
+        if resourceName == native('GetCurrentResourceName', 'Wails') then
+            local state = suite.states
+            if state.pickupSuppressionApplied and Trusted.type(state.pickupHashes) == 'table' then
+                local playerId = native('PlayerId', -1)
+                if playerId >= 0 then
+                    for index = 1, #state.pickupHashes do
+                        togglePickupForPlayer(playerId, state.pickupHashes[index], true)
+                    end
+                end
+                state.pickupSuppressionApplied = false
+            end
+            return
+        end
         local now = native('GetGameTimer', 0)
         local graceRemaining = (trustedSessionState.resourceCatalogGraceUntil - now) % 4294967296
         local catalogGrace = graceRemaining > 0 and graceRemaining < 2147483648
@@ -7881,7 +8079,7 @@ LPH_NO_VIRTUALIZE(function()
             and not hasGrant('resource')
         then
             confirm(
-                'AntiResourceStop', 'resource-stop', 2, 10000,
+                'AntiResourceStop', 'resource-stop:' .. resourceName, 2, 15000,
                 'Repeated client resource stop: ' .. resourceName, 'resource'
             )
         end
@@ -7892,8 +8090,13 @@ LPH_NO_VIRTUALIZE(function()
         while true do
             waitForGameplayDetection('resourceLiveness', 1000)
             local now = native('GetGameTimer', 0)
-            if now < nextScanAt or not trustedSessionState.resourceCatalogReady then goto continueResourceScan end
-            nextScanAt = now + 10000
+            local untilNextScan = (nextScanAt - now) % 4294967296
+            if nextScanAt ~= 0 and untilNextScan > 0 and untilNextScan < 2147483648
+                or not trustedSessionState.resourceCatalogReady
+            then
+                goto continueResourceScan
+            end
+            nextScanAt = (now + 10000) % 4294967296
             local graceRemaining = (trustedSessionState.resourceCatalogGraceUntil - now) % 4294967296
             if graceRemaining > 0 and graceRemaining < 2147483648 then goto continueResourceScan end
 
@@ -7914,26 +8117,34 @@ LPH_NO_VIRTUALIZE(function()
             if enabled('AntiResourceStop') then
                 local checked = 0
                 for resourceName in Trusted.pairs(trustedSessionState.expectedResources) do
-                    if resourceName ~= '_cfx_internal'
-                        and native('GetResourceMetadata', nil, resourceName, 'wails_shared_integration', 0) == '1'
-                    then
+                    if resourceName ~= '_cfx_internal' then
                         local state = native('GetResourceState', 'missing', resourceName)
                         if state ~= 'started' then
-                            report('AntiResourceStop', 'Installed client resource stopped: ' .. resourceName)
+                            confirm(
+                                'AntiResourceStop', 'resource-stop:' .. resourceName, 2, 15000,
+                                'Expected client resource stopped: ' .. resourceName, 'resource'
+                            )
                             break
                         end
-                        local callOk, alive, heartbeat = Trusted.pcall(function()
-                            return nativeSnapshot.exports[resourceName]:WailsIsAlive()
-                        end)
-                        if callOk and Trusted.type(alive) == 'table' then
-                            heartbeat = alive.heartbeat or alive[2]
-                            alive = alive.alive ~= nil and alive.alive or alive[1]
-                        end
-                        if not callOk or not alive or Trusted.type(heartbeat) ~= 'number'
-                            or (now - heartbeat) % 4294967296 > 5000
-                        then
-                            report('AntiResourceStop', 'Installed client resource heartbeat stopped: ' .. resourceName)
-                            break
+                        resetStrike('resource-stop:' .. resourceName)
+                        if native('GetResourceMetadata', nil, resourceName, 'wails_shared_integration', 0) == '1' then
+                            local callOk, alive, heartbeat = Trusted.pcall(function()
+                                return nativeSnapshot.exports[resourceName]:WailsIsAlive()
+                            end)
+                            if callOk and Trusted.type(alive) == 'table' then
+                                heartbeat = alive.heartbeat or alive[2]
+                                alive = alive.alive ~= nil and alive.alive or alive[1]
+                            end
+                            if not callOk or not alive or Trusted.type(heartbeat) ~= 'number'
+                                or (now - heartbeat) % 4294967296 > 5000
+                            then
+                                confirm(
+                                    'AntiResourceStop', 'resource-heartbeat:' .. resourceName, 2, 15000,
+                                    'Installed client resource heartbeat stopped: ' .. resourceName, 'resource'
+                                )
+                                break
+                            end
+                            resetStrike('resource-heartbeat:' .. resourceName)
                         end
                         checked = checked + 1
                         if checked % 5 == 0 then Trusted.Citizen.Wait(10) end
@@ -8030,12 +8241,12 @@ LPH_NO_VIRTUALIZE(function()
                 return
             end
 
-            local holdOk, holding, weapon = Trusted.pcall(privateDetectionNative.GetCurrentPedWeapon, ped, true)
+            local holdOk, holding, weapon = Trusted.pcall(privatePinnedNative('GetCurrentPedWeapon'), ped, true)
             if not holdOk or holding ~= true and holding ~= 1 or Trusted.type(weapon) ~= 'number' then
                 state.shotFired = false
                 return
             end
-            local impactOk, hasImpact, impact = Trusted.pcall(privateDetectionNative.GetPedLastWeaponImpactCoord, ped)
+            local impactOk, hasImpact, impact = Trusted.pcall(privatePinnedNative('GetPedLastWeaponImpactCoord'), ped)
             if not impactOk or hasImpact ~= true and hasImpact ~= 1 or not impact then
                 state.shotFired = false
                 report('SilentAim', 'Bullet impact coordinates were unavailable after a confirmed shot')
@@ -8077,8 +8288,7 @@ LPH_NO_VIRTUALIZE(function()
                 state.shotFired = false
                 return
             end
-            native('ClearPedLastWeaponDamage', nil, victim)
-            native('ClearEntityLastWeaponDamage', nil, victim)
+            clearLastWeaponDamage(victim)
 
             local shot = state.shotData
             local shooterCoords = native('GetEntityCoords', nil, ped)
@@ -8114,13 +8324,13 @@ LPH_NO_VIRTUALIZE(function()
             )
             local screenDeviation = 0
             local screenOk, onScreen, screenX, screenY = Trusted.pcall(
-                privateDetectionNative.GetScreenCoordFromWorldCoord,
+                privatePinnedNative('GetScreenCoordFromWorldCoord'),
                 impact.x,
                 impact.y,
                 impact.z
             )
             if screenOk and (onScreen == true or onScreen == 1) then
-                local resolutionOk, width, height = Trusted.pcall(privateDetectionNative.GetActiveScreenResolution)
+                local resolutionOk, width, height = Trusted.pcall(privatePinnedNative('GetActiveScreenResolution'))
                 if resolutionOk and Trusted.type(width) == 'number' and Trusted.type(height) == 'number' then
                     local deltaX = screenX * width - width / 2
                     local deltaY = screenY * height - height / 2
@@ -8182,24 +8392,28 @@ LPH_NO_VIRTUALIZE(function()
             suite.states.silentAimData.shotFired = false
             return
         end
-        if suite.states.currentPed ~= ped or suite.states.policyRevision ~= detectionConfigRevision then
+        if suite.states.policyRevision ~= detectionConfigRevision then
             resetRuntimeState()
             suite.states.currentPed = ped
             suite.states.policyRevision = detectionConfigRevision
+        elseif suite.states.currentPed ~= ped then
+            -- The main sampler owns ped-generation transitions because it still has the previous
+            -- model needed by AntiPedModelChange. A gunshot arriving between SetPlayerModel and
+            -- that sampler must not launder the replacement into a fresh baseline.
+            suite.states.weaponAmmo = {}
+            suite.states.lastShotAt = 0
+            suite.states.lastShotWeapon = 0
+            suite.states.lastShotAmmo = -1
+            suite.states.lastShotClip = -1
+            suite.states.silentAimData.shotFired = false
+            suite.states.silentAimData.shotData = nil
+            return
         end
         local weapon = native('GetSelectedPedWeapon', 0, ped)
         if weapon == 0 or weapon == -1569615261 then return end
 
-        if enabled('AntiSpoofedBullets') and not native('HasPedGotWeapon', true, ped, weapon, false) then
-            confirm(
-                'AntiSpoofedBullets', 'unowned-shot:' .. Trusted.tostring(weapon), 3, 5000,
-                'Three shots were emitted with an unowned weapon: ' .. Trusted.tostring(weapon), 'weapon'
-            )
-            return
-        end
-
         local ammo = native('GetAmmoInPedWeapon', -1, ped, weapon)
-        local clipCallOk, hasClip, clip = Trusted.pcall(privateDetectionNative.GetAmmoInClip, ped, weapon)
+        local clipCallOk, hasClip, clip = Trusted.pcall(privatePinnedNative('GetAmmoInClip'), ped, weapon)
         clip = clipCallOk and (hasClip == true or hasClip == 1) and Trusted.tonumber(clip) or -1
         local shotAt = native('GetGameTimer', 0)
         if weapon == suite.states.lastShotWeapon
@@ -8209,7 +8423,7 @@ LPH_NO_VIRTUALIZE(function()
             return
         end
 
-        local currentOk, holding, currentWeapon = Trusted.pcall(privateDetectionNative.GetCurrentPedWeapon, ped, true)
+        local currentOk, holding, currentWeapon = Trusted.pcall(privatePinnedNative('GetCurrentPedWeapon'), ped, true)
         local validAmmoSample = currentOk and (holding == true or holding == 1) and currentWeapon == weapon
             and native('GetWeaponDamageType', 0, weapon) == 3
             and (native('IsPlayerFreeAiming', false, native('PlayerId', -1)) or native('IsAimCamActive', false))
@@ -8306,15 +8520,13 @@ LPH_NO_VIRTUALIZE(function()
             if runningThread then Trusted.WailsCoroutines[runningThread] = true end
             local results = Trusted.table.pack(Trusted.xpcall(function()
                 if not enabled('StateBagCrashPayload') or replicated ~= true
-                    or Trusted.type(value) ~= 'table' or #value <= 10
-                then
-                    return
-                end
+                    or Trusted.type(value) ~= 'table' then return end
                 local sourcePlayer = native('GetPlayerFromStateBagName', -1, bagName)
                 if sourcePlayer ~= native('PlayerId', -2) then return end
+                if not stateBagPayloadExceedsBounds(value) then return end
                 report(
                     'StateBagCrashPayload',
-                    'Replicated lib:progressProps exceeded the safe entry limit'
+                    'Replicated lib:progressProps exceeded bounded shape limits'
                 )
             end, function(err)
                 reportScriptError('statebag:lib:progressProps', err)
@@ -8334,12 +8546,12 @@ LPH_NO_VIRTUALIZE(function()
             local rammed = native('GetHashKey', 0, 'WEAPON_RAMMED_BY_CAR')
             local runOver = native('GetHashKey', 0, 'WEAPON_RUN_OVER_BY_CAR')
             if active then
-                if rammed ~= 0 then native('SetWeaponDamageModifier', nil, rammed, 0.0) end
-                if runOver ~= 0 then native('SetWeaponDamageModifier', nil, runOver, 0.0) end
+                if rammed ~= 0 then setWeaponDamageModifier(rammed, 0.0) end
+                if runOver ~= 0 then setWeaponDamageModifier(runOver, 0.0) end
                 modifiersApplied = true
             elseif modifiersApplied then
-                if rammed ~= 0 then native('SetWeaponDamageModifier', nil, rammed, 1.0) end
-                if runOver ~= 0 then native('SetWeaponDamageModifier', nil, runOver, 1.0) end
+                if rammed ~= 0 then setWeaponDamageModifier(rammed, 1.0) end
+                if runOver ~= 0 then setWeaponDamageModifier(runOver, 1.0) end
                 modifiersApplied = false
             end
         end
@@ -8384,8 +8596,8 @@ LPH_NO_VIRTUALIZE(function()
                 suite.states.executorFlags = {}
             else
                 Trusted.pcall(function()
-                    local cursorOk, beforeX, beforeY = Trusted.pcall(privateDetectionNative.GetNuiCursorPosition)
-                    local screenOk, screenX, screenY = Trusted.pcall(privateDetectionNative.GetActiveScreenResolution)
+                    local cursorOk, beforeX, beforeY = Trusted.pcall(privatePinnedNative('GetNuiCursorPosition'))
+                    local screenOk, screenX, screenY = Trusted.pcall(privatePinnedNative('GetActiveScreenResolution'))
                     if not cursorOk or not screenOk
                         or Trusted.type(beforeX) ~= 'number' or Trusted.type(beforeY) ~= 'number'
                         or Trusted.type(screenX) ~= 'number' or Trusted.type(screenY) ~= 'number'
@@ -8434,7 +8646,7 @@ LPH_NO_VIRTUALIZE(function()
 
                     if situationValid then
                         native('SetCursorLocation', nil, 0.5, 0.5)
-                        local movedOk, afterX, afterY = Trusted.pcall(privateDetectionNative.GetNuiCursorPosition)
+                        local movedOk, afterX, afterY = Trusted.pcall(privatePinnedNative('GetNuiCursorPosition'))
                         native('SetCursorLocation', nil, beforeX / screenX, beforeY / screenY)
                         if movedOk and Trusted.type(afterX) == 'number' and Trusted.type(afterY) == 'number' then
                             local centerDx = afterX - (screenX / 2)
@@ -8502,50 +8714,125 @@ LPH_NO_VIRTUALIZE(function()
                         return
                     end
 
-                    local dead = native('IsPedDeadOrDying', false, ped, true)
+                    local dead = native('IsPedDeadOrDying', false, ped, true) == true
                     if state.currentPed ~= ped or state.wasDead ~= dead then
+                        local previousPed = state.currentPed
+                        local previousDead = state.wasDead
+                        local previousModel = state.lastModel
+                        local nextModel = native('GetEntityModel', 0, ped)
+                        local modelTransition = enabled('AntiPedModelChange')
+                            and previousPed ~= 0 and previousPed ~= ped
+                            and previousDead ~= true and dead ~= true
+                            and Trusted.type(previousModel) == 'number' and previousModel ~= 0
+                            and Trusted.type(nextModel) == 'number' and nextModel ~= 0
+                            and previousModel ~= nextModel
                         resetRuntimeState()
                         state.currentPed = ped
                         state.wasDead = dead
-                        state.lastCoords = native('GetEntityCoords', nil, ped)
+                        state.lastCoords = nil
+                        state.lastCoordsAt = 0
+                        state.lastMovementSpeed = 0.0
                         state.lastHealth = native('GetEntityHealth', 0, ped)
-                        state.lastModel = native('GetEntityModel', 0, ped)
+                        state.lastModel = nextModel
+                        if previousPed == 0 or previousDead == true or dead == true then
+                            state.teleportGraceUntil = (native('GetGameTimer', 0) + 5000) % 4294967296
+                        end
+                        if modelTransition then
+                            -- SetPlayerModel replaces the ped handle. Preserve the pre-reset model
+                            -- long enough to verify the replacement on the next stable sample;
+                            -- otherwise the new model launders itself into lastModel immediately.
+                            state.pendingModelTransition = {
+                                from = previousModel,
+                                to = nextModel,
+                                ped = ped,
+                                observedAt = native('GetGameTimer', 0),
+                            }
+                        end
                         return
                     end
                     local coords = native('GetEntityCoords', nil, ped)
                     local speed = native('GetEntitySpeed', 0, ped)
-                    local inVehicle = native('IsPedInAnyVehicle', false, ped, false)
-                    local legitimateMovement = playerCanMoveNormally(ped)
+                    local inVehicle = native('IsPedInAnyVehicle', false, ped, false) == true
 
                     local vehicle = inVehicle and native('GetVehiclePedIsIn', 0, ped, false) or 0
                     local vehicleSpeed = vehicle ~= 0 and native('GetEntitySpeed', 0.0, vehicle) or 0.0
                     local attachedTo = native('GetEntityAttachedTo', 0, ped)
                     local attachedToPlayer = attachedTo ~= 0 and native('IsPedAPlayer', false, attachedTo)
-                    local distanceFromOrigin = coords and (coords.x * coords.x + coords.y * coords.y + coords.z * coords.z) or 0.0
-                    local teleportStateValid = coords and not hasGrant('movement')
-                        and (not inVehicle or (native('GetPedInVehicleSeat', 0, vehicle, -1) == ped and vehicleSpeed < 3.0))
-                        and not native('IsPedOnVehicle', false, ped)
-                        and not native('IsPedFalling', false, ped)
-                        and not native('IsPedInParachuteFreeFall', false, ped)
-                        and not native('IsPedJumpingOutOfVehicle', false, ped)
-                        and not (native('IsEntityAttached', false, ped) and not inVehicle)
-                        and not attachedToPlayer and not native('IsCutscenePlaying', false)
-                        and native('GetPedType', 0, ped) ~= 28
-                        and not native('IsPedRunningRagdollTask', false, ped)
-                        and native('GetPedParachuteState', 0, ped) <= 0
-                        and not native('IsPedSwimmingUnderWater', false, ped)
-                        and native('GetEntityHeightAboveGround', -2.0, ped) >= -1.0
-                        and not dead and native('GetVehiclePedIsEntering', 0, ped) == 0
-                        and distanceFromOrigin > 10000.0
-                    if state.teleportStateValid and teleportStateValid and state.teleportInVehicle == inVehicle
-                        and state.lastCoords and #(coords - state.lastCoords) > 50.0
-                    then
-                        report('Teleport', Trusted.string.format(
-                            'Player displacement exceeded the WaveShield limit (%.1fm)', #(coords - state.lastCoords)
-                        ))
+                    local movementNow = readClientTimer()
+                    local teleportGraceRemaining = (state.teleportGraceUntil - movementNow) % 4294967296
+                    local teleportGraceActive = state.teleportGraceUntil ~= 0
+                        and teleportGraceRemaining > 0 and teleportGraceRemaining < 2147483648
+                    local coordsType = Trusted.type(coords)
+                    local coordinatesFinite = (coordsType == 'vector3' or coordsType == 'table')
+                        and Trusted.type(coords.x) == 'number' and coords.x == coords.x
+                        and Trusted.type(coords.y) == 'number' and coords.y == coords.y
+                        and Trusted.type(coords.z) == 'number' and coords.z == coords.z
+                        and Trusted.math.abs(coords.x) < Trusted.math.huge
+                        and Trusted.math.abs(coords.y) < Trusted.math.huge
+                        and Trusted.math.abs(coords.z) < Trusted.math.huge
+                    -- Physical animation states (falling, ragdoll, attachment, parachute, cutscene)
+                    -- are observations, not authorization. Treating any of them as a full baseline
+                    -- reset let an attacker assert one spoofed predicate for one sample, move, and
+                    -- re-arm at the destination. Only the bounded local spawn/death grace resets
+                    -- continuity; a server-issued movement grant suppresses the resulting report on
+                    -- the server without turning a client bit into authority. A capped speed/time
+                    -- envelope preserves normal fast movement without allowing a hooked speed
+                    -- native to expand its own exemption arbitrarily. The client report is only a
+                    -- candidate; permanent Teleport enforcement is corroborated from OneSync on
+                    -- the server because cutscenes and client-only framework teleports cannot be
+                    -- distinguished safely from this Lua VM alone.
+                    local movementAuthorized = teleportGraceActive or dead
+                    local pedSpeedFinite = Trusted.type(speed) == 'number' and speed == speed
+                        and Trusted.math.abs(speed) < Trusted.math.huge
+                    local vehicleSpeedFinite = Trusted.type(vehicleSpeed) == 'number' and vehicleSpeed == vehicleSpeed
+                        and Trusted.math.abs(vehicleSpeed) < Trusted.math.huge
+                    local movementSpeed = pedSpeedFinite and Trusted.math.abs(speed) or 0.0
+                    if inVehicle and vehicleSpeedFinite then
+                        movementSpeed = Trusted.math.max(movementSpeed, Trusted.math.abs(vehicleSpeed))
                     end
-                    state.lastCoords = coords
-                    state.teleportStateValid = teleportStateValid == true
+                    if coordinatesFinite then
+                        local currentCoords = { x = coords.x, y = coords.y, z = coords.z }
+                        if movementAuthorized then
+                            state.lastCoords = currentCoords
+                            state.lastCoordsAt = movementNow
+                            state.lastMovementSpeed = movementSpeed
+                            state.teleportStateValid = false
+                        else
+                            local previous = state.lastCoords
+                            local previousFinite = Trusted.type(previous) == 'table'
+                                and Trusted.type(previous.x) == 'number' and previous.x == previous.x
+                                and Trusted.type(previous.y) == 'number' and previous.y == previous.y
+                                and Trusted.type(previous.z) == 'number' and previous.z == previous.z
+                            if state.teleportStateValid and previousFinite then
+                                local elapsedMs = (movementNow - state.lastCoordsAt) % 4294967296
+                                local dx = currentCoords.x - previous.x
+                                local dy = currentCoords.y - previous.y
+                                local dz = currentCoords.z - previous.z
+                                local distance = Trusted.math.sqrt(dx * dx + dy * dy + dz * dz)
+                                local previousSpeed = Trusted.type(state.lastMovementSpeed) == 'number'
+                                    and Trusted.math.abs(state.lastMovementSpeed) or 0.0
+                                local observedSpeed = Trusted.math.max(movementSpeed, previousSpeed)
+                                local maximumTrustedSpeed = inVehicle and 120.0 or 30.0
+                                observedSpeed = Trusted.math.min(observedSpeed, maximumTrustedSpeed)
+                                local envelopeElapsedMs = Trusted.math.min(elapsedMs, 1500)
+                                local allowedDistance = Trusted.math.max(
+                                    50.0,
+                                    observedSpeed * (envelopeElapsedMs / 1000.0) + 20.0
+                                )
+                                if distance > allowedDistance then
+                                    report('Teleport', Trusted.string.format(
+                                        'Player displacement %.1fm exceeded the %.1fm speed/time envelope',
+                                        distance,
+                                        allowedDistance
+                                    ))
+                                end
+                            end
+                            state.lastCoords = currentCoords
+                            state.lastCoordsAt = movementNow
+                            state.lastMovementSpeed = movementSpeed
+                            state.teleportStateValid = true
+                        end
+                    end
                     state.teleportInVehicle = inVehicle == true
 
                     local speedNow = native('GetGameTimer', 0)
@@ -8611,7 +8898,7 @@ LPH_NO_VIRTUALIZE(function()
                         local screenCallOk, _, screenX, screenY = false, false, 0.0, 0.0
                         if head then
                             screenCallOk, _, screenX, screenY = Trusted.pcall(
-                                privateDetectionNative.GetScreenCoordFromWorldCoord, head.x, head.y, head.z
+                                privatePinnedNative('GetScreenCoordFromWorldCoord'), head.x, head.y, head.z
                             )
                         end
                         local hasScreenCoord = screenCallOk and Trusted.type(screenX) == 'number'
@@ -8630,14 +8917,6 @@ LPH_NO_VIRTUALIZE(function()
                         local sameRotation = camRotation and previousRotation
                             and camRotation.x == previousRotation.x and camRotation.y == previousRotation.y
                             and camRotation.z == previousRotation.z
-                        local camEaseElapsed = trustedSessionState.lastInstalledCamEaseAt > 0
-                            and (freecamNow - trustedSessionState.lastInstalledCamEaseAt) % 4294967296
-                            or 10001
-                        local teleportElapsed = trustedSessionState.lastInstalledTeleportAt > 0
-                            and (freecamNow - trustedSessionState.lastInstalledTeleportAt) % 4294967296
-                            or 10001
-                        local cameraEaseSettled = camEaseElapsed > 10000
-                        local teleportSettled = teleportElapsed > 10000
                         local common = not hasGrant('camera') and not dead
                             and not native('NetworkIsInSpectatorMode', true)
                             and not native('IsPlayerSwitchInProgress', true)
@@ -8664,7 +8943,7 @@ LPH_NO_VIRTUALIZE(function()
                             and (isCamFoot or (isCamVehicle and not isFirstPersonCam))
                         then
                             report('AntiFreeCam', 'FreeCam cinematic camera contradiction')
-                        elseif common and cameraEaseSettled and renderingCam == -1 and distanceIsLegit
+                        elseif common and renderingCam == -1 and distanceIsLegit
                             and native('IsGameplayCamRendering', false)
                             and not native('IsCinematicCamRendering', true)
                             and not native('IsCinematicCamInputActive', true)
@@ -8683,7 +8962,7 @@ LPH_NO_VIRTUALIZE(function()
                                 'AntiFreeCam', 'freecam-occluded-foot', 2, 9000,
                                 'Repeated occluded follow-camera contradiction', 'camera'
                             )
-                        elseif common and cameraEaseSettled and renderingCam == -1
+                        elseif common and renderingCam == -1
                             and ((hasScreenCoord and screenX == -1.0 and screenY == -1.0) or occluded)
                             and not onScreen and not native('IsCinematicIdleCamRendering', true)
                             and not native('IsCinematicCamRendering', true) and distanceIsLegit
@@ -8699,7 +8978,7 @@ LPH_NO_VIRTUALIZE(function()
                                 'AntiFreeCam', 'freecam-occluded', 2, 9000,
                                 'Repeated detached, occluded gameplay camera', 'camera'
                             )
-                        elseif common and cameraEaseSettled and teleportSettled
+                        elseif common
                             and renderingCam == -1 and viewModeContext <= 2
                             and not native('IsCinematicCamRendering', true)
                             and not native('IsCinematicIdleCamRendering', true)
@@ -8813,7 +9092,7 @@ LPH_NO_VIRTUALIZE(function()
                         -- never be mistaken for a combat proof again. WaveShield intentionally
                         -- treats only bullet/melee immunity as AntiNoCombatDamages.
                         local callOk, nativeOk, bulletProof, _, _, _, meleeProof =
-                            Trusted.pcall(privateDetectionNative.GetEntityProofs, ped)
+                            Trusted.pcall(privatePinnedNative('GetEntityProofs'), ped)
                         local proofReadOk = callOk and (nativeOk == true or nativeOk == 1)
                         local proofed = proofReadOk and (bulletProof == true or bulletProof == 1
                             or meleeProof == true or meleeProof == 1)
@@ -8876,33 +9155,6 @@ LPH_NO_VIRTUALIZE(function()
                         state.stamina = 0
                     end
                     if state.stamina >= 8 then report('AntiInfiniteStamina', 'Sprint stamina remained full for eight seconds') end
-                    if enabled('AntiInfiniteStamina') and detectionNow >= state.staminaNextCheckAt then
-                        state.staminaNextCheckAt = detectionNow + 2000
-                        local statOk, statExists, staminaStat = Trusted.pcall(
-                            privateDetectionNative.StatGetInt,
-                            native('GetHashKey', 0, 'MP0_STAMINA'),
-                            -1
-                        )
-                        local statValue = statOk and (statExists == true or statExists == 1)
-                            and Trusted.tonumber(staminaStat) or 0
-                        local sampleValid = statValue <= 90
-                            and native('IsPedSprinting', false, ped)
-                            and native('GetPlayerSprintStaminaRemaining', 100.0, playerId) <= 0.06
-                            and not inVehicle
-                            and not native('IsPedFalling', false, ped)
-                            and not native('IsPedInParachuteFreeFall', false, ped)
-                            and not native('IsPedJumpingOutOfVehicle', false, ped)
-                            and not native('IsPedRunningRagdollTask', false, ped)
-                            and native('IsPlayerFreeForAmbientTask', false, playerId)
-                            and native('GetPedType', 28, ped) ~= 28
-                        if sampleValid and state.staminaSampleValid then
-                            report('AntiInfiniteStamina', 'Sprint stamina remained exhausted across two valid sprint samples')
-                        end
-                        state.staminaSampleValid = sampleValid
-                    elseif not enabled('AntiInfiniteStamina') then
-                        state.staminaNextCheckAt = 0
-                        state.staminaSampleValid = false
-                    end
 
                     if enabled('AntiNightVisions') and detectionNow >= state.nightVisionNextCheckAt then
                         state.nightVisionNextCheckAt = detectionNow + 10000
@@ -8922,8 +9174,25 @@ LPH_NO_VIRTUALIZE(function()
                     if enabled('AntiPedModelChange') and detectionNow >= state.pedModelNextCheckAt then
                         state.pedModelNextCheckAt = detectionNow + 3000
                         local model = native('GetEntityModel', 0, ped)
+                        local pendingTransition = state.pendingModelTransition
+                        if pendingTransition then
+                            local transitionAge = (detectionNow - pendingTransition.observedAt) % 4294967296
+                            local transitionStillValid = transitionAge <= 5000 and pendingTransition.ped == ped
+                                and pendingTransition.to == model and not dead
+                                and native('HasModelLoaded', false, model)
+                            if transitionStillValid then
+                                if report('AntiPedModelChange', Trusted.string.format(
+                                    'Player ped generation changed model from %s to %s without an appearance grant',
+                                    Trusted.tostring(pendingTransition.from),
+                                    Trusted.tostring(model)
+                                )) then
+                                    state.pendingModelTransition = nil
+                                end
+                            else
+                                state.pendingModelTransition = nil
+                            end
+                        end
                         if state.lastModel and state.lastModel ~= 0 and model ~= 0
-                            and model ~= 1885233650 and model ~= -1667301416
                             and model ~= state.lastModel and not hasGrant('appearance')
                             and native('HasModelLoaded', false, model)
                         then
@@ -8938,6 +9207,7 @@ LPH_NO_VIRTUALIZE(function()
                         state.pedModelNextCheckAt = 0
                         state.lastModel = native('GetEntityModel', 0, ped)
                         state.modelMismatch = 0
+                        state.pendingModelTransition = nil
                     end
 
                     if enabled('AntiAFKBypass') and detectionNow >= state.afkNextCheckAt then
@@ -8987,8 +9257,15 @@ LPH_NO_VIRTUALIZE(function()
                             -- preserves the real client.lua callsite for validation.
                             togglePickupForPlayer(playerId, state.pickupHashes[index], false)
                         end
+                        state.pickupSuppressionApplied = true
                     elseif not enabled('AntiPickupSpawn') then
                         state.pickupNextCheckAt = 0
+                        if state.pickupSuppressionApplied and Trusted.type(state.pickupHashes) == 'table' then
+                            for index = 1, #state.pickupHashes do
+                                togglePickupForPlayer(playerId, state.pickupHashes[index], true)
+                            end
+                            state.pickupSuppressionApplied = false
+                        end
                     end
 
                     if (enabled('AntiWeaponSpawner') or enabled('WeaponBlacklist'))
@@ -8998,54 +9275,61 @@ LPH_NO_VIRTUALIZE(function()
                         if Trusted.type(state.weaponCatalog) ~= 'table' then
                             state.weaponCatalog = buildWeaponCatalog()
                         end
+                        local observedWeapons = {}
                         for index = 1, #state.weaponCatalog do
                             local candidate = state.weaponCatalog[index]
                             if candidate.hash ~= -1569615261 then
                                 local ownsWeapon = native('HasPedGotWeapon', false, ped, candidate.hash, false)
                                 local clipOk, hasClip = Trusted.pcall(
-                                    privateDetectionNative.GetAmmoInClip,
+                                    privatePinnedNative('GetAmmoInClip'),
                                     ped,
                                     candidate.hash
                                 )
                                 ownsWeapon = ownsWeapon == true or ownsWeapon == 1
                                     or (clipOk and (hasClip == true or hasClip == 1))
                                 if ownsWeapon then
-                                    if not state.weaponInventoryBaselineReady then
+                                    observedWeapons[candidate.normalized] = true
+                                    -- Blacklist policy is authoritative even on the first inventory
+                                    -- pass. The previous nesting silently promoted a blacklisted
+                                    -- weapon into the trusted baseline whenever it existed at join.
+                                    local blacklistedWeapon = policyHashName(
+                                        'BlackListedWeapons',
+                                        candidate.hash
+                                    )
+                                    if enabled('WeaponBlacklist') and blacklistedWeapon then
+                                        removeWeaponFromPed(ped, candidate.hash)
+                                        report('WeaponBlacklist', 'Blacklisted weapon owned: ' .. blacklistedWeapon)
+                                        break
+                                    elseif not state.weaponInventoryBaselineReady then
                                         state.allowedWeapons[candidate.normalized] = true
-                                    else
-                                        local blacklistedWeapon = policyHashName(
-                                            'BlackListedWeapons',
-                                            candidate.hash
-                                        )
-                                        if enabled('WeaponBlacklist') and blacklistedWeapon then
-                                            removeWeaponFromPed(ped, candidate.hash)
-                                            report('WeaponBlacklist', 'Blacklisted weapon owned: ' .. blacklistedWeapon)
-                                            break
-                                        end
-                                        if enabled('AntiWeaponSpawner')
-                                            and state.allowedWeapons[candidate.normalized] ~= true
-                                            and not Trusted.IsInstalledWeaponAllowed(candidate.normalized)
-                                        then
-                                            removeWeaponFromPed(ped, candidate.hash)
-                                            report('AntiWeaponSpawner', 'Unattributed weapon appeared: ' .. candidate.name)
-                                            break
-                                        end
+                                    elseif enabled('AntiWeaponSpawner')
+                                        and state.allowedWeapons[candidate.normalized] ~= true
+                                        and not Trusted.IsInstalledWeaponAllowed(candidate.normalized)
+                                    then
+                                        removeWeaponFromPed(ped, candidate.hash)
+                                        report('AntiWeaponSpawner', 'Unattributed weapon appeared: ' .. candidate.name)
+                                        break
                                     end
                                 end
+                            end
+                        end
+                        for normalized in Trusted.pairs(state.allowedWeapons) do
+                            if observedWeapons[normalized] ~= true then
+                                -- A baseline/grant covers one continuous ownership period. Removing
+                                -- and later reacquiring the weapon requires fresh attribution.
+                                state.allowedWeapons[normalized] = nil
                             end
                         end
                         state.weaponInventoryBaselineReady = true
                     elseif not (enabled('AntiWeaponSpawner') or enabled('WeaponBlacklist')) then
                         state.weaponInventoryNextCheckAt = 0
-                        state.weaponInventoryBaselineReady = false
-                        state.allowedWeapons = {}
                         state.weaponCatalog = nil
                     end
 
                     local selectedWeapon = native('GetSelectedPedWeapon', 0, ped)
                     local holding, weapon = false, selectedWeapon
                     local weaponCallOk, weaponHolding, currentWeapon =
-                        Trusted.pcall(privateDetectionNative.GetCurrentPedWeapon, ped, true)
+                        Trusted.pcall(privatePinnedNative('GetCurrentPedWeapon'), ped, true)
                     if weaponCallOk then
                         holding = weaponHolding == true or weaponHolding == 1
                         weapon = currentWeapon or weapon
@@ -9116,9 +9400,9 @@ LPH_NO_VIRTUALIZE(function()
                             if enabled('AntiAmmoCheating') and not hasGrant('weapon') and damageType == 3 then
                                 local ammo = native('GetAmmoInPedWeapon', 0, ped, weapon)
                                 local clipCallOk, hasClip, clip =
-                                    Trusted.pcall(privateDetectionNative.GetAmmoInClip, ped, weapon)
+                                    Trusted.pcall(privatePinnedNative('GetAmmoInClip'), ped, weapon)
                                 local maxCallOk, hasMaximum, maxAmmo =
-                                    Trusted.pcall(privateDetectionNative.GetMaxAmmo, ped, weapon)
+                                    Trusted.pcall(privatePinnedNative('GetMaxAmmo'), ped, weapon)
                                 if maxCallOk and (hasMaximum == true or hasMaximum == 1)
                                     and Trusted.type(maxAmmo) == 'number' and maxAmmo >= 0
                                     and (ammo > maxAmmo
@@ -9147,7 +9431,7 @@ LPH_NO_VIRTUALIZE(function()
                                 local componentName = suite.weaponComponentNames[componentIndex]
                                 local componentHash = native('GetHashKey', 0, componentName)
                                 local statsOk, componentExists = Trusted.pcall(
-                                    privateDetectionNative.GetWeaponComponentHudStats,
+                                    privatePinnedNative('GetWeaponComponentHudStats'),
                                     componentHash
                                 )
                                 if statsOk and (componentExists == true or componentExists == 1) then
@@ -9159,7 +9443,7 @@ LPH_NO_VIRTUALIZE(function()
                                         componentHash
                                     )
                                     local rangeModifier = native('GetWeaponComponentRangeModifier', 1.0, componentHash)
-                                    if damageModifier > 1.1 then
+                                    if enabled('AntiWeaponDamagesModifier') and damageModifier > 1.1 then
                                         report('AntiWeaponDamagesModifier', Trusted.string.format(
                                             'Weapon component %s damage modifier %.2f exceeded 1.10',
                                             componentName,
@@ -9239,13 +9523,39 @@ LPH_NO_VIRTUALIZE(function()
                     end
 
                     if enabled('AntiHitboxModifier') and native('HasModelLoaded', false, 1885233650) then
-                        local dimensionsOk, minimum, maximum = Trusted.pcall(privateDetectionNative.GetModelDimensions, 1885233650)
+                        local dimensionsOk, minimum, maximum =
+                            Trusted.pcall(privatePinnedNative('GetModelDimensions'), 1885233650)
                         if dimensionsOk and minimum and maximum then
-                            local expectedMinimum = native('vector3', nil, -0.6095175, -0.25, -1.3)
-                            local expectedMaximum = native('vector3', nil, 0.6099811, 0.25, 0.945)
-                            local minOffset = expectedMinimum and #(minimum - expectedMinimum) or 0
-                            local maxOffset = expectedMaximum and #(maximum - expectedMaximum) or 0
-                            if expectedMinimum and expectedMaximum and (minOffset > 0.01 or maxOffset > 0.01) then
+                            local minimumX, minimumY, minimumZ = minimum.x, minimum.y, minimum.z
+                            local maximumX, maximumY, maximumZ = maximum.x, maximum.y, maximum.z
+                            local dimensionsAreFinite = Trusted.type(minimumX) == 'number'
+                                and Trusted.type(minimumY) == 'number'
+                                and Trusted.type(minimumZ) == 'number'
+                                and Trusted.type(maximumX) == 'number'
+                                and Trusted.type(maximumY) == 'number'
+                                and Trusted.type(maximumZ) == 'number'
+                                and minimumX == minimumX and minimumY == minimumY and minimumZ == minimumZ
+                                and maximumX == maximumX and maximumY == maximumY and maximumZ == maximumZ
+                                and Trusted.math.abs(minimumX) < Trusted.math.huge
+                                and Trusted.math.abs(minimumY) < Trusted.math.huge
+                                and Trusted.math.abs(minimumZ) < Trusted.math.huge
+                                and Trusted.math.abs(maximumX) < Trusted.math.huge
+                                and Trusted.math.abs(maximumY) < Trusted.math.huge
+                                and Trusted.math.abs(maximumZ) < Trusted.math.huge
+                            if dimensionsAreFinite then
+                                local minimumDx = minimumX - -0.6095175
+                                local minimumDy = minimumY - -0.25
+                                local minimumDz = minimumZ - -1.3
+                                local maximumDx = maximumX - 0.6099811
+                                local maximumDy = maximumY - 0.25
+                                local maximumDz = maximumZ - 0.945
+                                local minOffset = Trusted.math.sqrt(
+                                    minimumDx * minimumDx + minimumDy * minimumDy + minimumDz * minimumDz
+                                )
+                                local maxOffset = Trusted.math.sqrt(
+                                    maximumDx * maximumDx + maximumDy * maximumDy + maximumDz * maximumDz
+                                )
+                                if minOffset > 0.01 or maxOffset > 0.01 then
                                 confirm(
                                     'AntiHitboxModifier', 'hitbox', 3, 6000,
                                     Trusted.string.format(
@@ -9253,6 +9563,7 @@ LPH_NO_VIRTUALIZE(function()
                                         minOffset, maxOffset
                                     )
                                 )
+                                end
                             end
                         end
                     elseif enabled('AntiHitboxModifier') then
@@ -9279,15 +9590,6 @@ LPH_NO_VIRTUALIZE(function()
                             if enabled('AntiSpeedModifier') then
                                 local modifier = native('GetVehicleTopSpeedModifier', 1.0, vehicle)
                                 local power = native('GetVehicleCheatPowerIncrease', 1.0, vehicle)
-                                if modifier > 1.25 or power > 1.25 then
-                                    confirm(
-                                        'AntiSpeedModifier', 'vehicle-speed-modifier', 3, 6000,
-                                        Trusted.string.format(
-                                            'Vehicle speed/power modifier stayed changed (%.2f/%.2f)',
-                                            modifier, power
-                                        ), 'vehicle'
-                                    )
-                                end
                                 local vehicleModel = native('GetEntityModel', 0, vehicle)
                                 local boostLimit = 2.1
                                 if vehicleModel == native('GetHashKey', 0, 'sanchez')
@@ -9297,17 +9599,17 @@ LPH_NO_VIRTUALIZE(function()
                                 elseif vehicleModel == native('GetHashKey', 0, 'banshee2') then
                                     boostLimit = 20.0
                                 end
-                                if modifier > boostLimit then
-                                    report('AntiSpeedModifier', Trusted.string.format(
-                                        'Vehicle top-speed modifier %.2f exceeded model limit %.2f',
-                                        modifier,
-                                        boostLimit
-                                    ))
-                                elseif Trusted.math.floor(power) > Trusted.math.floor(1.1) then
-                                    report('AntiSpeedModifier', Trusted.string.format(
-                                        'Vehicle cheat-power modifier %.2f exceeded 1.10',
-                                        power
-                                    ))
+                                if modifier > boostLimit or power > 1.1001 then
+                                    confirm(
+                                        'AntiSpeedModifier', 'vehicle-speed-modifier', 3, 6000,
+                                        Trusted.string.format(
+                                            'Vehicle speed/power modifier repeatedly exceeded limits '
+                                                .. '(speed %.2f/%.2f, power %.4f/1.1001)',
+                                            modifier,
+                                            boostLimit,
+                                            power
+                                        ), 'vehicle'
+                                    )
                                 end
                             end
                             if enabled('AntiHandlingModifier') then
@@ -9378,14 +9680,6 @@ LPH_NO_VIRTUALIZE(function()
                                     if enabled('AntiAttachVehicles') then
                                         state.ownedVehicles[vehicle] = detectionNow
                                     end
-                                    if enabled('Magneto')
-                                        and ((native('IsEntityInAir', false, vehicle)
-                                                and not native('IsVehicleOnAllWheels', true, vehicle))
-                                            or native('IsEntityUpsidedown', false, vehicle))
-                                        and native('GetEntityHeightAboveGround', 0.0, vehicle) >= 1.1
-                                    then
-                                        deleteVehicle(vehicle)
-                                    end
                                 end
                                 if enabled('AntiSpawnIsolatedVehicles') and owner == playerId then
                                     local populationType = native('GetEntityPopulationType', 0, vehicle)
@@ -9433,9 +9727,7 @@ LPH_NO_VIRTUALIZE(function()
                                                 and native('IsEntityAPed', false, attached)
                                                 and native('IsPedAPlayer', false, attached) and attached ~= ped
                                             then
-                                                native('DetachEntity', nil, vehicle, true, true)
-                                                markEntityAsMission(vehicle)
-                                                native('DeleteEntity', nil, vehicle)
+                                                detachAndDeleteEntity(vehicle)
                                                 report('AntiAttachVehicles',
                                                     'Locally-owned NPC vehicle was transferred and attached to another player')
                                             end
@@ -9686,7 +9978,7 @@ Trusted.Citizen.CreateThread(function()
         state.ped = ped or 0
         state.safeCoords = nil
         state.universalWarns = 0
-        state.universalWindowAt = privateDetectionNative.GetGameTimer()
+        state.universalWindowAt = privatePinnedNative('GetGameTimer')()
         state.lastCoords = nil
     end
 
@@ -9699,13 +9991,13 @@ Trusted.Citizen.CreateThread(function()
             -- one-second restore window to a toggle-and-restore executor.
             waitForGameplayDetection('noClipV1V15', Trusted.math.random(850, 1150))
             Trusted.pcall(function()
-                local ped = privateDetectionNative.PlayerPedId()
-                local playerId = privateDetectionNative.PlayerId()
-                if ped == 0 or not privateDetectionNative.DoesEntityExist(ped)
-                    or privateDetectionNative.IsPedDeadOrDying(ped, true)
-                    or privateDetectionNative.IsPedInAnyVehicle(ped, false)
-                    or privateDetectionNative.IsCutscenePlaying()
-                    or privateDetectionNative.IsPlayerSwitchInProgress()
+                local ped = privatePinnedNative('PlayerPedId')()
+                local playerId = privatePinnedNative('PlayerId')()
+                if ped == 0 or not privatePinnedNative('DoesEntityExist')(ped)
+                    or privatePinnedNative('IsPedDeadOrDying')(ped, true)
+                    or privatePinnedNative('IsPedInAnyVehicle')(ped, false)
+                    or privatePinnedNative('IsCutscenePlaying')()
+                    or privatePinnedNative('IsPlayerSwitchInProgress')()
                     or (Trusted.type(Trusted.HasAnyActionGrace) == 'function' and Trusted.HasAnyActionGrace('movement'))
                 then
                     resetCurrentNoClip(ped)
@@ -9713,78 +10005,85 @@ Trusted.Citizen.CreateThread(function()
                 end
                 if state.ped ~= ped then resetCurrentNoClip(ped) end
 
-                local height = privateDetectionNative.GetEntityHeightAboveGround(ped)
-                local vel = privateDetectionNative.GetEntityVelocity(ped)
-                local coords = privateDetectionNative.GetEntityCoords(ped)
-                local now = privateDetectionNative.GetGameTimer()
+                local height = privatePinnedNative('GetEntityHeightAboveGround')(ped)
+                local vel = privatePinnedNative('GetEntityVelocity')(ped)
+                local coords = privatePinnedNative('GetEntityCoords')(ped)
+                local now = privatePinnedNative('GetGameTimer')()
                 if now - state.universalWindowAt >= 30000 then
                     state.universalWindowAt = now
                     state.universalWarns = 0
                 end
                 if not state.safeCoords then state.safeCoords = coords end
 
-                if privateDetectionNative.IsPedClimbing(ped)
-                    and not privateDetectionNative.IsPlayerClimbing(playerId)
-                    and privateDetectionNative.GetEntityCollisionDisabled(ped)
+                if privatePinnedNative('IsPedClimbing')(ped)
+                    and not privatePinnedNative('IsPlayerClimbing')(playerId)
+                    and privatePinnedNative('GetEntityCollisionDisabled')(ped)
                 then
                     trustedBanPlayer('NoClip', 'Player tried to use noclip (V1)')
                 end
 
-                local _, _, _, matrixPosition = privateDetectionNative.GetEntityMatrix(ped)
-                local camera = privateDetectionNative.GetFinalRenderedCamCoord()
+                local _, _, _, matrixPosition = privatePinnedNative('GetEntityMatrix')(ped)
+                local camera = privatePinnedNative('GetFinalRenderedCamCoord')()
                 if matrixPosition and camera and state.safeCoords
                     and #(state.safeCoords - matrixPosition) > 0.05
                     and #(state.safeCoords - camera) < 0.05
-                    and privateDetectionNative.GetFollowPedCamViewMode() ~= 0
+                    and privatePinnedNative('GetFollowPedCamViewMode')() ~= 0
                 then
                     trustedBanPlayer('NoClip', 'Player tried to use noclip (V2)')
                 end
 
-                if privateDetectionNative.IsPedRagdoll(ped) and privateDetectionNative.GetEntityCollisionDisabled(ped)
-                    and privateDetectionNative.IsPedFalling(ped) and not privateDetectionNative.IsPedRunningRagdollTask(ped)
+                if privatePinnedNative('IsPedRagdoll')(ped) and privatePinnedNative('GetEntityCollisionDisabled')(ped)
+                    and privatePinnedNative('IsPedFalling')(ped)
+                    and not privatePinnedNative('IsPedRunningRagdollTask')(ped)
                 then
                     trustedBanPlayer('NoClip', 'Player tried to use noclip (V4)')
                 end
-                if not privateDetectionNative.IsEntityInWater(ped) and privateDetectionNative.IsPedSwimming(ped) then
+                if not privatePinnedNative('IsEntityInWater')(ped) and privatePinnedNative('IsPedSwimming')(ped) then
                     trustedBanPlayer('NoClip', 'Player tried to use noclip (V5)')
                 end
-                if privateDetectionNative.IsPedFalling(ped) and not privateDetectionNative.GetIsTaskActive(ped, 423) then
+                if privatePinnedNative('IsPedFalling')(ped) and not privatePinnedNative('GetIsTaskActive')(ped, 423) then
                     trustedBanPlayer('NoClip', 'Player tried to use noclip (V6)')
                 end
-                if privateDetectionNative.IsPedFalling(ped) and privateDetectionNative.IsPedRagdoll(ped)
-                    and privateDetectionNative.IsPedRunningRagdollTask(ped) and not privateDetectionNative.CanPedRagdoll(ped)
+                if privatePinnedNative('IsPedFalling')(ped) and privatePinnedNative('IsPedRagdoll')(ped)
+                    and privatePinnedNative('IsPedRunningRagdollTask')(ped)
+                    and not privatePinnedNative('CanPedRagdoll')(ped)
                 then
                     trustedBanPlayer('NoClip', 'Player tried to use noclip (V7)')
                 end
-                if privateDetectionNative.IsPedRagdoll(ped) and privateDetectionNative.IsPedFalling(ped)
-                    and not privateDetectionNative.IsPedRunningRagdollTask(ped)
+                if privatePinnedNative('IsPedRagdoll')(ped) and privatePinnedNative('IsPedFalling')(ped)
+                    and not privatePinnedNative('IsPedRunningRagdollTask')(ped)
                 then
                     trustedBanPlayer('NoClip', 'Player tried to use noclip (V8)')
                 end
-                if privateDetectionNative.IsPedFalling(ped) and privateDetectionNative.IsPedOnFoot(ped)
-                    and not privateDetectionNative.IsPedRunningRagdollTask(ped) and not privateDetectionNative.IsPedRagdoll(ped)
+                if privatePinnedNative('IsPedFalling')(ped) and privatePinnedNative('IsPedOnFoot')(ped)
+                    and not privatePinnedNative('IsPedRunningRagdollTask')(ped)
+                    and not privatePinnedNative('IsPedRagdoll')(ped)
                     and Trusted.math.abs(vel.z) < 0.02 and Trusted.math.abs(vel.y) < 0.02
                     and Trusted.math.abs(vel.x) < 0.02
                 then
                     trustedBanPlayer('NoClip', 'Player tried to use noclip (V9)')
                 end
-                if (privateDetectionNative.IsPedRunning(ped) or privateDetectionNative.IsPedWalking(ped))
-                    and privateDetectionNative.IsPedFalling(ped) and privateDetectionNative.IsPedRagdoll(ped)
-                    and privateDetectionNative.IsPedRunningRagdollTask(ped) and privateDetectionNative.CanPedRagdoll(ped)
+                if (privatePinnedNative('IsPedRunning')(ped) or privatePinnedNative('IsPedWalking')(ped))
+                    and privatePinnedNative('IsPedFalling')(ped) and privatePinnedNative('IsPedRagdoll')(ped)
+                    and privatePinnedNative('IsPedRunningRagdollTask')(ped)
+                    and privatePinnedNative('CanPedRagdoll')(ped)
                 then
                     trustedBanPlayer('NoClip', 'Player tried to use noclip (V10 / Eulen)')
                 end
-                if not privateDetectionNative.IsEntityInAir(ped) and privateDetectionNative.IsPedFalling(ped)
-                    and privateDetectionNative.IsPedRunningRagdollTask(ped) and not privateDetectionNative.IsPedRagdoll(ped)
+                if not privatePinnedNative('IsEntityInAir')(ped) and privatePinnedNative('IsPedFalling')(ped)
+                    and privatePinnedNative('IsPedRunningRagdollTask')(ped)
+                    and not privatePinnedNative('IsPedRagdoll')(ped)
                 then
                     trustedBanPlayer('NoClip', 'Player tried to use noclip (V11)')
                 end
 
-                local universalAnomaly = height > 5 and privateDetectionNative.IsPedOnFoot(ped)
-                    and not privateDetectionNative.IsEntityInWater(ped) and not privateDetectionNative.IsPedJumping(ped)
-                    and not privateDetectionNative.IsPedFalling(ped) and not privateDetectionNative.IsPedRagdoll(ped)
-                    and not privateDetectionNative.IsPedRunningRagdollTask(ped)
-                    and (privateDetectionNative.IsPedWalking(ped) or privateDetectionNative.IsPedRunning(ped))
+                local universalAnomaly = height > 5 and privatePinnedNative('IsPedOnFoot')(ped)
+                    and not privatePinnedNative('IsEntityInWater')(ped)
+                    and not privatePinnedNative('IsPedJumping')(ped)
+                    and not privatePinnedNative('IsPedFalling')(ped)
+                    and not privatePinnedNative('IsPedRagdoll')(ped)
+                    and not privatePinnedNative('IsPedRunningRagdollTask')(ped)
+                    and (privatePinnedNative('IsPedWalking')(ped) or privatePinnedNative('IsPedRunning')(ped))
                 if universalAnomaly then
                     state.universalWarns = state.universalWarns + 1
                     if state.safeCoords and #(coords - state.safeCoords) > 10.0 then
@@ -9800,14 +10099,16 @@ Trusted.Citizen.CreateThread(function()
                     state.safeCoords = coords
                 end
 
-                local legitimate = privateDetectionNative.IsPedClimbing(ped) or privateDetectionNative.IsPlayerClimbing(playerId)
-                    or privateDetectionNative.IsPedVaulting(ped) or privateDetectionNative.IsPedJumping(ped)
-                    or privateDetectionNative.IsPedFalling(ped) or privateDetectionNative.IsPedRagdoll(ped)
-                    or privateDetectionNative.IsPedRunningRagdollTask(ped) or privateDetectionNative.IsPedSwimming(ped)
-                    or privateDetectionNative.IsPedGettingUp(ped)
+                local legitimate = privatePinnedNative('IsPedClimbing')(ped)
+                    or privatePinnedNative('IsPlayerClimbing')(playerId)
+                    or privatePinnedNative('IsPedVaulting')(ped) or privatePinnedNative('IsPedJumping')(ped)
+                    or privatePinnedNative('IsPedFalling')(ped) or privatePinnedNative('IsPedRagdoll')(ped)
+                    or privatePinnedNative('IsPedRunningRagdollTask')(ped)
+                    or privatePinnedNative('IsPedSwimming')(ped) or privatePinnedNative('IsPedGettingUp')(ped)
                 local movement = state.lastCoords and #(coords - state.lastCoords) or 0
                 state.lastCoords = coords
-                if privateDetectionNative.IsPedOnFoot(ped) and privateDetectionNative.GetEntityCollisionDisabled(ped)
+                if privatePinnedNative('IsPedOnFoot')(ped)
+                    and privatePinnedNative('GetEntityCollisionDisabled')(ped)
                     and not legitimate and movement >= 1.0
                 then
                     trustedBanPlayer('NoClip', 'Player tried to use noclip (V15 / Susano)')
@@ -9829,7 +10130,6 @@ LPH_NO_VIRTUALIZE(function()
         lastStateValid = false,
         lastSample = nil,
         suspectA = 0,
-        suspectB = 0,
         lastSafeCoords = nil,
         lastSafeTime = 0,
         warns = 0,
@@ -9876,7 +10176,6 @@ LPH_NO_VIRTUALIZE(function()
         legacyNc.lastStateValid = false
         legacyNc.lastSample = nil
         legacyNc.suspectA = 0
-        legacyNc.suspectB = 0
         legacyNc.lastSafeCoords = nil
         legacyNc.lastSafeTime = 0
         legacyNc.warns = 0
@@ -9947,7 +10246,7 @@ LPH_NO_VIRTUALIZE(function()
                     end
 
                     local groundOk, foundGround, groundZ =
-                        Trusted.pcall(privateDetectionNative.GetGroundZFor_3dCoord, coords.x, coords.y, coords.z, false)
+                        Trusted.pcall(privatePinnedNative('GetGroundZFor_3dCoord'), coords.x, coords.y, coords.z, false)
                     if groundOk and foundGround and Trusted.type(groundZ) == 'number' then
                         local calculatedHeight = coords.z - groundZ
                         local heightDifference = Trusted.math.abs(height - calculatedHeight)
@@ -9997,7 +10296,6 @@ LPH_NO_VIRTUALIZE(function()
                         or legacyNcNative('IsPedSwimming', false, ped) or not onFoot or onVehicle
                     if exemptAB then
                         if legacyNc.suspectA > 0 then legacyNc.suspectA = legacyNc.suspectA - 1 end
-                        if legacyNc.suspectB > 0 then legacyNc.suspectB = legacyNc.suspectB - 1 end
                         if onVehicle and displacement > 5.0 and speed < 1.5
                             and legacyNcNative('GetClosestVehicle', 0, coords.x, coords.y, coords.z, 8.0, 0, 70) == 0
                         then
@@ -10020,21 +10318,6 @@ LPH_NO_VIRTUALIZE(function()
                             )
                         end
 
-                        if height < 0.05 and speed > 0.5 then
-                            legacyNc.suspectB = legacyNc.suspectB + 1
-                        elseif legacyNc.suspectB > 0 then
-                            legacyNc.suspectB = legacyNc.suspectB - 1
-                        end
-                        if legacyNc.suspectB >= 2 then
-                            legacyNc.suspectB = 0
-                            legacyNcStrike(
-                                'height-speed-mismatch', 2, 10000,
-                                Trusted.string.format(
-                                    'Legacy NoClip height/speed mismatch (height %.4f speed %.2f)',
-                                    height, speed
-                                )
-                            )
-                        end
                     end
                     legacyNc.lastSample = coords
                     legacyNc.lastSampleAt = sampleNow

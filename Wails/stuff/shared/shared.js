@@ -849,6 +849,9 @@ function installRuntimeHooks() {
   // forged stack producer. The stack is still only corroborating metadata: the opaque Wails
   // bridge capability, installer inventory and server policy remain independent requirements.
   const trustedError = Error;
+  const trustedDateNow = Date.now.bind(Date);
+  const originalGetGameTimer = globalThis.GetGameTimer;
+  const originalSetTimeout = globalThis.setTimeout;
   const lastObservation = new Map();
   const currentResourceName = typeof GetCurrentResourceName === "function" ? GetCurrentResourceName() : "";
 
@@ -982,7 +985,10 @@ function isIgnoredEvent(eventName) {
     }
 
     const networkEvents = new Set();
-    const validatedDispatchTick = new Map();
+    const protectedNetworkRegistrations = new Set();
+    const protectedEventCallbacks = new Map();
+    const protectedEventCallbacksDirty = new Set();
+    const protectedEventDispatchers = new Map();
 
     function describePayload(args) {
       const seen = new Set();
@@ -1017,51 +1023,134 @@ function isIgnoredEvent(eventName) {
       return { count: args.length, bytes, depth, valid };
     }
 
-    function guardedHandler(eventName, callback) {
-      if (typeof callback !== "function") return callback;
-      return function (...args) {
-        const sender = Number(globalThis.source);
-        if (Number.isSafeInteger(sender) && sender > 0 && networkEvents.has(eventName)) {
-          const now = typeof GetGameTimer === "function" ? GetGameTimer() : Date.now();
-          const cacheKey = `${sender}\0${eventName}`;
-          if (validatedDispatchTick.get(cacheKey) !== now) {
-            let allowed = false;
-            try {
-              const wailsExports = globalThis.exports && globalThis.exports.Wails;
-              const payload = describePayload(args);
-              payload.rpcName = installedRpcName(eventName, args);
-              allowed = Boolean(wailsExports
-                && typeof wailsExports.ConsumeInstalledServerEvent === "function"
-                && wailsExports.ConsumeInstalledServerEvent(eventName, sender, "js", payload) === true);
-            } catch (_) {}
-            if (!allowed) return undefined;
-            validatedDispatchTick.set(cacheKey, now);
-          }
-        }
-        return callback(...args);
-      };
+    function dispatchProtectedEvent(eventName, args) {
+      const sender = Number(globalThis.source);
+      if (Number.isSafeInteger(sender) && sender > 0 && networkEvents.has(eventName)) {
+        let allowed = false;
+        try {
+          const wailsExports = globalThis.exports && globalThis.exports.Wails;
+          const payload = describePayload(args);
+          payload.rpcName = installedRpcName(eventName, args);
+          allowed = Boolean(wailsExports
+            && typeof wailsExports.ConsumeInstalledServerEvent === "function"
+            && wailsExports.ConsumeInstalledServerEvent(eventName, sender, "js", payload) === true);
+        } catch (_) {}
+        // One protected dispatcher represents exactly one real Cfx delivery. Every replay,
+        // including a second delivery in the same scheduler tick, therefore consumes a fresh
+        // intent before any sibling resource handler can run.
+        if (!allowed) return undefined;
+      }
+
+      let callbacks = protectedEventCallbacks.get(eventName) || [];
+      if (protectedEventCallbacksDirty.has(eventName)) {
+        callbacks = callbacks.filter((entry) => entry.active);
+        protectedEventCallbacks.set(eventName, callbacks);
+        protectedEventCallbacksDirty.delete(eventName);
+      }
+      const callbackCount = callbacks.length;
+      for (let index = 0; index < callbackCount; index += 1) {
+        const entry = callbacks[index];
+        if (!entry.active) continue;
+        const callback = entry.callback;
+        callback(...args);
+      }
+      return undefined;
     }
 
     const originalAddEventHandler = globalThis.AddEventHandler;
+    const originalRemoveEventHandler = globalThis.RemoveEventHandler;
+    function ensureProtectedDispatcher(eventName, registrar) {
+      if (protectedEventDispatchers.has(eventName)) return true;
+      if (typeof registrar !== "function") return false;
+      const dispatcher = (...args) => dispatchProtectedEvent(eventName, args);
+      protectedEventDispatchers.set(eventName, { callback: dispatcher, registrar });
+      try {
+        registrar(eventName, dispatcher);
+      } catch (error) {
+        protectedEventDispatchers.delete(eventName);
+        throw error;
+      }
+      return true;
+    }
+
+    function addProtectedEventHandler(eventName, callback, registrar) {
+      if (typeof callback !== "function") return registrar(eventName, callback);
+      if (!ensureProtectedDispatcher(eventName, registrar)) return undefined;
+      const entry = { active: true, callback, eventName };
+      const callbacks = protectedEventCallbacks.get(eventName) || [];
+      callbacks.push(entry);
+      protectedEventCallbacks.set(eventName, callbacks);
+      // FiveM's JS addEventListener/onNet API returns undefined; removal uses the original
+      // (eventName, callback) pair rather than Lua's opaque registration handle.
+      return undefined;
+    }
+
+    function removeProtectedEventHandler(eventName, callback) {
+      const callbacks = protectedEventCallbacks.get(eventName);
+      if (!Array.isArray(callbacks)) return false;
+      let removed = false;
+      for (let index = callbacks.length - 1; index >= 0; index -= 1) {
+        const entry = callbacks[index];
+        if (entry.active && entry.callback === callback) {
+          entry.active = false;
+          removed = true;
+          break;
+        }
+      }
+      if (!removed) return false;
+      const hasActiveCallbacks = callbacks.some((entry) => entry.active);
+      if (hasActiveCallbacks) {
+        protectedEventCallbacksDirty.add(eventName);
+      } else {
+        protectedEventCallbacks.delete(eventName);
+        protectedEventCallbacksDirty.delete(eventName);
+        const dispatcher = protectedEventDispatchers.get(eventName);
+        if (dispatcher && typeof originalRemoveEventHandler === "function") {
+          originalRemoveEventHandler(eventName, dispatcher.callback);
+          protectedEventDispatchers.delete(eventName);
+        }
+      }
+      return true;
+    }
+
     if (typeof originalAddEventHandler === "function") {
       globalThis.AddEventHandler = function (eventName, callback) {
-        return originalAddEventHandler(eventName, validEventName(eventName) && !isIgnoredEvent(eventName)
-          ? guardedHandler(eventName, callback)
-          : callback);
+        if (!validEventName(eventName) || isIgnoredEvent(eventName)) {
+          return originalAddEventHandler(eventName, callback);
+        }
+        return addProtectedEventHandler(eventName, callback, originalAddEventHandler);
       };
     }
 
+    if (typeof originalRemoveEventHandler === "function") {
+      globalThis.RemoveEventHandler = function (eventName, callback, ...args) {
+        if (validEventName(eventName) && !isIgnoredEvent(eventName)
+            && typeof callback === "function" && removeProtectedEventHandler(eventName, callback)) {
+          return undefined;
+        }
+        return originalRemoveEventHandler(eventName, callback, ...args);
+      };
+    }
+
+    const originalRegisterNetEvent = globalThis.RegisterNetEvent;
     for (const registerName of ["RegisterNetEvent", "RegisterServerEvent"]) {
       const originalRegister = globalThis[registerName];
       if (typeof originalRegister !== "function") continue;
       globalThis[registerName] = function (eventName, callback) {
         if (!validEventName(eventName) || isIgnoredEvent(eventName)) return originalRegister(eventName, callback);
         networkEvents.add(eventName);
-        const registration = originalRegister(eventName);
-        if (typeof callback === "function" && typeof originalAddEventHandler === "function") {
-          return originalAddEventHandler(eventName, guardedHandler(eventName, callback));
+        if (typeof callback === "function") {
+          if (typeof originalAddEventHandler === "function") {
+            originalRegister(eventName);
+            protectedNetworkRegistrations.add(eventName);
+            return addProtectedEventHandler(eventName, callback, originalAddEventHandler);
+          }
+          const handle = addProtectedEventHandler(eventName, callback, originalRegister);
+          protectedNetworkRegistrations.add(eventName);
+          return handle;
         }
-        return registration;
+        protectedNetworkRegistrations.add(eventName);
+        return originalRegister(eventName);
       };
     }
 
@@ -1070,7 +1159,20 @@ function isIgnoredEvent(eventName) {
       globalThis.onNet = function (eventName, callback) {
         if (!validEventName(eventName) || isIgnoredEvent(eventName)) return originalOnNet(eventName, callback);
         networkEvents.add(eventName);
-        return originalOnNet(eventName, guardedHandler(eventName, callback));
+        if (typeof callback !== "function") return originalOnNet(eventName, callback);
+        if (!protectedEventDispatchers.has(eventName)) {
+          const handle = addProtectedEventHandler(eventName, callback, originalOnNet);
+          protectedNetworkRegistrations.add(eventName);
+          return handle;
+        }
+        if (!protectedNetworkRegistrations.has(eventName)) {
+          // An AddEventHandler dispatcher may predate onNet. Prefer FiveM's explicit net-safe
+          // marker so no permanent no-op listener is needed alongside the central dispatcher.
+          if (typeof originalRegisterNetEvent === "function") originalRegisterNetEvent(eventName);
+          else originalOnNet(eventName, () => undefined);
+          protectedNetworkRegistrations.add(eventName);
+        }
+        return addProtectedEventHandler(eventName, callback, originalOnNet);
       };
     }
   } else {
@@ -1182,7 +1284,7 @@ function isIgnoredEvent(eventName) {
 
     let installedEventAuthorizer = null;
     const installedEventAuthorizerProbeRetryMs = 250;
-    let nextInstalledEventAuthorizerProbeAt = 0;
+    let lastInstalledEventAuthorizerProbeAt = null;
 
     function acquireInstalledEventAuthorizer() {
       if (typeof installedEventAuthorizer === "function") return installedEventAuthorizer;
@@ -1190,8 +1292,10 @@ function isIgnoredEvent(eventName) {
       // managed framework fires its first callback. Do not let every queued event hammer the
       // export; a bounded 250ms retry is sufficient for resource bootstrap.
       const now = installedEventNow();
-      if (Number.isFinite(now) && now < nextInstalledEventAuthorizerProbeAt) return null;
-      if (Number.isFinite(now)) nextInstalledEventAuthorizerProbeAt = now + installedEventAuthorizerProbeRetryMs;
+      if (Number.isFinite(now) && Number.isFinite(lastInstalledEventAuthorizerProbeAt)
+          && installedEventElapsed(now, lastInstalledEventAuthorizerProbeAt)
+            < installedEventAuthorizerProbeRetryMs) return null;
+      if (Number.isFinite(now)) lastInstalledEventAuthorizerProbeAt = now;
       try {
         const wailsExports = globalThis.exports && globalThis.exports.Wails;
         const authorizer = wailsExports
@@ -1199,7 +1303,7 @@ function isIgnoredEvent(eventName) {
           && wailsExports.RegisterInstalledEventBridge("js");
         if (typeof authorizer === "function") {
           installedEventAuthorizer = authorizer;
-          nextInstalledEventAuthorizerProbeAt = 0;
+          lastInstalledEventAuthorizerProbeAt = null;
         }
       } catch (_) {}
       return installedEventAuthorizer;
@@ -1207,7 +1311,7 @@ function isIgnoredEvent(eventName) {
 
     function installedEventNow() {
       try {
-        return typeof GetGameTimer === "function" ? GetGameTimer() : Date.now();
+        return typeof originalGetGameTimer === "function" ? originalGetGameTimer() : trustedDateNow();
       } catch (_) {
         return null;
       }
@@ -1219,10 +1323,89 @@ function isIgnoredEvent(eventName) {
       if (rpcName === false) return false;
       if (!caller) return false;
       const authorizer = acquireInstalledEventAuthorizer();
-      // The Wails export may not exist for the first few client frames. This is an expected
-      // bootstrap state for a validated managed call, not a policy denial.
+      // Missing bridge/session state is temporary, but never an unauthenticated passthrough.
+      // The bounded FIFO below retries this exact captured call until it can be authorized.
       if (typeof authorizer !== "function") return "pending";
       try { return authorizer(eventName, caller.file, caller.line, rpcName || ""); } catch (_) { return false; }
+    }
+
+    const pendingInstalledServerEvents = [];
+    const pendingInstalledServerEventMax = 64;
+    const pendingInstalledServerEventTtlMs = 10_000;
+    const pendingInstalledServerEventRetryMs = 100;
+    let pendingInstalledServerEventFlushActive = false;
+    let pendingInstalledServerEventTimer = null;
+
+    function installedEventElapsed(now, queuedAt) {
+      if (!Number.isFinite(now) || !Number.isFinite(queuedAt)) return 0;
+      if (now >= queuedAt) return now - queuedAt;
+      if (now <= 0xffffffff && queuedAt <= 0xffffffff) return 0x100000000 - queuedAt + now;
+      return 0;
+    }
+
+    function dispatchInstalledServerEvent(record) {
+      const trigger = record.trigger;
+      if (record.latent) return trigger(record.eventName, record.bps, ...record.args);
+      return trigger(record.eventName, ...record.args);
+    }
+
+    function flushPendingInstalledServerEvents(propagateDispatchFailure = false) {
+      if (pendingInstalledServerEventFlushActive) return;
+      pendingInstalledServerEventFlushActive = true;
+      let firstDispatchFailure;
+      let hasDispatchFailure = false;
+      try {
+        while (pendingInstalledServerEvents.length > 0) {
+          const record = pendingInstalledServerEvents[0];
+          if (installedEventElapsed(installedEventNow(), record.queuedAt)
+              >= pendingInstalledServerEventTtlMs) {
+            pendingInstalledServerEvents.shift();
+            continue;
+          }
+          const authorization = authorizeInstalledServerEvent(record.eventName, record.args, record.caller);
+          if (authorization === true) {
+            pendingInstalledServerEvents.shift();
+            try { dispatchInstalledServerEvent(record); } catch (error) {
+              if (!hasDispatchFailure) { hasDispatchFailure = true; firstDispatchFailure = error; }
+            }
+            continue;
+          }
+          if (authorization === "pending") break;
+          // Definitive denials cannot become valid by waiting and must not starve later calls.
+          pendingInstalledServerEvents.shift();
+        }
+      } finally {
+        pendingInstalledServerEventFlushActive = false;
+      }
+      if (propagateDispatchFailure && hasDispatchFailure) throw firstDispatchFailure;
+    }
+
+    function schedulePendingInstalledServerEventFlush() {
+      if (pendingInstalledServerEventTimer !== null
+          || pendingInstalledServerEvents.length === 0
+          || typeof originalSetTimeout !== "function") return;
+      pendingInstalledServerEventTimer = originalSetTimeout(() => {
+        pendingInstalledServerEventTimer = null;
+        try { flushPendingInstalledServerEvents(false); } finally {
+          schedulePendingInstalledServerEventFlush();
+        }
+      }, pendingInstalledServerEventRetryMs);
+      if (pendingInstalledServerEventTimer
+          && typeof pendingInstalledServerEventTimer.unref === "function") {
+        pendingInstalledServerEventTimer.unref();
+      }
+    }
+
+    function queueInstalledServerEvent(record) {
+      // Release authorized older calls first. A full queue drops only the newest call, retaining
+      // bounded memory and the order of every already-captured startup event.
+      flushPendingInstalledServerEvents(false);
+      if (pendingInstalledServerEvents.length >= pendingInstalledServerEventMax) return undefined;
+      record.queuedAt = installedEventNow();
+      pendingInstalledServerEvents.push(record);
+      flushPendingInstalledServerEvents(true);
+      schedulePendingInstalledServerEventFlush();
+      return undefined;
     }
 
     for (const triggerName of ["emitNet", "TriggerServerEvent"]) {
@@ -1231,9 +1414,7 @@ function isIgnoredEvent(eventName) {
       globalThis[triggerName] = function (eventName, ...args) {
         if (isIgnoredEvent(eventName)) return originalTrigger(eventName, ...args);
         const caller = managedCallerInfo();
-        const authorization = authorizeInstalledServerEvent(eventName, args, caller);
-        if (authorization === true || authorization === "pending") return originalTrigger(eventName, ...args);
-        return undefined;
+        return queueInstalledServerEvent({ eventName, args, caller, latent: false, trigger: originalTrigger });
       };
     }
     const originalLatentTrigger = globalThis.TriggerLatentServerEvent;
@@ -1241,11 +1422,9 @@ function isIgnoredEvent(eventName) {
       globalThis.TriggerLatentServerEvent = function (eventName, bps, ...args) {
         if (isIgnoredEvent(eventName)) return originalLatentTrigger(eventName, bps, ...args);
         const caller = managedCallerInfo();
-        const authorization = authorizeInstalledServerEvent(eventName, args, caller);
-        if (authorization === true || authorization === "pending") {
-          return originalLatentTrigger(eventName, bps, ...args);
-        }
-        return undefined;
+        return queueInstalledServerEvent({
+          eventName, args, caller, latent: true, bps, trigger: originalLatentTrigger,
+        });
       };
     }
   }

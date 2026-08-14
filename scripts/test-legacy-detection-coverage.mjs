@@ -95,9 +95,11 @@ for (const spoofId of [1, 2, 3, 4, 5, 7, 8]) {
 assert.match(client, /shotAt - suite\.states\.lastShotAt < 500/);
 assert.match(client, /report\('InfiniteAmmo', 'Weapon ammo did not decrease between consecutive shots/);
 assert.match(client, /report\('AntiNoReload', 'Weapon clip stayed unchanged while reserve ammo changed/);
-assert.match(client, /privateDetectionNative\.StatGetInt/);
-assert.match(client, /state\.staminaNextCheckAt = detectionNow \+ 2000/);
-assert.match(client, /state\.staminaSampleValid/);
+assert.match(client, /enabled\('AntiInfiniteStamina'\) and not hasGrant\('stamina'\)/);
+assert.match(client, /native\('IsPedSprinting', false, ped\)/);
+assert.match(client, /local stamina = native\('GetPlayerSprintStaminaRemaining', 0, playerId\)/);
+assert.match(client, /state\.stamina = stamina >= 99\.5 and \(state\.stamina \+ 1\) or 0/);
+assert.match(client, /state\.stamina >= 8 then report\('AntiInfiniteStamina'/);
 for (const strikeKey of [
   "ammo-total:", "health-refill", "vehicle-teleport", "vehicle-speed-modifier",
   "vehicle-handling", "vehicle-plate", "voice-range",
@@ -138,10 +140,8 @@ assert.match(sharedJs, /\(weaponHash, value\) => \(\{ weaponHash, value \}\)/);
 assert.match(sharedLua, /RenderScriptCams'.*toggle = render, ease = ease, easeTime = easeTime/s);
 assert.match(sharedJs, /RenderScriptCams".*toggle: render, ease, easeTime/s);
 assert.match(server, /local toggle = type\(detail\) == 'table' and detail\.toggle or detail/);
-assert.match(client, /trustedSessionState\.lastInstalledCamEaseAt = now/);
-assert.match(client, /trustedSessionState\.lastInstalledTeleportAt = now/);
-assert.match(client, /local cameraEaseSettled = camEaseElapsed > 10000/);
-assert.match(client, /local teleportSettled = teleportElapsed > 10000/);
+assert.doesNotMatch(client, /trustedSessionState\.lastInstalledCamEaseAt/);
+assert.doesNotMatch(client, /trustedSessionState\.lastInstalledTeleportAt/);
 assert.match(server, /if \(isPed or isVehicle\) and isAmbientAi and not isNonNeededEntity then return end/);
 assert.doesNotMatch(client, /legacyExecutorFlag\('1'\)/);
 assert.doesNotMatch(client, /legacyExecutorFlag\('EULEN'\)/);
@@ -149,9 +149,16 @@ const stateBagStart = client.indexOf("local addStateBagChangeHandler = privatePi
 assert.ok(stateBagStart >= 0, "missing protected lib:progressProps statebag handler");
 const stateBagEnd = client.indexOf("Trusted.Citizen.CreateThread(function()", stateBagStart);
 const stateBagHandler = client.slice(stateBagStart, stateBagEnd);
+const stateBagBoundsStart = client.indexOf("local function stateBagPayloadExceedsBounds(root)");
+const stateBagBounds = client.slice(stateBagBoundsStart, stateBagStart);
 assert.match(stateBagHandler, /'lib:progressProps'/);
 assert.match(stateBagHandler, /replicated ~= true/);
-assert.match(stateBagHandler, /#value <= 10/);
+assert.match(stateBagHandler, /stateBagPayloadExceedsBounds\(value\)/);
+assert.match(stateBagBounds, /entryCount > 10/);
+assert.match(stateBagBounds, /totalNodes > 64/);
+assert.match(stateBagBounds, /frame\.depth >= 4/);
+assert.match(stateBagBounds, /totalStringBytes > 8192/);
+assert.doesNotMatch(stateBagHandler, /#value <= 10/);
 assert.match(stateBagHandler, /sourcePlayer ~= native\('PlayerId', -2\)/);
 assert.match(stateBagHandler, /report\(\s*'StateBagCrashPayload'/s);
 assert.doesNotMatch(stateBagHandler, /\bQuitGame\s*\(|while\s+true\s+do/);
@@ -160,6 +167,11 @@ assert.doesNotMatch(client, /currentNoClipStrike\('V15'/);
 const noClipWorkers = client.slice(client.indexOf("---------------------Anti Noclip"));
 assert.doesNotMatch(noClipWorkers, /SetEntityCoords/);
 assert.doesNotMatch(noClipWorkers, /print\("detected"\)/);
+assert.doesNotMatch(noClipWorkers, /height-speed-mismatch/);
+const magnetoOwnedStart = client.indexOf("if owner == playerId and not previouslyOwned then");
+const magnetoOwnedEnd = client.indexOf("if enabled('AntiSpawnIsolatedVehicles')", magnetoOwnedStart);
+assert.ok(magnetoOwnedStart >= 0 && magnetoOwnedEnd > magnetoOwnedStart, "missing owned-vehicle Magneto boundary");
+assert.doesNotMatch(client.slice(magnetoOwnedStart, magnetoOwnedEnd), /deleteVehicle\(vehicle\)/);
 assert.match(server, /return state\.count >= limit, state\.count/);
 assert.match(server, /stageDisconnectedBan/);
 assert.match(server, /GrantPlayerAction/);

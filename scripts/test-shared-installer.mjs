@@ -54,8 +54,13 @@ assert.match(sharedLua, /clientNetworkEvents\[eventName\] == true/);
 assert.match(sharedLua, /originalRawget\(_G, 'source'\) ~= 65535/);
 assert.match(sharedLua, /localEventDispatchActive\[eventName\] = true/);
 assert.doesNotMatch(sharedLua, /^\s*Trigger(?:LatentServer|Server)?EventInternal\s*=/m);
-assert.doesNotMatch(sharedLua, /pendingInstalledServerEvents/);
-assert.match(sharedLua, /allowed or state == 'pending'.*dispatchInstalledServerEvent/);
+assert.doesNotMatch(sharedLua, /validatedDispatchTick/);
+assert.match(sharedLua, /local function dispatchProtectedEvent/);
+assert.match(sharedLua, /originalCitizenCreateThreadNow\(function\(\)/);
+assert.match(sharedLua, /pendingInstalledServerEventMax = 64/);
+assert.match(sharedLua, /local function queueInstalledServerEvent/);
+assert.match(sharedLua, /if allowed == true then[\s\S]*originalPcall\(dispatchInstalledServerEvent, record\)/);
+assert.doesNotMatch(sharedLua, /state == 'pending'[^\n]*dispatchInstalledServerEvent/);
 assert.match(sharedLua, /declaredClientloaderSources/);
 assert.match(sharedLua, /@@clientloader: /);
 assert.match(ingressJs, /GetNumResourceMetadata\(name, 'clientloader'\)/);
@@ -71,8 +76,13 @@ assert.match(sharedJs, /RenderScriptCams".*toggle: render, ease, easeTime/s);
 assert.match(sharedJs, /function observationDetailKey/);
 assert.match(sharedJs, /previous\.detail === detailKey/);
 assert.doesNotMatch(sharedJs, /globalThis\[internalName\]\s*=/);
-assert.doesNotMatch(sharedJs, /pendingInstalledServerEvents/);
-assert.match(sharedJs, /authorization === true \|\| authorization === "pending".*originalTrigger/);
+assert.doesNotMatch(sharedJs, /validatedDispatchTick/);
+assert.match(sharedJs, /function dispatchProtectedEvent/);
+assert.match(sharedJs, /pendingInstalledServerEventMax = 64/);
+assert.match(sharedJs, /function queueInstalledServerEvent/);
+assert.match(sharedJs, /installedEventElapsed\(now, lastInstalledEventAuthorizerProbeAt\)/);
+assert.match(sharedJs, /if \(authorization === true\) \{[\s\S]*dispatchInstalledServerEvent\(record\)/);
+assert.doesNotMatch(sharedJs, /authorization === "pending"[^\n]*originalTrigger/);
 for (const bootstrapEvent of ["hostingSession", "hostedSession", "sessionHostResult", "getMapDirectives", "playerSpawned", "onClientMapStart"]) {
   assert.ok(sharedLua.includes(`['${bootstrapEvent}'] = true`), `${bootstrapEvent} must bypass Lua trigger protection`);
   assert.ok(sharedJs.includes(`"${bootstrapEvent}"`), `${bootstrapEvent} must bypass JS trigger protection`);
@@ -564,15 +574,15 @@ const luaPendingSessionResults = runLuaVector(`
   return before, #sent, bridgeCalls, sent[1], sent[2]
 `, 5);
 assert.deepEqual(luaPendingSessionResults, [
-  1,
+  0,
   2,
-  2,
+  3,
   "inventory:take:7",
   "inventory:take:7",
 ]);
 
 const luaLateBridgeResults = runLuaVector(`
-  local sent, now = {}, 1000
+  local sent, now = {}, 4294967200
   local bridgeAvailable = false
   function IsDuplicityVersion() return false end
   function GetCurrentResourceName() return 'managed_resource' end
@@ -592,16 +602,166 @@ const luaLateBridgeResults = runLuaVector(`
   managedCall()
   local before = #sent
   bridgeAvailable = true
-  now = now + 250
+  now = 154
   managedCall()
   return before, #sent, sent[1], sent[2]
 `, 4);
 assert.deepEqual(luaLateBridgeResults, [
-  1,
+  0,
   2,
   "inventory:late-bridge:7",
   "inventory:late-bridge:7",
 ]);
+
+const luaBoundedPendingQueueResults = runLuaVector(`
+  local sent = {}
+  local ready = false
+  function IsDuplicityVersion() return false end
+  function GetCurrentResourceName() return 'managed_resource' end
+  function GetGameTimer() return 1000 end
+  function GetInvokingResource() return nil end
+  function TriggerServerEvent(eventName, value) sent[#sent + 1] = value end
+  exports = { Wails = {} }
+  function exports.Wails:RegisterInstalledEventBridge()
+    return function() return ready and true or 'pending' end
+  end
+  function exports.Wails:ObserveInstalledAction() return true end
+  ${sharedLua}
+  local managedCall = assert(load(
+    "return function(value) TriggerServerEvent('inventory:bounded-startup', value) end",
+    '@managed_resource/client.lua'
+  ))()
+  for value = 1, 65 do managedCall(value) end
+  local before = #sent
+  ready = true
+  managedCall(66)
+  local sawDroppedNewest = false
+  for index = 1, #sent do
+    if sent[index] == 65 then sawDroppedNewest = true end
+  end
+  return before, #sent, sent[1], sent[64], sent[65], sawDroppedNewest and 1 or 0
+`, 6);
+assert.deepEqual(luaBoundedPendingQueueResults, [
+  0,
+  65,
+  1,
+  64,
+  66,
+  0,
+]);
+
+const luaPendingWorkerResults = runLuaVector(`
+  local sent, threads = {}, {}
+  local authorizationCalls = 0
+  local ready = false
+  function IsDuplicityVersion() return false end
+  function GetCurrentResourceName() return 'managed_resource' end
+  function GetGameTimer() return 1000 end
+  function GetInvokingResource() return nil end
+  function Wait() coroutine.yield() end
+  function CreateThread(callback)
+    local thread = coroutine.create(callback)
+    threads[#threads + 1] = thread
+    local ok, failure = coroutine.resume(thread)
+    if not ok then error(failure) end
+  end
+  function TriggerServerEvent(_, value) sent[#sent + 1] = value end
+  exports = { Wails = {} }
+  function exports.Wails:RegisterInstalledEventBridge()
+    return function()
+      authorizationCalls = authorizationCalls + 1
+      return ready and true or 'pending'
+    end
+  end
+  function exports.Wails:ObserveInstalledAction() return true end
+  ${sharedLua}
+  local managedCall = assert(load(
+    "return function() TriggerServerEvent('inventory:background-flush', 7) end",
+    '@managed_resource/client.lua'
+  ))()
+  managedCall()
+  local before = #sent
+  ready = true
+  local worker = threads[#threads]
+  local ok, failure = coroutine.resume(worker)
+  if not ok then error(failure) end
+  return before, #sent, sent[1], authorizationCalls, coroutine.status(worker)
+`, 5);
+assert.deepEqual(luaPendingWorkerResults, [0, 1, 7, 3, "dead"]);
+
+const luaPendingTtlResults = runLuaVector(`
+  local sent, threads = {}, {}
+  local now, ready = 1000, false
+  function IsDuplicityVersion() return false end
+  function GetCurrentResourceName() return 'managed_resource' end
+  function GetGameTimer() return now end
+  function GetInvokingResource() return nil end
+  function Wait() coroutine.yield() end
+  function CreateThread(callback)
+    local thread = coroutine.create(callback)
+    threads[#threads + 1] = thread
+    local ok, failure = coroutine.resume(thread)
+    if not ok then error(failure) end
+  end
+  function TriggerServerEvent(_, value) sent[#sent + 1] = value end
+  exports = { Wails = {} }
+  function exports.Wails:RegisterInstalledEventBridge()
+    return function() return ready and true or 'pending' end
+  end
+  function exports.Wails:ObserveInstalledAction() return true end
+  ${sharedLua}
+  local managedCall = assert(load(
+    "return function(value) TriggerServerEvent('inventory:expiring-startup', value) end",
+    '@managed_resource/client.lua'
+  ))()
+  managedCall(1)
+  now = 11001
+  local worker = threads[#threads]
+  local ok, failure = coroutine.resume(worker)
+  if not ok then error(failure) end
+  ready = true
+  managedCall(2)
+  return #sent, sent[1], coroutine.status(worker)
+`, 3);
+assert.deepEqual(luaPendingTtlResults, [1, 2, "dead"]);
+
+const luaPendingFailureIsolationResults = runLuaVector(`
+  local sent, threads = {}, {}
+  local ready = false
+  function IsDuplicityVersion() return false end
+  function GetCurrentResourceName() return 'managed_resource' end
+  function GetGameTimer() return 1000 end
+  function GetInvokingResource() return nil end
+  function Wait() coroutine.yield() end
+  function CreateThread(callback)
+    local thread = coroutine.create(callback)
+    threads[#threads + 1] = thread
+    local ok, failure = coroutine.resume(thread)
+    if not ok then error(failure) end
+  end
+  function TriggerServerEvent(_, value)
+    if value == 1 then error('unserializable startup payload') end
+    sent[#sent + 1] = value
+  end
+  exports = { Wails = {} }
+  function exports.Wails:RegisterInstalledEventBridge()
+    return function() return ready and true or 'pending' end
+  end
+  function exports.Wails:ObserveInstalledAction() return true end
+  ${sharedLua}
+  local managedCall = assert(load(
+    "return function(value) TriggerServerEvent('inventory:failing-startup', value) end",
+    '@managed_resource/client.lua'
+  ))()
+  managedCall(1)
+  managedCall(2)
+  ready = true
+  local worker = threads[#threads]
+  local ok, failure = coroutine.resume(worker)
+  if not ok then error(failure) end
+  return #sent, sent[1], coroutine.status(worker)
+`, 3);
+assert.deepEqual(luaPendingFailureIsolationResults, [1, 2, "dead"]);
 
 const luaDeclaredClientloaderResults = runLuaVector(`
   local sent, intents = {}, {}
@@ -676,7 +836,7 @@ assert.deepEqual(luaCfxDoubleAtSourceResults, [
 const luaServerGateResults = runLuaVector(`
   local callbacks = {}
   local allowConsume = false
-  local callbackCalls, consumeCalls, now = 0, 0, 1000
+  local callbackCalls, consumeCalls, nativeRemoveCalls, now = 0, 0, 0, 1000
   source = 0
   function IsDuplicityVersion() return true end
   function GetCurrentResourceName() return 'managed_resource' end
@@ -684,9 +844,14 @@ const luaServerGateResults = runLuaVector(`
   function AddEventHandler(eventName, callback)
     callbacks[eventName] = callbacks[eventName] or {}
     callbacks[eventName][#callbacks[eventName] + 1] = callback
+    return { name = eventName, key = #callbacks[eventName] }
   end
   function RegisterNetEvent() return true end
   RegisterServerEvent = RegisterNetEvent
+  function RemoveEventHandler(handle)
+    nativeRemoveCalls = nativeRemoveCalls + 1
+    if type(handle) == 'table' and callbacks[handle.name] then callbacks[handle.name][handle.key] = nil end
+  end
   exports = { Wails = {} }
   function exports.Wails:ConsumeInstalledServerEvent(eventName, sender)
     consumeCalls = consumeCalls + 1
@@ -696,16 +861,66 @@ const luaServerGateResults = runLuaVector(`
   ${sharedLua}
   RegisterNetEvent('inventory:take', function() callbackCalls = callbackCalls + 1 end)
   RegisterNetEvent('inventory:take', function() callbackCalls = callbackCalls + 1 end)
+  local removedHandle = RegisterNetEvent('inventory:take', function() callbackCalls = callbackCalls + 100 end)
+  RemoveEventHandler(removedHandle)
+  local temporaryHandle = RegisterNetEvent('inventory:temporary', function() callbackCalls = callbackCalls + 1000 end)
+  RemoveEventHandler(temporaryHandle)
+  RemoveEventHandler({ name = 'native:unknown', key = 1 })
   source = 44
   for _, callback in ipairs(callbacks['inventory:take']) do callback(7) end
   allowConsume = true
   now = now + 1
   for _, callback in ipairs(callbacks['inventory:take']) do callback(7) end
+  allowConsume = false
+  for _, callback in ipairs(callbacks['inventory:take']) do callback(99) end
   source = 0
   for _, callback in ipairs(callbacks['inventory:take']) do callback(7) end
-  return callbackCalls, consumeCalls
-`, 2);
-assert.deepEqual(luaServerGateResults, [4, 3]);
+  return callbackCalls, consumeCalls, #callbacks['inventory:take'], nativeRemoveCalls
+`, 4);
+assert.deepEqual(luaServerGateResults, [4, 3, 1, 2]);
+
+const luaYieldingSiblingResults = runLuaVector(`
+  local callbacks, suspended = {}, {}
+  local order, consumeCalls = '', 0
+  source = 0
+  Citizen = {}
+  function Citizen.CreateThreadNow(callback)
+    local thread = coroutine.create(callback)
+    local ok, failure = coroutine.resume(thread)
+    if not ok then error(failure) end
+    if coroutine.status(thread) ~= 'dead' then suspended[#suspended + 1] = thread end
+  end
+  function Wait() coroutine.yield() end
+  function IsDuplicityVersion() return true end
+  function GetCurrentResourceName() return 'managed_resource' end
+  function AddEventHandler(eventName, callback)
+    callbacks[eventName] = callbacks[eventName] or {}
+    callbacks[eventName][#callbacks[eventName] + 1] = callback
+    return { name = eventName, key = #callbacks[eventName] }
+  end
+  function RegisterNetEvent() return true end
+  RegisterServerEvent = RegisterNetEvent
+  exports = { Wails = {} }
+  function exports.Wails:ConsumeInstalledServerEvent()
+    consumeCalls = consumeCalls + 1
+    return true
+  end
+  function exports.Wails:ObserveInstalledAction() return true end
+  ${sharedLua}
+  RegisterNetEvent('inventory:yielding', function()
+    order = order .. 'a'
+    Wait(0)
+    order = order .. 'c'
+  end)
+  RegisterNetEvent('inventory:yielding', function() order = order .. 'b' end)
+  source = 44
+  for _, callback in ipairs(callbacks['inventory:yielding']) do callback(7) end
+  local beforeResume = order
+  local ok, failure = coroutine.resume(suspended[1])
+  if not ok then error(failure) end
+  return beforeResume, order, consumeCalls, #callbacks['inventory:yielding']
+`, 4);
+assert.deepEqual(luaYieldingSiblingResults, ["ab", "abc", 1, 1]);
 
 const legacyActionMappings = {
   movement: ["SetEntityCoords", "SetEntityCoordsNoOffset", "SetPedCoordsKeepVehicle", "SetPedIntoVehicle", "TaskWarpPedIntoVehicle", "StartPlayerTeleport"],
@@ -969,6 +1184,7 @@ assert.deepEqual(emittedEvents[3], { eventName: "inventory:internal", args: [10]
   "FiveM's direct JS scheduler primitive must remain untouched");
 
 const pendingEmittedEvents = [];
+const pendingFlushTimers = [];
 let pendingBridgeReady = false;
 const pendingClientRuntime = {
   Date,
@@ -978,6 +1194,11 @@ const pendingClientRuntime = {
   GetGameTimer: () => 1000,
   GetInvokingResource: () => null,
   IsDuplicityVersion: () => false,
+  setTimeout(callback) {
+    const timer = { callback, unref() {} };
+    pendingFlushTimers.push(timer);
+    return timer;
+  },
   TriggerServerEventInternal(eventName, ...args) { pendingEmittedEvents.push({ eventName, args }); },
   emitNet(eventName, ...args) {
     return pendingClientRuntime.TriggerServerEventInternal(eventName, ...args);
@@ -998,17 +1219,23 @@ vm.runInContext("emitNet('inventory:startup', 9)", pendingClientContext, {
   filename: "@managed_resource/startup.js",
   timeout: 5000,
 });
-assert.deepEqual(pendingEmittedEvents, [{ eventName: "inventory:startup", args: [9] }],
-  "a managed startup event must use the original route while protection is pending");
+assert.deepEqual(pendingEmittedEvents, [],
+  "a managed startup event must remain queued while protection is pending");
 pendingBridgeReady = true;
+pendingFlushTimers.shift().callback();
+assert.deepEqual(pendingEmittedEvents, [{ eventName: "inventory:startup", args: [9] }],
+  "the retry timer must flush an authorized call without another event invocation");
 vm.runInContext("emitNet('inventory:ready', 10)", pendingClientContext, {
   filename: "@managed_resource/startup.js",
   timeout: 5000,
 });
-assert.deepEqual(pendingEmittedEvents[1], { eventName: "inventory:ready", args: [10] });
+assert.deepEqual(pendingEmittedEvents, [
+  { eventName: "inventory:startup", args: [9] },
+  { eventName: "inventory:ready", args: [10] },
+], "authorized startup traffic must flush in FIFO order");
 
 const lateBridgeEmittedEvents = [];
-let lateBridgeNow = 1000;
+let lateBridgeNow = 4_294_967_200;
 let lateBridgeAvailable = false;
 const lateBridgeRuntime = {
   Date,
@@ -1035,15 +1262,145 @@ vm.runInContext("emitNet('inventory:late-bridge', 9)", lateBridgeContext, {
   filename: "@managed_resource/startup.js",
   timeout: 5000,
 });
-assert.deepEqual(lateBridgeEmittedEvents, [{ eventName: "inventory:late-bridge", args: [9] }],
-  "a missing Wails bridge must not stall a managed startup event");
+assert.deepEqual(lateBridgeEmittedEvents, [],
+  "a missing Wails bridge must not create a passthrough lane");
 lateBridgeAvailable = true;
-lateBridgeNow += 250;
+lateBridgeNow = 154;
 vm.runInContext("emitNet('inventory:protected', 10)", lateBridgeContext, {
   filename: "@managed_resource/startup.js",
   timeout: 5000,
 });
-assert.deepEqual(lateBridgeEmittedEvents[1], { eventName: "inventory:protected", args: [10] });
+assert.deepEqual(lateBridgeEmittedEvents, [
+  { eventName: "inventory:late-bridge", args: [9] },
+  { eventName: "inventory:protected", args: [10] },
+], "a late bridge must authorize and flush captured calls in FIFO order");
+
+const boundedPendingEvents = [];
+let boundedPendingReady = false;
+const boundedPendingRuntime = {
+  Date,
+  Error,
+  Map,
+  GetCurrentResourceName: () => "managed_resource",
+  GetGameTimer: () => 1000,
+  GetInvokingResource: () => null,
+  IsDuplicityVersion: () => false,
+  emitNet(_eventName, value) { boundedPendingEvents.push(value); },
+  exports: {
+    Wails: {
+      RegisterInstalledEventBridge() {
+        return () => (boundedPendingReady ? true : "pending");
+      },
+    },
+  },
+  source: 0,
+};
+boundedPendingRuntime.globalThis = boundedPendingRuntime;
+const boundedPendingContext = vm.createContext(boundedPendingRuntime);
+vm.runInContext(sharedJs, boundedPendingContext, { filename: sharedJsPath, timeout: 5000 });
+for (let value = 1; value <= 65; value += 1) {
+  vm.runInContext(`emitNet('inventory:bounded-startup', ${value})`, boundedPendingContext, {
+    filename: "@managed_resource/startup.js",
+    timeout: 5000,
+  });
+}
+assert.deepEqual(boundedPendingEvents, [], "pending traffic must never dispatch before authorization");
+boundedPendingReady = true;
+vm.runInContext("emitNet('inventory:bounded-startup', 66)", boundedPendingContext, {
+  filename: "@managed_resource/startup.js",
+  timeout: 5000,
+});
+assert.equal(boundedPendingEvents.length, 65, "the startup FIFO must remain bounded at 64 entries");
+assert.deepEqual(boundedPendingEvents.slice(0, 3), [1, 2, 3]);
+assert.deepEqual(boundedPendingEvents.slice(-2), [64, 66]);
+assert.equal(boundedPendingEvents.includes(65), false, "a full FIFO must drop the newest call");
+
+const expiringPendingEvents = [];
+const expiringPendingTimers = [];
+let expiringPendingNow = 1000;
+let expiringPendingReady = false;
+const expiringPendingRuntime = {
+  Date,
+  Error,
+  Map,
+  GetCurrentResourceName: () => "managed_resource",
+  GetGameTimer: () => expiringPendingNow,
+  GetInvokingResource: () => null,
+  IsDuplicityVersion: () => false,
+  setTimeout(callback) {
+    const timer = { callback, unref() {} };
+    expiringPendingTimers.push(timer);
+    return timer;
+  },
+  emitNet(_eventName, value) { expiringPendingEvents.push(value); },
+  exports: {
+    Wails: {
+      RegisterInstalledEventBridge() {
+        return () => (expiringPendingReady ? true : "pending");
+      },
+    },
+  },
+  source: 0,
+};
+expiringPendingRuntime.globalThis = expiringPendingRuntime;
+const expiringPendingContext = vm.createContext(expiringPendingRuntime);
+vm.runInContext(sharedJs, expiringPendingContext, { filename: sharedJsPath, timeout: 5000 });
+vm.runInContext("emitNet('inventory:expiring-startup', 1)", expiringPendingContext, {
+  filename: "@managed_resource/startup.js",
+  timeout: 5000,
+});
+expiringPendingNow = 11_001;
+expiringPendingTimers.shift().callback();
+assert.deepEqual(expiringPendingEvents, [], "a pending JS call must expire after ten seconds");
+expiringPendingReady = true;
+vm.runInContext("emitNet('inventory:expiring-startup', 2)", expiringPendingContext, {
+  filename: "@managed_resource/startup.js",
+  timeout: 5000,
+});
+assert.deepEqual(expiringPendingEvents, [2], "an expired call must never accompany later traffic");
+
+const failingPendingEvents = [];
+const failingPendingTimers = [];
+let failingPendingReady = false;
+const failingPendingRuntime = {
+  Date,
+  Error,
+  Map,
+  GetCurrentResourceName: () => "managed_resource",
+  GetGameTimer: () => 1000,
+  GetInvokingResource: () => null,
+  IsDuplicityVersion: () => false,
+  setTimeout(callback) {
+    const timer = { callback, unref() {} };
+    failingPendingTimers.push(timer);
+    return timer;
+  },
+  emitNet(_eventName, value) {
+    if (value === 1) throw new Error("unserializable startup payload");
+    failingPendingEvents.push(value);
+  },
+  exports: {
+    Wails: {
+      RegisterInstalledEventBridge() {
+        return () => (failingPendingReady ? true : "pending");
+      },
+    },
+  },
+  source: 0,
+};
+failingPendingRuntime.globalThis = failingPendingRuntime;
+const failingPendingContext = vm.createContext(failingPendingRuntime);
+vm.runInContext(sharedJs, failingPendingContext, { filename: sharedJsPath, timeout: 5000 });
+for (const value of [1, 2]) {
+  vm.runInContext(`emitNet('inventory:failing-startup', ${value})`, failingPendingContext, {
+    filename: "@managed_resource/startup.js",
+    timeout: 5000,
+  });
+}
+failingPendingReady = true;
+failingPendingTimers.shift().callback();
+assert.deepEqual(failingPendingEvents, [2],
+  "one delayed trigger failure must not strand a later authorized JS call");
 
 const netHandlers = new Map();
 let consumeAllowed = false;
@@ -1051,6 +1408,7 @@ let consumeCalls = 0;
 let protectedCallbackCalls = 0;
 let protectedRpcCallbackCalls = 0;
 let serverBootstrapCallbackCalls = 0;
+let nativeRemoveCalls = 0;
 let serverNow = 9000;
 const serverEventRuntime = {
   Buffer,
@@ -1063,6 +1421,11 @@ const serverEventRuntime = {
     const callbacks = netHandlers.get(eventName) || [];
     callbacks.push(callback);
     netHandlers.set(eventName, callbacks);
+  },
+  RemoveEventHandler(eventName, callback) {
+    nativeRemoveCalls += 1;
+    const callbacks = netHandlers.get(eventName) || [];
+    netHandlers.set(eventName, callbacks.filter((entry) => entry !== callback));
   },
   exports: {
     Wails: {
@@ -1091,6 +1454,18 @@ serverEventRuntime.globalThis = serverEventRuntime;
 vm.runInNewContext(sharedJs, serverEventRuntime, { filename: sharedJsPath, timeout: 5000 });
 serverEventRuntime.onNet("inventory:take", () => { protectedCallbackCalls += 1; });
 serverEventRuntime.onNet("inventory:take", () => { protectedCallbackCalls += 1; });
+const removedHandler = () => { protectedCallbackCalls += 100; };
+serverEventRuntime.onNet("inventory:take", removedHandler);
+serverEventRuntime.RemoveEventHandler("inventory:take", removedHandler);
+const temporaryHandler = () => { protectedCallbackCalls += 1000; };
+serverEventRuntime.onNet("inventory:temporary", temporaryHandler);
+serverEventRuntime.RemoveEventHandler("inventory:temporary", temporaryHandler);
+serverEventRuntime.RemoveEventHandler("native:unknown", () => undefined);
+assert.equal(netHandlers.get("inventory:take").length, 1,
+  "sibling JS handlers must share one dispatcher for each real Cfx delivery");
+assert.equal(netHandlers.get("inventory:temporary").length, 0,
+  "removing the last protected callback must release its central dispatcher");
+assert.equal(nativeRemoveCalls, 2, "protected JS removal must preserve native pair delegation");
 serverEventRuntime.source = 44;
 for (const callback of netHandlers.get("inventory:take")) callback(7);
 assert.equal(protectedCallbackCalls, 0, "a raw remote event must never reach managed callbacks");
@@ -1098,8 +1473,12 @@ consumeAllowed = true;
 serverNow += 1;
 for (const callback of netHandlers.get("inventory:take")) callback(7);
 assert.equal(protectedCallbackCalls, 2, "one valid dispatch must reach sibling handlers");
-assert.equal(consumeCalls, 3, "a same-tick sibling handler must reuse the first successful validation");
+consumeAllowed = false;
+for (const callback of netHandlers.get("inventory:take")) callback(99);
+assert.equal(protectedCallbackCalls, 2, "a same-tick replay must not reuse another dispatch's intent");
+assert.equal(consumeCalls, 3, "every real dispatch must be validated exactly once");
 serverEventRuntime.onNet("esx:triggerServerCallback", () => { protectedRpcCallbackCalls += 1; });
+consumeAllowed = true;
 serverNow += 1;
 for (const callback of netHandlers.get("esx:triggerServerCallback")) callback("inventory:get", 7);
 assert.equal(protectedRpcCallbackCalls, 1, "a concrete RPC route must retain its callback name");
@@ -1118,7 +1497,19 @@ assert.match(serverLua, /RegisterNetEvent\('wails:installedServerEventIntent'\)/
 assert.match(serverLua, /exports\('ConsumeInstalledServerEvent'/);
 assert.match(serverLua, /matchesCurrentPublicSession[\s\S]*installedEvent/);
 assert.match(serverLua, /isInstalledEventProtectionReady[\s\S]*clientReadyConfirmed == true/);
-assert.match(serverLua, /if not WailsSessionSecurityPrivate\.isInstalledEventProtectionReady\(targetId\) then return true end/);
+const installedEventConsumerStart = serverLua.indexOf("exports('ConsumeInstalledServerEvent'");
+const installedEventConsumerEnd = serverLua.indexOf(
+  "-- Server-authoritative short-lived authorization",
+  installedEventConsumerStart,
+);
+const installedEventConsumer = serverLua.slice(installedEventConsumerStart, installedEventConsumerEnd);
+assert.doesNotMatch(installedEventConsumer, /isInstalledEventProtectionReady\(targetId\)[\s\S]*return true/);
+assert.ok(
+  installedEventConsumer.indexOf("consumeInstalledServerEventIntent(")
+    < installedEventConsumer.indexOf("allowAutoClientLoaderBootstrapEvent("),
+  "a session-bound intent must be consumed before the bounded AutoClientLoader fallback",
+);
+assert.match(installedEventConsumer, /return false\s*\nend\)/);
 assert.match(serverLua, /installedRpcDestinationVerified/);
 assert.match(serverLua, /intent\.rpcName == rpcName/);
 assert.match(serverLua, /installedActionNativeCategories\[nativeName\]/);

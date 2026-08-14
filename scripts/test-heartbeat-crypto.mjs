@@ -361,7 +361,15 @@ for (const [label, block, isServer] of [
   assert.notEqual(valueMutation, first, `${label} cache must not hide a value mutation`);
   assert.notEqual(keyMutation, valueMutation, `${label} cache must not hide a key-set mutation`);
   assert.equal(secondSorts, firstSorts, `${label} unchanged tables must not be sorted again`);
-  assert.ok(Number(keyMutationSorts) > Number(secondSorts), `${label} changed key sets must rebuild their plan`);
+  if (label === "client") {
+    assert.equal(
+      keyMutationSorts,
+      secondSorts,
+      "client fingerprint plans must rebuild without handing private keys to table.sort",
+    );
+  } else {
+    assert.ok(Number(keyMutationSorts) > Number(secondSorts), `${label} changed key sets must rebuild their plan`);
+  }
 }
 
 function serializeV9WithProductionLua() {

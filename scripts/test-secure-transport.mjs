@@ -191,6 +191,19 @@ assert.equal(valid.kind, "detection_report");
 assert.equal(valid.body.reason, "test");
 assert.equal(valid.meta.lane, 2);
 
+const nativeInvariant = transport.decryptClientFrame(
+  42,
+  2,
+  await clientFrame(
+    "native_invariant",
+    { rule: "vehicle-state-equality", classification: "telemetry-only" },
+    2,
+  ),
+);
+assert.equal(nativeInvariant.ok, true);
+assert.equal(nativeInvariant.kind, "native_invariant");
+assert.equal(nativeInvariant.body.classification, "telemetry-only");
+
 const replay = transport.decryptClientFrame(42, 1, validFrame);
 assert.equal(replay.ok, false);
 assert.equal(replay.error, "replay");

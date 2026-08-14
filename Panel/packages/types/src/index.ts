@@ -548,7 +548,9 @@ export const BETA_DETECTION_TYPES = new Set<string>([
 
 export const DEFAULT_LICENSE_CONFIGURATION: Readonly<LicenseConfiguration> = Object.freeze({
   Teleport: false,
-  NoClip: true,
+  // The legacy NoClip family still contains artifact-sensitive client contradictions. Keep it
+  // disabled until the full movement/streaming/ragdoll FXServer matrix has passed.
+  NoClip: false,
   SpeedHack: false,
   Invisible: false,
   GiveWeapon: false,

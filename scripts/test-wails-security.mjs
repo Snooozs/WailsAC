@@ -43,6 +43,9 @@ const consoleRoute = read("Panel/apps/server/src/routes/console.ts");
 const membersRoute = read("Panel/apps/server/src/routes/members.ts");
 const licenseAccess = read("Panel/apps/server/src/lib/license-access.ts");
 const databaseSchema = read("Panel/packages/database/prisma/schema.prisma");
+const disableNoClipMigration = read(
+  "Panel/packages/database/prisma/migrations/20260814120000_disable_noclip_pending_live_validation/migration.sql",
+);
 const sharedTypes = read("Panel/packages/types/src/index.ts");
 const legacyPolicyTypes = read("Panel/packages/types/src/legacy-detection-policy.ts");
 const configurationPage = read("Panel/apps/web/app/dashboard/server/[serverId]/configuration/page.tsx");
@@ -128,7 +131,7 @@ const noCombatDamagesDetection = blockBetween(
 );
 assert.match(
   noCombatDamagesDetection,
-  /local callOk, nativeOk, bulletProof, _, _, _, meleeProof\s*=\s*Trusted\.pcall\(privateDetectionNative\.GetEntityProofs, ped\)/,
+  /local callOk, nativeOk, bulletProof, _, _, _, meleeProof\s*=\s*Trusted\.pcall\(privatePinnedNative\('GetEntityProofs'\), ped\)/,
 );
 assert.match(noCombatDamagesDetection, /local proofReadOk = callOk and \(nativeOk == true or nativeOk == 1\)/);
 assert.match(
@@ -146,9 +149,9 @@ const privateDetectionBridge = blockBetween(
   "local MAX_LATCHED_TAMPER_FINDINGS",
 );
 assert.match(privateDetectionBridge, /local fn = protectedDynamicFunctions\[name\]/);
-assert.match(privateDetectionBridge, /local privateDetectionNative = Trusted\.setmetatable\(\{\},/);
-assert.match(privateDetectionBridge, /__index = function\(_, name\) return privatePinnedNative\(name\) end/);
-assert.match(privateDetectionBridge, /__newindex = function\(\) end/);
+assert.match(privateDetectionBridge, /if Trusted\.type\(fn\) ~= 'function' then return nil end/);
+assert.match(privateDetectionBridge, /return fn/);
+assert.doesNotMatch(privateDetectionBridge, /privateDetectionNative|setmetatable/);
 assert.match(client, /updatePublicNativeEntry\('Wait', Trusted\.PublicSurface\.deny\)/);
 
 const legacyClientDetectionSuite = blockBetween(
@@ -160,7 +163,7 @@ assert.doesNotMatch(legacyClientDetectionSuite, /\bWails\.Native\b|\bWails\.BanP
 assert.match(legacyClientDetectionSuite, /local fn = privatePinnedNative\(name\)/);
 assert.match(legacyClientDetectionSuite, /trustedBanPlayer\(name, reason\)/);
 assert.match(legacyClientDetectionSuite, /waitForGameplayDetection\(/);
-assert.match(legacyClientDetectionSuite, /privateDetectionNative\.GetEntityProofs/);
+assert.match(legacyClientDetectionSuite, /privatePinnedNative\('GetEntityProofs'\)/);
 const predecessorNoClip = client.slice(client.indexOf("-- The predecessor NoClip family remains a separate worker"));
 assert.doesNotMatch(predecessorNoClip, /local fn = Wails\.Native\[name\]/);
 assert.match(predecessorNoClip, /local fn = privatePinnedNative\(name\)/);
@@ -201,7 +204,7 @@ assert.match(client, /freecamNextCheckAt = freecamNow \+ 3000/);
 assert.match(client, /'freecam-occluded-foot', 2, 9000/);
 assert.match(client, /'freecam-occluded', 2, 9000/);
 assert.match(client, /'freecam-distance-fov', 2, 9000/);
-assert.match(client, /#\(coords - state\.lastCoords\) > 50\.0/);
+assert.match(client, /local maximumTrustedSpeed = inVehicle and 120\.0 or 30\.0[\s\S]*observedSpeed = Trusted\.math\.min\(observedSpeed, maximumTrustedSpeed\)[\s\S]*local envelopeElapsedMs = Trusted\.math\.min\(elapsedMs, 1500\)[\s\S]*observedSpeed \* \(envelopeElapsedMs \/ 1000\.0\) \+ 20\.0/);
 assert.match(client, /'speed-hack:' \.\. action, 2, 5000/);
 assert.match(client, /state\.invisibleNextCheckAt = detectionNow \+ 10000/);
 assert.match(client, /'invisible', 2, 15000/);
@@ -259,9 +262,8 @@ assert.equal(
   "init and live configuration updates must both apply the NPC-population policy",
 );
 
-// Match WaveShield's two-phase event switch: managed startup callbacks use the original route and
-// are never queued. The server begins requiring per-call intents only after the client has echoed
-// its readiness through an authenticated heartbeat.
+// Managed startup calls may submit a session-bound intent before the later heartbeat readiness
+// milestone. Pre-ready delivery itself is never an allow-all lane.
 const installedEventBridge = blockBetween(
   client,
   "Trusted.pcall(Trusted.registerInstalledActionExport, 'RegisterInstalledEventBridge'",
@@ -277,14 +279,14 @@ const installedIntentHandler = blockBetween(
   "local function isClientDetectionReady(src)",
 );
 assert.match(installedIntentHandler, /WailsSessionSecurityPrivate\.matchesCurrentPublicSession\(/);
-assert.match(installedIntentHandler, /WailsSessionSecurityPrivate\.isInstalledEventProtectionReady\(src\)/);
+assert.doesNotMatch(installedIntentHandler, /WailsSessionSecurityPrivate\.isInstalledEventProtectionReady\(src\)/);
 assert.match(server, /isInstalledEventProtectionReady[\s\S]*clientReadyConfirmed == true/);
 const installedEventConsumer = blockBetween(
   server,
   "exports('ConsumeInstalledServerEvent'",
   "-- Server-authoritative short-lived authorization",
 );
-assert.match(installedEventConsumer, /if not WailsSessionSecurityPrivate\.isInstalledEventProtectionReady\(targetId\) then return true end/);
+assert.doesNotMatch(installedEventConsumer, /isInstalledEventProtectionReady\(targetId\)[\s\S]*return true/);
 assert.match(installedEventConsumer, /consumeInstalledServerEventIntent\(/);
 assert.match(installedEventConsumer, /promoteAutoClientLoaderBootstrap\(targetId, invokingResource\)/);
 assert.match(installedEventConsumer, /allowAutoClientLoaderBootstrapEvent\(/);
@@ -293,6 +295,29 @@ assert.ok(
     < installedEventConsumer.indexOf("allowAutoClientLoaderBootstrapEvent("),
   "an exact intent must win before the bounded bootstrap fallback is considered",
 );
+const installedIntentRecorder = blockBetween(
+  server,
+  "function WailsSessionSecurityPrivate.recordInstalledServerEventIntent",
+  "function WailsSessionSecurityPrivate.consumeInstalledServerEventIntent",
+);
+const installedCallsiteGate = installedIntentRecorder.indexOf("if not callsiteVerified then");
+const installedSequenceCommit = installedIntentRecorder.indexOf("state.sequences[bridgeKey] = sequence");
+assert.ok(
+  installedCallsiteGate !== -1
+    && installedSequenceCommit > installedCallsiteGate,
+  "an unverified high intent sequence must not poison a later valid callsite",
+);
+assert.doesNotMatch(installedIntentRecorder, /sensitiveRoute|unverified-critical-callsite/);
+const installedIntentConsumption = blockBetween(
+  server,
+  "function WailsSessionSecurityPrivate.consumeInstalledServerEventIntent",
+  "function WailsSessionSecurityPrivate.broadcastClientPolicy",
+);
+assert.match(
+  installedIntentConsumption,
+  /if not intent\.callsiteVerified or not destinationVerified or not rpcDestinationVerified then/,
+);
+assert.doesNotMatch(installedIntentConsumption, /sensitiveRoute|unverified-critical-route/);
 const autoClientLoaderBootstrap = blockBetween(
   server,
   "function WailsSessionSecurityPrivate.isAutoClientLoaderResource",
@@ -314,8 +339,12 @@ for (const transitionExport of [
 ]) {
   assert.match(server, new RegExp(`exports\\('${transitionExport}'`));
 }
-assert.match(sharedLua, /allowed or state == 'pending'.*dispatchInstalledServerEvent/);
-assert.match(sharedJs, /authorization === true \|\| authorization === "pending".*originalTrigger/);
+assert.match(sharedLua, /pendingInstalledServerEventMax = 64/);
+assert.match(sharedLua, /if allowed == true then[\s\S]*originalPcall\(dispatchInstalledServerEvent, record\)/);
+assert.doesNotMatch(sharedLua, /state == 'pending'[^\n]*dispatchInstalledServerEvent/);
+assert.match(sharedJs, /pendingInstalledServerEventMax = 64/);
+assert.match(sharedJs, /if \(authorization === true\) \{[\s\S]*dispatchInstalledServerEvent\(record\)/);
+assert.doesNotMatch(sharedJs, /authorization === "pending"[^\n]*originalTrigger/);
 assert.doesNotMatch(sharedLua, /^\s*Trigger(?:LatentServer|Server)?EventInternal\s*=/m);
 assert.doesNotMatch(sharedJs, /globalThis\[internalName\]\s*=/);
 assert.match(sharedLua, /\['onClientMapStart'\] = true/);
@@ -328,8 +357,8 @@ assert.match(sharedJs, /"getMapDirectives"/);
 assert.match(sharedJs, /"mapmanager:"/);
 assert.match(sharedJs, /trustedCfxExportLookup/);
 assert.ok(sharedJs.includes("main\\.js:588"));
-assert.doesNotMatch(sharedLua, /pendingInstalledServerEvents/);
-assert.doesNotMatch(sharedJs, /pendingInstalledServerEvents/);
+assert.doesNotMatch(sharedLua, /validatedDispatchTick/);
+assert.doesNotMatch(sharedJs, /validatedDispatchTick/);
 
 // secure-transport.js was merged into ui.js 2026-07-22 (a separate file only existed so it could
 // load, and thus run, before ui.js via its own <script> tag - see the marker comments themselves).
@@ -346,7 +375,7 @@ const browserTransport = blockBetween(
 // callback registration and leave an otherwise healthy player without transport; retain a bounded
 // retry instead of silently degrading into heartbeat failures.
 assert.match(browserTransport, /function announceBrowserReady\(attempt = 0\)/);
-assert.match(browserTransport, /if \(attempt >= 20\)/);
+assert.match(browserTransport, /if \(attempt >= 240\)/);
 assert.match(browserTransport, /setTimeout\(\(\) => announceBrowserReady\(attempt \+ 1\), 250\)/);
 
 assert.match(manifest, /version\s+['"]0\.2\.27['"]/, "resource version must be 0.2.27");
@@ -1299,12 +1328,17 @@ assert.doesNotMatch(
 );
 assert.match(
   nui,
-  /fetch\(`https:\/\/\$\{GetParentResourceName\(\)\}\/legacy_devtools_config`[\s\S]*body\.enabled === true[\s\S]*console\.log\(legacyDevtoolsProbe\)/,
+  /fetch\(`https:\/\/\$\{GetParentResourceName\(\)\}\/legacy_devtools_config`[\s\S]*browserCapability: webrtcBrowserCapability[\s\S]*body\.enabled === true[\s\S]*console\.log\(legacyDevtoolsProbe\)/,
 );
-assert.match(
+const legacyDevtoolsCallbacks = blockBetween(
   client,
-  /internalRegisterNUICallback\('legacy_devtools_config'[\s\S]*enabled = enabled\('AntiDevTools'\)/,
+  "local function hasAuthorizedLegacyDevtoolsBrowser(data)",
+  "Trusted.Citizen.CreateThread(function()",
 );
+assert.match(legacyDevtoolsCallbacks, /data\.browserCapability == webrtcBrowserCapability/);
+assert.match(legacyDevtoolsCallbacks, /invalid_browser_capability/);
+assert.match(legacyDevtoolsCallbacks, /internalRegisterNUICallback\('legacy_devtools_config'[\s\S]*enabled = enabled\('AntiDevTools'\)/);
+assert.match(nui, /legacy_devtools`[\s\S]*browserCapability: webrtcBrowserCapability/);
 const retryAfterParserBlock = blockBetween(
   nodeTransport,
   "function retryAfterMilliseconds(headers)",
@@ -1782,7 +1816,8 @@ for (const privateNative of [
   "DeleteFunctionReference", "CreateThreadOld",
   // Destructive/control natives.
   "QuitGame", "ToggleUsePickupsForPlayer", "DisableVehicleWeapon", "SetEntityAsMissionEntity",
-  "DeleteVehicle", "DeleteObject", "DeletePed", "RemoveWeaponFromPed",
+  "DeleteVehicle", "DeleteObject", "DeletePed", "RemoveWeaponFromPed", "DeleteEntity",
+  "DetachEntity", "SetWeaponDamageModifier", "ClearPedLastWeaponDamage", "ClearEntityLastWeaponDamage",
   // Resource-KVP identity read/write/enumeration.
   "GetResourceKvpString", "GetResourceKvpInt", "GetResourceKvpFloat", "SetResourceKvp",
   "SetResourceKvpNoSync", "SetResourceKvpInt", "SetResourceKvpIntNoSync",
@@ -1950,6 +1985,29 @@ assert.match(client, /secure_transport_capability_challenge/);
 assert.match(client, /secure_transport_browser_confirm/);
 assert.match(client, /webrtc_capability_challenge/);
 assert.match(client, /webrtc_browser_confirm/);
+const transportBrowserHandshake = blockBetween(
+  client,
+  "local function issueTransportBrowserChallenge(candidate)",
+  "internalRegisterNUICallback('secure_transport_packet'",
+);
+assert.match(transportBrowserHandshake, /Trusted\.type\(sessionToken\) ~= 'string'/);
+assert.match(transportBrowserHandshake, /Trusted\.type\(transportSessionId\) ~= 'string'/);
+assert.match(transportBrowserHandshake, /transport_session_pending/);
+assert.match(transportBrowserHandshake, /issuedAt = now/);
+assert.match(transportBrowserHandshake, /challengeAge > 2000/);
+assert.match(transportBrowserHandshake, /challenge\.attempts >= 3/);
+assert.doesNotMatch(transportBrowserHandshake, /transportSessionId or 'bootstrap'/);
+const webrtcBrowserHandshake = blockBetween(
+  client,
+  "local function issueWebrtcBrowserChallenge(candidate)",
+  "internalRegisterNUICallback('webrtc_event'",
+);
+assert.match(webrtcBrowserHandshake, /transportBrowserReady ~= true/);
+assert.match(webrtcBrowserHandshake, /transportBrowserCapability/);
+assert.match(webrtcBrowserHandshake, /\^\[0-9a-f\]\+\$/);
+assert.match(webrtcBrowserHandshake, /challengeAge > 2000/);
+assert.match(webrtcBrowserHandshake, /challenge\.attempts >= 3/);
+assert.doesNotMatch(webrtcBrowserHandshake, /transportSessionId or 'bootstrap'/);
 const identifierFingerprintHandler = blockBetween(
   client,
   "internalRegisterNUICallback('identifier_fingerprint'",
@@ -2010,6 +2068,13 @@ assert.match(client, /latchedTamperFindings\[1\]/);
 assert.match(client, /MAX_HEARTBEAT_TAMPER_REASON_LENGTH = 160/);
 assert.match(client, /local function flushTamperReport\(\)/);
 assert.match(client, /'wails:nativeTampered', 'aggregate', summary/);
+const tamperFlushBlock = blockBetween(
+  client,
+  "local function flushTamperReport()",
+  "local WAILS_METATABLE_LOCK",
+);
+assert.doesNotMatch(tamperFlushBlock, /table\.sort/);
+assert.match(tamperFlushBlock, /for index = 2, #pendingTamperFindings do/);
 assert.match(client, /local tamperCount = #latchedTamperFindings/);
 
 // Native-call stack validation ("IsValidExecution", ported 2026-07-23). Must be a real function,
@@ -2270,7 +2335,8 @@ const expectedProtectedExecNames = [
   "SetVehicleBodyHealth", "SetVehicleUndriveable", "NetworkResurrectLocalPlayer",
   "ResurrectPed", "ClearPedTasksImmediately", "QuitGame", "ToggleUsePickupsForPlayer",
   "DisableVehicleWeapon", "SetEntityAsMissionEntity", "DeleteVehicle", "DeleteObject",
-  "DeletePed", "RemoveWeaponFromPed", "GetResourceKvpString",
+  "DeletePed", "RemoveWeaponFromPed", "DeleteEntity", "DetachEntity", "SetWeaponDamageModifier",
+  "ClearPedLastWeaponDamage", "ClearEntityLastWeaponDamage", "GetResourceKvpString",
   "GetResourceKvpInt", "GetResourceKvpFloat", "SetResourceKvp", "SetResourceKvpNoSync",
   "SetResourceKvpInt", "SetResourceKvpIntNoSync", "SetResourceKvpFloat",
   "SetResourceKvpFloatNoSync", "DeleteResourceKvp", "StartFindKvp", "FindKvp", "EndFindKvp",
@@ -2648,7 +2714,7 @@ const trustedBanPlayerBlock = blockBetween(
 );
 assert.match(
   trustedBanPlayerBlock,
-  /if detectionType ~= 'AntiCheatTamper' and not clientFullyInitialized then return end/,
+  /if detectionType ~= 'AntiCheatTamper' and not clientFullyInitialized then return false end/,
 );
 assert.match(trustedBanPlayerBlock, /local reportPending = #pendingDetectionReports > 0/);
 assert.match(
@@ -2656,10 +2722,14 @@ assert.match(
   /if detectionReportAlreadySent ~= reportPending\s*\n\s*or trustedDetectionReportAlreadySent ~= reportPending/,
 );
 assert.match(trustedBanPlayerBlock, /reportTamper\('detection-report-state', 'latch-invariant'\)/);
-assert.match(trustedBanPlayerBlock, /if not sessionToken or reportPending then return end/);
+assert.match(trustedBanPlayerBlock, /if not sessionToken then return false end/);
+assert.doesNotMatch(trustedBanPlayerBlock, /or reportPending then return/);
+assert.match(trustedBanPlayerBlock, /local reportId, isNewReport = notePendingDetectionReport\(detectionType, reason\)/);
+assert.match(trustedBanPlayerBlock, /if not reportId then return false end/);
+assert.match(trustedBanPlayerBlock, /if not isNewReport then return true end/);
 assert.match(trustedBanPlayerBlock, /configRevision = detectionConfigRevision/);
 assert.ok(
-  trustedBanPlayerBlock.indexOf("if detectionType ~= 'AntiCheatTamper' and not clientFullyInitialized then return end")
+  trustedBanPlayerBlock.indexOf("if detectionType ~= 'AntiCheatTamper' and not clientFullyInitialized then return false end")
     < trustedBanPlayerBlock.indexOf("notePendingDetectionReport(detectionType, reason)")
     && trustedBanPlayerBlock.indexOf("detectionReportAlreadySent = true")
     < trustedBanPlayerBlock.indexOf("secureSend('detection_report'"),
@@ -2679,8 +2749,8 @@ assert.match(
 assert.match(reportAckHandler, /if clearPendingDetectionReport\(reportId\) then/);
 assert.ok(
   reportAckHandler.indexOf("clearPendingDetectionReport(reportId)")
-    < reportAckHandler.indexOf("detectionReportAlreadySent = false"),
-  "only an ACK for the exact pending report may release the client one-shot latch",
+    < reportAckHandler.indexOf("detectionReportAlreadySent = reportPending"),
+  "only an ACK for the exact pending report may recompute the aggregate client latch",
 );
 assert.doesNotMatch(client, /secureControlHandlers\.detection_report_ack/);
 const clientDetectionWitnessBlock = blockBetween(
@@ -2689,6 +2759,9 @@ const clientDetectionWitnessBlock = blockBetween(
   "if preexistingWailsValue ~= nil",
 );
 assert.match(clientDetectionWitnessBlock, /createdHeartbeatTick = securityThreadPulses\.heartbeat/);
+assert.match(clientDetectionWitnessBlock, /pending\.detectionType == typeText and pending\.reason == reasonText/);
+assert.match(clientDetectionWitnessBlock, /if #pendingDetectionReports >= MAX_PENDING_DETECTION_REPORTS then\s*\n\s*return nil, false/);
+assert.doesNotMatch(clientDetectionWitnessBlock, /Trusted\.table\.remove\(pendingDetectionReports, 1\)/);
 assert.match(clientDetectionWitnessBlock, /local reportPending = #pendingDetectionReports > 0/);
 assert.match(clientDetectionWitnessBlock, /reportTamper\('detection-report-state', 'heartbeat-latch-invariant'\)/);
 assert.match(
@@ -2703,6 +2776,18 @@ assert.match(
 assert.match(clientDetectionWitnessBlock, /return entry\.witness/);
 assert.match(clientDetectionWitnessBlock, /return '-'/);
 assert.doesNotMatch(client, /DETECTION_REPORT_HEARTBEAT_GRACE_MS/);
+
+// Enqueue success is part of detector state. A full queue must not clear a strike or permanently
+// consume a one-shot finding before any authenticated report owns it.
+assert.match(legacyClientDetectionSuite, /local function report\(name, reason\)[\s\S]*return trustedBanPlayer\(name, reason\) == true/);
+const legacyConfirmBlock = blockBetween(
+  legacyClientDetectionSuite,
+  "local function confirm(name, key, threshold, windowMs, reason, grant)",
+  "local function policyHashName",
+);
+assert.match(legacyConfirmBlock, /if report\(name, reason\) then\s*\n\s*resetStrike\(key\)\s*\n\s*return true/);
+assert.doesNotMatch(legacyConfirmBlock, /resetStrike\(key\)\s*\n\s*report\(name, reason\)/);
+assert.match(legacyClientDetectionSuite, /and report\('AntiDevTools',[\s\S]*then\s*\n\s*suite\.states\.devToolsReported = true/);
 const preexistingWailsDiagnostic = blockBetween(
   client,
   "if preexistingWailsValue ~= nil then",
@@ -2748,8 +2833,8 @@ const legacyTamperWitnessBlock = serverDetectionWitnessHandler.slice(
 assert.match(legacyTamperWitnessBlock, /WailsSessionSecurityPrivate\.disconnectClientSession\(/);
 assert.doesNotMatch(legacyTamperWitnessBlock, /reportAndBanPlayer|acknowledgeDurableDetectionReport/);
 assert.match(noclipDraft, /universalWarns = 0/);
-assert.match(noclipDraft, /universalWindowAt = privateDetectionNative\.GetGameTimer\(\)/);
-assert.match(noclipDraft, /local now = privateDetectionNative\.GetGameTimer\(\)/);
+assert.match(noclipDraft, /universalWindowAt = privatePinnedNative\('GetGameTimer'\)\(\)/);
+assert.match(noclipDraft, /local now = privatePinnedNative\('GetGameTimer'\)\(\)/);
 assert.match(noclipDraft, /if now - state\.universalWindowAt >= 30000/);
 assert.doesNotMatch(noclipDraft, /currentNoClipStrike|state\.strikes|state\.strikeTimes/);
 for (const variant of ["V1", "V2", "V4", "V5", "V6", "V7", "V8", "V9", "V10 / Eulen", "V11", "V13", "V15 / Susano"]) {
@@ -2764,15 +2849,15 @@ assert.match(
   /state\.universalWarns = state\.universalWarns \+ 1[\s\S]*if state\.universalWarns >= 3 then[\s\S]*trustedBanPlayer\('NoClip', 'Player tried to use noclip \(V14\)'\)/,
   "V14 must retain its explicit three-observation confirmation",
 );
-assert.match(noclipDraft, /IsPedFalling\(ped\)[\s\S]*IsPedRagdoll\(ped\)[\s\S]*IsPedRunningRagdollTask\(ped\)[\s\S]*not privateDetectionNative\.CanPedRagdoll\(ped\)/);
+assert.match(noclipDraft, /IsPedFalling'\)\(ped\)[\s\S]*IsPedRagdoll'\)\(ped\)[\s\S]*IsPedRunningRagdollTask'\)\(ped\)[\s\S]*not privatePinnedNative\('CanPedRagdoll'\)\(ped\)/);
 assert.match(noclipDraft, /trustedBanPlayer\('NoClip', 'Player tried to use noclip \(V7\)'\)/);
-assert.match(noclipDraft, /IsPedRunning\(ped\) or privateDetectionNative\.IsPedWalking\(ped\)/);
-assert.match(noclipDraft, /IsPedRunningRagdollTask\(ped\)[\s\S]*privateDetectionNative\.CanPedRagdoll\(ped\)[\s\S]*trustedBanPlayer\('NoClip', 'Player tried to use noclip \(V10 \/ Eulen\)'\)/);
+assert.match(noclipDraft, /IsPedRunning'\)\(ped\) or privatePinnedNative\('IsPedWalking'\)\(ped\)/);
+assert.match(noclipDraft, /IsPedRunningRagdollTask'\)\(ped\)[\s\S]*privatePinnedNative\('CanPedRagdoll'\)\(ped\)[\s\S]*trustedBanPlayer\('NoClip', 'Player tried to use noclip \(V10 \/ Eulen\)'\)/);
 assert.match(noclipDraft, /lastCoords = nil/);
-assert.match(noclipDraft, /GetEntityCollisionDisabled\(ped\)/);
+assert.match(noclipDraft, /privatePinnedNative\('GetEntityCollisionDisabled'\)\(ped\)/);
 assert.match(noclipDraft, /movement >= 1\.0/);
 assert.match(noclipDraft, /trustedBanPlayer\('NoClip', 'Player tried to use noclip \(V15 \/ Susano\)'\)/);
-assert.match(noclipDraft, /IsPedClimbing\(ped\)[\s\S]*IsPlayerClimbing\(playerId\)/);
+assert.match(noclipDraft, /privatePinnedNative\('IsPedClimbing'\)\(ped\)[\s\S]*privatePinnedNative\('IsPlayerClimbing'\)\(playerId\)/);
 assert.doesNotMatch(noclipDraft, /Wait\(30000\)/);
 assert.doesNotMatch(noclipDraft, /SetEntityCoords/);
 assert.doesNotMatch(noclipDraft, /vel\.[xyz] == 0/);
@@ -5362,39 +5447,343 @@ const legacyProtectedActions = blockBetween(
   "local function togglePickupForPlayer",
   "local function report(name, reason)",
 );
-
 for (const nativeName of [
   "ToggleUsePickupsForPlayer",
   "SetEntityAsMissionEntity",
   "DeleteVehicle",
   "RemoveWeaponFromPed",
+  "DeleteEntity",
+  "DetachEntity",
+  "SetWeaponDamageModifier",
+  "ClearPedLastWeaponDamage",
+  "ClearEntityLastWeaponDamage",
 ]) {
   assert.match(
     legacyProtectedActions,
     new RegExp(`privatePinnedNative\\('${nativeName}'\\)\\(`),
-    `${nativeName} must have a literal protected-action callsite`,
+    `${nativeName} must have a literal named protected-action callsite`,
+  );
+  assert.doesNotMatch(
+    client,
+    new RegExp(`^\\s*native\\('${nativeName}'`, "m"),
+    `${nativeName} must never travel through legacy native()/pcall`,
   );
   assert.doesNotMatch(
     client,
     new RegExp(`Trusted\\.pcall\\(privatePinnedNative\\('${nativeName}'\\)`),
-    `${nativeName} must not travel through a direct pcall`,
+    `${nativeName} must never be invoked directly through pcall`,
   );
 }
 assert.match(client, /togglePickupForPlayer\(playerId, state\.pickupHashes\[index\], false\)/);
 assert.match(client, /removeWeaponFromPed\(ped, candidate\.hash\)/);
 assert.match(client, /deleteVehicle\((?:currentVehicle|vehicle)\)/);
-assert.match(client, /markEntityAsMission\(vehicle\)\s*\n\s*native\('DeleteEntity'/);
-for (const helperName of [
-  "togglePickupForPlayer",
-  "deleteVehicle",
-  "markEntityAsMission",
-  "removeWeaponFromPed",
-]) {
-  assert.match(client, new RegExp(`${helperName} = ${helperName}`));
-  assert.match(client, new RegExp(`${helperName} = trustedLegacyLocalGuard\\.${helperName}`));
+assert.match(client, /detachAndDeleteEntity\(vehicle\)/);
+assert.match(client, /togglePickupForPlayer = togglePickupForPlayer/);
+assert.match(client, /deleteVehicle = deleteVehicle/);
+assert.match(client, /markEntityAsMission = markEntityAsMission/);
+assert.match(client, /removeWeaponFromPed = removeWeaponFromPed/);
+assert.match(client, /clearLastWeaponDamage = clearLastWeaponDamage/);
+assert.match(client, /setWeaponDamageModifier = setWeaponDamageModifier/);
+assert.match(client, /detachAndDeleteEntity = detachAndDeleteEntity/);
+assert.match(client, /togglePickupForPlayer = trustedLegacyLocalGuard\.togglePickupForPlayer/);
+assert.match(client, /deleteVehicle = trustedLegacyLocalGuard\.deleteVehicle/);
+assert.match(client, /markEntityAsMission = trustedLegacyLocalGuard\.markEntityAsMission/);
+assert.match(client, /removeWeaponFromPed = trustedLegacyLocalGuard\.removeWeaponFromPed/);
+assert.match(client, /clearLastWeaponDamage = trustedLegacyLocalGuard\.clearLastWeaponDamage/);
+assert.match(client, /setWeaponDamageModifier = trustedLegacyLocalGuard\.setWeaponDamageModifier/);
+assert.match(client, /detachAndDeleteEntity = trustedLegacyLocalGuard\.detachAndDeleteEntity/);
+
+// The legacy suite may read ordinary natives through its pcall-based helper, but every native in
+// the native-exec set must retain an attributable Lua callsite. Keep this generic so adding another
+// protected native cannot silently reintroduce the same clean-client false positive.
+for (const nativeName of protectedExecNames) {
+  assert.doesNotMatch(
+    legacyClientDetectionSuite,
+    new RegExp(`native\\(\\s*'${nativeName}'`),
+    `${nativeName} must not travel through the legacy pcall-based native helper`,
+  );
+  assert.doesNotMatch(
+    legacyClientDetectionSuite,
+    new RegExp(`Trusted\\.pcall\\(\\s*privatePinnedNative\\('${nativeName}'\\)`),
+    `${nativeName} must not travel through a direct Trusted.pcall`,
+  );
 }
-assert.doesNotMatch(client, /native\('ToggleUsePickupsForPlayer'/);
-assert.doesNotMatch(client, /Trusted\.pcall\(privateDetectionNative\.ToggleUsePickupsForPlayer/);
+assert.doesNotMatch(client, /\bprivateDetectionNative\b/);
+
+// Disabling AntiPickupSpawn must undo the per-player pickup suppression. Ped/policy resets keep
+// both the hash catalog and applied bit so a later toggle-off cannot lose the information needed
+// to restore the game's pickup state.
+const legacyRuntimeReset = blockBetween(
+  legacyClientDetectionSuite,
+  "local function resetRuntimeState()",
+  "local trustedLegacyLocalGuard = {",
+);
+assert.doesNotMatch(legacyRuntimeReset, /state\.pickupHashes = nil/);
+assert.doesNotMatch(legacyRuntimeReset, /state\.pickupSuppressionApplied = false/);
+const antiPickupSpawnBlock = blockBetween(
+  legacyClientDetectionSuite,
+  "if enabled('AntiPickupSpawn')",
+  "if (enabled('AntiWeaponSpawner')",
+);
+assert.match(antiPickupSpawnBlock, /state\.pickupSuppressionApplied = true/);
+assert.match(
+  antiPickupSpawnBlock,
+  /if state\.pickupSuppressionApplied[\s\S]*togglePickupForPlayer\(playerId, state\.pickupHashes\[index\], true\)[\s\S]*state\.pickupSuppressionApplied = false/,
+);
+const legacyResourceStopHandler = blockBetween(
+  legacyClientDetectionSuite,
+  "internalAddEventHandler('onClientResourceStop', function(resourceName)",
+  "Trusted.Citizen.CreateThread(function()\n        local nextScanAt = 0",
+);
+assert.match(legacyResourceStopHandler, /resourceName == native\('GetCurrentResourceName', 'Wails'\)/);
+assert.match(legacyResourceStopHandler, /togglePickupForPlayer\(playerId, state\.pickupHashes\[index\], true\)/);
+
+// A component damage multiplier belongs to the damage-modifier policy. With only the component
+// policy enabled it must continue to evaluate accuracy/range anomalies instead of breaking early.
+const weaponComponentModifierBlock = blockBetween(
+  legacyClientDetectionSuite,
+  "if enabled('AntiWeaponComponentModifier') then",
+  "if enabled('AntiWeaponDamagesModifier') and holding",
+);
+assert.match(
+  weaponComponentModifierBlock,
+  /if enabled\('AntiWeaponDamagesModifier'\) and damageModifier > 1\.1 then/,
+);
+assert.match(
+  weaponComponentModifierBlock,
+  /elseif accuracyModifier > 1\.2 or rangeDamageModifier > 1\.0[\s\S]*report\('AntiWeaponComponentModifier'/,
+);
+
+// GetModelDimensions returns vector-like values, but vector3 is not a pinned native. Compute the
+// offset numerically after rejecting non-numbers, NaN and infinities.
+const hitboxModifierBlock = blockBetween(
+  legacyClientDetectionSuite,
+  "if enabled('AntiHitboxModifier')",
+  "if inVehicle then",
+);
+assert.doesNotMatch(hitboxModifierBlock, /native\('vector3'/);
+assert.match(hitboxModifierBlock, /local dimensionsAreFinite = Trusted\.type\(minimumX\) == 'number'/);
+assert.match(hitboxModifierBlock, /minimumX == minimumX[\s\S]*Trusted\.math\.abs\(maximumZ\) < Trusted\.math\.huge/);
+assert.match(hitboxModifierBlock, /local minOffset = Trusted\.math\.sqrt\(/);
+assert.match(hitboxModifierBlock, /local maxOffset = Trusted\.math\.sqrt\(/);
+
+// Exhausted stamina is ordinary gameplay, not evidence of infinite stamina. Retain only the
+// repeated full-stamina observation that matches the detection's actual meaning.
+const infiniteStaminaBlock = blockBetween(
+  legacyClientDetectionSuite,
+  "if enabled('AntiInfiniteStamina')",
+  "if enabled('AntiNightVisions')",
+);
+assert.match(infiniteStaminaBlock, /state\.stamina >= 8[\s\S]*Sprint stamina remained full for eight seconds/);
+assert.doesNotMatch(infiniteStaminaBlock, /remained exhausted|staminaSampleValid|MP0_STAMINA/);
+
+// Model-specific speed allowances must be selected before suspicion is confirmed. Avoid the old
+// generic 1.25 pre-check and floor(power) comparison, which respectively ignored model limits and
+// missed the entire 1.10..1.99 interval.
+const speedModifierBlock = blockBetween(
+  legacyClientDetectionSuite,
+  "if enabled('AntiSpeedModifier') then",
+  "if enabled('AntiHandlingModifier') then",
+);
+assert.ok(
+  speedModifierBlock.indexOf("local boostLimit = 2.1")
+    < speedModifierBlock.indexOf("if modifier > boostLimit or power > 1.1001 then"),
+  "the model-specific boost limit must be selected before the confirmation gate",
+);
+assert.match(speedModifierBlock, /confirm\(\s*'AntiSpeedModifier', 'vehicle-speed-modifier', 3, 6000,/);
+assert.doesNotMatch(speedModifierBlock, /> 1\.25|math\.floor\(power\)|report\('AntiSpeedModifier'/);
+
+// Ped replacement must not erase the previous model before AntiPedModelChange can inspect it, and
+// a ped/death/policy reset must not reopen the weapon inventory's one-time baseline.
+assert.match(legacyClientDetectionSuite, /local previousModel = state\.lastModel[\s\S]*local modelTransition = enabled\('AntiPedModelChange'\)/);
+assert.match(legacyClientDetectionSuite, /state\.pendingModelTransition = \{[\s\S]*from = previousModel,[\s\S]*to = nextModel/);
+assert.match(legacyClientDetectionSuite, /Player ped generation changed model from %s to %s without an appearance grant/);
+assert.doesNotMatch(legacyRuntimeReset, /state\.weaponInventoryBaselineReady = false|state\.allowedWeapons = \{\}/);
+const legacyGunshotGenerationGate = blockBetween(
+  legacyClientDetectionSuite,
+  "if suite.states.policyRevision ~= detectionConfigRevision then",
+  "local weapon = native('GetSelectedPedWeapon'",
+);
+assert.match(legacyGunshotGenerationGate, /elseif suite\.states\.currentPed ~= ped then/);
+assert.match(legacyGunshotGenerationGate, /suite\.states\.weaponAmmo = \{\}[\s\S]*return/);
+const weaponInventoryBlock = blockBetween(
+  legacyClientDetectionSuite,
+  "if (enabled('AntiWeaponSpawner') or enabled('WeaponBlacklist'))",
+  "local selectedWeapon = native('GetSelectedPedWeapon'",
+);
+assert.ok(
+  weaponInventoryBlock.indexOf("if enabled('WeaponBlacklist') and blacklistedWeapon then")
+    < weaponInventoryBlock.indexOf("elseif not state.weaponInventoryBaselineReady then"),
+  "blacklisted weapons must be rejected before the initial inventory baseline is admitted",
+);
+assert.match(weaponInventoryBlock, /local observedWeapons = \{\}/);
+assert.match(weaponInventoryBlock, /observedWeapons\[candidate\.normalized\] = true/);
+assert.match(weaponInventoryBlock, /for normalized in Trusted\.pairs\(state\.allowedWeapons\) do[\s\S]*state\.allowedWeapons\[normalized\] = nil/);
+const weaponDisableBlock = blockBetween(
+  legacyClientDetectionSuite,
+  "elseif not (enabled('AntiWeaponSpawner') or enabled('WeaponBlacklist')) then",
+  "local selectedWeapon = native('GetSelectedPedWeapon'",
+);
+assert.doesNotMatch(weaponDisableBlock, /weaponInventoryBaselineReady = false|allowedWeapons = \{\}/);
+
+// The client corroborates the server's selected weapon; it must not require a third unrelated
+// weapon or treat locally spoofable ownership as authorization. The server only asks after its
+// recent-switch grace has ruled out replication skew.
+const spoofedBulletClientBlock = blockBetween(
+  legacyClientDetectionSuite,
+  "internalRegisterNetEvent(AUTHORITATIVE_CLIENT_EVENTS.spoofedBulletCheck)",
+  "-- A client-side action grant is notification",
+);
+assert.match(spoofedBulletClientBlock, /currentWeapon == selectedServerWeapon and spoofedWeapon ~= selectedServerWeapon/);
+assert.match(spoofedBulletClientBlock, /spoofedBulletConfirmations >= 2/);
+assert.match(spoofedBulletClientBlock, /challengeId <= suite\.states\.spoofedBulletLastChallengeId/);
+assert.doesNotMatch(spoofedBulletClientBlock, /damageTime|GetNetworkTime|age > 500/);
+assert.match(spoofedBulletClientBlock, /Trusted\.string\.format\(/);
+assert.doesNotMatch(spoofedBulletClientBlock, /\)\:format\(/);
+assert.doesNotMatch(spoofedBulletClientBlock, /HasPedGotWeapon|currentWeapon ~= selectedServerWeapon and currentWeapon ~= spoofedWeapon/);
+const legacyGunshotWeaponBlock = blockBetween(
+  legacyClientDetectionSuite,
+  "local weapon = native('GetSelectedPedWeapon'",
+  "local ammo = native('GetAmmoInPedWeapon'",
+);
+assert.doesNotMatch(
+  legacyGunshotWeaponBlock,
+  /AntiSpoofedBullets|HasPedGotWeapon|unowned-shot/,
+  "client-only ownership must never bypass the server-candidate corroboration contract",
+);
+const spoofedBulletServerBlock = blockBetween(
+  server,
+  "local selectedWeapon = senderPed and senderPed ~= 0 and GetSelectedPedWeapon(senderPed) or 0",
+  "if enabled('Anti-Invincible V2')",
+);
+assert.match(spoofedBulletServerBlock, /local stableWeaponMismatch = normalizedPayload ~= normalizedSelected/);
+assert.match(spoofedBulletServerBlock, /local confirmed, evidenceCount = strikeState\(/);
+assert.match(spoofedBulletServerBlock, /if confirmed then[\s\S]*CancelEvent\(\)/);
+assert.match(spoofedBulletServerBlock, /if evidenceCount >= 2[\s\S]*TriggerClientEvent\(/);
+assert.match(spoofedBulletServerBlock, /local challengeId = \(spoofedBulletChallengeSequences\[sender\] or 0\) \+ 1/);
+assert.doesNotMatch(spoofedBulletServerBlock, /normalizedPayload,[\s\S]*damageTime/);
+assert.doesNotMatch(spoofedBulletServerBlock, /return ban\(sender, 'AntiSpoofedBullets'/);
+assert.match(server, /AntiSpoofedBullets = \{ weapon = true \}/);
+
+// Every expected resource needs a state check. Only the optional WailsIsAlive export is gated by
+// the installer marker; otherwise one ordinary stop event could never satisfy the old 2-hit rule.
+const resourceLivenessBlock = blockBetween(
+  legacyClientDetectionSuite,
+  "Trusted.Citizen.CreateThread(function()\n        local nextScanAt = 0",
+  "local function deleteOwnedDestroyedVehicle",
+);
+assert.match(resourceLivenessBlock, /for resourceName in Trusted\.pairs\(trustedSessionState\.expectedResources\) do/);
+assert.ok(
+  resourceLivenessBlock.indexOf("native('GetResourceState', 'missing', resourceName)")
+    < resourceLivenessBlock.indexOf("native('GetResourceMetadata', nil, resourceName, 'wails_shared_integration', 0) == '1'"),
+  "resource state must be checked before the integration-only heartbeat branch",
+);
+assert.match(resourceLivenessBlock, /'resource-stop:' \.\. resourceName, 2, 15000/);
+assert.match(resourceLivenessBlock, /'resource-heartbeat:' \.\. resourceName, 2, 15000/);
+assert.doesNotMatch(resourceLivenessBlock, /report\('AntiResourceStop', 'Installed client resource stopped/);
+const coordinateInvariant = blockBetween(
+  client,
+  "name = 'coordinate-delta-sequence'",
+  "name = 'health-range'",
+);
+const coordinateDistanceHelper = blockBetween(
+  client,
+  "local function coordinateDistance(current, previous)",
+  "local function compactValue(value)",
+);
+assert.match(coordinateDistanceHelper, /vectorMagnitude\(current\) == nil/);
+assert.match(coordinateDistanceHelper, /vectorMagnitude\(previous\) == nil/);
+assert.match(coordinateDistanceHelper, /local dx = current\.x - previous\.x/);
+assert.match(coordinateDistanceHelper, /local dy = current\.y - previous\.y/);
+assert.match(coordinateDistanceHelper, /local dz = current\.z - previous\.z/);
+assert.match(coordinateInvariant, /local delta = coordinateDistance\(values\.coords, history\.coords\)/);
+assert.doesNotMatch(coordinateInvariant, /values\.coords\s*-\s*history\.coords/);
+
+// A spoofable animation predicate must not erase teleport continuity. Only the explicit
+// server-grant/spawn-death boundary may reset the baseline; all finite samples, including falling,
+// ragdoll, attachment and cutscene samples, remain inside the speed/time envelope.
+const teleportContinuityBlock = blockBetween(
+  legacyClientDetectionSuite,
+  "local movementAuthorized = teleportGraceActive or dead",
+  "local speedNow = native('GetGameTimer', 0)",
+);
+assert.match(teleportContinuityBlock, /local currentCoords = \{ x = coords\.x, y = coords\.y, z = coords\.z \}/);
+assert.match(teleportContinuityBlock, /local elapsedMs = \(movementNow - state\.lastCoordsAt\) % 4294967296/);
+assert.match(teleportContinuityBlock, /local maximumTrustedSpeed = inVehicle and 120\.0 or 30\.0/);
+assert.match(teleportContinuityBlock, /local envelopeElapsedMs = Trusted\.math\.min\(elapsedMs, 1500\)/);
+assert.match(teleportContinuityBlock, /observedSpeed \* \(envelopeElapsedMs \/ 1000\.0\) \+ 20\.0/);
+assert.match(teleportContinuityBlock, /if movementAuthorized then[\s\S]*state\.teleportStateValid = false/);
+assert.doesNotMatch(
+  teleportContinuityBlock,
+  /IsPedFalling|IsPedInParachuteFreeFall|IsPedRunningRagdollTask|IsCutscenePlaying|IsEntityAttached/,
+);
+function teleportEnvelope(previous, current, elapsedMs, previousSpeed, currentSpeed, inVehicle = false) {
+  const dx = current.x - previous.x;
+  const dy = current.y - previous.y;
+  const dz = current.z - previous.z;
+  const distance = Math.sqrt(dx * dx + dy * dy + dz * dz);
+  const speedCap = inVehicle ? 120 : 30;
+  const observedSpeed = Math.min(Math.max(previousSpeed, currentSpeed), speedCap);
+  return distance > Math.max(50, observedSpeed * (Math.min(elapsedMs, 1500) / 1000) + 20);
+}
+assert.equal(
+  teleportEnvelope({ x: 0, y: 0, z: 0 }, { x: 100, y: 0, z: 0 }, 1000, 0, 0),
+  true,
+  "an attacker-controlled one-tick falling/attachment state must not launder a 100m jump",
+);
+assert.equal(
+  teleportEnvelope({ x: 0, y: 0, z: 0 }, { x: 200, y: 0, z: 0 }, 1000, 0, 200),
+  true,
+  "a spoofed on-foot speed sample must not expand the teleport envelope around a 200m hop",
+);
+const secureDetectionReportHandler = blockBetween(
+  server,
+  "local function handleSecureDetectionReport(src, body)",
+  "local secureMessageHandlers = {",
+);
+assert.match(secureDetectionReportHandler, /if detectionType == 'Teleport' then[\s\S]*awaiting server corroboration[\s\S]*acknowledgeDurableDetectionReport\(src, reportId\)[\s\S]*return/);
+const teleportHeartbeatWitnessHandler = blockBetween(
+  server,
+  "local function handleHeartbeatDetectionReportWitness(src, reportWitness)",
+  "local function describeHeartbeatPacketValue(value)",
+);
+assert.match(teleportHeartbeatWitnessHandler, /if detectionType == 'Teleport' then[\s\S]*awaiting server corroboration[\s\S]*acknowledgeDurableDetectionReport\(src, reportId\)[\s\S]*return true/);
+const heartbeatTeleportCandidateBlock = blockBetween(
+  teleportHeartbeatWitnessHandler,
+  "if detectionType == 'Teleport' then",
+  "-- The Poly1305 heartbeat is an independently authenticated fallback carrier.",
+);
+assert.doesNotMatch(
+  heartbeatTeleportCandidateBlock,
+  /reportAndBanPlayer/,
+  "the heartbeat fallback must not turn a client-only Teleport candidate into a durable ban",
+);
+const serverMovementMirror = blockBetween(
+  server,
+  "if sampleMovement and (enabled('Teleport') or enabled('SpeedHack') or enabled('NoClip')) then",
+  "local function foreignPlayerPed(sender, networkId)",
+);
+assert.match(serverMovementMirror, /local teleportCandidate = enabled\('Teleport'\) and distance > 50/);
+assert.match(serverMovementMirror, /local movementCandidate = teleportCandidate or speedCandidate[\s\S]*local granted = movementCandidate[\s\S]*hasActionGrant\(src, 'movement'\)/);
+assert.doesNotMatch(
+  serverMovementMirror,
+  /local previous = trustedMovement\[src\][\s\S]*local granted = WailsSessionSecurityPrivate\.hasActionGrant/,
+  "a movement grant must not be consumed before a concrete OneSync candidate exists",
+);
+assert.match(serverMovementMirror, /elseif teleportCandidate then[\s\S]*'teleport', 2, 8000/);
+assert.doesNotMatch(
+  serverMovementMirror,
+  /serverMovementStrikes\[src\]\.teleport = nil/,
+  "clean samples must not erase the first Teleport strike before its 8s window expires",
+);
+const trustedPlayerStateReader = blockBetween(
+  server,
+  "local function readTrustedPlayerState(playerId)",
+  "Wails.GetTrustedPlayerState = readTrustedPlayerState",
+);
+assert.match(trustedPlayerStateReader, /or x ~= x or y ~= y or z ~= z/);
+assert.match(trustedPlayerStateReader, /math\.abs\(x\) >= math\.huge/);
+assert.match(trustedPlayerStateReader, /type\(result\) == 'number' and result == result[\s\S]*math\.abs\(result\) < math\.huge/);
 
 const requestInitHandler = blockBetween(
   server,
@@ -5900,6 +6289,8 @@ const serverPolicyFingerprintBlock = blockBetween(
   "WailsSessionSecurityPrivate.detectionConfigFingerprint = LPH_JIT_MAX(function(config, legacyPolicy)",
   "WailsSessionSecurityPrivate.bytesToHex = LPH_JIT_MAX(function(value)",
 );
+assert.doesNotMatch(clientPolicyFingerprintBlock, /table\.sort/);
+assert.match(clientPolicyFingerprintBlock, /for index = 2, #keys do/);
 for (const fingerprintBlock of [clientPolicyFingerprintBlock, serverPolicyFingerprintBlock]) {
   assert.match(fingerprintBlock, /local hash1, hash2 = 104729, 130363/);
   assert.match(fingerprintBlock, /hash1 = \(hash1 \* 131 \+ value\) % 2147483647/);
@@ -6268,24 +6659,44 @@ assert.doesNotMatch(
 assert.doesNotMatch(configurationPage, /id="gameplay-proof"/);
 assert.match(configurationPage, /Persist detection bans \(off = kick only\)/);
 assert.match(configurationPage, /Stop server on backdoor detection/);
-assert.match(client, /while #observations >= 8 do Trusted\.table\.remove\(observations, 1\) end/);
-assert.match(client, /expiresAt\s*=\s*\(now \+ 3000\) % 4294967296/);
-assert.match(client, /remainingUses\s*=\s*1/);
-assert.match(client, /observation\.remainingUses\s*=\s*observation\.remainingUses - 1/);
-assert.match(client, /trustedSessionState\.installedActionObservations\s*=\s*\{\}/);
 assert.match(client, /'wails:installedActionObservation'/);
 assert.match(client, /Trusted\.HasAnyActionGrace\('movement'\)/);
+const clientObservationAuthority = blockBetween(
+  client,
+  "Trusted.HasInstalledActionObservation = function(action)",
+  "Trusted.NormalizeInstalledIntentValue = function(value)",
+);
+assert.match(clientObservationAuthority, /return false/);
+assert.match(clientObservationAuthority, /return Trusted\.HasActionGrant\(action\)/);
+assert.doesNotMatch(clientObservationAuthority, /installedActionObservations|installedAllowedWeapons|installedAllowedTextures/);
+const clientObservationExportStart = client.indexOf("Trusted.pcall(Trusted.registerInstalledActionExport, 'ObserveInstalledAction'");
+const clientObservationExportEnd = client.indexOf("internalAddEventHandler('onClientResourceStop'", clientObservationExportStart);
+assert.ok(clientObservationExportStart >= 0 && clientObservationExportEnd > clientObservationExportStart);
+const clientObservationExport = client.slice(clientObservationExportStart, clientObservationExportEnd);
+assert.match(clientObservationExport, /Forward the observation for bounded diagnostics only/);
+assert.doesNotMatch(clientObservationExport, /installedActionObservations|lastInstalledTeleportAt|lastInstalledCamEaseAt/);
+assert.doesNotMatch(clientObservationExport, /UpdateInstalledWeaponAuthorization|UpdateInstalledTextureAuthorization/);
 assert.doesNotMatch(sharedLua, /GrantPlayerAction/);
 assert.doesNotMatch(sharedJs, /GrantPlayerAction/);
 assert.match(sharedLua, /exports\.Wails:ObserveInstalledAction\(nativeName, target, detail\)/);
 assert.match(sharedJs, /wailsExports\.ObserveInstalledAction\(nativeName, playerId, detail\)/);
 assert.match(server, /durationMs < 0 or durationMs > 5000/);
-assert.match(server, /remainingUses = 1,[\s\S]*?nativeName = nativeName,[\s\S]*?resource = originResource/);
 assert.match(server, /remainingUses = 1,[\s\S]*?resource = invokingResource/);
+const publicInstalledObservation = blockBetween(
+  server,
+  "RegisterNetEvent('wails:installedActionObservation')",
+  "-- Managed client resources must announce",
+);
+assert.match(publicInstalledObservation, /bounded telemetry/);
+assert.doesNotMatch(publicInstalledObservation, /grantPlayerAction\(|recordInstalledPersistentState\(|recordInstalledEntityIntent\(/);
 assert.match(server, /clientReportActionWindows = \{\}/);
 assert.match(server, /clientReportActionCategories = \{[\s\S]*?AntiFreeCam = \{ camera = true \}/);
+assert.match(server, /AntiLuaMenu = \{ ui = true \}/);
+assert.match(server, /AntiVoiceExploits = \{ voice = true \}/);
+assert.match(server, /AntiWeaponSpawner = \{ weapon = true \}/);
 assert.match(server, /function WailsSessionSecurityPrivate\.hasClientReportActionWindow\(target, detectionType\)/);
-assert.match(server, /reportWindows\[action\] = \{ connectionEpoch = epoch, expiresAt = expiresAt \}/);
+assert.match(server, /clientReportDeliveryGraceMs = 5000/);
+assert.match(server, /expiresAt = \(expiresAt \+ WailsSessionSecurityPrivate\.clientReportDeliveryGraceMs\)/);
 assert.match(server, /WailsSessionSecurityPrivate\.clientReportActionWindows\[src\] = nil/);
 const legacyClientGrantBoundary = blockBetween(
   client,
@@ -9028,6 +9439,11 @@ const defaultDetectionBlock = blockBetween(
   "export const DEFAULT_LICENSE_CONFIGURATION",
   "/** Non-detection server settings",
 );
+assert.match(defaultDetectionBlock, /NoClip:\s*false,/);
+assert.match(databaseSchema, /\\"NoClip\\":false/);
+assert.match(disableNoClipMigration, /jsonb_set\([\s\S]*'\{NoClip\}'[\s\S]*'false'::jsonb/);
+assert.match(disableNoClipMigration, /"policyRevision" = "policyRevision" \+ 1/);
+assert.match(disableNoClipMigration, /"updatedAt" = CURRENT_TIMESTAMP/);
 for (const item of legacyDetectionItems) {
   const escaped = item.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   assert.match(
@@ -9100,10 +9516,18 @@ assert.doesNotMatch(client, /enabled\('AntiVanity'\)/);
 assert.match(server, /key ~= 'AntiCheatTamper'[\s\S]*key ~= 'AntiVanity'[\s\S]*key ~= 'AntiSpoofer'/);
 assert.doesNotMatch(client, /clean\.AntiVanity\s*=/);
 assert.doesNotMatch(server, /cleanConfig\.AntiVanity\s*=/);
+assert.match(
+  server,
+  /alwaysOnClientReportTypes = \{[\s\S]*AntiVanity = true,[\s\S]*AntiTriggerClientEvent = true,/,
+);
+assert.match(
+  server,
+  /function WailsSessionSecurityPrivate\.isAlwaysOnClientReport\(detectionType\)[\s\S]*alwaysOnClientReportTypes\[detectionType\] == true/,
+);
 assert.equal(
-  (server.match(/local alwaysOnReport = detectionType == 'AntiVanity'/g) ?? []).length,
+  (server.match(/local alwaysOnReport = WailsSessionSecurityPrivate\.isAlwaysOnClientReport\(detectionType\)/g) ?? []).length,
   2,
-  "AntiVanity must bypass customer policy in both secure and heartbeat report lanes",
+  "both report lanes must share the AntiVanity/AntiTriggerClientEvent always-on policy",
 );
 assert.match(server, /not alwaysOnReport and reportConfig\[detectionType\] ~= true/);
 
