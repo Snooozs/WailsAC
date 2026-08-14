@@ -13,7 +13,14 @@ import {
   isApiPlanId,
   isPlanId,
 } from "../lib/plans.js";
-import { createHeleketInvoice, isHeleketConfigured, verifyHeleketSignature, HELEKET_ALLOWED_IP, HELEKET_CURRENCIES } from "../lib/heleket.js";
+import {
+  createHeleketInvoice,
+  HELEKET_ALLOWED_IP,
+  HELEKET_CURRENCIES,
+  HELEKET_MIN_INVOICE_AMOUNT_EUR,
+  isHeleketConfigured,
+  verifyHeleketSignature,
+} from "../lib/heleket.js";
 
 export const paymentsRouter = Router({ caseSensitive: true });
 
@@ -67,6 +74,13 @@ paymentsRouter.post("/payments/plans/:planId/checkout", async (req, res) => {
     priceEur = coupon.discountType === "PERCENTAGE"
       ? Math.max(0.01, priceEur * (1 - coupon.discountAmount / 100))
       : Math.max(0.01, priceEur - coupon.discountAmount);
+  }
+
+  if (priceEur < HELEKET_MIN_INVOICE_AMOUNT_EUR) {
+    return res.status(422).json({
+      error: "payment_amount_below_minimum",
+      minimumAmountEur: HELEKET_MIN_INVOICE_AMOUNT_EUR,
+    });
   }
 
   const orderId = randomUUID();
@@ -130,6 +144,9 @@ paymentsRouter.post("/payments/plans/:planId/checkout", async (req, res) => {
       network: currencyConfig.network,
     });
   } catch (error) {
+    // Heleket's response message is intentionally preserved by HeleketApiError. It contains the
+    // actionable provider reason (for example a changed minimum or disabled payment service),
+    // while credentials and the signed request body never enter the log.
     console.error("Heleket invoice creation failed:", error);
     await db.pendingPayment.updateMany({
       where: { orderId, isCompleted: false },

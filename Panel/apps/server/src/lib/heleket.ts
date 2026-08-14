@@ -13,6 +13,11 @@ const HELEKET_MERCHANT_UUID = process.env.HELEKET_MERCHANT_UUID;
 const HELEKET_API_KEY = process.env.HELEKET_API_KEY;
 const HELEKET_WEBHOOK_URL = process.env.HELEKET_WEBHOOK_URL ?? "http://localhost:3001/api/payments/webhook/heleket";
 
+// Heleket rejects fiat-denominated invoices below EUR 1.00 before it considers the selected
+// cryptocurrency. Keep this rule close to the provider integration so discounted checkouts can
+// be rejected locally with a useful message instead of creating a failed payment row first.
+export const HELEKET_MIN_INVOICE_AMOUNT_EUR = 1;
+
 // Fixed source IP Heleket sends webhook callbacks from — same constant the old project used.
 export const HELEKET_ALLOWED_IP = "31.133.220.8";
 
@@ -53,6 +58,33 @@ export type HeleketInvoice = {
   expiredAt: string;
 };
 
+type HeleketResponse = {
+  state?: number;
+  message?: string;
+  errors?: Record<string, unknown>;
+  result?: Record<string, unknown>;
+};
+
+export class HeleketApiError extends Error {
+  constructor(
+    public readonly status: number,
+    public readonly providerMessage: string | null
+  ) {
+    super(providerMessage
+      ? `heleket_http_${status}: ${providerMessage}`
+      : `heleket_http_${status}`);
+    this.name = "HeleketApiError";
+  }
+}
+
+export function getHeleketProviderErrorMessage(payload: unknown): string | null {
+  if (!payload || typeof payload !== "object") return null;
+  const message = (payload as HeleketResponse).message;
+  if (typeof message !== "string") return null;
+  const normalized = message.trim();
+  return normalized.length > 0 ? normalized.slice(0, 300) : null;
+}
+
 export async function createHeleketInvoice(params: {
   amount: string;
   orderId: string;
@@ -82,14 +114,14 @@ export async function createHeleketInvoice(params: {
     body,
   });
 
+  const data = await response.json().catch(() => null) as HeleketResponse | null;
+
   if (!response.ok) {
-    throw new Error(`heleket_http_${response.status}`);
+    throw new HeleketApiError(response.status, getHeleketProviderErrorMessage(data));
   }
 
-  const data = (await response.json()) as { state: number; message?: string; result?: Record<string, unknown> };
-
-  if (data.state !== 0 || !data.result) {
-    throw new Error(data.message ?? "heleket_invoice_failed");
+  if (data?.state !== 0 || !data.result) {
+    throw new Error(getHeleketProviderErrorMessage(data) ?? "heleket_invoice_failed");
   }
 
   const result = data.result;
