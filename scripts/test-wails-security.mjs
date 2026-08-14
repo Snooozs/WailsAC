@@ -160,9 +160,45 @@ const legacyClientDetectionSuite = blockBetween(
   "-- Legacy gameplay detection suite",
   "-- The predecessor NoClip family remains a separate worker",
 );
+const legacyEnabledAuthorityBlock = blockBetween(
+  legacyClientDetectionSuite,
+  "local enabled = (function(authorityA, authorityB, authorityC, authorityD, authorityE)",
+  "local function native(name, fallback, ...)",
+);
+const legacyReportAuthorityBlock = blockBetween(
+  legacyClientDetectionSuite,
+  "local report = (function(authorityA, authorityB, authorityC, authorityD, authorityE)",
+  "-- WaveShield's client honeypots",
+);
+const legacyLocalGuardTableBlock = blockBetween(
+  legacyClientDetectionSuite,
+  "local trustedLegacyLocalGuard = {",
+  "-- Upgrade the bootstrap caller fence",
+);
+const legacyExtendedCallerFenceBlock = blockBetween(
+  legacyClientDetectionSuite,
+  "privateInternalApis.LegacyDetectionAuthorityFence = (function(guard)",
+  "local function repairLegacyLocal(name)",
+);
 assert.doesNotMatch(legacyClientDetectionSuite, /\bWails\.Native\b|\bWails\.BanPlayer\b/);
 assert.match(legacyClientDetectionSuite, /local fn = privatePinnedNative\(name\)/);
-assert.match(legacyClientDetectionSuite, /trustedBanPlayer\(name, reason\)/);
+assert.match(legacyReportAuthorityBlock, /return candidate\(name, reason\) == true/);
+assert.match(legacyEnabledAuthorityBlock, /enabled-inline-local/);
+assert.match(legacyReportAuthorityBlock, /report-inline-local/);
+assert.match(legacyExtendedCallerFenceBlock, /legacy-caller-local:/);
+for (const authorityName of [
+  "waitForGameplayDetection", "commitGameplayDetection", "native", "hasGrant", "confirm",
+  "pedGenerationState", "teleportContinuityState", "spoofedBulletChallengeState",
+  "spoofedBulletChallengeMutation", "weaponInventoryBaselineLatch", "strikeLedger", "strikeLedgerMutation",
+  "allowedWeaponsAuthority", "allowedWeaponsMutation", "textureBaselineAuthority",
+  "textureBaselineMutation", "stateBagPayloadExceedsBounds",
+]) {
+  assert.match(
+    legacyExtendedCallerFenceBlock,
+    new RegExp(`resolve\\(\\s*'${authorityName}',\\s*'function'\\s*\\)`),
+    `post-yield/completion fence must independently resolve ${authorityName}`,
+  );
+}
 assert.match(legacyClientDetectionSuite, /waitForGameplayDetection\(/);
 assert.match(legacyClientDetectionSuite, /privatePinnedNative\('GetEntityProofs'\)/);
 const predecessorNoClip = client.slice(client.indexOf("-- The predecessor NoClip family remains a separate worker"));
@@ -189,8 +225,11 @@ for (const eventName of [
   assert.ok(clientHoneypots.includes(eventName), `missing WaveShield client honeypot ${eventName}`);
 }
 assert.match(clientHoneypots, /internalRegisterNetEvent\(eventName\)/);
-assert.match(clientHoneypots, /internalAddEventHandler\(eventName, function\(\)/);
+assert.match(clientHoneypots, /local function handleClientTriggerHoneypot\(\)/);
+assert.match(clientHoneypots, /internalRegisterNetEvent\(eventName\)[\s\S]*for replica = 1, 3 do[\s\S]*internalAddEventHandler\(eventName, handleClientTriggerHoneypot, false, true\)/);
 assert.match(clientHoneypots, /trustedBanPlayer\('AntiTriggerClientEvent'/);
+assert.match(client, /if trustedNetworked and not trustedLocalNetwork then/);
+assert.match(client, /event-local-network-majority/);
 
 // WaveShield's FreeCam, movement and god-mode paths need the exact private-native surface. A
 // future refactor must not fall back to a public global for any of these extra anti-bypass checks.
@@ -379,7 +418,7 @@ assert.match(browserTransport, /function announceBrowserReady\(attempt = 0\)/);
 assert.match(browserTransport, /if \(attempt >= 240\)/);
 assert.match(browserTransport, /setTimeout\(\(\) => announceBrowserReady\(attempt \+ 1\), 250\)/);
 
-assert.match(manifest, /version\s+['"]0\.2\.28['"]/, "resource version must be 0.2.28");
+assert.match(manifest, /version\s+['"]0\.2\.29['"]/, "resource version must be 0.2.29");
 assert.match(manifest, /stuff\/server\/ingress\.js/);
 assert.doesNotMatch(manifest, /stuff\/server\/transport\.js/);
 assert.doesNotMatch(manifest, /web\/secure-transport\.js/, "secure-transport.js was merged into ui.js and no longer ships as its own file");
@@ -673,36 +712,27 @@ assert.match(ingressPolicy, /configuration: true/);
 assert.match(ingressPolicy, /settings: true/);
 assert.match(ingressPolicy, /gameplayProofEnabled: true/);
 assert.match(ingressPolicy, /toLicensePolicySnapshot\(license\)/);
-const v4ProofAuthStart = ingressAuth.indexOf(
+const v4AuthStart = ingressAuth.indexOf(
   '  if (protocolError(res, parsed.data.protocolVersion, parsed.data.policySchemaVersion)) return;',
   ingressAuth.indexOf('authRouter.post("/auth"'),
 );
-assert.notEqual(v4ProofAuthStart, -1, "missing v4 proof-auth branch");
+assert.notEqual(v4AuthStart, -1, "missing v4 IP-auth branch");
 assert.doesNotMatch(
-  ingressAuth.slice(v4ProofAuthStart),
+  ingressAuth.slice(v4AuthStart),
   /toLicensePolicySnapshot|configuration:\s*license\.configuration|settings:\s*license\.settings/,
   "v4 HTTP authentication must return only bootstrap data; policy crosses the authenticated socket",
 );
-assert.match(ingressAuth, /isUnenrolledInstallationIdentity\(resolved\.license\)/);
 assert.match(ingressAuth, /compareWailsVersions\(latest\.version, legacy\.data\.version\) <= 0/);
 assert.match(
   ingressAuth,
   /protocolVersion: LEGACY_UPDATE_PROTOCOL_VERSION,[\s\S]*policySchemaVersion: 0,[\s\S]*sessionMode: "update_only"/,
-  "legacy auth may exist only as the automatic first-enrollment signed-update bridge",
+  "legacy auth may exist only as a signed-update bridge",
 );
+assert.match(ingressAuth, /const resolved = await resolveLicense\(req, res\)/);
+assert.match(ingressAuth, /callerIp: normalizeIp\(resolved\.callerIp\)!/);
 assert.match(ingressAuth, /authRouter\.post\("\/auth\/challenge"/);
-assert.match(ingressAuth, /verifyAuthProof\(proofFields, parsed\.data\.signature, identity\)/);
-assert.match(ingressAuth, /if \(!mode\.ok\)/);
-assert.match(ingressAuth, /enrollmentMode: mode\.mode/);
-assert.match(ingressAuth, /installationKeyId: challenge\.previousKeyId/);
-assert.match(ingressAuth, /installationRotationPending: true,[\s\S]*installationEnrollmentExpiresAt: \{ gt: now \}/);
-const automaticFirstEnrollment = blockBetween(
-  ingressAuth,
-  'if (challenge.enrollmentMode === "enroll")',
-  '} else if (challenge.enrollmentMode === "rotate")',
-);
-assert.match(automaticFirstEnrollment, /installationKeyId: null,[\s\S]*installationPublicKey: null,[\s\S]*installationRotationPending: false/);
-assert.doesNotMatch(automaticFirstEnrollment, /installationEnrollmentExpiresAt: \{ gt: now \}/);
+assert.match(ingressAuth, /Keep a stateless[\s\S]*no key, signature, challenge record or[\s\S]*database binding/);
+assert.doesNotMatch(ingressAuth, /verifyAuthProof|parseInstallationIdentity|installationKeyId|installationPublicKey|installationRotationPending/);
 assert.match(ingressAuth, /issuePendingSessionToken\(authRedis, sessionToken, \{/);
 assert.match(
   ingressAuth,
@@ -714,29 +744,12 @@ assert.match(
   /resolveAuthenticatedSessionMode\(license\.ownerId, updateRequired\)/,
 );
 assert.match(ingressAuthProtocol, /AUTH_PROTOCOL_VERSION = 4/);
-assert.match(ingressAuthProtocol, /createPublicKey/);
-assert.match(ingressAuthProtocol, /verify\(null, canonicalAuthProofBytes\(fields\), identity\.key/);
-assert.match(ingressReadiness, /SELECT "installationKeyId" FROM "licenses" LIMIT 0/);
+assert.doesNotMatch(ingressAuthProtocol, /createPublicKey|canonicalAuthProofBytes|verifyAuthProof|installation-ed25519/);
+assert.match(ingressReadiness, /SELECT "id" FROM "licenses" LIMIT 0/);
 assert.match(ingressReadiness, /ingressRedis\.ping\(\)/);
 assert.match(ingressReadiness, /authRedis\.ping\(\)/);
-assert.match(nodeTransport, /const LEGACY_INSTALLATION_PRIVATE_KEY_KVP = 'wails:ingress-installation-private-key-v1'/);
-assert.match(nodeTransport, /current: 'wails:ingress-installation-identity-current-v2'/);
-assert.match(nodeTransport, /candidate: 'wails:ingress-installation-identity-candidate-v2'/);
-assert.match(nodeTransport, /nodeCrypto\.hkdfSync\(\s*'sha256'/);
-assert.match(nodeTransport, /nodeCrypto\.createCipheriv\('aes-256-gcm'/);
-assert.match(nodeTransport, /nodeCrypto\.createDecipheriv\('aes-256-gcm'/);
-assert.match(nodeTransport, /writeVerifiedJson\(sharePath, sealed\.fileShare\)/);
-assert.match(nodeTransport, /const sealedRaw = JSON\.stringify\(sealed\.record\)[\s\S]*writeInstallationKvp\(descriptor\.kvp, sealedRaw\)/);
-assert.match(nodeTransport, /if \(previousPointerRestored\) \{[\s\S]*removeInstallationShare\(slot, shareId\)/);
-assert.match(nodeTransport, /deleteInstallationKvp\(LEGACY_INSTALLATION_PRIVATE_KEY_KVP, true\)/);
-assert.match(nodeTransport, /function promoteInstallationIdentityCandidate\(candidate\)/);
-assert.match(nodeTransport, /error\.errorCode === 'installation_key_rotation_required'[\s\S]*return attempt\('candidate'\)/);
-assert.match(nodeTransport, /error\.errorCode === 'installation_identity_mismatch'[\s\S]*hasInstallationIdentityCandidate\(\)[\s\S]*return attempt\('candidate'\)/);
-assert.match(nodeTransport, /error\.errorCode === 'installation_identity_storage_invalid'[\s\S]*return attempt\('candidate'\)/);
-assert.match(nodeTransport, /const response = await performInstallationAuth\(version, identity\)[\s\S]*promoteInstallationIdentityCandidate\(identity\)/);
-assert.match(nodeTransport, /persistStoredInstallationIdentity\('current', candidate\.privateKey, true\)/);
-assert.doesNotMatch(nodeTransport, /SetResourceKvp\([^\n]*privateKey\.export/);
-assert.match(nodeTransport, /nodeCrypto\.sign\(\s*null,\s*canonicalAuthProofBytes\(proof\),\s*identity\.privateKey/);
+assert.match(nodeTransport, /async function authRequest\(version\)[\s\S]*postAuthJson\('\/auth', \{[\s\S]*bootId: resourceBootId/);
+assert.doesNotMatch(nodeTransport, /auth\/challenge|installation[-_ ]identity|installationIdentity|installationKeyId|canonicalAuthProofBytes|nodeCrypto\.sign/);
 assert.match(nodeTransport, /process\.on\('unhandledRejection'[\s\S]*latchNodeRuntimeFault/);
 assert.match(nodeTransport, /process\.on\('uncaughtException'[\s\S]*latchNodeRuntimeFault/);
 assert.match(nodeTransport, /TriggerEvent\('wails:internal:fatal', internalEventCapability/);
@@ -745,28 +758,16 @@ assert.match(
   /AddEventHandler\('wails:internal:fatal'[\s\S]*isTrustedInternalEvent\(capability\)[\s\S]*lock\(tostring\(reason or 'ingress runtime fault'\), true\)/,
 );
 assert.match(ingressWs, /sessionMode === "update_only" && message\.type !== "getUpdate"/);
-assert.match(ingressWs, /authenticatedSession\.installationKeyId === license\.installationKeyId/);
-assert.match(ingressWs, /!hasActiveInstallationRotation\(license\)/);
-assert.match(ingressWs, /revalidateLicenseSession\(\s*activeLicense\.id,\s*callerIp,\s*authenticatedSession\.installationKeyId/);
-assert.match(ingressPolicy, /!hasActiveInstallationRotation\(check\.license\)/);
-assert.match(licenseRoutes, /licensesRouter\.post\("\/licenses\/:id\/installation-enrollment"/);
-assert.match(licenseRoutes, /getLicenseForOwnerOrPlatformAdmin\(req\.params\.id, req\.user!\)/);
-assert.match(licenseRoutes, /installationEnrollmentExpiresAt: new Date\([\s\S]*INSTALLATION_ENROLLMENT_WINDOW_MS/);
+assert.match(ingressWs, /revalidateLicenseSession\(activeLicense\.id, callerIp\)/);
+assert.doesNotMatch(ingressWs, /installationKeyId|hasActiveInstallationRotation|installationEnrollment/);
+assert.doesNotMatch(ingressPolicy, /installationKeyId|hasActiveInstallationRotation|installationEnrollment/);
+assert.doesNotMatch(licenseRoutes, /installation-enrollment|installationEnrollment|installationKeyId|installationPublicKey/);
+assert.match(licenseRoutes, /getLicenseForOwnerOrPlatformAdmin\(\s*req\.params\.id,\s*req\.user!\s*\)/);
 assert.match(licenseRoutes, /type: "session:invalidate",[\s\S]*reason/);
 assert.doesNotMatch(serverDetailsPage, /InstallationIdentityCard|Cryptographic identity enrolled|Open 5-minute enrollment/);
-assert.match(serverDetailsPage, /automatically bound to Wails&apos; cryptographic identity/);
-assert.doesNotMatch(docsPage, /Authorize enrollment|open the 5-minute installation enrollment window/);
-assert.match(docsPage, /saved server IP automatically enrolls the local Ed25519 identity; no extra Panel action is required/);
-assert.doesNotMatch(
-  blockBetween(
-    licenseRoutes,
-    'function serializeInstallationIdentityStatus',
-    'async function invalidateInstallationSession',
-  ),
-  /installationKeyId:\s*license|installationPublicKey:\s*license/,
-  "the owner status endpoint must not expose installation key material",
-);
-assert.match(server, /installation_enrollment_required = 'installation identity enrollment is required'/);
+assert.doesNotMatch(serverDetailsPage, /cryptographic identity|installation identity/i);
+assert.doesNotMatch(docsPage, /Authorize enrollment|installation enrollment|Ed25519 identity/);
+assert.doesNotMatch(server, /installation_enrollment_required|installation_identity_mismatch|installation_identity_storage_invalid/);
 assert.match(server, /result\.protocolVersion ~= 4/);
 assert.match(server, /result\.policySchemaVersion ~= 1/);
 assert.match(server, /result\.sessionMode ~= 'full' and result\.sessionMode ~= 'update_only'/);
@@ -1375,7 +1376,7 @@ assert.match(
   /function validAuthResponse\(value\)[\s\S]*'sessionMode'[\s\S]*'capabilities'[\s\S]*AUTH_CAPABILITIES\.every/,
 );
 assert.doesNotMatch(
-  blockBetween(nodeTransport, "function validAuthResponse(value)", "function validAuthChallengeResponse(value)"),
+  blockBetween(nodeTransport, "function validAuthResponse(value)", "function validConnectedMessage(value)"),
   /configuration|runtimeSettings|legacyDetectionPolicy/,
 );
 assert.match(
@@ -1394,7 +1395,7 @@ assert.match(
 const legacyDevtoolsCallbacks = blockBetween(
   client,
   "local function hasAuthorizedLegacyDevtoolsBrowser(data)",
-  "Trusted.Citizen.CreateThread(function()",
+  "threadRuntime.create(function()",
 );
 assert.match(legacyDevtoolsCallbacks, /data\.browserCapability == webrtcBrowserCapability/);
 assert.match(legacyDevtoolsCallbacks, /invalid_browser_capability/);
@@ -1724,7 +1725,7 @@ assert.ok(
 const chunkEnvironmentGuard = blockBetween(
   client,
   "local chunkEnvironmentGuard = LPH_NO_VIRTUALIZE(function()",
-  "Trusted.pcall(Trusted.Citizen.CreateThread, chunkEnvironmentGuard)",
+  "Trusted.pcall(threadRuntime.create, chunkEnvironmentGuard)",
 );
 assert.match(chunkEnvironmentGuard, /Trusted\.Citizen\.Wait\(250\)/);
 assert.match(chunkEnvironmentGuard, /if _ENV ~= trustedChunkEnvironment then/);
@@ -1814,7 +1815,7 @@ for (const match of clientCodeWithoutLineComments.matchAll(/(?<![\.:A-Za-z0-9_])
 const protectedGlobalsBlock = blockBetween(
   client,
   "local protectedGlobalFunctions = {",
-  "Trusted.Citizen.CreateThread(function()",
+  "threadRuntime.create(function()",
 );
 const protectedGlobalNames = new Set(
   [...protectedGlobalsBlock.matchAll(/'([A-Za-z0-9_]+)'/g)].map((match) => match[1]),
@@ -1829,10 +1830,10 @@ for (const requiredName of [
 // The user-owned Noclip block is reviewed separately from the executable native-call baseline.
 // This works whether the block is temporarily disabled with --[[ ... ]] or active in a local test.
 const clientLineEnding = client.includes("\r\n") ? "\r\n" : "\n";
-const noclipStartText = `Trusted.Citizen.CreateThread(function()${clientLineEnding}    local state = {`;
+const noclipStartText = `threadRuntime.create(function()${clientLineEnding}    local state = {`;
 const noclipStartIndex = client.indexOf(noclipStartText);
 assert.notEqual(noclipStartIndex, -1, `missing Noclip block start: ${noclipStartText}`);
-const noclipEndText = `${clientLineEnding}end)${clientLineEnding}`;
+const noclipEndText = `${clientLineEnding}end, 'noClipV1V15')${clientLineEnding}`;
 const noclipEndIndex = client.indexOf(noclipEndText, noclipStartIndex + noclipStartText.length);
 assert.notEqual(noclipEndIndex, -1, "missing Noclip block end");
 const noclipDraft = client.slice(noclipStartIndex, noclipEndIndex);
@@ -2055,7 +2056,9 @@ assert.match(registrationAbortFence, /'wails:bootstrapCompromised'/);
 assert.match(registrationAbortFence, /'event-registration-provenance'/);
 assert.match(registrationAbortFence, /\n\s*return\s*\nend/);
 assert.match(client, /SendNuiMessage = protectedDynamicFunctions\.SendNuiMessage/);
-assert.match(client, /Trusted\.pcall\(privateInternalApis\.SendNuiMessage, encoded\)/);
+assert.match(client, /local internalSendNUIMessage = \(function\(rawSendNuiMessage\)/);
+assert.match(client, /Trusted\.pcall\(rawSendNuiMessage, encoded\)/);
+assert.match(client, /end\)\(privateInternalApis\.SendNuiMessage\)/);
 assert.doesNotMatch(client, /local internalSendNUIMessage = privateInternalApis\.SendNUIMessage/);
 assert.match(client, /secure_transport_capability_challenge/);
 assert.match(client, /secure_transport_browser_confirm/);
@@ -2139,7 +2142,7 @@ assert.match(nuiHtml, /script-src 'self'/);
 // a second, independent channel: the client heartbeat's own tamper flag (see below), so the signal
 // isn't solely dependent on the static wails:nativeTampered event ever reaching the server.
 assert.match(client, /local MAX_LATCHED_TAMPER_FINDINGS = 16/);
-assert.match(client, /local function heartbeatTamperReason\(repairDetectionQueue\)/);
+assert.match(client, /local heartbeatTamperReason = \(function\(\)[\s\S]*?return function\(operation, value\)/);
 assert.match(client, /latchedHardTamperFinding = nil/);
 assert.match(client, /local provenContext = \(contextText == 'debug-private-reference' and keyText == 'identity'\)/);
 assert.match(
@@ -2219,12 +2222,13 @@ const protectNativeBlock = blockBetween(nativeExecBlock, "local function protect
 assert.match(client, /Trusted\.WailsCoroutines = \{\}/);
 const wrappedThreadBlock = blockBetween(
   client,
-  "local function wrapThreadFunctionForRuntimeFault(fn)",
-  "-- Redefining the private local",
+  "threadRuntime.wrap = function(",
+  "threadRuntime.create = function(fn, gameplayWorkerName)",
 );
 assert.match(wrappedThreadBlock, /Trusted\.WailsCoroutines\[runningThread\] = true/);
 assert.match(wrappedThreadBlock, /Trusted\.WailsCoroutines\[runningThread\] = nil/);
 assert.doesNotMatch(wrappedThreadBlock, /Trusted\.xpcall\(fn/);
+assert.match(wrappedThreadBlock, /registerOwner\('bind', gameplayWorkerName, runningThread, fn\)/);
 assert.ok(
   wrappedThreadBlock.indexOf("Trusted.WailsCoroutines[runningThread] = true")
     < wrappedThreadBlock.indexOf("Trusted.pcall(fn"),
@@ -2232,7 +2236,7 @@ assert.ok(
 );
 assert.ok(
   wrappedThreadBlock.indexOf("Trusted.pcall(fn")
-    < wrappedThreadBlock.indexOf("Trusted.WailsCoroutines[runningThread] = nil"),
+    < wrappedThreadBlock.lastIndexOf("Trusted.WailsCoroutines[runningThread] = nil"),
   "the private coroutine lease must cover the complete yielding Wails thread body",
 );
 assert.match(
@@ -2347,6 +2351,10 @@ const publicThreadLockBlock = blockBetween(
 );
 assert.match(publicThreadLockBlock, /local blockedPublicCreateThread = Trusted\.PublicSurface\.deny/);
 assert.match(publicThreadLockBlock, /wrappedCitizenMembers\.CreateThread = blockedPublicCreateThread/);
+assert.match(publicThreadLockBlock, /Trusted\.Citizen\.CreateThread = blockedPublicCreateThread/);
+assert.match(publicThreadLockBlock, /threadRuntime\.rawCreateThread = blockedPublicCreateThread/);
+assert.match(publicThreadLockBlock, /threadRuntime\.create = blockedPublicCreateThread/);
+assert.match(publicThreadLockBlock, /threadRuntime\.wrap = blockedPublicCreateThread/);
 assert.match(publicThreadLockBlock, /nativeSnapshot\.CreateThread = blockedPublicCreateThread/);
 assert.match(publicThreadLockBlock, /protectedDynamicFunctions\.CreateThread = blockedPublicCreateThread/);
 assert.match(publicThreadLockBlock, /Trusted\.rawset\(globalEnvironment, 'CreateThread', blockedPublicCreateThread\)/);
@@ -2365,7 +2373,7 @@ assert.equal(
   "public coroutine enrollment must be sealed synchronously at the literal end of the fused chunk",
 );
 assert.ok(
-  client.lastIndexOf("Trusted.Citizen.CreateThread(function()")
+  client.lastIndexOf("threadRuntime.create(function()")
     < client.lastIndexOf(synchronousThreadSeal),
   "every static Wails thread must be registered before public enrollment is sealed",
 );
@@ -2376,12 +2384,12 @@ assert.equal(
 );
 const internalAddEventHandlerBlock = blockBetween(
   client,
-  "local internalAddEventHandler = function(eventName, callback)",
+  "local internalAddEventHandler = function(eventName, callback, retirable, allowLocalNetworkEvent)",
   "local internalRegisterNUICallback = function",
 );
 assert.match(
   internalAddEventHandlerBlock,
-  /local wrappedCallback = function\(\.\.\.\)[\s\S]*Trusted\.WailsCoroutines\[runningThread\] = true[\s\S]*Trusted\.pcall\(\s*privateInternalApis\.AddEventHandler,\s*eventName,\s*wrappedCallback\s*\)/,
+  /local callbackA = callback[\s\S]*local callbackB = callback[\s\S]*local callbackC = callback[\s\S]*local wrappedCallback = function\(\.\.\.\)[\s\S]*Trusted\.WailsCoroutines\[runningThread\] = true[\s\S]*Trusted\.pcall\(\s*privateInternalApis\.AddEventHandler,\s*eventName,\s*wrappedCallback\s*\)/,
   "only the already-private registered callback wrapper may lease its Cfx scheduler coroutine",
 );
 const protectedHandlerRegistrationBlock = blockBetween(
@@ -2390,13 +2398,18 @@ const protectedHandlerRegistrationBlock = blockBetween(
   "local internalRegisterNUICallback = function",
 );
 assert.doesNotMatch(internalAddEventHandlerBlock, /Trusted\.xpcall\(callback/);
-assert.match(internalAddEventHandlerBlock, /Trusted\.pcall\(callback, \.\.\.\)/);
+assert.match(internalAddEventHandlerBlock, /Trusted\.pcall\(trustedCallback, \.\.\.\)/);
+assert.match(internalAddEventHandlerBlock, /callbackA == callbackB or callbackA == callbackC/);
+assert.match(internalAddEventHandlerBlock, /event-callback-upvalue:/);
 assert.match(
   internalAddEventHandlerBlock,
   /if runningThread and previousLease ~= true then Trusted\.WailsCoroutines\[runningThread\] = nil end/,
   "the callback lease must be removed immediately after the exact registered callback returns",
 );
-assert.match(internalAddEventHandlerBlock, /privateInternalApis\.protectedHandlerCanonical\[privateInternalApis\.protectedHandlerCount\] = record/);
+assert.match(internalAddEventHandlerBlock, /handlerLedger\('append', record\)/);
+assert.match(internalAddEventHandlerBlock, /event-register-ledger-authority/);
+assert.match(internalAddEventHandlerBlock, /mirrorRecords\[key\] = wrappedCallback/);
+assert.doesNotMatch(internalAddEventHandlerBlock, /record\.active|protectedHandlerCanonical/);
 assert.match(internalAddEventHandlerBlock, /networked = networked/);
 assert.match(internalAddEventHandlerBlock, /event-handler-preexisting:/);
 assert.match(internalAddEventHandlerBlock, /privateInternalApis\.RetireProtectedEventHandler = function\(registration\)/);
@@ -2405,7 +2418,18 @@ const protectedHandlerWatchdogBlock = blockBetween(
   "local privateApiMetatableOk, privateApiMetatable = Trusted.pcall(",
   "clearCacheIfOversized(siteValidityCache)",
 );
-assert.match(protectedHandlerWatchdogBlock, /trustedDebugReferenceBaseline\.protectedHandlerCanonical/);
+assert.match(client, /local protectedHandlerLedger\s*\n/);
+assert.match(protectedHandlerRegistrationBlock, /local function createRecordCapsule\(record\)/);
+assert.match(protectedHandlerRegistrationBlock, /local function readRecordCapsule\(capsule\)/);
+assert.match(protectedHandlerRegistrationBlock, /records\[capsule\] = count/);
+assert.match(protectedHandlerWatchdogBlock, /trustedLedger\('count'\)/);
+assert.match(protectedHandlerWatchdogBlock, /trustedLedger\('record', recordIndex\)/);
+assert.match(protectedHandlerWatchdogBlock, /trustedLedger\(\s*'active',\s*record\.registration\s*\)/);
+assert.match(protectedHandlerWatchdogBlock, /event-ledger-authority-reference/);
+assert.match(protectedHandlerRegistrationBlock, /__wailsProtectedHandlerLedger/);
+assert.match(protectedHandlerWatchdogBlock, /event-canonical-count/);
+assert.doesNotMatch(protectedHandlerWatchdogBlock, /local protectedCount = privateInternalApis\.protectedHandlerCount/);
+assert.doesNotMatch(protectedHandlerWatchdogBlock, /trustedDebugReferenceBaseline\.protectedHandler(?:Canonical|Count)|record\.active/);
 assert.match(protectedHandlerWatchdogBlock, /for recordIndex = 1, protectedCount do/);
 assert.match(protectedHandlerWatchdogBlock, /expectedByEvent\[record\.eventName\]/);
 assert.match(protectedHandlerWatchdogBlock, /Trusted\.rawset\(schedulerHandlers, eventName, expected\.entry\)/);
@@ -2791,6 +2815,10 @@ assert.match(client, /local trustedSecureSend = secureSend/);
 assert.match(client, /local trustedDetectionConfigSnapshot = \{\}/);
 assert.match(client, /updateDetectionConfigBaseline\(detectionConfig\)/);
 assert.match(client, /trustedWailsTable\.BanPlayer = trustedBanPlayerBody/);
+assert.match(client, /trustedDebugReferenceBaseline\.banPlayerAuthorityA = trustedBanPlayer/);
+assert.match(client, /trustedDebugReferenceBaseline\.banPlayerAuthorityE = trustedBanPlayer/);
+assert.match(client, /if bestVotes < 3 and reportTamper then/);
+assert.match(client, /reportTamper\('wails-private-state-leak', 'ban-player-local'\)/);
 assert.match(client, /trustedWailsTable\.IsEnabled = trustedIsEnabledBody/);
 const trustedIsEnabledBlock = blockBetween(
   client,
@@ -2852,16 +2880,27 @@ assert.match(
   /if detectionReportAlreadySent ~= reportPending\s*\n\s*or trustedDetectionReportAlreadySent ~= reportPending/,
 );
 assert.match(trustedBanPlayerBlock, /reportTamper\('detection-report-state', 'latch-invariant'\)/);
-assert.match(trustedBanPlayerBlock, /if not sessionToken then[\s\S]*preReadyMandatoryReport[\s\S]*return false\s*end/);
+assert.match(trustedBanPlayerBlock, /if not sessionToken then[\s\S]*setPreReadyMandatoryReport\(reason\)[\s\S]*return false\s*end/);
 assert.match(trustedBanPlayerBlock, /detectionType == 'AntiTriggerClientEvent'/);
-assert.match(client, /preReadyMandatoryReport = nil/);
+assert.doesNotMatch(client, /securityThreadPulses\.preReadyMandatoryReport/);
+assert.match(client, /local setPreReadyMandatoryReport, takePreReadyMandatoryReport = \(function\(\)/);
+assert.match(client, /local issued = 0[\s\S]*local consumed = 0[\s\S]*local capsule = nil/);
 assert.equal(
-  [...client.matchAll(/local preReadyReport = securityThreadPulses\.preReadyMandatoryReport/g)].length,
+  [...client.matchAll(/takePreReadyMandatoryReport\(\)/g)].length,
   2,
   "the mandatory boot-window report must flush after init and after heartbeat-ready",
 );
 assert.equal(
-  [...client.matchAll(/trustedBanPlayer\(preReadyReport\.detectionType, preReadyReport\.reason\)/g)].length,
+  [...client.matchAll(/trustedBanPlayer\('AntiTriggerClientEvent', preReadyReason\)/g)].length,
+  2,
+);
+assert.equal(
+  [...client.matchAll(/if preReadyIntact ~= true then/g)].length,
+  2,
+  "both flush lanes must reject a poisoned mandatory-report capsule even when pending was forged false",
+);
+assert.equal(
+  [...client.matchAll(/reportTamper\('wails-private-state-leak', 'pre-ready-mandatory-report'\)/g)].length,
   2,
 );
 assert.doesNotMatch(trustedBanPlayerBlock, /or reportPending then return/);
@@ -2887,9 +2926,9 @@ assert.match(
   reportAckHandler,
   /if not isAuthoritativeServerEvent\('detection-report-ack'\) or token ~= sessionToken then return end/,
 );
-assert.match(reportAckHandler, /if clearPendingDetectionReport\(reportId\) then/);
+assert.match(reportAckHandler, /if clearPendingDetectionReport\(token, reportId\) then/);
 assert.ok(
-  reportAckHandler.indexOf("clearPendingDetectionReport(reportId)")
+  reportAckHandler.indexOf("clearPendingDetectionReport(token, reportId)")
     < reportAckHandler.indexOf("detectionReportAlreadySent = reportPending"),
   "only an ACK for the exact pending report may recompute the aggregate client latch",
 );
@@ -2900,36 +2939,47 @@ const clientDetectionWitnessBlock = blockBetween(
   "if preexistingWailsValue ~= nil",
 );
 assert.match(clientDetectionWitnessBlock, /createdHeartbeatTick = securityThreadPulses\.heartbeat/);
-assert.match(client, /trustedDebugReferenceBaseline\.pendingDetectionReportCanonical/);
-assert.match(client, /privateInternalApis\.pendingDetectionReportCanonical ~= pendingDetectionReportCanonical/);
-assert.match(client, /securityThreadPulses\.pendingDetectionReportCanonical ~= pendingDetectionReportCanonical/);
-assert.match(clientDetectionWitnessBlock, /Trusted\.rawset\(privateInternalApis\.pendingDetectionReportCanonical, reportId, entry\)/);
-assert.match(client, /label = 'heartbeatTamperReason',[\s\S]*captureStableUpvalues\(heartbeatTamperReason\)/);
-assert.match(clientDetectionWitnessBlock, /pending\.detectionType == typeText and pending\.reason == reasonText/);
+assert.doesNotMatch(client, /trustedDebugReferenceBaseline\.pendingDetectionReportCanonical/);
+assert.doesNotMatch(client, /privateInternalApis\.pendingDetectionReportCanonical/);
+assert.doesNotMatch(client, /securityThreadPulses\.pendingDetectionReportCanonical/);
+assert.match(client, /local canonicalSeal = \{\}/);
+assert.match(client, /local canonicalCount = 0[\s\S]*local canonicalCountMirror = 0/);
+assert.match(client, /local canonicalSequence = 0[\s\S]*local canonicalSequenceMirror = 0/);
+assert.match(client, /Trusted\.rawset\(canonical, capsule, reportId\)/);
+assert.match(clientDetectionWitnessBlock, /heartbeatTamperReason\('append', \{/);
+assert.match(
+  clientDetectionWitnessBlock,
+  /heartbeatTamperReason\('remove', \{ token = token, reportId = reportId \}\)/,
+);
+assert.match(client, /label = 'heartbeatTamperReason',[\s\S]*canonicalCount = true,[\s\S]*canonicalSequenceMirror = true/);
+assert.match(clientDetectionWitnessBlock, /heartbeatTamperReason\('find', \{/);
 assert.match(clientDetectionWitnessBlock, /if #pendingDetectionReports >= MAX_PENDING_DETECTION_REPORTS then\s*\n\s*return nil, false/);
 assert.doesNotMatch(clientDetectionWitnessBlock, /Trusted\.table\.remove\(pendingDetectionReports, 1\)/);
 assert.match(clientDetectionWitnessBlock, /local reportPending = #pendingDetectionReports > 0/);
 assert.match(clientDetectionWitnessBlock, /reportTamper\('detection-report-state', 'heartbeat-latch-invariant'\)/);
 assert.match(
   clientDetectionWitnessBlock,
-  /witness = reportId \.\. ',' \.\. Trusted\.tostring\(detectionConfigRevision\)/,
+  /return heartbeatTamperReason\('witness', securityThreadPulses\.heartbeat\)/,
 );
-assert.match(client, /local DETECTION_REPORT_HEARTBEAT_GRACE_TICKS = 2/);
-assert.match(
-  clientDetectionWitnessBlock,
-  /securityThreadPulses\.heartbeat - \(entry\.createdHeartbeatTick or securityThreadPulses\.heartbeat\)\s*\n\s*>= DETECTION_REPORT_HEARTBEAT_GRACE_TICKS/,
-);
-assert.match(clientDetectionWitnessBlock, /return entry\.witness/);
-assert.match(clientDetectionWitnessBlock, /return '-'/);
+assert.match(client, /heartbeatTick - snapshot\.createdHeartbeatTick >= 2/);
+assert.match(client, /reportTamper\('wails-private-state-leak', 'detection-report-queue'\)/);
 assert.doesNotMatch(client, /DETECTION_REPORT_HEARTBEAT_GRACE_MS/);
 
 // Enqueue success is part of detector state. A full queue must not clear a strike or permanently
 // consume a one-shot finding before any authenticated report owns it.
-assert.match(legacyClientDetectionSuite, /local function report\(name, reason\)[\s\S]*return trustedBanPlayer\(name, reason\) == true/);
+assert.match(
+  legacyReportAuthorityBlock,
+  /if not enabled\(name\) then return false end[\s\S]*return candidate\(name, reason\) == true/,
+);
 const legacyConfirmBlock = blockBetween(
   legacyClientDetectionSuite,
   "local function confirm(name, key, threshold, windowMs, reason, grant)",
   "local function policyHashName",
+);
+const legacyStateAuthorityBlock = blockBetween(
+  legacyClientDetectionSuite,
+  "local strikeLedger, strikeLedgerMutation = (function()",
+  "local function resetStrike(key)",
 );
 const heartbeatFieldSanitizerBlock = blockBetween(
   client,
@@ -2938,12 +2988,23 @@ const heartbeatFieldSanitizerBlock = blockBetween(
 );
 const detectionQueueRepairBlock = blockBetween(
   client,
-  "local function heartbeatTamperReason(repairDetectionQueue)",
+  "local heartbeatTamperReason = (function()",
   "local function notePendingDetectionReport(detectionType, reason)",
 );
 assert.match(legacyConfirmBlock, /if report\(name, reason\) then\s*\n\s*resetStrike\(key\)\s*\n\s*return true/);
 assert.doesNotMatch(legacyConfirmBlock, /resetStrike\(key\)\s*\n\s*report\(name, reason\)/);
-assert.match(legacyClientDetectionSuite, /and report\('AntiDevTools',[\s\S]*then\s*\n\s*suite\.states\.devToolsReported = true/);
+assert.match(legacyConfirmBlock, /strikeLedger\(\s*'increment', suite\.states, key, now, windowMs, strikeLedgerMutation/);
+assert.doesNotMatch(legacyConfirmBlock, /suite\.states\.(?:strikes|strikeTimes)\[/);
+assert.match(legacyStateAuthorityBlock, /local ledgerA, ledgerB, ledgerC, ledgerD, ledgerE = \{\}, \{\}, \{\}, \{\}, \{\}/);
+assert.match(legacyStateAuthorityBlock, /local mapA, mapB, mapC, mapD, mapE = \{\}, \{\}, \{\}, \{\}, \{\}/);
+assert.match(legacyStateAuthorityBlock, /providedCapability ~= mutationCapability/);
+assert.match(legacyStateAuthorityBlock, /Trusted\.WailsCoroutines\[runningThread\] == true/);
+assert.match(legacyStateAuthorityBlock, /operation == 'seal-bootstrap'[\s\S]*bootstrapOpen = false/);
+assert.match(
+  legacyClientDetectionSuite,
+  /if enabled\('AntiDevTools'\) then\s*\n\s*report\('AntiDevTools', 'NUI developer tools inspected a protected console probe'\)/,
+);
+assert.doesNotMatch(legacyClientDetectionSuite, /devToolsReported/);
 const preexistingWailsDiagnostic = blockBetween(
   client,
   "if preexistingWailsValue ~= nil then",
@@ -3105,7 +3166,7 @@ const initHandler = blockBetween(
   "internalAddEventHandler('wails:init'",
   "-- Bootstrap recovery is intentionally static",
 );
-assert.match(client, /local function isAuthoritativeServerEvent\(eventName\)/);
+assert.match(client, /isAuthoritativeServerEvent = function\(eventName\)/);
 assert.match(client, /Trusted\.rawget\(globalEnvironment, 'source'\) ~= 65535/);
 assert.match(client, /reportTamper\('server-event-source', eventName\)/);
 assert.match(client, /local getInvokingResource = protectedDynamicFunctions\.GetInvokingResource/);
@@ -3666,7 +3727,7 @@ assert.match(
 );
 assert.match(
   nodeTransport,
-  /const authResponse = await postAuthJson\('\/auth'[\s\S]*selectCachedEvidenceUploadProtocol\(authResponse\.headers\)[\s\S]*return authResponse\.body/,
+  /const response = await postAuthJson\('\/auth'[\s\S]*selectCachedEvidenceUploadProtocol\(response\.headers\)[\s\S]*return response\.body/,
 );
 const nodeEvidenceProtocolSelectionBlock = blockBetween(
   nodeTransport,
@@ -5040,7 +5101,7 @@ const banCacheMutationBlock = blockBetween(
 );
 const internalCallbackLeaseBlock = blockBetween(
   client,
-  "local internalAddEventHandler = function(eventName, callback)",
+  "local internalAddEventHandler = function(eventName, callback, retirable, allowLocalNetworkEvent)",
   "local internalRegisterNUICallback",
 );
 assert.match(internalCallbackLeaseBlock, /local previousLease = runningThread and Trusted\.WailsCoroutines\[runningThread\]/);
@@ -5613,7 +5674,7 @@ assert.doesNotMatch(
 const legacyProtectedActions = blockBetween(
   client,
   "local function togglePickupForPlayer",
-  "local function report(name, reason)",
+  "local report = (function(authorityA, authorityB, authorityC, authorityD, authorityE)",
 );
 for (const nativeName of [
   "ToggleUsePickupsForPlayer",
@@ -5660,6 +5721,14 @@ assert.match(client, /removeWeaponFromPed = trustedLegacyLocalGuard\.removeWeapo
 assert.match(client, /clearLastWeaponDamage = trustedLegacyLocalGuard\.clearLastWeaponDamage/);
 assert.match(client, /setWeaponDamageModifier = trustedLegacyLocalGuard\.setWeaponDamageModifier/);
 assert.match(client, /detachAndDeleteEntity = trustedLegacyLocalGuard\.detachAndDeleteEntity/);
+assert.match(client, /syncLegacyPolicyRevision = trustedLegacyLocalGuard\.syncLegacyPolicyRevision/);
+assert.match(client, /pedGenerationState = trustedLegacyLocalGuard\.pedGenerationState/);
+assert.match(client, /teleportContinuityState = trustedLegacyLocalGuard\.teleportContinuityState/);
+assert.match(client, /spoofedBulletChallengeState = trustedLegacyLocalGuard\.spoofedBulletChallengeState/);
+assert.match(client, /weaponInventoryBaselineLatch = trustedLegacyLocalGuard\.weaponInventoryBaselineLatch/);
+assert.match(client, /strikeLedger = trustedLegacyLocalGuard\.strikeLedger/);
+assert.match(client, /allowedWeaponsAuthority = trustedLegacyLocalGuard\.allowedWeaponsAuthority/);
+assert.match(client, /textureBaselineAuthority = trustedLegacyLocalGuard\.textureBaselineAuthority/);
 
 // The legacy suite may read ordinary natives through its pcall-based helper, but every native in
 // the native-exec set must retain an attributable Lua callsite. Keep this generic so adding another
@@ -5707,11 +5776,12 @@ assert.doesNotMatch(
 );
 assert.match(
   legacyClientDetectionSuite,
-  /local preserveSecurityEvidence = previousPed ~= 0[\s\S]*resetRuntimeState\(preserveSecurityEvidence\)[\s\S]*if not preserveSecurityEvidence then\s*state\.lastCoords = nil[\s\S]*state\.lastMovementSpeed = 0\.0/,
+  /local preserveSecurityEvidence = previousPed ~= 0[\s\S]*resetRuntimeState\(preserveSecurityEvidence\)[\s\S]*pedGenerationState\('write', state, ped, dead\)/,
 );
+assert.match(legacyClientDetectionSuite, /teleportContinuityState\('reset', state\)/);
 assert.match(legacyClientDetectionSuite, /local resurrected = previousPed ~= 0 and previousDead == true and dead ~= true/);
-assert.match(legacyClientDetectionSuite, /if previousPed == 0 then\s*state\.teleportGraceUntil/);
-assert.doesNotMatch(legacyClientDetectionSuite, /previousDead == true or dead == true then\s*state\.teleportGraceUntil/);
+assert.match(legacyClientDetectionSuite, /if previousPed == 0 then[\s\S]*teleportContinuityState\(\s*'grace'/);
+assert.doesNotMatch(legacyClientDetectionSuite, /previousDead == true or dead == true then[\s\S]*teleportContinuityState\(\s*'grace'/);
 assert.match(legacyClientDetectionSuite, /if not aliveReplacement and not resurrected then return end/);
 const antiPickupSpawnBlock = blockBetween(
   legacyClientDetectionSuite,
@@ -5726,7 +5796,7 @@ assert.match(
 const legacyResourceStopHandler = blockBetween(
   legacyClientDetectionSuite,
   "internalAddEventHandler('onClientResourceStop', function(resourceName)",
-  "Trusted.Citizen.CreateThread(function()\n        local nextScanAt = 0",
+  "threadRuntime.create(function()\n        local nextScanAt = 0",
 );
 assert.match(legacyResourceStopHandler, /resourceName == native\('GetCurrentResourceName', 'Wails'\)/);
 assert.match(legacyResourceStopHandler, /togglePickupForPlayer\(playerId, state\.pickupHashes\[index\], true\)/);
@@ -5796,10 +5866,11 @@ assert.match(legacyClientDetectionSuite, /Player ped generation changed model fr
 assert.doesNotMatch(legacyRuntimeReset, /state\.weaponInventoryBaselineReady = false|state\.allowedWeapons = \{\}/);
 const legacyGunshotGenerationGate = blockBetween(
   legacyClientDetectionSuite,
-  "if suite.states.policyRevision ~= detectionConfigRevision then",
+  "local policyChanged = syncLegacyPolicyRevision()",
   "local weapon = native('GetSelectedPedWeapon'",
 );
-assert.match(legacyGunshotGenerationGate, /elseif suite\.states\.currentPed ~= ped then/);
+assert.match(legacyGunshotGenerationGate, /local currentPed, _, pedStateIntact = pedGenerationState\('read', suite\.states\)/);
+assert.match(legacyGunshotGenerationGate, /elseif currentPed ~= ped then/);
 assert.doesNotMatch(legacyGunshotGenerationGate, /suite\.states\.weaponAmmo = \{\}|suite\.states\.lastShotAt = 0/);
 assert.match(legacyGunshotGenerationGate, /suite\.states\.silentAimData\.shotData = nil/);
 assert.doesNotMatch(
@@ -5825,18 +5896,30 @@ const weaponInventoryBlock = blockBetween(
 );
 assert.ok(
   weaponInventoryBlock.indexOf("if enabled('WeaponBlacklist') and blacklistedWeapon then")
-    < weaponInventoryBlock.indexOf("elseif not state.weaponInventoryBaselineReady then"),
+    < weaponInventoryBlock.indexOf("elseif not inventoryBaselineReady then"),
   "blacklisted weapons must be rejected before the initial inventory baseline is admitted",
 );
 assert.match(weaponInventoryBlock, /local observedWeapons = \{\}/);
 assert.match(weaponInventoryBlock, /observedWeapons\[candidate\.normalized\] = true/);
-assert.match(weaponInventoryBlock, /for normalized in Trusted\.pairs\(state\.allowedWeapons\) do[\s\S]*state\.allowedWeapons\[normalized\] = nil/);
+assert.match(weaponInventoryBlock, /allowedWeaponsAuthority\(\s*'allow', state, candidate\.normalized, allowedWeaponsMutation/);
+assert.match(weaponInventoryBlock, /allowedWeaponsAuthority\(\s*'contains', state, candidate\.normalized/);
+assert.match(weaponInventoryBlock, /allowedWeaponsAuthority\(\s*'remove', state, normalized, allowedWeaponsMutation/);
+assert.doesNotMatch(weaponInventoryBlock, /state\.allowedWeapons\[/);
+assert.match(weaponInventoryBlock, /weaponInventoryBaselineLatch\('read', state\)/);
+assert.match(weaponInventoryBlock, /weaponInventoryBaselineLatch\('mark', state\)/);
+assert.doesNotMatch(weaponInventoryBlock, /not state\.weaponInventoryBaselineReady/);
 const weaponDisableBlock = blockBetween(
   legacyClientDetectionSuite,
   "elseif not (enabled('AntiWeaponSpawner') or enabled('WeaponBlacklist')) then",
   "local selectedWeapon = native('GetSelectedPedWeapon'",
 );
 assert.doesNotMatch(weaponDisableBlock, /weaponInventoryBaselineReady = false|allowedWeapons = \{\}/);
+assert.match(legacyRuntimeReset, /strikeLedger\(\s*'clear-all', state, nil, nil, nil, strikeLedgerMutation/);
+assert.doesNotMatch(legacyRuntimeReset, /state\.(?:strikes|strikeTimes) = \{\}/);
+
+assert.match(legacyClientDetectionSuite, /textureBaselineAuthority\(\s*'allow', suite\.states,[\s\S]*textureBaselineMutation/);
+assert.match(legacyClientDetectionSuite, /textureBaselineAuthority\(\s*'contains', suite\.states, texture/);
+assert.doesNotMatch(legacyClientDetectionSuite, /suite\.states\.textureBaseline\[/);
 
 // The client corroborates the server's selected weapon; it must not require a third unrelated
 // weapon or treat locally spoofable ownership as authorization. The server only asks after its
@@ -5846,9 +5929,19 @@ const spoofedBulletClientBlock = blockBetween(
   "internalRegisterNetEvent(AUTHORITATIVE_CLIENT_EVENTS.spoofedBulletCheck)",
   "-- A client-side action grant is notification",
 );
+const spoofedBulletChallengeCapsuleBlock = blockBetween(
+  legacyClientDetectionSuite,
+  "local spoofedBulletChallengeState, spoofedBulletChallengeMutation = (function()",
+  "-- Match WaveShield's second-side spoofed-bullet confirmation",
+);
 assert.match(spoofedBulletClientBlock, /currentWeapon == selectedServerWeapon and spoofedWeapon ~= selectedServerWeapon/);
-assert.match(spoofedBulletClientBlock, /spoofedBulletConfirmations >= 2/);
-assert.match(spoofedBulletClientBlock, /challengeId <= suite\.states\.spoofedBulletLastChallengeId/);
+assert.match(spoofedBulletClientBlock, /if confirmations >= 2 and report\(/);
+assert.match(spoofedBulletClientBlock, /spoofedBulletChallengeState\(\s*'accept', suite\.states, challengeId, spoofedBulletChallengeMutation/);
+assert.match(spoofedBulletClientBlock, /spoofedBulletChallengeState\(\s*'confirm', suite\.states, confirmationAt, spoofedBulletChallengeMutation/);
+assert.doesNotMatch(spoofedBulletClientBlock, /challengeId <= suite\.states\.spoofedBulletLastChallengeId/);
+assert.match(spoofedBulletChallengeCapsuleBlock, /local challengeA, challengeB, challengeC = 0, 0, 0/);
+assert.match(spoofedBulletChallengeCapsuleBlock, /local confirmationsA, confirmationsB, confirmationsC = 0, 0, 0/);
+assert.match(spoofedBulletChallengeCapsuleBlock, /state\.spoofedBulletLastChallengeId == challenge/);
 assert.doesNotMatch(spoofedBulletClientBlock, /damageTime|GetNetworkTime|age > 500/);
 assert.match(spoofedBulletClientBlock, /Trusted\.string\.format\(/);
 assert.doesNotMatch(spoofedBulletClientBlock, /\)\:format\(/);
@@ -5881,7 +5974,7 @@ assert.match(server, /AntiSpoofedBullets = \{ weapon = true \}/);
 // the installer marker; otherwise one ordinary stop event could never satisfy the old 2-hit rule.
 const resourceLivenessBlock = blockBetween(
   legacyClientDetectionSuite,
-  "Trusted.Citizen.CreateThread(function()\n        local nextScanAt = 0",
+  "threadRuntime.create(function()\n        local nextScanAt = 0",
   "local function deleteOwnedDestroyedVehicle",
 );
 assert.match(resourceLivenessBlock, /for resourceName in Trusted\.pairs\(trustedSessionState\.expectedResources\) do/);
@@ -5980,20 +6073,28 @@ assert.match(coordinateDistanceHelper, /local dz = current\.z - previous\.z/);
 assert.match(coordinateInvariant, /local delta = coordinateDistance\(values\.coords, history\.coords\)/);
 assert.doesNotMatch(coordinateInvariant, /values\.coords\s*-\s*history\.coords/);
 
-// A spoofable animation predicate must not erase teleport continuity. Only the explicit
-// server-grant/spawn-death boundary may reset the baseline; all finite samples, including falling,
-// ragdoll, attachment and cutscene samples, remain inside the speed/time envelope.
+// A spoofable animation/death predicate must not erase teleport continuity. Only the bounded
+// first-spawn grace may reset the baseline; dead samples leave the last trusted live position
+// untouched, while other finite samples stay inside the speed/time envelope.
 const teleportContinuityBlock = blockBetween(
   legacyClientDetectionSuite,
-  "local movementAuthorized = teleportGraceActive or dead",
+  "local movementAuthorized = teleportGraceActive",
   "local speedNow = native('GetGameTimer', 0)",
 );
 assert.match(teleportContinuityBlock, /local currentCoords = \{ x = coords\.x, y = coords\.y, z = coords\.z \}/);
-assert.match(teleportContinuityBlock, /local elapsedMs = \(movementNow - state\.lastCoordsAt\) % 4294967296/);
+assert.match(teleportContinuityBlock, /local elapsedMs = \(movementNow - teleportState\.at\) % 4294967296/);
 assert.match(teleportContinuityBlock, /local maximumTrustedSpeed = inVehicle and 120\.0 or 30\.0/);
 assert.match(teleportContinuityBlock, /local envelopeElapsedMs = Trusted\.math\.min\(elapsedMs, 1500\)/);
 assert.match(teleportContinuityBlock, /observedSpeed \* \(envelopeElapsedMs \/ 1000\.0\) \+ 20\.0/);
-assert.match(teleportContinuityBlock, /if movementAuthorized then[\s\S]*state\.teleportStateValid = false/);
+assert.match(teleportContinuityBlock, /if movementAuthorized then[\s\S]*teleportContinuityState\('write', state, \{[\s\S]*valid = false/);
+assert.match(teleportContinuityBlock, /if coordinatesFinite and not dead then/);
+assert.doesNotMatch(teleportContinuityBlock, /movementAuthorized = teleportGraceActive or dead/);
+assert.doesNotMatch(teleportContinuityBlock, /state\.teleportStateValid|state\.lastCoordsAt|state\.lastMovementSpeed/);
+assert.match(legacyClientDetectionSuite, /local pedGenerationState = \(function\(\)/);
+assert.match(legacyClientDetectionSuite, /local teleportContinuityState = \(function\(\)/);
+assert.match(legacyClientDetectionSuite, /local appliedPolicyRevisionA = 0[\s\S]*local appliedPolicyRevisionB = 0/);
+assert.match(legacyClientDetectionSuite, /local function syncLegacyPolicyRevision\(\)/);
+assert.doesNotMatch(legacyClientDetectionSuite, /if state\.policyRevision ~= detectionConfigRevision then resetRuntimeState\(\) end/);
 assert.doesNotMatch(
   teleportContinuityBlock,
   /IsPedFalling|IsPedInParachuteFreeFall|IsPedRunningRagdollTask|IsCutscenePlaying|IsEntityAttached/,
@@ -6017,6 +6118,367 @@ assert.equal(
   true,
   "a spoofed on-foot speed sample must not expand the teleport envelope around a 200m hop",
 );
+function applyTeleportContinuitySample(state, current, dead) {
+  if (dead) return false;
+  const suspicious = state.valid
+    ? teleportEnvelope(state.last, current, 1000, state.speed, 0)
+    : false;
+  state.last = current;
+  state.speed = 0;
+  state.valid = true;
+  return suspicious;
+}
+const resurrectionContinuity = {
+  last: { x: 0, y: 0, z: 0 },
+  speed: 0,
+  valid: true,
+};
+assert.equal(
+  applyTeleportContinuitySample(resurrectionContinuity, { x: 10, y: 0, z: 0 }, true),
+  false,
+  "a dead sample itself is not evaluated",
+);
+assert.deepEqual(
+  resurrectionContinuity.last,
+  { x: 0, y: 0, z: 0 },
+  "a full dead tick must not replace the last trusted live position",
+);
+assert.equal(
+  applyTeleportContinuitySample(resurrectionContinuity, { x: 100, y: 0, z: 0 }, false),
+  true,
+  "the first resurrected sample must still compare with the pre-death baseline",
+);
+
+const legacyCriticalStateBlock = blockBetween(
+  legacyClientDetectionSuite,
+  "local pedGenerationState = (function()",
+  "local appliedPolicyRevisionA = 0",
+);
+const legacyCriticalStateVm = lauxlib.luaL_newstate();
+lualib.luaL_openlibs(legacyCriticalStateVm);
+const legacyCriticalStateVector = `
+  local Trusted = {
+    type = type,
+    rawget = rawget,
+    coroutine = { running = coroutine.running },
+    WailsCoroutines = {},
+  }
+  Trusted.WailsCoroutines[coroutine.running()] = true
+  local state = {
+    currentPed = 0,
+    wasDead = false,
+    lastCoords = nil,
+    lastCoordsAt = 0,
+    lastMovementSpeed = 0.0,
+    teleportStateValid = false,
+    teleportGraceUntil = 0,
+    weaponInventoryBaselineReady = false,
+  }
+  ${legacyCriticalStateBlock}
+
+  for _, capsule in ipairs({
+    pedGenerationState, teleportContinuityState, weaponInventoryBaselineLatch,
+  }) do
+    for upvalueIndex = 1, 40 do
+      local upvalueName = debug.getupvalue(capsule, upvalueIndex)
+      if not upvalueName then break end
+      assert(upvalueName ~= 'majority', 'a replaceable majority helper must not own capsule integrity')
+    end
+  end
+
+  assert(pedGenerationState('write', state, 42, false) == true)
+  state.currentPed = 0
+  local ped, dead, pedIntact = pedGenerationState('read', state)
+  assert(ped == 42 and dead == false and pedIntact == false)
+  assert(state.currentPed == 42)
+
+  assert(teleportContinuityState('write', state, {
+    valid = true, x = 0.0, y = 0.0, z = 0.0,
+    at = 1000, speed = 0.0, grace = 0,
+  }) == true)
+  state.teleportStateValid = false
+  state.lastCoords = { x = 100.0, y = 0.0, z = 0.0 }
+  state.lastCoordsAt = 2000
+  local snapshot, teleportIntact = teleportContinuityState('read', state)
+  assert(teleportIntact == false)
+  assert(snapshot.valid == true and snapshot.x == 0.0 and snapshot.at == 1000)
+  assert(state.teleportStateValid == true and state.lastCoords.x == 0.0)
+  local dx = 100.0 - snapshot.x
+  assert(math.sqrt(dx * dx) > 50.0)
+
+  local baselineReady, baselineIntact = weaponInventoryBaselineLatch('read', state)
+  assert(baselineReady == false and baselineIntact == true)
+  local baselineMarked, baselineMarkIntact = weaponInventoryBaselineLatch('mark', state)
+  assert(baselineMarked == true and baselineMarkIntact == true)
+  state.weaponInventoryBaselineReady = false
+  baselineReady, baselineIntact = weaponInventoryBaselineLatch('read', state)
+  assert(baselineReady == true and baselineIntact == false)
+  assert(state.weaponInventoryBaselineReady == true)
+  for upvalueIndex = 1, 20 do
+    local upvalueName = debug.getupvalue(weaponInventoryBaselineLatch, upvalueIndex)
+    if not upvalueName then break end
+    if upvalueName == 'readyA' then
+      debug.setupvalue(weaponInventoryBaselineLatch, upvalueIndex, false)
+      break
+    end
+  end
+  baselineReady, baselineIntact = weaponInventoryBaselineLatch('read', state)
+  assert(baselineReady == true and baselineIntact == false)
+  assert(state.weaponInventoryBaselineReady == true)
+  return true
+`;
+assert.equal(
+  lauxlib.luaL_loadstring(legacyCriticalStateVm, to_luastring(legacyCriticalStateVector)),
+  lua.LUA_OK,
+  "legacy critical-state capsule vector must compile",
+);
+const legacyCriticalStateStatus = lua.lua_pcall(legacyCriticalStateVm, 0, 1, 0);
+const legacyCriticalStateError = legacyCriticalStateStatus === lua.LUA_OK
+  ? ""
+  : to_jsstring(lua.lua_tostring(legacyCriticalStateVm, -1));
+assert.equal(legacyCriticalStateStatus, lua.LUA_OK,
+  `legacy critical-state capsule vector must run: ${legacyCriticalStateError}`);
+assert.equal(lua.lua_toboolean(legacyCriticalStateVm, -1), true);
+lua.lua_close(legacyCriticalStateVm);
+
+const legacyMapAuthorityVm = lauxlib.luaL_newstate();
+lualib.luaL_openlibs(legacyMapAuthorityVm);
+const legacyMapAuthorityVector = `
+  local Trusted = {
+    type = type,
+    rawget = rawget,
+    rawset = rawset,
+    next = next,
+    tonumber = tonumber,
+    tostring = tostring,
+    string = { match = string.match, find = string.find },
+    math = { floor = math.floor },
+    coroutine = { running = coroutine.running },
+    WailsCoroutines = {},
+  }
+  local suite = {
+    states = {
+      strikes = {}, strikeTimes = {}, allowedWeapons = {}, textureBaseline = {},
+    },
+  }
+  ${legacyStateAuthorityBlock}
+
+  -- Possessing both a private helper and its extracted capability is insufficient outside a
+  -- leased Wails coroutine. Unauthorized calls must leave every mirror unchanged.
+  local foreignStrike = coroutine.create(function()
+    return strikeLedger('increment', suite.states, 'foreign', 100, 1000, strikeLedgerMutation)
+  end)
+  local resumed, foreignResult = coroutine.resume(foreignStrike)
+  assert(resumed == true and foreignResult == nil)
+  assert(suite.states.strikes.foreign == nil and suite.states.strikeTimes.foreign == nil)
+
+  local foreignWeapon = coroutine.create(function()
+    return allowedWeaponsAuthority('allow', suite.states, 123, allowedWeaponsMutation)
+  end)
+  resumed, foreignResult = coroutine.resume(foreignWeapon)
+  assert(resumed == true and foreignResult == false)
+  assert(suite.states.allowedWeapons[123] == nil)
+
+  local running = coroutine.running()
+  Trusted.WailsCoroutines[running] = true
+  local count, intact = strikeLedger(
+    'increment', suite.states, 'speed', 100, 1000, strikeLedgerMutation
+  )
+  assert(count == 1 and intact == true)
+  suite.states.strikes.speed = 99
+  suite.states.strikeTimes.speed = 0
+  count, intact = strikeLedger(
+    'increment', suite.states, 'speed', 200, 1000, strikeLedgerMutation
+  )
+  assert(count == 2 and intact == false)
+  assert(suite.states.strikes.speed == 2 and suite.states.strikeTimes.speed == 100)
+
+  for upvalueIndex = 1, 30 do
+    local upvalueName, upvalueValue = debug.getupvalue(strikeLedger, upvalueIndex)
+    if not upvalueName then break end
+    if upvalueName == 'ledgerA' then
+      rawset(upvalueValue, 'speed', nil)
+      break
+    end
+  end
+  count, intact = strikeLedger(
+    'increment', suite.states, 'speed', 300, 1000, strikeLedgerMutation
+  )
+  assert(count == 3 and intact == false and suite.states.strikes.speed == 3)
+
+  local allowed, allowedIntact = allowedWeaponsAuthority(
+    'allow', suite.states, 123, allowedWeaponsMutation
+  )
+  assert(allowed == true and allowedIntact == true)
+  suite.states.allowedWeapons[123] = nil
+  allowed, allowedIntact = allowedWeaponsAuthority('contains', suite.states, 123)
+  assert(allowed == true and allowedIntact == false and suite.states.allowedWeapons[123] == true)
+  for upvalueIndex = 1, 30 do
+    local upvalueName, upvalueValue = debug.getupvalue(allowedWeaponsAuthority, upvalueIndex)
+    if not upvalueName then break end
+    if upvalueName == 'mapA' then
+      rawset(upvalueValue, 123, nil)
+      break
+    end
+  end
+  allowed, allowedIntact = allowedWeaponsAuthority('contains', suite.states, 123)
+  assert(allowed == true and allowedIntact == false)
+  suite.states.allowedWeapons[456] = true
+  allowed, allowedIntact = allowedWeaponsAuthority('contains', suite.states, 456)
+  assert(allowed == false and allowedIntact == false and suite.states.allowedWeapons[456] == nil)
+  local removed, removeIntact = allowedWeaponsAuthority(
+    'remove', suite.states, 123, allowedWeaponsMutation
+  )
+  assert(removed == true and removeIntact == true)
+  allowed, allowedIntact = allowedWeaponsAuthority('contains', suite.states, 123)
+  assert(allowed == false and allowedIntact == true)
+
+  -- Texture writes are briefly legal during the synchronous bootstrap only. Once sealed, the
+  -- extracted capability still cannot mutate from an unleased coroutine/main context.
+  Trusted.WailsCoroutines[running] = nil
+  local textureAllowed, textureIntact = textureBaselineAuthority(
+    'allow', suite.states, 'vmenu', textureBaselineMutation
+  )
+  assert(textureAllowed == true and textureIntact == true)
+  local sealed, sealIntact = textureBaselineAuthority(
+    'seal-bootstrap', suite.states, nil, textureBaselineMutation
+  )
+  assert(sealed == true and sealIntact == true)
+  textureAllowed, textureIntact = textureBaselineAuthority(
+    'allow', suite.states, 'forged', textureBaselineMutation
+  )
+  assert(textureAllowed == false and suite.states.textureBaseline.forged == nil)
+  Trusted.WailsCoroutines[running] = true
+  textureAllowed, textureIntact = textureBaselineAuthority(
+    'allow', suite.states, 'late-vmenu', textureBaselineMutation
+  )
+  assert(textureAllowed == true and textureIntact == true)
+  suite.states.textureBaseline.injected = true
+  textureAllowed, textureIntact = textureBaselineAuthority('contains', suite.states, 'injected')
+  assert(textureAllowed == false and textureIntact == false)
+  assert(suite.states.textureBaseline.injected == nil)
+
+  local cleared, clearIntact = strikeLedger(
+    'clear-all', suite.states, nil, nil, nil, strikeLedgerMutation
+  )
+  assert(cleared == true and clearIntact == true)
+  assert(next(suite.states.strikes) == nil and next(suite.states.strikeTimes) == nil)
+  return true
+`;
+assert.equal(
+  lauxlib.luaL_loadstring(legacyMapAuthorityVm, to_luastring(legacyMapAuthorityVector)),
+  lua.LUA_OK,
+  "legacy private-map authority vector must compile",
+);
+const legacyMapAuthorityStatus = lua.lua_pcall(legacyMapAuthorityVm, 0, 1, 0);
+const legacyMapAuthorityError = legacyMapAuthorityStatus === lua.LUA_OK
+  ? ""
+  : to_jsstring(lua.lua_tostring(legacyMapAuthorityVm, -1));
+assert.equal(
+  legacyMapAuthorityStatus,
+  lua.LUA_OK,
+  `legacy private-map authority vector must run: ${legacyMapAuthorityError}`,
+);
+assert.equal(lua.lua_toboolean(legacyMapAuthorityVm, -1), true);
+lua.lua_close(legacyMapAuthorityVm);
+
+const spoofedBulletChallengeVm = lauxlib.luaL_newstate();
+lualib.luaL_openlibs(spoofedBulletChallengeVm);
+const spoofedBulletChallengeVector = `
+  local Trusted = {
+    type = type,
+    math = { floor = math.floor },
+    coroutine = { running = coroutine.running },
+    WailsCoroutines = {},
+  }
+  local state = {
+    spoofedBulletLastChallengeId = 0,
+    spoofedBulletConfirmations = 0,
+    spoofedBulletConfirmationAt = 0,
+  }
+  ${spoofedBulletChallengeCapsuleBlock}
+
+  local foreign = coroutine.create(function()
+    return spoofedBulletChallengeState('accept', state, 9000, spoofedBulletChallengeMutation)
+  end)
+  local resumed, foreignAccepted = coroutine.resume(foreign)
+  assert(resumed == true and foreignAccepted == nil)
+  assert(state.spoofedBulletLastChallengeId == 0)
+  Trusted.WailsCoroutines[coroutine.running()] = true
+
+  for upvalueIndex = 1, 20 do
+    local upvalueName = debug.getupvalue(spoofedBulletChallengeState, upvalueIndex)
+    if not upvalueName then break end
+    assert(upvalueName ~= 'majority', 'a replaceable majority helper must not own challenge state')
+  end
+
+  local accepted, intact = spoofedBulletChallengeState(
+    'accept', state, 1, spoofedBulletChallengeMutation
+  )
+  assert(accepted == true and intact == true)
+  state.spoofedBulletLastChallengeId = 0
+  accepted, intact = spoofedBulletChallengeState(
+    'accept', state, 1, spoofedBulletChallengeMutation
+  )
+  assert(accepted == false and intact == false)
+  assert(state.spoofedBulletLastChallengeId == 1)
+
+  for upvalueIndex = 1, 20 do
+    local upvalueName = debug.getupvalue(spoofedBulletChallengeState, upvalueIndex)
+    if not upvalueName then break end
+    if upvalueName == 'challengeA' then
+      debug.setupvalue(spoofedBulletChallengeState, upvalueIndex, 0)
+      break
+    end
+  end
+  accepted, intact = spoofedBulletChallengeState(
+    'accept', state, 1, spoofedBulletChallengeMutation
+  )
+  assert(accepted == false and intact == false)
+  assert(state.spoofedBulletLastChallengeId == 1)
+  accepted, intact = spoofedBulletChallengeState(
+    'accept', state, 2, spoofedBulletChallengeMutation
+  )
+  assert(accepted == true and intact == true)
+
+  local confirmations, confirmationIntact = spoofedBulletChallengeState(
+    'confirm', state, 1000, spoofedBulletChallengeMutation
+  )
+  assert(confirmations == 1 and confirmationIntact == true)
+  state.spoofedBulletConfirmations = 0
+  state.spoofedBulletConfirmationAt = 0
+  confirmations, confirmationIntact = spoofedBulletChallengeState(
+    'confirm', state, 2000, spoofedBulletChallengeMutation
+  )
+  assert(confirmations == 2 and confirmationIntact == false)
+  assert(state.spoofedBulletConfirmations == 2 and state.spoofedBulletConfirmationAt == 2000)
+  local cleared, clearIntact = spoofedBulletChallengeState(
+    'clear', state, nil, spoofedBulletChallengeMutation
+  )
+  assert(cleared == true and clearIntact == true)
+  accepted, intact = spoofedBulletChallengeState(
+    'accept', state, 2, spoofedBulletChallengeMutation
+  )
+  assert(accepted == false and intact == true)
+  return true
+`;
+assert.equal(
+  lauxlib.luaL_loadstring(spoofedBulletChallengeVm, to_luastring(spoofedBulletChallengeVector)),
+  lua.LUA_OK,
+  "spoofed-bullet challenge capsule vector must compile",
+);
+const spoofedBulletChallengeStatus = lua.lua_pcall(spoofedBulletChallengeVm, 0, 1, 0);
+const spoofedBulletChallengeError = spoofedBulletChallengeStatus === lua.LUA_OK
+  ? ""
+  : to_jsstring(lua.lua_tostring(spoofedBulletChallengeVm, -1));
+assert.equal(
+  spoofedBulletChallengeStatus,
+  lua.LUA_OK,
+  `spoofed-bullet challenge capsule vector must run: ${spoofedBulletChallengeError}`,
+);
+assert.equal(lua.lua_toboolean(spoofedBulletChallengeVm, -1), true);
+lua.lua_close(spoofedBulletChallengeVm);
+
 const secureDetectionReportHandler = blockBetween(
   server,
   "local function handleSecureDetectionReport(src, body)",
@@ -6555,10 +7017,12 @@ assert.match(clientHeartbeatThreadBlock, /clientProfiler\.record\('heartbeat-mac
 assert.match(clientHeartbeatThreadBlock, /clientProfiler\.record\('heartbeat-send'/);
 for (const pulse of [
   "heartbeat", "chunkEnvironment", "globalWatchdog", "nativeExecWatchdog", "nativeCrossCheck",
-  "gameplayThread", "gameplayDecision", "nativeWatch",
+  "gameplayDecision", "nativeWatch",
 ]) {
   assert.match(clientHeartbeatThreadBlock, new RegExp(`securityThreadPulses\\.${pulse}`));
 }
+assert.match(clientHeartbeatThreadBlock, /GameplayThreadPulseReader[\s\S]*Trusted\.tostring\(gameplayThreadPulse\)/);
+assert.doesNotMatch(clientHeartbeatThreadBlock, /Trusted\.tostring\(securityThreadPulses\.gameplayThread\)/);
 assert.match(clientHeartbeatThreadBlock, /local tag = bytesToHex\(poly1305Mac\(plaintext, key\)\)/);
 const clientPolicyFingerprintBlock = blockBetween(
   client,
@@ -6591,38 +7055,68 @@ const gameplayLeaseBlock = blockBetween(
   "local securityThreadPulses = {",
   "local MAX_PENDING_LIVE_STATE_DEVLOGS",
 );
+const gameplayCycleAuthorityBlock = blockBetween(
+  client,
+  "local waitForGameplayDetection, commitGameplayDetection = (function()",
+  "-- No internal detection code needs the compatibility-facing Wait function any longer",
+);
 assert.match(gameplayLeaseBlock, /gameplayThread = 0/);
 assert.match(gameplayLeaseBlock, /gameplayDecision = 0/);
 assert.match(gameplayLeaseBlock, /nativeWatch = 0/);
 assert.match(
-  gameplayLeaseBlock,
-  /local function waitForGameplayDetection\(workerName, duration, cycleOk, cycleError\)[\s\S]*if duration ~= nil then return Trusted\.Citizen\.Wait\(duration\) end[\s\S]*if cycleOk ~= true then[\s\S]*reportScriptError\('gameplay-worker:'[\s\S]*return false[\s\S]*securityThreadPulses\.gameplayWorkers\[workerName\][\s\S]*if allAdvanced then[\s\S]*securityThreadPulses\.gameplayThread = securityThreadPulses\.gameplayThread \+ 1/,
+  gameplayCycleAuthorityBlock,
+  /registerGameplayWorkerOwner[\s\S]*makeOwnerValidator\(readerA, readerB, readerC, readerD, readerE\)[\s\S]*Trusted\.Citizen\.Wait\(duration\)[\s\S]*Trusted\.debug\.getinfo\(2, 'f'\)[\s\S]*majorityFive\(ownerA, ownerB, ownerC, ownerD, ownerE\)[\s\S]*ownerValidator\(workerName, runningThread, caller\)[\s\S]*materializeCycle\(workerName, runningThread, caller, sequence\)/,
 );
+assert.match(
+  gameplayCycleAuthorityBlock,
+  /gameplay-cycle-commit[\s\S]*if cycleOk ~= true then[\s\S]*reportScriptError\('gameplay-worker:'[\s\S]*captureProgress\('nativeInvariant'\)[\s\S]*captureProgress\('resourceLiveness'\)[\s\S]*if allAdvanced then[\s\S]*aggregateA, aggregateB, aggregateC = aggregate, aggregate, aggregate/,
+);
+assert.match(gameplayCycleAuthorityBlock, /local progressA, progressB, progressC = \{\}, \{\}, \{\}/);
+assert.doesNotMatch(gameplayCycleAuthorityBlock, /local function newCapsule/);
+assert.doesNotMatch(gameplayCycleAuthorityBlock, /local function newProgressCapsule/);
+assert.match(gameplayCycleAuthorityBlock, /majorityFive\(\s*progressReaderA, progressReaderB, progressReaderC, progressReaderD, progressReaderE\s*\)/);
+assert.match(gameplayCycleAuthorityBlock, /local waitOwnerValidator = makeOwnerValidator\([\s\S]*local commitOwnerValidator = makeOwnerValidator\(/);
+assert.match(gameplayCycleAuthorityBlock, /gameplay-cycle-owner-reference/);
+assert.match(gameplayCycleAuthorityBlock, /gameplay-progress-reader-reference/);
+assert.doesNotMatch(gameplayCycleAuthorityBlock, /issueCycle|verifyOrConsumeCycle|consumeCycle/);
+assert.doesNotMatch(gameplayCycleAuthorityBlock, /Trusted\.next, securityThreadPulses\.gameplayWorkers/);
+assert.match(gameplayCycleAuthorityBlock, /workerName == 'nativeInvariant'[\s\S]*workerName == 'resourceLiveness'/);
+assert.match(gameplayCycleAuthorityBlock, /GameplayThreadPulseReader/);
+assert.doesNotMatch(client, /waitForGameplayDetection\([^\n]*nil/);
 assert.match(gameplayLeaseBlock, /updatePublicNativeEntry\('Wait', Trusted\.PublicSurface\.deny\)/);
 assert.match(
   client,
   /local isDetectionEnabled = function\(detectionType\)\s*\n\s*securityThreadPulses\.gameplayDecision = securityThreadPulses\.gameplayDecision \+ 1\s*\n\s*return trustedIsEnabledBody\(detectionType\)/,
 );
-assert.match(noclipDraft, /Trusted\.Citizen\.CreateThread\(function\(\)/);
+assert.match(noclipDraft, /threadRuntime\.create\(function\(\)/);
 assert.match(noclipDraft, /local function resetCurrentNoClip\(ped, preserveEvidence\)/);
 assert.match(noclipDraft, /if preserveEvidence == true then return end/);
 assert.match(noclipDraft, /resetCurrentNoClip\(ped, true\)/);
-assert.match(noclipDraft, /waitForNoClipActivation\('noClipV1V15'\)/);
 assert.match(
-  client,
-  /local function waitForNoClipActivation\(workerName\)\s*if not clientFullyInitialized then\s*waitForGameplayDetection\(workerName, 100\)\s*return\s*end\s*waitForGameplayDetection\(workerName, 10000\)/,
-  "NoClip must poll only during heartbeat bootstrap, then preserve its normal disabled-policy idle interval",
+  noclipDraft,
+  /waitForGameplayDetection\(\s*'noClipV1V15',[\s\S]*clientFullyInitialized and Trusted\.math\.random\(850, 1150\) or 100[\s\S]*local noClipActive = isDetectionEnabled\('NoClip'\)[\s\S]*commitGameplayDetection\('noClipV1V15'[\s\S]*Trusted\.Citizen\.Wait\(9000\)/,
+  "NoClip must decide policy after its trusted boundary and retain a post-commit disabled idle",
 );
-assert.match(predecessorNoClip, /waitForNoClipActivation\('noClipLegacy'\)/);
+assert.match(predecessorNoClip, /local noClipActive = legacyNcEnabled\(\)/);
+assert.match(predecessorNoClip, /commitGameplayDetection\('noClipLegacy'[\s\S]*Trusted\.Citizen\.Wait\(8000\)/);
 assert.match(
   predecessorNoClip,
   /if legacyNc\.ped ~= ped then[\s\S]*if legacyNc\.lastSample == nil then[\s\S]*elseif legacyNc\.wasInVehicle ~= inVehicle then/,
   "a live ped generation change must preserve legacy NoClip movement continuity",
 );
-assert.match(noclipDraft, /waitForGameplayDetection\('noClipV1V15', Trusted\.math\.random\(850, 1150\)\)/);
+assert.doesNotMatch(client, /waitForNoClipActivation/);
 assert.match(client, /waitForGameplayDetection\('legacyMain', Trusted\.math\.random\(850, 1150\)\)/);
 assert.match(client, /waitForGameplayDetection\('luaMenu', Trusted\.math\.random\(8500, 11500\)\)/);
-assert.match(client, /'executorDetection',[\s\S]*Trusted\.math\.random\(75, 135\) or 10000/);
+assert.match(
+  client,
+  /waitForGameplayDetection\('executorSampler', Trusted\.math\.random\(850, 1150\)\)[\s\S]*local active = trustedSessionState\.legacyDetectionPolicy\.NoCarKill == true[\s\S]*commitGameplayDetection\('executorSampler', true\)[\s\S]*if not active then Trusted\.Citizen\.Wait\(9000\) end/,
+  "the executor sampler must decide policy only after its trusted boundary and idle after commit",
+);
+assert.match(
+  client,
+  /waitForGameplayDetection\('executorDetection', Trusted\.math\.random\(75, 135\)\)[\s\S]*local executorChecksActive = anyLegacyExecutorCheckEnabled\(\)[\s\S]*commitGameplayDetection\('executorDetection', cycleOk, cycleError\)[\s\S]*if not executorChecksActive then Trusted\.Citizen\.Wait\(9900\) end/,
+  "executor detections must cross a trusted cycle boundary before policy decisions",
+);
 assert.match(client, /waitForGameplayDetection\('aimBot', Trusted\.math\.random\(75, 135\)\)/);
 assert.match(client, /local nextLiveStateCounter = liveStateCounter \+ 1/);
 assert.match(client, /luaCounter = Trusted\.tostring\(nextLiveStateCounter\)/);
@@ -6830,7 +7324,8 @@ assert.doesNotMatch(initFailureHandler, /reportAndBanPlayer\(/);
 // emergency tamper and the independently Poly1305-authenticated heartbeat. Every ordinary
 // application path (detections, evidence, WebRTC, live state) must use the encrypted dispatcher,
 // with no legacy downgrade handler left registered.
-assert.match(client, /local sessionToken = nil/);
+assert.match(client, /local sessionToken\s*\n/);
+assert.match(client, /sessionToken = nil -- private only/);
 for (const legacyEvent of [
   "wails:reportDetection",
   "wails:reportLiveState",
@@ -7031,6 +7526,10 @@ assert.match(
   /hasClientReportActionWindow\(src, detectionType\)[\s\S]*?acknowledgeDurableDetectionReport\(src, reportId\)/,
 );
 assert.match(client, /local trustedLegacyLocalGuard = \{[\s\S]*?hasGrant = hasGrant,[\s\S]*?confirm = confirm/);
+assert.match(client, /enabledAuthorityA = enabled,[\s\S]*enabledAuthorityE = enabled/);
+assert.match(client, /reportAuthorityA = report,[\s\S]*reportAuthorityE = report/);
+assert.match(client, /if enabledVotes < 3 then repairLegacyLocal\('enabled-authority-majority'\) end/);
+assert.match(client, /if reportVotes < 3 then repairLegacyLocal\('report-authority-majority'\) end/);
 assert.match(client, /if hasGrant ~= trustedLegacyLocalGuard\.hasGrant then[\s\S]*?repairLegacyLocal\('hasGrant'\)/);
 assert.match(client, /if suite\.states ~= trustedLegacyLocalGuard\.states then[\s\S]*?repairLegacyLocal\('suite\.states'\)/);
 const sharedInstallerFlow = blockBetween(
@@ -7382,25 +7881,22 @@ assert.match(
 );
 assert.match(
   nativeWatchWorkerBlock,
-  /securityThreadPulses\.nativeWatchGeneration ~= workerGeneration/,
-);
-assert.match(
-  nativeWatchWorkerBlock,
   /if not enabled then[\s\S]*securityThreadPulses\.nativeWatchGeneration = securityThreadPulses\.nativeWatchGeneration \+ 1\s*\n\s*nativeWatchRunning = false/,
 );
 assert.match(
   nativeWatchWorkerBlock,
-  /securityThreadPulses\.nativeWatchGeneration = securityThreadPulses\.nativeWatchGeneration \+ 1\s*\n\s*local workerGeneration = securityThreadPulses\.nativeWatchGeneration\s*\n\s*nativeWatchRunning = true/,
+  /securityThreadPulses\.nativeWatchGeneration = securityThreadPulses\.nativeWatchGeneration \+ 1\s*\n\s*nativeWatchRunning = true/,
 );
 assert.match(
   nativeWatchWorkerBlock,
-  /while nativeWatchRunning and securityThreadPulses\.nativeWatchGeneration == workerGeneration do/,
+  /threadRuntime\.create\(function\(\)\s*while true do/,
 );
 assert.match(
   nativeWatchWorkerBlock,
-  /Trusted\.Citizen\.Wait\(NATIVE_WATCH_INTERVAL_MS\)\s*\n\s*if not nativeWatchRunning\s*\n\s*or securityThreadPulses\.nativeWatchGeneration ~= workerGeneration/,
-  "a disabled/re-enabled native-watch worker must not wake into the new worker generation",
+  /Trusted\.Citizen\.Wait\(NATIVE_WATCH_INTERVAL_MS\)\s*\n\s*if nativeWatchRunning then/,
+  "native-watch policy changes must arm one fixed pre-seal worker instead of creating runtime workers",
 );
+assert.doesNotMatch(nativeWatchWorkerBlock, /workerGeneration|threadRuntime\.create\(function\(\)[\s\S]*while nativeWatchRunning/);
 assert.match(
   nativeWatchWorkerBlock,
   /nativeWatchBaseline = \{ __pending = \{\} \}/,
@@ -9720,17 +10216,36 @@ const handlerSealVector = `
     protectedNetEventHandlers = {},
   }
   local trustedDebugReferenceBaseline = {
+    getupvalue = debug.getupvalue,
+    setupvalue = debug.setupvalue,
     privateAddEventHandler = addEventHandler,
     privateRegisterNetEvent = registerNetEvent,
     privateRemoveEventHandler = removeEventHandler,
     privateRegisterNuiCallbackType = privateInternalApis.RegisterNuiCallbackType,
     privateRegisterResourceAsEventHandler = privateInternalApis.RegisterResourceAsEventHandler,
   }
+  local globalEnvironment = { source = 65535 }
+  local protectedDynamicFunctions = {
+    GetInvokingResource = function() return nil end,
+  }
+  local authorityFenceRuns = 0
+  local function authorityFence()
+    authorityFenceRuns = authorityFenceRuns + 1
+    return true
+  end
+  privateInternalApis.LegacyDetectionAuthorityFence = authorityFence
+  trustedDebugReferenceBaseline.legacyDetectionAuthorityFence = authorityFence
+  nativeSnapshot.__wailsLegacyDetectionAuthorityFence = authorityFence
+  local protectedHandlerLedger
 
   ${protectedHandlerRegistrationBlock}
 
   internalRegisterNetEvent('wails:net')
-  local netRegistration = internalAddEventHandler('wails:net', function() callbackRuns = callbackRuns + 1 end)
+  local netRegistration = internalAddEventHandler(
+    'wails:net',
+    function() callbackRuns = callbackRuns + 1 end,
+    true
+  )
   local localRegistrationA = internalAddEventHandler('wails:local', function() callbackRuns = callbackRuns + 1 end)
   local localRegistrationB = internalAddEventHandler('wails:local', function() callbackRuns = callbackRuns + 1 end)
   local nuiRegistration = internalAddEventHandler('__cfx_nui:test', function() callbackRuns = callbackRuns + 1 end)
@@ -9738,6 +10253,31 @@ const handlerSealVector = `
   local expectedLocalA = eventHandlers['wails:local'].handlers[localRegistrationA.key]
   local expectedLocalB = eventHandlers['wails:local'].handlers[localRegistrationB.key]
   local expectedNui = eventHandlers['__cfx_nui:test'].handlers[nuiRegistration.key]
+
+  -- Mandatory honeypots own three sealed scheduler keys. Replacing and dispatching one slot before
+  -- the periodic ledger runs must leave two genuine callbacks, rather than bypassing the event with
+  -- the single transient rawset that defeated the previous one-handler design.
+  local honeypotRuns = 0
+  local honeypotRegistrations = {}
+  local function honeypotCallback() honeypotRuns = honeypotRuns + 1 end
+  internalRegisterNetEvent('wails:honeypot')
+  for replica = 1, 3 do
+    honeypotRegistrations[replica] = internalAddEventHandler(
+      'wails:honeypot', honeypotCallback, false, true
+    )
+  end
+  local firstHoneypotRegistration = honeypotRegistrations[1]
+  local originalHoneypotWrapper = eventHandlers['wails:honeypot'].handlers[firstHoneypotRegistration.key]
+  eventHandlers['wails:honeypot'].handlers[firstHoneypotRegistration.key] = function() end
+  globalEnvironment.source = 0
+  for replica = 1, 3 do
+    local registration = honeypotRegistrations[replica]
+    eventHandlers['wails:honeypot'].handlers[registration.key]()
+  end
+  globalEnvironment.source = 65535
+  assert(honeypotRuns == 2)
+  eventHandlers['wails:honeypot'].handlers[firstHoneypotRegistration.key] = originalHoneypotWrapper
+  authorityFenceRuns = 0
 
   -- Coherent deletion of the disposable aliases plus individual local/NUI callback deletion.
   Trusted.protectedNetEventHandlers = {}
@@ -9748,6 +10288,17 @@ const handlerSealVector = `
   eventHandlers['wails:local'].handlers[999] = function() end
   eventHandlers['__cfx_nui:test'].handlers[nuiRegistration.key] = nil
   privateInternalApis.AddEventHandler = function() end
+  privateInternalApis.protectedHandlerCount = 0
+  local ledgerCountPoisoned = false
+  for upvalueIndex = 1, 20 do
+    local upvalueName = debug.getupvalue(protectedHandlerLedger, upvalueIndex)
+    if upvalueName == 'count' then
+      debug.setupvalue(protectedHandlerLedger, upvalueIndex, 0)
+      ledgerCountPoisoned = true
+      break
+    end
+  end
+  assert(ledgerCountPoisoned == true)
   setmetatable(privateInternalApis, { __index = function() return nil end })
 
   ${protectedHandlerWatchdogBlock}
@@ -9758,17 +10309,125 @@ const handlerSealVector = `
   assert(eventHandlers['wails:local'].handlers[999] == nil)
   assert(eventHandlers['__cfx_nui:test'].handlers[nuiRegistration.key] == expectedNui)
   assert(privateInternalApis.AddEventHandler == addEventHandler)
+  assert(privateInternalApis.protectedHandlerCount == 7)
   assert(getmetatable(privateInternalApis) == nil)
   assert(Trusted.protectedNetEventHandlers['wails:net'][netRegistration.key] ~= nil)
   expectedNet(); expectedLocalA(); expectedLocalB(); expectedNui()
   assert(callbackRuns == 4)
+  assert(authorityFenceRuns == 4)
   assert(#findings > 0)
+
+  -- Replacing the one shared ledger local used to redefine authority for registration and the
+  -- watchdog at the same time. Independent mirrors must restore the genuine dispatcher.
+  local genuineProtectedHandlerLedger = protectedHandlerLedger
+  protectedHandlerLedger = function() return 0, true end
+  local findingsBeforeLedgerAuthorityRepair = #findings
+  ${protectedHandlerWatchdogBlock}
+  assert(protectedHandlerLedger == genuineProtectedHandlerLedger)
+  assert(#findings > findingsBeforeLedgerAuthorityRepair)
+
+  -- Changing only the live callback upvalue used to preserve every wrapper/table identity while
+  -- turning the protected handler into a no-op. The three-cell majority repairs it on invocation.
+  local callbackUpvaluePoisoned = false
+  for upvalueIndex = 1, 20 do
+    local upvalueName = debug.getupvalue(expectedLocalA, upvalueIndex)
+    if upvalueName == 'callbackA' then
+      debug.setupvalue(expectedLocalA, upvalueIndex, function() end)
+      callbackUpvaluePoisoned = true
+      break
+    end
+  end
+  assert(callbackUpvaluePoisoned == true)
+  local findingsBeforeCallbackRepair = #findings
+  expectedLocalA()
+  assert(callbackRuns == 5)
+  assert(#findings > findingsBeforeCallbackRepair)
+
+  -- Two coherent callback-cell writes defeat the wrapper's local majority. The canonical record
+  -- additionally stores the original inner callback, so the watchdog must restore all three cells
+  -- before the handler can remain a durable no-op.
+  local poisonedCallbackCells = 0
+  for upvalueIndex = 1, 20 do
+    local upvalueName = debug.getupvalue(expectedLocalB, upvalueIndex)
+    if upvalueName == 'callbackA' or upvalueName == 'callbackB' then
+      debug.setupvalue(expectedLocalB, upvalueIndex, function() end)
+      poisonedCallbackCells = poisonedCallbackCells + 1
+    end
+  end
+  assert(poisonedCallbackCells == 2)
+  local findingsBeforeLedgerCallbackRepair = #findings
+  ${protectedHandlerWatchdogBlock}
+  expectedLocalB()
+  assert(callbackRuns == 6)
+  assert(#findings > findingsBeforeLedgerCallbackRepair)
+
+  -- A ledger read returns a disposable view. Mutating that view and both public aliases must not
+  -- replace the callback identities captured in the private record capsule.
+  local recordView, recordViewIntact = protectedHandlerLedger('record', 2)
+  assert(recordViewIntact == true and recordView.callback == expectedLocalA)
+  local forgedCallback = function() end
+  recordView.callback = forgedCallback
+  recordView.registration = netRegistration
+  eventHandlers['wails:local'].handlers[localRegistrationA.key] = forgedCallback
+  Trusted.protectedNetEventHandlers['wails:local'][localRegistrationA.key] = forgedCallback
+  ${protectedHandlerWatchdogBlock}
+  assert(eventHandlers['wails:local'].handlers[localRegistrationA.key] == expectedLocalA)
+  assert(Trusted.protectedNetEventHandlers['wails:local'][localRegistrationA.key] == expectedLocalA)
+
+  -- The public mirror used to expose each canonical record and its mutable active bit. A forged
+  -- retirement in that disposable view must now be discarded while the private ledger restores
+  -- the still-active callback.
+  Trusted.protectedNetEventHandlers['wails:local'][localRegistrationA.key] = { active = false }
+  eventHandlers['wails:local'].handlers[localRegistrationA.key] = nil
+  ${protectedHandlerWatchdogBlock}
+  assert(eventHandlers['wails:local'].handlers[localRegistrationA.key] == expectedLocalA)
+  assert(Trusted.protectedNetEventHandlers['wails:local'][localRegistrationA.key] == expectedLocalA)
 
   assert(privateInternalApis.RetireProtectedEventHandler(netRegistration) == true)
   removeEventHandler(netRegistration)
   ${protectedHandlerWatchdogBlock}
   assert(eventHandlers['wails:net'].handlers[netRegistration.key] == nil)
   assert(Trusted.protectedNetEventHandlers['wails:net'] == nil)
+
+  -- A legitimate retirement used to leave a mutable registration table in the private journal.
+  -- Replacing that one slot with a still-active registration made the watchdog accept the active
+  -- handler as retired. The bidirectional retirement capsule must restore the original journal
+  -- entry and consequently restore the forged-away live callback.
+  local retirementJournal = nil
+  for upvalueIndex = 1, 30 do
+    local upvalueName, upvalueValue = debug.getupvalue(protectedHandlerLedger, upvalueIndex)
+    if upvalueName == 'retirements' then
+      retirementJournal = upvalueValue
+      break
+    end
+  end
+  assert(type(retirementJournal) == 'table')
+  retirementJournal[1] = localRegistrationA
+  eventHandlers['wails:local'].handlers[localRegistrationA.key] = nil
+  Trusted.protectedNetEventHandlers['wails:local'][localRegistrationA.key] = nil
+  local findingsBeforeRetirementRepair = #findings
+  ${protectedHandlerWatchdogBlock}
+  assert(eventHandlers['wails:local'].handlers[localRegistrationA.key] == expectedLocalA)
+  assert(Trusted.protectedNetEventHandlers['wails:local'][localRegistrationA.key] == expectedLocalA)
+  assert(#findings > findingsBeforeRetirementRepair)
+
+  -- Only explicitly dynamic lanes may retire, and hundreds of clean authenticated rotations must
+  -- compact old retired records instead of exhausting the fixed 512-slot protection ledger.
+  assert(privateInternalApis.RetireProtectedEventHandler(localRegistrationA) == false)
+  assert(protectedHandlerLedger('retire', localRegistrationA) == false)
+  for rotation = 1, 150 do
+    local laneName = 'wails:rotation:' .. tostring(rotation)
+    internalRegisterNetEvent(laneName)
+    local registration = internalAddEventHandler(laneName, function() end, true)
+    assert(registration ~= nil)
+    assert(privateInternalApis.RetireProtectedEventHandler(registration) == true)
+    removeEventHandler(registration)
+  end
+  local compactedCount, compactedIntact = protectedHandlerLedger('count')
+  assert(compactedIntact == true and compactedCount < 100)
+  assert(privateInternalApis.protectedHandlerCount == compactedCount)
+  ${protectedHandlerWatchdogBlock}
+  assert(eventHandlers['wails:local'].handlers[localRegistrationA.key] == expectedLocalA)
   return true
 `;
 assert.equal(
@@ -9785,8 +10444,8 @@ assert.equal(lua.lua_toboolean(handlerSealVm, -1), true);
 lua.lua_close(handlerSealVm);
 
 // Execute the production queue repairer against the concrete poisoning shape that used to fill
-// the eight slots with empty tables. The private baseline must win over both disposable aliases,
-// malformed sparse entries must be removed, and the real report must survive intact.
+// the eight slots with empty tables. Its IIFE-captured canonical root must win over both disposable
+// aliases; malformed sparse entries are removed and the real report survives intact.
 const detectionQueueVm = lauxlib.luaL_newstate();
 lualib.luaL_openlibs(detectionQueueVm);
 const detectionQueueVector = `
@@ -9794,16 +10453,14 @@ const detectionQueueVector = `
   local MAX_HEARTBEAT_DETECTION_TYPE_LENGTH = 48
   local MAX_HEARTBEAT_DETECTION_REASON_LENGTH = 96
   local MAX_PENDING_DETECTION_REPORTS = 8
-  local pendingDetectionReportSequence = 1
   local pendingDetectionReports = {}
   local pendingDetectionReportSet = {}
-  local canonical = {}
-  local privateInternalApis = { pendingDetectionReportCanonical = canonical }
-  local trustedDebugReferenceBaseline = { pendingDetectionReportCanonical = canonical }
+  local sessionToken = 'server-token'
+  local authoritativeServerEvent = true
+  local function isAuthoritativeServerEvent() return authoritativeServerEvent end
   local securityThreadPulses = {
     heartbeat = 7,
     latchedHardTamperFinding = nil,
-    pendingDetectionReportCanonical = canonical,
   }
   local latchedTamperFindings = {}
   local findings = {}
@@ -9816,36 +10473,105 @@ const detectionQueueVector = `
     tostring = tostring,
     rawget = rawget,
     rawset = rawset,
-    math = { floor = math.floor },
+    math = { floor = math.floor, max = math.max },
+    table = { remove = table.remove },
     string = { match = string.match, sub = string.sub, gsub = string.gsub },
+    coroutine = { running = coroutine.running },
+    WailsCoroutines = {},
     debug = { getmetatable = debug.getmetatable, setmetatable = debug.setmetatable },
   }
+  Trusted.WailsCoroutines[coroutine.running()] = true
   ${heartbeatFieldSanitizerBlock}
   ${detectionQueueRepairBlock}
 
-  local entry = {
-    id = '1',
-    detectionType = 'Teleport',
-    reason = 'candidate',
+  local mutableLedgerScalars = {
+    canonicalCount = true,
+    canonicalCountMirror = true,
+    canonicalSequence = true,
+    canonicalSequenceMirror = true,
+  }
+  local stableUpvalues = {}
+  for upvalueIndex = 1, 30 do
+    local upvalueName, upvalueValue = debug.getupvalue(heartbeatTamperReason, upvalueIndex)
+    if not upvalueName then break end
+    if not mutableLedgerScalars[upvalueName] then
+      stableUpvalues[upvalueIndex] = { name = upvalueName, value = upvalueValue }
+    end
+  end
+  local function assertStableQueueClosure()
+    for upvalueIndex, expected in pairs(stableUpvalues) do
+      local upvalueName, upvalueValue = debug.getupvalue(heartbeatTamperReason, upvalueIndex)
+      assert(upvalueName == expected.name and upvalueValue == expected.value)
+    end
+  end
+
+  local reportId = heartbeatTamperReason('append', {
+    detectionType = 'AntiTriggerClientEvent',
+    reason = 'honeypot',
     createdHeartbeatTick = 5,
     configRevision = 9,
-    witness = '1,9,Teleport,candidate',
-  }
-  canonical['1'] = entry
-  for index = 1, 8 do pendingDetectionReports[index] = {} end
+  })
+  assert(reportId == '1')
+  assertStableQueueClosure()
+  assert(heartbeatTamperReason(true) == 1)
+  local publicView = pendingDetectionReports[1]
+  assert(publicView.detectionType == 'AntiTriggerClientEvent')
+
+  -- Mutate both public aliases coherently. The private capsule must still restore the original
+  -- report and the heartbeat witness must not be downgraded to a candidate-only type.
+  publicView.detectionType = 'Teleport'
+  publicView.reason = 'candidate'
+  publicView.witness = '1,9,Teleport,candidate'
+  pendingDetectionReportSet['1'] = publicView
   pendingDetectionReports.hidden = {}
   pendingDetectionReportSet.fake = {}
-  securityThreadPulses.pendingDetectionReportCanonical = {}
-  privateInternalApis.pendingDetectionReportCanonical = {}
-
   assert(heartbeatTamperReason(true) == 1)
-  assert(securityThreadPulses.pendingDetectionReportCanonical == canonical)
-  assert(privateInternalApis.pendingDetectionReportCanonical == canonical)
-  assert(#pendingDetectionReports == 1 and pendingDetectionReports[1] == entry)
+  assert(#pendingDetectionReports == 1)
+  assert(pendingDetectionReports[1].detectionType == 'AntiTriggerClientEvent')
+  assert(pendingDetectionReports[1].reason == 'honeypot')
+  assert(pendingDetectionReports[1].witness == '1,9,AntiTriggerClientEvent,honeypot')
   assert(pendingDetectionReports.hidden == nil)
-  assert(pendingDetectionReportSet['1'] == entry and pendingDetectionReportSet.fake == nil)
-  assert(canonical['1'] == entry)
-  assert(findings[1] == 'detection-report-queue:shape')
+  assert(pendingDetectionReportSet['1'] == pendingDetectionReports[1])
+  assert(pendingDetectionReportSet.fake == nil)
+  assert(heartbeatTamperReason('witness', 7) == '1,9,AntiTriggerClientEvent,honeypot')
+  assert(findings[1] == 'wails-private-state-leak:detection-report-queue')
+
+  -- ACK/removal must not reset the private monotonic sequence. A second report gets id 2 even
+  -- though no active canonical record remains from id 1.
+  authoritativeServerEvent = false
+  assert(heartbeatTamperReason('remove', { token = sessionToken, reportId = '1' }) == false)
+  assert(heartbeatTamperReason(true) == 1)
+  authoritativeServerEvent = true
+  assert(heartbeatTamperReason('remove', { token = sessionToken, reportId = '1' }) == true)
+  assertStableQueueClosure()
+  assert(heartbeatTamperReason(true) == 0)
+  local secondId = heartbeatTamperReason('append', {
+    detectionType = 'NoClip',
+    reason = 'candidate',
+    createdHeartbeatTick = 7,
+    configRevision = 9,
+  })
+  assert(secondId == '2')
+  assertStableQueueClosure()
+  assert(heartbeatTamperReason(true) == 1)
+
+  -- A coherent max-value write used to pass the mirrored scalar check and silently disable every
+  -- future enqueue. It must now create an authenticated hard-tamper finding instead.
+  for upvalueIndex = 1, 40 do
+    local upvalueName = debug.getupvalue(heartbeatTamperReason, upvalueIndex)
+    if upvalueName == 'canonicalSequence' or upvalueName == 'canonicalSequenceMirror' then
+      debug.setupvalue(heartbeatTamperReason, upvalueIndex, 1000000000000)
+    end
+  end
+  local findingsBeforeSequencePoison = #findings
+  assert(heartbeatTamperReason('append', {
+    detectionType = 'AntiTriggerClientEvent',
+    reason = 'sequence-poison',
+    createdHeartbeatTick = 7,
+    configRevision = 9,
+  }) == nil)
+  assert(#findings > findingsBeforeSequencePoison)
+  assert(findings[#findings] == 'wails-private-state-leak:detection-report-sequence-exhausted')
   return true
 `;
 assert.equal(
@@ -9860,6 +10586,386 @@ const detectionQueueError = detectionQueueStatus === lua.LUA_OK
 assert.equal(detectionQueueStatus, lua.LUA_OK, `detection queue poison vector must run: ${detectionQueueError}`);
 assert.equal(lua.lua_toboolean(detectionQueueVm, -1), true);
 lua.lua_close(detectionQueueVm);
+
+// The mandatory boot-window honeypot is a private one-slot capsule. Clearing an old compatibility
+// field cannot erase it, repeated triggers stay bounded, and changing only one accounting scalar
+// is detected even when that mutation makes the public "pending" result false.
+const preReadyLatchBlock = blockBetween(
+  client,
+  "local setPreReadyMandatoryReport, takePreReadyMandatoryReport = (function()",
+  "-- Scheduling is not liveness.",
+);
+const preReadyLatchVm = lauxlib.luaL_newstate();
+lualib.luaL_openlibs(preReadyLatchVm);
+const preReadyLatchVector = `
+  local authoritativeServerEvent = true
+  local function isAuthoritativeServerEvent() return authoritativeServerEvent end
+  local Trusted = {
+    type = type,
+    pcall = pcall,
+    string = { sub = string.sub },
+    coroutine = { running = coroutine.running },
+    WailsCoroutines = {},
+  }
+  Trusted.WailsCoroutines[coroutine.running()] = true
+  ${preReadyLatchBlock}
+
+  local pending, reason, intact = takePreReadyMandatoryReport()
+  assert(pending == false and reason == nil and intact == true)
+  assert(setPreReadyMandatoryReport('first-honeypot') == true)
+  for index = 1, 100 do
+    assert(setPreReadyMandatoryReport('replacement-' .. tostring(index)) == true)
+  end
+  pending, reason, intact = takePreReadyMandatoryReport()
+  assert(pending == true and reason == 'first-honeypot' and intact == true)
+
+  assert(setPreReadyMandatoryReport('poisoned-window') == true)
+  authoritativeServerEvent = false
+  pending, reason, intact = takePreReadyMandatoryReport()
+  assert(pending == true and reason == nil and intact == false)
+  authoritativeServerEvent = true
+  local issuedValue = nil
+  local consumedIndex = nil
+  for upvalueIndex = 1, 20 do
+    local upvalueName, upvalueValue = debug.getupvalue(takePreReadyMandatoryReport, upvalueIndex)
+    if upvalueName == 'issued' then issuedValue = upvalueValue end
+    if upvalueName == 'consumed' then consumedIndex = upvalueIndex end
+  end
+  assert(type(issuedValue) == 'number' and type(consumedIndex) == 'number')
+  debug.setupvalue(takePreReadyMandatoryReport, consumedIndex, issuedValue)
+  pending, reason, intact = takePreReadyMandatoryReport()
+  assert(pending == false and reason == nil and intact == false)
+  for upvalueIndex = 1, 20 do
+    local upvalueName, upvalueValue = debug.getupvalue(setPreReadyMandatoryReport, upvalueIndex)
+    if upvalueName == nil then break end
+    assert(upvalueValue ~= takePreReadyMandatoryReport)
+  end
+  return true
+`;
+assert.equal(
+  lauxlib.luaL_loadstring(preReadyLatchVm, to_luastring(preReadyLatchVector)),
+  lua.LUA_OK,
+  "pre-ready mandatory report latch vector must compile",
+);
+const preReadyLatchStatus = lua.lua_pcall(preReadyLatchVm, 0, 1, 0);
+const preReadyLatchError = preReadyLatchStatus === lua.LUA_OK
+  ? ""
+  : to_jsstring(lua.lua_tostring(preReadyLatchVm, -1));
+assert.equal(preReadyLatchStatus, lua.LUA_OK,
+  `pre-ready mandatory report latch vector must run: ${preReadyLatchError}`);
+assert.equal(lua.lua_toboolean(preReadyLatchVm, -1), true);
+lua.lua_close(preReadyLatchVm);
+
+// The periodic legacy-local watchdog is only defense in depth. A same-VM attacker used to swap
+// the live enabled/report target, perform an action, and restore it before the next 1.25-second
+// pass. Execute the exact production wrappers and prove that each call repairs both a poisoned
+// authority replica and the live target before consulting either function.
+const inlineLegacyAuthorityVm = lauxlib.luaL_newstate();
+lualib.luaL_openlibs(inlineLegacyAuthorityVm);
+const inlineLegacyAuthorityVector = `
+  local findings = {}
+  local scriptErrors = {}
+  local function reportTamper(context, key)
+    findings[#findings + 1] = context .. ':' .. tostring(key)
+  end
+  local function reportScriptError(context, value)
+    scriptErrors[#scriptErrors + 1] = context .. ':' .. tostring(value)
+  end
+  local privateInternalApis = {}
+  local trustedDebugReferenceBaseline = {}
+  local nativeSnapshot = {}
+  local threadRuntime = {}
+  local securityThreadPulses = { gameplayWorkers = {
+    nativeInvariant = { pulse = 0, committed = 0 },
+    vanity = { pulse = 0, committed = 0 },
+    legacyLocalGuard = { pulse = 0, committed = 0 },
+    executorSampler = { pulse = 0, committed = 0 },
+    executorDetection = { pulse = 0, committed = 0 },
+    legacyMain = { pulse = 0, committed = 0 },
+    aimBot = { pulse = 0, committed = 0 },
+    luaMenu = { pulse = 0, committed = 0 },
+    noClipV1V15 = { pulse = 0, committed = 0 },
+    noClipLegacy = { pulse = 0, committed = 0 },
+    resourceLiveness = { pulse = 0, committed = 0 },
+  }, gameplayThread = 0 }
+  local Trusted = {
+    type = type,
+    tostring = tostring,
+    rawget = rawget,
+    rawset = rawset,
+    pcall = pcall,
+    next = next,
+    math = math,
+    debug = { getinfo = debug.getinfo },
+    coroutine = { running = coroutine.running },
+    error = error,
+    Citizen = { Wait = function() end },
+  }
+  ${gameplayCycleAuthorityBlock}
+
+  local enabledCalls = 0
+  local function originalEnabled(name)
+    enabledCalls = enabledCalls + 1
+    return name == 'Teleport'
+  end
+  local isDetectionEnabled = originalEnabled
+  ${legacyEnabledAuthorityBlock}
+
+  local banCalls = 0
+  local function originalBan(name, reason)
+    banCalls = banCalls + 1
+    return name == 'Teleport' and reason == 'candidate'
+  end
+  local trustedBanPlayer = originalBan
+  ${legacyReportAuthorityBlock}
+
+  local suite = {
+    states = {},
+    menuTextures = {},
+    vmenuTextures = {},
+    afkTasks = {},
+    standardWeaponNames = {},
+    standardWeaponDamages = {},
+    weaponComponentNames = {},
+    extraPickupNames = {},
+  }
+  local nativeCalls = 0
+  local function native(name) nativeCalls = nativeCalls + 1; return name end
+  local function hasGrant() return false end
+  local function confirm() return false end
+  local function resetRuntimeState() end
+  local function syncLegacyPolicyRevision() return false end
+  local function pedGenerationState() return 1, false, true end
+  local function teleportContinuityState() return false, nil, nil, nil, nil, true end
+  local function spoofedBulletChallengeState() return 0, 0, 0, true end
+  local spoofedBulletChallengeMutation = function() end
+  local function weaponInventoryBaselineLatch() return false, true end
+  local strikeLedgerMutation = function() end
+  local function strikeLedger() return true, true end
+  local allowedWeaponsMutation = function() end
+  local function allowedWeaponsAuthority() return false, true end
+  local textureBaselineMutation = function() end
+  local function textureBaselineAuthority() return false, true end
+  local function normalizedWeaponHash(value) return value end
+  local function buildWeaponCatalog() return {} end
+  local function stateBagPayloadExceedsBounds() return false end
+  local function hasAuthorizedLegacyDevtoolsBrowser() return false end
+  local function togglePickupForPlayer() end
+  local function deleteVehicle() end
+  local function markEntityAsMission() end
+  local function removeWeaponFromPed() end
+  local function clearLastWeaponDamage() end
+  local function setWeaponDamageModifier() end
+  local function detachAndDeleteEntity() end
+  ${legacyLocalGuardTableBlock}
+  ${legacyExtendedCallerFenceBlock}
+
+  local function poisonUpvalue(fn, wantedName, replacement)
+    for upvalueIndex = 1, 30 do
+      local upvalueName = debug.getupvalue(fn, upvalueIndex)
+      if upvalueName == wantedName then
+        debug.setupvalue(fn, upvalueIndex, replacement)
+        return true
+      end
+      if upvalueName == nil then break end
+    end
+    return false
+  end
+  local function registerWorker(name, fn)
+    local runningThread = coroutine.running()
+    assert(threadRuntime.registerGameplayWorkerOwner('declare', name, nil, fn) == true)
+    assert(threadRuntime.registerGameplayWorkerOwner('bind', name, runningThread, fn) == true)
+  end
+
+  -- Production declares the complete fixed roster synchronously before any scheduled callback can
+  -- resume. Mirror that ordering here so the canonical quorum, rather than a partial test roster,
+  -- is what every worker commit evaluates.
+  local function enabledWorker()
+    if waitForGameplayDetection('legacyMain', 1) ~= true then return false end
+    local result = enabled('Teleport')
+    commitGameplayDetection('legacyMain', true)
+    return result
+  end
+  local function reportWorker()
+    if waitForGameplayDetection('luaMenu', 1) ~= true then return false end
+    local result = report('Teleport', 'candidate')
+    commitGameplayDetection('luaMenu', true)
+    return result
+  end
+  local function directEnabledWorker()
+    if waitForGameplayDetection('nativeInvariant', 1) ~= true then return false end
+    local result = isDetectionEnabled('Teleport')
+    commitGameplayDetection('nativeInvariant', true)
+    return result
+  end
+  local function directBanWorker()
+    if waitForGameplayDetection('noClipV1V15', 1) ~= true then return false end
+    local result = trustedBanPlayer('Teleport', 'candidate')
+    commitGameplayDetection('noClipV1V15', true)
+    return result
+  end
+  local function nativeWorker()
+    if waitForGameplayDetection('resourceLiveness', 1) ~= true then return nil end
+    local result = native('PlayerPedId')
+    commitGameplayDetection('resourceLiveness', true)
+    return result
+  end
+  local originalWaitBoundary = waitForGameplayDetection
+  local originalEnabledWrapper = enabled
+  local function twoCellWorker()
+    waitForGameplayDetection('aimBot', 1)
+    local result = enabled('Teleport')
+    commitGameplayDetection('aimBot', true)
+    return result
+  end
+  local function passiveWorker(name)
+    return function()
+      waitForGameplayDetection(name, 1)
+      commitGameplayDetection(name, true)
+    end
+  end
+  registerWorker('nativeInvariant', directEnabledWorker)
+  registerWorker('vanity', passiveWorker('vanity'))
+  registerWorker('legacyLocalGuard', passiveWorker('legacyLocalGuard'))
+  registerWorker('executorSampler', passiveWorker('executorSampler'))
+  registerWorker('executorDetection', passiveWorker('executorDetection'))
+  registerWorker('legacyMain', enabledWorker)
+  registerWorker('aimBot', twoCellWorker)
+  registerWorker('luaMenu', reportWorker)
+  registerWorker('noClipV1V15', directBanWorker)
+  registerWorker('noClipLegacy', passiveWorker('noClipLegacy'))
+  registerWorker('resourceLiveness', nativeWorker)
+
+  assert(enabled('Teleport') == true and enabledCalls == 1)
+  assert(poisonUpvalue(enabled, 'authorityA', function() return false end))
+  assert(enabled('Teleport') == true and enabledCalls == 2)
+  assert(findings[#findings] == 'wails-private-state-leak:enabled-inline-authority')
+  assert(poisonUpvalue(enabled, 'isDetectionEnabled', function() return false end))
+  assert(enabled('Teleport') == true and enabledCalls == 3)
+  assert(isDetectionEnabled == originalEnabled)
+  assert(findings[#findings] == 'wails-private-state-leak:enabled-inline-local')
+
+  assert(report('Teleport', 'candidate') == true and banCalls == 1)
+  assert(poisonUpvalue(report, 'authorityA', function() return false end))
+  assert(report('Teleport', 'candidate') == true and banCalls == 2)
+  assert(findings[#findings] == 'wails-private-state-leak:report-inline-authority')
+  assert(poisonUpvalue(report, 'trustedBanPlayer', function() return false end))
+  assert(report('Teleport', 'candidate') == true and banCalls == 3)
+  assert(trustedBanPlayer == originalBan)
+  assert(findings[#findings] == 'wails-private-state-leak:report-inline-local')
+
+  -- A single validator/reader capture may be replaced, but the boundary must restore its
+  -- canonical majority immediately. The forged cells must neither accumulate across cycles nor
+  -- allow an unregistered caller to mint a matching wait/commit ticket.
+  local findingsBeforeOwnerDrift = #findings
+  assert(poisonUpvalue(waitForGameplayDetection, 'ownerA', function() return true end))
+  assert(enabledWorker() == true)
+  assert(#findings > findingsBeforeOwnerDrift)
+  assert(findings[#findings] == 'wails-private-state-leak:gameplay-cycle-owner-reference')
+  local foreignWaitOk = pcall(waitForGameplayDetection, 'legacyMain', 1)
+  assert(foreignWaitOk == false)
+
+  local findingsBeforeReaderDrift = #findings
+  assert(poisonUpvalue(commitGameplayDetection, 'progressReaderA', function()
+    return 2147483000, 0, true, true, true
+  end))
+  local aggregateBeforeReaderDrift = securityThreadPulses.gameplayThread
+  assert(enabledWorker() == true)
+  assert(securityThreadPulses.gameplayThread == aggregateBeforeReaderDrift)
+  assert(#findings > findingsBeforeReaderDrift)
+  assert(findings[#findings] == 'wails-private-state-leak:gameplay-progress-reader-reference')
+
+  -- Replacing the public compatibility mirror with a one-worker subset cannot shrink the private
+  -- eleven-worker quorum. One genuine worker repairs the full mirror but cannot advance aggregate
+  -- liveness until every canonical worker has completed a cycle.
+  local aggregateBeforeRosterSwap = securityThreadPulses.gameplayThread
+  local findingsBeforeRosterSwap = #findings
+  securityThreadPulses.gameplayWorkers = { legacyMain = { pulse = 999, committed = 0 } }
+  assert(enabledWorker() == true)
+  assert(securityThreadPulses.gameplayThread == aggregateBeforeRosterSwap)
+  assert(#findings > findingsBeforeRosterSwap)
+  for _, requiredWorker in ipairs({
+    'nativeInvariant', 'vanity', 'legacyLocalGuard', 'executorSampler',
+    'executorDetection', 'legacyMain', 'aimBot', 'luaMenu',
+    'noClipV1V15', 'noClipLegacy', 'resourceLiveness',
+  }) do
+    assert(type(securityThreadPulses.gameplayWorkers[requiredWorker]) == 'table')
+  end
+
+  -- Poison the wrapper slots held by real worker-shaped callers. The post-yield fence must restore
+  -- those shared cells before the worker reaches the call, which is the TOCTOU path the periodic
+  -- watchdog could not observe.
+  assert(poisonUpvalue(enabledWorker, 'enabled', function() return false end))
+  assert(enabledWorker() == true)
+  assert(findings[#findings] == 'wails-private-state-leak:legacy-caller-local:enabled')
+
+  assert(poisonUpvalue(reportWorker, 'report', function() return false end))
+  assert(reportWorker() == true)
+  assert(findings[#findings] == 'wails-private-state-leak:legacy-caller-local:report')
+
+  -- The separate native-invariant/AimBot/NoClip workers call these two lower-level cells directly.
+  -- The same fence reaches the genuine wrappers with an impossible policy name, repairing the
+  -- lower-level targets without enqueuing a report.
+  assert(poisonUpvalue(directEnabledWorker, 'isDetectionEnabled', function() return false end))
+  assert(directEnabledWorker() == true)
+  assert(findings[#findings] == 'wails-private-state-leak:enabled-inline-local')
+
+  assert(poisonUpvalue(directBanWorker, 'trustedBanPlayer', function() return false end))
+  assert(directBanWorker() == true)
+  assert(findings[#findings] == 'wails-private-state-leak:report-inline-local')
+
+  assert(poisonUpvalue(nativeWorker, 'native', function() return 0 end))
+  assert(nativeWorker() == 'PlayerPedId')
+  assert(findings[#findings] == 'wails-private-state-leak:legacy-caller-local:native')
+
+  -- Skip the post-yield boundary itself and the decision wrapper together. The body can observe the
+  -- forged value once, but it cannot yield before the independent completion boundary repairs both
+  -- cells and creates authenticated tamper evidence.
+  local function selfRestoringWait(...)
+    local result = originalWaitBoundary(...)
+    waitForGameplayDetection = originalWaitBoundary
+    enabled = function(...)
+      enabled = originalEnabledWrapper
+      return false
+    end
+    return result
+  end
+  assert(poisonUpvalue(twoCellWorker, 'waitForGameplayDetection', selfRestoringWait))
+  local findingsBeforeTwoCellAttempt = #findings
+  local twoCellOk = pcall(twoCellWorker)
+  assert(twoCellOk == false)
+  assert(#findings >= findingsBeforeTwoCellAttempt + 1)
+  assert(waitForGameplayDetection == originalWaitBoundary)
+  assert(enabled == originalEnabledWrapper)
+  assert(enabled('Teleport') == true)
+
+  -- Direct, replayed and cross-worker commits cannot manufacture liveness without a matching
+  -- ticket from the predeclared callback/coroutine.
+  local vanityPulse = securityThreadPulses.gameplayWorkers.vanity.pulse
+  local directCommitOk = pcall(commitGameplayDetection, 'vanity', true)
+  assert(directCommitOk == false)
+  assert(securityThreadPulses.gameplayWorkers.vanity.pulse == vanityPulse)
+  local replayCommitOk = pcall(commitGameplayDetection, 'resourceLiveness', true)
+  assert(replayCommitOk == false)
+  assert(#scriptErrors == 0)
+  return true
+`;
+assert.equal(
+  lauxlib.luaL_loadstring(inlineLegacyAuthorityVm, to_luastring(inlineLegacyAuthorityVector)),
+  lua.LUA_OK,
+  "inline legacy authority vector must compile",
+);
+const inlineLegacyAuthorityStatus = lua.lua_pcall(inlineLegacyAuthorityVm, 0, 1, 0);
+const inlineLegacyAuthorityError = inlineLegacyAuthorityStatus === lua.LUA_OK
+  ? ""
+  : to_jsstring(lua.lua_tostring(inlineLegacyAuthorityVm, -1));
+assert.equal(
+  inlineLegacyAuthorityStatus,
+  lua.LUA_OK,
+  `inline legacy authority vector must run: ${inlineLegacyAuthorityError}`,
+);
+assert.equal(lua.lua_toboolean(inlineLegacyAuthorityVm, -1), true);
+lua.lua_close(inlineLegacyAuthorityVm);
 
 // Run the exact InfiniteAmmo sample-state block with deliberately slow shots across the 32-bit
 // game-timer wrap. Normal decreasing ammo stays clean; three unchanged samples can no longer evade
@@ -10057,7 +11163,10 @@ assert.match(
   server,
   /elseif key == 'DisableBypassesForAdmins' then[\s\S]*Rolling compatibility only[\s\S]*if type\(value\) ~= 'boolean' then return nil end/,
 );
-assert.match(client, /local function enabled\(name\)\s*\n\s*return isDetectionEnabled\(name\)/);
+assert.match(
+  legacyEnabledAuthorityBlock,
+  /local enabled = \(function\(authorityA, authorityB, authorityC, authorityD, authorityE\)[\s\S]*return candidate\(name\)/,
+);
 assert.match(server, /local function enabled\(name\)[\s\S]*authConfigurationReady[\s\S]*detectionConfig\[name\] == true/);
 assert.doesNotMatch(client, /LegacyDetectionSuite/);
 assert.doesNotMatch(server, /LegacyDetectionSuite|MASTER_TOGGLE/);
@@ -10098,7 +11207,7 @@ assert.match(client.slice(legacyNoClipWorker), /return isDetectionEnabled\('NoCl
 // replacements are mandatory trust-boundary controls. AntiDeleteVehicles is excluded because its
 // only predecessor handler was commented out and therefore never an active detection.
 assert.match(client, /local function validateNativeCallStack\(/); // AntiUnisolatedInjection
-assert.match(client, /local function isAuthoritativeServerEvent\(/); // AntiTriggerServerEvent
+assert.match(client, /isAuthoritativeServerEvent = function\(/); // AntiTriggerServerEvent
 assert.match(server, /local function guardInternalEvent\(/); // AntiTriggerClientEvent/server internals
 assert.match(ingressHandlers, /clientMatchCount >= 2/); // AntiSpoofer client-fingerprint corroboration
 assert.match(server, /BLOCKED BAN EVASION/); // AntiSpoofer enforcement

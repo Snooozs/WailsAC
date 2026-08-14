@@ -12,14 +12,26 @@ const server = fs.readFileSync(path.join(root, "Wails", "stuff", "server", "serv
 // Sampling is deliberately bounded, not frame-wide. This frustrates a fixed restore cadence while
 // keeping the established confirmation windows and ignore conditions unchanged.
 assert.match(client, /waitForGameplayDetection\('nativeInvariant', Trusted\.math\.random\(1100, 1400\)\)/);
-assert.match(client, /waitForGameplayDetection\('noClipV1V15', Trusted\.math\.random\(850, 1150\)\)/);
-assert.match(client, /waitForGameplayDetection\('noClipLegacy', Trusted\.math\.random\(1700, 2300\)\)/);
 assert.match(
   client,
-  /local function waitForNoClipActivation\(workerName\)\s*if not clientFullyInitialized then\s*waitForGameplayDetection\(workerName, 100\)\s*return\s*end\s*waitForGameplayDetection\(workerName, 10000\)/,
+  /waitForGameplayDetection\(\s*'noClipV1V15',\s*clientFullyInitialized and Trusted\.math\.random\(850, 1150\) or 100\s*\)/,
 );
+assert.match(
+  client,
+  /waitForGameplayDetection\(\s*'noClipLegacy',\s*clientFullyInitialized and Trusted\.math\.random\(1700, 2300\) or 100\s*\)/,
+);
+assert.match(
+  client,
+  /commitGameplayDetection\('noClipV1V15',[\s\S]*if not noClipActive and clientFullyInitialized then Trusted\.Citizen\.Wait\(9000\) end/,
+);
+assert.doesNotMatch(client, /waitForNoClipActivation/);
 assert.match(client, /gameplayWorkers = \{[\s\S]*resourceLiveness = \{ pulse = 0, committed = 0 \}/);
-assert.match(client, /securityThreadPulses\.gameplayWorkers\[workerName\]/);
+assert.match(client, /Trusted\.rawset\(threadRuntime, 'registerGameplayWorkerOwner', registerOwner\)/);
+assert.match(client, /local function makeOwnerValidator\(readerA, readerB, readerC, readerD, readerE\)[\s\S]*ownerThread == runningThread and ownerCaller == caller/);
+assert.match(client, /local waitOwnerValidator = makeOwnerValidator\([\s\S]*local commitOwnerValidator = makeOwnerValidator\(/);
+assert.match(client, /gameplay-cycle-owner-reference/);
+assert.doesNotMatch(client, /local function verifyOrConsumeCycle\(/);
+assert.match(client, /GameplayThreadPulseReader/);
 assert.match(server, /nextMovementDelayMs = math\.random\(850, 1150\)/);
 assert.match(server, /nextMovementDelayMs = math\.random\(850, 1150\)/g);
 

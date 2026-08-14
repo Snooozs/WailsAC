@@ -1089,7 +1089,10 @@ end
 -- protectNative/protectCitizenNative in initNativeExecValidation: Wails' own earliest threads
 -- (chunkEnvironmentGuard, the invoker watchdog) start well before that later init function runs, so
 -- wrapping CreateThread any later would leave those specific threads uncovered.
-local rawCreateThread = Trusted.Citizen.CreateThread
+local threadRuntime = {
+    rawCreateThread = Trusted.Citizen.CreateThread,
+    registerGameplayWorkerOwner = nil,
+}
 -- Threads created through Wails' private scheduler wrapper are the only coroutines allowed to
 -- reach the Anti-Unisolated-Execution native gates. A pre-saved raw CreateThread can still spawn
 -- code, but that coroutine never enters this private registry and therefore cannot source-spoof
@@ -1120,11 +1123,46 @@ end
     -- every wrapped thread lost its source inspection. Using the pre-captured reference instead -
     -- captured before
 -- protectDebugFunction has run - is immune to whatever the backing table becomes afterward.
-local function wrapThreadFunctionForRuntimeFault(fn)
+threadRuntime.wrap = function(
+    fn,
+    gameplayWorkerName,
+    ownerRegistrarA,
+    ownerRegistrarB,
+    ownerRegistrarC,
+    ownerRegistrarD,
+    ownerRegistrarE
+)
     if Trusted.type(fn) ~= 'function' then return fn end
     return function(...)
         local runningThread = Trusted.coroutine.running and Trusted.coroutine.running() or nil
         if runningThread then Trusted.WailsCoroutines[runningThread] = true end
+        if gameplayWorkerName ~= nil then
+            local registerOwner, balance = ownerRegistrarA, 1
+            if ownerRegistrarB == registerOwner then balance = balance + 1 else balance = balance - 1 end
+            if balance == 0 then registerOwner, balance = ownerRegistrarB, 1 end
+            if ownerRegistrarC == registerOwner then balance = balance + 1 else balance = balance - 1 end
+            if balance == 0 then registerOwner, balance = ownerRegistrarC, 1 end
+            if ownerRegistrarD == registerOwner then balance = balance + 1 else balance = balance - 1 end
+            if balance == 0 then registerOwner, balance = ownerRegistrarD, 1 end
+            if ownerRegistrarE == registerOwner then balance = balance + 1 else balance = balance - 1 end
+            local registrarVotes = (ownerRegistrarA == registerOwner and 1 or 0)
+                + (ownerRegistrarB == registerOwner and 1 or 0)
+                + (ownerRegistrarC == registerOwner and 1 or 0)
+                + (ownerRegistrarD == registerOwner and 1 or 0)
+                + (ownerRegistrarE == registerOwner and 1 or 0)
+            if registrarVotes < 3 or Trusted.type(registerOwner) ~= 'function'
+                or registerOwner('bind', gameplayWorkerName, runningThread, fn) ~= true
+            then
+                if reportTamper then
+                    reportTamper(
+                        'wails-private-state-leak',
+                        'gameplay-worker-owner:' .. Trusted.tostring(gameplayWorkerName)
+                    )
+                end
+                if runningThread then Trusted.WailsCoroutines[runningThread] = nil end
+                return
+            end
+        end
         local sourceLabel = 'unknown'
         if Trusted.debug.getinfo then
             local infoOk, info = Trusted.pcall(Trusted.debug.getinfo, fn, 'S')
@@ -1144,14 +1182,37 @@ local function wrapThreadFunctionForRuntimeFault(fn)
         return Trusted.table.unpack(results, 2, results.n)
     end
 end
--- Redefining the private local means every existing Trusted.Citizen.CreateThread call site gets the
--- error/lease wrapper automatically. Do not publish that wrapper through _G/Citizen: it retains the
+-- The private runtime owns every Wails thread callsite and applies the error/lease wrapper
+-- automatically. Do not publish that wrapper through _G/Citizen: it retains the
 -- broad Trusted table and raw scheduler function by design. User-authored code in this fused chunk
 -- uses the lexical Wails.Native.CreateThread entry; the public aliases are deny-only from the first
 -- synchronous bootstrap pass, not merely after the final end-of-chunk seal.
-Trusted.Citizen.CreateThread = function(fn)
-    return rawCreateThread(wrapThreadFunctionForRuntimeFault(fn))
+threadRuntime.create = function(fn, gameplayWorkerName)
+    local registerOwner = Trusted.rawget(threadRuntime, 'registerGameplayWorkerOwner')
+    if gameplayWorkerName ~= nil then
+        if Trusted.type(registerOwner) ~= 'function'
+            or registerOwner('declare', gameplayWorkerName, nil, fn) ~= true
+        then
+            if reportTamper then
+                reportTamper(
+                    'wails-private-state-leak',
+                    'gameplay-worker-declare:' .. Trusted.tostring(gameplayWorkerName)
+                )
+            end
+            return nil
+        end
+    end
+    return threadRuntime.rawCreateThread(threadRuntime.wrap(
+        fn,
+        gameplayWorkerName,
+        registerOwner,
+        registerOwner,
+        registerOwner,
+        registerOwner,
+        registerOwner
+    ))
 end
+Trusted.Citizen.CreateThread = threadRuntime.create
 nativeSnapshot.CreateThread = Trusted.Citizen.CreateThread
 updatePublicNativeEntry('CreateThread', Trusted.Citizen.CreateThread)
 Trusted.PublicSurface.globalOverrides.CreateThread = Trusted.PublicSurface.deny
@@ -1190,6 +1251,12 @@ local trustedDebugReferenceBaseline = {
     privateRegisterNuiCallbackType = privateInternalApis.RegisterNuiCallbackType,
     privateRegisterResourceAsEventHandler = privateInternalApis.RegisterResourceAsEventHandler,
 }
+-- Assigned immediately before the first Wails event registration. The scheduler watchdog and
+-- registration bridge share this lexical capability, while no public/mirror table contains the
+-- canonical records, their count, or their retirement state.
+local protectedHandlerLedger
+local isAuthoritativeServerEvent
+local sessionToken
 
 -- The scheduler-level TriggerServerEvent wrapper performs a fresh global lookup of
 -- TriggerServerEventInternal on every send. Merely capturing that high-level wrapper therefore
@@ -1456,7 +1523,6 @@ local MAX_HEARTBEAT_TAMPER_REASON_LENGTH = 160
 local MAX_HEARTBEAT_DETECTION_TYPE_LENGTH = 48
 local MAX_HEARTBEAT_DETECTION_REASON_LENGTH = 96
 local MAX_PENDING_DETECTION_REPORTS = 8
-local DETECTION_REPORT_HEARTBEAT_GRACE_TICKS = 2
 local latchedTamperFindings = {}
 local latchedTamperSet = {}
 local pendingTamperFindings = {}
@@ -1468,7 +1534,6 @@ local pendingTamperSet = {}
 -- a generic reconnect for a legitimate player.
 local pendingDetectionReports = {}
 local pendingDetectionReportSet = {}
-local pendingDetectionReportSequence = 0
 local detectionReportAlreadySent = false
 local trustedDetectionReportAlreadySent = false
 local liveStateCounter = 0
@@ -1508,45 +1573,753 @@ local securityThreadPulses = {
     nativeWatch = 0,
     nativeWatchGeneration = 0,
     latchedHardTamperFinding = nil,
-    -- Mandatory honeypots can fire while this freshly restarted resource is still waiting for
-    -- wails:init. Keep one bounded finding so the boot window cannot silently discard it.
-    preReadyMandatoryReport = nil,
-    -- Third, private ownership index. The public BanPlayer closure reaches the delivery queue
-    -- through its nested helpers, so queue+set agreement alone is not an integrity proof when both
-    -- containers can be obtained with a pre-saved debug primitive.
-    pendingDetectionReportCanonical = {},
 }
-privateInternalApis.pendingDetectionReportCanonical = securityThreadPulses.pendingDetectionReportCanonical
-trustedDebugReferenceBaseline.pendingDetectionReportCanonical =
-    securityThreadPulses.pendingDetectionReportCanonical
--- Detection threads use this lexical wait helper rather than Wails.Native.Wait. Scheduling alone is
--- not liveness: a poisoned value can make a guarded detector body throw on every tick. Completion is
--- committed separately below only after the body (or an intentional disabled/idle branch) succeeds.
-local function waitForGameplayDetection(workerName, duration, cycleOk, cycleError)
-    if duration ~= nil then return Trusted.Citizen.Wait(duration) end
-    if cycleOk ~= true then
-        reportScriptError('gameplay-worker:' .. Trusted.tostring(workerName), cycleError)
-        return false
+-- Mandatory honeypots can fire while this freshly restarted resource is still waiting for
+-- wails:init. Keep exactly one private capsule: a mutable field on securityThreadPulses could be
+-- cleared with one rawset after the honeypot fired, erasing the only pre-session witness. The
+-- issued/consumed pair and the capsule's duplicated scalar snapshot make a one-cell mutation
+-- detectable while keeping the latch strictly bounded.
+local setPreReadyMandatoryReport, takePreReadyMandatoryReport = (function()
+    local issued = 0
+    local consumed = 0
+    local capsule = nil
+
+    local function createCapsule(generation, reason)
+        local reader = (function(readerGeneration, readerReason)
+            return function() return readerGeneration, readerReason end
+        end)(generation, reason)
+        return (function(expectedReader, expectedGeneration, expectedReason)
+            return function()
+                local currentGeneration, currentReason = reader()
+                return currentGeneration, currentReason,
+                    reader == expectedReader
+                    and currentGeneration == expectedGeneration
+                    and currentReason == expectedReason
+            end
+        end)(reader, generation, reason)
     end
-    local worker = securityThreadPulses.gameplayWorkers[workerName]
-    if worker then
-        worker.pulse = worker.pulse + 1
-        local allAdvanced = true
-        for _, state in Trusted.next, securityThreadPulses.gameplayWorkers do
-            if state.pulse <= state.committed then
-                allAdvanced = false
-                break
+
+    local function setReport(reason)
+            local runningThread = Trusted.coroutine.running and Trusted.coroutine.running() or nil
+            if not runningThread or Trusted.WailsCoroutines[runningThread] ~= true then
+                if reportTamper then reportTamper('execution-context', 'pre-ready-report-set') end
+                return false
+            end
+            if issued ~= consumed then return true end
+            if Trusted.type(reason) ~= 'string' then return false end
+            issued = issued + 1
+            capsule = createCapsule(issued, Trusted.string.sub(reason, 1, 256))
+            return true
+    end
+
+    local function takeReport()
+        -- Consuming the only pre-ready honeypot witness is privileged. The public BanPlayer
+        -- closure necessarily reaches the setter; keep the consumer in a separate closure so that
+        -- recursive inspection of the public report path cannot invoke it at all.
+        if Trusted.type(isAuthoritativeServerEvent) ~= 'function'
+            or not isAuthoritativeServerEvent('pre-ready-mandatory-report-take')
+        then
+            return issued ~= consumed, nil, false
+        end
+
+        local pending = issued ~= consumed
+        if not pending then
+            return false, nil, capsule == nil and issued == consumed
+        end
+        if issued ~= consumed + 1 or Trusted.type(capsule) ~= 'function' then
+            return true, nil, false
+        end
+        local ok, generation, storedReason, intact = Trusted.pcall(capsule)
+        if not ok or intact ~= true or generation ~= issued
+            or Trusted.type(storedReason) ~= 'string'
+        then
+            return true, nil, false
+        end
+        consumed = issued
+        capsule = nil
+        return true, storedReason, true
+    end
+    return setReport, takeReport
+end)()
+-- Scheduling is not liveness. Each worker is declared synchronously while this chunk registers its
+-- thread, bound to the real scheduler coroutine before its body starts, and receives exactly one
+-- private cycle ticket after every trusted yield. Commit consumes that ticket before it can advance
+-- the heartbeat pulse. This closes both direct/out-of-band pulse forgery and a non-tail fake-Wait
+-- which calls the genuine helper, installs a one-shot fake decision after it returns, then restores
+-- every visible identity before the old completion fence ran.
+local waitForGameplayDetection, commitGameplayDetection = (function()
+    local ownersA, ownersB, ownersC = {}, {}, {}
+    local pendingA, pendingB, pendingC = {}, {}, {}
+    local progressA, progressB, progressC = {}, {}, {}
+    local sequenceA, sequenceB, sequenceC = 0, 0, 0
+    local aggregateA, aggregateB, aggregateC = 0, 0, 0
+
+    local function readTriplet(tableA, tableB, tableC, workerName)
+        local function materializeCycle(nameValue, threadValue, callerValue, generationValue)
+            return (function(storedName, storedThread, storedCaller, storedGeneration)
+                return function()
+                    return storedName, storedThread, storedCaller, storedGeneration
+                end
+            end)(nameValue, threadValue, callerValue, generationValue)
+        end
+        local capsuleA = Trusted.rawget(tableA, workerName)
+        local capsuleB = Trusted.rawget(tableB, workerName)
+        local capsuleC = Trusted.rawget(tableC, workerName)
+        if capsuleA == nil and capsuleB == nil and capsuleC == nil then
+            return nil, nil, nil, nil, false, true
+        end
+
+        local function decode(capsule)
+            if Trusted.type(capsule) ~= 'function' then return false end
+            local ok, nameValue, threadValue, callerValue, generationValue = Trusted.pcall(capsule)
+            if not ok or nameValue ~= workerName or Trusted.type(callerValue) ~= 'function'
+                or Trusted.type(generationValue) ~= 'number'
+                or generationValue ~= Trusted.math.floor(generationValue)
+                or generationValue < 0 or generationValue > 2147483646
+            then
+                return false
+            end
+            return true, nameValue, threadValue, callerValue, generationValue
+        end
+
+        local validA, nameA, threadA, callerA, generationA = decode(capsuleA)
+        local validB, nameB, threadB, callerB, generationB = decode(capsuleB)
+        local validC, nameC, threadC, callerC, generationC = decode(capsuleC)
+        local function same(validLeft, nameLeft, threadLeft, callerLeft, generationLeft,
+                            validRight, nameRight, threadRight, callerRight, generationRight)
+            return validLeft == true and validRight == true
+                and nameLeft == nameRight and threadLeft == threadRight
+                and callerLeft == callerRight and generationLeft == generationRight
+        end
+
+        local nameValue, threadValue, callerValue, generationValue
+        if same(validA, nameA, threadA, callerA, generationA,
+                validB, nameB, threadB, callerB, generationB) then
+            nameValue, threadValue, callerValue, generationValue = nameA, threadA, callerA, generationA
+        elseif same(validA, nameA, threadA, callerA, generationA,
+                validC, nameC, threadC, callerC, generationC) then
+            nameValue, threadValue, callerValue, generationValue = nameA, threadA, callerA, generationA
+        elseif same(validB, nameB, threadB, callerB, generationB,
+                validC, nameC, threadC, callerC, generationC) then
+            nameValue, threadValue, callerValue, generationValue = nameB, threadB, callerB, generationB
+        else
+            return nil, nil, nil, nil, true, false
+        end
+
+        local fullyIntact = same(validA, nameA, threadA, callerA, generationA,
+            true, nameValue, threadValue, callerValue, generationValue)
+            and same(validB, nameB, threadB, callerB, generationB,
+                true, nameValue, threadValue, callerValue, generationValue)
+            and same(validC, nameC, threadC, callerC, generationC,
+                true, nameValue, threadValue, callerValue, generationValue)
+        if not fullyIntact then
+            Trusted.rawset(tableA, workerName, materializeCycle(
+                nameValue, threadValue, callerValue, generationValue
+            ))
+            Trusted.rawset(tableB, workerName, materializeCycle(
+                nameValue, threadValue, callerValue, generationValue
+            ))
+            Trusted.rawset(tableC, workerName, materializeCycle(
+                nameValue, threadValue, callerValue, generationValue
+            ))
+        end
+        return nameValue, threadValue, callerValue, generationValue, true, fullyIntact
+    end
+
+    local function readProgress(workerName)
+        -- Keep construction inside the non-yielding read operation. A persistent shared constructor
+        -- would itself be a one-cell authority: replacing it once could make every repaired roster
+        -- entry agree on attacker-selected progress while all outer function identities stayed clean.
+        local function materializeProgress(nameValue, pulseValue, committedValue)
+            return (function(storedName, storedPulse, storedCommitted)
+                return function() return storedName, storedPulse, storedCommitted end
+            end)(nameValue, pulseValue, committedValue)
+        end
+        local capsuleA = Trusted.rawget(progressA, workerName)
+        local capsuleB = Trusted.rawget(progressB, workerName)
+        local capsuleC = Trusted.rawget(progressC, workerName)
+        if capsuleA == nil and capsuleB == nil and capsuleC == nil then
+            return nil, nil, false, true, true
+        end
+
+        local function decode(capsule)
+            if Trusted.type(capsule) ~= 'function' then return false end
+            local ok, nameValue, pulseValue, committedValue = Trusted.pcall(capsule)
+            if not ok or nameValue ~= workerName
+                or Trusted.type(pulseValue) ~= 'number'
+                or pulseValue ~= Trusted.math.floor(pulseValue)
+                or pulseValue < 0 or pulseValue > 2147483646
+                or Trusted.type(committedValue) ~= 'number'
+                or committedValue ~= Trusted.math.floor(committedValue)
+                or committedValue < 0 or committedValue > pulseValue
+            then
+                return false
+            end
+            return true, pulseValue, committedValue
+        end
+
+        local validA, pulseA, committedA = decode(capsuleA)
+        local validB, pulseB, committedB = decode(capsuleB)
+        local validC, pulseC, committedC = decode(capsuleC)
+        local pulse, committed
+        if validA and validB and pulseA == pulseB and committedA == committedB then
+            pulse, committed = pulseA, committedA
+        elseif validA and validC and pulseA == pulseC and committedA == committedC then
+            pulse, committed = pulseA, committedA
+        elseif validB and validC and pulseB == pulseC and committedB == committedC then
+            pulse, committed = pulseB, committedB
+        else
+            return nil, nil, true, false, false
+        end
+
+        local canonicalIntact = validA and validB and validC
+            and pulseA == pulse and pulseB == pulse and pulseC == pulse
+            and committedA == committed and committedB == committed and committedC == committed
+        if not canonicalIntact then
+            Trusted.rawset(progressA, workerName, materializeProgress(workerName, pulse, committed))
+            Trusted.rawset(progressB, workerName, materializeProgress(workerName, pulse, committed))
+            Trusted.rawset(progressC, workerName, materializeProgress(workerName, pulse, committed))
+        end
+
+        local workers = Trusted.rawget(securityThreadPulses, 'gameplayWorkers')
+        local mirrorIntact = Trusted.type(workers) == 'table'
+        if not mirrorIntact then
+            workers = {}
+            Trusted.rawset(securityThreadPulses, 'gameplayWorkers', workers)
+        end
+        local mirror = Trusted.rawget(workers, workerName)
+        if Trusted.type(mirror) ~= 'table'
+            or Trusted.rawget(mirror, 'pulse') ~= pulse
+            or Trusted.rawget(mirror, 'committed') ~= committed
+        then
+            Trusted.rawset(workers, workerName, { pulse = pulse, committed = committed })
+            mirrorIntact = false
+        end
+        return pulse, committed, true, canonicalIntact, mirrorIntact
+    end
+
+    local function registerOwner(operation, workerName, runningThread, caller)
+        local function materializeCycle(nameValue, threadValue, callerValue, generationValue)
+            return (function(storedName, storedThread, storedCaller, storedGeneration)
+                return function()
+                    return storedName, storedThread, storedCaller, storedGeneration
+                end
+            end)(nameValue, threadValue, callerValue, generationValue)
+        end
+        local function materializeProgress(nameValue, pulseValue, committedValue)
+            return (function(storedName, storedPulse, storedCommitted)
+                return function() return storedName, storedPulse, storedCommitted end
+            end)(nameValue, pulseValue, committedValue)
+        end
+        local knownWorker = workerName == 'nativeInvariant' or workerName == 'vanity'
+            or workerName == 'legacyLocalGuard' or workerName == 'executorSampler'
+            or workerName == 'executorDetection' or workerName == 'legacyMain'
+            or workerName == 'aimBot' or workerName == 'luaMenu'
+            or workerName == 'noClipV1V15' or workerName == 'noClipLegacy'
+            or workerName == 'resourceLiveness'
+        if not knownWorker or Trusted.type(caller) ~= 'function' then return false end
+        local _, ownerThread, ownerCaller, generation, present, intact =
+            readTriplet(ownersA, ownersB, ownersC, workerName)
+        if operation == 'declare' then
+            local _, _, progressPresent, progressIntact = readProgress(workerName)
+            if present or progressPresent or progressIntact ~= true then return false end
+            Trusted.rawset(ownersA, workerName, materializeCycle(workerName, false, caller, 0))
+            Trusted.rawset(ownersB, workerName, materializeCycle(workerName, false, caller, 0))
+            Trusted.rawset(ownersC, workerName, materializeCycle(workerName, false, caller, 0))
+            Trusted.rawset(progressA, workerName, materializeProgress(workerName, 0, 0))
+            Trusted.rawset(progressB, workerName, materializeProgress(workerName, 0, 0))
+            Trusted.rawset(progressC, workerName, materializeProgress(workerName, 0, 0))
+            return true
+        end
+        if operation ~= 'bind' or not present or intact ~= true or ownerThread ~= false
+            or ownerCaller ~= caller or generation ~= 0 or runningThread == nil
+        then
+            return false
+        end
+        Trusted.rawset(ownersA, workerName, materializeCycle(workerName, runningThread, caller, 0))
+        Trusted.rawset(ownersB, workerName, materializeCycle(workerName, runningThread, caller, 0))
+        Trusted.rawset(ownersC, workerName, materializeCycle(workerName, runningThread, caller, 0))
+        return true
+    end
+    Trusted.rawset(threadRuntime, 'registerGameplayWorkerOwner', registerOwner)
+
+    local function makeOwnerValidator(readerA, readerB, readerC, readerD, readerE)
+        -- The boundary captures this validator five times, while the validator itself keeps five
+        -- independently repairable reader references. This closes both levels of the former
+        -- single-cell authority: the caller cannot replace the validator, nor can it replace the
+        -- triplet reader used by an otherwise genuine validator, without losing the majority.
+        return function(workerName, runningThread, caller)
+            local readers = { readerA, readerB, readerC, readerD, readerE }
+            local tripletReader, readerVotes = readers[1], 0
+            for candidateIndex = 1, 5 do
+                local votes = 0
+                for comparisonIndex = 1, 5 do
+                    if readers[comparisonIndex] == readers[candidateIndex] then votes = votes + 1 end
+                end
+                if votes > readerVotes then
+                    tripletReader, readerVotes = readers[candidateIndex], votes
+                end
+            end
+            if readerVotes < 3 or Trusted.type(tripletReader) ~= 'function' then return false end
+            if readerA ~= tripletReader or readerB ~= tripletReader or readerC ~= tripletReader
+                or readerD ~= tripletReader or readerE ~= tripletReader
+            then
+                readerA, readerB, readerC, readerD, readerE = tripletReader, tripletReader,
+                    tripletReader, tripletReader, tripletReader
+                if reportTamper then
+                    reportTamper('wails-private-state-leak', 'gameplay-owner-reader')
+                end
+            end
+            local _, ownerThread, ownerCaller, generation, present, intact =
+                tripletReader(ownersA, ownersB, ownersC, workerName)
+            return present and intact == true and generation == 0
+                and ownerThread == runningThread and ownerCaller == caller
+        end
+    end
+    local waitOwnerValidator = makeOwnerValidator(
+        readTriplet, readTriplet, readTriplet, readTriplet, readTriplet
+    )
+    local commitOwnerValidator = makeOwnerValidator(
+        readTriplet, readTriplet, readTriplet, readTriplet, readTriplet
+    )
+
+    local function runAuthorityFence(context)
+        local fenceA = Trusted.rawget(privateInternalApis, 'LegacyDetectionAuthorityFence')
+        local fenceB = Trusted.rawget(trustedDebugReferenceBaseline, 'legacyDetectionAuthorityFence')
+        local fenceC = Trusted.rawget(nativeSnapshot, '__wailsLegacyDetectionAuthorityFence')
+        if fenceA == nil and fenceB == nil and fenceC == nil then return true end
+        local authorityFence = nil
+        if fenceA == fenceB or fenceA == fenceC then
+            authorityFence = fenceA
+        elseif fenceB == fenceC then
+            authorityFence = fenceB
+        end
+        if Trusted.type(authorityFence) ~= 'function' then
+            if reportTamper then
+                reportTamper('wails-private-state-leak', 'legacy-authority-fence-majority')
+            end
+            return false
+        end
+        if fenceA ~= authorityFence or fenceB ~= authorityFence or fenceC ~= authorityFence then
+            Trusted.rawset(privateInternalApis, 'LegacyDetectionAuthorityFence', authorityFence)
+            Trusted.rawset(trustedDebugReferenceBaseline, 'legacyDetectionAuthorityFence', authorityFence)
+            Trusted.rawset(nativeSnapshot, '__wailsLegacyDetectionAuthorityFence', authorityFence)
+            if reportTamper then
+                reportTamper('wails-private-state-leak', 'legacy-authority-fence-mirror')
             end
         end
-        if allAdvanced then
-            for _, state in Trusted.next, securityThreadPulses.gameplayWorkers do
-                state.committed = state.pulse
-            end
-            securityThreadPulses.gameplayThread = securityThreadPulses.gameplayThread + 1
+        local fenceOk, fenceResult = Trusted.pcall(authorityFence, context)
+        if not fenceOk or fenceResult ~= true then
+            reportScriptError('legacy-authority-fence:' .. Trusted.tostring(context), fenceResult)
+            return false
         end
+        return true
     end
-    return true
-end
+
+    local function readAggregatePulse()
+        local aggregate = nil
+        if aggregateA == aggregateB or aggregateA == aggregateC then
+            aggregate = aggregateA
+        elseif aggregateB == aggregateC then
+            aggregate = aggregateB
+        end
+        local intact = Trusted.type(aggregate) == 'number'
+            and aggregate == Trusted.math.floor(aggregate) and aggregate >= 0
+            and aggregateA == aggregate and aggregateB == aggregate and aggregateC == aggregate
+        if Trusted.type(aggregate) ~= 'number' or aggregate ~= Trusted.math.floor(aggregate)
+            or aggregate < 0
+        then
+            return nil, false
+        end
+        if not intact then
+            aggregateA, aggregateB, aggregateC = aggregate, aggregate, aggregate
+        end
+        if securityThreadPulses.gameplayThread ~= aggregate then
+            securityThreadPulses.gameplayThread = aggregate
+            intact = false
+        end
+        return aggregate, intact
+    end
+    Trusted.rawset(privateInternalApis, 'GameplayThreadPulseReader', readAggregatePulse)
+    Trusted.rawset(trustedDebugReferenceBaseline, 'gameplayThreadPulseReader', readAggregatePulse)
+    Trusted.rawset(nativeSnapshot, '__wailsGameplayThreadPulseReader', readAggregatePulse)
+
+    local waitFn = (function(
+            fenceA, fenceB, fenceC, fenceD, fenceE,
+            ownerA, ownerB, ownerC, ownerD, ownerE,
+            pendingReaderA, pendingReaderB, pendingReaderC, pendingReaderD, pendingReaderE
+        )
+        return function(workerName, duration, resumeOnly)
+            local function materializeCycle(nameValue, threadValue, callerValue, generationValue)
+                return (function(storedName, storedThread, storedCaller, storedGeneration)
+                    return function()
+                        return storedName, storedThread, storedCaller, storedGeneration
+                    end
+                end)(nameValue, threadValue, callerValue, generationValue)
+            end
+            if Trusted.type(duration) ~= 'number' then
+                return Trusted.error('waitForGameplayDetection requires a duration', 2)
+            end
+            Trusted.Citizen.Wait(duration)
+            local callerInfo = Trusted.debug.getinfo(2, 'f')
+            local caller = Trusted.type(callerInfo) == 'table' and callerInfo.func or nil
+            local runningThread = Trusted.coroutine.running and Trusted.coroutine.running() or nil
+
+            local function majorityFive(valueA, valueB, valueC, valueD, valueE)
+                local candidate, balance = valueA, 1
+                if valueB == candidate then balance = balance + 1 else balance = balance - 1 end
+                if balance == 0 then candidate, balance = valueB, 1 end
+                if valueC == candidate then balance = balance + 1 else balance = balance - 1 end
+                if balance == 0 then candidate, balance = valueC, 1 end
+                if valueD == candidate then balance = balance + 1 else balance = balance - 1 end
+                if balance == 0 then candidate, balance = valueD, 1 end
+                if valueE == candidate then balance = balance + 1 else balance = balance - 1 end
+                local votes = (valueA == candidate and 1 or 0) + (valueB == candidate and 1 or 0)
+                    + (valueC == candidate and 1 or 0) + (valueD == candidate and 1 or 0)
+                    + (valueE == candidate and 1 or 0)
+                return candidate, votes
+            end
+
+            local fence, fenceVotes = majorityFive(fenceA, fenceB, fenceC, fenceD, fenceE)
+            if fenceVotes < 3 or Trusted.type(fence) ~= 'function'
+                or fence('worker:' .. Trusted.tostring(workerName)) ~= true
+            then
+                if reportTamper then
+                    reportTamper('wails-private-state-leak', 'gameplay-cycle-fence:'
+                        .. Trusted.tostring(workerName))
+                end
+                return Trusted.error('gameplay detection authority fence failed', 2)
+            end
+            if fenceA ~= fence or fenceB ~= fence or fenceC ~= fence
+                or fenceD ~= fence or fenceE ~= fence
+            then
+                fenceA, fenceB, fenceC, fenceD, fenceE = fence, fence, fence, fence, fence
+                if reportTamper then
+                    reportTamper('wails-private-state-leak', 'gameplay-cycle-fence-reference')
+                end
+            end
+            local ownerValidator, ownerVotes = majorityFive(ownerA, ownerB, ownerC, ownerD, ownerE)
+            local pendingReader, pendingReaderVotes = majorityFive(
+                pendingReaderA, pendingReaderB, pendingReaderC, pendingReaderD, pendingReaderE
+            )
+            if ownerVotes >= 3 and Trusted.type(ownerValidator) == 'function'
+                and (ownerA ~= ownerValidator or ownerB ~= ownerValidator
+                    or ownerC ~= ownerValidator or ownerD ~= ownerValidator
+                    or ownerE ~= ownerValidator)
+            then
+                ownerA, ownerB, ownerC, ownerD, ownerE = ownerValidator, ownerValidator,
+                    ownerValidator, ownerValidator, ownerValidator
+                if reportTamper then
+                    reportTamper('wails-private-state-leak', 'gameplay-cycle-owner-reference')
+                end
+            end
+            if pendingReaderVotes >= 3 and Trusted.type(pendingReader) == 'function'
+                and (pendingReaderA ~= pendingReader or pendingReaderB ~= pendingReader
+                    or pendingReaderC ~= pendingReader or pendingReaderD ~= pendingReader
+                    or pendingReaderE ~= pendingReader)
+            then
+                pendingReaderA, pendingReaderB, pendingReaderC, pendingReaderD, pendingReaderE =
+                    pendingReader, pendingReader, pendingReader, pendingReader, pendingReader
+                if reportTamper then
+                    reportTamper('wails-private-state-leak', 'gameplay-cycle-reader-reference')
+                end
+            end
+            local witnessAccepted = ownerVotes >= 3 and pendingReaderVotes >= 3
+                and Trusted.type(ownerValidator) == 'function'
+                and Trusted.type(pendingReader) == 'function'
+                and ownerValidator(workerName, runningThread, caller) == true
+            if witnessAccepted then
+                local _, pendingThread, pendingCaller, generation, present, intact =
+                    pendingReader(pendingA, pendingB, pendingC, workerName)
+                if resumeOnly == true then
+                    witnessAccepted = present and intact == true
+                        and pendingThread == runningThread and pendingCaller == caller
+                        and generation > 0
+                else
+                    witnessAccepted = not present and intact == true
+                    local sequence = nil
+                    if sequenceA == sequenceB or sequenceA == sequenceC then
+                        sequence = sequenceA
+                    elseif sequenceB == sequenceC then
+                        sequence = sequenceB
+                    end
+                    if Trusted.type(sequence) ~= 'number'
+                        or sequence ~= Trusted.math.floor(sequence)
+                        or sequence < 0 or sequence > 2147483646
+                        or sequenceA ~= sequence or sequenceB ~= sequence or sequenceC ~= sequence
+                    then
+                        witnessAccepted = false
+                    end
+                    if witnessAccepted then
+                        sequence = sequence + 1
+                        if sequence > 2147483646 then sequence = 1 end
+                        sequenceA, sequenceB, sequenceC = sequence, sequence, sequence
+                        Trusted.rawset(
+                            pendingA, workerName,
+                            materializeCycle(workerName, runningThread, caller, sequence)
+                        )
+                        Trusted.rawset(
+                            pendingB, workerName,
+                            materializeCycle(workerName, runningThread, caller, sequence)
+                        )
+                        Trusted.rawset(
+                            pendingC, workerName,
+                            materializeCycle(workerName, runningThread, caller, sequence)
+                        )
+                    end
+                end
+            end
+            if witnessAccepted ~= true then
+                if reportTamper then
+                    reportTamper('wails-private-state-leak', 'gameplay-cycle-witness:'
+                        .. Trusted.tostring(workerName))
+                end
+                return Trusted.error('gameplay cycle witness rejected wait/resume:'
+                    .. Trusted.tostring(workerName), 2)
+            end
+            return true
+        end
+    end)(
+        runAuthorityFence, runAuthorityFence, runAuthorityFence, runAuthorityFence, runAuthorityFence,
+        waitOwnerValidator, waitOwnerValidator, waitOwnerValidator,
+        waitOwnerValidator, waitOwnerValidator,
+        readTriplet, readTriplet, readTriplet, readTriplet, readTriplet
+    )
+
+    local commitFn = (function(
+            fenceA, fenceB, fenceC, fenceD, fenceE,
+            ownerA, ownerB, ownerC, ownerD, ownerE,
+            pendingReaderA, pendingReaderB, pendingReaderC, pendingReaderD, pendingReaderE,
+            progressReaderA, progressReaderB, progressReaderC, progressReaderD, progressReaderE
+        )
+        return function(workerName, cycleOk, cycleError)
+            local function materializeProgress(nameValue, pulseValue, committedValue)
+                return (function(storedName, storedPulse, storedCommitted)
+                    return function() return storedName, storedPulse, storedCommitted end
+                end)(nameValue, pulseValue, committedValue)
+            end
+            local callerInfo = Trusted.debug.getinfo(2, 'f')
+            local caller = Trusted.type(callerInfo) == 'table' and callerInfo.func or nil
+            local runningThread = Trusted.coroutine.running and Trusted.coroutine.running() or nil
+            local function majorityFive(valueA, valueB, valueC, valueD, valueE)
+                local candidate, balance = valueA, 1
+                if valueB == candidate then balance = balance + 1 else balance = balance - 1 end
+                if balance == 0 then candidate, balance = valueB, 1 end
+                if valueC == candidate then balance = balance + 1 else balance = balance - 1 end
+                if balance == 0 then candidate, balance = valueC, 1 end
+                if valueD == candidate then balance = balance + 1 else balance = balance - 1 end
+                if balance == 0 then candidate, balance = valueD, 1 end
+                if valueE == candidate then balance = balance + 1 else balance = balance - 1 end
+                local votes = (valueA == candidate and 1 or 0) + (valueB == candidate and 1 or 0)
+                    + (valueC == candidate and 1 or 0) + (valueD == candidate and 1 or 0)
+                    + (valueE == candidate and 1 or 0)
+                return candidate, votes
+            end
+            local ownerValidator, ownerVotes = majorityFive(ownerA, ownerB, ownerC, ownerD, ownerE)
+            local pendingReader, pendingReaderVotes = majorityFive(
+                pendingReaderA, pendingReaderB, pendingReaderC, pendingReaderD, pendingReaderE
+            )
+            local progressReader, progressReaderVotes = majorityFive(
+                progressReaderA, progressReaderB, progressReaderC, progressReaderD, progressReaderE
+            )
+            if ownerVotes >= 3 and Trusted.type(ownerValidator) == 'function'
+                and (ownerA ~= ownerValidator or ownerB ~= ownerValidator
+                    or ownerC ~= ownerValidator or ownerD ~= ownerValidator
+                    or ownerE ~= ownerValidator)
+            then
+                ownerA, ownerB, ownerC, ownerD, ownerE = ownerValidator, ownerValidator,
+                    ownerValidator, ownerValidator, ownerValidator
+                if reportTamper then
+                    reportTamper('wails-private-state-leak', 'gameplay-commit-owner-reference')
+                end
+            end
+            if pendingReaderVotes >= 3 and Trusted.type(pendingReader) == 'function'
+                and (pendingReaderA ~= pendingReader or pendingReaderB ~= pendingReader
+                    or pendingReaderC ~= pendingReader or pendingReaderD ~= pendingReader
+                    or pendingReaderE ~= pendingReader)
+            then
+                pendingReaderA, pendingReaderB, pendingReaderC, pendingReaderD, pendingReaderE =
+                    pendingReader, pendingReader, pendingReader, pendingReader, pendingReader
+                if reportTamper then
+                    reportTamper('wails-private-state-leak', 'gameplay-commit-reader-reference')
+                end
+            end
+            if progressReaderVotes >= 3 and Trusted.type(progressReader) == 'function'
+                and (progressReaderA ~= progressReader or progressReaderB ~= progressReader
+                    or progressReaderC ~= progressReader or progressReaderD ~= progressReader
+                    or progressReaderE ~= progressReader)
+            then
+                progressReaderA, progressReaderB, progressReaderC, progressReaderD, progressReaderE =
+                    progressReader, progressReader, progressReader, progressReader, progressReader
+                if reportTamper then
+                    reportTamper('wails-private-state-leak', 'gameplay-progress-reader-reference')
+                end
+            end
+            local _, pendingThread, pendingCaller, generation, present, intact
+            if Trusted.type(pendingReader) == 'function' and pendingReaderVotes >= 3 then
+                _, pendingThread, pendingCaller, generation, present, intact =
+                    pendingReader(pendingA, pendingB, pendingC, workerName)
+            end
+            if ownerVotes < 3 or Trusted.type(ownerValidator) ~= 'function'
+                or ownerValidator(workerName, runningThread, caller) ~= true
+                or not present or intact ~= true or pendingThread ~= runningThread
+                or pendingCaller ~= caller or generation <= 0
+            then
+                if reportTamper then
+                    reportTamper('wails-private-state-leak', 'gameplay-cycle-commit:'
+                        .. Trusted.tostring(workerName))
+                end
+                return Trusted.error('gameplay cycle commit had no matching owner ticket', 2)
+            end
+            -- Consume before running the completion fence or error path. A failed detector body may
+            -- retry on its next loop; it must not leave a reusable ticket that an extracted helper can
+            -- replay out-of-band to manufacture liveness.
+            Trusted.rawset(pendingA, workerName, nil)
+            Trusted.rawset(pendingB, workerName, nil)
+            Trusted.rawset(pendingC, workerName, nil)
+            local fence, fenceVotes = majorityFive(fenceA, fenceB, fenceC, fenceD, fenceE)
+            if fenceVotes < 3 or Trusted.type(fence) ~= 'function'
+                or fence('completion:' .. Trusted.tostring(workerName)) ~= true
+            then
+                if reportTamper then
+                    reportTamper('wails-private-state-leak', 'gameplay-completion-fence:'
+                        .. Trusted.tostring(workerName))
+                end
+                return Trusted.error('gameplay completion authority fence failed', 2)
+            end
+            if fenceA ~= fence or fenceB ~= fence or fenceC ~= fence
+                or fenceD ~= fence or fenceE ~= fence
+            then
+                fenceA, fenceB, fenceC, fenceD, fenceE = fence, fence, fence, fence, fence
+                if reportTamper then
+                    reportTamper('wails-private-state-leak', 'gameplay-completion-fence-reference')
+                end
+            end
+            if cycleOk ~= true then
+                reportScriptError('gameplay-worker:' .. Trusted.tostring(workerName), cycleError)
+                return false
+            end
+            if progressReaderVotes < 3 or Trusted.type(progressReader) ~= 'function' then
+                if reportTamper then
+                    reportTamper('wails-private-state-leak', 'gameplay-progress-reader:'
+                        .. Trusted.tostring(workerName))
+                end
+                return Trusted.error('gameplay worker progress reader lost its majority', 2)
+            end
+            local pulse, committed, progressPresent, progressCanonicalIntact, progressMirrorIntact =
+                progressReader(workerName)
+            if not progressPresent or pulse == nil or pulse >= 2147483646 then
+                if reportTamper then reportTamper('wails-private-state-leak', 'gameplay-worker-state') end
+                return Trusted.error('gameplay worker progress missing', 2)
+            end
+            if (progressCanonicalIntact ~= true or progressMirrorIntact ~= true) and reportTamper then
+                reportTamper('wails-private-state-leak', 'gameplay-worker-progress:'
+                    .. Trusted.tostring(workerName))
+            end
+            pulse = pulse + 1
+            Trusted.rawset(progressA, workerName, materializeProgress(workerName, pulse, committed))
+            Trusted.rawset(progressB, workerName, materializeProgress(workerName, pulse, committed))
+            Trusted.rawset(progressC, workerName, materializeProgress(workerName, pulse, committed))
+            local workerMirrors = Trusted.rawget(securityThreadPulses, 'gameplayWorkers')
+            if Trusted.type(workerMirrors) ~= 'table' then
+                workerMirrors = {}
+                Trusted.rawset(securityThreadPulses, 'gameplayWorkers', workerMirrors)
+            end
+            Trusted.rawset(workerMirrors, workerName, { pulse = pulse, committed = committed })
+
+            -- The public heartbeat table is only a disposable compatibility mirror. Evaluate the
+            -- exact fixed roster from three private progress capsules; replacing the live table with
+            -- a one-worker subset can no longer shrink the liveness quorum.
+            local snapshots = {}
+            local allAdvanced = true
+            local rosterComplete = true
+            local progressDrift = false
+            local function captureProgress(name)
+                local currentPulse, currentCommitted, currentPresent,
+                    canonicalIntact, mirrorIntact = progressReader(name)
+                if not currentPresent or currentPulse == nil then
+                    rosterComplete = false
+                    allAdvanced = false
+                    return
+                end
+                if canonicalIntact ~= true or mirrorIntact ~= true then progressDrift = true end
+                snapshots[name] = { pulse = currentPulse, committed = currentCommitted }
+                if currentPulse <= currentCommitted then allAdvanced = false end
+            end
+            captureProgress('nativeInvariant')
+            captureProgress('vanity')
+            captureProgress('legacyLocalGuard')
+            captureProgress('executorSampler')
+            captureProgress('executorDetection')
+            captureProgress('legacyMain')
+            captureProgress('aimBot')
+            captureProgress('luaMenu')
+            captureProgress('noClipV1V15')
+            captureProgress('noClipLegacy')
+            captureProgress('resourceLiveness')
+            if not rosterComplete then
+                if reportTamper then reportTamper('wails-private-state-leak', 'gameplay-roster') end
+                return Trusted.error('gameplay worker roster incomplete', 2)
+            end
+            if progressDrift and reportTamper then
+                reportTamper('wails-private-state-leak', 'gameplay-progress-mirror')
+            end
+            if allAdvanced then
+                local function commitProgress(name)
+                    local snapshot = snapshots[name]
+                    Trusted.rawset(
+                        progressA, name,
+                        materializeProgress(name, snapshot.pulse, snapshot.pulse)
+                    )
+                    Trusted.rawset(
+                        progressB, name,
+                        materializeProgress(name, snapshot.pulse, snapshot.pulse)
+                    )
+                    Trusted.rawset(
+                        progressC, name,
+                        materializeProgress(name, snapshot.pulse, snapshot.pulse)
+                    )
+                    Trusted.rawset(
+                        workerMirrors, name,
+                        { pulse = snapshot.pulse, committed = snapshot.pulse }
+                    )
+                end
+                commitProgress('nativeInvariant')
+                commitProgress('vanity')
+                commitProgress('legacyLocalGuard')
+                commitProgress('executorSampler')
+                commitProgress('executorDetection')
+                commitProgress('legacyMain')
+                commitProgress('aimBot')
+                commitProgress('luaMenu')
+                commitProgress('noClipV1V15')
+                commitProgress('noClipLegacy')
+                commitProgress('resourceLiveness')
+                local aggregate, aggregateIntact = readAggregatePulse()
+                if aggregate == nil then
+                    if reportTamper then
+                        reportTamper('wails-private-state-leak', 'gameplay-aggregate-majority')
+                    end
+                    return Trusted.error('gameplay aggregate pulse lost its majority', 2)
+                end
+                if aggregateIntact ~= true and reportTamper then
+                    reportTamper('wails-private-state-leak', 'gameplay-aggregate-mirror')
+                end
+                aggregate = aggregate + 1
+                aggregateA, aggregateB, aggregateC = aggregate, aggregate, aggregate
+                securityThreadPulses.gameplayThread = aggregate
+            end
+            return true
+        end
+    end)(
+        runAuthorityFence, runAuthorityFence, runAuthorityFence, runAuthorityFence, runAuthorityFence,
+        commitOwnerValidator, commitOwnerValidator, commitOwnerValidator,
+        commitOwnerValidator, commitOwnerValidator,
+        readTriplet, readTriplet, readTriplet, readTriplet, readTriplet,
+        readProgress, readProgress, readProgress, readProgress, readProgress
+    )
+    return waitFn, commitFn
+end)()
 -- No internal detection code needs the compatibility-facing Wait function any longer. Do not retain
 -- an otherwise unnecessary public timing hook for a same-context executor to interpose on.
 updatePublicNativeEntry('Wait', Trusted.PublicSurface.deny)
@@ -1751,129 +2524,401 @@ if #clientBootGeneration > 64 then
     clientBootGeneration = Trusted.string.sub(clientBootGeneration, 1, 64)
 end
 
-local function heartbeatTamperReason(repairDetectionQueue)
-    if repairDetectionQueue ~= true then
-        local finding = securityThreadPulses.latchedHardTamperFinding or latchedTamperFindings[1]
-        if finding == nil then return '-' end
-        return sanitizeHeartbeatField(finding, MAX_HEARTBEAT_TAMPER_REASON_LENGTH, true)
+local heartbeatTamperReason = (function()
+    local canonical = {}
+    local canonicalSeal = {}
+    local canonicalCount = 0
+    local canonicalCountMirror = 0
+    local canonicalSequence = 0
+    local canonicalSequenceMirror = 0
+    Trusted.rawset(canonical, canonicalSeal, canonicalSeal)
+
+    local function createCapsule(id, detectionType, reason, createdHeartbeatTick, configRevision, witness)
+        local reader = (function(
+            readerId,
+            readerDetectionType,
+            readerReason,
+            readerCreatedHeartbeatTick,
+            readerConfigRevision,
+            readerWitness
+        )
+            return function()
+                return readerId, readerDetectionType, readerReason, readerCreatedHeartbeatTick,
+                    readerConfigRevision, readerWitness
+            end
+        end)(id, detectionType, reason, createdHeartbeatTick, configRevision, witness)
+        return (function(
+            expectedReader,
+            expectedId,
+            expectedDetectionType,
+            expectedReason,
+            expectedCreatedHeartbeatTick,
+            expectedConfigRevision,
+            expectedWitness
+        )
+            return function()
+                local currentId, currentDetectionType, currentReason, currentCreatedHeartbeatTick,
+                    currentConfigRevision, currentWitness = reader()
+                return currentId, currentDetectionType, currentReason, currentCreatedHeartbeatTick,
+                    currentConfigRevision, currentWitness,
+                    reader == expectedReader
+                    and currentId == expectedId
+                    and currentDetectionType == expectedDetectionType
+                    and currentReason == expectedReason
+                    and currentCreatedHeartbeatTick == expectedCreatedHeartbeatTick
+                    and currentConfigRevision == expectedConfigRevision
+                    and currentWitness == expectedWitness
+            end
+        end)(reader, id, detectionType, reason, createdHeartbeatTick, configRevision, witness)
     end
 
-    local pendingDetectionReportCanonical = trustedDebugReferenceBaseline.pendingDetectionReportCanonical
-    local repaired = false
-    if privateInternalApis.pendingDetectionReportCanonical ~= pendingDetectionReportCanonical then
-        privateInternalApis.pendingDetectionReportCanonical = pendingDetectionReportCanonical
-        repaired = true
-    end
-    if securityThreadPulses.pendingDetectionReportCanonical ~= pendingDetectionReportCanonical then
-        securityThreadPulses.pendingDetectionReportCanonical = pendingDetectionReportCanonical
-        repaired = true
-    end
-    local containers = {
-        pendingDetectionReports,
-        pendingDetectionReportSet,
-        pendingDetectionReportCanonical,
-    }
-    for index = 1, #containers do
-        local metaOk, currentMetatable = Trusted.pcall(Trusted.debug.getmetatable, containers[index])
-        if not metaOk or currentMetatable ~= nil then
-            Trusted.pcall(Trusted.debug.setmetatable, containers[index], nil)
-            repaired = true
-        end
-    end
-
-    local validEntries = {}
-    local validIds = {}
-    for id, entry in Trusted.next, pendingDetectionReportCanonical do
-        local numericId = Trusted.tonumber(id)
-        local revision = Trusted.type(entry) == 'table' and entry.configRevision or nil
-        local expectedWitness = Trusted.type(entry) == 'table'
-            and Trusted.type(id) == 'string'
-            and Trusted.type(revision) == 'number'
-            and id .. ',' .. Trusted.tostring(revision) .. ','
-                .. Trusted.tostring(entry.detectionType) .. ',' .. Trusted.tostring(entry.reason)
+    local function readCapsule(capsule)
+        if Trusted.type(capsule) ~= 'function' then return nil, false end
+        local ok, id, detectionType, reason, createdHeartbeatTick, configRevision, witness, intact =
+            Trusted.pcall(capsule)
+        local numericId = ok and Trusted.tonumber(id) or nil
+        local expectedWitness = ok and Trusted.type(configRevision) == 'number'
+            and Trusted.type(detectionType) == 'string' and Trusted.type(reason) == 'string'
+            and Trusted.tostring(id) .. ',' .. Trusted.tostring(configRevision) .. ','
+                .. detectionType .. ',' .. reason
             or nil
-        local valid = Trusted.type(id) == 'string'
+        local valid = ok and intact == true
+            and Trusted.type(id) == 'string'
             and Trusted.string.match(id, '^%d+$') ~= nil
             and Trusted.type(numericId) == 'number'
             and numericId == Trusted.math.floor(numericId)
-            and numericId >= 1 and numericId <= pendingDetectionReportSequence
-            and Trusted.type(entry) == 'table'
-            and entry.id == id
-            and Trusted.type(entry.detectionType) == 'string'
-            and entry.detectionType == sanitizeHeartbeatField(
-                entry.detectionType, MAX_HEARTBEAT_DETECTION_TYPE_LENGTH, false
+            and numericId >= 1 and numericId <= 1000000000000
+            and Trusted.type(detectionType) == 'string'
+            and detectionType == sanitizeHeartbeatField(
+                detectionType, MAX_HEARTBEAT_DETECTION_TYPE_LENGTH, false
             )
-            and Trusted.type(entry.reason) == 'string'
-            and entry.reason == sanitizeHeartbeatField(
-                entry.reason, MAX_HEARTBEAT_DETECTION_REASON_LENGTH, false
+            and Trusted.type(reason) == 'string'
+            and reason == sanitizeHeartbeatField(
+                reason, MAX_HEARTBEAT_DETECTION_REASON_LENGTH, false
             )
-            and Trusted.type(entry.createdHeartbeatTick) == 'number'
-            and entry.createdHeartbeatTick == Trusted.math.floor(entry.createdHeartbeatTick)
-            and entry.createdHeartbeatTick >= 0
-            and entry.createdHeartbeatTick <= securityThreadPulses.heartbeat
-            and Trusted.type(revision) == 'number'
-            and revision == Trusted.math.floor(revision)
-            and revision >= 0 and revision <= 1000000000000
-            and entry.witness == expectedWitness
-            and validIds[id] == nil
-        if valid and #validEntries < MAX_PENDING_DETECTION_REPORTS then
-            local insertionIndex = #validEntries + 1
-            while insertionIndex > 1
-                and Trusted.tonumber(validEntries[insertionIndex - 1].id) > numericId
-            do
-                validEntries[insertionIndex] = validEntries[insertionIndex - 1]
-                insertionIndex = insertionIndex - 1
-            end
-            validEntries[insertionIndex] = entry
-            validIds[id] = entry
-        else
-            repaired = true
-        end
+            and Trusted.type(createdHeartbeatTick) == 'number'
+            and createdHeartbeatTick == Trusted.math.floor(createdHeartbeatTick)
+            and createdHeartbeatTick >= 0
+            and createdHeartbeatTick <= securityThreadPulses.heartbeat
+            and Trusted.type(configRevision) == 'number'
+            and configRevision == Trusted.math.floor(configRevision)
+            and configRevision >= 0 and configRevision <= 1000000000000
+            and witness == expectedWitness
+        if not valid then return nil, false end
+        return {
+            id = id,
+            detectionType = detectionType,
+            reason = reason,
+            createdHeartbeatTick = createdHeartbeatTick,
+            configRevision = configRevision,
+            witness = witness,
+        }, true, numericId
     end
 
-    local queueKeyCount = 0
-    for key, value in Trusted.next, pendingDetectionReports do
-        queueKeyCount = queueKeyCount + 1
-        if Trusted.type(key) ~= 'number'
-            or key ~= Trusted.math.floor(key)
-            or key < 1
-            or validEntries[key] ~= value
+    local function viewMatches(view, expected)
+        if Trusted.type(view) ~= 'table' or Trusted.type(expected) ~= 'table' then return false end
+        local metaOk, currentMetatable = Trusted.pcall(Trusted.debug.getmetatable, view)
+        if not metaOk or currentMetatable ~= nil then return false end
+        local keyCount = 0
+        local allowedKeys = {
+            id = true,
+            detectionType = true,
+            reason = true,
+            createdHeartbeatTick = true,
+            configRevision = true,
+            witness = true,
+        }
+        for key in Trusted.next, view do
+            if allowedKeys[key] ~= true then return false end
+            keyCount = keyCount + 1
+        end
+        return keyCount == 6
+            and Trusted.rawget(view, 'id') == expected.id
+            and Trusted.rawget(view, 'detectionType') == expected.detectionType
+            and Trusted.rawget(view, 'reason') == expected.reason
+            and Trusted.rawget(view, 'createdHeartbeatTick') == expected.createdHeartbeatTick
+            and Trusted.rawget(view, 'configRevision') == expected.configRevision
+            and Trusted.rawget(view, 'witness') == expected.witness
+    end
+
+    local function cloneView(entry)
+        return {
+            id = entry.id,
+            detectionType = entry.detectionType,
+            reason = entry.reason,
+            createdHeartbeatTick = entry.createdHeartbeatTick,
+            configRevision = entry.configRevision,
+            witness = entry.witness,
+        }
+    end
+
+    return function(operation, value)
+        if operation ~= true
+            and operation ~= 'append'
+            and operation ~= 'remove'
+            and operation ~= 'find'
+            and operation ~= 'witness'
         then
+            local finding = securityThreadPulses.latchedHardTamperFinding or latchedTamperFindings[1]
+            if finding == nil then return '-' end
+            return sanitizeHeartbeatField(finding, MAX_HEARTBEAT_TAMPER_REASON_LENGTH, true)
+        end
+
+        if operation == 'append' then
+            local runningThread = Trusted.coroutine.running and Trusted.coroutine.running() or nil
+            if not runningThread or Trusted.WailsCoroutines[runningThread] ~= true then
+                if reportTamper then reportTamper('execution-context', 'detection-report-append') end
+                return nil
+            end
+            if Trusted.type(value) ~= 'table'
+                or canonicalCount ~= canonicalCountMirror
+                or canonicalSequence ~= canonicalSequenceMirror
+                or canonicalCount >= MAX_PENDING_DETECTION_REPORTS
+                or canonicalSequence >= 1000000000000
+            then
+                if reportTamper and (
+                    canonicalCount ~= canonicalCountMirror
+                    or canonicalSequence ~= canonicalSequenceMirror
+                    or canonicalSequence >= 1000000000000
+                )
+                then
+                    local detail = canonicalSequence >= 1000000000000
+                        and 'detection-report-sequence-exhausted'
+                        or 'detection-report-ledger-scalar'
+                    reportTamper('wails-private-state-leak', detail)
+                end
+                return nil
+            end
+            canonicalSequence = canonicalSequence + 1
+            canonicalSequenceMirror = canonicalSequence
+            local reportId = Trusted.tostring(canonicalSequence)
+            local typeText = Trusted.rawget(value, 'detectionType')
+            local reasonText = Trusted.rawget(value, 'reason')
+            local createdHeartbeatTick = Trusted.rawget(value, 'createdHeartbeatTick')
+            local configRevision = Trusted.rawget(value, 'configRevision')
+            local witness = reportId .. ',' .. Trusted.tostring(configRevision)
+                .. ',' .. Trusted.tostring(typeText) .. ',' .. Trusted.tostring(reasonText)
+            local capsule = createCapsule(
+                reportId, typeText, reasonText, createdHeartbeatTick, configRevision, witness
+            )
+            local snapshot, intact = readCapsule(capsule)
+            if intact ~= true or snapshot == nil then return nil end
+            Trusted.rawset(canonical, reportId, capsule)
+            Trusted.rawset(canonical, capsule, reportId)
+            canonicalCount = canonicalCount + 1
+            canonicalCountMirror = canonicalCount
+            local publicView = cloneView(snapshot)
+            Trusted.rawset(pendingDetectionReports, #pendingDetectionReports + 1, publicView)
+            Trusted.rawset(pendingDetectionReportSet, reportId, publicView)
+            return reportId
+        end
+
+        if operation == 'remove' then
+            if Trusted.type(value) ~= 'table'
+                or Trusted.rawget(value, 'token') ~= sessionToken
+                or Trusted.type(isAuthoritativeServerEvent) ~= 'function'
+                or not isAuthoritativeServerEvent('detection-report-remove')
+            then
+                return false
+            end
+            local reportId = Trusted.rawget(value, 'reportId')
+            if Trusted.type(reportId) ~= 'string' then return false end
+            local capsule = Trusted.rawget(canonical, reportId)
+            local snapshot, intact = readCapsule(capsule)
+            if intact ~= true or snapshot == nil or snapshot.id ~= reportId
+                or Trusted.rawget(canonical, capsule) ~= reportId
+            then
+                return false
+            end
+            Trusted.rawset(canonical, reportId, nil)
+            Trusted.rawset(canonical, capsule, nil)
+            canonicalCount = Trusted.math.max(0, canonicalCount - 1)
+            canonicalCountMirror = canonicalCount
+            Trusted.rawset(pendingDetectionReportSet, reportId, nil)
+            for index = #pendingDetectionReports, 1, -1 do
+                local publicView = Trusted.rawget(pendingDetectionReports, index)
+                if Trusted.type(publicView) == 'table'
+                    and Trusted.rawget(publicView, 'id') == reportId
+                then
+                    Trusted.table.remove(pendingDetectionReports, index)
+                    break
+                end
+            end
+            return true
+        end
+
+        if operation == 'find' then
+            if Trusted.type(value) ~= 'table' then return nil end
+            local expectedType = Trusted.rawget(value, 'detectionType')
+            local expectedReason = Trusted.rawget(value, 'reason')
+            for key, capsule in Trusted.next, canonical do
+                if Trusted.type(key) == 'string' then
+                    local snapshot, intact = readCapsule(capsule)
+                    if intact == true and snapshot
+                        and snapshot.detectionType == expectedType
+                        and snapshot.reason == expectedReason
+                    then
+                        return snapshot.id
+                    end
+                end
+            end
+            return nil
+        end
+
+        if operation == 'witness' then
+            local heartbeatTick = Trusted.type(value) == 'number' and value or 0
+            local oldestId = nil
+            local oldestWitness = '-'
+            for key, capsule in Trusted.next, canonical do
+                if Trusted.type(key) == 'string' then
+                    local snapshot, intact, numericId = readCapsule(capsule)
+                    if intact == true and snapshot
+                        and heartbeatTick - snapshot.createdHeartbeatTick >= 2
+                        and (oldestId == nil or numericId < oldestId)
+                    then
+                        oldestId = numericId
+                        oldestWitness = snapshot.witness
+                    end
+                end
+            end
+            return oldestWitness
+        end
+
+        local repaired = false
+        local containers = { pendingDetectionReports, pendingDetectionReportSet, canonical }
+        for index = 1, #containers do
+            local metaOk, currentMetatable = Trusted.pcall(Trusted.debug.getmetatable, containers[index])
+            if not metaOk or currentMetatable ~= nil then
+                Trusted.pcall(Trusted.debug.setmetatable, containers[index], nil)
+                repaired = true
+            end
+        end
+        if Trusted.rawget(canonical, canonicalSeal) ~= canonicalSeal then
+            Trusted.rawset(canonical, canonicalSeal, canonicalSeal)
             repaired = true
         end
-    end
-    if queueKeyCount ~= #validEntries then repaired = true end
-    local setKeyCount = 0
-    for id, entry in Trusted.next, pendingDetectionReportSet do
-        setKeyCount = setKeyCount + 1
-        if validIds[id] ~= entry then repaired = true end
-    end
-    if setKeyCount ~= #validEntries then repaired = true end
 
-    for key in Trusted.next, pendingDetectionReports do
-        Trusted.rawset(pendingDetectionReports, key, nil)
-    end
-    for key in Trusted.next, pendingDetectionReportSet do
-        Trusted.rawset(pendingDetectionReportSet, key, nil)
-    end
-    for key in Trusted.next, pendingDetectionReportCanonical do
-        if validIds[key] == nil then Trusted.rawset(pendingDetectionReportCanonical, key, nil) end
-    end
-    for index = 1, #validEntries do
-        local entry = validEntries[index]
-        Trusted.rawset(pendingDetectionReports, index, entry)
-        Trusted.rawset(pendingDetectionReportSet, entry.id, entry)
-        if Trusted.rawget(pendingDetectionReportCanonical, entry.id) ~= entry then
-            Trusted.rawset(pendingDetectionReportCanonical, entry.id, entry)
+        local candidates = {}
+        local duplicateIds = {}
+        for key, reverseId in Trusted.next, canonical do
+            if Trusted.type(key) == 'function' then
+                local snapshot, intact = readCapsule(key)
+                if intact == true and snapshot and reverseId == snapshot.id then
+                    if candidates[snapshot.id] and candidates[snapshot.id] ~= key then
+                        duplicateIds[snapshot.id] = true
+                    else
+                        candidates[snapshot.id] = key
+                    end
+                else
+                    repaired = true
+                end
+            end
+        end
+        for key, capsule in Trusted.next, canonical do
+            if key ~= canonicalSeal and Trusted.type(key) == 'string' then
+                local snapshot, intact = readCapsule(capsule)
+                if intact == true and snapshot and snapshot.id == key then
+                    if candidates[key] and candidates[key] ~= capsule then
+                        duplicateIds[key] = true
+                    else
+                        candidates[key] = capsule
+                    end
+                else
+                    repaired = true
+                end
+            elseif key ~= canonicalSeal and Trusted.type(key) ~= 'function' then
+                repaired = true
+            end
+        end
+
+        local validEntries = {}
+        local validIds = {}
+        local highestId = 0
+        for id, capsule in Trusted.next, candidates do
+            local snapshot, intact, numericId = readCapsule(capsule)
+            if duplicateIds[id] ~= true and intact == true and snapshot
+                and #validEntries < MAX_PENDING_DETECTION_REPORTS
+            then
+                local insertionIndex = #validEntries + 1
+                while insertionIndex > 1
+                    and validEntries[insertionIndex - 1].numericId > numericId
+                do
+                    validEntries[insertionIndex] = validEntries[insertionIndex - 1]
+                    insertionIndex = insertionIndex - 1
+                end
+                validEntries[insertionIndex] = { capsule = capsule, view = snapshot, numericId = numericId }
+                validIds[id] = snapshot
+                highestId = Trusted.math.max(highestId, numericId)
+            else
+                repaired = true
+            end
+        end
+
+        local sequenceValid = Trusted.type(canonicalSequence) == 'number'
+            and canonicalSequence == Trusted.math.floor(canonicalSequence)
+            and canonicalSequence >= highestId and canonicalSequence <= 1000000000000
+        local sequenceMirrorValid = Trusted.type(canonicalSequenceMirror) == 'number'
+            and canonicalSequenceMirror == Trusted.math.floor(canonicalSequenceMirror)
+            and canonicalSequenceMirror >= highestId and canonicalSequenceMirror <= 1000000000000
+        if not sequenceValid or not sequenceMirrorValid
+            or canonicalSequence ~= canonicalSequenceMirror
+        then
+            canonicalSequence = Trusted.math.max(
+                highestId,
+                sequenceValid and canonicalSequence or 0,
+                sequenceMirrorValid and canonicalSequenceMirror or 0
+            )
+            canonicalSequenceMirror = canonicalSequence
             repaired = true
         end
-    end
+        if canonicalCount ~= #validEntries or canonicalCountMirror ~= #validEntries then
+            canonicalCount = #validEntries
+            canonicalCountMirror = canonicalCount
+            repaired = true
+        end
 
-    -- Detect queue/set-only poisoning even when the canonical records themselves remained intact.
-    -- Compare after rebuilding so a forged __len/sparse key can never control the result.
-    if repaired and reportTamper then reportTamper('detection-report-queue', 'shape') end
-    return #validEntries
-end
+        local queueKeyCount = 0
+        for key, currentView in Trusted.next, pendingDetectionReports do
+            queueKeyCount = queueKeyCount + 1
+            local expected = Trusted.type(key) == 'number' and validEntries[key] or nil
+            if not expected or not viewMatches(currentView, expected.view) then repaired = true end
+        end
+        if queueKeyCount ~= #validEntries then repaired = true end
+        local setKeyCount = 0
+        for id, currentView in Trusted.next, pendingDetectionReportSet do
+            setKeyCount = setKeyCount + 1
+            local expected = validIds[id]
+            if not expected or not viewMatches(currentView, expected) then repaired = true end
+        end
+        if setKeyCount ~= #validEntries then repaired = true end
+
+        for key in Trusted.next, pendingDetectionReports do
+            Trusted.rawset(pendingDetectionReports, key, nil)
+        end
+        for key in Trusted.next, pendingDetectionReportSet do
+            Trusted.rawset(pendingDetectionReportSet, key, nil)
+        end
+        for key in Trusted.next, canonical do
+            if key ~= canonicalSeal then Trusted.rawset(canonical, key, nil) end
+        end
+        for index = 1, #validEntries do
+            local item = validEntries[index]
+            local currentView = cloneView(item.view)
+            Trusted.rawset(pendingDetectionReports, index, currentView)
+            Trusted.rawset(pendingDetectionReportSet, item.view.id, currentView)
+            Trusted.rawset(canonical, item.view.id, item.capsule)
+            Trusted.rawset(canonical, item.capsule, item.view.id)
+        end
+
+        -- Any shape, alias, capsule or scalar drift is private-state mutation. Report it as the
+        -- proven context carried by the authenticated heartbeat instead of allowing a rewritten
+        -- report to downgrade itself to a candidate-only detection.
+        if repaired and reportTamper then
+            reportTamper('wails-private-state-leak', 'detection-report-queue')
+        end
+        return #validEntries
+    end
+end)()
 
 local function notePendingDetectionReport(detectionType, reason)
     heartbeatTamperReason(true)
@@ -1883,12 +2928,11 @@ local function notePendingDetectionReport(detectionType, reason)
     -- A still-pending identical finding already owns both delivery lanes. Treat it as accepted by
     -- the local queue instead of allocating another id on every detector tick. Different findings
     -- remain independent, so one slow ACK can no longer silence the rest of the detector suite.
-    for index = 1, #pendingDetectionReports do
-        local pending = pendingDetectionReports[index]
-        if pending and pending.detectionType == typeText and pending.reason == reasonText then
-            return pending.id, false
-        end
-    end
+    local existingReportId = heartbeatTamperReason('find', {
+        detectionType = typeText,
+        reason = reasonText,
+    })
+    if existingReportId then return existingReportId, false end
 
     -- Never evict an unacknowledged finding. The previous ring-buffer behaviour removed the
     -- oldest (and therefore usually most urgent) heartbeat witness when the queue filled. Keep the
@@ -1897,35 +2941,22 @@ local function notePendingDetectionReport(detectionType, reason)
         return nil, false
     end
 
-    pendingDetectionReportSequence = pendingDetectionReportSequence + 1
-    local reportId = Trusted.tostring(pendingDetectionReportSequence)
-    local entry = {
-        id = reportId,
+    local reportId = heartbeatTamperReason('append', {
         detectionType = typeText,
         reason = reasonText,
         createdHeartbeatTick = securityThreadPulses.heartbeat,
         configRevision = detectionConfigRevision,
-        witness = reportId .. ',' .. Trusted.tostring(detectionConfigRevision)
-            .. ',' .. typeText .. ',' .. reasonText,
-    }
-    Trusted.rawset(privateInternalApis.pendingDetectionReportCanonical, reportId, entry)
-    Trusted.rawset(pendingDetectionReportSet, reportId, entry)
-    Trusted.rawset(pendingDetectionReports, #pendingDetectionReports + 1, entry)
+    })
+    if not reportId then return nil, false end
+    heartbeatTamperReason(true)
     return reportId, true
 end
 
-local function clearPendingDetectionReport(reportId)
+local function clearPendingDetectionReport(token, reportId)
     heartbeatTamperReason(true)
     if Trusted.type(reportId) ~= 'string' or not pendingDetectionReportSet[reportId] then return false end
-    Trusted.rawset(privateInternalApis.pendingDetectionReportCanonical, reportId, nil)
-    Trusted.rawset(pendingDetectionReportSet, reportId, nil)
-    for i = #pendingDetectionReports, 1, -1 do
-        local entry = pendingDetectionReports[i]
-        if entry and entry.id == reportId then
-            Trusted.table.remove(pendingDetectionReports, i)
-            break
-        end
-    end
+    if heartbeatTamperReason('remove', { token = token, reportId = reportId }) ~= true then return false end
+    heartbeatTamperReason(true)
     return true
 end
 
@@ -1939,16 +2970,7 @@ local function heartbeatDetectionReportWitness()
         trustedDetectionReportAlreadySent = reportPending
         if reportTamper then reportTamper('detection-report-state', 'heartbeat-latch-invariant') end
     end
-    for i = 1, #pendingDetectionReports do
-        local entry = pendingDetectionReports[i]
-        if entry
-            and securityThreadPulses.heartbeat - (entry.createdHeartbeatTick or securityThreadPulses.heartbeat)
-                >= DETECTION_REPORT_HEARTBEAT_GRACE_TICKS
-        then
-            return entry.witness
-        end
-    end
-    return '-'
+    return heartbeatTamperReason('witness', securityThreadPulses.heartbeat)
 end
 if preexistingWailsValue ~= nil then
     -- A resource restart may leave an old, inaccessible global table visible for the first tick
@@ -2028,7 +3050,7 @@ local chunkEnvironmentGuard = LPH_NO_VIRTUALIZE(function()
         end
     end
 end)
-Trusted.pcall(Trusted.Citizen.CreateThread, chunkEnvironmentGuard)
+Trusted.pcall(threadRuntime.create, chunkEnvironmentGuard)
 
 local function flushTamperReport()
     if #pendingTamperFindings == 0 or Trusted.type(trustedTriggerServerEvent) ~= 'function' then return end
@@ -2171,7 +3193,7 @@ local function repairProtectedMetatable(object, expectedMetatable, expectedField
     end
 end
 
-Trusted.Citizen.CreateThread(function()
+threadRuntime.create(function()
     while true do
         Trusted.Citizen.Wait(NATIVE_SLOT_GUARD_INTERVAL_MS)
         local watchdogContextOk = false
@@ -2331,8 +3353,53 @@ Trusted.Citizen.CreateThread(function()
             Trusted.rawset(Native, name, nil)
             if reportTamper then reportTamper('native-shadow', Trusted.tostring(name)) end
         end
-        if trustedBanPlayer and Trusted.rawget(trustedWailsTable, 'BanPlayer') ~= trustedBanPlayer then
-            Trusted.rawset(trustedWailsTable, 'BanPlayer', trustedBanPlayer)
+        local expectedBanPlayer = trustedBanPlayer
+        if trustedDebugReferenceBaseline.banPlayerAuthorityA ~= nil then
+            local authorities = {
+                trustedDebugReferenceBaseline.banPlayerAuthorityA,
+                trustedDebugReferenceBaseline.banPlayerAuthorityB,
+                trustedDebugReferenceBaseline.banPlayerAuthorityC,
+                trustedDebugReferenceBaseline.banPlayerAuthorityD,
+                trustedDebugReferenceBaseline.banPlayerAuthorityE,
+            }
+            local bestCandidate, bestVotes = authorities[1], 0
+            for candidateIndex = 1, 5 do
+                local votes = 0
+                for comparisonIndex = 1, 5 do
+                    if authorities[comparisonIndex] == authorities[candidateIndex] then
+                        votes = votes + 1
+                    end
+                end
+                if votes > bestVotes then
+                    bestCandidate, bestVotes = authorities[candidateIndex], votes
+                end
+            end
+            expectedBanPlayer = bestCandidate
+            if bestVotes < 3 and reportTamper then
+                reportTamper('wails-private-state-leak', 'ban-player-authority-majority')
+            end
+            if trustedDebugReferenceBaseline.banPlayerAuthorityA ~= expectedBanPlayer
+                or trustedDebugReferenceBaseline.banPlayerAuthorityB ~= expectedBanPlayer
+                or trustedDebugReferenceBaseline.banPlayerAuthorityC ~= expectedBanPlayer
+                or trustedDebugReferenceBaseline.banPlayerAuthorityD ~= expectedBanPlayer
+                or trustedDebugReferenceBaseline.banPlayerAuthorityE ~= expectedBanPlayer
+            then
+                trustedDebugReferenceBaseline.banPlayerAuthorityA = expectedBanPlayer
+                trustedDebugReferenceBaseline.banPlayerAuthorityB = expectedBanPlayer
+                trustedDebugReferenceBaseline.banPlayerAuthorityC = expectedBanPlayer
+                trustedDebugReferenceBaseline.banPlayerAuthorityD = expectedBanPlayer
+                trustedDebugReferenceBaseline.banPlayerAuthorityE = expectedBanPlayer
+                if reportTamper then reportTamper('wails-private-state-leak', 'ban-player-authority') end
+            end
+            if trustedBanPlayer ~= expectedBanPlayer then
+                trustedBanPlayer = expectedBanPlayer
+                if reportTamper then reportTamper('wails-private-state-leak', 'ban-player-local') end
+            end
+        end
+        if expectedBanPlayer
+            and Trusted.rawget(trustedWailsTable, 'BanPlayer') ~= expectedBanPlayer
+        then
+            Trusted.rawset(trustedWailsTable, 'BanPlayer', expectedBanPlayer)
             if reportTamper then reportTamper('wails-api-slot', 'BanPlayer') end
         end
         if trustedTransport and Trusted.rawget(trustedWailsTable, 'Transport') ~= trustedTransport then
@@ -3478,6 +4545,11 @@ local function initNativeExecValidation()
     local blockedPublicCreateThread = Trusted.PublicSurface.deny
     Trusted.lockPublicThreadCreation = function()
         wrappedCitizenMembers.CreateThread = blockedPublicCreateThread
+        Trusted.Citizen.CreateThread = blockedPublicCreateThread
+        threadRuntime.rawCreateThread = blockedPublicCreateThread
+        threadRuntime.create = blockedPublicCreateThread
+        threadRuntime.wrap = blockedPublicCreateThread
+        threadRuntime.registerGameplayWorkerOwner = blockedPublicCreateThread
         nativeSnapshot.CreateThread = blockedPublicCreateThread
         protectedDynamicFunctions.CreateThread = blockedPublicCreateThread
         updatePublicNativeEntry('CreateThread', blockedPublicCreateThread)
@@ -3598,7 +4670,7 @@ local function initNativeExecValidation()
 
     -- Dedicated re-assert loop for these slots (see "own dedicated periodic re-assert loop" in the
     -- block header for why this isn't folded into the invoker watchdog above in this first pass).
-    Trusted.Citizen.CreateThread(function()
+    threadRuntime.create(function()
         while true do
             Trusted.Citizen.Wait(NATIVE_SLOT_GUARD_INTERVAL_MS)
             local executionContextOk = clearCurrentDebugHook('native-exec-watchdog')
@@ -3668,23 +4740,49 @@ local function initNativeExecValidation()
             -- only from either of those two mutable tables let an attacker erase both coherently
             -- and remove an init, honeypot, NUI or gameplay handler without a watchdog finding.
             local schedulerHandlers = trustedDebugReferenceBaseline.schedulerEventHandlers
-            local protectedHandlers = trustedDebugReferenceBaseline.protectedHandlerCanonical
             local protectedMirror = trustedDebugReferenceBaseline.protectedHandlerMirror
-            local protectedCount = privateInternalApis.protectedHandlerCount
+            local ledgerA = Trusted.rawget(privateInternalApis, 'ProtectedHandlerLedger')
+            local ledgerB = Trusted.rawget(trustedDebugReferenceBaseline, 'protectedHandlerLedger')
+            local ledgerC = Trusted.rawget(nativeSnapshot, '__wailsProtectedHandlerLedger')
+            local trustedLedger = nil
+            if ledgerA == ledgerB or ledgerA == ledgerC then
+                trustedLedger = ledgerA
+            elseif ledgerB == ledgerC then
+                trustedLedger = ledgerB
+            end
+            if Trusted.type(trustedLedger) ~= 'function' then
+                reportTamper('wails-private-state-leak', 'event-ledger-authority-majority')
+            else
+                if protectedHandlerLedger ~= trustedLedger or ledgerA ~= trustedLedger
+                    or ledgerB ~= trustedLedger or ledgerC ~= trustedLedger
+                then
+                    protectedHandlerLedger = trustedLedger
+                    Trusted.rawset(privateInternalApis, 'ProtectedHandlerLedger', trustedLedger)
+                    Trusted.rawset(trustedDebugReferenceBaseline, 'protectedHandlerLedger', trustedLedger)
+                    Trusted.rawset(nativeSnapshot, '__wailsProtectedHandlerLedger', trustedLedger)
+                    reportTamper('wails-private-state-leak', 'event-ledger-authority-reference')
+                end
+            end
+            local protectedCount, protectedLedgerIntact
+            if trustedLedger then
+                protectedCount, protectedLedgerIntact = trustedLedger('count')
+            end
             if Trusted.type(schedulerHandlers) == 'table'
-                and Trusted.type(protectedHandlers) == 'table'
                 and Trusted.type(protectedMirror) == 'table'
                 and Trusted.type(protectedCount) == 'number'
                 and protectedCount == Trusted.math.floor(protectedCount)
                 and protectedCount >= 0 and protectedCount <= 512
             then
+                if protectedLedgerIntact ~= true then
+                    reportTamper('wails-private-state-leak', 'event-canonical-ledger')
+                end
+                if privateInternalApis.protectedHandlerCount ~= protectedCount then
+                    Trusted.rawset(privateInternalApis, 'protectedHandlerCount', protectedCount)
+                    reportTamper('wails-private-state-leak', 'event-canonical-count')
+                end
                 if privateInternalApis.schedulerEventHandlers ~= schedulerHandlers then
                     privateInternalApis.schedulerEventHandlers = schedulerHandlers
                     reportTamper('wails-private-state-leak', 'event-registry-private-root')
-                end
-                if privateInternalApis.protectedHandlerCanonical ~= protectedHandlers then
-                    privateInternalApis.protectedHandlerCanonical = protectedHandlers
-                    reportTamper('wails-private-state-leak', 'event-canonical-root-identity')
                 end
                 if privateInternalApis.protectedHandlerMirror ~= protectedMirror then
                     privateInternalApis.protectedHandlerMirror = protectedMirror
@@ -3716,7 +4814,24 @@ local function initNativeExecValidation()
                 end
                 local expectedByEvent = {}
                 for recordIndex = 1, protectedCount do
-                    local record = Trusted.rawget(protectedHandlers, recordIndex)
+                    local record, recordIntegrityIntact = trustedLedger('record', recordIndex)
+                    if recordIntegrityIntact ~= true then
+                        reportTamper('wails-private-state-leak', 'event-canonical-ledger-record:'
+                            .. Trusted.tostring(recordIndex))
+                    end
+                    local recordActive, retirementIntegrityIntact
+                    if Trusted.type(record) == 'table'
+                        and Trusted.type(record.registration) == 'table'
+                    then
+                        recordActive, retirementIntegrityIntact = trustedLedger(
+                            'active',
+                            record.registration
+                        )
+                        if retirementIntegrityIntact ~= true then
+                            reportTamper('wails-private-state-leak', 'event-canonical-retirement:'
+                                .. Trusted.tostring(recordIndex))
+                        end
+                    end
                     if Trusted.type(record) ~= 'table'
                         or Trusted.type(record.eventName) ~= 'string'
                         or Trusted.type(record.key) ~= 'number'
@@ -3725,13 +4840,47 @@ local function initNativeExecValidation()
                         or Trusted.type(record.entry) ~= 'table'
                         or Trusted.type(record.handlers) ~= 'table'
                         or Trusted.type(record.callback) ~= 'function'
+                        or Trusted.type(record.innerCallback) ~= 'function'
+                        or Trusted.type(record.registration) ~= 'table'
                         or Trusted.type(record.networked) ~= 'boolean'
                         or Trusted.type(record.hadSafeForNet) ~= 'boolean'
-                        or Trusted.type(record.active) ~= 'boolean'
                     then
                         reportTamper('wails-private-state-leak', 'event-canonical-record:'
                             .. Trusted.tostring(recordIndex))
-                    elseif record.active then
+                    elseif recordActive == true then
+                        local callbackCells = 0
+                        for upvalueIndex = 1, 32 do
+                            local readOk, upvalueName, upvalueValue = Trusted.pcall(
+                                trustedDebugReferenceBaseline.getupvalue,
+                                record.callback,
+                                upvalueIndex
+                            )
+                            if not readOk or upvalueName == nil then break end
+                            if upvalueName == 'callbackA'
+                                or upvalueName == 'callbackB'
+                                or upvalueName == 'callbackC'
+                            then
+                                callbackCells = callbackCells + 1
+                                if upvalueValue ~= record.innerCallback then
+                                    Trusted.pcall(
+                                        trustedDebugReferenceBaseline.setupvalue,
+                                        record.callback,
+                                        upvalueIndex,
+                                        record.innerCallback
+                                    )
+                                    reportTamper(
+                                        'wails-private-state-leak',
+                                        'event-callback-ledger:' .. record.eventName
+                                    )
+                                end
+                            end
+                        end
+                        if callbackCells ~= 3 then
+                            reportTamper(
+                                'wails-private-state-leak',
+                                'event-callback-shape:' .. record.eventName
+                            )
+                        end
                         local expected = expectedByEvent[record.eventName]
                         if not expected then
                             expected = {
@@ -3795,14 +4944,15 @@ local function initNativeExecValidation()
                         reportTamper('wails-private-state-leak', 'event-mirror:' .. eventName)
                     end
                     for handlerKey, record in Trusted.next, mirrorRecords do
-                        if expected.records[handlerKey] ~= record then
+                        local expectedRecord = expected.records[handlerKey]
+                        if not expectedRecord or record ~= expectedRecord.callback then
                             Trusted.rawset(mirrorRecords, handlerKey, nil)
                             reportTamper('wails-private-state-leak', 'event-mirror-extra:' .. eventName)
                         end
                     end
                     for handlerKey, record in Trusted.next, expected.records do
-                        if Trusted.rawget(mirrorRecords, handlerKey) ~= record then
-                            Trusted.rawset(mirrorRecords, handlerKey, record)
+                        if Trusted.rawget(mirrorRecords, handlerKey) ~= record.callback then
+                            Trusted.rawset(mirrorRecords, handlerKey, record.callback)
                             reportTamper('wails-private-state-leak', 'event-mirror-record:' .. eventName)
                         end
                     end
@@ -3851,12 +5001,306 @@ end
 -- repeat the host registration through the private raw bridge after updating the scheduler table.
 local internalTriggerServerEvent = trustedTriggerServerEvent
 privateInternalApis.schedulerEventHandlers = Trusted.schedulerEventHandlers
-privateInternalApis.protectedHandlerCanonical = {}
+protectedHandlerLedger = (function()
+    local records = {}
+    local recordSeal = {}
+    local retirements = {}
+    local retirementSeal = {}
+    local count = 0
+    local retirementCount = 0
+    records[recordSeal] = recordSeal
+    retirements[retirementSeal] = retirementSeal
+
+    local function createRecordCapsule(record)
+        local eventName = Trusted.rawget(record, 'eventName')
+        local entry = Trusted.rawget(record, 'entry')
+        local handlers = Trusted.rawget(record, 'handlers')
+        local key = Trusted.rawget(record, 'key')
+        local callback = Trusted.rawget(record, 'callback')
+        local innerCallback = Trusted.rawget(record, 'innerCallback')
+        local registration = Trusted.rawget(record, 'registration')
+        local networked = Trusted.rawget(record, 'networked')
+        local hadSafeForNet = Trusted.rawget(record, 'hadSafeForNet')
+        local safeForNet = Trusted.rawget(record, 'safeForNet')
+        local retirable = Trusted.rawget(record, 'retirable') == true
+        local reader = (function(
+            readerEventName,
+            readerEntry,
+            readerHandlers,
+            readerKey,
+            readerCallback,
+            readerInnerCallback,
+            readerRegistration,
+            readerNetworked,
+            readerHadSafeForNet,
+            readerSafeForNet,
+            readerRetirable
+        )
+            return function()
+                return readerEventName, readerEntry, readerHandlers, readerKey, readerCallback,
+                    readerInnerCallback, readerRegistration, readerNetworked, readerHadSafeForNet,
+                    readerSafeForNet, readerRetirable
+            end
+        end)(
+            eventName, entry, handlers, key, callback, innerCallback, registration, networked,
+            hadSafeForNet, safeForNet, retirable
+        )
+        return (function(
+            expectedReader,
+            expectedEventName,
+            expectedEntry,
+            expectedHandlers,
+            expectedKey,
+            expectedCallback,
+            expectedInnerCallback,
+            expectedRegistration,
+            expectedNetworked,
+            expectedHadSafeForNet,
+            expectedSafeForNet,
+            expectedRetirable
+        )
+            return function()
+                local currentEventName, currentEntry, currentHandlers, currentKey, currentCallback,
+                    currentInnerCallback, currentRegistration, currentNetworked,
+                    currentHadSafeForNet, currentSafeForNet, currentRetirable = reader()
+                return currentEventName, currentEntry, currentHandlers, currentKey, currentCallback,
+                    currentInnerCallback, currentRegistration, currentNetworked,
+                    currentHadSafeForNet, currentSafeForNet, currentRetirable,
+                    reader == expectedReader
+                    and currentEventName == expectedEventName
+                    and currentEntry == expectedEntry
+                    and currentHandlers == expectedHandlers
+                    and currentKey == expectedKey
+                    and currentCallback == expectedCallback
+                    and currentInnerCallback == expectedInnerCallback
+                    and currentRegistration == expectedRegistration
+                    and currentNetworked == expectedNetworked
+                    and currentHadSafeForNet == expectedHadSafeForNet
+                    and currentSafeForNet == expectedSafeForNet
+                    and currentRetirable == expectedRetirable
+            end
+        end)(
+            reader, eventName, entry, handlers, key, callback, innerCallback, registration,
+            networked, hadSafeForNet, safeForNet, retirable
+        )
+    end
+
+    local function readRecordCapsule(capsule)
+        if Trusted.type(capsule) ~= 'function' then return nil, false end
+        local ok, eventName, entry, handlers, key, callback, innerCallback, registration,
+            networked, hadSafeForNet, safeForNet, retirable, intact = Trusted.pcall(capsule)
+        if not ok or intact ~= true then return nil, false end
+        return {
+            eventName = eventName,
+            entry = entry,
+            handlers = handlers,
+            key = key,
+            callback = callback,
+            innerCallback = innerCallback,
+            registration = registration,
+            networked = networked,
+            hadSafeForNet = hadSafeForNet,
+            safeForNet = safeForNet,
+            retirable = retirable,
+        }, true
+    end
+
+    local function createRetirementCapsule(registration)
+        local reader = (function(readerRegistration)
+            return function() return readerRegistration end
+        end)(registration)
+        return (function(expectedReader, expectedRegistration)
+            return function()
+                local currentRegistration = reader()
+                return currentRegistration,
+                    reader == expectedReader and currentRegistration == expectedRegistration
+            end
+        end)(reader, registration)
+    end
+
+    local function readRetirementCapsule(capsule)
+        if Trusted.type(capsule) ~= 'function' then return nil, false end
+        local ok, registration, intact = Trusted.pcall(capsule)
+        if not ok or intact ~= true or Trusted.type(registration) ~= 'table' then
+            return nil, false
+        end
+        return registration, true
+    end
+
+    local function validateSequence(sequence, seal, expectedCount, bidirectional)
+        local intact = sequence[seal] == seal
+        if not intact then sequence[seal] = seal end
+        local reverseByIndex = {}
+        if bidirectional then
+            for key, value in Trusted.next, sequence do
+                if Trusted.type(key) == 'function'
+                    and Trusted.type(value) == 'number'
+                    and value == Trusted.math.floor(value)
+                    and value >= 1 and value <= 512
+                then
+                    if reverseByIndex[value] and reverseByIndex[value] ~= key then
+                        intact = false
+                    else
+                        reverseByIndex[value] = key
+                    end
+                elseif key ~= seal and Trusted.type(key) ~= 'number' then
+                    intact = false
+                end
+            end
+        end
+        local highest = 0
+        local sawGap = false
+        for index = 1, 512 do
+            local current = Trusted.rawget(sequence, index)
+            local reverse = bidirectional and reverseByIndex[index] or nil
+            if reverse and current ~= reverse then
+                Trusted.rawset(sequence, index, reverse)
+                current = reverse
+                intact = false
+            elseif bidirectional and current and reverse == nil then
+                Trusted.rawset(sequence, current, index)
+                intact = false
+            end
+            if current == nil then
+                if index <= expectedCount then intact = false end
+                sawGap = true
+            else
+                if bidirectional and Trusted.type(current) ~= 'function' then intact = false end
+                if sawGap then intact = false end
+                highest = index
+            end
+        end
+        if highest ~= expectedCount then intact = false end
+        return highest, intact
+    end
+
+    local function compactRetiredRecords()
+        local retained = {}
+        local intact = true
+        for recordIndex = 1, count do
+            local capsule = Trusted.rawget(records, recordIndex)
+            local record, recordIntact = readRecordCapsule(capsule)
+            if recordIntact ~= true or record == nil then
+                -- Preserve an unreadable capsule so compaction can never turn corruption into a
+                -- clean deletion. The caller reports the damaged ledger and the watchdog fails
+                -- closed on that same record.
+                retained[#retained + 1] = capsule
+                intact = false
+            else
+                local retired = false
+                for retirementIndex = 1, retirementCount do
+                    local registration, retirementIntact = readRetirementCapsule(
+                        Trusted.rawget(retirements, retirementIndex)
+                    )
+                    if retirementIntact ~= true then
+                        intact = false
+                    elseif registration == record.registration then
+                        retired = true
+                        break
+                    end
+                end
+                if not retired then retained[#retained + 1] = capsule end
+            end
+        end
+
+        for key in Trusted.next, records do
+            if key ~= recordSeal then Trusted.rawset(records, key, nil) end
+        end
+        for index = 1, #retained do
+            local capsule = retained[index]
+            Trusted.rawset(records, index, capsule)
+            Trusted.rawset(records, capsule, index)
+        end
+        for key in Trusted.next, retirements do
+            if key ~= retirementSeal then Trusted.rawset(retirements, key, nil) end
+        end
+        count = #retained
+        retirementCount = 0
+        return intact
+    end
+
+    return function(operation, value)
+        -- Every watchdog/registration/retirement pass starts with `count`, and none of those
+        -- synchronous passes yields. Reuse that validation for the per-record reads instead of
+        -- rescanning both 512-slot journals twice for every protected callback.
+        if operation == 'record' then
+            return readRecordCapsule(Trusted.rawget(records, value))
+        end
+        if operation == 'active' then
+            for index = 1, retirementCount do
+                local registration, retirementIntact = readRetirementCapsule(
+                    Trusted.rawget(retirements, index)
+                )
+                if retirementIntact ~= true then return true, false end
+                if registration == value then return false, true end
+            end
+            return true, true
+        end
+        local recordsIntact, retirementsIntact
+        count, recordsIntact = validateSequence(records, recordSeal, count, true)
+        retirementCount, retirementsIntact = validateSequence(
+            retirements,
+            retirementSeal,
+            retirementCount,
+            true
+        )
+        local intact = recordsIntact and retirementsIntact
+        if operation == 'count' then return count, intact end
+        if operation == 'append' then
+            -- Dynamic secure-transport lanes are the only legitimately retired handlers. Compact
+            -- them before the fixed journal ceiling so a clean long-lived client cannot exhaust
+            -- the ledger after repeated authenticated session rotations.
+            if count >= 96 and retirementCount > 0 then
+                intact = compactRetiredRecords() and intact
+            end
+            if count >= 512 then return nil, intact end
+            count = count + 1
+            local capsule = createRecordCapsule(value)
+            records[count] = capsule
+            records[capsule] = count
+            return count, intact
+        end
+        if operation == 'retire' then
+            local eligible = false
+            for recordIndex = 1, count do
+                local record, recordIntact = readRecordCapsule(
+                    Trusted.rawget(records, recordIndex)
+                )
+                if recordIntact ~= true then
+                    intact = false
+                elseif record and record.registration == value then
+                    eligible = record.retirable == true
+                    break
+                end
+            end
+            -- The check belongs inside the ledger, not only in the convenience wrapper. Otherwise
+            -- a caller that reached this closure could invoke `retire` directly and bypass the
+            -- wrapper's dynamic-lane restriction.
+            if not eligible then return false, intact end
+            for index = 1, retirementCount do
+                local registration, retirementIntact = readRetirementCapsule(
+                    Trusted.rawget(retirements, index)
+                )
+                if retirementIntact ~= true then intact = false end
+                if registration == value then return false, intact end
+            end
+            if retirementCount >= 512 then return false, false end
+            retirementCount = retirementCount + 1
+            local capsule = createRetirementCapsule(value)
+            retirements[retirementCount] = capsule
+            retirements[capsule] = retirementCount
+            return true, intact
+        end
+        return nil, false
+    end
+end)()
+Trusted.rawset(privateInternalApis, 'ProtectedHandlerLedger', protectedHandlerLedger)
+Trusted.rawset(trustedDebugReferenceBaseline, 'protectedHandlerLedger', protectedHandlerLedger)
+Trusted.rawset(nativeSnapshot, '__wailsProtectedHandlerLedger', protectedHandlerLedger)
 privateInternalApis.protectedHandlerMirror = {}
 privateInternalApis.protectedHandlerCount = 0
 privateInternalApis.pendingNetEvents = {}
 trustedDebugReferenceBaseline.schedulerEventHandlers = privateInternalApis.schedulerEventHandlers
-trustedDebugReferenceBaseline.protectedHandlerCanonical = privateInternalApis.protectedHandlerCanonical
 trustedDebugReferenceBaseline.protectedHandlerMirror = privateInternalApis.protectedHandlerMirror
 Trusted.protectedNetEventHandlers = privateInternalApis.protectedHandlerMirror
 nativeSnapshot.__wailsProtectedNetEventHandlers = privateInternalApis.protectedHandlerMirror
@@ -3909,12 +5353,174 @@ local internalRegisterNetEvent = function(eventName)
     Trusted.rawset(pendingNetEvents, eventName, true)
     return registerResult
 end
-local internalAddEventHandler = function(eventName, callback)
+local internalAddEventHandler = function(eventName, callback, retirable, allowLocalNetworkEvent)
     local pendingNetEvents = privateInternalApis.pendingNetEvents
     local networked = Trusted.type(pendingNetEvents) == 'table'
         and Trusted.rawget(pendingNetEvents, eventName) == true
+    -- A deliberately local-triggerable network event is admitted only for the replicated
+    -- honeypot lane below.  Its first registration still has to pass internalRegisterNetEvent;
+    -- the explicit flag merely lets the two additional sealed callbacks share that already
+    -- registered scheduler lane without calling RegisterNetEvent again (which clears its
+    -- existing Cfx handlers).
+    if allowLocalNetworkEvent == true then networked = true end
     if networked then Trusted.rawset(pendingNetEvents, eventName, nil) end
+    -- Keep three independent callback cells. The scheduler/mirror/ledger all intentionally share
+    -- the wrapper identity, so checking identity alone cannot notice debug.setupvalue replacing its
+    -- live callback. A single changed cell is repaired by majority before attacker code can run;
+    -- loss of a majority fails closed and becomes authenticated hard-tamper evidence.
+    local callbackA = callback
+    local callbackB = callback
+    local callbackC = callback
+    local networkedA, networkedB, networkedC = networked, networked, networked
+    local localNetworkA, localNetworkB, localNetworkC = allowLocalNetworkEvent == true,
+        allowLocalNetworkEvent == true, allowLocalNetworkEvent == true
+    local invokingResourceA = protectedDynamicFunctions.GetInvokingResource
+    local invokingResourceB = protectedDynamicFunctions.GetInvokingResource
+    local invokingResourceC = protectedDynamicFunctions.GetInvokingResource
+    local invokingResourceD = protectedDynamicFunctions.GetInvokingResource
+    local invokingResourceE = protectedDynamicFunctions.GetInvokingResource
     local wrappedCallback = function(...)
+        local trustedCallback = nil
+        if callbackA == callbackB or callbackA == callbackC then
+            trustedCallback = callbackA
+        elseif callbackB == callbackC then
+            trustedCallback = callbackB
+        end
+        if Trusted.type(trustedCallback) ~= 'function' then
+            reportTamper('wails-private-state-leak', 'event-callback-majority:'
+                .. Trusted.tostring(eventName))
+            return
+        end
+        if callbackA ~= trustedCallback or callbackB ~= trustedCallback or callbackC ~= trustedCallback then
+            callbackA = trustedCallback
+            callbackB = trustedCallback
+            callbackC = trustedCallback
+            reportTamper('wails-private-state-leak', 'event-callback-upvalue:'
+                .. Trusted.tostring(eventName))
+        end
+        local trustedNetworked = nil
+        if networkedA == networkedB or networkedA == networkedC then
+            trustedNetworked = networkedA
+        elseif networkedB == networkedC then
+            trustedNetworked = networkedB
+        end
+        if Trusted.type(trustedNetworked) ~= 'boolean' then
+            reportTamper('wails-private-state-leak', 'event-networked-majority:'
+                .. Trusted.tostring(eventName))
+            return
+        end
+        if networkedA ~= trustedNetworked or networkedB ~= trustedNetworked
+            or networkedC ~= trustedNetworked
+        then
+            networkedA, networkedB, networkedC = trustedNetworked, trustedNetworked, trustedNetworked
+            reportTamper('wails-private-state-leak', 'event-networked-upvalue:'
+                .. Trusted.tostring(eventName))
+        end
+        local trustedLocalNetwork = nil
+        if localNetworkA == localNetworkB or localNetworkA == localNetworkC then
+            trustedLocalNetwork = localNetworkA
+        elseif localNetworkB == localNetworkC then
+            trustedLocalNetwork = localNetworkB
+        end
+        if Trusted.type(trustedLocalNetwork) ~= 'boolean' then
+            reportTamper('wails-private-state-leak', 'event-local-network-majority:'
+                .. Trusted.tostring(eventName))
+            return
+        end
+        if localNetworkA ~= trustedLocalNetwork or localNetworkB ~= trustedLocalNetwork
+            or localNetworkC ~= trustedLocalNetwork
+        then
+            localNetworkA, localNetworkB, localNetworkC = trustedLocalNetwork,
+                trustedLocalNetwork, trustedLocalNetwork
+            reportTamper('wails-private-state-leak', 'event-local-network-upvalue:'
+                .. Trusted.tostring(eventName))
+        end
+        if trustedLocalNetwork and not trustedNetworked then
+            reportTamper('wails-private-state-leak', 'event-local-network-shape:'
+                .. Trusted.tostring(eventName))
+            return
+        end
+        if trustedNetworked and not trustedLocalNetwork then
+            -- Enforce server provenance at the sealed scheduler boundary as well as inside each
+            -- callback. Replacing the shared isAuthoritativeServerEvent local can no longer turn a
+            -- local TriggerEvent into a valid ACK/init/config transition.
+            if Trusted.rawget(globalEnvironment, 'source') ~= 65535 then
+                if reportTamper then reportTamper('server-event-source', eventName) end
+                return
+            end
+            local invokingResource, balance = invokingResourceA, 1
+            if invokingResourceB == invokingResource then balance = balance + 1 else balance = balance - 1 end
+            if balance == 0 then invokingResource, balance = invokingResourceB, 1 end
+            if invokingResourceC == invokingResource then balance = balance + 1 else balance = balance - 1 end
+            if balance == 0 then invokingResource, balance = invokingResourceC, 1 end
+            if invokingResourceD == invokingResource then balance = balance + 1 else balance = balance - 1 end
+            if balance == 0 then invokingResource, balance = invokingResourceD, 1 end
+            if invokingResourceE == invokingResource then balance = balance + 1 else balance = balance - 1 end
+            local invokerVotes = (invokingResourceA == invokingResource and 1 or 0)
+                + (invokingResourceB == invokingResource and 1 or 0)
+                + (invokingResourceC == invokingResource and 1 or 0)
+                + (invokingResourceD == invokingResource and 1 or 0)
+                + (invokingResourceE == invokingResource and 1 or 0)
+            if invokerVotes < 3 or Trusted.type(invokingResource) ~= 'function' then
+                reportTamper('wails-private-state-leak', 'event-invoker-majority:'
+                    .. Trusted.tostring(eventName))
+                return
+            end
+            if invokingResourceA ~= invokingResource or invokingResourceB ~= invokingResource
+                or invokingResourceC ~= invokingResource or invokingResourceD ~= invokingResource
+                or invokingResourceE ~= invokingResource
+            then
+                invokingResourceA, invokingResourceB, invokingResourceC,
+                    invokingResourceD, invokingResourceE = invokingResource,
+                    invokingResource, invokingResource, invokingResource, invokingResource
+                reportTamper('wails-private-state-leak', 'event-invoker-upvalue:'
+                    .. Trusted.tostring(eventName))
+            end
+            local invokingOk, invokingValue = Trusted.pcall(invokingResource)
+            if not invokingOk or invokingValue ~= nil and invokingValue ~= false then
+                if reportTamper then reportTamper('server-event-invoker', eventName) end
+                return
+            end
+        end
+        -- Event and NUI callbacks do not pass through waitForGameplayDetection before using legacy
+        -- helpers. Apply the same three-mirror authority fence at the scheduler boundary, while the
+        -- callback is still under Wails' sealed wrapper and before attacker-controlled state can be
+        -- sampled. A missing fence is valid only during the synchronous bootstrap that installs it.
+        local fenceA = Trusted.rawget(privateInternalApis, 'LegacyDetectionAuthorityFence')
+        local fenceB = Trusted.rawget(trustedDebugReferenceBaseline, 'legacyDetectionAuthorityFence')
+        local fenceC = Trusted.rawget(nativeSnapshot, '__wailsLegacyDetectionAuthorityFence')
+        if fenceA ~= nil or fenceB ~= nil or fenceC ~= nil then
+            local authorityFence = nil
+            if fenceA == fenceB or fenceA == fenceC then
+                authorityFence = fenceA
+            elseif fenceB == fenceC then
+                authorityFence = fenceB
+            end
+            if Trusted.type(authorityFence) ~= 'function' then
+                reportTamper('wails-private-state-leak', 'event-authority-fence-majority:'
+                    .. Trusted.tostring(eventName))
+                return
+            end
+            if fenceA ~= authorityFence or fenceB ~= authorityFence or fenceC ~= authorityFence then
+                Trusted.rawset(privateInternalApis, 'LegacyDetectionAuthorityFence', authorityFence)
+                Trusted.rawset(
+                    trustedDebugReferenceBaseline,
+                    'legacyDetectionAuthorityFence',
+                    authorityFence
+                )
+                Trusted.rawset(nativeSnapshot, '__wailsLegacyDetectionAuthorityFence', authorityFence)
+                reportTamper('wails-private-state-leak', 'event-authority-fence-mirror:'
+                    .. Trusted.tostring(eventName))
+            end
+            local fenceOk, fenceResult = Trusted.pcall(
+                authorityFence,
+                'event:' .. Trusted.tostring(eventName)
+            )
+            if not fenceOk or fenceResult ~= true then
+                reportScriptError('event-authority-fence:' .. Trusted.tostring(eventName), fenceResult)
+                return
+            end
+        end
         -- Cfx runs event/NUI callbacks in scheduler-owned coroutines, not through our private
         -- CreateThread wrapper. Lease that already-private callback coroutine only for the exact
         -- registered callback duration; otherwise legitimate Wails handlers calling a protected
@@ -3922,7 +5528,7 @@ local internalAddEventHandler = function(eventName, callback)
         local runningThread = Trusted.coroutine.running and Trusted.coroutine.running() or nil
         local previousLease = runningThread and Trusted.WailsCoroutines[runningThread] or nil
         if runningThread then Trusted.WailsCoroutines[runningThread] = true end
-        local results = Trusted.table.pack(Trusted.pcall(callback, ...))
+        local results = Trusted.table.pack(Trusted.pcall(trustedCallback, ...))
         if runningThread and previousLease ~= true then Trusted.WailsCoroutines[runningThread] = nil end
         if results[1] ~= true then
             reportScriptError('event:' .. Trusted.tostring(eventName), results[2])
@@ -3966,28 +5572,82 @@ local internalAddEventHandler = function(eventName, callback)
         handlers = handlers,
         key = key,
         callback = wrappedCallback,
+        innerCallback = callback,
         registration = registration,
         networked = networked,
         hadSafeForNet = Trusted.rawget(entry, 'safeForNet') ~= nil,
         safeForNet = Trusted.rawget(entry, 'safeForNet'),
-        active = true,
+        retirable = retirable == true,
     }
-    privateInternalApis.protectedHandlerCount = privateInternalApis.protectedHandlerCount + 1
-    privateInternalApis.protectedHandlerCanonical[privateInternalApis.protectedHandlerCount] = record
+    local ledgerA = Trusted.rawget(privateInternalApis, 'ProtectedHandlerLedger')
+    local ledgerB = Trusted.rawget(trustedDebugReferenceBaseline, 'protectedHandlerLedger')
+    local ledgerC = Trusted.rawget(nativeSnapshot, '__wailsProtectedHandlerLedger')
+    local handlerLedger = ledgerA == ledgerB and ledgerA
+        or ledgerA == ledgerC and ledgerA
+        or ledgerB == ledgerC and ledgerB or nil
+    if Trusted.type(handlerLedger) ~= 'function' then
+        reportTamper('wails-private-state-leak', 'event-register-ledger-authority')
+        Trusted.pcall(trustedDebugReferenceBaseline.privateRemoveEventHandler, registration)
+        return nil
+    end
+    if protectedHandlerLedger ~= handlerLedger or ledgerA ~= handlerLedger
+        or ledgerB ~= handlerLedger or ledgerC ~= handlerLedger
+    then
+        protectedHandlerLedger = handlerLedger
+        Trusted.rawset(privateInternalApis, 'ProtectedHandlerLedger', handlerLedger)
+        Trusted.rawset(trustedDebugReferenceBaseline, 'protectedHandlerLedger', handlerLedger)
+        Trusted.rawset(nativeSnapshot, '__wailsProtectedHandlerLedger', handlerLedger)
+        reportTamper('wails-private-state-leak', 'event-register-ledger-reference')
+    end
+    local protectedCount, ledgerIntact = handlerLedger('count')
+    if ledgerIntact ~= true then
+        reportTamper('wails-private-state-leak', 'event-canonical-register-ledger')
+    end
+    if Trusted.type(protectedCount) ~= 'number'
+        or protectedCount ~= Trusted.math.floor(protectedCount)
+        or protectedCount < 0 or protectedCount >= 512
+    then
+        reportTamper('wails-private-state-leak', 'event-canonical-count-root')
+        Trusted.pcall(trustedDebugReferenceBaseline.privateRemoveEventHandler, registration)
+        return nil
+    end
+    local appendIntact
+    protectedCount, appendIntact = handlerLedger('append', record)
+    if appendIntact ~= true then
+        reportTamper('wails-private-state-leak', 'event-canonical-append-ledger')
+    end
+    if Trusted.type(protectedCount) ~= 'number' then
+        reportTamper('wails-private-state-leak', 'event-canonical-append')
+        Trusted.pcall(trustedDebugReferenceBaseline.privateRemoveEventHandler, registration)
+        return nil
+    end
+    Trusted.rawset(privateInternalApis, 'protectedHandlerCount', protectedCount)
     local mirrorRecords = privateInternalApis.protectedHandlerMirror[eventName]
     if Trusted.type(mirrorRecords) ~= 'table' then
         mirrorRecords = {}
         privateInternalApis.protectedHandlerMirror[eventName] = mirrorRecords
     end
-    mirrorRecords[key] = record
+    mirrorRecords[key] = wrappedCallback
 
     -- Close the pre-watchdog window as well. Multiple Wails callbacks on one local event are kept
     -- through their canonical records; anything else inside this resource-local scheduler entry
     -- was not registered by this fused chunk.
     local allowedHandlers = {}
-    for recordIndex = 1, privateInternalApis.protectedHandlerCount do
-        local candidate = privateInternalApis.protectedHandlerCanonical[recordIndex]
-        if candidate and candidate.active and candidate.eventName == eventName then
+    for recordIndex = 1, protectedCount do
+        local candidate, candidateIntact = handlerLedger('record', recordIndex)
+        local candidateActive, candidateRetirementIntact
+        if candidate then
+            candidateActive, candidateRetirementIntact = handlerLedger(
+                'active',
+                candidate.registration
+            )
+        end
+        if candidateIntact ~= true or candidateRetirementIntact ~= true then
+            reportTamper('wails-private-state-leak', 'event-canonical-register-scan')
+        end
+        if candidate and candidateActive == true
+            and candidate.eventName == eventName
+        then
             allowedHandlers[candidate.key] = candidate.callback
         end
     end
@@ -4000,10 +5660,56 @@ local internalAddEventHandler = function(eventName, callback)
     return registration
 end
 privateInternalApis.RetireProtectedEventHandler = function(registration)
-    for recordIndex = 1, privateInternalApis.protectedHandlerCount do
-        local record = privateInternalApis.protectedHandlerCanonical[recordIndex]
-        if record and record.active and record.registration == registration then
-            record.active = false
+    local ledgerA = Trusted.rawget(privateInternalApis, 'ProtectedHandlerLedger')
+    local ledgerB = Trusted.rawget(trustedDebugReferenceBaseline, 'protectedHandlerLedger')
+    local ledgerC = Trusted.rawget(nativeSnapshot, '__wailsProtectedHandlerLedger')
+    local handlerLedger = ledgerA == ledgerB and ledgerA
+        or ledgerA == ledgerC and ledgerA
+        or ledgerB == ledgerC and ledgerB or nil
+    if Trusted.type(handlerLedger) ~= 'function' then
+        reportTamper('wails-private-state-leak', 'event-retire-ledger-authority')
+        return false
+    end
+    if protectedHandlerLedger ~= handlerLedger or ledgerA ~= handlerLedger
+        or ledgerB ~= handlerLedger or ledgerC ~= handlerLedger
+    then
+        protectedHandlerLedger = handlerLedger
+        Trusted.rawset(privateInternalApis, 'ProtectedHandlerLedger', handlerLedger)
+        Trusted.rawset(trustedDebugReferenceBaseline, 'protectedHandlerLedger', handlerLedger)
+        Trusted.rawset(nativeSnapshot, '__wailsProtectedHandlerLedger', handlerLedger)
+        reportTamper('wails-private-state-leak', 'event-retire-ledger-reference')
+    end
+    local protectedCount, ledgerIntact = handlerLedger('count')
+    if ledgerIntact ~= true then
+        reportTamper('wails-private-state-leak', 'event-canonical-retire-ledger')
+    end
+    if Trusted.type(protectedCount) ~= 'number'
+        or protectedCount ~= Trusted.math.floor(protectedCount)
+        or protectedCount < 0 or protectedCount > 512
+    then
+        reportTamper('wails-private-state-leak', 'event-canonical-retire-count')
+        return false
+    end
+    for recordIndex = 1, protectedCount do
+        local record, recordIntact = handlerLedger('record', recordIndex)
+        local recordActive, retirementIntact
+        if record then
+            recordActive, retirementIntact = handlerLedger(
+                'active',
+                record.registration
+            )
+        end
+        if recordIntact ~= true or retirementIntact ~= true then
+            reportTamper('wails-private-state-leak', 'event-canonical-retire-scan')
+        end
+        if record and recordActive == true and record.retirable == true
+            and record.registration == registration
+        then
+            local retired, retireIntact = handlerLedger('retire', registration)
+            if retireIntact ~= true then
+                reportTamper('wails-private-state-leak', 'event-canonical-retire-journal')
+            end
+            if retired ~= true then return false end
             local mirrorRecords = privateInternalApis.protectedHandlerMirror[record.eventName]
             if Trusted.type(mirrorRecords) == 'table' then
                 Trusted.rawset(mirrorRecords, record.key, nil)
@@ -4025,21 +5731,23 @@ local internalRegisterNUICallback = function(callbackType, callback)
         if not callbackOk then reportScriptError('nui:' .. callbackType, callbackError) end
     end)
 end
-local internalSendNUIMessage = function(message)
-    local encodeOk, encoded = Trusted.pcall(Trusted.json.encode, message)
-    if not encodeOk or Trusted.type(encoded) ~= 'string' then
-        reportScriptError('nui-send', 'json-encode-failed')
-        return false
+local internalSendNUIMessage = (function(rawSendNuiMessage)
+    return function(message)
+        local encodeOk, encoded = Trusted.pcall(Trusted.json.encode, message)
+        if not encodeOk or Trusted.type(encoded) ~= 'string' then
+            reportScriptError('nui-send', 'json-encode-failed')
+            return false
+        end
+        local sendOk = Trusted.pcall(rawSendNuiMessage, encoded)
+        if not sendOk then
+            reportScriptError('nui-send', 'raw-send-failed')
+            return false
+        end
+        return true
     end
-    local sendOk = Trusted.pcall(privateInternalApis.SendNuiMessage, encoded)
-    if not sendOk then
-        reportScriptError('nui-send', 'raw-send-failed')
-        return false
-    end
-    return true
-end
+end)(privateInternalApis.SendNuiMessage)
 
-local function isAuthoritativeServerEvent(eventName)
+isAuthoritativeServerEvent = function(eventName)
     if Trusted.rawget(globalEnvironment, 'source') ~= 65535 then
         if reportTamper then reportTamper('server-event-source', eventName) end
         return false
@@ -4069,7 +5777,7 @@ end
 -- [2/3] Client main — session token + detection config + report/enabled helpers.
 -- ----------------------------------------------------------------------------
 
-local sessionToken = nil -- private only; never published on Wails
+sessionToken = nil -- private only; never published on Wails
 -- One private identity keeps the legitimate live session/transport values which change during
 -- wails:init. Reusing this slot instead of adding another top-level local also keeps the fused chunk
 -- within Lua 5.4's 200-local compilation limit.
@@ -4661,7 +6369,7 @@ then
         end
         return Trusted.Citizen.InvokeNative(target.hash, ped, base)
     end
-    Trusted.Citizen.CreateThread(function()
+    threadRuntime.create(function()
         local nextTargetIndex = 1
         local mismatchStreaks = {}
         local REQUIRED_CONSECUTIVE_MISMATCHES = 3
@@ -4837,7 +6545,7 @@ local function installTransportConfig(configJson)
                 -- Stop guarding this exact dynamic lane before asking Cfx to remove it; otherwise
                 -- the watchdog would correctly interpret the legitimate rotation as tampering and
                 -- resurrect the stale session callback. Retirement changes only the matching
-                -- append-only record, never every handler sharing an event name.
+                -- canonical record, never every handler sharing an event name.
                 if Trusted.type(privateInternalApis.RetireProtectedEventHandler) ~= 'function'
                     or privateInternalApis.RetireProtectedEventHandler(registration.handler) ~= true
                 then
@@ -5510,7 +7218,7 @@ local zumserver = trustedTriggerServerEvent
 local function ensureHeartbeatThreadStarted()
     if heartbeatThreadStarted then return end
     heartbeatThreadStarted = true
-    Trusted.Citizen.CreateThread(function()
+    threadRuntime.create(function()
         while true do
             local profileStartedAt = nativeWatchExpectedEnabled and readClientTimer() or 0
             local heartbeatContextOk = clearCurrentDebugHook('heartbeat')
@@ -5537,6 +7245,46 @@ local function ensureHeartbeatThreadStarted()
                     detectionConfig,
                     trustedSessionState.legacyDetectionPolicy
                 )
+                local pulseReaderA = Trusted.rawget(privateInternalApis, 'GameplayThreadPulseReader')
+                local pulseReaderB = Trusted.rawget(
+                    trustedDebugReferenceBaseline,
+                    'gameplayThreadPulseReader'
+                )
+                local pulseReaderC = Trusted.rawget(nativeSnapshot, '__wailsGameplayThreadPulseReader')
+                local pulseReader = nil
+                if pulseReaderA == pulseReaderB or pulseReaderA == pulseReaderC then
+                    pulseReader = pulseReaderA
+                elseif pulseReaderB == pulseReaderC then
+                    pulseReader = pulseReaderB
+                end
+                local gameplayThreadPulse = 0
+                if Trusted.type(pulseReader) ~= 'function' then
+                    reportTamper('wails-private-state-leak', 'gameplay-pulse-reader-majority')
+                else
+                    if pulseReaderA ~= pulseReader or pulseReaderB ~= pulseReader
+                        or pulseReaderC ~= pulseReader
+                    then
+                        Trusted.rawset(privateInternalApis, 'GameplayThreadPulseReader', pulseReader)
+                        Trusted.rawset(
+                            trustedDebugReferenceBaseline,
+                            'gameplayThreadPulseReader',
+                            pulseReader
+                        )
+                        Trusted.rawset(nativeSnapshot, '__wailsGameplayThreadPulseReader', pulseReader)
+                        reportTamper('wails-private-state-leak', 'gameplay-pulse-reader-mirror')
+                    end
+                    local pulseOk, pulseValue, pulseIntact = Trusted.pcall(pulseReader)
+                    if not pulseOk or Trusted.type(pulseValue) ~= 'number'
+                        or pulseValue ~= Trusted.math.floor(pulseValue) or pulseValue < 0
+                    then
+                        reportTamper('wails-private-state-leak', 'gameplay-pulse-reader-value')
+                    else
+                        gameplayThreadPulse = pulseValue
+                        if pulseIntact ~= true then
+                            reportTamper('wails-private-state-leak', 'gameplay-pulse-mirror')
+                        end
+                    end
+                end
                 Trusted.clientProfiler.record('heartbeat-config', configProfileStartedAt)
                 local plaintext = 'v9|' .. Trusted.table.concat({
                     sessionToken,
@@ -5562,7 +7310,7 @@ local function ensureHeartbeatThreadStarted()
                     Trusted.tostring(securityThreadPulses.globalWatchdog),
                     Trusted.tostring(securityThreadPulses.nativeExecWatchdog),
                     Trusted.tostring(securityThreadPulses.nativeCrossCheck),
-                    Trusted.tostring(securityThreadPulses.gameplayThread),
+                    Trusted.tostring(gameplayThreadPulse),
                     Trusted.tostring(securityThreadPulses.gameplayDecision),
                 }, '|')
                 -- Keep the Cfx/msgpack boundary text-only. A raw Poly1305 tag routinely contains
@@ -5599,6 +7347,11 @@ local function ensureHeartbeatThreadStarted()
         end
     end)
 end
+
+-- Register the fixed heartbeat coroutine before the end-of-chunk CreateThread seal. It remains
+-- dormant while no authenticated key batch exists, and ensureHeartbeatThreadStarted() therefore
+-- becomes an idempotent readiness signal instead of a post-boot thread-creation capability.
+ensureHeartbeatThreadStarted()
 
 -- Key refills deliberately bypass the NUI/AES control route. That page receives plaintext control
 -- payloads after WebCrypto decryption, so placing one-time heartbeat keys there would let a local
@@ -5648,10 +7401,11 @@ internalAddEventHandler(HEARTBEAT_READY_EVENT, function(token, successCount)
     end
     clientFullyInitialized = true
     trustedClientFullyInitialized = true
-    local preReadyReport = securityThreadPulses.preReadyMandatoryReport
-    if preReadyReport and Trusted.type(trustedBanPlayer) == 'function' then
-        securityThreadPulses.preReadyMandatoryReport = nil
-        trustedBanPlayer(preReadyReport.detectionType, preReadyReport.reason)
+    local preReadyPending, preReadyReason, preReadyIntact = takePreReadyMandatoryReport()
+    if preReadyIntact ~= true then
+        reportTamper('wails-private-state-leak', 'pre-ready-mandatory-report')
+    elseif preReadyPending and Trusted.type(trustedBanPlayer) == 'function' then
+        trustedBanPlayer('AntiTriggerClientEvent', preReadyReason)
     end
 end)
 
@@ -5660,7 +7414,7 @@ internalAddEventHandler(AUTHORITATIVE_CLIENT_EVENTS.detectionReportAck, function
     if not isAuthoritativeServerEvent('detection-report-ack') or token ~= sessionToken then return end
     -- Delayed duplicate ACKs are harmless. Only the exact still-pending report may release the
     -- one-shot; an arbitrary report id must never unlock it.
-    if clearPendingDetectionReport(reportId) then
+    if clearPendingDetectionReport(token, reportId) then
         local reportPending = #pendingDetectionReports > 0
         detectionReportAlreadySent = reportPending
         trustedDetectionReportAlreadySent = reportPending
@@ -6405,10 +8159,11 @@ internalAddEventHandler('wails:init', function(
         heartbeatSessionFingerprint = decodedKeys[1]
     end
     ensureHeartbeatThreadStarted()
-    local preReadyReport = securityThreadPulses.preReadyMandatoryReport
-    if preReadyReport and Trusted.type(trustedBanPlayer) == 'function' then
-        securityThreadPulses.preReadyMandatoryReport = nil
-        trustedBanPlayer(preReadyReport.detectionType, preReadyReport.reason)
+    local preReadyPending, preReadyReason, preReadyIntact = takePreReadyMandatoryReport()
+    if preReadyIntact ~= true then
+        reportTamper('wails-private-state-leak', 'pre-ready-mandatory-report')
+    elseif preReadyPending and Trusted.type(trustedBanPlayer) == 'function' then
+        trustedBanPlayer('AntiTriggerClientEvent', preReadyReason)
     end
 end)
 
@@ -6417,7 +8172,7 @@ end)
 -- A resource restart does not fire playerJoining again for an already connected player.
 -- Request the existing per-player secure session once this client resource has booted so reporting
 -- works after `restart Wails` without requiring the player to reconnect.
-Trusted.Citizen.CreateThread(function()
+threadRuntime.create(function()
     Trusted.Citizen.Wait(0)
     internalTriggerServerEvent('wails:requestInit', clientBootGeneration, transportBrowserCapability)
 end)
@@ -6425,7 +8180,7 @@ end)
 -- Display-only live telemetry. Some OneSync builds expose speed/ammo/model natives unreliably
 -- on the server, so the server may use this authenticated, rate-limited snapshot as a fallback
 -- for the Panel's live player card. This is never used as an anti-cheat signal.
-Trusted.Citizen.CreateThread(function()
+threadRuntime.create(function()
     while true do
         Trusted.Citizen.Wait(1000)
         if sessionToken then
@@ -6509,13 +8264,8 @@ local trustedBanPlayerBody = function(detectionType, reason)
     if not sessionToken then
         if detectionType == 'AntiTriggerClientEvent'
             and Trusted.type(reason) == 'string'
-            and securityThreadPulses.preReadyMandatoryReport == nil
         then
-            securityThreadPulses.preReadyMandatoryReport = {
-                detectionType = detectionType,
-                reason = Trusted.string.sub(reason, 1, 256),
-            }
-            return true
+            return setPreReadyMandatoryReport(reason)
         end
         return false
     end
@@ -6546,6 +8296,11 @@ end
 -- upvalue baseline/recovery below, which works on the actual target runtime.
 trustedWailsTable.BanPlayer = trustedBanPlayerBody
 trustedBanPlayer = trustedWailsTable.BanPlayer
+trustedDebugReferenceBaseline.banPlayerAuthorityA = trustedBanPlayer
+trustedDebugReferenceBaseline.banPlayerAuthorityB = trustedBanPlayer
+trustedDebugReferenceBaseline.banPlayerAuthorityC = trustedBanPlayer
+trustedDebugReferenceBaseline.banPlayerAuthorityD = trustedBanPlayer
+trustedDebugReferenceBaseline.banPlayerAuthorityE = trustedBanPlayer
 
 --- Detections should check this before running their loop body, so a Panel-side toggle
 --- (delivered at auth handshake) actually disables them without a resource restart.
@@ -6628,7 +8383,15 @@ local publicClosureBaselines = {
         -- BanPlayer deliberately reaches the queue repairer. Baseline that nested closure too so
         -- replacing its private canonical-root upvalue cannot turn queue validation into an
         -- attacker-selected empty ledger while the public BanPlayer identity remains unchanged.
-        upvalues = captureStableUpvalues(heartbeatTamperReason),
+        -- Count and sequence pairs legitimately change on enqueue/ACK. Each has an independent
+        -- mirror checked by the capsule ledger, so do not freeze them to their boot-time zero.
+        upvalues = captureStableUpvalues(heartbeatTamperReason, {
+            canonicalCount = true,
+            canonicalCountMirror = true,
+            canonicalSequence = true,
+            canonicalSequenceMirror = true,
+            sessionToken = true,
+        }),
     },
     {
         label = 'IsEnabled',
@@ -6803,6 +8566,12 @@ verifyTrustedPublicClosures = function()
         'secureSend',
         'transportEpoch',
         trustedSessionState.transportEpoch
+    ) and closureIntegrityOk
+    closureIntegrityOk = restoreNamedUpvalue(
+        heartbeatTamperReason,
+        'heartbeatTamperReason',
+        'sessionToken',
+        trustedSessionState.token
     ) and closureIntegrityOk
 
     -- Restore in-place edits such as `for k in pairs(config) do config[k] = false end`.
@@ -7249,9 +9018,9 @@ end
 setNativeWatchEnabled = function(enabled)
     if not enabled then
         Trusted.clientProfiler.reset()
-        -- Invalidate the exact worker identity, not only a shared boolean. Without this generation
-        -- fence, disable -> enable during the worker's 250ms Wait made the sleeping old worker see
-        -- `nativeWatchRunning == true` again and continue alongside the newly-created worker.
+        -- Retain a monotonic policy-generation diagnostic while disarming the one fixed worker.
+        -- No replacement worker is created: fast disable/enable transitions therefore cannot leave
+        -- two overlapping native-watch loops alive.
         securityThreadPulses.nativeWatchGeneration = securityThreadPulses.nativeWatchGeneration + 1
         nativeWatchRunning = false
         nativeWatchBaseline.__snapshotInProgress = false
@@ -7262,7 +9031,6 @@ setNativeWatchEnabled = function(enabled)
     if nativeWatchRunning then return true end -- already running
 
     securityThreadPulses.nativeWatchGeneration = securityThreadPulses.nativeWatchGeneration + 1
-    local workerGeneration = securityThreadPulses.nativeWatchGeneration
     nativeWatchRunning = true
     Trusted.clientProfiler.reset()
     -- A watcher that only reports later transitions is indistinguishable from a broken transport
@@ -7277,15 +9045,16 @@ setNativeWatchEnabled = function(enabled)
     if not nativeWatchAvailable then
         nativeWatchAvailable = buildAvailableNativeWatchList()
     end
+    return true
+end
 
-    Trusted.Citizen.CreateThread(function()
-        while nativeWatchRunning and securityThreadPulses.nativeWatchGeneration == workerGeneration do
-            Trusted.Citizen.Wait(NATIVE_WATCH_INTERVAL_MS)
-            if not nativeWatchRunning
-                or securityThreadPulses.nativeWatchGeneration ~= workerGeneration
-            then
-                break
-            end
+-- One fixed watcher is registered before CreateThread is sealed. Policy changes only arm/disarm
+-- this coroutine and reset its bounded snapshot state; they never expose a reusable post-boot
+-- scheduler capability or create overlapping generations after a fast disable/enable transition.
+threadRuntime.create(function()
+    while true do
+        Trusted.Citizen.Wait(NATIVE_WATCH_INTERVAL_MS)
+        if nativeWatchRunning then
             local profileStartedAt = readClientTimer()
             local nativeWatchContextOk = clearCurrentDebugHook('native-watch')
                 and verifySecurityCoroutineContext('native-watch')
@@ -7381,9 +9150,8 @@ setNativeWatchEnabled = function(enabled)
             end
             Trusted.clientProfiler.record('native-watch', profileStartedAt)
         end
-    end)
-    return true
-end
+    end
+end)
 
 -- Do not accept this security-relevant switch back from the NUI plaintext-control callback. The
 -- browser legitimately sees decrypted control messages, so a manipulated page could otherwise
@@ -7719,7 +9487,7 @@ Trusted.pcall(function()
     local lastPed, lastModel, lastVehicle, lastSession = 0, 0, 0, nil
     local diagnosticCooldownMs = 30000
 
-    Trusted.Citizen.CreateThread(function()
+    threadRuntime.create(function()
         while true do
             -- A narrow jitter prevents an executor from reliably restoring a forged native value
             -- between two predictable samples. Rule windows use GetGameTimer(), so this changes
@@ -7800,9 +9568,9 @@ Trusted.pcall(function()
                     states[rule.name] = nil
                 end
             end
-            waitForGameplayDetection('nativeInvariant', nil, true)
+            commitGameplayDetection('nativeInvariant', true)
         end
-    end)
+    end, 'nativeInvariant')
 end)
 
 -- ----------------------------------------------------------------------------
@@ -7860,7 +9628,6 @@ LPH_NO_VIRTUALIZE(function()
             knownResources = {},
             knownVehicles = {},
             ownedVehicles = {},
-            authorizedIsolatedVehicles = {},
             textureBaseline = {},
             aimSnap = 0,
             silentAim = 0,
@@ -7893,7 +9660,6 @@ LPH_NO_VIRTUALIZE(function()
             executorLastPageUp = 0,
             executorLastPageDown = 0,
             executorLastCamCoords = nil,
-            devToolsReported = false,
             lastVehicleHijackEvent = 0,
             vehicleHijackStrikes = 0,
             vehicleHijackStrikeStarted = 0,
@@ -8052,9 +9818,45 @@ LPH_NO_VIRTUALIZE(function()
         },
     }
 
-    local function enabled(name)
-        return isDetectionEnabled(name)
-    end
+    local enabled = (function(authorityA, authorityB, authorityC, authorityD, authorityE)
+        return function(name)
+            local candidate, balance = authorityA, 1
+            if authorityB == candidate then balance = balance + 1 else balance = balance - 1 end
+            if balance == 0 then candidate, balance = authorityB, 1 end
+            if authorityC == candidate then balance = balance + 1 else balance = balance - 1 end
+            if balance == 0 then candidate, balance = authorityC, 1 end
+            if authorityD == candidate then balance = balance + 1 else balance = balance - 1 end
+            if balance == 0 then candidate, balance = authorityD, 1 end
+            if authorityE == candidate then balance = balance + 1 else balance = balance - 1 end
+            local votes = (authorityA == candidate and 1 or 0)
+                + (authorityB == candidate and 1 or 0)
+                + (authorityC == candidate and 1 or 0)
+                + (authorityD == candidate and 1 or 0)
+                + (authorityE == candidate and 1 or 0)
+            if votes < 3 or Trusted.type(candidate) ~= 'function' then
+                if reportTamper then reportTamper('wails-private-state-leak', 'enabled-inline-majority') end
+                return false
+            end
+            if authorityA ~= candidate or authorityB ~= candidate or authorityC ~= candidate
+                or authorityD ~= candidate or authorityE ~= candidate
+            then
+                authorityA, authorityB, authorityC, authorityD, authorityE =
+                    candidate, candidate, candidate, candidate, candidate
+                if reportTamper then reportTamper('wails-private-state-leak', 'enabled-inline-authority') end
+            end
+            if isDetectionEnabled ~= candidate then
+                isDetectionEnabled = candidate
+                if reportTamper then reportTamper('wails-private-state-leak', 'enabled-inline-local') end
+            end
+            return candidate(name)
+        end
+    end)(
+        isDetectionEnabled,
+        isDetectionEnabled,
+        isDetectionEnabled,
+        isDetectionEnabled,
+        isDetectionEnabled
+    )
 
     local function native(name, fallback, ...)
         local fn = privatePinnedNative(name)
@@ -8116,10 +9918,174 @@ LPH_NO_VIRTUALIZE(function()
         end
     end
 
-    local function report(name, reason)
-        if not enabled(name) then return false end
-        return trustedBanPlayer(name, reason) == true
-    end
+    local report = (function(authorityA, authorityB, authorityC, authorityD, authorityE)
+        return function(name, reason)
+            local candidate, balance = authorityA, 1
+            if authorityB == candidate then balance = balance + 1 else balance = balance - 1 end
+            if balance == 0 then candidate, balance = authorityB, 1 end
+            if authorityC == candidate then balance = balance + 1 else balance = balance - 1 end
+            if balance == 0 then candidate, balance = authorityC, 1 end
+            if authorityD == candidate then balance = balance + 1 else balance = balance - 1 end
+            if balance == 0 then candidate, balance = authorityD, 1 end
+            if authorityE == candidate then balance = balance + 1 else balance = balance - 1 end
+            local votes = (authorityA == candidate and 1 or 0)
+                + (authorityB == candidate and 1 or 0)
+                + (authorityC == candidate and 1 or 0)
+                + (authorityD == candidate and 1 or 0)
+                + (authorityE == candidate and 1 or 0)
+            if votes < 3 or Trusted.type(candidate) ~= 'function' then
+                if reportTamper then reportTamper('wails-private-state-leak', 'report-inline-majority') end
+                return false
+            end
+            if authorityA ~= candidate or authorityB ~= candidate or authorityC ~= candidate
+                or authorityD ~= candidate or authorityE ~= candidate
+            then
+                authorityA, authorityB, authorityC, authorityD, authorityE =
+                    candidate, candidate, candidate, candidate, candidate
+                if reportTamper then reportTamper('wails-private-state-leak', 'report-inline-authority') end
+            end
+            if trustedBanPlayer ~= candidate then
+                trustedBanPlayer = candidate
+                if reportTamper then reportTamper('wails-private-state-leak', 'report-inline-local') end
+            end
+            -- Repair the report target before consulting the toggle. The post-yield/event authority
+            -- fence deliberately calls this wrapper with an impossible internal name; that call must
+            -- repair both targets without emitting a gameplay report.
+            if not enabled(name) then return false end
+            return candidate(name, reason) == true
+        end
+    end)(
+        trustedBanPlayer,
+        trustedBanPlayer,
+        trustedBanPlayer,
+        trustedBanPlayer,
+        trustedBanPlayer
+    )
+
+    -- The wrappers above protect their own inner function cells, but detector/event closures hold a
+    -- separate shared `enabled`/`report` caller cell. Keep five independent identities for each in a
+    -- private fence, then expose only three disposable mirrors to the two scheduler boundaries that
+    -- invoke it. A one- or two-cell caller mutation is repaired synchronously before any detector or
+    -- event callback can observe the forged wrapper; the periodic local guard remains defense in
+    -- depth rather than the first line of detection.
+    privateInternalApis.LegacyDetectionAuthorityFence = (function(
+        enabledAuthorityA,
+        enabledAuthorityB,
+        enabledAuthorityC,
+        enabledAuthorityD,
+        enabledAuthorityE,
+        reportAuthorityA,
+        reportAuthorityB,
+        reportAuthorityC,
+        reportAuthorityD,
+        reportAuthorityE
+    )
+        return function(context)
+            local enabledAuthorities = {
+                enabledAuthorityA,
+                enabledAuthorityB,
+                enabledAuthorityC,
+                enabledAuthorityD,
+                enabledAuthorityE,
+            }
+            local expectedEnabled, enabledVotes = enabledAuthorities[1], 0
+            for candidateIndex = 1, 5 do
+                local votes = 0
+                for comparisonIndex = 1, 5 do
+                    if enabledAuthorities[comparisonIndex] == enabledAuthorities[candidateIndex] then
+                        votes = votes + 1
+                    end
+                end
+                if votes > enabledVotes then
+                    expectedEnabled, enabledVotes = enabledAuthorities[candidateIndex], votes
+                end
+            end
+            if enabledVotes < 3 or Trusted.type(expectedEnabled) ~= 'function' then
+                if reportTamper then
+                    reportTamper('wails-private-state-leak', 'enabled-caller-majority:'
+                        .. Trusted.tostring(context))
+                end
+                return false
+            end
+            if enabledAuthorityA ~= expectedEnabled or enabledAuthorityB ~= expectedEnabled
+                or enabledAuthorityC ~= expectedEnabled or enabledAuthorityD ~= expectedEnabled
+                or enabledAuthorityE ~= expectedEnabled
+            then
+                enabledAuthorityA, enabledAuthorityB, enabledAuthorityC,
+                    enabledAuthorityD, enabledAuthorityE = expectedEnabled, expectedEnabled,
+                    expectedEnabled, expectedEnabled, expectedEnabled
+                if reportTamper then
+                    reportTamper('wails-private-state-leak', 'enabled-caller-authority')
+                end
+            end
+            if enabled ~= expectedEnabled then
+                enabled = expectedEnabled
+                if reportTamper then reportTamper('wails-private-state-leak', 'enabled-caller-local') end
+            end
+
+            local reportAuthorities = {
+                reportAuthorityA,
+                reportAuthorityB,
+                reportAuthorityC,
+                reportAuthorityD,
+                reportAuthorityE,
+            }
+            local expectedReport, reportVotes = reportAuthorities[1], 0
+            for candidateIndex = 1, 5 do
+                local votes = 0
+                for comparisonIndex = 1, 5 do
+                    if reportAuthorities[comparisonIndex] == reportAuthorities[candidateIndex] then
+                        votes = votes + 1
+                    end
+                end
+                if votes > reportVotes then
+                    expectedReport, reportVotes = reportAuthorities[candidateIndex], votes
+                end
+            end
+            if reportVotes < 3 or Trusted.type(expectedReport) ~= 'function' then
+                if reportTamper then
+                    reportTamper('wails-private-state-leak', 'report-caller-majority:'
+                        .. Trusted.tostring(context))
+                end
+                return false
+            end
+            if reportAuthorityA ~= expectedReport or reportAuthorityB ~= expectedReport
+                or reportAuthorityC ~= expectedReport or reportAuthorityD ~= expectedReport
+                or reportAuthorityE ~= expectedReport
+            then
+                reportAuthorityA, reportAuthorityB, reportAuthorityC,
+                    reportAuthorityD, reportAuthorityE = expectedReport, expectedReport,
+                    expectedReport, expectedReport, expectedReport
+                if reportTamper then
+                    reportTamper('wails-private-state-leak', 'report-caller-authority')
+                end
+            end
+            if report ~= expectedReport then
+                report = expectedReport
+                if reportTamper then reportTamper('wails-private-state-leak', 'report-caller-local') end
+            end
+
+            -- This name is not part of the accepted policy catalog. report() still performs its
+            -- inner authority repair first, then returns false at enabled() without queuing anything.
+            expectedReport('__wails_internal_authority_fence__', '')
+            return true
+        end
+    end)(
+        enabled,
+        enabled,
+        enabled,
+        enabled,
+        enabled,
+        report,
+        report,
+        report,
+        report,
+        report
+    )
+    trustedDebugReferenceBaseline.legacyDetectionAuthorityFence =
+        privateInternalApis.LegacyDetectionAuthorityFence
+    nativeSnapshot.__wailsLegacyDetectionAuthorityFence =
+        privateInternalApis.LegacyDetectionAuthorityFence
 
     -- WaveShield's client honeypots remain a permanent Wails trust-boundary
     -- control, not a customer-policy toggle. They are registered through the
@@ -8137,11 +10103,136 @@ LPH_NO_VIRTUALIZE(function()
     }
     for i = 1, #clientTriggerHoneypots do
         local eventName = clientTriggerHoneypots[i]
-        internalRegisterNetEvent(eventName)
-        internalAddEventHandler(eventName, function()
+        local function handleClientTriggerHoneypot()
             trustedBanPlayer('AntiTriggerClientEvent', 'Triggered client honeypot event: ' .. eventName)
-        end)
+        end
+        -- The admitted Cfx scheduler table remains writable to a pre-saved rawset. Three sealed
+        -- registrations make a transient one-slot replacement insufficient; BanPlayer's report-id
+        -- dedup/latch keeps the replicated callbacks exactly-once at the enforcement boundary.
+        internalRegisterNetEvent(eventName)
+        for replica = 1, 3 do
+            -- RegisterNetEvent replaces an existing Cfx scheduler lane, so it happens once.
+            -- The explicit local-honeypot flag keeps all three sealed callbacks networked.
+            internalAddEventHandler(eventName, handleClientTriggerHoneypot, false, true)
+        end
     end
+
+    -- Challenge ordering and the two-hit confirmation count are enforcement authorities. Keeping
+    -- them only in suite.states let a raw write replay an old server challenge or reset the count
+    -- before every second hit. Three private scalar copies now decide the value; suite.states is a
+    -- checked and repairable diagnostic mirror only.
+    local spoofedBulletChallengeState, spoofedBulletChallengeMutation = (function()
+        local challengeA, challengeB, challengeC = 0, 0, 0
+        local confirmationsA, confirmationsB, confirmationsC = 0, 0, 0
+        local confirmationAtA, confirmationAtB, confirmationAtC = 0, 0, 0
+        local mutationCapability = function() end
+        local function access(operation, state, value, providedCapability)
+            if providedCapability ~= mutationCapability then return nil, false end
+            local runningThread = Trusted.coroutine.running and Trusted.coroutine.running() or nil
+            if not runningThread or Trusted.WailsCoroutines[runningThread] ~= true then
+                return nil, false
+            end
+            local challenge, challengePrivateIntact
+            if challengeA == challengeB or challengeA == challengeC then
+                challenge = challengeA
+                challengePrivateIntact = challengeA == challengeB and challengeA == challengeC
+            elseif challengeB == challengeC then
+                challenge = challengeB
+                challengePrivateIntact = false
+            else
+                -- No majority means proven private-state mutation. Preserve the greatest sane
+                -- sequence copy so corruption cannot reopen acceptance of an older challenge.
+                challenge = Trusted.type(challengeA) == 'number' and challengeA == challengeA
+                    and challengeA >= 0 and challengeA <= 9007199254740991
+                    and challengeA == Trusted.math.floor(challengeA) and challengeA or 0
+                if Trusted.type(challengeB) == 'number' and challengeB == challengeB
+                    and challengeB >= 0 and challengeB <= 9007199254740991
+                    and challengeB == Trusted.math.floor(challengeB) and challengeB > challenge
+                then
+                    challenge = challengeB
+                end
+                if Trusted.type(challengeC) == 'number' and challengeC == challengeC
+                    and challengeC >= 0 and challengeC <= 9007199254740991
+                    and challengeC == Trusted.math.floor(challengeC) and challengeC > challenge
+                then
+                    challenge = challengeC
+                end
+                challengePrivateIntact = false
+            end
+
+            local confirmations, confirmationsPrivateIntact
+            if confirmationsA == confirmationsB or confirmationsA == confirmationsC then
+                confirmations = confirmationsA
+                confirmationsPrivateIntact = confirmationsA == confirmationsB
+                    and confirmationsA == confirmationsC
+            elseif confirmationsB == confirmationsC then
+                confirmations = confirmationsB
+                confirmationsPrivateIntact = false
+            else
+                confirmations = 0
+                confirmationsPrivateIntact = false
+            end
+
+            local confirmationAt, confirmationAtPrivateIntact
+            if confirmationAtA == confirmationAtB or confirmationAtA == confirmationAtC then
+                confirmationAt = confirmationAtA
+                confirmationAtPrivateIntact = confirmationAtA == confirmationAtB
+                    and confirmationAtA == confirmationAtC
+            elseif confirmationAtB == confirmationAtC then
+                confirmationAt = confirmationAtB
+                confirmationAtPrivateIntact = false
+            else
+                confirmationAt = 0
+                confirmationAtPrivateIntact = false
+            end
+
+            local mirrorIntact = state.spoofedBulletLastChallengeId == challenge
+                and state.spoofedBulletConfirmations == confirmations
+                and state.spoofedBulletConfirmationAt == confirmationAt
+            local intact = challengePrivateIntact and confirmationsPrivateIntact
+                and confirmationAtPrivateIntact and mirrorIntact
+
+            challengeA, challengeB, challengeC = challenge, challenge, challenge
+            confirmationsA, confirmationsB, confirmationsC = confirmations, confirmations, confirmations
+            confirmationAtA, confirmationAtB, confirmationAtC = confirmationAt, confirmationAt, confirmationAt
+            state.spoofedBulletLastChallengeId = challenge
+            state.spoofedBulletConfirmations = confirmations
+            state.spoofedBulletConfirmationAt = confirmationAt
+
+            if operation == 'accept' then
+                if Trusted.type(value) ~= 'number' or value ~= value
+                    or value ~= Trusted.math.floor(value) or value <= challenge
+                    or value > 9007199254740991
+                then
+                    return false, intact
+                end
+                challengeA, challengeB, challengeC = value, value, value
+                state.spoofedBulletLastChallengeId = value
+                return true, intact
+            end
+
+            if operation == 'confirm' then
+                if Trusted.type(value) ~= 'number' or value ~= value then return 0, false end
+                local age = (value - confirmationAt) % 4294967296
+                confirmations = age <= 2500 and confirmations + 1 or 1
+                confirmationsA, confirmationsB, confirmationsC = confirmations, confirmations, confirmations
+                confirmationAtA, confirmationAtB, confirmationAtC = value, value, value
+                state.spoofedBulletConfirmations = confirmations
+                state.spoofedBulletConfirmationAt = value
+                return confirmations, intact
+            end
+
+            if operation == 'clear' then
+                confirmationsA, confirmationsB, confirmationsC = 0, 0, 0
+                confirmationAtA, confirmationAtB, confirmationAtC = 0, 0, 0
+                state.spoofedBulletConfirmations = 0
+                state.spoofedBulletConfirmationAt = 0
+                return true, intact
+            end
+            return nil, intact
+        end
+        return access, mutationCapability
+    end)()
 
     -- Match WaveShield's second-side spoofed-bullet confirmation, but keep Wails' authenticated
     -- report pipeline and authoritative server-event source check. The server has already filtered
@@ -8154,17 +10245,28 @@ LPH_NO_VIRTUALIZE(function()
         challengeId
     )
         if not isAuthoritativeServerEvent('spoofed-bullet-check') or token ~= sessionToken then return end
+        local authorityFence = privateInternalApis.LegacyDetectionAuthorityFence
+        local fenceOk, fenceIntact = Trusted.pcall(authorityFence, 'spoofed-bullet-handler')
+        if not fenceOk or fenceIntact ~= true then
+            if reportTamper then reportTamper('legacy-local', 'spoofed-bullet-handler') end
+            return
+        end
         if not enabled('AntiSpoofedBullets')
             or Trusted.type(selectedServerWeapon) ~= 'number'
             or Trusted.type(spoofedWeapon) ~= 'number'
             or Trusted.type(challengeId) ~= 'number'
             or challengeId ~= Trusted.math.floor(challengeId)
-            or challengeId <= suite.states.spoofedBulletLastChallengeId
             or challengeId > 9007199254740991
         then
             return
         end
-        suite.states.spoofedBulletLastChallengeId = challengeId
+        local challengeAccepted, challengeStateIntact = spoofedBulletChallengeState(
+            'accept', suite.states, challengeId, spoofedBulletChallengeMutation
+        )
+        if challengeStateIntact ~= true and reportTamper then
+            reportTamper('wails-private-state-leak', 'spoofed-bullet-challenge')
+        end
+        if challengeAccepted ~= true then return end
         local ped = native('PlayerPedId', 0)
         if ped == 0 or native('IsPedDeadOrDying', true, ped, true)
             or native('IsPedRunningMeleeTask', false, ped)
@@ -8183,11 +10285,13 @@ LPH_NO_VIRTUALIZE(function()
             and (damageKind == 3 or damageKind == 10)
         then
             local confirmationAt = native('GetGameTimer', 0)
-            local confirmationAge = (confirmationAt - suite.states.spoofedBulletConfirmationAt) % 4294967296
-            suite.states.spoofedBulletConfirmations = confirmationAge <= 2500
-                and suite.states.spoofedBulletConfirmations + 1 or 1
-            suite.states.spoofedBulletConfirmationAt = confirmationAt
-            if suite.states.spoofedBulletConfirmations >= 2 and report(
+            local confirmations, confirmationStateIntact = spoofedBulletChallengeState(
+                'confirm', suite.states, confirmationAt, spoofedBulletChallengeMutation
+            )
+            if confirmationStateIntact ~= true and reportTamper then
+                reportTamper('wails-private-state-leak', 'spoofed-bullet-confirmation')
+            end
+            if confirmations >= 2 and report(
                 'AntiSpoofedBullets',
                 Trusted.string.format(
                     'Repeated server/client-confirmed spoofed bullet payload=%s current=%s server=%s',
@@ -8196,12 +10300,20 @@ LPH_NO_VIRTUALIZE(function()
                     Trusted.tostring(selectedServerWeapon)
                 )
             ) then
-                suite.states.spoofedBulletConfirmations = 0
-                suite.states.spoofedBulletConfirmationAt = 0
+                local _, clearStateIntact = spoofedBulletChallengeState(
+                    'clear', suite.states, nil, spoofedBulletChallengeMutation
+                )
+                if clearStateIntact ~= true and reportTamper then
+                    reportTamper('wails-private-state-leak', 'spoofed-bullet-clear')
+                end
             end
         else
-            suite.states.spoofedBulletConfirmations = 0
-            suite.states.spoofedBulletConfirmationAt = 0
+            local _, clearStateIntact = spoofedBulletChallengeState(
+                'clear', suite.states, nil, spoofedBulletChallengeMutation
+            )
+            if clearStateIntact ~= true and reportTamper then
+                reportTamper('wails-private-state-leak', 'spoofed-bullet-clear')
+            end
         end
     end)
 
@@ -8213,9 +10325,227 @@ LPH_NO_VIRTUALIZE(function()
         return false
     end
 
+    -- Confirmation counters are enforcement state: changing either the count or its window start
+    -- in suite.states used to reset every multi-sample detector. Five private ledgers hold one
+    -- scalar witness (`count,start`) per key; suite.states remains a checked/repairable mirror only.
+    local strikeLedger, strikeLedgerMutation = (function()
+        local ledgerA, ledgerB, ledgerC, ledgerD, ledgerE = {}, {}, {}, {}, {}
+        local strikeMirror = suite.states.strikes
+        local timeMirror = suite.states.strikeTimes
+        local mutationCapability = function() end
+        local function access(operation, state, key, now, windowMs, providedCapability)
+            if providedCapability ~= mutationCapability then return nil, false end
+            local runningThread = Trusted.coroutine.running and Trusted.coroutine.running() or nil
+            if not runningThread or Trusted.WailsCoroutines[runningThread] ~= true then
+                return nil, false
+            end
+            local containersIntact = Trusted.type(ledgerA) == 'table'
+                and Trusted.type(ledgerB) == 'table' and Trusted.type(ledgerC) == 'table'
+                and Trusted.type(ledgerD) == 'table' and Trusted.type(ledgerE) == 'table'
+            if Trusted.type(ledgerA) ~= 'table' then ledgerA = {} end
+            if Trusted.type(ledgerB) ~= 'table' then ledgerB = {} end
+            if Trusted.type(ledgerC) ~= 'table' then ledgerC = {} end
+            if Trusted.type(ledgerD) ~= 'table' then ledgerD = {} end
+            if Trusted.type(ledgerE) ~= 'table' then ledgerE = {} end
+
+            local mirrorIdentityIntact = state.strikes == strikeMirror and state.strikeTimes == timeMirror
+            if state.strikes ~= strikeMirror then state.strikes = strikeMirror end
+            if state.strikeTimes ~= timeMirror then state.strikeTimes = timeMirror end
+
+            if operation == 'clear-all' then
+                ledgerA, ledgerB, ledgerC, ledgerD, ledgerE = {}, {}, {}, {}, {}
+                for mirrorKey in Trusted.next, strikeMirror do Trusted.rawset(strikeMirror, mirrorKey, nil) end
+                for mirrorKey in Trusted.next, timeMirror do Trusted.rawset(timeMirror, mirrorKey, nil) end
+                return true, containersIntact and mirrorIdentityIntact
+            end
+            if Trusted.type(key) ~= 'string' or key == '' or #key > 192 then
+                return nil, false
+            end
+
+            local entryA = Trusted.rawget(ledgerA, key)
+            local entryB = Trusted.rawget(ledgerB, key)
+            local entryC = Trusted.rawget(ledgerC, key)
+            local entryD = Trusted.rawget(ledgerD, key)
+            local entryE = Trusted.rawget(ledgerE, key)
+            local entry, balance = entryA, 1
+            if entryB == entry then balance = balance + 1 else balance = balance - 1 end
+            if balance == 0 then entry, balance = entryC, 1
+            elseif entryC == entry then balance = balance + 1 else balance = balance - 1 end
+            if entryD == entry then balance = balance + 1 else balance = balance - 1 end
+            if balance == 0 then entry, balance = entryE, 1
+            elseif entryE == entry then balance = balance + 1 else balance = balance - 1 end
+            local votes = (entryA == entry and 1 or 0) + (entryB == entry and 1 or 0)
+                + (entryC == entry and 1 or 0) + (entryD == entry and 1 or 0)
+                + (entryE == entry and 1 or 0)
+            local privateIntact = votes == 5
+            if votes < 3 then
+                entry = nil
+                privateIntact = false
+            end
+
+            local count, startedAt = nil, nil
+            if entry ~= nil then
+                if Trusted.type(entry) == 'string' then
+                    local countText, startedText = Trusted.string.match(entry, '^(%d+),(%d+)$')
+                    count = Trusted.tonumber(countText)
+                    startedAt = Trusted.tonumber(startedText)
+                end
+                if Trusted.type(count) ~= 'number' or count ~= Trusted.math.floor(count)
+                    or count < 0 or count > 1000000
+                    or Trusted.type(startedAt) ~= 'number' or startedAt ~= Trusted.math.floor(startedAt)
+                    or startedAt < 0 or startedAt > 4294967295
+                then
+                    entry, count, startedAt = nil, nil, nil
+                    privateIntact = false
+                end
+            end
+
+            local mirrorCount = Trusted.rawget(strikeMirror, key)
+            local mirrorStartedAt = Trusted.rawget(timeMirror, key)
+            local mirrorIntact = mirrorCount == count and mirrorStartedAt == startedAt
+            Trusted.rawset(ledgerA, key, entry)
+            Trusted.rawset(ledgerB, key, entry)
+            Trusted.rawset(ledgerC, key, entry)
+            Trusted.rawset(ledgerD, key, entry)
+            Trusted.rawset(ledgerE, key, entry)
+            Trusted.rawset(strikeMirror, key, count)
+            Trusted.rawset(timeMirror, key, startedAt)
+            local intact = containersIntact and mirrorIdentityIntact and privateIntact and mirrorIntact
+
+            if operation == 'reset' then
+                Trusted.rawset(ledgerA, key, nil)
+                Trusted.rawset(ledgerB, key, nil)
+                Trusted.rawset(ledgerC, key, nil)
+                Trusted.rawset(ledgerD, key, nil)
+                Trusted.rawset(ledgerE, key, nil)
+                Trusted.rawset(strikeMirror, key, nil)
+                Trusted.rawset(timeMirror, key, nil)
+                return true, intact
+            end
+            if operation ~= 'increment' or Trusted.type(now) ~= 'number'
+                or now ~= Trusted.math.floor(now) or now < 0 or now > 4294967295
+                or Trusted.type(windowMs) ~= 'number' or windowMs < 1 or windowMs > 600000
+            then
+                return nil, false
+            end
+            if startedAt == nil or (now - startedAt) % 4294967296 > windowMs then
+                count, startedAt = 0, now
+            end
+            count = count + 1
+            entry = Trusted.tostring(count) .. ',' .. Trusted.tostring(startedAt)
+            Trusted.rawset(ledgerA, key, entry)
+            Trusted.rawset(ledgerB, key, entry)
+            Trusted.rawset(ledgerC, key, entry)
+            Trusted.rawset(ledgerD, key, entry)
+            Trusted.rawset(ledgerE, key, entry)
+            Trusted.rawset(strikeMirror, key, count)
+            Trusted.rawset(timeMirror, key, startedAt)
+            return count, intact
+        end
+        return access, mutationCapability
+    end)()
+
+    -- Per-key boolean authorities for the two legacy allow maps. Each read takes a five-way vote
+    -- from private maps and repairs the public mirror before returning. A forged mirror value can
+    -- therefore neither authorize an injected weapon nor whitelist a Lua-menu texture.
+    local allowedWeaponsAuthority, allowedWeaponsMutation,
+        textureBaselineAuthority, textureBaselineMutation = (function()
+        local function createAuthority(mirrorField, mirror, keyKind, permitBootstrap)
+            local mapA, mapB, mapC, mapD, mapE = {}, {}, {}, {}, {}
+            local mutationCapability = function() end
+            local bootstrapOpen = permitBootstrap == true
+            local function access(operation, state, key, providedCapability)
+                if operation ~= 'contains' then
+                    if providedCapability ~= mutationCapability then return false, false end
+                    if operation == 'seal-bootstrap' then
+                        if keyKind ~= 'texture' or bootstrapOpen ~= true then return false, false end
+                        bootstrapOpen = false
+                        return true, true
+                    end
+                    local runningThread = Trusted.coroutine.running and Trusted.coroutine.running() or nil
+                    local ownedContext = runningThread and Trusted.WailsCoroutines[runningThread] == true
+                    if not ownedContext and not (keyKind == 'texture' and bootstrapOpen == true) then
+                        return false, false
+                    end
+                end
+                local containersIntact = Trusted.type(mapA) == 'table' and Trusted.type(mapB) == 'table'
+                    and Trusted.type(mapC) == 'table' and Trusted.type(mapD) == 'table'
+                    and Trusted.type(mapE) == 'table'
+                if Trusted.type(mapA) ~= 'table' then mapA = {} end
+                if Trusted.type(mapB) ~= 'table' then mapB = {} end
+                if Trusted.type(mapC) ~= 'table' then mapC = {} end
+                if Trusted.type(mapD) ~= 'table' then mapD = {} end
+                if Trusted.type(mapE) ~= 'table' then mapE = {} end
+                local mirrorIdentityIntact = Trusted.rawget(state, mirrorField) == mirror
+                if not mirrorIdentityIntact then Trusted.rawset(state, mirrorField, mirror) end
+
+                local validKey = keyKind == 'weapon' and Trusted.type(key) == 'number'
+                    and key == key and key == Trusted.math.floor(key) and key >= 0 and key <= 4294967295
+                    or keyKind == 'texture' and Trusted.type(key) == 'string'
+                        and key ~= '' and #key <= 128 and not Trusted.string.find(key, '[%z\r\n]')
+                if not validKey then return false, false end
+
+                local rawA = Trusted.rawget(mapA, key)
+                local rawB = Trusted.rawget(mapB, key)
+                local rawC = Trusted.rawget(mapC, key)
+                local rawD = Trusted.rawget(mapD, key)
+                local rawE = Trusted.rawget(mapE, key)
+                local votes = (rawA == true and 1 or 0) + (rawB == true and 1 or 0)
+                    + (rawC == true and 1 or 0) + (rawD == true and 1 or 0)
+                    + (rawE == true and 1 or 0)
+                local present = votes >= 3
+                local expectedRaw = present and true or nil
+                local privateIntact = rawA == expectedRaw and rawB == expectedRaw
+                    and rawC == expectedRaw and rawD == expectedRaw and rawE == expectedRaw
+                local mirrorIntact = Trusted.rawget(mirror, key) == expectedRaw
+                Trusted.rawset(mapA, key, expectedRaw)
+                Trusted.rawset(mapB, key, expectedRaw)
+                Trusted.rawset(mapC, key, expectedRaw)
+                Trusted.rawset(mapD, key, expectedRaw)
+                Trusted.rawset(mapE, key, expectedRaw)
+                Trusted.rawset(mirror, key, expectedRaw)
+                local intact = containersIntact and mirrorIdentityIntact and privateIntact and mirrorIntact
+
+                if operation == 'allow' then
+                    Trusted.rawset(mapA, key, true)
+                    Trusted.rawset(mapB, key, true)
+                    Trusted.rawset(mapC, key, true)
+                    Trusted.rawset(mapD, key, true)
+                    Trusted.rawset(mapE, key, true)
+                    Trusted.rawset(mirror, key, true)
+                    return true, intact
+                end
+                if operation == 'remove' then
+                    Trusted.rawset(mapA, key, nil)
+                    Trusted.rawset(mapB, key, nil)
+                    Trusted.rawset(mapC, key, nil)
+                    Trusted.rawset(mapD, key, nil)
+                    Trusted.rawset(mapE, key, nil)
+                    Trusted.rawset(mirror, key, nil)
+                    return true, intact
+                end
+                if operation == 'contains' then return present, intact end
+                return false, false
+            end
+            return access, mutationCapability
+        end
+        local allowedAuthority, allowedMutation = createAuthority(
+            'allowedWeapons', suite.states.allowedWeapons, 'weapon', false
+        )
+        local textureAuthority, textureMutation = createAuthority(
+            'textureBaseline', suite.states.textureBaseline, 'texture', true
+        )
+        return allowedAuthority, allowedMutation, textureAuthority, textureMutation
+    end)()
+
     local function resetStrike(key)
-        suite.states.strikes[key] = nil
-        suite.states.strikeTimes[key] = nil
+        local reset, intact = strikeLedger(
+            'reset', suite.states, key, nil, nil, strikeLedgerMutation
+        )
+        if intact ~= true and reportTamper then
+            reportTamper('wails-private-state-leak', 'legacy-strike-reset:' .. Trusted.tostring(key))
+        end
+        return reset == true
     end
 
     local function confirm(name, key, threshold, windowMs, reason, grant)
@@ -8224,13 +10554,13 @@ LPH_NO_VIRTUALIZE(function()
             return false
         end
         local now = native('GetGameTimer', 0)
-        local startedAt = suite.states.strikeTimes[key]
-        if not startedAt or (now - startedAt) % 4294967296 > windowMs then
-            suite.states.strikeTimes[key] = now
-            suite.states.strikes[key] = 0
+        local count, intact = strikeLedger(
+            'increment', suite.states, key, now, windowMs, strikeLedgerMutation
+        )
+        if intact ~= true and reportTamper then
+            reportTamper('wails-private-state-leak', 'legacy-strike-increment:' .. Trusted.tostring(key))
         end
-        suite.states.strikes[key] = (suite.states.strikes[key] or 0) + 1
-        if suite.states.strikes[key] < threshold then return false end
+        if Trusted.type(count) ~= 'number' or count < threshold then return false end
         if report(name, reason) then
             resetStrike(key)
             return true
@@ -8340,10 +10670,11 @@ LPH_NO_VIRTUALIZE(function()
         if Trusted.type(cb) == 'function' then
             Trusted.pcall(cb, { success = true })
         end
-        if enabled('AntiDevTools') and not suite.states.devToolsReported
-            and report('AntiDevTools', 'NUI developer tools inspected a protected console probe')
-        then
-            suite.states.devToolsReported = true
+        -- The authenticated report queue already deduplicates an identical still-pending finding.
+        -- Do not add a second mutable suppression bit here: setting that public state field to true
+        -- used to silence every later DevTools probe without leaving any heartbeat witness.
+        if enabled('AntiDevTools') then
+            report('AntiDevTools', 'NUI developer tools inspected a protected console probe')
         end
     end)
 
@@ -8365,7 +10696,7 @@ LPH_NO_VIRTUALIZE(function()
         end
     end)
 
-    Trusted.Citizen.CreateThread(function()
+    threadRuntime.create(function()
         while true do
             waitForGameplayDetection('vanity', 1000)
             local citizenTable = originalTableIdentities.Citizen
@@ -8374,9 +10705,282 @@ LPH_NO_VIRTUALIZE(function()
             then
                 trustedBanPlayer('AntiVanity', 'Legacy Citizen.Bongs executor marker was present')
             end
-            waitForGameplayDetection('vanity', nil, true)
+            commitGameplayDetection('vanity', true)
         end
-    end)
+    end, 'vanity')
+
+    -- The legacy state table is intentionally mutable for ordinary detector bookkeeping, but ped
+    -- generation and teleport continuity are security authorities. Keeping those values only in
+    -- suite.states let one raw write manufacture a first-spawn reset or suppress the next distance
+    -- comparison. The private capsules below retain two scalar copies and treat suite.states only
+    -- as a repairable mirror.
+    local pedGenerationState = (function()
+        local pedA, pedB = 0, 0
+        local deadA, deadB = false, false
+        return function(operation, state, ped, dead)
+            if operation == 'reset' then
+                local runningThread = Trusted.coroutine.running and Trusted.coroutine.running() or nil
+                if not runningThread or Trusted.WailsCoroutines[runningThread] ~= true then
+                    if reportTamper then reportTamper('execution-context', 'ped-generation-reset') end
+                    return false
+                end
+                pedA, pedB = 0, 0
+                deadA, deadB = false, false
+                state.currentPed = 0
+                state.wasDead = false
+                return true
+            end
+            if operation == 'write' then
+                local runningThread = Trusted.coroutine.running and Trusted.coroutine.running() or nil
+                if not runningThread or Trusted.WailsCoroutines[runningThread] ~= true then
+                    if reportTamper then reportTamper('execution-context', 'ped-generation-write') end
+                    return false
+                end
+                if Trusted.type(ped) ~= 'number' or Trusted.type(dead) ~= 'boolean' then return false end
+                pedA, pedB = ped, ped
+                deadA, deadB = dead, dead
+                state.currentPed = ped
+                state.wasDead = dead
+                return true
+            end
+            -- Keep the vote inline. A shared `majority` helper was one mutable upvalue: replacing
+            -- that single function could return the fallback together with `intact=true`, turning
+            -- every live player into a clean first-spawn reset without touching any scalar copy.
+            local currentPed, pedIntact
+            if pedA == pedB then
+                currentPed, pedIntact = pedA, state.currentPed == pedA
+            elseif pedA == state.currentPed then
+                currentPed, pedIntact = pedA, false
+            elseif pedB == state.currentPed then
+                currentPed, pedIntact = pedB, false
+            else
+                currentPed, pedIntact = 0, false
+            end
+            local currentDead, deadIntact
+            if deadA == deadB then
+                currentDead, deadIntact = deadA, state.wasDead == deadA
+            elseif deadA == state.wasDead then
+                currentDead, deadIntact = deadA, false
+            elseif deadB == state.wasDead then
+                currentDead, deadIntact = deadB, false
+            else
+                currentDead, deadIntact = false, false
+            end
+            pedA, pedB = currentPed, currentPed
+            deadA, deadB = currentDead, currentDead
+            state.currentPed = currentPed
+            state.wasDead = currentDead
+            return currentPed, currentDead, pedIntact and deadIntact
+        end
+    end)()
+
+    local teleportContinuityState = (function()
+        local validA, validB = false, false
+        local xA, xB, yA, yB, zA, zB = nil, nil, nil, nil, nil, nil
+        local atA, atB = 0, 0
+        local speedA, speedB = 0.0, 0.0
+        local graceA, graceB = 0, 0
+        local function mirrorState(state, valid, x, y, z, at, speed, grace)
+            state.lastCoords = x ~= nil and { x = x, y = y, z = z } or nil
+            state.lastCoordsAt = at
+            state.lastMovementSpeed = speed
+            state.teleportStateValid = valid
+            state.teleportGraceUntil = grace
+        end
+        return function(operation, state, value)
+            if operation == 'reset' then
+                local runningThread = Trusted.coroutine.running and Trusted.coroutine.running() or nil
+                if not runningThread or Trusted.WailsCoroutines[runningThread] ~= true then
+                    if reportTamper then reportTamper('execution-context', 'teleport-continuity-reset') end
+                    return false
+                end
+                validA, validB = false, false
+                xA, xB, yA, yB, zA, zB = nil, nil, nil, nil, nil, nil
+                atA, atB = 0, 0
+                speedA, speedB = 0.0, 0.0
+                graceA, graceB = 0, 0
+                mirrorState(state, false, nil, nil, nil, 0, 0.0, 0)
+                return true
+            end
+            if operation == 'write' then
+                local runningThread = Trusted.coroutine.running and Trusted.coroutine.running() or nil
+                if not runningThread or Trusted.WailsCoroutines[runningThread] ~= true then
+                    if reportTamper then reportTamper('execution-context', 'teleport-continuity-write') end
+                    return false
+                end
+                if Trusted.type(value) ~= 'table'
+                    or Trusted.type(value.valid) ~= 'boolean'
+                    or Trusted.type(value.at) ~= 'number'
+                    or Trusted.type(value.speed) ~= 'number'
+                    or Trusted.type(value.grace) ~= 'number'
+                    or Trusted.type(value.x) ~= 'number'
+                    or Trusted.type(value.y) ~= 'number'
+                    or Trusted.type(value.z) ~= 'number'
+                then
+                    return false
+                end
+                validA, validB = value.valid, value.valid
+                xA, xB, yA, yB, zA, zB = value.x, value.x, value.y, value.y, value.z, value.z
+                atA, atB = value.at, value.at
+                speedA, speedB = value.speed, value.speed
+                graceA, graceB = value.grace, value.grace
+                mirrorState(state, value.valid, value.x, value.y, value.z, value.at, value.speed, value.grace)
+                return true
+            end
+            if operation == 'grace' then
+                local runningThread = Trusted.coroutine.running and Trusted.coroutine.running() or nil
+                if not runningThread or Trusted.WailsCoroutines[runningThread] ~= true then
+                    if reportTamper then reportTamper('execution-context', 'teleport-continuity-grace') end
+                    return false
+                end
+                if Trusted.type(value) ~= 'number' then return false end
+                graceA, graceB = value, value
+            end
+
+            local mirrorCoords = Trusted.type(state.lastCoords) == 'table' and state.lastCoords or nil
+            local mirrorX = mirrorCoords and Trusted.rawget(mirrorCoords, 'x') or nil
+            local mirrorY = mirrorCoords and Trusted.rawget(mirrorCoords, 'y') or nil
+            local mirrorZ = mirrorCoords and Trusted.rawget(mirrorCoords, 'z') or nil
+            -- Inline every vote for the same reason as the ped capsule above: there must be no
+            -- single helper-upvalue that can forge both the chosen value and its integrity bit.
+            local currentValid, validIntact
+            if validA == validB then
+                currentValid, validIntact = validA, state.teleportStateValid == validA
+            elseif validA == state.teleportStateValid then
+                currentValid, validIntact = validA, false
+            elseif validB == state.teleportStateValid then
+                currentValid, validIntact = validB, false
+            else
+                currentValid, validIntact = false, false
+            end
+            local currentX, xIntact
+            if xA == xB then
+                currentX, xIntact = xA, mirrorX == xA
+            elseif xA == mirrorX then
+                currentX, xIntact = xA, false
+            elseif xB == mirrorX then
+                currentX, xIntact = xB, false
+            else
+                currentX, xIntact = nil, false
+            end
+            local currentY, yIntact
+            if yA == yB then
+                currentY, yIntact = yA, mirrorY == yA
+            elseif yA == mirrorY then
+                currentY, yIntact = yA, false
+            elseif yB == mirrorY then
+                currentY, yIntact = yB, false
+            else
+                currentY, yIntact = nil, false
+            end
+            local currentZ, zIntact
+            if zA == zB then
+                currentZ, zIntact = zA, mirrorZ == zA
+            elseif zA == mirrorZ then
+                currentZ, zIntact = zA, false
+            elseif zB == mirrorZ then
+                currentZ, zIntact = zB, false
+            else
+                currentZ, zIntact = nil, false
+            end
+            local currentAt, atIntact
+            if atA == atB then
+                currentAt, atIntact = atA, state.lastCoordsAt == atA
+            elseif atA == state.lastCoordsAt then
+                currentAt, atIntact = atA, false
+            elseif atB == state.lastCoordsAt then
+                currentAt, atIntact = atB, false
+            else
+                currentAt, atIntact = 0, false
+            end
+            local currentSpeed, speedIntact
+            if speedA == speedB then
+                currentSpeed, speedIntact = speedA, state.lastMovementSpeed == speedA
+            elseif speedA == state.lastMovementSpeed then
+                currentSpeed, speedIntact = speedA, false
+            elseif speedB == state.lastMovementSpeed then
+                currentSpeed, speedIntact = speedB, false
+            else
+                currentSpeed, speedIntact = 0.0, false
+            end
+            local currentGrace, graceIntact
+            if graceA == graceB then
+                currentGrace, graceIntact = graceA, state.teleportGraceUntil == graceA
+            elseif graceA == state.teleportGraceUntil then
+                currentGrace, graceIntact = graceA, false
+            elseif graceB == state.teleportGraceUntil then
+                currentGrace, graceIntact = graceB, false
+            else
+                currentGrace, graceIntact = 0, false
+            end
+            validA, validB = currentValid, currentValid
+            xA, xB, yA, yB, zA, zB = currentX, currentX, currentY, currentY, currentZ, currentZ
+            atA, atB = currentAt, currentAt
+            speedA, speedB = currentSpeed, currentSpeed
+            graceA, graceB = currentGrace, currentGrace
+            mirrorState(
+                state, currentValid, currentX, currentY, currentZ,
+                currentAt, currentSpeed, currentGrace
+            )
+            return {
+                valid = currentValid,
+                x = currentX,
+                y = currentY,
+                z = currentZ,
+                at = currentAt,
+                speed = currentSpeed,
+                grace = currentGrace,
+            }, validIntact and xIntact and yIntact and zIntact and atIntact
+                and speedIntact and graceIntact
+        end
+    end)()
+
+    -- The first successful inventory pass is the only point at which pre-existing weapons may be
+    -- admitted as a baseline. A mutable boolean allowed an executor to set it back to false and
+    -- silently promote every newly injected weapon on the next scan. The private latch is one-way;
+    -- the public state field is retained only as a checked/repairable mirror for diagnostics.
+    local weaponInventoryBaselineLatch = (function()
+        local readyA, readyB, readyC = false, false, false
+        return function(operation, state)
+            local ready, privateIntact
+            if readyA == readyB or readyA == readyC then
+                ready = readyA
+                privateIntact = readyA == readyB and readyA == readyC
+            elseif readyB == readyC then
+                ready = readyB
+                privateIntact = false
+            else
+                -- With valid booleans a majority always exists. If the private cells themselves
+                -- were type-corrupted, never reopen a latch that any copy says was already closed.
+                ready = readyA == true or readyB == true or readyC == true
+                privateIntact = false
+            end
+            if Trusted.type(ready) ~= 'boolean' then
+                ready = readyA == true or readyB == true or readyC == true
+                privateIntact = false
+            end
+            local intact = privateIntact and state.weaponInventoryBaselineReady == ready
+            readyA, readyB, readyC = ready, ready, ready
+            state.weaponInventoryBaselineReady = ready
+
+            if operation == 'mark' then
+                local runningThread = Trusted.coroutine.running and Trusted.coroutine.running() or nil
+                if not runningThread or Trusted.WailsCoroutines[runningThread] ~= true then
+                    if reportTamper then
+                        reportTamper('execution-context', 'weapon-inventory-baseline-mark')
+                    end
+                    return false, intact
+                end
+                readyA, readyB, readyC = true, true, true
+                state.weaponInventoryBaselineReady = true
+                return true, intact
+            end
+            return ready, intact
+        end
+    end)()
+
+    local appliedPolicyRevisionA = 0
+    local appliedPolicyRevisionB = 0
 
     local function resetRuntimeState(preserveEvidence)
         local state = suite.states
@@ -8398,14 +11002,11 @@ LPH_NO_VIRTUALIZE(function()
             state.silentAimData.lastShotTime = 0
             state.silentAimData.shotFired = false
             state.silentAimData.shotData = nil
-            state.currentPed = 0
-            state.wasDead = false
+            pedGenerationState('reset', state)
             state.policyRevision = detectionConfigRevision
             return
         end
-        state.lastCoords = nil
-        state.lastCoordsAt = 0
-        state.lastMovementSpeed = 0.0
+        teleportContinuityState('reset', state)
         state.lastVehicleCoords = nil
         state.lastVehicle = 0
         state.lastVehiclePlate = nil
@@ -8416,9 +11017,7 @@ LPH_NO_VIRTUALIZE(function()
         state.freecam = 0
         state.freecamNextCheckAt = 0
         state.freecamLastRotation = nil
-        state.teleportStateValid = false
         state.teleportInVehicle = false
-        state.teleportGraceUntil = 0
         state.speedNextCheckAt = 0
         state.invisibleNextCheckAt = 0
         state.ragdollNextCheckAt = 0
@@ -8447,7 +11046,6 @@ LPH_NO_VIRTUALIZE(function()
         state.executorLastPageUp = 0
         state.executorLastPageDown = 0
         state.executorLastCamCoords = nil
-        state.devToolsReported = false
         state.lastVehicleHijackEvent = 0
         state.vehicleHijackStrikes = 0
         state.vehicleHijackStrikeStarted = 0
@@ -8460,16 +11058,12 @@ LPH_NO_VIRTUALIZE(function()
         state.weaponCatalog = nil
         state.knownVehicles = {}
         state.ownedVehicles = {}
-        state.authorizedIsolatedVehicles = {}
         state.vehiclePoolBaselineReady = false
         state.lastShotAt = 0
         state.lastShotPed = 0
         state.lastShotWeapon = 0
         state.lastShotAmmo = -1
         state.lastShotClip = -1
-        state.spoofedBulletConfirmations = 0
-        state.spoofedBulletConfirmationAt = 0
-        state.spoofedBulletLastChallengeId = 0
         state.silentAimData = {
             lastShotTime = 0,
             shotFired = false,
@@ -8490,19 +11084,57 @@ LPH_NO_VIRTUALIZE(function()
         state.aimLastCollision = 0
         state.aimLastWeaponChanged = 0
         state.aimLastWeapon = -1569615261
-        state.strikes = {}
-        state.strikeTimes = {}
-        state.currentPed = 0
-        state.wasDead = false
+        local strikesCleared, strikeLedgerIntact = strikeLedger(
+            'clear-all', state, nil, nil, nil, strikeLedgerMutation
+        )
+        if (strikesCleared ~= true or strikeLedgerIntact ~= true) and reportTamper then
+            reportTamper('wails-private-state-leak', 'legacy-strike-clear-all')
+        end
+        pedGenerationState('reset', state)
         state.policyRevision = detectionConfigRevision
+    end
+
+    local function syncLegacyPolicyRevision()
+        local state = suite.states
+        local appliedRevision = nil
+        local intact = true
+        if appliedPolicyRevisionA == appliedPolicyRevisionB then
+            appliedRevision = appliedPolicyRevisionA
+        elseif state.policyRevision == appliedPolicyRevisionA then
+            appliedRevision = appliedPolicyRevisionA
+            intact = false
+        elseif state.policyRevision == appliedPolicyRevisionB then
+            appliedRevision = appliedPolicyRevisionB
+            intact = false
+        else
+            appliedRevision = appliedPolicyRevisionA
+            intact = false
+        end
+        appliedPolicyRevisionA = appliedRevision
+        appliedPolicyRevisionB = appliedRevision
+        if state.policyRevision ~= appliedRevision then
+            state.policyRevision = appliedRevision
+            intact = false
+        end
+        if not intact then
+            reportTamper('wails-private-state-leak', 'legacy-policy-revision')
+        end
+        if appliedRevision ~= detectionConfigRevision then
+            resetRuntimeState()
+            appliedPolicyRevisionA = detectionConfigRevision
+            appliedPolicyRevisionB = detectionConfigRevision
+            state.policyRevision = detectionConfigRevision
+            return true
+        end
+        return false
     end
 
     -- The legacy suite has several private helper locals in addition to the public Wails APIs.
     -- Guard their identities and the stable suite/state container directly: changing one of these
-    -- locals is the exact class of same-VM bypass that a public-table watchdog cannot see. Dynamic
-    -- values inside `states` intentionally remain mutable; only replacing the container or helpers
-    -- is a tamper event. A full hostile VM can still alter every checker, which is why the server
-    -- remains authoritative for grants and the observable gameplay/event effects.
+    -- locals is the exact class of same-VM bypass that a public-table watchdog cannot see. Most
+    -- values inside `states` remain ordinary detector bookkeeping; policy, ped-generation and
+    -- teleport authority are separately mirrored by the capsules above. A full hostile VM can still
+    -- alter every checker, which is why the server remains authoritative for observable effects.
     local trustedLegacyLocalGuard = {
         suite = suite,
         states = suite.states,
@@ -8514,11 +11146,35 @@ LPH_NO_VIRTUALIZE(function()
         weaponComponentNames = suite.weaponComponentNames,
         extraPickupNames = suite.extraPickupNames,
         enabled = enabled,
+        enabledAuthorityA = enabled,
+        enabledAuthorityB = enabled,
+        enabledAuthorityC = enabled,
+        enabledAuthorityD = enabled,
+        enabledAuthorityE = enabled,
+        waitForGameplayDetection = waitForGameplayDetection,
+        commitGameplayDetection = commitGameplayDetection,
         native = native,
         report = report,
+        reportAuthorityA = report,
+        reportAuthorityB = report,
+        reportAuthorityC = report,
+        reportAuthorityD = report,
+        reportAuthorityE = report,
         hasGrant = hasGrant,
         confirm = confirm,
         resetRuntimeState = resetRuntimeState,
+        syncLegacyPolicyRevision = syncLegacyPolicyRevision,
+        pedGenerationState = pedGenerationState,
+        teleportContinuityState = teleportContinuityState,
+        spoofedBulletChallengeState = spoofedBulletChallengeState,
+        spoofedBulletChallengeMutation = spoofedBulletChallengeMutation,
+        weaponInventoryBaselineLatch = weaponInventoryBaselineLatch,
+        strikeLedger = strikeLedger,
+        strikeLedgerMutation = strikeLedgerMutation,
+        allowedWeaponsAuthority = allowedWeaponsAuthority,
+        allowedWeaponsMutation = allowedWeaponsMutation,
+        textureBaselineAuthority = textureBaselineAuthority,
+        textureBaselineMutation = textureBaselineMutation,
         normalizedWeaponHash = normalizedWeaponHash,
         buildWeaponCatalog = buildWeaponCatalog,
         stateBagPayloadExceedsBounds = stateBagPayloadExceedsBounds,
@@ -8531,10 +11187,365 @@ LPH_NO_VIRTUALIZE(function()
         setWeaponDamageModifier = setWeaponDamageModifier,
         detachAndDeleteEntity = detachAndDeleteEntity,
     }
+
+    -- Upgrade the bootstrap caller fence before any registered thread can return from its first
+    -- Wait. Three independent readers capture every stable legacy-suite authority as scalar
+    -- upvalues and materialize fresh snapshots only for the synchronous boundary check. Replacing a
+    -- worker's `native`, grant, confirmation, state-capsule or helper slot therefore receives the
+    -- same immediate repair as enabled/report; changing one reader cannot redefine the majority.
+    privateInternalApis.LegacyDetectionAuthorityFence = (function(guard)
+        local function makeReader()
+            local expectedSuite = Trusted.rawget(guard, 'suite')
+            local expectedStates = Trusted.rawget(guard, 'states')
+            local expectedMenuTextures = Trusted.rawget(guard, 'menuTextures')
+            local expectedVmenuTextures = Trusted.rawget(guard, 'vmenuTextures')
+            local expectedAfkTasks = Trusted.rawget(guard, 'afkTasks')
+            local expectedStandardWeaponNames = Trusted.rawget(guard, 'standardWeaponNames')
+            local expectedStandardWeaponDamages = Trusted.rawget(guard, 'standardWeaponDamages')
+            local expectedWeaponComponentNames = Trusted.rawget(guard, 'weaponComponentNames')
+            local expectedExtraPickupNames = Trusted.rawget(guard, 'extraPickupNames')
+            local expectedEnabled = Trusted.rawget(guard, 'enabled')
+            local expectedWaitForGameplayDetection = Trusted.rawget(guard, 'waitForGameplayDetection')
+            local expectedCommitGameplayDetection = Trusted.rawget(guard, 'commitGameplayDetection')
+            local expectedNative = Trusted.rawget(guard, 'native')
+            local expectedReport = Trusted.rawget(guard, 'report')
+            local expectedHasGrant = Trusted.rawget(guard, 'hasGrant')
+            local expectedConfirm = Trusted.rawget(guard, 'confirm')
+            local expectedResetRuntimeState = Trusted.rawget(guard, 'resetRuntimeState')
+            local expectedSyncLegacyPolicyRevision = Trusted.rawget(guard, 'syncLegacyPolicyRevision')
+            local expectedPedGenerationState = Trusted.rawget(guard, 'pedGenerationState')
+            local expectedTeleportContinuityState = Trusted.rawget(guard, 'teleportContinuityState')
+            local expectedSpoofedBulletChallengeState = Trusted.rawget(guard, 'spoofedBulletChallengeState')
+            local expectedSpoofedBulletChallengeMutation = Trusted.rawget(
+                guard,
+                'spoofedBulletChallengeMutation'
+            )
+            local expectedWeaponInventoryBaselineLatch = Trusted.rawget(
+                guard,
+                'weaponInventoryBaselineLatch'
+            )
+            local expectedStrikeLedger = Trusted.rawget(guard, 'strikeLedger')
+            local expectedStrikeLedgerMutation = Trusted.rawget(guard, 'strikeLedgerMutation')
+            local expectedAllowedWeaponsAuthority = Trusted.rawget(guard, 'allowedWeaponsAuthority')
+            local expectedAllowedWeaponsMutation = Trusted.rawget(guard, 'allowedWeaponsMutation')
+            local expectedTextureBaselineAuthority = Trusted.rawget(guard, 'textureBaselineAuthority')
+            local expectedTextureBaselineMutation = Trusted.rawget(guard, 'textureBaselineMutation')
+            local expectedNormalizedWeaponHash = Trusted.rawget(guard, 'normalizedWeaponHash')
+            local expectedBuildWeaponCatalog = Trusted.rawget(guard, 'buildWeaponCatalog')
+            local expectedStateBagPayloadExceedsBounds = Trusted.rawget(
+                guard,
+                'stateBagPayloadExceedsBounds'
+            )
+            local expectedHasAuthorizedLegacyDevtoolsBrowser = Trusted.rawget(
+                guard,
+                'hasAuthorizedLegacyDevtoolsBrowser'
+            )
+            local expectedTogglePickupForPlayer = Trusted.rawget(guard, 'togglePickupForPlayer')
+            local expectedDeleteVehicle = Trusted.rawget(guard, 'deleteVehicle')
+            local expectedMarkEntityAsMission = Trusted.rawget(guard, 'markEntityAsMission')
+            local expectedRemoveWeaponFromPed = Trusted.rawget(guard, 'removeWeaponFromPed')
+            local expectedClearLastWeaponDamage = Trusted.rawget(guard, 'clearLastWeaponDamage')
+            local expectedSetWeaponDamageModifier = Trusted.rawget(guard, 'setWeaponDamageModifier')
+            local expectedDetachAndDeleteEntity = Trusted.rawget(guard, 'detachAndDeleteEntity')
+            return function()
+                return {
+                    suite = expectedSuite,
+                    states = expectedStates,
+                    menuTextures = expectedMenuTextures,
+                    vmenuTextures = expectedVmenuTextures,
+                    afkTasks = expectedAfkTasks,
+                    standardWeaponNames = expectedStandardWeaponNames,
+                    standardWeaponDamages = expectedStandardWeaponDamages,
+                    weaponComponentNames = expectedWeaponComponentNames,
+                    extraPickupNames = expectedExtraPickupNames,
+                    enabled = expectedEnabled,
+                    waitForGameplayDetection = expectedWaitForGameplayDetection,
+                    commitGameplayDetection = expectedCommitGameplayDetection,
+                    native = expectedNative,
+                    report = expectedReport,
+                    hasGrant = expectedHasGrant,
+                    confirm = expectedConfirm,
+                    resetRuntimeState = expectedResetRuntimeState,
+                    syncLegacyPolicyRevision = expectedSyncLegacyPolicyRevision,
+                    pedGenerationState = expectedPedGenerationState,
+                    teleportContinuityState = expectedTeleportContinuityState,
+                    spoofedBulletChallengeState = expectedSpoofedBulletChallengeState,
+                    spoofedBulletChallengeMutation = expectedSpoofedBulletChallengeMutation,
+                    weaponInventoryBaselineLatch = expectedWeaponInventoryBaselineLatch,
+                    strikeLedger = expectedStrikeLedger,
+                    strikeLedgerMutation = expectedStrikeLedgerMutation,
+                    allowedWeaponsAuthority = expectedAllowedWeaponsAuthority,
+                    allowedWeaponsMutation = expectedAllowedWeaponsMutation,
+                    textureBaselineAuthority = expectedTextureBaselineAuthority,
+                    textureBaselineMutation = expectedTextureBaselineMutation,
+                    normalizedWeaponHash = expectedNormalizedWeaponHash,
+                    buildWeaponCatalog = expectedBuildWeaponCatalog,
+                    stateBagPayloadExceedsBounds = expectedStateBagPayloadExceedsBounds,
+                    hasAuthorizedLegacyDevtoolsBrowser = expectedHasAuthorizedLegacyDevtoolsBrowser,
+                    togglePickupForPlayer = expectedTogglePickupForPlayer,
+                    deleteVehicle = expectedDeleteVehicle,
+                    markEntityAsMission = expectedMarkEntityAsMission,
+                    removeWeaponFromPed = expectedRemoveWeaponFromPed,
+                    clearLastWeaponDamage = expectedClearLastWeaponDamage,
+                    setWeaponDamageModifier = expectedSetWeaponDamageModifier,
+                    detachAndDeleteEntity = expectedDetachAndDeleteEntity,
+                }
+            end
+        end
+
+        local readerA = makeReader()
+        local readerB = makeReader()
+        local readerC = makeReader()
+        return function(context)
+            local okA, snapshotA = Trusted.pcall(readerA)
+            local okB, snapshotB = Trusted.pcall(readerB)
+            local okC, snapshotC = Trusted.pcall(readerC)
+            if not okA or not okB or not okC
+                or Trusted.type(snapshotA) ~= 'table'
+                or Trusted.type(snapshotB) ~= 'table'
+                or Trusted.type(snapshotC) ~= 'table'
+            then
+                if reportTamper then
+                    reportTamper('wails-private-state-leak', 'legacy-caller-reader:'
+                        .. Trusted.tostring(context))
+                end
+                return false
+            end
+
+            local intact = true
+            local function resolve(name, expectedType)
+                local valueA = Trusted.rawget(snapshotA, name)
+                local valueB = Trusted.rawget(snapshotB, name)
+                local valueC = Trusted.rawget(snapshotC, name)
+                local expected = nil
+                if valueA == valueB or valueA == valueC then
+                    expected = valueA
+                elseif valueB == valueC then
+                    expected = valueB
+                end
+                if Trusted.type(expected) ~= expectedType then
+                    intact = false
+                    if reportTamper then
+                        reportTamper('wails-private-state-leak', 'legacy-caller-majority:' .. name)
+                    end
+                    return nil
+                end
+                if valueA ~= expected or valueB ~= expected or valueC ~= expected then
+                    if reportTamper then
+                        reportTamper('wails-private-state-leak', 'legacy-caller-reader-drift:' .. name)
+                    end
+                end
+                return expected
+            end
+
+            local expectedSuite = resolve('suite', 'table')
+            local expectedStates = resolve('states', 'table')
+            local expectedMenuTextures = resolve('menuTextures', 'table')
+            local expectedVmenuTextures = resolve('vmenuTextures', 'table')
+            local expectedAfkTasks = resolve('afkTasks', 'table')
+            local expectedStandardWeaponNames = resolve('standardWeaponNames', 'table')
+            local expectedStandardWeaponDamages = resolve('standardWeaponDamages', 'table')
+            local expectedWeaponComponentNames = resolve('weaponComponentNames', 'table')
+            local expectedExtraPickupNames = resolve('extraPickupNames', 'table')
+            local expectedEnabled = resolve('enabled', 'function')
+            local expectedWaitForGameplayDetection = resolve('waitForGameplayDetection', 'function')
+            local expectedCommitGameplayDetection = resolve('commitGameplayDetection', 'function')
+            local expectedNative = resolve('native', 'function')
+            local expectedReport = resolve('report', 'function')
+            local expectedHasGrant = resolve('hasGrant', 'function')
+            local expectedConfirm = resolve('confirm', 'function')
+            local expectedResetRuntimeState = resolve('resetRuntimeState', 'function')
+            local expectedSyncLegacyPolicyRevision = resolve('syncLegacyPolicyRevision', 'function')
+            local expectedPedGenerationState = resolve('pedGenerationState', 'function')
+            local expectedTeleportContinuityState = resolve('teleportContinuityState', 'function')
+            local expectedSpoofedBulletChallengeState = resolve('spoofedBulletChallengeState', 'function')
+            local expectedSpoofedBulletChallengeMutation = resolve(
+                'spoofedBulletChallengeMutation',
+                'function'
+            )
+            local expectedWeaponInventoryBaselineLatch = resolve(
+                'weaponInventoryBaselineLatch',
+                'function'
+            )
+            local expectedStrikeLedger = resolve('strikeLedger', 'function')
+            local expectedStrikeLedgerMutation = resolve('strikeLedgerMutation', 'function')
+            local expectedAllowedWeaponsAuthority = resolve('allowedWeaponsAuthority', 'function')
+            local expectedAllowedWeaponsMutation = resolve('allowedWeaponsMutation', 'function')
+            local expectedTextureBaselineAuthority = resolve('textureBaselineAuthority', 'function')
+            local expectedTextureBaselineMutation = resolve('textureBaselineMutation', 'function')
+            local expectedNormalizedWeaponHash = resolve('normalizedWeaponHash', 'function')
+            local expectedBuildWeaponCatalog = resolve('buildWeaponCatalog', 'function')
+            local expectedStateBagPayloadExceedsBounds = resolve(
+                'stateBagPayloadExceedsBounds',
+                'function'
+            )
+            local expectedHasAuthorizedLegacyDevtoolsBrowser = resolve(
+                'hasAuthorizedLegacyDevtoolsBrowser',
+                'function'
+            )
+            local expectedTogglePickupForPlayer = resolve('togglePickupForPlayer', 'function')
+            local expectedDeleteVehicle = resolve('deleteVehicle', 'function')
+            local expectedMarkEntityAsMission = resolve('markEntityAsMission', 'function')
+            local expectedRemoveWeaponFromPed = resolve('removeWeaponFromPed', 'function')
+            local expectedClearLastWeaponDamage = resolve('clearLastWeaponDamage', 'function')
+            local expectedSetWeaponDamageModifier = resolve('setWeaponDamageModifier', 'function')
+            local expectedDetachAndDeleteEntity = resolve('detachAndDeleteEntity', 'function')
+            if not intact then return false end
+
+            local function repair(name, current, expected)
+                if current ~= expected then
+                    if reportTamper then
+                        reportTamper('wails-private-state-leak', 'legacy-caller-local:' .. name)
+                    end
+                    return expected
+                end
+                return current
+            end
+
+            suite = repair('suite', suite, expectedSuite)
+            if Trusted.rawget(suite, 'states') ~= expectedStates then
+                Trusted.rawset(suite, 'states', expectedStates)
+                if reportTamper then reportTamper('wails-private-state-leak', 'legacy-caller-suite.states') end
+            end
+            for fieldName, expectedValue in Trusted.next, {
+                menuTextures = expectedMenuTextures,
+                vmenuTextures = expectedVmenuTextures,
+                afkTasks = expectedAfkTasks,
+                standardWeaponNames = expectedStandardWeaponNames,
+                standardWeaponDamages = expectedStandardWeaponDamages,
+                weaponComponentNames = expectedWeaponComponentNames,
+                extraPickupNames = expectedExtraPickupNames,
+            } do
+                if Trusted.rawget(suite, fieldName) ~= expectedValue then
+                    Trusted.rawset(suite, fieldName, expectedValue)
+                    if reportTamper then
+                        reportTamper('wails-private-state-leak', 'legacy-caller-suite.' .. fieldName)
+                    end
+                end
+            end
+            enabled = repair('enabled', enabled, expectedEnabled)
+            waitForGameplayDetection = repair(
+                'waitForGameplayDetection',
+                waitForGameplayDetection,
+                expectedWaitForGameplayDetection
+            )
+            commitGameplayDetection = repair(
+                'commitGameplayDetection',
+                commitGameplayDetection,
+                expectedCommitGameplayDetection
+            )
+            native = repair('native', native, expectedNative)
+            report = repair('report', report, expectedReport)
+            hasGrant = repair('hasGrant', hasGrant, expectedHasGrant)
+            confirm = repair('confirm', confirm, expectedConfirm)
+            resetRuntimeState = repair('resetRuntimeState', resetRuntimeState, expectedResetRuntimeState)
+            syncLegacyPolicyRevision = repair(
+                'syncLegacyPolicyRevision',
+                syncLegacyPolicyRevision,
+                expectedSyncLegacyPolicyRevision
+            )
+            pedGenerationState = repair('pedGenerationState', pedGenerationState, expectedPedGenerationState)
+            teleportContinuityState = repair(
+                'teleportContinuityState',
+                teleportContinuityState,
+                expectedTeleportContinuityState
+            )
+            spoofedBulletChallengeState = repair(
+                'spoofedBulletChallengeState',
+                spoofedBulletChallengeState,
+                expectedSpoofedBulletChallengeState
+            )
+            spoofedBulletChallengeMutation = repair(
+                'spoofedBulletChallengeMutation',
+                spoofedBulletChallengeMutation,
+                expectedSpoofedBulletChallengeMutation
+            )
+            weaponInventoryBaselineLatch = repair(
+                'weaponInventoryBaselineLatch',
+                weaponInventoryBaselineLatch,
+                expectedWeaponInventoryBaselineLatch
+            )
+            strikeLedger = repair('strikeLedger', strikeLedger, expectedStrikeLedger)
+            strikeLedgerMutation = repair(
+                'strikeLedgerMutation',
+                strikeLedgerMutation,
+                expectedStrikeLedgerMutation
+            )
+            allowedWeaponsAuthority = repair(
+                'allowedWeaponsAuthority',
+                allowedWeaponsAuthority,
+                expectedAllowedWeaponsAuthority
+            )
+            allowedWeaponsMutation = repair(
+                'allowedWeaponsMutation',
+                allowedWeaponsMutation,
+                expectedAllowedWeaponsMutation
+            )
+            textureBaselineAuthority = repair(
+                'textureBaselineAuthority',
+                textureBaselineAuthority,
+                expectedTextureBaselineAuthority
+            )
+            textureBaselineMutation = repair(
+                'textureBaselineMutation',
+                textureBaselineMutation,
+                expectedTextureBaselineMutation
+            )
+            normalizedWeaponHash = repair(
+                'normalizedWeaponHash',
+                normalizedWeaponHash,
+                expectedNormalizedWeaponHash
+            )
+            buildWeaponCatalog = repair('buildWeaponCatalog', buildWeaponCatalog, expectedBuildWeaponCatalog)
+            stateBagPayloadExceedsBounds = repair(
+                'stateBagPayloadExceedsBounds',
+                stateBagPayloadExceedsBounds,
+                expectedStateBagPayloadExceedsBounds
+            )
+            hasAuthorizedLegacyDevtoolsBrowser = repair(
+                'hasAuthorizedLegacyDevtoolsBrowser',
+                hasAuthorizedLegacyDevtoolsBrowser,
+                expectedHasAuthorizedLegacyDevtoolsBrowser
+            )
+            togglePickupForPlayer = repair(
+                'togglePickupForPlayer',
+                togglePickupForPlayer,
+                expectedTogglePickupForPlayer
+            )
+            deleteVehicle = repair('deleteVehicle', deleteVehicle, expectedDeleteVehicle)
+            markEntityAsMission = repair('markEntityAsMission', markEntityAsMission, expectedMarkEntityAsMission)
+            removeWeaponFromPed = repair('removeWeaponFromPed', removeWeaponFromPed, expectedRemoveWeaponFromPed)
+            clearLastWeaponDamage = repair(
+                'clearLastWeaponDamage',
+                clearLastWeaponDamage,
+                expectedClearLastWeaponDamage
+            )
+            setWeaponDamageModifier = repair(
+                'setWeaponDamageModifier',
+                setWeaponDamageModifier,
+                expectedSetWeaponDamageModifier
+            )
+            detachAndDeleteEntity = repair(
+                'detachAndDeleteEntity',
+                detachAndDeleteEntity,
+                expectedDetachAndDeleteEntity
+            )
+
+            -- report() repairs the lower-level trustedBanPlayer and enabled() repairs the direct
+            -- isDetectionEnabled target before rejecting this impossible internal policy name.
+            expectedReport('__wails_internal_authority_fence__', '')
+            return true
+        end
+    end)(trustedLegacyLocalGuard)
+    trustedDebugReferenceBaseline.legacyDetectionAuthorityFence =
+        privateInternalApis.LegacyDetectionAuthorityFence
+    nativeSnapshot.__wailsLegacyDetectionAuthorityFence =
+        privateInternalApis.LegacyDetectionAuthorityFence
+
     local function repairLegacyLocal(name)
         if reportTamper then reportTamper('legacy-local', name) end
     end
-    Trusted.Citizen.CreateThread(function()
+    threadRuntime.create(function()
         while true do
             waitForGameplayDetection('legacyLocalGuard', 1250)
             if suite ~= trustedLegacyLocalGuard.suite then
@@ -8573,16 +11584,92 @@ LPH_NO_VIRTUALIZE(function()
                 suite.extraPickupNames = trustedLegacyLocalGuard.extraPickupNames
                 repairLegacyLocal('suite.extraPickupNames')
             end
-            if enabled ~= trustedLegacyLocalGuard.enabled then
-                enabled = trustedLegacyLocalGuard.enabled
+            local enabledAuthorities = {
+                trustedLegacyLocalGuard.enabledAuthorityA,
+                trustedLegacyLocalGuard.enabledAuthorityB,
+                trustedLegacyLocalGuard.enabledAuthorityC,
+                trustedLegacyLocalGuard.enabledAuthorityD,
+                trustedLegacyLocalGuard.enabledAuthorityE,
+            }
+            local expectedEnabled, enabledVotes = enabledAuthorities[1], 0
+            for candidateIndex = 1, 5 do
+                local votes = 0
+                for comparisonIndex = 1, 5 do
+                    if enabledAuthorities[comparisonIndex] == enabledAuthorities[candidateIndex] then
+                        votes = votes + 1
+                    end
+                end
+                if votes > enabledVotes then
+                    expectedEnabled, enabledVotes = enabledAuthorities[candidateIndex], votes
+                end
+            end
+            if enabledVotes < 3 then repairLegacyLocal('enabled-authority-majority') end
+            if trustedLegacyLocalGuard.enabledAuthorityA ~= expectedEnabled
+                or trustedLegacyLocalGuard.enabledAuthorityB ~= expectedEnabled
+                or trustedLegacyLocalGuard.enabledAuthorityC ~= expectedEnabled
+                or trustedLegacyLocalGuard.enabledAuthorityD ~= expectedEnabled
+                or trustedLegacyLocalGuard.enabledAuthorityE ~= expectedEnabled
+            then
+                trustedLegacyLocalGuard.enabledAuthorityA = expectedEnabled
+                trustedLegacyLocalGuard.enabledAuthorityB = expectedEnabled
+                trustedLegacyLocalGuard.enabledAuthorityC = expectedEnabled
+                trustedLegacyLocalGuard.enabledAuthorityD = expectedEnabled
+                trustedLegacyLocalGuard.enabledAuthorityE = expectedEnabled
+                repairLegacyLocal('enabled-authority')
+            end
+            trustedLegacyLocalGuard.enabled = expectedEnabled
+            if enabled ~= expectedEnabled then
+                enabled = expectedEnabled
                 repairLegacyLocal('enabled')
+            end
+            if waitForGameplayDetection ~= trustedLegacyLocalGuard.waitForGameplayDetection then
+                waitForGameplayDetection = trustedLegacyLocalGuard.waitForGameplayDetection
+                repairLegacyLocal('waitForGameplayDetection')
+            end
+            if commitGameplayDetection ~= trustedLegacyLocalGuard.commitGameplayDetection then
+                commitGameplayDetection = trustedLegacyLocalGuard.commitGameplayDetection
+                repairLegacyLocal('commitGameplayDetection')
             end
             if native ~= trustedLegacyLocalGuard.native then
                 native = trustedLegacyLocalGuard.native
                 repairLegacyLocal('native')
             end
-            if report ~= trustedLegacyLocalGuard.report then
-                report = trustedLegacyLocalGuard.report
+            local reportAuthorities = {
+                trustedLegacyLocalGuard.reportAuthorityA,
+                trustedLegacyLocalGuard.reportAuthorityB,
+                trustedLegacyLocalGuard.reportAuthorityC,
+                trustedLegacyLocalGuard.reportAuthorityD,
+                trustedLegacyLocalGuard.reportAuthorityE,
+            }
+            local expectedReport, reportVotes = reportAuthorities[1], 0
+            for candidateIndex = 1, 5 do
+                local votes = 0
+                for comparisonIndex = 1, 5 do
+                    if reportAuthorities[comparisonIndex] == reportAuthorities[candidateIndex] then
+                        votes = votes + 1
+                    end
+                end
+                if votes > reportVotes then
+                    expectedReport, reportVotes = reportAuthorities[candidateIndex], votes
+                end
+            end
+            if reportVotes < 3 then repairLegacyLocal('report-authority-majority') end
+            if trustedLegacyLocalGuard.reportAuthorityA ~= expectedReport
+                or trustedLegacyLocalGuard.reportAuthorityB ~= expectedReport
+                or trustedLegacyLocalGuard.reportAuthorityC ~= expectedReport
+                or trustedLegacyLocalGuard.reportAuthorityD ~= expectedReport
+                or trustedLegacyLocalGuard.reportAuthorityE ~= expectedReport
+            then
+                trustedLegacyLocalGuard.reportAuthorityA = expectedReport
+                trustedLegacyLocalGuard.reportAuthorityB = expectedReport
+                trustedLegacyLocalGuard.reportAuthorityC = expectedReport
+                trustedLegacyLocalGuard.reportAuthorityD = expectedReport
+                trustedLegacyLocalGuard.reportAuthorityE = expectedReport
+                repairLegacyLocal('report-authority')
+            end
+            trustedLegacyLocalGuard.report = expectedReport
+            if report ~= expectedReport then
+                report = expectedReport
                 repairLegacyLocal('report')
             end
             if hasGrant ~= trustedLegacyLocalGuard.hasGrant then
@@ -8596,6 +11683,54 @@ LPH_NO_VIRTUALIZE(function()
             if resetRuntimeState ~= trustedLegacyLocalGuard.resetRuntimeState then
                 resetRuntimeState = trustedLegacyLocalGuard.resetRuntimeState
                 repairLegacyLocal('resetRuntimeState')
+            end
+            if syncLegacyPolicyRevision ~= trustedLegacyLocalGuard.syncLegacyPolicyRevision then
+                syncLegacyPolicyRevision = trustedLegacyLocalGuard.syncLegacyPolicyRevision
+                repairLegacyLocal('syncLegacyPolicyRevision')
+            end
+            if pedGenerationState ~= trustedLegacyLocalGuard.pedGenerationState then
+                pedGenerationState = trustedLegacyLocalGuard.pedGenerationState
+                repairLegacyLocal('pedGenerationState')
+            end
+            if teleportContinuityState ~= trustedLegacyLocalGuard.teleportContinuityState then
+                teleportContinuityState = trustedLegacyLocalGuard.teleportContinuityState
+                repairLegacyLocal('teleportContinuityState')
+            end
+            if spoofedBulletChallengeState ~= trustedLegacyLocalGuard.spoofedBulletChallengeState then
+                spoofedBulletChallengeState = trustedLegacyLocalGuard.spoofedBulletChallengeState
+                repairLegacyLocal('spoofedBulletChallengeState')
+            end
+            if spoofedBulletChallengeMutation ~= trustedLegacyLocalGuard.spoofedBulletChallengeMutation then
+                spoofedBulletChallengeMutation = trustedLegacyLocalGuard.spoofedBulletChallengeMutation
+                repairLegacyLocal('spoofedBulletChallengeMutation')
+            end
+            if weaponInventoryBaselineLatch ~= trustedLegacyLocalGuard.weaponInventoryBaselineLatch then
+                weaponInventoryBaselineLatch = trustedLegacyLocalGuard.weaponInventoryBaselineLatch
+                repairLegacyLocal('weaponInventoryBaselineLatch')
+            end
+            if strikeLedger ~= trustedLegacyLocalGuard.strikeLedger then
+                strikeLedger = trustedLegacyLocalGuard.strikeLedger
+                repairLegacyLocal('strikeLedger')
+            end
+            if strikeLedgerMutation ~= trustedLegacyLocalGuard.strikeLedgerMutation then
+                strikeLedgerMutation = trustedLegacyLocalGuard.strikeLedgerMutation
+                repairLegacyLocal('strikeLedgerMutation')
+            end
+            if allowedWeaponsAuthority ~= trustedLegacyLocalGuard.allowedWeaponsAuthority then
+                allowedWeaponsAuthority = trustedLegacyLocalGuard.allowedWeaponsAuthority
+                repairLegacyLocal('allowedWeaponsAuthority')
+            end
+            if allowedWeaponsMutation ~= trustedLegacyLocalGuard.allowedWeaponsMutation then
+                allowedWeaponsMutation = trustedLegacyLocalGuard.allowedWeaponsMutation
+                repairLegacyLocal('allowedWeaponsMutation')
+            end
+            if textureBaselineAuthority ~= trustedLegacyLocalGuard.textureBaselineAuthority then
+                textureBaselineAuthority = trustedLegacyLocalGuard.textureBaselineAuthority
+                repairLegacyLocal('textureBaselineAuthority')
+            end
+            if textureBaselineMutation ~= trustedLegacyLocalGuard.textureBaselineMutation then
+                textureBaselineMutation = trustedLegacyLocalGuard.textureBaselineMutation
+                repairLegacyLocal('textureBaselineMutation')
             end
             if normalizedWeaponHash ~= trustedLegacyLocalGuard.normalizedWeaponHash then
                 normalizedWeaponHash = trustedLegacyLocalGuard.normalizedWeaponHash
@@ -8646,9 +11781,9 @@ LPH_NO_VIRTUALIZE(function()
             then
                 repairLegacyLocal('execution-context')
             end
-            waitForGameplayDetection('legacyLocalGuard', nil, true)
+            commitGameplayDetection('legacyLocalGuard', true)
         end
-    end)
+    end, 'legacyLocalGuard')
 
     local function playerCanMoveNormally(ped)
         return native('IsPedFalling', false, ped)
@@ -8668,7 +11803,12 @@ LPH_NO_VIRTUALIZE(function()
             suite.states.knownResources[resourceName] = true
             if Trusted.string.find(Trusted.string.lower(resourceName), 'vmenu', 1, true) then
                 for textureIndex = 1, #suite.vmenuTextures do
-                    suite.states.textureBaseline[suite.vmenuTextures[textureIndex]] = true
+                    local _, textureStateIntact = textureBaselineAuthority(
+                        'allow', suite.states, suite.vmenuTextures[textureIndex], textureBaselineMutation
+                    )
+                    if textureStateIntact ~= true and reportTamper then
+                        reportTamper('wails-private-state-leak', 'texture-baseline-vmenu-bootstrap')
+                    end
                 end
             end
         end
@@ -8677,8 +11817,29 @@ LPH_NO_VIRTUALIZE(function()
     for i = 1, #suite.menuTextures do
         local texture = suite.menuTextures[i]
         native('SetStreamedTextureDictAsNoLongerNeeded', nil, texture)
-        suite.states.textureBaseline[texture] = suite.states.textureBaseline[texture] == true
-            or native('HasStreamedTextureDictLoaded', false, texture)
+        local textureAllowed, textureStateIntact = textureBaselineAuthority(
+            'contains', suite.states, texture
+        )
+        if textureStateIntact ~= true and reportTamper then
+            reportTamper('wails-private-state-leak', 'texture-baseline-bootstrap-read')
+        end
+        if textureAllowed or native('HasStreamedTextureDictLoaded', false, texture) then
+            local _, allowStateIntact = textureBaselineAuthority(
+                'allow', suite.states, texture, textureBaselineMutation
+            )
+            if allowStateIntact ~= true and reportTamper then
+                reportTamper('wails-private-state-leak', 'texture-baseline-bootstrap-write')
+            end
+        end
+    end
+    -- No scheduler callback can run during the synchronous bootstrap above. Close its only
+    -- non-coroutine mutation path before registering later resource callbacks; from here on every
+    -- texture-baseline write must execute under internalAddEventHandler's private Wails lease.
+    local textureBootstrapSealed = textureBaselineAuthority(
+        'seal-bootstrap', suite.states, nil, textureBaselineMutation
+    )
+    if textureBootstrapSealed ~= true and reportTamper then
+        reportTamper('wails-private-state-leak', 'texture-baseline-bootstrap-seal')
     end
 
     internalAddEventHandler('onClientResourceStart', function(resourceName)
@@ -8700,7 +11861,12 @@ LPH_NO_VIRTUALIZE(function()
         suite.states.knownResources[resourceName] = true
         if Trusted.string.find(Trusted.string.lower(resourceName), 'vmenu', 1, true) then
             for textureIndex = 1, #suite.vmenuTextures do
-                suite.states.textureBaseline[suite.vmenuTextures[textureIndex]] = true
+                local _, textureStateIntact = textureBaselineAuthority(
+                    'allow', suite.states, suite.vmenuTextures[textureIndex], textureBaselineMutation
+                )
+                if textureStateIntact ~= true and reportTamper then
+                    reportTamper('wails-private-state-leak', 'texture-baseline-vmenu-start')
+                end
             end
         end
     end)
@@ -8735,7 +11901,7 @@ LPH_NO_VIRTUALIZE(function()
         end
     end)
 
-    Trusted.Citizen.CreateThread(function()
+    threadRuntime.create(function()
         local nextScanAt = 0
         while true do
             waitForGameplayDetection('resourceLiveness', 1000)
@@ -8817,14 +11983,18 @@ LPH_NO_VIRTUALIZE(function()
                             end
                         end
                         checked = checked + 1
-                        if checked % 5 == 0 then Trusted.Citizen.Wait(10) end
+                        if checked % 5 == 0 then
+                            -- The scan yields to avoid a long client frame, but every resume must
+                            -- cross the same worker/fence ticket before the next resource sample.
+                            waitForGameplayDetection('resourceLiveness', 10, true)
+                        end
                     end
                 end
             end
             ::continueResourceScan::
-            waitForGameplayDetection('resourceLiveness', nil, true)
+            commitGameplayDetection('resourceLiveness', true)
         end
-    end)
+    end, 'resourceLiveness')
 
     local function deleteOwnedDestroyedVehicle(vehicle)
         if trustedSessionState.legacyDetectionPolicy.DeleteVehicleOnDestroy ~= true then return end
@@ -8847,7 +12017,14 @@ LPH_NO_VIRTUALIZE(function()
             and Trusted.type(eventData) == 'table'
         then
             local weaponHash = normalizedWeaponHash(eventData[1])
-            if weaponHash ~= nil then suite.states.allowedWeapons[weaponHash] = true end
+            if weaponHash ~= nil then
+                local _, allowedStateIntact = allowedWeaponsAuthority(
+                    'allow', suite.states, weaponHash, allowedWeaponsMutation
+                )
+                if allowedStateIntact ~= true and reportTamper then
+                    reportTamper('wails-private-state-leak', 'allowed-weapon-pickup')
+                end
+            end
             return
         end
 
@@ -9064,11 +12241,14 @@ LPH_NO_VIRTUALIZE(function()
             suite.states.silentAimData.shotFired = false
             return
         end
-        if suite.states.policyRevision ~= detectionConfigRevision then
-            resetRuntimeState()
-            suite.states.currentPed = ped
-            suite.states.policyRevision = detectionConfigRevision
-        elseif suite.states.currentPed ~= ped then
+        local policyChanged = syncLegacyPolicyRevision()
+        local currentPed, _, pedStateIntact = pedGenerationState('read', suite.states)
+        if pedStateIntact ~= true then
+            reportTamper('wails-private-state-leak', 'legacy-ped-generation')
+        end
+        if policyChanged then
+            pedGenerationState('write', suite.states, ped, false)
+        elseif currentPed ~= ped then
             -- The main sampler owns ped-generation transitions because it still has the previous
             -- model needed by AntiPedModelChange. Do not update currentPed here, but continue to
             -- sample this shot: returning (or clearing weapon history) let a same-model replacement
@@ -9224,14 +12404,11 @@ LPH_NO_VIRTUALIZE(function()
         end)
     end
 
-    Trusted.Citizen.CreateThread(function()
+    threadRuntime.create(function()
         local modifiersApplied = false
         while true do
+            waitForGameplayDetection('executorSampler', Trusted.math.random(850, 1150))
             local active = trustedSessionState.legacyDetectionPolicy.NoCarKill == true
-            waitForGameplayDetection(
-                'executorSampler',
-                active and Trusted.math.random(850, 1150) or 10000
-            )
             local rammed = native('GetHashKey', 0, 'WEAPON_RAMMED_BY_CAR')
             local runOver = native('GetHashKey', 0, 'WEAPON_RUN_OVER_BY_CAR')
             if active then
@@ -9243,18 +12420,12 @@ LPH_NO_VIRTUALIZE(function()
                 if runOver ~= 0 then setWeaponDamageModifier(runOver, 1.0) end
                 modifiersApplied = false
             end
-            waitForGameplayDetection('executorSampler', nil, true)
+            commitGameplayDetection('executorSampler', true)
+            -- The long disabled-policy sleep happens only after a completed ticket. The next loop
+            -- always crosses the trusted wait/fence before reading policy or touching gameplay.
+            if not active then Trusted.Citizen.Wait(9000) end
         end
-    end)
-
-    local executorToggleByFlag = {
-        ['1'] = 'E1',
-        ['2'] = 'E2',
-        HX = 'E3',
-        ['4'] = 'E4',
-        EULEN = 'E5',
-        ['6'] = 'E6',
-    }
+    end, 'executorSampler')
 
     local function anyLegacyExecutorCheckEnabled()
         return enabled('E1') or enabled('E2') or enabled('E3')
@@ -9268,7 +12439,15 @@ LPH_NO_VIRTUALIZE(function()
     end
 
     local function legacyExecutorFlag(flag)
-        local toggle = executorToggleByFlag[flag]
+        -- Keep the security mapping scalar-only. A mutable lookup table was an unnecessary
+        -- authority surface which could redirect or disable one executor family in place.
+        local toggle = flag == '1' and 'E1'
+            or flag == '2' and 'E2'
+            or flag == 'HX' and 'E3'
+            or flag == '4' and 'E4'
+            or flag == 'EULEN' and 'E5'
+            or flag == '6' and 'E6'
+            or nil
         if not toggle or not enabled(toggle) then return end
         resetOtherExecutorFlags(flag)
         local count = (suite.states.executorFlags[flag] or 0) + 1
@@ -9279,14 +12458,183 @@ LPH_NO_VIRTUALIZE(function()
         end
     end
 
-    Trusted.Citizen.CreateThread(function()
-        while true do
-            waitForGameplayDetection(
-                'executorDetection',
-                anyLegacyExecutorCheckEnabled() and Trusted.math.random(75, 135) or 10000
+    -- These helpers are declared after the initial legacy authority snapshot. Chain a second
+    -- five-vote fence before the corresponding thread starts; the sealed event wrapper resolves
+    -- this newest fence dynamically, so GunShot/Impact handlers are covered as well. Each captured
+    -- authority is a scalar function identity, never the mutable detector-state tables themselves.
+    privateInternalApis.LegacyDetectionAuthorityFence = (function(
+        baseA, baseB, baseC, baseD, baseE,
+        gameEventA, gameEventB, gameEventC, gameEventD, gameEventE,
+        destroyedVehicleA, destroyedVehicleB, destroyedVehicleC, destroyedVehicleD, destroyedVehicleE,
+        anyExecutorA, anyExecutorB, anyExecutorC, anyExecutorD, anyExecutorE,
+        resetExecutorA, resetExecutorB, resetExecutorC, resetExecutorD, resetExecutorE,
+        executorFlagA, executorFlagB, executorFlagC, executorFlagD, executorFlagE
+    )
+        return function(context)
+            local function majorityFive(valueA, valueB, valueC, valueD, valueE)
+                local candidate, balance = valueA, 1
+                if valueB == candidate then balance = balance + 1 else balance = balance - 1 end
+                if balance == 0 then candidate, balance = valueB, 1 end
+                if valueC == candidate then balance = balance + 1 else balance = balance - 1 end
+                if balance == 0 then candidate, balance = valueC, 1 end
+                if valueD == candidate then balance = balance + 1 else balance = balance - 1 end
+                if balance == 0 then candidate, balance = valueD, 1 end
+                if valueE == candidate then balance = balance + 1 else balance = balance - 1 end
+                local votes = (valueA == candidate and 1 or 0) + (valueB == candidate and 1 or 0)
+                    + (valueC == candidate and 1 or 0) + (valueD == candidate and 1 or 0)
+                    + (valueE == candidate and 1 or 0)
+                return candidate, votes
+            end
+            local function fail(name)
+                if reportTamper then
+                    reportTamper('wails-private-state-leak', 'late-legacy-majority:' .. name)
+                end
+                return false
+            end
+            local expectedBase, baseVotes = majorityFive(baseA, baseB, baseC, baseD, baseE)
+            if baseVotes < 3 or Trusted.type(expectedBase) ~= 'function' then return fail('base') end
+            if baseA ~= expectedBase or baseB ~= expectedBase or baseC ~= expectedBase
+                or baseD ~= expectedBase or baseE ~= expectedBase
+            then
+                baseA, baseB, baseC, baseD, baseE =
+                    expectedBase, expectedBase, expectedBase, expectedBase, expectedBase
+                if reportTamper then reportTamper('wails-private-state-leak', 'late-legacy-base-drift') end
+            end
+            local baseOk, baseResult = Trusted.pcall(expectedBase, context)
+            if not baseOk or baseResult ~= true then return fail('base-call') end
+
+            local expectedGameEvent, gameEventVotes = majorityFive(
+                gameEventA, gameEventB, gameEventC, gameEventD, gameEventE
             )
+            if gameEventVotes < 3 or Trusted.type(expectedGameEvent) ~= 'function' then
+                return fail('handleLegacyGameEvent')
+            end
+            if gameEventA ~= expectedGameEvent or gameEventB ~= expectedGameEvent
+                or gameEventC ~= expectedGameEvent or gameEventD ~= expectedGameEvent
+                or gameEventE ~= expectedGameEvent
+            then
+                gameEventA, gameEventB, gameEventC, gameEventD, gameEventE =
+                    expectedGameEvent, expectedGameEvent, expectedGameEvent,
+                    expectedGameEvent, expectedGameEvent
+                if reportTamper then reportTamper('wails-private-state-leak', 'late-legacy-reader:handleLegacyGameEvent') end
+            end
+            if handleLegacyGameEvent ~= expectedGameEvent then
+                handleLegacyGameEvent = expectedGameEvent
+                if reportTamper then reportTamper('wails-private-state-leak', 'late-legacy-local:handleLegacyGameEvent') end
+            end
+
+            local expectedDestroyedVehicle, destroyedVehicleVotes = majorityFive(
+                destroyedVehicleA, destroyedVehicleB, destroyedVehicleC,
+                destroyedVehicleD, destroyedVehicleE
+            )
+            if destroyedVehicleVotes < 3 or Trusted.type(expectedDestroyedVehicle) ~= 'function' then
+                return fail('deleteOwnedDestroyedVehicle')
+            end
+            if destroyedVehicleA ~= expectedDestroyedVehicle or destroyedVehicleB ~= expectedDestroyedVehicle
+                or destroyedVehicleC ~= expectedDestroyedVehicle or destroyedVehicleD ~= expectedDestroyedVehicle
+                or destroyedVehicleE ~= expectedDestroyedVehicle
+            then
+                destroyedVehicleA, destroyedVehicleB, destroyedVehicleC,
+                    destroyedVehicleD, destroyedVehicleE = expectedDestroyedVehicle,
+                    expectedDestroyedVehicle, expectedDestroyedVehicle,
+                    expectedDestroyedVehicle, expectedDestroyedVehicle
+                if reportTamper then reportTamper('wails-private-state-leak', 'late-legacy-reader:deleteOwnedDestroyedVehicle') end
+            end
+            if deleteOwnedDestroyedVehicle ~= expectedDestroyedVehicle then
+                deleteOwnedDestroyedVehicle = expectedDestroyedVehicle
+                if reportTamper then reportTamper('wails-private-state-leak', 'late-legacy-local:deleteOwnedDestroyedVehicle') end
+            end
+
+            local expectedAnyExecutor, anyExecutorVotes = majorityFive(
+                anyExecutorA, anyExecutorB, anyExecutorC, anyExecutorD, anyExecutorE
+            )
+            if anyExecutorVotes < 3 or Trusted.type(expectedAnyExecutor) ~= 'function' then
+                return fail('anyLegacyExecutorCheckEnabled')
+            end
+            if anyExecutorA ~= expectedAnyExecutor or anyExecutorB ~= expectedAnyExecutor
+                or anyExecutorC ~= expectedAnyExecutor or anyExecutorD ~= expectedAnyExecutor
+                or anyExecutorE ~= expectedAnyExecutor
+            then
+                anyExecutorA, anyExecutorB, anyExecutorC, anyExecutorD, anyExecutorE =
+                    expectedAnyExecutor, expectedAnyExecutor, expectedAnyExecutor,
+                    expectedAnyExecutor, expectedAnyExecutor
+                if reportTamper then reportTamper('wails-private-state-leak', 'late-legacy-reader:anyLegacyExecutorCheckEnabled') end
+            end
+            if anyLegacyExecutorCheckEnabled ~= expectedAnyExecutor then
+                anyLegacyExecutorCheckEnabled = expectedAnyExecutor
+                if reportTamper then reportTamper('wails-private-state-leak', 'late-legacy-local:anyLegacyExecutorCheckEnabled') end
+            end
+
+            local expectedResetExecutor, resetExecutorVotes = majorityFive(
+                resetExecutorA, resetExecutorB, resetExecutorC, resetExecutorD, resetExecutorE
+            )
+            if resetExecutorVotes < 3 or Trusted.type(expectedResetExecutor) ~= 'function' then
+                return fail('resetOtherExecutorFlags')
+            end
+            if resetExecutorA ~= expectedResetExecutor or resetExecutorB ~= expectedResetExecutor
+                or resetExecutorC ~= expectedResetExecutor or resetExecutorD ~= expectedResetExecutor
+                or resetExecutorE ~= expectedResetExecutor
+            then
+                resetExecutorA, resetExecutorB, resetExecutorC, resetExecutorD, resetExecutorE =
+                    expectedResetExecutor, expectedResetExecutor, expectedResetExecutor,
+                    expectedResetExecutor, expectedResetExecutor
+                if reportTamper then reportTamper('wails-private-state-leak', 'late-legacy-reader:resetOtherExecutorFlags') end
+            end
+            if resetOtherExecutorFlags ~= expectedResetExecutor then
+                resetOtherExecutorFlags = expectedResetExecutor
+                if reportTamper then reportTamper('wails-private-state-leak', 'late-legacy-local:resetOtherExecutorFlags') end
+            end
+
+            local expectedExecutorFlag, executorFlagVotes = majorityFive(
+                executorFlagA, executorFlagB, executorFlagC, executorFlagD, executorFlagE
+            )
+            if executorFlagVotes < 3 or Trusted.type(expectedExecutorFlag) ~= 'function' then
+                return fail('legacyExecutorFlag')
+            end
+            if executorFlagA ~= expectedExecutorFlag or executorFlagB ~= expectedExecutorFlag
+                or executorFlagC ~= expectedExecutorFlag or executorFlagD ~= expectedExecutorFlag
+                or executorFlagE ~= expectedExecutorFlag
+            then
+                executorFlagA, executorFlagB, executorFlagC, executorFlagD, executorFlagE =
+                    expectedExecutorFlag, expectedExecutorFlag, expectedExecutorFlag,
+                    expectedExecutorFlag, expectedExecutorFlag
+                if reportTamper then reportTamper('wails-private-state-leak', 'late-legacy-reader:legacyExecutorFlag') end
+            end
+            if legacyExecutorFlag ~= expectedExecutorFlag then
+                legacyExecutorFlag = expectedExecutorFlag
+                if reportTamper then reportTamper('wails-private-state-leak', 'late-legacy-local:legacyExecutorFlag') end
+            end
+            return true
+        end
+    end)(
+        Trusted.rawget(privateInternalApis, 'LegacyDetectionAuthorityFence'),
+        Trusted.rawget(trustedDebugReferenceBaseline, 'legacyDetectionAuthorityFence'),
+        Trusted.rawget(nativeSnapshot, '__wailsLegacyDetectionAuthorityFence'),
+        Trusted.rawget(trustedDebugReferenceBaseline, 'legacyDetectionAuthorityFence'),
+        Trusted.rawget(nativeSnapshot, '__wailsLegacyDetectionAuthorityFence'),
+        handleLegacyGameEvent, handleLegacyGameEvent, handleLegacyGameEvent,
+        handleLegacyGameEvent, handleLegacyGameEvent,
+        deleteOwnedDestroyedVehicle, deleteOwnedDestroyedVehicle, deleteOwnedDestroyedVehicle,
+        deleteOwnedDestroyedVehicle, deleteOwnedDestroyedVehicle,
+        anyLegacyExecutorCheckEnabled, anyLegacyExecutorCheckEnabled,
+        anyLegacyExecutorCheckEnabled, anyLegacyExecutorCheckEnabled,
+        anyLegacyExecutorCheckEnabled,
+        resetOtherExecutorFlags, resetOtherExecutorFlags, resetOtherExecutorFlags,
+        resetOtherExecutorFlags, resetOtherExecutorFlags,
+        legacyExecutorFlag, legacyExecutorFlag, legacyExecutorFlag,
+        legacyExecutorFlag, legacyExecutorFlag
+    )
+    trustedDebugReferenceBaseline.legacyDetectionAuthorityFence =
+        privateInternalApis.LegacyDetectionAuthorityFence
+    nativeSnapshot.__wailsLegacyDetectionAuthorityFence =
+        privateInternalApis.LegacyDetectionAuthorityFence
+
+    threadRuntime.create(function()
+        while true do
+            waitForGameplayDetection('executorDetection', Trusted.math.random(75, 135))
             local cycleOk, cycleError = true, nil
-            if not anyLegacyExecutorCheckEnabled() then
+            local executorChecksActive = anyLegacyExecutorCheckEnabled()
+            if not executorChecksActive then
                 suite.states.executorFlags = {}
             else
                 cycleOk, cycleError = Trusted.pcall(function()
@@ -9392,16 +12740,17 @@ LPH_NO_VIRTUALIZE(function()
                     state.executorLastCamCoords = camCoords
                 end)
             end
-            waitForGameplayDetection('executorDetection', nil, cycleOk, cycleError)
+            commitGameplayDetection('executorDetection', cycleOk, cycleError)
+            if not executorChecksActive then Trusted.Citizen.Wait(9900) end
         end
-    end)
+    end, 'executorDetection')
 
-    Trusted.Citizen.CreateThread(function()
+    threadRuntime.create(function()
         while true do
             waitForGameplayDetection('legacyMain', Trusted.math.random(850, 1150))
             local cycleOk, cycleError = Trusted.pcall(function()
                     local state = suite.states
-                    if state.policyRevision ~= detectionConfigRevision then resetRuntimeState() end
+                    syncLegacyPolicyRevision()
                     local ped = native('PlayerPedId', 0)
                     local playerId = native('PlayerId', -1)
                     if ped == 0 or playerId < 0 or not native('DoesEntityExist', false, ped) then
@@ -9410,9 +12759,11 @@ LPH_NO_VIRTUALIZE(function()
                     end
 
                     local dead = native('IsPedDeadOrDying', false, ped, true) == true
-                    if state.currentPed ~= ped or state.wasDead ~= dead then
-                        local previousPed = state.currentPed
-                        local previousDead = state.wasDead
+                    local previousPed, previousDead, pedStateIntact = pedGenerationState('read', state)
+                    if pedStateIntact ~= true then
+                        reportTamper('wails-private-state-leak', 'legacy-ped-generation')
+                    end
+                    if previousPed ~= ped or previousDead ~= dead then
                         local previousModel = state.lastModel
                         local nextModel = native('GetEntityModel', 0, ped)
                         local aliveReplacement = previousPed ~= 0 and previousPed ~= ped
@@ -9425,17 +12776,15 @@ LPH_NO_VIRTUALIZE(function()
                             and Trusted.type(nextModel) == 'number' and nextModel ~= 0
                             and previousModel ~= nextModel
                         resetRuntimeState(preserveSecurityEvidence)
-                        state.currentPed = ped
-                        state.wasDead = dead
-                        if not preserveSecurityEvidence then
-                            state.lastCoords = nil
-                            state.lastCoordsAt = 0
-                            state.lastMovementSpeed = 0.0
-                        end
+                        pedGenerationState('write', state, ped, dead)
                         state.lastHealth = native('GetEntityHealth', 0, ped)
                         state.lastModel = nextModel
                         if previousPed == 0 then
-                            state.teleportGraceUntil = (native('GetGameTimer', 0) + 5000) % 4294967296
+                            teleportContinuityState(
+                                'grace',
+                                state,
+                                (native('GetGameTimer', 0) + 5000) % 4294967296
+                            )
                         end
                         if modelTransition then
                             -- SetPlayerModel replaces the ped handle. Preserve the pre-reset model
@@ -9459,8 +12808,12 @@ LPH_NO_VIRTUALIZE(function()
                     local attachedTo = native('GetEntityAttachedTo', 0, ped)
                     local attachedToPlayer = attachedTo ~= 0 and native('IsPedAPlayer', false, attachedTo)
                     local movementNow = readClientTimer()
-                    local teleportGraceRemaining = (state.teleportGraceUntil - movementNow) % 4294967296
-                    local teleportGraceActive = state.teleportGraceUntil ~= 0
+                    local teleportState, teleportStateIntact = teleportContinuityState('read', state)
+                    if teleportStateIntact ~= true then
+                        reportTamper('wails-private-state-leak', 'teleport-continuity')
+                    end
+                    local teleportGraceRemaining = (teleportState.grace - movementNow) % 4294967296
+                    local teleportGraceActive = teleportState.grace ~= 0
                         and teleportGraceRemaining > 0 and teleportGraceRemaining < 2147483648
                     local coordsType = Trusted.type(coords)
                     local coordinatesFinite = (coordsType == 'vector3' or coordsType == 'table')
@@ -9481,7 +12834,7 @@ LPH_NO_VIRTUALIZE(function()
                     -- candidate; permanent Teleport enforcement is corroborated from OneSync on
                     -- the server because cutscenes and client-only framework teleports cannot be
                     -- distinguished safely from this Lua VM alone.
-                    local movementAuthorized = teleportGraceActive or dead
+                    local movementAuthorized = teleportGraceActive
                     local pedSpeedFinite = Trusted.type(speed) == 'number' and speed == speed
                         and Trusted.math.abs(speed) < Trusted.math.huge
                     local vehicleSpeedFinite = Trusted.type(vehicleSpeed) == 'number' and vehicleSpeed == vehicleSpeed
@@ -9490,27 +12843,38 @@ LPH_NO_VIRTUALIZE(function()
                     if inVehicle and vehicleSpeedFinite then
                         movementSpeed = Trusted.math.max(movementSpeed, Trusted.math.abs(vehicleSpeed))
                     end
-                    if coordinatesFinite then
+                    -- Dead-ped coordinates are not an authorization boundary and must not replace
+                    -- the last trusted live baseline. A full dead sampler tick previously wrote the
+                    -- corpse position and marked continuity invalid, so resurrection at a displaced
+                    -- destination was accepted as a fresh baseline. Skip dead samples completely;
+                    -- the first live sample after resurrection is compared with the pre-death point.
+                    if coordinatesFinite and not dead then
                         local currentCoords = { x = coords.x, y = coords.y, z = coords.z }
                         if movementAuthorized then
-                            state.lastCoords = currentCoords
-                            state.lastCoordsAt = movementNow
-                            state.lastMovementSpeed = movementSpeed
-                            state.teleportStateValid = false
+                            teleportContinuityState('write', state, {
+                                valid = false,
+                                x = currentCoords.x,
+                                y = currentCoords.y,
+                                z = currentCoords.z,
+                                at = movementNow,
+                                speed = movementSpeed,
+                                grace = teleportState.grace,
+                            })
                         else
-                            local previous = state.lastCoords
-                            local previousFinite = Trusted.type(previous) == 'table'
-                                and Trusted.type(previous.x) == 'number' and previous.x == previous.x
-                                and Trusted.type(previous.y) == 'number' and previous.y == previous.y
-                                and Trusted.type(previous.z) == 'number' and previous.z == previous.z
-                            if state.teleportStateValid and previousFinite then
-                                local elapsedMs = (movementNow - state.lastCoordsAt) % 4294967296
-                                local dx = currentCoords.x - previous.x
-                                local dy = currentCoords.y - previous.y
-                                local dz = currentCoords.z - previous.z
+                            local previousFinite = Trusted.type(teleportState.x) == 'number'
+                                and teleportState.x == teleportState.x
+                                and Trusted.type(teleportState.y) == 'number'
+                                and teleportState.y == teleportState.y
+                                and Trusted.type(teleportState.z) == 'number'
+                                and teleportState.z == teleportState.z
+                            if teleportState.valid and previousFinite then
+                                local elapsedMs = (movementNow - teleportState.at) % 4294967296
+                                local dx = currentCoords.x - teleportState.x
+                                local dy = currentCoords.y - teleportState.y
+                                local dz = currentCoords.z - teleportState.z
                                 local distance = Trusted.math.sqrt(dx * dx + dy * dy + dz * dz)
-                                local previousSpeed = Trusted.type(state.lastMovementSpeed) == 'number'
-                                    and Trusted.math.abs(state.lastMovementSpeed) or 0.0
+                                local previousSpeed = Trusted.type(teleportState.speed) == 'number'
+                                    and Trusted.math.abs(teleportState.speed) or 0.0
                                 local observedSpeed = Trusted.math.max(movementSpeed, previousSpeed)
                                 local maximumTrustedSpeed = inVehicle and 120.0 or 30.0
                                 observedSpeed = Trusted.math.min(observedSpeed, maximumTrustedSpeed)
@@ -9527,10 +12891,15 @@ LPH_NO_VIRTUALIZE(function()
                                     ))
                                 end
                             end
-                            state.lastCoords = currentCoords
-                            state.lastCoordsAt = movementNow
-                            state.lastMovementSpeed = movementSpeed
-                            state.teleportStateValid = true
+                            teleportContinuityState('write', state, {
+                                valid = true,
+                                x = currentCoords.x,
+                                y = currentCoords.y,
+                                z = currentCoords.z,
+                                at = movementNow,
+                                speed = movementSpeed,
+                                grace = teleportState.grace,
+                            })
                         end
                     end
                     state.teleportInVehicle = inVehicle == true
@@ -9999,6 +13368,11 @@ LPH_NO_VIRTUALIZE(function()
                         if Trusted.type(state.weaponCatalog) ~= 'table' then
                             state.weaponCatalog = buildWeaponCatalog()
                         end
+                        local inventoryBaselineReady, inventoryBaselineIntact =
+                            weaponInventoryBaselineLatch('read', state)
+                        if inventoryBaselineIntact ~= true and reportTamper then
+                            reportTamper('wails-private-state-leak', 'weapon-inventory-baseline')
+                        end
                         local observedWeapons = {}
                         for index = 1, #state.weaponCatalog do
                             local candidate = state.weaponCatalog[index]
@@ -10024,27 +13398,49 @@ LPH_NO_VIRTUALIZE(function()
                                         removeWeaponFromPed(ped, candidate.hash)
                                         report('WeaponBlacklist', 'Blacklisted weapon owned: ' .. blacklistedWeapon)
                                         break
-                                    elseif not state.weaponInventoryBaselineReady then
-                                        state.allowedWeapons[candidate.normalized] = true
-                                    elseif enabled('AntiWeaponSpawner')
-                                        and state.allowedWeapons[candidate.normalized] ~= true
-                                        and not Trusted.IsInstalledWeaponAllowed(candidate.normalized)
-                                    then
-                                        removeWeaponFromPed(ped, candidate.hash)
-                                        report('AntiWeaponSpawner', 'Unattributed weapon appeared: ' .. candidate.name)
-                                        break
+                                    elseif not inventoryBaselineReady then
+                                        local _, allowedStateIntact = allowedWeaponsAuthority(
+                                            'allow', state, candidate.normalized, allowedWeaponsMutation
+                                        )
+                                        if allowedStateIntact ~= true and reportTamper then
+                                            reportTamper('wails-private-state-leak', 'allowed-weapon-baseline')
+                                        end
+                                    elseif enabled('AntiWeaponSpawner') then
+                                        local locallyAllowed, allowedStateIntact = allowedWeaponsAuthority(
+                                            'contains', state, candidate.normalized
+                                        )
+                                        if allowedStateIntact ~= true and reportTamper then
+                                            reportTamper('wails-private-state-leak', 'allowed-weapon-read')
+                                        end
+                                        if not locallyAllowed
+                                            and not Trusted.IsInstalledWeaponAllowed(candidate.normalized)
+                                        then
+                                            removeWeaponFromPed(ped, candidate.hash)
+                                            report('AntiWeaponSpawner', 'Unattributed weapon appeared: ' .. candidate.name)
+                                            break
+                                        end
                                     end
                                 end
                             end
                         end
-                        for normalized in Trusted.pairs(state.allowedWeapons) do
-                            if observedWeapons[normalized] ~= true then
+                        for index = 1, #state.weaponCatalog do
+                            local normalized = state.weaponCatalog[index].normalized
+                            if normalized ~= nil and observedWeapons[normalized] ~= true then
                                 -- A baseline/grant covers one continuous ownership period. Removing
                                 -- and later reacquiring the weapon requires fresh attribution.
-                                state.allowedWeapons[normalized] = nil
+                                local _, allowedStateIntact = allowedWeaponsAuthority(
+                                    'remove', state, normalized, allowedWeaponsMutation
+                                )
+                                if allowedStateIntact ~= true and reportTamper then
+                                    reportTamper('wails-private-state-leak', 'allowed-weapon-remove')
+                                end
                             end
                         end
-                        state.weaponInventoryBaselineReady = true
+                        local baselineMarked, baselineMarkIntact =
+                            weaponInventoryBaselineLatch('mark', state)
+                        if (baselineMarked ~= true or baselineMarkIntact ~= true) and reportTamper then
+                            reportTamper('wails-private-state-leak', 'weapon-inventory-baseline-mark')
+                        end
                     elseif not (enabled('AntiWeaponSpawner') or enabled('WeaponBlacklist')) then
                         state.weaponInventoryNextCheckAt = 0
                         state.weaponCatalog = nil
@@ -10422,18 +13818,16 @@ LPH_NO_VIRTUALIZE(function()
                                             or native('GetResourceState', 'missing', script) == 'missing'
                                         then
                                             local model = native('GetEntityModel', 0, vehicle)
-                                            if state.authorizedIsolatedVehicles[vehicle]
-                                                or Trusted.ConsumeInstalledEntityObservation(model)
-                                            then
-                                                state.authorizedIsolatedVehicles[vehicle] = true
-                                            else
-                                                deleteVehicle(vehicle)
-                                                report('AntiSpawnIsolatedVehicles', Trusted.string.format(
-                                                    'Locally-owned isolated vehicle model=%s script=%s',
-                                                    Trusted.tostring(model),
-                                                    script
-                                                ))
-                                            end
+                                            -- Client-side entity observations are deliberately not
+                                            -- authorization (the compatibility consumer always
+                                            -- returns false). A mutable per-handle allowlist made
+                                            -- this branch bypassable with one raw table write.
+                                            deleteVehicle(vehicle)
+                                            report('AntiSpawnIsolatedVehicles', Trusted.string.format(
+                                                'Locally-owned isolated vehicle model=%s script=%s',
+                                                Trusted.tostring(model),
+                                                script
+                                            ))
                                         end
                                     end
                                 end
@@ -10467,7 +13861,6 @@ LPH_NO_VIRTUALIZE(function()
                             for vehicle in Trusted.next, state.knownVehicles do
                                 if not currentVehicles[vehicle] then
                                     state.knownVehicles[vehicle] = nil
-                                    state.authorizedIsolatedVehicles[vehicle] = nil
                                 end
                             end
                             for vehicle in Trusted.next, currentVehicles do state.knownVehicles[vehicle] = true end
@@ -10476,7 +13869,6 @@ LPH_NO_VIRTUALIZE(function()
                     else
                         state.knownVehicles = {}
                         state.ownedVehicles = {}
-                        state.authorizedIsolatedVehicles = {}
                         state.vehiclePoolBaselineReady = false
                         resetStrike('isolated-vehicle')
                     end
@@ -10494,18 +13886,12 @@ LPH_NO_VIRTUALIZE(function()
                                     or native('GetResourceState', 'missing', script) == 'missing'
                                 then
                                     local model = native('GetEntityModel', 0, currentVehicle)
-                                    if state.authorizedIsolatedVehicles[currentVehicle]
-                                        or Trusted.ConsumeInstalledEntityObservation(model)
-                                    then
-                                        state.authorizedIsolatedVehicles[currentVehicle] = true
-                                    else
-                                        deleteVehicle(currentVehicle)
-                                        report('AntiSpawnIsolatedVehicles', Trusted.string.format(
-                                            'Driver vehicle model=%s had isolated script=%s',
-                                            Trusted.tostring(model),
-                                            script
-                                        ))
-                                    end
+                                    deleteVehicle(currentVehicle)
+                                    report('AntiSpawnIsolatedVehicles', Trusted.string.format(
+                                        'Driver vehicle model=%s had isolated script=%s',
+                                        Trusted.tostring(model),
+                                        script
+                                    ))
                                 end
                             end
                         end
@@ -10528,11 +13914,11 @@ LPH_NO_VIRTUALIZE(function()
                         end
                     end
                 end)
-            waitForGameplayDetection('legacyMain', nil, cycleOk, cycleError)
+            commitGameplayDetection('legacyMain', cycleOk, cycleError)
         end
-    end)
+    end, 'legacyMain')
 
-    Trusted.Citizen.CreateThread(function()
+    threadRuntime.create(function()
         while true do
             waitForGameplayDetection('aimBot', Trusted.math.random(75, 135))
             local cycleOk, cycleError = true, nil
@@ -10636,11 +14022,11 @@ LPH_NO_VIRTUALIZE(function()
                 suite.states.aimSteadyFrames = 0
                 suite.states.aimInternalStrikes = 0
             end
-            waitForGameplayDetection('aimBot', nil, cycleOk, cycleError)
+            commitGameplayDetection('aimBot', cycleOk, cycleError)
         end
-    end)
+    end, 'aimBot')
 
-    Trusted.Citizen.CreateThread(function()
+    threadRuntime.create(function()
         while true do
             waitForGameplayDetection('luaMenu', Trusted.math.random(8500, 11500))
             local cycleOk, cycleError = true, nil
@@ -10648,7 +14034,13 @@ LPH_NO_VIRTUALIZE(function()
                 cycleOk, cycleError = Trusted.pcall(function()
                     for i = 1, #suite.menuTextures do
                         local texture = suite.menuTextures[i]
-                        if not suite.states.textureBaseline[texture]
+                        local textureAllowed, textureStateIntact = textureBaselineAuthority(
+                            'contains', suite.states, texture
+                        )
+                        if textureStateIntact ~= true and reportTamper then
+                            reportTamper('wails-private-state-leak', 'texture-baseline-read')
+                        end
+                        if not textureAllowed
                             and not Trusted.IsInstalledTextureAllowed(texture)
                             and native('HasStreamedTextureDictLoaded', false, texture)
                         then
@@ -10661,9 +14053,9 @@ LPH_NO_VIRTUALIZE(function()
                     end
                 end)
             end
-            waitForGameplayDetection('luaMenu', nil, cycleOk, cycleError)
+            commitGameplayDetection('luaMenu', cycleOk, cycleError)
         end
-    end)
+    end, 'luaMenu')
 end)()
 
 
@@ -10673,18 +14065,9 @@ end)()
 ---------------------Anti Noclip--------------------------------
 ----------------------------------------------------------------
 
--- While a fresh session is still waiting for the authenticated heartbeat-ready event, every
--- gameplay predicate correctly returns false. Do not put NoClip into its normal ten-second
--- disabled-policy sleep during that short bootstrap window: it would add up to ten seconds after
--- readiness before either independent NoClip worker can begin its already-configured cadence.
--- Once ready, genuinely disabled NoClip keeps the low-cost ten-second idle interval unchanged.
-local function waitForNoClipActivation(workerName)
-    if not clientFullyInitialized then
-        waitForGameplayDetection(workerName, 100)
-        return
-    end
-    waitForGameplayDetection(workerName, 10000)
-end
+-- Both NoClip workers perform their policy decision only after the trusted scheduler boundary.
+-- When disabled they add the remaining idle delay after commit, so the next security operation is
+-- still preceded by a fresh fence while the historical low-cost cadence remains unchanged.
 
 
 
@@ -10697,7 +14080,7 @@ end
 
 
 
-Trusted.Citizen.CreateThread(function()
+threadRuntime.create(function()
     local state = {
         ped = 0,
         safeCoords = nil,
@@ -10716,14 +14099,15 @@ Trusted.Citizen.CreateThread(function()
     end
 
     while true do
+        waitForGameplayDetection(
+            'noClipV1V15',
+            clientFullyInitialized and Trusted.math.random(850, 1150) or 100
+        )
         local cycleOk, cycleError = true, nil
-        if not isDetectionEnabled('NoClip') then
+        local noClipActive = isDetectionEnabled('NoClip')
+        if not noClipActive then
             resetCurrentNoClip(0)
-            waitForNoClipActivation('noClipV1V15')
         else
-            -- Keep the established checks/ignore conditions intact, but do not expose an exact
-            -- one-second restore window to a toggle-and-restore executor.
-            waitForGameplayDetection('noClipV1V15', Trusted.math.random(850, 1150))
             cycleOk, cycleError = Trusted.pcall(function()
                 local ped = privatePinnedNative('PlayerPedId')()
                 local playerId = privatePinnedNative('PlayerId')()
@@ -10851,11 +14235,12 @@ Trusted.Citizen.CreateThread(function()
                 then
                     trustedBanPlayer('NoClip', 'Player tried to use noclip (V15 / Susano)')
                 end
-            end)
+            end, true)
         end
-        waitForGameplayDetection('noClipV1V15', nil, cycleOk, cycleError)
+        commitGameplayDetection('noClipV1V15', cycleOk, cycleError)
+        if not noClipActive and clientFullyInitialized then Trusted.Citizen.Wait(9000) end
     end
-end)
+end, 'noClipV1V15')
 
 -- The predecessor NoClip family remains a separate worker so the current V1-V15 checks above stay
 -- byte-for-byte independent. Both implementations share only the individual `NoClip` policy
@@ -10937,14 +14322,166 @@ LPH_NO_VIRTUALIZE(function()
             or legacyNcNative('IsPedInParachuteFreeFall', false, ped)
     end
 
-    Trusted.Citizen.CreateThread(function()
+    -- The predecessor NoClip helpers live in a later lexical scope than the main legacy snapshot.
+    -- Extend the active fence once more so a persistent or one-shot replacement is repaired before
+    -- the policy decision and before every sampled native/report path.
+    privateInternalApis.LegacyDetectionAuthorityFence = (function(
+        baseA, baseB, baseC, baseD, baseE,
+        enabledA, enabledB, enabledC, enabledD, enabledE,
+        nativeA, nativeB, nativeC, nativeD, nativeE,
+        strikeA, strikeB, strikeC, strikeD, strikeE,
+        resetA, resetB, resetC, resetD, resetE,
+        movementA, movementB, movementC, movementD, movementE
+    )
+        return function(context)
+            local function majorityFive(valueA, valueB, valueC, valueD, valueE)
+                local candidate, balance = valueA, 1
+                if valueB == candidate then balance = balance + 1 else balance = balance - 1 end
+                if balance == 0 then candidate, balance = valueB, 1 end
+                if valueC == candidate then balance = balance + 1 else balance = balance - 1 end
+                if balance == 0 then candidate, balance = valueC, 1 end
+                if valueD == candidate then balance = balance + 1 else balance = balance - 1 end
+                if balance == 0 then candidate, balance = valueD, 1 end
+                if valueE == candidate then balance = balance + 1 else balance = balance - 1 end
+                local votes = (valueA == candidate and 1 or 0) + (valueB == candidate and 1 or 0)
+                    + (valueC == candidate and 1 or 0) + (valueD == candidate and 1 or 0)
+                    + (valueE == candidate and 1 or 0)
+                return candidate, votes
+            end
+            local function fail(name)
+                if reportTamper then
+                    reportTamper('wails-private-state-leak', 'legacy-noclip-majority:' .. name)
+                end
+                return false
+            end
+            local expectedBase, baseVotes = majorityFive(baseA, baseB, baseC, baseD, baseE)
+            if baseVotes < 3 or Trusted.type(expectedBase) ~= 'function' then return fail('base') end
+            if baseA ~= expectedBase or baseB ~= expectedBase or baseC ~= expectedBase
+                or baseD ~= expectedBase or baseE ~= expectedBase
+            then
+                baseA, baseB, baseC, baseD, baseE =
+                    expectedBase, expectedBase, expectedBase, expectedBase, expectedBase
+                if reportTamper then reportTamper('wails-private-state-leak', 'legacy-noclip-base-drift') end
+            end
+            local baseOk, baseResult = Trusted.pcall(expectedBase, context)
+            if not baseOk or baseResult ~= true then return fail('base-call') end
+
+            local expectedEnabled, enabledVotes = majorityFive(
+                enabledA, enabledB, enabledC, enabledD, enabledE
+            )
+            if enabledVotes < 3 or Trusted.type(expectedEnabled) ~= 'function' then
+                return fail('legacyNcEnabled')
+            end
+            if enabledA ~= expectedEnabled or enabledB ~= expectedEnabled or enabledC ~= expectedEnabled
+                or enabledD ~= expectedEnabled or enabledE ~= expectedEnabled
+            then
+                enabledA, enabledB, enabledC, enabledD, enabledE =
+                    expectedEnabled, expectedEnabled, expectedEnabled, expectedEnabled, expectedEnabled
+                if reportTamper then reportTamper('wails-private-state-leak', 'legacy-noclip-reader:legacyNcEnabled') end
+            end
+            if legacyNcEnabled ~= expectedEnabled then
+                legacyNcEnabled = expectedEnabled
+                if reportTamper then reportTamper('wails-private-state-leak', 'legacy-noclip-local:legacyNcEnabled') end
+            end
+
+            local expectedNative, nativeVotes = majorityFive(nativeA, nativeB, nativeC, nativeD, nativeE)
+            if nativeVotes < 3 or Trusted.type(expectedNative) ~= 'function' then
+                return fail('legacyNcNative')
+            end
+            if nativeA ~= expectedNative or nativeB ~= expectedNative or nativeC ~= expectedNative
+                or nativeD ~= expectedNative or nativeE ~= expectedNative
+            then
+                nativeA, nativeB, nativeC, nativeD, nativeE =
+                    expectedNative, expectedNative, expectedNative, expectedNative, expectedNative
+                if reportTamper then reportTamper('wails-private-state-leak', 'legacy-noclip-reader:legacyNcNative') end
+            end
+            if legacyNcNative ~= expectedNative then
+                legacyNcNative = expectedNative
+                if reportTamper then reportTamper('wails-private-state-leak', 'legacy-noclip-local:legacyNcNative') end
+            end
+
+            local expectedStrike, strikeVotes = majorityFive(strikeA, strikeB, strikeC, strikeD, strikeE)
+            if strikeVotes < 3 or Trusted.type(expectedStrike) ~= 'function' then
+                return fail('legacyNcStrike')
+            end
+            if strikeA ~= expectedStrike or strikeB ~= expectedStrike or strikeC ~= expectedStrike
+                or strikeD ~= expectedStrike or strikeE ~= expectedStrike
+            then
+                strikeA, strikeB, strikeC, strikeD, strikeE =
+                    expectedStrike, expectedStrike, expectedStrike, expectedStrike, expectedStrike
+                if reportTamper then reportTamper('wails-private-state-leak', 'legacy-noclip-reader:legacyNcStrike') end
+            end
+            if legacyNcStrike ~= expectedStrike then
+                legacyNcStrike = expectedStrike
+                if reportTamper then reportTamper('wails-private-state-leak', 'legacy-noclip-local:legacyNcStrike') end
+            end
+
+            local expectedReset, resetVotes = majorityFive(resetA, resetB, resetC, resetD, resetE)
+            if resetVotes < 3 or Trusted.type(expectedReset) ~= 'function' then
+                return fail('resetLegacyNc')
+            end
+            if resetA ~= expectedReset or resetB ~= expectedReset or resetC ~= expectedReset
+                or resetD ~= expectedReset or resetE ~= expectedReset
+            then
+                resetA, resetB, resetC, resetD, resetE =
+                    expectedReset, expectedReset, expectedReset, expectedReset, expectedReset
+                if reportTamper then reportTamper('wails-private-state-leak', 'legacy-noclip-reader:resetLegacyNc') end
+            end
+            if resetLegacyNc ~= expectedReset then
+                resetLegacyNc = expectedReset
+                if reportTamper then reportTamper('wails-private-state-leak', 'legacy-noclip-local:resetLegacyNc') end
+            end
+
+            local expectedMovement, movementVotes = majorityFive(
+                movementA, movementB, movementC, movementD, movementE
+            )
+            if movementVotes < 3 or Trusted.type(expectedMovement) ~= 'function' then
+                return fail('legitimateLegacyMovement')
+            end
+            if movementA ~= expectedMovement or movementB ~= expectedMovement
+                or movementC ~= expectedMovement or movementD ~= expectedMovement
+                or movementE ~= expectedMovement
+            then
+                movementA, movementB, movementC, movementD, movementE =
+                    expectedMovement, expectedMovement, expectedMovement,
+                    expectedMovement, expectedMovement
+                if reportTamper then reportTamper('wails-private-state-leak', 'legacy-noclip-reader:legitimateLegacyMovement') end
+            end
+            if legitimateLegacyMovement ~= expectedMovement then
+                legitimateLegacyMovement = expectedMovement
+                if reportTamper then reportTamper('wails-private-state-leak', 'legacy-noclip-local:legitimateLegacyMovement') end
+            end
+            return true
+        end
+    end)(
+        Trusted.rawget(privateInternalApis, 'LegacyDetectionAuthorityFence'),
+        Trusted.rawget(trustedDebugReferenceBaseline, 'legacyDetectionAuthorityFence'),
+        Trusted.rawget(nativeSnapshot, '__wailsLegacyDetectionAuthorityFence'),
+        Trusted.rawget(trustedDebugReferenceBaseline, 'legacyDetectionAuthorityFence'),
+        Trusted.rawget(nativeSnapshot, '__wailsLegacyDetectionAuthorityFence'),
+        legacyNcEnabled, legacyNcEnabled, legacyNcEnabled, legacyNcEnabled, legacyNcEnabled,
+        legacyNcNative, legacyNcNative, legacyNcNative, legacyNcNative, legacyNcNative,
+        legacyNcStrike, legacyNcStrike, legacyNcStrike, legacyNcStrike, legacyNcStrike,
+        resetLegacyNc, resetLegacyNc, resetLegacyNc, resetLegacyNc, resetLegacyNc,
+        legitimateLegacyMovement, legitimateLegacyMovement, legitimateLegacyMovement,
+        legitimateLegacyMovement, legitimateLegacyMovement
+    )
+    trustedDebugReferenceBaseline.legacyDetectionAuthorityFence =
+        privateInternalApis.LegacyDetectionAuthorityFence
+    nativeSnapshot.__wailsLegacyDetectionAuthorityFence =
+        privateInternalApis.LegacyDetectionAuthorityFence
+
+    threadRuntime.create(function()
         while true do
+            waitForGameplayDetection(
+                'noClipLegacy',
+                clientFullyInitialized and Trusted.math.random(1700, 2300) or 100
+            )
             local cycleOk, cycleError = true, nil
-            if not legacyNcEnabled() then
+            local noClipActive = legacyNcEnabled()
+            if not noClipActive then
                 resetLegacyNc()
-            waitForNoClipActivation('noClipLegacy')
             else
-            waitForGameplayDetection('noClipLegacy', Trusted.math.random(1700, 2300))
                 cycleOk, cycleError = Trusted.pcall(function()
                     local ped = legacyNcNative('PlayerPedId', 0)
                     if ped == 0 or not legacyNcNative('DoesEntityExist', false, ped) then return end
@@ -11176,9 +14713,10 @@ LPH_NO_VIRTUALIZE(function()
                     legacyNc.lastStateValid = currentStateValid
                 end)
             end
-            waitForGameplayDetection('noClipLegacy', nil, cycleOk, cycleError)
+            commitGameplayDetection('noClipLegacy', cycleOk, cycleError)
+            if not noClipActive and clientFullyInitialized then Trusted.Citizen.Wait(8000) end
         end
-    end)
+    end, 'noClipLegacy')
 end)()
 
 -- Seal coroutine enrollment synchronously at the literal end of the fused chunk. Every legitimate
