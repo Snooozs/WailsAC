@@ -4,7 +4,9 @@ const {
   AiSupportService,
   REQUEST_HUMAN_SUPPORT_TOOL,
   classifyHandoffIntent,
+  containsGeneratedCode,
   friendlyGreetingResponse,
+  restrictedRequestResponse,
   safeToolReason,
   sanitizeAiResponse,
   splitDiscordResponse,
@@ -132,6 +134,52 @@ test("standalone greetings receive a friendly response without assuming an error
     "Hallo! Wie kann ich dir bei WailsAC helfen?",
   ]);
   assert.equal(incoming.channelMessages[0].content.toLowerCase().includes("fehler"), false);
+});
+
+test("model identity questions receive a fixed answer without exposing or guessing a model", async () => {
+  assert.equal(
+    restrictedRequestResponse("Welches Modell bist du?"),
+    "Ich weiß nicht, welches Modell ich bin. Ich helfe dir aber gerne bei Fragen zu WailsAC.",
+  );
+  assert.equal(
+    restrictedRequestResponse("Are you Nemotron?"),
+    "I don't know which model I am, but I'm happy to help with WailsAC.",
+  );
+
+  const fixture = service({ assistant: { content: "I am a private NVIDIA model." } });
+  const incoming = message("Welches KI-Modell bist du?");
+  await fixture.ai.handleMessage(incoming);
+  assert.equal(fixture.nvidiaCalls(), 0);
+  assert.deepEqual(incoming.channelMessages.map((entry) => entry.content), [
+    "Ich weiß nicht, welches Modell ich bin. Ich helfe dir aber gerne bei Fragen zu WailsAC.",
+  ]);
+});
+
+test("code generation and clearly unrelated requests are declined before NVIDIA", async () => {
+  assert.match(restrictedRequestResponse("Schreib mir ein Lua Script für FiveM"), /keinen Code/);
+  assert.match(restrictedRequestResponse("Wie ist das Wetter heute?"), /ausschließlich.*WailsAC/);
+  assert.match(restrictedRequestResponse("Generate a JavaScript function"), /can't generate code/);
+
+  for (const request of ["Wie ist das Wetter heute?", "Erstelle mir bitte ein Python-Programm"]) {
+    const fixture = service();
+    const incoming = message(request);
+    await fixture.ai.handleMessage(incoming);
+    assert.equal(fixture.nvidiaCalls(), 0, request);
+    assert.equal(incoming.channelMessages.length, 1, request);
+  }
+});
+
+test("generated code in an upstream answer is blocked as a second safety boundary", async () => {
+  assert.equal(containsGeneratedCode("```lua\nprint('no')\n```"), true);
+  assert.equal(containsGeneratedCode("Open the Wails configuration page."), false);
+
+  const fixture = service({ assistant: { content: "```lua\nprint('generated')\n```" } });
+  const incoming = message("Warum startet meine Wails Resource nicht?");
+  await fixture.ai.handleMessage(incoming);
+  assert.equal(fixture.nvidiaCalls(), 1);
+  assert.equal(incoming.channelMessages.length, 1);
+  assert.match(incoming.channelMessages[0].content, /keinen Code/);
+  assert.equal(incoming.channelMessages[0].content.includes("```"), false);
 });
 
 test("the AI tool accepts only its narrow reason and no injected Discord identifiers", () => {

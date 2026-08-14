@@ -956,6 +956,12 @@ deployed/getestet.
   Reason-Enum. Das Modell kann keine Guild-/Channel-/Kategorie-/Rollen-IDs waehlen und erhaelt weder
   generisches HTTP/SQL/Code-Execution noch Panel-Schreibtools. Die vorhandenen Wails-API-Aufrufe
   bleiben feste read-only Slash-Commands und werden nicht automatisch Modell-Tools.
+- NVIDIA-Aufrufe verwenden standardmaessig 30 (maximal 100) Discord-Nachrichten Kontext, 8192
+  Ausgabetokens inklusive 2048 Reasoning-Tokens und 120 Sekunden Timeout. Ein
+  `finish_reason: length` wird hoechstens zweimal mit einer serverseitigen Fortsetzungsanweisung
+  weitergefuehrt. Im Ticket wird waehrenddessen eine Platzhalternachricht angelegt und danach
+  bearbeitet; laengere Antworten werden begrenzt auf mehrere Discord-Nachrichten aufgeteilt statt
+  nach 1900 Zeichen mitten im Satz abgeschnitten.
 - Benoetigte Gateway-Intents: Guilds, GuildMembers, GuildMessageReactions, GuildMessages und
   MessageContent. Keine Administrator-Rolle verlangen; `ManageChannels` nur fuer Tickets/Handoff,
   `ManageRoles` nur fuer Verifikation, dazu View/Read/Send/Embed/Attach.
