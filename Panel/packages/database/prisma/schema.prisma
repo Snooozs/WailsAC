@@ -122,15 +122,10 @@ model License {
   id                String      @id @default(cuid())
   licenseKey        String      @unique
   // No shared ingress secret and no license key crosses the runtime protocol. The canonical
-  // source IP selects one unambiguous License; an enrolled per-install Ed25519 key then proves
-  // possession before a short-lived, single-use WebSocket token is issued. See ingress-api.
+  // source IP selects one unambiguous License before a short-lived, single-use WebSocket token
+  // is issued. See ingress-api.
   serverName        String      @default("My New Server")
   serverIp          String?     @unique
-  installationPublicKey String? @db.VarChar(128)
-  installationKeyId String?     @unique @db.VarChar(64)
-  installationEnrolledAt DateTime?
-  installationEnrollmentExpiresAt DateTime?
-  installationRotationPending Boolean @default(false)
   bannerUrl         String?
   // The server's own appeal channel. This is copied to Ban when the ban is created.
   appealDiscordUrl  String?

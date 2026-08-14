@@ -378,6 +378,10 @@ local Trusted = {
     tostring = tostring,
     next = next,
     type = type,
+    rawget = rawget,
+    rawset = rawset,
+    pcall = pcall,
+    math = { floor = math.floor },
     table = { sort = table.sort, concat = table.concat },
     string = { byte = string.byte, format = string.format },
 }
@@ -410,6 +414,11 @@ local securityThreadPulses = {
     gameplayThread = 1304,
     gameplayDecision = 1405,
 }
+local function gameplayPulseReader() return 1304, true end
+local privateInternalApis = { GameplayThreadPulseReader = gameplayPulseReader }
+local trustedDebugReferenceBaseline = { gameplayThreadPulseReader = gameplayPulseReader }
+local nativeSnapshot = { __wailsGameplayThreadPulseReader = gameplayPulseReader }
+local function reportTamper() error("unexpected clean heartbeat tamper") end
 local function heartbeatTamperReason() return "tamper:A" end
 local function heartbeatDetectionReportWitness() return "77,404,NoClip,reason-code" end
 local function readClientTimer() return 100 end

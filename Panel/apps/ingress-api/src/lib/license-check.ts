@@ -21,9 +21,8 @@ export type LicenseCheckResult =
 
 /**
  * Shared license selector for HTTP bootstrap and the WebSocket upgrade. No license key or shared
- * secret is sent by the resource: the canonical source IP selects one unique eligible License,
- * then the auth protocol separately requires proof from that License's enrolled installation key.
- * An IP match by itself is therefore never a completed authentication.
+ * secret is sent by the resource: the canonical source IP selects one unique eligible License.
+ * A short-lived, single-use token carries that resolved license into the WebSocket upgrade.
  */
 export async function findLicenseByCallerIp(callerIp: string): Promise<LicenseCheckResult> {
   const normalized = normalizeIp(callerIp);

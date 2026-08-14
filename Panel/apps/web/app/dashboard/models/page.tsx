@@ -20,8 +20,6 @@ import { Input } from "@/components/ui/input";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { GTA_MODELS, gtaHashFormats, gtaModelImageUrl, type GtaModel, type GtaModelCategory } from "@/lib/gta-models";
 
-import styles from "./models.module.css";
-
 type Category = GtaModelCategory;
 
 const CATEGORY_LABEL: Record<Category, string> = {
@@ -138,11 +136,11 @@ export default function ModelsPage() {
       />
 
       <div className="flex flex-wrap items-center gap-3">
-        <div className={`${styles.searchFrame} relative max-w-sm flex-1`}>
+        <div className="relative max-w-sm flex-1">
           <Search className="pointer-events-none absolute left-2.5 top-2 size-4 text-muted-foreground" />
           <Input
             placeholder="Search by model or hash…"
-            className={`${styles.searchInput} rounded-none pl-8`}
+            className="rounded-none pl-8"
             value={search}
             onChange={(e) => {
               setSearch(e.target.value);

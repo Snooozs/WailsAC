@@ -21,7 +21,6 @@ function session(licenseId = "license-1"): PendingSessionRecord {
   return {
     licenseId,
     callerIp: "203.0.113.10",
-    installationKeyId: "d".repeat(64),
     bootId: BOOT_ID,
     protocolVersion: 4,
     policySchemaVersion: 1,
@@ -143,12 +142,11 @@ describe("single-use ingress session tokens", () => {
     expect(sessionCredentialFromUpgradeHeaders(authorization, protocol)).toBeNull();
   });
 
-  it("allows protocol v3 only as a keyless update-only migration session", async () => {
+  it("allows protocol v3 only as an update-only migration session", async () => {
     const redis = inMemoryRedis();
     const legacySession: PendingSessionRecord = {
       licenseId: "license-1",
       callerIp: "203.0.113.10",
-      installationKeyId: null,
       bootId: BOOT_ID,
       protocolVersion: 3,
       policySchemaVersion: 0,

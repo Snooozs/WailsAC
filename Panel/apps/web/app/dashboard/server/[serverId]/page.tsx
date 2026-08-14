@@ -50,9 +50,7 @@ function ServerDetailsCard({ licenseId }: { licenseId: string }) {
       <CardHeader>
         <CardTitle>Server-IP</CardTitle>
         <CardDescription>
-          This IP selects the license at startup. Every other IP is rejected, and the selected
-          license is automatically bound to Wails&apos; cryptographic identity on its first valid
-          start.
+          This IP selects the license at startup. Every other IP is rejected.
         </CardDescription>
       </CardHeader>
       <CardContent className="space-y-3">

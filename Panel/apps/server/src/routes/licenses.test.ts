@@ -65,11 +65,6 @@ function serializedLicense(overrides: Record<string, unknown> = {}) {
     licenseKey: "WAILS-TEST-KEY",
     serverName: "Wails Test",
     serverIp: "203.0.113.10",
-    installationPublicKey: null,
-    installationKeyId: null,
-    installationEnrolledAt: null,
-    installationEnrollmentExpiresAt: null,
-    installationRotationPending: false,
     bannerUrl: null,
     appealDiscordUrl: null,
     licenseType: "BASIC",
@@ -285,119 +280,6 @@ describe("license settings authorization", () => {
     expect(updateLicenseWithPolicyRevisionMock).not.toHaveBeenCalled();
     expect(publishLicensePolicySnapshotMock).not.toHaveBeenCalled();
     expect(publishDownstreamEventRequiredMock).not.toHaveBeenCalled();
-  });
-
-  it("keeps installation enrollment owner-only", async () => {
-    const app = express();
-    app.use(express.json());
-    app.use((req, _res, next) => {
-      req.user = {
-        id: "member-1",
-        username: "member",
-        email: "member@example.test",
-        isAdmin: false,
-      };
-      next();
-    });
-    app.use(licensesRouter);
-    await new Promise<void>((resolve, reject) => {
-      httpServer = app.listen(0, "127.0.0.1", (error?: Error) => {
-        if (error) reject(error);
-        else resolve();
-      });
-    });
-    const address = httpServer!.address();
-    if (!address || typeof address === "string") throw new Error("missing_test_address");
-
-    const response = await fetch(
-      `http://127.0.0.1:${address.port}/licenses/license-1/installation-enrollment`,
-      {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ rotate: false }),
-      }
-    );
-
-    expect(response.status).toBe(404);
-    expect(getLicenseForOwnerOrPlatformAdminMock).toHaveBeenCalledWith(
-      "license-1",
-      expect.objectContaining({ id: "member-1", isAdmin: false })
-    );
-    expect(dbMock.license.update).not.toHaveBeenCalled();
-    expect(publishDownstreamEventRequiredMock).not.toHaveBeenCalled();
-  });
-
-  it("opens and closes a bounded first-enrollment window without exposing key material", async () => {
-    getLicenseForOwnerOrPlatformAdminMock.mockResolvedValue({
-      id: "license-1",
-      ownerId: "owner-1",
-      installationKeyId: null,
-      installationPublicKey: null,
-      installationEnrolledAt: null,
-      installationEnrollmentExpiresAt: null,
-      installationRotationPending: false,
-    });
-    publishDownstreamEventRequiredMock.mockRejectedValue(
-      new Error("no_active_downstream_owner:license-1")
-    );
-    const app = express();
-    app.use(express.json());
-    app.use((req, _res, next) => {
-      req.user = {
-        id: "owner-1",
-        username: "owner",
-        email: "owner@example.test",
-        isAdmin: false,
-      };
-      next();
-    });
-    app.use(licensesRouter);
-    await new Promise<void>((resolve, reject) => {
-      httpServer = app.listen(0, "127.0.0.1", (error?: Error) => {
-        if (error) reject(error);
-        else resolve();
-      });
-    });
-    const address = httpServer!.address();
-    if (!address || typeof address === "string") throw new Error("missing_test_address");
-    const url = `http://127.0.0.1:${address.port}/licenses/license-1/installation-enrollment`;
-
-    const response = await fetch(url, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ rotate: false }),
-    });
-    expect(response.status).toBe(200);
-    const body = await response.json() as Record<string, unknown>;
-    expect(body).toMatchObject({
-      state: "unenrolled",
-      enrolledAt: null,
-      rotationPending: false,
-    });
-    expect(body.enrollmentExpiresAt).toEqual(expect.any(String));
-    expect(body).not.toHaveProperty("installationKeyId");
-    expect(body).not.toHaveProperty("installationPublicKey");
-    expect(dbMock.license.update).toHaveBeenCalledWith({
-      where: { id: "license-1" },
-      data: {
-        installationEnrollmentExpiresAt: expect.any(Date),
-        installationRotationPending: false,
-      },
-    });
-    expect(publishDownstreamEventRequiredMock).toHaveBeenCalledWith("license-1", {
-      type: "session:invalidate",
-      reason: "installation_enrollment_opened",
-    });
-
-    const cancelResponse = await fetch(url, { method: "DELETE" });
-    expect(cancelResponse.status).toBe(200);
-    expect(dbMock.license.update).toHaveBeenLastCalledWith({
-      where: { id: "license-1" },
-      data: {
-        installationEnrollmentExpiresAt: null,
-        installationRotationPending: false,
-      },
-    });
   });
 
   it("sets the first server IP without trying to invalidate a nonexistent previous session", async () => {

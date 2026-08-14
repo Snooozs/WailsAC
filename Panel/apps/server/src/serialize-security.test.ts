@@ -84,11 +84,6 @@ describe("license credential serialization", () => {
     licenseKey: "WAILS-SECRET-KEY",
     serverName: "Server",
     serverIp: null,
-    installationKeyId: "a".repeat(64),
-    installationPublicKey: "public-key",
-    installationEnrolledAt: new Date("2026-08-01T01:00:00Z"),
-    installationEnrollmentExpiresAt: null,
-    installationRotationPending: false,
     bannerUrl: null,
     appealDiscordUrl: null,
     licenseType: "BASIC",
@@ -108,23 +103,7 @@ describe("license credential serialization", () => {
     expect(serializeLicense(license).licenseKey).toBe("[redacted]");
   });
 
-  it("hides installation identity metadata from normal license responses", () => {
-    const result = serializeLicense(license);
-    expect(result).not.toHaveProperty("installationKeyId");
-    expect(result).not.toHaveProperty("installationEnrolledAt");
-    expect(result).not.toHaveProperty("installationEnrollmentExpiresAt");
-    expect(result).not.toHaveProperty("installationRotationPending");
-    expect(JSON.stringify(result)).not.toContain("public-key");
-  });
-
   it("returns the key only for an explicit admin serializer call", () => {
     expect(serializeLicense(license, { includeLicenseKey: true }).licenseKey).toBe("WAILS-SECRET-KEY");
-  });
-
-  it("never returns installation identity metadata", () => {
-    const result = serializeLicense(license, { includeLicenseKey: true });
-    expect(result).not.toHaveProperty("installationKeyId");
-    expect(result).not.toHaveProperty("installationEnrolledAt");
-    expect(result).not.toHaveProperty("installationPublicKey");
   });
 });

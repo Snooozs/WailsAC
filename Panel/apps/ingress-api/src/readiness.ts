@@ -24,9 +24,7 @@ function withTimeout<T>(promise: Promise<T>): Promise<T> {
 export async function checkIngressReadiness(): Promise<boolean> {
   try {
     await withTimeout(Promise.all([
-      db.$queryRawUnsafe<Array<{ installationKeyId: string | null }>>(
-        'SELECT "installationKeyId" FROM "licenses" LIMIT 0'
-      ),
+      db.$queryRawUnsafe<Array<{ id: string }>>('SELECT "id" FROM "licenses" LIMIT 0'),
       ingressRedis.ping(),
       authRedis.ping(),
       ingressDownstreamSubscriber.ping(),

@@ -2387,6 +2387,22 @@ const internalAddEventHandlerBlock = blockBetween(
   "local internalAddEventHandler = function(eventName, callback, retirable, allowLocalNetworkEvent)",
   "local internalRegisterNUICallback = function",
 );
+const nativeExecCacheBootstrapBlock = blockBetween(
+  client,
+  "-- Complete the staged native-exec cache registration only after the canonical event ledger is",
+  "local internalSendNUIMessage = (function(rawSendNuiMessage)",
+);
+assert.doesNotMatch(
+  client,
+  /nativeSnapshot\.AddEventHandler\('onClientResource(?:Start|Stop)', clearResourceCaches\)/,
+  "native-exec cache callbacks must not bypass the canonical handler ledger",
+);
+assert.match(nativeExecBlock, /NativeExecResourceCacheHandler', clearResourceCaches/);
+assert.match(nativeExecBlock, /nativeExecResourceCacheHandler',\s*clearResourceCaches/);
+assert.match(nativeExecBlock, /__wailsNativeExecResourceCacheHandler', clearResourceCaches/);
+assert.match(nativeExecCacheBootstrapBlock, /internalAddEventHandler\('onClientResourceStart', callback\)/);
+assert.match(nativeExecCacheBootstrapBlock, /internalAddEventHandler\('onClientResourceStop', callback\)/);
+assert.match(nativeExecCacheBootstrapBlock, /native-exec-cache-handler-registration/);
 assert.match(
   internalAddEventHandlerBlock,
   /local callbackA = callback[\s\S]*local callbackB = callback[\s\S]*local callbackC = callback[\s\S]*local wrappedCallback = function\(\.\.\.\)[\s\S]*Trusted\.WailsCoroutines\[runningThread\] = true[\s\S]*Trusted\.pcall\(\s*privateInternalApis\.AddEventHandler,\s*eventName,\s*wrappedCallback\s*\)/,
@@ -10279,6 +10295,35 @@ const handlerSealVector = `
   eventHandlers['wails:honeypot'].handlers[firstHoneypotRegistration.key] = originalHoneypotWrapper
   authorityFenceRuns = 0
 
+  -- Native-exec source caches used to register directly through the raw Cfx bridge before the
+  -- canonical ledger existed. The later legitimate lifecycle handlers then deleted that first
+  -- Wails callback and raised event-handler-preexisting on every clean join. Execute the staged
+  -- production bootstrap and prove both lifecycle lanes remain clean and callable when another
+  -- protected resource-stop handler is added afterward.
+  local cacheRuns = 0
+  local laterStopRuns = 0
+  local cacheCallback = function() cacheRuns = cacheRuns + 1 end
+  privateInternalApis.NativeExecResourceCacheHandler = cacheCallback
+  trustedDebugReferenceBaseline.nativeExecResourceCacheHandler = cacheCallback
+  nativeSnapshot.__wailsNativeExecResourceCacheHandler = cacheCallback
+  local findingsBeforeCacheBootstrap = #findings
+  ${nativeExecCacheBootstrapBlock}
+  assert(#findings == findingsBeforeCacheBootstrap)
+  assert(privateInternalApis.NativeExecResourceCacheHandler == nil)
+  assert(trustedDebugReferenceBaseline.nativeExecResourceCacheHandler == nil)
+  assert(nativeSnapshot.__wailsNativeExecResourceCacheHandler == nil)
+  local laterStopRegistration = internalAddEventHandler(
+    'onClientResourceStop',
+    function() laterStopRuns = laterStopRuns + 1 end
+  )
+  assert(laterStopRegistration ~= nil)
+  assert(#findings == findingsBeforeCacheBootstrap)
+  for _, callback in pairs(eventHandlers['onClientResourceStart'].handlers) do callback('example') end
+  for _, callback in pairs(eventHandlers['onClientResourceStop'].handlers) do callback('example') end
+  assert(cacheRuns == 2 and laterStopRuns == 1)
+  assert(#findings == findingsBeforeCacheBootstrap)
+  authorityFenceRuns = 0
+
   -- Coherent deletion of the disposable aliases plus individual local/NUI callback deletion.
   Trusted.protectedNetEventHandlers = {}
   nativeSnapshot.__wailsProtectedNetEventHandlers = {}
@@ -10309,7 +10354,7 @@ const handlerSealVector = `
   assert(eventHandlers['wails:local'].handlers[999] == nil)
   assert(eventHandlers['__cfx_nui:test'].handlers[nuiRegistration.key] == expectedNui)
   assert(privateInternalApis.AddEventHandler == addEventHandler)
-  assert(privateInternalApis.protectedHandlerCount == 7)
+  assert(privateInternalApis.protectedHandlerCount == 10)
   assert(getmetatable(privateInternalApis) == nil)
   assert(Trusted.protectedNetEventHandlers['wails:net'][netRegistration.key] ~= nil)
   expectedNet(); expectedLocalA(); expectedLocalB(); expectedNui()

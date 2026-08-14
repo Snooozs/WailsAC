@@ -1,0 +1,63 @@
+@property --field-focus-border-angle {
+  syntax: "<angle>";
+  initial-value: 0deg;
+  inherits: false;
+}
+
+.frame,
+.groupFrame {
+  isolation: isolate;
+}
+
+.frame::after,
+.groupFrame::after {
+  position: absolute;
+  z-index: 2;
+  inset: -1px;
+  padding: 1px;
+  pointer-events: none;
+  content: "";
+  opacity: 0;
+  background: conic-gradient(
+    from var(--field-focus-border-angle),
+    transparent 0deg,
+    transparent 320deg,
+    rgb(239 68 68 / 0.08) 329deg,
+    rgb(239 68 68 / 0.62) 340deg,
+    #ff263d 350deg,
+    transparent 360deg
+  );
+  filter: drop-shadow(0 0 3px rgb(239 68 68 / 0.78));
+  transition: opacity 140ms ease;
+  will-change: opacity;
+  -webkit-mask:
+    linear-gradient(#000 0 0) content-box,
+    linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor;
+  mask-composite: exclude;
+}
+
+.frame:focus-within::after,
+.groupFrame:focus-within::after {
+  opacity: 1;
+  animation: field-focus-border-lap 1.75s linear infinite;
+}
+
+.control:focus-visible,
+.groupFrame:focus-within {
+  border-color: var(--input) !important;
+  box-shadow: none !important;
+}
+
+@keyframes field-focus-border-lap {
+  to {
+    --field-focus-border-angle: 360deg;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .frame:focus-within::after,
+  .groupFrame:focus-within::after {
+    animation-duration: 5s;
+  }
+}

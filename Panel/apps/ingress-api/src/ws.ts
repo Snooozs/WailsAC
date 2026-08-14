@@ -22,10 +22,6 @@ import { sendWithCallbackTimeout } from "./bounded-ws-send.js";
 import { resolveCallerIp } from "./lib/client-ip.js";
 import { findLicenseByCallerIp, normalizeIp } from "./lib/license-check.js";
 import { resolveCallerRateLimitKey } from "./lib/rate-limit-key.js";
-import {
-  hasActiveInstallationRotation,
-  isUnenrolledInstallationIdentity,
-} from "./installation-enrollment.js";
 import { createOwnershipTransferGuard } from "./ownership-transfer-guard.js";
 import {
   loadLicensePolicySnapshot,
@@ -172,7 +168,6 @@ const fivemSockets = new Map<string, import("ws").WebSocket>();
 type SocketPolicyState = {
   licenseId: string;
   bootId: string;
-  installationKeyId: string | null;
   sessionMode: IngressSessionMode;
   ws: import("ws").WebSocket;
   ownership: SocketOwnership;
@@ -711,12 +706,8 @@ export function attachIngressWebSocket(server: Server) {
     const validProtocolBinding = legacyUpdateSession
       ? authenticatedSession.sessionMode === "update_only"
         && authenticatedSession.policySchemaVersion === 0
-        && authenticatedSession.installationKeyId === null
-        && isUnenrolledInstallationIdentity(license)
       : authenticatedSession.protocolVersion === AUTH_PROTOCOL_VERSION
-        && authenticatedSession.policySchemaVersion === POLICY_SCHEMA_VERSION
-        && authenticatedSession.installationKeyId === license.installationKeyId
-        && !hasActiveInstallationRotation(license);
+        && authenticatedSession.policySchemaVersion === POLICY_SCHEMA_VERSION;
     if (
       authenticatedSession.callerIp !== normalizeIp(callerIp)
       || !validProtocolBinding
@@ -725,7 +716,7 @@ export function attachIngressWebSocket(server: Server) {
         && credential.protocolVersion !== authenticatedSession.protocolVersion
       )
     ) {
-      console.warn(`[ingress-auth] rejected stale installation session for license ${license.id}`);
+      console.warn(`[ingress-auth] rejected stale session for license ${license.id}`);
       socket.destroy();
       return;
     }
@@ -770,7 +761,6 @@ export function attachIngressWebSocket(server: Server) {
       const policyState: SocketPolicyState = {
         licenseId: license.id,
         bootId: authenticatedSession.bootId,
-        installationKeyId: authenticatedSession.installationKeyId,
         sessionMode: authenticatedSession.sessionMode,
         ws,
         ownership,
@@ -804,19 +794,7 @@ export function attachIngressWebSocket(server: Server) {
         const revalidation: Promise<boolean> = (async () => {
           try {
             if (!(await verifySocketOwnership(policyState))) return false;
-            const current = legacyUpdateSession
-              ? await findLicenseByCallerIp(callerIp).then((check) =>
-                check.ok
-                  && check.license.id === activeLicense.id
-                  && isUnenrolledInstallationIdentity(check.license)
-                  ? check.license
-                  : null
-              )
-              : await revalidateLicenseSession(
-                activeLicense.id,
-                callerIp,
-                authenticatedSession.installationKeyId!
-              );
+            const current = await revalidateLicenseSession(activeLicense.id, callerIp);
             if (!current) {
               policyState.inboundFence.seal();
               if (isCurrentPolicySocket(policyState) && ws.readyState === ws.OPEN) {
@@ -888,19 +866,7 @@ export function attachIngressWebSocket(server: Server) {
       const connectionReady: Promise<void> = (async () => {
         try {
           if (!(await verifySocketOwnership(policyState))) return;
-          const current = legacyUpdateSession
-            ? await findLicenseByCallerIp(callerIp).then((check) =>
-              check.ok
-                && check.license.id === license.id
-                && isUnenrolledInstallationIdentity(check.license)
-                ? check.license
-                : null
-            )
-            : await revalidateLicenseSession(
-              license.id,
-              callerIp,
-              authenticatedSession.installationKeyId!
-            );
+          const current = await revalidateLicenseSession(license.id, callerIp);
           if (!current) {
             policyState.inboundFence.seal();
             if (isCurrentPolicySocket(policyState)) ws.terminate();
@@ -962,10 +928,7 @@ export function attachIngressWebSocket(server: Server) {
             && authenticatedSession.serverName !== activeLicense.serverName
           ) {
             const updatedName = await db.license.updateMany({
-              where: {
-                id: activeLicense.id,
-                installationKeyId: authenticatedSession.installationKeyId,
-              },
+              where: { id: activeLicense.id },
               data: { serverName: authenticatedSession.serverName },
             });
             if (updatedName.count !== 1) throw new Error("server_name_session_fence_failed");

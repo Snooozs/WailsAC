@@ -3725,8 +3725,18 @@ local function initNativeExecValidation()
         end
     end
 
-    nativeSnapshot.AddEventHandler('onClientResourceStart', clearResourceCaches)
-    nativeSnapshot.AddEventHandler('onClientResourceStop', clearResourceCaches)
+    -- The canonical handler seal is constructed after this validator. Registering these callbacks
+    -- through the raw Cfx bridge here made them look like foreign pre-existing handlers when the
+    -- later resource lifecycle callbacks were sealed, producing a clean-client permanent ban.
+    -- Stage the callback behind three identities during the non-yielding bootstrap and admit it
+    -- through internalAddEventHandler as soon as the ledger exists.
+    Trusted.rawset(privateInternalApis, 'NativeExecResourceCacheHandler', clearResourceCaches)
+    Trusted.rawset(
+        trustedDebugReferenceBaseline,
+        'nativeExecResourceCacheHandler',
+        clearResourceCaches
+    )
+    Trusted.rawset(nativeSnapshot, '__wailsNativeExecResourceCacheHandler', clearResourceCaches)
 
     local function getResourceAndFileNamesOfSource(source)
         if not source or Trusted.type(source) ~= 'string' then return nil, nil, true end
@@ -5731,6 +5741,34 @@ local internalRegisterNUICallback = function(callbackType, callback)
         if not callbackOk then reportScriptError('nui:' .. callbackType, callbackError) end
     end)
 end
+
+-- Complete the staged native-exec cache registration only after the canonical event ledger is
+-- available. Both callbacks are now indistinguishable from every other Wails-owned sealed local
+-- handler and therefore cannot trip event-handler-preexisting during a clean client bootstrap.
+;(function(callbackA, callbackB, callbackC)
+    local callback = callbackA == callbackB and callbackA
+        or callbackA == callbackC and callbackA
+        or callbackB == callbackC and callbackB or nil
+    if Trusted.type(callback) ~= 'function' then
+        reportTamper('wails-private-state-leak', 'native-exec-cache-handler-majority')
+        return
+    end
+    if callbackA ~= callback or callbackB ~= callback or callbackC ~= callback then
+        reportTamper('wails-private-state-leak', 'native-exec-cache-handler-reference')
+    end
+    local startRegistration = internalAddEventHandler('onClientResourceStart', callback)
+    local stopRegistration = internalAddEventHandler('onClientResourceStop', callback)
+    if startRegistration == nil or stopRegistration == nil then
+        reportTamper('wails-private-state-leak', 'native-exec-cache-handler-registration')
+    end
+    Trusted.rawset(privateInternalApis, 'NativeExecResourceCacheHandler', nil)
+    Trusted.rawset(trustedDebugReferenceBaseline, 'nativeExecResourceCacheHandler', nil)
+    Trusted.rawset(nativeSnapshot, '__wailsNativeExecResourceCacheHandler', nil)
+end)(
+    Trusted.rawget(privateInternalApis, 'NativeExecResourceCacheHandler'),
+    Trusted.rawget(trustedDebugReferenceBaseline, 'nativeExecResourceCacheHandler'),
+    Trusted.rawget(nativeSnapshot, '__wailsNativeExecResourceCacheHandler')
+);
 local internalSendNUIMessage = (function(rawSendNuiMessage)
     return function(message)
         local encodeOk, encoded = Trusted.pcall(Trusted.json.encode, message)

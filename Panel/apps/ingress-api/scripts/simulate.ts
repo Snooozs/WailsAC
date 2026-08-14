@@ -10,14 +10,12 @@
 //
 // Usage: npm run simulate --workspace=@wails/ingress-api
 
-import { createHash, generateKeyPairSync, sign } from "node:crypto";
 import { WebSocket } from "ws";
 import { db } from "@wails/database";
 import { latestWailsVersion } from "@wails/types";
 import {
   AUTH_PROTOCOL_VERSION,
   POLICY_SCHEMA_VERSION,
-  canonicalAuthProofBytes,
 } from "../src/auth-protocol.js";
 
 const INGRESS_URL = process.env.INGRESS_URL ?? "http://localhost:3002";
@@ -70,46 +68,16 @@ async function main() {
     select: { version: true },
   });
   const version = latestWailsVersion(releases)?.version ?? "0.1.0-sim";
-  const { privateKey, publicKey } = generateKeyPairSync("ed25519");
-  const publicDer = publicKey.export({ format: "der", type: "spki" });
-  const publicKeyBase64 = publicDer.toString("base64");
-  const keyId = createHash("sha256").update(publicDer).digest("hex");
   const bootId = randomHex(64);
-  await db.license.update({
-    where: { id: license.id },
-    data: {
-      installationPublicKey: publicKeyBase64,
-      installationKeyId: keyId,
-      installationEnrolledAt: new Date(),
-      installationEnrollmentExpiresAt: null,
-      installationRotationPending: false,
-    },
-  });
-  const common = {
-    version,
-    protocolVersion: AUTH_PROTOCOL_VERSION,
-    policySchemaVersion: POLICY_SCHEMA_VERSION,
-    bootId,
-    keyId,
-    publicKey: publicKeyBase64,
-    serverName: "Wails simulator",
-  };
-  const challengeRes = await fetch(`${INGRESS_URL}/auth/challenge`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(common),
-  });
-  const challengeBody = await challengeRes.json() as { challenge?: string; error?: string };
-  if (!challengeRes.ok || !challengeBody.challenge) {
-    throw new Error(`auth challenge -> ${challengeRes.status}: ${JSON.stringify(challengeBody)}`);
-  }
-  const proof = { ...common, challenge: challengeBody.challenge };
   const authRes = await fetch(`${INGRESS_URL}/auth`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
-      ...proof,
-      signature: sign(null, canonicalAuthProofBytes(proof), privateKey).toString("base64"),
+      version,
+      protocolVersion: AUTH_PROTOCOL_VERSION,
+      policySchemaVersion: POLICY_SCHEMA_VERSION,
+      bootId,
+      serverName: "Wails simulator",
     }),
   });
   const authBody = await authRes.json();

@@ -181,7 +181,7 @@ export default function DocsPage() {
                   ["1", "Redeem and bind", "Redeem your license in the Panel, open Server Details and set the exact public IP used by FXServer."],
                   ["2", "Download", "Download the latest release and extract it once as resources/Wails. Avoid a nested Wails/Wails folder."],
                   ["3", "Configure", "Add the three mandatory capability lines before ensure Wails in server.cfg."],
-                  ["4", "Start", "Start or fully restart FXServer. The first valid authentication from the saved server IP automatically enrolls the local Ed25519 identity; no extra Panel action is required."],
+                  ["4", "Start", "Start or fully restart FXServer. Wails authenticates automatically when the saved public server IP matches."],
                 ].map(([step, title, body]) => (
                   <Card key={step}>
                     <CardHeader className="flex-row items-center gap-3">
@@ -445,7 +445,7 @@ end`}</CodeBlock>
               <div className="divide-y border">
                 {[
                   ["No license for this IP", "Set the caller IP printed by Wails on the correct license in Server Details. The first request never auto-binds a license."],
-                  ["Protocol or policy upgrade required", "Install the latest signed Wails resource. An unenrolled v3 installation receives only a strictly newer signed update and cannot use normal control-plane operations before v4 enrollment succeeds."],
+                  ["Protocol or policy upgrade required", "Install the latest signed Wails resource. An older resource receives only a strictly newer signed update and cannot use normal control-plane operations until the upgrade succeeds."],
                   ["License server unavailable", "Verify outbound HTTPS/WebSocket connectivity and wait for recovery. Do not repeatedly restart Wails, because repeated authentication attempts can reach the rate limit."],
                   ["Required permission missing", "Place both required lines before ensure Wails and perform a full FXServer restart."],
                   ["Installer changed manifests", "Let the txAdmin monitor restart FXServer, or restart it manually when Wails says no monitor is available."],

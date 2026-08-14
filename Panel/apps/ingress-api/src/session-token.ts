@@ -13,12 +13,10 @@ const SESSION_PROTOCOL_PATTERN = new RegExp(
   `^wails-v(${LEGACY_UPDATE_PROTOCOL_VERSION}|${AUTH_PROTOCOL_VERSION})\\.auth\\.([a-f0-9]{64})$`
 );
 const BOOT_ID_PATTERN = /^[a-f0-9]{64}$/;
-const KEY_ID_PATTERN = /^[a-f0-9]{64}$/;
 
 export type PendingSessionRecord = {
   licenseId: string;
   callerIp: string;
-  installationKeyId: string | null;
   bootId: string;
   protocolVersion: number;
   policySchemaVersion: number;
@@ -53,7 +51,6 @@ function isPendingSessionRecord(value: unknown): value is PendingSessionRecord {
   return Object.keys(record).every((key) => new Set([
     "licenseId",
     "callerIp",
-    "installationKeyId",
     "bootId",
     "protocolVersion",
     "policySchemaVersion",
@@ -74,15 +71,12 @@ function isPendingSessionRecord(value: unknown): value is PendingSessionRecord {
     && record.clientVersion.length <= 64
     && (
       (
-        typeof record.installationKeyId === "string"
-        && KEY_ID_PATTERN.test(record.installationKeyId)
-        && record.protocolVersion === AUTH_PROTOCOL_VERSION
+        record.protocolVersion === AUTH_PROTOCOL_VERSION
         && record.policySchemaVersion === POLICY_SCHEMA_VERSION
         && (record.sessionMode === "full" || record.sessionMode === "update_only")
       )
       || (
-        record.installationKeyId === null
-        && record.protocolVersion === LEGACY_UPDATE_PROTOCOL_VERSION
+        record.protocolVersion === LEGACY_UPDATE_PROTOCOL_VERSION
         && record.policySchemaVersion === 0
         && record.sessionMode === "update_only"
       )

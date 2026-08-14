@@ -3710,9 +3710,6 @@ local function connect()
                 math.floor(retryAfterMs)
         end
         local hardAuthErrors = {
-            installation_enrollment_required = 'installation identity enrollment is required',
-            installation_identity_mismatch = 'installation identity does not match this license',
-            installation_identity_storage_invalid = 'installation identity storage is invalid',
             protocol_upgrade_required = 'resource authentication protocol is unsupported',
             policy_schema_upgrade_required = 'resource policy schema is unsupported',
             auth_protocol_malformed = 'authenticated control-plane protocol was malformed',
@@ -3877,12 +3874,6 @@ local function logInitialConnectFailure(failure)
         logWarn(('License server rate limit reached; retrying in %.1f seconds.'):format(
             retryAfterMs / 1000
         ))
-    elseif errorCode == 'installation_enrollment_required' then
-        logWarn('Installation enrollment is required. Open the 5-minute window in the Wails panel, then restart Wails.')
-    elseif errorCode == 'installation_identity_mismatch' then
-        logWarn('This Wails installation does not match the identity enrolled for the license.')
-    elseif errorCode == 'installation_identity_storage_invalid' then
-        logWarn('The local Wails installation identity could not be loaded safely.')
     elseif errorCode == 'protocol_upgrade_required'
         or errorCode == 'policy_schema_upgrade_required'
         or errorCode == 'auth_protocol_malformed'
