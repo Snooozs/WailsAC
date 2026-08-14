@@ -5,7 +5,6 @@ export type InstallationEnrollmentDecision =
   | {
       ok: false;
       error:
-        | "installation_enrollment_required"
         | "installation_key_rotation_required"
         | "installation_identity_mismatch";
     };
@@ -39,15 +38,17 @@ export function hasActiveInstallationRotation(
   );
 }
 
-/** True only while an owner-authorized initial enrollment window is live. */
+/**
+ * A license without any stored identity enrolls automatically on its first valid IP-pinned proof.
+ * Rotation is deliberately different: once a key exists, replacement still needs a live recovery
+ * window so automatic setup never turns into automatic takeover of an established installation.
+ */
 export function isUnenrolledInstallationIdentity(
   license: InstallationIdentityState,
-  now = new Date()
 ): boolean {
   return !license.installationKeyId
     && !license.installationPublicKey
-    && license.installationRotationPending === false
-    && hasOpenEnrollmentWindow(license, now);
+    && license.installationRotationPending === false;
 }
 
 export function resolveInstallationEnrollmentMode(
@@ -65,9 +66,9 @@ export function resolveInstallationEnrollmentMode(
   }
 
   if (!hasKeyId) {
-    return isUnenrolledInstallationIdentity(license, now)
+    return isUnenrolledInstallationIdentity(license)
       ? { ok: true, mode: "enroll" }
-      : { ok: false, error: "installation_enrollment_required" };
+      : { ok: false, error: "installation_identity_mismatch" };
   }
 
   const currentMatches = license.installationKeyId === keyId

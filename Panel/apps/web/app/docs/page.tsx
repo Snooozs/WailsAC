@@ -181,8 +181,7 @@ export default function DocsPage() {
                   ["1", "Redeem and bind", "Redeem your license in the Panel, open Server Details and set the exact public IP used by FXServer."],
                   ["2", "Download", "Download the latest release and extract it once as resources/Wails. Avoid a nested Wails/Wails folder."],
                   ["3", "Configure", "Add the three mandatory capability lines before ensure Wails in server.cfg."],
-                  ["4", "Authorize enrollment", "In Server Details, open the 5-minute installation enrollment window. Only the license owner or a platform admin can do this."],
-                  ["5", "Start", "Start or fully restart FXServer while the window is open. Wails enrolls its local Ed25519 identity and closes the window automatically."],
+                  ["4", "Start", "Start or fully restart FXServer. The first valid authentication from the saved server IP automatically enrolls the local Ed25519 identity; no extra Panel action is required."],
                 ].map(([step, title, body]) => (
                   <Card key={step}>
                     <CardHeader className="flex-row items-center gap-3">

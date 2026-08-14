@@ -49,6 +49,7 @@ const disableNoClipMigration = read(
 const sharedTypes = read("Panel/packages/types/src/index.ts");
 const legacyPolicyTypes = read("Panel/packages/types/src/legacy-detection-policy.ts");
 const configurationPage = read("Panel/apps/web/app/dashboard/server/[serverId]/configuration/page.tsx");
+const serverDetailsPage = read("Panel/apps/web/app/dashboard/server/[serverId]/page.tsx");
 const adminsPage = read("Panel/apps/web/app/dashboard/server/[serverId]/admins/page.tsx");
 const docsPage = read("Panel/apps/web/app/docs/page.tsx");
 const publicNav = read("Panel/apps/web/components/public-nav.tsx");
@@ -695,7 +696,13 @@ assert.match(ingressAuth, /if \(!mode\.ok\)/);
 assert.match(ingressAuth, /enrollmentMode: mode\.mode/);
 assert.match(ingressAuth, /installationKeyId: challenge\.previousKeyId/);
 assert.match(ingressAuth, /installationRotationPending: true,[\s\S]*installationEnrollmentExpiresAt: \{ gt: now \}/);
-assert.match(ingressAuth, /installationKeyId: null,[\s\S]*installationPublicKey: null,[\s\S]*installationRotationPending: false,[\s\S]*installationEnrollmentExpiresAt: \{ gt: now \}/);
+const automaticFirstEnrollment = blockBetween(
+  ingressAuth,
+  'if (challenge.enrollmentMode === "enroll")',
+  '} else if (challenge.enrollmentMode === "rotate")',
+);
+assert.match(automaticFirstEnrollment, /installationKeyId: null,[\s\S]*installationPublicKey: null,[\s\S]*installationRotationPending: false/);
+assert.doesNotMatch(automaticFirstEnrollment, /installationEnrollmentExpiresAt: \{ gt: now \}/);
 assert.match(ingressAuth, /issuePendingSessionToken\(authRedis, sessionToken, \{/);
 assert.match(
   ingressAuth,
@@ -746,6 +753,10 @@ assert.match(licenseRoutes, /licensesRouter\.post\("\/licenses\/:id\/installatio
 assert.match(licenseRoutes, /getLicenseForOwnerOrPlatformAdmin\(req\.params\.id, req\.user!\)/);
 assert.match(licenseRoutes, /installationEnrollmentExpiresAt: new Date\([\s\S]*INSTALLATION_ENROLLMENT_WINDOW_MS/);
 assert.match(licenseRoutes, /type: "session:invalidate",[\s\S]*reason/);
+assert.doesNotMatch(serverDetailsPage, /InstallationIdentityCard|Cryptographic identity enrolled|Open 5-minute enrollment/);
+assert.match(serverDetailsPage, /automatically bound to Wails&apos; cryptographic identity/);
+assert.doesNotMatch(docsPage, /Authorize enrollment|open the 5-minute installation enrollment window/);
+assert.match(docsPage, /saved server IP automatically enrolls the local Ed25519 identity; no extra Panel action is required/);
 assert.doesNotMatch(
   blockBetween(
     licenseRoutes,

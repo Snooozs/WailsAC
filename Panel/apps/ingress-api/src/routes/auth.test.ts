@@ -84,7 +84,7 @@ describe("HTTP installation authentication", () => {
       installationPublicKey: null as string | null,
       installationKeyId: null as string | null,
       installationEnrolledAt: null as Date | null,
-      installationEnrollmentExpiresAt: new Date(Date.now() + 60_000) as Date | null,
+      installationEnrollmentExpiresAt: null as Date | null,
       installationRotationPending: false,
     };
     dbMock.license.findUnique.mockImplementation(async () => license);
@@ -160,7 +160,6 @@ describe("HTTP installation authentication", () => {
         installationKeyId: null,
         installationPublicKey: null,
         installationRotationPending: false,
-        installationEnrollmentExpiresAt: { gt: expect.any(Date) },
       }),
       data: expect.objectContaining({
         installationKeyId: keyId,

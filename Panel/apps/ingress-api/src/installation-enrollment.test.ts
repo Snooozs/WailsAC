@@ -10,7 +10,7 @@ const FUTURE = new Date(NOW.getTime() + 60_000);
 const PAST = new Date(NOW.getTime() - 1);
 
 describe("installation enrollment decisions", () => {
-  it("requires a live owner-authorized window for first enrollment", () => {
+  it("automatically enrolls the first complete identity without a Panel step", () => {
     const base = {
       installationKeyId: null,
       installationPublicKey: null,
@@ -18,16 +18,28 @@ describe("installation enrollment decisions", () => {
     };
     expect(resolveInstallationEnrollmentMode(
       { ...base, installationEnrollmentExpiresAt: null }, "a".repeat(64), "key-a", NOW
-    )).toEqual({ ok: false, error: "installation_enrollment_required" });
+    )).toEqual({ ok: true, mode: "enroll" });
     expect(resolveInstallationEnrollmentMode(
       { ...base, installationEnrollmentExpiresAt: PAST }, "a".repeat(64), "key-a", NOW
-    )).toEqual({ ok: false, error: "installation_enrollment_required" });
+    )).toEqual({ ok: true, mode: "enroll" });
     expect(resolveInstallationEnrollmentMode(
       { ...base, installationEnrollmentExpiresAt: FUTURE }, "a".repeat(64), "key-a", NOW
     )).toEqual({ ok: true, mode: "enroll" });
     expect(isUnenrolledInstallationIdentity(
-      { ...base, installationEnrollmentExpiresAt: FUTURE }, NOW
+      { ...base, installationEnrollmentExpiresAt: null }
     )).toBe(true);
+  });
+
+  it("does not treat an impossible rotation-only empty row as automatic enrollment", () => {
+    expect(resolveInstallationEnrollmentMode({
+      installationKeyId: null,
+      installationPublicKey: null,
+      installationEnrollmentExpiresAt: FUTURE,
+      installationRotationPending: true,
+    }, "b".repeat(64), "key-b", NOW)).toEqual({
+      ok: false,
+      error: "installation_identity_mismatch",
+    });
   });
 
   it("fails closed on a partial stored identity", () => {

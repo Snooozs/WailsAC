@@ -1,10 +1,10 @@
 "use client";
 
 import { useParams } from "next/navigation";
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { Area, AreaChart, CartesianGrid, XAxis } from "recharts";
 import { toast } from "sonner";
-import { KeyRound, ShieldAlert, ShieldCheck } from "lucide-react";
+import { ShieldAlert } from "lucide-react";
 
 import { ChecksSummaryBadge, SeverityBadge, VersionStatusBadge } from "@/components/status-badge";
 import { Badge } from "@/components/ui/badge";
@@ -24,15 +24,12 @@ import { cn } from "@/lib/utils";
 import { useSession } from "@/lib/auth-client";
 import {
   useBans,
-  useCancelInstallationEnrollment,
-  useInstallationIdentityStatus,
   useLicense,
   useLogs,
   usePlayers,
   useServerHealth,
   useServerInfo,
   useServerMetrics,
-  useStartInstallationEnrollment,
   useUpdateLicenseSettings,
 } from "@/lib/queries";
 
@@ -54,7 +51,8 @@ function ServerDetailsCard({ licenseId }: { licenseId: string }) {
         <CardTitle>Server-IP</CardTitle>
         <CardDescription>
           This IP selects the license at startup. Every other IP is rejected, and the selected
-          license must still be proven by its enrolled installation identity.
+          license is automatically bound to Wails&apos; cryptographic identity on its first valid
+          start.
         </CardDescription>
       </CardHeader>
       <CardContent className="space-y-3">
@@ -105,124 +103,6 @@ function ServerDetailsCard({ licenseId }: { licenseId: string }) {
                 {updateSettings.isPending ? "Saving…" : "Save"}
               </Button>
             </div>
-          </>
-        )}
-      </CardContent>
-    </Card>
-  );
-}
-
-function InstallationIdentityCard({ licenseId }: { licenseId: string }) {
-  const { data: status, isLoading } = useInstallationIdentityStatus(licenseId);
-  const startEnrollment = useStartInstallationEnrollment(licenseId);
-  const cancelEnrollment = useCancelInstallationEnrollment(licenseId);
-  const [now, setNow] = useState(() => Date.now());
-  useEffect(() => {
-    const timer = window.setInterval(() => setNow(Date.now()), 1_000);
-    return () => window.clearInterval(timer);
-  }, []);
-
-  if (!isLoading && status === null) return null;
-  const expiresAt = status?.enrollmentExpiresAt
-    ? new Date(status.enrollmentExpiresAt).getTime()
-    : 0;
-  const windowActive = expiresAt > now;
-  const secondsRemaining = Math.max(0, Math.ceil((expiresAt - now) / 1_000));
-  const enrolled = status?.state === "enrolled";
-  const inconsistent = status?.state === "inconsistent";
-  const pending = startEnrollment.isPending || cancelEnrollment.isPending;
-
-  return (
-    <Card>
-      <CardHeader>
-        <CardTitle>Installation identity</CardTitle>
-        <CardDescription>
-          Binds this license to one cryptographic Wails installation in addition to its server IP.
-          Public keys and key IDs are never exposed by the Panel API.
-        </CardDescription>
-      </CardHeader>
-      <CardContent className="space-y-3">
-        {isLoading ? (
-          <Skeleton className="h-20 w-full" />
-        ) : (
-          <>
-            <div className="flex items-start gap-3 border px-3 py-3">
-              {enrolled ? (
-                <ShieldCheck className="mt-0.5 size-5 shrink-0 text-emerald-500" />
-              ) : (
-                <KeyRound className="mt-0.5 size-5 shrink-0 text-amber-500" />
-              )}
-              <div className="min-w-0 space-y-1">
-                <p className="text-sm font-medium">
-                  {inconsistent
-                    ? "Installation identity needs support"
-                    : enrolled
-                      ? "Cryptographic identity enrolled"
-                      : "Enrollment required"}
-                </p>
-                <p className="text-xs text-muted-foreground">
-                  {inconsistent
-                    ? "The stored identity is incomplete and authentication remains fail-closed."
-                    : enrolled
-                      ? "A different installation is rejected unless you explicitly open a rotation window."
-                      : "Open a short enrollment window, then start or restart Wails."}
-                </p>
-                {status?.enrolledAt && (
-                  <p className="text-xs text-muted-foreground">
-                    Enrolled {formatRelative(status.enrolledAt)}
-                  </p>
-                )}
-              </div>
-            </div>
-
-            {windowActive && (
-              <div className="border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-sm text-amber-500">
-                {status?.rotationPending ? "Rotation" : "Enrollment"} window open for {secondsRemaining}s.
-                Start or restart Wails now; successful enrollment closes it immediately.
-              </div>
-            )}
-
-            {!inconsistent && (
-              <div className="flex flex-wrap gap-2">
-                {windowActive ? (
-                  <Button
-                    variant="outline"
-                    className="rounded-none"
-                    disabled={pending}
-                    onClick={() => cancelEnrollment.mutate(undefined, {
-                      onSuccess: () => toast.success("Enrollment window closed"),
-                      onError: () => toast.error("Could not close the enrollment window"),
-                    })}
-                  >
-                    {cancelEnrollment.isPending ? "Closingâ€¦" : "Cancel window"}
-                  </Button>
-                ) : (
-                  <Button
-                    className="rounded-none"
-                    disabled={pending}
-                    onClick={() => {
-                      if (enrolled && !window.confirm(
-                        "Rotate the installation identity? The current ingress session will close and Wails will create a new local key on its next authentication."
-                      )) return;
-                      startEnrollment.mutate(enrolled, {
-                        onSuccess: () => toast.success(
-                          enrolled
-                            ? "Rotation window open for 5 minutes"
-                            : "Enrollment window open for 5 minutes"
-                        ),
-                        onError: () => toast.error("Could not open the enrollment window"),
-                      });
-                    }}
-                  >
-                    {startEnrollment.isPending
-                      ? "Openingâ€¦"
-                      : enrolled
-                        ? "Rotate identity"
-                        : "Open 5-minute enrollment"}
-                  </Button>
-                )}
-              </div>
-            )}
           </>
         )}
       </CardContent>
@@ -356,7 +236,6 @@ export default function ServerOverviewPage() {
   return (
     <div className="flex-1 space-y-6 p-4 md:p-6">
       <ServerDetailsCard licenseId={params.serverId} />
-      <InstallationIdentityCard licenseId={params.serverId} />
       <BanReceiptSettingsCard licenseId={params.serverId} />
 
       <div className="grid gap-4 sm:grid-cols-4">

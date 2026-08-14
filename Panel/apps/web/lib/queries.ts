@@ -26,30 +26,6 @@ export function useUpdateLicenseSettings(id: string) {
   });
 }
 
-export function useInstallationIdentityStatus(id: string) {
-  return useQuery({
-    queryKey: ["installation-identity", id],
-    queryFn: () => api.getInstallationIdentityStatus(id),
-    refetchInterval: (query) => query.state.data === null ? false : 5_000,
-  });
-}
-
-export function useStartInstallationEnrollment(id: string) {
-  const queryClient = useQueryClient();
-  return useMutation({
-    mutationFn: (rotate: boolean) => api.startInstallationEnrollment(id, rotate),
-    onSuccess: (status) => queryClient.setQueryData(["installation-identity", id], status),
-  });
-}
-
-export function useCancelInstallationEnrollment(id: string) {
-  const queryClient = useQueryClient();
-  return useMutation({
-    mutationFn: () => api.cancelInstallationEnrollment(id),
-    onSuccess: (status) => queryClient.setQueryData(["installation-identity", id], status),
-  });
-}
-
 export function useServerInfo(licenseId: string) {
   const liveChannelConnected = useLiveChannelConnected(licenseId);
   return useQuery({

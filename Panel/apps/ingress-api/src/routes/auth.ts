@@ -325,7 +325,6 @@ authRouter.post("/auth", preparseRateLimit, authJson, async (req, res) => {
         installationKeyId: null,
         installationPublicKey: null,
         installationRotationPending: false,
-        installationEnrollmentExpiresAt: { gt: now },
       },
       data: {
         installationKeyId: identity.keyId,
