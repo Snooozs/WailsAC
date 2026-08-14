@@ -2063,7 +2063,7 @@ assert.doesNotMatch(
 
 // Exact line tuples inside private Cfx scheduler files are not a stable security contract.
 assert.doesNotMatch(nativeExecBlock, /SCHEDULER_CALL_PATTERNS|schedulerPatternConfirmations|exec#6:/);
-assert.match(nativeExecBlock, /Trusted\.debug\.getinfo\(i, 'SnlL'\)/);
+assert.match(nativeExecBlock, /Trusted\.debug\.getinfo\(i, 'SnlLt'\)/);
 
 // Rejected calls are blocked (never fall through to the real native) and reported through the
 // existing aggregate tamper pipeline, not a new/separate reporting path.
@@ -2104,16 +2104,74 @@ assert.ok(
 // uncaught error skip straight to the real native. Found during adversarial self-review 2026-07-23.
 assert.match(protectNativeBlock, /local callOk, isValid, reason = Trusted\.pcall\(validateNativeCallStack, name, stacks, 0\)/);
 assert.match(protectNativeBlock, /if not callOk or not isValid then/);
-assert.match(
-  nativeExecBlock,
-  /\(not isValidFunctionCall and info4\.name ~= 'ref' and info4\.name ~= 'wrap'\) or resourceName ~= 'Wails'/,
-  "tailcall validation must not reject a verified anonymous frame merely because it belongs to Wails",
-);
+assert.match(nativeExecBlock, /local wrapperFrame = stacks\[1 \+ additionalStacks\] or \{\}/);
+assert.match(nativeExecBlock, /if wrapperFrame\.istailcall == true then\s*\n\s*return false, 'exec#4:' \.\. funcName/);
 assert.doesNotMatch(
   nativeExecBlock,
-  /\bor resourceName == 'Wails'/,
-  "the Wails resource identity must not make detection #4 unconditionally fail",
+  /if not info2\.name and info2\.namewhat == '' then|isValidFunctionCall|resourceName [~=]= 'Wails'/,
+  "missing inferred function names are normal for anonymous callbacks and must not stand in for Lua's real tailcall bit",
 );
+
+// Execute Lua 5.4's real debug metadata for the exact two stack shapes behind detection #4. A
+// normal anonymous callback invoked by pcall has no inferred name but is NOT a tail call. Only a
+// real `return protectedWrapper()` invocation sets istailcall on the protected callee frame.
+const nativeExecTailcallVm = lauxlib.luaL_newstate();
+lualib.luaL_openlibs(nativeExecTailcallVm);
+const nativeExecTailcallVector = `
+  local normalTail, normalName, normalNamewhat
+  local actualTail
+  local actionTail, actionName, actionNamewhat
+
+  local function protectedWrapper(mode)
+    local wrapperFrame = debug.getinfo(1, 'nt')
+    local directCaller = debug.getinfo(2, 'nt')
+    if mode == 'action' then
+      actionTail, actionName, actionNamewhat =
+        wrapperFrame.istailcall, directCaller.name, directCaller.namewhat
+      return
+    end
+    return wrapperFrame.istailcall, directCaller.name, directCaller.namewhat
+  end
+
+  pcall(function()
+    normalTail, normalName, normalNamewhat = protectedWrapper()
+  end)
+
+  local function tailCaller()
+    return protectedWrapper()
+  end
+  pcall(function()
+    actualTail = tailCaller()
+  end)
+
+  local function togglePickupForPlayer()
+    protectedWrapper('action')
+  end
+  pcall(function()
+    togglePickupForPlayer()
+  end)
+
+  return normalTail, normalName == nil, normalNamewhat, actualTail,
+    actionTail, actionName, actionNamewhat
+`;
+assert.equal(
+  lauxlib.luaL_loadstring(nativeExecTailcallVm, to_luastring(nativeExecTailcallVector)),
+  lua.LUA_OK,
+  "native-exec tailcall metadata vector must compile",
+);
+assert.equal(
+  lua.lua_pcall(nativeExecTailcallVm, 0, 7, 0),
+  lua.LUA_OK,
+  "native-exec tailcall metadata vector must run",
+);
+assert.equal(lua.lua_toboolean(nativeExecTailcallVm, -7), false);
+assert.equal(lua.lua_toboolean(nativeExecTailcallVm, -6), true);
+assert.equal(to_jsstring(lua.lua_tostring(nativeExecTailcallVm, -5)), "");
+assert.equal(lua.lua_toboolean(nativeExecTailcallVm, -4), true);
+assert.equal(lua.lua_toboolean(nativeExecTailcallVm, -3), false);
+assert.equal(to_jsstring(lua.lua_tostring(nativeExecTailcallVm, -2)), "togglePickupForPlayer");
+assert.equal(to_jsstring(lua.lua_tostring(nativeExecTailcallVm, -1)), "upvalue");
+lua.lua_close(nativeExecTailcallVm);
 assert.match(protectNativeBlock, /if name == 'SetStateBagValue' then/);
 assert.match(protectNativeBlock, /protectedStateBagKeys\[key\]/);
 assert.match(protectNativeBlock, /reportTamper\('state-bag-token-write', key\)/);
@@ -5295,14 +5353,46 @@ assert.doesNotMatch(
   "playerConnecting's temporary connection handle must not be logged as a server ID",
 );
 
-// Regression (2026-08-14, confirmed clean-client false reconnect): the generic legacy native()
-// helper calls through pcall. native-exec then sees pcall's source-less C frame as the immediate
-// caller and latches exec-direct-source. This protected side-effect native must use the lexical
-// private projection directly so its validator sees the real client.lua callsite.
-assert.match(
+// Regression (2026-08-14, confirmed clean-client false reconnect): protected side-effect natives
+// cannot travel through legacy native() or a direct pcall because native-exec would see pcall's
+// source-less C frame. Keep every legitimate action in a named lexical helper with a literal,
+// attributable native callsite, and guard those helper locals against replacement.
+const legacyProtectedActions = blockBetween(
   client,
-  /^\s*privateDetectionNative\.ToggleUsePickupsForPlayer\(playerId, state\.pickupHashes\[index\], false\)$/m,
+  "local function togglePickupForPlayer",
+  "local function report(name, reason)",
 );
+
+for (const nativeName of [
+  "ToggleUsePickupsForPlayer",
+  "SetEntityAsMissionEntity",
+  "DeleteVehicle",
+  "RemoveWeaponFromPed",
+]) {
+  assert.match(
+    legacyProtectedActions,
+    new RegExp(`privatePinnedNative\\('${nativeName}'\\)\\(`),
+    `${nativeName} must have a literal protected-action callsite`,
+  );
+  assert.doesNotMatch(
+    client,
+    new RegExp(`Trusted\\.pcall\\(privatePinnedNative\\('${nativeName}'\\)`),
+    `${nativeName} must not travel through a direct pcall`,
+  );
+}
+assert.match(client, /togglePickupForPlayer\(playerId, state\.pickupHashes\[index\], false\)/);
+assert.match(client, /removeWeaponFromPed\(ped, candidate\.hash\)/);
+assert.match(client, /deleteVehicle\((?:currentVehicle|vehicle)\)/);
+assert.match(client, /markEntityAsMission\(vehicle\)\s*\n\s*native\('DeleteEntity'/);
+for (const helperName of [
+  "togglePickupForPlayer",
+  "deleteVehicle",
+  "markEntityAsMission",
+  "removeWeaponFromPed",
+]) {
+  assert.match(client, new RegExp(`${helperName} = ${helperName}`));
+  assert.match(client, new RegExp(`${helperName} = trustedLegacyLocalGuard\\.${helperName}`));
+}
 assert.doesNotMatch(client, /native\('ToggleUsePickupsForPlayer'/);
 assert.doesNotMatch(client, /Trusted\.pcall\(privateDetectionNative\.ToggleUsePickupsForPlayer/);
 

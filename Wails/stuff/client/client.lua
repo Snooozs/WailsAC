@@ -2658,11 +2658,20 @@ local function initNativeExecValidation()
     --- against the original during the rework pass.
     local function validateNativeCallStack(funcName, stacks, additionalStacks)
         additionalStacks = additionalStacks or 0
+        local wrapperFrame = stacks[1 + additionalStacks] or {}
         local info2 = stacks[2 + additionalStacks] or {}
         local info = stacks[3 + additionalStacks] or {}
         local info4 = stacks[4 + additionalStacks] or {}
 
         local functionToCheck = (info2.name and info2.name ~= '?' and info2.name ~= '') and info2.name or funcName
+
+        -- DETECTION #4: a real Lua tail call removes its caller from the stack. `name == nil` is
+        -- not evidence of that: ordinary anonymous callbacks invoked through pcall/xpcall have no
+        -- inferable name either. Lua 5.4 exposes the actual condition through `istailcall` on the
+        -- callee frame (requested by gatherStack's `t` option), so use that authoritative bit.
+        if wrapperFrame.istailcall == true then
+            return false, 'exec#4:' .. funcName
+        end
 
         -- gatherStack(2) runs inside a helper called by the native wrapper. Entry 1 is therefore
         -- the wrapper and entry 2 is the real immediate caller. The legacy checks below mostly
@@ -2792,18 +2801,6 @@ local function initNativeExecValidation()
             end
         end
 
-        -- DETECTION #4: tailcall-optimization exploitation.
-        if not info2.name and info2.namewhat == '' then
-            local isValidFunctionCall = isCallSiteValid(info.short_src, info.currentline, '(')
-            -- This validator runs inside Wails itself. Treating resourceName == 'Wails' as an
-            -- automatic rejection made every legitimate anonymous/tail-called Wails frame fail
-            -- this branch even when its source callsite had already been verified above.
-            if (not isValidFunctionCall and info4.name ~= 'ref' and info4.name ~= 'wrap') or resourceName ~= 'Wails' then
-                return false, 'exec#4:' .. funcName
-            end
-            return true
-        end
-
         -- DETECTION #2: main-chunk injection.
         if info.what == 'main' and (info.namewhat == 'upvalue' or (not info.name and info.namewhat == '')) and
            info.linedefined == 0 and info.lastlinedefined == 0 and info.currentline > 0 then
@@ -2827,7 +2824,7 @@ local function initNativeExecValidation()
         for i = startLevel, startLevel + 24 do
             -- Capital L requests the active-line table used by validateActiveLines. Lowercase `l`
             -- only supplies currentline and made the later boundary proof fail by construction.
-            local info = Trusted.debug.getinfo(i, 'SnlL')
+            local info = Trusted.debug.getinfo(i, 'SnlLt')
             if not info then break end
             stackBuffer[i - startLevel + 1] = info
             stackBufferSize = i - startLevel + 1
@@ -7386,6 +7383,34 @@ LPH_NO_VIRTUALIZE(function()
         return value
     end
 
+    -- These side-effect natives are intentionally protected by native-exec. The generic native()
+    -- helper above cannot call them: its pcall C frame becomes the wrapper's immediate caller and
+    -- correctly fails the source gate. Keep the few legitimate Wails actions in named lexical
+    -- helpers whose literal native callsites remain attributable to this fused client chunk.
+    local function togglePickupForPlayer(playerId, pickupHash, enabledForPlayer)
+        if Trusted.type(privatePinnedNative('ToggleUsePickupsForPlayer')) ~= 'function' then return end
+        privatePinnedNative('ToggleUsePickupsForPlayer')(playerId, pickupHash, enabledForPlayer == true)
+    end
+
+    local function deleteVehicle(vehicle)
+        if Trusted.type(privatePinnedNative('SetEntityAsMissionEntity')) == 'function' then
+            privatePinnedNative('SetEntityAsMissionEntity')(vehicle, true, true)
+        end
+        if Trusted.type(privatePinnedNative('DeleteVehicle')) == 'function' then
+            privatePinnedNative('DeleteVehicle')(vehicle)
+        end
+    end
+
+    local function markEntityAsMission(entity)
+        if Trusted.type(privatePinnedNative('SetEntityAsMissionEntity')) ~= 'function' then return end
+        privatePinnedNative('SetEntityAsMissionEntity')(entity, true, true)
+    end
+
+    local function removeWeaponFromPed(ped, weaponHash)
+        if Trusted.type(privatePinnedNative('RemoveWeaponFromPed')) ~= 'function' then return end
+        privatePinnedNative('RemoveWeaponFromPed')(ped, weaponHash)
+    end
+
     local function report(name, reason)
         if not enabled(name) then return end
         trustedBanPlayer(name, reason)
@@ -7690,6 +7715,10 @@ LPH_NO_VIRTUALIZE(function()
         resetRuntimeState = resetRuntimeState,
         normalizedWeaponHash = normalizedWeaponHash,
         buildWeaponCatalog = buildWeaponCatalog,
+        togglePickupForPlayer = togglePickupForPlayer,
+        deleteVehicle = deleteVehicle,
+        markEntityAsMission = markEntityAsMission,
+        removeWeaponFromPed = removeWeaponFromPed,
     }
     local function repairLegacyLocal(name)
         if reportTamper then reportTamper('legacy-local', name) end
@@ -7764,6 +7793,22 @@ LPH_NO_VIRTUALIZE(function()
             if buildWeaponCatalog ~= trustedLegacyLocalGuard.buildWeaponCatalog then
                 buildWeaponCatalog = trustedLegacyLocalGuard.buildWeaponCatalog
                 repairLegacyLocal('buildWeaponCatalog')
+            end
+            if togglePickupForPlayer ~= trustedLegacyLocalGuard.togglePickupForPlayer then
+                togglePickupForPlayer = trustedLegacyLocalGuard.togglePickupForPlayer
+                repairLegacyLocal('togglePickupForPlayer')
+            end
+            if deleteVehicle ~= trustedLegacyLocalGuard.deleteVehicle then
+                deleteVehicle = trustedLegacyLocalGuard.deleteVehicle
+                repairLegacyLocal('deleteVehicle')
+            end
+            if markEntityAsMission ~= trustedLegacyLocalGuard.markEntityAsMission then
+                markEntityAsMission = trustedLegacyLocalGuard.markEntityAsMission
+                repairLegacyLocal('markEntityAsMission')
+            end
+            if removeWeaponFromPed ~= trustedLegacyLocalGuard.removeWeaponFromPed then
+                removeWeaponFromPed = trustedLegacyLocalGuard.removeWeaponFromPed
+                repairLegacyLocal('removeWeaponFromPed')
             end
             if not verifySecurityCoroutineContext('legacy-local-guard')
                 or not clearCurrentDebugHook('legacy-local-guard')
@@ -7906,8 +7951,7 @@ LPH_NO_VIRTUALIZE(function()
             and native('NetworkGetEntityOwner', -2, vehicle) == playerId
             and native('GetVehicleCauseOfDestruction', 0, vehicle) == 539292904
         then
-            native('SetEntityAsMissionEntity', nil, vehicle, true, true)
-            native('DeleteVehicle', nil, vehicle)
+            deleteVehicle(vehicle)
         end
     end
 
@@ -8941,7 +8985,7 @@ LPH_NO_VIRTUALIZE(function()
                             -- latches exec-direct-source on a clean client. The lexical projection
                             -- still resolves the same private guarded wrapper, while this direct call
                             -- preserves the real client.lua callsite for validation.
-                            privateDetectionNative.ToggleUsePickupsForPlayer(playerId, state.pickupHashes[index], false)
+                            togglePickupForPlayer(playerId, state.pickupHashes[index], false)
                         end
                     elseif not enabled('AntiPickupSpawn') then
                         state.pickupNextCheckAt = 0
@@ -8974,7 +9018,7 @@ LPH_NO_VIRTUALIZE(function()
                                             candidate.hash
                                         )
                                         if enabled('WeaponBlacklist') and blacklistedWeapon then
-                                            Trusted.pcall(privateDetectionNative.RemoveWeaponFromPed, ped, candidate.hash)
+                                            removeWeaponFromPed(ped, candidate.hash)
                                             report('WeaponBlacklist', 'Blacklisted weapon owned: ' .. blacklistedWeapon)
                                             break
                                         end
@@ -8982,7 +9026,7 @@ LPH_NO_VIRTUALIZE(function()
                                             and state.allowedWeapons[candidate.normalized] ~= true
                                             and not Trusted.IsInstalledWeaponAllowed(candidate.normalized)
                                         then
-                                            Trusted.pcall(privateDetectionNative.RemoveWeaponFromPed, ped, candidate.hash)
+                                            removeWeaponFromPed(ped, candidate.hash)
                                             report('AntiWeaponSpawner', 'Unattributed weapon appeared: ' .. candidate.name)
                                             break
                                         end
@@ -9340,8 +9384,7 @@ LPH_NO_VIRTUALIZE(function()
                                             or native('IsEntityUpsidedown', false, vehicle))
                                         and native('GetEntityHeightAboveGround', 0.0, vehicle) >= 1.1
                                     then
-                                        native('SetEntityAsMissionEntity', nil, vehicle, true, true)
-                                        native('DeleteVehicle', nil, vehicle)
+                                        deleteVehicle(vehicle)
                                     end
                                 end
                                 if enabled('AntiSpawnIsolatedVehicles') and owner == playerId then
@@ -9363,8 +9406,7 @@ LPH_NO_VIRTUALIZE(function()
                                             then
                                                 state.authorizedIsolatedVehicles[vehicle] = true
                                             else
-                                                native('SetEntityAsMissionEntity', nil, vehicle, true, true)
-                                                native('DeleteVehicle', nil, vehicle)
+                                                deleteVehicle(vehicle)
                                                 report('AntiSpawnIsolatedVehicles', Trusted.string.format(
                                                     'Locally-owned isolated vehicle model=%s script=%s',
                                                     Trusted.tostring(model),
@@ -9392,7 +9434,7 @@ LPH_NO_VIRTUALIZE(function()
                                                 and native('IsPedAPlayer', false, attached) and attached ~= ped
                                             then
                                                 native('DetachEntity', nil, vehicle, true, true)
-                                                native('SetEntityAsMissionEntity', nil, vehicle, true, true)
+                                                markEntityAsMission(vehicle)
                                                 native('DeleteEntity', nil, vehicle)
                                                 report('AntiAttachVehicles',
                                                     'Locally-owned NPC vehicle was transferred and attached to another player')
@@ -9438,8 +9480,7 @@ LPH_NO_VIRTUALIZE(function()
                                     then
                                         state.authorizedIsolatedVehicles[currentVehicle] = true
                                     else
-                                        native('SetEntityAsMissionEntity', nil, currentVehicle, true, true)
-                                        native('DeleteVehicle', nil, currentVehicle)
+                                        deleteVehicle(currentVehicle)
                                         report('AntiSpawnIsolatedVehicles', Trusted.string.format(
                                             'Driver vehicle model=%s had isolated script=%s',
                                             Trusted.tostring(model),
