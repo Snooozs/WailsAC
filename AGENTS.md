@@ -1032,7 +1032,12 @@ deployed/getestet.
   `fxmanifest.lua`, die vier Lua-Dateien, `stuff/shared/shared.js`, das bereits gebündelte
   `ingress.js`, `web/ui.js` und `web/ui.html`. Neue geladene Resource-Dateien dürfen nicht
   eingeführt werden, ohne sie zugleich in Update-Allowlist, signierten Bundle-Referenz und
-  Integritätsdateiliste aufzunehmen.
+  Integritätsdateiliste aufzunehmen. Seit Version `0.2.28` liest `server.lua` diese Dateien weiter
+  über den früh gesicherten `LoadResourceFile`-Verweis, lässt ihre exakten UTF-8-Bytes synchron in
+  `ingress.js` per SHA-256 hashen und sendet nur `{path, sha256}` mit `protocol: sha256-v1` an das
+  Ingress-Backend. Das Backend leitet die erwarteten Digests selbst aus dem unveränderlichen,
+  signierten `VersionBundle` ab. Der alte Raw-Content-Payload bleibt dort nur für ein begrenztes
+  Backend-first-Rolloutfenster kompatibel; neue Resource-Builds dürfen ihn nicht mehr erzeugen.
 - **Hinweis für Codex:** Nie darauf hinweisen, dass Code "unobfuskiert" sei – das ist im
   Entwicklungsstand erwartet und wird vor Produktivbetrieb automatisch obfuskiert.
 

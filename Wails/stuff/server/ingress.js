@@ -64,10 +64,10 @@ const MAX_DOWNSTREAM_PUSH_BYTES = 128 * 1024;
 const MAX_PENDING_ACKS = 128;
 const RESERVED_CRITICAL_ACKS = 24;
 const MAX_OUTBOUND_REQUEST_BYTES = 512 * 1024;
-// Resource integrity is the one deliberate large request: it carries the five exact local files
-// so the Panel can compare them against the signed release. Keep this exception below the
-// WebSocket's 3 MiB maxPayload and never apply it to routine traffic.
-const MAX_REPORT_INTEGRITY_REQUEST_BYTES = 2 * 1024 * 1024;
+// Integrity carries only one SHA-256 digest per fixed runtime file. Keep its dedicated ceiling
+// tight so a compromised licensed resource cannot turn this boot-only path back into a bulk upload.
+const MAX_REPORT_INTEGRITY_REQUEST_BYTES = 16 * 1024;
+const MAX_INTEGRITY_FILE_BYTES = 25 * 1024 * 1024;
 const MAX_OUTBOUND_UNACKNOWLEDGED_BYTES = 16 * 1024;
 const MAX_SOCKET_BUFFERED_BYTES = 2 * 1024 * 1024;
 const MAX_ACTIVE_EVIDENCE_CAPTURES = 4;
@@ -3241,10 +3241,17 @@ registerPrivateExport('wailsReportNativeWatch', (payloadJson, requestId) =>
 registerPrivateExport('wailsBlacklist', (reason, requestId) =>
     deliver(requestId, withTimeout(send('blacklist', { reason }), 10000, 'blacklist'))
 );
-// Resource integrity check (anti-crack): server.lua reads a fixed set of security-critical local
-// files and reports them here; the Panel compares against the signed release bundle it already
-// has on file and blacklists the license on any mismatch. Pure transport, no crypto here — the
-// comparison is entirely server-side against the Panel's own DB (see Panel CLAUDE.md).
+// Resource integrity: Lua owns the trusted LoadResourceFile read; this captured Node crypto
+// binding reduces each exact file to SHA-256 before JSON/WebSocket serialization. The Panel derives
+// expected digests independently from its immutable signed release bundle.
+registerPrivateExport('wailsHashIntegrityContent', (content) => {
+    if (typeof content !== 'string'
+        || Buffer.byteLength(content, 'utf8') > MAX_INTEGRITY_FILE_BYTES) {
+        return null;
+    }
+    return nodeCrypto.createHash('sha256').update(content, 'utf8').digest('hex');
+});
+
 registerPrivateExport('wailsReportIntegrity', (payloadJson, requestId) => {
     let payload;
     try {

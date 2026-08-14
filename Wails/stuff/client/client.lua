@@ -394,6 +394,10 @@ do
     local provenancePrimitives = {
         { 'type', bootstrapType },
         { 'pcall', bootstrapPcall },
+        { 'xpcall', bootstrapXpcall },
+        { 'tonumber', bootstrapTonumber },
+        { 'error', bootstrapError },
+        { 'load', bootstrapLoad },
         { 'rawget', bootstrapRawget },
         { 'rawset', bootstrapRawset },
         { 'setmetatable', bootstrapSetMetatable },
@@ -414,8 +418,23 @@ do
         { 'table.concat', table.concat },
         { 'table.insert', table.insert },
         { 'table.remove', table.remove },
+        { 'table.pack', table.pack },
+        { 'table.unpack', table.unpack },
+        { 'table.sort', table.sort },
+        { 'math.random', math.random },
         { 'math.floor', math.floor },
         { 'math.min', math.min },
+        { 'math.max', math.max },
+        { 'math.abs', math.abs },
+        { 'math.sin', math.sin },
+        { 'math.cos', math.cos },
+        { 'math.sqrt', math.sqrt },
+        { 'coroutine.running', coroutine.running },
+        { 'coroutine.status', coroutine.status },
+        { 'json.encode', json.encode },
+        { 'json.decode', json.decode },
+        { 'Citizen.CreateThread', Citizen.CreateThread },
+        { 'Citizen.Wait', Citizen.Wait },
         { 'debug.getinfo', bootstrapDebugGetInfo },
         { 'debug.getupvalue', debug.getupvalue },
     }
@@ -427,17 +446,15 @@ do
         end
     end
 
-    -- Keep newly-added runtime slots out of the strict C-closure admission list until their effective
-    -- representation has passed a real client join in both dev and Luraph builds. The raw Cfx source
-    -- registers Citizen.* bridges as C functions, but raw-runtime shape does not prove what
-    -- debug.getinfo/string.dump will observe after artifact-specific runtime interposition and
-    -- obfuscation. The 2026-07-29 build added xpcall/tonumber/error/load, table.pack/unpack/sort,
-    -- math.abs, coroutine.running/status, and six Citizen.* bridges to this list at once; a clean
-    -- live join then failed under the unnamed aggregate "primitive-provenance", so the offending
-    -- slot cannot be reconstructed. Their type/behavior/alias checks above remain in force, as do
-    -- the exact lazy-loader source/upvalue fence below, frozen runtime snapshot/watchdogs, and the
-    -- independent named-vs-raw native cross-check. Only the strict provenance set that had already
-    -- survived live joins remains armed here.
+    -- Keep artifact-specific native dispatch helpers out of this admission set. The previous
+    -- aggregate rollout mixed those helpers with ordinary Lua/Cfx runtime primitives and therefore
+    -- could not identify the one incompatible slot after a clean live join failed. The entries now
+    -- admitted above are deliberately narrower and individually named: Lua's opened base/table/
+    -- math/coroutine libraries, Cfx's rapidjson library, and CreateThread/Wait, which current Cfx
+    -- registers directly in g_citizenLib as Lua C functions. These higher-order/identity primitives
+    -- receive private Wails closures or gate every protected native, so accepting a behaviorally
+    -- correct preboot Lua forwarder would expose the entire session. InvokeNative/GetNative/
+    -- LoadNative remain outside this generic C-closure contract and retain their specialized fences.
 
     -- Cfx intentionally opens a restricted debug library (`lua_fx_opendebug`), not Lua's full
     -- stock debug library. Current stock clients expose getinfo/getmetatable/getupvalue/
@@ -1115,12 +1132,15 @@ local function wrapThreadFunctionForRuntimeFault(fn)
                 sourceLabel = Trusted.tostring(info.short_src) .. ':' .. Trusted.tostring(info.linedefined)
             end
         end
-        local results = Trusted.table.pack(Trusted.xpcall(fn, function(err)
-            reportScriptError(sourceLabel, err)
-            return err
-        end, ...))
+        -- pcall is provenance-admitted before any private closure exists. Passing `fn` through a
+        -- merely behavior-probed xpcall wrapper let a preboot forwarder retain every Wails worker
+        -- closure and recursively inspect its session/native state.
+        local results = Trusted.table.pack(Trusted.pcall(fn, ...))
         if runningThread then Trusted.WailsCoroutines[runningThread] = nil end
-        if results[1] ~= true then return end
+        if results[1] ~= true then
+            reportScriptError(sourceLabel, results[2])
+            return
+        end
         return Trusted.table.unpack(results, 2, results.n)
     end
 end
@@ -1422,6 +1442,7 @@ local MAX_PENDING_DETECTION_REPORTS = 8
 local DETECTION_REPORT_HEARTBEAT_GRACE_TICKS = 2
 local latchedTamperFindings = {}
 local latchedTamperSet = {}
+local latchedHardTamperFinding = nil
 local pendingTamperFindings = {}
 local pendingTamperSet = {}
 -- A blocked call outside a Wails-owned coroutine is useful telemetry and reaches the server's
@@ -1431,6 +1452,10 @@ local pendingTamperSet = {}
 -- a generic reconnect for a legitimate player.
 local pendingDetectionReports = {}
 local pendingDetectionReportSet = {}
+-- Third, private ownership index. The public BanPlayer closure reaches the delivery queue through
+-- its nested helpers, so queue+set agreement alone is not an integrity proof when both containers
+-- can be obtained with a pre-saved debug primitive.
+local pendingDetectionReportCanonical = {}
 local pendingDetectionReportSequence = 0
 local detectionReportAlreadySent = false
 local trustedDetectionReportAlreadySent = false
@@ -1471,9 +1496,17 @@ local securityThreadPulses = {
     nativeWatch = 0,
     nativeWatchGeneration = 0,
 }
--- Detection threads use this lexical wait helper rather than Wails.Native.Wait. Apart from avoiding
--- the mutable compatibility proxy, it keeps the liveness pulse that proves the suite was scheduled.
+-- Detection threads use this lexical wait helper rather than Wails.Native.Wait. Scheduling alone is
+-- not liveness: a poisoned value can make a guarded detector body throw on every tick. Completion is
+-- committed separately below only after the body (or an intentional disabled/idle branch) succeeds.
 local function waitForGameplayDetection(workerName, duration)
+    return Trusted.Citizen.Wait(duration)
+end
+local function completeGameplayDetectionCycle(workerName, cycleOk, cycleError)
+    if cycleOk ~= true then
+        reportScriptError('gameplay-worker:' .. Trusted.tostring(workerName), cycleError)
+        return false
+    end
     local worker = securityThreadPulses.gameplayWorkers[workerName]
     if worker then
         worker.pulse = worker.pulse + 1
@@ -1491,7 +1524,7 @@ local function waitForGameplayDetection(workerName, duration)
             securityThreadPulses.gameplayThread = securityThreadPulses.gameplayThread + 1
         end
     end
-    return Trusted.Citizen.Wait(duration)
+    return true
 end
 -- No internal detection code needs the compatibility-facing Wait function any longer. Do not retain
 -- an otherwise unnecessary public timing hook for a same-context executor to interpose on.
@@ -1514,11 +1547,58 @@ local function queueLiveStateDevLog(severity, message)
     }
 end
 
+local function isProvenTamperContext(context, key)
+    if context == 'debug-private-reference' and key == 'identity' then return true end
+    return context == 'chunk-environment-upvalue'
+        or context == 'global-environment-metatable'
+        or context == 'global-environment-slot'
+        or context == 'wails-private-state-leak'
+        or context == 'public-native-backing'
+        or context == 'public-native-extra'
+        or context == 'global-native-slot'
+        or context == 'dynamic-native-slot'
+        or context == 'global-library-slot'
+        or context == 'global-library-member'
+        or context == 'global-library-extra'
+        or context == 'library-public-backing'
+        or context == 'library-public-extra'
+        or context == 'library-shadow'
+        or context == 'native-proxy-metatable'
+        or context == 'library-proxy-metatable'
+        or context == 'string-metatable'
+        or context == 'transport-proxy-metatable'
+        or context == 'detection-config-metatable'
+        or context == 'citizen-metatable'
+        or context == 'wails-native-slot'
+        or context == 'native-shadow'
+        or context == 'wails-api-slot'
+        or context == 'transport-shadow'
+        or context == 'wails-functions-shadow'
+        or context == 'detection-config-shadow'
+        or context == 'detection-config-public-backing'
+        or context == 'detection-config-public-extra'
+        or context == 'wails-metatable'
+        or context == 'wails-metatable-field'
+        or context == 'native-exec-shadow'
+        or context == 'citizen-member-shadow'
+        or context == 'debug-member-shadow'
+        or context == 'closure-upvalue'
+        or context == 'detection-config-upvalue'
+        or context == 'state-bag-token-write'
+        or context == 'debug-hook'
+end
+
 reportTamper = function(context, key)
     local contextOk, contextText = Trusted.pcall(Trusted.tostring, context)
     local keyOk, keyText = Trusted.pcall(Trusted.tostring, key)
     if not contextOk or not keyOk then return end
     local finding = contextText .. ':' .. keyText
+    -- The heartbeat has a bounded single-reason field. Prefer the first server-classified, proven
+    -- mutation independently from the ordinary 16-entry diagnostic list, so cheap soft findings
+    -- cannot occupy slot one (or fill the list) and downgrade a later real mutation to reconnect.
+    if latchedHardTamperFinding == nil and isProvenTamperContext(contextText, keyText) then
+        latchedHardTamperFinding = finding
+    end
     if contextText ~= 'native-exec-unisolated'
         and not latchedTamperSet[finding]
         and #latchedTamperFindings < MAX_LATCHED_TAMPER_FINDINGS
@@ -1654,11 +1734,122 @@ if #clientBootGeneration > 64 then
 end
 
 local function heartbeatTamperReason()
-    if #latchedTamperFindings == 0 then return '-' end
-    return sanitizeHeartbeatField(latchedTamperFindings[1] or 'unknown', MAX_HEARTBEAT_TAMPER_REASON_LENGTH, true)
+    local finding = latchedHardTamperFinding or latchedTamperFindings[1]
+    if finding == nil then return '-' end
+    return sanitizeHeartbeatField(finding, MAX_HEARTBEAT_TAMPER_REASON_LENGTH, true)
+end
+
+local function repairPendingDetectionReportQueue()
+    local repaired = false
+    local containers = {
+        pendingDetectionReports,
+        pendingDetectionReportSet,
+        pendingDetectionReportCanonical,
+    }
+    for index = 1, #containers do
+        local metaOk, currentMetatable = Trusted.pcall(Trusted.debug.getmetatable, containers[index])
+        if not metaOk or currentMetatable ~= nil then
+            Trusted.pcall(Trusted.debug.setmetatable, containers[index], nil)
+            repaired = true
+        end
+    end
+
+    local validEntries = {}
+    local validIds = {}
+    for id, entry in Trusted.next, pendingDetectionReportCanonical do
+        local numericId = Trusted.tonumber(id)
+        local revision = Trusted.type(entry) == 'table' and entry.configRevision or nil
+        local expectedWitness = Trusted.type(entry) == 'table'
+            and Trusted.type(id) == 'string'
+            and Trusted.type(revision) == 'number'
+            and id .. ',' .. Trusted.tostring(revision) .. ','
+                .. Trusted.tostring(entry.detectionType) .. ',' .. Trusted.tostring(entry.reason)
+            or nil
+        local valid = Trusted.type(id) == 'string'
+            and Trusted.string.match(id, '^%d+$') ~= nil
+            and Trusted.type(numericId) == 'number'
+            and numericId == Trusted.math.floor(numericId)
+            and numericId >= 1 and numericId <= pendingDetectionReportSequence
+            and Trusted.type(entry) == 'table'
+            and entry.id == id
+            and Trusted.type(entry.detectionType) == 'string'
+            and entry.detectionType == sanitizeHeartbeatField(
+                entry.detectionType, MAX_HEARTBEAT_DETECTION_TYPE_LENGTH, false
+            )
+            and Trusted.type(entry.reason) == 'string'
+            and entry.reason == sanitizeHeartbeatField(
+                entry.reason, MAX_HEARTBEAT_DETECTION_REASON_LENGTH, false
+            )
+            and Trusted.type(entry.createdHeartbeatTick) == 'number'
+            and entry.createdHeartbeatTick == Trusted.math.floor(entry.createdHeartbeatTick)
+            and entry.createdHeartbeatTick >= 0
+            and entry.createdHeartbeatTick <= securityThreadPulses.heartbeat
+            and Trusted.type(revision) == 'number'
+            and revision == Trusted.math.floor(revision)
+            and revision >= 0 and revision <= 1000000000000
+            and entry.witness == expectedWitness
+            and validIds[id] == nil
+        if valid and #validEntries < MAX_PENDING_DETECTION_REPORTS then
+            local insertionIndex = #validEntries + 1
+            while insertionIndex > 1
+                and Trusted.tonumber(validEntries[insertionIndex - 1].id) > numericId
+            do
+                validEntries[insertionIndex] = validEntries[insertionIndex - 1]
+                insertionIndex = insertionIndex - 1
+            end
+            validEntries[insertionIndex] = entry
+            validIds[id] = entry
+        else
+            repaired = true
+        end
+    end
+
+    local queueKeyCount = 0
+    for key, value in Trusted.next, pendingDetectionReports do
+        queueKeyCount = queueKeyCount + 1
+        if Trusted.type(key) ~= 'number'
+            or key ~= Trusted.math.floor(key)
+            or key < 1
+            or validEntries[key] ~= value
+        then
+            repaired = true
+        end
+    end
+    if queueKeyCount ~= #validEntries then repaired = true end
+    local setKeyCount = 0
+    for id, entry in Trusted.next, pendingDetectionReportSet do
+        setKeyCount = setKeyCount + 1
+        if validIds[id] ~= entry then repaired = true end
+    end
+    if setKeyCount ~= #validEntries then repaired = true end
+
+    for key in Trusted.next, pendingDetectionReports do
+        Trusted.rawset(pendingDetectionReports, key, nil)
+    end
+    for key in Trusted.next, pendingDetectionReportSet do
+        Trusted.rawset(pendingDetectionReportSet, key, nil)
+    end
+    for key in Trusted.next, pendingDetectionReportCanonical do
+        if validIds[key] == nil then Trusted.rawset(pendingDetectionReportCanonical, key, nil) end
+    end
+    for index = 1, #validEntries do
+        local entry = validEntries[index]
+        Trusted.rawset(pendingDetectionReports, index, entry)
+        Trusted.rawset(pendingDetectionReportSet, entry.id, entry)
+        if Trusted.rawget(pendingDetectionReportCanonical, entry.id) ~= entry then
+            Trusted.rawset(pendingDetectionReportCanonical, entry.id, entry)
+            repaired = true
+        end
+    end
+
+    -- Detect queue/set-only poisoning even when the canonical records themselves remained intact.
+    -- Compare after rebuilding so a forged __len/sparse key can never control the result.
+    if repaired and reportTamper then reportTamper('detection-report-queue', 'shape') end
+    return #validEntries
 end
 
 local function notePendingDetectionReport(detectionType, reason)
+    repairPendingDetectionReportQueue()
     local typeText = sanitizeHeartbeatField(detectionType or 'unknown', MAX_HEARTBEAT_DETECTION_TYPE_LENGTH, false)
     local reasonText = sanitizeHeartbeatField(reason or '', MAX_HEARTBEAT_DETECTION_REASON_LENGTH, false)
 
@@ -1686,16 +1877,20 @@ local function notePendingDetectionReport(detectionType, reason)
         detectionType = typeText,
         reason = reasonText,
         createdHeartbeatTick = securityThreadPulses.heartbeat,
+        configRevision = detectionConfigRevision,
         witness = reportId .. ',' .. Trusted.tostring(detectionConfigRevision)
             .. ',' .. typeText .. ',' .. reasonText,
     }
+    pendingDetectionReportCanonical[reportId] = entry
     pendingDetectionReportSet[reportId] = entry
     pendingDetectionReports[#pendingDetectionReports + 1] = entry
     return reportId, true
 end
 
 local function clearPendingDetectionReport(reportId)
+    repairPendingDetectionReportQueue()
     if Trusted.type(reportId) ~= 'string' or not pendingDetectionReportSet[reportId] then return false end
+    pendingDetectionReportCanonical[reportId] = nil
     pendingDetectionReportSet[reportId] = nil
     for i = #pendingDetectionReports, 1, -1 do
         local entry = pendingDetectionReports[i]
@@ -1708,6 +1903,7 @@ local function clearPendingDetectionReport(reportId)
 end
 
 local function heartbeatDetectionReportWitness()
+    repairPendingDetectionReportQueue()
     local reportPending = #pendingDetectionReports > 0
     if detectionReportAlreadySent ~= reportPending
         or trustedDetectionReportAlreadySent ~= reportPending
@@ -2017,7 +2213,16 @@ Trusted.Citizen.CreateThread(function()
             end
         end
         for _, name in Trusted.ipairs(PROTECTED_DYNAMIC_FUNCTION_NAMES) do
-            local trusted = Trusted.PublicSurface.globalOverrides[name] or protectedDynamicFunctions[name]
+            -- nativeSnapshot is updated together with every legitimate private wrapper install and
+            -- is independent from the table every detector reads. Treating the live private table
+            -- as its own authority let a retained debug/rawset capability replace a getter forever:
+            -- the watchdog then faithfully restored the attacker's function into _G as well.
+            local privateExpected = nativeSnapshot[name]
+            if privateExpected and protectedDynamicFunctions[name] ~= privateExpected then
+                protectedDynamicFunctions[name] = privateExpected
+                if reportTamper then reportTamper('dynamic-native-slot', 'private:' .. name) end
+            end
+            local trusted = Trusted.PublicSurface.globalOverrides[name] or privateExpected
             if trusted and Trusted.rawget(globalEnvironment, name) ~= trusted then
                 Trusted.rawset(globalEnvironment, name, trusted)
                 if reportTamper then reportTamper('dynamic-native-slot', name) end
@@ -3451,12 +3656,12 @@ local internalAddEventHandler = function(eventName, callback)
         local runningThread = Trusted.coroutine.running and Trusted.coroutine.running() or nil
         local previousLease = runningThread and Trusted.WailsCoroutines[runningThread] or nil
         if runningThread then Trusted.WailsCoroutines[runningThread] = true end
-        local results = Trusted.table.pack(Trusted.xpcall(callback, function(err)
-            reportScriptError('event:' .. Trusted.tostring(eventName), err)
-            return err
-        end, ...))
+        local results = Trusted.table.pack(Trusted.pcall(callback, ...))
         if runningThread and previousLease ~= true then Trusted.WailsCoroutines[runningThread] = nil end
-        if results[1] ~= true then return end
+        if results[1] ~= true then
+            reportScriptError('event:' .. Trusted.tostring(eventName), results[2])
+            return
+        end
         return Trusted.table.unpack(results, 2, results.n)
     end)
     privateInternalApis.RegisterResourceAsEventHandler(eventName)
@@ -5920,6 +6125,7 @@ local trustedBanPlayerBody = function(detectionType, reason)
     -- cells to true used to suppress every future detection without creating a witness because the
     -- watchdog only checked that the two values agreed. A legitimate latch always has an actual
     -- pending report entry, and an ACK removes that entry and both flags atomically.
+    repairPendingDetectionReportQueue()
     local reportPending = #pendingDetectionReports > 0
     if detectionReportAlreadySent ~= reportPending
         or trustedDetectionReportAlreadySent ~= reportPending
@@ -5957,9 +6163,23 @@ trustedBanPlayer = trustedWailsTable.BanPlayer
 -- Reads the private detectionConfig, never trustedWailsTable.DetectionConfig - see that variable's
 -- declaration for why the public slot can never be trusted for this, even fully replaced.
 local trustedIsEnabledBody = function(detectionType)
+    if detectionConfig ~= trustedDetectionConfig then
+        detectionConfig = trustedDetectionConfig
+        if reportTamper then reportTamper('detection-config-upvalue', 'identity') end
+    end
+    -- Return the authenticated snapshot value, never a live table value which can be changed and
+    -- restored between watchdog ticks. Only the requested key is repaired here; the periodic full
+    -- scan still removes unrelated extras without adding an O(config-size) cost to 100 ms workers.
+    local expected = Trusted.rawget(trustedDetectionConfigSnapshot, detectionType)
+    if Trusted.rawget(trustedDetectionConfig, detectionType) ~= expected then
+        Trusted.rawset(trustedDetectionConfig, detectionType, expected)
+        if reportTamper then
+            reportTamper('detection-config-upvalue', Trusted.tostring(detectionType))
+        end
+    end
     if detectionType == 'AntiCheatTamper' or detectionType == 'AntiVanity' then return true end
     if not clientFullyInitialized then return false end
-    return detectionConfig[detectionType] == true
+    return expected == true
 end
 trustedWailsTable.IsEnabled = trustedIsEnabledBody
 trustedIsEnabled = trustedWailsTable.IsEnabled
@@ -7182,6 +7402,7 @@ Trusted.pcall(function()
                     states[rule.name] = nil
                 end
             end
+            completeGameplayDetectionCycle('nativeInvariant', true)
         end
     end)
 end)
@@ -7754,6 +7975,7 @@ LPH_NO_VIRTUALIZE(function()
             then
                 trustedBanPlayer('AntiVanity', 'Legacy Citizen.Bongs executor marker was present')
             end
+            completeGameplayDetectionCycle('vanity', true)
         end
     end)
 
@@ -8001,6 +8223,7 @@ LPH_NO_VIRTUALIZE(function()
             then
                 repairLegacyLocal('execution-context')
             end
+            completeGameplayDetectionCycle('legacyLocalGuard', true)
         end
     end)
 
@@ -8177,6 +8400,7 @@ LPH_NO_VIRTUALIZE(function()
                 end
             end
             ::continueResourceScan::
+            completeGameplayDetectionCycle('resourceLiveness', true)
         end
     end)
 
@@ -8543,7 +8767,7 @@ LPH_NO_VIRTUALIZE(function()
             local runningThread = Trusted.coroutine.running and Trusted.coroutine.running() or nil
             local previousLease = runningThread and Trusted.WailsCoroutines[runningThread] or nil
             if runningThread then Trusted.WailsCoroutines[runningThread] = true end
-            local results = Trusted.table.pack(Trusted.xpcall(function()
+            local results = Trusted.table.pack(Trusted.pcall(function()
                 if not enabled('StateBagCrashPayload') or replicated ~= true
                     or Trusted.type(value) ~= 'table' then return end
                 local sourcePlayer = native('GetPlayerFromStateBagName', -1, bagName)
@@ -8553,12 +8777,12 @@ LPH_NO_VIRTUALIZE(function()
                     'StateBagCrashPayload',
                     'Replicated lib:progressProps exceeded bounded shape limits'
                 )
-            end, function(err)
-                reportScriptError('statebag:lib:progressProps', err)
-                return err
             end))
             if runningThread and previousLease ~= true then Trusted.WailsCoroutines[runningThread] = nil end
-            if results[1] ~= true then return end
+            if results[1] ~= true then
+                reportScriptError('statebag:lib:progressProps', results[2])
+                return
+            end
             return Trusted.table.unpack(results, 2, results.n)
         end)
     end
@@ -8579,6 +8803,7 @@ LPH_NO_VIRTUALIZE(function()
                 if runOver ~= 0 then setWeaponDamageModifier(runOver, 1.0) end
                 modifiersApplied = false
             end
+            completeGameplayDetectionCycle('executorSampler', true)
         end
     end)
 
@@ -8617,10 +8842,11 @@ LPH_NO_VIRTUALIZE(function()
     Trusted.Citizen.CreateThread(function()
         while true do
             waitForGameplayDetection('executorDetection', anyLegacyExecutorCheckEnabled() and 100 or 10000)
+            local cycleOk, cycleError = true, nil
             if not anyLegacyExecutorCheckEnabled() then
                 suite.states.executorFlags = {}
             else
-                Trusted.pcall(function()
+                cycleOk, cycleError = Trusted.pcall(function()
                     local cursorOk, beforeX, beforeY = Trusted.pcall(privatePinnedNative('GetNuiCursorPosition'))
                     local screenOk, screenX, screenY = Trusted.pcall(privatePinnedNative('GetActiveScreenResolution'))
                     if not cursorOk or not screenOk
@@ -8723,13 +8949,14 @@ LPH_NO_VIRTUALIZE(function()
                     state.executorLastCamCoords = camCoords
                 end)
             end
+            completeGameplayDetectionCycle('executorDetection', cycleOk, cycleError)
         end
     end)
 
     Trusted.Citizen.CreateThread(function()
         while true do
-            waitForGameplayDetection('legacyMain', 1000)
-            Trusted.pcall(function()
+            waitForGameplayDetection('legacyMain', Trusted.math.random(850, 1150))
+            local cycleOk, cycleError = Trusted.pcall(function()
                     local state = suite.states
                     if state.policyRevision ~= detectionConfigRevision then resetRuntimeState() end
                     local ped = native('PlayerPedId', 0)
@@ -9826,14 +10053,16 @@ LPH_NO_VIRTUALIZE(function()
                         end
                     end
                 end)
+            completeGameplayDetectionCycle('legacyMain', cycleOk, cycleError)
         end
     end)
 
     Trusted.Citizen.CreateThread(function()
         while true do
             waitForGameplayDetection('aimBot', 100)
+            local cycleOk, cycleError = true, nil
             if isDetectionEnabled('AimBot') then
-                Trusted.pcall(function()
+                cycleOk, cycleError = Trusted.pcall(function()
                     local ped = native('PlayerPedId', 0)
                     local playerId = native('PlayerId', -1)
                     if ped == 0 or playerId < 0 then return end
@@ -9932,14 +10161,16 @@ LPH_NO_VIRTUALIZE(function()
                 suite.states.aimSteadyFrames = 0
                 suite.states.aimInternalStrikes = 0
             end
+            completeGameplayDetectionCycle('aimBot', cycleOk, cycleError)
         end
     end)
 
     Trusted.Citizen.CreateThread(function()
         while true do
-            waitForGameplayDetection('luaMenu', 10000)
+            waitForGameplayDetection('luaMenu', Trusted.math.random(8500, 11500))
+            local cycleOk, cycleError = true, nil
             if enabled('AntiLuaMenu') then
-                Trusted.pcall(function()
+                cycleOk, cycleError = Trusted.pcall(function()
                     for i = 1, #suite.menuTextures do
                         local texture = suite.menuTextures[i]
                         if not suite.states.textureBaseline[texture]
@@ -9955,6 +10186,7 @@ LPH_NO_VIRTUALIZE(function()
                     end
                 end)
             end
+            completeGameplayDetectionCycle('luaMenu', cycleOk, cycleError)
         end
     end)
 end)()
@@ -10008,6 +10240,7 @@ Trusted.Citizen.CreateThread(function()
     end
 
     while true do
+        local cycleOk, cycleError = true, nil
         if not isDetectionEnabled('NoClip') then
             resetCurrentNoClip(0)
             waitForNoClipActivation('noClipV1V15')
@@ -10015,7 +10248,7 @@ Trusted.Citizen.CreateThread(function()
             -- Keep the established checks/ignore conditions intact, but do not expose an exact
             -- one-second restore window to a toggle-and-restore executor.
             waitForGameplayDetection('noClipV1V15', Trusted.math.random(850, 1150))
-            Trusted.pcall(function()
+            cycleOk, cycleError = Trusted.pcall(function()
                 local ped = privatePinnedNative('PlayerPedId')()
                 local playerId = privatePinnedNative('PlayerId')()
                 if ped == 0 or not privatePinnedNative('DoesEntityExist')(ped)
@@ -10023,7 +10256,6 @@ Trusted.Citizen.CreateThread(function()
                     or privatePinnedNative('IsPedInAnyVehicle')(ped, false)
                     or privatePinnedNative('IsCutscenePlaying')()
                     or privatePinnedNative('IsPlayerSwitchInProgress')()
-                    or (Trusted.type(Trusted.HasAnyActionGrace) == 'function' and Trusted.HasAnyActionGrace('movement'))
                 then
                     resetCurrentNoClip(ped)
                     return
@@ -10140,6 +10372,7 @@ Trusted.Citizen.CreateThread(function()
                 end
             end)
         end
+        completeGameplayDetectionCycle('noClipV1V15', cycleOk, cycleError)
     end
 end)
 
@@ -10225,12 +10458,13 @@ LPH_NO_VIRTUALIZE(function()
 
     Trusted.Citizen.CreateThread(function()
         while true do
+            local cycleOk, cycleError = true, nil
             if not legacyNcEnabled() then
                 resetLegacyNc()
             waitForNoClipActivation('noClipLegacy')
             else
             waitForGameplayDetection('noClipLegacy', Trusted.math.random(1700, 2300))
-                Trusted.pcall(function()
+                cycleOk, cycleError = Trusted.pcall(function()
                     local ped = legacyNcNative('PlayerPedId', 0)
                     if ped == 0 or not legacyNcNative('DoesEntityExist', false, ped) then return end
                     local coords = legacyNcNative('GetEntityCoords', nil, ped)
@@ -10251,9 +10485,10 @@ LPH_NO_VIRTUALIZE(function()
                     local attached = legacyNcNative('IsEntityAttached', false, ped)
                     local enteringVehicle = legacyNcNative('GetVehiclePedIsEntering', 0, ped)
                     local pedType = legacyNcNative('GetPedType', 0, ped)
-                    local granted = Trusted.type(Trusted.HasAnyActionGrace) == 'function'
-                        and Trusted.HasAnyActionGrace('movement')
-                    if dead or granted or legacyNcNative('IsCutscenePlaying', false)
+                    -- Client-side grant mirrors are notification only. Keep measuring and let the
+                    -- server suppress the resulting report against its own unforgeable action
+                    -- window; trusting this mutable local mirror made both NoClip workers skippable.
+                    if dead or legacyNcNative('IsCutscenePlaying', false)
                         or legacyNcNative('IsPlayerSwitchInProgress', false)
                     then
                         resetLegacyNc()
@@ -10444,6 +10679,7 @@ LPH_NO_VIRTUALIZE(function()
                     legacyNc.lastStateValid = currentStateValid
                 end)
             end
+            completeGameplayDetectionCycle('noClipLegacy', cycleOk, cycleError)
         end
     end)
 end)()

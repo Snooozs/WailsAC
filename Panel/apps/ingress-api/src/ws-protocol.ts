@@ -3,6 +3,8 @@ import { WebSocket, WebSocketServer } from "ws";
 
 export const INGRESS_WS_MAX_PAYLOAD_BYTES = 3 * 1024 * 1024;
 export const INGRESS_ROUTINE_FRAME_MAX_BYTES = 512 * 1024;
+// Retained temporarily for backend-first rolling compatibility with pre-digest resources. New
+// SHA-256 integrity messages are independently capped at 16 KiB by ingress.js.
 export const INGRESS_INTEGRITY_FRAME_MAX_BYTES = 2 * 1024 * 1024;
 export const INGRESS_EVIDENCE_FRAME_MAX_BYTES = 16 * 1024;
 export const INGRESS_EVIDENCE_UPLOAD_FRAME_MAX_BYTES = 2 * 1024 * 1024;

@@ -889,14 +889,26 @@ export async function handleGetUpdate(license: License, payload: unknown): Promi
   };
 }
 
-const reportIntegrityFileSchema = z.object({
+const reportIntegrityDigestFileSchema = z.object({
   path: z.string().min(1).max(200),
-  content: z.string().max(2_000_000),
+  sha256: z.string().regex(/^[0-9a-f]{64}$/),
 }).strict();
-const reportIntegritySchema = z.object({
+const reportIntegrityDigestSchema = z.object({
+  protocol: z.literal("sha256-v1"),
   version: z.string().min(1).max(64),
-  files: z.array(reportIntegrityFileSchema).min(1).max(10),
+  files: z.array(reportIntegrityDigestFileSchema).min(1).max(10),
 }).strict();
+const reportIntegrityLegacySchema = z.object({
+  version: z.string().min(1).max(64),
+  files: z.array(z.object({
+    path: z.string().min(1).max(200),
+    content: z.string().max(2_000_000),
+  }).strict()).min(1).max(10),
+}).strict();
+const reportIntegritySchema = z.union([
+  reportIntegrityDigestSchema,
+  reportIntegrityLegacySchema,
+]);
 
 const LEGACY_REQUIRED_INTEGRITY_PATHS = [
   "fxmanifest.lua",
@@ -981,13 +993,11 @@ async function unavailableIntegrityReferenceVerdict(
 }
 
 /**
- * Anti-crack: server.lua reports the raw content of a fixed set of security-critical resource
- * files (manifest, server/client core, ingress, and ui.js - which also contains the browser-side
- * secure-transport runtime, see AGENTS.md) at boot; compared here
- * directly against VersionBundle.files, the same signed reference the auto-updater already
- * stores for the latest active bundled version. Missing reference data and known older releases
- * close the protection gate without a false blacklist; only a real byte mismatch (or a fabricated
- * version while a valid reference exists) becomes an anti-crack verdict.
+ * Anti-crack: server.lua reports SHA-256 digests for the fixed security-critical resource set at
+ * boot. Expected digests are derived here from VersionBundle.files, the same immutable signed
+ * reference used by the updater. A temporary legacy raw-content schema keeps backend-first rolling
+ * deployment safe. Missing reference data and known older releases close the protection gate
+ * without a false blacklist; only a real mismatch (or a fabricated version) becomes a verdict.
  */
 export async function handleReportIntegrity(license: License, payload: unknown): Promise<HandlerResult> {
   const parsed = reportIntegritySchema.safeParse(payload);
@@ -1052,7 +1062,11 @@ export async function handleReportIntegrity(license: License, payload: unknown):
   const reportedByPath = new Map<string, string[]>();
   for (const file of parsed.data.files) {
     const entries = reportedByPath.get(file.path) ?? [];
-    entries.push(file.content);
+    entries.push("sha256" in file
+      ? file.sha256
+      : createHash("sha256")
+          .update(file.content, "utf8")
+          .digest("hex"));
     reportedByPath.set(file.path, entries);
   }
 
@@ -1064,8 +1078,10 @@ export async function handleReportIntegrity(license: License, payload: unknown):
       mismatches.push(path);
       continue;
     }
-    const actualBase64 = Buffer.from(reported[0]!, "utf8").toString("base64");
-    if (expectedBase64 !== actualBase64) mismatches.push(path);
+    const expectedSha256 = createHash("sha256")
+      .update(Buffer.from(expectedBase64, "base64"))
+      .digest("hex");
+    if (expectedSha256 !== reported[0]) mismatches.push(path);
   }
 
   // A legitimate resource reports exactly the fixed allow-list above. Unknown paths or duplicate

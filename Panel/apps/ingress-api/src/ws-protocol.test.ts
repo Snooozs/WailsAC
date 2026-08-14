@@ -199,7 +199,7 @@ describe("ingress WebSocket protocol shell", () => {
     });
   });
 
-  it("grants 2 MiB exceptions only to integrity and one-shot evidence", () => {
+  it("keeps the temporary legacy integrity and one-shot evidence frame ceilings isolated", () => {
     const routine = {
       type: "heartbeat" as const,
       payload: {},

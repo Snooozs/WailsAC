@@ -4717,12 +4717,11 @@ local function runExperimentalChecks()
 end
 
 -- ---------------------------------------------------------------------------
--- Resource integrity check (anti-crack). Reads a fixed set of security-critical local files and
--- reports them to the Panel, which compares against the signed release bundle it already has on
--- file for this exact version (VersionBundle) and blacklists the license on any mismatch — e.g. a
--- cracked copy with the auth check cut out of ingress.js. The Panel remains the authority for the
--- verdict; this process nevertheless stays closed until it receives one explicit verdict and
--- permanently latches a customer blacklist so a later successful getBans cannot reopen it.
+-- Resource integrity check (anti-crack). Reads the fixed security-critical resource set, hashes
+-- every exact file through ingress.js's captured Node crypto module, and sends only the bounded
+-- SHA-256 manifest. Complete post-Luraph/js-confuser artifacts exceeded the former 2 MiB frame and
+-- made Lua JSON encoding hitch the server thread. The Panel independently derives expected hashes
+-- from its immutable signed VersionBundle and remains the authority for the verdict.
 -- ---------------------------------------------------------------------------
 local INTEGRITY_CHECK_FILES = {
     'fxmanifest.lua',
@@ -4748,10 +4747,25 @@ local function verifyIntegrity()
             lockProtectionGate('resource integrity input could not be read: ' .. tostring(path), true)
             return false
         end
-        files[#files + 1] = { path = path, content = content }
+        local hashOk, sha256 = trustedPcall(function()
+            return ingress():wailsHashIntegrityContent(content)
+        end)
+        if not hashOk
+            or type(sha256) ~= 'string'
+            or #sha256 ~= 64
+            or not sha256:match('^[0-9a-f]+$')
+        then
+            lockProtectionGate('resource integrity digest could not be computed: ' .. tostring(path), true)
+            return false
+        end
+        files[#files + 1] = { path = path, sha256 = sha256 }
     end
 
-    local encodeOk, payload = pcall(json.encode, { version = WAILS_VERSION, files = files })
+    local encodeOk, payload = pcall(json.encode, {
+        protocol = 'sha256-v1',
+        version = WAILS_VERSION,
+        files = files,
+    })
     if not encodeOk or type(payload) ~= 'string' then
         lockProtectionGate('resource integrity payload could not be encoded', true)
         return false

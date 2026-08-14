@@ -379,7 +379,7 @@ assert.match(browserTransport, /function announceBrowserReady\(attempt = 0\)/);
 assert.match(browserTransport, /if \(attempt >= 240\)/);
 assert.match(browserTransport, /setTimeout\(\(\) => announceBrowserReady\(attempt \+ 1\), 250\)/);
 
-assert.match(manifest, /version\s+['"]0\.2\.27['"]/, "resource version must be 0.2.27");
+assert.match(manifest, /version\s+['"]0\.2\.28['"]/, "resource version must be 0.2.28");
 assert.match(manifest, /stuff\/server\/ingress\.js/);
 assert.doesNotMatch(manifest, /stuff\/server\/transport\.js/);
 assert.doesNotMatch(manifest, /web\/secure-transport\.js/, "secure-transport.js was merged into ui.js and no longer ships as its own file");
@@ -1159,11 +1159,17 @@ const nodeIntegrityReportBlock = blockBetween(
   "registerPrivateExport('wailsReportIntegrity'",
   "registerPrivateExport('wailsGetUpdate'",
 );
+const nodeIntegrityHashBlock = blockBetween(
+  nodeTransport,
+  "registerPrivateExport('wailsHashIntegrityContent'",
+  "registerPrivateExport('wailsReportIntegrity'",
+);
 assert.match(nodeTransport, /const MAX_BUFFERED_PRECOMMIT_PUSHES = 64/);
 assert.match(nodeTransport, /const MAX_BUFFERED_PRECOMMIT_PUSH_BYTES = 2 \* 1024 \* 1024/);
 assert.match(nodeTransport, /const MAX_PENDING_ACKS = 128/);
 assert.match(nodeTransport, /const MAX_OUTBOUND_REQUEST_BYTES = 512 \* 1024/);
-assert.match(nodeTransport, /const MAX_REPORT_INTEGRITY_REQUEST_BYTES = 2 \* 1024 \* 1024/);
+assert.match(nodeTransport, /const MAX_REPORT_INTEGRITY_REQUEST_BYTES = 16 \* 1024/);
+assert.match(nodeTransport, /const MAX_INTEGRITY_FILE_BYTES = 25 \* 1024 \* 1024/);
 assert.match(nodeTransport, /const MAX_EVIDENCE_UPLOAD_REQUEST_BYTES = 2 \* 1024 \* 1024/);
 assert.match(nodeSendBlock, /const targetSocket = socket/);
 assert.match(nodeSendBlock, /MAX_PENDING_ACKS - RESERVED_CRITICAL_ACKS/);
@@ -1187,16 +1193,32 @@ assert.match(
   /Buffer\.byteLength\(payloadJson, 'utf8'\) > MAX_REPORT_INTEGRITY_REQUEST_BYTES/,
 );
 assert.match(nodeIntegrityReportBlock, /invalid_integrity_payload/);
+assert.match(
+  nodeIntegrityHashBlock,
+  /typeof content !== 'string'[\s\S]*Buffer\.byteLength\(content, 'utf8'\) > MAX_INTEGRITY_FILE_BYTES/,
+);
+assert.match(
+  nodeIntegrityHashBlock,
+  /nodeCrypto\.createHash\('sha256'\)\.update\(content, 'utf8'\)\.digest\('hex'\)/,
+);
 
 const currentIntegrityPayload = {
-  version: "0.2.1",
+  protocol: "sha256-v1",
+  version: "0.2.28",
   files: [
-    { path: "fxmanifest.lua", content: manifest },
-    { path: "stuff/server/server.lua", content: server },
-    { path: "stuff/server/ingress.js", content: nodeTransport },
-    { path: "stuff/client/client.lua", content: client },
-    { path: "web/ui.js", content: nui },
-  ],
+    ["fxmanifest.lua", manifest],
+    ["stuff/server/server.lua", server],
+    ["stuff/server/ingress.js", nodeTransport],
+    ["stuff/client/client.lua", client],
+    ["stuff/clientloader/clientloader.lua", read("Wails/stuff/clientloader/clientloader.lua")],
+    ["stuff/shared/shared.lua", sharedLua],
+    ["stuff/shared/shared.js", sharedJs],
+    ["web/ui.html", nuiHtml],
+    ["web/ui.js", nui],
+  ].map(([path, content]) => ({
+    path,
+    sha256: crypto.createHash("sha256").update(content, "utf8").digest("hex"),
+  })),
 };
 const currentIntegrityWireBytes = Buffer.byteLength(JSON.stringify({
   type: "reportIntegrity",
@@ -1204,13 +1226,10 @@ const currentIntegrityWireBytes = Buffer.byteLength(JSON.stringify({
   payload: currentIntegrityPayload,
 }), "utf8");
 assert.ok(
-  currentIntegrityWireBytes > 512 * 1024,
-  "the real integrity payload must exercise its narrow large-frame exception",
+  currentIntegrityWireBytes <= 16 * 1024,
+  "the complete nine-file digest manifest must remain within its 16 KiB transport ceiling",
 );
-assert.ok(
-  currentIntegrityWireBytes <= 2 * 1024 * 1024,
-  "the real integrity payload must remain within the bounded 2 MiB exception",
-);
+assert.equal(currentIntegrityPayload.files.length, 9);
 assert.match(
   nodeSendBlock,
   /pendingById\.set\(requestId, \{ type, socket: targetSocket, resolve, reject, expiresAt \}\)/,
@@ -4429,6 +4448,10 @@ const integrityVerificationBlock = blockBetween(
   "WailsSessionSecurityPrivate.completeBootPreflight = function()",
 );
 assert.match(integrityVerificationBlock, /trustedLoadResourceFile\(resourceName, path\)/);
+assert.match(integrityVerificationBlock, /wailsHashIntegrityContent\(content\)/);
+assert.match(integrityVerificationBlock, /protocol = 'sha256-v1'/);
+assert.match(integrityVerificationBlock, /files\[#files \+ 1\] = \{ path = path, sha256 = sha256 \}/);
+assert.doesNotMatch(integrityVerificationBlock, /files\[#files \+ 1\] = \{ path = path, content = content \}/);
 assert.match(integrityVerificationBlock, /verdict == 'BLACKLISTED'/);
 assert.match(integrityVerificationBlock, /data\.antiCrackEnforced == true/);
 assert.match(
@@ -4483,6 +4506,9 @@ const integrityVerdictVector = `
   local function trustedLoadResourceFile() return "trusted-resource-content" end
   local function ingress()
     return {
+      wailsHashIntegrityContent = function()
+        return string.rep("a", 64)
+      end,
       wailsReportIntegrity = function() end,
     }
   end
@@ -7353,7 +7379,7 @@ function createIngressConnectRuntime() {
        const MAX_DOWNSTREAM_PUSH_BYTES = 128 * 1024;
        const MAX_SOCKET_BUFFERED_BYTES = 2 * 1024 * 1024;
        const MAX_OUTBOUND_REQUEST_BYTES = 512 * 1024;
-       const MAX_REPORT_INTEGRITY_REQUEST_BYTES = 2 * 1024 * 1024;
+       const MAX_REPORT_INTEGRITY_REQUEST_BYTES = 16 * 1024;
        const MAX_EVIDENCE_UPLOAD_REQUEST_BYTES = 2 * 1024 * 1024;
        const MAX_PENDING_ACKS = 128;
       const RESERVED_CRITICAL_ACKS = 24;
@@ -7544,24 +7570,29 @@ await assert.rejects(
   }),
   /outbound_message_too_large/,
 );
-const acceptedLargeIntegrity = integrityLimitHarness.runtime.send("reportIntegrity", {
-  blob: "x".repeat(600 * 1024),
-});
-const acceptedLargeIntegrityFrame = JSON.parse(integrityLimitSocket.sent.at(-1));
-assert.ok(
-  Buffer.byteLength(integrityLimitSocket.sent.at(-1), "utf8") > 512 * 1024,
+await assert.rejects(
+  integrityLimitHarness.runtime.send("reportIntegrity", {
+    blob: "x".repeat(17 * 1024),
+  }),
+  /outbound_message_too_large/,
 );
+const acceptedDigestIntegrity = integrityLimitHarness.runtime.send(
+  "reportIntegrity",
+  currentIntegrityPayload,
+);
+const acceptedDigestIntegrityFrame = JSON.parse(integrityLimitSocket.sent.at(-1));
+assert.ok(Buffer.byteLength(integrityLimitSocket.sent.at(-1), "utf8") <= 16 * 1024);
 integrityLimitSocket.emit("message", {
   data: JSON.stringify({
     type: "reportIntegrity:ack",
-    requestId: acceptedLargeIntegrityFrame.requestId,
+    requestId: acceptedDigestIntegrityFrame.requestId,
     data: { verified: true },
   }),
 });
-await acceptedLargeIntegrity;
+await acceptedDigestIntegrity;
 await assert.rejects(
   integrityLimitHarness.runtime.send("reportIntegrity", {
-    blob: "x".repeat(2 * 1024 * 1024),
+    blob: "x".repeat(17 * 1024),
   }),
   /outbound_message_too_large/,
 );

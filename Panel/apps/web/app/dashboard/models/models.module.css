@@ -1,0 +1,57 @@
+@property --models-border-angle {
+  syntax: "<angle>";
+  initial-value: 0deg;
+  inherits: false;
+}
+
+.searchFrame {
+  isolation: isolate;
+}
+
+.searchFrame::after {
+  position: absolute;
+  z-index: 2;
+  inset: -1px;
+  padding: 1px;
+  pointer-events: none;
+  content: "";
+  opacity: 0;
+  background: conic-gradient(
+    from var(--models-border-angle),
+    transparent 0deg,
+    transparent 326deg,
+    rgb(239 68 68 / 0.08) 334deg,
+    rgb(239 68 68 / 0.65) 343deg,
+    #ff263d 351deg,
+    transparent 360deg
+  );
+  filter: drop-shadow(0 0 3px rgb(239 68 68 / 0.72));
+  transition: opacity 160ms ease;
+  -webkit-mask:
+    linear-gradient(#000 0 0) content-box,
+    linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor;
+  mask-composite: exclude;
+}
+
+.searchFrame:focus-within::after {
+  opacity: 1;
+  animation: models-border-lap 3.2s linear infinite;
+}
+
+.searchInput:focus-visible {
+  border-color: var(--input) !important;
+  box-shadow: none !important;
+}
+
+@keyframes models-border-lap {
+  to {
+    --models-border-angle: 360deg;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .searchFrame:focus-within::after {
+    animation-duration: 8s;
+  }
+}
