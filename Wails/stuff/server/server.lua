@@ -170,6 +170,7 @@ local WailsSessionSecurityPrivate = {
     deadPlayersByAttacker = {},
     installedEntityIntents = {},
     installedServerEventIntents = {},
+    installedClientloaderBootstraps = {},
     autoClientLoaderBootstraps = {},
     connectedAdmissionLicenses = {},
     connectedAdmissionNames = {},
@@ -1345,6 +1346,101 @@ function WailsSessionSecurityPrivate.isAutoClientLoaderResource(invokingResource
         0
     )
     return markerOk and marker == '1'
+end
+
+-- Some resources declare and own a loader themselves. They are not converted to Wails's Auto
+-- Clientloader, but their first request still has to reach that loader's server handler before the
+-- regular Wails session can authenticate ordinary installed events. This marker is written only by
+-- the manifest installer when an already-declared `clientloader` entry was found.
+function WailsSessionSecurityPrivate.isClientloaderBootstrapCompatResource(invokingResource)
+    if not WailsSessionSecurityPrivate.isInstalledIntegrationResource(invokingResource) then return false end
+    local markerOk, marker = trustedPcall(
+        GetResourceMetadata,
+        invokingResource,
+        'wails_clientloader_compat',
+        0
+    )
+    if not markerOk or marker ~= '1' then return false end
+    local countOk, count = trustedPcall(GetNumResourceMetadata, invokingResource, 'clientloader')
+    count = countOk and tonumber(count) or nil
+    return count ~= nil and count == math.floor(count) and count >= 1 and count <= 1024
+end
+
+-- This is deliberately narrower than the old pre-ready allow-all route: it is available only to
+-- an installed resource that already had a manifest-declared loader, lasts ten seconds per
+-- resource/player session, excludes RPC and critical routes, and requires both sides of the
+-- installer inventory plus the normal bounded payload policy.
+function WailsSessionSecurityPrivate.allowClientloaderBootstrapEvent(
+    src,
+    invokingResource,
+    runtimeKind,
+    eventName,
+    payload
+)
+    if type(src) ~= 'number' or src <= 0
+        or runtimeKind ~= 'lua' and runtimeKind ~= 'js'
+        or type(eventName) ~= 'string' or #eventName < 1 or #eventName > 160
+        or eventName:find('[%z\r\n]') ~= nil
+        or not WailsSessionSecurityPrivate.isClientloaderBootstrapCompatResource(invokingResource)
+    then
+        return false
+    end
+    local rpcName = type(payload) == 'table'
+        and WailsSessionSecurityPrivate.normalizeInstalledRpcName(payload.rpcName) or nil
+    if rpcName ~= nil or WailsSessionSecurityPrivate.isCriticalInstalledEventName(eventName) then
+        return false
+    end
+    local resource = WailsSessionSecurityPrivate.sharedInstallerResourceCatalog[invokingResource]
+    if not resource or resource.status ~= 'instrumented'
+        or not WailsSessionSecurityPrivate.installedEventDestinationVerified(
+            invokingResource,
+            runtimeKind,
+            eventName
+        )
+    then
+        return false
+    end
+    local prefix = runtimeKind .. '\0' .. eventName .. '\0'
+    local outgoingVerified = false
+    for callsiteKey in pairs(resource.outgoing) do
+        if callsiteKey:sub(1, #prefix) == prefix then
+            outgoingVerified = true
+            break
+        end
+    end
+    if not outgoingVerified then return false end
+
+    local connectionEpoch = WailsSessionSecurityPrivate.connectionEpochs[src]
+    if connectionEpoch == nil then return false end
+    local state = WailsSessionSecurityPrivate.installedClientloaderBootstraps[src]
+    if not state or state.connectionEpoch ~= connectionEpoch then
+        state = { connectionEpoch = connectionEpoch, resources = {}, resourceCount = 0 }
+        WailsSessionSecurityPrivate.installedClientloaderBootstraps[src] = state
+    end
+    local now = GetGameTimer()
+    local entry = state.resources[invokingResource]
+    if entry and WailsSessionSecurityPrivate.timerReached(now, entry.expiresAt) then
+        state.resources[invokingResource] = nil
+        state.resourceCount = math.max(0, state.resourceCount - 1)
+        return false
+    end
+    if not entry then
+        if state.resourceCount >= 64 then return false end
+        entry = { expiresAt = (now + 10000) % WailsSessionSecurityPrivate.timerModulus, calls = 0 }
+        state.resources[invokingResource] = entry
+        state.resourceCount = state.resourceCount + 1
+    end
+    entry.calls = entry.calls + 1
+    if entry.calls > 64 then return false end
+    local policyAllowed = WailsSessionSecurityPrivate.allowInstalledEventPolicy(
+        src,
+        invokingResource,
+        invokingResource,
+        eventName,
+        nil,
+        payload
+    )
+    return policyAllowed == true
 end
 
 function WailsSessionSecurityPrivate.beginAutoClientLoaderBootstrap(src, invokingResource)
@@ -6034,6 +6130,7 @@ local function sendClientInit(src, rotateToken)
         token = generateToken()
         sessionTokens[src] = token
         WailsSessionSecurityPrivate.installedServerEventIntents[src] = nil
+        WailsSessionSecurityPrivate.installedClientloaderBootstraps[src] = nil
         WailsSessionSecurityPrivate.autoClientLoaderBootstraps[src] = nil
         if previousToken then
             WailsSessionSecurityPrivate.previousTokens[src] = {
@@ -6637,6 +6734,7 @@ AddEventHandler('playerDropped', function()
     end
     WailsSessionSecurityPrivate.installedEntityIntents[src] = nil
     WailsSessionSecurityPrivate.installedServerEventIntents[src] = nil
+    WailsSessionSecurityPrivate.installedClientloaderBootstraps[src] = nil
     WailsSessionSecurityPrivate.autoClientLoaderBootstraps[src] = nil
     WailsSessionSecurityPrivate.isolations[src] = nil
     transportWatch[src] = nil
@@ -10118,6 +10216,17 @@ exports('ConsumeInstalledServerEvent', function(eventName, serverId, runtimeKind
         -- The first exact authenticated intent is the resource-scoped bridge handshake. From this
         -- point onward the temporary bootstrap route is permanently closed for this delivery.
         WailsSessionSecurityPrivate.promoteAutoClientLoaderBootstrap(targetId, invokingResource)
+        return true
+    end
+    if not WailsSessionSecurityPrivate.isInstalledEventProtectionReady(targetId)
+        and WailsSessionSecurityPrivate.allowClientloaderBootstrapEvent(
+            targetId,
+            invokingResource,
+            runtimeKind,
+            eventName,
+            payload
+        )
+    then
         return true
     end
     if WailsSessionSecurityPrivate.allowAutoClientLoaderBootstrapEvent(

@@ -326,14 +326,22 @@ const installedEventConsumer = blockBetween(
   "exports('ConsumeInstalledServerEvent'",
   "-- Server-authoritative short-lived authorization",
 );
-assert.doesNotMatch(installedEventConsumer, /isInstalledEventProtectionReady\(targetId\)[\s\S]*return true/);
+assert.match(
+  installedEventConsumer,
+  /not WailsSessionSecurityPrivate\.isInstalledEventProtectionReady\(targetId\)[\s\S]*allowClientloaderBootstrapEvent\([\s\S]*return true/,
+  "the pre-ready compatibility route must remain limited to manifest-declared clientloaders",
+);
+assert.doesNotMatch(installedEventConsumer, /if not WailsSessionSecurityPrivate\.isInstalledEventProtectionReady\(targetId\) then return true/);
 assert.match(installedEventConsumer, /consumeInstalledServerEventIntent\(/);
 assert.match(installedEventConsumer, /promoteAutoClientLoaderBootstrap\(targetId, invokingResource\)/);
+assert.match(installedEventConsumer, /allowClientloaderBootstrapEvent\(/);
 assert.match(installedEventConsumer, /allowAutoClientLoaderBootstrapEvent\(/);
 assert.ok(
   installedEventConsumer.indexOf("consumeInstalledServerEventIntent(")
+    < installedEventConsumer.indexOf("allowClientloaderBootstrapEvent(")
+    && installedEventConsumer.indexOf("allowClientloaderBootstrapEvent(")
     < installedEventConsumer.indexOf("allowAutoClientLoaderBootstrapEvent("),
-  "an exact intent must win before the bounded bootstrap fallback is considered",
+  "an exact intent must win before either bounded bootstrap fallback is considered",
 );
 const installedIntentRecorder = blockBetween(
   server,
@@ -381,10 +389,11 @@ for (const transitionExport of [
 }
 assert.match(sharedLua, /pendingInstalledServerEventMax = 64/);
 assert.match(sharedLua, /if allowed == true then[\s\S]*originalPcall\(dispatchInstalledServerEvent, record\)/);
-assert.doesNotMatch(sharedLua, /state == 'pending'[^\n]*dispatchInstalledServerEvent/);
+assert.match(sharedLua, /wails_clientloader_compat/);
+assert.match(sharedLua, /if clientloaderBootstrapCompat then[\s\S]*if state == 'pending' then return dispatchInstalledServerEvent\(record\) end/);
 assert.match(sharedJs, /pendingInstalledServerEventMax = 64/);
 assert.match(sharedJs, /if \(authorization === true\) \{[\s\S]*dispatchInstalledServerEvent\(record\)/);
-assert.doesNotMatch(sharedJs, /authorization === "pending"[^\n]*originalTrigger/);
+assert.match(sharedJs, /if \(clientloaderBootstrapCompat\) \{[\s\S]*authorization === "pending"/);
 assert.doesNotMatch(sharedLua, /^\s*Trigger(?:LatentServer|Server)?EventInternal\s*=/m);
 assert.doesNotMatch(sharedJs, /globalThis\[internalName\]\s*=/);
 assert.match(sharedLua, /\['onClientMapStart'\] = true/);

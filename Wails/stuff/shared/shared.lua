@@ -373,6 +373,7 @@ else
     local clientNetworkEvents = {}
     local localEventDispatchActive = {}
     local declaredClientloaderSources = {}
+    local clientloaderBootstrapCompat = false
 
     local function normalizeDeclaredClientSource(value)
         if originalType(value) ~= 'string' or #value < 1 or #value > 512
@@ -403,6 +404,13 @@ else
     if originalType(originalGetNumResourceMetadata) == 'function'
         and originalType(originalGetResourceMetadata) == 'function'
     then
+        local markerOk, marker = originalPcall(
+            originalGetResourceMetadata,
+            currentResourceName,
+            'wails_clientloader_compat',
+            0
+        )
+        clientloaderBootstrapCompat = markerOk and marker == '1'
         local countOk, count = originalPcall(originalGetNumResourceMetadata, currentResourceName, 'clientloader')
         if countOk and originalType(count) == 'number'
             and count == originalMathFloor(count) and count >= 0 and count <= 1024
@@ -720,6 +728,16 @@ else
         -- First release any older calls whose authorization has become available. If the head is
         -- still pending and the queue is full, drop the newest call and preserve FIFO ordering.
         flushPendingInstalledServerEvents(false)
+        -- A resource that declared its own loader cannot start until its first loader request has
+        -- completed. Holding that request behind the Wails session creates an Awaiting-scripts
+        -- dependency cycle. The server accepts this route only for the manifest-marked resource,
+        -- only during its short bootstrap window, and only after catalog/payload policy checks.
+        if clientloaderBootstrapCompat then
+            local allowed, state = authorizeInstalledServerEvent(record.eventName, record.caller, record.args)
+            if allowed == true then return dispatchInstalledServerEvent(record) end
+            if state == 'pending' then return dispatchInstalledServerEvent(record) end
+            return nil
+        end
         if #pendingInstalledServerEvents >= pendingInstalledServerEventMax then return nil end
         record.queuedAt = installedEventNow()
         pendingInstalledServerEvents[#pendingInstalledServerEvents + 1] = record

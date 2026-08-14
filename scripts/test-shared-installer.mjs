@@ -65,7 +65,8 @@ assert.match(sharedLua, /originalCitizenCreateThreadNow\(function\(\)/);
 assert.match(sharedLua, /pendingInstalledServerEventMax = 64/);
 assert.match(sharedLua, /local function queueInstalledServerEvent/);
 assert.match(sharedLua, /if allowed == true then[\s\S]*originalPcall\(dispatchInstalledServerEvent, record\)/);
-assert.doesNotMatch(sharedLua, /state == 'pending'[^\n]*dispatchInstalledServerEvent/);
+assert.match(sharedLua, /wails_clientloader_compat/);
+assert.match(sharedLua, /if clientloaderBootstrapCompat then[\s\S]*if state == 'pending' then return dispatchInstalledServerEvent\(record\) end/);
 assert.match(sharedLua, /declaredClientloaderSources/);
 assert.match(sharedLua, /@@clientloader: /);
 assert.match(ingressJs, /GetNumResourceMetadata\(name, 'clientloader'\)/);
@@ -87,7 +88,8 @@ assert.match(sharedJs, /pendingInstalledServerEventMax = 64/);
 assert.match(sharedJs, /function queueInstalledServerEvent/);
 assert.match(sharedJs, /installedEventElapsed\(now, lastInstalledEventAuthorizerProbeAt\)/);
 assert.match(sharedJs, /if \(authorization === true\) \{[\s\S]*dispatchInstalledServerEvent\(record\)/);
-assert.doesNotMatch(sharedJs, /authorization === "pending"[^\n]*originalTrigger/);
+assert.match(sharedJs, /wails_clientloader_compat/);
+assert.match(sharedJs, /if \(clientloaderBootstrapCompat\) \{[\s\S]*authorization === "pending"/);
 for (const bootstrapEvent of ["hostingSession", "hostedSession", "sessionHostResult", "getMapDirectives", "playerSpawned", "onClientMapStart"]) {
   assert.ok(sharedLua.includes(`['${bootstrapEvent}'] = true`), `${bootstrapEvent} must bypass Lua trigger protection`);
   assert.ok(sharedJs.includes(`"${bootstrapEvent}"`), `${bootstrapEvent} must bypass JS trigger protection`);
@@ -131,6 +133,8 @@ assert.match(serverLua, /currentNetworkId == entry\.entityNetId/);
 assert.match(serverLua, /function WailsSessionSecurityPrivate\.reviveRecentVictims/);
 assert.match(clientLua, /mustSynchronizeState = Trusted\.InstalledPersistentObservationNatives\[nativeName\] == true/);
 assert.match(serverLua, /function WailsSessionSecurityPrivate\.allowAutoClientLoaderBootstrapEvent/);
+assert.match(serverLua, /function WailsSessionSecurityPrivate\.allowClientloaderBootstrapEvent/);
+assert.match(serverLua, /wails_clientloader_compat/);
 assert.match(serverLua, /entry\.phase = 'strict'/);
 assert.match(serverLua, /resource\.outgoing/);
 assert.match(serverLua, /isCriticalInstalledEventName\(eventName\)/);
@@ -415,6 +419,72 @@ const autoBootstrapResults = runLuaVector(`
 `, 8);
 assert.deepEqual(autoBootstrapResults, [1, 1, 0, 0, 1, 0, 0, 0]);
 
+const clientloaderCompatBootstrapStart = serverLua.indexOf(
+  "function WailsSessionSecurityPrivate.isClientloaderBootstrapCompatResource",
+);
+const clientloaderCompatBootstrapEnd = serverLua.indexOf(
+  "function WailsSessionSecurityPrivate.beginAutoClientLoaderBootstrap",
+  clientloaderCompatBootstrapStart,
+);
+assert.ok(clientloaderCompatBootstrapStart >= 0 && clientloaderCompatBootstrapEnd > clientloaderCompatBootstrapStart);
+const clientloaderCompatBootstrapLua = serverLua.slice(
+  clientloaderCompatBootstrapStart,
+  clientloaderCompatBootstrapEnd,
+);
+const clientloaderCompatBootstrapResults = runLuaVector(`
+  local now, destinationVerified = 1000, true
+  WailsSessionSecurityPrivate = {
+    timerModulus = 2147483648,
+    connectionEpochs = { [44] = 7 },
+    installedClientloaderBootstraps = {},
+    sharedInstallerResourceCatalog = {
+      core = {
+        status = 'instrumented',
+        outgoing = { ['lua\\0__clientloader_core\\0loader.lua\\01'] = true },
+      },
+    },
+  }
+  function GetGameTimer() return now end
+  function GetResourceMetadata(resource, key)
+    return resource == 'core' and key == 'wails_clientloader_compat' and '1' or nil
+  end
+  function GetNumResourceMetadata(resource, key)
+    return resource == 'core' and key == 'clientloader' and 1 or 0
+  end
+  trustedPcall = pcall
+  function WailsSessionSecurityPrivate.isInstalledIntegrationResource(resource) return resource == 'core' end
+  function WailsSessionSecurityPrivate.normalizeInstalledRpcName(value)
+    if value == nil or value == '' then return nil end
+    return value
+  end
+  function WailsSessionSecurityPrivate.isCriticalInstalledEventName(_) return false end
+  function WailsSessionSecurityPrivate.installedEventDestinationVerified(_, runtime, eventName)
+    return destinationVerified and runtime == 'lua' and eventName == '__clientloader_core'
+  end
+  function WailsSessionSecurityPrivate.timerReached(current, deadline) return current >= deadline end
+  function WailsSessionSecurityPrivate.allowInstalledEventPolicy(_, _, _, _, _, payload)
+    return type(payload) == 'table' and payload.valid == true
+  end
+  ${clientloaderCompatBootstrapLua}
+  local payload = { valid = true }
+  local first = WailsSessionSecurityPrivate.allowClientloaderBootstrapEvent(
+    44, 'core', 'lua', '__clientloader_core', payload
+  )
+  local rpc = WailsSessionSecurityPrivate.allowClientloaderBootstrapEvent(
+    44, 'core', 'lua', '__clientloader_core', { valid = true, rpcName = 'money:give' }
+  )
+  now = 11001
+  local expired = WailsSessionSecurityPrivate.allowClientloaderBootstrapEvent(
+    44, 'core', 'lua', '__clientloader_core', payload
+  )
+  destinationVerified = false
+  local unknown = WailsSessionSecurityPrivate.allowClientloaderBootstrapEvent(
+    44, 'core', 'lua', '__clientloader_core', payload
+  )
+  return first and 1 or 0, rpc and 1 or 0, expired and 1 or 0, unknown and 1 or 0
+`, 4);
+assert.deepEqual(clientloaderCompatBootstrapResults, [1, 0, 0, 0]);
+
 const luaClientGateResults = runLuaVector(`
   local sent, intents = {}, {}
   local callbacks = {}
@@ -585,6 +655,42 @@ assert.deepEqual(luaPendingSessionResults, [
   "inventory:take:7",
   "inventory:take:7",
 ]);
+
+const luaExistingClientloaderBootstrapResults = runLuaVector(`
+  local sent, bridgeCalls = {}, 0
+  function IsDuplicityVersion() return false end
+  function GetCurrentResourceName() return 'core' end
+  function GetGameTimer() return 1000 end
+  function GetInvokingResource() return nil end
+  function GetNumResourceMetadata(_, key) return key == 'clientloader' and 1 or 0 end
+  function GetResourceMetadata(_, key)
+    if key == 'wails_clientloader_compat' then return '1' end
+    if key == 'clientloader' then return 'scripts/core/client/main.lua' end
+    return nil
+  end
+  function TriggerServerEvent(eventName, value) sent[#sent + 1] = eventName .. ':' .. tostring(value) end
+  exports = { Wails = {} }
+  function exports.Wails:RegisterInstalledEventBridge(runtimeKind)
+    assert(runtimeKind == 'lua')
+    return function()
+      bridgeCalls = bridgeCalls + 1
+      return 'pending'
+    end
+  end
+  function exports.Wails:ObserveInstalledAction() return true end
+  ${sharedLua}
+  local loaderRequest = assert(load(
+    "return function() TriggerServerEvent('__clientloader_core', 7) end",
+    '@core/clientloader/clientloader.lua'
+  ))()
+  loaderRequest()
+  return #sent, sent[1], bridgeCalls
+`, 3);
+assert.deepEqual(luaExistingClientloaderBootstrapResults, [
+  1,
+  "__clientloader_core:7",
+  1,
+], "an existing manifest loader must not wait for Wails before its first bootstrap request");
 
 const luaLateBridgeResults = runLuaVector(`
   local sent, now = {}, 4294967200
@@ -1188,6 +1294,37 @@ assert.equal(clientLocalCallbackCalls, 3, "purely local JS scheduler dispatch mu
 assert.deepEqual(emittedEvents[3], { eventName: "inventory:internal", args: [10] },
   "FiveM's direct JS scheduler primitive must remain untouched");
 
+const legacyLoaderEmittedEvents = [];
+const legacyLoaderClientRuntime = {
+  Date,
+  Error,
+  Map,
+  GetCurrentResourceName: () => "core",
+  GetGameTimer: () => 1000,
+  GetInvokingResource: () => null,
+  GetResourceMetadata: (_resource, key) => key === "wails_clientloader_compat" ? "1" : null,
+  IsDuplicityVersion: () => false,
+  TriggerServerEventInternal(eventName, ...args) { legacyLoaderEmittedEvents.push({ eventName, args }); },
+  emitNet(eventName, ...args) {
+    return legacyLoaderClientRuntime.TriggerServerEventInternal(eventName, ...args);
+  },
+  exports: {
+    Wails: {
+      RegisterInstalledEventBridge() { return () => "pending"; },
+    },
+  },
+  source: 0,
+};
+legacyLoaderClientRuntime.globalThis = legacyLoaderClientRuntime;
+const legacyLoaderClientContext = vm.createContext(legacyLoaderClientRuntime);
+vm.runInContext(sharedJs, legacyLoaderClientContext, { filename: sharedJsPath, timeout: 5000 });
+vm.runInContext("emitNet('__clientloader_core', 9)", legacyLoaderClientContext, {
+  filename: "@core/clientloader/clientloader.js",
+  timeout: 5000,
+});
+assert.deepEqual(legacyLoaderEmittedEvents, [{ eventName: "__clientloader_core", args: [9] }],
+  "a manifest-marked existing JS loader must not wait for a later Wails session");
+
 const pendingEmittedEvents = [];
 const pendingFlushTimers = [];
 let pendingBridgeReady = false;
@@ -1508,11 +1645,18 @@ const installedEventConsumerEnd = serverLua.indexOf(
   installedEventConsumerStart,
 );
 const installedEventConsumer = serverLua.slice(installedEventConsumerStart, installedEventConsumerEnd);
-assert.doesNotMatch(installedEventConsumer, /isInstalledEventProtectionReady\(targetId\)[\s\S]*return true/);
+assert.match(
+  installedEventConsumer,
+  /not WailsSessionSecurityPrivate\.isInstalledEventProtectionReady\(targetId\)[\s\S]*allowClientloaderBootstrapEvent\([\s\S]*return true/,
+  "the only pre-ready route must be the bounded manifest-declared clientloader compatibility path",
+);
+assert.doesNotMatch(installedEventConsumer, /if not WailsSessionSecurityPrivate\.isInstalledEventProtectionReady\(targetId\) then return true/);
 assert.ok(
   installedEventConsumer.indexOf("consumeInstalledServerEventIntent(")
+    < installedEventConsumer.indexOf("allowClientloaderBootstrapEvent(")
+    && installedEventConsumer.indexOf("allowClientloaderBootstrapEvent(")
     < installedEventConsumer.indexOf("allowAutoClientLoaderBootstrapEvent("),
-  "a session-bound intent must be consumed before the bounded AutoClientLoader fallback",
+  "an authenticated intent must precede both bounded bootstrap compatibility fallbacks",
 );
 assert.match(installedEventConsumer, /return false\s*\nend\)/);
 assert.match(serverLua, /installedRpcDestinationVerified/);
@@ -1843,6 +1987,7 @@ try {
   assert.equal(genericInstall.clientLoader.installed, 1);
   const genericInstalledManifest = fs.readFileSync(path.join(genericPath, "fxmanifest.lua"), "utf8");
   assert.match(genericInstalledManifest, /wails_auto_clientloader '1'/);
+  assert.doesNotMatch(genericInstalledManifest, /wails_clientloader_compat/);
   assert.match(genericInstalledManifest, /client_script '@Wails\/stuff\/clientloader\/clientloader\.lua'/);
   assert.match(genericInstalledManifest, /clientloader \{[\s\S]*'client\/a\.lua'[\s\S]*'client\/b\.lua'/);
   assert.match(genericInstalledManifest, /client_scripts \{[\s\S]*'client\.js'/);
@@ -1879,6 +2024,7 @@ try {
   assert.match(coreManifest, /clientloader \{/);
   assert.doesNotMatch(coreManifest, /wails_auto_clientloader|@Wails\/stuff\/clientloader/);
   assert.match(coreManifest, /@Wails\/stuff\/shared\/shared\.lua/);
+  assert.match(coreManifest, /wails_clientloader_compat '1'/);
   assert.ok(!fs.existsSync(path.join(corePath, ".wails-clientloader-state.json")));
   for (const entry of ["scripts/client/main.lua", "frontend/index.html", "frontend/ui.js"]) {
     assert.ok(coreManifest.includes(`'${entry}'`), `existing Core loader entry ${entry} must be preserved`);

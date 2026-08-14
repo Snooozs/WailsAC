@@ -10,6 +10,7 @@ const CLIENTLOADER_BLOCK_START = "-- Wails auto clientloader (managed)";
 const CLIENTLOADER_BLOCK_END = "-- /Wails auto clientloader";
 const CLIENTLOADER_MARKER = "1";
 const CLIENTLOADER_PATH = "@Wails/stuff/clientloader/clientloader.lua";
+const CLIENTLOADER_COMPAT_MARKER = "1";
 const CLIENTLOADER_STATE_FILE = ".wails-clientloader-state.json";
 const CLIENTLOADER_STATE_VERSION = 1;
 // txAdmin's monitor resource is part of the FXServer artifact, starts before ordinary resources,
@@ -271,19 +272,21 @@ function removeManagedManifestEntries(source) {
   const managedPath = /@Wails\/stuff\/(?:shared\/shared\.(?:lua|js)|include\.lua|wails\.(?:lua|js)|client\/include\.lua|server\/include\.lua)/i;
   cleaned = cleaned
     .split(/\r?\n/)
-    .filter((line) => !managedPath.test(line) && !/^\s*wails_shared_integration\s+['"][^'"]*['"]\s*,?\s*$/i.test(line))
+    .filter((line) => !managedPath.test(line)
+      && !/^\s*wails_(?:shared_integration|clientloader_compat)\s+['"][^'"]*['"]\s*,?\s*$/i.test(line))
     .join(newline);
   cleaned = cleaned.replace(new RegExp(`${newline}{3,}`, "g"), `${newline}${newline}`);
   return { content: cleaned.replace(/^\s*(?:\r?\n)+/, ""), newline };
 }
 
-function buildManagedManifest(source, needsLua, needsJs) {
+function buildManagedManifest(source, needsLua, needsJs, needsClientloaderCompat) {
   const { content, newline } = removeManagedManifestEntries(source);
   if (!needsLua && !needsJs) return content;
   const lines = [
     MANAGED_BLOCK_START,
     `wails_shared_integration '${INSTALL_MARKER}'`,
   ];
+  if (needsClientloaderCompat) lines.push(`wails_clientloader_compat '${CLIENTLOADER_COMPAT_MARKER}'`);
   if (needsLua) lines.push(`shared_script '${SHARED_LUA_PATH}'`);
   if (needsJs) lines.push(`shared_script '${SHARED_JS_PATH}'`);
   lines.push(MANAGED_BLOCK_END, "");
@@ -712,12 +715,12 @@ async function runInstaller(input) {
       const wantsAutoClientLoader = autoClientLoaderEnabled
         && !ignoredResource
         && !AUTO_CLIENTLOADER_IGNORED_RESOURCES.has(normalizedName);
+      const existingClientLoader = scanStaticManifestDeclarations(baseManifest, new Set(["clientloader"]));
+      const hasExistingClientLoader = existingClientLoader.dynamic
+        || existingClientLoader.declarations.length > 0;
       let transformedManifest = baseManifest;
       let autoClientLoaderManaged = false;
       if (wantsAutoClientLoader) {
-        const existingClientLoader = scanStaticManifestDeclarations(baseManifest, new Set(["clientloader"]));
-        const hasExistingClientLoader = existingClientLoader.dynamic
-          || existingClientLoader.declarations.length > 0;
         let transformation;
         if (hasExistingClientLoader) {
           // A loader is part of the target resource's own bootstrap and trust model. Replacing even
@@ -741,7 +744,15 @@ async function runInstaller(input) {
           summary.clientLoader.skipped += 1;
         }
       }
-      const next = buildManagedManifest(transformedManifest, needsLua, needsJs);
+      // A resource that already owns a clientloader has an order-sensitive bootstrap of its own.
+      // Keep the Wails hooks, but mark this narrow compatibility case so the runtime can pass only
+      // its catalogued, non-sensitive initial loader requests before the Wails session exists.
+      const next = buildManagedManifest(
+        transformedManifest,
+        needsLua,
+        needsJs,
+        !uninstall && !ignoredResource && hasExistingClientLoader,
+      );
       const nextHash = sha256Text(nodeCrypto, next);
       if (autoClientLoaderManaged) {
         const nextState = {
@@ -851,6 +862,7 @@ function installRuntimeHooks() {
   const trustedError = Error;
   const trustedDateNow = Date.now.bind(Date);
   const originalGetGameTimer = globalThis.GetGameTimer;
+  const originalGetResourceMetadata = globalThis.GetResourceMetadata;
   const originalSetTimeout = globalThis.setTimeout;
   const lastObservation = new Map();
   const currentResourceName = typeof GetCurrentResourceName === "function" ? GetCurrentResourceName() : "";
@@ -1178,6 +1190,11 @@ function isIgnoredEvent(eventName) {
   } else {
     const clientNetworkEvents = new Set();
     const localEventDispatchActive = new Set();
+    let clientloaderBootstrapCompat = false;
+    try {
+      clientloaderBootstrapCompat = typeof originalGetResourceMetadata === "function"
+        && originalGetResourceMetadata(currentResourceName, "wails_clientloader_compat", 0) === "1";
+    } catch (_) {}
 
     function managedCallerInfo() {
       if (!currentResourceName) return null;
@@ -1400,6 +1417,16 @@ function isIgnoredEvent(eventName) {
       // Release authorized older calls first. A full queue drops only the newest call, retaining
       // bounded memory and the order of every already-captured startup event.
       flushPendingInstalledServerEvents(false);
+      // An existing resource loader has to receive its own first, catalogued bootstrap reply
+      // before the protected Wails session can exist. The server allows this marker-bound route
+      // only inside its short bootstrap window and still validates the event/payload catalog.
+      if (clientloaderBootstrapCompat) {
+        const authorization = authorizeInstalledServerEvent(record.eventName, record.args, record.caller);
+        if (authorization === true || authorization === "pending") {
+          return dispatchInstalledServerEvent(record);
+        }
+        return undefined;
+      }
       if (pendingInstalledServerEvents.length >= pendingInstalledServerEventMax) return undefined;
       record.queuedAt = installedEventNow();
       pendingInstalledServerEvents.push(record);
