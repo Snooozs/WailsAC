@@ -45,6 +45,11 @@ assert.match(sharedLua, /CheckInstalledConvarAccess/);
 assert.match(sharedLua, /CheckInstalledConvarAccess\(varName, 'lua'\)/);
 assert.match(sharedLua, /CheckInstalledHttpRequest/);
 assert.match(sharedLua, /WailsIsAlive/);
+assert.match(sharedLua, /originalType\(originalCreateThread\) == 'function'/);
+assert.match(sharedLua, /originalType\(originalWait\) == 'function'/);
+assert.match(sharedLua, /originalCreateThread\(function\(\)[\s\S]*originalWait\(1000\)/);
+assert.doesNotMatch(sharedLua, /^\s*(?:CreateThread|Wait)\s*\(/m,
+  "the installed Lua heartbeat must not return to mutable scheduler globals");
 assert.match(sharedLua, /local function observationDetailKey/);
 assert.match(sharedLua, /previous\.detail == detailKey/);
 assert.match(sharedLua, /RegisterInstalledEventBridge/);

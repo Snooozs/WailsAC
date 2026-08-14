@@ -3529,6 +3529,7 @@ local trustedSessionState = {
     installedAllowedWeapons = {},
     installedAllowedTextures = {},
     expectedResources = {},
+    resourceHeartbeats = {},
     resourceCatalogReady = false,
     resourceCatalogGraceUntil = 0,
     installedEventBridges = {},
@@ -5388,6 +5389,7 @@ internalAddEventHandler(AUTHORITATIVE_CLIENT_EVENTS.resourceCatalogUpdate, funct
         expected[name] = true
     end
     trustedSessionState.expectedResources = expected
+    trustedSessionState.resourceHeartbeats = {}
     trustedSessionState.resourceCatalogReady = true
     trustedSessionState.resourceCatalogGraceUntil = (privatePinnedNative('GetGameTimer')() + 30000) % 4294967296
 end)
@@ -5786,6 +5788,7 @@ internalAddEventHandler('wails:init', function(
         trustedSessionState.installedAllowedWeapons = {}
         trustedSessionState.installedAllowedTextures = {}
         trustedSessionState.expectedResources = {}
+        trustedSessionState.resourceHeartbeats = {}
         trustedSessionState.resourceCatalogReady = false
         trustedSessionState.resourceCatalogGraceUntil = 0
         trustedSessionState.installedEventBridgeBuckets = {}
@@ -8036,6 +8039,7 @@ LPH_NO_VIRTUALIZE(function()
         if Trusted.type(resourceName) ~= 'string' then return end
         resetStrike('resource-stop:' .. resourceName)
         resetStrike('resource-heartbeat:' .. resourceName)
+        trustedSessionState.resourceHeartbeats[resourceName] = nil
         local now = native('GetGameTimer', 0)
         local graceRemaining = (trustedSessionState.resourceCatalogGraceUntil - now) % 4294967296
         local catalogGrace = graceRemaining > 0 and graceRemaining < 2147483648
@@ -8058,6 +8062,7 @@ LPH_NO_VIRTUALIZE(function()
 
     internalAddEventHandler('onClientResourceStop', function(resourceName)
         if Trusted.type(resourceName) ~= 'string' then return end
+        trustedSessionState.resourceHeartbeats[resourceName] = nil
         if resourceName == native('GetCurrentResourceName', 'Wails') then
             local state = suite.states
             if state.pickupSuppressionApplied and Trusted.type(state.pickupHashes) == 'table' then
@@ -8135,16 +8140,36 @@ LPH_NO_VIRTUALIZE(function()
                                 heartbeat = alive.heartbeat or alive[2]
                                 alive = alive.alive ~= nil and alive.alive or alive[1]
                             end
-                            if not callOk or not alive or Trusted.type(heartbeat) ~= 'number'
-                                or (now - heartbeat) % 4294967296 > 5000
-                            then
+                            local heartbeatFresh = callOk and alive == true
+                                and Trusted.type(heartbeat) == 'number'
+                                and heartbeat == heartbeat
+                                and heartbeat >= 0 and heartbeat <= 4294967295
+                                and heartbeat == Trusted.math.floor(heartbeat)
+                                and (now - heartbeat) % 4294967296 <= 5000
+                            local heartbeatState = trustedSessionState.resourceHeartbeats[resourceName]
+                            if Trusted.type(heartbeatState) ~= 'table' then
+                                heartbeatState = { armed = false, last = nil }
+                                trustedSessionState.resourceHeartbeats[resourceName] = heartbeatState
+                            end
+                            if heartbeatFresh then
+                                -- Compatibility is proven only after the installed runtime has
+                                -- advanced its heartbeat between two independent scans. A resource
+                                -- which keeps its own clientloader may expose no compatible liveness
+                                -- worker at all; that must not be mistaken for a stopped resource.
+                                if heartbeatState.last ~= nil and heartbeatState.last ~= heartbeat then
+                                    heartbeatState.armed = true
+                                end
+                                heartbeatState.last = heartbeat
+                                resetStrike('resource-heartbeat:' .. resourceName)
+                            elseif heartbeatState.armed then
                                 confirm(
                                     'AntiResourceStop', 'resource-heartbeat:' .. resourceName, 2, 15000,
                                     'Installed client resource heartbeat stopped: ' .. resourceName, 'resource'
                                 )
                                 break
+                            else
+                                resetStrike('resource-heartbeat:' .. resourceName)
                             end
-                            resetStrike('resource-heartbeat:' .. resourceName)
                         end
                         checked = checked + 1
                         if checked % 5 == 0 then Trusted.Citizen.Wait(10) end

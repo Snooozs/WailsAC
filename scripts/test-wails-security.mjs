@@ -5680,7 +5680,75 @@ assert.ok(
 );
 assert.match(resourceLivenessBlock, /'resource-stop:' \.\. resourceName, 2, 15000/);
 assert.match(resourceLivenessBlock, /'resource-heartbeat:' \.\. resourceName, 2, 15000/);
+assert.match(resourceLivenessBlock, /local heartbeatFresh = callOk and alive == true/);
+assert.match(resourceLivenessBlock, /heartbeat == heartbeat/);
+assert.match(resourceLivenessBlock, /heartbeat == Trusted\.math\.floor\(heartbeat\)/);
+assert.match(resourceLivenessBlock, /heartbeat >= 0 and heartbeat <= 4294967295/);
+assert.match(resourceLivenessBlock, /if heartbeatState\.last ~= nil and heartbeatState\.last ~= heartbeat then\s*heartbeatState\.armed = true/);
+assert.match(resourceLivenessBlock, /elseif heartbeatState\.armed then\s*confirm\(/);
+assert.match(resourceLivenessBlock, /else\s*resetStrike\('resource-heartbeat:' \.\. resourceName\)/,
+  "a resource whose heartbeat compatibility was never proven must not be banned as stopped");
+assert.match(client, /expectedResources = \{\},\s*resourceHeartbeats = \{\}/);
+assert.match(client, /trustedSessionState\.expectedResources = expected\s*trustedSessionState\.resourceHeartbeats = \{\}/);
+assert.match(legacyClientDetectionSuite, /onClientResourceStart[\s\S]*trustedSessionState\.resourceHeartbeats\[resourceName\] = nil/);
+assert.match(legacyClientDetectionSuite, /onClientResourceStop[\s\S]*trustedSessionState\.resourceHeartbeats\[resourceName\] = nil/);
 assert.doesNotMatch(resourceLivenessBlock, /report\('AntiResourceStop', 'Installed client resource stopped/);
+
+// Execute the production heartbeat state transition itself. A resource-owned loader which never
+// exposes a compatible heartbeat must remain unarmed, while a heartbeat that demonstrably advanced
+// twice must still become enforceable and produce strikes when it later stops.
+const resourceHeartbeatEvaluation = blockBetween(
+  resourceLivenessBlock,
+  "local heartbeatFresh = callOk and alive == true",
+  "\n                        end\n                        checked = checked + 1",
+);
+const resourceHeartbeatVm = lauxlib.luaL_newstate();
+lualib.luaL_openlibs(resourceHeartbeatVm);
+const resourceHeartbeatVector = `
+  local Trusted = { type = type, math = { floor = math.floor } }
+  local trustedSessionState = { resourceHeartbeats = {} }
+  local resourceName = 'core'
+  local confirms = 0
+  local resets = 0
+  local function confirm() confirms = confirms + 1 end
+  local function resetStrike() resets = resets + 1 end
+  local function sample(now, callOk, alive, heartbeat)
+    for _ = 1, 1 do
+      ${resourceHeartbeatEvaluation}
+    end
+  end
+
+  sample(40000, false, nil, nil)
+  sample(50000, false, nil, nil)
+  assert(confirms == 0)
+  assert(trustedSessionState.resourceHeartbeats.core.armed == false)
+
+  sample(60000, true, true, 59000)
+  assert(trustedSessionState.resourceHeartbeats.core.armed == false)
+  sample(70000, true, true, 69000)
+  assert(trustedSessionState.resourceHeartbeats.core.armed == true)
+
+  sample(80000, false, nil, nil)
+  sample(90000, true, true, math.huge)
+  assert(confirms == 2)
+`;
+const resourceHeartbeatLoadStatus = lauxlib.luaL_loadstring(
+  resourceHeartbeatVm,
+  to_luastring(resourceHeartbeatVector),
+);
+const resourceHeartbeatLoadError = resourceHeartbeatLoadStatus === lua.LUA_OK
+  ? ""
+  : to_jsstring(lua.lua_tostring(resourceHeartbeatVm, -1));
+assert.equal(resourceHeartbeatLoadStatus, lua.LUA_OK,
+  `resource heartbeat compatibility vector must compile: ${resourceHeartbeatLoadError}`);
+const resourceHeartbeatRunStatus = lua.lua_pcall(resourceHeartbeatVm, 0, 0, 0);
+const resourceHeartbeatRunError = resourceHeartbeatRunStatus === lua.LUA_OK
+  ? ""
+  : to_jsstring(lua.lua_tostring(resourceHeartbeatVm, -1));
+assert.equal(resourceHeartbeatRunStatus, lua.LUA_OK,
+  `resource heartbeat compatibility vector failed: ${resourceHeartbeatRunError}`);
+lua.lua_close(resourceHeartbeatVm);
+
 const coordinateInvariant = blockBetween(
   client,
   "name = 'coordinate-delta-sequence'",

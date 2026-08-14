@@ -1034,10 +1034,10 @@ if not isServer then
             return true, wailsAliveHeartbeat
         end)
     end)
-    if originalType(CreateThread) == 'function' and originalType(Wait) == 'function' then
-        CreateThread(function()
+    if originalType(originalCreateThread) == 'function' and originalType(originalWait) == 'function' then
+        originalCreateThread(function()
             while true do
-                Wait(1000)
+                originalWait(1000)
                 wailsAliveHeartbeat = originalType(originalGetGameTimer) == 'function'
                     and originalGetGameTimer() or 0
             end
