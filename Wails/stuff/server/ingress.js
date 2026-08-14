@@ -37,7 +37,15 @@ const AUTH_CAPABILITIES = Object.freeze([
     'signed-update-only-v1',
     'evidence-one-shot-v1'
 ]);
-const INSTALLATION_PRIVATE_KEY_KVP = 'wails:ingress-installation-private-key-v1';
+const LEGACY_INSTALLATION_PRIVATE_KEY_KVP = 'wails:ingress-installation-private-key-v1';
+const INSTALLATION_IDENTITY_KVP = Object.freeze({
+    current: 'wails:ingress-installation-identity-current-v2',
+    candidate: 'wails:ingress-installation-identity-candidate-v2'
+});
+const INSTALLATION_IDENTITY_STORAGE_VERSION = 2;
+const INSTALLATION_IDENTITY_SHARE_ID_PATTERN = /^[a-f0-9]{32}$/;
+const INSTALLATION_IDENTITY_MAX_RECORD_BYTES = 2048;
+const INSTALLATION_IDENTITY_MAX_PRIVATE_DER_BYTES = 128;
 
 let socket = null;
 let sessionInfo = null;
@@ -1347,6 +1355,449 @@ function postAuthJson(pathname, bodyValue) {
 }
 
 let installationIdentity = null;
+let installationIdentityStorageRoot = null;
+
+function installationStorageError(message) {
+    return codedAuthError('installation_identity_storage_invalid', message);
+}
+
+function installationIdentityDescriptor(slot) {
+    if (slot !== 'current' && slot !== 'candidate') {
+        throw installationStorageError('installation identity slot is invalid');
+    }
+    return { slot, kvp: INSTALLATION_IDENTITY_KVP[slot] };
+}
+
+function installationIdentityDirectory() {
+    if (installationIdentityStorageRoot) return installationIdentityStorageRoot;
+    if (currentResourceName !== 'Wails' || typeof global.GetResourcePath !== 'function') {
+        throw installationStorageError('installation identity resource path is unavailable');
+    }
+    const resourcePath = global.GetResourcePath(currentResourceName);
+    if (typeof resourcePath !== 'string' || resourcePath.length < 1 || resourcePath.length > 2048) {
+        throw installationStorageError('installation identity resource path is invalid');
+    }
+    try {
+        const resourceRoot = nodeFs.realpathSync(resourcePath);
+        const storageRoot = nodePath.resolve(
+            resourceRoot,
+            'stuff',
+            'server',
+            '.installation-identity'
+        );
+        const relative = nodePath.relative(resourceRoot, storageRoot);
+        if (!relative || relative.startsWith('..') || nodePath.isAbsolute(relative)) {
+            throw new Error('installation identity path escaped resource root');
+        }
+        nodeFs.mkdirSync(storageRoot, { recursive: true, mode: 0o700 });
+        const stat = nodeFs.lstatSync(storageRoot);
+        if (!stat.isDirectory() || stat.isSymbolicLink()) {
+            throw new Error('installation identity path is not a real directory');
+        }
+        const realStorageRoot = nodeFs.realpathSync(storageRoot);
+        const realRelative = nodePath.relative(resourceRoot, realStorageRoot);
+        if (!realRelative || realRelative.startsWith('..') || nodePath.isAbsolute(realRelative)) {
+            throw new Error('installation identity directory escaped resource root');
+        }
+        if (process.platform !== 'win32') {
+            nodeFs.chmodSync(realStorageRoot, 0o700);
+            if ((nodeFs.statSync(realStorageRoot).mode & 0o077) !== 0) {
+                throw new Error('installation identity directory permissions are too broad');
+            }
+        }
+        fsyncDirectory(nodePath.dirname(realStorageRoot));
+        fsyncDirectory(realStorageRoot);
+        installationIdentityStorageRoot = realStorageRoot;
+        return installationIdentityStorageRoot;
+    } catch (_) {
+        throw installationStorageError('installation identity secure directory could not be prepared');
+    }
+}
+
+function installationIdentitySharePath(slot, shareId) {
+    installationIdentityDescriptor(slot);
+    if (typeof shareId !== 'string' || !INSTALLATION_IDENTITY_SHARE_ID_PATTERN.test(shareId)) {
+        throw installationStorageError('installation identity share id is invalid');
+    }
+    const root = installationIdentityDirectory();
+    const filePath = nodePath.resolve(root, `${slot}-${shareId}.json`);
+    const relative = nodePath.relative(root, filePath);
+    if (!relative || relative.startsWith('..') || nodePath.isAbsolute(relative)) {
+        throw installationStorageError('installation identity share path is invalid');
+    }
+    return filePath;
+}
+
+function requireInstallationKvp() {
+    if (typeof global.SetResourceKvp !== 'function'
+        || typeof global.GetResourceKvpString !== 'function') {
+        throw installationStorageError('FXServer resource KVP is unavailable');
+    }
+}
+
+function readInstallationKvp(key) {
+    requireInstallationKvp();
+    const value = global.GetResourceKvpString(key);
+    return value === null || value === undefined || value === '' ? null : value;
+}
+
+function writeInstallationKvp(key, value) {
+    requireInstallationKvp();
+    if (typeof value !== 'string'
+        || value.length < 1
+        || Buffer.byteLength(value, 'utf8') > INSTALLATION_IDENTITY_MAX_RECORD_BYTES) {
+        throw installationStorageError('installation identity KVP payload is invalid');
+    }
+    global.SetResourceKvp(key, value);
+    if (global.GetResourceKvpString(key) !== value) {
+        throw installationStorageError('installation identity KVP readback failed');
+    }
+}
+
+function deleteInstallationKvp(key, overwriteFirst = false) {
+    requireInstallationKvp();
+    if (overwriteFirst && readInstallationKvp(key) !== null) {
+        const overwrite = nodeCrypto.randomBytes(128).toString('base64');
+        global.SetResourceKvp(key, overwrite);
+        if (global.GetResourceKvpString(key) !== overwrite) {
+            throw installationStorageError('legacy installation identity overwrite failed');
+        }
+    }
+    if (typeof global.DeleteResourceKvp === 'function') global.DeleteResourceKvp(key);
+    else global.SetResourceKvp(key, '');
+    if (readInstallationKvp(key) !== null) {
+        throw installationStorageError('installation identity KVP deletion failed');
+    }
+}
+
+function parseInstallationJson(value, label) {
+    if (typeof value !== 'string'
+        || value.length < 2
+        || Buffer.byteLength(value, 'utf8') > INSTALLATION_IDENTITY_MAX_RECORD_BYTES) {
+        throw installationStorageError(`${label} is malformed`);
+    }
+    try {
+        const parsed = JSON.parse(value);
+        if (!isPlainObject(parsed)) throw new Error('not an object');
+        return parsed;
+    } catch (_) {
+        throw installationStorageError(`${label} is malformed`);
+    }
+}
+
+function installationIdentityAad(slot, shareId) {
+    return Buffer.from(
+        `wails-installation-identity-v2\0${slot}\0${shareId}`,
+        'utf8'
+    );
+}
+
+function deriveInstallationWrappingKey(kvpShare, fileShare, salt, slot, shareId) {
+    const inputKeyMaterial = Buffer.concat([kvpShare, fileShare]);
+    try {
+        return Buffer.from(nodeCrypto.hkdfSync(
+            'sha256',
+            inputKeyMaterial,
+            salt,
+            installationIdentityAad(slot, shareId),
+            32
+        ));
+    } finally {
+        inputKeyMaterial.fill(0);
+    }
+}
+
+function sealInstallationPrivateKey(privateKey, slot, shareId) {
+    installationIdentityDescriptor(slot);
+    if (typeof shareId !== 'string' || !INSTALLATION_IDENTITY_SHARE_ID_PATTERN.test(shareId)) {
+        throw installationStorageError('installation identity share id is invalid');
+    }
+    buildInstallationIdentity(privateKey);
+    let privateDer = null;
+    let wrappingKey = null;
+    const kvpShare = nodeCrypto.randomBytes(32);
+    const fileShare = nodeCrypto.randomBytes(32);
+    const salt = nodeCrypto.randomBytes(32);
+    const iv = nodeCrypto.randomBytes(12);
+    try {
+        const exportedPrivateDer = privateKey.export({ format: 'der', type: 'pkcs8' });
+        privateDer = Buffer.isBuffer(exportedPrivateDer)
+            ? exportedPrivateDer
+            : Buffer.from(exportedPrivateDer);
+        if (privateDer.length < 1 || privateDer.length > INSTALLATION_IDENTITY_MAX_PRIVATE_DER_BYTES) {
+            throw installationStorageError('installation private key size is invalid');
+        }
+        wrappingKey = deriveInstallationWrappingKey(kvpShare, fileShare, salt, slot, shareId);
+        const cipher = nodeCrypto.createCipheriv('aes-256-gcm', wrappingKey, iv, {
+            authTagLength: 16
+        });
+        cipher.setAAD(installationIdentityAad(slot, shareId));
+        const ciphertext = Buffer.concat([cipher.update(privateDer), cipher.final()]);
+        const authTag = cipher.getAuthTag();
+        return {
+            record: {
+                version: INSTALLATION_IDENTITY_STORAGE_VERSION,
+                algorithm: 'aes-256-gcm',
+                kdf: 'hkdf-sha256',
+                slot,
+                shareId,
+                salt: salt.toString('base64'),
+                iv: iv.toString('base64'),
+                ciphertext: ciphertext.toString('base64'),
+                authTag: authTag.toString('base64'),
+                kvpShare: kvpShare.toString('base64')
+            },
+            fileShare: {
+                version: INSTALLATION_IDENTITY_STORAGE_VERSION,
+                slot,
+                shareId,
+                share: fileShare.toString('base64')
+            }
+        };
+    } finally {
+        if (privateDer) privateDer.fill(0);
+        if (wrappingKey) wrappingKey.fill(0);
+        kvpShare.fill(0);
+        fileShare.fill(0);
+        salt.fill(0);
+        iv.fill(0);
+    }
+}
+
+function exactCanonicalBase64(value, expectedBytes) {
+    const decoded = canonicalBase64Bytes(value, expectedBytes);
+    return decoded && decoded.length === expectedBytes ? decoded : null;
+}
+
+function unsealInstallationPrivateKey(record, fileShareRecord, expectedSlot) {
+    if (!hasOnlyKeys(record, new Set([
+        'version', 'algorithm', 'kdf', 'slot', 'shareId', 'salt', 'iv', 'ciphertext',
+        'authTag', 'kvpShare'
+    ]))
+        || !hasOnlyKeys(fileShareRecord, new Set(['version', 'slot', 'shareId', 'share']))
+        || record.version !== INSTALLATION_IDENTITY_STORAGE_VERSION
+        || fileShareRecord.version !== INSTALLATION_IDENTITY_STORAGE_VERSION
+        || record.algorithm !== 'aes-256-gcm'
+        || record.kdf !== 'hkdf-sha256'
+        || record.slot !== expectedSlot
+        || fileShareRecord.slot !== expectedSlot
+        || typeof record.shareId !== 'string'
+        || record.shareId !== fileShareRecord.shareId
+        || !INSTALLATION_IDENTITY_SHARE_ID_PATTERN.test(record.shareId)) {
+        throw installationStorageError('sealed installation identity metadata is invalid');
+    }
+    const salt = exactCanonicalBase64(record.salt, 32);
+    const iv = exactCanonicalBase64(record.iv, 12);
+    const authTag = exactCanonicalBase64(record.authTag, 16);
+    const kvpShare = exactCanonicalBase64(record.kvpShare, 32);
+    const fileShare = exactCanonicalBase64(fileShareRecord.share, 32);
+    const ciphertext = canonicalBase64Bytes(
+        record.ciphertext,
+        INSTALLATION_IDENTITY_MAX_PRIVATE_DER_BYTES
+    );
+    if (!salt || !iv || !authTag || !kvpShare || !fileShare
+        || !ciphertext || ciphertext.length < 1) {
+        for (const value of [salt, iv, authTag, kvpShare, fileShare, ciphertext]) {
+            if (value) value.fill(0);
+        }
+        throw installationStorageError('sealed installation identity payload is invalid');
+    }
+    let wrappingKey = null;
+    let privateDer = null;
+    try {
+        wrappingKey = deriveInstallationWrappingKey(
+            kvpShare,
+            fileShare,
+            salt,
+            expectedSlot,
+            record.shareId
+        );
+        const decipher = nodeCrypto.createDecipheriv('aes-256-gcm', wrappingKey, iv, {
+            authTagLength: 16
+        });
+        decipher.setAAD(installationIdentityAad(expectedSlot, record.shareId));
+        decipher.setAuthTag(authTag);
+        privateDer = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
+        if (privateDer.length < 1 || privateDer.length > INSTALLATION_IDENTITY_MAX_PRIVATE_DER_BYTES) {
+            throw new Error('invalid private key size');
+        }
+        return nodeCrypto.createPrivateKey({
+            key: privateDer,
+            format: 'der',
+            type: 'pkcs8'
+        });
+    } catch (_) {
+        throw installationStorageError('sealed installation identity could not be authenticated');
+    } finally {
+        if (wrappingKey) wrappingKey.fill(0);
+        if (privateDer) privateDer.fill(0);
+        salt.fill(0);
+        iv.fill(0);
+        authTag.fill(0);
+        kvpShare.fill(0);
+        fileShare.fill(0);
+        ciphertext.fill(0);
+    }
+}
+
+function readInstallationShare(slot, shareId) {
+    const sharePath = installationIdentitySharePath(slot, shareId);
+    try {
+        const stat = nodeFs.lstatSync(sharePath);
+        if (!stat.isFile() || stat.isSymbolicLink() || stat.size < 2
+            || stat.size > INSTALLATION_IDENTITY_MAX_RECORD_BYTES) {
+            throw new Error('invalid share file');
+        }
+        if (process.platform !== 'win32' && (stat.mode & 0o077) !== 0) {
+            throw new Error('share file permissions are too broad');
+        }
+        return parseInstallationJson(
+            nodeFs.readFileSync(sharePath, 'utf8'),
+            'installation identity file share'
+        );
+    } catch (error) {
+        if (error && error.errorCode === 'installation_identity_storage_invalid') throw error;
+        throw installationStorageError('installation identity file share could not be loaded');
+    }
+}
+
+function parseSealedInstallationRecord(raw, slot) {
+    const record = parseInstallationJson(raw, 'sealed installation identity');
+    if (record.slot !== slot
+        || typeof record.shareId !== 'string'
+        || !INSTALLATION_IDENTITY_SHARE_ID_PATTERN.test(record.shareId)) {
+        throw installationStorageError('sealed installation identity slot is invalid');
+    }
+    return record;
+}
+
+function loadStoredInstallationIdentity(slot) {
+    const descriptor = installationIdentityDescriptor(slot);
+    const stored = readInstallationKvp(descriptor.kvp);
+    if (stored === null) return null;
+    const record = parseSealedInstallationRecord(stored, slot);
+    const privateKey = unsealInstallationPrivateKey(
+        record,
+        readInstallationShare(slot, record.shareId),
+        slot
+    );
+    return buildInstallationIdentity(privateKey);
+}
+
+function removeInstallationShare(slot, shareId) {
+    if (typeof shareId !== 'string' || !INSTALLATION_IDENTITY_SHARE_ID_PATTERN.test(shareId)) {
+        return;
+    }
+    const sharePath = installationIdentitySharePath(slot, shareId);
+    try {
+        nodeFs.rmSync(sharePath, { force: true });
+        if (nodeFs.existsSync(sharePath)) {
+            throw new Error('installation identity share deletion failed');
+        }
+        fsyncDirectory(nodePath.dirname(sharePath));
+    } catch (_) {
+        throw installationStorageError('installation identity file share could not be deleted');
+    }
+}
+
+function persistStoredInstallationIdentity(slot, privateKey, allowInvalidPrevious = false) {
+    const descriptor = installationIdentityDescriptor(slot);
+    const expected = buildInstallationIdentity(privateKey);
+    const previousRaw = readInstallationKvp(descriptor.kvp);
+    let previousShareId = null;
+    if (previousRaw !== null) {
+        try {
+            previousShareId = parseSealedInstallationRecord(previousRaw, slot).shareId;
+        } catch (error) {
+            if (!allowInvalidPrevious) throw error;
+        }
+    }
+    const shareId = nodeCrypto.randomBytes(16).toString('hex');
+    const sealed = sealInstallationPrivateKey(privateKey, slot, shareId);
+    const sealedRaw = JSON.stringify(sealed.record);
+    const sharePath = installationIdentitySharePath(slot, shareId);
+    let kvpWriteAttempted = false;
+    try {
+        if (!writeVerifiedJson(sharePath, sealed.fileShare)) {
+            throw installationStorageError('installation identity file share readback failed');
+        }
+        if (process.platform !== 'win32') {
+            nodeFs.chmodSync(sharePath, 0o600);
+            if ((nodeFs.statSync(sharePath).mode & 0o077) !== 0) {
+                throw installationStorageError('installation identity file permissions are too broad');
+            }
+        }
+        kvpWriteAttempted = true;
+        writeInstallationKvp(descriptor.kvp, sealedRaw);
+        const loaded = loadStoredInstallationIdentity(slot);
+        if (!loaded || loaded.keyId !== expected.keyId || loaded.publicKey !== expected.publicKey) {
+            throw installationStorageError('installation identity sealed readback mismatch');
+        }
+        if (previousShareId && previousShareId !== shareId) {
+            removeInstallationShare(slot, previousShareId);
+        }
+        return loaded;
+    } catch (error) {
+        let previousPointerRestored = !kvpWriteAttempted;
+        if (kvpWriteAttempted) {
+            try {
+                if (previousRaw !== null) writeInstallationKvp(descriptor.kvp, previousRaw);
+                else deleteInstallationKvp(descriptor.kvp);
+                previousPointerRestored = readInstallationKvp(descriptor.kvp) === previousRaw;
+            } catch (_) {
+                // If rollback itself fails, retain the new authenticated share. Deleting it here
+                // could leave a successfully-written KVP pointer aimed at missing key material.
+                previousPointerRestored = false;
+            }
+        }
+        if (previousPointerRestored) {
+            try { removeInstallationShare(slot, shareId); } catch (_) {}
+        }
+        if (error && error.errorCode === 'installation_identity_storage_invalid') throw error;
+        throw installationStorageError('installation identity could not be persisted securely');
+    }
+}
+
+function deleteStoredInstallationIdentity(slot) {
+    const descriptor = installationIdentityDescriptor(slot);
+    const raw = readInstallationKvp(descriptor.kvp);
+    if (raw === null) return;
+    let shareId = null;
+    try { shareId = parseSealedInstallationRecord(raw, slot).shareId; } catch (_) {}
+    deleteInstallationKvp(descriptor.kvp);
+    if (shareId) removeInstallationShare(slot, shareId);
+}
+
+function migrateLegacyInstallationIdentity() {
+    const stored = readInstallationKvp(LEGACY_INSTALLATION_PRIVATE_KEY_KVP);
+    if (stored === null) return null;
+    const bytes = canonicalBase64Bytes(stored, INSTALLATION_IDENTITY_MAX_PRIVATE_DER_BYTES);
+    if (!bytes || bytes.length < 1) {
+        if (bytes) bytes.fill(0);
+        throw installationStorageError('stored legacy installation identity is malformed');
+    }
+    try {
+        const privateKey = nodeCrypto.createPrivateKey({
+            key: bytes,
+            format: 'der',
+            type: 'pkcs8'
+        });
+        const migrated = persistStoredInstallationIdentity('current', privateKey);
+        deleteInstallationKvp(LEGACY_INSTALLATION_PRIVATE_KEY_KVP, true);
+        return migrated;
+    } catch (error) {
+        if (error && error.errorCode === 'installation_identity_storage_invalid') throw error;
+        throw installationStorageError('stored legacy installation identity could not be migrated');
+    } finally {
+        bytes.fill(0);
+    }
+}
+
+function scrubLegacyInstallationIdentity() {
+    if (readInstallationKvp(LEGACY_INSTALLATION_PRIVATE_KEY_KVP) !== null) {
+        deleteInstallationKvp(LEGACY_INSTALLATION_PRIVATE_KEY_KVP, true);
+    }
+}
 
 function buildInstallationIdentity(privateKey) {
     const publicKey = nodeCrypto.createPublicKey(privateKey);
@@ -1364,60 +1815,46 @@ function buildInstallationIdentity(privateKey) {
     });
 }
 
-function persistInstallationPrivateKey(privateKey) {
-    if (typeof SetResourceKvp !== 'function' || typeof GetResourceKvpString !== 'function') {
-        throw codedAuthError(
-            'installation_identity_storage_invalid',
-            'FXServer resource KVP is unavailable'
-        );
-    }
-    const privateDer = privateKey.export({ format: 'der', type: 'pkcs8' });
-    const encoded = privateDer.toString('base64');
-    SetResourceKvp(INSTALLATION_PRIVATE_KEY_KVP, encoded);
-    if (GetResourceKvpString(INSTALLATION_PRIVATE_KEY_KVP) !== encoded) {
-        throw codedAuthError(
-            'installation_identity_storage_invalid',
-            'installation identity KVP readback failed'
-        );
-    }
-}
-
 function getInstallationIdentity(forceRotate = false) {
     if (!forceRotate && installationIdentity) return installationIdentity;
-    if (typeof GetResourceKvpString !== 'function' || typeof SetResourceKvp !== 'function') {
-        throw codedAuthError(
-            'installation_identity_storage_invalid',
-            'FXServer resource KVP is unavailable'
-        );
+    if (forceRotate) {
+        const storedCandidate = loadStoredInstallationIdentity('candidate');
+        if (storedCandidate) return storedCandidate;
+        const generatedCandidate = nodeCrypto.generateKeyPairSync('ed25519');
+        return persistStoredInstallationIdentity('candidate', generatedCandidate.privateKey);
     }
-    const stored = forceRotate ? null : GetResourceKvpString(INSTALLATION_PRIVATE_KEY_KVP);
-    if (stored !== null && stored !== undefined && stored !== '') {
-        const bytes = canonicalBase64Bytes(stored, 128);
-        if (!bytes) {
-            throw codedAuthError(
-                'installation_identity_storage_invalid',
-                'stored installation identity is malformed'
-            );
-        }
-        try {
-            installationIdentity = buildInstallationIdentity(nodeCrypto.createPrivateKey({
-                key: bytes,
-                format: 'der',
-                type: 'pkcs8'
-            }));
-            return installationIdentity;
-        } catch (error) {
-            if (error && error.errorCode === 'installation_identity_storage_invalid') throw error;
-            throw codedAuthError(
-                'installation_identity_storage_invalid',
-                'stored installation identity could not be loaded'
-            );
-        }
+    const storedCurrent = loadStoredInstallationIdentity('current');
+    if (storedCurrent) {
+        scrubLegacyInstallationIdentity();
+        installationIdentity = storedCurrent;
+        return installationIdentity;
+    }
+    const migrated = migrateLegacyInstallationIdentity();
+    if (migrated) {
+        installationIdentity = migrated;
+        return installationIdentity;
     }
     const generated = nodeCrypto.generateKeyPairSync('ed25519');
-    persistInstallationPrivateKey(generated.privateKey);
-    installationIdentity = buildInstallationIdentity(generated.privateKey);
+    installationIdentity = persistStoredInstallationIdentity('current', generated.privateKey);
     return installationIdentity;
+}
+
+function hasInstallationIdentityCandidate() {
+    return readInstallationKvp(INSTALLATION_IDENTITY_KVP.candidate) !== null;
+}
+
+function promoteInstallationIdentityCandidate(candidate) {
+    // A backend-authorized recovery may replace a locally damaged current pointer. The previous
+    // bytes are still kept until the replacement has passed authenticated readback, so a failed
+    // write can restore even a malformed record without silently generating a new authority.
+    const promoted = persistStoredInstallationIdentity('current', candidate.privateKey, true);
+    deleteStoredInstallationIdentity('candidate');
+    installationIdentity = promoted;
+    return installationIdentity;
+}
+
+function discardInstallationIdentityCandidate() {
+    deleteStoredInstallationIdentity('candidate');
 }
 
 function canonicalAuthProofBytes(fields) {
@@ -1434,8 +1871,7 @@ function canonicalAuthProofBytes(fields) {
     }), 'utf8');
 }
 
-async function authRequest(version, rotationAttempted = false) {
-    let identity = getInstallationIdentity(false);
+async function performInstallationAuth(version, identity) {
     const rawServerName = String(GetConvar('sv_hostname', '') || '').trim().slice(0, 100);
     const common = {
         version,
@@ -1447,20 +1883,7 @@ async function authRequest(version, rotationAttempted = false) {
         ...(rawServerName ? { serverName: rawServerName } : {})
     };
 
-    let challengeResponse;
-    try {
-        challengeResponse = await postAuthJson('/auth/challenge', common);
-    } catch (error) {
-        if (
-            error
-            && error.errorCode === 'installation_key_rotation_required'
-            && !rotationAttempted
-        ) {
-            identity = getInstallationIdentity(true);
-            return authRequest(version, true);
-        }
-        throw error;
-    }
+    const challengeResponse = await postAuthJson('/auth/challenge', common);
     if (!validAuthChallengeResponse(challengeResponse.body)) {
         throw codedAuthError('auth_protocol_malformed', 'auth challenge response was malformed');
     }
@@ -1479,6 +1902,67 @@ async function authRequest(version, rotationAttempted = false) {
     }
     selectCachedEvidenceUploadProtocol(authResponse.headers);
     return authResponse.body;
+}
+
+async function authRequest(version) {
+    const attemptedSlots = new Set();
+
+    async function attempt(slot) {
+        if (attemptedSlots.has(slot)) {
+            throw codedAuthError(
+                'installation_identity_mismatch',
+                'installation identity recovery attempt was already consumed'
+            );
+        }
+        attemptedSlots.add(slot);
+        const candidate = slot === 'candidate';
+        let identity;
+        try {
+            identity = getInstallationIdentity(candidate);
+        } catch (error) {
+            // Do not overwrite an unreadable current identity locally. Stage a separate recovery
+            // key instead; the ingress accepts it only while the owner has explicitly opened a
+            // rotation window. Without that server-side authorization it remains powerless.
+            if (!candidate
+                && error
+                && error.errorCode === 'installation_identity_storage_invalid'
+                && !attemptedSlots.has('candidate')) {
+                return attempt('candidate');
+            }
+            throw error;
+        }
+        try {
+            const response = await performInstallationAuth(version, identity);
+            if (candidate) {
+                // The backend has committed this public key before issuing the session token.
+                // Only now replace the current local key. If this promotion is interrupted, the
+                // sealed candidate remains recoverable on the next connection attempt.
+                promoteInstallationIdentityCandidate(identity);
+            } else if (hasInstallationIdentityCandidate()) {
+                // A successful current-key proof means a previously staged candidate was never
+                // accepted (for example because its rotation window expired). It cannot be an
+                // authority for a later, unrelated rotation and is removed before continuing.
+                discardInstallationIdentityCandidate();
+            }
+            return response;
+        } catch (error) {
+            const mayStageRotation = !candidate
+                && error
+                && error.errorCode === 'installation_key_rotation_required'
+                && !attemptedSlots.has('candidate');
+            const mayRecoverCommittedRotation = !candidate
+                && error
+                && error.errorCode === 'installation_identity_mismatch'
+                && hasInstallationIdentityCandidate()
+                && !attemptedSlots.has('candidate');
+            if (mayStageRotation || mayRecoverCommittedRotation) {
+                return attempt('candidate');
+            }
+            throw error;
+        }
+    }
+
+    return attempt('current');
 }
 
 function send(type, payload) {
@@ -3366,7 +3850,19 @@ const WailsTransportV2 = (() => {
 if (
     typeof module !== 'undefined'
     && module.exports
-    && typeof global.GetCurrentResourceName !== 'function'
+    && (typeof global.GetCurrentResourceName !== 'function'
+        || global.__WAILS_INSTALLATION_IDENTITY_REGRESSION__ === true)
 ) {
-    module.exports = WailsTransportV2;
+    module.exports = Object.freeze({
+        ...WailsTransportV2,
+        installationIdentityStorageTest: Object.freeze({
+            sealInstallationPrivateKey,
+            unsealInstallationPrivateKey,
+            buildInstallationIdentity,
+            getInstallationIdentity,
+            hasInstallationIdentityCandidate,
+            promoteInstallationIdentityCandidate,
+            discardInstallationIdentityCandidate
+        })
+    });
 }
