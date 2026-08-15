@@ -21,8 +21,8 @@ import {
 import { UserAvatar } from "@/components/user-avatar";
 import { Button } from "@/components/ui/button";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
+import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
-import { Textarea } from "@/components/ui/textarea";
 import { cn } from "@/lib/utils";
 import { formatDate } from "@/lib/format";
 import { useSession } from "@/lib/auth-client";
@@ -105,6 +105,11 @@ export default function TicketDetailPage() {
   const reply = useReplyToTicket(params.ticketId);
   const [content, setContent] = useState("");
   const isAdmin = session?.user?.isAdmin ?? false;
+  const submit = () => {
+    const message = content.trim();
+    if (!message || reply.isPending) return;
+    reply.mutate(message, { onSuccess: () => setContent("") });
+  };
 
   if (isLoading) {
     return (
@@ -165,18 +170,22 @@ export default function TicketDetailPage() {
       </div>
       {ticket.status !== "CLOSED" && (
         <div className="flex gap-2 border-t p-4 md:p-6">
-          <Textarea
+          <Input
             value={content}
             onChange={(e) => setContent(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key !== "Enter") return;
+              e.preventDefault();
+              submit();
+            }}
             placeholder="Write a reply…"
             className="rounded-none"
+            disabled={reply.isPending}
           />
           <Button
-            className="rounded-none self-end"
+            className="rounded-none"
             disabled={!content.trim() || reply.isPending}
-            onClick={() => {
-              reply.mutate(content, { onSuccess: () => setContent("") });
-            }}
+            onClick={submit}
           >
             Send
           </Button>
