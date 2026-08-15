@@ -14,6 +14,7 @@ import {
   toRuntimeLicenseSettings,
 } from "@wails/types";
 import { publishLicenseEvent } from "./realtime.js";
+import { isInstallableUpdateRelease } from "./update-release-contract.js";
 
 /**
  * One handler per WebSocket message `type`, all running on an already-authenticated socket
@@ -863,27 +864,23 @@ export async function handleGetUpdate(license: License, payload: unknown): Promi
 
   const releases = await db.version.findMany({
     where: { bundle: { isNot: null }, isActive: true },
-    select: { id: true, version: true },
+    include: { bundle: true },
   });
-  const latestRelease = latestWailsVersion(releases);
+  const latestRelease = latestWailsVersion(releases.filter(isInstallableUpdateRelease));
 
   if (!latestRelease || compareWailsVersions(latestRelease.version, parsed.data.currentVersion) <= 0) {
     return { ok: true, data: { upToDate: true } };
   }
-  const latest = await db.version.findUnique({
-    where: { id: latestRelease.id },
-    include: { bundle: true },
-  });
-  if (!latest?.bundle) return { ok: true, data: { upToDate: true } };
+  if (!latestRelease.bundle) return { ok: true, data: { upToDate: true } };
 
   return {
     ok: true,
     data: {
       upToDate: false,
       bundle: {
-        version: latest.version,
-        files: latest.bundle.files,
-        signature: latest.bundle.signature,
+        version: latestRelease.version,
+        files: latestRelease.bundle.files,
+        signature: latestRelease.bundle.signature,
       },
     },
   };
@@ -1010,7 +1007,8 @@ export async function handleReportIntegrity(license: License, payload: unknown):
     include: { bundle: true },
   });
   const latestReference = latestWailsVersion(
-    versions.filter((candidate) => candidate.isActive && candidate.bundle)
+    versions.filter((candidate) =>
+      candidate.isActive && candidate.bundle && isInstallableUpdateRelease(candidate))
   );
   if (!latestReference?.bundle) {
     return unavailableIntegrityReferenceVerdict(

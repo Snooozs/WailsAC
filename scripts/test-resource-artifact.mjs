@@ -37,7 +37,7 @@ const integrityBlock = blockBetween(
   "local function verifyIntegrity()",
 );
 
-const requiredPaths = [
+const runtimePaths = [
   "stuff/client/client.lua",
   "stuff/clientloader/clientloader.lua",
   "web/ui.html",
@@ -48,10 +48,14 @@ const requiredPaths = [
   "stuff/server/server.lua",
   "fxmanifest.lua",
 ];
-for (const requiredPath of requiredPaths) {
+for (const requiredPath of runtimePaths) {
   assert.match(updateBlock, new RegExp(`'${requiredPath.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}'`));
+}
+for (const requiredPath of runtimePaths) {
   assert.match(integrityBlock, new RegExp(`'${requiredPath.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}'`));
 }
+assert.doesNotMatch(integrityBlock, /THIRD-PARTY-NOTICES\.txt/);
+assert.doesNotMatch(updateBlock, /THIRD-PARTY-NOTICES\.txt/);
 assert.ok(
   updateBlock.indexOf("'fxmanifest.lua'") > updateBlock.indexOf("'stuff/server/server.lua'"),
   "fxmanifest/version commit must be the last activated signed file",
@@ -227,6 +231,11 @@ assert(saveCalls == 0)
 local sparse = newFiles('0.2.2')
 sparse[2] = nil
 local validated = validateUpdateFiles(sparse)
+assert(validated == nil)
+
+local unknown = newFiles('0.2.2')
+unknown[#unknown + 1] = { path = 'unexpected.lua', content = 'return true' }
+validated = validateUpdateFiles(unknown)
 assert(validated == nil)
 return true
 `;

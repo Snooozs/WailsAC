@@ -75,7 +75,10 @@ const MAX_EVIDENCE_SPOOL_BYTES = 256 * 1024 * 1024;
 const EVIDENCE_INCOMPLETE_TTL_MS = 15 * 60 * 1000;
 const EVIDENCE_ORPHAN_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const MAX_EVIDENCE_UPLOAD_REQUEST_BYTES = 2 * 1024 * 1024;
-const MAX_UPDATE_BUNDLE_FILES = 250;
+// The signed updater has a deliberately closed nine-file runtime set. Documentation remains in
+// the downloadable resource package, but is not part of an in-place runtime update: older Wails
+// builds already enforce this exact count and must be able to consume the next recovery release.
+const MAX_UPDATE_BUNDLE_FILES = 9;
 // 24 MiB of raw release files expands to at most 32 MiB plus per-file base64 padding. A 33 MiB
 // aggregate bound therefore matches the publisher without a boundary-only false rejection.
 const MAX_UPDATE_BUNDLE_BASE64_BYTES = 33 * 1024 * 1024;

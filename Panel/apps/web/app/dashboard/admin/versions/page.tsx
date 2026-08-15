@@ -177,7 +177,9 @@ function PushHotfixDialog() {
   const queueFiles = async (fileList: FileList | null) => {
     if (!fileList) return;
     const next = Array.from(fileList)
-      .filter((file) => !file.name.endsWith("OBFUSCATION-TODO.txt"))
+      .filter((file) =>
+        !file.name.endsWith("OBFUSCATION-TODO.txt")
+        && file.name !== "THIRD-PARTY-NOTICES.txt")
       .map((file) => ({ file, path: resourcePath(file) }));
     const invalidLuaFiles = await findUnobfuscatedLuaFiles(next);
     if (invalidLuaFiles.length > 0) {
@@ -304,7 +306,9 @@ function ReleaseFilesDialog({ version }: { version: Version }) {
   const queueFiles = async (fileList: FileList | null) => {
     if (!fileList) return;
     const next = Array.from(fileList)
-      .filter((file) => !file.name.endsWith("OBFUSCATION-TODO.txt"))
+      .filter((file) =>
+        !file.name.endsWith("OBFUSCATION-TODO.txt")
+        && file.name !== "THIRD-PARTY-NOTICES.txt")
       .map((file) => ({ file, path: resourcePath(file) }));
     const invalidLuaFiles = await findUnobfuscatedLuaFiles(next);
     if (invalidLuaFiles.length > 0) {

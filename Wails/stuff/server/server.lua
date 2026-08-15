@@ -4065,7 +4065,10 @@ local UPDATE_REQUIRED_FILES = {
 }
 local UPDATE_ALLOWED_FILES = {}
 for _, path in ipairs(UPDATE_REQUIRED_FILES) do UPDATE_ALLOWED_FILES[path] = true end
-local UPDATE_LIMITS = { maxFileBytes = 5 * 1024 * 1024, maxTotalBytes = 12 * 1024 * 1024 }
+-- Keep these byte ceilings identical to the Panel publisher. A release accepted and signed by
+-- the control plane must not become impossible to install because Lua retained an older,
+-- narrower limit.
+local UPDATE_LIMITS = { maxFileBytes = 24 * 1024 * 1024, maxTotalBytes = 24 * 1024 * 1024 }
 
 local function validateUpdateFiles(files)
     if type(files) ~= 'table' then return nil, 'files_not_table' end

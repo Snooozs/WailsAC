@@ -113,9 +113,14 @@ import {
 } from "./handlers.js";
 import { canonicalBundleBytes, signBundle, verifyBundleSignature } from "@wails/crypto";
 import { createHash, generateKeyPairSync } from "node:crypto";
+import { UPDATE_RUNTIME_PATHS } from "./update-release-contract.js";
 
 const fakeLicense = { id: "lic-1", appealDiscordUrl: "https://discord.gg/wails-test" } as unknown as License;
 const RESOURCE_BOOT_ID = "b".repeat(64);
+const runtimeUpdateFiles = (marker: string) => UPDATE_RUNTIME_PATHS.map((path) => ({
+  path,
+  contentBase64: marker,
+}));
 
 const banRecord = {
   id: "ban-1",
@@ -1410,6 +1415,24 @@ describe("Anti-Crack - resource integrity report", () => {
     });
   });
 
+  it("does not let an unconsumable newer bundle replace the active integrity reference", async () => {
+    dbMock.version.findMany.mockResolvedValue([
+      release("0.2.37", autoClientLoaderBundleFiles),
+      release("0.2.38", [
+        ...autoClientLoaderBundleFiles,
+        { path: "THIRD-PARTY-NOTICES.txt", contentBase64: "notice" },
+      ]),
+    ]);
+
+    const result = await handleReportIntegrity(fakeLicense, {
+      protocol: "sha256-v1",
+      version: "0.2.37",
+      files: autoClientLoaderFiles,
+    });
+    expectIntegrityVerdict(result, "VERIFIED");
+    expect(dbMock.license.update).not.toHaveBeenCalled();
+  });
+
   it("blacklists a byte mismatch and identifies the affected path", async () => {
     dbMock.version.findMany.mockResolvedValue([release("0.1.1", bundleFiles)]);
     const tampered = files.map((file) =>
@@ -1547,16 +1570,12 @@ describe("handleGetUpdate", () => {
   });
 
   it("returns the bundle as-is when the caller is on an older version", async () => {
-    const bundleFiles = [{ path: "fxmanifest.lua", contentBase64: "abc123" }];
+    const bundleFiles = runtimeUpdateFiles("abc123");
     dbMock.version.findMany.mockResolvedValue([{
       id: "version-2",
       version: "2.0.0",
-    }]);
-    dbMock.version.findUnique.mockResolvedValue({
-      id: "version-2",
-      version: "2.0.0",
       bundle: { files: bundleFiles, signature: "the-signature" },
-    });
+    }]);
 
     const result = await handleGetUpdate(fakeLicense, { currentVersion: "1.0.0" });
 
@@ -1569,8 +1588,9 @@ describe("handleGetUpdate", () => {
     });
     expect(dbMock.version.findMany).toHaveBeenCalledWith({
       where: { bundle: { isNot: null }, isActive: true },
-      select: { id: true, version: true },
+      include: { bundle: true },
     });
+    expect(dbMock.version.findUnique).not.toHaveBeenCalled();
   });
 
   it("never downgrades a server when an older release was uploaded later", async () => {
@@ -1584,16 +1604,20 @@ describe("handleGetUpdate", () => {
   });
 
   it("chooses the highest release version instead of the most recently edited row", async () => {
-    const newestFiles = [{ path: "fxmanifest.lua", contentBase64: "new" }];
+    const olderFiles = runtimeUpdateFiles("old");
+    const newestFiles = runtimeUpdateFiles("new");
     dbMock.version.findMany.mockResolvedValue([
-      { id: "edited-last", version: "1.9.9" },
-      { id: "highest", version: "2.0.0" },
+      {
+        id: "edited-last",
+        version: "1.9.9",
+        bundle: { files: olderFiles, signature: "older" },
+      },
+      {
+        id: "highest",
+        version: "2.0.0",
+        bundle: { files: newestFiles, signature: "highest" },
+      },
     ]);
-    dbMock.version.findUnique.mockResolvedValue({
-      id: "highest",
-      version: "2.0.0",
-      bundle: { files: newestFiles, signature: "highest" },
-    });
 
     const result = await handleGetUpdate(fakeLicense, { currentVersion: "1.0.0" });
     expect(result).toEqual({
@@ -1601,6 +1625,41 @@ describe("handleGetUpdate", () => {
       data: {
         upToDate: false,
         bundle: { version: "2.0.0", files: newestFiles, signature: "highest" },
+      },
+    });
+  });
+
+  it("skips a newer bundle that an installed nine-file updater cannot consume", async () => {
+    const compatibleFiles = runtimeUpdateFiles("compatible");
+    dbMock.version.findMany.mockResolvedValue([
+      {
+        id: "compatible",
+        version: "0.2.37",
+        bundle: { files: compatibleFiles, signature: "compatible-signature" },
+      },
+      {
+        id: "incompatible",
+        version: "0.2.38",
+        bundle: {
+          files: [
+            ...runtimeUpdateFiles("incompatible"),
+            { path: "THIRD-PARTY-NOTICES.txt", contentBase64: "notice" },
+          ],
+          signature: "incompatible-signature",
+        },
+      },
+    ]);
+
+    const result = await handleGetUpdate(fakeLicense, { currentVersion: "0.2.36" });
+    expect(result).toEqual({
+      ok: true,
+      data: {
+        upToDate: false,
+        bundle: {
+          version: "0.2.37",
+          files: compatibleFiles,
+          signature: "compatible-signature",
+        },
       },
     });
   });

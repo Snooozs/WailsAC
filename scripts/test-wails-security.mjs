@@ -1270,11 +1270,19 @@ assert.match(nodeGetUpdateBlock, /if \(!validGetUpdateAck\(data\)\)/);
 assert.match(nodeGetUpdateBlock, /if \(data\.upToDate === true\)/);
 assert.doesNotMatch(nodeGetUpdateBlock, /!data\s*\|\|\s*data\.upToDate/);
 assert.match(nodeTransport, /const MAX_INGRESS_WS_MESSAGE_BYTES = 34 \* 1024 \* 1024/);
+assert.match(nodeTransport, /const MAX_UPDATE_BUNDLE_FILES = 9/);
 assert.match(nodeTransport, /const MAX_UPDATE_BUNDLE_BASE64_BYTES = 33 \* 1024 \* 1024/);
 assert.match(nodeTransport, /getUpdate: 60000/);
 assert.match(nodeGetUpdateBlock, /withTimeout\(send\('getUpdate',[\s\S]*65000, 'getUpdate'\)/);
 assert.match(server, /end, 75000, WAILS_VERSION\)/);
+assert.match(
+  server,
+  /local UPDATE_LIMITS = \{ maxFileBytes = 24 \* 1024 \* 1024, maxTotalBytes = 24 \* 1024 \* 1024 \}/,
+);
 assert.match(adminRoutes, /const MAX_RELEASE_SIZE = 24 \* 1024 \* 1024/);
+assert.match(adminRoutes, /const MAX_RELEASE_FILES = 11/);
+assert.match(adminRoutes, /const OMITTED_RELEASE_FILES = new Set\(\[[\s\S]*"THIRD-PARTY-NOTICES\.txt"/);
+assert.match(adminRoutes, /unsupported_release_files/);
 assert.match(
   server,
   /GetResourceState\('monitor'\) == 'started'[\s\S]*wailsRestartAfterSharedInstall\(\)[\s\S]*Update %s applied[\s\S]*full FXServer restart scheduled/,
@@ -4981,7 +4989,7 @@ assert.match(
 );
 assert.match(
   ingressIntegrityHandlerBlock,
-  /const latestReference = latestWailsVersion\(\s*versions\.filter\(\(candidate\) => candidate\.isActive && candidate\.bundle\)\s*\)/,
+  /const latestReference = latestWailsVersion\(\s*versions\.filter\(\(candidate\) =>\s*candidate\.isActive && candidate\.bundle && isInstallableUpdateRelease\(candidate\)\)\s*\)/,
 );
 assert.match(
   ingressIntegrityHandlerBlock,
@@ -8510,7 +8518,7 @@ function createIngressConnectRuntime() {
        const MAX_EVIDENCE_UPLOAD_REQUEST_BYTES = 2 * 1024 * 1024;
        const MAX_PENDING_ACKS = 128;
       const RESERVED_CRITICAL_ACKS = 24;
-      const MAX_UPDATE_BUNDLE_FILES = 250;
+      const MAX_UPDATE_BUNDLE_FILES = 9;
       const MAX_UPDATE_BUNDLE_BASE64_BYTES = 33 * 1024 * 1024;
       const CRITICAL_ACK_TIMEOUT_MS = Object.freeze({
         heartbeat: 9000,
@@ -8645,6 +8653,32 @@ assert.equal(
     bundle: structurallyValidUpdateBundle,
   }),
   true,
+);
+const nineFileUpdateBundle = {
+  ...structurallyValidUpdateBundle,
+  files: Array.from({ length: 9 }, (_unused, index) => ({
+    path: `signed-file-${index}.txt`,
+    contentBase64: "",
+  })),
+};
+assert.equal(
+  updateAckValidationHarness.runtime.validGetUpdateAck({
+    upToDate: false,
+    bundle: nineFileUpdateBundle,
+  }),
+  true,
+  "the fixed nine-file signed release contract must pass the Node bridge",
+);
+assert.equal(
+  updateAckValidationHarness.runtime.validGetUpdateAck({
+    upToDate: false,
+    bundle: {
+      ...nineFileUpdateBundle,
+      files: [...nineFileUpdateBundle.files, { path: "tenth.txt", contentBase64: "" }],
+    },
+  }),
+  false,
+  "a tenth signed file must be rejected before it reaches Lua",
 );
 for (const malformedAck of [
   undefined,

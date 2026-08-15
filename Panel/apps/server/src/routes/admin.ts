@@ -325,7 +325,10 @@ adminRouter.post("/admin/versions", async (req, res) => {
 // Previously this route accepted 100 MiB while clients rejected roughly 2 MiB, producing a signed
 // release that could be published successfully but could never pass boot preflight.
 const MAX_RELEASE_SIZE = 24 * 1024 * 1024;
-const MAX_RELEASE_FILES = 250;
+// Nine signed runtime files plus the two generated packaging-only documents below. Multer runs
+// before publishRelease's aggregate check, so keeping this narrow also prevents an admin upload
+// from buffering hundreds of individually valid 24 MiB files before being rejected.
+const MAX_RELEASE_FILES = 11;
 const REQUIRED_RELEASE_FILES = [
   "fxmanifest.lua",
   "stuff/server/ingress.js",
@@ -337,6 +340,11 @@ const REQUIRED_RELEASE_FILES = [
   "web/ui.html",
   "web/ui.js",
 ] as const;
+const ALLOWED_RELEASE_FILES = new Set<string>(REQUIRED_RELEASE_FILES);
+const OMITTED_RELEASE_FILES = new Set([
+  "OBFUSCATION-TODO.txt",
+  "THIRD-PARTY-NOTICES.txt",
+]);
 const releaseFileUpload = multer({
   storage: multer.memoryStorage(),
   limits: { fileSize: MAX_RELEASE_SIZE, files: MAX_RELEASE_FILES },
@@ -421,12 +429,27 @@ async function publishRelease(
   uploaded: Express.Multer.File[],
   paths: string[]
 ): Promise<PublishReleaseResult> {
-  const merged = new Map(existingFiles.map((file) => [file.path, file]));
+  // Old published bundles may contain documentation that the fixed nine-file client updater has
+  // never accepted. Remove it even when a hotfix inherits an older bundle, then sign only the
+  // closed runtime set so currently installed versions can recover automatically.
+  const merged = new Map(
+    existingFiles
+      .filter((file) => !OMITTED_RELEASE_FILES.has(file.path))
+      .map((file) => [file.path, file]),
+  );
   uploaded.forEach((file, index) => {
     const path = paths[index]!;
-    if (path.endsWith("OBFUSCATION-TODO.txt")) return;
+    if (OMITTED_RELEASE_FILES.has(path)) return;
     merged.set(path, { path, contentBase64: file.buffer.toString("base64") });
   });
+  const unsupportedFiles = [...merged.keys()].filter((path) => !ALLOWED_RELEASE_FILES.has(path));
+  if (unsupportedFiles.length > 0) {
+    return {
+      ok: false,
+      status: 400,
+      body: { error: "unsupported_release_files", files: unsupportedFiles.sort() },
+    };
+  }
   let files = [...merged.values()].sort((a, b) => a.path.localeCompare(b.path));
   const missingRequired = REQUIRED_RELEASE_FILES.filter((path) => !merged.has(path));
   if (missingRequired.length > 0) {

@@ -25,6 +25,7 @@ import {
   POLICY_SCHEMA_VERSION,
 } from "../auth-protocol.js";
 import { authRouter } from "./auth.js";
+import { UPDATE_RUNTIME_PATHS } from "../update-release-contract.js";
 
 let httpServer: Server | null = null;
 
@@ -40,6 +41,13 @@ const license = {
   settings: {},
   gameplayProofEnabled: false,
 };
+
+const installableRelease = (version: string) => ({
+  version,
+  bundle: {
+    files: UPDATE_RUNTIME_PATHS.map((path) => ({ path, contentBase64: "" })),
+  },
+});
 
 async function startServer(): Promise<string> {
   const app = express();
@@ -74,7 +82,7 @@ beforeEach(() => {
     ...data,
   }));
   dbMock.user.findUnique.mockResolvedValue({ isAdmin: false });
-  dbMock.version.findMany.mockResolvedValue([{ version: "0.2.29" }]);
+  dbMock.version.findMany.mockResolvedValue([installableRelease("0.2.29")]);
   redisMock.eval.mockImplementation(async (script: string, keyCount: number, ...args: string[]) => {
     if (script.includes('redis.call("INCR", KEYS[1])')) return [1, 60_000];
     if (script.includes('local previous = redis.call("GET", KEYS[2])')) {
@@ -132,7 +140,7 @@ describe("HTTP IP-based authentication", () => {
   });
 
   it("keeps an outdated customer in update-only mode", async () => {
-    dbMock.version.findMany.mockResolvedValue([{ version: "0.2.29" }]);
+    dbMock.version.findMany.mockResolvedValue([installableRelease("0.2.29")]);
     const baseUrl = await startServer();
     const response = await fetch(`${baseUrl}/auth`, {
       method: "POST",
@@ -146,6 +154,37 @@ describe("HTTP IP-based authentication", () => {
       sessionMode: "update_only",
     });
     expect(issuedSessions[0]).toMatchObject({ clientVersion: "0.2.28", sessionMode: "update_only" });
+  });
+
+  it("does not force update-only mode for a published bundle the installed updater cannot consume", async () => {
+    dbMock.version.findMany.mockResolvedValue([
+      installableRelease("0.2.37"),
+      {
+        ...installableRelease("0.2.38"),
+        bundle: {
+          files: [
+            ...installableRelease("0.2.38").bundle.files,
+            { path: "THIRD-PARTY-NOTICES.txt", contentBase64: "" },
+          ],
+        },
+      },
+    ]);
+    const baseUrl = await startServer();
+    const response = await fetch(`${baseUrl}/auth`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(authBody({ version: "0.2.37" })),
+    });
+
+    expect(response.status).toBe(200);
+    await expect(response.json()).resolves.toMatchObject({
+      latestVersion: "0.2.37",
+      sessionMode: "full",
+    });
+    expect(issuedSessions[0]).toMatchObject({
+      clientVersion: "0.2.37",
+      sessionMode: "full",
+    });
   });
 
   it("keeps the former challenge endpoint stateless during the rolling update", async () => {
@@ -200,7 +239,7 @@ describe("HTTP IP-based authentication", () => {
   });
 
   it("gives a v3 resource only a strictly newer update-only session", async () => {
-    dbMock.version.findMany.mockResolvedValue([{ version: "0.2.29" }]);
+    dbMock.version.findMany.mockResolvedValue([installableRelease("0.2.29")]);
     const baseUrl = await startServer();
     const response = await fetch(`${baseUrl}/auth`, {
       method: "POST",

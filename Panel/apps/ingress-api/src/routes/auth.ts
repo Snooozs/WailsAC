@@ -25,6 +25,7 @@ import { findLicenseByCallerIp, normalizeIp } from "../lib/license-check.js";
 import { resolveCallerRateLimitKey } from "../lib/rate-limit-key.js";
 import { consumeRedisFixedWindow } from "../redis-rate-limit.js";
 import { issuePendingSessionToken } from "../session-token.js";
+import { isInstallableUpdateRelease } from "../update-release-contract.js";
 
 export const authRouter = Router();
 
@@ -173,9 +174,9 @@ authRouter.post("/auth", preparseRateLimit, authJson, async (req, res) => {
     if (!resolved) return;
     const releases = await db.version.findMany({
       where: { bundle: { isNot: null }, isActive: true },
-      select: { version: true },
+      select: { version: true, bundle: { select: { files: true } } },
     });
-    const latest = latestWailsVersion(releases);
+    const latest = latestWailsVersion(releases.filter(isInstallableUpdateRelease));
     if (!latest || compareWailsVersions(latest.version, legacy.data.version) <= 0) {
       return res.status(426).json({ error: "protocol_upgrade_required" });
     }
@@ -216,9 +217,9 @@ authRouter.post("/auth", preparseRateLimit, authJson, async (req, res) => {
 
   const releases = await db.version.findMany({
     where: { bundle: { isNot: null }, isActive: true },
-    select: { version: true },
+    select: { version: true, bundle: { select: { files: true } } },
   });
-  const latest = latestWailsVersion(releases);
+  const latest = latestWailsVersion(releases.filter(isInstallableUpdateRelease));
   const updateRequired = Boolean(
     latest && compareWailsVersions(latest.version, parsed.data.version) > 0
   );
