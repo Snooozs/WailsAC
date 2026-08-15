@@ -169,6 +169,9 @@ local WailsSessionSecurityPrivate = {
     installedPersistentStates = {},
     deadPlayersByAttacker = {},
     installedEntityIntents = {},
+    txAdminPlayerModeGenerations = {},
+    txAdminSpectateGenerations = {},
+    txAdminIntentSequence = 0,
     installedServerEventIntents = {},
     autoClientLoaderBootstraps = {},
     connectedAdmissionLicenses = {},
@@ -273,6 +276,10 @@ local WailsSessionSecurityPrivate = {
         StartNetworkedParticleFxNonLoopedOnEntityBone = 'particle',
         StartNetworkedParticleFxNonLoopedOnPedBone = 'particle',
         AddExplosion = 'explosion', AddOwnedExplosion = 'explosion',
+        -- Stock txAdmin exposes these two effects only through an already-authorized monitor
+        -- action. They are deliberately server-only pseudo names: neither is accepted by the
+        -- public installed-action export or by client observations.
+        TxAdminStartEntityFire = 'fire', TxAdminWildAttackPed = 1,
     },
     installedPersistentNativeRules = {
         SetEntityVisible = { detection = 'Invisible', group = 'visibility', mode = 'false-toggle' },
@@ -892,6 +899,11 @@ function WailsSessionSecurityPrivate.pushResourceCatalog(target)
     )
     return true
 end
+function WailsSessionSecurityPrivate.isServerAuthorizedActionResource(resource, serverAuthorized)
+    if serverAuthorized ~= true or resource ~= 'monitor' then return false end
+    local stateOk, resourceState = trustedPcall(GetResourceState, resource)
+    return stateOk and (resourceState == 'started' or resourceState == 'starting')
+end
 function WailsSessionSecurityPrivate.hasActionGrant(target, action)
     local state = WailsSessionSecurityPrivate.actionGrants[target]
     if not state
@@ -907,6 +919,10 @@ function WailsSessionSecurityPrivate.hasActionGrant(target, action)
         return false
     end
     if type(grant.resource) == 'string' and grant.resource ~= ''
+        and not WailsSessionSecurityPrivate.isServerAuthorizedActionResource(
+            grant.resource,
+            grant.serverAuthorized
+        )
         and not WailsSessionSecurityPrivate.isInstalledIntegrationResource(grant.resource)
     then
         state.actions[action] = nil
@@ -992,6 +1008,65 @@ function WailsSessionSecurityPrivate.recordInstalledPersistentState(target, nati
     end
     return true
 end
+function WailsSessionSecurityPrivate.setServerAuthorizedPersistentDetection(
+    target,
+    key,
+    detectionType,
+    active,
+    entityNetId
+)
+    target = tonumber(target)
+    if not target or target ~= math.floor(target) or target <= 0 or GetPlayerName(target) == nil
+        or type(key) ~= 'string' or #key < 1 or #key > 128 or key:find('[%z\r\n]')
+        or type(detectionType) ~= 'string'
+        or type(WailsSessionSecurityPrivate.clientReportActionCategories[detectionType]) ~= 'table'
+        or type(active) ~= 'boolean'
+    then
+        return false
+    end
+    if entityNetId ~= nil then
+        entityNetId = tonumber(entityNetId)
+        if not entityNetId or entityNetId ~= math.floor(entityNetId) or entityNetId <= 0 then return false end
+    end
+    local epoch = WailsSessionSecurityPrivate.ensureConnectionEpoch(target)
+    local state = WailsSessionSecurityPrivate.installedPersistentStates[target]
+    if not state or state.connectionEpoch ~= epoch then
+        state = { connectionEpoch = epoch, natives = {} }
+        WailsSessionSecurityPrivate.installedPersistentStates[target] = state
+    end
+    if active then
+        state.natives[key] = {
+            detection = detectionType,
+            group = key,
+            resource = 'monitor',
+            scope = entityNetId and 'vehicle' or nil,
+            entityNetId = entityNetId,
+            serverAuthorized = true,
+        }
+    else
+        state.natives[key] = nil
+    end
+    return true
+end
+function WailsSessionSecurityPrivate.clearServerAuthorizedPersistentDetections(target, prefix)
+    target = tonumber(target)
+    if not target or target ~= math.floor(target) or target <= 0
+        or type(prefix) ~= 'string' or #prefix < 1 or #prefix > 96 or prefix:find('[%z\r\n]')
+    then
+        return false
+    end
+    local state = WailsSessionSecurityPrivate.installedPersistentStates[target]
+    if not state then return true end
+    for key, entry in pairs(state.natives) do
+        if type(key) == 'string' and key:sub(1, #prefix) == prefix
+            and type(entry) == 'table' and entry.serverAuthorized == true
+            and entry.resource == 'monitor'
+        then
+            state.natives[key] = nil
+        end
+    end
+    return true
+end
 function WailsSessionSecurityPrivate.currentPlayerVehicleNetworkId(target)
     local ped = GetPlayerPed(target)
     if not ped or ped == 0 then return nil end
@@ -1008,10 +1083,15 @@ function WailsSessionSecurityPrivate.hasInstalledPersistentDetection(target, det
         return false
     end
     for nativeName, entry in pairs(state.natives) do
-        if type(entry) ~= 'table' or type(entry.resource) ~= 'string'
-            or not WailsSessionSecurityPrivate.isInstalledIntegrationResource(entry.resource)
-            or GetResourceState(entry.resource) ~= 'started'
-        then
+        local resourceAuthorized = type(entry) == 'table' and type(entry.resource) == 'string'
+            and (
+                WailsSessionSecurityPrivate.isServerAuthorizedActionResource(
+                    entry.resource,
+                    entry.serverAuthorized
+                )
+                or WailsSessionSecurityPrivate.isInstalledIntegrationResource(entry.resource)
+            )
+        if not resourceAuthorized then
             state.natives[nativeName] = nil
         elseif entry.detection == detectionType then
             if entry.scope ~= 'vehicle' then return true end
@@ -1095,6 +1175,7 @@ function WailsSessionSecurityPrivate.grantPlayerAction(target, action, durationM
             nativeName = type(scope.nativeName) == 'string' and scope.nativeName:sub(1, 96) or nil,
             detail = scope.detail,
             resource = type(scope.resource) == 'string' and scope.resource:sub(1, 128) or nil,
+            serverAuthorized = scope.serverAuthorized == true and scope.resource == 'monitor',
         }
         local reportWindows = WailsSessionSecurityPrivate.clientReportActionWindows[target]
         if not reportWindows then
@@ -1129,10 +1210,27 @@ function WailsSessionSecurityPrivate.normalizeInstalledIntentValue(value)
     end
     return value % WailsSessionSecurityPrivate.timerModulus
 end
-function WailsSessionSecurityPrivate.recordInstalledEntityIntent(ownerKey, nativeName, value, invokingResource)
+function WailsSessionSecurityPrivate.recordInstalledEntityIntent(
+    ownerKey,
+    nativeName,
+    value,
+    invokingResource,
+    options
+)
     local kind = WailsSessionSecurityPrivate.installedIntentNativeKinds[nativeName]
     local normalizedValue = WailsSessionSecurityPrivate.normalizeInstalledIntentValue(value)
     if kind == nil or normalizedValue == nil then return false end
+
+    options = type(options) == 'table' and options or {}
+    local durationMs = tonumber(options.durationMs) or WailsSessionSecurityPrivate.installedActionDurationMs
+    local group = options.group
+    if durationMs ~= math.floor(durationMs) or durationMs < 1 or durationMs > 5000
+        or group ~= nil and (
+            type(group) ~= 'string' or #group < 1 or #group > 128 or group:find('[%z\r\n]')
+        )
+    then
+        return false
+    end
 
     ownerKey = tonumber(ownerKey)
     if ownerKey == nil or ownerKey ~= math.floor(ownerKey) or ownerKey < 0 then return false end
@@ -1154,9 +1252,9 @@ function WailsSessionSecurityPrivate.recordInstalledEntityIntent(ownerKey, nativ
     state.intents[#state.intents + 1] = {
         kind = kind,
         value = normalizedValue,
-        expiresAt = (now + WailsSessionSecurityPrivate.installedActionDurationMs)
-            % WailsSessionSecurityPrivate.timerModulus,
+        expiresAt = (now + durationMs) % WailsSessionSecurityPrivate.timerModulus,
         resource = invokingResource,
+        group = group,
     }
     return true
 end
@@ -1173,7 +1271,15 @@ function WailsSessionSecurityPrivate.consumeInstalledEntityIntent(sender, kind, 
                 if WailsSessionSecurityPrivate.timerReached(now, intent.expiresAt) then
                     table.remove(state.intents, index)
                 elseif intent.kind == kind and intent.value == normalizedValue then
+                    local group = intent.group
                     table.remove(state.intents, index)
+                    if group ~= nil then
+                        for groupedIndex = #state.intents, 1, -1 do
+                            if state.intents[groupedIndex].group == group then
+                                table.remove(state.intents, groupedIndex)
+                            end
+                        end
+                    end
                     return true
                 end
             end
@@ -6627,6 +6733,8 @@ AddEventHandler('playerDropped', function()
     WailsSessionSecurityPrivate.actionGrants[src] = nil
     WailsSessionSecurityPrivate.clientReportActionWindows[src] = nil
     WailsSessionSecurityPrivate.installedPersistentStates[src] = nil
+    WailsSessionSecurityPrivate.txAdminPlayerModeGenerations[src] = nil
+    WailsSessionSecurityPrivate.txAdminSpectateGenerations[src] = nil
     WailsSessionSecurityPrivate.deadPlayersByAttacker[src] = nil
     for attacker, victims in pairs(WailsSessionSecurityPrivate.deadPlayersByAttacker) do
         if type(victims) == 'table' then
@@ -9963,40 +10071,319 @@ exports('ObserveInstalledAction', function(nativeName, targetOrDetail, detail)
 end)
 
 -- txAdmin's bundled `monitor` resource must remain byte-identical to the FXServer artifact, so the
--- shared installer deliberately never injects our CreateVehicleServerSetter wrapper into it.
--- monitor nevertheless emits this server-local logger event only after its own menu.vehicle ACE
--- check has completed and immediately before it creates the vehicle. Bind that exact, already
--- authorized action to the connected target and model; a client cannot forge GetInvokingResource.
-AddEventHandler('txsv:logger:menuEvent', function(target, action, allowed, model)
+-- shared installer deliberately never injects Wails wrappers into it. The stock resource does,
+-- however, emit a server-local logger event after its own permission decision. GetInvokingResource
+-- makes that event an authoritative compatibility boundary: clients cannot forge `monitor` as the
+-- local caller. Every grant below is bound to the exact connected target, action and shortest useful
+-- lifetime. Unknown actions (including object/explosion claims and txAdmin's client-only debug weapon
+-- button) intentionally receive no exception.
+function WailsSessionSecurityPrivate.validTxAdminTarget(value)
+    value = tonumber(value)
+    if not value or value ~= math.floor(value) or value <= 0 or GetPlayerName(value) == nil then
+        return nil
+    end
+    return value
+end
+function WailsSessionSecurityPrivate.grantTxAdminAction(
+    target,
+    action,
+    nativeName,
+    detail,
+    remainingUses,
+    durationMs
+)
+    target = WailsSessionSecurityPrivate.validTxAdminTarget(target)
+    if not target then return false end
+    return WailsSessionSecurityPrivate.grantPlayerAction(
+        target,
+        action,
+        durationMs or 5000,
+        {
+            remainingUses = remainingUses or 8,
+            nativeName = nativeName,
+            detail = detail,
+            resource = 'monitor',
+            serverAuthorized = true,
+        }
+    )
+end
+function WailsSessionSecurityPrivate.grantTxAdminTransition(target)
+    WailsSessionSecurityPrivate.grantTxAdminAction(target, 'movement', 'SetPedCoordsKeepVehicle')
+    WailsSessionSecurityPrivate.grantTxAdminAction(target, 'camera', 'NetworkSetInSpectatorMode')
+    WailsSessionSecurityPrivate.grantTxAdminAction(target, 'appearance', 'SetEntityVisible')
+    WailsSessionSecurityPrivate.grantTxAdminAction(target, 'protection', 'SetEntityInvincible')
+end
+function WailsSessionSecurityPrivate.applyTxAdminPlayerMode(target, mode)
+    target = WailsSessionSecurityPrivate.validTxAdminTarget(target)
+    if not target or mode ~= 'godmode' and mode ~= 'noclip'
+        and mode ~= 'superjump' and mode ~= 'none'
+    then
+        return false
+    end
+    local generation = (WailsSessionSecurityPrivate.txAdminPlayerModeGenerations[target] or 0) + 1
+    WailsSessionSecurityPrivate.txAdminPlayerModeGenerations[target] = generation
+    WailsSessionSecurityPrivate.grantTxAdminTransition(target)
+    if mode == 'none' then
+        local connectionEpoch = WailsSessionSecurityPrivate.connectionEpochs[target]
+        SetTimeout(5000, function()
+            if WailsSessionSecurityPrivate.connectionEpochs[target] == connectionEpoch
+                and WailsSessionSecurityPrivate.txAdminPlayerModeGenerations[target] == generation
+            then
+                WailsSessionSecurityPrivate.clearServerAuthorizedPersistentDetections(
+                    target,
+                    'txAdmin:player-mode:'
+                )
+            end
+        end)
+        return true
+    end
+    WailsSessionSecurityPrivate.clearServerAuthorizedPersistentDetections(target, 'txAdmin:player-mode:')
+    if mode == 'godmode' then
+        return WailsSessionSecurityPrivate.setServerAuthorizedPersistentDetection(
+            target,
+            'txAdmin:player-mode:invincible',
+            'AntiInvincible',
+            true
+        )
+    end
+    if mode == 'superjump' then
+        WailsSessionSecurityPrivate.setServerAuthorizedPersistentDetection(
+            target,
+            'txAdmin:player-mode:superjump',
+            'AntiSuperJump',
+            true
+        )
+        return WailsSessionSecurityPrivate.setServerAuthorizedPersistentDetection(
+            target,
+            'txAdmin:player-mode:superjump-invincible',
+            'AntiInvincible',
+            true
+        )
+    end
+    for suffix, detectionType in pairs({
+        noclip = 'NoClip',
+        teleport = 'Teleport',
+        speed = 'SpeedHack',
+        freecam = 'AntiFreeCam',
+        invisible = 'Invisible',
+        invincible = 'AntiInvincible',
+    }) do
+        WailsSessionSecurityPrivate.setServerAuthorizedPersistentDetection(
+            target,
+            'txAdmin:player-mode:' .. suffix,
+            detectionType,
+            true
+        )
+    end
+    return true
+end
+function WailsSessionSecurityPrivate.beginTxAdminSpectate(target)
+    target = WailsSessionSecurityPrivate.validTxAdminTarget(target)
+    if not target then return false end
+    WailsSessionSecurityPrivate.txAdminSpectateGenerations[target] =
+        (WailsSessionSecurityPrivate.txAdminSpectateGenerations[target] or 0) + 1
+    WailsSessionSecurityPrivate.clearServerAuthorizedPersistentDetections(target, 'txAdmin:spectate:')
+    for suffix, detectionType in pairs({
+        spectate = 'AntiSpectate',
+        freecam = 'AntiFreeCam',
+        invisible = 'Invisible',
+        teleport = 'Teleport',
+        speed = 'SpeedHack',
+        noclip = 'NoClip',
+    }) do
+        WailsSessionSecurityPrivate.setServerAuthorizedPersistentDetection(
+            target,
+            'txAdmin:spectate:' .. suffix,
+            detectionType,
+            true
+        )
+    end
+    WailsSessionSecurityPrivate.grantTxAdminTransition(target)
+    return true
+end
+function WailsSessionSecurityPrivate.finishTxAdminSpectate(target)
+    target = WailsSessionSecurityPrivate.validTxAdminTarget(target)
+    if not target then return false end
+    local generation = (WailsSessionSecurityPrivate.txAdminSpectateGenerations[target] or 0) + 1
+    local connectionEpoch = WailsSessionSecurityPrivate.connectionEpochs[target]
+    WailsSessionSecurityPrivate.txAdminSpectateGenerations[target] = generation
+    -- txAdmin sends its end request only after restoring the local ped and return coordinates.
+    -- Retain the already-authorized state for one report-delivery window, then clear it unless a
+    -- newer spectate cycle superseded this cleanup.
+    SetTimeout(5000, function()
+        if WailsSessionSecurityPrivate.connectionEpochs[target] == connectionEpoch
+            and WailsSessionSecurityPrivate.txAdminSpectateGenerations[target] == generation
+        then
+            WailsSessionSecurityPrivate.clearServerAuthorizedPersistentDetections(
+                target,
+                'txAdmin:spectate:'
+            )
+        end
+    end)
+    return true
+end
+function WailsSessionSecurityPrivate.recordTxAdminWildAttack(target)
+    target = WailsSessionSecurityPrivate.validTxAdminTarget(target)
+    if not target then return false end
+    WailsSessionSecurityPrivate.txAdminIntentSequence =
+        (WailsSessionSecurityPrivate.txAdminIntentSequence % 1000000000000) + 1
+    local group = ('txAdmin:wild-attack:%d:%d'):format(
+        target,
+        WailsSessionSecurityPrivate.txAdminIntentSequence
+    )
+    for _, model in ipairs({ 'a_c_chimp', 'a_c_rottweiler', 'a_c_coyote' }) do
+        if not WailsSessionSecurityPrivate.recordInstalledEntityIntent(
+            target,
+            'TxAdminWildAttackPed',
+            model,
+            'monitor',
+            { durationMs = 5000, group = group }
+        ) then
+            return false
+        end
+    end
+    return true
+end
+
+AddEventHandler('txsv:logger:menuEvent', function(actor, action, allowed, detail)
     if trustedGetInvokingResource() ~= 'monitor'
         or GetResourceState('monitor') ~= 'started'
-        or action ~= 'spawnVehicle'
         or allowed ~= true
-        or type(model) ~= 'string' or #model < 1 or #model > 96 or model:find('[%z\r\n]')
+        or type(action) ~= 'string'
     then
         return
     end
-    target = tonumber(target)
-    if not target or target ~= math.floor(target) or target <= 0 or GetPlayerName(target) == nil then return end
-    if not WailsSessionSecurityPrivate.recordInstalledEntityIntent(
-        target,
-        'CreateVehicleServerSetter',
-        model,
-        'monitor'
-    ) then
+    actor = WailsSessionSecurityPrivate.validTxAdminTarget(actor)
+    if not actor then return end
+
+    if action == 'spawnVehicle' then
+        if type(detail) ~= 'string' or #detail < 1 or #detail > 96 or detail:find('[%z\r\n]') then return end
+        if not WailsSessionSecurityPrivate.recordInstalledEntityIntent(
+            actor,
+            'CreateVehicleServerSetter',
+            detail,
+            'monitor'
+        ) then
+            return
+        end
+        WailsSessionSecurityPrivate.grantTxAdminAction(
+            actor,
+            'entity',
+            'CreateVehicleServerSetter',
+            detail,
+            4,
+            WailsSessionSecurityPrivate.installedActionDurationMs
+        )
+    elseif action == 'vehicleRepair' then
+        WailsSessionSecurityPrivate.grantTxAdminAction(actor, 'vehicle', 'SetVehicleFixed', nil, 4)
+    elseif action == 'vehicleBoost' then
+        WailsSessionSecurityPrivate.grantTxAdminAction(
+            actor,
+            'vehicle',
+            'SetVehicleCheatPowerIncrease',
+            1.8,
+            8
+        )
+        local vehicleNetId = WailsSessionSecurityPrivate.currentPlayerVehicleNetworkId(actor)
+        if vehicleNetId then
+            WailsSessionSecurityPrivate.clearServerAuthorizedPersistentDetections(
+                actor,
+                'txAdmin:vehicle-boost:'
+            )
+            WailsSessionSecurityPrivate.setServerAuthorizedPersistentDetection(
+                actor,
+                'txAdmin:vehicle-boost:speed',
+                'AntiSpeedModifier',
+                true,
+                vehicleNetId
+            )
+            WailsSessionSecurityPrivate.setServerAuthorizedPersistentDetection(
+                actor,
+                'txAdmin:vehicle-boost:handling',
+                'AntiHandlingModifier',
+                true,
+                vehicleNetId
+            )
+        end
+    elseif action == 'teleportWaypoint' or action == 'teleportCoords' or action == 'teleportPlayer' then
+        WailsSessionSecurityPrivate.grantTxAdminAction(
+            actor,
+            'movement',
+            'SetPedCoordsKeepVehicle',
+            nil,
+            8
+        )
+    elseif action == 'summonPlayer' then
+        local summoned = WailsSessionSecurityPrivate.validTxAdminTarget(detail)
+        if summoned then
+            WailsSessionSecurityPrivate.grantTxAdminAction(
+                summoned,
+                'movement',
+                'SetPedCoordsKeepVehicle',
+                nil,
+                8
+            )
+        end
+    elseif action == 'playerModeChanged' then
+        WailsSessionSecurityPrivate.applyTxAdminPlayerMode(actor, detail)
+    elseif action == 'spectatePlayer' then
+        if WailsSessionSecurityPrivate.validTxAdminTarget(detail) then
+            WailsSessionSecurityPrivate.beginTxAdminSpectate(actor)
+        end
+    elseif action == 'setOnFire' then
+        local fireTarget = WailsSessionSecurityPrivate.validTxAdminTarget(detail)
+        if fireTarget then
+            WailsSessionSecurityPrivate.recordInstalledEntityIntent(
+                fireTarget,
+                'TxAdminStartEntityFire',
+                1,
+                'monitor',
+                { durationMs = 5000 }
+            )
+        end
+    elseif action == 'wildAttack' then
+        local attackedTarget = WailsSessionSecurityPrivate.validTxAdminTarget(detail)
+        if attackedTarget then WailsSessionSecurityPrivate.recordTxAdminWildAttack(attackedTarget) end
+    end
+end)
+
+-- This event is emitted only after txAdmin's permission-approved heal/revive branch. Unlike the
+-- legacy `healAll` logger record, its target is trustworthy (`-1` means every connected player).
+AddEventHandler('txAdmin:events:playerHealed', function(data)
+    if trustedGetInvokingResource() ~= 'monitor' or GetResourceState('monitor') ~= 'started'
+        or type(data) ~= 'table'
+    then
         return
     end
-    WailsSessionSecurityPrivate.grantPlayerAction(
-        target,
-        'entity',
-        WailsSessionSecurityPrivate.installedActionDurationMs,
-        {
-            remainingUses = 4,
-            nativeName = 'CreateVehicleServerSetter',
-            detail = model,
-            resource = 'monitor',
-        }
-    )
+    local target = tonumber(data.target)
+    local targets = target == -1 and GetPlayers() or { target }
+    for _, playerId in ipairs(targets) do
+        local connected = WailsSessionSecurityPrivate.validTxAdminTarget(playerId)
+        if connected then
+            WailsSessionSecurityPrivate.grantTxAdminAction(
+                connected,
+                'protection',
+                'NetworkResurrectLocalPlayer',
+                nil,
+                8
+            )
+            WailsSessionSecurityPrivate.grantTxAdminAction(
+                connected,
+                'stamina',
+                'RestorePlayerStamina',
+                nil,
+                4
+            )
+        end
+    end
+end)
+
+-- The end request is client-originated, so it may only remove an existing exemption. It never
+-- creates or extends one and therefore cannot be used as a gameplay bypass.
+AddEventHandler('txsv:req:spectate:end', function()
+    if GetResourceState('monitor') == 'started' then
+        WailsSessionSecurityPrivate.finishTxAdminSpectate(source)
+    end
 end)
 
 function WailsSessionSecurityPrivate.handleInstalledBackdoorFinding(invokingResource, kind, detail)
@@ -12263,8 +12650,21 @@ LPH_NO_VIRTUALIZE(function()
                                 -- Grants are one-shot capabilities for an actual protected action.
                                 -- Do not consume one on a baseline or clean sample before the
                                 -- framework's delayed client teleport has replicated to OneSync.
-                                local granted = movementCandidate
-                                    and WailsSessionSecurityPrivate.hasActionGrant(src, 'movement')
+                                local persistentMovementAuthorization =
+                                    teleportCandidate and WailsSessionSecurityPrivate.hasInstalledPersistentDetection(
+                                        src,
+                                        'Teleport'
+                                    )
+                                    or speedCandidate and WailsSessionSecurityPrivate.hasInstalledPersistentDetection(
+                                        src,
+                                        'SpeedHack'
+                                    )
+                                    or (verticalNoClipCandidate or horizontalNoClipCandidate)
+                                        and WailsSessionSecurityPrivate.hasInstalledPersistentDetection(src, 'NoClip')
+                                local granted = movementCandidate and (
+                                    persistentMovementAuthorization
+                                    or WailsSessionSecurityPrivate.hasActionGrant(src, 'movement')
+                                )
                                 if granted then
                                     serverMovementStrikes[src] = nil
                                 elseif teleportCandidate then
@@ -12469,7 +12869,9 @@ LPH_NO_VIRTUALIZE(function()
             return
         end
         sender = validPlayer(sender)
-        if sender and not bypassed(sender) then CancelEvent() end
+        if not sender or bypassed(sender) then return end
+        if WailsSessionSecurityPrivate.consumeInstalledEntityIntent(sender, 'fire', 1) then return end
+        CancelEvent()
     end)
 
     AddEventHandler('ptFxEvent', function(sender, data)

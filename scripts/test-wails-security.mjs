@@ -579,7 +579,8 @@ assert.match(
 assert.match(legacyDetectionSuite, /local ped = src and not isBypassed and GetPlayerPed\(src\) or 0/);
 assert.match(
   legacyDetectionSuite,
-  /AddEventHandler\('fireEvent'[\s\S]*if sender and not bypassed\(sender\) then CancelEvent\(\) end/,
+  /AddEventHandler\('fireEvent'[\s\S]*consumeInstalledEntityIntent\(sender, 'fire', 1\)[\s\S]*CancelEvent\(\)/,
+  "cancel-all-fires must preserve only an exact, one-shot server-authorized fire intent",
 );
 for (const eventBlockStart of [
   "AddEventHandler('clearPedTasksEvent'",
@@ -7564,46 +7565,176 @@ assert.match(sharedLua, /installEntityIntentHook\('CreateVehicleServerSetter'/);
 assert.match(sharedJs, /\["CreateVehicleServerSetter", \(model\) => model\]/);
 assert.match(server, /CreateVehicleServerSetter = 'entity'/);
 assert.match(server, /CreateVehicleServerSetter = 2/);
-const txAdminVehicleAuthorization = blockBetween(
+const txAdminAuthorization = blockBetween(
   server,
   "AddEventHandler('txsv:logger:menuEvent'",
   "function WailsSessionSecurityPrivate.handleInstalledBackdoorFinding",
 );
-assert.match(txAdminVehicleAuthorization, /trustedGetInvokingResource\(\) ~= 'monitor'/);
-assert.match(txAdminVehicleAuthorization, /GetResourceState\('monitor'\) ~= 'started'/);
-assert.match(txAdminVehicleAuthorization, /action ~= 'spawnVehicle'/);
-assert.match(txAdminVehicleAuthorization, /allowed ~= true/);
-assert.match(txAdminVehicleAuthorization, /recordInstalledEntityIntent\([\s\S]*?'CreateVehicleServerSetter'/);
-assert.match(txAdminVehicleAuthorization, /grantPlayerAction\([\s\S]*?'entity'/);
-const txAdminVehicleAuthorizationVm = lauxlib.luaL_newstate();
-lualib.luaL_openlibs(txAdminVehicleAuthorizationVm);
-const txAdminVehicleAuthorizationVector = `
-  local handlers, invokingResource = {}, nil
-  local intentCalls, grantCalls = 0, 0
+assert.match(txAdminAuthorization, /trustedGetInvokingResource\(\) ~= 'monitor'/);
+assert.match(txAdminAuthorization, /GetResourceState\('monitor'\) ~= 'started'/);
+assert.match(txAdminAuthorization, /allowed ~= true/);
+assert.match(txAdminAuthorization, /action == 'spawnVehicle'[\s\S]*recordInstalledEntityIntent\([\s\S]*?'CreateVehicleServerSetter'/);
+assert.match(txAdminAuthorization, /action == 'vehicleRepair'[\s\S]*grantTxAdminAction\(actor, 'vehicle', 'SetVehicleFixed'/);
+assert.match(txAdminAuthorization, /action == 'vehicleBoost'[\s\S]*'AntiSpeedModifier'[\s\S]*'AntiHandlingModifier'/);
+assert.match(txAdminAuthorization, /action == 'teleportWaypoint' or action == 'teleportCoords' or action == 'teleportPlayer'/);
+assert.match(txAdminAuthorization, /action == 'summonPlayer'[\s\S]*grantTxAdminAction\([\s\S]*summoned,[\s\S]*'movement'/);
+assert.match(txAdminAuthorization, /action == 'playerModeChanged'[\s\S]*applyTxAdminPlayerMode\(actor, detail\)/);
+assert.match(txAdminAuthorization, /action == 'spectatePlayer'[\s\S]*beginTxAdminSpectate\(actor\)/);
+assert.match(txAdminAuthorization, /action == 'setOnFire'[\s\S]*'TxAdminStartEntityFire'/);
+assert.match(txAdminAuthorization, /action == 'wildAttack'[\s\S]*recordTxAdminWildAttack\(attackedTarget\)/);
+assert.match(txAdminAuthorization, /AddEventHandler\('txAdmin:events:playerHealed'[\s\S]*'protection'[\s\S]*'stamina'/);
+assert.match(txAdminAuthorization, /AddEventHandler\('txsv:req:spectate:end'[\s\S]*finishTxAdminSpectate\(source\)/);
+assert.doesNotMatch(txAdminAuthorization, /action == 'spawnObject'|action == 'spawnExplosion'|action == 'spawnWeapon'/);
+assert.match(server, /function WailsSessionSecurityPrivate\.isServerAuthorizedActionResource[\s\S]*resource ~= 'monitor'/);
+assert.match(server, /serverAuthorized = scope\.serverAuthorized == true and scope\.resource == 'monitor'/);
+assert.match(server, /TxAdminStartEntityFire = 'fire', TxAdminWildAttackPed = 1/);
+assert.match(server, /local group = intent\.group[\s\S]*state\.intents\[groupedIndex\]\.group == group/);
+assert.match(server, /local persistentMovementAuthorization =[\s\S]*'Teleport'[\s\S]*'SpeedHack'[\s\S]*'NoClip'/);
+const installedEntityIntentState = blockBetween(
+  server,
+  "function WailsSessionSecurityPrivate.normalizeInstalledIntentValue",
+  "function WailsSessionSecurityPrivate.isInstalledIntegrationResource",
+);
+const installedEntityIntentVm = lauxlib.luaL_newstate();
+lualib.luaL_openlibs(installedEntityIntentVm);
+const installedEntityIntentVector = `
+  local now = 100
+  local hashes = {
+    a_c_chimp = 10,
+    a_c_rottweiler = 11,
+    a_c_coyote = 12,
+    adder = 13,
+  }
+  local WailsSessionSecurityPrivate = {
+    installedIntentNativeKinds = {
+      CreateVehicleServerSetter = 2,
+      TxAdminStartEntityFire = 'fire',
+      TxAdminWildAttackPed = 1,
+    },
+    installedActionDurationMs = 3000,
+    timerModulus = 4294967296,
+    connectionEpochs = { [42] = 7 },
+    installedEntityIntents = {},
+    timerReached = function(current, deadline) return current >= deadline end,
+  }
+  local trustedPcall = pcall
+  local function GetHashKey(value) return hashes[value] end
+  local function GetPlayerName(target) return target == 42 and 'Admin' or nil end
+  local function GetGameTimer() return now end
+  ${installedEntityIntentState}
+
+  assert(WailsSessionSecurityPrivate.recordInstalledEntityIntent(
+    42, 'TxAdminWildAttackPed', 'a_c_chimp', 'monitor',
+    { durationMs = 5000, group = 'wild:1' }
+  ))
+  assert(WailsSessionSecurityPrivate.recordInstalledEntityIntent(
+    42, 'TxAdminWildAttackPed', 'a_c_rottweiler', 'monitor',
+    { durationMs = 5000, group = 'wild:1' }
+  ))
+  assert(WailsSessionSecurityPrivate.recordInstalledEntityIntent(
+    42, 'TxAdminWildAttackPed', 'a_c_coyote', 'monitor',
+    { durationMs = 5000, group = 'wild:1' }
+  ))
+  assert(#WailsSessionSecurityPrivate.installedEntityIntents[42].intents == 3)
+  assert(WailsSessionSecurityPrivate.consumeInstalledEntityIntent(42, 1, 12))
+  assert(#WailsSessionSecurityPrivate.installedEntityIntents[42].intents == 0)
+  assert(not WailsSessionSecurityPrivate.consumeInstalledEntityIntent(42, 1, 10))
+
+  assert(WailsSessionSecurityPrivate.recordInstalledEntityIntent(
+    42, 'TxAdminStartEntityFire', 1, 'monitor', { durationMs = 5000 }
+  ))
+  assert(WailsSessionSecurityPrivate.consumeInstalledEntityIntent(42, 'fire', 1))
+  assert(not WailsSessionSecurityPrivate.consumeInstalledEntityIntent(42, 'fire', 1))
+
+  assert(WailsSessionSecurityPrivate.recordInstalledEntityIntent(
+    42, 'CreateVehicleServerSetter', 'adder', 'monitor'
+  ))
+  now = 4000
+  assert(not WailsSessionSecurityPrivate.consumeInstalledEntityIntent(42, 2, 13))
+  assert(not WailsSessionSecurityPrivate.recordInstalledEntityIntent(
+    42, 'TxAdminStartEntityFire', 1, 'monitor', { durationMs = 5001 }
+  ))
+  assert(not WailsSessionSecurityPrivate.recordInstalledEntityIntent(
+    42, 'UnknownObjectSpawn', 13, 'monitor', { durationMs = 5000 }
+  ))
+  return true
+`;
+assert.equal(
+  lauxlib.luaL_loadstring(installedEntityIntentVm, to_luastring(installedEntityIntentVector)),
+  lua.LUA_OK,
+  "installed entity intent state vector must compile",
+);
+assert.equal(
+  lua.lua_pcall(installedEntityIntentVm, 0, 1, 0),
+  lua.LUA_OK,
+  "txAdmin entity/fire intents must be exact, expiring, one-shot, and group consuming",
+);
+assert.equal(lua.lua_toboolean(installedEntityIntentVm, -1), true);
+lua.lua_close(installedEntityIntentVm);
+const txAdminAuthorizationVm = lauxlib.luaL_newstate();
+lualib.luaL_openlibs(txAdminAuthorizationVm);
+const txAdminAuthorizationVector = `
+  local handlers, invokingResource, source = {}, nil, 42
+  local intentCalls, grantCalls, persistentCalls = {}, {}, {}
+  local modeCalls, spectateCalls, wildAttackCalls, spectateEndCalls = {}, {}, {}, {}
   local WailsSessionSecurityPrivate = {
     installedActionDurationMs = 3000,
-    recordInstalledEntityIntent = function(target, nativeName, model, resource)
-      assert(target == 42)
-      assert(nativeName == 'CreateVehicleServerSetter')
-      assert(model == 'adder')
-      assert(resource == 'monitor')
-      intentCalls = intentCalls + 1
+    validTxAdminTarget = function(value)
+      value = tonumber(value)
+      if value == 42 or value == 43 then return value end
+      return nil
+    end,
+    recordInstalledEntityIntent = function(target, nativeName, value, resource, options)
+      intentCalls[#intentCalls + 1] = {
+        target = target, nativeName = nativeName, value = value,
+        resource = resource, options = options,
+      }
       return true
     end,
-    grantPlayerAction = function(target, action, duration, scope)
-      assert(target == 42 and action == 'entity' and duration == 3000)
-      assert(scope.remainingUses == 4)
-      assert(scope.nativeName == 'CreateVehicleServerSetter')
-      assert(scope.detail == 'adder' and scope.resource == 'monitor')
-      grantCalls = grantCalls + 1
+    grantTxAdminAction = function(target, action, nativeName, detail, uses, duration)
+      grantCalls[#grantCalls + 1] = {
+        target = target, action = action, nativeName = nativeName,
+        detail = detail, uses = uses, duration = duration,
+      }
+      return true
+    end,
+    currentPlayerVehicleNetworkId = function(target)
+      assert(target == 42)
+      return 777
+    end,
+    clearServerAuthorizedPersistentDetections = function(target, prefix)
+      persistentCalls[#persistentCalls + 1] = { op = 'clear', target = target, prefix = prefix }
+      return true
+    end,
+    setServerAuthorizedPersistentDetection = function(target, key, detection, active, netId)
+      persistentCalls[#persistentCalls + 1] = {
+        op = 'set', target = target, key = key, detection = detection,
+        active = active, netId = netId,
+      }
+      return true
+    end,
+    applyTxAdminPlayerMode = function(target, mode)
+      modeCalls[#modeCalls + 1] = { target = target, mode = mode }
+      return true
+    end,
+    beginTxAdminSpectate = function(target)
+      spectateCalls[#spectateCalls + 1] = target
+      return true
+    end,
+    recordTxAdminWildAttack = function(target)
+      wildAttackCalls[#wildAttackCalls + 1] = target
+      return true
+    end,
+    finishTxAdminSpectate = function(target)
+      spectateEndCalls[#spectateEndCalls + 1] = target
       return true
     end,
   }
   local function trustedGetInvokingResource() return invokingResource end
   local function GetResourceState(name) return name == 'monitor' and 'started' or 'missing' end
-  local function GetPlayerName(target) return target == 42 and 'Admin' or nil end
+  local function GetPlayers() return { '42', '43' } end
   local function AddEventHandler(name, callback) handlers[name] = callback end
-  ${txAdminVehicleAuthorization}
+  ${txAdminAuthorization}
   local callback = assert(handlers['txsv:logger:menuEvent'])
   invokingResource = nil
   callback(42, 'spawnVehicle', true, 'adder')
@@ -7612,27 +7743,75 @@ const txAdminVehicleAuthorizationVector = `
   invokingResource = 'monitor'
   callback(42, 'spawnVehicle', false, 'adder')
   callback(42, 'deleteVehicle', true, 'adder')
+  callback(42, 'spawnObject', true, 'prop_roadcone02a')
+  callback(42, 'spawnExplosion', true, 2)
+  callback(42, 'spawnWeapon', true, 'WEAPON_RPG')
   callback(42, 'spawnVehicle', true, 'adder\\nforged')
-  assert(intentCalls == 0 and grantCalls == 0)
+  assert(#intentCalls == 0 and #grantCalls == 0 and #persistentCalls == 0)
+
   callback(42, 'spawnVehicle', true, 'adder')
-  assert(intentCalls == 1 and grantCalls == 1)
+  assert(#intentCalls == 1 and intentCalls[1].target == 42)
+  assert(intentCalls[1].nativeName == 'CreateVehicleServerSetter')
+  assert(intentCalls[1].value == 'adder' and intentCalls[1].resource == 'monitor')
+  assert(#grantCalls == 1 and grantCalls[1].action == 'entity')
+  assert(grantCalls[1].nativeName == 'CreateVehicleServerSetter')
+  assert(grantCalls[1].detail == 'adder' and grantCalls[1].uses == 4)
+  assert(grantCalls[1].duration == 3000)
+
+  callback(42, 'vehicleRepair', true)
+  assert(grantCalls[#grantCalls].action == 'vehicle')
+  assert(grantCalls[#grantCalls].nativeName == 'SetVehicleFixed')
+  callback(42, 'vehicleBoost', true)
+  assert(grantCalls[#grantCalls].nativeName == 'SetVehicleCheatPowerIncrease')
+  assert(#persistentCalls == 3)
+  assert(persistentCalls[1].op == 'clear')
+  assert(persistentCalls[2].detection == 'AntiSpeedModifier' and persistentCalls[2].netId == 777)
+  assert(persistentCalls[3].detection == 'AntiHandlingModifier' and persistentCalls[3].netId == 777)
+
+  callback(42, 'teleportWaypoint', true)
+  assert(grantCalls[#grantCalls].target == 42 and grantCalls[#grantCalls].action == 'movement')
+  callback(42, 'summonPlayer', true, 43)
+  assert(grantCalls[#grantCalls].target == 43 and grantCalls[#grantCalls].action == 'movement')
+  callback(42, 'playerModeChanged', true, 'noclip')
+  assert(#modeCalls == 1 and modeCalls[1].target == 42 and modeCalls[1].mode == 'noclip')
+  callback(42, 'spectatePlayer', true, 43)
+  assert(#spectateCalls == 1 and spectateCalls[1] == 42)
+
+  callback(42, 'setOnFire', true, 43)
+  assert(#intentCalls == 2 and intentCalls[2].target == 43)
+  assert(intentCalls[2].nativeName == 'TxAdminStartEntityFire')
+  assert(intentCalls[2].value == 1 and intentCalls[2].options.durationMs == 5000)
+  callback(42, 'wildAttack', true, 43)
+  assert(#wildAttackCalls == 1 and wildAttackCalls[1] == 43)
+
+  local healed = assert(handlers['txAdmin:events:playerHealed'])
+  healed({ target = 43 })
+  assert(grantCalls[#grantCalls - 1].target == 43 and grantCalls[#grantCalls - 1].action == 'protection')
+  assert(grantCalls[#grantCalls].target == 43 and grantCalls[#grantCalls].action == 'stamina')
+  local beforeHealAll = #grantCalls
+  healed({ target = -1 })
+  assert(#grantCalls == beforeHealAll + 4)
+
+  local endSpectate = assert(handlers['txsv:req:spectate:end'])
+  endSpectate()
+  assert(#spectateEndCalls == 1 and spectateEndCalls[1] == 42)
   return true
 `;
 assert.equal(
   lauxlib.luaL_loadstring(
-    txAdminVehicleAuthorizationVm,
-    to_luastring(txAdminVehicleAuthorizationVector),
+    txAdminAuthorizationVm,
+    to_luastring(txAdminAuthorizationVector),
   ),
   lua.LUA_OK,
-  "txAdmin vehicle authorization vector must compile",
+  "txAdmin compatibility authorization vector must compile",
 );
 assert.equal(
-  lua.lua_pcall(txAdminVehicleAuthorizationVm, 0, 1, 0),
+  lua.lua_pcall(txAdminAuthorizationVm, 0, 1, 0),
   lua.LUA_OK,
-  "only monitor's already-allowed exact spawn may create a Wails entity grant",
+  "only monitor's already-allowed exact actions may create target-scoped Wails grants",
 );
-assert.equal(lua.lua_toboolean(txAdminVehicleAuthorizationVm, -1), true);
-lua.lua_close(txAdminVehicleAuthorizationVm);
+assert.equal(lua.lua_toboolean(txAdminAuthorizationVm, -1), true);
+lua.lua_close(txAdminAuthorizationVm);
 const isolatedVehicleProtection = blockBetween(
   client,
   "if enabled('AntiSpawnIsolatedVehicles') and firstObservedVehicle",
