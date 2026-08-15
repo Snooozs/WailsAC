@@ -72,7 +72,7 @@ function LuaObfuscationWarning({ files }: { files: string[] }) {
         <div className="min-w-0 space-y-1">
           <p className="text-sm font-medium">Upload blocked: protected Lua files are not Luraph-obfuscated.</p>
           <p className="text-xs">
-            Protect the Wails client/server files. Keep shared.lua and clientloader.lua readable so managed resources can finish joining.
+            Protect the Wails client, server and clientloader files. Only shared.lua remains readable.
           </p>
           <p className="break-all font-mono text-xs">{files.join(", ")}</p>
         </div>

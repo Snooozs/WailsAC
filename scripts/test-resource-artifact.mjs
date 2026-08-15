@@ -244,14 +244,15 @@ lua.lua_close(vm);
 
 const luraphPaths = [
   "stuff/client/client.lua",
+  "stuff/clientloader/clientloader.lua",
   "stuff/server/server.lua",
 ];
-const bootstrapPath = "stuff/clientloader/clientloader.lua";
 const sharedLuaPath = "stuff/shared/shared.lua";
 const luraphListBlock = blockBetween(buildScript, "const LURAPH_FILES_REL = [", "const RUNTIME_STATE_RELS");
-assert.doesNotMatch(luraphListBlock, /clientloader[\\/]clientloader\.lua/);
-assert.doesNotMatch(luraphListBlock, /shared[\\/]shared\.lua/);
-assert.match(buildScript, /shared\/shared\.lua and stuff\/clientloader\/clientloader\.lua must remain verbatim/);
+assert.match(luraphListBlock, /path\.join\("stuff", "clientloader", "clientloader\.lua"\)/);
+assert.doesNotMatch(luraphListBlock, /path\.join\("stuff", "shared", "shared\.lua"\)/);
+assert.match(buildScript, /clientloader\/clientloader\.lua is intentionally Luraph-compatible/);
+assert.match(buildScript, /shared\/shared\.lua remains verbatim/);
 const sourceLuaHashes = () => Object.fromEntries(
   luraphPaths.map((relativePath) => [
     relativePath,
@@ -284,14 +285,10 @@ assert.ok(stableSourceHashes, "Lua sources kept changing during three consecutiv
 const distRoot = path.join(repoRoot, "dist", "Wails");
 const distIngressPath = path.join(distRoot, "stuff", "server", "ingress.js");
 const distSharedJsPath = path.join(distRoot, "stuff", "shared", "shared.js");
-const sourceBootstrap = fs.readFileSync(path.join(repoRoot, "Wails", bootstrapPath), "utf8");
 const sourceSharedLua = fs.readFileSync(path.join(repoRoot, "Wails", sharedLuaPath), "utf8");
-const distBootstrap = fs.readFileSync(path.join(distRoot, bootstrapPath), "utf8");
 const distSharedLua = fs.readFileSync(path.join(distRoot, sharedLuaPath), "utf8");
 const distIngress = fs.readFileSync(distIngressPath, "utf8");
 const distSharedJs = fs.readFileSync(distSharedJsPath, "utf8");
-assert.equal(distBootstrap, sourceBootstrap, "the tiny Auto Clientloader bootstrap must stay verbatim");
-assert.doesNotMatch(distBootstrap, /\bLPH_[A-Z_]+\b/, "the per-resource bootstrap must not contain a Luraph VM");
 assert.equal(distSharedLua, sourceSharedLua, "the cross-resource shared Lua bootstrap must stay verbatim");
 assert.doesNotMatch(distSharedLua, /^--\s*This file was protected using Luraph Obfuscator/, "shared.lua must not replicate a Luraph VM into every managed resource");
 assert.ok(distIngress.length > 100_000, "obfuscated ingress.js must contain the bundled ws runtime");

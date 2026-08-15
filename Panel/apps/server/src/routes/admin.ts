@@ -443,7 +443,7 @@ async function publishRelease(
       body: {
         error: "unobfuscated_lua_files",
         files: unobfuscatedLuaFiles,
-        message: "Security Lua files must be protected with Luraph; shared.lua and clientloader.lua must remain verbatim for join compatibility.",
+        message: "Client, server and clientloader Lua files must be protected with Luraph; only shared.lua remains verbatim.",
       },
     };
   }

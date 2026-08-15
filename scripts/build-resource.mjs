@@ -2,7 +2,7 @@
 // Build tooling ONLY — no resource runtime/detection logic lives here.
 //
 // Produces a production-staged copy of Wails/ in dist/Wails/. It is NOT deploy-ready until the
-// two protected Lua chunks have been replaced by their manually generated Luraph outputs.
+// three protected Lua chunks have been replaced by their manually generated Luraph outputs.
 //
 //   node scripts/build-resource.mjs          -> prod build (obfuscates all resource JS, default)
 //   node scripts/build-resource.mjs --prod   -> same, explicit
@@ -20,14 +20,16 @@
 //     execution order and are the transforms most likely to disturb that sequence, so they're left
 //     off here.
 //   - Wails/stuff/client/client.lua
+//     Wails/stuff/clientloader/clientloader.lua
 //     Wails/stuff/server/server.lua -> Luraph, MANUAL step. The user has no Luraph API key and
-//       runs these two files through Luraph's web UI by hand before a real deploy. This script
+//       runs these three files through Luraph's web UI by hand before a real deploy. This script
 //       copies them verbatim into dist/ and prints/writes a checklist for that manual step; it
 //       does not attempt to call Luraph.
-//   - Wails/stuff/shared/shared.lua and Wails/stuff/clientloader/clientloader.lua deliberately stay
-//       VERBATIM. Both execute inside every managed target resource. Replicating a Luraph VM across
-//       the join-critical resource graph stalls bootstrap traffic and leaves clients at "Awaiting
-//       scripts"; the actual Wails client/server security chunks remain protected above.
+//       The clientloader is written as a non-blocking SetTimeout state machine and marks every
+//       scheduler callback LPH_NO_VIRTUALIZE, so its obfuscated artifact can safely execute in each
+//       managed resource without retaining a yielding Luraph VM.
+//   - Wails/stuff/shared/shared.lua deliberately stays VERBATIM because it is the broad integration
+//       shim rather than protected loader/security logic.
 //
 // This script does NOT sync anything to the FVM test server — that existing workflow
 // (raw Wails/ -> resources/Wails/ for fast iteration) is unaffected and unrelated to dist/.
@@ -58,6 +60,7 @@ const SHARED_JS_RELS = [
 ];
 const LURAPH_FILES_REL = [
   path.join("stuff", "client", "client.lua"),
+  path.join("stuff", "clientloader", "clientloader.lua"),
   path.join("stuff", "server", "server.lua"),
 ];
 const RUNTIME_STATE_RELS = new Set([
@@ -259,31 +262,32 @@ ingress.js (including its bundled, pure-JS ws runtime), shared.js and ui.js (whi
 the secure-transport browser runtime) in this dist/ folder have ALREADY been obfuscated
 automatically (js-confuser).
 
-The two protected Lua files below are still the VERBATIM source copies. Luraph is a paid web-based
+The three protected Lua files below are still the VERBATIM source copies. Luraph is a paid web-based
 service (no local API key configured for this build), so obfuscating them is a manual step:
 
   [ ] stuff/client/client.lua
+  [ ] stuff/clientloader/clientloader.lua
   [ ] stuff/server/server.lua
 
-IMPORTANT: stuff/shared/shared.lua and stuff/clientloader/clientloader.lua must remain verbatim and
-must NOT be uploaded to Luraph. They execute in every managed target resource; virtualizing either
-one multiplies a Luraph VM across the join-critical resource graph and can leave clients at
-"Awaiting scripts".
+IMPORTANT: stuff/clientloader/clientloader.lua is intentionally Luraph-compatible. Do not remove
+its LPH_NO_VIRTUALIZE boundaries or reintroduce Wait/CreateThread loops: the loader executes in
+every managed resource and yielding through those replicated VMs can leave clients at "Awaiting
+scripts". stuff/shared/shared.lua remains verbatim and must not be uploaded to Luraph.
 
 Steps:
-  1. Upload only the two files above to Luraph's web UI (https://luraph.com) individually.
+  1. Upload the three files above to Luraph's web UI (https://luraph.com) individually.
   2. Recommended settings: a standard/strong Lua 5.4 preset suitable for FXServer's Lua VM.
      Verify the obfuscated output still loads under FXServer's fx_version 'cerulean' runtime
      before shipping — sanity-check in a local test server first.
   3. Download the obfuscated output for each file and REPLACE the corresponding verbatim file
      in this dist/Wails/ folder (same relative path, same filename):
        dist/Wails/stuff/client/client.lua
+       dist/Wails/stuff/clientloader/clientloader.lua
        dist/Wails/stuff/server/server.lua
-       dist/Wails/stuff/shared/shared.lua
-  4. Only after both replacements are done is dist/Wails/ actually deploy-ready.
+  4. Only after all three replacements are done is dist/Wails/ actually deploy-ready.
 
-Do not deploy dist/Wails/ with the verbatim .lua files still in place — that ships unobfuscated
-client/server logic.
+Do not deploy dist/Wails/ with the three protected .lua files still in place — that ships
+unobfuscated client/server/loader logic.
 `;
 
 async function main() {
@@ -364,7 +368,7 @@ async function main() {
   }
   console.log("");
   console.log(`See ${path.join("dist", "Wails", "OBFUSCATION-TODO.txt")} for the full checklist.`);
-  console.log("Do NOT deploy dist/Wails/ until both files above have been replaced.");
+  console.log("Do NOT deploy dist/Wails/ until all three files above have been replaced.");
   console.log("!".repeat(70));
 }
 

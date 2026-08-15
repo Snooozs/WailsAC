@@ -1003,30 +1003,32 @@ deployed/getestet.
 
 ## Build & Obfuscation
 
-- Die zentralen Security-Chunks `client.lua` und `server.lua` werden mit **Luraph** obfuskiert, JS
-  mit **js-confuser** – beides immer vor Deploy/Test anwenden. Die pro Zielresource ausgeführten
-  Bootstrap-Dateien `stuff/shared/shared.lua` und `stuff/clientloader/clientloader.lua` bleiben
-  dagegen bewusst lesbar und dürfen nicht durch Luraph laufen.
+- Die zentralen Security-Chunks `client.lua` und `server.lua` sowie
+  `stuff/clientloader/clientloader.lua` werden mit **Luraph** obfuskiert, JS mit **js-confuser** –
+  beides immer vor Deploy/Test anwenden. Nur der breite Integrations-Shim
+  `stuff/shared/shared.lua` bleibt bewusst lesbar und darf nicht durch Luraph laufen.
 - `npm run build:resource` bettet zuerst die exakt gelockte Pure-JS-Implementierung von `ws`
   per esbuild direkt in `ingress.js` ein und obfuskiert danach alle drei JS-Runtimes (`ingress.js`,
   `stuff/shared/shared.js` und `ui.js` – enthält seit 2026-07-22 auch den Secure-Transport-
-  Browser-Code, vorher eine eigene `secure-transport.js`) in `dist/Wails`; die zwei geschützten
-  Lua-Dateien `client.lua` und `server.lua` bleiben für den manuellen Luraph-Schritt markiert.
+  Browser-Code, vorher eine eigene `secure-transport.js`) in `dist/Wails`; die drei geschützten
+  Lua-Dateien `client.lua`, `clientloader.lua` und `server.lua` bleiben für den manuellen
+  Luraph-Schritt markiert.
   Optionale lose `bufferutil`/`utf-8-validate`-Module sind im Bundle
   fest deaktiviert und der Build bricht ab, falls irgendeine andere externe Nicht-Node-
   Runtime-Abhängigkeit übrig bleibt. Das Auslieferungsartefakt enthält deshalb bewusst kein
   ausführbares `node_modules` neben `ingress.js`; die MIT-Attribution bleibt separat in
   `THIRD-PARTY-NOTICES.txt` erhalten. `npm run build:resource:dev` bündelt denselben Runtime-Code,
   lässt ihn aber bewusst unobfuskiert.
-- `stuff/clientloader/clientloader.lua` bleibt absichtlich als kleiner lesbarer Bootstrap außerhalb
-  von Luraph und wird bytegleich ins Artefakt kopiert. Eine pro Zielresource vervielfachte Luraph-VM
-  kann bereits den ersten Broker-Request verzögern oder komplett verschlucken und dadurch
-  `Awaiting scripts` verursachen. Security- und Payload-Logik liegt zentral in `server.lua`, nicht
-  im Bootstrap.
-- `stuff/shared/shared.lua` bleibt aus demselben Grund bytegleich außerhalb von Luraph: der
+- `stuff/clientloader/clientloader.lua` ist ausdrücklich Luraph-kompatibel: Alle FiveM-Scheduler-
+  Callbacks liegen in `LPH_NO_VIRTUALIZE`, der Broker-Retry und Bootstrap-ACK laufen als kurze
+  `SetTimeout`-Zustandsmaschine, und der Loader enthält weder `Wait` noch `CreateThread`. Dadurch
+  bleibt kein yieldender Luraph-VM-Frame pro Zielresource aktiv, der FiveM in `Awaiting scripts`
+  halten könnte. Diese Grenzen nicht entfernen oder wieder durch eine blockierende Poll-Schleife
+  ersetzen.
+- `stuff/shared/shared.lua` bleibt bytegleich außerhalb von Luraph: der
   Installer bindet diese Datei als `@Wails/...`-Shared-Script in jede verwaltete Resource ein. Eine
   virtualisierte Kopie pro Resource vervielfacht VM-Start und Hook-Initialisierung über den gesamten
-  Join-Graph. Die Panel-Uploadprüfung muss beide Bootstrap-Pfade ausdrücklich zulassen.
+  Join-Graph. Die Panel-Uploadprüfung lässt deshalb ausschließlich diesen Lua-Pfad lesbar zu.
 - Der Boot-Updater aktiviert ein signiertes Bundle in zwei Phasen: exakte Snapshots der aktiven
   Dateien, bytegenau gelesene `*.wails-update-stage`-Siblings, danach einzeln byteverifizierte
   Aktivierung mit Rückwärts-Rollback bei jedem Fehler und abschließender Vollsatz-Prüfung.
