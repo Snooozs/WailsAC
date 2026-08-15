@@ -1542,6 +1542,7 @@ function isIgnoredEvent(eventName) {
     ["CreateObject", (model) => model],
     ["CreateObjectNoOffset", (model) => model],
     ["CreateVehicle", (model) => model],
+    ["CreateVehicleServerSetter", (model) => model],
     ["CreatePed", (_pedType, model) => model],
     ["CreatePedInsideVehicle", (_vehicle, _pedType, model) => model],
     ["ClonePed", (ped) => entityModel(ped)],

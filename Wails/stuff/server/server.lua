@@ -239,6 +239,7 @@ local WailsSessionSecurityPrivate = {
         SetWeaponDamageModifier = 'weapon', SetWeaponDamageModifierThisFrame = 'weapon',
         N_0x4757f00bc6323cfe = 'weapon',
         CreateObject = 'entity', CreateObjectNoOffset = 'entity', CreateVehicle = 'entity',
+        CreateVehicleServerSetter = 'entity',
         CreatePed = 'entity', CreatePedInsideVehicle = 'entity', ClonePed = 'entity',
         ClonePedEx = 'entity', NetworkRegisterEntityAsNetworked = 'entity',
         AddExplosion = 'entity', AddOwnedExplosion = 'entity',
@@ -263,7 +264,7 @@ local WailsSessionSecurityPrivate = {
         MumbleSetAudioOutputDistance = 'voice',
     },
     installedIntentNativeKinds = {
-        CreateObject = 3, CreateObjectNoOffset = 3, CreateVehicle = 2,
+        CreateObject = 3, CreateObjectNoOffset = 3, CreateVehicle = 2, CreateVehicleServerSetter = 2,
         CreatePed = 1, CreatePedInsideVehicle = 1, ClonePed = 1, ClonePedEx = 1,
         StartNetworkedParticleFxLoopedOnEntity = 'particle',
         StartNetworkedParticleFxLoopedOnEntityBone = 'particle',
@@ -9959,6 +9960,43 @@ exports('ObserveInstalledAction', function(nativeName, targetOrDetail, detail)
         return false, 'delivery_failed'
     end
     return true
+end)
+
+-- txAdmin's bundled `monitor` resource must remain byte-identical to the FXServer artifact, so the
+-- shared installer deliberately never injects our CreateVehicleServerSetter wrapper into it.
+-- monitor nevertheless emits this server-local logger event only after its own menu.vehicle ACE
+-- check has completed and immediately before it creates the vehicle. Bind that exact, already
+-- authorized action to the connected target and model; a client cannot forge GetInvokingResource.
+AddEventHandler('txsv:logger:menuEvent', function(target, action, allowed, model)
+    if trustedGetInvokingResource() ~= 'monitor'
+        or GetResourceState('monitor') ~= 'started'
+        or action ~= 'spawnVehicle'
+        or allowed ~= true
+        or type(model) ~= 'string' or #model < 1 or #model > 96 or model:find('[%z\r\n]')
+    then
+        return
+    end
+    target = tonumber(target)
+    if not target or target ~= math.floor(target) or target <= 0 or GetPlayerName(target) == nil then return end
+    if not WailsSessionSecurityPrivate.recordInstalledEntityIntent(
+        target,
+        'CreateVehicleServerSetter',
+        model,
+        'monitor'
+    ) then
+        return
+    end
+    WailsSessionSecurityPrivate.grantPlayerAction(
+        target,
+        'entity',
+        WailsSessionSecurityPrivate.installedActionDurationMs,
+        {
+            remainingUses = 4,
+            nativeName = 'CreateVehicleServerSetter',
+            detail = model,
+            resource = 'monitor',
+        }
+    )
 end)
 
 function WailsSessionSecurityPrivate.handleInstalledBackdoorFinding(invokingResource, kind, detail)

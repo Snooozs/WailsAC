@@ -7551,6 +7551,7 @@ Trusted.installedActionNativeCategories = {
     SetWeaponDamageModifier = 'weapon', SetWeaponDamageModifierThisFrame = 'weapon',
     N_0x4757f00bc6323cfe = 'weapon',
     CreateObject = 'entity', CreateObjectNoOffset = 'entity', CreateVehicle = 'entity',
+    CreateVehicleServerSetter = 'entity',
     CreatePed = 'entity', CreatePedInsideVehicle = 'entity', ClonePed = 'entity',
     ClonePedEx = 'entity', NetworkRegisterEntityAsNetworked = 'entity',
     AddExplosion = 'entity', AddOwnedExplosion = 'entity',
@@ -7574,7 +7575,7 @@ Trusted.installedActionNativeCategories = {
     MumbleSetAudioOutputDistance = 'voice',
 }
 Trusted.installedIntentNativeKinds = {
-    CreateObject = 3, CreateObjectNoOffset = 3, CreateVehicle = 2,
+    CreateObject = 3, CreateObjectNoOffset = 3, CreateVehicle = 2, CreateVehicleServerSetter = 2,
     CreatePed = 1, CreatePedInsideVehicle = 1, ClonePed = 1, ClonePedEx = 1,
     StartNetworkedParticleFxLoopedOnEntity = 'particle',
     StartNetworkedParticleFxLoopedOnEntityBone = 'particle',
@@ -7584,7 +7585,7 @@ Trusted.installedIntentNativeKinds = {
     StartNetworkedParticleFxNonLoopedOnPedBone = 'particle',
     AddExplosion = 'explosion', AddOwnedExplosion = 'explosion',
 }
-Trusted.HasActionGrant = function(action)
+Trusted.HasActionGrant = function(action, expectedNativeName, expectedDetail)
     if Trusted.type(action) ~= 'string' or Trusted.allowedActionGrants[action] ~= true then return false end
     local grant = trustedSessionState.actionGrants[action]
     if Trusted.type(grant) ~= 'table' or Trusted.type(grant.expiresAt) ~= 'number'
@@ -7604,6 +7605,14 @@ Trusted.HasActionGrant = function(action)
             trustedSessionState.actionGrants[action] = nil
             return false
         end
+    end
+    if expectedNativeName ~= nil and grant.nativeName ~= expectedNativeName then return false end
+    if expectedDetail ~= nil then
+        local normalize = Trusted.NormalizeInstalledIntentValue
+        if Trusted.type(normalize) ~= 'function' then return false end
+        local expected = normalize(expectedDetail)
+        local granted = normalize(grant.detail)
+        if expected == nil or granted == nil or expected ~= granted then return false end
     end
     grant.remainingUses = grant.remainingUses - 1
     if grant.remainingUses <= 0 then trustedSessionState.actionGrants[action] = nil end
@@ -13878,7 +13887,11 @@ LPH_NO_VIRTUALIZE(function()
                                         state.ownedVehicles[vehicle] = detectionNow
                                     end
                                 end
-                                if enabled('AntiSpawnIsolatedVehicles') and owner == playerId then
+                                local firstObservedVehicle = state.vehiclePoolBaselineReady
+                                    and state.knownVehicles[vehicle] ~= true
+                                if enabled('AntiSpawnIsolatedVehicles') and firstObservedVehicle
+                                    and owner == playerId
+                                then
                                     local populationType = native('GetEntityPopulationType', 0, vehicle)
                                     local script = native('GetEntityScript', nil, vehicle)
                                     if (populationType == 6 or populationType == 7)
@@ -13896,7 +13909,18 @@ LPH_NO_VIRTUALIZE(function()
                                             -- authorization (the compatibility consumer always
                                             -- returns false). A mutable per-handle allowlist made
                                             -- this branch bypassable with one raw table write.
-                                            deleteVehicle(vehicle)
+                                            -- A client-side grant is never enforcement authority: the
+                                            -- report is still sent and only the server may suppress it.
+                                            -- It may, however, prevent destructive cleanup during the
+                                            -- exact txAdmin server-setter/model window. Evaluating only
+                                            -- the first pool observation keeps a short authorization from
+                                            -- expiring underneath a legitimate persistent vehicle.
+                                            local preserveAuthorizedVehicle = Trusted.HasActionGrant(
+                                                'entity',
+                                                'CreateVehicleServerSetter',
+                                                model
+                                            )
+                                            if not preserveAuthorizedVehicle then deleteVehicle(vehicle) end
                                             report('AntiSpawnIsolatedVehicles', Trusted.string.format(
                                                 'Locally-owned isolated vehicle model=%s script=%s',
                                                 Trusted.tostring(model),
@@ -13949,7 +13973,12 @@ LPH_NO_VIRTUALIZE(function()
 
                     if enabled('AntiSpawnIsolatedVehicles') and inVehicle then
                         local currentVehicle = native('GetVehiclePedIsIn', 0, ped, false)
-                        if currentVehicle ~= 0 and native('GetPedInVehicleSeat', 0, currentVehicle, -1) == ped then
+                        local firstObservedVehicle = currentVehicle ~= 0
+                            and state.vehiclePoolBaselineReady
+                            and state.knownVehicles[currentVehicle] ~= true
+                        if firstObservedVehicle
+                            and native('GetPedInVehicleSeat', 0, currentVehicle, -1) == ped
+                        then
                             local script = native('GetEntityScript', nil, currentVehicle)
                             if Trusted.type(script) == 'string' and script ~= '' then
                                 local resourceKnown = trustedSessionState.resourceCatalogReady
@@ -13960,7 +13989,12 @@ LPH_NO_VIRTUALIZE(function()
                                     or native('GetResourceState', 'missing', script) == 'missing'
                                 then
                                     local model = native('GetEntityModel', 0, currentVehicle)
-                                    deleteVehicle(currentVehicle)
+                                    local preserveAuthorizedVehicle = Trusted.HasActionGrant(
+                                        'entity',
+                                        'CreateVehicleServerSetter',
+                                        model
+                                    )
+                                    if not preserveAuthorizedVehicle then deleteVehicle(currentVehicle) end
                                     report('AntiSpawnIsolatedVehicles', Trusted.string.format(
                                         'Driver vehicle model=%s had isolated script=%s',
                                         Trusted.tostring(model),

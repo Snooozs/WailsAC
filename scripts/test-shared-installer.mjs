@@ -960,7 +960,7 @@ const legacyActionMappings = {
   stamina: ["RestorePlayerStamina", "ResetPlayerStamina"],
   vehicle: ["SetVehicleFixed", "SetVehicleDeformationFixed", "SetVehicleEngineHealth", "SetVehicleBodyHealth", "SetVehiclePetrolTankHealth", "ModifyVehicleTopSpeed", "SetVehicleEnginePowerMultiplier", "SetVehicleCheatPowerIncrease", "SetVehicleEngineTorqueMultiplier", "SetVehicleGravityAmount", "SetVehicleHandlingFloat"],
   weapon: ["AddAmmoToPed", "AddAmmoToPedByType", "AddPedAmmo", "RefillAmmoInstantly", "PedSkipNextReloading", "SetAmmoInClip", "SetPedAmmo", "SetPedAmmoByType", "GiveWeaponToPed", "RemoveAllPedWeapons", "RemoveWeaponFromPed", "SetWeaponDamageModifier", "SetWeaponDamageModifierThisFrame", "N_0x4757f00bc6323cfe", "CreateWeaponObject"],
-  entity: ["CreateObject", "CreateObjectNoOffset", "CreateVehicle", "CreatePed", "CreatePedInsideVehicle", "ClonePed", "ClonePedEx", "NetworkRegisterEntityAsNetworked", "AddExplosion", "AddOwnedExplosion", "StartNetworkedParticleFxLoopedOnEntity", "StartNetworkedParticleFxLoopedOnEntityBone", "StartNetworkedParticleFxNonLoopedAtCoord", "StartNetworkedParticleFxNonLoopedOnEntity", "StartNetworkedParticleFxNonLoopedOnEntityBone", "StartNetworkedParticleFxNonLoopedOnPedBone"],
+  entity: ["CreateObject", "CreateObjectNoOffset", "CreateVehicle", "CreateVehicleServerSetter", "CreatePed", "CreatePedInsideVehicle", "ClonePed", "ClonePedEx", "NetworkRegisterEntityAsNetworked", "AddExplosion", "AddOwnedExplosion", "StartNetworkedParticleFxLoopedOnEntity", "StartNetworkedParticleFxLoopedOnEntityBone", "StartNetworkedParticleFxNonLoopedAtCoord", "StartNetworkedParticleFxNonLoopedOnEntity", "StartNetworkedParticleFxNonLoopedOnEntityBone", "StartNetworkedParticleFxNonLoopedOnPedBone"],
   camera: ["CreateCam", "CreateCamera", "CreateCamWithParams", "CreateCameraWithParams", "DestroyCam", "DestroyAllCams", "RenderScriptCams", "NetworkSetInSpectatorMode", "NetworkSetInSpectatorModeExtended"],
   ui: ["DisplayOnscreenKeyboard", "DisplayOnscreenKeyboardWithLongerInitialString", "UpdateOnscreenKeyboard", "SetMouseCursorActiveThisFrame", "ShowCursorThisFrame", "DisableAllControlActions", "DisableControlAction", "RequestStreamedTextureDict", "DrawSprite", "CreateRuntimeTxd", "RequestScaleformMovie", "RequestScaleformMovie_2"],
   voice: ["MumbleSetTalkerProximity", "NetworkSetTalkerProximity", "MumbleSetAudioOutputDistance"],
@@ -1066,6 +1066,7 @@ const serverRuntime = {
   IsPedAPlayer: (ped) => ped === 91,
   NetworkGetEntityOwner: () => 42,
   CreateVehicle: (model) => model,
+  CreateVehicleServerSetter: (model) => model,
   SetVehicleFixed: () => true,
 };
 serverRuntime.globalThis = serverRuntime;
@@ -1074,6 +1075,11 @@ serverRuntime.SetVehicleFixed(77);
 assert.deepEqual(serverObservations.shift(), { nativeName: "SetVehicleFixed", targetOrDetail: 42 });
 assert.equal(serverRuntime.CreateVehicle(12345), 12345);
 assert.deepEqual(serverObservations.shift(), { nativeName: "CreateVehicle", targetOrDetail: 12345 });
+assert.equal(serverRuntime.CreateVehicleServerSetter("adder"), "adder");
+assert.deepEqual(serverObservations.shift(), {
+  nativeName: "CreateVehicleServerSetter",
+  targetOrDetail: "adder",
+});
 
 const emittedEvents = [];
 const eventIntents = [];

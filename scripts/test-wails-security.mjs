@@ -7560,6 +7560,92 @@ assert.match(server, /function WailsSessionSecurityPrivate\.hasClientReportActio
 assert.match(server, /clientReportDeliveryGraceMs = 5000/);
 assert.match(server, /expiresAt = \(expiresAt \+ WailsSessionSecurityPrivate\.clientReportDeliveryGraceMs\)/);
 assert.match(server, /WailsSessionSecurityPrivate\.clientReportActionWindows\[src\] = nil/);
+assert.match(sharedLua, /installEntityIntentHook\('CreateVehicleServerSetter'/);
+assert.match(sharedJs, /\["CreateVehicleServerSetter", \(model\) => model\]/);
+assert.match(server, /CreateVehicleServerSetter = 'entity'/);
+assert.match(server, /CreateVehicleServerSetter = 2/);
+const txAdminVehicleAuthorization = blockBetween(
+  server,
+  "AddEventHandler('txsv:logger:menuEvent'",
+  "function WailsSessionSecurityPrivate.handleInstalledBackdoorFinding",
+);
+assert.match(txAdminVehicleAuthorization, /trustedGetInvokingResource\(\) ~= 'monitor'/);
+assert.match(txAdminVehicleAuthorization, /GetResourceState\('monitor'\) ~= 'started'/);
+assert.match(txAdminVehicleAuthorization, /action ~= 'spawnVehicle'/);
+assert.match(txAdminVehicleAuthorization, /allowed ~= true/);
+assert.match(txAdminVehicleAuthorization, /recordInstalledEntityIntent\([\s\S]*?'CreateVehicleServerSetter'/);
+assert.match(txAdminVehicleAuthorization, /grantPlayerAction\([\s\S]*?'entity'/);
+const txAdminVehicleAuthorizationVm = lauxlib.luaL_newstate();
+lualib.luaL_openlibs(txAdminVehicleAuthorizationVm);
+const txAdminVehicleAuthorizationVector = `
+  local handlers, invokingResource = {}, nil
+  local intentCalls, grantCalls = 0, 0
+  local WailsSessionSecurityPrivate = {
+    installedActionDurationMs = 3000,
+    recordInstalledEntityIntent = function(target, nativeName, model, resource)
+      assert(target == 42)
+      assert(nativeName == 'CreateVehicleServerSetter')
+      assert(model == 'adder')
+      assert(resource == 'monitor')
+      intentCalls = intentCalls + 1
+      return true
+    end,
+    grantPlayerAction = function(target, action, duration, scope)
+      assert(target == 42 and action == 'entity' and duration == 3000)
+      assert(scope.remainingUses == 4)
+      assert(scope.nativeName == 'CreateVehicleServerSetter')
+      assert(scope.detail == 'adder' and scope.resource == 'monitor')
+      grantCalls = grantCalls + 1
+      return true
+    end,
+  }
+  local function trustedGetInvokingResource() return invokingResource end
+  local function GetResourceState(name) return name == 'monitor' and 'started' or 'missing' end
+  local function GetPlayerName(target) return target == 42 and 'Admin' or nil end
+  local function AddEventHandler(name, callback) handlers[name] = callback end
+  ${txAdminVehicleAuthorization}
+  local callback = assert(handlers['txsv:logger:menuEvent'])
+  invokingResource = nil
+  callback(42, 'spawnVehicle', true, 'adder')
+  invokingResource = 'evil-resource'
+  callback(42, 'spawnVehicle', true, 'adder')
+  invokingResource = 'monitor'
+  callback(42, 'spawnVehicle', false, 'adder')
+  callback(42, 'deleteVehicle', true, 'adder')
+  callback(42, 'spawnVehicle', true, 'adder\\nforged')
+  assert(intentCalls == 0 and grantCalls == 0)
+  callback(42, 'spawnVehicle', true, 'adder')
+  assert(intentCalls == 1 and grantCalls == 1)
+  return true
+`;
+assert.equal(
+  lauxlib.luaL_loadstring(
+    txAdminVehicleAuthorizationVm,
+    to_luastring(txAdminVehicleAuthorizationVector),
+  ),
+  lua.LUA_OK,
+  "txAdmin vehicle authorization vector must compile",
+);
+assert.equal(
+  lua.lua_pcall(txAdminVehicleAuthorizationVm, 0, 1, 0),
+  lua.LUA_OK,
+  "only monitor's already-allowed exact spawn may create a Wails entity grant",
+);
+assert.equal(lua.lua_toboolean(txAdminVehicleAuthorizationVm, -1), true);
+lua.lua_close(txAdminVehicleAuthorizationVm);
+const isolatedVehicleProtection = blockBetween(
+  client,
+  "if enabled('AntiSpawnIsolatedVehicles') and firstObservedVehicle",
+  "if enabled('AntiVoiceExploits') then",
+);
+assert.match(isolatedVehicleProtection, /Trusted\.HasActionGrant\(\s*'entity',\s*'CreateVehicleServerSetter',\s*model/);
+assert.match(isolatedVehicleProtection, /if not preserveAuthorizedVehicle then deleteVehicle\(/);
+assert.match(isolatedVehicleProtection, /report\('AntiSpawnIsolatedVehicles'/);
+assert.ok(
+  isolatedVehicleProtection.indexOf("if not preserveAuthorizedVehicle then deleteVehicle(")
+    < isolatedVehicleProtection.indexOf("report('AntiSpawnIsolatedVehicles'"),
+  "a local txAdmin grant may prevent destructive cleanup but must never suppress the server report",
+);
 const legacyClientGrantBoundary = blockBetween(
   client,
   "local function hasGrant(action)",

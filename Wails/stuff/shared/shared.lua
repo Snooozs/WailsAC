@@ -886,6 +886,7 @@ installHook('RemoveAllPedWeapons', 'weapon', playerPedTarget, function() return 
 installEntityIntentHook('CreateObject', function(model) return model end)
 installEntityIntentHook('CreateObjectNoOffset', function(model) return model end)
 installEntityIntentHook('CreateVehicle', function(model) return model end)
+installEntityIntentHook('CreateVehicleServerSetter', function(model) return model end)
 installEntityIntentHook('CreatePed', function(_, model) return model end)
 installEntityIntentHook('CreatePedInsideVehicle', function(_, _, model) return model end)
 installEntityIntentHook('ClonePed', entityModel)
