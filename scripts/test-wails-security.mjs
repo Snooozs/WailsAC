@@ -2163,6 +2163,10 @@ const livePlayerStateBlock = blockBetween(
   "local function broadcastLiveState()",
 );
 assert.match(livePlayerStateBlock, /state\.ped = nil/);
+assert.match(livePlayerStateBlock, /state\.vehicleStateKnown = nil/);
+assert.match(livePlayerStateBlock, /state\.vehicleEntity = nil/);
+assert.match(livePlayerStateBlock, /state\.routingBucket = nil/);
+assert.match(livePlayerStateBlock, /state\.status == 'UNKNOWN'[\s\S]*state\.status = 'ON_FOOT'/);
 assert.match(livePlayerStateBlock, /strict schema/);
 assert.match(client, /local transportBacking = \{\}/);
 assert.doesNotMatch(client, /local transportBacking = \{\s*Send\s*=/);
@@ -6573,6 +6577,16 @@ const serverMovementMirror = blockBetween(
 );
 assert.match(serverMovementMirror, /local teleportCandidate = enabled\('Teleport'\) and distance > 50/);
 assert.match(serverMovementMirror, /local movementCandidate = teleportCandidate or speedCandidate[\s\S]*local granted = movementCandidate[\s\S]*hasActionGrant\(src, 'movement'\)/);
+assert.match(serverMovementMirror, /current\.vehicleStateKnown ~= true/);
+assert.match(serverMovementMirror, /previous\.routingBucket ~= current\.routingBucket/);
+assert.match(serverMovementMirror, /current\.onFootStableSince =[\s\S]*stableOnFootMs < 3000/);
+assert.doesNotMatch(
+  serverMovementMirror,
+  /ban\(src, 'NoClip'/,
+  "coordinate/velocity replication mismatch must never be sufficient for a direct NoClip ban",
+);
+assert.match(serverMovementMirror, /NoClip vertical replication candidate[\s\S]*diagnostic only/);
+assert.match(serverMovementMirror, /NoClip horizontal replication candidate[\s\S]*diagnostic only/);
 assert.doesNotMatch(
   serverMovementMirror,
   /local previous = trustedMovement\[src\][\s\S]*local granted = WailsSessionSecurityPrivate\.hasActionGrant/,
@@ -6592,6 +6606,78 @@ const trustedPlayerStateReader = blockBetween(
 assert.match(trustedPlayerStateReader, /or x ~= x or y ~= y or z ~= z/);
 assert.match(trustedPlayerStateReader, /math\.abs\(x\) >= math\.huge/);
 assert.match(trustedPlayerStateReader, /type\(result\) == 'number' and result == result[\s\S]*math\.abs\(result\) < math\.huge/);
+assert.match(trustedPlayerStateReader, /trustedPcall\(GetVehiclePedIsIn, ped, false\)/);
+assert.match(trustedPlayerStateReader, /local inVehicle = vehicleEntity ~= 0 or anyVehicle/);
+assert.match(trustedPlayerStateReader, /local status = 'UNKNOWN'/);
+assert.match(trustedPlayerStateReader, /vehicleStateKnown = vehicleStateKnown/);
+assert.match(trustedPlayerStateReader, /routingBucket = routingBucket/);
+const trustedPlayerStateVehicleVm = lauxlib.luaL_newstate();
+lualib.luaL_openlibs(trustedPlayerStateVehicleVm);
+const trustedPlayerStateVehicleVector = `
+  local vehicleValue, vehicleFails, anyVehicleValue = 0, false, false
+  local WailsSessionSecurityPrivate = {
+    resourceBootId = 'boot',
+    ensureConnectionEpoch = function() return 9 end,
+  }
+  local trustedPcall = pcall
+  local function GetPlayerPed() return 100 end
+  local function GetEntityCoords() return { x = 1, y = 2, z = 3 } end
+  local function GetEntityHealth() return 200 end
+  local function GetVehiclePedIsIn()
+    if vehicleFails then error('replication unavailable') end
+    return vehicleValue
+  end
+  local function IsPedInAnyVehicle() return anyVehicleValue end
+  local function IsPedSwimming() return false end
+  local function GetEntitySpeed(entity) return entity == 777 and 20 or 0.2 end
+  local function GetEntityModel() return 123 end
+  local function GetPlayerName() return 'Player' end
+  local function GetPlayerIdentifierByType() return 'license:test' end
+  local function GetPlayerPing() return 25 end
+  local function GetPedArmour() return 0 end
+  local function GetEntityHeading() return 90 end
+  local function GetPlayerRoutingBucket() return 4 end
+  ${trustedPlayerStateReader}
+
+  vehicleValue, vehicleFails, anyVehicleValue = 777, false, false
+  local state = assert(readTrustedPlayerState(42))
+  assert(state.status == 'IN_VEHICLE')
+  assert(state.vehicleStateKnown == true and state.vehicleEntity == 777)
+  assert(state.vehicle and state.vehicle.speed == 20 and state.routingBucket == 4)
+
+  vehicleValue, vehicleFails, anyVehicleValue = 0, false, true
+  state = assert(readTrustedPlayerState(42))
+  assert(state.status == 'IN_VEHICLE' and state.vehicleStateKnown == true)
+  assert(state.vehicleEntity == nil)
+
+  vehicleValue, vehicleFails, anyVehicleValue = 0, true, false
+  state = assert(readTrustedPlayerState(42))
+  assert(state.status == 'UNKNOWN' and state.vehicleStateKnown == false)
+
+  vehicleValue, vehicleFails, anyVehicleValue = 0, false, false
+  state = assert(readTrustedPlayerState(42))
+  assert(state.status == 'ON_FOOT' and state.vehicleStateKnown == true)
+  return true
+`;
+assert.equal(
+  lauxlib.luaL_loadstring(
+    trustedPlayerStateVehicleVm,
+    to_luastring(trustedPlayerStateVehicleVector),
+  ),
+  lua.LUA_OK,
+  "trusted vehicle-state vector must compile",
+);
+const trustedPlayerStateVehicleStatus = lua.lua_pcall(trustedPlayerStateVehicleVm, 0, 1, 0);
+const trustedPlayerStateVehicleError = trustedPlayerStateVehicleStatus === lua.LUA_OK
+  ? ""
+  : to_jsstring(lua.lua_tostring(trustedPlayerStateVehicleVm, -1));
+assert.equal(
+  trustedPlayerStateVehicleStatus,
+  lua.LUA_OK,
+  `trusted vehicle-state vector must run: ${trustedPlayerStateVehicleError}`,
+);
+assert.equal(lua.lua_toboolean(trustedPlayerStateVehicleVm, -1), true);
+lua.lua_close(trustedPlayerStateVehicleVm);
 
 const requestInitHandler = blockBetween(
   server,

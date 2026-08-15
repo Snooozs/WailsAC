@@ -40,9 +40,23 @@ assert.match(client, /trustedBanPlayer\('NoClip', 'Player tried to use noclip \(
 assert.match(client, /local function legacyNcEnabled\(\)[\s\S]*isDetectionEnabled\('NoClip'\)/);
 assert.match(server, /'noclip-horizontal', 3, 10000/);
 assert.match(server, /distance > 10 and movementRate > 12 and current\.speed < 1\.5/);
+const movementMirrorStart = server.indexOf("if sampleMovement and (enabled('Teleport')");
+const movementMirrorEnd = server.indexOf("local function foreignPlayerPed", movementMirrorStart);
+assert.ok(movementMirrorStart >= 0 && movementMirrorEnd > movementMirrorStart);
+const movementMirror = server.slice(movementMirrorStart, movementMirrorEnd);
+assert.doesNotMatch(movementMirror, /ban\(src, 'NoClip'/);
+assert.match(movementMirror, /diagnostic only/);
+assert.match(movementMirror, /stableOnFootMs < 3000/);
+assert.match(movementMirror, /previous\.routingBucket ~= current\.routingBucket/);
 
 function movementFindings(sample) {
-  if (sample.granted || sample.status !== "ON_FOOT" || sample.health <= 0 || !sample.sameGeneration) {
+  if (sample.granted
+      || sample.status !== "ON_FOOT"
+      || sample.vehicleStateKnown !== true
+      || sample.health <= 0
+      || !sample.sameGeneration
+      || !sample.sameRoutingBucket
+      || sample.stableOnFootMs < 3000) {
     return [];
   }
   const movementRate = sample.distance / Math.max(0.001, sample.elapsedSeconds);
@@ -61,6 +75,9 @@ const base = {
   granted: false,
   health: 200,
   sameGeneration: true,
+  sameRoutingBucket: true,
+  stableOnFootMs: 5000,
+  vehicleStateKnown: true,
   status: "ON_FOOT",
 };
 assert.deepEqual(movementFindings({ ...base, distance: 13, dz: 0, speed: 0.2 }), ["noclip-horizontal"]);
@@ -68,6 +85,25 @@ assert.deepEqual(movementFindings({ ...base, distance: 13, dz: 2, speed: 0.2 }),
 assert.deepEqual(movementFindings({ ...base, distance: 20, dz: 0, speed: 20 }), ["speed"]);
 assert.deepEqual(movementFindings({ ...base, distance: 13, dz: 0, speed: 0.2, granted: true }), []);
 assert.deepEqual(movementFindings({ ...base, distance: 13, dz: 0, speed: 0.2, sameGeneration: false }), []);
+assert.deepEqual(movementFindings({ ...base, distance: 13, dz: 0, speed: 0.2, status: "IN_VEHICLE" }), []);
+assert.deepEqual(movementFindings({ ...base, distance: 13, dz: 0, speed: 0.2, status: "UNKNOWN" }), []);
+assert.deepEqual(movementFindings({ ...base, distance: 13, dz: 0, speed: 0.2, vehicleStateKnown: false }), []);
+assert.deepEqual(movementFindings({ ...base, distance: 13, dz: 0, speed: 0.2, sameRoutingBucket: false }), []);
+assert.deepEqual(movementFindings({ ...base, distance: 13, dz: 0, speed: 0.2, stableOnFootMs: 2999 }), []);
+
+function directlyEnforcedMovementFindings(sample) {
+  return movementFindings(sample).filter((finding) => finding === "teleport" || finding === "speed");
+}
+assert.deepEqual(
+  directlyEnforcedMovementFindings({ ...base, distance: 13, dz: 0, speed: 0.2 }),
+  [],
+  "horizontal replication mismatch is diagnostics, not standalone ban evidence",
+);
+assert.deepEqual(
+  directlyEnforcedMovementFindings({ ...base, distance: 13, dz: 2, speed: 0.2 }),
+  [],
+  "vertical replication mismatch is diagnostics, not standalone ban evidence",
+);
 
 function confirmedAfter(samples, finding, threshold) {
   let series = 0;

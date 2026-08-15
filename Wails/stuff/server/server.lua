@@ -10746,18 +10746,42 @@ local function readTrustedPlayerState(playerId)
         and math.max(0, rawHealth - 100)
         or 0
 
-    local status = 'ON_FOOT'
-    local inVehicle = false
+    -- `IsPedInAnyVehicle` can briefly replicate false while the server is already moving the ped
+    -- with its vehicle. Previously that single value selected ON_FOOT and the movement sampler then
+    -- interpreted vehicle displacement plus stale ped velocity as NoClip. Query the official
+    -- server-side vehicle getter independently and fail safe on missing/contradictory state.
+    local vehicleEntity = 0
+    local vehicleProbeKnown = false
+    if type(GetVehiclePedIsIn) == 'function' then
+        local vehicleOk, value = trustedPcall(GetVehiclePedIsIn, ped, false)
+        if vehicleOk and type(value) == 'number' and value == value
+            and math.abs(value) < math.huge and value == math.floor(value) and value >= 0
+        then
+            vehicleEntity = value
+            vehicleProbeKnown = true
+        end
+    end
+    local anyVehicleProbeKnown = false
+    local anyVehicle = false
     if type(IsPedInAnyVehicle) == 'function' then
         local inVehicleOk, value = trustedPcall(IsPedInAnyVehicle, ped, false)
-        inVehicle = inVehicleOk and value == true
+        if inVehicleOk and type(value) == 'boolean' then
+            anyVehicleProbeKnown = true
+            anyVehicle = value
+        end
     end
+    local inVehicle = vehicleEntity ~= 0 or anyVehicle
+    local vehicleStateKnown = vehicleProbeKnown or inVehicle
+
+    local status = 'UNKNOWN'
     if health <= 0 then
         status = 'DEAD'
     elseif type(IsPedSwimming) == 'function' and IsPedSwimming(ped) then
         status = 'SWIMMING'
     elseif inVehicle then
         status = 'IN_VEHICLE'
+    elseif vehicleStateKnown and (not anyVehicleProbeKnown or anyVehicle == false) then
+        status = 'ON_FOOT'
     end
 
     local speed = nil
@@ -10784,17 +10808,24 @@ local function readTrustedPlayerState(playerId)
     end
 
     local vehicle = nil
-    if inVehicle and type(GetVehiclePedIsIn) == 'function' then
-        local ok, vehicleEntity = pcall(GetVehiclePedIsIn, ped, false)
-        if ok and vehicleEntity and vehicleEntity ~= 0 then
-            local modelOk, model = pcall(GetEntityModel, vehicleEntity)
-            local vSpeedOk, vSpeed = pcall(GetEntitySpeed, vehicleEntity)
-            local vHealthOk, vHealth = pcall(GetEntityHealth, vehicleEntity)
-            vehicle = {
-                model = modelOk and tostring(model) or nil,
-                speed = vSpeedOk and vSpeed or nil,
-                health = vHealthOk and vHealth or nil,
-            }
+    if vehicleEntity ~= 0 then
+        local modelOk, model = pcall(GetEntityModel, vehicleEntity)
+        local vSpeedOk, vSpeed = pcall(GetEntitySpeed, vehicleEntity)
+        local vHealthOk, vHealth = pcall(GetEntityHealth, vehicleEntity)
+        vehicle = {
+            model = modelOk and tostring(model) or nil,
+            speed = vSpeedOk and vSpeed or nil,
+            health = vHealthOk and vHealth or nil,
+        }
+    end
+
+    local routingBucket = nil
+    if type(GetPlayerRoutingBucket) == 'function' then
+        local bucketOk, value = trustedPcall(GetPlayerRoutingBucket, targetId)
+        if bucketOk and type(value) == 'number' and value == value
+            and math.abs(value) < math.huge and value == math.floor(value) and value >= 0
+        then
+            routingBucket = value
         end
     end
 
@@ -10834,6 +10865,9 @@ local function readTrustedPlayerState(playerId)
         heading = heading,
         position = { x = x, y = y, z = z },
         status = status,
+        vehicleStateKnown = vehicleStateKnown,
+        vehicleEntity = vehicleEntity ~= 0 and vehicleEntity or nil,
+        routingBucket = routingBucket,
         speed = speed,
         weapon = weapon,
         ammo = ammo,
@@ -10895,12 +10929,16 @@ local function readPlayerState(playerId)
     local state = readTrustedPlayerState(playerId)
     if not state then return nil end
 
-    -- `ped` is deliberately retained by Wails.GetTrustedPlayerState for server-side authority
-    -- checks below, but it is an internal entity handle rather than part of the Panel wire
-    -- contract. handlePlayerState() uses a strict schema; forwarding this one extra field made
-    -- ingress reject the ENTIRE otherwise-valid snapshot as `invalid_body`, leaving Players and
-    -- Multistream empty while the aggregate heartbeat still showed the correct player count.
+    -- Internal authority fields are deliberately retained by Wails.GetTrustedPlayerState for the
+    -- server-side checks below, but are not part of the Panel wire contract. handlePlayerState()
+    -- uses a strict schema; forwarding any one of them rejects the entire otherwise-valid batch.
     state.ped = nil
+    state.vehicleStateKnown = nil
+    state.vehicleEntity = nil
+    state.routingBucket = nil
+    -- UNKNOWN is intentionally fail-safe for enforcement. The dashboard has no security meaning
+    -- and its stable public enum predates this internal state, so retain its neutral display value.
+    if state.status == 'UNKNOWN' then state.status = 'ON_FOOT' end
 
     local clientState = clientLiveState[tonumber(playerId)]
     if clientState then
@@ -12623,84 +12661,112 @@ LPH_NO_VIRTUALIZE(function()
                             local current = readTrustedPlayerState(src)
                             local previous = trustedMovement[src]
                             if not current or current.status ~= 'ON_FOOT'
+                                or current.vehicleStateKnown ~= true
+                                or current.routingBucket == nil
                                 or current.health <= 0 or not previous
                                 or previous.connectionEpoch ~= current.connectionEpoch
                                 or previous.ped ~= current.ped or previous.status ~= 'ON_FOOT'
+                                or previous.vehicleStateKnown ~= true
+                                or previous.routingBucket == nil
+                                or previous.routingBucket ~= current.routingBucket
                             then
+                                if current then
+                                    current.sampledAt = now
+                                    current.onFootStableSince = current.status == 'ON_FOOT'
+                                        and current.vehicleStateKnown == true
+                                        and current.routingBucket ~= nil
+                                        and now or nil
+                                end
                                 trustedMovement[src] = current
                                 serverMovementStrikes[src] = nil
                             else
-                                local elapsedMs = WailsSessionSecurityPrivate.timerElapsed(now, previous.sampledAt)
-                                local elapsed = math.max(0.001, elapsedMs / 1000)
-                                local dx = current.position.x - previous.position.x
-                                local dy = current.position.y - previous.position.y
-                                local dz = current.position.z - previous.position.z
-                                local distance = math.sqrt(dx * dx + dy * dy + dz * dz)
-                                local movementRate = distance / elapsed
-                                local teleportCandidate = enabled('Teleport') and distance > 50
-                                local speedCandidate = enabled('SpeedHack') and type(current.speed) == 'number'
-                                    and current.speed > 15 and movementRate > 12
-                                local verticalNoClipCandidate = enabled('NoClip') and type(current.speed) == 'number'
-                                    and movementRate > 8 and current.speed < 1.5 and math.abs(dz) > 1.5
-                                local horizontalNoClipCandidate = enabled('NoClip') and type(current.speed) == 'number'
-                                    and distance > 10 and movementRate > 12 and current.speed < 1.5
-                                    and math.abs(dz) <= 1.5
-                                local movementCandidate = teleportCandidate or speedCandidate
-                                    or verticalNoClipCandidate or horizontalNoClipCandidate
-                                -- Grants are one-shot capabilities for an actual protected action.
-                                -- Do not consume one on a baseline or clean sample before the
-                                -- framework's delayed client teleport has replicated to OneSync.
-                                local persistentMovementAuthorization =
-                                    teleportCandidate and WailsSessionSecurityPrivate.hasInstalledPersistentDetection(
-                                        src,
-                                        'Teleport'
-                                    )
-                                    or speedCandidate and WailsSessionSecurityPrivate.hasInstalledPersistentDetection(
-                                        src,
-                                        'SpeedHack'
-                                    )
-                                    or (verticalNoClipCandidate or horizontalNoClipCandidate)
-                                        and WailsSessionSecurityPrivate.hasInstalledPersistentDetection(src, 'NoClip')
-                                local granted = movementCandidate and (
-                                    persistentMovementAuthorization
-                                    or WailsSessionSecurityPrivate.hasActionGrant(src, 'movement')
+                                current.onFootStableSince = type(previous.onFootStableSince) == 'number'
+                                    and previous.onFootStableSince or previous.sampledAt or now
+                                local stableOnFootMs = WailsSessionSecurityPrivate.timerElapsed(
+                                    now,
+                                    current.onFootStableSince
                                 )
-                                if granted then
+                                if stableOnFootMs < 3000 then
+                                    -- Enter/exit replication can alternate between a ped and its
+                                    -- vehicle for multiple OneSync frames. Re-baseline through that
+                                    -- transition instead of accumulating a gameplay strike.
                                     serverMovementStrikes[src] = nil
-                                elseif teleportCandidate then
-                                    local confirmed = strikeState(serverMovementStrikes, src, 'teleport', 2, 8000)
-                                    if confirmed then
-                                        ban(src, 'Teleport', ('Server confirmed repeated %.1fm on-foot displacement'):format(distance))
+                                else
+                                    local elapsedMs = WailsSessionSecurityPrivate.timerElapsed(now, previous.sampledAt)
+                                    local elapsed = math.max(0.001, elapsedMs / 1000)
+                                    local dx = current.position.x - previous.position.x
+                                    local dy = current.position.y - previous.position.y
+                                    local dz = current.position.z - previous.position.z
+                                    local distance = math.sqrt(dx * dx + dy * dy + dz * dz)
+                                    local movementRate = distance / elapsed
+                                    local teleportCandidate = enabled('Teleport') and distance > 50
+                                    local speedCandidate = enabled('SpeedHack') and type(current.speed) == 'number'
+                                        and current.speed > 15 and movementRate > 12
+                                    local verticalNoClipCandidate = enabled('NoClip') and type(current.speed) == 'number'
+                                        and movementRate > 8 and current.speed < 1.5 and math.abs(dz) > 1.5
+                                    local horizontalNoClipCandidate = enabled('NoClip') and type(current.speed) == 'number'
+                                        and distance > 10 and movementRate > 12 and current.speed < 1.5
+                                        and math.abs(dz) <= 1.5
+                                    local movementCandidate = teleportCandidate or speedCandidate
+                                        or verticalNoClipCandidate or horizontalNoClipCandidate
+                                    -- Grants are one-shot capabilities for an actual protected action.
+                                    -- Do not consume one on a baseline or clean sample before the
+                                    -- framework's delayed client teleport has replicated to OneSync.
+                                    local persistentMovementAuthorization =
+                                        teleportCandidate and WailsSessionSecurityPrivate.hasInstalledPersistentDetection(
+                                            src,
+                                            'Teleport'
+                                        )
+                                        or speedCandidate and WailsSessionSecurityPrivate.hasInstalledPersistentDetection(
+                                            src,
+                                            'SpeedHack'
+                                        )
+                                        or (verticalNoClipCandidate or horizontalNoClipCandidate)
+                                            and WailsSessionSecurityPrivate.hasInstalledPersistentDetection(src, 'NoClip')
+                                    local granted = movementCandidate and (
+                                        persistentMovementAuthorization
+                                        or WailsSessionSecurityPrivate.hasActionGrant(src, 'movement')
+                                    )
+                                    if granted then
+                                        serverMovementStrikes[src] = nil
+                                    elseif teleportCandidate then
+                                        local confirmed = strikeState(serverMovementStrikes, src, 'teleport', 2, 8000)
+                                        if confirmed then
+                                            ban(src, 'Teleport', ('Server confirmed repeated %.1fm on-foot displacement'):format(distance))
+                                        end
                                     end
-                                end
-                                if not granted and speedCandidate then
-                                    local confirmed = strikeState(serverMovementStrikes, src, 'speed', 4, 8000)
-                                    if confirmed then
-                                        ban(src, 'SpeedHack', ('Server confirmed sustained on-foot speed %.2fm/s'):format(current.speed))
+                                    if not granted and speedCandidate then
+                                        local confirmed = strikeState(serverMovementStrikes, src, 'speed', 4, 8000)
+                                        if confirmed then
+                                            ban(src, 'SpeedHack', ('Server confirmed sustained on-foot speed %.2fm/s'):format(current.speed))
+                                        end
+                                    elseif not granted and serverMovementStrikes[src] then
+                                        serverMovementStrikes[src].speed = nil
                                     end
-                                elseif not granted and serverMovementStrikes[src] then
-                                    serverMovementStrikes[src].speed = nil
-                                end
-                                if not granted and verticalNoClipCandidate then
-                                    local confirmed = strikeState(serverMovementStrikes, src, 'noclip', 3, 10000)
-                                    if confirmed then
-                                        ban(src, 'NoClip', ('Server confirmed movement/replication mismatch %.2fm/s'):format(movementRate))
+                                    -- Coordinate/velocity disagreement is not independent proof:
+                                    -- OneSync can transiently move a ped with a vehicle while its ped
+                                    -- velocity and vehicle membership arrive on different frames.
+                                    -- Keep both shapes as bounded diagnostics, never as a direct ban.
+                                    if not granted and verticalNoClipCandidate then
+                                        local confirmed = strikeState(serverMovementStrikes, src, 'noclip', 3, 10000)
+                                        if confirmed then
+                                            logPlayerDev(src, ('NoClip vertical replication candidate %.2fm/s (diagnostic only)'):format(
+                                                movementRate
+                                            ))
+                                        end
+                                    elseif not granted and serverMovementStrikes[src] then
+                                        serverMovementStrikes[src].noclip = nil
                                     end
-                                elseif not granted and serverMovementStrikes[src] then
-                                    serverMovementStrikes[src].noclip = nil
-                                end
-                                -- A horizontal toggle-and-restore path can keep dz close to zero.
-                                -- Repeated large coordinate deltas with nearly stationary replicated
-                                -- velocity are a separate server-observed contradiction. Three hits,
-                                -- the existing movement-grant gate above and the ordinary NoClip
-                                -- switch keep legitimate scripted teleports out of this path.
-                                if not granted and horizontalNoClipCandidate then
-                                    local confirmed = strikeState(serverMovementStrikes, src, 'noclip-horizontal', 3, 10000)
-                                    if confirmed then
-                                        ban(src, 'NoClip', ('Server confirmed horizontal movement/replication mismatch %.2fm/s'):format(movementRate))
+                                    if not granted and horizontalNoClipCandidate then
+                                        local confirmed = strikeState(serverMovementStrikes, src, 'noclip-horizontal', 3, 10000)
+                                        if confirmed then
+                                            logPlayerDev(src, ('NoClip horizontal replication candidate %.2fm/s (diagnostic only)'):format(
+                                                movementRate
+                                            ))
+                                        end
+                                    elseif not granted and serverMovementStrikes[src] then
+                                        serverMovementStrikes[src]['noclip-horizontal'] = nil
                                     end
-                                elseif not granted and serverMovementStrikes[src] then
-                                    serverMovementStrikes[src]['noclip-horizontal'] = nil
                                 end
                                 current.sampledAt = now
                                 trustedMovement[src] = current
