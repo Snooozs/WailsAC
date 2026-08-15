@@ -2470,6 +2470,9 @@ assert.doesNotMatch(internalAddEventHandlerBlock, /Trusted\.xpcall\(callback/);
 assert.match(internalAddEventHandlerBlock, /Trusted\.pcall\(trustedCallback, \.\.\.\)/);
 assert.match(internalAddEventHandlerBlock, /callbackA == callbackB or callbackA == callbackC/);
 assert.match(internalAddEventHandlerBlock, /event-callback-upvalue:/);
+assert.match(internalAddEventHandlerBlock, /local callbackVerifier = function\(\)/);
+assert.match(internalAddEventHandlerBlock, /expectedCallbackA[\s\S]*expectedCallbackE/);
+assert.match(internalAddEventHandlerBlock, /callbackVerifier = callbackVerifier/);
 assert.match(
   internalAddEventHandlerBlock,
   /if runningThread and previousLease ~= true then Trusted\.WailsCoroutines\[runningThread\] = nil end/,
@@ -2494,6 +2497,12 @@ assert.match(protectedHandlerRegistrationBlock, /records\[capsule\] = count/);
 assert.match(protectedHandlerWatchdogBlock, /trustedLedger\('count'\)/);
 assert.match(protectedHandlerWatchdogBlock, /trustedLedger\('record', recordIndex\)/);
 assert.match(protectedHandlerWatchdogBlock, /trustedLedger\(\s*'active',\s*record\.registration\s*\)/);
+assert.match(protectedHandlerWatchdogBlock, /Trusted\.pcall\(record\.callbackVerifier\)/);
+assert.doesNotMatch(
+  protectedHandlerWatchdogBlock,
+  /upvalueName == 'callbackA'|event-callback-shape:/,
+  "protected callback integrity must not depend on debug-visible names that Luraph may rewrite",
+);
 assert.match(protectedHandlerWatchdogBlock, /event-ledger-authority-reference/);
 assert.match(protectedHandlerRegistrationBlock, /__wailsProtectedHandlerLedger/);
 assert.match(protectedHandlerWatchdogBlock, /event-canonical-count/);
@@ -10829,6 +10838,16 @@ const handlerSealVector = `
   assert(cacheRuns == 2 and laterStopRuns == 1)
   assert(#findings == findingsBeforeCacheBootstrap)
   authorityFenceRuns = 0
+
+  -- A real Luraph artifact may expose virtualized/renamed callback upvalues through debug APIs.
+  -- The semantic verifier must keep a clean protected handler valid without consulting those
+  -- source-level names or their original positions.
+  local genuineGetUpvalue = trustedDebugReferenceBaseline.getupvalue
+  trustedDebugReferenceBaseline.getupvalue = function() return 'Luraph virtualized', nil end
+  local findingsBeforeOpaqueCallbackShape = #findings
+  ${protectedHandlerWatchdogBlock}
+  assert(#findings == findingsBeforeOpaqueCallbackShape)
+  trustedDebugReferenceBaseline.getupvalue = genuineGetUpvalue
 
   -- Coherent deletion of the disposable aliases plus individual local/NUI callback deletion.
   Trusted.protectedNetEventHandlers = {}
