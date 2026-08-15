@@ -1836,11 +1836,10 @@ function WailsSessionSecurityPrivate.commitPolicySnapshot(snapshot, broadcast)
     end
     local previousConfig = detectionConfig
     local previousConfigRevision = WailsSessionSecurityPrivate.detectionConfigRevision
-    -- Evidence is temporarily hard-disabled at the resource boundary. The Panel value is still
-    -- parsed as part of the signed policy envelope for compatibility, but it must not be able to
-    -- re-enable capture or put a gameplay ban back onto the evidence-await path. Re-enabling this
-    -- feature later is an explicit source change, not a Panel toggle.
-    local effectiveGameplayProofEnabled = false
+    -- Gameplay proof is part of the authenticated policy snapshot. Normal detections use it as
+    -- their common evidence-before-enforcement contract; AntiCheatTamper remains immediate in the
+    -- ban choke point and therefore never waits on a client recorder or Panel upload.
+    local effectiveGameplayProofEnabled = snapshot.gameplayProofEnabled == true
     local disablePendingEvidence = gameplayProofEnabled
         and not effectiveGameplayProofEnabled
 
@@ -3296,6 +3295,7 @@ OFFLINE_STATE.validEvidenceAckData = function(result)
         or type(evidenceHash) ~= 'string'
         or evidenceHash:match('^[a-f0-9]+$') == nil
         or #evidenceHash ~= 64
+        or data.screenshotReady ~= true
     then
         return nil
     end
@@ -7034,7 +7034,7 @@ local function reportAndBanPlayer(src, detectionType, reason, dropIfOffline, onD
     local banIsolation = placePlayerInSoloSession(src, BAN_SOLO_BUCKET_BASE, 'ban', 300)
     WailsSessionSecurityPrivate.reviveRecentVictims(src)
     local enforcedImmediately = not gameplayProofEnabled
-        or (detectionType == 'AntiCheatTamper' and dropIfOffline == true)
+        or detectionType == 'AntiCheatTamper'
         or not banIsolation.active
 
     local banRecord = {
@@ -7104,13 +7104,6 @@ local function reportAndBanPlayer(src, detectionType, reason, dropIfOffline, onD
             { category = banRecord.detectionType, banId = banRecord.banId }
         )
     end
-    -- Freeze the connection state at the durable ban boundary. If the ban began offline, a
-    -- reconnect that happens while the client is still finishing its local evidence must not turn
-    -- that live worker back into a remote upload/ban request and postpone the kick. The worker
-    -- caches what it can locally, drops the player, releases ownership, and the reconnect spool
-    -- worker reconciles both clip and ban afterwards.
-    local ingressOfflineAtDurableBoundary = not ingress():wailsIsConnected()
-
     -- Evidence is an update to an already-safe basis record. The capture id is committed first,
     -- then the clip is fsynced into ingress.js's local resource spool. This path intentionally runs
     -- even while the external ingress socket is offline; only the later remote replay needs it.
@@ -7179,7 +7172,7 @@ local function reportAndBanPlayer(src, detectionType, reason, dropIfOffline, onD
         return
     end
 
-    if ingressOfflineAtDurableBoundary or not ingress():wailsIsConnected() then
+    if not ingress():wailsIsConnected() then
         log(('^1BANNED (offline, queued)^7 %s ^8|^7 %s ^8|^7 BAN-ID: %s'):format(
             playerName,
             banRecord.detectionType,
@@ -7275,92 +7268,103 @@ local function reportAndBanPlayer(src, detectionType, reason, dropIfOffline, onD
         return
     end
 
-    -- The basis ban and optional clip are durable locally now. Kick before either remote evidence
-    -- upload or the Panel ban ACK: control-plane loss can delay reconciliation, never enforcement.
-    -- The detached worker retains ownership of the durable record after playerDropped clears the
-    -- source-bound tables, and releases it only after a confirmed ACK or a safe queued fallback.
-    CreateThread(function()
-        Citizen.Wait(0)
-        if banRecord.evidenceCaptureId ~= nil
-            and not OFFLINE_STATE.resolveCachedEvidence(banRecord)
-        then
-            log(('^1BANNED (evidence queued)^7 %s ^8|^7 %s ^8|^7 BAN-ID: %s'):format(
-                playerName,
-                banRecord.detectionType,
-                banRecord.banId
-            ))
-            releaseRecord()
-            return
-        end
-        if not ingress():wailsIsConnected() then
-            log(('^1BANNED (offline, queued)^7 %s ^8|^7 %s ^8|^7 BAN-ID: %s'):format(
-                playerName,
-                banRecord.detectionType,
-                banRecord.banId
-            ))
-            releaseRecord()
-            return
-        end
-
-        local encodeOk, payload = OFFLINE_STATE.encodeIngressBan(banRecord)
-        if not encodeOk then
-            logDev('failed to encode ban payload for ' .. tostring(src) .. ': ' .. tostring(payload))
-            releaseRecord()
-            return
-        end
-        local result = callIngress(
-            function(banJson, requestId)
-                ingress():wailsReportBan(banJson, requestId)
-            end,
-            12000,
-            payload
-        )
-
-        local resultData = OFFLINE_STATE.validBanAckData(result, banRecord.banId)
-        if resultData then
-            if not operation.superseded then
-                local removed, removeReason = OFFLINE_STATE.removeDurableRecord(banRecord)
-                if not removed then
-                    if removeReason ~= 'superseded' then
-                        enterOfflineModeOrLockGate(
-                            'durable ban acknowledgement could not be committed'
-                        )
-                    end
-                    releaseRecord()
-                    return
-                end
-                local appealDiscordUrl = type(resultData.appealDiscordUrl) == 'string'
-                    and #resultData.appealDiscordUrl <= 2048
-                    and resultData.appealDiscordUrl
-                    or nil
-                local cacheEntry = {
-                    category = banRecord.detectionType,
-                    banId = resultData.banId,
-                    appealDiscordUrl = appealDiscordUrl,
-                }
-                for _, id in ipairs(banIdentifierValues) do
-                    WailsSessionSecurityPrivate.cacheBannedIdentifier(id, cacheEntry)
-                end
-                log(('^1The Player %s Was banned for %s^7 | BAN-ID: %s'):format(
-                    playerName,
-                    banRecord.detectionType,
-                    banRecord.banId
-                ))
-            end
-        elseif type(result) == 'table' and result.ok == true then
-            logDev('malformed ingress acknowledgement for ban; keeping it queued')
-            enterOfflineModeOrLockGate('malformed ban acknowledgement')
-        else
-            local resultError = type(result) == 'table' and result.error or 'unknown error'
-            logDev('failed to report ban to ingress-api: ' .. tostring(resultError))
+    -- Normal detections stay isolated until the complete clip has reached ingress-api. Its ACK is
+    -- emitted only after both clip.webm and screenshot.webp exist, so a successfully-created Panel
+    -- ban can never expose an evidence URL whose thumbnail is still racing in the background.
+    -- Every await is bounded by requestBanEvidence/callIngress. If capture, upload or control-plane
+    -- delivery fails, the durable local ban remains authoritative and the player is still removed;
+    -- no one can remain trapped indefinitely in the solo routing bucket.
+    if banRecord.evidenceCaptureId ~= nil
+        and not OFFLINE_STATE.resolveCachedEvidence(banRecord)
+    then
+        log(('^1BANNED (evidence queued)^7 %s ^8|^7 %s ^8|^7 BAN-ID: %s'):format(
+            playerName,
+            banRecord.detectionType,
+            banRecord.banId
+        ))
+        if markTerminal() then
+            dropForDetection(banRecord.detectionType)
         end
         releaseRecord()
-    end)
+        return
+    end
+    if not ingress():wailsIsConnected() then
+        log(('^1BANNED (offline, queued)^7 %s ^8|^7 %s ^8|^7 BAN-ID: %s'):format(
+            playerName,
+            banRecord.detectionType,
+            banRecord.banId
+        ))
+        if markTerminal() then
+            dropForDetection(banRecord.detectionType)
+        end
+        releaseRecord()
+        return
+    end
+
+    local encodeOk, payload = OFFLINE_STATE.encodeIngressBan(banRecord)
+    if not encodeOk then
+        logDev('failed to encode ban payload for ' .. tostring(src) .. ': ' .. tostring(payload))
+        if markTerminal() then
+            dropForDetection(banRecord.detectionType)
+        end
+        releaseRecord()
+        return
+    end
+    local result = callIngress(
+        function(banJson, requestId)
+            ingress():wailsReportBan(banJson, requestId)
+        end,
+        12000,
+        payload
+    )
+
+    local resultData = OFFLINE_STATE.validBanAckData(result, banRecord.banId)
+    if resultData then
+        if not operation.superseded then
+            local removed, removeReason = OFFLINE_STATE.removeDurableRecord(banRecord)
+            if not removed then
+                if removeReason ~= 'superseded' then
+                    enterOfflineModeOrLockGate(
+                        'durable ban acknowledgement could not be committed'
+                    )
+                end
+                if markTerminal() then
+                    dropForDetection(banRecord.detectionType)
+                end
+                releaseRecord()
+                return
+            end
+            local appealDiscordUrl = type(resultData.appealDiscordUrl) == 'string'
+                and #resultData.appealDiscordUrl <= 2048
+                and resultData.appealDiscordUrl
+                or nil
+            local cacheEntry = {
+                category = banRecord.detectionType,
+                banId = resultData.banId,
+                appealDiscordUrl = appealDiscordUrl,
+            }
+            for _, id in ipairs(banIdentifierValues) do
+                WailsSessionSecurityPrivate.cacheBannedIdentifier(id, cacheEntry)
+            end
+            log(('^1The Player %s Was banned for %s^7 | BAN-ID: %s'):format(
+                playerName,
+                banRecord.detectionType,
+                banRecord.banId
+            ))
+        end
+    elseif type(result) == 'table' and result.ok == true then
+        logDev('malformed ingress acknowledgement for ban; keeping it queued')
+        enterOfflineModeOrLockGate('malformed ban acknowledgement')
+    else
+        local resultError = type(result) == 'table' and result.error or 'unknown error'
+        logDev('failed to report ban to ingress-api: ' .. tostring(resultError))
+    end
     if markTerminal() then
         DropPlayer(src, ('[WailsAC]\nYou are banned from this Server.\nReason: %s'):format(
             banRecord.detectionType
         ))
     end
+    releaseRecord()
     return
 end
 

@@ -1469,8 +1469,8 @@ const evidenceFinalizeSchema = z.object({
 }).strict();
 
 /** Derives the ban-detail thumbnail from the clip's own first frame instead of the client
- * capturing and uploading a separate screenshot. It is always invoked by the bounded background
- * scheduler below; neither evidence handler awaits it. */
+ * capturing and uploading a second client-controlled file. Evidence completion awaits the
+ * bounded scheduler below, so a successful upload acknowledgement guarantees both files exist. */
 async function extractFirstFrameScreenshot(clipPath: string, screenshotPath: string): Promise<void> {
   await execFileAsync("ffmpeg", ["-y", "-i", clipPath, "-frames:v", "1", "-q:v", "80", screenshotPath], {
     timeout: 10_000,
@@ -1497,25 +1497,32 @@ export type EvidenceScreenshotJob = {
   screenshotPath: string;
 };
 
+type QueuedEvidenceScreenshotJob = {
+  job: EvidenceScreenshotJob;
+  resolve: () => void;
+  reject: (error: unknown) => void;
+};
+
 /** A process-global two-worker FIFO prevents outage replay from spawning one ffmpeg process per
- * persisted capture at once. Enqueue is synchronous and returns no Promise by design, keeping
- * upload/finalize acknowledgements independent from optional screenshot work. */
+ * persisted capture at once. Each caller receives a completion Promise: the Evidence ACK and the
+ * later Ban write must not outrun screenshot.webp or expose a half-ready Panel record. */
 export function createEvidenceScreenshotScheduler(
   worker: (job: EvidenceScreenshotJob) => Promise<void>
-): (job: EvidenceScreenshotJob) => void {
+): (job: EvidenceScreenshotJob) => Promise<void> {
   const maxPendingJobs = 256;
-  const pending: EvidenceScreenshotJob[] = [];
+  const pending: QueuedEvidenceScreenshotJob[] = [];
   let activeWorkers = 0;
 
   const drain = (): void => {
     while (activeWorkers < 2) {
-      const job = pending.shift();
-      if (!job) return;
+      const queued = pending.shift();
+      if (!queued) return;
       activeWorkers += 1;
       void Promise.resolve()
-        .then(() => worker(job))
-        .catch((error) => {
-          console.error(`Background screenshot extraction failed for ${job.key}`, error);
+        .then(() => worker(queued.job))
+        .then(queued.resolve, (error) => {
+          console.error(`Evidence screenshot extraction failed for ${queued.job.key}`, error);
+          queued.reject(error);
         })
         .finally(() => {
           activeWorkers -= 1;
@@ -1525,24 +1532,30 @@ export function createEvidenceScreenshotScheduler(
   };
 
   return (job) => {
-    if (pending.length >= maxPendingJobs) {
-      console.warn(`Skipping evidence screenshot because the background queue is full: ${job.key}`);
-      return;
-    }
-    pending.push(job);
-    drain();
+    return new Promise<void>((resolve, reject) => {
+      if (pending.length >= maxPendingJobs) {
+        reject(new Error(`evidence_screenshot_queue_full:${job.key}`));
+        return;
+      }
+      pending.push({ job, resolve, reject });
+      drain();
+    });
   };
 }
 
 const scheduleEvidenceScreenshot = createEvidenceScreenshotScheduler(async (job) => {
   await extractFirstFrameScreenshot(job.clipPath, job.screenshotPath);
+  const screenshot = await readFile(job.screenshotPath);
+  if (screenshot.length < 1) {
+    throw new Error(`evidence_screenshot_empty:${job.key}`);
+  }
   await markManifestScreenshotAvailable(job.directory);
 });
 
 type PersistedEvidenceInspection =
   | { status: "missing" }
   | { status: "conflict" }
-  | { status: "match"; data: { evidenceUrl: string; evidenceHash: string } };
+  | { status: "match"; data: { evidenceUrl: string; evidenceHash: string; screenshotReady: true } };
 
 function evidenceHashes(clip: Buffer): { clipSha256: string; evidenceHash: string } {
   return {
@@ -1558,10 +1571,11 @@ function evidenceResponseData(
   licenseId: string,
   captureId: string,
   evidenceHash: string
-): { evidenceUrl: string; evidenceHash: string } {
+): { evidenceUrl: string; evidenceHash: string; screenshotReady: true } {
   return {
     evidenceUrl: `${EVIDENCE_PANEL_API_URL}/api/licenses/${licenseId}/evidence/${captureId}`,
     evidenceHash,
+    screenshotReady: true,
   };
 }
 
@@ -1572,9 +1586,10 @@ async function inspectPersistedEvidence(
   expectedEvidenceHash: string
 ): Promise<PersistedEvidenceInspection> {
   try {
-    const [clip, manifestJson] = await Promise.all([
+    const [clip, manifestJson, screenshot] = await Promise.all([
       readFile(path.join(directory, "clip.webm")),
       readFile(path.join(directory, "manifest.json"), "utf8"),
+      readFile(path.join(directory, "screenshot.webp")),
     ]);
     const persistedHashes = evidenceHashes(clip);
     const manifest: unknown = JSON.parse(manifestJson);
@@ -1588,6 +1603,8 @@ async function inspectPersistedEvidence(
         (key) => manifestRecord[key] !== expectedMetadata[key]
       )
       || manifestRecord.videoBytes !== clip.length
+      || manifestRecord.screenshotAvailable !== true
+      || screenshot.length < 1
       || manifestRecord.evidenceHash !== expectedEvidenceHash
       || persistedHashes.clipSha256 !== expectedMetadata.clipSha256
       || persistedHashes.evidenceHash !== expectedEvidenceHash
@@ -1692,6 +1709,15 @@ export async function handleEvidenceUpload(
       evidenceHash: hashes.evidenceHash,
     }, null, 2), { flag: "wx" });
 
+    const stagingClipPath = path.join(stagingDirectory, "clip.webm");
+    const stagingScreenshotPath = path.join(stagingDirectory, "screenshot.webp");
+    await scheduleEvidenceScreenshot({
+      key: evidenceKey(license.id, parsed.data.captureId),
+      directory: stagingDirectory,
+      clipPath: stagingClipPath,
+      screenshotPath: stagingScreenshotPath,
+    });
+
     try {
       await rename(stagingDirectory, directory);
       stagingDirectory = null;
@@ -1708,15 +1734,6 @@ export async function handleEvidenceUpload(
       }
       throw renameError;
     }
-
-    const persistedClipPath = path.join(directory, "clip.webm");
-    const screenshotPath = path.join(directory, "screenshot.webp");
-    scheduleEvidenceScreenshot({
-      key: evidenceKey(license.id, parsed.data.captureId),
-      directory,
-      clipPath: persistedClipPath,
-      screenshotPath,
-    });
 
     return {
       ok: true,
@@ -1771,12 +1788,12 @@ export async function handleEvidenceFinalize(license: License, payload: unknown)
       completedAt: new Date().toISOString(),
       videoBytes: capture.bytes,
       totalChunks: capture.nextChunk,
-      screenshotAvailable: false, // flipped to true once the background extraction below lands
+      screenshotAvailable: false, // flipped before this finalize operation acknowledges success
       evidenceHash,
     }, null, 2));
 
     const evidenceDirectory = capture.directory;
-    scheduleEvidenceScreenshot({
+    await scheduleEvidenceScreenshot({
       key,
       directory: evidenceDirectory,
       clipPath,
@@ -1788,6 +1805,7 @@ export async function handleEvidenceFinalize(license: License, payload: unknown)
       data: {
         evidenceUrl: `${EVIDENCE_PANEL_API_URL}/api/licenses/${license.id}/evidence/${parsed.data.captureId}`,
         evidenceHash,
+        screenshotReady: true,
       },
     };
   } catch {

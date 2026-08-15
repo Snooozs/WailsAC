@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import type { License } from "@wails/database";
-import { readFile, rm } from "node:fs/promises";
+import { readFile, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 
 /**
@@ -26,7 +26,7 @@ import path from "node:path";
  * integration territory, out of scope for this handler-level unit suite.
  */
 
-const { redisMock, dbMock, publishLicenseEventMock } = vi.hoisted(() => {
+const { redisMock, dbMock, publishLicenseEventMock, execFileMock } = vi.hoisted(() => {
   return {
     redisMock: {
       set: vi.fn(),
@@ -54,6 +54,7 @@ const { redisMock, dbMock, publishLicenseEventMock } = vi.hoisted(() => {
       $transaction: vi.fn(),
     },
     publishLicenseEventMock: vi.fn(),
+    execFileMock: vi.fn(),
   };
 });
 
@@ -74,6 +75,10 @@ vi.mock("@wails/database", () => ({
 // by file-on-disk, so this must match exactly.
 vi.mock("./realtime.js", () => ({
   publishLicenseEvent: publishLicenseEventMock,
+}));
+
+vi.mock("node:child_process", () => ({
+  execFile: execFileMock,
 }));
 
 // Static import (not top-level `await import`): Vitest hoists the vi.mock calls above all imports,
@@ -132,6 +137,24 @@ const banRecord = {
 beforeEach(() => {
   vi.clearAllMocks();
   setGameplayProofEnabled("lic-1", true);
+
+  execFileMock.mockImplementation((...args: unknown[]) => {
+    const commandArgs = args[1] as string[];
+    const callback = args[args.length - 1] as (
+      error: Error | null,
+      stdout?: string,
+      stderr?: string
+    ) => void;
+    const screenshotPath = commandArgs[commandArgs.length - 1];
+    if (typeof screenshotPath !== "string") {
+      callback(new Error("missing mocked ffmpeg screenshot path"));
+      return;
+    }
+    void writeFile(screenshotPath, Buffer.from("mock-evidence-webp")).then(
+      () => callback(null, "", ""),
+      (error: Error) => callback(error)
+    );
+  });
 
   redisMock.set.mockResolvedValue("OK");
   redisMock.get.mockResolvedValue(null);
@@ -1665,10 +1688,8 @@ describe("handleNativeWatch (Wails-staff-only native value watcher diagnostic)",
 describe("chunked ban evidence", () => {
   // The client no longer captures/uploads a separate screenshot at all (removed 2026-07-22) -
   // only a single video chunk stream exists now. The ban-detail thumbnail is derived server-side
-  // from the clip's own first frame in the background (ffmpeg), deliberately un-awaited by
-  // handleEvidenceFinalize so a missing/slow/failed extraction never delays or fails the capture
-  // finalize doesn't wait on. That background step depends on ffmpeg being installed, so this
-  // test only asserts the part that's true regardless of the environment it runs in.
+  // from the clip's own first frame (ffmpeg). Finalize now awaits the bounded screenshot worker so
+  // its success ACK guarantees that both files are ready before the related Ban is persisted.
   it("rejects a capture when the current license setting disables gameplay proof", async () => {
     dbMock.license.findUnique.mockResolvedValue({ gameplayProofEnabled: false });
     expect(await handleEvidenceStart(fakeLicense, {
@@ -1718,10 +1739,9 @@ describe("chunked ban evidence", () => {
       });
       expect(await readFile(path.join(directory, "clip.webm"))).toEqual(video);
 
-      // Finalize returns before the background screenshot extraction has had any chance to run,
-      // so the manifest it writes synchronously must always start with this flipped to false.
       const manifest = JSON.parse(await readFile(path.join(directory, "manifest.json"), "utf8"));
-      expect(manifest.screenshotAvailable).toBe(false);
+      expect(manifest.screenshotAvailable).toBe(true);
+      expect((await readFile(path.join(directory, "screenshot.webp"))).length).toBeGreaterThan(0);
     } finally {
       await rm(directory, { recursive: true, force: true });
     }
@@ -1756,10 +1776,13 @@ describe("background evidence screenshot scheduler", () => {
     });
 
     try {
-      expect(schedule(job("first"))).toBeUndefined();
-      schedule(job("second"));
-      schedule(job("third"));
-      schedule(job("fourth"));
+      const first = schedule(job("first"));
+      const secondOutcome = schedule(job("second")).then(
+        () => null,
+        (error: unknown) => error
+      );
+      const third = schedule(job("third"));
+      const fourth = schedule(job("fourth"));
 
       await vi.waitFor(() => expect(started).toEqual(["first", "second"]));
       expect(maximumActive).toBe(2);
@@ -1775,12 +1798,16 @@ describe("background evidence screenshot scheduler", () => {
         "fourth",
       ]));
       expect(consoleError).toHaveBeenCalledWith(
-        "Background screenshot extraction failed for second",
+        "Evidence screenshot extraction failed for second",
         expect.objectContaining({ message: "ffmpeg failed" })
       );
+      expect(await secondOutcome).toEqual(expect.objectContaining({ message: "ffmpeg failed" }));
 
       releases.get("third")?.resolve();
       releases.get("fourth")?.resolve();
+      await expect(first).resolves.toBeUndefined();
+      await expect(third).resolves.toBeUndefined();
+      await expect(fourth).resolves.toBeUndefined();
       await vi.waitFor(() => expect(active).toBe(0));
       expect(maximumActive).toBe(2);
     } finally {
@@ -1834,6 +1861,7 @@ describe("confirmed one-shot ban evidence", () => {
         data: {
           evidenceUrl: `http://localhost:3001/api/licenses/${fakeLicense.id}/evidence/${captureId}`,
           evidenceHash,
+          screenshotReady: true,
         },
       });
       expect(await readFile(path.join(directory, "clip.webm"))).toEqual(video);
@@ -1845,10 +1873,11 @@ describe("confirmed one-shot ban evidence", () => {
         totalChunks: 1,
         clipSha256: payload.clipSha256,
         videoBytes: video.length,
-        screenshotAvailable: false,
+        screenshotAvailable: true,
         evidenceHash,
       });
       expect(manifest).not.toHaveProperty("clipBase64");
+      expect((await readFile(path.join(directory, "screenshot.webp"))).length).toBeGreaterThan(0);
 
       // A lost ACK must be harmless: the immutable persisted bytes are verified and the exact
       // same URL/hash are returned without reopening or overwriting the capture directory.

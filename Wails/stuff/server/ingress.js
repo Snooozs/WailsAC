@@ -322,13 +322,14 @@ function validGetUpdateAck(value) {
 
 function validEvidenceUploadAck(value) {
     return isPlainObject(value)
-        && hasOnlyKeys(value, new Set(['evidenceUrl', 'evidenceHash']))
+        && hasOnlyKeys(value, new Set(['evidenceUrl', 'evidenceHash', 'screenshotReady']))
         && typeof value.evidenceUrl === 'string'
         && value.evidenceUrl.length >= 1
         && value.evidenceUrl.length <= 2048
         && /^https?:\/\/[^\s]+$/.test(value.evidenceUrl)
         && typeof value.evidenceHash === 'string'
-        && /^[a-f0-9]{64}$/.test(value.evidenceHash);
+        && /^[a-f0-9]{64}$/.test(value.evidenceHash)
+        && value.screenshotReady === true;
 }
 
 function websocketMessageText(data) {

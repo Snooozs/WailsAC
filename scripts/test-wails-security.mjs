@@ -1080,8 +1080,8 @@ assert.match(policyValidationBlock, /detectionConfig = snapshot\.configuration/)
 assert.match(policyValidationBlock, /Wails\.RuntimeSettings = snapshot\.runtimeSettings/);
 assert.match(
   policyValidationBlock,
-  /local effectiveGameplayProofEnabled = false[\s\S]*gameplayProofEnabled = effectiveGameplayProofEnabled/,
-  "evidence must remain hard-disabled even if a signed Panel policy requests it",
+  /local effectiveGameplayProofEnabled = snapshot\.gameplayProofEnabled == true[\s\S]*gameplayProofEnabled = effectiveGameplayProofEnabled/,
+  "the authenticated Panel policy must control the normal-detection evidence recorder",
 );
 assert.match(
   policyValidationBlock,
@@ -3754,7 +3754,12 @@ const liveBanPipeline = blockBetween(
 );
 assert.match(
   liveBanPipeline,
-  /local ingressOfflineAtDurableBoundary = not ingress\(\):wailsIsConnected\(\)[\s\S]*if ingressOfflineAtDurableBoundary or not ingress\(\):wailsIsConnected\(\) then[\s\S]*DropPlayer\(src,[\s\S]*releaseRecord\(\)[\s\S]*return/,
+  /if not ingress\(\):wailsIsConnected\(\) then[\s\S]*DropPlayer\(src,[\s\S]*releaseRecord\(\)[\s\S]*return/,
+);
+assert.doesNotMatch(
+  liveBanPipeline,
+  /ingressOfflineAtDurableBoundary/,
+  "a recovered ingress connection must still receive evidence before the normal ban",
 );
 const nodeEvidenceAckValidationBlock = blockBetween(
   nodeTransport,
@@ -3782,6 +3787,7 @@ const nodeEvidenceExportBlock = blockBetween(
   "registerPrivateExport('wailsSyncWebrtcEvent'",
 );
 assert.match(nodeEvidenceAckValidationBlock, /value\.evidenceUrl\.length <= 2048/);
+assert.match(nodeEvidenceAckValidationBlock, /value\.screenshotReady === true/);
 assert.match(nodeTransport, /const nodeFs = require\('node:fs'\)/);
 assert.match(nodeTransport, /const nodePath = require\('node:path'\)/);
 assert.match(nodeTransport, /const MAX_ACTIVE_EVIDENCE_CAPTURES = 4/);
@@ -3948,6 +3954,7 @@ function createLocalEvidenceRuntime(resourcePath, options = {}) {
         data: {
           evidenceUrl: `https://panel.invalid/evidence/${payload.captureId}`,
           evidenceHash,
+          screenshotReady: true,
         },
       };
     }),
@@ -4074,6 +4081,7 @@ try {
           data: {
             evidenceUrl: `https://panel.invalid/evidence/${payload.captureId}`,
             evidenceHash,
+            screenshotReady: true,
           },
         };
       },
@@ -4153,6 +4161,7 @@ try {
     data: {
       evidenceUrl: `https://panel.invalid/evidence/${concurrentId}`,
       evidenceHash: expectedEvidenceHash,
+      screenshotReady: true,
     },
   });
   const concurrentResults = await Promise.all([firstConcurrentUpload, secondConcurrentUpload]);
@@ -4299,6 +4308,11 @@ assert.match(
   /record\.evidenceUrl = evidence\.evidenceUrl[\s\S]*record\.evidenceHash = evidence\.evidenceHash[\s\S]*record\.evidenceCaptureId = nil[\s\S]*OFFLINE_STATE\.persistSpool\(record\)[\s\S]*wailsEvidenceDeleteCached\(captureId\)/,
   "cached bytes may be deleted only after URL/hash and capture-id removal cross the verified A/B boundary",
 );
+assert.match(
+  cachedEvidenceFunctionsBlock,
+  /data\.screenshotReady ~= true/,
+  "the server must keep local evidence until the panel confirms that its screenshot exists",
+);
 const cachedEvidenceVm = lauxlib.luaL_newstate();
 lualib.luaL_openlibs(cachedEvidenceVm);
 const cachedEvidenceVector = `
@@ -4373,6 +4387,7 @@ const cachedEvidenceVector = `
     data = {
       evidenceUrl = "https://panel.invalid/evidence/durable",
       evidenceHash = "${"b".repeat(64)}",
+      screenshotReady = true,
     },
   }
   persistOk = false
@@ -4499,8 +4514,8 @@ assert.doesNotMatch(
 );
 assert.match(
   banPipeline,
-  /if operation\.superseded then[\s\S]*releaseRecord\(\)[\s\S]*return[\s\S]*CreateThread\(function\(\)[\s\S]*local result = callIngress\(/,
-  "ban persistence after evidence must depend on supersession, not on the player's continued connection",
+  /if operation\.superseded then[\s\S]*releaseRecord\(\)[\s\S]*return[\s\S]*OFFLINE_STATE\.resolveCachedEvidence\(banRecord\)[\s\S]*local result = callIngress\(/,
+  "normal ban persistence must upload evidence before creating the Panel ban",
 );
 assert.doesNotMatch(
   banPipeline,
@@ -4508,8 +4523,13 @@ assert.doesNotMatch(
 );
 assert.match(
   banPipeline,
-  /CreateThread\(function\(\)\s*Citizen\.Wait\(0\)[\s\S]*OFFLINE_STATE\.resolveCachedEvidence\(banRecord\)[\s\S]*wailsReportBan[\s\S]*end\)\s*if markTerminal\(\) then\s*DropPlayer\(/,
-  "the detached remote worker must yield before the already-durable local kick",
+  /OFFLINE_STATE\.resolveCachedEvidence\(banRecord\)[\s\S]*wailsReportBan[\s\S]*if markTerminal\(\) then\s*DropPlayer\(/,
+  "a normal detection must remain isolated until evidence upload and the Panel ban request finish",
+);
+assert.doesNotMatch(
+  banPipeline,
+  /CreateThread\(function\(\)\s*Citizen\.Wait\(0\)[\s\S]*OFFLINE_STATE\.resolveCachedEvidence/,
+  "normal evidence work must not detach and race ahead of the player kick",
 );
 assert.match(banPipeline, /queueOfflineBan\(banRecord\)[\s\S]*?if markTerminal\(\) then[\s\S]*?DropPlayer/);
 // Regression (2026-07-24, user-reported): the FXServer console log() lines used to print the full
@@ -4529,7 +4549,7 @@ assert.doesNotMatch(
   "no console log() line may print the raw ban reason - detectionType only, same as the player-facing messages",
 );
 assert.match(banPipeline, /local enforcedImmediately = not gameplayProofEnabled/);
-assert.match(banPipeline, /or \(detectionType == 'AntiCheatTamper' and dropIfOffline == true\)/);
+assert.match(banPipeline, /or detectionType == 'AntiCheatTamper'/);
 assert.ok(
   banPipeline.indexOf("if enforcedImmediately then") < banPipeline.indexOf("local result = callIngress("),
   "evidence-disabled and guaranteed tamper enforcement must happen before the ingress round-trip",
@@ -4996,17 +5016,17 @@ assert.match(
 // socket, and is then enforced locally instead of being silently dropped or kicked-with-no-record.
 const offlineBanBlock = blockBetween(
   banPipeline,
-  "if ingressOfflineAtDurableBoundary or not ingress():wailsIsConnected() then",
+  "if not ingress():wailsIsConnected() then",
   "-- Immediate enforcement must not wait for evidence or a solo bucket.",
 );
 assert.match(
   banPipeline,
-  /queueOfflineBan\(banRecord\)[\s\S]*WailsSessionSecurityPrivate\.cacheBannedIdentifier\(\s*id,\s*\{ category = banRecord\.detectionType, banId = banRecord\.banId \}\s*\)[\s\S]*requestBanEvidence\(src, banRecord, captureId\)[\s\S]*if ingressOfflineAtDurableBoundary or not ingress\(\):wailsIsConnected\(\) then/,
+  /queueOfflineBan\(banRecord\)[\s\S]*WailsSessionSecurityPrivate\.cacheBannedIdentifier\(\s*id,\s*\{ category = banRecord\.detectionType, banId = banRecord\.banId \}\s*\)[\s\S]*requestBanEvidence\(src, banRecord, captureId\)[\s\S]*if not ingress\(\):wailsIsConnected\(\) then/,
 );
 assert.ok(
   banPipeline.indexOf("staged, banRecord = queueOfflineBan(banRecord)")
     < banPipeline.indexOf(
-      "if ingressOfflineAtDurableBoundary or not ingress():wailsIsConnected() then",
+      "if not ingress():wailsIsConnected() then",
     ),
   "the complete basis ban must be durably staged before the offline branch can ACK or drop",
 );
@@ -7400,9 +7420,9 @@ assert.match(transportInstallBlock, /epoch = laneSessionEpoch/);
 // fresh two-second clip exceed the complete 1MiB local spool contract in live CEF.
 // The client no longer
 // captures/uploads a separate screenshot at all (removed 2026-07-22): ingress-api derives the
-// ban-detail thumbnail from the uploaded clip's own first frame server-side (via ffmpeg), purely
-// so the ban - which server.lua's requestBanEvidence blocks on the whole evidence round-trip
-// finishing - doesn't wait on a second client upload pass. Must never return to the oversized
+// ban-detail thumbnail from the uploaded clip's own first frame server-side (via ffmpeg). Evidence
+// completion now awaits that bounded worker, so a Panel Ban with evidence always has both files.
+// This must never return to the oversized
 // single-finalize-event payload that silently disappeared inside FXServer either.
 assert.match(nui, /const EVIDENCE_BUFFER_MS = 3_000/);
 assert.match(nui, /const EVIDENCE_POST_ROLL_MS = 2_000/);
@@ -7477,6 +7497,9 @@ assert.doesNotMatch(server, /totalScreenshotChunks/);
 assert.match(ingressHandlers, /extractFirstFrameScreenshot/);
 assert.match(ingressHandlers, /ffmpeg/);
 assert.match(ingressHandlers, /-frames:v.*1/);
+assert.match(ingressHandlers, /await scheduleEvidenceScreenshot\(\{/);
+assert.match(ingressHandlers, /if \(screenshot\.length < 1\)/);
+assert.match(ingressHandlers, /readFile\(path\.join\(directory, "screenshot\.webp"\)\)/);
 assert.doesNotMatch(ingressHandlers, /screenshotPartPath/);
 assert.doesNotMatch(ingressHandlers, /totalScreenshotChunks/);
 assert.match(evidenceRoute, /3 seconds before the event, plus a 2-second tail/);
@@ -9284,7 +9307,7 @@ const policyVector = `
   assert(WailsSessionSecurityPrivate.controlPlanePolicyRevision == 2)
   assert(detectionConfig.Speed == true and detectionConfig.Initial == nil)
   assert(Wails.RuntimeSettings.label == "revision-2")
-  assert(gameplayProofEnabled == false)
+  assert(gameplayProofEnabled == true)
   assert(WailsSessionSecurityPrivate.detectionConfigRevision == 11)
   assert(WailsSessionSecurityPrivate.gameplayProofRevision == 21)
   assert(#history == 1 and broadcasts == 1)
@@ -9300,7 +9323,7 @@ const policyVector = `
   assert(WailsSessionSecurityPrivate.controlPlanePolicyRevision == 2)
   assert(detectionConfig.Speed == true and detectionConfig.Stale == nil)
   assert(Wails.RuntimeSettings.label == "revision-2")
-  assert(gameplayProofEnabled == false)
+  assert(gameplayProofEnabled == true)
   assert(#history == 1 and broadcasts == 1)
 
   local duplicateRevision2 = {
@@ -9314,7 +9337,7 @@ const policyVector = `
   assert(WailsSessionSecurityPrivate.controlPlanePolicyRevision == 2)
   assert(detectionConfig.Speed == true and detectionConfig.Collision == nil)
   assert(Wails.RuntimeSettings.label == "revision-2")
-  assert(gameplayProofEnabled == false)
+  assert(gameplayProofEnabled == true)
   assert(#history == 1 and broadcasts == 1)
 
   -- A request starts at revision 2. Before its ACK arrives, a valid push advances the local
@@ -9336,7 +9359,7 @@ const policyVector = `
   assert(WailsSessionSecurityPrivate.controlPlanePolicyRevision == 3)
   assert(detectionConfig.Concurrent == true and detectionConfig.Speed == nil)
   assert(Wails.RuntimeSettings.label == "revision-3-push")
-  assert(gameplayProofEnabled == false)
+  assert(gameplayProofEnabled == true)
   assert(#resyncs == resyncsBeforeOvertakenAck)
   assert(#history == historyBeforeOvertakenAck)
   assert(broadcasts == broadcastsBeforeOvertakenAck)
