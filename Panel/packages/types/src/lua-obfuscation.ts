@@ -2,7 +2,15 @@ const LURAPH_OUTPUT_PREFIX = /^--\s*This file was protected using Luraph Obfusca
 
 export function requiresLuaObfuscation(path: string): boolean {
   const normalized = path.replace(/\\/g, "/").replace(/^\.\//, "").toLowerCase();
-  return normalized.endsWith(".lua") && normalized !== "fxmanifest.lua";
+  if (!normalized.endsWith(".lua")) return false;
+  // These two small cross-resource bootstraps execute once inside every managed resource. Luraph
+  // virtualization multiplies the VM startup cost across the entire join-critical resource graph
+  // and has caused silent request stalls / "Awaiting scripts" in production. They intentionally
+  // remain readable; only the actual Wails client/server security chunks are shipped through
+  // Luraph. Keep nested lookalike paths protected by matching the exact resource-relative names.
+  return normalized !== "fxmanifest.lua"
+    && normalized !== "stuff/shared/shared.lua"
+    && normalized !== "stuff/clientloader/clientloader.lua";
 }
 
 export function isLuraphObfuscatedLua(source: string): boolean {

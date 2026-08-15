@@ -102,7 +102,7 @@ local failStagePath = nil
 local failActivationPath = nil
 local activationFailureConsumed = false
 local saveCalls = 0
-local ensureCalls = 0
+local restartCalls = 0
 local hardLocks = {}
 
 local function resetStorage()
@@ -124,7 +124,7 @@ local function resetStorage()
     failActivationPath = nil
     activationFailureConsumed = false
     saveCalls = 0
-    ensureCalls = 0
+    restartCalls = 0
     hardLocks = {}
 end
 
@@ -165,7 +165,17 @@ local function callIngress()
 end
 
 local function ingress()
-    return { wailsGetUpdate = function() end }
+    return {
+        wailsGetUpdate = function() end,
+        wailsRestartAfterSharedInstall = function()
+            restartCalls = restartCalls + 1
+            return true
+        end,
+    }
+end
+
+local function GetResourceState(resource)
+    return resource == 'monitor' and 'started' or 'missing'
 end
 
 local function logDev() end
@@ -174,20 +184,13 @@ local function logOk() end
 local function lockProtectionGate(reason)
     hardLocks[#hardLocks + 1] = reason
 end
-local trustedExecuteCommand = function()
-    ensureCalls = ensureCalls + 1
-end
-local Citizen = {
-    SetTimeout = function(_, callback) callback() end,
-}
-
 ${updateBlock}
 
 resetStorage()
 updateResult = { ok = true, upToDate = false, version = '0.2.2', files = newFiles('0.2.2') }
 local scheduled, complete = checkForUpdate()
 assert(scheduled == true and complete == true)
-assert(ensureCalls == 1)
+assert(restartCalls == 1)
 for _, file in ipairs(updateResult.files) do
     assert(storage[file.path] == file.content)
     assert(storage[file.path .. '.wails-update-stage'] == file.content)
@@ -198,7 +201,7 @@ updateResult = { ok = true, upToDate = false, version = '0.2.2', files = newFile
 failStagePath = 'web/ui.html.wails-update-stage'
 scheduled, complete = checkForUpdate()
 assert(scheduled == false and complete == false)
-assert(ensureCalls == 0)
+assert(restartCalls == 0)
 for _, file in ipairs(updateResult.files) do
     assert(storage[file.path] == 'old:' .. file.path)
 end
@@ -209,7 +212,7 @@ failActivationPath = 'web/ui.js'
 scheduled, complete = checkForUpdate()
 assert(scheduled == false and complete == false)
 assert(activationFailureConsumed == true)
-assert(ensureCalls == 0)
+assert(restartCalls == 0)
 assert(#hardLocks == 0)
 for _, file in ipairs(updateResult.files) do
     assert(storage[file.path] == 'old:' .. file.path)
@@ -242,12 +245,13 @@ lua.lua_close(vm);
 const luraphPaths = [
   "stuff/client/client.lua",
   "stuff/server/server.lua",
-  "stuff/shared/shared.lua",
 ];
 const bootstrapPath = "stuff/clientloader/clientloader.lua";
+const sharedLuaPath = "stuff/shared/shared.lua";
 const luraphListBlock = blockBetween(buildScript, "const LURAPH_FILES_REL = [", "const RUNTIME_STATE_RELS");
 assert.doesNotMatch(luraphListBlock, /clientloader[\\/]clientloader\.lua/);
-assert.match(buildScript, /clientloader\/clientloader\.lua must remain verbatim/);
+assert.doesNotMatch(luraphListBlock, /shared[\\/]shared\.lua/);
+assert.match(buildScript, /shared\/shared\.lua and stuff\/clientloader\/clientloader\.lua must remain verbatim/);
 const sourceLuaHashes = () => Object.fromEntries(
   luraphPaths.map((relativePath) => [
     relativePath,
@@ -281,11 +285,15 @@ const distRoot = path.join(repoRoot, "dist", "Wails");
 const distIngressPath = path.join(distRoot, "stuff", "server", "ingress.js");
 const distSharedJsPath = path.join(distRoot, "stuff", "shared", "shared.js");
 const sourceBootstrap = fs.readFileSync(path.join(repoRoot, "Wails", bootstrapPath), "utf8");
+const sourceSharedLua = fs.readFileSync(path.join(repoRoot, "Wails", sharedLuaPath), "utf8");
 const distBootstrap = fs.readFileSync(path.join(distRoot, bootstrapPath), "utf8");
+const distSharedLua = fs.readFileSync(path.join(distRoot, sharedLuaPath), "utf8");
 const distIngress = fs.readFileSync(distIngressPath, "utf8");
 const distSharedJs = fs.readFileSync(distSharedJsPath, "utf8");
 assert.equal(distBootstrap, sourceBootstrap, "the tiny Auto Clientloader bootstrap must stay verbatim");
 assert.doesNotMatch(distBootstrap, /\bLPH_[A-Z_]+\b/, "the per-resource bootstrap must not contain a Luraph VM");
+assert.equal(distSharedLua, sourceSharedLua, "the cross-resource shared Lua bootstrap must stay verbatim");
+assert.doesNotMatch(distSharedLua, /^--\s*This file was protected using Luraph Obfuscator/, "shared.lua must not replicate a Luraph VM into every managed resource");
 assert.ok(distIngress.length > 100_000, "obfuscated ingress.js must contain the bundled ws runtime");
 assert.equal(fs.existsSync(path.join(distRoot, "node_modules")), false);
 assert.equal(fs.existsSync(path.join(distRoot, "web", "ui.html")), true);

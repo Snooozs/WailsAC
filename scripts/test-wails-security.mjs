@@ -37,6 +37,7 @@ const ingressSessionToken = read("Panel/apps/ingress-api/src/session-token.ts");
 const ingressReadiness = read("Panel/apps/ingress-api/src/readiness.ts");
 const ingressRateLimit = read("Panel/apps/ingress-api/src/rate-limit.ts");
 const evidenceRoute = read("Panel/apps/server/src/routes/evidence.ts");
+const adminRoutes = read("Panel/apps/server/src/routes/admin.ts");
 const licenseRoutes = read("Panel/apps/server/src/routes/licenses.ts");
 const licensePolicy = read("Panel/apps/server/src/lib/license-policy.ts");
 const consoleRoute = read("Panel/apps/server/src/routes/console.ts");
@@ -1268,6 +1269,22 @@ assert.match(
 assert.match(nodeGetUpdateBlock, /if \(!validGetUpdateAck\(data\)\)/);
 assert.match(nodeGetUpdateBlock, /if \(data\.upToDate === true\)/);
 assert.doesNotMatch(nodeGetUpdateBlock, /!data\s*\|\|\s*data\.upToDate/);
+assert.match(nodeTransport, /const MAX_INGRESS_WS_MESSAGE_BYTES = 34 \* 1024 \* 1024/);
+assert.match(nodeTransport, /const MAX_UPDATE_BUNDLE_BASE64_BYTES = 33 \* 1024 \* 1024/);
+assert.match(nodeTransport, /getUpdate: 60000/);
+assert.match(nodeGetUpdateBlock, /withTimeout\(send\('getUpdate',[\s\S]*65000, 'getUpdate'\)/);
+assert.match(server, /end, 75000, WAILS_VERSION\)/);
+assert.match(adminRoutes, /const MAX_RELEASE_SIZE = 24 \* 1024 \* 1024/);
+assert.match(
+  server,
+  /GetResourceState\('monitor'\) == 'started'[\s\S]*wailsRestartAfterSharedInstall\(\)[\s\S]*Update %s applied[\s\S]*full FXServer restart scheduled/,
+  "signed updates that replace shared.lua must restart the complete supervised FXServer",
+);
+assert.doesNotMatch(
+  server.slice(server.indexOf("local function checkForUpdate()"), server.indexOf("-- Native/environment shape checks")),
+  /trustedExecuteCommand\(\('ensure %s'\)/,
+  "a Wails-only resource restart must not leave installed shared wrappers on old bytes",
+);
 assert.match(nodeConnectBlock, /id: nodeCrypto\.randomBytes\(12\)\.toString\('hex'\)/);
 assert.match(nodeConnectBlock, /if \(activeConnectAttempt !== attempt\) throw new Error\('connect_attempt_superseded'\)/);
 assert.match(nodeConnectBlock, /connectionAttemptId: attempt\.id/);
@@ -8461,7 +8478,7 @@ function createIngressConnectRuntime() {
       const POLICY_SCHEMA_VERSION = 1;
       const internalEventCapability = "unit-capability";
       const websocketSupportsHeaders = true;
-      const MAX_INGRESS_WS_MESSAGE_BYTES = 3 * 1024 * 1024;
+      const MAX_INGRESS_WS_MESSAGE_BYTES = 34 * 1024 * 1024;
       const MAX_CONNECTED_MESSAGE_BYTES = 64 * 1024;
        const MAX_DOWNSTREAM_PUSH_BYTES = 128 * 1024;
        const MAX_SOCKET_BUFFERED_BYTES = 2 * 1024 * 1024;
@@ -8471,10 +8488,10 @@ function createIngressConnectRuntime() {
        const MAX_PENDING_ACKS = 128;
       const RESERVED_CRITICAL_ACKS = 24;
       const MAX_UPDATE_BUNDLE_FILES = 250;
-      const MAX_UPDATE_BUNDLE_BASE64_BYTES = 2_700_000;
+      const MAX_UPDATE_BUNDLE_BASE64_BYTES = 33 * 1024 * 1024;
       const CRITICAL_ACK_TIMEOUT_MS = Object.freeze({
         heartbeat: 9000,
-        getUpdate: 14000,
+        getUpdate: 60000,
         reportIntegrity: 14000,
       });
       const MAX_BUFFERED_PRECOMMIT_PUSHES = 64;

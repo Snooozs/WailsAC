@@ -4153,7 +4153,10 @@ end
 local function checkForUpdate()
     local result = callIngress(function(currentVersion, requestId)
         ingress():wailsGetUpdate(currentVersion, requestId)
-    end, 30000, WAILS_VERSION)
+    -- Luraph output is substantially larger than the development source. The Node bridge admits
+    -- up to 60 seconds for the signed response; keep Lua's request owner alive beyond that bound
+    -- so a valid slow download cannot be misclassified as an unavailable control plane.
+    end, 75000, WAILS_VERSION)
 
     if not result.ok then
         logDev('update check failed: ' .. tostring(result.error or 'unknown error'))
@@ -4285,16 +4288,33 @@ local function checkForUpdate()
         end
     end
 
-    logOk(
-        ('Update %s applied (%d files, byte-verified) - restarting...'):format(
-            tostring(result.version),
-            #validatedFiles
+    -- shared.lua executes inside every instrumented resource. Restarting only Wails would update
+    -- the file on disk while leaving all already-running server wrappers on the previous version,
+    -- producing a mixed bridge during the next client join. Activate every signed update through
+    -- a complete supervised FXServer restart; without txAdmin, keep the gate closed and require the
+    -- operator to restart manually instead of pretending an `ensure Wails` was sufficient.
+    local restartScheduled = false
+    if GetResourceState('monitor') == 'started' then
+        local restartOk, scheduled = pcall(function()
+            return ingress():wailsRestartAfterSharedInstall()
+        end)
+        restartScheduled = restartOk and scheduled == true
+    end
+    if restartScheduled then
+        logOk(
+            ('Update %s applied (%d files, byte-verified) - full FXServer restart scheduled.'):format(
+                tostring(result.version),
+                #validatedFiles
+            )
         )
-    )
-    -- Delay so the current tick unwinds cleanly before the resource VM is restarted.
-    Citizen.SetTimeout(1500, function()
-        trustedExecuteCommand(('ensure %s'):format(resourceName))
-    end)
+    else
+        logWarn(
+            ('Update %s applied (%d files, byte-verified). Restart the complete FXServer process manually.'):format(
+                tostring(result.version),
+                #validatedFiles
+            )
+        )
+    end
     return true, true
 end
 

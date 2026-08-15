@@ -49,7 +49,12 @@ const AUTH_RATE_LIMIT_DEFAULT_RETRY_MS = 15000;
 const AUTH_RATE_LIMIT_MAX_RETRY_MS = 5 * 60 * 1000;
 const EVIDENCE_UPLOAD_PROTOCOL_HEADER = 'x-wails-evidence-upload';
 const EVIDENCE_UPLOAD_PROTOCOL_ONE_SHOT_V1 = 'one-shot-v1';
-const MAX_INGRESS_WS_MESSAGE_BYTES = 3 * 1024 * 1024;
+// A signed production release contains base64-encoded Luraph output. The old 3 MiB frame ceiling
+// was smaller than a normal release accepted by the Panel, so publishing an update caused the
+// authenticated socket to close before signature verification. Keep the wire ceiling slightly
+// above the coordinated 33 MiB encoded-bundle limit; all non-update pushes retain their narrower
+// type-specific limits below.
+const MAX_INGRESS_WS_MESSAGE_BYTES = 34 * 1024 * 1024;
 const MAX_DOWNSTREAM_PUSH_BYTES = 128 * 1024;
 const MAX_PENDING_ACKS = 128;
 const RESERVED_CRITICAL_ACKS = 24;
@@ -71,14 +76,16 @@ const EVIDENCE_INCOMPLETE_TTL_MS = 15 * 60 * 1000;
 const EVIDENCE_ORPHAN_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const MAX_EVIDENCE_UPLOAD_REQUEST_BYTES = 2 * 1024 * 1024;
 const MAX_UPDATE_BUNDLE_FILES = 250;
-const MAX_UPDATE_BUNDLE_BASE64_BYTES = 2_700_000;
+// 24 MiB of raw release files expands to at most 32 MiB plus per-file base64 padding. A 33 MiB
+// aggregate bound therefore matches the publisher without a boundary-only false rejection.
+const MAX_UPDATE_BUNDLE_BASE64_BYTES = 33 * 1024 * 1024;
 const CRITICAL_ACK_TIMEOUT_MS = Object.freeze({
     heartbeat: 9000,
     ban: 9000,
     unban: 9000,
     getBans: 9000,
     getPolicy: 9000,
-    getUpdate: 14000,
+    getUpdate: 60000,
     reportIntegrity: 14000,
     evidenceUpload: 30000,
     blacklist: 9000,
@@ -2652,7 +2659,7 @@ registerPrivateExport('wailsReportIntegrity', (payloadJson, requestId) => {
 // shape rather than safe()'s generic resolve/reject mapping — and the files must never be handed
 // to Lua unless verifyBundle() returned true.
 registerPrivateExport('wailsGetUpdate', (currentVersion, requestId) => {
-    withTimeout(send('getUpdate', { currentVersion }), 15000, 'getUpdate').then(
+    withTimeout(send('getUpdate', { currentVersion }), 65000, 'getUpdate').then(
         (ack) => {
             try {
                 const data = ack && ack.data;

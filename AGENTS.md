@@ -1003,15 +1003,16 @@ deployed/getestet.
 
 ## Build & Obfuscation
 
-- Lua wird mit **Luraph** obfuskiert, JS mit **js-confuser** – beides immer vor Deploy/Test
-  anwenden.
+- Die zentralen Security-Chunks `client.lua` und `server.lua` werden mit **Luraph** obfuskiert, JS
+  mit **js-confuser** – beides immer vor Deploy/Test anwenden. Die pro Zielresource ausgeführten
+  Bootstrap-Dateien `stuff/shared/shared.lua` und `stuff/clientloader/clientloader.lua` bleiben
+  dagegen bewusst lesbar und dürfen nicht durch Luraph laufen.
 - `npm run build:resource` bettet zuerst die exakt gelockte Pure-JS-Implementierung von `ws`
   per esbuild direkt in `ingress.js` ein und obfuskiert danach alle drei JS-Runtimes (`ingress.js`,
   `stuff/shared/shared.js` und `ui.js` – enthält seit 2026-07-22 auch den Secure-Transport-
-  Browser-Code, vorher eine eigene `secure-transport.js`) in `dist/Wails`; die drei geschützten
-  Lua-Dateien `client.lua`, `server.lua` und `stuff/shared/shared.lua` bleiben für den manuellen
-  Luraph-Schritt
-  markiert. Optionale lose `bufferutil`/`utf-8-validate`-Module sind im Bundle
+  Browser-Code, vorher eine eigene `secure-transport.js`) in `dist/Wails`; die zwei geschützten
+  Lua-Dateien `client.lua` und `server.lua` bleiben für den manuellen Luraph-Schritt markiert.
+  Optionale lose `bufferutil`/`utf-8-validate`-Module sind im Bundle
   fest deaktiviert und der Build bricht ab, falls irgendeine andere externe Nicht-Node-
   Runtime-Abhängigkeit übrig bleibt. Das Auslieferungsartefakt enthält deshalb bewusst kein
   ausführbares `node_modules` neben `ingress.js`; die MIT-Attribution bleibt separat in
@@ -1022,6 +1023,10 @@ deployed/getestet.
   kann bereits den ersten Broker-Request verzögern oder komplett verschlucken und dadurch
   `Awaiting scripts` verursachen. Security- und Payload-Logik liegt zentral in `server.lua`, nicht
   im Bootstrap.
+- `stuff/shared/shared.lua` bleibt aus demselben Grund bytegleich außerhalb von Luraph: der
+  Installer bindet diese Datei als `@Wails/...`-Shared-Script in jede verwaltete Resource ein. Eine
+  virtualisierte Kopie pro Resource vervielfacht VM-Start und Hook-Initialisierung über den gesamten
+  Join-Graph. Die Panel-Uploadprüfung muss beide Bootstrap-Pfade ausdrücklich zulassen.
 - Der Boot-Updater aktiviert ein signiertes Bundle in zwei Phasen: exakte Snapshots der aktiven
   Dateien, bytegenau gelesene `*.wails-update-stage`-Siblings, danach einzeln byteverifizierte
   Aktivierung mit Rückwärts-Rollback bei jedem Fehler und abschließender Vollsatz-Prüfung.

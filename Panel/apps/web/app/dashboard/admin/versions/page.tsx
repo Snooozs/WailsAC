@@ -70,9 +70,9 @@ function LuaObfuscationWarning({ files }: { files: string[] }) {
       <div className="flex items-start gap-2">
         <ShieldAlert className="mt-0.5 size-4 shrink-0" />
         <div className="min-w-0 space-y-1">
-          <p className="text-sm font-medium">Upload blocked: Lua files are not Luraph-obfuscated.</p>
+          <p className="text-sm font-medium">Upload blocked: protected Lua files are not Luraph-obfuscated.</p>
           <p className="text-xs">
-            Protect every .lua file before publishing. Only the root fxmanifest.lua may remain readable.
+            Protect the Wails client/server files. Keep shared.lua and clientloader.lua readable so managed resources can finish joining.
           </p>
           <p className="break-all font-mono text-xs">{files.join(", ")}</p>
         </div>

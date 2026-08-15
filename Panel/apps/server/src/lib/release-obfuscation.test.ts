@@ -9,11 +9,13 @@ function bundleFile(path: string, source: string): UpdateBundleFile {
 }
 
 describe("release Lua obfuscation gate", () => {
-  it("accepts recognized Luraph output and exempts only the root fxmanifest", () => {
+  it("accepts protected client/server output and verbatim join bootstraps", () => {
     expect(findUnobfuscatedLuaFiles([
       bundleFile("fxmanifest.lua", "fx_version 'cerulean'"),
       bundleFile("stuff/client/client.lua", luraphOutput),
       bundleFile("stuff/server/server.LUA", `\ufeff${luraphOutput.replace("  return", "\r\nreturn")}`),
+      bundleFile("stuff/shared/shared.lua", "local resource = GetCurrentResourceName()"),
+      bundleFile("stuff/clientloader/clientloader.lua", "TriggerServerEvent('loader')"),
       bundleFile("web/ui.js", "console.log('ok')"),
     ])).toEqual([]);
   });
@@ -33,6 +35,12 @@ describe("release Lua obfuscation gate", () => {
   it("does not exempt nested files merely named fxmanifest.lua", () => {
     expect(findUnobfuscatedLuaFiles([
       bundleFile("nested/fxmanifest.lua", "fx_version 'cerulean'"),
-    ])).toEqual(["nested/fxmanifest.lua"]);
+      bundleFile("nested/stuff/shared/shared.lua", "return true"),
+      bundleFile("nested/stuff/clientloader/clientloader.lua", "return true"),
+    ])).toEqual([
+      "nested/fxmanifest.lua",
+      "nested/stuff/clientloader/clientloader.lua",
+      "nested/stuff/shared/shared.lua",
+    ]);
   });
 });

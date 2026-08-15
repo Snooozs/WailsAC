@@ -320,7 +320,11 @@ adminRouter.post("/admin/versions", async (req, res) => {
   res.status(201).json(serializeVersion(version));
 });
 
-const MAX_RELEASE_SIZE = 100 * 1024 * 1024;
+// Keep publication and the customer updater on one explicit contract. 24 MiB raw stays below the
+// updater's 33 MiB aggregate base64 limit (including per-file padding) and 34 MiB frame ceiling.
+// Previously this route accepted 100 MiB while clients rejected roughly 2 MiB, producing a signed
+// release that could be published successfully but could never pass boot preflight.
+const MAX_RELEASE_SIZE = 24 * 1024 * 1024;
 const MAX_RELEASE_FILES = 250;
 const REQUIRED_RELEASE_FILES = [
   "fxmanifest.lua",
@@ -335,7 +339,7 @@ const REQUIRED_RELEASE_FILES = [
 ] as const;
 const releaseFileUpload = multer({
   storage: multer.memoryStorage(),
-  limits: { fileSize: 25 * 1024 * 1024, files: MAX_RELEASE_FILES },
+  limits: { fileSize: MAX_RELEASE_SIZE, files: MAX_RELEASE_FILES },
 });
 
 function normalizeReleasePath(input: string): string | null {
@@ -439,7 +443,7 @@ async function publishRelease(
       body: {
         error: "unobfuscated_lua_files",
         files: unobfuscatedLuaFiles,
-        message: "All Lua files except fxmanifest.lua must be protected with Luraph before publishing.",
+        message: "Security Lua files must be protected with Luraph; shared.lua and clientloader.lua must remain verbatim for join compatibility.",
       },
     };
   }
