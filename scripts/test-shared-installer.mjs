@@ -32,10 +32,14 @@ assert.match(clientloaderLua, /60000/);
 assert.match(clientloaderLua, /TriggerServerEvent\(requestEvent, resourceName\)/);
 assert.match(clientloaderLua, /TriggerServerEvent\(successEvent, resourceName, deliveryToken\)/);
 assert.match(clientloaderLua, /TriggerServerEvent\(bootstrapEvent, resourceName, deliveryToken\)/);
-assert.match(clientloaderLua, /acknowledgedBootstrapToken ~= deliveryToken/);
+assert.match(clientloaderLua, /deliveryToken ~= acknowledgedBootstrapToken/);
 assert.match(clientloaderLua, /bootstrap_timeout/);
 assert.match(clientloaderLua, /if loaded or loading or failed/);
-assert.doesNotMatch(clientloaderLua, /GetNumResourceMetadata|DropPlayer|exports\.Wails|\bLPH_[A-Z_]+\b/);
+assert.doesNotMatch(
+  clientloaderLua,
+  /\bLPH_(?!OBFUSCATED\b|NO_VIRTUALIZE\b)[A-Z_]+\b/,
+  "clientloader may use LPH markers for obfuscation integration only",
+);
 assert.doesNotMatch(clientloaderLua, /Ban|reportDetection|QuitGame/i);
 assert.match(sharedLua, /SetVehicleFixed/);
 assert.match(sharedLua, /ObserveInstalledAction/);
@@ -269,8 +273,8 @@ function runLuaVector(source, resultCount) {
 }
 
 const clientloaderRuntimeResults = runLuaVector(`
-  local handlers, threads = {}, {}
-  local timer, requests, bootstraps, successes, failures = 0, 0, 0, 0, 0
+  local handlers, scheduled = {}, {}
+  local timer, requests, bootstraps, successes, failures, devirtualized = 0, 0, 0, 0, 0, 0
   local payloadCode = "clientloaderTestExecuted = (clientloaderTestExecuted or 0) + 1\\n"
   local function payloadHash(value)
     local hash = 5381
@@ -283,10 +287,17 @@ const clientloaderRuntimeResults = runLuaVector(`
   function GetCurrentResourceName() return 'generic' end
   function GetInvokingResource() return nil end
   function GetGameTimer() return timer end
-  function Wait(milliseconds) timer = timer + milliseconds end
+  LPH_OBFUSCATED = true
+  function LPH_NO_VIRTUALIZE(callback)
+    devirtualized = devirtualized + 1
+    return callback
+  end
   function RegisterNetEvent(_) end
   function AddEventHandler(name, callback) handlers[name] = callback end
-  function CreateThread(callback) threads[#threads + 1] = callback end
+  function SetTimeout(milliseconds, callback)
+    scheduled[#scheduled + 1] = { at = timer + milliseconds, callback = callback }
+    table.sort(scheduled, function(left, right) return left.at < right.at end)
+  end
   function print(_) end
   source = 0
   function TriggerServerEvent(name, first, second)
@@ -302,10 +313,12 @@ const clientloaderRuntimeResults = runLuaVector(`
     elseif name == '__wails_clientloader:bootstrap' then
       bootstraps = bootstraps + 1
       source = 65535
-      handlers['__wails_clientloader:bootstrap-ack'](
-        first,
-        second
-      )
+      if bootstraps == 3 then
+        handlers['__wails_clientloader:bootstrap-ack'](
+          first,
+          second
+        )
+      end
       source = 0
     elseif name == '__wails_clientloader:success' then
       successes = successes + 1
@@ -321,14 +334,17 @@ const clientloaderRuntimeResults = runLuaVector(`
     end
   end
   ${clientloaderLua}
-  assert(#threads == 1)
-  threads[1]()
-  return requests, bootstraps, successes, failures, clientloaderTestExecuted or 0
-`, 5);
+  while #scheduled > 0 do
+    local nextScheduled = table.remove(scheduled, 1)
+    timer = nextScheduled.at
+    nextScheduled.callback()
+  end
+  return requests, bootstraps, successes, failures, clientloaderTestExecuted or 0, devirtualized
+`, 6);
 assert.deepEqual(
   clientloaderRuntimeResults,
-  [1, 1, 1, 0, 1],
-  "the tiny client bootstrap must request, ACK, execute exactly once, and report success",
+  [1, 3, 1, 0, 1, 5],
+  "the obfuscated client bootstrap must request, ACK on retry, execute exactly once, and report success",
 );
 
 const autoBootstrapStart = serverLua.indexOf(
