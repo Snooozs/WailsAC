@@ -4859,7 +4859,6 @@ local function initNativeExecValidation()
                         or Trusted.type(record.handlers) ~= 'table'
                         or Trusted.type(record.callback) ~= 'function'
                         or Trusted.type(record.innerCallback) ~= 'function'
-                        or Trusted.type(record.callbackVerifier) ~= 'function'
                         or Trusted.type(record.registration) ~= 'table'
                         or Trusted.type(record.networked) ~= 'boolean'
                         or Trusted.type(record.hadSafeForNet) ~= 'boolean'
@@ -4867,17 +4866,37 @@ local function initNativeExecValidation()
                         reportTamper('wails-private-state-leak', 'event-canonical-record:'
                             .. Trusted.tostring(recordIndex))
                     elseif recordActive == true then
-                        -- Luraph may rename, merge or virtualize source upvalues while preserving
-                        -- behavior. Validate the callback semantically instead of depending on
-                        -- debug-visible names or positions in the obfuscated production closure.
-                        local callbackVerifyOk, verifiedCallback, callbackIntegrityIntact =
-                            Trusted.pcall(record.callbackVerifier)
-                        if not callbackVerifyOk or verifiedCallback ~= record.innerCallback
-                            or callbackIntegrityIntact ~= true
-                        then
+                        local callbackCells = 0
+                        for upvalueIndex = 1, 32 do
+                            local readOk, upvalueName, upvalueValue = Trusted.pcall(
+                                trustedDebugReferenceBaseline.getupvalue,
+                                record.callback,
+                                upvalueIndex
+                            )
+                            if not readOk or upvalueName == nil then break end
+                            if upvalueName == 'callbackA'
+                                or upvalueName == 'callbackB'
+                                or upvalueName == 'callbackC'
+                            then
+                                callbackCells = callbackCells + 1
+                                if upvalueValue ~= record.innerCallback then
+                                    Trusted.pcall(
+                                        trustedDebugReferenceBaseline.setupvalue,
+                                        record.callback,
+                                        upvalueIndex,
+                                        record.innerCallback
+                                    )
+                                    reportTamper(
+                                        'wails-private-state-leak',
+                                        'event-callback-ledger:' .. record.eventName
+                                    )
+                                end
+                            end
+                        end
+                        if callbackCells ~= 3 then
                             reportTamper(
                                 'wails-private-state-leak',
-                                'event-callback-ledger:' .. record.eventName
+                                'event-callback-shape:' .. record.eventName
                             )
                         end
                         local expected = expectedByEvent[record.eventName]
@@ -5017,7 +5036,6 @@ protectedHandlerLedger = (function()
         local key = Trusted.rawget(record, 'key')
         local callback = Trusted.rawget(record, 'callback')
         local innerCallback = Trusted.rawget(record, 'innerCallback')
-        local callbackVerifier = Trusted.rawget(record, 'callbackVerifier')
         local registration = Trusted.rawget(record, 'registration')
         local networked = Trusted.rawget(record, 'networked')
         local hadSafeForNet = Trusted.rawget(record, 'hadSafeForNet')
@@ -5030,7 +5048,6 @@ protectedHandlerLedger = (function()
             readerKey,
             readerCallback,
             readerInnerCallback,
-            readerCallbackVerifier,
             readerRegistration,
             readerNetworked,
             readerHadSafeForNet,
@@ -5039,12 +5056,12 @@ protectedHandlerLedger = (function()
         )
             return function()
                 return readerEventName, readerEntry, readerHandlers, readerKey, readerCallback,
-                    readerInnerCallback, readerCallbackVerifier, readerRegistration,
-                    readerNetworked, readerHadSafeForNet, readerSafeForNet, readerRetirable
+                    readerInnerCallback, readerRegistration, readerNetworked, readerHadSafeForNet,
+                    readerSafeForNet, readerRetirable
             end
         end)(
-            eventName, entry, handlers, key, callback, innerCallback, callbackVerifier,
-            registration, networked, hadSafeForNet, safeForNet, retirable
+            eventName, entry, handlers, key, callback, innerCallback, registration, networked,
+            hadSafeForNet, safeForNet, retirable
         )
         return (function(
             expectedReader,
@@ -5054,7 +5071,6 @@ protectedHandlerLedger = (function()
             expectedKey,
             expectedCallback,
             expectedInnerCallback,
-            expectedCallbackVerifier,
             expectedRegistration,
             expectedNetworked,
             expectedHadSafeForNet,
@@ -5063,12 +5079,11 @@ protectedHandlerLedger = (function()
         )
             return function()
                 local currentEventName, currentEntry, currentHandlers, currentKey, currentCallback,
-                    currentInnerCallback, currentCallbackVerifier, currentRegistration,
-                    currentNetworked, currentHadSafeForNet, currentSafeForNet,
-                    currentRetirable = reader()
+                    currentInnerCallback, currentRegistration, currentNetworked,
+                    currentHadSafeForNet, currentSafeForNet, currentRetirable = reader()
                 return currentEventName, currentEntry, currentHandlers, currentKey, currentCallback,
-                    currentInnerCallback, currentCallbackVerifier, currentRegistration,
-                    currentNetworked, currentHadSafeForNet, currentSafeForNet, currentRetirable,
+                    currentInnerCallback, currentRegistration, currentNetworked,
+                    currentHadSafeForNet, currentSafeForNet, currentRetirable,
                     reader == expectedReader
                     and currentEventName == expectedEventName
                     and currentEntry == expectedEntry
@@ -5076,7 +5091,6 @@ protectedHandlerLedger = (function()
                     and currentKey == expectedKey
                     and currentCallback == expectedCallback
                     and currentInnerCallback == expectedInnerCallback
-                    and currentCallbackVerifier == expectedCallbackVerifier
                     and currentRegistration == expectedRegistration
                     and currentNetworked == expectedNetworked
                     and currentHadSafeForNet == expectedHadSafeForNet
@@ -5084,16 +5098,15 @@ protectedHandlerLedger = (function()
                     and currentRetirable == expectedRetirable
             end
         end)(
-            reader, eventName, entry, handlers, key, callback, innerCallback, callbackVerifier,
-            registration, networked, hadSafeForNet, safeForNet, retirable
+            reader, eventName, entry, handlers, key, callback, innerCallback, registration,
+            networked, hadSafeForNet, safeForNet, retirable
         )
     end
 
     local function readRecordCapsule(capsule)
         if Trusted.type(capsule) ~= 'function' then return nil, false end
-        local ok, eventName, entry, handlers, key, callback, innerCallback, callbackVerifier,
-            registration, networked, hadSafeForNet, safeForNet, retirable, intact =
-            Trusted.pcall(capsule)
+        local ok, eventName, entry, handlers, key, callback, innerCallback, registration,
+            networked, hadSafeForNet, safeForNet, retirable, intact = Trusted.pcall(capsule)
         if not ok or intact ~= true then return nil, false end
         return {
             eventName = eventName,
@@ -5102,7 +5115,6 @@ protectedHandlerLedger = (function()
             key = key,
             callback = callback,
             innerCallback = innerCallback,
-            callbackVerifier = callbackVerifier,
             registration = registration,
             networked = networked,
             hadSafeForNet = hadSafeForNet,
@@ -5370,61 +5382,13 @@ local internalAddEventHandler = function(eventName, callback, retirable, allowLo
     -- existing Cfx handlers).
     if allowLocalNetworkEvent == true then networked = true end
     if networked then Trusted.rawset(pendingNetEvents, eventName, nil) end
-    -- Keep three independent live callback cells plus five semantic expected-value witnesses.
-    -- The verifier deliberately relies only on Lua behavior, never on debug-visible upvalue names:
-    -- Luraph may rename or virtualize those cells in a valid production artifact. A changed live
-    -- cell is repaired before dispatch; the periodic ledger can also recover a two-cell mutation.
+    -- Keep three independent callback cells. The scheduler/mirror/ledger all intentionally share
+    -- the wrapper identity, so checking identity alone cannot notice debug.setupvalue replacing its
+    -- live callback. A single changed cell is repaired by majority before attacker code can run;
+    -- loss of a majority fails closed and becomes authenticated hard-tamper evidence.
     local callbackA = callback
     local callbackB = callback
     local callbackC = callback
-    local expectedCallbackA = callback
-    local expectedCallbackB = callback
-    local expectedCallbackC = callback
-    local expectedCallbackD = callback
-    local expectedCallbackE = callback
-    local callbackVerifier = function()
-        local trustedExpectedCallback, balance = expectedCallbackA, 1
-        if expectedCallbackB == trustedExpectedCallback then
-            balance = balance + 1
-        else
-            balance = balance - 1
-        end
-        if balance == 0 then trustedExpectedCallback, balance = expectedCallbackC, 1
-        elseif expectedCallbackC == trustedExpectedCallback then balance = balance + 1
-        else balance = balance - 1 end
-        if balance == 0 then trustedExpectedCallback, balance = expectedCallbackD, 1
-        elseif expectedCallbackD == trustedExpectedCallback then balance = balance + 1
-        else balance = balance - 1 end
-        if balance == 0 then trustedExpectedCallback, balance = expectedCallbackE, 1
-        elseif expectedCallbackE == trustedExpectedCallback then balance = balance + 1
-        else balance = balance - 1 end
-
-        local expectedVotes = (expectedCallbackA == trustedExpectedCallback and 1 or 0)
-            + (expectedCallbackB == trustedExpectedCallback and 1 or 0)
-            + (expectedCallbackC == trustedExpectedCallback and 1 or 0)
-            + (expectedCallbackD == trustedExpectedCallback and 1 or 0)
-            + (expectedCallbackE == trustedExpectedCallback and 1 or 0)
-        if expectedVotes < 3 or Trusted.type(trustedExpectedCallback) ~= 'function' then
-            return nil, false
-        end
-
-        local intact = expectedVotes == 5
-            and callbackA == trustedExpectedCallback
-            and callbackB == trustedExpectedCallback
-            and callbackC == trustedExpectedCallback
-        if expectedVotes ~= 5 then
-            expectedCallbackA, expectedCallbackB, expectedCallbackC = trustedExpectedCallback,
-                trustedExpectedCallback, trustedExpectedCallback
-            expectedCallbackD, expectedCallbackE = trustedExpectedCallback, trustedExpectedCallback
-        end
-        if callbackA ~= trustedExpectedCallback or callbackB ~= trustedExpectedCallback
-            or callbackC ~= trustedExpectedCallback
-        then
-            callbackA, callbackB, callbackC = trustedExpectedCallback,
-                trustedExpectedCallback, trustedExpectedCallback
-        end
-        return trustedExpectedCallback, intact
-    end
     local networkedA, networkedB, networkedC = networked, networked, networked
     local localNetworkA, localNetworkB, localNetworkC = allowLocalNetworkEvent == true,
         allowLocalNetworkEvent == true, allowLocalNetworkEvent == true
@@ -5627,7 +5591,6 @@ local internalAddEventHandler = function(eventName, callback, retirable, allowLo
         key = key,
         callback = wrappedCallback,
         innerCallback = callback,
-        callbackVerifier = callbackVerifier,
         registration = registration,
         networked = networked,
         hadSafeForNet = Trusted.rawget(entry, 'safeForNet') ~= nil,
