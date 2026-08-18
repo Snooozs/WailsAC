@@ -19,10 +19,12 @@ const CLIENTLOADER_STATE_VERSION = 1;
 // still processed below, which lets the installer restore a monitor manifest modified by an older
 // Wails build.
 const HARD_IGNORED_RESOURCES = new Set(["monitor"]);
-// These resources form Cfx's own join/spawn/session bootstrap. Auto Clientloader is a beta feature
-// and must never replace the scripts that FiveM itself needs to finish "Awaiting scripts". Shared
-// event/action instrumentation is still installed normally; only client-script ownership is kept
-// with Cfx for this small, deterministic set.
+// These resources form Cfx's own join/spawn/session bootstrap or a framework bootstrap consumed
+// synchronously by dependent resources. Auto Clientloader is a beta feature and must never defer
+// those providers: ESX addons execute @es_extended/imports.lua during their normal resource start
+// and require ESX.PlayerData/UI plus helpers such as SecureNetEvent/RegisterInput to exist already.
+// Shared event/action instrumentation is still installed normally; only client-script ownership
+// is kept with Cfx for this small, deterministic set.
 const AUTO_CLIENTLOADER_IGNORED_RESOURCES = new Set([
   "monitor",
   "mapmanager",
@@ -34,6 +36,7 @@ const AUTO_CLIENTLOADER_IGNORED_RESOURCES = new Set([
   "baseevents",
   "rconlog",
   "runcode",
+  "es_extended",
 ]);
 const MAX_INSTALLER_INPUT_BYTES = 4 * 1024 * 1024;
 const MAX_COVERAGE_RESOURCES = 256;
