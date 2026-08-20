@@ -902,6 +902,10 @@ else
     local installedEventAuthorizer = nil
     local installedEventAuthorizerProbeRetryMs = 250
     local lastInstalledEventAuthorizerProbeAt = nil
+    -- Temporary live A/B stage 1: isolate only the first ESX multicharacter outbound request.
+    -- This does not alter the installer, server consume, inbound SetupUI or any other route. The
+    -- branch is one-shot per esx_multicharacter VM and must be removed before the next A/B stage.
+    local setupCharactersOutboundTestConsumed = false
 
     local function acquireInstalledEventAuthorizer()
         if not wailsRuntimeExportsReady then return nil end
@@ -985,6 +989,21 @@ else
             record.caller,
             record.args
         )
+        if not setupCharactersOutboundTestConsumed
+            and currentResourceName == 'esx_multicharacter'
+            and record.latent ~= true
+            and record.eventName == 'esx_multicharacter:SetupCharacters'
+            and record.args.n == 0
+        then
+            setupCharactersOutboundTestConsumed = true
+            local callerText = originalType(record.caller) == 'table'
+                and originalTostring(record.caller.file) .. ':' .. originalTostring(record.caller.line)
+                or '<unresolved>'
+            print('[Wails shared A/B 1] native one-shot SetupCharacters; caller=' .. callerText
+                .. ', authorizer=' .. originalTostring(bootstrapAllowed)
+                .. ', state=' .. originalTostring(bootstrapState))
+            return dispatchInstalledServerEvent(record)
+        end
         if bootstrapAllowed == true or bootstrapState == 'pending' then
             return dispatchInstalledServerEvent(record)
         end
