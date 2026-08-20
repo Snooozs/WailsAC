@@ -9441,7 +9441,8 @@ WailsSessionSecurityPrivate.autoClientLoaderBroker = {
     bootstrapAckEvent = '__wails_clientloader:bootstrap-ack',
     failureEvent = '__wails_clientloader:failure',
     successEvent = '__wails_clientloader:success',
-    timeoutMs = 60000,
+    initialPassMs = 60000,
+    retryPassMs = 60000,
     resendMs = 3000,
     maxFiles = 1024,
     maxPayloadBytes = 32 * 1024 * 1024,
@@ -9567,6 +9568,72 @@ WailsSessionSecurityPrivate.collectAutoClientLoaderResources = function()
     return resources
 end
 
+WailsSessionSecurityPrivate.collectMissingAutoClientLoaderResources = function(state)
+    local missing = {}
+    if type(state) ~= 'table' or type(state.expected) ~= 'table'
+        or type(state.completed) ~= 'table'
+    then
+        return missing
+    end
+    for targetResource in pairs(state.expected) do
+        if state.completed[targetResource] ~= true then
+            missing[#missing + 1] = targetResource
+        end
+    end
+    table.sort(missing)
+    return missing
+end
+
+WailsSessionSecurityPrivate.deliverAutoClientLoaderResource = function(
+    targetId,
+    state,
+    targetResource,
+    forceRetry
+)
+    if type(state) ~= 'table' or state.failed == true
+        or type(state.expected) ~= 'table' or state.expected[targetResource] ~= true
+        or type(state.completed) ~= 'table' or state.completed[targetResource] == true
+    then
+        return false, 'invalid_delivery_state'
+    end
+    if not WailsSessionSecurityPrivate.isAutoClientLoaderSessionReady(targetId) then
+        return false, 'session_not_ready'
+    end
+
+    local prepared, preparationError = WailsSessionSecurityPrivate.prepareAutoClientLoaderPayload(targetResource)
+    if not prepared then return false, preparationError end
+
+    local delivery = state.delivered[targetResource]
+    local now = GetGameTimer()
+    if forceRetry ~= true and delivery
+        and WailsSessionSecurityPrivate.timerElapsed(now, delivery.lastSentAt)
+            < WailsSessionSecurityPrivate.autoClientLoaderBroker.resendMs
+    then
+        return true, 'resend_throttled'
+    end
+    if not delivery then
+        delivery = { token = generateToken() }
+        state.delivered[targetResource] = delivery
+        logPlayerDev(targetId, ('auto clientloader request accepted for %s'):format(targetResource))
+    end
+    delivery.lastSentAt = now
+    if forceRetry == true then delivery.retrySent = true end
+
+    local responseEvent = '__wails_clientloader:payload:' .. targetResource
+    if prepared.bytes >= WailsSessionSecurityPrivate.autoClientLoaderBroker.latentThreshold then
+        TriggerLatentClientEvent(
+            responseEvent,
+            targetId,
+            WailsSessionSecurityPrivate.autoClientLoaderBroker.latentBps,
+            prepared.files,
+            delivery.token
+        )
+    else
+        TriggerClientEvent(responseEvent, targetId, prepared.files, delivery.token)
+    end
+    return true
+end
+
 WailsSessionSecurityPrivate.trackAutoClientLoaderPlayer = function(targetId)
     if Wails.RuntimeSettings.AutoClientLoader ~= true or not targetId or targetId <= 0 then return nil end
     local connectionEpoch = WailsSessionSecurityPrivate.ensureConnectionEpoch(targetId)
@@ -9577,25 +9644,55 @@ WailsSessionSecurityPrivate.trackAutoClientLoaderPlayer = function(targetId)
         expected = WailsSessionSecurityPrivate.collectAutoClientLoaderResources(),
         delivered = {},
         completed = {},
+        retryResources = {},
         failed = false,
     }
     WailsSessionSecurityPrivate.autoClientLoaderBroker.players[targetId] = state
     CreateThread(function()
-        Wait(WailsSessionSecurityPrivate.autoClientLoaderBroker.timeoutMs)
+        Wait(WailsSessionSecurityPrivate.autoClientLoaderBroker.initialPassMs)
         if WailsSessionSecurityPrivate.autoClientLoaderBroker.players[targetId] ~= state
             or state.failed
             or GetPlayerName(targetId) == nil
         then
             return
         end
-        local missing = {}
-        for targetResource in pairs(state.expected) do
-            if not state.completed[targetResource] then missing[#missing + 1] = targetResource end
-        end
+        local missing = WailsSessionSecurityPrivate.collectMissingAutoClientLoaderResources(state)
         if #missing == 0 then return end
-        table.sort(missing)
+        state.retryStarted = true
+        print(('[Wails] Auto Clientloader first pass incomplete for player %d; retrying: %s.'):format(
+            targetId,
+            table.concat(missing, ', ')
+        ))
+        for _, targetResource in ipairs(missing) do
+            state.retryResources[targetResource] = true
+            local delivered, deliveryError = WailsSessionSecurityPrivate.deliverAutoClientLoaderResource(
+                targetId,
+                state,
+                targetResource,
+                true
+            )
+            if not delivered and deliveryError ~= 'session_not_ready' then
+                logPlayerDev(targetId, ('auto clientloader retry could not deliver %s: %s'):format(
+                    targetResource,
+                    tostring(deliveryError)
+                ))
+            end
+        end
+
+        Wait(WailsSessionSecurityPrivate.autoClientLoaderBroker.retryPassMs)
+        if WailsSessionSecurityPrivate.autoClientLoaderBroker.players[targetId] ~= state
+            or state.failed
+            or GetPlayerName(targetId) == nil
+        then
+            return
+        end
+        missing = WailsSessionSecurityPrivate.collectMissingAutoClientLoaderResources(state)
+        if #missing == 0 then
+            logPlayerDev(targetId, 'auto clientloader targeted retry completed all missing resources')
+            return
+        end
         state.failed = true
-        print(('[Wails] Auto Clientloader timed out for player %d; missing: %s.'):format(
+        print(('[Wails] Auto Clientloader timed out after retry for player %d; missing: %s.'):format(
             targetId,
             table.concat(missing, ', ')
         ))
@@ -9616,44 +9713,20 @@ AddEventHandler(WailsSessionSecurityPrivate.autoClientLoaderBroker.requestEvent,
     local state = WailsSessionSecurityPrivate.trackAutoClientLoaderPlayer(targetId)
     if not state or state.failed or state.completed[targetResource] then return end
     state.expected[targetResource] = true
-    if not WailsSessionSecurityPrivate.isAutoClientLoaderSessionReady(targetId) then return end
-
-    local prepared, preparationError = WailsSessionSecurityPrivate.prepareAutoClientLoaderPayload(targetResource)
-    if not prepared then
+    if state.retryStarted == true then state.retryResources[targetResource] = true end
+    local delivered, deliveryError = WailsSessionSecurityPrivate.deliverAutoClientLoaderResource(
+        targetId,
+        state,
+        targetResource,
+        false
+    )
+    if not delivered and deliveryError ~= 'session_not_ready' then
         state.failed = true
         print(('[Wails] Auto Clientloader could not prepare %s: %s.'):format(
             targetResource,
-            tostring(preparationError)
+            tostring(deliveryError)
         ))
         DropPlayer(targetId, '[WailsAC]\nAuto Clientloader could not prepare a Lua resource.\nPlease contact the server owner.')
-        return
-    end
-
-    local delivery = state.delivered[targetResource]
-    local now = GetGameTimer()
-    if delivery
-        and WailsSessionSecurityPrivate.timerElapsed(now, delivery.lastSentAt)
-            < WailsSessionSecurityPrivate.autoClientLoaderBroker.resendMs
-    then
-        return
-    end
-    if not delivery then
-        delivery = { token = generateToken() }
-        state.delivered[targetResource] = delivery
-        logPlayerDev(targetId, ('auto clientloader request accepted for %s'):format(targetResource))
-    end
-    delivery.lastSentAt = now
-    local responseEvent = '__wails_clientloader:payload:' .. targetResource
-    if prepared.bytes >= WailsSessionSecurityPrivate.autoClientLoaderBroker.latentThreshold then
-        TriggerLatentClientEvent(
-            responseEvent,
-            targetId,
-            WailsSessionSecurityPrivate.autoClientLoaderBroker.latentBps,
-            prepared.files,
-            delivery.token
-        )
-    else
-        TriggerClientEvent(responseEvent, targetId, prepared.files, delivery.token)
     end
 end)
 
@@ -9699,6 +9772,7 @@ AddEventHandler(WailsSessionSecurityPrivate.autoClientLoaderBroker.successEvent,
     end
     state.completed[targetResource] = true
     state.delivered[targetResource] = nil
+    state.retryResources[targetResource] = nil
     logPlayerDev(targetId, ('auto clientloader completed %s'):format(targetResource))
 end)
 

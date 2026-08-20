@@ -23,7 +23,10 @@ local bootstrapEvent = '__wails_clientloader:bootstrap'
 local bootstrapAckEvent = '__wails_clientloader:bootstrap-ack'
 local failureEvent = '__wails_clientloader:failure'
 local successEvent = '__wails_clientloader:success'
-local timeoutMs = 60000
+-- The server runs one normal 60-second pass and then one targeted 60-second retry pass for only
+-- the resources which are still missing. Keep a small client-side buffer beyond both phases so
+-- this bootstrap never reports its own timeout while the authorized server retry is still active.
+local timeoutMs = 125000
 local maxFiles = 1024
 local maxPayloadBytes = 32 * 1024 * 1024
 
@@ -32,6 +35,7 @@ local loading = false
 local failed = false
 local expectedBootstrapToken = nil
 local acknowledgedBootstrapToken = nil
+local completedDeliveryToken = nil
 
 local function hashString(value)
     local hash = 5381
@@ -98,7 +102,16 @@ CreateThread(function()
 end)
 
 AddEventHandler(payloadEvent, function(fileList, deliveryToken)
-    if loaded or loading or failed or tonumber(source) ~= 65535 or GetInvokingResource() ~= nil then return end
+    if loading or failed or tonumber(source) ~= 65535 or GetInvokingResource() ~= nil then return end
+    if loaded then
+        -- A resource can finish locally while only its one-shot success packet is lost. The
+        -- server's targeted second pass reuses the exact delivery token; acknowledge that token
+        -- again without compiling or executing the target scripts a second time.
+        if type(deliveryToken) == 'string' and deliveryToken == completedDeliveryToken then
+            TriggerServerEvent(successEvent, resourceName, deliveryToken)
+        end
+        return
+    end
     loading = true
     if type(deliveryToken) ~= 'string' or #deliveryToken < 16 or #deliveryToken > 160
         or type(fileList) ~= 'table' or #fileList < 1 or #fileList > maxFiles
@@ -173,6 +186,7 @@ AddEventHandler(payloadEvent, function(fileList, deliveryToken)
         end
     end
 
+    completedDeliveryToken = deliveryToken
     loaded = true
     loading = false
     TriggerServerEvent(successEvent, resourceName, deliveryToken)

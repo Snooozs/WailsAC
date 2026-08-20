@@ -41,13 +41,15 @@ luaparse.parse(sharedLua, { luaVersion: "5.3" });
 luaparse.parse(clientloaderLua, { luaVersion: "5.3" });
 assert.match(clientloaderLua, /if IsDuplicityVersion\(\) then return end/);
 assert.match(clientloaderLua, /local requestEvent = '__wails_clientloader:request'/);
-assert.match(clientloaderLua, /60000/);
+assert.match(clientloaderLua, /local timeoutMs = 125000/,
+  "the client bootstrap must outlive the server's initial and targeted retry passes");
 assert.match(clientloaderLua, /TriggerServerEvent\(requestEvent, resourceName\)/);
 assert.match(clientloaderLua, /TriggerServerEvent\(successEvent, resourceName, deliveryToken\)/);
 assert.match(clientloaderLua, /TriggerServerEvent\(bootstrapEvent, resourceName, deliveryToken\)/);
 assert.match(clientloaderLua, /acknowledgedBootstrapToken ~= deliveryToken/);
 assert.match(clientloaderLua, /bootstrap_timeout/);
-assert.match(clientloaderLua, /if loaded or loading or failed/);
+assert.match(clientloaderLua, /if loaded then[\s\S]*deliveryToken == completedDeliveryToken[\s\S]*TriggerServerEvent\(successEvent, resourceName, deliveryToken\)/,
+  "a successfully loaded resource must re-acknowledge a lost success packet without re-execution");
 assert.doesNotMatch(clientloaderLua, /GetNumResourceMetadata|DropPlayer|exports\.Wails|\bLPH_[A-Z_]+\b/);
 assert.doesNotMatch(clientloaderLua, /Ban|reportDetection|QuitGame/i);
 assert.match(sharedLua, /SetVehicleFixed/);
@@ -187,9 +189,42 @@ assert.match(serverLua, /RegisterNetEvent\(WailsSessionSecurityPrivate\.autoClie
 assert.match(serverLua, /WailsSessionSecurityPrivate\.prepareAutoClientLoaderPayload = function/);
 assert.match(serverLua, /WailsSessionSecurityPrivate\.isAutoClientLoaderSessionReady = function/);
 assert.match(serverLua, /AddEventHandler\('playerJoining',[\s\S]*trackAutoClientLoaderPlayer/);
-assert.match(serverLua, /Auto Clientloader timed out for player %d; missing: %s/);
+assert.match(serverLua, /initialPassMs = 60000/);
+assert.match(serverLua, /retryPassMs = 60000/);
+assert.match(serverLua, /collectMissingAutoClientLoaderResources/);
+assert.match(serverLua,
+  /Wait\(WailsSessionSecurityPrivate\.autoClientLoaderBroker\.initialPassMs\)[\s\S]*retrying: %s[\s\S]*deliverAutoClientLoaderResource\([\s\S]*true[\s\S]*Wait\(WailsSessionSecurityPrivate\.autoClientLoaderBroker\.retryPassMs\)[\s\S]*timed out after retry/,
+  "missing resources must receive exactly one targeted retry phase before enforcement");
 assert.doesNotMatch(sharedLua, /GrantPlayerAction/);
 assert.doesNotMatch(sharedJs, /GrantPlayerAction/);
+
+const missingClientloaderStart = serverLua.indexOf(
+  "WailsSessionSecurityPrivate.collectMissingAutoClientLoaderResources = function",
+);
+const missingClientloaderEnd = serverLua.indexOf(
+  "WailsSessionSecurityPrivate.deliverAutoClientLoaderResource = function",
+  missingClientloaderStart,
+);
+assert.ok(missingClientloaderStart >= 0 && missingClientloaderEnd > missingClientloaderStart);
+const missingClientloaderResults = runLuaVector(`
+  WailsSessionSecurityPrivate = {}
+  ${serverLua.slice(missingClientloaderStart, missingClientloaderEnd)}
+  local state = {
+    expected = { gamma = true, alpha = true, beta = true },
+    completed = { beta = true },
+  }
+  local first = WailsSessionSecurityPrivate.collectMissingAutoClientLoaderResources(state)
+  state.completed.alpha = true
+  local second = WailsSessionSecurityPrivate.collectMissingAutoClientLoaderResources(state)
+  state.completed.gamma = true
+  local final = WailsSessionSecurityPrivate.collectMissingAutoClientLoaderResources(state)
+  return table.concat(first, ','), table.concat(second, ','), #final
+`, 3);
+assert.deepEqual(
+  missingClientloaderResults,
+  ["alpha,gamma", "gamma", 0],
+  "the second pass must contain only resources which remain incomplete after the first pass",
+);
 
 const mysqlWorkerHelperStart = sharedJs.indexOf("function trustedMysqlProviderReference");
 const mysqlWorkerHelperEnd = sharedJs.indexOf("function scanResourceSecurityInventory", mysqlWorkerHelperStart);
@@ -357,13 +392,15 @@ const clientloaderRuntimeResults = runLuaVector(`
       source = 0
     elseif name == '__wails_clientloader:success' then
       successes = successes + 1
-      source = 65535
-      handlers['__wails_clientloader:payload:generic']({{
-        fileName = 'client/main.lua',
-        fileCode = payloadCode,
-        checksum = payloadHash(payloadCode),
-      }}, second)
-      source = 0
+      if successes == 1 then
+        source = 65535
+        handlers['__wails_clientloader:payload:generic']({{
+          fileName = 'client/main.lua',
+          fileCode = payloadCode,
+          checksum = payloadHash(payloadCode),
+        }}, second)
+        source = 0
+      end
     elseif name == '__wails_clientloader:failure' then
       failures = failures + 1
     end
@@ -375,8 +412,8 @@ const clientloaderRuntimeResults = runLuaVector(`
 `, 5);
 assert.deepEqual(
   clientloaderRuntimeResults,
-  [1, 1, 1, 0, 1],
-  "the tiny client bootstrap must request, ACK, execute exactly once, and report success",
+  [1, 1, 2, 0, 1],
+  "the tiny client bootstrap must execute once and safely re-acknowledge a retried delivery",
 );
 
 const autoBootstrapStart = serverLua.indexOf(
