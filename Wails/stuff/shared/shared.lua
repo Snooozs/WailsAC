@@ -44,9 +44,10 @@ local originalRegisterNuiCallback = RegisterNuiCallback
 -- Because this installed hook is deliberately the first client script, the ESX multicharacter
 -- page can issue its one-shot `nuiReady` request before client/main.lua has registered the real
 -- callback. FiveM then returns an empty response, fetchNui().json() rejects, and ESX waits forever
--- on a readiness flag that can no longer be set. Keep the early request inside the same resource
--- and replay it as soon as ESX registers its callback. This is local NUI bootstrap compatibility;
--- it does not bypass any client-to-server event authorization or installed-resource whitelist.
+-- on a readiness flag that can no longer be set. A pending NUI response can itself keep FiveM's
+-- script-initialization batch open, so acknowledge the browser immediately with valid JSON and
+-- replay only the body into ESX's callback once it exists. This is local NUI bootstrap
+-- compatibility; it does not bypass client-to-server authorization or the installed whitelist.
 if not isServer
     and originalStringLower(currentResourceName or '') == 'esx_multicharacter'
     and originalType(originalRegisterNuiCallback) == 'function'
@@ -71,7 +72,8 @@ then
                 return nil
             end
             pendingNuiReadyCount = pendingNuiReadyCount + 1
-            pendingNuiReady[pendingNuiReadyCount] = { body = body, respond = respond }
+            pendingNuiReady[pendingNuiReadyCount] = body
+            originalPcall(respond, 1)
             return nil
         end)
 
@@ -85,11 +87,9 @@ then
             pendingNuiReady = {}
             pendingNuiReadyCount = 0
             for index = 1, queuedCount do
-                local entry = queued[index]
-                local callbackOk = originalPcall(callback, entry.body, entry.respond)
-                if not callbackOk then
-                    originalPcall(entry.respond, { ok = false, error = 'nui_ready_callback_failed' })
-                end
+                -- The browser request was already completed above. The real callback only needs
+                -- to set ESX's local readiness flag; its response is intentionally discarded.
+                originalPcall(callback, queued[index], function() end)
             end
             return nil
         end
@@ -778,7 +778,7 @@ else
             'wails_shared_integration',
             0
         )
-        return markerOk and marker == '4'
+        return markerOk and marker == '5'
     end
 
     local function guardedClientHandler(eventName, callback)

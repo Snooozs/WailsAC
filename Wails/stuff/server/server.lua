@@ -1202,7 +1202,7 @@ function WailsSessionSecurityPrivate.isLiveInstalledHookResource(invokingResourc
     local stateOk, currentState = trustedPcall(GetResourceState, invokingResource)
     if not stateOk or currentState ~= 'started' and currentState ~= 'starting' then return false end
     local markerOk, marker = trustedPcall(GetResourceMetadata, invokingResource, 'wails_shared_integration', 0)
-    if not markerOk or marker ~= '4' then return false end
+    if not markerOk or marker ~= '5' then return false end
     return true
 end
 
@@ -5083,7 +5083,9 @@ function WailsSessionSecurityPrivate.sharedInstallerLiveMetadataMatches(expectEm
         local nameOk, name = trustedPcall(GetResourceByFindIndex, resourceIndex)
         if not nameOk or type(name) ~= 'string' or #name < 1 or #name > 128 then return false end
         local markerMatches, markerCount =
-            WailsSessionSecurityPrivate.sharedInstallerMetadataCount(name, 'wails_shared_integration', '4')
+            WailsSessionSecurityPrivate.sharedInstallerMetadataCount(name, 'wails_shared_integration', '5')
+        local dependencyMatches =
+            WailsSessionSecurityPrivate.sharedInstallerMetadataCount(name, 'dependency', 'Wails')
         local clientLua = WailsSessionSecurityPrivate.sharedInstallerMetadataCount(name, 'client_script', luaPath)
         local clientJs = WailsSessionSecurityPrivate.sharedInstallerMetadataCount(name, 'client_script', jsPath)
         local serverLua = WailsSessionSecurityPrivate.sharedInstallerMetadataCount(name, 'server_script', luaPath)
@@ -5098,7 +5100,8 @@ function WailsSessionSecurityPrivate.sharedInstallerLiveMetadataMatches(expectEm
         local clientManaged = WailsSessionSecurityPrivate.sharedInstallerManagedPathCount(name, 'client_script')
         local serverManaged = WailsSessionSecurityPrivate.sharedInstallerManagedPathCount(name, 'server_script')
         local sharedManaged = WailsSessionSecurityPrivate.sharedInstallerManagedPathCount(name, 'shared_script')
-        if markerMatches == nil or clientLua == nil or clientJs == nil or serverLua == nil
+        if markerMatches == nil or dependencyMatches == nil
+            or clientLua == nil or clientJs == nil or serverLua == nil
             or serverJs == nil or sharedLua == nil or sharedJs == nil or clientLoader == nil
             or clientManaged == nil or serverManaged == nil or sharedManaged == nil
             or clientManaged ~= clientLua + clientJs + clientLoader
@@ -5110,7 +5113,7 @@ function WailsSessionSecurityPrivate.sharedInstallerLiveMetadataMatches(expectEm
         local entry = catalog[name]
         if entry and entry.status == 'instrumented' then
             seen[name] = true
-            if markerMatches ~= 1 or markerCount ~= 1
+            if markerMatches ~= 1 or markerCount ~= 1 or dependencyMatches < 1
                 or clientLua ~= (entry.clientLua and 1 or 0)
                 or clientJs ~= (entry.clientJs and 1 or 0)
                 or serverLua ~= (entry.serverLua and 1 or 0)

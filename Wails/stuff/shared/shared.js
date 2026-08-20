@@ -3,7 +3,7 @@
 const INSTALLER_ARGUMENT = "--wails-install";
 const MANAGED_BLOCK_START = "-- Wails shared integration (managed)";
 const MANAGED_BLOCK_END = "-- /Wails shared integration";
-const INSTALL_MARKER = "4";
+const INSTALL_MARKER = "5";
 const SHARED_LUA_PATH = "@Wails/stuff/shared/shared.lua";
 const SHARED_JS_PATH = "@Wails/stuff/shared/shared.js";
 const CLIENTLOADER_BLOCK_START = "-- Wails auto clientloader (managed)";
@@ -396,6 +396,7 @@ function buildManagedManifest(source, plan) {
   const lines = [
     MANAGED_BLOCK_START,
     `wails_shared_integration '${INSTALL_MARKER}'`,
+    "dependency 'Wails'",
   ];
   if (plan.clientLua) lines.push(`client_script '${SHARED_LUA_PATH}'`);
   if (plan.clientJs) lines.push(`client_script '${SHARED_JS_PATH}'`);
@@ -921,7 +922,7 @@ async function runInstaller(input) {
         clientJs: status === "instrumented" && runtimePlan.clientJs,
         serverLua: status === "instrumented" && runtimePlan.serverLua,
         serverJs: status === "instrumented" && runtimePlan.serverJs,
-        trustedBootstrapIgnored: ignoredResource && HARD_IGNORED_RESOURCES.has(normalizedName),
+        trustedBootstrapIgnored: status === "ignored" && HARD_IGNORED_RESOURCES.has(normalizedName),
         ...catalogScan,
       });
       const wantsAutoClientLoader = autoClientLoaderEnabled
@@ -1570,7 +1571,7 @@ function isIgnoredEvent(eventName) {
         const invokingResource = originalGetInvokingResource();
         return typeof invokingResource === "string" && invokingResource.length >= 1
           && invokingResource.length <= 128
-          && originalGetResourceMetadata(invokingResource, "wails_shared_integration", 0) === "4";
+          && originalGetResourceMetadata(invokingResource, "wails_shared_integration", 0) === "5";
       } catch (_) {
         return false;
       }

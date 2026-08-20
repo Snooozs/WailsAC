@@ -147,6 +147,9 @@ assert.doesNotMatch(sharedJs, /function buildKnownCoreAutoClientLoader/);
 assert.doesNotMatch(sharedJs, /paradise_clientloader_bps/);
 assert.match(clientLua, /return 'pending'/);
 assert.match(serverLua, /autoClientLoaderBootstraps = \{\}/);
+assert.match(serverLua, /sharedInstallerMetadataCount\(name, 'dependency', 'Wails'\)/);
+assert.match(serverLua, /markerMatches ~= 1 or markerCount ~= 1 or dependencyMatches < 1/,
+  "live installer readiness must require the managed Wails dependency");
 assert.match(serverLua, /function WailsSessionSecurityPrivate\.matchesInstalledEventPattern/);
 assert.match(serverLua, /function WailsSessionSecurityPrivate\.consumeTrustedMysqlProviderAccess/);
 assert.match(serverLua, /wailsIsTrustedMysqlProvider\(invokingResource\)/);
@@ -581,8 +584,8 @@ const luaNuiBootstrapResults = runLuaVector(`
   return repliesBeforeResourceCallback, repliesAfterResourceCallback,
     targetCalls, laterReplies, registered.unrelated ~= nil and 1 or 0
 `, 5);
-assert.deepEqual(luaNuiBootstrapResults, [0, 1, 2, 1, 1],
-  "the installed hook must preserve an early ESX multicharacter nuiReady request until its real callback exists");
+assert.deepEqual(luaNuiBootstrapResults, [1, 1, 2, 1, 1],
+  "an early ESX nuiReady request must finish immediately and still set Lua readiness after registration");
 
 const luaClientGateResults = runLuaVector(`
   local sent, intents = {}, {}
@@ -594,7 +597,7 @@ const luaClientGateResults = runLuaVector(`
   function GetCurrentResourceName() return 'managed_resource' end
   function GetInvokingResource() return invokingResource end
   function GetResourceMetadata(resource, key)
-    return resource == 'cross_resource' and key == 'wails_shared_integration' and '4' or nil
+    return resource == 'cross_resource' and key == 'wails_shared_integration' and '5' or nil
   end
   function AddEventHandler(eventName, callback)
     callbacks[eventName] = callbacks[eventName] or {}
@@ -1630,7 +1633,7 @@ const clientEventRuntime = {
   GetInvokingResource: () => clientInvokingResource,
   GetNumResourceMetadata: (_resource, key) => key === "client_script" ? 2 : 0,
   GetResourceMetadata(resource, key, index) {
-    if (resource === "cross_resource" && key === "wails_shared_integration") return "4";
+    if (resource === "cross_resource" && key === "wails_shared_integration") return "5";
     if (key === "client_script" && index === 0) return "@es_extended/imports.js";
     if (key === "client_script" && index === 1) return "@ox_lib/**/*.js";
     return null;
@@ -2563,7 +2566,9 @@ try {
     { name: "randale:player:requestLoad", runtime: "lua", file: "server.lua", line: 1 },
   ]);
   const mixedManifest = fs.readFileSync(path.join(mixedPath, "fxmanifest.lua"), "utf8");
-  assert.match(mixedManifest, /wails_shared_integration '4'/);
+  assert.match(mixedManifest, /wails_shared_integration '5'/);
+  assert.match(mixedManifest, /dependency 'Wails'/,
+    "every instrumented resource must start Wails before its own injected runtime");
   assert.match(mixedManifest, /client_script '@Wails\/stuff\/shared\/shared\.lua'/);
   assert.match(mixedManifest, /server_script '@Wails\/stuff\/shared\/shared\.js'/);
   assert.doesNotMatch(mixedManifest, /server_script '@Wails\/stuff\/shared\/shared\.lua'/);
@@ -2589,13 +2594,20 @@ try {
   assert.equal(second.coverage.fingerprint, first.coverage.fingerprint,
     "managed manifest entries must not change the stable coverage fingerprint");
   assert.equal((fs.readFileSync(path.join(mixedPath, "fxmanifest.lua"), "utf8").match(/wails_shared_integration/g) || []).length, 1);
+  assert.equal((fs.readFileSync(path.join(mixedPath, "fxmanifest.lua"), "utf8").match(/dependency 'Wails'/g) || []).length, 1,
+    "a second install must not duplicate the managed Wails dependency");
 
   const uninstalled = runInstaller(resources, ["ignored"], "uninstall");
   assert.equal(uninstalled.removed, 2);
   assert.equal(uninstalled.unchanged, 1);
   assert.equal(uninstalled.skipped, 1);
   assert.deepEqual(uninstalled.errors, []);
-  assert.doesNotMatch(fs.readFileSync(path.join(mixedPath, "fxmanifest.lua"), "utf8"), /@Wails\/stuff\//);
+  assert.equal(uninstalled.coverage.resources.find((entry) => entry.name === "ignored")?.trustedBootstrapIgnored, false,
+    "uninstall inventory must not retain an ignored-only bootstrap flag");
+  const uninstalledMixedManifest = fs.readFileSync(path.join(mixedPath, "fxmanifest.lua"), "utf8");
+  assert.doesNotMatch(uninstalledMixedManifest, /@Wails\/stuff\//);
+  assert.doesNotMatch(uninstalledMixedManifest, /dependency 'Wails'/,
+    "uninstall must remove the managed dependency together with the hooks");
 
   const secondUninstall = runInstaller(resources, ["ignored"], "uninstall");
   assert.equal(secondUninstall.unchanged, 3);
@@ -2660,7 +2672,7 @@ try {
   for (let resourceIndex = 1; resourceIndex <= 3; resourceIndex += 1) {
     assert.match(
       fs.readFileSync(path.join(boundedCoverageRoot, `bounded_${resourceIndex}`, "fxmanifest.lua"), "utf8"),
-      /wails_shared_integration '4'/,
+      /wails_shared_integration '5'/,
     );
   }
   const overBudgetCoverage = boundedResult.coverage.resources.find((entry) => entry.name === "bounded_4");
@@ -2673,7 +2685,7 @@ try {
     "the reserved RPC catalog must not be starved by earlier generic event records");
   assert.match(
     fs.readFileSync(path.join(boundedCoverageRoot, "bounded_4", "fxmanifest.lua"), "utf8"),
-    /wails_shared_integration '4'/,
+    /wails_shared_integration '5'/,
     "a resource outside the exact callsite budget must retain its runtime bridge",
   );
   assert.equal(
@@ -3002,7 +3014,8 @@ try {
   assert.equal(spawnmanagerRestore.updated, 1);
   assert.equal(spawnmanagerRestore.coverage.resources[0]?.status, "instrumented");
   const spawnmanagerRestoredManifest = fs.readFileSync(path.join(spawnmanagerPath, "fxmanifest.lua"), "utf8");
-  assert.match(spawnmanagerRestoredManifest, /wails_shared_integration '4'/);
+  assert.match(spawnmanagerRestoredManifest, /wails_shared_integration '5'/);
+  assert.match(spawnmanagerRestoredManifest, /dependency 'Wails'/);
   assert.match(spawnmanagerRestoredManifest, /client_script '@Wails\/stuff\/shared\/shared\.lua'/);
   assert.match(spawnmanagerRestoredManifest, /client_script 'spawnmanager\.lua'/);
   assert.doesNotMatch(spawnmanagerRestoredManifest, /wails_auto_clientloader|@Wails\/stuff\/clientloader/,
@@ -3022,7 +3035,7 @@ try {
     assert.deepEqual(bootstrapResult.errors, []);
     assert.equal(bootstrapResult.coverage.resources[0]?.status, "instrumented");
     const bootstrapManifest = fs.readFileSync(path.join(spawnmanagerPath, "fxmanifest.lua"), "utf8");
-    assert.match(bootstrapManifest, /wails_shared_integration '4'/,
+    assert.match(bootstrapManifest, /wails_shared_integration '5'/,
       `${bootstrapResourceName} must retain shared whitelist coverage`);
     assert.match(bootstrapManifest, /client_script '@Wails\/stuff\/shared\/shared\.lua'/);
     assert.doesNotMatch(bootstrapManifest, /wails_auto_clientloader|@Wails\/stuff\/clientloader/,
@@ -3143,24 +3156,25 @@ try {
   assert.doesNotMatch(foreignManifest, /wails_auto_clientloader|@Wails\/stuff\/clientloader/);
   assert.match(foreignManifest, /@Wails\/stuff\/shared\/shared\.lua/);
 
-  const markerThreeDriftManifest = [
+  const markerFourDriftManifest = [
     "-- Wails shared integration (managed)",
-    "wails_shared_integration '3'",
+    "wails_shared_integration '4'",
     "client_script '@Wails/stuff/shared/shared.lua'",
     "-- /Wails shared integration",
     "fx_version 'cerulean'",
     "client_script 'client.lua'",
     "",
   ].join("\n");
-  fs.writeFileSync(path.join(driftPath, "fxmanifest.lua"), markerThreeDriftManifest);
+  fs.writeFileSync(path.join(driftPath, "fxmanifest.lua"), markerFourDriftManifest);
   const driftInstall = runInstaller([driftResource], [], "install", true);
   assert.deepEqual(driftInstall.errors, []);
   assert.equal(driftInstall.updated, 1,
-    "marker 3 must be rewritten so every target VM loads the final bootstrap-passive runtime");
+    "marker 4 must add the explicit Wails dependency and force every target VM to reload");
   const driftManifestPath = path.join(driftPath, "fxmanifest.lua");
   const upgradedDriftManifest = fs.readFileSync(driftManifestPath, "utf8");
-  assert.match(upgradedDriftManifest, /wails_shared_integration '4'/);
-  assert.doesNotMatch(upgradedDriftManifest, /wails_shared_integration '3'/);
+  assert.match(upgradedDriftManifest, /wails_shared_integration '5'/);
+  assert.match(upgradedDriftManifest, /dependency 'Wails'/);
+  assert.doesNotMatch(upgradedDriftManifest, /wails_shared_integration '4'/);
   fs.appendFileSync(driftManifestPath, "-- customer edit\n");
   const drifted = fs.readFileSync(driftManifestPath, "utf8");
   const driftResult = runInstaller([driftResource], [], "install", true);

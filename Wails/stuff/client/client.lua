@@ -7731,7 +7731,7 @@ Trusted.IsInstalledTextureAllowed = function(texture)
             0
         )
         if not stateOk or resourceState ~= 'started' and resourceState ~= 'starting'
-            or not markerOk or marker ~= '4'
+            or not markerOk or marker ~= '5'
         then
             owners[resource] = nil
         else
@@ -7823,7 +7823,7 @@ if Trusted.registerInstalledActionExport then
             'wails_shared_integration',
             0
         )
-        if not markerOk or marker ~= '4' then return false end
+        if not markerOk or marker ~= '5' then return false end
         local stateOk, resourceState = Trusted.pcall(protectedDynamicFunctions.GetResourceState, invokingResource)
         if not stateOk or resourceState ~= 'started' and resourceState ~= 'starting' then return false end
         for _, pattern in Trusted.ipairs(trustedSessionState.legacyDetectionPolicy.IgnoredEvents or {}) do
@@ -7845,7 +7845,7 @@ if Trusted.registerInstalledActionExport then
             'wails_shared_integration',
             0
         )
-        if not markerOk or marker ~= '4' then return false end
+        if not markerOk or marker ~= '5' then return false end
         local stateOk, resourceState = Trusted.pcall(protectedDynamicFunctions.GetResourceState, invokingResource)
         if not stateOk or resourceState ~= 'started' and resourceState ~= 'starting' then return false end
 
@@ -7930,7 +7930,7 @@ if Trusted.registerInstalledActionExport then
             'wails_shared_integration',
             0
         )
-        if not markerOk or marker ~= '4' then return false end
+        if not markerOk or marker ~= '5' then return false end
         local stateOk, resourceState = Trusted.pcall(protectedDynamicFunctions.GetResourceState, invokingResource)
         if not stateOk or resourceState ~= 'started' and resourceState ~= 'starting' then return false end
 
@@ -12026,7 +12026,7 @@ LPH_NO_VIRTUALIZE(function()
                             )
                             break
                         end
-                        if native('GetResourceMetadata', nil, resourceName, 'wails_shared_integration', 0) == '4' then
+                        if native('GetResourceMetadata', nil, resourceName, 'wails_shared_integration', 0) == '5' then
                             local callOk, alive, heartbeat = Trusted.pcall(function()
                                 return nativeSnapshot.exports[resourceName]:WailsIsAlive()
                             end)

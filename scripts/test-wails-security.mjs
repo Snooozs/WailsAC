@@ -6084,7 +6084,7 @@ assert.match(resourceLivenessBlock, /for resourceName in Trusted\.pairs\(trusted
 assert.match(resourceLivenessBlock, /nextScanAt = \(now \+ Trusted\.math\.random\(8500, 11500\)\) % 4294967296/);
 assert.ok(
   resourceLivenessBlock.indexOf("native('GetResourceState', 'missing', resourceName)")
-    < resourceLivenessBlock.indexOf("native('GetResourceMetadata', nil, resourceName, 'wails_shared_integration', 0) == '4'"),
+    < resourceLivenessBlock.indexOf("native('GetResourceMetadata', nil, resourceName, 'wails_shared_integration', 0) == '5'"),
   "resource state must be checked before the integration-only heartbeat branch",
 );
 assert.match(resourceLivenessBlock, /'resource-stop:' \.\. resourceName, 2, 15000/);
