@@ -40,26 +40,59 @@ local originalGetResourceMetadata = GetResourceMetadata
 local originalGetResourceState = GetResourceState
 local originalRegisterNuiCallback = RegisterNuiCallback
 
--- Temporary live A/B stage 4: remove the early ESX nuiReady buffer/replay completely and retain
--- FiveM's native registration timing. The wrapper only proves whether the real callback is
--- registered and invoked; it does not pre-register, queue, acknowledge or replay any NUI request.
+-- FiveM starts a resource's NUI page while its manifest scripts are still being initialized.
+-- Because this installed hook is deliberately the first client script, the ESX multicharacter
+-- page can issue its one-shot `nuiReady` request before client/main.lua has registered the real
+-- callback. FiveM then returns an empty response, fetchNui().json() rejects, and ESX waits forever
+-- on a readiness flag that can no longer be set. A pending NUI response can itself keep FiveM's
+-- script-initialization batch open, so acknowledge the browser immediately with valid JSON and
+-- replay only the body into ESX's callback once it exists. This is local NUI bootstrap
+-- compatibility; it does not bypass client-to-server authorization or the installed whitelist.
 if not isServer
     and originalStringLower(currentResourceName or '') == 'esx_multicharacter'
     and originalType(originalRegisterNuiCallback) == 'function'
+    and originalType(originalGetNumResourceMetadata) == 'function'
 then
-    local nuiReadyInvocationLogged = false
-    RegisterNuiCallback = function(callbackType, callback)
-        if callbackType ~= 'nuiReady' or originalType(callback) ~= 'function' then
-            return originalRegisterNuiCallback(callbackType, callback)
-        end
-        print('[Wails shared A/B 4] native nuiReady callback registered')
-        return originalRegisterNuiCallback(callbackType, function(body, respond)
-            if not nuiReadyInvocationLogged then
-                nuiReadyInvocationLogged = true
-                print('[Wails shared A/B 4] native nuiReady callback invoked')
+    local uiCountOk, uiCount = originalPcall(
+        originalGetNumResourceMetadata,
+        currentResourceName,
+        'ui_page'
+    )
+    if uiCountOk and originalType(uiCount) == 'number' and uiCount > 0 then
+        local targetNuiReadyCallback = nil
+        local pendingNuiReady = {}
+        local pendingNuiReadyCount = 0
+
+        originalRegisterNuiCallback('nuiReady', function(body, respond)
+            if originalType(targetNuiReadyCallback) == 'function' then
+                return targetNuiReadyCallback(body, respond)
             end
-            return callback(body, respond)
+            if pendingNuiReadyCount >= 8 then
+                originalPcall(respond, { ok = false, error = 'nui_ready_pending_overflow' })
+                return nil
+            end
+            pendingNuiReadyCount = pendingNuiReadyCount + 1
+            pendingNuiReady[pendingNuiReadyCount] = body
+            originalPcall(respond, 1)
+            return nil
         end)
+
+        RegisterNuiCallback = function(callbackType, callback)
+            if callbackType ~= 'nuiReady' or originalType(callback) ~= 'function' then
+                return originalRegisterNuiCallback(callbackType, callback)
+            end
+            targetNuiReadyCallback = callback
+            local queued = pendingNuiReady
+            local queuedCount = pendingNuiReadyCount
+            pendingNuiReady = {}
+            pendingNuiReadyCount = 0
+            for index = 1, queuedCount do
+                -- The browser request was already completed above. The real callback only needs
+                -- to set ESX's local readiness flag; its response is intentionally discarded.
+                originalPcall(callback, queued[index], function() end)
+            end
+            return nil
+        end
     end
 end
 
@@ -1102,7 +1135,21 @@ local function vehicleTarget(vehicle)
         and vehicle or nil
 end
 
+local clientNativeObservationTestLogged = false
+
+local function clientNativeObservationTestDisabled()
+    if isServer then return false end
+    if not clientNativeObservationTestLogged then
+        clientNativeObservationTestLogged = true
+        if originalStringLower(currentResourceName or '') == 'esx_multicharacter' then
+            print('[Wails shared A/B 5] client native observation hooks disabled')
+        end
+    end
+    return true
+end
+
 local function installHook(nativeName, action, predicate, detailResolver)
+    if clientNativeObservationTestDisabled() then return end
     local original = _G[nativeName]
     if type(original) ~= 'function' then return end
     _G[nativeName] = function(...)
@@ -1122,6 +1169,7 @@ local function installHook(nativeName, action, predicate, detailResolver)
 end
 
 local function installEntityIntentHook(nativeName, modelResolver)
+    if clientNativeObservationTestDisabled() then return end
     local original = _G[nativeName]
     if type(original) ~= 'function' then return end
     _G[nativeName] = function(...)
