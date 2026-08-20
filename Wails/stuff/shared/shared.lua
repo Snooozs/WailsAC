@@ -623,6 +623,12 @@ else
     local declaredExternalClientSources = {}
     local declaredExternalClientPrefixes = {}
 
+    -- Temporary live A/B stage 6: isolate the exact cross-resource callback ESX.SpawnPlayer uses
+    -- to load the temporary multicharacter skin. The sender-side local-dispatch marker is VM-local
+    -- and therefore cannot currently be observed by skinchanger's receiving VM. Let only the
+    -- first loadSkin delivery carrying a completion callback run and record its real provenance.
+    local skinchangerLoadSkinTestConsumed = false
+
     local function normalizeDeclaredClientSource(value)
         if originalType(value) ~= 'string' or #value < 1 or #value > 512
             or originalStringFind(value, '[%z\r\n]') ~= nil
@@ -833,6 +839,33 @@ else
     local function guardedClientHandler(eventName, callback)
         if type(callback) ~= 'function' then return callback end
         return function(...)
+            local completionCallback = originalSelect(2, ...)
+            if not skinchangerLoadSkinTestConsumed
+                and originalStringLower(currentResourceName or '') == 'skinchanger'
+                and eventName == 'skinchanger:loadSkin'
+                and originalType(completionCallback) == 'function'
+            then
+                skinchangerLoadSkinTestConsumed = true
+                local rawSource = type(originalRawget) == 'function' and originalRawget(_G, 'source') or nil
+                local invokingOk, invokingResource = false, nil
+                if type(originalGetInvokingResource) == 'function' then
+                    invokingOk, invokingResource = originalPcall(originalGetInvokingResource)
+                end
+                local bootstrapPending = wailsRuntimeBootstrapPending()
+                local serverAuthoritative = authoritativeServerCallback()
+                local installedLocal = installedResourceLocalCallback(eventName)
+                local localActive = localEventDispatchActive[eventName] == true
+                print('[Wails shared A/B 6] client one-shot skinchanger:loadSkin; source='
+                    .. originalTostring(rawSource)
+                    .. ', invoking_call=' .. originalTostring(invokingOk)
+                    .. ', invoking=' .. originalTostring(invokingResource)
+                    .. ', bootstrap_pending=' .. originalTostring(bootstrapPending)
+                    .. ', exports_ready=' .. originalTostring(wailsRuntimeExportsReady)
+                    .. ', authoritative=' .. originalTostring(serverAuthoritative)
+                    .. ', installed_local=' .. originalTostring(installedLocal)
+                    .. ', local_active=' .. originalTostring(localActive))
+                return callback(...)
+            end
             -- A target resource can initialize before Wails in the client resource order. Until
             -- the provider's own start event completes, this wrapper must stay transparent so
             -- framework bootstrap traffic is not held behind an authorization bridge that does
@@ -1135,21 +1168,7 @@ local function vehicleTarget(vehicle)
         and vehicle or nil
 end
 
-local clientNativeObservationTestLogged = false
-
-local function clientNativeObservationTestDisabled()
-    if isServer then return false end
-    if not clientNativeObservationTestLogged then
-        clientNativeObservationTestLogged = true
-        if originalStringLower(currentResourceName or '') == 'esx_multicharacter' then
-            print('[Wails shared A/B 5] client native observation hooks disabled')
-        end
-    end
-    return true
-end
-
 local function installHook(nativeName, action, predicate, detailResolver)
-    if clientNativeObservationTestDisabled() then return end
     local original = _G[nativeName]
     if type(original) ~= 'function' then return end
     _G[nativeName] = function(...)
@@ -1169,7 +1188,6 @@ local function installHook(nativeName, action, predicate, detailResolver)
 end
 
 local function installEntityIntentHook(nativeName, modelResolver)
-    if clientNativeObservationTestDisabled() then return end
     local original = _G[nativeName]
     if type(original) ~= 'function' then return end
     _G[nativeName] = function(...)
