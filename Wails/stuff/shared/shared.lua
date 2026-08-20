@@ -622,17 +622,6 @@ else
     local declaredClientloaderSources = {}
     local declaredExternalClientSources = {}
     local declaredExternalClientPrefixes = {}
-    local normalizedClientResourceName = originalStringLower(currentResourceName or '')
-    -- Temporary live A/B stage 7: isolate the local/inbound client-event wrapper class only in
-    -- the three resources that form ESX's multicharacter bootstrap chain. Outbound server-event
-    -- authorization, server consume, NUI compatibility and native observations stay enabled.
-    local clientLocalEventGateTestDisabled = normalizedClientResourceName == 'es_extended'
-        or normalizedClientResourceName == 'skinchanger'
-        or normalizedClientResourceName == 'esx_multicharacter'
-    if clientLocalEventGateTestDisabled then
-        print('[Wails shared A/B 7] client local/inbound event wrappers disabled for '
-            .. originalTostring(currentResourceName))
-    end
 
     local function normalizeDeclaredClientSource(value)
         if originalType(value) ~= 'string' or #value < 1 or #value > 512
@@ -810,25 +799,24 @@ else
         return ok and (invokingResource == nil or invokingResource == false)
     end
 
-    local function installedResourceLocalCallback(eventName)
-        local normalized = originalType(eventName) == 'string' and originalStringLower(eventName) or ''
-        local startupRoute = false
-        for _, marker in ipairs({
-            'setupcharacter', 'multicharacter', ':setup', 'character:init',
-            'initialize', 'initialise', ':init', ':ready', ':loaded', 'playerloaded',
-            'loadplayer', 'session:start', 'session:ready', 'playerjoining',
-        }) do
-            if originalStringFind(normalized, marker, 1, true) then startupRoute = true break end
-        end
-        if not startupRoute then return false end
+    -- Local Cfx events legitimately cross resource/VM boundaries (for example
+    -- es_extended -> skinchanger). The sender-side localEventDispatchActive flag is intentionally
+    -- VM-local and cannot authorize the receiver. Accept that receiver path only when Cfx names a
+    -- different, currently running resource whose live manifest carries this exact integration
+    -- marker. Server-originated events, same-VM raw calls and uninstrumented callers retain their
+    -- existing independent checks below.
+    local function installedResourceCrossResourceLocalCallback(eventName)
+        if not validEventName(eventName) then return false end
         if type(originalGetInvokingResource) ~= 'function'
             or type(originalGetResourceMetadata) ~= 'function'
+            or type(originalGetResourceState) ~= 'function'
         then
             return false
         end
         local invokingOk, invokingResource = originalPcall(originalGetInvokingResource)
         if not invokingOk or originalType(invokingResource) ~= 'string'
             or #invokingResource < 1 or #invokingResource > 128
+            or originalStringLower(invokingResource) == originalStringLower(currentResourceName or '')
         then
             return false
         end
@@ -838,7 +826,9 @@ else
             'wails_shared_integration',
             0
         )
-        return markerOk and marker == '6'
+        if not markerOk or marker ~= '6' then return false end
+        local stateOk, resourceState = originalPcall(originalGetResourceState, invokingResource)
+        return stateOk and (resourceState == 'started' or resourceState == 'starting')
     end
 
     local function guardedClientHandler(eventName, callback)
@@ -853,7 +843,7 @@ else
             if clientNetworkEvents[eventName] == true
                 and not isIgnoredEvent(eventName)
                 and not authoritativeServerCallback()
-                and not installedResourceLocalCallback(eventName)
+                and not installedResourceCrossResourceLocalCallback(eventName)
                 and localEventDispatchActive[eventName] ~= true
             then
                 return
@@ -864,9 +854,6 @@ else
 
     if type(originalAddEventHandler) == 'function' then
         AddEventHandler = function(eventName, callback)
-            if clientLocalEventGateTestDisabled then
-                return originalAddEventHandler(eventName, callback)
-            end
             if not validEventName(eventName) or isIgnoredEvent(eventName) then
                 return originalAddEventHandler(eventName, callback)
             end
@@ -875,9 +862,6 @@ else
     end
     if type(originalRegisterNetEvent) == 'function' then
         RegisterNetEvent = function(eventName, callback)
-            if clientLocalEventGateTestDisabled then
-                return originalRegisterNetEvent(eventName, callback)
-            end
             if not validEventName(eventName) or isIgnoredEvent(eventName) then
                 return originalRegisterNetEvent(eventName, callback)
             end
@@ -892,9 +876,6 @@ else
 
     if type(originalTriggerEvent) == 'function' then
         TriggerEvent = function(eventName, ...)
-            if clientLocalEventGateTestDisabled then
-                return originalTriggerEvent(eventName, ...)
-            end
             if wailsRuntimeBootstrapPending() then
                 return originalTriggerEvent(eventName, ...)
             end

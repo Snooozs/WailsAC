@@ -1605,19 +1605,26 @@ function isIgnoredEvent(eventName) {
       }
     }
 
-    function installedResourceLocalCallback(eventName) {
-      if (!validEventName(eventName) || ![
-        "setupcharacter", "multicharacter", ":setup", "character:init",
-        "initialize", "initialise", ":init", ":ready", ":loaded", "playerloaded",
-        "loadplayer", "session:start", "session:ready", "playerjoining",
-      ].some((marker) => eventName.toLowerCase().includes(marker))) return false;
+    // Local Cfx events legitimately cross resource/VM boundaries. The sender-side dispatch Set
+    // cannot cross that VM boundary, so authorize the receiver only when Cfx identifies a
+    // different, currently running resource carrying this exact live integration marker.
+    // Server-originated events, same-VM raw calls and uninstrumented callers remain on their
+    // existing independent checks.
+    function installedResourceCrossResourceLocalCallback(eventName) {
+      if (!validEventName(eventName)) return false;
       if (typeof originalGetInvokingResource !== "function"
-          || typeof originalGetResourceMetadata !== "function") return false;
+          || typeof originalGetResourceMetadata !== "function"
+          || typeof originalGetResourceState !== "function") return false;
       try {
         const invokingResource = originalGetInvokingResource();
-        return typeof invokingResource === "string" && invokingResource.length >= 1
-          && invokingResource.length <= 128
-          && originalGetResourceMetadata(invokingResource, "wails_shared_integration", 0) === "6";
+        if (typeof invokingResource !== "string" || invokingResource.length < 1
+            || invokingResource.length > 128
+            || invokingResource.toLowerCase() === String(currentResourceName || "").toLowerCase()
+            || originalGetResourceMetadata(invokingResource, "wails_shared_integration", 0) !== "6") {
+          return false;
+        }
+        const resourceState = originalGetResourceState(invokingResource);
+        return resourceState === "started" || resourceState === "starting";
       } catch (_) {
         return false;
       }
@@ -1634,7 +1641,7 @@ function isIgnoredEvent(eventName) {
         if (clientNetworkEvents.has(eventName)
             && !isIgnoredEvent(eventName)
             && !authoritativeServerCallback()
-            && !installedResourceLocalCallback(eventName)
+            && !installedResourceCrossResourceLocalCallback(eventName)
             && !localEventDispatchActive.has(eventName)) return undefined;
         return callback(...args);
       };

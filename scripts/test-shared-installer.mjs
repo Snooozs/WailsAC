@@ -649,13 +649,17 @@ const luaClientGateResults = runLuaVector(`
   local sent, intents = {}, {}
   local callbacks = {}
   local invokingResource = nil
-  local netCallbackCalls, localCallbackCalls = 0, 0
+  local netCallbackCalls, localCallbackCalls, crossResourceBusinessCalls = 0, 0, 0
+  local crossResourceState = 'started'
   source = 0
   function IsDuplicityVersion() return false end
   function GetCurrentResourceName() return 'managed_resource' end
   function GetInvokingResource() return __wailsTestInvokingResource or invokingResource end
   function GetResourceMetadata(resource, key)
     return resource == 'cross_resource' and key == 'wails_shared_integration' and '6' or nil
+  end
+  function GetResourceState(resource)
+    return resource == 'cross_resource' and crossResourceState or 'missing'
   end
   function AddEventHandler(eventName, callback)
     callbacks[eventName] = callbacks[eventName] or {}
@@ -690,6 +694,7 @@ const luaClientGateResults = runLuaVector(`
   ${sharedLua}
   ${activateLuaInstalledRuntime}
   RegisterNetEvent('server:setup', function() netCallbackCalls = netCallbackCalls + 1 end)
+  RegisterNetEvent('business:local', function() crossResourceBusinessCalls = crossResourceBusinessCalls + 1 end)
   AddEventHandler('local:only', function() localCallbackCalls = localCallbackCalls + 1 end)
   local managedCall = assert(load("return function() TriggerServerEvent('inventory:take', 7) end", '@managed_resource/client.lua'))()
   managedCall()
@@ -706,6 +711,13 @@ const luaClientGateResults = runLuaVector(`
   for _, callback in ipairs(callbacks['server:setup']) do callback(1) end
   source, invokingResource = 0, 'cross_resource'
   for _, callback in ipairs(callbacks['server:setup']) do callback(11) end
+  for _, callback in ipairs(callbacks['business:local']) do callback(11) end
+  source, invokingResource = 0, 'unmarked_resource'
+  for _, callback in ipairs(callbacks['business:local']) do callback(12) end
+  source, invokingResource = 0, 'cross_resource'
+  crossResourceState = 'stopped'
+  for _, callback in ipairs(callbacks['business:local']) do callback(13) end
+  crossResourceState = 'started'
   source, invokingResource = 65535, 'executor_resource'
   for _, callback in ipairs(callbacks['server:setup']) do callback(2) end
   source, invokingResource = 65535, nil
@@ -725,8 +737,8 @@ const luaClientGateResults = runLuaVector(`
   return #sent, #intents, sent[1], sent[2], sent[3], intents[1], intents[2], netCallbackCalls, localCallbackCalls,
     TriggerEventInternal == rawTriggerEventInternal and TriggerServerEventInternal == rawTriggerServerEventInternal
       and TriggerLatentServerEventInternal == rawTriggerLatentServerEventInternal and 'preserved' or 'replaced',
-    intents[5]
-`, 11);
+    intents[5], crossResourceBusinessCalls
+`, 12);
 assert.deepEqual(luaClientGateResults, [
   4,
   5,
@@ -739,6 +751,7 @@ assert.deepEqual(luaClientGateResults, [
   2,
   "preserved",
   "__ox_cb_forged|",
+  1,
 ]);
 
 const luaBootstrapBypassResults = runLuaVector(`
@@ -1749,6 +1762,8 @@ let clientNetCallbackCalls = 0;
 let clientDirectCallbackCalls = 0;
 let clientLocalCallbackCalls = 0;
 let clientBootstrapCallbackCalls = 0;
+let clientCrossResourceBusinessCalls = 0;
+let clientCrossResourceState = "started";
 let clientExportCall = false;
 const clientEventRuntime = {
   Date,
@@ -1762,6 +1777,9 @@ const clientEventRuntime = {
     if (key === "client_script" && index === 0) return "@es_extended/imports.js";
     if (key === "client_script" && index === 1) return "@ox_lib/**/*.js";
     return null;
+  },
+  GetResourceState(resource) {
+    return resource === "cross_resource" ? clientCrossResourceState : "missing";
   },
   IsDuplicityVersion: () => false,
   TriggerServerEventInternal(eventName, ...args) { emittedEvents.push({ eventName, args }); },
@@ -1869,6 +1887,7 @@ assert.equal(clientBootstrapCallbackCalls, 0, "bootstrap callback has not been r
 assert.deepEqual(emittedEvents[2], { eventName: "mapmanager:changeGameType", args: [11] },
   "FiveM mapmanager traffic must use its native network route");
 clientEventRuntime.onNet("server:setup", () => { clientNetCallbackCalls += 1; });
+clientEventRuntime.onNet("business:local", () => { clientCrossResourceBusinessCalls += 1; });
 clientEventRuntime.RegisterNetEvent("server:setup-direct");
 clientEventRuntime.AddEventHandler("server:setup-direct", () => { clientDirectCallbackCalls += 1; });
 clientEventRuntime.AddEventHandler("local:only", () => { clientLocalCallbackCalls += 1; });
@@ -1883,6 +1902,13 @@ for (const callback of clientNetHandlers.get("local:only")) callback(1);
 clientInvokingResource = "cross_resource";
 for (const callback of clientNetHandlers.get("server:setup")) callback(11);
 for (const callback of clientNetHandlers.get("server:setup-direct")) callback(11);
+for (const callback of clientNetHandlers.get("business:local")) callback(11);
+clientInvokingResource = "unmarked_resource";
+for (const callback of clientNetHandlers.get("business:local")) callback(12);
+clientInvokingResource = "cross_resource";
+clientCrossResourceState = "stopped";
+for (const callback of clientNetHandlers.get("business:local")) callback(13);
+clientCrossResourceState = "started";
 clientEventRuntime.source = 65535;
 clientInvokingResource = "executor_resource";
 for (const callback of clientNetHandlers.get("server:setup")) callback(2);
@@ -1909,6 +1935,8 @@ assert.equal(clientNetCallbackCalls, 3,
 assert.equal(clientDirectCallbackCalls, 3,
   "direct JS net registration must preserve managed cross-resource bootstrap dispatch");
 assert.equal(clientLocalCallbackCalls, 3, "purely local JS scheduler dispatch must remain unaffected");
+assert.equal(clientCrossResourceBusinessCalls, 1,
+  "only a live marker-6 cross-resource JS caller may reach a non-startup net-safe handler");
 assert.deepEqual(emittedEvents[3], { eventName: "inventory:internal", args: [10] },
   "FiveM's direct JS scheduler primitive must remain untouched");
 const externalIntentCount = eventIntents.length;
