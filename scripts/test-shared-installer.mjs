@@ -623,27 +623,23 @@ const luaNuiBootstrapResults = runLuaVector(`
   function RegisterNetEvent() return true end
   ${sharedLua}
 
-  registered.nuiReady({ phase = 'early' }, function(value)
-    if value == 1 then earlyReplies = earlyReplies + 1 end
-  end)
-  local repliesBeforeResourceCallback = earlyReplies
+  local registeredBeforeResourceCallback = registered.nuiReady ~= nil and 1 or 0
 
   RegisterNuiCallback('nuiReady', function(body, respond)
     targetCalls = targetCalls + 1
     if body.phase == 'early' or body.phase == 'later' then respond(1) end
   end)
-  local repliesAfterResourceCallback = earlyReplies
 
   registered.nuiReady({ phase = 'later' }, function(value)
     if value == 1 then laterReplies = laterReplies + 1 end
   end)
   RegisterNuiCallback('unrelated', function() end)
 
-  return repliesBeforeResourceCallback, repliesAfterResourceCallback,
+  return registeredBeforeResourceCallback,
     targetCalls, laterReplies, registered.unrelated ~= nil and 1 or 0
-`, 5);
-assert.deepEqual(luaNuiBootstrapResults, [1, 1, 2, 1, 1],
-  "an early ESX nuiReady request must finish immediately and still set Lua readiness after registration");
+`, 4);
+assert.deepEqual(luaNuiBootstrapResults, [0, 1, 1, 1],
+  "A/B stage 4 must preserve native nuiReady registration timing without an early buffer");
 
 const luaClientGateResults = runLuaVector(`
   local sent, intents = {}, {}

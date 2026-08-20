@@ -40,59 +40,26 @@ local originalGetResourceMetadata = GetResourceMetadata
 local originalGetResourceState = GetResourceState
 local originalRegisterNuiCallback = RegisterNuiCallback
 
--- FiveM starts a resource's NUI page while its manifest scripts are still being initialized.
--- Because this installed hook is deliberately the first client script, the ESX multicharacter
--- page can issue its one-shot `nuiReady` request before client/main.lua has registered the real
--- callback. FiveM then returns an empty response, fetchNui().json() rejects, and ESX waits forever
--- on a readiness flag that can no longer be set. A pending NUI response can itself keep FiveM's
--- script-initialization batch open, so acknowledge the browser immediately with valid JSON and
--- replay only the body into ESX's callback once it exists. This is local NUI bootstrap
--- compatibility; it does not bypass client-to-server authorization or the installed whitelist.
+-- Temporary live A/B stage 4: remove the early ESX nuiReady buffer/replay completely and retain
+-- FiveM's native registration timing. The wrapper only proves whether the real callback is
+-- registered and invoked; it does not pre-register, queue, acknowledge or replay any NUI request.
 if not isServer
     and originalStringLower(currentResourceName or '') == 'esx_multicharacter'
     and originalType(originalRegisterNuiCallback) == 'function'
-    and originalType(originalGetNumResourceMetadata) == 'function'
 then
-    local uiCountOk, uiCount = originalPcall(
-        originalGetNumResourceMetadata,
-        currentResourceName,
-        'ui_page'
-    )
-    if uiCountOk and originalType(uiCount) == 'number' and uiCount > 0 then
-        local targetNuiReadyCallback = nil
-        local pendingNuiReady = {}
-        local pendingNuiReadyCount = 0
-
-        originalRegisterNuiCallback('nuiReady', function(body, respond)
-            if originalType(targetNuiReadyCallback) == 'function' then
-                return targetNuiReadyCallback(body, respond)
-            end
-            if pendingNuiReadyCount >= 8 then
-                originalPcall(respond, { ok = false, error = 'nui_ready_pending_overflow' })
-                return nil
-            end
-            pendingNuiReadyCount = pendingNuiReadyCount + 1
-            pendingNuiReady[pendingNuiReadyCount] = body
-            originalPcall(respond, 1)
-            return nil
-        end)
-
-        RegisterNuiCallback = function(callbackType, callback)
-            if callbackType ~= 'nuiReady' or originalType(callback) ~= 'function' then
-                return originalRegisterNuiCallback(callbackType, callback)
-            end
-            targetNuiReadyCallback = callback
-            local queued = pendingNuiReady
-            local queuedCount = pendingNuiReadyCount
-            pendingNuiReady = {}
-            pendingNuiReadyCount = 0
-            for index = 1, queuedCount do
-                -- The browser request was already completed above. The real callback only needs
-                -- to set ESX's local readiness flag; its response is intentionally discarded.
-                originalPcall(callback, queued[index], function() end)
-            end
-            return nil
+    local nuiReadyInvocationLogged = false
+    RegisterNuiCallback = function(callbackType, callback)
+        if callbackType ~= 'nuiReady' or originalType(callback) ~= 'function' then
+            return originalRegisterNuiCallback(callbackType, callback)
         end
+        print('[Wails shared A/B 4] native nuiReady callback registered')
+        return originalRegisterNuiCallback(callbackType, function(body, respond)
+            if not nuiReadyInvocationLogged then
+                nuiReadyInvocationLogged = true
+                print('[Wails shared A/B 4] native nuiReady callback invoked')
+            end
+            return callback(body, respond)
+        end)
     end
 end
 
@@ -623,11 +590,6 @@ else
     local declaredExternalClientSources = {}
     local declaredExternalClientPrefixes = {}
 
-    -- Temporary live A/B stage 3: isolate only the first inbound SetupUI callback. Stages 1 and
-    -- 2 have been removed completely. This records the actual FiveM source/invoker provenance
-    -- and lets this exact callback run once; no other event or shared route is changed.
-    local setupUiInboundTestConsumed = false
-
     local function normalizeDeclaredClientSource(value)
         if originalType(value) ~= 'string' or #value < 1 or #value > 512
             or originalStringFind(value, '[%z\r\n]') ~= nil
@@ -838,28 +800,6 @@ else
     local function guardedClientHandler(eventName, callback)
         if type(callback) ~= 'function' then return callback end
         return function(...)
-            if not setupUiInboundTestConsumed
-                and eventName == 'esx_multicharacter:SetupUI'
-            then
-                setupUiInboundTestConsumed = true
-                local rawSource = type(originalRawget) == 'function' and originalRawget(_G, 'source') or nil
-                local invokingOk, invokingResource = false, nil
-                if type(originalGetInvokingResource) == 'function' then
-                    invokingOk, invokingResource = originalPcall(originalGetInvokingResource)
-                end
-                local bootstrapPending = wailsRuntimeBootstrapPending()
-                local serverAuthoritative = authoritativeServerCallback()
-                local installedLocal = installedResourceLocalCallback(eventName)
-                print('[Wails shared A/B 3] client one-shot SetupUI; resource=' .. originalTostring(currentResourceName)
-                    .. ', source=' .. originalTostring(rawSource)
-                    .. ', invoking_call=' .. originalTostring(invokingOk)
-                    .. ', invoking=' .. originalTostring(invokingResource)
-                    .. ', bootstrap_pending=' .. originalTostring(bootstrapPending)
-                    .. ', exports_ready=' .. originalTostring(wailsRuntimeExportsReady)
-                    .. ', authoritative=' .. originalTostring(serverAuthoritative)
-                    .. ', installed_local=' .. originalTostring(installedLocal))
-                return callback(...)
-            end
             -- A target resource can initialize before Wails in the client resource order. Until
             -- the provider's own start event completes, this wrapper must stay transparent so
             -- framework bootstrap traffic is not held behind an authorization bridge that does
