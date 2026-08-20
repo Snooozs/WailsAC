@@ -393,12 +393,6 @@ if isServer then
     local protectedHandlerEntries = {}
     local nextProtectedHandlerHandle = -1
 
-    -- Temporary live A/B stage 2: isolate only the server-side consume decision for the first
-    -- ESX multicharacter setup request from each source. Stage 1's client-side bypass has been
-    -- removed completely. This branch still calls Wails' consume export and changes no other
-    -- event, payload or route; it must be removed before the next A/B stage.
-    local setupCharactersConsumeTestSources = {}
-
     local function describePayload(...)
         local packed = originalTablePack(...)
         local seen = {}
@@ -448,7 +442,7 @@ if isServer then
             local allowed = false
             local payload = describePayload(...)
             payload.rpcName = installedRpcName(eventName, ...)
-            local consumeCallOk = originalPcall(function()
+            originalPcall(function()
                 allowed = exports.Wails:ConsumeInstalledServerEvent(
                     eventName,
                     sender,
@@ -456,19 +450,6 @@ if isServer then
                     payload
                 ) == true
             end)
-            if currentResourceName == 'esx_multicharacter'
-                and eventName == 'esx_multicharacter:SetupCharacters'
-                and payload.count == 0
-                and setupCharactersConsumeTestSources[sender] ~= true
-            then
-                setupCharactersConsumeTestSources[sender] = true
-                local consumeAllowed = allowed
-                print('[Wails shared A/B 2] server one-shot SetupCharacters; source='
-                    .. originalTostring(sender)
-                    .. ', consume_call=' .. originalTostring(consumeCallOk)
-                    .. ', consume_allowed=' .. originalTostring(consumeAllowed))
-                allowed = true
-            end
             -- This dispatcher is invoked once for every real Cfx event delivery. Authorizing
             -- here (rather than in each sibling handler with a same-tick cache) means a replay
             -- in the same scheduler tick still needs and consumes its own intent.
@@ -641,6 +622,11 @@ else
     local declaredClientloaderSources = {}
     local declaredExternalClientSources = {}
     local declaredExternalClientPrefixes = {}
+
+    -- Temporary live A/B stage 3: isolate only the first inbound SetupUI callback. Stages 1 and
+    -- 2 have been removed completely. This records the actual FiveM source/invoker provenance
+    -- and lets this exact callback run once; no other event or shared route is changed.
+    local setupUiInboundTestConsumed = false
 
     local function normalizeDeclaredClientSource(value)
         if originalType(value) ~= 'string' or #value < 1 or #value > 512
@@ -852,6 +838,28 @@ else
     local function guardedClientHandler(eventName, callback)
         if type(callback) ~= 'function' then return callback end
         return function(...)
+            if not setupUiInboundTestConsumed
+                and eventName == 'esx_multicharacter:SetupUI'
+            then
+                setupUiInboundTestConsumed = true
+                local rawSource = type(originalRawget) == 'function' and originalRawget(_G, 'source') or nil
+                local invokingOk, invokingResource = false, nil
+                if type(originalGetInvokingResource) == 'function' then
+                    invokingOk, invokingResource = originalPcall(originalGetInvokingResource)
+                end
+                local bootstrapPending = wailsRuntimeBootstrapPending()
+                local serverAuthoritative = authoritativeServerCallback()
+                local installedLocal = installedResourceLocalCallback(eventName)
+                print('[Wails shared A/B 3] client one-shot SetupUI; resource=' .. originalTostring(currentResourceName)
+                    .. ', source=' .. originalTostring(rawSource)
+                    .. ', invoking_call=' .. originalTostring(invokingOk)
+                    .. ', invoking=' .. originalTostring(invokingResource)
+                    .. ', bootstrap_pending=' .. originalTostring(bootstrapPending)
+                    .. ', exports_ready=' .. originalTostring(wailsRuntimeExportsReady)
+                    .. ', authoritative=' .. originalTostring(serverAuthoritative)
+                    .. ', installed_local=' .. originalTostring(installedLocal))
+                return callback(...)
+            end
             -- A target resource can initialize before Wails in the client resource order. Until
             -- the provider's own start event completes, this wrapper must stay transparent so
             -- framework bootstrap traffic is not held behind an authorization bridge that does
