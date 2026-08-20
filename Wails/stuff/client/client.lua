@@ -7731,7 +7731,7 @@ Trusted.IsInstalledTextureAllowed = function(texture)
             0
         )
         if not stateOk or resourceState ~= 'started' and resourceState ~= 'starting'
-            or not markerOk or marker ~= '5'
+            or not markerOk or marker ~= '6'
         then
             owners[resource] = nil
         else
@@ -7823,7 +7823,7 @@ if Trusted.registerInstalledActionExport then
             'wails_shared_integration',
             0
         )
-        if not markerOk or marker ~= '5' then return false end
+        if not markerOk or marker ~= '6' then return false end
         local stateOk, resourceState = Trusted.pcall(protectedDynamicFunctions.GetResourceState, invokingResource)
         if not stateOk or resourceState ~= 'started' and resourceState ~= 'starting' then return false end
         for _, pattern in Trusted.ipairs(trustedSessionState.legacyDetectionPolicy.IgnoredEvents or {}) do
@@ -7845,7 +7845,7 @@ if Trusted.registerInstalledActionExport then
             'wails_shared_integration',
             0
         )
-        if not markerOk or marker ~= '5' then return false end
+        if not markerOk or marker ~= '6' then return false end
         local stateOk, resourceState = Trusted.pcall(protectedDynamicFunctions.GetResourceState, invokingResource)
         if not stateOk or resourceState ~= 'started' and resourceState ~= 'starting' then return false end
 
@@ -7930,7 +7930,7 @@ if Trusted.registerInstalledActionExport then
             'wails_shared_integration',
             0
         )
-        if not markerOk or marker ~= '5' then return false end
+        if not markerOk or marker ~= '6' then return false end
         local stateOk, resourceState = Trusted.pcall(protectedDynamicFunctions.GetResourceState, invokingResource)
         if not stateOk or resourceState ~= 'started' and resourceState ~= 'starting' then return false end
 
@@ -7983,6 +7983,39 @@ if Trusted.registerInstalledActionExport then
         return true
     end)
 end
+
+-- `GetResourceState('Wails') == 'started'` can become visible to dependent client resources while
+-- this fused chunk is still inside FiveM's queued initialization batch. Publish readiness only
+-- after all installer-facing exports above are callable. A target loaded later probes this local
+-- event; a target already waiting receives the broadcast below. Neither event is networked.
+internalAddEventHandler('__cfx_internal:wails:installed-runtime-probe', function()
+    local invokingResource = protectedDynamicFunctions.GetInvokingResource()
+    if Trusted.type(invokingResource) ~= 'string' or invokingResource == ''
+        or invokingResource == 'Wails'
+    then
+        return
+    end
+    local markerOk, marker = Trusted.pcall(
+        protectedDynamicFunctions.GetResourceMetadata,
+        invokingResource,
+        'wails_shared_integration',
+        0
+    )
+    local stateOk, resourceState = Trusted.pcall(
+        protectedDynamicFunctions.GetResourceState,
+        invokingResource
+    )
+    if not markerOk or marker ~= '6' or not stateOk
+        or resourceState ~= 'started' and resourceState ~= 'starting'
+    then
+        return
+    end
+    Trusted.pcall(
+        nativeSnapshot.TriggerEvent,
+        '__cfx_internal:wails:installed-runtime-ready'
+    )
+end)
+Trusted.pcall(nativeSnapshot.TriggerEvent, '__cfx_internal:wails:installed-runtime-ready')
 
 internalAddEventHandler('onClientResourceStop', function(stoppedResource)
     if Trusted.type(stoppedResource) ~= 'string' or stoppedResource == '' then return end
@@ -12026,7 +12059,7 @@ LPH_NO_VIRTUALIZE(function()
                             )
                             break
                         end
-                        if native('GetResourceMetadata', nil, resourceName, 'wails_shared_integration', 0) == '5' then
+                        if native('GetResourceMetadata', nil, resourceName, 'wails_shared_integration', 0) == '6' then
                             local callOk, alive, heartbeat = Trusted.pcall(function()
                                 return nativeSnapshot.exports[resourceName]:WailsIsAlive()
                             end)

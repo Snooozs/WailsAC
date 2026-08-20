@@ -16,6 +16,19 @@ const sharedJsPath = path.join(repoRoot, "Wails", "stuff", "shared", "shared.js"
 const sharedLuaPath = path.join(repoRoot, "Wails", "stuff", "shared", "shared.lua");
 const sharedJs = fs.readFileSync(sharedJsPath, "utf8");
 const sharedLua = fs.readFileSync(sharedLuaPath, "utf8");
+const activateLuaInstalledRuntime = `
+  __wailsTestInvokingResource = 'Wails'
+  if type(TriggerEventInternal) == 'function' then
+    TriggerEventInternal('__cfx_internal:wails:installed-runtime-ready')
+    __wailsTestInvokingResource = nil
+    TriggerEventInternal('onClientResourceStart', GetCurrentResourceName())
+  elseif type(TriggerEvent) == 'function' then
+    TriggerEvent('__cfx_internal:wails:installed-runtime-ready')
+    __wailsTestInvokingResource = nil
+    TriggerEvent('onClientResourceStart', GetCurrentResourceName())
+  end
+  __wailsTestInvokingResource = nil
+`;
 const clientloaderLua = fs.readFileSync(
   path.join(repoRoot, "Wails", "stuff", "clientloader", "clientloader.lua"),
   "utf8",
@@ -454,12 +467,14 @@ assert.deepEqual(autoBootstrapResults, [1, 1, 0, 0, 1, 0, 0, 0]);
 const luaManifestBootstrapResults = runLuaVector(`
   local callbacks, ignoreCalls, callbackCalls = {}, 0, 0
   local bootstrapLocalCalls, bridgeRequests = 0, 0
+  local deferredThread = nil
+  local invokingResource = 'executor_resource'
   local sent = {}
   local wailsState = 'starting'
   source = 0
   function IsDuplicityVersion() return false end
   function GetCurrentResourceName() return 'managed_resource' end
-  function GetInvokingResource() return 'executor_resource' end
+  function GetInvokingResource() return invokingResource end
   function GetResourceState(resourceName)
     if resourceName == 'Wails' then return wailsState end
     return 'started'
@@ -479,6 +494,8 @@ const luaManifestBootstrapResults = runLuaVector(`
   function TriggerLatentServerEvent(eventName)
     sent[#sent + 1] = eventName
   end
+  function CreateThread(callback) deferredThread = callback end
+  function Wait() end
   exports = { Wails = {} }
   function exports.Wails:IsInstalledEventIgnored(eventName)
     ignoreCalls = ignoreCalls + 1
@@ -499,38 +516,75 @@ const luaManifestBootstrapResults = runLuaVector(`
   TriggerServerEvent(string.rep('x', 161))
   TriggerLatentServerEvent('framework:bootstrap-latent', 25000, 7)
   local callsDuringManifestInitialization = ignoreCalls
+  TriggerEvent('__cfx_internal:wails:installed-runtime-ready')
+  RegisterNetEvent('policy:forged-ready', function() end)
+  local callsAfterForgedReady = ignoreCalls
   wailsState = 'started'
-  for _, callback in ipairs(callbacks['onClientResourceStart'] or {}) do callback('Wails') end
+  invokingResource = 'Wails'
+  TriggerEvent('__cfx_internal:wails:installed-runtime-ready')
+  invokingResource = 'executor_resource'
+  for _, callback in ipairs(callbacks['onClientResourceStart'] or {}) do
+    callback('managed_resource')
+  end
+  TriggerEvent('framework:bootstrap-net')
+  TriggerServerEvent('framework:pre-deferred-outgoing')
+  deferredThread()
   for _, callback in ipairs(callbacks['policy:ignored'] or {}) do callback() end
   TriggerEvent('framework:bootstrap-net')
   TriggerServerEvent('framework:protected-outgoing')
   local callsAfterWailsStarted = ignoreCalls
   for _, callback in ipairs(callbacks['onClientResourceStop'] or {}) do callback('Wails') end
+  invokingResource = 'evil_resource'
+  for _, callback in ipairs(callbacks['__cfx_internal:wails:installed-runtime-ready'] or {}) do
+    callback()
+  end
+  invokingResource = 'executor_resource'
   TriggerEvent('framework:bootstrap-net')
   TriggerServerEvent('framework:after-stop-outgoing')
   RegisterNetEvent('policy:after-stop', function() end)
   wailsState = 'started'
-  for _, callback in ipairs(callbacks['onClientResourceStart'] or {}) do callback('Wails') end
+  invokingResource = 'Wails'
+  for _, callback in ipairs(callbacks['__cfx_internal:wails:installed-runtime-ready'] or {}) do
+    callback()
+  end
+  invokingResource = 'executor_resource'
   TriggerEvent('framework:bootstrap-net')
   TriggerServerEvent('framework:after-restart-outgoing')
-  return callsDuringManifestInitialization, callsAfterWailsStarted, callbackCalls, ignoreCalls,
-    bootstrapLocalCalls, #sent, sent[1], sent[2], #sent[3], sent[4], bridgeRequests
-`, 11);
+  return callsDuringManifestInitialization, callsAfterForgedReady,
+    callsAfterWailsStarted, callbackCalls, ignoreCalls,
+    bootstrapLocalCalls, #sent, sent[1], sent[2], #sent[3], sent[4], sent[5], bridgeRequests
+`, 13);
 assert.deepEqual(luaManifestBootstrapResults, [
-  0, 3, 1, 5, 1, 4,
+  0, 0, 3, 1, 5, 2, 5,
   "framework:bootstrap-outgoing", "esx:triggerServerCallback", 161,
-  "framework:bootstrap-latent", 0,
-], "Lua must be native only during first bootstrap, then stay fail-closed across a Wails restart");
+  "framework:bootstrap-latent", "framework:pre-deferred-outgoing", 0,
+], "Lua must stay native through its own first lifecycle turn, then fail closed across Wails restart");
 
 const luaLateResourceStartResults = runLuaVector(`
-  local sent, bridgeRequests = 0, 0
+  local sent, bridgeRequests, deferredThread = 0, 0, nil
+  local invokingResource = 'executor_resource'
+  local callbacks = {}
   source = 0
   function IsDuplicityVersion() return false end
   function GetCurrentResourceName() return 'late_resource' end
-  function GetInvokingResource() return 'executor_resource' end
+  function GetInvokingResource() return invokingResource end
   function GetResourceState(resourceName) return resourceName == 'Wails' and 'started' or 'starting' end
-  function AddEventHandler() return 1 end
+  function AddEventHandler(eventName, callback)
+    callbacks[eventName] = callbacks[eventName] or {}
+    callbacks[eventName][#callbacks[eventName] + 1] = callback
+    return 1
+  end
+  function TriggerEvent(eventName, ...)
+    if eventName == '__cfx_internal:wails:installed-runtime-probe' then
+      eventName = '__cfx_internal:wails:installed-runtime-ready'
+      invokingResource = 'Wails'
+    end
+    for _, callback in ipairs(callbacks[eventName] or {}) do callback(...) end
+    invokingResource = 'executor_resource'
+  end
   function TriggerServerEvent() sent = sent + 1 end
+  function CreateThread(callback) deferredThread = callback end
+  function Wait() end
   exports = { Wails = {} }
   function exports.Wails:RegisterInstalledEventBridge()
     bridgeRequests = bridgeRequests + 1
@@ -538,10 +592,14 @@ const luaLateResourceStartResults = runLuaVector(`
   end
   ${sharedLua}
   TriggerServerEvent('framework:late-start')
+  for _, callback in ipairs(callbacks['onClientResourceStart'] or {}) do callback('late_resource') end
+  TriggerServerEvent('framework:during-resource-start')
+  deferredThread()
+  TriggerServerEvent('framework:after-resource-start')
   return sent, bridgeRequests
 `, 2);
-assert.deepEqual(luaLateResourceStartResults, [0, 0],
-  "a late Lua resource must enter strict mode before its first top-level call when Wails already runs");
+assert.deepEqual(luaLateResourceStartResults, [2, 0],
+  "a late Lua resource must keep top-level/start handlers native and become strict one turn later");
 
 const luaNuiBootstrapResults = runLuaVector(`
   local registered, targetCalls, earlyReplies, laterReplies = {}, 0, 0, 0
@@ -595,9 +653,9 @@ const luaClientGateResults = runLuaVector(`
   source = 0
   function IsDuplicityVersion() return false end
   function GetCurrentResourceName() return 'managed_resource' end
-  function GetInvokingResource() return invokingResource end
+  function GetInvokingResource() return __wailsTestInvokingResource or invokingResource end
   function GetResourceMetadata(resource, key)
-    return resource == 'cross_resource' and key == 'wails_shared_integration' and '5' or nil
+    return resource == 'cross_resource' and key == 'wails_shared_integration' and '6' or nil
   end
   function AddEventHandler(eventName, callback)
     callbacks[eventName] = callbacks[eventName] or {}
@@ -630,6 +688,7 @@ const luaClientGateResults = runLuaVector(`
   end
   function exports.Wails:ObserveInstalledAction() return true end
   ${sharedLua}
+  ${activateLuaInstalledRuntime}
   RegisterNetEvent('server:setup', function() netCallbackCalls = netCallbackCalls + 1 end)
   AddEventHandler('local:only', function() localCallbackCalls = localCallbackCalls + 1 end)
   local managedCall = assert(load("return function() TriggerServerEvent('inventory:take', 7) end", '@managed_resource/client.lua'))()
@@ -689,7 +748,7 @@ const luaBootstrapBypassResults = runLuaVector(`
   local exportCall = false
   function IsDuplicityVersion() return false end
   function GetCurrentResourceName() return 'managed_resource' end
-  function GetInvokingResource() return nil end
+  function GetInvokingResource() return __wailsTestInvokingResource end
   function AddEventHandler(eventName, callback)
     callbacks[eventName] = callbacks[eventName] or {}
     callbacks[eventName][#callbacks[eventName] + 1] = callback
@@ -711,6 +770,7 @@ const luaBootstrapBypassResults = runLuaVector(`
   end
   function exports.Wails:ObserveInstalledAction() return true end
   ${sharedLua}
+  ${activateLuaInstalledRuntime}
   AddEventHandler('onClientMapStart', function() callbackCalls = callbackCalls + 1 end)
   AddEventHandler('getMapDirectives', function(add)
     add('spawnpoint', function() mapDirectiveCalls = mapDirectiveCalls + 1 end)
@@ -751,7 +811,7 @@ const luaPendingSessionResults = runLuaVector(`
   function IsDuplicityVersion() return false end
   function GetCurrentResourceName() return 'managed_resource' end
   function GetGameTimer() return 1000 end
-  function GetInvokingResource() return nil end
+  function GetInvokingResource() return __wailsTestInvokingResource end
   function TriggerServerEventInternal(eventName, value) sent[#sent + 1] = eventName .. ':' .. tostring(value) end
   function TriggerServerEvent(eventName, value) return TriggerServerEventInternal(eventName, value) end
   exports = { Wails = {} }
@@ -764,6 +824,7 @@ const luaPendingSessionResults = runLuaVector(`
   end
   function exports.Wails:ObserveInstalledAction() return true end
   ${sharedLua}
+  ${activateLuaInstalledRuntime}
   local managedCall = assert(load("return function() TriggerServerEvent('inventory:take', 7) end", '@managed_resource/client.lua'))()
   managedCall()
   local before = #sent
@@ -784,7 +845,7 @@ const luaExistingClientloaderBootstrapResults = runLuaVector(`
   function IsDuplicityVersion() return false end
   function GetCurrentResourceName() return 'core' end
   function GetGameTimer() return 1000 end
-  function GetInvokingResource() return nil end
+  function GetInvokingResource() return __wailsTestInvokingResource end
   function GetNumResourceMetadata(_, key) return key == 'clientloader' and 1 or 0 end
   function GetResourceMetadata(_, key)
     if key == 'clientloader' then return 'scripts/core/client/main.lua' end
@@ -801,6 +862,7 @@ const luaExistingClientloaderBootstrapResults = runLuaVector(`
   end
   function exports.Wails:ObserveInstalledAction() return true end
   ${sharedLua}
+  ${activateLuaInstalledRuntime}
   local loaderRequest = assert(load(
     "return function() TriggerServerEvent('__clientloader_core', 7) end",
     '@core/clientloader/clientloader.lua'
@@ -820,7 +882,7 @@ const luaLateBridgeResults = runLuaVector(`
   function IsDuplicityVersion() return false end
   function GetCurrentResourceName() return 'managed_resource' end
   function GetGameTimer() return now end
-  function GetInvokingResource() return nil end
+  function GetInvokingResource() return __wailsTestInvokingResource end
   function TriggerServerEventInternal(eventName, value) sent[#sent + 1] = eventName .. ':' .. tostring(value) end
   function TriggerServerEvent(eventName, value) return TriggerServerEventInternal(eventName, value) end
   exports = { Wails = {} }
@@ -831,6 +893,7 @@ const luaLateBridgeResults = runLuaVector(`
   end
   function exports.Wails:ObserveInstalledAction() return true end
   ${sharedLua}
+  ${activateLuaInstalledRuntime}
   local managedCall = assert(load("return function() TriggerServerEvent('inventory:late-bridge', 7) end", '@managed_resource/client.lua'))()
   managedCall()
   local before = #sent
@@ -852,7 +915,7 @@ const luaBoundedPendingQueueResults = runLuaVector(`
   function IsDuplicityVersion() return false end
   function GetCurrentResourceName() return 'managed_resource' end
   function GetGameTimer() return 1000 end
-  function GetInvokingResource() return nil end
+  function GetInvokingResource() return __wailsTestInvokingResource end
   function TriggerServerEvent(eventName, value) sent[#sent + 1] = value end
   exports = { Wails = {} }
   function exports.Wails:RegisterInstalledEventBridge()
@@ -860,6 +923,7 @@ const luaBoundedPendingQueueResults = runLuaVector(`
   end
   function exports.Wails:ObserveInstalledAction() return true end
   ${sharedLua}
+  ${activateLuaInstalledRuntime}
   local managedCall = assert(load(
     "return function(value) TriggerServerEvent('inventory:bounded-startup', value) end",
     '@managed_resource/client.lua'
@@ -890,7 +954,7 @@ const luaPendingWorkerResults = runLuaVector(`
   function IsDuplicityVersion() return false end
   function GetCurrentResourceName() return 'managed_resource' end
   function GetGameTimer() return 1000 end
-  function GetInvokingResource() return nil end
+  function GetInvokingResource() return __wailsTestInvokingResource end
   function Wait() coroutine.yield() end
   function CreateThread(callback)
     local thread = coroutine.create(callback)
@@ -908,6 +972,7 @@ const luaPendingWorkerResults = runLuaVector(`
   end
   function exports.Wails:ObserveInstalledAction() return true end
   ${sharedLua}
+  ${activateLuaInstalledRuntime}
   local managedCall = assert(load(
     "return function() TriggerServerEvent('inventory:background-flush', 7) end",
     '@managed_resource/client.lua'
@@ -925,7 +990,7 @@ const luaPendingTtlResults = runLuaVector(`
   function IsDuplicityVersion() return false end
   function GetCurrentResourceName() return 'managed_resource' end
   function GetGameTimer() return now end
-  function GetInvokingResource() return nil end
+  function GetInvokingResource() return __wailsTestInvokingResource end
   function Wait() coroutine.yield() end
   function CreateThread(callback)
     local thread = coroutine.create(callback)
@@ -940,6 +1005,7 @@ const luaPendingTtlResults = runLuaVector(`
   end
   function exports.Wails:ObserveInstalledAction() return true end
   ${sharedLua}
+  ${activateLuaInstalledRuntime}
   local managedCall = assert(load(
     "return function(value) TriggerServerEvent('inventory:expiring-startup', value) end",
     '@managed_resource/client.lua'
@@ -958,7 +1024,7 @@ const luaPendingFailureIsolationResults = runLuaVector(`
   function IsDuplicityVersion() return false end
   function GetCurrentResourceName() return 'managed_resource' end
   function GetGameTimer() return 1000 end
-  function GetInvokingResource() return nil end
+  function GetInvokingResource() return __wailsTestInvokingResource end
   function Wait() coroutine.yield() end
   function CreateThread(callback)
     local thread = coroutine.create(callback)
@@ -976,6 +1042,7 @@ const luaPendingFailureIsolationResults = runLuaVector(`
   end
   function exports.Wails:ObserveInstalledAction() return true end
   ${sharedLua}
+  ${activateLuaInstalledRuntime}
   local managedCall = assert(load(
     "return function(value) TriggerServerEvent('inventory:failing-startup', value) end",
     '@managed_resource/client.lua'
@@ -990,7 +1057,7 @@ const luaDeclaredClientloaderResults = runLuaVector(`
   local sent, intents = {}, {}
   function IsDuplicityVersion() return false end
   function GetCurrentResourceName() return 'managed_resource' end
-  function GetInvokingResource() return nil end
+  function GetInvokingResource() return __wailsTestInvokingResource end
   function GetNumResourceMetadata(_, key) return key == 'clientloader' and 1 or 0 end
   function GetResourceMetadata(_, key, index)
     if key == 'clientloader' and index == 0 then return 'scripts/core/client/main.lua' end
@@ -1007,6 +1074,7 @@ const luaDeclaredClientloaderResults = runLuaVector(`
   end
   function exports.Wails:ObserveInstalledAction() return true end
   ${sharedLua}
+  ${activateLuaInstalledRuntime}
   local declared = assert(load(
     "return function() TriggerServerEvent('randale:player:requestLoad') end",
     '@@clientloader: scripts/core/client/main.lua'
@@ -1030,7 +1098,7 @@ const luaDeclaredExternalResults = runLuaVector(`
   local sent, intents = {}, {}
   function IsDuplicityVersion() return false end
   function GetCurrentResourceName() return 'managed_resource' end
-  function GetInvokingResource() return nil end
+  function GetInvokingResource() return __wailsTestInvokingResource end
   function GetNumResourceMetadata(_, key) return key == 'client_script' and 2 or 0 end
   function GetResourceMetadata(_, key, index)
     if key == 'client_script' and index == 0 then return '@es_extended/imports.lua' end
@@ -1046,6 +1114,7 @@ const luaDeclaredExternalResults = runLuaVector(`
   end
   function exports.Wails:ObserveInstalledAction() return true end
   ${sharedLua}
+  ${activateLuaInstalledRuntime}
   assert(load("return function() TriggerServerEvent('framework:setup') end",
     '@@es_extended/imports.lua'))()()
   assert(load("return function() TriggerServerEvent('framework:ready') end",
@@ -1067,7 +1136,7 @@ const luaFrameworkCallbackProtocolResults = runLuaVector(`
   local sent, bridgeCalls = {}, 0
   function IsDuplicityVersion() return false end
   function GetCurrentResourceName() return 'consumer' end
-  function GetInvokingResource() return nil end
+  function GetInvokingResource() return __wailsTestInvokingResource end
   function GetNumResourceMetadata(_, key) return key == 'client_script' and 1 or 0 end
   function GetResourceMetadata(_, key, index)
     return key == 'client_script' and index == 0 and '@ox_lib/init.lua' or nil
@@ -1079,6 +1148,7 @@ const luaFrameworkCallbackProtocolResults = runLuaVector(`
   end
   function exports.Wails:ObserveInstalledAction() return true end
   ${sharedLua}
+  ${activateLuaInstalledRuntime}
   local callbackModule = assert(load([[return function()
     TriggerServerEvent('ox_lib:validateCallback', 'framework:load', 'consumer', 'key')
     TriggerServerEvent('__ox_cb_framework:load', 'consumer', 'key')
@@ -1097,7 +1167,7 @@ const luaForgedTrustedFrameworkCallbackResults = runLuaVector(`
   local sent, bridgeCalls = {}, 0
   function IsDuplicityVersion() return false end
   function GetCurrentResourceName() return 'consumer' end
-  function GetInvokingResource() return nil end
+  function GetInvokingResource() return __wailsTestInvokingResource end
   function GetNumResourceMetadata(_, key) return key == 'client_script' and 1 or 0 end
   function GetResourceMetadata(_, key, index)
     return key == 'client_script' and index == 0 and '@ox_lib/init.lua' or nil
@@ -1109,6 +1179,7 @@ const luaForgedTrustedFrameworkCallbackResults = runLuaVector(`
   end
   function exports.Wails:ObserveInstalledAction() return true end
   ${sharedLua}
+  ${activateLuaInstalledRuntime}
   assert(load("return function() TriggerServerEvent('__ox_cb_inventory:take') end",
     '@@consumer/client.lua'))()()
   return #sent, bridgeCalls
@@ -1120,7 +1191,7 @@ const luaForgedLibraryPrefixCallbackResults = runLuaVector(`
   local sent, bridgeCalls = {}, 0
   function IsDuplicityVersion() return false end
   function GetCurrentResourceName() return 'consumer' end
-  function GetInvokingResource() return nil end
+  function GetInvokingResource() return __wailsTestInvokingResource end
   function GetNumResourceMetadata(_, key) return key == 'client_script' and 1 or 0 end
   function GetResourceMetadata(_, key, index)
     return key == 'client_script' and index == 0 and '@ox_lib/init.lua' or nil
@@ -1132,6 +1203,7 @@ const luaForgedLibraryPrefixCallbackResults = runLuaVector(`
   end
   function exports.Wails:ObserveInstalledAction() return true end
   ${sharedLua}
+  ${activateLuaInstalledRuntime}
   assert(load("return function() TriggerServerEvent('__ox_cb_inventory:take') end",
     '@@ox_lib/imports/callback/forged.lua'))()()
   return #sent, bridgeCalls
@@ -1143,7 +1215,7 @@ const luaXlibCallbackProtocolResults = runLuaVector(`
   local sent, bridgeCalls = {}, 0
   function IsDuplicityVersion() return false end
   function GetCurrentResourceName() return 'consumer' end
-  function GetInvokingResource() return nil end
+  function GetInvokingResource() return __wailsTestInvokingResource end
   function GetNumResourceMetadata(_, key) return key == 'client_script' and 1 or 0 end
   function GetResourceMetadata(_, key, index)
     return key == 'client_script' and index == 0 and '@esx_lib/imports.lua' or nil
@@ -1155,6 +1227,7 @@ const luaXlibCallbackProtocolResults = runLuaVector(`
   end
   function exports.Wails:ObserveInstalledAction() return true end
   ${sharedLua}
+  ${activateLuaInstalledRuntime}
   local callbackModule = assert(load([[return function()
     TriggerServerEvent('xLib:validateCallback', 'framework:load', 'consumer', 'key')
     TriggerServerEvent('__xLib_cb_framework:load', 'consumer', 'key')
@@ -1188,6 +1261,7 @@ const luaFrameworkValidateRegistrationResults = runLuaVector(`
     CheckInstalledHttpRequest = function() return false end,
   } }
   ${sharedLua}
+  ${activateLuaInstalledRuntime}
   assert(load([[return function()
     RegisterNetEvent('ox_lib:validateCallback', function() end)
   end]], '@@ox_lib/resource/callbacks/shared.lua'))()()
@@ -1215,6 +1289,7 @@ const luaXlibValidateRegistrationResults = runLuaVector(`
     CheckInstalledHttpRequest = function() return false end,
   } }
   ${sharedLua}
+  ${activateLuaInstalledRuntime}
   assert(load([[return function()
     RegisterNetEvent('xLib:validateCallback', function() end)
   end]], '@@esx_lib/resource/callback/shared.lua'))()()
@@ -1227,7 +1302,7 @@ const luaOppositeLaneCallbackResults = runLuaVector(`
   local sent, bridgeCalls = {}, 0
   function IsDuplicityVersion() return false end
   function GetCurrentResourceName() return 'consumer' end
-  function GetInvokingResource() return nil end
+  function GetInvokingResource() return __wailsTestInvokingResource end
   function GetNumResourceMetadata(_, key) return key == 'server_script' and 1 or 0 end
   function GetResourceMetadata(_, key, index)
     return key == 'server_script' and index == 0 and '@ox_lib/init.lua' or nil
@@ -1239,6 +1314,7 @@ const luaOppositeLaneCallbackResults = runLuaVector(`
   end
   function exports.Wails:ObserveInstalledAction() return true end
   ${sharedLua}
+  ${activateLuaInstalledRuntime}
   assert(load("return function() TriggerServerEvent('__ox_cb_forged') end",
     '@@consumer/client.lua'))()()
   return #sent, bridgeCalls
@@ -1250,7 +1326,7 @@ const luaCfxDoubleAtSourceResults = runLuaVector(`
   local sent, intents = {}, {}
   function IsDuplicityVersion() return false end
   function GetCurrentResourceName() return 'managed_resource' end
-  function GetInvokingResource() return nil end
+  function GetInvokingResource() return __wailsTestInvokingResource end
   function TriggerServerEventInternal(eventName) sent[#sent + 1] = eventName end
   function TriggerServerEvent(eventName) return TriggerServerEventInternal(eventName) end
   exports = { Wails = {} }
@@ -1262,6 +1338,7 @@ const luaCfxDoubleAtSourceResults = runLuaVector(`
   end
   function exports.Wails:ObserveInstalledAction() return true end
   ${sharedLua}
+  ${activateLuaInstalledRuntime}
   local cfxLoaded = assert(load(
     "return function() TriggerServerEvent('__clientloader_managed_resource') end",
     '@@managed_resource/clientloader/clientloader.lua'
@@ -1397,6 +1474,8 @@ let jsManifestIgnoreCalls = 0;
 let jsManifestCallbackCalls = 0;
 let jsManifestBootstrapLocalCalls = 0;
 let jsManifestBridgeRequests = 0;
+let jsManifestDeferred = null;
+let jsManifestInvokingResource = "executor_resource";
 const jsManifestSent = [];
 let jsManifestWailsState = "starting";
 const jsManifestRuntime = {
@@ -1405,7 +1484,7 @@ const jsManifestRuntime = {
   Map,
   IsDuplicityVersion: () => false,
   GetCurrentResourceName: () => "managed_resource",
-  GetInvokingResource: () => "executor_resource",
+  GetInvokingResource: () => jsManifestInvokingResource,
   GetResourceState(resourceName) {
     return resourceName === "Wails" ? jsManifestWailsState : "started";
   },
@@ -1415,6 +1494,7 @@ const jsManifestRuntime = {
     jsManifestCallbacks.set(eventName, callbacks);
   },
   RegisterNetEvent: () => true,
+  setTimeout(callback) { jsManifestDeferred = callback; },
   emit(eventName, ...args) {
     for (const callback of jsManifestCallbacks.get(eventName) || []) callback(...args);
   },
@@ -1448,60 +1528,99 @@ jsManifestRuntime.emitNet("x".repeat(161));
 jsManifestRuntime.TriggerLatentServerEvent("framework:bootstrap-latent", 25_000, 7);
 assert.equal(jsManifestIgnoreCalls, 0,
   "JS registration must not resolve a Wails export during manifest initialization");
+jsManifestRuntime.emit("__cfx_internal:wails:installed-runtime-ready");
+jsManifestRuntime.RegisterNetEvent("policy:forged-ready", () => undefined);
+assert.equal(jsManifestIgnoreCalls, 0,
+  "a foreign JS resource must not forge the post-export readiness handshake");
 jsManifestWailsState = "started";
-for (const callback of jsManifestCallbacks.get("onClientResourceStart") || []) callback("Wails");
+jsManifestInvokingResource = "Wails";
+jsManifestRuntime.emit("__cfx_internal:wails:installed-runtime-ready");
+jsManifestInvokingResource = "executor_resource";
+for (const callback of jsManifestCallbacks.get("onClientResourceStart") || []) {
+  callback("managed_resource");
+}
+jsManifestRuntime.emit("framework:bootstrap-net");
+jsManifestRuntime.emitNet("framework:pre-deferred-outgoing");
+jsManifestDeferred();
 for (const callback of jsManifestCallbacks.get("policy:ignored") || []) callback();
 jsManifestRuntime.emit("framework:bootstrap-net");
 jsManifestRuntime.emitNet("framework:protected-outgoing");
 assert.equal(jsManifestIgnoreCalls, 3);
 assert.equal(jsManifestCallbackCalls, 1,
   "a configured ignored JS event registered before Wails starts must remain compatible afterwards");
-assert.equal(jsManifestBootstrapLocalCalls, 1,
-  "a JS net-safe local bootstrap event must pass only while Wails is not started");
+assert.equal(jsManifestBootstrapLocalCalls, 2,
+  "a JS net-safe local bootstrap event must pass through the target's first lifecycle turn");
 assert.deepEqual(jsManifestSent, [
   "framework:bootstrap-outgoing",
   "esx:triggerServerCallback",
   "x".repeat(161),
   "framework:bootstrap-latent",
+  "framework:pre-deferred-outgoing",
 ], "all JS server-event aliases must stay native before Wails and close after bridge startup");
 assert.equal(jsManifestBridgeRequests, 0,
   "an unattributed post-start JS call must fail before probing the protected bridge");
 for (const callback of jsManifestCallbacks.get("onClientResourceStop") || []) callback("Wails");
+jsManifestInvokingResource = "evil_resource";
+for (const callback of jsManifestCallbacks.get("__cfx_internal:wails:installed-runtime-ready") || []) {
+  callback();
+}
+jsManifestInvokingResource = "executor_resource";
 jsManifestRuntime.emit("framework:bootstrap-net");
 jsManifestRuntime.emitNet("framework:after-stop-outgoing");
 jsManifestRuntime.RegisterNetEvent("policy:after-stop", () => undefined);
 assert.equal(jsManifestIgnoreCalls, 3,
   "a Wails restart must close synchronous export probes until the provider starts again");
-assert.equal(jsManifestBootstrapLocalCalls, 1,
+assert.equal(jsManifestBootstrapLocalCalls, 2,
   "a Wails stop after protected startup must fail closed instead of reopening local events");
 assert.deepEqual(jsManifestSent, [
   "framework:bootstrap-outgoing",
   "esx:triggerServerCallback",
   "x".repeat(161),
   "framework:bootstrap-latent",
+  "framework:pre-deferred-outgoing",
 ], "a Wails stop after protected startup must not reopen server-event authorization");
 assert.equal(jsManifestBridgeRequests, 0,
   "the stopped-provider path must not call or reacquire a cached JS bridge");
 jsManifestWailsState = "started";
-for (const callback of jsManifestCallbacks.get("onClientResourceStart") || []) callback("Wails");
+jsManifestInvokingResource = "Wails";
+for (const callback of jsManifestCallbacks.get("__cfx_internal:wails:installed-runtime-ready") || []) {
+  callback();
+}
+jsManifestInvokingResource = "executor_resource";
 jsManifestRuntime.emit("framework:bootstrap-net");
 jsManifestRuntime.emitNet("framework:after-restart-outgoing");
-assert.equal(jsManifestBootstrapLocalCalls, 1,
+assert.equal(jsManifestBootstrapLocalCalls, 2,
   "a restarted Wails provider must return directly to strict JS local-event authorization");
-assert.equal(jsManifestSent.length, 4,
+assert.equal(jsManifestSent.length, 5,
   "a restarted Wails provider must return directly to strict JS server-event authorization");
 
 let jsLateResourceSent = 0;
 let jsLateResourceBridgeRequests = 0;
+let jsLateResourceDeferred = null;
+let jsLateResourceInvokingResource = "executor_resource";
+const jsLateResourceCallbacks = new Map();
 const jsLateResourceRuntime = {
   Date,
   Error,
   Map,
   IsDuplicityVersion: () => false,
   GetCurrentResourceName: () => "late_resource",
-  GetInvokingResource: () => "executor_resource",
+  GetInvokingResource: () => jsLateResourceInvokingResource,
   GetResourceState: (resourceName) => resourceName === "Wails" ? "started" : "starting",
-  AddEventHandler: () => 1,
+  AddEventHandler(eventName, callback) {
+    const callbacks = jsLateResourceCallbacks.get(eventName) || [];
+    callbacks.push(callback);
+    jsLateResourceCallbacks.set(eventName, callbacks);
+  },
+  emit(eventName, ...args) {
+    if (eventName === "__cfx_internal:wails:installed-runtime-probe") {
+      eventName = "__cfx_internal:wails:installed-runtime-ready";
+      jsLateResourceInvokingResource = "Wails";
+    }
+    for (const callback of jsLateResourceCallbacks.get(eventName) || []) callback(...args);
+    jsLateResourceInvokingResource = "executor_resource";
+  },
+  setTimeout(callback) { jsLateResourceDeferred = callback; },
   emitNet: () => { jsLateResourceSent += 1; },
   exports: { Wails: { RegisterInstalledEventBridge() {
     jsLateResourceBridgeRequests += 1;
@@ -1512,8 +1631,14 @@ const jsLateResourceRuntime = {
 jsLateResourceRuntime.globalThis = jsLateResourceRuntime;
 vm.runInNewContext(sharedJs, jsLateResourceRuntime, { filename: sharedJsPath, timeout: 5000 });
 jsLateResourceRuntime.emitNet("framework:late-start");
-assert.deepEqual([jsLateResourceSent, jsLateResourceBridgeRequests], [0, 0],
-  "a late JS resource must enter strict mode before its first top-level call when Wails already runs");
+for (const callback of jsLateResourceCallbacks.get("onClientResourceStart") || []) {
+  callback("late_resource");
+}
+jsLateResourceRuntime.emitNet("framework:during-resource-start");
+jsLateResourceDeferred();
+jsLateResourceRuntime.emitNet("framework:after-resource-start");
+assert.deepEqual([jsLateResourceSent, jsLateResourceBridgeRequests], [2, 0],
+  "a late JS resource must keep top-level/start handlers native and become strict one turn later");
 
 const observations = [];
 let fixedVehicle = null;
@@ -1633,7 +1758,7 @@ const clientEventRuntime = {
   GetInvokingResource: () => clientInvokingResource,
   GetNumResourceMetadata: (_resource, key) => key === "client_script" ? 2 : 0,
   GetResourceMetadata(resource, key, index) {
-    if (resource === "cross_resource" && key === "wails_shared_integration") return "5";
+    if (resource === "cross_resource" && key === "wails_shared_integration") return "6";
     if (key === "client_script" && index === 0) return "@es_extended/imports.js";
     if (key === "client_script" && index === 1) return "@ox_lib/**/*.js";
     return null;
@@ -1680,6 +1805,10 @@ const rawClientTriggerEventInternal = clientEventRuntime.TriggerEventInternal;
 const rawClientTriggerServerEventInternal = clientEventRuntime.TriggerServerEventInternal;
 const clientEventContext = vm.createContext(clientEventRuntime);
 vm.runInContext(sharedJs, clientEventContext, { filename: sharedJsPath, timeout: 5000 });
+clientInvokingResource = "Wails";
+rawClientTriggerEventInternal("__cfx_internal:wails:installed-runtime-ready");
+clientInvokingResource = null;
+rawClientTriggerEventInternal("onClientResourceStart", "managed_resource");
 assert.equal(clientEventRuntime.TriggerEventInternal, rawClientTriggerEventInternal,
   "Wails must preserve FiveM's JS local-event scheduler primitive");
 assert.equal(clientEventRuntime.TriggerServerEventInternal, rawClientTriggerServerEventInternal,
@@ -2566,7 +2695,7 @@ try {
     { name: "randale:player:requestLoad", runtime: "lua", file: "server.lua", line: 1 },
   ]);
   const mixedManifest = fs.readFileSync(path.join(mixedPath, "fxmanifest.lua"), "utf8");
-  assert.match(mixedManifest, /wails_shared_integration '5'/);
+  assert.match(mixedManifest, /wails_shared_integration '6'/);
   assert.match(mixedManifest, /dependency 'Wails'/,
     "every instrumented resource must start Wails before its own injected runtime");
   assert.match(mixedManifest, /client_script '@Wails\/stuff\/shared\/shared\.lua'/);
@@ -2672,7 +2801,7 @@ try {
   for (let resourceIndex = 1; resourceIndex <= 3; resourceIndex += 1) {
     assert.match(
       fs.readFileSync(path.join(boundedCoverageRoot, `bounded_${resourceIndex}`, "fxmanifest.lua"), "utf8"),
-      /wails_shared_integration '5'/,
+      /wails_shared_integration '6'/,
     );
   }
   const overBudgetCoverage = boundedResult.coverage.resources.find((entry) => entry.name === "bounded_4");
@@ -2685,7 +2814,7 @@ try {
     "the reserved RPC catalog must not be starved by earlier generic event records");
   assert.match(
     fs.readFileSync(path.join(boundedCoverageRoot, "bounded_4", "fxmanifest.lua"), "utf8"),
-    /wails_shared_integration '5'/,
+    /wails_shared_integration '6'/,
     "a resource outside the exact callsite budget must retain its runtime bridge",
   );
   assert.equal(
@@ -3014,7 +3143,7 @@ try {
   assert.equal(spawnmanagerRestore.updated, 1);
   assert.equal(spawnmanagerRestore.coverage.resources[0]?.status, "instrumented");
   const spawnmanagerRestoredManifest = fs.readFileSync(path.join(spawnmanagerPath, "fxmanifest.lua"), "utf8");
-  assert.match(spawnmanagerRestoredManifest, /wails_shared_integration '5'/);
+  assert.match(spawnmanagerRestoredManifest, /wails_shared_integration '6'/);
   assert.match(spawnmanagerRestoredManifest, /dependency 'Wails'/);
   assert.match(spawnmanagerRestoredManifest, /client_script '@Wails\/stuff\/shared\/shared\.lua'/);
   assert.match(spawnmanagerRestoredManifest, /client_script 'spawnmanager\.lua'/);
@@ -3035,7 +3164,7 @@ try {
     assert.deepEqual(bootstrapResult.errors, []);
     assert.equal(bootstrapResult.coverage.resources[0]?.status, "instrumented");
     const bootstrapManifest = fs.readFileSync(path.join(spawnmanagerPath, "fxmanifest.lua"), "utf8");
-    assert.match(bootstrapManifest, /wails_shared_integration '5'/,
+    assert.match(bootstrapManifest, /wails_shared_integration '6'/,
       `${bootstrapResourceName} must retain shared whitelist coverage`);
     assert.match(bootstrapManifest, /client_script '@Wails\/stuff\/shared\/shared\.lua'/);
     assert.doesNotMatch(bootstrapManifest, /wails_auto_clientloader|@Wails\/stuff\/clientloader/,
@@ -3172,7 +3301,7 @@ try {
     "marker 4 must add the explicit Wails dependency and force every target VM to reload");
   const driftManifestPath = path.join(driftPath, "fxmanifest.lua");
   const upgradedDriftManifest = fs.readFileSync(driftManifestPath, "utf8");
-  assert.match(upgradedDriftManifest, /wails_shared_integration '5'/);
+  assert.match(upgradedDriftManifest, /wails_shared_integration '6'/);
   assert.match(upgradedDriftManifest, /dependency 'Wails'/);
   assert.doesNotMatch(upgradedDriftManifest, /wails_shared_integration '4'/);
   fs.appendFileSync(driftManifestPath, "-- customer edit\n");

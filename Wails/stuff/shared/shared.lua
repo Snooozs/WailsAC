@@ -96,40 +96,89 @@ then
     end
 end
 
--- Cfx resolves Lua exports over its local event bus. Calling an export from a manifest script
--- while Wails is still later in the client resource-start queue can yield that manifest's script
--- initialization coroutine indefinitely, so FiveM never reaches "Script initialization
--- finished". Observe the native resource lifecycle without going through the wrapped API and do
--- not probe Wails exports until its own start event has completed. A later target-resource restart
--- is covered by the current-resource branch; a Wails restart closes the route again immediately.
-local wailsRuntimeExportsReady = originalType(originalGetResourceState) ~= 'function'
-if not wailsRuntimeExportsReady then
-    local stateOk, state = originalPcall(originalGetResourceState, 'Wails')
-    wailsRuntimeExportsReady = stateOk and state == 'started'
+-- Cfx marks a resource as `started` before every queued client chunk has necessarily reached its
+-- export declarations. Treating GetResourceState('Wails') as export readiness made every injected
+-- manifest synchronously resolve an event-backed export while Wails was still initializing and
+-- could keep the whole client batch on "Awaiting scripts". The client therefore uses an explicit
+-- local handshake emitted only after Wails registered the installer exports. The server keeps its
+-- ordinary resource-state lifecycle because its dependency order is synchronous.
+local installedRuntimeProbeEvent = '__cfx_internal:wails:installed-runtime-probe'
+local installedRuntimeReadyEvent = '__cfx_internal:wails:installed-runtime-ready'
+local wailsProviderExportsReady = false
+local targetRuntimeBootstrapComplete = isServer
+local wailsRuntimeExportsReady = false
+if isServer then
+    wailsRuntimeExportsReady = originalType(originalGetResourceState) ~= 'function'
+    if not wailsRuntimeExportsReady then
+        local stateOk, state = originalPcall(originalGetResourceState, 'Wails')
+        wailsRuntimeExportsReady = stateOk and state == 'started'
+    end
 end
 local wailsRuntimeStartedOnce = wailsRuntimeExportsReady
+local function refreshInstalledRuntimeReadiness()
+    if isServer or wailsProviderExportsReady and targetRuntimeBootstrapComplete then
+        wailsRuntimeExportsReady = true
+        wailsRuntimeStartedOnce = true
+    end
+end
 if originalType(originalAddEventHandler) == 'function' then
     local startEventName = isServer and 'onServerResourceStart' or 'onClientResourceStart'
     local stopEventName = isServer and 'onServerResourceStop' or 'onClientResourceStop'
+    if not isServer then
+        originalAddEventHandler(installedRuntimeReadyEvent, function()
+            local invokingOk, invokingResource = originalPcall(originalGetInvokingResource)
+            if not invokingOk or invokingResource ~= 'Wails' then return end
+            wailsProviderExportsReady = true
+            refreshInstalledRuntimeReadiness()
+        end)
+    end
     originalAddEventHandler(startEventName, function(startedResource)
-        if startedResource == 'Wails' then
+        if isServer and startedResource == 'Wails' then
             wailsRuntimeExportsReady = true
             wailsRuntimeStartedOnce = true
             return
         end
-        if startedResource == currentResourceName
-            and originalType(originalGetResourceState) == 'function'
-        then
-            local stateOk, state = originalPcall(originalGetResourceState, 'Wails')
-            if stateOk and state == 'started' then
-                wailsRuntimeExportsReady = true
-                wailsRuntimeStartedOnce = true
+        if startedResource == currentResourceName then
+            if isServer and originalType(originalGetResourceState) == 'function' then
+                local stateOk, state = originalPcall(originalGetResourceState, 'Wails')
+                if stateOk and state == 'started' then
+                    wailsRuntimeExportsReady = true
+                    wailsRuntimeStartedOnce = true
+                end
+            elseif not isServer and originalType(originalCreateThread) == 'function'
+                and originalType(originalWait) == 'function'
+            then
+                -- This handler was prepended before the target's own lifecycle handlers. Defer
+                -- one scheduler turn so those handlers retain native bootstrap semantics too.
+                originalCreateThread(function()
+                    originalWait(0)
+                    targetRuntimeBootstrapComplete = true
+                    refreshInstalledRuntimeReadiness()
+                end)
+            elseif not isServer then
+                -- Deterministic non-FiveM/test runtimes do not provide scheduler primitives.
+                targetRuntimeBootstrapComplete = true
+                refreshInstalledRuntimeReadiness()
             end
         end
     end)
     originalAddEventHandler(stopEventName, function(stoppedResource)
-        if stoppedResource == 'Wails' then wailsRuntimeExportsReady = false end
+        if stoppedResource == 'Wails' then
+            wailsProviderExportsReady = false
+            wailsRuntimeExportsReady = false
+        end
     end)
+elseif not isServer then
+    -- A deterministic unit runtime without Cfx's lifecycle API cannot participate in the
+    -- handshake; keep those isolated compatibility vectors on their historical strict path.
+    wailsProviderExportsReady = true
+    targetRuntimeBootstrapComplete = true
+    refreshInstalledRuntimeReadiness()
+end
+if not isServer and originalType(originalTriggerEvent) == 'function' then
+    -- Race-free in both directions: an already-ready Wails answers this probe; a Wails client
+    -- still executing its chunk broadcasts the same ready event when its exports become callable.
+    originalPcall(originalTriggerEvent, installedRuntimeProbeEvent, currentResourceName)
 end
 
 local function wailsRuntimeBootstrapPending()
@@ -778,7 +827,7 @@ else
             'wails_shared_integration',
             0
         )
-        return markerOk and marker == '5'
+        return markerOk and marker == '6'
     end
 
     local function guardedClientHandler(eventName, callback)

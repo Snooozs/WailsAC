@@ -6084,7 +6084,7 @@ assert.match(resourceLivenessBlock, /for resourceName in Trusted\.pairs\(trusted
 assert.match(resourceLivenessBlock, /nextScanAt = \(now \+ Trusted\.math\.random\(8500, 11500\)\) % 4294967296/);
 assert.ok(
   resourceLivenessBlock.indexOf("native('GetResourceState', 'missing', resourceName)")
-    < resourceLivenessBlock.indexOf("native('GetResourceMetadata', nil, resourceName, 'wails_shared_integration', 0) == '5'"),
+    < resourceLivenessBlock.indexOf("native('GetResourceMetadata', nil, resourceName, 'wails_shared_integration', 0) == '6'"),
   "resource state must be checked before the integration-only heartbeat branch",
 );
 assert.match(resourceLivenessBlock, /'resource-stop:' \.\. resourceName, 2, 15000/);
@@ -7815,7 +7815,7 @@ assert.equal(
   null,
   "installer bridge must reject obsolete warning values",
 );
-assert.match(sharedInstallerFlow, /local desiredState = mode == 'install' and 'enabled' or 'skip-once'/);
+assert.match(sharedInstallerFlow, /local desiredState = mode == 'install' and 'enabled' or 'disabled'/);
 assert.match(sharedInstallerFlow, /setSharedInstallerState\(desiredState\)/);
 assert.match(sharedInstallerFlow, /if changed > 0 or forceRestart then[\s\S]*sharedInstallerMutationPending = true/);
 assert.match(server, /GetResourceState\('monitor'\) ~= 'started'/);
@@ -7828,6 +7828,10 @@ assert.match(server, /GetResourceKvpString,[\s\S]*sharedInstallerStateKvp/);
 assert.match(server, /SetResourceKvp,[\s\S]*sharedInstallerStateKvp,[\s\S]*state/);
 assert.match(server, /state == 'skip-once' or state == 'disabled'/);
 assert.match(server, /setSharedInstallerState\('enabled'\)/);
+assert.match(server, /sharedInstallerLiveMetadataMatches\(true\)[\s\S]*runSharedInstaller\('uninstall'\)/);
+assert.match(server, /setSharedInstallerState\('disabled'\)/);
+assert.match(server, /Shared integration is disabled; target manifests are clean\./);
+assert.doesNotMatch(server, /Shared auto-install skipped for this boot/);
 assert.match(server, /sharedInstallerAutoRunDecisionMade = true[\s\S]*consumeSharedInstallerAutoRun\(\)/);
 assert.match(server, /ensureSharedInstallerReady[\s\S]*runSharedInstaller\(/);
 assert.match(server, /runSharedInstaller\('install', autoClientLoaderChanged\)/);
@@ -7968,20 +7972,22 @@ const sharedInstallerStateVector = `
   assert(WailsSessionSecurityPrivate.setSharedInstallerState("skip-once"))
   assert(not WailsSessionSecurityPrivate.consumeSharedInstallerAutoRun())
   assert(storedState == "skip-once")
-  assert(WailsSessionSecurityPrivate.setSharedInstallerState("enabled"))
-  assert(WailsSessionSecurityPrivate.consumeSharedInstallerAutoRun())
+  assert(WailsSessionSecurityPrivate.setSharedInstallerState("disabled"))
+  assert(not WailsSessionSecurityPrivate.consumeSharedInstallerAutoRun())
+  assert(storedState == "disabled")
+  assert(WailsSessionSecurityPrivate.sharedInstallerSkipAutomaticForBoot == true)
   assert(warnings == 0)
   return true
 `;
 assert.equal(
   lauxlib.luaL_loadstring(sharedInstallerStateVm, to_luastring(sharedInstallerStateVector)),
   lua.LUA_OK,
-  "shared installer one-shot state vector must compile",
+  "shared installer persistent disabled state vector must compile",
 );
 assert.equal(
   lua.lua_pcall(sharedInstallerStateVm, 0, 1, 0),
   lua.LUA_OK,
-  "shared installer one-shot state vector must run",
+  "shared installer persistent disabled state vector must run",
 );
 assert.equal(lua.lua_toboolean(sharedInstallerStateVm, -1), true);
 lua.lua_close(sharedInstallerStateVm);

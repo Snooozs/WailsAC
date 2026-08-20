@@ -3,7 +3,7 @@
 const INSTALLER_ARGUMENT = "--wails-install";
 const MANAGED_BLOCK_START = "-- Wails shared integration (managed)";
 const MANAGED_BLOCK_END = "-- /Wails shared integration";
-const INSTALL_MARKER = "5";
+const INSTALL_MARKER = "6";
 const SHARED_LUA_PATH = "@Wails/stuff/shared/shared.lua";
 const SHARED_JS_PATH = "@Wails/stuff/shared/shared.js";
 const CLIENTLOADER_BLOCK_START = "-- Wails auto clientloader (managed)";
@@ -1079,43 +1079,89 @@ function installRuntimeHooks() {
   const originalGetInvokingResource = globalThis.GetInvokingResource;
   const originalLifecycleAddEventHandler = globalThis.AddEventHandler;
   const originalLifecycleOn = globalThis.on;
+  const originalLifecycleEmit = typeof globalThis.emit === "function"
+    ? globalThis.emit
+    : globalThis.TriggerEvent;
+  const originalSetTimeout = globalThis.setTimeout;
   const lastObservation = new Map();
   const currentResourceName = typeof GetCurrentResourceName === "function" ? GetCurrentResourceName() : "";
 
-  // Cfx export proxies are event-backed. Resolving one from a manifest script before Wails has
-  // completed its own resource start can leave that script's initialization routine pending and
-  // keep the client on "Awaiting scripts" forever. Track the native lifecycle with originals and
-  // leave all startup calls on their native path until the Wails export provider is actually live.
-  let wailsRuntimeExportsReady = typeof originalGetResourceState !== "function";
-  if (!wailsRuntimeExportsReady) {
-    try { wailsRuntimeExportsReady = originalGetResourceState("Wails") === "started"; }
-    catch (_) { wailsRuntimeExportsReady = false; }
+  // `started` describes the Cfx resource state, not whether every queued client chunk has reached
+  // its export declarations. Use the same explicit post-export handshake as the Lua runtime so no
+  // injected manifest resolves Wails's event-backed exports during the global initialization batch.
+  const installedRuntimeProbeEvent = "__cfx_internal:wails:installed-runtime-probe";
+  const installedRuntimeReadyEvent = "__cfx_internal:wails:installed-runtime-ready";
+  let wailsProviderExportsReady = false;
+  let targetRuntimeBootstrapComplete = isServer;
+  let wailsRuntimeExportsReady = false;
+  if (isServer) {
+    wailsRuntimeExportsReady = typeof originalGetResourceState !== "function";
+    if (!wailsRuntimeExportsReady) {
+      try { wailsRuntimeExportsReady = originalGetResourceState("Wails") === "started"; }
+      catch (_) { wailsRuntimeExportsReady = false; }
+    }
   }
   let wailsRuntimeStartedOnce = wailsRuntimeExportsReady;
+  function refreshInstalledRuntimeReadiness() {
+    if (isServer || (wailsProviderExportsReady && targetRuntimeBootstrapComplete)) {
+      wailsRuntimeExportsReady = true;
+      wailsRuntimeStartedOnce = true;
+    }
+  }
   const lifecycleRegistrar = typeof originalLifecycleAddEventHandler === "function"
     ? originalLifecycleAddEventHandler
     : originalLifecycleOn;
   if (typeof lifecycleRegistrar === "function") {
     const startEventName = isServer ? "onServerResourceStart" : "onClientResourceStart";
     const stopEventName = isServer ? "onServerResourceStop" : "onClientResourceStop";
+    if (!isServer) {
+      lifecycleRegistrar(installedRuntimeReadyEvent, () => {
+        let invokingResource = null;
+        try { invokingResource = originalGetInvokingResource(); } catch (_) {}
+        if (invokingResource !== "Wails") return;
+        wailsProviderExportsReady = true;
+        refreshInstalledRuntimeReadiness();
+      });
+    }
     lifecycleRegistrar(startEventName, (startedResource) => {
-      if (startedResource === "Wails") {
+      if (isServer && startedResource === "Wails") {
         wailsRuntimeExportsReady = true;
         wailsRuntimeStartedOnce = true;
         return;
       }
-      if (startedResource === currentResourceName && typeof originalGetResourceState === "function") {
-        try {
-          if (originalGetResourceState("Wails") === "started") {
-            wailsRuntimeExportsReady = true;
-            wailsRuntimeStartedOnce = true;
-          }
-        } catch (_) {}
+      if (startedResource === currentResourceName) {
+        if (isServer && typeof originalGetResourceState === "function") {
+          try {
+            if (originalGetResourceState("Wails") === "started") {
+              wailsRuntimeExportsReady = true;
+              wailsRuntimeStartedOnce = true;
+            }
+          } catch (_) {}
+        } else if (!isServer && typeof originalSetTimeout === "function") {
+          originalSetTimeout(() => {
+            targetRuntimeBootstrapComplete = true;
+            refreshInstalledRuntimeReadiness();
+          }, 0);
+        } else if (!isServer) {
+          targetRuntimeBootstrapComplete = true;
+          refreshInstalledRuntimeReadiness();
+        }
       }
     });
     lifecycleRegistrar(stopEventName, (stoppedResource) => {
-      if (stoppedResource === "Wails") wailsRuntimeExportsReady = false;
+      if (stoppedResource === "Wails") {
+        wailsProviderExportsReady = false;
+        wailsRuntimeExportsReady = false;
+      }
     });
+  } else if (!isServer) {
+    // Deterministic unit runtimes without Cfx lifecycle APIs retain the historical strict mode.
+    wailsProviderExportsReady = true;
+    targetRuntimeBootstrapComplete = true;
+    refreshInstalledRuntimeReadiness();
+  }
+  if (!isServer && typeof originalLifecycleEmit === "function") {
+    try { originalLifecycleEmit(installedRuntimeProbeEvent, currentResourceName); } catch (_) {}
   }
 
   function wailsRuntimeBootstrapPending() {
@@ -1571,7 +1617,7 @@ function isIgnoredEvent(eventName) {
         const invokingResource = originalGetInvokingResource();
         return typeof invokingResource === "string" && invokingResource.length >= 1
           && invokingResource.length <= 128
-          && originalGetResourceMetadata(invokingResource, "wails_shared_integration", 0) === "5";
+          && originalGetResourceMetadata(invokingResource, "wails_shared_integration", 0) === "6";
       } catch (_) {
         return false;
       }

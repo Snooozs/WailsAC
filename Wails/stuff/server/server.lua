@@ -1202,7 +1202,7 @@ function WailsSessionSecurityPrivate.isLiveInstalledHookResource(invokingResourc
     local stateOk, currentState = trustedPcall(GetResourceState, invokingResource)
     if not stateOk or currentState ~= 'started' and currentState ~= 'starting' then return false end
     local markerOk, marker = trustedPcall(GetResourceMetadata, invokingResource, 'wails_shared_integration', 0)
-    if not markerOk or marker ~= '5' then return false end
+    if not markerOk or marker ~= '6' then return false end
     return true
 end
 
@@ -5000,7 +5000,7 @@ local function verifyIntegrity()
 end
 
 WailsSessionSecurityPrivate.setSharedInstallerState = function(state)
-    if state ~= 'enabled' and state ~= 'skip-once' then return false end
+    if state ~= 'enabled' and state ~= 'disabled' and state ~= 'skip-once' then return false end
     local writeOk = pcall(
         SetResourceKvp,
         WailsSessionSecurityPrivate.sharedInstallerStateKvp,
@@ -5019,10 +5019,9 @@ WailsSessionSecurityPrivate.consumeSharedInstallerAutoRun = function()
         WailsSessionSecurityPrivate.sharedInstallerStateKvp
     )
     if readOk and (state == 'skip-once' or state == 'disabled') then
-        -- `disabled` migrates the briefly shipped permanent-disable state into the intended
-        -- one-shot behaviour. Do not clear the marker yet: a Wails-only resource restart still
-        -- sees target VMs with their old hooks. It is consumed only after live metadata proves a
-        -- complete FXServer restart actually activated the clean manifests.
+        -- `skip-once` is the legacy one-boot state and is migrated to the persistent disabled
+        -- state after clean live metadata is proven. Do not clear either value here: a Wails-only
+        -- restart still sees target VMs with their old hooks and must remain fail-closed.
         WailsSessionSecurityPrivate.sharedInstallerSkipAutomaticForBoot = true
         return false
     end
@@ -5083,7 +5082,7 @@ function WailsSessionSecurityPrivate.sharedInstallerLiveMetadataMatches(expectEm
         local nameOk, name = trustedPcall(GetResourceByFindIndex, resourceIndex)
         if not nameOk or type(name) ~= 'string' or #name < 1 or #name > 128 then return false end
         local markerMatches, markerCount =
-            WailsSessionSecurityPrivate.sharedInstallerMetadataCount(name, 'wails_shared_integration', '5')
+            WailsSessionSecurityPrivate.sharedInstallerMetadataCount(name, 'wails_shared_integration', '6')
         local dependencyMatches =
             WailsSessionSecurityPrivate.sharedInstallerMetadataCount(name, 'dependency', 'Wails')
         local clientLua = WailsSessionSecurityPrivate.sharedInstallerMetadataCount(name, 'client_script', luaPath)
@@ -5173,6 +5172,17 @@ WailsSessionSecurityPrivate.runSharedInstaller = function(mode, forceRestart)
         or not WailsSessionSecurityPrivate.integrityAccepted
     then
         return false
+    end
+    if mode == 'install' then
+        -- An explicit install is the only transition out of persistent disabled mode. Persist it
+        -- before any worker mutation so a partial install is repaired on the next boot instead of
+        -- leaving installed hooks behind while automatic reconciliation remains disabled.
+        if not WailsSessionSecurityPrivate.setSharedInstallerState('enabled') then
+            WailsSessionSecurityPrivate.sharedInstallerAdmissionState = 'pending'
+            lockProtectionGate('shared installer enable state could not be saved')
+            return false
+        end
+        WailsSessionSecurityPrivate.sharedInstallerSkipAutomaticForBoot = false
     end
     local capturedSettings =
         WailsSessionSecurityPrivate.sharedInstallerSettingsFingerprint(Wails.RuntimeSettings)
@@ -5284,7 +5294,7 @@ WailsSessionSecurityPrivate.runSharedInstaller = function(mode, forceRestart)
         end
     end
     if #errors == 0 then
-        local desiredState = mode == 'install' and 'enabled' or 'skip-once'
+        local desiredState = mode == 'install' and 'enabled' or 'disabled'
         if not WailsSessionSecurityPrivate.setSharedInstallerState(desiredState) then
             WailsSessionSecurityPrivate.sharedInstallerAdmissionState =
                 WailsSessionSecurityPrivate.sharedInstallerMutationPending
@@ -5372,25 +5382,25 @@ WailsSessionSecurityPrivate.ensureSharedInstallerReady = function()
     end
     if WailsSessionSecurityPrivate.sharedInstallerSkipAutomaticForBoot then
         if not WailsSessionSecurityPrivate.sharedInstallerLiveMetadataMatches(true) then
-            WailsSessionSecurityPrivate.sharedInstallerAdmissionState = 'restart_pending'
-            WailsSessionSecurityPrivate.scheduleSharedInstallerRestart(
-                'shared uninstall is not active in the running resource metadata'
-            )
+            -- Disabled state can survive an interrupted old uninstall or a Wails-only restart.
+            -- Reconcile disk towards the disabled target first; runSharedInstaller then requests
+            -- exactly the full restart needed to activate those clean manifests.
+            WailsSessionSecurityPrivate.runSharedInstaller('uninstall')
             return false
         end
-        if not WailsSessionSecurityPrivate.setSharedInstallerState('enabled') then
+        if not WailsSessionSecurityPrivate.setSharedInstallerState('disabled') then
             WailsSessionSecurityPrivate.sharedInstallerAdmissionState = 'pending'
             WailsSessionSecurityPrivate.sharedInstallerRetryAfter =
                 (GetGameTimer() + 5000) % WailsSessionSecurityPrivate.timerModulus
-            lockProtectionGate('shared uninstall marker could not be consumed safely')
-            logWarn('Shared uninstall marker could not be cleared.')
+            lockProtectionGate('shared uninstall state could not be persisted safely')
+            logWarn('Shared uninstall state could not be persisted.')
             return false
         end
         WailsSessionSecurityPrivate.sharedInstallerAdmissionState = 'compatibility_ready'
         WailsSessionSecurityPrivate.sharedInstallerPolicyRevision =
             WailsSessionSecurityPrivate.controlPlanePolicyRevision
         WailsSessionSecurityPrivate.sharedInstallerReconcilePending = false
-        logWarn('Shared auto-install skipped for this boot; target manifests are clean.')
+        logWarn('Shared integration is disabled; target manifests are clean.')
         return true
     end
 
@@ -10141,7 +10151,7 @@ WailsSessionSecurityPrivate.printCommandHelp = function()
         'wails ban <serverId> [reason]',
         'wails unban <banId>',
         'wails install',
-        'wails uninstall (one-time)',
+        'wails uninstall',
     })
 end
 
