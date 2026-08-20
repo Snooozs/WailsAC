@@ -12,22 +12,19 @@ const CLIENTLOADER_MARKER = "1";
 const CLIENTLOADER_PATH = "@Wails/stuff/clientloader/clientloader.lua";
 const CLIENTLOADER_STATE_FILE = ".wails-clientloader-state.json";
 const CLIENTLOADER_STATE_VERSION = 1;
-// txAdmin's monitor resource is part of the FXServer artifact, starts before ordinary resources,
-// and must remain byte-identical to the shipped system resource.  This exclusion is deliberately
-// hard-coded instead of relying on the remotely supplied ignore list so neither shared
-// instrumentation nor Auto Clientloader can ever be installed into it.  Existing managed state is
-// still processed below, which lets the installer restore a monitor manifest modified by an older
-// Wails build.
-const HARD_IGNORED_RESOURCES = new Set(["monitor"]);
-// These resources form Cfx's own join/spawn/session bootstrap. Auto Clientloader is a beta feature
-// and must never replace the scripts that FiveM itself needs to finish "Awaiting scripts". Shared
-// event/action instrumentation is still installed normally; only client-script ownership is kept
-// with Cfx for this small, deterministic set.
-const AUTO_CLIENTLOADER_IGNORED_RESOURCES = new Set([
+// These resources form Cfx's own join/spawn/session bootstrap. They must remain on their native
+// manifests and runtime globals: spawnmanager owns ShutdownLoadingScreen(), while mapmanager,
+// sessionmanager and the stock gamemodes drive the events that reach it. Prepending either shared
+// instrumentation or Auto Clientloader here can leave FiveM on "Awaiting scripts" even though every
+// ordinary gameplay resource started successfully. This exclusion is deliberately hard-coded
+// instead of relying on remotely supplied policy. Existing managed state is still processed below,
+// so another `wails install` restores manifests touched by an older Wails build.
+const HARD_IGNORED_RESOURCES = new Set([
   "monitor",
   "mapmanager",
   "spawnmanager",
   "basic-gamemode",
+  "fivem",
   "hardcap",
   "sessionmanager",
   "chat",
@@ -35,6 +32,7 @@ const AUTO_CLIENTLOADER_IGNORED_RESOURCES = new Set([
   "rconlog",
   "runcode",
 ]);
+const AUTO_CLIENTLOADER_IGNORED_RESOURCES = HARD_IGNORED_RESOURCES;
 const MAX_INSTALLER_INPUT_BYTES = 4 * 1024 * 1024;
 const MAX_COVERAGE_RESOURCES = 256;
 const MAX_RESOURCE_SOURCE_FILES = 4096;

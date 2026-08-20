@@ -98,17 +98,18 @@ for (const bootstrapPrefix of ["__cfx_internal:", "baseevents:", "mapmanager:"])
 }
 assert.ok(sharedLua.includes("'__wails_clientloader:'"), "Wails loader events must bypass Lua trigger protection");
 assert.ok(sharedJs.includes('"__wails_clientloader:"'), "Wails loader events must bypass JS trigger protection");
-assert.match(sharedJs, /HARD_IGNORED_RESOURCES = new Set\(\["monitor"\]\)/,
-  "txAdmin monitor must be excluded independently of remote configuration");
+const hardIgnoredResourcesBlock = sharedJs.slice(
+  sharedJs.indexOf("const HARD_IGNORED_RESOURCES"),
+  sharedJs.indexOf("const AUTO_CLIENTLOADER_IGNORED_RESOURCES"),
+);
 for (const criticalResource of [
-  "mapmanager", "spawnmanager", "basic-gamemode", "hardcap", "sessionmanager", "chat", "baseevents",
+  "monitor", "mapmanager", "spawnmanager", "basic-gamemode", "fivem", "hardcap", "sessionmanager",
+  "chat", "baseevents", "rconlog", "runcode",
 ]) {
-  assert.match(
-    sharedJs,
-    new RegExp(`AUTO_CLIENTLOADER_IGNORED_RESOURCES[\\s\\S]*"${criticalResource}"`),
-    `${criticalResource} must retain its native Cfx client-script loader`,
-  );
+  assert.ok(hardIgnoredResourcesBlock.includes(`"${criticalResource}"`),
+    `${criticalResource} must remain outside both Wails installer hooks`);
 }
+assert.match(sharedJs, /AUTO_CLIENTLOADER_IGNORED_RESOURCES = HARD_IGNORED_RESOURCES/);
 assert.match(sharedJs, /`client_script '\$\{CLIENTLOADER_PATH\}'`/);
 assert.doesNotMatch(sharedJs, /function knownCoreClientLoader/);
 assert.doesNotMatch(sharedJs, /function buildKnownCoreAutoClientLoader/);
@@ -1935,13 +1936,29 @@ try {
   assert.deepEqual(spawnmanagerRestore.errors, []);
   assert.equal(spawnmanagerRestore.clientLoader.restored, 1);
   assert.equal(spawnmanagerRestore.clientLoader.installed, 0);
-  assert.equal(spawnmanagerRestore.coverage.resources[0]?.status, "instrumented");
+  assert.equal(spawnmanagerRestore.removed, 1);
+  assert.equal(spawnmanagerRestore.coverage.resources[0]?.status, "ignored");
   const spawnmanagerRestoredManifest = fs.readFileSync(path.join(spawnmanagerPath, "fxmanifest.lua"), "utf8");
-  assert.match(spawnmanagerRestoredManifest, /client_script 'spawnmanager\.lua'/);
-  assert.match(spawnmanagerRestoredManifest, /@Wails\/stuff\/shared\/shared\.lua/);
-  assert.doesNotMatch(spawnmanagerRestoredManifest, /wails_auto_clientloader|@Wails\/stuff\/clientloader/);
+  assert.equal(spawnmanagerRestoredManifest, spawnmanagerOriginal,
+    "spawnmanager must be restored byte-for-byte so it can close the FiveM loading screen");
+  assert.doesNotMatch(spawnmanagerRestoredManifest, /wails_|@Wails\/stuff\/(?:shared|clientloader)/);
   assert.ok(!fs.existsSync(path.join(spawnmanagerPath, ".wails-clientloader-state.json")),
     "the obsolete spawnmanager loader state must be removed after restoring its Cfx script");
+
+  for (const bootstrapResourceName of [
+    "mapmanager", "spawnmanager", "basic-gamemode", "fivem", "hardcap", "sessionmanager",
+    "chat", "baseevents", "rconlog", "runcode",
+  ]) {
+    fs.writeFileSync(path.join(spawnmanagerPath, "fxmanifest.lua"), spawnmanagerOriginal);
+    const bootstrapResult = runInstaller([{
+      ...spawnmanagerResource,
+      name: bootstrapResourceName,
+    }], [], "install", true);
+    assert.deepEqual(bootstrapResult.errors, []);
+    assert.equal(bootstrapResult.coverage.resources[0]?.status, "ignored");
+    assert.equal(fs.readFileSync(path.join(spawnmanagerPath, "fxmanifest.lua"), "utf8"), spawnmanagerOriginal,
+      `${bootstrapResourceName} must remain outside all Wails installer hooks`);
+  }
 
   const genericInstall = runInstaller([genericResource], [], "install", true);
   assert.deepEqual(genericInstall.errors, []);
