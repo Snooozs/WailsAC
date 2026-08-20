@@ -54,6 +54,9 @@ assert.match(sharedLua, /local function observationDetailKey/);
 assert.match(sharedLua, /previous\.detail == detailKey/);
 assert.match(sharedLua, /RegisterInstalledEventBridge/);
 assert.match(sharedLua, /ConsumeInstalledServerEvent/);
+assert.match(sharedLua,
+  /wailsRuntimeExportsReady[\s\S]*if not wailsRuntimeExportsReady then return false end[\s\S]*IsInstalledEventIgnored/,
+  "Lua manifest initialization must not resolve Wails exports before the Wails lifecycle is ready");
 assert.match(sharedLua, /networkEvents\[eventName\] == true/);
 assert.match(sharedLua, /clientNetworkEvents\[eventName\] == true/);
 assert.match(sharedLua, /originalRawget\(_G, 'source'\) ~= 65535/);
@@ -73,6 +76,9 @@ assert.match(sharedJs, /Number\(globalThis\.source\) !== 65535/);
 assert.match(sharedJs, /clientNetworkEvents\.has\(eventName\)/);
 assert.match(sharedJs, /localEventDispatchActive\.add\(eventName\)/);
 assert.match(sharedJs, /IsInstalledEventIgnored/);
+assert.match(sharedJs,
+  /wailsRuntimeExportsReady[\s\S]*if \(!wailsRuntimeExportsReady\) return false;[\s\S]*IsInstalledEventIgnored/,
+  "JS manifest initialization must not resolve Wails exports before the Wails lifecycle is ready");
 assert.match(sharedJs, /CheckInstalledConvarAccess/);
 assert.match(sharedJs, /CheckInstalledConvarAccess\(varName, "js"\)/);
 assert.match(sharedJs, /CheckInstalledHttpRequest/);
@@ -428,6 +434,86 @@ const autoBootstrapResults = runLuaVector(`
     draining and 1 or 0, strict and 1 or 0, expired and 1 or 0, stale and 1 or 0
 `, 8);
 assert.deepEqual(autoBootstrapResults, [1, 1, 0, 0, 1, 0, 0, 0]);
+
+const luaManifestBootstrapResults = runLuaVector(`
+  local callbacks, ignoreCalls, callbackCalls = {}, 0, 0
+  local wailsState = 'starting'
+  source = 0
+  function IsDuplicityVersion() return false end
+  function GetCurrentResourceName() return 'managed_resource' end
+  function GetInvokingResource() return 'executor_resource' end
+  function GetResourceState(resourceName)
+    if resourceName == 'Wails' then return wailsState end
+    return 'started'
+  end
+  function AddEventHandler(eventName, callback)
+    callbacks[eventName] = callbacks[eventName] or {}
+    callbacks[eventName][#callbacks[eventName] + 1] = callback
+    return #callbacks[eventName]
+  end
+  function RegisterNetEvent() return true end
+  exports = { Wails = {} }
+  function exports.Wails:IsInstalledEventIgnored(eventName)
+    ignoreCalls = ignoreCalls + 1
+    return eventName == 'policy:ignored'
+  end
+  ${sharedLua}
+  RegisterNetEvent('policy:ignored', function() callbackCalls = callbackCalls + 1 end)
+  local callsDuringManifestInitialization = ignoreCalls
+  wailsState = 'started'
+  for _, callback in ipairs(callbacks['onClientResourceStart'] or {}) do callback('Wails') end
+  for _, callback in ipairs(callbacks['policy:ignored'] or {}) do callback() end
+  local callsAfterWailsStarted = ignoreCalls
+  for _, callback in ipairs(callbacks['onClientResourceStop'] or {}) do callback('Wails') end
+  RegisterNetEvent('policy:after-stop', function() end)
+  return callsDuringManifestInitialization, callsAfterWailsStarted, callbackCalls, ignoreCalls
+`, 4);
+assert.deepEqual(luaManifestBootstrapResults, [0, 1, 1, 1],
+  "Lua registration must stay synchronous before Wails starts and re-enable configured ignores afterwards");
+
+const luaNuiBootstrapResults = runLuaVector(`
+  local registered, targetCalls, earlyReplies, laterReplies = {}, 0, 0, 0
+  source = 0
+  function IsDuplicityVersion() return false end
+  function GetCurrentResourceName() return 'esx_multicharacter' end
+  function GetInvokingResource() return 'esx_multicharacter' end
+  function GetResourceState() return 'starting' end
+  function GetNumResourceMetadata(_, key)
+    if key == 'ui_page' then return 1 end
+    return 0
+  end
+  function GetResourceMetadata(_, key)
+    if key == 'ui_page' then return 'web/build/index.html' end
+    return nil
+  end
+  function RegisterNuiCallback(callbackType, callback)
+    registered[callbackType] = callback
+  end
+  function AddEventHandler() return 1 end
+  function RegisterNetEvent() return true end
+  ${sharedLua}
+
+  registered.nuiReady({ phase = 'early' }, function(value)
+    if value == 1 then earlyReplies = earlyReplies + 1 end
+  end)
+  local repliesBeforeResourceCallback = earlyReplies
+
+  RegisterNuiCallback('nuiReady', function(body, respond)
+    targetCalls = targetCalls + 1
+    if body.phase == 'early' or body.phase == 'later' then respond(1) end
+  end)
+  local repliesAfterResourceCallback = earlyReplies
+
+  registered.nuiReady({ phase = 'later' }, function(value)
+    if value == 1 then laterReplies = laterReplies + 1 end
+  end)
+  RegisterNuiCallback('unrelated', function() end)
+
+  return repliesBeforeResourceCallback, repliesAfterResourceCallback,
+    targetCalls, laterReplies, registered.unrelated ~= nil and 1 or 0
+`, 5);
+assert.deepEqual(luaNuiBootstrapResults, [0, 1, 2, 1, 1],
+  "the installed hook must preserve an early ESX multicharacter nuiReady request until its real callback exists");
 
 const luaClientGateResults = runLuaVector(`
   local sent, intents = {}, {}
@@ -1233,6 +1319,52 @@ for (const [action, nativeNames] of Object.entries(legacyActionMappings)) {
     );
   }
 }
+
+const jsManifestCallbacks = new Map();
+let jsManifestIgnoreCalls = 0;
+let jsManifestCallbackCalls = 0;
+let jsManifestWailsState = "starting";
+const jsManifestRuntime = {
+  Date,
+  Error,
+  Map,
+  IsDuplicityVersion: () => false,
+  GetCurrentResourceName: () => "managed_resource",
+  GetInvokingResource: () => "executor_resource",
+  GetResourceState(resourceName) {
+    return resourceName === "Wails" ? jsManifestWailsState : "started";
+  },
+  AddEventHandler(eventName, callback) {
+    const callbacks = jsManifestCallbacks.get(eventName) || [];
+    callbacks.push(callback);
+    jsManifestCallbacks.set(eventName, callbacks);
+  },
+  RegisterNetEvent: () => true,
+  exports: {
+    Wails: {
+      IsInstalledEventIgnored(eventName) {
+        jsManifestIgnoreCalls += 1;
+        return eventName === "policy:ignored";
+      },
+    },
+  },
+  source: 0,
+};
+jsManifestRuntime.globalThis = jsManifestRuntime;
+vm.runInNewContext(sharedJs, jsManifestRuntime, { filename: sharedJsPath, timeout: 5000 });
+jsManifestRuntime.RegisterNetEvent("policy:ignored", () => { jsManifestCallbackCalls += 1; });
+assert.equal(jsManifestIgnoreCalls, 0,
+  "JS registration must not resolve a Wails export during manifest initialization");
+jsManifestWailsState = "started";
+for (const callback of jsManifestCallbacks.get("onClientResourceStart") || []) callback("Wails");
+for (const callback of jsManifestCallbacks.get("policy:ignored") || []) callback();
+assert.equal(jsManifestIgnoreCalls, 1);
+assert.equal(jsManifestCallbackCalls, 1,
+  "a configured ignored JS event registered before Wails starts must remain compatible afterwards");
+for (const callback of jsManifestCallbacks.get("onClientResourceStop") || []) callback("Wails");
+jsManifestRuntime.RegisterNetEvent("policy:after-stop", () => undefined);
+assert.equal(jsManifestIgnoreCalls, 1,
+  "a Wails restart must close synchronous export probes until the provider starts again");
 
 const observations = [];
 let fixedVehicle = null;

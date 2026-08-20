@@ -37,6 +37,91 @@ local originalGetConvar = GetConvar
 local originalPerformHttpRequest = PerformHttpRequest
 local originalGetNumResourceMetadata = GetNumResourceMetadata
 local originalGetResourceMetadata = GetResourceMetadata
+local originalGetResourceState = GetResourceState
+local originalRegisterNuiCallback = RegisterNuiCallback
+
+-- FiveM starts a resource's NUI page while its manifest scripts are still being initialized.
+-- Because this installed hook is deliberately the first client script, the ESX multicharacter
+-- page can issue its one-shot `nuiReady` request before client/main.lua has registered the real
+-- callback. FiveM then returns an empty response, fetchNui().json() rejects, and ESX waits forever
+-- on a readiness flag that can no longer be set. Keep the early request inside the same resource
+-- and replay it as soon as ESX registers its callback. This is local NUI bootstrap compatibility;
+-- it does not bypass any client-to-server event authorization or installed-resource whitelist.
+if not isServer
+    and originalStringLower(currentResourceName or '') == 'esx_multicharacter'
+    and originalType(originalRegisterNuiCallback) == 'function'
+    and originalType(originalGetNumResourceMetadata) == 'function'
+then
+    local uiCountOk, uiCount = originalPcall(
+        originalGetNumResourceMetadata,
+        currentResourceName,
+        'ui_page'
+    )
+    if uiCountOk and originalType(uiCount) == 'number' and uiCount > 0 then
+        local targetNuiReadyCallback = nil
+        local pendingNuiReady = {}
+        local pendingNuiReadyCount = 0
+
+        originalRegisterNuiCallback('nuiReady', function(body, respond)
+            if originalType(targetNuiReadyCallback) == 'function' then
+                return targetNuiReadyCallback(body, respond)
+            end
+            if pendingNuiReadyCount >= 8 then
+                originalPcall(respond, { ok = false, error = 'nui_ready_pending_overflow' })
+                return nil
+            end
+            pendingNuiReadyCount = pendingNuiReadyCount + 1
+            pendingNuiReady[pendingNuiReadyCount] = { body = body, respond = respond }
+            return nil
+        end)
+
+        RegisterNuiCallback = function(callbackType, callback)
+            if callbackType ~= 'nuiReady' or originalType(callback) ~= 'function' then
+                return originalRegisterNuiCallback(callbackType, callback)
+            end
+            targetNuiReadyCallback = callback
+            local queued = pendingNuiReady
+            local queuedCount = pendingNuiReadyCount
+            pendingNuiReady = {}
+            pendingNuiReadyCount = 0
+            for index = 1, queuedCount do
+                local entry = queued[index]
+                local callbackOk = originalPcall(callback, entry.body, entry.respond)
+                if not callbackOk then
+                    originalPcall(entry.respond, { ok = false, error = 'nui_ready_callback_failed' })
+                end
+            end
+            return nil
+        end
+    end
+end
+
+-- Cfx resolves Lua exports over its local event bus. Calling an export from a manifest script
+-- while Wails is still later in the client resource-start queue can yield that manifest's script
+-- initialization coroutine indefinitely, so FiveM never reaches "Script initialization
+-- finished". Observe the native resource lifecycle without going through the wrapped API and do
+-- not probe Wails exports until its own start event has completed. A later target-resource restart
+-- is covered by the current-resource branch; a Wails restart closes the route again immediately.
+local wailsRuntimeExportsReady = originalType(originalGetResourceState) ~= 'function'
+if originalType(originalAddEventHandler) == 'function' then
+    local startEventName = isServer and 'onServerResourceStart' or 'onClientResourceStart'
+    local stopEventName = isServer and 'onServerResourceStop' or 'onClientResourceStop'
+    originalAddEventHandler(startEventName, function(startedResource)
+        if startedResource == 'Wails' then
+            wailsRuntimeExportsReady = true
+            return
+        end
+        if startedResource == currentResourceName
+            and originalType(originalGetResourceState) == 'function'
+        then
+            local stateOk, state = originalPcall(originalGetResourceState, 'Wails')
+            if stateOk and state == 'started' then wailsRuntimeExportsReady = true end
+        end
+    end)
+    originalAddEventHandler(stopEventName, function(stoppedResource)
+        if stoppedResource == 'Wails' then wailsRuntimeExportsReady = false end
+    end)
+end
 
 local function validEventName(eventName)
     return type(eventName) == 'string'
@@ -210,6 +295,7 @@ local function isIgnoredEvent(eventName)
         local prefix = ignoredEventPrefixes[index]
         if originalStringSub(eventName, 1, #prefix) == prefix then return true end
     end
+    if not wailsRuntimeExportsReady then return false end
     local configuredIgnored = false
     originalPcall(function()
         configuredIgnored = exports.Wails:IsInstalledEventIgnored(eventName) == true
@@ -288,7 +374,9 @@ if isServer then
 
     local function dispatchProtectedEvent(eventName, ...)
         local sender = tonumber(source)
-        if sender and sender > 0 and networkEvents[eventName] == true then
+        if sender and sender > 0 and networkEvents[eventName] == true
+            and not isIgnoredEvent(eventName)
+        then
             local allowed = false
             local payload = describePayload(...)
             payload.rpcName = installedRpcName(eventName, ...)
@@ -442,6 +530,7 @@ if isServer then
     end
     if type(originalGetConvar) == 'function' then
         GetConvar = function(varName, ...)
+            if not wailsRuntimeExportsReady then return originalGetConvar(varName, ...) end
             local blocked = false
             originalPcall(function()
                 blocked = exports.Wails:CheckInstalledConvarAccess(varName, 'lua') == true
@@ -452,6 +541,9 @@ if isServer then
     end
     if type(originalPerformHttpRequest) == 'function' then
         PerformHttpRequest = function(url, callback, method, data, headers, ...)
+            if not wailsRuntimeExportsReady then
+                return originalPerformHttpRequest(url, callback, method, data, headers, ...)
+            end
             local blocked = false
             originalPcall(function()
                 blocked = exports.Wails:CheckInstalledHttpRequest(url) == true
@@ -678,6 +770,7 @@ else
         if type(callback) ~= 'function' then return callback end
         return function(...)
             if clientNetworkEvents[eventName] == true
+                and not isIgnoredEvent(eventName)
                 and not authoritativeServerCallback()
                 and not installedResourceLocalCallback(eventName)
                 and localEventDispatchActive[eventName] ~= true
@@ -738,6 +831,7 @@ else
 
     local function acquireInstalledEventAuthorizer()
         if type(installedEventAuthorizer) == 'function' then return installedEventAuthorizer end
+        if not wailsRuntimeExportsReady then return nil end
         -- Wails can be earlier in server.cfg yet still be loading its client export while a
         -- managed framework fires its first callback. Probe at most four times per second while
         -- that call continues over the server-owned bootstrap route.
@@ -881,6 +975,7 @@ local function vehicleStateDetail(vehicle, value)
 end
 
 local function observe(action, nativeName, target, detail)
+    if not wailsRuntimeExportsReady then return end
     local now = GetGameTimer()
     if action ~= 'entity' then
         local observationKey = action .. '\0' .. nativeName

@@ -1036,9 +1036,39 @@ function installRuntimeHooks() {
   const originalGetGameTimer = globalThis.GetGameTimer;
   const originalGetNumResourceMetadata = globalThis.GetNumResourceMetadata;
   const originalGetResourceMetadata = globalThis.GetResourceMetadata;
+  const originalGetResourceState = globalThis.GetResourceState;
   const originalGetInvokingResource = globalThis.GetInvokingResource;
+  const originalLifecycleAddEventHandler = globalThis.AddEventHandler;
+  const originalLifecycleOn = globalThis.on;
   const lastObservation = new Map();
   const currentResourceName = typeof GetCurrentResourceName === "function" ? GetCurrentResourceName() : "";
+
+  // Cfx export proxies are event-backed. Resolving one from a manifest script before Wails has
+  // completed its own resource start can leave that script's initialization routine pending and
+  // keep the client on "Awaiting scripts" forever. Track the native lifecycle with originals and
+  // leave all startup calls on their native path until the Wails export provider is actually live.
+  let wailsRuntimeExportsReady = typeof originalGetResourceState !== "function";
+  const lifecycleRegistrar = typeof originalLifecycleAddEventHandler === "function"
+    ? originalLifecycleAddEventHandler
+    : originalLifecycleOn;
+  if (typeof lifecycleRegistrar === "function") {
+    const startEventName = isServer ? "onServerResourceStart" : "onClientResourceStart";
+    const stopEventName = isServer ? "onServerResourceStop" : "onClientResourceStop";
+    lifecycleRegistrar(startEventName, (startedResource) => {
+      if (startedResource === "Wails") {
+        wailsRuntimeExportsReady = true;
+        return;
+      }
+      if (startedResource === currentResourceName && typeof originalGetResourceState === "function") {
+        try {
+          if (originalGetResourceState("Wails") === "started") wailsRuntimeExportsReady = true;
+        } catch (_) {}
+      }
+    });
+    lifecycleRegistrar(stopEventName, (stoppedResource) => {
+      if (stoppedResource === "Wails") wailsRuntimeExportsReady = false;
+    });
+  }
 
 function validEventName(eventName) {
   return typeof eventName === "string" && eventName.length >= 1 && eventName.length <= 160
@@ -1133,6 +1163,7 @@ function isIgnoredEvent(eventName) {
   if (!validEventName(eventName)) return false;
   if (ignoredEventExact.has(eventName) || isTrustedFrameworkCallbackEvent(eventName)
       || ignoredEventPrefixes.some((prefix) => eventName.startsWith(prefix))) return true;
+  if (!wailsRuntimeExportsReady) return false;
   try {
     const wailsExports = globalThis.exports && globalThis.exports.Wails;
     return Boolean(wailsExports && typeof wailsExports.IsInstalledEventIgnored === "function"
@@ -1163,6 +1194,7 @@ function isIgnoredEvent(eventName) {
     const originalGetConvar = globalThis.GetConvar;
     if (typeof originalGetConvar === "function") {
       globalThis.GetConvar = function (varName, ...args) {
+        if (!wailsRuntimeExportsReady) return originalGetConvar(varName, ...args);
         let blocked = false;
         try {
           const wailsExports = globalThis.exports && globalThis.exports.Wails;
@@ -1176,6 +1208,9 @@ function isIgnoredEvent(eventName) {
     const originalPerformHttpRequest = globalThis.PerformHttpRequest;
     if (typeof originalPerformHttpRequest === "function") {
       globalThis.PerformHttpRequest = function (url, callback, method, data, headers, ...args) {
+        if (!wailsRuntimeExportsReady) {
+          return originalPerformHttpRequest(url, callback, method, data, headers, ...args);
+        }
         let blocked = false;
         try {
           const wailsExports = globalThis.exports && globalThis.exports.Wails;
@@ -1229,7 +1264,8 @@ function isIgnoredEvent(eventName) {
 
     function dispatchProtectedEvent(eventName, args) {
       const sender = Number(globalThis.source);
-      if (Number.isSafeInteger(sender) && sender > 0 && networkEvents.has(eventName)) {
+      if (Number.isSafeInteger(sender) && sender > 0 && networkEvents.has(eventName)
+          && !isIgnoredEvent(eventName)) {
         let allowed = false;
         try {
           const wailsExports = globalThis.exports && globalThis.exports.Wails;
@@ -1328,8 +1364,8 @@ function isIgnoredEvent(eventName) {
 
     if (typeof originalRemoveEventHandler === "function") {
       globalThis.RemoveEventHandler = function (eventName, callback, ...args) {
-        if (validEventName(eventName) && !isIgnoredEvent(eventName)
-            && typeof callback === "function" && removeProtectedEventHandler(eventName, callback)) {
+        if (validEventName(eventName) && typeof callback === "function"
+            && removeProtectedEventHandler(eventName, callback)) {
           return undefined;
         }
         return originalRemoveEventHandler(eventName, callback, ...args);
@@ -1491,6 +1527,7 @@ function isIgnoredEvent(eventName) {
       if (typeof callback !== "function") return callback;
       return function (...args) {
         if (clientNetworkEvents.has(eventName)
+            && !isIgnoredEvent(eventName)
             && !authoritativeServerCallback()
             && !installedResourceLocalCallback(eventName)
             && !localEventDispatchActive.has(eventName)) return undefined;
@@ -1560,6 +1597,7 @@ function isIgnoredEvent(eventName) {
 
     function acquireInstalledEventAuthorizer() {
       if (typeof installedEventAuthorizer === "function") return installedEventAuthorizer;
+      if (!wailsRuntimeExportsReady) return null;
       // Wails can be earlier in server.cfg yet still be loading its client export while a
       // managed framework fires its first callback. Bound export probes to four per second while
       // calls continue over the server-owned bootstrap route.
@@ -1678,6 +1716,7 @@ function isIgnoredEvent(eventName) {
   }
 
   function observe(action, nativeName, target, detail) {
+    if (!wailsRuntimeExportsReady) return;
     const wailsExports = globalThis.exports && globalThis.exports.Wails;
     if (!wailsExports || typeof wailsExports.ObserveInstalledAction !== "function") return;
     const now = typeof GetGameTimer === "function" ? GetGameTimer() : Date.now();
