@@ -837,9 +837,10 @@ local PROTECTED_DYNAMIC_FUNCTION_NAMES = {
 local protectedDynamicFunctions = {}
 do
     -- A preboot injector can place a fake function in a raw `_G.Name` slot while leaving Cfx's
-    -- genuine lazy-native loader untouched. Resolve through that loader directly first, bypassing
-    -- any raw shadow; fall back to the enumerable global only for framework APIs the native loader
-    -- does not own (CreateThread/event bridges/etc.).
+    -- genuine lazy-native loader untouched. Ordinary entries retain the compatibility fallback
+    -- needed by framework APIs the native loader does not own. TriggerEventInternal is different:
+    -- the private installed-runtime emitter depends on it as a trust boundary, and Cfx exposes a
+    -- generated native wrapper for it, so that exact slot is forcibly re-resolved below.
     -- The bootstrap admission pass above validated this exact metatable slot. The fused top-level
     -- chunk has not yielded since then, so no other Lua coroutine can replace it between admission
     -- and this one re-read; the later global-metatable watchdog owns post-boot mutations.
@@ -849,10 +850,33 @@ do
         or nil
     for i = 1, #PROTECTED_DYNAMIC_FUNCTION_NAMES do
         local name = PROTECTED_DYNAMIC_FUNCTION_NAMES[i]
-        local value = globalEnvironment[name]
-        if type(lazyNativeIndex) == 'function' then
-            local loadOk, loadedValue = pcall(lazyNativeIndex, globalEnvironment, name)
-            if loadOk and type(loadedValue) == 'function' then value = loadedValue end
+        local value = nil
+        if name == 'TriggerEventInternal' then
+            -- The runtime-ready emitter below must never inherit a preboot selective forwarder.
+            -- Cfx's admitted lazy loader first returns an existing raw slot, so temporarily clear
+            -- this exact bridge and force it to rebuild the genuine @TriggerEventInternal.lua
+            -- wrapper from Citizen.LoadNative. The top-level chunk has not yielded; restore the
+            -- previous slot on any incompatibility, but do not admit it into the private baseline.
+            local previousValue = rawget(globalEnvironment, name)
+            rawset(globalEnvironment, name, nil)
+            local loadOk, loadedValue = false, nil
+            if type(lazyNativeIndex) == 'function' then
+                loadOk, loadedValue = pcall(lazyNativeIndex, globalEnvironment, name)
+            end
+            if loadOk and type(loadedValue) == 'function'
+                and rawget(globalEnvironment, name) == loadedValue
+            then
+                value = loadedValue
+            else
+                rawset(globalEnvironment, name, previousValue)
+                nativeSnapshot[name] = nil
+            end
+        else
+            value = globalEnvironment[name]
+            if type(lazyNativeIndex) == 'function' then
+                local loadOk, loadedValue = pcall(lazyNativeIndex, globalEnvironment, name)
+                if loadOk and type(loadedValue) == 'function' then value = loadedValue end
+            end
         end
         if type(value) == 'function' then
             nativeSnapshot[name] = value
@@ -1267,6 +1291,7 @@ local sessionToken
 -- after the public low-level bridge is blocked below.
 do
     local trustedTriggerServerEventInternal = protectedDynamicFunctions.TriggerServerEventInternal
+    local trustedTriggerEventInternal = protectedDynamicFunctions.TriggerEventInternal
     local trustedMsgpackPackArgs = nil
     local packerMatches = 0
     local eventEnvironmentValid = true
@@ -1278,6 +1303,7 @@ do
     end
     local eventSourceValid = eventSource == 'citizen:/scripting/lua/scheduler.lua'
     Trusted.eventBridgeReady = false
+    Trusted.SignalInstalledRuntimeReady = Trusted.PublicSurface.deny
     if Trusted.type(Trusted.debug.getupvalue) == 'function'
         and Trusted.type(trustedTriggerServerEvent) == 'function'
     then
@@ -1295,6 +1321,7 @@ do
     local packOk, packedProbe = Trusted.pcall(trustedMsgpackPackArgs, 'wails-probe', 17)
     local lengthOk = packOk and Trusted.pcall(function() return packedProbe:len() end) or false
     if Trusted.type(trustedTriggerServerEventInternal) == 'function'
+        and Trusted.type(trustedTriggerEventInternal) == 'function'
         and Trusted.type(trustedMsgpackPackArgs) == 'function'
         and Trusted.type(privateInternalApis.TriggerLatentServerEventInternal) == 'function'
         and packerMatches == 1
@@ -1316,6 +1343,20 @@ do
                 payload,
                 payload:len(),
                 Trusted.tonumber(bps)
+            )
+        end
+        -- Cfx's high-level TriggerEvent resolves the public TriggerEventInternal global at call
+        -- time. Wails intentionally seals that public bridge below, so using the high-level
+        -- wrapper afterwards is a silent no-op. Retain only this fixed-name/no-argument local
+        -- signal capability: it cannot dispatch an attacker-chosen event or payload, while still
+        -- using the same provenance-validated MessagePack encoder and raw Cfx bridge as the
+        -- authenticated network fast path above.
+        Trusted.SignalInstalledRuntimeReady = function()
+            local payload = trustedMsgpackPackArgs()
+            return trustedTriggerEventInternal(
+                '__cfx_internal:wails:installed-runtime-ready',
+                payload,
+                payload:len()
             )
         end
         Trusted.eventBridgeReady = true
@@ -7988,34 +8029,40 @@ end
 -- this fused chunk is still inside FiveM's queued initialization batch. Publish readiness only
 -- after all installer-facing exports above are callable. A target loaded later probes this local
 -- event; a target already waiting receives the broadcast below. Neither event is networked.
-internalAddEventHandler('__cfx_internal:wails:installed-runtime-probe', function()
-    local invokingResource = protectedDynamicFunctions.GetInvokingResource()
-    if Trusted.type(invokingResource) ~= 'string' or invokingResource == ''
-        or invokingResource == 'Wails'
-    then
-        return
-    end
-    local markerOk, marker = Trusted.pcall(
-        protectedDynamicFunctions.GetResourceMetadata,
-        invokingResource,
-        'wails_shared_integration',
-        0
-    )
-    local stateOk, resourceState = Trusted.pcall(
-        protectedDynamicFunctions.GetResourceState,
-        invokingResource
-    )
-    if not markerOk or marker ~= '6' or not stateOk
-        or resourceState ~= 'started' and resourceState ~= 'starting'
-    then
-        return
-    end
-    Trusted.pcall(
-        nativeSnapshot.TriggerEvent,
-        '__cfx_internal:wails:installed-runtime-ready'
-    )
-end)
-Trusted.pcall(nativeSnapshot.TriggerEvent, '__cfx_internal:wails:installed-runtime-ready')
+-- Never route this through the protected high-level TriggerEvent wrapper: passing that wrapper
+-- straight to pcall produces a source-less direct caller, while its later global Internal lookup
+-- points at Wails' intentionally sealed public slot. The private capability is fixed to the one
+-- readiness event and was built from the provenance-checked raw bridge above.
+do
+    local signalInstalledRuntimeReady = Trusted.SignalInstalledRuntimeReady
+    internalAddEventHandler('__cfx_internal:wails:installed-runtime-probe', function()
+        local invokingResource = protectedDynamicFunctions.GetInvokingResource()
+        if Trusted.type(invokingResource) ~= 'string' or invokingResource == ''
+            or invokingResource == 'Wails'
+        then
+            return
+        end
+        local markerOk, marker = Trusted.pcall(
+            protectedDynamicFunctions.GetResourceMetadata,
+            invokingResource,
+            'wails_shared_integration',
+            0
+        )
+        local stateOk, resourceState = Trusted.pcall(
+            protectedDynamicFunctions.GetResourceState,
+            invokingResource
+        )
+        if not markerOk or marker ~= '6' or not stateOk
+            or resourceState ~= 'started' and resourceState ~= 'starting'
+        then
+            return
+        end
+        Trusted.pcall(signalInstalledRuntimeReady)
+    end)
+    -- Schedule before the final thread-creation seal. This gives the fixed emitter Wails' private
+    -- error/ownership boundary and reaches targets which probed before this handler existed.
+    threadRuntime.create(signalInstalledRuntimeReady)
+end
 
 internalAddEventHandler('onClientResourceStop', function(stoppedResource)
     if Trusted.type(stoppedResource) ~= 'string' or stoppedResource == '' then return end

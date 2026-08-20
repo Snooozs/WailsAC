@@ -1794,6 +1794,74 @@ assert.match(client, /rawset\(globalEnvironment, name, value\)/);
 assert.match(client, /reportTamper\('dynamic-native-slot', name\)/);
 assert.match(client, /local lazyNativeIndex =/);
 assert.match(client, /pcall\(lazyNativeIndex, globalEnvironment, name\)/);
+const dynamicFunctionResolverBlock = blockBetween(
+  client,
+  "local protectedDynamicFunctions = {}",
+  "-- The public Wails.Native view must never point at the same table",
+);
+assert.match(
+  dynamicFunctionResolverBlock,
+  /if name == 'TriggerEventInternal' then[\s\S]*?local previousValue = rawget\(globalEnvironment, name\)[\s\S]*?rawset\(globalEnvironment, name, nil\)[\s\S]*?pcall\(lazyNativeIndex, globalEnvironment, name\)[\s\S]*?rawget\(globalEnvironment, name\) == loadedValue/,
+  "TriggerEventInternal must be re-resolved with its raw slot absent instead of inheriting a preboot shadow",
+);
+assert.match(
+  dynamicFunctionResolverBlock,
+  /else\s*\n\s*rawset\(globalEnvironment, name, previousValue\)\s*\n\s*nativeSnapshot\[name\] = nil/,
+  "an incompatible TriggerEventInternal resolver must restore the host slot but fail the private baseline closed",
+);
+
+const dynamicBridgeResolveVm = lauxlib.luaL_newstate();
+lualib.luaL_openlibs(dynamicBridgeResolveVm);
+const dynamicBridgeResolveVector = `
+  local fakeCalls, genuineCalls = 0, 0
+  local fake = function() fakeCalls = fakeCalls + 1 end
+  local genuine = function() genuineCalls = genuineCalls + 1 end
+  local environment = { TriggerEventInternal = fake }
+
+  local function admittedLazyLoader(target, name)
+    local value = rawget(target, name)
+    if not value and name == 'TriggerEventInternal' then
+      rawset(target, name, genuine)
+      value = genuine
+    end
+    return value
+  end
+
+  local naiveCapture = admittedLazyLoader(environment, 'TriggerEventInternal')
+  local previousValue = rawget(environment, 'TriggerEventInternal')
+  rawset(environment, 'TriggerEventInternal', nil)
+  local ok, loadedValue = pcall(admittedLazyLoader, environment, 'TriggerEventInternal')
+  local trustedCapture = nil
+  if ok and type(loadedValue) == 'function'
+      and rawget(environment, 'TriggerEventInternal') == loadedValue then
+    trustedCapture = loadedValue
+  else
+    rawset(environment, 'TriggerEventInternal', previousValue)
+  end
+
+  naiveCapture()
+  trustedCapture()
+  return naiveCapture == fake, trustedCapture == genuine,
+    rawget(environment, 'TriggerEventInternal') == genuine,
+    fakeCalls, genuineCalls
+`;
+assert.equal(
+  lauxlib.luaL_loadstring(dynamicBridgeResolveVm, to_luastring(dynamicBridgeResolveVector)),
+  lua.LUA_OK,
+  "preseeded TriggerEventInternal resolver vector must compile",
+);
+assert.equal(
+  lua.lua_pcall(dynamicBridgeResolveVm, 0, 5, 0),
+  lua.LUA_OK,
+  "preseeded TriggerEventInternal resolver vector must run",
+);
+for (let index = -5; index <= -3; index += 1) {
+  assert.equal(lua.lua_toboolean(dynamicBridgeResolveVm, index), true);
+}
+assert.equal(lua.lua_tointeger(dynamicBridgeResolveVm, -2), 1);
+assert.equal(lua.lua_tointeger(dynamicBridgeResolveVm, -1), 1);
+lua.lua_close(dynamicBridgeResolveVm);
+
 // The lazy loader itself is an admission root: a preboot `_G` metatable replacement otherwise
 // selects every later "trusted" named native. Admit the genuine Cfx loader before the snapshot,
 // verify its runtime source and proven primitive upvalues before the synchronous snapshot re-read.
@@ -1820,7 +1888,7 @@ assert.match(
 assert.ok(
   client.indexOf("pcall(lazyNativeIndex, globalEnvironment, name)")
     < client.indexOf("protectedDynamicFunctions[name] = value"),
-  "dynamic natives must bypass a preboot raw global shadow through Cfx's lazy loader before baselining",
+  "dynamic natives must consult Cfx's admitted lazy loader before baselining",
 );
 const dynamicNamesBlock = blockBetween(
   client,
@@ -2101,12 +2169,83 @@ const directEventBridgeBlock = blockBetween(
 assert.match(directEventBridgeBlock, /for i = 1, 64 do/);
 assert.match(directEventBridgeBlock, /packerMatches == 1/);
 assert.match(directEventBridgeBlock, /eventSource == 'citizen:\/scripting\/lua\/scheduler\.lua'/);
+assert.match(
+  directEventBridgeBlock,
+  /local trustedTriggerEventInternal = protectedDynamicFunctions\.TriggerEventInternal/,
+);
+assert.match(
+  directEventBridgeBlock,
+  /Trusted\.SignalInstalledRuntimeReady = function\(\)[\s\S]*?trustedMsgpackPackArgs\(\)[\s\S]*?trustedTriggerEventInternal\(\s*'__cfx_internal:wails:installed-runtime-ready',\s*payload,\s*payload:len\(\)\s*\)/,
+  "the runtime-ready signal must use a fixed-name, no-argument raw local-event capability",
+);
 assert.match(directEventBridgeBlock, /Trusted\.eventBridgeReady = true/);
 assert.match(directEventBridgeBlock, /trustedTriggerServerEvent = function\(\) return nil end/);
 assert.doesNotMatch(
   directEventBridgeBlock,
   /Fall back to the scheduler wrapper|trustedTriggerServerEvent = nativeSnapshot\.TriggerServerEvent[\s\S]*else\s*\n\s*trustedTriggerServerEvent = nativeSnapshot\.TriggerServerEvent/,
 );
+
+// Cfx's scheduler-level TriggerEvent reads TriggerEventInternal from its live environment. Once
+// Wails seals that public slot, the high-level function becomes a black hole. Prove that the fixed
+// private emitter still reaches the raw bridge and cannot change its event name or payload shape.
+const installedRuntimeEmitterVm = lauxlib.luaL_newstate();
+lualib.luaL_openlibs(installedRuntimeEmitterVm);
+const installedRuntimeEmitterVector = `
+  local delivered = 0
+  local deliveredName = nil
+  local deliveredLength = nil
+
+  local function msgpack_pack_args(...)
+    local count = select('#', ...)
+    return { len = function() return count end }
+  end
+
+  local function rawTriggerEventInternal(eventName, payload, payloadLength)
+    delivered = delivered + 1
+    deliveredName = eventName
+    deliveredLength = payloadLength
+  end
+
+  TriggerEventInternal = rawTriggerEventInternal
+  local function schedulerTriggerEvent(eventName, ...)
+    local payload = msgpack_pack_args(...)
+    return TriggerEventInternal(eventName, payload, payload:len())
+  end
+
+  local trustedTriggerEventInternal = TriggerEventInternal
+  local function signalInstalledRuntimeReady(...)
+    local payload = msgpack_pack_args()
+    return trustedTriggerEventInternal(
+      '__cfx_internal:wails:installed-runtime-ready',
+      payload,
+      payload:len()
+    )
+  end
+
+  TriggerEventInternal = function() return nil end
+  schedulerTriggerEvent('__cfx_internal:wails:installed-runtime-ready')
+  pcall(signalInstalledRuntimeReady, 'forged:event', 'forged-payload')
+
+  return delivered, deliveredName, deliveredLength
+`;
+assert.equal(
+  lauxlib.luaL_loadstring(installedRuntimeEmitterVm, to_luastring(installedRuntimeEmitterVector)),
+  lua.LUA_OK,
+  "installed-runtime fixed emitter vector must compile",
+);
+assert.equal(
+  lua.lua_pcall(installedRuntimeEmitterVm, 0, 3, 0),
+  lua.LUA_OK,
+  "installed-runtime fixed emitter vector must run",
+);
+assert.equal(lua.lua_tointeger(installedRuntimeEmitterVm, -3), 1);
+assert.equal(
+  to_jsstring(lua.lua_tostring(installedRuntimeEmitterVm, -2)),
+  "__cfx_internal:wails:installed-runtime-ready",
+);
+assert.equal(lua.lua_tointeger(installedRuntimeEmitterVm, -1), 0);
+lua.lua_close(installedRuntimeEmitterVm);
+
 assert.match(client, /rejectNativeExecBootstrap\('missing-direct-event-bridge'\)/);
 assert.match(client, /rejectNativeExecBootstrap\('missing-direct-nui-bridge'\)/);
 // Event registration is implemented by Lua scheduler closures and therefore cannot use the
@@ -2412,6 +2551,61 @@ assert.equal(lua.lua_toboolean(nativeExecTailcallVm, -3), false);
 assert.equal(to_jsstring(lua.lua_tostring(nativeExecTailcallVm, -2)), "togglePickupForPlayer");
 assert.equal(to_jsstring(lua.lua_tostring(nativeExecTailcallVm, -1)), "upvalue");
 lua.lua_close(nativeExecTailcallVm);
+
+// Regression (2026-08-20, confirmed clean-client false reconnect): handing a protected native
+// straight to pcall makes pcall's [C] frame its immediate caller. A non-tailcalling Lua helper
+// preserves the real source and line which native-exec requires. Exercise Lua's actual debug
+// metadata so a future refactor cannot turn another internal protected call into the same shape.
+const nativeExecDirectPcallVm = lauxlib.luaL_newstate();
+lualib.luaL_openlibs(nativeExecDirectPcallVm);
+const nativeExecDirectPcallVector = `
+  local directSource, directLine, directTail
+  local helperSource, helperLine, helperTail
+
+  local function protectedTriggerEvent(mode)
+    local wrapperFrame = debug.getinfo(1, 't')
+    local directCaller = debug.getinfo(2, 'Sl')
+    if mode == 'direct' then
+      directSource, directLine, directTail =
+        directCaller.short_src, directCaller.currentline, wrapperFrame.istailcall
+    else
+      helperSource, helperLine, helperTail =
+        directCaller.short_src, directCaller.currentline, wrapperFrame.istailcall
+    end
+  end
+
+  pcall(protectedTriggerEvent, 'direct')
+
+  local function signalInstalledRuntimeReady()
+    protectedTriggerEvent('helper')
+  end
+  pcall(signalInstalledRuntimeReady)
+
+  return directSource, directLine, directTail,
+    helperSource, helperLine, helperTail
+`;
+assert.equal(
+  lauxlib.luaL_loadstring(nativeExecDirectPcallVm, to_luastring(nativeExecDirectPcallVector)),
+  lua.LUA_OK,
+  "native-exec direct-pcall source vector must compile",
+);
+assert.equal(
+  lua.lua_pcall(nativeExecDirectPcallVm, 0, 6, 0),
+  lua.LUA_OK,
+  "native-exec direct-pcall source vector must run",
+);
+assert.match(
+  to_jsstring(lua.lua_tostring(nativeExecDirectPcallVm, -6)),
+  /^\[(?:C|JS)\]$/,
+  "Fengari exposes its host pcall frame as [JS], while FiveM's native Lua runtime exposes [C]",
+);
+assert.ok(lua.lua_tointeger(nativeExecDirectPcallVm, -5) <= 0);
+assert.equal(lua.lua_toboolean(nativeExecDirectPcallVm, -4), false);
+assert.doesNotMatch(to_jsstring(lua.lua_tostring(nativeExecDirectPcallVm, -3)), /^\[(?:C|JS)\]$/);
+assert.ok(lua.lua_tointeger(nativeExecDirectPcallVm, -2) > 0);
+assert.equal(lua.lua_toboolean(nativeExecDirectPcallVm, -1), false);
+lua.lua_close(nativeExecDirectPcallVm);
+
 assert.match(protectNativeBlock, /if name == 'SetStateBagValue' then/);
 assert.match(protectNativeBlock, /protectedStateBagKeys\[key\]/);
 assert.match(protectNativeBlock, /reportTamper\('state-bag-token-write', key\)/);
@@ -5774,6 +5968,46 @@ assert.doesNotMatch(
 // cannot travel through legacy native() or a direct pcall because native-exec would see pcall's
 // source-less C frame. Keep every legitimate action in a named lexical helper with a literal,
 // attributable native callsite, and guard those helper locals against replacement.
+const installedRuntimeReadyClientBlock = blockBetween(
+  client,
+  "-- `GetResourceState('Wails') == 'started'` can become visible",
+  "internalAddEventHandler('onClientResourceStop'",
+);
+assert.ok(
+  protectedExecNames.includes("TriggerEvent"),
+  "TriggerEvent must remain protected; the false-positive fix may only narrow the private ready signal",
+);
+assert.match(
+  installedRuntimeReadyClientBlock,
+  /local signalInstalledRuntimeReady = Trusted\.SignalInstalledRuntimeReady/,
+  "the installed-runtime handshake must capture the fixed private emitter",
+);
+assert.doesNotMatch(
+  installedRuntimeReadyClientBlock,
+  /nativeSnapshot\.TriggerEvent|protectedDynamicFunctions\.TriggerEventInternal/,
+  "the installed-runtime handshake must not return to a protected high-level or public raw event slot",
+);
+assert.equal(
+  [...installedRuntimeReadyClientBlock.matchAll(/Trusted\.pcall\(signalInstalledRuntimeReady\)/g)].length,
+  1,
+  "the late probe reply must use the attributable readiness helper inside its leased callback",
+);
+assert.match(
+  installedRuntimeReadyClientBlock,
+  /threadRuntime\.create\(signalInstalledRuntimeReady\)/,
+  "the initial readiness broadcast must run inside Wails' privately leased scheduler",
+);
+assert.ok(
+  client.indexOf("threadRuntime.create(signalInstalledRuntimeReady)")
+    < client.lastIndexOf("Trusted.lockPublicThreadCreation()"),
+  "the leased readiness worker must be scheduled before Wails seals new thread creation",
+);
+assert.doesNotMatch(
+  installedRuntimeReadyClientBlock,
+  /Trusted\.pcall\(\s*nativeSnapshot\.TriggerEvent/,
+  "protected TriggerEvent must never be passed directly to pcall",
+);
+
 const legacyProtectedActions = blockBetween(
   client,
   "local function togglePickupForPlayer",
@@ -5837,6 +6071,16 @@ assert.match(client, /textureBaselineAuthority = trustedLegacyLocalGuard\.textur
 // the native-exec set must retain an attributable Lua callsite. Keep this generic so adding another
 // protected native cannot silently reintroduce the same clean-client false positive.
 for (const nativeName of protectedExecNames) {
+  assert.doesNotMatch(
+    client,
+    new RegExp(`Trusted\\.pcall\\(\\s*nativeSnapshot\\.${nativeName}\\b`),
+    `${nativeName} must not be passed directly from nativeSnapshot to Trusted.pcall`,
+  );
+  assert.doesNotMatch(
+    client,
+    new RegExp(`Trusted\\.pcall\\(\\s*privatePinnedNative\\('${nativeName}'\\)`),
+    `${nativeName} must not be passed directly from privatePinnedNative to Trusted.pcall`,
+  );
   assert.doesNotMatch(
     legacyClientDetectionSuite,
     new RegExp(`native\\(\\s*'${nativeName}'`),
