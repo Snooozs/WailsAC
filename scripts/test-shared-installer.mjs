@@ -108,12 +108,25 @@ const hardIgnoredResourcesBlock = sharedJs.slice(
   sharedJs.indexOf("const HARD_IGNORED_RESOURCES"),
   sharedJs.indexOf("const AUTO_CLIENTLOADER_IGNORED_RESOURCES"),
 );
-for (const criticalResource of [
-  "monitor", "mapmanager", "spawnmanager", "basic-gamemode", "fivem", "hardcap", "sessionmanager",
+assert.ok(hardIgnoredResourcesBlock.includes('"monitor"'),
+  "txAdmin monitor must remain outside both Wails installer hooks");
+for (const whitelistResource of [
+  "mapmanager", "spawnmanager", "basic-gamemode", "fivem", "hardcap", "sessionmanager",
   "chat", "baseevents", "rconlog", "runcode",
 ]) {
-  assert.ok(hardIgnoredResourcesBlock.includes(`"${criticalResource}"`),
-    `${criticalResource} must remain outside both Wails installer hooks`);
+  assert.ok(!hardIgnoredResourcesBlock.includes(`"${whitelistResource}"`),
+    `${whitelistResource} must retain shared whitelist instrumentation`);
+}
+const autoClientLoaderIgnoredResourcesBlock = sharedJs.slice(
+  sharedJs.indexOf("const AUTO_CLIENTLOADER_IGNORED_RESOURCES"),
+  sharedJs.indexOf("const MAX_INSTALLER_INPUT_BYTES"),
+);
+for (const nativeOrderResource of [
+  "mapmanager", "spawnmanager", "basic-gamemode", "fivem", "hardcap", "sessionmanager",
+  "chat", "baseevents", "rconlog", "runcode", "es_extended",
+]) {
+  assert.ok(autoClientLoaderIgnoredResourcesBlock.includes(`"${nativeOrderResource}"`),
+    `${nativeOrderResource} must retain its native client-script order`);
 }
 assert.match(sharedLua, /local function isCfxLocalExportEvent/);
 assert.match(sharedJs, /function isCfxLocalExportEvent/);
@@ -437,6 +450,8 @@ assert.deepEqual(autoBootstrapResults, [1, 1, 0, 0, 1, 0, 0, 0]);
 
 const luaManifestBootstrapResults = runLuaVector(`
   local callbacks, ignoreCalls, callbackCalls = {}, 0, 0
+  local bootstrapLocalCalls, bridgeRequests = 0, 0
+  local sent = {}
   local wailsState = 'starting'
   source = 0
   function IsDuplicityVersion() return false end
@@ -452,24 +467,78 @@ const luaManifestBootstrapResults = runLuaVector(`
     return #callbacks[eventName]
   end
   function RegisterNetEvent() return true end
+  function TriggerEvent(eventName, ...)
+    for _, callback in ipairs(callbacks[eventName] or {}) do callback(...) end
+  end
+  function TriggerServerEvent(eventName)
+    sent[#sent + 1] = eventName
+  end
+  function TriggerLatentServerEvent(eventName)
+    sent[#sent + 1] = eventName
+  end
   exports = { Wails = {} }
   function exports.Wails:IsInstalledEventIgnored(eventName)
     ignoreCalls = ignoreCalls + 1
     return eventName == 'policy:ignored'
   end
+  function exports.Wails:RegisterInstalledEventBridge()
+    bridgeRequests = bridgeRequests + 1
+    return function() return true end
+  end
   ${sharedLua}
   RegisterNetEvent('policy:ignored', function() callbackCalls = callbackCalls + 1 end)
+  RegisterNetEvent('framework:bootstrap-net', function()
+    bootstrapLocalCalls = bootstrapLocalCalls + 1
+  end)
+  TriggerEvent('framework:bootstrap-net')
+  TriggerServerEvent('framework:bootstrap-outgoing')
+  TriggerServerEvent('esx:triggerServerCallback', 7)
+  TriggerServerEvent(string.rep('x', 161))
+  TriggerLatentServerEvent('framework:bootstrap-latent', 25000, 7)
   local callsDuringManifestInitialization = ignoreCalls
   wailsState = 'started'
   for _, callback in ipairs(callbacks['onClientResourceStart'] or {}) do callback('Wails') end
   for _, callback in ipairs(callbacks['policy:ignored'] or {}) do callback() end
+  TriggerEvent('framework:bootstrap-net')
+  TriggerServerEvent('framework:protected-outgoing')
   local callsAfterWailsStarted = ignoreCalls
   for _, callback in ipairs(callbacks['onClientResourceStop'] or {}) do callback('Wails') end
+  TriggerEvent('framework:bootstrap-net')
+  TriggerServerEvent('framework:after-stop-outgoing')
   RegisterNetEvent('policy:after-stop', function() end)
-  return callsDuringManifestInitialization, callsAfterWailsStarted, callbackCalls, ignoreCalls
-`, 4);
-assert.deepEqual(luaManifestBootstrapResults, [0, 1, 1, 1],
-  "Lua registration must stay synchronous before Wails starts and re-enable configured ignores afterwards");
+  wailsState = 'started'
+  for _, callback in ipairs(callbacks['onClientResourceStart'] or {}) do callback('Wails') end
+  TriggerEvent('framework:bootstrap-net')
+  TriggerServerEvent('framework:after-restart-outgoing')
+  return callsDuringManifestInitialization, callsAfterWailsStarted, callbackCalls, ignoreCalls,
+    bootstrapLocalCalls, #sent, sent[1], sent[2], #sent[3], sent[4], bridgeRequests
+`, 11);
+assert.deepEqual(luaManifestBootstrapResults, [
+  0, 3, 1, 5, 1, 4,
+  "framework:bootstrap-outgoing", "esx:triggerServerCallback", 161,
+  "framework:bootstrap-latent", 0,
+], "Lua must be native only during first bootstrap, then stay fail-closed across a Wails restart");
+
+const luaLateResourceStartResults = runLuaVector(`
+  local sent, bridgeRequests = 0, 0
+  source = 0
+  function IsDuplicityVersion() return false end
+  function GetCurrentResourceName() return 'late_resource' end
+  function GetInvokingResource() return 'executor_resource' end
+  function GetResourceState(resourceName) return resourceName == 'Wails' and 'started' or 'starting' end
+  function AddEventHandler() return 1 end
+  function TriggerServerEvent() sent = sent + 1 end
+  exports = { Wails = {} }
+  function exports.Wails:RegisterInstalledEventBridge()
+    bridgeRequests = bridgeRequests + 1
+    return function() return true end
+  end
+  ${sharedLua}
+  TriggerServerEvent('framework:late-start')
+  return sent, bridgeRequests
+`, 2);
+assert.deepEqual(luaLateResourceStartResults, [0, 0],
+  "a late Lua resource must enter strict mode before its first top-level call when Wails already runs");
 
 const luaNuiBootstrapResults = runLuaVector(`
   local registered, targetCalls, earlyReplies, laterReplies = {}, 0, 0, 0
@@ -525,7 +594,7 @@ const luaClientGateResults = runLuaVector(`
   function GetCurrentResourceName() return 'managed_resource' end
   function GetInvokingResource() return invokingResource end
   function GetResourceMetadata(resource, key)
-    return resource == 'cross_resource' and key == 'wails_shared_integration' and '2' or nil
+    return resource == 'cross_resource' and key == 'wails_shared_integration' and '4' or nil
   end
   function AddEventHandler(eventName, callback)
     callbacks[eventName] = callbacks[eventName] or {}
@@ -1323,6 +1392,9 @@ for (const [action, nativeNames] of Object.entries(legacyActionMappings)) {
 const jsManifestCallbacks = new Map();
 let jsManifestIgnoreCalls = 0;
 let jsManifestCallbackCalls = 0;
+let jsManifestBootstrapLocalCalls = 0;
+let jsManifestBridgeRequests = 0;
+const jsManifestSent = [];
 let jsManifestWailsState = "starting";
 const jsManifestRuntime = {
   Date,
@@ -1340,11 +1412,21 @@ const jsManifestRuntime = {
     jsManifestCallbacks.set(eventName, callbacks);
   },
   RegisterNetEvent: () => true,
+  emit(eventName, ...args) {
+    for (const callback of jsManifestCallbacks.get(eventName) || []) callback(...args);
+  },
+  emitNet(eventName) { jsManifestSent.push(eventName); },
+  TriggerServerEvent(eventName) { jsManifestSent.push(eventName); },
+  TriggerLatentServerEvent(eventName) { jsManifestSent.push(eventName); },
   exports: {
     Wails: {
       IsInstalledEventIgnored(eventName) {
         jsManifestIgnoreCalls += 1;
         return eventName === "policy:ignored";
+      },
+      RegisterInstalledEventBridge() {
+        jsManifestBridgeRequests += 1;
+        return () => true;
       },
     },
   },
@@ -1353,18 +1435,82 @@ const jsManifestRuntime = {
 jsManifestRuntime.globalThis = jsManifestRuntime;
 vm.runInNewContext(sharedJs, jsManifestRuntime, { filename: sharedJsPath, timeout: 5000 });
 jsManifestRuntime.RegisterNetEvent("policy:ignored", () => { jsManifestCallbackCalls += 1; });
+jsManifestRuntime.RegisterNetEvent("framework:bootstrap-net", () => {
+  jsManifestBootstrapLocalCalls += 1;
+});
+jsManifestRuntime.emit("framework:bootstrap-net");
+jsManifestRuntime.emitNet("framework:bootstrap-outgoing");
+jsManifestRuntime.TriggerServerEvent("esx:triggerServerCallback", 7);
+jsManifestRuntime.emitNet("x".repeat(161));
+jsManifestRuntime.TriggerLatentServerEvent("framework:bootstrap-latent", 25_000, 7);
 assert.equal(jsManifestIgnoreCalls, 0,
   "JS registration must not resolve a Wails export during manifest initialization");
 jsManifestWailsState = "started";
 for (const callback of jsManifestCallbacks.get("onClientResourceStart") || []) callback("Wails");
 for (const callback of jsManifestCallbacks.get("policy:ignored") || []) callback();
-assert.equal(jsManifestIgnoreCalls, 1);
+jsManifestRuntime.emit("framework:bootstrap-net");
+jsManifestRuntime.emitNet("framework:protected-outgoing");
+assert.equal(jsManifestIgnoreCalls, 3);
 assert.equal(jsManifestCallbackCalls, 1,
   "a configured ignored JS event registered before Wails starts must remain compatible afterwards");
+assert.equal(jsManifestBootstrapLocalCalls, 1,
+  "a JS net-safe local bootstrap event must pass only while Wails is not started");
+assert.deepEqual(jsManifestSent, [
+  "framework:bootstrap-outgoing",
+  "esx:triggerServerCallback",
+  "x".repeat(161),
+  "framework:bootstrap-latent",
+], "all JS server-event aliases must stay native before Wails and close after bridge startup");
+assert.equal(jsManifestBridgeRequests, 0,
+  "an unattributed post-start JS call must fail before probing the protected bridge");
 for (const callback of jsManifestCallbacks.get("onClientResourceStop") || []) callback("Wails");
+jsManifestRuntime.emit("framework:bootstrap-net");
+jsManifestRuntime.emitNet("framework:after-stop-outgoing");
 jsManifestRuntime.RegisterNetEvent("policy:after-stop", () => undefined);
-assert.equal(jsManifestIgnoreCalls, 1,
+assert.equal(jsManifestIgnoreCalls, 3,
   "a Wails restart must close synchronous export probes until the provider starts again");
+assert.equal(jsManifestBootstrapLocalCalls, 1,
+  "a Wails stop after protected startup must fail closed instead of reopening local events");
+assert.deepEqual(jsManifestSent, [
+  "framework:bootstrap-outgoing",
+  "esx:triggerServerCallback",
+  "x".repeat(161),
+  "framework:bootstrap-latent",
+], "a Wails stop after protected startup must not reopen server-event authorization");
+assert.equal(jsManifestBridgeRequests, 0,
+  "the stopped-provider path must not call or reacquire a cached JS bridge");
+jsManifestWailsState = "started";
+for (const callback of jsManifestCallbacks.get("onClientResourceStart") || []) callback("Wails");
+jsManifestRuntime.emit("framework:bootstrap-net");
+jsManifestRuntime.emitNet("framework:after-restart-outgoing");
+assert.equal(jsManifestBootstrapLocalCalls, 1,
+  "a restarted Wails provider must return directly to strict JS local-event authorization");
+assert.equal(jsManifestSent.length, 4,
+  "a restarted Wails provider must return directly to strict JS server-event authorization");
+
+let jsLateResourceSent = 0;
+let jsLateResourceBridgeRequests = 0;
+const jsLateResourceRuntime = {
+  Date,
+  Error,
+  Map,
+  IsDuplicityVersion: () => false,
+  GetCurrentResourceName: () => "late_resource",
+  GetInvokingResource: () => "executor_resource",
+  GetResourceState: (resourceName) => resourceName === "Wails" ? "started" : "starting",
+  AddEventHandler: () => 1,
+  emitNet: () => { jsLateResourceSent += 1; },
+  exports: { Wails: { RegisterInstalledEventBridge() {
+    jsLateResourceBridgeRequests += 1;
+    return () => true;
+  } } },
+  source: 0,
+};
+jsLateResourceRuntime.globalThis = jsLateResourceRuntime;
+vm.runInNewContext(sharedJs, jsLateResourceRuntime, { filename: sharedJsPath, timeout: 5000 });
+jsLateResourceRuntime.emitNet("framework:late-start");
+assert.deepEqual([jsLateResourceSent, jsLateResourceBridgeRequests], [0, 0],
+  "a late JS resource must enter strict mode before its first top-level call when Wails already runs");
 
 const observations = [];
 let fixedVehicle = null;
@@ -1484,7 +1630,7 @@ const clientEventRuntime = {
   GetInvokingResource: () => clientInvokingResource,
   GetNumResourceMetadata: (_resource, key) => key === "client_script" ? 2 : 0,
   GetResourceMetadata(resource, key, index) {
-    if (resource === "cross_resource" && key === "wails_shared_integration") return "2";
+    if (resource === "cross_resource" && key === "wails_shared_integration") return "4";
     if (key === "client_script" && index === 0) return "@es_extended/imports.js";
     if (key === "client_script" && index === 1) return "@ox_lib/**/*.js";
     return null;
@@ -2417,7 +2563,7 @@ try {
     { name: "randale:player:requestLoad", runtime: "lua", file: "server.lua", line: 1 },
   ]);
   const mixedManifest = fs.readFileSync(path.join(mixedPath, "fxmanifest.lua"), "utf8");
-  assert.match(mixedManifest, /wails_shared_integration '2'/);
+  assert.match(mixedManifest, /wails_shared_integration '4'/);
   assert.match(mixedManifest, /client_script '@Wails\/stuff\/shared\/shared\.lua'/);
   assert.match(mixedManifest, /server_script '@Wails\/stuff\/shared\/shared\.js'/);
   assert.doesNotMatch(mixedManifest, /server_script '@Wails\/stuff\/shared\/shared\.lua'/);
@@ -2514,7 +2660,7 @@ try {
   for (let resourceIndex = 1; resourceIndex <= 3; resourceIndex += 1) {
     assert.match(
       fs.readFileSync(path.join(boundedCoverageRoot, `bounded_${resourceIndex}`, "fxmanifest.lua"), "utf8"),
-      /wails_shared_integration '2'/,
+      /wails_shared_integration '4'/,
     );
   }
   const overBudgetCoverage = boundedResult.coverage.resources.find((entry) => entry.name === "bounded_4");
@@ -2527,7 +2673,7 @@ try {
     "the reserved RPC catalog must not be starved by earlier generic event records");
   assert.match(
     fs.readFileSync(path.join(boundedCoverageRoot, "bounded_4", "fxmanifest.lua"), "utf8"),
-    /wails_shared_integration '2'/,
+    /wails_shared_integration '4'/,
     "a resource outside the exact callsite budget must retain its runtime bridge",
   );
   assert.equal(
@@ -2580,7 +2726,12 @@ try {
   const driftPath = path.join(autoLoaderFixtureRoot, "drift");
   const monitorPath = path.join(autoLoaderFixtureRoot, "monitor");
   const spawnmanagerPath = path.join(autoLoaderFixtureRoot, "spawnmanager");
-  for (const resourcePath of [genericPath, corePath, foreignPath, driftPath, monitorPath, spawnmanagerPath]) {
+  const conditionalPath = path.join(autoLoaderFixtureRoot, "conditional");
+  const stateJsPath = path.join(autoLoaderFixtureRoot, "state-js");
+  for (const resourcePath of [
+    genericPath, corePath, foreignPath, driftPath, monitorPath, spawnmanagerPath,
+    conditionalPath, stateJsPath,
+  ]) {
     fs.mkdirSync(resourcePath, { recursive: true });
   }
 
@@ -2640,6 +2791,42 @@ try {
     "",
   ].join("\n"));
 
+  fs.writeFileSync(path.join(conditionalPath, "client.js"), "console.log('inactive');\n");
+  fs.writeFileSync(path.join(conditionalPath, "server.lua"), "print('server')\n");
+  fs.writeFileSync(path.join(conditionalPath, "fxmanifest.lua"), [
+    "fx_version 'cerulean'",
+    "if false then",
+    "    client_script 'client.js'",
+    "end",
+    "server_script 'server.lua'",
+    "",
+  ].join("\n"));
+
+  fs.writeFileSync(path.join(stateJsPath, "client.lua"), "print('client')\n");
+  fs.writeFileSync(path.join(stateJsPath, "loader.lua"), "print('loader')\n");
+  fs.writeFileSync(path.join(stateJsPath, "loader.js"), "console.log('loader');\n");
+  const stateJsOriginal = [
+    "fx_version 'cerulean'",
+    "shared_script 'loader.lua'",
+    "shared_script 'loader.js'",
+    "clientloader 'client.lua'",
+    "",
+  ].join("\n");
+  const stateJsPreviouslyInstalled = [
+    "-- Wails shared integration (managed)",
+    "wails_shared_integration '3'",
+    "client_script '@Wails/stuff/shared/shared.lua'",
+    "-- /Wails shared integration",
+    "-- Wails auto clientloader (managed)",
+    "wails_auto_clientloader '1'",
+    "shared_script '@Wails/stuff/clientloader/clientloader.lua'",
+    "clientloader 'client.lua'",
+    "-- /Wails auto clientloader",
+    "fx_version 'cerulean'",
+    "",
+  ].join("\n");
+  fs.writeFileSync(path.join(stateJsPath, "fxmanifest.lua"), stateJsPreviouslyInstalled);
+
   fs.writeFileSync(path.join(monitorPath, "client.lua"), "print('monitor')\n");
   const monitorOriginal = [
     "fx_version 'cerulean'",
@@ -2663,6 +2850,14 @@ try {
   ].join("\n");
   fs.writeFileSync(path.join(monitorPath, "fxmanifest.lua"), monitorPreviouslyInstalled);
   const sha256 = (value) => crypto.createHash("sha256").update(value, "utf8").digest("hex");
+  fs.writeFileSync(path.join(stateJsPath, ".wails-clientloader-state.json"), JSON.stringify({
+    version: 1,
+    manifest: "fxmanifest.lua",
+    originalBase64: Buffer.from(stateJsOriginal, "utf8").toString("base64"),
+    originalSha256: sha256(stateJsOriginal),
+    installedSha256: sha256(stateJsPreviouslyInstalled),
+    previousSha256: sha256(stateJsOriginal),
+  }));
   fs.writeFileSync(path.join(monitorPath, ".wails-clientloader-state.json"), JSON.stringify({
     version: 1,
     manifest: "fxmanifest.lua",
@@ -2723,6 +2918,25 @@ try {
     scripts: { client: ["client.lua"], server: [], shared: [] },
     clientloader: { entries: [] },
   };
+  const conditionalResource = {
+    name: "conditional", path: conditionalPath, manifest: "fxmanifest.lua",
+    hasLua: true, hasJs: false, ignore: false,
+    scripts: { client: [], server: ["server.lua"], shared: [] },
+    clientloader: { entries: [] },
+  };
+  const stateJsResource = {
+    name: "state-js", path: stateJsPath, manifest: "fxmanifest.lua",
+    hasLua: true, hasJs: false, ignore: false,
+    scripts: {
+      client: ["client.lua"],
+      server: [],
+      shared: [
+        "@Wails/stuff/shared/shared.lua",
+        "@Wails/stuff/clientloader/clientloader.lua",
+      ],
+    },
+    clientloader: { entries: ["client.lua"] },
+  };
   const monitorResource = {
     name: "monitor", path: monitorPath, manifest: "fxmanifest.lua", hasLua: true, hasJs: false, ignore: false,
     scripts: { client: ["client.lua"], server: [], shared: [] },
@@ -2733,6 +2947,36 @@ try {
     scripts: { client: ["spawnmanager.lua"], server: [], shared: [] },
     clientloader: { entries: [] },
   };
+
+  const conditionalInstall = runInstaller([conditionalResource], [], "install", false);
+  assert.deepEqual(conditionalInstall.errors, []);
+  const conditionalCoverage = conditionalInstall.coverage.resources[0];
+  assert.equal(conditionalCoverage.clientJs, false,
+    "inactive manifest branches must not create a client JS whitelist lane");
+  assert.equal(conditionalCoverage.serverLua, true);
+  assert.equal(conditionalCoverage.js, false);
+  const conditionalManifest = fs.readFileSync(path.join(conditionalPath, "fxmanifest.lua"), "utf8");
+  assert.doesNotMatch(conditionalManifest, /client_script '@Wails\/stuff\/shared\/shared\.js'/);
+  assert.match(conditionalManifest, /server_script '@Wails\/stuff\/shared\/shared\.lua'/);
+
+  const stateJsRestore = runInstaller([stateJsResource], [], "install", true);
+  assert.deepEqual(stateJsRestore.errors, []);
+  assert.equal(stateJsRestore.clientLoader.restored, 1);
+  const stateJsCoverage = stateJsRestore.coverage.resources[0];
+  assert.deepEqual({
+    lua: stateJsCoverage.lua,
+    js: stateJsCoverage.js,
+    clientLua: stateJsCoverage.clientLua,
+    clientJs: stateJsCoverage.clientJs,
+    serverLua: stateJsCoverage.serverLua,
+    serverJs: stateJsCoverage.serverJs,
+  }, {
+    lua: true, js: true, clientLua: true, clientJs: true, serverLua: true, serverJs: true,
+  }, "a verified loader-state restore must publish every base-manifest runtime lane consistently");
+  const stateJsRestoredManifest = fs.readFileSync(path.join(stateJsPath, "fxmanifest.lua"), "utf8");
+  assert.match(stateJsRestoredManifest, /client_script '@Wails\/stuff\/shared\/shared\.js'/);
+  assert.match(stateJsRestoredManifest, /server_script '@Wails\/stuff\/shared\/shared\.js'/);
+  assert.ok(!fs.existsSync(path.join(stateJsPath, ".wails-clientloader-state.json")));
 
   const monitorRestore = runInstaller([monitorResource], [], "install", true);
   assert.deepEqual(monitorRestore.errors, []);
@@ -2755,12 +2999,14 @@ try {
   assert.deepEqual(spawnmanagerRestore.errors, []);
   assert.equal(spawnmanagerRestore.clientLoader.restored, 1);
   assert.equal(spawnmanagerRestore.clientLoader.installed, 0);
-  assert.equal(spawnmanagerRestore.removed, 1);
-  assert.equal(spawnmanagerRestore.coverage.resources[0]?.status, "ignored");
+  assert.equal(spawnmanagerRestore.updated, 1);
+  assert.equal(spawnmanagerRestore.coverage.resources[0]?.status, "instrumented");
   const spawnmanagerRestoredManifest = fs.readFileSync(path.join(spawnmanagerPath, "fxmanifest.lua"), "utf8");
-  assert.equal(spawnmanagerRestoredManifest, spawnmanagerOriginal,
-    "spawnmanager must be restored byte-for-byte so it can close the FiveM loading screen");
-  assert.doesNotMatch(spawnmanagerRestoredManifest, /wails_|@Wails\/stuff\/(?:shared|clientloader)/);
+  assert.match(spawnmanagerRestoredManifest, /wails_shared_integration '4'/);
+  assert.match(spawnmanagerRestoredManifest, /client_script '@Wails\/stuff\/shared\/shared\.lua'/);
+  assert.match(spawnmanagerRestoredManifest, /client_script 'spawnmanager\.lua'/);
+  assert.doesNotMatch(spawnmanagerRestoredManifest, /wails_auto_clientloader|@Wails\/stuff\/clientloader/,
+    "spawnmanager must keep native script ownership while retaining shared whitelist coverage");
   assert.ok(!fs.existsSync(path.join(spawnmanagerPath, ".wails-clientloader-state.json")),
     "the obsolete spawnmanager loader state must be removed after restoring its Cfx script");
 
@@ -2774,9 +3020,13 @@ try {
       name: bootstrapResourceName,
     }], [], "install", true);
     assert.deepEqual(bootstrapResult.errors, []);
-    assert.equal(bootstrapResult.coverage.resources[0]?.status, "ignored");
-    assert.equal(fs.readFileSync(path.join(spawnmanagerPath, "fxmanifest.lua"), "utf8"), spawnmanagerOriginal,
-      `${bootstrapResourceName} must remain outside all Wails installer hooks`);
+    assert.equal(bootstrapResult.coverage.resources[0]?.status, "instrumented");
+    const bootstrapManifest = fs.readFileSync(path.join(spawnmanagerPath, "fxmanifest.lua"), "utf8");
+    assert.match(bootstrapManifest, /wails_shared_integration '4'/,
+      `${bootstrapResourceName} must retain shared whitelist coverage`);
+    assert.match(bootstrapManifest, /client_script '@Wails\/stuff\/shared\/shared\.lua'/);
+    assert.doesNotMatch(bootstrapManifest, /wails_auto_clientloader|@Wails\/stuff\/clientloader/,
+      `${bootstrapResourceName} must retain native client-script ownership`);
   }
 
   const genericInstall = runInstaller([genericResource], [], "install", true);
@@ -2857,7 +3107,20 @@ try {
     installedSha256: sha256(legacyManagedCore),
     previousSha256: sha256(coreOriginal),
   }));
-  const coreUpgrade = runInstaller([coreResource], [], "install", true);
+  // The currently running VM still exposes the old Wails-managed metadata here: the original
+  // resource-owned shared loader exists only in the persisted base manifest until the full
+  // restart. The installer must derive that restored server lane now, not on a second boot.
+  const coreUpgrade = runInstaller([{
+    ...coreResource,
+    scripts: {
+      client: ["scripts/client/main.lua"],
+      server: [],
+      shared: [
+        "@Wails/stuff/shared/shared.lua",
+        "@Wails/stuff/clientloader/clientloader.lua",
+      ],
+    },
+  }], [], "install", true);
   assert.deepEqual(coreUpgrade.errors, []);
   assert.equal(coreUpgrade.clientLoader.restored, 1);
   assert.equal(coreUpgrade.clientLoader.skipped, 1);
@@ -2880,9 +3143,24 @@ try {
   assert.doesNotMatch(foreignManifest, /wails_auto_clientloader|@Wails\/stuff\/clientloader/);
   assert.match(foreignManifest, /@Wails\/stuff\/shared\/shared\.lua/);
 
+  const markerThreeDriftManifest = [
+    "-- Wails shared integration (managed)",
+    "wails_shared_integration '3'",
+    "client_script '@Wails/stuff/shared/shared.lua'",
+    "-- /Wails shared integration",
+    "fx_version 'cerulean'",
+    "client_script 'client.lua'",
+    "",
+  ].join("\n");
+  fs.writeFileSync(path.join(driftPath, "fxmanifest.lua"), markerThreeDriftManifest);
   const driftInstall = runInstaller([driftResource], [], "install", true);
   assert.deepEqual(driftInstall.errors, []);
+  assert.equal(driftInstall.updated, 1,
+    "marker 3 must be rewritten so every target VM loads the final bootstrap-passive runtime");
   const driftManifestPath = path.join(driftPath, "fxmanifest.lua");
+  const upgradedDriftManifest = fs.readFileSync(driftManifestPath, "utf8");
+  assert.match(upgradedDriftManifest, /wails_shared_integration '4'/);
+  assert.doesNotMatch(upgradedDriftManifest, /wails_shared_integration '3'/);
   fs.appendFileSync(driftManifestPath, "-- customer edit\n");
   const drifted = fs.readFileSync(driftManifestPath, "utf8");
   const driftResult = runInstaller([driftResource], [], "install", true);

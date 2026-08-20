@@ -1202,7 +1202,7 @@ function WailsSessionSecurityPrivate.isLiveInstalledHookResource(invokingResourc
     local stateOk, currentState = trustedPcall(GetResourceState, invokingResource)
     if not stateOk or currentState ~= 'started' and currentState ~= 'starting' then return false end
     local markerOk, marker = trustedPcall(GetResourceMetadata, invokingResource, 'wails_shared_integration', 0)
-    if not markerOk or marker ~= '2' then return false end
+    if not markerOk or marker ~= '4' then return false end
     return true
 end
 
@@ -5083,7 +5083,7 @@ function WailsSessionSecurityPrivate.sharedInstallerLiveMetadataMatches(expectEm
         local nameOk, name = trustedPcall(GetResourceByFindIndex, resourceIndex)
         if not nameOk or type(name) ~= 'string' or #name < 1 or #name > 128 then return false end
         local markerMatches, markerCount =
-            WailsSessionSecurityPrivate.sharedInstallerMetadataCount(name, 'wails_shared_integration', '2')
+            WailsSessionSecurityPrivate.sharedInstallerMetadataCount(name, 'wails_shared_integration', '4')
         local clientLua = WailsSessionSecurityPrivate.sharedInstallerMetadataCount(name, 'client_script', luaPath)
         local clientJs = WailsSessionSecurityPrivate.sharedInstallerMetadataCount(name, 'client_script', jsPath)
         local serverLua = WailsSessionSecurityPrivate.sharedInstallerMetadataCount(name, 'server_script', luaPath)

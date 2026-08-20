@@ -103,24 +103,37 @@ end
 -- not probe Wails exports until its own start event has completed. A later target-resource restart
 -- is covered by the current-resource branch; a Wails restart closes the route again immediately.
 local wailsRuntimeExportsReady = originalType(originalGetResourceState) ~= 'function'
+if not wailsRuntimeExportsReady then
+    local stateOk, state = originalPcall(originalGetResourceState, 'Wails')
+    wailsRuntimeExportsReady = stateOk and state == 'started'
+end
+local wailsRuntimeStartedOnce = wailsRuntimeExportsReady
 if originalType(originalAddEventHandler) == 'function' then
     local startEventName = isServer and 'onServerResourceStart' or 'onClientResourceStart'
     local stopEventName = isServer and 'onServerResourceStop' or 'onClientResourceStop'
     originalAddEventHandler(startEventName, function(startedResource)
         if startedResource == 'Wails' then
             wailsRuntimeExportsReady = true
+            wailsRuntimeStartedOnce = true
             return
         end
         if startedResource == currentResourceName
             and originalType(originalGetResourceState) == 'function'
         then
             local stateOk, state = originalPcall(originalGetResourceState, 'Wails')
-            if stateOk and state == 'started' then wailsRuntimeExportsReady = true end
+            if stateOk and state == 'started' then
+                wailsRuntimeExportsReady = true
+                wailsRuntimeStartedOnce = true
+            end
         end
     end)
     originalAddEventHandler(stopEventName, function(stoppedResource)
         if stoppedResource == 'Wails' then wailsRuntimeExportsReady = false end
     end)
+end
+
+local function wailsRuntimeBootstrapPending()
+    return not wailsRuntimeExportsReady and not wailsRuntimeStartedOnce
 end
 
 local function validEventName(eventName)
@@ -530,7 +543,8 @@ if isServer then
     end
     if type(originalGetConvar) == 'function' then
         GetConvar = function(varName, ...)
-            if not wailsRuntimeExportsReady then return originalGetConvar(varName, ...) end
+            if wailsRuntimeBootstrapPending() then return originalGetConvar(varName, ...) end
+            if not wailsRuntimeExportsReady then return '' end
             local blocked = false
             originalPcall(function()
                 blocked = exports.Wails:CheckInstalledConvarAccess(varName, 'lua') == true
@@ -541,9 +555,10 @@ if isServer then
     end
     if type(originalPerformHttpRequest) == 'function' then
         PerformHttpRequest = function(url, callback, method, data, headers, ...)
-            if not wailsRuntimeExportsReady then
+            if wailsRuntimeBootstrapPending() then
                 return originalPerformHttpRequest(url, callback, method, data, headers, ...)
             end
+            if not wailsRuntimeExportsReady then return nil end
             local blocked = false
             originalPcall(function()
                 blocked = exports.Wails:CheckInstalledHttpRequest(url) == true
@@ -763,12 +778,18 @@ else
             'wails_shared_integration',
             0
         )
-        return markerOk and marker == '2'
+        return markerOk and marker == '4'
     end
 
     local function guardedClientHandler(eventName, callback)
         if type(callback) ~= 'function' then return callback end
         return function(...)
+            -- A target resource can initialize before Wails in the client resource order. Until
+            -- the provider's own start event completes, this wrapper must stay transparent so
+            -- framework bootstrap traffic is not held behind an authorization bridge that does
+            -- not exist yet.
+            if wailsRuntimeBootstrapPending() then return callback(...) end
+            if not wailsRuntimeExportsReady then return nil end
             if clientNetworkEvents[eventName] == true
                 and not isIgnoredEvent(eventName)
                 and not authoritativeServerCallback()
@@ -805,6 +826,10 @@ else
 
     if type(originalTriggerEvent) == 'function' then
         TriggerEvent = function(eventName, ...)
+            if wailsRuntimeBootstrapPending() then
+                return originalTriggerEvent(eventName, ...)
+            end
+            if not wailsRuntimeExportsReady then return nil end
             if not validEventName(eventName) then return nil end
             if isCfxLocalExportEvent(eventName) or isIgnoredEvent(eventName) then
                 return originalTriggerEvent(eventName, ...)
@@ -830,8 +855,8 @@ else
     local lastInstalledEventAuthorizerProbeAt = nil
 
     local function acquireInstalledEventAuthorizer()
-        if type(installedEventAuthorizer) == 'function' then return installedEventAuthorizer end
         if not wailsRuntimeExportsReady then return nil end
+        if type(installedEventAuthorizer) == 'function' then return installedEventAuthorizer end
         -- Wails can be earlier in server.cfg yet still be loading its client export while a
         -- managed framework fires its first callback. Probe at most four times per second while
         -- that call continues over the server-owned bootstrap route.
@@ -861,8 +886,9 @@ else
         if rpcName == false then return false end
         if type(caller) ~= 'table' then return false end
         local authorizer = acquireInstalledEventAuthorizer()
-        -- Missing bridge/session state is the first phase of the join. The caller keeps its native
-        -- route until the server's authenticated ready witness closes that bootstrap phase.
+        -- Pre-Wails calls have already taken the native route in the outer wrapper. From this point
+        -- onward the caller is proven and may temporarily retain its route only while the live
+        -- provider finishes exposing its opaque bridge.
         if type(authorizer) ~= 'function' then return nil, 'pending' end
         local results = originalTablePack(originalPcall(authorizer, eventName, caller.file, caller.line, rpcName or ''))
         if results[1] ~= true then
@@ -918,6 +944,10 @@ else
 
     if type(originalTriggerServerEvent) == 'function' then
         TriggerServerEvent = function(eventName, ...)
+            if wailsRuntimeBootstrapPending() then
+                return originalTriggerServerEvent(eventName, ...)
+            end
+            if not wailsRuntimeExportsReady then return nil end
             if isIgnoredEvent(eventName) then return originalTriggerServerEvent(eventName, ...) end
             local caller = managedCallerInfo()
             local record = { eventName = eventName, caller = caller, args = originalTablePack(...), latent = false }
@@ -926,6 +956,10 @@ else
     end
     if type(originalTriggerLatentServerEvent) == 'function' then
         TriggerLatentServerEvent = function(eventName, bps, ...)
+            if wailsRuntimeBootstrapPending() then
+                return originalTriggerLatentServerEvent(eventName, bps, ...)
+            end
+            if not wailsRuntimeExportsReady then return nil end
             if isIgnoredEvent(eventName) then return originalTriggerLatentServerEvent(eventName, bps, ...) end
             local caller = managedCallerInfo()
             local record = { eventName = eventName, caller = caller, args = originalTablePack(...), bps = bps, latent = true }

@@ -3,7 +3,7 @@
 const INSTALLER_ARGUMENT = "--wails-install";
 const MANAGED_BLOCK_START = "-- Wails shared integration (managed)";
 const MANAGED_BLOCK_END = "-- /Wails shared integration";
-const INSTALL_MARKER = "2";
+const INSTALL_MARKER = "4";
 const SHARED_LUA_PATH = "@Wails/stuff/shared/shared.lua";
 const SHARED_JS_PATH = "@Wails/stuff/shared/shared.js";
 const CLIENTLOADER_BLOCK_START = "-- Wails auto clientloader (managed)";
@@ -12,15 +12,13 @@ const CLIENTLOADER_MARKER = "1";
 const CLIENTLOADER_PATH = "@Wails/stuff/clientloader/clientloader.lua";
 const CLIENTLOADER_STATE_FILE = ".wails-clientloader-state.json";
 const CLIENTLOADER_STATE_VERSION = 1;
-// These resources form Cfx's own join/spawn/session bootstrap. They must remain on their native
-// manifests and runtime globals: spawnmanager owns ShutdownLoadingScreen(), while mapmanager,
-// sessionmanager and the stock gamemodes drive the events that reach it. Prepending either shared
-// instrumentation or Auto Clientloader here can leave FiveM on "Awaiting scripts" even though every
-// ordinary gameplay resource started successfully. This exclusion is deliberately hard-coded
-// instead of relying on remotely supplied policy. Existing managed state is still processed below,
-// so another `wails install` restores manifests touched by an older Wails build.
-const HARD_IGNORED_RESOURCES = new Set([
-  "monitor",
+// txAdmin's monitor resource must remain byte-identical to the artifact copy. Every other eligible
+// resource keeps the shared whitelist hook, matching the working Randale installer. Cfx/ESX
+// bootstrap resources are excluded only from the separate Beta Clientloader below, so their native
+// script ownership/order stays intact without removing them from whitelist coverage.
+const HARD_IGNORED_RESOURCES = new Set(["monitor"]);
+const AUTO_CLIENTLOADER_IGNORED_RESOURCES = new Set([
+  ...HARD_IGNORED_RESOURCES,
   "mapmanager",
   "spawnmanager",
   "basic-gamemode",
@@ -31,6 +29,7 @@ const HARD_IGNORED_RESOURCES = new Set([
   "baseevents",
   "rconlog",
   "runcode",
+  "es_extended",
 ]);
 // ESX's import shim is executed by every addon before those addons use ESX.SecureNetEvent,
 // RegisterInput, RegisterClientCallback, PlayerData and UI. Moving es_extended's own client files
@@ -38,10 +37,6 @@ const HARD_IGNORED_RESOURCES = new Set([
 // already running, which cascades into runtime errors and an "Awaiting scripts" loop. Keep the
 // normal shared whitelist instrumentation in es_extended, but never take ownership of its native
 // client-script order through Auto Clientloader.
-const AUTO_CLIENTLOADER_IGNORED_RESOURCES = new Set([
-  ...HARD_IGNORED_RESOURCES,
-  "es_extended",
-]);
 const MAX_INSTALLER_INPUT_BYTES = 4 * 1024 * 1024;
 const MAX_COVERAGE_RESOURCES = 2048;
 const MAX_RESOURCE_SOURCE_FILES = 4096;
@@ -542,6 +537,37 @@ function scanStaticManifestDeclarations(source, names) {
   return { declarations, dynamic: false };
 }
 
+function resourceScriptsFromBaseManifest(resource, source) {
+  const scripts = { client: [], server: [], shared: [] };
+  let complete = true;
+  const seen = { client: new Set(), server: new Set(), shared: new Set() };
+  const add = (lane, value) => {
+    if (typeof value !== "string" || value.length < 1 || value.length > 1024) return;
+    if (value.replaceAll("\\", "/").toLowerCase().startsWith("@wails/stuff/")) return;
+    if (seen[lane].has(value)) return;
+    seen[lane].add(value);
+    scripts[lane].push(value);
+  };
+  const liveScripts = resource && resource.scripts && typeof resource.scripts === "object"
+    ? resource.scripts
+    : {};
+  for (const lane of ["client", "server", "shared"]) {
+    for (const value of Array.isArray(liveScripts[lane]) ? liveScripts[lane] : []) add(lane, value);
+  }
+  for (const [lane, names] of [
+    ["client", new Set(["client_script", "client_scripts"])],
+    ["server", new Set(["server_script", "server_scripts"])],
+    ["shared", new Set(["shared_script", "shared_scripts"])],
+  ]) {
+    const scan = scanStaticManifestDeclarations(source, names);
+    if (scan.dynamic) complete = false;
+    for (const declaration of scan.declarations) {
+      for (const value of declaration.values) add(lane, value);
+    }
+  }
+  return { resource: { ...resource, scripts }, complete };
+}
+
 function quoteManifestValue(value) {
   return `'${value.replaceAll("\\", "\\\\").replaceAll("'", "\\'")}'`;
 }
@@ -840,15 +866,25 @@ async function runInstaller(input) {
       const ignoredResource = HARD_IGNORED_RESOURCES.has(normalizedName)
         || resource.ignore === true
         || ignoredResources.has(normalizedName);
+      // Runtime metadata is authoritative for ordinary manifests because fxmanifest.lua is Lua and
+      // can contain inactive conditional declarations that a static parser cannot evaluate. The
+      // one exception is an Auto Clientloader restore: its running metadata describes Wails's
+      // transformed manifest while the verified persisted base restores target-owned lanes. Merge
+      // that byte-exact base only for this migration so it completes in one full restart.
+      const baseResourceResult = clientLoaderState
+        ? resourceScriptsFromBaseManifest(resource, baseManifest)
+        : { resource, complete: true };
+      const effectiveResource = baseResourceResult.resource;
       const scanResult = scanResourceSecurityInventory(
-        nodeFs, nodePath, nodeCrypto, resource, resourcePath, manifestPath, baseManifest,
+        nodeFs, nodePath, nodeCrypto, effectiveResource, resourcePath, manifestPath, baseManifest,
       );
       const { sourceFiles, ...scan } = scanResult;
       const runtimePlanResult = buildManagedRuntimePlan(
-        resource,
+        effectiveResource,
         sourceFiles,
         !uninstall && !ignoredResource,
       );
+      if (!baseResourceResult.complete) runtimePlanResult.complete = false;
       const desiredRuntimePlan = runtimePlanResult.plan;
       const wantsInstrumentation = managedRuntimePlanHasScripts(desiredRuntimePlan);
       // A known runtime lane can always receive the observation hook. Strict callsite enforcement
@@ -877,8 +913,10 @@ async function runInstaller(input) {
       pushCoverage({
         name,
         status,
-        lua: resource.hasLua === true,
-        js: resource.hasJs === true,
+        lua: resource.hasLua === true || status === "instrumented"
+          && (runtimePlan.clientLua || runtimePlan.serverLua),
+        js: resource.hasJs === true || status === "instrumented"
+          && (runtimePlan.clientJs || runtimePlan.serverJs),
         clientLua: status === "instrumented" && runtimePlan.clientLua,
         clientJs: status === "instrumented" && runtimePlan.clientJs,
         serverLua: status === "instrumented" && runtimePlan.serverLua,
@@ -1048,6 +1086,11 @@ function installRuntimeHooks() {
   // keep the client on "Awaiting scripts" forever. Track the native lifecycle with originals and
   // leave all startup calls on their native path until the Wails export provider is actually live.
   let wailsRuntimeExportsReady = typeof originalGetResourceState !== "function";
+  if (!wailsRuntimeExportsReady) {
+    try { wailsRuntimeExportsReady = originalGetResourceState("Wails") === "started"; }
+    catch (_) { wailsRuntimeExportsReady = false; }
+  }
+  let wailsRuntimeStartedOnce = wailsRuntimeExportsReady;
   const lifecycleRegistrar = typeof originalLifecycleAddEventHandler === "function"
     ? originalLifecycleAddEventHandler
     : originalLifecycleOn;
@@ -1057,17 +1100,25 @@ function installRuntimeHooks() {
     lifecycleRegistrar(startEventName, (startedResource) => {
       if (startedResource === "Wails") {
         wailsRuntimeExportsReady = true;
+        wailsRuntimeStartedOnce = true;
         return;
       }
       if (startedResource === currentResourceName && typeof originalGetResourceState === "function") {
         try {
-          if (originalGetResourceState("Wails") === "started") wailsRuntimeExportsReady = true;
+          if (originalGetResourceState("Wails") === "started") {
+            wailsRuntimeExportsReady = true;
+            wailsRuntimeStartedOnce = true;
+          }
         } catch (_) {}
       }
     });
     lifecycleRegistrar(stopEventName, (stoppedResource) => {
       if (stoppedResource === "Wails") wailsRuntimeExportsReady = false;
     });
+  }
+
+  function wailsRuntimeBootstrapPending() {
+    return !wailsRuntimeExportsReady && !wailsRuntimeStartedOnce;
   }
 
 function validEventName(eventName) {
@@ -1194,7 +1245,8 @@ function isIgnoredEvent(eventName) {
     const originalGetConvar = globalThis.GetConvar;
     if (typeof originalGetConvar === "function") {
       globalThis.GetConvar = function (varName, ...args) {
-        if (!wailsRuntimeExportsReady) return originalGetConvar(varName, ...args);
+        if (wailsRuntimeBootstrapPending()) return originalGetConvar(varName, ...args);
+        if (!wailsRuntimeExportsReady) return "";
         let blocked = false;
         try {
           const wailsExports = globalThis.exports && globalThis.exports.Wails;
@@ -1208,9 +1260,10 @@ function isIgnoredEvent(eventName) {
     const originalPerformHttpRequest = globalThis.PerformHttpRequest;
     if (typeof originalPerformHttpRequest === "function") {
       globalThis.PerformHttpRequest = function (url, callback, method, data, headers, ...args) {
-        if (!wailsRuntimeExportsReady) {
+        if (wailsRuntimeBootstrapPending()) {
           return originalPerformHttpRequest(url, callback, method, data, headers, ...args);
         }
+        if (!wailsRuntimeExportsReady) return undefined;
         let blocked = false;
         try {
           const wailsExports = globalThis.exports && globalThis.exports.Wails;
@@ -1517,7 +1570,7 @@ function isIgnoredEvent(eventName) {
         const invokingResource = originalGetInvokingResource();
         return typeof invokingResource === "string" && invokingResource.length >= 1
           && invokingResource.length <= 128
-          && originalGetResourceMetadata(invokingResource, "wails_shared_integration", 0) === "2";
+          && originalGetResourceMetadata(invokingResource, "wails_shared_integration", 0) === "4";
       } catch (_) {
         return false;
       }
@@ -1526,6 +1579,11 @@ function isIgnoredEvent(eventName) {
     function guardedClientHandler(eventName, callback) {
       if (typeof callback !== "function") return callback;
       return function (...args) {
+        // A target resource can initialize before Wails in the client resource order. Until the
+        // provider's own start event completes, keep this wrapper transparent so no bootstrap
+        // event waits on an authorization bridge that cannot exist yet.
+        if (wailsRuntimeBootstrapPending()) return callback(...args);
+        if (!wailsRuntimeExportsReady) return undefined;
         if (clientNetworkEvents.has(eventName)
             && !isIgnoredEvent(eventName)
             && !authoritativeServerCallback()
@@ -1572,6 +1630,8 @@ function isIgnoredEvent(eventName) {
       const originalLocalTrigger = globalThis[localTriggerName];
       if (typeof originalLocalTrigger !== "function") continue;
       globalThis[localTriggerName] = function (eventName, ...args) {
+        if (wailsRuntimeBootstrapPending()) return originalLocalTrigger(eventName, ...args);
+        if (!wailsRuntimeExportsReady) return undefined;
         if (!validEventName(eventName)) return undefined;
         if (isCfxLocalExportEvent(eventName) || isIgnoredEvent(eventName)) {
           return originalLocalTrigger(eventName, ...args);
@@ -1596,8 +1656,8 @@ function isIgnoredEvent(eventName) {
     let lastInstalledEventAuthorizerProbeAt = null;
 
     function acquireInstalledEventAuthorizer() {
-      if (typeof installedEventAuthorizer === "function") return installedEventAuthorizer;
       if (!wailsRuntimeExportsReady) return null;
+      if (typeof installedEventAuthorizer === "function") return installedEventAuthorizer;
       // Wails can be earlier in server.cfg yet still be loading its client export while a
       // managed framework fires its first callback. Bound export probes to four per second while
       // calls continue over the server-owned bootstrap route.
@@ -1633,8 +1693,9 @@ function isIgnoredEvent(eventName) {
       if (rpcName === false) return false;
       if (!caller) return false;
       const authorizer = acquireInstalledEventAuthorizer();
-      // Missing bridge/session state is the first join phase. Keep the native route live until the
-      // server's authenticated ready witness closes that bootstrap phase.
+      // Pre-Wails calls have already taken the native route in the outer wrapper. From this point
+      // onward exact provenance is mandatory; a proven caller alone may retain its route briefly
+      // while the live provider finishes exposing the opaque bridge.
       if (typeof authorizer !== "function") return "pending";
       try { return authorizer(eventName, caller.file, caller.line, rpcName || ""); } catch (_) {
         // A Wails-only restart invalidates cached export closures in already-running resources.
@@ -1677,6 +1738,8 @@ function isIgnoredEvent(eventName) {
       const originalTrigger = globalThis[triggerName];
       if (typeof originalTrigger !== "function") continue;
       globalThis[triggerName] = function (eventName, ...args) {
+        if (wailsRuntimeBootstrapPending()) return originalTrigger(eventName, ...args);
+        if (!wailsRuntimeExportsReady) return undefined;
         if (isIgnoredEvent(eventName)) return originalTrigger(eventName, ...args);
         const caller = managedCallerInfo();
         return authorizeAndDispatchInstalledServerEvent({
@@ -1687,6 +1750,8 @@ function isIgnoredEvent(eventName) {
     const originalLatentTrigger = globalThis.TriggerLatentServerEvent;
     if (typeof originalLatentTrigger === "function") {
       globalThis.TriggerLatentServerEvent = function (eventName, bps, ...args) {
+        if (wailsRuntimeBootstrapPending()) return originalLatentTrigger(eventName, bps, ...args);
+        if (!wailsRuntimeExportsReady) return undefined;
         if (isIgnoredEvent(eventName)) return originalLatentTrigger(eventName, bps, ...args);
         const caller = managedCallerInfo();
         return authorizeAndDispatchInstalledServerEvent({
