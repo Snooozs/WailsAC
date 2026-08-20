@@ -393,6 +393,12 @@ if isServer then
     local protectedHandlerEntries = {}
     local nextProtectedHandlerHandle = -1
 
+    -- Temporary live A/B stage 2: isolate only the server-side consume decision for the first
+    -- ESX multicharacter setup request from each source. Stage 1's client-side bypass has been
+    -- removed completely. This branch still calls Wails' consume export and changes no other
+    -- event, payload or route; it must be removed before the next A/B stage.
+    local setupCharactersConsumeTestSources = {}
+
     local function describePayload(...)
         local packed = originalTablePack(...)
         local seen = {}
@@ -442,7 +448,7 @@ if isServer then
             local allowed = false
             local payload = describePayload(...)
             payload.rpcName = installedRpcName(eventName, ...)
-            originalPcall(function()
+            local consumeCallOk = originalPcall(function()
                 allowed = exports.Wails:ConsumeInstalledServerEvent(
                     eventName,
                     sender,
@@ -450,6 +456,19 @@ if isServer then
                     payload
                 ) == true
             end)
+            if currentResourceName == 'esx_multicharacter'
+                and eventName == 'esx_multicharacter:SetupCharacters'
+                and payload.count == 0
+                and setupCharactersConsumeTestSources[sender] ~= true
+            then
+                setupCharactersConsumeTestSources[sender] = true
+                local consumeAllowed = allowed
+                print('[Wails shared A/B 2] server one-shot SetupCharacters; source='
+                    .. originalTostring(sender)
+                    .. ', consume_call=' .. originalTostring(consumeCallOk)
+                    .. ', consume_allowed=' .. originalTostring(consumeAllowed))
+                allowed = true
+            end
             -- This dispatcher is invoked once for every real Cfx event delivery. Authorizing
             -- here (rather than in each sibling handler with a same-tick cache) means a replay
             -- in the same scheduler tick still needs and consumes its own intent.
@@ -902,11 +921,6 @@ else
     local installedEventAuthorizer = nil
     local installedEventAuthorizerProbeRetryMs = 250
     local lastInstalledEventAuthorizerProbeAt = nil
-    -- Temporary live A/B stage 1: isolate only the first ESX multicharacter outbound request.
-    -- This does not alter the installer, server consume, inbound SetupUI or any other route. The
-    -- branch is one-shot per esx_multicharacter VM and must be removed before the next A/B stage.
-    local setupCharactersOutboundTestConsumed = false
-
     local function acquireInstalledEventAuthorizer()
         if not wailsRuntimeExportsReady then return nil end
         if type(installedEventAuthorizer) == 'function' then return installedEventAuthorizer end
@@ -989,21 +1003,6 @@ else
             record.caller,
             record.args
         )
-        if not setupCharactersOutboundTestConsumed
-            and currentResourceName == 'esx_multicharacter'
-            and record.latent ~= true
-            and record.eventName == 'esx_multicharacter:SetupCharacters'
-            and record.args.n == 0
-        then
-            setupCharactersOutboundTestConsumed = true
-            local callerText = originalType(record.caller) == 'table'
-                and originalTostring(record.caller.file) .. ':' .. originalTostring(record.caller.line)
-                or '<unresolved>'
-            print('[Wails shared A/B 1] native one-shot SetupCharacters; caller=' .. callerText
-                .. ', authorizer=' .. originalTostring(bootstrapAllowed)
-                .. ', state=' .. originalTostring(bootstrapState))
-            return dispatchInstalledServerEvent(record)
-        end
         if bootstrapAllowed == true or bootstrapState == 'pending' then
             return dispatchInstalledServerEvent(record)
         end
