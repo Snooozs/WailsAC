@@ -182,7 +182,7 @@ const legacyExtendedCallerFenceBlock = blockBetween(
 );
 assert.doesNotMatch(legacyClientDetectionSuite, /\bWails\.Native\b|\bWails\.BanPlayer\b/);
 assert.match(legacyClientDetectionSuite, /local fn = privatePinnedNative\(name\)/);
-assert.match(legacyReportAuthorityBlock, /return candidate\(name, reason\) == true/);
+assert.match(legacyReportAuthorityBlock, /return candidate\(name, reason, evidence\) == true/);
 assert.match(legacyEnabledAuthorityBlock, /enabled-inline-local/);
 assert.match(legacyReportAuthorityBlock, /report-inline-local/);
 assert.match(legacyExtendedCallerFenceBlock, /legacy-caller-local:/);
@@ -3164,7 +3164,7 @@ assert.match(client, /trustedDetectionReportAlreadySent = true/);
 assert.match(client, /BanPlayer\.detectionReportAlreadySent/);
 const trustedBanPlayerBlock = blockBetween(
   client,
-  "local trustedBanPlayerBody = function(detectionType, reason)",
+  "local trustedBanPlayerBody = function(detectionType, reason, evidence)",
   "trustedWailsTable.BanPlayer = trustedBanPlayerBody",
 );
 assert.match(
@@ -3266,7 +3266,7 @@ assert.doesNotMatch(client, /DETECTION_REPORT_HEARTBEAT_GRACE_MS/);
 // consume a one-shot finding before any authenticated report owns it.
 assert.match(
   legacyReportAuthorityBlock,
-  /if not enabled\(name\) then return false end[\s\S]*return candidate\(name, reason\) == true/,
+  /if not enabled\(name\) then return false end[\s\S]*return candidate\(name, reason, evidence\) == true/,
 );
 const legacyConfirmBlock = blockBetween(
   legacyClientDetectionSuite,
@@ -7764,6 +7764,98 @@ const entityCreatingHandler = blockBetween(
   "AddEventHandler('entityCreating'",
   "AddEventHandler('startNetworkSyncedSceneEvent'",
 );
+const antiThrowVehicleClientWorker = blockBetween(
+  client,
+  "-- AntiThrowVehicles is intentionally client-observed",
+  "threadRuntime.create(function()\n        while true do\n            waitForGameplayDetection('legacyMain'",
+);
+assert.doesNotMatch(
+  entityCreatingHandler,
+  /enabled\('AntiThrowVehicles'\)|ban\(sender, 'AntiThrowVehicles'/,
+  "AntiThrowVehicles must no longer enforce from the server entityCreating observation",
+);
+assert.match(server, /AntiThrowVehicles = \{ entity = true \}/);
+assert.match(antiThrowVehicleClientWorker, /waitForGameplayDetection\('antiThrowVehicles', 50\)/);
+assert.match(antiThrowVehicleClientWorker, /native\('NetworkGetEntityOwner', -2, vehicle\) ~= playerId/);
+assert.doesNotMatch(antiThrowVehicleClientWorker, /NetworkGetFirstEntityOwner/);
+assert.match(antiThrowVehicleClientWorker, /native\('NetworkHasControlOfEntity', false, vehicle\) ~= true/);
+assert.match(antiThrowVehicleClientWorker, /native\('GetVehiclePedIsIn', vehicle, ped, false\) == vehicle/);
+assert.match(antiThrowVehicleClientWorker, /native\('GetPedInVehicleSeat', -1, vehicle, -1\) ~= 0/);
+assert.match(antiThrowVehicleClientWorker, /for seat = 0, maximumPassengerSeat do/);
+assert.match(antiThrowVehicleClientWorker, /speed >= 40/);
+assert.match(antiThrowVehicleClientWorker, /elapsed >= 100[\s\S]*speed >= 100/);
+assert.match(antiThrowVehicleClientWorker, /elapsed >= 400[\s\S]*speed >= 24 and speed <= 26/);
+assert.match(antiThrowVehicleClientWorker, /report\('AntiThrowVehicles'/);
+assert.match(antiThrowVehicleClientWorker, /native\('NetworkGetNetworkIdFromEntity', 0, vehicle\)/);
+assert.doesNotMatch(antiThrowVehicleClientWorker, /DeleteVehicle|DeleteEntity|CancelEvent/);
+assert.match(sharedTypes, /AntiThrowVehicles: false,/);
+assert.match(client, /reportPayload\.entityNetId = evidence\.entityNetId/);
+assert.match(client, /reportPayload\.sampleStage = evidence\.sampleStage/);
+assert.match(server, /if detectionType == 'AntiThrowVehicles' then/);
+assert.match(server, /NetworkGetEntityFromNetworkId\(entityNetId\)/);
+assert.match(server, /NetworkGetFirstEntityOwner\(entity\) == src/);
+assert.match(server, /GetEntityModel\(entity\) % 4294967296 == entityModel % 4294967296/);
+const antiThrowQualification = blockBetween(
+  antiThrowVehicleClientWorker,
+  "local function locallyOwnedControlledAndEmpty",
+  "\n\n        local function reportThrownVehicle",
+);
+const antiThrowQualificationVector = `
+local scenario = {
+  exists = true,
+  owner = 7,
+  control = true,
+  localVehicle = 0,
+  maximumPassengerSeat = 2,
+  seats = { [-1] = 0, [0] = 0, [1] = 0, [2] = 0 },
+}
+local Trusted = { type = type, math = math }
+local function native(name, fallback, ...)
+  local args = { ... }
+  if name == 'DoesEntityExist' then return scenario.exists end
+  if name == 'NetworkGetEntityOwner' then return scenario.owner end
+  if name == 'NetworkHasControlOfEntity' then return scenario.control end
+  if name == 'GetVehiclePedIsIn' then return scenario.localVehicle end
+  if name == 'GetVehicleMaxNumberOfPassengers' then return scenario.maximumPassengerSeat end
+  if name == 'GetPedInVehicleSeat' then return scenario.seats[args[2]] or 0 end
+  return fallback
+end
+${antiThrowQualification}
+assert(locallyOwnedControlledAndEmpty(91, 7, 13) == true)
+scenario.localVehicle = 91
+assert(locallyOwnedControlledAndEmpty(91, 7, 13) == false)
+scenario.localVehicle = 0
+scenario.seats[0] = 22
+assert(locallyOwnedControlledAndEmpty(91, 7, 13) == false)
+scenario.seats[0] = 0
+scenario.owner = 8
+assert(locallyOwnedControlledAndEmpty(91, 7, 13) == false)
+scenario.owner = 7
+scenario.control = false
+assert(locallyOwnedControlledAndEmpty(91, 7, 13) == false)
+scenario.control = true
+scenario.maximumPassengerSeat = -1
+assert(locallyOwnedControlledAndEmpty(91, 7, 13) == false)
+return true
+`;
+const antiThrowQualificationVm = lauxlib.luaL_newstate();
+lualib.luaL_openlibs(antiThrowQualificationVm);
+assert.equal(
+  lauxlib.luaL_loadstring(antiThrowQualificationVm, to_luastring(antiThrowQualificationVector)),
+  lua.LUA_OK,
+  "AntiThrowVehicles ownership/occupancy vector must compile",
+);
+const antiThrowQualificationStatus = lua.lua_pcall(antiThrowQualificationVm, 0, 1, 0);
+const antiThrowQualificationError = antiThrowQualificationStatus === lua.LUA_OK
+  ? ""
+  : to_jsstring(lua.lua_tostring(antiThrowQualificationVm, -1));
+assert.equal(
+  antiThrowQualificationStatus,
+  lua.LUA_OK,
+  `AntiThrowVehicles ownership/occupancy vector must run: ${antiThrowQualificationError}`,
+);
+assert.equal(lua.lua_toboolean(antiThrowQualificationVm, -1), true);
+lua.lua_close(antiThrowQualificationVm);
 const entityFamilyGate = entityCreatingHandler.indexOf("if not entityFamilyEnabled(entityType) then return end");
 const firstOwnerCancellation = entityCreatingHandler.indexOf("if firstOwner ~= sender then");
 const populationZeroCancellation = entityCreatingHandler.indexOf("and populationType == 0 then");
@@ -11264,6 +11356,7 @@ const inlineLegacyAuthorityVector = `
     legacyLocalGuard = { pulse = 0, committed = 0 },
     executorSampler = { pulse = 0, committed = 0 },
     executorDetection = { pulse = 0, committed = 0 },
+    antiThrowVehicles = { pulse = 0, committed = 0 },
     legacyMain = { pulse = 0, committed = 0 },
     aimBot = { pulse = 0, committed = 0 },
     luaMenu = { pulse = 0, committed = 0 },
@@ -11412,6 +11505,7 @@ const inlineLegacyAuthorityVector = `
   registerWorker('legacyLocalGuard', passiveWorker('legacyLocalGuard'))
   registerWorker('executorSampler', passiveWorker('executorSampler'))
   registerWorker('executorDetection', passiveWorker('executorDetection'))
+  registerWorker('antiThrowVehicles', passiveWorker('antiThrowVehicles'))
   registerWorker('legacyMain', enabledWorker)
   registerWorker('aimBot', twoCellWorker)
   registerWorker('luaMenu', reportWorker)
@@ -11459,7 +11553,7 @@ const inlineLegacyAuthorityVector = `
   assert(findings[#findings] == 'wails-private-state-leak:gameplay-progress-reader-reference')
 
   -- Replacing the public compatibility mirror with a one-worker subset cannot shrink the private
-  -- eleven-worker quorum. One genuine worker repairs the full mirror but cannot advance aggregate
+  -- twelve-worker quorum. One genuine worker repairs the full mirror but cannot advance aggregate
   -- liveness until every canonical worker has completed a cycle.
   local aggregateBeforeRosterSwap = securityThreadPulses.gameplayThread
   local findingsBeforeRosterSwap = #findings
@@ -11469,7 +11563,7 @@ const inlineLegacyAuthorityVector = `
   assert(#findings > findingsBeforeRosterSwap)
   for _, requiredWorker in ipairs({
     'nativeInvariant', 'vanity', 'legacyLocalGuard', 'executorSampler',
-    'executorDetection', 'legacyMain', 'aimBot', 'luaMenu',
+    'executorDetection', 'antiThrowVehicles', 'legacyMain', 'aimBot', 'luaMenu',
     'noClipV1V15', 'noClipLegacy', 'resourceLiveness',
   }) do
     assert(type(securityThreadPulses.gameplayWorkers[requiredWorker]) == 'table')

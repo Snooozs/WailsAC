@@ -189,7 +189,7 @@ for (const disabledByDefault of [
   "SilentAim", "AntiLuaMenu", "AntiInfiniteStamina", "AntiWeaponSpawner",
   "AntiWeaponComponentModifier", "AntiWeaponDamagesModifier", "AntiNoReload", "AntiPickupSpawn",
   "AntiRequestControl", "AntiSpawnIsolatedVehicles", "AntiAttachVehicles", "AntiSpeedModifier",
-  "AntiHandlingModifier", "AntiVoiceExploits", "ChatCrashPayload", "StateBagCrashPayload",
+  "AntiHandlingModifier", "AntiThrowVehicles", "AntiVoiceExploits", "ChatCrashPayload", "StateBagCrashPayload",
 ]) {
   assert.match(
     sharedTypes,
