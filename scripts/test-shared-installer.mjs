@@ -117,7 +117,11 @@ assert.doesNotMatch(sharedJs, /\n\s*"__cfx_export_",/,
   "the generic Cfx export prefix must never bypass JS network-event authorization");
 assert.doesNotMatch(sharedLua, /'__cfx_export_(?:Wails|WaveShield)_'/);
 assert.doesNotMatch(sharedJs, /"__cfx_export_(?:Wails|WaveShield)_"/);
-assert.match(sharedJs, /AUTO_CLIENTLOADER_IGNORED_RESOURCES = HARD_IGNORED_RESOURCES/);
+assert.doesNotMatch(hardIgnoredResourcesBlock, /"es_extended"/,
+  "es_extended must keep normal Wails shared whitelist instrumentation");
+assert.match(sharedJs,
+  /AUTO_CLIENTLOADER_IGNORED_RESOURCES = new Set\(\[[\s\S]*\.\.\.HARD_IGNORED_RESOURCES[\s\S]*"es_extended"/,
+  "only Auto Clientloader must leave es_extended's native client ordering intact");
 assert.match(sharedJs, /`client_script '\$\{CLIENTLOADER_PATH\}'`/);
 assert.doesNotMatch(sharedJs, /function knownCoreClientLoader/);
 assert.doesNotMatch(sharedJs, /function buildKnownCoreAutoClientLoader/);

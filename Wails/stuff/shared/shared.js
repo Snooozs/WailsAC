@@ -32,7 +32,16 @@ const HARD_IGNORED_RESOURCES = new Set([
   "rconlog",
   "runcode",
 ]);
-const AUTO_CLIENTLOADER_IGNORED_RESOURCES = HARD_IGNORED_RESOURCES;
+// ESX's import shim is executed by every addon before those addons use ESX.SecureNetEvent,
+// RegisterInput, RegisterClientCallback, PlayerData and UI. Moving es_extended's own client files
+// behind the asynchronous Beta loader leaves that public surface incomplete while the imports are
+// already running, which cascades into runtime errors and an "Awaiting scripts" loop. Keep the
+// normal shared whitelist instrumentation in es_extended, but never take ownership of its native
+// client-script order through Auto Clientloader.
+const AUTO_CLIENTLOADER_IGNORED_RESOURCES = new Set([
+  ...HARD_IGNORED_RESOURCES,
+  "es_extended",
+]);
 const MAX_INSTALLER_INPUT_BYTES = 4 * 1024 * 1024;
 const MAX_COVERAGE_RESOURCES = 2048;
 const MAX_RESOURCE_SOURCE_FILES = 4096;
