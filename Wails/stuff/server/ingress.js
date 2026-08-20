@@ -689,7 +689,10 @@ registerPrivateExport('wailsEnsureUnsafeWorkerPermissionConfig', () => {
 });
 
 const SHARED_INSTALLER_MAX_INPUT_BYTES = 4 * 1024 * 1024;
-const SHARED_INSTALLER_MAX_OUTPUT_BYTES = 256 * 1024;
+// Coverage keeps one compact runtime-plan entry per discovered resource so a Wails-only restart
+// can compare the desired manifests with FiveM's still-live metadata. Callsite records remain
+// globally bounded by the installer; two MiB comfortably covers the 2048-resource input ceiling.
+const SHARED_INSTALLER_MAX_OUTPUT_BYTES = 2 * 1024 * 1024;
 const SHARED_INSTALLER_TIMEOUT_MS = 30000;
 const SHARED_INSTALLER_RESTART_DELAY_MS = 5000;
 const TRUSTED_EMBEDDED_OXMYSQL_SHA256 = new Set([
@@ -911,7 +914,7 @@ function validateSharedInstallerResult(value) {
         || typeof value.coverage.fingerprint !== 'string'
         || !/^[0-9a-f]{64}$/.test(value.coverage.fingerprint)
         || !value.coverage.totals || typeof value.coverage.totals !== 'object'
-        || !Array.isArray(value.coverage.resources) || value.coverage.resources.length > 256
+        || !Array.isArray(value.coverage.resources) || value.coverage.resources.length > 2048
         || typeof value.coverage.truncated !== 'boolean') {
         return null;
     }
@@ -927,6 +930,9 @@ function validateSharedInstallerResult(value) {
             || typeof entry.name !== 'string' || !/^[A-Za-z0-9_.-]{1,128}$/.test(entry.name)
             || !['instrumented', 'ignored', 'escrow', 'unsupported', 'uninstalled', 'failed'].includes(entry.status)
             || typeof entry.lua !== 'boolean' || typeof entry.js !== 'boolean'
+            || typeof entry.clientLua !== 'boolean' || typeof entry.clientJs !== 'boolean'
+            || typeof entry.serverLua !== 'boolean' || typeof entry.serverJs !== 'boolean'
+            || typeof entry.trustedBootstrapIgnored !== 'boolean'
             || typeof entry.sourceHash !== 'string' || !/^(?:[0-9a-f]{64}|unavailable)$/.test(entry.sourceHash)
             || !Array.isArray(entry.outgoing) || entry.outgoing.length > 128
             || !Array.isArray(entry.handlers) || entry.handlers.length > 128
@@ -957,6 +963,11 @@ function validateSharedInstallerResult(value) {
             status: entry.status,
             lua: entry.lua,
             js: entry.js,
+            clientLua: entry.clientLua,
+            clientJs: entry.clientJs,
+            serverLua: entry.serverLua,
+            serverJs: entry.serverJs,
+            trustedBootstrapIgnored: entry.trustedBootstrapIgnored,
             sourceHash: entry.sourceHash,
             outgoing: entry.outgoing,
             handlers: entry.handlers,

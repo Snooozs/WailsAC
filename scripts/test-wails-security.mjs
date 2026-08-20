@@ -329,7 +329,7 @@ const installedEventConsumer = blockBetween(
 );
 assert.match(
   installedEventConsumer,
-  /if not WailsSessionSecurityPrivate\.isInstalledEventProtectionReady\(targetId\) then[\s\S]*payload\.valid ~= true[\s\S]*return true/,
+  /if not WailsSessionSecurityPrivate\.isInstalledEventProtectionReady\(targetId\) then[\s\S]*validInstalledEventPayload\(payload\)/,
   "the bounded original event route must remain live until the authenticated ready switch",
 );
 assert.match(installedEventConsumer, /consumeInstalledServerEventIntent\(/);
@@ -346,6 +346,17 @@ const installedIntentRecorder = blockBetween(
   server,
   "function WailsSessionSecurityPrivate.recordInstalledServerEventIntent",
   "function WailsSessionSecurityPrivate.consumeInstalledServerEventIntent",
+);
+const installedCallsiteVerifier = blockBetween(
+  server,
+  "function WailsSessionSecurityPrivate.installedEventCallsiteVerified",
+  "function WailsSessionSecurityPrivate.installedEventDestinationVerified",
+);
+assert.match(installedCallsiteVerifier, /local eventKey = runtimeKind/);
+assert.match(
+  installedCallsiteVerifier,
+  /resource\.rpcOutgoing\[rpcKey\] == true or resource\.outgoing\[eventKey\] == true/,
+  "a concrete framework RPC must accept its exact generic transport callsite",
 );
 const installedCallsiteGate = installedIntentRecorder.indexOf("if not callsiteVerified then");
 const installedSequenceCommit = installedIntentRecorder.indexOf("state.sequences[bridgeKey] = sequence");
@@ -398,12 +409,40 @@ assert.match(sharedLua, /\['onClientMapStart'\] = true/);
 assert.match(sharedLua, /\['getMapDirectives'\] = true/);
 assert.match(sharedLua, /'mapmanager:'/);
 assert.match(sharedLua, /for level = 3, 100 do/);
-assert.match(sharedLua, /trustedCfxExportLookup[\s\S]*scheduler\.lua'[\s\S]*708/);
+assert.match(sharedLua, /local function isCfxLocalExportEvent/);
+assert.doesNotMatch(sharedLua, /trustedCfxExportLookup|scheduler\.lua'[\s\S]*708/);
 assert.match(sharedJs, /"onClientMapStart"/);
 assert.match(sharedJs, /"getMapDirectives"/);
 assert.match(sharedJs, /"mapmanager:"/);
-assert.match(sharedJs, /trustedCfxExportLookup/);
-assert.ok(sharedJs.includes("main\\.js:588"));
+assert.match(sharedJs, /function isCfxLocalExportEvent/);
+assert.doesNotMatch(sharedJs, /trustedCfxExportLookup|main\\\.js:588/);
+const luaIgnoredPrefixes = blockBetween(sharedLua, "local ignoredEventPrefixes = {", "local function isCfxLocalExportEvent");
+const jsIgnoredPrefixes = blockBetween(sharedJs, "const ignoredEventPrefixes = [", "function isCfxLocalExportEvent");
+assert.doesNotMatch(luaIgnoredPrefixes, /'__cfx_export_',/,
+  "local Cfx exports must not bypass Lua network-event authorization");
+assert.doesNotMatch(jsIgnoredPrefixes, /"__cfx_export_",/,
+  "local Cfx exports must not bypass JS network-event authorization");
+assert.match(sharedLua, /isCfxLocalExportEvent\(eventName\) or isIgnoredEvent\(eventName\)/);
+assert.match(sharedJs, /isCfxLocalExportEvent\(eventName\) \|\| isIgnoredEvent\(eventName\)/);
+assert.match(sharedJs, /client_script '\$\{SHARED_LUA_PATH\}'/);
+assert.match(sharedJs, /server_script '\$\{SHARED_JS_PATH\}'/);
+assert.doesNotMatch(sharedJs, /lines\.push\(`shared_script '\$\{SHARED_(?:LUA|JS)_PATH\}'`\)/);
+assert.match(sharedJs, /const instrumentable = wantsInstrumentation;/);
+assert.match(sharedJs, /incompleteOutgoing = !runtimePlanResult\.complete/);
+assert.match(sharedJs, /dynamicOutgoing \+= Math\.max/);
+assert.match(sharedJs, /bounded\[field\] = values\.slice\(0, remaining\)/);
+assert.match(server, /exact = instrumented and entry\.truncated ~= true/);
+const bootInstaller = blockBetween(
+  server,
+  "if connected and WailsSessionSecurityPrivate.completeBootPreflight()",
+  "-- Boot-time self-update",
+);
+assert.ok(
+  bootInstaller.indexOf("ensureSharedInstallerReady()")
+    < bootInstaller.indexOf("refreshBanListSafely()"),
+  "player admission must open only after installer coverage is ready",
+);
+assert.doesNotMatch(bootInstaller, /CreateThread\(function\(\)[\s\S]*ensureSharedInstallerReady\(\)/);
 assert.doesNotMatch(sharedLua, /validatedDispatchTick/);
 assert.doesNotMatch(sharedJs, /validatedDispatchTick/);
 
@@ -6045,7 +6084,7 @@ assert.match(resourceLivenessBlock, /for resourceName in Trusted\.pairs\(trusted
 assert.match(resourceLivenessBlock, /nextScanAt = \(now \+ Trusted\.math\.random\(8500, 11500\)\) % 4294967296/);
 assert.ok(
   resourceLivenessBlock.indexOf("native('GetResourceState', 'missing', resourceName)")
-    < resourceLivenessBlock.indexOf("native('GetResourceMetadata', nil, resourceName, 'wails_shared_integration', 0) == '1'"),
+    < resourceLivenessBlock.indexOf("native('GetResourceMetadata', nil, resourceName, 'wails_shared_integration', 0) == '2'"),
   "resource state must be checked before the integration-only heartbeat branch",
 );
 assert.match(resourceLivenessBlock, /'resource-stop:' \.\. resourceName, 2, 15000/);
@@ -7749,6 +7788,11 @@ invalidMysqlProviderResult.coverage.resources.push({
   status: "instrumented",
   lua: true,
   js: true,
+  clientLua: true,
+  clientJs: false,
+  serverLua: false,
+  serverJs: false,
+  trustedBootstrapIgnored: false,
   sourceHash: "b".repeat(64),
   outgoing: [],
   handlers: [],
@@ -7773,18 +7817,19 @@ assert.equal(
 );
 assert.match(sharedInstallerFlow, /local desiredState = mode == 'install' and 'enabled' or 'skip-once'/);
 assert.match(sharedInstallerFlow, /setSharedInstallerState\(desiredState\)/);
-assert.match(sharedInstallerFlow, /\(changed > 0 or forceRestart\) and #errors == 0/);
-assert.match(sharedInstallerFlow, /GetResourceState\('monitor'\) ~= 'started'/);
-assert.match(sharedInstallerFlow, /ingress\(\):wailsRestartAfterSharedInstall\(\)/);
-assert.match(sharedInstallerFlow, /data\.restartScheduled = true/);
+assert.match(sharedInstallerFlow, /if changed > 0 or forceRestart then[\s\S]*sharedInstallerMutationPending = true/);
+assert.match(server, /GetResourceState\('monitor'\) ~= 'started'/);
+assert.match(server, /ingress\(\):wailsRestartAfterSharedInstall\(\)/);
+assert.match(sharedInstallerFlow, /data\.restartScheduled = WailsSessionSecurityPrivate\.scheduleSharedInstallerRestart/);
 assert.match(sharedInstallerFlow, /logWarn\(statusLine\)/);
-assert.match(sharedInstallerFlow, /FXServer restarts in 5 seconds/);
-assert.match(sharedInstallerFlow, /Restart skipped because errors remain/);
+assert.match(server, /FXServer restarts in 5 seconds/);
+assert.match(sharedInstallerFlow, /shared installer partially changed manifests before an error/);
 assert.match(server, /GetResourceKvpString,[\s\S]*sharedInstallerStateKvp/);
 assert.match(server, /SetResourceKvp,[\s\S]*sharedInstallerStateKvp,[\s\S]*state/);
 assert.match(server, /state == 'skip-once' or state == 'disabled'/);
 assert.match(server, /setSharedInstallerState\('enabled'\)/);
-assert.match(server, /if WailsSessionSecurityPrivate\.consumeSharedInstallerAutoRun\(\) then[\s\S]*runSharedInstaller\('install'\)/);
+assert.match(server, /sharedInstallerAutoRunDecisionMade = true[\s\S]*consumeSharedInstallerAutoRun\(\)/);
+assert.match(server, /ensureSharedInstallerReady[\s\S]*runSharedInstaller\(/);
 assert.match(server, /runSharedInstaller\('install', autoClientLoaderChanged\)/);
 assert.doesNotMatch(server, /CreateThread\(WailsSessionSecurityPrivate\.runSharedInstaller\)/);
 assert.match(nodeTransport, /const trustedProcessExit = typeof process\.exit === 'function'[\s\S]*process\.exit\.bind\(process\)[\s\S]*: null/);
@@ -7915,13 +7960,15 @@ const sharedInstallerStateVector = `
   local function logWarn() warnings = warnings + 1 end
   ${sharedInstallerStateFlow}
   assert(not WailsSessionSecurityPrivate.consumeSharedInstallerAutoRun())
-  assert(storedState == "enabled")
+  assert(storedState == "disabled")
   assert(WailsSessionSecurityPrivate.sharedInstallerSkipAutomaticForBoot == true)
+  assert(WailsSessionSecurityPrivate.setSharedInstallerState("enabled"))
   assert(WailsSessionSecurityPrivate.consumeSharedInstallerAutoRun())
   assert(WailsSessionSecurityPrivate.sharedInstallerSkipAutomaticForBoot == false)
   assert(WailsSessionSecurityPrivate.setSharedInstallerState("skip-once"))
   assert(not WailsSessionSecurityPrivate.consumeSharedInstallerAutoRun())
-  assert(storedState == "enabled")
+  assert(storedState == "skip-once")
+  assert(WailsSessionSecurityPrivate.setSharedInstallerState("enabled"))
   assert(WailsSessionSecurityPrivate.consumeSharedInstallerAutoRun())
   assert(warnings == 0)
   return true

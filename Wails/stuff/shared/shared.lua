@@ -49,7 +49,6 @@ end
 -- exact events and prefixes as well; protecting them can stop map/session initialization before
 -- the player's framework has reached a state where protected business events can be authorized.
 local ignoredEventExact = {
-    ['ox_lib:validateCallback'] = true,
     ['onResourceStarting'] = true,
     ['mumbleDisconnected'] = true,
     ['entityDamaged'] = true,
@@ -99,8 +98,6 @@ local ignoredEventExact = {
 }
 local ignoredEventPrefixes = {
     '__wails_clientloader:',
-    '__cfx_export_Wails_',
-    '__cfx_export_WaveShield_',
     '__cfx_internal:',
     '__cfx_nui:',
     'txaLogger:',
@@ -111,9 +108,104 @@ local ignoredEventPrefixes = {
     '_WS:webrtc:',
 }
 
+-- ox_lib/esx_lib callbacks are a two-event protocol: a library-owned validation event followed by
+-- a dynamically named __ox_cb_/__xLib_cb_ route. Static callsite inventory cannot represent the
+-- second half. Preserve the complete native protocol only in VMs whose manifest explicitly loads
+-- the trusted Lua framework in this VM's client/server lane (or in the framework resource itself);
+-- unrelated resources and opposite-side metadata retain Wails authorization for the same names.
+local trustedOxCallbackProtocol = originalStringLower(currentResourceName or '') == 'ox_lib'
+local trustedXlibCallbackProtocol = originalStringLower(currentResourceName or '') == 'es_extended'
+    or originalStringLower(currentResourceName or '') == 'esx_lib'
+if originalType(originalGetNumResourceMetadata) == 'function'
+    and originalType(originalGetResourceMetadata) == 'function'
+then
+    local metadataKeys = isServer
+        and { 'server_script', 'shared_script' }
+        or { 'client_script', 'shared_script' }
+    for keyIndex = 1, #metadataKeys do
+        local metadataKey = metadataKeys[keyIndex]
+        local countOk, count = originalPcall(
+            originalGetNumResourceMetadata,
+            currentResourceName,
+            metadataKey
+        )
+        if countOk and originalType(count) == 'number' and count == originalMathFloor(count)
+            and count >= 0 and count <= 1024
+        then
+            for index = 0, count - 1 do
+                local valueOk, value = originalPcall(
+                    originalGetResourceMetadata,
+                    currentResourceName,
+                    metadataKey,
+                    index
+                )
+                if valueOk and originalType(value) == 'string' then
+                    local normalized = originalStringLower(originalStringGsub(value, '\\', '/'))
+                    if normalized == '@ox_lib/init.lua' then trustedOxCallbackProtocol = true end
+                    if normalized == '@esx_lib/imports.lua' then
+                        trustedXlibCallbackProtocol = true
+                    end
+                end
+            end
+        end
+    end
+end
+
+local function isTrustedFrameworkCallbackEvent(eventName)
+    if not validEventName(eventName) then return false end
+    local normalized = originalStringLower(eventName)
+    local trustedSources = nil
+    if trustedOxCallbackProtocol and (
+        normalized == 'ox_lib:validatecallback'
+        or originalStringSub(normalized, 1, 8) == '__ox_cb_'
+    ) then
+        trustedSources = {
+            ['@ox_lib/imports/callback/client.lua'] = true,
+            ['@ox_lib/imports/callback/server.lua'] = true,
+        }
+        if normalized == 'ox_lib:validatecallback' then
+            trustedSources['@ox_lib/resource/callbacks/shared.lua'] = true
+        end
+    elseif trustedXlibCallbackProtocol and (
+        normalized == 'xlib:validatecallback'
+        or originalStringSub(normalized, 1, 10) == '__xlib_cb_'
+    ) then
+        trustedSources = {
+            ['@esx_lib/imports/callback/client.lua'] = true,
+            ['@esx_lib/imports/callback/server.lua'] = true,
+        }
+        if normalized == 'xlib:validatecallback' then
+            trustedSources['@esx_lib/resource/callback/shared.lua'] = true
+        end
+    end
+    if not trustedSources or originalType(originalDebugGetInfo) ~= 'function' then return false end
+    for level = 3, 16 do
+        local info = originalDebugGetInfo(level, 'S')
+        if not info then break end
+        local sourceName = info.short_src or info.source
+        if originalType(sourceName) == 'string' then
+            sourceName = originalStringGsub(sourceName, '\\', '/')
+            if originalStringSub(sourceName, 1, 2) == '@@' then
+                sourceName = originalStringSub(sourceName, 2)
+            end
+            sourceName = originalStringLower(sourceName)
+            if trustedSources[sourceName] == true then return true end
+        end
+    end
+    return false
+end
+
+-- Cfx exports are resolved over the local event bus. Keep this separate from
+-- ignoredEventPrefixes: those prefixes are also consulted by the network-event wrappers, while
+-- an export lookup must bypass only the client-local TriggerEvent callsite guard.
+local function isCfxLocalExportEvent(eventName)
+    return validEventName(eventName)
+        and originalStringSub(eventName, 1, 13) == '__cfx_export_'
+end
+
 local function isIgnoredEvent(eventName)
     if not validEventName(eventName) then return false end
-    if ignoredEventExact[eventName] == true then return true end
+    if ignoredEventExact[eventName] == true or isTrustedFrameworkCallbackEvent(eventName) then return true end
     for index = 1, #ignoredEventPrefixes do
         local prefix = ignoredEventPrefixes[index]
         if originalStringSub(eventName, 1, #prefix) == prefix then return true end
@@ -372,6 +464,8 @@ else
     local clientNetworkEvents = {}
     local localEventDispatchActive = {}
     local declaredClientloaderSources = {}
+    local declaredExternalClientSources = {}
+    local declaredExternalClientPrefixes = {}
 
     local function normalizeDeclaredClientSource(value)
         if originalType(value) ~= 'string' or #value < 1 or #value > 512
@@ -419,6 +513,49 @@ else
                 end
             end
         end
+        local externalMetadataKeys = { 'client_script', 'shared_script' }
+        for metadataKeyIndex = 1, 2 do
+            local metadataKey = externalMetadataKeys[metadataKeyIndex]
+            local metadataCountOk, metadataCount = originalPcall(
+                originalGetNumResourceMetadata,
+                currentResourceName,
+                metadataKey
+            )
+            if metadataCountOk and originalType(metadataCount) == 'number'
+                and metadataCount == originalMathFloor(metadataCount)
+                and metadataCount >= 0 and metadataCount <= 1024
+            then
+                for index = 0, metadataCount - 1 do
+                    local metadataOk, sourcePath = originalPcall(
+                        originalGetResourceMetadata,
+                        currentResourceName,
+                        metadataKey,
+                        index
+                    )
+                    if metadataOk and originalType(sourcePath) == 'string' then
+                        sourcePath = originalStringGsub(sourcePath, '\\', '/')
+                        local sourceLower = originalStringLower(sourcePath)
+                        if originalStringSub(sourcePath, 1, 1) == '@'
+                            and originalStringSub(sourceLower, 1, 20) ~= '@wails/stuff/shared/'
+                            and originalStringSub(sourceLower, -4) == '.lua'
+                            and #sourcePath <= 512
+                            and not originalStringFind(sourcePath, '[%z\r\n]')
+                            and not originalStringFind(sourcePath, '../', 1, true)
+                        then
+                            local wildcardAt = originalStringFind(sourcePath, '*', 1, true)
+                            if wildcardAt then
+                                local prefix = originalStringSub(sourcePath, 1, wildcardAt - 1)
+                                if #prefix >= 3 and originalStringFind(prefix, '/', 2, true) then
+                                    declaredExternalClientPrefixes[#declaredExternalClientPrefixes + 1] = prefix
+                                end
+                            else
+                                declaredExternalClientSources[sourcePath] = true
+                            end
+                        end
+                    end
+                end
+            end
+        end
     end
 
     local function managedCallerInfo()
@@ -459,6 +596,29 @@ else
                 end
             end
             if originalType(sourceName) == 'string'
+                and declaredExternalClientSources[sourceName] == true
+            then
+                local line = tonumber(info.currentline)
+                if line and line == originalMathFloor(line) and line >= 1 and line <= 10000000 then
+                    return { file = sourceName, line = line }
+                end
+            end
+            if originalType(sourceName) == 'string' then
+                for prefixIndex = 1, #declaredExternalClientPrefixes do
+                    local prefix = declaredExternalClientPrefixes[prefixIndex]
+                    if originalStringSub(sourceName, 1, #prefix) == prefix
+                        and originalStringLower(originalStringSub(sourceName, -4)) == '.lua'
+                    then
+                        local line = tonumber(info.currentline)
+                        if line and line == originalMathFloor(line)
+                            and line >= 1 and line <= 10000000
+                        then
+                            return { file = sourceName, line = line }
+                        end
+                    end
+                end
+            end
+            if originalType(sourceName) == 'string'
                 and originalStringSub(sourceName, 1, 16) == '@@clientloader: '
             then
                 local relativeSource = normalizeDeclaredClientSource(originalStringSub(sourceName, 17))
@@ -468,34 +628,6 @@ else
                 then
                     return { file = relativeSource, line = line }
                 end
-            end
-        end
-        return false
-    end
-
-    local function trustedCfxExportLookup(eventName)
-        if not validEventName(eventName)
-            or originalStringSub(eventName, 1, 13) ~= '__cfx_export_'
-            or originalType(originalDebugGetInfo) ~= 'function'
-        then
-            return false
-        end
-        -- FiveM's Lua export proxy resolves an export through TriggerEvent at scheduler.lua:708.
-        -- WaveShield explicitly allows that exact scheduler pattern. It is not a network event
-        -- and an ordinary script calling TriggerEvent directly cannot manufacture this frame.
-        for level = 3, 12 do
-            local info = originalDebugGetInfo(level, 'Sl')
-            if not info then break end
-            local sourceName = info.short_src or info.source
-            if originalType(sourceName) == 'string'
-                and originalStringSub(sourceName, 1, 1) == '@'
-            then
-                sourceName = originalStringSub(sourceName, 2)
-            end
-            if sourceName == 'citizen:/scripting/lua/scheduler.lua'
-                and tonumber(info.currentline) == 708
-            then
-                return true
             end
         end
         return false
@@ -511,11 +643,43 @@ else
         return ok and (invokingResource == nil or invokingResource == false)
     end
 
+    local function installedResourceLocalCallback(eventName)
+        local normalized = originalType(eventName) == 'string' and originalStringLower(eventName) or ''
+        local startupRoute = false
+        for _, marker in ipairs({
+            'setupcharacter', 'multicharacter', ':setup', 'character:init',
+            'initialize', 'initialise', ':init', ':ready', ':loaded', 'playerloaded',
+            'loadplayer', 'session:start', 'session:ready', 'playerjoining',
+        }) do
+            if originalStringFind(normalized, marker, 1, true) then startupRoute = true break end
+        end
+        if not startupRoute then return false end
+        if type(originalGetInvokingResource) ~= 'function'
+            or type(originalGetResourceMetadata) ~= 'function'
+        then
+            return false
+        end
+        local invokingOk, invokingResource = originalPcall(originalGetInvokingResource)
+        if not invokingOk or originalType(invokingResource) ~= 'string'
+            or #invokingResource < 1 or #invokingResource > 128
+        then
+            return false
+        end
+        local markerOk, marker = originalPcall(
+            originalGetResourceMetadata,
+            invokingResource,
+            'wails_shared_integration',
+            0
+        )
+        return markerOk and marker == '2'
+    end
+
     local function guardedClientHandler(eventName, callback)
         if type(callback) ~= 'function' then return callback end
         return function(...)
             if clientNetworkEvents[eventName] == true
                 and not authoritativeServerCallback()
+                and not installedResourceLocalCallback(eventName)
                 and localEventDispatchActive[eventName] ~= true
             then
                 return
@@ -549,8 +713,16 @@ else
     if type(originalTriggerEvent) == 'function' then
         TriggerEvent = function(eventName, ...)
             if not validEventName(eventName) then return nil end
-            if isIgnoredEvent(eventName) then return originalTriggerEvent(eventName, ...) end
-            if not managedCallerInfo() and not trustedCfxExportLookup(eventName) then return nil end
+            if isCfxLocalExportEvent(eventName) or isIgnoredEvent(eventName) then
+                return originalTriggerEvent(eventName, ...)
+            end
+            -- A purely local event cannot enter a network-registered handler. Preserve ordinary
+            -- framework initialization even when its source is an external manifest chunk; only
+            -- local dispatch into a net-safe event needs managed-caller provenance.
+            if clientNetworkEvents[eventName] ~= true then
+                return originalTriggerEvent(eventName, ...)
+            end
+            if not managedCallerInfo() then return nil end
             local previousDispatch = localEventDispatchActive[eventName]
             if clientNetworkEvents[eventName] == true then localEventDispatchActive[eventName] = true end
             local results = originalTablePack(originalPcall(originalTriggerEvent, eventName, ...))
@@ -599,7 +771,14 @@ else
         -- route until the server's authenticated ready witness closes that bootstrap phase.
         if type(authorizer) ~= 'function' then return nil, 'pending' end
         local results = originalTablePack(originalPcall(authorizer, eventName, caller.file, caller.line, rpcName or ''))
-        if results[1] ~= true then return false end
+        if results[1] ~= true then
+            -- A Wails resource restart invalidates the previously returned closure while target
+            -- resource VMs keep running. Drop the stale cache and preserve this startup call; the
+            -- next invocation probes the new bridge.
+            installedEventAuthorizer = nil
+            lastInstalledEventAuthorizerProbeAt = nil
+            return nil, 'pending'
+        end
         if results[2] == true then return true end
         if results[2] == 'pending' then return nil, 'pending' end
         return false

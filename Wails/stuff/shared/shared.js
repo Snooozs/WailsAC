@@ -3,7 +3,7 @@
 const INSTALLER_ARGUMENT = "--wails-install";
 const MANAGED_BLOCK_START = "-- Wails shared integration (managed)";
 const MANAGED_BLOCK_END = "-- /Wails shared integration";
-const INSTALL_MARKER = "1";
+const INSTALL_MARKER = "2";
 const SHARED_LUA_PATH = "@Wails/stuff/shared/shared.lua";
 const SHARED_JS_PATH = "@Wails/stuff/shared/shared.js";
 const CLIENTLOADER_BLOCK_START = "-- Wails auto clientloader (managed)";
@@ -34,12 +34,13 @@ const HARD_IGNORED_RESOURCES = new Set([
 ]);
 const AUTO_CLIENTLOADER_IGNORED_RESOURCES = HARD_IGNORED_RESOURCES;
 const MAX_INSTALLER_INPUT_BYTES = 4 * 1024 * 1024;
-const MAX_COVERAGE_RESOURCES = 256;
+const MAX_COVERAGE_RESOURCES = 2048;
 const MAX_RESOURCE_SOURCE_FILES = 4096;
 const MAX_RESOURCE_SOURCE_BYTES = 16 * 1024 * 1024;
 const MAX_EVENT_CALLS_PER_RESOURCE = 128;
 const MAX_RPC_CALLS_PER_RESOURCE = 64;
-const MAX_COVERAGE_CALL_RECORDS = 512;
+const MAX_COVERAGE_EVENT_CALL_RECORDS = 512;
+const MAX_COVERAGE_RPC_CALL_RECORDS = 512;
 const TRUSTED_EMBEDDED_OXMYSQL_SHA256 = new Set([
   "d2c43b0b7d0d4778d2b24a9b81f2892bdca2a598aa83aaeca77258e97e6492e6",
 ]);
@@ -192,6 +193,17 @@ function scanResourceSecurityInventory(nodeFs, nodePath, nodeCrypto, resource, r
   let mysqlProvider = false;
   const mysqlProviderReference = trustedMysqlProviderReference(scripts);
 
+  // Cross-resource script references execute in this resource's VM, but their bodies live outside
+  // the bounded resource root scanned below. Keep their runtime lane instrumented while marking the
+  // corresponding route side dynamic, so the server selects compatibility adjudication instead of
+  // pretending that every possible callsite is in the strict catalog.
+  dynamicOutgoing += clientReferences.filter((reference) =>
+    typeof reference === "string" && reference.replaceAll("\\", "/").startsWith("@")
+      && !reference.replaceAll("\\", "/").toLowerCase().startsWith("@wails/stuff/")).length;
+  dynamicHandlers += serverReferences.filter((reference) =>
+    typeof reference === "string" && reference.replaceAll("\\", "/").startsWith("@")
+      && !reference.replaceAll("\\", "/").toLowerCase().startsWith("@wails/stuff/")).length;
+
   const luaOutgoingPatterns = [/(TriggerServerEvent|TriggerLatentServerEvent)\s*\(\s*(['"])([^'"]+)\2/g];
   const jsOutgoingPatterns = [/(emitNet|TriggerServerEvent|TriggerLatentServerEvent)\s*\(\s*(['"`])([^'"`$]+)\2/g];
   const luaHandlerPatterns = [/(RegisterNetEvent|RegisterServerEvent)\s*\(\s*(['"])([^'"]+)\2/g];
@@ -202,6 +214,14 @@ function scanResourceSecurityInventory(nodeFs, nodePath, nodeCrypto, resource, r
   const jsRpcHandlerPatterns = [/(registerServerCallback|createCallback|RegisterServerCallback|CreateCallback)\s*\(\s*(['"`])([^'"`$]+)\2/g];
   const outgoingAny = /\b(?:TriggerServerEvent|TriggerLatentServerEvent|emitNet)\s*\(/g;
   const handlerAny = /\b(?:RegisterNetEvent|RegisterServerEvent|onNet)\s*\(/g;
+  const outgoingReferenceAny = /\b(?:TriggerServerEvent|TriggerLatentServerEvent|emitNet)\b/g;
+  const handlerReferenceAny = /\b(?:RegisterNetEvent|RegisterServerEvent|onNet)\b/g;
+  const rpcOutgoingAny = /\b(?:TriggerServerCallback|TriggerCallback|triggerServerCallback|triggerCallback)\s*\(/g;
+  const rpcOutgoingReferenceAny = /\b(?:TriggerServerCallback|TriggerCallback|triggerServerCallback|triggerCallback)\b/g;
+  const rpcHandlerAny = /\b(?:RegisterServerCallback|CreateCallback|registerServerCallback|createCallback)\s*\(/g;
+  const rpcHandlerReferenceAny = /\b(?:RegisterServerCallback|CreateCallback|registerServerCallback|createCallback)\b/g;
+  const luaRuntimeLoaderAny = /\b(?:require|dofile|loadfile|load)\s*\(/g;
+  const jsRuntimeLoaderAny = /\b(?:require|import)\s*\(|\bimport\s+(?:[^;\r\n]+?\s+from\s+)?['"`]/g;
 
   for (const file of collected.files) {
     const inClient = clientReferences.some((reference) => scriptReferenceMatches(reference, file.relative));
@@ -222,26 +242,40 @@ function scanResourceSecurityInventory(nodeFs, nodePath, nodeCrypto, resource, r
     hash.update(file.relative).update("\0").update(source).update("\0");
     const runtime = file.relative.toLowerCase().endsWith(".lua") ? "lua" : "js";
     if (inClient) {
+      const outgoingCallsites = countCallSites(source, outgoingAny);
       const eventCalls = collectLiteralCalls(source, file.relative, runtime,
         runtime === "lua" ? luaOutgoingPatterns : jsOutgoingPatterns,
         MAX_EVENT_CALLS_PER_RESOURCE - outgoing.length);
       outgoing.push(...eventCalls);
-      dynamicOutgoing += Math.max(0, countCallSites(source, outgoingAny) - eventCalls.length);
+      dynamicOutgoing += Math.max(0, outgoingCallsites - eventCalls.length);
+      dynamicOutgoing += Math.max(0, countCallSites(source, outgoingReferenceAny) - outgoingCallsites);
+      dynamicOutgoing += countCallSites(source, runtime === "lua" ? luaRuntimeLoaderAny : jsRuntimeLoaderAny);
       const rpcCalls = collectLiteralCalls(source, file.relative, runtime,
         runtime === "lua" ? luaRpcOutgoingPatterns : jsRpcOutgoingPatterns,
         MAX_RPC_CALLS_PER_RESOURCE - rpcOutgoing.length);
       rpcOutgoing.push(...rpcCalls);
+      const rpcCallsites = countCallSites(source, rpcOutgoingAny);
+      dynamicOutgoing += Math.max(0, rpcCallsites - rpcCalls.length);
+      dynamicOutgoing += Math.max(0,
+        countCallSites(source, rpcOutgoingReferenceAny) - rpcCallsites);
     }
     if (inServer) {
+      const handlerCallsites = countCallSites(source, handlerAny);
       const eventCalls = collectLiteralCalls(source, file.relative, runtime,
         runtime === "lua" ? luaHandlerPatterns : jsHandlerPatterns,
         MAX_EVENT_CALLS_PER_RESOURCE - handlers.length);
       handlers.push(...eventCalls);
-      dynamicHandlers += Math.max(0, countCallSites(source, handlerAny) - eventCalls.length);
+      dynamicHandlers += Math.max(0, handlerCallsites - eventCalls.length);
+      dynamicHandlers += Math.max(0, countCallSites(source, handlerReferenceAny) - handlerCallsites);
+      dynamicHandlers += countCallSites(source, runtime === "lua" ? luaRuntimeLoaderAny : jsRuntimeLoaderAny);
       const rpcCalls = collectLiteralCalls(source, file.relative, runtime,
         runtime === "lua" ? luaRpcHandlerPatterns : jsRpcHandlerPatterns,
         MAX_RPC_CALLS_PER_RESOURCE - rpcHandlers.length);
       rpcHandlers.push(...rpcCalls);
+      const rpcCallsites = countCallSites(source, rpcHandlerAny);
+      dynamicHandlers += Math.max(0, rpcCallsites - rpcCalls.length);
+      dynamicHandlers += Math.max(0,
+        countCallSites(source, rpcHandlerReferenceAny) - rpcCallsites);
     }
     if (outgoing.length >= MAX_EVENT_CALLS_PER_RESOURCE || handlers.length >= MAX_EVENT_CALLS_PER_RESOURCE
         || rpcOutgoing.length >= MAX_RPC_CALLS_PER_RESOURCE || rpcHandlers.length >= MAX_RPC_CALLS_PER_RESOURCE) {
@@ -256,7 +290,7 @@ function scanResourceSecurityInventory(nodeFs, nodePath, nodeCrypto, resource, r
     sourceHash: hash.digest("hex"), outgoing, handlers, rpcOutgoing, rpcHandlers,
     dynamicOutgoing: Math.min(4096, dynamicOutgoing),
     dynamicHandlers: Math.min(4096, dynamicHandlers),
-    truncated, mysqlProvider,
+    truncated, mysqlProvider, sourceFiles: collected.files,
   };
 }
 
@@ -276,15 +310,93 @@ function removeManagedManifestEntries(source) {
   return { content: cleaned.replace(/^\s*(?:\r?\n)+/, ""), newline };
 }
 
-function buildManagedManifest(source, needsLua, needsJs) {
+function emptyManagedRuntimePlan() {
+  return { clientLua: false, clientJs: false, serverLua: false, serverJs: false };
+}
+
+function managedRuntimePlanHasScripts(plan) {
+  return plan.clientLua || plan.clientJs || plan.serverLua || plan.serverJs;
+}
+
+function scriptReferenceRuntimeInfo(reference, sourceFiles) {
+  if (typeof reference !== "string") return { runtimes: [], complete: false };
+  const lower = reference.replaceAll("\\", "/").toLowerCase();
+  // Runtime metadata on the following boot contains Wails's own managed entries. They describe
+  // the previous injection, not the target resource, and must never make both lanes sticky.
+  if (lower.startsWith("@wails/stuff/")) return { runtimes: [], complete: true };
+  const runtimes = new Set();
+  if (lower.endsWith(".lua") || lower.includes(".lua*")) runtimes.add("lua");
+  if (/\.(?:js|mjs|cjs)$/.test(lower) || /\.(?:js|mjs|cjs)\*/.test(lower)) runtimes.add("js");
+  const runtimeReference = runtimes.size > 0 || lower.includes("*");
+  if (!runtimeReference) return { runtimes: [], complete: true };
+  // A cross-resource reference still declares its lane/runtime exactly. Its source body is marked
+  // dynamic by the inventory scanner, so it can use compatibility adjudication without forcing the
+  // hook into the wrong VM or dropping the resource entirely.
+  if (lower.startsWith("@")) {
+    return { runtimes: [...runtimes], complete: runtimes.size > 0 && !lower.includes("*") };
+  }
+
+  const normalized = normalizeScriptReference(reference);
+  const matchedRuntimes = new Set();
+  let matched = false;
+  if (normalized && Array.isArray(sourceFiles)) {
+    for (const file of sourceFiles) {
+      if (!scriptReferenceMatches(normalized, file.relative)) continue;
+      matched = true;
+      const fileLower = file.relative.toLowerCase();
+      if (fileLower.endsWith(".lua")) matchedRuntimes.add("lua");
+      else if (/\.(?:js|mjs|cjs)$/.test(fileLower)) matchedRuntimes.add("js");
+    }
+  }
+  return {
+    runtimes: matchedRuntimes.size > 0 ? [...matchedRuntimes] : [...runtimes],
+    complete: matched && matchedRuntimes.size > 0,
+  };
+}
+
+function buildManagedRuntimePlan(resource, sourceFiles, enabled) {
+  const plan = emptyManagedRuntimePlan();
+  if (!enabled) return { plan, complete: true };
+  const scripts = resource && resource.scripts && typeof resource.scripts === "object"
+    ? resource.scripts
+    : null;
+  if (!scripts) return { plan, complete: false };
+  let sawTargetReference = false;
+  let complete = true;
+  for (const lane of ["client", "server", "shared"]) {
+    const references = Array.isArray(scripts[lane]) ? scripts[lane] : [];
+    for (const reference of references) {
+      const info = scriptReferenceRuntimeInfo(reference, sourceFiles);
+      if (!info.complete) complete = false;
+      if (info.runtimes.length === 0) continue;
+      sawTargetReference = true;
+      for (const runtime of info.runtimes) {
+        if (lane === "client" || lane === "shared") {
+          plan[`client${runtime === "lua" ? "Lua" : "Js"}`] = true;
+        }
+        if (lane === "server" || lane === "shared") {
+          plan[`server${runtime === "lua" ? "Lua" : "Js"}`] = true;
+        }
+      }
+    }
+  }
+  if (!sawTargetReference && (resource.hasLua === true || resource.hasJs === true)) {
+    complete = false;
+  }
+  return { plan, complete };
+}
+
+function buildManagedManifest(source, plan) {
   const { content, newline } = removeManagedManifestEntries(source);
-  if (!needsLua && !needsJs) return content;
+  if (!managedRuntimePlanHasScripts(plan)) return content;
   const lines = [
     MANAGED_BLOCK_START,
     `wails_shared_integration '${INSTALL_MARKER}'`,
   ];
-  if (needsLua) lines.push(`shared_script '${SHARED_LUA_PATH}'`);
-  if (needsJs) lines.push(`shared_script '${SHARED_JS_PATH}'`);
+  if (plan.clientLua) lines.push(`client_script '${SHARED_LUA_PATH}'`);
+  if (plan.clientJs) lines.push(`client_script '${SHARED_JS_PATH}'`);
+  if (plan.serverLua) lines.push(`server_script '${SHARED_LUA_PATH}'`);
+  if (plan.serverJs) lines.push(`server_script '${SHARED_JS_PATH}'`);
   lines.push(MANAGED_BLOCK_END, "");
   return `${lines.join(newline)}${content}`;
 }
@@ -610,7 +722,8 @@ async function runInstaller(input) {
       truncated: false,
     },
   };
-  let coverageCallRecords = 0;
+  let coverageEventCallRecords = 0;
+  let coverageRpcCallRecords = 0;
   const pushCoverage = (entry) => {
     summary.coverage.totals.total += 1;
     if (entry.status === "instrumented") summary.coverage.totals.instrumented += 1;
@@ -620,18 +733,43 @@ async function runInstaller(input) {
     else if (entry.status === "failed") summary.coverage.totals.failed += 1;
     if (entry.dynamicOutgoing > 0 || entry.dynamicHandlers > 0) summary.coverage.totals.dynamic += 1;
     if (summary.coverage.resources.length < MAX_COVERAGE_RESOURCES) {
-      const bounded = { ...entry };
-      for (const field of ["outgoing", "handlers", "rpcOutgoing", "rpcHandlers"]) {
+      const bounded = {
+        ...entry,
+        clientLua: entry.clientLua === true,
+        clientJs: entry.clientJs === true,
+        serverLua: entry.serverLua === true,
+        serverJs: entry.serverJs === true,
+        trustedBootstrapIgnored: entry.trustedBootstrapIgnored === true,
+      };
+      // Preserve concrete callback names before generic event records when the global catalog is
+      // bounded. RPCs receive an independent reserved budget so generic records from alphabetically
+      // earlier resources cannot starve later ESX/QB callback handlers after client-ready.
+      for (const field of ["rpcHandlers", "rpcOutgoing", "outgoing", "handlers"]) {
         const values = Array.isArray(entry[field]) ? entry[field] : [];
-        const remaining = Math.max(0, MAX_COVERAGE_CALL_RECORDS - coverageCallRecords);
+        const rpcField = field === "rpcHandlers" || field === "rpcOutgoing";
+        const used = rpcField ? coverageRpcCallRecords : coverageEventCallRecords;
+        const maximum = rpcField ? MAX_COVERAGE_RPC_CALL_RECORDS : MAX_COVERAGE_EVENT_CALL_RECORDS;
+        const remaining = Math.max(0, maximum - used);
         bounded[field] = values.slice(0, remaining);
-        coverageCallRecords += bounded[field].length;
+        if (rpcField) coverageRpcCallRecords += bounded[field].length;
+        else coverageEventCallRecords += bounded[field].length;
         if (bounded[field].length !== values.length) bounded.truncated = true;
       }
       summary.coverage.resources.push(bounded);
     } else summary.coverage.truncated = true;
   };
-  for (const resource of input.resources) {
+  // Cfx resource enumeration order is not stable across boots. Process a normalized copy so the
+  // bounded exact-callsite budget and its fingerprint cannot drift for an unchanged server.
+  const orderedResources = [...input.resources].sort((left, right) => {
+    const leftName = normalizeInstallerResourceName(left && left.name) || "";
+    const rightName = normalizeInstallerResourceName(right && right.name) || "";
+    const leftKey = leftName.toLowerCase();
+    const rightKey = rightName.toLowerCase();
+    if (leftKey < rightKey) return -1;
+    if (leftKey > rightKey) return 1;
+    return leftName < rightName ? -1 : leftName > rightName ? 1 : 0;
+  });
+  for (const resource of orderedResources) {
     try {
       if (!resource || typeof resource !== "object" || Array.isArray(resource)) throw new Error("invalid_resource");
       const name = normalizeInstallerResourceName(resource.name);
@@ -693,22 +831,54 @@ async function runInstaller(input) {
       const ignoredResource = HARD_IGNORED_RESOURCES.has(normalizedName)
         || resource.ignore === true
         || ignoredResources.has(normalizedName);
-      const needsLua = !uninstall && !ignoredResource && resource.hasLua === true;
-      const needsJs = !uninstall && !ignoredResource && resource.hasJs === true;
-      const scan = scanResourceSecurityInventory(
+      const scanResult = scanResourceSecurityInventory(
         nodeFs, nodePath, nodeCrypto, resource, resourcePath, manifestPath, baseManifest,
       );
+      const { sourceFiles, ...scan } = scanResult;
+      const runtimePlanResult = buildManagedRuntimePlan(
+        resource,
+        sourceFiles,
+        !uninstall && !ignoredResource,
+      );
+      const desiredRuntimePlan = runtimePlanResult.plan;
+      const wantsInstrumentation = managedRuntimePlanHasScripts(desiredRuntimePlan);
+      // A known runtime lane can always receive the observation hook. Strict callsite enforcement
+      // is decided separately from the completed coverage result: dynamic/truncated inventories
+      // stay instrumented but run in bounded compatibility mode, preventing a partially catalogued
+      // server handler from deadlocking legitimate cross-resource startup traffic.
+      // Lane knowledge and static-callsite completeness are separate properties. An explicit
+      // client/server Lua or JS declaration remains safe to instrument even when its body is
+      // external, dynamically loaded, or beyond the bounded scanner. Such a resource receives
+      // runtime/startup adjudication instead of creating a native-sender/managed-handler split.
+      const instrumentable = wantsInstrumentation;
+      const runtimePlan = instrumentable ? desiredRuntimePlan : emptyManagedRuntimePlan();
       const status = uninstall
         ? "uninstalled"
-        : ignoredResource ? "ignored" : needsLua || needsJs ? "instrumented" : "unsupported";
+        : ignoredResource ? "ignored" : instrumentable ? "instrumented" : "unsupported";
+      const incompleteOutgoing = !runtimePlanResult.complete
+        && (runtimePlan.clientLua || runtimePlan.clientJs) ? 1 : 0;
+      const incompleteHandlers = !runtimePlanResult.complete
+        && (runtimePlan.serverLua || runtimePlan.serverJs) ? 1 : 0;
+      const catalogScan = status === "instrumented" ? {
+        ...scan,
+        dynamicOutgoing: Math.min(4096, scan.dynamicOutgoing + incompleteOutgoing),
+        dynamicHandlers: Math.min(4096, scan.dynamicHandlers + incompleteHandlers),
+      }
+        : { ...scan, outgoing: [], handlers: [], rpcOutgoing: [], rpcHandlers: [] };
       pushCoverage({
         name,
         status,
         lua: resource.hasLua === true,
         js: resource.hasJs === true,
-        ...scan,
+        clientLua: status === "instrumented" && runtimePlan.clientLua,
+        clientJs: status === "instrumented" && runtimePlan.clientJs,
+        serverLua: status === "instrumented" && runtimePlan.serverLua,
+        serverJs: status === "instrumented" && runtimePlan.serverJs,
+        trustedBootstrapIgnored: ignoredResource && HARD_IGNORED_RESOURCES.has(normalizedName),
+        ...catalogScan,
       });
       const wantsAutoClientLoader = autoClientLoaderEnabled
+        && status === "instrumented"
         && !ignoredResource
         && !AUTO_CLIENTLOADER_IGNORED_RESOURCES.has(normalizedName);
       let transformedManifest = baseManifest;
@@ -740,7 +910,7 @@ async function runInstaller(input) {
           summary.clientLoader.skipped += 1;
         }
       }
-      const next = buildManagedManifest(transformedManifest, needsLua, needsJs);
+      const next = buildManagedManifest(transformedManifest, runtimePlan);
       const nextHash = sha256Text(nodeCrypto, next);
       if (autoClientLoaderManaged) {
         const nextState = {
@@ -768,7 +938,7 @@ async function runInstaller(input) {
       const hadManagedEntry = /@Wails\/stuff\//i.test(original) || /wails_shared_integration/i.test(original);
       replaceFileWithRollback(nodeFs, nodePath, manifestPath, next);
       if (!autoClientLoaderManaged && clientLoaderState) nodeFs.rmSync(statePath, { force: true });
-      if (ignoredResource || (!needsLua && !needsJs)) summary.removed += 1;
+      if (ignoredResource || !managedRuntimePlanHasScripts(runtimePlan)) summary.removed += 1;
       else if (hadManagedEntry) summary.updated += 1;
       else summary.installed += 1;
     } catch (error) {
@@ -799,6 +969,11 @@ async function runInstaller(input) {
       status: entry.status,
       lua: entry.lua,
       js: entry.js,
+      clientLua: entry.clientLua,
+      clientJs: entry.clientJs,
+      serverLua: entry.serverLua,
+      serverJs: entry.serverJs,
+      trustedBootstrapIgnored: entry.trustedBootstrapIgnored,
       sourceHash: entry.sourceHash,
       outgoing: [...entry.outgoing].sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b))),
       handlers: [...entry.handlers].sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b))),
@@ -850,6 +1025,9 @@ function installRuntimeHooks() {
   const trustedError = Error;
   const trustedDateNow = Date.now.bind(Date);
   const originalGetGameTimer = globalThis.GetGameTimer;
+  const originalGetNumResourceMetadata = globalThis.GetNumResourceMetadata;
+  const originalGetResourceMetadata = globalThis.GetResourceMetadata;
+  const originalGetInvokingResource = globalThis.GetInvokingResource;
   const lastObservation = new Map();
   const currentResourceName = typeof GetCurrentResourceName === "function" ? GetCurrentResourceName() : "";
 
@@ -861,7 +1039,6 @@ function validEventName(eventName) {
 // Match WaveShield's native-route exclusions for FiveM bootstrap and control-plane events. These
 // events must be able to initialize map/session/spawn state before protected business traffic.
 const ignoredEventExact = new Set([
-  "ox_lib:validateCallback",
   "onResourceStarting",
   "mumbleDisconnected",
   "entityDamaged",
@@ -911,8 +1088,6 @@ const ignoredEventExact = new Set([
 ]);
 const ignoredEventPrefixes = [
   "__wails_clientloader:",
-  "__cfx_export_Wails_",
-  "__cfx_export_WaveShield_",
   "__cfx_internal:",
   "__cfx_nui:",
   "txaLogger:",
@@ -923,9 +1098,31 @@ const ignoredEventPrefixes = [
   "_WS:webrtc:",
 ];
 
+// ox_lib/esx_lib callbacks are Lua-only. A .lua manifest reference must never grant their native
+// __ox_cb_/__xLib_cb_ protocol to a JavaScript VM in a mixed-runtime resource; JS calls using the
+// same event names continue through normal Wails network authorization.
+const trustedOxCallbackProtocol = false;
+const trustedXlibCallbackProtocol = false;
+
+function isTrustedFrameworkCallbackEvent(eventName) {
+  if (!validEventName(eventName)) return false;
+  const normalized = eventName.toLowerCase();
+  return trustedOxCallbackProtocol
+      && (normalized === "ox_lib:validatecallback" || normalized.startsWith("__ox_cb_"))
+    || trustedXlibCallbackProtocol
+      && (normalized === "xlib:validatecallback" || normalized.startsWith("__xlib_cb_"));
+}
+
+// Cfx exports are resolved over the local event bus. Do not add this prefix to
+// ignoredEventPrefixes: that list is also used by emitNet/TriggerServerEvent, whereas export
+// lookup needs an exception only from the client-local emit/TriggerEvent callsite guard.
+function isCfxLocalExportEvent(eventName) {
+  return validEventName(eventName) && eventName.startsWith("__cfx_export_");
+}
+
 function isIgnoredEvent(eventName) {
   if (!validEventName(eventName)) return false;
-  if (ignoredEventExact.has(eventName)
+  if (ignoredEventExact.has(eventName) || isTrustedFrameworkCallbackEvent(eventName)
       || ignoredEventPrefixes.some((prefix) => eventName.startsWith(prefix))) return true;
   try {
     const wailsExports = globalThis.exports && globalThis.exports.Wails;
@@ -1176,12 +1373,64 @@ function isIgnoredEvent(eventName) {
   } else {
     const clientNetworkEvents = new Set();
     const localEventDispatchActive = new Set();
+    const declaredExternalClientSources = new Set();
+    const declaredExternalClientPrefixes = [];
+    if (typeof originalGetNumResourceMetadata === "function"
+        && typeof originalGetResourceMetadata === "function") {
+      for (const metadataKey of ["client_script", "shared_script"]) {
+        let count = 0;
+        try { count = Number(originalGetNumResourceMetadata(currentResourceName, metadataKey)); } catch (_) {}
+        if (!Number.isSafeInteger(count) || count < 0 || count > 1024) continue;
+        for (let index = 0; index < count; index += 1) {
+          let sourcePath;
+          try { sourcePath = originalGetResourceMetadata(currentResourceName, metadataKey, index); }
+          catch (_) { continue; }
+          if (typeof sourcePath !== "string") continue;
+          sourcePath = sourcePath.replaceAll("\\", "/");
+          const lower = sourcePath.toLowerCase();
+          if (sourcePath.startsWith("@") && !lower.startsWith("@wails/stuff/shared/")
+              && /\.(?:js|mjs|cjs)$/.test(lower) && sourcePath.length <= 512
+              && !/[\0\r\n]/.test(sourcePath) && !sourcePath.includes("../")) {
+            const wildcardAt = sourcePath.indexOf("*");
+            if (wildcardAt >= 0) {
+              const prefix = sourcePath.slice(0, wildcardAt);
+              if (prefix.length >= 3 && prefix.indexOf("/", 1) >= 0) {
+                declaredExternalClientPrefixes.push(prefix);
+              }
+            } else declaredExternalClientSources.add(sourcePath);
+          }
+        }
+      }
+    }
     function managedCallerInfo() {
       if (!currentResourceName) return null;
       let stack = "";
       try { stack = String(new trustedError().stack || ""); } catch (_) { return null; }
       const normalized = stack.replaceAll("\\", "/");
       for (const line of normalized.split("\n")) {
+        for (const sourcePath of declaredExternalClientSources) {
+          const externalPath = sourcePath.slice(1);
+          if (!line.includes(`@${externalPath}`) && !line.includes(`/${externalPath}`)) continue;
+          const location = line.match(/:(\d+):(\d+)\)?\s*$/);
+          const sourceLine = location && Number(location[1]);
+          if (Number.isSafeInteger(sourceLine) && sourceLine >= 1 && sourceLine <= 10_000_000) {
+            return { file: sourcePath, line: sourceLine };
+          }
+        }
+        for (const prefix of declaredExternalClientPrefixes) {
+          const externalPrefix = prefix.slice(1);
+          if (!line.includes(`@${externalPrefix}`) && !line.includes(`/${externalPrefix}`)) continue;
+          const location = line.match(/:(\d+):(\d+)\)?\s*$/);
+          const sourceLine = location && Number(location[1]);
+          if (Number.isSafeInteger(sourceLine) && sourceLine >= 1 && sourceLine <= 10_000_000) {
+            const markerIndex = Math.max(line.indexOf(`@${externalPrefix}`), line.indexOf(`/${externalPrefix}`));
+            const locationStart = line.lastIndexOf(`:${location[1]}:${location[2]}`);
+            const externalFile = line.slice(markerIndex, locationStart).replace(/^\//, "@");
+            if (/\.(?:js|mjs|cjs)$/i.test(externalFile)) {
+              return { file: externalFile, line: sourceLine };
+            }
+          }
+        }
         const markers = [`@${currentResourceName}/`, `/${currentResourceName}/`];
         for (const marker of markers) {
           const markerIndex = line.indexOf(marker);
@@ -1201,14 +1450,6 @@ function isIgnoredEvent(eventName) {
       return null;
     }
 
-    function trustedCfxExportLookup(eventName) {
-      if (!validEventName(eventName) || !eventName.startsWith("__cfx_export_")) return false;
-      let stack = "";
-      try { stack = String(new trustedError().stack || "").replaceAll("\\", "/"); } catch (_) { return false; }
-      // FiveM's V8 export proxy resolves legacy exports through emit() at main.js:588.
-      return /citizen:\/scripting\/v8\/main\.js:588(?::\d+)?\)?(?:\s|$)/.test(stack);
-    }
-
     function authoritativeServerCallback() {
       if (Number(globalThis.source) !== 65535 || typeof GetInvokingResource !== "function") return false;
       try {
@@ -1219,11 +1460,30 @@ function isIgnoredEvent(eventName) {
       }
     }
 
+    function installedResourceLocalCallback(eventName) {
+      if (!validEventName(eventName) || ![
+        "setupcharacter", "multicharacter", ":setup", "character:init",
+        "initialize", "initialise", ":init", ":ready", ":loaded", "playerloaded",
+        "loadplayer", "session:start", "session:ready", "playerjoining",
+      ].some((marker) => eventName.toLowerCase().includes(marker))) return false;
+      if (typeof originalGetInvokingResource !== "function"
+          || typeof originalGetResourceMetadata !== "function") return false;
+      try {
+        const invokingResource = originalGetInvokingResource();
+        return typeof invokingResource === "string" && invokingResource.length >= 1
+          && invokingResource.length <= 128
+          && originalGetResourceMetadata(invokingResource, "wails_shared_integration", 0) === "2";
+      } catch (_) {
+        return false;
+      }
+    }
+
     function guardedClientHandler(eventName, callback) {
       if (typeof callback !== "function") return callback;
       return function (...args) {
         if (clientNetworkEvents.has(eventName)
             && !authoritativeServerCallback()
+            && !installedResourceLocalCallback(eventName)
             && !localEventDispatchActive.has(eventName)) return undefined;
         return callback(...args);
       };
@@ -1267,8 +1527,14 @@ function isIgnoredEvent(eventName) {
       if (typeof originalLocalTrigger !== "function") continue;
       globalThis[localTriggerName] = function (eventName, ...args) {
         if (!validEventName(eventName)) return undefined;
-        if (isIgnoredEvent(eventName)) return originalLocalTrigger(eventName, ...args);
-        if (!managedCallerInfo() && !trustedCfxExportLookup(eventName)) return undefined;
+        if (isCfxLocalExportEvent(eventName) || isIgnoredEvent(eventName)) {
+          return originalLocalTrigger(eventName, ...args);
+        }
+        // Purely local events cannot reach a net-safe handler. Keep framework initialization
+        // native even for manifest-declared external chunks; provenance remains mandatory only
+        // when a local dispatch targets a network-registered event.
+        if (!clientNetworkEvents.has(eventName)) return originalLocalTrigger(eventName, ...args);
+        if (!managedCallerInfo()) return undefined;
         const nestedDispatch = localEventDispatchActive.has(eventName);
         if (clientNetworkEvents.has(eventName)) localEventDispatchActive.add(eventName);
         try {
@@ -1323,7 +1589,13 @@ function isIgnoredEvent(eventName) {
       // Missing bridge/session state is the first join phase. Keep the native route live until the
       // server's authenticated ready witness closes that bootstrap phase.
       if (typeof authorizer !== "function") return "pending";
-      try { return authorizer(eventName, caller.file, caller.line, rpcName || ""); } catch (_) { return false; }
+      try { return authorizer(eventName, caller.file, caller.line, rpcName || ""); } catch (_) {
+        // A Wails-only restart invalidates cached export closures in already-running resources.
+        // Re-probe on the next call without dropping this resource's current startup event.
+        installedEventAuthorizer = null;
+        lastInstalledEventAuthorizerProbeAt = null;
+        return "pending";
+      }
     }
 
     function installedEventElapsed(now, queuedAt) {

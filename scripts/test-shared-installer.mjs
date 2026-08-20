@@ -109,6 +109,14 @@ for (const criticalResource of [
   assert.ok(hardIgnoredResourcesBlock.includes(`"${criticalResource}"`),
     `${criticalResource} must remain outside both Wails installer hooks`);
 }
+assert.match(sharedLua, /local function isCfxLocalExportEvent/);
+assert.match(sharedJs, /function isCfxLocalExportEvent/);
+assert.doesNotMatch(sharedLua, /\n\s*'__cfx_export_',/,
+  "the generic Cfx export prefix must never bypass Lua network-event authorization");
+assert.doesNotMatch(sharedJs, /\n\s*"__cfx_export_",/,
+  "the generic Cfx export prefix must never bypass JS network-event authorization");
+assert.doesNotMatch(sharedLua, /'__cfx_export_(?:Wails|WaveShield)_'/);
+assert.doesNotMatch(sharedJs, /"__cfx_export_(?:Wails|WaveShield)_"/);
 assert.match(sharedJs, /AUTO_CLIENTLOADER_IGNORED_RESOURCES = HARD_IGNORED_RESOURCES/);
 assert.match(sharedJs, /`client_script '\$\{CLIENTLOADER_PATH\}'`/);
 assert.doesNotMatch(sharedJs, /function knownCoreClientLoader/);
@@ -426,6 +434,9 @@ const luaClientGateResults = runLuaVector(`
   function IsDuplicityVersion() return false end
   function GetCurrentResourceName() return 'managed_resource' end
   function GetInvokingResource() return invokingResource end
+  function GetResourceMetadata(resource, key)
+    return resource == 'cross_resource' and key == 'wails_shared_integration' and '2' or nil
+  end
   function AddEventHandler(eventName, callback)
     callbacks[eventName] = callbacks[eventName] or {}
     callbacks[eventName][#callbacks[eventName] + 1] = callback
@@ -452,47 +463,61 @@ const luaClientGateResults = runLuaVector(`
     assert(runtimeKind == 'lua')
     return function(eventName, _, _, rpcName)
       intents[#intents + 1] = eventName .. '|' .. tostring(rpcName)
-      return true
+      return eventName ~= '__cfx_export_Wails_forged'
     end
   end
   function exports.Wails:ObserveInstalledAction() return true end
   ${sharedLua}
-  RegisterNetEvent('server:update', function() netCallbackCalls = netCallbackCalls + 1 end)
+  RegisterNetEvent('server:setup', function() netCallbackCalls = netCallbackCalls + 1 end)
   AddEventHandler('local:only', function() localCallbackCalls = localCallbackCalls + 1 end)
   local managedCall = assert(load("return function() TriggerServerEvent('inventory:take', 7) end", '@managed_resource/client.lua'))()
   managedCall()
   local managedRpcCall = assert(load("return function() TriggerServerEvent('esx:triggerServerCallback', 'inventory:get') end", '@managed_resource/client.lua'))()
   managedRpcCall()
+  local forgedExportNetwork = assert(load([[return function()
+    TriggerServerEvent('__cfx_export_Wails_forged', 8)
+    TriggerLatentServerEvent('__cfx_export_Wails_forged', 25000, 8)
+  end]], '@managed_resource/client.lua'))()
+  forgedExportNetwork()
   debug.getinfo = function() return { source = '@managed_resource/client.lua', currentline = 1 } end
   TriggerServerEvent('inventory:executor', 9)
   source, invokingResource = 0, 'managed_resource'
-  for _, callback in ipairs(callbacks['server:update']) do callback(1) end
+  for _, callback in ipairs(callbacks['server:setup']) do callback(1) end
+  source, invokingResource = 0, 'cross_resource'
+  for _, callback in ipairs(callbacks['server:setup']) do callback(11) end
   source, invokingResource = 65535, 'executor_resource'
-  for _, callback in ipairs(callbacks['server:update']) do callback(2) end
+  for _, callback in ipairs(callbacks['server:setup']) do callback(2) end
   source, invokingResource = 65535, nil
-  for _, callback in ipairs(callbacks['server:update']) do callback(3) end
+  for _, callback in ipairs(callbacks['server:setup']) do callback(3) end
   source, invokingResource = 0, 'managed_resource'
-  local managedLocalCall = assert(load("return function() TriggerEvent('server:update', 4); TriggerEvent('local:only', 4) end", '@managed_resource/client.lua'))()
+  local managedLocalCall = assert(load("return function() TriggerEvent('server:setup', 4); TriggerEvent('local:only', 4) end", '@managed_resource/client.lua'))()
   managedLocalCall()
-  rawTriggerEvent('server:update', 5)
-  TriggerEventInternal('server:update', 6)
+  rawTriggerEvent('server:setup', 5)
+  TriggerEventInternal('server:setup', 6)
   TriggerEventInternal('local:only', 6)
   TriggerServerEventInternal('inventory:internal', 10)
+  local managedOxCall = assert(load(
+    "return function() TriggerServerEvent('__ox_cb_forged') end",
+    '@managed_resource/client.lua'
+  ))()
+  managedOxCall()
   return #sent, #intents, sent[1], sent[2], sent[3], intents[1], intents[2], netCallbackCalls, localCallbackCalls,
     TriggerEventInternal == rawTriggerEventInternal and TriggerServerEventInternal == rawTriggerServerEventInternal
-      and TriggerLatentServerEventInternal == rawTriggerLatentServerEventInternal and 'preserved' or 'replaced'
-`, 10);
+      and TriggerLatentServerEventInternal == rawTriggerLatentServerEventInternal and 'preserved' or 'replaced',
+    intents[5]
+`, 11);
 assert.deepEqual(luaClientGateResults, [
-  3,
-  2,
+  4,
+  5,
   "inventory:take:7",
   "esx:triggerServerCallback:inventory:get",
   "inventory:internal:10",
   "inventory:take|",
   "esx:triggerServerCallback|inventory:get",
-  2,
+  3,
   2,
   "preserved",
+  "__ox_cb_forged|",
 ]);
 
 const luaBootstrapBypassResults = runLuaVector(`
@@ -528,7 +553,7 @@ const luaBootstrapBypassResults = runLuaVector(`
   AddEventHandler('getMapDirectives', function(add)
     add('spawnpoint', function() mapDirectiveCalls = mapDirectiveCalls + 1 end)
   end)
-  AddEventHandler('__cfx_export_spawnmanager_setAutoSpawn', function(setCB)
+  AddEventHandler('__cfx_export_es_extended_getSharedObject', function(setCB)
     setCB(function(value) exportCall = value end)
   end)
   TriggerEvent('getMapDirectives', function(key, callback)
@@ -536,12 +561,16 @@ const luaBootstrapBypassResults = runLuaVector(`
   end)
   TriggerEvent('onClientMapStart')
   TriggerServerEvent('mapmanager:changeGameType', 11)
-  local schedulerLookup = assert(load(string.rep(string.char(10), 706) .. [[return function(eventName, cb)
-  TriggerEvent(eventName, cb)
-end]], '@citizen:/scripting/lua/scheduler.lua'))()
+  local crossResourceLookup = assert(load([[return function(eventName, cb)
+    TriggerEvent(eventName, cb)
+  end]], '@@es_extended/imports.lua'))()
   local resolvedExport = nil
-  schedulerLookup('__cfx_export_spawnmanager_setAutoSpawn', function(fn) resolvedExport = fn end)
+  crossResourceLookup('__cfx_export_es_extended_getSharedObject', function(fn) resolvedExport = fn end)
   if resolvedExport then resolvedExport(true) end
+  local forgedNetwork = assert(load([[return function()
+    TriggerServerEvent('__cfx_export_Wails_forged', 12)
+  end]], '@@managed_resource/client.lua'))()
+  forgedNetwork()
   return callbackCalls, mapDirectiveCalls, #sent, sent[1], bridgeCalls,
     exportCall and 'export-resolved' or 'export-missing'
 `, 6);
@@ -550,7 +579,7 @@ assert.deepEqual(luaBootstrapBypassResults, [
   1,
   1,
   "mapmanager:changeGameType:11",
-  0,
+  1,
   "export-resolved",
 ]);
 
@@ -835,6 +864,226 @@ assert.deepEqual(luaDeclaredClientloaderResults, [
   "randale:player:requestLoad|scripts/core/client/main.lua|1",
 ]);
 
+const luaDeclaredExternalResults = runLuaVector(`
+  local sent, intents = {}, {}
+  function IsDuplicityVersion() return false end
+  function GetCurrentResourceName() return 'managed_resource' end
+  function GetInvokingResource() return nil end
+  function GetNumResourceMetadata(_, key) return key == 'client_script' and 2 or 0 end
+  function GetResourceMetadata(_, key, index)
+    if key == 'client_script' and index == 0 then return '@es_extended/imports.lua' end
+    if key == 'client_script' and index == 1 then return '@ox_lib/**/*.lua' end
+  end
+  function TriggerServerEvent(eventName) sent[#sent + 1] = eventName end
+  exports = { Wails = {} }
+  function exports.Wails:RegisterInstalledEventBridge()
+    return function(eventName, file)
+      intents[#intents + 1] = eventName .. '|' .. file
+      return true
+    end
+  end
+  function exports.Wails:ObserveInstalledAction() return true end
+  ${sharedLua}
+  assert(load("return function() TriggerServerEvent('framework:setup') end",
+    '@@es_extended/imports.lua'))()()
+  assert(load("return function() TriggerServerEvent('framework:ready') end",
+    '@@ox_lib/modules/init.lua'))()()
+  assert(load("return function() TriggerServerEvent('framework:forged') end",
+    '@@rogue/file.lua'))()()
+  return #sent, #intents, sent[1], sent[2], intents[1], intents[2]
+`, 6);
+assert.deepEqual(luaDeclaredExternalResults, [
+  2,
+  2,
+  "framework:setup",
+  "framework:ready",
+  "framework:setup|@es_extended/imports.lua",
+  "framework:ready|@ox_lib/modules/init.lua",
+], "only exact or wildcard manifest-declared external Lua chunks may create bridge intents");
+
+const luaFrameworkCallbackProtocolResults = runLuaVector(`
+  local sent, bridgeCalls = {}, 0
+  function IsDuplicityVersion() return false end
+  function GetCurrentResourceName() return 'consumer' end
+  function GetInvokingResource() return nil end
+  function GetNumResourceMetadata(_, key) return key == 'client_script' and 1 or 0 end
+  function GetResourceMetadata(_, key, index)
+    return key == 'client_script' and index == 0 and '@ox_lib/init.lua' or nil
+  end
+  function TriggerServerEvent(eventName) sent[#sent + 1] = eventName end
+  exports = { Wails = {} }
+  function exports.Wails:RegisterInstalledEventBridge()
+    return function() bridgeCalls = bridgeCalls + 1 return false end
+  end
+  function exports.Wails:ObserveInstalledAction() return true end
+  ${sharedLua}
+  local callbackModule = assert(load([[return function()
+    TriggerServerEvent('ox_lib:validateCallback', 'framework:load', 'consumer', 'key')
+    TriggerServerEvent('__ox_cb_framework:load', 'consumer', 'key')
+  end]], '@@ox_lib/imports/callback/client.lua'))()
+  callbackModule()
+  return #sent, sent[1], sent[2], bridgeCalls
+`, 4);
+assert.deepEqual(luaFrameworkCallbackProtocolResults, [
+  2,
+  "ox_lib:validateCallback",
+  "__ox_cb_framework:load",
+  0,
+], "manifest-trusted ox_lib dynamic callbacks must retain their complete native Lua protocol");
+
+const luaForgedTrustedFrameworkCallbackResults = runLuaVector(`
+  local sent, bridgeCalls = {}, 0
+  function IsDuplicityVersion() return false end
+  function GetCurrentResourceName() return 'consumer' end
+  function GetInvokingResource() return nil end
+  function GetNumResourceMetadata(_, key) return key == 'client_script' and 1 or 0 end
+  function GetResourceMetadata(_, key, index)
+    return key == 'client_script' and index == 0 and '@ox_lib/init.lua' or nil
+  end
+  function TriggerServerEvent(eventName) sent[#sent + 1] = eventName end
+  exports = { Wails = {} }
+  function exports.Wails:RegisterInstalledEventBridge()
+    return function() bridgeCalls = bridgeCalls + 1 return false end
+  end
+  function exports.Wails:ObserveInstalledAction() return true end
+  ${sharedLua}
+  assert(load("return function() TriggerServerEvent('__ox_cb_inventory:take') end",
+    '@@consumer/client.lua'))()()
+  return #sent, bridgeCalls
+`, 2);
+assert.deepEqual(luaForgedTrustedFrameworkCallbackResults, [0, 1],
+  "a trusted ox_lib manifest must not bypass Wails outside the real callback library frame");
+
+const luaForgedLibraryPrefixCallbackResults = runLuaVector(`
+  local sent, bridgeCalls = {}, 0
+  function IsDuplicityVersion() return false end
+  function GetCurrentResourceName() return 'consumer' end
+  function GetInvokingResource() return nil end
+  function GetNumResourceMetadata(_, key) return key == 'client_script' and 1 or 0 end
+  function GetResourceMetadata(_, key, index)
+    return key == 'client_script' and index == 0 and '@ox_lib/init.lua' or nil
+  end
+  function TriggerServerEvent(eventName) sent[#sent + 1] = eventName end
+  exports = { Wails = {} }
+  function exports.Wails:RegisterInstalledEventBridge()
+    return function() bridgeCalls = bridgeCalls + 1 return false end
+  end
+  function exports.Wails:ObserveInstalledAction() return true end
+  ${sharedLua}
+  assert(load("return function() TriggerServerEvent('__ox_cb_inventory:take') end",
+    '@@ox_lib/imports/callback/forged.lua'))()()
+  return #sent, bridgeCalls
+`, 2);
+assert.deepEqual(luaForgedLibraryPrefixCallbackResults, [0, 0],
+  "a spoofed sibling chunk must get neither the native protocol nor a managed callsite capability");
+
+const luaXlibCallbackProtocolResults = runLuaVector(`
+  local sent, bridgeCalls = {}, 0
+  function IsDuplicityVersion() return false end
+  function GetCurrentResourceName() return 'consumer' end
+  function GetInvokingResource() return nil end
+  function GetNumResourceMetadata(_, key) return key == 'client_script' and 1 or 0 end
+  function GetResourceMetadata(_, key, index)
+    return key == 'client_script' and index == 0 and '@esx_lib/imports.lua' or nil
+  end
+  function TriggerServerEvent(eventName) sent[#sent + 1] = eventName end
+  exports = { Wails = {} }
+  function exports.Wails:RegisterInstalledEventBridge()
+    return function() bridgeCalls = bridgeCalls + 1 return false end
+  end
+  function exports.Wails:ObserveInstalledAction() return true end
+  ${sharedLua}
+  local callbackModule = assert(load([[return function()
+    TriggerServerEvent('xLib:validateCallback', 'framework:load', 'consumer', 'key')
+    TriggerServerEvent('__xLib_cb_framework:load', 'consumer', 'key')
+  end]], '@@esx_lib/imports/callback/client.lua'))()
+  callbackModule()
+  return #sent, sent[1], sent[2], bridgeCalls
+`, 4);
+assert.deepEqual(luaXlibCallbackProtocolResults, [
+  2,
+  "xLib:validateCallback",
+  "__xLib_cb_framework:load",
+  0,
+], "the actual @esx_lib Lua import must retain xLib's complete native callback protocol");
+
+const luaFrameworkValidateRegistrationResults = runLuaVector(`
+  local registrations = {}
+  function IsDuplicityVersion() return true end
+  function GetCurrentResourceName() return 'ox_lib' end
+  function GetNumResourceMetadata() return 0 end
+  function GetResourceMetadata() return nil end
+  function RegisterNetEvent(eventName, callback)
+    registrations[#registrations + 1] = eventName .. '|' .. type(callback)
+    return #registrations
+  end
+  function RegisterServerEvent(eventName, callback) return RegisterNetEvent(eventName, callback) end
+  function AddEventHandler() return 1 end
+  function RemoveEventHandler() end
+  exports = { Wails = {
+    ConsumeInstalledServerEvent = function() return false end,
+    CheckInstalledConvarAccess = function() return false end,
+    CheckInstalledHttpRequest = function() return false end,
+  } }
+  ${sharedLua}
+  assert(load([[return function()
+    RegisterNetEvent('ox_lib:validateCallback', function() end)
+  end]], '@@ox_lib/resource/callbacks/shared.lua'))()()
+  return registrations[1]
+`, 1);
+assert.deepEqual(luaFrameworkValidateRegistrationResults, ["ox_lib:validateCallback|function"],
+  "ox_lib's exact server validation handler must stay on its native callback route");
+
+const luaXlibValidateRegistrationResults = runLuaVector(`
+  local registrations = {}
+  function IsDuplicityVersion() return true end
+  function GetCurrentResourceName() return 'esx_lib' end
+  function GetNumResourceMetadata() return 0 end
+  function GetResourceMetadata() return nil end
+  function RegisterNetEvent(eventName, callback)
+    registrations[#registrations + 1] = eventName .. '|' .. type(callback)
+    return #registrations
+  end
+  function RegisterServerEvent(eventName, callback) return RegisterNetEvent(eventName, callback) end
+  function AddEventHandler() return 1 end
+  function RemoveEventHandler() end
+  exports = { Wails = {
+    ConsumeInstalledServerEvent = function() return false end,
+    CheckInstalledConvarAccess = function() return false end,
+    CheckInstalledHttpRequest = function() return false end,
+  } }
+  ${sharedLua}
+  assert(load([[return function()
+    RegisterNetEvent('xLib:validateCallback', function() end)
+  end]], '@@esx_lib/resource/callback/shared.lua'))()()
+  return registrations[1]
+`, 1);
+assert.deepEqual(luaXlibValidateRegistrationResults, ["xLib:validateCallback|function"],
+  "esx_lib's exact server validation handler must stay on its native callback route");
+
+const luaOppositeLaneCallbackResults = runLuaVector(`
+  local sent, bridgeCalls = {}, 0
+  function IsDuplicityVersion() return false end
+  function GetCurrentResourceName() return 'consumer' end
+  function GetInvokingResource() return nil end
+  function GetNumResourceMetadata(_, key) return key == 'server_script' and 1 or 0 end
+  function GetResourceMetadata(_, key, index)
+    return key == 'server_script' and index == 0 and '@ox_lib/init.lua' or nil
+  end
+  function TriggerServerEvent(eventName) sent[#sent + 1] = eventName end
+  exports = { Wails = {} }
+  function exports.Wails:RegisterInstalledEventBridge()
+    return function() bridgeCalls = bridgeCalls + 1 return false end
+  end
+  function exports.Wails:ObserveInstalledAction() return true end
+  ${sharedLua}
+  assert(load("return function() TriggerServerEvent('__ox_cb_forged') end",
+    '@@consumer/client.lua'))()()
+  return #sent, bridgeCalls
+`, 2);
+assert.deepEqual(luaOppositeLaneCallbackResults, [0, 1],
+  "a server-only Lua import must not grant the ox callback bypass to the client VM");
+
 const luaCfxDoubleAtSourceResults = runLuaVector(`
   local sent, intents = {}, {}
   function IsDuplicityVersion() return false end
@@ -1097,10 +1346,20 @@ const clientEventRuntime = {
   Map,
   GetCurrentResourceName: () => "managed_resource",
   GetInvokingResource: () => clientInvokingResource,
+  GetNumResourceMetadata: (_resource, key) => key === "client_script" ? 2 : 0,
+  GetResourceMetadata(resource, key, index) {
+    if (resource === "cross_resource" && key === "wails_shared_integration") return "2";
+    if (key === "client_script" && index === 0) return "@es_extended/imports.js";
+    if (key === "client_script" && index === 1) return "@ox_lib/**/*.js";
+    return null;
+  },
   IsDuplicityVersion: () => false,
   TriggerServerEventInternal(eventName, ...args) { emittedEvents.push({ eventName, args }); },
   emitNet(eventName, ...args) {
     return clientEventRuntime.TriggerServerEventInternal(eventName, ...args);
+  },
+  TriggerLatentServerEvent(eventName, bps, ...args) {
+    emittedEvents.push({ eventName, bps, args });
   },
   TriggerEventInternal(eventName, ...args) {
     for (const callback of clientNetHandlers.get(eventName) || []) callback(...args);
@@ -1123,7 +1382,7 @@ const clientEventRuntime = {
         assert.equal(runtimeKind, "js");
         return (eventName, file, line, rpcName) => {
           eventIntents.push({ eventName, file, line, rpcName });
-          return true;
+          return eventName !== "__cfx_export_Wails_forged";
         };
       },
     },
@@ -1148,8 +1407,7 @@ vm.runInContext(`
   emit("__cfx_export_spawnmanager_setAutoSpawn", (fn) => { resolvedExport = fn; });
   if (resolvedExport) resolvedExport(true);
 `, clientEventContext, {
-  filename: "citizen:/scripting/v8/main.js",
-  lineOffset: 585,
+  filename: "@es_extended/imports.js",
   timeout: 5000,
 });
 assert.equal(clientExportCall, true, "FiveM's V8 export proxy must retain its native emit route");
@@ -1172,6 +1430,20 @@ assert.deepEqual(emittedEvents[1], {
   eventName: "QBCore:Server:TriggerCallback",
   args: ["garage:get", 8],
 });
+vm.runInContext("emitNet('__cfx_export_Wails_forged', 9)", clientEventContext, {
+  filename: "@managed_resource/client.js",
+  timeout: 5000,
+});
+assert.equal(eventIntents[2].eventName, "__cfx_export_Wails_forged");
+assert.equal(emittedEvents.length, 2,
+  "the local export exception must never bypass JS network-event authorization");
+vm.runInContext("TriggerLatentServerEvent('__cfx_export_Wails_forged', 25000, 9)", clientEventContext, {
+  filename: "@managed_resource/client.js",
+  timeout: 5000,
+});
+assert.equal(eventIntents[3].eventName, "__cfx_export_Wails_forged");
+assert.equal(emittedEvents.length, 2,
+  "the local export exception must never bypass JS latent-event authorization");
 clientEventRuntime.Error = class ForgedError {
   stack = "at forged (@managed_resource/client.js:1:1)";
 };
@@ -1182,44 +1454,107 @@ clientEventRuntime.emitNet("mapmanager:changeGameType", 11);
 assert.equal(clientBootstrapCallbackCalls, 0, "bootstrap callback has not been registered yet");
 assert.deepEqual(emittedEvents[2], { eventName: "mapmanager:changeGameType", args: [11] },
   "FiveM mapmanager traffic must use its native network route");
-clientEventRuntime.onNet("server:update", () => { clientNetCallbackCalls += 1; });
-clientEventRuntime.RegisterNetEvent("server:direct");
-clientEventRuntime.AddEventHandler("server:direct", () => { clientDirectCallbackCalls += 1; });
+clientEventRuntime.onNet("server:setup", () => { clientNetCallbackCalls += 1; });
+clientEventRuntime.RegisterNetEvent("server:setup-direct");
+clientEventRuntime.AddEventHandler("server:setup-direct", () => { clientDirectCallbackCalls += 1; });
 clientEventRuntime.AddEventHandler("local:only", () => { clientLocalCallbackCalls += 1; });
 clientEventRuntime.AddEventHandler("onClientMapStart", () => { clientBootstrapCallbackCalls += 1; });
 clientEventRuntime.emit("onClientMapStart", 2);
 assert.equal(clientBootstrapCallbackCalls, 1, "FiveM map bootstrap must bypass the client callsite gate");
 clientEventRuntime.source = 0;
 clientInvokingResource = "managed_resource";
-for (const callback of clientNetHandlers.get("server:update")) callback(1);
-for (const callback of clientNetHandlers.get("server:direct")) callback(1);
+for (const callback of clientNetHandlers.get("server:setup")) callback(1);
+for (const callback of clientNetHandlers.get("server:setup-direct")) callback(1);
 for (const callback of clientNetHandlers.get("local:only")) callback(1);
+clientInvokingResource = "cross_resource";
+for (const callback of clientNetHandlers.get("server:setup")) callback(11);
+for (const callback of clientNetHandlers.get("server:setup-direct")) callback(11);
 clientEventRuntime.source = 65535;
 clientInvokingResource = "executor_resource";
-for (const callback of clientNetHandlers.get("server:update")) callback(2);
+for (const callback of clientNetHandlers.get("server:setup")) callback(2);
 clientInvokingResource = null;
-for (const callback of clientNetHandlers.get("server:update")) callback(3);
-for (const callback of clientNetHandlers.get("server:direct")) callback(3);
+for (const callback of clientNetHandlers.get("server:setup")) callback(3);
+for (const callback of clientNetHandlers.get("server:setup-direct")) callback(3);
 clientEventRuntime.source = 0;
 clientInvokingResource = "managed_resource";
-vm.runInContext("emit('server:update', 4); emit('server:direct', 4)", clientEventContext, {
+vm.runInContext("emit('server:setup', 4); emit('server:setup-direct', 4)", clientEventContext, {
   filename: "@managed_resource/client.js",
   timeout: 5000,
 });
-rawClientEmit("server:update", 5);
-rawClientEmit("server:direct", 5);
-clientEventRuntime.TriggerEventInternal("server:update", 6);
+rawClientEmit("server:setup", 5);
+rawClientEmit("server:setup-direct", 5);
+clientEventRuntime.TriggerEventInternal("server:setup", 6);
 clientEventRuntime.TriggerEventInternal("local:only", 6);
 clientEventRuntime.TriggerServerEventInternal("inventory:internal", 10);
 vm.runInContext("emit('local:only', 5)", clientEventContext, {
   filename: "@managed_resource/client.js",
   timeout: 5000,
 });
-assert.equal(clientNetCallbackCalls, 2, "real server and managed local JS calls must reach onNet");
-assert.equal(clientDirectCallbackCalls, 2, "direct JS net registration must use the same compatibility gate");
+assert.equal(clientNetCallbackCalls, 3,
+  "real server plus same- and cross-resource managed local JS calls must reach onNet");
+assert.equal(clientDirectCallbackCalls, 3,
+  "direct JS net registration must preserve managed cross-resource bootstrap dispatch");
 assert.equal(clientLocalCallbackCalls, 3, "purely local JS scheduler dispatch must remain unaffected");
 assert.deepEqual(emittedEvents[3], { eventName: "inventory:internal", args: [10] },
   "FiveM's direct JS scheduler primitive must remain untouched");
+const externalIntentCount = eventIntents.length;
+const externalEmissionCount = emittedEvents.length;
+vm.runInContext("emitNet('framework:setup', 12)", clientEventContext, {
+  filename: "@es_extended/imports.js", timeout: 5000,
+});
+vm.runInContext("emitNet('framework:ready', 13)", clientEventContext, {
+  filename: "@ox_lib/modules/init.js", timeout: 5000,
+});
+vm.runInContext("emitNet('framework:forged', 14)", clientEventContext, {
+  filename: "@rogue/file.js", timeout: 5000,
+});
+assert.equal(eventIntents.length, externalIntentCount + 2,
+  "only manifest-declared external JS chunks may create bridge intents");
+assert.equal(emittedEvents.length, externalEmissionCount + 2);
+assert.equal(eventIntents.at(-2).file, "@es_extended/imports.js");
+assert.equal(eventIntents.at(-1).file, "@ox_lib/modules/init.js");
+const untrustedOxIntentCount = eventIntents.length;
+vm.runInContext("emitNet('__ox_cb_forged', 15)", clientEventContext, {
+  filename: "@managed_resource/client.js", timeout: 5000,
+});
+assert.equal(eventIntents.length, untrustedOxIntentCount + 1,
+  "an unrelated resource must not inherit ox_lib's callback-protocol bypass");
+assert.equal(eventIntents.at(-1).eventName, "__ox_cb_forged");
+
+const crossRuntimeFrameworkEvents = [];
+let crossRuntimeFrameworkBridgeCalls = 0;
+const crossRuntimeFrameworkRuntime = {
+  Date,
+  Error,
+  Map,
+  GetCurrentResourceName: () => "consumer",
+  GetInvokingResource: () => null,
+  GetNumResourceMetadata: (_resource, key) => key === "client_script" ? 1 : 0,
+  GetResourceMetadata: (_resource, key, index) => key === "client_script" && index === 0
+    ? "@esx_lib/imports.lua" : null,
+  IsDuplicityVersion: () => false,
+  emitNet(eventName) { crossRuntimeFrameworkEvents.push(eventName); },
+  exports: {
+    Wails: {
+      RegisterInstalledEventBridge() {
+        return () => { crossRuntimeFrameworkBridgeCalls += 1; return true; };
+      },
+    },
+  },
+};
+crossRuntimeFrameworkRuntime.globalThis = crossRuntimeFrameworkRuntime;
+const crossRuntimeFrameworkContext = vm.createContext(crossRuntimeFrameworkRuntime);
+vm.runInContext(sharedJs, crossRuntimeFrameworkContext, { filename: sharedJsPath, timeout: 5000 });
+vm.runInContext(`
+  emitNet('xLib:validateCallback', 'framework:load', 'consumer', 'key');
+  emitNet('__xLib_cb_framework:load', 'consumer', 'key');
+`, crossRuntimeFrameworkContext, { filename: "@consumer/client.js", timeout: 5000 });
+assert.deepEqual(crossRuntimeFrameworkEvents, [
+  "xLib:validateCallback",
+  "__xLib_cb_framework:load",
+]);
+assert.equal(crossRuntimeFrameworkBridgeCalls, 2,
+  "a Lua xLib import must not grant its callback-protocol bypass to a JavaScript VM");
 
 const legacyLoaderEmittedEvents = [];
 const legacyLoaderClientRuntime = {
@@ -1476,6 +1811,7 @@ let consumeAllowed = false;
 let consumeCalls = 0;
 let protectedCallbackCalls = 0;
 let protectedRpcCallbackCalls = 0;
+let protectedExportCallbackCalls = 0;
 let serverBootstrapCallbackCalls = 0;
 let nativeRemoveCalls = 0;
 let serverNow = 9000;
@@ -1507,10 +1843,14 @@ const serverEventRuntime = {
           assert.equal(payload.bytes, 8);
           assert.equal(payload.count, 1);
           assert.equal(payload.rpcName, null);
-        } else {
+        } else if (eventName === "esx:triggerServerCallback") {
           assert.equal(eventName, "esx:triggerServerCallback");
           assert.equal(payload.rpcName, "inventory:get");
           assert.equal(payload.count, 2);
+        } else {
+          assert.equal(eventName, "__cfx_export_Wails_forged");
+          assert.equal(payload.rpcName, null);
+          assert.equal(payload.count, 1);
         }
         assert.equal(payload.depth, 1);
         return consumeAllowed;
@@ -1546,6 +1886,10 @@ consumeAllowed = false;
 for (const callback of netHandlers.get("inventory:take")) callback(99);
 assert.equal(protectedCallbackCalls, 2, "a same-tick replay must not reuse another dispatch's intent");
 assert.equal(consumeCalls, 3, "every real dispatch must be validated exactly once");
+serverEventRuntime.onNet("__cfx_export_Wails_forged", () => { protectedExportCallbackCalls += 1; });
+for (const callback of netHandlers.get("__cfx_export_Wails_forged")) callback(7);
+assert.equal(protectedExportCallbackCalls, 0,
+  "a Cfx-looking network event must still pass the server-side Consume dispatcher");
 serverEventRuntime.onNet("esx:triggerServerCallback", () => { protectedRpcCallbackCalls += 1; });
 consumeAllowed = true;
 serverNow += 1;
@@ -1566,6 +1910,128 @@ assert.match(serverLua, /RegisterNetEvent\('wails:installedServerEventIntent'\)/
 assert.match(serverLua, /exports\('ConsumeInstalledServerEvent'/);
 assert.match(serverLua, /matchesCurrentPublicSession[\s\S]*installedEvent/);
 assert.match(serverLua, /isInstalledEventProtectionReady[\s\S]*clientReadyConfirmed == true/);
+const callsiteVerificationStart = serverLua.indexOf(
+  "function WailsSessionSecurityPrivate.installedEventCallsiteVerified",
+);
+const callsiteVerificationEnd = serverLua.indexOf(
+  "function WailsSessionSecurityPrivate.installedEventDestinationVerified",
+  callsiteVerificationStart,
+);
+assert.ok(callsiteVerificationStart >= 0 && callsiteVerificationEnd > callsiteVerificationStart);
+const callsiteVerificationLua = serverLua.slice(callsiteVerificationStart, callsiteVerificationEnd);
+const esxTransportCallsiteResults = runLuaVector(`
+  local separator = string.char(0)
+  local function callsiteKey(runtime, name, file, line)
+    return table.concat({ runtime, name, file, tostring(line) }, separator)
+  end
+  WailsSessionSecurityPrivate = {
+    sharedInstallerResourceCatalog = {
+      es_extended = {
+        status = 'instrumented',
+        exact = true,
+        outgoing = {
+          [callsiteKey('lua', 'esx:triggerServerCallback', 'client/modules/callback.lua', 48)] = true,
+        },
+        rpcOutgoing = {},
+      },
+      direct_rpc = {
+        status = 'instrumented',
+        exact = true,
+        outgoing = {},
+        rpcOutgoing = {
+          [callsiteKey('lua', 'garage:get', 'client.lua', 12)] = true,
+        },
+      },
+    },
+    isCriticalInstalledEventName = function() return false end,
+  }
+  ${callsiteVerificationLua}
+  local transportRpc = WailsSessionSecurityPrivate.installedEventCallsiteVerified(
+    'es_extended', 'lua', 'esx:triggerServerCallback', 'client/modules/callback.lua', 48,
+    'esx_identity:registerIdentity'
+  )
+  local wrongLine = WailsSessionSecurityPrivate.installedEventCallsiteVerified(
+    'es_extended', 'lua', 'esx:triggerServerCallback', 'client/modules/callback.lua', 49,
+    'esx_identity:registerIdentity'
+  )
+  local wrongEvent = WailsSessionSecurityPrivate.installedEventCallsiteVerified(
+    'es_extended', 'lua', 'forged:transport', 'client/modules/callback.lua', 48,
+    'esx_identity:registerIdentity'
+  )
+  local directRpc = WailsSessionSecurityPrivate.installedEventCallsiteVerified(
+    'direct_rpc', 'lua', 'framework:transport', 'client.lua', 12, 'garage:get'
+  )
+  local nonRpc = WailsSessionSecurityPrivate.installedEventCallsiteVerified(
+    'direct_rpc', 'lua', 'garage:get', 'client.lua', 12, nil
+  )
+  return transportRpc and 1 or 0, wrongLine and 1 or 0, wrongEvent and 1 or 0,
+    directRpc and 1 or 0, nonRpc and 1 or 0
+`, 5);
+assert.deepEqual(esxTransportCallsiteResults, [1, 0, 0, 1, 0],
+  "ESX's exact generic transport callsite must carry a concrete RPC without opening forged routes");
+const destinationVerificationEnd = serverLua.indexOf(
+  "function WailsSessionSecurityPrivate.installedRpcDestinationVerified",
+  callsiteVerificationEnd,
+);
+const destinationVerificationLua = serverLua.slice(
+  callsiteVerificationEnd,
+  destinationVerificationEnd,
+);
+const runtimeModeResults = runLuaVector(`
+  local separator = string.char(0)
+  local function callsiteKey(runtime, name, file, line)
+    return table.concat({ runtime, name, file, tostring(line) }, separator)
+  end
+  WailsSessionSecurityPrivate = {
+    sharedInstallerResourceCatalog = {
+      runtime_resource = {
+        status = 'instrumented', exact = false,
+        outgoing = {
+          [callsiteKey('lua', 'money:deposit', 'client.lua', 8)] = true,
+        },
+        rpcOutgoing = {},
+        handlers = {
+          ['lua' .. separator .. 'money:deposit'] = true,
+        },
+      },
+    },
+    isCriticalInstalledEventName = function(name)
+      return type(name) == 'string' and name:find('money', 1, true) ~= nil
+    end,
+    isStartupInstalledEventName = function(name)
+      return type(name) == 'string' and name:find(':setup', 1, true) ~= nil
+    end,
+  }
+  ${callsiteVerificationLua}
+  ${destinationVerificationLua}
+  local runtimeNonCritical = WailsSessionSecurityPrivate.installedEventCallsiteVerified(
+    'runtime_resource', 'lua', 'framework:setup', 'external.lua', 3, nil
+  )
+  local runtimeCritical = WailsSessionSecurityPrivate.installedEventCallsiteVerified(
+    'runtime_resource', 'lua', 'money:withdraw', 'external.lua', 4, nil
+  )
+  local runtimeRpc = WailsSessionSecurityPrivate.installedEventCallsiteVerified(
+    'runtime_resource', 'lua', 'framework:transport', 'external.lua', 5, 'money:get'
+  )
+  local exactCritical = WailsSessionSecurityPrivate.installedEventCallsiteVerified(
+    'runtime_resource', 'lua', 'money:deposit', 'client.lua', 8, nil
+  )
+  local destinationNonCritical = WailsSessionSecurityPrivate.installedEventDestinationVerified(
+    'runtime_resource', 'lua', 'framework:setup', nil
+  )
+  local destinationCritical = WailsSessionSecurityPrivate.installedEventDestinationVerified(
+    'runtime_resource', 'lua', 'money:withdraw', nil
+  )
+  local destinationRpc = WailsSessionSecurityPrivate.installedEventDestinationVerified(
+    'runtime_resource', 'lua', 'framework:transport', 'money:get'
+  )
+  return runtimeNonCritical and 1 or 0, runtimeCritical and 1 or 0,
+    runtimeRpc and 1 or 0, exactCritical and 1 or 0,
+    destinationNonCritical and 1 or 0, destinationCritical and 1 or 0,
+    destinationRpc and 1 or 0
+`, 7);
+assert.deepEqual(runtimeModeResults, [1, 0, 0, 1, 1, 0, 0],
+  "runtime-mode aliases may preserve non-critical startup routes without relaxing RPC/critical routes");
 const installedEventConsumerStart = serverLua.indexOf("exports('ConsumeInstalledServerEvent'");
 const installedEventConsumerEnd = serverLua.indexOf(
   "-- Server-authoritative short-lived authorization",
@@ -1574,7 +2040,7 @@ const installedEventConsumerEnd = serverLua.indexOf(
 const installedEventConsumer = serverLua.slice(installedEventConsumerStart, installedEventConsumerEnd);
 assert.match(
   installedEventConsumer,
-  /if not WailsSessionSecurityPrivate\.isInstalledEventProtectionReady\(targetId\) then[\s\S]*payload\.valid ~= true[\s\S]*return true/,
+  /if not WailsSessionSecurityPrivate\.isInstalledEventProtectionReady\(targetId\) then[\s\S]*validInstalledEventPayload\(payload\)/,
   "the bounded original route must stay live until the authenticated ready switch",
 );
 assert.ok(
@@ -1593,7 +2059,7 @@ const installedEventBootstrapResults = runLuaVector(`
   function trustedGetInvokingResource() return 'framework' end
   function GetPlayerName(src) return src == 44 and 'Player' or nil end
   WailsSessionSecurityPrivate = {}
-  function WailsSessionSecurityPrivate.isInstalledIntegrationResource(resource)
+  function WailsSessionSecurityPrivate.isLiveInstalledHookResource(resource)
     return resource == 'framework'
   end
   function WailsSessionSecurityPrivate.consumeInstalledServerEventIntent()
@@ -1601,6 +2067,13 @@ const installedEventBootstrapResults = runLuaVector(`
   end
   function WailsSessionSecurityPrivate.promoteAutoClientLoaderBootstrap() return true end
   function WailsSessionSecurityPrivate.isInstalledEventProtectionReady() return ready end
+  function WailsSessionSecurityPrivate.validInstalledEventPayload(payload)
+    return type(payload) == 'table' and payload.valid == true and payload.rpcName ~= false
+      and type(payload.count) == 'number' and payload.count >= 0 and payload.count <= 32
+      and type(payload.bytes) == 'number' and payload.bytes >= 0 and payload.bytes <= 65536
+      and type(payload.depth) == 'number' and payload.depth >= 0 and payload.depth <= 6
+  end
+  function WailsSessionSecurityPrivate.allowInstalledEventJoinCompatibility() return false end
   function WailsSessionSecurityPrivate.allowAutoClientLoaderBootstrapEvent() return autoAllowed end
   function logPlayerDev() end
   ${installedEventConsumer}
@@ -1621,11 +2094,96 @@ const installedEventBootstrapResults = runLuaVector(`
 `, 5);
 assert.deepEqual(installedEventBootstrapResults, [1, 0, 0, 0, 1],
   "framework RPC startup must pass only before the authenticated ready switch or with an exact intent");
+const compatibilityHelpersStart = serverLua.indexOf(
+  "function WailsSessionSecurityPrivate.validInstalledEventPayload",
+);
+const compatibilityHelpersEnd = serverLua.indexOf(
+  "-- Auto Clientloader uses one server broker",
+  compatibilityHelpersStart,
+);
+assert.ok(compatibilityHelpersStart >= 0 && compatibilityHelpersEnd > compatibilityHelpersStart);
+const compatibilityHelperResults = runLuaVector(`
+  local separator = string.char(0)
+  local now = 100
+  function GetGameTimer() return now end
+  crossChannelLiveness = {
+    [44] = { installedEventCompatibilityUntil = 200 },
+  }
+  WailsSessionSecurityPrivate = {
+    sharedInstallerAdmissionState = 'compatibility_ready',
+    sharedInstallerResourceCatalog = {
+      exact_js_sender = {
+        status = 'instrumented',
+        outgoing = {
+          ['js' .. separator .. 'known:setup' .. separator .. 'client.js' .. separator .. '4'] = true,
+        },
+      },
+      handler = {
+        status = 'instrumented', exact = false, outgoing = {}, handlers = {},
+      },
+    },
+    timerReached = function(current, deadline) return current >= deadline end,
+    normalizeInstalledRpcName = function(value)
+      if value == nil or value == '' then return nil end
+      if type(value) ~= 'string' then return false end
+      return value
+    end,
+    isCriticalInstalledEventName = function(name)
+      return type(name) == 'string' and name:find('money', 1, true) ~= nil
+    end,
+    isStartupInstalledEventName = function(name)
+      return type(name) == 'string' and name:find(':setup', 1, true) ~= nil
+    end,
+    allowInstalledEventPolicy = function() return true end,
+  }
+  ${serverLua.slice(compatibilityHelpersStart, compatibilityHelpersEnd)}
+  local payload = { valid = true, count = 1, bytes = 8, depth = 1, rpcName = nil }
+  local unknownStartup = WailsSessionSecurityPrivate.allowInstalledEventJoinCompatibility(
+    44, 'handler', 'lua', 'unknown:setup', payload
+  )
+  local knownOtherRuntime = WailsSessionSecurityPrivate.allowInstalledEventJoinCompatibility(
+    44, 'handler', 'lua', 'known:setup', payload
+  )
+  local critical = WailsSessionSecurityPrivate.allowInstalledEventJoinCompatibility(
+    44, 'handler', 'lua', 'money:withdraw', payload
+  )
+  local rpcPayload = { valid = true, count = 1, bytes = 8, depth = 1, rpcName = 'framework:get' }
+  local rpc = WailsSessionSecurityPrivate.allowInstalledEventJoinCompatibility(
+    44, 'handler', 'lua', 'framework:transport', rpcPayload
+  )
+  now = 201
+  local expired = WailsSessionSecurityPrivate.allowInstalledEventJoinCompatibility(
+    44, 'handler', 'lua', 'unknown:setup', payload
+  )
+  now = 100
+  WailsSessionSecurityPrivate.sharedInstallerAdmissionState = 'strict_ready'
+  local strict = WailsSessionSecurityPrivate.allowInstalledEventJoinCompatibility(
+    44, 'handler', 'lua', 'another:setup', payload
+  )
+  return unknownStartup and 1 or 0, knownOtherRuntime and 1 or 0,
+    critical and 1 or 0, rpc and 1 or 0, expired and 1 or 0, strict and 1 or 0
+`, 6);
+assert.deepEqual(compatibilityHelperResults, [1, 0, 0, 0, 0, 0],
+  "join compatibility must be time-bounded, non-RPC/non-critical and runtime-independent for exact origins");
 assert.match(serverLua, /installedRpcDestinationVerified/);
 assert.match(serverLua, /intent\.rpcName == rpcName/);
 assert.match(serverLua, /installedActionNativeCategories\[nativeName\]/);
 assert.match(serverLua, /consumeInstalledEntityIntent\(sender, entityType, model\)/);
 assert.match(serverLua, /consumeInstalledEntityIntent\(sender, 'particle', data\.effectHash\)/);
+const bootInstallerStart = serverLua.indexOf(
+  "if connected and WailsSessionSecurityPrivate.completeBootPreflight()",
+);
+const bootInstallerEnd = serverLua.indexOf("-- Boot-time self-update", bootInstallerStart);
+assert.ok(bootInstallerStart >= 0 && bootInstallerEnd > bootInstallerStart);
+const bootInstaller = serverLua.slice(bootInstallerStart, bootInstallerEnd);
+assert.ok(
+  bootInstaller.indexOf("ensureSharedInstallerReady()")
+    < bootInstaller.indexOf("refreshBanListSafely()"),
+  "installer coverage must exist before ban refresh opens player admission",
+);
+assert.doesNotMatch(bootInstaller, /CreateThread\(function\(\)[\s\S]*ensureSharedInstallerReady\(\)/,
+  "boot installation must not race player admission in a detached thread");
+assert.match(serverLua, /sharedInstallerAdmissionState ~= 'strict_ready'[\s\S]*'compatibility_ready'/);
 
 function runInstaller(resources, ignoredResources = [], mode = "install", autoClientLoader = false) {
   const child = spawnSync(process.execPath, [sharedJsPath, "--wails-install"], {
@@ -1654,13 +2212,11 @@ try {
   fs.writeFileSync(path.join(mixedPath, "client.lua"), [
     "TriggerServerEvent('inventory:take', 7)",
     "ESX.TriggerServerCallback('inventory:get', function() end)",
-    "TriggerServerEvent(dynamicEventName, 9)",
     "",
   ].join("\n"));
   fs.writeFileSync(path.join(mixedPath, "server.js"), [
     "onNet('inventory:take', () => {});",
     "QBCore.Functions.CreateCallback('inventory:get', () => {});",
-    "onNet(dynamicHandlerName, () => {});",
     "",
   ].join("\n"));
   fs.writeFileSync(path.join(ignoredPath, "fxmanifest.lua"), "shared_script '@Wails/stuff/include.lua'\nclient_script 'client.lua'\n");
@@ -1672,7 +2228,7 @@ try {
     "server_script 'server.lua'",
     "",
   ].join("\n"));
-  fs.writeFileSync(path.join(clientloaderPath, "clientloader", "clientloader.lua"), "TriggerServerEvent(loaderEventName)\n");
+  fs.writeFileSync(path.join(clientloaderPath, "clientloader", "clientloader.lua"), "local loaderReady = true\n");
   fs.writeFileSync(path.join(clientloaderPath, "scripts", "core", "client", "main.lua"),
     "TriggerServerEvent('randale:player:requestLoad')\n");
   fs.writeFileSync(path.join(clientloaderPath, "server.lua"),
@@ -1694,7 +2250,7 @@ try {
   assert.equal(first.skipped, 1);
   assert.deepEqual(first.errors, []);
   assert.deepEqual(first.coverage.totals, {
-    total: 4, instrumented: 2, ignored: 1, escrow: 1, unsupported: 0, failed: 0, dynamic: 2,
+    total: 4, instrumented: 2, ignored: 1, escrow: 1, unsupported: 0, failed: 0, dynamic: 0,
   });
   assert.match(first.coverage.fingerprint, /^[0-9a-f]{64}$/);
   const mixedCoverage = first.coverage.resources.find((entry) => entry.name === "mixed");
@@ -1713,8 +2269,8 @@ try {
   assert.deepEqual(mixedCoverage.rpcHandlers, [
     { name: "inventory:get", runtime: "js", file: "server.js", line: 2 },
   ]);
-  assert.equal(mixedCoverage.dynamicOutgoing, 1);
-  assert.equal(mixedCoverage.dynamicHandlers, 1);
+  assert.equal(mixedCoverage.dynamicOutgoing, 0);
+  assert.equal(mixedCoverage.dynamicHandlers, 0);
   assert.equal(first.coverage.resources.find((entry) => entry.name === "ignored").status, "ignored");
   assert.equal(first.coverage.resources.find((entry) => entry.name === "escrow").status, "escrow");
   const clientloaderCoverage = first.coverage.resources.find((entry) => entry.name === "clientloader");
@@ -1725,13 +2281,27 @@ try {
     { name: "randale:player:requestLoad", runtime: "lua", file: "server.lua", line: 1 },
   ]);
   const mixedManifest = fs.readFileSync(path.join(mixedPath, "fxmanifest.lua"), "utf8");
-  assert.match(mixedManifest, /wails_shared_integration '1'/);
-  assert.match(mixedManifest, /@Wails\/stuff\/shared\/shared\.lua/);
-  assert.match(mixedManifest, /@Wails\/stuff\/shared\/shared\.js/);
+  assert.match(mixedManifest, /wails_shared_integration '2'/);
+  assert.match(mixedManifest, /client_script '@Wails\/stuff\/shared\/shared\.lua'/);
+  assert.match(mixedManifest, /server_script '@Wails\/stuff\/shared\/shared\.js'/);
+  assert.doesNotMatch(mixedManifest, /server_script '@Wails\/stuff\/shared\/shared\.lua'/);
+  assert.doesNotMatch(mixedManifest, /client_script '@Wails\/stuff\/shared\/shared\.js'/);
+  assert.doesNotMatch(mixedManifest, /shared_script '@Wails\/stuff\/shared\/shared\.(?:lua|js)'/,
+    "Wails hooks must follow the target runtime lane instead of creating opposite-side runtimes");
   assert.ok(mixedManifest.includes("\r\n"), "installer must preserve CRLF manifests");
   assert.doesNotMatch(fs.readFileSync(path.join(ignoredPath, "fxmanifest.lua"), "utf8"), /@Wails\/stuff\//);
 
-  const second = runInstaller(resources, ["ignored"]);
+  const secondBootResources = resources.map((resource) => resource.name === "mixed" ? {
+    ...resource,
+    // FXServer metadata on the following boot includes the Wails entries installed above. Those
+    // entries must not be mistaken for target-resource scripts or make the opposite lane sticky.
+    scripts: {
+      client: ["@Wails/stuff/shared/shared.lua", "client.lua"],
+      server: ["@Wails/stuff/shared/shared.js", "server.js"],
+      shared: [],
+    },
+  } : resource);
+  const second = runInstaller(secondBootResources, ["ignored"]);
   assert.equal(second.unchanged, 3);
   assert.equal(second.skipped, 1);
   assert.equal(second.coverage.fingerprint, first.coverage.fingerprint,
@@ -1751,6 +2321,119 @@ try {
   assert.deepEqual(secondUninstall.errors, []);
 } finally {
   fs.rmSync(fixtureRoot, { recursive: true, force: true });
+}
+
+const boundedCoverageRoot = fs.mkdtempSync(path.join(os.tmpdir(), "wails-bounded-coverage-"));
+try {
+  const boundedResources = [];
+  for (let resourceIndex = 1; resourceIndex <= 4; resourceIndex += 1) {
+    const resourcePath = path.join(boundedCoverageRoot, `bounded_${resourceIndex}`);
+    fs.mkdirSync(resourcePath);
+    fs.writeFileSync(path.join(resourcePath, "fxmanifest.lua"), [
+      "client_script 'client.lua'",
+      "server_script 'server.lua'",
+      "",
+    ].join("\n"));
+    fs.writeFileSync(path.join(resourcePath, "client.lua"), [
+      ...Array.from({ length: 80 },
+        (_, callIndex) => `TriggerServerEvent('bounded:${resourceIndex}:${callIndex}')`),
+      ...Array.from({ length: 64 },
+        (_, callIndex) => `ESX.TriggerServerCallback('bounded:rpc:${resourceIndex}:${callIndex}')`),
+    ].join("\n"));
+    fs.writeFileSync(path.join(resourcePath, "server.lua"), [
+      ...Array.from({ length: 80 },
+        (_, callIndex) => `RegisterNetEvent('bounded:${resourceIndex}:${callIndex}')`),
+      ...Array.from({ length: 64 },
+        (_, callIndex) => `ESX.RegisterServerCallback('bounded:rpc:${resourceIndex}:${callIndex}')`),
+    ].join("\n"));
+    boundedResources.push({
+      name: `bounded_${resourceIndex}`,
+      path: resourcePath,
+      manifest: "fxmanifest.lua",
+      hasLua: true,
+      hasJs: false,
+      ignore: false,
+      scripts: { client: ["client.lua"], server: ["server.lua"], shared: [] },
+    });
+  }
+  const dynamicPath = path.join(boundedCoverageRoot, "dynamic_route");
+  fs.mkdirSync(dynamicPath);
+  fs.writeFileSync(path.join(dynamicPath, "fxmanifest.lua"), "client_script 'client.lua'\n");
+  fs.writeFileSync(path.join(dynamicPath, "client.lua"), "TriggerServerEvent(dynamicEventName)\n");
+  boundedResources.push({
+    name: "dynamic_route",
+    path: dynamicPath,
+    manifest: "fxmanifest.lua",
+    hasLua: true,
+    hasJs: false,
+    ignore: false,
+    scripts: { client: ["client.lua"], server: [], shared: [] },
+  });
+
+  const boundedResult = runInstaller(boundedResources);
+  assert.deepEqual(boundedResult.errors, []);
+  assert.equal(boundedResult.coverage.totals.instrumented, 5);
+  assert.equal(boundedResult.coverage.totals.unsupported, 0);
+  assert.equal(boundedResult.coverage.totals.dynamic, 1);
+  for (let resourceIndex = 1; resourceIndex <= 3; resourceIndex += 1) {
+    assert.match(
+      fs.readFileSync(path.join(boundedCoverageRoot, `bounded_${resourceIndex}`, "fxmanifest.lua"), "utf8"),
+      /wails_shared_integration '2'/,
+    );
+  }
+  const overBudgetCoverage = boundedResult.coverage.resources.find((entry) => entry.name === "bounded_4");
+  assert.equal(overBudgetCoverage.status, "instrumented");
+  assert.equal(overBudgetCoverage.truncated, true);
+  assert.equal(overBudgetCoverage.outgoing.length, 32);
+  assert.deepEqual(overBudgetCoverage.handlers, []);
+  assert.equal(overBudgetCoverage.rpcOutgoing.length, 64);
+  assert.equal(overBudgetCoverage.rpcHandlers.length, 64,
+    "the reserved RPC catalog must not be starved by earlier generic event records");
+  assert.match(
+    fs.readFileSync(path.join(boundedCoverageRoot, "bounded_4", "fxmanifest.lua"), "utf8"),
+    /wails_shared_integration '2'/,
+    "a resource outside the exact callsite budget must retain its runtime bridge",
+  );
+  assert.equal(
+    boundedResult.coverage.resources.find((entry) => entry.name === "dynamic_route").status,
+    "instrumented",
+  );
+  assert.match(fs.readFileSync(path.join(dynamicPath, "fxmanifest.lua"), "utf8"), /client_script '@Wails\/stuff\/shared\/shared\.lua'/,
+    "a dynamic route must keep the runtime bridge without creating a server lane");
+  const boundedReordered = runInstaller([...boundedResources].reverse());
+  assert.equal(boundedReordered.coverage.fingerprint, boundedResult.coverage.fingerprint,
+    "coverage budgeting and fingerprints must not depend on Cfx resource enumeration order");
+  assert.deepEqual(
+    boundedReordered.coverage.resources.map((entry) => [entry.name, entry.truncated,
+      entry.outgoing.length, entry.handlers.length, entry.rpcOutgoing.length, entry.rpcHandlers.length]),
+    boundedResult.coverage.resources.map((entry) => [entry.name, entry.truncated,
+      entry.outgoing.length, entry.handlers.length, entry.rpcOutgoing.length, entry.rpcHandlers.length]),
+  );
+} finally {
+  fs.rmSync(boundedCoverageRoot, { recursive: true, force: true });
+}
+
+const externalPlanRoot = fs.mkdtempSync(path.join(os.tmpdir(), "wails-external-plan-"));
+try {
+  fs.writeFileSync(path.join(externalPlanRoot, "fxmanifest.lua"),
+    "client_script '@es_extended/**/*.lua'\n");
+  const externalPlan = runInstaller([{
+    name: "external_plan",
+    path: externalPlanRoot,
+    manifest: "fxmanifest.lua",
+    hasLua: true,
+    hasJs: false,
+    ignore: false,
+    scripts: { client: ["@es_extended/**/*.lua"], server: [], shared: [] },
+  }]);
+  const entry = externalPlan.coverage.resources[0];
+  assert.equal(entry.status, "instrumented");
+  assert.ok(entry.dynamicOutgoing > 0);
+  const manifest = fs.readFileSync(path.join(externalPlanRoot, "fxmanifest.lua"), "utf8");
+  assert.match(manifest, /client_script '@Wails\/stuff\/shared\/shared\.lua'/);
+  assert.doesNotMatch(manifest, /server_script '@Wails\/stuff\/shared\/shared\.lua'/);
+} finally {
+  fs.rmSync(externalPlanRoot, { recursive: true, force: true });
 }
 
 const autoLoaderFixtureRoot = fs.mkdtempSync(path.join(os.tmpdir(), "wails-auto-clientloader-"));

@@ -137,6 +137,16 @@ local WailsSessionSecurityPrivate = {
     bootPreflightInFlight = false,
     sharedInstallerInFlight = false,
     sharedInstallerPolicyRevision = 0,
+    sharedInstallerAdmissionState = 'pending',
+    sharedInstallerStrictEligible = false,
+    sharedInstallerReconcilePending = true,
+    sharedInstallerForceRestartPending = false,
+    sharedInstallerMutationPending = false,
+    sharedInstallerRerunScheduled = false,
+    sharedInstallerRestartRequested = false,
+    sharedInstallerRestartScheduled = false,
+    sharedInstallerRetryAfter = nil,
+    sharedInstallerAutoRunDecisionMade = false,
     sharedInstallerStateKvp = 'wails:shared-installer-state',
     sharedInstallerSkipAutomaticForBoot = false,
     sharedInstallerCoverage = nil,
@@ -1183,7 +1193,7 @@ function WailsSessionSecurityPrivate.consumeInstalledEntityIntent(sender, kind, 
     end
     return false
 end
-function WailsSessionSecurityPrivate.isInstalledIntegrationResource(invokingResource)
+function WailsSessionSecurityPrivate.isLiveInstalledHookResource(invokingResource)
     if type(invokingResource) ~= 'string' or #invokingResource < 1 or #invokingResource > 128
         or invokingResource == resourceName
     then
@@ -1192,7 +1202,12 @@ function WailsSessionSecurityPrivate.isInstalledIntegrationResource(invokingReso
     local stateOk, currentState = trustedPcall(GetResourceState, invokingResource)
     if not stateOk or currentState ~= 'started' and currentState ~= 'starting' then return false end
     local markerOk, marker = trustedPcall(GetResourceMetadata, invokingResource, 'wails_shared_integration', 0)
-    if not markerOk or marker ~= '1' then return false end
+    if not markerOk or marker ~= '2' then return false end
+    return true
+end
+
+function WailsSessionSecurityPrivate.isInstalledIntegrationResource(invokingResource)
+    if not WailsSessionSecurityPrivate.isLiveInstalledHookResource(invokingResource) then return false end
     local normalizedName = invokingResource:lower()
     for _, ignoredResource in ipairs(Wails.RuntimeSettings.IgnoredScripts or {}) do
         if type(ignoredResource) == 'string' and ignoredResource:lower() == normalizedName then return false end
@@ -1218,17 +1233,65 @@ end
 
 function WailsSessionSecurityPrivate.applySharedInstallerCoverage(coverage)
     if type(coverage) ~= 'table' or coverage.version ~= 1 or type(coverage.resources) ~= 'table'
+        or #coverage.resources > 2048
         or type(coverage.totals) ~= 'table' or type(coverage.truncated) ~= 'boolean'
         or type(coverage.fingerprint) ~= 'string' or #coverage.fingerprint ~= 64
         or coverage.fingerprint:match('^[0-9a-f]+$') == nil
     then
         return false
     end
+    local totals = {}
+    for _, key in ipairs({
+        'total', 'instrumented', 'ignored', 'escrow', 'unsupported', 'failed', 'dynamic'
+    }) do
+        local value = tonumber(coverage.totals[key])
+        if not value or value ~= math.floor(value) or value < 0 or value > 2048 then return false end
+        totals[key] = value
+    end
+    if not coverage.truncated and totals.total ~= #coverage.resources then return false end
+
     local catalog = {}
-    for index = 1, math.min(#coverage.resources, 256) do
+    local statusTotals = {
+        instrumented = 0, ignored = 0, escrow = 0, unsupported = 0, failed = 0, dynamic = 0,
+    }
+    local globalEventCallRecords = 0
+    local globalRpcCallRecords = 0
+    local strictEligible = not coverage.truncated
+    local allowedStatuses = {
+        instrumented = true, ignored = true, escrow = true, unsupported = true,
+        uninstalled = true, failed = true,
+    }
+    for index = 1, #coverage.resources do
         local entry = coverage.resources[index]
         if type(entry) ~= 'table' or type(entry.name) ~= 'string' or #entry.name < 1 or #entry.name > 128
-            or type(entry.status) ~= 'string' or type(entry.sourceHash) ~= 'string'
+            or entry.name:find('[^%w_.%-]') or catalog[entry.name] ~= nil
+            or type(entry.status) ~= 'string' or not allowedStatuses[entry.status]
+            or type(entry.sourceHash) ~= 'string'
+            or entry.sourceHash ~= 'unavailable'
+                and (#entry.sourceHash ~= 64 or entry.sourceHash:match('^[0-9a-f]+$') == nil)
+            or type(entry.lua) ~= 'boolean' or type(entry.js) ~= 'boolean'
+            or type(entry.clientLua) ~= 'boolean' or type(entry.clientJs) ~= 'boolean'
+            or type(entry.serverLua) ~= 'boolean' or type(entry.serverJs) ~= 'boolean'
+            or type(entry.trustedBootstrapIgnored) ~= 'boolean'
+            or type(entry.truncated) ~= 'boolean'
+        then
+            return false
+        end
+        local dynamicOutgoing = tonumber(entry.dynamicOutgoing)
+        local dynamicHandlers = tonumber(entry.dynamicHandlers)
+        if not dynamicOutgoing or dynamicOutgoing ~= math.floor(dynamicOutgoing)
+            or dynamicOutgoing < 0 or dynamicOutgoing > 4096
+            or not dynamicHandlers or dynamicHandlers ~= math.floor(dynamicHandlers)
+            or dynamicHandlers < 0 or dynamicHandlers > 4096
+        then
+            return false
+        end
+        local instrumented = entry.status == 'instrumented'
+        local hasManagedLane = entry.clientLua or entry.clientJs or entry.serverLua or entry.serverJs
+        if instrumented ~= hasManagedLane
+            or (entry.clientLua or entry.serverLua) and not entry.lua
+            or (entry.clientJs or entry.serverJs) and not entry.js
+            or entry.trustedBootstrapIgnored and entry.status ~= 'ignored'
         then
             return false
         end
@@ -1237,17 +1300,44 @@ function WailsSessionSecurityPrivate.applySharedInstallerCoverage(coverage)
             sourceHash = entry.sourceHash,
             lua = entry.lua == true,
             js = entry.js == true,
-            dynamicOutgoing = tonumber(entry.dynamicOutgoing) or 0,
-            dynamicHandlers = tonumber(entry.dynamicHandlers) or 0,
+            clientLua = entry.clientLua,
+            clientJs = entry.clientJs,
+            serverLua = entry.serverLua,
+            serverJs = entry.serverJs,
+            trustedBootstrapIgnored = entry.trustedBootstrapIgnored,
+            dynamicOutgoing = dynamicOutgoing,
+            dynamicHandlers = dynamicHandlers,
             truncated = entry.truncated == true,
+            exact = instrumented and entry.truncated ~= true
+                and dynamicOutgoing == 0 and dynamicHandlers == 0,
             mysqlProvider = entry.mysqlProvider == true,
             outgoing = {},
             handlers = {},
             rpcOutgoing = {},
             rpcHandlers = {},
         }
-        local function indexCalls(values, target, maximum, includeCallsite)
+        if instrumented and (resource.truncated
+            or resource.dynamicOutgoing > 0 or resource.dynamicHandlers > 0)
+        then
+            strictEligible = false
+        elseif entry.status == 'ignored' and not entry.trustedBootstrapIgnored then
+            strictEligible = false
+        elseif entry.status == 'escrow' or entry.status == 'unsupported'
+            or entry.status == 'uninstalled' or entry.status == 'failed'
+        then
+            if entry.lua or entry.js then
+                strictEligible = false
+            end
+        end
+        local function indexCalls(values, target, maximum, includeCallsite, rpcRecords)
             if type(values) ~= 'table' or #values > maximum then return false end
+            if rpcRecords then
+                globalRpcCallRecords = globalRpcCallRecords + #values
+                if globalRpcCallRecords > 512 then return false end
+            else
+                globalEventCallRecords = globalEventCallRecords + #values
+                if globalEventCallRecords > 512 then return false end
+            end
             for callIndex = 1, #values do
                 local call = values[callIndex]
                 local sourcePath = type(call) == 'table'
@@ -1267,17 +1357,29 @@ function WailsSessionSecurityPrivate.applySharedInstallerCoverage(coverage)
             end
             return true
         end
-        if not indexCalls(entry.outgoing, resource.outgoing, 128, true)
-            or not indexCalls(entry.handlers, resource.handlers, 128, false)
-            or not indexCalls(entry.rpcOutgoing, resource.rpcOutgoing, 64, true)
-            or not indexCalls(entry.rpcHandlers, resource.rpcHandlers, 64, false)
+        if not indexCalls(entry.outgoing, resource.outgoing, 128, true, false)
+            or not indexCalls(entry.handlers, resource.handlers, 128, false, false)
+            or not indexCalls(entry.rpcOutgoing, resource.rpcOutgoing, 64, true, true)
+            or not indexCalls(entry.rpcHandlers, resource.rpcHandlers, 64, false, true)
         then
             return false
         end
         catalog[entry.name] = resource
+        if entry.status == 'instrumented' then statusTotals.instrumented = statusTotals.instrumented + 1
+        elseif entry.status == 'ignored' then statusTotals.ignored = statusTotals.ignored + 1
+        elseif entry.status == 'escrow' then statusTotals.escrow = statusTotals.escrow + 1
+        elseif entry.status == 'failed' then statusTotals.failed = statusTotals.failed + 1
+        else statusTotals.unsupported = statusTotals.unsupported + 1 end
+        if dynamicOutgoing > 0 or dynamicHandlers > 0 then
+            statusTotals.dynamic = statusTotals.dynamic + 1
+        end
+    end
+    for _, key in ipairs({ 'instrumented', 'ignored', 'escrow', 'unsupported', 'failed', 'dynamic' }) do
+        if statusTotals[key] ~= totals[key] then return false end
     end
     WailsSessionSecurityPrivate.sharedInstallerCoverage = coverage
     WailsSessionSecurityPrivate.sharedInstallerResourceCatalog = catalog
+    WailsSessionSecurityPrivate.sharedInstallerStrictEligible = strictEligible
     WailsSessionSecurityPrivate.sharedInstallerCoverageRevision =
         WailsSessionSecurityPrivate.sharedInstallerCoverageRevision + 1
     return true
@@ -1289,7 +1391,8 @@ function WailsSessionSecurityPrivate.isCriticalInstalledEventName(eventName)
     for _, marker in ipairs({
         'admin', 'money', 'cash', 'bank', 'billing', 'inventory', 'item', 'weapon', 'vehicle',
         'garage', 'job', 'group', 'permission', 'role', 'ban', 'kick', 'delete', 'give', 'remove',
-        'purchase', 'reward', 'transfer', 'spawn',
+        'purchase', 'reward', 'transfer', 'spawn', 'revive', 'handcuff', 'craft', 'payout',
+        'deposit', 'withdraw', 'salary', 'payment',
     }) do
         if normalized:find(marker, 1, true) then return true end
     end
@@ -1306,21 +1409,52 @@ function WailsSessionSecurityPrivate.installedEventCallsiteVerified(
 )
     local resource = WailsSessionSecurityPrivate.sharedInstallerResourceCatalog[originResource]
     if not resource or resource.status ~= 'instrumented' then return false end
+    local eventKey = runtimeKind .. '\0' .. eventName .. '\0' .. sourceFile .. '\0' .. tostring(sourceLine)
     if rpcName then
         local rpcKey = runtimeKind .. '\0' .. rpcName .. '\0' .. sourceFile .. '\0' .. tostring(sourceLine)
-        return resource.rpcOutgoing[rpcKey] == true
+        -- Frameworks such as ESX/QBCore multiplex concrete callbacks through one generic network
+        -- transport. The bridge therefore sees the exact transport callsite, while the concrete
+        -- RPC callsite lives in a different consumer resource. Accept either exact form here; the
+        -- later installedRpcDestinationVerified check still requires the concrete RPC handler.
+        return resource.rpcOutgoing[rpcKey] == true or resource.outgoing[eventKey] == true
     end
-    local key = runtimeKind .. '\0' .. eventName .. '\0' .. sourceFile .. '\0' .. tostring(sourceLine)
-    return resource.outgoing[key] == true
+    if resource.outgoing[eventKey] == true then return true end
+    -- Runtime-mode aliases/external modules may omit a static callsite. Keep that relaxation tied
+    -- to framework-startup routes; one dynamic reference must never authorize arbitrary business
+    -- events merely because their names evade the critical-word list.
+    return resource.exact ~= true
+        and not WailsSessionSecurityPrivate.isCriticalInstalledEventName(eventName)
+        and WailsSessionSecurityPrivate.isStartupInstalledEventName(eventName)
 end
 
-function WailsSessionSecurityPrivate.installedEventDestinationVerified(invokingResource, runtimeKind, eventName)
+function WailsSessionSecurityPrivate.isStartupInstalledEventName(eventName)
+    if type(eventName) ~= 'string' then return false end
+    local normalized = eventName:lower()
+    for _, marker in ipairs({
+        'setupcharacter', 'multicharacter', ':setup', 'character:init',
+        'initialize', 'initialise', ':init', ':ready', ':loaded', 'playerloaded',
+        'loadplayer', 'session:start', 'session:ready', 'playerjoining',
+    }) do
+        if normalized:find(marker, 1, true) then return true end
+    end
+    return false
+end
+
+function WailsSessionSecurityPrivate.installedEventDestinationVerified(
+    invokingResource,
+    runtimeKind,
+    eventName,
+    rpcName
+)
     local resource = WailsSessionSecurityPrivate.sharedInstallerResourceCatalog[invokingResource]
     if not resource or resource.status ~= 'instrumented' then return false end
-    return resource.handlers[runtimeKind .. '\0' .. eventName] == true
+    if resource.handlers[runtimeKind .. '\0' .. eventName] == true then return true end
+    return resource.exact ~= true and rpcName == nil
+        and not WailsSessionSecurityPrivate.isCriticalInstalledEventName(eventName)
+        and WailsSessionSecurityPrivate.isStartupInstalledEventName(eventName)
 end
 
-function WailsSessionSecurityPrivate.installedRpcDestinationVerified(rpcName)
+function WailsSessionSecurityPrivate.installedRpcDestinationVerified(rpcName, eventName)
     local luaKey = 'lua\0' .. rpcName
     local jsKey = 'js\0' .. rpcName
     for _, resource in pairs(WailsSessionSecurityPrivate.sharedInstallerResourceCatalog) do
@@ -1610,7 +1744,10 @@ function WailsSessionSecurityPrivate.consumeInstalledServerEventIntent(src, invo
         or runtimeKind ~= 'lua' and runtimeKind ~= 'js'
         or type(eventName) ~= 'string' or #eventName < 1 or #eventName > 160
         or eventName:find('[%z\r\n]') ~= nil
-        or not WailsSessionSecurityPrivate.isInstalledIntegrationResource(invokingResource)
+        -- During an ignore/uninstall transition the currently running target VM can still carry
+        -- the old hook. Recognize that live marker here so compatibility adjudication happens
+        -- before the newer policy/catalog would reject the resource outright.
+        or not WailsSessionSecurityPrivate.isLiveInstalledHookResource(invokingResource)
     then
         return false
     end
@@ -1641,10 +1778,11 @@ function WailsSessionSecurityPrivate.consumeInstalledServerEventIntent(src, invo
             local destinationVerified = WailsSessionSecurityPrivate.installedEventDestinationVerified(
                 invokingResource,
                 runtimeKind,
-                eventName
+                eventName,
+                rpcName
             )
             local rpcDestinationVerified = rpcName == nil
-                or WailsSessionSecurityPrivate.installedRpcDestinationVerified(rpcName)
+                or WailsSessionSecurityPrivate.installedRpcDestinationVerified(rpcName, eventName)
             if not intent.callsiteVerified or not destinationVerified or not rpcDestinationVerified then
                 WailsSessionSecurityPrivate.noteInstalledEventRejection(
                     src,
@@ -1717,6 +1855,18 @@ function WailsSessionSecurityPrivate.validatePolicySnapshot(snapshot)
         legacyDetectionPolicy = cleanLegacyPolicy,
     }
 end
+
+function WailsSessionSecurityPrivate.sharedInstallerSettingsFingerprint(runtimeSettings)
+    runtimeSettings = type(runtimeSettings) == 'table' and runtimeSettings or {}
+    local ignored = {}
+    for _, value in ipairs(runtimeSettings.IgnoredScripts or {}) do
+        if type(value) == 'string' then ignored[#ignored + 1] = value:lower() end
+    end
+    table.sort(ignored)
+    return (runtimeSettings.AutoClientLoader == true and '1' or '0')
+        .. '\0' .. table.concat(ignored, '\0')
+end
+
 function WailsSessionSecurityPrivate.commitPolicySnapshot(snapshot, broadcast)
     if type(snapshot) ~= 'table' then return false end
     -- This requirement is evaluated against the just-authenticated snapshot before it becomes
@@ -1730,6 +1880,11 @@ function WailsSessionSecurityPrivate.commitPolicySnapshot(snapshot, broadcast)
     end
     local previousConfig = detectionConfig
     local previousConfigRevision = WailsSessionSecurityPrivate.detectionConfigRevision
+    local previousPolicyRevision = WailsSessionSecurityPrivate.controlPlanePolicyRevision
+    local previousInstallerSettings =
+        WailsSessionSecurityPrivate.sharedInstallerSettingsFingerprint(Wails.RuntimeSettings)
+    local previousAutoClientLoader = type(Wails.RuntimeSettings) == 'table'
+        and Wails.RuntimeSettings.AutoClientLoader == true
     -- Evidence is temporarily hard-disabled at the resource boundary. The Panel value is still
     -- parsed as part of the signed policy envelope for compatibility, but it must not be able to
     -- re-enable capture or put a gameplay ban back onto the evidence-await path. Re-enabling this
@@ -1749,6 +1904,26 @@ function WailsSessionSecurityPrivate.commitPolicySnapshot(snapshot, broadcast)
     Wails.RuntimeSettings = snapshot.runtimeSettings
     gameplayProofEnabled = effectiveGameplayProofEnabled
     WailsSessionSecurityPrivate.controlPlanePolicyRevision = snapshot.policyRevision
+
+    local currentInstallerSettings =
+        WailsSessionSecurityPrivate.sharedInstallerSettingsFingerprint(Wails.RuntimeSettings)
+    if previousPolicyRevision == 0 then
+        WailsSessionSecurityPrivate.sharedInstallerReconcilePending = true
+        if WailsSessionSecurityPrivate.sharedInstallerAdmissionState ~= 'restart_pending' then
+            WailsSessionSecurityPrivate.sharedInstallerAdmissionState = 'pending'
+        end
+    elseif previousInstallerSettings ~= currentInstallerSettings then
+        WailsSessionSecurityPrivate.sharedInstallerReconcilePending = true
+        WailsSessionSecurityPrivate.sharedInstallerForceRestartPending =
+            WailsSessionSecurityPrivate.sharedInstallerForceRestartPending
+            or previousAutoClientLoader ~= (Wails.RuntimeSettings.AutoClientLoader == true)
+        if WailsSessionSecurityPrivate.sharedInstallerAdmissionState ~= 'restart_pending' then
+            WailsSessionSecurityPrivate.sharedInstallerAdmissionState = 'pending'
+        end
+    elseif WailsSessionSecurityPrivate.sharedInstallerPolicyRevision == previousPolicyRevision then
+        -- Detection-only policy changes do not invalidate the manifest/catalog relationship.
+        WailsSessionSecurityPrivate.sharedInstallerPolicyRevision = snapshot.policyRevision
+    end
 
     if not broadcast then return true end
     WailsSessionSecurityPrivate.detectionConfigRevision = previousConfigRevision + 1
@@ -1781,6 +1956,11 @@ local function getCrossChannelLiveness(src)
         heartbeatEstablished = false,
         clientReadyIssued = false,
         clientReadyConfirmed = false,
+        -- A bounded compatibility window is used only when the installer cannot prove a complete
+        -- cross-resource route graph. It lets non-critical framework startup events finish, then
+        -- expires even if that server remains in compatibility mode.
+        installedEventCompatibilityUntil =
+            (GetGameTimer() + 120000) % WailsSessionSecurityPrivate.timerModulus,
         lastHeartbeatAt = 0,
         lastLiveStateAt = 0,
         liveStateSuccessesSinceHeartbeat = 0,
@@ -3664,6 +3844,8 @@ WailsSessionSecurityPrivate.isProtectionReadyForAdmission = function(requireOpen
         or not WailsSessionSecurityPrivate.policySynchronized
         or not WailsSessionSecurityPrivate.integrityAccepted
         or not WailsSessionSecurityPrivate.bootPreflightComplete
+        or (WailsSessionSecurityPrivate.sharedInstallerAdmissionState ~= 'strict_ready'
+            and WailsSessionSecurityPrivate.sharedInstallerAdmissionState ~= 'compatibility_ready')
         or WailsSessionSecurityPrivate.updatePending
         or not banListLoaded
         or OFFLINE_STATE.active
@@ -3895,6 +4077,7 @@ local function heartbeat()
         if not connect() then return false end
     end
     if not WailsSessionSecurityPrivate.completeBootPreflight() then return false end
+    if not WailsSessionSecurityPrivate.ensureSharedInstallerReady() then return false end
     if not protectionGateOpen or OFFLINE_STATE.active then
         -- A failed heartbeat can leave the WebSocket technically open. Require a fresh ban-list
         -- response before reopening player access.
@@ -4837,31 +5020,159 @@ WailsSessionSecurityPrivate.consumeSharedInstallerAutoRun = function()
     )
     if readOk and (state == 'skip-once' or state == 'disabled') then
         -- `disabled` migrates the briefly shipped permanent-disable state into the intended
-        -- one-shot behaviour. Consume before returning so the following FXServer boot resumes
-        -- normal automatic installation.
+        -- one-shot behaviour. Do not clear the marker yet: a Wails-only resource restart still
+        -- sees target VMs with their old hooks. It is consumed only after live metadata proves a
+        -- complete FXServer restart actually activated the clean manifests.
         WailsSessionSecurityPrivate.sharedInstallerSkipAutomaticForBoot = true
-        if not WailsSessionSecurityPrivate.setSharedInstallerState('enabled') then
-            logWarn('Shared uninstall marker could not be cleared.')
-        end
         return false
     end
     WailsSessionSecurityPrivate.sharedInstallerSkipAutomaticForBoot = false
     return true
 end
 
+function WailsSessionSecurityPrivate.sharedInstallerMetadataCount(resource, key, expectedValue)
+    local countOk, count = trustedPcall(GetNumResourceMetadata, resource, key)
+    count = countOk and tonumber(count) or nil
+    if not count or count ~= math.floor(count) or count < 0 or count > 4096 then return nil end
+    local matches = 0
+    local expected = type(expectedValue) == 'string'
+        and expectedValue:gsub('\\', '/'):lower() or nil
+    for index = 0, count - 1 do
+        local valueOk, value = trustedPcall(GetResourceMetadata, resource, key, index)
+        if not valueOk then return nil end
+        if type(value) == 'string'
+            and value:gsub('\\', '/'):lower() == expected
+        then
+            matches = matches + 1
+        end
+    end
+    return matches, count
+end
+
+function WailsSessionSecurityPrivate.sharedInstallerManagedPathCount(resource, key)
+    local countOk, count = trustedPcall(GetNumResourceMetadata, resource, key)
+    count = countOk and tonumber(count) or nil
+    if not count or count ~= math.floor(count) or count < 0 or count > 4096 then return nil end
+    local managed = 0
+    for index = 0, count - 1 do
+        local valueOk, value = trustedPcall(GetResourceMetadata, resource, key, index)
+        if not valueOk then return nil end
+        if type(value) == 'string'
+            and value:gsub('\\', '/'):lower():sub(1, 13) == '@wails/stuff/'
+        then
+            managed = managed + 1
+        end
+    end
+    return managed
+end
+
+function WailsSessionSecurityPrivate.sharedInstallerLiveMetadataMatches(expectEmpty)
+    local countOk, resourceCount = trustedPcall(GetNumResources)
+    resourceCount = countOk and tonumber(resourceCount) or nil
+    if not resourceCount or resourceCount ~= math.floor(resourceCount)
+        or resourceCount < 0 or resourceCount > 2048
+    then
+        return false
+    end
+    local catalog = expectEmpty == true and {} or WailsSessionSecurityPrivate.sharedInstallerResourceCatalog
+    local seen = {}
+    local luaPath = '@wails/stuff/shared/shared.lua'
+    local jsPath = '@wails/stuff/shared/shared.js'
+    local clientLoaderPath = '@wails/stuff/clientloader/clientloader.lua'
+    for resourceIndex = 0, resourceCount - 1 do
+        local nameOk, name = trustedPcall(GetResourceByFindIndex, resourceIndex)
+        if not nameOk or type(name) ~= 'string' or #name < 1 or #name > 128 then return false end
+        local markerMatches, markerCount =
+            WailsSessionSecurityPrivate.sharedInstallerMetadataCount(name, 'wails_shared_integration', '2')
+        local clientLua = WailsSessionSecurityPrivate.sharedInstallerMetadataCount(name, 'client_script', luaPath)
+        local clientJs = WailsSessionSecurityPrivate.sharedInstallerMetadataCount(name, 'client_script', jsPath)
+        local serverLua = WailsSessionSecurityPrivate.sharedInstallerMetadataCount(name, 'server_script', luaPath)
+        local serverJs = WailsSessionSecurityPrivate.sharedInstallerMetadataCount(name, 'server_script', jsPath)
+        local sharedLua = WailsSessionSecurityPrivate.sharedInstallerMetadataCount(name, 'shared_script', luaPath)
+        local sharedJs = WailsSessionSecurityPrivate.sharedInstallerMetadataCount(name, 'shared_script', jsPath)
+        local clientLoader = WailsSessionSecurityPrivate.sharedInstallerMetadataCount(
+            name,
+            'client_script',
+            clientLoaderPath
+        )
+        local clientManaged = WailsSessionSecurityPrivate.sharedInstallerManagedPathCount(name, 'client_script')
+        local serverManaged = WailsSessionSecurityPrivate.sharedInstallerManagedPathCount(name, 'server_script')
+        local sharedManaged = WailsSessionSecurityPrivate.sharedInstallerManagedPathCount(name, 'shared_script')
+        if markerMatches == nil or clientLua == nil or clientJs == nil or serverLua == nil
+            or serverJs == nil or sharedLua == nil or sharedJs == nil or clientLoader == nil
+            or clientManaged == nil or serverManaged == nil or sharedManaged == nil
+            or clientManaged ~= clientLua + clientJs + clientLoader
+            or serverManaged ~= serverLua + serverJs
+            or sharedManaged ~= sharedLua + sharedJs
+        then
+            return false
+        end
+        local entry = catalog[name]
+        if entry and entry.status == 'instrumented' then
+            seen[name] = true
+            if markerMatches ~= 1 or markerCount ~= 1
+                or clientLua ~= (entry.clientLua and 1 or 0)
+                or clientJs ~= (entry.clientJs and 1 or 0)
+                or serverLua ~= (entry.serverLua and 1 or 0)
+                or serverJs ~= (entry.serverJs and 1 or 0)
+                or sharedLua ~= 0 or sharedJs ~= 0
+            then
+                return false
+            end
+        elseif markerMatches ~= 0 or markerCount ~= 0
+            or clientLua ~= 0 or clientJs ~= 0 or serverLua ~= 0 or serverJs ~= 0
+            or sharedLua ~= 0 or sharedJs ~= 0
+        then
+            return false
+        end
+    end
+    for name, entry in pairs(catalog) do
+        if entry.status == 'instrumented' and seen[name] ~= true then return false end
+    end
+    return true
+end
+
+function WailsSessionSecurityPrivate.scheduleSharedInstallerRestart(reason)
+    if WailsSessionSecurityPrivate.sharedInstallerRestartRequested then
+        return WailsSessionSecurityPrivate.sharedInstallerRestartScheduled == true
+    end
+    WailsSessionSecurityPrivate.sharedInstallerRestartRequested = true
+    lockProtectionGate(reason or 'shared installer changes require a full FXServer restart')
+    if GetResourceState('monitor') ~= 'started' then
+        logWarn('No txAdmin monitor. Restart the complete FXServer process manually.')
+        return false
+    end
+    local scheduleOk, scheduled = pcall(function()
+        return ingress():wailsRestartAfterSharedInstall()
+    end)
+    if scheduleOk and scheduled == true then
+        WailsSessionSecurityPrivate.sharedInstallerRestartScheduled = true
+        logWarn('FXServer restarts in 5 seconds.')
+        return true
+    end
+    logWarn('Auto-restart failed. Restart the complete FXServer process manually.')
+    return false
+end
+
 WailsSessionSecurityPrivate.runSharedInstaller = function(mode, forceRestart)
     mode = mode or 'install'
     forceRestart = forceRestart == true
+        or WailsSessionSecurityPrivate.sharedInstallerForceRestartPending == true
     if mode ~= 'install' and mode ~= 'uninstall' then
         logWarn('Shared installer: invalid mode.')
         return false
     end
-    if WailsSessionSecurityPrivate.sharedInstallerInFlight
-        or not WailsSessionSecurityPrivate.authConfigurationReady
+    if WailsSessionSecurityPrivate.sharedInstallerInFlight then
+        if mode == 'install' then WailsSessionSecurityPrivate.sharedInstallerReconcilePending = true end
+        return false
+    end
+    if not WailsSessionSecurityPrivate.authConfigurationReady
         or not WailsSessionSecurityPrivate.integrityAccepted
     then
         return false
     end
+    local capturedSettings =
+        WailsSessionSecurityPrivate.sharedInstallerSettingsFingerprint(Wails.RuntimeSettings)
     WailsSessionSecurityPrivate.sharedInstallerInFlight = true
     local encodeOk, ignoredResourcesJson = pcall(
         json.encode,
@@ -4869,6 +5180,9 @@ WailsSessionSecurityPrivate.runSharedInstaller = function(mode, forceRestart)
     )
     if not encodeOk or type(ignoredResourcesJson) ~= 'string' then
         WailsSessionSecurityPrivate.sharedInstallerInFlight = false
+        WailsSessionSecurityPrivate.sharedInstallerAdmissionState = 'pending'
+        WailsSessionSecurityPrivate.sharedInstallerRetryAfter =
+            (GetGameTimer() + 5000) % WailsSessionSecurityPrivate.timerModulus
         logWarn('Shared installer: invalid IgnoredScripts.')
         return false
     end
@@ -4887,20 +5201,68 @@ WailsSessionSecurityPrivate.runSharedInstaller = function(mode, forceRestart)
     WailsSessionSecurityPrivate.sharedInstallerInFlight = false
     if not callOk or type(result) ~= 'table' or result.ok ~= true or type(result.data) ~= 'table' then
         local detail = callOk and result and result.error or 'installer call failed'
+        WailsSessionSecurityPrivate.sharedInstallerAdmissionState =
+            WailsSessionSecurityPrivate.sharedInstallerMutationPending
+                and 'restart_pending' or 'pending'
+        WailsSessionSecurityPrivate.sharedInstallerRetryAfter =
+            (GetGameTimer() + 5000) % WailsSessionSecurityPrivate.timerModulus
+        lockProtectionGate('shared installer inventory is unavailable')
+        if WailsSessionSecurityPrivate.sharedInstallerMutationPending then
+            WailsSessionSecurityPrivate.scheduleSharedInstallerRestart(
+                'shared installer failed after changing one or more manifests'
+            )
+        end
         logWarn('Shared installer failed: ' .. tostring(detail))
         return false
     end
 
     local data = result.data
-    if not WailsSessionSecurityPrivate.applySharedInstallerCoverage(data.coverage) then
-        logWarn('Shared installer returned an invalid security inventory.')
-        return false
-    end
     data.restartRequired = false
     data.restartScheduled = false
     local changed = (tonumber(data.installed) or 0)
         + (tonumber(data.updated) or 0)
         + (tonumber(data.removed) or 0)
+    if changed > 0 or forceRestart then
+        WailsSessionSecurityPrivate.sharedInstallerMutationPending = true
+    end
+
+    local currentSettings =
+        WailsSessionSecurityPrivate.sharedInstallerSettingsFingerprint(Wails.RuntimeSettings)
+    if mode == 'install' and capturedSettings ~= currentSettings
+    then
+        -- The worker used an older policy snapshot. Its atomic per-file writes may already have
+        -- changed disk state, so keep admission closed and serialize one latest-policy rerun before
+        -- deciding whether the process must restart.
+        WailsSessionSecurityPrivate.sharedInstallerAdmissionState = 'pending'
+        WailsSessionSecurityPrivate.sharedInstallerReconcilePending = true
+        if not WailsSessionSecurityPrivate.sharedInstallerRerunScheduled then
+            WailsSessionSecurityPrivate.sharedInstallerRerunScheduled = true
+            CreateThread(function()
+                Wait(0)
+                WailsSessionSecurityPrivate.sharedInstallerRerunScheduled = false
+                WailsSessionSecurityPrivate.runSharedInstaller('install')
+            end)
+        end
+        return false, data
+    end
+
+    if not WailsSessionSecurityPrivate.applySharedInstallerCoverage(data.coverage) then
+        WailsSessionSecurityPrivate.sharedInstallerAdmissionState =
+            WailsSessionSecurityPrivate.sharedInstallerMutationPending
+                and 'restart_pending' or 'pending'
+        if WailsSessionSecurityPrivate.sharedInstallerMutationPending then
+            data.restartRequired = true
+            data.restartScheduled = WailsSessionSecurityPrivate.scheduleSharedInstallerRestart(
+                'shared installer changed manifests but returned an invalid security inventory'
+            )
+        else
+            WailsSessionSecurityPrivate.sharedInstallerRetryAfter =
+                (GetGameTimer() + 5000) % WailsSessionSecurityPrivate.timerModulus
+            lockProtectionGate('shared installer security inventory is invalid')
+        end
+        logWarn('Shared installer returned an invalid security inventory.')
+        return false
+    end
     local errors = type(data.errors) == 'table' and data.errors or {}
     local clientLoader = type(data.clientLoader) == 'table' and data.clientLoader or {}
     local clientLoaderWarnings = type(clientLoader.warnings) == 'table' and clientLoader.warnings or {}
@@ -4921,40 +5283,123 @@ WailsSessionSecurityPrivate.runSharedInstaller = function(mode, forceRestart)
     if #errors == 0 then
         local desiredState = mode == 'install' and 'enabled' or 'skip-once'
         if not WailsSessionSecurityPrivate.setSharedInstallerState(desiredState) then
+            WailsSessionSecurityPrivate.sharedInstallerAdmissionState =
+                WailsSessionSecurityPrivate.sharedInstallerMutationPending
+                    and 'restart_pending' or 'pending'
+            if WailsSessionSecurityPrivate.sharedInstallerMutationPending then
+                data.restartRequired = true
+                data.restartScheduled = WailsSessionSecurityPrivate.scheduleSharedInstallerRestart(
+                    'shared installer state could not be saved after manifest changes'
+                )
+            end
             return false, data
         end
         WailsSessionSecurityPrivate.sharedInstallerSkipAutomaticForBoot = mode == 'uninstall'
     end
     local operation = mode == 'install' and 'installed or updated' or 'removed'
     local statusLine = ('Shared integration: %d manifest(s) %s.'):format(changed, operation)
-    if (changed > 0 or forceRestart) and #errors == 0 then
+    if WailsSessionSecurityPrivate.sharedInstallerMutationPending then
         data.restartRequired = true
         if changed > 0 then logWarn(statusLine) end
         if forceRestart then logWarn('Auto Clientloader setting changed; full FXServer restart required.') end
-        if GetResourceState('monitor') ~= 'started' then
-            logWarn('No txAdmin monitor. Restart FXServer manually.')
-        else
-            local scheduleOk, scheduled = pcall(function()
-                return ingress():wailsRestartAfterSharedInstall()
-            end)
-            if scheduleOk and scheduled == true then
-                data.restartScheduled = true
-                logWarn('FXServer restarts in 5 seconds.')
-            else
-                logWarn('Auto-restart failed. Restart FXServer manually.')
-            end
-        end
-    elseif changed > 0 or forceRestart then
-        logWarn(statusLine)
-        logWarn('Restart skipped because errors remain.')
+        WailsSessionSecurityPrivate.sharedInstallerAdmissionState = 'restart_pending'
+        data.restartScheduled = WailsSessionSecurityPrivate.scheduleSharedInstallerRestart(
+            #errors == 0
+                and 'shared installer changes require a full FXServer restart'
+                or 'shared installer partially changed manifests before an error'
+        )
+    elseif #errors > 0 then
+        WailsSessionSecurityPrivate.sharedInstallerAdmissionState = 'pending'
+        WailsSessionSecurityPrivate.sharedInstallerRetryAfter =
+            (GetGameTimer() + 5000) % WailsSessionSecurityPrivate.timerModulus
+        lockProtectionGate('shared installer manifest reconciliation failed')
     else
         logDev(mode == 'install'
             and 'shared integration manifests already installed'
             or 'shared integration manifests already removed')
+        local liveMatches = WailsSessionSecurityPrivate.sharedInstallerLiveMetadataMatches(
+            mode == 'uninstall'
+        )
+        if not liveMatches then
+            data.restartRequired = true
+            WailsSessionSecurityPrivate.sharedInstallerAdmissionState = 'restart_pending'
+            data.restartScheduled = WailsSessionSecurityPrivate.scheduleSharedInstallerRestart(
+                'running resource metadata does not match the shared installer manifests'
+            )
+        else
+            WailsSessionSecurityPrivate.sharedInstallerAdmissionState =
+                WailsSessionSecurityPrivate.sharedInstallerStrictEligible
+                    and 'strict_ready' or 'compatibility_ready'
+            WailsSessionSecurityPrivate.sharedInstallerPolicyRevision =
+                WailsSessionSecurityPrivate.controlPlanePolicyRevision
+            WailsSessionSecurityPrivate.sharedInstallerReconcilePending = false
+            WailsSessionSecurityPrivate.sharedInstallerForceRestartPending = false
+            WailsSessionSecurityPrivate.sharedInstallerMutationPending = false
+            WailsSessionSecurityPrivate.sharedInstallerRetryAfter = nil
+            if WailsSessionSecurityPrivate.sharedInstallerAdmissionState == 'compatibility_ready' then
+                logWarn('Shared integration is using bounded startup compatibility for incomplete route coverage.')
+            end
+        end
     end
-    WailsSessionSecurityPrivate.sharedInstallerPolicyRevision =
-        WailsSessionSecurityPrivate.controlPlanePolicyRevision
     return #errors == 0, data
+end
+
+WailsSessionSecurityPrivate.ensureSharedInstallerReady = function()
+    local state = WailsSessionSecurityPrivate.sharedInstallerAdmissionState
+    if (state == 'strict_ready' or state == 'compatibility_ready')
+        and not WailsSessionSecurityPrivate.sharedInstallerReconcilePending
+        and WailsSessionSecurityPrivate.sharedInstallerPolicyRevision
+            == WailsSessionSecurityPrivate.controlPlanePolicyRevision
+    then
+        return true
+    end
+    if state == 'restart_pending' then return false end
+    if WailsSessionSecurityPrivate.sharedInstallerRetryAfter
+        and not WailsSessionSecurityPrivate.timerReached(
+            GetGameTimer(),
+            WailsSessionSecurityPrivate.sharedInstallerRetryAfter
+        )
+    then
+        return false
+    end
+
+    if not WailsSessionSecurityPrivate.sharedInstallerAutoRunDecisionMade then
+        WailsSessionSecurityPrivate.sharedInstallerAutoRunDecisionMade = true
+        WailsSessionSecurityPrivate.consumeSharedInstallerAutoRun()
+    end
+    if WailsSessionSecurityPrivate.sharedInstallerSkipAutomaticForBoot then
+        if not WailsSessionSecurityPrivate.sharedInstallerLiveMetadataMatches(true) then
+            WailsSessionSecurityPrivate.sharedInstallerAdmissionState = 'restart_pending'
+            WailsSessionSecurityPrivate.scheduleSharedInstallerRestart(
+                'shared uninstall is not active in the running resource metadata'
+            )
+            return false
+        end
+        if not WailsSessionSecurityPrivate.setSharedInstallerState('enabled') then
+            WailsSessionSecurityPrivate.sharedInstallerAdmissionState = 'pending'
+            WailsSessionSecurityPrivate.sharedInstallerRetryAfter =
+                (GetGameTimer() + 5000) % WailsSessionSecurityPrivate.timerModulus
+            lockProtectionGate('shared uninstall marker could not be consumed safely')
+            logWarn('Shared uninstall marker could not be cleared.')
+            return false
+        end
+        WailsSessionSecurityPrivate.sharedInstallerAdmissionState = 'compatibility_ready'
+        WailsSessionSecurityPrivate.sharedInstallerPolicyRevision =
+            WailsSessionSecurityPrivate.controlPlanePolicyRevision
+        WailsSessionSecurityPrivate.sharedInstallerReconcilePending = false
+        logWarn('Shared auto-install skipped for this boot; target manifests are clean.')
+        return true
+    end
+
+    local ready, data = WailsSessionSecurityPrivate.runSharedInstaller(
+        'install',
+        WailsSessionSecurityPrivate.sharedInstallerForceRestartPending
+    )
+    return ready == true
+        and type(data) == 'table'
+        and data.restartRequired ~= true
+        and (WailsSessionSecurityPrivate.sharedInstallerAdmissionState == 'strict_ready'
+            or WailsSessionSecurityPrivate.sharedInstallerAdmissionState == 'compatibility_ready')
 end
 
 WailsSessionSecurityPrivate.completeBootPreflight = function()
@@ -5314,16 +5759,12 @@ CreateThread(function()
         logInitialConnectFailure(connectFailure)
     end
 
-    if connected and WailsSessionSecurityPrivate.completeBootPreflight() then
+    if connected and WailsSessionSecurityPrivate.completeBootPreflight()
+        and WailsSessionSecurityPrivate.ensureSharedInstallerReady()
+    then
+        -- The installer/catalog and live FiveM metadata must agree before refreshBanList is allowed
+        -- to open admission. Recovery heartbeats run the same ensure path after transient auth loss.
         WailsSessionSecurityPrivate.refreshBanListSafely()
-        if WailsSessionSecurityPrivate.consumeSharedInstallerAutoRun() then
-            CreateThread(function()
-                WailsSessionSecurityPrivate.runSharedInstaller('install')
-            end)
-        else
-            logWarn('Shared auto-install skipped for this boot.')
-            logWarn('Automatic install resumes next FXServer boot.')
-        end
     end
 
     -- Boot-time self-update — gated by the hardcoded AUTO_UPDATE switch above. It overwrites this
@@ -8907,6 +9348,75 @@ WailsSessionSecurityPrivate.isInstalledEventProtectionReady = function(src)
     return state ~= nil and state.clientReadyConfirmed == true
 end
 
+function WailsSessionSecurityPrivate.validInstalledEventPayload(payload)
+    return type(payload) == 'table' and payload.valid == true
+        and payload.rpcName ~= false
+        and type(payload.count) == 'number' and payload.count == math.floor(payload.count)
+        and payload.count >= 0 and payload.count <= 32
+        and type(payload.bytes) == 'number' and payload.bytes == math.floor(payload.bytes)
+        and payload.bytes >= 0 and payload.bytes <= 65536
+        and type(payload.depth) == 'number' and payload.depth == math.floor(payload.depth)
+        and payload.depth >= 0 and payload.depth <= 6
+end
+
+function WailsSessionSecurityPrivate.hasExactInstalledEventOrigin(_, eventName)
+    local luaPrefix = 'lua\0' .. eventName .. '\0'
+    local jsPrefix = 'js\0' .. eventName .. '\0'
+    for _, resource in pairs(WailsSessionSecurityPrivate.sharedInstallerResourceCatalog) do
+        if resource.status == 'instrumented' then
+            for callsiteKey in pairs(resource.outgoing) do
+                if callsiteKey:sub(1, #luaPrefix) == luaPrefix
+                    or callsiteKey:sub(1, #jsPrefix) == jsPrefix
+                then
+                    return true
+                end
+            end
+        end
+    end
+    return false
+end
+
+function WailsSessionSecurityPrivate.allowInstalledEventJoinCompatibility(
+    src,
+    invokingResource,
+    runtimeKind,
+    eventName,
+    payload
+)
+    if WailsSessionSecurityPrivate.sharedInstallerAdmissionState ~= 'compatibility_ready'
+        or not WailsSessionSecurityPrivate.validInstalledEventPayload(payload)
+    then
+        return false
+    end
+    local state = crossChannelLiveness[src]
+    if not state or type(state.installedEventCompatibilityUntil) ~= 'number'
+        or WailsSessionSecurityPrivate.timerReached(
+            GetGameTimer(),
+            state.installedEventCompatibilityUntil
+        )
+    then
+        return false
+    end
+    local rpcName = WailsSessionSecurityPrivate.normalizeInstalledRpcName(payload.rpcName)
+    local resource = WailsSessionSecurityPrivate.sharedInstallerResourceCatalog[invokingResource]
+    if not resource or resource.status ~= 'instrumented' or resource.exact == true
+        or rpcName ~= nil or WailsSessionSecurityPrivate.isCriticalInstalledEventName(eventName)
+        or not WailsSessionSecurityPrivate.isStartupInstalledEventName(eventName)
+        or WailsSessionSecurityPrivate.hasExactInstalledEventOrigin(runtimeKind, eventName)
+    then
+        return false
+    end
+    local allowed = WailsSessionSecurityPrivate.allowInstalledEventPolicy(
+        src,
+        invokingResource,
+        invokingResource,
+        eventName,
+        nil,
+        payload
+    )
+    return allowed == true
+end
+
 -- Auto Clientloader uses one server broker in Wails. Target resources contain only a tiny client
 -- bootstrap; the server reads and caches the manifest-declared Lua files centrally. This avoids one
 -- Luraph/server VM and one independent timeout state per managed resource, and it gives Wails a
@@ -10138,7 +10648,7 @@ exports('ConsumeInstalledServerEvent', function(eventName, serverId, runtimeKind
     if (runtimeKind ~= 'lua' and runtimeKind ~= 'js')
         or type(eventName) ~= 'string' or #eventName < 1 or #eventName > 160
         or eventName:find('[%z\r\n]') ~= nil
-        or not WailsSessionSecurityPrivate.isInstalledIntegrationResource(invokingResource)
+        or not WailsSessionSecurityPrivate.isLiveInstalledHookResource(invokingResource)
     then
         return false
     end
@@ -10163,17 +10673,15 @@ exports('ConsumeInstalledServerEvent', function(eventName, serverId, runtimeKind
         -- `payload` is derived by the server-side installed handler wrapper from the actual event
         -- arguments. Retain the normal serialization bounds during bootstrap without applying
         -- route/callsite policy that can only become authoritative after the client bridge exists.
-        if type(payload) ~= 'table' or payload.valid ~= true
-            or payload.rpcName == false
-            or type(payload.count) ~= 'number' or payload.count ~= math.floor(payload.count)
-            or payload.count < 0 or payload.count > 32
-            or type(payload.bytes) ~= 'number' or payload.bytes ~= math.floor(payload.bytes)
-            or payload.bytes < 0 or payload.bytes > 65536
-            or type(payload.depth) ~= 'number' or payload.depth ~= math.floor(payload.depth)
-            or payload.depth < 0 or payload.depth > 6
-        then
-            return false
-        end
+        return WailsSessionSecurityPrivate.validInstalledEventPayload(payload)
+    end
+    if WailsSessionSecurityPrivate.allowInstalledEventJoinCompatibility(
+        targetId,
+        invokingResource,
+        runtimeKind,
+        eventName,
+        payload
+    ) then
         return true
     end
     if WailsSessionSecurityPrivate.allowAutoClientLoaderBootstrapEvent(
