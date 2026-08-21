@@ -7856,6 +7856,80 @@ assert.ok(
     && populationZeroCancellation < modelZeroCancellation,
   "entity sanitizers must not cancel entities before an authenticated family policy is enabled",
 );
+assert.match(
+  entityCreatingHandler,
+  /local hasEntityActionGrant = WailsSessionSecurityPrivate\.hasActionGrant\(sender, 'entity'\)[\s\S]*local hasInstalledEntityIntent =[\s\S]*consumeInstalledEntityIntent\(sender, entityType, model\)[\s\S]*local hasEntityProvenance = hasEntityActionGrant or hasInstalledEntityIntent/,
+  "generic entity grace and exact installed spawn provenance must remain distinct",
+);
+const vehicleBlacklistHandler = blockBetween(
+  entityCreatingHandler,
+  "if enabled('VehicleBlacklist') and vehicleBlacklisted then",
+  "if enabled('VehicleWhitelist') and not vehicleAllowed then",
+);
+assert.match(
+  entityCreatingHandler,
+  /local vehicleBlacklisted, blacklistedVehicle = policyHashContains\('BlackListedVehicles', model\)[\s\S]*if enabled\('VehicleBlacklist'\) and vehicleBlacklisted then/,
+  "the observed vehicle model must be checked against the authenticated Panel blacklist",
+);
+assert.match(
+  vehicleBlacklistHandler,
+  /CancelEvent\(\)[\s\S]*if hasInstalledEntityIntent then return end[\s\S]*ban\(sender, 'VehicleBlacklist'/,
+  "an exact installed resource intent must block the vehicle without banning its assigned player",
+);
+assert.doesNotMatch(
+  vehicleBlacklistHandler,
+  /hasEntityActionGrant|hasEntityProvenance/,
+  "a generic entity grant must never bypass VehicleBlacklist",
+);
+
+function vehicleBlacklistDecision({
+  currentOwner, firstOwner, trustedInstalledIntent, intendedModel, model, blacklisted,
+}) {
+  if (currentOwner == null || firstOwner !== currentOwner) return { blocked: true, banned: false };
+  if (!blacklisted) return { blocked: false, banned: false };
+  const exactInstalledIntent = trustedInstalledIntent === true && intendedModel === model;
+  return { blocked: true, banned: !exactInstalledIntent };
+}
+assert.deepEqual(
+  vehicleBlacklistDecision({
+    currentOwner: 7, firstOwner: 7, trustedInstalledIntent: true,
+    intendedModel: 111, model: 111, blacklisted: true,
+  }),
+  { blocked: true, banned: false },
+  "a valid exact resource/model intent must prevent the false ban while retaining the blacklist block",
+);
+assert.deepEqual(
+  vehicleBlacklistDecision({
+    currentOwner: 7, firstOwner: 7, trustedInstalledIntent: false,
+    intendedModel: 111, model: 111, blacklisted: true,
+  }),
+  { blocked: true, banned: true },
+  "an unattributed player-owned blacklisted spawn must retain the existing ban path",
+);
+assert.deepEqual(
+  vehicleBlacklistDecision({
+    currentOwner: 7, firstOwner: 7, trustedInstalledIntent: true,
+    intendedModel: 222, model: 111, blacklisted: true,
+  }),
+  { blocked: true, banned: true },
+  "an intent for another model must not authorize the observed blacklisted model",
+);
+assert.deepEqual(
+  vehicleBlacklistDecision({
+    currentOwner: 7, firstOwner: 8, trustedInstalledIntent: false,
+    intendedModel: 111, model: 111, blacklisted: true,
+  }),
+  { blocked: true, banned: false },
+  "owner migration ambiguity must remain cancellation-only",
+);
+assert.deepEqual(
+  vehicleBlacklistDecision({
+    currentOwner: 7, firstOwner: 7, trustedInstalledIntent: false,
+    intendedModel: 111, model: 333, blacklisted: false,
+  }),
+  { blocked: false, banned: false },
+  "a vehicle absent from the Panel blacklist must not enter the VehicleBlacklist enforcement path",
+);
 const spawnObjectHandler = blockBetween(
   entityCreatingHandler,
   "if enabled('SpawnObject') and not hasEntityProvenance then",

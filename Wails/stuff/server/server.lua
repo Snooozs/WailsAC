@@ -13660,10 +13660,14 @@ LPH_NO_VIRTUALIZE(function()
             CancelEvent()
             return
         end
-        -- Exact installer intent is provenance only. Explicit blacklist/whitelist/limit policy
-        -- still applies to an instrumented resource, matching WaveShield's ordering.
-        local hasEntityProvenance = WailsSessionSecurityPrivate.hasActionGrant(sender, 'entity')
-            or WailsSessionSecurityPrivate.consumeInstalledEntityIntent(sender, entityType, model)
+        -- Consume the exact one-shot installer intent independently from the broader entity grant.
+        -- VehicleBlacklist uses only this resource/native/type/model proof; a generic grace cannot
+        -- turn into a blacklist bypass. Current and first network owner were already bound to the
+        -- same player above, so the intent is also tied to the entity attributed to that player.
+        local hasEntityActionGrant = WailsSessionSecurityPrivate.hasActionGrant(sender, 'entity')
+        local hasInstalledEntityIntent =
+            WailsSessionSecurityPrivate.consumeInstalledEntityIntent(sender, entityType, model)
+        local hasEntityProvenance = hasEntityActionGrant or hasInstalledEntityIntent
         if (enabled('VehicleLimiter') or enabled('VehicleBlacklist') or enabled('VehicleWhitelist')
             or enabled('PedLimiter') or enabled('PedBlacklist') or enabled('PedWhitelist')
             or enabled('ObjectLimiter') or enabled('ObjectBlacklist') or enabled('ObjectWhitelist')
@@ -13698,6 +13702,7 @@ LPH_NO_VIRTUALIZE(function()
             local vehicleAllowed = policyHashContains('WhiteListedVehicles', model)
             if enabled('VehicleBlacklist') and vehicleBlacklisted then
                 CancelEvent()
+                if hasInstalledEntityIntent then return end
                 return ban(sender, 'VehicleBlacklist', 'Blacklisted vehicle: ' .. tostring(blacklistedVehicle))
             end
             if enabled('VehicleWhitelist') and not vehicleAllowed then
