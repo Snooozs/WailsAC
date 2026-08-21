@@ -13629,6 +13629,18 @@ LPH_NO_VIRTUALIZE(function()
         return entityType == 0 and enabled('AntiPickupSpawn')
     end
 
+    -- A driven or occupied vehicle is never an AntiThrowVehicles candidate. Re-check every seat
+    -- before each delayed velocity sample because a player can enter between entityCreating and
+    -- the worker tick. An unavailable/failed seat read is inconclusive and therefore also skips
+    -- enforcement instead of risking a ban from incomplete OneSync state.
+    local function vehicleHasAnyOccupant(vehicle)
+        for seat = -1, 31 do
+            local readOk, occupant = pcall(GetPedInVehicleSeat, vehicle, seat)
+            if not readOk or occupant == nil or occupant ~= 0 then return true end
+        end
+        return false
+    end
+
     AddEventHandler('entityCreating', function(entity)
         if not entity or entity == 0 or not DoesEntityExist(entity) then return end
         local sender = validPlayer(NetworkGetEntityOwner(entity))
@@ -13722,7 +13734,7 @@ LPH_NO_VIRTUALIZE(function()
                     return ban(sender, 'VehicleLimiter', ('Created %d vehicles in five seconds'):format(count))
                 end
             end
-            if enabled('AntiThrowVehicles') then
+            if enabled('AntiThrowVehicles') and not vehicleHasAnyOccupant(entity) then
                 local velocity = GetEntityVelocity(entity)
                 local speed = velocity and #(velocity - vector3(0.0, 0.0, 0.0)) or 0
                 if speed >= 40 then
@@ -13731,7 +13743,11 @@ LPH_NO_VIRTUALIZE(function()
                 end
                 CreateThread(function()
                     Wait(100)
-                    if not enabled('AntiThrowVehicles') or not DoesEntityExist(entity) then return end
+                    if not enabled('AntiThrowVehicles') or not DoesEntityExist(entity)
+                        or vehicleHasAnyOccupant(entity)
+                    then
+                        return
+                    end
                     local delayedVelocity = GetEntityVelocity(entity)
                     local delayedSpeed = delayedVelocity and #(delayedVelocity - vector3(0.0, 0.0, 0.0)) or 0
                     if delayedSpeed >= 100 then
@@ -13742,7 +13758,11 @@ LPH_NO_VIRTUALIZE(function()
                         return
                     end
                     Wait(300)
-                    if not enabled('AntiThrowVehicles') or not DoesEntityExist(entity) then return end
+                    if not enabled('AntiThrowVehicles') or not DoesEntityExist(entity)
+                        or vehicleHasAnyOccupant(entity)
+                    then
+                        return
+                    end
                     delayedVelocity = GetEntityVelocity(entity)
                     delayedSpeed = delayedVelocity and #(delayedVelocity - vector3(0.0, 0.0, 0.0)) or 0
                     if delayedSpeed >= 24 and delayedSpeed <= 26 then

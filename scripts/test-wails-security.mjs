@@ -7930,6 +7930,76 @@ assert.deepEqual(
   { blocked: false, banned: false },
   "a vehicle absent from the Panel blacklist must not enter the VehicleBlacklist enforcement path",
 );
+const antiThrowOccupantGuard = blockBetween(
+  server,
+  "local function vehicleHasAnyOccupant(vehicle)",
+  "AddEventHandler('entityCreating'",
+);
+assert.match(antiThrowOccupantGuard, /for seat = -1, 31 do/);
+assert.match(
+  antiThrowOccupantGuard,
+  /local readOk, occupant = pcall\(GetPedInVehicleSeat, vehicle, seat\)/,
+  "AntiThrowVehicles must treat every driver/passenger seat as server-observed state",
+);
+assert.match(
+  antiThrowOccupantGuard,
+  /if not readOk or occupant == nil or occupant ~= 0 then return true end/,
+  "an occupied or unreadable seat must make AntiThrowVehicles inconclusive",
+);
+const antiThrowVehicleHandler = blockBetween(
+  entityCreatingHandler,
+  "if enabled('AntiThrowVehicles')",
+  "if enabled('SpawnVehicle')",
+);
+assert.match(
+  antiThrowVehicleHandler,
+  /if enabled\('AntiThrowVehicles'\) and not vehicleHasAnyOccupant\(entity\) then/,
+  "occupied vehicles must be excluded before the creation-velocity check",
+);
+assert.equal(
+  (antiThrowVehicleHandler.match(/or vehicleHasAnyOccupant\(entity\)/g) ?? []).length,
+  2,
+  "occupancy must be re-checked before both delayed AntiThrowVehicles samples",
+);
+
+function antiThrowVehicleDecision({ occupiedAtCreation, occupiedAt100Ms, occupiedAt400Ms, speeds }) {
+  if (occupiedAtCreation) return "skip";
+  if (speeds.creation >= 40) return "ban_creation";
+  if (occupiedAt100Ms) return "skip";
+  if (speeds.after100Ms >= 100) return "ban_100ms";
+  if (occupiedAt400Ms) return "skip";
+  if (speeds.after400Ms >= 24 && speeds.after400Ms <= 26) return "ban_400ms";
+  return "clean";
+}
+const retainedVelocitySamples = {
+  creation: 0,
+  after100Ms: 0,
+  after400Ms: 25.54,
+};
+assert.equal(antiThrowVehicleDecision({
+  occupiedAtCreation: true,
+  occupiedAt100Ms: true,
+  occupiedAt400Ms: true,
+  speeds: retainedVelocitySamples,
+}), "skip", "a vehicle occupied at creation must never reach AntiThrowVehicles enforcement");
+assert.equal(antiThrowVehicleDecision({
+  occupiedAtCreation: false,
+  occupiedAt100Ms: true,
+  occupiedAt400Ms: true,
+  speeds: retainedVelocitySamples,
+}), "skip", "a vehicle entered before the first delayed sample must be skipped");
+assert.equal(antiThrowVehicleDecision({
+  occupiedAtCreation: false,
+  occupiedAt100Ms: false,
+  occupiedAt400Ms: true,
+  speeds: retainedVelocitySamples,
+}), "skip", "a vehicle entered before the retained-velocity sample must be skipped");
+assert.equal(antiThrowVehicleDecision({
+  occupiedAtCreation: false,
+  occupiedAt100Ms: false,
+  occupiedAt400Ms: false,
+  speeds: retainedVelocitySamples,
+}), "ban_400ms", "the existing empty-vehicle retained-velocity path must remain unchanged");
 const spawnObjectHandler = blockBetween(
   entityCreatingHandler,
   "if enabled('SpawnObject') and not hasEntityProvenance then",
