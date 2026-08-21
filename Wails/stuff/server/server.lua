@@ -222,7 +222,6 @@ local WailsSessionSecurityPrivate = {
         AntiWeaponSpawner = { weapon = true }, AntiSpoofedBullets = { weapon = true },
         AntiSpeedModifier = { vehicle = true }, AntiHandlingModifier = { vehicle = true },
         AntiAttachVehicles = { entity = true }, Magneto = { entity = true },
-        AntiThrowVehicles = { entity = true },
         AntiSpawnIsolatedVehicles = { entity = true },
     },
     installedActionNativeCategories = {
@@ -10122,50 +10121,6 @@ local function handleSecureDetectionReport(src, body)
         return
     end
 
-    -- Velocity and seat occupancy are intentionally observed by the owning client. Attribution is
-    -- still server-authoritative: a migrated entity may currently be owned by an innocent nearby
-    -- player, while NetworkGetFirstEntityOwner retains the client which actually introduced it.
-    -- If that exact live entity can no longer be corroborated, keep the report inconclusive rather
-    -- than converting a stale/reused network id into a permanent ban.
-    if detectionType == 'AntiThrowVehicles' then
-        local entityNetId = tonumber(body.entityNetId)
-        local entityModel = tonumber(body.entityModel)
-        local sampleSpeed = tonumber(body.sampleSpeed)
-        local sampleStage = body.sampleStage
-        local validStage = sampleStage == 'initial' and sampleSpeed and sampleSpeed >= 40
-            or sampleStage == 'after-100ms' and sampleSpeed and sampleSpeed >= 100
-            or sampleStage == 'after-400ms' and sampleSpeed and sampleSpeed >= 24 and sampleSpeed <= 26
-        if not entityNetId or entityNetId ~= math.floor(entityNetId)
-            or entityNetId < 1 or entityNetId > 2147483647
-            or not entityModel or entityModel ~= math.floor(entityModel)
-            or entityModel < -2147483648 or entityModel > 4294967295
-            or not sampleSpeed or sampleSpeed ~= sampleSpeed or math.abs(sampleSpeed) == math.huge
-            or sampleSpeed < 0 or sampleSpeed > 10000
-            or not validStage
-        then
-            WailsSessionSecurityPrivate.disconnectClientSession(
-                src,
-                '[WailsAC]\nMalformed encrypted vehicle detection report.\nPlease reconnect.'
-            )
-            return
-        end
-
-        local entity = NetworkGetEntityFromNetworkId(entityNetId)
-        local corroborated = entity ~= 0 and DoesEntityExist(entity) and GetEntityType(entity) == 2
-            and NetworkGetFirstEntityOwner(entity) == src
-            and GetEntityModel(entity) % 4294967296 == entityModel % 4294967296
-        if not corroborated then
-            logPlayerDev(
-                src,
-                ('AntiThrowVehicles candidate was not first-owner corroborated (netId=%s)'):format(
-                    tostring(entityNetId)
-                )
-            )
-            acknowledgeDurableDetectionReport(src, reportId)
-            return
-        end
-    end
-
     -- A client-side coordinate delta is useful evidence, but it cannot distinguish a cheat from
     -- a legitimate cutscene or a client-only framework teleport reliably enough to persist a ban.
     -- Keep the candidate visible in dev logs and ACK its durable client witness; the independent
@@ -13563,6 +13518,7 @@ LPH_NO_VIRTUALIZE(function()
                 or enabled('VehicleBlacklist')
                 or enabled('VehicleWhitelist')
                 or enabled('VehicleLimiter')
+                or enabled('AntiThrowVehicles')
                 or WailsSessionSecurityPrivate.legacyDetectionPolicy.DisableNPCPopulation == true
         end
         if entityType == 1 then
@@ -13582,39 +13538,44 @@ LPH_NO_VIRTUALIZE(function()
         return entityType == 0 and enabled('AntiPickupSpawn')
     end
 
-    -- Scheduling only: the owning client performs every AntiThrowVehicles qualification and the
-    -- encrypted report path below still requires immutable first-owner corroboration. This handler
-    -- never cancels an entity and never bans a player; it replaces the client's former 50ms world
-    -- vehicle scan with one authenticated hint for each actually-created network vehicle.
-    AddEventHandler('entityCreated', function(entity)
-        if not enabled('AntiThrowVehicles') or not entity or entity == 0
-            or not DoesEntityExist(entity) or GetEntityType(entity) ~= 2
-        then
-            return
+    -- AntiThrowVehicles only judges an empty vehicle while the same authenticated player still
+    -- owns it. Any occupied seat, unavailable seat state, ownership migration or connection
+    -- replacement makes the sample inconclusive and therefore non-enforceable.
+    local function vehicleHasAnyOccupant(vehicle)
+        -- FXServer exposes GetPedInVehicleSeat but not the client-only maximum-passenger native.
+        -- OneSync's server representation reserves this bounded seat range for every vehicle.
+        for seat = -1, 31 do
+            local occupant = GetPedInVehicleSeat(vehicle, seat)
+            if occupant == nil or occupant ~= 0 then return true end
         end
-        local firstOwner = validPlayer(NetworkGetFirstEntityOwner(entity))
-        if not firstOwner or bypassed(firstOwner) or NetworkGetEntityOwner(entity) ~= firstOwner then return end
-        local hintRateExceeded = exceedsRate(firstOwner, 'anti-throw-vehicle-hint', 128, 1000)
-        if hintRateExceeded then return end
-        local token = sessionTokens[firstOwner]
-        if type(token) ~= 'string' then return end
-        local entityNetId = tonumber(NetworkGetNetworkIdFromEntity(entity))
-        local entityModel = tonumber(GetEntityModel(entity))
-        if not entityNetId or entityNetId ~= math.floor(entityNetId)
-            or entityNetId < 1 or entityNetId > 2147483647
-            or not entityModel or entityModel ~= math.floor(entityModel)
-            or entityModel < -2147483648 or entityModel > 4294967295
+        return false
+    end
+
+    local function antiThrowVehicleSampleEligible(entity, sender, connectionEpoch)
+        return enabled('AntiThrowVehicles')
+            and WailsSessionSecurityPrivate.connectionEpochs[sender] == connectionEpoch
+            and GetPlayerName(sender) ~= nil
+            and not bypassed(sender)
+            and DoesEntityExist(entity)
+            and GetEntityType(entity) == 2
+            and NetworkGetFirstEntityOwner(entity) == sender
+            and NetworkGetEntityOwner(entity) == sender
+            and not vehicleHasAnyOccupant(entity)
+    end
+
+    local function vehicleVelocityMagnitude(vehicle)
+        local velocity = GetEntityVelocity(vehicle)
+        local x = velocity and tonumber(velocity.x)
+        local y = velocity and tonumber(velocity.y)
+        local z = velocity and tonumber(velocity.z)
+        if not x or not y or not z
+            or x ~= x or y ~= y or z ~= z
+            or math.abs(x) == math.huge or math.abs(y) == math.huge or math.abs(z) == math.huge
         then
-            return
+            return nil
         end
-        TriggerClientEvent(
-            'wails:anti-throw-vehicle:candidate',
-            firstOwner,
-            token,
-            entityNetId,
-            entityModel
-        )
-    end)
+        return math.sqrt(x * x + y * y + z * z)
+    end
 
     AddEventHandler('entityCreating', function(entity)
         if not entity or entity == 0 or not DoesEntityExist(entity) then return end
@@ -13702,6 +13663,47 @@ LPH_NO_VIRTUALIZE(function()
                 if exceeded then
                     CancelEvent()
                     return ban(sender, 'VehicleLimiter', ('Created %d vehicles in five seconds'):format(count))
+                end
+            end
+            if enabled('AntiThrowVehicles') then
+                local connectionEpoch = WailsSessionSecurityPrivate.ensureConnectionEpoch(sender)
+                if antiThrowVehicleSampleEligible(entity, sender, connectionEpoch) then
+                    local speed = vehicleVelocityMagnitude(entity)
+                    if speed and speed >= 40 then
+                        CancelEvent()
+                        return ban(
+                            sender,
+                            'AntiThrowVehicles',
+                            ('Empty vehicle creation velocity was %.2fm/s'):format(speed)
+                        )
+                    end
+
+                    CreateThread(function()
+                        Wait(100)
+                        if not antiThrowVehicleSampleEligible(entity, sender, connectionEpoch) then return end
+                        local delayedSpeed = vehicleVelocityMagnitude(entity)
+                        if delayedSpeed and delayedSpeed >= 100 then
+                            DeleteEntity(entity)
+                            ban(
+                                sender,
+                                'AntiThrowVehicles',
+                                ('Empty vehicle velocity reached %.2fm/s after creation'):format(delayedSpeed)
+                            )
+                            return
+                        end
+
+                        Wait(300)
+                        if not antiThrowVehicleSampleEligible(entity, sender, connectionEpoch) then return end
+                        delayedSpeed = vehicleVelocityMagnitude(entity)
+                        if delayedSpeed and delayedSpeed >= 24 and delayedSpeed <= 26 then
+                            DeleteEntity(entity)
+                            ban(
+                                sender,
+                                'AntiThrowVehicles',
+                                ('Empty vehicle retained exploit velocity %.2fm/s'):format(delayedSpeed)
+                            )
+                        end
+                    end)
                 end
             end
             if enabled('SpawnVehicle') and (populationType == 6 or populationType == 7)
