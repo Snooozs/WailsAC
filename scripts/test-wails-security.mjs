@@ -3873,6 +3873,8 @@ assert.match(
   /isCaptureAbort[\s\S]*failureCode = data\.failureCode/,
 );
 assert.match(nui, /const EVIDENCE_PREROLL_BYTE_BUDGET = 384 \* 1024/);
+assert.match(nui, /const BOOSTED_CAPTURE_FPS = 30/);
+assert.match(nui, /1080p30fps \(boosted, viewer watching\)/);
 assert.match(nui, /const EVIDENCE_CAPTURE_WIDTH = 640/);
 assert.match(nui, /const EVIDENCE_CAPTURE_HEIGHT = 360/);
 assert.match(nui, /const EVIDENCE_CAPTURE_FPS = 10/);
