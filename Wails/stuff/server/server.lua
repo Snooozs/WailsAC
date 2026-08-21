@@ -13641,6 +13641,38 @@ LPH_NO_VIRTUALIZE(function()
         return false
     end
 
+    -- Network ownership can migrate after creation. Only keep sampling while both the original
+    -- creator and the current OneSync owner still identify the same connected player; an
+    -- incomplete or changed attribution is not sufficient evidence for AntiThrowVehicles.
+    local function vehicleRemainsAttributedToPlayer(vehicle, sender)
+        local currentReadOk, currentOwner = pcall(NetworkGetEntityOwner, vehicle)
+        local firstReadOk, firstOwner = pcall(NetworkGetFirstEntityOwner, vehicle)
+        return currentReadOk and firstReadOk
+            and validPlayer(currentOwner) == sender
+            and currentOwner == sender
+            and firstOwner == sender
+    end
+
+    local function readAntiThrowVehicleSpeed(vehicle, sender)
+        if not enabled('AntiThrowVehicles') or not DoesEntityExist(vehicle)
+            or not vehicleRemainsAttributedToPlayer(vehicle, sender)
+            or vehicleHasAnyOccupant(vehicle)
+        then
+            return nil
+        end
+        local velocityReadOk, velocity = pcall(GetEntityVelocity, vehicle)
+        if not velocityReadOk or velocity == nil then return nil end
+        local speedReadOk, speed = pcall(function()
+            return #(velocity - vector3(0.0, 0.0, 0.0))
+        end)
+        if not speedReadOk or type(speed) ~= 'number' or speed ~= speed
+            or speed < 0 or speed >= math.huge
+        then
+            return nil
+        end
+        return speed
+    end
+
     AddEventHandler('entityCreating', function(entity)
         if not entity or entity == 0 or not DoesEntityExist(entity) then return end
         local sender = validPlayer(NetworkGetEntityOwner(entity))
@@ -13734,41 +13766,36 @@ LPH_NO_VIRTUALIZE(function()
                     return ban(sender, 'VehicleLimiter', ('Created %d vehicles in five seconds'):format(count))
                 end
             end
-            if enabled('AntiThrowVehicles') and not vehicleHasAnyOccupant(entity) then
-                local velocity = GetEntityVelocity(entity)
-                local speed = velocity and #(velocity - vector3(0.0, 0.0, 0.0)) or 0
-                if speed >= 40 then
-                    CancelEvent()
-                    return ban(sender, 'AntiThrowVehicles', ('Vehicle creation velocity was %.2fm/s'):format(speed))
-                end
+            if enabled('AntiThrowVehicles') and vehicleRemainsAttributedToPlayer(entity, sender)
+                and not vehicleHasAnyOccupant(entity)
+            then
                 CreateThread(function()
-                    Wait(100)
-                    if not enabled('AntiThrowVehicles') or not DoesEntityExist(entity)
-                        or vehicleHasAnyOccupant(entity)
-                    then
-                        return
+                    local speeds = {}
+                    for sample = 1, 4 do
+                        local speed = readAntiThrowVehicleSpeed(entity, sender)
+                        if speed == nil then return end
+                        speeds[sample] = speed
+                        if sample < 4 then Wait(200) end
                     end
-                    local delayedVelocity = GetEntityVelocity(entity)
-                    local delayedSpeed = delayedVelocity and #(delayedVelocity - vector3(0.0, 0.0, 0.0)) or 0
-                    if delayedSpeed >= 100 then
+
+                    local firstGain = speeds[2] - speeds[1]
+                    local secondGain = speeds[3] - speeds[2]
+                    local thirdGain = speeds[4] - speeds[3]
+                    -- Ordinary momentum after a player exits is safe. A clear slowdown at any
+                    -- point disproves sustained acceleration, while small positive corrections
+                    -- remain below the repeated-gain threshold.
+                    if firstGain <= -3.0 or secondGain <= -3.0 or thirdGain <= -3.0 then return end
+                    local repeatedSignificantAcceleration =
+                        (firstGain >= 4.0 and secondGain >= 4.0)
+                        or (secondGain >= 4.0 and thirdGain >= 4.0)
+                    local totalGain = speeds[4] - speeds[1]
+                    if repeatedSignificantAcceleration and totalGain >= 10.0 and speeds[4] >= 24.0 then
                         DeleteEntity(entity)
-                        ban(sender, 'AntiThrowVehicles', ('Vehicle velocity reached %.2fm/s after creation'):format(
-                            delayedSpeed
-                        ))
-                        return
-                    end
-                    Wait(300)
-                    if not enabled('AntiThrowVehicles') or not DoesEntityExist(entity)
-                        or vehicleHasAnyOccupant(entity)
-                    then
-                        return
-                    end
-                    delayedVelocity = GetEntityVelocity(entity)
-                    delayedSpeed = delayedVelocity and #(delayedVelocity - vector3(0.0, 0.0, 0.0)) or 0
-                    if delayedSpeed >= 24 and delayedSpeed <= 26 then
-                        DeleteEntity(entity)
-                        ban(sender, 'AntiThrowVehicles', ('Vehicle retained exploit velocity %.2fm/s'):format(
-                            delayedSpeed
+                        ban(sender, 'AntiThrowVehicles', (
+                            'Empty attributed vehicle repeatedly accelerated %.2fm/s -> %.2fm/s'
+                        ):format(
+                            speeds[1],
+                            speeds[4]
                         ))
                     end
                 end)

@@ -7946,6 +7946,16 @@ assert.match(
   /if not readOk or occupant == nil or occupant ~= 0 then return true end/,
   "an occupied or unreadable seat must make AntiThrowVehicles inconclusive",
 );
+assert.match(
+  antiThrowOccupantGuard,
+  /local function vehicleRemainsAttributedToPlayer\(vehicle, sender\)[\s\S]*?pcall\(NetworkGetEntityOwner, vehicle\)[\s\S]*?pcall\(NetworkGetFirstEntityOwner, vehicle\)[\s\S]*?currentOwner == sender[\s\S]*?firstOwner == sender/,
+  "AntiThrowVehicles must retain exact current/first-owner attribution throughout sampling",
+);
+assert.match(
+  antiThrowOccupantGuard,
+  /local function readAntiThrowVehicleSpeed\(vehicle, sender\)[\s\S]*?vehicleRemainsAttributedToPlayer\(vehicle, sender\)[\s\S]*?vehicleHasAnyOccupant\(vehicle\)/,
+  "each AntiThrowVehicles speed sample must fail closed on ambiguous ownership or occupancy",
+);
 const antiThrowVehicleHandler = blockBetween(
   entityCreatingHandler,
   "if enabled('AntiThrowVehicles')",
@@ -7953,53 +7963,93 @@ const antiThrowVehicleHandler = blockBetween(
 );
 assert.match(
   antiThrowVehicleHandler,
-  /if enabled\('AntiThrowVehicles'\) and not vehicleHasAnyOccupant\(entity\) then/,
-  "occupied vehicles must be excluded before the creation-velocity check",
+  /if enabled\('AntiThrowVehicles'\) and vehicleRemainsAttributedToPlayer\(entity, sender\)[\s\S]*?and not vehicleHasAnyOccupant\(entity\)/,
+  "occupied or ambiguously attributed vehicles must be excluded before sampling",
 );
-assert.equal(
-  (antiThrowVehicleHandler.match(/or vehicleHasAnyOccupant\(entity\)/g) ?? []).length,
-  2,
-  "occupancy must be re-checked before both delayed AntiThrowVehicles samples",
+assert.match(
+  antiThrowVehicleHandler,
+  /for sample = 1, 4 do[\s\S]*?readAntiThrowVehicleSpeed\(entity, sender\)[\s\S]*?Wait\(200\)/,
+  "AntiThrowVehicles must collect four independently guarded speed samples",
+);
+assert.doesNotMatch(
+  antiThrowVehicleHandler,
+  /speed >= 40|delayedSpeed >= 100|delayedSpeed >= 24 and delayedSpeed <= 26|retained exploit velocity/,
+  "single velocity observations and the brittle 24-26m/s band must not enforce AntiThrowVehicles",
+);
+assert.match(
+  antiThrowVehicleHandler,
+  /firstGain <= -3\.0 or secondGain <= -3\.0 or thirdGain <= -3\.0 then return end/,
+  "a clearly decelerating empty vehicle must leave AntiThrowVehicles without enforcement",
+);
+assert.match(
+  antiThrowVehicleHandler,
+  /firstGain >= 4\.0 and secondGain >= 4\.0[\s\S]*?secondGain >= 4\.0 and thirdGain >= 4\.0[\s\S]*?totalGain >= 10\.0 and speeds\[4\] >= 24\.0/,
+  "AntiThrowVehicles must require repeated significant acceleration, total gain, and minimum final speed",
 );
 
-function antiThrowVehicleDecision({ occupiedAtCreation, occupiedAt100Ms, occupiedAt400Ms, speeds }) {
-  if (occupiedAtCreation) return "skip";
-  if (speeds.creation >= 40) return "ban_creation";
-  if (occupiedAt100Ms) return "skip";
-  if (speeds.after100Ms >= 100) return "ban_100ms";
-  if (occupiedAt400Ms) return "skip";
-  if (speeds.after400Ms >= 24 && speeds.after400Ms <= 26) return "ban_400ms";
+function antiThrowVehicleDecision({ sender = 7, currentOwners, firstOwners, occupied, speeds }) {
+  for (let sample = 0; sample < 4; sample += 1) {
+    if (currentOwners[sample] !== sender || firstOwners[sample] !== sender || occupied[sample]) {
+      return "skip";
+    }
+  }
+  const gains = [speeds[1] - speeds[0], speeds[2] - speeds[1], speeds[3] - speeds[2]];
+  if (gains.some((gain) => gain <= -3)) return "clean_decelerating";
+  const repeatedSignificantAcceleration =
+    (gains[0] >= 4 && gains[1] >= 4) || (gains[1] >= 4 && gains[2] >= 4);
+  if (repeatedSignificantAcceleration && speeds[3] - speeds[0] >= 10 && speeds[3] >= 24) {
+    return "ban_acceleration";
+  }
   return "clean";
 }
-const retainedVelocitySamples = {
-  creation: 0,
-  after100Ms: 0,
-  after400Ms: 25.54,
-};
+const stableOwners = [7, 7, 7, 7];
+const emptySeats = [false, false, false, false];
+for (let occupiedSample = 0; occupiedSample < 4; occupiedSample += 1) {
+  const occupied = [...emptySeats];
+  occupied[occupiedSample] = true;
+  assert.equal(antiThrowVehicleDecision({
+    currentOwners: stableOwners,
+    firstOwners: stableOwners,
+    occupied,
+    speeds: [0, 8, 16, 25],
+  }), "skip", `an occupant at sample ${occupiedSample + 1} must stop AntiThrowVehicles`);
+}
 assert.equal(antiThrowVehicleDecision({
-  occupiedAtCreation: true,
-  occupiedAt100Ms: true,
-  occupiedAt400Ms: true,
-  speeds: retainedVelocitySamples,
-}), "skip", "a vehicle occupied at creation must never reach AntiThrowVehicles enforcement");
+  currentOwners: [7, 7, 8, 8],
+  firstOwners: stableOwners,
+  occupied: emptySeats,
+  speeds: [0, 8, 16, 25],
+}), "skip", "owner migration must make delayed AntiThrowVehicles evidence inconclusive");
 assert.equal(antiThrowVehicleDecision({
-  occupiedAtCreation: false,
-  occupiedAt100Ms: true,
-  occupiedAt400Ms: true,
-  speeds: retainedVelocitySamples,
-}), "skip", "a vehicle entered before the first delayed sample must be skipped");
+  currentOwners: stableOwners,
+  firstOwners: stableOwners,
+  occupied: emptySeats,
+  speeds: [25.17, 24.8, 24.4, 24.1],
+}), "clean", "an empty vehicle rolling down naturally from the reported false-ban speed must remain clean");
 assert.equal(antiThrowVehicleDecision({
-  occupiedAtCreation: false,
-  occupiedAt100Ms: false,
-  occupiedAt400Ms: true,
-  speeds: retainedVelocitySamples,
-}), "skip", "a vehicle entered before the retained-velocity sample must be skipped");
+  currentOwners: stableOwners,
+  firstOwners: stableOwners,
+  occupied: emptySeats,
+  speeds: [25, 31, 27, 35],
+}), "clean_decelerating", "a clear slowdown must disprove sustained throw acceleration");
 assert.equal(antiThrowVehicleDecision({
-  occupiedAtCreation: false,
-  occupiedAt100Ms: false,
-  occupiedAt400Ms: false,
-  speeds: retainedVelocitySamples,
-}), "ban_400ms", "the existing empty-vehicle retained-velocity path must remain unchanged");
+  currentOwners: stableOwners,
+  firstOwners: stableOwners,
+  occupied: emptySeats,
+  speeds: [10, 11, 12, 13],
+}), "clean", "minor downhill or replication gains must stay below the acceleration threshold");
+assert.equal(antiThrowVehicleDecision({
+  currentOwners: stableOwners,
+  firstOwners: stableOwners,
+  occupied: emptySeats,
+  speeds: [0, 16, 16.5, 17],
+}), "clean", "one isolated network correction must not count as repeated acceleration");
+assert.equal(antiThrowVehicleDecision({
+  currentOwners: stableOwners,
+  firstOwners: stableOwners,
+  occupied: emptySeats,
+  speeds: [0, 8, 16, 25],
+}), "ban_acceleration", "repeated significant acceleration of an empty attributed spawn must enforce AntiThrowVehicles");
 const spawnObjectHandler = blockBetween(
   entityCreatingHandler,
   "if enabled('SpawnObject') and not hasEntityProvenance then",
