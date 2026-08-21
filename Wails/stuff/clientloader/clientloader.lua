@@ -23,9 +23,9 @@ local bootstrapEvent = '__wails_clientloader:bootstrap'
 local bootstrapAckEvent = '__wails_clientloader:bootstrap-ack'
 local failureEvent = '__wails_clientloader:failure'
 local successEvent = '__wails_clientloader:success'
-local timeoutMs = 60000
+local timeoutMs = 80000
 local maxFiles = 1024
-local maxPayloadBytes = 32 * 1024 * 1024
+local maxPayloadBytes = 200 * 1024 * 1024
 
 local loaded = false
 local loading = false

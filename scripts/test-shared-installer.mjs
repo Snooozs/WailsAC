@@ -41,7 +41,8 @@ luaparse.parse(sharedLua, { luaVersion: "5.3" });
 luaparse.parse(clientloaderLua, { luaVersion: "5.3" });
 assert.match(clientloaderLua, /if IsDuplicityVersion\(\) then return end/);
 assert.match(clientloaderLua, /local requestEvent = '__wails_clientloader:request'/);
-assert.match(clientloaderLua, /60000/);
+assert.match(clientloaderLua, /local timeoutMs = 80000/);
+assert.match(clientloaderLua, /local maxPayloadBytes = 200 \* 1024 \* 1024/);
 assert.match(clientloaderLua, /TriggerServerEvent\(requestEvent, resourceName\)/);
 assert.match(clientloaderLua, /TriggerServerEvent\(successEvent, resourceName, deliveryToken\)/);
 assert.match(clientloaderLua, /TriggerServerEvent\(bootstrapEvent, resourceName, deliveryToken\)/);
@@ -184,6 +185,8 @@ assert.match(serverLua, /entry\.phase = 'strict'/);
 assert.match(serverLua, /resource\.outgoing/);
 assert.match(serverLua, /isCriticalInstalledEventName\(eventName\)/);
 assert.match(serverLua, /RegisterNetEvent\(WailsSessionSecurityPrivate\.autoClientLoaderBroker\.requestEvent\)/);
+assert.match(serverLua, /timeoutMs = 80000/);
+assert.match(serverLua, /maxPayloadBytes = 200 \* 1024 \* 1024/);
 assert.match(serverLua, /latentBps = GetConvarInt\('wails_clientloader_bps', 4 \* 1024 \* 1024\)/,
   "large Auto Clientloader payloads must use the high-throughput bounded latent channel");
 assert.match(serverLua, /WailsSessionSecurityPrivate\.prepareAutoClientLoaderPayload = function/);
