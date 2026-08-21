@@ -6037,6 +6037,7 @@ end
 -- attributed to a player by OneSync and make SpawnVehicleAI's server-side Type-5 check noisy.
 -- Every native is resolved from the private bootstrap snapshot; a missing build-specific native
 -- is skipped rather than preventing the remaining population controls from being applied.
+local npcPopulationSuppressedByWails = false
 Trusted.applyNpcPopulationPolicy = function(disabled)
     local function callPopulationNative(name, ...)
         local fn = protectedDynamicFunctions[name]
@@ -6044,6 +6045,7 @@ Trusted.applyNpcPopulationPolicy = function(disabled)
     end
 
     if disabled == true then
+        npcPopulationSuppressedByWails = true
         callPopulationNative('SetRandomEventFlag', false)
         callPopulationNative('DisableVehicleDistantlights', true)
         callPopulationNative('SetPedPopulationBudget', 0)
@@ -6062,11 +6064,28 @@ Trusted.applyNpcPopulationPolicy = function(disabled)
         end
         callPopulationNative('DistantCopCarSirens', false)
     else
-        -- WaveShield restores only the settings it changes reversibly. Do the same so a live Panel
-        -- policy update does not leave this client with a zero population budget.
+        -- An initially disabled Panel switch must be a true no-op: Wails must not rewrite another
+        -- population resource's state. Only undo settings after this exact client previously ran
+        -- Wails' suppression branch.
+        if not npcPopulationSuppressedByWails then return end
+        npcPopulationSuppressedByWails = false
+        callPopulationNative('SetRandomEventFlag', true)
         callPopulationNative('DisableVehicleDistantlights', false)
         callPopulationNative('SetPedPopulationBudget', 3)
         callPopulationNative('SetVehiclePopulationBudget', 3)
+        for service = 1, 15 do callPopulationNative('EnableDispatchService', service, true) end
+        callPopulationNative('SetRandomBoats', true)
+        callPopulationNative('SetGarbageTrucks', true)
+        callPopulationNative('SetRandomTrains', true)
+        callPopulationNative('SetCreateRandomCops', true)
+        callPopulationNative('SetCreateRandomCopsOnScenarios', true)
+        callPopulationNative('SetCreateRandomCopsNotOnScenarios', true)
+        local playerId = protectedDynamicFunctions.PlayerId
+        if Trusted.type(playerId) == 'function' then
+            local playerOk, player = Trusted.pcall(playerId)
+            if playerOk then callPopulationNative('SetDispatchCopsForPlayer', player, true) end
+        end
+        callPopulationNative('DistantCopCarSirens', true)
     end
 end
 

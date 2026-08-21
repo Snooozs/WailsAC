@@ -13679,19 +13679,34 @@ LPH_NO_VIRTUALIZE(function()
         if not sender or bypassed(sender) then return end
         local entityType = GetEntityType(entity)
         if not entityFamilyEnabled(entityType) then return end
+        local populationType = GetEntityPopulationType(entity)
+        local isPed = entityType == 1
+        -- OneSync can briefly assign an ambient ped to a nearby player or expose an incomplete
+        -- population value while entityCreating is running. When Wails' authenticated policy
+        -- leaves NPC population enabled, population types 1-5 are gameplay population and must
+        -- never enter owner attribution or any Ped detection. Unknown/out-of-range ped state is
+        -- likewise inconclusive and therefore left untouched.
+        if isPed then
+            if type(populationType) ~= 'number' or populationType < 1 or populationType > 7 then return end
+            if populationType <= 5
+                and WailsSessionSecurityPrivate.legacyDetectionPolicy.DisableNPCPopulation ~= true
+            then
+                return
+            end
+        end
         local firstOwner = NetworkGetFirstEntityOwner(entity)
         if firstOwner ~= sender then
+            if isPed then return end
             CancelEvent()
             return
         end
 
-        local populationType = GetEntityPopulationType(entity)
         local isVehicle = entityType == 2
-        local isPed = entityType == 1
+        local isPlayerOrScriptVehicle = isVehicle and (populationType == 6 or populationType == 7)
         local isAmbientAi = (((isVehicle and populationType ~= 4) or isPed)
             and populationType ~= 6 and populationType ~= 7)
         local isNonNeededEntity = (isVehicle or isPed) and populationType == 5
-        if (entityType == 1 or entityType == 2) and populationType == 0 then
+        if entityType == 2 and populationType == 0 then
             CancelEvent()
             return
         end
@@ -13712,7 +13727,8 @@ LPH_NO_VIRTUALIZE(function()
         local hasInstalledEntityIntent =
             WailsSessionSecurityPrivate.consumeInstalledEntityIntent(sender, entityType, model)
         local hasEntityProvenance = hasEntityActionGrant or hasInstalledEntityIntent
-        if (enabled('VehicleLimiter') or enabled('VehicleBlacklist') or enabled('VehicleWhitelist')
+        local vehicleLimiterApplies = enabled('VehicleLimiter') and isPlayerOrScriptVehicle
+        if (vehicleLimiterApplies or enabled('VehicleBlacklist') or enabled('VehicleWhitelist')
             or enabled('PedLimiter') or enabled('PedBlacklist') or enabled('PedWhitelist')
             or enabled('ObjectLimiter') or enabled('ObjectBlacklist') or enabled('ObjectWhitelist')
             or enabled('SpawnVehicle') or enabled('SpawnPed') or enabled('SpawnObject'))
@@ -13748,7 +13764,6 @@ LPH_NO_VIRTUALIZE(function()
             -- having created it. Network ownership alone is therefore not ban attribution.
             -- Only population types 6/7 enter the player/script-created blacklist path; ambient
             -- types 1-5 remain untouched by VehicleBlacklist even when their model is listed.
-            local isPlayerOrScriptVehicle = populationType == 6 or populationType == 7
             if enabled('VehicleBlacklist') and vehicleBlacklisted and isPlayerOrScriptVehicle then
                 CancelEvent()
                 if hasInstalledEntityIntent then return end
@@ -13758,7 +13773,9 @@ LPH_NO_VIRTUALIZE(function()
                 CancelEvent()
                 return ban(sender, 'VehicleWhitelist', 'Vehicle was not present in the legacy whitelist: ' .. tostring(model))
             end
-            if enabled('VehicleLimiter') then
+            -- VehicleLimiter is a player/script spawn-rate rule. Ambient population types 1-5 may
+            -- be assigned to a nearby network owner but are never added to that player's counter.
+            if vehicleLimiterApplies then
                 local exceeded, count = entityRateExceeded(
                     sender,
                     'vehicle',

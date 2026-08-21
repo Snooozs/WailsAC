@@ -295,6 +295,26 @@ assert.match(npcPopulationPolicy, /SetPedPopulationBudget', 0/);
 assert.match(npcPopulationPolicy, /SetVehiclePopulationBudget', 0/);
 assert.match(npcPopulationPolicy, /SetPedPopulationBudget', 3/);
 assert.match(npcPopulationPolicy, /SetVehiclePopulationBudget', 3/);
+assert.match(
+  client,
+  /local npcPopulationSuppressedByWails = false[\s\S]*Trusted\.applyNpcPopulationPolicy = function\(disabled\)/,
+  "Wails must remember whether this client actually ran population suppression",
+);
+assert.match(
+  npcPopulationPolicy,
+  /if not npcPopulationSuppressedByWails then return end[\s\S]*npcPopulationSuppressedByWails = false/,
+  "an initially false DisableNPCPopulation policy must not mutate population state",
+);
+for (const restoration of [
+  "SetRandomEventFlag', true", "DisableVehicleDistantlights', false",
+  "SetPedPopulationBudget', 3", "SetVehiclePopulationBudget', 3",
+  "EnableDispatchService', service, true", "SetRandomBoats', true",
+  "SetGarbageTrucks', true", "SetRandomTrains', true", "SetCreateRandomCops', true",
+  "SetCreateRandomCopsOnScenarios', true", "SetCreateRandomCopsNotOnScenarios', true",
+  "SetDispatchCopsForPlayer', player, true", "DistantCopCarSirens', true",
+]) {
+  assert.ok(npcPopulationPolicy.includes(restoration), `missing NPC population restoration: ${restoration}`);
+}
 assert.match(client, /internalAddEventHandler\('populationPedCreating',[\s\S]*DisableNPCPopulation == true[\s\S]*protectedDynamicFunctions\.CancelEvent/);
 assert.equal(
   (client.match(/Trusted\.applyNpcPopulationPolicy\(cleanLegacyPolicy\.DisableNPCPopulation == true\)/g) ?? []).length,
@@ -7846,15 +7866,70 @@ const entityCreatingHandler = blockBetween(
   "AddEventHandler('startNetworkSyncedSceneEvent'",
 );
 const entityFamilyGate = entityCreatingHandler.indexOf("if not entityFamilyEnabled(entityType) then return end");
+const populationRead = entityCreatingHandler.indexOf("local populationType = GetEntityPopulationType(entity)");
+const ambientPedBypass = entityCreatingHandler.indexOf("if populationType <= 5");
 const firstOwnerCancellation = entityCreatingHandler.indexOf("if firstOwner ~= sender then");
-const populationZeroCancellation = entityCreatingHandler.indexOf("and populationType == 0 then");
+const populationZeroCancellation = entityCreatingHandler.indexOf("if entityType == 2 and populationType == 0 then");
 const modelZeroCancellation = entityCreatingHandler.indexOf("if model == 0 and entityType ~= 0 then");
 assert.ok(
   entityFamilyGate !== -1
-    && entityFamilyGate < firstOwnerCancellation
+    && entityFamilyGate < populationRead
+    && populationRead < ambientPedBypass
+    && ambientPedBypass < firstOwnerCancellation
     && firstOwnerCancellation < populationZeroCancellation
     && populationZeroCancellation < modelZeroCancellation,
-  "entity sanitizers must not cancel entities before an authenticated family policy is enabled",
+  "ambient ped classification must happen before owner/entity cancellation while other families retain sanitizers",
+);
+assert.match(
+  entityCreatingHandler,
+  /if isPed then[\s\S]*populationType < 1 or populationType > 7 then return end[\s\S]*populationType <= 5[\s\S]*DisableNPCPopulation ~= true[\s\S]*return/,
+  "NPC population types 1-5 must bypass every server Ped detection while suppression is disabled",
+);
+assert.match(
+  entityCreatingHandler,
+  /if firstOwner ~= sender then\s*if isPed then return end\s*CancelEvent\(\)/,
+  "ambiguous ped ownership must never cancel a ped entity",
+);
+assert.doesNotMatch(
+  entityCreatingHandler,
+  /\(entityType == 1 or entityType == 2\) and populationType == 0 then\s*CancelEvent\(\)/,
+  "unknown ped population must no longer share the vehicle cancellation path",
+);
+
+function pedPopulationDecision({ populationType, disableNpcPopulation, currentOwner, firstOwner }) {
+  if (currentOwner == null) return "untouched";
+  if (!Number.isInteger(populationType) || populationType < 1 || populationType > 7) return "untouched";
+  if (populationType <= 5 && !disableNpcPopulation) return "untouched";
+  if (firstOwner !== currentOwner) return "untouched";
+  if (populationType <= 4) return "ambient";
+  if (disableNpcPopulation && populationType <= 5) return "suppressed";
+  return "player_or_script_detection_path";
+}
+for (let populationType = 1; populationType <= 5; populationType += 1) {
+  assert.equal(
+    pedPopulationDecision({ populationType, disableNpcPopulation: false, currentOwner: 7, firstOwner: 7 }),
+    "untouched",
+    `NPC population type ${populationType} must remain untouched while Panel suppression is false`,
+  );
+}
+for (const populationType of [0, -1, 8]) {
+  assert.equal(
+    pedPopulationDecision({ populationType, disableNpcPopulation: false, currentOwner: 7, firstOwner: 7 }),
+    "untouched",
+    `inconclusive ped population type ${populationType} must remain untouched`,
+  );
+}
+for (const populationType of [6, 7]) {
+  assert.equal(
+    pedPopulationDecision({ populationType, disableNpcPopulation: false, currentOwner: 7, firstOwner: 7 }),
+    "player_or_script_detection_path",
+    `player/script ped population type ${populationType} must retain existing detections`,
+  );
+}
+assert.equal(
+  pedPopulationDecision({ populationType: 7, disableNpcPopulation: false, currentOwner: 7, firstOwner: 8 }),
+  "untouched",
+  "a ped with ambiguous owner attribution must not be cancelled or enforced",
 );
 assert.match(
   entityCreatingHandler,
@@ -7863,12 +7938,12 @@ assert.match(
 );
 const vehicleBlacklistHandler = blockBetween(
   entityCreatingHandler,
-  "local isPlayerOrScriptVehicle = populationType == 6 or populationType == 7",
+  "if enabled('VehicleBlacklist') and vehicleBlacklisted and isPlayerOrScriptVehicle then",
   "if enabled('VehicleWhitelist') and not vehicleAllowed then",
 );
 assert.match(
   entityCreatingHandler,
-  /local vehicleBlacklisted, blacklistedVehicle = policyHashContains\('BlackListedVehicles', model\)[\s\S]*local isPlayerOrScriptVehicle = populationType == 6 or populationType == 7[\s\S]*if enabled\('VehicleBlacklist'\) and vehicleBlacklisted and isPlayerOrScriptVehicle then/,
+  /local isPlayerOrScriptVehicle = isVehicle and \(populationType == 6 or populationType == 7\)[\s\S]*local vehicleBlacklisted, blacklistedVehicle = policyHashContains\('BlackListedVehicles', model\)[\s\S]*if enabled\('VehicleBlacklist'\) and vehicleBlacklisted and isPlayerOrScriptVehicle then/,
   "the authenticated Panel blacklist must enforce only explicitly player/script-created population types",
 );
 assert.match(
@@ -7959,6 +8034,56 @@ assert.deepEqual(
   }),
   { blocked: true, banned: false },
   "an unknown population type must remain cancellation-only instead of creating a player ban",
+);
+const vehicleLimiterHandler = blockBetween(
+  entityCreatingHandler,
+  "-- VehicleLimiter is a player/script spawn-rate rule.",
+  "if enabled('AntiThrowVehicles')",
+);
+assert.match(
+  entityCreatingHandler,
+  /local isPlayerOrScriptVehicle = isVehicle and \(populationType == 6 or populationType == 7\)[\s\S]*?local vehicleLimiterApplies = enabled\('VehicleLimiter'\) and isPlayerOrScriptVehicle/,
+  "VehicleLimiter applicability must require an explicitly player/script-created population type",
+);
+assert.match(
+  vehicleLimiterHandler,
+  /if vehicleLimiterApplies then[\s\S]*?entityRateExceeded\(\s*sender,\s*'vehicle'/,
+  "only attributed population types 6/7 may enter the VehicleLimiter counter",
+);
+assert.doesNotMatch(
+  vehicleLimiterHandler,
+  /if enabled\('VehicleLimiter'\) then/,
+  "VehicleLimiter must not count a vehicle solely because its Panel switch is enabled",
+);
+
+function vehicleLimiterCountsSpawn({ populationType, currentOwner, firstOwner }) {
+  return currentOwner != null
+    && firstOwner === currentOwner
+    && (populationType === 6 || populationType === 7);
+}
+for (let populationType = 1; populationType <= 5; populationType += 1) {
+  assert.equal(
+    vehicleLimiterCountsSpawn({ populationType, currentOwner: 7, firstOwner: 7 }),
+    false,
+    `NPC vehicle population type ${populationType} must not increment VehicleLimiter`,
+  );
+}
+for (const populationType of [6, 7]) {
+  assert.equal(
+    vehicleLimiterCountsSpawn({ populationType, currentOwner: 7, firstOwner: 7 }),
+    true,
+    `attributed player/script vehicle population type ${populationType} must retain VehicleLimiter`,
+  );
+}
+assert.equal(
+  vehicleLimiterCountsSpawn({ populationType: 7, currentOwner: 7, firstOwner: 8 }),
+  false,
+  "ambiguous vehicle ownership must not increment VehicleLimiter",
+);
+assert.equal(
+  vehicleLimiterCountsSpawn({ populationType: 0, currentOwner: 7, firstOwner: 7 }),
+  false,
+  "unknown vehicle population must not increment VehicleLimiter",
 );
 const antiThrowOccupantGuard = blockBetween(
   server,
