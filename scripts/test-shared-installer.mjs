@@ -184,6 +184,8 @@ assert.match(serverLua, /entry\.phase = 'strict'/);
 assert.match(serverLua, /resource\.outgoing/);
 assert.match(serverLua, /isCriticalInstalledEventName\(eventName\)/);
 assert.match(serverLua, /RegisterNetEvent\(WailsSessionSecurityPrivate\.autoClientLoaderBroker\.requestEvent\)/);
+assert.match(serverLua, /latentBps = GetConvarInt\('wails_clientloader_bps', 4 \* 1024 \* 1024\)/,
+  "large Auto Clientloader payloads must use the high-throughput bounded latent channel");
 assert.match(serverLua, /WailsSessionSecurityPrivate\.prepareAutoClientLoaderPayload = function/);
 assert.match(serverLua, /WailsSessionSecurityPrivate\.isAutoClientLoaderSessionReady = function/);
 assert.match(serverLua, /AddEventHandler\('playerJoining',[\s\S]*trackAutoClientLoaderPlayer/);
