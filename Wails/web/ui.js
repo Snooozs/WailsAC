@@ -747,18 +747,16 @@
   // concurrent viewer (one game, potentially many spectators).
   // =========================================================================
 
-  // One low-cost capture feeds both the live spectator stream and the local evidence ring buffer.
-  // Baseline is 720p15fps (raised from 720p10fps 2026-07-22 per explicit request) - always-on
-  // per-player, so this is a real cost/quality tradeoff, not a free upgrade. While at least one
-  // multistream viewer is actively watching this player, quality is boosted to 1080p45fps (also
-  // 2026-07-22, explicit request) and reverted back to the baseline the moment the last viewer
-  // disconnects - not worth paying the boosted cost when nobody's actually watching.
-  const NORMAL_CAPTURE_WIDTH = 1280;
-  const NORMAL_CAPTURE_HEIGHT = 720;
-  const NORMAL_CAPTURE_FPS = 15;
+  // The no-viewer baseline exists only to feed the evidence ring buffer. Five source frames per
+  // second are sufficient while hidden; the recorder keeps its independent 640x360/10fps contract.
+  // While at least one multistream viewer is actively watching, the 1080p20 live quality is
+  // retained and reverted to the evidence-sized baseline as soon as the last viewer disconnects.
+  const NORMAL_CAPTURE_WIDTH = 640;
+  const NORMAL_CAPTURE_HEIGHT = 360;
+  const NORMAL_CAPTURE_FPS = 5;
   const BOOSTED_CAPTURE_WIDTH = 1920;
   const BOOSTED_CAPTURE_HEIGHT = 1080;
-  const BOOSTED_CAPTURE_FPS = 45;
+  const BOOSTED_CAPTURE_FPS = 20;
   let captureWidth = NORMAL_CAPTURE_WIDTH;
   let captureHeight = NORMAL_CAPTURE_HEIGHT;
   let captureFps = NORMAL_CAPTURE_FPS;
@@ -1717,7 +1715,7 @@
     captureWidth = requestedBoosted ? BOOSTED_CAPTURE_WIDTH : NORMAL_CAPTURE_WIDTH;
     captureHeight = requestedBoosted ? BOOSTED_CAPTURE_HEIGHT : NORMAL_CAPTURE_HEIGHT;
     captureFps = requestedBoosted ? BOOSTED_CAPTURE_FPS : NORMAL_CAPTURE_FPS;
-    log('capture quality ->', requestedBoosted ? '1080p45fps (boosted, viewer watching)' : '720p15fps (normal baseline)');
+    log('capture quality ->', requestedBoosted ? '1080p20fps (boosted, viewer watching)' : '360p5fps (no-viewer baseline)');
     teardownCapture();
     const stream = await ensureCapturing();
     return { stream, changed: true };

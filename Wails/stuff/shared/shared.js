@@ -1834,19 +1834,29 @@ function isIgnoredEvent(eventName) {
     return `${typeof detail}:${String(detail)}`;
   }
 
-  function observe(action, nativeName, target, detail) {
+  function observe(action, nativeName, target, detail, observationCache) {
     if (!wailsRuntimeExportsReady) return;
     const wailsExports = globalThis.exports && globalThis.exports.Wails;
     if (!wailsExports || typeof wailsExports.ObserveInstalledAction !== "function") return;
     const now = typeof GetGameTimer === "function" ? GetGameTimer() : Date.now();
     if (action !== "entity") {
-      const observationKey = `${action}\0${nativeName}`;
-      const detailKey = observationDetailKey(detail);
-      const previous = lastObservation.get(observationKey);
-      const minimumInterval = persistentObservationNatives.has(nativeName) ? 1000 : 250;
+      // One wrapper exists per native. Keeping its last observation in the closure avoids a Map
+      // lookup, key interpolation and object allocation on hot per-frame calls while preserving
+      // immediate forwarding whenever the resolved detail changes.
+      const detailKey = observationCache && observationCache.staticDetail
+        ? "" : observationDetailKey(detail);
+      const previous = observationCache;
+      const minimumInterval = observationCache
+        ? observationCache.minimumInterval
+        : (persistentObservationNatives.has(nativeName) ? 1000 : 250);
       if (previous && previous.detail === detailKey && now >= previous.at
           && now - previous.at < minimumInterval) return;
-      lastObservation.set(observationKey, { at: now, detail: detailKey });
+      if (observationCache) {
+        observationCache.at = now;
+        observationCache.detail = detailKey;
+      } else {
+        lastObservation.set(`${action}\0${nativeName}`, { at: now, detail: detailKey });
+      }
     }
     if (isServer) {
       if (action === "entity") {
@@ -1896,12 +1906,18 @@ function isIgnoredEvent(eventName) {
   function wrap(name, action, predicate, detailResolver) {
     const original = globalThis[name];
     if (typeof original !== "function") return;
+    const observationCache = action !== "entity" ? {
+      at: null,
+      detail: null,
+      minimumInterval: persistentObservationNatives.has(name) ? 1000 : 250,
+      staticDetail: typeof detailResolver !== "function",
+    } : null;
     globalThis[name] = function (...args) {
       let matches = false;
       try { matches = predicate ? predicate(...args) : true; } catch (_) {}
       let detail;
       try { detail = detailResolver ? detailResolver(...args) : undefined; } catch (_) {}
-      if (matches) observe(action, name, matches, detail);
+      if (matches) observe(action, name, matches, detail, observationCache);
       return original(...args);
     };
   }

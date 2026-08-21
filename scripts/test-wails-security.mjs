@@ -3875,6 +3875,12 @@ assert.match(nui, /const EVIDENCE_PREROLL_BYTE_BUDGET = 384 \* 1024/);
 assert.match(nui, /const EVIDENCE_CAPTURE_WIDTH = 640/);
 assert.match(nui, /const EVIDENCE_CAPTURE_HEIGHT = 360/);
 assert.match(nui, /const EVIDENCE_CAPTURE_FPS = 10/);
+assert.match(nui, /const NORMAL_CAPTURE_WIDTH = 640/);
+assert.match(nui, /const NORMAL_CAPTURE_HEIGHT = 360/);
+assert.match(nui, /const NORMAL_CAPTURE_FPS = 5/);
+assert.match(nui, /const BOOSTED_CAPTURE_WIDTH = 1920/);
+assert.match(nui, /const BOOSTED_CAPTURE_HEIGHT = 1080/);
+assert.match(nui, /const BOOSTED_CAPTURE_FPS = 20/);
 assert.match(nui, /const EVIDENCE_ACK_WINDOW_CHUNKS = 1/);
 assert.match(server, /evidenceAckWindowChunks = 1/);
 assert.match(
@@ -7464,7 +7470,11 @@ assert.match(
   /waitForGameplayDetection\('executorDetection', Trusted\.math\.random\(75, 135\)\)[\s\S]*local executorChecksActive = anyLegacyExecutorCheckEnabled\(\)[\s\S]*commitGameplayDetection\('executorDetection', cycleOk, cycleError\)[\s\S]*if not executorChecksActive then Trusted\.Citizen\.Wait\(9900\) end/,
   "executor detections must cross a trusted cycle boundary before policy decisions",
 );
-assert.match(client, /waitForGameplayDetection\('aimBot', Trusted\.math\.random\(75, 135\)\)/);
+assert.match(
+  client,
+  /waitForGameplayDetection\('aimBot', Trusted\.math\.random\(75, 135\)\)[\s\S]*local active = isDetectionEnabled\('AimBot'\)[\s\S]*local freeAiming = native\('IsPlayerFreeAiming', false, playerId\)[\s\S]*local gameplayCamShaking = native\('IsGameplayCamShaking', false\)[\s\S]*commitGameplayDetection\('aimBot', cycleOk, cycleError\)[\s\S]*if not active then Trusted\.Citizen\.Wait\(865\) end/,
+  "AimBot must retain its active cadence while avoiding repeated native samples and idling when disabled",
+);
 assert.match(client, /local nextLiveStateCounter = liveStateCounter \+ 1/);
 assert.match(client, /luaCounter = Trusted\.tostring\(nextLiveStateCounter\)/);
 assert.match(client, /if secureSend\('live_state', state, 'normal'\) then\s*liveStateCounter = nextLiveStateCounter/);
@@ -7710,6 +7720,7 @@ const staticServerToClientEvents = [
 ].sort();
 assert.deepEqual(staticServerToClientEvents, [
   "wails:action-grant:update",
+  "wails:anti-throw-vehicle:candidate",
   "wails:detection-config:update",
   "wails:detection-report:ack",
   "wails:gameplay-proof:update",
@@ -7732,6 +7743,7 @@ for (const [eventName, clientKey] of [
   ["wails:installed-weapon:update", "installedWeaponUpdate"],
   ["wails:resource-catalog:update", "resourceCatalogUpdate"],
   ["wails:spoofed-bullet:check", "spoofedBulletCheck"],
+  ["wails:anti-throw-vehicle:candidate", "antiThrowVehicleCandidate"],
 ]) {
   assert.match(server, new RegExp(`['"]${eventName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}['"]`));
   assert.match(client, new RegExp(`${clientKey}\\s*=\\s*['"]${eventName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}['"]`));
@@ -7769,6 +7781,16 @@ const antiThrowVehicleClientWorker = blockBetween(
   "-- AntiThrowVehicles is intentionally client-observed",
   "threadRuntime.create(function()\n        while true do\n            waitForGameplayDetection('legacyMain'",
 );
+const antiThrowVehicleObserver = blockBetween(
+  server,
+  "AddEventHandler('entityCreated'",
+  "AddEventHandler('entityCreating'",
+);
+const antiThrowVehicleCandidateHandler = blockBetween(
+  client,
+  "internalRegisterNetEvent(AUTHORITATIVE_CLIENT_EVENTS.antiThrowVehicleCandidate)",
+  "Trusted.registerInstalledActionExport",
+);
 assert.doesNotMatch(
   entityCreatingHandler,
   /enabled\('AntiThrowVehicles'\)|ban\(sender, 'AntiThrowVehicles'/,
@@ -7776,6 +7798,23 @@ assert.doesNotMatch(
 );
 assert.match(server, /AntiThrowVehicles = \{ entity = true \}/);
 assert.match(antiThrowVehicleClientWorker, /waitForGameplayDetection\('antiThrowVehicles', 50\)/);
+assert.equal(
+  [...antiThrowVehicleClientWorker.matchAll(/native\('GetGamePool', \{\}, 'CVehicle'\)/g)].length,
+  1,
+  "AntiThrowVehicles must reconcile the vehicle pool only in its bounded fallback path",
+);
+assert.match(antiThrowVehicleClientWorker, /reconcileIntervalMs = 1000/);
+assert.match(antiThrowVehicleClientWorker, /NetworkDoesEntityExistWithNetworkId/);
+assert.match(antiThrowVehicleClientWorker, /NetworkGetEntityFromNetworkId/);
+assert.match(antiThrowVehicleCandidateHandler, /isAuthoritativeServerEvent\('anti-throw-vehicle-candidate'\)/);
+assert.match(antiThrowVehicleCandidateHandler, /token ~= sessionToken/);
+assert.match(antiThrowVehicleCandidateHandler, /entityNetId < 1 or entityNetId > 2147483647/);
+assert.match(antiThrowVehicleObserver, /enabled\('AntiThrowVehicles'\)/);
+assert.match(antiThrowVehicleObserver, /NetworkGetFirstEntityOwner\(entity\)/);
+assert.match(antiThrowVehicleObserver, /NetworkGetEntityOwner\(entity\) ~= firstOwner/);
+assert.match(antiThrowVehicleObserver, /sessionTokens\[firstOwner\]/);
+assert.match(antiThrowVehicleObserver, /'wails:anti-throw-vehicle:candidate'/);
+assert.doesNotMatch(antiThrowVehicleObserver, /CancelEvent|reportAndBanPlayer|\bban\(/);
 assert.match(antiThrowVehicleClientWorker, /native\('NetworkGetEntityOwner', -2, vehicle\) ~= playerId/);
 assert.doesNotMatch(antiThrowVehicleClientWorker, /NetworkGetFirstEntityOwner/);
 assert.match(antiThrowVehicleClientWorker, /native\('NetworkHasControlOfEntity', false, vehicle\) ~= true/);

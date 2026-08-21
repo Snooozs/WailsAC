@@ -69,6 +69,10 @@ assert.doesNotMatch(sharedLua, /^\s*(?:CreateThread|Wait)\s*\(/m,
   "the installed Lua heartbeat must not return to mutable scheduler globals");
 assert.match(sharedLua, /local function observationDetailKey/);
 assert.match(sharedLua, /previous\.detail == detailKey/);
+assert.match(sharedLua, /local observationCache = action ~= 'entity' and \{/);
+assert.match(sharedLua, /staticDetail = detailResolver == nil/);
+assert.match(sharedLua, /observe\(action, nativeName, target, detail, observationCache\)/);
+assert.match(sharedLua, /observationCache\.at = now[\s\S]*observationCache\.detail = detailKey/);
 assert.match(sharedLua, /RegisterInstalledEventBridge/);
 assert.match(sharedLua, /ConsumeInstalledServerEvent/);
 assert.match(sharedLua,
@@ -97,6 +101,9 @@ assert.match(sharedJs,
   /wailsRuntimeExportsReady[\s\S]*if \(!wailsRuntimeExportsReady\) return false;[\s\S]*IsInstalledEventIgnored/,
   "JS manifest initialization must not resolve Wails exports before the Wails lifecycle is ready");
 assert.match(sharedJs, /CheckInstalledConvarAccess/);
+assert.match(sharedJs, /const observationCache = action !== "entity" \? \{/);
+assert.match(sharedJs, /staticDetail: typeof detailResolver !== "function"/);
+assert.match(sharedJs, /observe\(action, name, matches, detail, observationCache\)/);
 assert.match(sharedJs, /CheckInstalledConvarAccess\(varName, "js"\)/);
 assert.match(sharedJs, /CheckInstalledHttpRequest/);
 assert.match(sharedJs, /WailsIsAlive/);

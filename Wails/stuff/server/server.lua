@@ -13582,6 +13582,40 @@ LPH_NO_VIRTUALIZE(function()
         return entityType == 0 and enabled('AntiPickupSpawn')
     end
 
+    -- Scheduling only: the owning client performs every AntiThrowVehicles qualification and the
+    -- encrypted report path below still requires immutable first-owner corroboration. This handler
+    -- never cancels an entity and never bans a player; it replaces the client's former 50ms world
+    -- vehicle scan with one authenticated hint for each actually-created network vehicle.
+    AddEventHandler('entityCreated', function(entity)
+        if not enabled('AntiThrowVehicles') or not entity or entity == 0
+            or not DoesEntityExist(entity) or GetEntityType(entity) ~= 2
+        then
+            return
+        end
+        local firstOwner = validPlayer(NetworkGetFirstEntityOwner(entity))
+        if not firstOwner or bypassed(firstOwner) or NetworkGetEntityOwner(entity) ~= firstOwner then return end
+        local hintRateExceeded = exceedsRate(firstOwner, 'anti-throw-vehicle-hint', 128, 1000)
+        if hintRateExceeded then return end
+        local token = sessionTokens[firstOwner]
+        if type(token) ~= 'string' then return end
+        local entityNetId = tonumber(NetworkGetNetworkIdFromEntity(entity))
+        local entityModel = tonumber(GetEntityModel(entity))
+        if not entityNetId or entityNetId ~= math.floor(entityNetId)
+            or entityNetId < 1 or entityNetId > 2147483647
+            or not entityModel or entityModel ~= math.floor(entityModel)
+            or entityModel < -2147483648 or entityModel > 4294967295
+        then
+            return
+        end
+        TriggerClientEvent(
+            'wails:anti-throw-vehicle:candidate',
+            firstOwner,
+            token,
+            entityNetId,
+            entityModel
+        )
+    end)
+
     AddEventHandler('entityCreating', function(entity)
         if not entity or entity == 0 or not DoesEntityExist(entity) then return end
         local sender = validPlayer(NetworkGetEntityOwner(entity))

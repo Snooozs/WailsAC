@@ -1057,20 +1057,31 @@ local function vehicleStateDetail(vehicle, value)
     return { entityNetId = entityNetId, value = value }
 end
 
-local function observe(action, nativeName, target, detail)
+local function observe(action, nativeName, target, detail, observationCache)
     if not wailsRuntimeExportsReady then return end
     local now = GetGameTimer()
     if action ~= 'entity' then
-        local observationKey = action .. '\0' .. nativeName
-        local detailKey = observationDetailKey(nativeName, detail)
-        local previous = lastObservation[observationKey]
-        local minimumInterval = persistentObservationNatives[nativeName] == true and 1000 or 250
-        if originalType(previous) == 'table' and previous.detail == detailKey
+        -- Every native is installed once, so a closure-owned scalar cache is equivalent to the old
+        -- action/native map while avoiding key concatenation and a fresh table allocation on hot
+        -- per-frame calls (DrawSprite/DisableControlAction/etc.). Detail changes still bypass the
+        -- interval immediately, preserving the exact authorization observation semantics.
+        local detailKey = observationCache and observationCache.staticDetail == true
+            and '' or observationDetailKey(nativeName, detail)
+        local previous = observationCache
+        local minimumInterval = observationCache and observationCache.minimumInterval
+            or (persistentObservationNatives[nativeName] == true and 1000 or 250)
+        if originalType(previous) == 'table' and previous.at ~= nil and previous.detail == detailKey
             and now >= previous.at and now - previous.at < minimumInterval
         then
             return
         end
-        lastObservation[observationKey] = { at = now, detail = detailKey }
+        if observationCache then
+            observationCache.at = now
+            observationCache.detail = detailKey
+        else
+            local observationKey = action .. '\0' .. nativeName
+            lastObservation[observationKey] = { at = now, detail = detailKey }
+        end
     end
     if isServer then
         if action == 'entity' then
@@ -1139,6 +1150,12 @@ end
 local function installHook(nativeName, action, predicate, detailResolver)
     local original = _G[nativeName]
     if type(original) ~= 'function' then return end
+    local observationCache = action ~= 'entity' and {
+        at = nil,
+        detail = nil,
+        minimumInterval = persistentObservationNatives[nativeName] == true and 1000 or 250,
+        staticDetail = detailResolver == nil,
+    } or nil
     _G[nativeName] = function(...)
         local target = true
         if predicate then
@@ -1150,7 +1167,7 @@ local function installHook(nativeName, action, predicate, detailResolver)
             local detailOk, resolvedDetail = pcall(detailResolver, ...)
             if detailOk then detail = resolvedDetail end
         end
-        if target then observe(action, nativeName, target, detail) end
+        if target then observe(action, nativeName, target, detail, observationCache) end
         return original(...)
     end
 end

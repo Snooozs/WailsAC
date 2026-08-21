@@ -811,7 +811,8 @@ local PROTECTED_DYNAMIC_FUNCTION_NAMES = {
     'IsEntityOnScreen', 'IsEntityOccluded', 'IsVehicleStopped', 'IsVehicleOnAllWheels',
     'GetVehiclePedIsEntering', 'GetPedParachuteState', 'IsEntityAttached', 'GetClosestVehicle',
     'GetSeatPedIsTryingToEnter',
-    'NetworkGetNetworkIdFromEntity', 'GetNetworkTime', 'SetEntityCoords',
+    'NetworkGetNetworkIdFromEntity', 'NetworkDoesEntityExistWithNetworkId',
+    'NetworkGetEntityFromNetworkId', 'GetNetworkTime', 'SetEntityCoords',
     'GetControlNormal', 'GetTimeSinceLastInput', 'GetNuiCursorPosition', 'GetActiveScreenResolution',
     'SetCursorLocation', 'IsNuiFocused', 'IsHudComponentActive', 'IsDisabledControlPressed',
     'IsWarningMessageActive', 'GetWarningMessageTitleHash', 'IsPlayerControlOn',
@@ -5890,6 +5891,7 @@ local trustedSessionState = {
     installedEventBridges = {},
     installedEventBridgeBuckets = {},
     installedEventBridgeSequences = {},
+    antiThrowVehicleCandidates = {},
 }
 
 -- detectionConfig is the actual source of truth IsEnabled reads from - never exposed directly on
@@ -7091,6 +7093,7 @@ local AUTHORITATIVE_CLIENT_EVENTS = {
     spoofedBulletCheck = 'wails:spoofed-bullet:check',
     installedWeaponUpdate = 'wails:installed-weapon:update',
     resourceCatalogUpdate = 'wails:resource-catalog:update',
+    antiThrowVehicleCandidate = 'wails:anti-throw-vehicle:candidate',
 }
 local REQUIRED_HEARTBEAT_SUCCESSES = 3
 local heartbeatKeyBatch = {} -- [i] = raw 32-byte one-time key; index (counter - heartbeatBatchStartCounter)
@@ -7820,6 +7823,31 @@ internalAddEventHandler(AUTHORITATIVE_CLIENT_EVENTS.resourceCatalogUpdate, funct
     trustedSessionState.resourceHeartbeats = {}
     trustedSessionState.resourceCatalogReady = true
     trustedSessionState.resourceCatalogGraceUntil = (privatePinnedNative('GetGameTimer')() + 30000) % 4294967296
+end)
+
+-- The server only announces a newly-created network vehicle to its immutable first owner. This
+-- event is a scheduling hint, never detection evidence by itself: the worker below still verifies
+-- local ownership, control, every seat, model and velocity before using the existing report path.
+internalRegisterNetEvent(AUTHORITATIVE_CLIENT_EVENTS.antiThrowVehicleCandidate)
+internalAddEventHandler(AUTHORITATIVE_CLIENT_EVENTS.antiThrowVehicleCandidate, function(
+    token,
+    entityNetId,
+    entityModel
+)
+    if not isAuthoritativeServerEvent('anti-throw-vehicle-candidate') or token ~= sessionToken
+        or Trusted.type(entityNetId) ~= 'number' or entityNetId ~= Trusted.math.floor(entityNetId)
+        or entityNetId < 1 or entityNetId > 2147483647
+        or Trusted.type(entityModel) ~= 'number' or entityModel ~= Trusted.math.floor(entityModel)
+        or entityModel < -2147483648 or entityModel > 4294967295
+    then
+        return
+    end
+    trustedSessionState.antiThrowVehicleCandidates[entityNetId] = {
+        entityModel = entityModel,
+        queuedAt = nil,
+        firstSeenAt = nil,
+        checked100 = false,
+    }
 end)
 
 Trusted.registerInstalledActionExport = nativeSnapshot.exports
@@ -12921,13 +12949,18 @@ LPH_NO_VIRTUALIZE(function()
 
     -- AntiThrowVehicles is intentionally client-observed: only the owning client can combine
     -- current network ownership, local control and the complete seat state before reporting. Cfx's
-    -- first-owner native is server-only, so the authenticated server report path corroborates only
-    -- that immutable attribution before enforcing; velocity and occupancy stay client-side.
+    -- first-owner native is server-only, so the server sends an authenticated creation hint to that
+    -- owner and later corroborates the existing report. Velocity and occupancy stay client-side.
+    -- A one-second pool reconciliation remains as defense-in-depth, but the former 50ms full-pool
+    -- allocation/scan is gone; the fast lane now touches only actual spawn candidates.
     threadRuntime.create(function()
         local knownVehicles = {}
-        local candidates = {}
+        local candidates = trustedSessionState.antiThrowVehicleCandidates
         local baselineReady = false
         local previouslyEnabled = false
+        local lastReconcileAt = 0
+        local reconcileIntervalMs = 1000
+        local candidateResolveTimeoutMs = 1000
 
         local function vehicleSpeed(vehicle)
             local velocity = native('GetEntityVelocity', nil, vehicle)
@@ -12990,91 +13023,138 @@ LPH_NO_VIRTUALIZE(function()
             })
         end
 
+        local function clearCandidates()
+            for entityNetId in Trusted.pairs(candidates) do candidates[entityNetId] = nil end
+        end
+
+        local function queueFallbackCandidate(vehicle, now)
+            local entityNetId = native('NetworkGetNetworkIdFromEntity', 0, vehicle)
+            local entityModel = native('GetEntityModel', 0, vehicle)
+            if Trusted.type(entityNetId) ~= 'number' or entityNetId ~= Trusted.math.floor(entityNetId)
+                or entityNetId < 1 or entityNetId > 2147483647
+                or Trusted.type(entityModel) ~= 'number' or entityModel ~= Trusted.math.floor(entityModel)
+            then
+                return
+            end
+            local existing = candidates[entityNetId]
+            if Trusted.type(existing) ~= 'table'
+                or Trusted.type(existing.entityModel) ~= 'number'
+                or existing.entityModel % 4294967296 ~= entityModel % 4294967296
+            then
+                candidates[entityNetId] = {
+                    entityModel = entityModel,
+                    queuedAt = now,
+                    firstSeenAt = nil,
+                    checked100 = false,
+                }
+            end
+        end
+
         while true do
             waitForGameplayDetection('antiThrowVehicles', 50)
             local active = false
             local cycleOk, cycleError = Trusted.pcall(function()
                 active = enabled('AntiThrowVehicles')
                 local now = native('GetGameTimer', 0)
-                local vehicles = native('GetGamePool', {}, 'CVehicle')
-                if Trusted.type(vehicles) ~= 'table' then
-                    candidates = {}
-                    baselineReady = false
-                    previouslyEnabled = active
-                    return
-                end
-
-                local currentVehicles = {}
-                for _, vehicle in Trusted.ipairs(vehicles) do currentVehicles[vehicle] = true end
-
                 if not active then
-                    knownVehicles = currentVehicles
-                    candidates = {}
-                    baselineReady = true
+                    clearCandidates()
+                    knownVehicles = {}
+                    baselineReady = false
                     previouslyEnabled = false
+                    lastReconcileAt = now
                     return
                 end
 
-                -- Enabling the toggle must establish a clean baseline instead of treating every
-                -- already-streamed world vehicle as freshly spawned.
-                if not previouslyEnabled or not baselineReady then
-                    knownVehicles = currentVehicles
-                    candidates = {}
-                    baselineReady = true
-                    previouslyEnabled = true
-                    return
-                end
+                local reconcileDue = not previouslyEnabled or not baselineReady
+                    or (now - lastReconcileAt) % 4294967296 >= reconcileIntervalMs
                 previouslyEnabled = true
+                if reconcileDue then
+                    local vehicles = native('GetGamePool', {}, 'CVehicle')
+                    if Trusted.type(vehicles) ~= 'table' then
+                        clearCandidates()
+                        baselineReady = false
+                        return
+                    end
+                    local currentVehicles = {}
+                    for _, vehicle in Trusted.ipairs(vehicles) do currentVehicles[vehicle] = true end
+
+                    if not baselineReady then
+                        -- Enabling the toggle establishes a clean baseline instead of treating every
+                        -- already-streamed world vehicle as freshly spawned.
+                        knownVehicles = currentVehicles
+                        baselineReady = true
+                    else
+                        local playerId = native('PlayerId', -1)
+                        local ped = native('PlayerPedId', 0)
+                        for vehicle in Trusted.pairs(currentVehicles) do
+                            if knownVehicles[vehicle] ~= true
+                                and locallyOwnedControlledAndEmpty(vehicle, playerId, ped)
+                            then
+                                queueFallbackCandidate(vehicle, now)
+                            end
+                        end
+                        knownVehicles = currentVehicles
+                    end
+                    lastReconcileAt = now
+                end
 
                 local playerId = native('PlayerId', -1)
                 local ped = native('PlayerPedId', 0)
-                for vehicle in Trusted.next, currentVehicles do
-                    if knownVehicles[vehicle] ~= true then
-                        if locallyOwnedControlledAndEmpty(vehicle, playerId, ped) then
-                            local speed = vehicleSpeed(vehicle)
-                            if speed and speed >= 40 then
-                                if not reportThrownVehicle(
+                for entityNetId, candidate in Trusted.pairs(candidates) do
+                    if Trusted.type(candidate) ~= 'table'
+                        or Trusted.type(candidate.entityModel) ~= 'number'
+                        or candidate.entityModel ~= Trusted.math.floor(candidate.entityModel)
+                        or Trusted.type(candidate.queuedAt) ~= 'number' and candidate.queuedAt ~= nil
+                        or Trusted.type(candidate.firstSeenAt) ~= 'number' and candidate.firstSeenAt ~= nil
+                    then
+                        candidates[entityNetId] = nil
+                    else
+                        if candidate.queuedAt == nil then candidate.queuedAt = now end
+                        local queuedFor = (now - candidate.queuedAt) % 4294967296
+                        local networkEntityExists = native(
+                            'NetworkDoesEntityExistWithNetworkId', false, entityNetId
+                        ) == true
+                        if not networkEntityExists then
+                            if queuedFor >= candidateResolveTimeoutMs then candidates[entityNetId] = nil end
+                        else
+                            local vehicle = native('NetworkGetEntityFromNetworkId', 0, entityNetId)
+                            local model = native('GetEntityModel', 0, vehicle)
+                            if vehicle == 0 or Trusted.type(model) ~= 'number'
+                                or model ~= Trusted.math.floor(model)
+                                or model % 4294967296 ~= candidate.entityModel % 4294967296
+                                or not locallyOwnedControlledAndEmpty(vehicle, playerId, ped)
+                            then
+                                candidates[entityNetId] = nil
+                            elseif candidate.firstSeenAt == nil then
+                                candidate.firstSeenAt = now
+                                local speed = vehicleSpeed(vehicle)
+                                if speed and speed >= 40 and reportThrownVehicle(
                                     vehicle, speed, 'initial', 'at first observation'
                                 ) then
-                                    candidates[vehicle] = { firstSeenAt = now, checked100 = false }
+                                    candidates[entityNetId] = nil
                                 end
                             else
-                                candidates[vehicle] = { firstSeenAt = now, checked100 = false }
+                                local elapsed = (now - candidate.firstSeenAt) % 4294967296
+                                if elapsed >= 100 and candidate.checked100 ~= true then
+                                    candidate.checked100 = true
+                                    local speed = vehicleSpeed(vehicle)
+                                    if speed and speed >= 100 then
+                                        reportThrownVehicle(
+                                            vehicle, speed, 'after-100ms', 'within 100ms of creation'
+                                        )
+                                        candidates[entityNetId] = nil
+                                    end
+                                end
+                                if candidates[entityNetId] and elapsed >= 400 then
+                                    local speed = vehicleSpeed(vehicle)
+                                    if speed and speed >= 24 and speed <= 26 then
+                                        reportThrownVehicle(vehicle, speed, 'after-400ms', 'after 400ms')
+                                    end
+                                    candidates[entityNetId] = nil
+                                end
                             end
-                        end
-                        knownVehicles[vehicle] = true
-                    end
-                end
-
-                for vehicle, candidate in Trusted.pairs(candidates) do
-                    if currentVehicles[vehicle] ~= true
-                        or not locallyOwnedControlledAndEmpty(vehicle, playerId, ped)
-                    then
-                        candidates[vehicle] = nil
-                    else
-                        local elapsed = (now - candidate.firstSeenAt) % 4294967296
-                        if elapsed >= 100 and candidate.checked100 ~= true then
-                            candidate.checked100 = true
-                            local speed = vehicleSpeed(vehicle)
-                            if speed and speed >= 100 then
-                                reportThrownVehicle(
-                                    vehicle, speed, 'after-100ms', 'within 100ms of creation'
-                                )
-                                candidates[vehicle] = nil
-                            end
-                        end
-                        if candidates[vehicle] and elapsed >= 400 then
-                            local speed = vehicleSpeed(vehicle)
-                            if speed and speed >= 24 and speed <= 26 then
-                                reportThrownVehicle(vehicle, speed, 'after-400ms', 'after 400ms')
-                            end
-                            candidates[vehicle] = nil
                         end
                     end
-                end
-
-                for vehicle in Trusted.next, knownVehicles do
-                    if currentVehicles[vehicle] ~= true then knownVehicles[vehicle] = nil end
                 end
             end)
             commitGameplayDetection('antiThrowVehicles', cycleOk, cycleError)
@@ -14284,7 +14364,8 @@ LPH_NO_VIRTUALIZE(function()
         while true do
             waitForGameplayDetection('aimBot', Trusted.math.random(75, 135))
             local cycleOk, cycleError = true, nil
-            if isDetectionEnabled('AimBot') then
+            local active = isDetectionEnabled('AimBot')
+            if active then
                 cycleOk, cycleError = Trusted.pcall(function()
                     local ped = native('PlayerPedId', 0)
                     local playerId = native('PlayerId', -1)
@@ -14293,7 +14374,8 @@ LPH_NO_VIRTUALIZE(function()
                     local now = native('GetGameTimer', 0)
                     local weapon = native('GetSelectedPedWeapon', -1569615261, ped)
                     local rotation = native('GetGameplayCamRot', nil, 2)
-                    if native('IsPlayerFreeAiming', false, playerId) and rotation and state.lastCamRot then
+                    local freeAiming = native('IsPlayerFreeAiming', false, playerId)
+                    if freeAiming and rotation and state.lastCamRot then
                         local yawDelta = Trusted.math.abs((rotation.z - state.lastCamRot.z + 180.0) % 360.0 - 180.0)
                         local pitchDelta = Trusted.math.abs((rotation.x - state.lastCamRot.x + 180.0) % 360.0 - 180.0)
                         local delta = yawDelta + pitchDelta
@@ -14313,7 +14395,7 @@ LPH_NO_VIRTUALIZE(function()
                                 delta
                             ))
                         end
-                    elseif not native('IsPlayerFreeAiming', false, playerId) then
+                    elseif not freeAiming then
                         state.aimSnap = 0
                         state.lastCamRot = nil
                     end
@@ -14331,14 +14413,17 @@ LPH_NO_VIRTUALIZE(function()
                         or (now - state.aimLastWeaponBlocked) % 4294967296 <= 1000
                         or (now - state.aimLastWeaponChanged) % 4294967296 <= 1000
                         or (now - state.aimLastCollision) % 4294967296 <= 1000
-                        or native('IsGameplayCamShaking', false)
-                            and native('IsPedInAnyVehicle', false, ped, false)
-                        or native('IsGameplayCamShaking', false)
-                            and (native('GetFollowPedCamViewMode', 0) ~= 4
-                                or not native('IsPlayerFreeAiming', false, playerId))
                         or not native('IsUsingKeyboard', false, 0)
                         or native('IsEntityInAir', false, ped)
                     then
+                        return
+                    end
+                    local gameplayCamShaking = native('IsGameplayCamShaking', false)
+                    if gameplayCamShaking and (
+                        native('IsPedInAnyVehicle', false, ped, false)
+                        or native('GetFollowPedCamViewMode', 0) ~= 4
+                        or not freeAiming
+                    ) then
                         return
                     end
                     local weaponGroup = native('GetWeapontypeGroup', 0, weapon)
@@ -14385,6 +14470,7 @@ LPH_NO_VIRTUALIZE(function()
                 suite.states.aimInternalStrikes = 0
             end
             commitGameplayDetection('aimBot', cycleOk, cycleError)
+            if not active then Trusted.Citizen.Wait(865) end
         end
     end, 'aimBot')
 
