@@ -318,24 +318,6 @@ function emptyManagedRuntimePlan() {
   return { clientLua: false, clientJs: false, serverLua: false, serverJs: false };
 }
 
-function collectExternalClientScriptProviders(resources) {
-  const providers = new Set();
-  if (!Array.isArray(resources)) return providers;
-  for (const resource of resources) {
-    const scripts = resource && typeof resource === "object" && resource.scripts;
-    if (!scripts || typeof scripts !== "object") continue;
-    for (const lane of ["client", "shared"]) {
-      const references = Array.isArray(scripts[lane]) ? scripts[lane] : [];
-      for (const reference of references) {
-        if (typeof reference !== "string") continue;
-        const match = reference.replaceAll("\\", "/").match(/^@([A-Za-z0-9_.-]{1,128})\//);
-        if (match && match[1].toLowerCase() !== "wails") providers.add(match[1].toLowerCase());
-      }
-    }
-  }
-  return providers;
-}
-
 function managedRuntimePlanHasScripts(plan) {
   return plan.clientLua || plan.clientJs || plan.serverLua || plan.serverJs;
 }
@@ -823,12 +805,6 @@ async function runInstaller(input) {
     if (leftKey > rightKey) return 1;
     return leftName < rightName ? -1 : leftName > rightName ? 1 : 0;
   });
-  // A resource imported through @provider/file.lua must remain a native client resource. If its
-  // own Lua declarations are moved behind the asynchronous Auto Clientloader, Cfx can omit the
-  // provider from the initial client resource pack. Synchronous imports then fail before Wails can
-  // deliver anything (for example @esx_lib/imports.lua leaves xLib undefined and ESX stuck in
-  // "Awaiting scripts"). The provider still receives normal Wails shared instrumentation.
-  const externalClientScriptProviders = collectExternalClientScriptProviders(orderedResources);
   for (const resource of orderedResources) {
     try {
       if (!resource || typeof resource !== "object" || Array.isArray(resource)) throw new Error("invalid_resource");
@@ -952,8 +928,7 @@ async function runInstaller(input) {
       const wantsAutoClientLoader = autoClientLoaderEnabled
         && status === "instrumented"
         && !ignoredResource
-        && !AUTO_CLIENTLOADER_IGNORED_RESOURCES.has(normalizedName)
-        && !externalClientScriptProviders.has(normalizedName);
+        && !AUTO_CLIENTLOADER_IGNORED_RESOURCES.has(normalizedName);
       let transformedManifest = baseManifest;
       let autoClientLoaderManaged = false;
       if (wantsAutoClientLoader) {
@@ -1859,29 +1834,19 @@ function isIgnoredEvent(eventName) {
     return `${typeof detail}:${String(detail)}`;
   }
 
-  function observe(action, nativeName, target, detail, observationCache) {
+  function observe(action, nativeName, target, detail) {
     if (!wailsRuntimeExportsReady) return;
     const wailsExports = globalThis.exports && globalThis.exports.Wails;
     if (!wailsExports || typeof wailsExports.ObserveInstalledAction !== "function") return;
     const now = typeof GetGameTimer === "function" ? GetGameTimer() : Date.now();
     if (action !== "entity") {
-      // One wrapper exists per native. Keeping its last observation in the closure avoids a Map
-      // lookup, key interpolation and object allocation on hot per-frame calls while preserving
-      // immediate forwarding whenever the resolved detail changes.
-      const detailKey = observationCache && observationCache.staticDetail
-        ? "" : observationDetailKey(detail);
-      const previous = observationCache;
-      const minimumInterval = observationCache
-        ? observationCache.minimumInterval
-        : (persistentObservationNatives.has(nativeName) ? 1000 : 250);
+      const observationKey = `${action}\0${nativeName}`;
+      const detailKey = observationDetailKey(detail);
+      const previous = lastObservation.get(observationKey);
+      const minimumInterval = persistentObservationNatives.has(nativeName) ? 1000 : 250;
       if (previous && previous.detail === detailKey && now >= previous.at
           && now - previous.at < minimumInterval) return;
-      if (observationCache) {
-        observationCache.at = now;
-        observationCache.detail = detailKey;
-      } else {
-        lastObservation.set(`${action}\0${nativeName}`, { at: now, detail: detailKey });
-      }
+      lastObservation.set(observationKey, { at: now, detail: detailKey });
     }
     if (isServer) {
       if (action === "entity") {
@@ -1931,18 +1896,12 @@ function isIgnoredEvent(eventName) {
   function wrap(name, action, predicate, detailResolver) {
     const original = globalThis[name];
     if (typeof original !== "function") return;
-    const observationCache = action !== "entity" ? {
-      at: null,
-      detail: null,
-      minimumInterval: persistentObservationNatives.has(name) ? 1000 : 250,
-      staticDetail: typeof detailResolver !== "function",
-    } : null;
     globalThis[name] = function (...args) {
       let matches = false;
       try { matches = predicate ? predicate(...args) : true; } catch (_) {}
       let detail;
       try { detail = detailResolver ? detailResolver(...args) : undefined; } catch (_) {}
-      if (matches) observe(action, name, matches, detail, observationCache);
+      if (matches) observe(action, name, matches, detail);
       return original(...args);
     };
   }

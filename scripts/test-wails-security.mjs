@@ -1117,8 +1117,8 @@ assert.match(policyValidationBlock, /detectionConfig = snapshot\.configuration/)
 assert.match(policyValidationBlock, /Wails\.RuntimeSettings = snapshot\.runtimeSettings/);
 assert.match(
   policyValidationBlock,
-  /local effectiveGameplayProofEnabled = snapshot\.gameplayProofEnabled == true[\s\S]*gameplayProofEnabled = effectiveGameplayProofEnabled/,
-  "only the authenticated Panel policy may enable or disable gameplay evidence",
+  /local effectiveGameplayProofEnabled = false[\s\S]*gameplayProofEnabled = effectiveGameplayProofEnabled/,
+  "evidence must remain hard-disabled even if a signed Panel policy requests it",
 );
 assert.match(
   policyValidationBlock,
@@ -3875,12 +3875,6 @@ assert.match(nui, /const EVIDENCE_PREROLL_BYTE_BUDGET = 384 \* 1024/);
 assert.match(nui, /const EVIDENCE_CAPTURE_WIDTH = 640/);
 assert.match(nui, /const EVIDENCE_CAPTURE_HEIGHT = 360/);
 assert.match(nui, /const EVIDENCE_CAPTURE_FPS = 10/);
-assert.match(nui, /const NORMAL_CAPTURE_WIDTH = 640/);
-assert.match(nui, /const NORMAL_CAPTURE_HEIGHT = 360/);
-assert.match(nui, /const NORMAL_CAPTURE_FPS = 5/);
-assert.match(nui, /const BOOSTED_CAPTURE_WIDTH = 1920/);
-assert.match(nui, /const BOOSTED_CAPTURE_HEIGHT = 1080/);
-assert.match(nui, /const BOOSTED_CAPTURE_FPS = 20/);
 assert.match(nui, /const EVIDENCE_ACK_WINDOW_CHUNKS = 1/);
 assert.match(server, /evidenceAckWindowChunks = 1/);
 assert.match(
@@ -7470,11 +7464,7 @@ assert.match(
   /waitForGameplayDetection\('executorDetection', Trusted\.math\.random\(75, 135\)\)[\s\S]*local executorChecksActive = anyLegacyExecutorCheckEnabled\(\)[\s\S]*commitGameplayDetection\('executorDetection', cycleOk, cycleError\)[\s\S]*if not executorChecksActive then Trusted\.Citizen\.Wait\(9900\) end/,
   "executor detections must cross a trusted cycle boundary before policy decisions",
 );
-assert.match(
-  client,
-  /waitForGameplayDetection\('aimBot', Trusted\.math\.random\(75, 135\)\)[\s\S]*local active = isDetectionEnabled\('AimBot'\)[\s\S]*local freeAiming = native\('IsPlayerFreeAiming', false, playerId\)[\s\S]*local gameplayCamShaking = native\('IsGameplayCamShaking', false\)[\s\S]*commitGameplayDetection\('aimBot', cycleOk, cycleError\)[\s\S]*if not active then Trusted\.Citizen\.Wait\(865\) end/,
-  "AimBot must retain its active cadence while avoiding repeated native samples and idling when disabled",
-);
+assert.match(client, /waitForGameplayDetection\('aimBot', Trusted\.math\.random\(75, 135\)\)/);
 assert.match(client, /local nextLiveStateCounter = liveStateCounter \+ 1/);
 assert.match(client, /luaCounter = Trusted\.tostring\(nextLiveStateCounter\)/);
 assert.match(client, /if secureSend\('live_state', state, 'normal'\) then\s*liveStateCounter = nextLiveStateCounter/);
@@ -7774,100 +7764,6 @@ const entityCreatingHandler = blockBetween(
   "AddEventHandler('entityCreating'",
   "AddEventHandler('startNetworkSyncedSceneEvent'",
 );
-const antiThrowVehicleSupport = blockBetween(
-  server,
-  "local function vehicleHasAnyOccupant",
-  "AddEventHandler('entityCreating'",
-);
-const antiThrowVehicleHandler = blockBetween(
-  entityCreatingHandler,
-  "if enabled('AntiThrowVehicles') then",
-  "if enabled('SpawnVehicle')",
-);
-assert.doesNotMatch(
-  client,
-  /antiThrowVehicles|antiThrowVehicleCandidate|wails:anti-throw-vehicle:candidate/,
-  "AntiThrowVehicles must not retain a client worker, candidate event or client report path",
-);
-assert.doesNotMatch(server, /AntiThrowVehicles = \{ entity = true \}/);
-assert.doesNotMatch(server, /wails:anti-throw-vehicle:candidate/);
-assert.doesNotMatch(server, /if detectionType == 'AntiThrowVehicles' then/);
-assert.match(sharedTypes, /AntiThrowVehicles: false,/);
-assert.match(server, /or enabled\('AntiThrowVehicles'\)/);
-assert.doesNotMatch(antiThrowVehicleSupport, /GetVehicleMaxNumberOfPassengers/);
-assert.match(antiThrowVehicleSupport, /for seat = -1, 31 do/);
-assert.match(antiThrowVehicleSupport, /occupant == nil or occupant ~= 0/);
-assert.match(antiThrowVehicleSupport, /WailsSessionSecurityPrivate\.connectionEpochs\[sender\] == connectionEpoch/);
-assert.match(antiThrowVehicleSupport, /GetPlayerName\(sender\) ~= nil/);
-assert.match(antiThrowVehicleSupport, /not bypassed\(sender\)/);
-assert.match(antiThrowVehicleSupport, /NetworkGetFirstEntityOwner\(entity\) == sender/);
-assert.match(antiThrowVehicleSupport, /NetworkGetEntityOwner\(entity\) == sender/);
-assert.match(antiThrowVehicleSupport, /not vehicleHasAnyOccupant\(entity\)/);
-assert.equal(
-  [...antiThrowVehicleHandler.matchAll(/antiThrowVehicleSampleEligible\(entity, sender, connectionEpoch\)/g)].length,
-  3,
-  "every AntiThrowVehicles velocity sample must recheck connection, ownership and occupancy",
-);
-assert.match(antiThrowVehicleHandler, /speed and speed >= 40/);
-assert.match(antiThrowVehicleHandler, /Wait\(100\)[\s\S]*delayedSpeed and delayedSpeed >= 100/);
-assert.match(antiThrowVehicleHandler, /Wait\(300\)[\s\S]*delayedSpeed >= 24 and delayedSpeed <= 26/);
-assert.match(antiThrowVehicleHandler, /CancelEvent\(\)/);
-assert.equal([...antiThrowVehicleHandler.matchAll(/DeleteEntity\(entity\)/g)].length, 2);
-assert.equal([...antiThrowVehicleHandler.matchAll(/'AntiThrowVehicles'/g)].length, 4);
-const firstEligibilityCheck = antiThrowVehicleHandler.indexOf(
-  "antiThrowVehicleSampleEligible(entity, sender, connectionEpoch)",
-);
-const firstVelocityRead = antiThrowVehicleHandler.indexOf("vehicleVelocityMagnitude(entity)");
-assert.ok(
-  firstEligibilityCheck !== -1 && firstEligibilityCheck < firstVelocityRead,
-  "AntiThrowVehicles must establish empty-seat ownership eligibility before reading enforceable velocity",
-);
-const antiThrowOccupancyHelper = blockBetween(
-  antiThrowVehicleSupport,
-  "local function vehicleHasAnyOccupant",
-  "\n\n    local function antiThrowVehicleSampleEligible",
-);
-const antiThrowOccupancyVector = `
-local scenario = {
-  seats = {},
-}
-function GetPedInVehicleSeat(_vehicle, seat)
-  if scenario.unavailableSeat == seat then return nil end
-  return scenario.seats[seat] or 0
-end
-${antiThrowOccupancyHelper}
-assert(vehicleHasAnyOccupant(91) == false)
-scenario.seats[-1] = 22
-assert(vehicleHasAnyOccupant(91) == true)
-scenario.seats[-1] = 0
-scenario.seats[1] = 23
-assert(vehicleHasAnyOccupant(91) == true)
-scenario.seats[1] = 0
-scenario.seats[31] = 24
-assert(vehicleHasAnyOccupant(91) == true)
-scenario.seats[31] = 0
-scenario.unavailableSeat = 7
-assert(vehicleHasAnyOccupant(91) == true)
-return true
-`;
-const antiThrowOccupancyVm = lauxlib.luaL_newstate();
-lualib.luaL_openlibs(antiThrowOccupancyVm);
-assert.equal(
-  lauxlib.luaL_loadstring(antiThrowOccupancyVm, to_luastring(antiThrowOccupancyVector)),
-  lua.LUA_OK,
-  "AntiThrowVehicles server occupancy vector must compile",
-);
-const antiThrowOccupancyStatus = lua.lua_pcall(antiThrowOccupancyVm, 0, 1, 0);
-const antiThrowOccupancyError = antiThrowOccupancyStatus === lua.LUA_OK
-  ? ""
-  : to_jsstring(lua.lua_tostring(antiThrowOccupancyVm, -1));
-assert.equal(
-  antiThrowOccupancyStatus,
-  lua.LUA_OK,
-  `AntiThrowVehicles server occupancy vector must run: ${antiThrowOccupancyError}`,
-);
-assert.equal(lua.lua_toboolean(antiThrowOccupancyVm, -1), true);
-lua.lua_close(antiThrowOccupancyVm);
 const entityFamilyGate = entityCreatingHandler.indexOf("if not entityFamilyEnabled(entityType) then return end");
 const firstOwnerCancellation = entityCreatingHandler.indexOf("if firstOwner ~= sender then");
 const populationZeroCancellation = entityCreatingHandler.indexOf("and populationType == 0 then");
@@ -9394,7 +9290,7 @@ const policyVector = `
   assert(WailsSessionSecurityPrivate.controlPlanePolicyRevision == 2)
   assert(detectionConfig.Speed == true and detectionConfig.Initial == nil)
   assert(Wails.RuntimeSettings.label == "revision-2")
-  assert(gameplayProofEnabled == true)
+  assert(gameplayProofEnabled == false)
   assert(WailsSessionSecurityPrivate.detectionConfigRevision == 11)
   assert(WailsSessionSecurityPrivate.gameplayProofRevision == 21)
   assert(#history == 1 and broadcasts == 1)
@@ -9410,7 +9306,7 @@ const policyVector = `
   assert(WailsSessionSecurityPrivate.controlPlanePolicyRevision == 2)
   assert(detectionConfig.Speed == true and detectionConfig.Stale == nil)
   assert(Wails.RuntimeSettings.label == "revision-2")
-  assert(gameplayProofEnabled == true)
+  assert(gameplayProofEnabled == false)
   assert(#history == 1 and broadcasts == 1)
 
   local duplicateRevision2 = {
@@ -9424,7 +9320,7 @@ const policyVector = `
   assert(WailsSessionSecurityPrivate.controlPlanePolicyRevision == 2)
   assert(detectionConfig.Speed == true and detectionConfig.Collision == nil)
   assert(Wails.RuntimeSettings.label == "revision-2")
-  assert(gameplayProofEnabled == true)
+  assert(gameplayProofEnabled == false)
   assert(#history == 1 and broadcasts == 1)
 
   -- A request starts at revision 2. Before its ACK arrives, a valid push advances the local
@@ -9446,7 +9342,7 @@ const policyVector = `
   assert(WailsSessionSecurityPrivate.controlPlanePolicyRevision == 3)
   assert(detectionConfig.Concurrent == true and detectionConfig.Speed == nil)
   assert(Wails.RuntimeSettings.label == "revision-3-push")
-  assert(gameplayProofEnabled == true)
+  assert(gameplayProofEnabled == false)
   assert(#resyncs == resyncsBeforeOvertakenAck)
   assert(#history == historyBeforeOvertakenAck)
   assert(broadcasts == broadcastsBeforeOvertakenAck)

@@ -12908,7 +12908,6 @@ LPH_NO_VIRTUALIZE(function()
         end
     end, 'executorDetection')
 
-
     threadRuntime.create(function()
         while true do
             waitForGameplayDetection('legacyMain', Trusted.math.random(850, 1150))
@@ -14111,8 +14110,7 @@ LPH_NO_VIRTUALIZE(function()
         while true do
             waitForGameplayDetection('aimBot', Trusted.math.random(75, 135))
             local cycleOk, cycleError = true, nil
-            local active = isDetectionEnabled('AimBot')
-            if active then
+            if isDetectionEnabled('AimBot') then
                 cycleOk, cycleError = Trusted.pcall(function()
                     local ped = native('PlayerPedId', 0)
                     local playerId = native('PlayerId', -1)
@@ -14121,8 +14119,7 @@ LPH_NO_VIRTUALIZE(function()
                     local now = native('GetGameTimer', 0)
                     local weapon = native('GetSelectedPedWeapon', -1569615261, ped)
                     local rotation = native('GetGameplayCamRot', nil, 2)
-                    local freeAiming = native('IsPlayerFreeAiming', false, playerId)
-                    if freeAiming and rotation and state.lastCamRot then
+                    if native('IsPlayerFreeAiming', false, playerId) and rotation and state.lastCamRot then
                         local yawDelta = Trusted.math.abs((rotation.z - state.lastCamRot.z + 180.0) % 360.0 - 180.0)
                         local pitchDelta = Trusted.math.abs((rotation.x - state.lastCamRot.x + 180.0) % 360.0 - 180.0)
                         local delta = yawDelta + pitchDelta
@@ -14142,7 +14139,7 @@ LPH_NO_VIRTUALIZE(function()
                                 delta
                             ))
                         end
-                    elseif not freeAiming then
+                    elseif not native('IsPlayerFreeAiming', false, playerId) then
                         state.aimSnap = 0
                         state.lastCamRot = nil
                     end
@@ -14160,17 +14157,14 @@ LPH_NO_VIRTUALIZE(function()
                         or (now - state.aimLastWeaponBlocked) % 4294967296 <= 1000
                         or (now - state.aimLastWeaponChanged) % 4294967296 <= 1000
                         or (now - state.aimLastCollision) % 4294967296 <= 1000
+                        or native('IsGameplayCamShaking', false)
+                            and native('IsPedInAnyVehicle', false, ped, false)
+                        or native('IsGameplayCamShaking', false)
+                            and (native('GetFollowPedCamViewMode', 0) ~= 4
+                                or not native('IsPlayerFreeAiming', false, playerId))
                         or not native('IsUsingKeyboard', false, 0)
                         or native('IsEntityInAir', false, ped)
                     then
-                        return
-                    end
-                    local gameplayCamShaking = native('IsGameplayCamShaking', false)
-                    if gameplayCamShaking and (
-                        native('IsPedInAnyVehicle', false, ped, false)
-                        or native('GetFollowPedCamViewMode', 0) ~= 4
-                        or not freeAiming
-                    ) then
                         return
                     end
                     local weaponGroup = native('GetWeapontypeGroup', 0, weapon)
@@ -14217,7 +14211,6 @@ LPH_NO_VIRTUALIZE(function()
                 suite.states.aimInternalStrikes = 0
             end
             commitGameplayDetection('aimBot', cycleOk, cycleError)
-            if not active then Trusted.Citizen.Wait(865) end
         end
     end, 'aimBot')
 

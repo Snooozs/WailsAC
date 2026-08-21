@@ -1885,10 +1885,11 @@ function WailsSessionSecurityPrivate.commitPolicySnapshot(snapshot, broadcast)
         WailsSessionSecurityPrivate.sharedInstallerSettingsFingerprint(Wails.RuntimeSettings)
     local previousAutoClientLoader = type(Wails.RuntimeSettings) == 'table'
         and Wails.RuntimeSettings.AutoClientLoader == true
-    -- Gameplay proof is part of the authenticated policy snapshot. This first evidence-recovery
-    -- step only restores that signed Panel switch; capture, screenshot and ban ordering remain
-    -- unchanged so each later compatibility change can be tested independently.
-    local effectiveGameplayProofEnabled = snapshot.gameplayProofEnabled == true
+    -- Evidence is temporarily hard-disabled at the resource boundary. The Panel value is still
+    -- parsed as part of the signed policy envelope for compatibility, but it must not be able to
+    -- re-enable capture or put a gameplay ban back onto the evidence-await path. Re-enabling this
+    -- feature later is an explicit source change, not a Panel toggle.
+    local effectiveGameplayProofEnabled = false
     local disablePendingEvidence = gameplayProofEnabled
         and not effectiveGameplayProofEnabled
 
@@ -5348,6 +5349,9 @@ WailsSessionSecurityPrivate.runSharedInstaller = function(mode, forceRestart)
             WailsSessionSecurityPrivate.sharedInstallerForceRestartPending = false
             WailsSessionSecurityPrivate.sharedInstallerMutationPending = false
             WailsSessionSecurityPrivate.sharedInstallerRetryAfter = nil
+            if WailsSessionSecurityPrivate.sharedInstallerAdmissionState == 'compatibility_ready' then
+                logWarn('Shared integration is using bounded startup compatibility for incomplete route coverage.')
+            end
         end
     end
     return #errors == 0, data
@@ -9436,13 +9440,10 @@ WailsSessionSecurityPrivate.autoClientLoaderBroker = {
     bootstrapAckEvent = '__wails_clientloader:bootstrap-ack',
     failureEvent = '__wails_clientloader:failure',
     successEvent = '__wails_clientloader:success',
-    initialPassMs = 60000,
-    retryPassMs = 90000,
+    timeoutMs = 60000,
     resendMs = 3000,
     maxFiles = 1024,
     maxPayloadBytes = 32 * 1024 * 1024,
-    retryChunkBytes = 64 * 1024,
-    maxRetryChunksPerFile = 1024,
     latentBps = GetConvarInt('wails_clientloader_bps', 250000),
     latentThreshold = GetConvarInt('wails_clientloader_threshold', 131072),
     payloads = {},
@@ -9533,54 +9534,6 @@ WailsSessionSecurityPrivate.prepareAutoClientLoaderPayload = function(targetReso
     return cached
 end
 
-WailsSessionSecurityPrivate.deliverAutoClientLoaderChunkedRetry = function(
-    targetId,
-    targetResource,
-    prepared,
-    deliveryToken
-)
-    if type(prepared) ~= 'table' or type(prepared.files) ~= 'table'
-        or type(deliveryToken) ~= 'string'
-    then
-        return false, 'invalid_chunk_delivery'
-    end
-    local fileCount = #prepared.files
-    if fileCount < 1 or fileCount > WailsSessionSecurityPrivate.autoClientLoaderBroker.maxFiles then
-        return false, 'invalid_chunk_file_count'
-    end
-
-    local chunkBytes = WailsSessionSecurityPrivate.autoClientLoaderBroker.retryChunkBytes
-    local maxChunks = WailsSessionSecurityPrivate.autoClientLoaderBroker.maxRetryChunksPerFile
-    local responseEvent = '__wails_clientloader:payload-chunk:' .. targetResource
-    for fileIndex, entry in ipairs(prepared.files) do
-        if type(entry) ~= 'table' or type(entry.fileName) ~= 'string'
-            or type(entry.fileCode) ~= 'string' or type(entry.checksum) ~= 'number'
-        then
-            return false, 'invalid_chunk_file'
-        end
-        local chunkCount = math.max(1, math.ceil(#entry.fileCode / chunkBytes))
-        if chunkCount > maxChunks then return false, 'too_many_chunks' end
-        for chunkIndex = 1, chunkCount do
-            local firstByte = (chunkIndex - 1) * chunkBytes + 1
-            local chunkData = entry.fileCode:sub(firstByte, firstByte + chunkBytes - 1)
-            TriggerClientEvent(
-                responseEvent,
-                targetId,
-                deliveryToken,
-                fileCount,
-                fileIndex,
-                entry.fileName,
-                entry.checksum,
-                chunkIndex,
-                chunkCount,
-                chunkData,
-                WailsSessionSecurityPrivate.autoClientLoaderHash(chunkData)
-            )
-        end
-    end
-    return true
-end
-
 WailsSessionSecurityPrivate.isAutoClientLoaderSessionReady = function(targetId)
     if Wails.RuntimeSettings.AutoClientLoader ~= true
         or not protectionGateOpen
@@ -9613,107 +9566,6 @@ WailsSessionSecurityPrivate.collectAutoClientLoaderResources = function()
     return resources
 end
 
-WailsSessionSecurityPrivate.collectMissingAutoClientLoaderResources = function(state)
-    local missing = {}
-    if type(state) ~= 'table' or type(state.expected) ~= 'table'
-        or type(state.completed) ~= 'table'
-    then
-        return missing
-    end
-    for targetResource in pairs(state.expected) do
-        if state.completed[targetResource] ~= true then
-            missing[#missing + 1] = targetResource
-        end
-    end
-    table.sort(missing)
-    return missing
-end
-
-WailsSessionSecurityPrivate.finishAutoClientLoaderPlayer = function(targetId, state)
-    if WailsSessionSecurityPrivate.autoClientLoaderBroker.players[targetId] ~= state
-        or type(state) ~= 'table' or state.failed == true or state.finished == true
-        or #WailsSessionSecurityPrivate.collectMissingAutoClientLoaderResources(state) ~= 0
-    then
-        return false
-    end
-    state.finished = true
-    state.delivered = {}
-    state.retryResources = {}
-    logPlayerDev(targetId, 'auto clientloader verified all resources; broker stopped for this player')
-    return true
-end
-
-WailsSessionSecurityPrivate.deliverAutoClientLoaderResource = function(
-    targetId,
-    state,
-    targetResource,
-    forceRetry
-)
-    if type(state) ~= 'table' or state.failed == true or state.finished == true
-        or type(state.expected) ~= 'table' or state.expected[targetResource] ~= true
-        or type(state.completed) ~= 'table' or state.completed[targetResource] == true
-    then
-        return false, 'invalid_delivery_state'
-    end
-    if not WailsSessionSecurityPrivate.isAutoClientLoaderSessionReady(targetId) then
-        return false, 'session_not_ready'
-    end
-
-    local prepared, preparationError = WailsSessionSecurityPrivate.prepareAutoClientLoaderPayload(targetResource)
-    if not prepared then return false, preparationError end
-
-    local delivery = state.delivered[targetResource]
-    local now = GetGameTimer()
-    if forceRetry ~= true and delivery
-        and WailsSessionSecurityPrivate.timerElapsed(now, delivery.lastSentAt)
-            < WailsSessionSecurityPrivate.autoClientLoaderBroker.resendMs
-    then
-        return true, 'resend_throttled'
-    end
-    if not delivery then
-        delivery = { token = generateToken() }
-        state.delivered[targetResource] = delivery
-        logPlayerDev(targetId, ('auto clientloader request accepted for %s'):format(targetResource))
-    end
-    delivery.lastSentAt = now
-
-    -- The first 60-second pass stays byte-for-byte compatible. Only the targeted second pass
-    -- changes transport for a payload that crossed the latent threshold: reliable 64-KiB pieces
-    -- avoid retrying the same failed reassembly route while preserving the one delivery token.
-    if forceRetry == true
-        and prepared.bytes >= WailsSessionSecurityPrivate.autoClientLoaderBroker.latentThreshold
-    then
-        local delivered, deliveryError = WailsSessionSecurityPrivate.deliverAutoClientLoaderChunkedRetry(
-            targetId,
-            targetResource,
-            prepared,
-            delivery.token
-        )
-        if delivered then delivery.retrySent = true end
-        return delivered, deliveryError
-    end
-    if delivery.retrySent == true
-        and prepared.bytes >= WailsSessionSecurityPrivate.autoClientLoaderBroker.latentThreshold
-    then
-        return true, 'chunked_retry_in_progress'
-    end
-    if forceRetry == true then delivery.retrySent = true end
-
-    local responseEvent = '__wails_clientloader:payload:' .. targetResource
-    if prepared.bytes >= WailsSessionSecurityPrivate.autoClientLoaderBroker.latentThreshold then
-        TriggerLatentClientEvent(
-            responseEvent,
-            targetId,
-            WailsSessionSecurityPrivate.autoClientLoaderBroker.latentBps,
-            prepared.files,
-            delivery.token
-        )
-    else
-        TriggerClientEvent(responseEvent, targetId, prepared.files, delivery.token)
-    end
-    return true
-end
-
 WailsSessionSecurityPrivate.trackAutoClientLoaderPlayer = function(targetId)
     if Wails.RuntimeSettings.AutoClientLoader ~= true or not targetId or targetId <= 0 then return nil end
     local connectionEpoch = WailsSessionSecurityPrivate.ensureConnectionEpoch(targetId)
@@ -9724,69 +9576,25 @@ WailsSessionSecurityPrivate.trackAutoClientLoaderPlayer = function(targetId)
         expected = WailsSessionSecurityPrivate.collectAutoClientLoaderResources(),
         delivered = {},
         completed = {},
-        retryResources = {},
         failed = false,
-        finished = false,
     }
     WailsSessionSecurityPrivate.autoClientLoaderBroker.players[targetId] = state
     CreateThread(function()
-        Wait(WailsSessionSecurityPrivate.autoClientLoaderBroker.initialPassMs)
+        Wait(WailsSessionSecurityPrivate.autoClientLoaderBroker.timeoutMs)
         if WailsSessionSecurityPrivate.autoClientLoaderBroker.players[targetId] ~= state
-            or state.failed or state.finished
+            or state.failed
             or GetPlayerName(targetId) == nil
         then
             return
         end
-        local missing = WailsSessionSecurityPrivate.collectMissingAutoClientLoaderResources(state)
-        if #missing == 0 then
-            WailsSessionSecurityPrivate.finishAutoClientLoaderPlayer(targetId, state)
-            return
+        local missing = {}
+        for targetResource in pairs(state.expected) do
+            if not state.completed[targetResource] then missing[#missing + 1] = targetResource end
         end
-        state.retryStarted = true
-        print(('[Wails] Auto Clientloader first pass incomplete for player %d; retrying: %s.'):format(
-            targetId,
-            table.concat(missing, ', ')
-        ))
-        for _, targetResource in ipairs(missing) do
-            state.retryResources[targetResource] = true
-            local delivery = state.delivered[targetResource]
-            if delivery then
-                delivery.runtimeFailurePending = false
-                delivery.bootstrapStarted = false
-                delivery.retrySent = false
-                delivery.lastSentAt = nil
-            end
-            local delivered, deliveryError = WailsSessionSecurityPrivate.deliverAutoClientLoaderResource(
-                targetId,
-                state,
-                targetResource,
-                true
-            )
-            if not delivered and deliveryError == 'session_not_ready' and delivery then
-                delivery.runtimeFailurePending = true
-                delivery.runtimeFailedAt = GetGameTimer()
-            elseif not delivered and deliveryError ~= 'session_not_ready' then
-                logPlayerDev(targetId, ('auto clientloader retry could not deliver %s: %s'):format(
-                    targetResource,
-                    tostring(deliveryError)
-                ))
-            end
-        end
-
-        Wait(WailsSessionSecurityPrivate.autoClientLoaderBroker.retryPassMs)
-        if WailsSessionSecurityPrivate.autoClientLoaderBroker.players[targetId] ~= state
-            or state.failed or state.finished
-            or GetPlayerName(targetId) == nil
-        then
-            return
-        end
-        missing = WailsSessionSecurityPrivate.collectMissingAutoClientLoaderResources(state)
-        if #missing == 0 then
-            WailsSessionSecurityPrivate.finishAutoClientLoaderPlayer(targetId, state)
-            return
-        end
+        if #missing == 0 then return end
+        table.sort(missing)
         state.failed = true
-        print(('[Wails] Auto Clientloader timed out after retry for player %d; missing: %s.'):format(
+        print(('[Wails] Auto Clientloader timed out for player %d; missing: %s.'):format(
             targetId,
             table.concat(missing, ', ')
         ))
@@ -9805,41 +9613,46 @@ AddEventHandler(WailsSessionSecurityPrivate.autoClientLoaderBroker.requestEvent,
         return
     end
     local state = WailsSessionSecurityPrivate.trackAutoClientLoaderPlayer(targetId)
-    if not state or state.failed or state.finished or state.completed[targetResource] then return end
+    if not state or state.failed or state.completed[targetResource] then return end
     state.expected[targetResource] = true
-    if state.retryStarted == true then state.retryResources[targetResource] = true end
-    local forceRetry = false
-    local delivery = state.delivered[targetResource]
-    if delivery and delivery.runtimeFailurePending == true then
-        if state.retryStarted ~= true
-            or WailsSessionSecurityPrivate.timerElapsed(GetGameTimer(), delivery.runtimeFailedAt)
-                < WailsSessionSecurityPrivate.autoClientLoaderBroker.resendMs
-        then
-            return
-        end
-        delivery.runtimeFailurePending = false
-        delivery.bootstrapStarted = false
-        delivery.retrySent = false
-        delivery.lastSentAt = nil
-        forceRetry = true
-    end
-    local delivered, deliveryError = WailsSessionSecurityPrivate.deliverAutoClientLoaderResource(
-        targetId,
-        state,
-        targetResource,
-        forceRetry
-    )
-    if not delivered and deliveryError == 'session_not_ready' and forceRetry and delivery then
-        delivery.runtimeFailurePending = true
-        delivery.runtimeFailedAt = GetGameTimer()
-    end
-    if not delivered and deliveryError ~= 'session_not_ready' then
+    if not WailsSessionSecurityPrivate.isAutoClientLoaderSessionReady(targetId) then return end
+
+    local prepared, preparationError = WailsSessionSecurityPrivate.prepareAutoClientLoaderPayload(targetResource)
+    if not prepared then
         state.failed = true
         print(('[Wails] Auto Clientloader could not prepare %s: %s.'):format(
             targetResource,
-            tostring(deliveryError)
+            tostring(preparationError)
         ))
         DropPlayer(targetId, '[WailsAC]\nAuto Clientloader could not prepare a Lua resource.\nPlease contact the server owner.')
+        return
+    end
+
+    local delivery = state.delivered[targetResource]
+    local now = GetGameTimer()
+    if delivery
+        and WailsSessionSecurityPrivate.timerElapsed(now, delivery.lastSentAt)
+            < WailsSessionSecurityPrivate.autoClientLoaderBroker.resendMs
+    then
+        return
+    end
+    if not delivery then
+        delivery = { token = generateToken() }
+        state.delivered[targetResource] = delivery
+        logPlayerDev(targetId, ('auto clientloader request accepted for %s'):format(targetResource))
+    end
+    delivery.lastSentAt = now
+    local responseEvent = '__wails_clientloader:payload:' .. targetResource
+    if prepared.bytes >= WailsSessionSecurityPrivate.autoClientLoaderBroker.latentThreshold then
+        TriggerLatentClientEvent(
+            responseEvent,
+            targetId,
+            WailsSessionSecurityPrivate.autoClientLoaderBroker.latentBps,
+            prepared.files,
+            delivery.token
+        )
+    else
+        TriggerClientEvent(responseEvent, targetId, prepared.files, delivery.token)
     end
 end)
 
@@ -9885,9 +9698,7 @@ AddEventHandler(WailsSessionSecurityPrivate.autoClientLoaderBroker.successEvent,
     end
     state.completed[targetResource] = true
     state.delivered[targetResource] = nil
-    state.retryResources[targetResource] = nil
     logPlayerDev(targetId, ('auto clientloader completed %s'):format(targetResource))
-    WailsSessionSecurityPrivate.finishAutoClientLoaderPlayer(targetId, state)
 end)
 
 RegisterNetEvent(WailsSessionSecurityPrivate.autoClientLoaderBroker.failureEvent)
@@ -9895,23 +9706,19 @@ AddEventHandler(WailsSessionSecurityPrivate.autoClientLoaderBroker.failureEvent,
     local targetId = tonumber(source)
     local targetResource = WailsSessionSecurityPrivate.normalizeAutoClientLoaderResource(resourceValue)
     local state = targetId and WailsSessionSecurityPrivate.autoClientLoaderBroker.players[targetId] or nil
-    if not targetId or targetId <= 0 or not targetResource or not state or state.failed or state.finished
+    if not targetId or targetId <= 0 or not targetResource or not state or state.failed
         or not state.expected[targetResource]
     then
         return
     end
-    local safeReason = type(reason) == 'string' and reason:sub(1, 64) or 'invalid_failure'
-    local delivery = state.delivered[targetResource]
-    if safeReason == 'runtime_error' and delivery and delivery.bootstrapStarted == true then
-        WailsSessionSecurityPrivate.completeAutoClientLoaderBootstrap(targetId, targetResource, true)
-        delivery.bootstrapStarted = false
-        delivery.runtimeFailurePending = true
-        delivery.runtimeFailedAt = GetGameTimer()
-        delivery.runtimeFailureCount = (tonumber(delivery.runtimeFailureCount) or 0) + 1
-        state.retryResources[targetResource] = true
-        return
-    end
     state.failed = true
+    local safeReason = type(reason) == 'string' and reason:sub(1, 64) or 'invalid_failure'
+    local safeFile = type(fileName) == 'string' and fileName:sub(1, 160) or '?'
+    print(('[Wails] Auto Clientloader failed for %s while loading %s: %s.'):format(
+        targetResource,
+        safeFile,
+        safeReason
+    ))
     WailsSessionSecurityPrivate.completeAutoClientLoaderBootstrap(targetId, targetResource, true)
     DropPlayer(targetId, '[WailsAC]\nAuto Clientloader could not initialize this server.\nPlease reconnect.')
 end)
@@ -11073,43 +10880,18 @@ local function readTrustedPlayerState(playerId)
         and math.max(0, rawHealth - 100)
         or 0
 
-    -- OneSync can briefly report `IsPedInAnyVehicle == false` while the ped is still being
-    -- replicated with a vehicle. Treating that single transient value as authoritative ON_FOOT
-    -- turns normal vehicle displacement plus stale ped velocity into a NoClip contradiction.
-    -- Cross-check the actual vehicle handle and leave the state UNKNOWN when the server cannot
-    -- prove either side; UNKNOWN is never eligible for movement enforcement.
-    local vehicleEntity = 0
-    local vehicleProbeKnown = false
-    if type(GetVehiclePedIsIn) == 'function' then
-        local vehicleOk, value = trustedPcall(GetVehiclePedIsIn, ped, false)
-        if vehicleOk and type(value) == 'number' and value == value
-            and math.abs(value) < math.huge and value == math.floor(value) and value >= 0
-        then
-            vehicleEntity = value
-            vehicleProbeKnown = true
-        end
-    end
-    local anyVehicleProbeKnown = false
-    local anyVehicle = false
+    local status = 'ON_FOOT'
+    local inVehicle = false
     if type(IsPedInAnyVehicle) == 'function' then
         local inVehicleOk, value = trustedPcall(IsPedInAnyVehicle, ped, false)
-        if inVehicleOk and type(value) == 'boolean' then
-            anyVehicleProbeKnown = true
-            anyVehicle = value
-        end
+        inVehicle = inVehicleOk and value == true
     end
-    local inVehicle = vehicleEntity ~= 0 or anyVehicle
-    local vehicleStateKnown = vehicleProbeKnown or inVehicle
-
-    local status = 'UNKNOWN'
     if health <= 0 then
         status = 'DEAD'
     elseif type(IsPedSwimming) == 'function' and IsPedSwimming(ped) then
         status = 'SWIMMING'
     elseif inVehicle then
         status = 'IN_VEHICLE'
-    elseif vehicleStateKnown and (not anyVehicleProbeKnown or anyVehicle == false) then
-        status = 'ON_FOOT'
     end
 
     local speed = nil
@@ -11136,26 +10918,17 @@ local function readTrustedPlayerState(playerId)
     end
 
     local vehicle = nil
-    if vehicleEntity ~= 0 then
-        local modelOk, model = pcall(GetEntityModel, vehicleEntity)
-        local vSpeedOk, vSpeed = pcall(GetEntitySpeed, vehicleEntity)
-        local vHealthOk, vHealth = pcall(GetEntityHealth, vehicleEntity)
-        vehicle = {
-            model = modelOk and tostring(model) or nil,
-            speed = vSpeedOk and vSpeed or nil,
-            health = vHealthOk and vHealth or nil,
-        }
-    end
-
-    -- A routing-bucket change can legitimately move a ped by a large distance. Movement evidence
-    -- must never span two different authoritative worlds.
-    local routingBucket = nil
-    if type(GetPlayerRoutingBucket) == 'function' then
-        local bucketOk, value = trustedPcall(GetPlayerRoutingBucket, targetId)
-        if bucketOk and type(value) == 'number' and value == value
-            and math.abs(value) < math.huge and value == math.floor(value) and value >= 0
-        then
-            routingBucket = value
+    if inVehicle and type(GetVehiclePedIsIn) == 'function' then
+        local ok, vehicleEntity = pcall(GetVehiclePedIsIn, ped, false)
+        if ok and vehicleEntity and vehicleEntity ~= 0 then
+            local modelOk, model = pcall(GetEntityModel, vehicleEntity)
+            local vSpeedOk, vSpeed = pcall(GetEntitySpeed, vehicleEntity)
+            local vHealthOk, vHealth = pcall(GetEntityHealth, vehicleEntity)
+            vehicle = {
+                model = modelOk and tostring(model) or nil,
+                speed = vSpeedOk and vSpeed or nil,
+                health = vHealthOk and vHealth or nil,
+            }
         end
     end
 
@@ -11195,9 +10968,6 @@ local function readTrustedPlayerState(playerId)
         heading = heading,
         position = { x = x, y = y, z = z },
         status = status,
-        vehicleStateKnown = vehicleStateKnown,
-        vehicleEntity = vehicleEntity ~= 0 and vehicleEntity or nil,
-        routingBucket = routingBucket,
         speed = speed,
         weapon = weapon,
         ammo = ammo,
@@ -11259,15 +11029,12 @@ local function readPlayerState(playerId)
     local state = readTrustedPlayerState(playerId)
     if not state then return nil end
 
-    -- Internal authority fields are retained by Wails.GetTrustedPlayerState for server-side
-    -- checks, but are not part of the Panel wire contract. Its strict schema would reject the
-    -- otherwise-valid live-state snapshot if any of these internal fields were forwarded.
+    -- `ped` is deliberately retained by Wails.GetTrustedPlayerState for server-side authority
+    -- checks below, but it is an internal entity handle rather than part of the Panel wire
+    -- contract. handlePlayerState() uses a strict schema; forwarding this one extra field made
+    -- ingress reject the ENTIRE otherwise-valid snapshot as `invalid_body`, leaving Players and
+    -- Multistream empty while the aggregate heartbeat still showed the correct player count.
     state.ped = nil
-    state.vehicleStateKnown = nil
-    state.vehicleEntity = nil
-    state.routingBucket = nil
-    -- UNKNOWN is fail-safe for enforcement only. Keep the stable public dashboard enum neutral.
-    if state.status == 'UNKNOWN' then state.status = 'ON_FOOT' end
 
     local clientState = clientLiveState[tonumber(playerId)]
     if clientState then
@@ -12990,31 +12757,13 @@ LPH_NO_VIRTUALIZE(function()
                             local current = readTrustedPlayerState(src)
                             local previous = trustedMovement[src]
                             if not current or current.status ~= 'ON_FOOT'
-                                or current.vehicleStateKnown ~= true
-                                or current.routingBucket == nil
                                 or current.health <= 0 or not previous
                                 or previous.connectionEpoch ~= current.connectionEpoch
                                 or previous.ped ~= current.ped or previous.status ~= 'ON_FOOT'
-                                or previous.vehicleStateKnown ~= true
-                                or previous.routingBucket == nil
-                                or previous.routingBucket ~= current.routingBucket
                             then
-                                if current then
-                                    current.sampledAt = now
-                                    current.onFootStableSince = current.status == 'ON_FOOT'
-                                        and current.vehicleStateKnown == true
-                                        and current.routingBucket ~= nil
-                                        and now or nil
-                                end
                                 trustedMovement[src] = current
                                 serverMovementStrikes[src] = nil
                             else
-                                current.onFootStableSince = type(previous.onFootStableSince) == 'number'
-                                    and previous.onFootStableSince or previous.sampledAt or now
-                                local stableOnFootMs = WailsSessionSecurityPrivate.timerElapsed(
-                                    now,
-                                    current.onFootStableSince
-                                )
                                 local elapsedMs = WailsSessionSecurityPrivate.timerElapsed(now, previous.sampledAt)
                                 local elapsed = math.max(0.001, elapsedMs / 1000)
                                 local dx = current.position.x - previous.position.x
@@ -13025,17 +12774,9 @@ LPH_NO_VIRTUALIZE(function()
                                 local teleportCandidate = enabled('Teleport') and distance > 50
                                 local speedCandidate = enabled('SpeedHack') and type(current.speed) == 'number'
                                     and current.speed > 15 and movementRate > 12
-                                -- Vehicle enter/exit state can take multiple OneSync frames to
-                                -- converge. Keep NoClip enabled, but require three seconds of
-                                -- continuously proven on-foot state before its mismatch counters
-                                -- may start. Teleport/Speed retain their existing grant-protected
-                                -- behavior and are not disabled by this NoClip-specific guard.
-                                local noClipStableOnFoot = stableOnFootMs >= 3000
-                                local verticalNoClipCandidate = enabled('NoClip') and noClipStableOnFoot
-                                    and type(current.speed) == 'number'
+                                local verticalNoClipCandidate = enabled('NoClip') and type(current.speed) == 'number'
                                     and movementRate > 8 and current.speed < 1.5 and math.abs(dz) > 1.5
-                                local horizontalNoClipCandidate = enabled('NoClip') and noClipStableOnFoot
-                                    and type(current.speed) == 'number'
+                                local horizontalNoClipCandidate = enabled('NoClip') and type(current.speed) == 'number'
                                     and distance > 10 and movementRate > 12 and current.speed < 1.5
                                     and math.abs(dz) <= 1.5
                                 local movementCandidate = teleportCandidate or speedCandidate
@@ -13568,45 +13309,6 @@ LPH_NO_VIRTUALIZE(function()
         return entityType == 0 and enabled('AntiPickupSpawn')
     end
 
-    -- AntiThrowVehicles only judges an empty vehicle while the same authenticated player still
-    -- owns it. Any occupied seat, unavailable seat state, ownership migration or connection
-    -- replacement makes the sample inconclusive and therefore non-enforceable.
-    local function vehicleHasAnyOccupant(vehicle)
-        -- FXServer exposes GetPedInVehicleSeat but not the client-only maximum-passenger native.
-        -- OneSync's server representation reserves this bounded seat range for every vehicle.
-        for seat = -1, 31 do
-            local occupant = GetPedInVehicleSeat(vehicle, seat)
-            if occupant == nil or occupant ~= 0 then return true end
-        end
-        return false
-    end
-
-    local function antiThrowVehicleSampleEligible(entity, sender, connectionEpoch)
-        return enabled('AntiThrowVehicles')
-            and WailsSessionSecurityPrivate.connectionEpochs[sender] == connectionEpoch
-            and GetPlayerName(sender) ~= nil
-            and not bypassed(sender)
-            and DoesEntityExist(entity)
-            and GetEntityType(entity) == 2
-            and NetworkGetFirstEntityOwner(entity) == sender
-            and NetworkGetEntityOwner(entity) == sender
-            and not vehicleHasAnyOccupant(entity)
-    end
-
-    local function vehicleVelocityMagnitude(vehicle)
-        local velocity = GetEntityVelocity(vehicle)
-        local x = velocity and tonumber(velocity.x)
-        local y = velocity and tonumber(velocity.y)
-        local z = velocity and tonumber(velocity.z)
-        if not x or not y or not z
-            or x ~= x or y ~= y or z ~= z
-            or math.abs(x) == math.huge or math.abs(y) == math.huge or math.abs(z) == math.huge
-        then
-            return nil
-        end
-        return math.sqrt(x * x + y * y + z * z)
-    end
-
     AddEventHandler('entityCreating', function(entity)
         if not entity or entity == 0 or not DoesEntityExist(entity) then return end
         local sender = validPlayer(NetworkGetEntityOwner(entity))
@@ -13696,45 +13398,35 @@ LPH_NO_VIRTUALIZE(function()
                 end
             end
             if enabled('AntiThrowVehicles') then
-                local connectionEpoch = WailsSessionSecurityPrivate.ensureConnectionEpoch(sender)
-                if antiThrowVehicleSampleEligible(entity, sender, connectionEpoch) then
-                    local speed = vehicleVelocityMagnitude(entity)
-                    if speed and speed >= 40 then
-                        CancelEvent()
-                        return ban(
-                            sender,
-                            'AntiThrowVehicles',
-                            ('Empty vehicle creation velocity was %.2fm/s'):format(speed)
-                        )
-                    end
-
-                    CreateThread(function()
-                        Wait(100)
-                        if not antiThrowVehicleSampleEligible(entity, sender, connectionEpoch) then return end
-                        local delayedSpeed = vehicleVelocityMagnitude(entity)
-                        if delayedSpeed and delayedSpeed >= 100 then
-                            DeleteEntity(entity)
-                            ban(
-                                sender,
-                                'AntiThrowVehicles',
-                                ('Empty vehicle velocity reached %.2fm/s after creation'):format(delayedSpeed)
-                            )
-                            return
-                        end
-
-                        Wait(300)
-                        if not antiThrowVehicleSampleEligible(entity, sender, connectionEpoch) then return end
-                        delayedSpeed = vehicleVelocityMagnitude(entity)
-                        if delayedSpeed and delayedSpeed >= 24 and delayedSpeed <= 26 then
-                            DeleteEntity(entity)
-                            ban(
-                                sender,
-                                'AntiThrowVehicles',
-                                ('Empty vehicle retained exploit velocity %.2fm/s'):format(delayedSpeed)
-                            )
-                        end
-                    end)
+                local velocity = GetEntityVelocity(entity)
+                local speed = velocity and #(velocity - vector3(0.0, 0.0, 0.0)) or 0
+                if speed >= 40 then
+                    CancelEvent()
+                    return ban(sender, 'AntiThrowVehicles', ('Vehicle creation velocity was %.2fm/s'):format(speed))
                 end
+                CreateThread(function()
+                    Wait(100)
+                    if not enabled('AntiThrowVehicles') or not DoesEntityExist(entity) then return end
+                    local delayedVelocity = GetEntityVelocity(entity)
+                    local delayedSpeed = delayedVelocity and #(delayedVelocity - vector3(0.0, 0.0, 0.0)) or 0
+                    if delayedSpeed >= 100 then
+                        DeleteEntity(entity)
+                        ban(sender, 'AntiThrowVehicles', ('Vehicle velocity reached %.2fm/s after creation'):format(
+                            delayedSpeed
+                        ))
+                        return
+                    end
+                    Wait(300)
+                    if not enabled('AntiThrowVehicles') or not DoesEntityExist(entity) then return end
+                    delayedVelocity = GetEntityVelocity(entity)
+                    delayedSpeed = delayedVelocity and #(delayedVelocity - vector3(0.0, 0.0, 0.0)) or 0
+                    if delayedSpeed >= 24 and delayedSpeed <= 26 then
+                        DeleteEntity(entity)
+                        ban(sender, 'AntiThrowVehicles', ('Vehicle retained exploit velocity %.2fm/s'):format(
+                            delayedSpeed
+                        ))
+                    end
+                end)
             end
             if enabled('SpawnVehicle') and (populationType == 6 or populationType == 7)
                 and not hasEntityProvenance

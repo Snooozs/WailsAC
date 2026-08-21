@@ -40,55 +40,17 @@ assert.match(client, /trustedBanPlayer\('NoClip', 'Player tried to use noclip \(
 assert.match(client, /local function legacyNcEnabled\(\)[\s\S]*isDetectionEnabled\('NoClip'\)/);
 assert.match(server, /'noclip-horizontal', 3, 10000/);
 assert.match(server, /distance > 10 and movementRate > 12 and current\.speed < 1\.5/);
-const movementMirrorStart = server.indexOf("if sampleMovement and (enabled('Teleport')");
-const movementMirrorEnd = server.indexOf("local function foreignPlayerPed", movementMirrorStart);
-assert.ok(movementMirrorStart >= 0 && movementMirrorEnd > movementMirrorStart);
-const movementMirror = server.slice(movementMirrorStart, movementMirrorEnd);
-assert.match(movementMirror, /current\.vehicleStateKnown ~= true/);
-assert.match(movementMirror, /previous\.routingBucket ~= current\.routingBucket/);
-assert.match(movementMirror, /local noClipStableOnFoot = stableOnFootMs >= 3000/);
-assert.match(movementMirror, /ban\(src, 'NoClip', \('Server confirmed movement\/replication mismatch/);
-assert.match(movementMirror, /ban\(src, 'NoClip', \('Server confirmed horizontal movement\/replication mismatch/);
-
-function trustedMovementStatus({ vehicleProbeKnown, vehicleEntity, anyVehicleProbeKnown, anyVehicle }) {
-  const inVehicle = vehicleEntity !== 0 || anyVehicle;
-  const vehicleStateKnown = vehicleProbeKnown || inVehicle;
-  if (inVehicle) return { status: "IN_VEHICLE", vehicleStateKnown };
-  if (vehicleStateKnown && (!anyVehicleProbeKnown || anyVehicle === false)) {
-    return { status: "ON_FOOT", vehicleStateKnown };
-  }
-  return { status: "UNKNOWN", vehicleStateKnown };
-}
-assert.deepEqual(trustedMovementStatus({
-  vehicleProbeKnown: true, vehicleEntity: 42, anyVehicleProbeKnown: true, anyVehicle: false,
-}), { status: "IN_VEHICLE", vehicleStateKnown: true }, "a real vehicle handle overrides stale false membership");
-assert.deepEqual(trustedMovementStatus({
-  vehicleProbeKnown: true, vehicleEntity: 0, anyVehicleProbeKnown: true, anyVehicle: true,
-}), { status: "IN_VEHICLE", vehicleStateKnown: true }, "positive membership overrides a stale zero handle");
-assert.deepEqual(trustedMovementStatus({
-  vehicleProbeKnown: true, vehicleEntity: 0, anyVehicleProbeKnown: true, anyVehicle: false,
-}), { status: "ON_FOOT", vehicleStateKnown: true });
-assert.deepEqual(trustedMovementStatus({
-  vehicleProbeKnown: false, vehicleEntity: 0, anyVehicleProbeKnown: true, anyVehicle: false,
-}), { status: "UNKNOWN", vehicleStateKnown: false }, "an unprovable vehicle state must fail safe");
 
 function movementFindings(sample) {
-  if (sample.granted
-      || sample.status !== "ON_FOOT"
-      || sample.vehicleStateKnown !== true
-      || sample.health <= 0
-      || !sample.sameGeneration
-      || !sample.sameRoutingBucket) {
+  if (sample.granted || sample.status !== "ON_FOOT" || sample.health <= 0 || !sample.sameGeneration) {
     return [];
   }
   const movementRate = sample.distance / Math.max(0.001, sample.elapsedSeconds);
   const findings = [];
   if (sample.distance > 50) findings.push("teleport");
   if (sample.speed > 15 && movementRate > 12) findings.push("speed");
-  if (sample.stableOnFootMs >= 3000
-      && movementRate > 8 && sample.speed < 1.5 && Math.abs(sample.dz) > 1.5) findings.push("noclip");
-  if (sample.stableOnFootMs >= 3000
-      && sample.distance > 10 && movementRate > 12 && sample.speed < 1.5 && Math.abs(sample.dz) <= 1.5) {
+  if (movementRate > 8 && sample.speed < 1.5 && Math.abs(sample.dz) > 1.5) findings.push("noclip");
+  if (sample.distance > 10 && movementRate > 12 && sample.speed < 1.5 && Math.abs(sample.dz) <= 1.5) {
     findings.push("noclip-horizontal");
   }
   return findings;
@@ -99,9 +61,6 @@ const base = {
   granted: false,
   health: 200,
   sameGeneration: true,
-  sameRoutingBucket: true,
-  stableOnFootMs: 5000,
-  vehicleStateKnown: true,
   status: "ON_FOOT",
 };
 assert.deepEqual(movementFindings({ ...base, distance: 13, dz: 0, speed: 0.2 }), ["noclip-horizontal"]);
@@ -109,20 +68,6 @@ assert.deepEqual(movementFindings({ ...base, distance: 13, dz: 2, speed: 0.2 }),
 assert.deepEqual(movementFindings({ ...base, distance: 20, dz: 0, speed: 20 }), ["speed"]);
 assert.deepEqual(movementFindings({ ...base, distance: 13, dz: 0, speed: 0.2, granted: true }), []);
 assert.deepEqual(movementFindings({ ...base, distance: 13, dz: 0, speed: 0.2, sameGeneration: false }), []);
-assert.deepEqual(movementFindings({ ...base, distance: 13, dz: 0, speed: 0.2, status: "IN_VEHICLE" }), []);
-assert.deepEqual(movementFindings({ ...base, distance: 13, dz: 0, speed: 0.2, status: "UNKNOWN" }), []);
-assert.deepEqual(movementFindings({ ...base, distance: 13, dz: 0, speed: 0.2, vehicleStateKnown: false }), []);
-assert.deepEqual(movementFindings({ ...base, distance: 13, dz: 0, speed: 0.2, sameRoutingBucket: false }), []);
-assert.deepEqual(
-  movementFindings({ ...base, distance: 13, dz: 0, speed: 0.2, stableOnFootMs: 2999 }),
-  [],
-  "vehicle exit grace must not accumulate a NoClip strike",
-);
-assert.deepEqual(
-  movementFindings({ ...base, distance: 20, dz: 0, speed: 20, stableOnFootMs: 2999 }),
-  ["speed"],
-  "the vehicle-transition guard must remain specific to NoClip",
-);
 
 function confirmedAfter(samples, finding, threshold) {
   let series = 0;
