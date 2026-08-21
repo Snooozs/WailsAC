@@ -39,6 +39,8 @@ local failed = false
 local expectedBootstrapToken = nil
 local acknowledgedBootstrapToken = nil
 local completedDeliveryToken = nil
+local activeDeliveryToken = nil
+local nextLuaIndex = 1
 local retryTransfer = nil
 
 local function hashString(value)
@@ -76,6 +78,13 @@ local function reportFailure(reason, fileName)
         tostring(reason or 'unknown'),
         tostring(fileName or '?')
     )
+end
+
+local function reportRuntimeFailure(fileName)
+    if failed or loaded then return end
+    loading = false
+    retryTransfer = nil
+    TriggerServerEvent(failureEvent, resourceName, 'runtime_error', tostring(fileName or '?'))
 end
 
 RegisterNetEvent(payloadEvent)
@@ -124,6 +133,10 @@ local function handlePayload(fileList, deliveryToken)
         reportFailure('invalid_payload', resourceName)
         return
     end
+    if activeDeliveryToken ~= nil and activeDeliveryToken ~= deliveryToken then
+        nextLuaIndex = 1
+    end
+    activeDeliveryToken = deliveryToken
 
     local totalBytes = 0
     local compiledLua = {}
@@ -178,17 +191,15 @@ local function handlePayload(fileList, deliveryToken)
     end
     acknowledgedBootstrapToken = nil
 
-    for luaIndex = 1, #compiledLua do
+    for luaIndex = nextLuaIndex, #compiledLua do
         local entry = compiledLua[luaIndex]
-        local ok, runtimeError = pcall(entry.chunk)
+        local ok = pcall(entry.chunk)
         if not ok then
-            print(('[Wails] Auto Clientloader runtime error in %s: %s'):format(
-                entry.fileName,
-                tostring(runtimeError)
-            ))
-            reportFailure('runtime_error', entry.fileName)
+            nextLuaIndex = luaIndex
+            reportRuntimeFailure(entry.fileName)
             return
         end
+        nextLuaIndex = luaIndex + 1
     end
 
     completedDeliveryToken = deliveryToken

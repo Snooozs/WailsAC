@@ -50,6 +50,11 @@ assert.match(clientloaderLua, /TriggerServerEvent\(successEvent, resourceName, d
 assert.match(clientloaderLua, /TriggerServerEvent\(bootstrapEvent, resourceName, deliveryToken\)/);
 assert.match(clientloaderLua, /acknowledgedBootstrapToken ~= deliveryToken/);
 assert.match(clientloaderLua, /bootstrap_timeout/);
+assert.match(clientloaderLua, /local nextLuaIndex = 1/);
+assert.match(clientloaderLua, /for luaIndex = nextLuaIndex, #compiledLua do/);
+assert.match(clientloaderLua, /nextLuaIndex = luaIndex[\s\S]*reportRuntimeFailure\(entry\.fileName\)/);
+assert.match(clientloaderLua, /nextLuaIndex = luaIndex \+ 1/);
+assert.doesNotMatch(clientloaderLua, /Auto Clientloader runtime error/);
 assert.match(clientloaderLua, /if loaded then[\s\S]*deliveryToken == completedDeliveryToken[\s\S]*TriggerServerEvent\(successEvent, resourceName, deliveryToken\)/,
   "a successfully loaded resource must re-acknowledge a lost success packet without re-execution");
 assert.doesNotMatch(clientloaderLua, /GetNumResourceMetadata|DropPlayer|exports\.Wails|\bLPH_[A-Z_]+\b/);
@@ -165,6 +170,9 @@ assert.doesNotMatch(hardIgnoredResourcesBlock, /"es_extended"/,
 assert.match(sharedJs,
   /AUTO_CLIENTLOADER_IGNORED_RESOURCES = new Set\(\[[\s\S]*\.\.\.HARD_IGNORED_RESOURCES[\s\S]*"es_extended"/,
   "only Auto Clientloader must leave es_extended's native client ordering intact");
+assert.match(sharedJs, /function collectExternalClientScriptProviders/);
+assert.match(sharedJs, /!externalClientScriptProviders\.has\(normalizedName\)/,
+  "resources synchronously imported by another client manifest must retain native script ownership");
 assert.match(sharedJs, /`client_script '\$\{CLIENTLOADER_PATH\}'`/);
 assert.doesNotMatch(sharedJs, /function knownCoreClientLoader/);
 assert.doesNotMatch(sharedJs, /function buildKnownCoreAutoClientLoader/);
@@ -214,8 +222,67 @@ assert.match(serverLua,
 assert.match(serverLua,
   /Wait\(WailsSessionSecurityPrivate\.autoClientLoaderBroker\.initialPassMs\)[\s\S]*retrying: %s[\s\S]*deliverAutoClientLoaderResource\([\s\S]*true[\s\S]*Wait\(WailsSessionSecurityPrivate\.autoClientLoaderBroker\.retryPassMs\)[\s\S]*timed out after retry/,
   "missing resources must receive exactly one targeted retry phase before enforcement");
+assert.match(serverLua,
+  /safeReason == 'runtime_error'[\s\S]*runtimeFailurePending = true[\s\S]*state\.retryResources\[targetResource\] = true[\s\S]*return[\s\S]*state\.failed = true/,
+  "runtime errors must enter the bounded retry phase while non-runtime failures remain fatal");
+assert.match(serverLua,
+  /delivery\.runtimeFailurePending == true[\s\S]*state\.retryStarted ~= true[\s\S]*runtimeFailedAt[\s\S]*forceRetry = true/,
+  "a runtime retry must wait for phase two and remain resend-throttled inside that phase");
+assert.doesNotMatch(serverLua, /Auto Clientloader failed for/);
+assert.doesNotMatch(serverLua, /Shared integration is using bounded startup compatibility for incomplete route coverage/);
 assert.doesNotMatch(sharedLua, /GrantPlayerAction/);
 assert.doesNotMatch(sharedJs, /GrantPlayerAction/);
+
+const runtimeRetryResults = runLuaVector(`
+  local handlers = {}
+  local runtimeFailures = 0
+  local successes = 0
+  source = 65535
+  firstRuns = 0
+  secondRuns = 0
+  function IsDuplicityVersion() return false end
+  function GetCurrentResourceName() return 'retry_resource' end
+  function GetInvokingResource() return nil end
+  function RegisterNetEvent() end
+  function AddEventHandler(name, handler) handlers[name] = handler end
+  function CreateThread(handler) requestThread = handler end
+  function Wait() end
+  function GetGameTimer() return 100 end
+  function TriggerServerEvent(name, ...)
+    local args = { ... }
+    if name == '__wails_clientloader:bootstrap' then
+      handlers['__wails_clientloader:bootstrap-ack'](args[1], args[2])
+    elseif name == '__wails_clientloader:failure' and args[2] == 'runtime_error' then
+      runtimeFailures = runtimeFailures + 1
+    elseif name == '__wails_clientloader:success' then
+      successes = successes + 1
+    end
+  end
+  ${clientloaderLua}
+  local function checksum(value)
+    local hash = 5381
+    for index = 1, #value do
+      hash = ((hash * 33) + string.byte(value, index)) % 0xFFFFFFFF
+    end
+    return hash
+  end
+  local firstCode = 'firstRuns = firstRuns + 1'
+  local secondCode = "secondRuns = secondRuns + 1; if secondRuns == 1 then error('dependency pending') end"
+  local files = {
+    { fileName = 'client/first.lua', fileCode = firstCode, checksum = checksum(firstCode) },
+    { fileName = 'client/main.lua', fileCode = secondCode, checksum = checksum(secondCode) },
+  }
+  local deliveryToken = string.rep('a', 32)
+  handlers['__wails_clientloader:payload:retry_resource'](files, deliveryToken)
+  local afterFailureFirstRuns = firstRuns
+  handlers['__wails_clientloader:payload:retry_resource'](files, deliveryToken)
+  return afterFailureFirstRuns, firstRuns, secondRuns, runtimeFailures, successes
+`, 5);
+assert.deepEqual(
+  runtimeRetryResults,
+  [1, 1, 2, 1, 1],
+  "a runtime retry must resume at the failed file without executing successful predecessors twice",
+);
 
 const missingClientloaderStart = serverLua.indexOf(
   "WailsSessionSecurityPrivate.collectMissingAutoClientLoaderResources = function",
@@ -3042,9 +3109,11 @@ try {
   const spawnmanagerPath = path.join(autoLoaderFixtureRoot, "spawnmanager");
   const conditionalPath = path.join(autoLoaderFixtureRoot, "conditional");
   const stateJsPath = path.join(autoLoaderFixtureRoot, "state-js");
+  const externalProviderPath = path.join(autoLoaderFixtureRoot, "esx_lib");
+  const externalConsumerPath = path.join(autoLoaderFixtureRoot, "framework_consumer");
   for (const resourcePath of [
     genericPath, corePath, foreignPath, driftPath, monitorPath, spawnmanagerPath,
-    conditionalPath, stateJsPath,
+    conditionalPath, stateJsPath, externalProviderPath, externalConsumerPath,
   ]) {
     fs.mkdirSync(resourcePath, { recursive: true });
   }
@@ -3126,6 +3195,24 @@ try {
     "clientloader 'client.lua'",
     "",
   ].join("\n");
+  fs.writeFileSync(path.join(externalProviderPath, "imports.lua"), "xLib = xLib or {}\n");
+  fs.writeFileSync(path.join(externalProviderPath, "client.lua"), "xLib.ready = true\n");
+  const externalProviderOriginal = [
+    "fx_version 'cerulean'",
+    "client_scripts {",
+    "    'imports.lua',",
+    "    'client.lua',",
+    "}",
+    "",
+  ].join("\n");
+  fs.writeFileSync(path.join(externalProviderPath, "fxmanifest.lua"), externalProviderOriginal);
+  fs.writeFileSync(path.join(externalConsumerPath, "client.lua"), "assert(xLib and xLib.ready)\n");
+  fs.writeFileSync(path.join(externalConsumerPath, "fxmanifest.lua"), [
+    "fx_version 'cerulean'",
+    "shared_script '@esx_lib/imports.lua'",
+    "client_script 'client.lua'",
+    "",
+  ].join("\n"));
   const stateJsPreviouslyInstalled = [
     "-- Wails shared integration (managed)",
     "wails_shared_integration '3'",
@@ -3251,6 +3338,18 @@ try {
     },
     clientloader: { entries: ["client.lua"] },
   };
+  const externalProviderResource = {
+    name: "esx_lib", path: externalProviderPath, manifest: "fxmanifest.lua",
+    hasLua: true, hasJs: false, ignore: false,
+    scripts: { client: ["imports.lua", "client.lua"], server: [], shared: [] },
+    clientloader: { entries: [] },
+  };
+  const externalConsumerResource = {
+    name: "framework_consumer", path: externalConsumerPath, manifest: "fxmanifest.lua",
+    hasLua: true, hasJs: false, ignore: false,
+    scripts: { client: ["client.lua"], server: [], shared: ["@esx_lib/imports.lua"] },
+    clientloader: { entries: [] },
+  };
   const monitorResource = {
     name: "monitor", path: monitorPath, manifest: "fxmanifest.lua", hasLua: true, hasJs: false, ignore: false,
     scripts: { client: ["client.lua"], server: [], shared: [] },
@@ -3272,6 +3371,43 @@ try {
   const conditionalManifest = fs.readFileSync(path.join(conditionalPath, "fxmanifest.lua"), "utf8");
   assert.doesNotMatch(conditionalManifest, /client_script '@Wails\/stuff\/shared\/shared\.js'/);
   assert.match(conditionalManifest, /server_script '@Wails\/stuff\/shared\/shared\.lua'/);
+
+  const legacyExternalProviderInstall = runInstaller(
+    [externalProviderResource], [], "install", true,
+  );
+  assert.deepEqual(legacyExternalProviderInstall.errors, []);
+  assert.equal(legacyExternalProviderInstall.clientLoader.installed, 1);
+  assert.ok(fs.existsSync(path.join(externalProviderPath, ".wails-clientloader-state.json")));
+  assert.match(fs.readFileSync(path.join(externalProviderPath, "fxmanifest.lua"), "utf8"),
+    /wails_auto_clientloader '1'/,
+    "the fixture must reproduce the previously deferred provider state");
+
+  const externalProviderInstall = runInstaller(
+    [externalProviderResource, externalConsumerResource], [], "install", true,
+  );
+  assert.deepEqual(externalProviderInstall.errors, []);
+  assert.equal(externalProviderInstall.clientLoader.restored, 1,
+    "a previously deferred provider must be restored once an external import identifies it");
+  const externalProviderManifest = fs.readFileSync(
+    path.join(externalProviderPath, "fxmanifest.lua"), "utf8",
+  );
+  assert.match(externalProviderManifest,
+    /client_scripts \{[\s\S]*'imports\.lua',[\s\S]*'client\.lua'/,
+    "an @resource client import provider must keep its native client scripts");
+  assert.match(externalProviderManifest, /client_script '@Wails\/stuff\/shared\/shared\.lua'/,
+    "an external provider must retain shared whitelist instrumentation");
+  assert.doesNotMatch(externalProviderManifest,
+    /wails_auto_clientloader|@Wails\/stuff\/clientloader\/clientloader\.lua/,
+    "an external provider must not be deferred behind Auto Clientloader");
+  assert.ok(!fs.existsSync(path.join(externalProviderPath, ".wails-clientloader-state.json")),
+    "the obsolete provider loader state must be removed after restoration");
+  const externalConsumerManifest = fs.readFileSync(
+    path.join(externalConsumerPath, "fxmanifest.lua"), "utf8",
+  );
+  assert.match(externalConsumerManifest, /shared_script '@esx_lib\/imports\.lua'/,
+    "the synchronous external import must remain intact");
+  assert.match(externalConsumerManifest, /wails_auto_clientloader '1'/,
+    "ordinary consumers may still use Auto Clientloader for their own local files");
 
   const stateJsRestore = runInstaller([stateJsResource], [], "install", true);
   assert.deepEqual(stateJsRestore.errors, []);

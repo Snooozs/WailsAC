@@ -5348,9 +5348,6 @@ WailsSessionSecurityPrivate.runSharedInstaller = function(mode, forceRestart)
             WailsSessionSecurityPrivate.sharedInstallerForceRestartPending = false
             WailsSessionSecurityPrivate.sharedInstallerMutationPending = false
             WailsSessionSecurityPrivate.sharedInstallerRetryAfter = nil
-            if WailsSessionSecurityPrivate.sharedInstallerAdmissionState == 'compatibility_ready' then
-                logWarn('Shared integration is using bounded startup compatibility for incomplete route coverage.')
-            end
         end
     end
     return #errors == 0, data
@@ -9752,13 +9749,23 @@ WailsSessionSecurityPrivate.trackAutoClientLoaderPlayer = function(targetId)
         ))
         for _, targetResource in ipairs(missing) do
             state.retryResources[targetResource] = true
+            local delivery = state.delivered[targetResource]
+            if delivery then
+                delivery.runtimeFailurePending = false
+                delivery.bootstrapStarted = false
+                delivery.retrySent = false
+                delivery.lastSentAt = nil
+            end
             local delivered, deliveryError = WailsSessionSecurityPrivate.deliverAutoClientLoaderResource(
                 targetId,
                 state,
                 targetResource,
                 true
             )
-            if not delivered and deliveryError ~= 'session_not_ready' then
+            if not delivered and deliveryError == 'session_not_ready' and delivery then
+                delivery.runtimeFailurePending = true
+                delivery.runtimeFailedAt = GetGameTimer()
+            elseif not delivered and deliveryError ~= 'session_not_ready' then
                 logPlayerDev(targetId, ('auto clientloader retry could not deliver %s: %s'):format(
                     targetResource,
                     tostring(deliveryError)
@@ -9801,12 +9808,31 @@ AddEventHandler(WailsSessionSecurityPrivate.autoClientLoaderBroker.requestEvent,
     if not state or state.failed or state.finished or state.completed[targetResource] then return end
     state.expected[targetResource] = true
     if state.retryStarted == true then state.retryResources[targetResource] = true end
+    local forceRetry = false
+    local delivery = state.delivered[targetResource]
+    if delivery and delivery.runtimeFailurePending == true then
+        if state.retryStarted ~= true
+            or WailsSessionSecurityPrivate.timerElapsed(GetGameTimer(), delivery.runtimeFailedAt)
+                < WailsSessionSecurityPrivate.autoClientLoaderBroker.resendMs
+        then
+            return
+        end
+        delivery.runtimeFailurePending = false
+        delivery.bootstrapStarted = false
+        delivery.retrySent = false
+        delivery.lastSentAt = nil
+        forceRetry = true
+    end
     local delivered, deliveryError = WailsSessionSecurityPrivate.deliverAutoClientLoaderResource(
         targetId,
         state,
         targetResource,
-        false
+        forceRetry
     )
+    if not delivered and deliveryError == 'session_not_ready' and forceRetry and delivery then
+        delivery.runtimeFailurePending = true
+        delivery.runtimeFailedAt = GetGameTimer()
+    end
     if not delivered and deliveryError ~= 'session_not_ready' then
         state.failed = true
         print(('[Wails] Auto Clientloader could not prepare %s: %s.'):format(
@@ -9874,14 +9900,18 @@ AddEventHandler(WailsSessionSecurityPrivate.autoClientLoaderBroker.failureEvent,
     then
         return
     end
-    state.failed = true
     local safeReason = type(reason) == 'string' and reason:sub(1, 64) or 'invalid_failure'
-    local safeFile = type(fileName) == 'string' and fileName:sub(1, 160) or '?'
-    print(('[Wails] Auto Clientloader failed for %s while loading %s: %s.'):format(
-        targetResource,
-        safeFile,
-        safeReason
-    ))
+    local delivery = state.delivered[targetResource]
+    if safeReason == 'runtime_error' and delivery and delivery.bootstrapStarted == true then
+        WailsSessionSecurityPrivate.completeAutoClientLoaderBootstrap(targetId, targetResource, true)
+        delivery.bootstrapStarted = false
+        delivery.runtimeFailurePending = true
+        delivery.runtimeFailedAt = GetGameTimer()
+        delivery.runtimeFailureCount = (tonumber(delivery.runtimeFailureCount) or 0) + 1
+        state.retryResources[targetResource] = true
+        return
+    end
+    state.failed = true
     WailsSessionSecurityPrivate.completeAutoClientLoaderBootstrap(targetId, targetResource, true)
     DropPlayer(targetId, '[WailsAC]\nAuto Clientloader could not initialize this server.\nPlease reconnect.')
 end)
