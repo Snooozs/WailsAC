@@ -1117,8 +1117,8 @@ assert.match(policyValidationBlock, /detectionConfig = snapshot\.configuration/)
 assert.match(policyValidationBlock, /Wails\.RuntimeSettings = snapshot\.runtimeSettings/);
 assert.match(
   policyValidationBlock,
-  /local effectiveGameplayProofEnabled = false[\s\S]*gameplayProofEnabled = effectiveGameplayProofEnabled/,
-  "evidence must remain hard-disabled even if a signed Panel policy requests it",
+  /local effectiveGameplayProofEnabled = snapshot\.gameplayProofEnabled == true[\s\S]*gameplayProofEnabled = effectiveGameplayProofEnabled/,
+  "only the authenticated Panel policy may enable or disable gameplay evidence",
 );
 assert.match(
   policyValidationBlock,
@@ -9382,7 +9382,7 @@ const policyVector = `
   assert(WailsSessionSecurityPrivate.controlPlanePolicyRevision == 2)
   assert(detectionConfig.Speed == true and detectionConfig.Initial == nil)
   assert(Wails.RuntimeSettings.label == "revision-2")
-  assert(gameplayProofEnabled == false)
+  assert(gameplayProofEnabled == true)
   assert(WailsSessionSecurityPrivate.detectionConfigRevision == 11)
   assert(WailsSessionSecurityPrivate.gameplayProofRevision == 21)
   assert(#history == 1 and broadcasts == 1)
@@ -9398,7 +9398,7 @@ const policyVector = `
   assert(WailsSessionSecurityPrivate.controlPlanePolicyRevision == 2)
   assert(detectionConfig.Speed == true and detectionConfig.Stale == nil)
   assert(Wails.RuntimeSettings.label == "revision-2")
-  assert(gameplayProofEnabled == false)
+  assert(gameplayProofEnabled == true)
   assert(#history == 1 and broadcasts == 1)
 
   local duplicateRevision2 = {
@@ -9412,7 +9412,7 @@ const policyVector = `
   assert(WailsSessionSecurityPrivate.controlPlanePolicyRevision == 2)
   assert(detectionConfig.Speed == true and detectionConfig.Collision == nil)
   assert(Wails.RuntimeSettings.label == "revision-2")
-  assert(gameplayProofEnabled == false)
+  assert(gameplayProofEnabled == true)
   assert(#history == 1 and broadcasts == 1)
 
   -- A request starts at revision 2. Before its ACK arrives, a valid push advances the local
@@ -9434,7 +9434,7 @@ const policyVector = `
   assert(WailsSessionSecurityPrivate.controlPlanePolicyRevision == 3)
   assert(detectionConfig.Concurrent == true and detectionConfig.Speed == nil)
   assert(Wails.RuntimeSettings.label == "revision-3-push")
-  assert(gameplayProofEnabled == false)
+  assert(gameplayProofEnabled == true)
   assert(#resyncs == resyncsBeforeOvertakenAck)
   assert(#history == historyBeforeOvertakenAck)
   assert(broadcasts == broadcastsBeforeOvertakenAck)

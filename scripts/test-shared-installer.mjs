@@ -41,7 +41,9 @@ luaparse.parse(sharedLua, { luaVersion: "5.3" });
 luaparse.parse(clientloaderLua, { luaVersion: "5.3" });
 assert.match(clientloaderLua, /if IsDuplicityVersion\(\) then return end/);
 assert.match(clientloaderLua, /local requestEvent = '__wails_clientloader:request'/);
-assert.match(clientloaderLua, /local timeoutMs = 125000/,
+assert.match(clientloaderLua, /local payloadChunkEvent = '__wails_clientloader:payload-chunk:' \.\. resourceName/);
+assert.match(clientloaderLua, /local retryChunkBytes = 64 \* 1024/);
+assert.match(clientloaderLua, /local timeoutMs = 155000/,
   "the client bootstrap must outlive the server's initial and targeted retry passes");
 assert.match(clientloaderLua, /TriggerServerEvent\(requestEvent, resourceName\)/);
 assert.match(clientloaderLua, /TriggerServerEvent\(successEvent, resourceName, deliveryToken\)/);
@@ -190,8 +192,18 @@ assert.match(serverLua, /WailsSessionSecurityPrivate\.prepareAutoClientLoaderPay
 assert.match(serverLua, /WailsSessionSecurityPrivate\.isAutoClientLoaderSessionReady = function/);
 assert.match(serverLua, /AddEventHandler\('playerJoining',[\s\S]*trackAutoClientLoaderPlayer/);
 assert.match(serverLua, /initialPassMs = 60000/);
-assert.match(serverLua, /retryPassMs = 60000/);
+assert.match(serverLua, /retryPassMs = 90000/);
 assert.match(serverLua, /collectMissingAutoClientLoaderResources/);
+assert.match(serverLua, /WailsSessionSecurityPrivate\.finishAutoClientLoaderPlayer = function/);
+assert.match(serverLua, /state\.finished = true[\s\S]*state\.delivered = \{\}[\s\S]*state\.retryResources = \{\}/,
+  "a fully verified player must stop all further clientloader delivery and retry work");
+assert.match(serverLua, /state\.failed == true or state\.finished == true[\s\S]*return false, 'invalid_delivery_state'/,
+  "the broker must reject any delivery after a player's clientloader session has finished");
+assert.match(serverLua, /retryChunkBytes = 64 \* 1024/);
+assert.match(serverLua, /deliverAutoClientLoaderChunkedRetry = function/);
+assert.match(serverLua,
+  /forceRetry == true[\s\S]*prepared\.bytes >= WailsSessionSecurityPrivate\.autoClientLoaderBroker\.latentThreshold[\s\S]*deliverAutoClientLoaderChunkedRetry/,
+  "only a large payload in the targeted second pass may switch to reliable chunks");
 assert.match(serverLua,
   /Wait\(WailsSessionSecurityPrivate\.autoClientLoaderBroker\.initialPassMs\)[\s\S]*retrying: %s[\s\S]*deliverAutoClientLoaderResource\([\s\S]*true[\s\S]*Wait\(WailsSessionSecurityPrivate\.autoClientLoaderBroker\.retryPassMs\)[\s\S]*timed out after retry/,
   "missing resources must receive exactly one targeted retry phase before enforcement");
@@ -224,6 +236,35 @@ assert.deepEqual(
   missingClientloaderResults,
   ["alpha,gamma", "gamma", 0],
   "the second pass must contain only resources which remain incomplete after the first pass",
+);
+
+const finishedClientloaderResults = runLuaVector(`
+  WailsSessionSecurityPrivate = {
+    autoClientLoaderBroker = { players = {} },
+  }
+  local finishLogs = 0
+  function logPlayerDev() finishLogs = finishLogs + 1 end
+  ${serverLua.slice(missingClientloaderStart, missingClientloaderEnd)}
+  local state = {
+    expected = { alpha = true, beta = true },
+    completed = { alpha = true, beta = true },
+    delivered = { alpha = { token = 'stale' } },
+    retryResources = { beta = true },
+    failed = false,
+    finished = false,
+  }
+  WailsSessionSecurityPrivate.autoClientLoaderBroker.players[7] = state
+  local firstFinish = WailsSessionSecurityPrivate.finishAutoClientLoaderPlayer(7, state)
+  local secondFinish = WailsSessionSecurityPrivate.finishAutoClientLoaderPlayer(7, state)
+  return firstFinish and 1 or 0, secondFinish and 1 or 0, state.finished and 1 or 0,
+    next(state.delivered) == nil and 1 or 0,
+    next(state.retryResources) == nil and 1 or 0,
+    finishLogs
+`, 6);
+assert.deepEqual(
+  finishedClientloaderResults,
+  [1, 0, 1, 1, 1, 1],
+  "successful verification must finish exactly once and discard all background delivery state",
 );
 
 const mysqlWorkerHelperStart = sharedJs.indexOf("function trustedMysqlProviderReference");
@@ -414,6 +455,66 @@ assert.deepEqual(
   clientloaderRuntimeResults,
   [1, 1, 2, 0, 1],
   "the tiny client bootstrap must execute once and safely re-acknowledge a retried delivery",
+);
+
+const clientloaderChunkRetryResults = runLuaVector(`
+  local handlers, threads = {}, {}
+  local timer, bootstraps, successes, failures = 0, 0, 0, 0
+  local function payloadHash(value)
+    local hash = 5381
+    for index = 1, #value do
+      hash = ((hash * 33) + string.byte(value, index)) % 0xFFFFFFFF
+    end
+    return hash
+  end
+  local firstCode = "clientloaderChunkOrder = (clientloaderChunkOrder or '') .. 'A'\\n--"
+    .. string.rep('x', 65534)
+  local secondCode = "clientloaderChunkOrder = (clientloaderChunkOrder or '') .. 'B'\\n"
+  local firstPart = firstCode:sub(1, 65536)
+  local secondPart = firstCode:sub(65537)
+  local token = 'fedcba9876543210fedcba9876543210'
+  function IsDuplicityVersion() return false end
+  function GetCurrentResourceName() return 'chunked' end
+  function GetInvokingResource() return nil end
+  function GetGameTimer() return timer end
+  function Wait(milliseconds) timer = timer + milliseconds end
+  function RegisterNetEvent(_) end
+  function AddEventHandler(name, callback) handlers[name] = callback end
+  function CreateThread(callback) threads[#threads + 1] = callback end
+  function print(_) end
+  source = 0
+  function TriggerServerEvent(name, first, second)
+    if name == '__wails_clientloader:bootstrap' then
+      bootstraps = bootstraps + 1
+      source = 65535
+      handlers['__wails_clientloader:bootstrap-ack'](first, second)
+      source = 0
+    elseif name == '__wails_clientloader:success' then
+      successes = successes + 1
+    elseif name == '__wails_clientloader:failure' then
+      failures = failures + 1
+    end
+  end
+  ${clientloaderLua}
+  local chunkHandler = handlers['__wails_clientloader:payload-chunk:chunked']
+  source = 65535
+  chunkHandler(token, 2, 1, 'client/first.lua', payloadHash(firstCode), 2, 2,
+    secondPart, payloadHash(secondPart))
+  chunkHandler(token, 2, 1, 'client/first.lua', payloadHash(firstCode), 2, 2,
+    secondPart, payloadHash(secondPart))
+  chunkHandler(token, 2, 2, 'client/second.lua', payloadHash(secondCode), 1, 1,
+    secondCode, payloadHash(secondCode))
+  chunkHandler(token, 2, 2, 'client/second.lua', payloadHash(secondCode), 1, 1,
+    secondCode, payloadHash(secondCode))
+  chunkHandler(token, 2, 1, 'client/first.lua', payloadHash(firstCode), 1, 2,
+    firstPart, payloadHash(firstPart))
+  source = 0
+  return bootstraps, successes, failures, clientloaderChunkOrder or '?'
+`, 4);
+assert.deepEqual(
+  clientloaderChunkRetryResults,
+  [1, 1, 0, "AB"],
+  "the second pass must accept checked out-of-order/duplicate chunks and execute each file once in manifest order",
 );
 
 const autoBootstrapStart = serverLua.indexOf(
