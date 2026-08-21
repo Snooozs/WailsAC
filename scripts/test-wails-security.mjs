@@ -7863,13 +7863,13 @@ assert.match(
 );
 const vehicleBlacklistHandler = blockBetween(
   entityCreatingHandler,
-  "if enabled('VehicleBlacklist') and vehicleBlacklisted then",
+  "local isPlayerOrScriptVehicle = populationType == 6 or populationType == 7",
   "if enabled('VehicleWhitelist') and not vehicleAllowed then",
 );
 assert.match(
   entityCreatingHandler,
-  /local vehicleBlacklisted, blacklistedVehicle = policyHashContains\('BlackListedVehicles', model\)[\s\S]*if enabled\('VehicleBlacklist'\) and vehicleBlacklisted then/,
-  "the observed vehicle model must be checked against the authenticated Panel blacklist",
+  /local vehicleBlacklisted, blacklistedVehicle = policyHashContains\('BlackListedVehicles', model\)[\s\S]*local isPlayerOrScriptVehicle = populationType == 6 or populationType == 7[\s\S]*if enabled\('VehicleBlacklist'\) and vehicleBlacklisted and isPlayerOrScriptVehicle then/,
+  "the authenticated Panel blacklist must enforce only explicitly player/script-created population types",
 );
 assert.match(
   vehicleBlacklistHandler,
@@ -7883,16 +7883,18 @@ assert.doesNotMatch(
 );
 
 function vehicleBlacklistDecision({
-  currentOwner, firstOwner, trustedInstalledIntent, intendedModel, model, blacklisted,
+  currentOwner, firstOwner, populationType, trustedInstalledIntent, intendedModel, model, blacklisted,
 }) {
   if (currentOwner == null || firstOwner !== currentOwner) return { blocked: true, banned: false };
   if (!blacklisted) return { blocked: false, banned: false };
+  if (populationType < 1 || populationType > 7) return { blocked: true, banned: false };
+  if (populationType <= 5) return { blocked: false, banned: false };
   const exactInstalledIntent = trustedInstalledIntent === true && intendedModel === model;
   return { blocked: true, banned: !exactInstalledIntent };
 }
 assert.deepEqual(
   vehicleBlacklistDecision({
-    currentOwner: 7, firstOwner: 7, trustedInstalledIntent: true,
+    currentOwner: 7, firstOwner: 7, populationType: 7, trustedInstalledIntent: true,
     intendedModel: 111, model: 111, blacklisted: true,
   }),
   { blocked: true, banned: false },
@@ -7900,7 +7902,7 @@ assert.deepEqual(
 );
 assert.deepEqual(
   vehicleBlacklistDecision({
-    currentOwner: 7, firstOwner: 7, trustedInstalledIntent: false,
+    currentOwner: 7, firstOwner: 7, populationType: 7, trustedInstalledIntent: false,
     intendedModel: 111, model: 111, blacklisted: true,
   }),
   { blocked: true, banned: true },
@@ -7908,7 +7910,7 @@ assert.deepEqual(
 );
 assert.deepEqual(
   vehicleBlacklistDecision({
-    currentOwner: 7, firstOwner: 7, trustedInstalledIntent: true,
+    currentOwner: 7, firstOwner: 7, populationType: 6, trustedInstalledIntent: true,
     intendedModel: 222, model: 111, blacklisted: true,
   }),
   { blocked: true, banned: true },
@@ -7916,7 +7918,7 @@ assert.deepEqual(
 );
 assert.deepEqual(
   vehicleBlacklistDecision({
-    currentOwner: 7, firstOwner: 8, trustedInstalledIntent: false,
+    currentOwner: 7, firstOwner: 8, populationType: 7, trustedInstalledIntent: false,
     intendedModel: 111, model: 111, blacklisted: true,
   }),
   { blocked: true, banned: false },
@@ -7924,11 +7926,39 @@ assert.deepEqual(
 );
 assert.deepEqual(
   vehicleBlacklistDecision({
-    currentOwner: 7, firstOwner: 7, trustedInstalledIntent: false,
+    currentOwner: 7, firstOwner: 7, populationType: 7, trustedInstalledIntent: false,
     intendedModel: 111, model: 333, blacklisted: false,
   }),
   { blocked: false, banned: false },
   "a vehicle absent from the Panel blacklist must not enter the VehicleBlacklist enforcement path",
+);
+for (let populationType = 1; populationType <= 5; populationType += 1) {
+  assert.deepEqual(
+    vehicleBlacklistDecision({
+      currentOwner: 7, firstOwner: 7, populationType, trustedInstalledIntent: false,
+      intendedModel: null, model: 111, blacklisted: true,
+    }),
+    { blocked: false, banned: false },
+    `NPC population type ${populationType} must never punish its assigned network owner`,
+  );
+}
+for (const populationType of [6, 7]) {
+  assert.deepEqual(
+    vehicleBlacklistDecision({
+      currentOwner: 7, firstOwner: 7, populationType, trustedInstalledIntent: false,
+      intendedModel: null, model: 111, blacklisted: true,
+    }),
+    { blocked: true, banned: true },
+    `unattributed blacklisted player/script population type ${populationType} must retain cancellation and ban`,
+  );
+}
+assert.deepEqual(
+  vehicleBlacklistDecision({
+    currentOwner: 7, firstOwner: 7, populationType: 0, trustedInstalledIntent: false,
+    intendedModel: null, model: 111, blacklisted: true,
+  }),
+  { blocked: true, banned: false },
+  "an unknown population type must remain cancellation-only instead of creating a player ban",
 );
 const antiThrowOccupantGuard = blockBetween(
   server,

@@ -13744,7 +13744,12 @@ LPH_NO_VIRTUALIZE(function()
             end
             local vehicleBlacklisted, blacklistedVehicle = policyHashContains('BlackListedVehicles', model)
             local vehicleAllowed = policyHashContains('WhiteListedVehicles', model)
-            if enabled('VehicleBlacklist') and vehicleBlacklisted then
+            -- A population vehicle can be network-owned by a nearby player without that player
+            -- having created it. Network ownership alone is therefore not ban attribution.
+            -- Only population types 6/7 enter the player/script-created blacklist path; ambient
+            -- types 1-5 remain untouched by VehicleBlacklist even when their model is listed.
+            local isPlayerOrScriptVehicle = populationType == 6 or populationType == 7
+            if enabled('VehicleBlacklist') and vehicleBlacklisted and isPlayerOrScriptVehicle then
                 CancelEvent()
                 if hasInstalledEntityIntent then return end
                 return ban(sender, 'VehicleBlacklist', 'Blacklisted vehicle: ' .. tostring(blacklistedVehicle))
