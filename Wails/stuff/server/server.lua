@@ -13681,12 +13681,13 @@ LPH_NO_VIRTUALIZE(function()
         if not entityFamilyEnabled(entityType) then return end
         local populationType = GetEntityPopulationType(entity)
         local isPed = entityType == 1
-        -- OneSync can briefly assign an ambient ped to a nearby player or expose an incomplete
+        local isVehicle = entityType == 2
+        -- OneSync can briefly assign ambient population to a nearby player or expose an incomplete
         -- population value while entityCreating is running. When Wails' authenticated policy
         -- leaves NPC population enabled, population types 1-5 are gameplay population and must
-        -- never enter owner attribution or any Ped detection. Unknown/out-of-range ped state is
-        -- likewise inconclusive and therefore left untouched.
-        if isPed then
+        -- never enter owner attribution or any Ped/Vehicle detection. Unknown/out-of-range state
+        -- for either family is likewise inconclusive and therefore left untouched.
+        if isPed or isVehicle then
             if type(populationType) ~= 'number' or populationType < 1 or populationType > 7 then return end
             if populationType <= 5
                 and WailsSessionSecurityPrivate.legacyDetectionPolicy.DisableNPCPopulation ~= true
@@ -13696,20 +13697,15 @@ LPH_NO_VIRTUALIZE(function()
         end
         local firstOwner = NetworkGetFirstEntityOwner(entity)
         if firstOwner ~= sender then
-            if isPed then return end
+            if isPed or isVehicle then return end
             CancelEvent()
             return
         end
 
-        local isVehicle = entityType == 2
         local isPlayerOrScriptVehicle = isVehicle and (populationType == 6 or populationType == 7)
         local isAmbientAi = (((isVehicle and populationType ~= 4) or isPed)
             and populationType ~= 6 and populationType ~= 7)
         local isNonNeededEntity = (isVehicle or isPed) and populationType == 5
-        if entityType == 2 and populationType == 0 then
-            CancelEvent()
-            return
-        end
         -- Preserve WaveShield's ambient-population boundary exactly. Type 5 entities remain in
         -- scope for the dedicated AI checks below; ordinary ambient peds/vehicles never enter the
         -- player-spawn blacklist, whitelist, limiter or attribution paths.

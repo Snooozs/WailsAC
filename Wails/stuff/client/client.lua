@@ -13980,8 +13980,13 @@ LPH_NO_VIRTUALIZE(function()
                                     )
                                 end
                                 local owner = native('NetworkGetEntityOwner', -1, vehicle)
+                                local populationType = 0
+                                if enabled('AntiAttachVehicles') or enabled('AntiSpawnIsolatedVehicles') then
+                                    populationType = native('GetEntityPopulationType', 0, vehicle)
+                                end
+                                local isPlayerOrScriptVehicle = populationType == 6 or populationType == 7
                                 local previouslyOwned = native('IsVehiclePreviouslyOwnedByPlayer', true, vehicle)
-                                if owner == playerId and not previouslyOwned then
+                                if isPlayerOrScriptVehicle and owner == playerId and not previouslyOwned then
                                     if enabled('AntiAttachVehicles') then
                                         state.ownedVehicles[vehicle] = detectionNow
                                     end
@@ -13991,7 +13996,6 @@ LPH_NO_VIRTUALIZE(function()
                                 if enabled('AntiSpawnIsolatedVehicles') and firstObservedVehicle
                                     and owner == playerId
                                 then
-                                    local populationType = native('GetEntityPopulationType', 0, vehicle)
                                     local script = native('GetEntityScript', nil, vehicle)
                                     if (populationType == 6 or populationType == 7)
                                         and Trusted.type(script) == 'string' and script ~= '' and script ~= 'startup'
@@ -14072,10 +14076,13 @@ LPH_NO_VIRTUALIZE(function()
 
                     if enabled('AntiSpawnIsolatedVehicles') and inVehicle then
                         local currentVehicle = native('GetVehiclePedIsIn', 0, ped, false)
+                        local populationType = currentVehicle ~= 0
+                            and native('GetEntityPopulationType', 0, currentVehicle) or 0
                         local firstObservedVehicle = currentVehicle ~= 0
                             and state.vehiclePoolBaselineReady
                             and state.knownVehicles[currentVehicle] ~= true
                         if firstObservedVehicle
+                            and (populationType == 6 or populationType == 7)
                             and native('GetPedInVehicleSeat', 0, currentVehicle, -1) == ped
                         then
                             local script = native('GetEntityScript', nil, currentVehicle)

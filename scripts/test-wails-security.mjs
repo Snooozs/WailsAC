@@ -7867,33 +7867,31 @@ const entityCreatingHandler = blockBetween(
 );
 const entityFamilyGate = entityCreatingHandler.indexOf("if not entityFamilyEnabled(entityType) then return end");
 const populationRead = entityCreatingHandler.indexOf("local populationType = GetEntityPopulationType(entity)");
-const ambientPedBypass = entityCreatingHandler.indexOf("if populationType <= 5");
+const ambientPopulationBypass = entityCreatingHandler.indexOf("if populationType <= 5");
 const firstOwnerCancellation = entityCreatingHandler.indexOf("if firstOwner ~= sender then");
-const populationZeroCancellation = entityCreatingHandler.indexOf("if entityType == 2 and populationType == 0 then");
 const modelZeroCancellation = entityCreatingHandler.indexOf("if model == 0 and entityType ~= 0 then");
 assert.ok(
   entityFamilyGate !== -1
     && entityFamilyGate < populationRead
-    && populationRead < ambientPedBypass
-    && ambientPedBypass < firstOwnerCancellation
-    && firstOwnerCancellation < populationZeroCancellation
-    && populationZeroCancellation < modelZeroCancellation,
-  "ambient ped classification must happen before owner/entity cancellation while other families retain sanitizers",
+    && populationRead < ambientPopulationBypass
+    && ambientPopulationBypass < firstOwnerCancellation
+    && firstOwnerCancellation < modelZeroCancellation,
+  "ambient Ped/Vehicle classification must happen before owner/entity cancellation",
 );
 assert.match(
   entityCreatingHandler,
-  /if isPed then[\s\S]*populationType < 1 or populationType > 7 then return end[\s\S]*populationType <= 5[\s\S]*DisableNPCPopulation ~= true[\s\S]*return/,
-  "NPC population types 1-5 must bypass every server Ped detection while suppression is disabled",
+  /if isPed or isVehicle then[\s\S]*populationType < 1 or populationType > 7 then return end[\s\S]*populationType <= 5[\s\S]*DisableNPCPopulation ~= true[\s\S]*return/,
+  "NPC population types 1-5 must bypass every server Ped/Vehicle detection while suppression is disabled",
 );
 assert.match(
   entityCreatingHandler,
-  /if firstOwner ~= sender then\s*if isPed then return end\s*CancelEvent\(\)/,
-  "ambiguous ped ownership must never cancel a ped entity",
+  /if firstOwner ~= sender then\s*if isPed or isVehicle then return end\s*CancelEvent\(\)/,
+  "ambiguous Ped/Vehicle ownership must never cancel an entity",
 );
 assert.doesNotMatch(
   entityCreatingHandler,
-  /\(entityType == 1 or entityType == 2\) and populationType == 0 then\s*CancelEvent\(\)/,
-  "unknown ped population must no longer share the vehicle cancellation path",
+  /entityType == 2 and populationType == 0 then\s*CancelEvent\(\)/,
+  "unknown vehicle population must remain untouched instead of being cancelled",
 );
 
 function pedPopulationDecision({ populationType, disableNpcPopulation, currentOwner, firstOwner }) {
@@ -7931,6 +7929,47 @@ assert.equal(
   "untouched",
   "a ped with ambiguous owner attribution must not be cancelled or enforced",
 );
+
+function vehiclePopulationDecision({ populationType, disableNpcPopulation, currentOwner, firstOwner }) {
+  if (currentOwner == null) return "untouched";
+  if (!Number.isInteger(populationType) || populationType < 1 || populationType > 7) return "untouched";
+  if (populationType <= 5 && !disableNpcPopulation) return "untouched";
+  if (firstOwner !== currentOwner) return "untouched";
+  if (populationType <= 4) return "ambient";
+  if (disableNpcPopulation && populationType === 5) return "suppression_path";
+  return "player_or_script_detection_path";
+}
+for (let populationType = 1; populationType <= 5; populationType += 1) {
+  assert.equal(
+    vehiclePopulationDecision({ populationType, disableNpcPopulation: false, currentOwner: 7, firstOwner: 7 }),
+    "untouched",
+    `NPC vehicle population type ${populationType} must bypass all enforcement while Panel suppression is false`,
+  );
+}
+for (const populationType of [0, -1, 8]) {
+  assert.equal(
+    vehiclePopulationDecision({ populationType, disableNpcPopulation: false, currentOwner: 7, firstOwner: 7 }),
+    "untouched",
+    `inconclusive vehicle population type ${populationType} must remain untouched`,
+  );
+}
+for (const populationType of [6, 7]) {
+  assert.equal(
+    vehiclePopulationDecision({ populationType, disableNpcPopulation: false, currentOwner: 7, firstOwner: 7 }),
+    "player_or_script_detection_path",
+    `player/script vehicle population type ${populationType} must retain existing detections`,
+  );
+}
+assert.equal(
+  vehiclePopulationDecision({ populationType: 7, disableNpcPopulation: false, currentOwner: 7, firstOwner: 8 }),
+  "untouched",
+  "a vehicle with ambiguous owner attribution must not be cancelled or enforced",
+);
+assert.equal(
+  vehiclePopulationDecision({ populationType: 5, disableNpcPopulation: true, currentOwner: 7, firstOwner: 7 }),
+  "suppression_path",
+  "the existing NPC vehicle suppression path must remain active when the Panel switch is true",
+);
 assert.match(
   entityCreatingHandler,
   /local hasEntityActionGrant = WailsSessionSecurityPrivate\.hasActionGrant\(sender, 'entity'\)[\s\S]*local hasInstalledEntityIntent =[\s\S]*consumeInstalledEntityIntent\(sender, entityType, model\)[\s\S]*local hasEntityProvenance = hasEntityActionGrant or hasInstalledEntityIntent/,
@@ -7958,11 +7997,15 @@ assert.doesNotMatch(
 );
 
 function vehicleBlacklistDecision({
-  currentOwner, firstOwner, populationType, trustedInstalledIntent, intendedModel, model, blacklisted,
+  currentOwner, firstOwner, populationType, disableNpcPopulation = false,
+  trustedInstalledIntent, intendedModel, model, blacklisted,
 }) {
-  if (currentOwner == null || firstOwner !== currentOwner) return { blocked: true, banned: false };
+  if (currentOwner == null || firstOwner !== currentOwner) return { blocked: false, banned: false };
+  if (!Number.isInteger(populationType) || populationType < 1 || populationType > 7) {
+    return { blocked: false, banned: false };
+  }
+  if (populationType <= 5 && !disableNpcPopulation) return { blocked: false, banned: false };
   if (!blacklisted) return { blocked: false, banned: false };
-  if (populationType < 1 || populationType > 7) return { blocked: true, banned: false };
   if (populationType <= 5) return { blocked: false, banned: false };
   const exactInstalledIntent = trustedInstalledIntent === true && intendedModel === model;
   return { blocked: true, banned: !exactInstalledIntent };
@@ -7996,8 +8039,8 @@ assert.deepEqual(
     currentOwner: 7, firstOwner: 8, populationType: 7, trustedInstalledIntent: false,
     intendedModel: 111, model: 111, blacklisted: true,
   }),
-  { blocked: true, banned: false },
-  "owner migration ambiguity must remain cancellation-only",
+  { blocked: false, banned: false },
+  "owner migration ambiguity must remain completely untouched",
 );
 assert.deepEqual(
   vehicleBlacklistDecision({
@@ -8032,8 +8075,8 @@ assert.deepEqual(
     currentOwner: 7, firstOwner: 7, populationType: 0, trustedInstalledIntent: false,
     intendedModel: null, model: 111, blacklisted: true,
   }),
-  { blocked: true, banned: false },
-  "an unknown population type must remain cancellation-only instead of creating a player ban",
+  { blocked: false, banned: false },
+  "an unknown population type must remain untouched instead of being cancelled or banned",
 );
 const vehicleLimiterHandler = blockBetween(
   entityCreatingHandler,
@@ -8351,6 +8394,55 @@ const isolatedVehicleProtection = blockBetween(
   "if enabled('AntiSpawnIsolatedVehicles') and firstObservedVehicle",
   "if enabled('AntiVoiceExploits') then",
 );
+const clientVehiclePopulationBoundary = blockBetween(
+  client,
+  "local owner = native('NetworkGetEntityOwner', -1, vehicle)",
+  "if enabled('AntiVoiceExploits') then",
+);
+assert.match(
+  clientVehiclePopulationBoundary,
+  /if enabled\('AntiAttachVehicles'\) or enabled\('AntiSpawnIsolatedVehicles'\) then\s*populationType = native\('GetEntityPopulationType', 0, vehicle\)[\s\S]*local isPlayerOrScriptVehicle = populationType == 6 or populationType == 7/,
+  "client vehicle cleanup must classify population before tracking an owned vehicle",
+);
+assert.match(
+  clientVehiclePopulationBoundary,
+  /if isPlayerOrScriptVehicle and owner == playerId and not previouslyOwned then[\s\S]*state\.ownedVehicles\[vehicle\] = detectionNow/,
+  "AntiAttachVehicles must only track explicitly player/script-created vehicles",
+);
+assert.match(
+  isolatedVehicleProtection,
+  /\(populationType == 6 or populationType == 7\)[\s\S]*report\('AntiSpawnIsolatedVehicles'/,
+  "AntiSpawnIsolatedVehicles must retain its existing player/script population boundary",
+);
+const isolatedDriverVehicleProtection = blockBetween(
+  client,
+  "if enabled('AntiSpawnIsolatedVehicles') and inVehicle then",
+  "if enabled('AntiVoiceExploits') then",
+);
+assert.match(
+  isolatedDriverVehicleProtection,
+  /GetEntityPopulationType', 0, currentVehicle[\s\S]*firstObservedVehicle[\s\S]*\(populationType == 6 or populationType == 7\)[\s\S]*deleteVehicle\(currentVehicle\)/,
+  "the driver cleanup path must also leave NPC and ambiguous vehicle population untouched",
+);
+
+function antiAttachTracksVehicle({ populationType, owner, playerId, previouslyOwned }) {
+  const playerOrScriptVehicle = populationType === 6 || populationType === 7;
+  return playerOrScriptVehicle && owner === playerId && !previouslyOwned;
+}
+for (const populationType of [0, 1, 2, 3, 4, 5, 8]) {
+  assert.equal(
+    antiAttachTracksVehicle({ populationType, owner: 12, playerId: 12, previouslyOwned: false }),
+    false,
+    `AntiAttachVehicles must not track ambiguous/NPC population type ${populationType}`,
+  );
+}
+for (const populationType of [6, 7]) {
+  assert.equal(
+    antiAttachTracksVehicle({ populationType, owner: 12, playerId: 12, previouslyOwned: false }),
+    true,
+    `AntiAttachVehicles must retain attributed player/script population type ${populationType}`,
+  );
+}
 assert.match(isolatedVehicleProtection, /Trusted\.HasActionGrant\(\s*'entity',\s*'CreateVehicleServerSetter',\s*model/);
 assert.match(isolatedVehicleProtection, /if not preserveAuthorizedVehicle then deleteVehicle\(/);
 assert.match(isolatedVehicleProtection, /report\('AntiSpawnIsolatedVehicles'/);

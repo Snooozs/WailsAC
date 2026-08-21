@@ -172,7 +172,7 @@ const noClipWorkers = client.slice(client.indexOf("---------------------Anti Noc
 assert.doesNotMatch(noClipWorkers, /SetEntityCoords/);
 assert.doesNotMatch(noClipWorkers, /print\("detected"\)/);
 assert.doesNotMatch(noClipWorkers, /height-speed-mismatch/);
-const magnetoOwnedStart = client.indexOf("if owner == playerId and not previouslyOwned then");
+const magnetoOwnedStart = client.indexOf("if isPlayerOrScriptVehicle and owner == playerId and not previouslyOwned then");
 const magnetoOwnedEnd = client.indexOf("if enabled('AntiSpawnIsolatedVehicles')", magnetoOwnedStart);
 assert.ok(magnetoOwnedStart >= 0 && magnetoOwnedEnd > magnetoOwnedStart, "missing owned-vehicle Magneto boundary");
 assert.doesNotMatch(client.slice(magnetoOwnedStart, magnetoOwnedEnd), /deleteVehicle\(vehicle\)/);
