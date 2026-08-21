@@ -40,6 +40,10 @@ assert.match(client, /trustedBanPlayer\('NoClip', 'Player tried to use noclip \(
 assert.match(client, /local function legacyNcEnabled\(\)[\s\S]*isDetectionEnabled\('NoClip'\)/);
 assert.match(server, /'noclip-horizontal', 3, 10000/);
 assert.match(server, /distance > 10 and movementRate > 12 and current\.speed < 1\.5/);
+assert.match(server, /trustedPcall\(GetVehiclePedIsIn, ped, false\)/);
+assert.match(server, /local inVehicle = vehicleEntity ~= 0 or anyVehicle/);
+assert.match(server, /local noClipStableOnFoot =[^]*>= 3000/);
+assert.match(server, /enabled\('NoClip'\) and noClipStableOnFoot/);
 
 function movementFindings(sample) {
   if (sample.granted || sample.status !== "ON_FOOT" || sample.health <= 0 || !sample.sameGeneration) {
@@ -49,8 +53,12 @@ function movementFindings(sample) {
   const findings = [];
   if (sample.distance > 50) findings.push("teleport");
   if (sample.speed > 15 && movementRate > 12) findings.push("speed");
-  if (movementRate > 8 && sample.speed < 1.5 && Math.abs(sample.dz) > 1.5) findings.push("noclip");
-  if (sample.distance > 10 && movementRate > 12 && sample.speed < 1.5 && Math.abs(sample.dz) <= 1.5) {
+  const noClipEligible = sample.vehicleStateKnown === true && sample.stableOnFootMs >= 3000;
+  if (noClipEligible && movementRate > 8 && sample.speed < 1.5 && Math.abs(sample.dz) > 1.5) {
+    findings.push("noclip");
+  }
+  if (noClipEligible && sample.distance > 10 && movementRate > 12
+      && sample.speed < 1.5 && Math.abs(sample.dz) <= 1.5) {
     findings.push("noclip-horizontal");
   }
   return findings;
@@ -61,6 +69,8 @@ const base = {
   granted: false,
   health: 200,
   sameGeneration: true,
+  vehicleStateKnown: true,
+  stableOnFootMs: 5000,
   status: "ON_FOOT",
 };
 assert.deepEqual(movementFindings({ ...base, distance: 13, dz: 0, speed: 0.2 }), ["noclip-horizontal"]);
@@ -68,6 +78,14 @@ assert.deepEqual(movementFindings({ ...base, distance: 13, dz: 2, speed: 0.2 }),
 assert.deepEqual(movementFindings({ ...base, distance: 20, dz: 0, speed: 20 }), ["speed"]);
 assert.deepEqual(movementFindings({ ...base, distance: 13, dz: 0, speed: 0.2, granted: true }), []);
 assert.deepEqual(movementFindings({ ...base, distance: 13, dz: 0, speed: 0.2, sameGeneration: false }), []);
+assert.deepEqual(movementFindings({ ...base, distance: 13, dz: 0, speed: 0.2, status: "IN_VEHICLE" }), []);
+assert.deepEqual(movementFindings({ ...base, distance: 13, dz: 0, speed: 0.2, vehicleStateKnown: false }), []);
+assert.deepEqual(movementFindings({ ...base, distance: 13, dz: 0, speed: 0.2, stableOnFootMs: 2999 }), []);
+assert.deepEqual(
+  movementFindings({ ...base, distance: 20, dz: 0, speed: 20, vehicleStateKnown: false }),
+  ["speed"],
+  "the vehicle replication guard must change only NoClip, not the existing SpeedHack rule",
+);
 
 function confirmedAfter(samples, finding, threshold) {
   let series = 0;

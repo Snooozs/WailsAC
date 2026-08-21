@@ -11162,12 +11162,32 @@ local function readTrustedPlayerState(playerId)
         and math.max(0, rawHealth - 100)
         or 0
 
-    local status = 'ON_FOOT'
-    local inVehicle = false
+    -- OneSync can replicate IsPedInAnyVehicle(false) one or more frames after the ped is already
+    -- moving with a vehicle. Query the concrete vehicle handle independently so ordinary driving
+    -- cannot be classified as on-foot movement with stale ped velocity.
+    local vehicleEntity = 0
+    local vehicleProbeKnown = false
+    if type(GetVehiclePedIsIn) == 'function' then
+        local vehicleOk, value = trustedPcall(GetVehiclePedIsIn, ped, false)
+        if vehicleOk and type(value) == 'number' and value == value
+            and math.abs(value) < math.huge and value == math.floor(value) and value >= 0
+        then
+            vehicleEntity = value
+            vehicleProbeKnown = true
+        end
+    end
+    local anyVehicle = false
     if type(IsPedInAnyVehicle) == 'function' then
         local inVehicleOk, value = trustedPcall(IsPedInAnyVehicle, ped, false)
-        inVehicle = inVehicleOk and value == true
+        anyVehicle = inVehicleOk and value == true
     end
+    local inVehicle = vehicleEntity ~= 0 or anyVehicle
+    -- A positive vehicle result is authoritative. A negative result is usable for NoClip only when
+    -- the concrete vehicle getter itself completed; IsPedInAnyVehicle(false) alone is the delayed
+    -- OneSync value which caused the reported false ban.
+    local vehicleStateKnown = vehicleProbeKnown or inVehicle
+
+    local status = 'ON_FOOT'
     if health <= 0 then
         status = 'DEAD'
     elseif type(IsPedSwimming) == 'function' and IsPedSwimming(ped) then
@@ -11200,18 +11220,15 @@ local function readTrustedPlayerState(playerId)
     end
 
     local vehicle = nil
-    if inVehicle and type(GetVehiclePedIsIn) == 'function' then
-        local ok, vehicleEntity = pcall(GetVehiclePedIsIn, ped, false)
-        if ok and vehicleEntity and vehicleEntity ~= 0 then
-            local modelOk, model = pcall(GetEntityModel, vehicleEntity)
-            local vSpeedOk, vSpeed = pcall(GetEntitySpeed, vehicleEntity)
-            local vHealthOk, vHealth = pcall(GetEntityHealth, vehicleEntity)
-            vehicle = {
-                model = modelOk and tostring(model) or nil,
-                speed = vSpeedOk and vSpeed or nil,
-                health = vHealthOk and vHealth or nil,
-            }
-        end
+    if vehicleEntity ~= 0 then
+        local modelOk, model = pcall(GetEntityModel, vehicleEntity)
+        local vSpeedOk, vSpeed = pcall(GetEntitySpeed, vehicleEntity)
+        local vHealthOk, vHealth = pcall(GetEntityHealth, vehicleEntity)
+        vehicle = {
+            model = modelOk and tostring(model) or nil,
+            speed = vSpeedOk and vSpeed or nil,
+            health = vHealthOk and vHealth or nil,
+        }
     end
 
     local nameOk, playerName = trustedPcall(GetPlayerName, targetId)
@@ -11250,6 +11267,7 @@ local function readTrustedPlayerState(playerId)
         heading = heading,
         position = { x = x, y = y, z = z },
         status = status,
+        vehicleStateKnown = vehicleStateKnown,
         speed = speed,
         weapon = weapon,
         ammo = ammo,
@@ -11311,12 +11329,11 @@ local function readPlayerState(playerId)
     local state = readTrustedPlayerState(playerId)
     if not state then return nil end
 
-    -- `ped` is deliberately retained by Wails.GetTrustedPlayerState for server-side authority
-    -- checks below, but it is an internal entity handle rather than part of the Panel wire
-    -- contract. handlePlayerState() uses a strict schema; forwarding this one extra field made
-    -- ingress reject the ENTIRE otherwise-valid snapshot as `invalid_body`, leaving Players and
-    -- Multistream empty while the aggregate heartbeat still showed the correct player count.
+    -- `ped` and vehicleStateKnown are deliberately retained by Wails.GetTrustedPlayerState for
+    -- server-side authority checks below, but are not part of the Panel wire contract. The ingress
+    -- uses a strict schema, so neither internal field may be forwarded.
     state.ped = nil
+    state.vehicleStateKnown = nil
 
     local clientState = clientLiveState[tonumber(playerId)]
     if clientState then
@@ -13043,9 +13060,28 @@ LPH_NO_VIRTUALIZE(function()
                                 or previous.connectionEpoch ~= current.connectionEpoch
                                 or previous.ped ~= current.ped or previous.status ~= 'ON_FOOT'
                             then
+                                if current then
+                                    current.noClipOnFootStableSince = current.status == 'ON_FOOT'
+                                        and current.vehicleStateKnown == true and now or nil
+                                end
                                 trustedMovement[src] = current
                                 serverMovementStrikes[src] = nil
                             else
+                                if current.vehicleStateKnown == true
+                                    and previous.vehicleStateKnown == true
+                                then
+                                    current.noClipOnFootStableSince =
+                                        type(previous.noClipOnFootStableSince) == 'number'
+                                        and previous.noClipOnFootStableSince or now
+                                else
+                                    current.noClipOnFootStableSince = nil
+                                end
+                                local noClipStableOnFoot =
+                                    type(current.noClipOnFootStableSince) == 'number'
+                                    and WailsSessionSecurityPrivate.timerElapsed(
+                                        now,
+                                        current.noClipOnFootStableSince
+                                    ) >= 3000
                                 local elapsedMs = WailsSessionSecurityPrivate.timerElapsed(now, previous.sampledAt)
                                 local elapsed = math.max(0.001, elapsedMs / 1000)
                                 local dx = current.position.x - previous.position.x
@@ -13056,9 +13092,11 @@ LPH_NO_VIRTUALIZE(function()
                                 local teleportCandidate = enabled('Teleport') and distance > 50
                                 local speedCandidate = enabled('SpeedHack') and type(current.speed) == 'number'
                                     and current.speed > 15 and movementRate > 12
-                                local verticalNoClipCandidate = enabled('NoClip') and type(current.speed) == 'number'
+                                local verticalNoClipCandidate = enabled('NoClip') and noClipStableOnFoot
+                                    and type(current.speed) == 'number'
                                     and movementRate > 8 and current.speed < 1.5 and math.abs(dz) > 1.5
-                                local horizontalNoClipCandidate = enabled('NoClip') and type(current.speed) == 'number'
+                                local horizontalNoClipCandidate = enabled('NoClip') and noClipStableOnFoot
+                                    and type(current.speed) == 'number'
                                     and distance > 10 and movementRate > 12 and current.speed < 1.5
                                     and math.abs(dz) <= 1.5
                                 local movementCandidate = teleportCandidate or speedCandidate
