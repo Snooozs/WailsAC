@@ -19,6 +19,9 @@ end
 
 local requestEvent = '__wails_clientloader:request'
 local payloadEvent = '__wails_clientloader:payload:' .. resourceName
+local payloadChunkEvent = '__wails_clientloader:payload-chunk:' .. resourceName
+local transferStatusEvent = '__wails_clientloader:status:' .. resourceName
+local chunkAckEvent = '__wails_clientloader:chunk-ack'
 local bootstrapEvent = '__wails_clientloader:bootstrap'
 local bootstrapAckEvent = '__wails_clientloader:bootstrap-ack'
 local failureEvent = '__wails_clientloader:failure'
@@ -26,12 +29,16 @@ local successEvent = '__wails_clientloader:success'
 local timeoutMs = 80000
 local maxFiles = 1024
 local maxPayloadBytes = 200 * 1024 * 1024
+local chunkBytes = 64 * 1024
+local maxChunksPerFile = 4096
 
 local loaded = false
 local loading = false
 local failed = false
 local expectedBootstrapToken = nil
 local acknowledgedBootstrapToken = nil
+local lastProgressAt = nil
+local chunkTransfer = nil
 
 local function hashString(value)
     local hash = 5381
@@ -62,6 +69,8 @@ end
 local function reportFailure(reason, fileName)
     if failed or loaded then return end
     failed = true
+    loading = false
+    chunkTransfer = nil
     TriggerServerEvent(
         failureEvent,
         resourceName,
@@ -71,7 +80,19 @@ local function reportFailure(reason, fileName)
 end
 
 RegisterNetEvent(payloadEvent)
+RegisterNetEvent(payloadChunkEvent)
+RegisterNetEvent(transferStatusEvent)
 RegisterNetEvent(bootstrapAckEvent)
+
+AddEventHandler(transferStatusEvent, function(targetResource, deliveryToken)
+    if loaded or failed or tonumber(source) ~= 65535 or GetInvokingResource() ~= nil
+        or targetResource ~= resourceName
+        or type(deliveryToken) ~= 'string' or #deliveryToken < 16 or #deliveryToken > 160
+    then
+        return
+    end
+    lastProgressAt = GetGameTimer()
+end)
 
 AddEventHandler(bootstrapAckEvent, function(targetResource, deliveryToken)
     if tonumber(source) ~= 65535
@@ -86,10 +107,9 @@ AddEventHandler(bootstrapAckEvent, function(targetResource, deliveryToken)
 end)
 
 CreateThread(function()
-    local startedAt = GetGameTimer()
     while not loaded and not failed do
         TriggerServerEvent(requestEvent, resourceName)
-        if GetGameTimer() - startedAt >= timeoutMs then
+        if type(lastProgressAt) == 'number' and GetGameTimer() - lastProgressAt >= timeoutMs then
             reportFailure('initialization_timeout', resourceName)
             break
         end
@@ -97,9 +117,10 @@ CreateThread(function()
     end
 end)
 
-AddEventHandler(payloadEvent, function(fileList, deliveryToken)
+local function handlePayload(fileList, deliveryToken)
     if loaded or loading or failed or tonumber(source) ~= 65535 or GetInvokingResource() ~= nil then return end
     loading = true
+    lastProgressAt = GetGameTimer()
     if type(deliveryToken) ~= 'string' or #deliveryToken < 16 or #deliveryToken > 160
         or type(fileList) ~= 'table' or #fileList < 1 or #fileList > maxFiles
     then
@@ -176,4 +197,124 @@ AddEventHandler(payloadEvent, function(fileList, deliveryToken)
     loaded = true
     loading = false
     TriggerServerEvent(successEvent, resourceName, deliveryToken)
+end
+
+AddEventHandler(payloadEvent, handlePayload)
+
+AddEventHandler(payloadChunkEvent, function(
+    deliveryToken,
+    fileCount,
+    fileIndex,
+    fileName,
+    fileChecksum,
+    chunkIndex,
+    chunkCount,
+    chunkData,
+    chunkChecksum
+)
+    if loaded or loading or failed or tonumber(source) ~= 65535 or GetInvokingResource() ~= nil then return end
+    if type(deliveryToken) ~= 'string' or #deliveryToken < 16 or #deliveryToken > 160
+        or type(fileCount) ~= 'number' or fileCount ~= math.floor(fileCount)
+        or fileCount < 1 or fileCount > maxFiles
+        or type(fileIndex) ~= 'number' or fileIndex ~= math.floor(fileIndex)
+        or fileIndex < 1 or fileIndex > fileCount
+        or not safePath(fileName)
+        or type(fileChecksum) ~= 'number'
+        or type(chunkIndex) ~= 'number' or chunkIndex ~= math.floor(chunkIndex)
+        or type(chunkCount) ~= 'number' or chunkCount ~= math.floor(chunkCount)
+        or chunkIndex < 1 or chunkCount < 1 or chunkIndex > chunkCount
+        or chunkCount > maxChunksPerFile
+        or type(chunkData) ~= 'string' or #chunkData > chunkBytes
+        or (chunkIndex < chunkCount and #chunkData ~= chunkBytes)
+        or type(chunkChecksum) ~= 'number' or hashString(chunkData) ~= chunkChecksum
+    then
+        reportFailure('invalid_chunk', tostring(fileName or resourceName))
+        return
+    end
+
+    if chunkTransfer == nil then
+        chunkTransfer = {
+            token = deliveryToken,
+            fileCount = fileCount,
+            files = {},
+            completedFiles = 0,
+            totalBytes = 0,
+        }
+    elseif chunkTransfer.token ~= deliveryToken or chunkTransfer.fileCount ~= fileCount then
+        reportFailure('chunk_conflict', fileName)
+        return
+    end
+
+    local file = chunkTransfer.files[fileIndex]
+    if file == nil then
+        file = {
+            fileName = fileName,
+            checksum = fileChecksum,
+            chunkCount = chunkCount,
+            chunks = {},
+            received = 0,
+        }
+        chunkTransfer.files[fileIndex] = file
+        chunkTransfer.totalBytes = chunkTransfer.totalBytes + #fileName + 64
+    elseif file.fileName ~= fileName or file.checksum ~= fileChecksum
+        or file.chunkCount ~= chunkCount
+    then
+        reportFailure('chunk_conflict', fileName)
+        return
+    end
+
+    if file.fileCode ~= nil then
+        lastProgressAt = GetGameTimer()
+        TriggerServerEvent(chunkAckEvent, resourceName, deliveryToken, fileIndex, chunkIndex)
+        return
+    end
+
+    local previousChunk = file.chunks[chunkIndex]
+    if previousChunk ~= nil then
+        if previousChunk ~= chunkData then
+            reportFailure('chunk_conflict', fileName)
+            return
+        end
+        lastProgressAt = GetGameTimer()
+        TriggerServerEvent(chunkAckEvent, resourceName, deliveryToken, fileIndex, chunkIndex)
+        return
+    end
+
+    chunkTransfer.totalBytes = chunkTransfer.totalBytes + #chunkData
+    if chunkTransfer.totalBytes > maxPayloadBytes then
+        reportFailure('payload_too_large', fileName)
+        return
+    end
+    file.chunks[chunkIndex] = chunkData
+    file.received = file.received + 1
+    lastProgressAt = GetGameTimer()
+    TriggerServerEvent(chunkAckEvent, resourceName, deliveryToken, fileIndex, chunkIndex)
+
+    if file.received == file.chunkCount then
+        local fileCode = table.concat(file.chunks)
+        if hashString(fileCode) ~= file.checksum then
+            reportFailure('integrity_failed', fileName)
+            return
+        end
+        file.fileCode = fileCode
+        file.chunks = nil
+        chunkTransfer.completedFiles = chunkTransfer.completedFiles + 1
+    end
+
+    if chunkTransfer.completedFiles ~= chunkTransfer.fileCount then return end
+    local fileList = {}
+    for completedIndex = 1, chunkTransfer.fileCount do
+        local completedFile = chunkTransfer.files[completedIndex]
+        if completedFile == nil or type(completedFile.fileCode) ~= 'string' then
+            reportFailure('missing_chunk', resourceName)
+            return
+        end
+        fileList[completedIndex] = {
+            fileName = completedFile.fileName,
+            fileCode = completedFile.fileCode,
+            checksum = completedFile.checksum,
+        }
+    end
+    chunkTransfer = nil
+    handlePayload(fileList, deliveryToken)
 end)

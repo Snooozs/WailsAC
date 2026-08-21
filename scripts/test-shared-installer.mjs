@@ -43,6 +43,13 @@ assert.match(clientloaderLua, /if IsDuplicityVersion\(\) then return end/);
 assert.match(clientloaderLua, /local requestEvent = '__wails_clientloader:request'/);
 assert.match(clientloaderLua, /local timeoutMs = 80000/);
 assert.match(clientloaderLua, /local maxPayloadBytes = 200 \* 1024 \* 1024/);
+assert.match(clientloaderLua, /local chunkBytes = 64 \* 1024/);
+assert.match(clientloaderLua, /payload-chunk:/);
+assert.match(clientloaderLua, /chunkAckEvent/);
+assert.match(clientloaderLua, /local lastProgressAt = nil/);
+assert.match(clientloaderLua,
+  /type\(lastProgressAt\) == 'number' and GetGameTimer\(\) - lastProgressAt >= timeoutMs/,
+  "the tiny client bootstrap must not expire before the authenticated server starts delivery");
 assert.match(clientloaderLua, /TriggerServerEvent\(requestEvent, resourceName\)/);
 assert.match(clientloaderLua, /TriggerServerEvent\(successEvent, resourceName, deliveryToken\)/);
 assert.match(clientloaderLua, /TriggerServerEvent\(bootstrapEvent, resourceName, deliveryToken\)/);
@@ -192,7 +199,25 @@ assert.match(serverLua, /latentBps = GetConvarInt\('wails_clientloader_bps', 4 \
 assert.match(serverLua, /WailsSessionSecurityPrivate\.prepareAutoClientLoaderPayload = function/);
 assert.match(serverLua, /WailsSessionSecurityPrivate\.isAutoClientLoaderSessionReady = function/);
 assert.match(serverLua, /AddEventHandler\('playerJoining',[\s\S]*trackAutoClientLoaderPlayer/);
-assert.match(serverLua, /Auto Clientloader timed out for player %d; missing: %s/);
+assert.match(serverLua, /startAutoClientLoaderDiscoveryDeadline/);
+assert.match(serverLua, /startAutoClientLoaderDeliveryDeadline/);
+assert.match(serverLua, /startAutoClientLoaderTransferWorker/);
+assert.match(serverLua, /chunkAckEvent = '__wails_clientloader:chunk-ack'/);
+assert.match(serverLua, /ackedChunks\[fileIndex\]\[chunkIndex\] ~= true/,
+  "large payload retries must send only chunks which the client has not acknowledged");
+assert.match(serverLua,
+  /isAutoClientLoaderSessionReady\(targetId\)[\s\S]*startAutoClientLoaderDiscoveryDeadline/,
+  "the global discovery deadline must begin only after the authenticated client session is ready");
+const autoClientLoaderBrokerStart = serverLua.indexOf(
+  "WailsSessionSecurityPrivate.autoClientLoaderBroker = {",
+);
+const autoClientLoaderBrokerEnd = serverLua.indexOf(
+  "-- Compatibility exports remain", autoClientLoaderBrokerStart,
+);
+assert.ok(autoClientLoaderBrokerStart >= 0 && autoClientLoaderBrokerEnd > autoClientLoaderBrokerStart);
+const autoClientLoaderBroker = serverLua.slice(autoClientLoaderBrokerStart, autoClientLoaderBrokerEnd);
+assert.doesNotMatch(autoClientLoaderBroker, /TriggerLatentClientEvent/,
+  "large loader payloads must not use the unreliable monolithic latent-event path");
 assert.doesNotMatch(sharedLua, /GrantPlayerAction/);
 assert.doesNotMatch(sharedJs, /GrantPlayerAction/);
 
@@ -382,6 +407,76 @@ assert.deepEqual(
   clientloaderRuntimeResults,
   [1, 1, 1, 0, 1],
   "the tiny client bootstrap must request, ACK, execute exactly once, and report success",
+);
+
+const clientloaderChunkRuntimeResults = runLuaVector(`
+  local handlers, threads = {}, {}
+  local timer, requests, chunkAcks, bootstraps, successes, failures = 0, 0, 0, 0, 0, 0
+  local payloadCode = '--' .. string.rep('x', 70000)
+    .. '\\nclientloaderChunkExecuted = (clientloaderChunkExecuted or 0) + 1\\n'
+  local deliveryToken = 'abcdef0123456789abcdef0123456789'
+  local function payloadHash(value)
+    local hash = 5381
+    for index = 1, #value do
+      hash = ((hash * 33) + string.byte(value, index)) % 0xFFFFFFFF
+    end
+    return hash
+  end
+  function IsDuplicityVersion() return false end
+  function GetCurrentResourceName() return 'chunked' end
+  function GetInvokingResource() return nil end
+  function GetGameTimer() return timer end
+  function Wait(milliseconds) timer = timer + milliseconds end
+  function RegisterNetEvent(_) end
+  function AddEventHandler(name, callback) handlers[name] = callback end
+  function CreateThread(callback) threads[#threads + 1] = callback end
+  function print(_) end
+  source = 0
+  local function deliverChunk(chunkIndex)
+    local chunkData = payloadCode:sub((chunkIndex - 1) * 65536 + 1, chunkIndex * 65536)
+    source = 65535
+    handlers['__wails_clientloader:payload-chunk:chunked'](
+      deliveryToken,
+      1,
+      1,
+      'client/main.lua',
+      payloadHash(payloadCode),
+      chunkIndex,
+      2,
+      chunkData,
+      payloadHash(chunkData)
+    )
+    source = 0
+  end
+  function TriggerServerEvent(name, first, second)
+    if name == '__wails_clientloader:request' then
+      requests = requests + 1
+      deliverChunk(2)
+      deliverChunk(2)
+      deliverChunk(1)
+    elseif name == '__wails_clientloader:chunk-ack' then
+      chunkAcks = chunkAcks + 1
+    elseif name == '__wails_clientloader:bootstrap' then
+      bootstraps = bootstraps + 1
+      source = 65535
+      handlers['__wails_clientloader:bootstrap-ack'](first, second)
+      source = 0
+    elseif name == '__wails_clientloader:success' then
+      successes = successes + 1
+    elseif name == '__wails_clientloader:failure' then
+      failures = failures + 1
+    end
+  end
+  ${clientloaderLua}
+  assert(#threads == 1)
+  threads[1]()
+  return requests, chunkAcks, bootstraps, successes, failures,
+    clientloaderChunkExecuted or 0
+`, 6);
+assert.deepEqual(
+  clientloaderChunkRuntimeResults,
+  [1, 3, 1, 1, 0, 1],
+  "out-of-order and duplicate chunks must be acknowledged, reassembled and executed exactly once",
 );
 
 const autoBootstrapStart = serverLua.indexOf(

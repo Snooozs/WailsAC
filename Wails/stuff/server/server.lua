@@ -9432,10 +9432,13 @@ end
 
 -- Auto Clientloader uses one server broker in Wails. Target resources contain only a tiny client
 -- bootstrap; the server reads and caches the manifest-declared Lua files centrally. This avoids one
--- Luraph/server VM and one independent timeout state per managed resource, and it gives Wails a
--- player-level deadline even when a target bootstrap never sends its first request.
+-- Luraph/server VM per managed resource. Small payloads keep the direct path; larger payloads use
+-- checksummed 64-KiB chunks, one ordered transfer per player, and acknowledge/resend only missing
+-- chunks. Discovery starts after the authenticated Wails session is ready, while each transfer gets
+-- its own deadline from the moment it actually begins.
 WailsSessionSecurityPrivate.autoClientLoaderBroker = {
     requestEvent = '__wails_clientloader:request',
+    chunkAckEvent = '__wails_clientloader:chunk-ack',
     bootstrapEvent = '__wails_clientloader:bootstrap',
     bootstrapAckEvent = '__wails_clientloader:bootstrap-ack',
     failureEvent = '__wails_clientloader:failure',
@@ -9444,6 +9447,8 @@ WailsSessionSecurityPrivate.autoClientLoaderBroker = {
     resendMs = 3000,
     maxFiles = 1024,
     maxPayloadBytes = 200 * 1024 * 1024,
+    chunkBytes = 64 * 1024,
+    maxChunksPerFile = 4096,
     latentBps = GetConvarInt('wails_clientloader_bps', 4 * 1024 * 1024),
     latentThreshold = GetConvarInt('wails_clientloader_threshold', 131072),
     payloads = {},
@@ -9566,6 +9571,231 @@ WailsSessionSecurityPrivate.collectAutoClientLoaderResources = function()
     return resources
 end
 
+WailsSessionSecurityPrivate.autoClientLoaderStateCurrent = function(targetId, state)
+    return type(state) == 'table'
+        and WailsSessionSecurityPrivate.autoClientLoaderBroker.players[targetId] == state
+        and state.failed ~= true
+        and state.finished ~= true
+        and GetPlayerName(targetId) ~= nil
+end
+
+WailsSessionSecurityPrivate.failAutoClientLoaderPlayer = function(targetId, state, reason, missing)
+    if not WailsSessionSecurityPrivate.autoClientLoaderStateCurrent(targetId, state) then return false end
+    state.failed = true
+    state.transferQueue = {}
+    for targetResource, delivery in pairs(state.delivered or {}) do
+        if type(delivery) == 'table' and delivery.bootstrapStarted == true then
+            WailsSessionSecurityPrivate.completeAutoClientLoaderBootstrap(
+                targetId,
+                targetResource,
+                true
+            )
+        end
+    end
+    print(('[Wails] Auto Clientloader %s for player %d%s.'):format(
+        tostring(reason or 'failed'),
+        targetId,
+        type(missing) == 'table' and #missing > 0 and ('; missing: ' .. table.concat(missing, ', ')) or ''
+    ))
+    DropPlayer(targetId, '[WailsAC]\nAuto Clientloader could not initialize this server.\nPlease reconnect.')
+    return true
+end
+
+WailsSessionSecurityPrivate.finishAutoClientLoaderPlayer = function(targetId, state)
+    if not WailsSessionSecurityPrivate.autoClientLoaderStateCurrent(targetId, state) then return false end
+    for targetResource in pairs(state.expected) do
+        if state.completed[targetResource] ~= true then return false end
+    end
+    state.finished = true
+    state.transferQueue = {}
+    state.delivered = {}
+    logPlayerDev(targetId, 'auto clientloader verified all resources; broker stopped for this player')
+    return true
+end
+
+WailsSessionSecurityPrivate.startAutoClientLoaderDiscoveryDeadline = function(targetId, state)
+    if not WailsSessionSecurityPrivate.autoClientLoaderStateCurrent(targetId, state)
+        or state.discoveryStarted == true
+    then
+        return
+    end
+    state.discoveryStarted = true
+    CreateThread(function()
+        Wait(WailsSessionSecurityPrivate.autoClientLoaderBroker.timeoutMs)
+        if not WailsSessionSecurityPrivate.autoClientLoaderStateCurrent(targetId, state) then return end
+        local missing = {}
+        for targetResource in pairs(state.expected) do
+            if state.requested[targetResource] ~= true then missing[#missing + 1] = targetResource end
+        end
+        if #missing == 0 then return end
+        table.sort(missing)
+        WailsSessionSecurityPrivate.failAutoClientLoaderPlayer(
+            targetId,
+            state,
+            'did not receive every managed resource request',
+            missing
+        )
+    end)
+end
+
+WailsSessionSecurityPrivate.startAutoClientLoaderDeliveryDeadline = function(
+    targetId,
+    state,
+    targetResource,
+    delivery
+)
+    if delivery.deadlineStarted == true then return end
+    delivery.deadlineStarted = true
+    delivery.startedAt = GetGameTimer()
+    CreateThread(function()
+        Wait(WailsSessionSecurityPrivate.autoClientLoaderBroker.timeoutMs)
+        if not WailsSessionSecurityPrivate.autoClientLoaderStateCurrent(targetId, state)
+            or state.completed[targetResource] == true
+            or state.delivered[targetResource] ~= delivery
+        then
+            return
+        end
+        WailsSessionSecurityPrivate.failAutoClientLoaderPlayer(
+            targetId,
+            state,
+            ('timed out while transferring %s'):format(targetResource),
+            { targetResource }
+        )
+    end)
+end
+
+WailsSessionSecurityPrivate.autoClientLoaderFileChunkCount = function(fileCode)
+    if type(fileCode) ~= 'string' then return nil end
+    return math.max(1, math.ceil(
+        #fileCode / WailsSessionSecurityPrivate.autoClientLoaderBroker.chunkBytes
+    ))
+end
+
+WailsSessionSecurityPrivate.autoClientLoaderAllChunksAcknowledged = function(delivery)
+    if type(delivery) ~= 'table' or type(delivery.prepared) ~= 'table'
+        or type(delivery.prepared.files) ~= 'table'
+    then
+        return false
+    end
+    for fileIndex, entry in ipairs(delivery.prepared.files) do
+        local chunkCount = WailsSessionSecurityPrivate.autoClientLoaderFileChunkCount(entry.fileCode)
+        local acknowledgements = delivery.ackedChunks[fileIndex]
+        if not chunkCount or type(acknowledgements) ~= 'table' then return false end
+        for chunkIndex = 1, chunkCount do
+            if acknowledgements[chunkIndex] ~= true then return false end
+        end
+    end
+    return true
+end
+
+WailsSessionSecurityPrivate.sendAutoClientLoaderStatus = function(
+    targetId,
+    targetResource,
+    delivery
+)
+    TriggerClientEvent(
+        '__wails_clientloader:status:' .. targetResource,
+        targetId,
+        targetResource,
+        delivery.token
+    )
+end
+
+WailsSessionSecurityPrivate.startAutoClientLoaderTransferWorker = function(targetId, state)
+    if not WailsSessionSecurityPrivate.autoClientLoaderStateCurrent(targetId, state)
+        or state.transferWorkerRunning == true
+    then
+        return
+    end
+    state.transferWorkerRunning = true
+    CreateThread(function()
+        local broker = WailsSessionSecurityPrivate.autoClientLoaderBroker
+        local safeBps = math.max(1024, tonumber(broker.latentBps) or 1024)
+        local chunkDelayMs = math.max(1, math.ceil((broker.chunkBytes * 1000) / safeBps))
+        while WailsSessionSecurityPrivate.autoClientLoaderStateCurrent(targetId, state) do
+            local targetResource = table.remove(state.transferQueue, 1)
+            if targetResource == nil then break end
+            state.queuedResources[targetResource] = nil
+            local delivery = state.delivered[targetResource]
+            if type(delivery) == 'table' and state.completed[targetResource] ~= true then
+                delivery.transferStarted = true
+                WailsSessionSecurityPrivate.startAutoClientLoaderDeliveryDeadline(
+                    targetId,
+                    state,
+                    targetResource,
+                    delivery
+                )
+                local responseEvent = '__wails_clientloader:payload-chunk:' .. targetResource
+                while WailsSessionSecurityPrivate.autoClientLoaderStateCurrent(targetId, state)
+                    and state.completed[targetResource] ~= true
+                    and not WailsSessionSecurityPrivate.autoClientLoaderAllChunksAcknowledged(delivery)
+                do
+                    local sent = 0
+                    for fileIndex, entry in ipairs(delivery.prepared.files) do
+                        local chunkCount = WailsSessionSecurityPrivate.autoClientLoaderFileChunkCount(
+                            entry.fileCode
+                        )
+                        if not chunkCount or chunkCount > broker.maxChunksPerFile then
+                            WailsSessionSecurityPrivate.failAutoClientLoaderPlayer(
+                                targetId,
+                                state,
+                                'encountered an invalid chunk count',
+                                { targetResource }
+                            )
+                            break
+                        end
+                        delivery.ackedChunks[fileIndex] = delivery.ackedChunks[fileIndex] or {}
+                        for chunkIndex = 1, chunkCount do
+                            if delivery.ackedChunks[fileIndex][chunkIndex] ~= true then
+                                local firstByte = (chunkIndex - 1) * broker.chunkBytes + 1
+                                local chunkData = entry.fileCode:sub(
+                                    firstByte,
+                                    firstByte + broker.chunkBytes - 1
+                                )
+                                TriggerClientEvent(
+                                    responseEvent,
+                                    targetId,
+                                    delivery.token,
+                                    #delivery.prepared.files,
+                                    fileIndex,
+                                    entry.fileName,
+                                    entry.checksum,
+                                    chunkIndex,
+                                    chunkCount,
+                                    chunkData,
+                                    WailsSessionSecurityPrivate.autoClientLoaderHash(chunkData)
+                                )
+                                sent = sent + 1
+                                Wait(chunkDelayMs)
+                                if not WailsSessionSecurityPrivate.autoClientLoaderStateCurrent(
+                                    targetId,
+                                    state
+                                ) then
+                                    break
+                                end
+                            end
+                        end
+                        if not WailsSessionSecurityPrivate.autoClientLoaderStateCurrent(
+                            targetId,
+                            state
+                        ) then
+                            break
+                        end
+                    end
+                    if sent == 0 then break end
+                    Wait(broker.resendMs)
+                end
+            end
+        end
+        state.transferWorkerRunning = false
+        if WailsSessionSecurityPrivate.autoClientLoaderStateCurrent(targetId, state)
+            and #state.transferQueue > 0
+        then
+            WailsSessionSecurityPrivate.startAutoClientLoaderTransferWorker(targetId, state)
+        end
+    end)
+end
+
 WailsSessionSecurityPrivate.trackAutoClientLoaderPlayer = function(targetId)
     if Wails.RuntimeSettings.AutoClientLoader ~= true or not targetId or targetId <= 0 then return nil end
     local connectionEpoch = WailsSessionSecurityPrivate.ensureConnectionEpoch(targetId)
@@ -9576,29 +9806,21 @@ WailsSessionSecurityPrivate.trackAutoClientLoaderPlayer = function(targetId)
         expected = WailsSessionSecurityPrivate.collectAutoClientLoaderResources(),
         delivered = {},
         completed = {},
+        requested = {},
+        transferQueue = {},
+        queuedResources = {},
         failed = false,
+        finished = false,
     }
     WailsSessionSecurityPrivate.autoClientLoaderBroker.players[targetId] = state
     CreateThread(function()
-        Wait(WailsSessionSecurityPrivate.autoClientLoaderBroker.timeoutMs)
-        if WailsSessionSecurityPrivate.autoClientLoaderBroker.players[targetId] ~= state
-            or state.failed
-            or GetPlayerName(targetId) == nil
-        then
-            return
+        while WailsSessionSecurityPrivate.autoClientLoaderStateCurrent(targetId, state) do
+            if WailsSessionSecurityPrivate.isAutoClientLoaderSessionReady(targetId) then
+                WailsSessionSecurityPrivate.startAutoClientLoaderDiscoveryDeadline(targetId, state)
+                return
+            end
+            Wait(250)
         end
-        local missing = {}
-        for targetResource in pairs(state.expected) do
-            if not state.completed[targetResource] then missing[#missing + 1] = targetResource end
-        end
-        if #missing == 0 then return end
-        table.sort(missing)
-        state.failed = true
-        print(('[Wails] Auto Clientloader timed out for player %d; missing: %s.'):format(
-            targetId,
-            table.concat(missing, ', ')
-        ))
-        DropPlayer(targetId, '[WailsAC]\nAuto Clientloader could not initialize this server.\nPlease reconnect.')
     end)
     return state
 end
@@ -9613,47 +9835,101 @@ AddEventHandler(WailsSessionSecurityPrivate.autoClientLoaderBroker.requestEvent,
         return
     end
     local state = WailsSessionSecurityPrivate.trackAutoClientLoaderPlayer(targetId)
-    if not state or state.failed or state.completed[targetResource] then return end
+    if not state or state.failed or state.finished or state.completed[targetResource] then return end
     state.expected[targetResource] = true
     if not WailsSessionSecurityPrivate.isAutoClientLoaderSessionReady(targetId) then return end
+    state.requested[targetResource] = true
+    WailsSessionSecurityPrivate.startAutoClientLoaderDiscoveryDeadline(targetId, state)
 
     local prepared, preparationError = WailsSessionSecurityPrivate.prepareAutoClientLoaderPayload(targetResource)
     if not prepared then
-        state.failed = true
-        print(('[Wails] Auto Clientloader could not prepare %s: %s.'):format(
-            targetResource,
-            tostring(preparationError)
-        ))
-        DropPlayer(targetId, '[WailsAC]\nAuto Clientloader could not prepare a Lua resource.\nPlease contact the server owner.')
+        WailsSessionSecurityPrivate.failAutoClientLoaderPlayer(
+            targetId,
+            state,
+            ('could not prepare %s: %s'):format(targetResource, tostring(preparationError)),
+            { targetResource }
+        )
         return
     end
 
     local delivery = state.delivered[targetResource]
     local now = GetGameTimer()
-    if delivery
+    if not delivery then
+        delivery = {
+            token = generateToken(),
+            prepared = prepared,
+            ackedChunks = {},
+        }
+        state.delivered[targetResource] = delivery
+        logPlayerDev(targetId, ('auto clientloader request accepted for %s'):format(targetResource))
+    end
+    prepared = delivery.prepared
+    WailsSessionSecurityPrivate.sendAutoClientLoaderStatus(targetId, targetResource, delivery)
+
+    if prepared.bytes >= WailsSessionSecurityPrivate.autoClientLoaderBroker.latentThreshold then
+        if delivery.transferStarted ~= true and state.queuedResources[targetResource] ~= true then
+            state.queuedResources[targetResource] = true
+            state.transferQueue[#state.transferQueue + 1] = targetResource
+            WailsSessionSecurityPrivate.startAutoClientLoaderTransferWorker(targetId, state)
+        end
+        return
+    end
+
+    if delivery.deadlineStarted ~= true then
+        WailsSessionSecurityPrivate.startAutoClientLoaderDeliveryDeadline(
+            targetId,
+            state,
+            targetResource,
+            delivery
+        )
+    end
+    if type(delivery.lastSentAt) == 'number'
         and WailsSessionSecurityPrivate.timerElapsed(now, delivery.lastSentAt)
             < WailsSessionSecurityPrivate.autoClientLoaderBroker.resendMs
     then
         return
     end
-    if not delivery then
-        delivery = { token = generateToken() }
-        state.delivered[targetResource] = delivery
-        logPlayerDev(targetId, ('auto clientloader request accepted for %s'):format(targetResource))
-    end
     delivery.lastSentAt = now
-    local responseEvent = '__wails_clientloader:payload:' .. targetResource
-    if prepared.bytes >= WailsSessionSecurityPrivate.autoClientLoaderBroker.latentThreshold then
-        TriggerLatentClientEvent(
-            responseEvent,
-            targetId,
-            WailsSessionSecurityPrivate.autoClientLoaderBroker.latentBps,
-            prepared.files,
-            delivery.token
-        )
-    else
-        TriggerClientEvent(responseEvent, targetId, prepared.files, delivery.token)
+    TriggerClientEvent(
+        '__wails_clientloader:payload:' .. targetResource,
+        targetId,
+        prepared.files,
+        delivery.token
+    )
+end)
+
+RegisterNetEvent(WailsSessionSecurityPrivate.autoClientLoaderBroker.chunkAckEvent)
+AddEventHandler(WailsSessionSecurityPrivate.autoClientLoaderBroker.chunkAckEvent, function(
+    resourceValue,
+    deliveryToken,
+    fileIndex,
+    chunkIndex
+)
+    local targetId = tonumber(source)
+    local targetResource = WailsSessionSecurityPrivate.normalizeAutoClientLoaderResource(resourceValue)
+    local state = targetId and WailsSessionSecurityPrivate.autoClientLoaderBroker.players[targetId] or nil
+    local delivery = state and targetResource and state.delivered[targetResource] or nil
+    if not targetId or targetId <= 0 or not targetResource
+        or not WailsSessionSecurityPrivate.autoClientLoaderStateCurrent(targetId, state)
+        or type(delivery) ~= 'table' or delivery.transferStarted ~= true
+        or type(deliveryToken) ~= 'string' or deliveryToken ~= delivery.token
+        or type(fileIndex) ~= 'number' or fileIndex ~= math.floor(fileIndex)
+        or type(chunkIndex) ~= 'number' or chunkIndex ~= math.floor(chunkIndex)
+        or not WailsSessionSecurityPrivate.isAutoClientLoaderSessionReady(targetId)
+    then
+        return
     end
+    local entry = delivery.prepared.files[fileIndex]
+    local chunkCount = entry
+        and WailsSessionSecurityPrivate.autoClientLoaderFileChunkCount(entry.fileCode) or nil
+    if not chunkCount or fileIndex < 1 or fileIndex > #delivery.prepared.files
+        or chunkIndex < 1 or chunkIndex > chunkCount
+    then
+        return
+    end
+    delivery.ackedChunks[fileIndex] = delivery.ackedChunks[fileIndex] or {}
+    delivery.ackedChunks[fileIndex][chunkIndex] = true
+    delivery.lastProgressAt = GetGameTimer()
 end)
 
 RegisterNetEvent(WailsSessionSecurityPrivate.autoClientLoaderBroker.bootstrapEvent)
@@ -9662,7 +9938,7 @@ AddEventHandler(WailsSessionSecurityPrivate.autoClientLoaderBroker.bootstrapEven
     local targetResource = WailsSessionSecurityPrivate.normalizeAutoClientLoaderResource(resourceValue)
     local state = targetId and WailsSessionSecurityPrivate.autoClientLoaderBroker.players[targetId] or nil
     local delivery = state and targetResource and state.delivered[targetResource] or nil
-    if not delivery or state.failed or state.completed[targetResource]
+    if not delivery or state.failed or state.finished or state.completed[targetResource]
         or type(deliveryToken) ~= 'string' or deliveryToken ~= delivery.token
         or not WailsSessionSecurityPrivate.isAutoClientLoaderSessionReady(targetId)
     then
@@ -9686,7 +9962,8 @@ AddEventHandler(WailsSessionSecurityPrivate.autoClientLoaderBroker.successEvent,
     local targetResource = WailsSessionSecurityPrivate.normalizeAutoClientLoaderResource(resourceValue)
     local state = targetId and WailsSessionSecurityPrivate.autoClientLoaderBroker.players[targetId] or nil
     local delivery = state and targetResource and state.delivered[targetResource] or nil
-    if not delivery or delivery.bootstrapStarted ~= true
+    if not WailsSessionSecurityPrivate.autoClientLoaderStateCurrent(targetId, state)
+        or not delivery or delivery.bootstrapStarted ~= true
         or type(deliveryToken) ~= 'string' or deliveryToken ~= delivery.token
     then
         return
@@ -9698,7 +9975,9 @@ AddEventHandler(WailsSessionSecurityPrivate.autoClientLoaderBroker.successEvent,
     end
     state.completed[targetResource] = true
     state.delivered[targetResource] = nil
+    state.queuedResources[targetResource] = nil
     logPlayerDev(targetId, ('auto clientloader completed %s'):format(targetResource))
+    WailsSessionSecurityPrivate.finishAutoClientLoaderPlayer(targetId, state)
 end)
 
 RegisterNetEvent(WailsSessionSecurityPrivate.autoClientLoaderBroker.failureEvent)
@@ -9706,21 +9985,24 @@ AddEventHandler(WailsSessionSecurityPrivate.autoClientLoaderBroker.failureEvent,
     local targetId = tonumber(source)
     local targetResource = WailsSessionSecurityPrivate.normalizeAutoClientLoaderResource(resourceValue)
     local state = targetId and WailsSessionSecurityPrivate.autoClientLoaderBroker.players[targetId] or nil
-    if not targetId or targetId <= 0 or not targetResource or not state or state.failed
+    if not targetId or targetId <= 0 or not targetResource or not state or state.failed or state.finished
         or not state.expected[targetResource]
     then
         return
     end
-    state.failed = true
     local safeReason = type(reason) == 'string' and reason:sub(1, 64) or 'invalid_failure'
     local safeFile = type(fileName) == 'string' and fileName:sub(1, 160) or '?'
-    print(('[Wails] Auto Clientloader failed for %s while loading %s: %s.'):format(
-        targetResource,
-        safeFile,
-        safeReason
-    ))
     WailsSessionSecurityPrivate.completeAutoClientLoaderBootstrap(targetId, targetResource, true)
-    DropPlayer(targetId, '[WailsAC]\nAuto Clientloader could not initialize this server.\nPlease reconnect.')
+    WailsSessionSecurityPrivate.failAutoClientLoaderPlayer(
+        targetId,
+        state,
+        ('failed for %s while loading %s: %s'):format(
+            targetResource,
+            safeFile,
+            safeReason
+        ),
+        { targetResource }
+    )
 end)
 
 AddEventHandler('playerJoining', function()

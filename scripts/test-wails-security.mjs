@@ -7703,12 +7703,15 @@ for (const reservedStaticEvent of [
   );
 }
 
-// Only the reviewed bootstrap/policy/report-ACK events may be sent through literal S2C names.
-// The heartbeat ready/refill names are private constants and are asserted separately below.
+// Only the reviewed Auto Clientloader, bootstrap, policy and report-ACK events may be sent through
+// literal S2C names. The heartbeat ready/refill names are private constants and are asserted
+// separately below.
 const staticServerToClientEvents = [
   ...new Set([...server.matchAll(/TriggerClientEvent\(\s*'([^']+)'/g)].map((match) => match[1])),
 ].sort();
 assert.deepEqual(staticServerToClientEvents, [
+  "__wails_clientloader:payload:",
+  "__wails_clientloader:status:",
   "wails:action-grant:update",
   "wails:detection-config:update",
   "wails:detection-report:ack",
