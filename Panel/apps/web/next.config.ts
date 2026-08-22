@@ -34,6 +34,7 @@ const securityHeaders = [
 ];
 
 const nextConfig: NextConfig = {
+  poweredByHeader: false,
   // Pin the workspace root to the Panel monorepo. The repo root (Wails_New/) has its OWN
   // package.json + package-lock.json for the FiveM resource build pipeline (scripts/build-resource.mjs
   // → dist/). Without this pin, Next/Turbopack sees that outer lockfile, treats all of Wails_New/ as

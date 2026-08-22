@@ -1,0 +1,4 @@
+Contact: mailto:security@wailsac.eu
+Expires: 2027-08-22T00:00:00.000Z
+Preferred-Languages: de, en
+Canonical: https://wailsac.eu/.well-known/security.txt
