@@ -1885,11 +1885,11 @@ function WailsSessionSecurityPrivate.commitPolicySnapshot(snapshot, broadcast)
         WailsSessionSecurityPrivate.sharedInstallerSettingsFingerprint(Wails.RuntimeSettings)
     local previousAutoClientLoader = type(Wails.RuntimeSettings) == 'table'
         and Wails.RuntimeSettings.AutoClientLoader == true
-    -- Evidence is temporarily hard-disabled at the resource boundary. The Panel value is still
-    -- parsed as part of the signed policy envelope for compatibility, but it must not be able to
-    -- re-enable capture or put a gameplay ban back onto the evidence-await path. Re-enabling this
-    -- feature later is an explicit source change, not a Panel toggle.
-    local effectiveGameplayProofEnabled = false
+    -- Gameplay proof is controlled only by the authenticated policy snapshot. Keeping the
+    -- decision at this boundary prevents an unsigned client or local resource from enabling
+    -- evidence capture, while allowing the Panel's signed setting to activate the existing
+    -- capture, solo-session and first-frame screenshot pipeline.
+    local effectiveGameplayProofEnabled = snapshot.gameplayProofEnabled == true
     local disablePendingEvidence = gameplayProofEnabled
         and not effectiveGameplayProofEnabled
 
