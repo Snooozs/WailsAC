@@ -68,6 +68,18 @@ function normalizeScriptReference(value) {
   return normalized;
 }
 
+function normalizeExternalLuaReference(value) {
+  if (typeof value !== "string" || value.length < 3 || value.length > 1024) return null;
+  const normalized = value.replaceAll("\\", "/");
+  const match = normalized.match(/^@([A-Za-z0-9_.-]{1,128})\/(.+)$/);
+  if (!match || match[1].toLowerCase() === "wails") return null;
+  const relativePath = normalizeScriptReference(match[2]);
+  if (!relativePath || relativePath.includes("*") || !relativePath.toLowerCase().endsWith(".lua")) {
+    return null;
+  }
+  return `@${match[1]}/${relativePath}`;
+}
+
 function scriptReferenceMatches(reference, relativePath) {
   const normalized = normalizeScriptReference(reference);
   if (!normalized) return false;
@@ -583,17 +595,14 @@ function manifestListDeclaration(name, values, newline) {
   ].join(newline);
 }
 
-function replaceStaticManifestDeclarations(source, scan, replacement) {
-  if (scan.dynamic || scan.declarations.length === 0) return null;
+function replaceStaticManifestDeclarations(source, replacements) {
+  if (!Array.isArray(replacements) || replacements.length === 0) return null;
   let output = "";
   let cursor = 0;
-  let inserted = false;
-  for (const declaration of scan.declarations) {
+  for (const { declaration, replacement } of replacements) {
+    if (!declaration || declaration.start < cursor || declaration.end < declaration.start) return null;
     output += source.slice(cursor, declaration.start);
-    if (!inserted) {
-      output += replacement;
-      inserted = true;
-    }
+    output += replacement;
     cursor = declaration.end;
   }
   output += source.slice(cursor);
@@ -619,44 +628,78 @@ function buildAutoClientLoaderBlock(entries, newline) {
   ].join(newline);
 }
 
-function expandLuaClientReferences(nodeFs, nodePath, resourcePath, references) {
+function expandLuaClientReference(nodeFs, nodePath, resourcePath, luaFiles, reference) {
+  const external = normalizeExternalLuaReference(reference);
+  if (external) return [external];
+  const normalized = normalizeScriptReference(reference);
+  if (!normalized) return null;
+  const lower = normalized.toLowerCase();
+  const luaReference = lower.endsWith(".lua") || (normalized.includes("*") && lower.includes(".lua"));
+  if (!luaReference) return null;
+  const matches = normalized.includes("*")
+    ? luaFiles.filter((file) => scriptReferenceMatches(normalized, file.relative)).map((file) => file.relative)
+    : nodeFs.existsSync(nodePath.join(resourcePath, normalized)) ? [normalized] : [];
+  if (matches.length === 0) throw new Error("auto_clientloader_lua_reference_unresolved");
+  return matches;
+}
+
+function expandLuaClientReferences(nodeFs, nodePath, resourcePath, declarations) {
   const collected = collectResourceSourceFiles(nodeFs, nodePath, resourcePath);
   const luaFiles = collected.files.filter((file) => file.relative.toLowerCase().endsWith(".lua"));
   const converted = [];
-  const remaining = [];
-  for (const reference of references) {
-    const normalized = normalizeScriptReference(reference);
-    if (!normalized || normalized.startsWith("@")) {
-      remaining.push(reference);
-      continue;
+  const expandedDeclarations = [];
+  for (const entry of declarations) {
+    const references = [];
+    for (const reference of entry.declaration.values) {
+      const matches = expandLuaClientReference(
+        nodeFs,
+        nodePath,
+        resourcePath,
+        luaFiles,
+        reference,
+      );
+      references.push({ reference, converted: matches !== null });
+      if (matches) {
+        for (const file of matches) converted.push(file);
+      }
     }
-    const lower = normalized.toLowerCase();
-    const luaReference = lower.endsWith(".lua") || (normalized.includes("*") && lower.includes(".lua"));
-    if (!luaReference) {
-      remaining.push(reference);
-      continue;
-    }
-    const matches = normalized.includes("*")
-      ? luaFiles.filter((file) => scriptReferenceMatches(normalized, file.relative)).map((file) => file.relative)
-      : nodeFs.existsSync(nodePath.join(resourcePath, normalized)) ? [normalized] : [];
-    if (matches.length === 0) throw new Error("auto_clientloader_lua_reference_unresolved");
-    for (const file of matches) {
-      converted.push(file);
-    }
+    expandedDeclarations.push({ ...entry, references });
   }
-  return { converted, remaining };
+  return { converted, declarations: expandedDeclarations };
 }
 
 function buildGenericAutoClientLoader(nodeFs, nodePath, source, resourcePath) {
   const newline = source.includes("\r\n") ? "\r\n" : "\n";
   const clientScan = scanStaticManifestDeclarations(source, new Set(["client_script", "client_scripts"]));
+  const sharedScan = scanStaticManifestDeclarations(source, new Set(["shared_script", "shared_scripts"]));
   if (clientScan.dynamic) throw new Error("auto_clientloader_dynamic_client_scripts");
-  if (clientScan.declarations.length === 0) return { content: source, entries: [], changed: false };
-  const references = clientScan.declarations.flatMap((entry) => entry.values);
-  const expanded = expandLuaClientReferences(nodeFs, nodePath, resourcePath, references);
+  if (sharedScan.dynamic) throw new Error("auto_clientloader_dynamic_shared_scripts");
+  const declarations = [
+    ...clientScan.declarations.map((declaration) => ({ lane: "client", declaration })),
+    ...sharedScan.declarations.map((declaration) => ({ lane: "shared", declaration })),
+  ].sort((left, right) => left.declaration.start - right.declaration.start);
+  if (declarations.length === 0) return { content: source, entries: [], changed: false };
+  const expanded = expandLuaClientReferences(nodeFs, nodePath, resourcePath, declarations);
   if (expanded.converted.length === 0) return { content: source, entries: [], changed: false };
-  const replacement = manifestListDeclaration("client_scripts", expanded.remaining, newline);
-  const withoutClientDeclarations = replaceStaticManifestDeclarations(source, clientScan, replacement);
+  const replacements = expanded.declarations.map((entry) => {
+    if (entry.lane === "client") {
+      const remaining = entry.references
+        .filter((reference) => !reference.converted)
+        .map((reference) => reference.reference);
+      return {
+        declaration: entry.declaration,
+        replacement: manifestListDeclaration("client_scripts", remaining, newline),
+      };
+    }
+    const lines = entry.references.map((reference) => (
+      `${reference.converted ? "server_script" : "shared_script"} ${quoteManifestValue(reference.reference)}`
+    ));
+    return {
+      declaration: entry.declaration,
+      replacement: lines.length > 0 ? `${lines.join(newline)}${newline}` : "",
+    };
+  });
+  const withoutClientDeclarations = replaceStaticManifestDeclarations(source, replacements);
   if (withoutClientDeclarations === null) throw new Error("auto_clientloader_manifest_rewrite_failed");
   const block = buildAutoClientLoaderBlock(expanded.converted, newline);
   return { content: `${block}${removeAutoClientLoaderBlock(withoutClientDeclarations)}`, entries: expanded.converted, changed: true };

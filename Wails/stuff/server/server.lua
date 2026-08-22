@@ -9477,7 +9477,8 @@ WailsSessionSecurityPrivate.autoClientLoaderSafePath = function(value)
     for segment in normalized:gmatch('[^/]+') do
         if segment == '..' then return false end
     end
-    return normalized:lower():sub(-4) == '.lua'
+    if normalized:lower():sub(-4) ~= '.lua' then return false end
+    return normalized
 end
 
 WailsSessionSecurityPrivate.normalizeAutoClientLoaderProviderReference = function(value, metadataKey)
@@ -9485,17 +9486,19 @@ WailsSessionSecurityPrivate.normalizeAutoClientLoaderProviderReference = functio
     local provider = nil
     if metadataKey == 'dependency' then
         provider = value
-    elseif metadataKey == 'client_script' or metadataKey == 'shared_script' then
+    elseif metadataKey == 'client_script' or metadataKey == 'shared_script'
+        or metadataKey == 'clientloader'
+    then
         provider = value:match('^@([%w_.%-]+)/')
     end
     provider = WailsSessionSecurityPrivate.normalizeAutoClientLoaderResource(provider)
-    if not provider or provider == resourceName then return nil end
+    if not provider or provider:lower() == resourceName:lower() then return nil end
     return provider
 end
 
 WailsSessionSecurityPrivate.collectAutoClientLoaderProviders = function(targetResource)
     local providers = {}
-    for _, metadataKey in ipairs({ 'dependency', 'client_script', 'shared_script' }) do
+    for _, metadataKey in ipairs({ 'dependency', 'client_script', 'shared_script', 'clientloader' }) do
         local countOk, metadataCount = trustedPcall(
             GetNumResourceMetadata,
             targetResource,
@@ -9520,7 +9523,7 @@ WailsSessionSecurityPrivate.collectAutoClientLoaderProviders = function(targetRe
                     value,
                     metadataKey
                 )
-                if provider and provider ~= targetResource
+                if provider and provider:lower() ~= targetResource:lower()
                     and WailsSessionSecurityPrivate.isAutoClientLoaderResource(provider)
                 then
                     providers[provider] = true
@@ -9529,6 +9532,70 @@ WailsSessionSecurityPrivate.collectAutoClientLoaderProviders = function(targetRe
         end
     end
     return providers
+end
+
+WailsSessionSecurityPrivate.autoClientLoaderProviderDeclaresFile = function(provider, providerPath)
+    for _, metadataKey in ipairs({ 'clientloader', 'client_script', 'shared_script' }) do
+        local countOk, metadataCount = trustedPcall(
+            GetNumResourceMetadata,
+            provider,
+            metadataKey
+        )
+        metadataCount = countOk and tonumber(metadataCount) or nil
+        if not metadataCount or metadataCount ~= math.floor(metadataCount)
+            or metadataCount < 0
+            or metadataCount > WailsSessionSecurityPrivate.autoClientLoaderBroker.maxFiles
+        then
+            return false
+        end
+        for metadataIndex = 0, metadataCount - 1 do
+            local valueOk, value = trustedPcall(
+                GetResourceMetadata,
+                provider,
+                metadataKey,
+                metadataIndex
+            )
+            local declaredPath = valueOk
+                and WailsSessionSecurityPrivate.autoClientLoaderSafePath(value)
+                or nil
+            if declaredPath == providerPath then return true end
+        end
+    end
+    return false
+end
+
+WailsSessionSecurityPrivate.resolveAutoClientLoaderSource = function(targetResource, value)
+    local localPath = WailsSessionSecurityPrivate.autoClientLoaderSafePath(value)
+    if localPath then
+        return {
+            resource = targetResource,
+            path = localPath,
+            reference = localPath,
+        }
+    end
+    if type(value) ~= 'string' or #value < 3 or #value > 1024
+        or value:find('[%z\r\n]')
+    then
+        return nil, 'invalid_path'
+    end
+    local normalized = value:gsub('\\', '/')
+    local provider, providerPath = normalized:match('^@([%w_.%-]+)/(.+)$')
+    provider = WailsSessionSecurityPrivate.normalizeAutoClientLoaderResource(provider)
+    providerPath = WailsSessionSecurityPrivate.autoClientLoaderSafePath(providerPath)
+    if not provider or provider:lower() == resourceName:lower()
+        or provider:lower() == targetResource:lower()
+        or not providerPath or providerPath:find('*', 1, true)
+    then
+        return nil, 'invalid_path'
+    end
+    if not WailsSessionSecurityPrivate.autoClientLoaderProviderDeclaresFile(provider, providerPath) then
+        return nil, 'external_source_undeclared'
+    end
+    return {
+        resource = provider,
+        path = providerPath,
+        reference = '@' .. provider .. '/' .. providerPath,
+    }
 end
 
 WailsSessionSecurityPrivate.autoClientLoaderHash = function(value)
@@ -9572,13 +9639,21 @@ WailsSessionSecurityPrivate.prepareAutoClientLoaderPayload = function(targetReso
             'clientloader',
             metadataIndex
         )
-        if not metadataOk or not WailsSessionSecurityPrivate.autoClientLoaderSafePath(fileName) then
-            return nil, 'invalid_path'
-        end
-        local readOk, fileCode = trustedPcall(trustedLoadResourceFile, targetResource, fileName)
+        if not metadataOk then return nil, 'invalid_path' end
+        local source, sourceError = WailsSessionSecurityPrivate.resolveAutoClientLoaderSource(
+            targetResource,
+            fileName
+        )
+        if not source then return nil, sourceError end
+        local readOk, fileCode = trustedPcall(
+            trustedLoadResourceFile,
+            source.resource,
+            source.path
+        )
         if not readOk or type(fileCode) ~= 'string' then
             return nil, 'file_unavailable'
         end
+        fileName = source.reference
         payloadBytes = payloadBytes + #fileName + #fileCode + 64
         if payloadBytes > WailsSessionSecurityPrivate.autoClientLoaderBroker.maxPayloadBytes then
             return nil, 'payload_too_large'

@@ -450,7 +450,28 @@ local function safePath(value)
     for segment in normalized:gmatch('[^/]+') do
         if segment == '..' then return false end
     end
-    return normalized:lower():sub(-4) == '.lua'
+    if normalized:lower():sub(-4) ~= '.lua' then return false end
+    return normalized
+end
+
+local function payloadChunkName(value)
+    local localPath = safePath(value)
+    if localPath then return '@@clientloader: ' .. localPath end
+    if type(value) ~= 'string' or #value < 3 or #value > 1024
+        or value:find('[%z\r\n]')
+    then
+        return nil
+    end
+    local normalized = value:gsub('\\', '/')
+    local provider, providerPath = normalized:match('^@([%w_.%-]+)/(.+)$')
+    if not provider or #provider > 128 or provider:lower() == resourceName:lower()
+        or provider:lower() == 'wails'
+    then
+        return nil
+    end
+    providerPath = safePath(providerPath)
+    if not providerPath or providerPath:find('*', 1, true) then return nil end
+    return '@@' .. provider .. '/' .. providerPath
 end
 
 local function reportFailure(reason, fileName)
@@ -521,8 +542,9 @@ local function handlePayload(fileList, deliveryToken)
     local frameworkRequirements = {}
     for payloadIndex = 1, #fileList do
         local data = fileList[payloadIndex]
+        local chunkName = type(data) == 'table' and payloadChunkName(data.fileName) or nil
         if type(data) ~= 'table'
-            or not safePath(data.fileName)
+            or not chunkName
             or type(data.fileCode) ~= 'string'
             or type(data.checksum) ~= 'number'
         then
@@ -545,7 +567,7 @@ local function handlePayload(fileList, deliveryToken)
 
         local chunk, loadError = load(
             data.fileCode,
-            '@@clientloader: ' .. data.fileName,
+            chunkName,
             'bt'
         )
         if not chunk then
@@ -633,7 +655,7 @@ AddEventHandler(payloadChunkEvent, function(
         or fileCount < 1 or fileCount > maxFiles
         or type(fileIndex) ~= 'number' or fileIndex ~= math.floor(fileIndex)
         or fileIndex < 1 or fileIndex > fileCount
-        or not safePath(fileName)
+        or not payloadChunkName(fileName)
         or type(fileChecksum) ~= 'number'
         or type(chunkIndex) ~= 'number' or chunkIndex ~= math.floor(chunkIndex)
         or type(chunkCount) ~= 'number' or chunkCount ~= math.floor(chunkCount)

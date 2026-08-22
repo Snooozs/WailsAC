@@ -265,11 +265,11 @@ const autoClientLoaderProviderCollectionResults = runLuaVector(`
     dependency = { 'Wails', 'PolyZone', '/server:7290' },
     client_script = {
       '@Wails/stuff/clientloader/clientloader.lua',
-      '@PolyZone/BoxZone.lua',
       '@native_provider/client.lua',
       'client/main.lua',
     },
     shared_script = { '@qb-core/shared/locale.lua' },
+    clientloader = { '@PolyZone/BoxZone.lua', 'client/main.lua' },
   }
   WailsSessionSecurityPrivate = {
     autoClientLoaderBroker = { maxFiles = 1024 },
@@ -299,8 +299,73 @@ const autoClientLoaderProviderCollectionResults = runLuaVector(`
 assert.deepEqual(
   autoClientLoaderProviderCollectionResults,
   ['', 1, 1, 0, 0],
-  "only managed providers declared as dependencies or cross-resource scripts may gate a payload",
+  "managed providers moved into clientloader metadata must continue to gate dependent payloads",
 );
+
+const autoClientLoaderPayloadStart = serverLua.indexOf(
+  "WailsSessionSecurityPrivate.normalizeAutoClientLoaderResource = function",
+);
+const autoClientLoaderPayloadEnd = serverLua.indexOf(
+  "WailsSessionSecurityPrivate.isAutoClientLoaderSessionReady = function",
+  autoClientLoaderPayloadStart,
+);
+assert.ok(autoClientLoaderPayloadStart >= 0
+  && autoClientLoaderPayloadEnd > autoClientLoaderPayloadStart);
+const autoClientLoaderPayloadHelpers = serverLua.slice(
+  autoClientLoaderPayloadStart,
+  autoClientLoaderPayloadEnd,
+);
+const autoClientLoaderExternalPayloadResults = runLuaVector(`
+  resourceName = 'Wails'
+  trustedPcall = pcall
+  local metadata = {
+    consumer = {
+      dependency = { 'PolyZone' },
+      clientloader = { '@PolyZone/client.lua', 'client/main.lua' },
+    },
+    PolyZone = {
+      clientloader = { 'client.lua' },
+    },
+    forged = {
+      clientloader = { '@PolyZone/server/secret.lua' },
+    },
+  }
+  local files = {
+    ['PolyZone/client.lua'] = "loaderOrder = (loaderOrder or '') .. 'provider,'",
+    ['consumer/client/main.lua'] = "loaderOrder = (loaderOrder or '') .. 'consumer'",
+    ['PolyZone/server/secret.lua'] = 'serverSecret = true',
+  }
+  WailsSessionSecurityPrivate = {
+    autoClientLoaderBroker = {
+      maxFiles = 1024,
+      maxPayloadBytes = 200 * 1024 * 1024,
+      payloads = {},
+    },
+  }
+  function WailsSessionSecurityPrivate.isAutoClientLoaderResource(value)
+    return metadata[value] ~= nil
+  end
+  function GetNumResourceMetadata(target, key)
+    return metadata[target] and metadata[target][key] and #metadata[target][key] or 0
+  end
+  function GetResourceMetadata(target, key, index)
+    return metadata[target] and metadata[target][key] and metadata[target][key][index + 1] or nil
+  end
+  function trustedLoadResourceFile(target, fileName)
+    return files[target .. '/' .. fileName]
+  end
+  ${autoClientLoaderPayloadHelpers}
+  local prepared, failure = WailsSessionSecurityPrivate.prepareAutoClientLoaderPayload('consumer')
+  local forged, forgedFailure = WailsSessionSecurityPrivate.prepareAutoClientLoaderPayload('forged')
+  return failure or '', prepared and #prepared.files or 0,
+    prepared and prepared.files[1].fileName or '',
+    prepared and prepared.files[2].fileName or '',
+    prepared and prepared.providers.PolyZone and 1 or 0,
+    forged and 1 or 0, forgedFailure or ''
+`, 7);
+assert.deepEqual(autoClientLoaderExternalPayloadResults, [
+  '', 2, '@PolyZone/client.lua', 'client/main.lua', 1, 0, 'external_source_undeclared',
+], "the broker must read only provider-declared external Lua and preserve its payload position");
 
 const autoClientLoaderUnreadyStart = serverLua.indexOf(
   "WailsSessionSecurityPrivate.autoClientLoaderUnreadyProviders = function",
@@ -528,6 +593,63 @@ assert.deepEqual(
   [1, 1, 1, 0, 1],
   "the tiny client bootstrap must request, ACK, execute exactly once, and report success",
 );
+
+const clientloaderCrossResourceOrderResults = runLuaVector(`
+  local handlers, threads = {}, {}
+  local timer, successes, failures = 0, 0, 0
+  local providerCode = [[
+    local sourceName = debug.getinfo(1, 'S').source
+    clientloaderCrossSource = sourceName
+    clientloaderCrossOrder = (clientloaderCrossOrder or '') .. 'provider,'
+  ]]
+  local consumerCode = [[
+    clientloaderCrossOrder = (clientloaderCrossOrder or '') .. 'consumer'
+  ]]
+  local function payloadHash(value)
+    local hash = 5381
+    for index = 1, #value do
+      hash = ((hash * 33) + string.byte(value, index)) % 0xFFFFFFFF
+    end
+    return hash
+  end
+  function IsDuplicityVersion() return false end
+  function GetCurrentResourceName() return 'consumer' end
+  function GetInvokingResource() return nil end
+  function GetGameTimer() return timer end
+  function Wait(milliseconds) timer = timer + milliseconds end
+  function RegisterNetEvent(_) end
+  function AddEventHandler(name, callback) handlers[name] = callback end
+  function CreateThread(callback) threads[#threads + 1] = callback end
+  function print(_) end
+  source = 0
+  function TriggerServerEvent(name, first, second)
+    if name == '__wails_clientloader:request' then
+      source = 65535
+      handlers['__wails_clientloader:payload:consumer']({
+        { fileName = '@PolyZone/client.lua', fileCode = providerCode,
+          checksum = payloadHash(providerCode) },
+        { fileName = 'client/main.lua', fileCode = consumerCode,
+          checksum = payloadHash(consumerCode) },
+      }, '0123456789abcdef0123456789abcdef')
+      source = 0
+    elseif name == '__wails_clientloader:bootstrap' then
+      source = 65535
+      handlers['__wails_clientloader:bootstrap-ack'](first, second)
+      source = 0
+    elseif name == '__wails_clientloader:success' then
+      successes = successes + 1
+    elseif name == '__wails_clientloader:failure' then
+      failures = failures + 1
+    end
+  end
+  ${clientloaderLua}
+  assert(#threads == 1)
+  threads[1]()
+  return clientloaderCrossOrder or '', clientloaderCrossSource or '', successes, failures
+`, 4);
+assert.deepEqual(clientloaderCrossResourceOrderResults, [
+  'provider,consumer', '@@PolyZone/client.lua', 1, 0,
+], "external provider Lua must retain its source identity and execute before the local payload");
 
 const clientloaderDynamicExportResults = runLuaVector(`
   local handlers, threads = {}, {}
@@ -1712,6 +1834,36 @@ assert.deepEqual(luaDeclaredExternalResults, [
   "framework:setup|@es_extended/imports.lua",
   "framework:ready|@ox_lib/modules/init.lua",
 ], "only exact or wildcard manifest-declared external Lua chunks may create bridge intents");
+
+const luaDeclaredClientloaderExternalResults = runLuaVector(`
+  local sent, intents = {}, {}
+  function IsDuplicityVersion() return false end
+  function GetCurrentResourceName() return 'managed_resource' end
+  function GetInvokingResource() return __wailsTestInvokingResource end
+  function GetNumResourceMetadata(_, key) return key == 'clientloader' and 1 or 0 end
+  function GetResourceMetadata(_, key, index)
+    if key == 'clientloader' and index == 0 then return '@PolyZone/client.lua' end
+  end
+  function TriggerServerEvent(eventName) sent[#sent + 1] = eventName end
+  exports = { Wails = {} }
+  function exports.Wails:RegisterInstalledEventBridge()
+    return function(eventName, file)
+      intents[#intents + 1] = eventName .. '|' .. file
+      return true
+    end
+  end
+  function exports.Wails:ObserveInstalledAction() return true end
+  ${sharedLua}
+  ${activateLuaInstalledRuntime}
+  assert(load("return function() TriggerServerEvent('polyzone:ready') end",
+    '@@PolyZone/client.lua'))()()
+  assert(load("return function() TriggerServerEvent('polyzone:forged') end",
+    '@@PolyZone/BoxZone.lua'))()()
+  return #sent, #intents, sent[1], intents[1]
+`, 4);
+assert.deepEqual(luaDeclaredClientloaderExternalResults, [
+  1, 1, 'polyzone:ready', 'polyzone:ready|@PolyZone/client.lua',
+], "only exact external files moved into clientloader metadata may retain managed caller trust");
 
 const luaFrameworkCallbackProtocolResults = runLuaVector(`
   local sent, bridgeCalls = {}, 0
@@ -3473,13 +3625,21 @@ try {
   }
 
   fs.mkdirSync(path.join(genericPath, "client"));
+  fs.mkdirSync(path.join(genericPath, "shared"));
   fs.writeFileSync(path.join(genericPath, "client", "a.lua"), "print('a')\n");
   fs.writeFileSync(path.join(genericPath, "client", "b.lua"), "print('b')\n");
+  fs.writeFileSync(path.join(genericPath, "shared", "config.lua"), "Config = {}\n");
   fs.writeFileSync(path.join(genericPath, "client.js"), "console.log('js');\n");
   const genericOriginal = [
     "fx_version 'cerulean'",
+    "shared_scripts {",
+    "    '@qb-core/shared/locale.lua',",
+    "    'shared/config.lua',",
+    "}",
     "client_scripts {",
+    "    '@PolyZone/client.lua',",
     "    'client/*.lua',",
+    "    '@PolyZone/BoxZone.lua',",
     "    'client.js',",
     "}",
     "ui_page 'web/index.html'",
@@ -3637,7 +3797,11 @@ try {
 
   const genericResource = {
     name: "generic", path: genericPath, manifest: "fxmanifest.lua", hasLua: true, hasJs: true, ignore: false,
-    scripts: { client: ["client/*.lua", "client.js"], server: [], shared: [] },
+    scripts: {
+      client: ["@PolyZone/client.lua", "client/*.lua", "@PolyZone/BoxZone.lua", "client.js"],
+      server: [],
+      shared: ["@qb-core/shared/locale.lua", "shared/config.lua"],
+    },
     clientloader: { entries: [] },
   };
   const coreResource = {
@@ -3774,7 +3938,25 @@ try {
   assert.match(genericInstalledManifest, /wails_auto_clientloader '1'/);
   assert.doesNotMatch(genericInstalledManifest, /wails_clientloader_compat/);
   assert.match(genericInstalledManifest, /client_script '@Wails\/stuff\/clientloader\/clientloader\.lua'/);
-  assert.match(genericInstalledManifest, /clientloader \{[\s\S]*'client\/a\.lua'[\s\S]*'client\/b\.lua'/);
+  const genericLoaderBlock = genericInstalledManifest.match(
+    /clientloader \{([\s\S]*?)\}\s*-- \/Wails auto clientloader/,
+  );
+  assert.ok(genericLoaderBlock);
+  assert.deepEqual(
+    [...genericLoaderBlock[1].matchAll(/'([^']+)'/g)].map((match) => match[1]),
+    [
+      '@qb-core/shared/locale.lua',
+      'shared/config.lua',
+      '@PolyZone/client.lua',
+      'client/a.lua',
+      'client/b.lua',
+      '@PolyZone/BoxZone.lua',
+    ],
+    "shared, external and local Lua must keep their original manifest order in one payload",
+  );
+  assert.match(genericInstalledManifest, /server_script '@qb-core\/shared\/locale\.lua'/);
+  assert.match(genericInstalledManifest, /server_script 'shared\/config\.lua'/);
+  assert.doesNotMatch(genericInstalledManifest, /(?:client|shared)_scripts?[^\n]*@PolyZone/);
   assert.match(genericInstalledManifest, /client_scripts \{[\s\S]*'client\.js'/);
   assert.match(genericInstalledManifest, /ui_page 'web\/index\.html'/);
   assert.ok(fs.existsSync(path.join(genericPath, ".wails-clientloader-state.json")));
