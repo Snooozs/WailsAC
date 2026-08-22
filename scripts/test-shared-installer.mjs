@@ -46,8 +46,13 @@ assert.match(clientloaderLua, /local maxPayloadBytes = 200 \* 1024 \* 1024/);
 assert.match(clientloaderLua, /local chunkBytes = 64 \* 1024/);
 assert.match(clientloaderLua, /local exportReadinessTimeoutMs = 60000/);
 assert.match(clientloaderLua, /__cfx_export_%s_%s/);
-assert.match(clientloaderLua, /waitForDynamicExports\(exportDependencies\)/);
+assert.match(clientloaderLua, /waitForDynamicExports\(\s*exportDependencies,/);
 assert.match(clientloaderLua, /export_readiness_timeout/);
+assert.match(clientloaderLua, /readinessExport = 'getSharedObject'/);
+assert.match(clientloaderLua, /readinessExport = 'GetCoreObject'/);
+assert.match(clientloaderLua, /readinessExport = 'hasLoaded'/);
+assert.match(clientloaderLua, /waitForFrameworks\(/);
+assert.match(clientloaderLua, /framework_readiness_timeout/);
 assert.match(clientloaderLua, /payload-chunk:/);
 assert.match(clientloaderLua, /chunkAckEvent/);
 assert.match(clientloaderLua, /local lastProgressAt = nil/);
@@ -489,6 +494,224 @@ assert.deepEqual(
   clientloaderDynamicExportResults,
   [1, 1, 0, 3, 3, 0, 0, 1],
   "dynamic exports must be re-probed without executing the payload or treating comments and strings as dependencies",
+);
+
+const clientloaderFrameworkReadinessResults = runLuaVector(`
+  local handlers, threads = {}, {}
+  local timer, successes, failures, unexpectedStates = 0, 0, 0, 0
+  local executedBeforeReady = false
+  local resolutionCounts = { esx = 0, qbcore = 0, ox_lib = 0, qbox = 0 }
+  local getterCounts = { esx = 0, qbcore = 0, ox_lib = 0 }
+  local payloadCode = [=[
+-- ESX.PlayerData and QBCore.Functions and lib.notify and QBX.PlayerData
+local documentation = "cache.ped ESX.GetPlayerData QBCore.Functions lib.notify QBX.PlayerData"
+if false then
+  local esxData = ESX.PlayerData
+  local qbData = QBCore.Functions.GetPlayerData()
+  lib.notify({})
+  local ped = cache.ped
+  local qboxData = QBX.PlayerData
+end
+frameworkPayloadExecuted = (frameworkPayloadExecuted or 0) + 1
+]=]
+  local function payloadHash(value)
+    local hash = 5381
+    for index = 1, #value do
+      hash = ((hash * 33) + string.byte(value, index)) % 0xFFFFFFFF
+    end
+    return hash
+  end
+  function IsDuplicityVersion() return false end
+  function GetCurrentResourceName() return 'framework-consumer' end
+  function GetInvokingResource() return nil end
+  function GetGameTimer() return timer end
+  function Wait(milliseconds) timer = timer + milliseconds end
+  function RegisterNetEvent(_) end
+  function AddEventHandler(name, callback) handlers[name] = callback end
+  function CreateThread(callback) threads[#threads + 1] = callback end
+  function print(_) end
+  function GetResourceState(name)
+    if name == 'es_extended' or name == 'qb-core'
+        or name == 'ox_lib' or name == 'qbx_core'
+    then
+      return 'started'
+    end
+    unexpectedStates = unexpectedStates + 1
+    return 'missing'
+  end
+  local function noteProbe(framework)
+    if frameworkPayloadExecuted then executedBeforeReady = true end
+    resolutionCounts[framework] = resolutionCounts[framework] + 1
+  end
+  function TriggerEvent(name, callback)
+    if name == '__cfx_export_es_extended_getSharedObject' then
+      noteProbe('esx')
+      callback(function()
+        getterCounts.esx = getterCounts.esx + 1
+        if getterCounts.esx < 3 then return {} end
+        return {
+          PlayerData = {}, GetPlayerData = function() end,
+          TriggerServerCallback = function() end,
+        }
+      end)
+    elseif name == '__cfx_export_qb-core_GetCoreObject' then
+      noteProbe('qbcore')
+      callback(function()
+        getterCounts.qbcore = getterCounts.qbcore + 1
+        if getterCounts.qbcore < 3 then return { Functions = {} } end
+        return {
+          PlayerData = {},
+          Functions = { GetPlayerData = function() end, TriggerCallback = function() end },
+        }
+      end)
+    elseif name == '__cfx_export_ox_lib_hasLoaded' then
+      noteProbe('ox_lib')
+      callback(function()
+        getterCounts.ox_lib = getterCounts.ox_lib + 1
+        return getterCounts.ox_lib >= 3
+      end)
+    elseif name == '__cfx_export_qbx_core_GetPlayerData' then
+      noteProbe('qbox')
+      if resolutionCounts.qbox >= 3 then callback(function() return nil end) end
+    end
+  end
+  source = 0
+  function TriggerServerEvent(name, first, second)
+    if name == '__wails_clientloader:request' then
+      source = 65535
+      handlers['__wails_clientloader:payload:framework-consumer']({{
+        fileName = 'client/main.lua',
+        fileCode = payloadCode,
+        checksum = payloadHash(payloadCode),
+      }}, '0123456789abcdef0123456789abcdef')
+      source = 0
+    elseif name == '__wails_clientloader:bootstrap' then
+      source = 65535
+      handlers['__wails_clientloader:bootstrap-ack'](first, second)
+      source = 0
+    elseif name == '__wails_clientloader:success' then
+      successes = successes + 1
+    elseif name == '__wails_clientloader:failure' then
+      failures = failures + 1
+    end
+  end
+  ${clientloaderLua}
+  threads[1]()
+  return successes, failures, timer, unexpectedStates,
+    getterCounts.esx, getterCounts.qbcore, getterCounts.ox_lib,
+    resolutionCounts.qbox, executedBeforeReady and 1 or 0,
+    frameworkPayloadExecuted or 0
+`, 10);
+assert.deepEqual(
+  clientloaderFrameworkReadinessResults,
+  [1, 0, 1350, 0, 3, 3, 3, 3, 0, 1],
+  "ESX, QBCore, ox_lib, and Qbox readiness must be established before payload execution",
+);
+
+const clientloaderOwnFrameworkResults = runLuaVector(`
+  local handlers, threads = {}, {}
+  local timer, probes, successes, failures = 0, 0, 0, 0
+  local payloadCode = "if false then QBCore.Functions.GetPlayerData() end\\nownFrameworkExecuted = true\\n"
+  local function payloadHash(value)
+    local hash = 5381
+    for index = 1, #value do
+      hash = ((hash * 33) + string.byte(value, index)) % 0xFFFFFFFF
+    end
+    return hash
+  end
+  function IsDuplicityVersion() return false end
+  function GetCurrentResourceName() return 'qb-core' end
+  function GetInvokingResource() return nil end
+  function GetGameTimer() return timer end
+  function Wait(milliseconds) timer = timer + milliseconds end
+  function RegisterNetEvent(_) end
+  function AddEventHandler(name, callback) handlers[name] = callback end
+  function CreateThread(callback) threads[#threads + 1] = callback end
+  function print(_) end
+  function GetResourceState(_) probes = probes + 1 return 'started' end
+  function TriggerEvent(_, _) probes = probes + 1 end
+  source = 0
+  function TriggerServerEvent(name, first, second)
+    if name == '__wails_clientloader:request' then
+      source = 65535
+      handlers['__wails_clientloader:payload:qb-core']({{
+        fileName = 'client/functions.lua', fileCode = payloadCode,
+        checksum = payloadHash(payloadCode),
+      }}, 'abcdef0123456789abcdef0123456789')
+      source = 0
+    elseif name == '__wails_clientloader:bootstrap' then
+      source = 65535
+      handlers['__wails_clientloader:bootstrap-ack'](first, second)
+      source = 0
+    elseif name == '__wails_clientloader:success' then
+      successes = successes + 1
+    elseif name == '__wails_clientloader:failure' then
+      failures = failures + 1
+    end
+  end
+  ${clientloaderLua}
+  threads[1]()
+  return probes, successes, failures, ownFrameworkExecuted and 1 or 0
+`, 4);
+assert.deepEqual(
+  clientloaderOwnFrameworkResults,
+  [0, 1, 0, 1],
+  "a framework resource must never wait on readiness that its own payload establishes",
+);
+
+const clientloaderFrameworkTimeoutResults = runLuaVector(`
+  local handlers, threads = {}, {}
+  local timer, failures, bootstraps = 0, 0, 0
+  local failureReason, failureFramework = '', ''
+  local payloadCode = "if false then lib.notify({}) end\\nframeworkTimeoutExecuted = true\\n"
+  local function payloadHash(value)
+    local hash = 5381
+    for index = 1, #value do
+      hash = ((hash * 33) + string.byte(value, index)) % 0xFFFFFFFF
+    end
+    return hash
+  end
+  function IsDuplicityVersion() return false end
+  function GetCurrentResourceName() return 'broken-framework-consumer' end
+  function GetInvokingResource() return nil end
+  function GetGameTimer() return timer end
+  function Wait(milliseconds) timer = timer + milliseconds end
+  function RegisterNetEvent(_) end
+  function AddEventHandler(name, callback) handlers[name] = callback end
+  function CreateThread(callback) threads[#threads + 1] = callback end
+  function print(_) end
+  function GetResourceState(name) return name == 'ox_lib' and 'started' or 'missing' end
+  function TriggerEvent(name, callback)
+    if name == '__cfx_export_ox_lib_hasLoaded' then
+      callback(function() return 'ox_lib_not_loaded' end)
+    end
+  end
+  source = 0
+  function TriggerServerEvent(name, first, second, third)
+    if name == '__wails_clientloader:request' then
+      source = 65535
+      handlers['__wails_clientloader:payload:broken-framework-consumer']({{
+        fileName = 'client/main.lua', fileCode = payloadCode,
+        checksum = payloadHash(payloadCode),
+      }}, 'fedcba9876543210fedcba9876543210')
+      source = 0
+    elseif name == '__wails_clientloader:bootstrap' then
+      bootstraps = bootstraps + 1
+    elseif name == '__wails_clientloader:failure' then
+      failures = failures + 1
+      failureReason = second
+      failureFramework = third
+    end
+  end
+  ${clientloaderLua}
+  threads[1]()
+  return failures, bootstraps, timer, failureReason, failureFramework,
+    frameworkTimeoutExecuted and 1 or 0
+`, 6);
+assert.deepEqual(
+  clientloaderFrameworkTimeoutResults,
+  [1, 0, 61000, "framework_readiness_timeout", "ox_lib", 0],
+  "a recognized but incomplete framework must fail closed after the shared bounded readiness window",
 );
 
 const clientloaderMissingExportResults = runLuaVector(`

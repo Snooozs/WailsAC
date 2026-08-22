@@ -43,6 +43,105 @@ local acknowledgedBootstrapToken = nil
 local lastProgressAt = nil
 local chunkTransfer = nil
 
+local frameworkDefinitions = {
+    esx = {
+        provider = 'es_extended',
+        readinessExport = 'getSharedObject',
+    },
+    qbcore = {
+        provider = 'qb-core',
+        readinessExport = 'GetCoreObject',
+    },
+    ox_lib = {
+        provider = 'ox_lib',
+        readinessExport = 'hasLoaded',
+    },
+    qbox = {
+        provider = 'qbx_core',
+        readinessExport = 'GetPlayerData',
+        registrationIsReady = true,
+    },
+}
+
+local frameworkProviderHints = {
+    ['es_extended'] = 'esx',
+    ['qb-core'] = 'qbcore',
+    ['ox_lib'] = 'ox_lib',
+    ['qbx_core'] = 'qbox',
+}
+
+local frameworkMemberHints = {
+    ESX = {
+        framework = 'esx',
+        members = {
+            Game = true,
+            GetPlayerData = true,
+            IsPlayerLoaded = true,
+            PlayerData = true,
+            RegisterClientCallback = true,
+            RegisterInput = true,
+            SecureNetEvent = true,
+            ShowNotification = true,
+            TriggerServerCallback = true,
+            UI = true,
+        },
+    },
+    QBCore = {
+        framework = 'qbcore',
+        members = {
+            ClientCallbacks = true,
+            Config = true,
+            Functions = true,
+            PlayerData = true,
+            ServerCallbacks = true,
+            Shared = true,
+        },
+    },
+    QBX = {
+        framework = 'qbox',
+        members = {
+            PlayerData = true,
+        },
+    },
+    lib = {
+        framework = 'ox_lib',
+        anyMember = true,
+        callable = true,
+    },
+    cache = {
+        framework = 'ox_lib',
+        members = {
+            coords = true,
+            game = true,
+            ped = true,
+            playerId = true,
+            resource = true,
+            seat = true,
+            serverId = true,
+            vehicle = true,
+            weapon = true,
+        },
+    },
+}
+
+local function frameworkBelongsToCurrentResource(frameworkName)
+    if frameworkName == 'esx' then return resourceName == 'es_extended' end
+    if frameworkName == 'qbcore' then
+        return resourceName == 'qb-core' or resourceName == 'qbx_core'
+    end
+    if frameworkName == 'ox_lib' then return resourceName == 'ox_lib' end
+    if frameworkName == 'qbox' then return resourceName == 'qbx_core' end
+    return false
+end
+
+local function addFrameworkRequirement(requirements, frameworkName)
+    if frameworkDefinitions[frameworkName]
+        and not frameworkBelongsToCurrentResource(frameworkName)
+    then
+        requirements[frameworkName] = true
+    end
+end
+
 local function isIdentifierStart(byte)
     return type(byte) == 'number'
         and ((byte >= 65 and byte <= 90) or (byte >= 97 and byte <= 122) or byte == 95)
@@ -170,7 +269,23 @@ local function parseExportDependency(value, index)
     return { provider = provider, exportName = exportName }
 end
 
-local function collectExportDependencies(value, dependencies)
+local function collectFrameworkMemberHint(value, identifier, index, requirements)
+    local hint = frameworkMemberHints[identifier]
+    if not hint then return end
+    local cursor = skipTrivia(value, index)
+    local accessByte = string.byte(value, cursor)
+    if hint.callable and accessByte == 40 then
+        addFrameworkRequirement(requirements, hint.framework)
+        return
+    end
+    if accessByte ~= 46 and accessByte ~= 58 then return end
+    local member = readIdentifier(value, skipTrivia(value, cursor + 1))
+    if member and (hint.anyMember or hint.members[member] == true) then
+        addFrameworkRequirement(requirements, hint.framework)
+    end
+end
+
+local function collectPayloadDependencies(value, dependencies, frameworks)
     local cursor = 1
     while cursor <= #value do
         local byte = string.byte(value, cursor)
@@ -186,6 +301,10 @@ local function collectExportDependencies(value, dependencies)
             if identifier == 'exports' then
                 local dependency = parseExportDependency(value, nextCursor)
                 if dependency and dependency.provider ~= resourceName then
+                    addFrameworkRequirement(
+                        frameworks,
+                        frameworkProviderHints[dependency.provider]
+                    )
                     local key = dependency.provider .. '\0' .. dependency.exportName
                     if dependencies[key] == nil then
                         dependencies[key] = dependency
@@ -193,6 +312,8 @@ local function collectExportDependencies(value, dependencies)
                         if dependencies.count > maxExportDependencies then return false end
                     end
                 end
+            else
+                collectFrameworkMemberHint(value, identifier, nextCursor, frameworks)
             end
             cursor = nextCursor
         else
@@ -202,25 +323,31 @@ local function collectExportDependencies(value, dependencies)
     return true
 end
 
-local function probeDynamicExport(dependency)
+local function resolveDynamicExport(dependency)
     local provider = dependency.provider == 'txAdmin' and 'monitor' or dependency.provider
     local state = GetResourceState(provider)
     if state ~= 'started' and state ~= 'starting' then return nil end
-    local registered = false
+    local resolvedExport = false
     local eventOk = pcall(
         TriggerEvent,
         ('__cfx_export_%s_%s'):format(provider, dependency.exportName),
         function(exportValue)
-            if type(exportValue) == 'function' then registered = true end
+            if type(exportValue) == 'function' then resolvedExport = exportValue end
         end
     )
-    return eventOk and registered
+    return eventOk and resolvedExport or false
 end
 
-local function waitForDynamicExports(dependencies)
+local function probeDynamicExport(dependency)
+    local resolvedExport = resolveDynamicExport(dependency)
+    if resolvedExport == nil then return nil end
+    return type(resolvedExport) == 'function'
+end
+
+local function waitForDynamicExports(dependencies, deadline)
     local pending = {}
     for key, dependency in pairs(dependencies) do
-        if key ~= 'count' and probeDynamicExport(dependency) ~= nil then
+        if key ~= 'count' and probeDynamicExport(dependency) == false then
             pending[#pending + 1] = dependency
         end
     end
@@ -230,7 +357,6 @@ local function waitForDynamicExports(dependencies)
         return left.provider < right.provider
     end)
 
-    local deadline = GetGameTimer() + exportReadinessTimeoutMs
     while not failed and #pending > 0 and GetGameTimer() < deadline do
         local unresolved = {}
         for index = 1, #pending do
@@ -245,6 +371,60 @@ local function waitForDynamicExports(dependencies)
     end
     local first = pending[1]
     return false, first and (first.provider .. ':' .. first.exportName) or resourceName
+end
+
+local function probeFrameworkReadiness(frameworkName)
+    local definition = frameworkDefinitions[frameworkName]
+    if not definition then return false end
+    local resolvedExport = resolveDynamicExport({
+        provider = definition.provider,
+        exportName = definition.readinessExport,
+    })
+    if resolvedExport == nil then return nil end
+    if type(resolvedExport) ~= 'function' then return false end
+    if definition.registrationIsReady then return true end
+
+    local ok, framework = pcall(resolvedExport)
+    if not ok then return false end
+    if frameworkName == 'ox_lib' then return framework == true end
+    if type(framework) ~= 'table' then return false end
+    if frameworkName == 'esx' then
+        return type(framework.PlayerData) == 'table'
+            and type(framework.GetPlayerData) == 'function'
+            and type(framework.TriggerServerCallback) == 'function'
+    end
+    if frameworkName == 'qbcore' then
+        return type(framework.PlayerData) == 'table'
+            and type(framework.Functions) == 'table'
+            and type(framework.Functions.GetPlayerData) == 'function'
+            and type(framework.Functions.TriggerCallback) == 'function'
+    end
+    return false
+end
+
+local function waitForFrameworks(frameworks, deadline)
+    local pending = {}
+    for frameworkName in pairs(frameworks) do
+        if probeFrameworkReadiness(frameworkName) == false then
+            pending[#pending + 1] = frameworkName
+        end
+    end
+    if #pending == 0 then return true end
+    table.sort(pending)
+
+    while not failed and #pending > 0 and GetGameTimer() < deadline do
+        local unresolved = {}
+        for index = 1, #pending do
+            if probeFrameworkReadiness(pending[index]) ~= true then
+                unresolved[#unresolved + 1] = pending[index]
+            end
+        end
+        pending = unresolved
+        if #pending == 0 then return true end
+        lastProgressAt = GetGameTimer()
+        Wait(exportReadinessPollMs)
+    end
+    return false, pending[1] or resourceName
 end
 
 local function hashString(value)
@@ -338,6 +518,7 @@ local function handlePayload(fileList, deliveryToken)
     local totalBytes = 0
     local compiledLua = {}
     local exportDependencies = { count = 0 }
+    local frameworkRequirements = {}
     for payloadIndex = 1, #fileList do
         local data = fileList[payloadIndex]
         if type(data) ~= 'table'
@@ -353,7 +534,11 @@ local function handlePayload(fileList, deliveryToken)
             reportFailure('integrity_failed', data.fileName)
             return
         end
-        if not collectExportDependencies(data.fileCode, exportDependencies) then
+        if not collectPayloadDependencies(
+            data.fileCode,
+            exportDependencies,
+            frameworkRequirements
+        ) then
             reportFailure('too_many_export_dependencies', data.fileName)
             return
         end
@@ -377,9 +562,21 @@ local function handlePayload(fileList, deliveryToken)
         }
     end
 
-    local exportsReady, unresolvedExport = waitForDynamicExports(exportDependencies)
+    local readinessDeadline = GetGameTimer() + exportReadinessTimeoutMs
+    local exportsReady, unresolvedExport = waitForDynamicExports(
+        exportDependencies,
+        readinessDeadline
+    )
     if not exportsReady then
         reportFailure('export_readiness_timeout', unresolvedExport)
+        return
+    end
+    local frameworksReady, unresolvedFramework = waitForFrameworks(
+        frameworkRequirements,
+        readinessDeadline
+    )
+    if not frameworksReady then
+        reportFailure('framework_readiness_timeout', unresolvedFramework)
         return
     end
 
