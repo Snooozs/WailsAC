@@ -44,6 +44,10 @@ assert.match(clientloaderLua, /local requestEvent = '__wails_clientloader:reques
 assert.match(clientloaderLua, /local timeoutMs = 80000/);
 assert.match(clientloaderLua, /local maxPayloadBytes = 200 \* 1024 \* 1024/);
 assert.match(clientloaderLua, /local chunkBytes = 64 \* 1024/);
+assert.match(clientloaderLua, /local exportReadinessTimeoutMs = 60000/);
+assert.match(clientloaderLua, /__cfx_export_%s_%s/);
+assert.match(clientloaderLua, /waitForDynamicExports\(exportDependencies\)/);
+assert.match(clientloaderLua, /export_readiness_timeout/);
 assert.match(clientloaderLua, /payload-chunk:/);
 assert.match(clientloaderLua, /chunkAckEvent/);
 assert.match(clientloaderLua, /local lastProgressAt = nil/);
@@ -407,6 +411,136 @@ assert.deepEqual(
   clientloaderRuntimeResults,
   [1, 1, 1, 0, 1],
   "the tiny client bootstrap must request, ACK, execute exactly once, and report success",
+);
+
+const clientloaderDynamicExportResults = runLuaVector(`
+  local handlers, threads = {}, {}
+  local timer, requests, successes, failures = 0, 0, 0, 0
+  local probeCounts, unexpectedStates = {}, 0
+  local executedBeforeReady = false
+  local payloadCode = [=[
+-- exports['comment-only']:Nope()
+--[==[ exports['long-comment-only']:Nope() ]==]
+local documentation = "exports['string-only']:Nope()"
+if false then
+  exports['dependency']:GetThing()
+  exports.dependency.OtherThing()
+  exports [ 'optional' ] [ 'Ignored' ]()
+end
+clientloaderDynamicExecuted = (clientloaderDynamicExecuted or 0) + 1
+]=]
+  local function payloadHash(value)
+    local hash = 5381
+    for index = 1, #value do
+      hash = ((hash * 33) + string.byte(value, index)) % 0xFFFFFFFF
+    end
+    return hash
+  end
+  function IsDuplicityVersion() return false end
+  function GetCurrentResourceName() return 'dynamic-target' end
+  function GetInvokingResource() return nil end
+  function GetGameTimer() return timer end
+  function Wait(milliseconds) timer = timer + milliseconds end
+  function RegisterNetEvent(_) end
+  function AddEventHandler(name, callback) handlers[name] = callback end
+  function CreateThread(callback) threads[#threads + 1] = callback end
+  function print(_) end
+  function GetResourceState(name)
+    if name == 'dependency' then return 'started' end
+    if name == 'optional' then return 'stopped' end
+    unexpectedStates = unexpectedStates + 1
+    return 'missing'
+  end
+  function TriggerEvent(name, callback)
+    local exportName = name:match('^__cfx_export_dependency_(.+)$')
+    if not exportName then return end
+    if clientloaderDynamicExecuted then executedBeforeReady = true end
+    probeCounts[exportName] = (probeCounts[exportName] or 0) + 1
+    if probeCounts[exportName] >= 3 then callback(function() return true end) end
+  end
+  source = 0
+  function TriggerServerEvent(name, first, second)
+    if name == '__wails_clientloader:request' then
+      requests = requests + 1
+      source = 65535
+      handlers['__wails_clientloader:payload:dynamic-target']({{
+        fileName = 'client/main.lua',
+        fileCode = payloadCode,
+        checksum = payloadHash(payloadCode),
+      }}, '0123456789abcdef0123456789abcdef')
+      source = 0
+    elseif name == '__wails_clientloader:bootstrap' then
+      source = 65535
+      handlers['__wails_clientloader:bootstrap-ack'](first, second)
+      source = 0
+    elseif name == '__wails_clientloader:success' then
+      successes = successes + 1
+    elseif name == '__wails_clientloader:failure' then
+      failures = failures + 1
+    end
+  end
+  ${clientloaderLua}
+  threads[1]()
+  return requests, successes, failures, probeCounts.GetThing or 0,
+    probeCounts.OtherThing or 0, unexpectedStates,
+    executedBeforeReady and 1 or 0, clientloaderDynamicExecuted or 0
+`, 8);
+assert.deepEqual(
+  clientloaderDynamicExportResults,
+  [1, 1, 0, 3, 3, 0, 0, 1],
+  "dynamic exports must be re-probed without executing the payload or treating comments and strings as dependencies",
+);
+
+const clientloaderMissingExportResults = runLuaVector(`
+  local handlers, threads = {}, {}
+  local timer, failures, bootstraps = 0, 0, 0
+  local failureReason, failureDependency = '', ''
+  local payloadCode = "if false then exports['never']:Missing() end\\nmissingExportExecuted = true\\n"
+  local function payloadHash(value)
+    local hash = 5381
+    for index = 1, #value do
+      hash = ((hash * 33) + string.byte(value, index)) % 0xFFFFFFFF
+    end
+    return hash
+  end
+  function IsDuplicityVersion() return false end
+  function GetCurrentResourceName() return 'missing-target' end
+  function GetInvokingResource() return nil end
+  function GetGameTimer() return timer end
+  function Wait(milliseconds) timer = timer + milliseconds end
+  function RegisterNetEvent(_) end
+  function AddEventHandler(name, callback) handlers[name] = callback end
+  function CreateThread(callback) threads[#threads + 1] = callback end
+  function print(_) end
+  function GetResourceState(name) return name == 'never' and 'started' or 'missing' end
+  function TriggerEvent(_, _) end
+  source = 0
+  function TriggerServerEvent(name, first, second, third)
+    if name == '__wails_clientloader:request' then
+      source = 65535
+      handlers['__wails_clientloader:payload:missing-target']({{
+        fileName = 'client/main.lua',
+        fileCode = payloadCode,
+        checksum = payloadHash(payloadCode),
+      }}, 'abcdef0123456789abcdef0123456789')
+      source = 0
+    elseif name == '__wails_clientloader:bootstrap' then
+      bootstraps = bootstraps + 1
+    elseif name == '__wails_clientloader:failure' then
+      failures = failures + 1
+      failureReason = second
+      failureDependency = third
+    end
+  end
+  ${clientloaderLua}
+  threads[1]()
+  return failures, bootstraps, timer, failureReason, failureDependency,
+    missingExportExecuted and 1 or 0
+`, 6);
+assert.deepEqual(
+  clientloaderMissingExportResults,
+  [1, 0, 61000, "export_readiness_timeout", "never:Missing", 0],
+  "an active provider without its declared export must fail closed after a bounded wait and before payload execution",
 );
 
 const clientloaderChunkRuntimeResults = runLuaVector(`

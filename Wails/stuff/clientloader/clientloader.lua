@@ -31,6 +31,9 @@ local maxFiles = 1024
 local maxPayloadBytes = 200 * 1024 * 1024
 local chunkBytes = 64 * 1024
 local maxChunksPerFile = 4096
+local maxExportDependencies = 512
+local exportReadinessTimeoutMs = 60000
+local exportReadinessPollMs = 250
 
 local loaded = false
 local loading = false
@@ -39,6 +42,210 @@ local expectedBootstrapToken = nil
 local acknowledgedBootstrapToken = nil
 local lastProgressAt = nil
 local chunkTransfer = nil
+
+local function isIdentifierStart(byte)
+    return type(byte) == 'number'
+        and ((byte >= 65 and byte <= 90) or (byte >= 97 and byte <= 122) or byte == 95)
+end
+
+local function isIdentifierPart(byte)
+    return isIdentifierStart(byte) or (type(byte) == 'number' and byte >= 48 and byte <= 57)
+end
+
+local function skipLongBracket(value, index)
+    if string.byte(value, index) ~= 91 then return nil end
+    local cursor = index + 1
+    while string.byte(value, cursor) == 61 do cursor = cursor + 1 end
+    if string.byte(value, cursor) ~= 91 then return nil end
+    local closing = ']' .. string.rep('=', cursor - index - 1) .. ']'
+    local closeAt = string.find(value, closing, cursor + 1, true)
+    return closeAt and (closeAt + #closing) or (#value + 1)
+end
+
+local function skipShortString(value, index)
+    local quote = string.byte(value, index)
+    local cursor = index + 1
+    while cursor <= #value do
+        local byte = string.byte(value, cursor)
+        if byte == 92 then
+            cursor = cursor + 2
+        elseif byte == quote then
+            return cursor + 1
+        else
+            cursor = cursor + 1
+        end
+    end
+    return #value + 1
+end
+
+
+local function skipLineComment(value, index)
+    local lineEnd = string.find(value, '\n', index, true)
+    return lineEnd and (lineEnd + 1) or (#value + 1)
+end
+
+local function skipTrivia(value, index)
+    local cursor = index
+    while cursor <= #value do
+        local byte = string.byte(value, cursor)
+        if byte == 9 or byte == 10 or byte == 11 or byte == 12 or byte == 13 or byte == 32 then
+            cursor = cursor + 1
+        elseif byte == 45 and string.byte(value, cursor + 1) == 45 then
+            local longEnd = skipLongBracket(value, cursor + 2)
+            cursor = longEnd or skipLineComment(value, cursor + 2)
+        else
+            break
+        end
+    end
+    return cursor
+end
+
+local function readIdentifier(value, index)
+    if not isIdentifierStart(string.byte(value, index)) then return nil, index end
+    local cursor = index + 1
+    while isIdentifierPart(string.byte(value, cursor)) do cursor = cursor + 1 end
+    return string.sub(value, index, cursor - 1), cursor
+end
+
+local function readDependencyString(value, index)
+    local quote = string.byte(value, index)
+    if quote ~= 34 and quote ~= 39 then return nil, index end
+    local cursor = index + 1
+    local startAt = cursor
+    while cursor <= #value do
+        local byte = string.byte(value, cursor)
+        if byte == 92 then
+            return nil, skipShortString(value, index)
+        elseif byte == quote then
+            return string.sub(value, startAt, cursor - 1), cursor + 1
+        end
+        cursor = cursor + 1
+    end
+    return nil, #value + 1
+end
+
+
+local function readBracketedDependencyString(value, index)
+    if string.byte(value, index) ~= 91 then return nil, index end
+    local cursor = skipTrivia(value, index + 1)
+    local result
+    result, cursor = readDependencyString(value, cursor)
+    if not result then return nil, cursor end
+    cursor = skipTrivia(value, cursor)
+    if string.byte(value, cursor) ~= 93 then return nil, cursor end
+    return result, cursor + 1
+end
+
+local function parseExportDependency(value, index)
+    local cursor = skipTrivia(value, index)
+    local provider
+    if string.byte(value, cursor) == 91 then
+        provider, cursor = readBracketedDependencyString(value, cursor)
+    elseif string.byte(value, cursor) == 46 then
+        cursor = skipTrivia(value, cursor + 1)
+        provider, cursor = readIdentifier(value, cursor)
+    end
+    if type(provider) ~= 'string' or #provider < 1 or #provider > 128
+        or provider:find('[^%w_.%-]')
+    then
+        return nil
+    end
+
+    cursor = skipTrivia(value, cursor)
+    local accessByte = string.byte(value, cursor)
+    local exportName
+    if accessByte == 58 or accessByte == 46 then
+        cursor = skipTrivia(value, cursor + 1)
+        exportName, cursor = readIdentifier(value, cursor)
+    elseif accessByte == 91 then
+        exportName, cursor = readBracketedDependencyString(value, cursor)
+    end
+    if type(exportName) ~= 'string' or #exportName < 1 or #exportName > 128
+        or exportName:find('[^%w_.%-]')
+    then
+        return nil
+    end
+    cursor = skipTrivia(value, cursor)
+    if string.byte(value, cursor) ~= 40 then return nil end
+    return { provider = provider, exportName = exportName }
+end
+
+local function collectExportDependencies(value, dependencies)
+    local cursor = 1
+    while cursor <= #value do
+        local byte = string.byte(value, cursor)
+        if byte == 34 or byte == 39 then
+            cursor = skipShortString(value, cursor)
+        elseif byte == 45 and string.byte(value, cursor + 1) == 45 then
+            local longEnd = skipLongBracket(value, cursor + 2)
+            cursor = longEnd or skipLineComment(value, cursor + 2)
+        elseif byte == 91 then
+            cursor = skipLongBracket(value, cursor) or (cursor + 1)
+        elseif isIdentifierStart(byte) then
+            local identifier, nextCursor = readIdentifier(value, cursor)
+            if identifier == 'exports' then
+                local dependency = parseExportDependency(value, nextCursor)
+                if dependency and dependency.provider ~= resourceName then
+                    local key = dependency.provider .. '\0' .. dependency.exportName
+                    if dependencies[key] == nil then
+                        dependencies[key] = dependency
+                        dependencies.count = dependencies.count + 1
+                        if dependencies.count > maxExportDependencies then return false end
+                    end
+                end
+            end
+            cursor = nextCursor
+        else
+            cursor = cursor + 1
+        end
+    end
+    return true
+end
+
+local function probeDynamicExport(dependency)
+    local provider = dependency.provider == 'txAdmin' and 'monitor' or dependency.provider
+    local state = GetResourceState(provider)
+    if state ~= 'started' and state ~= 'starting' then return nil end
+    local registered = false
+    local eventOk = pcall(
+        TriggerEvent,
+        ('__cfx_export_%s_%s'):format(provider, dependency.exportName),
+        function(exportValue)
+            if type(exportValue) == 'function' then registered = true end
+        end
+    )
+    return eventOk and registered
+end
+
+local function waitForDynamicExports(dependencies)
+    local pending = {}
+    for key, dependency in pairs(dependencies) do
+        if key ~= 'count' and probeDynamicExport(dependency) ~= nil then
+            pending[#pending + 1] = dependency
+        end
+    end
+    if #pending == 0 then return true end
+    table.sort(pending, function(left, right)
+        if left.provider == right.provider then return left.exportName < right.exportName end
+        return left.provider < right.provider
+    end)
+
+    local deadline = GetGameTimer() + exportReadinessTimeoutMs
+    while not failed and #pending > 0 and GetGameTimer() < deadline do
+        local unresolved = {}
+        for index = 1, #pending do
+            if probeDynamicExport(pending[index]) ~= true then
+                unresolved[#unresolved + 1] = pending[index]
+            end
+        end
+        pending = unresolved
+        if #pending == 0 then return true end
+        lastProgressAt = GetGameTimer()
+        Wait(exportReadinessPollMs)
+    end
+    local first = pending[1]
+    return false, first and (first.provider .. ':' .. first.exportName) or resourceName
+end
 
 local function hashString(value)
     local hash = 5381
@@ -130,6 +337,7 @@ local function handlePayload(fileList, deliveryToken)
 
     local totalBytes = 0
     local compiledLua = {}
+    local exportDependencies = { count = 0 }
     for payloadIndex = 1, #fileList do
         local data = fileList[payloadIndex]
         if type(data) ~= 'table'
@@ -143,6 +351,10 @@ local function handlePayload(fileList, deliveryToken)
         totalBytes = totalBytes + #data.fileName + #data.fileCode + 64
         if totalBytes > maxPayloadBytes or hashString(data.fileCode) ~= data.checksum then
             reportFailure('integrity_failed', data.fileName)
+            return
+        end
+        if not collectExportDependencies(data.fileCode, exportDependencies) then
+            reportFailure('too_many_export_dependencies', data.fileName)
             return
         end
 
@@ -163,6 +375,12 @@ local function handlePayload(fileList, deliveryToken)
             fileName = data.fileName,
             chunk = chunk,
         }
+    end
+
+    local exportsReady, unresolvedExport = waitForDynamicExports(exportDependencies)
+    if not exportsReady then
+        reportFailure('export_readiness_timeout', unresolvedExport)
+        return
     end
 
     expectedBootstrapToken = deliveryToken
