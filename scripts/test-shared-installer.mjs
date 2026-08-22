@@ -206,6 +206,9 @@ assert.match(serverLua, /maxPayloadBytes = 200 \* 1024 \* 1024/);
 assert.match(serverLua, /latentBps = GetConvarInt\('wails_clientloader_bps', 4 \* 1024 \* 1024\)/,
   "large Auto Clientloader payloads must use the high-throughput bounded latent channel");
 assert.match(serverLua, /WailsSessionSecurityPrivate\.prepareAutoClientLoaderPayload = function/);
+assert.match(serverLua, /WailsSessionSecurityPrivate\.collectAutoClientLoaderProviders = function/);
+assert.match(serverLua, /WailsSessionSecurityPrivate\.autoClientLoaderUnreadyProviders = function/);
+assert.match(serverLua, /startAutoClientLoaderProviderDeadline/);
 assert.match(serverLua, /WailsSessionSecurityPrivate\.isAutoClientLoaderSessionReady = function/);
 assert.match(serverLua, /AddEventHandler\('playerJoining',[\s\S]*trackAutoClientLoaderPlayer/);
 assert.match(serverLua, /startAutoClientLoaderDiscoveryDeadline/);
@@ -227,6 +230,114 @@ assert.ok(autoClientLoaderBrokerStart >= 0 && autoClientLoaderBrokerEnd > autoCl
 const autoClientLoaderBroker = serverLua.slice(autoClientLoaderBrokerStart, autoClientLoaderBrokerEnd);
 assert.doesNotMatch(autoClientLoaderBroker, /TriggerLatentClientEvent/,
   "large loader payloads must not use the unreliable monolithic latent-event path");
+const autoClientLoaderRequestStart = autoClientLoaderBroker.indexOf(
+  "RegisterNetEvent(WailsSessionSecurityPrivate.autoClientLoaderBroker.requestEvent)",
+);
+const autoClientLoaderRequestEnd = autoClientLoaderBroker.indexOf(
+  "RegisterNetEvent(WailsSessionSecurityPrivate.autoClientLoaderBroker.chunkAckEvent)",
+  autoClientLoaderRequestStart,
+);
+const autoClientLoaderRequest = autoClientLoaderBroker.slice(
+  autoClientLoaderRequestStart,
+  autoClientLoaderRequestEnd,
+);
+assert.match(autoClientLoaderRequest,
+  /sendAutoClientLoaderStatus[\s\S]*autoClientLoaderUnreadyProviders[\s\S]*startAutoClientLoaderProviderDeadline[\s\S]*return[\s\S]*prepared\.bytes/,
+  "a dependent payload must remain undispatched until every managed manifest provider completes");
+
+const autoClientLoaderProviderCollectionStart = serverLua.indexOf(
+  "WailsSessionSecurityPrivate.normalizeAutoClientLoaderProviderReference = function",
+);
+const autoClientLoaderProviderCollectionEnd = serverLua.indexOf(
+  "WailsSessionSecurityPrivate.prepareAutoClientLoaderPayload = function",
+  autoClientLoaderProviderCollectionStart,
+);
+assert.ok(autoClientLoaderProviderCollectionStart >= 0
+  && autoClientLoaderProviderCollectionEnd > autoClientLoaderProviderCollectionStart);
+const autoClientLoaderProviderCollection = serverLua.slice(
+  autoClientLoaderProviderCollectionStart,
+  autoClientLoaderProviderCollectionEnd,
+);
+const autoClientLoaderProviderCollectionResults = runLuaVector(`
+  resourceName = 'Wails'
+  trustedPcall = pcall
+  local metadata = {
+    dependency = { 'Wails', 'PolyZone', '/server:7290' },
+    client_script = {
+      '@Wails/stuff/clientloader/clientloader.lua',
+      '@PolyZone/BoxZone.lua',
+      '@native_provider/client.lua',
+      'client/main.lua',
+    },
+    shared_script = { '@qb-core/shared/locale.lua' },
+  }
+  WailsSessionSecurityPrivate = {
+    autoClientLoaderBroker = { maxFiles = 1024 },
+  }
+  function WailsSessionSecurityPrivate.normalizeAutoClientLoaderResource(value)
+    if type(value) ~= 'string' or #value < 1 or #value > 128
+        or value:find('[^%w_.%-]')
+    then
+      return nil
+    end
+    return value
+  end
+  function WailsSessionSecurityPrivate.isAutoClientLoaderResource(value)
+    return value == 'PolyZone' or value == 'qb-core'
+  end
+  function GetNumResourceMetadata(_, key)
+    return metadata[key] and #metadata[key] or 0
+  end
+  function GetResourceMetadata(_, key, index)
+    return metadata[key] and metadata[key][index + 1] or nil
+  end
+  ${autoClientLoaderProviderCollection}
+  local providers, failure = WailsSessionSecurityPrivate.collectAutoClientLoaderProviders('consumer')
+  return failure or '', providers.PolyZone and 1 or 0, providers['qb-core'] and 1 or 0,
+    providers.Wails and 1 or 0, providers.native_provider and 1 or 0
+`, 5);
+assert.deepEqual(
+  autoClientLoaderProviderCollectionResults,
+  ['', 1, 1, 0, 0],
+  "only managed providers declared as dependencies or cross-resource scripts may gate a payload",
+);
+
+const autoClientLoaderUnreadyStart = serverLua.indexOf(
+  "WailsSessionSecurityPrivate.autoClientLoaderUnreadyProviders = function",
+);
+const autoClientLoaderUnreadyEnd = serverLua.indexOf(
+  "WailsSessionSecurityPrivate.startAutoClientLoaderProviderDeadline = function",
+  autoClientLoaderUnreadyStart,
+);
+assert.ok(autoClientLoaderUnreadyStart >= 0
+  && autoClientLoaderUnreadyEnd > autoClientLoaderUnreadyStart);
+const autoClientLoaderUnreadyProviders = serverLua.slice(
+  autoClientLoaderUnreadyStart,
+  autoClientLoaderUnreadyEnd,
+);
+const autoClientLoaderUnreadyResults = runLuaVector(`
+  WailsSessionSecurityPrivate = {}
+  ${autoClientLoaderUnreadyProviders}
+  local state = { completed = { ['qb-core'] = true } }
+  local prepared = { providers = {
+    ['qb-core'] = true,
+    PolyZone = true,
+    consumer = true,
+  } }
+  local first = WailsSessionSecurityPrivate.autoClientLoaderUnreadyProviders(
+    state, 'consumer', prepared
+  )
+  state.completed.PolyZone = true
+  local second = WailsSessionSecurityPrivate.autoClientLoaderUnreadyProviders(
+    state, 'consumer', prepared
+  )
+  return #first, first[1], #second
+`, 3);
+assert.deepEqual(
+  autoClientLoaderUnreadyResults,
+  [1, 'PolyZone', 0],
+  "provider gating must release a payload only after all other managed providers complete",
+);
 assert.doesNotMatch(sharedLua, /GrantPlayerAction/);
 assert.doesNotMatch(sharedJs, /GrantPlayerAction/);
 

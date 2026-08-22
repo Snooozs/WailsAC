@@ -9480,6 +9480,57 @@ WailsSessionSecurityPrivate.autoClientLoaderSafePath = function(value)
     return normalized:lower():sub(-4) == '.lua'
 end
 
+WailsSessionSecurityPrivate.normalizeAutoClientLoaderProviderReference = function(value, metadataKey)
+    if type(value) ~= 'string' or #value < 1 or #value > 1024 then return nil end
+    local provider = nil
+    if metadataKey == 'dependency' then
+        provider = value
+    elseif metadataKey == 'client_script' or metadataKey == 'shared_script' then
+        provider = value:match('^@([%w_.%-]+)/')
+    end
+    provider = WailsSessionSecurityPrivate.normalizeAutoClientLoaderResource(provider)
+    if not provider or provider == resourceName then return nil end
+    return provider
+end
+
+WailsSessionSecurityPrivate.collectAutoClientLoaderProviders = function(targetResource)
+    local providers = {}
+    for _, metadataKey in ipairs({ 'dependency', 'client_script', 'shared_script' }) do
+        local countOk, metadataCount = trustedPcall(
+            GetNumResourceMetadata,
+            targetResource,
+            metadataKey
+        )
+        metadataCount = countOk and tonumber(metadataCount) or nil
+        if not metadataCount or metadataCount ~= math.floor(metadataCount)
+            or metadataCount < 0
+            or metadataCount > WailsSessionSecurityPrivate.autoClientLoaderBroker.maxFiles
+        then
+            return nil, 'invalid_provider_metadata_count'
+        end
+        for metadataIndex = 0, metadataCount - 1 do
+            local valueOk, value = trustedPcall(
+                GetResourceMetadata,
+                targetResource,
+                metadataKey,
+                metadataIndex
+            )
+            if valueOk then
+                local provider = WailsSessionSecurityPrivate.normalizeAutoClientLoaderProviderReference(
+                    value,
+                    metadataKey
+                )
+                if provider and provider ~= targetResource
+                    and WailsSessionSecurityPrivate.isAutoClientLoaderResource(provider)
+                then
+                    providers[provider] = true
+                end
+            end
+        end
+    end
+    return providers
+end
+
 WailsSessionSecurityPrivate.autoClientLoaderHash = function(value)
     local hash = 5381
     for index = 1, #value do
@@ -9506,6 +9557,11 @@ WailsSessionSecurityPrivate.prepareAutoClientLoaderPayload = function(targetReso
     then
         return nil, 'invalid_metadata_count'
     end
+
+    local providers, providerError = WailsSessionSecurityPrivate.collectAutoClientLoaderProviders(
+        targetResource
+    )
+    if not providers then return nil, providerError end
 
     local payload = {}
     local payloadBytes = 0
@@ -9534,7 +9590,7 @@ WailsSessionSecurityPrivate.prepareAutoClientLoaderPayload = function(targetReso
         }
     end
 
-    cached = { files = payload, bytes = payloadBytes }
+    cached = { files = payload, bytes = payloadBytes, providers = providers }
     WailsSessionSecurityPrivate.autoClientLoaderBroker.payloads[targetResource] = cached
     return cached
 end
@@ -9660,6 +9716,53 @@ WailsSessionSecurityPrivate.startAutoClientLoaderDeliveryDeadline = function(
             state,
             ('timed out while transferring %s'):format(targetResource),
             { targetResource }
+        )
+    end)
+end
+
+WailsSessionSecurityPrivate.autoClientLoaderUnreadyProviders = function(
+    state,
+    targetResource,
+    prepared
+)
+    local unready = {}
+    if type(prepared) ~= 'table' or type(prepared.providers) ~= 'table' then return unready end
+    for provider in pairs(prepared.providers) do
+        if provider ~= targetResource and state.completed[provider] ~= true then
+            unready[#unready + 1] = provider
+        end
+    end
+    table.sort(unready)
+    return unready
+end
+
+WailsSessionSecurityPrivate.startAutoClientLoaderProviderDeadline = function(
+    targetId,
+    state,
+    targetResource,
+    delivery
+)
+    if delivery.providerDeadlineStarted == true then return end
+    delivery.providerDeadlineStarted = true
+    CreateThread(function()
+        Wait(WailsSessionSecurityPrivate.autoClientLoaderBroker.timeoutMs)
+        if not WailsSessionSecurityPrivate.autoClientLoaderStateCurrent(targetId, state)
+            or state.completed[targetResource] == true
+            or state.delivered[targetResource] ~= delivery
+        then
+            return
+        end
+        local unready = WailsSessionSecurityPrivate.autoClientLoaderUnreadyProviders(
+            state,
+            targetResource,
+            delivery.prepared
+        )
+        if #unready == 0 then return end
+        WailsSessionSecurityPrivate.failAutoClientLoaderPlayer(
+            targetId,
+            state,
+            ('timed out while waiting for providers of %s'):format(targetResource),
+            unready
         )
     end)
 end
@@ -9865,6 +9968,23 @@ AddEventHandler(WailsSessionSecurityPrivate.autoClientLoaderBroker.requestEvent,
     end
     prepared = delivery.prepared
     WailsSessionSecurityPrivate.sendAutoClientLoaderStatus(targetId, targetResource, delivery)
+
+    local unreadyProviders = WailsSessionSecurityPrivate.autoClientLoaderUnreadyProviders(
+        state,
+        targetResource,
+        prepared
+    )
+    if #unreadyProviders > 0 then
+        delivery.waitingForProviders = unreadyProviders
+        WailsSessionSecurityPrivate.startAutoClientLoaderProviderDeadline(
+            targetId,
+            state,
+            targetResource,
+            delivery
+        )
+        return
+    end
+    delivery.waitingForProviders = nil
 
     if prepared.bytes >= WailsSessionSecurityPrivate.autoClientLoaderBroker.latentThreshold then
         if delivery.transferStarted ~= true and state.queuedResources[targetResource] ~= true then
