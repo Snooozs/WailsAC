@@ -53,6 +53,7 @@ assert.match(clientloaderLua, /readinessExport = 'GetCoreObject'/);
 assert.match(clientloaderLua, /readinessExport = 'hasLoaded'/);
 assert.match(clientloaderLua, /provider = 'ND_Core',[\s\S]*readinessExport = 'getPlayer'/);
 assert.match(clientloaderLua, /provider = 'ox_core',[\s\S]*readinessExport = 'GetPlayer'/);
+assert.match(clientloaderLua, /provider = 'vrp',[\s\S]*resourceStateIsReady = true/);
 assert.match(clientloaderLua, /local function isCallableExport\(value\)/);
 assert.match(clientloaderLua, /rawget\(value, '__cfx_functionReference'\)/);
 assert.match(clientloaderLua, /type\(valueMetatable\.__call\) == 'function'/);
@@ -625,7 +626,7 @@ const clientloaderRuntimeResults = runLuaVector(`
 assert.deepEqual(
   clientloaderRuntimeResults,
   [1, 1, 1, 0, 1],
-  "the tiny client bootstrap must request, ACK, execute exactly once, and report success",
+  "a standalone resource must request, ACK, execute exactly once, and report success without a framework gate",
 );
 
 const clientloaderCrossResourceOrderResults = runLuaVector(`
@@ -904,12 +905,16 @@ const clientloaderAdditionalFrameworkResults = runLuaVector(`
   local handlers, threads = {}, {}
   local timer, successes, failures, unexpectedStates = 0, 0, 0, 0
   local resolutions, calls = { nd = 0, ox = 0 }, { nd = 0, ox = 0 }
+  local vrpStateProbes = 0
   local executedBeforeReady = false
   local payloadCode = [=[
--- NDCore.getPlayer() and Ox.GetPlayer() are documentation only here.
+-- NDCore.getPlayer(), Ox.GetPlayer(), and Proxy.getInterface() are documentation only here.
 if false then
   local ndPlayer = NDCore.getPlayer()
   local oxPlayer = Ox.GetPlayer()
+  local vrp = Proxy.getInterface('vRP')
+  local remote = Tunnel.getInterface('vRP')
+  vRP.notify('ready')
 end
 additionalFrameworkPayloadExecuted = (additionalFrameworkPayloadExecuted or 0) + 1
 ]=]
@@ -936,6 +941,10 @@ additionalFrameworkPayloadExecuted = (additionalFrameworkPayloadExecuted or 0) +
   function print(_) end
   function GetResourceState(name)
     if name == 'ND_Core' or name == 'ox_core' then return 'started' end
+    if name == 'vrp' then
+      vrpStateProbes = vrpStateProbes + 1
+      return vrpStateProbes >= 3 and 'started' or 'starting'
+    end
     unexpectedStates = unexpectedStates + 1
     return 'missing'
   end
@@ -976,13 +985,13 @@ additionalFrameworkPayloadExecuted = (additionalFrameworkPayloadExecuted or 0) +
   ${clientloaderLua}
   threads[1]()
   return successes, failures, timer, resolutions.nd, resolutions.ox,
-    calls.nd, calls.ox, unexpectedStates, executedBeforeReady and 1 or 0,
+    calls.nd, calls.ox, vrpStateProbes, unexpectedStates, executedBeforeReady and 1 or 0,
     additionalFrameworkPayloadExecuted or 0
-`, 10);
+`, 11);
 assert.deepEqual(
   clientloaderAdditionalFrameworkResults,
-  [1, 0, 1350, 3, 3, 1, 1, 0, 0, 1],
-  "ND_Core and ox_core Cfx references must be callable before their dependent payload executes",
+  [1, 0, 1350, 3, 3, 1, 1, 3, 0, 0, 1],
+  "ND_Core and ox_core references plus vRP provider state must be ready before dependent payloads execute",
 );
 
 const clientloaderOwnFrameworkResults = runLuaVector(`

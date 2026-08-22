@@ -100,6 +100,13 @@ local frameworkDefinitions = {
         readinessExport = 'GetPlayer',
         registrationIsReady = true,
     },
+    -- vRP exposes Proxy/Tunnel modules instead of a Cfx readiness export. Its external manifest
+    -- sources still execute in their original order; only require the real provider resource to
+    -- be fully started before those sources and their local consumers are run.
+    vrp = {
+        provider = 'vrp',
+        resourceStateIsReady = true,
+    },
 }
 
 local frameworkProviderHints = {
@@ -109,6 +116,7 @@ local frameworkProviderHints = {
     ['qbx_core'] = 'qbox',
     ['ND_Core'] = 'nd_core',
     ['ox_core'] = 'ox_core',
+    ['vrp'] = 'vrp',
 }
 
 local frameworkMemberHints = {
@@ -150,6 +158,25 @@ local frameworkMemberHints = {
     },
     Ox = {
         framework = 'ox_core',
+        anyMember = true,
+    },
+    Proxy = {
+        framework = 'vrp',
+        members = {
+            addInterface = true,
+            getInterface = true,
+        },
+    },
+    Tunnel = {
+        framework = 'vrp',
+        members = {
+            bindInterface = true,
+            getInterface = true,
+            setDestDelay = true,
+        },
+    },
+    vRP = {
+        framework = 'vrp',
         anyMember = true,
     },
     lib = {
@@ -438,6 +465,9 @@ end
 local function probeFrameworkReadiness(frameworkName)
     local definition = frameworkDefinitions[frameworkName]
     if not definition then return false end
+    if definition.resourceStateIsReady then
+        return GetResourceState(definition.provider) == 'started'
+    end
     local resolvedExport = resolveDynamicExport({
         provider = definition.provider,
         exportName = definition.readinessExport,
