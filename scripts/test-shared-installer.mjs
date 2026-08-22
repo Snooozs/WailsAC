@@ -57,6 +57,8 @@ assert.match(clientloaderLua, /provider = 'vrp',[\s\S]*resourceStateIsReady = tr
 assert.match(clientloaderLua, /local function isCallableExport\(value\)/);
 assert.match(clientloaderLua, /rawget\(value, '__cfx_functionReference'\)/);
 assert.match(clientloaderLua, /type\(valueMetatable\.__call\) == 'function'/);
+assert.match(clientloaderLua, /GetNumResourceMetadata\(resource\.name, 'provide'\)/);
+assert.match(clientloaderLua, /local function resolveProviderResource\(provider\)/);
 assert.match(clientloaderLua, /waitForFrameworks\(/);
 assert.match(clientloaderLua, /framework_readiness_timeout/);
 assert.match(clientloaderLua, /payload-chunk:/);
@@ -71,7 +73,7 @@ assert.match(clientloaderLua, /TriggerServerEvent\(bootstrapEvent, resourceName,
 assert.match(clientloaderLua, /acknowledgedBootstrapToken ~= deliveryToken/);
 assert.match(clientloaderLua, /bootstrap_timeout/);
 assert.match(clientloaderLua, /if loaded or loading or failed/);
-assert.doesNotMatch(clientloaderLua, /GetNumResourceMetadata|DropPlayer|exports\.Wails|\bLPH_[A-Z_]+\b/);
+assert.doesNotMatch(clientloaderLua, /DropPlayer|exports\.Wails|\bLPH_[A-Z_]+\b/);
 assert.doesNotMatch(clientloaderLua, /Ban|reportDetection|QuitGame/i);
 assert.match(sharedLua, /SetVehicleFixed/);
 assert.match(sharedLua, /ObserveInstalledAction/);
@@ -709,8 +711,8 @@ const clientloaderDynamicExportResults = runLuaVector(`
 --[==[ exports['long-comment-only']:Nope() ]==]
 local documentation = "exports['string-only']:Nope()"
 if false then
-  exports['dependency']:GetThing()
-  exports.dependency.OtherThing()
+  exports['LegacyFuel']:GetThing()
+  exports.LegacyFuel.OtherThing()
   exports [ 'optional' ] [ 'Ignored' ]()
 end
 clientloaderDynamicExecuted = (clientloaderDynamicExecuted or 0) + 1
@@ -731,19 +733,28 @@ clientloaderDynamicExecuted = (clientloaderDynamicExecuted or 0) + 1
   function GetCurrentResourceName() return 'dynamic-target' end
   function GetInvokingResource() return nil end
   function GetGameTimer() return timer end
+  local resourceOrder = { 'qb-fuel', 'dynamic-target', 'optional' }
+  function GetNumResources() return #resourceOrder end
+  function GetResourceByFindIndex(index) return resourceOrder[index + 1] end
+  function GetNumResourceMetadata(name, key)
+    return name == 'qb-fuel' and key == 'provide' and 1 or 0
+  end
+  function GetResourceMetadata(name, key, index)
+    if name == 'qb-fuel' and key == 'provide' and index == 0 then return 'LegacyFuel' end
+  end
   function Wait(milliseconds) timer = timer + milliseconds end
   function RegisterNetEvent(_) end
   function AddEventHandler(name, callback) handlers[name] = callback end
   function CreateThread(callback) threads[#threads + 1] = callback end
   function print(_) end
   function GetResourceState(name)
-    if name == 'dependency' then return 'started' end
+    if name == 'qb-fuel' then return 'started' end
     if name == 'optional' then return 'stopped' end
     unexpectedStates = unexpectedStates + 1
     return 'missing'
   end
   function TriggerEvent(name, callback)
-    local exportName = name:match('^__cfx_export_dependency_(.+)$')
+    local exportName = name:match('^__cfx_export_LegacyFuel_(.+)$')
     if not exportName then return end
     if clientloaderDynamicExecuted then executedBeforeReady = true end
     probeCounts[exportName] = (probeCounts[exportName] or 0) + 1
@@ -1030,6 +1041,7 @@ const clientloaderOwnFrameworkResults = runLuaVector(`
       QBCore.Functions.GetPlayerData()
       exports['qb-inventory']:HasItem('water')
       exports['qb-vehiclekeys']:HasKeys('TEST')
+      exports['LegacyFuel']:SetFuel(0, 100.0)
     end
     ownFrameworkExecuted = true
   ]=]
@@ -1044,9 +1056,15 @@ const clientloaderOwnFrameworkResults = runLuaVector(`
   function GetCurrentResourceName() return 'qb-core' end
   function GetInvokingResource() return nil end
   function GetGameTimer() return timer end
-  local resourceOrder = { 'qb-core', 'qb-inventory', 'qb-vehiclekeys' }
+  local resourceOrder = { 'qb-core', 'qb-inventory', 'qb-vehiclekeys', 'qb-fuel' }
   function GetNumResources() return #resourceOrder end
   function GetResourceByFindIndex(index) return resourceOrder[index + 1] end
+  function GetNumResourceMetadata(name, key)
+    return name == 'qb-fuel' and key == 'provide' and 1 or 0
+  end
+  function GetResourceMetadata(name, key, index)
+    if name == 'qb-fuel' and key == 'provide' and index == 0 then return 'LegacyFuel' end
+  end
   function Wait(milliseconds) timer = timer + milliseconds end
   function RegisterNetEvent(_) end
   function AddEventHandler(name, callback) handlers[name] = callback end

@@ -18,28 +18,70 @@ then
 end
 
 local resourceStartOrder = nil
+local resourceProviderAliases = nil
+
+local function cacheResourceStartOrder()
+    if resourceStartOrder ~= nil then return true end
+    if type(GetNumResources) ~= 'function' or type(GetResourceByFindIndex) ~= 'function' then
+        return false
+    end
+    resourceStartOrder = {}
+    resourceProviderAliases = {}
+    local count = tonumber(GetNumResources())
+    if not count or count < 0 or count > 2048 then return false end
+    local orderedResources = {}
+    for index = 0, count - 1 do
+        local name = GetResourceByFindIndex(index)
+        if type(name) == 'string' and #name > 0 then
+            resourceStartOrder[name:lower()] = index
+            orderedResources[#orderedResources + 1] = { name = name, index = index }
+        end
+    end
+    if type(GetNumResourceMetadata) ~= 'function'
+        or type(GetResourceMetadata) ~= 'function'
+    then
+        return true
+    end
+    for index = 1, #orderedResources do
+        local resource = orderedResources[index]
+        local provideCount = tonumber(GetNumResourceMetadata(resource.name, 'provide')) or 0
+        if provideCount >= 0 and provideCount <= 128 then
+            for provideIndex = 0, provideCount - 1 do
+                local alias = GetResourceMetadata(resource.name, 'provide', provideIndex)
+                if type(alias) == 'string' and #alias >= 1 and #alias <= 128
+                    and not alias:find('[^%w_.%-]')
+                then
+                    local aliasKey = alias:lower()
+                    local existing = resourceProviderAliases[aliasKey]
+                    if existing == nil then
+                        resourceProviderAliases[aliasKey] = resource.name
+                    elseif type(existing) == 'string'
+                        and existing:lower() ~= resource.name:lower()
+                    then
+                        resourceProviderAliases[aliasKey] = false
+                    end
+                end
+            end
+        end
+    end
+    return true
+end
+
+local function resolveProviderResource(provider)
+    local eventProvider = provider == 'txAdmin' and 'monitor' or provider
+    local aliasProvider = resourceProviderAliases
+        and resourceProviderAliases[eventProvider:lower()]
+    return type(aliasProvider) == 'string' and aliasProvider or eventProvider
+end
 
 -- Literal exports used by a resource may sit inside functions that run much later. A provider
 -- appearing after this resource in Cfx's startup order therefore cannot be a bootstrap dependency;
 -- waiting for it would deadlock providers such as qb-core against downstream qb-inventory calls.
 -- If this runtime cannot expose the resource order, retain the stricter legacy readiness behavior.
 local function providerCanBlockStartup(provider)
-    local resolvedProvider = provider == 'txAdmin' and 'monitor' or provider
+    if not cacheResourceStartOrder() then return true end
+    local resolvedProvider = resolveProviderResource(provider)
     if resolvedProvider:lower() == resourceName:lower() then return false end
-    if type(GetNumResources) ~= 'function' or type(GetResourceByFindIndex) ~= 'function' then
-        return true
-    end
-    if resourceStartOrder == nil then
-        resourceStartOrder = {}
-        local count = tonumber(GetNumResources())
-        if not count or count < 0 or count > 2048 then return true end
-        for index = 0, count - 1 do
-            local name = GetResourceByFindIndex(index)
-            if type(name) == 'string' and #name > 0 then
-                resourceStartOrder[name:lower()] = index
-            end
-        end
-    end
     local currentIndex = resourceStartOrder[resourceName:lower()]
     local providerIndex = resourceStartOrder[resolvedProvider:lower()]
     if type(currentIndex) ~= 'number' or type(providerIndex) ~= 'number' then return true end
@@ -413,13 +455,14 @@ local function isCallableExport(value)
 end
 
 local function resolveDynamicExport(dependency)
-    local provider = dependency.provider == 'txAdmin' and 'monitor' or dependency.provider
-    local state = GetResourceState(provider)
+    local eventProvider = dependency.provider == 'txAdmin' and 'monitor' or dependency.provider
+    local stateProvider = resolveProviderResource(eventProvider)
+    local state = GetResourceState(stateProvider)
     if state ~= 'started' and state ~= 'starting' then return nil end
     local resolvedExport = false
     local eventOk = pcall(
         TriggerEvent,
-        ('__cfx_export_%s_%s'):format(provider, dependency.exportName),
+        ('__cfx_export_%s_%s'):format(eventProvider, dependency.exportName),
         function(exportValue)
             if isCallableExport(exportValue) then resolvedExport = exportValue end
         end
