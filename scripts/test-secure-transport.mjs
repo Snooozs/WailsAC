@@ -506,6 +506,33 @@ async function waitForNuiCall(name, startIndex = 0) {
   throw new Error(`NUI callback timed out: ${name}`);
 }
 
+// On content-heavy servers CEF can receive Lua's first secure send before its init message. The
+// bounded priority queue must retain that item without reporting not_initialized, then encrypt it
+// as soon as the matching WebCrypto session has completed initialization.
+const callsBeforePreInitSend = nuiCalls.length;
+postNuiMessage({
+  type: "secure_transport_send",
+  browserCapability,
+  data: {
+    sessionId: browserConfig.sessionId,
+    epoch: browserConfig.epoch,
+    messageType: "live_state",
+    payload: { phase: "pre-init" },
+    priority: "normal",
+    lane: 1,
+  },
+});
+await new Promise((resolve) => setTimeout(resolve, 25));
+assert.equal(
+  nuiCalls.slice(callsBeforePreInitSend).some((call) => call.name === "secure_transport_packet"),
+  false,
+);
+assert.equal(
+  nuiCalls.slice(callsBeforePreInitSend).some((call) => call.name === "secure_transport_status"),
+  false,
+  "a pre-init send must wait for WebCrypto instead of reporting send_failed(not_initialized)",
+);
+
 postNuiMessage({
   type: "secure_transport_init",
   browserCapability,
@@ -513,6 +540,11 @@ postNuiMessage({
 });
 const readyCall = await waitForNuiCall("secure_transport_ready");
 assert.equal(readyCall.body.sessionId, browserConfig.sessionId);
+const preInitPacket = await waitForNuiCall("secure_transport_packet", callsBeforePreInitSend);
+const preInitDecrypted = transport.decryptClientFrame(91, 0, preInitPacket.body.frameJson);
+assert.equal(preInitDecrypted.ok, true);
+assert.equal(preInitDecrypted.kind, "live_state");
+assert.equal(preInitDecrypted.body.phase, "pre-init");
 
 const callsBeforePacket = nuiCalls.length;
 postNuiMessage({

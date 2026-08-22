@@ -295,6 +295,10 @@
 
     await nuiCallback('secure_transport_ready', { sessionId: session.id, epoch: session.epoch });
     reportSupplementaryIdentifiers().catch(() => {});
+    // Lua can enqueue its first protected status immediately after posting the init message, while
+    // CEF is still deriving the WebCrypto keys above. Resume any bounded pre-init sends only after
+    // the browser session and its Lua readiness acknowledgement both exist.
+    pumpSends();
   }
 
   function paddedMessage(kind, body) {
@@ -488,10 +492,15 @@
     sendPumpRunning = true;
     try {
       while (sendQueues.critical.length || sendQueues.normal.length || sendQueues.bulk.length) {
+        // SendNUIMessage ordering is not guaranteed across the Lua->CEF startup boundary. Keep an
+        // early send in the existing bounded priority queue until initialize() installs the matching
+        // CryptoKey session; the server-owned bootstrap deadline still fails closed if init never
+        // arrives. Dequeuing first used to turn this harmless race into send_failed(not_initialized).
+        await controlQueue;
+        if (!session) return;
         const data = sendQueues.critical.shift() || sendQueues.normal.shift() || sendQueues.bulk.shift();
         try {
           // An init message posted before this send may still be deriving its CryptoKeys.
-          await controlQueue;
           await sendEncrypted(data);
           completeQueuedSend(data, true);
         } catch (error) {
@@ -507,7 +516,9 @@
       }
     } finally {
       sendPumpRunning = false;
-      if (sendQueues.critical.length || sendQueues.normal.length || sendQueues.bulk.length) pumpSends();
+      if (session && (sendQueues.critical.length || sendQueues.normal.length || sendQueues.bulk.length)) {
+        pumpSends();
+      }
     }
   }
 
