@@ -320,20 +320,28 @@ const autoClientLoaderExternalPayloadResults = runLuaVector(`
   trustedPcall = pcall
   local metadata = {
     consumer = {
-      dependency = { 'PolyZone' },
-      clientloader = { '@PolyZone/client.lua', 'client/main.lua' },
+      dependency = { 'PolyZone', 'menuv' },
+      clientloader = { '@PolyZone/client.lua', '@menuv/menuv.lua', 'client/main.lua' },
     },
     PolyZone = {
       clientloader = { 'client.lua' },
+      server_script = { 'server/*.lua' },
     },
+    menuv = {},
     forged = {
       clientloader = { '@PolyZone/server/secret.lua' },
     },
+    rogue = {
+      clientloader = { '@native-provider/hidden.lua' },
+    },
+    ['native-provider'] = {},
   }
   local files = {
     ['PolyZone/client.lua'] = "loaderOrder = (loaderOrder or '') .. 'provider,'",
+    ['menuv/menuv.lua'] = 'MenuV = {}',
     ['consumer/client/main.lua'] = "loaderOrder = (loaderOrder or '') .. 'consumer'",
     ['PolyZone/server/secret.lua'] = 'serverSecret = true',
+    ['native-provider/hidden.lua'] = 'nativeSecret = true',
   }
   WailsSessionSecurityPrivate = {
     autoClientLoaderBroker = {
@@ -343,7 +351,8 @@ const autoClientLoaderExternalPayloadResults = runLuaVector(`
     },
   }
   function WailsSessionSecurityPrivate.isAutoClientLoaderResource(value)
-    return metadata[value] ~= nil
+    return value == 'consumer' or value == 'PolyZone' or value == 'menuv'
+      or value == 'forged' or value == 'rogue'
   end
   function GetNumResourceMetadata(target, key)
     return metadata[target] and metadata[target][key] and #metadata[target][key] or 0
@@ -357,15 +366,19 @@ const autoClientLoaderExternalPayloadResults = runLuaVector(`
   ${autoClientLoaderPayloadHelpers}
   local prepared, failure = WailsSessionSecurityPrivate.prepareAutoClientLoaderPayload('consumer')
   local forged, forgedFailure = WailsSessionSecurityPrivate.prepareAutoClientLoaderPayload('forged')
+  local rogue, rogueFailure = WailsSessionSecurityPrivate.prepareAutoClientLoaderPayload('rogue')
   return failure or '', prepared and #prepared.files or 0,
     prepared and prepared.files[1].fileName or '',
     prepared and prepared.files[2].fileName or '',
+    prepared and prepared.files[3].fileName or '',
     prepared and prepared.providers.PolyZone and 1 or 0,
-    forged and 1 or 0, forgedFailure or ''
-`, 7);
+    prepared and prepared.providers.menuv and 1 or 0,
+    forged and 1 or 0, forgedFailure or '', rogue and 1 or 0, rogueFailure or ''
+`, 11);
 assert.deepEqual(autoClientLoaderExternalPayloadResults, [
-  '', 2, '@PolyZone/client.lua', 'client/main.lua', 1, 0, 'external_source_undeclared',
-], "the broker must read only provider-declared external Lua and preserve its payload position");
+  '', 3, '@PolyZone/client.lua', '@menuv/menuv.lua', 'client/main.lua', 1, 1,
+  0, 'external_source_server_only', 0, 'external_source_undeclared',
+], "the broker must preserve managed provider sources while rejecting server-only and unmanaged files");
 
 const autoClientLoaderUnreadyStart = serverLua.indexOf(
   "WailsSessionSecurityPrivate.autoClientLoaderUnreadyProviders = function",
