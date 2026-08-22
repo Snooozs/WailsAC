@@ -9451,7 +9451,6 @@ WailsSessionSecurityPrivate.autoClientLoaderBroker = {
     maxChunksPerFile = 4096,
     latentBps = GetConvarInt('wails_clientloader_bps', 4 * 1024 * 1024),
     latentThreshold = GetConvarInt('wails_clientloader_threshold', 131072),
-    resourceStartOrder = nil,
     payloads = {},
     players = {},
 }
@@ -9478,392 +9477,7 @@ WailsSessionSecurityPrivate.autoClientLoaderSafePath = function(value)
     for segment in normalized:gmatch('[^/]+') do
         if segment == '..' then return false end
     end
-    if normalized:lower():sub(-4) ~= '.lua' then return false end
-    return normalized
-end
-
-WailsSessionSecurityPrivate.normalizeAutoClientLoaderProviderReference = function(value, metadataKey)
-    if type(value) ~= 'string' or #value < 1 or #value > 1024 then return nil end
-    local provider = nil
-    if metadataKey == 'dependency' then
-        provider = value
-    elseif metadataKey == 'client_script' or metadataKey == 'shared_script'
-        or metadataKey == 'clientloader'
-    then
-        provider = value:match('^@([%w_.%-]+)/')
-    end
-    provider = WailsSessionSecurityPrivate.normalizeAutoClientLoaderResource(provider)
-    if not provider or provider:lower() == resourceName:lower() then return nil end
-    return provider
-end
-
-WailsSessionSecurityPrivate.collectAutoClientLoaderProviders = function(targetResource)
-    local providers = {}
-    for _, metadataKey in ipairs({ 'dependency', 'client_script', 'shared_script', 'clientloader' }) do
-        local countOk, metadataCount = trustedPcall(
-            GetNumResourceMetadata,
-            targetResource,
-            metadataKey
-        )
-        metadataCount = countOk and tonumber(metadataCount) or nil
-        if not metadataCount or metadataCount ~= math.floor(metadataCount)
-            or metadataCount < 0
-            or metadataCount > WailsSessionSecurityPrivate.autoClientLoaderBroker.maxFiles
-        then
-            return nil, 'invalid_provider_metadata_count'
-        end
-        for metadataIndex = 0, metadataCount - 1 do
-            local valueOk, value = trustedPcall(
-                GetResourceMetadata,
-                targetResource,
-                metadataKey,
-                metadataIndex
-            )
-            if valueOk then
-                local provider = WailsSessionSecurityPrivate.normalizeAutoClientLoaderProviderReference(
-                    value,
-                    metadataKey
-                )
-                if provider and provider:lower() ~= targetResource:lower()
-                    and WailsSessionSecurityPrivate.isAutoClientLoaderResource(provider)
-                then
-                    providers[provider] = true
-                end
-            end
-        end
-    end
-    return providers
-end
-
-WailsSessionSecurityPrivate.autoClientLoaderIsIdentifierStart = function(byte)
-    return type(byte) == 'number'
-        and ((byte >= 65 and byte <= 90) or (byte >= 97 and byte <= 122) or byte == 95)
-end
-
-WailsSessionSecurityPrivate.autoClientLoaderIsIdentifierPart = function(byte)
-    return WailsSessionSecurityPrivate.autoClientLoaderIsIdentifierStart(byte)
-        or (type(byte) == 'number' and byte >= 48 and byte <= 57)
-end
-
-WailsSessionSecurityPrivate.autoClientLoaderSkipLongBracket = function(value, index)
-    if string.byte(value, index) ~= 91 then return nil end
-    local cursor = index + 1
-    while string.byte(value, cursor) == 61 do cursor = cursor + 1 end
-    if string.byte(value, cursor) ~= 91 then return nil end
-    local closing = ']' .. string.rep('=', cursor - index - 1) .. ']'
-    local closeAt = string.find(value, closing, cursor + 1, true)
-    return closeAt and (closeAt + #closing) or (#value + 1)
-end
-
-WailsSessionSecurityPrivate.autoClientLoaderSkipShortString = function(value, index)
-    local quote = string.byte(value, index)
-    local cursor = index + 1
-    while cursor <= #value do
-        local byte = string.byte(value, cursor)
-        if byte == 92 then
-            cursor = cursor + 2
-        elseif byte == quote then
-            return cursor + 1
-        else
-            cursor = cursor + 1
-        end
-    end
-    return #value + 1
-end
-
-WailsSessionSecurityPrivate.autoClientLoaderSkipLineComment = function(value, index)
-    local lineEnd = string.find(value, '\n', index, true)
-    return lineEnd and (lineEnd + 1) or (#value + 1)
-end
-
-WailsSessionSecurityPrivate.autoClientLoaderSkipTrivia = function(value, index)
-    local cursor = index
-    while cursor <= #value do
-        local byte = string.byte(value, cursor)
-        if byte == 9 or byte == 10 or byte == 11 or byte == 12 or byte == 13 or byte == 32 then
-            cursor = cursor + 1
-        elseif byte == 45 and string.byte(value, cursor + 1) == 45 then
-            local longEnd = WailsSessionSecurityPrivate.autoClientLoaderSkipLongBracket(
-                value,
-                cursor + 2
-            )
-            cursor = longEnd
-                or WailsSessionSecurityPrivate.autoClientLoaderSkipLineComment(value, cursor + 2)
-        else
-            break
-        end
-    end
-    return cursor
-end
-
-WailsSessionSecurityPrivate.autoClientLoaderReadIdentifier = function(value, index)
-    if not WailsSessionSecurityPrivate.autoClientLoaderIsIdentifierStart(string.byte(value, index)) then
-        return nil, index
-    end
-    local cursor = index + 1
-    while WailsSessionSecurityPrivate.autoClientLoaderIsIdentifierPart(string.byte(value, cursor)) do
-        cursor = cursor + 1
-    end
-    return string.sub(value, index, cursor - 1), cursor
-end
-
-WailsSessionSecurityPrivate.autoClientLoaderReadProviderString = function(value, index)
-    local quote = string.byte(value, index)
-    if quote ~= 34 and quote ~= 39 then return nil, index end
-    local cursor = index + 1
-    local startAt = cursor
-    while cursor <= #value do
-        local byte = string.byte(value, cursor)
-        if byte == 92 then
-            return nil, WailsSessionSecurityPrivate.autoClientLoaderSkipShortString(value, index)
-        elseif byte == quote then
-            return string.sub(value, startAt, cursor - 1), cursor + 1
-        end
-        cursor = cursor + 1
-    end
-    return nil, #value + 1
-end
-
-WailsSessionSecurityPrivate.autoClientLoaderReadBracketedProvider = function(value, index)
-    if string.byte(value, index) ~= 91 then return nil, index end
-    local cursor = WailsSessionSecurityPrivate.autoClientLoaderSkipTrivia(value, index + 1)
-    local provider
-    provider, cursor = WailsSessionSecurityPrivate.autoClientLoaderReadProviderString(value, cursor)
-    if not provider then return nil, cursor end
-    cursor = WailsSessionSecurityPrivate.autoClientLoaderSkipTrivia(value, cursor)
-    if string.byte(value, cursor) ~= 93 then return nil, cursor end
-    return provider, cursor + 1
-end
-
-WailsSessionSecurityPrivate.autoClientLoaderExportProvider = function(value, index)
-    local cursor = WailsSessionSecurityPrivate.autoClientLoaderSkipTrivia(value, index)
-    local provider
-    if string.byte(value, cursor) == 91 then
-        provider, cursor = WailsSessionSecurityPrivate.autoClientLoaderReadBracketedProvider(
-            value,
-            cursor
-        )
-    elseif string.byte(value, cursor) == 46 then
-        provider, cursor = WailsSessionSecurityPrivate.autoClientLoaderReadIdentifier(
-            value,
-            WailsSessionSecurityPrivate.autoClientLoaderSkipTrivia(value, cursor + 1)
-        )
-    end
-    if type(provider) ~= 'string' or #provider < 1 or #provider > 128
-        or provider:find('[^%w_.%-]')
-    then
-        return nil
-    end
-
-    cursor = WailsSessionSecurityPrivate.autoClientLoaderSkipTrivia(value, cursor)
-    local accessByte = string.byte(value, cursor)
-    local exportName
-    if accessByte == 58 or accessByte == 46 then
-        exportName = WailsSessionSecurityPrivate.autoClientLoaderReadIdentifier(
-            value,
-            WailsSessionSecurityPrivate.autoClientLoaderSkipTrivia(value, cursor + 1)
-        )
-    elseif accessByte == 91 then
-        exportName = WailsSessionSecurityPrivate.autoClientLoaderReadBracketedProvider(value, cursor)
-    end
-    if type(exportName) ~= 'string' or #exportName < 1 or #exportName > 128
-        or exportName:find('[^%w_.%-]')
-    then
-        return nil
-    end
-    return provider
-end
-
-WailsSessionSecurityPrivate.autoClientLoaderProviderCanBlockStartup = function(
-    targetResource,
-    provider
-)
-    local resolvedProvider = provider == 'txAdmin' and 'monitor' or provider
-    local broker = WailsSessionSecurityPrivate.autoClientLoaderBroker
-    if broker.resourceStartOrder == nil then
-        local order = {}
-        local countOk, resourceCount = trustedPcall(GetNumResources)
-        resourceCount = countOk and tonumber(resourceCount) or nil
-        if not resourceCount or resourceCount < 0 or resourceCount > 2048 then return true, provider end
-        for resourceIndex = 0, resourceCount - 1 do
-            local nameOk, name = trustedPcall(GetResourceByFindIndex, resourceIndex)
-            if nameOk and type(name) == 'string' and #name > 0 then
-                order[name:lower()] = resourceIndex
-            end
-        end
-        broker.resourceStartOrder = order
-    end
-    local targetIndex = broker.resourceStartOrder[targetResource:lower()]
-    local providerIndex = broker.resourceStartOrder[resolvedProvider:lower()]
-    if type(targetIndex) ~= 'number' or type(providerIndex) ~= 'number' then
-        return true, resolvedProvider
-    end
-    return providerIndex < targetIndex, resolvedProvider
-end
-
--- Some resources (notably QBCore consumers) declare their provider only through a literal
--- exports['provider']:Method() call and have no dependency entry in fxmanifest.lua. Discover those
--- providers before dispatch so a consumer can never spend its readiness window waiting behind the
--- provider payload which creates the export. Strings and comments are skipped deliberately.
-WailsSessionSecurityPrivate.collectAutoClientLoaderPayloadProviders = function(
-    targetResource,
-    value,
-    providers
-)
-    local cursor = 1
-    while cursor <= #value do
-        local byte = string.byte(value, cursor)
-        if byte == 34 or byte == 39 then
-            cursor = WailsSessionSecurityPrivate.autoClientLoaderSkipShortString(value, cursor)
-        elseif byte == 45 and string.byte(value, cursor + 1) == 45 then
-            local longEnd = WailsSessionSecurityPrivate.autoClientLoaderSkipLongBracket(
-                value,
-                cursor + 2
-            )
-            cursor = longEnd
-                or WailsSessionSecurityPrivate.autoClientLoaderSkipLineComment(value, cursor + 2)
-        elseif byte == 91 then
-            cursor = WailsSessionSecurityPrivate.autoClientLoaderSkipLongBracket(value, cursor)
-                or (cursor + 1)
-        elseif WailsSessionSecurityPrivate.autoClientLoaderIsIdentifierStart(byte) then
-            local identifier, nextCursor = WailsSessionSecurityPrivate.autoClientLoaderReadIdentifier(
-                value,
-                cursor
-            )
-            if identifier == 'exports' then
-                local provider = WailsSessionSecurityPrivate.autoClientLoaderExportProvider(
-                    value,
-                    nextCursor
-                )
-                local canBlock, resolvedProvider = false, provider
-                if provider then
-                    canBlock, resolvedProvider = WailsSessionSecurityPrivate.autoClientLoaderProviderCanBlockStartup(
-                        targetResource,
-                        provider
-                    )
-                end
-                if canBlock and resolvedProvider:lower() ~= targetResource:lower()
-                    and WailsSessionSecurityPrivate.isAutoClientLoaderResource(resolvedProvider)
-                then
-                    providers[resolvedProvider] = true
-                end
-            end
-            cursor = nextCursor
-        else
-            cursor = cursor + 1
-        end
-    end
-end
-
-WailsSessionSecurityPrivate.autoClientLoaderMetadataPathMatches = function(value, providerPath)
-    local declaredPath = WailsSessionSecurityPrivate.autoClientLoaderSafePath(value)
-    if not declaredPath then return false end
-    if declaredPath == providerPath then return true end
-    if not declaredPath:find('*', 1, true) then return false end
-    local pattern = declaredPath:gsub('([%%%^%$%(%)%.%[%]%+%-%?])', '%%%1')
-    pattern = pattern:gsub('%*%*', '\1'):gsub('%*', '[^/]*'):gsub('\1', '.*')
-    return providerPath:match('^' .. pattern .. '$') ~= nil
-end
-
-WailsSessionSecurityPrivate.autoClientLoaderProviderFileVisibility = function(provider, providerPath)
-    for _, metadataKey in ipairs({ 'clientloader', 'client_script', 'shared_script', 'file' }) do
-        local countOk, metadataCount = trustedPcall(
-            GetNumResourceMetadata,
-            provider,
-            metadataKey
-        )
-        metadataCount = countOk and tonumber(metadataCount) or nil
-        if not metadataCount or metadataCount ~= math.floor(metadataCount)
-            or metadataCount < 0
-            or metadataCount > WailsSessionSecurityPrivate.autoClientLoaderBroker.maxFiles
-        then
-            return 'unknown'
-        end
-        for metadataIndex = 0, metadataCount - 1 do
-            local valueOk, value = trustedPcall(
-                GetResourceMetadata,
-                provider,
-                metadataKey,
-                metadataIndex
-            )
-            if valueOk and WailsSessionSecurityPrivate.autoClientLoaderMetadataPathMatches(
-                value,
-                providerPath
-            ) then
-                return 'client'
-            end
-        end
-    end
-    local serverCountOk, serverCount = trustedPcall(
-        GetNumResourceMetadata,
-        provider,
-        'server_script'
-    )
-    serverCount = serverCountOk and tonumber(serverCount) or nil
-    if not serverCount or serverCount ~= math.floor(serverCount)
-        or serverCount < 0
-        or serverCount > WailsSessionSecurityPrivate.autoClientLoaderBroker.maxFiles
-    then
-        return 'unknown'
-    end
-    for metadataIndex = 0, serverCount - 1 do
-        local valueOk, value = trustedPcall(
-            GetResourceMetadata,
-            provider,
-            'server_script',
-            metadataIndex
-        )
-        if valueOk and WailsSessionSecurityPrivate.autoClientLoaderMetadataPathMatches(
-            value,
-            providerPath
-        ) then
-            return 'server'
-        end
-    end
-    return 'unknown'
-end
-
-WailsSessionSecurityPrivate.resolveAutoClientLoaderSource = function(targetResource, value)
-    local localPath = WailsSessionSecurityPrivate.autoClientLoaderSafePath(value)
-    if localPath then
-        return {
-            resource = targetResource,
-            path = localPath,
-            reference = localPath,
-        }
-    end
-    if type(value) ~= 'string' or #value < 3 or #value > 1024
-        or value:find('[%z\r\n]')
-    then
-        return nil, 'invalid_path'
-    end
-    local normalized = value:gsub('\\', '/')
-    local provider, providerPath = normalized:match('^@([%w_.%-]+)/(.+)$')
-    provider = WailsSessionSecurityPrivate.normalizeAutoClientLoaderResource(provider)
-    providerPath = WailsSessionSecurityPrivate.autoClientLoaderSafePath(providerPath)
-    if not provider or provider:lower() == resourceName:lower()
-        or provider:lower() == targetResource:lower()
-        or not providerPath or providerPath:find('*', 1, true)
-    then
-        return nil, 'invalid_path'
-    end
-    local visibility = WailsSessionSecurityPrivate.autoClientLoaderProviderFileVisibility(
-        provider,
-        providerPath
-    )
-    if visibility == 'server' then
-        return nil, 'external_source_server_only'
-    end
-    if visibility ~= 'client'
-        and not WailsSessionSecurityPrivate.isAutoClientLoaderResource(provider)
-    then
-        return nil, 'external_source_undeclared'
-    end
-    return {
-        resource = provider,
-        path = providerPath,
-        reference = '@' .. provider .. '/' .. providerPath,
-    }
+    return normalized:lower():sub(-4) == '.lua'
 end
 
 WailsSessionSecurityPrivate.autoClientLoaderHash = function(value)
@@ -9893,11 +9507,6 @@ WailsSessionSecurityPrivate.prepareAutoClientLoaderPayload = function(targetReso
         return nil, 'invalid_metadata_count'
     end
 
-    local providers, providerError = WailsSessionSecurityPrivate.collectAutoClientLoaderProviders(
-        targetResource
-    )
-    if not providers then return nil, providerError end
-
     local payload = {}
     local payloadBytes = 0
     for metadataIndex = 0, metadataCount - 1 do
@@ -9907,26 +9516,13 @@ WailsSessionSecurityPrivate.prepareAutoClientLoaderPayload = function(targetReso
             'clientloader',
             metadataIndex
         )
-        if not metadataOk then return nil, 'invalid_path' end
-        local source, sourceError = WailsSessionSecurityPrivate.resolveAutoClientLoaderSource(
-            targetResource,
-            fileName
-        )
-        if not source then return nil, sourceError end
-        local readOk, fileCode = trustedPcall(
-            trustedLoadResourceFile,
-            source.resource,
-            source.path
-        )
+        if not metadataOk or not WailsSessionSecurityPrivate.autoClientLoaderSafePath(fileName) then
+            return nil, 'invalid_path'
+        end
+        local readOk, fileCode = trustedPcall(trustedLoadResourceFile, targetResource, fileName)
         if not readOk or type(fileCode) ~= 'string' then
             return nil, 'file_unavailable'
         end
-        WailsSessionSecurityPrivate.collectAutoClientLoaderPayloadProviders(
-            targetResource,
-            fileCode,
-            providers
-        )
-        fileName = source.reference
         payloadBytes = payloadBytes + #fileName + #fileCode + 64
         if payloadBytes > WailsSessionSecurityPrivate.autoClientLoaderBroker.maxPayloadBytes then
             return nil, 'payload_too_large'
@@ -9938,7 +9534,7 @@ WailsSessionSecurityPrivate.prepareAutoClientLoaderPayload = function(targetReso
         }
     end
 
-    cached = { files = payload, bytes = payloadBytes, providers = providers }
+    cached = { files = payload, bytes = payloadBytes }
     WailsSessionSecurityPrivate.autoClientLoaderBroker.payloads[targetResource] = cached
     return cached
 end
@@ -10064,53 +9660,6 @@ WailsSessionSecurityPrivate.startAutoClientLoaderDeliveryDeadline = function(
             state,
             ('timed out while transferring %s'):format(targetResource),
             { targetResource }
-        )
-    end)
-end
-
-WailsSessionSecurityPrivate.autoClientLoaderUnreadyProviders = function(
-    state,
-    targetResource,
-    prepared
-)
-    local unready = {}
-    if type(prepared) ~= 'table' or type(prepared.providers) ~= 'table' then return unready end
-    for provider in pairs(prepared.providers) do
-        if provider ~= targetResource and state.completed[provider] ~= true then
-            unready[#unready + 1] = provider
-        end
-    end
-    table.sort(unready)
-    return unready
-end
-
-WailsSessionSecurityPrivate.startAutoClientLoaderProviderDeadline = function(
-    targetId,
-    state,
-    targetResource,
-    delivery
-)
-    if delivery.providerDeadlineStarted == true then return end
-    delivery.providerDeadlineStarted = true
-    CreateThread(function()
-        Wait(WailsSessionSecurityPrivate.autoClientLoaderBroker.timeoutMs)
-        if not WailsSessionSecurityPrivate.autoClientLoaderStateCurrent(targetId, state)
-            or state.completed[targetResource] == true
-            or state.delivered[targetResource] ~= delivery
-        then
-            return
-        end
-        local unready = WailsSessionSecurityPrivate.autoClientLoaderUnreadyProviders(
-            state,
-            targetResource,
-            delivery.prepared
-        )
-        if #unready == 0 then return end
-        WailsSessionSecurityPrivate.failAutoClientLoaderPlayer(
-            targetId,
-            state,
-            ('timed out while waiting for providers of %s'):format(targetResource),
-            unready
         )
     end)
 end
@@ -10316,23 +9865,6 @@ AddEventHandler(WailsSessionSecurityPrivate.autoClientLoaderBroker.requestEvent,
     end
     prepared = delivery.prepared
     WailsSessionSecurityPrivate.sendAutoClientLoaderStatus(targetId, targetResource, delivery)
-
-    local unreadyProviders = WailsSessionSecurityPrivate.autoClientLoaderUnreadyProviders(
-        state,
-        targetResource,
-        prepared
-    )
-    if #unreadyProviders > 0 then
-        delivery.waitingForProviders = unreadyProviders
-        WailsSessionSecurityPrivate.startAutoClientLoaderProviderDeadline(
-            targetId,
-            state,
-            targetResource,
-            delivery
-        )
-        return
-    end
-    delivery.waitingForProviders = nil
 
     if prepared.bytes >= WailsSessionSecurityPrivate.autoClientLoaderBroker.latentThreshold then
         if delivery.transferStarted ~= true and state.queuedResources[targetResource] ~= true then

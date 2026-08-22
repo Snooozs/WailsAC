@@ -644,10 +644,11 @@ else
         return value
     end
 
-    -- The managed loader declares local files and exact cross-resource Lua files through custom
-    -- `clientloader` metadata. Local chunks use `@@clientloader: path`; cross-resource chunks retain
-    -- Cfx's `@@provider/path` identity. Bind only those exact manifest declarations so an executor
-    -- cannot become a managed caller by forging either source-name format.
+    -- Some frameworks expose only a small bootstrap file as shared_script and declare the actual
+    -- client Lua files through custom `clientloader` metadata. FiveM then executes those declared
+    -- files with sources such as `@@clientloader: scripts/core/client/main.lua`, not `@core/...`.
+    -- Bind only exact, manifest-declared paths to this resource; an arbitrary executor-selected
+    -- chunk name must not become a managed caller merely by using the clientloader prefix.
     if originalType(originalGetNumResourceMetadata) == 'function'
         and originalType(originalGetResourceMetadata) == 'function'
     then
@@ -662,25 +663,9 @@ else
                     'clientloader',
                     index
                 )
-                if metadataOk and originalType(sourcePath) == 'string' then
-                    sourcePath = originalStringGsub(sourcePath, '\\', '/')
-                    local sourceLower = originalStringLower(sourcePath)
-                    if originalStringSub(sourcePath, 1, 1) == '@'
-                        and originalStringSub(sourceLower, 1, 7) ~= '@wails/'
-                        and originalStringSub(sourceLower, -4) == '.lua'
-                        and #sourcePath <= 512
-                        and not originalStringFind(sourcePath, '[%z\r\n]')
-                        and not originalStringFind(sourcePath, '../', 1, true)
-                        and not originalStringFind(sourcePath, '*', 1, true)
-                        and originalStringFind(sourcePath, '/', 2, true)
-                    then
-                        declaredExternalClientSources[sourcePath] = true
-                    else
-                        sourcePath = normalizeDeclaredClientSource(sourcePath)
-                        if sourcePath and originalStringLower(originalStringSub(sourcePath, -4)) == '.lua' then
-                            declaredClientloaderSources[sourcePath] = true
-                        end
-                    end
+                sourcePath = metadataOk and normalizeDeclaredClientSource(sourcePath) or nil
+                if sourcePath and originalStringLower(originalStringSub(sourcePath, -4)) == '.lua' then
+                    declaredClientloaderSources[sourcePath] = true
                 end
             end
         end
