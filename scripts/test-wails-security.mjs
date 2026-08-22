@@ -3979,8 +3979,9 @@ const liveBanPipeline = blockBetween(
 );
 assert.match(
   liveBanPipeline,
-  /local ingressOfflineAtDurableBoundary = not ingress\(\):wailsIsConnected\(\)[\s\S]*if ingressOfflineAtDurableBoundary or not ingress\(\):wailsIsConnected\(\) then[\s\S]*DropPlayer\(src,[\s\S]*releaseRecord\(\)[\s\S]*return/,
+  /if not ingress\(\):wailsIsConnected\(\) then[\s\S]*dropForDetection\(banRecord\.detectionType\)[\s\S]*releaseRecord\(\)[\s\S]*return/,
 );
+assert.doesNotMatch(liveBanPipeline, /ingressOfflineAtDurableBoundary/);
 const nodeEvidenceAckValidationBlock = blockBetween(
   nodeTransport,
   "function validEvidenceUploadAck(value)",
@@ -4007,6 +4008,7 @@ const nodeEvidenceExportBlock = blockBetween(
   "registerPrivateExport('wailsSyncWebrtcEvent'",
 );
 assert.match(nodeEvidenceAckValidationBlock, /value\.evidenceUrl\.length <= 2048/);
+assert.match(nodeEvidenceAckValidationBlock, /value\.screenshotReady === true/);
 assert.match(nodeTransport, /const nodeFs = require\('node:fs'\)/);
 assert.match(nodeTransport, /const nodePath = require\('node:path'\)/);
 assert.match(nodeTransport, /const MAX_ACTIVE_EVIDENCE_CAPTURES = 4/);
@@ -4173,6 +4175,7 @@ function createLocalEvidenceRuntime(resourcePath, options = {}) {
         data: {
           evidenceUrl: `https://panel.invalid/evidence/${payload.captureId}`,
           evidenceHash,
+          screenshotReady: true,
         },
       };
     }),
@@ -4299,6 +4302,7 @@ try {
           data: {
             evidenceUrl: `https://panel.invalid/evidence/${payload.captureId}`,
             evidenceHash,
+            screenshotReady: true,
           },
         };
       },
@@ -4378,6 +4382,7 @@ try {
     data: {
       evidenceUrl: `https://panel.invalid/evidence/${concurrentId}`,
       evidenceHash: expectedEvidenceHash,
+      screenshotReady: true,
     },
   });
   const concurrentResults = await Promise.all([firstConcurrentUpload, secondConcurrentUpload]);
@@ -4524,6 +4529,11 @@ assert.match(
   /record\.evidenceUrl = evidence\.evidenceUrl[\s\S]*record\.evidenceHash = evidence\.evidenceHash[\s\S]*record\.evidenceCaptureId = nil[\s\S]*OFFLINE_STATE\.persistSpool\(record\)[\s\S]*wailsEvidenceDeleteCached\(captureId\)/,
   "cached bytes may be deleted only after URL/hash and capture-id removal cross the verified A/B boundary",
 );
+assert.match(
+  cachedEvidenceFunctionsBlock,
+  /data\.screenshotReady ~= true/,
+  "the server must keep local evidence until the panel confirms that its screenshot exists",
+);
 const cachedEvidenceVm = lauxlib.luaL_newstate();
 lualib.luaL_openlibs(cachedEvidenceVm);
 const cachedEvidenceVector = `
@@ -4598,6 +4608,7 @@ const cachedEvidenceVector = `
     data = {
       evidenceUrl = "https://panel.invalid/evidence/durable",
       evidenceHash = "${"b".repeat(64)}",
+      screenshotReady = true,
     },
   }
   persistOk = false
@@ -4724,8 +4735,8 @@ assert.doesNotMatch(
 );
 assert.match(
   banPipeline,
-  /if operation\.superseded then[\s\S]*releaseRecord\(\)[\s\S]*return[\s\S]*CreateThread\(function\(\)[\s\S]*local result = callIngress\(/,
-  "ban persistence after evidence must depend on supersession, not on the player's continued connection",
+  /if operation\.superseded then[\s\S]*releaseRecord\(\)[\s\S]*return[\s\S]*OFFLINE_STATE\.resolveCachedEvidence\(banRecord\)[\s\S]*local result = callIngress\(/,
+  "normal ban persistence must remain synchronous after evidence and depend on supersession, not on the player's continued connection",
 );
 assert.doesNotMatch(
   banPipeline,
@@ -4733,10 +4744,15 @@ assert.doesNotMatch(
 );
 assert.match(
   banPipeline,
-  /CreateThread\(function\(\)\s*Citizen\.Wait\(0\)[\s\S]*OFFLINE_STATE\.resolveCachedEvidence\(banRecord\)[\s\S]*wailsReportBan[\s\S]*end\)\s*if markTerminal\(\) then\s*DropPlayer\(/,
-  "the detached remote worker must yield before the already-durable local kick",
+  /OFFLINE_STATE\.resolveCachedEvidence\(banRecord\)[\s\S]*wailsReportBan[\s\S]*if markTerminal\(\) then[\s\S]*dropForDetection\(banRecord\.detectionType\)/,
+  "normal detections must upload evidence and persist the Panel ban before the final kick",
 );
-assert.match(banPipeline, /queueOfflineBan\(banRecord\)[\s\S]*?if markTerminal\(\) then[\s\S]*?DropPlayer/);
+assert.doesNotMatch(
+  banPipeline,
+  /CreateThread\(function\(\)\s*Citizen\.Wait\(0\)[\s\S]*OFFLINE_STATE\.resolveCachedEvidence\(banRecord\)/,
+  "normal evidence must not return to the detached kick-first worker",
+);
+assert.match(banPipeline, /queueOfflineBan\(banRecord\)[\s\S]*?if markTerminal\(\) then[\s\S]*?dropForDetection/);
 // Regression (2026-07-24, user-reported): the FXServer console log() lines used to print the full
 // reason - the Panel (already gated to admins via serializeBan) is now the ONLY place the full
 // reason is shown anywhere, not the operator console either. Locking in detectionType there too.
@@ -4754,7 +4770,7 @@ assert.doesNotMatch(
   "no console log() line may print the raw ban reason - detectionType only, same as the player-facing messages",
 );
 assert.match(banPipeline, /local enforcedImmediately = not gameplayProofEnabled/);
-assert.match(banPipeline, /or \(detectionType == 'AntiCheatTamper' and dropIfOffline == true\)/);
+assert.match(banPipeline, /or detectionType == 'AntiCheatTamper'/);
 assert.ok(
   banPipeline.indexOf("if enforcedImmediately then") < banPipeline.indexOf("local result = callIngress("),
   "evidence-disabled and guaranteed tamper enforcement must happen before the ingress round-trip",
@@ -5221,17 +5237,17 @@ assert.match(
 // socket, and is then enforced locally instead of being silently dropped or kicked-with-no-record.
 const offlineBanBlock = blockBetween(
   banPipeline,
-  "if ingressOfflineAtDurableBoundary or not ingress():wailsIsConnected() then",
+  "if not ingress():wailsIsConnected() then",
   "-- Immediate enforcement must not wait for evidence or a solo bucket.",
 );
 assert.match(
   banPipeline,
-  /queueOfflineBan\(banRecord\)[\s\S]*WailsSessionSecurityPrivate\.cacheBannedIdentifier\(\s*id,\s*\{ category = banRecord\.detectionType, banId = banRecord\.banId \}\s*\)[\s\S]*requestBanEvidence\(src, banRecord, captureId\)[\s\S]*if ingressOfflineAtDurableBoundary or not ingress\(\):wailsIsConnected\(\) then/,
+  /queueOfflineBan\(banRecord\)[\s\S]*WailsSessionSecurityPrivate\.cacheBannedIdentifier\(\s*id,\s*\{ category = banRecord\.detectionType, banId = banRecord\.banId \}\s*\)[\s\S]*requestBanEvidence\(src, banRecord, captureId\)[\s\S]*if not ingress\(\):wailsIsConnected\(\) then/,
 );
 assert.ok(
   banPipeline.indexOf("staged, banRecord = queueOfflineBan(banRecord)")
     < banPipeline.indexOf(
-      "if ingressOfflineAtDurableBoundary or not ingress():wailsIsConnected() then",
+      "if not ingress():wailsIsConnected() then",
     ),
   "the complete basis ban must be durably staged before the offline branch can ACK or drop",
 );
@@ -7684,12 +7700,12 @@ assert.match(transportInstallBlock, /epoch = laneSessionEpoch/);
 // Ban evidence keeps up to one valid three-second recorder segment plus two seconds of post-roll.
 // The evidence encoder uses its own bounded 360p10 track; the shared spectator track made even a
 // fresh two-second clip exceed the complete 1MiB local spool contract in live CEF.
-// The client no longer
-// captures/uploads a separate screenshot at all (removed 2026-07-22): ingress-api derives the
-// ban-detail thumbnail from the uploaded clip's own first frame server-side (via ffmpeg), purely
-// so the ban - which server.lua's requestBanEvidence blocks on the whole evidence round-trip
-// finishing - doesn't wait on a second client upload pass. Must never return to the oversized
-// single-finalize-event payload that silently disappeared inside FXServer either.
+// The client no longer captures/uploads a separate screenshot at all (removed 2026-07-22):
+// ingress-api derives the ban-detail thumbnail from the uploaded clip's own first frame
+// server-side (via ffmpeg). The bounded screenshot worker is awaited, so the successful evidence
+// ACK means both clip.webm and screenshot.webp are ready before the Panel ban is written. Must
+// never return to the oversized single-finalize-event payload that silently disappeared inside
+// FXServer either.
 assert.match(nui, /const EVIDENCE_BUFFER_MS = 3_000/);
 assert.match(nui, /const EVIDENCE_POST_ROLL_MS = 2_000/);
 assert.match(nui, /evidenceCanvas\.captureStream\(EVIDENCE_CAPTURE_FPS\)/);
@@ -7763,6 +7779,9 @@ assert.doesNotMatch(server, /totalScreenshotChunks/);
 assert.match(ingressHandlers, /extractFirstFrameScreenshot/);
 assert.match(ingressHandlers, /ffmpeg/);
 assert.match(ingressHandlers, /-frames:v.*1/);
+assert.match(ingressHandlers, /await scheduleEvidenceScreenshot\(\{/);
+assert.match(ingressHandlers, /if \(screenshot\.length < 1\)/);
+assert.match(ingressHandlers, /readFile\(path\.join\(directory, "screenshot\.webp"\)\)/);
 assert.doesNotMatch(ingressHandlers, /screenshotPartPath/);
 assert.doesNotMatch(ingressHandlers, /totalScreenshotChunks/);
 assert.match(evidenceRoute, /3 seconds before the event, plus a 2-second tail/);

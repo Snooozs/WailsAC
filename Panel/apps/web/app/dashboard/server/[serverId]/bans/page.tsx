@@ -123,8 +123,8 @@ function BanDetailSheet({
                     <img
                       src={`${ban.evidenceUrl}/screenshot.webp`}
                       alt={`Ban screenshot for ${ban.playerName}`}
-                      width={1280}
-                      height={720}
+                      width={640}
+                      height={360}
                       loading="lazy"
                       className="w-full border bg-black object-contain"
                     />
