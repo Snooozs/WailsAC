@@ -207,6 +207,7 @@ assert.match(serverLua, /latentBps = GetConvarInt\('wails_clientloader_bps', 4 \
   "large Auto Clientloader payloads must use the high-throughput bounded latent channel");
 assert.match(serverLua, /WailsSessionSecurityPrivate\.prepareAutoClientLoaderPayload = function/);
 assert.match(serverLua, /WailsSessionSecurityPrivate\.collectAutoClientLoaderProviders = function/);
+assert.match(serverLua, /WailsSessionSecurityPrivate\.collectAutoClientLoaderPayloadProviders = function/);
 assert.match(serverLua, /WailsSessionSecurityPrivate\.autoClientLoaderUnreadyProviders = function/);
 assert.match(serverLua, /startAutoClientLoaderProviderDeadline/);
 assert.match(serverLua, /WailsSessionSecurityPrivate\.isAutoClientLoaderSessionReady = function/);
@@ -339,7 +340,12 @@ const autoClientLoaderExternalPayloadResults = runLuaVector(`
   local files = {
     ['PolyZone/client.lua'] = "loaderOrder = (loaderOrder or '') .. 'provider,'",
     ['menuv/menuv.lua'] = 'MenuV = {}',
-    ['consumer/client/main.lua'] = "loaderOrder = (loaderOrder or '') .. 'consumer'",
+    ['consumer/client/main.lua'] = [[
+      -- exports['comment-provider']:Ignored()
+      local documentation = "exports['string-provider']:Ignored()"
+      exports['qb-core']:GetCoreObject()
+      loaderOrder = (loaderOrder or '') .. 'consumer'
+    ]],
     ['PolyZone/server/secret.lua'] = 'serverSecret = true',
     ['native-provider/hidden.lua'] = 'nativeSecret = true',
   }
@@ -352,6 +358,7 @@ const autoClientLoaderExternalPayloadResults = runLuaVector(`
   }
   function WailsSessionSecurityPrivate.isAutoClientLoaderResource(value)
     return value == 'consumer' or value == 'PolyZone' or value == 'menuv'
+      or value == 'qb-core' or value == 'comment-provider' or value == 'string-provider'
       or value == 'forged' or value == 'rogue'
   end
   function GetNumResourceMetadata(target, key)
@@ -373,12 +380,15 @@ const autoClientLoaderExternalPayloadResults = runLuaVector(`
     prepared and prepared.files[3].fileName or '',
     prepared and prepared.providers.PolyZone and 1 or 0,
     prepared and prepared.providers.menuv and 1 or 0,
+    prepared and prepared.providers['qb-core'] and 1 or 0,
+    prepared and prepared.providers['comment-provider'] and 1 or 0,
+    prepared and prepared.providers['string-provider'] and 1 or 0,
     forged and 1 or 0, forgedFailure or '', rogue and 1 or 0, rogueFailure or ''
-`, 11);
+  `, 14);
 assert.deepEqual(autoClientLoaderExternalPayloadResults, [
   '', 3, '@PolyZone/client.lua', '@menuv/menuv.lua', 'client/main.lua', 1, 1,
-  0, 'external_source_server_only', 0, 'external_source_undeclared',
-], "the broker must preserve managed provider sources while rejecting server-only and unmanaged files");
+  1, 0, 0, 0, 'external_source_server_only', 0, 'external_source_undeclared',
+], "the broker must preserve managed provider sources, order literal export providers, and reject server-only and unmanaged files");
 
 const autoClientLoaderUnreadyStart = serverLua.indexOf(
   "WailsSessionSecurityPrivate.autoClientLoaderUnreadyProviders = function",
