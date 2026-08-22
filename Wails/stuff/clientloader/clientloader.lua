@@ -90,6 +90,16 @@ local frameworkDefinitions = {
         readinessExport = 'GetPlayerData',
         registrationIsReady = true,
     },
+    nd_core = {
+        provider = 'ND_Core',
+        readinessExport = 'getPlayer',
+        registrationIsReady = true,
+    },
+    ox_core = {
+        provider = 'ox_core',
+        readinessExport = 'GetPlayer',
+        registrationIsReady = true,
+    },
 }
 
 local frameworkProviderHints = {
@@ -97,6 +107,8 @@ local frameworkProviderHints = {
     ['qb-core'] = 'qbcore',
     ['ox_lib'] = 'ox_lib',
     ['qbx_core'] = 'qbox',
+    ['ND_Core'] = 'nd_core',
+    ['ox_core'] = 'ox_core',
 }
 
 local frameworkMemberHints = {
@@ -132,6 +144,14 @@ local frameworkMemberHints = {
             PlayerData = true,
         },
     },
+    NDCore = {
+        framework = 'nd_core',
+        anyMember = true,
+    },
+    Ox = {
+        framework = 'ox_core',
+        anyMember = true,
+    },
     lib = {
         framework = 'ox_lib',
         anyMember = true,
@@ -154,12 +174,11 @@ local frameworkMemberHints = {
 }
 
 local function frameworkBelongsToCurrentResource(frameworkName)
-    if frameworkName == 'esx' then return resourceName == 'es_extended' end
+    local definition = frameworkDefinitions[frameworkName]
+    if definition and definition.provider:lower() == resourceName:lower() then return true end
     if frameworkName == 'qbcore' then
-        return resourceName == 'qb-core' or resourceName == 'qbx_core'
+        return resourceName:lower() == 'qbx_core'
     end
-    if frameworkName == 'ox_lib' then return resourceName == 'ox_lib' end
-    if frameworkName == 'qbox' then return resourceName == 'qbx_core' end
     return false
 end
 
@@ -354,6 +373,18 @@ local function collectPayloadDependencies(value, dependencies, frameworks)
     return true
 end
 
+-- Cfx serializes Lua function references as tables carrying a callable metatable. Accept only the
+-- two shapes that the runtime can actually invoke; an arbitrary table returned by a forged or
+-- incomplete export registration must not satisfy readiness.
+local function isCallableExport(value)
+    if type(value) == 'function' then return true end
+    if type(value) ~= 'table' then return false end
+    local ok, valueMetatable = pcall(getmetatable, value)
+    return ok and type(rawget(value, '__cfx_functionReference')) == 'string'
+        and type(valueMetatable) == 'table'
+        and type(valueMetatable.__call) == 'function'
+end
+
 local function resolveDynamicExport(dependency)
     local provider = dependency.provider == 'txAdmin' and 'monitor' or dependency.provider
     local state = GetResourceState(provider)
@@ -363,7 +394,7 @@ local function resolveDynamicExport(dependency)
         TriggerEvent,
         ('__cfx_export_%s_%s'):format(provider, dependency.exportName),
         function(exportValue)
-            if type(exportValue) == 'function' then resolvedExport = exportValue end
+            if isCallableExport(exportValue) then resolvedExport = exportValue end
         end
     )
     return eventOk and resolvedExport or false
@@ -372,7 +403,7 @@ end
 local function probeDynamicExport(dependency)
     local resolvedExport = resolveDynamicExport(dependency)
     if resolvedExport == nil then return nil end
-    return type(resolvedExport) == 'function'
+    return isCallableExport(resolvedExport)
 end
 
 local function waitForDynamicExports(dependencies, deadline)
@@ -412,23 +443,23 @@ local function probeFrameworkReadiness(frameworkName)
         exportName = definition.readinessExport,
     })
     if resolvedExport == nil then return nil end
-    if type(resolvedExport) ~= 'function' then return false end
-    if definition.registrationIsReady then return true end
+    if not isCallableExport(resolvedExport) then return false end
 
     local ok, framework = pcall(resolvedExport)
     if not ok then return false end
+    if definition.registrationIsReady then return true end
     if frameworkName == 'ox_lib' then return framework == true end
     if type(framework) ~= 'table' then return false end
     if frameworkName == 'esx' then
         return type(framework.PlayerData) == 'table'
-            and type(framework.GetPlayerData) == 'function'
-            and type(framework.TriggerServerCallback) == 'function'
+            and isCallableExport(framework.GetPlayerData)
+            and isCallableExport(framework.TriggerServerCallback)
     end
     if frameworkName == 'qbcore' then
         return type(framework.PlayerData) == 'table'
             and type(framework.Functions) == 'table'
-            and type(framework.Functions.GetPlayerData) == 'function'
-            and type(framework.Functions.TriggerCallback) == 'function'
+            and isCallableExport(framework.Functions.GetPlayerData)
+            and isCallableExport(framework.Functions.TriggerCallback)
     end
     return false
 end

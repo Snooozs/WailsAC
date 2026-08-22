@@ -51,6 +51,11 @@ assert.match(clientloaderLua, /export_readiness_timeout/);
 assert.match(clientloaderLua, /readinessExport = 'getSharedObject'/);
 assert.match(clientloaderLua, /readinessExport = 'GetCoreObject'/);
 assert.match(clientloaderLua, /readinessExport = 'hasLoaded'/);
+assert.match(clientloaderLua, /provider = 'ND_Core',[\s\S]*readinessExport = 'getPlayer'/);
+assert.match(clientloaderLua, /provider = 'ox_core',[\s\S]*readinessExport = 'GetPlayer'/);
+assert.match(clientloaderLua, /local function isCallableExport\(value\)/);
+assert.match(clientloaderLua, /rawget\(value, '__cfx_functionReference'\)/);
+assert.match(clientloaderLua, /type\(valueMetatable\.__call\) == 'function'/);
 assert.match(clientloaderLua, /waitForFrameworks\(/);
 assert.match(clientloaderLua, /framework_readiness_timeout/);
 assert.match(clientloaderLua, /payload-chunk:/);
@@ -703,6 +708,11 @@ clientloaderDynamicExecuted = (clientloaderDynamicExecuted or 0) + 1
     end
     return hash
   end
+  local function cfxReference(callback)
+    return setmetatable({ __cfx_functionReference = 'dynamic-export-fixture' }, {
+      __call = function(_, ...) return callback(...) end,
+    })
+  end
   function IsDuplicityVersion() return false end
   function GetCurrentResourceName() return 'dynamic-target' end
   function GetInvokingResource() return nil end
@@ -723,7 +733,13 @@ clientloaderDynamicExecuted = (clientloaderDynamicExecuted or 0) + 1
     if not exportName then return end
     if clientloaderDynamicExecuted then executedBeforeReady = true end
     probeCounts[exportName] = (probeCounts[exportName] or 0) + 1
-    if probeCounts[exportName] >= 3 then callback(function() return true end) end
+    if probeCounts[exportName] >= 3 then
+      if exportName == 'GetThing' then
+        callback(function() return true end)
+      else
+        callback(cfxReference(function() return true end))
+      end
+    end
   end
   source = 0
   function TriggerServerEvent(name, first, second)
@@ -763,7 +779,7 @@ const clientloaderFrameworkReadinessResults = runLuaVector(`
   local timer, successes, failures, unexpectedStates = 0, 0, 0, 0
   local executedBeforeReady = false
   local resolutionCounts = { esx = 0, qbcore = 0, ox_lib = 0, qbox = 0 }
-  local getterCounts = { esx = 0, qbcore = 0, ox_lib = 0 }
+  local getterCounts = { esx = 0, qbcore = 0, ox_lib = 0, qbox = 0 }
   local payloadCode = [=[
 -- ESX.PlayerData and QBCore.Functions and lib.notify and QBX.PlayerData
 local documentation = "cache.ped ESX.GetPlayerData QBCore.Functions lib.notify QBX.PlayerData"
@@ -782,6 +798,11 @@ frameworkPayloadExecuted = (frameworkPayloadExecuted or 0) + 1
       hash = ((hash * 33) + string.byte(value, index)) % 0xFFFFFFFF
     end
     return hash
+  end
+  local function cfxReference(callback, name)
+    return setmetatable({ __cfx_functionReference = name or 'framework-fixture' }, {
+      __call = function(_, ...) return callback(...) end,
+    })
   end
   function IsDuplicityVersion() return false end
   function GetCurrentResourceName() return 'framework-consumer' end
@@ -808,33 +829,42 @@ frameworkPayloadExecuted = (frameworkPayloadExecuted or 0) + 1
   function TriggerEvent(name, callback)
     if name == '__cfx_export_es_extended_getSharedObject' then
       noteProbe('esx')
-      callback(function()
+      callback(cfxReference(function()
         getterCounts.esx = getterCounts.esx + 1
         if getterCounts.esx < 3 then return {} end
         return {
-          PlayerData = {}, GetPlayerData = function() end,
-          TriggerServerCallback = function() end,
+          PlayerData = {},
+          GetPlayerData = cfxReference(function() end, 'esx:GetPlayerData'),
+          TriggerServerCallback = cfxReference(function() end, 'esx:TriggerServerCallback'),
         }
-      end)
+      end, 'es_extended:getSharedObject'))
     elseif name == '__cfx_export_qb-core_GetCoreObject' then
       noteProbe('qbcore')
-      callback(function()
+      callback(cfxReference(function()
         getterCounts.qbcore = getterCounts.qbcore + 1
         if getterCounts.qbcore < 3 then return { Functions = {} } end
         return {
           PlayerData = {},
-          Functions = { GetPlayerData = function() end, TriggerCallback = function() end },
+          Functions = {
+            GetPlayerData = cfxReference(function() end, 'qbcore:GetPlayerData'),
+            TriggerCallback = cfxReference(function() end, 'qbcore:TriggerCallback'),
+          },
         }
-      end)
+      end, 'qb-core:GetCoreObject'))
     elseif name == '__cfx_export_ox_lib_hasLoaded' then
       noteProbe('ox_lib')
-      callback(function()
+      callback(cfxReference(function()
         getterCounts.ox_lib = getterCounts.ox_lib + 1
         return getterCounts.ox_lib >= 3
-      end)
+      end, 'ox_lib:hasLoaded'))
     elseif name == '__cfx_export_qbx_core_GetPlayerData' then
       noteProbe('qbox')
-      if resolutionCounts.qbox >= 3 then callback(function() return nil end) end
+      if resolutionCounts.qbox >= 3 then
+        callback(cfxReference(function()
+          getterCounts.qbox = getterCounts.qbox + 1
+          return nil
+        end, 'qbx_core:GetPlayerData'))
+      end
     end
   end
   source = 0
@@ -861,13 +891,98 @@ frameworkPayloadExecuted = (frameworkPayloadExecuted or 0) + 1
   threads[1]()
   return successes, failures, timer, unexpectedStates,
     getterCounts.esx, getterCounts.qbcore, getterCounts.ox_lib,
-    resolutionCounts.qbox, executedBeforeReady and 1 or 0,
+    resolutionCounts.qbox, getterCounts.qbox, executedBeforeReady and 1 or 0,
     frameworkPayloadExecuted or 0
-`, 10);
+`, 11);
 assert.deepEqual(
   clientloaderFrameworkReadinessResults,
-  [1, 0, 1350, 0, 3, 3, 3, 3, 0, 1],
-  "ESX, QBCore, ox_lib, and Qbox readiness must be established before payload execution",
+  [1, 0, 1350, 0, 3, 3, 3, 3, 1, 0, 1],
+  "Cfx function references for ESX, QBCore, ox_lib, and Qbox must be called before payload execution",
+);
+
+const clientloaderAdditionalFrameworkResults = runLuaVector(`
+  local handlers, threads = {}, {}
+  local timer, successes, failures, unexpectedStates = 0, 0, 0, 0
+  local resolutions, calls = { nd = 0, ox = 0 }, { nd = 0, ox = 0 }
+  local executedBeforeReady = false
+  local payloadCode = [=[
+-- NDCore.getPlayer() and Ox.GetPlayer() are documentation only here.
+if false then
+  local ndPlayer = NDCore.getPlayer()
+  local oxPlayer = Ox.GetPlayer()
+end
+additionalFrameworkPayloadExecuted = (additionalFrameworkPayloadExecuted or 0) + 1
+]=]
+  local function payloadHash(value)
+    local hash = 5381
+    for index = 1, #value do
+      hash = ((hash * 33) + string.byte(value, index)) % 0xFFFFFFFF
+    end
+    return hash
+  end
+  local function cfxReference(callback, name)
+    return setmetatable({ __cfx_functionReference = name }, {
+      __call = function(_, ...) return callback(...) end,
+    })
+  end
+  function IsDuplicityVersion() return false end
+  function GetCurrentResourceName() return 'additional-framework-consumer' end
+  function GetInvokingResource() return nil end
+  function GetGameTimer() return timer end
+  function Wait(milliseconds) timer = timer + milliseconds end
+  function RegisterNetEvent(_) end
+  function AddEventHandler(name, callback) handlers[name] = callback end
+  function CreateThread(callback) threads[#threads + 1] = callback end
+  function print(_) end
+  function GetResourceState(name)
+    if name == 'ND_Core' or name == 'ox_core' then return 'started' end
+    unexpectedStates = unexpectedStates + 1
+    return 'missing'
+  end
+  function TriggerEvent(name, callback)
+    local framework
+    if name == '__cfx_export_ND_Core_getPlayer' then framework = 'nd' end
+    if name == '__cfx_export_ox_core_GetPlayer' then framework = 'ox' end
+    if not framework then return end
+    if additionalFrameworkPayloadExecuted then executedBeforeReady = true end
+    resolutions[framework] = resolutions[framework] + 1
+    if resolutions[framework] >= 3 then
+      callback(cfxReference(function()
+        calls[framework] = calls[framework] + 1
+        return framework == 'ox' and {} or nil
+      end, framework .. ':player'))
+    end
+  end
+  source = 0
+  function TriggerServerEvent(name, first, second)
+    if name == '__wails_clientloader:request' then
+      source = 65535
+      handlers['__wails_clientloader:payload:additional-framework-consumer']({{
+        fileName = 'client/main.lua',
+        fileCode = payloadCode,
+        checksum = payloadHash(payloadCode),
+      }}, '0123456789abcdef0123456789abcdef')
+      source = 0
+    elseif name == '__wails_clientloader:bootstrap' then
+      source = 65535
+      handlers['__wails_clientloader:bootstrap-ack'](first, second)
+      source = 0
+    elseif name == '__wails_clientloader:success' then
+      successes = successes + 1
+    elseif name == '__wails_clientloader:failure' then
+      failures = failures + 1
+    end
+  end
+  ${clientloaderLua}
+  threads[1]()
+  return successes, failures, timer, resolutions.nd, resolutions.ox,
+    calls.nd, calls.ox, unexpectedStates, executedBeforeReady and 1 or 0,
+    additionalFrameworkPayloadExecuted or 0
+`, 10);
+assert.deepEqual(
+  clientloaderAdditionalFrameworkResults,
+  [1, 0, 1350, 3, 3, 1, 1, 0, 0, 1],
+  "ND_Core and ox_core Cfx references must be callable before their dependent payload executes",
 );
 
 const clientloaderOwnFrameworkResults = runLuaVector(`
@@ -953,9 +1068,14 @@ const clientloaderFrameworkTimeoutResults = runLuaVector(`
   function CreateThread(callback) threads[#threads + 1] = callback end
   function print(_) end
   function GetResourceState(name) return name == 'ox_lib' and 'started' or 'missing' end
+  local function cfxReference(callback)
+    return setmetatable({ __cfx_functionReference = 'ox_lib:hasLoaded' }, {
+      __call = function(_, ...) return callback(...) end,
+    })
+  end
   function TriggerEvent(name, callback)
     if name == '__cfx_export_ox_lib_hasLoaded' then
-      callback(function() return 'ox_lib_not_loaded' end)
+      callback(cfxReference(function() return 'ox_lib_not_loaded' end))
     end
   end
   source = 0
@@ -1008,7 +1128,11 @@ const clientloaderMissingExportResults = runLuaVector(`
   function CreateThread(callback) threads[#threads + 1] = callback end
   function print(_) end
   function GetResourceState(name) return name == 'never' and 'started' or 'missing' end
-  function TriggerEvent(_, _) end
+  function TriggerEvent(name, callback)
+    if name == '__cfx_export_never_Missing' then
+      callback(setmetatable({}, { __call = function() return true end }))
+    end
+  end
   source = 0
   function TriggerServerEvent(name, first, second, third)
     if name == '__wails_clientloader:request' then
