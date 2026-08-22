@@ -620,7 +620,12 @@ const clientloaderRuntimeResults = runLuaVector(`
   end
   ${clientloaderLua}
   assert(#threads == 1)
-  threads[1]()
+  local nextThread = 1
+  while threads[nextThread] do
+    local callback = threads[nextThread]
+    nextThread = nextThread + 1
+    callback()
+  end
   return requests, bootstraps, successes, failures, clientloaderTestExecuted or 0
 `, 5);
 assert.deepEqual(
@@ -635,9 +640,12 @@ const clientloaderCrossResourceOrderResults = runLuaVector(`
   local providerCode = [[
     local sourceName = debug.getinfo(1, 'S').source
     clientloaderCrossSource = sourceName
+    BoxZone = { Create = function() return true end }
     clientloaderCrossOrder = (clientloaderCrossOrder or '') .. 'provider,'
   ]]
   local consumerCode = [[
+    Wait(100)
+    assert(type(BoxZone) == 'table' and type(BoxZone.Create) == 'function')
     clientloaderCrossOrder = (clientloaderCrossOrder or '') .. 'consumer'
   ]]
   local function payloadHash(value)
@@ -661,10 +669,10 @@ const clientloaderCrossResourceOrderResults = runLuaVector(`
     if name == '__wails_clientloader:request' then
       source = 65535
       handlers['__wails_clientloader:payload:consumer']({
-        { fileName = '@PolyZone/client.lua', fileCode = providerCode,
-          checksum = payloadHash(providerCode) },
         { fileName = 'client/main.lua', fileCode = consumerCode,
           checksum = payloadHash(consumerCode) },
+        { fileName = '@PolyZone/client.lua', fileCode = providerCode,
+          checksum = payloadHash(providerCode) },
       }, '0123456789abcdef0123456789abcdef')
       source = 0
     elseif name == '__wails_clientloader:bootstrap' then
@@ -679,12 +687,17 @@ const clientloaderCrossResourceOrderResults = runLuaVector(`
   end
   ${clientloaderLua}
   assert(#threads == 1)
-  threads[1]()
+  local nextThread = 1
+  while threads[nextThread] do
+    local callback = threads[nextThread]
+    nextThread = nextThread + 1
+    callback()
+  end
   return clientloaderCrossOrder or '', clientloaderCrossSource or '', successes, failures
 `, 4);
 assert.deepEqual(clientloaderCrossResourceOrderResults, [
   'provider,consumer', '@@PolyZone/client.lua', 1, 0,
-], "external provider Lua must retain its source identity and execute before the local payload");
+], "external provider Lua must retain its source identity and execute before a yielding local payload even when declared later");
 
 const clientloaderDynamicExportResults = runLuaVector(`
   local handlers, threads = {}, {}
@@ -764,7 +777,12 @@ clientloaderDynamicExecuted = (clientloaderDynamicExecuted or 0) + 1
     end
   end
   ${clientloaderLua}
-  threads[1]()
+  local nextThread = 1
+  while threads[nextThread] do
+    local callback = threads[nextThread]
+    nextThread = nextThread + 1
+    callback()
+  end
   return requests, successes, failures, probeCounts.GetThing or 0,
     probeCounts.OtherThing or 0, unexpectedStates,
     executedBeforeReady and 1 or 0, clientloaderDynamicExecuted or 0
@@ -889,7 +907,12 @@ frameworkPayloadExecuted = (frameworkPayloadExecuted or 0) + 1
     end
   end
   ${clientloaderLua}
-  threads[1]()
+  local nextThread = 1
+  while threads[nextThread] do
+    local callback = threads[nextThread]
+    nextThread = nextThread + 1
+    callback()
+  end
   return successes, failures, timer, unexpectedStates,
     getterCounts.esx, getterCounts.qbcore, getterCounts.ox_lib,
     resolutionCounts.qbox, getterCounts.qbox, executedBeforeReady and 1 or 0,
@@ -983,7 +1006,12 @@ additionalFrameworkPayloadExecuted = (additionalFrameworkPayloadExecuted or 0) +
     end
   end
   ${clientloaderLua}
-  threads[1]()
+  local nextThread = 1
+  while threads[nextThread] do
+    local callback = threads[nextThread]
+    nextThread = nextThread + 1
+    callback()
+  end
   return successes, failures, timer, resolutions.nd, resolutions.ox,
     calls.nd, calls.ox, vrpStateProbes, unexpectedStates, executedBeforeReady and 1 or 0,
     additionalFrameworkPayloadExecuted or 0
@@ -1046,7 +1074,12 @@ const clientloaderOwnFrameworkResults = runLuaVector(`
     end
   end
   ${clientloaderLua}
-  threads[1]()
+  local nextThread = 1
+  while threads[nextThread] do
+    local callback = threads[nextThread]
+    nextThread = nextThread + 1
+    callback()
+  end
   return probes, successes, failures, ownFrameworkExecuted and 1 or 0
 `, 4);
 assert.deepEqual(
@@ -1105,7 +1138,12 @@ const clientloaderFrameworkTimeoutResults = runLuaVector(`
     end
   end
   ${clientloaderLua}
-  threads[1]()
+  local nextThread = 1
+  while threads[nextThread] do
+    local callback = threads[nextThread]
+    nextThread = nextThread + 1
+    callback()
+  end
   return failures, bootstraps, timer, failureReason, failureFramework,
     frameworkTimeoutExecuted and 1 or 0
 `, 6);
@@ -1161,7 +1199,12 @@ const clientloaderMissingExportResults = runLuaVector(`
     end
   end
   ${clientloaderLua}
-  threads[1]()
+  local nextThread = 1
+  while threads[nextThread] do
+    local callback = threads[nextThread]
+    nextThread = nextThread + 1
+    callback()
+  end
   return failures, bootstraps, timer, failureReason, failureDependency,
     missingExportExecuted and 1 or 0
 `, 6);
@@ -1231,7 +1274,12 @@ const clientloaderChunkRuntimeResults = runLuaVector(`
   end
   ${clientloaderLua}
   assert(#threads == 1)
-  threads[1]()
+  local nextThread = 1
+  while threads[nextThread] do
+    local callback = threads[nextThread]
+    nextThread = nextThread + 1
+    callback()
+  end
   return requests, chunkAcks, bootstraps, successes, failures,
     clientloaderChunkExecuted or 0
 `, 6);

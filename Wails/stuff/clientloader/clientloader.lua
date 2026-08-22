@@ -629,7 +629,8 @@ local function handlePayload(fileList, deliveryToken)
     end
 
     local totalBytes = 0
-    local compiledLua = {}
+    local providerLua = {}
+    local localLua = {}
     local exportDependencies = { count = 0 }
     local frameworkRequirements = {}
     for payloadIndex = 1, #fileList do
@@ -670,7 +671,8 @@ local function handlePayload(fileList, deliveryToken)
             reportFailure('syntax_error', data.fileName)
             return
         end
-        compiledLua[#compiledLua + 1] = {
+        local compiledGroup = data.fileName:sub(1, 1) == '@' and providerLua or localLua
+        compiledGroup[#compiledGroup + 1] = {
             fileName = data.fileName,
             chunk = chunk,
         }
@@ -710,8 +712,10 @@ local function handlePayload(fileList, deliveryToken)
     end
     acknowledgedBootstrapToken = nil
 
-    for luaIndex = 1, #compiledLua do
-        local entry = compiledLua[luaIndex]
+    -- External manifest libraries are providers. Finish them first, preserving their declaration
+    -- order, so local consumers never observe half-built globals such as PolyZone's BoxZone.
+    for luaIndex = 1, #providerLua do
+        local entry = providerLua[luaIndex]
         local ok, runtimeError = pcall(entry.chunk)
         if not ok then
             print(('[Wails] Auto Clientloader runtime error in %s: %s'):format(
@@ -723,8 +727,24 @@ local function handlePayload(fileList, deliveryToken)
         end
     end
 
+    -- Native Cfx starts each local manifest chunk in its own initialization routine. A local file
+    -- may yield forever at top level while later files still initialize; running them serially in
+    -- this loader instead caused legitimate Wait-based resources to deadlock. Queue them in their
+    -- original local order and isolate their runtime failures just like native resource startup.
     loaded = true
     loading = false
+    for luaIndex = 1, #localLua do
+        local entry = localLua[luaIndex]
+        CreateThread(function()
+            local ok, runtimeError = pcall(entry.chunk)
+            if not ok then
+                print(('[Wails] Auto Clientloader runtime error in %s: %s'):format(
+                    entry.fileName,
+                    tostring(runtimeError)
+                ))
+            end
+        end)
+    end
     TriggerServerEvent(successEvent, resourceName, deliveryToken)
 end
 
