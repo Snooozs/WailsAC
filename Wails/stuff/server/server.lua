@@ -9451,6 +9451,7 @@ WailsSessionSecurityPrivate.autoClientLoaderBroker = {
     maxChunksPerFile = 4096,
     latentBps = GetConvarInt('wails_clientloader_bps', 4 * 1024 * 1024),
     latentThreshold = GetConvarInt('wails_clientloader_threshold', 131072),
+    resourceStartOrder = nil,
     payloads = {},
     players = {},
 }
@@ -9673,6 +9674,33 @@ WailsSessionSecurityPrivate.autoClientLoaderExportProvider = function(value, ind
     return provider
 end
 
+WailsSessionSecurityPrivate.autoClientLoaderProviderCanBlockStartup = function(
+    targetResource,
+    provider
+)
+    local resolvedProvider = provider == 'txAdmin' and 'monitor' or provider
+    local broker = WailsSessionSecurityPrivate.autoClientLoaderBroker
+    if broker.resourceStartOrder == nil then
+        local order = {}
+        local countOk, resourceCount = trustedPcall(GetNumResources)
+        resourceCount = countOk and tonumber(resourceCount) or nil
+        if not resourceCount or resourceCount < 0 or resourceCount > 2048 then return true, provider end
+        for resourceIndex = 0, resourceCount - 1 do
+            local nameOk, name = trustedPcall(GetResourceByFindIndex, resourceIndex)
+            if nameOk and type(name) == 'string' and #name > 0 then
+                order[name:lower()] = resourceIndex
+            end
+        end
+        broker.resourceStartOrder = order
+    end
+    local targetIndex = broker.resourceStartOrder[targetResource:lower()]
+    local providerIndex = broker.resourceStartOrder[resolvedProvider:lower()]
+    if type(targetIndex) ~= 'number' or type(providerIndex) ~= 'number' then
+        return true, resolvedProvider
+    end
+    return providerIndex < targetIndex, resolvedProvider
+end
+
 -- Some resources (notably QBCore consumers) declare their provider only through a literal
 -- exports['provider']:Method() call and have no dependency entry in fxmanifest.lua. Discover those
 -- providers before dispatch so a consumer can never spend its readiness window waiting behind the
@@ -9707,10 +9735,17 @@ WailsSessionSecurityPrivate.collectAutoClientLoaderPayloadProviders = function(
                     value,
                     nextCursor
                 )
-                if provider and provider:lower() ~= targetResource:lower()
-                    and WailsSessionSecurityPrivate.isAutoClientLoaderResource(provider)
+                local canBlock, resolvedProvider = false, provider
+                if provider then
+                    canBlock, resolvedProvider = WailsSessionSecurityPrivate.autoClientLoaderProviderCanBlockStartup(
+                        targetResource,
+                        provider
+                    )
+                end
+                if canBlock and resolvedProvider:lower() ~= targetResource:lower()
+                    and WailsSessionSecurityPrivate.isAutoClientLoaderResource(resolvedProvider)
                 then
-                    providers[provider] = true
+                    providers[resolvedProvider] = true
                 end
             end
             cursor = nextCursor

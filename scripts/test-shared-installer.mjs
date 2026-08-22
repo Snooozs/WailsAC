@@ -344,6 +344,7 @@ const autoClientLoaderExternalPayloadResults = runLuaVector(`
       -- exports['comment-provider']:Ignored()
       local documentation = "exports['string-provider']:Ignored()"
       exports['qb-core']:GetCoreObject()
+      if false then exports['late-provider']:RuntimeOnly() end
       loaderOrder = (loaderOrder or '') .. 'consumer'
     ]],
     ['PolyZone/server/secret.lua'] = 'serverSecret = true',
@@ -359,8 +360,12 @@ const autoClientLoaderExternalPayloadResults = runLuaVector(`
   function WailsSessionSecurityPrivate.isAutoClientLoaderResource(value)
     return value == 'consumer' or value == 'PolyZone' or value == 'menuv'
       or value == 'qb-core' or value == 'comment-provider' or value == 'string-provider'
+      or value == 'late-provider'
       or value == 'forged' or value == 'rogue'
   end
+  local resourceOrder = { 'qb-core', 'PolyZone', 'menuv', 'consumer', 'late-provider' }
+  function GetNumResources() return #resourceOrder end
+  function GetResourceByFindIndex(index) return resourceOrder[index + 1] end
   function GetNumResourceMetadata(target, key)
     return metadata[target] and metadata[target][key] and #metadata[target][key] or 0
   end
@@ -383,11 +388,12 @@ const autoClientLoaderExternalPayloadResults = runLuaVector(`
     prepared and prepared.providers['qb-core'] and 1 or 0,
     prepared and prepared.providers['comment-provider'] and 1 or 0,
     prepared and prepared.providers['string-provider'] and 1 or 0,
+    prepared and prepared.providers['late-provider'] and 1 or 0,
     forged and 1 or 0, forgedFailure or '', rogue and 1 or 0, rogueFailure or ''
-  `, 14);
+  `, 15);
 assert.deepEqual(autoClientLoaderExternalPayloadResults, [
   '', 3, '@PolyZone/client.lua', '@menuv/menuv.lua', 'client/main.lua', 1, 1,
-  1, 0, 0, 0, 'external_source_server_only', 0, 'external_source_undeclared',
+  1, 0, 0, 0, 0, 'external_source_server_only', 0, 'external_source_undeclared',
 ], "the broker must preserve managed provider sources, order literal export providers, and reject server-only and unmanaged files");
 
 const autoClientLoaderUnreadyStart = serverLua.indexOf(
@@ -867,7 +873,14 @@ assert.deepEqual(
 const clientloaderOwnFrameworkResults = runLuaVector(`
   local handlers, threads = {}, {}
   local timer, probes, successes, failures = 0, 0, 0, 0
-  local payloadCode = "if false then QBCore.Functions.GetPlayerData() end\\nownFrameworkExecuted = true\\n"
+  local payloadCode = [=[
+    if false then
+      QBCore.Functions.GetPlayerData()
+      exports['qb-inventory']:HasItem('water')
+      exports['qb-vehiclekeys']:HasKeys('TEST')
+    end
+    ownFrameworkExecuted = true
+  ]=]
   local function payloadHash(value)
     local hash = 5381
     for index = 1, #value do
@@ -879,6 +892,9 @@ const clientloaderOwnFrameworkResults = runLuaVector(`
   function GetCurrentResourceName() return 'qb-core' end
   function GetInvokingResource() return nil end
   function GetGameTimer() return timer end
+  local resourceOrder = { 'qb-core', 'qb-inventory', 'qb-vehiclekeys' }
+  function GetNumResources() return #resourceOrder end
+  function GetResourceByFindIndex(index) return resourceOrder[index + 1] end
   function Wait(milliseconds) timer = timer + milliseconds end
   function RegisterNetEvent(_) end
   function AddEventHandler(name, callback) handlers[name] = callback end

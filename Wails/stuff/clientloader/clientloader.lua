@@ -17,6 +17,35 @@ then
     return
 end
 
+local resourceStartOrder = nil
+
+-- Literal exports used by a resource may sit inside functions that run much later. A provider
+-- appearing after this resource in Cfx's startup order therefore cannot be a bootstrap dependency;
+-- waiting for it would deadlock providers such as qb-core against downstream qb-inventory calls.
+-- If this runtime cannot expose the resource order, retain the stricter legacy readiness behavior.
+local function providerCanBlockStartup(provider)
+    local resolvedProvider = provider == 'txAdmin' and 'monitor' or provider
+    if resolvedProvider:lower() == resourceName:lower() then return false end
+    if type(GetNumResources) ~= 'function' or type(GetResourceByFindIndex) ~= 'function' then
+        return true
+    end
+    if resourceStartOrder == nil then
+        resourceStartOrder = {}
+        local count = tonumber(GetNumResources())
+        if not count or count < 0 or count > 2048 then return true end
+        for index = 0, count - 1 do
+            local name = GetResourceByFindIndex(index)
+            if type(name) == 'string' and #name > 0 then
+                resourceStartOrder[name:lower()] = index
+            end
+        end
+    end
+    local currentIndex = resourceStartOrder[resourceName:lower()]
+    local providerIndex = resourceStartOrder[resolvedProvider:lower()]
+    if type(currentIndex) ~= 'number' or type(providerIndex) ~= 'number' then return true end
+    return providerIndex < currentIndex
+end
+
 local requestEvent = '__wails_clientloader:request'
 local payloadEvent = '__wails_clientloader:payload:' .. resourceName
 local payloadChunkEvent = '__wails_clientloader:payload-chunk:' .. resourceName
@@ -300,7 +329,9 @@ local function collectPayloadDependencies(value, dependencies, frameworks)
             local identifier, nextCursor = readIdentifier(value, cursor)
             if identifier == 'exports' then
                 local dependency = parseExportDependency(value, nextCursor)
-                if dependency and dependency.provider ~= resourceName then
+                if dependency and dependency.provider ~= resourceName
+                    and providerCanBlockStartup(dependency.provider)
+                then
                     addFrameworkRequirement(
                         frameworks,
                         frameworkProviderHints[dependency.provider]
