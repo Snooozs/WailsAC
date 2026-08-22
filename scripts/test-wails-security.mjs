@@ -6881,6 +6881,11 @@ assert.match(serverMovementMirror, /local movementCandidate = teleportCandidate 
 assert.match(serverMovementMirror, /current\.noClipOnFootStableSince =[\s\S]*noClipStableOnFoot =[\s\S]*>= 3000/);
 assert.match(serverMovementMirror, /verticalNoClipCandidate = enabled\('NoClip'\) and noClipStableOnFoot/);
 assert.match(serverMovementMirror, /horizontalNoClipCandidate = enabled\('NoClip'\) and noClipStableOnFoot/);
+assert.match(serverMovementMirror, /local descending = dz < -1\.5/);
+assert.match(serverMovementMirror, /local fallVelocityObserved = descending[\s\S]*current\.verticalVelocity < -1\.5/);
+assert.match(serverMovementMirror, /local descentVelocityInconclusive = descending and not fallVelocityObserved/);
+assert.match(serverMovementMirror, /current\.speed < 1\.5 and dz > 1\.5/);
+assert.match(serverMovementMirror, /if fallVelocityObserved or descentVelocityInconclusive then[\s\S]*serverMovementStrikes\[src\]\.noclip = nil/);
 assert.match(serverMovementMirror, /ban\(src, 'NoClip'/,
   "the server NoClip rule must remain active after adding the vehicle false-ban guard");
 assert.doesNotMatch(
@@ -6902,6 +6907,19 @@ const trustedPlayerStateReader = blockBetween(
 assert.match(trustedPlayerStateReader, /or x ~= x or y ~= y or z ~= z/);
 assert.match(trustedPlayerStateReader, /math\.abs\(x\) >= math\.huge/);
 assert.match(trustedPlayerStateReader, /type\(result\) == 'number' and result == result[\s\S]*math\.abs\(result\) < math\.huge/);
+assert.match(trustedPlayerStateReader, /trustedPcall\(GetEntityVelocity, ped\)/);
+assert.match(trustedPlayerStateReader, /verticalVelocity = velocityZ/);
+assert.match(trustedPlayerStateReader, /verticalVelocity = verticalVelocity/);
+const panelPlayerStateReader = blockBetween(
+  server,
+  "local function readPlayerState(playerId)",
+  "local function broadcastLiveState()",
+);
+assert.match(
+  panelPlayerStateReader,
+  /state\.ped = nil[\s\S]*state\.vehicleStateKnown = nil[\s\S]*state\.verticalVelocity = nil/,
+  "server-only fall evidence must never leak into the strict Panel live-state payload",
+);
 assert.match(trustedPlayerStateReader, /trustedPcall\(GetVehiclePedIsIn, ped, false\)/);
 assert.match(trustedPlayerStateReader, /local inVehicle = vehicleEntity ~= 0 or anyVehicle/);
 assert.match(trustedPlayerStateReader, /local vehicleStateKnown = vehicleProbeKnown or inVehicle/);

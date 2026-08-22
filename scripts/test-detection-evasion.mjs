@@ -44,6 +44,11 @@ assert.match(server, /trustedPcall\(GetVehiclePedIsIn, ped, false\)/);
 assert.match(server, /local inVehicle = vehicleEntity ~= 0 or anyVehicle/);
 assert.match(server, /local noClipStableOnFoot =[^]*>= 3000/);
 assert.match(server, /enabled\('NoClip'\) and noClipStableOnFoot/);
+assert.match(server, /trustedPcall\(GetEntityVelocity, ped\)/);
+assert.match(server, /local descending = dz < -1\.5/);
+assert.match(server, /local fallVelocityObserved = descending/);
+assert.match(server, /local descentVelocityInconclusive = descending and not fallVelocityObserved/);
+assert.match(server, /current\.speed < 1\.5 and dz > 1\.5/);
 
 function movementFindings(sample) {
   if (sample.granted || sample.status !== "ON_FOOT" || sample.health <= 0 || !sample.sameGeneration) {
@@ -54,7 +59,7 @@ function movementFindings(sample) {
   if (sample.distance > 50) findings.push("teleport");
   if (sample.speed > 15 && movementRate > 12) findings.push("speed");
   const noClipEligible = sample.vehicleStateKnown === true && sample.stableOnFootMs >= 3000;
-  if (noClipEligible && movementRate > 8 && sample.speed < 1.5 && Math.abs(sample.dz) > 1.5) {
+  if (noClipEligible && movementRate > 8 && sample.speed < 1.5 && sample.dz > 1.5) {
     findings.push("noclip");
   }
   if (noClipEligible && sample.distance > 10 && movementRate > 12
@@ -62,6 +67,16 @@ function movementFindings(sample) {
     findings.push("noclip-horizontal");
   }
   return findings;
+}
+
+function classifyVerticalDescent({ dz, previousVerticalVelocity, verticalVelocity }) {
+  const descending = dz < -1.5;
+  const fallVelocityObserved = descending
+    && (verticalVelocity < -1.5 || previousVerticalVelocity < -1.5);
+  const descentVelocityInconclusive = descending && !fallVelocityObserved;
+  if (fallVelocityObserved) return "fall";
+  if (descentVelocityInconclusive) return "inconclusive-descent";
+  return "not-descending";
 }
 
 const base = {
@@ -72,9 +87,36 @@ const base = {
   vehicleStateKnown: true,
   stableOnFootMs: 5000,
   status: "ON_FOOT",
+  previousVerticalVelocity: 0,
+  verticalVelocity: 0,
 };
 assert.deepEqual(movementFindings({ ...base, distance: 13, dz: 0, speed: 0.2 }), ["noclip-horizontal"]);
 assert.deepEqual(movementFindings({ ...base, distance: 13, dz: 2, speed: 0.2 }), ["noclip"]);
+assert.deepEqual(
+  movementFindings({ ...base, distance: 13, dz: -13, speed: 0.2, verticalVelocity: -12 }),
+  [],
+  "a server-observed downward fall must not become vertical NoClip",
+);
+assert.deepEqual(
+  movementFindings({ ...base, distance: 13, dz: -13, speed: 0.2, verticalVelocity: 0 }),
+  [],
+  "a descent with stale replicated velocity must remain inconclusive instead of banning",
+);
+assert.equal(
+  classifyVerticalDescent({ ...base, dz: -13, verticalVelocity: -12 }),
+  "fall",
+  "negative server velocity must classify a descent as a physical fall",
+);
+assert.equal(
+  classifyVerticalDescent({ ...base, dz: -13, verticalVelocity: 0 }),
+  "inconclusive-descent",
+  "stale server velocity must fail safe instead of becoming ban evidence",
+);
+assert.equal(
+  classifyVerticalDescent({ ...base, dz: 3, verticalVelocity: 0 }),
+  "not-descending",
+  "upward displacement must remain available to the vertical NoClip path",
+);
 assert.deepEqual(movementFindings({ ...base, distance: 20, dz: 0, speed: 20 }), ["speed"]);
 assert.deepEqual(movementFindings({ ...base, distance: 13, dz: 0, speed: 0.2, granted: true }), []);
 assert.deepEqual(movementFindings({ ...base, distance: 13, dz: 0, speed: 0.2, sameGeneration: false }), []);

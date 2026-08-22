@@ -11206,6 +11206,22 @@ local function readTrustedPlayerState(playerId)
         end
     end
 
+    -- Keep the replicated vertical component separate from scalar speed. During a legitimate
+    -- fall, OneSync may advance coordinates before GetEntitySpeed catches up; the signed Z
+    -- direction still lets the server classify a descent without trusting client telemetry.
+    local verticalVelocity = nil
+    if type(GetEntityVelocity) == 'function' then
+        local velocityOk, velocity = trustedPcall(GetEntityVelocity, ped)
+        if velocityOk and velocity ~= nil then
+            local componentOk, velocityZ = trustedPcall(function() return velocity.z end)
+            if componentOk and type(velocityZ) == 'number' and velocityZ == velocityZ
+                and math.abs(velocityZ) < math.huge
+            then
+                verticalVelocity = velocityZ
+            end
+        end
+    end
+
     local weapon = nil
     local ammo = nil
     if type(GetSelectedPedWeapon) == 'function' then
@@ -11269,6 +11285,7 @@ local function readTrustedPlayerState(playerId)
         status = status,
         vehicleStateKnown = vehicleStateKnown,
         speed = speed,
+        verticalVelocity = verticalVelocity,
         weapon = weapon,
         ammo = ammo,
         vehicle = vehicle,
@@ -11329,11 +11346,12 @@ local function readPlayerState(playerId)
     local state = readTrustedPlayerState(playerId)
     if not state then return nil end
 
-    -- `ped` and vehicleStateKnown are deliberately retained by Wails.GetTrustedPlayerState for
-    -- server-side authority checks below, but are not part of the Panel wire contract. The ingress
-    -- uses a strict schema, so neither internal field may be forwarded.
+    -- `ped`, vehicleStateKnown and verticalVelocity are deliberately retained by
+    -- Wails.GetTrustedPlayerState for server-side authority checks below, but are not part of the
+    -- Panel wire contract. The ingress uses a strict schema, so no internal field may be forwarded.
     state.ped = nil
     state.vehicleStateKnown = nil
+    state.verticalVelocity = nil
 
     local clientState = clientLiveState[tonumber(playerId)]
     if clientState then
@@ -13092,9 +13110,16 @@ LPH_NO_VIRTUALIZE(function()
                                 local teleportCandidate = enabled('Teleport') and distance > 50
                                 local speedCandidate = enabled('SpeedHack') and type(current.speed) == 'number'
                                     and current.speed > 15 and movementRate > 12
+                                local descending = dz < -1.5
+                                local fallVelocityObserved = descending
+                                    and ((type(current.verticalVelocity) == 'number'
+                                            and current.verticalVelocity < -1.5)
+                                        or (type(previous.verticalVelocity) == 'number'
+                                            and previous.verticalVelocity < -1.5))
+                                local descentVelocityInconclusive = descending and not fallVelocityObserved
                                 local verticalNoClipCandidate = enabled('NoClip') and noClipStableOnFoot
                                     and type(current.speed) == 'number'
-                                    and movementRate > 8 and current.speed < 1.5 and math.abs(dz) > 1.5
+                                    and movementRate > 8 and current.speed < 1.5 and dz > 1.5
                                 local horizontalNoClipCandidate = enabled('NoClip') and noClipStableOnFoot
                                     and type(current.speed) == 'number'
                                     and distance > 10 and movementRate > 12 and current.speed < 1.5
@@ -13122,7 +13147,15 @@ LPH_NO_VIRTUALIZE(function()
                                 elseif not granted and serverMovementStrikes[src] then
                                     serverMovementStrikes[src].speed = nil
                                 end
-                                if not granted and verticalNoClipCandidate then
+                                -- A downward coordinate delta is never sufficient ban evidence.
+                                -- Negative server velocity confirms ordinary gravity; a stale or
+                                -- unavailable velocity makes the descent inconclusive. Both cases
+                                -- clear vertical strikes instead of accumulating a false NoClip ban.
+                                if fallVelocityObserved or descentVelocityInconclusive then
+                                    if serverMovementStrikes[src] then
+                                        serverMovementStrikes[src].noclip = nil
+                                    end
+                                elseif not granted and verticalNoClipCandidate then
                                     local confirmed = strikeState(serverMovementStrikes, src, 'noclip', 3, 10000)
                                     if confirmed then
                                         ban(src, 'NoClip', ('Server confirmed movement/replication mismatch %.2fm/s'):format(movementRate))
