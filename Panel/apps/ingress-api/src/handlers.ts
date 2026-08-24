@@ -1495,6 +1495,14 @@ async function extractFirstFrameScreenshot(clipPath: string, screenshotPath: str
       timeout: 10_000,
     });
   } catch (error) {
+    // A disconnect-finalized WebM can legitimately end without its closing container metadata.
+    // FFmpeg may still decode and write the requested first frame before returning a premature-EOF
+    // exit code. That immutable frame is valid evidence; accept it instead of discarding both the
+    // partial video and its already-durable ban solely because the process exit was non-zero.
+    try {
+      const screenshot = await stat(screenshotPath);
+      if (screenshot.isFile() && screenshot.size > 0) return;
+    } catch {}
     // An authenticated clip can be byte-complete and hash-correct while still being an invalid or
     // truncated WebM. Retrying those exact immutable bytes can never succeed. Mark only FFmpeg's
     // explicit input/decode diagnostics as permanent; missing binaries, timeouts and filesystem

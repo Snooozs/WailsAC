@@ -1839,10 +1839,98 @@ function evidenceFinalize(payload) {
     }
 }
 
+// A player can close FiveM while the server-owned five-second window is still streaming. The ban
+// itself is already durable at that point; preserve every complete recorder chunk that reached the
+// local spool instead of deleting the partial clip with the transport session. This function is
+// intentionally synchronous so playerDropped can cross the local durability boundary before
+// destroySession() closes the evidence window. The remote upload remains reconnect-safe and is
+// performed later by the normal durable-ban replay worker.
+function completedLocalEvidenceResult(captureId) {
+    let paths;
+    try {
+        paths = evidencePaths(captureId);
+        const manifest = JSON.parse(nodeFs.readFileSync(paths.manifest, 'utf8'));
+        const clip = nodeFs.readFileSync(paths.clip);
+        const clipSha256 = nodeCrypto.createHash('sha256').update(clip).digest('hex');
+        const evidenceHash = nodeCrypto.createHash('sha256')
+            .update('wails-evidence-v1\0')
+            .update(clip)
+            .digest('hex');
+        const valid = validLocalEvidenceManifest(manifest, captureId)
+            && manifest.videoBytes === clip.length
+            && manifest.clipSha256 === clipSha256
+            && manifest.evidenceHash === evidenceHash;
+        clip.fill(0);
+        if (!valid) return null;
+        return {
+            captureId,
+            cached: true,
+            partial: manifest.partial === true,
+            videoBytes: manifest.videoBytes,
+            evidenceHash,
+        };
+    } catch (_) {
+        return null;
+    }
+}
+
+function evidenceFinalizePartial(captureId) {
+    pruneLocalEvidenceCaptures();
+    if (!validEvidenceCaptureId(captureId)) return null;
+    const capture = localEvidenceCaptures.get(captureId);
+    if (!capture) return completedLocalEvidenceResult(captureId);
+    if (capture.fd === null || capture.bytes < 1 || capture.nextChunk < 1) return null;
+    try {
+        nodeFs.fsyncSync(capture.fd);
+        closeLocalEvidenceCapture(capture);
+        nodeFs.renameSync(capture.paths.part, capture.paths.clip);
+        fsyncDirectory(capture.paths.directory);
+        const clip = nodeFs.readFileSync(capture.paths.clip);
+        const clipSha256 = nodeCrypto.createHash('sha256').update(clip).digest('hex');
+        const evidenceHash = nodeCrypto.createHash('sha256')
+            .update('wails-evidence-v1\0')
+            .update(clip)
+            .digest('hex');
+        clip.fill(0);
+        const manifest = {
+            version: 1,
+            complete: true,
+            partial: true,
+            ...capture.metadata,
+            completedAt: new Date().toISOString(),
+            videoBytes: capture.bytes,
+            totalChunks: capture.nextChunk,
+            clipSha256,
+            evidenceHash,
+        };
+        if (!writeVerifiedJson(capture.paths.manifest, manifest)) {
+            throw evidenceError(
+                'evidence_partial_manifest_write_failed',
+                'local_evidence_write_failed'
+            );
+        }
+        localEvidenceCaptures.delete(captureId);
+        return {
+            captureId,
+            cached: true,
+            partial: true,
+            videoBytes: capture.bytes,
+            evidenceHash,
+        };
+    } catch (error) {
+        localEvidenceCaptures.delete(captureId);
+        closeLocalEvidenceCapture(capture);
+        removeLocalEvidenceDirectory(capture.paths);
+        log('local partial evidence finalize failed:', error && error.message || error);
+        return null;
+    }
+}
+
 function validLocalEvidenceManifest(value, captureId) {
     return isPlainObject(value)
         && value.version === 1
         && value.complete === true
+        && (value.partial === undefined || typeof value.partial === 'boolean')
         && value.captureId === captureId
         && validEvidenceStartPayload({
             captureId: value.captureId,
@@ -2562,6 +2650,10 @@ registerPrivateExport('wailsCreateEvidenceCaptureId', (playerId, timerValue) =>
 registerPrivateExport('wailsEvidenceFinalize', (payloadJson, requestId) =>
     deliver(requestId, withTimeout(evidenceFinalize(JSON.parse(payloadJson)), 15000, 'evidenceFinalize'))
 );
+registerPrivateExport('wailsEvidenceFinalizePartial', (captureId) => {
+    const result = evidenceFinalizePartial(captureId);
+    return result ? JSON.stringify(result) : null;
+});
 registerPrivateExport('wailsEvidenceAbort', (captureId) => abortLocalEvidenceCapture(captureId));
 registerPrivateExport('wailsEvidenceUploadCached', (captureId, requestId) =>
     deliver(requestId, withTimeout(uploadCachedEvidence(captureId), 35000, 'evidenceUpload'))

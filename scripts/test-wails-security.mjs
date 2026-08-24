@@ -3980,7 +3980,7 @@ assert.doesNotMatch(
 );
 assert.match(
   nui,
-  /await resetEvidenceSegmentForCapture\(\)[\s\S]*captureStartedAt = performance\.now\(\)[\s\S]*captureDurationPromise = \(async \(\) => \{[\s\S]*EVIDENCE_CAPTURE_DURATION_MS - \(performance\.now\(\) - captureStartedAt\)[\s\S]*sleep\(remainingDuration\)[\s\S]*postEvidenceUpload\(\{ captureId, phase: 'begin'[\s\S]*uploader\.append\(recorderChunk\)[\s\S]*phase: 'finalize'/,
+  /await resetEvidenceSegmentForCapture\(\)[\s\S]*captureStartedAt = performance\.now\(\)[\s\S]*captureDurationPromise = \(async \(\) => \{[\s\S]*EVIDENCE_CAPTURE_DURATION_MS[\s\S]*EVIDENCE_RECORDER_CLOSE_MARGIN_MS[\s\S]*performance\.now\(\) - captureStartedAt[\s\S]*sleep\(remainingDuration\)[\s\S]*postEvidenceUpload\(\{ captureId, phase: 'begin'[\s\S]*uploader\.append\(recorderChunk\)[\s\S]*phase: 'finalize'/,
 );
 assert.match(
   nui,
@@ -4125,6 +4125,7 @@ for (const exportName of [
   "wailsEvidenceStart",
   "wailsEvidenceChunk",
   "wailsEvidenceFinalize",
+  "wailsEvidenceFinalizePartial",
   "wailsEvidenceAbort",
   "wailsEvidenceUploadCached",
   "wailsEvidenceDeleteCached",
@@ -4178,6 +4179,7 @@ function createLocalEvidenceRuntime(resourcePath, options = {}) {
         evidenceStart,
         evidenceChunk,
         evidenceFinalize,
+        evidenceFinalizePartial,
         uploadCachedEvidence,
         deleteCachedEvidence,
         abortLocalEvidenceCapture,
@@ -4298,6 +4300,38 @@ try {
   assert.equal(runtime.deleteCachedEvidence(captureId), true);
   assert.equal(fs.existsSync(evidencePaths.directory), false);
   assert.equal(runtime.deleteCachedEvidence(captureId), true, "cache deletion must be idempotent");
+
+  const partialCaptureId = "15-12350-123456789012352";
+  const partialClip = Buffer.from("disconnect-preserved-evidence-prefix", "utf8");
+  assert.equal(runtime.evidenceStart({
+    ...startPayload,
+    captureId: partialCaptureId,
+    playerId: 15,
+  }), true);
+  assert.equal(runtime.evidenceChunk({
+    captureId: partialCaptureId,
+    chunkIndex: 0,
+    chunkBase64: partialClip.toString("base64"),
+  }), true);
+  const partialResult = runtime.evidenceFinalizePartial(partialCaptureId);
+  assert.equal(partialResult?.cached, true);
+  assert.equal(partialResult?.partial, true);
+  assert.equal(partialResult?.videoBytes, partialClip.length);
+  const partialPaths = runtime.evidencePaths(partialCaptureId);
+  const partialManifest = JSON.parse(fs.readFileSync(partialPaths.manifest, "utf8"));
+  assert.equal(partialManifest.complete, true);
+  assert.equal(partialManifest.partial, true);
+  assert.equal(runtime.activeCount(), 0);
+  assert.equal(
+    runtime.evidenceFinalizePartial(partialCaptureId)?.evidenceHash,
+    partialResult.evidenceHash,
+    "disconnect finalization must be idempotent after the complete manifest is durable",
+  );
+  assert.equal(runtime.abortLocalEvidenceCapture(partialCaptureId), true);
+  assert.equal(fs.existsSync(partialPaths.directory), true);
+  const partialUpload = await runtime.uploadCachedEvidence(partialCaptureId);
+  assert.equal(partialUpload.data.evidenceHash, partialResult.evidenceHash);
+  assert.equal(runtime.deleteCachedEvidence(partialCaptureId), true);
 
   const legacyPath = path.join(localEvidenceTestRoot, "legacy-upload");
   fs.mkdirSync(legacyPath, { recursive: true });
@@ -4750,13 +4784,13 @@ assert.match(
 );
 assert.match(
   banPipeline,
-  /local evidence = requestBanEvidence\(src, banRecord, captureId\)[\s\S]*OFFLINE_STATE\.resolveCachedEvidence\(banRecord\)[\s\S]*if not ingress\(\):wailsIsConnected\(\) then/,
-  "offline collection must finish locally before remote availability is consulted",
+  /local evidence = requestBanEvidence\(src, banRecord, captureId\)[\s\S]*if not enforcedImmediately then[\s\S]*releaseRecord\(\)[\s\S]*CreateThread\(function\(\)[\s\S]*flushOfflineBanQueue\(\)[\s\S]*dropForDetection\(banRecord\.detectionType\)/,
+  "normal bans must drop immediately after the local capture boundary and replay remotely in the background",
 );
 assert.match(
-  banPipeline,
-  /OFFLINE_STATE\.resolveCachedEvidence\(banRecord\)[\s\S]*OFFLINE_STATE\.encodeIngressBan\(banRecord\)[\s\S]*wailsReportBan/,
-  "live delivery must attach cached evidence and strip local fields before reporting the ban",
+  offlineBanReplayBlock,
+  /OFFLINE_STATE\.resolveCachedEvidence\(record\)[\s\S]*OFFLINE_STATE\.encodeIngressBan\(record\)[\s\S]*wailsReportBan/,
+  "background replay must attach cached evidence and strip local fields before reporting the ban",
 );
 assert.match(
   blockBetween(
@@ -4792,8 +4826,8 @@ assert.doesNotMatch(
 );
 assert.match(
   banPipeline,
-  /if operation\.superseded then[\s\S]*releaseRecord\(\)[\s\S]*return[\s\S]*OFFLINE_STATE\.resolveCachedEvidence\(banRecord\)[\s\S]*local result = callIngress\(/,
-  "normal ban persistence must remain synchronous after evidence and depend on supersession, not on the player's continued connection",
+  /if operation\.superseded then[\s\S]*releaseRecord\(\)[\s\S]*return[\s\S]*if not enforcedImmediately then[\s\S]*local shouldDrop = markTerminal\(\)[\s\S]*releaseRecord\(\)[\s\S]*flushOfflineBanQueue\(\)[\s\S]*if shouldDrop then dropForDetection/,
+  "normal enforcement must depend on durable local state, not on remote evidence or Panel latency",
 );
 assert.match(
   banPipeline,
@@ -4804,15 +4838,10 @@ assert.doesNotMatch(
   banPipeline,
   /if not sameConnection\(\) then return end\s*\n\s*local result = callIngress\(/,
 );
-assert.match(
-  banPipeline,
-  /OFFLINE_STATE\.resolveCachedEvidence\(banRecord\)[\s\S]*wailsReportBan[\s\S]*if markTerminal\(\) then[\s\S]*dropForDetection\(banRecord\.detectionType\)/,
-  "normal detections must upload evidence and persist the Panel ban before the final kick",
-);
 assert.doesNotMatch(
   banPipeline,
-  /CreateThread\(function\(\)\s*Citizen\.Wait\(0\)[\s\S]*OFFLINE_STATE\.resolveCachedEvidence\(banRecord\)/,
-  "normal evidence must not return to the detached kick-first worker",
+  /if not enforcedImmediately then[\s\S]*OFFLINE_STATE\.resolveCachedEvidence\(banRecord\)/,
+  "the live player must not wait for remote evidence processing after the recorder stops",
 );
 assert.match(banPipeline, /queueOfflineBan\(banRecord\)[\s\S]*?if markTerminal\(\) then[\s\S]*?dropForDetection/);
 // Regression (2026-07-24, user-reported): the FXServer console log() lines used to print the full
@@ -4822,10 +4851,7 @@ assert.match(
   banPipeline,
   /log\(\('\^1BANNED \(offline, queued\)\^7 %s \^8\|\^7 %s \^8\|\^7 BAN-ID: %s'\):format\(\s*playerName,\s*banRecord\.detectionType,\s*banRecord\.banId\s*\)\)/,
 );
-assert.match(
-  banPipeline,
-  /log\(\('\^1The Player %s Was banned for %s\^7 \| BAN-ID: %s'\):format\(\s*playerName,\s*banRecord\.detectionType,\s*banRecord\.banId\s*\)\)/,
-);
+assert.match(banPipeline, /BANNED \(evidence queued\)/);
 assert.doesNotMatch(
   banPipeline,
   /:format\(playerName, reason\)/,
@@ -4833,9 +4859,10 @@ assert.doesNotMatch(
 );
 assert.match(banPipeline, /local enforcedImmediately = not gameplayProofEnabled/);
 assert.match(banPipeline, /or detectionType == 'AntiCheatTamper'/);
-assert.ok(
-  banPipeline.indexOf("if enforcedImmediately then") < banPipeline.indexOf("local result = callIngress("),
-  "evidence-disabled and guaranteed tamper enforcement must happen before the ingress round-trip",
+assert.match(
+  banPipeline,
+  /if enforcedImmediately then[\s\S]*wailsReportBan\(payload, requestId\)[\s\S]*DropPlayer\(src,[\s\S]*return/,
+  "evidence-disabled and guaranteed tamper bans must start their report and drop in the same tick",
 );
 // Offline mode (2026-07-23): a transient connectivity loss during an already-open session gets a
 // grace window (enterOfflineModeOrLockGate) instead of the immediate hard lockdown
@@ -7083,6 +7110,16 @@ assert.doesNotMatch(
   /sendClientInit\(src, true\)|local rotate\s*=/,
   "a client-supplied generation mismatch must never authorize in-place session rotation",
 );
+const sessionPlayerDroppedHandler = blockBetween(
+  server,
+  "AddEventHandler('playerDropped', function()",
+  "-- Detection reports from clients / bans",
+);
+assert.match(
+  sessionPlayerDroppedHandler,
+  /wailsEvidenceFinalizePartial\(pendingCapture\.captureId\)[\s\S]*disconnectedEvidence = \{[\s\S]*cached = true[\s\S]*pendingCapture\.promise:resolve\(disconnectedEvidence\)[\s\S]*wailsTransportDestroySession\(src\)/,
+  "disconnect must finalize received evidence chunks before destroying the secure transport session",
+);
 const generationMismatchStart = requestInitHandler.indexOf("if (previousBoot ~= nil");
 const generationCommitStart = requestInitHandler.indexOf(
   "WailsSessionSecurityPrivate.clientBootGenerations[src] = bootGeneration",
@@ -8005,7 +8042,7 @@ assert.match(transportInstallBlock, /handler = handlerRegistration/);
 assert.match(transportInstallBlock, /sessionId = laneSessionId/);
 assert.match(transportInstallBlock, /epoch = laneSessionEpoch/);
 
-// Ban evidence starts only at the detection boundary and records one exact five-second segment.
+// Ban evidence starts only at the detection boundary and records at least five playable seconds.
 // The evidence encoder uses its own bounded 720p40 track and a 4MiB local spool contract.
 // The client no longer captures/uploads a separate screenshot at all (removed 2026-07-22):
 // ingress-api derives the ban-detail thumbnail from the uploaded clip's own first frame
@@ -8014,6 +8051,7 @@ assert.match(transportInstallBlock, /epoch = laneSessionEpoch/);
 // never return to the oversized single-finalize-event payload that silently disappeared inside
 // FXServer either.
 assert.match(nui, /const EVIDENCE_CAPTURE_DURATION_MS = 5_000/);
+assert.match(nui, /const EVIDENCE_RECORDER_CLOSE_MARGIN_MS = 100/);
 assert.match(nui, /evidenceCanvas\.captureStream\(EVIDENCE_CAPTURE_FPS\)/);
 assert.match(
   nui,
@@ -8152,6 +8190,11 @@ assert.match(
 assert.match(ingressHandlers, /extractFirstFrameScreenshot/);
 assert.match(ingressHandlers, /ffmpeg/);
 assert.match(ingressHandlers, /-frames:v.*1/);
+assert.match(
+  ingressHandlers,
+  /catch \(error\) \{[\s\S]*stat\(screenshotPath\)[\s\S]*screenshot\.isFile\(\)[\s\S]*screenshot\.size > 0[\s\S]*EvidenceMediaUnprocessableError/,
+  "a disconnect-truncated WebM must keep a first frame that FFmpeg decoded before its EOF exit",
+);
 assert.match(ingressHandlers, /-q:v", "95"/);
 assert.match(ingressHandlers, /await scheduleEvidenceScreenshot\(\{/);
 assert.match(ingressHandlers, /if \(screenshot\.length < 1\)/);

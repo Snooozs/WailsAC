@@ -996,6 +996,10 @@
   // =========================================================================
 
   const EVIDENCE_CAPTURE_DURATION_MS = 5_000;
+  // MediaRecorder/WebM timestamps can end a fraction below the wall-clock stop boundary, which
+  // makes a nominal five-second clip render as 0:04 in browsers. One small encoder-close margin
+  // guarantees at least five playable seconds without adding another full recorder slice.
+  const EVIDENCE_RECORDER_CLOSE_MARGIN_MS = 100;
   const EVIDENCE_SLICE_MS = 500;
   // Evidence has its own 720p track so a spectator quality transition cannot change a ban clip in
   // progress. The bitrate remains bounded, while the four-MiB hard ceiling accommodates FiveM
@@ -1682,7 +1686,9 @@
         // additional seconds after validation.
         const remainingDuration = Math.max(
           0,
-          EVIDENCE_CAPTURE_DURATION_MS - (performance.now() - captureStartedAt),
+          EVIDENCE_CAPTURE_DURATION_MS
+            + EVIDENCE_RECORDER_CLOSE_MARGIN_MS
+            - (performance.now() - captureStartedAt),
         );
         await sleep(remainingDuration);
         await finalizeEvidenceRecorderSegment();

@@ -7417,6 +7417,49 @@ AddEventHandler('playerDropped', function()
     end
     local playerLicense = DEVLOG_STATE.playerLicenseBySource[src]
     local pendingCapture = pendingEvidenceCaptures[src]
+    local disconnectedEvidence = nil
+
+    -- The basis ban and reconnect cache were committed before the capture began. If the player
+    -- leaves during the five-second solo-session window, atomically close every complete WebM
+    -- chunk that already reached the FXServer spool before the transport session tears it down.
+    -- Missing future client frames are impossible to recover, but the authenticated prefix remains
+    -- useful evidence and follows the same durable background upload path as a complete clip.
+    if pendingCapture
+        and type(pendingCapture.captureId) == 'string'
+        and pendingCapture.phase ~= 'awaiting_begin'
+        and type(pendingCapture.nextChunk) == 'number'
+        and pendingCapture.nextChunk >= 1
+    then
+        local finalizeOk, resultJson = pcall(function()
+            return ingress():wailsEvidenceFinalizePartial(pendingCapture.captureId)
+        end)
+        if finalizeOk and type(resultJson) == 'string' and #resultJson <= 2048 then
+            local decodeOk, result = pcall(json.decode, resultJson)
+            if decodeOk
+                and type(result) == 'table'
+                and result.captureId == pendingCapture.captureId
+                and result.cached == true
+                and type(result.videoBytes) == 'number'
+                and result.videoBytes == math.floor(result.videoBytes)
+                and result.videoBytes >= 1
+                and result.videoBytes <= (4 * 1024 * 1024)
+                and type(result.evidenceHash) == 'string'
+                and #result.evidenceHash == 64
+                and result.evidenceHash:match('^[a-f0-9]+$') ~= nil
+            then
+                disconnectedEvidence = {
+                    captureId = pendingCapture.captureId,
+                    cached = true,
+                    partial = true,
+                    videoBytes = result.videoBytes,
+                    evidenceHash = result.evidenceHash,
+                }
+                logDev(('preserved partial evidence on disconnect src=%s: %s'):format(
+                    tostring(src), pendingCapture.captureId
+                ))
+            end
+        end
+    end
 
     -- Clear every Lua-side source binding first. Cleanup must remain complete and idempotent even
     -- when the JS runtime/export is already faulted during disconnect.
@@ -7476,7 +7519,7 @@ AddEventHandler('playerDropped', function()
 
     if pendingCapture and pendingCapture.promise then
         local resolved, resolveError = pcall(function()
-            pendingCapture.promise:resolve(nil)
+            pendingCapture.promise:resolve(disconnectedEvidence)
         end)
         if not resolved then
             logDev('failed to resolve disconnected evidence capture: ' .. tostring(resolveError))
@@ -7865,6 +7908,28 @@ local function reportAndBanPlayer(src, detectionType, reason, dropIfOffline, onD
         return
     end
 
+    -- A normal gameplay ban becomes enforceable at the durable local boundary, not after the
+    -- evidence server has derived its screenshot or acknowledged the Panel row. At this point the
+    -- five-second recorder has stopped (or the disconnected prefix was preserved), the identifier
+    -- cache already blocks reconnects, and the A/B ban spool owns every remaining remote step.
+    -- Release ownership, start the ordinary replay worker and drop immediately; the worker uploads
+    -- evidence and creates the Panel ban without keeping the isolated player in-game for seconds.
+    if not enforcedImmediately then
+        log(('^1BANNED (evidence queued)^7 %s ^8|^7 %s ^8|^7 BAN-ID: %s'):format(
+            playerName,
+            banRecord.detectionType,
+            banRecord.banId
+        ))
+        local shouldDrop = markTerminal()
+        releaseRecord()
+        CreateThread(function()
+            Citizen.Wait(0)
+            if ingress():wailsIsConnected() then flushOfflineBanQueue() end
+        end)
+        if shouldDrop then dropForDetection(banRecord.detectionType) end
+        return
+    end
+
     if not ingress():wailsIsConnected() then
         log(('^1BANNED (offline, queued)^7 %s ^8|^7 %s ^8|^7 BAN-ID: %s'):format(
             playerName,
@@ -7960,101 +8025,6 @@ local function reportAndBanPlayer(src, detectionType, reason, dropIfOffline, onD
         end
         return
     end
-
-    -- Normal detections remain inside their proven solo bucket until the complete video has been
-    -- uploaded, the first-frame screenshot has been derived server-side and the Panel ban has
-    -- acknowledged the resulting URL/hash. Each await is bounded; capture/control-plane failure
-    -- still enforces the already-durable basis ban instead of trapping the player indefinitely.
-    if banRecord.evidenceCaptureId ~= nil
-        and not OFFLINE_STATE.resolveCachedEvidence(banRecord)
-    then
-        log(('^1BANNED (evidence queued)^7 %s ^8|^7 %s ^8|^7 BAN-ID: %s'):format(
-            playerName,
-            banRecord.detectionType,
-            banRecord.banId
-        ))
-        if markTerminal() then
-            dropForDetection(banRecord.detectionType)
-        end
-        releaseRecord()
-        return
-    end
-    if not ingress():wailsIsConnected() then
-        log(('^1BANNED (offline, queued)^7 %s ^8|^7 %s ^8|^7 BAN-ID: %s'):format(
-            playerName,
-            banRecord.detectionType,
-            banRecord.banId
-        ))
-        if markTerminal() then
-            dropForDetection(banRecord.detectionType)
-        end
-        releaseRecord()
-        return
-    end
-
-    local encodeOk, payload = OFFLINE_STATE.encodeIngressBan(banRecord)
-    if not encodeOk then
-        logDev('failed to encode ban payload for ' .. tostring(src) .. ': ' .. tostring(payload))
-        if markTerminal() then
-            dropForDetection(banRecord.detectionType)
-        end
-        releaseRecord()
-        return
-    end
-    local result = callIngress(
-        function(banJson, requestId)
-            ingress():wailsReportBan(banJson, requestId)
-        end,
-        12000,
-        payload
-    )
-
-    local resultData = OFFLINE_STATE.validBanAckData(result, banRecord.banId)
-    if resultData then
-        if not operation.superseded then
-            local removed, removeReason = OFFLINE_STATE.removeDurableRecord(banRecord)
-            if not removed then
-                if removeReason ~= 'superseded' then
-                    enterOfflineModeOrLockGate(
-                        'durable ban acknowledgement could not be committed'
-                    )
-                end
-                if markTerminal() then
-                    dropForDetection(banRecord.detectionType)
-                end
-                releaseRecord()
-                return
-            end
-            local appealDiscordUrl = type(resultData.appealDiscordUrl) == 'string'
-                and #resultData.appealDiscordUrl <= 2048
-                and resultData.appealDiscordUrl
-                or nil
-            local cacheEntry = {
-                category = banRecord.detectionType,
-                banId = resultData.banId,
-                appealDiscordUrl = appealDiscordUrl,
-            }
-            for _, id in ipairs(banIdentifierValues) do
-                WailsSessionSecurityPrivate.cacheBannedIdentifier(id, cacheEntry)
-            end
-            log(('^1The Player %s Was banned for %s^7 | BAN-ID: %s'):format(
-                playerName,
-                banRecord.detectionType,
-                banRecord.banId
-            ))
-        end
-    elseif type(result) == 'table' and result.ok == true then
-        logDev('malformed ingress acknowledgement for ban; keeping it queued')
-        enterOfflineModeOrLockGate('malformed ban acknowledgement')
-    else
-        local resultError = type(result) == 'table' and result.error or 'unknown error'
-        logDev('failed to report ban to ingress-api: ' .. tostring(resultError))
-    end
-    if markTerminal() then
-        dropForDetection(banRecord.detectionType)
-    end
-    releaseRecord()
-    return
 end
 
 -- Disconnect detections run after FXServer has already removed the live player handle. Capture the
