@@ -32,3 +32,75 @@ jobs:
       - run: npm install
       - run: npm run type-check
       - run: npm run test
+
+  notify-discord:
+    name: Notify Discord
+    needs: [wails-security, panel]
+    if: always() && github.event_name == 'push'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Send Discord notification
+        env:
+          WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          OWNER_ROLE_ID: ${{ secrets.DISCORD_OWNER_ROLE_ID }}
+          SECURITY_RESULT: ${{ needs.wails-security.result }}
+          PANEL_RESULT: ${{ needs.panel.result }}
+          COMMIT_SHA: ${{ github.sha }}
+          COMMIT_MESSAGE: ${{ github.event.head_commit.message }}
+          ACTOR: ${{ github.actor }}
+          REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          if [ -z "$WEBHOOK_URL" ]; then
+            echo "DISCORD_WEBHOOK_URL secret not set, skipping Discord notification"
+            exit 0
+          fi
+
+          if [ "$SECURITY_RESULT" = "success" ] && [ "$PANEL_RESULT" = "success" ]; then
+            TITLE="✅ CI passed"
+            COLOR=3066993
+            CONTENT=""
+            MENTIONS='{"parse":[]}'
+          else
+            TITLE="❌ CI failed"
+            COLOR=15158332
+            if [ -n "$OWNER_ROLE_ID" ]; then
+              CONTENT="<@&${OWNER_ROLE_ID}>"
+              MENTIONS="{\"parse\":[],\"roles\":[\"${OWNER_ROLE_ID}\"]}"
+            else
+              CONTENT=""
+              MENTIONS='{"parse":[]}'
+            fi
+          fi
+
+          SHORT_SHA="${COMMIT_SHA:0:7}"
+
+          # Built with jq --arg so a malicious/weird commit message can never break out of the
+          # JSON payload or smuggle in extra mentions - only the pinned role ID above can ping.
+          jq -n \
+            --arg content "$CONTENT" \
+            --arg title "$TITLE" \
+            --argjson color "$COLOR" \
+            --arg repo "$REPO" \
+            --arg sha "$SHORT_SHA" \
+            --arg msg "$COMMIT_MESSAGE" \
+            --arg actor "$ACTOR" \
+            --arg url "$RUN_URL" \
+            --argjson mentions "$MENTIONS" \
+            '{
+              content: $content,
+              allowed_mentions: $mentions,
+              embeds: [{
+                title: $title,
+                color: $color,
+                url: $url,
+                fields: [
+                  {name: "Repo", value: $repo, inline: true},
+                  {name: "Commit", value: $sha, inline: true},
+                  {name: "Author", value: $actor, inline: true},
+                  {name: "Message", value: $msg}
+                ]
+              }]
+            }' > payload.json
+
+          curl -sf -H "Content-Type: application/json" -d @payload.json "$WEBHOOK_URL"
