@@ -1471,10 +1471,39 @@ const evidenceFinalizeSchema = z.object({
 /** Derives the ban-detail thumbnail from the clip's own first frame instead of the client
  * capturing and uploading a second client-controlled file. Evidence completion awaits the
  * bounded scheduler below, so a successful upload acknowledgement guarantees both files exist. */
+class EvidenceMediaUnprocessableError extends Error {
+  constructor(cause: unknown) {
+    super("evidence_media_unprocessable", { cause });
+    this.name = "EvidenceMediaUnprocessableError";
+  }
+}
+
+function isInvalidEvidenceMediaError(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const candidate = error as { code?: unknown; stderr?: unknown; message?: unknown };
+  if (candidate.code === "ENOENT" || candidate.code === "EACCES") return false;
+  const diagnostic = [candidate.message, candidate.stderr]
+    .filter((value): value is string => typeof value === "string")
+    .join("\n");
+  return /(?:EBML header parsing failed|invalid data found when processing input|could not find codec parameters|error opening input|file ended prematurely)/i
+    .test(diagnostic);
+}
+
 async function extractFirstFrameScreenshot(clipPath: string, screenshotPath: string): Promise<void> {
-  await execFileAsync("ffmpeg", ["-y", "-i", clipPath, "-frames:v", "1", "-q:v", "80", screenshotPath], {
-    timeout: 10_000,
-  });
+  try {
+    await execFileAsync("ffmpeg", ["-y", "-i", clipPath, "-frames:v", "1", "-q:v", "80", screenshotPath], {
+      timeout: 10_000,
+    });
+  } catch (error) {
+    // An authenticated clip can be byte-complete and hash-correct while still being an invalid or
+    // truncated WebM. Retrying those exact immutable bytes can never succeed. Mark only FFmpeg's
+    // explicit input/decode diagnostics as permanent; missing binaries, timeouts and filesystem
+    // failures remain retryable infrastructure errors.
+    if (isInvalidEvidenceMediaError(error)) {
+      throw new EvidenceMediaUnprocessableError(error);
+    }
+    throw error;
+  }
 }
 
 async function markManifestScreenshotAvailable(directory: string): Promise<void> {
@@ -1740,6 +1769,15 @@ export async function handleEvidenceUpload(
       data: evidenceResponseData(license.id, parsed.data.captureId, hashes.evidenceHash),
     };
   } catch (error) {
+    if (error instanceof EvidenceMediaUnprocessableError) {
+      // `evidence_conflict` is intentionally reused for rolling-resource compatibility: deployed
+      // Wails versions already classify it as a permanent evidence-only failure, remove the
+      // unusable local clip, and still commit the already-durable ban without evidence.
+      console.warn(
+        `Rejected unprocessable evidence upload ${evidenceKey(license.id, parsed.data.captureId)}`
+      );
+      return { ok: false, error: "evidence_conflict" };
+    }
     console.error(
       `Failed to persist evidence upload ${evidenceKey(license.id, parsed.data.captureId)}`,
       error

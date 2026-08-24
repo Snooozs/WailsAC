@@ -2809,6 +2809,7 @@ local OFFLINE_STATE = {
     faultReason = nil,
     faultRecord = nil,
     announcedUploadQueueSize = nil,
+    announcedReconciliationFailure = false,
 }
 
 OFFLINE_STATE.validBanId = function(value)
@@ -3783,6 +3784,7 @@ local function flushOfflineBanQueue()
     end
     if #OFFLINE_STATE.pendingBans == 0 then
         OFFLINE_STATE.announcedUploadQueueSize = nil
+        OFFLINE_STATE.announcedReconciliationFailure = false
         return OFFLINE_STATE.spoolHealthy
             and not OFFLINE_STATE.queueOverflowed
             and not OFFLINE_STATE.faultLatched
@@ -3827,6 +3829,7 @@ local function flushOfflineBanQueue()
     if #OFFLINE_STATE.pendingBans ~= 0 then
         return false, 'busy'
     end
+    OFFLINE_STATE.announcedReconciliationFailure = false
     return true
 end
 
@@ -5802,10 +5805,26 @@ refreshBanList = function(connectionEpoch, cacheMutationRevision)
     -- leaves OFFLINE_STATE.active set and the queue/identifier overlay intact.
     local queueFlushed, queueStatus = flushOfflineBanQueue()
     if not queueFlushed then
-        if queueStatus ~= 'busy' then
-            enterOfflineModeOrLockGate('queued ban reconciliation failed')
-        else
+        local socketOk, socketConnected = pcall(function()
+            return ingress():wailsIsConnected()
+        end)
+        if not socketOk or socketConnected ~= true then
+            enterOfflineModeOrLockGate(
+                'license server connection lost during queued ban reconciliation'
+            )
+        elseif queueStatus ~= 'busy'
+            and not OFFLINE_STATE.announcedReconciliationFailure
+        then
+            -- A rejected evidence/ban request is not a lost license session. Keep admission closed
+            -- and retry the durable record over this same authenticated socket; reconnecting would
+            -- only repeat auth while misreporting an application-level reconciliation failure as
+            -- a control-plane outage.
+            OFFLINE_STATE.announcedReconciliationFailure = true
+            logWarn('Queued ban reconciliation is pending; retrying on the active license session.')
+        elseif queueStatus == 'busy' then
             logDev('ban-list publication deferred while a live ban worker owns a durable record')
+        else
+            logDev('queued ban reconciliation retry remains pending on the active license session')
         end
         return false
     end

@@ -1936,6 +1936,42 @@ describe("confirmed one-shot ban evidence", () => {
     }
   });
 
+  it("retires a permanently invalid WebM as an evidence conflict instead of retrying forever", async () => {
+    const captureId = "999-223456-654329";
+    const directory = evidenceDirectory(captureId);
+    const video = Buffer.from("hash-correct-but-not-a-webm");
+    await rm(directory, { recursive: true, force: true });
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+    const consoleWarn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const stderr = "[matroska,webm] EBML header parsing failed\nInvalid data found when processing input";
+    const decodeError = Object.assign(new Error("ffmpeg exited with code 1"), {
+      code: 1,
+      stderr,
+    });
+    execFileMock.mockImplementationOnce((...args: unknown[]) => {
+      const callback = args[args.length - 1] as (
+        error: Error | null,
+        stdout?: string,
+        callbackStderr?: string
+      ) => void;
+      callback(decodeError, "", stderr);
+    });
+
+    try {
+      expect(await handleEvidenceUpload(fakeLicense, uploadPayload(captureId, video)))
+        .toEqual({ ok: false, error: "evidence_conflict" });
+      await expect(readFile(path.join(directory, "clip.webm")))
+        .rejects.toMatchObject({ code: "ENOENT" });
+      expect(consoleWarn).toHaveBeenCalledWith(
+        expect.stringContaining(`Rejected unprocessable evidence upload ${fakeLicense.id}:${captureId}`)
+      );
+    } finally {
+      consoleError.mockRestore();
+      consoleWarn.mockRestore();
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
   it("strictly rejects unknown fields, non-canonical bytes, hash mismatches, and oversized clips", async () => {
     const captureId = "999-223456-654323";
     const video = Buffer.from("strict-one-shot-video");

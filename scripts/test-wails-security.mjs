@@ -4678,6 +4678,20 @@ const cachedEvidenceVector = `
   assert(clearRecord.evidenceCaptureId == nil)
   assert(table.concat(calls, ",") ==
     "persist,abort:" .. clearId .. ",delete:" .. clearId)
+
+  local invalidMediaId = "4-5-123456789012348"
+  local invalidMediaRecord = {
+    playerName = "Invalid media",
+    evidenceCaptureId = invalidMediaId,
+  }
+  nextResult = { ok = false, error = "evidence_conflict" }
+  persistOk = true
+  calls = {}
+  assert(OFFLINE_STATE.resolveCachedEvidence(invalidMediaRecord))
+  assert(invalidMediaRecord.evidenceCaptureId == nil)
+  assert(table.concat(calls, ",") ==
+    "connected,upload:" .. invalidMediaId .. ",persist,abort:" ..
+      invalidMediaId .. ",delete:" .. invalidMediaId)
   return true
 `;
 assert.equal(
@@ -5340,9 +5354,9 @@ assert.match(
 );
 assert.match(
   refreshBanListSuccessTail,
-  /local queueFlushed, queueStatus = flushOfflineBanQueue\(\)[\s\S]*if not queueFlushed then[\s\S]*queueStatus ~= 'busy'[\s\S]*enterOfflineModeOrLockGate\('queued ban reconciliation failed'\)/,
+  /local queueFlushed, queueStatus = flushOfflineBanQueue\(\)[\s\S]*if not queueFlushed then[\s\S]*wailsIsConnected\(\)[\s\S]*license server connection lost during queued ban reconciliation[\s\S]*queueStatus ~= 'busy'[\s\S]*retrying on the active license session/,
 );
-assert.match(refreshBanListSuccessTail, /enterOfflineModeOrLockGate\('queued ban reconciliation failed'\)/);
+assert.doesNotMatch(refreshBanListSuccessTail, /enterOfflineModeOrLockGate\('queued ban reconciliation failed'\)/);
 assert.match(server, /enterOfflineModeOrLockGate\('ban list refresh failed'\)/);
 const admissionReadiness = blockBetween(
   server,
