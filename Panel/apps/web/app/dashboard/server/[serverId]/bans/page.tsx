@@ -121,6 +121,7 @@ function BanDetailSheet({
                     <video
                       controls
                       preload="metadata"
+                      crossOrigin="use-credentials"
                       className="aspect-video w-full border bg-black object-contain"
                     >
                       <source src={`${ban.evidenceUrl}/clip.webm`} type="video/webm" />
@@ -129,9 +130,10 @@ function BanDetailSheet({
                     {/* eslint-disable-next-line @next/next/no-img-element */}
                     <img
                       src={`${ban.evidenceUrl}/screenshot.webp`}
-                      alt={`Ban screenshot for ${ban.playerName}`}
-                      width={640}
-                      height={360}
+                      alt={`Ban screenshot for ${ban.playerName ?? "player"}`}
+                      width={854}
+                      height={480}
+                      crossOrigin="use-credentials"
                       loading="lazy"
                       className="w-full border bg-black object-contain"
                     />

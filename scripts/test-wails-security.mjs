@@ -3916,15 +3916,16 @@ assert.match(
   /isCaptureAbort[\s\S]*failureCode = data\.failureCode/,
 );
 assert.match(nui, /const EVIDENCE_PREROLL_BYTE_BUDGET = 384 \* 1024/);
-assert.match(nui, /const NORMAL_CAPTURE_WIDTH = 640/);
-assert.match(nui, /const NORMAL_CAPTURE_HEIGHT = 360/);
-assert.match(nui, /const NORMAL_CAPTURE_FPS = 5/);
+assert.match(nui, /const NORMAL_CAPTURE_WIDTH = 854/);
+assert.match(nui, /const NORMAL_CAPTURE_HEIGHT = 480/);
+assert.match(nui, /const NORMAL_CAPTURE_FPS = 12/);
 assert.match(nui, /const BOOSTED_CAPTURE_FPS = 30/);
 assert.match(nui, /1080p30fps \(boosted, viewer watching\)/);
-assert.match(nui, /360p5fps \(no-viewer evidence baseline\)/);
-assert.match(nui, /const EVIDENCE_CAPTURE_WIDTH = 640/);
-assert.match(nui, /const EVIDENCE_CAPTURE_HEIGHT = 360/);
-assert.match(nui, /const EVIDENCE_CAPTURE_FPS = 10/);
+assert.match(nui, /480p12fps \(no-viewer evidence baseline\)/);
+assert.match(nui, /const EVIDENCE_CAPTURE_WIDTH = 854/);
+assert.match(nui, /const EVIDENCE_CAPTURE_HEIGHT = 480/);
+assert.match(nui, /const EVIDENCE_CAPTURE_FPS = 12/);
+assert.match(nui, /const EVIDENCE_VIDEO_BITS_PER_SECOND = 600_000/);
 assert.match(nui, /const EVIDENCE_ACK_WINDOW_CHUNKS = 1/);
 assert.match(server, /evidenceAckWindowChunks = 1/);
 assert.match(
@@ -8001,7 +8002,7 @@ assert.match(transportInstallBlock, /sessionId = laneSessionId/);
 assert.match(transportInstallBlock, /epoch = laneSessionEpoch/);
 
 // Ban evidence keeps up to one valid three-second recorder segment plus two seconds of post-roll.
-// The evidence encoder uses its own bounded 360p10 track; the shared spectator track made even a
+// The evidence encoder uses its own bounded 480p12 track; the shared spectator track made even a
 // fresh two-second clip exceed the complete 1MiB local spool contract in live CEF.
 // The client no longer captures/uploads a separate screenshot at all (removed 2026-07-22):
 // ingress-api derives the ban-detail thumbnail from the uploaded clip's own first frame
@@ -8017,6 +8018,11 @@ assert.match(nui, /if \(gameplayProofEnabled\) \{[\s\S]*startEvidenceRecorder\(\
 assert.match(nui, /else \{[\s\S]*stopEvidenceRecorder\(\)/);
 assert.match(nui, /function createEvidenceRecorderInstance\(stream\) \{\s*\n\s*if \(!gameplayProofEnabled\) return/);
 assert.match(nui, /function stopEvidenceRecorder\(\)/);
+assert.match(
+  nui,
+  /function finalizeEvidenceRecorderSegment\(\)[\s\S]*recorder\.stop\(\)[\s\S]*await finalizeEvidenceRecorderSegment\(\)/,
+  "ban clips must close their WebM container before the upload is finalized",
+);
 assert.match(nui, /const EVIDENCE_RECORDER_START_MAX_ATTEMPTS = 8/);
 assert.match(nui, /function startEvidenceRecorderWithRetry\(attempt = 0\)/);
 assert.match(nui, /captureGeneration !== setupGeneration[\s\S]*capture_setup_superseded/);
@@ -8104,7 +8110,7 @@ assert.doesNotMatch(server, /screenshotBase64/);
 assert.doesNotMatch(server, /totalScreenshotChunks/);
 assert.match(
   bansPage,
-  /<video[\s\S]*<source src=\{`\$\{ban\.evidenceUrl\}\/clip\.webm`\} type="video\/webm"[\s\S]*<img/,
+  /<video[\s\S]*crossOrigin="use-credentials"[\s\S]*<source src=\{`\$\{ban\.evidenceUrl\}\/clip\.webm`\} type="video\/webm"[\s\S]*<img[\s\S]*crossOrigin="use-credentials"/,
   "ban details must render the authenticated video directly above its derived screenshot",
 );
 assert.match(ingressHandlers, /extractFirstFrameScreenshot/);

@@ -786,13 +786,13 @@
   // concurrent viewer (one game, potentially many spectators).
   // =========================================================================
 
-  // The no-viewer baseline exists only to feed the evidence ring buffer. This exact 360p/5fps
-  // source was the last production-proven setup that produced complete clips and screenshots; the
-  // recorder keeps its independent 360p/10fps output contract. A real multistream viewer still
-  // receives the requested 1080p/30fps source until the last viewer disconnects.
-  const NORMAL_CAPTURE_WIDTH = 640;
-  const NORMAL_CAPTURE_HEIGHT = 360;
-  const NORMAL_CAPTURE_FPS = 5;
+  // The no-viewer baseline exists only to feed the evidence ring buffer. Keep it moderately sized
+  // so evidence has real 480p/12fps source frames without paying the 1080p spectator cost while no
+  // one is watching. A real multistream viewer still receives the requested 1080p/30fps source
+  // until the last viewer disconnects.
+  const NORMAL_CAPTURE_WIDTH = 854;
+  const NORMAL_CAPTURE_HEIGHT = 480;
+  const NORMAL_CAPTURE_FPS = 12;
   const BOOSTED_CAPTURE_WIDTH = 1920;
   const BOOSTED_CAPTURE_HEIGHT = 1080;
   const BOOSTED_CAPTURE_FPS = 30;
@@ -1021,13 +1021,13 @@
   const EVIDENCE_POST_ROLL_MS = 2_000;
   const EVIDENCE_SLICE_MS = 500;
   // Evidence has its own downscaled track. FiveM CEF produced ~4.4Mbps from the shared 720p/1080p
-  // spectator stream even with videoBitsPerSecond=400000, making a fresh two-second clip exceed the
+  // spectator stream even with a requested bounded bitrate, making a fresh two-second clip exceed the
   // complete 1MiB spool contract. Downscaling before MediaRecorder bounds both encoder work and
   // output size without degrading the staff-facing live stream.
-  const EVIDENCE_CAPTURE_WIDTH = 640;
-  const EVIDENCE_CAPTURE_HEIGHT = 360;
-  const EVIDENCE_CAPTURE_FPS = 10;
-  const EVIDENCE_VIDEO_BITS_PER_SECOND = 400_000;
+  const EVIDENCE_CAPTURE_WIDTH = 854;
+  const EVIDENCE_CAPTURE_HEIGHT = 480;
+  const EVIDENCE_CAPTURE_FPS = 12;
+  const EVIDENCE_VIDEO_BITS_PER_SECOND = 600_000;
   // Must stay small even after base64 inflates it (~4/3x) plus the JSON envelope + session token
   // riding along in the same TriggerServerEvent call (see client.lua's evidence_upload relay) -
   // the previous 18KB raw (~24.5KB base64) was already over FXServer's reliable-network-event
@@ -1049,7 +1049,7 @@
   // to finish promptly if FiveM starts tearing down the connection, while the durable ACK after
   // every chunk still guarantees strict ordering and bounded memory.
   const EVIDENCE_UPLOAD_CHUNK_BYTES = 16 * 1024;
-  // Five seconds at 400kbps is roughly 250KB. One MiB leaves ample codec/container margin while
+  // Five seconds at 600kbps is roughly 375KB. One MiB leaves ample codec/container margin while
   // keeping the worst-case 2KB upload at 512 sequential, backpressured frames; the former 8MiB
   // ceiling implied 4096 frames and could not finish inside the server's 25s capture deadline.
   const EVIDENCE_MAX_UPLOAD_BYTES = 1 * 1024 * 1024;
@@ -1423,6 +1423,53 @@
     });
   }
 
+  // requestData() emits a playable streaming prefix, but it does not close the WebM container.
+  // Browsers then show 0:00 and ffprobe reports a premature EOF even though ffmpeg can still
+  // salvage a screenshot. Stop the capture-owned recorder after the post-roll and wait for its
+  // final dataavailable + stop events before finalizing the upload. The normal rotation is frozen
+  // while a capture is active, and the finally block starts the next ring-buffer segment.
+  function finalizeEvidenceRecorderSegment() {
+    const recorder = evidenceRecorder;
+    if (!recorder || recorder.state === 'inactive') return Promise.resolve();
+
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      let timeoutId = null;
+      const cleanup = () => {
+        recorder.removeEventListener('stop', finish);
+        recorder.removeEventListener('error', fail);
+        if (timeoutId !== null) clearTimeout(timeoutId);
+      };
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve();
+      };
+      const fail = (event) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject((event && event.error) || new Error('evidence_recorder_finalize_failed'));
+      };
+
+      recorder.addEventListener('stop', finish, { once: true });
+      recorder.addEventListener('error', fail, { once: true });
+      timeoutId = setTimeout(() => {
+        if (recorder.state === 'inactive') {
+          finish();
+        } else {
+          fail({ error: new Error('evidence_recorder_finalize_timeout') });
+        }
+      }, 3_000);
+      try {
+        recorder.stop();
+      } catch (error) {
+        fail({ error });
+      }
+    });
+  }
+
   async function postEvidenceUpload(data, options = {}) {
     if (!gameplayProofEnabled && options.allowWhenDisabled !== true) {
       throw new Error('gameplay_proof_disabled');
@@ -1645,7 +1692,7 @@
       let postRollComplete = false;
       postRollPromise = (async () => {
         await sleep(EVIDENCE_POST_ROLL_MS);
-        await flushEvidenceRecorder();
+        await finalizeEvidenceRecorderSegment();
         postRollComplete = true;
       })();
       await postEvidenceUpload({ captureId, phase: 'begin', mimeType: evidenceMimeType });
@@ -1813,7 +1860,7 @@
     captureWidth = requestedBoosted ? BOOSTED_CAPTURE_WIDTH : NORMAL_CAPTURE_WIDTH;
     captureHeight = requestedBoosted ? BOOSTED_CAPTURE_HEIGHT : NORMAL_CAPTURE_HEIGHT;
     captureFps = requestedBoosted ? BOOSTED_CAPTURE_FPS : NORMAL_CAPTURE_FPS;
-    log('capture quality ->', requestedBoosted ? '1080p30fps (boosted, viewer watching)' : '360p5fps (no-viewer evidence baseline)');
+    log('capture quality ->', requestedBoosted ? '1080p30fps (boosted, viewer watching)' : '480p12fps (no-viewer evidence baseline)');
     teardownCapture();
     const stream = await ensureCapturing();
     return { stream, changed: true };

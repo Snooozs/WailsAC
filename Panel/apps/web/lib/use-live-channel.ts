@@ -125,6 +125,10 @@ export function useLiveChannel(licenseId: string | undefined) {
         queryClient.setQueryData<Ban[]>(["bans", licenseId], (prev) =>
           prev ? [data.data.ban, ...prev] : [data.data.ban]
         );
+        // Ingress can publish the freshly-created Prisma record before the customer-facing API
+        // serializer has flattened playerName and normalized dates. Refresh immediately so a ban
+        // opened from the live table always uses the same stable shape as a normal page load.
+        queryClient.invalidateQueries({ queryKey: ["bans", licenseId] });
         queryClient.invalidateQueries({ queryKey: ["players", licenseId] });
       }
 
