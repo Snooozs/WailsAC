@@ -8004,7 +8004,7 @@ assert.match(transportInstallBlock, /handler = handlerRegistration/);
 assert.match(transportInstallBlock, /sessionId = laneSessionId/);
 assert.match(transportInstallBlock, /epoch = laneSessionEpoch/);
 
-// Ban evidence resets at the detection boundary and records one exact five-second segment.
+// Ban evidence starts only at the detection boundary and records one exact five-second segment.
 // The evidence encoder uses its own bounded 720p40 track and a 4MiB local spool contract.
 // The client no longer captures/uploads a separate screenshot at all (removed 2026-07-22):
 // ingress-api derives the ban-detail thumbnail from the uploaded clip's own first frame
@@ -8012,7 +8012,6 @@ assert.match(transportInstallBlock, /epoch = laneSessionEpoch/);
 // ACK means both clip.webm and screenshot.webp are ready before the Panel ban is written. Must
 // never return to the oversized single-finalize-event payload that silently disappeared inside
 // FXServer either.
-assert.match(nui, /const EVIDENCE_BUFFER_MS = 3_000/);
 assert.match(nui, /const EVIDENCE_CAPTURE_DURATION_MS = 5_000/);
 assert.match(nui, /evidenceCanvas\.captureStream\(EVIDENCE_CAPTURE_FPS\)/);
 assert.match(
@@ -8022,17 +8021,21 @@ assert.match(
 );
 assert.match(
   nui,
-  /evidenceCaptureActive[\s\S]*evidenceRecorder !== finished[\s\S]*evidenceRecorderGeneration !== generation[\s\S]*createEvidenceRecorderInstance\(evidenceMediaStream\)/,
-  "a delayed warm-segment stop callback must not replace the active evidence recorder",
-);
-assert.match(
-  nui,
   /EVIDENCE_WEBM_EBML_HEADER = Object\.freeze\(\[0x1a, 0x45, 0xdf, 0xa3\]\)[\s\S]*currentEvidenceSegmentHasWebmHeader[\s\S]*EVIDENCE_WEBM_HEADER_MAX_ATTEMPTS[\s\S]*fresh recorder produced no valid WebM header; restarting before upload/,
   "evidence must validate a real WebM EBML header and restart locally before opening the server spool",
 );
 assert.match(nui, /function applyGameplayProofSetting\(enabled\)/);
-assert.match(nui, /if \(gameplayProofEnabled\) \{[\s\S]*startEvidenceRecorder\(\)/);
-assert.match(nui, /else \{[\s\S]*stopEvidenceRecorder\(\)/);
+const gameplayProofSettingBlock = blockBetween(
+  nui,
+  "function applyGameplayProofSetting(enabled)",
+  "window.addEventListener('wails:gameplay-proof-config'",
+);
+assert.doesNotMatch(
+  gameplayProofSettingBlock,
+  /startEvidenceRecorder/,
+  "enabling gameplay proof must not start a background recorder",
+);
+assert.match(gameplayProofSettingBlock, /if \(!gameplayProofEnabled\) \{[\s\S]*stopEvidenceRecorder\(\)/);
 assert.match(nui, /function createEvidenceRecorderInstance\(stream\) \{\s*\n\s*if \(!gameplayProofEnabled\) return/);
 assert.match(nui, /function stopEvidenceRecorder\(\)/);
 assert.match(
@@ -8040,8 +8043,18 @@ assert.match(
   /function finalizeEvidenceRecorderSegment\(\)[\s\S]*recorder\.stop\(\)[\s\S]*await finalizeEvidenceRecorderSegment\(\)/,
   "ban clips must close their WebM container before the upload is finalized",
 );
-assert.match(nui, /const EVIDENCE_RECORDER_START_MAX_ATTEMPTS = 8/);
-assert.match(nui, /function startEvidenceRecorderWithRetry\(attempt = 0\)/);
+assert.doesNotMatch(nui, /startEvidenceRecorderWithRetry/);
+assert.match(nui, /const EVIDENCE_ON_DEMAND_START_MAX_ATTEMPTS = 8/);
+assert.match(
+  nui,
+  /async function startEvidenceRecorderOnDemand\(\)[\s\S]*await startEvidenceRecorder\(\)[\s\S]*stopEvidenceRecorder\(\)[\s\S]*EVIDENCE_ON_DEMAND_START_RETRY_MS/,
+  "recorder retries must exist only inside an on-demand ban capture",
+);
+assert.match(
+  nui,
+  /async function uploadEvidence\(captureId\) \{[\s\S]*await startEvidenceRecorderOnDemand\(\)[\s\S]*finally \{[\s\S]*evidenceCaptureActive = false;[\s\S]*stopEvidenceRecorder\(\)/,
+  "ban evidence must start on demand and fully stop after the five-second capture",
+);
 assert.match(nui, /captureGeneration !== setupGeneration[\s\S]*capture_setup_superseded/);
 assert.match(nui, /let captureQualityTransition = Promise\.resolve\(\)/);
 assert.match(
@@ -8051,8 +8064,13 @@ assert.match(
 );
 assert.match(
   nui,
-  /if \(gameplayProofEnabled \|\| activeConnections\.size > 0 \|\| capturingPromise/,
-  "idle multistream teardown must not destroy an enabled or initializing evidence source",
+  /if \(activeConnections\.size > 0 \|\| capturingPromise[\s\S]*evidenceRecorder && evidenceRecorder\.state !== 'inactive'/,
+  "idle teardown must preserve only an active multistream or on-demand evidence recorder",
+);
+assert.doesNotMatch(
+  blockBetween(nui, "function stopCapturingIfIdle()", "// =========================================================================\n  // WebRTC:"),
+  /gameplayProofEnabled/,
+  "the enabled setting alone must never keep GameView capture running in the background",
 );
 assert.match(nui, /evidenceSegmentChunks = \[\]/);
 assert.match(nui, /if \(!gameplayProofEnabled\) throw new Error\('gameplay_proof_disabled'\)/);

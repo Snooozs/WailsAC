@@ -607,35 +607,14 @@
   // Evidence is opt-in. The secure-transport bootstrap publishes the authenticated setting before
   // this block receives any capture request; default false also covers old/stale NUI messages.
   let gameplayProofEnabled = window.__wailsGameplayProofEnabled === true;
-  const EVIDENCE_RECORDER_START_MAX_ATTEMPTS = 8;
-  const EVIDENCE_RECORDER_START_RETRY_MS = 500;
-  let evidenceRecorderStartTimer = null;
-
-  function startEvidenceRecorderWithRetry(attempt = 0) {
-    if (!gameplayProofEnabled) return;
-    startEvidenceRecorder().catch((error) => {
-      evidenceLog('failed to start evidence recorder', error);
-      if (!gameplayProofEnabled || attempt + 1 >= EVIDENCE_RECORDER_START_MAX_ATTEMPTS) return;
-      if (evidenceRecorderStartTimer) clearTimeout(evidenceRecorderStartTimer);
-      evidenceRecorderStartTimer = setTimeout(() => {
-        evidenceRecorderStartTimer = null;
-        startEvidenceRecorderWithRetry(attempt + 1);
-      }, EVIDENCE_RECORDER_START_RETRY_MS);
-    });
-  }
-
+  const EVIDENCE_ON_DEMAND_START_MAX_ATTEMPTS = 8;
+  const EVIDENCE_ON_DEMAND_START_RETRY_MS = 500;
   function applyGameplayProofSetting(enabled) {
     gameplayProofEnabled = enabled === true;
-    if (gameplayProofEnabled) {
-      startEvidenceRecorderWithRetry();
-    } else {
-      if (evidenceRecorderStartTimer) {
-        clearTimeout(evidenceRecorderStartTimer);
-        evidenceRecorderStartTimer = null;
-      }
+    if (!gameplayProofEnabled) {
       clearQueuedEvidenceCaptures();
       stopEvidenceRecorder();
-      evidenceLog('gameplay proof disabled; recorder stopped and buffered evidence cleared');
+      evidenceLog('gameplay proof disabled; active evidence capture stopped');
     }
   }
   window.addEventListener('wails:gameplay-proof-config', (event) => {
@@ -786,9 +765,9 @@
   // concurrent viewer (one game, potentially many spectators).
   // =========================================================================
 
-  // The no-viewer baseline exists only to keep the evidence source warm. A detection resets its
-  // recorder and captures a fresh, exact five-second 720p/40fps segment. A real multistream viewer
-  // still receives the requested 1080p/30fps source until the last viewer disconnects.
+  // A ban request creates an on-demand, exact five-second 720p/40fps evidence source. Nothing is
+  // captured merely because gameplay proof is enabled. A real multistream viewer still receives
+  // the requested 1080p/30fps source until the last viewer disconnects.
   const NORMAL_CAPTURE_WIDTH = 1280;
   const NORMAL_CAPTURE_HEIGHT = 720;
   const NORMAL_CAPTURE_FPS = 40;
@@ -1012,11 +991,10 @@
   }
 
   // =========================================================================
-  // Evidence ring buffer: local-only low-quality recording. No video leaves the
-  // player unless the server explicitly requests a capture for a ban workflow.
+  // On-demand ban evidence. No recorder or evidence stream exists until the server explicitly
+  // requests a capture for a ban workflow.
   // =========================================================================
 
-  const EVIDENCE_BUFFER_MS = 3_000;
   const EVIDENCE_CAPTURE_DURATION_MS = 5_000;
   const EVIDENCE_SLICE_MS = 500;
   // Evidence has its own 720p track so a spectator quality transition cannot change a ban clip in
@@ -1177,10 +1155,10 @@
   }
 
   let evidenceRecorder = null;
-  // MediaRecorder.stop() completes asynchronously. A periodic warm-segment rotation may therefore
-  // still deliver its final `stop` callback after a ban capture has already installed a fresh
-  // recorder. Bind every callback to one monotonically increasing generation so that a stale
-  // rotation can never replace the capture recorder or append headerless tail chunks to it.
+  // MediaRecorder.stop() completes asynchronously. A failed header attempt may therefore still
+  // deliver its final callback after the ban capture has installed a fresh recorder. Bind every
+  // callback to one monotonically increasing generation so stale data can never append headerless
+  // tail chunks to the active capture.
   let evidenceRecorderGeneration = 0;
   let evidenceCanvas = null;
   let evidenceCanvasContext = null;
@@ -1189,14 +1167,12 @@
   let evidenceMimeType = 'video/webm';
   // Chunks belonging ONLY to the current recorder generation, in emission order. WebM chunks from
   // different MediaRecorder instances must never be spliced: only the first blob of an instance
-  // carries its EBML header and later frames depend on that same encoder timeline. The warm recorder
-  // is rotated periodically, but a ban discards it and owns one freshly validated five-second
-  // generation. The generation guards below also cover a rotation whose asynchronous `stop` event
-  // arrives after the capture has already begun.
+  // carries its EBML header and later frames depend on that same encoder timeline. Every ban owns
+  // one freshly validated five-second generation. The generation guards below also cover a failed
+  // header attempt whose asynchronous `stop` event arrives after its replacement has started.
   let evidenceSegmentChunks = [];
-  let evidenceRotationTimer = null;
   // Set for the duration of an in-flight capture (assembling + uploading video/screenshot) so the
-  // periodic rotation below never swaps out the segment a capture is actively reading from.
+  // recorder generation cannot be replaced while the capture is actively reading from it.
   let evidenceCaptureActive = false;
   let evidenceCaptureInFlight = null;
   let evidenceCaptureId = null;
@@ -1297,31 +1273,8 @@
     recorder.start(EVIDENCE_SLICE_MS);
   }
 
-  // Stops the current segment's recorder (if any) and starts a fresh one on the same stream, once
-  // the old one has actually finished flushing - never called while evidenceCaptureActive.
-  function rotateEvidenceSegment() {
-    if (!gameplayProofEnabled || !evidenceMediaStream) return;
-    if (!evidenceRecorder || evidenceRecorder.state === 'inactive') {
-      createEvidenceRecorderInstance(evidenceMediaStream);
-      return;
-    }
-    const finished = evidenceRecorder;
-    const generation = evidenceRecorderGeneration;
-    finished.onstop = () => {
-      // A capture may have observed this recorder in the synchronous `inactive` state and already
-      // replaced it before this asynchronous callback arrives. Never let that stale callback take
-      // ownership back from the capture.
-      if (evidenceCaptureActive
-        || evidenceRecorder !== finished
-        || evidenceRecorderGeneration !== generation) return;
-      createEvidenceRecorderInstance(evidenceMediaStream);
-    };
-    finished.stop();
-  }
-
-  // Capture-only rotation with a completion signal. The normal timer can fire-and-forget, but a
-  // budget reset must not send `begin` until the new recorder instance (and therefore a new valid
-  // WebM header) exists.
+  // Capture-only reset with a completion signal. The upload must not send `begin` until the new
+  // recorder instance (and therefore a new valid WebM header) exists.
   function resetEvidenceSegmentForCapture() {
     if (!gameplayProofEnabled || !evidenceMediaStream) {
       return Promise.reject(new Error('evidence_recorder_unavailable'));
@@ -1354,19 +1307,7 @@
     });
   }
 
-  function scheduleEvidenceRotation() {
-    if (evidenceRotationTimer) return;
-    evidenceRotationTimer = setInterval(() => {
-      if (evidenceCaptureActive) return; // never truncate a capture's own in-progress segment
-      rotateEvidenceSegment();
-    }, EVIDENCE_BUFFER_MS);
-  }
-
   function stopEvidenceRecorder() {
-    if (evidenceRotationTimer) {
-      clearInterval(evidenceRotationTimer);
-      evidenceRotationTimer = null;
-    }
     const recorder = evidenceRecorder;
     evidenceRecorderGeneration += 1;
     evidenceRecorder = null;
@@ -1418,12 +1359,29 @@
       return;
     }
     createEvidenceRecorderInstance(stream);
-    scheduleEvidenceRotation();
     log(
-      'evidence ring buffer started:',
+      'on-demand evidence recorder started:',
       EVIDENCE_CAPTURE_WIDTH + 'x' + EVIDENCE_CAPTURE_HEIGHT,
       EVIDENCE_CAPTURE_FPS + 'fps',
     );
+  }
+
+  async function startEvidenceRecorderOnDemand() {
+    let lastError = null;
+    for (let attempt = 1; attempt <= EVIDENCE_ON_DEMAND_START_MAX_ATTEMPTS; attempt += 1) {
+      if (!gameplayProofEnabled) throw new Error('gameplay_proof_disabled');
+      try {
+        await startEvidenceRecorder();
+        if (evidenceRecorder && evidenceRecorder.state !== 'inactive') return;
+        throw new Error('evidence_recorder_unavailable');
+      } catch (error) {
+        lastError = error;
+        stopEvidenceRecorder();
+        if (attempt >= EVIDENCE_ON_DEMAND_START_MAX_ATTEMPTS) break;
+        await sleep(EVIDENCE_ON_DEMAND_START_RETRY_MS);
+      }
+    }
+    throw lastError || new Error('evidence_recorder_unavailable');
   }
 
   function flushEvidenceRecorder() {
@@ -1451,8 +1409,8 @@
   // requestData() emits a playable streaming prefix, but it does not close the WebM container.
   // Browsers then show 0:00 and ffprobe reports a premature EOF even though ffmpeg can still
   // salvage a screenshot. Stop the capture-owned recorder after the post-roll and wait for its
-  // final dataavailable + stop events before finalizing the upload. The normal rotation is frozen
-  // while a capture is active, and the finally block starts the next ring-buffer segment.
+  // final dataavailable + stop events before finalizing the upload. The finally block tears the
+  // on-demand recorder down.
   function finalizeEvidenceRecorderSegment() {
     const recorder = evidenceRecorder;
     if (!recorder || recorder.state === 'inactive') return Promise.resolve();
@@ -1693,10 +1651,9 @@
 
   async function uploadEvidence(captureId) {
     if (!gameplayProofEnabled) return;
-    await startEvidenceRecorder();
-    // Freeze rotation, discard the warm pre-detection segment and start a fresh recorder at the
-    // detection boundary. This makes every successful clip exactly five seconds long instead of a
-    // variable amount of ring-buffer pre-roll plus a shorter post-roll.
+    await startEvidenceRecorderOnDemand();
+    // The recorder is created only for this request. Reset once at the detection boundary so the
+    // owned generation starts with a fresh WebM header and records exactly five seconds.
     evidenceCaptureActive = true;
     let captureDurationPromise = null;
     try {
@@ -1787,19 +1744,9 @@
           evidenceLog('failed to apply deferred capture quality', error);
         }
       }
-      // This segment just got used (and may now be well past EVIDENCE_BUFFER_MS long, since
-      // rotation was frozen for the whole capture) - rotate immediately so the next capture starts
-      // from a fresh, short segment instead of an already-stale, oversized one.
-      if (gameplayProofEnabled) {
-        if (evidenceMediaStream) {
-          rotateEvidenceSegment();
-        } else {
-          stopEvidenceRecorder();
-          startEvidenceRecorderWithRetry();
-        }
-      } else {
-        stopEvidenceRecorder();
-      }
+      // Evidence must consume no capture resources between bans. This stops only the dedicated
+      // evidence recorder/track; an independently active multistream connection remains alive.
+      stopEvidenceRecorder();
     }
   }
 
@@ -1927,7 +1874,6 @@
           return ensureCapturing();
         }
         const result = await applyCaptureQualityNow(requestedBoosted);
-        if (result.changed) rotateEvidenceSegment();
         return result.stream;
       });
     captureQualityTransition = transition.then(() => undefined, () => undefined);
@@ -1935,8 +1881,7 @@
   }
 
   function stopCapturingIfIdle() {
-    // The recorder intentionally keeps the shared capture alive even when nobody is spectating.
-    if (gameplayProofEnabled || activeConnections.size > 0 || capturingPromise
+    if (activeConnections.size > 0 || capturingPromise
       || (evidenceRecorder && evidenceRecorder.state !== 'inactive')) return;
     teardownCapture();
   }
@@ -2205,7 +2150,6 @@
           if (!body || body.success !== true) throw new Error('webrtc_browser_confirm_rejected');
           webrtcBrowserCapabilityConfirmed = true;
           webrtcBrowserChallengePending = false;
-          startEvidenceRecorderWithRetry();
           return undefined;
         })
         .catch(() => {
