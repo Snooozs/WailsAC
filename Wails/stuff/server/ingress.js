@@ -62,8 +62,8 @@ const MAX_OUTBOUND_UNACKNOWLEDGED_BYTES = 16 * 1024;
 const MAX_SOCKET_BUFFERED_BYTES = 2 * 1024 * 1024;
 const MAX_ACTIVE_EVIDENCE_CAPTURES = 4;
 const MAX_EVIDENCE_CAPTURE_BYTES = 1 * 1024 * 1024;
-const MAX_EVIDENCE_CHUNK_BYTES = 64 * 1024;
-const MAX_EVIDENCE_CAPTURE_CHUNKS = 16;
+const MAX_EVIDENCE_CHUNK_BYTES = 16 * 1024;
+const MAX_EVIDENCE_CAPTURE_CHUNKS = 64;
 const MAX_EVIDENCE_CAPTURE_AGE_MS = 90_000;
 const MAX_EVIDENCE_SPOOL_ENTRIES = 205;
 const MAX_EVIDENCE_SPOOL_BYTES = 256 * 1024 * 1024;
@@ -1716,7 +1716,7 @@ function evidenceStart(payload) {
 function decodeEvidenceChunk(value) {
     if (typeof value !== 'string'
         || value.length < 1
-        || value.length > 90000
+        || value.length > 24000
         || !/^[A-Za-z0-9+/]+={0,2}$/.test(value)) {
         return null;
     }
@@ -2725,7 +2725,7 @@ const WailsTransportV2 = (() => {
         live_state: Object.freeze({ maxBytes: 64 * 1024, burst: 20 }),
         detection_report: Object.freeze({ maxBytes: 16 * 1024, burst: 12 }),
         webrtc_client_event: Object.freeze({ maxBytes: 128 * 1024, burst: 60 }),
-        evidence_upload: Object.freeze({ maxBytes: 96 * 1024, burst: 4, evidenceBurst: 20 }),
+        evidence_upload: Object.freeze({ maxBytes: 32 * 1024, burst: 4, evidenceBurst: 72 }),
         native_watch: Object.freeze({ maxBytes: 64 * 1024, burst: 60 }),
         native_invariant: Object.freeze({ maxBytes: 16 * 1024, burst: 12 }),
     });

@@ -109,6 +109,10 @@ local WailsSessionSecurityPrivate = {
     heartbeatMonitorHitchGraceMs = 8000,
     heartbeatMonitorLastCheckAt = 0,
     heartbeatSchedulerGraceUntil = 0,
+    bootstrapWatchdogIntervalMs = 100,
+    bootstrapSchedulerHitchThresholdMs = 1000,
+    bootstrapHitchGraceBudgetMs = 180000,
+    bootstrapWatchdogLastCheckAt = 0,
     crossChannelCounterLeadConfirmations = 4,
     crossChannelCounterLeadMinMs = 6000,
     webrtcHeartbeatProbeTimeoutMs = 15000,
@@ -319,6 +323,8 @@ local WailsSessionSecurityPrivate = {
         MumbleSetAudioOutputDistance = { detection = 'AntiVoiceExploits', group = 'voice-range', mode = 'voice-range' },
     },
     maxConcurrentEvidenceCaptures = 4,
+    maxEvidenceCaptureAttempts = 2,
+    maxEvidenceCaptureChunks = 64,
     -- Per-chunk base64 padding makes the sum slightly larger than base64(1MiB).
     maxEvidenceCaptureBase64Bytes = 1400000,
     evidenceAckWindowChunks = 1,
@@ -1992,6 +1998,26 @@ WailsSessionSecurityPrivate.isHeartbeatSchedulerGraceActive = function(now)
     return true
 end
 
+WailsSessionSecurityPrivate.resetCrossChannelDesyncConfirmations = function(state)
+    if type(state) ~= 'table' then return end
+    state.liveStateSuccessesSinceHeartbeat = 0
+    state.heartbeatSuccessesSinceLiveState = 0
+    state.counterLeadConfirmations = 0
+    state.counterLeadFirstAt = 0
+end
+
+WailsSessionSecurityPrivate.openHeartbeatSchedulerGrace = function(now)
+    WailsSessionSecurityPrivate.heartbeatSchedulerGraceUntil =
+        (now + WailsSessionSecurityPrivate.heartbeatMonitorHitchGraceMs)
+            % WailsSessionSecurityPrivate.timerModulus
+    for src in pairs(heartbeatMissPending) do
+        heartbeatMissPending[src] = nil
+    end
+    for _, state in pairs(crossChannelLiveness) do
+        WailsSessionSecurityPrivate.resetCrossChannelDesyncConfirmations(state)
+    end
+end
+
 -- Measure the watchdog's own scheduling delay before judging a client. A delayed watchdog means
 -- FXServer itself could not observe either lane on time; that interval is unsuitable evidence for
 -- a client-side desync. The bounded grace merely clears accumulated suspicion. Valid MAC/session
@@ -2003,12 +2029,7 @@ WailsSessionSecurityPrivate.noteHeartbeatMonitorTick = function(now)
     )
     WailsSessionSecurityPrivate.heartbeatMonitorLastCheckAt = now
     if elapsed > WailsSessionSecurityPrivate.heartbeatMonitorHitchThresholdMs then
-        WailsSessionSecurityPrivate.heartbeatSchedulerGraceUntil =
-            (now + WailsSessionSecurityPrivate.heartbeatMonitorHitchGraceMs)
-                % WailsSessionSecurityPrivate.timerModulus
-        for src in pairs(heartbeatMissPending) do
-            heartbeatMissPending[src] = nil
-        end
+        WailsSessionSecurityPrivate.openHeartbeatSchedulerGrace(now)
         return true, elapsed
     end
     return WailsSessionSecurityPrivate.isHeartbeatSchedulerGraceActive(now), elapsed
@@ -2026,8 +2047,28 @@ local function noteAcceptedHeartbeat(
     schedulerGraceActive
 )
     local state = getCrossChannelLiveness(src)
+    local watchState = transportWatch[src]
+    if state.heartbeatTotal == 0 then
+        WailsSessionSecurityPrivate.logBootstrapStage(
+            src,
+            watchState,
+            'first_heartbeat',
+            'authenticated=true'
+        )
+    end
     state.heartbeatTotal = state.heartbeatTotal + 1
     if clientReadyWitness then
+        if not state.clientReadyConfirmed then
+            WailsSessionSecurityPrivate.logBootstrapStage(
+                src,
+                watchState,
+                'ready_confirmed',
+                ('heartbeat_total=%d live_state_total=%d'):format(
+                    state.heartbeatTotal,
+                    state.liveStateTotal
+                )
+            )
+        end
         state.clientReadyConfirmed = true
     end
     -- Ready is a session-bound state machine, not a one-shot notification. Keep sending it until
@@ -2039,6 +2080,15 @@ local function noteAcceptedHeartbeat(
         and not state.clientReadyConfirmed
     then
         state.clientReadyIssued = true
+        WailsSessionSecurityPrivate.logBootstrapStage(
+            src,
+            watchState,
+            'ready_issued',
+            ('heartbeat_total=%d live_state_total=%d'):format(
+                state.heartbeatTotal,
+                state.liveStateTotal
+            )
+        )
         TriggerClientEvent(HEARTBEAT_READY_EVENT, src, sessionTokens[src], state.heartbeatTotal)
     end
     if state.heartbeatTotal >= CROSS_CHANNEL_REQUIRED_SUCCESSES then
@@ -2093,9 +2143,26 @@ end
 -- itself reached the server.
 local function noteAcceptedLiveState(src, acceptedAt)
     local state = getCrossChannelLiveness(src)
+    local watchState = transportWatch[src]
+    if state.liveStateTotal == 0 then
+        WailsSessionSecurityPrivate.logBootstrapStage(
+            src,
+            watchState,
+            'first_live_state',
+            'authenticated=true'
+        )
+    end
     state.liveStateTotal = state.liveStateTotal + 1
     state.lastLiveStateAt = acceptedAt
     if state.liveStateTotal >= CROSS_CHANNEL_REQUIRED_SUCCESSES then
+        if not state.liveStateEstablished then
+            WailsSessionSecurityPrivate.logBootstrapStage(
+                src,
+                watchState,
+                'live_state_established',
+                ('frames=%d'):format(state.liveStateTotal)
+            )
+        end
         state.liveStateEstablished = true
     end
     state.liveStateSuccessesSinceHeartbeat = state.liveStateSuccessesSinceHeartbeat + 1
@@ -2228,15 +2295,30 @@ local function logPlayerDev(src, msg) logDev(msg); pushPlayerDevLog(src, 'dev', 
 local function logPlayerWarn(src, msg) logWarn(msg); pushPlayerDevLog(src, 'warn', msg) end
 WailsSessionSecurityPrivate.logProtectionChannelDesync = function(src, code, details)
     logPlayerDev(src, ('protection channel reconnect: code=%s %s'):format(
-        WailsSessionSecurityPrivate.sanitizeLogText(code, 64),
-        WailsSessionSecurityPrivate.sanitizeLogText(details or '', 180)
+        WailsSessionSecurityPrivate.boundedPublicDiagnostic(code, 64),
+        WailsSessionSecurityPrivate.boundedPublicDiagnostic(details or '', 180)
     ))
 end
 WailsSessionSecurityPrivate.logInstalledEventReject = function(src, reason, eventName, resource)
     logPlayerDev(src, ('installed event blocked: %s | %s | %s'):format(
         tostring(reason),
-        WailsSessionSecurityPrivate.sanitizeLogText(eventName, 80),
-        WailsSessionSecurityPrivate.sanitizeLogText(resource, 80)
+        WailsSessionSecurityPrivate.boundedPublicDiagnostic(eventName, 80),
+        WailsSessionSecurityPrivate.boundedPublicDiagnostic(resource, 80)
+    ))
+end
+WailsSessionSecurityPrivate.logBootstrapStage = function(src, state, stage, details)
+    if type(state) ~= 'table'
+        or state.connectionEpoch ~= WailsSessionSecurityPrivate.connectionEpochs[src]
+        or type(stage) ~= 'string'
+    then
+        return
+    end
+    if type(state.bootstrapStageLogs) ~= 'table' then state.bootstrapStageLogs = {} end
+    if state.bootstrapStageLogs[stage] then return end
+    state.bootstrapStageLogs[stage] = true
+    logPlayerDev(src, ('client bootstrap stage=%s%s'):format(
+        WailsSessionSecurityPrivate.boundedPublicDiagnostic(stage, 48),
+        details and (' ' .. WailsSessionSecurityPrivate.boundedPublicDiagnostic(details, 180)) or ''
     ))
 end
 
@@ -2404,10 +2486,11 @@ local RATE_LIMITS = {
     -- the normal timeout remains the fail-closed authority. Limit only their diagnostic writes in
     -- a separate bucket; stale junk must never consume a valid session's heartbeat allowance.
     heartbeatMalformedLog = { burst = 2, window = 10000 },
-    -- A max-size capture is 16 64KiB latent chunks (see Wails/web/ui.js) plus begin+finalize. Keep this
+    -- A max-size capture is 64 16KiB latent chunks (see Wails/web/ui.js) plus begin+finalize. Keep this
     -- dedicated ceiling in lockstep with ingress-api so the accepted 1MiB contract cannot be cut
-    -- in half by a lower pre-handler rate bucket.
-    evidence = { burst = 20, window = 10000 },
+    -- in half by a lower pre-handler rate bucket. The browser waits for a durable server ACK after
+    -- every chunk, so this larger ceiling does not create an unbounded client flood.
+    evidence = { burst = 72, window = 10000 },
     init = { burst = 2, window = 10000 }, -- resource-restart recovery only; never a bulk endpoint
 }
 local rateBuckets = {} -- [class] = { [src] = { tokens, lastRefillAt } }
@@ -6281,6 +6364,110 @@ WailsSessionSecurityPrivate.BOOTSTRAP_ISOLATION_ROTATE_EVERY_CHECKS = 3
 -- bypass attempt that blocks only this one event) doesn't isolate someone forever: kicked, never
 -- banned, once it elapses - same fail-closed-not-guilty reasoning as TRANSPORT_INIT_TIMEOUT_MS.
 local HEARTBEAT_FIRST_MISS_GRACE_MS = 30000
+WailsSessionSecurityPrivate.bootstrapWatchdogLastCheckAt = GetGameTimer()
+
+WailsSessionSecurityPrivate.extendBootstrapDeadline = function(deadline, extensionMs)
+    if type(deadline) ~= 'number' or deadline == 0
+        or type(extensionMs) ~= 'number' or extensionMs <= 0
+    then
+        return deadline
+    end
+    return (deadline + extensionMs) % WailsSessionSecurityPrivate.timerModulus
+end
+
+-- A server scheduler stall cannot be evidence that a client missed a bootstrap deadline. Extend
+-- only the still-isolated session's clocks by the time FXServer itself could not run this watchdog.
+-- The player remains in a strict solo bucket and every authenticated readiness requirement stays
+-- intact. A per-session budget keeps the compatibility allowance bounded even on a broken host.
+WailsSessionSecurityPrivate.applyBootstrapHitchGrace = function(now, elapsed)
+    if elapsed <= WailsSessionSecurityPrivate.bootstrapSchedulerHitchThresholdMs then
+        return 0, 0
+    end
+    local delayedBy = math.max(
+        0,
+        elapsed - WailsSessionSecurityPrivate.bootstrapWatchdogIntervalMs
+    )
+    if delayedBy == 0 then return 0, 0 end
+
+    WailsSessionSecurityPrivate.openHeartbeatSchedulerGrace(now)
+    local affected = 0
+    local extended = 0
+    for src, state in pairs(transportWatch) do
+        local liveness = crossChannelLiveness[src]
+        if type(state) == 'table' and not state.banning
+            and (not liveness or not liveness.clientReadyConfirmed)
+        then
+            local used = tonumber(state.bootstrapHitchGraceUsedMs) or 0
+            local remaining = math.max(
+                0,
+                WailsSessionSecurityPrivate.bootstrapHitchGraceBudgetMs - used
+            )
+            local extension = math.min(delayedBy, remaining)
+            if extension > 0 then
+                state.bootstrapHitchGraceUsedMs = used + extension
+                if not state.spawned then
+                    state.spawnDeadline = WailsSessionSecurityPrivate.extendBootstrapDeadline(
+                        state.spawnDeadline,
+                        extension
+                    )
+                end
+                if not state.ready then
+                    state.initDeadline = WailsSessionSecurityPrivate.extendBootstrapDeadline(
+                        state.initDeadline,
+                        extension
+                    )
+                end
+                state.heartbeatDeadline = WailsSessionSecurityPrivate.extendBootstrapDeadline(
+                    state.heartbeatDeadline,
+                    extension
+                )
+                state.bootstrapIsolationReassertAt =
+                    (now + WailsSessionSecurityPrivate.BOOTSTRAP_ISOLATION_REASSERT_MS)
+                        % WailsSessionSecurityPrivate.timerModulus
+                if liveness and not liveness.clientReadyConfirmed then
+                    liveness.installedEventCompatibilityUntil =
+                        WailsSessionSecurityPrivate.extendBootstrapDeadline(
+                            liveness.installedEventCompatibilityUntil,
+                            extension
+                        )
+                end
+                affected = affected + 1
+                extended = math.max(extended, extension)
+                WailsSessionSecurityPrivate.logBootstrapStage(
+                    src,
+                    state,
+                    'server_hitch_grace',
+                    ('extension_ms=%d budget_used_ms=%d'):format(
+                        extension,
+                        state.bootstrapHitchGraceUsedMs
+                    )
+                )
+            end
+        end
+    end
+    return affected, extended
+end
+
+-- This fast watchdog is also sampled by authenticated transport/heartbeat handlers. If a queued
+-- client frame runs before the watchdog thread after a hitch, that handler still observes the old
+-- timestamp and opens grace before evaluating cross-channel state.
+WailsSessionSecurityPrivate.noteBootstrapWatchdogTick = function(now)
+    local elapsed = WailsSessionSecurityPrivate.timerElapsed(
+        now,
+        WailsSessionSecurityPrivate.bootstrapWatchdogLastCheckAt
+    )
+    WailsSessionSecurityPrivate.bootstrapWatchdogLastCheckAt = now
+    if elapsed > WailsSessionSecurityPrivate.bootstrapSchedulerHitchThresholdMs then
+        local affected, extended = WailsSessionSecurityPrivate.applyBootstrapHitchGrace(now, elapsed)
+        logDev(('bootstrap watchdog scheduler hitch: elapsed_ms=%d affected=%d extension_ms=%d'):format(
+            elapsed,
+            affected,
+            extended
+        ))
+        return true, elapsed, affected, extended
+    end
+    return WailsSessionSecurityPrivate.isHeartbeatSchedulerGraceActive(now), elapsed, 0, 0
+end
 
 local function sendSecureControl(src, messageType, payload, lane)
     local state = transportWatch[src]
@@ -6320,6 +6507,9 @@ local function newTransportWatchState(src)
         spawnBaselinePos = nil,
         spawnBaselineHeading = nil,
         spawnIsolation = nil,
+        bootstrapStartedAt = now,
+        bootstrapHitchGraceUsedMs = 0,
+        bootstrapStageLogs = {},
         -- The initial placement above already includes a server-side readback. Start periodic
         -- verification two seconds later, so the third scheduled verification rotates at 6s.
         bootstrapIsolationReassertAt = now + WailsSessionSecurityPrivate.BOOTSTRAP_ISOLATION_REASSERT_MS,
@@ -6351,6 +6541,24 @@ local function newTransportWatchState(src)
         state.isolationFailed = true
         state.banning = true
         DropPlayer(src, '[WailsAC]\nClient protection isolation failed.\nPlease reconnect.')
+    else
+        WailsSessionSecurityPrivate.logBootstrapStage(
+            src,
+            state,
+            'isolated',
+            ('bucket=%d spawned=%s'):format(
+                tonumber(state.spawnIsolation.soloBucket) or -1,
+                tostring(state.spawned)
+            )
+        )
+        if state.spawned then
+            WailsSessionSecurityPrivate.logBootstrapStage(
+                src,
+                state,
+                'spawn_observed',
+                'source=existing-ped'
+            )
+        end
     end
 
     return state
@@ -6401,6 +6609,7 @@ end
 --- start and the player leaves the pre-spawn solo bucket.
 local function markSpawnedIfMoved(src, state, now)
     if state.spawned then return end
+    local spawnReason = nil
 
     if not WailsSessionSecurityPrivate.timerReached(now, state.spawnDeadline) then
         local ped = GetPlayerPed(src)
@@ -6419,12 +6628,14 @@ local function markSpawnedIfMoved(src, state, now)
                     local turned = headingDelta(heading, state.spawnBaselineHeading) >= TRANSPORT_SPAWN_HEADING_THRESHOLD_DEG
                     if movedSq >= TRANSPORT_SPAWN_MOVE_THRESHOLD_SQ or turned then
                         state.spawned = true
+                        spawnReason = 'movement'
                     end
                 end
             end
         end
     else
         state.spawned = true -- hard fallback: never wait for a sign of life forever
+        spawnReason = 'deadline'
     end
 
     if not state.spawned then return end
@@ -6433,6 +6644,12 @@ local function markSpawnedIfMoved(src, state, now)
     state.heartbeatDeadline = now + HEARTBEAT_FIRST_MISS_GRACE_MS
     state.spawnBaselinePos = nil
     state.spawnBaselineHeading = nil
+    WailsSessionSecurityPrivate.logBootstrapStage(
+        src,
+        state,
+        'spawn_observed',
+        'source=' .. tostring(spawnReason or 'existing-ped')
+    )
 
     -- Isolation is deliberately NOT released here. Ped movement only proves the transport/game-loop
     -- side is alive - it says nothing about whether this player's Lua heartbeat thread has actually
@@ -6596,6 +6813,9 @@ local function sendClientInit(src, rotateToken)
             state.ready = false
             state.initDeadline = now + TRANSPORT_INIT_TIMEOUT_MS
             state.heartbeatDeadline = now + HEARTBEAT_FIRST_MISS_GRACE_MS
+            state.bootstrapStartedAt = now
+            state.bootstrapHitchGraceUsedMs = 0
+            state.bootstrapStageLogs = {}
             if not state.spawnIsolation then
                 state.spawnIsolation = placePlayerInSoloSession(src, SPAWN_SOLO_BUCKET_BASE, 'bootstrap', 100)
                 if not state.spawnIsolation.active then
@@ -6604,6 +6824,23 @@ local function sendClientInit(src, rotateToken)
                     DropPlayer(src, '[WailsAC]\nClient protection isolation failed.\nPlease reconnect.')
                     return
                 end
+            end
+            WailsSessionSecurityPrivate.logBootstrapStage(
+                src,
+                state,
+                'isolated',
+                ('bucket=%d spawned=%s rotated=true'):format(
+                    tonumber(state.spawnIsolation.soloBucket) or -1,
+                    tostring(state.spawned)
+                )
+            )
+            if state.spawned then
+                WailsSessionSecurityPrivate.logBootstrapStage(
+                    src,
+                    state,
+                    'spawn_observed',
+                    'source=existing-ped'
+                )
             end
         end
         if state.banning then return end
@@ -7329,8 +7566,8 @@ local function requestBanEvidence(src, banRecord, captureId)
     -- capture (begin/chunk/finalize all key off this same entry), silently black-holing the
     -- rest of the upload. Reviewed 2026-07-17: 12000ms was shorter than the 15000ms finalize
     -- timeout it was supposed to bound.
-    -- Worst-case allowed capture: 2s post-roll + 512 serial 2KiB chunks with the browser's
-    -- 20ms pacing + a 15s finalize await. Keep enough scheduler/network margin so an upload that
+    -- Worst-case allowed capture: 2s post-roll + 64 serial 16KiB latent chunks with a durable ACK
+    -- after each transfer + a 15s finalize await. Keep enough scheduler/network margin so one that
     -- satisfies every individual limit is not discarded by this outer deadline.
     SetTimeout(45000, function()
         local stillPending = pendingEvidenceCaptures[src] == capture
@@ -7528,21 +7765,26 @@ local function reportAndBanPlayer(src, detectionType, reason, dropIfOffline, onD
         and banRecord.evidenceUrl == nil
         and banRecord.evidenceCaptureId == nil
     then
-        local captureTimer = GetGameTimer() % 4294967296
-        local captureIdOk, captureId = pcall(function()
-            return ingress():wailsCreateEvidenceCaptureId(src, captureTimer)
-        end)
-        if not captureIdOk
-            or type(captureId) ~= 'string'
-            or #captureId > 96
-            or captureId:match('^%d+%-%d+%-%d+$') == nil
-        then
-            captureId = nil
-            logDev('failed to create a CSPRNG evidence capture id for ' .. tostring(src))
-        end
-        -- Evidence is optional. The already-durable basis ban proceeds without opening a client
-        -- upload window if the local secure-id primitive is unavailable.
-        if captureId ~= nil then
+        -- One bounded retry covers a transient latent-event replay/rate fault without allowing a
+        -- player to postpone enforcement indefinitely. Every attempt gets its own CSPRNG capture
+        -- id and durable spool reference; a partial first clip is deleted before the next window.
+        for attempt = 1, WailsSessionSecurityPrivate.maxEvidenceCaptureAttempts do
+            local captureTimer = GetGameTimer() % 4294967296
+            local captureIdOk, captureId = pcall(function()
+                return ingress():wailsCreateEvidenceCaptureId(src, captureTimer)
+            end)
+            if not captureIdOk
+                or type(captureId) ~= 'string'
+                or #captureId > 96
+                or captureId:match('^%d+%-%d+%-%d+$') == nil
+            then
+                captureId = nil
+                logDev('failed to create a CSPRNG evidence capture id for ' .. tostring(src))
+            end
+            -- Evidence is optional. The already-durable basis ban proceeds without opening a
+            -- client upload window if the local secure-id primitive is unavailable.
+            if captureId == nil then break end
+
             banRecord.evidenceCaptureId = captureId
             if not OFFLINE_STATE.persistSpool(banRecord) then
                 banRecord.evidenceCaptureId = nil
@@ -7563,22 +7805,37 @@ local function reportAndBanPlayer(src, detectionType, reason, dropIfOffline, onD
                 releaseRecord()
                 return
             end
-            if not evidence
-                or evidence.cached ~= true
-                or evidence.captureId ~= captureId
+            if evidence
+                and evidence.cached == true
+                and evidence.captureId == captureId
             then
-                if not OFFLINE_STATE.clearEvidenceReference(
-                    banRecord,
-                    captureId,
-                    'client capture did not reach the local durable boundary'
-                ) then
-                    if markTerminal() then
-                        dropForDetection(banRecord.detectionType)
-                    end
-                    releaseRecord()
-                    return
-                end
+                break
             end
+
+            local retryable = type(evidence) == 'table' and evidence.retryable == true
+            if not OFFLINE_STATE.clearEvidenceReference(
+                banRecord,
+                captureId,
+                'client capture did not reach the local durable boundary'
+            ) then
+                if markTerminal() then
+                    dropForDetection(banRecord.detectionType)
+                end
+                releaseRecord()
+                return
+            end
+            if not retryable
+                or attempt >= WailsSessionSecurityPrivate.maxEvidenceCaptureAttempts
+                or not sameConnection()
+            then
+                break
+            end
+            logPlayerWarn(src, ('Retrying gameplay evidence capture for %s (attempt %d/%d).'):format(
+                tostring(src),
+                attempt + 1,
+                WailsSessionSecurityPrivate.maxEvidenceCaptureAttempts
+            ))
+            Wait(250)
         end
     end
 
@@ -7958,9 +8215,16 @@ end
 local function handleSecureTransportReady(src)
     local state = transportWatch[src]
     if not state or state.banning then return end
+    WailsSessionSecurityPrivate.noteBootstrapWatchdogTick(GetGameTimer())
     if not state.ready then
         state.ready = true
         state.initDeadline = 0
+        WailsSessionSecurityPrivate.logBootstrapStage(
+            src,
+            state,
+            'transport_ready',
+            ('hitch_grace_used_ms=%d'):format(tonumber(state.bootstrapHitchGraceUsedMs) or 0)
+        )
         logDev(('secure transport ready for %s'):format(GetPlayerName(src) or ('#' .. tostring(src))))
     end
     -- Always send the current snapshot after the encrypted carrier is ready. A Panel save can race
@@ -9094,6 +9358,7 @@ AddEventHandler('machmaldieseseinedingoderso', function(plaintext, tag)
         )
     end
 
+    WailsSessionSecurityPrivate.noteBootstrapWatchdogTick(acceptedAt)
     local schedulerGraceActive =
         WailsSessionSecurityPrivate.isHeartbeatSchedulerGraceActive(acceptedAt)
     if noteAcceptedHeartbeat(
@@ -9164,6 +9429,7 @@ AddEventHandler('machmaldieseseinedingoderso', function(plaintext, tag)
     if livenessState.clientReadyConfirmed and policyCurrent then
         local state = transportWatch[src]
         if state and state.spawnIsolation then
+            local releasedBucket = tonumber(state.spawnIsolation.soloBucket) or -1
             if not restorePlayerFromSoloSession(src, state.spawnIsolation) then
                 return WailsSessionSecurityPrivate.disconnectClientSession(
                     src,
@@ -9171,6 +9437,19 @@ AddEventHandler('machmaldieseseinedingoderso', function(plaintext, tag)
                 )
             end
             state.spawnIsolation = nil
+            WailsSessionSecurityPrivate.logBootstrapStage(
+                src,
+                state,
+                'bucket_released',
+                ('bucket=%d total_ms=%d hitch_grace_used_ms=%d'):format(
+                    releasedBucket,
+                    WailsSessionSecurityPrivate.timerElapsed(
+                        acceptedAt,
+                        tonumber(state.bootstrapStartedAt) or acceptedAt
+                    ),
+                    tonumber(state.bootstrapHitchGraceUsedMs) or 0
+                )
+            )
         end
     end
 
@@ -9271,6 +9550,17 @@ CreateThread(function()
     end
 end)
 
+WailsSessionSecurityPrivate.retryableEvidenceTransportFaults = {
+    -- Latent Cfx event reassembly can redeliver a completed frame around a connection hitch. The
+    -- replay window has already rejected it, so retrying the bounded capture accepts no duplicate
+    -- command and grants no additional authority.
+    replay = true,
+    -- These are delivery/backpressure observations rather than authenticated semantic faults. A
+    -- capture owns at most two attempts; repeating the condition still reaches the durable ban.
+    frame_rate_exceeded = true,
+    message_kind_rate_exceeded = true,
+}
+
 AddEventHandler('wails:transport:v2:violation', function(
     capability,
     src,
@@ -9298,6 +9588,23 @@ AddEventHandler('wails:transport:v2:violation', function(
         tostring(detail),
         tostring(authenticated == true)
     ))
+    local pendingCapture = pendingEvidenceCaptures[src]
+    if pendingCapture
+        and WailsSessionSecurityPrivate.retryableEvidenceTransportFaults[reason] == true
+        and type(WailsSessionSecurityPrivate.failEvidenceCapture) == 'function'
+        and WailsSessionSecurityPrivate.failEvidenceCapture(
+            src,
+            pendingCapture,
+            'retryable secure transport fault: ' .. tostring(reason),
+            true
+        )
+    then
+        logPlayerWarn(src, ('Evidence transport will retry after %s for %s.'):format(
+            WailsSessionSecurityPrivate.boundedPublicDiagnostic(reason, 64),
+            tostring(src)
+        ))
+        return
+    end
     -- Authentication proves only which session produced these bytes. It does not prove why a
     -- schema/type/size mismatch happened: mixed rollout artifacts and legitimate queue regressions
     -- produce the same observation. Every transport parser/rate/format fault therefore replaces
@@ -9316,6 +9623,7 @@ CreateThread(function()
     while true do
         Wait(TRANSPORT_LOOP_INTERVAL_MS)
         local now = GetGameTimer()
+        WailsSessionSecurityPrivate.noteBootstrapWatchdogTick(now)
 
         if not protectionGateOpen then
             -- An ingress outage is not evidence of a compromised client. Grant a fresh bootstrap
@@ -11645,14 +11953,18 @@ end)
 -- NUI -> client -> server evidence relay. Every phase must match a capture the server itself
 -- initiated for this exact source; a client can never upload arbitrary evidence for another
 -- player or attach a clip to a ban of its choosing.
-function WailsSessionSecurityPrivate.failEvidenceCapture(src, capture, reason)
+function WailsSessionSecurityPrivate.failEvidenceCapture(src, capture, reason, retryable)
     if pendingEvidenceCaptures[src] ~= capture then return false end
     pendingEvidenceCaptures[src] = nil
     pcall(function()
         ingress():wailsTransportSetEvidenceWindow(src, capture.captureId, false)
     end)
     logDev(('evidence capture aborted src=%s: %s'):format(tostring(src), tostring(reason)))
-    capture.promise:resolve(nil)
+    capture.promise:resolve({
+        cached = false,
+        retryable = retryable == true,
+        failureCode = WailsSessionSecurityPrivate.boundedPublicDiagnostic(reason, 160),
+    })
     return true
 end
 
@@ -11697,7 +12009,8 @@ local function handleSecureEvidenceUpload(src, data)
         WailsSessionSecurityPrivate.failEvidenceCapture(
             src,
             capture,
-            'authenticated client capture failure: ' .. failureCode
+            'authenticated client capture failure: ' .. failureCode,
+            failureCode == 'transport_failed'
         )
         return
     end
@@ -11774,17 +12087,17 @@ local function handleSecureEvidenceUpload(src, data)
             or data.chunkIndex < 0
             or data.chunkIndex ~= math.floor(data.chunkIndex)
             or data.chunkIndex ~= capture.nextChunk
-            or data.chunkIndex >= 16
+            or data.chunkIndex >= WailsSessionSecurityPrivate.maxEvidenceCaptureChunks
         then
             logDev('evidence upload REJECTED src=' .. tostring(src) .. ': chunk phase invalid chunkIndex ' .. tostring(data.chunkIndex))
             WailsSessionSecurityPrivate.failEvidenceCapture(src, capture, 'out-of-order or invalid chunk')
             return
         end
-        -- ui.js's 64KiB raw latent chunk base64-encodes to 87384 chars. 90000 leaves strict
+        -- ui.js's 16KiB raw latent chunk base64-encodes to 21848 chars. 24000 leaves strict
         -- encoding margin while the encrypted outer frame remains below the 192KiB transport cap.
         if type(data.chunkBase64) ~= 'string'
             or #data.chunkBase64 == 0
-            or #data.chunkBase64 > 90000
+            or #data.chunkBase64 > 24000
             or data.chunkBase64:match('^[A-Za-z0-9+/]+=?=?$') == nil
             or capture.base64Bytes + #data.chunkBase64
                 > WailsSessionSecurityPrivate.maxEvidenceCaptureBase64Bytes
@@ -11831,11 +12144,11 @@ local function handleSecureEvidenceUpload(src, data)
             end
         end
     elseif data.phase == 'finalize' then
-        -- 1MiB max clip / 64KiB latent chunks (see ui.js and ingress handlers) = 16 chunks.
+        -- 1MiB max clip / 16KiB latent chunks (see ui.js and ingress handlers) = 64 chunks.
         if capture.phase ~= 'streaming'
             or type(data.totalChunks) ~= 'number'
             or data.totalChunks < 0
-            or data.totalChunks > 16
+            or data.totalChunks > WailsSessionSecurityPrivate.maxEvidenceCaptureChunks
             or data.totalChunks ~= math.floor(data.totalChunks)
             or data.totalChunks ~= capture.nextChunk
         then
@@ -12018,7 +12331,9 @@ local function handleSecureLiveState(src, data)
         local previousIdentifierSignature = clientLiveState[src] and clientLiveState[src].identifierSignature or nil
         secureLiveStateCounters[src] = luaCounter
         clientLiveState[src] = state
-        noteAcceptedLiveState(src, GetGameTimer())
+        local acceptedAt = GetGameTimer()
+        WailsSessionSecurityPrivate.noteBootstrapWatchdogTick(acceptedAt)
+        noteAcceptedLiveState(src, acceptedAt)
         collectLiveStateDevLogs(src, data.devLogs)
         -- Player diagnostics share this already authenticated lane instead of opening another
         -- client-triggered event. The actual panel upload runs in a separate thread so ingress

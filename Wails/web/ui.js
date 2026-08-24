@@ -34,6 +34,7 @@
   let controlQueueDepth = 0;
   const sendQueues = { critical: [], normal: [], bulk: [] };
   let sendPumpRunning = false;
+  let transportClosing = false;
   let lastStatusAt = 0;
   let lastStatusSession = '';
 
@@ -318,6 +319,7 @@
   }
 
   async function sendEncrypted(data) {
+    if (transportClosing) throw new Error('transport_closing');
     const active = session;
     if (!active) throw new Error('not_initialized');
     if (!data
@@ -465,6 +467,10 @@
   }
 
   function enqueueSend(data) {
+    if (transportClosing) {
+      completeQueuedSend(data, false, 'transport_closing');
+      return;
+    }
     const priority = data && data.priority === 'critical'
       ? 'critical'
       : data && data.priority === 'bulk'
@@ -482,6 +488,19 @@
     sendQueues[priority].push(data);
     pumpSends();
   }
+
+  function stopQueuedTransportWork() {
+    if (transportClosing) return;
+    transportClosing = true;
+    for (const priority of ['critical', 'normal', 'bulk']) {
+      const queued = sendQueues[priority].splice(0, sendQueues[priority].length);
+      for (const data of queued) completeQueuedSend(data, false, 'transport_closing');
+    }
+    window.dispatchEvent(new CustomEvent('wails:secure-transport-stopped'));
+  }
+
+  window.addEventListener('pagehide', stopQueuedTransportWork, { once: true });
+  window.addEventListener('beforeunload', stopQueuedTransportWork, { once: true });
 
   async function pumpSends() {
     if (sendPumpRunning) return;
@@ -595,6 +614,7 @@
         evidenceLog('failed to start evidence recorder', error);
       });
     } else {
+      clearQueuedEvidenceCaptures();
       stopEvidenceRecorder();
       evidenceLog('gameplay proof disabled; recorder stopped and buffered evidence cleared');
     }
@@ -984,11 +1004,11 @@
   // again, then wrapped in {v,sid,e,q,l,i,c}), pushing the real wire frame back close to/over the
   // same ceiling the 2026-07-18 fix was tuned against - and no test here ever sends a real frame
   // over actual FXServer networking, so this regressed silently exactly like the first time.
-  // Evidence now uses Cfx's metered latent-event carrier instead of the normal reliable-event
-  // queue. A 64KiB raw chunk becomes ~117KiB after both base64/encryption envelopes, still below
-  // Secure Transport's 192KiB frame cap and small enough to keep one acknowledged transfer in
-  // flight without approaching the reliable-event overflow path at all.
-  const EVIDENCE_UPLOAD_CHUNK_BYTES = 64 * 1024;
+  // Evidence uses Cfx's metered latent-event carrier instead of the normal reliable-event queue.
+  // Keep each raw chunk at 16KiB: after both base64/encryption envelopes it remains small enough
+  // to finish promptly if FiveM starts tearing down the connection, while the durable ACK after
+  // every chunk still guarantees strict ordering and bounded memory.
+  const EVIDENCE_UPLOAD_CHUNK_BYTES = 16 * 1024;
   // Five seconds at 400kbps is roughly 250KB. One MiB leaves ample codec/container margin while
   // keeping the worst-case 2KB upload at 512 sequential, backpressured frames; the former 8MiB
   // ceiling implied 4096 frames and could not finish inside the server's 25s capture deadline.
@@ -1000,13 +1020,25 @@
   // transport/spool contract. Raw WebM chunks cannot be trimmed without corrupting the stream.
   const EVIDENCE_PREROLL_BYTE_BUDGET = 384 * 1024;
   const EVIDENCE_STREAM_POLL_MS = 25;
-  // Keep the proven-safe 2KiB wire frame, but replace the old blind 20ms delay after every frame
-  // with real FXServer disk-cache acknowledgements every small window.
+  // Replace blind per-frame delays with a real FXServer disk-cache acknowledgement after every
+  // latent transfer. At most one evidence packet is therefore active at a time.
   const EVIDENCE_ACK_WINDOW_CHUNKS = 1;
   const EVIDENCE_SERVER_ACK_TIMEOUT_MS = 10_000;
   const EVIDENCE_SEND_RECEIPT_TIMEOUT_MS = 10_000;
   const evidenceSendReceipts = new Map();
   const evidenceServerAckStates = new Map();
+
+  window.addEventListener('wails:secure-transport-stopped', () => {
+    for (const [receiptId, pending] of evidenceSendReceipts.entries()) {
+      evidenceSendReceipts.delete(receiptId);
+      clearTimeout(pending.timeoutId);
+      pending.reject(new Error('secure_transport_stopped'));
+    }
+    for (const captureId of Array.from(evidenceServerAckStates.keys())) {
+      clearEvidenceServerAckState(captureId);
+    }
+    clearQueuedEvidenceCaptures();
+  });
 
   window.addEventListener('wails:secure-transport-send-complete', (event) => {
     const detail = event && event.detail;
@@ -1143,6 +1175,12 @@
   let evidenceCaptureActive = false;
   let evidenceCaptureInFlight = null;
   let evidenceCaptureId = null;
+  const evidenceCaptureQueue = [];
+  const MAX_QUEUED_EVIDENCE_CAPTURES = 1;
+
+  function clearQueuedEvidenceCaptures() {
+    evidenceCaptureQueue.length = 0;
+  }
 
   function selectEvidenceMimeType() {
     const candidates = ['video/webm;codecs=vp8', 'video/webm'];
@@ -1644,16 +1682,11 @@
     }
   }
 
-  function captureEvidence(captureId) {
-    if (!gameplayProofEnabled) {
-      evidenceLog('capture skipped; gameplay proof disabled');
-      return Promise.resolve(false);
-    }
-    if (evidenceCaptureInFlight) {
-      if (captureId === evidenceCaptureId) return evidenceCaptureInFlight;
-      evidenceLog('capture rejected; another capture is already in flight', evidenceCaptureId);
-      return Promise.resolve(false);
-    }
+  function pumpEvidenceCaptureQueue() {
+    if (evidenceCaptureInFlight || !gameplayProofEnabled) return evidenceCaptureInFlight;
+    const captureId = evidenceCaptureQueue.shift();
+    if (!captureId) return null;
+
     evidenceCaptureId = captureId;
     const operation = uploadEvidence(captureId)
       .then(() => log('evidence capture transfer finished:', captureId))
@@ -1671,12 +1704,33 @@
       });
     evidenceCaptureInFlight = operation.finally(() => {
       clearEvidenceServerAckState(captureId);
-      if (evidenceCaptureInFlight) {
-        evidenceCaptureInFlight = null;
-        evidenceCaptureId = null;
-      }
+      evidenceCaptureInFlight = null;
+      evidenceCaptureId = null;
+      setTimeout(() => pumpEvidenceCaptureQueue(), 0);
     });
     return evidenceCaptureInFlight;
+  }
+
+  function captureEvidence(captureId) {
+    if (!gameplayProofEnabled) {
+      evidenceLog('capture skipped; gameplay proof disabled');
+      return Promise.resolve(false);
+    }
+    if (typeof captureId !== 'string' || !/^\d+-\d+-\d+$/.test(captureId)) {
+      evidenceLog('capture skipped; invalid capture id');
+      return Promise.resolve(false);
+    }
+    if (captureId === evidenceCaptureId) return evidenceCaptureInFlight || Promise.resolve(true);
+    if (evidenceCaptureQueue.includes(captureId)) return Promise.resolve(true);
+    if (evidenceCaptureQueue.length >= MAX_QUEUED_EVIDENCE_CAPTURES) {
+      evidenceLog('capture queue full; request rejected', captureId);
+      return Promise.resolve(false);
+    }
+    if (evidenceCaptureInFlight) {
+      evidenceLog('capture queued behind active retry boundary', captureId);
+    }
+    evidenceCaptureQueue.push(captureId);
+    return pumpEvidenceCaptureQueue() || Promise.resolve(true);
   }
 
   /** Tears down the canvas/hook/stream so a later ensureCapturing() call rebuilds them from

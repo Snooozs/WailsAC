@@ -9021,7 +9021,7 @@ secureControlHandlers.evidence_upload_ack = function(data)
         -- Zero acknowledges the locally durable begin phase. Positive values acknowledge the
         -- next chunk index, so ui.js never lets separate latent transfers overtake each other.
         or data.nextChunk < 0
-        or data.nextChunk > 16
+        or data.nextChunk > 64
     then
         return false, 'invalid_evidence_upload_ack'
     end

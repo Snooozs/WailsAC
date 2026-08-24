@@ -3828,6 +3828,21 @@ const transportProtocolFaultBlock = blockBetween(
 assert.match(transportProtocolFaultBlock, /WailsSessionSecurityPrivate\.disconnectClientSession/);
 assert.match(transportProtocolFaultBlock, /Secure client transport failed/);
 assert.doesNotMatch(transportProtocolFaultBlock, /reportAndBanPlayer|queueOfflineBan|banPlayer/);
+const evidenceTransportRetryBlock = blockBetween(
+  server,
+  "WailsSessionSecurityPrivate.retryableEvidenceTransportFaults = {",
+  "-- Every challenge and every real report uses the same opaque AES-GCM carrier lanes.",
+);
+assert.match(
+  evidenceTransportRetryBlock,
+  /retryableEvidenceTransportFaults = \{[\s\S]*replay = true[\s\S]*frame_rate_exceeded = true[\s\S]*message_kind_rate_exceeded = true/,
+  "only non-semantic latent delivery faults may enter the bounded evidence retry path",
+);
+assert.match(
+  evidenceTransportRetryBlock,
+  /local pendingCapture = pendingEvidenceCaptures\[src\][\s\S]*failEvidenceCapture\([\s\S]*true[\s\S]*return/,
+  "a retryable fault during evidence must close that capture without replacing the secure session",
+);
 const evidenceUploadHandler = blockBetween(
   server,
   "local function handleSecureEvidenceUpload(src, data)",
@@ -3862,19 +3877,22 @@ const evidenceMaxBytes = Number(evidenceMaxBytesMatch[1]) * 1024 * 1024;
 const evidenceMaxChunkCount = Math.ceil(evidenceMaxBytes / evidenceChunkBytes);
 const serverEvidenceBurst = Number(serverEvidenceBurstMatch[1]);
 const ingressEvidenceBurst = Number(ingressEvidenceBurstMatch[1]);
-assert.equal(evidenceChunkBytes, 64 * 1024);
+assert.equal(evidenceChunkBytes, 16 * 1024);
 assert.equal(evidenceMaxBytes, 1 * 1024 * 1024);
-assert.equal(evidenceMaxChunkCount, 16);
-assert.equal(serverEvidenceBurst, 20);
+assert.equal(evidenceMaxChunkCount, 64);
+assert.equal(serverEvidenceBurst, 72);
 // ingress-api retains the legacy evidenceStart/evidenceChunk protocol for older resources, whose
 // 2KiB chunks still need the historical 520-message socket budget. The current resource finalizes
-// locally and sends one evidenceUpload frame, so only its FXServer-side 16-chunk budget shrinks.
+// locally and sends one evidenceUpload frame, so only its FXServer-side 64-chunk budget differs.
 assert.equal(ingressEvidenceBurst, 520);
 assert.ok(
   serverEvidenceBurst >= evidenceMaxChunkCount + 2,
   "the evidence bucket must admit every max-size chunk plus begin/finalize",
 );
-assert.match(evidenceUploadHandler, /data\.totalChunks > 16/);
+assert.match(
+  evidenceUploadHandler,
+  /data\.totalChunks > WailsSessionSecurityPrivate\.maxEvidenceCaptureChunks/,
+);
 assert.match(
   evidenceClientFailureCodes,
   /clip_empty = true[\s\S]*clip_too_large = true[\s\S]*recorder_unavailable = true[\s\S]*transport_failed = true/,
@@ -3882,6 +3900,11 @@ assert.match(
 assert.match(
   evidenceUploadHandler,
   /if data\.phase == 'abort' then[\s\S]*clientEvidenceFailureCodes\[data\.failureCode\][\s\S]*failEvidenceCapture/,
+);
+assert.match(
+  evidenceUploadHandler,
+  /'authenticated client capture failure: ' \.\. failureCode,[\s\S]*failureCode == 'transport_failed'/,
+  "only an authenticated transport failure reported by the active capture may request a retry",
 );
 assert.ok(
   evidenceUploadHandler.indexOf("if data.phase == 'abort' then")
@@ -4013,7 +4036,8 @@ assert.match(nodeTransport, /const nodeFs = require\('node:fs'\)/);
 assert.match(nodeTransport, /const nodePath = require\('node:path'\)/);
 assert.match(nodeTransport, /const MAX_ACTIVE_EVIDENCE_CAPTURES = 4/);
 assert.match(nodeTransport, /const MAX_EVIDENCE_CAPTURE_BYTES = 1 \* 1024 \* 1024/);
-assert.match(nodeTransport, /const MAX_EVIDENCE_CHUNK_BYTES = 64 \* 1024/);
+assert.match(nodeTransport, /const MAX_EVIDENCE_CHUNK_BYTES = 16 \* 1024/);
+assert.match(nodeTransport, /const MAX_EVIDENCE_CAPTURE_CHUNKS = 64/);
 assert.match(nodeTransport, /const MAX_EVIDENCE_SPOOL_ENTRIES = 205/);
 assert.match(nodeTransport, /const MAX_EVIDENCE_SPOOL_BYTES = 256 \* 1024 \* 1024/);
 assert.match(nodeTransport, /const EVIDENCE_INCOMPLETE_TTL_MS = 15 \* 60 \* 1000/);
@@ -4113,8 +4137,8 @@ function createLocalEvidenceRuntime(resourcePath, options = {}) {
       const global = { GetResourcePath: () => resourcePath };
       const MAX_ACTIVE_EVIDENCE_CAPTURES = 4;
       const MAX_EVIDENCE_CAPTURE_BYTES = 1 * 1024 * 1024;
-      const MAX_EVIDENCE_CHUNK_BYTES = 64 * 1024;
-      const MAX_EVIDENCE_CAPTURE_CHUNKS = 16;
+      const MAX_EVIDENCE_CHUNK_BYTES = 16 * 1024;
+      const MAX_EVIDENCE_CAPTURE_CHUNKS = 64;
       const MAX_EVIDENCE_CAPTURE_AGE_MS = 90_000;
       const MAX_EVIDENCE_SPOOL_ENTRIES = maxEntries;
       const MAX_EVIDENCE_SPOOL_BYTES = maxBytes;
@@ -4207,10 +4231,10 @@ try {
     runtime.evidenceChunk({
       captureId,
       chunkIndex: 0,
-      chunkBase64: Buffer.alloc((64 * 1024) + 1, 0x41).toString("base64"),
+      chunkBase64: Buffer.alloc((16 * 1024) + 1, 0x41).toString("base64"),
     }),
     false,
-    "decoded chunks above 64 KiB must be rejected",
+    "decoded chunks above 16 KiB must be rejected",
   );
   const clip = Buffer.from("offline-evidence-replay-vector", "utf8");
   assert.equal(runtime.evidenceChunk({
@@ -4313,12 +4337,22 @@ try {
     legacyRuntime.evidenceStart({ ...startPayload, captureId: legacyId, playerId: 14 }),
     true,
   );
-  assert.equal(legacyRuntime.evidenceChunk({
+  const legacyChunkSize = 16 * 1024;
+  const legacyTotalChunks = Math.ceil(legacyClip.length / legacyChunkSize);
+  for (let chunkIndex = 0; chunkIndex < legacyTotalChunks; chunkIndex += 1) {
+    const chunkStart = chunkIndex * legacyChunkSize;
+    assert.equal(legacyRuntime.evidenceChunk({
+      captureId: legacyId,
+      chunkIndex,
+      chunkBase64: legacyClip
+        .subarray(chunkStart, Math.min(chunkStart + legacyChunkSize, legacyClip.length))
+        .toString("base64"),
+    }), true);
+  }
+  await legacyRuntime.evidenceFinalize({
     captureId: legacyId,
-    chunkIndex: 0,
-    chunkBase64: legacyClip.toString("base64"),
-  }), true);
-  await legacyRuntime.evidenceFinalize({ captureId: legacyId, totalChunks: 1 });
+    totalChunks: legacyTotalChunks,
+  });
   legacyRuntime.useLegacyUpload();
   const legacyResult = await legacyRuntime.uploadCachedEvidence(legacyId);
   assert.equal(
@@ -4737,6 +4771,11 @@ assert.match(
   banPipeline,
   /if operation\.superseded then[\s\S]*releaseRecord\(\)[\s\S]*return[\s\S]*OFFLINE_STATE\.resolveCachedEvidence\(banRecord\)[\s\S]*local result = callIngress\(/,
   "normal ban persistence must remain synchronous after evidence and depend on supersession, not on the player's continued connection",
+);
+assert.match(
+  banPipeline,
+  /for attempt = 1, WailsSessionSecurityPrivate\.maxEvidenceCaptureAttempts do[\s\S]*local retryable = type\(evidence\) == 'table' and evidence\.retryable == true[\s\S]*attempt >= WailsSessionSecurityPrivate\.maxEvidenceCaptureAttempts[\s\S]*not sameConnection\(\)/,
+  "gameplay evidence may retry once, but a client can never keep its durable ban pending indefinitely",
 );
 assert.doesNotMatch(
   banPipeline,
@@ -7097,7 +7136,10 @@ const noteAcceptedHeartbeatBlock = blockBetween(
   "WailsSessionSecurityPrivate.noteLiveStateCounterLead = function(",
 );
 assert.match(noteAcceptedHeartbeatBlock, /state\.heartbeatTotal = state\.heartbeatTotal \+ 1/);
-assert.match(noteAcceptedHeartbeatBlock, /if clientReadyWitness then\s*\n\s*state\.clientReadyConfirmed = true/);
+assert.match(
+  noteAcceptedHeartbeatBlock,
+  /if clientReadyWitness then[\s\S]*state\.clientReadyConfirmed = true/,
+);
 assert.match(
   noteAcceptedHeartbeatBlock,
   /if state\.heartbeatTotal >= REQUIRED_HEARTBEAT_SUCCESSES\s*\n\s*and state\.liveStateEstablished\s*\n\s*and securityPulsesReady\s*\n\s*and policyCurrent\s*\n\s*and not state\.clientReadyConfirmed/,
@@ -7302,6 +7344,9 @@ assert.match(
   /bootstrapIsolationReassertAt = now \+ WailsSessionSecurityPrivate\.BOOTSTRAP_ISOLATION_REASSERT_MS/,
 );
 assert.match(newTransportWatchStateBlock, /bootstrapIsolationChecks = 0/);
+assert.match(newTransportWatchStateBlock, /bootstrapHitchGraceUsedMs = 0/);
+assert.match(newTransportWatchStateBlock, /bootstrapStageLogs = \{\}/);
+assert.match(newTransportWatchStateBlock, /logBootstrapStage\([\s\S]*'isolated'/);
 assert.match(newTransportWatchStateBlock, /if not state\.spawnIsolation or not state\.spawnIsolation\.active then/);
 assert.match(newTransportWatchStateBlock, /Client protection isolation failed/);
 const bootstrapIsolationReassertBlock = blockBetween(
@@ -7359,6 +7404,7 @@ const readyIsolationReleaseBlock = blockBetween(
   `end)${serverLineEnding}end`,
 );
 assert.match(readyIsolationReleaseBlock, /restorePlayerFromSoloSession\(src, state\.spawnIsolation\)/);
+assert.match(readyIsolationReleaseBlock, /logBootstrapStage\([\s\S]*'bucket_released'/);
 assert.ok(
   heartbeatEventHandler.indexOf("if tamperCount > 0 then")
     < heartbeatEventHandler.indexOf("if livenessState.clientReadyConfirmed and policyCurrent then"),
@@ -7396,6 +7442,23 @@ assert.match(
   /Please reconnect\.'\)\s*\n\s*end\s*\n\s*\n\s*-- Deliberately NOT nested under "not state\.ready"/,
   "the heartbeatDeadline kick must be a sibling of the initDeadline check (closed with its own 'end' first), not nested inside it",
 );
+const bootstrapWatchdogLoop = blockBetween(
+  server,
+  "-- Every challenge and every real report uses the same opaque AES-GCM carrier lanes.",
+  "-- Browser-side WebCrypto initialization failures",
+);
+assert.ok(
+  bootstrapWatchdogLoop.indexOf("WailsSessionSecurityPrivate.noteBootstrapWatchdogTick(now)")
+    < bootstrapWatchdogLoop.indexOf("timerReached(now, state.initDeadline)"),
+  "the watchdog must account for its own scheduler delay before evaluating bootstrap deadlines",
+);
+assert.match(server, /bootstrapSchedulerHitchThresholdMs = 1000/);
+assert.match(server, /bootstrapHitchGraceBudgetMs = 180000/);
+assert.match(
+  server,
+  /applyBootstrapHitchGrace = function\(now, elapsed\)[\s\S]*state\.spawnDeadline[\s\S]*state\.initDeadline[\s\S]*state\.heartbeatDeadline[\s\S]*installedEventCompatibilityUntil/,
+  "a bounded hitch allowance must cover every still-isolated bootstrap deadline and compatibility lane",
+);
 
 // A total heartbeat loss and selective one-lane suppression are both reconnect-only. Early
 // isolation remains, while reconnect enforcement requires a sustained multi-pass confirmation.
@@ -7422,8 +7485,13 @@ assert.match(server, /heartbeatMonitorHitchThresholdMs = 3500/);
 assert.match(server, /heartbeatMonitorHitchGraceMs = 8000/);
 assert.match(
   server,
-  /noteHeartbeatMonitorTick = function\(now\)[\s\S]*elapsed > WailsSessionSecurityPrivate\.heartbeatMonitorHitchThresholdMs[\s\S]*heartbeatSchedulerGraceUntil[\s\S]*for src in pairs\(heartbeatMissPending\)[\s\S]*heartbeatMissPending\[src\] = nil/,
+  /noteHeartbeatMonitorTick = function\(now\)[\s\S]*elapsed > WailsSessionSecurityPrivate\.heartbeatMonitorHitchThresholdMs[\s\S]*openHeartbeatSchedulerGrace\(now\)/,
   "a delayed FXServer watchdog interval must open bounded grace and discard accumulated misses",
+);
+assert.match(
+  server,
+  /openHeartbeatSchedulerGrace = function\(now\)[\s\S]*for src in pairs\(heartbeatMissPending\)[\s\S]*heartbeatMissPending\[src\] = nil[\s\S]*for _, state in pairs\(crossChannelLiveness\)[\s\S]*resetCrossChannelDesyncConfirmations\(state\)/,
+  "scheduler grace must clear every accumulated cross-channel suspicion, not only heartbeat misses",
 );
 assert.match(
   heartbeatMissLoop,
@@ -7621,7 +7689,10 @@ assert.match(secureLiveStateHandler, /local luaCounter = type\(data\) == 'table'
 assert.match(secureLiveStateHandler, /luaCounter <= lastLuaCounter/);
 assert.match(secureLiveStateHandler, /secureLiveStateCounters\[src\] = luaCounter/);
 assert.match(secureLiveStateHandler, /clientLiveState\[src\] = state/);
-assert.match(secureLiveStateHandler, /noteAcceptedLiveState\(src, GetGameTimer\(\)\)/);
+assert.match(
+  secureLiveStateHandler,
+  /local acceptedAt = GetGameTimer\(\)[\s\S]*noteBootstrapWatchdogTick\(acceptedAt\)[\s\S]*noteAcceptedLiveState\(src, acceptedAt\)/,
+);
 assert.match(server, /local CROSS_CHANNEL_REQUIRED_SUCCESSES = 4/);
 assert.match(server, /local CROSS_CHANNEL_LIVE_STATE_FRESHNESS_MS = 3500/);
 assert.match(server, /crossChannelCounterLeadConfirmations = 4/);
@@ -7681,6 +7752,14 @@ const heartbeatHitchVector = `
     return WailsSessionSecurityPrivate.timerDelta(now, deadline) >= 0
   end
   local heartbeatMissPending = {}
+  local crossChannelLiveness = {
+    [9] = {
+      liveStateSuccessesSinceHeartbeat = 3,
+      heartbeatSuccessesSinceLiveState = 3,
+      counterLeadConfirmations = 3,
+      counterLeadFirstAt = 100,
+    },
+  }
 
   ${heartbeatSchedulerHelpers}
   ${heartbeatCounterLeadHelper}
@@ -7691,6 +7770,10 @@ const heartbeatHitchVector = `
   grace, elapsed = WailsSessionSecurityPrivate.noteHeartbeatMonitorTick(7000)
   assert(grace == true and elapsed == 4000)
   assert(heartbeatMissPending[7] == nil)
+  assert(crossChannelLiveness[9].liveStateSuccessesSinceHeartbeat == 0)
+  assert(crossChannelLiveness[9].heartbeatSuccessesSinceLiveState == 0)
+  assert(crossChannelLiveness[9].counterLeadConfirmations == 0)
+  assert(crossChannelLiveness[9].counterLeadFirstAt == 0)
   assert(WailsSessionSecurityPrivate.isHeartbeatSchedulerGraceActive(14000) == true)
   assert(WailsSessionSecurityPrivate.isHeartbeatSchedulerGraceActive(15000) == false)
 
@@ -7718,6 +7801,113 @@ assert.equal(
   heartbeatHitchStatus,
   lua.LUA_OK,
   `heartbeat hitch/counter confirmation regression failed: ${heartbeatHitchError}`,
+);
+
+const bootstrapHitchHelpers = blockBetween(
+  server,
+  "WailsSessionSecurityPrivate.extendBootstrapDeadline = function",
+  "local function sendSecureControl",
+);
+const bootstrapHitchVm = lauxlib.luaL_newstate();
+lualib.luaL_openlibs(bootstrapHitchVm);
+const bootstrapHitchVector = `
+  local WailsSessionSecurityPrivate = {
+    timerModulus = 4294967296,
+    timerHalfRange = 2147483648,
+    heartbeatMonitorHitchGraceMs = 8000,
+    heartbeatSchedulerGraceUntil = 0,
+    bootstrapWatchdogIntervalMs = 100,
+    bootstrapSchedulerHitchThresholdMs = 1000,
+    bootstrapHitchGraceBudgetMs = 180000,
+    bootstrapWatchdogLastCheckAt = 1000,
+    BOOTSTRAP_ISOLATION_REASSERT_MS = 2000,
+    connectionEpochs = { [7] = 1 },
+  }
+  function WailsSessionSecurityPrivate.timerDelta(later, earlier)
+    local delta = ((later % WailsSessionSecurityPrivate.timerModulus)
+      - (earlier % WailsSessionSecurityPrivate.timerModulus))
+      % WailsSessionSecurityPrivate.timerModulus
+    if delta >= WailsSessionSecurityPrivate.timerHalfRange then
+      delta = delta - WailsSessionSecurityPrivate.timerModulus
+    end
+    return delta
+  end
+  function WailsSessionSecurityPrivate.timerElapsed(later, earlier)
+    local delta = WailsSessionSecurityPrivate.timerDelta(later, earlier)
+    return delta >= 0 and delta or 0
+  end
+  function WailsSessionSecurityPrivate.isHeartbeatSchedulerGraceActive()
+    return false
+  end
+  function WailsSessionSecurityPrivate.openHeartbeatSchedulerGrace()
+    WailsSessionSecurityPrivate.graceOpened = true
+  end
+  function WailsSessionSecurityPrivate.logBootstrapStage(_, state, stage)
+    state.loggedStage = stage
+  end
+  function logDev() end
+
+  local transportWatch = {
+    [7] = {
+      connectionEpoch = 1,
+      banning = false,
+      spawned = false,
+      ready = false,
+      spawnDeadline = 30000,
+      initDeadline = 60000,
+      heartbeatDeadline = 30000,
+      bootstrapIsolationReassertAt = 2000,
+      bootstrapHitchGraceUsedMs = 0,
+    },
+  }
+  local crossChannelLiveness = {
+    [7] = {
+      clientReadyConfirmed = false,
+      installedEventCompatibilityUntil = 120000,
+    },
+  }
+
+  ${bootstrapHitchHelpers}
+
+  assert(WailsSessionSecurityPrivate.extendBootstrapDeadline(4294967200, 200) == 104)
+  local grace, elapsed, affected, extended =
+    WailsSessionSecurityPrivate.noteBootstrapWatchdogTick(5100)
+  assert(grace == true and elapsed == 4100 and affected == 1 and extended == 4000)
+  assert(WailsSessionSecurityPrivate.graceOpened == true)
+  assert(transportWatch[7].spawnDeadline == 34000)
+  assert(transportWatch[7].initDeadline == 64000)
+  assert(transportWatch[7].heartbeatDeadline == 34000)
+  assert(transportWatch[7].bootstrapIsolationReassertAt == 7100)
+  assert(transportWatch[7].bootstrapHitchGraceUsedMs == 4000)
+  assert(transportWatch[7].loggedStage == 'server_hitch_grace')
+  assert(crossChannelLiveness[7].installedEventCompatibilityUntil == 124000)
+
+  crossChannelLiveness[7].clientReadyConfirmed = true
+  grace, elapsed, affected, extended = WailsSessionSecurityPrivate.noteBootstrapWatchdogTick(9200)
+  assert(grace == true and elapsed == 4100 and affected == 0 and extended == 0)
+  assert(transportWatch[7].heartbeatDeadline == 34000)
+
+  crossChannelLiveness[7].clientReadyConfirmed = false
+  transportWatch[7].bootstrapHitchGraceUsedMs = 179500
+  grace, elapsed, affected, extended = WailsSessionSecurityPrivate.noteBootstrapWatchdogTick(13300)
+  assert(grace == true and elapsed == 4100 and affected == 1 and extended == 500)
+  assert(transportWatch[7].spawnDeadline == 34500)
+  assert(transportWatch[7].initDeadline == 64500)
+  assert(transportWatch[7].heartbeatDeadline == 34500)
+  assert(transportWatch[7].bootstrapHitchGraceUsedMs == 180000)
+`;
+const bootstrapHitchStatus = lauxlib.luaL_dostring(
+  bootstrapHitchVm,
+  to_luastring(bootstrapHitchVector),
+);
+const bootstrapHitchError = bootstrapHitchStatus === lua.LUA_OK
+  ? ""
+  : to_jsstring(lua.lua_tostring(bootstrapHitchVm, -1));
+lua.lua_close(bootstrapHitchVm);
+assert.equal(
+  bootstrapHitchStatus,
+  lua.LUA_OK,
+  `bootstrap hitch deadline regression failed: ${bootstrapHitchError}`,
 );
 
 // Confirm-before-act: isolation begins on the first stale observation, but enforcement needs five
@@ -7811,8 +8001,17 @@ assert.match(nui, /function createEvidenceRecorderInstance\(stream\) \{\s*\n\s*i
 assert.match(nui, /function stopEvidenceRecorder\(\)/);
 assert.match(nui, /evidenceSegmentChunks = \[\]/);
 assert.match(nui, /if \(!gameplayProofEnabled\) throw new Error\('gameplay_proof_disabled'\)/);
+assert.match(nui, /const MAX_QUEUED_EVIDENCE_CAPTURES = 1/);
 assert.match(nui, /if \(captureId === evidenceCaptureId\) return evidenceCaptureInFlight/);
-assert.match(nui, /capture rejected; another capture is already in flight/);
+assert.match(nui, /capture queued behind active retry boundary/);
+assert.match(nui, /setTimeout\(\(\) => pumpEvidenceCaptureQueue\(\), 0\)/);
+assert.match(nui, /window\.addEventListener\('pagehide', stopQueuedTransportWork/);
+assert.match(nui, /window\.dispatchEvent\(new CustomEvent\('wails:secure-transport-stopped'\)\)/);
+assert.match(
+  nui,
+  /wails:secure-transport-stopped[\s\S]*pending\.reject\(new Error\('secure_transport_stopped'\)\)[\s\S]*clearQueuedEvidenceCaptures\(\)/,
+  "disconnect teardown must reject pending evidence receipts and queued retry captures",
+);
 assert.match(
   nui,
   /if \(videoBytes \+ incoming\.byteLength > EVIDENCE_MAX_UPLOAD_BYTES\) \{[\s\S]*evidence byte ceiling reached; finalizing valid prefix[\s\S]*return false/,
@@ -7886,6 +8085,27 @@ assert.match(bansPage, /\$\{ban\.evidenceUrl\}\/screenshot\.webp/);
 // has already been cleared - only the initial not-yet-ready -> ready transition does that.
 const readyHandler = blockBetween(server, "local function handleSecureTransportReady", "-- Client liveness heartbeat (user-authored");
 assert.match(readyHandler, /if not state\.ready then[\s\S]*state\.initDeadline = 0/);
+assert.match(readyHandler, /noteBootstrapWatchdogTick\(GetGameTimer\(\)\)/);
+assert.match(readyHandler, /logBootstrapStage\([\s\S]*'transport_ready'/);
+assert.doesNotMatch(server, /sanitizeLogText/);
+assert.match(
+  server,
+  /logProtectionChannelDesync = function[\s\S]*boundedPublicDiagnostic\(code, 64\)[\s\S]*boundedPublicDiagnostic\(details or '', 180\)/,
+  "the desync logger must use the existing bounded diagnostic helper and never call an undefined sanitizer",
+);
+for (const stage of [
+  "isolated",
+  "spawn_observed",
+  "transport_ready",
+  "first_heartbeat",
+  "first_live_state",
+  "live_state_established",
+  "ready_issued",
+  "ready_confirmed",
+  "bucket_released",
+]) {
+  assert.ok(server.includes(`'${stage}'`), `missing one-shot bootstrap diagnostic stage: ${stage}`);
+}
 
 const initFailureHandler = blockBetween(
   server,
