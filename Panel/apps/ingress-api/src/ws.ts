@@ -120,7 +120,7 @@ const MSG_RATE_BURST = 300; // messages
 const MSG_RATE_WINDOW_MS = 10000; // per 10s window → 30/s sustained
 
 // Evidence chunk uploads get their OWN, separate, more generous budget — a max-size capture
-// (1 MiB / 2 KiB chunks, see Wails/web/ui.js's EVIDENCE_UPLOAD_CHUNK_BYTES) is 512 evidenceChunk
+// (4 MiB / 16 KiB chunks, see Wails/web/ui.js's EVIDENCE_UPLOAD_CHUNK_BYTES) is 256 evidenceChunk
 // messages sent back-to-back, which would blow through the shared MSG_RATE_BURST above (and,
 // while it lasted, starve heartbeat/playerState/ban traffic sharing the same socket). Reviewed
 // 2026-07-17: this was previously counted against the shared bucket, silently corrupting captures
@@ -140,7 +140,7 @@ const MAX_PENDING_ROUTINE_BYTES = 2 * 1024 * 1024;
 const MAX_PENDING_EVIDENCE_MESSAGES = 520;
 // Four server-side captures may finish close together. Retain at most four maximum-size one-shot
 // frames while the per-socket queue serializes their disk writes.
-const MAX_PENDING_EVIDENCE_BYTES = 8 * 1024 * 1024;
+const MAX_PENDING_EVIDENCE_BYTES = 24 * 1024 * 1024;
 const EVIDENCE_MESSAGE_TYPES = new Set([
   "evidenceStart",
   "evidenceChunk",

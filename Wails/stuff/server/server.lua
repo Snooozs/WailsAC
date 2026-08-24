@@ -323,10 +323,12 @@ local WailsSessionSecurityPrivate = {
         MumbleSetAudioOutputDistance = { detection = 'AntiVoiceExploits', group = 'voice-range', mode = 'voice-range' },
     },
     maxConcurrentEvidenceCaptures = 4,
-    maxEvidenceCaptureAttempts = 2,
-    maxEvidenceCaptureChunks = 64,
-    -- Per-chunk base64 padding makes the sum slightly larger than base64(1MiB).
-    maxEvidenceCaptureBase64Bytes = 1400000,
+    -- A detection gets one exact five-second capture. Retrying would keep the player isolated after
+    -- that confirmed window instead of enforcing immediately when the first upload fails.
+    maxEvidenceCaptureAttempts = 1,
+    maxEvidenceCaptureChunks = 256,
+    -- Per-chunk base64 padding makes the sum slightly larger than base64(4MiB).
+    maxEvidenceCaptureBase64Bytes = 5600000,
     evidenceAckWindowChunks = 1,
     webrtcClientSessions = {},
     webrtcMaxActiveStreams = 4,
@@ -2486,11 +2488,11 @@ local RATE_LIMITS = {
     -- the normal timeout remains the fail-closed authority. Limit only their diagnostic writes in
     -- a separate bucket; stale junk must never consume a valid session's heartbeat allowance.
     heartbeatMalformedLog = { burst = 2, window = 10000 },
-    -- A max-size capture is 64 16KiB latent chunks (see Wails/web/ui.js) plus begin+finalize. Keep this
-    -- dedicated ceiling in lockstep with ingress-api so the accepted 1MiB contract cannot be cut
+    -- A max-size capture is 256 16KiB latent chunks (see Wails/web/ui.js) plus begin+finalize. Keep this
+    -- dedicated ceiling in lockstep with ingress-api so the accepted 4MiB contract cannot be cut
     -- in half by a lower pre-handler rate bucket. The browser waits for a durable server ACK after
     -- every chunk, so this larger ceiling does not create an unbounded client flood.
-    evidence = { burst = 72, window = 10000 },
+    evidence = { burst = 264, window = 10000 },
     init = { burst = 2, window = 10000 }, -- resource-restart recovery only; never a bulk endpoint
 }
 local rateBuckets = {} -- [class] = { [src] = { tokens, lastRefillAt } }
@@ -7585,10 +7587,10 @@ local function requestBanEvidence(src, banRecord, captureId)
     -- capture (begin/chunk/finalize all key off this same entry), silently black-holing the
     -- rest of the upload. Reviewed 2026-07-17: 12000ms was shorter than the 15000ms finalize
     -- timeout it was supposed to bound.
-    -- Worst-case allowed capture: 2s post-roll + 64 serial 16KiB latent chunks with a durable ACK
+    -- Worst-case allowed capture: 5s recording + 256 serial 16KiB latent chunks with a durable ACK
     -- after each transfer + a 15s finalize await. Keep enough scheduler/network margin so one that
     -- satisfies every individual limit is not discarded by this outer deadline.
-    SetTimeout(45000, function()
+    SetTimeout(75000, function()
         local stillPending = pendingEvidenceCaptures[src] == capture
         pcall(function()
             ingress():wailsTransportSetEvidenceWindow(src, capture.captureId, false)
@@ -12163,7 +12165,7 @@ local function handleSecureEvidenceUpload(src, data)
             end
         end
     elseif data.phase == 'finalize' then
-        -- 1MiB max clip / 16KiB latent chunks (see ui.js and ingress handlers) = 64 chunks.
+        -- 4MiB max clip / 16KiB latent chunks (see ui.js and ingress handlers) = 256 chunks.
         if capture.phase ~= 'streaming'
             or type(data.totalChunks) ~= 'number'
             or data.totalChunks < 0
@@ -12213,7 +12215,7 @@ local function handleSecureEvidenceUpload(src, data)
             and type(videoBytes) == 'number'
             and videoBytes == math.floor(videoBytes)
             and videoBytes >= 1
-            and videoBytes <= (1024 * 1024)
+            and videoBytes <= (4 * 1024 * 1024)
             and type(evidenceHash) == 'string'
             and #evidenceHash == 64
             and evidenceHash:match('^[a-f0-9]+$') ~= nil

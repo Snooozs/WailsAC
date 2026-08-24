@@ -1252,14 +1252,14 @@ export async function handleHeartbeatWebrtcProbeRequest(license: License, payloa
 
 const EVIDENCE_STORAGE_DIR = path.resolve(process.env.EVIDENCE_STORAGE_DIR ?? path.join(process.cwd(), "data", "evidence"));
 const EVIDENCE_PANEL_API_URL = (process.env.PANEL_API_URL ?? "http://localhost:3001").replace(/\/$/, "");
-const EVIDENCE_MAX_BYTES = 1024 * 1024;
+const EVIDENCE_MAX_BYTES = 4 * 1024 * 1024;
 const EVIDENCE_MAX_BASE64_CHARS = Math.ceil(EVIDENCE_MAX_BYTES / 3) * 4;
 const EVIDENCE_CAPTURE_ID = EVIDENCE_CAPTURE_ID_REGEX;
 const EVIDENCE_BASE64 = /^[A-Za-z0-9+/]*={0,2}$/;
 const EVIDENCE_SHA256 = /^[a-f0-9]{64}$/;
 const EVIDENCE_STARTED_AT = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
 const EVIDENCE_FILES = new Set<string>(EVIDENCE_FILE_NAMES);
-// A single ban wave must not spawn an unbounded number of concurrent 1 MiB captures for one
+// A single ban wave must not spawn an unbounded number of concurrent 4 MiB captures for one
 // license. This cap bounds aggregate disk/memory pressure while still allowing a short burst.
 const EVIDENCE_MAX_CONCURRENT_PER_LICENSE = 10;
 const execFileAsync = promisify(execFile);
@@ -1491,7 +1491,7 @@ function isInvalidEvidenceMediaError(error: unknown): boolean {
 
 async function extractFirstFrameScreenshot(clipPath: string, screenshotPath: string): Promise<void> {
   try {
-    await execFileAsync("ffmpeg", ["-y", "-i", clipPath, "-frames:v", "1", "-q:v", "80", screenshotPath], {
+    await execFileAsync("ffmpeg", ["-y", "-i", clipPath, "-frames:v", "1", "-q:v", "95", screenshotPath], {
       timeout: 10_000,
     });
   } catch (error) {

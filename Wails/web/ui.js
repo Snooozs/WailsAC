@@ -786,13 +786,12 @@
   // concurrent viewer (one game, potentially many spectators).
   // =========================================================================
 
-  // The no-viewer baseline exists only to feed the evidence ring buffer. Keep it moderately sized
-  // so evidence has real 480p/12fps source frames without paying the 1080p spectator cost while no
-  // one is watching. A real multistream viewer still receives the requested 1080p/30fps source
-  // until the last viewer disconnects.
-  const NORMAL_CAPTURE_WIDTH = 854;
-  const NORMAL_CAPTURE_HEIGHT = 480;
-  const NORMAL_CAPTURE_FPS = 12;
+  // The no-viewer baseline exists only to keep the evidence source warm. A detection resets its
+  // recorder and captures a fresh, exact five-second 720p/40fps segment. A real multistream viewer
+  // still receives the requested 1080p/30fps source until the last viewer disconnects.
+  const NORMAL_CAPTURE_WIDTH = 1280;
+  const NORMAL_CAPTURE_HEIGHT = 720;
+  const NORMAL_CAPTURE_FPS = 40;
   const BOOSTED_CAPTURE_WIDTH = 1920;
   const BOOSTED_CAPTURE_HEIGHT = 1080;
   const BOOSTED_CAPTURE_FPS = 30;
@@ -1018,16 +1017,15 @@
   // =========================================================================
 
   const EVIDENCE_BUFFER_MS = 3_000;
-  const EVIDENCE_POST_ROLL_MS = 2_000;
+  const EVIDENCE_CAPTURE_DURATION_MS = 5_000;
   const EVIDENCE_SLICE_MS = 500;
-  // Evidence has its own downscaled track. FiveM CEF produced ~4.4Mbps from the shared 720p/1080p
-  // spectator stream even with a requested bounded bitrate, making a fresh two-second clip exceed the
-  // complete 1MiB spool contract. Downscaling before MediaRecorder bounds both encoder work and
-  // output size without degrading the staff-facing live stream.
-  const EVIDENCE_CAPTURE_WIDTH = 854;
-  const EVIDENCE_CAPTURE_HEIGHT = 480;
-  const EVIDENCE_CAPTURE_FPS = 12;
-  const EVIDENCE_VIDEO_BITS_PER_SECOND = 600_000;
+  // Evidence has its own 720p track so a spectator quality transition cannot change a ban clip in
+  // progress. The bitrate remains bounded, while the four-MiB hard ceiling accommodates FiveM
+  // CEF's known tendency to overshoot MediaRecorder's bitrate hint in high-motion scenes.
+  const EVIDENCE_CAPTURE_WIDTH = 1280;
+  const EVIDENCE_CAPTURE_HEIGHT = 720;
+  const EVIDENCE_CAPTURE_FPS = 40;
+  const EVIDENCE_VIDEO_BITS_PER_SECOND = 2_000_000;
   // Must stay small even after base64 inflates it (~4/3x) plus the JSON envelope + session token
   // riding along in the same TriggerServerEvent call (see client.lua's evidence_upload relay) -
   // the previous 18KB raw (~24.5KB base64) was already over FXServer's reliable-network-event
@@ -1049,16 +1047,9 @@
   // to finish promptly if FiveM starts tearing down the connection, while the durable ACK after
   // every chunk still guarantees strict ordering and bounded memory.
   const EVIDENCE_UPLOAD_CHUNK_BYTES = 16 * 1024;
-  // Five seconds at 600kbps is roughly 375KB. One MiB leaves ample codec/container margin while
-  // keeping the worst-case 2KB upload at 512 sequential, backpressured frames; the former 8MiB
-  // ceiling implied 4096 frames and could not finish inside the server's 25s capture deadline.
-  const EVIDENCE_MAX_UPLOAD_BYTES = 1 * 1024 * 1024;
-  // MediaRecorder's bitrate option is only a hint in CEF. A live client produced a 1.32MiB
-  // five-second clip despite the 400kbps request. If the current self-contained WebM segment is
-  // already larger than this at capture time, restart the recorder before opening the upload.
-  // That deliberately trades some pre-roll for a valid clip that stays inside the hard 1MiB
-  // transport/spool contract. Raw WebM chunks cannot be trimmed without corrupting the stream.
-  const EVIDENCE_PREROLL_BYTE_BUDGET = 384 * 1024;
+  // Five seconds at the requested 2Mbps is roughly 1.25MiB. Four MiB leaves codec/container and
+  // CEF-overshoot margin without allowing an unbounded client upload.
+  const EVIDENCE_MAX_UPLOAD_BYTES = 4 * 1024 * 1024;
   const EVIDENCE_STREAM_POLL_MS = 25;
   // Replace blind per-frame delays with a real FXServer disk-cache acknowledgement after every
   // latent transfer. At most one evidence packet is therefore active at a time.
@@ -1315,10 +1306,6 @@
     const finished = evidenceRecorder;
     finished.onstop = () => createEvidenceRecorderInstance(evidenceMediaStream);
     finished.stop();
-  }
-
-  function evidenceSegmentByteLength() {
-    return evidenceSegmentChunks.reduce((total, chunk) => total + (chunk ? chunk.size : 0), 0);
   }
 
   // Capture-only rotation with a completion signal. The normal timer can fire-and-forget, but a
@@ -1613,7 +1600,7 @@
         const incoming = new Uint8Array(await blob.arrayBuffer());
         if (videoBytes + incoming.byteLength > EVIDENCE_MAX_UPLOAD_BYTES) {
           // MediaRecorder's bitrate option is only a hint in FiveM CEF. A high-motion scene can
-          // therefore make the next complete 500ms recorder slice cross the 1MiB spool ceiling
+          // therefore make the next complete 500ms recorder slice cross the 4MiB spool ceiling
           // even though the already-uploaded prefix is a valid, useful WebM from the same recorder
           // instance. Keep that valid prefix and finalize it instead of aborting the whole capture.
           // Never split `incoming`: cutting a recorder slice at an arbitrary byte can corrupt the
@@ -1669,31 +1656,22 @@
   async function uploadEvidence(captureId) {
     if (!gameplayProofEnabled) return;
     await startEvidenceRecorder();
-    // Freeze the current segment for the whole capture: rotation is skipped while this is true, so
-    // evidenceSegmentChunks below always refers to one single, self-contained recorder instance
-    // from its own start through the end of the post-roll wait - never spliced with another.
+    // Freeze rotation, discard the warm pre-detection segment and start a fresh recorder at the
+    // detection boundary. This makes every successful clip exactly five seconds long instead of a
+    // variable amount of ring-buffer pre-roll plus a shorter post-roll.
     evidenceCaptureActive = true;
-    let postRollPromise = null;
+    let captureDurationPromise = null;
     try {
-      await flushEvidenceRecorder();
-      const bufferedBytes = evidenceSegmentByteLength();
-      if (bufferedBytes > EVIDENCE_PREROLL_BYTE_BUDGET) {
-        evidenceLog(
-          'pre-roll exceeded byte budget; starting a fresh valid segment',
-          captureId,
-          'bufferedBytes=' + bufferedBytes,
-        );
-        await resetEvidenceSegmentForCapture();
-      }
+      await resetEvidenceSegmentForCapture();
 
-      // Open the local FXServer spool immediately. MediaRecorder is still producing the two-second
-      // post-roll while the already-buffered, self-contained WebM bytes are sent. No external
-      // ingress connection is involved in begin/chunk/finalize.
-      let postRollComplete = false;
-      postRollPromise = (async () => {
-        await sleep(EVIDENCE_POST_ROLL_MS);
+      // Open the local FXServer spool immediately and stream recorder slices during the five-second
+      // capture. Once the final WebM container bytes are durable, the existing server pipeline
+      // completes the upload/ban acknowledgement and drops the isolated player with no extra wait.
+      let captureDurationComplete = false;
+      captureDurationPromise = (async () => {
+        await sleep(EVIDENCE_CAPTURE_DURATION_MS);
         await finalizeEvidenceRecorderSegment();
-        postRollComplete = true;
+        captureDurationComplete = true;
       })();
       await postEvidenceUpload({ captureId, phase: 'begin', mimeType: evidenceMimeType });
       // begin and chunk zero are distinct latent transfers and Cfx only acknowledges local
@@ -1704,7 +1682,7 @@
       const uploader = createEvidenceStreamUploader(captureId);
       let segmentChunkIndex = 0;
       let byteCeilingReached = false;
-      while (!byteCeilingReached && (!postRollComplete || segmentChunkIndex < evidenceSegmentChunks.length)) {
+      while (!byteCeilingReached && (!captureDurationComplete || segmentChunkIndex < evidenceSegmentChunks.length)) {
         while (segmentChunkIndex < evidenceSegmentChunks.length) {
           const recorderChunk = evidenceSegmentChunks[segmentChunkIndex];
           segmentChunkIndex += 1;
@@ -1713,11 +1691,11 @@
             break;
           }
         }
-        if (!byteCeilingReached && !postRollComplete) {
-          await Promise.race([postRollPromise, sleep(EVIDENCE_STREAM_POLL_MS)]);
+        if (!byteCeilingReached && !captureDurationComplete) {
+          await Promise.race([captureDurationPromise, sleep(EVIDENCE_STREAM_POLL_MS)]);
         }
       }
-      await postRollPromise;
+      await captureDurationPromise;
       const completed = await uploader.finalize();
       await postEvidenceUpload({
         captureId,
@@ -1732,11 +1710,11 @@
         'videoChunks=' + completed.totalChunks,
       );
     } catch (error) {
-      // Do not rotate the recorder while the post-roll task can still call flushEvidenceRecorder()
-      // against it. This wait is bounded by EVIDENCE_POST_ROLL_MS and keeps segment ownership sound.
-      if (postRollPromise) {
+      // Do not rotate the recorder while the five-second task can still finalize it. Waiting here
+      // preserves segment ownership; the server-side safety timeout still bounds a failed capture.
+      if (captureDurationPromise) {
         try {
-          await postRollPromise;
+          await captureDurationPromise;
         } catch {}
       }
       throw error;
@@ -1860,7 +1838,7 @@
     captureWidth = requestedBoosted ? BOOSTED_CAPTURE_WIDTH : NORMAL_CAPTURE_WIDTH;
     captureHeight = requestedBoosted ? BOOSTED_CAPTURE_HEIGHT : NORMAL_CAPTURE_HEIGHT;
     captureFps = requestedBoosted ? BOOSTED_CAPTURE_FPS : NORMAL_CAPTURE_FPS;
-    log('capture quality ->', requestedBoosted ? '1080p30fps (boosted, viewer watching)' : '480p12fps (no-viewer evidence baseline)');
+    log('capture quality ->', requestedBoosted ? '1080p30fps (boosted, viewer watching)' : '720p40fps (no-viewer evidence baseline)');
     teardownCapture();
     const stream = await ensureCapturing();
     return { stream, changed: true };

@@ -1990,7 +1990,7 @@ describe("confirmed one-shot ban evidence", () => {
       clipSha256: "0".repeat(64),
     })).toEqual({ ok: false, error: "evidence_hash_mismatch" });
 
-    const oversized = Buffer.alloc(1024 * 1024 + 1, 0x61);
+    const oversized = Buffer.alloc(4 * 1024 * 1024 + 1, 0x61);
     expect(await handleEvidenceUpload(
       fakeLicense,
       uploadPayload(captureId, oversized)

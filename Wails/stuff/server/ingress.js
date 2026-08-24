@@ -59,17 +59,17 @@ const MAX_OUTBOUND_REQUEST_BYTES = 512 * 1024;
 const MAX_REPORT_INTEGRITY_REQUEST_BYTES = 16 * 1024;
 const MAX_INTEGRITY_FILE_BYTES = 25 * 1024 * 1024;
 const MAX_OUTBOUND_UNACKNOWLEDGED_BYTES = 16 * 1024;
-const MAX_SOCKET_BUFFERED_BYTES = 2 * 1024 * 1024;
+const MAX_SOCKET_BUFFERED_BYTES = 8 * 1024 * 1024;
 const MAX_ACTIVE_EVIDENCE_CAPTURES = 4;
-const MAX_EVIDENCE_CAPTURE_BYTES = 1 * 1024 * 1024;
+const MAX_EVIDENCE_CAPTURE_BYTES = 4 * 1024 * 1024;
 const MAX_EVIDENCE_CHUNK_BYTES = 16 * 1024;
-const MAX_EVIDENCE_CAPTURE_CHUNKS = 64;
+const MAX_EVIDENCE_CAPTURE_CHUNKS = 256;
 const MAX_EVIDENCE_CAPTURE_AGE_MS = 90_000;
 const MAX_EVIDENCE_SPOOL_ENTRIES = 205;
 const MAX_EVIDENCE_SPOOL_BYTES = 256 * 1024 * 1024;
 const EVIDENCE_INCOMPLETE_TTL_MS = 15 * 60 * 1000;
 const EVIDENCE_ORPHAN_TTL_MS = 7 * 24 * 60 * 60 * 1000;
-const MAX_EVIDENCE_UPLOAD_REQUEST_BYTES = 2 * 1024 * 1024;
+const MAX_EVIDENCE_UPLOAD_REQUEST_BYTES = 6 * 1024 * 1024;
 const MAX_UPDATE_BUNDLE_FILES = 250;
 const MAX_UPDATE_BUNDLE_BASE64_BYTES = 2_700_000;
 const CRITICAL_ACK_TIMEOUT_MS = Object.freeze({
@@ -1427,7 +1427,7 @@ function send(type, payload) {
 // authenticated old-server rejection. An ordinary transport loss must still retry the idempotent
 // one-shot request because the remote file may already have been committed before its ACK was lost.
 const LEGACY_CACHED_EVIDENCE_CHUNK_BYTES = 2 * 1024;
-// Keep multiple old-protocol chunks in flight so a 1 MiB replay pays disk throughput plus roughly
+// Keep multiple old-protocol chunks in flight so a 4 MiB replay pays disk throughput plus roughly
 // one network round-trip per window, not one round-trip for every one of its 512 chunks. Twenty-four
 // stays far below send()'s 104 non-critical ACK slots and the old ingress image's 520-message /
 // 8 MiB evidence queue, leaving ample headroom for control-plane traffic.

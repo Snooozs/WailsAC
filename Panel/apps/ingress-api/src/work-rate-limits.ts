@@ -13,7 +13,7 @@ export const MESSAGE_WORK_RATE_LIMITS = {
   // Bundle selection/load and integrity reference hashing are boot/recovery operations.
   getUpdate: { capacity: 2, windowMs: 60_000 },
   reportIntegrity: { capacity: 2, windowMs: 60_000 },
-  // A complete upload decodes and hashes up to 1 MiB and performs multiple filesystem writes.
+  // A complete upload decodes and hashes up to 4 MiB and performs multiple filesystem writes.
   // The local FXServer spool holds 205 captures, so 240/min drains a full outage backlog plus
   // retries without forcing a reconnect while remaining far below the generic evidence burst.
   evidenceUpload: { capacity: 240, windowMs: 60_000 },

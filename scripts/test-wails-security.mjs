@@ -895,7 +895,7 @@ assert.match(
 // the umbrella security suite in addition to ws-protocol.test.ts's value vectors.
 assert.match(
   ingressWsProtocol,
-  /export const INGRESS_WS_MAX_PAYLOAD_BYTES = 3 \* 1024 \* 1024/,
+  /export const INGRESS_WS_MAX_PAYLOAD_BYTES = 6 \* 1024 \* 1024/,
 );
 assert.match(
   ingressWsProtocol,
@@ -1237,7 +1237,7 @@ assert.match(nodeTransport, /const MAX_PENDING_ACKS = 128/);
 assert.match(nodeTransport, /const MAX_OUTBOUND_REQUEST_BYTES = 512 \* 1024/);
 assert.match(nodeTransport, /const MAX_REPORT_INTEGRITY_REQUEST_BYTES = 16 \* 1024/);
 assert.match(nodeTransport, /const MAX_INTEGRITY_FILE_BYTES = 25 \* 1024 \* 1024/);
-assert.match(nodeTransport, /const MAX_EVIDENCE_UPLOAD_REQUEST_BYTES = 2 \* 1024 \* 1024/);
+assert.match(nodeTransport, /const MAX_EVIDENCE_UPLOAD_REQUEST_BYTES = 6 \* 1024 \* 1024/);
 assert.match(nodeSendBlock, /const targetSocket = socket/);
 assert.match(nodeSendBlock, /MAX_PENDING_ACKS - RESERVED_CRITICAL_ACKS/);
 assert.match(
@@ -3878,12 +3878,12 @@ const evidenceMaxChunkCount = Math.ceil(evidenceMaxBytes / evidenceChunkBytes);
 const serverEvidenceBurst = Number(serverEvidenceBurstMatch[1]);
 const ingressEvidenceBurst = Number(ingressEvidenceBurstMatch[1]);
 assert.equal(evidenceChunkBytes, 16 * 1024);
-assert.equal(evidenceMaxBytes, 1 * 1024 * 1024);
-assert.equal(evidenceMaxChunkCount, 64);
-assert.equal(serverEvidenceBurst, 72);
+assert.equal(evidenceMaxBytes, 4 * 1024 * 1024);
+assert.equal(evidenceMaxChunkCount, 256);
+assert.equal(serverEvidenceBurst, 264);
 // ingress-api retains the legacy evidenceStart/evidenceChunk protocol for older resources, whose
 // 2KiB chunks still need the historical 520-message socket budget. The current resource finalizes
-// locally and sends one evidenceUpload frame, so only its FXServer-side 64-chunk budget differs.
+// locally and sends one evidenceUpload frame, so only its FXServer-side 256-chunk budget differs.
 assert.equal(ingressEvidenceBurst, 520);
 assert.ok(
   serverEvidenceBurst >= evidenceMaxChunkCount + 2,
@@ -3915,17 +3915,20 @@ assert.match(
   blockBetween(client, "internalRegisterNUICallback('evidence_upload'", "-- [4/4] Native value watcher"),
   /isCaptureAbort[\s\S]*failureCode = data\.failureCode/,
 );
-assert.match(nui, /const EVIDENCE_PREROLL_BYTE_BUDGET = 384 \* 1024/);
-assert.match(nui, /const NORMAL_CAPTURE_WIDTH = 854/);
-assert.match(nui, /const NORMAL_CAPTURE_HEIGHT = 480/);
-assert.match(nui, /const NORMAL_CAPTURE_FPS = 12/);
+assert.match(nui, /const NORMAL_CAPTURE_WIDTH = 1280/);
+assert.match(nui, /const NORMAL_CAPTURE_HEIGHT = 720/);
+assert.match(nui, /const NORMAL_CAPTURE_FPS = 40/);
 assert.match(nui, /const BOOSTED_CAPTURE_FPS = 30/);
 assert.match(nui, /1080p30fps \(boosted, viewer watching\)/);
-assert.match(nui, /480p12fps \(no-viewer evidence baseline\)/);
-assert.match(nui, /const EVIDENCE_CAPTURE_WIDTH = 854/);
-assert.match(nui, /const EVIDENCE_CAPTURE_HEIGHT = 480/);
-assert.match(nui, /const EVIDENCE_CAPTURE_FPS = 12/);
-assert.match(nui, /const EVIDENCE_VIDEO_BITS_PER_SECOND = 600_000/);
+assert.match(nui, /720p40fps \(no-viewer evidence baseline\)/);
+assert.match(nui, /const EVIDENCE_CAPTURE_WIDTH = 1280/);
+assert.match(nui, /const EVIDENCE_CAPTURE_HEIGHT = 720/);
+assert.match(nui, /const EVIDENCE_CAPTURE_FPS = 40/);
+assert.match(nui, /const EVIDENCE_VIDEO_BITS_PER_SECOND = 2_000_000/);
+assert.match(server, /maxEvidenceCaptureAttempts = 1/);
+assert.match(server, /maxEvidenceCaptureChunks = 256/);
+assert.match(server, /maxEvidenceCaptureBase64Bytes = 5600000/);
+assert.match(server, /SetTimeout\(75000, function\(\)/);
 assert.match(nui, /const EVIDENCE_ACK_WINDOW_CHUNKS = 1/);
 assert.match(server, /evidenceAckWindowChunks = 1/);
 assert.match(
@@ -3977,7 +3980,7 @@ assert.doesNotMatch(
 );
 assert.match(
   nui,
-  /postRollPromise = \(async \(\) => \{[\s\S]*postEvidenceUpload\(\{ captureId, phase: 'begin'[\s\S]*uploader\.append\(recorderChunk\)[\s\S]*phase: 'finalize'/,
+  /await resetEvidenceSegmentForCapture\(\)[\s\S]*captureDurationPromise = \(async \(\) => \{[\s\S]*sleep\(EVIDENCE_CAPTURE_DURATION_MS\)[\s\S]*postEvidenceUpload\(\{ captureId, phase: 'begin'[\s\S]*uploader\.append\(recorderChunk\)[\s\S]*phase: 'finalize'/,
 );
 assert.match(
   nui,
@@ -4040,9 +4043,9 @@ assert.match(nodeEvidenceAckValidationBlock, /value\.screenshotReady === true/);
 assert.match(nodeTransport, /const nodeFs = require\('node:fs'\)/);
 assert.match(nodeTransport, /const nodePath = require\('node:path'\)/);
 assert.match(nodeTransport, /const MAX_ACTIVE_EVIDENCE_CAPTURES = 4/);
-assert.match(nodeTransport, /const MAX_EVIDENCE_CAPTURE_BYTES = 1 \* 1024 \* 1024/);
+assert.match(nodeTransport, /const MAX_EVIDENCE_CAPTURE_BYTES = 4 \* 1024 \* 1024/);
 assert.match(nodeTransport, /const MAX_EVIDENCE_CHUNK_BYTES = 16 \* 1024/);
-assert.match(nodeTransport, /const MAX_EVIDENCE_CAPTURE_CHUNKS = 64/);
+assert.match(nodeTransport, /const MAX_EVIDENCE_CAPTURE_CHUNKS = 256/);
 assert.match(nodeTransport, /const MAX_EVIDENCE_SPOOL_ENTRIES = 205/);
 assert.match(nodeTransport, /const MAX_EVIDENCE_SPOOL_BYTES = 256 \* 1024 \* 1024/);
 assert.match(nodeTransport, /const EVIDENCE_INCOMPLETE_TTL_MS = 15 \* 60 \* 1000/);
@@ -4141,9 +4144,9 @@ function createLocalEvidenceRuntime(resourcePath, options = {}) {
       const resourceBootId = "ab".repeat(32);
       const global = { GetResourcePath: () => resourcePath };
       const MAX_ACTIVE_EVIDENCE_CAPTURES = 4;
-      const MAX_EVIDENCE_CAPTURE_BYTES = 1 * 1024 * 1024;
+      const MAX_EVIDENCE_CAPTURE_BYTES = 4 * 1024 * 1024;
       const MAX_EVIDENCE_CHUNK_BYTES = 16 * 1024;
-      const MAX_EVIDENCE_CAPTURE_CHUNKS = 64;
+      const MAX_EVIDENCE_CAPTURE_CHUNKS = 256;
       const MAX_EVIDENCE_CAPTURE_AGE_MS = 90_000;
       const MAX_EVIDENCE_SPOOL_ENTRIES = maxEntries;
       const MAX_EVIDENCE_SPOOL_BYTES = maxBytes;
@@ -4794,7 +4797,7 @@ assert.match(
 assert.match(
   banPipeline,
   /for attempt = 1, WailsSessionSecurityPrivate\.maxEvidenceCaptureAttempts do[\s\S]*local retryable = type\(evidence\) == 'table' and evidence\.retryable == true[\s\S]*attempt >= WailsSessionSecurityPrivate\.maxEvidenceCaptureAttempts[\s\S]*not sameConnection\(\)/,
-  "gameplay evidence may retry once, but a client can never keep its durable ban pending indefinitely",
+  "gameplay evidence stays bounded to the single confirmed five-second attempt",
 );
 assert.doesNotMatch(
   banPipeline,
@@ -8001,9 +8004,8 @@ assert.match(transportInstallBlock, /handler = handlerRegistration/);
 assert.match(transportInstallBlock, /sessionId = laneSessionId/);
 assert.match(transportInstallBlock, /epoch = laneSessionEpoch/);
 
-// Ban evidence keeps up to one valid three-second recorder segment plus two seconds of post-roll.
-// The evidence encoder uses its own bounded 480p12 track; the shared spectator track made even a
-// fresh two-second clip exceed the complete 1MiB local spool contract in live CEF.
+// Ban evidence resets at the detection boundary and records one exact five-second segment.
+// The evidence encoder uses its own bounded 720p40 track and a 4MiB local spool contract.
 // The client no longer captures/uploads a separate screenshot at all (removed 2026-07-22):
 // ingress-api derives the ban-detail thumbnail from the uploaded clip's own first frame
 // server-side (via ffmpeg). The bounded screenshot worker is awaited, so the successful evidence
@@ -8011,7 +8013,7 @@ assert.match(transportInstallBlock, /epoch = laneSessionEpoch/);
 // never return to the oversized single-finalize-event payload that silently disappeared inside
 // FXServer either.
 assert.match(nui, /const EVIDENCE_BUFFER_MS = 3_000/);
-assert.match(nui, /const EVIDENCE_POST_ROLL_MS = 2_000/);
+assert.match(nui, /const EVIDENCE_CAPTURE_DURATION_MS = 5_000/);
 assert.match(nui, /evidenceCanvas\.captureStream\(EVIDENCE_CAPTURE_FPS\)/);
 assert.match(nui, /function applyGameplayProofSetting\(enabled\)/);
 assert.match(nui, /if \(gameplayProofEnabled\) \{[\s\S]*startEvidenceRecorder\(\)/);
@@ -8063,7 +8065,7 @@ assert.match(
 assert.doesNotMatch(
   nui,
   /throw new Error\('evidence_clip_size_' \+ oversizedBytes\)/,
-  "the live 1MiB CEF overrun must not discard an otherwise valid evidence prefix",
+  "the live 4MiB CEF overrun must not discard an otherwise valid evidence prefix",
 );
 const evidenceUploaderSource = blockBetween(
   nui,
@@ -8116,12 +8118,13 @@ assert.match(
 assert.match(ingressHandlers, /extractFirstFrameScreenshot/);
 assert.match(ingressHandlers, /ffmpeg/);
 assert.match(ingressHandlers, /-frames:v.*1/);
+assert.match(ingressHandlers, /-q:v", "95"/);
 assert.match(ingressHandlers, /await scheduleEvidenceScreenshot\(\{/);
 assert.match(ingressHandlers, /if \(screenshot\.length < 1\)/);
 assert.match(ingressHandlers, /readFile\(path\.join\(directory, "screenshot\.webp"\)\)/);
 assert.doesNotMatch(ingressHandlers, /screenshotPartPath/);
 assert.doesNotMatch(ingressHandlers, /totalScreenshotChunks/);
-assert.match(evidenceRoute, /3 seconds before the event, plus a 2-second tail/);
+assert.match(evidenceRoute, /Exact 5-second capture after detection · 720p \/ 40 FPS/);
 assert.match(bansPage, /\$\{ban\.evidenceUrl\}\/screenshot\.webp/);
 
 // Repeated transport_ready frames are idempotent and cannot re-arm the bootstrap deadline once it
@@ -9404,10 +9407,10 @@ function createIngressConnectRuntime() {
       const MAX_INGRESS_WS_MESSAGE_BYTES = 3 * 1024 * 1024;
       const MAX_CONNECTED_MESSAGE_BYTES = 64 * 1024;
        const MAX_DOWNSTREAM_PUSH_BYTES = 128 * 1024;
-       const MAX_SOCKET_BUFFERED_BYTES = 2 * 1024 * 1024;
+       const MAX_SOCKET_BUFFERED_BYTES = 8 * 1024 * 1024;
        const MAX_OUTBOUND_REQUEST_BYTES = 512 * 1024;
        const MAX_REPORT_INTEGRITY_REQUEST_BYTES = 16 * 1024;
-       const MAX_EVIDENCE_UPLOAD_REQUEST_BYTES = 2 * 1024 * 1024;
+       const MAX_EVIDENCE_UPLOAD_REQUEST_BYTES = 6 * 1024 * 1024;
        const MAX_PENDING_ACKS = 128;
       const RESERVED_CRITICAL_ACKS = 24;
       const MAX_UPDATE_BUNDLE_FILES = 250;
