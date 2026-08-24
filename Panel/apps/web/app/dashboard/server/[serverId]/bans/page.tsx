@@ -118,6 +118,13 @@ function BanDetailSheet({
                     >
                       Open video and screenshot <ExternalLink className="size-3" />
                     </a>
+                    <video
+                      controls
+                      preload="metadata"
+                      className="aspect-video w-full border bg-black object-contain"
+                    >
+                      <source src={`${ban.evidenceUrl}/clip.webm`} type="video/webm" />
+                    </video>
                     {/* Authenticated evidence proxy; Next Image cannot know this runtime URL. */}
                     {/* eslint-disable-next-line @next/next/no-img-element */}
                     <img

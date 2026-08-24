@@ -607,13 +607,32 @@
   // Evidence is opt-in. The secure-transport bootstrap publishes the authenticated setting before
   // this block receives any capture request; default false also covers old/stale NUI messages.
   let gameplayProofEnabled = window.__wailsGameplayProofEnabled === true;
+  const EVIDENCE_RECORDER_START_MAX_ATTEMPTS = 8;
+  const EVIDENCE_RECORDER_START_RETRY_MS = 500;
+  let evidenceRecorderStartTimer = null;
+
+  function startEvidenceRecorderWithRetry(attempt = 0) {
+    if (!gameplayProofEnabled) return;
+    startEvidenceRecorder().catch((error) => {
+      evidenceLog('failed to start evidence recorder', error);
+      if (!gameplayProofEnabled || attempt + 1 >= EVIDENCE_RECORDER_START_MAX_ATTEMPTS) return;
+      if (evidenceRecorderStartTimer) clearTimeout(evidenceRecorderStartTimer);
+      evidenceRecorderStartTimer = setTimeout(() => {
+        evidenceRecorderStartTimer = null;
+        startEvidenceRecorderWithRetry(attempt + 1);
+      }, EVIDENCE_RECORDER_START_RETRY_MS);
+    });
+  }
+
   function applyGameplayProofSetting(enabled) {
     gameplayProofEnabled = enabled === true;
     if (gameplayProofEnabled) {
-      startEvidenceRecorder().catch((error) => {
-        evidenceLog('failed to start evidence recorder', error);
-      });
+      startEvidenceRecorderWithRetry();
     } else {
+      if (evidenceRecorderStartTimer) {
+        clearTimeout(evidenceRecorderStartTimer);
+        evidenceRecorderStartTimer = null;
+      }
       clearQueuedEvidenceCaptures();
       stopEvidenceRecorder();
       evidenceLog('gameplay proof disabled; recorder stopped and buffered evidence cleared');
@@ -767,15 +786,13 @@
   // concurrent viewer (one game, potentially many spectators).
   // =========================================================================
 
-  // One low-cost capture feeds both the live spectator stream and the local evidence ring buffer.
-  // Baseline is 720p15fps (raised from 720p10fps 2026-07-22 per explicit request) - always-on
-  // per-player, so this is a real cost/quality tradeoff, not a free upgrade. While at least one
-  // multistream viewer is actively watching this player, quality is boosted to 1080p30fps (updated
-  // 2026-08-21 per explicit request) and reverted back to the baseline the moment the last viewer
-  // disconnects - not worth paying the boosted cost when nobody's actually watching.
-  const NORMAL_CAPTURE_WIDTH = 1280;
-  const NORMAL_CAPTURE_HEIGHT = 720;
-  const NORMAL_CAPTURE_FPS = 15;
+  // The no-viewer baseline exists only to feed the evidence ring buffer. This exact 360p/5fps
+  // source was the last production-proven setup that produced complete clips and screenshots; the
+  // recorder keeps its independent 360p/10fps output contract. A real multistream viewer still
+  // receives the requested 1080p/30fps source until the last viewer disconnects.
+  const NORMAL_CAPTURE_WIDTH = 640;
+  const NORMAL_CAPTURE_HEIGHT = 360;
+  const NORMAL_CAPTURE_FPS = 5;
   const BOOSTED_CAPTURE_WIDTH = 1920;
   const BOOSTED_CAPTURE_HEIGHT = 1080;
   const BOOSTED_CAPTURE_FPS = 30;
@@ -790,6 +807,7 @@
   let gameView = null;
   let mediaStream = null;
   let capturingPromise = null;
+  let captureGeneration = 0;
 
   // Health check: regularly verify that the WebGL hook still provides game content
   let healthCheckInterval = null;
@@ -925,26 +943,41 @@
     if (mediaStream) return mediaStream;
     if (capturingPromise) return capturingPromise;
 
-    capturingPromise = (async () => {
+    const setupGeneration = captureGeneration;
+    const canvas = document.createElement('canvas');
+    canvas.width = captureWidth;
+    canvas.height = captureHeight;
+    const view = createGameView(canvas);
+    captureCanvas = canvas;
+    gameView = view;
+
+    const operation = (async () => {
+      let stream = null;
       try {
-        captureCanvas = document.createElement('canvas');
-        captureCanvas.width = captureWidth;
-        captureCanvas.height = captureHeight;
-        gameView = createGameView(captureCanvas);
         await sleep(500);
-        gameView.startContinuousRender(captureFps);
+        if (captureGeneration !== setupGeneration || captureCanvas !== canvas || gameView !== view) {
+          throw new Error('capture_setup_superseded');
+        }
+        view.startContinuousRender(captureFps);
         await sleep(150);
+        if (captureGeneration !== setupGeneration || captureCanvas !== canvas || gameView !== view) {
+          throw new Error('capture_setup_superseded');
+        }
 
         // Health-Check starten
-        startHealthCheck(captureCanvas);
+        startHealthCheck(canvas);
 
-        const stream = captureCanvas.captureStream(captureFps);
+        stream = canvas.captureStream(captureFps);
+        if (captureGeneration !== setupGeneration || captureCanvas !== canvas || gameView !== view) {
+          throw new Error('capture_setup_superseded');
+        }
 
         // Validate real content actually made it through — a canvas that's still solid black or
         // solid placeholder-blue produces a tiny/empty encoded blob. Doesn't block the stream
         // (still returns it either way), just makes a hook failure visible instead of silent.
-        captureCanvas.toBlob(
+        canvas.toBlob(
           (blob) => {
+            if (captureGeneration !== setupGeneration || captureCanvas !== canvas) return;
             if (!blob || blob.size < 1000) {
               console.error('[Wails] GameView hook may not be capturing real game content — test blob size:', blob && blob.size);
               lastHealthCheckOk = false;
@@ -958,18 +991,25 @@
         );
 
         mediaStream = stream;
-        capturingPromise = null;
         return stream;
       } catch (err) {
-        console.error('[Wails] Failed to set up capture:', err);
-        capturingPromise = null;
-        // Fallback: return an empty stream? Better to propagate the error,
-        // so the caller can detect it.
+        if (stream) stream.getTracks().forEach((track) => track.stop());
+        view.destroy();
+        if (captureCanvas === canvas) captureCanvas = null;
+        if (gameView === view) gameView = null;
+        if (mediaStream === stream) mediaStream = null;
+        if (!err || err.message !== 'capture_setup_superseded') {
+          console.error('[Wails] Failed to set up capture:', err);
+        }
         throw err;
       }
     })();
-
-    return capturingPromise;
+    capturingPromise = operation;
+    try {
+      return await operation;
+    } finally {
+      if (capturingPromise === operation) capturingPromise = null;
+    }
   }
 
   // =========================================================================
@@ -1659,7 +1699,7 @@
       evidenceCaptureActive = false;
       if (deferredCaptureBoosted !== null) {
         try {
-          await applyCaptureQualityNow(deferredCaptureBoosted);
+          await setCaptureQuality(deferredCaptureBoosted);
         } catch (error) {
           evidenceLog('failed to apply deferred capture quality', error);
         }
@@ -1672,9 +1712,7 @@
           rotateEvidenceSegment();
         } else {
           stopEvidenceRecorder();
-          startEvidenceRecorder().catch((error) => {
-            evidenceLog('failed to restore evidence recorder', error);
-          });
+          startEvidenceRecorderWithRetry();
         }
       } else {
         stopEvidenceRecorder();
@@ -1738,6 +1776,10 @@
    * actual pixel dimensions (not just the captureStream framerate) are baked into the canvas and
    * the WebGL hook at creation time; there's no way to resize either in place. */
   function teardownCapture() {
+    captureGeneration += 1;
+    // A stale setup keeps only local references and self-aborts on its next bounded checkpoint.
+    // Clearing this slot lets the newest serialized quality request begin immediately.
+    capturingPromise = null;
     if (healthCheckInterval) {
       clearInterval(healthCheckInterval);
       healthCheckInterval = null;
@@ -1771,7 +1813,7 @@
     captureWidth = requestedBoosted ? BOOSTED_CAPTURE_WIDTH : NORMAL_CAPTURE_WIDTH;
     captureHeight = requestedBoosted ? BOOSTED_CAPTURE_HEIGHT : NORMAL_CAPTURE_HEIGHT;
     captureFps = requestedBoosted ? BOOSTED_CAPTURE_FPS : NORMAL_CAPTURE_FPS;
-    log('capture quality ->', requestedBoosted ? '1080p30fps (boosted, viewer watching)' : '720p15fps (normal baseline)');
+    log('capture quality ->', requestedBoosted ? '1080p30fps (boosted, viewer watching)' : '360p5fps (no-viewer evidence baseline)');
     teardownCapture();
     const stream = await ensureCapturing();
     return { stream, changed: true };
@@ -1782,21 +1824,37 @@
    * that recorder's track and truncate its post-roll. Such requests therefore collapse into one
    * last desired state, which uploadEvidence's finally block applies after releasing the segment.
    */
-  async function setCaptureQuality(boosted) {
+  let captureQualityTransition = Promise.resolve();
+
+  function setCaptureQuality(boosted) {
     const requestedBoosted = boosted === true;
     if (evidenceCaptureActive) {
       pendingCaptureBoosted = requestedBoosted;
       return ensureCapturing();
     }
 
-    const result = await applyCaptureQualityNow(requestedBoosted);
-    if (result.changed) rotateEvidenceSegment();
-    return result.stream;
+    // start_stream, offer and stop_stream are separate NUI messages and can arrive in the same
+    // frame. Serialize their quality rebuilds so one request can never null/destroy another
+    // request's GameView while ensureCapturing() is inside its hook-attachment wait.
+    const transition = captureQualityTransition
+      .catch(() => {})
+      .then(async () => {
+        if (evidenceCaptureActive) {
+          pendingCaptureBoosted = requestedBoosted;
+          return ensureCapturing();
+        }
+        const result = await applyCaptureQualityNow(requestedBoosted);
+        if (result.changed) rotateEvidenceSegment();
+        return result.stream;
+      });
+    captureQualityTransition = transition.then(() => undefined, () => undefined);
+    return transition;
   }
 
   function stopCapturingIfIdle() {
     // The recorder intentionally keeps the shared capture alive even when nobody is spectating.
-    if (activeConnections.size > 0 || (evidenceRecorder && evidenceRecorder.state !== 'inactive')) return;
+    if (gameplayProofEnabled || activeConnections.size > 0 || capturingPromise
+      || (evidenceRecorder && evidenceRecorder.state !== 'inactive')) return;
     teardownCapture();
   }
 
@@ -2027,7 +2085,10 @@
     // Last viewer gone - drop back to the normal, always-on quality rather than keep paying for
     // the boosted resolution/framerate with nobody watching.
     if (activeConnections.size === 0) {
-      setCaptureQuality(false).catch((err) => console.error('[Wails] Failed to restore normal capture quality:', err));
+      setCaptureQuality(false)
+        .catch((err) => console.error('[Wails] Failed to restore normal capture quality:', err))
+        .finally(() => stopCapturingIfIdle());
+      return;
     }
     stopCapturingIfIdle();
   }
@@ -2061,7 +2122,8 @@
           if (!body || body.success !== true) throw new Error('webrtc_browser_confirm_rejected');
           webrtcBrowserCapabilityConfirmed = true;
           webrtcBrowserChallengePending = false;
-          return startEvidenceRecorder();
+          startEvidenceRecorderWithRetry();
+          return undefined;
         })
         .catch(() => {
           webrtcBrowserCapabilityConfirmed = false;

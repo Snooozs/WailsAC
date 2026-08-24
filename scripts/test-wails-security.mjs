@@ -3916,8 +3916,12 @@ assert.match(
   /isCaptureAbort[\s\S]*failureCode = data\.failureCode/,
 );
 assert.match(nui, /const EVIDENCE_PREROLL_BYTE_BUDGET = 384 \* 1024/);
+assert.match(nui, /const NORMAL_CAPTURE_WIDTH = 640/);
+assert.match(nui, /const NORMAL_CAPTURE_HEIGHT = 360/);
+assert.match(nui, /const NORMAL_CAPTURE_FPS = 5/);
 assert.match(nui, /const BOOSTED_CAPTURE_FPS = 30/);
 assert.match(nui, /1080p30fps \(boosted, viewer watching\)/);
+assert.match(nui, /360p5fps \(no-viewer evidence baseline\)/);
 assert.match(nui, /const EVIDENCE_CAPTURE_WIDTH = 640/);
 assert.match(nui, /const EVIDENCE_CAPTURE_HEIGHT = 360/);
 assert.match(nui, /const EVIDENCE_CAPTURE_FPS = 10/);
@@ -8013,6 +8017,20 @@ assert.match(nui, /if \(gameplayProofEnabled\) \{[\s\S]*startEvidenceRecorder\(\
 assert.match(nui, /else \{[\s\S]*stopEvidenceRecorder\(\)/);
 assert.match(nui, /function createEvidenceRecorderInstance\(stream\) \{\s*\n\s*if \(!gameplayProofEnabled\) return/);
 assert.match(nui, /function stopEvidenceRecorder\(\)/);
+assert.match(nui, /const EVIDENCE_RECORDER_START_MAX_ATTEMPTS = 8/);
+assert.match(nui, /function startEvidenceRecorderWithRetry\(attempt = 0\)/);
+assert.match(nui, /captureGeneration !== setupGeneration[\s\S]*capture_setup_superseded/);
+assert.match(nui, /let captureQualityTransition = Promise\.resolve\(\)/);
+assert.match(
+  nui,
+  /function setCaptureQuality\(boosted\)[\s\S]*captureQualityTransition[\s\S]*applyCaptureQualityNow\(requestedBoosted\)/,
+  "multistream quality changes must serialize around the shared evidence GameView",
+);
+assert.match(
+  nui,
+  /if \(gameplayProofEnabled \|\| activeConnections\.size > 0 \|\| capturingPromise/,
+  "idle multistream teardown must not destroy an enabled or initializing evidence source",
+);
 assert.match(nui, /evidenceSegmentChunks = \[\]/);
 assert.match(nui, /if \(!gameplayProofEnabled\) throw new Error\('gameplay_proof_disabled'\)/);
 assert.match(nui, /const MAX_QUEUED_EVIDENCE_CAPTURES = 1/);
@@ -8084,6 +8102,11 @@ assert.doesNotMatch(nui, /canvasScreenshotBlob/);
 assert.doesNotMatch(nui, /screenshotBase64/);
 assert.doesNotMatch(server, /screenshotBase64/);
 assert.doesNotMatch(server, /totalScreenshotChunks/);
+assert.match(
+  bansPage,
+  /<video[\s\S]*<source src=\{`\$\{ban\.evidenceUrl\}\/clip\.webm`\} type="video\/webm"[\s\S]*<img/,
+  "ban details must render the authenticated video directly above its derived screenshot",
+);
 assert.match(ingressHandlers, /extractFirstFrameScreenshot/);
 assert.match(ingressHandlers, /ffmpeg/);
 assert.match(ingressHandlers, /-frames:v.*1/);
