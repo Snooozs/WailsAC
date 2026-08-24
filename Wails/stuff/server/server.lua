@@ -104,6 +104,13 @@ local WailsSessionSecurityPrivate = {
     requestedReconnectDelayMs = 0,
     maxReceivedDetectionReportIds = 64,
     liveStateHeartbeatCounterSlack = 8,
+    heartbeatMissConfirmations = 5,
+    heartbeatMonitorHitchThresholdMs = 3500,
+    heartbeatMonitorHitchGraceMs = 8000,
+    heartbeatMonitorLastCheckAt = 0,
+    heartbeatSchedulerGraceUntil = 0,
+    crossChannelCounterLeadConfirmations = 4,
+    crossChannelCounterLeadMinMs = 6000,
     webrtcHeartbeatProbeTimeoutMs = 15000,
     webrtcHeartbeatProbeRequiredHealthChecks = 2,
     webrtcHeartbeatProbeMinGapMs = 1500,
@@ -753,7 +760,7 @@ local heartbeatKeyBatches = {} -- [playerSrc] = { keys = {[i]=raw 32-byte one-ti
 local heartbeatCounters = {} -- [playerSrc] = last accepted strictly-increasing heartbeat counter
 local heartbeatLastCounterAt = {} -- [playerSrc] = GetGameTimer() at the last accepted heartbeat
 local heartbeatLastSeenAt = {} -- [playerSrc] = wrapping GetGameTimer timestamp of the last accepted heartbeat
-local heartbeatMissPending = {} -- [playerSrc] = the heartbeatLastSeenAt value seen the first time it crossed the miss threshold - confirms on the next check pass before kicking, see the miss-check loop
+local heartbeatMissPending = {} -- [playerSrc] = { lastSeenAt, confirmations } for sustained miss confirmation
 local receivedDetectionReportIds = {} -- [playerSrc] = { ids = {[reportId]=true}, order = {reportId...} } for heartbeat report-block witnesses
 local heartbeatLiveStateCounters = {} -- [playerSrc] = latest live_state luaCounter claimed by an authenticated heartbeat
 local secureLiveStateCounters = {} -- [playerSrc] = latest live_state luaCounter accepted from the encrypted carrier
@@ -786,8 +793,9 @@ local HEARTBEAT_KEY_REFILL_EVENT = 'wails:heartbeat:key-refill'
 local HEARTBEAT_READY_EVENT = 'wails:heartbeat:ready'
 local REQUIRED_HEARTBEAT_SUCCESSES = 3
 local crossChannelLiveness = {} -- [playerSrc] = per-session authenticated liveness history
-local CROSS_CHANNEL_REQUIRED_SUCCESSES = 2
-local CROSS_CHANNEL_LIVE_STATE_FRESHNESS_MS = 2500 -- live_state is sent every 1s; tolerate one delayed frame
+local CROSS_CHANNEL_REQUIRED_SUCCESSES = 4
+local CROSS_CHANNEL_LIVE_STATE_FRESHNESS_MS = 3500 -- live_state is sent every 1s; tolerate scheduling jitter
+WailsSessionSecurityPrivate.heartbeatMonitorLastCheckAt = GetGameTimer()
 local clientLiveState = {} -- [playerSrc] = display-only client telemetry; never used for detections
 local pendingEvidenceCaptures = {} -- [playerSrc] = { captureId, promise }; cleared on completion/timeout/drop
 local detectionConfig = {} -- nothing enabled until the Panel says otherwise via connect() below — no local defaults
@@ -1965,15 +1973,58 @@ local function getCrossChannelLiveness(src)
         lastLiveStateAt = 0,
         liveStateSuccessesSinceHeartbeat = 0,
         heartbeatSuccessesSinceLiveState = 0,
+        counterLeadConfirmations = 0,
+        counterLeadFirstAt = 0,
     }
     crossChannelLiveness[src] = state
     return state
 end
 
+WailsSessionSecurityPrivate.isHeartbeatSchedulerGraceActive = function(now)
+    if WailsSessionSecurityPrivate.heartbeatSchedulerGraceUntil == 0 then return false end
+    if WailsSessionSecurityPrivate.timerReached(
+        now,
+        WailsSessionSecurityPrivate.heartbeatSchedulerGraceUntil
+    ) then
+        WailsSessionSecurityPrivate.heartbeatSchedulerGraceUntil = 0
+        return false
+    end
+    return true
+end
+
+-- Measure the watchdog's own scheduling delay before judging a client. A delayed watchdog means
+-- FXServer itself could not observe either lane on time; that interval is unsuitable evidence for
+-- a client-side desync. The bounded grace merely clears accumulated suspicion. Valid MAC/session
+-- checks continue normally, and a genuinely stopped lane is isolated and confirmed after it ends.
+WailsSessionSecurityPrivate.noteHeartbeatMonitorTick = function(now)
+    local elapsed = WailsSessionSecurityPrivate.timerElapsed(
+        now,
+        WailsSessionSecurityPrivate.heartbeatMonitorLastCheckAt
+    )
+    WailsSessionSecurityPrivate.heartbeatMonitorLastCheckAt = now
+    if elapsed > WailsSessionSecurityPrivate.heartbeatMonitorHitchThresholdMs then
+        WailsSessionSecurityPrivate.heartbeatSchedulerGraceUntil =
+            (now + WailsSessionSecurityPrivate.heartbeatMonitorHitchGraceMs)
+                % WailsSessionSecurityPrivate.timerModulus
+        for src in pairs(heartbeatMissPending) do
+            heartbeatMissPending[src] = nil
+        end
+        return true, elapsed
+    end
+    return WailsSessionSecurityPrivate.isHeartbeatSchedulerGraceActive(now), elapsed
+end
+
 -- Returns true only after both authenticated lanes were established, live_state has been stale
--- for a full heartbeat miss window, and two further valid heartbeats arrived. A normal pair of
--- heartbeats after a fresh live_state frame therefore cannot count as selective suppression.
-local function noteAcceptedHeartbeat(src, acceptedAt, clientReadyWitness, securityPulsesReady, policyCurrent)
+-- for a full miss window, and four further valid heartbeats arrived. A server-scheduler hitch or
+-- a short framework stall resets the confirmation run instead of turning ordinary lag into a kick.
+local function noteAcceptedHeartbeat(
+    src,
+    acceptedAt,
+    clientReadyWitness,
+    securityPulsesReady,
+    policyCurrent,
+    schedulerGraceActive
+)
     local state = getCrossChannelLiveness(src)
     state.heartbeatTotal = state.heartbeatTotal + 1
     if clientReadyWitness then
@@ -1995,7 +2046,8 @@ local function noteAcceptedHeartbeat(src, acceptedAt, clientReadyWitness, securi
     end
     state.lastHeartbeatAt = acceptedAt
     state.liveStateSuccessesSinceHeartbeat = 0
-    if not state.liveStateEstablished or state.lastLiveStateAt == 0 or
+    if schedulerGraceActive
+        or not state.liveStateEstablished or state.lastLiveStateAt == 0 or
        WailsSessionSecurityPrivate.timerElapsed(acceptedAt, state.lastLiveStateAt)
             <= CLIENT_HEARTBEAT_MISS_THRESHOLD_MS then
         state.heartbeatSuccessesSinceLiveState = 0
@@ -2004,6 +2056,36 @@ local function noteAcceptedHeartbeat(src, acceptedAt, clientReadyWitness, securi
 
     state.heartbeatSuccessesSinceLiveState = state.heartbeatSuccessesSinceLiveState + 1
     return state.heartbeatSuccessesSinceLiveState >= CROSS_CHANNEL_REQUIRED_SUCCESSES
+end
+
+-- Counter distance is only corroboration. Network reordering and a busy client can produce one
+-- old heartbeat while independently authenticated live_state frames are already newer. Require
+-- four consecutive heartbeats and six seconds of sustained lead before forcing a fresh session.
+WailsSessionSecurityPrivate.noteLiveStateCounterLead = function(
+    state,
+    acceptedAt,
+    acceptedLiveStateCounter,
+    heartbeatLiveStateCounter,
+    schedulerGraceActive
+)
+    local lead = type(acceptedLiveStateCounter) == 'number'
+        and type(heartbeatLiveStateCounter) == 'number'
+        and (acceptedLiveStateCounter - heartbeatLiveStateCounter)
+        or 0
+    if schedulerGraceActive or lead <= WailsSessionSecurityPrivate.liveStateHeartbeatCounterSlack then
+        state.counterLeadConfirmations = 0
+        state.counterLeadFirstAt = 0
+        return false, lead
+    end
+    if state.counterLeadConfirmations == 0 then
+        state.counterLeadFirstAt = acceptedAt
+    end
+    state.counterLeadConfirmations = state.counterLeadConfirmations + 1
+    return state.counterLeadConfirmations
+            >= WailsSessionSecurityPrivate.crossChannelCounterLeadConfirmations
+        and WailsSessionSecurityPrivate.timerElapsed(acceptedAt, state.counterLeadFirstAt)
+            >= WailsSessionSecurityPrivate.crossChannelCounterLeadMinMs,
+        lead
 end
 
 -- Returns true only once two valid live_state frames have first established the channel. Its
@@ -2020,9 +2102,9 @@ local function noteAcceptedLiveState(src, acceptedAt)
     state.heartbeatSuccessesSinceLiveState = 0
 end
 
--- At the second heartbeat-miss pass, require proof that live_state is still active rather than
--- merely having arrived early in the interval: two valid frames after the last heartbeat and one
--- within the last 2.5 seconds. This is the inverse of noteAcceptedHeartbeat above.
+-- At the final heartbeat-miss confirmation, require proof that live_state is still active rather
+-- than merely having arrived early in the interval: four valid frames after the last heartbeat and
+-- one within the last 3.5 seconds. This is the inverse of noteAcceptedHeartbeat above.
 local function didLiveStateOutliveHeartbeat(src, lastHeartbeatAt, now)
     local state = crossChannelLiveness[src]
     return state ~= nil
@@ -2144,6 +2226,12 @@ local function logWarn(msg) print(WAILS_TAG .. '^1' .. msg .. '^7'); pushDevLog(
 local function logDev(msg) if DEV then print('^8[Wails:dev]^7 ' .. tostring(msg)) end; pushDevLog('dev', msg) end
 local function logPlayerDev(src, msg) logDev(msg); pushPlayerDevLog(src, 'dev', msg) end
 local function logPlayerWarn(src, msg) logWarn(msg); pushPlayerDevLog(src, 'warn', msg) end
+WailsSessionSecurityPrivate.logProtectionChannelDesync = function(src, code, details)
+    logPlayerDev(src, ('protection channel reconnect: code=%s %s'):format(
+        WailsSessionSecurityPrivate.sanitizeLogText(code, 64),
+        WailsSessionSecurityPrivate.sanitizeLogText(details or '', 180)
+    ))
+end
 WailsSessionSecurityPrivate.logInstalledEventReject = function(src, reason, eventName, resource)
     logPlayerDev(src, ('installed event blocked: %s | %s | %s'):format(
         tostring(reason),
@@ -9006,9 +9094,26 @@ AddEventHandler('machmaldieseseinedingoderso', function(plaintext, tag)
         )
     end
 
-    if noteAcceptedHeartbeat(src, acceptedAt, clientReadyWitness, securityPulsesReady, policyCurrent) then
+    local schedulerGraceActive =
+        WailsSessionSecurityPrivate.isHeartbeatSchedulerGraceActive(acceptedAt)
+    if noteAcceptedHeartbeat(
+        src,
+        acceptedAt,
+        clientReadyWitness,
+        securityPulsesReady,
+        policyCurrent,
+        schedulerGraceActive
+    ) then
         -- Cross-lane asymmetry proves a broken protection lane, not why it broke. Contain and
         -- reconnect; reserve permanent bans for authenticated tamper findings/regressions.
+        WailsSessionSecurityPrivate.logProtectionChannelDesync(
+            src,
+            'heartbeat_active_live_state_stale',
+            ('confirmations=%d stale_ms=%d'):format(
+                livenessState.heartbeatSuccessesSinceLiveState,
+                WailsSessionSecurityPrivate.timerElapsed(acceptedAt, livenessState.lastLiveStateAt)
+            )
+        )
         return WailsSessionSecurityPrivate.disconnectClientSession(
             src,
             '[WailsAC] Client protection channels desynchronized. Please reconnect.'
@@ -9018,21 +9123,40 @@ AddEventHandler('machmaldieseseinedingoderso', function(plaintext, tag)
     if liveStateCounter then
         heartbeatLiveStateCounters[src] = liveStateCounter
         local acceptedLiveStateCounter = secureLiveStateCounters[src]
-        if acceptedLiveStateCounter
-            and acceptedLiveStateCounter >
-                liveStateCounter + WailsSessionSecurityPrivate.liveStateHeartbeatCounterSlack
-        then
+        local sustainedCounterLead, counterLead =
+            WailsSessionSecurityPrivate.noteLiveStateCounterLead(
+            livenessState,
+            acceptedAt,
+            acceptedLiveStateCounter,
+            liveStateCounter,
+            schedulerGraceActive
+        )
+        if sustainedCounterLead then
             -- live_state and heartbeat use independent encrypted Cfx event lanes. A large lead is
-            -- proof that this session can no longer be trusted, but lag/reordering alone cannot
-            -- distinguish a bypass from a congested client. Keep the player contained and force a
-            -- completely fresh session; permanent bans remain reserved for allowlisted,
+            -- meaningful only after a sustained confirmation run. Keep the player contained and
+            -- force a completely fresh session; permanent bans remain reserved for allowlisted,
             -- authenticated post-baseline runtime mutations.
+            WailsSessionSecurityPrivate.logProtectionChannelDesync(
+                src,
+                'live_state_counter_lead',
+                ('lead=%d confirmations=%d duration_ms=%d'):format(
+                    counterLead,
+                    livenessState.counterLeadConfirmations,
+                    WailsSessionSecurityPrivate.timerElapsed(
+                        acceptedAt,
+                        livenessState.counterLeadFirstAt
+                    )
+                )
+            )
             WailsSessionSecurityPrivate.disconnectClientSession(
                 src,
                 '[WailsAC] Client protection channels desynchronized. Please reconnect.'
             )
             return
         end
+    else
+        livenessState.counterLeadConfirmations = 0
+        livenessState.counterLeadFirstAt = 0
     end
 
     -- Release only after the client has MAC-confirmed the repeated ready event. That state also
@@ -9053,60 +9177,72 @@ AddEventHandler('machmaldieseseinedingoderso', function(plaintext, tag)
 end)
 end
 
--- A total heartbeat loss stays reconnect-only unless the encrypted live_state carrier independently
--- proves the client remains active. In that asymmetric case didLiveStateOutliveHeartbeat() has
--- already required two fresh AES-GCM frames after the last Poly1305 heartbeat. Either asymmetry is
--- a broken protection session, but not proof of its cause, so both paths isolate + reconnect. If
--- neither channel is demonstrably active, contain the
--- player immediately after this second confirmation pass: waiting for a NEW WebRTC stream gave a
--- stopped client roughly another 15 seconds of unrestricted play without increasing confidence.
---
--- Confirm-before-act (2026-07-24, added when HEARTBEAT_SEND_INTERVAL_MS/this threshold were
--- lowered): a single borderline pass no longer kicks immediately - it must still be true on
--- the NEXT check pass, CLIENT_HEARTBEAT_CHECK_INTERVAL_MS later, before anything happens. Cutting
--- the absolute slack in half (7000ms -> 2800ms) to get faster
--- typical-case detection meant a single real hitch (asset streaming, a brief server lag spike -
--- this project has hit exactly this false-positive class before, see TRANSPORT_INIT_TIMEOUT_MS's
--- own history) could now plausibly exceed it; this buys back one full check interval of safety
--- margin against that specific case without slowing down genuine, sustained stalls by more than
--- that same one interval.
+-- Heartbeat loss is reconnect-only and never durable ban evidence. Isolation still starts on the
+-- first stale observation, but a kick now needs five consecutive monitor confirmations (normally
+-- about 12-15 seconds total). Before judging any client, the watchdog measures its OWN scheduling
+-- interval: if FXServer delayed this thread, the affected interval is discarded and a bounded
+-- grace window clears accumulated suspicion. This preserves early containment without treating
+-- the server's own hitch as proof against a player.
 CreateThread(function()
     while true do
         Wait(CLIENT_HEARTBEAT_CHECK_INTERVAL_MS)
         local now = GetGameTimer()
+        local schedulerGraceActive, monitorElapsed =
+            WailsSessionSecurityPrivate.noteHeartbeatMonitorTick(now)
+        if monitorElapsed > WailsSessionSecurityPrivate.heartbeatMonitorHitchThresholdMs then
+            logDev(('heartbeat monitor scheduler hitch: elapsed_ms=%d grace_ms=%d'):format(
+                monitorElapsed,
+                WailsSessionSecurityPrivate.heartbeatMonitorHitchGraceMs
+            ))
+        end
         for src, lastSeenAt in pairs(heartbeatLastSeenAt) do
             local checkOk, checkError = pcall(function()
-            if WailsSessionSecurityPrivate.timerElapsed(now, lastSeenAt) > CLIENT_HEARTBEAT_MISS_THRESHOLD_MS then
-                if heartbeatMissPending[src] == lastSeenAt then
-                    -- Still no fresher heartbeat since the previous pass first noticed this - confirmed.
-                    heartbeatMissPending[src] = nil
-                    if didLiveStateOutliveHeartbeat(src, lastSeenAt, now) then
-                        heartbeatWebrtcProbes[src] = nil
-                        heartbeatLastSeenAt[src] = nil
-                        WailsSessionSecurityPrivate.disconnectClientSession(
-                            src,
-                            '[WailsAC]\nClient protection channels desynchronized.\nPlease reconnect.'
-                        )
-                    else
-                        heartbeatWebrtcProbes[src] = nil
-                        heartbeatLastSeenAt[src] = nil
-                        WailsSessionSecurityPrivate.disconnectClientSession(
-                            src,
-                            '[WailsAC]\nHeartbeat timed out.\nPlease reconnect.'
-                        )
-                    end
-                else
-                    -- First time observed past threshold for this lastSeenAt value - give it one
-                    -- more check interval before enforcing a reconnect. Contain the player now so
-                    -- the confirmation window is not usable as unprotected gameplay time. A genuine
-                    -- subsequent heartbeat restores the original routing bucket immediately.
-                    heartbeatMissPending[src] = lastSeenAt
+            if schedulerGraceActive then
+                heartbeatMissPending[src] = nil
+            elseif WailsSessionSecurityPrivate.timerElapsed(now, lastSeenAt)
+                > CLIENT_HEARTBEAT_MISS_THRESHOLD_MS
+            then
+                local pending = heartbeatMissPending[src]
+                if type(pending) ~= 'table' or pending.lastSeenAt ~= lastSeenAt then
+                    pending = { lastSeenAt = lastSeenAt, confirmations = 1 }
+                    heartbeatMissPending[src] = pending
+                    -- Contain on the first stale observation. A genuine subsequent authenticated
+                    -- heartbeat clears this record and restores the original routing bucket.
                     if not heartbeatContainment.isolate(src) then
                         WailsSessionSecurityPrivate.disconnectClientSession(
                             src,
                             '[WailsAC]\nHeartbeat containment failed.\nPlease reconnect.'
                         )
                     end
+                else
+                    pending.confirmations = math.min(
+                        WailsSessionSecurityPrivate.heartbeatMissConfirmations,
+                        (tonumber(pending.confirmations) or 1) + 1
+                    )
+                end
+
+                if pending.confirmations >= WailsSessionSecurityPrivate.heartbeatMissConfirmations then
+                    heartbeatMissPending[src] = nil
+                    heartbeatWebrtcProbes[src] = nil
+                    heartbeatLastSeenAt[src] = nil
+                    local liveStateStillActive = didLiveStateOutliveHeartbeat(src, lastSeenAt, now)
+                    WailsSessionSecurityPrivate.logProtectionChannelDesync(
+                        src,
+                        liveStateStillActive
+                            and 'heartbeat_stale_live_state_active'
+                            or 'heartbeat_stale_all_channels',
+                        ('confirmations=%d stale_ms=%d monitor_ms=%d'):format(
+                            pending.confirmations,
+                            WailsSessionSecurityPrivate.timerElapsed(now, lastSeenAt),
+                            monitorElapsed
+                        )
+                    )
+                    WailsSessionSecurityPrivate.disconnectClientSession(
+                        src,
+                        liveStateStillActive
+                            and '[WailsAC]\nClient protection channels desynchronized.\nPlease reconnect.'
+                            or '[WailsAC]\nHeartbeat timed out.\nPlease reconnect.'
+                    )
                 end
             else
                 heartbeatMissPending[src] = nil

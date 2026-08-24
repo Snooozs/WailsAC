@@ -7035,7 +7035,7 @@ assert.ok(
 const heartbeatEventHandler = blockBetween(
   server,
   "AddEventHandler('machmaldieseseinedingoderso', function(plaintext, tag)",
-  "-- A total heartbeat loss stays reconnect-only unless the encrypted live_state carrier independently",
+  "-- Heartbeat loss is reconnect-only and never durable ban evidence.",
 );
 assert.match(
   client,
@@ -7087,14 +7087,14 @@ assert.match(heartbeatEventHandler, /heartbeatMissPending\[src\] = nil/);
 assert.match(heartbeatEventHandler, /heartbeatContainment\.restore\(src\)/);
 assert.match(
   heartbeatEventHandler,
-  /if noteAcceptedHeartbeat\(src, acceptedAt, clientReadyWitness, securityPulsesReady, policyCurrent\) then/,
+  /if noteAcceptedHeartbeat\([\s\S]*src,[\s\S]*acceptedAt,[\s\S]*clientReadyWitness,[\s\S]*securityPulsesReady,[\s\S]*policyCurrent,[\s\S]*schedulerGraceActive[\s\S]*\) then/,
 );
 assert.match(server, /local HEARTBEAT_READY_EVENT = 'wails:heartbeat:ready'/);
 assert.match(server, /local REQUIRED_HEARTBEAT_SUCCESSES = 3/);
 const noteAcceptedHeartbeatBlock = blockBetween(
   server,
-  "local function noteAcceptedHeartbeat(src, acceptedAt, clientReadyWitness, securityPulsesReady, policyCurrent)",
-  "local function noteAcceptedLiveState",
+  "local function noteAcceptedHeartbeat(",
+  "WailsSessionSecurityPrivate.noteLiveStateCounterLead = function(",
 );
 assert.match(noteAcceptedHeartbeatBlock, /state\.heartbeatTotal = state\.heartbeatTotal \+ 1/);
 assert.match(noteAcceptedHeartbeatBlock, /if clientReadyWitness then\s*\n\s*state\.clientReadyConfirmed = true/);
@@ -7222,12 +7222,12 @@ assert.doesNotMatch(
 );
 assert.match(heartbeatEventHandler, /heartbeatLiveStateCounters\[src\] = liveStateCounter/);
 assert.match(
-  heartbeatEventHandler,
-  /liveStateCounter \+ WailsSessionSecurityPrivate\.liveStateHeartbeatCounterSlack/,
+  server,
+  /acceptedLiveStateCounter - heartbeatLiveStateCounter[\s\S]*liveStateHeartbeatCounterSlack/,
 );
 assert.match(
   heartbeatEventHandler,
-  /acceptedLiveStateCounter[\s\S]*liveStateHeartbeatCounterSlack[\s\S]*disconnectClientSession\([\s\S]*Client protection channels desynchronized/,
+  /noteLiveStateCounterLead\([\s\S]*if sustainedCounterLead then[\s\S]*disconnectClientSession\([\s\S]*Client protection channels desynchronized/,
 );
 assert.doesNotMatch(
   heartbeatEventHandler,
@@ -7397,12 +7397,12 @@ assert.match(
   "the heartbeatDeadline kick must be a sibling of the initDeadline check (closed with its own 'end' first), not nested inside it",
 );
 
-// A total heartbeat loss and selective one-lane suppression are both reconnect-only. The latter is
-// enforced only after both channels were established, the missing lane crossed its stale window,
-// and the remaining lane supplied two independently authenticated fresh frames.
+// A total heartbeat loss and selective one-lane suppression are both reconnect-only. Early
+// isolation remains, while reconnect enforcement requires a sustained multi-pass confirmation.
+// A watchdog interval delayed by FXServer itself must clear suspicion and open bounded grace.
 const heartbeatMonitorLoop = blockBetween(
   server,
-  "-- A total heartbeat loss stays reconnect-only",
+  "-- Heartbeat loss is reconnect-only and never durable ban evidence.",
   "AddEventHandler('wails:transport:v2:violation'",
 );
 assert.match(
@@ -7412,21 +7412,35 @@ assert.match(
 );
 assert.match(heartbeatMonitorLoop, /if not checkOk then/);
 assert.match(heartbeatMonitorLoop, /Heartbeat monitor recovered from an internal check error/);
-const heartbeatMissLoop = blockBetween(
-  server,
-  "if WailsSessionSecurityPrivate.timerElapsed(now, lastSeenAt) > CLIENT_HEARTBEAT_MISS_THRESHOLD_MS then",
-  "AddEventHandler('wails:transport:v2:violation'",
-);
+const heartbeatMissLoop = heartbeatMonitorLoop;
 assert.match(heartbeatMissLoop, /WailsSessionSecurityPrivate\.disconnectClientSession\([\s\S]*Heartbeat timed out/);
 assert.match(heartbeatMissLoop, /didLiveStateOutliveHeartbeat\(src, lastSeenAt, now\)/);
 assert.match(heartbeatMissLoop, /Client protection channels desynchronized/);
 assert.doesNotMatch(heartbeatMissLoop, /reportAndBanPlayer/);
+assert.match(server, /heartbeatMissConfirmations = 5/);
+assert.match(server, /heartbeatMonitorHitchThresholdMs = 3500/);
+assert.match(server, /heartbeatMonitorHitchGraceMs = 8000/);
+assert.match(
+  server,
+  /noteHeartbeatMonitorTick = function\(now\)[\s\S]*elapsed > WailsSessionSecurityPrivate\.heartbeatMonitorHitchThresholdMs[\s\S]*heartbeatSchedulerGraceUntil[\s\S]*for src in pairs\(heartbeatMissPending\)[\s\S]*heartbeatMissPending\[src\] = nil/,
+  "a delayed FXServer watchdog interval must open bounded grace and discard accumulated misses",
+);
+assert.match(
+  heartbeatMissLoop,
+  /if schedulerGraceActive then\s*heartbeatMissPending\[src\] = nil\s*elseif WailsSessionSecurityPrivate\.timerElapsed\(now, lastSeenAt\)/,
+  "the watchdog must reject its own delayed interval before judging any client heartbeat",
+);
 assert.match(server, /local heartbeatContainment = \{[\s\S]*bucketBase = 2050000000/);
 assert.match(server, /heartbeatContainment\.isolate = function\(src\)/);
 assert.match(server, /heartbeatContainment\.restore = function\(src\)/);
 assert.match(
   heartbeatMissLoop,
-  /heartbeatMissPending\[src\] = lastSeenAt\s*\n\s*if not heartbeatContainment\.isolate\(src\) then/,
+  /pending = \{ lastSeenAt = lastSeenAt, confirmations = 1 \}[\s\S]*heartbeatMissPending\[src\] = pending[\s\S]*if not heartbeatContainment\.isolate\(src\) then/,
+);
+assert.match(
+  heartbeatMissLoop,
+  /pending\.confirmations >= WailsSessionSecurityPrivate\.heartbeatMissConfirmations[\s\S]*logProtectionChannelDesync[\s\S]*disconnectClientSession/,
+  "a stale lane must survive the full confirmation budget before reconnect enforcement",
 );
 assert.match(
   heartbeatMissLoop,
@@ -7608,8 +7622,15 @@ assert.match(secureLiveStateHandler, /luaCounter <= lastLuaCounter/);
 assert.match(secureLiveStateHandler, /secureLiveStateCounters\[src\] = luaCounter/);
 assert.match(secureLiveStateHandler, /clientLiveState\[src\] = state/);
 assert.match(secureLiveStateHandler, /noteAcceptedLiveState\(src, GetGameTimer\(\)\)/);
-assert.match(server, /local CROSS_CHANNEL_REQUIRED_SUCCESSES = 2/);
-assert.match(server, /local CROSS_CHANNEL_LIVE_STATE_FRESHNESS_MS = 2500/);
+assert.match(server, /local CROSS_CHANNEL_REQUIRED_SUCCESSES = 4/);
+assert.match(server, /local CROSS_CHANNEL_LIVE_STATE_FRESHNESS_MS = 3500/);
+assert.match(server, /crossChannelCounterLeadConfirmations = 4/);
+assert.match(server, /crossChannelCounterLeadMinMs = 6000/);
+assert.match(
+  server,
+  /noteLiveStateCounterLead = function\([\s\S]*counterLeadConfirmations[\s\S]*crossChannelCounterLeadConfirmations[\s\S]*crossChannelCounterLeadMinMs/,
+  "counter distance must be sustained across several authenticated heartbeat observations",
+);
 assert.match(server, /local function didLiveStateOutliveHeartbeat\(src, lastHeartbeatAt, now\)/);
 assert.match(server, /state\.heartbeatEstablished/);
 assert.match(server, /state\.liveStateSuccessesSinceHeartbeat >= CROSS_CHANNEL_REQUIRED_SUCCESSES/);
@@ -7619,24 +7640,98 @@ assert.match(
 );
 assert.match(server, /crossChannelLiveness\[src\] = nil/);
 
-// Confirm-before-act (2026-07-24, added when the send interval was lowered and cut the absolute
-// jitter margin in half): a single borderline pass must not kick directly - the kick must
-// be gated behind the heartbeatMissPending equality check confirming a SECOND consecutive pass,
-// and marking a first observation (heartbeatMissPending[src] = lastSeenAt) must come AFTER that
-// same gate in source order, i.e. inside its "not yet confirmed" branch, not before it.
+const heartbeatSchedulerHelpers = blockBetween(
+  server,
+  "WailsSessionSecurityPrivate.isHeartbeatSchedulerGraceActive = function(now)",
+  "-- Returns true only after both authenticated lanes were established",
+);
+const heartbeatCounterLeadHelper = blockBetween(
+  server,
+  "WailsSessionSecurityPrivate.noteLiveStateCounterLead = function(",
+  "-- Returns true only once two valid live_state frames",
+);
+const heartbeatHitchVm = lauxlib.luaL_newstate();
+lualib.luaL_openlibs(heartbeatHitchVm);
+const heartbeatHitchVector = `
+  local WailsSessionSecurityPrivate = {
+    timerModulus = 4294967296,
+    timerHalfRange = 2147483648,
+    heartbeatMonitorLastCheckAt = 1000,
+    heartbeatSchedulerGraceUntil = 0,
+    heartbeatMonitorHitchThresholdMs = 3500,
+    heartbeatMonitorHitchGraceMs = 8000,
+    liveStateHeartbeatCounterSlack = 8,
+    crossChannelCounterLeadConfirmations = 4,
+    crossChannelCounterLeadMinMs = 6000,
+  }
+  function WailsSessionSecurityPrivate.timerDelta(later, earlier)
+    local delta = ((later % WailsSessionSecurityPrivate.timerModulus)
+      - (earlier % WailsSessionSecurityPrivate.timerModulus))
+      % WailsSessionSecurityPrivate.timerModulus
+    if delta >= WailsSessionSecurityPrivate.timerHalfRange then
+      delta = delta - WailsSessionSecurityPrivate.timerModulus
+    end
+    return delta
+  end
+  function WailsSessionSecurityPrivate.timerElapsed(later, earlier)
+    local delta = WailsSessionSecurityPrivate.timerDelta(later, earlier)
+    return delta >= 0 and delta or 0
+  end
+  function WailsSessionSecurityPrivate.timerReached(now, deadline)
+    return WailsSessionSecurityPrivate.timerDelta(now, deadline) >= 0
+  end
+  local heartbeatMissPending = {}
+
+  ${heartbeatSchedulerHelpers}
+  ${heartbeatCounterLeadHelper}
+
+  local grace, elapsed = WailsSessionSecurityPrivate.noteHeartbeatMonitorTick(3000)
+  assert(grace == false and elapsed == 2000)
+  heartbeatMissPending[7] = { lastSeenAt = 1000, confirmations = 4 }
+  grace, elapsed = WailsSessionSecurityPrivate.noteHeartbeatMonitorTick(7000)
+  assert(grace == true and elapsed == 4000)
+  assert(heartbeatMissPending[7] == nil)
+  assert(WailsSessionSecurityPrivate.isHeartbeatSchedulerGraceActive(14000) == true)
+  assert(WailsSessionSecurityPrivate.isHeartbeatSchedulerGraceActive(15000) == false)
+
+  local state = { counterLeadConfirmations = 0, counterLeadFirstAt = 0 }
+  local enforced, lead = WailsSessionSecurityPrivate.noteLiveStateCounterLead(state, 1000, 20, 10, false)
+  assert(enforced == false and lead == 10 and state.counterLeadConfirmations == 1)
+  assert(WailsSessionSecurityPrivate.noteLiveStateCounterLead(state, 3000, 22, 12, false) == false)
+  assert(WailsSessionSecurityPrivate.noteLiveStateCounterLead(state, 5000, 24, 14, false) == false)
+  assert(WailsSessionSecurityPrivate.noteLiveStateCounterLead(state, 7000, 26, 16, false) == true)
+  assert(state.counterLeadConfirmations == 4)
+  assert(WailsSessionSecurityPrivate.noteLiveStateCounterLead(state, 9000, 20, 18, false) == false)
+  assert(state.counterLeadConfirmations == 0 and state.counterLeadFirstAt == 0)
+  assert(WailsSessionSecurityPrivate.noteLiveStateCounterLead(state, 10000, 40, 10, true) == false)
+  assert(state.counterLeadConfirmations == 0 and state.counterLeadFirstAt == 0)
+`;
+const heartbeatHitchStatus = lauxlib.luaL_dostring(
+  heartbeatHitchVm,
+  to_luastring(heartbeatHitchVector),
+);
+const heartbeatHitchError = heartbeatHitchStatus === lua.LUA_OK
+  ? ""
+  : to_jsstring(lua.lua_tostring(heartbeatHitchVm, -1));
+lua.lua_close(heartbeatHitchVm);
+assert.equal(
+  heartbeatHitchStatus,
+  lua.LUA_OK,
+  `heartbeat hitch/counter confirmation regression failed: ${heartbeatHitchError}`,
+);
+
+// Confirm-before-act: isolation begins on the first stale observation, but enforcement needs five
+// consecutive watchdog confirmations. A new heartbeat timestamp or scheduler-hitch grace clears
+// the pending run, so disjoint lag spikes can never accumulate into a reconnect.
 assert.match(server, /local heartbeatMissPending = \{\}/);
-assert.match(heartbeatMissLoop, /if heartbeatMissPending\[src\] == lastSeenAt then/);
-assert.match(heartbeatMissLoop, /heartbeatMissPending\[src\] = lastSeenAt/);
+assert.match(heartbeatMissLoop, /type\(pending\) ~= 'table' or pending\.lastSeenAt ~= lastSeenAt/);
+assert.match(heartbeatMissLoop, /pending = \{ lastSeenAt = lastSeenAt, confirmations = 1 \}/);
+assert.match(heartbeatMissLoop, /pending\.confirmations = math\.min\(/);
 const heartbeatTimeoutReason = "'[WailsAC]\\nHeartbeat timed out.\\nPlease reconnect.'";
 assert.ok(
-  heartbeatMissLoop.indexOf("if heartbeatMissPending[src] == lastSeenAt then")
+  heartbeatMissLoop.indexOf("pending.confirmations >= WailsSessionSecurityPrivate.heartbeatMissConfirmations")
     < heartbeatMissLoop.indexOf(heartbeatTimeoutReason),
-  "the kick must be gated behind the confirm check, not run on the first observation",
-);
-assert.ok(
-  heartbeatMissLoop.indexOf(heartbeatTimeoutReason)
-    < heartbeatMissLoop.indexOf("heartbeatMissPending[src] = lastSeenAt"),
-  "marking a first observation must be the ELSE of the confirm check, i.e. appear after the confirmed branch's own kick/ban calls in source order",
+  "the kick must be gated behind the five-pass confirmation check",
 );
 assert.match(server, /heartbeatMissPending\[src\] = nil/);
 
