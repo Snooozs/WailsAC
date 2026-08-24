@@ -189,26 +189,17 @@ Panel/
     einer veralteten Version strikt `update_only`. Mit aktiviertem Auto-Update aktualisiert sich
     auch eine Admin-Lizenz weiterhin normal, weil `getUpdate` im vollen Sitzungsmodus verfügbar
     bleibt.
-  - **Bekannter Bug in FXServers Lua↔JS-Bridge (gefunden 2026-07-12 beim ersten echten Testlauf,
-    zweite/finale Erkenntnis nach weiterem Testen):** ursprünglich dachten wir, nur rejectete
-    JS-Promises würden von `Citizen.Await()` verschluckt (kommt als `nil` zurück statt als
-    Lua-Error). Ein zweiter echter Testlauf zeigte aber: **auch erfolgreich resolvte Promises
-    gehen verloren**, sobald sie über mehrere Ticks hinweg async settlen (HTTP-Request +
-    WebSocket-Handshake) — der komplette Trace auf JS-Seite (console.log direkt in die
-    FXServer-Konsole, umgeht die Bridge komplett) zeigte Auth erfolgreich, WS "open", erste
-    Message empfangen, `resolve(...)` stand unmittelbar bevor — und trotzdem kam in Lua `nil`
-    an. Fazit: **der Promise-Rückgabewert eines JS-Exports ist in dieser FXServer-Version
-    grundsätzlich nicht vertrauenswürdig, sobald async über mehrere Ticks gegangen wird** — nicht
-    nur bei Rejections. Deshalb kompletter Umbau: `stuff/server/ingress.js` gibt aus Exports
-    keinen Promise mehr zurück, der von Lua ge-awaited wird, sondern schickt das Ergebnis per
-    `TriggerEvent('wails:internal:result', requestId, json)` zurück — dasselbe Event-System, das
-    für alles andere in FXServer benutzt wird (RegisterServerEvent/AddEventHandler), nachweislich
-    zuverlässig, anders als das Promise-Marshaling. `stuff/server/main.lua`s `callIngress()`
-    erzeugt pro Call eine `requestId` + ein eigenes `promise.new()`, wartet per `Citizen.Await()`
-    auf dieses EIGENE Promise (nicht das des Exports), das aus dem `AddEventHandler` heraus
-    resolved wird, mit Timeout-Fallback (`{ok=false, error='timeout'}` statt für immer zu hängen).
-    Neue Exports/Handler müssen dieses Muster weiterführen (requestId-Parameter + `deliver()` in
-    JS, `callIngress()` in Lua), nicht zum alten "Promise zurückgeben" Muster zurückfallen.
+  - **JS-Export-Ergebnisse laufen über Events, nicht über Promise-Rückgabewerte.** FXServers
+    Lua↔JS-Bridge verliert async Promise-Ergebnisse aus Exports zuverlässig, sobald sie über
+    mehrere Ticks hinweg settlen (bestätigt: nicht nur Rejections, auch erfolgreich resolvte
+    Promises). Deshalb gibt `stuff/server/ingress.js` aus Exports keinen Promise zurück, der von
+    Lua ge-awaited wird, sondern schickt das Ergebnis per
+    `TriggerEvent('wails:internal:result', requestId, json)` zurück. `stuff/server/main.lua`s
+    `callIngress()` erzeugt pro Call eine `requestId` + ein eigenes `promise.new()`, wartet per
+    `Citizen.Await()` auf dieses EIGENE Promise (nicht das des Exports), mit Timeout-Fallback
+    (`{ok=false, error='timeout'}`). Neue Exports/Handler müssen dieses Muster weiterführen
+    (requestId-Parameter + `deliver()` in JS, `callIngress()` in Lua), nicht zum "Promise
+    zurückgeben"-Muster zurückfallen.
 - **IP-Pinning**: `License.serverIp` (kein Port, `@unique`) bindet eine Lizenz an genau eine
   Server-IP, editierbar im Panel auf der Server-Übersichtsseite (`Server-Details`-Karte). Strikt:
   matcht keine `License.serverIp` die IP des `/auth`-Callers, blockt `apps/ingress-api` mit
@@ -336,117 +327,48 @@ neue `Member`-Schema erlaubt bereits `userId: null` + `discordId` direkt auf dem
 der Haupt-Anwendungsfall (Server-Einladung ohne bestehenden Account) ist damit schon abgedeckt.
 
 **Stand (2026-07-13): Payment-Integration, echte TOTP-2FA und Remote-Konsolenbefehle sind
-geschlossen** (siehe oben). Was noch aussteht: echte Heleket-/Discord-Bot-Zugangsdaten in
-`apps/server/.env` eintragen, Remote-Konsole live testen, und die client-seitige
-Cheat-Erkennung – siehe direkt darunter, aktuell in einer zweiten Iteration.
+geschlossen** (siehe oben).
 
-**Client-seitige Cheat-Erkennung – erste Iteration verworfen, Native Invoker als Fundament
-gebaut (2026-07-13):** Eine erste Runde mit allen 17 Detection-Typen aus der
-Panel-Konfigurationsseite wurde gebaut, dann vom Nutzer komplett gelöscht ("totarsch") mit der
-Begründung: die Detections verlassen sich auf native Aufrufe (`GetEntityHealth`,
-`GetEntitySpeed`, etc.), die von einem external injizierten Mod-Menü auf Engine-Ebene gehookt
-werden können – dann lügt der native Aufruf auch unsere eigene Erkennung an, über genau den
-Kanal, den wir zur Erkennung nutzen. Berechtigter Einwand.
+**Native-Invoker (`Wails.Native`).** Der erste Block in `Wails/stuff/client/client.lua` (muss
+innerhalb des fusionierten Chunks zwingend zuerst laufen) snapshottet alle aufzählbaren globalen
+Funktionen/Tabellen in `_G` in `Wails.Native`, eingefroren gegen Überschreiben. Für eine Allowlist
+bekannter statischer Stdlib-Tabellen (`string`/`table`/`math`/`os`/`debug`/`json`/`utf8`/
+`coroutine`) wird zusätzlich der Inhalt eingefroren (schützt auch gegen In-Place-Manipulation wie
+`string.format = ...`). FiveMs dynamische Proxy-Globals (`Entity`/`Player`/`GlobalState`/
+`LocalPlayer`) bekommen bewusst nur eine reine Referenz, kein Deep-Freeze (würde ihr
+Live-Verhalten kaputt machen). GTA-Game-Natives werden dynamisch über `_G.__index` aufgelöst und
+deshalb einzeln per Name zusätzlich gesichert. Der `Native`-Slot selbst ist gegen komplettes
+Ersetzen geschützt; der Rest der `Wails`-Tabelle bleibt normal mutable (z.B. wird
+`Wails.DetectionConfig` legitim zweimal gesetzt: Platzhalter beim Laden, echte Config bei
+`wails:init`). Das schützt gegen Manipulation **innerhalb derselben Lua-Ressourcenumgebung**,
+ausdrücklich **nicht** gegen Engine-Ebene-Native-Hooking unterhalb der Lua-VM – dafür gibt es
+keine Lua-seitige Lösung, der Gegenzug ist server-autoritative Prüfung (siehe unten). Konsumierender
+Code muss durchgängig `Wails.Native.*`/die private `secureSend(...)` nutzen statt bare Globals –
+ein Invoker allein schützt nichts, wenn der eigene Code ihn nicht benutzt.
 
-Recherche im Altprojekt (`WailsAC/Wails/stuff/client/main.lua`) ergab: es gab dort bereits ein
-`Wails.Native`/`Wails.Lua`-System (~62 kuratierte Natives + Lua-Stdlib-Funktionen, in eine
-Tabelle kopiert und per Metatable gegen Überschreiben eingefroren) – aber das schützt nur gegen
-Manipulation **innerhalb derselben Lua-Ressourcenumgebung** (z.B. falls eigener Code später
-versehentlich einen Global überschreibt), nicht gegen das eigentlich beschriebene Problem
-(Engine-Ebene-Hook unterhalb der Lua-VM). Das ist strukturell unmöglich aus reinem Lua zu lösen
-– der gecachte Funktionsverweis ruft am Ende denselben gehookten Dispatch-Pfad auf.
+Ein Bootstrap-Selbstcheck ganz am Anfang des Invoker-Blocks prüft, ob
+`setmetatable`/`pairs`/`next`/`rawget`/`rawset`/`type`/`tostring`/`ipairs`/`pcall` überhaupt noch
+echte Funktionen sind, *bevor* der Snapshot-Loop sie benutzt. Schlägt das fehl, feuert
+`TriggerServerEvent('wails:bootstrapCompromised', primitiveName)` (bare Global, da der Snapshot an
+dieser Stelle noch nicht existiert). Der Server-Handler dafür bannt **ohne Session-Token-Prüfung**
+(unnötig, da `source` server-seitig ohnehin nicht fälschbar ist) und ohne `Wails.IsEnabled`-Gate –
+dieses eine Signal ist eindeutig genug, um immer zu bannen, anders als die optionalen
+Gameplay-Detection-Typen. Bleibt eine strukturelle Grenze: läuft die Injection vor unserem Code,
+kann sich selbst der Invoker nicht mehr korrekt aufbauen.
 
-Gebaut: der erste Block in `Wails/stuff/client/client.lua` (muss innerhalb des fusionierten Chunks
-zwingend zuerst laufen) snapshottet alle **aufzählbaren** globalen Funktionen/Tabellen in `_G`
-(Lua-Stdlib + CitizenFX-Framework-Globals) in `Wails.Native`, eingefroren per Metatable gegen
-Überschreiben einzelner Einträge. GTA-Game-Natives gehören ausdrücklich nicht zu dieser Menge:
-FiveM löst sie dynamisch über `_G.__index` auf, weshalb benötigte Infrastruktur-Natives einzeln per
-Name gesichert werden müssen. Der `Native`-Slot selbst ist gegen komplettes Ersetzen
-(`Wails.Native = {}`)
-geschützt (der Rest der `Wails`-Tabelle bleibt bewusst normal mutable, z.B. wird
-`Wails.DetectionConfig` legitim zweimal gesetzt: Platzhalter `{}` beim Laden, dann echte Config
-bei `wails:init` – ein Freeze der ganzen Tabelle hätte das kaputt gemacht). Ausführlich im
-Datei-Header dokumentiert, was das schützt (Same-Environment-Lua-Manipulation) und was **nicht**
-(Engine-Ebene-Native-Hooking eines externen Mod-Menüs – dafür gibt es keine Lua-seitige Lösung,
-der eigentliche Gegenzug ist server-autoritative Prüfung, z.B. über OneSync wie in
-`stuff/server/live-state.lua` bereits genutzt, da der dedizierte Server-Prozess von einem
-client-seitigen Mod-Menü nicht erreichbar ist).
-
-**Härtungsrunde 2 (2026-07-13, gleicher Tag):** Nutzer zeigte einen echten, konkreten
-Mod-Menü-Payload (Ziel: eine andere, fremde Anticheat-Resource namens "ElectronAC"), der u.a.
-`string`/`table`/`math`/`debug` komplett auf `nil` setzt, `setmetatable`/`pairs`/etc. auf No-Ops
-umbiegt, gezielte Natives (`GetEntityHealth` → immer 200, `GetPlayerInvincible` → immer false,
-`GetSelectedPedWeapon` → hartkodierter Hash, etc.) faked, und `TriggerServerEvent` so umwickelt,
-dass Aufrufe mit einem 64-Zeichen-Event-Namen (typisches Muster für Session-Token-artige
-Report-Events) stillschweigend verworfen werden. Zwei konkrete, dadurch aufgedeckte Lücken
-gefixt:
-1. Der Invoker snapshottete bis dahin nur **Funktionen**, keine **Tabellen** – `string = nil`
-   wäre also gar nicht abgefangen worden. Jetzt werden auch Tabellen gesnapshottet: für eine
-   Allowlist bekannter statischer Stdlib-Tabellen (`string`/`table`/`math`/`os`/`debug`/`json`/
-   `utf8`/`coroutine`) wird zusätzlich der Inhalt eingefroren (schützt auch gegen
-   In-Place-Manipulation einzelner Mitglieder wie `string.format = ...`), alles andere (z.B.
-   FiveMs dynamische Proxy-Globals `Entity`/`Player`/`GlobalState`/`LocalPlayer`, die für
-   Live-State-Zugriff Metatables nutzen, keine statischen Daten) bekommt bewusst nur eine reine
-   Referenz – ein Deep-Freeze hätte deren Live-Verhalten kaputt gemacht.
-2. **Der eigentliche Verbraucher-Code hat den Invoker gar nicht genutzt** – `main.lua`s
-   `Wails.Report` rief bare `TriggerServerEvent` auf statt `Wails.Native.TriggerServerEvent`,
-   genau die im gezeigten Payload angegriffene Funktion. Invoker allein schützt nichts, wenn der
-   eigene Code ihn nicht benutzt. Gefixt in `main.lua` (RegisterNetEvent/AddEventHandler/
-   TriggerServerEvent) und `webrtc.lua` (zusätzlich RegisterNUICallback/SendNUIMessage/
-   json.encode/json.decode/pcall) – beide nutzen jetzt durchgängig `Wails.Native.*`.
-
-Zusätzlich ein Bootstrap-Selbstcheck ganz am Anfang des Invoker-Blocks in `client.lua`: prüft, ob
-`setmetatable`/`pairs`/`next`/`rawget`/`rawset`/`type`/`tostring`/`ipairs`/`pcall` überhaupt noch echte Funktionen sind,
-*bevor* der Snapshot-Loop versucht sie zu benutzen. Das ist die strukturelle Grenze aus Punkt 2
-oben (`client.lua`-Abschnitt "WHAT THIS DOES NOT PROTECT AGAINST") – falls die Injection vor
-unserem Code läuft, kann selbst der Invoker sich nicht mehr korrekt aufbauen.
-
-**Bootstrap-Kompromittierung bannt sofort, nicht nur Logging (2026-07-13, gleicher Tag,
-direkt danach):** Nutzer explizit: "nix da mit printen aber, sobald ein spieler detected wird
-direkt bannen" – ein reiner Log-Eintrag im F8-Client-Konsolenfenster erreicht niemanden, der
-tatsächlich reagieren könnte, während der Cheater selbst genau dieses Fenster sieht und es
-ignoriert. `invoker.lua`s Bootstrap-Check feuert bei Fehlschlag jetzt `TriggerServerEvent(
-'wails:bootstrapCompromised', primitiveName)` (bare Global, da der Snapshot an dieser Stelle noch
-gar nicht existiert – es gibt nichts anderes, worüber der Call laufen könnte). Neuer
-Server-Handler in `stuff/server/main.lua` (`wails:bootstrapCompromised`) bannt **ohne
-Session-Token-Prüfung** – es gibt zu diesem Zeitpunkt im Verbindungsaufbau noch kein Token, aber
-das ist unbedenklich, da `source` server-seitig immer die echte auslösende Verbindung ist (ein
-Client kann das nicht gegenüber FXServer fälschen) – kann also nie einen anderen Spieler treffen
-als den, der es tatsächlich ausgelöst hat. Nutzt dieselbe geteilte `reportAndBanPlayer(src,
-detectionType, reason)`-Funktion wie `wails:reportDetection` (aus dessen Body extrahiert, um
-Duplizierung zu vermeiden). Kein Config-Gate über `Wails.IsEnabled` – dieses eine Signal ist so
-eindeutig, dass es immer bannt, nicht optional wie die Gameplay-Detection-Typen.
-
-**Nutzer-Entscheidung (2026-07-13): erstmal bewusst KEINE Detection-Logik.** Auf die Nachfrage,
-wie die Detections jetzt aufgebaut werden sollen, kam die Antwort: "du sollst nur die natives
-saven sodass sie nicht manipuliert werden können, keine detections schreiben. und du sollst uns
-gegen bypass versuche absichern" – der Scope ist also bewusst auf den Invoker/die
-Infrastruktur-Härtung begrenzt, keine Gameplay-Detections (Teleport/SpeedHack/etc.) schreiben,
-bis das explizit wieder angefordert wird.
-
-**Server-autoritative Trusted-State-Foundation (2026-07-13, gleicher Tag, direkt danach):** Auf
-die Nachfrage "wie können wir uns denn gegen [Engine-Ebene-Native-Hooking] schützen" – ehrliche
-Antwort: gar nicht auf Lua-Ebene, ABER die meisten echten Cheats (Teleport/SpeedHack/
-Invincibility/InfiniteAmmo) ändern den *echten* Spielzustand über legitime Native-Calls
-(`SetEntityCoords`/`SetEntityHealth`/etc.), und dieser echte Zustand wird über OneSync repliziert
-– ein client-seitiger Native-Hook kann nur belügen, was der eigene Client über sich selbst
-*abfragt*, nicht was tatsächlich übers Netzwerk an den Server repliziert wird. Nutzer bestätigte
-("ja"): `stuff/server/server.lua`s `readTrustedPlayerState()` (bisher: Position/Health/Armor/
-Heading/Ping/Status) erweitert um `speed` (`GetEntitySpeed`), `weapon`+`ammo`
-(`GetSelectedPedWeapon`/`GetAmmoInPedWeapon`) und `vehicle` (Model/Speed/Health, falls im
-Fahrzeug) – alles serverseitig über OneSync gelesen, für einen client-seitigen Mod-Menü
-unerreichbar, da anderer Prozess. Die Funktion ist jetzt zusätzlich als `Wails.GetTrustedPlayerState`
-exportiert, damit ein *zukünftiger* serverseitiger Check sie direkt aufrufen kann, ohne über
-die Panel/Redis/ingress-api-Pipeline gehen zu müssen. **Bewusst NICHT gemacht:** keine
-Interpretation/Bewertung dieser Werte (kein "ist das ein Cheat"-Urteil) – nur die vertrauenswürdige
-Lesefunktion selbst, exakt wie beim Client-Invoker nur serverseitig. Für die reine Panel-Anzeige
-gibt es daneben `readPlayerState()`: Sie darf fehlende OneSync-Werte durch streng begrenzte,
-client-gemeldete Display-Telemetrie ergänzen. Dieser Fallback fließt ausdrücklich NICHT in
-`Wails.GetTrustedPlayerState` und darf niemals für Detections oder Ban-Entscheidungen verwendet
-werden. `livePlayerSchema` und die Frontend-Typen führen die Felder inzwischen vollständig bis ins
-Panel durch. Die eine ehrliche Grenze bleibt bestehen und ist nicht lösbar: rein lokaler, nie
-replizierter Zustand (z.B. `GetGameplayCamRot`, wofür der
-Server naturgemäß kein Äquivalent hat) hat keinen server-autoritativen Gegencheck.
+**Server-autoritative Trusted-State (`Wails.GetTrustedPlayerState`).** Die meisten echten Cheats
+(Teleport/SpeedHack/Invincibility/InfiniteAmmo) ändern den *echten* Spielzustand über legitime
+Native-Calls, und dieser wird über OneSync repliziert – ein client-seitiger Native-Hook kann nur
+belügen, was der eigene Client über sich selbst abfragt, nicht was tatsächlich übers Netzwerk an
+den Server repliziert wird. `stuff/server/server.lua`s `readTrustedPlayerState()` liest Position/
+Health/Armor/Heading/Ping/Status/Speed/Weapon/Ammo/Vehicle ausschließlich über OneSync (für ein
+Mod-Menü unerreichbar, da anderer Prozess) und trifft dabei bewusst kein Cheat-Urteil – nur die
+vertrauenswürdige Lesefunktion, exportiert für künftige serverseitige Checks. Getrennt davon:
+`readPlayerState()` für reine Panel-Anzeige darf fehlende OneSync-Werte durch begrenzte
+client-gemeldete Display-Telemetrie ergänzen – dieser Fallback fließt NIE in
+`Wails.GetTrustedPlayerState` und darf nie für Detections/Bans verwendet werden. Rein lokaler, nie
+replizierter Zustand (z.B. `GetGameplayCamRot`) hat strukturell keinen server-autoritativen
+Gegencheck.
 
 **Persistenz-/Integrations-Härtung (2026-07-26):**
 - `License.settings` wird bei Auth und Hot-Updates als strikt gesäubertes
@@ -529,68 +451,29 @@ KEINE Vertrauensgrenze – der Client kennt sein eigenes Token). Die Härtung si
   keine legitimen Spieler oder Population mehr beeinflussen. Schlägt ein nicht garantierter Ban
   fehl, wird der vorherige Bucket wiederhergestellt; erfolgreiche bzw. sofort durchgesetzte
   Tamper-Bans bleiben bis zum Drop isoliert.
-- **Ban-Evidence: 3s Vorlauf + 2s Nachlauf, Video; Screenshot serverseitig aus Frame 1
-  (Stand 2026-07-22, von Claude).** `web/ui.js` hält den Video-Ringbuffer in 500ms-Slices, friert
-  bei der serverseitigen Capture-Anforderung die letzten 3 Sekunden ein und ergänzt 2 Sekunden
-  Post-Roll. Läuft in 2KB-Chunks über den verschlüsselten `evidence_upload`-Pfad. Ingress schreibt
-  `clip.webm`, hasht ihn und das Ban-Detail zeigt den daraus abgeleiteten Screenshot an.
-  **Kein separates Client-Screenshot mehr** — kostete vorher eine komplette zusätzliche
-  Upload-Runde, bevor `handleEvidenceFinalize` zurückkehren konnte, worauf server.lua's
-  `requestBanEvidence` blockierend wartet, bevor der eigentliche Ban+Kick passiert. Entfernt, um
-  den Spieler schneller zu bannen: `extractFirstFrameScreenshot()` zieht per `ffmpeg -i clip.webm
-  -frames:v 1 -q:v 80 screenshot.webp` den ersten Frame selbst — unawaited im Hintergrund, damit
-  ein fehlender/fehlgeschlagener ffmpeg-Lauf nie den Ban verzögert (`manifest.json` startet mit
-  `screenshotAvailable:false`, wird nachträglich auf `true` gesetzt). `evidenceHash` hasht nur noch
-  das Video. `Dockerfile` installiert `ffmpeg` per `apk add` im Runtime-Image.
-  **Regression Nr. 2 (gefunden und gefixt 2026-07-22 von Claude, nach dem Wails-Chat-Handoff):**
-  die 4KB-Chunk-Größe war am 2026-07-18 gegen einen DIREKTEN, unverschlüsselten
-  `TriggerServerEvent` austariert. Seit Secure Transport v2 (s.u.) läuft aber auch
-  `evidence_upload` durch die AES-256-GCM+Base64+Envelope-Verpackung — das bläht jeden Chunk um
-  ~40% auf und schob den realen Wire-Frame wieder in Richtung/über dieselbe Ceiling, gegen die der
-  18.07.-Fix gebaut war. Kein Test hier schickt je einen echten Frame über reales
-  FXServer-Networking (die Tests prüfen nur Regex-Muster im Quelltext), weshalb das lautlos
-  durchrutschte — exakt dasselbe Bug-Muster wie beim ersten Mal, eine Schicht tiefer. Chunk-Größe
-  auf 2KB roh reduziert (ui.js), die davon abhängigen Zähl-Obergrenzen in `server.lua`
-  (4200/1100 statt 2100/512) und `handlers.ts`s Zod-Schema entsprechend mitgezogen. **Noch nicht
-  vom User auf dem echten Server bestätigt.**
-  **Der eigentliche, in Produktions-Logs bestätigte Bug lag aber woanders (gefixt 2026-07-22 von
-  Claude, direkt danach, per SSH auf den echten Server verifiziert):** `apps/ingress-api/src/ws.ts`s
-  `ws.on("message", async (raw) => {...})` startete für jede eingehende Nachricht eine NEUE,
-  nebenläufige Ausführung — Node's EventEmitter wartet nicht darauf, dass ein vorheriger
-  async-Listener-Aufruf fertig ist, bevor der nächste losläuft. Das ließ `evidenceChunk`-Nachrichten
-  (schneller, rein synchroner Map-Lookup) gegen `evidenceStart` (macht echtes Filesystem-I/O —
-  `mkdir` + zwei `writeFile` — bevor `evidenceUploads.set(...)` aufgerufen wird) gewinnen: Chunks
-  trafen ein und wurden mit `invalid_capture_state` abgelehnt, bevor `evidenceStart`s eigene
-  await-Kette überhaupt fertig war. Live in den Produktions-Logs bestätigt: bei einem echten Testban
-  wurden alle 125 Chunks einer Aufnahme innerhalb von ~3,5s nach ihrem `evidenceStart` abgelehnt —
-  die Chunks kamen also tatsächlich vollständig durch (das Wire-Size-Problem oben war in diesem Test
-  nicht der limitierende Faktor), sie wurden serverseitig nur zu früh verarbeitet. Fix: Nachrichten
-  pro Socket laufen jetzt strikt sequenziell durch eine Promise-Queue (`messageQueue`), jede
-  vollständig verarbeitet bevor die nächste startet. 51 Ingress-Tests + `tsc --noEmit` grün. **Noch
-  nicht auf Produktion deployed** — braucht einen Container-Rebuild von `ingress-api`.
-  Nebenbefund beim selben Log-Check (noch nicht behoben): `integrity mismatch ... unknown version
-  "0.2.0"` — Resource-Version 0.2.0 wurde nie als `VersionBundle` im Panel registriert; aktuell
-  folgenlos (admin-owned Lizenz, "dev testing assumed"), aber vor echtem Kunden-Rollout auf 0.2.0
-  nachzuholen.
-  **Dritter Bug in derselben Kette, gefunden nach dem ersten erfolgreichen Live-Upload
-  (2026-07-22 von Claude, direkt danach):** Screenshot kam im Panel korrekt an, das Video ließ sich
-  aber nicht abspielen. Ursache: `web/ui.js`s Ring-Buffer hält nur die letzten `EVIDENCE_BUFFER_MS`
-  (3s) an MediaRecorder-Chunks — der WebM/EBML-Container-Header steckt aber ausschließlich im
-  allerersten `dataavailable`-Blob einer Recorder-Instanz, jeder spätere Blob ist nur ein
-  kopfloses Cluster-Fragment. Der Sliding-Window-Filter wirft diesen Header-Blob schon nach den
-  ersten paar Sekunden jeder Session weg. Fix: der erste Blob pro Recorder-Instanz wird jetzt
-  separat und dauerhaft gehalten (`evidenceHeaderChunk`) und beim Zusammensetzen des Clips immer
-  vorangestellt. Rein clientseitig (`ui.js`), kein Server-/Ingress-Change nötig.
-  **Vierter Bug, direkt danach entdeckt (2026-07-22 von Claude, live vom User getestet):** der
-  Header-Fix behob "Video öffnet gar nicht", produzierte aber ein neues Symptom — erste ~2s
-  sauber, danach Blockartefakte/Rauschen. Ursache: der Header-Blob enthält auch die ersten paar
-  echten Frames der Session; direkt dahinter folgten preRoll/postRoll-Chunks von viel später —
-  für VP8 (Inter-Frame-codiert) fehlen dazwischen die Referenzframes, gegen die spätere Frames
-  prädiziert wurden. Fix: kein Sliding-Window aus rohen Chunks mehr, sondern Rotation ganzer
-  `MediaRecorder`-Instanzen alle `EVIDENCE_BUFFER_MS` (`rotateEvidenceSegment()`/
-  `evidenceSegmentChunks`) — ein Capture nutzt immer genau eine in sich geschlossene Instanz.
-  Rotation pausiert während eines Captures (`evidenceCaptureActive`). Trade-off: Vorlauf jetzt
-  0–3s (Schnitt ~1,5s) statt garantiert exakt 3s. Noch nicht erneut getestet.
+- **Ban-Evidence: 3s Vorlauf + 2s Nachlauf, Video; Screenshot serverseitig aus Frame 1.**
+  `web/ui.js` hält den Video-Ringbuffer in 500ms-Slices, friert bei der serverseitigen
+  Capture-Anforderung die letzten 3 Sekunden ein und ergänzt 2 Sekunden Post-Roll. Läuft in
+  2KB-Chunks über den verschlüsselten `evidence_upload`-Pfad (bewusst klein gehalten wegen des
+  ~40%-Overheads der AES-256-GCM+Base64-Envelope-Verpackung, in die auch Evidence-Chunks laufen).
+  Ingress schreibt `clip.webm`, hasht ihn und das Ban-Detail zeigt den daraus abgeleiteten
+  Screenshot an. Kein separates Client-Screenshot mehr (kostete eine komplette zusätzliche
+  Upload-Runde vor dem eigentlichen Ban+Kick): `extractFirstFrameScreenshot()` zieht per
+  `ffmpeg -i clip.webm -frames:v 1 -q:v 80 screenshot.webp` den ersten Frame serverseitig,
+  unawaited im Hintergrund, damit ein fehlender/fehlgeschlagener ffmpeg-Lauf nie den Ban verzögert
+  (`manifest.json` startet mit `screenshotAvailable:false`, wird nachträglich auf `true` gesetzt).
+  `evidenceHash` hasht nur noch das Video. `Dockerfile` installiert `ffmpeg` per `apk add`.
+  Nachrichten pro Socket laufen in `ws.ts` strikt sequenziell durch eine Promise-Queue
+  (`messageQueue`) – Node's EventEmitter wartet sonst nicht darauf, dass ein vorheriger
+  async-Listener fertig ist, bevor der nächste losläuft, wodurch `evidenceChunk` (synchroner
+  Map-Lookup) gegen `evidenceStart`s Filesystem-I/O gewinnen und mit `invalid_capture_state`
+  fälschlich abgelehnt werden könnte. Der Video-Recorder rotiert ganze `MediaRecorder`-Instanzen
+  alle `EVIDENCE_BUFFER_MS` statt aus rohen Chunks zu slicen (`rotateEvidenceSegment()`/
+  `evidenceSegmentChunks`, Rotation pausiert während eines laufenden Captures) – ein
+  Sliding-Window aus rohen Chunks verliert sonst entweder den WebM/EBML-Header (steckt nur im
+  allerersten `dataavailable`-Blob einer Instanz) oder die VP8-Referenzframes zwischen Pre-/
+  Post-Roll-Chunks aus unterschiedlichen Segmenten. Trade-off: Vorlauf ist dadurch 0–3s
+  (Schnitt ~1,5s) statt garantiert exakt 3s.
 - **Capture-Qualität dynamisch je nach Multistream-Zuschauern (2026-07-22 von Claude).**
   `web/ui.js`s gemeinsame Capture (Evidence + Spectate teilen dieselbe Canvas/GameView/
   `MediaStream`) läuft standardmäßig mit 720p15fps, schaltet auf 1080p45fps hoch sobald
@@ -1135,7 +1018,16 @@ eine Resource, die gar nicht mehr lädt). Vor jeder Änderung an `client.lua` ge
 
 ## Git-Workflow
 
-- Commit-Stil: Englisch, kurz, ohne Scope-Klammern (z.B. `Add speedhack detection`)
+- Commit-Stil: Englisch, kurze Subject-Zeile, ohne Scope-Klammern (z.B. `Add speedhack detection`)
+- **Begründung/Kontext gehört in den Commit-Body, nicht in AGENTS.md (Stand 2026-08-24).** Frühere
+  Praxis war, längere "was ist passiert und warum" Absätze mit Datum in diese Datei zu schreiben –
+  das dupliziert, was ein Commit sowieso schon zeitgestempelt trägt. Ab jetzt: nicht-triviale
+  Changes bekommen einen mehrzeiligen Commit-Body (`git commit -m "Subject" -m "Body..."`) mit der
+  Begründung; `git log`/`git show` ist dafür die Quelle, nicht diese Datei. AGENTS.md dokumentiert
+  nur noch zwei Dinge: (1) den aktuellen Architektur-/Verhaltensstand, (2) Entscheidungen, die
+  keinem Code-Commit zugeordnet sind (reine Scope-/Policy-Entscheidungen ohne Diff). Keine neuen
+  "am 2026-xx-xx gefunden, dreimal gefixt"-Postmortems mehr hier rein – das gehört in den Commit,
+  der die Änderung tatsächlich macht.
 - Sicherheit hat Vorrang vor Features – Reverts bei Sicherheitsbedenken sind normal
 
 ## Arbeitsteilung zwischen Agenten
