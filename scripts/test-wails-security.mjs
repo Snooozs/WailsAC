@@ -3980,7 +3980,7 @@ assert.doesNotMatch(
 );
 assert.match(
   nui,
-  /await resetEvidenceSegmentForCapture\(\)[\s\S]*captureDurationPromise = \(async \(\) => \{[\s\S]*sleep\(EVIDENCE_CAPTURE_DURATION_MS\)[\s\S]*postEvidenceUpload\(\{ captureId, phase: 'begin'[\s\S]*uploader\.append\(recorderChunk\)[\s\S]*phase: 'finalize'/,
+  /await resetEvidenceSegmentForCapture\(\)[\s\S]*captureStartedAt = performance\.now\(\)[\s\S]*captureDurationPromise = \(async \(\) => \{[\s\S]*EVIDENCE_CAPTURE_DURATION_MS - \(performance\.now\(\) - captureStartedAt\)[\s\S]*sleep\(remainingDuration\)[\s\S]*postEvidenceUpload\(\{ captureId, phase: 'begin'[\s\S]*uploader\.append\(recorderChunk\)[\s\S]*phase: 'finalize'/,
 );
 assert.match(
   nui,
@@ -8015,6 +8015,21 @@ assert.match(transportInstallBlock, /epoch = laneSessionEpoch/);
 assert.match(nui, /const EVIDENCE_BUFFER_MS = 3_000/);
 assert.match(nui, /const EVIDENCE_CAPTURE_DURATION_MS = 5_000/);
 assert.match(nui, /evidenceCanvas\.captureStream\(EVIDENCE_CAPTURE_FPS\)/);
+assert.match(
+  nui,
+  /let evidenceRecorderGeneration = 0[\s\S]*evidenceRecorder !== recorder \|\| evidenceRecorderGeneration !== generation[\s\S]*segmentChunks\.push\(event\.data\)/,
+  "stale MediaRecorder callbacks must not append headerless chunks to a newer ban capture",
+);
+assert.match(
+  nui,
+  /evidenceCaptureActive[\s\S]*evidenceRecorder !== finished[\s\S]*evidenceRecorderGeneration !== generation[\s\S]*createEvidenceRecorderInstance\(evidenceMediaStream\)/,
+  "a delayed warm-segment stop callback must not replace the active evidence recorder",
+);
+assert.match(
+  nui,
+  /EVIDENCE_WEBM_EBML_HEADER = Object\.freeze\(\[0x1a, 0x45, 0xdf, 0xa3\]\)[\s\S]*currentEvidenceSegmentHasWebmHeader[\s\S]*EVIDENCE_WEBM_HEADER_MAX_ATTEMPTS[\s\S]*fresh recorder produced no valid WebM header; restarting before upload/,
+  "evidence must validate a real WebM EBML header and restart locally before opening the server spool",
+);
 assert.match(nui, /function applyGameplayProofSetting\(enabled\)/);
 assert.match(nui, /if \(gameplayProofEnabled\) \{[\s\S]*startEvidenceRecorder\(\)/);
 assert.match(nui, /else \{[\s\S]*stopEvidenceRecorder\(\)/);

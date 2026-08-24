@@ -1177,28 +1177,22 @@
   }
 
   let evidenceRecorder = null;
+  // MediaRecorder.stop() completes asynchronously. A periodic warm-segment rotation may therefore
+  // still deliver its final `stop` callback after a ban capture has already installed a fresh
+  // recorder. Bind every callback to one monotonically increasing generation so that a stale
+  // rotation can never replace the capture recorder or append headerless tail chunks to it.
+  let evidenceRecorderGeneration = 0;
   let evidenceCanvas = null;
   let evidenceCanvasContext = null;
   let evidenceMediaStream = null;
   let evidenceRenderTimer = null;
   let evidenceMimeType = 'video/webm';
-  // Chunks belonging ONLY to the current recorder segment, in emission order - never a mix of two
-  // different MediaRecorder instances. WebM/MediaRecorder chunks can't be spliced across instances:
-  // only the very first `dataavailable` blob of a given instance carries the WebM/EBML container
-  // header, and every later frame in that SAME instance is inter-predicted against the frames that
-  // instance itself already produced. Naively keeping a flat sliding window of raw chunks (the
-  // first version of this ring buffer) either drops the one header blob (clip fails to open at
-  // all, confirmed 2026-07-22 - screenshot worked, clip did not) or, once fixed to keep the header,
-  // splices it directly against much-later frames the encoder never intended it to precede (clip
-  // opens but decodes into corrupted/garbled pixels after ~2s, confirmed the same day, second
-  // report - the point where playback runs out of the header blob's own few consistent frames and
-  // hits a later frame decoded against a reference frame that was never in this stream). Fix:
-  // rotate to a brand-new MediaRecorder instance every EVIDENCE_BUFFER_MS instead of filtering a
-  // flat chunk list. A capture always uses exactly one instance's chunks, so it's always a single,
-  // fully self-contained, decodable WebM - at the cost of pre-roll length varying between 0 and
-  // EVIDENCE_BUFFER_MS depending on how far into the current segment the ban happened (average
-  // ~EVIDENCE_BUFFER_MS/2), instead of always being exactly EVIDENCE_BUFFER_MS. A short-but-valid
-  // clip is a far better trade than a full-length clip that doesn't play.
+  // Chunks belonging ONLY to the current recorder generation, in emission order. WebM chunks from
+  // different MediaRecorder instances must never be spliced: only the first blob of an instance
+  // carries its EBML header and later frames depend on that same encoder timeline. The warm recorder
+  // is rotated periodically, but a ban discards it and owns one freshly validated five-second
+  // generation. The generation guards below also cover a rotation whose asynchronous `stop` event
+  // arrives after the capture has already begun.
   let evidenceSegmentChunks = [];
   let evidenceRotationTimer = null;
   // Set for the duration of an in-flight capture (assembling + uploading video/screenshot) so the
@@ -1208,6 +1202,9 @@
   let evidenceCaptureId = null;
   const evidenceCaptureQueue = [];
   const MAX_QUEUED_EVIDENCE_CAPTURES = 1;
+  const EVIDENCE_WEBM_HEADER_WAIT_MS = 2_000;
+  const EVIDENCE_WEBM_HEADER_MAX_ATTEMPTS = 2;
+  const EVIDENCE_WEBM_EBML_HEADER = Object.freeze([0x1a, 0x45, 0xdf, 0xa3]);
 
   function clearQueuedEvidenceCaptures() {
     evidenceCaptureQueue.length = 0;
@@ -1277,22 +1274,27 @@
 
   function createEvidenceRecorderInstance(stream) {
     if (!gameplayProofEnabled) return;
-    evidenceSegmentChunks = [];
     const mimeType = selectEvidenceMimeType();
     evidenceMimeType = mimeType || 'video/webm';
-    evidenceRecorder = new MediaRecorder(stream, {
+    const recorder = new MediaRecorder(stream, {
       ...(mimeType ? { mimeType } : {}),
       videoBitsPerSecond: EVIDENCE_VIDEO_BITS_PER_SECOND,
     });
-    evidenceRecorder.ondataavailable = (event) => {
+    const generation = evidenceRecorderGeneration + 1;
+    evidenceRecorderGeneration = generation;
+    const segmentChunks = [];
+    evidenceSegmentChunks = segmentChunks;
+    evidenceRecorder = recorder;
+    recorder.ondataavailable = (event) => {
+      if (evidenceRecorder !== recorder || evidenceRecorderGeneration !== generation) return;
       if (!event.data || event.data.size === 0) return;
-      evidenceSegmentChunks.push(event.data);
+      segmentChunks.push(event.data);
     };
-    evidenceRecorder.onerror = (event) => evidenceLog(
+    recorder.onerror = (event) => evidenceLog(
       'evidence recorder error',
       event.error || event,
     );
-    evidenceRecorder.start(EVIDENCE_SLICE_MS);
+    recorder.start(EVIDENCE_SLICE_MS);
   }
 
   // Stops the current segment's recorder (if any) and starts a fresh one on the same stream, once
@@ -1304,7 +1306,16 @@
       return;
     }
     const finished = evidenceRecorder;
-    finished.onstop = () => createEvidenceRecorderInstance(evidenceMediaStream);
+    const generation = evidenceRecorderGeneration;
+    finished.onstop = () => {
+      // A capture may have observed this recorder in the synchronous `inactive` state and already
+      // replaced it before this asynchronous callback arrives. Never let that stale callback take
+      // ownership back from the capture.
+      if (evidenceCaptureActive
+        || evidenceRecorder !== finished
+        || evidenceRecorderGeneration !== generation) return;
+      createEvidenceRecorderInstance(evidenceMediaStream);
+    };
     finished.stop();
   }
 
@@ -1321,9 +1332,14 @@
     }
 
     const finished = evidenceRecorder;
+    const generation = evidenceRecorderGeneration;
     return new Promise((resolve, reject) => {
       finished.onstop = () => {
         try {
+          if (evidenceRecorder !== finished || evidenceRecorderGeneration !== generation) {
+            reject(new Error('evidence_recorder_replaced_during_reset'));
+            return;
+          }
           createEvidenceRecorderInstance(evidenceMediaStream);
           resolve();
         } catch (error) {
@@ -1352,6 +1368,7 @@
       evidenceRotationTimer = null;
     }
     const recorder = evidenceRecorder;
+    evidenceRecorderGeneration += 1;
     evidenceRecorder = null;
     evidenceSegmentChunks = [];
     if (recorder && recorder.state !== 'inactive') {
@@ -1364,6 +1381,27 @@
     }
     stopEvidenceMediaStream();
     if (!evidenceCaptureActive) stopCapturingIfIdle();
+  }
+
+  async function currentEvidenceSegmentHasWebmHeader(recorder, generation) {
+    const deadline = Date.now() + EVIDENCE_WEBM_HEADER_WAIT_MS;
+    while (Date.now() < deadline) {
+      if (evidenceRecorder !== recorder || evidenceRecorderGeneration !== generation) return false;
+      const firstChunk = evidenceSegmentChunks[0];
+      if (firstChunk) {
+        const header = new Uint8Array(await firstChunk.slice(0, 4).arrayBuffer());
+        if (evidenceRecorder !== recorder || evidenceRecorderGeneration !== generation) {
+          header.fill(0);
+          return false;
+        }
+        const valid = header.length === EVIDENCE_WEBM_EBML_HEADER.length
+          && EVIDENCE_WEBM_EBML_HEADER.every((value, index) => header[index] === value);
+        header.fill(0);
+        return valid;
+      }
+      await sleep(EVIDENCE_STREAM_POLL_MS);
+    }
+    return false;
   }
 
   async function startEvidenceRecorder() {
@@ -1662,14 +1700,34 @@
     evidenceCaptureActive = true;
     let captureDurationPromise = null;
     try {
-      await resetEvidenceSegmentForCapture();
+      let captureStartedAt = 0;
+      let validFreshSegment = false;
+      for (let attempt = 1; attempt <= EVIDENCE_WEBM_HEADER_MAX_ATTEMPTS; attempt += 1) {
+        await resetEvidenceSegmentForCapture();
+        const recorder = evidenceRecorder;
+        const generation = evidenceRecorderGeneration;
+        captureStartedAt = performance.now();
+        if (await currentEvidenceSegmentHasWebmHeader(recorder, generation)) {
+          validFreshSegment = true;
+          break;
+        }
+        evidenceLog('fresh recorder produced no valid WebM header; restarting before upload', attempt);
+      }
+      if (!validFreshSegment) throw new Error('evidence_recorder_webm_header_unavailable');
 
       // Open the local FXServer spool immediately and stream recorder slices during the five-second
       // capture. Once the final WebM container bytes are durable, the existing server pipeline
       // completes the upload/ban acknowledgement and drops the isolated player with no extra wait.
       let captureDurationComplete = false;
       captureDurationPromise = (async () => {
-        await sleep(EVIDENCE_CAPTURE_DURATION_MS);
+        // Header validation consumes the first recorder slice, but that slice is already part of
+        // this same capture. Count it toward the exact five-second window instead of recording five
+        // additional seconds after validation.
+        const remainingDuration = Math.max(
+          0,
+          EVIDENCE_CAPTURE_DURATION_MS - (performance.now() - captureStartedAt),
+        );
+        await sleep(remainingDuration);
         await finalizeEvidenceRecorderSegment();
         captureDurationComplete = true;
       })();
