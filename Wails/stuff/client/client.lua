@@ -9020,8 +9020,10 @@ secureControlHandlers.evidence_upload_ack = function(data)
         or data.nextChunk ~= Trusted.math.floor(data.nextChunk)
         -- Zero acknowledges the locally durable begin phase. Positive values acknowledge the
         -- next chunk index, so ui.js never lets separate latent transfers overtake each other.
+        -- Keep this aligned with the server/browser 4MiB / 16KiB contract: a valid capture may
+        -- finish at nextChunk 256, especially for a five-second 720p/40fps high-motion clip.
         or data.nextChunk < 0
-        or data.nextChunk > 64
+        or data.nextChunk > 256
     then
         return false, 'invalid_evidence_upload_ack'
     end

@@ -3992,8 +3992,9 @@ assert.match(
 );
 assert.match(
   blockBetween(client, "secureControlHandlers.evidence_upload_ack", "secureControlHandlers.evidence_capture"),
-  /nextChunk[\s\S]*Trusted\.math\.floor[\s\S]*data\.nextChunk < 0[\s\S]*type = 'evidence_upload_ack'/,
+  /nextChunk[\s\S]*Trusted\.math\.floor[\s\S]*data\.nextChunk < 0[\s\S]*data\.nextChunk > 256[\s\S]*type = 'evidence_upload_ack'/,
 );
+assert.match(server, /maxEvidenceCaptureChunks = 256/);
 assert.match(
   evidenceUploadHandler,
   /capture\.nextChunk % WailsSessionSecurityPrivate\.evidenceAckWindowChunks == 0[\s\S]*sendSecureControl\(src, 'evidence_upload_ack'[\s\S]*failed to acknowledge locally cached evidence window/,
