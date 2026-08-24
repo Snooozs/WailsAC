@@ -1,25 +1,30 @@
 # Wails Anticheat – AGENTS.md
 
-> **Anrede:** Codex spricht den User ab jetzt in jeder direkten Antwort als **daddy** an.
-
 Diese Datei ist die **einzige** Quelle der Wahrheit für Architektur & Konventionen in diesem Repo.
 
-> **Regel Nr. 1 dieses Rewrites:** Es gibt genau eine AGENTS.md pro Repo (diese hier). Keine
+> **Regel Nr. 1 dieses Rewrites:** Es gibt genau eine Kontextdatei pro Repo (diese hier). Keine
 > zusätzlichen AGENTS.md in Unterordnern (`Wails/AGENTS.md`, `Panel/AGENTS.md`, ...), die mit der
 > Zeit von der Realität abdriften. Das alte Projekt hatte drei AGENTS.md-Dateien mit drei
 > widersprüchlichen Beschreibungen derselben Verzeichnisstruktur — das war einer der Gründe für
 > den Verlust des Überblicks. Wenn Panel/Wails so groß werden, dass ein Unterbereich eigene
 > Doku braucht: kurzer Abschnitt hier drin verlinken, keine Parallel-Datei.
+>
+> **Das gilt agentenübergreifend (festgelegt 2026-08-24):** `CLAUDE.md` enthält ausschließlich
+> `@AGENTS.md` und importiert damit diese Datei — Claude Code zieht den Inhalt beim Laden
+> automatisch in den Kontext. Vom 2026-07-25 bis 2026-08-24 waren beide Dateien eigenständige
+> ~100-KB-Dokumente und liefen einen Monat lang auseinander (Script-Error-Ban, Rate-Limits,
+> Verzeichnisstruktur, Discord-Bot, Clientloader — alles widersprüchlich). Genau der Fehler, den
+> Regel Nr. 1 verhindern soll, eine Ebene höher. Nie wieder Inhalt nach `CLAUDE.md` schreiben.
 
-> **Regel Nr. 2 (Arbeitsteilung):** Standardmäßig baut Codex keine Detection-Logik. Sämtliche Client- und serverseitigen Detections schreibt grundsätzlich der User selbst.
+> **Regel Nr. 2 (Arbeitsteilung):** Standardmäßig baut kein Agent (Codex wie Claude) Detection-Logik. Sämtliche Client- und serverseitigen Detections schreibt grundsätzlich der User selbst.
 >
-> **Ausnahme nach ausdrücklicher Doppelbestätigung:** Wenn der User Codex mit dem Schreiben, Übernehmen, Portieren oder Verändern von Detection-Logik beauftragt, muss Codex zunächst deutlich erklären, dass solche Änderungen Fehlalarme, unbeabsichtigte Bans und Serverprobleme verursachen können. Codex muss anschließend ausdrücklich nachfragen, ob der User diese Risiken verstanden hat und die Umsetzung wirklich autorisiert.
+> **Ausnahme nach ausdrücklicher Doppelbestätigung:** Wenn der User einen Agenten mit dem Schreiben, Übernehmen, Portieren oder Verändern von Detection-Logik beauftragt, muss dieser zunächst deutlich erklären, dass solche Änderungen Fehlalarme, unbeabsichtigte Bans und Serverprobleme verursachen können. Der Agent muss anschließend ausdrücklich nachfragen, ob der User diese Risiken verstanden hat und die Umsetzung wirklich autorisiert.
 >
-> Erst wenn der User diese Rückfrage eindeutig bestätigt, darf und soll Codex die angeforderte Detection-Logik vollständig umsetzen. Eine allgemeine oder mehrdeutige Zustimmung genügt nicht. Die Bestätigung muss sich konkret auf Detection-Logik beziehen und kann auf eine einzelne Aufgabe oder Sitzung begrenzt werden.
+> Erst wenn der User diese Rückfrage eindeutig bestätigt, darf und soll der Agent die angeforderte Detection-Logik vollständig umsetzen. Eine allgemeine oder mehrdeutige Zustimmung genügt nicht. Die Bestätigung muss sich konkret auf Detection-Logik beziehen und kann auf eine einzelne Aufgabe oder Sitzung begrenzt werden.
 >
-> Die Freigabe umfasst auf Wunsch ebenfalls Config-Abfragen, Client-/Server-Integration, Ban- und Report-Pfade sowie zugehörige Tests. Neue oder übernommene Detections müssen standardmäßig deaktiviert bleiben, bis sie in einer kontrollierten Testumgebung geprüft wurden. Codex darf einen statischen Test nicht als erfolgreichen FXServer-Livetest darstellen.
+> Die Freigabe umfasst auf Wunsch ebenfalls Config-Abfragen, Client-/Server-Integration, Ban- und Report-Pfade sowie zugehörige Tests. Neue oder übernommene Detections müssen standardmäßig deaktiviert bleiben, bis sie in einer kontrollierten Testumgebung geprüft wurden. Ein Agent darf einen statischen Test nicht als erfolgreichen FXServer-Livetest darstellen.
 >
-> Ohne diese ausdrückliche Doppelbestätigung bleibt Codex auf Infrastruktur, Architektur, Security-Härtung, Bypass-Analyse, Panel, Transport und die Integration von durch den User bereitgestelltem Detection-Code beschränkt. Übergeordnete System- und Sicherheitsvorgaben bleiben immer unberührt.
+> Ohne diese ausdrückliche Doppelbestätigung bleibt der Agent auf Infrastruktur, Architektur, Security-Härtung, Bypass-Analyse, Panel, Transport und die Integration von durch den User bereitgestelltem Detection-Code beschränkt. Übergeordnete System- und Sicherheitsvorgaben bleiben immer unberührt.
 
 ## Projektübersicht
 
@@ -214,6 +219,15 @@ Panel/
   `apps/ingress-api/src/index.ts`) – das würde die IP-Prüfung aushebeln, falls die API direkt
   exponiert ist. Bei echtem Reverse-Proxy-Deploy: `trust proxy` gezielt auf die Proxy-IP setzen,
   nie auf `true`.
+  HTTP-Auth und der rohe WebSocket-Upgrade müssen dabei denselben Resolver aus
+  `apps/ingress-api/src/lib/client-ip.ts` benutzen: WebSocket-Upgrades laufen an Express vorbei,
+  weshalb `req.socket.remoteAddress` in Produktion nur Caddys Docker-Gateway (`172.28.0.1`)
+  liefert. Forwarded-Header werden ausschließlich hinter `TRUSTED_PROXY_SUBNET` ausgewertet.
+- **Standardkonfiguration neuer Lizenzen:** Eine neue Lizenz darf nie mit leerem `{}` starten,
+  weil die Resource dann `configLoaded=false` meldet, bis der Benutzer im Dashboard erstmals
+  speichert. `apps/server/src/lib/license-configuration.ts` ist die serverseitige Quelle der
+  Defaults; Redemption und Payment schreiben sie direkt. Der JSONB-Datenbankdefault dient als
+  zusätzliches Sicherheitsnetz für alle weiteren Erstellungswege.
 - Lokales Setup: `docker compose up -d && npm install && npm run db:migrate && npm run db:seed
   && npm run dev`. Seed erzeugt `dev@wailsac.eu` / `wailsdev123` (isAdmin) + 3 Test-Lizenzen.
 - **Testdaten ohne echten FiveM-Client:** `npm run simulate --workspace=@wails/ingress-api --
@@ -381,7 +395,7 @@ gefixt:
    TriggerServerEvent) und `webrtc.lua` (zusätzlich RegisterNUICallback/SendNUIMessage/
    json.encode/json.decode/pcall) – beide nutzen jetzt durchgängig `Wails.Native.*`.
 
-Zusätzlich ein Bootstrap-Selbstcheck ganz am Anfang von `invoker.lua`: prüft, ob
+Zusätzlich ein Bootstrap-Selbstcheck ganz am Anfang des Invoker-Blocks in `client.lua`: prüft, ob
 `setmetatable`/`pairs`/`next`/`rawget`/`rawset`/`type`/`tostring`/`ipairs`/`pcall` überhaupt noch echte Funktionen sind,
 *bevor* der Snapshot-Loop versucht sie zu benutzen. Das ist die strukturelle Grenze aus Punkt 2
 oben (`client.lua`-Abschnitt "WHAT THIS DOES NOT PROTECT AGAINST") – falls die Injection vor
@@ -494,10 +508,14 @@ KEINE Vertrauensgrenze – der Client kennt sein eigenes Token). Die Härtung si
   driften und einen neuen Panel-Typ zum False-Positive-Ban machen würde. Ein unbekannter oder in
   dieser Revision deaktivierter Typ ersetzt die gemischte/kaputte Session per Reconnect; er ist
   allein kein `AntiCheatTamper`-Ban-Witness.
-- **Rate-Limiting pro Event-Klasse.** `allowRequest(src, class)` nutzt getrennte Token-Buckets
-  (`detection`: 12/10s, `webrtc`: 32/10s), damit ein WebRTC-Signaling-Burst (Trickle-ICE) keine
-  Detection-Reports aushungert und umgekehrt. Ein voller Window refillt auf `burst` (keine
-  fraktionale Akkumulation).
+- **Rate-Limiting pro Event-Klasse.** `allowRequest(src, class)` nutzt getrennte Token-Buckets,
+  damit ein WebRTC-Signaling-Burst (Trickle-ICE) keine Detection-Reports aushungert und umgekehrt.
+  Ein voller Window refillt auf `burst` (keine fraktionale Akkumulation). `RATE_LIMITS` in
+  `server.lua` ist die einzige Quelle der Werte und umfasst inzwischen elf Klassen (u.a.
+  `detection` 12/10s, `webrtc` 32/10s, `nativewatch` 60/10s, `livestate` 12/10s, `heartbeat`
+  15/10s, `evidence` 264/10s, `init` 2/10s, `nativeinvariant` 12/60s) – beim Hinzufügen eines
+  neuen Message-Kinds gehört die passende Klasse dort hinein, nicht in einen der bestehenden
+  Buckets mit anderer Semantik.
 - **Tamper-/Bootstrap-Signale sind unverwerfbar.** `wails:bootstrapCompromised` und
   `wails:nativeTampered` gehen bewusst durch KEINEN Rate-Bucket (ein garantierter Ban darf nie
   gedroppt werden – sonst drainiert ein Cheater den Bucket mit billigen Events und unterdrückt den
@@ -707,9 +725,45 @@ KEINE Vertrauensgrenze – der Client kennt sein eigenes Token). Die Härtung si
   Anti-Crack-Signale. Die Pfad-Allowlist hängt weiterhin von der serverseitig ausgewählten
   aktuellen Referenz ab: 0.1.x prüft die drei Legacy-Dateien, ab 0.2.0 zusätzlich `client.lua`
   und `web/ui.js`.
-- **Regressionstests:** `npm run test:security` parst beide Lua-Chunks und fixiert die Security-
-  Verträge; `npm run test:transport` prüft echte WebCrypto↔Node-AES-GCM-Roundtrips, Auth-Tag-
-  Manipulation, Replay-Fenster und simulierte CFX-Carrier-Bindings. Der loopback-gesicherte
+- **Offline Mode (2026-07-23, User-Design, `server.lua`).** Ein Ingress-Verbindungsverlust während
+  einer laufenden Session (Heartbeat-Fehlschlag, Socket-Drop) führt nicht sofort zum harten
+  `lockProtectionGate`, sondern zuerst über `enterOfflineModeOrLockGate` in eine Gnadenfrist von
+  `OFFLINE_STATE.graceMs` (2 Minuten). `protectionGateOpen` bleibt dabei bewusst `true`: bereits
+  verbundene Spieler spielen unbehelligt weiter. Neue Admission verlangt davon unabhängig einen
+  verbundenen Ingress-Socket, einen geladenen Ban-Snapshot **und** `OFFLINE_STATE.active == false`
+  – ein bloßer Socket-Reconnect lässt also niemanden herein, solange Fetch-/Queue-Reconciliation
+  noch läuft. Offline Mode ändert ausschließlich, ob BESTEHENDE Spieler gekickt werden. Ein Ban
+  in diesem Fenster wird sofort lokal durchgesetzt (gekickt + `bannedIdentifiers`) und über
+  `queueOfflineBan` in die A/B-Spool persistiert statt verloren zu gehen; `flushOfflineBanQueue()`
+  reicht ihn nach Reconnect über den normalen Einzel-Ban-Pfad nach (kein Batch-Endpunkt). Replay
+  ist at-least-once: ein Crash nach Panel-Commit vor Spool-Rewrite kann eine doppelte Panel-Zeile
+  erzeugen, aber nie einen fehlenden Enforcement-Record. Bewusst NICHT an jeden
+  `lockProtectionGate`-Aufrufer angehängt: fehlende `server.cfg`-Permissions und Server-Tamper
+  sind Konfigurations-/Sicherheitsprobleme, keine Konnektivitäts-Blips, und springen direkt in den
+  harten Lockdown – eine Gnadenfrist wäre dort eine echte Regression.
+- **Native-Cross-Check (Stand 2026-07-25, scharf).** `nativeCrossCheckConfig` in `client.lua`
+  (`enabled = true`, `intervalMs = 15000`, 12 Targets) vergleicht rotierend je eine benannte
+  Getter-Native gegen einen rohen `Citizen.InvokeNative(hash, ...)`-Aufruf mit demselben echten
+  Hash: ein gehookter benannter Global kann den rohen Pfad nicht mitfälschen, ohne zusätzlich
+  `Citizen.InvokeNative` selbst zu hooken (separat identitäts-überwacht). Ein Mismatch läuft
+  über `noteWeakExecutionAnomaly`/`reportTamper('native-cross-check-confirmed', ...)`, braucht also
+  zeitliche Bestätigung statt eines Einzel-Ausreißers. Wichtig: die vier Result-Marker
+  (`ResultAsInteger`/`ResultAsFloat`/`ResultAsVector`/`ReturnResultAnyway`) werden wie in Cfx'
+  eigenem `natives_loader.lua` **genau einmal** erzeugt und danach nur noch gelesen – sie pro Tick
+  neu aufzurufen war ein realer Bug (`raw=0` auf einem lebenden Ped). Der frühere Log-Only-Pfad
+  (`native_cross_check`-Message, `handleNativeCrossCheck`) existiert nicht mehr. Der ehemals
+  danebenstehende Provenance-Check (`debug.getinfo(fn).what == 'C'`) wurde ersatzlos entfernt:
+  auf FXServer ist **jede** benannte Native eine generierte Lua-Funktion, der Check konnte
+  strukturell nie einen True Positive haben.
+- **Regressionstests:** `npm run test:security` fährt inzwischen elf Teilskripte aus `scripts/`
+  (`test-wails-security`, `test-legacy-detection-coverage`, `test-shared-installer`,
+  `test-esx-clientloader-compat`, `test-worker-permission-repair`, `test-native-invariant-engine`,
+  `test-server-authority`, `test-detection-evasion`, `test-secure-transport`,
+  `test-heartbeat-crypto`, `test-resource-artifact`), parst die drei geschützten Lua-Chunks
+  (`client.lua`, `server.lua`, `stuff/shared/shared.lua`) und fixiert die Security-Verträge;
+  einzeln erreichbar über `test:shared-installer`, `test:worker-permission-repair`, `test:artifact`,
+  `test:heartbeat`. `npm run test:transport` prüft echte WebCrypto↔Node-AES-GCM-Roundtrips,
+  Auth-Tag-Manipulation, Replay-Fenster und simulierte CFX-Carrier-Bindings. Der loopback-gesicherte
   `scripts/executor-bypass-payload.lua` enthält isolierte Fälle für Dynamic-Native-Shadows, globale
   Raw-Slots, Library-Slots/-Member, `Wails.Native`-Rawsets, TSE-Blocker, Multi-Finding-Aggregation
   und eine getrennte Environment-Kontrollprobe.
@@ -969,6 +1023,44 @@ deployed/getestet.
   Verifikation, Owner-/Staff-Filter, natürliche Uebergabe, Handoff-Race, Move-Fehler, Prompt-
   Injection und Human-Silence abdecken.
 
+## Arbeiten an `client.lua`: vier bestätigte Fallen
+
+Diese vier haben jeweils schon einmal echten Schaden angerichtet (False-Bans auf jedem Join bzw.
+eine Resource, die gar nicht mehr lädt). Vor jeder Änderung an `client.lua` gegenprüfen:
+
+1. **200-aktive-Locals-Grenze pro Function.** Die fusionierte Datei ist aus Compiler-Sicht EINE
+   Main Function, also zählt **jedes** Top-Level-`local` in der GESAMTEN Datei gegen dasselbe
+   Limit. Überschreiten wirft `"too many local variables (limit is 200) in main function"` – die
+   Resource lädt dann überhaupt nicht mehr, das ist kein Lint-Hinweis. Zweimal real passiert
+   (2026-07-25). Gegenmittel: zusammengehörige Konstanten von vornherein in EINE Tabelle statt in
+   separate Locals, und Helfer, die nur in einem Block gebraucht werden, block-scopen (ein
+   Block-Local gibt seinen Slot beim `end` wieder frei, ein Top-Level-Local bleibt für den Rest der
+   Datei aktiv). Jede neue Top-Level-Deklaration gegen einen **echten Compile** prüfen (fengari
+   `luaL_loadstring`), nicht nur gegen einen IDE-Linter.
+2. **Private Referenzen früh genug capturen.** Gemeinsame Wurzel *aller vier* False-Bans vom
+   2026-07-25: eine rohe Referenz wurde zu spät aus einer inzwischen bereits gewrappten Tabelle
+   gelesen. Konkret: `wrapThreadFunctionForErrorBan` las `debug.getinfo` bei jedem Thread-Start
+   frisch, nachdem `protectDebugFunction` diesen Slot absichtlich in eine Tamper-Falle verwandelt
+   hatte (→ Tamper-Report bei jedem einzelnen Thread-Start); der Cross-Check griff auf
+   `Citizen.InvokeNative` zu, nachdem `initNativeExecValidation()` es bereits in den
+   Stack-Validator gewrappt hatte (→ `exec-direct-source`-Fund beim allerersten Tick). Bei jeder
+   neuen privaten Capture zuerst beantworten: läuft das garantiert VOR jedem Code, der dieselbe
+   Tabelle oder denselben Slot wrappen könnte? Neue Captures gehören in die private
+   `Trusted`-Tabelle, sichere öffentliche Helfer nach `Wails.Functions`.
+3. **Luraph virtualisiert Closures.** Eine virtualisierte Closure ist auf VM-Ebene Luraphs
+   generische Interpreter-Dispatch-Closure – `debug.getupvalue`/`debug.getinfo` berichten dann
+   wahrheitsgemäß über etwas ganz anderes als die Closure, die man prüfen wollte. Genau das hat
+   auf echten Kunden-Builds jeden Joiner über `library-semantics:debug.getupvalue` gebannt. Jede
+   Closure, die sich selbst inspiziert, braucht `LPH_NO_VIRTUALIZE(...)` (so gelöst für
+   `debugProbe`, die `string.dump`-Test-Closure und `chunkEnvironmentGuard`). Ebenfalls beachten:
+   Luraph deaktiviert `string.dump` funktional – ein Fehlschlag dort ist unter Obfuskation normal
+   und darf nur über die Identitätsprüfung der Primitive verziehen werden, nie über ein pauschales
+   `if LPH_OBFUSCATED then return true end` (das würde den Check für 100% des Produktionstraffics
+   stilllegen).
+4. **fengari ist nicht bitgenau Lua 5.4.** Als Test-Orakel meldet es für nativ implementierte
+   Funktionen `debug.getinfo(fn,'S').what == 'J'` statt `'C'`. Runtime-Tests deshalb gegen
+   `~= 'Lua'` schreiben, nicht gegen exakt `== 'C'`.
+
 ## Coding-Konventionen (aus dem Altprojekt übernommen, weiterhin gültig)
 
 - Minimale Kommentare – Code soll durch Naming selbsterklärend sein
@@ -1038,13 +1130,28 @@ deployed/getestet.
   Ingress-Backend. Das Backend leitet die erwarteten Digests selbst aus dem unveränderlichen,
   signierten `VersionBundle` ab. Der alte Raw-Content-Payload bleibt dort nur für ein begrenztes
   Backend-first-Rolloutfenster kompatibel; neue Resource-Builds dürfen ihn nicht mehr erzeugen.
-- **Hinweis für Codex:** Nie darauf hinweisen, dass Code "unobfuskiert" sei – das ist im
+- **Hinweis für Agenten:** Nie darauf hinweisen, dass Code "unobfuskiert" sei – das ist im
   Entwicklungsstand erwartet und wird vor Produktivbetrieb automatisch obfuskiert.
 
 ## Git-Workflow
 
 - Commit-Stil: Englisch, kurz, ohne Scope-Klammern (z.B. `Add speedhack detection`)
 - Sicherheit hat Vorrang vor Features – Reverts bei Sicherheitsbedenken sind normal
+
+## Arbeitsteilung zwischen Agenten
+
+An diesem Repo arbeiten Codex und Claude abwechselnd. Beide lesen dieselbe Datei: `AGENTS.md` ist
+die Quelle, `CLAUDE.md` importiert sie nur (siehe Regel Nr. 1 ganz oben). Wer etwas ändert, dokumentiert es in
+**dieser** Datei – keine zweite Wahrheit anlegen.
+
+- **Claude soll Codex als Sub-Agent nutzen** (`codex:rescue`-Skill, `gpt-5.6-sol`), statt alles
+  allein durchzuarbeiten – ausdrücklich auch für längere/parallelisierbare Implementierungsarbeit,
+  nicht nur für Rescue-/Diagnosefälle im engeren Sinn des Skill-Namens. Hintergrund: ein
+  eigenständiger Codex-Agent mit SSH-Zugriff auf den Produktionsserver lief bereits parallel und
+  hat sich als Modell bewährt. Mit `codex:setup` prüfen, ob die CLI bereit/eingeloggt ist, bevor
+  darauf aufgebaut wird.
+- Einträge, die eine bestimmte Session/Agent betreffen, mit Datum und ggf. Urheber markieren – die
+  bestehenden `(2026-07-22, von Claude)`-Marker sind genau dafür da.
 
 ## Was dieses Projekt NICHT ist
 
