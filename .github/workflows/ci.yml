@@ -134,6 +134,13 @@ jobs:
 
           SHORT_SHA="${COMMIT_SHA:0:7}"
 
+          # Subject line only. Discord rejects the whole webhook (HTTP 400) if an embed field
+          # value exceeds 1024 characters, and this repo's convention puts the full rationale in
+          # multi-paragraph commit bodies - which silently broke this job as soon as a long body
+          # landed. Truncated defensively too, in case a subject line alone ever gets absurd.
+          SUBJECT="${COMMIT_MESSAGE%%$'\n'*}"
+          if [ "${#SUBJECT}" -gt 200 ]; then SUBJECT="${SUBJECT:0:197}..."; fi
+
           # Built with jq --arg so a malicious/weird commit message can never break out of the
           # JSON payload or smuggle in extra mentions - only the pinned role ID above can ping.
           jq -n \
@@ -142,7 +149,7 @@ jobs:
             --argjson color "$COLOR" \
             --arg repo "$REPO" \
             --arg sha "$SHORT_SHA" \
-            --arg msg "$COMMIT_MESSAGE" \
+            --arg msg "$SUBJECT" \
             --arg actor "$ACTOR" \
             --arg url "$RUN_URL" \
             --argjson mentions "$MENTIONS" \
