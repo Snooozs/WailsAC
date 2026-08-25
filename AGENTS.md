@@ -1038,6 +1038,11 @@ eine Resource, die gar nicht mehr lädt). Vor jeder Änderung an `client.lua` ge
   keinem Code-Commit zugeordnet sind (reine Scope-/Policy-Entscheidungen ohne Diff). Keine neuen
   "am 2026-xx-xx gefunden, dreimal gefixt"-Postmortems mehr hier rein – das gehört in den Commit,
   der die Änderung tatsächlich macht.
+- **Standardziel ist `main` (2026-08-25, Owner-Vorgabe).** Solange der Owner für eine Aufgabe
+  nichts anderes sagt, wird direkt auf `main` committet und gepusht – kein Feature-Branch, kein
+  PR-Umweg. Cloud-Sessions bekommen von der Ausführungsumgebung automatisch einen
+  `claude/...`-Branch zugewiesen; diese Vorgabe des Owners geht vor. Feature-Branch nur, wenn er
+  ihn ausdrücklich verlangt.
 - Sicherheit hat Vorrang vor Features – Reverts bei Sicherheitsbedenken sind normal
 
 ## Arbeitsteilung zwischen Agenten
