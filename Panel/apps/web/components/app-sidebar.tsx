@@ -38,7 +38,7 @@ import {
   SidebarMenuButton,
   SidebarMenuItem,
 } from "@/components/ui/sidebar";
-import { useLicenses } from "@/lib/queries";
+import { useLicenses, useServerInfos } from "@/lib/queries";
 import { useSession } from "@/lib/auth-client";
 import type { License } from "@/lib/types";
 
@@ -85,6 +85,7 @@ function buildServerNavItems(license: License) {
 
 export function AppSidebar(props: React.ComponentProps<typeof Sidebar>) {
   const { data: licenses } = useLicenses();
+  const { data: serverInfos } = useServerInfos();
   const { data: session } = useSession();
   const user = {
     username: session?.user?.username ?? "…",
@@ -96,7 +97,7 @@ export function AppSidebar(props: React.ComponentProps<typeof Sidebar>) {
   const navServers: NavServerItem[] = (licenses ?? []).map((license) => ({
     serverId: license.id,
     serverName: license.serverName,
-    isOnline: false,
+    isOnline: serverInfos?.some((info) => info.licenseId === license.id && info.isOnline) ?? false,
     items: buildServerNavItems(license),
   }));
 

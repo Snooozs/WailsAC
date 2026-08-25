@@ -66,8 +66,9 @@ function NavServerCollapsible({
           <ServerIcon />
           <span className="truncate">{server.serverName}</span>
           <span
+            aria-label={server.isOnline ? "Online" : "Offline"}
             className={`ml-1 size-1.5 shrink-0 rounded-full ${
-              server.isOnline ? "bg-emerald-500" : "bg-muted-foreground/40"
+              server.isOnline ? "bg-emerald-500" : "bg-red-500"
             }`}
           />
           <ChevronRight className="ml-auto transition-transform group-data-[panel-open]/collapsible:rotate-90" />
