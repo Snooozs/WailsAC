@@ -75,6 +75,8 @@ jobs:
       - run: npm install
       - run: npx prisma migrate deploy --schema packages/database/prisma/schema.prisma
       - run: npm run seed --workspace=@wails/database
+      - name: Ensure apps/server has an .env file
+        run: touch apps/server/.env
       - run: npx playwright install --with-deps chromium
         working-directory: Panel/apps/web
       - run: npm run e2e --workspace=@wails/web
