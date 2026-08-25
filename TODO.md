@@ -8,3 +8,14 @@
       Postgres/Redis in CI) — 5 Tests, laufen im CI-Job `Panel e2e (Playwright)`.
 - [ ] Resource-Version `0.2.0` als `VersionBundle` im Panel registrieren — zurückgestellt, erst
       relevant vor echtem Kunden-Rollout (noch Dev-Phase, kein Release/Beta).
+- [ ] Evidence-Clips aus dem lokalen Dateisystem der `ingress-api` in externen Objektspeicher
+      auslagern (Serverplatte entlasten). Anforderungen: Upload läuft **nach** der bereits
+      durablen lokalen Ban-/Spool-Grenze und asynchron, darf den Ban-/Kick-Pfad also nie
+      verzögern; Retention/Orphan-Regeln (15 Min unvollständig, 7 Tage verwaist) müssen im
+      Zielspeicher genauso greifen; Panel liefert Clips weiter über den authentifizierten
+      Ban-Detail-Pfad aus (keine offenen Objekt-URLs), `evidenceHash` bleibt die Integritäts-
+      grenze. Zu klären vor der Umsetzung: Evidence ist personenbezogene Aufnahme fremder
+      Spieler mehrerer Kundenlizenzen – Ablageort, Auftragsverarbeitung und Löschkonzept
+      entscheiden über die Wahl. Google Drive (privates Konto) ist technisch machbar, aber
+      dafür der schlechtere Kandidat als S3-kompatibler Speicher (R2/B2): Consumer-ToS,
+      API-Quota bei Ban-Bursts und Mandantentrennung sprechen dagegen.
