@@ -33,9 +33,61 @@ jobs:
       - run: npm run type-check
       - run: npm run test
 
+  e2e:
+    name: Panel e2e (Playwright)
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: wails
+          POSTGRES_PASSWORD: wails_ci_password
+          POSTGRES_DB: wails_panel_e2e
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      DATABASE_URL: postgresql://wails:wails_ci_password@localhost:5432/wails_panel_e2e
+      REDIS_URL: redis://localhost:6379
+      BETTER_AUTH_SECRET: e2e-ci-only-not-a-real-secret
+      NODE_ENV: development
+    defaults:
+      run:
+        working-directory: Panel
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: npm install
+      - run: npx prisma migrate deploy --schema packages/database/prisma/schema.prisma
+      - run: npm run seed --workspace=@wails/database
+      - run: npx playwright install --with-deps chromium
+        working-directory: Panel/apps/web
+      - run: npm run e2e --workspace=@wails/web
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: playwright-report
+          path: Panel/apps/web/playwright-report/
+          retention-days: 7
+
   notify-discord:
     name: Notify Discord
-    needs: [wails-security, panel]
+    needs: [wails-security, panel, e2e]
     if: always() && github.event_name == 'push'
     runs-on: ubuntu-latest
     steps:
@@ -45,6 +97,7 @@ jobs:
           OWNER_ROLE_ID: ${{ secrets.DISCORD_OWNER_ROLE_ID }}
           SECURITY_RESULT: ${{ needs.wails-security.result }}
           PANEL_RESULT: ${{ needs.panel.result }}
+          E2E_RESULT: ${{ needs.e2e.result }}
           COMMIT_SHA: ${{ github.sha }}
           COMMIT_MESSAGE: ${{ github.event.head_commit.message }}
           ACTOR: ${{ github.actor }}
@@ -56,7 +109,7 @@ jobs:
             exit 0
           fi
 
-          if [ "$SECURITY_RESULT" = "success" ] && [ "$PANEL_RESULT" = "success" ]; then
+          if [ "$SECURITY_RESULT" = "success" ] && [ "$PANEL_RESULT" = "success" ] && [ "$E2E_RESULT" = "success" ]; then
             TITLE="✅ CI passed"
             COLOR=3066993
             CONTENT=""
