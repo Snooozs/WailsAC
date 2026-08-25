@@ -662,4 +662,120 @@ describe("license settings authorization", () => {
     expect(updateLicenseWithPolicyRevisionMock).not.toHaveBeenCalled();
     expect(publishLicensePolicySnapshotMock).not.toHaveBeenCalled();
   });
+
+  async function patchServerIp(
+    user: { id: string; isAdmin: boolean },
+    body: Record<string, unknown>
+  ) {
+    const app = express();
+    app.use(express.json());
+    app.use((req, _res, next) => {
+      req.user = { id: user.id, username: "u", email: "u@example.test", isAdmin: user.isAdmin };
+      next();
+    });
+    app.use(licensesRouter);
+    await new Promise<void>((resolve, reject) => {
+      httpServer = app.listen(0, "127.0.0.1", (error?: Error) => (error ? reject(error) : resolve()));
+    });
+    const address = httpServer!.address();
+    if (!address || typeof address === "string") throw new Error("missing_test_address");
+    return fetch(`http://127.0.0.1:${address.port}/licenses/license-1`, {
+      method: "PATCH",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+    });
+  }
+
+  const DAY_MS = 24 * 60 * 60 * 1000;
+
+  it("blocks an owner from re-pinning the server IP twice within a week", async () => {
+    getLicenseForPermissionMock.mockResolvedValue({
+      id: "license-1",
+      ownerId: "owner-1",
+      serverIp: "203.0.113.10",
+      serverIpChangedAt: new Date(Date.now() - 2 * DAY_MS),
+    });
+    getLicenseForOwnerOrPlatformAdminMock.mockResolvedValue({ id: "license-1", ownerId: "owner-1" });
+
+    const response = await patchServerIp(
+      { id: "owner-1", isAdmin: false },
+      { serverIp: "198.51.100.20" }
+    );
+
+    expect(response.status).toBe(429);
+    await expect(response.json()).resolves.toEqual(
+      expect.objectContaining({ error: "server_ip_change_rate_limited" })
+    );
+    expect(updateLicenseWithPolicyRevisionMock).not.toHaveBeenCalled();
+  });
+
+  it("lets an owner re-pin once the weekly cooldown has elapsed and records the new time", async () => {
+    getLicenseForPermissionMock.mockResolvedValue({
+      id: "license-1",
+      ownerId: "owner-1",
+      serverIp: "203.0.113.10",
+      serverIpChangedAt: new Date(Date.now() - 8 * DAY_MS),
+    });
+    getLicenseForOwnerOrPlatformAdminMock.mockResolvedValue({ id: "license-1", ownerId: "owner-1" });
+    updateLicenseWithPolicyRevisionMock.mockResolvedValue(
+      serializedLicense({ serverIp: "198.51.100.20" })
+    );
+    publishDownstreamEventRequiredMock.mockResolvedValue(1);
+
+    const response = await patchServerIp(
+      { id: "owner-1", isAdmin: false },
+      { serverIp: "198.51.100.20" }
+    );
+
+    expect(response.status).toBe(200);
+    expect(updateLicenseWithPolicyRevisionMock).toHaveBeenCalledOnce();
+    const data = updateLicenseWithPolicyRevisionMock.mock.calls[0]?.[1] as Record<string, unknown> | undefined;
+    expect(data?.serverIpChangedAt).toBeInstanceOf(Date);
+  });
+
+  it("allows an owner's first-ever IP change and records the cooldown start", async () => {
+    getLicenseForPermissionMock.mockResolvedValue({
+      id: "license-1",
+      ownerId: "owner-1",
+      serverIp: null,
+      serverIpChangedAt: null,
+    });
+    getLicenseForOwnerOrPlatformAdminMock.mockResolvedValue({ id: "license-1", ownerId: "owner-1" });
+    updateLicenseWithPolicyRevisionMock.mockResolvedValue(
+      serializedLicense({ serverIp: "198.51.100.20" })
+    );
+
+    const response = await patchServerIp(
+      { id: "owner-1", isAdmin: false },
+      { serverIp: "198.51.100.20" }
+    );
+
+    expect(response.status).toBe(200);
+    const data = updateLicenseWithPolicyRevisionMock.mock.calls[0]?.[1] as Record<string, unknown> | undefined;
+    expect(data?.serverIpChangedAt).toBeInstanceOf(Date);
+  });
+
+  it("lets a platform admin bypass the cooldown without consuming it", async () => {
+    getLicenseForPermissionMock.mockResolvedValue({
+      id: "license-1",
+      ownerId: "owner-1",
+      serverIp: "203.0.113.10",
+      serverIpChangedAt: new Date(Date.now() - 1 * DAY_MS),
+    });
+    getLicenseForOwnerOrPlatformAdminMock.mockResolvedValue({ id: "license-1", ownerId: "owner-1" });
+    updateLicenseWithPolicyRevisionMock.mockResolvedValue(
+      serializedLicense({ serverIp: "198.51.100.20" })
+    );
+    publishDownstreamEventRequiredMock.mockResolvedValue(1);
+
+    const response = await patchServerIp(
+      { id: "admin-1", isAdmin: true },
+      { serverIp: "198.51.100.20" }
+    );
+
+    expect(response.status).toBe(200);
+    expect(updateLicenseWithPolicyRevisionMock).toHaveBeenCalledOnce();
+    const data = updateLicenseWithPolicyRevisionMock.mock.calls[0]?.[1] as Record<string, unknown> | undefined;
+    expect(data?.serverIpChangedAt).toBeUndefined();
+  });
 });

@@ -39,6 +39,9 @@ import { serializeLicense, serializeServerInfo, serializeServerMetric } from "..
 
 export const licensesRouter = Router({ caseSensitive: true });
 
+// Owners may re-pin their server IP at most once per week. Platform admins are exempt.
+const SERVER_IP_CHANGE_COOLDOWN_MS = 7 * 24 * 60 * 60 * 1000;
+
 licensesRouter.get("/licenses", async (req, res) => {
   const search = typeof req.query.search === "string" ? req.query.search.trim() : "";
   const baseWhere = await getAccessibleLicenseWhere(req.user!);
@@ -187,6 +190,22 @@ licensesRouter.patch("/licenses/:id", async (req, res) => {
   }
 
   const nextServerIp = parsed.data.serverIp !== undefined ? parsed.data.serverIp || null : undefined;
+  // A real change of the pinned IP (a new value OR clearing it) — a no-op resubmit of the same
+  // value is not a change, so it neither consumes nor is blocked by the weekly limit.
+  const serverIpChanging = nextServerIp !== undefined && nextServerIp !== license.serverIp;
+  // Owners may change the pinned IP at most once every 7 days. Platform admins bypass this and do
+  // not consume/record the cooldown. Clearing counts as a change too, so a clear-then-set pair
+  // cannot slip two changes into one window.
+  if (serverIpChanging && !req.user!.isAdmin && license.serverIpChangedAt) {
+    const nextChangeAllowedAt = new Date(license.serverIpChangedAt.getTime() + SERVER_IP_CHANGE_COOLDOWN_MS);
+    if (nextChangeAllowedAt > new Date()) {
+      return res.status(429).json({
+        error: "server_ip_change_rate_limited",
+        nextChangeAllowedAt: nextChangeAllowedAt.toISOString(),
+      });
+    }
+  }
+
   // Re-attempt invalidation when a submitted pin already equals the committed value. A previous
   // request can commit the DB change and then fail delivery; treating the retry as a no-op would
   // let that real delivery failure be bypassed by clicking Save twice.
@@ -209,6 +228,7 @@ licensesRouter.patch("/licenses/:id", async (req, res) => {
       {
         ...(parsed.data.serverName !== undefined ? { serverName: parsed.data.serverName } : {}),
         ...(nextServerIp !== undefined ? { serverIp: nextServerIp } : {}),
+        ...(serverIpChanging && !req.user!.isAdmin ? { serverIpChangedAt: new Date() } : {}),
         ...(parsed.data.appealDiscordUrl !== undefined
           ? { appealDiscordUrl: parsed.data.appealDiscordUrl || null }
           : {}),

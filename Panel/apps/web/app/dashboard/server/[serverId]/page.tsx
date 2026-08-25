@@ -91,7 +91,9 @@ function ServerDetailsCard({ licenseId }: { licenseId: string }) {
                         toast.error(
                           message === "ip_already_in_use"
                             ? "This IP is already used by another license"
-                            : "Invalid IP address"
+                            : message === "server_ip_change_rate_limited"
+                              ? "You can only change the server IP once per week"
+                              : "Invalid IP address"
                         );
                       },
                     }

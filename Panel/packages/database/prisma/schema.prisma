@@ -126,6 +126,9 @@ model License {
   // is issued. See ingress-api.
   serverName        String      @default("My New Server")
   serverIp          String?     @unique
+  // Timestamp of the last serverIp change made by a non-platform-admin. Enforces the once-per-week
+  // change limit for owners; platform admins bypass the limit and do not consume/record it.
+  serverIpChangedAt DateTime?
   bannerUrl         String?
   // The server's own appeal channel. This is copied to Ban when the ban is created.
   appealDiscordUrl  String?
