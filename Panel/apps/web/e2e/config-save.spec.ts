@@ -8,7 +8,10 @@ test("toggling and saving a setting persists across a reload", async ({ page }) 
   await page.goto(`/dashboard/server/${licenseId}/configuration`);
   await page.getByRole("tab", { name: "Settings" }).click();
 
-  const toggle = page.getByLabel("Enable Discord logs");
+  // Deliberately getByRole("switch") rather than getByLabel: the label text is attached to three
+  // separate nodes (the tooltip trigger, the switch itself, and a hidden checkbox input), so
+  // getByLabel hits Playwright's strict-mode violation. The switch is the one a user acts on.
+  const toggle = page.getByRole("switch", { name: "Enable Discord logs" });
   await expect(toggle).toBeVisible();
 
   const wasChecked = await toggle.isChecked();
@@ -20,5 +23,6 @@ test("toggling and saving a setting persists across a reload", async ({ page }) 
 
   await page.reload();
   await page.getByRole("tab", { name: "Settings" }).click();
-  await expect(page.getByLabel("Enable Discord logs")).toBeChecked({ checked: !wasChecked });
+  await expect(page.getByRole("switch", { name: "Enable Discord logs" }))
+    .toBeChecked({ checked: !wasChecked });
 });
