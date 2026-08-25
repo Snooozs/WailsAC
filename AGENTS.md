@@ -1054,14 +1054,22 @@ die Quelle, `CLAUDE.md` importiert sie nur (siehe Regel Nr. 1 ganz oben). Wer et
   darauf aufgebaut wird.
 - Einträge, die eine bestimmte Session/Agent betreffen, mit Datum und ggf. Urheber markieren – die
   bestehenden `(2026-07-22, von Claude)`-Marker sind genau dafür da.
-- **Flüchtige Cloud-Container: zusätzlich in Google Drive sichern (2026-08-25, Owner-Vorgabe).**
+- **Jeder Commit wird zusätzlich in Google Drive gespiegelt (2026-08-25, Owner-Vorgabe).**
   Läuft ein Agent unter dem Konto `0randale196@gmail.com` in einem Cloud-Container, ist dessen
   Dateisystem ephemer – Repo wird beim Start frisch geklont, der Container nach Inaktivität
-  eingezogen. Primär bleibt deshalb: committen und auf den zugewiesenen Branch pushen. Ergänzend
-  gehören Arbeitsergebnisse, die den Container nicht überleben und nicht ins Git gehören
-  (Build-/Obfuskations-Artefakte, größere Reports und Logs), in das Google Drive desselben Kontos
-  (5 TB frei). Dort privat ablegen, keine Freigabelinks erzeugen – das Repo ist kommerziell und
-  nicht öffentlich.
+  eingezogen. Primär bleibt deshalb: committen und auf den zugewiesenen Branch pushen. Direkt nach
+  jedem Push wird jeder neue Commit als vollständiger `git format-patch`-Auszug in den
+  Drive-Ordner `WailsAC-Backups` hochgeladen, benannt `<Datum>_<kurzer SHA>_<Subject>.patch`. Ein
+  Patch enthält Commit-Message, Autor, Datum und den kompletten Diff und lässt sich mit `git am`
+  zurückspielen. Ebenso dorthin gehören Arbeitsergebnisse, die den Container nicht überleben und
+  nicht ins Git gehören (Build-/Obfuskations-Artefakte, größere Reports und Logs). Alles privat
+  ablegen, keine Freigabelinks erzeugen – das Repo ist kommerziell und nicht öffentlich.
+- **Grenze des Drive-Connectors:** Uploads laufen ausschließlich inline durch den Tool-Aufruf, es
+  gibt keinen Datei-Stream. Ein vollständiges Repo-Archiv oder `git bundle --all` (aktuell ~117 MB,
+  davon 318 MB Worktree allein durch `Panel/apps/web/public/map-tiles`) ist darüber nicht
+  übertragbar; Patches (KB-Bereich) dagegen problemlos. Ein echtes Voll-Backup des Repos braucht
+  deshalb einen anderen Weg (Drive-Client auf einer Maschine mit Checkout, oder ein zweites
+  Git-Remote), nicht diesen Connector.
 
 ## Was dieses Projekt NICHT ist
 
