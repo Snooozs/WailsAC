@@ -54,13 +54,23 @@ function NavServerCollapsible({
   isServerActive: boolean;
   pathname: string;
 }) {
-  // Controlled, not defaultOpen: this component stays mounted across client-side navigation
-  // (it lives in the persistent sidebar), so isServerActive keeps changing on every render —
-  // Base UI only reads defaultOpen once and warns if you keep re-passing a new value.
+  // Keep the active server open automatically, but remember an explicit close for the current
+  // route so the user can still collapse it while viewing one of its pages.
   const [open, setOpen] = useState(false);
+  const [closedActivePath, setClosedActivePath] = useState<string | null>(null);
+  const isOpen = open || (isServerActive && closedActivePath !== pathname);
+
+  function handleOpenChange(nextOpen: boolean) {
+    setOpen(nextOpen);
+    if (nextOpen) {
+      setClosedActivePath(null);
+    } else if (isServerActive) {
+      setClosedActivePath(pathname);
+    }
+  }
 
   return (
-    <Collapsible open={isServerActive || open} onOpenChange={setOpen} className="group/collapsible">
+    <Collapsible open={isOpen} onOpenChange={handleOpenChange} className="group/collapsible">
       <SidebarMenuItem>
         <CollapsibleTrigger render={<SidebarMenuButton tooltip={server.serverName} isActive={isServerActive} />}>
           <ServerIcon />
