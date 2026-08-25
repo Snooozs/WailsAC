@@ -21,8 +21,8 @@
       Embeds und Logs sehen den Speicherort dadurch nie. Eine Storage-/Share-URL direkt in
       `evidenceUrl` zu speichern ist ausgeschlossen: sie würde die MANAGE_BANS-Prüfung und die
       Manifest-Redaktion aushebeln (jeder mit Link käme an den Clip), in Kunden-Discords landen
-      und die Capture-ID-Regexe in `routes/bans.ts` und `handlers.ts` brechen. Zu klären vor der Umsetzung: Evidence ist personenbezogene Aufnahme fremder
-      Spieler mehrerer Kundenlizenzen – Ablageort, Auftragsverarbeitung und Löschkonzept
+      und die Capture-ID-Regexe in `routes/bans.ts` und `handlers.ts` brechen. Zu klären vor der
+      Umsetzung: Evidence ist personenbezogene Aufnahme fremder Spieler mehrerer Kundenlizenzen – Ablageort, Auftragsverarbeitung und Löschkonzept
       entscheiden über die Wahl. Google Drive (privates Konto) ist technisch machbar, aber
       dafür der schlechtere Kandidat als S3-kompatibler Speicher (R2/B2): Consumer-ToS,
       API-Quota bei Ban-Bursts und Mandantentrennung sprechen dagegen.
