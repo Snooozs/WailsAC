@@ -975,6 +975,16 @@ eine Resource, die gar nicht mehr lädt). Vor jeder Änderung an `client.lua` ge
   Auch `trust proxy` in `apps/ingress-api/src/index.ts` bewusst nicht auf `true` setzen, siehe oben.
 - **`License.serverIp` bleibt `@unique`.** Der komplette Auth-Flow hängt daran, dass die
   IP→Lizenz-Zuordnung eindeutig ist (kein License-Key mehr, der das sonst disambiguieren könnte).
+- **Keine Besitznachweis-Prüfung für `serverIp` — bewusst akzeptiert (Owner-Entscheidung
+  2026-08-25).** Ein Security-Review hat aufgezeigt: Da sich ein FXServer beim Ingress
+  ausschließlich über seine Absender-IP ausweist (`findLicenseByCallerIp`, kein Key/Secret) und
+  jeder Lizenz-Owner im Panel eine beliebige IP eintragen darf, kann ein Lizenzinhaber die
+  noch nicht vergebene IP eines fremden FiveM-Servers auf seine eigene Lizenz pinnen. Verbindet
+  sich dieser Server danach, läuft er unter der fremden Lizenz — inklusive Remote-Konsole
+  (`ExecuteCommand`), Live-Spielerdaten, Bans/Logs und Multistream. Begrenzt auf IPs, die noch
+  keine Lizenz beansprucht hat (`@unique`). Der User hat entschieden, dass das **so bleibt**:
+  kein Challenge-Token in `server.cfg`, keine sonstige IP-Verifikation. Nicht erneut vorschlagen
+  und nicht eigenmächtig „fixen“.
 
 ## Build & Obfuscation
 
