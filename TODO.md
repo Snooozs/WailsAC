@@ -12,9 +12,16 @@
       auslagern (Serverplatte entlasten). Anforderungen: Upload läuft **nach** der bereits
       durablen lokalen Ban-/Spool-Grenze und asynchron, darf den Ban-/Kick-Pfad also nie
       verzögern; Retention/Orphan-Regeln (15 Min unvollständig, 7 Tage verwaist) müssen im
-      Zielspeicher genauso greifen; Panel liefert Clips weiter über den authentifizierten
-      Ban-Detail-Pfad aus (keine offenen Objekt-URLs), `evidenceHash` bleibt die Integritäts-
-      grenze. Zu klären vor der Umsetzung: Evidence ist personenbezogene Aufnahme fremder
+      Zielspeicher genauso greifen; `evidenceHash` bleibt die Integritätsgrenze.
+      **`evidenceUrl` bleibt unverändert eine Panel-URL** (`handlers.ts`s
+      `${EVIDENCE_PANEL_API_URL}/api/licenses/{licenseId}/evidence/{captureId}`) und das Panel
+      liefert die Bytes weiter selbst aus (`apps/server/src/routes/evidence.ts` holt sie
+      serverseitig mit `x-wails-evidence-token` von der ingress-api). Der Austausch passiert
+      ausschließlich hinter dieser Grenze im lesenden ingress-api-Handler; Browser, Discord-
+      Embeds und Logs sehen den Speicherort dadurch nie. Eine Storage-/Share-URL direkt in
+      `evidenceUrl` zu speichern ist ausgeschlossen: sie würde die MANAGE_BANS-Prüfung und die
+      Manifest-Redaktion aushebeln (jeder mit Link käme an den Clip), in Kunden-Discords landen
+      und die Capture-ID-Regexe in `routes/bans.ts` und `handlers.ts` brechen. Zu klären vor der Umsetzung: Evidence ist personenbezogene Aufnahme fremder
       Spieler mehrerer Kundenlizenzen – Ablageort, Auftragsverarbeitung und Löschkonzept
       entscheiden über die Wahl. Google Drive (privates Konto) ist technisch machbar, aber
       dafür der schlechtere Kandidat als S3-kompatibler Speicher (R2/B2): Consumer-ToS,
