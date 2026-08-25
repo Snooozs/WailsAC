@@ -8,6 +8,13 @@ test("bans page shows a real ban record for the license", async ({ page }) => {
   await page.goto(`/dashboard/server/${licenseId}/bans`);
 
   await expect(page.getByRole("heading", { name: "Bans" })).toBeVisible();
-  await expect(page.getByText(fixturePlayerName)).toBeVisible();
-  await expect(page.getByText("SpeedHack")).toBeVisible();
+
+  // Scoped to the fixture player's own row rather than asserting on a bare "SpeedHack" anywhere
+  // on the page: the seed script hands each of its random bans a random detection type from a
+  // list that includes SpeedHack, so a page-wide match is a coin flip between one and several
+  // hits. Row-scoping also actually asserts the thing that matters - that *this* player's ban
+  // carries *that* detection type.
+  const row = page.getByRole("row").filter({ hasText: fixturePlayerName });
+  await expect(row).toHaveCount(1);
+  await expect(row).toContainText("SpeedHack");
 });
