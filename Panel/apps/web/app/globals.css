@@ -169,11 +169,26 @@
       var(--sidebar);
   }
 
-  /* Selected navigation keeps the existing typography and icons, changing only its surface. */
-  [data-slot="sidebar-menu-button"][data-active="true"] {
-    border: 1px solid oklch(0.55 0.24 25 / 0.38);
+  /* Navigation hover and selection keep the existing typography, icons and geometry. Base UI
+     represents active state by the presence of data-active (without a "true" string value). */
+  [data-slot="sidebar-content"] [data-slot="sidebar-menu-button"] {
+    transition-property: width, height, padding, color, background-color, box-shadow;
+    transition-duration: 150ms;
+    transition-timing-function: ease;
+  }
+
+  [data-slot="sidebar-content"] [data-slot="sidebar-menu-button"]:not([data-active]):hover {
+    background: oklch(0.120 0.028 25 / 0.78);
+    box-shadow:
+      inset 0 0 0 1px oklch(0.55 0.24 25 / 0.20),
+      inset 0 0 1rem oklch(0.55 0.24 25 / 0.035);
+  }
+
+  [data-slot="sidebar-content"] [data-slot="sidebar-menu-button"][data-active] {
     background: oklch(0.130 0.052 25 / 0.88);
-    box-shadow: inset 0 0 1.25rem oklch(0.55 0.24 25 / 0.055);
+    box-shadow:
+      inset 0 0 0 1px oklch(0.55 0.24 25 / 0.38),
+      inset 0 0 1.25rem oklch(0.55 0.24 25 / 0.055);
   }
 
   /* Page headers get a thin red left accent bar */
