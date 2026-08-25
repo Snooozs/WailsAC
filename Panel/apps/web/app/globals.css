@@ -172,6 +172,8 @@
   /* Navigation hover and selection keep the existing typography, icons and geometry. Base UI
      represents active state by the presence of data-active (without a "true" string value). */
   [data-slot="sidebar-content"] [data-slot="sidebar-menu-button"] {
+    position: relative;
+    isolation: isolate;
     transition-property: width, height, padding, color, background-color, box-shadow;
     transition-duration: 150ms;
     transition-timing-function: ease;
@@ -189,6 +191,33 @@
     box-shadow:
       inset 0 0 0 1px oklch(0.55 0.24 25 / 0.38),
       inset 0 0 1.25rem oklch(0.55 0.24 25 / 0.055);
+    animation: wails-sidebar-selection-settle 360ms ease-out both;
+  }
+
+  /* When a navigation entry becomes active, a bright red segment completes one quick lap around
+     its border. The overlay then disappears and leaves the existing selected design untouched. */
+  [data-slot="sidebar-content"] [data-slot="sidebar-menu-button"][data-active]::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    z-index: 1;
+    pointer-events: none;
+    border-radius: inherit;
+    padding: 1px;
+    background: conic-gradient(
+      from var(--wails-sidebar-border-lap),
+      transparent 0deg,
+      transparent 302deg,
+      oklch(0.55 0.24 25 / 0.20) 320deg,
+      oklch(0.72 0.25 25 / 0.95) 344deg,
+      transparent 360deg
+    );
+    -webkit-mask:
+      linear-gradient(#000 0 0) content-box,
+      linear-gradient(#000 0 0);
+    -webkit-mask-composite: xor;
+    mask-composite: exclude;
+    animation: wails-sidebar-border-lap 360ms ease-out forwards;
   }
 
   /* Page headers get a thin red left accent bar */
@@ -206,5 +235,50 @@
     height: 1.25rem;
     background: oklch(0.55 0.24 25);
     flex-shrink: 0;
+  }
+}
+
+@property --wails-sidebar-border-lap {
+  syntax: "<angle>";
+  inherits: false;
+  initial-value: -90deg;
+}
+
+@keyframes wails-sidebar-border-lap {
+  0% {
+    --wails-sidebar-border-lap: -90deg;
+    opacity: 0;
+  }
+  8% {
+    opacity: 1;
+  }
+  82% {
+    opacity: 1;
+  }
+  100% {
+    --wails-sidebar-border-lap: 270deg;
+    opacity: 0;
+  }
+}
+
+@keyframes wails-sidebar-selection-settle {
+  0% {
+    background: oklch(0.105 0.022 25 / 0.78);
+    box-shadow:
+      inset 0 0 0 1px oklch(0.55 0.24 25 / 0.08),
+      inset 0 0 0 oklch(0.55 0.24 25 / 0);
+  }
+  100% {
+    background: oklch(0.130 0.052 25 / 0.88);
+    box-shadow:
+      inset 0 0 0 1px oklch(0.55 0.24 25 / 0.38),
+      inset 0 0 1.25rem oklch(0.55 0.24 25 / 0.055);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  [data-slot="sidebar-content"] [data-slot="sidebar-menu-button"][data-active],
+  [data-slot="sidebar-content"] [data-slot="sidebar-menu-button"][data-active]::after {
+    animation: none;
   }
 }
