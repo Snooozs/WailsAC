@@ -8990,7 +8990,7 @@ assert.match(sharedInstallerFlow, /mode ~= 'install' and mode ~= 'uninstall'/);
 assert.match(sharedInstallerFlow, /forceRestart = forceRestart == true/);
 assert.match(
   sharedInstallerFlow,
-  /wailsRunSharedInstaller\(\s*installerMode,\s*ignoredJson,\s*autoClientLoaderEnabled,\s*requestId\s*\)/,
+  /wailsRunSharedInstaller\(\s*installerMode,\s*ignoredJson,\s*autoClientLoaderEnabled,\s*blacklistJson,\s*requestId\s*\)/,
 );
 assert.match(sharedInstallerFlow, /Wails\.RuntimeSettings\.AutoClientLoader == true/);
 assert.match(sharedInstallerFlow, /existing_clientloader_detected/);

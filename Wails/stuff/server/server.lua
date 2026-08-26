@@ -5392,6 +5392,13 @@ WailsSessionSecurityPrivate.runSharedInstaller = function(mode, forceRestart)
         json.encode,
         Wails.RuntimeSettings.IgnoredScripts or {}
     )
+    local blacklistOk, clientLoaderBlacklistJson = pcall(
+        json.encode,
+        Wails.RuntimeSettings.ClientLoaderBlacklist or {}
+    )
+    if not blacklistOk or type(clientLoaderBlacklistJson) ~= 'string' then
+        clientLoaderBlacklistJson = '[]'
+    end
     if not encodeOk or type(ignoredResourcesJson) ~= 'string' then
         WailsSessionSecurityPrivate.sharedInstallerInFlight = false
         WailsSessionSecurityPrivate.sharedInstallerAdmissionState = 'pending'
@@ -5402,15 +5409,16 @@ WailsSessionSecurityPrivate.runSharedInstaller = function(mode, forceRestart)
     end
 
     local callOk, result = pcall(function()
-        return callIngress(function(installerMode, ignoredJson, autoClientLoaderEnabled, requestId)
+        return callIngress(function(installerMode, ignoredJson, autoClientLoaderEnabled, blacklistJson, requestId)
             ingress():wailsRunSharedInstaller(
                 installerMode,
                 ignoredJson,
                 autoClientLoaderEnabled,
+                blacklistJson,
                 requestId
             )
         end, 35000, mode, ignoredResourcesJson, mode == 'install'
-            and Wails.RuntimeSettings.AutoClientLoader == true)
+            and Wails.RuntimeSettings.AutoClientLoader == true, clientLoaderBlacklistJson)
     end)
     WailsSessionSecurityPrivate.sharedInstallerInFlight = false
     if not callOk or type(result) ~= 'table' or result.ok ~= true or type(result.data) ~= 'table' then

@@ -144,11 +144,19 @@ const autoClientLoaderIgnoredResourcesBlock = sharedJs.slice(
 );
 for (const nativeOrderResource of [
   "mapmanager", "spawnmanager", "basic-gamemode", "fivem", "hardcap", "sessionmanager",
-  "chat", "baseevents", "rconlog", "runcode", "es_extended",
+  "chat", "baseevents", "rconlog", "runcode",
 ]) {
   assert.ok(autoClientLoaderIgnoredResourcesBlock.includes(`"${nativeOrderResource}"`),
     `${nativeOrderResource} must retain its native client-script order`);
 }
+// Framework cores are no longer excluded by name. They are excluded by the derived rule below, so
+// the same protection covers ox_lib, oxmysql and any future shim provider without a list to keep.
+assert.ok(!autoClientLoaderIgnoredResourcesBlock.includes('"es_extended"'),
+  "es_extended must not be excluded by name any more");
+assert.match(sharedJs, /const crossReferencedResources = new Set\(\);/,
+  "the installer must derive shim providers from @-references across all manifests");
+assert.match(sharedJs, /&& !clientLoaderBlacklist\.has\(normalizedName\)/,
+  "the owner's blacklist must gate Auto Clientloader conversion");
 assert.match(sharedLua, /local function isCfxLocalExportEvent/);
 assert.match(sharedJs, /function isCfxLocalExportEvent/);
 assert.doesNotMatch(sharedLua, /\n\s*'__cfx_export_',/,
@@ -160,8 +168,8 @@ assert.doesNotMatch(sharedJs, /"__cfx_export_(?:Wails|WaveShield)_"/);
 assert.doesNotMatch(hardIgnoredResourcesBlock, /"es_extended"/,
   "es_extended must keep normal Wails shared whitelist instrumentation");
 assert.match(sharedJs,
-  /AUTO_CLIENTLOADER_IGNORED_RESOURCES = new Set\(\[[\s\S]*\.\.\.HARD_IGNORED_RESOURCES[\s\S]*"es_extended"/,
-  "only Auto Clientloader must leave es_extended's native client ordering intact");
+  /AUTO_CLIENTLOADER_IGNORED_RESOURCES = new Set\(\[[\s\S]*\.\.\.HARD_IGNORED_RESOURCES/,
+  "the Auto Clientloader exclusions must still build on the hard-ignored set");
 assert.match(sharedJs, /`client_script '\$\{CLIENTLOADER_PATH\}'`/);
 assert.doesNotMatch(sharedJs, /function knownCoreClientLoader/);
 assert.doesNotMatch(sharedJs, /function buildKnownCoreAutoClientLoader/);

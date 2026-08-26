@@ -14,10 +14,12 @@ const fixtureRoot = fs.mkdtempSync(path.join(os.tmpdir(), "wails-esx-clientloade
 const resourcePath = path.join(fixtureRoot, "es_extended");
 const manifestPath = path.join(resourcePath, "fxmanifest.lua");
 const statePath = path.join(resourcePath, ".wails-clientloader-state.json");
+const consumerPath = path.join(fixtureRoot, "esx_addon");
+const consumerManifestPath = path.join(consumerPath, "fxmanifest.lua");
 
 const sha256 = (value) => crypto.createHash("sha256").update(value, "utf8").digest("hex");
 
-function runInstaller() {
+function runInstaller(options = {}) {
   const resource = {
     name: "es_extended",
     path: resourcePath,
@@ -33,8 +35,18 @@ function runInstaller() {
     encoding: "utf8",
     input: JSON.stringify({
       mode: "install",
-      resources: [resource],
+      resources: options.withConsumer === false ? [resource] : [resource, {
+        name: "esx_addon",
+        path: consumerPath,
+        manifest: "fxmanifest.lua",
+        hasLua: true,
+        hasJs: false,
+        ignore: false,
+        scripts: { client: ["client/addon.lua"], server: [], shared: ["@es_extended/imports.lua"] },
+        clientloader: { entries: [] },
+      }],
       ignoredResources: [],
+      clientLoaderBlacklist: options.clientLoaderBlacklist ?? [],
       autoClientLoader: true,
     }),
     maxBuffer: 1024 * 1024,
@@ -44,6 +56,23 @@ function runInstaller() {
 }
 
 try {
+  // A consumer that pulls es_extended's shim into its own shared_scripts. That reference is what
+  // makes es_extended undeferrable: FiveM runs shared_scripts before any client_script of the same
+  // manifest, so the shim calls getSharedObject() before our bootstrap in that resource exists.
+  fs.mkdirSync(path.join(consumerPath, "client"), { recursive: true });
+  fs.writeFileSync(path.join(consumerPath, "client", "addon.lua"), "print('addon')\n");
+  fs.writeFileSync(consumerManifestPath, [
+    "fx_version 'cerulean'",
+    "game 'gta5'",
+    "shared_scripts {",
+    "    '@es_extended/imports.lua',",
+    "}",
+    "client_scripts {",
+    "    'client/addon.lua',",
+    "}",
+    "",
+  ].join("\n"));
+
   fs.mkdirSync(path.join(resourcePath, "client"), { recursive: true });
   fs.writeFileSync(path.join(resourcePath, "client", "main.lua"), "ESX.PlayerData = {}\nESX.UI = {}\n");
   fs.writeFileSync(
@@ -90,8 +119,11 @@ try {
 
   const result = runInstaller();
   assert.deepEqual(result.errors, []);
-  assert.equal(result.clientLoader.installed, 0);
+  // The counter is server-wide: the addon is converted (it references the shim but provides none),
+  // while es_extended itself is handed back to the native loader.
+  assert.equal(result.clientLoader.installed, 1);
   assert.equal(result.clientLoader.restored, 1);
+  assert.match(fs.readFileSync(consumerManifestPath, "utf8"), /wails_auto_clientloader/);
   const restored = fs.readFileSync(manifestPath, "utf8");
   assert.match(restored, /client_scripts \{[\s\S]*'client\/main\.lua',[\s\S]*'client\/functions\.lua'/);
   assert.match(restored, /@Wails\/stuff\/shared\/shared\.lua/);
@@ -102,6 +134,18 @@ try {
   assert.deepEqual(second.errors, []);
   assert.equal(second.clientLoader.installed, 0);
   assert.equal(fs.readFileSync(manifestPath, "utf8"), restored);
+
+  // The owner's blacklist keeps a resource on the native loader even when nothing references it.
+  const blacklisted = runInstaller({ withConsumer: false, clientLoaderBlacklist: ["es_extended"] });
+  assert.deepEqual(blacklisted.errors, []);
+  assert.doesNotMatch(fs.readFileSync(manifestPath, "utf8"), /wails_auto_clientloader/);
+
+  // Without a consumer and without the blacklist the same resource is converted: coverage is no
+  // longer decided by a hardcoded name.
+  const converted = runInstaller({ withConsumer: false });
+  assert.deepEqual(converted.errors, []);
+  assert.equal(converted.clientLoader.installed, 1);
+  assert.match(fs.readFileSync(manifestPath, "utf8"), /wails_auto_clientloader/);
 } finally {
   fs.rmSync(fixtureRoot, { recursive: true, force: true });
 }

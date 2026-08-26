@@ -990,7 +990,7 @@ function validateSharedInstallerResult(value) {
     return result;
 }
 
-registerPrivateExport('wailsRunSharedInstaller', (mode, ignoredResourcesJson, autoClientLoaderEnabled, requestId) => {
+registerPrivateExport('wailsRunSharedInstaller', (mode, ignoredResourcesJson, autoClientLoaderEnabled, clientLoaderBlacklistJson, requestId) => {
     if (sharedInstallerInFlight) {
         deliverResult(requestId, { ok: false, error: 'shared_installer_busy' });
         return;
@@ -1010,10 +1010,20 @@ registerPrivateExport('wailsRunSharedInstaller', (mode, ignoredResourcesJson, au
             || ignoredResources.some((value) => typeof value !== 'string' || !/^[A-Za-z0-9_.-]{1,128}$/.test(value))) {
             throw new Error('invalid_ignored_resources');
         }
+        if (typeof clientLoaderBlacklistJson !== 'string'
+            || Buffer.byteLength(clientLoaderBlacklistJson, 'utf8') > 64 * 1024) {
+            throw new Error('invalid_client_loader_blacklist');
+        }
+        const clientLoaderBlacklist = JSON.parse(clientLoaderBlacklistJson);
+        if (!Array.isArray(clientLoaderBlacklist) || clientLoaderBlacklist.length > 256
+            || clientLoaderBlacklist.some((value) => typeof value !== 'string' || !/^[A-Za-z0-9_.-]{1,128}$/.test(value))) {
+            throw new Error('invalid_client_loader_blacklist');
+        }
         const inventory = {
             ...collectSharedInstallerInventory(ignoredResources),
             mode,
             autoClientLoader: mode === 'install' && autoClientLoaderEnabled,
+            clientLoaderBlacklist,
         };
         const input = JSON.stringify(inventory);
         if (Buffer.byteLength(input, 'utf8') > SHARED_INSTALLER_MAX_INPUT_BYTES) {

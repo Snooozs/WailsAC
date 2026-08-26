@@ -29,14 +29,11 @@ const AUTO_CLIENTLOADER_IGNORED_RESOURCES = new Set([
   "baseevents",
   "rconlog",
   "runcode",
-  "es_extended",
 ]);
-// ESX's import shim is executed by every addon before those addons use ESX.SecureNetEvent,
-// RegisterInput, RegisterClientCallback, PlayerData and UI. Moving es_extended's own client files
-// behind the asynchronous Beta loader leaves that public surface incomplete while the imports are
-// already running, which cascades into runtime errors and an "Awaiting scripts" loop. Keep the
-// normal shared whitelist instrumentation in es_extended, but never take ownership of its native
-// client-script order through Auto Clientloader.
+// Only structural exclusions remain here. monitor must stay byte-identical to the txAdmin artifact,
+// and the Cfx bootstrap chain owns the session the loader needs before it can run at all. Framework
+// cores are no longer listed by name: they are excluded by the derived cross-reference rule further
+// below, which also covers ox_lib, oxmysql and any future shim provider.
 const MAX_INSTALLER_INPUT_BYTES = 4 * 1024 * 1024;
 const MAX_COVERAGE_RESOURCES = 2048;
 const MAX_RESOURCE_SOURCE_FILES = 4096;
@@ -742,6 +739,14 @@ async function runInstaller(input) {
     if (!name) throw new Error("invalid_ignored_resource");
     ignoredResources.add(name.toLowerCase());
   }
+  const blacklisted = Array.isArray(input.clientLoaderBlacklist) ? input.clientLoaderBlacklist : [];
+  if (blacklisted.length > 256) throw new Error("client_loader_blacklist_too_large");
+  const clientLoaderBlacklist = new Set();
+  for (const value of blacklisted) {
+    const name = normalizeInstallerResourceName(value);
+    if (!name) throw new Error("invalid_client_loader_blacklist");
+    clientLoaderBlacklist.add(name.toLowerCase());
+  }
   if (!Array.isArray(input.resources) || input.resources.length > 2048) {
     throw new Error("invalid_resource_inventory");
   }
@@ -805,6 +810,29 @@ async function runInstaller(input) {
     if (leftKey > rightKey) return 1;
     return leftName < rightName ? -1 : leftName > rightName ? 1 : 0;
   });
+  // A resource whose files are pulled into another resource's context cannot have its own client
+  // scripts deferred: the consuming shim runs in that other resource's shared_scripts, which FiveM
+  // executes before any client_script of the same manifest - our bootstrap included. Deriving that
+  // from the manifests covers es_extended, ox_lib and every future shim without a name list.
+  const crossReferencedResources = new Set();
+  for (const resource of orderedResources) {
+    const name = normalizeInstallerResourceName(resource && resource.name);
+    if (!name) continue;
+    let manifestSource;
+    try {
+      manifestSource = nodeFs.readFileSync(
+        nodePath.resolve(nodeFs.realpathSync(resource.path), resource.manifest),
+        "utf8",
+      );
+    } catch (_) {
+      continue;
+    }
+    for (const match of manifestSource.matchAll(/['"]@([A-Za-z0-9_.\-]+)\//g)) {
+      const referenced = match[1].toLowerCase();
+      if (referenced !== name.toLowerCase()) crossReferencedResources.add(referenced);
+    }
+  }
+
   for (const resource of orderedResources) {
     try {
       if (!resource || typeof resource !== "object" || Array.isArray(resource)) throw new Error("invalid_resource");
@@ -928,6 +956,8 @@ async function runInstaller(input) {
       const wantsAutoClientLoader = autoClientLoaderEnabled
         && status === "instrumented"
         && !ignoredResource
+        && !clientLoaderBlacklist.has(normalizedName)
+        && !crossReferencedResources.has(normalizedName)
         && !AUTO_CLIENTLOADER_IGNORED_RESOURCES.has(normalizedName);
       let transformedManifest = baseManifest;
       let autoClientLoaderManaged = false;
