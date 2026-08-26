@@ -117,6 +117,7 @@ const SETTINGS_GROUPS = [
       ["EnableAntiBackdoors", "Enable anti-backdoors", "boolean"],
       ["StopServerWhenDetected", "Stop server on backdoor detection", "boolean"],
       ["IgnoredScripts", "Ignored scripts (comma separated)", "list"],
+      ["ClientLoaderBlacklist", "Auto Clientloader blacklist (comma separated)", "list"],
     ],
   },
 ] as const;
@@ -324,6 +325,7 @@ const SETTINGS_DEFAULTS: Readonly<Record<string, string | number | boolean | str
   StopServerWhenDetected: false,
   AutoClientLoader: false,
   IgnoredScripts: [],
+  ClientLoaderBlacklist: [],
 });
 
 type AutoClientLoaderAcknowledgements = {
@@ -699,6 +701,7 @@ export default function ConfigurationPage() {
     setSettingsDraft({
       ...SETTINGS_DEFAULTS,
       IgnoredScripts: [],
+      ClientLoaderBlacklist: [],
     });
     setLegacyPolicyDraft(Object.fromEntries(
       Object.entries(DEFAULT_LEGACY_DETECTION_POLICY).map(([key, value]) => [
