@@ -190,9 +190,7 @@ export function serializeTicketMessage(
     id: message.id,
     ticketId: message.ticketId,
     authorName: message.author.username,
-    // OAuth avatar URLs embed the Discord snowflake. Ticket participants only need a visual
-    // fallback, not the other participant's external account identifier.
-    authorImage: null,
+    authorImage: message.author.image,
     isStaff: message.isStaff,
     content: neutralizeHtmlMarkup(message.content),
     createdAt: message.createdAt.toISOString(),

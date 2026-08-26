@@ -64,7 +64,7 @@ describe("public author serialization", () => {
     expect(result.canDelete).toBe(true);
   });
 
-  it("does not expose OAuth avatar identifiers through ticket messages", () => {
+  it("shows the ticket author's Discord avatar", () => {
     const result = serializeTicketMessage({
       id: "ticket-message-1",
       ticketId: "ticket-1",
@@ -74,7 +74,7 @@ describe("public author serialization", () => {
       content: "reply",
       createdAt: new Date("2026-08-01T00:00:00Z"),
     } as never);
-    expect(result.authorImage).toBeNull();
+    expect(result.authorImage).toBe(author.image);
   });
 });
 
