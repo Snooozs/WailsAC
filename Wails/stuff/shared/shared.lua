@@ -1061,7 +1061,18 @@ local function observe(action, nativeName, target, detail)
     if not wailsRuntimeExportsReady then return end
     local now = GetGameTimer()
     if action ~= 'entity' then
+        -- Server-side observations are per player, so the throttle has to be keyed per player too.
+        -- Keyed by native alone, the common framework pattern of looping over GetPlayers() and
+        -- calling the same native for each of them (teleport, protection, model) collapsed into a
+        -- single observation: everyone after the first player got no authorised-action window and
+        -- could be banned for an action their own server performed. The interval itself is
+        -- unchanged, so a single player can still trigger no more observations than before.
+        -- lastObservation therefore grows with natives x player slots, which is bounded by
+        -- maxClients and holds two small values per entry.
         local observationKey = action .. '\0' .. nativeName
+        if isServer then
+            observationKey = observationKey .. '\0' .. originalTostring(tonumber(target) or target)
+        end
         local detailKey = observationDetailKey(nativeName, detail)
         local previous = lastObservation[observationKey]
         local minimumInterval = persistentObservationNatives[nativeName] == true and 1000 or 250

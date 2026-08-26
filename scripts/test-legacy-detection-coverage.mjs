@@ -136,6 +136,15 @@ assert.match(server, /mode == 'weapon-modifier'/);
 assert.match(server, /mode == 'voice-range'/);
 assert.match(server, /SetVehicleHandlingFloat = \{ detection = 'AntiHandlingModifier'/);
 assert.match(sharedLua, /installEntityIntentHook\('AddExplosion'/);
+
+// A server-side observation is per player, so its throttle must be keyed per player. Keyed by
+// native alone, the ordinary framework pattern of looping over GetPlayers() and calling the same
+// native for each of them collapsed into one observation, and every player after the first got no
+// authorised-action window for an operation their own server performed - a false-positive ban.
+assert.ok(
+  sharedLua.includes("local observationKey = action .. '\\0' .. nativeName\n        if isServer then\n            observationKey = observationKey .. '\\0' .. originalTostring(tonumber(target) or target)"),
+  "server-side observation throttle must be keyed per target player",
+);
 assert.match(sharedLua, /weaponHash = weaponHash, value = value/);
 assert.match(sharedLua, /installHook\('RequestStreamedTextureDict'.*textureDict/s);
 assert.match(sharedLua, /installHook\(nativeName, 'voice'.*return distance/s);
