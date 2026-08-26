@@ -5438,7 +5438,13 @@ local internalAddEventHandler = function(eventName, callback, retirable, allowLo
     local invokingResourceC = protectedDynamicFunctions.GetInvokingResource
     local invokingResourceD = protectedDynamicFunctions.GetInvokingResource
     local invokingResourceE = protectedDynamicFunctions.GetInvokingResource
-    local wrappedCallback = function(...)
+    -- LPH_NO_VIRTUALIZE, for the reason AGENTS.md trap 3 spells out: the canonical-record audit
+    -- reads this closure's own upvalues by name (callbackA/B/C, see the event-callback-shape
+    -- check) and Luraph's virtualization replaces them with its interpreter's cells. The audit then
+    -- counts zero of three and reports authenticated tamper - a false ban for every joiner on an
+    -- obfuscated build, while an unobfuscated one passes. Keeping this one wrapper as real compiled
+    -- bytecode is the same trade already made for debugProbe and chunkEnvironmentGuard.
+    local wrappedCallback = LPH_NO_VIRTUALIZE(function(...)
         local trustedCallback = nil
         if callbackA == callbackB or callbackA == callbackC then
             trustedCallback = callbackA
@@ -5594,7 +5600,7 @@ local internalAddEventHandler = function(eventName, callback, retirable, allowLo
             return
         end
         return Trusted.table.unpack(results, 2, results.n)
-    end
+    end)
     local registrationOk, registration = Trusted.pcall(
         privateInternalApis.AddEventHandler,
         eventName,

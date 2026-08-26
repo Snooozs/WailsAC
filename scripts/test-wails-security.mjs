@@ -1194,6 +1194,15 @@ assert.match(selfHealBrake, /SetResourceKvp/);
 assert.match(server, /if result\.sessionMode == 'full' then\s*\n\s*pcall\(DeleteResourceKvp/);
 // Self-heal must never widen normal operation: it is auto-update only.
 assert.match(server, /WailsSessionSecurityPrivate\.attemptSelfHealUpdate = function\(reason\)\s*\n\s*if not AUTO_UPDATE then return false end/);
+
+// Luraph virtualizes closures, so anything this chunk inspects by upvalue name has to stay real
+// compiled bytecode. The canonical-record audit reads callbackA/B/C off wrappedCallback; without
+// LPH_NO_VIRTUALIZE that count comes out zero on an obfuscated build and every joiner is banned
+// for event-callback-shape while an unobfuscated build passes. AGENTS.md trap 3.
+assert.match(client, /local wrappedCallback = LPH_NO_VIRTUALIZE\(function\(\.\.\.\)/);
+// The audit itself must keep looking for exactly the three cells that closure declares.
+assert.match(client, /upvalueName == 'callbackA'/);
+assert.match(client, /if callbackCells ~= 3 then/);
 assert.match(policyValidationBlock, /type\(snapshot\.gameplayProofEnabled\) ~= 'boolean'/);
 assert.doesNotMatch(policyValidationBlock, /LegacyDetectionSuite/);
 assert.match(
@@ -2775,7 +2784,7 @@ assert.match(nativeExecCacheBootstrapBlock, /internalAddEventHandler\('onClientR
 assert.match(nativeExecCacheBootstrapBlock, /native-exec-cache-handler-registration/);
 assert.match(
   internalAddEventHandlerBlock,
-  /local callbackA = callback[\s\S]*local callbackB = callback[\s\S]*local callbackC = callback[\s\S]*local wrappedCallback = function\(\.\.\.\)[\s\S]*Trusted\.WailsCoroutines\[runningThread\] = true[\s\S]*Trusted\.pcall\(\s*privateInternalApis\.AddEventHandler,\s*eventName,\s*wrappedCallback\s*\)/,
+  /local callbackA = callback[\s\S]*local callbackB = callback[\s\S]*local callbackC = callback[\s\S]*local wrappedCallback = LPH_NO_VIRTUALIZE\(function\(\.\.\.\)[\s\S]*Trusted\.WailsCoroutines\[runningThread\] = true[\s\S]*Trusted\.pcall\(\s*privateInternalApis\.AddEventHandler,\s*eventName,\s*wrappedCallback\s*\)/,
   "only the already-private registered callback wrapper may lease its Cfx scheduler coroutine",
 );
 const protectedHandlerRegistrationBlock = blockBetween(
@@ -11791,6 +11800,10 @@ assert.equal(
 const handlerSealVm = lauxlib.luaL_newstate();
 lualib.luaL_openlibs(handlerSealVm);
 const handlerSealVector = `
+  -- Luraph injects this at build time; unobfuscated it is the identity, which is exactly what the
+  -- chunk's own fallback at the top of client.lua does. The vector needs it because the registered
+  -- callback wrapper is wrapped in it to survive virtualization (AGENTS.md trap 3).
+  local function LPH_NO_VIRTUALIZE(...) return ... end
   local eventHandlers = {}
   local eventKey = 10
   local function addEventHandler(eventName, callback)
