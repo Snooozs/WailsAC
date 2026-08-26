@@ -53,3 +53,14 @@
       9. **Escrow.** Ein `.fxap`-Script, dessen Client-Datei beim Laden auf den Framework-Core
          zugreift. Der Core wird als Shim-Anbieter nicht konvertiert, das sollte also halten — genau
          das ist hier zu bestätigen.
+
+- [ ] **FiveM-Test-MCP bauen (`test/MCP/`).** Ein MCP-Server auf dem Windows-Rechner des Owners plus
+      eine gepaarte FiveM-Resource, damit ein Agent den Client selbst starten, joinen, steuern und
+      beobachten kann — Ziel ist, die Live-Test-Checkliste oben ohne Handarbeit abzuarbeiten.
+      Aufteilung: `test/MCP/server` (MCP über stdio, HTTP-Bridge auf Loopback, Tail der
+      `CitizenFX.log`), `test/MCP/resource` (Client-Lua + NUI, die den Bridge-Port pollt).
+      **Sicherheitsauflage:** die Resource ist ein Remote-Code-Execution-Kanal in den Client. Sie
+      bindet ausschließlich auf `127.0.0.1`, verlangt ein Shared Token, startet nur mit explizit
+      gesetztem Dev-Schalter und darf niemals in ein Release-Artefakt gelangen. Nur auf dem eigenen
+      Testserver, dort per `Wails.Bypass`-ACE freigestellt, sonst schlägt der eigene Anticheat
+      korrekt zu. Plan: `docs/superpowers/plans/2026-08-26-fivem-test-mcp.md`.
