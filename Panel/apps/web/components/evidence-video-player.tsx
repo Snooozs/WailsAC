@@ -24,7 +24,7 @@ function formatPlaybackTime(value: number): string {
   return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
 }
 
-export function EvidenceVideoPlayer({ src }: { src: string }) {
+export function EvidenceVideoPlayer({ src, poster }: { src: string; poster?: string }) {
   const containerRef = useRef<HTMLDivElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
   const animationFrameRef = useRef<number | null>(null);
@@ -124,7 +124,9 @@ export function EvidenceVideoPlayer({ src }: { src: string }) {
     <div ref={containerRef} className="group relative aspect-video w-full overflow-hidden border bg-black">
       <video
         ref={videoRef}
-        preload="metadata"
+        src={src}
+        poster={poster}
+        preload="auto"
         playsInline
         crossOrigin="use-credentials"
         className="size-full cursor-pointer object-contain"
@@ -155,9 +157,7 @@ export function EvidenceVideoPlayer({ src }: { src: string }) {
           setIsPlaying(false);
         }}
         onVolumeChange={(event) => setIsMuted(event.currentTarget.muted || event.currentTarget.volume === 0)}
-      >
-        <source src={src} type="video/webm" />
-      </video>
+      />
 
       <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/95 via-black/65 to-transparent px-3 pb-2 pt-8">
         <button

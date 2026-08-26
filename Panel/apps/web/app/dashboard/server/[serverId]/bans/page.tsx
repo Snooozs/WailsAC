@@ -119,7 +119,10 @@ function BanDetailSheet({
                     >
                       Open video and screenshot <ExternalLink className="size-3" />
                     </a>
-                    <EvidenceVideoPlayer src={`${ban.evidenceUrl}/clip.webm`} />
+                    <EvidenceVideoPlayer
+                      src={`${ban.evidenceUrl}/clip.webm`}
+                      poster={`${ban.evidenceUrl}/screenshot.webp`}
+                    />
                     {/* Authenticated evidence proxy; Next Image cannot know this runtime URL. */}
                     {/* eslint-disable-next-line @next/next/no-img-element */}
                     <img

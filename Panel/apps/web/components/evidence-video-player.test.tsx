@@ -10,10 +10,15 @@ describe("EvidenceVideoPlayer", () => {
   });
 
   it("starts a metadata-less evidence clip at the beginning of a five-second timeline", () => {
-    const { container } = render(<EvidenceVideoPlayer src="/evidence/clip.webm" />);
+    const { container } = render(
+      <EvidenceVideoPlayer src="/evidence/clip.webm" poster="/evidence/screenshot.webp" />
+    );
 
     const video = container.querySelector("video");
     expect(video).not.toHaveAttribute("controls");
+    expect(video).toHaveAttribute("src", "/evidence/clip.webm");
+    expect(video).toHaveAttribute("poster", "/evidence/screenshot.webp");
+    expect(video).toHaveAttribute("preload", "auto");
     expect(screen.getByText("0:00 / 0:05")).toBeInTheDocument();
     expect(screen.getByTestId("evidence-video-progress")).toHaveStyle({ transform: "scaleX(0)" });
   });
