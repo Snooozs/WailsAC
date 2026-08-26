@@ -10253,7 +10253,19 @@ WailsSessionSecurityPrivate.startAutoClientLoaderTransferWorker = function(targe
                         end
                     end
                     if sent == 0 then break end
-                    Wait(broker.resendMs)
+                    -- Resend after the interval, but stop idling the moment the client is done.
+                    -- Waiting the full interval unconditionally cost every resource ~3s even when
+                    -- it had acknowledged and executed within milliseconds, which turned join time
+                    -- into O(resources x resendMs) once delivery became strictly serial.
+                    local waited = 0
+                    while waited < broker.resendMs
+                        and WailsSessionSecurityPrivate.autoClientLoaderStateCurrent(targetId, state)
+                        and state.completed[targetResource] ~= true
+                        and not WailsSessionSecurityPrivate.autoClientLoaderAllChunksAcknowledged(delivery)
+                    do
+                        Wait(50)
+                        waited = waited + 50
+                    end
                 end
                 -- Chunks acknowledged only proves delivery. Hold the queue until the client reports
                 -- that the payload executed, so the next resource cannot run before this one - which

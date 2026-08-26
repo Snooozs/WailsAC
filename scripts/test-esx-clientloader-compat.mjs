@@ -74,6 +74,13 @@ try {
   ].join("\n"));
 
   fs.mkdirSync(path.join(resourcePath, "client"), { recursive: true });
+  fs.mkdirSync(path.join(resourcePath, "shared"), { recursive: true });
+  // Real es_extended registers its only export from a shared script, not from a client file. Any
+  // rule that decides coverage by looking at client files alone must not be fooled by that.
+  fs.writeFileSync(
+    path.join(resourcePath, "shared", "main.lua"),
+    "exports('getSharedObject', function() return ESX end)\n",
+  );
   fs.writeFileSync(path.join(resourcePath, "client", "main.lua"), "ESX.PlayerData = {}\nESX.UI = {}\n");
   fs.writeFileSync(
     path.join(resourcePath, "client", "functions.lua"),
