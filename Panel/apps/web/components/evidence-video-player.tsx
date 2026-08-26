@@ -1,6 +1,6 @@
 "use client";
 
-import { Maximize2, Pause, Play, Volume2, VolumeX } from "lucide-react";
+import { Maximize2, Minimize2, Pause, Play, Volume2, VolumeX } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 
 const EVIDENCE_DURATION_FALLBACK_SECONDS = 5;
@@ -33,6 +33,7 @@ export function EvidenceVideoPlayer({ src }: { src: string }) {
   const [duration, setDuration] = useState(EVIDENCE_DURATION_FALLBACK_SECONDS);
   const [isPlaying, setIsPlaying] = useState(false);
   const [isMuted, setIsMuted] = useState(false);
+  const [isFullscreen, setIsFullscreen] = useState(false);
 
   const stopProgressLoop = () => {
     if (animationFrameRef.current === null) return;
@@ -57,7 +58,17 @@ export function EvidenceVideoPlayer({ src }: { src: string }) {
     animationFrameRef.current = requestAnimationFrame(tick);
   };
 
-  useEffect(() => () => stopProgressLoop(), []);
+  useEffect(() => {
+    const syncFullscreenState = () => {
+      setIsFullscreen(document.fullscreenElement === containerRef.current);
+    };
+    document.addEventListener("fullscreenchange", syncFullscreenState);
+
+    return () => {
+      stopProgressLoop();
+      document.removeEventListener("fullscreenchange", syncFullscreenState);
+    };
+  }, []);
 
   const togglePlayback = () => {
     const video = videoRef.current;
@@ -70,6 +81,40 @@ export function EvidenceVideoPlayer({ src }: { src: string }) {
       void video.play().catch(() => {});
     } else {
       video.pause();
+    }
+  };
+
+  const seekFromClick = (event: React.MouseEvent<HTMLButtonElement>) => {
+    const video = videoRef.current;
+    const bounds = event.currentTarget.getBoundingClientRect();
+    if (!video || bounds.width <= 0) return;
+
+    const position = Math.min(1, Math.max(0, (event.clientX - bounds.left) / bounds.width));
+    const resolvedDuration = finiteMediaDuration(video);
+    const requestedTime = position * resolvedDuration;
+    try {
+      video.currentTime = requestedTime;
+      setDuration(resolvedDuration);
+      setCurrentTime(requestedTime);
+      if (video.paused || video.ended) void video.play().catch(() => {});
+    } catch {
+      // An incomplete WebM may not be seekable until Chromium has decoded its first frame.
+      // Leaving the existing position intact is safer than showing progress the video rejected.
+    }
+  };
+
+  const toggleFullscreen = async () => {
+    const container = containerRef.current;
+    if (!container) return;
+
+    try {
+      if (document.fullscreenElement === container) {
+        await document.exitFullscreen();
+      } else {
+        await container.requestFullscreen();
+      }
+    } catch {
+      // The browser can reject fullscreen while another transition is still being completed.
     }
   };
 
@@ -115,13 +160,22 @@ export function EvidenceVideoPlayer({ src }: { src: string }) {
       </video>
 
       <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/95 via-black/65 to-transparent px-3 pb-2 pt-8">
-        <div className="mb-2 h-1 overflow-hidden rounded-full bg-white/35" aria-hidden="true">
-          <div
-            data-testid="evidence-video-progress"
-            className="h-full origin-left rounded-full bg-white will-change-transform"
-            style={{ transform: `scaleX(${progress})` }}
-          />
-        </div>
+        <button
+          type="button"
+          data-testid="evidence-video-timeline"
+          onClick={seekFromClick}
+          className="group/timeline mb-2 block h-3 w-full cursor-pointer py-1 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white"
+          aria-label="Choose evidence video playback position"
+          title="Click to play from this position"
+        >
+          <span className="block h-1 overflow-hidden rounded-full bg-white/35 transition-[height] group-hover/timeline:h-1.5">
+            <span
+              data-testid="evidence-video-progress"
+              className="block h-full origin-left rounded-full bg-white will-change-transform"
+              style={{ transform: `scaleX(${progress})` }}
+            />
+          </span>
+        </button>
         <div className="flex items-center gap-2 text-white">
           <button
             type="button"
@@ -149,11 +203,11 @@ export function EvidenceVideoPlayer({ src }: { src: string }) {
           </button>
           <button
             type="button"
-            onClick={() => void containerRef.current?.requestFullscreen?.()}
+            onClick={() => void toggleFullscreen()}
             className="grid size-7 place-items-center rounded-full transition-colors hover:bg-white/15 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white"
-            aria-label="Show evidence video fullscreen"
+            aria-label={isFullscreen ? "Exit evidence video fullscreen" : "Show evidence video fullscreen"}
           >
-            <Maximize2 className="size-4" />
+            {isFullscreen ? <Minimize2 className="size-4" /> : <Maximize2 className="size-4" />}
           </button>
         </div>
       </div>
