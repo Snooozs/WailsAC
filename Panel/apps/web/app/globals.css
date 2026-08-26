@@ -271,6 +271,32 @@
     animation: wails-sidebar-border-lap 360ms ease-out forwards;
   }
 
+  /* The subtle red card accent continuously fills from left to right, then starts over. */
+  [data-slot="card"].shop-plan-card {
+    position: relative;
+    isolation: isolate;
+    overflow: hidden;
+  }
+
+  [data-slot="card"].shop-plan-card::before {
+    content: "";
+    position: absolute;
+    inset: 0 0 auto;
+    z-index: 1;
+    height: 2px;
+    pointer-events: none;
+    background: linear-gradient(
+      90deg,
+      oklch(0.48 0.19 25 / 0.48),
+      oklch(0.68 0.26 25 / 0.95),
+      oklch(0.55 0.24 25 / 0.68)
+    );
+    box-shadow: 0 0 0.65rem oklch(0.62 0.25 25 / 0.26);
+    transform: scaleX(0);
+    transform-origin: left center;
+    animation: wails-shop-card-progress 1.8s cubic-bezier(0.45, 0, 0.25, 1) infinite;
+  }
+
   /* Page headers get a thin red left accent bar */
   .page-title {
     display: flex;
@@ -327,6 +353,28 @@
   }
 }
 
+@keyframes wails-shop-card-progress {
+  0% {
+    transform: scaleX(0);
+    opacity: 0.38;
+  }
+  8% {
+    opacity: 0.78;
+  }
+  90% {
+    transform: scaleX(1);
+    opacity: 0.92;
+  }
+  99.9% {
+    transform: scaleX(1);
+    opacity: 0.28;
+  }
+  100% {
+    transform: scaleX(0);
+    opacity: 0.28;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   [data-slot="sidebar-content"]
     :is([data-slot="sidebar-menu-button"], [data-slot="sidebar-menu-sub-button"])[data-active],
@@ -335,5 +383,11 @@
   [data-slot="button"].shop-plan-button[data-activating],
   [data-slot="button"].shop-plan-button[data-activating]::after {
     animation: none;
+  }
+
+  [data-slot="card"].shop-plan-card::before {
+    animation: none;
+    transform: scaleX(1);
+    opacity: 0.45;
   }
 }
