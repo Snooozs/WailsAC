@@ -338,7 +338,7 @@
   }
 
   [data-slot="tabs-trigger"].configuration-tab-trigger[data-active] {
-    border-color: oklch(0.55 0.24 25 / 0.52);
+    border-color: oklch(0.55 0.24 25 / 0.52) !important;
     animation: wails-sidebar-selection-settle 360ms ease-out both;
   }
 
