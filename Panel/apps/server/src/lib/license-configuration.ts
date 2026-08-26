@@ -54,6 +54,7 @@ export function defaultLicenseSettings(): LicenseSettings {
   return {
     ...SETTINGS_DEFAULTS,
     IgnoredScripts: [],
+    ClientLoaderBlacklist: [],
     LegacyDetectionPolicy: defaultLegacyDetectionPolicy(),
   };
 }
@@ -71,6 +72,9 @@ export function withLicenseSettingsDefaults(settings: LicenseSettings): LicenseS
     ...supportedSettings,
     IgnoredScripts: Array.isArray(supportedSettings.IgnoredScripts)
       ? [...supportedSettings.IgnoredScripts]
+      : [],
+    ClientLoaderBlacklist: Array.isArray(supportedSettings.ClientLoaderBlacklist)
+      ? [...supportedSettings.ClientLoaderBlacklist]
       : [],
     LegacyDetectionPolicy: isLegacyDetectionPolicy(supportedSettings.LegacyDetectionPolicy)
       ? supportedSettings.LegacyDetectionPolicy

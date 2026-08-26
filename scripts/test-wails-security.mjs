@@ -1128,6 +1128,19 @@ const policyValidationBlock = blockBetween(
 assert.match(policyValidationBlock, /snapshot\.policyRevision < 1/);
 assert.match(policyValidationBlock, /validateDetectionConfiguration\(snapshot\.configuration\)/);
 assert.match(policyValidationBlock, /validateRuntimeSettings\(snapshot\.runtimeSettings\)/);
+
+// The blacklist is the owner's only lever for excluding a resource from Auto Clientloader, so it
+// has to survive policy validation with exactly the shape IgnoredScripts uses.
+assert.match(
+  server,
+  /elseif key == 'ClientLoaderBlacklist' then/,
+  "validateRuntimeSettings must accept ClientLoaderBlacklist",
+);
+assert.match(
+  server,
+  /if seen < 17 or seen > 19 then return nil end/,
+  "the runtime settings key count must account for ClientLoaderBlacklist",
+);
 assert.match(policyValidationBlock, /type\(snapshot\.gameplayProofEnabled\) ~= 'boolean'/);
 assert.doesNotMatch(policyValidationBlock, /LegacyDetectionSuite/);
 assert.match(

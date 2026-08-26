@@ -666,6 +666,10 @@ export type RuntimeLicenseSettings = {
   AutoClientLoader: boolean;
   CommandPrefix: string;
   IgnoredScripts: string[];
+  /** Resources the owner excluded from Auto Clientloader. Empty means every eligible resource is
+   * converted; structural exclusions (monitor, the Cfx bootstrap chain, resources with their own
+   * clientloader metadata) apply regardless and are not listed here. */
+  ClientLoaderBlacklist: string[];
 };
 
 /** One indivisible, versioned runtime-policy snapshot. Partial updates are deliberately not part
@@ -697,6 +701,7 @@ export const RUNTIME_LICENSE_SETTINGS_DEFAULTS: Readonly<RuntimeLicenseSettings>
   AutoClientLoader: false,
   CommandPrefix: "!",
   IgnoredScripts: [],
+  ClientLoaderBlacklist: [],
 });
 
 /** Converts untrusted Prisma JSON into the bounded runtime contract. This is the only path used

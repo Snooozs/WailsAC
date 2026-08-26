@@ -584,6 +584,26 @@ function WailsSessionSecurityPrivate.validateRuntimeSettings(settings)
             end
             if entries ~= #value then return nil end
             clean[key] = copied
+        elseif key == 'ClientLoaderBlacklist' then
+            if type(value) ~= 'table' or #value > 256 then return nil end
+            local copied = {}
+            local entries = 0
+            for index, entry in pairs(value) do
+                if type(index) ~= 'number'
+                    or index ~= math.floor(index)
+                    or index < 1
+                    or index > #value
+                    or type(entry) ~= 'string'
+                    or #entry < 1
+                    or #entry > 128
+                then
+                    return nil
+                end
+                entries = entries + 1
+                copied[index] = entry
+            end
+            if entries ~= #value then return nil end
+            clean[key] = copied
         elseif key == 'DisableBypassesForAdmins' then
             -- Rolling compatibility only. The old Panel may still send this boolean while the
             -- resource updates first; validate and discard it, never expose or enforce it.
@@ -595,8 +615,12 @@ function WailsSessionSecurityPrivate.validateRuntimeSettings(settings)
     end
     -- AutoClientLoader was added additively to policy schema v1. Accept one rolling snapshot from
     -- the previous Panel and normalize it to the safe disabled default; unknown keys still fail.
-    if seen < 16 or seen > 18 then return nil end
+    if seen < 17 or seen > 19 then return nil end
     if clean.AutoClientLoader == nil then clean.AutoClientLoader = false end
+    -- Additive like AutoClientLoader before it: one rolling snapshot from the previous Panel may
+    -- still omit the key. An absent blacklist means "exclude nothing", which is what the Panel
+    -- sends once it is deployed.
+    if clean.ClientLoaderBlacklist == nil then clean.ClientLoaderBlacklist = {} end
     for key in pairs(booleanKeys) do
         if clean[key] == nil then return nil end
     end
