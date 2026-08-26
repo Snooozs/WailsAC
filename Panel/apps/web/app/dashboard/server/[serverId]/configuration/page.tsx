@@ -358,6 +358,17 @@ function humanize(value: string) {
     .trim();
 }
 
+const DETECTION_LABELS: Readonly<Record<string, string>> = Object.freeze({
+  NoClip: "NoClip",
+  AntiFreeCam: "Anti FreeCam",
+  SpeedHack: "Anti SpeedHack",
+  AimBot: "Aimbot",
+});
+
+function detectionLabel(value: string) {
+  return DETECTION_LABELS[value] ?? humanize(value);
+}
+
 function optionDescription(key: string) {
   if (key === "AutoClientLoader") {
     return "Loads compatible Lua client scripts through Wails after protected client initialization.";
@@ -773,7 +784,7 @@ export default function ConfigurationPage() {
 
   const renderConfigurationSection = (section: ConfigurationSection, query = "") => {
     const detections = (section.detections ?? []).filter((item) =>
-      matchesQuery(query, item, humanize(item), section.title, section.description));
+      matchesQuery(query, item, detectionLabel(item), section.title, section.description));
     const policyFields = (section.policy ?? []).filter((field) =>
       matchesQuery(query, field, humanize(field), section.title, section.description));
     if (detections.length === 0 && policyFields.length === 0) return null;
@@ -784,7 +795,7 @@ export default function ConfigurationPage() {
           <BooleanOption
             key={item}
             id={`detection-${item}`}
-            label={humanize(item)}
+            label={detectionLabel(item)}
             description={optionDescription(item)}
             beta={BETA_DETECTION_TYPES.has(item)}
             checked={state[item] ?? false}
