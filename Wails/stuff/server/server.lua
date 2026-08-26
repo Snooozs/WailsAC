@@ -10122,6 +10122,9 @@ WailsSessionSecurityPrivate.startAutoClientLoaderDeliveryDeadline = function(
         then
             return
         end
+        -- The transfer worker blocks on this delivery until the client reports it executed. Mark
+        -- the timeout before failing so that wait can never outlive the player it belongs to.
+        delivery.deadlineExpired = true
         WailsSessionSecurityPrivate.failAutoClientLoaderPlayer(
             targetId,
             state,
@@ -10251,6 +10254,15 @@ WailsSessionSecurityPrivate.startAutoClientLoaderTransferWorker = function(targe
                     end
                     if sent == 0 then break end
                     Wait(broker.resendMs)
+                end
+                -- Chunks acknowledged only proves delivery. Hold the queue until the client reports
+                -- that the payload executed, so the next resource cannot run before this one - which
+                -- is the whole point of preserving request order.
+                while WailsSessionSecurityPrivate.autoClientLoaderStateCurrent(targetId, state)
+                    and state.completed[targetResource] ~= true
+                    and delivery.deadlineExpired ~= true
+                do
+                    Wait(100)
                 end
             end
         end

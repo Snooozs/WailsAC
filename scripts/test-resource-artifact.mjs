@@ -258,6 +258,16 @@ assert.match(buildScript, /clientloader\/clientloader\.lua must remain verbatim/
 // it takes exports from at file scope.
 assert.doesNotMatch(server, /latentThreshold/, "the size-based delivery bypass must be gone");
 assert.doesNotMatch(server, /wails_clientloader_threshold/, "the bypass convar must be gone");
+assert.match(
+  server,
+  /and state\.completed\[targetResource\] ~= true\s*\n\s*and delivery\.deadlineExpired ~= true/,
+  "the transfer worker must block on the executed-ACK before taking the next queue entry",
+);
+assert.match(
+  server,
+  /delivery\.deadlineExpired = true\s*\n\s*WailsSessionSecurityPrivate\.failAutoClientLoaderPlayer/,
+  "a timed-out delivery must release the queue instead of parking the worker",
+);
 
 const bootstrapSource = read(`Wails/${bootstrapPath}`);
 const bootstrapRequestLoop = blockBetween(bootstrapSource, "CreateThread(function()", "end)");
