@@ -244,6 +244,18 @@ const luraphPaths = [
   "stuff/server/server.lua",
   "stuff/shared/shared.lua",
 ];
+// The development test bridge executes Lua sent by a local agent inside a game client. It lives
+// outside Wails/ and must never be pulled into a build.
+assert.doesNotMatch(buildScript, /test[\\/]MCP/, "the build must not reference the test bridge");
+const artifactRoot = path.join(repoRoot, "dist");
+if (fs.existsSync(artifactRoot)) {
+  const artifactEntries = fs.readdirSync(artifactRoot, { recursive: true }).map((entry) => String(entry));
+  assert.ok(
+    !artifactEntries.some((entry) => entry.includes("testbridge") || entry.includes("MCP")),
+    "the test bridge must never appear in the build artifact",
+  );
+}
+
 const bootstrapPath = "stuff/clientloader/clientloader.lua";
 const luraphListBlock = blockBetween(buildScript, "const LURAPH_FILES_REL = [", "const RUNTIME_STATE_RELS");
 assert.doesNotMatch(luraphListBlock, /clientloader[\\/]clientloader\.lua/);
