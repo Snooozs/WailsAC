@@ -14,3 +14,42 @@
       läuft nach der durablen lokalen Grenze und asynchron, `evidenceUrl` bleibt die Panel-URL,
       `evidenceHash` bleibt die Integritätsgrenze. Retention ist an den Ban gekoppelt (kein
       Zeitablauf), verwaiste Captures räumt ein stündlicher Sweep in `maintenance.ts`.
+
+- [ ] **Auto Clientloader auf einem echten FXServer verifizieren, bevor `AutoClientLoader` jemals
+      für eine Kundenlizenz eingeschaltet wird.** Das Feature ist ausschließlich statisch geprüft
+      (Fixtures + Quell-Assertions); die folgenden Punkte lassen sich nicht anders klären. Testbasis:
+      ein Server mit ESX **oder** QBCore, mindestens einem Escrow-Script und möglichst >100
+      Resources. `ClientLoaderBlacklist` dabei leer lassen, sonst testet man die Ausnahme statt den
+      Normalfall.
+      1. **Grundlauf.** `AutoClientLoader` im Panel an, Server neu starten (der Installer plant den
+         Neustart selbst ein), joinen. Erwartung: keine `Awaiting scripts`-Schleife, keine Kicks,
+         Konsole zeigt pro Resource `auto clientloader completed <name>`. Gegenprobe im Spiel: ein
+         konvertiertes Script (z.B. ein Job-Script) tatsächlich benutzen, nicht nur den Join werten.
+      2. **Joinzeit messen.** Zeit vom Verbinden bis zum letzten `completed` in der Serverkonsole.
+         Die Zustellung ist streng seriell — hier zeigt sich, ob die Reihenfolge-Garantie bezahlbar
+         ist. Über ~60s ist ein Problem und braucht vorausschauendes Ausliefern bei weiterhin
+         geordneter Ausführung, nicht die alte Größen-Abkürzung zurück.
+      3. **80s-Discovery-Deadline.** Auf dem größten verfügbaren Server mit kaltem Client-Cache
+         joinen. Kommt `Auto Clientloader could not initialize this server`, ist
+         `autoClientLoaderBroker.timeoutMs` zu knapp für die Startspreizung echter Clients.
+      4. **`**`-Glob.** Eine Testresource mit `client_scripts { 'resource/**/client.lua' }` und je
+         einer Datei unter `resource/client.lua` und `resource/sub/client.lua`. Prüfen, ob **beide**
+         im erzeugten `clientloader{}`-Block stehen. Fehlt die erste, matcht Cfx' `**` null Segmente
+         und `expandLuaClientReferences` in `stuff/shared/shared.js` muss das nachziehen — betrifft
+         real `ox_lib`, das genau diese Form nutzt.
+      5. **Chunk-Größe.** Eine konvertierte Lua-Datei >1 MB erzwingen und prüfen, ob die Zustellung
+         durchläuft. `chunkBytes` ist exakt 64 KiB und geht als String-Argument durch ein normales
+         (nicht latentes) `TriggerClientEvent`; bricht es ab, ist Cfx' Event-Größenlimit erreicht.
+      6. **Restart im Betrieb.** Mit Spielern online `restart <konvertierte-resource>`. Erwartung:
+         die Resource lädt für alle neu, niemand wird gekickt. Das war bis 2026-08-26 ein
+         Massen-Kick nach 80s.
+      7. **Kaputte Datei.** In einer konvertierten Resource absichtlich einen Syntaxfehler
+         einbauen. Erwartung: Konsolenzeile `Auto Clientloader syntax error in <datei>`, Rest der
+         Resource lädt, **kein** Kick.
+      8. **`onResourceStart`-Race.** Eine Resource testen, deren Client-Code beim Laden ein
+         `TriggerServerEvent` absetzt (verbreitet). Kommt `Auto Clientloader session changed while
+         loading`, überholt der Event-Intent die Success-Meldung und die Promotion in
+         `server.lua`s `promoteAutoClientLoaderBootstrap` muss auf den ACK warten.
+      9. **Escrow.** Ein `.fxap`-Script, dessen Client-Datei beim Laden auf den Framework-Core
+         zugreift. Der Core wird als Shim-Anbieter nicht konvertiert, das sollte also halten — genau
+         das ist hier zu bestätigen.
