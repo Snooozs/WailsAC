@@ -63,12 +63,23 @@ async function exchange(code: string): Promise<void> {
   console.log("Verify with: npm run drive:check --workspace=@wails/ingress-api");
 }
 
+let handled = false;
+
 const server = createServer((request, response) => {
   const url = new URL(request.url ?? "/", REDIRECT_URI);
+  // The browser follows the redirect and then asks for /favicon.ico on the same origin. Treating
+  // that second request as a failed callback used to kill the process mid-token-exchange.
+  if (url.pathname !== "/" || handled) {
+    response.writeHead(204).end();
+    return;
+  }
+  handled = true;
+
   const code = url.searchParams.get("code");
   const error = url.searchParams.get("error");
   response.writeHead(200, { "Content-Type": "text/plain; charset=utf-8" });
   response.end(code ? "Done - you can close this tab." : `Authorization failed: ${error ?? "no code"}`);
+  // Stop accepting new connections but let the in-flight exchange finish before the process ends.
   server.close();
   if (!code) {
     console.error("Authorization failed:", error ?? "no code returned");
