@@ -254,7 +254,7 @@ ensure Wails`}</CodeBlock>
                 <div className="grid gap-3 md:grid-cols-2">
                   <div className="border p-4">
                     <p className="font-semibold text-foreground">Skipped resources</p>
-                    <p className="mt-1">Panel <code className="font-mono text-foreground">IgnoredScripts</code>, resources marked <code className="font-mono text-foreground">wails_ignore</code>, protected escrow resources and Wails itself are not modified.</p>
+                    <p className="mt-1">Panel <code className="font-mono text-foreground">IgnoredScripts</code>, resources listed in <code className="font-mono text-foreground">ClientLoaderBlacklist</code>, resources marked <code className="font-mono text-foreground">wails_ignore</code>, protected escrow resources and Wails itself are not modified.</p>
                   </div>
                   <div className="border p-4">
                     <p className="font-semibold text-foreground">Safe writes</p>

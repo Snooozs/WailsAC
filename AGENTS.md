@@ -828,7 +828,27 @@ deployed/getestet.
   `basic-gamemode`, `hardcap`, `sessionmanager`, `chat`, `baseevents`, `rconlog` und `runcode`
   werden nie zum Auto Clientloader migriert, bleiben aber normal shared-instrumentiert. Alte
   verwaltete Loader-Stände in diesen Resources werden beim nächsten Installer-Lauf bytegenau
-  zurückgebaut. Der kleine installierte Client-Bootstrap fragt ausschließlich den zentralen
+  zurückgebaut.
+- **Abdeckung ist abgeleitet, nicht namentlich (Stand 2026-08-26).** Außer den oben genannten
+  strukturellen Ausnahmen wird jede instrumentierte Resource konvertiert. Der Owner steuert
+  Ausnahmen über `RuntimeLicenseSettings.ClientLoaderBlacklist` (Panel-Konfigurationsseite, gleiche
+  Form wie `IgnoredScripts`). `es_extended` steht nicht mehr auf einer hartkodierten Liste.
+  Stattdessen sammelt der Installer beim Manifest-Scan jede `@resource/...`-Referenz ein: wessen
+  Dateien in fremde Resource-Kontexte geladen werden, wird nur **teilkonvertiert** — der Prefix bis
+  einschließlich der letzten Datei, die per `exports(...)` einen Export registriert, bleibt im
+  nativen Loader, der Rest wandert hinter den Clientloader. Grund: der konsumierende Shim läuft in
+  den `shared_scripts` der fremden Resource, die FiveM vor jedem `client_script` derselben Datei
+  ausführt — also auch vor unserem Bootstrap. Diese Resources erscheinen im Installer-Report als
+  `partially_converted_shim_provider`. Die Regel deckt damit auch `ox_lib`, `oxmysql` und künftige
+  Shim-Anbieter ab.
+- **Zustellung ist eine geordnete Queue pro Spieler (Stand 2026-08-26).** Es gibt keine
+  Größen-Abkürzung mehr (`wails_clientloader_threshold` und der Direktversand sind entfernt): jedes
+  Payload läuft durch `state.transferQueue` in Request-Reihenfolge, und der Worker rückt erst weiter,
+  wenn der Client den Ausführungs-ACK gemeldet hat — Chunk-ACKs allein beweisen nur Zustellung. Die
+  Request-Reihenfolge ist FiveMs eigene Resource-Startreihenfolge und damit Abhängigkeitsreihenfolge;
+  genau die zu erhalten ist der Grund, warum ein abhängiges Script nicht mehr vor seinem Framework-
+  Core laufen kann. Ein abgelaufenes Delivery-Deadline setzt `deadlineExpired` und gibt die Queue
+  frei, damit ein stummer Client den Worker nicht dauerhaft blockiert. Der kleine installierte Client-Bootstrap fragt ausschließlich den zentralen
   Broker in Wails ab; dieser liest und cached die manifest-deklarierten Lua-Dateien serverseitig.
   Payloads werden erst nach offenem Protection-Gate und gültiger Wails-Session geliefert. Fehlt
   die Bereitschaft, der erste Request oder der Load-ACK 60s,
