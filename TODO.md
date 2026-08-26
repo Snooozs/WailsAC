@@ -69,3 +69,28 @@
       gesetztem Dev-Schalter und darf niemals in ein Release-Artefakt gelangen. Nur auf dem eigenen
       Testserver, dort per `Wails.Bypass`-ACE freigestellt, sonst schlägt der eigene Anticheat
       korrekt zu. Plan: `docs/superpowers/plans/2026-08-26-fivem-test-mcp.md`.
+
+- [ ] **Offene Livetests vom 2026-08-27** (alles bisher nur statisch verifiziert, Owner war nicht zu
+      Hause). Reihenfolge sinnvoll wie hier:
+      1. **Obfuskierter Build joint sauber.** Der Fehlban
+         `AntiCheatTamper: wails-private-state-leak:event-callback-shape:onClientResourceStart` kam
+         daher, dass Luraph `wrappedCallback` virtualisiert hat und der Upvalue-Audit dann null statt
+         drei `callbackA/B/C`-Zellen fand. Fix ist `LPH_NO_VIRTUALIZE` um genau diese Closure.
+         Test: Luraph-Build bauen, einladen, joinen. Erwartung: kein Ban, keine
+         `event-callback-shape`-Meldung im Panel. **Das ist der wichtigste der vier Punkte** — bis
+         dahin ist unbewiesen, dass obfuskierte Builds überhaupt wieder nutzbar sind.
+      2. **Instrumentierungs-Profiler auswerten.** `set wails_instrumentation_profile 1`, joinen,
+         eine Minute spielen, in der F8-Konsole die `[wails_instrumentation]`-Zeilen ablesen. Auf
+         `estimatedMsPerMinute` schauen, aufsummiert über alle Resources. Unter ~200 ms/Minute
+         (0,3 %) liegt die Ursache des Ruckelns woanders und die Hooks bleiben wie sie sind. Deutlich
+         darüber: dann über Hebel 2 (Uhr nicht pro Aufruf lesen) und 3 (`DrawSprite`-Hook streichen)
+         reden. **Achtung bei 3:** die `ui`-Kategorie öffnet das Freigabefenster für `AntiLuaMenu`,
+         `AntiInputBox` und `E1`–`E6` — Hooks streichen heißt Fehlbans gegen legitime HUDs riskieren.
+         Danach den Convar wieder auf `0`.
+      3. **Selbstheilung bei fehlgeschlagener Auth.** Eine ältere Resource-Version gegen das aktuelle
+         Panel starten. Erwartung: statt gesperrtem Gate holt sie über die `update_only`-Session das
+         signierte Bundle und startet den Server einmal neu. Zweiter Testfall: dieselbe Version
+         nochmal scheitern lassen — sie darf **nicht** erneut neu starten, sondern muss mit
+         „Already restarted once for version …" unten bleiben. Setzt voraus, dass im Panel überhaupt
+         ein neueres `VersionBundle` registriert ist, siehe den Punkt weiter oben.
+      4. **Clientloader** — die neunteilige Checkliste weiter oben, unverändert gültig.
