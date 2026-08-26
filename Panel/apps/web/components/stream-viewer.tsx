@@ -1,10 +1,32 @@
 "use client";
 
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import { VideoOff } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent } from "@/components/ui/card";
 import { useStreamViewer } from "@/lib/webrtc/use-stream-viewer";
+
+const STREAM_METRIC_REFRESH_MS = 3_000;
+
+type LegacyVideoMetrics = HTMLVideoElement & {
+  webkitDecodedFrameCount?: number;
+};
+
+function decodedFrameCount(video: HTMLVideoElement): number | null {
+  if (typeof video.getVideoPlaybackQuality === "function") {
+    const total = video.getVideoPlaybackQuality().totalVideoFrames;
+    if (Number.isFinite(total) && total >= 0) return total;
+  }
+
+  const legacyTotal = (video as LegacyVideoMetrics).webkitDecodedFrameCount;
+  return typeof legacyTotal === "number" && Number.isFinite(legacyTotal) && legacyTotal >= 0
+    ? legacyTotal
+    : null;
+}
+
+function displayablePing(ping: number): number {
+  return Number.isFinite(ping) ? Math.max(0, Math.round(ping)) : 0;
+}
 
 export function StreamViewer({
   licenseId,
@@ -13,6 +35,7 @@ export function StreamViewer({
   connectionEpoch,
   resourceBootId,
   playerName,
+  ping,
   large = false,
 }: {
   licenseId: string;
@@ -21,6 +44,7 @@ export function StreamViewer({
   connectionEpoch: number;
   resourceBootId: string;
   playerName: string;
+  ping: number;
   /** True when this is the only active stream - fills most of the page instead of sitting in a
    *  fixed 16:9 grid cell. */
   large?: boolean;
@@ -31,7 +55,14 @@ export function StreamViewer({
     true
   );
   const videoRef = useRef<HTMLVideoElement>(null);
-  const shouldShowVideo = stream && status !== "disconnected" && status !== "error";
+  const latestPingRef = useRef(displayablePing(ping));
+  const [displayedPing, setDisplayedPing] = useState(() => displayablePing(ping));
+  const [displayedFps, setDisplayedFps] = useState(0);
+  const shouldShowVideo = Boolean(stream && status !== "disconnected" && status !== "error");
+
+  useEffect(() => {
+    latestPingRef.current = displayablePing(ping);
+  }, [ping]);
 
   useEffect(() => {
     const video = videoRef.current;
@@ -47,6 +78,34 @@ export function StreamViewer({
     };
   }, [stream, status]);
 
+  useEffect(() => {
+    const video = videoRef.current;
+    let previousFrames = video ? decodedFrameCount(video) : null;
+    let previousSampleAt = Date.now();
+
+    setDisplayedPing(latestPingRef.current);
+    setDisplayedFps(0);
+
+    const metricTimer = window.setInterval(() => {
+      setDisplayedPing(latestPingRef.current);
+
+      const currentVideo = videoRef.current;
+      const sampledAt = Date.now();
+      const currentFrames = currentVideo && shouldShowVideo ? decodedFrameCount(currentVideo) : null;
+      if (currentFrames === null || previousFrames === null || currentFrames < previousFrames) {
+        setDisplayedFps(0);
+      } else {
+        const elapsedMs = Math.max(1, sampledAt - previousSampleAt);
+        setDisplayedFps(Math.max(0, Math.round(((currentFrames - previousFrames) * 1_000) / elapsedMs)));
+      }
+
+      previousFrames = currentFrames;
+      previousSampleAt = sampledAt;
+    }, STREAM_METRIC_REFRESH_MS);
+
+    return () => window.clearInterval(metricTimer);
+  }, [shouldShowVideo, stream]);
+
   return (
     <Card className="p-0">
       <CardContent
@@ -60,10 +119,15 @@ export function StreamViewer({
         ) : (
           <VideoOff className="size-6 text-muted-foreground/40" />
         )}
+        <div className="absolute left-2 top-2 z-10 flex items-center gap-2 rounded-full border border-white/10 bg-black/55 px-2.5 py-1 text-[11px] font-semibold tabular-nums shadow-sm backdrop-blur-sm">
+          <span className="text-emerald-400">FPS {displayedFps}</span>
+          <span aria-hidden="true" className="h-3 w-px bg-white/15" />
+          <span className="text-orange-400">Ping {displayedPing} ms</span>
+        </div>
         <Badge
           variant="outline"
           className={
-            "absolute left-2 top-2 rounded-none " +
+            "absolute right-2 top-2 rounded-none " +
             (status === "connected" ? "border-primary/50 text-primary" : "border-muted-foreground/30 text-muted-foreground")
           }
         >

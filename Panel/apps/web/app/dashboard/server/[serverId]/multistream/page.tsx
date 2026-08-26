@@ -86,6 +86,7 @@ export default function MultistreamPage() {
               connectionEpoch={selectedPlayers[0].connectionEpoch}
               resourceBootId={selectedPlayers[0].resourceBootId}
               playerName={selectedPlayers[0].name}
+              ping={selectedPlayers[0].ping}
               large
             />
           ) : (
@@ -99,6 +100,7 @@ export default function MultistreamPage() {
                   connectionEpoch={player.connectionEpoch}
                   resourceBootId={player.resourceBootId}
                   playerName={player.name}
+                  ping={player.ping}
                 />
               ))}
             </div>
