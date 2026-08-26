@@ -8,7 +8,7 @@ import { StatCard } from "@/components/stat-card";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Progress } from "@/components/ui/progress";
-import { useGlobalStats, useLicenses, useSystemMetrics, useTickets, useUsers } from "@/lib/queries";
+import { useAdminBanStats, useGlobalStats, useLicenses, useSystemMetrics, useTickets, useUsers } from "@/lib/queries";
 
 function formatUptime(seconds: number): string {
   const days = Math.floor(seconds / 86400);
@@ -98,6 +98,7 @@ function QuickActionsCard() {
 
 export default function AdminOverviewPage() {
   const { data: stats, isLoading: statsLoading } = useGlobalStats();
+  const { data: banStats, isLoading: banStatsLoading } = useAdminBanStats();
   const { data: licenses, isLoading: licensesLoading } = useLicenses();
   const { data: users, isLoading: usersLoading } = useUsers();
   const { data: tickets, isLoading: ticketsLoading } = useTickets();
@@ -114,7 +115,10 @@ export default function AdminOverviewPage() {
         <StatCard label="Open tickets" icon={Ticket} value={openTickets} isLoading={ticketsLoading} />
       </div>
       <div className="grid gap-4 sm:grid-cols-2">
-        <StatCard label="Bans today (global)" icon={Ban} value={stats?.totalBansToday ?? 0} isLoading={statsLoading} />
+        <div className="space-y-4">
+          <StatCard label="Bans today (global)" icon={Ban} value={banStats?.totalBansToday ?? 0} isLoading={banStatsLoading} />
+          <StatCard label="All bans (global)" icon={Ban} value={banStats?.totalBans ?? 0} isLoading={banStatsLoading} />
+        </div>
         <StatCard label="Suspended licenses" icon={Ban} value={licenses?.filter((l) => l.isBanned).length ?? 0} isLoading={licensesLoading} />
       </div>
       <div className="grid gap-4 md:grid-cols-2">

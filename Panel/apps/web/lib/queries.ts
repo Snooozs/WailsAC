@@ -62,6 +62,10 @@ export function useGlobalStats() {
   return useQuery({ queryKey: ["global-stats"], queryFn: api.getGlobalStats, refetchInterval: 30_000 });
 }
 
+export function useAdminBanStats() {
+  return useQuery({ queryKey: ["admin-ban-stats"], queryFn: api.getAdminBanStats, refetchInterval: 30_000 });
+}
+
 export function useConfiguration(licenseId: string) {
   return useQuery({ queryKey: ["configuration", licenseId], queryFn: () => api.getConfiguration(licenseId) });
 }
@@ -650,6 +654,14 @@ export function useCreateRedemptionKeys() {
   return useMutation({
     mutationFn: (input: { duration: api.RedemptionKeyDuration; count: number }) =>
       api.createRedemptionKeys(input),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["redemption-keys"] }),
+  });
+}
+
+export function useDeleteRedemptionKey() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (id: string) => api.deleteRedemptionKey(id),
     onSuccess: () => queryClient.invalidateQueries({ queryKey: ["redemption-keys"] }),
   });
 }

@@ -153,6 +153,15 @@ export async function getGlobalStats(): Promise<GlobalStats> {
   return request("/stats/global");
 }
 
+export type AdminBanStats = {
+  totalBansToday: number;
+  totalBans: number;
+};
+
+export async function getAdminBanStats(): Promise<AdminBanStats> {
+  return request("/admin/ban-stats");
+}
+
 export async function getConfiguration(licenseId: string): Promise<LicenseConfiguration> {
   return request(`/licenses/${licenseId}/configuration`);
 }
@@ -694,6 +703,10 @@ export type RedemptionKeyDuration = "day" | "week" | "month" | "3months" | "life
 
 export async function createRedemptionKeys(input: { duration: RedemptionKeyDuration; count: number }): Promise<RedemptionKey[]> {
   return request("/admin/redemption-keys", { method: "POST", body: JSON.stringify(input) });
+}
+
+export async function deleteRedemptionKey(id: string): Promise<void> {
+  return request(`/admin/redemption-keys/${id}`, { method: "DELETE" });
 }
 
 // ---------------------------------------------------------------------------

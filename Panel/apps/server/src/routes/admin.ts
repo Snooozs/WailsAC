@@ -41,6 +41,16 @@ adminRouter.get("/admin/system-metrics", async (_req, res) => {
   res.json(await getSystemMetrics());
 });
 
+adminRouter.get("/admin/ban-stats", async (_req, res) => {
+  const [totalBansToday, totalBans] = await Promise.all([
+    db.ban.count({ where: { bannedAt: { gte: new Date(Date.now() - 86_400_000) } } }),
+    // Ban rows are soft-revoked, so this remains the historical number of every ban ever issued.
+    db.ban.count(),
+  ]);
+
+  res.json({ totalBansToday, totalBans });
+});
+
 adminRouter.get("/admin/servers/:licenseId/audit-events", async (req, res) => {
   const license = await getOwnedLicense(req.params.licenseId, req.user!);
   if (!license) return res.status(404).json({ error: "not_found" });
@@ -226,6 +236,22 @@ adminRouter.post("/admin/redemption-keys", async (req, res) => {
   );
 
   res.status(201).json(keys.map(serializeRedemptionKey));
+});
+
+adminRouter.delete("/admin/redemption-keys/:id", async (req, res) => {
+  // The redeemedAt predicate makes deletion and redemption race-safe: a key that is redeemed
+  // between the confirmation dialog and this request can no longer be removed.
+  const deleted = await db.redemptionKey.deleteMany({
+    where: { id: req.params.id, redeemedAt: null },
+  });
+  if (deleted.count === 1) return res.status(204).end();
+
+  const key = await db.redemptionKey.findUnique({
+    where: { id: req.params.id },
+    select: { redeemedAt: true },
+  });
+  if (!key) return res.status(404).json({ error: "not_found" });
+  return res.status(409).json({ error: "redemption_key_already_redeemed" });
 });
 
 adminRouter.get("/admin/coupons", async (_req, res) => {

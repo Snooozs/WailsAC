@@ -1,10 +1,21 @@
 "use client";
 
-import { Copy, KeyRound, Plus, Search } from "lucide-react";
+import { Copy, KeyRound, Plus, Search, Trash2 } from "lucide-react";
 import { useEffect, useState } from "react";
 import { toast } from "sonner";
 
 import { Badge } from "@/components/ui/badge";
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+  AlertDialogTrigger,
+} from "@/components/ui/alert-dialog";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -21,7 +32,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Skeleton } from "@/components/ui/skeleton";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { formatDate } from "@/lib/format";
-import { useCreateRedemptionKeys, useRedemptionKeys } from "@/lib/queries";
+import { useCreateRedemptionKeys, useDeleteRedemptionKey, useRedemptionKeys } from "@/lib/queries";
 import type { RedemptionKeyDuration } from "@/lib/api/client";
 
 const DURATION_OPTIONS: Array<{ value: RedemptionKeyDuration; label: string }> = [
@@ -107,6 +118,7 @@ export function RedemptionKeysTable() {
   const [searchInput, setSearchInput] = useState("");
   const [search, setSearch] = useState("");
   const { data, isLoading } = useRedemptionKeys(search);
+  const deleteKey = useDeleteRedemptionKey();
 
   useEffect(() => {
     const timer = window.setTimeout(() => setSearch(searchInput.trim()), 350);
@@ -136,6 +148,7 @@ export function RedemptionKeysTable() {
                 <TableHead>Duration</TableHead>
                 <TableHead>Status</TableHead>
                 <TableHead>Created</TableHead>
+                <TableHead className="text-right">Action</TableHead>
               </TableRow>
             </TableHeader>
             <TableBody>
@@ -166,11 +179,50 @@ export function RedemptionKeysTable() {
                     )}
                   </TableCell>
                   <TableCell className="text-muted-foreground">{formatDate(key.createdAt)}</TableCell>
+                  <TableCell className="text-right">
+                    <AlertDialog>
+                      <AlertDialogTrigger
+                        render={
+                          <Button
+                            size="icon-sm"
+                            variant="outline"
+                            className="rounded-none text-destructive"
+                            aria-label={`Delete redemption key ${key.code}`}
+                          />
+                        }
+                      >
+                        <Trash2 className="size-4" />
+                      </AlertDialogTrigger>
+                      <AlertDialogContent>
+                        <AlertDialogHeader>
+                          <AlertDialogTitle>Delete this redemption key?</AlertDialogTitle>
+                          <AlertDialogDescription>
+                            The available key {key.code} will be permanently deleted. This cannot be undone.
+                          </AlertDialogDescription>
+                        </AlertDialogHeader>
+                        <AlertDialogFooter>
+                          <AlertDialogCancel className="rounded-none">Cancel</AlertDialogCancel>
+                          <AlertDialogAction
+                            className="rounded-none"
+                            disabled={deleteKey.isPending}
+                            onClick={() =>
+                              deleteKey.mutate(key.id, {
+                                onSuccess: () => toast.success("Redemption key deleted"),
+                                onError: () => toast.error("Could not delete redemption key"),
+                              })
+                            }
+                          >
+                            Delete
+                          </AlertDialogAction>
+                        </AlertDialogFooter>
+                      </AlertDialogContent>
+                    </AlertDialog>
+                  </TableCell>
                 </TableRow>
               ))}
               {data?.keys.length === 0 && (
                 <TableRow>
-                  <TableCell colSpan={4} className="text-center text-muted-foreground">
+                  <TableCell colSpan={5} className="text-center text-muted-foreground">
                     No keys found.
                   </TableCell>
                 </TableRow>
