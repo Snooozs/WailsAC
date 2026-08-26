@@ -248,6 +248,18 @@ const bootstrapPath = "stuff/clientloader/clientloader.lua";
 const luraphListBlock = blockBetween(buildScript, "const LURAPH_FILES_REL = [", "const RUNTIME_STATE_RELS");
 assert.doesNotMatch(luraphListBlock, /clientloader[\\/]clientloader\.lua/);
 assert.match(buildScript, /clientloader\/clientloader\.lua must remain verbatim/);
+
+// The bootstrap's request loop must arm its deadline before the first request, not on the first
+// server answer. server.lua's broker stays silent while the Wails session is not ready, so a
+// deadline that only starts once a reply arrives can never fire: the loop then retries once per
+// second forever, the target resource's scripts never run, and nothing reports the stall.
+const bootstrapSource = read(`Wails/${bootstrapPath}`);
+const bootstrapRequestLoop = blockBetween(bootstrapSource, "CreateThread(function()", "end)");
+assert.match(
+  bootstrapRequestLoop,
+  /lastProgressAt = GetGameTimer\(\)[\s\S]*while not loaded and not failed do/,
+  "clientloader request loop must set lastProgressAt before its first request",
+);
 const sourceLuaHashes = () => Object.fromEntries(
   luraphPaths.map((relativePath) => [
     relativePath,

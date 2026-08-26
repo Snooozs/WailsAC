@@ -107,6 +107,12 @@ AddEventHandler(bootstrapAckEvent, function(targetResource, deliveryToken)
 end)
 
 CreateThread(function()
+    -- The deadline starts at the first request, not at the first server answer. The broker stays
+    -- silent while the Wails session is not ready yet (server.lua's requestEvent handler returns
+    -- before sending a status, and only arms its own discovery deadline afterwards), so leaving
+    -- lastProgressAt unset until a reply arrives meant a session that never became ready produced
+    -- an endless one-per-second request loop, no timeout, and target scripts that never ran.
+    lastProgressAt = GetGameTimer()
     while not loaded and not failed do
         TriggerServerEvent(requestEvent, resourceName)
         if type(lastProgressAt) == 'number' and GetGameTimer() - lastProgressAt >= timeoutMs then
