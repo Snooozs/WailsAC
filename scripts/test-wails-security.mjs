@@ -56,6 +56,7 @@ const publicNav = read("Panel/apps/web/components/public-nav.tsx");
 const appSidebar = read("Panel/apps/web/components/app-sidebar.tsx");
 const commandPalette = read("Panel/apps/web/components/command-palette.tsx");
 const bansPage = read("Panel/apps/web/app/dashboard/server/[serverId]/bans/page.tsx");
+const evidenceVideoPlayer = read("Panel/apps/web/components/evidence-video-player.tsx");
 const executorPayload = read("scripts/executor-bypass-payload.lua");
 const todos = read("todos.md");
 
@@ -8184,8 +8185,13 @@ assert.doesNotMatch(server, /screenshotBase64/);
 assert.doesNotMatch(server, /totalScreenshotChunks/);
 assert.match(
   bansPage,
-  /<video[\s\S]*crossOrigin="use-credentials"[\s\S]*<source src=\{`\$\{ban\.evidenceUrl\}\/clip\.webm`\} type="video\/webm"[\s\S]*<img[\s\S]*crossOrigin="use-credentials"/,
-  "ban details must render the authenticated video directly above its derived screenshot",
+  /<EvidenceVideoPlayer src=\{`\$\{ban\.evidenceUrl\}\/clip\.webm`\} \/>[\s\S]*<img[\s\S]*src=\{`\$\{ban\.evidenceUrl\}\/screenshot\.webp`\}[\s\S]*crossOrigin="use-credentials"/,
+  "ban details must render the authenticated evidence player directly above its derived screenshot",
+);
+assert.match(
+  evidenceVideoPlayer,
+  /<video[\s\S]*crossOrigin="use-credentials"[\s\S]*<source src=\{src\} type="video\/webm"/,
+  "the evidence player must fetch its clip through the authenticated evidence proxy",
 );
 assert.match(ingressHandlers, /extractFirstFrameScreenshot/);
 assert.match(ingressHandlers, /ffmpeg/);
