@@ -142,6 +142,7 @@ async function main() {
     license: `license:sim-live-${randomHex(16)}`,
     name: `LivePlayer${i}_${randomHex(3)}`,
     ping: 20 + Math.floor(Math.random() * 80),
+    fps: 45 + Math.floor(Math.random() * 100),
     health: 100,
     armor: Math.floor(Math.random() * 100),
     heading: Math.random() * 360,
@@ -157,6 +158,7 @@ async function main() {
       p.position.y += -10 + Math.random() * 20;
       p.heading = Math.random() * 360;
       p.ping = 20 + Math.floor(Math.random() * 80);
+      p.fps = 45 + Math.floor(Math.random() * 100);
       p.status = STATUSES[Math.floor(Math.random() * STATUSES.length)];
       p.health = p.status === "DEAD" ? 0 : 100;
     }

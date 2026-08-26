@@ -15,58 +15,38 @@ const viewerProps = {
   connectionEpoch: 2,
   resourceBootId: "boot-id",
   playerName: "Test Player",
+  fps: 58,
   ping: 24,
 };
-const originalPlaybackQuality = Object.getOwnPropertyDescriptor(
-  HTMLVideoElement.prototype,
-  "getVideoPlaybackQuality"
-);
 
 describe("StreamViewer metrics", () => {
   afterEach(() => {
     cleanup();
     vi.useRealTimers();
     vi.restoreAllMocks();
-    if (originalPlaybackQuality) {
-      Object.defineProperty(HTMLVideoElement.prototype, "getVideoPlaybackQuality", originalPlaybackQuality);
-    } else {
-      delete (HTMLVideoElement.prototype as Partial<HTMLVideoElement>).getVideoPlaybackQuality;
-    }
   });
 
-  it("shows per-player FPS and Ping with the requested colors and refreshes Ping every three seconds", () => {
+  it("shows player FPS and server Ping with the requested colors and refreshes both every three seconds", () => {
     vi.useFakeTimers();
     vi.mocked(useStreamViewer).mockReturnValue({ stream: null, status: "disconnected" });
 
     const { rerender } = render(<StreamViewer {...viewerProps} />);
-    expect(screen.getByText("FPS 0")).toHaveClass("text-emerald-400");
+    expect(screen.getByText("FPS 58")).toHaveClass("text-emerald-400");
     expect(screen.getByText("Ping 24 ms")).toHaveClass("text-orange-400");
 
-    rerender(<StreamViewer {...viewerProps} ping={61} />);
+    rerender(<StreamViewer {...viewerProps} fps={73} ping={61} />);
+    expect(screen.getByText("FPS 58")).toBeInTheDocument();
     expect(screen.getByText("Ping 24 ms")).toBeInTheDocument();
 
     act(() => vi.advanceTimersByTime(3_000));
+    expect(screen.getByText("FPS 73")).toBeInTheDocument();
     expect(screen.getByText("Ping 61 ms")).toBeInTheDocument();
   });
 
-  it("reports the actually decoded stream frame rate instead of the configured target", () => {
-    vi.useFakeTimers();
-    vi.setSystemTime(0);
-    let totalVideoFrames = 0;
-    vi.spyOn(HTMLMediaElement.prototype, "play").mockResolvedValue();
-    Object.defineProperty(HTMLVideoElement.prototype, "getVideoPlaybackQuality", {
-      configurable: true,
-      value: () => ({ totalVideoFrames }),
-    });
-    vi.mocked(useStreamViewer).mockReturnValue({
-      stream: {} as MediaStream,
-      status: "connected",
-    });
+  it("does not invent a frame rate before client telemetry is available", () => {
+    vi.mocked(useStreamViewer).mockReturnValue({ stream: null, status: "disconnected" });
 
-    render(<StreamViewer {...viewerProps} />);
-    totalVideoFrames = 90;
-    act(() => vi.advanceTimersByTime(3_000));
-
-    expect(screen.getByText("FPS 30")).toBeInTheDocument();
+    render(<StreamViewer {...viewerProps} fps={undefined} />);
+    expect(screen.getByText("FPS —")).toBeInTheDocument();
   });
 });

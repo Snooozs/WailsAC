@@ -11863,6 +11863,7 @@ local function readPlayerState(playerId)
 
     local clientState = clientLiveState[tonumber(playerId)]
     if clientState then
+        if clientState.fps ~= nil then state.fps = clientState.fps end
         if clientState.speed ~= nil then state.speed = clientState.speed end
         if clientState.weapon ~= nil then state.weapon = clientState.weapon end
         if clientState.ammo ~= nil then state.ammo = clientState.ammo end
@@ -12283,6 +12284,11 @@ secureMessageHandlers.evidence_upload = handleSecureEvidenceUpload
 local function sanitizeClientLiveState(data)
     if type(data) ~= 'table' then return nil end
     local state = {}
+    if type(data.fps) == 'number' and data.fps == data.fps
+        and data.fps >= 1 and data.fps <= 1000
+    then
+        state.fps = math.floor(data.fps)
+    end
     if type(data.speed) == 'number' and data.speed == data.speed and data.speed >= 0 and data.speed <= 1000 then
         state.speed = data.speed
     end

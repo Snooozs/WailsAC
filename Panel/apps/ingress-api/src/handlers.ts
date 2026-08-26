@@ -344,6 +344,7 @@ const livePlayerSchema = z.object({
   connectionEpoch: z.number().int().min(1).max(Number.MAX_SAFE_INTEGER),
   resourceBootId: z.string().regex(/^[a-f0-9]{64}$/),
   ping: z.number().int().min(0).max(60_000),
+  fps: z.number().int().min(1).max(1_000).optional(),
   health: z.number().finite().min(0).max(10_000),
   armor: z.number().finite().min(0).max(10_000),
   heading: z.number().finite().min(-3_600).max(3_600),

@@ -8,19 +8,9 @@ import { useStreamViewer } from "@/lib/webrtc/use-stream-viewer";
 
 const STREAM_METRIC_REFRESH_MS = 3_000;
 
-type LegacyVideoMetrics = HTMLVideoElement & {
-  webkitDecodedFrameCount?: number;
-};
-
-function decodedFrameCount(video: HTMLVideoElement): number | null {
-  if (typeof video.getVideoPlaybackQuality === "function") {
-    const total = video.getVideoPlaybackQuality().totalVideoFrames;
-    if (Number.isFinite(total) && total >= 0) return total;
-  }
-
-  const legacyTotal = (video as LegacyVideoMetrics).webkitDecodedFrameCount;
-  return typeof legacyTotal === "number" && Number.isFinite(legacyTotal) && legacyTotal >= 0
-    ? legacyTotal
+function displayableFps(fps: number | undefined): number | null {
+  return typeof fps === "number" && Number.isFinite(fps)
+    ? Math.max(1, Math.min(1_000, Math.round(fps)))
     : null;
 }
 
@@ -35,6 +25,7 @@ export function StreamViewer({
   connectionEpoch,
   resourceBootId,
   playerName,
+  fps,
   ping,
   large = false,
 }: {
@@ -44,6 +35,7 @@ export function StreamViewer({
   connectionEpoch: number;
   resourceBootId: string;
   playerName: string;
+  fps?: number;
   ping: number;
   /** True when this is the only active stream - fills most of the page instead of sitting in a
    *  fixed 16:9 grid cell. */
@@ -55,10 +47,15 @@ export function StreamViewer({
     true
   );
   const videoRef = useRef<HTMLVideoElement>(null);
+  const latestFpsRef = useRef(displayableFps(fps));
   const latestPingRef = useRef(displayablePing(ping));
+  const [displayedFps, setDisplayedFps] = useState<number | null>(() => displayableFps(fps));
   const [displayedPing, setDisplayedPing] = useState(() => displayablePing(ping));
-  const [displayedFps, setDisplayedFps] = useState(0);
   const shouldShowVideo = Boolean(stream && status !== "disconnected" && status !== "error");
+
+  useEffect(() => {
+    latestFpsRef.current = displayableFps(fps);
+  }, [fps]);
 
   useEffect(() => {
     latestPingRef.current = displayablePing(ping);
@@ -79,32 +76,13 @@ export function StreamViewer({
   }, [stream, status]);
 
   useEffect(() => {
-    const video = videoRef.current;
-    let previousFrames = video ? decodedFrameCount(video) : null;
-    let previousSampleAt = Date.now();
-
-    setDisplayedPing(latestPingRef.current);
-    setDisplayedFps(0);
-
     const metricTimer = window.setInterval(() => {
+      setDisplayedFps(latestFpsRef.current);
       setDisplayedPing(latestPingRef.current);
-
-      const currentVideo = videoRef.current;
-      const sampledAt = Date.now();
-      const currentFrames = currentVideo && shouldShowVideo ? decodedFrameCount(currentVideo) : null;
-      if (currentFrames === null || previousFrames === null || currentFrames < previousFrames) {
-        setDisplayedFps(0);
-      } else {
-        const elapsedMs = Math.max(1, sampledAt - previousSampleAt);
-        setDisplayedFps(Math.max(0, Math.round(((currentFrames - previousFrames) * 1_000) / elapsedMs)));
-      }
-
-      previousFrames = currentFrames;
-      previousSampleAt = sampledAt;
     }, STREAM_METRIC_REFRESH_MS);
 
     return () => window.clearInterval(metricTimer);
-  }, [shouldShowVideo, stream]);
+  }, []);
 
   return (
     <Card className="p-0">
@@ -120,7 +98,7 @@ export function StreamViewer({
           <VideoOff className="size-6 text-muted-foreground/40" />
         )}
         <div className="absolute left-2 top-2 z-10 flex items-center gap-2 rounded-full border border-white/10 bg-black/55 px-2.5 py-1 text-[11px] font-semibold tabular-nums shadow-sm backdrop-blur-sm">
-          <span className="text-emerald-400">FPS {displayedFps}</span>
+          <span className="text-emerald-400">FPS {displayedFps ?? "—"}</span>
           <span aria-hidden="true" className="h-3 w-px bg-white/15" />
           <span className="text-orange-400">Ping {displayedPing} ms</span>
         </div>

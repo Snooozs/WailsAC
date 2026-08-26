@@ -12,7 +12,7 @@ import path from "node:path";
  *    dashboard events like `ban:deleted`/`log:created` over a channel meant only for WebRTC
  *    signaling relay).
  *  - Every handler rejects malformed payloads via zod *before* touching Redis/Postgres.
- *  - The newly-added trusted-state fields (speed/weapon/ammo/vehicle) on handlePlayerState are
+ *  - The trusted/display fields (fps/speed/weapon/ammo/vehicle) on handlePlayerState are
  *    accepted when well-typed and reject the whole batch when mistyped.
  *  - Anti-Crack (Batch 3 #8): isTamperError's tamper/non-tamper classification and the shared
  *    blacklistLicense helper (used by both handleBlacklist's client self-report and ws.ts's
@@ -642,7 +642,7 @@ describe("schema validation rejects malformed payloads before any DB/Redis call"
   });
 });
 
-describe("handlePlayerState — trusted optional fields (speed/weapon/ammo/vehicle)", () => {
+describe("handlePlayerState — optional live-state fields (fps/speed/weapon/ammo/vehicle)", () => {
   const validPlayer = {
     id: 1,
     license: "license:abc123",
@@ -650,6 +650,7 @@ describe("handlePlayerState — trusted optional fields (speed/weapon/ammo/vehic
     connectionEpoch: 1,
     resourceBootId: RESOURCE_BOOT_ID,
     ping: 25,
+    fps: 73,
     health: 200,
     armor: 50,
     heading: 123.4,
@@ -732,6 +733,16 @@ describe("handlePlayerState — trusted optional fields (speed/weapon/ammo/vehic
   it("rejects the whole batch when a trusted-state field has the wrong type (speed as string)", async () => {
     const invalidPlayer = { ...validPlayer, speed: "fast" };
     const result = await handlePlayerState(fakeLicense, { players: [invalidPlayer] });
+
+    expect(result).toEqual({ ok: false, error: "invalid_body" });
+    expect(redisMock.set).not.toHaveBeenCalled();
+    expect(publishLicenseEventMock).not.toHaveBeenCalled();
+  });
+
+  it("rejects an impossible client FPS value", async () => {
+    const result = await handlePlayerState(fakeLicense, {
+      players: [{ ...validPlayer, fps: 1_001 }],
+    });
 
     expect(result).toEqual({ ok: false, error: "invalid_body" });
     expect(redisMock.set).not.toHaveBeenCalled();

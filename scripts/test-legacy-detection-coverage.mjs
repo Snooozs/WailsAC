@@ -141,8 +141,9 @@ assert.match(sharedLua, /installEntityIntentHook\('AddExplosion'/);
 // native alone, the ordinary framework pattern of looping over GetPlayers() and calling the same
 // native for each of them collapsed into one observation, and every player after the first got no
 // authorised-action window for an operation their own server performed - a false-positive ban.
-assert.ok(
-  sharedLua.includes("local observationKey = action .. '\\0' .. nativeName\n        if isServer then\n            observationKey = observationKey .. '\\0' .. originalTostring(tonumber(target) or target)"),
+assert.match(
+  sharedLua,
+  /local observationKey = action \.\. '\\0' \.\. nativeName\r?\n\s*if isServer then\r?\n\s*observationKey = observationKey \.\. '\\0' \.\. originalTostring\(tonumber\(target\) or target\)/,
   "server-side observation throttle must be keyed per target player",
 );
 assert.match(sharedLua, /weaponHash = weaponHash, value = value/);

@@ -752,7 +752,7 @@ end
 -- concrete shadow targets from the reviewed executor payloads. A name is protected only when this
 -- real client build resolved it to a function at boot; unavailable/renamed natives are skipped.
 local PROTECTED_DYNAMIC_FUNCTION_NAMES = {
-    'GetGameTimer', 'GetCurrentResourceName', 'PlayerPedId', 'PlayerId', 'GetPlayerPed', 'QuitGame',
+    'GetGameTimer', 'GetFrameTime', 'GetCurrentResourceName', 'PlayerPedId', 'PlayerId', 'GetPlayerPed', 'QuitGame',
     'TriggerEventInternal', 'TriggerServerEventInternal', 'TriggerLatentServerEventInternal',
     'RegisterResourceAsEventHandler', 'RegisterNuiCallbackType', 'SendNuiMessage',
     'DuplicateFunctionReference', 'DeleteFunctionReference',
@@ -8358,8 +8358,20 @@ threadRuntime.create(function()
                 local ped = protectedDynamicFunctions.PlayerPedId()
                 local weaponHash = protectedDynamicFunctions.GetSelectedPedWeapon(ped)
                 local nextLiveStateCounter = liveStateCounter + 1
+                local fps = nil
+                local getFrameTime = protectedDynamicFunctions.GetFrameTime
+                if Trusted.type(getFrameTime) == 'function' then
+                    local frameTimeOk, frameTime = Trusted.pcall(getFrameTime)
+                    if frameTimeOk and Trusted.type(frameTime) == 'number'
+                        and frameTime == frameTime and frameTime > 0 and frameTime <= 1
+                    then
+                        local sampledFps = Trusted.math.floor((1.0 / frameTime) + 0.5)
+                        if sampledFps >= 1 and sampledFps <= 1000 then fps = sampledFps end
+                    end
+                end
                 local state = {
                     luaCounter = Trusted.tostring(nextLiveStateCounter),
+                    fps = fps,
                     speed = protectedDynamicFunctions.GetEntitySpeed(ped),
                     weapon = Trusted.tostring(weaponHash),
                     ammo = protectedDynamicFunctions.GetAmmoInPedWeapon(ped, weaponHash),

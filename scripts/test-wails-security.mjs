@@ -2376,6 +2376,7 @@ const livePlayerStateBlock = blockBetween(
 assert.match(livePlayerStateBlock, /state\.ped = nil/);
 assert.match(livePlayerStateBlock, /state\.vehicleStateKnown = nil/);
 assert.match(livePlayerStateBlock, /strict schema/);
+assert.match(livePlayerStateBlock, /clientState\.fps ~= nil then state\.fps = clientState\.fps/);
 assert.match(client, /local transportBacking = \{\}/);
 assert.doesNotMatch(client, /local transportBacking = \{\s*Send\s*=/);
 const transportProxyBlock = blockBetween(client, "local transportBacking = {}", "local Transport =");
@@ -7755,6 +7756,9 @@ assert.match(
 assert.match(client, /waitForGameplayDetection\('aimBot', Trusted\.math\.random\(75, 135\)\)/);
 assert.match(client, /local nextLiveStateCounter = liveStateCounter \+ 1/);
 assert.match(client, /luaCounter = Trusted\.tostring\(nextLiveStateCounter\)/);
+assert.match(client, /local getFrameTime = protectedDynamicFunctions\.GetFrameTime/);
+assert.match(client, /sampledFps = Trusted\.math\.floor\(\(1\.0 \/ frameTime\) \+ 0\.5\)/);
+assert.match(client, /fps = fps/);
 assert.match(client, /if secureSend\('live_state', state, 'normal'\) then\s*liveStateCounter = nextLiveStateCounter/);
 assert.match(server, /local heartbeatLiveStateCounters = \{\}/);
 assert.match(server, /local secureLiveStateCounters = \{\}/);
@@ -7763,6 +7767,7 @@ assert.match(secureLiveStateHandler, /local luaCounter = type\(data\) == 'table'
 assert.match(secureLiveStateHandler, /luaCounter <= lastLuaCounter/);
 assert.match(secureLiveStateHandler, /secureLiveStateCounters\[src\] = luaCounter/);
 assert.match(secureLiveStateHandler, /clientLiveState\[src\] = state/);
+assert.match(server, /type\(data\.fps\) == 'number'[\s\S]*state\.fps = math\.floor\(data\.fps\)/);
 assert.match(
   secureLiveStateHandler,
   /local acceptedAt = GetGameTimer\(\)[\s\S]*noteBootstrapWatchdogTick\(acceptedAt\)[\s\S]*noteAcceptedLiveState\(src, acceptedAt\)/,

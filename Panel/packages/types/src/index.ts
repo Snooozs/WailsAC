@@ -108,6 +108,8 @@ export type LivePlayerState = {
   resourceBootId: string;
   name: string;
   ping: number;
+  /** Actual FiveM client render FPS, supplied through authenticated display-only telemetry. */
+  fps?: number;
   health: number; // normalized 0-100
   armor: number;
   heading: number;
