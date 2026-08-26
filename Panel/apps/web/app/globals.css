@@ -330,6 +330,41 @@
     animation: wails-sidebar-border-lap 360ms ease-out forwards;
   }
 
+  /* Configuration categories reuse the same quick selection settle and red border lap as the
+     sidebar and shop actions. Their tab values and configuration behavior remain unchanged. */
+  [data-slot="tabs-trigger"].configuration-tab-trigger {
+    position: relative;
+    isolation: isolate;
+  }
+
+  [data-slot="tabs-trigger"].configuration-tab-trigger[data-active] {
+    animation: wails-sidebar-selection-settle 360ms ease-out both;
+  }
+
+  [data-slot="tabs-trigger"].configuration-tab-trigger[data-active]::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    z-index: 1;
+    pointer-events: none;
+    border-radius: inherit;
+    padding: 1px;
+    background: conic-gradient(
+      from var(--wails-sidebar-border-lap),
+      transparent 0deg,
+      transparent 302deg,
+      oklch(0.55 0.24 25 / 0.20) 320deg,
+      oklch(0.72 0.25 25 / 0.95) 344deg,
+      transparent 360deg
+    );
+    -webkit-mask:
+      linear-gradient(#000 0 0) content-box,
+      linear-gradient(#000 0 0);
+    -webkit-mask-composite: xor;
+    mask-composite: exclude;
+    animation: wails-sidebar-border-lap 360ms ease-out forwards;
+  }
+
   /* The subtle red card accent continuously fills from left to right, then starts over. */
   [data-slot="card"].shop-plan-card {
     position: relative;
@@ -491,6 +526,8 @@
     :is([data-slot="sidebar-menu-button"], [data-slot="sidebar-menu-sub-button"])[data-active],
   [data-slot="sidebar-content"]
     :is([data-slot="sidebar-menu-button"], [data-slot="sidebar-menu-sub-button"])[data-active]::after,
+  [data-slot="tabs-trigger"].configuration-tab-trigger[data-active],
+  [data-slot="tabs-trigger"].configuration-tab-trigger[data-active]::before,
   [data-slot="button"].shop-plan-button[data-activating],
   [data-slot="button"].shop-plan-button[data-activating]::after {
     animation: none;
