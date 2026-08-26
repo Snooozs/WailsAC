@@ -2,7 +2,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import * as api from "@/lib/api/client";
-import { webrtcEvents } from "@/lib/use-live-channel";
+import { waitForLiveChannelConnected, webrtcEvents } from "@/lib/use-live-channel";
 
 export type StreamStatus = "connecting" | "connected" | "disconnected" | "error";
 type PreauthorizedStream = {
@@ -58,6 +58,12 @@ export function useStreamViewer(
     if (!enabled) return;
 
     let cancelled = false;
+    const abortController = new AbortController();
+    let remoteDescriptionReady = false;
+    let offerPublished = false;
+    let pendingRemoteCandidates: RTCIceCandidateInit[] = [];
+    let pendingLocalCandidates: RTCIceCandidateInit[] = [];
+    let candidateSendChain = Promise.resolve();
     const setCurrentStatus = (nextStatus: StreamStatus) => {
       setStatusState({ key: connectionKey, status: nextStatus });
     };
@@ -65,22 +71,51 @@ export function useStreamViewer(
       setStreamState({ key: connectionKey, stream: nextStream });
     };
 
-    function onAnswer(event: Event) {
+    const sendLocalCandidate = (streamId: string, candidate: RTCIceCandidateInit) => {
+      candidateSendChain = candidateSendChain
+        .then(() => {
+          if (cancelled || streamIdRef.current !== streamId) return;
+          return api.sendStreamIceCandidate(licenseId, streamId, candidate);
+        })
+        .catch((err) => console.warn("[Wails/stream-viewer] Failed to send ICE candidate:", err));
+    };
+
+    async function onAnswer(event: Event) {
       const detail = (event as CustomEvent).detail;
       log("received webrtc:answer for", detail.data.streamId, "(waiting for", streamIdRef.current, ")");
       if (detail.data.streamId !== streamIdRef.current || !pcRef.current) return;
-      pcRef.current
-        .setRemoteDescription(detail.data.answer as RTCSessionDescriptionInit)
-        .then(() => log("remote description (answer) set"))
-        .catch((err) => console.error("[Wails/stream-viewer] Failed to set remote description:", err));
+      const pc = pcRef.current;
+      try {
+        await pc.setRemoteDescription(detail.data.answer as RTCSessionDescriptionInit);
+        if (cancelled || pcRef.current !== pc) return;
+        remoteDescriptionReady = true;
+        log("remote description (answer) set");
+        const queued = pendingRemoteCandidates;
+        pendingRemoteCandidates = [];
+        for (const candidate of queued) {
+          if (cancelled || pcRef.current !== pc) return;
+          try {
+            await pc.addIceCandidate(candidate);
+          } catch (err) {
+            console.warn("[Wails/stream-viewer] Failed to add queued ICE candidate:", err);
+          }
+        }
+      } catch (err) {
+        console.error("[Wails/stream-viewer] Failed to set remote description:", err);
+      }
     }
 
     function onIceCandidate(event: Event) {
       const detail = (event as CustomEvent).detail;
       if (detail.data.streamId !== streamIdRef.current || !pcRef.current) return;
       log("received remote ICE candidate");
+      const candidate = detail.data.candidate as RTCIceCandidateInit;
+      if (!remoteDescriptionReady) {
+        pendingRemoteCandidates.push(candidate);
+        return;
+      }
       pcRef.current
-        .addIceCandidate(detail.data.candidate as RTCIceCandidateInit)
+        .addIceCandidate(candidate)
         .catch((err) => console.warn("[Wails/stream-viewer] Failed to add ICE candidate:", err));
     }
 
@@ -91,12 +126,24 @@ export function useStreamViewer(
       setCurrentStatus("disconnected");
     }
 
+    function onStreamError(event: Event) {
+      const detail = (event as CustomEvent).detail;
+      if (detail.data.streamId !== streamIdRef.current) return;
+      console.warn("[Wails/stream-viewer] FiveM stream failed:", detail.data.error);
+      setCurrentStatus("error");
+    }
+
     webrtcEvents.addEventListener("webrtc:answer", onAnswer);
     webrtcEvents.addEventListener("webrtc:ice_candidate", onIceCandidate);
     webrtcEvents.addEventListener("webrtc:stream_stopped", onStreamStopped);
+    webrtcEvents.addEventListener("webrtc:stream_error", onStreamError);
 
     async function start() {
       try {
+        // The FiveM answer and ICE messages are transient. Ensure their authenticated browser
+        // return channel is listening before the server is asked to start the capture.
+        await waitForLiveChannelConnected(licenseId, abortController.signal);
+        if (cancelled) return;
         // Normal multistream cards request their own stream. The heartbeat-recovery component has
         // already atomically claimed a server-issued probe, so it must use exactly that stream id
         // rather than issuing a second unrelated request.
@@ -137,9 +184,9 @@ export function useStreamViewer(
         pc.onicecandidate = (event) => {
           if (event.candidate) {
             log("local ICE candidate:", event.candidate.candidate);
-            api.sendStreamIceCandidate(licenseId, streamId, event.candidate.toJSON()).catch((err) =>
-              console.warn("[Wails/stream-viewer] Failed to send ICE candidate:", err)
-            );
+            const candidate = event.candidate.toJSON();
+            if (!offerPublished) pendingLocalCandidates.push(candidate);
+            else sendLocalCandidate(streamId, candidate);
           } else {
             log("local ICE gathering complete");
           }
@@ -148,8 +195,17 @@ export function useStreamViewer(
         const offer = await pc.createOffer();
         await pc.setLocalDescription(offer);
         log("local description (offer) set, sending to FiveM");
-        await api.sendStreamOffer(licenseId, streamId, { type: offer.type, sdp: offer.sdp! });
+        const localDescription = pc.localDescription ?? offer;
+        await api.sendStreamOffer(licenseId, streamId, {
+          type: "offer",
+          sdp: localDescription.sdp!,
+        });
+        offerPublished = true;
+        const queued = pendingLocalCandidates;
+        pendingLocalCandidates = [];
+        for (const candidate of queued) sendLocalCandidate(streamId, candidate);
       } catch (err) {
+        if (cancelled || (err instanceof DOMException && err.name === "AbortError")) return;
         console.error("[Wails/stream-viewer] Failed to start stream:", err);
         if (!cancelled) setCurrentStatus("error");
       }
@@ -159,9 +215,11 @@ export function useStreamViewer(
 
     return () => {
       cancelled = true;
+      abortController.abort();
       webrtcEvents.removeEventListener("webrtc:answer", onAnswer);
       webrtcEvents.removeEventListener("webrtc:ice_candidate", onIceCandidate);
       webrtcEvents.removeEventListener("webrtc:stream_stopped", onStreamStopped);
+      webrtcEvents.removeEventListener("webrtc:stream_error", onStreamError);
 
       if (streamIdRef.current) {
         api.stopStream(licenseId, streamIdRef.current).catch(() => {});
@@ -169,6 +227,8 @@ export function useStreamViewer(
       pcRef.current?.close();
       pcRef.current = null;
       streamIdRef.current = null;
+      pendingRemoteCandidates = [];
+      pendingLocalCandidates = [];
       setCurrentStream(null);
     };
   }, [
