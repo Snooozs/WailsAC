@@ -81,7 +81,9 @@ function NavServerCollapsible({
               server.isOnline ? "bg-emerald-500" : "bg-red-500"
             }`}
           />
-          <ChevronRight className="ml-auto transition-transform group-data-[panel-open]/collapsible:rotate-90" />
+          <ChevronRight
+            className={`ml-auto transition-transform ${isOpen ? "rotate-90" : ""}`}
+          />
         </CollapsibleTrigger>
         <CollapsibleContent>
           <SidebarMenuSub>
