@@ -1065,12 +1065,12 @@ export default function ConfigurationPage() {
       ) : (
         <Tabs value={activeTab} onValueChange={setActiveTab} className="space-y-3">
           <div className="no-scrollbar overflow-x-auto overflow-y-hidden pb-1">
-            <TabsList className="h-auto min-w-full justify-start border border-border p-1">
+            <TabsList className="h-auto min-w-full justify-start border border-border p-0">
               {CONFIG_TABS.map(({ value, label, icon: Icon }) => (
                 <TabsTrigger
                   key={value}
                   value={value}
-                  className="configuration-tab-trigger min-h-9 gap-2 overflow-hidden px-3 data-active:bg-primary data-active:text-primary-foreground"
+                  className="configuration-tab-trigger h-9 gap-2 overflow-hidden px-3 data-active:bg-primary data-active:text-primary-foreground"
                 >
                   <Icon className="size-4" />
                   <span className="hidden sm:inline">{label}</span>
