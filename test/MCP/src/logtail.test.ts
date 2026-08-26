@@ -1,0 +1,71 @@
+import { describe, it, expect, afterEach } from "vitest";
+import { mkdtempSync, writeFileSync, appendFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { LogTail } from "./logtail.js";
+
+const dirs: string[] = [];
+const tails: LogTail[] = [];
+afterEach(() => {
+  for (const tail of tails) tail.stop();
+  tails.length = 0;
+  for (const dir of dirs) rmSync(dir, { recursive: true, force: true });
+  dirs.length = 0;
+});
+
+function fixture(contents: string): string {
+  const dir = mkdtempSync(path.join(tmpdir(), "wails-logtail-"));
+  dirs.push(dir);
+  const file = path.join(dir, "CitizenFX.log");
+  writeFileSync(file, contents);
+  return file;
+}
+
+const settle = () => new Promise((resolve) => setTimeout(resolve, 200));
+
+describe("LogTail", () => {
+  it("returns appended lines and keeps only the newest maxLines", async () => {
+    const file = fixture("first\n");
+    const tail = new LogTail(file, { maxLines: 2, intervalMs: 20 });
+    tails.push(tail);
+    tail.start();
+    await settle();
+    appendFileSync(file, "second\nthird\n");
+    await settle();
+    expect(tail.lines()).toEqual(["second", "third"]);
+  });
+
+  it("filters by pattern", async () => {
+    const file = fixture("boring\nAuto Clientloader syntax error in client/main.lua\n");
+    const tail = new LogTail(file, { intervalMs: 20 });
+    tails.push(tail);
+    tail.start();
+    await settle();
+    expect(tail.find(/Auto Clientloader/)).toHaveLength(1);
+  });
+
+  it("survives a missing file and picks it up once it appears", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "wails-logtail-"));
+    dirs.push(dir);
+    const file = path.join(dir, "CitizenFX.log");
+    const tail = new LogTail(file, { intervalMs: 20 });
+    tails.push(tail);
+    tail.start();
+    await settle();
+    expect(tail.lines()).toEqual([]);
+    writeFileSync(file, "late\n");
+    await settle();
+    expect(tail.lines()).toEqual(["late"]);
+  });
+
+  it("restarts from zero when the file is truncated, as FiveM does on launch", async () => {
+    const file = fixture("old-session\n");
+    const tail = new LogTail(file, { intervalMs: 20 });
+    tails.push(tail);
+    tail.start();
+    await settle();
+    writeFileSync(file, "new\n");
+    await settle();
+    expect(tail.lines()).toEqual(["new"]);
+  });
+});
