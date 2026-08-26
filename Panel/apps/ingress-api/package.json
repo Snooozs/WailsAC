@@ -8,6 +8,9 @@
     "start": "node dist/index.js",
     "type-check": "tsc --noEmit",
     "simulate": "tsx --env-file=.env scripts/simulate.ts",
+    "drive:oauth": "tsx --env-file-if-exists=.env scripts/drive-oauth.ts",
+    "drive:check": "tsx --env-file-if-exists=.env scripts/drive-check.ts",
+    "drive:migrate": "tsx --env-file-if-exists=.env scripts/drive-migrate.ts",
     "test": "vitest run",
     "test:watch": "vitest"
   },

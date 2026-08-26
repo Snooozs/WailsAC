@@ -9,11 +9,18 @@ import { db, type License } from "@wails/database";
 import {
   compareWailsVersions,
   EVIDENCE_CAPTURE_ID_REGEX,
-  EVIDENCE_FILE_NAMES,
   latestWailsVersion,
   toRuntimeLicenseSettings,
 } from "@wails/types";
 import { publishLicenseEvent } from "./realtime.js";
+import {
+  deleteEvidenceCapture,
+  EVIDENCE_STORAGE_DIR,
+  evidenceCaptureDirectory,
+  evidenceFilePath,
+  getEvidenceStore,
+  offloadEvidenceCapture,
+} from "./evidence-store/index.js";
 
 /**
  * One handler per WebSocket message `type`, all running on an already-authenticated socket
@@ -665,9 +672,16 @@ export async function handleUnban(license: License, payload: unknown): Promise<H
     } catch {
       captureId = null;
     }
-    const directory = captureId ? getEvidenceDirectoryPath(license.id, captureId) : null;
-    if (!directory) return { ok: false, error: "evidence_cleanup_failed" };
-    await rm(directory, { recursive: true, force: true });
+    // Fail closed and leave the ban in place: a store outage must not revoke a ban while its
+    // evidence is still stored. `wails unban` is safe to retry.
+    let cleaned = false;
+    try {
+      cleaned = captureId ? await deleteEvidenceCapture(license.id, captureId) : false;
+    } catch (error) {
+      console.error(`Failed to delete evidence for ban ${ban.id}`, error);
+      return { ok: false, error: "evidence_cleanup_failed" };
+    }
+    if (!cleaned) return { ok: false, error: "evidence_cleanup_failed" };
   }
 
   const revokedAt = new Date();
@@ -1250,7 +1264,6 @@ export async function handleHeartbeatWebrtcProbeRequest(license: License, payloa
 // through the authenticated Panel proxy, never exposed as a public static directory.
 // ---------------------------------------------------------------------------
 
-const EVIDENCE_STORAGE_DIR = path.resolve(process.env.EVIDENCE_STORAGE_DIR ?? path.join(process.cwd(), "data", "evidence"));
 const EVIDENCE_PANEL_API_URL = (process.env.PANEL_API_URL ?? "http://localhost:3001").replace(/\/$/, "");
 const EVIDENCE_MAX_BYTES = 4 * 1024 * 1024;
 const EVIDENCE_MAX_BASE64_CHARS = Math.ceil(EVIDENCE_MAX_BYTES / 3) * 4;
@@ -1258,7 +1271,6 @@ const EVIDENCE_CAPTURE_ID = EVIDENCE_CAPTURE_ID_REGEX;
 const EVIDENCE_BASE64 = /^[A-Za-z0-9+/]*={0,2}$/;
 const EVIDENCE_SHA256 = /^[a-f0-9]{64}$/;
 const EVIDENCE_STARTED_AT = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
-const EVIDENCE_FILES = new Set<string>(EVIDENCE_FILE_NAMES);
 // A single ban wave must not spawn an unbounded number of concurrent 4 MiB captures for one
 // license. This cap bounds aggregate disk/memory pressure while still allowing a short burst.
 const EVIDENCE_MAX_CONCURRENT_PER_LICENSE = 10;
@@ -1616,6 +1628,54 @@ function evidenceResponseData(
   };
 }
 
+/**
+ * Same idempotency question as inspectPersistedEvidence, asked of the remote store.
+ *
+ * Reached only once the local copy is gone, which on a drive-backed host is the normal state for
+ * anything already uploaded: a resource replaying the same capture after a reconnect must get the
+ * original URL back instead of writing a second copy.
+ *
+ * The clip's bytes are not re-hashed here - only the manifest is fetched. It carries the same
+ * immutable metadata plus both hashes, and it is written last, so a capture that has one was
+ * verified byte for byte on the way in. Downloading megabytes to re-prove that on every retry
+ * would spend the outage budget on the one path that only runs during an outage.
+ */
+async function inspectRemoteEvidence(
+  licenseId: string,
+  expectedMetadata: PersistedEvidenceMetadata,
+  expectedEvidenceHash: string
+): Promise<PersistedEvidenceInspection> {
+  const store = getEvidenceStore();
+  if (!store) return { status: "missing" };
+  // A store outage must propagate: reporting "missing" here would send the resource down the
+  // upload path again and duplicate a capture that is already safely stored.
+  const manifestBytes = await store.get(licenseId, expectedMetadata.captureId, "manifest.json");
+  if (!manifestBytes) return { status: "missing" };
+
+  let manifest: unknown;
+  try {
+    manifest = JSON.parse(manifestBytes.toString("utf8"));
+  } catch {
+    return { status: "conflict" };
+  }
+  const manifestRecord =
+    manifest !== null && typeof manifest === "object" && !Array.isArray(manifest)
+      ? manifest as Record<string, unknown>
+      : null;
+  if (
+    !manifestRecord
+    || EVIDENCE_IMMUTABLE_METADATA_KEYS.some((key) => manifestRecord[key] !== expectedMetadata[key])
+    || manifestRecord.screenshotAvailable !== true
+    || manifestRecord.evidenceHash !== expectedEvidenceHash
+  ) {
+    return { status: "conflict" };
+  }
+  return {
+    status: "match",
+    data: evidenceResponseData(licenseId, expectedMetadata.captureId, expectedEvidenceHash),
+  };
+}
+
 async function inspectPersistedEvidence(
   licenseId: string,
   directory: string,
@@ -1666,7 +1726,7 @@ async function inspectPersistedEvidence(
       return { status: "conflict" };
     } catch (statError) {
       if ((statError as NodeJS.ErrnoException).code === "ENOENT") {
-        return { status: "missing" };
+        return inspectRemoteEvidence(licenseId, expectedMetadata, expectedEvidenceHash);
       }
       throw statError;
     }
@@ -1758,6 +1818,10 @@ export async function handleEvidenceUpload(
     try {
       await rename(stagingDirectory, directory);
       stagingDirectory = null;
+      // Durable locally from here on. The remote hand-off is deliberately after this point and
+      // unawaited: the resource is waiting on this ack to finalize a ban, and a third party's
+      // availability must never sit in that path.
+      offloadEvidenceCapture(license.id, parsed.data.captureId);
     } catch (renameError) {
       const concurrent = await inspectPersistedEvidence(
         license.id,
@@ -1845,6 +1909,7 @@ export async function handleEvidenceFinalize(license: License, payload: unknown)
       clipPath,
       screenshotPath,
     });
+    offloadEvidenceCapture(license.id, parsed.data.captureId);
 
     return {
       ok: true,
@@ -1865,11 +1930,9 @@ export async function handleEvidenceFinalize(license: License, payload: unknown)
 }
 
 export function getEvidenceFilePath(licenseId: string, captureId: string, fileName: string): string | null {
-  if (!/^[A-Za-z0-9_-]+$/.test(licenseId) || !EVIDENCE_CAPTURE_ID.test(captureId) || !EVIDENCE_FILES.has(fileName)) return null;
-  return path.join(EVIDENCE_STORAGE_DIR, licenseId, captureId, fileName);
+  return evidenceFilePath(licenseId, captureId, fileName);
 }
 
 export function getEvidenceDirectoryPath(licenseId: string, captureId: string): string | null {
-  if (!/^[A-Za-z0-9_-]+$/.test(licenseId) || !EVIDENCE_CAPTURE_ID.test(captureId)) return null;
-  return path.join(EVIDENCE_STORAGE_DIR, licenseId, captureId);
+  return evidenceCaptureDirectory(licenseId, captureId);
 }

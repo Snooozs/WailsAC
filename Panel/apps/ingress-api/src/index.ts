@@ -5,6 +5,7 @@ import { authRouter } from "./routes/auth.js";
 import { evidenceRouter } from "./routes/evidence.js";
 import { attachIngressWebSocket } from "./ws.js";
 import { startIngressMaintenance } from "./maintenance.js";
+import { startEvidenceOffload } from "./evidence-store/index.js";
 import { ingressSecurityHeaders } from "./security-headers.js";
 import { checkIngressReadiness } from "./readiness.js";
 
@@ -65,6 +66,7 @@ app.use((error: unknown, _req: express.Request, res: express.Response, next: exp
 const server = createServer(app);
 attachIngressWebSocket(server);
 startIngressMaintenance();
+startEvidenceOffload();
 
 server.listen(PORT, () => {
   console.log(`@wails/ingress-api listening on http://localhost:${PORT}`);

@@ -512,6 +512,18 @@ KEINE Vertrauensgrenze – der Client kennt sein eigenes Token). Die Härtung si
   Multistream-Captures werden während einer Evidence-Aufnahme bis zu deren `finally` verschoben,
   damit kein Track mitten im Post-Roll beendet wird. Source-/Panel-Tests sind Pflicht; ein echter
   FXServer+Cloudflare-Reconnect-Test bleibt zusätzlich notwendig.
+- **Evidence-Ablage ist umschaltbar (`EVIDENCE_BACKEND`, Stand 2026-08-26).** `local` (Default, CI
+  und Dev) verhält sich unverändert: Captures liegen auf der ingress-Platte. `drive` schreibt
+  denselben lokalen Pfad, übergibt die fertige Capture danach im Hintergrund an Google Drive
+  (`apps/ingress-api/src/evidence-store/`) und löscht die lokale Kopie erst nach bestätigtem
+  Upload. Das lokale Capture-Verzeichnis IST dabei die Warteschlange — kein zweiter Queue-Store,
+  Neustart-Recovery per Verzeichnis-Scan, Backlog begrenzt durch `EVIDENCE_PENDING_MAX_BYTES`.
+  `Ban.evidenceUrl` bleibt in beiden Fällen die Panel-URL hinter dem authentifizierten Proxy; ein
+  Speicherort taucht nie in Browser, Discord-Embeds oder Logs auf. Drive-Auth ist ein Refresh-Token
+  eines echten Kontos mit Scope `drive.file` (Service-Accounts haben seit Juni 2023 0 GB
+  Drive-Quota und können außerhalb eines Workspace-Shared-Drive keine Dateien besitzen). Retention
+  ist an den Ban gekoppelt, nicht an eine Frist; verwaiste Captures löscht ein stündlicher Sweep in
+  `maintenance.ts`.
 - **Kein allgemeines Evidence-/Validator-Gate vor Gameplay-Reports.** Ein bekannter, aktivierter
   Detection-Typ mit gültigem Token läuft direkt in `reportAndBanPlayer`. Der am 2026-07-22
   zurückgerollte Versuch mit einer leeren `Wails.DetectionValidators`-Registry unterdrückte sonst

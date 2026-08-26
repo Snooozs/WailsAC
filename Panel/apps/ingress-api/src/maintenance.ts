@@ -1,6 +1,7 @@
 import Redis from "ioredis";
 import { db, type Prisma } from "@wails/database";
 import { closeOpenPlayerSessions } from "./handlers.js";
+import { deleteEvidenceCapture, getEvidenceStore } from "./evidence-store/index.js";
 
 const REDIS_URL = process.env.REDIS_URL ?? "redis://localhost:56379";
 const redis = new Redis(REDIS_URL);
@@ -9,6 +10,11 @@ const MAINTENANCE_INTERVAL_MS = 60_000;
 const PRESENCE_TIMEOUT_MS = 45_000;
 const METRIC_BUCKET_MS = 60 * 60_000;
 const RETENTION_MS = 90 * 86_400_000;
+const EVIDENCE_SWEEP_INTERVAL_MS = 60 * 60_000;
+// Long enough that a capture still being handed to the store is never mistaken for an orphan:
+// the upload is queued the moment the local commit lands, and the backlog only grows past this
+// during an outage, where the local copy - not the remote one - is what is waiting.
+const EVIDENCE_SWEEP_MIN_AGE_MS = 15 * 60_000;
 
 function floorToBucket(now: Date, bucketMs: number): Date {
   return new Date(Math.floor(now.getTime() / bucketMs) * bucketMs);
@@ -123,6 +129,37 @@ export async function runMaintenanceCycle(now = new Date(), snapshotMetrics = tr
   ]);
 }
 
+/**
+ * Deletes stored captures that no live ban refers to any more.
+ *
+ * Evidence is kept for exactly as long as its ban exists (owner decision, 2026-08-26) - there is
+ * no time-based expiry. Revoking a ban already deletes the capture inline, so this is the safety
+ * net for the two paths that leak: an upload that completed after its ban failed to commit, and a
+ * ban row removed without going through the unban handler.
+ */
+export async function sweepOrphanedEvidence(now = new Date()): Promise<number> {
+  const store = getEvidenceStore();
+  if (!store) return 0;
+
+  let removed = 0;
+  for (const capture of await store.list()) {
+    if (now.getTime() - capture.createdAt.getTime() < EVIDENCE_SWEEP_MIN_AGE_MS) continue;
+    const ban = await db.ban.findFirst({
+      where: {
+        licenseId: capture.licenseId,
+        revokedAt: null,
+        evidenceUrl: { endsWith: `/evidence/${capture.captureId}` },
+      },
+      select: { id: true },
+    });
+    if (ban) continue;
+    await deleteEvidenceCapture(capture.licenseId, capture.captureId);
+    removed += 1;
+  }
+  if (removed > 0) console.log(`Evidence orphan sweep removed ${removed} capture(s)`);
+  return removed;
+}
+
 async function scheduledCycle(): Promise<void> {
   const now = new Date();
   const minuteBucket = Math.floor(now.getTime() / MAINTENANCE_INTERVAL_MS);
@@ -144,6 +181,22 @@ async function scheduledCycle(): Promise<void> {
     "NX",
   );
   await runMaintenanceCycle(now, snapshotLock === "OK");
+
+  const sweepBucket = Math.floor(now.getTime() / EVIDENCE_SWEEP_INTERVAL_MS);
+  const sweepLock = await redis.set(
+    `ingress:evidence-sweep:${sweepBucket}`,
+    process.pid.toString(),
+    "PX",
+    EVIDENCE_SWEEP_INTERVAL_MS * 2,
+    "NX",
+  );
+  if (sweepLock === "OK") {
+    // Never fatal to the cycle: presence repair and metrics must keep running through a store
+    // outage.
+    await sweepOrphanedEvidence(now).catch((error: unknown) => {
+      console.error("Evidence orphan sweep failed", error);
+    });
+  }
 }
 
 export function startIngressMaintenance(): void {

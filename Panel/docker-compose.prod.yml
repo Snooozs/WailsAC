@@ -84,6 +84,12 @@ services:
       REDIS_URL: redis://redis:6379
       EVIDENCE_INTERNAL_TOKEN: ${EVIDENCE_INTERNAL_TOKEN}
       EVIDENCE_STORAGE_DIR: /var/lib/wails/evidence
+      # With EVIDENCE_BACKEND=drive the volume below is only a staging area and backlog buffer -
+      # a capture is deleted from it as soon as Drive acknowledges the upload.
+      EVIDENCE_BACKEND: ${EVIDENCE_BACKEND:-local}
+      GOOGLE_DRIVE_CLIENT_ID: ${GOOGLE_DRIVE_CLIENT_ID:-}
+      GOOGLE_DRIVE_CLIENT_SECRET: ${GOOGLE_DRIVE_CLIENT_SECRET:-}
+      GOOGLE_DRIVE_REFRESH_TOKEN: ${GOOGLE_DRIVE_REFRESH_TOKEN:-}
       PANEL_API_URL: ${API_URL}
       TRUSTED_PROXY_SUBNET: ${TRUSTED_PROXY_SUBNET}
     volumes:
