@@ -8302,7 +8302,6 @@ const staticServerToClientEvents = [
   ...new Set([...server.matchAll(/TriggerClientEvent\(\s*'([^']+)'/g)].map((match) => match[1])),
 ].sort();
 assert.deepEqual(staticServerToClientEvents, [
-  "__wails_clientloader:payload:",
   "__wails_clientloader:status:",
   "wails:action-grant:update",
   "wails:detection-config:update",

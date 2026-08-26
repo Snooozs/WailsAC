@@ -9918,7 +9918,6 @@ WailsSessionSecurityPrivate.autoClientLoaderBroker = {
     chunkBytes = 64 * 1024,
     maxChunksPerFile = 4096,
     latentBps = GetConvarInt('wails_clientloader_bps', 4 * 1024 * 1024),
-    latentThreshold = GetConvarInt('wails_clientloader_threshold', 131072),
     payloads = {},
     players = {},
 }
@@ -10321,7 +10320,6 @@ AddEventHandler(WailsSessionSecurityPrivate.autoClientLoaderBroker.requestEvent,
     end
 
     local delivery = state.delivered[targetResource]
-    local now = GetGameTimer()
     if not delivery then
         delivery = {
             token = generateToken(),
@@ -10334,36 +10332,15 @@ AddEventHandler(WailsSessionSecurityPrivate.autoClientLoaderBroker.requestEvent,
     prepared = delivery.prepared
     WailsSessionSecurityPrivate.sendAutoClientLoaderStatus(targetId, targetResource, delivery)
 
-    if prepared.bytes >= WailsSessionSecurityPrivate.autoClientLoaderBroker.latentThreshold then
-        if delivery.transferStarted ~= true and state.queuedResources[targetResource] ~= true then
-            state.queuedResources[targetResource] = true
-            state.transferQueue[#state.transferQueue + 1] = targetResource
-            WailsSessionSecurityPrivate.startAutoClientLoaderTransferWorker(targetId, state)
-        end
-        return
+    -- Every payload is queued, regardless of size. Request arrival order is FiveM's own resource
+    -- start order, which is dependency order, so preserving it is what keeps a dependent resource
+    -- from running before the core whose exports it takes at file scope. The small-payload direct
+    -- send that used to live here overtook the queue and inverted exactly that.
+    if delivery.transferStarted ~= true and state.queuedResources[targetResource] ~= true then
+        state.queuedResources[targetResource] = true
+        state.transferQueue[#state.transferQueue + 1] = targetResource
+        WailsSessionSecurityPrivate.startAutoClientLoaderTransferWorker(targetId, state)
     end
-
-    if delivery.deadlineStarted ~= true then
-        WailsSessionSecurityPrivate.startAutoClientLoaderDeliveryDeadline(
-            targetId,
-            state,
-            targetResource,
-            delivery
-        )
-    end
-    if type(delivery.lastSentAt) == 'number'
-        and WailsSessionSecurityPrivate.timerElapsed(now, delivery.lastSentAt)
-            < WailsSessionSecurityPrivate.autoClientLoaderBroker.resendMs
-    then
-        return
-    end
-    delivery.lastSentAt = now
-    TriggerClientEvent(
-        '__wails_clientloader:payload:' .. targetResource,
-        targetId,
-        prepared.files,
-        delivery.token
-    )
 end)
 
 RegisterNetEvent(WailsSessionSecurityPrivate.autoClientLoaderBroker.chunkAckEvent)

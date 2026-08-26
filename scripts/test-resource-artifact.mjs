@@ -253,6 +253,12 @@ assert.match(buildScript, /clientloader\/clientloader\.lua must remain verbatim/
 // server answer. server.lua's broker stays silent while the Wails session is not ready, so a
 // deadline that only starts once a reply arrives can never fire: the loop then retries once per
 // second forever, the target resource's scripts never run, and nothing reports the stall.
+// Every payload goes through the single ordered per-player queue. The old size threshold sent small
+// payloads immediately, which let a small dependent resource execute before the large framework core
+// it takes exports from at file scope.
+assert.doesNotMatch(server, /latentThreshold/, "the size-based delivery bypass must be gone");
+assert.doesNotMatch(server, /wails_clientloader_threshold/, "the bypass convar must be gone");
+
 const bootstrapSource = read(`Wails/${bootstrapPath}`);
 const bootstrapRequestLoop = blockBetween(bootstrapSource, "CreateThread(function()", "end)");
 assert.match(
