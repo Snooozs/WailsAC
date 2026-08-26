@@ -224,6 +224,53 @@
     animation: wails-sidebar-border-lap 360ms ease-out forwards;
   }
 
+  /* Shop actions use the sidebar's restrained red interaction language without a permanently
+     filled primary state. A click completes one border lap before opening checkout. */
+  [data-slot="button"].shop-plan-button {
+    position: relative;
+    isolation: isolate;
+    overflow: hidden;
+    background: var(--background);
+    border-color: var(--border);
+    box-shadow: none;
+  }
+
+  [data-slot="button"].shop-plan-button:hover {
+    color: var(--foreground);
+    background: oklch(0.120 0.028 25 / 0.78);
+    border-color: oklch(0.55 0.24 25 / 0.38);
+    box-shadow: inset 0 0 1rem oklch(0.55 0.24 25 / 0.035);
+  }
+
+  [data-slot="button"].shop-plan-button[data-activating] {
+    transform: none;
+    animation: wails-sidebar-selection-settle 360ms ease-out both;
+  }
+
+  [data-slot="button"].shop-plan-button[data-activating]::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    z-index: 1;
+    pointer-events: none;
+    border-radius: inherit;
+    padding: 1px;
+    background: conic-gradient(
+      from var(--wails-sidebar-border-lap),
+      transparent 0deg,
+      transparent 302deg,
+      oklch(0.55 0.24 25 / 0.20) 320deg,
+      oklch(0.72 0.25 25 / 0.95) 344deg,
+      transparent 360deg
+    );
+    -webkit-mask:
+      linear-gradient(#000 0 0) content-box,
+      linear-gradient(#000 0 0);
+    -webkit-mask-composite: xor;
+    mask-composite: exclude;
+    animation: wails-sidebar-border-lap 360ms ease-out forwards;
+  }
+
   /* Page headers get a thin red left accent bar */
   .page-title {
     display: flex;
@@ -284,7 +331,9 @@
   [data-slot="sidebar-content"]
     :is([data-slot="sidebar-menu-button"], [data-slot="sidebar-menu-sub-button"])[data-active],
   [data-slot="sidebar-content"]
-    :is([data-slot="sidebar-menu-button"], [data-slot="sidebar-menu-sub-button"])[data-active]::after {
+    :is([data-slot="sidebar-menu-button"], [data-slot="sidebar-menu-sub-button"])[data-active]::after,
+  [data-slot="button"].shop-plan-button[data-activating],
+  [data-slot="button"].shop-plan-button[data-activating]::after {
     animation: none;
   }
 }
