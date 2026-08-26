@@ -297,8 +297,8 @@
     animation: wails-shop-card-progress 1.8s cubic-bezier(0.45, 0, 0.25, 1) infinite;
   }
 
-  /* Lifetime receives an additional full-perimeter progress line as the featured plan. */
-  [data-slot="card"].shop-plan-card-featured::after {
+  /* Lifetime receives an additional full-perimeter progress line around its Buy button only. */
+  [data-slot="button"].shop-plan-button-featured::before {
     content: "";
     position: absolute;
     inset: 0;
@@ -443,7 +443,7 @@
     opacity: 0.45;
   }
 
-  [data-slot="card"].shop-plan-card-featured::after {
+  [data-slot="button"].shop-plan-button-featured::before {
     --wails-shop-featured-progress: 360deg;
     animation: none;
     opacity: 0.38;
