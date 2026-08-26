@@ -8185,13 +8185,13 @@ assert.doesNotMatch(server, /screenshotBase64/);
 assert.doesNotMatch(server, /totalScreenshotChunks/);
 assert.match(
   bansPage,
-  /<EvidenceVideoPlayer src=\{`\$\{ban\.evidenceUrl\}\/clip\.webm`\} \/>[\s\S]*<img[\s\S]*src=\{`\$\{ban\.evidenceUrl\}\/screenshot\.webp`\}[\s\S]*crossOrigin="use-credentials"/,
-  "ban details must render the authenticated evidence player directly above its derived screenshot",
+  /<EvidenceVideoPlayer[\s\S]*?src=\{`\$\{ban\.evidenceUrl\}\/clip\.webm`\}[\s\S]*?poster=\{`\$\{ban\.evidenceUrl\}\/screenshot\.webp`\}[\s\S]*?\/>[\s\S]*?<img[\s\S]*?src=\{`\$\{ban\.evidenceUrl\}\/screenshot\.webp`\}[\s\S]*?crossOrigin="use-credentials"/,
+  "ban details must render the authenticated evidence player with its derived poster directly above the screenshot",
 );
 assert.match(
   evidenceVideoPlayer,
-  /<video[\s\S]*crossOrigin="use-credentials"[\s\S]*<source src=\{src\} type="video\/webm"/,
-  "the evidence player must fetch its clip through the authenticated evidence proxy",
+  /<video[\s\S]*?src=\{src\}[\s\S]*?poster=\{poster\}[\s\S]*?preload="auto"[\s\S]*?crossOrigin="use-credentials"/,
+  "the evidence player must preload its clip and poster through the authenticated evidence proxy",
 );
 assert.match(ingressHandlers, /extractFirstFrameScreenshot/);
 assert.match(ingressHandlers, /ffmpeg/);
