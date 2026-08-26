@@ -39,6 +39,7 @@ local expectedBootstrapToken = nil
 local acknowledgedBootstrapToken = nil
 local lastProgressAt = nil
 local chunkTransfer = nil
+local acknowledgedRequest = false
 
 local function hashString(value)
     local hash = 5381
@@ -92,6 +93,7 @@ AddEventHandler(transferStatusEvent, function(targetResource, deliveryToken)
         return
     end
     lastProgressAt = GetGameTimer()
+    acknowledgedRequest = true
 end)
 
 AddEventHandler(bootstrapAckEvent, function(targetResource, deliveryToken)
@@ -119,7 +121,11 @@ CreateThread(function()
             reportFailure('initialization_timeout', resourceName)
             break
         end
-        Wait(1000)
+        -- Poll once a second only until the broker confirms it knows about this resource. After
+        -- that the request is just a safety net against a lost status event, and repeating it every
+        -- second per managed resource is what would flood the server on a large base: a few hundred
+        -- converted resources each waiting their turn in the delivery queue add up quickly.
+        Wait(acknowledgedRequest and 15000 or 1000)
     end
 end)
 
@@ -157,18 +163,21 @@ local function handlePayload(fileList, deliveryToken)
             '@@clientloader: ' .. data.fileName,
             'bt'
         )
+        -- FiveM's own loader logs a script that fails to compile and keeps loading the rest of the
+        -- resource. Matching that keeps one broken file from turning into a server-wide join
+        -- failure; the integrity check above still aborts, because a checksum mismatch is a
+        -- transport problem rather than a defect in the resource.
         if not chunk then
             print(('[Wails] Auto Clientloader syntax error in %s: %s'):format(
                 data.fileName,
                 tostring(loadError)
             ))
-            reportFailure('syntax_error', data.fileName)
-            return
+        else
+            compiledLua[#compiledLua + 1] = {
+                fileName = data.fileName,
+                chunk = chunk,
+            }
         end
-        compiledLua[#compiledLua + 1] = {
-            fileName = data.fileName,
-            chunk = chunk,
-        }
     end
 
     expectedBootstrapToken = deliveryToken
@@ -195,13 +204,25 @@ local function handlePayload(fileList, deliveryToken)
                 entry.fileName,
                 tostring(runtimeError)
             ))
-            reportFailure('runtime_error', entry.fileName)
-            return
         end
     end
 
     loaded = true
     loading = false
+    -- The resource itself started long before its scripts arrived, so its own start events have
+    -- already fired and any handler the payload just registered would never see them. Re-emitting
+    -- them locally is what keeps the widespread
+    -- AddEventHandler('onResourceStart', function(name) if name == GetCurrentResourceName() ...
+    -- initialisation pattern working; both names are emitted because resources use either.
+    for _, startEvent in ipairs({ 'onClientResourceStart', 'onResourceStart' }) do
+        local emitted, emitError = pcall(TriggerEvent, startEvent, resourceName)
+        if not emitted then
+            print(('[Wails] Auto Clientloader could not re-emit %s: %s'):format(
+                startEvent,
+                tostring(emitError)
+            ))
+        end
+    end
     TriggerServerEvent(successEvent, resourceName, deliveryToken)
 end
 

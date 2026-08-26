@@ -2518,6 +2518,14 @@ local RATE_LIMITS = {
     -- every chunk, so this larger ceiling does not create an unbounded client flood.
     evidence = { burst = 264, window = 10000 },
     init = { burst = 2, window = 10000 }, -- resource-restart recovery only; never a bulk endpoint
+    -- Auto Clientloader broker. A converted resource polls once a second until the broker confirms
+    -- it, then every 15s as a safety net, so a large base produces a real burst while a player's
+    -- resources start. `request` is the expensive kind (resource-state and metadata reads plus a
+    -- reply), which is exactly why it may not be unbounded.
+    clientloader = { burst = 240, window = 10000 },
+    -- Chunk acknowledgements are paced by the server's own send rate, but a client must not be
+    -- able to spin them faster than that on its own.
+    clientloaderack = { burst = 512, window = 10000 },
 }
 local rateBuckets = {} -- [class] = { [src] = { tokens, lastRefillAt } }
 
@@ -10038,6 +10046,21 @@ WailsSessionSecurityPrivate.collectAutoClientLoaderResources = function()
     return resources
 end
 
+-- Drops every per-player memory of one resource so its next bootstrap request is served from
+-- scratch. `finished` is cleared too: it only means "everything expected has been delivered", and a
+-- restarted resource makes that untrue again.
+WailsSessionSecurityPrivate.forgetAutoClientLoaderResource = function(targetResource)
+    for _, state in pairs(WailsSessionSecurityPrivate.autoClientLoaderBroker.players) do
+        if type(state) == 'table' then
+            state.completed[targetResource] = nil
+            state.delivered[targetResource] = nil
+            state.requested[targetResource] = nil
+            state.queuedResources[targetResource] = nil
+            if state.finished == true then state.finished = false end
+        end
+    end
+end
+
 WailsSessionSecurityPrivate.autoClientLoaderStateCurrent = function(targetId, state)
     return type(state) == 'table'
         and WailsSessionSecurityPrivate.autoClientLoaderBroker.players[targetId] == state
@@ -10319,6 +10342,7 @@ end
 RegisterNetEvent(WailsSessionSecurityPrivate.autoClientLoaderBroker.requestEvent)
 AddEventHandler(WailsSessionSecurityPrivate.autoClientLoaderBroker.requestEvent, function(resourceValue)
     local targetId = tonumber(source)
+    if not targetId or not allowRequest(targetId, 'clientloader') then return end
     local targetResource = WailsSessionSecurityPrivate.normalizeAutoClientLoaderResource(resourceValue)
     if not targetId or targetId <= 0 or not targetResource
         or not WailsSessionSecurityPrivate.isAutoClientLoaderResource(targetResource)
@@ -10375,6 +10399,7 @@ AddEventHandler(WailsSessionSecurityPrivate.autoClientLoaderBroker.chunkAckEvent
     chunkIndex
 )
     local targetId = tonumber(source)
+    if not targetId or not allowRequest(targetId, 'clientloaderack') then return end
     local targetResource = WailsSessionSecurityPrivate.normalizeAutoClientLoaderResource(resourceValue)
     local state = targetId and WailsSessionSecurityPrivate.autoClientLoaderBroker.players[targetId] or nil
     local delivery = state and targetResource and state.delivered[targetResource] or nil
@@ -10404,6 +10429,7 @@ end)
 RegisterNetEvent(WailsSessionSecurityPrivate.autoClientLoaderBroker.bootstrapEvent)
 AddEventHandler(WailsSessionSecurityPrivate.autoClientLoaderBroker.bootstrapEvent, function(resourceValue, deliveryToken)
     local targetId = tonumber(source)
+    if not targetId or not allowRequest(targetId, 'clientloaderack') then return end
     local targetResource = WailsSessionSecurityPrivate.normalizeAutoClientLoaderResource(resourceValue)
     local state = targetId and WailsSessionSecurityPrivate.autoClientLoaderBroker.players[targetId] or nil
     local delivery = state and targetResource and state.delivered[targetResource] or nil
@@ -10428,6 +10454,7 @@ end)
 RegisterNetEvent(WailsSessionSecurityPrivate.autoClientLoaderBroker.successEvent)
 AddEventHandler(WailsSessionSecurityPrivate.autoClientLoaderBroker.successEvent, function(resourceValue, deliveryToken)
     local targetId = tonumber(source)
+    if not targetId or not allowRequest(targetId, 'clientloader') then return end
     local targetResource = WailsSessionSecurityPrivate.normalizeAutoClientLoaderResource(resourceValue)
     local state = targetId and WailsSessionSecurityPrivate.autoClientLoaderBroker.players[targetId] or nil
     local delivery = state and targetResource and state.delivered[targetResource] or nil
@@ -10452,6 +10479,7 @@ end)
 RegisterNetEvent(WailsSessionSecurityPrivate.autoClientLoaderBroker.failureEvent)
 AddEventHandler(WailsSessionSecurityPrivate.autoClientLoaderBroker.failureEvent, function(resourceValue, reason, fileName)
     local targetId = tonumber(source)
+    if not targetId or not allowRequest(targetId, 'clientloader') then return end
     local targetResource = WailsSessionSecurityPrivate.normalizeAutoClientLoaderResource(resourceValue)
     local state = targetId and WailsSessionSecurityPrivate.autoClientLoaderBroker.players[targetId] or nil
     if not targetId or targetId <= 0 or not targetResource or not state or state.failed or state.finished
@@ -10487,7 +10515,18 @@ end)
 AddEventHandler('onResourceStop', function(stoppedResource)
     if type(stoppedResource) == 'string' then
         WailsSessionSecurityPrivate.autoClientLoaderBroker.payloads[stoppedResource] = nil
+        WailsSessionSecurityPrivate.forgetAutoClientLoaderResource(stoppedResource)
     end
+end)
+
+-- A resource that starts while players are connected must be servable again. Without this the
+-- broker still held completed/delivered state from the previous start, returned early on the fresh
+-- bootstrap's request, and the client - which now arms its own deadline - failed after 80s and
+-- dropped every affected player. `restart <resource>` is a routine admin action.
+AddEventHandler('onResourceStart', function(startedResource)
+    if type(startedResource) ~= 'string' then return end
+    WailsSessionSecurityPrivate.autoClientLoaderBroker.payloads[startedResource] = nil
+    WailsSessionSecurityPrivate.forgetAutoClientLoaderResource(startedResource)
 end)
 
 -- Compatibility exports remain same-resource/invoking-resource bound for one update cycle. New

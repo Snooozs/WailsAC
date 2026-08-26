@@ -269,7 +269,44 @@ assert.match(
   "a timed-out delivery must release the queue instead of parking the worker",
 );
 
+// AGENTS.md requires a rate class per message kind. The broker's five client-driven events are the
+// only unauthenticated inbound surface the loader has, and `request` is amplifying.
+for (const [eventField, rateClass] of [
+  ["requestEvent", "clientloader"],
+  ["failureEvent", "clientloader"],
+  ["successEvent", "clientloader"],
+  ["chunkAckEvent", "clientloaderack"],
+  ["bootstrapEvent", "clientloaderack"],
+]) {
+  const handler = server.slice(
+    server.indexOf(`autoClientLoaderBroker.${eventField}, function`),
+    server.indexOf(`autoClientLoaderBroker.${eventField}, function`) + 600,
+  );
+  assert.match(
+    handler,
+    new RegExp(`allowRequest\\(targetId, '${rateClass}'\\)`),
+    `${eventField} must be rate limited through the ${rateClass} bucket`,
+  );
+}
+assert.match(server, /clientloader = \{ burst = \d+, window = \d+ \}/);
+assert.match(server, /clientloaderack = \{ burst = \d+, window = \d+ \}/);
+
+// A restarted resource has to be servable again, or its fresh bootstrap waits for a payload the
+// broker will never send and the player is dropped when the client-side deadline fires.
+assert.match(
+  server,
+  /AddEventHandler\('onResourceStart', function\(startedResource\)[\s\S]*forgetAutoClientLoaderResource\(startedResource\)/,
+);
+
 const bootstrapSource = read(`Wails/${bootstrapPath}`);
+
+// One broken file must not cost every joining player their session.
+assert.doesNotMatch(bootstrapSource, /reportFailure\('syntax_error'/);
+assert.doesNotMatch(bootstrapSource, /reportFailure\('runtime_error'/);
+// Resource start events already fired before the payload arrived; re-emit them or every
+// AddEventHandler('onResourceStart', ...) initialiser in the payload is dead code.
+assert.match(bootstrapSource, /'onClientResourceStart', 'onResourceStart'/);
+
 const bootstrapRequestLoop = blockBetween(bootstrapSource, "CreateThread(function()", "end)");
 assert.match(
   bootstrapRequestLoop,
