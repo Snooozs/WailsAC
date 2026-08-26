@@ -139,9 +139,13 @@ const RUNTIME_SETTING_KEYS = new Set([
     'CommandPrefix',
     'IgnoredScripts',
 ]);
+// Keys the Panel may or may not send yet. A resource is routinely newer or older than the control
+// plane, so an additive key must be optional on this side or every server breaks the moment the
+// Panel deploys it.
 const ROLLING_RUNTIME_SETTING_KEYS = new Set([
     ...RUNTIME_SETTING_KEYS,
     'DisableBypassesForAdmins',
+    'ClientLoaderBlacklist',
 ]);
 
 function validRuntimeSettings(value) {
@@ -166,6 +170,11 @@ function validRuntimeSettings(value) {
         && value.IgnoredScripts.length <= 256
         && value.IgnoredScripts.every((entry) =>
             typeof entry === 'string' && entry.length >= 1 && entry.length <= 128)
+        && (value.ClientLoaderBlacklist === undefined
+            || (Array.isArray(value.ClientLoaderBlacklist)
+                && value.ClientLoaderBlacklist.length <= 256
+                && value.ClientLoaderBlacklist.every((entry) =>
+                    typeof entry === 'string' && entry.length >= 1 && entry.length <= 128)))
         && (value.DisableBypassesForAdmins === undefined
             || typeof value.DisableBypassesForAdmins === 'boolean');
 }

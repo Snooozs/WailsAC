@@ -615,7 +615,7 @@ function WailsSessionSecurityPrivate.validateRuntimeSettings(settings)
     end
     -- AutoClientLoader was added additively to policy schema v1. Accept one rolling snapshot from
     -- the previous Panel and normalize it to the safe disabled default; unknown keys still fail.
-    if seen < 17 or seen > 19 then return nil end
+    if seen < 16 or seen > 19 then return nil end
     if clean.AutoClientLoader == nil then clean.AutoClientLoader = false end
     -- Additive like AutoClientLoader before it: one rolling snapshot from the previous Panel may
     -- still omit the key. An absent blacklist means "exclude nothing", which is what the Panel

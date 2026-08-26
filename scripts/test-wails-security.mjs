@@ -1138,9 +1138,14 @@ assert.match(
 );
 assert.match(
   server,
-  /if seen < 17 or seen > 19 then return nil end/,
-  "the runtime settings key count must account for ClientLoaderBlacklist",
+  /if seen < 16 or seen > 19 then return nil end/,
+  "the runtime settings key count must tolerate a Panel with or without the additive keys",
 );
+// An additive runtime setting has to be optional in ingress.js's allowlist too. It validates the
+// auth response before Lua ever sees it, so a key the Panel sends and this list does not know
+// rejects the whole response as malformed and every server fails to authenticate.
+assert.match(nodeTransport, /'ClientLoaderBlacklist',\n\]\);/);
+assert.match(nodeTransport, /value\.ClientLoaderBlacklist === undefined/);
 assert.match(policyValidationBlock, /type\(snapshot\.gameplayProofEnabled\) ~= 'boolean'/);
 assert.doesNotMatch(policyValidationBlock, /LegacyDetectionSuite/);
 assert.match(
