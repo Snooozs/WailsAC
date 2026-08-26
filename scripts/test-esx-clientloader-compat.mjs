@@ -74,7 +74,10 @@ try {
   ].join("\n"));
 
   fs.mkdirSync(path.join(resourcePath, "client"), { recursive: true });
-  fs.writeFileSync(path.join(resourcePath, "client", "main.lua"), "ESX.PlayerData = {}\nESX.UI = {}\n");
+  fs.writeFileSync(
+    path.join(resourcePath, "client", "main.lua"),
+    "ESX.PlayerData = {}\nESX.UI = {}\nexports('getSharedObject', function() return ESX end)\n",
+  );
   fs.writeFileSync(
     path.join(resourcePath, "client", "functions.lua"),
     "function ESX.SecureNetEvent() end\nfunction ESX.RegisterInput() end\n",
@@ -119,33 +122,41 @@ try {
 
   const result = runInstaller();
   assert.deepEqual(result.errors, []);
-  // The counter is server-wide: the addon is converted (it references the shim but provides none),
-  // while es_extended itself is handed back to the native loader.
-  assert.equal(result.clientLoader.installed, 1);
-  assert.equal(result.clientLoader.restored, 1);
   assert.match(fs.readFileSync(consumerManifestPath, "utf8"), /wails_auto_clientloader/);
-  const restored = fs.readFileSync(manifestPath, "utf8");
-  assert.match(restored, /client_scripts \{[\s\S]*'client\/main\.lua',[\s\S]*'client\/functions\.lua'/);
-  assert.match(restored, /@Wails\/stuff\/shared\/shared\.lua/);
-  assert.doesNotMatch(restored, /wails_auto_clientloader|@Wails\/stuff\/clientloader\/clientloader\.lua/);
-  assert.equal(fs.existsSync(statePath), false);
+
+  // es_extended is a shim provider: the addon pulls @es_extended/imports.lua into its own
+  // shared_scripts, which FiveM runs before any client_script of that manifest. So the file that
+  // registers getSharedObject stays on the native loader and only the tail is deferred.
+  const partial = fs.readFileSync(manifestPath, "utf8");
+  assert.match(partial, /client_scripts \{\s*'client\/main\.lua',?\s*\}/);
+  assert.doesNotMatch(partial, /client_scripts \{[\s\S]*'client\/functions\.lua'/);
+  assert.match(partial, /clientloader \{\s*'client\/functions\.lua',?\s*\}/);
+  assert.match(partial, /@Wails\/stuff\/shared\/shared\.lua/);
+  assert.ok(
+    result.clientLoader.warnings.some((warning) =>
+      warning.resource === "es_extended" && warning.reason === "partially_converted_shim_provider"),
+    "a partially converted shim provider must be reported",
+  );
 
   const second = runInstaller();
   assert.deepEqual(second.errors, []);
-  assert.equal(second.clientLoader.installed, 0);
-  assert.equal(fs.readFileSync(manifestPath, "utf8"), restored);
+  assert.equal(fs.readFileSync(manifestPath, "utf8"), partial);
 
-  // The owner's blacklist keeps a resource on the native loader even when nothing references it.
-  const blacklisted = runInstaller({ withConsumer: false, clientLoaderBlacklist: ["es_extended"] });
+  // The owner's blacklist keeps a resource entirely on the native loader.
+  const blacklisted = runInstaller({ clientLoaderBlacklist: ["es_extended"] });
   assert.deepEqual(blacklisted.errors, []);
-  assert.doesNotMatch(fs.readFileSync(manifestPath, "utf8"), /wails_auto_clientloader/);
+  const restored = fs.readFileSync(manifestPath, "utf8");
+  assert.match(restored, /client_scripts \{[\s\S]*'client\/main\.lua',[\s\S]*'client\/functions\.lua'/);
+  assert.doesNotMatch(restored, /wails_auto_clientloader|@Wails\/stuff\/clientloader\/clientloader\.lua/);
+  assert.equal(fs.existsSync(statePath), false);
 
-  // Without a consumer and without the blacklist the same resource is converted: coverage is no
-  // longer decided by a hardcoded name.
+  // With nothing referencing it and no blacklist entry, the same resource converts completely:
+  // coverage is no longer decided by a hardcoded name.
   const converted = runInstaller({ withConsumer: false });
   assert.deepEqual(converted.errors, []);
   assert.equal(converted.clientLoader.installed, 1);
-  assert.match(fs.readFileSync(manifestPath, "utf8"), /wails_auto_clientloader/);
+  const full = fs.readFileSync(manifestPath, "utf8");
+  assert.match(full, /clientloader \{[\s\S]*'client\/main\.lua',[\s\S]*'client\/functions\.lua'/);
 } finally {
   fs.rmSync(fixtureRoot, { recursive: true, force: true });
 }

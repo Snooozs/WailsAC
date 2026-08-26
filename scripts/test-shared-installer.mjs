@@ -155,6 +155,10 @@ assert.ok(!autoClientLoaderIgnoredResourcesBlock.includes('"es_extended"'),
   "es_extended must not be excluded by name any more");
 assert.match(sharedJs, /const crossReferencedResources = new Set\(\);/,
   "the installer must derive shim providers from @-references across all manifests");
+assert.match(sharedJs, /const keepNativePrefix = crossReferencedResources\.has\(normalizedName\);/,
+  "a shim provider must be partially converted, not skipped");
+assert.match(sharedJs, /const EXPORT_REGISTRATION = /,
+  "the split point between native prefix and deferred tail must be derived from export registration");
 assert.match(sharedJs, /&& !clientLoaderBlacklist\.has\(normalizedName\)/,
   "the owner's blacklist must gate Auto Clientloader conversion");
 assert.match(sharedLua, /local function isCfxLocalExportEvent/);

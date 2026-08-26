@@ -644,19 +644,52 @@ function expandLuaClientReferences(nodeFs, nodePath, resourcePath, references) {
   return { converted, remaining };
 }
 
-function buildGenericAutoClientLoader(nodeFs, nodePath, source, resourcePath) {
+// FiveM registers an export with a call: exports('name', fn). The property form exports.foo is a
+// *use*, not a registration, so only the call form marks a file the loader must not defer.
+const EXPORT_REGISTRATION = /(?:^|[^\w.])exports\s*\(/;
+
+function lastExportRegisteringIndex(nodeFs, nodePath, resourcePath, files) {
+  let lastIndex = -1;
+  for (let index = 0; index < files.length; index += 1) {
+    let source;
+    try {
+      source = nodeFs.readFileSync(nodePath.join(resourcePath, files[index]), "utf8");
+    } catch (_) {
+      // Unreadable means we cannot prove deferring it is safe, so it stays in the native prefix.
+      lastIndex = index;
+      continue;
+    }
+    if (EXPORT_REGISTRATION.test(source)) lastIndex = index;
+  }
+  return lastIndex;
+}
+
+function buildGenericAutoClientLoader(nodeFs, nodePath, source, resourcePath, options = {}) {
   const newline = source.includes("\r\n") ? "\r\n" : "\n";
   const clientScan = scanStaticManifestDeclarations(source, new Set(["client_script", "client_scripts"]));
   if (clientScan.dynamic) throw new Error("auto_clientloader_dynamic_client_scripts");
   if (clientScan.declarations.length === 0) return { content: source, entries: [], changed: false };
   const references = clientScan.declarations.flatMap((entry) => entry.values);
   const expanded = expandLuaClientReferences(nodeFs, nodePath, resourcePath, references);
-  if (expanded.converted.length === 0) return { content: source, entries: [], changed: false };
-  const replacement = manifestListDeclaration("client_scripts", expanded.remaining, newline);
+  let converted = expanded.converted;
+  let remaining = expanded.remaining;
+  if (options.keepNativePrefix === true) {
+    // A shim provider cannot defer the file that registers its exports, because the consuming shim
+    // runs in another resource's shared_scripts before our bootstrap exists. Everything after that
+    // file can still be deferred. Splitting at the *last* registering file - rather than picking
+    // individual files - is what preserves the resource's own order: the native prefix runs at
+    // resource start in its original order, the deferred tail runs later in its original order, and
+    // no file ever moves past another.
+    const splitAt = lastExportRegisteringIndex(nodeFs, nodePath, resourcePath, converted) + 1;
+    remaining = [...converted.slice(0, splitAt), ...remaining];
+    converted = converted.slice(splitAt);
+  }
+  if (converted.length === 0) return { content: source, entries: [], changed: false };
+  const replacement = manifestListDeclaration("client_scripts", remaining, newline);
   const withoutClientDeclarations = replaceStaticManifestDeclarations(source, clientScan, replacement);
   if (withoutClientDeclarations === null) throw new Error("auto_clientloader_manifest_rewrite_failed");
-  const block = buildAutoClientLoaderBlock(expanded.converted, newline);
-  return { content: `${block}${removeAutoClientLoaderBlock(withoutClientDeclarations)}`, entries: expanded.converted, changed: true };
+  const block = buildAutoClientLoaderBlock(converted, newline);
+  return { content: `${block}${removeAutoClientLoaderBlock(withoutClientDeclarations)}`, entries: converted, changed: true };
 }
 
 function readClientLoaderState(nodeFs, nodeCrypto, statePath, manifestName) {
@@ -957,7 +990,6 @@ async function runInstaller(input) {
         && status === "instrumented"
         && !ignoredResource
         && !clientLoaderBlacklist.has(normalizedName)
-        && !crossReferencedResources.has(normalizedName)
         && !AUTO_CLIENTLOADER_IGNORED_RESOURCES.has(normalizedName);
       let transformedManifest = baseManifest;
       let autoClientLoaderManaged = false;
@@ -979,7 +1011,16 @@ async function runInstaller(input) {
             });
           }
         } else {
-          transformation = buildGenericAutoClientLoader(nodeFs, nodePath, baseManifest, resourcePath);
+          const keepNativePrefix = crossReferencedResources.has(normalizedName);
+          if (keepNativePrefix && summary.clientLoader.warnings.length < 64) {
+            summary.clientLoader.warnings.push({
+              resource: name,
+              reason: "partially_converted_shim_provider",
+            });
+          }
+          transformation = buildGenericAutoClientLoader(nodeFs, nodePath, baseManifest, resourcePath, {
+            keepNativePrefix,
+          });
         }
         if (transformation && transformation.changed) {
           transformedManifest = transformation.content;
