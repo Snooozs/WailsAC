@@ -548,9 +548,151 @@ git commit -m "Document Auto Clientloader full coverage and its blacklist"
 
 ---
 
+---
+
+### Task 7: Partially convert shim providers instead of skipping them
+
+**Files:**
+- Modify: `Wails/stuff/shared/shared.js` (`buildGenericAutoClientLoader`, the conversion decision from Task 2 Step 5)
+- Test: `scripts/test-shared-installer.mjs`
+
+**Interfaces:**
+- Consumes: `crossReferencedResources` from Task 2 Step 5.
+- Produces: `buildGenericAutoClientLoader(nodeFs, nodePath, source, resourcePath, { keepNativePrefix })` - when `keepNativePrefix` is true the resource keeps the leading client scripts up to and including the last one that registers an export, and only the tail is converted.
+
+A cross-referenced resource cannot defer the file that registers its exports, because foreign
+`shared_scripts` shims call those exports before our bootstrap runs. Everything *after* that file
+can still be deferred. Splitting at the last registering file - rather than cherry-picking
+individual files - is what preserves the resource's own load order: the native prefix runs at
+resource start in its original order, the deferred tail runs later in its original order, and no
+file ever moves past another.
+
+For `es_extended` that keeps `client/main.lua` native and converts the remaining nine client files.
+
+- [ ] **Step 1: Write the failing test**
+
+Add to `scripts/test-shared-installer.mjs`, with a fixture resource `shim-provider` whose manifest
+declares `client_scripts { 'client/main.lua', 'client/functions.lua', 'client/extra.lua' }`, where
+`client/main.lua` contains `exports('getSharedObject', function() return Core end)`, the other two
+contain no export registration, and a second fixture resource `shim-consumer` whose manifest
+contains `shared_scripts { '@shim-provider/imports.lua' }`:
+
+```js
+// A shim provider keeps the prefix that registers its exports and defers only the tail, so foreign
+// shared_scripts still find the export while the rest of the resource stays behind the loader.
+{
+  const result = runInstaller({ autoClientLoader: true });
+  assert.deepEqual(result.errors, []);
+  const manifest = fs.readFileSync(shimProviderManifestPath, "utf8");
+  assert.match(manifest, /client_scripts \{[\s\S]*'client\/main\.lua'/);
+  assert.doesNotMatch(manifest, /client_scripts \{[\s\S]*'client\/functions\.lua'/);
+  assert.match(manifest, /clientloader \{[\s\S]*'client\/functions\.lua',[\s\S]*'client\/extra\.lua'/);
+}
+```
+
+- [ ] **Step 2: Run it to make sure it fails**
+
+Run: `node scripts/test-shared-installer.mjs`
+Expected: FAIL - the provider is skipped entirely, so it has no `clientloader` block at all.
+
+- [ ] **Step 3: Find the split point**
+
+Add to `Wails/stuff/shared/shared.js`, next to `expandLuaClientReferences`:
+
+```js
+// FiveM registers an export with a call: exports('name', fn). The assignment form exports.foo is a
+// *use*, not a registration, so only the call form marks a file as one the loader must not defer.
+const EXPORT_REGISTRATION = /(?:^|[^\w.])exports\s*\(/;
+
+function lastExportRegisteringIndex(nodeFs, nodePath, resourcePath, files) {
+  let lastIndex = -1;
+  for (let index = 0; index < files.length; index += 1) {
+    let source;
+    try {
+      source = nodeFs.readFileSync(nodePath.join(resourcePath, files[index]), "utf8");
+    } catch (_) {
+      // Unreadable means we cannot prove it is safe to defer, so treat it as part of the prefix.
+      lastIndex = index;
+      continue;
+    }
+    if (EXPORT_REGISTRATION.test(source)) lastIndex = index;
+  }
+  return lastIndex;
+}
+```
+
+- [ ] **Step 4: Split the conversion**
+
+Give `buildGenericAutoClientLoader` an options parameter and, after `expanded` is computed:
+
+```js
+function buildGenericAutoClientLoader(nodeFs, nodePath, source, resourcePath, options = {}) {
+  const newline = source.includes("\r\n") ? "\r\n" : "\n";
+  const clientScan = scanStaticManifestDeclarations(source, new Set(["client_script", "client_scripts"]));
+  if (clientScan.dynamic) throw new Error("auto_clientloader_dynamic_client_scripts");
+  if (clientScan.declarations.length === 0) return { content: source, entries: [], changed: false };
+  const references = clientScan.declarations.flatMap((entry) => entry.values);
+  const expanded = expandLuaClientReferences(nodeFs, nodePath, resourcePath, references);
+  let converted = expanded.converted;
+  let remaining = expanded.remaining;
+  if (options.keepNativePrefix === true) {
+    const splitAt = lastExportRegisteringIndex(nodeFs, nodePath, resourcePath, converted) + 1;
+    // Keep the prefix in its original order and defer only the tail: no file may move past another.
+    remaining = [...converted.slice(0, splitAt), ...remaining];
+    converted = converted.slice(splitAt);
+  }
+  if (converted.length === 0) return { content: source, entries: [], changed: false };
+  const replacement = manifestListDeclaration("client_scripts", remaining, newline);
+  const withoutClientDeclarations = replaceStaticManifestDeclarations(source, clientScan, replacement);
+  if (withoutClientDeclarations === null) throw new Error("auto_clientloader_manifest_rewrite_failed");
+  const block = buildAutoClientLoaderBlock(converted, newline);
+  return { content: `${block}${removeAutoClientLoaderBlock(withoutClientDeclarations)}`, entries: converted, changed: true };
+}
+```
+
+Note the ordering caveat: `remaining` also holds the non-Lua and `@` references that were never
+convertible. Placing the native prefix in front of them changes their relative order only if the
+original manifest interleaved them, which is why the prefix is prepended rather than appended - a
+`@lib/init.lua` reference must keep running before the resource's own first file.
+
+- [ ] **Step 5: Convert cross-referenced resources instead of skipping them**
+
+Replace the `crossReferencedResources` exclusion added in Task 2 Step 5 with a partial conversion:
+
+```js
+      const wantsAutoClientLoader = autoClientLoaderEnabled
+        && status === "instrumented"
+        && !ignoredResource
+        && !clientLoaderBlacklist.has(normalizedName)
+        && !AUTO_CLIENTLOADER_IGNORED_RESOURCES.has(normalizedName);
+```
+
+and pass the flag where the transformation is built:
+
+```js
+          transformation = buildGenericAutoClientLoader(nodeFs, nodePath, baseManifest, resourcePath, {
+            keepNativePrefix: crossReferencedResources.has(normalizedName),
+          });
+```
+
+Keep the warning, with the reason changed to `"partially_converted_shim_provider"`, so an operator
+can see which resources were only partly taken over.
+
+- [ ] **Step 6: Run the tests**
+
+Run: `node scripts/test-shared-installer.mjs && npm run test:security`
+Expected: both PASS.
+
+- [ ] **Step 7: Commit**
+
+```bash
+git add Wails/stuff/shared/shared.js scripts/test-shared-installer.mjs
+git commit -m "Partially convert shim providers instead of skipping them"
+```
+
 ## What this plan deliberately does not do
 
 - It does not make Auto Clientloader safe to enable without a live test. Every task here is verified statically; ordering behaviour under a real FXServer with a real framework is unproven until someone runs it. Keep the feature off by default.
 - It does not build a dependency graph from `dependencies`/`provide`. Request arrival order already is FiveM's start order, which already is dependency order; deriving a second graph would add a way for the two to disagree.
-- It does not convert framework cores or shim providers (`es_extended`, `ox_lib`, and anything else another manifest `@`-references). That is not a policy choice that can be reversed by configuration: the consuming shim runs in the other resource's `shared_scripts`, which FiveM executes before any `client_script` of that same resource, so no delivery order on our side can put the core's exports in place first. Evidence: `es_extended/imports.lua` calls `exports["es_extended"]:getSharedObject()` at load time and immediately builds a metatable on `ESX.PlayerData`.
+- It does not fully convert framework cores or shim providers (`es_extended`, `ox_lib`, and anything else another manifest `@`-references). Their export-registering prefix stays in FiveM's loader (Task 7), because the consuming shim runs in the other resource's `shared_scripts`, which FiveM executes before any `client_script` of that same resource. Evidence: `es_extended/imports.lua` calls `exports["es_extended"]:getSharedObject()` at load time and immediately builds a metatable on `ESX.PlayerData`. The tail of those resources is converted normally.
 - It does not address join time. Strict serialisation means one round trip per converted resource. On a server with many resources this is measurably slower than the current bypass, and that is the price of correctness. If it turns out too slow, the next step is parallel delivery with ordered *execution* (deliver ahead, hold the run), not reinstating the bypass.
