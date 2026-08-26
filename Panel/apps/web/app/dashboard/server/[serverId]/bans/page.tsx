@@ -55,7 +55,7 @@ function BanDetailSheet({
               <SheetTitle>{ban.playerName}</SheetTitle>
               <SheetDescription>Automated ban receipt</SheetDescription>
             </SheetHeader>
-            <div className="space-y-4 overflow-y-auto px-4 pb-4">
+            <div className="wails-ban-scrollbar space-y-4 overflow-y-auto px-4 pb-4">
               <section className="space-y-3 border bg-muted/30 p-3">
                 <p className="text-xs font-medium uppercase tracking-wide text-muted-foreground">Ban-Receipt</p>
                 <div className="space-y-1">
