@@ -4107,7 +4107,9 @@ local function connect()
             auth_protocol_malformed = 'authenticated control-plane protocol was malformed',
         }
         local hardReason = hardAuthErrors[tostring(result.errorCode or '')]
-        if hardReason then lockProtectionGate(hardReason, true) end
+        if hardReason and not WailsSessionSecurityPrivate.attemptSelfHealUpdate(hardReason) then
+            lockProtectionGate(hardReason, true)
+        end
         logDev('connect failed: ' .. tostring(result.error or 'unknown error'))
         return false, result
     end
@@ -4147,6 +4149,11 @@ local function connect()
     WailsSessionSecurityPrivate.controlPlaneSessionMode = result.sessionMode
     WailsSessionSecurityPrivate.authConfigurationReady = true
     WailsSessionSecurityPrivate.policySynchronized = true
+    -- Authentication works again, so a later unrelated failure deserves its own single attempt.
+    -- Leaving the marker would spend the one restart this build is ever allowed on an old problem.
+    if result.sessionMode == 'full' then
+        pcall(DeleteResourceKvp, WailsSessionSecurityPrivate.selfHealVersionKvp)
+    end
     local readyOk, markedReady = pcall(function()
         return ingress():wailsMarkAuthReady(result.connectionAttemptId)
     end)
@@ -5206,6 +5213,71 @@ local function verifyIntegrity()
         'resource integrity verdict was malformed'
     )
     return false
+end
+
+WailsSessionSecurityPrivate.selfHealVersionKvp = 'wails:selfheal:version'
+
+-- One automatic restart per target version. A bundle that installs but still cannot authenticate
+-- would otherwise put every customer server into an update-restart loop, which is worse than the
+-- outage this whole path exists to prevent. The marker is written before the restart is requested,
+-- so a crash between the two still counts as the attempt.
+WailsSessionSecurityPrivate.requestSelfHealRestart = function(targetVersion)
+    local target = type(targetVersion) == 'string'
+        and #targetVersion >= 1
+        and #targetVersion <= 64
+        and targetVersion
+        or 'unknown'
+    local previousOk, previous = pcall(
+        GetResourceKvpString,
+        WailsSessionSecurityPrivate.selfHealVersionKvp
+    )
+    if previousOk and previous == target then
+        logWarn(('Already restarted once for version %s and authentication still fails. Staying '
+            .. 'down. Check the signed bundle for this version in the panel.'):format(target))
+        lockProtectionGate('self-heal update did not resolve the authentication failure', true)
+        return false
+    end
+    if not pcall(SetResourceKvp, WailsSessionSecurityPrivate.selfHealVersionKvp, target) then
+        logWarn('Self-heal marker could not be saved; not restarting, because without the marker '
+            .. 'a failing bundle would loop.')
+        lockProtectionGate('self-heal marker could not be persisted', true)
+        return false
+    end
+    logWarn(('Signed update to %s staged. Restarting the FXServer to complete it.'):format(target))
+    return WailsSessionSecurityPrivate.scheduleSharedInstallerRestart(
+        ('applying signed self-heal update to %s'):format(target)
+    )
+end
+
+-- A resource that cannot authenticate because it is older than the control plane still has one way
+-- out: the legacy update-only session. It grants nothing beyond fetching a bundle this resource
+-- verifies by signature itself, so accepting one after a failed auth adds no trust. Without it an
+-- outdated fleet stays down until someone opens an SSH session on every box.
+WailsSessionSecurityPrivate.attemptSelfHealUpdate = function(reason)
+    if not AUTO_UPDATE then return false end
+    if WailsSessionSecurityPrivate.selfHealAttempted then return false end
+    WailsSessionSecurityPrivate.selfHealAttempted = true
+    logWarn(('Attempting a signed self-heal update after %s.'):format(tostring(reason)))
+    local result = callIngress(function(requestId)
+        ingress():wailsConnectLegacyUpdate(WAILS_VERSION, requestId)
+    end, 20000)
+    if not result.ok or type(result.data) ~= 'table' then
+        logWarn('Self-heal update unavailable: ' .. tostring(result.error or 'unknown error'))
+        return false
+    end
+    WailsSessionSecurityPrivate.controlPlaneSessionMode = 'update_only'
+    local scheduled, complete = checkForUpdate()
+    if not complete then
+        logWarn('Self-heal update check did not complete.')
+        return false
+    end
+    if not scheduled then
+        logWarn('The license server offered no newer signed build. This resource stays locked; '
+            .. 'register the current version as a signed bundle in the panel.')
+        return false
+    end
+    WailsSessionSecurityPrivate.updatePending = true
+    return WailsSessionSecurityPrivate.requestSelfHealRestart(result.data.latestVersion)
 end
 
 WailsSessionSecurityPrivate.setSharedInstallerState = function(state)

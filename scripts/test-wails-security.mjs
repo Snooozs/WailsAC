@@ -1171,6 +1171,29 @@ const legacyRequest = blockBetween(
 assert.doesNotMatch(legacyRequest, /protocolVersion|policySchemaVersion|bootId/);
 // Whatever the frame claims, this side pins the session to update-only.
 assert.match(nodeTransport, /sessionMode: legacyUpdate \? 'update_only' : message\.sessionMode/);
+
+assert.match(server, /WailsSessionSecurityPrivate\.attemptSelfHealUpdate = function/);
+assert.match(server, /WailsSessionSecurityPrivate\.requestSelfHealRestart = function/);
+// A hard auth error must try to heal before it gives up, or an outdated fleet can never recover.
+assert.match(
+  server,
+  /if hardReason and not WailsSessionSecurityPrivate\.attemptSelfHealUpdate\(hardReason\) then\s*\n\s*lockProtectionGate\(hardReason, true\)/,
+);
+// One attempt per boot, one restart per target version: a bundle that installs but still fails to
+// authenticate must not loop a whole fleet.
+assert.match(server, /if WailsSessionSecurityPrivate\.selfHealAttempted then return false end/);
+const selfHealBrake = blockBetween(
+  server,
+  "WailsSessionSecurityPrivate.requestSelfHealRestart = function",
+  "-- A resource that cannot authenticate because it is older",
+);
+assert.match(selfHealBrake, /GetResourceKvpString/);
+assert.match(selfHealBrake, /if previousOk and previous == target then/);
+assert.match(selfHealBrake, /SetResourceKvp/);
+// The marker is only cleared once a full session proves the problem is gone.
+assert.match(server, /if result\.sessionMode == 'full' then\s*\n\s*pcall\(DeleteResourceKvp/);
+// Self-heal must never widen normal operation: it is auto-update only.
+assert.match(server, /WailsSessionSecurityPrivate\.attemptSelfHealUpdate = function\(reason\)\s*\n\s*if not AUTO_UPDATE then return false end/);
 assert.match(policyValidationBlock, /type\(snapshot\.gameplayProofEnabled\) ~= 'boolean'/);
 assert.doesNotMatch(policyValidationBlock, /LegacyDetectionSuite/);
 assert.match(
