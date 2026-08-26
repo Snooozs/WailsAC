@@ -10,6 +10,7 @@ const LINKS = [
   { href: "/shop", label: "Pricing" },
   { href: "/transparency", label: "Transparency" },
   { href: "/tos", label: "Terms" },
+  { href: "/privacy", label: "Privacy" },
 ];
 
 export function PublicNav() {
