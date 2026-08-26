@@ -180,7 +180,22 @@ Panel/
     neues `stuff/shared/config.lua` (oder Äquivalent) ohne Rückfrage wieder einführen. Der
     inzwischen vorhandene Ordner `stuff/shared/` enthält ausschließlich installierbare
     Lua-/JS-Instrumentierung und ausdrücklich keine lokale Detection-Konfiguration.
-  - **Admin-Update-Ausnahme:**
+  - **Selbstheilung bei fehlgeschlagener Auth (Stand 2026-08-27).** Ein harter Auth-Fehler
+  (`protocol_upgrade_required`, `policy_schema_upgrade_required`, `auth_protocol_malformed`) sperrt
+  nicht mehr sofort das Gate. Die Resource fragt zuerst über den Legacy-Body (`{version,
+  serverName?}`, strict) eine `update_only`-Session an — den Pfad unterstützt `routes/auth.ts`
+  bereits, und `ws.ts` bedient `getUpdate` auf einer `LEGACY_UPDATE_PROTOCOL_VERSION`-Session. Gibt
+  es ein neueres signiertes Bundle, wird es gestaged und der FXServer einmal neu gestartet. Das
+  `connected`-Frame einer solchen Session trägt keine Protokollfelder; die Resource validiert es
+  entsprechend lockerer und setzt den Sessionmodus selbst auf `update_only`. Beide Fallback-
+  Validatoren tolerieren unbekannte Felder bewusst — die Antwort kommt per Definition von einem
+  neueren Panel, und ein strikter Key-Check wäre genau der Fehler, den dieser Pfad heilt.
+  Vertrauensgrenze bleibt die Signatur des Bundles, nicht die Session. Zwei Bremsen: ein Versuch
+  pro Boot (`selfHealAttempted`) und **ein Neustart pro Zielversion**, persistiert in Resource-KVP
+  (`wails:selfheal:version`), gelöscht erst nach einer erfolgreichen vollen Session. Ohne die
+  zweite Bremse würde ein defektes Bundle die gesamte Flotte in eine Update-Neustart-Schleife
+  legen.
+- **Admin-Update-Ausnahme:**
     Eine absichtlich ältere oder unveröffentlichte lokale Resource erhält nur dann trotzdem eine
     volle Ingress-Session, wenn ihre Lizenz einem in der Datenbank als Admin markierten
     Wails-Account gehört. Diese Ausnahme wird ausschließlich serverseitig in `routes/auth.ts`

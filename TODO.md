@@ -6,8 +6,13 @@
       Schritt, läuft automatisch in CI mit.
 - [x] Playwright-E2E für `apps/web` (Session, Bans, Config-Save, Redeem gegen echten Stack mit
       Postgres/Redis in CI) — 5 Tests, laufen im CI-Job `Panel e2e (Playwright)`.
-- [ ] Resource-Version `0.2.0` als `VersionBundle` im Panel registrieren — zurückgestellt, erst
-      relevant vor echtem Kunden-Rollout (noch Dev-Phase, kein Release/Beta).
+- [ ] **Jede Release-Version als `VersionBundle` im Panel registrieren — ab 2026-08-27 Pflicht,
+      nicht mehr optional.** Die Selbstheilung bei fehlgeschlagener Auth kann nur greifen, wenn das
+      Panel ein neueres signiertes Bundle anzubieten hat. Ist keins registriert, hat das Control
+      Plane nichts auszuliefern und der Server bleibt genauso unten wie vorher — die Bremse gegen
+      Neustartschleifen greift dann korrekt, aber der Kunde steht trotzdem. Konkret offen:
+      `0.2.0` und alle seither gebauten Stände sind nicht registriert. Vor jedem Rollout gilt:
+      erst Bundle registrieren, dann ausrollen.
 - [x] Evidence-Clips aus dem lokalen Dateisystem der `ingress-api` in externen Objektspeicher
       auslagern (Serverplatte entlasten) — umgesetzt als Google Drive (`EVIDENCE_BACKEND=drive`,
       Owner-Entscheidung 2026-08-26 gegen die hier ursprünglich empfohlene S3-Variante). Upload
