@@ -1146,6 +1146,31 @@ assert.match(
 // rejects the whole response as malformed and every server fails to authenticate.
 assert.match(nodeTransport, /'ClientLoaderBlacklist',\n\]\);/);
 assert.match(nodeTransport, /value\.ClientLoaderBlacklist === undefined/);
+
+// A resource that cannot authenticate because it is older than the control plane must still be
+// able to fetch the signed bundle that fixes it, or an outdated fleet stays down until someone
+// opens an SSH session on every box.
+assert.match(nodeTransport, /function validLegacyAuthResponse\(/);
+assert.match(nodeTransport, /function validLegacyConnectedMessage\(/);
+assert.match(nodeTransport, /registerPrivateExport\(\s*'wailsConnectLegacyUpdate'/);
+// The response comes from a Panel newer than this build, so unknown fields are expected. A strict
+// key check here would reintroduce exactly the failure this path exists to recover from.
+const legacyAuthValidator = blockBetween(
+  nodeTransport,
+  "function validLegacyAuthResponse(",
+  "async function legacyUpdateAuthRequest(",
+);
+assert.doesNotMatch(legacyAuthValidator, /hasOnlyKeys/);
+// The fallback must send the strict legacy body; the modern fields are what triggers the protocol
+// error being recovered from.
+const legacyRequest = blockBetween(
+  nodeTransport,
+  "async function legacyUpdateAuthRequest(",
+  "// mode 'legacy-update' is the self-heal path",
+);
+assert.doesNotMatch(legacyRequest, /protocolVersion|policySchemaVersion|bootId/);
+// Whatever the frame claims, this side pins the session to update-only.
+assert.match(nodeTransport, /sessionMode: legacyUpdate \? 'update_only' : message\.sessionMode/);
 assert.match(policyValidationBlock, /type\(snapshot\.gameplayProofEnabled\) ~= 'boolean'/);
 assert.doesNotMatch(policyValidationBlock, /LegacyDetectionSuite/);
 assert.match(
@@ -1208,7 +1233,7 @@ assert.match(connectBlock, /connection_superseded_after_auth_commit/);
 const nodeAbortConnectBlock = blockBetween(
   nodeTransport,
   "function abortConnectAttempt(attempt, reason)",
-  "function connect(version)",
+  "function connect(version, mode)",
 );
 const nodeSendBlock = blockBetween(
   nodeTransport,
@@ -1227,7 +1252,7 @@ const nodeUpdateAckValidationBlock = blockBetween(
 );
 const nodeConnectBlock = blockBetween(
   nodeTransport,
-  "function connect(version)",
+  "function connect(version, mode)",
   "function deliverResult(requestId, result)",
 );
 const nodeMarkAuthReadyBlock = blockBetween(

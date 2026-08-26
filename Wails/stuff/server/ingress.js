@@ -263,6 +263,19 @@ function validConnectedMessage(value) {
         && validPolicySnapshot(value);
 }
 
+// A legacy update session receives a connected frame without the protocol fields (ws.ts sends
+// `{ type, serverName, ...snapshot }` for it). Validate what that frame does carry and nothing
+// more; the session is update-only regardless of what it claims, because the resource is the side
+// that decides that here.
+function validLegacyConnectedMessage(value) {
+    return isPlainObject(value)
+        && value.type === 'connected'
+        && typeof value.serverName === 'string'
+        && value.serverName.length >= 1
+        && value.serverName.length <= 100
+        && validPolicySnapshot(value);
+}
+
 function canonicalBase64Bytes(value, maxBytes, allowEmpty = false) {
     if (typeof value !== 'string'
         || (!allowEmpty && value.length === 0)
@@ -1366,6 +1379,33 @@ async function authRequest(version) {
     selectCachedEvidenceUploadProtocol(response.headers);
     return response.body;
 }
+
+// The control plane answers a legacy body with an update-only session. Everything except the token
+// and the version it offers is deliberately ignored: this response comes from a Panel that is by
+// definition newer than this resource, so unknown fields are expected rather than suspicious. It
+// grants no trust either - the bundle it leads to is verified by signature exactly as always.
+function validLegacyAuthResponse(value) {
+    return isPlainObject(value)
+        && typeof value.sessionToken === 'string'
+        && /^[0-9a-f]{64}$/.test(value.sessionToken)
+        && typeof value.latestVersion === 'string'
+        && value.latestVersion.length >= 1
+        && value.latestVersion.length <= 64;
+}
+
+async function legacyUpdateAuthRequest(version) {
+    const rawServerName = String(GetConvar('sv_hostname', '') || '').trim().slice(0, 100);
+    // Strict legacy shape: version and an optional server name, nothing else. Sending the modern
+    // fields is what makes the control plane answer with the protocol error we are recovering from.
+    const response = await postAuthJson('/auth', {
+        version,
+        ...(rawServerName ? { serverName: rawServerName } : {})
+    });
+    if (!validLegacyAuthResponse(response.body)) {
+        throw codedAuthError('auth_protocol_malformed', 'legacy update auth response was malformed');
+    }
+    return response.body;
+}
 function send(type, payload) {
     return new Promise((resolve, reject) => {
         const targetSocket = socket;
@@ -2230,7 +2270,9 @@ function abortSocketIfCurrent(targetSocket, reason) {
     return true;
 }
 
-function connect(version) {
+// mode 'legacy-update' is the self-heal path: same socket, different auth request, and the session
+// is only ever used to fetch a signed bundle.
+function connect(version, mode) {
     if (activeConnectAttempt) {
         abortConnectAttempt(activeConnectAttempt, 'superseded_connect_attempt');
     }
@@ -2243,7 +2285,8 @@ function connect(version) {
     };
     activeConnectAttempt = attempt;
 
-    const operation = authRequest(version).then((auth) => {
+    const legacyUpdate = mode === 'legacy-update';
+    const operation = (legacyUpdate ? legacyUpdateAuthRequest(version) : authRequest(version)).then((auth) => {
         if (activeConnectAttempt !== attempt) throw new Error('connect_attempt_superseded');
         log('auth ok, session token acquired, opening websocket', `${wsUrl}/ws`);
         return new Promise((resolve, reject) => {
@@ -2305,7 +2348,10 @@ function connect(version) {
                     reject(new Error('first websocket message was not JSON'));
                     return;
                 }
-                if (!validConnectedMessage(message)) {
+                const connectedOk = legacyUpdate
+                    ? validLegacyConnectedMessage(message)
+                    : validConnectedMessage(message);
+                if (!connectedOk) {
                     abortConnectAttempt(attempt, 'invalid_connected_message');
                     reject(codedAuthError(
                         'auth_protocol_malformed',
@@ -2319,9 +2365,11 @@ function connect(version) {
                 skipNextGeneralMessage = true;
                 sessionInfo = {
                     serverName: message.serverName,
-                    protocolVersion: message.protocolVersion,
-                    policySchemaVersion: message.policySchemaVersion,
-                    sessionMode: message.sessionMode,
+                    // The legacy frame carries neither: this side already knows what it asked for,
+                    // and the session is update-only by construction.
+                    protocolVersion: legacyUpdate ? AUTH_PROTOCOL_VERSION : message.protocolVersion,
+                    policySchemaVersion: legacyUpdate ? POLICY_SCHEMA_VERSION : message.policySchemaVersion,
+                    sessionMode: legacyUpdate ? 'update_only' : message.sessionMode,
                     policyRevision: message.policyRevision,
                     configuration: message.configuration,
                     runtimeSettings: message.runtimeSettings,
@@ -2604,6 +2652,10 @@ function encryptDevLogBatch(entries, scope = 'SERVER', playerLicense, playerName
 }
 
 registerPrivateExport('wailsConnect', (version, requestId) => deliver(requestId, connect(version)));
+registerPrivateExport(
+    'wailsConnectLegacyUpdate',
+    (version, requestId) => deliver(requestId, connect(version, 'legacy-update'))
+);
 registerPrivateExport('wailsIsConnected', () => socket !== null && socket.readyState === 1);
 registerPrivateExport('wailsResourceBootId', () => resourceBootId);
 registerPrivateExport('wailsMarkAuthReady', (attemptId) => {
