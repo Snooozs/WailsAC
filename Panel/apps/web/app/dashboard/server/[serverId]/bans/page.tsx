@@ -6,6 +6,7 @@ import { useState } from "react";
 import { toast } from "sonner";
 
 import { PageHeader } from "@/components/page-header";
+import { EvidenceVideoPlayer } from "@/components/evidence-video-player";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -118,14 +119,7 @@ function BanDetailSheet({
                     >
                       Open video and screenshot <ExternalLink className="size-3" />
                     </a>
-                    <video
-                      controls
-                      preload="metadata"
-                      crossOrigin="use-credentials"
-                      className="aspect-video w-full border bg-black object-contain"
-                    >
-                      <source src={`${ban.evidenceUrl}/clip.webm`} type="video/webm" />
-                    </video>
+                    <EvidenceVideoPlayer src={`${ban.evidenceUrl}/clip.webm`} />
                     {/* Authenticated evidence proxy; Next Image cannot know this runtime URL. */}
                     {/* eslint-disable-next-line @next/next/no-img-element */}
                     <img
