@@ -1057,128 +1057,53 @@ local function vehicleStateDetail(vehicle, value)
     return { entityNetId = entityNetId, value = value }
 end
 
--- Optional instrumentation profiler. Off unless `wails_instrumentation_profile` is 1, because the
--- question it answers - what wrapping a per-frame native actually costs - only comes up while
--- tuning, and the answer belongs in a measurement rather than in an argument.
---
--- Counting is per call; timing is not. Two clock reads per observation would cost more than the
--- thing being measured, and GetGameTimer only resolves milliseconds. The window instead closes with
--- one calibration run over the real throttle and multiplies the measured per-call cost by the calls
--- that actually happened.
-local instrumentationProfile = {
-    enabled = nil,
-    windowStartedAt = 0,
-    windowMs = 60000,
-    calls = 0,
-    byNative = {},
-}
-
-local function instrumentationProfileEnabled()
-    if instrumentationProfile.enabled == nil then
-        instrumentationProfile.enabled = originalType(originalGetConvar) == 'function'
-            and originalGetConvar('wails_instrumentation_profile', '0') == '1'
-    end
-    return instrumentationProfile.enabled
-end
-
--- Returns true when this observation is inside its throttle window and must be dropped.
---
--- Nested tables rather than a concatenated key, because this runs on the caller's frame. DrawSprite
--- and RequestStreamedTextureDict are per-frame natives that a HUD calls dozens of times per frame,
--- and building "action\0native\0target" allocated a fresh string on every one of them - including
--- the overwhelming majority that the throttle then discards. Lookups cost the same, the garbage
--- does not.
---
--- Server-side observations are per player, so the throttle is keyed per player as well. Keyed by
--- native alone, the common framework pattern of looping over GetPlayers() and calling the same
--- native for each of them (teleport, protection, model) collapsed into a single observation:
--- everyone after the first player got no authorised-action window and could be banned for an action
--- their own server performed. The interval is unchanged, so a single player still triggers no more
--- observations than before, and the table grows with natives x player slots, bounded by maxClients.
-local function throttleObservation(action, nativeName, target, detail, now)
-    local observedActions = lastObservation[nativeName]
-    if observedActions == nil then
-        observedActions = {}
-        lastObservation[nativeName] = observedActions
-    end
-    local observedTargets = observedActions[action]
-    if observedTargets == nil then
-        observedTargets = {}
-        observedActions[action] = observedTargets
-    end
-    -- One shared slot on the client, which only ever observes itself; the numeric server id on the
-    -- server, used directly as a table key so no string is built for it either.
-    local observationSlot = true
-    if isServer then observationSlot = tonumber(target) or target or true end
-    local detailKey = observationDetailKey(nativeName, detail)
-    local previous = observedTargets[observationSlot]
-    local minimumInterval = persistentObservationNatives[nativeName] == true and 1000 or 250
-    if originalType(previous) == 'table' and previous.detail == detailKey
-        and now >= previous.at and now - previous.at < minimumInterval
-    then
-        return true
-    end
-    if originalType(previous) == 'table' then
-        -- Reuse the record instead of replacing it: the pass-through path runs on the caller's
-        -- frame too.
-        previous.at = now
-        previous.detail = detailKey
-    else
-        observedTargets[observationSlot] = { at = now, detail = detailKey }
-    end
-    return false
-end
-
-local function reportInstrumentationProfile(now)
-    local calls = instrumentationProfile.calls
-    -- Reset the window before calibrating so the calibration itself is never counted or re-entered.
-    instrumentationProfile.calls = 0
-    instrumentationProfile.windowStartedAt = now
-    local counted = instrumentationProfile.byNative
-    instrumentationProfile.byNative = {}
-
-    local perCallMs = 0
-    if calls > 0 and originalType(os) == 'table' and originalType(os.clock) == 'function' then
-        local samples = 2000
-        -- A dedicated native name keeps the calibration out of the live throttle records, and
-        -- calling the throttle directly keeps it away from ObserveInstalledAction entirely.
-        local startedAt = os.clock()
-        for index = 1, samples do
-            throttleObservation('ui', '__wails_profile_calibration', 1, index, now)
-        end
-        perCallMs = ((os.clock() - startedAt) * 1000) / samples
-        lastObservation['__wails_profile_calibration'] = nil
-    end
-
-    local parts = {}
-    for nativeName, count in pairs(counted) do
-        parts[#parts + 1] = nativeName .. '=' .. tostring(count)
-    end
-    table.sort(parts)
-    print(('[wails_instrumentation] %s calls=%d perCallMs=%.5f estimatedMsPerMinute=%.1f %s'):format(
-        GetCurrentResourceName and GetCurrentResourceName() or '?',
-        calls,
-        perCallMs,
-        calls * perCallMs,
-        table.concat(parts, ' ')
-    ))
-end
-
 local function observe(action, nativeName, target, detail)
     if not wailsRuntimeExportsReady then return end
     local now = GetGameTimer()
-    if instrumentationProfileEnabled() then
-        instrumentationProfile.calls = instrumentationProfile.calls + 1
-        instrumentationProfile.byNative[nativeName] =
-            (instrumentationProfile.byNative[nativeName] or 0) + 1
-        if instrumentationProfile.windowStartedAt == 0 then
-            instrumentationProfile.windowStartedAt = now
-        elseif now - instrumentationProfile.windowStartedAt >= instrumentationProfile.windowMs then
-            reportInstrumentationProfile(now)
+    if action ~= 'entity' then
+        -- Nested tables rather than a concatenated key, because this runs on the caller's frame.
+        -- DrawSprite and RequestStreamedTextureDict are per-frame natives that a HUD calls dozens
+        -- of times per frame, and building "action\0native\0target" allocated a fresh string on
+        -- every one of them - including the overwhelming majority that the throttle then discards.
+        -- Lookups cost the same, the garbage does not.
+        --
+        -- Server-side observations are per player, so the throttle is keyed per player as well.
+        -- Keyed by native alone, the common framework pattern of looping over GetPlayers() and
+        -- calling the same native for each of them (teleport, protection, model) collapsed into a
+        -- single observation: everyone after the first player got no authorised-action window and
+        -- could be banned for an action their own server performed. The interval is unchanged, so a
+        -- single player still triggers no more observations than before, and the table grows with
+        -- natives x player slots, bounded by maxClients.
+        local observedActions = lastObservation[nativeName]
+        if observedActions == nil then
+            observedActions = {}
+            lastObservation[nativeName] = observedActions
         end
-    end
-    if action ~= 'entity' and throttleObservation(action, nativeName, target, detail, now) then
-        return
+        local observedTargets = observedActions[action]
+        if observedTargets == nil then
+            observedTargets = {}
+            observedActions[action] = observedTargets
+        end
+        -- One shared slot on the client (a client only ever observes itself); the numeric server id
+        -- on the server, used directly as a table key so no string is built for it either.
+        local observationSlot = true
+        if isServer then observationSlot = tonumber(target) or target or true end
+        local detailKey = observationDetailKey(nativeName, detail)
+        local previous = observedTargets[observationSlot]
+        local minimumInterval = persistentObservationNatives[nativeName] == true and 1000 or 250
+        if originalType(previous) == 'table' and previous.detail == detailKey
+            and now >= previous.at and now - previous.at < minimumInterval
+        then
+            return
+        end
+        if originalType(previous) == 'table' then
+            -- Reuse the record instead of replacing it: the pass-through path runs on the caller's
+            -- frame too.
+            previous.at = now
+            previous.detail = detailKey
+        else
+            observedTargets[observationSlot] = { at = now, detail = detailKey }
+        end
     end
     if isServer then
         if action == 'entity' then

@@ -877,19 +877,6 @@ deployed/getestet.
   Threads. Der erste passende authentifizierte Event-Intent gilt als Bridge-Handshake und schaltet
   die Resource sofort dauerhaft auf die strikte Intent-Prüfung. Abgelaufene, fehlgeschlagene,
   fremde, dynamische, kritische und RPC-Routen bleiben fail-closed.
-- **Instrumentierungs-Profiler (`wails_instrumentation_profile`, Stand 2026-08-27).** Standardmäßig
-  aus. Auf `1` gesetzt zählt `shared.lua` pro Resource die Observationen je Native und gibt einmal
-  pro Minute `[wails_instrumentation] <resource> calls=… perCallMs=… estimatedMsPerMinute=… <native>=…`
-  in die Client-Konsole aus. Gezählt wird pro Aufruf, **gemessen nicht**: zwei Uhrenlesungen pro
-  Observation kosten mehr als das Gemessene, und `GetGameTimer` löst nur Millisekunden auf.
-  Stattdessen kalibriert das Fenster beim Schließen einmal über `throttleObservation` und
-  multipliziert die gemessenen Kosten pro Aufruf mit den tatsächlich gezählten Aufrufen. Die
-  Kalibrierung läuft gegen einen eigenen Native-Namen und ruft `ObserveInstalledAction` nie auf,
-  damit sie weder Live-Throttle-Records noch die Detection-Pfade berührt. Hintergrund: `DrawSprite`
-  und `RequestStreamedTextureDict` sind Per-Frame-Natives, und die Frage, was ihre Instrumentierung
-  wirklich kostet, gehört gemessen statt geschätzt — die `ui`-Kategorie öffnet das
-  Freigabefenster für `AntiLuaMenu`, `AntiInputBox` und `E1`–`E6`, ein Entfernen der Hooks wäre also
-  ein Tausch gegen Fehlbans.
 - Installierte Client-/Server-Instrumentierung ruft den eigenen schmalen
   `ObserveInstalledAction(nativeName, detail)`-Export auf und braucht dafür **keine zusätzliche
   Resource-ACE**. Der Aufrufer kann weder Aktionskategorie noch Dauer wählen: Wails leitet die

@@ -151,21 +151,6 @@ assert.ok(
   sharedLua.includes("local observedActions = lastObservation[nativeName]"),
   "the observation throttle must not build a string key per call",
 );
-// The profiler is a measurement aid, not a default cost: it must stay behind its convar, and its
-// calibration must never reach ObserveInstalledAction or the live throttle records.
-assert.match(sharedLua, /originalGetConvar\('wails_instrumentation_profile', '0'\) == '1'/);
-const calibration = sharedLua.slice(
-  sharedLua.indexOf("local function reportInstrumentationProfile("),
-  sharedLua.indexOf("local function observe(action"),
-);
-assert.doesNotMatch(calibration, /exports\.Wails:ObserveInstalledAction/);
-assert.match(calibration, /throttleObservation\('ui', '__wails_profile_calibration'/);
-assert.match(calibration, /lastObservation\['__wails_profile_calibration'\] = nil/);
-// Reset before calibrating, or the calibration re-enters the window it is closing.
-assert.match(
-  calibration,
-  /instrumentationProfile\.windowStartedAt = now[\s\S]*local startedAt = os\.clock\(\)/,
-);
 assert.doesNotMatch(
   sharedLua,
   /local observationKey = action \.\. '\\0' \.\. nativeName/,

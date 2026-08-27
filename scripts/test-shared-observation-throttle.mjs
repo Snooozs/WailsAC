@@ -18,10 +18,8 @@ import { readFileSync } from "node:fs";
 import { lua, lauxlib, lualib, to_luastring } from "fengari";
 
 const src = readFileSync("Wails/stuff/shared/shared.lua", "utf8");
-const throttle = src.slice(
-  src.indexOf("local function throttleObservation("),
-  src.indexOf("local function reportInstrumentationProfile("),
-);
+const body = src.slice(src.indexOf("local function observe("), src.indexOf("local function clientPed("));
+const throttle = body.slice(0, body.indexOf("    if isServer then\n        if action == 'entity' then"));
 
 const vector = `
 local isServer = ...
@@ -34,9 +32,7 @@ function GetGameTimer() return now end
 local function observationDetailKey(nativeName, detail) return originalTostring(detail) end
 local passed = 0
 ${throttle}
-local function observe(action, nativeName, target, detail)
-  if throttleObservation(action, nativeName, target, detail, now) then return end
-  passed = passed + 1
+    passed = passed + 1
 end
 local function step(ms) now = now + ms end
 -- same detail inside the window is suppressed
