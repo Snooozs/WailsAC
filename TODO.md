@@ -94,3 +94,14 @@
          „Already restarted once for version …" unten bleiben. Setzt voraus, dass im Panel überhaupt
          ein neueres `VersionBundle` registriert ist, siehe den Punkt weiter oben.
       4. **Clientloader** — die neunteilige Checkliste weiter oben, unverändert gültig.
+
+- [ ] **Status-Embed im Discord-Bot.** Ein Embed, das den Zustand der einzelnen Komponenten zeigt:
+      Website, API, Ban-Server, Drive-Speicher und was sonst noch dazugehört. Gehört zu
+      `discord-bot/`; `panel-client.js` ist bereits der read-only Weg zur Wails-API, also dort
+      andocken statt einen zweiten Client zu bauen. Offen und vor der Umsetzung zu klären: pro
+      Komponente die konkrete Quelle (eigener Health-Endpunkt vs. bestehende Panel-Route), ob das
+      Embed on demand per Slash-Command kommt oder eine feste Nachricht ist, die sich selbst
+      aktualisiert, und in welchem Intervall. Beim Drive-Speicher zusätzlich: `EVIDENCE_BACKEND=drive`
+      hat ein echtes Kontingent, der belegte Anteil und der Pending-Backlog
+      (`EVIDENCE_PENDING_MAX_BYTES`) sind die interessanten Werte. Keine Secrets, keine internen
+      Hostnamen und keine Speicherorte ins Embed — dieselbe Grenze wie bei den Ban-Embeds.
