@@ -79,14 +79,14 @@
          Test: Luraph-Build bauen, einladen, joinen. Erwartung: kein Ban, keine
          `event-callback-shape`-Meldung im Panel. **Das ist der wichtigste der vier Punkte** — bis
          dahin ist unbewiesen, dass obfuskierte Builds überhaupt wieder nutzbar sind.
-      2. **Instrumentierungs-Profiler auswerten.** `set wails_instrumentation_profile 1`, joinen,
-         eine Minute spielen, in der F8-Konsole die `[wails_instrumentation]`-Zeilen ablesen. Auf
-         `estimatedMsPerMinute` schauen, aufsummiert über alle Resources. Unter ~200 ms/Minute
-         (0,3 %) liegt die Ursache des Ruckelns woanders und die Hooks bleiben wie sie sind. Deutlich
-         darüber: dann über Hebel 2 (Uhr nicht pro Aufruf lesen) und 3 (`DrawSprite`-Hook streichen)
-         reden. **Achtung bei 3:** die `ui`-Kategorie öffnet das Freigabefenster für `AntiLuaMenu`,
-         `AntiInputBox` und `E1`–`E6` — Hooks streichen heißt Fehlbans gegen legitime HUDs riskieren.
-         Danach den Convar wieder auf `0`.
+      2. **Unobfuskierter Join, nach dem Revert der Performance-Arbeit.** Zurückgenommen sind der
+         Instrumentierungs-Profiler, der verschachtelte Throttle-Key und der Multistream-Speedup;
+         die Luraph-Kompatibilität bleibt drin. Erwartung: sauberer Join ohne
+         `AntiCheatTamper`. Kommt der Ban weiterhin, ist die Performance-Arbeit als Ursache
+         ausgeschlossen und der nächste Verdächtige ist `GetFrameTime` in
+         `PROTECTED_DYNAMIC_FUNCTION_NAMES` (aus `c9aad46`) — erwartete Reason dann
+         `dynamic-native-slot:GetFrameTime`. In jedem Fall die exakte Reason aus der
+         FXServer-Konsole festhalten, der Kick-Text des Spielers zeigt nur den `detectionType`.
       3. **Selbstheilung bei fehlgeschlagener Auth.** Eine ältere Resource-Version gegen das aktuelle
          Panel starten. Erwartung: statt gesperrtem Gate holt sie über die `update_only`-Session das
          signierte Bundle und startet den Server einmal neu. Zweiter Testfall: dieselbe Version
