@@ -54,50 +54,6 @@ function setLiveChannelConnected(licenseId: string, connected: boolean) {
   for (const listener of liveChannelListeners.get(licenseId) ?? []) listener();
 }
 
-/**
- * WebRTC answers and ICE candidates use this socket as an ephemeral return path. Starting a
- * stream before it is open can therefore lose the very first signaling messages and make the
- * operator click the player a second time. Wait for the existing authenticated subscription
- * instead of creating another socket or weakening any of its permission checks.
- */
-export function waitForLiveChannelConnected(
-  licenseId: string,
-  signal?: AbortSignal,
-  timeoutMs = 5_000
-): Promise<void> {
-  if (liveChannelStatus.get(licenseId) === true) return Promise.resolve();
-
-  return new Promise((resolve, reject) => {
-    let settled = false;
-    const listeners = liveChannelListeners.get(licenseId) ?? new Set<() => void>();
-
-    const finish = (error?: Error) => {
-      if (settled) return;
-      settled = true;
-      window.clearTimeout(timer);
-      signal?.removeEventListener("abort", onAbort);
-      listeners.delete(onStatusChange);
-      if (listeners.size === 0) liveChannelListeners.delete(licenseId);
-      if (error) reject(error);
-      else resolve();
-    };
-    const onStatusChange = () => {
-      if (liveChannelStatus.get(licenseId) === true) finish();
-    };
-    const onAbort = () => finish(new DOMException("Aborted", "AbortError"));
-    const timer = window.setTimeout(
-      () => finish(new Error("live_channel_connection_timeout")),
-      timeoutMs
-    );
-
-    listeners.add(onStatusChange);
-    liveChannelListeners.set(licenseId, listeners);
-    signal?.addEventListener("abort", onAbort, { once: true });
-    if (signal?.aborted) onAbort();
-    else onStatusChange();
-  });
-}
-
 export function useLiveChannelConnected(licenseId: string): boolean {
   const subscribe = useCallback((listener: () => void) => {
     const listeners = liveChannelListeners.get(licenseId) ?? new Set<() => void>();

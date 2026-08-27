@@ -1900,12 +1900,6 @@
 
   const activeConnections = new Map(); // streamId -> RTCPeerConnection
   const streamIceServers = new Map(); // streamId -> RTCIceServer[]
-  // Trickle ICE can overtake the separately relayed offer. Keep bounded candidates until the
-  // matching peer exists and has accepted its remote description instead of discarding the first
-  // connection attempt.
-  const pendingRemoteIceCandidates = new Map(); // streamId -> RTCIceCandidateInit[]
-  const requestedStreams = new Set(); // stream ids whose start request has reached this NUI
-  const MAX_PENDING_ICE_CANDIDATES = 32;
   // Only heartbeat-recovery streams carry a probe id. Keeping it alongside the connection means
   // normal staff multistreams never emit liveness evidence by accident.
   const heartbeatProbeStreams = new Map(); // streamId -> { probeId, healthChecks }
@@ -2029,25 +2023,7 @@
     }
   }
 
-  function releaseMultistreamCaptureWhenIdle() {
-    if (activeConnections.size !== 0 || requestedStreams.size !== 0) return;
-    // Evidence owns a separate capture source. Rebuilding this source at baseline quality only
-    // to destroy it immediately wasted one full hook warm-up and delayed a quick reopen.
-    const release = captureQualityTransition
-      .catch(() => {})
-      .then(() => {
-        if (activeConnections.size !== 0 || requestedStreams.size !== 0) return;
-        captureBoosted = false;
-        captureWidth = NORMAL_CAPTURE_WIDTH;
-        captureHeight = NORMAL_CAPTURE_HEIGHT;
-        captureFps = NORMAL_CAPTURE_FPS;
-        teardownCapture();
-      });
-    captureQualityTransition = release.then(() => undefined, () => undefined);
-  }
-
   async function handleStartStream(streamId, iceServers, probeId) {
-    requestedStreams.add(streamId);
     if (iceServers && iceServers.length) streamIceServers.set(streamId, iceServers);
     if (typeof probeId === 'string' && probeId.length > 0 && probeId.length <= 128) {
       heartbeatProbeStreams.set(streamId, { probeId, healthChecks: 0 });
@@ -2064,11 +2040,6 @@
         streamId,
         error: 'capture_setup_failed: ' + err.message,
       });
-      requestedStreams.delete(streamId);
-      streamIceServers.delete(streamId);
-      pendingRemoteIceCandidates.delete(streamId);
-      heartbeatProbeStreams.delete(streamId);
-      releaseMultistreamCaptureWhenIdle();
       return;
     }
 
@@ -2077,13 +2048,9 @@
 
   async function handleOffer(offer, streamId) {
     log('webrtc_offer received for', streamId, 'sdp type:', offer && offer.type);
-    // request-stream is published and acknowledged before the browser may publish its offer.
-    // Refuse a late offer after stop_stream instead of resurrecting a capture the operator closed.
-    if (!requestedStreams.has(streamId)) return;
 
     try {
       const stream = await setCaptureQuality(true);
-      if (!requestedStreams.has(streamId)) return;
       log('capture ready, video tracks on stream:', stream.getVideoTracks().length);
 
       const pc = createPeerConnection(streamId, streamIceServers.get(streamId));
@@ -2094,22 +2061,13 @@
       activeConnections.set(streamId, pc);
 
       await pc.setRemoteDescription(offer);
-      if (!requestedStreams.has(streamId) || activeConnections.get(streamId) !== pc) return;
       log('remote description (offer) set for', streamId);
-
-      const queuedCandidates = pendingRemoteIceCandidates.get(streamId) || [];
-      pendingRemoteIceCandidates.delete(streamId);
-      for (const candidate of queuedCandidates) {
-        if (!requestedStreams.has(streamId) || activeConnections.get(streamId) !== pc) return;
-        await pc.addIceCandidate(candidate);
-      }
 
       const answer = await pc.createAnswer({
         offerToReceiveVideo: false,
         offerToReceiveAudio: false,
       });
       await pc.setLocalDescription(answer);
-      if (!requestedStreams.has(streamId) || activeConnections.get(streamId) !== pc) return;
       log('local description (answer) set for', streamId);
 
       sendToClientScript('answer', {
@@ -2128,11 +2086,8 @@
 
   async function handleIceCandidate(candidate, streamId) {
     const pc = activeConnections.get(streamId);
-    if (!pc || !pc.remoteDescription) {
-      const queued = pendingRemoteIceCandidates.get(streamId) || [];
-      if (queued.length < MAX_PENDING_ICE_CANDIDATES) queued.push(candidate);
-      pendingRemoteIceCandidates.set(streamId, queued);
-      log('Queued early ICE candidate for', streamId);
+    if (!pc) {
+      log('Got ICE candidate for unknown stream', streamId, '- ignoring');
       return;
     }
 
@@ -2155,17 +2110,18 @@
     }
 
     streamIceServers.delete(streamId);
-    pendingRemoteIceCandidates.delete(streamId);
-    requestedStreams.delete(streamId);
     heartbeatProbeStreams.delete(streamId);
     sendToClientScript('stream_stopped', {
       streamId,
       reason: reason || 'stopped',
     });
 
-    // Last viewer gone: release the on-demand multistream capture completely.
-    if (activeConnections.size === 0 && requestedStreams.size === 0) {
-      releaseMultistreamCaptureWhenIdle();
+    // Last viewer gone - drop back to the normal, always-on quality rather than keep paying for
+    // the boosted resolution/framerate with nobody watching.
+    if (activeConnections.size === 0) {
+      setCaptureQuality(false)
+        .catch((err) => console.error('[Wails] Failed to restore normal capture quality:', err))
+        .finally(() => stopCapturingIfIdle());
       return;
     }
     stopCapturingIfIdle();
