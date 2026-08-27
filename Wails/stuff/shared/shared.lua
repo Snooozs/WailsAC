@@ -1061,49 +1061,27 @@ local function observe(action, nativeName, target, detail)
     if not wailsRuntimeExportsReady then return end
     local now = GetGameTimer()
     if action ~= 'entity' then
-        -- Nested tables rather than a concatenated key, because this runs on the caller's frame.
-        -- DrawSprite and RequestStreamedTextureDict are per-frame natives that a HUD calls dozens
-        -- of times per frame, and building "action\0native\0target" allocated a fresh string on
-        -- every one of them - including the overwhelming majority that the throttle then discards.
-        -- Lookups cost the same, the garbage does not.
-        --
-        -- Server-side observations are per player, so the throttle is keyed per player as well.
+        -- Server-side observations are per player, so the throttle has to be keyed per player too.
         -- Keyed by native alone, the common framework pattern of looping over GetPlayers() and
         -- calling the same native for each of them (teleport, protection, model) collapsed into a
         -- single observation: everyone after the first player got no authorised-action window and
-        -- could be banned for an action their own server performed. The interval is unchanged, so a
-        -- single player still triggers no more observations than before, and the table grows with
-        -- natives x player slots, bounded by maxClients.
-        local observedActions = lastObservation[nativeName]
-        if observedActions == nil then
-            observedActions = {}
-            lastObservation[nativeName] = observedActions
+        -- could be banned for an action their own server performed. The interval itself is
+        -- unchanged, so a single player can still trigger no more observations than before.
+        -- lastObservation therefore grows with natives x player slots, which is bounded by
+        -- maxClients and holds two small values per entry.
+        local observationKey = action .. '\0' .. nativeName
+        if isServer then
+            observationKey = observationKey .. '\0' .. originalTostring(tonumber(target) or target)
         end
-        local observedTargets = observedActions[action]
-        if observedTargets == nil then
-            observedTargets = {}
-            observedActions[action] = observedTargets
-        end
-        -- One shared slot on the client (a client only ever observes itself); the numeric server id
-        -- on the server, used directly as a table key so no string is built for it either.
-        local observationSlot = true
-        if isServer then observationSlot = tonumber(target) or target or true end
         local detailKey = observationDetailKey(nativeName, detail)
-        local previous = observedTargets[observationSlot]
+        local previous = lastObservation[observationKey]
         local minimumInterval = persistentObservationNatives[nativeName] == true and 1000 or 250
         if originalType(previous) == 'table' and previous.detail == detailKey
             and now >= previous.at and now - previous.at < minimumInterval
         then
             return
         end
-        if originalType(previous) == 'table' then
-            -- Reuse the record instead of replacing it: the pass-through path runs on the caller's
-            -- frame too.
-            previous.at = now
-            previous.detail = detailKey
-        else
-            observedTargets[observationSlot] = { at = now, detail = detailKey }
-        end
+        lastObservation[observationKey] = { at = now, detail = detailKey }
     end
     if isServer then
         if action == 'entity' then

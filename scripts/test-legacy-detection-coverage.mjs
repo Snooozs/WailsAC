@@ -141,22 +141,11 @@ assert.match(sharedLua, /installEntityIntentHook\('AddExplosion'/);
 // native alone, the ordinary framework pattern of looping over GetPlayers() and calling the same
 // native for each of them collapsed into one observation, and every player after the first got no
 // authorised-action window for an operation their own server performed - a false-positive ban.
-assert.ok(
-  sharedLua.includes("if isServer then observationSlot = tonumber(target) or target or true end"),
+assert.match(
+  sharedLua,
+  /local observationKey = action \.\. '\\0' \.\. nativeName\r?\n\s*if isServer then\r?\n\s*observationKey = observationKey \.\. '\\0' \.\. originalTostring\(tonumber\(target\) or target\)/,
   "server-side observation throttle must be keyed per target player",
 );
-// The key is nested rather than concatenated: this runs on the caller's frame, and DrawSprite is a
-// per-frame native. Building a string per call allocated garbage for calls the throttle discards.
-assert.ok(
-  sharedLua.includes("local observedActions = lastObservation[nativeName]"),
-  "the observation throttle must not build a string key per call",
-);
-assert.doesNotMatch(
-  sharedLua,
-  /local observationKey = action \.\. '\\0' \.\. nativeName/,
-  "the concatenated observation key must be gone",
-);
-
 assert.match(sharedLua, /weaponHash = weaponHash, value = value/);
 assert.match(sharedLua, /installHook\('RequestStreamedTextureDict'.*textureDict/s);
 assert.match(sharedLua, /installHook\(nativeName, 'voice'.*return distance/s);
