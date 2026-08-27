@@ -105,3 +105,32 @@
       hat ein echtes Kontingent, der belegte Anteil und der Pending-Backlog
       (`EVIDENCE_PENDING_MAX_BYTES`) sind die interessanten Werte. Keine Secrets, keine internen
       Hostnamen und keine Speicherorte ins Embed — dieselbe Grenze wie bei den Ban-Embeds.
+
+- [ ] **Server-Export für erlaubte Waffen eines Spielers (Notiz des Owners).** Eine Server-Resource
+      soll Wails sagen können, welche Waffen einem Spieler legitim gehören — Quelle ist der
+      Datenbank-/Inventarstand des Frameworks, gegen den Wails den tatsächlichen Zustand abgleicht.
+      Passt zu den bestehenden Server-only-Exports in `server.lua` (`BanPlayer`, `GrantPlayerAction`,
+      `IsPlayerBanned`, `GetTrustedPlayerState`); `GrantPlayerAction` ist auch das Vorbild für die
+      Absicherung: ACE-geschützt (`add_ace resource.<name> …`), niemals per Client-Request
+      anforderbar, ziel- und Connection-Epoch-gebunden. Vor der Umsetzung zu klären: ob die
+      vollständige Waffenliste eines Peds serverseitig über OneSync überhaupt lesbar ist —
+      `readTrustedPlayerState()` liest heute nur die *aktuell gezogene* Waffe plus Munition; ohne
+      vertrauenswürdige Gesamtliste gäbe es nichts zu vergleichen. Ausserdem: Lebensdauer des
+      Inventarstands (Push bei jeder Änderung vs. Abfrage bei Bedarf) und was bei fehlender
+      Deklaration passiert — Default muss fail-open sein, sonst bannt der erste Server ohne
+      Integration seine eigenen Spieler.
+
+- [ ] **NUI-Fokus ohne verantwortliche Resource (Notiz des Owners).** Ist NUI-Fokus aktiv, aber
+      keine instrumentierte Resource hat ihn gesetzt, spricht das für ein Menü, das nicht zum Server
+      gehört. Der Installer liefert dafür die Grundlage: `shared.lua` wrappt Natives in jeder
+      instrumentierten Resource und meldet sie über `ObserveInstalledAction`, was ein 3000ms-Fenster
+      öffnet. `SetNuiFocus` steht aktuell **nicht** in `Trusted.installedActionNativeCategories`
+      (`client.lua:7595`) — der Native müsste also erst in die `ui`-Kategorie aufgenommen und im
+      Installer gewrappt werden. Grösstes Risiko und vor jedem Scharfschalten zu klären: Resources
+      auf `IgnoredScripts`/`wails_ignore`, verschlüsselte `.fxap`-Resources und alles, was der
+      Installer nicht anfassen konnte, setzen Fokus ohne Meldung — jede davon wäre sonst ein
+      Fehlban. Braucht also nachweisbare Abdeckung und einen fail-open-Default, bis sie belegt ist.
+
+      Beide Punkte sind Detection-Logik im Sinne von Regel Nr. 2 (siehe AGENTS.md): ein Agent setzt
+      sie erst nach der ausdrücklichen Doppelbestätigung des Owners um, und neue Detections bleiben
+      bis zum kontrollierten Test deaktiviert.
