@@ -134,3 +134,54 @@
       Beide Punkte sind Detection-Logik im Sinne von Regel Nr. 2 (siehe AGENTS.md): ein Agent setzt
       sie erst nach der ausdrücklichen Doppelbestätigung des Owners um, und neue Detections bleiben
       bis zum kontrollierten Test deaktiviert.
+
+## Claudes Ideen
+
+Vorschläge, nicht beschlossen. Alles hier ist Detection-Logik im Sinne von Regel Nr. 2 (AGENTS.md):
+kein Agent setzt davon etwas ohne die ausdrückliche Doppelbestätigung des Owners um. Sortiert nach
+dem, wie viel vorhandene Infrastruktur schon trägt. Server beobachtet bereits `weaponDamageEvent`,
+`giveWeaponEvent`, `removeWeaponEvent`, `explosionEvent`, `ptFxEvent`, `clearPedTasksEvent` und
+`entityCreating` (`server.lua:13793` ff.); `shared.lua:1254` ff. setzt Intent-Hooks auf
+`CreateObject`, `CreateVehicle`, `CreatePed`, `ClonePed` und `AddExplosion`.
+
+- [ ] **Entity-Spawn ohne Verursacher.** Dieselbe Form wie die NUI-Fokus-Notiz, nur für Entities —
+      und die Zuordnung existiert bereits vollständig: `installEntityIntentHook` hinterlegt pro
+      Aufruf eine einmalig verbrauchbare, an Typ und Modell-Hash gebundene Absicht, `entityCreating`
+      verbraucht genau die passende. Offen ist nur, „Entity entstanden, kein Intent vorhanden, Owner
+      ist ein Spieler" als eigenes Signal zu behandeln statt bloß als Bedingung der vorhandenen
+      Sanitizer. Analog für `explosionEvent` gegen den `AddExplosion`-Hook. Wahrscheinlich die
+      billigste echte Detection, die noch offen ist. Gleiche Fehlban-Grenze wie beim NUI-Punkt:
+      nicht instrumentierte, ignorierte und `.fxap`-Resources spawnen ohne Intent.
+
+- [ ] **Schaden über der Waffen-Obergrenze via `weaponDamageEvent`.** Das Event trägt Waffen-Hash
+      und Schaden und ist serverseitig repliziert, also unabhängig von jeder Client-Aussage — ein
+      Mod-Menü kann es nicht fälschen. Braucht eine Basisschaden-Tabelle pro Hash plus Toleranz für
+      legitime `SetWeaponDamageModifier`-Aufrufe; der Native steht bereits in
+      `PROTECTED_DYNAMIC_FUNCTION_NAMES`, die Modifikation ist also beobachtbar statt geraten.
+      Deckt One-Shot-Kill-Menüs ab.
+
+- [ ] **`giveWeaponEvent` ohne Server-Ursache.** Ereignisgesteuerte Variante der Waffen-Export-Notiz
+      weiter oben: statt periodisch eine Waffenliste abzugleichen (wofür serverseitig womöglich gar
+      keine vertrauenswürdige Gesamtliste existiert — genau die offene Frage dort), auf das
+      replizierte Event im Moment des Erscheinens reagieren. Kein instrumentiertes
+      `GiveWeaponToPed` im Fenster und kein Eintrag im Framework-Inventar → Fund. Umgeht damit das
+      ungelöste Problem der Notiz und braucht denselben ACE-geschützten Inventar-Export als Quelle.
+
+- [ ] **Ownership-Churn.** `NetworkGetEntityOwner` ist gepinnt und serverseitig lesbar, Positionen
+      kommen aus `readTrustedPlayerState()`. Ein Spieler, der in kurzer Folge Besitz an Entities
+      übernimmt, denen er sich nie genähert hat, macht genau das, was Entity-Delete- und
+      Fahrzeugkontroll-Menüs tun. Rein serverautoritativ, kein Client im Pfad. Zu klären: die
+      Schwelle gegen legitime Ownership-Migration bei Fahrzeugkolonnen und dichten Szenen.
+
+- [ ] **Divergenz zwischen Client-Telemetrie und OneSync.** Beide Quellen liegen bereits nebeneinander
+      vor: die client-gemeldete Display-Telemetrie in `readPlayerState()` und die vertrauenswürdige
+      in `readTrustedPlayerState()`. AGENTS.md verbietet zurecht, die erste in Detections einfließen
+      zu lassen. Die *anhaltende Abweichung* beider ist aber keine Gameplay-Aussage, sondern Beleg
+      dafür, dass der Client über sich selbst lügt — gehört damit zum Tamper-Pfad, nicht zu den
+      Gameplay-Typen. Braucht großzügige Toleranz und Mindestdauer, weil normaler Desync existiert.
+
+- Bewusst **nicht** vorgeschlagen: alles rein Visuelle. ESP, Chams und Aimbot-Overlays hinterlassen
+  keinen replizierten Zustand — dieselbe strukturelle Grenze, die AGENTS.md schon für
+  `GetGameplayCamRot` festhält. Aimbot ließe sich statistisch über Trefferquoten aus
+  `weaponDamageEvent` annähern, aber das gehört als Report ins Panel und nie in eine Ban-Pipeline:
+  gute Spieler sehen in solchen Kurven aus wie Cheater.
