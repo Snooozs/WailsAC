@@ -4281,6 +4281,9 @@ local function logInitialConnectFailure(failure)
         logWarn(('The previous session of this server is still closing on the license server; reconnecting in up to %.0f seconds.'):format(
             retryAfterMs / 1000
         ))
+    elseif errorCode == 'auth_request_timeout' or errorCode == 'auth_network_error' then
+        -- Not an outage: the request never got an answer over this server's own connection.
+        logWarn('No answer from the license server yet - the request did not get through from this server. Retrying in the background.')
     elseif errorCode == 'session_rejected' then
         logWarn('The license server rejected this session handshake. A fresh attempt follows automatically.')
     elseif errorCode == 'protocol_upgrade_required'
@@ -6094,6 +6097,9 @@ CreateThread(function()
 
     Wails:drawLogo()
     Wait(500)
+    local BOOT_TRANSPORT_GRACE_MS = 30000
+    local bootTransportGraceUntil = nil
+    local transportOutageAnnounced = false
     local connected, connectFailure = connect()
     if not connected then
         -- Distinguish a real outage from a refusal the license server explained. Saying
@@ -6104,6 +6110,13 @@ CreateThread(function()
             or ''
         if failureCode == 'previous_session_active' then
             lockProtectionGate('previous session of this server is still closing; reconnecting')
+        elseif failureCode == 'auth_request_timeout' or failureCode == 'auth_network_error' then
+            -- The gate still closes - fail-closed is not negotiable. Only the wording is held
+            -- back: a single request lost on the way out recovers on the retry seconds later, and
+            -- announcing a dead license server for that sends the operator after a fault that is
+            -- not there. If it is still failing when the grace expires, the loop below says so.
+            bootTransportGraceUntil = GetGameTimer() + BOOT_TRANSPORT_GRACE_MS
+            lockProtectionGate('waiting for the first license server response; retrying')
         elseif failureCode ~= '' then
             lockProtectionGate('license server refused the connection (' .. failureCode .. ')')
         else
@@ -6159,12 +6172,23 @@ CreateThread(function()
             local recovered = heartbeat()
             now = GetGameTimer()
             if recovered then
+                bootTransportGraceUntil = nil
+                transportOutageAnnounced = false
                 recoveryBackoffMs =
                     WailsSessionSecurityPrivate.reconnectInitialBackoffMs
                 nextRecoveryAt = now
                 nextHeartbeatAt =
                     now + WailsSessionSecurityPrivate.heartbeatIntervalMs
             else
+                if bootTransportGraceUntil
+                    and not transportOutageAnnounced
+                    and WailsSessionSecurityPrivate.timerReached(now, bootTransportGraceUntil)
+                then
+                    transportOutageAnnounced = true
+                    logWarn(('Still no answer from the license server after %d seconds - check the outbound network connection of this server.'):format(
+                        math.floor(BOOT_TRANSPORT_GRACE_MS / 1000)
+                    ))
+                end
                 local jitterMax = math.floor(recoveryBackoffMs / 4)
                 local requestedDelayMs =
                     WailsSessionSecurityPrivate.requestedReconnectDelayMs

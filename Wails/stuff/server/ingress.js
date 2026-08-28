@@ -1281,6 +1281,19 @@ function codedAuthError(code, message, metadata = {}) {
     return error;
 }
 
+// A dropped, stalled or reset auth request is a fault on the path to the license server - most
+// often this server's own outbound connection - not the license server being down. Without an
+// errorCode it lands in server.lua's generic branch and is reported as "license server is
+// unavailable", which sends the operator hunting a fault on the wrong machine.
+function transportAuthError(error) {
+    if (error && typeof error.errorCode === 'string') return error;
+    const cause = error && typeof error.code === 'string' && error.code ? error.code : '';
+    return codedAuthError(
+        'auth_network_error',
+        'auth request failed: ' + (cause || (error && error.message) || 'network error')
+    );
+}
+
 function postAuthJson(pathname, bodyValue) {
     const body = JSON.stringify(bodyValue);
     return new Promise((resolve, reject) => {
@@ -1368,10 +1381,12 @@ function postAuthJson(pathname, bodyValue) {
         );
         req.on('error', (err) => {
             log('auth: request error', err);
-            rejectOnce(err);
+            rejectOnce(transportAuthError(err));
         });
         req.setTimeout(AUTH_REQUEST_TIMEOUT_MS, () => {
-            req.destroy(new Error('auth_request_timeout'));
+            // Carries its own code so the timeout is reported as what it is. destroy() surfaces it
+            // through the error handler above, which passes a coded error straight through.
+            req.destroy(codedAuthError('auth_request_timeout', 'auth request timed out'));
         });
         req.write(body);
         req.end();
