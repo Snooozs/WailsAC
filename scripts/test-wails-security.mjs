@@ -7099,7 +7099,18 @@ const serverMovementMirror = blockBetween(
   "if sampleMovement and (enabled('Teleport') or enabled('SpeedHack') or enabled('NoClip')) then",
   "local function foreignPlayerPed(sender, networkId)",
 );
-assert.match(serverMovementMirror, /local teleportCandidate = enabled\('Teleport'\) and distance > 50/);
+assert.match(
+  serverMovementMirror,
+  /local replicatedSpeed = math\.max\([\s\S]*previous\.speed[\s\S]*current\.speed[\s\S]*\)/,
+  "the teleport envelope must be built from replicated OneSync speed only",
+);
+assert.match(serverMovementMirror, /math\.min\(replicatedSpeed, 90\.0\) \* math\.min\(elapsed, 2\.0\) \+ 25\.0/);
+assert.match(serverMovementMirror, /local teleportAllowedDistance = math\.max\(\s*50\.0,/);
+assert.match(
+  serverMovementMirror,
+  /local teleportCandidate = enabled\('Teleport'\)\s*and distance > teleportAllowedDistance/,
+  "free fall keeps status ON_FOOT, so the teleport rule needs a velocity/time envelope",
+);
 assert.match(serverMovementMirror, /local movementCandidate = teleportCandidate or speedCandidate[\s\S]*local granted = movementCandidate[\s\S]*hasActionGrant\(src, 'movement'\)/);
 assert.match(serverMovementMirror, /current\.noClipOnFootStableSince =[\s\S]*noClipStableOnFoot =[\s\S]*>= 3000/);
 assert.match(serverMovementMirror, /verticalNoClipCandidate = enabled\('NoClip'\) and noClipStableOnFoot/);
@@ -7122,6 +7133,54 @@ assert.doesNotMatch(
   /serverMovementStrikes\[src\]\.teleport = nil/,
   "clean samples must not erase the first Teleport strike before its 8s window expires",
 );
+// The bounded client movement witness may suppress one Teleport adjudication, and nothing else.
+assert.match(
+  serverMovementMirror,
+  /if not WailsSessionSecurityPrivate\.consumeClientMovementWitness\(src\) then\s*local confirmed = strikeState\(serverMovementStrikes, src, 'teleport', 2, 8000\)/,
+  "the client movement witness may only gate the Teleport strike, never the ban call directly",
+);
+const movementWitnessLanes = serverMovementMirror.match(/consumeClientMovementWitness/g) ?? [];
+assert.equal(
+  movementWitnessLanes.length,
+  1,
+  "SpeedHack and NoClip must keep the server-issued grant as their only movement authority",
+);
+assert.doesNotMatch(
+  blockBetween(serverMovementMirror, "if not granted and speedCandidate then", "current.sampledAt = now"),
+  /consumeClientMovementWitness/,
+);
+const clientMovementWitnessRecorder = blockBetween(
+  server,
+  "function WailsSessionSecurityPrivate.recordClientMovementWitness(target, originResource)",
+  "function WailsSessionSecurityPrivate.isAlwaysOnClientReport(detectionType)",
+);
+assert.match(clientMovementWitnessRecorder, /if epoch == nil then return false end/);
+assert.match(clientMovementWitnessRecorder, /state\.connectionEpoch ~= epoch/);
+assert.match(clientMovementWitnessRecorder, /clientMovementWitnessWindowMs/);
+assert.doesNotMatch(
+  clientMovementWitnessRecorder,
+  /grantPlayerAction\(|recordInstalledPersistentState\(|recordInstalledEntityIntent\(|pushActionGrant\(|clientReportActionWindows/,
+  "a client observation must never widen anything beyond the single Teleport suppression credit",
+);
+assert.match(clientMovementWitnessRecorder, /function WailsSessionSecurityPrivate\.consumeClientMovementWitness\(target\)/);
+assert.match(
+  clientMovementWitnessRecorder,
+  /state\.spent >= WailsSessionSecurityPrivate\.clientMovementWitnessBudget[\s\S]*return false/,
+  "the witness budget must fail closed once exhausted",
+);
+assert.match(
+  clientMovementWitnessRecorder,
+  /state\.spent = state\.spent \+ 1\s*state\.expiresAt = nil\s*return true/,
+  "a consumed witness must be single-use and count against the budget",
+);
+assert.match(
+  clientMovementWitnessRecorder,
+  /isInstalledIntegrationResource\(state\.resource\)[\s\S]*state\.expiresAt = nil\s*return false/,
+);
+assert.match(server, /clientMovementWitnessTtlMs = 5000/);
+assert.match(server, /clientMovementWitnessBudget = 4/);
+assert.match(server, /clientMovementWitnessWindowMs = 60000/);
+assert.match(server, /WailsSessionSecurityPrivate\.clientMovementWitnesses\[src\] = nil/);
 const trustedPlayerStateReader = blockBetween(
   server,
   "local function readTrustedPlayerState(playerId)",
@@ -8908,6 +8967,17 @@ const publicInstalledObservation = blockBetween(
 );
 assert.match(publicInstalledObservation, /bounded telemetry/);
 assert.doesNotMatch(publicInstalledObservation, /grantPlayerAction\(|recordInstalledPersistentState\(|recordInstalledEntityIntent\(/);
+// The one thing a client observation may do is record the bounded movement witness, and only for
+// the movement category. It still creates no grant, intent or persistent state.
+assert.match(
+  publicInstalledObservation,
+  /if action == 'movement' then\s*WailsSessionSecurityPrivate\.recordClientMovementWitness\(src, originResource\)\s*end/,
+);
+assert.match(
+  publicInstalledObservation,
+  /matchesCurrentPublicSession\([\s\S]*allowRequest\(src, 'installed'\)[\s\S]*isInstalledIntegrationResource\(originResource\)[\s\S]*recordClientMovementWitness/,
+  "the witness must sit behind the full source/session/resource validation chain",
+);
 assert.match(server, /clientReportActionWindows = \{\}/);
 assert.match(server, /clientReportActionCategories = \{[\s\S]*?AntiFreeCam = \{ camera = true \}/);
 assert.match(server, /AntiLuaMenu = \{ ui = true \}/);

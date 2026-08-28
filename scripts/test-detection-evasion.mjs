@@ -49,6 +49,8 @@ assert.match(server, /local descending = dz < -1\.5/);
 assert.match(server, /local fallVelocityObserved = descending/);
 assert.match(server, /local descentVelocityInconclusive = descending and not fallVelocityObserved/);
 assert.match(server, /current\.speed < 1\.5 and dz > 1\.5/);
+assert.match(server, /math\.min\(replicatedSpeed, 90\.0\) \* math\.min\(elapsed, 2\.0\) \+ 25\.0/);
+assert.match(server, /distance > teleportAllowedDistance/);
 
 function movementFindings(sample) {
   if (sample.granted || sample.status !== "ON_FOOT" || sample.health <= 0 || !sample.sameGeneration) {
@@ -56,7 +58,12 @@ function movementFindings(sample) {
   }
   const movementRate = sample.distance / Math.max(0.001, sample.elapsedSeconds);
   const findings = [];
-  if (sample.distance > 50) findings.push("teleport");
+  const replicatedSpeed = Math.max(Math.abs(sample.previousSpeed), Math.abs(sample.speed));
+  const teleportAllowedDistance = Math.max(
+    50,
+    Math.min(replicatedSpeed, 90) * Math.min(sample.elapsedSeconds, 2) + 25,
+  );
+  if (sample.distance > teleportAllowedDistance) findings.push("teleport");
   if (sample.speed > 15 && movementRate > 12) findings.push("speed");
   const noClipEligible = sample.vehicleStateKnown === true && sample.stableOnFootMs >= 3000;
   if (noClipEligible && movementRate > 8 && sample.speed < 1.5 && sample.dz > 1.5) {
@@ -89,7 +96,33 @@ const base = {
   status: "ON_FOOT",
   previousVerticalVelocity: 0,
   verticalVelocity: 0,
+  previousSpeed: 0,
 };
+// Free fall keeps status ON_FOOT and covers roughly one sample-second of terminal velocity. The
+// fixed 50m rule classified that as a teleport; the replicated-velocity envelope must not.
+const freeFallSample = {
+  ...base,
+  distance: 55,
+  dz: -55,
+  speed: 55,
+  previousSpeed: 52,
+  verticalVelocity: -55,
+  previousVerticalVelocity: -52,
+};
+assert.equal(
+  movementFindings(freeFallSample).includes("teleport"),
+  false,
+  "a parachute/free-fall descent must not register as a teleport candidate",
+);
+// NOT pinned as desired behaviour: the server SpeedHack lane still has no falling exception, so the
+// same descent remains a speed candidate. The client detector does exempt falling (maxSpeed 60.0),
+// the OneSync lane does not. Tracked separately; fixing it is a SpeedHack change, not a Teleport one.
+assert.equal(movementFindings(freeFallSample).includes("speed"), true);
+// A spoofed replicated speed cannot stretch the envelope without entering the SpeedHack lane.
+assert.deepEqual(
+  movementFindings({ ...base, distance: 100, dz: 0, speed: 90, previousSpeed: 90 }),
+  ["speed"],
+);
 assert.deepEqual(movementFindings({ ...base, distance: 13, dz: 0, speed: 0.2 }), ["noclip-horizontal"]);
 assert.deepEqual(movementFindings({ ...base, distance: 13, dz: 2, speed: 0.2 }), ["noclip"]);
 assert.deepEqual(

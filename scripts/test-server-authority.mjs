@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { lua, lauxlib, lualib, to_luastring } from "fengari";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const server = fs.readFileSync(path.join(root, "Wails", "stuff", "server", "server.lua"), "utf8");
@@ -125,6 +126,60 @@ assert.equal(consumeRpcIntent(rpcIntents, "esx:triggerServerCallback", "inventor
 assert.equal(consumeRpcIntent(rpcIntents, "esx:triggerServerCallback", "inventory:get", true), true);
 assert.equal(consumeRpcIntent(rpcIntents, "esx:triggerServerCallback", "inventory:get", true), false,
   "a framework callback intent must be one-shot");
+
+// The bounded client movement witness runs against its real source in a Lua VM: a client-side
+// observation may buy at most one Teleport suppression, and only inside its TTL, budget,
+// connection epoch and live installer marker.
+const witnessSource = server.slice(
+  server.indexOf("function WailsSessionSecurityPrivate.recordClientMovementWitness(target, originResource)"),
+  server.indexOf("function WailsSessionSecurityPrivate.isAlwaysOnClientReport(detectionType)"),
+);
+assert.ok(witnessSource.includes("consumeClientMovementWitness"));
+const witnessVm = lauxlib.luaL_newstate();
+lualib.luaL_openlibs(witnessVm);
+const witnessVector = `
+  local now = 0
+  function GetGameTimer() return now end
+  WailsSessionSecurityPrivate = {
+    clientMovementWitnesses = {}, clientMovementWitnessTtlMs = 5000,
+    clientMovementWitnessBudget = 4, clientMovementWitnessWindowMs = 60000,
+    connectionEpochs = { [1] = 7 }, timerModulus = 4294967296,
+    timerElapsed = function(a, b) return (a - b) % 4294967296 end,
+    timerReached = function(a, b) return (a - b) % 4294967296 < 2147483648 end,
+    isInstalledIntegrationResource = function(name) return name == 'esx' end,
+  }
+${witnessSource}
+  local P = WailsSessionSecurityPrivate
+  assert(P.recordClientMovementWitness(1, 'esx') == true)
+  assert(P.consumeClientMovementWitness(1) == true, 'fresh witness consumable')
+  assert(P.consumeClientMovementWitness(1) == false, 'witness must be single use')
+  P.recordClientMovementWitness(1, 'esx')
+  now = now + 5001
+  assert(P.consumeClientMovementWitness(1) == false, 'witness must expire with its ttl')
+  now = now + 1
+  for index = 2, 4 do
+    P.recordClientMovementWitness(1, 'esx')
+    assert(P.consumeClientMovementWitness(1) == true, 'witness ' .. index .. ' is inside the budget')
+  end
+  P.recordClientMovementWitness(1, 'esx')
+  assert(P.consumeClientMovementWitness(1) == false, 'an exhausted budget must fail closed')
+  now = now + 60001
+  P.recordClientMovementWitness(1, 'esx')
+  assert(P.consumeClientMovementWitness(1) == true, 'the budget window must roll over')
+  P.recordClientMovementWitness(1, 'evil')
+  assert(P.consumeClientMovementWitness(1) == false, 'a non-installed resource must fail closed')
+  P.recordClientMovementWitness(1, 'esx')
+  P.connectionEpochs[1] = 8
+  assert(P.consumeClientMovementWitness(1) == false, 'a reconnect must invalidate the witness')
+  assert(P.recordClientMovementWitness(2, 'esx') == false, 'an unknown player must be rejected')
+  assert(P.consumeClientMovementWitness(2) == false)
+`;
+assert.equal(lauxlib.luaL_loadstring(witnessVm, to_luastring(witnessVector)), 0);
+assert.equal(
+  lua.lua_pcall(witnessVm, 0, 0, 0),
+  0,
+  `client movement witness vector failed: ${lua.lua_tojsstring(witnessVm, -1)}`,
+);
 
 assert.match(ingressHandlers, /serverMatch \|\| clientMatchCount >= 2/);
 assert.match(ingressHandlers, /banIdentifierAlias\.upsert/);

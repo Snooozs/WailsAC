@@ -885,6 +885,29 @@ deployed/getestet.
   begrenzt sie zusätzlich auf den eigenen Ped/Player bzw. dessen aktuelles Fahrzeug. Relevante
   aktuelle und Legacy-Detections (einschließlich beider NoClip-Pfade) respektieren dieses kurze
   Fenster. Der separat manuell nutzbare `GrantPlayerAction`-Export bleibt ACE-geschützt.
+- **Client-Beobachtungen erzeugen weiterhin keinen Action-Grant — mit genau einer Ausnahme
+  (2026-08-28, von Claude, vom Owner freigegeben).** Nur eine serverseitige `ObserveInstalledAction`
+  erzeugt einen Grant; der Client-Pfad (`wails:installedActionObservation`) bleibt Telemetrie und
+  darf nach wie vor weder `grantPlayerAction`, `recordInstalledPersistentState` noch
+  `recordInstalledEntityIntent` aufrufen. Für die Kategorie `movement` hinterlegt er zusätzlich
+  einen **Client-Movement-Witness**: einmalig verbrauchbar, 5s TTL, maximal 4 pro 60s pro Spieler,
+  an Connection-Epoch und lebenden Installer-Marker gebunden. Verbrauchen darf ihn ausschließlich
+  die serverseitige OneSync-**Teleport**-Lane; SpeedHack und NoClip behalten den Server-Grant als
+  einzige Autorität, und ein verbrauchter Witness löscht keinen bereits gesetzten Strike (Zwei-Hop
+  bleibt erkennbar). Grund: client-seitige Framework-Teleports (Spawn, Job-Marker, Interior) haben
+  serverseitig keinen beobachtbaren Native-Call und erzeugten deshalb reihenweise Fehlbans.
+  Bewusst akzeptierter Restwert: wer Code in einer instrumentierten Resource ausführt, kann einen
+  Witness fälschen und damit **niedrigfrequent** teleportieren; dieselbe Bewegung läuft weiterhin
+  durch die unveränderten SpeedHack-/NoClip-Lanes. Das lockert bewusst einen Teil des am 2026-08-14
+  geschlossenen Client-Observation-Bypasses — nicht ohne Rückfrage weiter aufweichen (Budget
+  erhöhen, TTL verlängern, weitere Kategorien oder Lanes anschließen).
+- **Die OneSync-Teleport-Lane urteilt über eine Geschwindigkeits-/Zeit-Hülle statt über eine feste
+  Distanz.** Ein fallender Ped behält Status `ON_FOOT` und legt pro Sekunden-Sample 50–60 m zurück;
+  die alte `distance > 50`-Regel stufte damit jeden Fallschirmsprung als Teleport ein. Die Hülle
+  wird ausschließlich aus replizierter OneSync-Geschwindigkeit gebildet (auf 90 m/s und 2 s
+  gedeckelt, Untergrenze 50 m), nie aus Client-Telemetrie. Die SpeedHack-Lane hat weiterhin **keine**
+  Fall-Ausnahme, obwohl der Client-Detektor eine hat — offener Fehlban, siehe
+  `scripts/test-detection-evasion.mjs`.
 - Der Anti-Backdoor-Wrapper gibt `mysql_connection_string` nicht pauschal fuer Framework-Namen
   frei. Der Installer inventarisiert stattdessen bytegenau bekannte, eingebettete oxmysql-Builds.
   Zur Bootstrap-Zeit verifiziert der isolierte Node-Layer denselben SHA-256 erneut, verlangt den

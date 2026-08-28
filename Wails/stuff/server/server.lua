@@ -183,6 +183,24 @@ local WailsSessionSecurityPrivate = {
     clientReportActionWindows = {},
     installedActionDurationMs = 3000,
     clientReportDeliveryGraceMs = 5000,
+    -- Client-observed movement witnesses. A client-side `SetEntityCoords` inside an installed
+    -- resource cannot produce an action grant: the observation crosses a player-controlled VM, so a
+    -- fully controlled process can emit it without the wrapped native ever running. Ignoring it
+    -- outright was worse in practice - every client-side framework teleport (spawn, job marker,
+    -- interior entry) reached the OneSync sampler ungranted, and two inside the eight second strike
+    -- window produced a false Teleport ban. This witness is therefore deliberately weaker than a
+    -- grant and structurally bounded so it cannot become a general teleport bypass:
+    --   * it suppresses the server OneSync Teleport lane only - never SpeedHack, never NoClip,
+    --     never a self-protection path, and never a client report lane,
+    --   * every witness is single-use and expires after clientMovementWitnessTtlMs,
+    --   * a per-player budget caps how many may be spent in a rolling window, so a cheater forging
+    --     one before each hop exhausts it and is adjudicated normally again.
+    -- Residual exposure is a low-rate teleport under a forged witness. That same displacement still
+    -- crosses the untouched SpeedHack/NoClip lanes, which judge replicated velocity instead.
+    clientMovementWitnesses = {},
+    clientMovementWitnessTtlMs = 5000,
+    clientMovementWitnessBudget = 4,
+    clientMovementWitnessWindowMs = 60000,
     alwaysOnClientReportTypes = {
         AntiVanity = true,
         AntiTriggerClientEvent = true,
@@ -1094,6 +1112,66 @@ function WailsSessionSecurityPrivate.hasClientReportActionWindow(target, detecti
         end
     end
     return false
+end
+-- Record one client-observed movement witness. Every caller-supplied value has already been bound
+-- to the unforgeable `source` plus the live token/transport/connection identity before this point;
+-- the resource name was verified against the live installer marker. The only thing this adds is a
+-- bounded, single-use suppression credit for the server's own Teleport lane. It intentionally does
+-- not touch actionGrants, clientReportActionWindows, persistent states or entity intents, so it can
+-- never widen any other detection, and it is never pushed back to the client.
+function WailsSessionSecurityPrivate.recordClientMovementWitness(target, originResource)
+    local epoch = WailsSessionSecurityPrivate.connectionEpochs[target]
+    if epoch == nil then return false end
+    local now = GetGameTimer()
+    local state = WailsSessionSecurityPrivate.clientMovementWitnesses[target]
+    if type(state) ~= 'table' or state.connectionEpoch ~= epoch
+        or WailsSessionSecurityPrivate.timerElapsed(now, state.windowStartedAt)
+            >= WailsSessionSecurityPrivate.clientMovementWitnessWindowMs
+    then
+        state = { connectionEpoch = epoch, windowStartedAt = now, spent = 0 }
+        WailsSessionSecurityPrivate.clientMovementWitnesses[target] = state
+    end
+    -- A witness that is already pending is refreshed rather than stacked: the budget must count
+    -- suppressed adjudications, not how often the wrapper announced itself.
+    state.expiresAt = (now + WailsSessionSecurityPrivate.clientMovementWitnessTtlMs)
+        % WailsSessionSecurityPrivate.timerModulus
+    state.resource = type(originResource) == 'string' and originResource:sub(1, 128) or nil
+    return true
+end
+-- Single-use. Consuming outside the TTL, across a reconnect, past the budget, or after the
+-- observing resource stopped being an installed integration resource all fail closed.
+function WailsSessionSecurityPrivate.consumeClientMovementWitness(target)
+    local state = WailsSessionSecurityPrivate.clientMovementWitnesses[target]
+    if type(state) ~= 'table'
+        or state.connectionEpoch ~= WailsSessionSecurityPrivate.connectionEpochs[target]
+        or type(state.expiresAt) ~= 'number'
+    then
+        return false
+    end
+    local now = GetGameTimer()
+    if WailsSessionSecurityPrivate.timerReached(now, state.expiresAt) then
+        state.expiresAt = nil
+        return false
+    end
+    if type(state.resource) == 'string'
+        and not WailsSessionSecurityPrivate.isInstalledIntegrationResource(state.resource)
+    then
+        state.expiresAt = nil
+        return false
+    end
+    if WailsSessionSecurityPrivate.timerElapsed(now, state.windowStartedAt)
+        >= WailsSessionSecurityPrivate.clientMovementWitnessWindowMs
+    then
+        state.windowStartedAt = now
+        state.spent = 0
+    end
+    if state.spent >= WailsSessionSecurityPrivate.clientMovementWitnessBudget then
+        state.expiresAt = nil
+        return false
+    end
+    state.spent = state.spent + 1
+    state.expiresAt = nil
+    return true
 end
 function WailsSessionSecurityPrivate.isAlwaysOnClientReport(detectionType)
     return type(detectionType) == 'string'
@@ -7641,6 +7719,7 @@ AddEventHandler('playerDropped', function()
     WailsSessionSecurityPrivate.connectionEpochs[src] = nil
     WailsSessionSecurityPrivate.actionGrants[src] = nil
     WailsSessionSecurityPrivate.clientReportActionWindows[src] = nil
+    WailsSessionSecurityPrivate.clientMovementWitnesses[src] = nil
     WailsSessionSecurityPrivate.installedPersistentStates[src] = nil
     WailsSessionSecurityPrivate.deadPlayersByAttacker[src] = nil
     for attacker, victims in pairs(WailsSessionSecurityPrivate.deadPlayersByAttacker) do
@@ -9956,6 +10035,14 @@ AddEventHandler('wails:installedActionObservation', function(
     -- persistent exception or entity intent. Authoritative integrations use the server-side
     -- ObserveInstalledAction/GrantPlayerAction exports, whose invoking resource is derived inside
     -- the server VM.
+    --
+    -- The single exception is the movement category, and it is not a grant: it records a bounded,
+    -- single-use, budgeted witness that only the server's own OneSync Teleport lane may consume.
+    -- Client-side framework teleports have no server-side native call to observe, so without this
+    -- the sampler adjudicated every one of them as an ungranted displacement.
+    if action == 'movement' then
+        WailsSessionSecurityPrivate.recordClientMovementWitness(src, originResource)
+    end
 end)
 
 -- Managed client resources must announce the exact outbound event immediately before Cfx queues
@@ -13638,6 +13725,7 @@ LPH_NO_VIRTUALIZE(function()
         trustedMovement[src] = nil
         serverMovementStrikes[src] = nil
         soundDedup[src] = nil
+        WailsSessionSecurityPrivate.clientMovementWitnesses[src] = nil
     end
 
     local function strikeState(storage, src, key, threshold, windowMs)
@@ -13759,7 +13847,27 @@ LPH_NO_VIRTUALIZE(function()
                                 local dz = current.position.z - previous.position.z
                                 local distance = math.sqrt(dx * dx + dy * dy + dz * dz)
                                 local movementRate = distance / elapsed
-                                local teleportCandidate = enabled('Teleport') and distance > 50
+                                -- A fixed 50m threshold had no time or physics component at all,
+                                -- so ordinary free fall qualified: a falling ped keeps status
+                                -- ON_FOOT and covers 50-60m per one second sample, which reached
+                                -- the two-strike threshold without any teleport. Judge the
+                                -- displacement against what the replicated velocity could actually
+                                -- have produced instead. Both speeds come from OneSync, never from
+                                -- client telemetry. The clamp bounds how far a spoofed replicated
+                                -- speed can stretch its own envelope, and a speed high enough to
+                                -- matter there is itself adjudicated by the SpeedHack lane below.
+                                local replicatedSpeed = math.max(
+                                    type(previous.speed) == 'number'
+                                        and math.abs(previous.speed) or 0.0,
+                                    type(current.speed) == 'number'
+                                        and math.abs(current.speed) or 0.0
+                                )
+                                local teleportAllowedDistance = math.max(
+                                    50.0,
+                                    math.min(replicatedSpeed, 90.0) * math.min(elapsed, 2.0) + 25.0
+                                )
+                                local teleportCandidate = enabled('Teleport')
+                                    and distance > teleportAllowedDistance
                                 local speedCandidate = enabled('SpeedHack') and type(current.speed) == 'number'
                                     and current.speed > 15 and movementRate > 12
                                 local descending = dz < -1.5
@@ -13786,9 +13894,18 @@ LPH_NO_VIRTUALIZE(function()
                                 if granted then
                                     serverMovementStrikes[src] = nil
                                 elseif teleportCandidate then
-                                    local confirmed = strikeState(serverMovementStrikes, src, 'teleport', 2, 8000)
-                                    if confirmed then
-                                        ban(src, 'Teleport', ('Server confirmed repeated %.1fm on-foot displacement'):format(distance))
+                                    -- Only the Teleport lane may fall back to the bounded client
+                                    -- movement witness. SpeedHack and NoClip keep the server-issued
+                                    -- grant as their sole authority, so a forged witness can never
+                                    -- silence a replicated velocity contradiction. A consumed
+                                    -- witness suppresses this one adjudication and deliberately
+                                    -- does not erase an already recorded strike: the two-hop
+                                    -- pattern stays detectable across a single forged witness.
+                                    if not WailsSessionSecurityPrivate.consumeClientMovementWitness(src) then
+                                        local confirmed = strikeState(serverMovementStrikes, src, 'teleport', 2, 8000)
+                                        if confirmed then
+                                            ban(src, 'Teleport', ('Server confirmed repeated %.1fm on-foot displacement'):format(distance))
+                                        end
                                     end
                                 end
                                 if not granted and speedCandidate then
