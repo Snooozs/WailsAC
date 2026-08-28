@@ -52,8 +52,17 @@ export function createPlatform(overrides: PlatformOverrides = {}): Platform {
   const launch: Platform["launch"] = overrides.launch ?? (async (url) => {
     if (!isWindows) throw new Error("platform_unsupported:launch");
     if (!url.startsWith("fivem://")) throw new Error("invalid_launch_url");
-    // `start` needs an empty title argument first, or it treats the URL as the window title.
-    await execFileAsync("cmd", ["/c", "start", "", url], { windowsVerbatimArguments: false });
+    // Handing the URL to cmd makes FiveM refuse with "This application should be launched
+    // directly from the shell or a web browser": it inspects who started it. Going through
+    // explorer puts the shell in that position, which is also what a browser click does.
+    try {
+      await execFileAsync("explorer.exe", [url]);
+    } catch (error) {
+      // explorer reports a non-zero exit code even when it handed the URL over successfully, so
+      // only a failure to run explorer itself is real.
+      const code = (error as NodeJS.ErrnoException).code;
+      if (typeof code === "string") throw new Error("launch_failed:" + code);
+    }
   });
 
   const logPath: Platform["logPath"] = overrides.logPath ?? (() => {

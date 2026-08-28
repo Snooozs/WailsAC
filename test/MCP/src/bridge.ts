@@ -85,6 +85,11 @@ export async function startBridge(options: BridgeOptions): Promise<RunningBridge
 
   const server = createServer((request, response) => {
     void (async () => {
+      if (process.env.WAILS_MCP_TRACE === "1") {
+        response.on("finish", () => {
+          process.stderr.write("[trace] " + request.method + " " + request.url + " -> " + response.statusCode + String.fromCharCode(10));
+        });
+      }
       if (!tokenMatches(request.headers["x-wails-bridge-token"] as string | undefined, options.token)) {
         send(response, 403, { error: "forbidden" });
         return;

@@ -35,18 +35,28 @@ npm run build
 | `WAILS_MCP_TOKEN` | a random string, 8+ characters; must match the server convar below |
 | `WAILS_MCP_PORT` | fixed port, e.g. `39100` (otherwise a random one is chosen and the convar cannot match) |
 | `WAILS_MCP_ENDPOINT` | default server for `fivem_launch`, e.g. `127.0.0.1:30120` |
-| `WAILS_MCP_LOG` | optional, overrides the `CitizenFX.log` path |
+| `WAILS_MCP_LOG` | optional, follows this exact file instead of auto-detecting the client log |
+| `WAILS_MCP_TRACE` | optional, `1` logs every bridge request and status code to stderr |
 
 **3. The resource.** Copy `test/MCP/resource` into the test server's resources directory as
 `wails_testbridge`, then add to `server.cfg` **before** `ensure wails_testbridge`:
 
 ```cfg
-set wails_testbridge_enabled 1
-set wails_testbridge_port 39100
-set wails_testbridge_token "the same value as WAILS_MCP_TOKEN"
-add_ace resource.wails_testbridge Wails.Bypass allow
+setr wails_testbridge_enabled 1
+setr wails_testbridge_port 39100
+setr wails_testbridge_token "the same value as WAILS_MCP_TOKEN"
+add_ace identifier.license:<your own license identifier> Wails.Bypass allow
 ensure wails_testbridge
 ```
+
+`setr`, not `set`: the resource reads these on the client, and a plain `set` convar never leaves
+the server, so the bridge would report itself disabled no matter what the config says. The token
+is therefore replicated to everyone on that server - one more reason this belongs on a test
+server only.
+
+The bypass is a *player* ACE: `server.lua` resolves it with `IsPlayerAceAllowed(source,
+"Wails.Bypass")`, which never consults a `resource.` principal. Granting it to the resource does
+nothing; it has to name the identifier of the account doing the testing.
 
 Leaving `wails_testbridge_enabled` at `0` — or simply not setting it — makes the resource a no-op,
 which is what every other server should have.
@@ -65,6 +75,11 @@ which is what every other server should have.
 
 `fivem_console` alone answers most of the clientloader checklist: resource start failures, Lua
 errors and every client `print` land in that file.
+
+Current FiveM builds write one `logs/CitizenFX_log_<timestamp>.log` per launch rather than a
+single `CitizenFX.log`. The newest one is resolved on every poll, so relaunching the game moves
+the tail to the new file by itself and drops the previous session's lines; `fivem_status` reports
+the file actually being followed.
 
 ## Checking it works
 

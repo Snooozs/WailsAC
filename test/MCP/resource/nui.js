@@ -29,8 +29,14 @@
   });
 
   const hello = async () => {
-    const info = await callLua("bridge_hello", {});
-    await post("/hello", info);
+    try {
+      const info = await callLua("bridge_hello", {});
+      await post("/hello", info);
+    } catch (_) {
+      // Same condition the poll loop swallows: no agent is running. Without this catch the
+      // rejection is unhandled and CEF prints a "Failed to fetch" line every 5 seconds into
+      // CitizenFX.log - the very log fivem_console exists to read.
+    }
   };
 
   const loop = async () => {
