@@ -142,6 +142,11 @@ model License {
   // ingress always resolves the authoritative snapshot from this row and clients reject stale
   // revisions, so lost/reordered notifications cannot roll policy back.
   policyRevision    Int         @default(1)
+  // Separate from policyRevision on purpose. Approved event routes travel in their own message,
+  // never inside the policy snapshot: the resource validates runtimeSettings fail-closed on
+  // unknown keys AND on key count, so any additive field there would make every already-deployed
+  // resource reject the whole snapshot and close its protection gate.
+  eventRoutesRevision Int       @default(1)
   configuration     Json        @default("{\"Teleport\":false,\"NoClip\":false,\"SpeedHack\":false,\"Invisible\":false,\"GiveWeapon\":false,\"InfiniteAmmo\":false,\"AimBot\":false,\"ExplosiveBullets\":false,\"SpawnVehicle\":false,\"SpawnPed\":false,\"SpawnObject\":false,\"SpawnExplosion\":false,\"InvisibleExplosion\":false,\"SpawnParticle\":false,\"AttachedParticle\":false,\"SilentAim\":false,\"Magneto\":false,\"Anti-Invincible V2\":false}") // detection toggles, see /dashboard/server/[id]/configuration
   settings          Json        @default("{}") // non-detection configuration fields
   ownerId           String
@@ -158,6 +163,8 @@ model License {
   players       Player[]
   apiKeys       APIKey[]
   temporaryServerAccesses TemporaryServerAccess[]
+  eventRoutes   EventRoute[]
+  eventRouteStrictResources EventRouteStrictResource[]
 
   @@index([ownerId])
   @@map("licenses")
@@ -695,3 +702,65 @@ model PendingPayment {
   @@index([couponId])
   @@map("pending_payments")
 }
+
+enum EventRouteDirection {
+  OUTGOING
+  HANDLER
+  RPC_OUTGOING
+  RPC_HANDLER
+}
+
+enum EventRouteStatus {
+  PENDING
+  APPROVED
+  REJECTED
+}
+
+// A network event route the shared instrumentation observed a resource actually use, waiting for
+// the owner to decide. The static installer catalog only sees event names written as string
+// literals; names composed at runtime, and anything reached through require/load, stay invisible
+// and force that resource into bounded compatibility adjudication. Approving a route here is what
+// lets it be catalogued anyway.
+//
+// Proposals are evidence, not authorization: the observing hook runs inside the proposing
+// resource's own VM, so a resource an attacker controls can propose a route. Only an owner
+// decision promotes one, and only then can it be enforced.
+model EventRoute {
+  id            String              @id @default(cuid())
+  licenseId     String
+  resource      String
+  runtime       String
+  direction     EventRouteDirection
+  eventName     String
+  // Empty string rather than null: Postgres treats NULLs as distinct, which would let the unique
+  // constraint below admit unlimited duplicates for handler routes (they carry no callsite).
+  sourceFile    String              @default("")
+  sourceLine    Int                 @default(0)
+  status        EventRouteStatus    @default(PENDING)
+  observedCount Int                 @default(1)
+  firstSeenAt   DateTime            @default(now())
+  lastSeenAt    DateTime            @default(now())
+  decidedAt     DateTime?
+  decidedById   String?
+  license       License             @relation(fields: [licenseId], references: [id], onDelete: Cascade)
+
+  @@unique([licenseId, resource, runtime, direction, eventName, sourceFile, sourceLine])
+  @@index([licenseId, status])
+  @@map("event_routes")
+}
+
+// Per-resource opt-in to strict callsite enforcement. Deliberately not a single global switch:
+// flipping every resource at once changes adjudication for all players simultaneously, and one
+// unapproved route then blocks legitimate traffic server-wide.
+model EventRouteStrictResource {
+  id          String   @id @default(cuid())
+  licenseId   String
+  resource    String
+  enabledAt   DateTime @default(now())
+  enabledById String?
+  license     License  @relation(fields: [licenseId], references: [id], onDelete: Cascade)
+
+  @@unique([licenseId, resource])
+  @@map("event_route_strict_resources")
+}
+

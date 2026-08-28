@@ -7,6 +7,14 @@ import path from "node:path";
 import { promisify } from "node:util";
 import { db, type License } from "@wails/database";
 import {
+  EVENT_ROUTE_APPROVED_MAX,
+  EVENT_ROUTE_EVENT_NAME_MAX,
+  EVENT_ROUTE_PROPOSAL_MAX_BATCH,
+  EVENT_ROUTE_RESOURCE_NAME_MAX,
+  EVENT_ROUTE_SOURCE_FILE_MAX,
+  type EventRoutesSnapshot,
+} from "@wails/types";
+import {
   compareWailsVersions,
   EVIDENCE_CAPTURE_ID_REGEX,
   latestWailsVersion,
@@ -1937,3 +1945,125 @@ export function getEvidenceFilePath(licenseId: string, captureId: string, fileNa
 export function getEvidenceDirectoryPath(licenseId: string, captureId: string): string | null {
   return evidenceCaptureDirectory(licenseId, captureId);
 }
+
+// --- Event route approvals -------------------------------------------------------------------
+
+const eventRouteSchema = z.object({
+  resource: z.string().min(1).max(EVENT_ROUTE_RESOURCE_NAME_MAX),
+  runtime: z.enum(["lua", "js"]),
+  direction: z.enum(["OUTGOING", "HANDLER", "RPC_OUTGOING", "RPC_HANDLER"]),
+  eventName: z.string().min(1).max(EVENT_ROUTE_EVENT_NAME_MAX),
+  sourceFile: z.string().max(EVENT_ROUTE_SOURCE_FILE_MAX),
+  sourceLine: z.number().int().min(0).max(10_000_000),
+}).strict();
+
+const proposeEventRoutesSchema = z.object({
+  routes: z.array(eventRouteSchema).min(1).max(EVENT_ROUTE_PROPOSAL_MAX_BATCH),
+}).strict();
+
+/**
+ * Records routes the shared instrumentation observed a resource actually use.
+ *
+ * These are proposals, never authorization. The observing hook runs inside the proposing
+ * resource's own VM, so a resource an attacker already controls can propose whatever it likes -
+ * exactly the circularity that makes a runtime-learned catalog worthless as a trust root. Nothing
+ * here grants anything; a route only becomes enforceable after an owner approves it in the panel.
+ *
+ * Re-observing a route therefore only bumps counters. It can never move REJECTED back to PENDING,
+ * which would let a resource re-ask until an owner tires of the prompt.
+ */
+export async function handleProposeEventRoutes(
+  license: License,
+  payload: unknown
+): Promise<HandlerResult> {
+  const parsed = proposeEventRoutesSchema.safeParse(payload);
+  if (!parsed.success) return { ok: false, error: "invalid_body" };
+
+  const now = new Date();
+  let recorded = 0;
+  for (const route of parsed.data.routes) {
+    await db.eventRoute.upsert({
+      where: {
+        licenseId_resource_runtime_direction_eventName_sourceFile_sourceLine: {
+          licenseId: license.id,
+          resource: route.resource,
+          runtime: route.runtime,
+          direction: route.direction,
+          eventName: route.eventName,
+          sourceFile: route.sourceFile,
+          sourceLine: route.sourceLine,
+        },
+      },
+      create: {
+        licenseId: license.id,
+        resource: route.resource,
+        runtime: route.runtime,
+        direction: route.direction,
+        eventName: route.eventName,
+        sourceFile: route.sourceFile,
+        sourceLine: route.sourceLine,
+        firstSeenAt: now,
+        lastSeenAt: now,
+      },
+      update: { observedCount: { increment: 1 }, lastSeenAt: now },
+    });
+    recorded += 1;
+  }
+  return { ok: true, data: { recorded } };
+}
+
+/**
+ * Hands back the owner-approved routes plus the resources switched to strict enforcement.
+ *
+ * Deliberately its own message instead of a field on the policy snapshot: the resource validates
+ * runtimeSettings fail-closed on unknown keys and on key count, so an additive policy field would
+ * make every already-deployed resource reject the whole snapshot and close its protection gate.
+ * An older resource simply never calls this and is unaffected.
+ */
+export async function handleGetEventRoutes(license: License): Promise<HandlerResult> {
+  const [row, approved, strict] = await Promise.all([
+    db.license.findUnique({
+      where: { id: license.id },
+      select: { eventRoutesRevision: true },
+    }),
+    db.eventRoute.findMany({
+      where: { licenseId: license.id, status: "APPROVED" },
+      select: {
+        resource: true,
+        runtime: true,
+        direction: true,
+        eventName: true,
+        sourceFile: true,
+        sourceLine: true,
+      },
+      orderBy: [{ resource: "asc" }, { eventName: "asc" }],
+      take: EVENT_ROUTE_APPROVED_MAX,
+    }),
+    db.eventRouteStrictResource.findMany({
+      where: { licenseId: license.id },
+      select: { resource: true },
+      orderBy: { resource: "asc" },
+    }),
+  ]);
+  if (!row) return { ok: false, error: "license_not_found" };
+
+  const snapshot: EventRoutesSnapshot = {
+    revision: row.eventRoutesRevision,
+    approved: approved.map((route) => ({
+      resource: route.resource,
+      runtime: route.runtime as "lua" | "js",
+      direction: route.direction,
+      eventName: route.eventName,
+      sourceFile: route.sourceFile,
+      sourceLine: route.sourceLine,
+    })),
+    // A resource with no approved routes yet must not be handed strict enforcement: it would
+    // block every route it has, so drop it from the list rather than trusting the owner to
+    // sequence the two decisions correctly.
+    strictResources: strict
+      .map((entry) => entry.resource)
+      .filter((resource) => approved.some((route) => route.resource === resource)),
+  };
+  return { ok: true, data: snapshot };
+}
+

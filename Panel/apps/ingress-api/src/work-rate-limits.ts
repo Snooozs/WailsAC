@@ -9,6 +9,10 @@ export const MESSAGE_WORK_RATE_LIMITS = {
   // Ban cache refresh runs every 10 seconds. Eight per minute covers that cadence and one
   // immediate recovery refresh without allowing repeated full relational reads.
   getBans: { capacity: 8, windowMs: 60_000 },
+  // Proposals are batched by the resource and only sent for routes it has not already
+  // proposed this boot, so a healthy server sends a handful right after startup.
+  proposeEventRoutes: { capacity: 12, windowMs: 60_000 },
+  getEventRoutes: { capacity: 8, windowMs: 60_000 },
   getPolicy: { capacity: 6, windowMs: 60_000 },
   // Bundle selection/load and integrity reference hashing are boot/recovery operations.
   getUpdate: { capacity: 2, windowMs: 60_000 },

@@ -81,6 +81,8 @@ import {
   handleUnban,
   handleBlacklist,
   handleGetBans,
+  handleGetEventRoutes,
+  handleProposeEventRoutes,
   handleGetUpdate,
   handleHealthReport,
   handleHeartbeat,
@@ -609,6 +611,10 @@ async function routeMessage(
       return handleEvidenceUpload(license, message.payload);
     case "getBans":
       return handleGetBans(license);
+    case "proposeEventRoutes":
+      return handleProposeEventRoutes(license, message.payload);
+    case "getEventRoutes":
+      return handleGetEventRoutes(license);
     case "getPolicy":
       return handlePolicyReconciliation(license.id);
     case "getUpdate": {

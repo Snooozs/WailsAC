@@ -27,6 +27,7 @@ const MESSAGE_TYPES_WITH_PAYLOAD = new Set([
   "evidenceFinalize",
   "evidenceUpload",
   "getUpdate",
+  "proposeEventRoutes",
   "reportIntegrity",
 ] as const);
 const MESSAGE_TYPES_WITHOUT_PAYLOAD = new Set(["getBans", "getPolicy"] as const);
@@ -55,6 +56,8 @@ export type IncomingMessage = {
   | { type: "getBans" }
   | { type: "getPolicy" }
   | { type: "getUpdate"; payload: unknown }
+  | { type: "proposeEventRoutes"; payload: unknown }
+  | { type: "getEventRoutes" }
   | { type: "reportIntegrity"; payload: unknown }
 );
 

@@ -924,3 +924,52 @@ export type LicenseEvent =
 // ingress/server Dockerfiles). Unlike tsc, Node's native TS loader does not remap a `.js`
 // specifier back to a sibling `.ts` source file, so the runtime extension must be explicit.
 export * from "./downstream-delivery.ts";
+
+// --- Event route approvals -------------------------------------------------------------------
+// The installer's static catalog only sees event names written as string literals. Names composed
+// at runtime, and anything reached through require/load, stay invisible and force that resource
+// into bounded compatibility adjudication. These routes travel in their own message rather than in
+// LicensePolicySnapshot: the resource validates runtimeSettings fail-closed on unknown keys AND on
+// key count, so an additive policy field would make every already-deployed resource reject the
+// whole snapshot and close its protection gate.
+
+export type EventRouteDirection = "OUTGOING" | "HANDLER" | "RPC_OUTGOING" | "RPC_HANDLER";
+
+export const EVENT_ROUTE_DIRECTIONS: readonly EventRouteDirection[] = Object.freeze([
+  "OUTGOING",
+  "HANDLER",
+  "RPC_OUTGOING",
+  "RPC_HANDLER",
+]);
+
+/** One route the shared instrumentation saw a resource actually use. Evidence, never authority:
+ * the hook runs inside that resource's own VM, so a compromised resource can propose a route.
+ * Only an owner decision promotes one. */
+export type ProposedEventRoute = {
+  resource: string;
+  runtime: "lua" | "js";
+  direction: EventRouteDirection;
+  eventName: string;
+  /** Outgoing routes carry their callsite; handlers have none and send an empty string / 0. */
+  sourceFile: string;
+  sourceLine: number;
+};
+
+export type ApprovedEventRoute = ProposedEventRoute;
+
+/** Answer to getEventRoutes. `revision` is License.eventRoutesRevision - separate from
+ * policyRevision, and monotonic for the same reason: a stale answer must never reopen a route the
+ * owner has since revoked. */
+export type EventRoutesSnapshot = {
+  revision: number;
+  approved: ApprovedEventRoute[];
+  /** Resources the owner switched to strict callsite enforcement, one at a time on purpose. */
+  strictResources: string[];
+};
+
+export const EVENT_ROUTE_PROPOSAL_MAX_BATCH = 64;
+export const EVENT_ROUTE_APPROVED_MAX = 4096;
+export const EVENT_ROUTE_EVENT_NAME_MAX = 160;
+export const EVENT_ROUTE_RESOURCE_NAME_MAX = 128;
+export const EVENT_ROUTE_SOURCE_FILE_MAX = 256;
+
