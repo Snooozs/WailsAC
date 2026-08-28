@@ -202,25 +202,144 @@ export function attachWebSocketErrorCleanup(
   });
 }
 
+/** Reject codes an upgrade may be refused with. These reach the FiveM resource verbatim in the
+ * `X-Wails-Upgrade-Rejected` header, so they are part of the client contract - do not rename one
+ * without updating ingress.js's mapping. */
+export const UPGRADE_REJECT_STATUS = {
+  invalid_upgrade_target: 404,
+  missing_session_credential: 401,
+  upgrade_rate_limited: 429,
+  no_license_for_ip: 403,
+  license_banned: 403,
+  license_expired: 403,
+  session_token_rejected: 403,
+  session_binding_rejected: 403,
+  concurrent_boot_active: 409,
+  upgrade_failed: 500,
+} as const;
+
+export type UpgradeRejectReason = keyof typeof UPGRADE_REJECT_STATUS;
+
+const UPGRADE_REJECT_TEXT: Record<number, string> = {
+  401: "Unauthorized",
+  403: "Forbidden",
+  404: "Not Found",
+  409: "Conflict",
+  429: "Too Many Requests",
+  500: "Internal Server Error",
+};
+
+/**
+ * Answers a refused upgrade with a real HTTP response before destroying the socket.
+ *
+ * Destroying without writing anything makes every rejection indistinguishable from an outage:
+ * Caddy and Cloudflare both synthesize a bare `502 Bad Gateway` when the upstream closes without
+ * responding, so the resource logged "license server is unavailable" for what was really a
+ * transient, self-healing refusal.
+ *
+ * The reason is echoed in a header AND a JSON body because an intermediary may strip unknown
+ * headers. Nothing here is secret: every reason is only reachable by a caller that already knows
+ * the corresponding fact (its own IP, its own redeemed token), and POST /auth already returns the
+ * same license-state codes.
+ */
+export function rejectIngressUpgrade(
+  socket: Pick<Duplex, "destroyed" | "destroy"> & { write?: (chunk: string) => unknown },
+  reason: UpgradeRejectReason,
+  retryAfterSeconds?: number
+): void {
+  if (socket.destroyed) return;
+  const status = UPGRADE_REJECT_STATUS[reason];
+  // Reasons are compile-time constants; this only guarantees no header can ever be split even if
+  // a future caller passes something dynamic.
+  const safeReason = reason.replace(/[^a-z0-9_-]/gi, "").slice(0, 64) || "upgrade_failed";
+  const body = JSON.stringify({ error: safeReason });
+  const headers = [
+    "HTTP/1.1 " + status + " " + (UPGRADE_REJECT_TEXT[status] ?? "Error"),
+    "Connection: close",
+    "Content-Type: application/json",
+    "Content-Length: " + Buffer.byteLength(body),
+    "X-Wails-Upgrade-Rejected: " + safeReason,
+  ];
+  if (Number.isInteger(retryAfterSeconds) && (retryAfterSeconds as number) > 0) {
+    headers.push("Retry-After: " + Math.min(retryAfterSeconds as number, 3600));
+  }
+  try {
+    socket.write?.(headers.join("\r\n") + "\r\n\r\n" + body);
+  } catch {
+    // A socket that died mid-write still has to be destroyed below.
+  }
+  socket.destroy();
+}
+
+
 /** This ingress server owns no other upgrade endpoint. Explicitly destroy every non-/ws upgrade
  * instead of returning from EventEmitter's callback and leaving the raw socket half-open. */
 export function claimIngressUpgrade(
-  socket: { destroy(error?: Error): unknown },
+  socket: Pick<Duplex, "destroyed" | "destroy"> & { write?: (chunk: string) => unknown },
   requestUrl: string | undefined
 ): URL | null {
   let url: URL;
   try {
     url = new URL(requestUrl ?? "", "http://internal");
   } catch {
-    socket.destroy();
+    rejectIngressUpgrade(socket, "invalid_upgrade_target");
     return null;
   }
   if (url.pathname !== "/ws" || url.search !== "") {
-    socket.destroy();
+    rejectIngressUpgrade(socket, "invalid_upgrade_target");
     return null;
   }
   return url;
 }
+
+export const INGRESS_LIVENESS_PING_INTERVAL_MS = 15_000;
+export const INGRESS_LIVENESS_MISSED_PING_LIMIT = 2;
+
+/**
+ * Terminates a socket whose peer stopped answering pings.
+ *
+ * Without this there is no dead-peer detection at all: an FXServer that vanished without a TCP
+ * FIN (hard kill, crash, or a Cloudflare edge still holding the origin connection open) leaves a
+ * socket object that looks OPEN forever. The ownership renewal timer then keeps re-extending that
+ * license's lease every 5s, and the machine's next boot - which carries a fresh resourceBootId -
+ * is refused with `concurrent_boot_active` for as long as the corpse survives. Observed in
+ * production as ~62s of continuous refusal per restart.
+ */
+export function attachWebSocketLiveness(
+  ws: Pick<WebSocket, "on" | "ping" | "terminate" | "readyState">,
+  onDead: () => void = () => {},
+  intervalMs = INGRESS_LIVENESS_PING_INTERVAL_MS,
+  missedLimit = INGRESS_LIVENESS_MISSED_PING_LIMIT
+): () => void {
+  let missed = 0;
+  const timer = setInterval(() => {
+    if (ws.readyState !== WebSocket.OPEN) return;
+    if (missed >= missedLimit) {
+      stop();
+      onDead();
+      try {
+        ws.terminate();
+      } catch {
+        // Already gone; the close handler still runs its own cleanup.
+      }
+      return;
+    }
+    missed += 1;
+    try {
+      ws.ping();
+    } catch {
+      // A failed ping counts as a miss; the next tick escalates.
+    }
+  }, intervalMs);
+  timer.unref();
+  const stop = () => clearInterval(timer);
+  ws.on("pong", () => {
+    missed = 0;
+  });
+  ws.on("close", stop);
+  return stop;
+}
+
 
 /** Guards the raw Duplex while Redis/DB/IP authorization awaits. `handleUpgrade` installs ws's
  * own transport handlers only after those awaits, so an earlier socket Error would otherwise be
@@ -256,7 +375,7 @@ export function attachRawUpgradeErrorGuard(
  * the full Redis/DB/IP authorization path inside this wrapper prevents rejections from escaping as
  * unhandled promises and guarantees the raw socket cannot remain half-open. */
 export async function runUpgradeSafely(
-  socket: { destroyed: boolean; destroy(error?: Error): unknown },
+  socket: Pick<Duplex, "destroyed" | "destroy"> & { write?: (chunk: string) => unknown },
   operation: () => Promise<void>,
   onError: (error: unknown) => void = (error) => {
     console.error("Ingress WebSocket upgrade failed", error);
@@ -266,6 +385,8 @@ export async function runUpgradeSafely(
     await operation();
   } catch (error) {
     onError(error);
-    if (!socket.destroyed) socket.destroy();
+    // Genuinely unexpected: answer 500 rather than closing mute, so the caller can tell a server
+    // fault apart from an outage. Expected refusals answer their own status before reaching here.
+    if (!socket.destroyed) rejectIngressUpgrade(socket, "upgrade_failed");
   }
 }

@@ -1259,6 +1259,20 @@ const AUTH_ERROR_CODES = new Set([
     'policy_schema_upgrade_required'
 ]);
 
+// Mirrors UPGRADE_REJECT_STATUS in the panel's ws-protocol.ts. A reason missing here is not an
+// error - it falls back to the plain status text - but keep the two in step when adding one.
+const UPGRADE_REJECT_ERROR_CODES = {
+    concurrent_boot_active: 'previous_session_active',
+    upgrade_rate_limited: 'rate_limited',
+    no_license_for_ip: 'no_license_for_ip',
+    license_banned: 'license_banned',
+    license_expired: 'license_expired',
+    missing_session_credential: 'session_rejected',
+    session_token_rejected: 'session_rejected',
+    session_binding_rejected: 'session_rejected',
+    invalid_upgrade_target: 'session_rejected'
+};
+
 function codedAuthError(code, message, metadata = {}) {
     const error = new Error(message || code);
     error.errorCode = code;
@@ -2317,6 +2331,56 @@ function connect(version, mode) {
                 return;
             }
             attempt.ws = ws;
+            // A refused upgrade used to reach us as the bare string "Unexpected server response:
+            // 502", indistinguishable from the license server being down, because ingress-api
+            // destroyed the socket without answering and Caddy/Cloudflare synthesized the 502.
+            // It now answers with a real status plus a machine-readable reason; read it so the
+            // operator gets told what actually happened. Attaching this listener also means `ws`
+            // stops emitting its generic 'error' for this case - aborting the request is ours now.
+            if (typeof ws.on === 'function') {
+                ws.on('unexpected-response', (req, res) => {
+                    let body = '';
+                    let settledResponse = false;
+                    const finish = () => {
+                        if (settledResponse) return;
+                        settledResponse = true;
+                        try { res.destroy(); } catch (_) {}
+                        try { req.destroy(); } catch (_) {}
+                        const status = Number(res.statusCode) || 0;
+                        let reason = res.headers && res.headers['x-wails-upgrade-rejected'];
+                        if (typeof reason !== 'string' || !/^[a-z0-9_-]{1,64}$/i.test(reason)) {
+                            reason = null;
+                            try {
+                                const parsed = JSON.parse(body);
+                                if (parsed
+                                    && typeof parsed.error === 'string'
+                                    && /^[a-z0-9_-]{1,64}$/i.test(parsed.error)) {
+                                    reason = parsed.error;
+                                }
+                            } catch (_) {}
+                        }
+                        const retryAfterMs = retryAfterMilliseconds(res.headers);
+                        const metadata = Number.isInteger(retryAfterMs) ? { retryAfterMs } : {};
+                        const mapped = UPGRADE_REJECT_ERROR_CODES[reason];
+                        if (mapped) {
+                            reject(codedAuthError(
+                                mapped,
+                                'websocket upgrade refused: ' + reason,
+                                metadata
+                            ));
+                            return;
+                        }
+                        reject(new Error('Unexpected server response: ' + status));
+                    };
+                    res.on('data', (chunk) => {
+                        if (body.length >= 512) return;
+                        body += chunk.toString('utf8');
+                    });
+                    res.on('end', finish);
+                    res.on('error', finish);
+                    res.on('aborted', finish);
+                });
+            }
             // `ws` wraps every addEventListener registration in its own MessageEvent object.
             // The once-listener and the general listener therefore receive different wrapper
             // identities for the same wire frame; comparing the Event objects would make the

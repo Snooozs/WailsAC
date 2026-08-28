@@ -4273,6 +4273,16 @@ local function logInitialConnectFailure(failure)
         logWarn(('License server rate limit reached; retrying in %.1f seconds.'):format(
             retryAfterMs / 1000
         ))
+    elseif errorCode == 'previous_session_active' then
+        -- Routine after a restart: the panel still holds the previous boot's socket lease. It
+        -- expires on its own, and the reconnect loop below is already retrying, so this must not
+        -- read like an outage.
+        local retryAfterMs = tonumber(failure.retryAfterMs) or 15000
+        logWarn(('The previous session of this server is still closing on the license server; reconnecting in up to %.0f seconds.'):format(
+            retryAfterMs / 1000
+        ))
+    elseif errorCode == 'session_rejected' then
+        logWarn('The license server rejected this session handshake. A fresh attempt follows automatically.')
     elseif errorCode == 'protocol_upgrade_required'
         or errorCode == 'policy_schema_upgrade_required'
         or errorCode == 'auth_protocol_malformed'
@@ -4283,6 +4293,19 @@ local function logInitialConnectFailure(failure)
             tostring(failure.error or 'unknown error'))
     end
 end
+
+-- Close the ingress socket on the way out. Without this the panel never sees a close for a
+-- `restart Wails` or an FXServer shutdown: its socket object stays OPEN, its ownership lease keeps
+-- being renewed, and the NEXT boot - which carries a fresh resourceBootId - is refused with
+-- `concurrent_boot_active` until the corpse finally times out. That surfaced to the operator as a
+-- bare 502 and "license server is unavailable" for up to ~60s after every restart.
+-- Registered here rather than next to the drop-players handler at the top of this file because
+-- `ingress()` is not in lexical scope up there. Fire-and-forget by design: wailsDisconnect writes
+-- the close frame synchronously, and there is no tick left to await a reply on.
+AddEventHandler('onResourceStop', function(stoppedResource)
+    if stoppedResource ~= resourceName then return end
+    trustedPcall(function() ingress():wailsDisconnect('resource_stopping') end)
+end)
 
 -- ---------------------------------------------------------------------------
 -- Heartbeat (also drives reconnect: if the socket dropped, reconnect first)
@@ -6073,7 +6096,19 @@ CreateThread(function()
     Wait(500)
     local connected, connectFailure = connect()
     if not connected then
-        lockProtectionGate('license server is unavailable')
+        -- Distinguish a real outage from a refusal the license server explained. Saying
+        -- "unavailable" for a self-healing restart collision sent operators hunting a server
+        -- fault that did not exist.
+        local failureCode = type(connectFailure) == 'table'
+            and tostring(connectFailure.errorCode or '')
+            or ''
+        if failureCode == 'previous_session_active' then
+            lockProtectionGate('previous session of this server is still closing; reconnecting')
+        elseif failureCode ~= '' then
+            lockProtectionGate('license server refused the connection (' .. failureCode .. ')')
+        else
+            lockProtectionGate('license server is unavailable')
+        end
         logInitialConnectFailure(connectFailure)
     end
 

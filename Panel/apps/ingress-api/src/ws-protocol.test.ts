@@ -16,14 +16,16 @@ import {
   isIncomingMessageFrameSizeAllowed,
   parseIncomingMessage,
   runUpgradeSafely,
+  rejectIngressUpgrade,
   attachWebSocketErrorCleanup,
+  UPGRADE_REJECT_STATUS,
 } from "./ws-protocol.js";
 
 const REQUEST_ID = `${"a".repeat(24)}-1`;
 
 describe("ingress WebSocket protocol shell", () => {
   it("destroys upgrade sockets for every unowned path", () => {
-    const socket = { destroy: vi.fn() };
+    const socket = { destroyed: false, destroy: vi.fn(), write: vi.fn() };
     expect(claimIngressUpgrade(socket, "/other")).toBeNull();
     expect(socket.destroy).toHaveBeenCalledTimes(1);
 
@@ -34,6 +36,33 @@ describe("ingress WebSocket protocol shell", () => {
     socket.destroy.mockClear();
     expect(claimIngressUpgrade(socket, "/ws")?.pathname).toBe("/ws");
     expect(socket.destroy).not.toHaveBeenCalled();
+  });
+
+  it("answers a refused upgrade with a real status instead of closing mute", () => {
+    // A mute close is rendered as a bare 502 by Caddy/Cloudflare, which the resource cannot tell
+    // apart from the license server being down. Every refusal must carry its own reason.
+    const socket = { destroyed: false, destroy: vi.fn(), write: vi.fn() };
+    rejectIngressUpgrade(socket, "concurrent_boot_active", 15);
+    const written = socket.write.mock.calls[0]![0] as string;
+    expect(written.startsWith("HTTP/1.1 409 Conflict\r\n")).toBe(true);
+    expect(written).toContain("X-Wails-Upgrade-Rejected: concurrent_boot_active");
+    expect(written).toContain("Retry-After: 15");
+    expect(written.endsWith('{"error":"concurrent_boot_active"}')).toBe(true);
+    expect(written).toContain("\r\n\r\n");
+    expect(socket.destroy).toHaveBeenCalledTimes(1);
+  });
+
+  it("refuses an unowned path with 404 and never writes to an already destroyed socket", () => {
+    const rejected = { destroyed: false, destroy: vi.fn(), write: vi.fn() };
+    claimIngressUpgrade(rejected, "/other");
+    expect(rejected.write.mock.calls[0]![0] as string).toContain(
+      `HTTP/1.1 ${UPGRADE_REJECT_STATUS.invalid_upgrade_target} Not Found`
+    );
+
+    const gone = { destroyed: true, destroy: vi.fn(), write: vi.fn() };
+    rejectIngressUpgrade(gone, "upgrade_failed");
+    expect(gone.write).not.toHaveBeenCalled();
+    expect(gone.destroy).not.toHaveBeenCalled();
   });
 
   it("guards raw socket errors during async authorization and releases on ownership transfer", () => {

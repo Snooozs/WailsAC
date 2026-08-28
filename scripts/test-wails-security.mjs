@@ -871,7 +871,47 @@ assert.doesNotMatch(
 assert.match(ingressWs, /redeemSessionToken\(redis, credential\.token, license\.id\)/);
 assert.match(
   ingressWs,
-  /const credential = sessionCredentialFromUpgradeHeaders\([\s\S]*if \(!credential\) \{[\s\S]*socket\.destroy\(\)[\s\S]*return/,
+  /const credential = sessionCredentialFromUpgradeHeaders\([\s\S]*if \(!credential\) \{[\s\S]*rejectIngressUpgrade\(socket, "missing_session_credential"\)[\s\S]*return/,
+);
+// A refused upgrade must answer with a status. Destroying the socket mute makes Caddy and
+// Cloudflare synthesize a bare 502, which the resource cannot tell apart from an outage - it
+// logged "license server is unavailable" for refusals that were routine and self-healing.
+for (const refusal of [
+  "upgrade_rate_limited",
+  "missing_session_credential",
+  "session_token_rejected",
+  "session_binding_rejected",
+  "concurrent_boot_active",
+]) {
+  const quoted = JSON.stringify(refusal);
+  let refused = false;
+  for (let at = ingressWs.indexOf(quoted); at > 0; at = ingressWs.indexOf(quoted, at + 1)) {
+    if (ingressWs.lastIndexOf("rejectIngressUpgrade(", at) > at - 400) {
+      refused = true;
+      break;
+    }
+  }
+  assert.ok(
+    refused,
+    "the upgrade handler must refuse with an explicit reason: " + refusal,
+  );
+}
+assert.match(
+  ingressWs,
+  /catch \(error\) \{[\s\S]*error\.message === "concurrent_boot_active"[\s\S]*rejectIngressUpgrade\([\s\S]*"concurrent_boot_active"/,
+  "a lease still held by the previous resource boot is a routine restart collision and must not "
+    + "fall through to the generic upgrade-failure catch",
+);
+assert.match(
+  ingressWsProtocol,
+  /export function attachWebSocketLiveness\(/,
+  "ingress needs dead-peer detection, otherwise a vanished FXServer keeps renewing its ownership "
+    + "lease and locks its own next boot out",
+);
+assert.match(
+  ingressWs,
+  /attachWebSocketLiveness\(ws,/,
+  "every accepted ingress socket must be liveness-checked",
 );
 assert.ok(
   ingressWs.indexOf("sessionCredentialFromUpgradeHeaders(")
@@ -930,7 +970,8 @@ assert.match(
 );
 assert.match(
   ingressWsProtocol,
-  /export async function runUpgradeSafely\([\s\S]*await operation\(\)[\s\S]*if \(!socket\.destroyed\) socket\.destroy\(\)/,
+  /export async function runUpgradeSafely\([\s\S]*await operation\(\)[\s\S]*if \(!socket\.destroyed\) rejectIngressUpgrade\(socket, "upgrade_failed"\)/,
+  "an unexpected upgrade failure must still answer, so it is distinguishable from an outage",
 );
 assert.match(
   ingressWsProtocol,
@@ -1043,7 +1084,7 @@ assert.match(
 );
 assert.match(
   ingressWs,
-  /const ownership = await acquireSocketOwnership\(\s*redis,\s*license\.id,\s*authenticatedSession\.bootId\s*\)[\s\S]*wss\.handleUpgrade/,
+  /ownership = await acquireSocketOwnership\(\s*redis,\s*license\.id,\s*authenticatedSession\.bootId\s*\)[\s\S]*wss\.handleUpgrade/,
 );
 assert.match(ingressWs, /socketOwnershipMatchesTarget\(state\.ownership, target\)[\s\S]*await verifySocketOwnership\(state\)/);
 assert.match(ingressBoundedWsSend, /DOWNSTREAM_SEND_CALLBACK_TIMEOUT_MS = 2_000/);

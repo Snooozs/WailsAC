@@ -48,6 +48,7 @@ import {
   publishIfSocketOwnerCurrent,
   releaseSocketOwnership,
   renewSocketOwnership,
+  SOCKET_OWNERSHIP_LEASE_TTL_MS,
   SOCKET_OWNERSHIP_RENEW_INTERVAL_MS,
   socketOwnershipMatchesTarget,
   type SocketOwnership,
@@ -61,8 +62,10 @@ import {
   INGRESS_INTEGRITY_FRAME_MAX_BYTES,
   isIncomingMessageFrameSizeAllowed,
   parseIncomingMessage,
+  rejectIngressUpgrade,
   runUpgradeSafely,
   attachWebSocketErrorCleanup,
+  attachWebSocketLiveness,
   type IncomingMessage,
 } from "./ws-protocol.js";
 import {
@@ -662,7 +665,11 @@ export function attachIngressWebSocket(server: Server) {
         Date.now()
       )
     ) {
-      socket.destroy();
+      rejectIngressUpgrade(
+        socket,
+        "upgrade_rate_limited",
+        Math.ceil(PREAUTH_UPGRADE_RATE_WINDOW_MS / 1000)
+      );
       return;
     }
 
@@ -674,7 +681,7 @@ export function attachIngressWebSocket(server: Server) {
       req.headers["sec-websocket-protocol"]
     );
     if (!credential) {
-      socket.destroy();
+      rejectIngressUpgrade(socket, "missing_session_credential");
       return;
     }
 
@@ -685,7 +692,16 @@ export function attachIngressWebSocket(server: Server) {
       console.warn(
         `[ingress-auth] rejected WebSocket caller before token redemption (${callerLicense.error})`
       );
-      socket.destroy();
+      // POST /auth already answers with these exact codes, so echoing them here discloses nothing
+      // new while letting the resource print an actionable message instead of a bare 502.
+      rejectIngressUpgrade(
+        socket,
+        callerLicense.error === "license_banned"
+          || callerLicense.error === "license_expired"
+          || callerLicense.error === "no_license_for_ip"
+          ? callerLicense.error
+          : "session_binding_rejected"
+      );
       return;
     }
     const license = callerLicense.license;
@@ -696,7 +712,9 @@ export function attachIngressWebSocket(server: Server) {
       console.warn(
         `[ingress-auth] rejected session token for license ${license.id} (${redemption.status})`
       );
-      socket.destroy();
+      // Collapsed on purpose: "replayed" vs "unknown" would tell a token holder which of the two
+      // it presented, and that distinction is worth nothing to a legitimate resource.
+      rejectIngressUpgrade(socket, "session_token_rejected");
       return;
     }
 
@@ -717,16 +735,36 @@ export function attachIngressWebSocket(server: Server) {
       )
     ) {
       console.warn(`[ingress-auth] rejected stale session for license ${license.id}`);
-      socket.destroy();
+      rejectIngressUpgrade(socket, "session_binding_rejected");
       return;
     }
 
     // Successful redemption is now bound atomically to this already-validated license id.
-    const ownership = await acquireSocketOwnership(
-      redis,
-      license.id,
-      authenticatedSession.bootId
-    );
+    // A different resource boot cannot take the lease over while the previous one is still held.
+    // That is deliberate, but it is a routine, self-healing condition on restart - not a fault -
+    // so it gets its own answer (409 + Retry-After) instead of falling through to the generic
+    // catch below, which used to destroy the socket silently and surface as a 502.
+    let ownership: SocketOwnership;
+    try {
+      ownership = await acquireSocketOwnership(
+        redis,
+        license.id,
+        authenticatedSession.bootId
+      );
+    } catch (error) {
+      if (error instanceof Error && error.message === "concurrent_boot_active") {
+        console.warn(
+          `[ingress-auth] refused upgrade for license ${license.id}: previous resource boot still holds the socket lease`
+        );
+        rejectIngressUpgrade(
+          socket,
+          "concurrent_boot_active",
+          Math.ceil(SOCKET_OWNERSHIP_LEASE_TTL_MS / 1000)
+        );
+        return;
+      }
+      throw error;
+    }
     let ownershipTransferred = false;
     const ownershipTransferGuard = createOwnershipTransferGuard(
       socket,
@@ -744,6 +782,13 @@ export function attachIngressWebSocket(server: Server) {
       ownershipTransferred = true;
       ownershipTransferGuard.transfer();
       attachWebSocketErrorCleanup(ws);
+      // Stops the ownership renewal below from keeping a dead peer's lease alive, which is what
+      // locked the next boot out with `concurrent_boot_active`.
+      attachWebSocketLiveness(ws, () => {
+        console.warn(
+          `[ingress-auth] terminating unresponsive socket for license ${license.id} (missed liveness pings)`
+        );
+      });
       // Cap concurrent sockets per license at 1, newest wins — a stale connection (network drop
       // the other side never saw, or a reconnect that raced this one) shouldn't get to sit open
       // forever alongside the new one. The old socket's own "close" handler below is a no-op
