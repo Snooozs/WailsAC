@@ -172,6 +172,16 @@ local WailsSessionSecurityPrivate = {
     policySyncInFlight = false,
     banRefreshInFlight = false,
     banCacheMutationRevision = 0,
+    -- Bumped only by additive local ban inserts; deliberately not part of the refresh supersession
+    -- guard (see cacheBannedIdentifier). Kept as a distinct counter so diagnostics can still tell
+    -- an idle cache from a busy one.
+    banCacheAdditiveRevision = 0,
+    -- getBans is the single most expensive authenticated read the Panel serves and it is work-rate
+    -- limited there. Every caller funnels through refreshBanListSafely, so one floor here bounds
+    -- the whole resource. Without it, OFFLINE_STATE.active turns the 250ms recovery backoff into a
+    -- getBans+heartbeat burst that the Panel answers by closing the socket.
+    banRefreshMinimumIntervalMs = 5000,
+    lastBanRefreshStartedAt = nil,
     nextIsolationClaimId = 0,
     integrationRateBuckets = {},
     actionGrants = {},
@@ -2302,11 +2312,19 @@ local banListLoaded = false -- true after the first successful ban-list load (a 
 local protectionGateOpen = false
 local protectionLockdownAnnounced = false
 local refreshBanList
+-- Adding a locally issued ban is purely additive and never invalidates an in-flight authoritative
+-- snapshot: queueOfflineBan already registered the same identifiers in the reconciliation overlay,
+-- and mergeReconciliationOverlay re-applies them on top of every fetched snapshot. Counting these
+-- writes as a conflicting mutation made refreshBanList supersede itself on every single ban - the
+-- ban pipeline mutates the cache at its durable boundary and again on the ingress ACK, while the
+-- refresh holds its snapshot across a multi-second queue flush. That produced a fake
+-- "License server connection lost" plus a reconnect storm on every ban. Track them separately so
+-- the supersession guard still catches a genuinely conflicting publish.
 WailsSessionSecurityPrivate.cacheBannedIdentifier = function(identifier, cacheEntry)
     if identifier == nil then return false end
     bannedIdentifiers[identifier] = cacheEntry
-    WailsSessionSecurityPrivate.banCacheMutationRevision =
-        WailsSessionSecurityPrivate.banCacheMutationRevision + 1
+    WailsSessionSecurityPrivate.banCacheAdditiveRevision =
+        WailsSessionSecurityPrivate.banCacheAdditiveRevision + 1
     return true
 end
 
@@ -5884,16 +5902,38 @@ end
 -- identifier→reason cache checked at playerConnecting. Requires an open ingress socket; a failed
 -- refresh keeps the previous cache rather than wiping it (fail-safe: never accidentally un-ban
 -- everyone because one round-trip failed).
+-- A refresh can lose its authority for two very different reasons. Losing the socket, the auth
+-- configuration or the connection epoch is a control-plane fault and must enter offline mode. A
+-- concurrent cache publish only means this snapshot is stale: the correct answer is to drop it and
+-- let the next scheduled refresh win, not to announce a connection loss and start a reconnect.
+function WailsSessionSecurityPrivate.banRefreshAuthorityLost(
+    connectionEpoch,
+    cacheMutationRevision,
+    requireSocket
+)
+    if connectionEpoch ~= WailsSessionSecurityPrivate.controlPlaneConnectionEpoch
+        or not WailsSessionSecurityPrivate.authConfigurationReady
+        or (requireSocket and not ingress():wailsIsConnected())
+    then
+        return 'fault'
+    end
+    if cacheMutationRevision ~= WailsSessionSecurityPrivate.banCacheMutationRevision then
+        return 'stale'
+    end
+    return nil
+end
+
 refreshBanList = function(connectionEpoch, cacheMutationRevision)
     if not OFFLINE_STATE.spoolHealthy then
         lockProtectionGate('offline ban spool requires operator intervention', true)
         return false
     end
-    if connectionEpoch ~= WailsSessionSecurityPrivate.controlPlaneConnectionEpoch
-        or cacheMutationRevision ~= WailsSessionSecurityPrivate.banCacheMutationRevision
-        or not WailsSessionSecurityPrivate.authConfigurationReady
-    then
-        enterOfflineModeOrLockGate('ban list refresh was superseded')
+    local authorityLoss = WailsSessionSecurityPrivate.banRefreshAuthorityLost(connectionEpoch, cacheMutationRevision, false)
+    if authorityLoss == 'fault' then
+        enterOfflineModeOrLockGate('ban list refresh lost its control-plane authority')
+        return false
+    elseif authorityLoss then
+        logDev('ban list refresh superseded by a newer cache publication')
         return false
     end
     if not ingress():wailsIsConnected() then
@@ -5905,12 +5945,12 @@ refreshBanList = function(connectionEpoch, cacheMutationRevision)
         ingress():wailsFetchBans(requestId)
     end, 12000)
 
-    if connectionEpoch ~= WailsSessionSecurityPrivate.controlPlaneConnectionEpoch
-        or cacheMutationRevision ~= WailsSessionSecurityPrivate.banCacheMutationRevision
-        or not WailsSessionSecurityPrivate.authConfigurationReady
-        or not ingress():wailsIsConnected()
-    then
-        enterOfflineModeOrLockGate('ban list refresh was superseded')
+    local authorityLoss = WailsSessionSecurityPrivate.banRefreshAuthorityLost(connectionEpoch, cacheMutationRevision, true)
+    if authorityLoss == 'fault' then
+        enterOfflineModeOrLockGate('ban list refresh lost its control-plane authority')
+        return false
+    elseif authorityLoss then
+        logDev('ban list refresh superseded by a newer cache publication')
         return false
     end
     if not result.ok then
@@ -6000,12 +6040,12 @@ refreshBanList = function(connectionEpoch, cacheMutationRevision)
         )
         return false
     end
-    if connectionEpoch ~= WailsSessionSecurityPrivate.controlPlaneConnectionEpoch
-        or cacheMutationRevision ~= WailsSessionSecurityPrivate.banCacheMutationRevision
-        or not WailsSessionSecurityPrivate.authConfigurationReady
-        or not ingress():wailsIsConnected()
-    then
-        enterOfflineModeOrLockGate('ban list refresh was superseded')
+    local authorityLoss = WailsSessionSecurityPrivate.banRefreshAuthorityLost(connectionEpoch, cacheMutationRevision, true)
+    if authorityLoss == 'fault' then
+        enterOfflineModeOrLockGate('ban list refresh lost its control-plane authority')
+        return false
+    elseif authorityLoss then
+        logDev('ban list refresh superseded by a newer cache publication')
         return false
     end
 
@@ -6048,12 +6088,12 @@ refreshBanList = function(connectionEpoch, cacheMutationRevision)
     end
     OFFLINE_STATE.mergeReconciliationOverlay(mergedSet, authoritativeSet)
 
-    if connectionEpoch ~= WailsSessionSecurityPrivate.controlPlaneConnectionEpoch
-        or cacheMutationRevision ~= WailsSessionSecurityPrivate.banCacheMutationRevision
-        or not WailsSessionSecurityPrivate.authConfigurationReady
-        or not ingress():wailsIsConnected()
-    then
-        enterOfflineModeOrLockGate('ban list refresh was superseded')
+    local authorityLoss = WailsSessionSecurityPrivate.banRefreshAuthorityLost(connectionEpoch, cacheMutationRevision, true)
+    if authorityLoss == 'fault' then
+        enterOfflineModeOrLockGate('ban list refresh lost its control-plane authority')
+        return false
+    elseif authorityLoss then
+        logDev('ban list refresh superseded by a newer cache publication')
         return false
     end
     bannedIdentifiers = mergedSet
@@ -6071,8 +6111,22 @@ refreshBanList = function(connectionEpoch, cacheMutationRevision)
     return true, true
 end
 
-WailsSessionSecurityPrivate.refreshBanListSafely = function()
+-- `force` is for the boot load and operator-driven unbans, which must reach the Panel immediately.
+-- Every recurring caller (periodic refresh, recovery heartbeat) goes through the interval floor so
+-- a locally queued ban cannot turn into a request storm against the Panel's getBans work budget.
+WailsSessionSecurityPrivate.refreshBanListSafely = function(force)
     if WailsSessionSecurityPrivate.banRefreshInFlight then return false end
+    local startedAt = GetGameTimer()
+    if force ~= true
+        and WailsSessionSecurityPrivate.lastBanRefreshStartedAt ~= nil
+        and WailsSessionSecurityPrivate.timerElapsed(
+            startedAt,
+            WailsSessionSecurityPrivate.lastBanRefreshStartedAt
+        ) < WailsSessionSecurityPrivate.banRefreshMinimumIntervalMs
+    then
+        return false
+    end
+    WailsSessionSecurityPrivate.lastBanRefreshStartedAt = startedAt
     WailsSessionSecurityPrivate.banRefreshInFlight = true
     local connectionEpoch = WailsSessionSecurityPrivate.controlPlaneConnectionEpoch
     local cacheMutationRevision = WailsSessionSecurityPrivate.banCacheMutationRevision
@@ -6208,7 +6262,7 @@ CreateThread(function()
     then
         -- The installer/catalog and live FiveM metadata must agree before refreshBanList is allowed
         -- to open admission. Recovery heartbeats run the same ensure path after transient auth loss.
-        WailsSessionSecurityPrivate.refreshBanListSafely()
+        WailsSessionSecurityPrivate.refreshBanListSafely(true)
     end
 
     -- Boot-time self-update — gated by the hardcoded AUTO_UPDATE switch above. It overwrites this
@@ -11275,7 +11329,7 @@ RegisterCommand('wails', function(source, args)
                 )
                 return
             end
-            local refreshed = WailsSessionSecurityPrivate.refreshBanListSafely()
+            local refreshed = WailsSessionSecurityPrivate.refreshBanListSafely(true)
             local playerName = type(data.playerName) == 'string' and data.playerName or 'unknown player'
             local output = {
                 'Unbanned ' .. playerName .. '.',

@@ -740,6 +740,21 @@ KEINE Vertrauensgrenze – der Client kennt sein eigenes Token). Die Härtung si
   lädt immer einen vollständigen Snapshot aus Postgres. Jede Heartbeat-Antwort trägt ebenfalls den
   DB-Stand. Lua akzeptiert nur monotone Revisionen, schließt bei Lücken das Gate und reconciled über
   `getPolicy`; verzögerte oder verlorene Publishes können keinen alten Mischzustand aktivieren.
+- **Ein lokaler Ban ist keine Verbindungsstörung.** `queueOfflineBan` setzt bei **jedem** Ban
+  `OFFLINE_STATE.active` (Admission zu, bis Snapshot + Queue-Flush durch sind) — das ist Absicht und
+  bleibt so. Was daraus keine Störung machen darf: (1) `cacheBannedIdentifier` zählt auf
+  `banCacheAdditiveRevision`, **nicht** auf die Supersession-Guard `banCacheMutationRevision` —
+  additive lokale Bans trägt bereits `mergeReconciliationOverlay` über jeden Snapshot, und sie als
+  Konflikt zu werten ließ jeden Ban seinen eigenen laufenden Refresh entwerten. (2)
+  `banRefreshAuthorityLost` trennt `fault` (Socket/Epoch/Auth verloren → Offline-Mode) von `stale`
+  (nur ein neuerer Cache-Publish → stiller Retry). (3) `refreshBanListSafely(force)` hat einen
+  Mindestabstand von 5s für alle wiederkehrenden Aufrufer; nur Boot-Load und Operator-Unban
+  forcieren. Ohne (3) wird aus `OFFLINE_STATE.active` über den 250ms-Recovery-Backoff ein
+  getBans+heartbeat-Burst, den das Panel mit `ws.close(1008, "message_work_rate_exceeded")`
+  beantwortet — sichtbar als „License server connection lost" plus Reconnect bei jedem Ban.
+  Passend dazu stehen die Panel-Budgets in `work-rate-limits.ts` auf `getBans` 16/min und
+  `heartbeat` 10/min; sie müssen über dem Worst Case der Resource bleiben, sonst ist ein Ban
+  wieder ein Verbindungsabbruch.
 - **Ban-Admission und Offline-Reconciliation:** Lokale Ban-Entscheidungen werden in einer
   begrenzten, atomar geschriebenen Offline-Spool persistiert. Nach Reconnect bleibt Admission
   geschlossen, bis ein autoritativer Ban-Snapshot geladen, die Queue erfolgreich ausgespielt und

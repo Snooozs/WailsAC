@@ -2728,7 +2728,7 @@ assert.ok(bootInstallerStart >= 0 && bootInstallerEnd > bootInstallerStart);
 const bootInstaller = serverLua.slice(bootInstallerStart, bootInstallerEnd);
 assert.ok(
   bootInstaller.indexOf("ensureSharedInstallerReady()")
-    < bootInstaller.indexOf("refreshBanListSafely()"),
+    < bootInstaller.indexOf("refreshBanListSafely(true)"),
   "installer coverage must exist before ban refresh opens player admission",
 );
 assert.doesNotMatch(bootInstaller, /CreateThread\(function\(\)[\s\S]*ensureSharedInstallerReady\(\)/,

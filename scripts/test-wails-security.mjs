@@ -460,7 +460,7 @@ const bootInstaller = blockBetween(
 );
 assert.ok(
   bootInstaller.indexOf("ensureSharedInstallerReady()")
-    < bootInstaller.indexOf("refreshBanListSafely()"),
+    < bootInstaller.indexOf("refreshBanListSafely(true)"),
   "player admission must open only after installer coverage is ready",
 );
 assert.doesNotMatch(bootInstaller, /CreateThread\(function\(\)[\s\S]*ensureSharedInstallerReady\(\)/);
@@ -5635,7 +5635,7 @@ assert.ok(
 const refreshBanListBlock = blockBetween(
   server,
   "refreshBanList = function(connectionEpoch, cacheMutationRevision)",
-  "WailsSessionSecurityPrivate.refreshBanListSafely = function()",
+  "-- `force` is for the boot load and operator-driven unbans",
 );
 const banCacheMutationBlock = blockBetween(
   server,
@@ -5653,14 +5653,53 @@ assert.match(internalCallbackLeaseBlock, /previousLease ~= true[\s\S]*Trusted\.W
 assert.match(server, /controlPlaneConnectionEpoch = 0/);
 assert.match(server, /banRefreshInFlight = false/);
 assert.match(server, /banCacheMutationRevision = 0/);
+assert.match(server, /banCacheAdditiveRevision = 0/);
+// Adding a locally issued ban is additive and is already carried by the reconciliation overlay, so
+// it must advance the additive counter, never the supersession guard. Counting it there made every
+// ban supersede its own in-flight refresh and manufacture a connection loss.
 assert.match(
   server,
-  /WailsSessionSecurityPrivate\.cacheBannedIdentifier = function\(identifier, cacheEntry\)[\s\S]*bannedIdentifiers\[identifier\] = cacheEntry[\s\S]*banCacheMutationRevision \+ 1/,
+  /WailsSessionSecurityPrivate\.cacheBannedIdentifier = function\(identifier, cacheEntry\)[\s\S]*bannedIdentifiers\[identifier\] = cacheEntry[\s\S]*banCacheAdditiveRevision \+ 1/,
+);
+assert.doesNotMatch(
+  banCacheMutationBlock,
+  /banCacheMutationRevision/,
+  "an additive ban insert must not advance the refresh supersession guard",
 );
 assert.equal(
   [...server.matchAll(/bannedIdentifiers\[[^\]]+\]\s*=/g)].length,
   1,
-  "every point mutation of the admission ban cache must advance the shared mutation revision",
+  "every point mutation of the admission ban cache must advance a cache revision",
+);
+// A stale snapshot is a retry; only a lost socket/epoch/auth configuration is a control-plane fault.
+assert.match(
+  server,
+  /function WailsSessionSecurityPrivate\.banRefreshAuthorityLost\(/,
+);
+assert.doesNotMatch(
+  refreshBanListBlock,
+  /enterOfflineModeOrLockGate\('ban list refresh was superseded'\)/,
+  "a superseded snapshot must not announce a license-server interruption",
+);
+assert.match(
+  refreshBanListBlock,
+  /authorityLoss == 'fault'[\s\S]*enterOfflineModeOrLockGate\('ban list refresh lost its control-plane authority'\)[\s\S]*elseif authorityLoss then[\s\S]*logDev\('ban list refresh superseded by a newer cache publication'\)/,
+);
+// One interval floor for every recurring caller keeps getBans inside the Panel work budget even
+// while OFFLINE_STATE.active drives the 250ms recovery backoff.
+assert.match(server, /banRefreshMinimumIntervalMs = 5000/);
+assert.match(
+  server,
+  /refreshBanListSafely = function\(force\)[\s\S]*force ~= true[\s\S]*banRefreshMinimumIntervalMs[\s\S]*return false/,
+);
+assert.match(
+  server,
+  /lastBanRefreshStartedAt = startedAt[\s\S]{0,80}banRefreshInFlight = true/,
+);
+assert.equal(
+  [...server.matchAll(/refreshBanListSafely\(true\)/g)].length,
+  2,
+  "only the boot load and an operator unban may bypass the ban refresh interval floor",
 );
 assert.match(
   connectBlock,
@@ -5674,9 +5713,29 @@ assert.ok(
   ),
   "a socket may acquire its ban-refresh epoch only after the final post-commit resync fence",
 );
+// The epoch/auth/socket fence and the snapshot-staleness check now live in one helper, and every
+// call site in refreshBanList must route through it rather than re-deriving the comparison.
+const banRefreshAuthorityBlock = blockBetween(
+  server,
+  "function WailsSessionSecurityPrivate.banRefreshAuthorityLost(",
+  "refreshBanList = function(connectionEpoch, cacheMutationRevision)",
+);
 assert.match(
+  banRefreshAuthorityBlock,
+  /connectionEpoch ~= WailsSessionSecurityPrivate\.controlPlaneConnectionEpoch[\s\S]*authConfigurationReady[\s\S]*requireSocket and not ingress\(\):wailsIsConnected\(\)[\s\S]*return 'fault'/,
+);
+assert.match(
+  banRefreshAuthorityBlock,
+  /cacheMutationRevision ~= WailsSessionSecurityPrivate\.banCacheMutationRevision[\s\S]*return 'stale'/,
+);
+assert.equal(
+  [...refreshBanListBlock.matchAll(/banRefreshAuthorityLost\(/g)].length,
+  4,
+  "every refresh authority fence must go through the shared helper",
+);
+assert.doesNotMatch(
   refreshBanListBlock,
-  /connectionEpoch ~= WailsSessionSecurityPrivate\.controlPlaneConnectionEpoch[\s\S]*cacheMutationRevision ~= WailsSessionSecurityPrivate\.banCacheMutationRevision/,
+  /cacheMutationRevision ~= WailsSessionSecurityPrivate\.banCacheMutationRevision/,
 );
 assert.match(refreshBanListBlock, /local snapshotOk, set, count = pcall\(function\(\)/);
 assert.match(refreshBanListBlock, /for index, ban in pairs\(result\.data\) do/);
@@ -5700,7 +5759,7 @@ const banFlushPosition = refreshBanListBlock.indexOf(
   "local queueFlushed, queueStatus = flushOfflineBanQueue()",
 );
 const banFinalFencePosition = refreshBanListBlock.lastIndexOf(
-  "if connectionEpoch ~= WailsSessionSecurityPrivate.controlPlaneConnectionEpoch",
+  "WailsSessionSecurityPrivate.banRefreshAuthorityLost(",
 );
 const banCachePublishPosition = refreshBanListBlock.indexOf("bannedIdentifiers = mergedSet");
 const banGateOpenPosition = refreshBanListBlock.indexOf("openProtectionGate()");
@@ -5713,7 +5772,7 @@ assert.ok(
 );
 const safeBanRefreshBlock = blockBetween(
   server,
-  "WailsSessionSecurityPrivate.refreshBanListSafely = function()",
+  "WailsSessionSecurityPrivate.refreshBanListSafely = function(force)",
   "function Wails:drawLogo()",
 );
 assert.match(safeBanRefreshBlock, /if WailsSessionSecurityPrivate\.banRefreshInFlight then return false end/);
@@ -5756,18 +5815,34 @@ const banRefreshVector = `
   local nestedRefreshResult = nil
   local offlineReasons = {}
   local hardLocks = {}
+  local clock = 0
+  function GetGameTimer() return clock end
+  local overlayEntries = {}
   local WailsSessionSecurityPrivate = {
     controlPlaneConnectionEpoch = 1,
     banCacheMutationRevision = 0,
+    banCacheAdditiveRevision = 0,
     authConfigurationReady = true,
     banRefreshInFlight = false,
+    banRefreshMinimumIntervalMs = 5000,
+    lastBanRefreshStartedAt = nil,
+    timerElapsed = function(a, b) return a - b end,
   }
   local OFFLINE_STATE = {
     spoolHealthy = true,
     active = true,
     deadlineEnforced = true,
   }
-  function OFFLINE_STATE.mergeReconciliationOverlay() end
+  -- Model the production overlay: queueOfflineBan registers a locally issued ban, and every
+  -- authoritative snapshot gets those rows re-applied on top. This is why an additive local ban
+  -- cannot invalidate an in-flight refresh.
+  function OFFLINE_STATE.mergeReconciliationOverlay(target)
+    for identifier, entry in pairs(overlayEntries) do target[identifier] = entry end
+  end
+  local function stageLocalBan(identifier, entry)
+    overlayEntries[identifier] = entry
+    WailsSessionSecurityPrivate.cacheBannedIdentifier(identifier, entry)
+  end
   function WailsSessionSecurityPrivate.resyncAfterControlPlaneFault(reason)
     error("unexpected resync: " .. tostring(reason))
   end
@@ -5796,10 +5871,7 @@ const banRefreshVector = `
       WailsSessionSecurityPrivate.controlPlaneConnectionEpoch =
         WailsSessionSecurityPrivate.controlPlaneConnectionEpoch + 1
     elseif mode == "fetch-local-ban" then
-      WailsSessionSecurityPrivate.cacheBannedIdentifier(
-        "license:local-fetch",
-        { category = "local-fetch" }
-      )
+      stageLocalBan("license:local-fetch", { category = "local-fetch" })
     end
     return { ok = true, data = authoritativeSnapshot }
   end
@@ -5809,12 +5881,9 @@ const banRefreshVector = `
       WailsSessionSecurityPrivate.controlPlaneConnectionEpoch =
         WailsSessionSecurityPrivate.controlPlaneConnectionEpoch + 1
     elseif mode == "flush-local-ban" then
-      WailsSessionSecurityPrivate.cacheBannedIdentifier(
-        "license:local-flush",
-        { category = "local-flush" }
-      )
+      stageLocalBan("license:local-flush", { category = "local-flush" })
     elseif mode == "fresh-reentrant" then
-      nestedRefreshResult = WailsSessionSecurityPrivate.refreshBanListSafely()
+      nestedRefreshResult = WailsSessionSecurityPrivate.refreshBanListSafely(true)
     end
     return true
   end
@@ -5830,6 +5899,7 @@ const banRefreshVector = `
   end
   local function logDev() end
   local function logOk() end
+  ${banRefreshAuthorityBlock}
   ${refreshBanListBlock}
   ${safeBanRefreshBlock}
 
@@ -5839,8 +5909,11 @@ const banRefreshVector = `
     banListLoaded = true
     WailsSessionSecurityPrivate.controlPlaneConnectionEpoch = nextEpoch
     WailsSessionSecurityPrivate.banCacheMutationRevision = 0
+    WailsSessionSecurityPrivate.banCacheAdditiveRevision = 0
     WailsSessionSecurityPrivate.authConfigurationReady = true
     WailsSessionSecurityPrivate.banRefreshInFlight = false
+    WailsSessionSecurityPrivate.lastBanRefreshStartedAt = nil
+    overlayEntries = {}
     OFFLINE_STATE.spoolHealthy = true
     OFFLINE_STATE.active = true
     OFFLINE_STATE.deadlineEnforced = true
@@ -5857,38 +5930,66 @@ const banRefreshVector = `
     assert(bannedIdentifiers["license:fresh"] == nil)
   end
 
+  -- A replaced socket is a real control-plane fault and must still abandon the snapshot.
   resetScenario(10)
   mode = "fetch-reconnect"
-  assert(not WailsSessionSecurityPrivate.refreshBanListSafely())
+  assert(not WailsSessionSecurityPrivate.refreshBanListSafely(true))
   assertOldCacheOnly()
   assert(gateOpens == 0 and flushCalls == 0)
   assert(WailsSessionSecurityPrivate.banRefreshInFlight == false)
+  assert(#offlineReasons == 1)
 
   resetScenario(20)
   mode = "flush-reconnect"
-  assert(not WailsSessionSecurityPrivate.refreshBanListSafely())
+  assert(not WailsSessionSecurityPrivate.refreshBanListSafely(true))
   assertOldCacheOnly()
   assert(gateOpens == 0 and flushCalls == 1)
+  assert(#offlineReasons == 1)
 
+  -- A local ban issued while the snapshot is in flight is additive. It must NOT abandon the
+  -- refresh, must NOT announce a license-server interruption, and must survive the publish through
+  -- the reconciliation overlay. Treating it as a supersession manufactured a connection loss plus a
+  -- reconnect storm on every single ban.
   resetScenario(30)
   mode = "fetch-local-ban"
-  assert(not WailsSessionSecurityPrivate.refreshBanListSafely())
-  assertOldCacheOnly()
+  assert(WailsSessionSecurityPrivate.refreshBanListSafely(true))
   assert(bannedIdentifiers["license:local-fetch"].category == "local-fetch")
-  assert(WailsSessionSecurityPrivate.banCacheMutationRevision == 1)
-  assert(gateOpens == 0 and flushCalls == 0)
+  assert(bannedIdentifiers["license:fresh"].category == "AntiCheatTamper")
+  assert(WailsSessionSecurityPrivate.banCacheAdditiveRevision == 1)
+  assert(#offlineReasons == 0 and #hardLocks == 0)
+  assert(gateOpens == 1 and flushCalls == 1)
+  assert(OFFLINE_STATE.active == false)
 
   resetScenario(40)
   mode = "flush-local-ban"
-  assert(not WailsSessionSecurityPrivate.refreshBanListSafely())
-  assertOldCacheOnly()
+  assert(WailsSessionSecurityPrivate.refreshBanListSafely(true))
   assert(bannedIdentifiers["license:local-flush"].category == "local-flush")
-  assert(WailsSessionSecurityPrivate.banCacheMutationRevision == 1)
-  assert(gateOpens == 0 and flushCalls == 1)
+  assert(bannedIdentifiers["license:fresh"].category == "AntiCheatTamper")
+  assert(WailsSessionSecurityPrivate.banCacheAdditiveRevision == 1)
+  assert(#offlineReasons == 0 and #hardLocks == 0)
+  assert(gateOpens == 1 and flushCalls == 1)
+
+  -- The interval floor is what keeps OFFLINE_STATE.active from turning the 250ms recovery backoff
+  -- into a getBans burst the Panel answers by closing the socket.
+  resetScenario(45)
+  mode = "none"
+  clock = 100000
+  assert(WailsSessionSecurityPrivate.refreshBanListSafely())
+  local callsAfterFirst = ingressCalls
+  clock = clock + 4999
+  assert(not WailsSessionSecurityPrivate.refreshBanListSafely())
+  assert(ingressCalls == callsAfterFirst, "a throttled refresh must not reach ingress")
+  assert(#offlineReasons == 0 and #hardLocks == 0)
+  assert(WailsSessionSecurityPrivate.refreshBanListSafely(true))
+  assert(ingressCalls == callsAfterFirst + 1, "force must bypass the interval floor")
+  clock = clock + 5000
+  assert(WailsSessionSecurityPrivate.refreshBanListSafely())
+  assert(ingressCalls == callsAfterFirst + 2)
+  clock = 0
 
   resetScenario(50)
   mode = "fresh-reentrant"
-  assert(WailsSessionSecurityPrivate.refreshBanListSafely())
+  assert(WailsSessionSecurityPrivate.refreshBanListSafely(true))
   assert(nestedRefreshResult == false)
   assert(ingressCalls == 1 and flushCalls == 1)
   assert(bannedIdentifiers["license:old"] == nil)
@@ -5896,6 +5997,7 @@ const banRefreshVector = `
   assert(banListLoaded == true)
   assert(WailsSessionSecurityPrivate.banCacheMutationRevision == 1)
   assert(WailsSessionSecurityPrivate.banRefreshInFlight == false)
+  assert(#offlineReasons == 0 and #hardLocks == 0)
   assert(OFFLINE_STATE.active == false and OFFLINE_STATE.deadlineEnforced == false)
   assert(gateOpens == 1)
   return true

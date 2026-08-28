@@ -1,14 +1,19 @@
 export const MESSAGE_WORK_RATE_LIMITS = {
-  // Normal cadence is one heartbeat per 15 seconds. Six per minute leaves reconnect/jitter
-  // headroom while preventing a tiny payload from becoming an unlimited ServerInfo write.
-  heartbeat: { capacity: 6, windowMs: 60_000 },
+  // Normal cadence is one heartbeat per 15 seconds (4/min). Recovery heartbeats run on their own
+  // backoff on top of that, so six left almost no headroom: a single ban put the resource into
+  // offline reconciliation and the resulting recovery attempts closed the socket for exceeding
+  // this budget. Ten still bounds a tiny payload from becoming an unlimited ServerInfo write.
+  heartbeat: { capacity: 10, windowMs: 60_000 },
   healthReport: { capacity: 4, windowMs: 60_000 },
   // Console moderation is human-driven. A separate cap prevents a compromised licensed server
   // from turning authenticated unban lookups into an unbounded database-write path.
   unban: { capacity: 20, windowMs: 60_000 },
-  // Ban cache refresh runs every 10 seconds. Eight per minute covers that cadence and one
-  // immediate recovery refresh without allowing repeated full relational reads.
-  getBans: { capacity: 8, windowMs: 60_000 },
+  // Ban cache refresh runs every 10 seconds (6/min), and the resource now enforces its own five
+  // second floor across every caller, capping it at 12/min even while reconciling a queued ban.
+  // Sixteen leaves room for that plus a forced boot/unban refresh without allowing repeated full
+  // relational reads. Eight used to sit below the resource's own worst case, which turned a normal
+  // ban into a closed socket.
+  getBans: { capacity: 16, windowMs: 60_000 },
   // Proposals are batched by the resource and only sent for routes it has not already
   // proposed this boot, so a healthy server sends a handful right after startup.
   proposeEventRoutes: { capacity: 12, windowMs: 60_000 },
