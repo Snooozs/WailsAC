@@ -53,10 +53,15 @@ describe("fixed-window ingress rate buckets", () => {
   });
 
   it("gives bodyless and hash/bundle work independent finite budgets", () => {
+    // These must stay above the resource's own worst case, not at its nominal cadence. The
+    // resource refreshes bans every 10s (6/min) behind a 5s floor shared by every caller, so its
+    // ceiling is 12/min plus a forced boot/unban refresh; heartbeats are 4/min plus recovery
+    // attempts. At 8 and 6 a single ban - which puts the resource into offline reconciliation -
+    // exceeded both budgets and got the socket closed as message_work_rate_exceeded.
     expect(MESSAGE_WORK_RATE_LIMITS).toMatchObject({
-      heartbeat: { capacity: 6, windowMs: 60_000 },
+      heartbeat: { capacity: 10, windowMs: 60_000 },
       unban: { capacity: 20, windowMs: 60_000 },
-      getBans: { capacity: 8, windowMs: 60_000 },
+      getBans: { capacity: 16, windowMs: 60_000 },
       getPolicy: { capacity: 6, windowMs: 60_000 },
       getUpdate: { capacity: 2, windowMs: 60_000 },
       reportIntegrity: { capacity: 2, windowMs: 60_000 },

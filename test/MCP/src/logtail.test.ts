@@ -68,4 +68,34 @@ describe("LogTail", () => {
     await settle();
     expect(tail.lines()).toEqual(["new"]);
   });
+
+  it("follows a resolver and switches to the next file when the game rotates it", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "wails-logtail-"));
+    dirs.push(dir);
+    const first = path.join(dir, "CitizenFX_log_2026-08-28T181613.log");
+    const second = path.join(dir, "CitizenFX_log_2026-08-28T193740.log");
+    writeFileSync(first, "old-session\n");
+    let current = first;
+    const tail = new LogTail(() => current, { intervalMs: 20 });
+    tails.push(tail);
+    tail.start();
+    await settle();
+    expect(tail.lines()).toEqual(["old-session"]);
+    expect(tail.path).toBe(first);
+
+    writeFileSync(second, "new-session\n");
+    current = second;
+    await settle();
+    expect(tail.lines()).toEqual(["new-session"]);
+    expect(tail.path).toBe(second);
+  });
+
+  it("waits without following anything while the resolver has no answer", async () => {
+    const tail = new LogTail(() => null, { intervalMs: 20 });
+    tails.push(tail);
+    tail.start();
+    await settle();
+    expect(tail.path).toBeNull();
+    expect(tail.lines()).toEqual([]);
+  });
 });

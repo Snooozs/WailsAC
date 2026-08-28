@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { readdirSync } from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
 
@@ -18,6 +19,23 @@ const ENDPOINT = /^[A-Za-z0-9.\-]{1,253}:\d{1,5}$/;
 export function connectUrl(endpoint: string): string {
   if (!ENDPOINT.test(endpoint)) throw new Error(`invalid_endpoint:${endpoint}`);
   return `fivem://connect/${endpoint}`;
+}
+
+// Current FiveM builds write one CitizenFX_log_<timestamp>.log per launch instead of a single
+// CitizenFX.log. The timestamp is fixed-width, so the last name in sort order is the newest run.
+const ROTATED_LOG = /^CitizenFX_log_.+\.log$/;
+
+export function newestLogIn(dir: string, readdir: (target: string) => string[] = readdirSync): string | null {
+  let entries: string[];
+  try {
+    entries = readdir(dir);
+  } catch {
+    // No logs directory means the client has never run here.
+    return null;
+  }
+  const rotated = entries.filter((name) => ROTATED_LOG.test(name)).sort();
+  const newest = rotated[rotated.length - 1];
+  return newest === undefined ? null : path.join(dir, newest);
 }
 
 export type Platform = {
@@ -42,7 +60,10 @@ export function createPlatform(overrides: PlatformOverrides = {}): Platform {
     if (!isWindows) throw new Error("platform_unsupported:logPath");
     const base = process.env.LOCALAPPDATA;
     if (!base) throw new Error("missing_localappdata");
-    return path.join(base, "FiveM", "FiveM.app", "logs", "CitizenFX.log");
+    const dir = path.join(base, "FiveM", "FiveM.app", "logs");
+    // Falling back to the old fixed name keeps older clients working, and gives the tail a path to
+    // wait on when the logs directory is still empty.
+    return newestLogIn(dir) ?? path.join(dir, "CitizenFX.log");
   });
 
   const screenshot: Platform["screenshot"] = overrides.screenshot ?? (async (outPath) => {

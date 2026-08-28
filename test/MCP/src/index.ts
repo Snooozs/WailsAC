@@ -36,17 +36,24 @@ async function main(): Promise<void> {
 
   const session = new BridgeSession();
   const platform = createPlatform();
-  const logPath = (() => {
+  // Re-resolved on every poll: FiveM writes a new log file per launch, so the target changes
+  // while this process stays up.
+  const resolveLogPath = (): string | null => {
     if (process.env.WAILS_MCP_LOG) return process.env.WAILS_MCP_LOG;
     try {
       return platform.logPath();
     } catch {
       return null;
     }
-  })();
-  const tail = new LogTail(logPath ?? "");
-  if (logPath) tail.start();
-  else process.stderr.write("CitizenFX.log not resolved on this platform; fivem_console will stay empty.\n");
+  };
+  const tail = new LogTail(resolveLogPath);
+  const initialLogPath = resolveLogPath();
+  if (initialLogPath !== null) {
+    tail.start();
+    process.stderr.write("following client log " + initialLogPath + "\n");
+  } else {
+    process.stderr.write("client log not resolved on this platform; fivem_console will stay empty.\n");
+  }
 
   const port = Number(process.env.WAILS_MCP_PORT ?? 0);
   const bridge = await startBridge({ session, token, port: Number.isFinite(port) ? port : 0 });

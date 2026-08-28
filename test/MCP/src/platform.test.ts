@@ -1,5 +1,6 @@
 import { describe, it, expect, vi } from "vitest";
-import { createPlatform, connectUrl } from "./platform.js";
+import path from "node:path";
+import { createPlatform, connectUrl, newestLogIn } from "./platform.js";
 
 describe("platform", () => {
   it("builds a FiveM connect URL from an endpoint", () => {
@@ -28,5 +29,20 @@ describe("platform", () => {
     const platform = createPlatform({ isWindows: false });
     await expect(platform.launch("fivem://connect/127.0.0.1:30120")).rejects.toThrow(/platform_unsupported/);
     expect(() => platform.logPath()).toThrow(/platform_unsupported/);
+  });
+
+  it("picks the newest rotated log, which is how current FiveM builds write them", () => {
+    const readdir = () => [
+      "CitizenFX_log_2026-08-28T181613.log",
+      "CitizenFX_log_2026-08-28T193740.log",
+      "CitizenFX_log_2026-08-28T190242.log",
+      "crash.dmp",
+    ];
+    expect(newestLogIn("C:/logs", readdir)).toBe(path.join("C:/logs", "CitizenFX_log_2026-08-28T193740.log"));
+  });
+
+  it("reports no rotated log rather than guessing one", () => {
+    expect(newestLogIn("C:/logs", () => ["crash.dmp"])).toBeNull();
+    expect(newestLogIn("C:/logs", () => { throw new Error("ENOENT"); })).toBeNull();
   });
 });

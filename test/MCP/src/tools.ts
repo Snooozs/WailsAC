@@ -94,7 +94,8 @@ export function createTools(deps: ToolDeps): ToolDefinition[] {
         client: deps.session.client,
         pendingCommands: deps.session.pendingCount,
         followingLog: deps.tail.following,
-        logPath: (() => {
+        // The file actually being followed, which is the newest one the tail resolved.
+        logPath: deps.tail.path ?? (() => {
           try { return deps.platform.logPath(); } catch { return null; }
         })(),
       }),
