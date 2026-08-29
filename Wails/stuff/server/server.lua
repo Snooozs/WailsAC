@@ -352,7 +352,7 @@ local WailsSessionSecurityPrivate = {
         MumbleSetAudioOutputDistance = { detection = 'AntiVoiceExploits', group = 'voice-range', mode = 'voice-range' },
     },
     maxConcurrentEvidenceCaptures = 4,
-    -- A detection gets one exact five-second capture. Retrying would keep the player isolated after
+    -- A detection gets one exact capture. Retrying would keep the player isolated after
     -- that confirmed window instead of enforcing immediately when the first upload fails.
     maxEvidenceCaptureAttempts = 1,
     maxEvidenceCaptureChunks = 256,
@@ -7796,7 +7796,7 @@ AddEventHandler('playerDropped', function()
     local disconnectedEvidence = nil
 
     -- The basis ban and reconnect cache were committed before the capture began. If the player
-    -- leaves during the five-second solo-session window, atomically close every complete WebM
+    -- leaves during the solo-session capture window, atomically close every complete WebM
     -- chunk that already reached the FXServer spool before the transport session tears it down.
     -- Missing future client frames are impossible to recover, but the authenticated prefix remains
     -- useful evidence and follows the same durable background upload path as a complete clip.

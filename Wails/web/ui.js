@@ -765,7 +765,7 @@
   // concurrent viewer (one game, potentially many spectators).
   // =========================================================================
 
-  // A ban request creates an on-demand, exact five-second 720p/40fps evidence source. Nothing is
+  // A ban request creates an on-demand, exact four-second 720p/30fps evidence source. Nothing is
   // captured merely because gameplay proof is enabled. A real multistream viewer still receives
   // the requested 1080p/30fps source until the last viewer disconnects.
   const NORMAL_CAPTURE_WIDTH = 1280;
@@ -995,9 +995,9 @@
   // requests a capture for a ban workflow.
   // =========================================================================
 
-  const EVIDENCE_CAPTURE_DURATION_MS = 5_000;
+  const EVIDENCE_CAPTURE_DURATION_MS = 4_000;
   // MediaRecorder/WebM timestamps can end a fraction below the wall-clock stop boundary, which
-  // makes a nominal five-second clip render as 0:04 in browsers. One small encoder-close margin
+  // makes a nominal clip render one second short in browsers. One small encoder-close margin
   // guarantees at least five playable seconds without adding another full recorder slice.
   const EVIDENCE_RECORDER_CLOSE_MARGIN_MS = 100;
   const EVIDENCE_SLICE_MS = 500;
@@ -1015,7 +1015,7 @@
   const EVIDENCE_CAPTURE_WIDTH = 1280;
   const EVIDENCE_CAPTURE_HEIGHT = 720;
   const EVIDENCE_CAPTURE_FPS = 30;
-  const EVIDENCE_VIDEO_BITS_PER_SECOND = 1_000_000;
+  const EVIDENCE_VIDEO_BITS_PER_SECOND = 750_000;
   // Must stay small even after base64 inflates it (~4/3x) plus the JSON envelope + session token
   // riding along in the same TriggerServerEvent call (see client.lua's evidence_upload relay) -
   // the previous 18KB raw (~24.5KB base64) was already over FXServer's reliable-network-event
@@ -1199,7 +1199,7 @@
   // Chunks belonging ONLY to the current recorder generation, in emission order. WebM chunks from
   // different MediaRecorder instances must never be spliced: only the first blob of an instance
   // carries its EBML header and later frames depend on that same encoder timeline. Every ban owns
-  // one freshly validated five-second generation. The generation guards below also cover a failed
+  // one freshly validated capture generation. The generation guards below also cover a failed
   // header attempt whose asynchronous `stop` event arrives after its replacement has started.
   let evidenceSegmentChunks = [];
   // Set for the duration of an in-flight capture (assembling + uploading video/screenshot) so the
@@ -1703,13 +1703,13 @@
       }
       if (!validFreshSegment) throw new Error('evidence_recorder_webm_header_unavailable');
 
-      // Open the local FXServer spool immediately and stream recorder slices during the five-second
+      // Open the local FXServer spool immediately and stream recorder slices during the
       // capture. Once the final WebM container bytes are durable, the existing server pipeline
       // completes the upload/ban acknowledgement and drops the isolated player with no extra wait.
       let captureDurationComplete = false;
       captureDurationPromise = (async () => {
         // Header validation consumes the first recorder slice, but that slice is already part of
-        // this same capture. Count it toward the exact five-second window instead of recording five
+        // this same capture. Count it toward the exact capture window instead of recording a full
         // additional seconds after validation.
         const remainingDuration = Math.max(
           0,
@@ -1758,7 +1758,7 @@
         'videoChunks=' + completed.totalChunks,
       );
     } catch (error) {
-      // Do not rotate the recorder while the five-second task can still finalize it. Waiting here
+      // Do not rotate the recorder while the capture task can still finalize it. Waiting here
       // preserves segment ownership; the server-side safety timeout still bounds a failed capture.
       if (captureDurationPromise) {
         try {

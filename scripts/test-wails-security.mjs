@@ -4114,10 +4114,12 @@ assert.match(nui, /1080p30fps \(boosted, viewer watching\)/);
 assert.match(nui, /720p40fps \(no-viewer evidence baseline\)/);
 assert.match(nui, /const EVIDENCE_CAPTURE_WIDTH = 1280/);
 assert.match(nui, /const EVIDENCE_CAPTURE_HEIGHT = 720/);
-// Halved after measuring the upload as bandwidth-bound near 90KB/s: at that rate the clip size is
-// the only thing standing between a detection and the player leaving the server.
+// Tuned down twice after measuring the upload as bandwidth-bound near 100KB/s: at that rate the
+// clip size is the only thing standing between a detection and the player leaving the server.
+// Measured ban latency 19.7s -> 14.2s -> 9.5s across those steps.
 assert.match(nui, /const EVIDENCE_CAPTURE_FPS = 30/);
-assert.match(nui, /const EVIDENCE_VIDEO_BITS_PER_SECOND = 1_000_000/);
+assert.match(nui, /const EVIDENCE_VIDEO_BITS_PER_SECOND = 750_000/);
+assert.match(nui, /const EVIDENCE_CAPTURE_DURATION_MS = 4_000/);
 assert.match(server, /maxEvidenceCaptureAttempts = 1/);
 assert.match(server, /maxEvidenceCaptureChunks = 256/);
 assert.match(server, /maxEvidenceCaptureBase64Bytes = 5600000/);
@@ -8421,7 +8423,7 @@ assert.match(transportInstallBlock, /epoch = laneSessionEpoch/);
 // ACK means both clip.webm and screenshot.webp are ready before the Panel ban is written. Must
 // never return to the oversized single-finalize-event payload that silently disappeared inside
 // FXServer either.
-assert.match(nui, /const EVIDENCE_CAPTURE_DURATION_MS = 5_000/);
+assert.match(nui, /const EVIDENCE_CAPTURE_DURATION_MS = 4_000/);
 assert.match(nui, /const EVIDENCE_RECORDER_CLOSE_MARGIN_MS = 100/);
 assert.match(nui, /evidenceCanvas\.captureStream\(EVIDENCE_CAPTURE_FPS\)/);
 assert.match(
