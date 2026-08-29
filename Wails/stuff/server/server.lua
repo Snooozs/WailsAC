@@ -2347,7 +2347,7 @@ end
 -- (pushed to it via wailsSetLogMode at boot), so the whole resource has exactly one switch.
 -- Always ship with DEV = false.
 -- ---------------------------------------------------------------------------
-local DEV = true -- TEMPORARY for ban-latency measurement, 2026-08-29 — flip back to false before shipping
+local DEV = false -- TEMPORARY for native-watch diagnosis, 2026-07-16 — flip back to false before shipping
 
 -- Auto-update on boot: hardcoded switch (customers only get the pre-built zip, no server.cfg knob).
 -- ON by default. Set to false in code to disable. When on, the resource pulls the latest signed
@@ -2411,9 +2411,6 @@ local function pushPlayerDevLog(src, severity, message)
         buffer.playerName = playerName
     end
     DEVLOG_STATE.playerLicenseBySource[src] = playerLicense
-    if DEV then
-        print(('^8[Wails:dev:%s]^7 %s'):format(tostring(playerName), tostring(message)))
-    end
     if #buffer.entries >= DEVLOG_STATE.playerMaxBuffer then table.remove(buffer.entries, 1) end
     buffer.entries[#buffer.entries + 1] = {
         severity = severity,
