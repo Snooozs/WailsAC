@@ -1,10 +1,11 @@
 import { EventEmitter } from "node:events";
 import { createServer, type Server } from "node:http";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import WebSocket from "ws";
 
 import {
   attachRawUpgradeErrorGuard,
+  createIncumbentProbe,
   claimIngressUpgrade,
   createRequestResponse,
   createIngressWebSocketServer,
@@ -346,4 +347,110 @@ describe("ingress WebSocket protocol shell", () => {
       httpServer.close((error) => (error ? reject(error) : resolve()));
     });
   }, 10_000);
+});
+
+describe("createIncumbentProbe", () => {
+  type FakeSocket = {
+    readyState: number;
+    pings: number;
+    terminated: boolean;
+    handlers: Array<() => void>;
+    ping(): void;
+    terminate(): void;
+    once(event: string, handler: () => void): void;
+    off(event: string, handler: () => void): void;
+    pong(): void;
+  };
+
+  function fakeSocket(readyState = 1): FakeSocket {
+    return {
+      readyState,
+      pings: 0,
+      terminated: false,
+      handlers: [],
+      ping() {
+        this.pings += 1;
+      },
+      terminate() {
+        this.terminated = true;
+      },
+      once(event, handler) {
+        if (event === "pong") this.handlers.push(handler);
+      },
+      off(event, handler) {
+        if (event !== "pong") return;
+        this.handlers = this.handlers.filter((entry) => entry !== handler);
+      },
+      pong() {
+        for (const handler of [...this.handlers]) handler();
+      },
+    };
+  }
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("terminates an incumbent that does not answer the probe", () => {
+    const socket = fakeSocket();
+    const probe = createIncumbentProbe(() => socket as never, 2_000);
+
+    probe("license-a");
+    expect(socket.pings).toBe(1);
+    expect(socket.terminated).toBe(false);
+
+    vi.advanceTimersByTime(2_000);
+    expect(socket.terminated).toBe(true);
+  });
+
+  it("keeps a live incumbent, so a genuine second boot is still refused", () => {
+    const socket = fakeSocket();
+    const probe = createIncumbentProbe(() => socket as never, 2_000);
+
+    probe("license-a");
+    socket.pong();
+    vi.advanceTimersByTime(2_000);
+
+    expect(socket.terminated).toBe(false);
+  });
+
+  it("does not stack deadlines when a reconnect loop keeps retrying", () => {
+    const socket = fakeSocket();
+    const probe = createIncumbentProbe(() => socket as never, 2_000);
+
+    probe("license-a");
+    probe("license-a");
+    probe("license-a");
+
+    expect(socket.pings).toBe(1);
+  });
+
+  it("leaves a socket that was superseded while the probe was in flight", () => {
+    const incumbent = fakeSocket();
+    const replacement = fakeSocket();
+    let current: FakeSocket = incumbent;
+    const probe = createIncumbentProbe(() => current as never, 2_000);
+
+    probe("license-a");
+    current = replacement;
+    vi.advanceTimersByTime(2_000);
+
+    expect(incumbent.terminated).toBe(false);
+    expect(replacement.terminated).toBe(false);
+  });
+
+  it("ignores a socket that is not open", () => {
+    const socket = fakeSocket(3);
+    const probe = createIncumbentProbe(() => socket as never, 2_000);
+
+    probe("license-a");
+    vi.advanceTimersByTime(2_000);
+
+    expect(socket.pings).toBe(0);
+    expect(socket.terminated).toBe(false);
+  });
 });

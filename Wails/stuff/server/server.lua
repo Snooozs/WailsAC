@@ -3874,7 +3874,7 @@ local function flushOneOfflineBan(record)
         local removed, removeReason = OFFLINE_STATE.removeDurableRecord(record)
         OFFLINE_STATE.releaseRecord(record, owner)
         if not removed and removeReason ~= 'superseded' then return false end
-        logOk(('queued offline ban uploaded: %s | %s'):format(
+        logOk(('ban synced to panel: %s | %s'):format(
             tostring(record.playerName),
             ('%s | BAN-ID: %s'):format(tostring(record.reason), tostring(record.banId))
         ))
@@ -3941,7 +3941,11 @@ local function flushOfflineBanQueue()
     end
     if OFFLINE_STATE.announcedUploadQueueSize ~= #replayQueue then
         OFFLINE_STATE.announcedUploadQueueSize = #replayQueue
-        logWarn(('Reconciling %d durably queued ban(s)...'):format(#replayQueue))
+        if #replayQueue == 1 and ingress():wailsIsConnected() then
+            log('Syncing 1 durably recorded ban to the panel...')
+        else
+            logWarn(('Reconciling %d durably queued ban(s)...'):format(#replayQueue))
+        end
     else
         logDev(('retrying %d durable ban reconciliation upload(s)'):format(#replayQueue))
     end

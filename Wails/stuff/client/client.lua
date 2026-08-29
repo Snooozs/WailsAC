@@ -14321,7 +14321,30 @@ threadRuntime.create(function()
         universalWarns = 0,
         universalWindowAt = 0,
         lastCoords = nil,
+        settleUntil = 0,
+        armed = false,
     }
+
+    -- Every variant below reads a single sample and bans on it. That is only defensible while the
+    -- ped is in steady state: a spawn, a respawn, a character switch and a vehicle exit all pass
+    -- through transitional task/flag combinations that are indistinguishable from the cheat
+    -- signatures here (a landing ped is falling, running a ragdoll task and not ragdolling; a
+    -- framework-frozen spawn ped is falling with zero velocity). Those transitions produced real
+    -- bans on legitimate ESX joins. Arm a settle window whenever the ped leaves steady state and
+    -- evaluate nothing until it is back, instead of weakening the individual predicates.
+    local SETTLE_MS = 8000
+
+    local function beginSettleWindow()
+        state.settleUntil = privatePinnedNative('GetGameTimer')() + SETTLE_MS
+    end
+
+    local function settling(now)
+        if state.settleUntil == 0 then return false end
+        local remaining = (state.settleUntil - now) % 4294967296
+        if remaining > 0 and remaining < 2147483648 then return true end
+        state.settleUntil = 0
+        return false
+    end
 
     local function resetCurrentNoClip(ped, preserveEvidence)
         state.ped = ped or 0
@@ -14340,8 +14363,16 @@ threadRuntime.create(function()
         local cycleOk, cycleError = true, nil
         local noClipActive = isDetectionEnabled('NoClip')
         if not noClipActive then
+            state.armed = false
             resetCurrentNoClip(0)
         else
+            if not state.armed then
+                -- First cycle after the policy snapshot enabled NoClip. On a normal join that
+                -- lands mid-spawn, so the very first sample would otherwise judge a ped the
+                -- framework is still placing.
+                state.armed = true
+                beginSettleWindow()
+            end
             cycleOk, cycleError = Trusted.pcall(function()
                 local ped = privatePinnedNative('PlayerPedId')()
                 local playerId = privatePinnedNative('PlayerId')()
@@ -14350,11 +14381,14 @@ threadRuntime.create(function()
                     or privatePinnedNative('IsPedInAnyVehicle')(ped, false)
                     or privatePinnedNative('IsCutscenePlaying')()
                     or privatePinnedNative('IsPlayerSwitchInProgress')()
+                    or privatePinnedNative('IsEntityPositionFrozen')(ped)
                 then
+                    beginSettleWindow()
                     resetCurrentNoClip(ped)
                     return
                 end
                 if state.ped ~= ped then
+                    beginSettleWindow()
                     -- A live SetPlayerModel replacement is not movement authorization. Keep the
                     -- prior world/camera evidence so repeating a same-model replacement cannot
                     -- zero the universal NoClip counters on every sample.
@@ -14370,6 +14404,15 @@ threadRuntime.create(function()
                     state.universalWarns = 0
                 end
                 if not state.safeCoords then state.safeCoords = coords end
+
+                if settling(now) then
+                    -- Keep the continuity baselines moving with the ped so the first sample after
+                    -- the window is compared against the settled position, not a stale one.
+                    state.safeCoords = coords
+                    state.lastCoords = coords
+                    state.universalWarns = 0
+                    return
+                end
 
                 if privatePinnedNative('IsPedClimbing')(ped)
                     and not privatePinnedNative('IsPlayerClimbing')(playerId)
@@ -14408,6 +14451,7 @@ threadRuntime.create(function()
                 end
                 if privatePinnedNative('IsPedRagdoll')(ped) and privatePinnedNative('IsPedFalling')(ped)
                     and not privatePinnedNative('IsPedRunningRagdollTask')(ped)
+                    and not privatePinnedNative('IsPedGettingUp')(ped)
                 then
                     trustedBanPlayer('NoClip', 'Player tried to use noclip (V8)')
                 end
@@ -14429,6 +14473,7 @@ threadRuntime.create(function()
                 if not privatePinnedNative('IsEntityInAir')(ped) and privatePinnedNative('IsPedFalling')(ped)
                     and privatePinnedNative('IsPedRunningRagdollTask')(ped)
                     and not privatePinnedNative('IsPedRagdoll')(ped)
+                    and not privatePinnedNative('IsPedGettingUp')(ped)
                 then
                     trustedBanPlayer('NoClip', 'Player tried to use noclip (V11)')
                 end

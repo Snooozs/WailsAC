@@ -66,6 +66,7 @@ import {
   runUpgradeSafely,
   attachWebSocketErrorCleanup,
   attachWebSocketLiveness,
+  createIncumbentProbe,
   type IncomingMessage,
 } from "./ws-protocol.js";
 import {
@@ -227,6 +228,11 @@ function closeForOwnershipLoss(
     state.ws.terminate();
   }
 }
+
+/** Wires the shared refused-boot probe to this instance's live socket map. See
+ *  `createIncumbentProbe` for why a refused upgrade is the right moment to challenge the
+ *  incumbent instead of waiting for the next scheduled liveness tick. */
+const probeIncumbentSocket = createIncumbentProbe((licenseId) => fivemSockets.get(licenseId));
 
 async function verifySocketOwnership(
   state: SocketPolicyState
@@ -762,6 +768,7 @@ export function attachIngressWebSocket(server: Server) {
         console.warn(
           `[ingress-auth] refused upgrade for license ${license.id}: previous resource boot still holds the socket lease`
         );
+        probeIncumbentSocket(license.id);
         rejectIngressUpgrade(
           socket,
           "concurrent_boot_active",

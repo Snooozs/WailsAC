@@ -950,6 +950,19 @@ deployed/getestet.
   plus Modell-Hash beziehungsweise Particle-Hash. `entityCreating`/`ptFxEvent` verbrauchen nur
   einen exakt passenden Eintrag; fremde Modelle, Typen und weitere Spawns laufen normal durch die
   Detection-Policy.
+- **Die client-seitige NoClip-Lane (`noClipV1V15`) urteilt nur im eingeschwungenen Zustand.** Die
+  Varianten V1-V15 bannen bewusst auf einem einzigen Sample ohne Strike-Serie (so 2026-08-10
+  entschieden und in `test-wails-security.mjs`/`test-legacy-detection-coverage.mjs` festgepinnt) —
+  das ist nur haltbar, solange der Ped nicht gerade durch eine Übergangsphase läuft. Spawn,
+  Respawn, Character-Switch, Fahrzeugausstieg und ein framework-eingefrorener Ped erzeugen exakt
+  die Task-/Flag-Kombinationen, die hier als Cheat-Signatur gelten (ein landender Ped ist
+  `IsPedFalling` + `IsPedRunningRagdollTask` + `not IsPedRagdoll`, ein eingefrorener Spawn-Ped ist
+  `IsPedFalling` mit Velocity 0). Deshalb: `IsEntityPositionFrozen` gehört zur Skip-Menge, und jedes
+  Verlassen des eingeschwungenen Zustands — inkl. Ped-Wechsel und dem ersten Zyklus nach dem
+  Policy-Snapshot — armiert ein 8s-Settle-Fenster, in dem nur die Kontinuitäts-Baselines
+  mitgeführt und keine Variante bewertet wird. Die Fix-Richtung ist bewusst „Übergänge ausschließen"
+  statt „Prädikate aufweichen"; wer hier Strikes wieder einführen will, kippt eine dokumentierte
+  Entscheidung und muss die beiden Test-Pins mit ändern.
 - NoClip-Proben dürfen den Spielerzustand nicht verändern. Insbesondere kein `SetEntityCoords` als
   Detection-Test. Einzelne Client-Native-Mismatches brauchen zeitliche Bestätigung; Teleport,
   Speed und der replizierte NoClip-Movement-Mismatch werden bei aktivem Legacy-Rollout zusätzlich
