@@ -10552,6 +10552,14 @@ const policyVector = `
     policySynchronized = true,
     legacyDetectionPolicy = { label = "initial" },
   }
+  -- Diagnostics only, and defined next to the log helpers rather than inside the extracted
+  -- block. Counted so the vector still proves every accepted snapshot reports itself.
+  local policyDumps = 0
+  function WailsSessionSecurityPrivate.logPolicySnapshot(snapshot, label)
+    assert(type(snapshot) == "table")
+    assert(type(label) == "string")
+    policyDumps = policyDumps + 1
+  end
   function WailsSessionSecurityPrivate.validateDetectionConfiguration(value)
     if type(value) ~= "table" then return nil end
     local copy = {}
@@ -10708,6 +10716,9 @@ const policyVector = `
   assert(#history == 3 and broadcasts == 3)
   assert(#resyncs == 2)
   assert(gateOpens >= 3)
+  -- One dump per ACCEPTED snapshot: the rejected malformed revision must not report itself as
+  -- applied policy, or the console would show a state the server never adopted.
+  assert(policyDumps == #history)
   return true
 `;
 assert.equal(

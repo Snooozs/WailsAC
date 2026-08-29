@@ -2040,6 +2040,7 @@ function WailsSessionSecurityPrivate.commitPolicySnapshot(snapshot, broadcast)
     detectionConfig = snapshot.configuration
     WailsSessionSecurityPrivate.legacyDetectionPolicy = snapshot.legacyDetectionPolicy
     Wails.RuntimeSettings = snapshot.runtimeSettings
+    WailsSessionSecurityPrivate.logPolicySnapshot(snapshot, 'policy applied')
     gameplayProofEnabled = effectiveGameplayProofEnabled
     WailsSessionSecurityPrivate.controlPlanePolicyRevision = snapshot.policyRevision
 
@@ -2423,6 +2424,41 @@ local function log(msg) print(WAILS_TAG .. msg); pushDevLog('info', msg) end
 local function logOk(msg) print(WAILS_TAG .. msg .. '^7'); pushDevLog('ok', msg) end
 local function logWarn(msg) print(WAILS_TAG .. '^1' .. msg .. '^7'); pushDevLog('warn', msg) end
 local function logDev(msg) if DEV then print('^8[Wails:dev]^7 ' .. tostring(msg)) end; pushDevLog('dev', msg) end
+
+-- The Panel sends three separate structures and only the detection toggles were ever visible.
+-- Runtime settings and the legacy list/limit policy went straight into their runtime slots without
+-- ever being printed, so "what is this server actually configured to do" could not be answered from
+-- the console. Dump all three, in full, on every accepted snapshot - which also covers a Panel
+-- change applied mid-session, not just the value present at boot.
+function WailsSessionSecurityPrivate.logPolicySnapshot(snapshot, label)
+    if not DEV or type(snapshot) ~= 'table' then return end
+    label = tostring(label or 'policy')
+    local function dump(name, value)
+        local encodeOk, encoded = pcall(json.encode, value)
+        if not encodeOk or type(encoded) ~= 'string' then
+            logDev(('%s %s: <unencodable>'):format(label, name))
+            return
+        end
+        local keyCount = 0
+        if type(value) == 'table' then
+            for _ in pairs(value) do keyCount = keyCount + 1 end
+        end
+        logDev(('%s %s: %d keys, %d bytes'):format(label, name, keyCount, #encoded))
+        -- Emitted in slices: a single multi-kilobyte line is where the console starts dropping
+        -- content, which would defeat the point of printing it at all.
+        for offset = 1, #encoded, 400 do
+            logDev('  ' .. encoded:sub(offset, offset + 399))
+        end
+    end
+    dump('configuration', snapshot.configuration)
+    dump('runtimeSettings', snapshot.runtimeSettings)
+    dump('legacyDetectionPolicy', snapshot.legacyDetectionPolicy)
+    logDev(('%s revision=%s gameplayProof=%s'):format(
+        label,
+        tostring(snapshot.policyRevision),
+        tostring(snapshot.gameplayProofEnabled)
+    ))
+end
 local function logPlayerDev(src, msg) logDev(msg); pushPlayerDevLog(src, 'dev', msg) end
 local function logPlayerWarn(src, msg) logWarn(msg); pushPlayerDevLog(src, 'warn', msg) end
 WailsSessionSecurityPrivate.logProtectionChannelDesync = function(src, code, details)
@@ -4285,7 +4321,7 @@ local function connect()
         WailsSessionSecurityPrivate.controlPlaneConnectionEpoch + 1
     WailsSessionSecurityPrivate.requestedReconnectDelayMs = 0
 
-    logDev('connected, configuration: ' .. json.encode(detectionConfig))
+    logDev('connected; policy contents were dumped by the accepted snapshot above')
     if not hasConnectedBefore then
         hasConnectedBefore = true
         printConnectedBanner(result.serverName or '?')
