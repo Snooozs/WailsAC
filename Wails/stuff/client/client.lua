@@ -1985,6 +1985,11 @@ local waitForGameplayDetection, commitGameplayDetection = (function()
     Trusted.rawset(trustedDebugReferenceBaseline, 'gameplayThreadPulseReader', readAggregatePulse)
     Trusted.rawset(nativeSnapshot, '__wailsGameplayThreadPulseReader', readAggregatePulse)
 
+    -- Cycle clocks, keyed by worker. waitFn stamps when the fence work starts and when it hands
+    -- control back to the worker body; commitFn closes both out. Diagnostics only - a missing or
+    -- stale entry simply produces no sample.
+    local gameplayCycleClocks = {}
+
     local waitFn = (function(
             fenceA, fenceB, fenceC, fenceD, fenceE,
             ownerA, ownerB, ownerC, ownerD, ownerE,
@@ -2002,6 +2007,15 @@ local waitForGameplayDetection, commitGameplayDetection = (function()
                 return Trusted.error('waitForGameplayDetection requires a duration', 2)
             end
             Trusted.Citizen.Wait(duration)
+            local cycleClock = gameplayCycleClocks[workerName]
+            if not cycleClock then
+                cycleClock = { fenceStartedAt = 0, bodyStartedAt = 0 }
+                gameplayCycleClocks[workerName] = cycleClock
+            end
+            local profiler = Trusted.clientProfiler
+            local profiling = profiler ~= nil and profiler.active() == true
+            cycleClock.fenceStartedAt = profiling and readClientTimer() or 0
+            cycleClock.bodyStartedAt = 0
             local callerInfo = Trusted.debug.getinfo(2, 'f')
             local caller = Trusted.type(callerInfo) == 'table' and callerInfo.func or nil
             local runningThread = Trusted.coroutine.running and Trusted.coroutine.running() or nil
@@ -2118,6 +2132,11 @@ local waitForGameplayDetection, commitGameplayDetection = (function()
                 return Trusted.error('gameplay cycle witness rejected wait/resume:'
                     .. Trusted.tostring(workerName), 2)
             end
+            if cycleClock.fenceStartedAt > 0 then
+                local handedBackAt = readClientTimer()
+                Trusted.clientProfiler.record('gameplay-cycle', cycleClock.fenceStartedAt)
+                cycleClock.bodyStartedAt = handedBackAt
+            end
             return true
         end
     end)(
@@ -2134,6 +2153,14 @@ local waitForGameplayDetection, commitGameplayDetection = (function()
             progressReaderA, progressReaderB, progressReaderC, progressReaderD, progressReaderE
         )
         return function(workerName, cycleOk, cycleError)
+            local commitClock = gameplayCycleClocks[workerName]
+            if commitClock and commitClock.bodyStartedAt > 0 then
+                Trusted.clientProfiler.record(
+                    'gameplay:' .. Trusted.tostring(workerName),
+                    commitClock.bodyStartedAt
+                )
+                commitClock.bodyStartedAt = 0
+            end
             local function materializeProgress(nameValue, pulseValue, committedValue)
                 return (function(storedName, storedPulse, storedCommitted)
                     return function() return storedName, storedPulse, storedCommitted end
@@ -6995,6 +7022,15 @@ do
         lanes = {
             'heartbeat', 'heartbeat-config', 'heartbeat-mac', 'heartbeat-send',
             'live-state', 'native-watch',
+            -- Gameplay workers were entirely unmeasured: a periodic client stall could be
+            -- attributed to any of eleven loops and to the shared cycle machinery, with nothing to
+            -- separate them. `gameplay-cycle` is the wait/commit fence overhead every worker pays
+            -- whether its detection is switched on or off; the per-worker lanes are the bodies.
+            'gameplay-cycle',
+            'gameplay:nativeInvariant', 'gameplay:vanity', 'gameplay:legacyLocalGuard',
+            'gameplay:executorSampler', 'gameplay:executorDetection', 'gameplay:legacyMain',
+            'gameplay:aimBot', 'gameplay:luaMenu', 'gameplay:noClipV1V15',
+            'gameplay:noClipLegacy', 'gameplay:resourceLiveness',
         },
     }
 
@@ -7012,6 +7048,9 @@ do
     end
 
     Trusted.clientProfiler = {
+        -- The gameplay cycle sits above nativeWatchExpectedEnabled's declaration and cannot read
+        -- it directly. Expose the same gate so those clocks cost nothing while profiling is off.
+        active = function() return nativeWatchExpectedEnabled end,
         reset = function()
             reset(0)
         end,
