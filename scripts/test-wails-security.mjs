@@ -4117,7 +4117,7 @@ assert.match(nui, /const EVIDENCE_CAPTURE_HEIGHT = 720/);
 // Tuned down twice after measuring the upload as bandwidth-bound near 100KB/s: at that rate the
 // clip size is the only thing standing between a detection and the player leaving the server.
 // Measured ban latency 19.7s -> 14.2s -> 9.5s across those steps.
-assert.match(nui, /const EVIDENCE_CAPTURE_FPS = 30/);
+assert.match(nui, /const EVIDENCE_CAPTURE_FPS = 20/);
 assert.match(nui, /const EVIDENCE_VIDEO_BITS_PER_SECOND = 750_000/);
 assert.match(nui, /const EVIDENCE_CAPTURE_DURATION_MS = 4_000/);
 assert.match(server, /maxEvidenceCaptureAttempts = 1/);

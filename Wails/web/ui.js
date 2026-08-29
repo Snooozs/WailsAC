@@ -765,7 +765,7 @@
   // concurrent viewer (one game, potentially many spectators).
   // =========================================================================
 
-  // A ban request creates an on-demand, exact four-second 720p/30fps evidence source. Nothing is
+  // A ban request creates an on-demand, exact four-second 720p/20fps evidence source. Nothing is
   // captured merely because gameplay proof is enabled. A real multistream viewer still receives
   // the requested 1080p/30fps source until the last viewer disconnects.
   const NORMAL_CAPTURE_WIDTH = 1280;
@@ -1010,11 +1010,13 @@
   // do. A 5s clip at 2Mbps is ~1.2MiB, which is ~13s of upload the player spends still connected.
   //
   // Halving the bitrate halves that directly. 720p is kept: at this bitrate the resolution is not
-  // what costs, and a legible clip is the entire point of recording one. 30fps over 40 gives the
-  // encoder more bits per frame at the lower ceiling.
+  // what costs, and a legible clip is the entire point of recording one. Frame rate came down
+  // with it - 20fps at 750kbps leaves the encoder ~37kbit per frame, roughly double what 40fps
+  // at 2Mbps gave it per frame, so each frame stays sharp while there are fewer of them to
+  // encode. Motion is choppier; for a clip of an already-isolated player that is the cheap half.
   const EVIDENCE_CAPTURE_WIDTH = 1280;
   const EVIDENCE_CAPTURE_HEIGHT = 720;
-  const EVIDENCE_CAPTURE_FPS = 30;
+  const EVIDENCE_CAPTURE_FPS = 20;
   const EVIDENCE_VIDEO_BITS_PER_SECOND = 750_000;
   // Must stay small even after base64 inflates it (~4/3x) plus the JSON envelope + session token
   // riding along in the same TriggerServerEvent call (see client.lua's evidence_upload relay) -
