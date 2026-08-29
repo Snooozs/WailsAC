@@ -6167,6 +6167,17 @@ for (const guarded of [
 // Blocks that do no introspection must stay virtualized like the rest of the resource.
 assert.doesNotMatch(client, /^LPH_NO_VIRTUALIZE\(function\(\)$/m);
 assert.doesNotMatch(server, /^LPH_NO_VIRTUALIZE\(function\(\)$/m);
+// Dropping the LPH_NO_VIRTUALIZE identifier left these IIFEs starting with a bare "(", which
+// Lua joins to the preceding statement as a call - shipped as
+// "server.lua:13837: attempt to call a table value". It compiles cleanly either way, so only
+// the leading empty statement keeps them separate.
+for (const [name, source] of [["client", client], ["server", server]]) {
+  assert.doesNotMatch(
+    source,
+    /^\(function\(\)$/m,
+    `${name}: a top-level IIFE must start with ";(" or the parser calls the previous value`,
+  );
+}
 assert.match(server, /secure transport ready for/);
 
 // Client liveness heartbeat (user-authored originally; redesigned 2026-07-24 to authenticate-only

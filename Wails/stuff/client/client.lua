@@ -9880,7 +9880,7 @@ end)
 -- only by its own Panel toggle. AntiVanity and every trust-boundary/self-protection layer are
 -- non-configurable and always on; NoClip remains an independently toggleable gameplay layer.
 -- ----------------------------------------------------------------------------
-(function()
+;(function()
     local suite = {
         states = {
             lastCoords = nil,
@@ -14411,7 +14411,7 @@ end)()
 -- No config gate, matching both WaveShield's own unconditional loop and this codebase's rule that
 -- anticheat self-protection is never customer policy - `AntiTriggerClientEvent` is already on the
 -- non-configurable protection list, so a Panel switch for it would be a contradiction.
-(function()
+;(function()
     local honeypotEvents = {
         'HCheat:TempDisableDetection',
         'adminmenu:allowall',
@@ -14665,7 +14665,7 @@ end, 'noClipV1V15')
 -- The predecessor NoClip family remains a separate worker so the current V1-V15 checks above stay
 -- byte-for-byte independent. Both implementations share only the individual `NoClip` policy
 -- switch, so enabling it adds the predecessor checks without replacing either block.
-(function()
+;(function()
     local legacyNc = {
         counters = {},
         counterTimes = {},
