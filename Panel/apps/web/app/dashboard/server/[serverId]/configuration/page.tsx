@@ -383,7 +383,7 @@ function optionDescription(key: string) {
     return "Loads compatible Lua client scripts through Wails after protected client initialization.";
   }
   if (key === "AntiPlayerCrasher") {
-    return "Blocks and reports an invalid helicopter-rappel task (task 67) without a valid helicopter or blimp context.";
+    return "The text player crashing methods that is being used by cheaters.";
   }
   if (key.endsWith("WindowMs")) return "Rolling observation window in milliseconds.";
   if (key.endsWith("LimitIn5Seconds")) return "Maximum allowed actions inside the configured window.";
