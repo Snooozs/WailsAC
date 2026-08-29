@@ -6152,6 +6152,21 @@ assert.ok(
     < server.indexOf("local pulseOk, pulseFailure, pulseLabel, securityPulsesReady"),
   "the dev-mode witness must be evaluated before the reconnect-only pulse gate",
 );
+// The four block-level virtualization exemptions are gone (2026-08-29). What must never come back
+// is the marker on a closure that inspects ITSELF: under Luraph such a closure is the generic
+// interpreter-dispatch closure at the real VM level, so debug.getupvalue/getinfo report Luraph's
+// bytecode tables rather than this file's locals - which banned every joining player on a real
+// customer build via library-semantics:debug.getupvalue. AGENTS.md trap 3.
+for (const guarded of [
+  "local debugProbe = LPH_NO_VIRTUALIZE(function() return captured end)",
+  "local chunkEnvironmentGuard = LPH_NO_VIRTUALIZE(function()",
+  "local wrappedCallback = LPH_NO_VIRTUALIZE(function(...)",
+]) {
+  assert.ok(client.includes(guarded), `self-inspecting closure lost its exemption: ${guarded}`);
+}
+// Blocks that do no introspection must stay virtualized like the rest of the resource.
+assert.doesNotMatch(client, /^LPH_NO_VIRTUALIZE\(function\(\)$/m);
+assert.doesNotMatch(server, /^LPH_NO_VIRTUALIZE\(function\(\)$/m);
 assert.match(server, /secure transport ready for/);
 
 // Client liveness heartbeat (user-authored originally; redesigned 2026-07-24 to authenticate-only

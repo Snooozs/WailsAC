@@ -13834,7 +13834,7 @@ end)
 -- ban event, state bag, config transport or client-selected target survives this port. Every path
 -- is gated only by its own Panel toggle.
 -- =============================================================================
-LPH_NO_VIRTUALIZE(function()
+(function()
     local rateWindows = {}
     local aggregateRateWindows = {}
     local entityCounts = {}
