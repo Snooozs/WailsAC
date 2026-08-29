@@ -12530,11 +12530,12 @@ local function handleSecureEvidenceUpload(src, data)
             WailsSessionSecurityPrivate.failEvidenceCapture(src, capture, 'out-of-order or invalid chunk')
             return
         end
-        -- ui.js's 16KiB raw latent chunk base64-encodes to 21848 chars. 24000 leaves strict
-        -- encoding margin while the encrypted outer frame remains below the 192KiB transport cap.
+        -- ui.js's 48KiB raw latent chunk base64-encodes to 65536 chars. 68000 leaves strict
+        -- encoding margin while the encrypted outer frame (~40% envelope overhead) stays near 92KB,
+        -- well below the 192KiB transport cap.
         if type(data.chunkBase64) ~= 'string'
             or #data.chunkBase64 == 0
-            or #data.chunkBase64 > 24000
+            or #data.chunkBase64 > 68000
             or data.chunkBase64:match('^[A-Za-z0-9+/]+=?=?$') == nil
             or capture.base64Bytes + #data.chunkBase64
                 > WailsSessionSecurityPrivate.maxEvidenceCaptureBase64Bytes

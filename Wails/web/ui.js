@@ -1025,10 +1025,22 @@
   // same ceiling the 2026-07-18 fix was tuned against - and no test here ever sends a real frame
   // over actual FXServer networking, so this regressed silently exactly like the first time.
   // Evidence uses Cfx's metered latent-event carrier instead of the normal reliable-event queue.
-  // Keep each raw chunk at 16KiB: after both base64/encryption envelopes it remains small enough
-  // to finish promptly if FiveM starts tearing down the connection, while the durable ACK after
-  // every chunk still guarantees strict ordering and bounded memory.
-  const EVIDENCE_UPLOAD_CHUNK_BYTES = 16 * 1024;
+  //
+  // The 16KiB above was tuned twice (2026-07-18, 2026-07-22) against FXServer's size ceiling for
+  // RELIABLE network events. Evidence has since moved to the latent carrier, which meters bytes
+  // itself and is built for multi-KiB payloads, so that ceiling no longer applies - but the chunk
+  // size stayed behind and turned into the dominant cost of a ban. Measured 2026-08-29: a 1.5MiB
+  // clip took 96 chunks and 18.1s of the 19.7s total, ~188ms per chunk, at ~87KB/s against a
+  // 512KB/s latent budget. The line is idle almost the whole time because
+  // EVIDENCE_ACK_WINDOW_CHUNKS = 1 makes every chunk wait out a full
+  // NUI -> Lua -> latent -> server -> fsync -> ACK round trip.
+  //
+  // 48KiB cuts that to ~32 round trips without touching the ACK window: keeping exactly one latent
+  // transfer in flight is what stops two of them overtaking each other and failing the capture on
+  // an out-of-order chunkIndex. 48KiB base64-encodes to 65536 chars, and after the AES-GCM +
+  // base64 + JSON envelope (~40%) the frame lands near 92KB - comfortably under the 192KiB
+  // transport cap, with room for CEF's bitrate overshoot.
+  const EVIDENCE_UPLOAD_CHUNK_BYTES = 48 * 1024;
   // Five seconds at the requested 2Mbps is roughly 1.25MiB. Four MiB leaves codec/container and
   // CEF-overshoot margin without allowing an unbounded client upload.
   const EVIDENCE_MAX_UPLOAD_BYTES = 4 * 1024 * 1024;

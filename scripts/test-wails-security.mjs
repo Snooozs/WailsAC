@@ -4017,9 +4017,12 @@ const evidenceMaxBytes = Number(evidenceMaxBytesMatch[1]) * 1024 * 1024;
 const evidenceMaxChunkCount = Math.ceil(evidenceMaxBytes / evidenceChunkBytes);
 const serverEvidenceBurst = Number(serverEvidenceBurstMatch[1]);
 const ingressEvidenceBurst = Number(ingressEvidenceBurstMatch[1]);
-assert.equal(evidenceChunkBytes, 16 * 1024);
+// 48KiB, not the historical 16KiB: that figure was tuned against the reliable-event size
+// ceiling, which stopped applying when evidence moved to the metered latent carrier, and it
+// left the upload costing ~188ms per chunk of serial ACK round trip.
+assert.equal(evidenceChunkBytes, 48 * 1024);
 assert.equal(evidenceMaxBytes, 4 * 1024 * 1024);
-assert.equal(evidenceMaxChunkCount, 256);
+assert.equal(evidenceMaxChunkCount, 86);
 assert.equal(serverEvidenceBurst, 264);
 // ingress-api retains the legacy evidenceStart/evidenceChunk protocol for older resources, whose
 // 2KiB chunks still need the historical 520-message socket budget. The current resource finalizes
@@ -4185,7 +4188,7 @@ assert.match(nodeTransport, /const nodeFs = require\('node:fs'\)/);
 assert.match(nodeTransport, /const nodePath = require\('node:path'\)/);
 assert.match(nodeTransport, /const MAX_ACTIVE_EVIDENCE_CAPTURES = 4/);
 assert.match(nodeTransport, /const MAX_EVIDENCE_CAPTURE_BYTES = 4 \* 1024 \* 1024/);
-assert.match(nodeTransport, /const MAX_EVIDENCE_CHUNK_BYTES = 16 \* 1024/);
+assert.match(nodeTransport, /const MAX_EVIDENCE_CHUNK_BYTES = 48 \* 1024/);
 assert.match(nodeTransport, /const MAX_EVIDENCE_CAPTURE_CHUNKS = 256/);
 assert.match(nodeTransport, /const MAX_EVIDENCE_SPOOL_ENTRIES = 205/);
 assert.match(nodeTransport, /const MAX_EVIDENCE_SPOOL_BYTES = 256 \* 1024 \* 1024/);
@@ -4287,7 +4290,7 @@ function createLocalEvidenceRuntime(resourcePath, options = {}) {
       const global = { GetResourcePath: () => resourcePath };
       const MAX_ACTIVE_EVIDENCE_CAPTURES = 4;
       const MAX_EVIDENCE_CAPTURE_BYTES = 4 * 1024 * 1024;
-      const MAX_EVIDENCE_CHUNK_BYTES = 16 * 1024;
+      const MAX_EVIDENCE_CHUNK_BYTES = 48 * 1024;
       const MAX_EVIDENCE_CAPTURE_CHUNKS = 256;
       const MAX_EVIDENCE_CAPTURE_AGE_MS = 90_000;
       const MAX_EVIDENCE_SPOOL_ENTRIES = maxEntries;
@@ -4382,10 +4385,10 @@ try {
     runtime.evidenceChunk({
       captureId,
       chunkIndex: 0,
-      chunkBase64: Buffer.alloc((16 * 1024) + 1, 0x41).toString("base64"),
+      chunkBase64: Buffer.alloc((48 * 1024) + 1, 0x41).toString("base64"),
     }),
     false,
-    "decoded chunks above 16 KiB must be rejected",
+    "decoded chunks above 48 KiB must be rejected",
   );
   const clip = Buffer.from("offline-evidence-replay-vector", "utf8");
   assert.equal(runtime.evidenceChunk({
