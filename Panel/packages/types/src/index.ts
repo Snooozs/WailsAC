@@ -541,7 +541,7 @@ export const DETECTION_GROUPS = [
     title: "Special / Beta",
     items: [
       "SilentAim", "Magneto", "AntiAttachVehicles", "Anti-Invincible V2",
-      "SpawnVehicleAI", "SpawnPedAI", "SuspiciousDropReason", "ChatCrashPayload",
+      "SpawnVehicleAI", "SpawnPedAI", "SuspiciousDropReason", "AntiPlayerCrasher", "ChatCrashPayload",
       "StateBagCrashPayload",
     ],
   },
@@ -559,6 +559,7 @@ export const BETA_DETECTION_TYPES = new Set<string>([
   "Magneto",
   "AntiAttachVehicles",
   "Anti-Invincible V2",
+  "AntiPlayerCrasher",
   "StateBagCrashPayload",
 ]);
 
@@ -651,6 +652,7 @@ export const DEFAULT_LICENSE_CONFIGURATION: Readonly<LicenseConfiguration> = Obj
   SpawnVehicleAI: false,
   SpawnPedAI: false,
   SuspiciousDropReason: false,
+  AntiPlayerCrasher: false,
   ChatCrashPayload: false,
   StateBagCrashPayload: false,
 });

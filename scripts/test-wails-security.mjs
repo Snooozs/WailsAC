@@ -12748,6 +12748,7 @@ const inlineLegacyAuthorityVector = `
     luaMenu = { pulse = 0, committed = 0 },
     noClipV1V15 = { pulse = 0, committed = 0 },
     noClipLegacy = { pulse = 0, committed = 0 },
+    antiPlayerCrasher = { pulse = 0, committed = 0 },
     resourceLiveness = { pulse = 0, committed = 0 },
   }, gameplayThread = 0 }
   local Trusted = {
@@ -12896,6 +12897,7 @@ const inlineLegacyAuthorityVector = `
   registerWorker('luaMenu', reportWorker)
   registerWorker('noClipV1V15', directBanWorker)
   registerWorker('noClipLegacy', passiveWorker('noClipLegacy'))
+  registerWorker('antiPlayerCrasher', passiveWorker('antiPlayerCrasher'))
   registerWorker('resourceLiveness', nativeWorker)
 
   assert(enabled('Teleport') == true and enabledCalls == 1)
@@ -12938,7 +12940,7 @@ const inlineLegacyAuthorityVector = `
   assert(findings[#findings] == 'wails-private-state-leak:gameplay-progress-reader-reference')
 
   -- Replacing the public compatibility mirror with a one-worker subset cannot shrink the private
-  -- eleven-worker quorum. One genuine worker repairs the full mirror but cannot advance aggregate
+  -- twelve-worker quorum. One genuine worker repairs the full mirror but cannot advance aggregate
   -- liveness until every canonical worker has completed a cycle.
   local aggregateBeforeRosterSwap = securityThreadPulses.gameplayThread
   local findingsBeforeRosterSwap = #findings
@@ -12949,7 +12951,7 @@ const inlineLegacyAuthorityVector = `
   for _, requiredWorker in ipairs({
     'nativeInvariant', 'vanity', 'legacyLocalGuard', 'executorSampler',
     'executorDetection', 'legacyMain', 'aimBot', 'luaMenu',
-    'noClipV1V15', 'noClipLegacy', 'resourceLiveness',
+    'noClipV1V15', 'noClipLegacy', 'antiPlayerCrasher', 'resourceLiveness',
   }) do
     assert(type(securityThreadPulses.gameplayWorkers[requiredWorker]) == 'table')
   end
@@ -13155,7 +13157,7 @@ const detectionGroupsBlock = blockBetween(
 );
 const legacyDetectionItems = [...detectionGroupsBlock.matchAll(/items:\s*\[([\s\S]*?)\]/g)]
   .flatMap((match) => [...match[1].matchAll(/"([^"]+)"/g)].map((item) => item[1]));
-assert.equal(legacyDetectionItems.length, 88, "legacy/current detection catalog unexpectedly changed");
+assert.equal(legacyDetectionItems.length, 89, "legacy/current detection catalog unexpectedly changed");
 assert.equal(new Set(legacyDetectionItems).size, legacyDetectionItems.length, "duplicate detection catalog item");
 const defaultDetectionBlock = blockBetween(
   sharedTypes,

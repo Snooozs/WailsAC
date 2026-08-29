@@ -176,6 +176,23 @@ assert.doesNotMatch(stateBagHandler, /#value <= 10/);
 assert.match(stateBagHandler, /sourcePlayer ~= native\('PlayerId', -2\)/);
 assert.match(stateBagHandler, /report\(\s*'StateBagCrashPayload'/s);
 assert.doesNotMatch(stateBagHandler, /\bQuitGame\s*\(|while\s+true\s+do/);
+const playerCrasherStart = client.indexOf("-- Task index 67, TASK_HELI_PASSENGER_RAPPEL");
+const playerCrasherWorkerStart = client.indexOf("threadRuntime.create(function()", playerCrasherStart + 80);
+const playerCrasherEnd = client.indexOf("threadRuntime.create(function()", playerCrasherWorkerStart + 40);
+assert.ok(playerCrasherStart >= 0 && playerCrasherEnd > playerCrasherStart, "missing AntiPlayerCrasher worker");
+const playerCrasherBlock = client.slice(playerCrasherStart, playerCrasherEnd);
+assert.match(playerCrasherBlock, /enabled\('AntiPlayerCrasher'\)/);
+assert.match(playerCrasherBlock, /GetIsTaskActive', false, ped, 67/);
+assert.match(playerCrasherBlock, /GetVehicleClass', -1, vehicle\) == 15/);
+assert.match(playerCrasherBlock, /'blimp2'/);
+assert.match(playerCrasherBlock, /invalidSamples < 3/);
+assert.match(playerCrasherBlock, /ClearPedTasksImmediately/);
+assert.match(playerCrasherBlock, /report\(\s*'AntiPlayerCrasher'/s);
+assert.ok(
+  playerCrasherBlock.indexOf("clearInvalidRappelTask(ped)")
+    < playerCrasherBlock.indexOf("report(\n                    'AntiPlayerCrasher'"),
+  "AntiPlayerCrasher must clear the invalid task before entering the ban pipeline",
+);
 assert.match(client, /trustedBanPlayer\('NoClip', 'Player tried to use noclip \(V15 \/ Susano\)'\)/);
 assert.doesNotMatch(client, /currentNoClipStrike\('V15'/);
 const noClipWorkers = client.slice(client.indexOf("---------------------Anti Noclip"));
@@ -200,6 +217,7 @@ for (const disabledByDefault of [
   "AntiWeaponComponentModifier", "AntiWeaponDamagesModifier", "AntiNoReload", "AntiPickupSpawn",
   "AntiRequestControl", "AntiSpawnIsolatedVehicles", "AntiAttachVehicles", "AntiSpeedModifier",
   "AntiHandlingModifier", "AntiVoiceExploits", "ChatCrashPayload", "StateBagCrashPayload",
+  "AntiPlayerCrasher",
 ]) {
   assert.match(
     sharedTypes,

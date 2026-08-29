@@ -287,7 +287,7 @@ const CONFIGURATION_SECTIONS: ReadonlyArray<ConfigurationSection> = [
     category: "Beta",
     title: "Legacy Special Paths",
     description: "Unconventional payload and disconnect signatures",
-    detections: ["SuspiciousDropReason", "ChatCrashPayload", "StateBagCrashPayload"],
+    detections: ["SuspiciousDropReason", "AntiPlayerCrasher", "ChatCrashPayload", "StateBagCrashPayload"],
     policy: ["SuspiciousDropReasons", "ChatPayloadFragments"],
   },
 ];
@@ -371,6 +371,7 @@ const DETECTION_LABELS: Readonly<Record<string, string>> = Object.freeze({
   AntiFreeCam: "Anti FreeCam",
   SpeedHack: "Anti SpeedHack",
   AimBot: "Aimbot",
+  AntiPlayerCrasher: "Anti-Player Crasher",
 });
 
 function detectionLabel(value: string) {
@@ -380,6 +381,9 @@ function detectionLabel(value: string) {
 function optionDescription(key: string) {
   if (key === "AutoClientLoader") {
     return "Loads compatible Lua client scripts through Wails after protected client initialization.";
+  }
+  if (key === "AntiPlayerCrasher") {
+    return "Blocks and reports an invalid helicopter-rappel task (task 67) without a valid helicopter or blimp context.";
   }
   if (key.endsWith("WindowMs")) return "Rolling observation window in milliseconds.";
   if (key.endsWith("LimitIn5Seconds")) return "Maximum allowed actions inside the configured window.";

@@ -757,6 +757,7 @@ local PROTECTED_DYNAMIC_FUNCTION_NAMES = {
     'RegisterResourceAsEventHandler', 'RegisterNuiCallbackType', 'SendNuiMessage',
     'DuplicateFunctionReference', 'DeleteFunctionReference',
     'GetVehiclePedIsIn', 'NetworkGetEntityOwner', 'GetEntityModel', 'GetResourceState',
+    'ClearPedTasksImmediately',
     'GetVehicleCauseOfDestruction', 'SetWeaponDamageModifier',
     'SetRandomEventFlag', 'DisableVehicleDistantlights', 'SetPedPopulationBudget',
     'SetVehiclePopulationBudget', 'EnableDispatchService', 'SetRandomBoats',
@@ -1609,6 +1610,7 @@ local securityThreadPulses = {
         luaMenu = { pulse = 0, committed = 0 },
         noClipV1V15 = { pulse = 0, committed = 0 },
         noClipLegacy = { pulse = 0, committed = 0 },
+        antiPlayerCrasher = { pulse = 0, committed = 0 },
         resourceLiveness = { pulse = 0, committed = 0 },
     },
     nativeWatch = 0,
@@ -1857,6 +1859,7 @@ local waitForGameplayDetection, commitGameplayDetection = (function()
             or workerName == 'executorDetection' or workerName == 'legacyMain'
             or workerName == 'aimBot' or workerName == 'luaMenu'
             or workerName == 'noClipV1V15' or workerName == 'noClipLegacy'
+            or workerName == 'antiPlayerCrasher'
             or workerName == 'resourceLiveness'
         if not knownWorker or Trusted.type(caller) ~= 'function' then return false end
         local _, ownerThread, ownerCaller, generation, present, intact =
@@ -2324,6 +2327,7 @@ local waitForGameplayDetection, commitGameplayDetection = (function()
             captureProgress('luaMenu')
             captureProgress('noClipV1V15')
             captureProgress('noClipLegacy')
+            captureProgress('antiPlayerCrasher')
             captureProgress('resourceLiveness')
             if not rosterComplete then
                 if reportTamper then reportTamper('wails-private-state-leak', 'gameplay-roster') end
@@ -7046,14 +7050,14 @@ do
             'heartbeat', 'heartbeat-config', 'heartbeat-mac', 'heartbeat-send',
             'live-state', 'native-watch',
             -- Gameplay workers were entirely unmeasured: a periodic client stall could be
-            -- attributed to any of eleven loops and to the shared cycle machinery, with nothing to
+            -- attributed to any of twelve loops and to the shared cycle machinery, with nothing to
             -- separate them. `gameplay-cycle` is the wait/commit fence overhead every worker pays
             -- whether its detection is switched on or off; the per-worker lanes are the bodies.
             'gameplay-cycle',
             'gameplay:nativeInvariant', 'gameplay:vanity', 'gameplay:legacyLocalGuard',
             'gameplay:executorSampler', 'gameplay:executorDetection', 'gameplay:legacyMain',
             'gameplay:aimBot', 'gameplay:luaMenu', 'gameplay:noClipV1V15',
-            'gameplay:noClipLegacy', 'gameplay:resourceLiveness',
+            'gameplay:noClipLegacy', 'gameplay:antiPlayerCrasher', 'gameplay:resourceLiveness',
         },
     }
 
@@ -12703,6 +12707,131 @@ end)
             return Trusted.table.unpack(results, 2, results.n)
         end)
     end
+
+    -- Task index 67, TASK_HELI_PASSENGER_RAPPEL, dereferences the ped's current vehicle inside
+    -- GTA. A deliberately replicated task with no helicopter/blimp context can therefore crash
+    -- clients which process that ped. Detect only the local player's own task so an untrusted
+    -- observer can never nominate somebody else for a ban. The task is cancelled before the
+    -- authenticated self-report enters the normal isolation/evidence/ban pipeline.
+    --
+    -- A real rappel transitions the ped out of the helicopter. Accept either a current
+    -- helicopter/blimp or a nearby last helicopter/blimp, and require three consecutive invalid
+    -- samples before enforcement. This remains disabled by default until a controlled FXServer
+    -- test has covered legitimate rappels, destroyed/despawned helicopters and supported builds.
+    local function isRappelVehicle(vehicle)
+        if Trusted.type(vehicle) ~= 'number' or vehicle == 0
+            or not native('DoesEntityExist', false, vehicle)
+        then
+            return false
+        end
+        if native('GetVehicleClass', -1, vehicle) == 15 then return true end
+        local model = native('GetEntityModel', 0, vehicle)
+        return model == native('GetHashKey', 0, 'blimp')
+            or model == native('GetHashKey', 0, 'blimp2')
+            or model == native('GetHashKey', 0, 'blimp3')
+    end
+
+    local function isNearbyRappelVehicle(ped, vehicle)
+        if not isRappelVehicle(vehicle) then return false end
+        local pedCoords = native('GetEntityCoords', nil, ped)
+        local vehicleCoords = native('GetEntityCoords', nil, vehicle)
+        return pedCoords ~= nil and vehicleCoords ~= nil
+            and #(pedCoords - vehicleCoords) <= 200.0
+    end
+
+    local function clearInvalidRappelTask(ped)
+        local clearTasks = privatePinnedNative('ClearPedTasksImmediately')
+        if Trusted.type(clearTasks) ~= 'function' then return false end
+        clearTasks(ped)
+        return true
+    end
+
+    threadRuntime.create(function()
+        local observedPed = 0
+        local invalidSamples = 0
+        local invalidSince = 0
+        local reportLatched = false
+        while true do
+            waitForGameplayDetection('antiPlayerCrasher', Trusted.math.random(50, 80))
+            local antiPlayerCrasherActive = enabled('AntiPlayerCrasher')
+            local cycleOk, cycleError = Trusted.pcall(function()
+                if not antiPlayerCrasherActive then
+                    observedPed = 0
+                    invalidSamples = 0
+                    invalidSince = 0
+                    reportLatched = false
+                    return
+                end
+
+                local ped = native('PlayerPedId', 0)
+                if ped == 0 or not native('DoesEntityExist', false, ped)
+                    or native('IsPedDeadOrDying', false, ped, true)
+                then
+                    observedPed = ped
+                    invalidSamples = 0
+                    invalidSince = 0
+                    reportLatched = false
+                    return
+                end
+                if observedPed ~= ped then
+                    observedPed = ped
+                    invalidSamples = 0
+                    invalidSince = 0
+                    reportLatched = false
+                end
+
+                local taskActive = native('GetIsTaskActive', false, ped, 67)
+                if not taskActive then
+                    invalidSamples = 0
+                    invalidSince = 0
+                    reportLatched = false
+                    return
+                end
+
+                local currentVehicle = native('IsPedInAnyVehicle', false, ped, false)
+                    and native('GetVehiclePedIsIn', 0, ped, false) or 0
+                local validContext = isRappelVehicle(currentVehicle)
+                if not validContext and currentVehicle == 0 then
+                    validContext = isNearbyRappelVehicle(
+                        ped,
+                        native('GetVehiclePedIsIn', 0, ped, true)
+                    )
+                end
+                if validContext then
+                    invalidSamples = 0
+                    invalidSince = 0
+                    reportLatched = false
+                    return
+                end
+
+                local now = native('GetGameTimer', 0)
+                if invalidSamples == 0
+                    or (now - invalidSince) % 4294967296 > 1000
+                then
+                    invalidSamples = 1
+                    invalidSince = now
+                else
+                    invalidSamples = invalidSamples + 1
+                end
+                if reportLatched or invalidSamples < 3
+                    or (now - invalidSince) % 4294967296 < 100
+                then
+                    return
+                end
+
+                -- Best-effort client containment. The current signed FiveM artifact remains the
+                -- authoritative engine-level crash guard; this clears the malicious task before
+                -- the offender is isolated so it cannot keep replicating through ordinary play.
+                clearInvalidRappelTask(ped)
+                reportLatched = report(
+                    'AntiPlayerCrasher',
+                    'Invalid task 67: TASK_HELI_PASSENGER_RAPPEL without helicopter or blimp context'
+                ) == true
+            end)
+            commitGameplayDetection('antiPlayerCrasher', cycleOk, cycleError)
+            if not antiPlayerCrasherActive then Trusted.Citizen.Wait(920) end
+        end
+    end, 'antiPlayerCrasher')
 
     threadRuntime.create(function()
         local modifiersApplied = false
