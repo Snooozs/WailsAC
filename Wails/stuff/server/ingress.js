@@ -1801,10 +1801,16 @@ function evidenceStart(payload) {
     }
 }
 
+// Derived, never written out: this bound was a hardcoded 24000 mirroring an older chunk size, and
+// it silently outlived two resizes of MAX_EVIDENCE_CHUNK_BYTES. A chunk that cleared the transport
+// then died here as "local spool chunk failed", which reads like disk trouble rather than an
+// arithmetic mismatch four layers deep.
+const MAX_EVIDENCE_CHUNK_BASE64_BYTES = Math.ceil(MAX_EVIDENCE_CHUNK_BYTES / 3) * 4;
+
 function decodeEvidenceChunk(value) {
     if (typeof value !== 'string'
         || value.length < 1
-        || value.length > 24000
+        || value.length > MAX_EVIDENCE_CHUNK_BASE64_BYTES
         || !/^[A-Za-z0-9+/]+={0,2}$/.test(value)) {
         return null;
     }

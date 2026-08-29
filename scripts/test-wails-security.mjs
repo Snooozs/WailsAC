@@ -4043,6 +4043,20 @@ assert.ok(
   evidenceKindLimitBytes <= Number(maxPlaintextMatch[1]) * 1024,
   "the evidence_upload kind limit must stay within the global plaintext ceiling",
 );
+// Fourth limit on the same chunk, and the one that survived two resizes: ingress.js decoded the
+// base64 behind its own hardcoded ceiling. A chunk that cleared the transport then died as "local
+// spool chunk failed", which reads like disk trouble rather than arithmetic. It must stay derived.
+assert.doesNotMatch(
+  nodeTransport,
+  /value\.length > \d+$/m,
+  "the evidence base64 bound must be derived from MAX_EVIDENCE_CHUNK_BYTES, never written out",
+);
+assert.match(
+  nodeTransport,
+  /const MAX_EVIDENCE_CHUNK_BASE64_BYTES = Math\.ceil\(MAX_EVIDENCE_CHUNK_BYTES \/ 3\) \* 4;/,
+);
+assert.match(nodeTransport, /value\.length > MAX_EVIDENCE_CHUNK_BASE64_BYTES/);
+
 const serverChunkBoundMatch = server.match(/#data\.chunkBase64 > (\d+)/);
 assert.ok(serverChunkBoundMatch, "missing server-side chunkBase64 bound");
 assert.ok(
