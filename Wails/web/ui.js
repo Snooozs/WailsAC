@@ -1929,6 +1929,10 @@
 
   const activeConnections = new Map(); // streamId -> RTCPeerConnection
   const streamIceServers = new Map(); // streamId -> RTCIceServer[]
+  const pendingRemoteIceCandidates = new Map(); // streamId -> RTCIceCandidateInit[]
+  const connectionDisconnectTimers = new Map(); // streamId -> timeout
+  const MAX_PENDING_ICE_CANDIDATES = 64;
+  const WEBRTC_DISCONNECT_GRACE_MS = 8000;
   // Only heartbeat-recovery streams carry a probe id. Keeping it alongside the connection means
   // normal staff multistreams never emit liveness evidence by accident.
   const heartbeatProbeStreams = new Map(); // streamId -> { probeId, healthChecks }
@@ -1990,9 +1994,26 @@
     pc.onconnectionstatechange = () => {
       log('connection state for', streamId, '->', pc.connectionState);
       if (pc.connectionState === 'connected') {
+        const timer = connectionDisconnectTimers.get(streamId);
+        if (timer) clearTimeout(timer);
+        connectionDisconnectTimers.delete(streamId);
         reportHeartbeatProbeHealth(streamId);
       }
-      if (['failed', 'disconnected', 'closed'].includes(pc.connectionState)) {
+      if (pc.connectionState === 'disconnected') {
+        // A temporary ICE route switch is recoverable. Closing immediately here made one brief
+        // network wobble tear down only some cards when several streams negotiated together.
+        if (!connectionDisconnectTimers.has(streamId)) {
+          const timer = setTimeout(() => {
+            connectionDisconnectTimers.delete(streamId);
+            if (activeConnections.get(streamId) === pc && pc.connectionState === 'disconnected') {
+              stopStream(streamId, 'connection_disconnected');
+            }
+          }, WEBRTC_DISCONNECT_GRACE_MS);
+          connectionDisconnectTimers.set(streamId, timer);
+        }
+        return;
+      }
+      if (['failed', 'closed'].includes(pc.connectionState)) {
         stopStream(streamId, `connection_${pc.connectionState}`);
       }
     };
@@ -2054,6 +2075,7 @@
 
   async function handleStartStream(streamId, iceServers, probeId) {
     if (iceServers && iceServers.length) streamIceServers.set(streamId, iceServers);
+    if (!pendingRemoteIceCandidates.has(streamId)) pendingRemoteIceCandidates.set(streamId, []);
     if (typeof probeId === 'string' && probeId.length > 0 && probeId.length <= 128) {
       heartbeatProbeStreams.set(streamId, { probeId, healthChecks: 0 });
     } else {
@@ -2082,6 +2104,10 @@
       const stream = await setCaptureQuality(true);
       log('capture ready, video tracks on stream:', stream.getVideoTracks().length);
 
+      if (activeConnections.has(streamId)) {
+        throw new Error('Duplicate offer for active stream');
+      }
+
       const pc = createPeerConnection(streamId, streamIceServers.get(streamId));
       if (!addVideoTrack(pc, stream)) {
         throw new Error('No video track available from capture');
@@ -2091,6 +2117,19 @@
 
       await pc.setRemoteDescription(offer);
       log('remote description (offer) set for', streamId);
+
+      // Browser ICE requests are independent HTTP calls and can overtake the offer. Apply every
+      // candidate that arrived early now that the remote description exists instead of dropping
+      // the candidate and leaving this one stream unable to connect.
+      const queuedCandidates = pendingRemoteIceCandidates.get(streamId) || [];
+      pendingRemoteIceCandidates.delete(streamId);
+      for (const candidate of queuedCandidates) {
+        try {
+          await pc.addIceCandidate(candidate);
+        } catch (err) {
+          console.warn('[Wails] Failed to add queued ICE candidate:', err);
+        }
+      }
 
       const answer = await pc.createAnswer({
         offerToReceiveVideo: false,
@@ -2115,8 +2154,12 @@
 
   async function handleIceCandidate(candidate, streamId) {
     const pc = activeConnections.get(streamId);
-    if (!pc) {
-      log('Got ICE candidate for unknown stream', streamId, '- ignoring');
+    if (!pc || !pc.remoteDescription) {
+      const queued = pendingRemoteIceCandidates.get(streamId) || [];
+      if (queued.length >= MAX_PENDING_ICE_CANDIDATES) queued.shift();
+      queued.push(candidate);
+      pendingRemoteIceCandidates.set(streamId, queued);
+      log('Queued early ICE candidate for', streamId);
       return;
     }
 
@@ -2131,11 +2174,18 @@
   function stopStream(streamId, reason) {
     log('stopping stream', streamId, 'reason:', reason);
 
+    const disconnectTimer = connectionDisconnectTimers.get(streamId);
+    if (disconnectTimer) clearTimeout(disconnectTimer);
+    connectionDisconnectTimers.delete(streamId);
+    pendingRemoteIceCandidates.delete(streamId);
+
     const pc = activeConnections.get(streamId);
     if (pc) {
+      // Remove before close(): some CEF builds synchronously emit the `closed` state and would
+      // otherwise recurse into stopStream for the same connection.
+      activeConnections.delete(streamId);
       pc.getSenders().forEach((sender) => sender.track && sender.track.stop());
       pc.close();
-      activeConnections.delete(streamId);
     }
 
     streamIceServers.delete(streamId);

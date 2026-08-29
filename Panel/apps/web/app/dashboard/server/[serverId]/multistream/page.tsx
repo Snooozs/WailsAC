@@ -30,6 +30,37 @@ function streamGridClassName(count: number): string {
   return "grid grid-cols-3 gap-3 xl:grid-cols-4";
 }
 
+/** Keep the same keyed StreamViewer subtree while the selection grows or shrinks. Switching
+ * between a bare single viewer and a separate grid used to unmount the existing peer connection
+ * whenever a second player was selected, which made every active stream renegotiate. */
+export function ActiveStreamGrid({
+  licenseId,
+  players,
+}: {
+  licenseId: string;
+  players: LivePlayerState[];
+}) {
+  const single = players.length === 1;
+  return (
+    <div className={single ? "block" : streamGridClassName(players.length)}>
+      {players.map((player) => (
+        <StreamViewer
+          key={`${player.id}:${player.connectionEpoch}:${player.resourceBootId}`}
+          licenseId={licenseId}
+          playerId={player.id}
+          playerLicense={player.license}
+          connectionEpoch={player.connectionEpoch}
+          resourceBootId={player.resourceBootId}
+          playerName={player.name}
+          fps={player.fps}
+          ping={player.ping}
+          large={single}
+        />
+      ))}
+    </div>
+  );
+}
+
 export default function MultistreamPage() {
   const params = useParams<{ serverId: string }>();
   const { data: players, isLoading } = useLivePlayers(params.serverId);
@@ -78,34 +109,8 @@ export default function MultistreamPage() {
             <div className="flex h-64 items-center justify-center border text-sm text-muted-foreground">
               Select a player on the right to start watching.
             </div>
-          ) : selectedPlayers.length === 1 ? (
-            <StreamViewer
-              licenseId={params.serverId}
-              playerId={selectedPlayers[0].id}
-              playerLicense={selectedPlayers[0].license}
-              connectionEpoch={selectedPlayers[0].connectionEpoch}
-              resourceBootId={selectedPlayers[0].resourceBootId}
-              playerName={selectedPlayers[0].name}
-              fps={selectedPlayers[0].fps}
-              ping={selectedPlayers[0].ping}
-              large
-            />
           ) : (
-            <div className={streamGridClassName(selectedPlayers.length)}>
-              {selectedPlayers.map((player) => (
-                <StreamViewer
-                  key={`${player.id}:${player.connectionEpoch}:${player.resourceBootId}`}
-                  licenseId={params.serverId}
-                  playerId={player.id}
-                  playerLicense={player.license}
-                  connectionEpoch={player.connectionEpoch}
-                  resourceBootId={player.resourceBootId}
-                  playerName={player.name}
-                  fps={player.fps}
-                  ping={player.ping}
-                />
-              ))}
-            </div>
+            <ActiveStreamGrid licenseId={params.serverId} players={selectedPlayers} />
           )}
         </div>
 

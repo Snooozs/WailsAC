@@ -22,6 +22,55 @@ const STUN_SERVERS: RTCIceServer[] = [
   },
 ];
 
+const WEBRTC_DISCONNECT_GRACE_MS = 8_000;
+const MAX_PENDING_ICE_CANDIDATES = 64;
+
+/** Trickle ICE is delivered independently from the SDP answer. Browsers reject addIceCandidate
+ * before setRemoteDescription, so retain a small bounded queue and flush it in arrival order once
+ * the answer is installed. */
+export class RemoteIceCandidateQueue {
+  private pending: RTCIceCandidateInit[] = [];
+  private ready = false;
+  private operation: Promise<void> = Promise.resolve();
+
+  enqueue(
+    candidate: RTCIceCandidateInit,
+    addCandidate: (candidate: RTCIceCandidateInit) => Promise<void>
+  ): Promise<void> {
+    if (!this.ready) {
+      if (this.pending.length >= MAX_PENDING_ICE_CANDIDATES) this.pending.shift();
+      this.pending.push(candidate);
+      return Promise.resolve();
+    }
+    return this.schedule(candidate, addCandidate);
+  }
+
+  markRemoteDescriptionReady(
+    addCandidate: (candidate: RTCIceCandidateInit) => Promise<void>
+  ): Promise<void> {
+    if (this.ready) return this.operation;
+    this.ready = true;
+    const queued = this.pending.splice(0);
+    for (const candidate of queued) this.schedule(candidate, addCandidate);
+    return this.operation;
+  }
+
+  clear() {
+    this.pending = [];
+    this.ready = false;
+    this.operation = Promise.resolve();
+  }
+
+  private schedule(
+    candidate: RTCIceCandidateInit,
+    addCandidate: (candidate: RTCIceCandidateInit) => Promise<void>
+  ): Promise<void> {
+    const next = this.operation.catch(() => undefined).then(() => addCandidate(candidate));
+    this.operation = next;
+    return next;
+  }
+}
+
 function log(...args: unknown[]) {
   console.log("[Wails/stream-viewer]", ...args);
 }
@@ -58,6 +107,10 @@ export function useStreamViewer(
     if (!enabled) return;
 
     let cancelled = false;
+    let disconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    let offerPublished = false;
+    const pendingLocalCandidates: RTCIceCandidateInit[] = [];
+    const remoteCandidates = new RemoteIceCandidateQueue();
     const setCurrentStatus = (nextStatus: StreamStatus) => {
       setStatusState({ key: connectionKey, status: nextStatus });
     };
@@ -69,18 +122,36 @@ export function useStreamViewer(
       const detail = (event as CustomEvent).detail;
       log("received webrtc:answer for", detail.data.streamId, "(waiting for", streamIdRef.current, ")");
       if (detail.data.streamId !== streamIdRef.current || !pcRef.current) return;
-      pcRef.current
+      const pc = pcRef.current;
+      pc
         .setRemoteDescription(detail.data.answer as RTCSessionDescriptionInit)
-        .then(() => log("remote description (answer) set"))
-        .catch((err) => console.error("[Wails/stream-viewer] Failed to set remote description:", err));
+        .then(async () => {
+          if (cancelled || pcRef.current !== pc) return;
+          log("remote description (answer) set");
+          await remoteCandidates.markRemoteDescriptionReady(async (candidate) => {
+            try {
+              await pc.addIceCandidate(candidate);
+            } catch (err) {
+              console.warn("[Wails/stream-viewer] Failed to add queued ICE candidate:", err);
+            }
+          });
+        })
+        .catch((err) => console.error("[Wails/stream-viewer] Failed to accept remote answer:", err));
     }
 
     function onIceCandidate(event: Event) {
       const detail = (event as CustomEvent).detail;
       if (detail.data.streamId !== streamIdRef.current || !pcRef.current) return;
       log("received remote ICE candidate");
-      pcRef.current
-        .addIceCandidate(detail.data.candidate as RTCIceCandidateInit)
+      const pc = pcRef.current;
+      remoteCandidates
+        .enqueue(detail.data.candidate as RTCIceCandidateInit, async (candidate) => {
+          try {
+            await pc.addIceCandidate(candidate);
+          } catch (err) {
+            console.warn("[Wails/stream-viewer] Failed to add ICE candidate:", err);
+          }
+        })
         .catch((err) => console.warn("[Wails/stream-viewer] Failed to add ICE candidate:", err));
     }
 
@@ -107,7 +178,10 @@ export function useStreamViewer(
             connectionEpoch,
             resourceBootId,
           }));
-        if (cancelled) return;
+        if (cancelled) {
+          api.stopStream(licenseId, streamId).catch(() => {});
+          return;
+        }
         streamIdRef.current = streamId;
         log("requested stream", streamId, "iceServers:", iceServers);
 
@@ -131,15 +205,42 @@ export function useStreamViewer(
         pc.onconnectionstatechange = () => {
           log("connection state ->", pc.connectionState);
           if (cancelled) return;
-          if (pc.connectionState === "connected") setCurrentStatus("connected");
-          else if (["failed", "disconnected", "closed"].includes(pc.connectionState)) setCurrentStatus("disconnected");
+          if (pc.connectionState === "connected") {
+            if (disconnectTimer !== null) clearTimeout(disconnectTimer);
+            disconnectTimer = null;
+            setCurrentStatus("connected");
+          } else if (pc.connectionState === "disconnected") {
+            // WebRTC commonly reports a transient disconnect while ICE changes route. Do not tear
+            // down a healthy stream unless it stays disconnected beyond the recovery window.
+            setCurrentStatus("connecting");
+            if (disconnectTimer === null) {
+              disconnectTimer = setTimeout(() => {
+                disconnectTimer = null;
+                if (!cancelled && pcRef.current === pc && pc.connectionState === "disconnected") {
+                  setCurrentStatus("disconnected");
+                }
+              }, WEBRTC_DISCONNECT_GRACE_MS);
+            }
+          } else if (["failed", "closed"].includes(pc.connectionState)) {
+            if (disconnectTimer !== null) clearTimeout(disconnectTimer);
+            disconnectTimer = null;
+            setCurrentStatus("disconnected");
+          }
         };
         pc.onicecandidate = (event) => {
           if (event.candidate) {
             log("local ICE candidate:", event.candidate.candidate);
-            api.sendStreamIceCandidate(licenseId, streamId, event.candidate.toJSON()).catch((err) =>
-              console.warn("[Wails/stream-viewer] Failed to send ICE candidate:", err)
-            );
+            const candidate = event.candidate.toJSON();
+            if (!offerPublished) {
+              if (pendingLocalCandidates.length >= MAX_PENDING_ICE_CANDIDATES) {
+                pendingLocalCandidates.shift();
+              }
+              pendingLocalCandidates.push(candidate);
+            } else {
+              api.sendStreamIceCandidate(licenseId, streamId, candidate).catch((err) =>
+                console.warn("[Wails/stream-viewer] Failed to send ICE candidate:", err)
+              );
+            }
           } else {
             log("local ICE gathering complete");
           }
@@ -149,6 +250,15 @@ export function useStreamViewer(
         await pc.setLocalDescription(offer);
         log("local description (offer) set, sending to FiveM");
         await api.sendStreamOffer(licenseId, streamId, { type: offer.type, sdp: offer.sdp! });
+        offerPublished = true;
+        for (const candidate of pendingLocalCandidates.splice(0)) {
+          if (cancelled) break;
+          try {
+            await api.sendStreamIceCandidate(licenseId, streamId, candidate);
+          } catch (err) {
+            console.warn("[Wails/stream-viewer] Failed to send queued ICE candidate:", err);
+          }
+        }
       } catch (err) {
         console.error("[Wails/stream-viewer] Failed to start stream:", err);
         if (!cancelled) setCurrentStatus("error");
@@ -159,6 +269,10 @@ export function useStreamViewer(
 
     return () => {
       cancelled = true;
+      if (disconnectTimer !== null) clearTimeout(disconnectTimer);
+      disconnectTimer = null;
+      remoteCandidates.clear();
+      pendingLocalCandidates.length = 0;
       webrtcEvents.removeEventListener("webrtc:answer", onAnswer);
       webrtcEvents.removeEventListener("webrtc:ice_candidate", onIceCandidate);
       webrtcEvents.removeEventListener("webrtc:stream_stopped", onStreamStopped);
