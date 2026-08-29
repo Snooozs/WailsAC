@@ -74,7 +74,32 @@ assert.doesNotMatch(sharedLua, /^\s*(?:CreateThread|Wait)\s*\(/m,
 assert.match(sharedLua, /local function observationDetailKey/);
 assert.match(sharedLua, /previous\.detail == detailKey/);
 assert.match(sharedLua, /RegisterInstalledEventBridge/);
-assert.match(sharedLua, /ConsumeInstalledServerEvent/);
+// The Lua route no longer asks a policy whether a client event was legitimate: it is tokenized, so
+// the plaintext name is a honeypot and the real traffic arrives on convertEvent(name) with a
+// single-use routing signature. The JS instrumentation is NOT tokenized and still uses the old
+// route policy, so that export stays live.
+assert.doesNotMatch(sharedLua, /ConsumeInstalledServerEvent/);
+assert.match(sharedJs, /ConsumeInstalledServerEvent/);
+assert.match(sharedLua, /local function convertEvent/);
+assert.match(sharedLua, /local function generateSubstitution/);
+assert.match(
+  sharedLua,
+  /if eventTokenizationReady\(\) then[\s\S]{0,80}?reportEventViolation\(sender, 'plaintext_route', eventName\)/,
+  "an arrival on the plaintext name is only an attack once both sides hold the seed",
+);
+assert.match(sharedLua, /reportEventViolation\(sender, 'signature_missing', eventName\)/);
+assert.match(sharedLua, /reportEventViolation\(sender, 'signature_malformed', eventName\)/);
+assert.match(sharedLua, /reportEventViolation\(sender, 'signature_replayed', eventName\)/);
+assert.match(
+  sharedLua,
+  /math\.abs\(originalGetGameTimer\(\) - stampNumber\) > 10000 then[\s\S]{0,40}?return nil/,
+  "a late packet is ordinary network behaviour and must be dropped silently, never reported",
+);
+assert.match(
+  sharedLua,
+  /if perEvent\[eventName\]\[signature\] ~= nil then return false end/,
+  "routing signatures must be single-use",
+);
 assert.match(sharedLua,
   /wailsRuntimeExportsReady[\s\S]*if not wailsRuntimeExportsReady then return false end[\s\S]*IsInstalledEventIgnored/,
   "Lua manifest initialization must not resolve Wails exports before the Wails lifecycle is ready");
@@ -1474,14 +1499,20 @@ assert.deepEqual(luaCfxDoubleAtSourceResults, [
   "__clientloader_managed_resource|clientloader/clientloader.lua|1",
 ]);
 
+// The server route is tokenized now, so this vector covers the switchover rather than the old
+// consume policy: while no seed exists the plaintext name is still the real route and must stay
+// open, and once the seed lands the plaintext name becomes a honeypot while legitimate traffic
+// arrives on convertEvent(name) behind a single-use signature.
 const luaServerGateResults = runLuaVector(`
   local callbacks = {}
-  local allowConsume = false
-  local callbackCalls, consumeCalls, nativeRemoveCalls, now = 0, 0, 0, 1000
+  local callbackCalls, nativeRemoveCalls, now = 0, 0, 1000
+  local violations = {}
+  GlobalState = {}
   source = 0
   function IsDuplicityVersion() return true end
   function GetCurrentResourceName() return 'managed_resource' end
   function GetGameTimer() return now end
+  function GetNetworkTime() return now end
   function AddEventHandler(eventName, callback)
     callbacks[eventName] = callbacks[eventName] or {}
     callbacks[eventName][#callbacks[eventName] + 1] = callback
@@ -1494,35 +1525,82 @@ const luaServerGateResults = runLuaVector(`
     if type(handle) == 'table' and callbacks[handle.name] then callbacks[handle.name][handle.key] = nil end
   end
   exports = { Wails = {} }
-  function exports.Wails:ConsumeInstalledServerEvent(eventName, sender)
-    consumeCalls = consumeCalls + 1
-    return allowConsume and eventName == 'inventory:take' and sender == 44
+  function exports.Wails:ReportInstalledEventViolation(_, violation)
+    violations[#violations + 1] = violation
+    return true
   end
   function exports.Wails:ObserveInstalledAction() return true end
   ${sharedLua}
+
+  -- No seed yet: the plaintext route is the only route and must keep working.
   RegisterNetEvent('inventory:take', function() callbackCalls = callbackCalls + 1 end)
-  RegisterNetEvent('inventory:take', function() callbackCalls = callbackCalls + 1 end)
-  local removedHandle = RegisterNetEvent('inventory:take', function() callbackCalls = callbackCalls + 100 end)
-  RemoveEventHandler(removedHandle)
-  local temporaryHandle = RegisterNetEvent('inventory:temporary', function() callbackCalls = callbackCalls + 1000 end)
-  RemoveEventHandler(temporaryHandle)
-  RemoveEventHandler({ name = 'native:unknown', key = 1 })
   source = 44
-  for _, callback in ipairs(callbacks['inventory:take']) do callback(7) end
-  allowConsume = true
-  now = now + 1
-  for _, callback in ipairs(callbacks['inventory:take']) do callback(7) end
-  allowConsume = false
-  for _, callback in ipairs(callbacks['inventory:take']) do callback(99) end
-  source = 0
-  for _, callback in ipairs(callbacks['inventory:take']) do callback(7) end
-  return callbackCalls, consumeCalls, #callbacks['inventory:take'], nativeRemoveCalls
-`, 4);
-assert.deepEqual(luaServerGateResults, [4, 3, 1, 2]);
+  for _, callback in pairs(callbacks['inventory:take']) do callback(7) end
+  local preSeedCalls, preSeedViolations = callbackCalls, #violations
+
+  -- Seed lands. Registering a further handler is what re-derives the substitution and installs
+  -- the tokenized dispatcher, mirroring a resource that starts after Wails.
+  GlobalState.wailsEventSubstitutionSeed = string.rep('ab', 32)
+  RegisterNetEvent('inventory:take', function() callbackCalls = callbackCalls + 1 end)
+
+  -- Plaintext arrival from a client is now a reported violation and must not reach any callback.
+  callbackCalls = 0
+  for _, callback in pairs(callbacks['inventory:take']) do callback(7) end
+  local honeypotCalls, honeypotViolation = callbackCalls, violations[#violations]
+
+  -- Locate the tokenized handler the wrapper registered and drive it with a fresh signature.
+  local tokenName
+  for name in pairs(callbacks) do
+    if name ~= 'inventory:take' and name ~= 'inventory:temporary' then tokenName = name end
+  end
+  local alphabet = ''
+  for index = 32, 126 do
+    local char = string.char(index)
+    if char ~= '^' and char ~= ' ' and char ~= string.char(92) then alphabet = alphabet .. char end
+  end
+  local shuffled, hash = {}, 0
+  for index = 1, #alphabet do shuffled[index] = alphabet:sub(index, index) end
+  local seed = string.rep('ab', 32)
+  for index = 1, #seed do hash = (hash * 31 + seed:byte(index)) % 2 ^ 32 end
+  for index = 1, #shuffled do
+    local swapWith = (hash % (#shuffled - index + 1)) + index
+    shuffled[index], shuffled[swapWith] = shuffled[swapWith], shuffled[index]
+    hash = hash + index
+  end
+  local substitution = {}
+  for index = 1, #alphabet do substitution[alphabet:sub(index, index)] = shuffled[index] end
+  local function encrypt(value)
+    local parts = {}
+    for index = 1, #value do
+      local char = value:sub(index, index)
+      parts[index] = substitution[char] or char
+    end
+    return table.concat(parts)
+  end
+
+  callbackCalls = 0
+  local signature = encrypt(string.format('%d:%d', now, 4242))
+  for _, callback in pairs(callbacks[tokenName] or {}) do callback(signature, 7) end
+  local tokenizedCalls = callbackCalls
+
+  -- The same signature a second time is a replay, not a delivery.
+  callbackCalls = 0
+  for _, callback in pairs(callbacks[tokenName] or {}) do callback(signature, 7) end
+  local replayCalls, replayViolation = callbackCalls, violations[#violations]
+
+  return preSeedCalls, preSeedViolations, honeypotCalls, honeypotViolation,
+    tokenizedCalls, replayCalls, replayViolation
+`, 7);
+assert.deepEqual(luaServerGateResults, [
+  1, 0,
+  0, "plaintext_route",
+  2,
+  0, "signature_replayed",
+]);
 
 const luaYieldingSiblingResults = runLuaVector(`
   local callbacks, suspended = {}, {}
-  local order, consumeCalls = '', 0
+  local order, violationCalls = '', 0
   source = 0
   Citizen = {}
   function Citizen.CreateThreadNow(callback)
@@ -1542,8 +1620,8 @@ const luaYieldingSiblingResults = runLuaVector(`
   function RegisterNetEvent() return true end
   RegisterServerEvent = RegisterNetEvent
   exports = { Wails = {} }
-  function exports.Wails:ConsumeInstalledServerEvent()
-    consumeCalls = consumeCalls + 1
+  function exports.Wails:ReportInstalledEventViolation()
+    violationCalls = violationCalls + 1
     return true
   end
   function exports.Wails:ObserveInstalledAction() return true end
@@ -1559,9 +1637,11 @@ const luaYieldingSiblingResults = runLuaVector(`
   local beforeResume = order
   local ok, failure = coroutine.resume(suspended[1])
   if not ok then error(failure) end
-  return beforeResume, order, consumeCalls, #callbacks['inventory:yielding']
+  return beforeResume, order, violationCalls, #callbacks['inventory:yielding']
 `, 4);
-assert.deepEqual(luaYieldingSiblingResults, ["ab", "abc", 1, 1]);
+// Sibling yield isolation is unchanged; the third value now asserts that with no seed present
+// the plaintext route stays open and reports nothing.
+assert.deepEqual(luaYieldingSiblingResults, ["ab", "abc", 0, 1]);
 
 const legacyActionMappings = {
   movement: ["SetEntityCoords", "SetEntityCoordsNoOffset", "SetPedCoordsKeepVehicle", "SetPedIntoVehicle", "TaskWarpPedIntoVehicle", "StartPlayerTeleport"],

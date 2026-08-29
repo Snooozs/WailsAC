@@ -523,28 +523,91 @@ if isServer then
         return { count = packed.n, bytes = bytes, depth = maxDepth, valid = valid }
     end
 
+    -- Replay ledger for routing signatures, per resource, exactly as WaveShield keeps it. A
+    -- signature is single-use: the time window below bounds how long an intercepted one is worth
+    -- anything, and this makes replaying it within that window a ban rather than a free trigger.
+    local fanoutProtectedEvent
+    local routingSignatures = {}
+    local routingSignatureCleanup = 0
+
+    local function consumeRoutingSignature(sender, eventName, signature)
+        local now = originalGetGameTimer()
+        if routingSignatures[sender] == nil then routingSignatures[sender] = {} end
+        local perEvent = routingSignatures[sender]
+        if perEvent[eventName] == nil then perEvent[eventName] = {} end
+        if perEvent[eventName][signature] ~= nil then return false end
+        perEvent[eventName][signature] = now
+        if now - routingSignatureCleanup > 10000 then
+            routingSignatureCleanup = now
+            for senderId, events in pairs(routingSignatures) do
+                for name, seen in pairs(events) do
+                    for value, stamp in pairs(seen) do
+                        if now - stamp > 10000 then seen[value] = nil end
+                    end
+                    if next(seen) == nil then events[name] = nil end
+                end
+                if next(events) == nil then routingSignatures[senderId] = nil end
+            end
+        end
+        return true
+    end
+
+    local function reportEventViolation(sender, violation, eventName)
+        originalPcall(function()
+            exports.Wails:ReportInstalledEventViolation(sender, violation, eventName)
+        end)
+    end
+
+    -- The tokenized route: the only name legitimate traffic ever reaches the server on.
+    local function dispatchTokenizedEvent(eventName, signature, ...)
+        local sender = tonumber(source)
+        if not sender or sender <= 0 then return nil end
+
+        if originalType(signature) ~= 'string' then
+            reportEventViolation(sender, 'signature_missing', eventName)
+            return nil
+        end
+        local decoded = substituteString(signature, eventInverseSubstitution)
+        local stamp, sequence = string.match(decoded or '', '([^:]+):([^:]+)')
+        if not stamp or not sequence then
+            reportEventViolation(sender, 'signature_malformed', eventName)
+            return nil
+        end
+        -- Client signatures are stamped with GetNetworkTime(), which FiveM synchronises to this
+        -- server's clock, so comparing against GetGameTimer() here is the same time base.
+        -- Rejected silently: a late packet is ordinary network behaviour, not evidence.
+        local stampNumber = tonumber(stamp)
+        if not stampNumber or math.abs(originalGetGameTimer() - stampNumber) > 10000 then
+            return nil
+        end
+        if not consumeRoutingSignature(sender, eventName, decoded) then
+            reportEventViolation(sender, 'signature_replayed', eventName)
+            return nil
+        end
+        return eventName, ...
+    end
+
     local function dispatchProtectedEvent(eventName, ...)
         local sender = tonumber(source)
         if sender and sender > 0 and networkEvents[eventName] == true
             and not isIgnoredEvent(eventName)
         then
-            local allowed = false
-            local payload = describePayload(...)
-            payload.rpcName = installedRpcName(eventName, ...)
-            originalPcall(function()
-                allowed = exports.Wails:ConsumeInstalledServerEvent(
-                    eventName,
-                    sender,
-                    'lua',
-                    payload
-                ) == true
-            end)
-            -- This dispatcher is invoked once for every real Cfx event delivery. Authorizing
-            -- here (rather than in each sibling handler with a same-tick cache) means a replay
-            -- in the same scheduler tick still needs and consumes its own intent.
-            if not allowed then return nil end
+            -- WaveShield's honeypot, replacing the route-policy check that used to sit here.
+            -- Once tokenization is live no legitimate client ever reaches a plaintext name: the
+            -- wrapped TriggerServerEvent sends to convertEvent(name), so arriving here means the
+            -- caller went around it. Before the seed lands the plaintext route is still the real
+            -- one, so it must stay open - banning during that window would ban every joiner.
+            refreshEventSubstitution()
+            if eventTokenizationReady() then
+                reportEventViolation(sender, 'plaintext_route', eventName)
+                return nil
+            end
         end
 
+        return fanoutProtectedEvent(eventName, ...)
+    end
+
+    fanoutProtectedEvent = function(eventName, ...)
         local callbacks = protectedEventCallbacks[eventName]
         if type(callbacks) ~= 'table' then return nil end
         if protectedEventCallbacksDirty[eventName] == true then
@@ -582,7 +645,37 @@ if isServer then
         return nil
     end
 
+    -- Registered lazily: a handler added before the seed lands would otherwise keep only its
+    -- plaintext route for the rest of the boot, and every trigger against it would then look like
+    -- an attack once tokenization goes live.
+    local tokenizedDispatchers = {}
+
+    local function ensureTokenizedDispatcher(eventName)
+        if tokenizedDispatchers[eventName] ~= nil then return true end
+        if not eventTokenizationReady() then return false end
+        if originalType(originalRegisterNetEvent) ~= 'function' then return false end
+        local tokenName = convertEvent(eventName)
+        if originalType(tokenName) ~= 'string' then return false end
+        tokenizedDispatchers[eventName] = true
+        local ok, registration = originalPcall(function()
+            originalRegisterNetEvent(tokenName)
+            return originalAddEventHandler(tokenName, function(signature, ...)
+                local verified = dispatchTokenizedEvent(eventName, signature, ...)
+                if verified == nil then return nil end
+                return fanoutProtectedEvent(eventName, ...)
+            end)
+        end)
+        if not ok then
+            tokenizedDispatchers[eventName] = nil
+            return false
+        end
+        tokenizedDispatchers[eventName] = registration or true
+        return true
+    end
+
     local function ensureProtectedDispatcher(eventName)
+        refreshEventSubstitution()
+        ensureTokenizedDispatcher(eventName)
         if protectedEventDispatchers[eventName] ~= nil then return true end
         if type(originalAddEventHandler) ~= 'function' then return false end
         protectedEventDispatchers[eventName] = true
@@ -1042,21 +1135,56 @@ else
         return false
     end
 
+    local generateRoutingSignature
+
     local function dispatchInstalledServerEvent(record)
         local originalTrigger = record.latent and originalTriggerLatentServerEvent or originalTriggerServerEvent
         if type(originalTrigger) ~= 'function' then return nil end
+
+        -- Send on the tokenized name once the seed is available, with the routing signature as the
+        -- leading argument. Staying on the plaintext name until then is not a weakness: the server
+        -- only treats a plaintext arrival as an attack once it holds the same seed, so both sides
+        -- switch over together.
+        local sendName = record.eventName
+        local signature = nil
+        refreshEventSubstitution()
+        if eventTokenizationReady() then
+            local tokenName = convertEvent(record.eventName)
+            if originalType(tokenName) == 'string' then
+                sendName = tokenName
+                signature = generateRoutingSignature()
+            end
+        end
+
         local results
         if record.latent then
+            if signature ~= nil then
+                results = originalTablePack(originalPcall(
+                    originalTrigger,
+                    sendName,
+                    record.bps,
+                    signature,
+                    originalTableUnpack(record.args, 1, record.args.n)
+                ))
+            else
+                results = originalTablePack(originalPcall(
+                    originalTrigger,
+                    sendName,
+                    record.bps,
+                    originalTableUnpack(record.args, 1, record.args.n)
+                ))
+            end
+        elseif signature ~= nil then
             results = originalTablePack(originalPcall(
                 originalTrigger,
-                record.eventName,
-                record.bps,
+                sendName,
+                signature,
                 originalTableUnpack(record.args, 1, record.args.n)
             ))
         else
             results = originalTablePack(originalPcall(
                 originalTrigger,
-                record.eventName,
+                sendName,
                 originalTableUnpack(record.args, 1, record.args.n)
             ))
         end
@@ -1078,6 +1206,28 @@ else
             return dispatchInstalledServerEvent(record)
         end
         return nil
+    end
+
+    -- WaveShield's GenerateEventSignature. GetNetworkTime is synchronised to the server's clock,
+    -- which is what lets the server validate the stamp against its own GetGameTimer; the sequence
+    -- makes two triggers inside the same millisecond distinct so neither looks like a replay of
+    -- the other.
+    local routingSequence = math.random(1000, 9999)
+    local lastRoutingStamp = 0
+
+    generateRoutingSignature = function()
+        local stamp = 0
+        originalPcall(function() stamp = GetNetworkTime() end)
+        if originalType(stamp) ~= 'number' or stamp <= lastRoutingStamp then
+            stamp = lastRoutingStamp + 1
+        end
+        lastRoutingStamp = stamp
+        routingSequence = routingSequence + 1
+        if routingSequence > 65535 then routingSequence = 1000 end
+        return substituteString(
+            string.format('%d:%d', stamp, routingSequence),
+            eventSubstitution
+        )
     end
 
     if type(originalTriggerServerEvent) == 'function' then

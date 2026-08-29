@@ -11601,6 +11601,49 @@ end)
 -- below: the installer marker, running resource identity, fixed native allowlist, Wails-derived
 -- action and fixed three-second lifetime are the authorization boundary. A hook cannot choose an
 -- action or duration. Spawn hooks create exact one-shot type/hash intents instead of player grants.
+-- Ban path for the WaveShield event tokenization installed by stuff/shared/shared.lua.
+--
+-- BanPlayer cannot serve this: it demands `wails.integration.ban` on the calling resource, and the
+-- caller here is every instrumented resource on the server. Modelled on ObserveInstalledAction
+-- instead - no ACE, but the caller chooses nothing. The detection type and reason are fixed here,
+-- the target must be a live player, and the call is only accepted from a resource the installer
+-- actually instrumented, so a compromised script cannot use this to ban arbitrary players for
+-- arbitrary reasons.
+exports('ReportInstalledEventViolation', function(serverId, violation, eventName)
+    local invokingResource = trustedGetInvokingResource()
+    if not WailsSessionSecurityPrivate.isInstalledIntegrationResource(invokingResource) then
+        return false, 'resource_not_installed'
+    end
+    if not WailsSessionSecurityPrivate.allowIntegrationRequest(
+        invokingResource,
+        'installed-event-violation',
+        20,
+        10000
+    ) then
+        return false, 'rate_limited'
+    end
+    local targetId = tonumber(serverId)
+    if not targetId or GetPlayerName(targetId) == nil then return false, 'invalid_target' end
+
+    local violations = {
+        plaintext_route = 'Triggered a protected server event on its unrouted plaintext name',
+        signature_missing = 'Triggered a protected server event without a routing signature',
+        signature_malformed = 'Triggered a protected server event with a malformed routing signature',
+        signature_replayed = 'Replayed a routing signature on a protected server event',
+    }
+    local reason = type(violation) == 'string' and violations[violation] or nil
+    if reason == nil then return false, 'invalid_violation' end
+
+    if type(eventName) == 'string' and #eventName > 0 and #eventName <= 160
+        and eventName:find('[%z\r\n]') == nil
+    then
+        reason = reason .. ': ' .. eventName
+    end
+
+    reportAndBanPlayer(targetId, 'AntiTriggerServerEvent', reason)
+    return true
+end)
+
 exports('ObserveInstalledAction', function(nativeName, targetOrDetail, detail)
     local invokingResource = trustedGetInvokingResource()
     if not WailsSessionSecurityPrivate.isInstalledIntegrationResource(invokingResource) then
