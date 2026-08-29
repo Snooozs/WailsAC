@@ -1082,9 +1082,25 @@ assert.match(
   ingressWs,
   /publishIfSocketOwnerCurrent\(\s*redis,\s*state\.ownership,\s*delivery\.ackChannel/,
 );
+// No upgrade without a held lease. The acquisition may reclaim one from a previous boot that
+// stopped answering, but only after that probe came back true - an incumbent that answers keeps its
+// lease and the upgrade stays refused, which is the concurrent-boot case the lease exists for.
 assert.match(
   ingressWs,
-  /ownership = await acquireSocketOwnership\(\s*redis,\s*license\.id,\s*authenticatedSession\.bootId\s*\)[\s\S]*wss\.handleUpgrade/,
+  /const ownership = await acquireSocketOwnershipReclaiming\(\s*license\.id,\s*authenticatedSession\.bootId\s*\)[\s\S]*wss\.handleUpgrade/,
+);
+assert.match(
+  ingressWs,
+  /if \(!ownership\) \{[\s\S]*rejectIngressUpgrade\(\s*socket,\s*"concurrent_boot_active"/,
+);
+assert.match(
+  ingressWs,
+  /if \(!\(await probeIncumbentSocket\(licenseId\)\)\) return null;/,
+);
+assert.match(
+  ingressWs,
+  /if \(socket\.destroyed\) \{\s*await releaseSocketOwnership\(redis, ownership\)/,
+  "a lease taken during the reclaim wait must not be stranded when the caller gave up",
 );
 assert.match(ingressWs, /socketOwnershipMatchesTarget\(state\.ownership, target\)[\s\S]*await verifySocketOwnership\(state\)/);
 assert.match(ingressBoundedWsSend, /DOWNSTREAM_SEND_CALLBACK_TIMEOUT_MS = 2_000/);

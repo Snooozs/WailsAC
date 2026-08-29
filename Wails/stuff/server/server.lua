@@ -161,6 +161,7 @@ local WailsSessionSecurityPrivate = {
     sharedInstallerStateKvp = 'wails:shared-installer-state',
     sharedInstallerSkipAutomaticForBoot = false,
     sharedInstallerCoverage = nil,
+    sharedInstallerStrictBlockers = nil,
     sharedInstallerResourceCatalog = {},
     sharedInstallerCoverageRevision = 0,
     installedEventPolicyBuckets = {},
@@ -1385,6 +1386,12 @@ function WailsSessionSecurityPrivate.applySharedInstallerCoverage(coverage)
     local globalEventCallRecords = 0
     local globalRpcCallRecords = 0
     local strictEligible = not coverage.truncated
+    local strictBlockers = {}
+    local function noteStrictBlocker(name, cause)
+        strictEligible = false
+        if #strictBlockers >= 8 then return end
+        strictBlockers[#strictBlockers + 1] = tostring(name) .. ' (' .. cause .. ')'
+    end
     local allowedStatuses = {
         instrumented = true, ignored = true, escrow = true, unsupported = true,
         uninstalled = true, failed = true,
@@ -1447,14 +1454,16 @@ function WailsSessionSecurityPrivate.applySharedInstallerCoverage(coverage)
         if instrumented and (resource.truncated
             or resource.dynamicOutgoing > 0 or resource.dynamicHandlers > 0)
         then
-            strictEligible = false
+            noteStrictBlocker(entry.name, resource.truncated
+                and 'event inventory truncated'
+                or 'builds event names at runtime')
         elseif entry.status == 'ignored' and not entry.trustedBootstrapIgnored then
-            strictEligible = false
+            noteStrictBlocker(entry.name, 'ignored by configuration')
         elseif entry.status == 'escrow' or entry.status == 'unsupported'
             or entry.status == 'uninstalled' or entry.status == 'failed'
         then
             if entry.lua or entry.js then
-                strictEligible = false
+                noteStrictBlocker(entry.name, entry.status)
             end
         end
         local function indexCalls(values, target, maximum, includeCallsite, rpcRecords)
@@ -1508,6 +1517,7 @@ function WailsSessionSecurityPrivate.applySharedInstallerCoverage(coverage)
     WailsSessionSecurityPrivate.sharedInstallerCoverage = coverage
     WailsSessionSecurityPrivate.sharedInstallerResourceCatalog = catalog
     WailsSessionSecurityPrivate.sharedInstallerStrictEligible = strictEligible
+    WailsSessionSecurityPrivate.sharedInstallerStrictBlockers = strictBlockers
     WailsSessionSecurityPrivate.sharedInstallerCoverageRevision =
         WailsSessionSecurityPrivate.sharedInstallerCoverageRevision + 1
     return true
@@ -5765,7 +5775,11 @@ WailsSessionSecurityPrivate.runSharedInstaller = function(mode, forceRestart)
             WailsSessionSecurityPrivate.sharedInstallerMutationPending = false
             WailsSessionSecurityPrivate.sharedInstallerRetryAfter = nil
             if WailsSessionSecurityPrivate.sharedInstallerAdmissionState == 'compatibility_ready' then
-                logWarn('Shared integration is using bounded startup compatibility for incomplete route coverage.')
+                local blockers = WailsSessionSecurityPrivate.sharedInstallerStrictBlockers
+                logDev(('shared integration running in bounded startup compatibility; strict route coverage blocked by: %s')
+                    :format(type(blockers) == 'table' and #blockers > 0
+                        and table.concat(blockers, ', ')
+                        or 'unknown'))
             end
         end
     end
