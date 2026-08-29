@@ -7352,7 +7352,12 @@ local function sendClientInit(src, rotateToken)
         Wails.NativeWatch ~= nil
             and Wails.NativeWatch.active ~= nil
             and Wails.NativeWatch.active[src] == true,
-        WailsSessionSecurityPrivate.legacyDetectionPolicy
+        WailsSessionSecurityPrivate.legacyDetectionPolicy,
+        -- One switch for the whole resource, not just the server half. DEV used to stop at the
+        -- server boundary, so the client kept its own hardcoded debug constants that could only be
+        -- changed by editing and rebuilding - and whose output went to the player's F8 console
+        -- rather than anywhere the operator could see it.
+        DEV
     )
     SetTimeout(0, function()
         if sessionTokens[src] == token and GetPlayerName(src) ~= nil then
@@ -9428,11 +9433,12 @@ AddEventHandler('machmaldieseseinedingoderso', function(plaintext, tag)
         tamperFinding, reportWitness, liveStateCounterPart, clientReadyPart, configRevisionPart,
         configFingerprintPart, proofRevisionPart, proofEnabledPart, nativeWatchRevisionPart,
         nativeWatchEnabledPart, nativeWatchPulsePart, heartbeatPulsePart, chunkPulsePart, globalPulsePart,
-        nativeExecPulsePart, crossCheckPulsePart, gameplayPulsePart, gameplayDecisionPulsePart =
+        nativeExecPulsePart, crossCheckPulsePart, gameplayPulsePart, gameplayDecisionPulsePart,
+        devModePart =
         plaintext:match(
             '^v9|([%w]+)|([0-9a-f]+)|(%d+)|([%w]+)|([0-9a-f%-]+)|(%d+)|(%d+)|([^|]*)|([^|]*)|(%d+)|([01])|'
                 .. '(%d+)|(%d+:%d+)|(%d+)|([01])|(%d+)|([01])|(%d+)|'
-                .. '(%d+)|(%d+)|(%d+)|(%d+)|(%d+)|(%d+)|(%d+)$'
+                .. '(%d+)|(%d+)|(%d+)|(%d+)|(%d+)|(%d+)|(%d+)|([01])$'
         )
     local transportSessionEpoch = tonumber(transportSessionEpochPart)
     local counter = tonumber(counterPart)
@@ -9452,6 +9458,7 @@ AddEventHandler('machmaldieseseinedingoderso', function(plaintext, tag)
     local crossCheckPulse = tonumber(crossCheckPulsePart)
     local gameplayPulse = tonumber(gameplayPulsePart)
     local gameplayDecisionPulse = tonumber(gameplayDecisionPulsePart)
+    local clientDevMode = devModePart == '1'
     local browserGeneration = browserGenerationPart ~= '-' and browserGenerationPart or nil
     if type(sessionPart) ~= 'string'
         or #sessionPart ~= 32
@@ -9598,6 +9605,24 @@ AddEventHandler('machmaldieseseinedingoderso', function(plaintext, tag)
             src,
             '[WailsAC]\nClient heartbeat counter jumped outside its time window.\nPlease reconnect.'
         )
+    end
+
+    -- Dev mode is server-owned: the client receives it in the authenticated wails:init envelope and
+    -- does nothing but mirror it. A mismatch here therefore cannot be drift, a race or a rollout
+    -- skew - DEV is a boot constant that never changes at runtime, and no heartbeat exists before
+    -- init has been applied, since the session token this packet is MAC'd with comes from it. The
+    -- only way the two disagree is that the local was overwritten in the client VM, which is the
+    -- same class of finding as any other tampered private slot.
+    if clientDevMode ~= DEV then
+        reportAndBanPlayer(
+            src,
+            'AntiCheatTamper',
+            ('Tried to overwrite the dev-mode local (server=%s, client=%s)'):format(
+                DEV and 'on' or 'off',
+                clientDevMode and 'on' or 'off'
+            )
+        )
+        return
     end
 
     local pulseOk, pulseFailure, pulseLabel, securityPulsesReady = validateHeartbeatSecurityPulses(src, acceptedTimer, {

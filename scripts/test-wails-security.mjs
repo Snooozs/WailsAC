@@ -6137,6 +6137,21 @@ assert.match(
 assert.match(server, /Heartbeat could not start \(2\)/);
 assert.match(server, /Client protection did not become ready/);
 assert.match(server, /BOOTSTRAP_ISOLATION_REASSERT_MS = 2000/);
+// Dev mode is server-owned state the client only mirrors, carried inside the MAC'd heartbeat so an
+// overwritten local is provable rather than suspected. DEV is a boot constant and no heartbeat
+// exists before wails:init has been applied, so a mismatch cannot be drift or a rollout race - it
+// is a tampered private slot, and unlike a stalled pulse it is durable ban evidence.
+assert.match(server, /local clientDevMode = devModePart == '1'/);
+assert.match(
+  server,
+  /if clientDevMode ~= DEV then[\s\S]*?reportAndBanPlayer\([\s\S]*?'AntiCheatTamper',[\s\S]*?Tried to overwrite the dev-mode local/,
+);
+// It must be checked on the authenticated payload, before the pulse gate that only reconnects.
+assert.ok(
+  server.indexOf("if clientDevMode ~= DEV then")
+    < server.indexOf("local pulseOk, pulseFailure, pulseLabel, securityPulsesReady"),
+  "the dev-mode witness must be evaluated before the reconnect-only pulse gate",
+);
 assert.match(server, /secure transport ready for/);
 
 // Client liveness heartbeat (user-authored originally; redesigned 2026-07-24 to authenticate-only
@@ -6170,7 +6185,7 @@ assert.match(server, /local heartbeatCounters = \{\}/);
 assert.match(server, /ingress\(\):wailsHeartbeatKeyBatch\(src\)/);
 assert.match(
   server,
-  /TriggerClientEvent\(\s*'wails:init',\s*src,\s*token,\s*detectionConfig,\s*transportConfigJson,\s*heartbeatKeyBatchJson,\s*gameplayProofEnabled,\s*WailsSessionSecurityPrivate\.detectionConfigRevision,\s*WailsSessionSecurityPrivate\.gameplayProofRevision,\s*\(Wails\.NativeWatch and Wails\.NativeWatch\.revisions and Wails\.NativeWatch\.revisions\[src\]\) or 0,\s*Wails\.NativeWatch ~= nil[\s\S]*Wails\.NativeWatch\.active\[src\] == true,\s*WailsSessionSecurityPrivate\.legacyDetectionPolicy\s*\)/,
+  /TriggerClientEvent\(\s*'wails:init',\s*src,\s*token,\s*detectionConfig,\s*transportConfigJson,\s*heartbeatKeyBatchJson,\s*gameplayProofEnabled,\s*WailsSessionSecurityPrivate\.detectionConfigRevision,\s*WailsSessionSecurityPrivate\.gameplayProofRevision,\s*\(Wails\.NativeWatch and Wails\.NativeWatch\.revisions and Wails\.NativeWatch\.revisions\[src\]\) or 0,\s*Wails\.NativeWatch ~= nil[\s\S]*Wails\.NativeWatch\.active\[src\] == true,\s*WailsSessionSecurityPrivate\.legacyDetectionPolicy,[\s\S]*?DEV\s*\)/,
 );
 assert.match(client, /local heartbeatKeyBatch = \{\}/);
 assert.doesNotMatch(client, /ghbzsregf783t2zgrfezdugfv827rg287fb27gfs8dfb83beguiheriughsg79r8ze73g389rbge7gvf387/, "the old hardcoded heartbeat key must not remain in the client");

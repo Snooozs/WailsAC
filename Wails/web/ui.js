@@ -44,6 +44,15 @@
     window.dispatchEvent(new CustomEvent('wails:gameplay-proof-config', { detail: enabled }));
   }
 
+  // The NUI half of the server's single DEV switch, delivered in the same authenticated init
+  // envelope. EVIDENCE_DEBUG used to be a hardcoded constant here, which meant NUI diagnostics were
+  // either permanently on for every customer or needed a rebuild to see.
+  function publishDevModeConfig(enabled) {
+    if (typeof enabled !== 'boolean') return;
+    window.__wailsDevMode = enabled;
+    window.dispatchEvent(new CustomEvent('wails:dev-mode-config', { detail: enabled }));
+  }
+
   function bytesToBase64(bytes) {
     let binary = '';
     const chunk = 0x8000;
@@ -545,6 +554,7 @@
       });
     } else if (message.type === 'secure_transport_init') {
       publishGameplayProofConfig(message.data && message.data.gameplayProofEnabled);
+      publishDevModeConfig(message.data && message.data.devMode);
       enqueueControl(() => initialize(message.data && message.data.configJson), 'init_failed');
     } else if (message.type === 'secure_transport_send') {
       enqueueSend(message.data);
@@ -1563,10 +1573,16 @@
   // Evidence diagnostics are deliberately routed into the authenticated player dev-log stream.
   // Never use console.* here: CEF mirrors it into the player's F8 console and leaks upload timing,
   // chunk sizes and failure detail. Keep progress bounded even for the legacy 512-chunk path.
-  const EVIDENCE_DEBUG = true;
+  // Follows the server's DEV switch; see publishDevModeConfig. Defaults to off so a stale or
+  // missing envelope is quiet rather than chatty.
+  let evidenceDebug = window.__wailsDevMode === true;
+  window.addEventListener('wails:dev-mode-config', (event) => {
+    if (typeof event.detail !== 'boolean') return;
+    evidenceDebug = event.detail;
+  });
   const EVIDENCE_CHUNK_LOG_INTERVAL = 64;
   function evidenceLog(...args) {
-    if (!EVIDENCE_DEBUG) return;
+    if (!evidenceDebug) return;
     const message = args.map((value) => {
       if (value && typeof value.message === 'string') return value.message;
       if (typeof value === 'string') return value;

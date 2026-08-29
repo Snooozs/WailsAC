@@ -402,6 +402,7 @@ local detectionConfig = { NoClip = true, AntiTamper = false, Zeta = true }
 local trustedSessionState = { legacyDetectionPolicy = {} }
 local gameplayProofRevision = 505
 local gameplayProofEnabled = false
+local clientDevMode = true
 local nativeWatchRevision = 606
 local nativeWatchExpectedEnabled = true
 local securityThreadPulses = {
@@ -459,6 +460,7 @@ return table.concat({
     tostring(crossCheckPulse),
     tostring(gameplayPulse),
     tostring(gameplayDecisionPulse),
+    clientDevMode and "1" or "0",
 }, string.char(31))
 `;
   return runLua(`local plaintext = ${luaStringLiteral(Buffer.from(plaintext, "utf8"))}\n${script}`);
@@ -486,7 +488,7 @@ return "ACCEPT"
 
 function replaceV9Field(plaintext, index, value) {
   const fields = plaintext.split("|");
-  assert.equal(fields.length, 26, "v9 test fixture must contain the prefix plus 25 fields");
+  assert.equal(fields.length, 27, "v9 test fixture must contain the prefix plus 26 fields");
   fields[index] = value;
   return fields.join("|");
 }
@@ -518,6 +520,9 @@ const expectedV9Fields = [
   "1203",
   "1304",
   "1405",
+  // Dev mode: server-owned state the client only mirrors, authenticated so an overwritten local
+  // is provable rather than merely suspected.
+  "1",
 ];
 assert.deepEqual(
   parseV9WithProductionLua(productionV9Plaintext).split(String.fromCharCode(31)),

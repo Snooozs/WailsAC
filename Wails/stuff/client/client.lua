@@ -2393,6 +2393,12 @@ end)()
 updatePublicNativeEntry('Wait', Trusted.PublicSurface.deny)
 local MAX_PENDING_LIVE_STATE_DEVLOGS = 8
 local MAX_LIVE_STATE_DEVLOG_MESSAGE_LENGTH = 512
+-- Mirrors the server's single DEV switch, delivered in the wails:init envelope. Everything the
+-- client wants to say about itself goes through devLog, which routes into the same authenticated
+-- live_state lane as the rest of the client diagnostics - so it reaches the operator's server
+-- console instead of the player's F8, and costs nothing at all while DEV is off.
+local clientDevMode = false
+
 local pendingLiveStateDevLogs = {}
 
 -- Player diagnostics piggyback on the already authenticated live_state packet. This remains
@@ -2409,11 +2415,24 @@ local function queueLiveStateDevLog(severity, message)
     }
 end
 
+Trusted.devLog = function(message)
+    if not clientDevMode then return end
+    if Trusted.type(message) ~= 'string' then
+        local ok, converted = Trusted.pcall(Trusted.tostring, message)
+        if not ok then return end
+        message = converted
+    end
+    queueLiveStateDevLog('dev', message)
+end
+
 reportTamper = function(context, key)
     local contextOk, contextText = Trusted.pcall(Trusted.tostring, context)
     local keyOk, keyText = Trusted.pcall(Trusted.tostring, key)
     if not contextOk or not keyOk then return end
     local finding = contextText .. ':' .. keyText
+    -- Visible while it happens, not only in the ban reason afterwards. Latched findings are
+    -- deduplicated further down; this line is the raw per-report trace.
+    Trusted.devLog('tamper finding: ' .. finding)
     -- The heartbeat has a bounded single-reason field. Prefer the first server-classified, proven
     -- mutation independently from the ordinary 16-entry diagnostic list, so cheap soft findings
     -- cannot occupy slot one (or fill the list) and downgrade a later real mutation to reconnect.
@@ -6326,7 +6345,11 @@ local function postPendingTransportInit()
     return internalSendNUIMessage({
         type = 'secure_transport_init',
         browserCapability = transportBrowserCapability,
-        data = { configJson = pendingTransportConfigJson, gameplayProofEnabled = gameplayProofEnabled },
+        data = {
+            configJson = pendingTransportConfigJson,
+            gameplayProofEnabled = gameplayProofEnabled,
+            devMode = clientDevMode,
+        },
     })
 end
 
@@ -7484,6 +7507,10 @@ local function ensureHeartbeatThreadStarted()
                     Trusted.tostring(securityThreadPulses.nativeCrossCheck),
                     Trusted.tostring(gameplayThreadPulse),
                     Trusted.tostring(securityThreadPulses.gameplayDecision),
+                    -- Dev mode is server-owned state the client only mirrors. Carrying it inside
+                    -- the MAC'd payload makes the local copy provable: the server knows what it
+                    -- sent, so a client claiming anything else has had the local overwritten.
+                    clientDevMode and '1' or '0',
                 }, '|')
                 -- Keep the Cfx/msgpack boundary text-only. A raw Poly1305 tag routinely contains
                 -- NUL bytes; strict lowercase hex removes the malformed-buffer class without
@@ -8220,7 +8247,8 @@ internalAddEventHandler('wails:init', function(
     proofRevision,
     nativeWatchRevisionEnvelope,
     nativeWatchEnabledEnvelope,
-    legacyPolicyEnvelope
+    legacyPolicyEnvelope,
+    devModeEnvelope
 )
     -- Cfx net events are also locally triggerable. For a server -> client event the runtime sets
     -- source to the reserved net id 65535; anything else is a same-context injection attempt.
@@ -8351,6 +8379,17 @@ internalAddEventHandler('wails:init', function(
     trustedDetectionConfigRevision = configRevision
     gameplayProofEnabled = gameplayProof == true
     trustedGameplayProofEnabled = gameplayProofEnabled
+    -- Strictly a boolean from the authenticated envelope: anything else leaves diagnostics off, so
+    -- a malformed or spoofed init can only ever be quieter than intended, never louder.
+    clientDevMode = devModeEnvelope == true
+    Trusted.devLog(Trusted.string.format(
+        'init applied: configRevision=%s proofRevision=%s gameplayProof=%s nativeWatch=%s policyKeys=%s',
+        Trusted.tostring(configRevision),
+        Trusted.tostring(proofRevision),
+        gameplayProofEnabled and 'on' or 'off',
+        nativeWatchEnabledEnvelope and 'on' or 'off',
+        Trusted.tostring(nativeWatchRevisionEnvelope)
+    ))
     gameplayProofRevision = proofRevision
     trustedGameplayProofRevision = proofRevision
     trustedWailsTable.DetectionConfig = makeReadonlyConfigView(detectionConfig)
@@ -9238,7 +9277,10 @@ local NATIVE_WATCH_LIST = {
 }
 
 local NATIVE_WATCH_INTERVAL_MS = 250
-local NATIVE_WATCH_DEBUG = false
+-- Was a hardcoded `false` that needed an edit and a rebuild to flip, and printed into the player's
+-- own F8 console where no operator would ever see it. It follows the server's DEV switch now, and
+-- its output goes through devLog into the same lane as every other client diagnostic.
+
 -- Must stay in lockstep with the server and ingress schemas. A fresh watch contains 57
 -- readable values on the current list, so its baseline is delivered in two bounded frames.
 local NATIVE_WATCH_MAX_CHANGES_PER_REPORT = 50
@@ -9344,12 +9386,12 @@ threadRuntime.create(function()
                             Trusted.table.insert(changes, { native = entry.name, from = prev, to = value })
                             nativeWatchBaseline[entry.name] = value
                         end
-                    elseif NATIVE_WATCH_DEBUG then
+                    elseif clientDevMode then
                         callErrors = callErrors + 1
                     end
                 end
-                if NATIVE_WATCH_DEBUG and (nativeWatchTickCount == 1 or #changes > 0 or callErrors > 0) then
-                    Trusted.print(Trusted.string.format('^3[Wails]^7 native-watch tick=%d ped=%s changes=%d callErrors=%d',
+                if clientDevMode and (nativeWatchTickCount == 1 or #changes > 0 or callErrors > 0) then
+                    Trusted.devLog(Trusted.string.format('native-watch tick=%d ped=%s changes=%d callErrors=%d',
                         nativeWatchTickCount, Trusted.tostring(ctx.ped), #changes, callErrors
                     ))
                 end
@@ -9376,8 +9418,8 @@ threadRuntime.create(function()
                     for index = 1, count do report[index] = pending[index] end
                     local snapshot = nativeWatchBaseline.__snapshotInProgress
                     local snapshotStart = snapshot and nativeWatchBaseline.__snapshotStartPending
-                    if NATIVE_WATCH_DEBUG then
-                        Trusted.print(Trusted.string.format('^3[Wails]^7 native-watch sending %d change(s)', count))
+                    if clientDevMode then
+                        Trusted.devLog(Trusted.string.format('native-watch sending %d change(s)', count))
                     end
                     if secureSend('native_watch', {
                         changes = report,
@@ -9397,12 +9439,12 @@ threadRuntime.create(function()
                     nativeWatchBaseline.__snapshotInProgress = false
                     nativeWatchBaseline.__snapshotStartPending = false
                     nativeWatchBaseline.__nextResyncAt = (now + 15000) % 4294967296
-                elseif #pending > 0 and NATIVE_WATCH_DEBUG then
-                    print('^3[Wails]^7 native-watch has pending changes but no session token')
+                elseif #pending > 0 and clientDevMode then
+                    Trusted.devLog('native-watch has pending changes but no session token')
                 end
             end)
-            if NATIVE_WATCH_DEBUG and not tickOk then
-                Trusted.print(Trusted.string.format('^1[Wails]^7 native-watch tick failed: %s', Trusted.tostring(tickError)))
+            if clientDevMode and not tickOk then
+                Trusted.devLog(Trusted.string.format('native-watch tick failed: %s', Trusted.tostring(tickError)))
             elseif tickOk and nativeWatchContextOk then
                 securityThreadPulses.nativeWatch = securityThreadPulses.nativeWatch + 1
             end
