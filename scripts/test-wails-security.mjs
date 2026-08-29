@@ -6123,22 +6123,18 @@ assert.equal(
 assert.equal(lua.lua_toboolean(banRefreshVm, -1), true);
 lua.lua_close(banRefreshVm);
 
-// The bootstrap deadlines stopped being countdowns (owner's call, 2026-08-29): readiness is a
-// requirement, and an unconfirmed session is held in its solo bucket rather than kicked. Both
-// branches must still FIRE - the diagnostic proves the gate is evaluated - but neither may drop
-// the player, and neither may run more than once per session.
+// The bootstrap retry window is 150s (owner's call, 2026-08-29), not the original 60s/30s: a
+// healthy join on a content-heavy server was measuring ~30s just to reach ready_confirmed. The
+// player retries inside a strict solo bucket the whole time, so the window costs containment
+// nothing - it only decides how long a slow client gets before being told to reconnect.
+assert.match(server, /local TRANSPORT_INIT_TIMEOUT_MS = 150000/);
+assert.match(server, /local HEARTBEAT_FIRST_MISS_GRACE_MS = 150000/);
 assert.match(
   server,
-  /and not state\.initDeadlineAnnounced\s*\n\s*and WailsSessionSecurityPrivate\.timerReached\(now, state\.initDeadline\)\s*\n\s*then\s*\n\s*state\.initDeadlineAnnounced = true/,
+  /if not state\.banning\s*\n\s*and not state\.ready\s*\n\s*and WailsSessionSecurityPrivate\.timerReached\(now, state\.initDeadline\)/,
 );
-assert.match(
-  server,
-  /and not state\.heartbeatDeadlineAnnounced\s*\n\s*and WailsSessionSecurityPrivate\.timerReached\(now, state\.heartbeatDeadline\)\s*\n\s*then\s*\n\s*state\.heartbeatDeadlineAnnounced = true/,
-);
-assert.doesNotMatch(server, /Heartbeat could not start \(2\)/);
-assert.doesNotMatch(server, /Client protection did not become ready/);
-// Waiting is only safe while the player stays contained, so the periodic re-assertion of the
-// bootstrap bucket is load-bearing now rather than a belt-and-braces check.
+assert.match(server, /Heartbeat could not start \(2\)/);
+assert.match(server, /Client protection did not become ready/);
 assert.match(server, /BOOTSTRAP_ISOLATION_REASSERT_MS = 2000/);
 assert.match(server, /secure transport ready for/);
 
@@ -7773,7 +7769,7 @@ assert.match(sendClientInitBlock, /crossChannelLiveness\[src\] = nil/);
 
 // A joining or already-spawned player stays isolated until the full heartbeat/live-state/security
 // readiness witness is MAC-confirmed, not merely until movement or one heartbeat is observed.
-assert.match(server, /local HEARTBEAT_FIRST_MISS_GRACE_MS = 30000/);
+assert.match(server, /local HEARTBEAT_FIRST_MISS_GRACE_MS = 150000/);
 const markSpawnedBlock = blockBetween(server, "local function markSpawnedIfMoved(src, state, now)", "local function sendClientInit");
 assert.doesNotMatch(
   markSpawnedBlock,
@@ -7882,11 +7878,10 @@ const watchdogLoopTail = blockBetween(
 );
 
 // The readiness branch must stay independent of state.ready: the encrypted transport can become
-// ready well before a player has actually spawned/heartbeated on a content-heavy server. Both
-// branches now hold isolation instead of dropping, so what is pinned is that they still evaluate.
+// ready well before a player has actually spawned/heartbeated on a content-heavy server.
 assert.match(
   watchdogLoopTail,
-  /if not state\.banning\s*\n\s*and not state\.ready\s*\n\s*and not state\.initDeadlineAnnounced/,
+  /if not state\.banning\s*\n\s*and not state\.ready\s*\n\s*and WailsSessionSecurityPrivate\.timerReached\(now, state\.initDeadline\)/,
 );
 assert.match(watchdogLoopTail, /not liveness or not liveness\.clientReadyConfirmed/);
 assert.match(
@@ -7897,10 +7892,10 @@ assert.match(
   watchdogLoopTail,
   /WailsSessionSecurityPrivate\.timerReached\(now, state\.heartbeatDeadline\)/,
 );
-assert.match(watchdogLoopTail, /holding isolation until it is/);
+assert.match(watchdogLoopTail, /Client protection did not become ready/);
 assert.match(
   watchdogLoopTail,
-  /holding isolation'\)\s*\n\s*end\s*\n\s*\n\s*-- Deliberately NOT nested under "not state\.ready"/,
+  /Please reconnect\.'\)\s*\n\s*end\s*\n\s*\n\s*-- Deliberately NOT nested under "not state\.ready"/,
   "the readiness branch must stay a sibling of the initDeadline check (closed with its own 'end' first), not nested inside it",
 );
 const bootstrapWatchdogLoop = blockBetween(

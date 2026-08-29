@@ -6738,7 +6738,7 @@ end
 -- real sign of life (see TRANSPORT_SPAWN_TIMEOUT_MS below) instead of at playerJoining/connect
 -- time - a bypass client that skips the handshake entirely never gets a valid session either way
 -- and is still caught, just later.
-local TRANSPORT_INIT_TIMEOUT_MS = 60000
+local TRANSPORT_INIT_TIMEOUT_MS = 150000
 -- playerJoining (and the resource-restart recovery paths: wails:requestInit, the watchdog's own
 -- proactive re-init below) all fire long before a client on a content-heavy server has necessarily
 -- finished streaming in - counting the bootstrap window from that moment punishes ordinary
@@ -6768,7 +6768,7 @@ WailsSessionSecurityPrivate.BOOTSTRAP_ISOLATION_ROTATE_EVERY_CHECKS = 3
 -- transport readiness. This bound exists so that never arriving at all (broken client, or a real
 -- bypass attempt that blocks only this one event) doesn't isolate someone forever: kicked, never
 -- banned, once it elapses - same fail-closed-not-guilty reasoning as TRANSPORT_INIT_TIMEOUT_MS.
-local HEARTBEAT_FIRST_MISS_GRACE_MS = 30000
+local HEARTBEAT_FIRST_MISS_GRACE_MS = 150000
 WailsSessionSecurityPrivate.bootstrapWatchdogLastCheckAt = GetGameTimer()
 
 WailsSessionSecurityPrivate.extendBootstrapDeadline = function(deadline, extensionMs)
@@ -10110,19 +10110,19 @@ CreateThread(function()
                     -- same symptom. Fail closed by disconnecting, never by recording a ban. Once
                     -- transport_ready was received, the client heartbeat above owns ongoing
                     -- liveness - this branch's only remaining job is the one-shot bootstrap gate.
-                    -- No longer a kick (owner's call, 2026-08-29). The bootstrap gate now waits
-                    -- for as long as it takes: either the confirmations arrive or the player stays
-                    -- where they are. That is safe precisely because they never leave the strict
-                    -- solo bucket - BOOTSTRAP_ISOLATION_REASSERT_MS re-verifies it every 2s - so a
-                    -- session that never completes contains itself instead of being told to
-                    -- reconnect into the same failure.
+                    -- Retry window widened to 150s (owner's call, 2026-08-29). Bootstrap was
+                    -- being cut off at 60s while a perfectly healthy join on a content-heavy
+                    -- server was still measuring ~30s just to reach ready_confirmed - far too
+                    -- little headroom. The player keeps trying inside a strict solo bucket the
+                    -- whole time, so a long window costs containment nothing; it only decides how
+                    -- long a slow client is given before it is told to reconnect.
                     if not state.banning
                         and not state.ready
-                        and not state.initDeadlineAnnounced
                         and WailsSessionSecurityPrivate.timerReached(now, state.initDeadline)
                     then
-                        state.initDeadlineAnnounced = true
-                        logPlayerDev(src, 'transport bootstrap still incomplete; holding isolation')
+                        state.banning = true
+                        logPlayerDev(src, 'transport bootstrap never completed; disconnecting')
+                        DropPlayer(src, '[WailsAC]\nHeartbeat could not start (2).\nPlease reconnect.')
                     end
 
                     -- Deliberately NOT nested under "not state.ready" above: state.ready (the
@@ -10130,18 +10130,16 @@ CreateThread(function()
                     -- content-heavy server, and a stalled heartbeat must still be caught either way.
                     -- Kick, not ban - a client that never gets its first heartbeat through within the
                     -- grace window is not distinguishable from an ordinary bootstrap failure.
-                    -- Same change: readiness is a requirement, not a countdown. The player is
-                    -- held in isolation until every confirmation lands.
+                    -- Same widened window. Keep the player contained through DropPlayer:
+                    -- restoring the bucket first created a short normal-bucket gap at the exact
+                    -- fail-close boundary.
                     if not state.banning
                         and (not liveness or not liveness.clientReadyConfirmed)
-                        and not state.heartbeatDeadlineAnnounced
                         and WailsSessionSecurityPrivate.timerReached(now, state.heartbeatDeadline)
                     then
-                        state.heartbeatDeadlineAnnounced = true
-                        logPlayerDev(
-                            src,
-                            'client readiness still unconfirmed; holding isolation until it is'
-                        )
+                        state.banning = true
+                        logPlayerDev(src, 'client readiness never confirmed; disconnecting')
+                        DropPlayer(src, '[WailsAC]\nClient protection did not become ready.\nPlease reconnect.')
                     end
                 end
             end
