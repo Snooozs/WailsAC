@@ -7425,17 +7425,17 @@ assert.doesNotMatch(
 assert.match(clientMovementWitnessRecorder, /function WailsSessionSecurityPrivate\.consumeClientMovementWitness\(target\)/);
 assert.match(
   clientMovementWitnessRecorder,
-  /state\.spent >= WailsSessionSecurityPrivate\.clientMovementWitnessBudget[\s\S]*return false/,
+  /state\.spent >= WailsSessionSecurityPrivate\.clientMovementWitnessBudget[\s\S]*?return refuse\(/,
   "the witness budget must fail closed once exhausted",
 );
 assert.match(
   clientMovementWitnessRecorder,
-  /state\.spent = state\.spent \+ 1\s*state\.expiresAt = nil\s*return true/,
+  /state\.spent = state\.spent \+ 1\s*state\.expiresAt = nil[\s\S]*?return true/,
   "a consumed witness must be single-use and count against the budget",
 );
 assert.match(
   clientMovementWitnessRecorder,
-  /isInstalledIntegrationResource\(state\.resource\)[\s\S]*state\.expiresAt = nil\s*return false/,
+  /isInstalledIntegrationResource\(state\.resource\)[\s\S]*?state\.expiresAt = nil\s*return refuse\(/,
 );
 assert.match(server, /clientMovementWitnessTtlMs = 5000/);
 assert.match(server, /clientMovementWitnessBudget = 4/);

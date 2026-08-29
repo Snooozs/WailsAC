@@ -140,6 +140,9 @@ lualib.luaL_openlibs(witnessVm);
 const witnessVector = `
   local now = 0
   function GetGameTimer() return now end
+  -- consumeClientMovementWitness names its refusal reason on the dev channel now; the vector
+  -- only cares about the decision, so a sink is enough.
+  function logPlayerDev() end
   WailsSessionSecurityPrivate = {
     clientMovementWitnesses = {}, clientMovementWitnessTtlMs = 5000,
     clientMovementWitnessBudget = 4, clientMovementWitnessWindowMs = 60000,

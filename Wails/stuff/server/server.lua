@@ -1152,23 +1152,34 @@ end
 -- Single-use. Consuming outside the TTL, across a reconnect, past the budget, or after the
 -- observing resource stopped being an installed integration resource all fail closed.
 function WailsSessionSecurityPrivate.consumeClientMovementWitness(target)
+    -- Five distinct reasons can refuse a witness and the caller only ever saw "false", so a
+    -- legitimate scripted teleport that got banned looked identical to one that never announced
+    -- itself at all. Name the reason: this is the difference between "your resource is not
+    -- instrumented" and "your resource teleports more than four times a minute", which need
+    -- opposite fixes.
+    local function refuse(reason)
+        logPlayerDev(target, 'movement witness refused: ' .. reason)
+        return false
+    end
     local state = WailsSessionSecurityPrivate.clientMovementWitnesses[target]
     if type(state) ~= 'table'
         or state.connectionEpoch ~= WailsSessionSecurityPrivate.connectionEpochs[target]
         or type(state.expiresAt) ~= 'number'
     then
-        return false
+        return refuse('none recorded (teleporting resource is not shared-instrumented, or used a native outside the movement category)')
     end
     local now = GetGameTimer()
     if WailsSessionSecurityPrivate.timerReached(now, state.expiresAt) then
         state.expiresAt = nil
-        return false
+        return refuse(('expired after %dms TTL'):format(
+            WailsSessionSecurityPrivate.clientMovementWitnessTtlMs
+        ))
     end
     if type(state.resource) == 'string'
         and not WailsSessionSecurityPrivate.isInstalledIntegrationResource(state.resource)
     then
         state.expiresAt = nil
-        return false
+        return refuse('observing resource ' .. tostring(state.resource) .. ' is no longer instrumented')
     end
     if WailsSessionSecurityPrivate.timerElapsed(now, state.windowStartedAt)
         >= WailsSessionSecurityPrivate.clientMovementWitnessWindowMs
@@ -1178,10 +1189,18 @@ function WailsSessionSecurityPrivate.consumeClientMovementWitness(target)
     end
     if state.spent >= WailsSessionSecurityPrivate.clientMovementWitnessBudget then
         state.expiresAt = nil
-        return false
+        return refuse(('budget exhausted (%d per %dms)'):format(
+            WailsSessionSecurityPrivate.clientMovementWitnessBudget,
+            WailsSessionSecurityPrivate.clientMovementWitnessWindowMs
+        ))
     end
     state.spent = state.spent + 1
     state.expiresAt = nil
+    logPlayerDev(target, ('movement witness consumed (%d/%d in window, from %s)'):format(
+        state.spent,
+        WailsSessionSecurityPrivate.clientMovementWitnessBudget,
+        tostring(state.resource or 'unknown')
+    ))
     return true
 end
 function WailsSessionSecurityPrivate.isAlwaysOnClientReport(detectionType)
