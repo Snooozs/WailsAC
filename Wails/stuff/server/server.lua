@@ -7892,6 +7892,28 @@ end
 -- locally; only this server-initiated request allows it to upload a clip for the player who is
 -- about to be banned. ingress.js first finalizes the clip into its restart-stable local spool;
 -- reaching the external ingress and producing the final URL is a separate reconnect-safe step.
+-- One line per capture with every phase boundary, so a slow ban can be attributed instead of
+-- estimated. Dev channel only: this is diagnostics, not operator information.
+function WailsSessionSecurityPrivate.logEvidenceTiming(capture)
+    if not DEV or type(capture) ~= 'table' or type(capture.requestedAt) ~= 'number' then return end
+    local function since(from, to)
+        if type(from) ~= 'number' or type(to) ~= 'number' then return 'n/a' end
+        return ('%dms'):format((to - from) % 4294967296)
+    end
+    local doneAt = GetGameTimer()
+    logDev(('evidence timing %s: request->begin=%s begin->firstChunk=%s stream=%s chunks=%d lastChunk->finalize=%s finalize=%s total=%s')
+        :format(
+            tostring(capture.captureId),
+            since(capture.requestedAt, capture.beganAt),
+            since(capture.beganAt, capture.firstChunkAt),
+            since(capture.firstChunkAt, capture.lastChunkAt),
+            tonumber(capture.nextChunk) or 0,
+            since(capture.lastChunkAt, capture.finalizeAt),
+            since(capture.finalizeAt, doneAt),
+            since(capture.requestedAt, doneAt)
+        ))
+end
+
 local function requestBanEvidence(src, banRecord, captureId)
     if GetPlayerName(src) == nil or not gameplayProofEnabled then return nil end
     -- A stronger operation can supersede an evidence-waiting ban for the same source. Never
@@ -7919,6 +7941,13 @@ local function requestBanEvidence(src, banRecord, captureId)
     local capture = {
         captureId = captureId,
         promise = promise.new(),
+        -- Phase clocks. The ban pipeline blocks on this capture, so its phases ARE the player's
+        -- kick latency; without them the only way to explain a slow ban is guesswork.
+        requestedAt = GetGameTimer(),
+        beganAt = nil,
+        firstChunkAt = nil,
+        lastChunkAt = nil,
+        finalizeAt = nil,
         playerName = banRecord.playerName,
         playerLicense = banRecord.playerLicense,
         detectionType = banRecord.detectionType,
@@ -7965,7 +7994,9 @@ local function requestBanEvidence(src, banRecord, captureId)
         capture.promise:resolve(nil)
     end)
 
-    return Citizen.Await(capture.promise)
+    local awaited = Citizen.Await(capture.promise)
+    WailsSessionSecurityPrivate.logEvidenceTiming(capture)
+    return awaited
 end
 
 --- Shared by every path that ends in a ban: resolves the player's identifiers, reports the ban
@@ -8061,6 +8092,12 @@ local function reportAndBanPlayer(src, detectionType, reason, dropIfOffline, onD
     local playerLicense = GetPlayerIdentifierByType(src, 'license') or ('unknown:' .. src)
     local banDurationDays = math.min(36500, math.max(0, math.floor(tonumber(Wails.RuntimeSettings.BanDuration) or 0)))
     local banExpiresAtUnix = banDurationDays > 0 and (os.time() + (banDurationDays * 86400)) or nil
+    local banPipelineStartedAt = GetGameTimer()
+    local banIsolatedAt = nil
+    local function banLatency(from, to)
+        if type(from) ~= 'number' then return 'n/a' end
+        return ('%dms'):format(((to or GetGameTimer()) - from) % 4294967296)
+    end
     pushPlayerDevLog(src, 'warn', ('ban pipeline started: detectionType=%s'):format(tostring(detectionType)))
     -- A ban can disconnect the client before its next live_state tick. Flush this final, already
     -- attributed diagnostic immediately so the player investigation trail is not lost on drop.
@@ -8070,6 +8107,7 @@ local function reportAndBanPlayer(src, detectionType, reason, dropIfOffline, onD
     -- postcondition cannot be proven, switch to immediate enforcement instead of leaving the
     -- player active while an asynchronous ban pipeline continues.
     local banIsolation = placePlayerInSoloSession(src, BAN_SOLO_BUCKET_BASE, 'ban', 300)
+    banIsolatedAt = GetGameTimer()
     WailsSessionSecurityPrivate.reviveRecentVictims(src)
     local enforcedImmediately = not gameplayProofEnabled
         or detectionType == 'AntiCheatTamper'
@@ -8242,6 +8280,10 @@ local function reportAndBanPlayer(src, detectionType, reason, dropIfOffline, onD
             banRecord.detectionType,
             banRecord.banId
         ))
+        logDev(('ban latency: detect->isolated=%s detect->drop=%s'):format(
+            banLatency(banPipelineStartedAt, banIsolatedAt),
+            banLatency(banPipelineStartedAt)
+        ))
         local shouldDrop = markTerminal()
         releaseRecord()
         CreateThread(function()
@@ -8328,6 +8370,10 @@ local function reportAndBanPlayer(src, detectionType, reason, dropIfOffline, onD
                             playerName,
                             banRecord.detectionType,
                             banRecord.banId
+                        ))
+                        logDev(('ban latency: detect->isolated=%s detect->drop=%s'):format(
+                            banLatency(banPipelineStartedAt, banIsolatedAt),
+                            banLatency(banPipelineStartedAt)
                         ))
                     elseif removeReason ~= 'superseded' then
                         enterOfflineModeOrLockGate('durable ban acknowledgement could not be committed')
@@ -12418,6 +12464,7 @@ local function handleSecureEvidenceUpload(src, data)
             WailsSessionSecurityPrivate.failEvidenceCapture(src, capture, 'local spool begin failed')
         else
             capture.phase = 'streaming'
+            capture.beganAt = GetGameTimer()
             -- All evidence phases use separate latent transfers. A local NUI send receipt proves
             -- only that Cfx accepted the transfer, not that the server processed it before the
             -- next transfer. Explicitly acknowledge the durable begin boundary before ui.js sends
@@ -12479,6 +12526,8 @@ local function handleSecureEvidenceUpload(src, data)
         else
             capture.base64Bytes = capture.base64Bytes + #data.chunkBase64
             capture.nextChunk = capture.nextChunk + 1
+            capture.lastChunkAt = GetGameTimer()
+            if capture.firstChunkAt == nil then capture.firstChunkAt = capture.lastChunkAt end
             -- Replace the browser's former blind 20ms-per-frame throttle with a real bounded
             -- application window. The acknowledgement is emitted only after ingress.js accepted
             -- this chunk into the local FXServer spool; one latent frame may be in flight.
@@ -12511,6 +12560,7 @@ local function handleSecureEvidenceUpload(src, data)
             return
         end
         capture.phase = 'finalizing'
+        capture.finalizeAt = GetGameTimer()
         -- No separate screenshot phase anymore. Finalize now waits only for ingress.js to fsync
         -- and atomically mark the local clip complete; remote ingress upload is replayed from that
         -- durable server cache and no longer owns the player's kick latency.
