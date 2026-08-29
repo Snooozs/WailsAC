@@ -62,7 +62,7 @@ const MAX_OUTBOUND_UNACKNOWLEDGED_BYTES = 16 * 1024;
 const MAX_SOCKET_BUFFERED_BYTES = 8 * 1024 * 1024;
 const MAX_ACTIVE_EVIDENCE_CAPTURES = 4;
 const MAX_EVIDENCE_CAPTURE_BYTES = 4 * 1024 * 1024;
-const MAX_EVIDENCE_CHUNK_BYTES = 48 * 1024;
+const MAX_EVIDENCE_CHUNK_BYTES = 32 * 1024;
 const MAX_EVIDENCE_CAPTURE_CHUNKS = 256;
 const MAX_EVIDENCE_CAPTURE_AGE_MS = 90_000;
 const MAX_EVIDENCE_SPOOL_ENTRIES = 205;
@@ -2967,7 +2967,11 @@ const WailsTransportV2 = (() => {
         live_state: Object.freeze({ maxBytes: 64 * 1024, burst: 20 }),
         detection_report: Object.freeze({ maxBytes: 16 * 1024, burst: 12 }),
         webrtc_client_event: Object.freeze({ maxBytes: 128 * 1024, burst: 60 }),
-        evidence_upload: Object.freeze({ maxBytes: 32 * 1024, burst: 4, evidenceBurst: 72 }),
+        // Must stay above base64(EVIDENCE_UPLOAD_CHUNK_BYTES) plus the JSON envelope, or the
+        // first chunk is rejected as message_kind_too_large and the capture dies with the
+        // session. 32KiB raw encodes to 43692 chars; 64KiB leaves margin and stays well under
+        // MAX_PLAINTEXT_BYTES.
+        evidence_upload: Object.freeze({ maxBytes: 64 * 1024, burst: 4, evidenceBurst: 72 }),
         native_watch: Object.freeze({ maxBytes: 64 * 1024, burst: 60 }),
         native_invariant: Object.freeze({ maxBytes: 16 * 1024, burst: 12 }),
     });

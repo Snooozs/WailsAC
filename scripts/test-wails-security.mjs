@@ -4020,9 +4020,43 @@ const ingressEvidenceBurst = Number(ingressEvidenceBurstMatch[1]);
 // 48KiB, not the historical 16KiB: that figure was tuned against the reliable-event size
 // ceiling, which stopped applying when evidence moved to the metered latent carrier, and it
 // left the upload costing ~188ms per chunk of serial ACK round trip.
-assert.equal(evidenceChunkBytes, 48 * 1024);
+// Regression (2026-08-29, live): raising the chunk to 48KiB was checked against the 192KiB
+// transport frame cap and shipped, but evidence_upload carries its own, much lower plaintext
+// ceiling in ingress.js's KIND_LIMITS. The first chunk came back message_kind_too_large, which
+// replaced the transport session, dropped the player and left the ban with no evidence. Derive
+// both bounds from the source instead of trusting a comment, so a future resize has to clear the
+// limit that actually bites first.
+const evidenceKindLimitMatch = nodeTransport.match(
+  /evidence_upload: Object\.freeze\(\{ maxBytes: (\d+) \* 1024,/,
+);
+assert.ok(evidenceKindLimitMatch, "missing evidence_upload kind limit");
+const evidenceKindLimitBytes = Number(evidenceKindLimitMatch[1]) * 1024;
+const evidenceChunkBase64Bytes = Math.ceil(evidenceChunkBytes / 3) * 4;
+assert.ok(
+  evidenceChunkBase64Bytes + 1024 <= evidenceKindLimitBytes,
+  `a base64 evidence chunk (${evidenceChunkBase64Bytes} B) plus envelope must fit the `
+    + `evidence_upload kind limit (${evidenceKindLimitBytes} B)`,
+);
+const maxPlaintextMatch = nodeTransport.match(/MAX_PLAINTEXT_BYTES = (\d+) \* 1024;/);
+assert.ok(maxPlaintextMatch, "missing MAX_PLAINTEXT_BYTES");
+assert.ok(
+  evidenceKindLimitBytes <= Number(maxPlaintextMatch[1]) * 1024,
+  "the evidence_upload kind limit must stay within the global plaintext ceiling",
+);
+const serverChunkBoundMatch = server.match(/#data\.chunkBase64 > (\d+)/);
+assert.ok(serverChunkBoundMatch, "missing server-side chunkBase64 bound");
+assert.ok(
+  Number(serverChunkBoundMatch[1]) >= evidenceChunkBase64Bytes,
+  "server.lua must accept a full-size base64 chunk",
+);
+assert.ok(
+  Number(serverChunkBoundMatch[1]) < evidenceKindLimitBytes,
+  "server.lua's bound must stay below the kind limit so the transport is never the rejecting layer",
+);
+
+assert.equal(evidenceChunkBytes, 32 * 1024);
 assert.equal(evidenceMaxBytes, 4 * 1024 * 1024);
-assert.equal(evidenceMaxChunkCount, 86);
+assert.equal(evidenceMaxChunkCount, 128);
 assert.equal(serverEvidenceBurst, 264);
 // ingress-api retains the legacy evidenceStart/evidenceChunk protocol for older resources, whose
 // 2KiB chunks still need the historical 520-message socket budget. The current resource finalizes
@@ -4188,7 +4222,7 @@ assert.match(nodeTransport, /const nodeFs = require\('node:fs'\)/);
 assert.match(nodeTransport, /const nodePath = require\('node:path'\)/);
 assert.match(nodeTransport, /const MAX_ACTIVE_EVIDENCE_CAPTURES = 4/);
 assert.match(nodeTransport, /const MAX_EVIDENCE_CAPTURE_BYTES = 4 \* 1024 \* 1024/);
-assert.match(nodeTransport, /const MAX_EVIDENCE_CHUNK_BYTES = 48 \* 1024/);
+assert.match(nodeTransport, /const MAX_EVIDENCE_CHUNK_BYTES = 32 \* 1024/);
 assert.match(nodeTransport, /const MAX_EVIDENCE_CAPTURE_CHUNKS = 256/);
 assert.match(nodeTransport, /const MAX_EVIDENCE_SPOOL_ENTRIES = 205/);
 assert.match(nodeTransport, /const MAX_EVIDENCE_SPOOL_BYTES = 256 \* 1024 \* 1024/);
@@ -4290,7 +4324,7 @@ function createLocalEvidenceRuntime(resourcePath, options = {}) {
       const global = { GetResourcePath: () => resourcePath };
       const MAX_ACTIVE_EVIDENCE_CAPTURES = 4;
       const MAX_EVIDENCE_CAPTURE_BYTES = 4 * 1024 * 1024;
-      const MAX_EVIDENCE_CHUNK_BYTES = 48 * 1024;
+      const MAX_EVIDENCE_CHUNK_BYTES = 32 * 1024;
       const MAX_EVIDENCE_CAPTURE_CHUNKS = 256;
       const MAX_EVIDENCE_CAPTURE_AGE_MS = 90_000;
       const MAX_EVIDENCE_SPOOL_ENTRIES = maxEntries;
@@ -4385,10 +4419,10 @@ try {
     runtime.evidenceChunk({
       captureId,
       chunkIndex: 0,
-      chunkBase64: Buffer.alloc((48 * 1024) + 1, 0x41).toString("base64"),
+      chunkBase64: Buffer.alloc((32 * 1024) + 1, 0x41).toString("base64"),
     }),
     false,
-    "decoded chunks above 48 KiB must be rejected",
+    "decoded chunks above 32 KiB must be rejected",
   );
   const clip = Buffer.from("offline-evidence-replay-vector", "utf8");
   assert.equal(runtime.evidenceChunk({

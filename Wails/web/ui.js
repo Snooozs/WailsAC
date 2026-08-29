@@ -1040,7 +1040,14 @@
   // an out-of-order chunkIndex. 48KiB base64-encodes to 65536 chars, and after the AES-GCM +
   // base64 + JSON envelope (~40%) the frame lands near 92KB - comfortably under the 192KiB
   // transport cap, with room for CEF's bitrate overshoot.
-  const EVIDENCE_UPLOAD_CHUNK_BYTES = 48 * 1024;
+  //
+  // 48KiB was too far: evidence_upload carries its own plaintext ceiling in ingress.js's
+  // KIND_LIMITS, which the frame-level 192KiB cap says nothing about. 48KiB base64-encodes to
+  // 65536 chars and was rejected as message_kind_too_large on the first chunk, which replaced
+  // the transport session and left the ban with no evidence at all. 32KiB encodes to 43692
+  // chars, fits a 64KiB kind limit with margin, and still halves the round trips against the
+  // original 16KiB.
+  const EVIDENCE_UPLOAD_CHUNK_BYTES = 32 * 1024;
   // Five seconds at the requested 2Mbps is roughly 1.25MiB. Four MiB leaves codec/container and
   // CEF-overshoot margin without allowing an unbounded client upload.
   const EVIDENCE_MAX_UPLOAD_BYTES = 4 * 1024 * 1024;
