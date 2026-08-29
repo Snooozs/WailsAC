@@ -2484,8 +2484,16 @@ WailsSessionSecurityPrivate.logBootstrapStage = function(src, state, stage, deta
     if type(state.bootstrapStageLogs) ~= 'table' then state.bootstrapStageLogs = {} end
     if state.bootstrapStageLogs[stage] then return end
     state.bootstrapStageLogs[stage] = true
-    logPlayerDev(src, ('client bootstrap stage=%s%s'):format(
+    -- Elapsed since isolation on every stage, not just the final release. Without it the 29s a
+    -- joining player spends in the bucket is a single number with no breakdown, and picking the
+    -- next thing to shorten becomes guesswork - which has already cost two wrong attempts.
+    local startedAt = tonumber(state.bootstrapStartedAt)
+    local elapsed = startedAt
+        and WailsSessionSecurityPrivate.timerElapsed(GetGameTimer(), startedAt)
+        or nil
+    logPlayerDev(src, ('client bootstrap stage=%s%s%s'):format(
         WailsSessionSecurityPrivate.boundedPublicDiagnostic(stage, 48),
+        elapsed and (' at=%dms'):format(elapsed) or '',
         details and (' ' .. WailsSessionSecurityPrivate.boundedPublicDiagnostic(details, 180)) or ''
     ))
 end
@@ -9298,8 +9306,24 @@ local function validateHeartbeatSecurityPulses(src, acceptedTimer, pulseValues)
     end
 
     local allAdvanced = true
+    local pendingLanes = nil
     for _, field in ipairs(HEARTBEAT_SECURITY_PULSE_FIELDS) do
-        if not state[field.key].advanced then allAdvanced = false; break end
+        if not state[field.key].advanced then
+            allAdvanced = false
+            -- Name the lanes instead of only reporting that readiness is withheld. This gate holds
+            -- a joining player in the spawn isolation bucket, and two rounds of reasoning about
+            -- which lane was slow produced one correct answer and one wrong one. It is cheap to
+            -- stop guessing: DEV only, and only while at least one lane is still pending.
+            if DEV then
+                pendingLanes = pendingLanes and (pendingLanes .. ',' .. field.label) or field.label
+            else
+                break
+            end
+        end
+    end
+    if pendingLanes and state.announcedPendingLanes ~= pendingLanes then
+        state.announcedPendingLanes = pendingLanes
+        logPlayerDev(src, ('bootstrap pulses pending: %s'):format(pendingLanes))
     end
     return true, nil, nil, allAdvanced
 end
@@ -10086,12 +10110,19 @@ CreateThread(function()
                     -- same symptom. Fail closed by disconnecting, never by recording a ban. Once
                     -- transport_ready was received, the client heartbeat above owns ongoing
                     -- liveness - this branch's only remaining job is the one-shot bootstrap gate.
+                    -- No longer a kick (owner's call, 2026-08-29). The bootstrap gate now waits
+                    -- for as long as it takes: either the confirmations arrive or the player stays
+                    -- where they are. That is safe precisely because they never leave the strict
+                    -- solo bucket - BOOTSTRAP_ISOLATION_REASSERT_MS re-verifies it every 2s - so a
+                    -- session that never completes contains itself instead of being told to
+                    -- reconnect into the same failure.
                     if not state.banning
                         and not state.ready
+                        and not state.initDeadlineAnnounced
                         and WailsSessionSecurityPrivate.timerReached(now, state.initDeadline)
                     then
-                        state.banning = true
-                        DropPlayer(src, '[WailsAC]\nHeartbeat could not start (2).\nPlease reconnect.')
+                        state.initDeadlineAnnounced = true
+                        logPlayerDev(src, 'transport bootstrap still incomplete; holding isolation')
                     end
 
                     -- Deliberately NOT nested under "not state.ready" above: state.ready (the
@@ -10099,14 +10130,18 @@ CreateThread(function()
                     -- content-heavy server, and a stalled heartbeat must still be caught either way.
                     -- Kick, not ban - a client that never gets its first heartbeat through within the
                     -- grace window is not distinguishable from an ordinary bootstrap failure.
+                    -- Same change: readiness is a requirement, not a countdown. The player is
+                    -- held in isolation until every confirmation lands.
                     if not state.banning
                         and (not liveness or not liveness.clientReadyConfirmed)
+                        and not state.heartbeatDeadlineAnnounced
                         and WailsSessionSecurityPrivate.timerReached(now, state.heartbeatDeadline)
                     then
-                        -- Keep the player contained through DropPlayer. Restoring first created a
-                        -- short normal-bucket window at the exact fail-close boundary.
-                        state.banning = true
-                        DropPlayer(src, '[WailsAC]\nClient protection did not become ready.\nPlease reconnect.')
+                        state.heartbeatDeadlineAnnounced = true
+                        logPlayerDev(
+                            src,
+                            'client readiness still unconfirmed; holding isolation until it is'
+                        )
                     end
                 end
             end

@@ -6123,11 +6123,23 @@ assert.equal(
 assert.equal(lua.lua_toboolean(banRefreshVm, -1), true);
 lua.lua_close(banRefreshVm);
 
+// The bootstrap deadlines stopped being countdowns (owner's call, 2026-08-29): readiness is a
+// requirement, and an unconfirmed session is held in its solo bucket rather than kicked. Both
+// branches must still FIRE - the diagnostic proves the gate is evaluated - but neither may drop
+// the player, and neither may run more than once per session.
 assert.match(
   server,
-  /if not state\.banning\s*\n\s*and not state\.ready\s*\n\s*and WailsSessionSecurityPrivate\.timerReached\(now, state\.initDeadline\)\s*\n\s*then/,
+  /and not state\.initDeadlineAnnounced\s*\n\s*and WailsSessionSecurityPrivate\.timerReached\(now, state\.initDeadline\)\s*\n\s*then\s*\n\s*state\.initDeadlineAnnounced = true/,
 );
-assert.match(server, /Heartbeat could not start \(2\)/);
+assert.match(
+  server,
+  /and not state\.heartbeatDeadlineAnnounced\s*\n\s*and WailsSessionSecurityPrivate\.timerReached\(now, state\.heartbeatDeadline\)\s*\n\s*then\s*\n\s*state\.heartbeatDeadlineAnnounced = true/,
+);
+assert.doesNotMatch(server, /Heartbeat could not start \(2\)/);
+assert.doesNotMatch(server, /Client protection did not become ready/);
+// Waiting is only safe while the player stays contained, so the periodic re-assertion of the
+// bootstrap bucket is load-bearing now rather than a belt-and-braces check.
+assert.match(server, /BOOTSTRAP_ISOLATION_REASSERT_MS = 2000/);
 assert.match(server, /secure transport ready for/);
 
 // Client liveness heartbeat (user-authored originally; redesigned 2026-07-24 to authenticate-only
@@ -7863,16 +7875,18 @@ assert.equal(
   "the heartbeat handler may release spawn isolation only inside the MAC-confirmed readiness block",
 );
 
-// The heartbeatDeadline kick must not be nested under "not state.ready" - the encrypted transport
-// can become ready well before a player has actually spawned/heartbeated on a content-heavy server.
 const watchdogLoopTail = blockBetween(
   server,
   "-- A client that never completed WebCrypto/NUI bootstrap is unprotected",
   "-- Browser-side WebCrypto initialization failures",
 );
+
+// The readiness branch must stay independent of state.ready: the encrypted transport can become
+// ready well before a player has actually spawned/heartbeated on a content-heavy server. Both
+// branches now hold isolation instead of dropping, so what is pinned is that they still evaluate.
 assert.match(
   watchdogLoopTail,
-  /if not state\.banning\s*\n\s*and not state\.ready\s*\n\s*and WailsSessionSecurityPrivate\.timerReached\(now, state\.initDeadline\)/,
+  /if not state\.banning\s*\n\s*and not state\.ready\s*\n\s*and not state\.initDeadlineAnnounced/,
 );
 assert.match(watchdogLoopTail, /not liveness or not liveness\.clientReadyConfirmed/);
 assert.match(
@@ -7883,11 +7897,11 @@ assert.match(
   watchdogLoopTail,
   /WailsSessionSecurityPrivate\.timerReached\(now, state\.heartbeatDeadline\)/,
 );
-assert.match(watchdogLoopTail, /Client protection did not become ready/);
+assert.match(watchdogLoopTail, /holding isolation until it is/);
 assert.match(
   watchdogLoopTail,
-  /Please reconnect\.'\)\s*\n\s*end\s*\n\s*\n\s*-- Deliberately NOT nested under "not state\.ready"/,
-  "the heartbeatDeadline kick must be a sibling of the initDeadline check (closed with its own 'end' first), not nested inside it",
+  /holding isolation'\)\s*\n\s*end\s*\n\s*\n\s*-- Deliberately NOT nested under "not state\.ready"/,
+  "the readiness branch must stay a sibling of the initDeadline check (closed with its own 'end' first), not nested inside it",
 );
 const bootstrapWatchdogLoop = blockBetween(
   server,
