@@ -52,4 +52,14 @@ describe("StreamViewer metrics", () => {
     render(<StreamViewer {...viewerProps} fps={undefined} />);
     expect(screen.getByText("FPS —")).toBeInTheDocument();
   });
+
+  it("keeps the status at the top right so the moderation controls can own the bottom right", () => {
+    vi.mocked(useStreamViewer).mockReturnValue({ stream: null, status: "connected" });
+
+    render(<StreamViewer {...viewerProps} />);
+
+    const status = screen.getByText("● LIVE");
+    expect(status).toHaveClass("absolute", "right-2", "top-2", "rounded-none");
+    expect(status).not.toHaveClass("bottom-2");
+  });
 });

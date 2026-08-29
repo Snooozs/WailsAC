@@ -116,7 +116,7 @@ export function StreamViewer({
         <Badge
           variant="outline"
           className={
-            "absolute bottom-2 right-2 rounded-none " +
+            "absolute right-2 top-2 rounded-none " +
             (status === "connected" ? "border-primary/50 text-primary" : "border-muted-foreground/30 text-muted-foreground")
           }
         >

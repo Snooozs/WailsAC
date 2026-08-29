@@ -30,9 +30,14 @@ describe("StreamPlayerActions", () => {
   it("renders ban first and kick second with the requested shield and door actions", () => {
     render(<StreamPlayerActions licenseId="license-1" player={player} />);
 
+    const actionGroup = screen.getByRole("group", { name: "Moderate Test Player" });
     const buttons = screen.getAllByRole("button");
+    expect(actionGroup).toHaveClass("absolute", "bottom-2", "right-2", "rounded-none");
+    expect(actionGroup).not.toHaveClass("top-2", "rounded-full");
     expect(buttons[0]).toHaveAccessibleName("Ban Test Player");
+    expect(buttons[0]).toHaveClass("rounded-none");
     expect(buttons[1]).toHaveAccessibleName("Kick Test Player");
+    expect(buttons[1]).toHaveClass("rounded-none");
   });
 
   it("submits a reasoned ban bound to the viewed connection", () => {

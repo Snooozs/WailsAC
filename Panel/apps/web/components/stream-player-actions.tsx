@@ -99,7 +99,11 @@ export function StreamPlayerActions({
   }
 
   return (
-    <div className="absolute right-2 top-2 z-20 flex items-center gap-1 rounded-full border border-white/10 bg-black/55 p-1 shadow-sm backdrop-blur-sm">
+    <div
+      role="group"
+      aria-label={`Moderate ${player.name}`}
+      className="absolute bottom-2 right-2 z-20 flex max-w-[calc(100%_-_1rem)] items-center gap-1 rounded-none border border-white/10 bg-black/55 p-1 shadow-sm backdrop-blur-sm"
+    >
       <Dialog
         open={banOpen}
         onOpenChange={(open) => {
@@ -116,7 +120,7 @@ export function StreamPlayerActions({
               type="button"
               variant="ghost"
               size="icon-sm"
-              className="rounded-full text-red-400 hover:bg-red-500/15 hover:text-red-300"
+              className="rounded-none text-red-400 hover:bg-red-500/15 hover:text-red-300"
               aria-label={`Ban ${player.name}`}
               title={`Ban ${player.name}`}
             />
@@ -175,7 +179,7 @@ export function StreamPlayerActions({
               type="button"
               variant="ghost"
               size="icon-sm"
-              className="rounded-full text-orange-400 hover:bg-orange-500/15 hover:text-orange-300"
+              className="rounded-none text-orange-400 hover:bg-orange-500/15 hover:text-orange-300"
               aria-label={`Kick ${player.name}`}
               title={`Kick ${player.name}`}
             />
