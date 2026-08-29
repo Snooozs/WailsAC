@@ -6381,6 +6381,17 @@ local nativeCrossCheckConfig = {
     -- checking the devlog, not banning a real paying customer - re-verify live there.
     enabled = true,
     intervalMs = 15000,
+    -- Bootstrap warmup. The server's pulse baseline snapshots each lane's counter at the FIRST
+    -- heartbeat and then requires every lane to advance past it before it releases the joining
+    -- player from the spawn isolation bucket. This loop already runs one pass at boot, so that
+    -- pass is inside the baseline - and the next one is 15s away, which is what kept players in
+    -- the solo session for ~32s while every other lane had long since reported.
+    --
+    -- Running the first few rotations quickly guarantees an advance within ~1s of whenever the
+    -- baseline lands. Nothing is skipped or relaxed: the same checks run, just sooner, and four
+    -- of the twelve targets now get covered in the first seconds instead of the first minute.
+    warmupPasses = 4,
+    warmupIntervalMs = 1000,
     targets = {
         { name = 'GetEntityHealth', hash = 0xEEF059FAD016D209, result = 'int' },
         { name = 'GetPedArmour', hash = 0x9483AF821605B1D8, result = 'int' },
@@ -6487,6 +6498,7 @@ then
     end
     threadRuntime.create(function()
         local nextTargetIndex = 1
+        local completedPasses = 0
         local mismatchStreaks = {}
         local REQUIRED_CONSECUTIVE_MISMATCHES = 3
         while true do
@@ -6544,7 +6556,12 @@ then
             if executionContextOk then
                 securityThreadPulses.nativeCrossCheck = securityThreadPulses.nativeCrossCheck + 1
             end
-            Trusted.Citizen.Wait(nativeCrossCheckConfig.intervalMs)
+            if completedPasses < nativeCrossCheckConfig.warmupPasses then
+                completedPasses = completedPasses + 1
+                Trusted.Citizen.Wait(nativeCrossCheckConfig.warmupIntervalMs)
+            else
+                Trusted.Citizen.Wait(nativeCrossCheckConfig.intervalMs)
+            end
         end
     end)
 else

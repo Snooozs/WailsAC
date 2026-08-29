@@ -1690,6 +1690,24 @@ const nativeCrossCheck = blockBetween(
   "-- Devlog drain thread for the native-provenance-by-debug.getinfo check REMOVED",
 );
 assert.match(nativeCrossCheck, /enabled = true/);
+// The server's pulse baseline requires every lane to advance PAST the counter it saw on the first
+// heartbeat. This loop's boot pass falls inside that baseline, so at a flat 15s cadence the joining
+// player stayed in the spawn isolation bucket for ~32s waiting on this one lane. The warmup has to
+// stay strictly shorter than the steady interval, and it must not replace it.
+assert.match(nativeCrossCheck, /warmupPasses = 4,/);
+assert.match(nativeCrossCheck, /warmupIntervalMs = 1000,/);
+assert.match(
+  nativeCrossCheck,
+  /if completedPasses < nativeCrossCheckConfig\.warmupPasses then[\s\S]{0,200}?Trusted\.Citizen\.Wait\(nativeCrossCheckConfig\.warmupIntervalMs\)[\s\S]{0,80}?else[\s\S]{0,80}?Trusted\.Citizen\.Wait\(nativeCrossCheckConfig\.intervalMs\)/,
+  "the warmup must fall back to the steady interval once its passes are spent",
+);
+const crossCheckWarmupMs = Number(nativeCrossCheck.match(/warmupIntervalMs = (\d+),/)[1]);
+const crossCheckIntervalMs = Number(nativeCrossCheck.match(/intervalMs = (\d+),/)[1]);
+assert.ok(
+  crossCheckWarmupMs < crossCheckIntervalMs,
+  "a warmup at or above the steady interval would defeat its own purpose",
+);
+
 assert.match(nativeCrossCheck, /local REQUIRED_CONSECUTIVE_MISMATCHES = 3/);
 assert.match(nativeCrossCheck, /streak >= REQUIRED_CONSECUTIVE_MISMATCHES/);
 assert.match(nativeCrossCheck, /reportTamper\('native-cross-check-confirmed', target\.name\)/);
