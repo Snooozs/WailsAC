@@ -124,6 +124,20 @@ export type LivePlayerState = {
   vehicle?: { model?: string; speed?: number; health?: number }; // absent when not in a vehicle
 };
 
+export type LivePlayerBanSummary = {
+  reason: string;
+  bannedAt: string;
+  active: boolean;
+};
+
+/** Small, privacy-bounded profile shown from a live Multistream tile. Cross-license entries expose
+ * only their general detection category as `reason`, never another customer's free-text notes. */
+export type LivePlayerStats = {
+  globalBanCount: number;
+  playTimeSeconds: number;
+  recentBans: LivePlayerBanSummary[];
+};
+
 export type Ban = {
   id: string;
   licenseId: string;

@@ -128,6 +128,31 @@ export function useLivePlayers(licenseId: string) {
   });
 }
 
+export function useLivePlayerStats(
+  licenseId: string,
+  target: {
+    serverId: number;
+    playerLicense: string;
+    connectionEpoch: number;
+    resourceBootId: string;
+  },
+  enabled: boolean
+) {
+  return useQuery({
+    queryKey: [
+      "live-player-stats",
+      licenseId,
+      target.serverId,
+      target.playerLicense,
+      target.connectionEpoch,
+      target.resourceBootId,
+    ],
+    queryFn: () => api.getLivePlayerStats({ licenseId, ...target }),
+    enabled,
+    staleTime: 30_000,
+  });
+}
+
 export function useBanLivePlayer(licenseId: string) {
   const queryClient = useQueryClient();
   return useMutation({

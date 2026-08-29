@@ -51,6 +51,7 @@ vi.mock("ioredis", () => ({
 vi.mock("../lib/license-access.js", () => ({
   getLicenseForPermission: getLicenseForPermissionMock,
   getOwnedLicense: getOwnedLicenseMock,
+  isLicenseAdminTier: vi.fn(() => false),
 }));
 vi.mock("../lib/turn-credentials.js", () => ({
   generateTurnCredentials: generateTurnCredentialsMock,

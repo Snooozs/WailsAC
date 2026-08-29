@@ -1,5 +1,5 @@
-import { render, screen } from "@testing-library/react";
-import { describe, expect, it, vi } from "vitest";
+import { cleanup, render, screen } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { LivePlayerState } from "@/lib/types";
 
 import { ActiveStreamGrid } from "./page";
@@ -9,6 +9,8 @@ vi.mock("@/components/stream-viewer", () => ({
     <div data-testid={`stream-${playerId}`} data-large={large ? "true" : "false"} />
   ),
 }));
+
+afterEach(cleanup);
 
 function player(id: number): LivePlayerState {
   return {
@@ -43,5 +45,19 @@ describe("ActiveStreamGrid", () => {
     rerender(<ActiveStreamGrid licenseId="server-1" players={[first]} />);
     expect(screen.getByTestId("stream-1")).toBe(firstViewer);
     expect(firstViewer).toHaveAttribute("data-large", "true");
+  });
+
+  it("keeps dense stream grids single-column on narrow screens before scaling up", () => {
+    const players = Array.from({ length: 12 }, (_, index) => player(index + 1));
+    render(<ActiveStreamGrid licenseId="server-1" players={players} />);
+
+    const grid = screen.getByTestId("stream-1").parentElement;
+    expect(grid).toHaveClass(
+      "grid-cols-1",
+      "sm:grid-cols-2",
+      "lg:grid-cols-3",
+      "xl:grid-cols-4"
+    );
+    expect(grid).not.toHaveClass("grid-cols-3");
   });
 });

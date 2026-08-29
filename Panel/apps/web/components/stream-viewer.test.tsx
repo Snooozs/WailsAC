@@ -10,6 +10,9 @@ vi.mock("@/lib/webrtc/use-stream-viewer", () => ({
 vi.mock("@/components/stream-player-actions", () => ({
   StreamPlayerActions: () => <div data-testid="stream-player-actions" />,
 }));
+vi.mock("@/components/stream-player-stats", () => ({
+  StreamPlayerStats: () => <button data-testid="stream-player-stats">?</button>,
+}));
 
 const viewerProps = {
   licenseId: "license-1",
@@ -56,13 +59,16 @@ describe("StreamViewer metrics", () => {
     expect(screen.getByText("FPS —")).toBeInTheDocument();
   });
 
-  it("keeps the status at the top right so the moderation controls can own the bottom right", () => {
+  it("groups the stats trigger directly left of the status at the top right", () => {
     vi.mocked(useStreamViewer).mockReturnValue({ stream: null, status: "connected" });
 
     render(<StreamViewer {...viewerProps} />);
 
     const status = screen.getByText("● LIVE");
-    expect(status).toHaveClass("absolute", "right-2", "top-2", "rounded-none");
+    const overlay = status.parentElement;
+    expect(overlay).toHaveClass("absolute", "right-2", "top-2");
+    expect(overlay?.children[0]).toBe(screen.getByTestId("stream-player-stats"));
+    expect(status).toHaveClass("rounded-none", "bg-black/55");
     expect(status).not.toHaveClass("bottom-2");
   });
 

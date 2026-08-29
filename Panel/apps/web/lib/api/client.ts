@@ -9,6 +9,7 @@ import type {
   LicenseConfiguration,
   LicenseSettings,
   LivePlayerState,
+  LivePlayerStats,
   Member,
   Permission,
   Player,
@@ -220,6 +221,23 @@ export async function getPlayer(id: string): Promise<Player | null> {
 
 export async function getLivePlayers(licenseId: string): Promise<LivePlayerState[]> {
   return request(`/licenses/${licenseId}/live-players`);
+}
+
+export async function getLivePlayerStats(input: {
+  licenseId: string;
+  serverId: number;
+  playerLicense: string;
+  connectionEpoch: number;
+  resourceBootId: string;
+}): Promise<LivePlayerStats> {
+  const query = new URLSearchParams({
+    playerLicense: input.playerLicense,
+    connectionEpoch: String(input.connectionEpoch),
+    resourceBootId: input.resourceBootId,
+  });
+  return request(
+    `/licenses/${input.licenseId}/live-players/${input.serverId}/stats?${query.toString()}`
+  );
 }
 
 // Bans a currently-connected player straight off the live list (FXServer server-side player id,

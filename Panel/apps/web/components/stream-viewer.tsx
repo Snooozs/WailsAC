@@ -5,6 +5,7 @@ import { VideoOff } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent } from "@/components/ui/card";
 import { StreamPlayerActions } from "@/components/stream-player-actions";
+import { StreamPlayerStats } from "@/components/stream-player-stats";
 import { useStreamViewer } from "@/lib/webrtc/use-stream-viewer";
 
 const STREAM_METRIC_REFRESH_MS = 3_000;
@@ -113,15 +114,27 @@ export function StreamViewer({
             name: playerName,
           }}
         />
-        <Badge
-          variant="outline"
-          className={
-            "absolute right-2 top-2 rounded-none " +
-            (status === "connected" ? "border-primary/50 text-primary" : "border-muted-foreground/30 text-muted-foreground")
-          }
-        >
-          {status === "connected" ? "● LIVE" : status === "connecting" ? "Connecting…" : status === "error" ? "Error" : "Disconnected"}
-        </Badge>
+        <div className="absolute right-2 top-2 z-20 flex items-center gap-1">
+          <StreamPlayerStats
+            licenseId={licenseId}
+            player={{
+              id: playerId,
+              license: playerLicense,
+              connectionEpoch,
+              resourceBootId,
+              name: playerName,
+            }}
+          />
+          <Badge
+            variant="outline"
+            className={
+              "rounded-none bg-black/55 backdrop-blur-sm " +
+              (status === "connected" ? "border-primary/50 text-primary" : "border-muted-foreground/30 text-muted-foreground")
+            }
+          >
+            {status === "connected" ? "● LIVE" : status === "connecting" ? "Connecting…" : status === "error" ? "Error" : "Disconnected"}
+          </Badge>
+        </div>
         <span className="absolute bottom-2 left-2 z-10 max-w-[calc(100%_-_7rem)] truncate rounded-none border border-white/10 bg-black/55 px-2.5 py-1 text-[11px] font-medium shadow-sm backdrop-blur-sm">
           {playerName}
         </span>

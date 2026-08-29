@@ -1,7 +1,9 @@
 import { Router } from "express";
 import { z } from "zod";
 import Redis from "ioredis";
-import { getLicenseForPermission } from "../lib/license-access.js";
+import { db } from "@wails/database";
+import type { LivePlayerStats } from "@wails/types";
+import { getLicenseForPermission, isLicenseAdminTier } from "../lib/license-access.js";
 import {
   matchesLivePlayerTarget,
   resolveLivePlayerTarget,
@@ -36,6 +38,134 @@ const banLivePlayerSchema = z.object({
 }).strict();
 
 const kickLivePlayerSchema = banLivePlayerSchema.omit({ reason: true });
+const livePlayerStatsQuerySchema = z.object({
+  playerLicense: z.string().min(1).max(256),
+  connectionEpoch: z.coerce.number().int().min(1).max(Number.MAX_SAFE_INTEGER),
+  resourceBootId: z.string().regex(/^[a-f0-9]{64}$/),
+}).strict();
+
+function isClientFingerprint(value: string): boolean {
+  return /^(?:fid|sid|sid2):[0-9a-f]{64}$/.test(value);
+}
+
+livePlayersRouter.get("/licenses/:id/live-players/:serverId/stats", async (req, res) => {
+  const license = await getLicenseForPermission(req.params.id, req.user!, "PLAYERS_LOOKUP");
+  if (!license) return res.status(404).json({ error: "not_found" });
+
+  const serverId = Number(req.params.serverId);
+  if (!Number.isInteger(serverId) || serverId < 1 || serverId > 65_535) {
+    return res.status(400).json({ error: "invalid_server_id" });
+  }
+
+  const parsed = livePlayerStatsQuerySchema.safeParse(req.query);
+  if (!parsed.success) return res.status(400).json({ error: "invalid_query" });
+
+  const target = await resolveLivePlayerTarget(license.id, serverId);
+  if (
+    !target
+    || !matchesLivePlayerTarget(target, {
+      playerId: serverId,
+      playerLicense: parsed.data.playerLicense,
+      connectionEpoch: parsed.data.connectionEpoch,
+      resourceBootId: parsed.data.resourceBootId,
+    })
+  ) {
+    return res.status(409).json({ error: "stale_player_target" });
+  }
+
+  const player = await db.player.findUnique({
+    where: {
+      licenseId_playerLicense: {
+        licenseId: license.id,
+        playerLicense: target.playerLicense,
+      },
+    },
+    select: {
+      id: true,
+      playTimeSeconds: true,
+      identifiers: {
+        where: { isCurrent: true },
+        select: { type: true, value: true },
+      },
+      sessions: {
+        where: { leftAt: null },
+        orderBy: { joinedAt: "desc" },
+        take: 1,
+        select: { joinedAt: true },
+      },
+    },
+  });
+  if (!player) return res.status(404).json({ error: "player_not_found" });
+
+  // IP-only matches are too weak for a global history view (shared households/VPN exits). A
+  // stable server identifier is enough; compositor fingerprints require two independent values,
+  // matching the existing ban-enforcement threshold.
+  const stableValues = new Set([
+    target.playerLicense,
+    ...player.identifiers
+      .filter((identifier) => identifier.type !== "IP" && !isClientFingerprint(identifier.value))
+      .map((identifier) => identifier.value),
+  ]);
+  const fingerprintValues = new Set(
+    player.identifiers
+      .filter((identifier) => isClientFingerprint(identifier.value))
+      .map((identifier) => identifier.value),
+  );
+  const matchValues = [...new Set([...stableValues, ...fingerprintValues])];
+
+  const candidates = matchValues.length === 0 ? [] : await db.ban.findMany({
+    where: {
+      OR: [
+        { identifiers: { some: { value: { in: matchValues } } } },
+        { identifierAliases: { some: { value: { in: matchValues } } } },
+      ],
+    },
+    select: {
+      id: true,
+      licenseId: true,
+      reason: true,
+      detectionType: true,
+      bannedAt: true,
+      expiresAt: true,
+      revokedAt: true,
+      identifiers: {
+        where: { value: { in: matchValues } },
+        select: { value: true },
+      },
+      identifierAliases: {
+        where: { value: { in: matchValues } },
+        select: { value: true },
+      },
+    },
+    orderBy: { bannedAt: "desc" },
+  });
+
+  const matchedBans = candidates.filter((ban) => {
+    const matchedValues = new Set([
+      ...ban.identifiers.map((identifier) => identifier.value),
+      ...ban.identifierAliases.map((identifier) => identifier.value),
+    ]);
+    return [...stableValues].some((value) => matchedValues.has(value))
+      || [...fingerprintValues].filter((value) => matchedValues.has(value)).length >= 2;
+  });
+  const now = new Date();
+  const openSessionSeconds = player.sessions[0]
+    ? Math.max(0, Math.floor((now.getTime() - player.sessions[0].joinedAt.getTime()) / 1_000))
+    : 0;
+  const canSeeOwnServerReason = isLicenseAdminTier(license, req.user!.id);
+  const stats: LivePlayerStats = {
+    globalBanCount: matchedBans.length,
+    playTimeSeconds: Math.max(0, player.playTimeSeconds) + openSessionSeconds,
+    recentBans: matchedBans.slice(0, 10).map((ban) => ({
+      reason: ban.licenseId === license.id && canSeeOwnServerReason
+        ? ban.reason
+        : ban.detectionType,
+      bannedAt: ban.bannedAt.toISOString(),
+      active: ban.revokedAt === null && (ban.expiresAt === null || ban.expiresAt > now),
+    })),
+  };
+  res.json(stats);
+});
 
 /**
  * Bans a currently-connected player straight off the live list — same downstream channel

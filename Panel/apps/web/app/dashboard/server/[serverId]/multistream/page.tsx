@@ -24,10 +24,10 @@ const MAX_STREAMS = 16;
 // and only a full 16-up wall drops to the densest layout.
 function streamGridClassName(count: number): string {
   if (count <= 2) return "grid grid-cols-1 gap-3 sm:grid-cols-2";
-  if (count <= 4) return "grid grid-cols-2 gap-3";
-  if (count <= 6) return "grid grid-cols-2 gap-3 md:grid-cols-3";
-  if (count <= 9) return "grid grid-cols-3 gap-3";
-  return "grid grid-cols-3 gap-3 xl:grid-cols-4";
+  if (count <= 4) return "grid grid-cols-1 gap-3 sm:grid-cols-2";
+  if (count <= 6) return "grid grid-cols-1 gap-3 sm:grid-cols-2 md:grid-cols-3";
+  if (count <= 9) return "grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3";
+  return "grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4";
 }
 
 /** Keep the same keyed StreamViewer subtree while the selection grows or shrinks. Switching
