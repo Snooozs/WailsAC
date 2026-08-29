@@ -350,6 +350,95 @@ local function isCfxLocalExportEvent(eventName)
         and originalStringSub(eventName, 1, 13) == '__cfx_export_'
 end
 
+-- ---------------------------------------------------------------------------
+-- Event tokenization (ported 1:1 from the owner-supplied WaveShield source)
+-- ---------------------------------------------------------------------------
+-- Their model does not decide whether an event was legitimate; it makes the legitimate route
+-- unguessable. Every protected event is registered twice: under a substituted name that carries a
+-- per-trigger signature, and under its own plaintext name, which no longer routes anywhere and
+-- exists purely so that a client triggering it identifies itself.
+--
+-- That is what removes this codebase's route-policy false positives (esx_status:update and every
+-- other resource that builds its event names at runtime): the wrapper sees the handler at
+-- registration time, so nothing has to be inventoried by the installer scan in advance.
+--
+-- The cipher is WaveShield's own deterministic monoalphabetic substitution over printable ASCII,
+-- kept byte-for-byte on the owner's explicit instruction. It is obfuscation of the routing name,
+-- not a confidentiality boundary - the signature check below is what actually rejects a forged
+-- trigger, and the server stays authoritative regardless.
+local eventSubstitution, eventInverseSubstitution = nil, nil
+
+local function generateSubstitution(key)
+    local blacklist = { ['^'] = true, [' '] = true, ['\\'] = true }
+    local alphabet = ''
+    for index = 32, 126 do
+        local char = string.char(index)
+        if not blacklist[char] then alphabet = alphabet .. char end
+    end
+
+    local substitution, inverse = {}, {}
+    local shuffled = {}
+    for index = 1, #alphabet do shuffled[index] = originalStringSub(alphabet, index, index) end
+
+    local hash = 0
+    for index = 1, #key do
+        hash = (hash * 31 + key:byte(index)) % 2 ^ 32
+    end
+
+    for index = 1, #shuffled do
+        local swapWith = (hash % (#shuffled - index + 1)) + index
+        shuffled[index], shuffled[swapWith] = shuffled[swapWith], shuffled[index]
+        hash = hash + index
+    end
+
+    for index = 1, #alphabet do
+        local plain = originalStringSub(alphabet, index, index)
+        substitution[plain] = shuffled[index]
+        inverse[shuffled[index]] = plain
+    end
+    return substitution, inverse
+end
+
+local function substituteString(value, table_)
+    value = originalTostring(value)
+    local parts = {}
+    for index = 1, #value do
+        local char = originalStringSub(value, index, index)
+        parts[index] = table_[char] or char
+    end
+    return table.concat(parts)
+end
+
+local function eventTokenizationReady()
+    return eventSubstitution ~= nil and eventInverseSubstitution ~= nil
+end
+
+-- The plaintext name never appears on the wire once this resolves.
+local function convertEvent(eventName)
+    if not eventTokenizationReady() then return nil end
+    return substituteString('_WS:' .. originalTostring(eventName), eventSubstitution)
+end
+
+local function unconvertEvent(tokenName)
+    if not eventTokenizationReady() then return nil end
+    local decoded = substituteString(tokenName, eventInverseSubstitution)
+    if originalStringSub(decoded, 1, 4) ~= '_WS:' then return nil end
+    return originalStringSub(decoded, 5)
+end
+
+-- The seed is published by Wails once per resource boot, so a restart reshuffles every routing
+-- name. Until it arrives the wrappers below keep the pre-tokenization route alive: holding traffic
+-- here would deadlock FiveM on "Awaiting scripts", which is the same trap the file header warns
+-- about.
+local function refreshEventSubstitution()
+    if eventTokenizationReady() then return true end
+    local seed = nil
+    originalPcall(function() seed = GlobalState.wailsEventSubstitutionSeed end)
+    if originalType(seed) ~= 'string' or #seed < 16 then return false end
+    eventSubstitution, eventInverseSubstitution = generateSubstitution(seed)
+    return true
+end
+
 local function isIgnoredEvent(eventName)
     if not validEventName(eventName) then return false end
     if ignoredEventExact[eventName] == true or isTrustedFrameworkCallbackEvent(eventName) then return true end

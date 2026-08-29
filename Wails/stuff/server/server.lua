@@ -2699,6 +2699,25 @@ local internalCapabilityOk, internalEventCapability = trustedPcall(function()
     WailsSessionSecurityPrivate.resourceBootId = ingress():wailsResourceBootId()
     return ingress():wailsInternalCapability()
 end)
+-- Seed for the shared-layer event tokenization ported from WaveShield (see stuff/shared/shared.lua).
+-- Published as GlobalState so every installed resource - and every client - derives the identical
+-- substitution without a round trip, and reshuffled per resource boot so a routing name learned in
+-- one session is worthless in the next. It is a routing seed, not a secret: a client necessarily
+-- has to derive the same names, so nothing about it is a trust boundary - the per-trigger signature
+-- is what rejects a forged event, and the server stays authoritative either way.
+--
+-- Set before any managed resource can register a handler: shared.lua falls back to the untokenized
+-- route while this is missing, so a late seed would silently leave the first registrations on the
+-- old path for the rest of the boot. Block-scoped rather than a top-level local because this file
+-- is one main function and every top-level local counts against the 200 limit for the whole file.
+do
+    local seedOk, seed = trustedPcall(function()
+        return ingress():wailsResourceBootId()
+    end)
+    if seedOk and type(seed) == 'string' and #seed == 64 then
+        trustedPcall(function() GlobalState.wailsEventSubstitutionSeed = seed end)
+    end
+end
 if not internalCapabilityOk
     or type(internalEventCapability) ~= 'string'
     or #internalEventCapability ~= 64
