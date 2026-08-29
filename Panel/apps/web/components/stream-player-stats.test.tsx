@@ -47,11 +47,29 @@ describe("StreamPlayerStats", () => {
 
     expect(screen.getByText("Player stats")).toBeInTheDocument();
     expect(screen.getByText("Global Wails bans")).toBeInTheDocument();
-    expect(screen.getByText("2", { selector: "p" })).toBeInTheDocument();
-    expect(screen.getByText("2h 5m")).toBeInTheDocument();
+    expect(screen.getByText("2", { selector: "p" })).toHaveClass("border", "tabular-nums");
+    expect(screen.getByText("2h 5m")).toHaveClass("border", "tabular-nums");
+    expect(screen.getByText("Potential Threat")).toHaveClass("border", "text-red-400");
     expect(screen.getByText("NoClip")).toBeInTheDocument();
     expect(screen.getByText("Aimbot")).toBeInTheDocument();
-    expect(screen.getByText("Active")).toBeInTheDocument();
-    expect(screen.getByText("Past")).toBeInTheDocument();
+    expect(screen.getByText("Active · 29 Aug 2026")).toBeInTheDocument();
+    expect(screen.getByText("Past · 28 Aug 2026")).toBeInTheDocument();
+  });
+
+  it("marks players without a global Wails ban as safe", () => {
+    useLivePlayerStatsMock.mockReturnValue({
+      isLoading: false,
+      isError: false,
+      data: {
+        globalBanCount: 0,
+        playTimeSeconds: 60,
+        recentBans: [],
+      },
+    });
+
+    render(<StreamPlayerStats licenseId="license-1" player={player} />);
+    fireEvent.click(screen.getByRole("button", { name: "View stats for Test Player" }));
+
+    expect(screen.getByText("Safe Player")).toHaveClass("border", "text-emerald-400");
   });
 });

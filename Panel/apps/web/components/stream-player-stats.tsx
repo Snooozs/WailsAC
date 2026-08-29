@@ -23,6 +23,13 @@ type StreamStatsTarget = {
   name: string;
 };
 
+const banDateFormatter = new Intl.DateTimeFormat("en-GB", {
+  day: "2-digit",
+  month: "short",
+  year: "numeric",
+  timeZone: "UTC",
+});
+
 export function StreamPlayerStats({
   licenseId,
   player,
@@ -41,6 +48,7 @@ export function StreamPlayerStats({
     },
     open
   );
+  const isPotentialThreat = (stats.data?.globalBanCount ?? 0) > 0;
 
   return (
     <Popover open={open} onOpenChange={setOpen}>
@@ -62,7 +70,7 @@ export function StreamPlayerStats({
         side="bottom"
         align="end"
         sideOffset={6}
-        className="w-80 max-w-[calc(100vw_-_2rem)] rounded-none border-border bg-background/95 p-3 backdrop-blur-sm"
+        className="w-[30rem] max-w-[calc(100vw_-_2rem)] rounded-none border-border bg-background/95 p-3 backdrop-blur-sm"
       >
         <PopoverHeader>
           <PopoverTitle className="truncate">{player.name}</PopoverTitle>
@@ -80,15 +88,29 @@ export function StreamPlayerStats({
           </p>
         ) : (
           <>
-            <div className="grid grid-cols-2 border">
-              <div className="border-r p-2">
+            <div className="grid grid-cols-1 border sm:grid-cols-3">
+              <div className="border-b p-2 sm:border-b-0 sm:border-r">
                 <p className="text-[10px] uppercase tracking-wide text-muted-foreground">Global Wails bans</p>
-                <p className="mt-1 text-lg font-semibold tabular-nums">{stats.data.globalBanCount}</p>
+                <p className="mt-1 inline-flex min-w-8 items-center justify-center border px-2 py-1 text-lg font-semibold tabular-nums">
+                  {stats.data.globalBanCount}
+                </p>
+              </div>
+              <div className="border-b p-2 sm:border-b-0 sm:border-r">
+                <p className="text-[10px] uppercase tracking-wide text-muted-foreground">Playtime here</p>
+                <p className="mt-1 inline-flex items-center border px-2 py-1 text-lg font-semibold tabular-nums">
+                  {formatPlaytime(Math.floor(stats.data.playTimeSeconds / 60))}
+                </p>
               </div>
               <div className="p-2">
-                <p className="text-[10px] uppercase tracking-wide text-muted-foreground">Playtime here</p>
-                <p className="mt-1 text-lg font-semibold tabular-nums">
-                  {formatPlaytime(Math.floor(stats.data.playTimeSeconds / 60))}
+                <p className="text-[10px] uppercase tracking-wide text-muted-foreground">Player status</p>
+                <p
+                  className={
+                    isPotentialThreat
+                      ? "mt-1 inline-flex items-center border border-red-500/50 bg-red-500/10 px-2 py-1 text-xs font-semibold text-red-400"
+                      : "mt-1 inline-flex items-center border border-emerald-500/50 bg-emerald-500/10 px-2 py-1 text-xs font-semibold text-emerald-400"
+                  }
+                >
+                  {isPotentialThreat ? "Potential Threat" : "Safe Player"}
                 </p>
               </div>
             </div>
@@ -102,8 +124,14 @@ export function StreamPlayerStats({
                   {stats.data.recentBans.map((ban, index) => (
                     <div key={`${ban.bannedAt}:${index}`} className="flex items-start justify-between gap-2 p-2 text-xs">
                       <span className="min-w-0 break-words">{ban.reason}</span>
-                      <span className={ban.active ? "shrink-0 text-red-400" : "shrink-0 text-muted-foreground"}>
-                        {ban.active ? "Active" : "Past"}
+                      <span
+                        className={
+                          ban.active
+                            ? "shrink-0 whitespace-nowrap text-red-400"
+                            : "shrink-0 whitespace-nowrap text-muted-foreground"
+                        }
+                      >
+                        {ban.active ? "Active" : "Past"} · {banDateFormatter.format(new Date(ban.bannedAt))}
                       </span>
                     </div>
                   ))}
