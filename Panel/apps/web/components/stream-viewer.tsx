@@ -98,7 +98,7 @@ export function StreamViewer({
         ) : (
           <VideoOff className="size-6 text-muted-foreground/40" />
         )}
-        <div className="absolute left-2 top-2 z-10 flex items-center gap-2 rounded-full border border-white/10 bg-black/55 px-2.5 py-1 text-[11px] font-semibold tabular-nums shadow-sm backdrop-blur-sm">
+        <div className="absolute left-2 top-2 z-10 flex items-center gap-2 rounded-none border border-white/10 bg-black/55 px-2.5 py-1 text-[11px] font-semibold tabular-nums shadow-sm backdrop-blur-sm">
           <span className="text-emerald-400">FPS {displayedFps ?? "—"}</span>
           <span aria-hidden="true" className="h-3 w-px bg-white/15" />
           <span className="text-orange-400">Ping {displayedPing} ms</span>
@@ -122,7 +122,9 @@ export function StreamViewer({
         >
           {status === "connected" ? "● LIVE" : status === "connecting" ? "Connecting…" : status === "error" ? "Error" : "Disconnected"}
         </Badge>
-        <span className="absolute bottom-2 left-2 text-xs font-medium">{playerName}</span>
+        <span className="absolute bottom-2 left-2 z-10 max-w-[calc(100%_-_7rem)] truncate rounded-none border border-white/10 bg-black/55 px-2.5 py-1 text-[11px] font-medium shadow-sm backdrop-blur-sm">
+          {playerName}
+        </span>
       </CardContent>
     </Card>
   );

@@ -34,7 +34,10 @@ describe("StreamViewer metrics", () => {
     vi.mocked(useStreamViewer).mockReturnValue({ stream: null, status: "disconnected" });
 
     const { rerender } = render(<StreamViewer {...viewerProps} />);
-    expect(screen.getByText("FPS 58")).toHaveClass("text-emerald-400");
+    const fps = screen.getByText("FPS 58");
+    expect(fps).toHaveClass("text-emerald-400");
+    expect(fps.parentElement).toHaveClass("absolute", "left-2", "top-2", "rounded-none");
+    expect(fps.parentElement).not.toHaveClass("rounded-full");
     expect(screen.getByText("Ping 24 ms")).toHaveClass("text-orange-400");
 
     rerender(<StreamViewer {...viewerProps} fps={73} ping={61} />);
@@ -61,5 +64,23 @@ describe("StreamViewer metrics", () => {
     const status = screen.getByText("● LIVE");
     expect(status).toHaveClass("absolute", "right-2", "top-2", "rounded-none");
     expect(status).not.toHaveClass("bottom-2");
+  });
+
+  it("shows the player name in a square responsive overlay at the bottom left", () => {
+    vi.mocked(useStreamViewer).mockReturnValue({ stream: null, status: "connected" });
+
+    render(<StreamViewer {...viewerProps} />);
+
+    const playerName = screen.getByText("Test Player");
+    expect(playerName).toHaveClass(
+      "absolute",
+      "bottom-2",
+      "left-2",
+      "max-w-[calc(100%_-_7rem)]",
+      "truncate",
+      "rounded-none",
+      "border",
+      "bg-black/55"
+    );
   });
 });
