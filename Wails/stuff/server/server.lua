@@ -3748,7 +3748,7 @@ OFFLINE_STATE.resolveCachedEvidence = function(record)
             -- bounded by ingress.js's quota/TTL and must not poison the ban queue.
             logDev('failed to retire uploaded local evidence ' .. tostring(captureId))
         end
-        logOk(('cached ban evidence uploaded: %s | %s'):format(
+        logDev(('cached ban evidence uploaded: %s | %s'):format(
             tostring(record.playerName),
             tostring(captureId)
         ))
@@ -3874,7 +3874,7 @@ local function flushOneOfflineBan(record)
         local removed, removeReason = OFFLINE_STATE.removeDurableRecord(record)
         OFFLINE_STATE.releaseRecord(record, owner)
         if not removed and removeReason ~= 'superseded' then return false end
-        logOk(('ban synced to panel: %s | %s'):format(
+        logDev(('ban synced to panel: %s | %s'):format(
             tostring(record.playerName),
             ('%s | BAN-ID: %s'):format(tostring(record.reason), tostring(record.banId))
         ))
@@ -3942,7 +3942,7 @@ local function flushOfflineBanQueue()
     if OFFLINE_STATE.announcedUploadQueueSize ~= #replayQueue then
         OFFLINE_STATE.announcedUploadQueueSize = #replayQueue
         if #replayQueue == 1 and ingress():wailsIsConnected() then
-            log('Syncing 1 durably recorded ban to the panel...')
+            logDev('syncing 1 durably recorded ban to the panel')
         else
             logWarn(('Reconciling %d durably queued ban(s)...'):format(#replayQueue))
         end
@@ -8223,7 +8223,7 @@ local function reportAndBanPlayer(src, detectionType, reason, dropIfOffline, onD
     -- Release ownership, start the ordinary replay worker and drop immediately; the worker uploads
     -- evidence and creates the Panel ban without keeping the isolated player in-game for seconds.
     if not enforcedImmediately then
-        log(('^1BANNED (evidence queued)^7 %s ^8|^7 %s ^8|^7 BAN-ID: %s'):format(
+        log(('^1BANNED^7 %s ^8|^7 %s ^8|^7 BAN-ID: %s'):format(
             playerName,
             banRecord.detectionType,
             banRecord.banId
@@ -8310,7 +8310,7 @@ local function reportAndBanPlayer(src, detectionType, reason, dropIfOffline, onD
                         for _, id in ipairs(banIdentifierValues) do
                             WailsSessionSecurityPrivate.cacheBannedIdentifier(id, cacheEntry)
                         end
-                        log(('^0The Player %s Was banned for ^1%s^0 | BAN-ID: %s'):format(
+                        log(('^1BANNED^7 %s ^8|^7 %s ^8|^7 BAN-ID: %s'):format(
                             playerName,
                             banRecord.detectionType,
                             banRecord.banId

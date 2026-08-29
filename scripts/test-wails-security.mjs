@@ -4969,7 +4969,20 @@ assert.match(
   banPipeline,
   /log\(\('\^1BANNED \(offline, queued\)\^7 %s \^8\|\^7 %s \^8\|\^7 BAN-ID: %s'\):format\(\s*playerName,\s*banRecord\.detectionType,\s*banRecord\.banId\s*\)\)/,
 );
-assert.match(banPipeline, /BANNED \(evidence queued\)/);
+// A successful ban prints exactly one console line, in one format, whichever enforcement route it
+// took - the durable-spool steps behind it are implementation detail and stay on logDev. Only the
+// offline variant above keeps a marker, because there the Panel row genuinely does not exist yet.
+assert.equal(
+  banPipeline.match(/\^1BANNED\^7 %s \^8\|\^7 %s \^8\|\^7 BAN-ID: %s/g)?.length,
+  2,
+  "the durable and immediate enforcement routes must log the same single BANNED line",
+);
+assert.doesNotMatch(banPipeline, /BANNED \(evidence queued\)|Was banned for/);
+assert.doesNotMatch(
+  banPipeline,
+  /logOk\(\('cached ban evidence uploaded|logOk\(\('ban synced to panel/,
+  "the durable spool's own progress must not reach the operator console on the success path",
+);
 assert.doesNotMatch(
   banPipeline,
   /:format\(playerName, reason\)/,
