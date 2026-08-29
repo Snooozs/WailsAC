@@ -1091,7 +1091,13 @@ assert.match(
 );
 assert.match(
   ingressWs,
-  /if \(!ownership\) \{[\s\S]*rejectIngressUpgrade\(\s*socket,\s*"concurrent_boot_active"/,
+  /if \(!ownership\) \{[\s\S]*rejectIngressUpgrade\(\s*socket,\s*"concurrent_boot_active",\s*await remainingLeaseSeconds\(license\.id\)/,
+);
+// The resource treats Retry-After as a floor on its own reconnect backoff, so a flat lease-TTL
+// answer is a promise, not a hint. It must reflect what the lease actually has left.
+assert.match(
+  ingressWs,
+  /const pttl = await redis\.pttl\(ingressSocketOwnerKey\(licenseId\)\);[\s\S]*if \(!Number\.isFinite\(pttl\) \|\| pttl <= 0\) return 1;[\s\S]*Math\.min\(fallback, Math\.max\(1, Math\.ceil\(pttl \/ 1000\)\)\)/,
 );
 assert.match(
   ingressWs,

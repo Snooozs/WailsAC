@@ -10,6 +10,7 @@ import {
 } from "./auth-protocol.js";
 import {
   INGRESS_SOCKET_OWNER_TAKEOVER_CHANNEL_PREFIX,
+  ingressSocketOwnerKey,
   toLicensePolicySnapshot,
   type DownstreamDeliveryMetadata,
   type DownstreamSocketTarget,
@@ -279,6 +280,29 @@ async function acquireSocketOwnershipReclaiming(
     await new Promise((resolve) => {
       setTimeout(resolve, OWNERSHIP_RECLAIM_POLL_MS).unref?.();
     });
+  }
+}
+
+/**
+ * How long the caller should actually wait before retrying a refused upgrade.
+ *
+ * The resource takes this `Retry-After` as a floor on its own reconnect backoff
+ * (`requestedReconnectDelayMs`), so a flat lease-TTL answer is not a hint - it is a promise that
+ * the next attempt is 15s away, whatever the lease really has left. That is what turned a refusal
+ * into a fixed ~17s stall: two attempts a few hundred milliseconds apart, then silence until the
+ * advertised deadline. Answer with the lease's real remaining time instead. A live incumbent keeps
+ * renewing, so a genuine concurrent boot still gets told to wait roughly the full TTL and cannot
+ * hammer this endpoint.
+ */
+async function remainingLeaseSeconds(licenseId: string): Promise<number> {
+  const fallback = Math.ceil(SOCKET_OWNERSHIP_LEASE_TTL_MS / 1000);
+  try {
+    const pttl = await redis.pttl(ingressSocketOwnerKey(licenseId));
+    // -1 (no expiry) and -2 (already gone) are both "do not trust this number".
+    if (!Number.isFinite(pttl) || pttl <= 0) return 1;
+    return Math.min(fallback, Math.max(1, Math.ceil(pttl / 1000)));
+  } catch {
+    return fallback;
   }
 }
 
@@ -815,7 +839,7 @@ export function attachIngressWebSocket(server: Server) {
       rejectIngressUpgrade(
         socket,
         "concurrent_boot_active",
-        Math.ceil(SOCKET_OWNERSHIP_LEASE_TTL_MS / 1000)
+        await remainingLeaseSeconds(license.id)
       );
       return;
     }
