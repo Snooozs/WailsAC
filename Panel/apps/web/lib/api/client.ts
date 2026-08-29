@@ -409,8 +409,8 @@ export async function removeMember(memberId: string): Promise<void> {
 
 export type DiscordUserPreview = { id: string; username: string; displayName: string; avatar: string | null };
 
-export async function lookupDiscordUser(licenseId: string, discordId: string): Promise<DiscordUserPreview> {
-  return request(`/licenses/${licenseId}/discord/lookup/${discordId}`);
+export async function lookupDiscordUser(licenseId: string, query: string): Promise<DiscordUserPreview> {
+  return request(`/licenses/${licenseId}/discord/lookup?query=${encodeURIComponent(query)}`);
 }
 
 export async function addMember(

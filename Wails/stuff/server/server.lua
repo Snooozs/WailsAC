@@ -13406,13 +13406,16 @@ end)
 -- top-level chunk. Lua counts the chunk's locals against its 200-register limit;
 -- the callback wiring remains grouped in this lexical scope.
 do
-Wails.NativeWatch = Wails.NativeWatch or {
-    CHECK_INTERVAL_MS = 500,
-    MISMATCH_THRESHOLD_MS = 1000,
-    MAX_CHANGES_PER_REPORT = 50,
-    MAX_NATIVE_NAME_LEN = 64,
-    MAX_STRING_VALUE_LEN = 128,
-}
+-- `Wails.NativeWatch` is deliberately reserved before the public Wails table is locked. It is
+-- therefore already a table here, so an `or { defaults... }` initializer would silently skip every
+-- limit and make sanitizeChanges compare its numeric index against nil. Assign the fixed limits to
+-- the reserved table explicitly.
+Wails.NativeWatch = Wails.NativeWatch or {}
+Wails.NativeWatch.CHECK_INTERVAL_MS = 500
+Wails.NativeWatch.MISMATCH_THRESHOLD_MS = 1000
+Wails.NativeWatch.MAX_CHANGES_PER_REPORT = 50
+Wails.NativeWatch.MAX_NATIVE_NAME_LEN = 64
+Wails.NativeWatch.MAX_STRING_VALUE_LEN = 128
 
 -- [serverId] = true while a watch session is active for that player.
 Wails.NativeWatch.active = {}

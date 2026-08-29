@@ -9779,6 +9779,16 @@ assert.match(
 assert.match(nativeWatchWorkerBlock, /nativeWatchBaseline\.__snapshotInProgress = true/);
 assert.match(nativeWatchWorkerBlock, /nativeWatchBaseline\.__nextResyncAt = \(now \+ 15000\) % 4294967296/);
 assert.match(server, /function Wails\.NativeWatch\.sendReport\(serverId, changes, snapshot, snapshotStart\)/);
+assert.match(
+  server,
+  /Wails\.NativeWatch = Wails\.NativeWatch or \{\}\s*Wails\.NativeWatch\.CHECK_INTERVAL_MS = 500\s*Wails\.NativeWatch\.MISMATCH_THRESHOLD_MS = 1000\s*Wails\.NativeWatch\.MAX_CHANGES_PER_REPORT = 50\s*Wails\.NativeWatch\.MAX_NATIVE_NAME_LEN = 64\s*Wails\.NativeWatch\.MAX_STRING_VALUE_LEN = 128/,
+  "the pre-reserved native-watch table must receive every numeric limit explicitly",
+);
+assert.doesNotMatch(
+  server,
+  /Wails\.NativeWatch = Wails\.NativeWatch or \{\s*CHECK_INTERVAL_MS\s*=/,
+  "native-watch defaults must not hide behind an initializer skipped by the pre-reserved table",
+);
 assert.match(ingressHandlers, /snapshot: z\.boolean\(\)\.optional\(\)/);
 assert.match(ingressHandlers, /snapshotStart: z\.boolean\(\)\.optional\(\)/);
 assert.match(

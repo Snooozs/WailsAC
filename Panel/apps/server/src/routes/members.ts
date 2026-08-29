@@ -1,32 +1,118 @@
-import { Router } from "express";
+import { Router, type Request, type Response } from "express";
 import { z } from "zod";
 import { db, type Permission as DbPermission } from "@wails/database";
 import { getLicenseForOwnerOrPlatformAdmin } from "../lib/license-access.js";
-import { isDiscordConfigured, lookupDiscordUser } from "../lib/discord.js";
+import { lookupDiscordGuildUser, lookupDiscordUser, type DiscordUserPreview } from "../lib/discord.js";
 import { serializeMember } from "../serialize.js";
 
 export const membersRouter = Router({ caseSensitive: true });
 
 const DISCORD_ID_REGEX = /^\d{15,21}$/;
+const DISCORD_USERNAME_REGEX = /^[a-z0-9._]{2,32}$/i;
 // Member permissions are deliberately dashboard-only. Neither an individual permission nor ALL
 // maps to Wails.Bypass; only the FXServer ACE system can grant that runtime exemption.
 const PERMISSION_VALUES = ["ALL", "MANAGE_BANS", "PLAYERS_LOOKUP", "VIEW_LOGS", "CONFIGURATION"] as const;
 const permissionsSchema = z.array(z.enum(PERMISSION_VALUES)).default([]);
 
-membersRouter.get("/licenses/:id/discord/lookup/:discordId", async (req, res) => {
+const linkedDiscordAccountSelect = {
+  accountId: true,
+  user: { select: { username: true, name: true, image: true } },
+} as const;
+
+function normalizeDiscordQuery(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const query = value.trim().replace(/^@/, "");
+  if (DISCORD_ID_REGEX.test(query)) return query;
+  if (DISCORD_USERNAME_REGEX.test(query)) return query.toLowerCase();
+  return null;
+}
+
+async function lookupLinkedDiscordUser(query: string): Promise<DiscordUserPreview | null> {
+  const account = DISCORD_ID_REGEX.test(query)
+    ? await db.account.findFirst({
+        where: { providerId: "discord", accountId: query },
+        select: linkedDiscordAccountSelect,
+      })
+    : await db.account.findFirst({
+        where: {
+          providerId: "discord",
+          user: { is: { username: { equals: query, mode: "insensitive" } } },
+        },
+        select: linkedDiscordAccountSelect,
+      });
+
+  if (!account || !DISCORD_ID_REGEX.test(account.accountId)) return null;
+  return {
+    id: account.accountId,
+    username: account.user.username,
+    displayName: account.user.name?.trim() || account.user.username,
+    avatar: account.user.image,
+  };
+}
+
+function discordLookupFailure(res: Response, error: unknown): void {
+  const code = error instanceof Error ? error.message : "";
+  if (code === "discord_not_configured") {
+    res.status(503).json({ error: "discord_not_configured" });
+    return;
+  }
+  if (code === "discord_guild_not_configured") {
+    res.status(503).json({ error: "discord_guild_not_configured" });
+    return;
+  }
+  if (code === "discord_api_401") {
+    res.status(503).json({ error: "discord_auth_failed" });
+    return;
+  }
+  if (code === "discord_api_403") {
+    res.status(503).json({ error: "discord_guild_access_denied" });
+    return;
+  }
+  if (code === "discord_api_429") {
+    res.status(503).json({ error: "discord_rate_limited" });
+    return;
+  }
+  console.error("Discord lookup failed:", error);
+  res.status(502).json({ error: "discord_lookup_failed" });
+}
+
+async function handleDiscordLookup(req: Request<{ id: string }>, res: Response, rawQuery: unknown): Promise<void> {
   const license = await getLicenseForOwnerOrPlatformAdmin(req.params.id, req.user!);
-  if (!license) return res.status(404).json({ error: "not_found" });
-  if (!DISCORD_ID_REGEX.test(req.params.discordId)) return res.status(400).json({ error: "invalid_discord_id" });
-  if (!isDiscordConfigured()) return res.status(503).json({ error: "discord_not_configured" });
+  if (!license) {
+    res.status(404).json({ error: "not_found" });
+    return;
+  }
+
+  const query = normalizeDiscordQuery(rawQuery);
+  if (!query) {
+    res.status(400).json({ error: "invalid_discord_query" });
+    return;
+  }
 
   try {
-    const user = await lookupDiscordUser(req.params.discordId);
-    if (!user) return res.status(404).json({ error: "discord_user_not_found" });
+    // Linked Wails accounts are authoritative enough for dashboard membership and keep working
+    // during a Discord outage or bot-token rotation. Unknown users still require Discord itself.
+    const linkedUser = await lookupLinkedDiscordUser(query);
+    const user = linkedUser ?? (DISCORD_ID_REGEX.test(query)
+      ? await lookupDiscordUser(query)
+      : await lookupDiscordGuildUser(query));
+    if (!user) {
+      res.status(404).json({ error: "discord_user_not_found" });
+      return;
+    }
     res.json(user);
   } catch (error) {
-    console.error("Discord lookup failed:", error);
-    res.status(502).json({ error: "discord_lookup_failed" });
+    discordLookupFailure(res, error);
   }
+}
+
+membersRouter.get("/licenses/:id/discord/lookup", async (req, res) => {
+  await handleDiscordLookup(req, res, req.query.query);
+});
+
+// Compatibility for older web builds while a rolling panel deploy is in progress.
+membersRouter.get("/licenses/:id/discord/lookup/:discordId", async (req, res) => {
+  await handleDiscordLookup(req, res, req.params.discordId);
 });
 
 // Membership changes define the authorization boundary itself. They are therefore restricted to

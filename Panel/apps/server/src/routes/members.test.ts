@@ -2,7 +2,7 @@ import type { Server } from "node:http";
 import express from "express";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-const { dbMock, getLicenseMock, lookupDiscordUserMock } = vi.hoisted(() => ({
+const { dbMock, getLicenseMock, lookupDiscordGuildUserMock, lookupDiscordUserMock } = vi.hoisted(() => ({
   dbMock: {
     member: {
       findMany: vi.fn(),
@@ -15,6 +15,7 @@ const { dbMock, getLicenseMock, lookupDiscordUserMock } = vi.hoisted(() => ({
     account: { findFirst: vi.fn() },
   },
   getLicenseMock: vi.fn(),
+  lookupDiscordGuildUserMock: vi.fn(),
   lookupDiscordUserMock: vi.fn(),
 }));
 
@@ -22,7 +23,7 @@ vi.mock("../lib/license-access.js", () => ({
   getLicenseForOwnerOrPlatformAdmin: getLicenseMock,
 }));
 vi.mock("../lib/discord.js", () => ({
-  isDiscordConfigured: () => true,
+  lookupDiscordGuildUser: lookupDiscordGuildUserMock,
   lookupDiscordUser: lookupDiscordUserMock,
 }));
 vi.mock("@wails/database", () => ({ db: dbMock }));
@@ -56,7 +57,19 @@ async function startServer(): Promise<string> {
 describe("Discord member lookup scope", () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    lookupDiscordUserMock.mockResolvedValue({ id: "1263091979307454496", username: "target" });
+    dbMock.account.findFirst.mockResolvedValue(null);
+    lookupDiscordUserMock.mockResolvedValue({
+      id: "1263091979307454496",
+      username: "target",
+      displayName: "Target",
+      avatar: null,
+    });
+    lookupDiscordGuildUserMock.mockResolvedValue({
+      id: "1263091979307454496",
+      username: "target",
+      displayName: "Target",
+      avatar: null,
+    });
   });
 
   it("does not expose the legacy global lookup route", async () => {
@@ -70,6 +83,71 @@ describe("Discord member lookup scope", () => {
     const response = await fetch(`${await startServer()}/licenses/license-1/discord/lookup/1263091979307454496`);
     expect(response.status).toBe(404);
     expect(lookupDiscordUserMock).not.toHaveBeenCalled();
+  });
+
+  it("looks up a linked Wails account locally before calling Discord", async () => {
+    getLicenseMock.mockResolvedValue({ id: "license-1", ownerId: "owner-1" });
+    dbMock.account.findFirst.mockResolvedValue({
+      accountId: "1263091979307454496",
+      user: { username: "target", name: "Target User", image: "https://cdn.example/avatar.png" },
+    });
+
+    const response = await fetch(
+      `${await startServer()}/licenses/license-1/discord/lookup?query=1263091979307454496`,
+    );
+
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({
+      id: "1263091979307454496",
+      username: "target",
+      displayName: "Target User",
+      avatar: "https://cdn.example/avatar.png",
+    });
+    expect(lookupDiscordUserMock).not.toHaveBeenCalled();
+  });
+
+  it("finds a linked Wails account by its exact Discord username", async () => {
+    getLicenseMock.mockResolvedValue({ id: "license-1", ownerId: "owner-1" });
+    dbMock.account.findFirst.mockResolvedValue({
+      accountId: "1263091979307454496",
+      user: { username: "target.user", name: "Target User", image: null },
+    });
+
+    const response = await fetch(`${await startServer()}/licenses/license-1/discord/lookup?query=Target.User`);
+
+    expect(response.status).toBe(200);
+    expect(dbMock.account.findFirst).toHaveBeenCalledWith({
+      where: {
+        providerId: "discord",
+        user: { is: { username: { equals: "target.user", mode: "insensitive" } } },
+      },
+      select: {
+        accountId: true,
+        user: { select: { username: true, name: true, image: true } },
+      },
+    });
+    expect(lookupDiscordGuildUserMock).not.toHaveBeenCalled();
+  });
+
+  it("falls back to an exact guild username lookup", async () => {
+    getLicenseMock.mockResolvedValue({ id: "license-1", ownerId: "owner-1" });
+    const response = await fetch(`${await startServer()}/licenses/license-1/discord/lookup?query=%40Target`);
+
+    expect(response.status).toBe(200);
+    expect(lookupDiscordGuildUserMock).toHaveBeenCalledWith("target");
+    expect(lookupDiscordUserMock).not.toHaveBeenCalled();
+  });
+
+  it("reports an invalid bot token instead of claiming the user does not exist", async () => {
+    getLicenseMock.mockResolvedValue({ id: "license-1", ownerId: "owner-1" });
+    lookupDiscordUserMock.mockRejectedValue(new Error("discord_api_401"));
+
+    const response = await fetch(
+      `${await startServer()}/licenses/license-1/discord/lookup?query=1263091979307454496`,
+    );
+
+    expect(response.status).toBe(503);
+    expect(await response.json()).toEqual({ error: "discord_auth_failed" });
   });
 });
 

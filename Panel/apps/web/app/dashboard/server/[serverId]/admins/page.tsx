@@ -2,7 +2,7 @@
 
 import { Edit, Trash2, UserPlus } from "lucide-react";
 import { useParams } from "next/navigation";
-import { useState } from "react";
+import { useDeferredValue, useState } from "react";
 import { toast } from "sonner";
 
 import { PageHeader } from "@/components/page-header";
@@ -78,15 +78,45 @@ function togglePermission(permissions: Permission[], permission: Permission): Pe
 
 function AddMemberDialog({ licenseId }: { licenseId: string }) {
   const [open, setOpen] = useState(false);
-  const [discordId, setDiscordId] = useState("");
+  const [discordQuery, setDiscordQuery] = useState("");
   const [permissions, setPermissions] = useState<Permission[]>([]);
-  const lookup = useLookupDiscordUser(licenseId, discordId);
+  const deferredDiscordQuery = useDeferredValue(discordQuery);
+  const currentDiscordQuery = discordQuery.trim().replace(/^@/, "");
+  const normalizedDiscordQuery = deferredDiscordQuery.trim().replace(/^@/, "");
+  const lookupQuery = /^\d{15,21}$/.test(normalizedDiscordQuery) || /^[a-z0-9._]{2,32}$/i.test(normalizedDiscordQuery)
+    ? normalizedDiscordQuery
+    : "";
+  const lookup = useLookupDiscordUser(licenseId, lookupQuery);
+  const lookupMatchesInput = currentDiscordQuery.toLowerCase() === lookupQuery.toLowerCase();
+  const lookupUser = lookupMatchesInput ? lookup.data : undefined;
   const addMember = useAddMember(licenseId);
 
   const reset = () => {
-    setDiscordId("");
+    setDiscordQuery("");
     setPermissions([]);
   };
+
+  const lookupErrorMessage = (() => {
+    if (!lookupMatchesInput || !lookup.isError) return null;
+    switch (lookup.error.message) {
+      case "discord_not_configured":
+        return "Discord lookup is not configured yet.";
+      case "discord_auth_failed":
+        return "Discord bot authentication failed. The bot token must be updated.";
+      case "discord_guild_not_configured":
+        return "Username search is not configured yet. You can still use a linked Discord ID.";
+      case "discord_guild_access_denied":
+        return "The Discord bot cannot search members in the configured server.";
+      case "discord_rate_limited":
+        return "Discord is limiting lookups right now. Please try again shortly.";
+      case "invalid_discord_query":
+        return "Enter a valid Discord ID or exact username.";
+      case "discord_user_not_found":
+        return "Discord user not found.";
+      default:
+        return "Discord lookup failed. Please try again.";
+    }
+  })();
 
   return (
     <Dialog
@@ -101,37 +131,31 @@ function AddMemberDialog({ licenseId }: { licenseId: string }) {
       </DialogTrigger>
       <DialogContent>
         <DialogHeader>
-          <DialogTitle>Invite admin by Discord ID</DialogTitle>
-          <DialogDescription>The user&apos;s Discord ID is resolved through the Wails Discord bot.</DialogDescription>
+          <DialogTitle>Invite admin through Discord</DialogTitle>
+          <DialogDescription>Search by Discord ID or exact Discord username.</DialogDescription>
         </DialogHeader>
         <div className="space-y-3">
           <div className="space-y-2">
-            <Label>Discord-ID</Label>
+            <Label>Discord ID or username</Label>
             <Input
-              value={discordId}
-              onChange={(e) => setDiscordId(e.target.value.trim())}
-              placeholder="e.g. 123456789012345678"
-              className="rounded-none font-mono"
+              value={discordQuery}
+              onChange={(e) => setDiscordQuery(e.target.value)}
+              placeholder="123456789012345678 or username"
+              className="rounded-none"
             />
           </div>
 
-          {lookup.isFetching && <p className="text-sm text-muted-foreground">Searching…</p>}
-          {lookup.isError && (
-            <p className="text-sm text-destructive">
-              {lookup.error.message === "discord_not_configured"
-                ? "Discord bot is not configured yet."
-                : "Discord user not found."}
-            </p>
-          )}
-          {lookup.data && (
+          {lookupMatchesInput && lookup.isFetching && <p className="text-sm text-muted-foreground">Searching…</p>}
+          {lookupErrorMessage && <p className="text-sm text-destructive">{lookupErrorMessage}</p>}
+          {lookupUser && (
             <div className="flex items-center gap-3 border p-3">
               <Avatar>
-                {lookup.data.avatar && <AvatarImage src={lookup.data.avatar} alt={lookup.data.displayName} />}
-                <AvatarFallback>{lookup.data.displayName.slice(0, 2).toUpperCase()}</AvatarFallback>
+                {lookupUser.avatar && <AvatarImage src={lookupUser.avatar} alt={lookupUser.displayName} />}
+                <AvatarFallback>{lookupUser.displayName.slice(0, 2).toUpperCase()}</AvatarFallback>
               </Avatar>
               <div>
-                <p className="font-medium">{lookup.data.displayName}</p>
-                <p className="text-xs text-muted-foreground">@{lookup.data.username}</p>
+                <p className="font-medium">{lookupUser.displayName}</p>
+                <p className="text-xs text-muted-foreground">@{lookupUser.username}</p>
               </div>
             </div>
           )}
@@ -147,21 +171,22 @@ function AddMemberDialog({ licenseId }: { licenseId: string }) {
         <DialogFooter>
           <Button
             className="rounded-none"
-            disabled={!lookup.data || addMember.isPending}
-            onClick={() =>
+            disabled={!lookupUser || addMember.isPending}
+            onClick={() => {
+              if (!lookupUser) return;
               addMember.mutate(
-                { discordId: lookup.data!.id, displayName: lookup.data!.displayName, permissions },
+                { discordId: lookupUser.id, displayName: lookupUser.displayName, permissions },
                 {
                   onSuccess: () => {
-                    toast.success(`${lookup.data!.displayName} added`);
+                    toast.success(`${lookupUser.displayName} added`);
                     setOpen(false);
                     reset();
                   },
                   onError: (error) =>
                     toast.error(error.message === "already_member" ? "Already an admin on this server" : "Could not add admin"),
                 }
-              )
-            }
+              );
+            }}
           >
             Add
           </Button>
