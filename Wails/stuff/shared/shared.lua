@@ -527,6 +527,7 @@ if isServer then
     -- signature is single-use: the time window below bounds how long an intercepted one is worth
     -- anything, and this makes replaying it within that window a ban rather than a free trigger.
     local fanoutProtectedEvent
+    local tokenizedDispatchers = {}
     local routingSignatures = {}
     local routingSignatureCleanup = 0
 
@@ -598,7 +599,7 @@ if isServer then
             -- caller went around it. Before the seed lands the plaintext route is still the real
             -- one, so it must stay open - banning during that window would ban every joiner.
             refreshEventSubstitution()
-            if eventTokenizationReady() then
+            if eventTokenizationReady() and tokenizedDispatchers[eventName] ~= nil then
                 reportEventViolation(sender, 'plaintext_route', eventName)
                 return nil
             end
@@ -648,8 +649,6 @@ if isServer then
     -- Registered lazily: a handler added before the seed lands would otherwise keep only its
     -- plaintext route for the rest of the boot, and every trigger against it would then look like
     -- an attack once tokenization goes live.
-    local tokenizedDispatchers = {}
-
     local function ensureTokenizedDispatcher(eventName)
         if tokenizedDispatchers[eventName] ~= nil then return true end
         if not eventTokenizationReady() then return false end
@@ -1230,10 +1229,26 @@ else
         )
     end
 
+    local function bootstrapServerSend(originalTrigger, eventName, bps, latent, ...)
+        refreshEventSubstitution()
+        if not eventTokenizationReady() or isIgnoredEvent(eventName) then
+            if latent then return originalTrigger(eventName, bps, ...) end
+            return originalTrigger(eventName, ...)
+        end
+        local tokenName = convertEvent(eventName)
+        if originalType(tokenName) ~= 'string' then
+            if latent then return originalTrigger(eventName, bps, ...) end
+            return originalTrigger(eventName, ...)
+        end
+        local signature = generateRoutingSignature()
+        if latent then return originalTrigger(tokenName, bps, signature, ...) end
+        return originalTrigger(tokenName, signature, ...)
+    end
+
     if type(originalTriggerServerEvent) == 'function' then
         TriggerServerEvent = function(eventName, ...)
             if wailsRuntimeBootstrapPending() then
-                return originalTriggerServerEvent(eventName, ...)
+                return bootstrapServerSend(originalTriggerServerEvent, eventName, nil, false, ...)
             end
             if not wailsRuntimeExportsReady then return nil end
             if isIgnoredEvent(eventName) then return originalTriggerServerEvent(eventName, ...) end
@@ -1245,7 +1260,7 @@ else
     if type(originalTriggerLatentServerEvent) == 'function' then
         TriggerLatentServerEvent = function(eventName, bps, ...)
             if wailsRuntimeBootstrapPending() then
-                return originalTriggerLatentServerEvent(eventName, bps, ...)
+                return bootstrapServerSend(originalTriggerLatentServerEvent, eventName, bps, true, ...)
             end
             if not wailsRuntimeExportsReady then return nil end
             if isIgnoredEvent(eventName) then return originalTriggerLatentServerEvent(eventName, bps, ...) end

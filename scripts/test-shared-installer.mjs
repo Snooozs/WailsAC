@@ -84,7 +84,7 @@ assert.match(sharedLua, /local function convertEvent/);
 assert.match(sharedLua, /local function generateSubstitution/);
 assert.match(
   sharedLua,
-  /if eventTokenizationReady\(\) then[\s\S]{0,80}?reportEventViolation\(sender, 'plaintext_route', eventName\)/,
+  /if eventTokenizationReady\(\) and tokenizedDispatchers\[eventName\] ~= nil then[\s\S]{0,80}?reportEventViolation\(sender, 'plaintext_route', eventName\)/,
   "an arrival on the plaintext name is only an attack once both sides hold the seed",
 );
 assert.match(sharedLua, /reportEventViolation\(sender, 'signature_missing', eventName\)/);
@@ -1467,6 +1467,67 @@ const luaOppositeLaneCallbackResults = runLuaVector(`
 `, 2);
 assert.deepEqual(luaOppositeLaneCallbackResults, [0, 1],
   "a server-only Lua import must not grant the ox callback bypass to the client VM");
+
+// Regression (2026-08-29, live false ban): a client still inside the Wails bootstrap window sent
+// hardcap:playerActivated on its plaintext name while the server had long since armed the honeypot,
+// and the joining player was banned on sight. WaveShield has no such window - their client
+// tokenizes on the shared gate alone, so both sides flip together. Tokenizing during bootstrap
+// costs nothing: it renames the event, it does not hold the traffic that this branch exists for.
+// Regression (2026-08-29, live false ban): a client still inside the Wails bootstrap window sent
+// hardcap:playerActivated on its plaintext name while the server had already armed the honeypot,
+// and the joining player was banned on sight. WaveShield has no such window - their client
+// tokenizes on the shared gate alone, so both sides flip together. Tokenizing during bootstrap
+// costs nothing: it renames the event, it does not hold the traffic this branch exists for.
+const bootstrapVectorHarness = `
+  local sent, sentArgs = {}, {}
+  function IsDuplicityVersion() return false end
+  function GetCurrentResourceName() return 'managed_resource' end
+  function GetInvokingResource() return nil end
+  function GetGameTimer() return 5000 end
+  function GetNetworkTime() return 5000 end
+  function AddEventHandler() return { name = 'x', key = 1 } end
+  function RegisterNetEvent() return true end
+  function TriggerEvent() return true end
+  function TriggerServerEvent(eventName, ...)
+    sent[#sent + 1] = eventName
+    sentArgs[#sentArgs + 1] = select('#', ...)
+  end
+  function TriggerLatentServerEvent(eventName) sent[#sent + 1] = eventName end
+  exports = { Wails = {} }
+  function exports.Wails:ObserveInstalledAction() return true end
+`;
+
+const luaBootstrapNoSeed = runLuaVector(`
+  GlobalState = {}
+  ${bootstrapVectorHarness}
+  ${sharedLua}
+  TriggerServerEvent('hardcap:playerActivated')
+  return #sent, tostring(sent[1]), tostring(sentArgs[1])
+`, 3);
+assert.deepEqual(
+  luaBootstrapNoSeed,
+  [1, "hardcap:playerActivated", 0],
+  "with no seed the plaintext name is still the real route and must carry no signature",
+);
+
+const luaBootstrapSeeded = runLuaVector(`
+  GlobalState = { wailsEventSubstitutionSeed = string.rep('ab', 32) }
+  ${bootstrapVectorHarness}
+  ${sharedLua}
+  TriggerServerEvent('hardcap:playerActivated')
+  return #sent, tostring(sent[1]), tostring(sentArgs[1])
+`, 3);
+assert.equal(luaBootstrapSeeded[0], 1, "the bootstrap send must still go out");
+assert.notEqual(
+  luaBootstrapSeeded[1],
+  "hardcap:playerActivated",
+  "a bootstrap send must not reach the server on the plaintext name the honeypot watches",
+);
+assert.equal(
+  luaBootstrapSeeded[2],
+  1,
+  "the bootstrap send must carry its routing signature like every other tokenized trigger",
+);
 
 const luaCfxDoubleAtSourceResults = runLuaVector(`
   local sent, intents = {}, {}
