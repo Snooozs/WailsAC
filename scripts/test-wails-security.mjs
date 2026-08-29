@@ -4114,8 +4114,10 @@ assert.match(nui, /1080p30fps \(boosted, viewer watching\)/);
 assert.match(nui, /720p40fps \(no-viewer evidence baseline\)/);
 assert.match(nui, /const EVIDENCE_CAPTURE_WIDTH = 1280/);
 assert.match(nui, /const EVIDENCE_CAPTURE_HEIGHT = 720/);
-assert.match(nui, /const EVIDENCE_CAPTURE_FPS = 40/);
-assert.match(nui, /const EVIDENCE_VIDEO_BITS_PER_SECOND = 2_000_000/);
+// Halved after measuring the upload as bandwidth-bound near 90KB/s: at that rate the clip size is
+// the only thing standing between a detection and the player leaving the server.
+assert.match(nui, /const EVIDENCE_CAPTURE_FPS = 30/);
+assert.match(nui, /const EVIDENCE_VIDEO_BITS_PER_SECOND = 1_000_000/);
 assert.match(server, /maxEvidenceCaptureAttempts = 1/);
 assert.match(server, /maxEvidenceCaptureChunks = 256/);
 assert.match(server, /maxEvidenceCaptureBase64Bytes = 5600000/);

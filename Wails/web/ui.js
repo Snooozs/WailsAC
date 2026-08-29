@@ -1004,10 +1004,18 @@
   // Evidence has its own 720p track so a spectator quality transition cannot change a ban clip in
   // progress. The bitrate remains bounded, while the four-MiB hard ceiling accommodates FiveM
   // CEF's known tendency to overshoot MediaRecorder's bitrate hint in high-motion scenes.
+  // Measured 2026-08-29 across two chunk sizes: 16KiB gave 188ms/chunk, 32KiB gave 335ms/chunk,
+  // and throughput barely moved (85 -> 93 KB/s). The upload is bandwidth-bound around 90KB/s, not
+  // round-trip-bound, so no further chunking or ACK-window change buys anything - only fewer bytes
+  // do. A 5s clip at 2Mbps is ~1.2MiB, which is ~13s of upload the player spends still connected.
+  //
+  // Halving the bitrate halves that directly. 720p is kept: at this bitrate the resolution is not
+  // what costs, and a legible clip is the entire point of recording one. 30fps over 40 gives the
+  // encoder more bits per frame at the lower ceiling.
   const EVIDENCE_CAPTURE_WIDTH = 1280;
   const EVIDENCE_CAPTURE_HEIGHT = 720;
-  const EVIDENCE_CAPTURE_FPS = 40;
-  const EVIDENCE_VIDEO_BITS_PER_SECOND = 2_000_000;
+  const EVIDENCE_CAPTURE_FPS = 30;
+  const EVIDENCE_VIDEO_BITS_PER_SECOND = 1_000_000;
   // Must stay small even after base64 inflates it (~4/3x) plus the JSON envelope + session token
   // riding along in the same TriggerServerEvent call (see client.lua's evidence_upload relay) -
   // the previous 18KB raw (~24.5KB base64) was already over FXServer's reliable-network-event
