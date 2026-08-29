@@ -234,6 +234,54 @@ function closeForOwnershipLoss(
  *  incumbent instead of waiting for the next scheduled liveness tick. */
 const probeIncumbentSocket = createIncumbentProbe((licenseId) => fivemSockets.get(licenseId));
 
+/** A terminated incumbent releases its lease from its own close handler, which is asynchronous.
+ *  Poll briefly rather than guessing a single delay. */
+const OWNERSHIP_RECLAIM_TIMEOUT_MS = 1_500;
+const OWNERSHIP_RECLAIM_POLL_MS = 100;
+
+/**
+ * Acquires the socket lease, reclaiming it in place from a dead previous boot.
+ *
+ * The refusal and the recovery belong in one request. Rejecting first and letting the resource come
+ * back later means a full `/auth` per attempt - each one redeeming and discarding a single-use
+ * session token - across the whole time the corpse survives. Since the session token for THIS
+ * attempt has already been redeemed by the time we get here, sending the caller away is also the
+ * most expensive possible answer. Returns null only when the incumbent proved it is alive, which is
+ * the genuine concurrent-boot case the lease exists to refuse.
+ */
+async function acquireSocketOwnershipReclaiming(
+  licenseId: string,
+  bootId: string
+): Promise<SocketOwnership | null> {
+  const attempt = async (): Promise<SocketOwnership | null> => {
+    try {
+      return await acquireSocketOwnership(redis, licenseId, bootId);
+    } catch (error) {
+      if (error instanceof Error && error.message === "concurrent_boot_active") return null;
+      throw error;
+    }
+  };
+
+  const first = await attempt();
+  if (first) return first;
+  if (!(await probeIncumbentSocket(licenseId))) return null;
+
+  const deadline = Date.now() + OWNERSHIP_RECLAIM_TIMEOUT_MS;
+  for (;;) {
+    const reclaimed = await attempt();
+    if (reclaimed) {
+      console.warn(
+        `[ingress-auth] reclaimed socket lease for license ${licenseId} from a dead previous boot`
+      );
+      return reclaimed;
+    }
+    if (Date.now() >= deadline) return null;
+    await new Promise((resolve) => {
+      setTimeout(resolve, OWNERSHIP_RECLAIM_POLL_MS).unref?.();
+    });
+  }
+}
+
 async function verifySocketOwnership(
   state: SocketPolicyState
 ): Promise<boolean> {
@@ -756,27 +804,26 @@ export function attachIngressWebSocket(server: Server) {
     // That is deliberate, but it is a routine, self-healing condition on restart - not a fault -
     // so it gets its own answer (409 + Retry-After) instead of falling through to the generic
     // catch below, which used to destroy the socket silently and surface as a 502.
-    let ownership: SocketOwnership;
-    try {
-      ownership = await acquireSocketOwnership(
-        redis,
-        license.id,
-        authenticatedSession.bootId
+    const ownership = await acquireSocketOwnershipReclaiming(
+      license.id,
+      authenticatedSession.bootId
+    );
+    if (!ownership) {
+      console.warn(
+        `[ingress-auth] refused upgrade for license ${license.id}: previous resource boot still holds the socket lease`
       );
-    } catch (error) {
-      if (error instanceof Error && error.message === "concurrent_boot_active") {
-        console.warn(
-          `[ingress-auth] refused upgrade for license ${license.id}: previous resource boot still holds the socket lease`
-        );
-        probeIncumbentSocket(license.id);
-        rejectIngressUpgrade(
-          socket,
-          "concurrent_boot_active",
-          Math.ceil(SOCKET_OWNERSHIP_LEASE_TTL_MS / 1000)
-        );
-        return;
-      }
-      throw error;
+      rejectIngressUpgrade(
+        socket,
+        "concurrent_boot_active",
+        Math.ceil(SOCKET_OWNERSHIP_LEASE_TTL_MS / 1000)
+      );
+      return;
+    }
+    // The reclaim above can wait a few seconds. If the caller gave up in the meantime there is
+    // nothing left to upgrade, and the lease we just took must not be stranded.
+    if (socket.destroyed) {
+      await releaseSocketOwnership(redis, ownership).catch(() => false);
+      return;
     }
     let ownershipTransferred = false;
     const ownershipTransferGuard = createOwnershipTransferGuard(

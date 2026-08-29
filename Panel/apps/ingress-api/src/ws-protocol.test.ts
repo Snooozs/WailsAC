@@ -395,62 +395,86 @@ describe("createIncumbentProbe", () => {
     vi.useRealTimers();
   });
 
-  it("terminates an incumbent that does not answer the probe", () => {
+  it("terminates a silent incumbent and clears the retry for the same request", async () => {
     const socket = fakeSocket();
     const probe = createIncumbentProbe(() => socket as never, 2_000);
 
-    probe("license-a");
+    const result = probe("license-a");
     expect(socket.pings).toBe(1);
     expect(socket.terminated).toBe(false);
 
-    vi.advanceTimersByTime(2_000);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(await result).toBe(true);
     expect(socket.terminated).toBe(true);
   });
 
-  it("keeps a live incumbent, so a genuine second boot is still refused", () => {
+  it("keeps a live incumbent, so a genuine second boot is still refused", async () => {
     const socket = fakeSocket();
     const probe = createIncumbentProbe(() => socket as never, 2_000);
 
-    probe("license-a");
+    const result = probe("license-a");
     socket.pong();
-    vi.advanceTimersByTime(2_000);
 
+    expect(await result).toBe(false);
+    await vi.advanceTimersByTimeAsync(2_000);
     expect(socket.terminated).toBe(false);
   });
 
-  it("does not stack deadlines when a reconnect loop keeps retrying", () => {
+  it("joins a probe already running for the same license", async () => {
     const socket = fakeSocket();
     const probe = createIncumbentProbe(() => socket as never, 2_000);
 
-    probe("license-a");
-    probe("license-a");
-    probe("license-a");
+    const first = probe("license-a");
+    const second = probe("license-a");
 
+    expect(second).toBe(first);
     expect(socket.pings).toBe(1);
+
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(await first).toBe(true);
   });
 
-  it("leaves a socket that was superseded while the probe was in flight", () => {
+  it("leaves a socket that was superseded while the probe was in flight", async () => {
     const incumbent = fakeSocket();
     const replacement = fakeSocket();
     let current: FakeSocket = incumbent;
     const probe = createIncumbentProbe(() => current as never, 2_000);
 
-    probe("license-a");
+    const result = probe("license-a");
     current = replacement;
-    vi.advanceTimersByTime(2_000);
+    await vi.advanceTimersByTimeAsync(2_000);
 
+    expect(await result).toBe(true);
     expect(incumbent.terminated).toBe(false);
     expect(replacement.terminated).toBe(false);
   });
 
-  it("ignores a socket that is not open", () => {
+  it("reports nothing to reclaim when the incumbent is not held by this instance", async () => {
+    const probe = createIncumbentProbe(() => undefined, 2_000);
+    expect(await probe("license-a")).toBe(false);
+  });
+
+  it("reports nothing to reclaim for a socket that is not open", async () => {
     const socket = fakeSocket(3);
     const probe = createIncumbentProbe(() => socket as never, 2_000);
 
-    probe("license-a");
-    vi.advanceTimersByTime(2_000);
-
+    expect(await probe("license-a")).toBe(false);
     expect(socket.pings).toBe(0);
     expect(socket.terminated).toBe(false);
+  });
+
+  it("allows a later probe once the previous one settled", async () => {
+    const socket = fakeSocket();
+    const probe = createIncumbentProbe(() => socket as never, 2_000);
+
+    const first = probe("license-a");
+    socket.pong();
+    expect(await first).toBe(false);
+
+    const second = probe("license-a");
+    expect(second).not.toBe(first);
+    expect(socket.pings).toBe(2);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(await second).toBe(true);
   });
 });

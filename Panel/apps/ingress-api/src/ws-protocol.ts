@@ -352,24 +352,25 @@ type ProbeableSocket = Pick<
 >;
 
 /**
- * Challenges the incumbent socket of a license whose next boot was just refused.
+ * Challenges the incumbent socket of a license whose next boot was just refused, and reports
+ * whether the lease is now worth re-acquiring.
  *
  * `acquireSocketOwnership` is oldest-wins on purpose, but the overwhelmingly common cause of a
  * refusal is the one case that guard was never meant to cover: the same machine restarted and the
  * previous boot's socket is a corpse no FIN ever arrived for. `attachWebSocketLiveness` finds that
  * on its own, but only after up to INGRESS_LIVENESS_PING_INTERVAL_MS *
- * INGRESS_LIVENESS_MISSED_PING_LIMIT - which is exactly why every restart cost the operator
- * ~15-30s of `previous_session_active` before the resource got back in.
+ * INGRESS_LIVENESS_MISSED_PING_LIMIT - which is why every restart cost the operator ~15-30s of
+ * `previous_session_active`, spread over a handful of full /auth + upgrade attempts that each
+ * burned a single-use session token for nothing.
  *
  * A freshly authenticated boot for the same license, arriving from the same pinned IP, is the
- * earliest evidence available that the incumbent may be gone. Spend it: ping now and terminate on
- * silence rather than waiting for the next scheduled tick. This never decides the takeover itself -
- * it only removes a peer that fails to answer, and that socket's own close handler releases the
- * lease. A live incumbent answers inside the deadline and keeps its lease, so a genuine second
- * concurrent boot on one license is still refused exactly as before.
+ * earliest evidence available that the incumbent may be gone. Spend it inside the refused upgrade:
+ * ping now, and on silence terminate the corpse so the caller can retry the acquisition in the
+ * same request rather than sending the resource away to reconnect later.
  *
- * Reaches only an incumbent held by the instance that owns `lookup`; a socket parked on another
- * instance still falls back to that instance's liveness timer.
+ * Resolves false - keep refusing - when the incumbent answers, which is exactly the genuine
+ * second-concurrent-boot case this guard exists for, and when the incumbent is not held by this
+ * instance at all (that socket still falls back to its own instance's liveness timer).
  */
 export function createIncumbentProbe(
   lookup: (licenseId: string) => ProbeableSocket | undefined,
@@ -379,42 +380,54 @@ export function createIncumbentProbe(
       `[ingress-auth] terminating unresponsive incumbent socket for license ${licenseId} (refused boot probe)`
     );
   }
-): (licenseId: string) => void {
-  const inFlight = new Set<string>();
+): (licenseId: string) => Promise<boolean> {
+  // One probe per license at a time: a reconnect loop retrying every few seconds must join the
+  // running probe instead of stacking deadlines against the same socket.
+  const inFlight = new Map<string, Promise<boolean>>();
+
   return (licenseId: string) => {
+    const running = inFlight.get(licenseId);
+    if (running) return running;
+
     const incumbent = lookup(licenseId);
-    if (!incumbent || incumbent.readyState !== WebSocket.OPEN) return;
-    // One probe per license at a time: a reconnect loop retries every few seconds and must not
-    // stack deadlines against the same socket.
-    if (inFlight.has(licenseId)) return;
-    inFlight.add(licenseId);
-
-    let answered = false;
-    const onPong = () => {
-      answered = true;
-    };
-    incumbent.once("pong", onPong);
-
-    try {
-      incumbent.ping();
-    } catch {
-      // A ping that cannot even be written is already a dead peer; the deadline below reaps it.
+    if (!incumbent || incumbent.readyState !== WebSocket.OPEN) {
+      return Promise.resolve(false);
     }
 
-    const deadline = setTimeout(() => {
-      inFlight.delete(licenseId);
-      incumbent.off("pong", onPong);
-      if (answered) return;
-      // Superseded or closed while we waited - whoever replaced it owns the cleanup.
-      if (lookup(licenseId) !== incumbent) return;
-      onTerminate(licenseId);
+    const probe = new Promise<boolean>((resolve) => {
+      let settled = false;
+      const finish = (reclaimed: boolean) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(deadline);
+        incumbent.off("pong", onPong);
+        inFlight.delete(licenseId);
+        resolve(reclaimed);
+      };
+      const onPong = () => finish(false);
+      incumbent.once("pong", onPong);
+
+      const deadline = setTimeout(() => {
+        // Superseded or closed while we waited - the lease is on its way out either way.
+        if (lookup(licenseId) !== incumbent) return finish(true);
+        onTerminate(licenseId);
+        try {
+          incumbent.terminate();
+        } catch {
+          // Already gone; the close handler still releases the lease.
+        }
+        finish(true);
+      }, timeoutMs);
+
       try {
-        incumbent.terminate();
+        incumbent.ping();
       } catch {
-        // Already gone; the close handler still releases the lease.
+        // A ping that cannot even be written is already a dead peer; the deadline reaps it.
       }
-    }, timeoutMs);
-    deadline.unref?.();
+    });
+
+    inFlight.set(licenseId, probe);
+    return probe;
   };
 }
 
