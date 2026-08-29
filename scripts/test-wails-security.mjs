@@ -3881,6 +3881,7 @@ for (const eventName of [
   "wails:transport:v2:message",
   "wails:push:webrtc:start_stream_request",
   "wails:push:player:ban",
+  "wails:push:player:kick",
   "wails:push:player:watchNatives",
   "wails:push:console:execute",
 ]) {

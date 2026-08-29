@@ -96,6 +96,7 @@ const ALLOWED_DOWNSTREAM_PUSH_TYPES = new Set([
     'webrtc:ice_candidate_remote',
     'webrtc:stop_stream',
     'player:ban',
+    'player:kick',
     'player:watchNatives',
     'console:execute',
 ]);

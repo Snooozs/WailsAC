@@ -48,6 +48,27 @@ describe("downstream delivery protocol", () => {
     });
   });
 
+  it("accepts a connection-bound live-player kick only through strict delivery", () => {
+    const event = {
+      type: "player:kick",
+      serverId: 42,
+      playerLicense: "license:player",
+      connectionEpoch: 7,
+      resourceBootId: "b".repeat(64),
+    };
+
+    expect(decodeDownstreamMessage(wrapped(event))).toEqual({
+      event,
+      forwardMessage: JSON.stringify(event),
+      delivery: {
+        id: DELIVERY_ID,
+        ackChannel: ACK_CHANNEL,
+      },
+      target: TARGET,
+    });
+    expect(decodeDownstreamMessage(JSON.stringify(event))).toBeNull();
+  });
+
   it("keeps configuration updates on the unacknowledged wake-up path", () => {
     expect(decodeDownstreamMessage(JSON.stringify({
       type: "configuration:update",

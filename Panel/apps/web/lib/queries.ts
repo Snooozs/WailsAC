@@ -146,6 +146,21 @@ export function useBanLivePlayer(licenseId: string) {
   });
 }
 
+export function useKickLivePlayer(licenseId: string) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (input: {
+      serverId: number;
+      playerLicense: string;
+      connectionEpoch: number;
+      resourceBootId: string;
+    }) => api.kickLivePlayer({ licenseId, ...input }),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["live-players", licenseId] });
+    },
+  });
+}
+
 // Wails-staff-only diagnostic toggle (native value watcher) — see api.toggleNativeWatch. No
 // success toast: the UI reacts by visibly starting/stopping the live feed, a toast would be
 // redundant. Errors do need one since the toggle button gives no other feedback on failure.

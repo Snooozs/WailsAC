@@ -13380,6 +13380,22 @@ AddEventHandler('wails:push:player:ban', function(capability, payloadJson)
     reportAndBanPlayer(serverId, 'Manuell', reason, true)
 end)
 
+-- Panel-initiated kick uses the same connection-bound target identity as a live ban but never
+-- enters the ban pipeline or identifier cache. The player may reconnect immediately.
+AddEventHandler('wails:push:player:kick', function(capability, payloadJson)
+    if not guardInternalEvent(capability, 'wails:push:player:kick') then return end
+    local data = decodeJsonTable(payloadJson)
+    if not data then return end
+
+    local serverId, targetError = WailsSessionSecurityPrivate.resolveBoundPlayerTarget(data, 'serverId')
+    if not serverId then
+        logDev('player:kick rejected stale target: ' .. tostring(targetError))
+        return
+    end
+
+    DropPlayer(serverId, '[WailsAC]\nYou were kicked by a server administrator.')
+end)
+
 -- ===========================================================================
 -- Native value watcher — Panel-triggered, admin/dev-only diagnostic tool.
 --

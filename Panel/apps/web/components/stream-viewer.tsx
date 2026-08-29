@@ -4,6 +4,7 @@ import { useEffect, useRef, useState } from "react";
 import { VideoOff } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent } from "@/components/ui/card";
+import { StreamPlayerActions } from "@/components/stream-player-actions";
 import { useStreamViewer } from "@/lib/webrtc/use-stream-viewer";
 
 const STREAM_METRIC_REFRESH_MS = 3_000;
@@ -102,10 +103,20 @@ export function StreamViewer({
           <span aria-hidden="true" className="h-3 w-px bg-white/15" />
           <span className="text-orange-400">Ping {displayedPing} ms</span>
         </div>
+        <StreamPlayerActions
+          licenseId={licenseId}
+          player={{
+            id: playerId,
+            license: playerLicense,
+            connectionEpoch,
+            resourceBootId,
+            name: playerName,
+          }}
+        />
         <Badge
           variant="outline"
           className={
-            "absolute right-2 top-2 rounded-none " +
+            "absolute bottom-2 right-2 rounded-none " +
             (status === "connected" ? "border-primary/50 text-primary" : "border-muted-foreground/30 text-muted-foreground")
           }
         >

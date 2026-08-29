@@ -243,6 +243,25 @@ export async function banLivePlayer(input: {
   });
 }
 
+// Kicks only the selected live connection. The full identity prevents an old Multistream card
+// from targeting a different player after FiveM reuses the same numeric server id.
+export async function kickLivePlayer(input: {
+  licenseId: string;
+  serverId: number;
+  playerLicense: string;
+  connectionEpoch: number;
+  resourceBootId: string;
+}): Promise<void> {
+  await request(`/licenses/${input.licenseId}/live-players/${input.serverId}/kick`, {
+    method: "POST",
+    body: JSON.stringify({
+      playerLicense: input.playerLicense,
+      connectionEpoch: input.connectionEpoch,
+      resourceBootId: input.resourceBootId,
+    }),
+  });
+}
+
 // Wails-staff-only diagnostic toggle (native value watcher, see Wails/CLAUDE.md) — works on ANY
 // license, not just ones the caller owns (backed by apps/server's requireAdmin chain, not the
 // per-license ownership check other /licenses/:id routes use). Live changes arrive over the

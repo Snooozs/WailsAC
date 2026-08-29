@@ -13,6 +13,7 @@ const ALLOWED_DOWNSTREAM_TYPES = new Set([
   "webrtc:ice_candidate_remote",
   "webrtc:stop_stream",
   "player:ban",
+  "player:kick",
   "player:watchNatives",
   "console:execute",
 ]);
@@ -26,6 +27,7 @@ const ACKNOWLEDGEABLE_DOWNSTREAM_TYPES = new Set([
   "webrtc:ice_candidate_remote",
   "webrtc:stop_stream",
   "player:ban",
+  "player:kick",
   "player:watchNatives",
   "console:execute",
 ]);

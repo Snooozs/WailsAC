@@ -1,0 +1,73 @@
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+const { banMutate, kickMutate } = vi.hoisted(() => ({
+  banMutate: vi.fn(),
+  kickMutate: vi.fn(),
+}));
+
+vi.mock("@/lib/queries", () => ({
+  useBanLivePlayer: () => ({ mutate: banMutate, isPending: false }),
+  useKickLivePlayer: () => ({ mutate: kickMutate, isPending: false }),
+}));
+
+import { StreamPlayerActions } from "./stream-player-actions";
+
+const player = {
+  id: 42,
+  license: "license:player",
+  connectionEpoch: 7,
+  resourceBootId: "b".repeat(64),
+  name: "Test Player",
+};
+
+describe("StreamPlayerActions", () => {
+  afterEach(() => {
+    cleanup();
+    vi.clearAllMocks();
+  });
+
+  it("renders ban first and kick second with the requested shield and door actions", () => {
+    render(<StreamPlayerActions licenseId="license-1" player={player} />);
+
+    const buttons = screen.getAllByRole("button");
+    expect(buttons[0]).toHaveAccessibleName("Ban Test Player");
+    expect(buttons[1]).toHaveAccessibleName("Kick Test Player");
+  });
+
+  it("submits a reasoned ban bound to the viewed connection", () => {
+    render(<StreamPlayerActions licenseId="license-1" player={player} />);
+
+    fireEvent.click(screen.getByRole("button", { name: "Ban Test Player" }));
+    fireEvent.change(screen.getByLabelText("Reason"), { target: { value: "manual review" } });
+    fireEvent.click(screen.getByRole("button", { name: "Ban player" }));
+
+    expect(banMutate).toHaveBeenCalledWith(
+      {
+        serverId: 42,
+        playerLicense: "license:player",
+        connectionEpoch: 7,
+        resourceBootId: "b".repeat(64),
+        reason: "manual review",
+      },
+      expect.objectContaining({ onSuccess: expect.any(Function), onError: expect.any(Function) })
+    );
+  });
+
+  it("confirms a kick bound to the viewed connection", () => {
+    render(<StreamPlayerActions licenseId="license-1" player={player} />);
+
+    fireEvent.click(screen.getByRole("button", { name: "Kick Test Player" }));
+    fireEvent.click(screen.getByRole("button", { name: "Kick player" }));
+
+    expect(kickMutate).toHaveBeenCalledWith(
+      {
+        serverId: 42,
+        playerLicense: "license:player",
+        connectionEpoch: 7,
+        resourceBootId: "b".repeat(64),
+      },
+      expect.objectContaining({ onSuccess: expect.any(Function), onError: expect.any(Function) })
+    );
+  });
+});

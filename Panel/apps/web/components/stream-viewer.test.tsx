@@ -7,6 +7,9 @@ import { StreamViewer } from "./stream-viewer";
 vi.mock("@/lib/webrtc/use-stream-viewer", () => ({
   useStreamViewer: vi.fn(),
 }));
+vi.mock("@/components/stream-player-actions", () => ({
+  StreamPlayerActions: () => <div data-testid="stream-player-actions" />,
+}));
 
 const viewerProps = {
   licenseId: "license-1",

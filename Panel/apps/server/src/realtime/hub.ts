@@ -65,6 +65,7 @@ const REQUIRED_DOWNSTREAM_TYPES = new Set([
   "webrtc:ice_candidate_remote",
   "webrtc:stop_stream",
   "player:ban",
+  "player:kick",
   "player:watchNatives",
   "console:execute",
 ]);

@@ -192,6 +192,60 @@ describe("live player and stream permissions", () => {
     });
   });
 
+  it("binds a live kick to the exact current connection without creating a ban", async () => {
+    getLicenseForPermissionMock.mockResolvedValue({ id: "license-1" });
+    const baseUrl = await startServer();
+    const response = await fetch(
+      `${baseUrl}/licenses/license-1/live-players/42/kick`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          playerLicense: "license:player",
+          connectionEpoch: 7,
+          resourceBootId: RESOURCE_BOOT_ID,
+        }),
+      }
+    );
+
+    expect(response.status).toBe(200);
+    expect(getLicenseForPermissionMock).toHaveBeenCalledWith(
+      "license-1",
+      expect.objectContaining({ id: "member-1" }),
+      "MANAGE_BANS"
+    );
+    expect(publishDownstreamEventRequiredMock).toHaveBeenCalledWith("license-1", {
+      type: "player:kick",
+      serverId: 42,
+      playerLicense: "license:player",
+      connectionEpoch: 7,
+      resourceBootId: RESOURCE_BOOT_ID,
+    });
+  });
+
+  it("returns 503 instead of reporting a kick when no ingress socket accepts it", async () => {
+    getLicenseForPermissionMock.mockResolvedValue({ id: "license-1" });
+    publishDownstreamEventRequiredMock.mockRejectedValueOnce(
+      new Error("no_downstream_subscriber:license-1")
+    );
+    const baseUrl = await startServer();
+    const response = await fetch(
+      `${baseUrl}/licenses/license-1/live-players/42/kick`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          playerLicense: "license:player",
+          connectionEpoch: 7,
+          resourceBootId: RESOURCE_BOOT_ID,
+        }),
+      }
+    );
+
+    expect(response.status).toBe(503);
+    await expect(response.json()).resolves.toEqual({ error: "downstream_unavailable" });
+  });
+
   it("returns 503 instead of a phantom live-ban success when no ingress subscriber accepts it", async () => {
     getLicenseForPermissionMock.mockResolvedValue({ id: "license-1" });
     publishDownstreamEventRequiredMock.mockRejectedValueOnce(
