@@ -1588,10 +1588,12 @@ end
 -- possible - GetGameTimer is a per-frame cached value, so a body that never yields always measures
 -- exactly zero, and os.clock is not reachable in FiveM's client Lua - so this reports WHEN each
 -- thread runs and lets the resmon spike be matched against the names scrolling past instead.
-Trusted.threadPrint = function(name)
-    if Trusted.type(Trusted.print) ~= 'function' then return end
-    Trusted.pcall(Trusted.print, '^5[Wails-THREAD]^7 ' .. Trusted.tostring(name))
-end
+-- DISABLED 2026-08-30 (kept, not deleted): the per-iteration console spam has served its purpose.
+-- Re-enable by uncommenting this definition and the call sites, each marked DEBUG-THREADPRINT.
+-- Trusted.threadPrint = function(name)
+--     if Trusted.type(Trusted.print) ~= 'function' then return end
+--     Trusted.pcall(Trusted.print, '^5[Wails-THREAD]^7 ' .. Trusted.tostring(name))
+-- end
 
 -- DEBUG-PROFILERSCOPE (temporary, strip before release, pairs with DEBUG-THREADPRINT): names a
 -- region for FiveM's own profiler (`profiler record N` / `profiler view`). Needed because the whole
@@ -2153,7 +2155,7 @@ local waitForGameplayDetection, commitGameplayDetection = (LPH_JIT_MAX(function(
                 return Trusted.error('waitForGameplayDetection requires a duration', 2)
             end
             Trusted.Citizen.Wait(duration)
-            Trusted.threadPrint(workerName) -- DEBUG-THREADPRINT
+            -- Trusted.threadPrint(workerName) -- DEBUG-THREADPRINT
             -- DEBUG-PROFILERSCOPE. Skipped for a resume: resourceLiveness re-enters this fence
             -- mid-scan and commits only once, so opening a second scope there would never be
             -- balanced. The resumed work stays inside the scope its first pass opened.
@@ -3263,7 +3265,7 @@ local chunkEnvironmentGuard = LPH_NO_VIRTUALIZE(function()
     while true do
         Trusted.profilerScopeEnd() -- DEBUG-PROFILERSCOPE
         Trusted.Citizen.Wait(250)
-        Trusted.threadPrint('chunkEnvironmentGuard') -- DEBUG-THREADPRINT
+        -- Trusted.threadPrint('chunkEnvironmentGuard') -- DEBUG-THREADPRINT
         Trusted.profilerScopeBegin('chunkEnvironmentGuard') -- DEBUG-PROFILERSCOPE
         hookCheckTicks = hookCheckTicks + 1
         local guardPass = true
@@ -3451,7 +3453,7 @@ threadRuntime.create(LPH_JIT_MAX(function()
     while true do
         Trusted.profilerScopeEnd() -- DEBUG-PROFILERSCOPE
         Trusted.Citizen.Wait(NATIVE_SLOT_GUARD_INTERVAL_MS)
-        Trusted.threadPrint('globalIntegrityWatchdog') -- DEBUG-THREADPRINT
+        -- Trusted.threadPrint('globalIntegrityWatchdog') -- DEBUG-THREADPRINT
         Trusted.profilerScopeBegin('globalIntegrityWatchdog') -- DEBUG-PROFILERSCOPE
         local watchdogContextOk = false
         local integrityOk, integrityError = Trusted.pcall(function()
@@ -4961,7 +4963,7 @@ local function initNativeExecValidation()
         while true do
             Trusted.profilerScopeEnd() -- DEBUG-PROFILERSCOPE
             Trusted.Citizen.Wait(sweepInterval)
-            Trusted.threadPrint('nativeExecWatchdog') -- DEBUG-THREADPRINT
+            -- Trusted.threadPrint('nativeExecWatchdog') -- DEBUG-THREADPRINT
             Trusted.profilerScopeBegin('nativeExecWatchdog') -- DEBUG-PROFILERSCOPE
             local executionContextOk = clearCurrentDebugHook('native-exec-watchdog')
                 and verifySecurityCoroutineContext('native-exec-watchdog')
@@ -6857,7 +6859,7 @@ then
         local mismatchStreaks = {}
         local REQUIRED_CONSECUTIVE_MISMATCHES = 3
         while true do
-            Trusted.threadPrint('nativeCrossCheck') -- DEBUG-THREADPRINT
+            -- Trusted.threadPrint('nativeCrossCheck') -- DEBUG-THREADPRINT
             Trusted.profilerScopeBegin('nativeCrossCheck') -- DEBUG-PROFILERSCOPE
             local executionContextOk = clearCurrentDebugHook('native-cross-check')
                 and verifySecurityCoroutineContext('native-cross-check')
@@ -7733,7 +7735,7 @@ local function ensureHeartbeatThreadStarted()
     heartbeatThreadStarted = true
     threadRuntime.create(function()
         while true do
-            Trusted.threadPrint('heartbeat') -- DEBUG-THREADPRINT
+            -- Trusted.threadPrint('heartbeat') -- DEBUG-THREADPRINT
             Trusted.profilerScopeBegin('heartbeat') -- DEBUG-PROFILERSCOPE
             local profileStartedAt = nativeWatchExpectedEnabled and readClientTimer() or 0
             local heartbeatContextOk = clearCurrentDebugHook('heartbeat')
@@ -8773,7 +8775,7 @@ end)
 threadRuntime.create(function()
     while true do
         Trusted.Citizen.Wait(2000)
-        Trusted.threadPrint('liveState') -- DEBUG-THREADPRINT
+        -- Trusted.threadPrint('liveState') -- DEBUG-THREADPRINT
         if sessionToken then
             -- This snapshot is display-only. Keep it away from the heartbeat's current and next
             -- work window so two periodic jobs do not land in one resmon frame.
@@ -9699,7 +9701,7 @@ threadRuntime.create(function()
         -- server's 6000ms HEARTBEAT_NATIVE_WATCH_PULSE_TIMEOUT_MS.
         Trusted.profilerScopeEnd() -- DEBUG-PROFILERSCOPE
         Trusted.Citizen.Wait(nativeWatchRunning and NATIVE_WATCH_INTERVAL_MS or 1000)
-        Trusted.threadPrint('nativeWatch') -- DEBUG-THREADPRINT
+        -- Trusted.threadPrint('nativeWatch') -- DEBUG-THREADPRINT
         Trusted.profilerScopeBegin('nativeWatch') -- DEBUG-PROFILERSCOPE
         if nativeWatchRunning then
             local profileStartedAt = readClientTimer()
