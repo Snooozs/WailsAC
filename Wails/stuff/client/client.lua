@@ -2127,6 +2127,26 @@ local waitForGameplayDetection, commitGameplayDetection = (LPH_JIT_MAX(function(
         return function() return nameValue, threadValue, callerValue, generationValue end
     end
 
+    -- Every crossing built three strings from the worker name: the fence's own witness label and,
+    -- while the temporary profiler instrumentation is in place, one scope name per half. There are
+    -- about a dozen distinct worker names for the life of the client, so they are built once each.
+    -- The profiler ones matter more than they look: they were concatenated on every crossing even
+    -- when nothing was recording, which put the measurement's own cost inside the thing it measures.
+    local gameplayCycleLabels = {}
+    local function gameplayCycleLabel(workerName, prefix)
+        local byPrefix = gameplayCycleLabels[prefix]
+        if byPrefix == nil then
+            byPrefix = {}
+            gameplayCycleLabels[prefix] = byPrefix
+        end
+        local label = byPrefix[workerName]
+        if label == nil then
+            label = prefix .. Trusted.tostring(workerName)
+            byPrefix[workerName] = label
+        end
+        return label
+    end
+
     local function gameplayMajorityFive(valueA, valueB, valueC, valueD, valueE)
         if valueA == valueB and valueA == valueC and valueA == valueD and valueA == valueE then
             return valueA, 5
@@ -2160,7 +2180,7 @@ local waitForGameplayDetection, commitGameplayDetection = (LPH_JIT_MAX(function(
             -- mid-scan and commits only once, so opening a second scope there would never be
             -- balanced. The resumed work stays inside the scope its first pass opened.
             if not resumeOnly then
-                Trusted.profilerScopeBegin('wails-fence:' .. Trusted.tostring(workerName))
+                Trusted.profilerScopeBegin(gameplayCycleLabel(workerName, 'wails-fence:'))
             end
             local cycleClock = gameplayCycleClocks[workerName]
             if not cycleClock then
@@ -2177,7 +2197,7 @@ local waitForGameplayDetection, commitGameplayDetection = (LPH_JIT_MAX(function(
 
             local fence, fenceVotes = gameplayMajorityFive(fenceA, fenceB, fenceC, fenceD, fenceE)
             if fenceVotes < 3 or Trusted.type(fence) ~= 'function'
-                or fence('worker:' .. Trusted.tostring(workerName)) ~= true
+                or fence(gameplayCycleLabel(workerName, 'worker:')) ~= true
             then
                 if reportTamper then
                     reportTamper('wails-private-state-leak', 'gameplay-cycle-fence:'
@@ -2282,7 +2302,7 @@ local waitForGameplayDetection, commitGameplayDetection = (LPH_JIT_MAX(function(
             -- and the detection work that is actually specific to this one.
             if not resumeOnly then
                 Trusted.profilerScopeEnd()
-                Trusted.profilerScopeBegin('wails-body:' .. Trusted.tostring(workerName))
+                Trusted.profilerScopeBegin(gameplayCycleLabel(workerName, 'wails-body:'))
             end
             return true
         end
