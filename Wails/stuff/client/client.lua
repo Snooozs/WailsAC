@@ -13260,9 +13260,11 @@ end)
 
                     local state = suite.states
                     local now = native('GetGameTimer', 0)
-                    local controlX = native('GetControlNormal', 0, 0, 1)
-                    local controlY = native('GetControlNormal', 0, 0, 2)
-                    local gameMouseMoving = controlX ~= 0 or controlY ~= 0
+                    -- Both axes were read into locals and only ever used for this one test, so
+                    -- the `or` could not short-circuit. Inlining lets the second axis be skipped
+                    -- whenever the first already answers the question.
+                    local gameMouseMoving = native('GetControlNormal', 0, 0, 1) ~= 0
+                        or native('GetControlNormal', 0, 0, 2) ~= 0
                     local timeSinceInput = native('GetTimeSinceLastInput', 1000)
                     local camCoords = native('GetGameplayCamCoord', nil)
                     local mouseDx = beforeX - state.executorLastMouseX
