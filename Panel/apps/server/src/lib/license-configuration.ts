@@ -41,7 +41,6 @@ const SETTINGS_DEFAULTS: Readonly<LicenseSettings> = Object.freeze({
   UnbansWebhook: "",
   ConnectionsWebhook: "",
   CommunityLogsWebhook: "",
-  AntiCrackWebhook: "",
   EnableScreenShots: true,
   EnableGameplayRecord: true,
   LogUnbansToDiscord: false,

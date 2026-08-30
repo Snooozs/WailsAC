@@ -945,6 +945,23 @@ deployed/getestet.
   freigegeben wird. `ShowIpAddress` steuert dagegen wirklich sowohl die Server-IP als auch
   Player-IP-Identifier in allen erzeugten Discord-Embeds. `EnableBans` wird als Ban-vs.-Kick und
   `StopServerWhenDetected` ausdrücklich als Anti-Backdoor-Verhalten beschriftet.
+- **Anti-Crack ist staff-only und hat genau eine Ausnahme (2026-08-30).** Es gibt keinen
+  per-Lizenz-`AntiCrackWebhook` mehr — weder in der Panel-Konfiguration noch als Ziel im
+  Webhook-Dispatcher. Anti-Crack meldet, dass die Installation des Kunden manipuliert wurde; der
+  Kunde ist Gegenstand des Reports, nicht sein Empfänger, und eine von ihm konfigurierbare Senke
+  würde ihm zusätzlich den exakten Grund liefern, an dem sein Crack aufgefallen ist. Einziges Ziel
+  ist `DISCORD_WEBHOOK_ANTI_CRACK` aus der Umgebung; ein noch gespeicherter Alt-Wert im
+  Settings-JSON ist wirkungslos. Ein echtes Anti-Crack-Urteil bannt die Lizenz
+  (`isBanned`/`banReason`) und `ws.ts` beendet die authentifizierte Session mit
+  `anti_crack_violation`. Die einzige Ausnahme ist `RuntimeLicenseSettings.DevMode` — **nicht**
+  mehr Admin-Besitz der Lizenz: eine Staff-Lizenz ist trotzdem eine laufende Installation, und
+  Besitz als pauschale Immunität zu werten machte jeden admin-eigenen Server dauerhaft
+  nicht durchsetzbar. DevMode ist ausschließlich von Plattform-Admins setzbar und muss bewusst für
+  genau diese Lizenz aktiviert werden. Der Wire-Wert des Urteils bleibt `ADMIN_EXEMPTED`, weil
+  `server.lua` genau diesen String matcht und eine ausgerollte Flotte bei einem neuen Token
+  fail-closed in eine Resync-Schleife liefe. Die Admin-Ausnahme für `REFERENCE_MISSING`/
+  `UPDATE_REQUIRED` bleibt unverändert an der Besitzerrolle — „nicht verifizierbar" ist kein
+  Crack-Signal.
 - Entity-/Particle-Hooks erzeugen keine pauschale Drei-Sekunden-Freigabe. Sie hinterlegen pro
   Aufruf eine höchstens 3000ms gültige, einmalig verbrauchbare Absicht für den exakten Entity-Typ
   plus Modell-Hash beziehungsweise Particle-Hash. `entityCreating`/`ptFxEvent` verbrauchen nur

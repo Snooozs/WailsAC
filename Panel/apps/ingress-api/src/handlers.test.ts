@@ -115,6 +115,15 @@ import { canonicalBundleBytes, signBundle, verifyBundleSignature } from "@wails/
 import { createHash, generateKeyPairSync } from "node:crypto";
 
 const fakeLicense = { id: "lic-1", appealDiscordUrl: "https://discord.gg/wails-test" } as unknown as License;
+// The only anti-crack exemption. Like the old owner-role check it lives entirely server-side
+// in License.settings and is settable by a platform admin alone, so a cracked client can
+// neither see nor spoof it - but unlike the role check it has to be turned on deliberately
+// for this one license, so a staff-owned production server is no longer unenforceable.
+const devModeLicense = {
+  id: "lic-1",
+  appealDiscordUrl: "https://discord.gg/wails-test",
+  settings: { DevMode: true },
+} as unknown as License;
 const RESOURCE_BOOT_ID = "b".repeat(64);
 
 const banRecord = {
@@ -1290,10 +1299,9 @@ describe("Anti-Crack - resource integrity report", () => {
     });
   });
 
-  it("warns instead of blacklisting an unknown version when the license owner is a Wails admin", async () => {
+  it("warns instead of blacklisting an unknown version when the license runs in DevMode", async () => {
     dbMock.version.findMany.mockResolvedValue([release("0.1.1", bundleFiles)]);
-    dbMock.user.findUnique.mockResolvedValue({ isAdmin: true });
-    const result = await handleReportIntegrity(fakeLicense, {
+    const result = await handleReportIntegrity(devModeLicense, {
       protocol: "sha256-v1",
       version: "not-a-real-version",
       files,
@@ -1442,10 +1450,26 @@ describe("Anti-Crack - resource integrity report", () => {
     });
   });
 
-  // Lets a Wails admin/dev iterate locally (their own edits never match the last uploaded
-  // bundle) without needing a client-controlled bypass switch - the exemption is decided purely
-  // from License.ownerId -> User.isAdmin, which a cracked client can neither see nor spoof.
-  it("warns instead of blacklisting a mismatch when the license owner is a Wails admin", async () => {
+  // Lets a dev iterate locally (their own edits never match the last uploaded bundle) without a
+  // client-controlled bypass switch.
+  it("warns instead of blacklisting a mismatch when the license runs in DevMode", async () => {
+    dbMock.version.findMany.mockResolvedValue([release("0.1.1", bundleFiles)]);
+    const tampered = files.map((file) =>
+      file.path === "stuff/server/ingress.js" ? { ...file, sha256: sha256("ingress!") } : file
+    );
+    const result = await handleReportIntegrity(devModeLicense, {
+      protocol: "sha256-v1",
+      version: "0.1.1",
+      files: tampered,
+    });
+
+    expectIntegrityVerdict(result, "ADMIN_EXEMPTED");
+    expect(dbMock.license.update).not.toHaveBeenCalled();
+  });
+
+  // The behaviour change: staff ownership used to be blanket immunity, which left every
+  // admin-owned server - including ones handed to a customer - permanently unenforceable.
+  it("blacklists a mismatch on an admin-owned license when DevMode is off", async () => {
     dbMock.version.findMany.mockResolvedValue([release("0.1.1", bundleFiles)]);
     dbMock.user.findUnique.mockResolvedValue({ isAdmin: true });
     const tampered = files.map((file) =>
@@ -1457,8 +1481,11 @@ describe("Anti-Crack - resource integrity report", () => {
       files: tampered,
     });
 
-    expectIntegrityVerdict(result, "ADMIN_EXEMPTED");
-    expect(dbMock.license.update).not.toHaveBeenCalled();
+    expectIntegrityVerdict(result, "BLACKLISTED");
+    expect(dbMock.license.update).toHaveBeenCalledWith({
+      where: { id: "lic-1" },
+      data: { isBanned: true, banReason: expect.stringContaining("Anti-Crack:") },
+    });
   });
 
   it("blacklists an omitted required file instead of accepting a partial report", async () => {

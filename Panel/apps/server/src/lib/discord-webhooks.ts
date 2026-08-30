@@ -57,7 +57,6 @@ const WEBHOOK_SETTING_KEYS = new Set([
   "UnbansWebhook",
   "ConnectionsWebhook",
   "CommunityLogsWebhook",
-  "AntiCrackWebhook",
 ]);
 const MAX_QUEUE_SIZE = 10_000;
 const MAX_ATTEMPTS = 3;
@@ -144,7 +143,6 @@ function normalizeFields(fields: DiscordField[] | undefined): DiscordField[] | u
  * one event that does matter. An empty `parse` list also suppresses mentions that happen to appear
  * inside a log message, so a crafted player name cannot ping the channel through a routine log. */
 const MENTION_EVERYONE_GLOBAL_WEBHOOK: GlobalDiscordWebhook = "antiCrack";
-const MENTION_EVERYONE_LICENSE_SETTING = "AntiCrackWebhook";
 
 function webhookPayload(
   message: DiscordLogMessage,
@@ -289,12 +287,9 @@ function licenseWebhook(
   if (context.settings.EnableDiscordLogs !== true || !additionalGate) return;
   const value = context.settings[key];
   if (typeof value !== "string" || !value) return;
-  enqueueUrl(
-    value,
-    `license ${context.id} setting ${key}`,
-    message,
-    key === MENTION_EVERYONE_LICENSE_SETTING,
-  );
+  // No license-configurable sink pings the channel any more: the only webhook that did was
+  // AntiCrackWebhook, and anti-crack is now staff-only.
+  enqueueUrl(value, `license ${context.id} setting ${key}`, message, false);
 }
 
 function serverFields(context: LicenseWebhookContext): DiscordField[] {
@@ -553,8 +548,11 @@ async function dispatchAntiCrack(licenseId: string, data: Record<string, unknown
       { name: "Detected at", value: cleanText(data.detectedAt), inline: false },
     ],
   };
+  // Staff-only, on purpose. Anti-crack fires when a customer's own installation is found to be
+  // tampered with, so the customer is the subject of the report, not its audience - and a
+  // customer-configurable sink would also hand them the exact reason string their crack tripped.
+  // The single destination is DISCORD_WEBHOOK_ANTI_CRACK from the environment.
   enqueueGlobalDiscordLog("antiCrack", message);
-  licenseWebhook(context, "AntiCrackWebhook", message);
 }
 
 async function dispatchHeartbeat(licenseId: string, data: Record<string, unknown>) {

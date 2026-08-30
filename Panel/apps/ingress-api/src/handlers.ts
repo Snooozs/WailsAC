@@ -852,16 +852,16 @@ const blacklistSchema = z.object({
  * Anti-crack trigger: the FiveM server resource calls this when it detects tampering with
  * itself (native/hook checks, metatable checks, debugger-process detection - see server.lua's
  * reportServerTamper) or a player's client calls it for the same reason. Permanently bans the
- * license - intentionally irreversible for a real customer. Same admin-owned exemption as
- * handleReportIntegrity: an admin/dev actively testing locally trips these checks constantly
- * (a debugger genuinely open, a local environment that doesn't perfectly match a shipped build),
- * and that's expected, not an attack - see blacklistUnlessAdminOwned's own comment.
+ * license and drops the authenticated session - intentionally irreversible for a real customer.
+ * The only exemption is DevMode, because a dev actively testing locally trips these checks
+ * constantly (a debugger genuinely open, a local build that doesn't match a shipped one), and
+ * that's expected rather than an attack - see blacklistUnlessDevMode's own comment.
  */
 export async function handleBlacklist(license: License, payload: unknown): Promise<HandlerResult> {
   const parsed = blacklistSchema.safeParse(payload);
   if (!parsed.success) return { ok: false, error: "invalid_body" };
 
-  const antiCrackEnforced = await blacklistUnlessAdminOwned(license, parsed.data.reason);
+  const antiCrackEnforced = await blacklistUnlessDevMode(license, parsed.data.reason);
   return { ok: true, data: { antiCrackEnforced } };
 }
 
@@ -982,8 +982,31 @@ async function exemptIntegrityForAdminOwned(
   return false;
 }
 
-async function blacklistUnlessAdminOwned(license: License, reason: string): Promise<boolean> {
-  if (await exemptIntegrityForAdminOwned(license, reason)) return false;
+/**
+ * The one escape hatch from a real anti-crack verdict is DevMode, not account role. A
+ * platform admin's license is still a live installation - treating "owned by staff" as standing
+ * consent made every admin-owned server permanently unenforceable, including any handed to a
+ * customer. DevMode is admin-only-settable and deliberately explicit: somebody turned it on for
+ * this license, so tripping the checks locally is expected. Everyone else - customer and staff
+ * alike - gets the license banned, and ws.ts drops the authenticated session on the same verdict.
+ *
+ * This is only the mismatch path. `unavailableIntegrityReferenceVerdict` keeps the admin-owned
+ * exemption, because a missing or older reference is "we cannot verify", not a crack signal.
+ */
+async function blacklistUnlessDevMode(license: License, reason: string): Promise<boolean> {
+  const settings = toRuntimeLicenseSettings(license.settings);
+  if (settings.DevMode === true) {
+    console.warn(`[anti-crack] verdict suppressed on DevMode license ${license.id}: ${reason}`);
+    publishLicenseEvent(license.id, "security:anti_crack", {
+      // Wire value stays ADMIN_EXEMPTED: server.lua string-matches this exact verdict, so a
+      // deployed fleet would fail closed into a resync loop the moment it saw a new token. The
+      // condition behind the verdict changed; the protocol value did not.
+      action: "ADMIN_EXEMPTED",
+      reason,
+      detectedAt: new Date().toISOString(),
+    });
+    return false;
+  }
   await blacklistLicense(license.id, reason);
   return true;
 }
@@ -1049,7 +1072,7 @@ export async function handleReportIntegrity(license: License, payload: unknown):
   // exists, a version with no matching Version row at all is fabricated and remains a real
   // anti-crack signal.
   if (!version) {
-    const antiCrackEnforced = await blacklistUnlessAdminOwned(
+    const antiCrackEnforced = await blacklistUnlessDevMode(
       license,
       `integrity check failed: unknown version "${parsed.data.version}"`
     );
@@ -1118,7 +1141,7 @@ export async function handleReportIntegrity(license: License, payload: unknown):
   }
 
   if (mismatches.length > 0) {
-    const antiCrackEnforced = await blacklistUnlessAdminOwned(
+    const antiCrackEnforced = await blacklistUnlessDevMode(
       license,
       `integrity check failed: ${mismatches.join(", ")}`
     );

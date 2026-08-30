@@ -134,15 +134,43 @@ describe("Discord webhook delivery", () => {
   it("pings the channel only for anti-crack", async () => {
     const fetchMock = successfulFetch();
     vi.stubGlobal("fetch", fetchMock);
-    process.env.DISCORD_WEBHOOK_ANTI_CRACK = globalBanUrl;
+    process.env.DISCORD_WEBHOOK_ANTI_CRACK = antiCrackUrl;
 
     enqueueGlobalDiscordLog("antiCrack", { title: "Integrity failure" });
     await flushDiscordWebhookQueue();
 
     expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(String(fetchMock.mock.calls[0]![0])).toBe(`${antiCrackUrl}?wait=true`);
     const payload = JSON.parse(String(fetchMock.mock.calls[0]![1].body));
     expect(payload.content).toBe("@everyone");
     expect(payload.allowed_mentions).toEqual({ parse: ["everyone"] });
+  });
+
+  it("sends anti-crack only to the staff env webhook, never to a license-configured sink", async () => {
+    const fetchMock = successfulFetch();
+    vi.stubGlobal("fetch", fetchMock);
+    process.env.DISCORD_WEBHOOK_ANTI_CRACK = antiCrackUrl;
+    // A stale AntiCrackWebhook can still sit in an existing license's settings JSON. It must be
+    // inert: anti-crack names the customer's own installation as compromised, so routing a copy
+    // to a sink they control would hand them the reason string their crack tripped.
+    dbMock.license.findUnique.mockResolvedValue({
+      id: "license-anti-crack-test",
+      serverName: "Wails Test",
+      serverIp: "203.0.113.10",
+      settings: { EnableDiscordLogs: true, AntiCrackWebhook: licenseBanUrl },
+    });
+
+    await observeLicenseDiscordEvent("license-anti-crack-test", {
+      type: "security:anti_crack",
+      data: {
+        action: "BLACKLISTED",
+        reason: "integrity mismatch",
+        detectedAt: "2026-07-26T20:00:00.000Z",
+      },
+    });
+    await flushDiscordWebhookQueue();
+
+    expect(fetchMock.mock.calls.map(([url]) => String(url))).toEqual([`${antiCrackUrl}?wait=true`]);
   });
 
   it("fans a ban out to global, public, and configured per-license webhooks with all identifiers", async () => {
@@ -277,21 +305,31 @@ describe("Discord webhook delivery", () => {
         id: "license-cache-test",
         serverName: "Wails Test",
         serverIp: "203.0.113.10",
-        settings: { EnableDiscordLogs: true, AntiCrackWebhook: antiCrackUrl },
+        settings: { EnableDiscordLogs: true, MainWebhook: licenseBanUrl },
       })
       .mockResolvedValueOnce({
         id: "license-cache-test",
         serverName: "Wails Test",
         serverIp: "203.0.113.10",
-        settings: { EnableDiscordLogs: false, AntiCrackWebhook: antiCrackUrl },
+        settings: { EnableDiscordLogs: false, MainWebhook: licenseBanUrl },
       });
 
+    // Deliberately a ban rather than anti-crack: anti-crack has no per-license sink any more, and
+    // this case is about the license settings cache, not about which event carries it.
     const event = {
-      type: "security:anti_crack",
+      type: "ban:created",
       data: {
-        action: "BLACKLISTED",
-        reason: "integrity mismatch",
-        detectedAt: "2026-07-26T20:00:00.000Z",
+        ban: {
+          id: "ban-cache-test",
+          playerId: "player-1",
+          playerName: "Cheater",
+          reason: "Detection fired",
+          detectionType: "AntiCheatTamper",
+          bannedBy: "Wails",
+          bannedAt: "2026-07-26T20:00:00.000Z",
+          expiresAt: null,
+          player: { playerLicense: "license:primary", identifiers: [] },
+        },
       },
     };
     await observeLicenseDiscordEvent("license-cache-test", event);
@@ -302,7 +340,7 @@ describe("Discord webhook delivery", () => {
 
     expect(dbMock.license.findUnique).toHaveBeenCalledTimes(2);
     expect(fetchMock).toHaveBeenCalledTimes(1);
-    expect(String(fetchMock.mock.calls[0]![0])).toBe(`${antiCrackUrl}?wait=true`);
+    expect(String(fetchMock.mock.calls[0]![0])).toBe(`${licenseBanUrl}?wait=true`);
   });
 
   it("does not send an invalid global webhook URL", async () => {

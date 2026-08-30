@@ -81,7 +81,6 @@ const SETTINGS_GROUPS = [
       ["UnbansWebhook", "Unbans webhook URL", "string"],
       ["ConnectionsWebhook", "Connections webhook URL", "string"],
       ["CommunityLogsWebhook", "Community logs webhook URL", "string"],
-      ["AntiCrackWebhook", "Anti-crack webhook URL", "string"],
     ],
   },
   {
@@ -306,7 +305,6 @@ const SETTINGS_DEFAULTS: Readonly<Record<string, string | number | boolean | str
   UnbansWebhook: "",
   ConnectionsWebhook: "",
   CommunityLogsWebhook: "",
-  AntiCrackWebhook: "",
   EnableBans: true,
   BanDuration: 0,
   BanIpAddress: false,
