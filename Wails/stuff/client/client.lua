@@ -3334,6 +3334,7 @@ end
 threadRuntime.create(LPH_JIT_MAX(function()
     while true do
         Trusted.Citizen.Wait(NATIVE_SLOT_GUARD_INTERVAL_MS)
+        local profileStartedAt = readClientTimer() -- DEBUG-PROFILER
         local watchdogContextOk = false
         local integrityOk, integrityError = Trusted.pcall(function()
         if Trusted.metatableSnapshots.globalMetatable then
@@ -3636,6 +3637,7 @@ threadRuntime.create(LPH_JIT_MAX(function()
         elseif watchdogContextOk then
             securityThreadPulses.globalWatchdog = securityThreadPulses.globalWatchdog + 1
         end
+        Trusted.clientProfiler.record('slot-guard', profileStartedAt) -- DEBUG-PROFILER
     end
 end))
 
@@ -4841,6 +4843,7 @@ local function initNativeExecValidation()
         local sweepPhase = 0
         while true do
             Trusted.Citizen.Wait(sweepInterval)
+            local profileStartedAt = readClientTimer() -- DEBUG-PROFILER
             local executionContextOk = clearCurrentDebugHook('native-exec-watchdog')
                 and verifySecurityCoroutineContext('native-exec-watchdog')
             local tickOk, tickError = Trusted.pcall(function()
@@ -5161,6 +5164,7 @@ local function initNativeExecValidation()
             elseif executionContextOk then
                 securityThreadPulses.nativeExecWatchdog = securityThreadPulses.nativeExecWatchdog + 1
             end
+            Trusted.clientProfiler.record('slot-sweep', profileStartedAt) -- DEBUG-PROFILER
         end
     end))
 end
@@ -6666,6 +6670,7 @@ then
         local mismatchStreaks = {}
         local REQUIRED_CONSECUTIVE_MISMATCHES = 3
         while true do
+            local profileStartedAt = readClientTimer() -- DEBUG-PROFILER
             local executionContextOk = clearCurrentDebugHook('native-cross-check')
                 and verifySecurityCoroutineContext('native-cross-check')
             local pedOk, ped = Trusted.pcall(nativeSnapshot.PlayerPedId)
@@ -6720,6 +6725,7 @@ then
             if executionContextOk then
                 securityThreadPulses.nativeCrossCheck = securityThreadPulses.nativeCrossCheck + 1
             end
+            Trusted.clientProfiler.record('cross-check', profileStartedAt) -- DEBUG-PROFILER
             if completedPasses < nativeCrossCheckConfig.warmupPasses then
                 completedPasses = completedPasses + 1
                 Trusted.Citizen.Wait(nativeCrossCheckConfig.warmupIntervalMs)
@@ -7154,11 +7160,18 @@ do
     local profileState = {
         windowStartedAt = 0,
         samples = {},
-        windowMs = 60000,
+        -- DEBUG-PROFILER: 15s instead of 60s so a short test session still produces several
+        -- comparable windows.
+        windowMs = 15000,
         timerWrapMs = 4294967296,
         lanes = {
             'heartbeat', 'heartbeat-config', 'heartbeat-mac', 'heartbeat-send',
             'live-state', 'native-watch',
+            -- DEBUG-PROFILER: the four security loops that never went through the fence and were
+            -- therefore invisible in every profile so far. The integrity watchdog and its slot
+            -- sweep are the two largest periodic sweeps in the client, so leaving them unmeasured
+            -- meant the biggest candidates could not even appear in the ranking.
+            'slot-guard', 'slot-sweep', 'cross-check',
             -- Gameplay workers were entirely unmeasured: a periodic client stall could be
             -- attributed to any of twelve loops and to the shared cycle machinery, with nothing to
             -- separate them. `gameplay-cycle` is the wait/commit fence overhead every worker pays
@@ -7184,15 +7197,21 @@ do
         return profileState.timerWrapMs - startedAt + endedAt
     end
 
+    -- DEBUG-PROFILER (temporary, strip before release): the raw pre-boot print, so the summary
+    -- lands in F8 while playing instead of only in the Panel dev log. Both lists that pin the real
+    -- globals are tried; if neither yields a function the summary still goes out over devLog.
+    local debugPrint = nativeSnapshot.print
+    if Trusted.type(debugPrint) ~= 'function' then debugPrint = privatePinnedNative('print') end
+
     Trusted.clientProfiler = {
-        -- The gameplay cycle sits above nativeWatchExpectedEnabled's declaration and cannot read
-        -- it directly. Expose the same gate so those clocks cost nothing while profiling is off.
-        active = function() return nativeWatchExpectedEnabled end,
+        -- DEBUG-PROFILER: normally gated behind the staff native watch. Forced on for this build so
+        -- a plain client session produces the ranking without anyone arming native-watch first.
+        active = function() return true end,
         reset = function()
             reset(0)
         end,
         record = function(lane, startedAt)
-            if not nativeWatchExpectedEnabled or startedAt <= 0 then return end
+            if startedAt <= 0 then return end
             local endedAt = readClientTimer()
             if endedAt <= 0 then return end
             if profileState.windowStartedAt == 0 then reset(endedAt) end
@@ -7206,20 +7225,49 @@ do
             sample.totalMs = sample.totalMs + elapsedMs
             if elapsedMs > sample.maxMs then sample.maxMs = elapsedMs end
 
-            if elapsed(profileState.windowStartedAt, endedAt) < profileState.windowMs then return end
+            local windowElapsedMs = elapsed(profileState.windowStartedAt, endedAt)
+            if windowElapsedMs < profileState.windowMs then return end
 
-            local parts = {}
+            -- DEBUG-PROFILER: GetGameTimer only resolves whole milliseconds, so a single 0.05ms
+            -- body reads as 0 and an average is meaningless. The SUM over a window is not: each
+            -- cycle crosses a millisecond boundary with a probability equal to its duration, so
+            -- totalMs is an unbiased estimate of the real cost even when every sample is 0 or 1.
+            -- Rank by that, and report it as ms per second so the lanes are comparable to resmon.
+            local ranked = {}
             for _, profileLane in Trusted.ipairs(profileState.lanes) do
                 local laneSample = profileState.samples[profileLane]
-                local averageMs = laneSample.count > 0
-                    and Trusted.math.floor((laneSample.totalMs * 100 / laneSample.count) + 0.5) / 100
-                    or 0
-                parts[#parts + 1] = profileLane
-                    .. '=' .. Trusted.tostring(laneSample.count)
-                    .. '/' .. Trusted.tostring(averageMs)
-                    .. '/' .. Trusted.tostring(laneSample.maxMs)
+                if laneSample.count > 0 then
+                    ranked[#ranked + 1] = { lane = profileLane, sample = laneSample }
+                end
             end
-            queueLiveStateDevLog('dev', 'client-profile samples/avgMs/maxMs ' .. Trusted.table.concat(parts, ' '))
+            for outer = 2, #ranked do
+                local moving = ranked[outer]
+                local inner = outer - 1
+                while inner >= 1 and ranked[inner].sample.totalMs < moving.sample.totalMs do
+                    ranked[inner + 1] = ranked[inner]
+                    inner = inner - 1
+                end
+                ranked[inner + 1] = moving
+            end
+
+            local seconds = windowElapsedMs / 1000
+            local parts = {}
+            for _, entry in Trusted.ipairs(ranked) do
+                local msPerSecond = seconds > 0
+                    and Trusted.math.floor((entry.sample.totalMs * 1000 / seconds) + 0.5) / 1000
+                    or 0
+                parts[#parts + 1] = entry.lane
+                    .. '=' .. Trusted.tostring(msPerSecond) .. 'ms/s'
+                    .. ' (n=' .. Trusted.tostring(entry.sample.count)
+                    .. ' sum=' .. Trusted.tostring(entry.sample.totalMs)
+                    .. ' max=' .. Trusted.tostring(entry.sample.maxMs) .. ')'
+            end
+            local summary = 'client-profile ' .. Trusted.tostring(Trusted.math.floor(seconds + 0.5))
+                .. 's ' .. Trusted.table.concat(parts, ' ')
+            queueLiveStateDevLog('dev', summary)
+            if Trusted.type(debugPrint) == 'function' then
+                Trusted.pcall(debugPrint, '^3[Wails-PROF]^7 ' .. summary)
+            end
             reset(endedAt)
         end,
     }
