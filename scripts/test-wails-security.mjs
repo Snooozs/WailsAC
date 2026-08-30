@@ -5583,7 +5583,7 @@ assert.match(
 );
 assert.match(
   ingressIntegrityHandlerBlock,
-  /if \(!version\) \{[\s\S]*blacklistUnlessAdminOwned\([\s\S]*unknown version/,
+  /if \(!version\) \{[\s\S]*blacklistUnlessDevMode\([\s\S]*unknown version/,
 );
 assert.match(
   ingressIntegrityHandlerBlock,
@@ -9941,7 +9941,9 @@ assert.match(
 );
 assert.match(
   nativeWatchWorkerBlock,
-  /Trusted\.Citizen\.Wait\(NATIVE_WATCH_INTERVAL_MS\)\s*\n\s*if nativeWatchRunning then/,
+  // `[\s\S]{0,80}?` tolerates the temporary DEBUG-THREADPRINT line. Tighten back to \s*\n\s* when
+  // that instrumentation is stripped.
+  /Trusted\.Citizen\.Wait\(NATIVE_WATCH_INTERVAL_MS\)[\s\S]{0,80}?\n\s*if nativeWatchRunning then/,
   "native-watch policy changes must arm one fixed pre-seal worker instead of creating runtime workers",
 );
 assert.doesNotMatch(nativeWatchWorkerBlock, /workerGeneration|threadRuntime\.create\(function\(\)[\s\S]*while nativeWatchRunning/);
@@ -11872,6 +11874,7 @@ const environmentVector = `
   local append = table.insert
   local Trusted = {
     Citizen = { Wait = function() end },
+    threadPrint = function() end,
     math = { floor = math.floor },
     pcall = pcall,
   }
@@ -12884,9 +12887,9 @@ lua.lua_close(preReadyLatchVm);
 // The three high-frequency security blocks run under LPH_JIT_MAX. JIT keeps them inside the VM and
 // only relaxes its bytecode passes - none of them may ever become LPH_NO_VIRTUALIZE, which would
 // lift them out of the VM entirely.
-// The `[\s\S]{0,120}?` tolerates the temporary DEBUG-PROFILER clock line between the Wait and the
-// watchdog body. Tighten this back to a direct \s*\n\s* when that instrumentation is stripped.
-assert.match(client, /threadRuntime\.create\(LPH_JIT_MAX\(function\(\)\s*\n\s*while true do\s*\n\s*Trusted\.Citizen\.Wait\(NATIVE_SLOT_GUARD_INTERVAL_MS\)[\s\S]{0,120}?\n\s*local watchdogContextOk/);
+// `[\s\S]{0,80}?` tolerates the temporary DEBUG-THREADPRINT line. Tighten back to \s*\n\s* when
+// that instrumentation is stripped.
+assert.match(client, /threadRuntime\.create\(LPH_JIT_MAX\(function\(\)\s*\n\s*while true do\s*\n\s*Trusted\.Citizen\.Wait\(NATIVE_SLOT_GUARD_INTERVAL_MS\)[\s\S]{0,80}?\n\s*local watchdogContextOk/);
 assert.match(client, /local SWEEP_PHASES = 4/);
 assert.match(client, /Trusted\.next\(wrappedNativeWrappers, sweepCursor\)/);
 assert.match(client, /if sweepPhase < SWEEP_PHASES then return end/);
@@ -12980,6 +12983,7 @@ const inlineLegacyAuthorityVector = `
     coroutine = { running = coroutine.running },
     error = error,
     Citizen = { Wait = function() end },
+    threadPrint = function() end,
   }
   ${gameplayCycleAuthorityBlock}
 
