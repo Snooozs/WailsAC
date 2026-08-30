@@ -9941,9 +9941,11 @@ assert.match(
 );
 assert.match(
   nativeWatchWorkerBlock,
-  // `[\s\S]{0,80}?` tolerates the temporary DEBUG-THREADPRINT line. Tighten back to \s*\n\s* when
-  // that instrumentation is stripped.
-  /Trusted\.Citizen\.Wait\(NATIVE_WATCH_INTERVAL_MS\)[\s\S]{0,80}?\n\s*if nativeWatchRunning then/,
+  // Armed, the cadence stays NATIVE_WATCH_INTERVAL_MS - the server expects a pulse inside
+  // HEARTBEAT_NATIVE_WATCH_PULSE_TIMEOUT_MS. Unarmed it idles, because the pulse is only bumped in
+  // the armed branch and the server drops the expectation entirely while native-watch is off.
+  // `[\s\S]{0,80}?` tolerates the temporary DEBUG-THREADPRINT line.
+  /Trusted\.Citizen\.Wait\(nativeWatchRunning and NATIVE_WATCH_INTERVAL_MS or \d+\)[\s\S]{0,80}?\n\s*if nativeWatchRunning then/,
   "native-watch policy changes must arm one fixed pre-seal worker instead of creating runtime workers",
 );
 assert.doesNotMatch(nativeWatchWorkerBlock, /workerGeneration|threadRuntime\.create\(function\(\)[\s\S]*while nativeWatchRunning/);

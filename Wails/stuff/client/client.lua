@@ -9484,7 +9484,14 @@ end
 -- scheduler capability or create overlapping generations after a fast disable/enable transition.
 threadRuntime.create(function()
     while true do
-        Trusted.Citizen.Wait(NATIVE_WATCH_INTERVAL_MS)
+        -- Staff diagnostic. Unarmed - which is every ordinary client - this loop used to wake four
+        -- times a second purely to test one boolean, making it one of the most frequent threads in
+        -- the resource for no work at all. Idling at 1000ms is safe against the pulse contract:
+        -- the pulse is only bumped inside the armed branch below, and the server drops the
+        -- expectation entirely while native-watch is off (nativeWatchPulse = nil). Arming is
+        -- noticed within one idle interval, so the first pulse lands ~1.25s in, against the
+        -- server's 6000ms HEARTBEAT_NATIVE_WATCH_PULSE_TIMEOUT_MS.
+        Trusted.Citizen.Wait(nativeWatchRunning and NATIVE_WATCH_INTERVAL_MS or 1000)
         Trusted.threadPrint('nativeWatch') -- DEBUG-THREADPRINT
         if nativeWatchRunning then
             local profileStartedAt = readClientTimer()
