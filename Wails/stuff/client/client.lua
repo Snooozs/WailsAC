@@ -13247,19 +13247,36 @@ end)
                 suite.states.executorFlags = {}
             else
                 cycleOk, cycleError = Trusted.pcall(function()
+                    local state = suite.states
+                    local now = native('GetGameTimer', 0)
+                    -- The screen resolution cannot change nine and a half times a second, but it
+                    -- was read that often. Re-read it every two seconds instead: a stale value can
+                    -- only survive that long after an actual resolution change, and it feeds bounds
+                    -- checks and the screen centre rather than a ban decision of its own.
+                    if state.executorScreenAt == nil
+                        or (now - state.executorScreenAt) % 4294967296 > 2000
+                    then
+                        local readOk, readX, readY =
+                            Trusted.pcall(privatePinnedNative('GetActiveScreenResolution'))
+                        if readOk and Trusted.type(readX) == 'number' and Trusted.type(readY) == 'number'
+                            and readX > 0 and readY > 0
+                        then
+                            state.executorScreenX, state.executorScreenY = readX, readY
+                        else
+                            state.executorScreenX, state.executorScreenY = nil, nil
+                        end
+                        state.executorScreenAt = now
+                    end
+                    local screenX, screenY = state.executorScreenX, state.executorScreenY
+
                     local cursorOk, beforeX, beforeY = Trusted.pcall(privatePinnedNative('GetNuiCursorPosition'))
-                    local screenOk, screenX, screenY = Trusted.pcall(privatePinnedNative('GetActiveScreenResolution'))
-                    if not cursorOk or not screenOk
+                    if not cursorOk or screenX == nil or screenY == nil
                         or Trusted.type(beforeX) ~= 'number' or Trusted.type(beforeY) ~= 'number'
-                        or Trusted.type(screenX) ~= 'number' or Trusted.type(screenY) ~= 'number'
-                        or screenX <= 0 or screenY <= 0
                     then
                         resetOtherExecutorFlags(nil)
                         return
                     end
 
-                    local state = suite.states
-                    local now = native('GetGameTimer', 0)
                     -- Both axes were read into locals and only ever used for this one test, so
                     -- the `or` could not short-circuit. Inlining lets the second axis be skipped
                     -- whenever the first already answers the question.
