@@ -2119,6 +2119,12 @@ local waitForGameplayDetection, commitGameplayDetection = (LPH_JIT_MAX(function(
     -- The fast path is exact, not an approximation: five equal values necessarily elect that value
     -- with five votes in the loop below. Anything else falls through to the unchanged tally, so a
     -- genuine disagreement is counted and reported exactly as before.
+    -- Hoisted for the same reason as the vote below: it is a pure factory over its four arguments
+    -- and captures nothing from a crossing, but it was defined afresh on every one of them.
+    local function materializeCycle(nameValue, threadValue, callerValue, generationValue)
+        return function() return nameValue, threadValue, callerValue, generationValue end
+    end
+
     local function gameplayMajorityFive(valueA, valueB, valueC, valueD, valueE)
         if valueA == valueB and valueA == valueC and valueA == valueD and valueA == valueE then
             return valueA, 5
@@ -2143,9 +2149,6 @@ local waitForGameplayDetection, commitGameplayDetection = (LPH_JIT_MAX(function(
             pendingReaderA, pendingReaderB, pendingReaderC, pendingReaderD, pendingReaderE
         )
         return function(workerName, duration, resumeOnly)
-            local function materializeCycle(nameValue, threadValue, callerValue, generationValue)
-                return function() return nameValue, threadValue, callerValue, generationValue end
-            end
             if Trusted.type(duration) ~= 'number' then
                 return Trusted.error('waitForGameplayDetection requires a duration', 2)
             end
@@ -14256,17 +14259,28 @@ end)
                             reportTamper('wails-private-state-leak', 'weapon-inventory-baseline')
                         end
                         local observedWeapons = {}
+                        -- Both natives were resolved through a table lookup on every iteration of a
+                        -- catalog that is well over a hundred entries, and native() adds its own
+                        -- pcall on top. Resolve once for the pass instead. GetAmmoInClip is also
+                        -- only consulted when HasPedGotWeapon already said no - the `or` below
+                        -- always had that shape, the call was simply hoisted above it - so an owned
+                        -- weapon no longer pays for both. Neither change alters which weapons are
+                        -- reported as owned.
+                        local hasPedGotWeaponFn = privatePinnedNative('HasPedGotWeapon')
+                        local getAmmoInClipFn = privatePinnedNative('GetAmmoInClip')
                         for index = 1, #state.weaponCatalog do
                             local candidate = state.weaponCatalog[index]
                             if candidate.hash ~= -1569615261 then
-                                local ownsWeapon = native('HasPedGotWeapon', false, ped, candidate.hash, false)
-                                local clipOk, hasClip = Trusted.pcall(
-                                    privatePinnedNative('GetAmmoInClip'),
-                                    ped,
-                                    candidate.hash
+                                local ownsOk, ownsWeapon = Trusted.pcall(
+                                    hasPedGotWeaponFn, ped, candidate.hash, false
                                 )
-                                ownsWeapon = ownsWeapon == true or ownsWeapon == 1
-                                    or (clipOk and (hasClip == true or hasClip == 1))
+                                ownsWeapon = ownsOk and (ownsWeapon == true or ownsWeapon == 1)
+                                if not ownsWeapon then
+                                    local clipOk, hasClip = Trusted.pcall(
+                                        getAmmoInClipFn, ped, candidate.hash
+                                    )
+                                    ownsWeapon = clipOk and (hasClip == true or hasClip == 1)
+                                end
                                 if ownsWeapon then
                                     observedWeapons[candidate.normalized] = true
                                     -- Blacklist policy is authoritative even on the first inventory
