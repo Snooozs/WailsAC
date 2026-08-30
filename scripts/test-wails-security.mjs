@@ -8300,7 +8300,7 @@ assert.match(noclipDraft, /if preserveEvidence == true then return end/);
 assert.match(noclipDraft, /resetCurrentNoClip\(ped, true\)/);
 assert.match(
   noclipDraft,
-  /waitForGameplayDetection\(\s*'noClipV1V15',[\s\S]*clientFullyInitialized and Trusted\.math\.random\(850, 1150\) or 100[\s\S]*local noClipActive = isDetectionEnabled\('NoClip'\)[\s\S]*commitGameplayDetection\('noClipV1V15'[\s\S]*Trusted\.Citizen\.Wait\(9000\)/,
+  /waitForGameplayDetection\(\s*'noClipV1V15',\s*Trusted\.math\.random\(850, 1150\)[\s\S]*local noClipActive = isDetectionEnabled\('NoClip'\)[\s\S]*commitGameplayDetection\('noClipV1V15'[\s\S]*Trusted\.Citizen\.Wait\(9000\)/,
   "NoClip must decide policy after its trusted boundary and retain a post-commit disabled idle",
 );
 assert.match(predecessorNoClip, /local noClipActive = legacyNcEnabled\(\)/);

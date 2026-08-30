@@ -12,13 +12,24 @@ const server = fs.readFileSync(path.join(root, "Wails", "stuff", "server", "serv
 // Sampling is deliberately bounded, not frame-wide. This frustrates a fixed restore cadence while
 // keeping the established confirmation windows and ignore conditions unchanged.
 assert.match(client, /waitForGameplayDetection\('nativeInvariant', Trusted\.math\.random\(1100, 1400\)\)/);
+// Both NoClip workers used to fall back to a 100ms poll until clientFullyInitialized flipped -
+// 10x and 20x their steady-state rate, for the whole ~20s a join needs to reach the heartbeat-ready
+// milestone, and in a window where the policy snapshot has not arrived so the body cannot act
+// anyway. One cadence, always.
 assert.match(
   client,
-  /waitForGameplayDetection\(\s*'noClipV1V15',\s*clientFullyInitialized and Trusted\.math\.random\(850, 1150\) or 100\s*\)/,
+  /waitForGameplayDetection\(\s*'noClipV1V15',\s*Trusted\.math\.random\(850, 1150\)\s*\)/,
 );
 assert.match(
   client,
-  /waitForGameplayDetection\(\s*'noClipLegacy',\s*clientFullyInitialized and Trusted\.math\.random\(1700, 2300\) or 100\s*\)/,
+  /waitForGameplayDetection\(\s*'noClipLegacy',\s*Trusted\.math\.random\(1700, 2300\)\s*\)/,
+);
+// The rule, not just the two instances: no worker may poll faster before the session is ready than
+// after it. A bootstrap fast-path is invisible in steady state and only shows up as a join stutter.
+assert.doesNotMatch(
+  client,
+  /waitForGameplayDetection\([\s\S]{0,120}?clientFullyInitialized and[\s\S]{0,80}?or \d+/,
+  "a gameplay worker must not run a faster bootstrap cadence than its steady-state one",
 );
 assert.match(
   client,

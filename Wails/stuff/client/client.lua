@@ -14801,7 +14801,7 @@ threadRuntime.create(function()
     while true do
         waitForGameplayDetection(
             'noClipV1V15',
-            clientFullyInitialized and Trusted.math.random(850, 1150) or 100
+            Trusted.math.random(850, 1150)
         )
         local cycleOk, cycleError = true, nil
         local noClipActive = isDetectionEnabled('NoClip')
@@ -15197,7 +15197,7 @@ end, 'noClipV1V15')
         while true do
             waitForGameplayDetection(
                 'noClipLegacy',
-                clientFullyInitialized and Trusted.math.random(1700, 2300) or 100
+                Trusted.math.random(1700, 2300)
             )
             local cycleOk, cycleError = true, nil
             local noClipActive = legacyNcEnabled()
