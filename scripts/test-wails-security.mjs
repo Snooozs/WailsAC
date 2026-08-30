@@ -8225,9 +8225,34 @@ for (const fingerprintBlock of [clientPolicyFingerprintBlock, serverPolicyFinger
   assert.match(fingerprintBlock, /hash2 = \(hash2 \* 137 \+ value\) % 2147483629/);
   assert.match(fingerprintBlock, /local function orderedKeys\(value\)/);
   assert.match(fingerprintBlock, /local function visit\(value\)/);
-  assert.match(fingerprintBlock, /mix\(#value\)/);
   assert.match(fingerprintBlock, /257 or 263/);
 }
+// The server still folds strings through the shared `mix` closure. The client inlines the identical
+// arithmetic instead, because calling a closure and indexing `Trusted.string` once per byte cost
+// roughly 2780 calls per two-second heartbeat for a config whose key names never change. The value
+// must not move: the server recomputes this fingerprint from its own copy and compares, so the two
+// formulations are asserted to use the same multipliers, the same moduli and the same order -
+// length first, then bytes.
+assert.match(serverPolicyFingerprintBlock, /mix\(#value\)/);
+assert.match(
+  clientPolicyFingerprintBlock,
+  /local function mixString\(value\)\s*\n\s*local length = #value\s*\n\s*hash1 = \(hash1 \* 131 \+ length\) % 2147483647\s*\n\s*hash2 = \(hash2 \* 137 \+ length\) % 2147483629\s*\n\s*for index = 1, length do\s*\n\s*local byte = fingerprintStringByte\(value, index\)\s*\n\s*hash1 = \(hash1 \* 131 \+ byte\) % 2147483647\s*\n\s*hash2 = \(hash2 \* 137 \+ byte\) % 2147483629/,
+  "the client's inlined string fold must keep mix()'s exact arithmetic and ordering",
+);
+assert.match(clientPolicyFingerprintBlock, /local fingerprintStringByte = Trusted\.string\.byte/);
+assert.equal(
+  (clientPolicyFingerprintBlock.match(/Trusted\.string\.byte/g) || []).length,
+  1,
+  "string.byte must be captured into a local once, never indexed off Trusted per byte",
+);
+// A closed-form fold over the linear recurrence is exact in Lua 5.4's 64-bit integers but needs
+// products near 4.6e18, which this repo's fengari oracle cannot represent - it would make the
+// client/server agreement above unverifiable here. Keep it out until an exact oracle exists.
+assert.doesNotMatch(
+  clientPolicyFingerprintBlock,
+  /multiplier1|detectionFingerprintStringPlans/,
+  "the fingerprint must not reintroduce a closed-form fold the test oracle cannot verify",
+);
 assert.match(heartbeatEventHandler, /configFingerprintPart ~= WailsSessionSecurityPrivate\.detectionConfigFingerprint\(\s*detectionConfig,\s*WailsSessionSecurityPrivate\.legacyDetectionPolicy\s*\)/);
 assert.match(
   clientHeartbeatThreadBlock,

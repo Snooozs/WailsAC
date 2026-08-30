@@ -6305,6 +6305,29 @@ local detectionConfigFingerprint = LPH_JIT_MAX(function(config, legacyPolicy)
         hash1 = (hash1 * 131 + value) % 2147483647
         hash2 = (hash2 * 137 + value) % 2147483629
     end
+    -- Byte-for-byte the same arithmetic as `mix`, in the same order, deliberately. The cost of this
+    -- fingerprint was never the four operations - it was calling a closure and indexing
+    -- `Trusted.string` once per byte, roughly 2780 times per heartbeat for a config whose ~163 key
+    -- names never change. Inlining removes the call and the table index while leaving the computed
+    -- value identical, which matters because the server recomputes this fingerprint from its own
+    -- copy and compares.
+    --
+    -- A closed-form fold (each string collapsed to one multiply-add via the linear recurrence) was
+    -- tried and rejected: it is exact in Lua 5.4's 64-bit integers but needs products near 4.6e18,
+    -- which the fengari-based test oracle cannot represent. That would have left the client/server
+    -- agreement unverifiable by this repo's own tests. Do not reintroduce it without an oracle that
+    -- is exact at that magnitude.
+    local fingerprintStringByte = Trusted.string.byte
+    local function mixString(value)
+        local length = #value
+        hash1 = (hash1 * 131 + length) % 2147483647
+        hash2 = (hash2 * 137 + length) % 2147483629
+        for index = 1, length do
+            local byte = fingerprintStringByte(value, index)
+            hash1 = (hash1 * 131 + byte) % 2147483647
+            hash2 = (hash2 * 137 + byte) % 2147483629
+        end
+    end
     local function orderedKeys(value)
         local plan = Trusted.detectionFingerprintKeyPlans[value]
         if plan then
@@ -6352,11 +6375,17 @@ local detectionConfigFingerprint = LPH_JIT_MAX(function(config, legacyPolicy)
         if valueType == 'boolean' then
             mix(value and 257 or 263)
         elseif valueType == 'number' then
+            -- Same inlining as mixString, minus the leading length fold: numbers deliberately mix
+            -- only the bytes of their formatted form, and that asymmetry is part of the value the
+            -- server reproduces.
             local encoded = Trusted.string.format('%.6f', value)
-            for index = 1, #encoded do mix(Trusted.string.byte(encoded, index)) end
+            for index = 1, #encoded do
+                local byte = fingerprintStringByte(encoded, index)
+                hash1 = (hash1 * 131 + byte) % 2147483647
+                hash2 = (hash2 * 137 + byte) % 2147483629
+            end
         elseif valueType == 'string' then
-            mix(#value)
-            for index = 1, #value do mix(Trusted.string.byte(value, index)) end
+            mixString(value)
         elseif valueType == 'table' then
             local keys = orderedKeys(value)
             if not keys then return false end
