@@ -3499,6 +3499,7 @@ threadRuntime.create(LPH_JIT_MAX(function()
             trustedNativeProxyMetatableFields,
             'native-proxy-metatable'
         )
+        Trusted.profilerScopeBegin('integrity:publicNative') -- DEBUG-PROFILERSCOPE
         for name, expected in Trusted.next, publicNativeBaseline do
             if Trusted.rawget(publicNativeBacking, name) ~= expected then
                 Trusted.rawset(publicNativeBacking, name, expected)
@@ -3513,6 +3514,8 @@ threadRuntime.create(LPH_JIT_MAX(function()
         end
         -- Restore every framework/stdlib function the encrypted transport depends on. A simple
         -- Lua wrapper cannot selectively spare heartbeat traffic without touching one of these.
+        Trusted.profilerScopeEnd() -- DEBUG-PROFILERSCOPE
+        Trusted.profilerScopeBegin('integrity:globalFunctions') -- DEBUG-PROFILERSCOPE
         for _, name in Trusted.ipairs(protectedGlobalFunctions) do
             local trusted = Trusted.PublicSurface.globalOverrides[name] or nativeSnapshot[name]
             if trusted and Trusted.rawget(globalEnvironment, name) ~= trusted then
@@ -3520,6 +3523,8 @@ threadRuntime.create(LPH_JIT_MAX(function()
                 if reportTamper then reportTamper('global-native-slot', name) end
             end
         end
+        Trusted.profilerScopeEnd() -- DEBUG-PROFILERSCOPE
+        Trusted.profilerScopeBegin('integrity:dynamicNames') -- DEBUG-PROFILERSCOPE
         for _, name in Trusted.ipairs(PROTECTED_DYNAMIC_FUNCTION_NAMES) do
             -- nativeSnapshot is updated together with every legitimate private wrapper install and
             -- is independent from the table every detector reads. Treating the live private table
@@ -3539,12 +3544,16 @@ threadRuntime.create(LPH_JIT_MAX(function()
         -- Non-static framework tables are not deep-frozen, but their public global identity is
         -- still part of the baseline. This covers Citizen/Entity/Player/new artifact tables
         -- without copying their live proxy contents.
+        Trusted.profilerScopeEnd() -- DEBUG-PROFILERSCOPE
+        Trusted.profilerScopeBegin('integrity:tableIdentities') -- DEBUG-PROFILERSCOPE
         for tableName, original in Trusted.next, originalTableIdentities do
             if Trusted.rawget(globalEnvironment, tableName) ~= original then
                 Trusted.rawset(globalEnvironment, tableName, original)
                 if reportTamper then reportTamper('global-library-slot', tableName) end
             end
         end
+        Trusted.profilerScopeEnd() -- DEBUG-PROFILERSCOPE
+        Trusted.profilerScopeBegin('integrity:deepFreeze') -- DEBUG-PROFILERSCOPE
         for _, tableName in Trusted.ipairs(DEEP_FREEZE_TABLE_NAMES) do
             local original = originalTableIdentities[tableName]
             local backing = frozenTableBackings[tableName]
@@ -3612,6 +3621,7 @@ threadRuntime.create(LPH_JIT_MAX(function()
             Trusted.rawset(Native, name, nil)
             if reportTamper then reportTamper('native-shadow', Trusted.tostring(name)) end
         end
+        Trusted.profilerScopeEnd() -- DEBUG-PROFILERSCOPE
         local expectedBanPlayer = trustedBanPlayer
         if trustedDebugReferenceBaseline.banPlayerAuthorityA ~= nil then
             local authorities = {
