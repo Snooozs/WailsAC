@@ -238,7 +238,7 @@ const serverFingerprintBlock = extract(
 );
 const clientV9SerializerBlock = extract(
   client,
-  "                local configProfileStartedAt = nativeWatchExpectedEnabled and readClientTimer() or 0",
+  "                local configProfileStartedAt = Trusted.profileNow() -- DEBUG-PROFILER",
   "                -- Keep the Cfx/msgpack boundary text-only.",
 );
 const serverV9ParserBlock = extract(
@@ -429,6 +429,7 @@ local function heartbeatTamperReason() return "tamper:A" end
 local function heartbeatDetectionReportWitness() return "77,404,NoClip,reason-code" end
 local function readClientTimer() return 100 end
 Trusted.clientProfiler = { record = function() end }
+Trusted.profileNow = function() return 0 end
 ${clientV9SerializerBlock}
 return plaintext
 `;

@@ -1570,6 +1570,12 @@ local function readClientTimer()
     return value
 end
 
+-- DEBUG-PROFILER: GetGameTimer is a per-frame cached value - every call inside one frame returns
+-- the identical number, so timing a body that never yields always produced exactly 0 no matter
+-- what it cost. Seeded with it here only so the name exists; the block that builds the profiler
+-- replaces it with a clock that actually advances inside a frame.
+Trusted.profileNow = readClientTimer
+
 -- Detection code must never obtain a native through the compatibility-facing
 -- Wails.Native proxy. That proxy intentionally has a disposable public backing
 -- so integrations cannot reach the real snapshot, but a pre-captured debug
@@ -2051,7 +2057,7 @@ local waitForGameplayDetection, commitGameplayDetection = (LPH_JIT_MAX(function(
             end
             local profiler = Trusted.clientProfiler
             local profiling = profiler ~= nil and profiler.active() == true
-            cycleClock.fenceStartedAt = profiling and readClientTimer() or 0
+            cycleClock.fenceStartedAt = profiling and Trusted.profileNow() or 0
             cycleClock.bodyStartedAt = 0
             local callerInfo = Trusted.debug.getinfo(2, 'f')
             local caller = Trusted.type(callerInfo) == 'table' and callerInfo.func or nil
@@ -2170,7 +2176,7 @@ local waitForGameplayDetection, commitGameplayDetection = (LPH_JIT_MAX(function(
                     .. Trusted.tostring(workerName), 2)
             end
             if cycleClock.fenceStartedAt > 0 then
-                local handedBackAt = readClientTimer()
+                local handedBackAt = Trusted.profileNow()
                 Trusted.clientProfiler.record('gameplay-cycle', cycleClock.fenceStartedAt)
                 cycleClock.bodyStartedAt = handedBackAt
             end
@@ -3334,7 +3340,7 @@ end
 threadRuntime.create(LPH_JIT_MAX(function()
     while true do
         Trusted.Citizen.Wait(NATIVE_SLOT_GUARD_INTERVAL_MS)
-        local profileStartedAt = readClientTimer() -- DEBUG-PROFILER
+        local profileStartedAt = Trusted.profileNow() -- DEBUG-PROFILER
         local watchdogContextOk = false
         local integrityOk, integrityError = Trusted.pcall(function()
         if Trusted.metatableSnapshots.globalMetatable then
@@ -4843,7 +4849,7 @@ local function initNativeExecValidation()
         local sweepPhase = 0
         while true do
             Trusted.Citizen.Wait(sweepInterval)
-            local profileStartedAt = readClientTimer() -- DEBUG-PROFILER
+            local profileStartedAt = Trusted.profileNow() -- DEBUG-PROFILER
             local executionContextOk = clearCurrentDebugHook('native-exec-watchdog')
                 and verifySecurityCoroutineContext('native-exec-watchdog')
             local tickOk, tickError = Trusted.pcall(function()
@@ -6670,7 +6676,7 @@ then
         local mismatchStreaks = {}
         local REQUIRED_CONSECUTIVE_MISMATCHES = 3
         while true do
-            local profileStartedAt = readClientTimer() -- DEBUG-PROFILER
+            local profileStartedAt = Trusted.profileNow() -- DEBUG-PROFILER
             local executionContextOk = clearCurrentDebugHook('native-cross-check')
                 and verifySecurityCoroutineContext('native-cross-check')
             local pedOk, ped = Trusted.pcall(nativeSnapshot.PlayerPedId)
@@ -7203,6 +7209,40 @@ do
     local debugPrint = nativeSnapshot.print
     if Trusted.type(debugPrint) ~= 'function' then debugPrint = privatePinnedNative('print') end
 
+    -- DEBUG-PROFILER: the clock. GetGameTimer is frame-cached, which made every measurement
+    -- identically zero. os.clock is a live process clock, so it advances between two reads inside
+    -- one frame. Its granularity is platform-dependent, so probe it instead of assuming: spin
+    -- until the value actually changes and report the step. Even a coarse-but-live clock still
+    -- measures correctly in aggregate - a body shorter than one tick crosses a tick boundary with
+    -- a probability equal to its duration, so the SUM over a window stays unbiased. The probe is
+    -- capped so an unexpectedly stuck clock cannot hang the boot.
+    local profileClockSource = 'GetGameTimer[frame-cached,useless]'
+    do
+        local osTable = nativeSnapshot.os
+        local osClock = Trusted.type(osTable) == 'table' and osTable.clock or nil
+        if Trusted.type(osClock) == 'function' then
+            local probeOk, granularityMs = Trusted.pcall(function()
+                local first = osClock()
+                if Trusted.type(first) ~= 'number' then return -1 end
+                local current, steps = first, 0
+                while current == first and steps < 4000000 do
+                    current = osClock()
+                    steps = steps + 1
+                end
+                if current <= first then return -1 end
+                return (current - first) * 1000
+            end)
+            if probeOk and Trusted.type(granularityMs) == 'number' and granularityMs > 0 then
+                profileClockSource = 'os.clock step=' .. Trusted.tostring(granularityMs) .. 'ms'
+                Trusted.profileNow = function()
+                    local ok, value = Trusted.pcall(osClock)
+                    if not ok or Trusted.type(value) ~= 'number' then return 0 end
+                    return value * 1000
+                end
+            end
+        end
+    end
+
     Trusted.clientProfiler = {
         -- DEBUG-PROFILER: normally gated behind the staff native watch. Forced on for this build so
         -- a plain client session produces the ranking without anyone arming native-watch first.
@@ -7251,19 +7291,20 @@ do
             end
 
             local seconds = windowElapsedMs / 1000
+            local function round(value, places)
+                return Trusted.math.floor((value * places) + 0.5) / places
+            end
             local parts = {}
             for _, entry in Trusted.ipairs(ranked) do
-                local msPerSecond = seconds > 0
-                    and Trusted.math.floor((entry.sample.totalMs * 1000 / seconds) + 0.5) / 1000
-                    or 0
+                local msPerSecond = seconds > 0 and round(entry.sample.totalMs / seconds, 1000) or 0
                 parts[#parts + 1] = entry.lane
                     .. '=' .. Trusted.tostring(msPerSecond) .. 'ms/s'
                     .. ' (n=' .. Trusted.tostring(entry.sample.count)
-                    .. ' sum=' .. Trusted.tostring(entry.sample.totalMs)
-                    .. ' max=' .. Trusted.tostring(entry.sample.maxMs) .. ')'
+                    .. ' sum=' .. Trusted.tostring(round(entry.sample.totalMs, 100))
+                    .. ' max=' .. Trusted.tostring(round(entry.sample.maxMs, 1000)) .. ')'
             end
-            local summary = 'client-profile ' .. Trusted.tostring(Trusted.math.floor(seconds + 0.5))
-                .. 's ' .. Trusted.table.concat(parts, ' ')
+            local summary = 'client-profile ' .. Trusted.tostring(round(seconds, 10))
+                .. 's clock=' .. profileClockSource .. ' ' .. Trusted.table.concat(parts, ' ')
             queueLiveStateDevLog('dev', summary)
             if Trusted.type(debugPrint) == 'function' then
                 Trusted.pcall(debugPrint, '^3[Wails-PROF]^7 ' .. summary)
@@ -7577,7 +7618,7 @@ local function ensureHeartbeatThreadStarted()
     heartbeatThreadStarted = true
     threadRuntime.create(function()
         while true do
-            local profileStartedAt = nativeWatchExpectedEnabled and readClientTimer() or 0
+            local profileStartedAt = Trusted.profileNow() -- DEBUG-PROFILER
             local heartbeatContextOk = clearCurrentDebugHook('heartbeat')
                 and verifySecurityCoroutineContext('heartbeat')
             local nextCounter = heartbeatCounter + 1
@@ -7597,7 +7638,7 @@ local function ensureHeartbeatThreadStarted()
                 -- exact finding: count preserves escalation context; the reason makes a heartbeat-
                 -- first ban diagnosable even when the static aggregate event loses the race.
                 local tamperCount = #latchedTamperFindings
-                local configProfileStartedAt = nativeWatchExpectedEnabled and readClientTimer() or 0
+                local configProfileStartedAt = Trusted.profileNow() -- DEBUG-PROFILER
                 local configFingerprint = detectionConfigFingerprint(
                     detectionConfig,
                     trustedSessionState.legacyDetectionPolicy
@@ -7677,10 +7718,10 @@ local function ensureHeartbeatThreadStarted()
                 -- Keep the Cfx/msgpack boundary text-only. A raw Poly1305 tag routinely contains
                 -- NUL bytes; strict lowercase hex removes the malformed-buffer class without
                 -- changing the authenticated value.
-                local macProfileStartedAt = nativeWatchExpectedEnabled and readClientTimer() or 0
+                local macProfileStartedAt = Trusted.profileNow() -- DEBUG-PROFILER
                 local tag = bytesToHex(poly1305Mac(plaintext, key))
                 Trusted.clientProfiler.record('heartbeat-mac', macProfileStartedAt)
-                local sendProfileStartedAt = nativeWatchExpectedEnabled and readClientTimer() or 0
+                local sendProfileStartedAt = Trusted.profileNow() -- DEBUG-PROFILER
                 Trusted.pcall(zumserver, 'machmaldieseseinedingoderso', plaintext, tag)
                 Trusted.clientProfiler.record('heartbeat-send', sendProfileStartedAt)
 
@@ -8616,7 +8657,7 @@ threadRuntime.create(function()
                     Trusted.Citizen.Wait(2250 - sinceHeartbeat)
                 end
             end
-            local profileStartedAt = nativeWatchExpectedEnabled and readClientTimer() or 0
+            local profileStartedAt = Trusted.profileNow() -- DEBUG-PROFILER
             Trusted.pcall(function()
                 local ped = protectedDynamicFunctions.PlayerPedId()
                 local weaponHash = protectedDynamicFunctions.GetSelectedPedWeapon(ped)
@@ -9517,7 +9558,7 @@ threadRuntime.create(function()
     while true do
         Trusted.Citizen.Wait(NATIVE_WATCH_INTERVAL_MS)
         if nativeWatchRunning then
-            local profileStartedAt = readClientTimer()
+            local profileStartedAt = Trusted.profileNow() -- DEBUG-PROFILER
             local nativeWatchContextOk = clearCurrentDebugHook('native-watch')
                 and verifySecurityCoroutineContext('native-watch')
             nativeWatchTickCount = nativeWatchTickCount + 1
