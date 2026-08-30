@@ -1108,8 +1108,20 @@ Resource, die gar nicht mehr lädt, bzw. eine Detection, die lautlos nie wieder 
    selbst hält; ein struktureller Sequenz-/Seal-Walk; RFC-8439-Arithmetik, deren Sicherheit
    vollständig im serverseitig ausgestellten Einmalschlüssel liegt und damit in Daten, nicht im
    Code. Virtualisiert bleibt alles, was *entscheidet*: Tamper-Witnesses, Enforcement-Pfade und die
-   Detection-Bodies. Die **Server**-Seite von Fingerprint und Poly1305 bleibt bewusst `LPH_JIT_MAX`:
-   dort wurde nie gemessen, und das ist eine eigene Entscheidung.
+   Detection-Bodies. **Serverseitig** stehen dieselben sieben Poly1305-Funktionen auf
+   `LPH_NO_VIRTUALIZE` – der MAC läuft dort pro Heartbeat **pro Spieler** und lässt sich nicht
+   cachen, weil er für jeden Spieler und Counter ein anderes Plaintext abdeckt. Der
+   **Server-Fingerprint bleibt dagegen `LPH_JIT_MAX`**, weil er das grundsätzlichere Problem anders
+   löst: `WailsSessionSecurityPrivate.cachedDetectionConfigFingerprint` cacht ihn, sodass er nur
+   noch bei einem Policy-Wechsel läuft statt 32×/s auf einem 64-Slot-Server. Der Client kann das
+   nicht – dort **ist** der Fingerprint der Witness, und ein Cache ließe eine manipulierte Tabelle
+   weiterhin den ehrlichen Wert melden. Auf dem Server ist die Tabelle die vertrauenswürdige
+   Referenz, es gibt also nichts zu bezeugen.
+   Der Cache hängt an **beiden Tabellen-Identitäten und der Revision**. Die Revision allein reicht
+   nicht: `applyPolicySnapshot` ersetzt beide Tabellen, kehrt bei `broadcast == false` aber vor dem
+   Hochzählen von `detectionConfigRevision` zurück – ein reiner Revisions-Key würde für die neue
+   Policy einen veralteten Fingerprint liefern und jeden Client mit „fingerprint mismatched"
+   trennen.
    **Gemessene Wirkung (2026-08-30, gleicher Client, obfuskiert):** `heartbeat:config`
    7,783 → 0,589 ms (−92 %), `nativeExec:ledgerAuthority` 1,638 → 0,110 ms (−93 %), Heartbeat
    gesamt 10,015 → 3,056 ms, schlechtester Frame 27,16 → 19,75 ms. Wer eine dieser Funktionen

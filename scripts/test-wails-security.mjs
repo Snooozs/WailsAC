@@ -6301,12 +6301,26 @@ assert.match(client, /Trusted\.pcall\(zumserver, 'machmaldieseseinedingoderso', 
 // 8439 is published and all of the security sits in the server-issued one-time key, which is data
 // rather than code. The server keeps JIT_MAX; its cost was never measured and is its own decision.
 assert.match(client, /local poly1305Mac = LPH_NO_VIRTUALIZE\(function\(msg, otk\)/);
-assert.match(server, /local poly1305Mac = LPH_JIT_MAX\(function\(msg, otk\)/);
+assert.match(server, /local poly1305Mac = LPH_NO_VIRTUALIZE\(function\(msg, otk\)/);
 // Client-side this is LPH_NO_VIRTUALIZE, not LPH_JIT_MAX: it measured 7.783ms per heartbeat on a
 // real obfuscated build, 78% of the whole heartbeat, because JIT_MAX keeps the block in Luraph's VM
-// and every one of its ~2780 arithmetic folds was a VM dispatch. The server below stays JIT_MAX -
-// its cost was never measured here and that is a separate decision.
+// and every one of its ~2780 arithmetic folds was a VM dispatch. The server deliberately keeps
+// JIT_MAX instead: its copy is cached per policy revision (see cachedDetectionConfigFingerprint),
+// so it no longer runs per heartbeat and there is nothing left to buy by un-virtualizing it.
 assert.match(client, /local detectionConfigFingerprint = LPH_NO_VIRTUALIZE\(function\(config, legacyPolicy\)/);
+// The server must not recompute its own fingerprint per heartbeat. Keyed on both table identities
+// and the revision: applyPolicySnapshot replaces both tables but returns before bumping the
+// revision when `broadcast` is false, so a revision-only key would serve a stale fingerprint for
+// the new policy and disconnect every client with a fingerprint mismatch.
+assert.match(
+  server,
+  /function WailsSessionSecurityPrivate\.cachedDetectionConfigFingerprint\(config, legacyPolicy, revision\)[\s\S]*cache\.config == config and cache\.legacyPolicy == legacyPolicy[\s\S]*cache\.revision == revision/,
+);
+assert.match(
+  server,
+  /configFingerprintPart ~= WailsSessionSecurityPrivate\.cachedDetectionConfigFingerprint\(/,
+  "the heartbeat handler must use the cached fingerprint, not a fresh walk per player",
+);
 assert.match(server, /WailsSessionSecurityPrivate\.detectionConfigFingerprint = LPH_JIT_MAX\(function\(config, legacyPolicy\)/);
 assert.match(client, /local bytesToHex = LPH_JIT_MAX\(function\(value\)/);
 assert.match(server, /WailsSessionSecurityPrivate\.bytesToHex = LPH_JIT_MAX\(function\(value\)/);
@@ -8262,7 +8276,7 @@ assert.doesNotMatch(
   /multiplier1|detectionFingerprintStringPlans/,
   "the fingerprint must not reintroduce a closed-form fold the test oracle cannot verify",
 );
-assert.match(heartbeatEventHandler, /configFingerprintPart ~= WailsSessionSecurityPrivate\.detectionConfigFingerprint\(\s*detectionConfig,\s*WailsSessionSecurityPrivate\.legacyDetectionPolicy\s*\)/);
+assert.match(heartbeatEventHandler, /configFingerprintPart ~= WailsSessionSecurityPrivate\.cachedDetectionConfigFingerprint\(\s*detectionConfig,\s*WailsSessionSecurityPrivate\.legacyDetectionPolicy,\s*WailsSessionSecurityPrivate\.detectionConfigRevision\s*\)/);
 assert.match(
   clientHeartbeatThreadBlock,
   /if keyIndex >= 256 then[\s\S]*heartbeatKeyBatch = remainingKeys\s*\n\s*heartbeatBatchStartCounter = heartbeatCounter/,

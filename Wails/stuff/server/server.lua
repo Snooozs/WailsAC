@@ -519,6 +519,38 @@ WailsSessionSecurityPrivate.detectionConfigFingerprint = LPH_JIT_MAX(function(co
     if not visit(config) or not visit(legacyPolicy) then return nil end
     return tostring(hash1) .. ':' .. tostring(hash2)
 end)
+
+-- The heartbeat handler compares each client's reported fingerprint against the server's own, and
+-- recomputed that from scratch for every heartbeat of every player - 32 full walks a second on a
+-- 64-slot server, over tables that only change when a policy is applied.
+--
+-- The client cannot cache its side: there the fingerprint IS the witness, and caching it would
+-- let a tampered table keep reporting the honest value. On this side the table is the trusted
+-- reference, so there is nothing to attest and caching is simply correct.
+--
+-- Keyed on both table identities AND the revision, deliberately. Revision alone is not safe:
+-- applyPolicySnapshot replaces both tables but returns before bumping detectionConfigRevision when
+-- `broadcast` is false, so a revision-only key would serve a stale fingerprint for the new policy
+-- and disconnect every client with a "fingerprint mismatched" message. Identity alone would miss an
+-- in-place mutation. Requiring all three costs two comparisons.
+WailsSessionSecurityPrivate.detectionConfigFingerprintCache = nil
+function WailsSessionSecurityPrivate.cachedDetectionConfigFingerprint(config, legacyPolicy, revision)
+    local cache = WailsSessionSecurityPrivate.detectionConfigFingerprintCache
+    if cache ~= nil and cache.config == config and cache.legacyPolicy == legacyPolicy
+        and cache.revision == revision
+    then
+        return cache.value
+    end
+    local value = WailsSessionSecurityPrivate.detectionConfigFingerprint(config, legacyPolicy)
+    WailsSessionSecurityPrivate.detectionConfigFingerprintCache = {
+        config = config,
+        legacyPolicy = legacyPolicy,
+        revision = revision,
+        value = value,
+    }
+    return value
+end
+
 function WailsSessionSecurityPrivate.validateDetectionConfiguration(config)
     if type(config) ~= 'table' then return nil end
     local clean = {}
@@ -8736,7 +8768,15 @@ local POLY_P_LIMBS = {
     POLY_LIMB_SIZE - 1, POLY_LIMB_SIZE - 1, POLY_LIMB_SIZE - 1, POLY_LIMB_SIZE - 1, POLY_LIMB_SIZE - 1,
 }
 
-local polyBytesToLimbs = LPH_JIT_MAX(function(data, addPadBit)
+-- Same measured decision as the client (see AGENTS.md): LPH_JIT_MAX keeps a block inside Luraph's
+-- VM, so every partial product of this 130-bit limb arithmetic is a VM dispatch. Client-side that
+-- was 2.236ms per heartbeat; here the same MAC runs once per heartbeat per player, so a full
+-- server multiplies it by the slot count.
+--
+-- Safe under the same criterion: RFC 8439 is published and all of its security is in the one-time
+-- key, which is data rather than code. Unlike the fingerprint above this cannot be cached - the
+-- MAC covers a different plaintext for every player and counter.
+local polyBytesToLimbs = LPH_NO_VIRTUALIZE(function(data, addPadBit)
     local limbs = {}
     for i = 1, POLY_NUM_LIMBS do limbs[i] = 0 end
     local bitBuffer, bitCount, limbIndex = 0, 0, 1
@@ -8758,7 +8798,7 @@ local polyBytesToLimbs = LPH_JIT_MAX(function(data, addPadBit)
     return limbs
 end)
 
-local polyLimbsToBytes16 = LPH_JIT_MAX(function(limbs)
+local polyLimbsToBytes16 = LPH_NO_VIRTUALIZE(function(limbs)
     local bytes = {}
     local bitBuffer, bitCount, byteIndex = 0, 0, 1
     for i = 1, POLY_NUM_LIMBS do
@@ -8778,7 +8818,7 @@ local polyLimbsToBytes16 = LPH_JIT_MAX(function(limbs)
     return table.concat(bytes)
 end)
 
-local polyClampR = LPH_JIT_MAX(function(rBytes)
+local polyClampR = LPH_NO_VIRTUALIZE(function(rBytes)
     local b = {}
     for i = 1, 16 do b[i] = string.byte(rBytes, i) end
     b[4] = b[4] % 16
@@ -8793,7 +8833,7 @@ local polyClampR = LPH_JIT_MAX(function(rBytes)
     return table.concat(parts)
 end)
 
-local polyBlock = LPH_JIT_MAX(function(h, blockLimbs, r)
+local polyBlock = LPH_NO_VIRTUALIZE(function(h, blockLimbs, r)
     for i = 1, POLY_NUM_LIMBS do h[i] = h[i] + blockLimbs[i] end
 
     local d = {}
@@ -8832,7 +8872,7 @@ local polyBlock = LPH_JIT_MAX(function(h, blockLimbs, r)
     for i = 1, POLY_NUM_LIMBS do h[i] = out[i] end
 end)
 
-local polyLimbsGE = LPH_JIT_MAX(function(a, b)
+local polyLimbsGE = LPH_NO_VIRTUALIZE(function(a, b)
     for i = POLY_NUM_LIMBS, 1, -1 do
         if a[i] > b[i] then return true end
         if a[i] < b[i] then return false end
@@ -8840,7 +8880,7 @@ local polyLimbsGE = LPH_JIT_MAX(function(a, b)
     return true
 end)
 
-local polyLimbsSub = LPH_JIT_MAX(function(a, b)
+local polyLimbsSub = LPH_NO_VIRTUALIZE(function(a, b)
     local out = {}
     local borrow = 0
     for i = 1, POLY_NUM_LIMBS do
@@ -8851,7 +8891,7 @@ local polyLimbsSub = LPH_JIT_MAX(function(a, b)
     return out
 end)
 
-local poly1305Mac = LPH_JIT_MAX(function(msg, otk)
+local poly1305Mac = LPH_NO_VIRTUALIZE(function(msg, otk)
     local r = polyBytesToLimbs(polyClampR(otk:sub(1, 16)), false)
     local s = otk:sub(17, 32)
 
@@ -9745,9 +9785,10 @@ AddEventHandler('machmaldieseseinedingoderso', function(plaintext, tag)
         )
     end
     if configRevision == WailsSessionSecurityPrivate.detectionConfigRevision
-        and configFingerprintPart ~= WailsSessionSecurityPrivate.detectionConfigFingerprint(
+        and configFingerprintPart ~= WailsSessionSecurityPrivate.cachedDetectionConfigFingerprint(
             detectionConfig,
-            WailsSessionSecurityPrivate.legacyDetectionPolicy
+            WailsSessionSecurityPrivate.legacyDetectionPolicy,
+            WailsSessionSecurityPrivate.detectionConfigRevision
         )
     then
         return WailsSessionSecurityPrivate.disconnectClientSession(
