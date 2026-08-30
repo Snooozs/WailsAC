@@ -4948,6 +4948,7 @@ local function initNativeExecValidation()
             local executionContextOk = clearCurrentDebugHook('native-exec-watchdog')
                 and verifySecurityCoroutineContext('native-exec-watchdog')
             local tickOk, tickError = Trusted.pcall(function()
+            Trusted.profilerScopeBegin('nativeExec:slotSweep') -- DEBUG-PROFILERSCOPE
             local swept = 0
             while swept < sweepBudget do
                 local name, wrapper = Trusted.next(wrappedNativeWrappers, sweepCursor)
@@ -4959,11 +4960,19 @@ local function initNativeExecValidation()
                 end
                 swept = swept + 1
             end
+            Trusted.profilerScopeEnd() -- DEBUG-PROFILERSCOPE
             -- Everything below is the once-per-period part. Running it on every sub-tick would
             -- quadruple its cost instead of spreading it, so it stays on the original cadence.
+            --
+            -- DEBUG-PROFILERSCOPE: a trace shows this worker is strongly bimodal - 77 pure sweep
+            -- sub-ticks average 0.188ms while the 33 that reach this point average 5.012ms, so 92%
+            -- of the worker's cost is below this line and the earlier split spread the cheap half.
+            -- The sub-scopes below exist to find which section owns that 5ms before anything here
+            -- is restructured; this is a security audit, not a place to optimise on a guess.
             sweepPhase = sweepPhase + 1
             if sweepPhase < SWEEP_PHASES then return end
             sweepPhase = 0
+            Trusted.profilerScopeBegin('nativeExec:libraries') -- DEBUG-PROFILERSCOPE
             local citizenTable = nativeSnapshot.Citizen
             if Trusted.type(citizenTable) == 'table' then
                 if Trusted.rawget(globalEnvironment, 'Citizen') ~= citizenTable then
@@ -4994,6 +5003,8 @@ local function initNativeExecValidation()
                     end
                 end
             end
+            Trusted.profilerScopeEnd() -- DEBUG-PROFILERSCOPE (libraries)
+            Trusted.profilerScopeBegin('nativeExec:privateApi') -- DEBUG-PROFILERSCOPE
             local privateApiMetatableOk, privateApiMetatable = Trusted.pcall(
                 Trusted.debug.getmetatable,
                 privateInternalApis
@@ -5017,6 +5028,8 @@ local function initNativeExecValidation()
                     reportTamper('wails-private-state-leak', 'private-api:' .. apiName)
                 end
             end
+            Trusted.profilerScopeEnd() -- DEBUG-PROFILERSCOPE (privateApi)
+            Trusted.profilerScopeBegin('nativeExec:ledgerAuthority') -- DEBUG-PROFILERSCOPE
             -- Keep the authoritative registration ledger behind the private registration bridge.
             -- The public/diagnostic mirror and scheduler entry are both disposable: rebuilding
             -- only from either of those two mutable tables let an attacker erase both coherently
@@ -5094,6 +5107,8 @@ local function initNativeExecValidation()
                     Trusted.pcall(Trusted.debug.setmetatable, schedulerHandlers, nil)
                     reportTamper('wails-private-state-leak', 'event-registry-metatable')
                 end
+                Trusted.profilerScopeEnd() -- DEBUG-PROFILERSCOPE (ledgerAuthority)
+                Trusted.profilerScopeBegin('nativeExec:records') -- DEBUG-PROFILERSCOPE
                 local expectedByEvent = {}
                 for recordIndex = 1, protectedCount do
                     local record, recordIntegrityIntact = trustedLedger('record', recordIndex)
@@ -5189,6 +5204,8 @@ local function initNativeExecValidation()
                     end
                 end
 
+                Trusted.profilerScopeEnd() -- DEBUG-PROFILERSCOPE (records)
+                Trusted.profilerScopeBegin('nativeExec:crossCheck') -- DEBUG-PROFILERSCOPE
                 for eventName, expected in Trusted.next, expectedByEvent do
                     local entry = Trusted.rawget(schedulerHandlers, eventName)
                     if entry ~= expected.entry then
@@ -5249,12 +5266,18 @@ local function initNativeExecValidation()
                             .. Trusted.tostring(eventName))
                     end
                 end
+                Trusted.profilerScopeEnd() -- DEBUG-PROFILERSCOPE (crossCheck)
             else
+                -- DEBUG-PROFILERSCOPE: the ledgerAuthority scope is still open on this path,
+                -- because the records/crossCheck scopes that would have closed it are skipped.
+                Trusted.profilerScopeEnd()
                 reportTamper('wails-private-state-leak', 'event-canonical-root')
             end
+            Trusted.profilerScopeBegin('nativeExec:caches') -- DEBUG-PROFILERSCOPE
             clearCacheIfOversized(siteValidityCache)
             clearCacheIfOversized(activeLinesCache)
             flushTamperReport()
+            Trusted.profilerScopeEnd() -- DEBUG-PROFILERSCOPE (caches)
             end)
             if not tickOk then
                 -- Restart the sweep rather than resuming from a cursor whose key may no longer be
@@ -7688,6 +7711,7 @@ local function ensureHeartbeatThreadStarted()
                 -- first ban diagnosable even when the static aggregate event loses the race.
                 local tamperCount = #latchedTamperFindings
                 local configProfileStartedAt = nativeWatchExpectedEnabled and readClientTimer() or 0
+                Trusted.profilerScopeBegin('heartbeat:config') -- DEBUG-PROFILERSCOPE
                 local configFingerprint = detectionConfigFingerprint(
                     detectionConfig,
                     trustedSessionState.legacyDetectionPolicy
@@ -7732,6 +7756,7 @@ local function ensureHeartbeatThreadStarted()
                         end
                     end
                 end
+                Trusted.profilerScopeEnd() -- DEBUG-PROFILERSCOPE (heartbeat:config)
                 Trusted.clientProfiler.record('heartbeat-config', configProfileStartedAt)
                 local plaintext = 'v9|' .. Trusted.table.concat({
                     sessionToken,
@@ -7768,10 +7793,14 @@ local function ensureHeartbeatThreadStarted()
                 -- NUL bytes; strict lowercase hex removes the malformed-buffer class without
                 -- changing the authenticated value.
                 local macProfileStartedAt = nativeWatchExpectedEnabled and readClientTimer() or 0
+                Trusted.profilerScopeBegin('heartbeat:mac') -- DEBUG-PROFILERSCOPE
                 local tag = bytesToHex(poly1305Mac(plaintext, key))
+                Trusted.profilerScopeEnd() -- DEBUG-PROFILERSCOPE (heartbeat:mac)
                 Trusted.clientProfiler.record('heartbeat-mac', macProfileStartedAt)
                 local sendProfileStartedAt = nativeWatchExpectedEnabled and readClientTimer() or 0
+                Trusted.profilerScopeBegin('heartbeat:send') -- DEBUG-PROFILERSCOPE
                 Trusted.pcall(zumserver, 'machmaldieseseinedingoderso', plaintext, tag)
+                Trusted.profilerScopeEnd() -- DEBUG-PROFILERSCOPE (heartbeat:send)
                 Trusted.clientProfiler.record('heartbeat-send', sendProfileStartedAt)
 
                 -- Used one-time keys can never authenticate a future counter or a replay. Compact

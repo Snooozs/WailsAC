@@ -12538,6 +12538,9 @@ const handlerSealVector = `
     table = { pack = table.pack, unpack = table.unpack },
     coroutine = { running = coroutine.running },
     debug = { getmetatable = debug.getmetatable, setmetatable = debug.setmetatable },
+    -- Temporary DEBUG-PROFILERSCOPE helpers the native-exec watchdog calls around its sections.
+    profilerScopeBegin = function() end,
+    profilerScopeEnd = function() end,
     WailsCoroutines = {},
     schedulerEventHandlers = eventHandlers,
     protectedNetEventHandlers = {},

@@ -388,6 +388,9 @@ local Trusted = {
     math = { floor = math.floor },
     table = { sort = table.sort, concat = table.concat },
     string = { byte = string.byte, format = string.format },
+    -- Temporary DEBUG-PROFILERSCOPE helpers bracketing the heartbeat's config/mac/send lanes.
+    profilerScopeBegin = function() end,
+    profilerScopeEnd = function() end,
 }
 Trusted.detectionFingerprintKeyPlans = {}
 local function LPH_JIT_MAX(fn) return fn end
