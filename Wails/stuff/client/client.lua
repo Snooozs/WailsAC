@@ -7545,7 +7545,17 @@ local POLY_P_LIMBS = {
 -- Packs up to 17 bytes (LE), optionally with one extra "1" bit appended right after the data (the
 -- per-block padding RFC 8439 §2.5.1 requires), into POLY_NUM_LIMBS limbs, LSB-first. Never holds
 -- more than ~20 bits in the rolling buffer at once.
-local polyBytesToLimbs = LPH_JIT_MAX(function(data, addPadBit)
+-- The Poly1305 block below is LPH_NO_VIRTUALIZE for the same measured reason as
+-- detectionConfigFingerprint. Once the fingerprint came out of the VM, the MAC became the
+-- heartbeat's remaining cost: 2.236ms of a 3.056ms heartbeat, emulating 130-bit arithmetic in Lua
+-- limbs where every partial product was a VM dispatch.
+--
+-- Same criterion, and it holds here too: this is RFC 8439, a published standard. All of its
+-- security is in the one-time key, which arrives from the server per counter and lives in a table,
+-- not in this code. Un-virtualizing reveals an algorithm anyone can read in the RFC and no key.
+-- What stays virtualized is everything that decides something: the heartbeat's tamper witnesses,
+-- the enforcement paths and the detection bodies.
+local polyBytesToLimbs = LPH_NO_VIRTUALIZE(function(data, addPadBit)
     local limbs = {}
     for i = 1, POLY_NUM_LIMBS do limbs[i] = 0 end
     local bitBuffer, bitCount, limbIndex = 0, 0, 1
@@ -7569,7 +7579,7 @@ end)
 
 -- Inverse of polyBytesToLimbs, fixed at 16 output bytes - only used after the accumulator has
 -- already been reduced to fit in 128 bits.
-local polyLimbsToBytes16 = LPH_JIT_MAX(function(limbs)
+local polyLimbsToBytes16 = LPH_NO_VIRTUALIZE(function(limbs)
     local bytes = {}
     local bitBuffer, bitCount, byteIndex = 0, 0, 1
     for i = 1, POLY_NUM_LIMBS do
@@ -7590,7 +7600,7 @@ local polyLimbsToBytes16 = LPH_JIT_MAX(function(limbs)
 end)
 
 -- RFC 8439 §2.5.1 clamp, applied directly to the raw r bytes before limb-splitting.
-local polyClampR = LPH_JIT_MAX(function(rBytes)
+local polyClampR = LPH_NO_VIRTUALIZE(function(rBytes)
     local b = {}
     for i = 1, 16 do b[i] = Trusted.string.byte(rBytes, i) end
     b[4] = b[4] % 16
@@ -7607,7 +7617,7 @@ end)
 
 -- h = (h + block) * r mod (2^130 - 5), all in 13-bit limbs. Every intermediate product/sum here
 -- stays comfortably under 2^40 - see the header comment above for why that matters in plain Lua.
-local polyBlock = LPH_JIT_MAX(function(h, blockLimbs, r)
+local polyBlock = LPH_NO_VIRTUALIZE(function(h, blockLimbs, r)
     for i = 1, POLY_NUM_LIMBS do h[i] = h[i] + blockLimbs[i] end
 
     local d = {}
@@ -7647,7 +7657,7 @@ local polyBlock = LPH_JIT_MAX(function(h, blockLimbs, r)
     for i = 1, POLY_NUM_LIMBS do h[i] = out[i] end
 end)
 
-local polyLimbsGE = LPH_JIT_MAX(function(a, b)
+local polyLimbsGE = LPH_NO_VIRTUALIZE(function(a, b)
     for i = POLY_NUM_LIMBS, 1, -1 do
         if a[i] > b[i] then return true end
         if a[i] < b[i] then return false end
@@ -7655,7 +7665,7 @@ local polyLimbsGE = LPH_JIT_MAX(function(a, b)
     return true
 end)
 
-local polyLimbsSub = LPH_JIT_MAX(function(a, b)
+local polyLimbsSub = LPH_NO_VIRTUALIZE(function(a, b)
     local out = {}
     local borrow = 0
     for i = 1, POLY_NUM_LIMBS do
@@ -7666,7 +7676,7 @@ local polyLimbsSub = LPH_JIT_MAX(function(a, b)
     return out
 end)
 
-local poly1305Mac = LPH_JIT_MAX(function(msg, otk)
+local poly1305Mac = LPH_NO_VIRTUALIZE(function(msg, otk)
     local r = polyBytesToLimbs(polyClampR(Trusted.string.sub(otk, 1, 16)), false)
     local s = Trusted.string.sub(otk, 17, 32)
 

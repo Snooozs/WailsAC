@@ -1100,13 +1100,20 @@ Resource, die gar nicht mehr lädt, bzw. eine Detection, die lautlos nie wieder 
    Profiler auf einem echten obfuskierten Build): JIT lässt den Block in der VM, also bleibt jede
    Elementaroperation ein VM-Dispatch. `detectionConfigFingerprint` kostete damit **7,783 ms pro
    Heartbeat** – 78 % des gesamten Heartbeats und der größte Einzelposten im Client – für rund 2780
-   Folds, also ~2,8 µs pro `h = (h*131 + b) % M`. Zwei clientseitige Funktionen stehen deshalb auf
-   `LPH_NO_VIRTUALIZE`: `detectionConfigFingerprint` und die Ledger-`validateSequence`. Kriterium
-   für diese Ausnahme ist **kein Geheimnis und keine Detection-Semantik** – ein ungeschlüsselter
-   Hash über Policy, die der Server ohnehin selbst hält, bzw. ein struktureller Sequenz-/Seal-Walk.
-   Der geschlüsselte Teil (Poly1305 über das Heartbeat-Plaintext) bleibt virtualisiert, ebenso die
-   Tamper-Entscheidungen in den Aufrufern. Die **Server**-Seite des Fingerprints bleibt bewusst
-   `LPH_JIT_MAX`: dort wurde nie gemessen, und das ist eine eigene Entscheidung.
+   Folds, also ~2,8 µs pro `h = (h*131 + b) % M`. Clientseitig stehen deshalb auf
+   `LPH_NO_VIRTUALIZE`: `detectionConfigFingerprint`, die Ledger-`validateSequence` und die sieben
+   Poly1305-Funktionen (`polyBytesToLimbs`, `polyLimbsToBytes16`, `polyClampR`, `polyBlock`,
+   `polyLimbsGE`, `polyLimbsSub`, `poly1305Mac`). Kriterium für diese Ausnahme ist **kein Geheimnis
+   und keine Detection-Semantik** – ein ungeschlüsselter Hash über Policy, die der Server ohnehin
+   selbst hält; ein struktureller Sequenz-/Seal-Walk; RFC-8439-Arithmetik, deren Sicherheit
+   vollständig im serverseitig ausgestellten Einmalschlüssel liegt und damit in Daten, nicht im
+   Code. Virtualisiert bleibt alles, was *entscheidet*: Tamper-Witnesses, Enforcement-Pfade und die
+   Detection-Bodies. Die **Server**-Seite von Fingerprint und Poly1305 bleibt bewusst `LPH_JIT_MAX`:
+   dort wurde nie gemessen, und das ist eine eigene Entscheidung.
+   **Gemessene Wirkung (2026-08-30, gleicher Client, obfuskiert):** `heartbeat:config`
+   7,783 → 0,589 ms (−92 %), `nativeExec:ledgerAuthority` 1,638 → 0,110 ms (−93 %), Heartbeat
+   gesamt 10,015 → 3,056 ms, schlechtester Frame 27,16 → 19,75 ms. Wer eine dieser Funktionen
+   zurück auf `JIT_MAX` stellt, holt sich Faktor 13–15 auf dieser Strecke zurück.
    Ebenfalls beachten:
    Luraph deaktiviert `string.dump` funktional – ein Fehlschlag dort ist unter Obfuskation normal
    und darf nur über die Identitätsprüfung der Primitive verziehen werden, nie über ein pauschales

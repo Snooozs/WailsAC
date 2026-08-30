@@ -6295,7 +6295,12 @@ assert.match(client, /Trusted\.pcall\(zumserver, 'machmaldieseseinedingoderso', 
 // byte-for-byte between the client and server copies, and explicit tamper-rejection cases - see
 // scripts/test-heartbeat-crypto.mjs, which actually executes this code in a Lua VM rather than
 // just matching source text like the checks here.
-assert.match(client, /local poly1305Mac = LPH_JIT_MAX\(function\(msg, otk\)/);
+// Client-side Poly1305 is LPH_NO_VIRTUALIZE. Once the config fingerprint left the VM it became the
+// heartbeat's remaining cost - 2.236ms of 3.056ms - because 130-bit arithmetic in Lua limbs turns
+// every partial product into a VM dispatch. Safe under the same criterion as the fingerprint: RFC
+// 8439 is published and all of the security sits in the server-issued one-time key, which is data
+// rather than code. The server keeps JIT_MAX; its cost was never measured and is its own decision.
+assert.match(client, /local poly1305Mac = LPH_NO_VIRTUALIZE\(function\(msg, otk\)/);
 assert.match(server, /local poly1305Mac = LPH_JIT_MAX\(function\(msg, otk\)/);
 // Client-side this is LPH_NO_VIRTUALIZE, not LPH_JIT_MAX: it measured 7.783ms per heartbeat on a
 // real obfuscated build, 78% of the whole heartbeat, because JIT_MAX keeps the block in Luraph's VM
