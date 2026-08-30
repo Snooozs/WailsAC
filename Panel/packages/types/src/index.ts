@@ -25,6 +25,11 @@ export type License = {
   gameplayProofEnabled: boolean;
   policyRevision: number;
   createdAt: string;
+  /** Whether the requesting user holds this license's admin tier (owner, MANAGE_ADMINS, or an
+   * active platform-admin window). Only the single-license endpoint fills this in; list responses
+   * leave it undefined, so treat a missing value as "not an admin". It gates admin-only settings
+   * in the dashboard - the server enforces the same rule independently on write. */
+  viewerIsLicenseAdmin?: boolean;
 };
 
 export type RedemptionKey = {
@@ -682,6 +687,15 @@ export type RuntimeLicenseSettings = {
   EnableAntiBackdoors: boolean;
   StopServerWhenDetected: boolean;
   AutoClientLoader: boolean;
+  /** Staff diagnostics. Turns the resource's verbose console output on for this license. Only a
+   * license admin may change it (see the Panel's admin-only configuration section); it is not a
+   * customer-facing setting and is deliberately part of the authenticated policy snapshot rather
+   * than a convar, so it cannot be flipped from server.cfg. */
+  DevMode: boolean;
+  /** Whether the resource may pull and activate a newer signed bundle at boot. Off means the
+   * server keeps the deployed build until someone updates it by hand. Admin-only for the same
+   * reason as DevMode: it decides whether a live server rewrites its own files. */
+  AutoUpdate: boolean;
   CommandPrefix: string;
   IgnoredScripts: string[];
   /** Resources the owner excluded from Auto Clientloader. Empty means every eligible resource is
@@ -717,6 +731,8 @@ export const RUNTIME_LICENSE_SETTINGS_DEFAULTS: Readonly<RuntimeLicenseSettings>
   EnableAntiBackdoors: true,
   StopServerWhenDetected: false,
   AutoClientLoader: false,
+  DevMode: false,
+  AutoUpdate: true,
   CommandPrefix: "!",
   IgnoredScripts: [],
   ClientLoaderBlacklist: [],

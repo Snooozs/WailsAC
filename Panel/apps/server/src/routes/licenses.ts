@@ -7,6 +7,7 @@ import {
   isLegacyDetectionPolicy,
   legacyDetectionPolicyCompatibilityErrors,
   latestWailsVersion,
+  RUNTIME_LICENSE_SETTINGS_DEFAULTS,
   type LicenseConfiguration,
   type LicenseSettings,
   type LegacyDetectionPolicy,
@@ -16,6 +17,8 @@ import {
   getLicenseForOwnerOrPlatformAdmin,
   getLicenseForPermission,
   getOwnedLicense,
+  isLicenseAdmin,
+  isLicenseAdminTier,
 } from "../lib/license-access.js";
 import { withLicenseConfigurationDefaults } from "../lib/license-configuration.js";
 import { computeHealthStatus } from "../lib/health-status.js";
@@ -75,7 +78,10 @@ licensesRouter.get("/licenses/server-info", async (req, res) => {
 licensesRouter.get("/licenses/:id", async (req, res) => {
   const license = await getOwnedLicense(req.params.id, req.user!);
   if (!license) return res.status(404).json({ error: "not_found" });
-  res.json(serializeLicense(license));
+  res.json({
+    ...serializeLicense(license),
+    viewerIsLicenseAdmin: await isLicenseAdmin(license.id, req.user!),
+  });
 });
 
 licensesRouter.get("/licenses/:id/info", async (req, res) => {
@@ -317,6 +323,30 @@ const settingsSchemaV2 = z
     }
   });
 
+/** Settings that decide whether a live server prints staff diagnostics or rewrites its own files.
+ * CONFIGURATION permission is enough to reach this route, so these two are additionally gated on
+ * the per-license admin tier - the same tier that already gates ban reasons - rather than on
+ * `User.isAdmin`, which is the global Wails-staff role and a different question entirely. */
+const ADMIN_ONLY_SETTING_KEYS = ["DevMode", "AutoUpdate"] as const;
+
+/** A non-admin may submit the whole settings object (the dashboard sends it wholesale), so the
+ * admin-only keys are restored from the stored row rather than rejected. Rejecting would make an
+ * ordinary save fail for a field the user never saw. */
+function preserveAdminOnlySettings(
+  incoming: LicenseSettings,
+  stored: LicenseSettings,
+  callerIsLicenseAdmin: boolean,
+): LicenseSettings {
+  if (callerIsLicenseAdmin) return incoming;
+  const preserved = { ...incoming } as LicenseSettings;
+  for (const key of ADMIN_ONLY_SETTING_KEYS) {
+    // A row written before these keys existed has no stored value; fall back to the shipped
+    // default rather than writing `undefined` into the policy snapshot.
+    preserved[key] = stored[key] ?? RUNTIME_LICENSE_SETTINGS_DEFAULTS[key];
+  }
+  return preserved;
+}
+
 licensesRouter.get("/licenses/:id/settings", async (req, res) => {
   const license = await getLicenseForPermission(req.params.id, req.user!, "CONFIGURATION");
   if (!license) return res.status(404).json({ error: "not_found" });
@@ -328,7 +358,11 @@ licensesRouter.patch("/licenses/:id/settings", async (req, res) => {
   if (!license) return res.status(404).json({ error: "not_found" });
   const parsed = settingsSchemaV2.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: "invalid_body", details: parsed.error.flatten() });
-  const settings = withLicenseSettingsDefaults(parsed.data as LicenseSettings);
+  const settings = preserveAdminOnlySettings(
+    withLicenseSettingsDefaults(parsed.data as LicenseSettings),
+    withLicenseSettingsDefaults((license.settings ?? {}) as LicenseSettings),
+    isLicenseAdminTier(license, req.user!.id),
+  );
   const configuration = withLicenseConfigurationDefaults(
     license.configuration as LicenseConfiguration
   );
@@ -386,7 +420,11 @@ licensesRouter.patch("/licenses/:id/policy", async (req, res) => {
   }
 
   const configuration = withLicenseConfigurationDefaults(parsed.data.configuration);
-  const settings = withLicenseSettingsDefaults(parsed.data.settings as LicenseSettings);
+  const settings = preserveAdminOnlySettings(
+    withLicenseSettingsDefaults(parsed.data.settings as LicenseSettings),
+    withLicenseSettingsDefaults((license.settings ?? {}) as LicenseSettings),
+    isLicenseAdminTier(license, req.user!.id),
+  );
   const compatibilityErrors = legacyDetectionPolicyCompatibilityErrors(
     configuration,
     settings.LegacyDetectionPolicy as LegacyDetectionPolicy

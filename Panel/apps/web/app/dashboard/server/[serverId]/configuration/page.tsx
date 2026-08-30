@@ -379,6 +379,12 @@ function detectionLabel(value: string) {
 }
 
 function optionDescription(key: string) {
+  if (key === "DevMode") {
+    return "Prints the resource's full diagnostic output to the server console and forwards it to the staff log stream. Leave off for normal operation.";
+  }
+  if (key === "AutoUpdate") {
+    return "Lets the resource pull and activate a newer signed release at boot, restarting itself once. Off keeps the deployed build until it is replaced by hand.";
+  }
   if (key === "AutoClientLoader") {
     return "Loads compatible Lua client scripts through Wails after protected client initialization.";
   }
@@ -895,6 +901,36 @@ export default function ConfigurationPage() {
     </SectionCard>
   );
 
+  // Server-side enforcement lives in the settings/policy PATCH routes, which restore both keys
+  // from the stored row for a non-admin caller. Hiding the card here is presentation only.
+  const viewerIsLicenseAdmin = license?.viewerIsLicenseAdmin === true;
+
+  const renderAdminSettings = () => {
+    if (!viewerIsLicenseAdmin) return null;
+    return (
+      <SectionCard
+        title="Admin"
+        description="Visible to license admins only. These change how the resource behaves on a live server."
+        icon={ShieldCheck}
+      >
+        <BooleanOption
+          id="setting-DevMode"
+          label="Developer mode"
+          description={optionDescription("DevMode")}
+          checked={Boolean(mergedSettings.DevMode)}
+          onCheckedChange={(checked) => setSetting("DevMode", "boolean", checked)}
+        />
+        <BooleanOption
+          id="setting-AutoUpdate"
+          label="Automatic updates"
+          description={optionDescription("AutoUpdate")}
+          checked={Boolean(mergedSettings.AutoUpdate)}
+          onCheckedChange={(checked) => setSetting("AutoUpdate", "boolean", checked)}
+        />
+      </SectionCard>
+    );
+  };
+
   const renderBetaFeatures = () => (
     <SectionCard
       title="Beta Features"
@@ -1099,6 +1135,7 @@ export default function ConfigurationPage() {
                 {value === "Beta" ? renderBetaFeatures() : null}
                 {value === "Settings" ? SETTINGS_GROUPS.map(renderSettingsGroup) : null}
                 {value === "Settings" ? renderServerSettings() : null}
+                {value === "Settings" ? renderAdminSettings() : null}
               </div>
             </TabsContent>
           ))}

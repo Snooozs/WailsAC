@@ -7,6 +7,7 @@ const {
   getAccessibleLicenseWhereMock,
   getLicenseForPermissionMock,
   getLicenseForOwnerOrPlatformAdminMock,
+  isLicenseAdminTierMock,
   updateLicenseWithPolicyRevisionMock,
   publishLicensePolicySnapshotMock,
   publishDownstreamEventRequiredMock,
@@ -15,6 +16,7 @@ const {
   getAccessibleLicenseWhereMock: vi.fn(),
   getLicenseForPermissionMock: vi.fn(),
   getLicenseForOwnerOrPlatformAdminMock: vi.fn(),
+  isLicenseAdminTierMock: vi.fn(() => false),
   updateLicenseWithPolicyRevisionMock: vi.fn(),
   publishLicensePolicySnapshotMock: vi.fn(),
   publishDownstreamEventRequiredMock: vi.fn(),
@@ -35,6 +37,8 @@ vi.mock("../lib/license-access.js", () => ({
   getOwnedLicense: vi.fn(),
   getLicenseForPermission: getLicenseForPermissionMock,
   getLicenseForOwnerOrPlatformAdmin: getLicenseForOwnerOrPlatformAdminMock,
+  isLicenseAdminTier: isLicenseAdminTierMock,
+  isLicenseAdmin: vi.fn(async () => false),
 }));
 vi.mock("../lib/health-status.js", () => ({ computeHealthStatus: vi.fn() }));
 vi.mock("../lib/discord-webhooks.js", () => ({
@@ -570,6 +574,75 @@ describe("license settings authorization", () => {
     );
     expect(publishLicensePolicySnapshotMock).toHaveBeenCalledOnce();
   });
+
+  it.each([
+    ["a non-admin", false, { DevMode: false, AutoUpdate: true }],
+    ["a license admin", true, { DevMode: true, AutoUpdate: false }],
+  ])(
+    "lets %s change DevMode/AutoUpdate only when entitled",
+    async (_label, callerIsAdmin, expected) => {
+      isLicenseAdminTierMock.mockReturnValue(callerIsAdmin);
+      // Whatever the browser posts, the stored row decides for a caller without the admin tier.
+      // CONFIGURATION permission alone reaches this route, so the check cannot live in the UI.
+      getLicenseForPermissionMock.mockResolvedValue({
+        id: "license-1",
+        ownerId: "owner-1",
+        serverIp: "203.0.113.10",
+        settings: { DevMode: false, AutoUpdate: true },
+      });
+      const settings = defaultLicenseSettings();
+      settings.DevMode = true;
+      settings.AutoUpdate = false;
+      const configuration = withLicenseConfigurationDefaults({});
+      updateLicenseWithPolicyRevisionMock.mockResolvedValue({
+        id: "license-1",
+        policyRevision: 9,
+        configuration,
+        settings: withLicenseSettingsDefaults(settings),
+      });
+      publishLicensePolicySnapshotMock.mockResolvedValue(1);
+
+      const app = express();
+      app.use(express.json());
+      app.use((req, _res, next) => {
+        req.user = {
+          id: "member-1",
+          username: "member",
+          email: "member@example.test",
+          isAdmin: false,
+        };
+        next();
+      });
+      app.use(licensesRouter);
+      await new Promise<void>((resolve, reject) => {
+        httpServer = app.listen(0, "127.0.0.1", (error?: Error) => {
+          if (error) reject(error);
+          else resolve();
+        });
+      });
+      const address = httpServer!.address();
+      if (!address || typeof address === "string") throw new Error("missing_test_address");
+
+      const response = await fetch(
+        `http://127.0.0.1:${address.port}/licenses/license-1/policy`,
+        {
+          method: "PATCH",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ configuration, settings }),
+        }
+      );
+
+      expect(response.status).toBe(200);
+      expect(updateLicenseWithPolicyRevisionMock).toHaveBeenCalledWith(
+        "license-1",
+        {
+          configuration,
+          settings: expect.objectContaining(expected),
+        },
+        true
+      );
+    }
+  );
 
   it("allows a policy rollout regardless of installer coverage metadata", async () => {
     const configuration = withLicenseConfigurationDefaults({});

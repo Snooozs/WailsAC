@@ -1,5 +1,17 @@
 # TODO
 
+- [ ] **Admin-Sektion in der Panel-Konfiguration**, die nur für Admins sichtbar ist und dort
+      `DevMode` und `AutoUpdate` schaltbar macht. Beide sind heute nicht über die Konfigurationsseite
+      erreichbar: DEV ist eine serverseitige Konstante, die für eine Diagnose von Hand im Build
+      gesetzt werden muss, und Auto-Update hängt an der Resource statt an der Lizenz. Beim Umsetzen
+      beachten: DEV ist server-eigener Zustand, den der Client nur spiegelt (er reist im
+      `wails:init`-Envelope mit und ist im Heartbeat MAC-geschützt) — der Schalter gehört also in
+      `License.settings`/`RuntimeLicenseSettings` und muss über den normalen Policy-Snapshot laufen,
+      nicht über einen eigenen Pfad. Sichtbarkeit an die bestehende Per-Lizenz-Adminstufe binden
+      (`isLicenseAdminTier`/`MANAGE_ADMINS`, siehe `license-access.ts`), nicht an `User.isAdmin`.
+      Achtung bei DEV: Client-`devLog` spiegelt seit 2026-08-29 zusätzlich in die F8-Konsole jedes
+      Spielers — mit echten Spielern auf dem Server ist DEV also sichtbar und sollte im Panel
+      entsprechend beschriftet werden.
 - [ ] `client.lua`/`server.lua` in einzelne Quelldateien aufteilen, die per Build-Schritt zu einem
       Chunk zusammengefügt werden (Invoker-zuerst-Garantie bleibt, Datei bleibt aber wartbar).
 - [x] Vitest-Tests für `Panel/apps/web` (`lib/format.ts`, `lib/map/coordinate-utils.ts`) — erster
