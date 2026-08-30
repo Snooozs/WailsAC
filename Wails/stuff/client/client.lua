@@ -12074,118 +12074,32 @@ end)
     -- worker's `native`, grant, confirmation, state-capsule or helper slot therefore receives the
     -- same immediate repair as enabled/report; changing one reader cannot redefine the majority.
     privateInternalApis.LegacyDetectionAuthorityFence = (function(guard)
+        -- Three independent accessors instead of three materialised snapshots. Each crossing used
+        -- to call three closures that each read all 37 guard entries into a fresh 37-field table,
+        -- and resolve() then read every name back out of those tables - 222 rawgets and three
+        -- large allocations per crossing, on a fence that runs about seventeen times a second once
+        -- AimBot and the executor checks are enabled.
+        --
+        -- The redundancy is unchanged: still three distinct closures, so replacing one is still
+        -- outvoted by the other two inside resolve(). Only the intermediate tables are gone, and
+        -- each name is read from guard exactly three times, once per accessor, at the moment it is
+        -- resolved instead of all of them up front. Equivalent because this body never yields, so
+        -- no value can change between the old snapshot point and the resolve point.
         local function makeReader()
-            local expectedSuite = Trusted.rawget(guard, 'suite')
-            local expectedStates = Trusted.rawget(guard, 'states')
-            local expectedMenuTextures = Trusted.rawget(guard, 'menuTextures')
-            local expectedVmenuTextures = Trusted.rawget(guard, 'vmenuTextures')
-            local expectedAfkTasks = Trusted.rawget(guard, 'afkTasks')
-            local expectedStandardWeaponNames = Trusted.rawget(guard, 'standardWeaponNames')
-            local expectedStandardWeaponDamages = Trusted.rawget(guard, 'standardWeaponDamages')
-            local expectedWeaponComponentNames = Trusted.rawget(guard, 'weaponComponentNames')
-            local expectedExtraPickupNames = Trusted.rawget(guard, 'extraPickupNames')
-            local expectedEnabled = Trusted.rawget(guard, 'enabled')
-            local expectedWaitForGameplayDetection = Trusted.rawget(guard, 'waitForGameplayDetection')
-            local expectedCommitGameplayDetection = Trusted.rawget(guard, 'commitGameplayDetection')
-            local expectedNative = Trusted.rawget(guard, 'native')
-            local expectedReport = Trusted.rawget(guard, 'report')
-            local expectedHasGrant = Trusted.rawget(guard, 'hasGrant')
-            local expectedConfirm = Trusted.rawget(guard, 'confirm')
-            local expectedResetRuntimeState = Trusted.rawget(guard, 'resetRuntimeState')
-            local expectedSyncLegacyPolicyRevision = Trusted.rawget(guard, 'syncLegacyPolicyRevision')
-            local expectedPedGenerationState = Trusted.rawget(guard, 'pedGenerationState')
-            local expectedTeleportContinuityState = Trusted.rawget(guard, 'teleportContinuityState')
-            local expectedSpoofedBulletChallengeState = Trusted.rawget(guard, 'spoofedBulletChallengeState')
-            local expectedSpoofedBulletChallengeMutation = Trusted.rawget(
-                guard,
-                'spoofedBulletChallengeMutation'
-            )
-            local expectedWeaponInventoryBaselineLatch = Trusted.rawget(
-                guard,
-                'weaponInventoryBaselineLatch'
-            )
-            local expectedStrikeLedger = Trusted.rawget(guard, 'strikeLedger')
-            local expectedStrikeLedgerMutation = Trusted.rawget(guard, 'strikeLedgerMutation')
-            local expectedAllowedWeaponsAuthority = Trusted.rawget(guard, 'allowedWeaponsAuthority')
-            local expectedAllowedWeaponsMutation = Trusted.rawget(guard, 'allowedWeaponsMutation')
-            local expectedAllowedWeaponsBatch = Trusted.rawget(guard, 'allowedWeaponsBatch')
-            local expectedTextureBaselineAuthority = Trusted.rawget(guard, 'textureBaselineAuthority')
-            local expectedTextureBaselineMutation = Trusted.rawget(guard, 'textureBaselineMutation')
-            local expectedNormalizedWeaponHash = Trusted.rawget(guard, 'normalizedWeaponHash')
-            local expectedBuildWeaponCatalog = Trusted.rawget(guard, 'buildWeaponCatalog')
-            local expectedStateBagPayloadExceedsBounds = Trusted.rawget(
-                guard,
-                'stateBagPayloadExceedsBounds'
-            )
-            local expectedHasAuthorizedLegacyDevtoolsBrowser = Trusted.rawget(
-                guard,
-                'hasAuthorizedLegacyDevtoolsBrowser'
-            )
-            local expectedTogglePickupForPlayer = Trusted.rawget(guard, 'togglePickupForPlayer')
-            local expectedDeleteVehicle = Trusted.rawget(guard, 'deleteVehicle')
-            local expectedMarkEntityAsMission = Trusted.rawget(guard, 'markEntityAsMission')
-            local expectedRemoveWeaponFromPed = Trusted.rawget(guard, 'removeWeaponFromPed')
-            local expectedClearLastWeaponDamage = Trusted.rawget(guard, 'clearLastWeaponDamage')
-            local expectedSetWeaponDamageModifier = Trusted.rawget(guard, 'setWeaponDamageModifier')
-            local expectedDetachAndDeleteEntity = Trusted.rawget(guard, 'detachAndDeleteEntity')
-            return function()
-                return {
-                    suite = expectedSuite,
-                    states = expectedStates,
-                    menuTextures = expectedMenuTextures,
-                    vmenuTextures = expectedVmenuTextures,
-                    afkTasks = expectedAfkTasks,
-                    standardWeaponNames = expectedStandardWeaponNames,
-                    standardWeaponDamages = expectedStandardWeaponDamages,
-                    weaponComponentNames = expectedWeaponComponentNames,
-                    extraPickupNames = expectedExtraPickupNames,
-                    enabled = expectedEnabled,
-                    waitForGameplayDetection = expectedWaitForGameplayDetection,
-                    commitGameplayDetection = expectedCommitGameplayDetection,
-                    native = expectedNative,
-                    report = expectedReport,
-                    hasGrant = expectedHasGrant,
-                    confirm = expectedConfirm,
-                    resetRuntimeState = expectedResetRuntimeState,
-                    syncLegacyPolicyRevision = expectedSyncLegacyPolicyRevision,
-                    pedGenerationState = expectedPedGenerationState,
-                    teleportContinuityState = expectedTeleportContinuityState,
-                    spoofedBulletChallengeState = expectedSpoofedBulletChallengeState,
-                    spoofedBulletChallengeMutation = expectedSpoofedBulletChallengeMutation,
-                    weaponInventoryBaselineLatch = expectedWeaponInventoryBaselineLatch,
-                    strikeLedger = expectedStrikeLedger,
-                    strikeLedgerMutation = expectedStrikeLedgerMutation,
-                    allowedWeaponsAuthority = expectedAllowedWeaponsAuthority,
-                    allowedWeaponsMutation = expectedAllowedWeaponsMutation,
-                    allowedWeaponsBatch = expectedAllowedWeaponsBatch,
-                    textureBaselineAuthority = expectedTextureBaselineAuthority,
-                    textureBaselineMutation = expectedTextureBaselineMutation,
-                    normalizedWeaponHash = expectedNormalizedWeaponHash,
-                    buildWeaponCatalog = expectedBuildWeaponCatalog,
-                    stateBagPayloadExceedsBounds = expectedStateBagPayloadExceedsBounds,
-                    hasAuthorizedLegacyDevtoolsBrowser = expectedHasAuthorizedLegacyDevtoolsBrowser,
-                    togglePickupForPlayer = expectedTogglePickupForPlayer,
-                    deleteVehicle = expectedDeleteVehicle,
-                    markEntityAsMission = expectedMarkEntityAsMission,
-                    removeWeaponFromPed = expectedRemoveWeaponFromPed,
-                    clearLastWeaponDamage = expectedClearLastWeaponDamage,
-                    setWeaponDamageModifier = expectedSetWeaponDamageModifier,
-                    detachAndDeleteEntity = expectedDetachAndDeleteEntity,
-                }
-            end
+            return function(name) return Trusted.rawget(guard, name) end
         end
 
         local readerA = makeReader()
         local readerB = makeReader()
         local readerC = makeReader()
         return function(context)
-            local okA, snapshotA = Trusted.pcall(readerA)
-            local okB, snapshotB = Trusted.pcall(readerB)
-            local okC, snapshotC = Trusted.pcall(readerC)
-            if not okA or not okB or not okC
-                or Trusted.type(snapshotA) ~= 'table'
-                or Trusted.type(snapshotB) ~= 'table'
-                or Trusted.type(snapshotC) ~= 'table'
+            -- The accessors are checked once per crossing rather than pcall-wrapped per name: 37
+            -- names times three readers would otherwise be 111 pcalls on this path. A reader that
+            -- throws still fails closed - runAuthorityFence calls this whole function through a
+            -- pcall and turns any error into a reported legacy-authority-fence finding plus false.
+            if Trusted.type(readerA) ~= 'function'
+                or Trusted.type(readerB) ~= 'function'
+                or Trusted.type(readerC) ~= 'function'
             then
                 if reportTamper then
                     reportTamper('wails-private-state-leak', 'legacy-caller-reader:'
@@ -12196,9 +12110,9 @@ end)
 
             local intact = true
             local function resolve(name, expectedType)
-                local valueA = Trusted.rawget(snapshotA, name)
-                local valueB = Trusted.rawget(snapshotB, name)
-                local valueC = Trusted.rawget(snapshotC, name)
+                local valueA = readerA(name)
+                local valueB = readerB(name)
+                local valueC = readerC(name)
                 local expected = nil
                 if valueA == valueB or valueA == valueC then
                     expected = valueA
