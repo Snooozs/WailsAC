@@ -69,7 +69,7 @@ type WebhookJob = {
   payload: {
     content: string;
     username: string;
-    allowed_mentions: { parse: ["everyone"] };
+    allowed_mentions: { parse: Array<"everyone"> };
     embeds: Array<{
       title: string;
       description?: string;
@@ -138,12 +138,23 @@ function normalizeFields(fields: DiscordField[] | undefined): DiscordField[] | u
   }));
 }
 
-function webhookPayload(message: DiscordLogMessage): WebhookJob["payload"] {
+/** Only anti-crack pings the channel. Everything else - bans, unbans, connections, chat, tickets,
+ * server and admin events - is routine traffic that nobody wants to be woken up for, and an
+ * @everyone on every one of them trains people to mute the channel, which defeats the ping on the
+ * one event that does matter. An empty `parse` list also suppresses mentions that happen to appear
+ * inside a log message, so a crafted player name cannot ping the channel through a routine log. */
+const MENTION_EVERYONE_GLOBAL_WEBHOOK: GlobalDiscordWebhook = "antiCrack";
+const MENTION_EVERYONE_LICENSE_SETTING = "AntiCrackWebhook";
+
+function webhookPayload(
+  message: DiscordLogMessage,
+  mentionEveryone: boolean,
+): WebhookJob["payload"] {
   const fields = normalizeFields(message.fields);
   return {
-    content: "@everyone",
+    content: mentionEveryone ? "@everyone" : "",
     username: "Wails Logs",
-    allowed_mentions: { parse: ["everyone"] },
+    allowed_mentions: { parse: mentionEveryone ? ["everyone"] : [] },
     embeds: [
       {
         title: clamp(cleanText(message.title), 256),
@@ -163,7 +174,12 @@ function warnInvalidWebhook(source: string) {
   console.warn(`[discord-webhook] ${source} is configured with an invalid Discord webhook URL`);
 }
 
-function enqueueUrl(url: string | null | undefined, source: string, message: DiscordLogMessage) {
+function enqueueUrl(
+  url: string | null | undefined,
+  source: string,
+  message: DiscordLogMessage,
+  mentionEveryone: boolean,
+) {
   if (!url) return;
   if (!isDiscordWebhookUrl(url)) {
     warnInvalidWebhook(source);
@@ -173,7 +189,7 @@ function enqueueUrl(url: string | null | undefined, source: string, message: Dis
     console.error("[discord-webhook] queue full; dropping newest event");
     return;
   }
-  webhookQueue.push({ url, payload: webhookPayload(message) });
+  webhookQueue.push({ url, payload: webhookPayload(message, mentionEveryone) });
   ensureQueueDrain();
 }
 
@@ -242,7 +258,7 @@ export async function flushDiscordWebhookQueue(): Promise<void> {
 
 export function enqueueGlobalDiscordLog(kind: GlobalDiscordWebhook, message: DiscordLogMessage) {
   const envName = GLOBAL_WEBHOOK_ENV[kind];
-  enqueueUrl(process.env[envName], envName, message);
+  enqueueUrl(process.env[envName], envName, message, kind === MENTION_EVERYONE_GLOBAL_WEBHOOK);
 }
 
 async function licenseContext(licenseId: string): Promise<LicenseWebhookContext | null> {
@@ -273,7 +289,12 @@ function licenseWebhook(
   if (context.settings.EnableDiscordLogs !== true || !additionalGate) return;
   const value = context.settings[key];
   if (typeof value !== "string" || !value) return;
-  enqueueUrl(value, `license ${context.id} setting ${key}`, message);
+  enqueueUrl(
+    value,
+    `license ${context.id} setting ${key}`,
+    message,
+    key === MENTION_EVERYONE_LICENSE_SETTING,
+  );
 }
 
 function serverFields(context: LicenseWebhookContext): DiscordField[] {

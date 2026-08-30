@@ -104,7 +104,7 @@ describe("persistent panel audit", () => {
 });
 
 describe("Discord webhook delivery", () => {
-  it("sends the requested @everyone mention with redirects disabled", async () => {
+  it("delivers a routine log without pinging the channel, with redirects disabled", async () => {
     const fetchMock = successfulFetch();
     vi.stubGlobal("fetch", fetchMock);
     process.env.DISCORD_WEBHOOK_CHAT = globalBanUrl;
@@ -124,9 +124,25 @@ describe("Discord webhook delivery", () => {
       headers: { "content-type": "application/json" },
     });
     const payload = JSON.parse(String(init.body));
+    expect(payload.content).toBe("");
+    // An empty parse list also stops an @everyone inside a log message - a crafted player name,
+    // say - from reaching the channel through a routine webhook.
+    expect(payload.allowed_mentions).toEqual({ parse: [] });
+    expect(payload.embeds[0].description).toBe("Complete message body");
+  });
+
+  it("pings the channel only for anti-crack", async () => {
+    const fetchMock = successfulFetch();
+    vi.stubGlobal("fetch", fetchMock);
+    process.env.DISCORD_WEBHOOK_ANTI_CRACK = globalBanUrl;
+
+    enqueueGlobalDiscordLog("antiCrack", { title: "Integrity failure" });
+    await flushDiscordWebhookQueue();
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const payload = JSON.parse(String(fetchMock.mock.calls[0]![1].body));
     expect(payload.content).toBe("@everyone");
     expect(payload.allowed_mentions).toEqual({ parse: ["everyone"] });
-    expect(payload.embeds[0].description).toBe("Complete message body");
   });
 
   it("fans a ban out to global, public, and configured per-license webhooks with all identifiers", async () => {
@@ -176,6 +192,13 @@ describe("Discord webhook delivery", () => {
       `${licenseBanUrl}?wait=true`,
       `${publicBanUrl}?wait=true`,
     ]);
+    // A ban is routine traffic on all three lanes, global and per-license alike: none of them
+    // pings. Only anti-crack does.
+    for (const [, init] of fetchMock.mock.calls) {
+      const payload = JSON.parse(String(init.body));
+      expect(payload.content).toBe("");
+      expect(payload.allowed_mentions).toEqual({ parse: [] });
+    }
     expect(dbMock.auditEvent.create).toHaveBeenCalledWith({
       data: expect.objectContaining({
         source: "INGRESS",
