@@ -1076,6 +1076,11 @@ eine Resource, die gar nicht mehr lädt). Vor jeder Änderung an `client.lua` ge
    Bootstrap nie wieder beschrieben wird; `scripts/test-wails-security.mjs` beweist die vollständige
    Abdeckung für neun Größen in einer echten Lua-VM. **Nicht angefasst und bewusst so:** die
    Detection-Bodies bleiben auf dem Default-Preset.
+   **v14 messen ohne Migration:** `npm run build:v14` schreibt v14-Syntax-Kopien der drei Chunks
+   nach `dist/v14` (Attribute zurück zu Makros, Shim-Block getauscht) — das Repo bleibt auf v15.
+   Gedacht für einen A/B-Vergleich der Performance, damit die Entscheidung auf Messwerten beruht
+   statt auf dem Aufwand, sie zu bekommen. Ein echter Rückbau würde zusätzlich ~15 Test-Pins auf
+   v15-Syntax betreffen und sollte erst nach der Messung passieren.
    Ebenfalls beachten:
    Luraph deaktiviert `string.dump` funktional – ein Fehlschlag dort ist unter Obfuskation normal
    und darf nur über die Identitätsprüfung der Primitive verziehen werden, nie über ein pauschales
