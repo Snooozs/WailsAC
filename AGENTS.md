@@ -1021,10 +1021,11 @@ deployed/getestet.
   Verifikation, Owner-/Staff-Filter, natürliche Uebergabe, Handoff-Race, Move-Fehler, Prompt-
   Injection und Human-Silence abdecken.
 
-## Arbeiten an `client.lua`: vier bestätigte Fallen
+## Arbeiten an `client.lua`: fünf bestätigte Fallen
 
-Diese vier haben jeweils schon einmal echten Schaden angerichtet (False-Bans auf jedem Join bzw.
-eine Resource, die gar nicht mehr lädt). Vor jeder Änderung an `client.lua` gegenprüfen:
+Diese haben jeweils schon einmal echten Schaden angerichtet (False-Bans auf jedem Join, eine
+Resource, die gar nicht mehr lädt, bzw. eine Detection, die lautlos nie wieder auslöst). Vor jeder
+Änderung an `client.lua` gegenprüfen:
 
 1. **200-aktive-Locals-Grenze pro Function.** Die fusionierte Datei ist aus Compiler-Sicht EINE
    Main Function, also zählt **jedes** Top-Level-`local` in der GESAMTEN Datei gegen dasselbe
@@ -1082,8 +1083,9 @@ eine Resource, die gar nicht mehr lädt). Vor jeder Änderung an `client.lua` ge
    **Drei Blöcke tragen `LPH_JIT_MAX`** (2026-08-30): Gameplay-Cycle-Fence, Native-Exec-Watchdog
    und der globale Integritäts-Watchdog. Alle drei sind hochfrequente, geteilte
    Sicherheitsinfrastruktur ohne Detection-Semantik; der Gameplay-Cycle-Fence ist die am häufigsten
-   ausgeführte gemeinsame Maschinerie (~35 Durchläufe/s allein aus `antiPlayerCrasher` 500–1000ms,
-   `aimBot` und `executorDetection` je 75–135ms), der letzte der größte Sweep im Client
+   ausgeführte gemeinsame Maschinerie (`aimBot` und `executorDetection` je 75–135ms, solange ihre
+   Policy an ist; die übrigen Gameplay-Worker laufen seit 2026-08-30 auf ~2s), der letzte der
+   größte Sweep im Client
    (Public-Native-Baseline/-Backing, 272 `PROTECTED_DYNAMIC_FUNCTION_NAMES`, vier Member-Walks pro
    tiefgefrorener Stdlib-Tabelle). JIT lässt den Block in der VM und senkt nur die
    Bytecode-Security-Passes; `LPH_NO_VIRTUALIZE` gehört dort nicht hin. Der Native-Slot-Sweep läuft
@@ -1102,6 +1104,16 @@ eine Resource, die gar nicht mehr lädt). Vor jeder Änderung an `client.lua` ge
 4. **fengari ist nicht bitgenau Lua 5.4.** Als Test-Orakel meldet es für nativ implementierte
    Funktionen `debug.getinfo(fn,'S').what == 'J'` statt `'C'`. Runtime-Tests deshalb gegen
    `~= 'Lua'` schreiben, nicht gegen exakt `== 'C'`.
+5. **Ein Sample-Intervall ist nie allein änderbar.** Mehrere Worker koppeln stillschweigend
+   Schwellen und Fenster an ihre Poll-Rate, und beide Fehlerrichtungen sind lautlos: ein Fenster,
+   das kleiner wird als zwei Polls, macht die Detection **unerreichbar** (`antiPlayerCrasher`s
+   Reset-Fenster – der Kommentar dort dokumentiert den Fall), und eine Zeit-/Distanzhülle, die
+   unter die Poll-Dauer fällt, erzeugt **Fehlbans** (`legacyMain`s Teleport-Hülle war auf 1500ms
+   gedeckelt und hätte bei 2s Poll jedes schnelle Fahrzeug gebannt). Ebenso ist eine
+   Per-Sample-Distanz wie NoClip V15s `movement >= 1.0` in Wahrheit eine Geschwindigkeit und muss
+   auch so geschrieben sein. Vor jeder Intervalländerung den Body nach `now -`, `elapsed`,
+   `windowMs` und rohen Distanzvergleichen absuchen und die Kopplung im Test als **Beziehung**
+   festhalten, nicht als zweite Magic-Number.
 
 ## Coding-Konventionen (aus dem Altprojekt übernommen, weiterhin gültig)
 

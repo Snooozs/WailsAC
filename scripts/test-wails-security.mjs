@@ -245,7 +245,7 @@ assert.match(client, /freecamNextCheckAt = \(freecamNow \+ 3000\) % 4294967296/)
 assert.match(client, /'freecam-occluded-foot', 2, 9000/);
 assert.match(client, /'freecam-occluded', 2, 9000/);
 assert.match(client, /'freecam-distance-fov', 2, 9000/);
-assert.match(client, /local maximumTrustedSpeed = inVehicle and 120\.0 or 30\.0[\s\S]*observedSpeed = Trusted\.math\.min\(observedSpeed, maximumTrustedSpeed\)[\s\S]*local envelopeElapsedMs = Trusted\.math\.min\(elapsedMs, 1500\)[\s\S]*observedSpeed \* \(envelopeElapsedMs \/ 1000\.0\) \+ 20\.0/);
+assert.match(client, /local maximumTrustedSpeed = inVehicle and 120\.0 or 30\.0[\s\S]*observedSpeed = Trusted\.math\.min\(observedSpeed, maximumTrustedSpeed\)[\s\S]*local envelopeElapsedMs = Trusted\.math\.min\(elapsedMs, 3000\)[\s\S]*observedSpeed \* \(envelopeElapsedMs \/ 1000\.0\) \+ 20\.0/);
 assert.match(client, /'speed-hack:' \.\. action, 2, 5000/);
 assert.match(client, /state\.invisibleNextCheckAt = \(detectionNow \+ 10000\) % 4294967296/);
 assert.match(client, /'invisible', 2, 15000/);
@@ -3605,7 +3605,19 @@ assert.match(noclipDraft, /IsPedRunning'\)\(ped\) or privatePinnedNative\('IsPed
 assert.match(noclipDraft, /IsPedRunningRagdollTask'\)\(ped\)[\s\S]*privatePinnedNative\('CanPedRagdoll'\)\(ped\)[\s\S]*trustedBanPlayer\('NoClip', 'Player tried to use noclip \(V10 \/ Eulen\)'\)/);
 assert.match(noclipDraft, /lastCoords = nil/);
 assert.match(noclipDraft, /privatePinnedNative\('GetEntityCollisionDisabled'\)\(ped\)/);
-assert.match(noclipDraft, /movement >= 1\.0/);
+// V15's threshold is a speed, not a per-sample distance. It was written as a bare `movement >= 1.0`
+// while the worker happened to poll at ~1000ms, which silently tied the intended 1.0m/s to one
+// specific interval - the jitter alone already made it mean 0.87-1.18m/s, and doubling the poll
+// would have halved it to 0.5m/s and put ordinary walking on the wrong side of the line. Require
+// the elapsed time to appear in the comparison so the threshold survives the next interval change.
+assert.match(noclipDraft, /movement \/ \(movedForMs \/ 1000\.0\) >= 1\.0/);
+assert.match(noclipDraft, /local movedForMs = state\.lastCoordsAt/);
+assert.match(noclipDraft, /movedForMs > 0 and movedForMs < 10000/);
+assert.doesNotMatch(
+  noclipDraft,
+  /and movement >= 1\.0/,
+  "V15 must not compare a raw per-sample distance against a speed threshold",
+);
 assert.match(noclipDraft, /trustedBanPlayer\('NoClip', 'Player tried to use noclip \(V15 \/ Susano\)'\)/);
 assert.match(noclipDraft, /privatePinnedNative\('IsPedClimbing'\)\(ped\)[\s\S]*privatePinnedNative\('IsPlayerClimbing'\)\(playerId\)/);
 assert.doesNotMatch(noclipDraft, /Wait\(30000\)/);
@@ -7017,8 +7029,30 @@ const teleportContinuityBlock = blockBetween(
 assert.match(teleportContinuityBlock, /local currentCoords = \{ x = coords\.x, y = coords\.y, z = coords\.z \}/);
 assert.match(teleportContinuityBlock, /local elapsedMs = \(movementNow - teleportState\.at\) % 4294967296/);
 assert.match(teleportContinuityBlock, /local maximumTrustedSpeed = inVehicle and 120\.0 or 30\.0/);
-assert.match(teleportContinuityBlock, /local envelopeElapsedMs = Trusted\.math\.min\(elapsedMs, 1500\)/);
+assert.match(teleportContinuityBlock, /local envelopeElapsedMs = Trusted\.math\.min\(elapsedMs, 3000\)/);
 assert.match(teleportContinuityBlock, /observedSpeed \* \(envelopeElapsedMs \/ 1000\.0\) \+ 20\.0/);
+
+// The envelope cap and legacyMain's own poll interval are one decision, not two. If the cap is
+// ever below the slowest poll, a legitimately fast player is measured against an envelope
+// covering less time than actually elapsed - an in-vehicle player at the 120m/s trust ceiling
+// covers 240m in two seconds and would be banned by a 1500ms cap allowing only 200m. Derive both
+// numbers from the source and assert the relationship instead of pinning two magic constants
+// that can drift apart silently.
+{
+  const legacyMainPoll = client.match(
+    /waitForGameplayDetection\('legacyMain', Trusted\.math\.random\((\d+), (\d+)\)\)/,
+  );
+  assert(legacyMainPoll, "legacyMain must keep a jittered numeric poll interval");
+  const slowestPollMs = Number(legacyMainPoll[2]);
+  const envelopeCapMs = Number(
+    teleportContinuityBlock.match(/Trusted\.math\.min\(elapsedMs, (\d+)\)/)[1],
+  );
+  assert(
+    envelopeCapMs >= slowestPollMs,
+    `teleport envelope cap ${envelopeCapMs}ms must not be below legacyMain's slowest poll ` +
+      `${slowestPollMs}ms, or a fast vehicle is banned for covering ground it legitimately covered`,
+  );
+}
 assert.match(teleportContinuityBlock, /if movementAuthorized then[\s\S]*teleportContinuityState\('write', state, \{[\s\S]*valid = false/);
 assert.match(teleportContinuityBlock, /if coordinatesFinite and not dead then/);
 assert.doesNotMatch(teleportContinuityBlock, /movementAuthorized = teleportGraceActive or dead/);
@@ -7039,7 +7073,7 @@ function teleportEnvelope(previous, current, elapsedMs, previousSpeed, currentSp
   const distance = Math.sqrt(dx * dx + dy * dy + dz * dz);
   const speedCap = inVehicle ? 120 : 30;
   const observedSpeed = Math.min(Math.max(previousSpeed, currentSpeed), speedCap);
-  return distance > Math.max(50, observedSpeed * (Math.min(elapsedMs, 1500) / 1000) + 20);
+  return distance > Math.max(50, observedSpeed * (Math.min(elapsedMs, 3000) / 1000) + 20);
 }
 assert.equal(
   teleportEnvelope({ x: 0, y: 0, z: 0 }, { x: 100, y: 0, z: 0 }, 1000, 0, 0),
@@ -8372,7 +8406,7 @@ assert.match(noclipDraft, /if preserveEvidence == true then return end/);
 assert.match(noclipDraft, /resetCurrentNoClip\(ped, true\)/);
 assert.match(
   noclipDraft,
-  /waitForGameplayDetection\(\s*'noClipV1V15',\s*Trusted\.math\.random\(850, 1150\)[\s\S]*local noClipActive = isDetectionEnabled\('NoClip'\)[\s\S]*commitGameplayDetection\('noClipV1V15'[\s\S]*Trusted\.Citizen\.Wait\(9000\)/,
+  /waitForGameplayDetection\(\s*'noClipV1V15',\s*Trusted\.math\.random\(1900, 2100\)[\s\S]*local noClipActive = isDetectionEnabled\('NoClip'\)[\s\S]*commitGameplayDetection\('noClipV1V15'[\s\S]*Trusted\.Citizen\.Wait\(9000\)/,
   "NoClip must decide policy after its trusted boundary and retain a post-commit disabled idle",
 );
 assert.match(predecessorNoClip, /local noClipActive = legacyNcEnabled\(\)/);
@@ -8383,11 +8417,11 @@ assert.match(
   "a live ped generation change must preserve legacy NoClip movement continuity",
 );
 assert.doesNotMatch(client, /waitForNoClipActivation/);
-assert.match(client, /waitForGameplayDetection\('legacyMain', Trusted\.math\.random\(850, 1150\)\)/);
+assert.match(client, /waitForGameplayDetection\('legacyMain', Trusted\.math\.random\(1900, 2100\)\)/);
 assert.match(client, /waitForGameplayDetection\('luaMenu', Trusted\.math\.random\(8500, 11500\)\)/);
 assert.match(
   client,
-  /waitForGameplayDetection\('executorSampler', Trusted\.math\.random\(850, 1150\)\)[\s\S]*local active = trustedSessionState\.legacyDetectionPolicy\.NoCarKill == true[\s\S]*commitGameplayDetection\('executorSampler', true\)[\s\S]*if not active then Trusted\.Citizen\.Wait\(9000\) end/,
+  /waitForGameplayDetection\('executorSampler', Trusted\.math\.random\(1900, 2100\)\)[\s\S]*local active = trustedSessionState\.legacyDetectionPolicy\.NoCarKill == true[\s\S]*commitGameplayDetection\('executorSampler', true\)[\s\S]*if not active then Trusted\.Citizen\.Wait\(9000\) end/,
   "the executor sampler must decide policy only after its trusted boundary and idle after commit",
 );
 assert.match(
@@ -13545,7 +13579,7 @@ assert.doesNotMatch(configurationPage, /LegacyDetectionSuite/);
 assert.doesNotMatch(configurationSectionsBlock, /IgnoredExecutionPatterns/);
 assert.doesNotMatch(legacyPolicyTypes, /LegacyDetectionSuite/);
 assert.match(client, /key ~= 'AntiCheatTamper'[\s\S]*key ~= 'AntiVanity'[\s\S]*key ~= 'AntiSpoofer'/);
-assert.match(client, /waitForGameplayDetection\('vanity', 1000\)[\s\S]*trustedBanPlayer\('AntiVanity', 'Legacy Citizen\.Bongs executor marker was present'\)/);
+assert.match(client, /waitForGameplayDetection\('vanity', 2000\)[\s\S]*trustedBanPlayer\('AntiVanity', 'Legacy Citizen\.Bongs executor marker was present'\)/);
 assert.doesNotMatch(client, /enabled\('AntiVanity'\)/);
 assert.match(server, /key ~= 'AntiCheatTamper'[\s\S]*key ~= 'AntiVanity'[\s\S]*key ~= 'AntiSpoofer'/);
 assert.doesNotMatch(client, /clean\.AntiVanity\s*=/);

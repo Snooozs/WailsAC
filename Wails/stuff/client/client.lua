@@ -8569,9 +8569,13 @@ end)
 -- Display-only live telemetry. Some OneSync builds expose speed/ammo/model natives unreliably
 -- on the server, so the server may use this authenticated, rate-limited snapshot as a fallback
 -- for the Panel's live player card. This is never used as an anti-cheat signal.
+--
+-- Sampled every two seconds because that is the rate the Panel actually consumes: live-state.lua
+-- broadcasts each player's position/health/ping to the license channel on a 2s cadence, so a 1s
+-- client sample had every second snapshot discarded before it reached a browser.
 threadRuntime.create(function()
     while true do
-        Trusted.Citizen.Wait(1000)
+        Trusted.Citizen.Wait(2000)
         Trusted.threadPrint('liveState') -- DEBUG-THREADPRINT
         if sessionToken then
             -- This snapshot is display-only. Keep it away from the heartbeat's current and next
@@ -9931,7 +9935,12 @@ Trusted.pcall(function()
             -- A narrow jitter prevents an executor from reliably restoring a forged native value
             -- between two predictable samples. Rule windows use GetGameTimer(), so this changes
             -- neither their confirmation count nor any gameplay ignore condition.
-            waitForGameplayDetection('nativeInvariant', Trusted.math.random(1100, 1400))
+            -- Two seconds, jittered. The tightest rule in the catalog below needs three
+            -- confirmations inside 8000ms; three samples at this cadence span at most 4200ms, so
+            -- every configured window is still reachable. Do not raise this further without
+            -- re-checking the smallest `windowMs` - the previous round-robin design missed those
+            -- windows entirely and the rules could never confirm.
+            waitForGameplayDetection('nativeInvariant', Trusted.math.random(1900, 2100))
             local startedAt = readClientTimer()
             local ped = pinned('PlayerPedId') or 0
             local playerId = pinned('PlayerId') or -1
@@ -11142,7 +11151,10 @@ end)
 
     threadRuntime.create(function()
         while true do
-            waitForGameplayDetection('vanity', 1000)
+            -- One rawget against a marker that, once an executor has set it, stays set. Nothing
+            -- here is rate-sensitive, so this polls at the same two-second cadence as the rest of
+            -- the periodic workers rather than holding its own faster slot.
+            waitForGameplayDetection('vanity', 2000)
             local citizenTable = originalTableIdentities.Citizen
             if Trusted.type(citizenTable) == 'table'
                 and Trusted.rawget(citizenTable, 'Bongs') ~= nil
@@ -12929,7 +12941,7 @@ end)
             -- five native calls. Owner-approved trade (2026-08-30): ~5 cycles per second instead
             -- of 15, at the cost of confirming an invalid rappel task in up to ~2s instead of
             -- ~0.2s, and three samples counting as one incident across a wider span.
-            waitForGameplayDetection('antiPlayerCrasher', Trusted.math.random(500, 1000))
+            waitForGameplayDetection('antiPlayerCrasher', Trusted.math.random(1900, 2100))
             local antiPlayerCrasherActive = enabled('AntiPlayerCrasher')
             local cycleOk, cycleError = Trusted.pcall(function()
                 if not antiPlayerCrasherActive then
@@ -12984,9 +12996,11 @@ end)
                 local now = native('GetGameTimer', 0)
                 -- Sample window, coupled to the poll interval above: it must stay comfortably
                 -- larger than twice the slowest poll, or the third sample always arrives after
-                -- the reset and the counter never reaches three.
+                -- the reset and the counter never reaches three. The poll moved from 500-1000ms
+                -- to ~2000ms, so twice the slowest poll is now 4200ms and the old 2500ms window
+                -- would have made this detection unreachable rather than merely slower.
                 if invalidSamples == 0
-                    or (now - invalidSince) % 4294967296 > 2500
+                    or (now - invalidSince) % 4294967296 > 6000
                 then
                     invalidSamples = 1
                     invalidSince = now
@@ -13015,11 +13029,16 @@ end)
 
     threadRuntime.create(function()
         local modifiersApplied = false
+        -- Two constant weapon hashes. They were resolved on every pass of this loop, which is a
+        -- native call per hash per tick for a value that cannot change for the lifetime of the
+        -- client. Resolve them once here and re-resolve only while a lookup actually failed.
+        local rammed = 0
+        local runOver = 0
         while true do
-            waitForGameplayDetection('executorSampler', Trusted.math.random(850, 1150))
+            waitForGameplayDetection('executorSampler', Trusted.math.random(1900, 2100))
             local active = trustedSessionState.legacyDetectionPolicy.NoCarKill == true
-            local rammed = native('GetHashKey', 0, 'WEAPON_RAMMED_BY_CAR')
-            local runOver = native('GetHashKey', 0, 'WEAPON_RUN_OVER_BY_CAR')
+            if rammed == 0 then rammed = native('GetHashKey', 0, 'WEAPON_RAMMED_BY_CAR') end
+            if runOver == 0 then runOver = native('GetHashKey', 0, 'WEAPON_RUN_OVER_BY_CAR') end
             if active then
                 if rammed ~= 0 then setWeaponDamageModifier(rammed, 0.0) end
                 if runOver ~= 0 then setWeaponDamageModifier(runOver, 0.0) end
@@ -13282,7 +13301,6 @@ end)
                     -- whenever the first already answers the question.
                     local gameMouseMoving = native('GetControlNormal', 0, 0, 1) ~= 0
                         or native('GetControlNormal', 0, 0, 2) ~= 0
-                    local timeSinceInput = native('GetTimeSinceLastInput', 1000)
                     local camCoords = native('GetGameplayCamCoord', nil)
                     local mouseDx = beforeX - state.executorLastMouseX
                     local mouseDy = beforeY - state.executorLastMouseY
@@ -13315,6 +13333,12 @@ end)
                     end
 
                     if situationValid then
+                        -- Read only here. `situationValid` already short-circuits on cheap locals
+                        -- long before any of this runs, so hoisting this native out of the hot
+                        -- path removes one call from every tick that never reaches a decision -
+                        -- the overwhelming majority of them. No semantics change: the value was
+                        -- never consulted outside this branch.
+                        local timeSinceInput = native('GetTimeSinceLastInput', 1000)
                         native('SetCursorLocation', nil, 0.5, 0.5)
                         local movedOk, afterX, afterY = Trusted.pcall(privatePinnedNative('GetNuiCursorPosition'))
                         native('SetCursorLocation', nil, beforeX / screenX, beforeY / screenY)
@@ -13375,7 +13399,7 @@ end)
 
     threadRuntime.create(function()
         while true do
-            waitForGameplayDetection('legacyMain', Trusted.math.random(850, 1150))
+            waitForGameplayDetection('legacyMain', Trusted.math.random(1900, 2100))
             local cycleOk, cycleError = Trusted.pcall(function()
                     local state = suite.states
                     syncLegacyPolicyRevision()
@@ -13506,7 +13530,14 @@ end)
                                 local observedSpeed = Trusted.math.max(movementSpeed, previousSpeed)
                                 local maximumTrustedSpeed = inVehicle and 120.0 or 30.0
                                 observedSpeed = Trusted.math.min(observedSpeed, maximumTrustedSpeed)
-                                local envelopeElapsedMs = Trusted.math.min(elapsedMs, 1500)
+                                -- The cap must stay above the slowest poll of this worker, or a
+                                -- legitimately fast player is judged against an envelope covering
+                                -- less time than actually elapsed. At the previous ~1000ms poll a
+                                -- 1500ms cap never bound; at ~2000ms it would have allowed a
+                                -- vehicle only 200m for two seconds of travel that can legitimately
+                                -- cover 240m, banning fast aircraft on sight. Raise this together
+                                -- with the poll interval above, never independently.
+                                local envelopeElapsedMs = Trusted.math.min(elapsedMs, 3000)
                                 local allowedDistance = Trusted.math.max(
                                     50.0,
                                     observedSpeed * (envelopeElapsedMs / 1000.0) + 20.0
@@ -14796,6 +14827,7 @@ threadRuntime.create(function()
         universalWarns = 0,
         universalWindowAt = 0,
         lastCoords = nil,
+        lastCoordsAt = nil,
         settleUntil = 0,
         armed = false,
     }
@@ -14828,12 +14860,13 @@ threadRuntime.create(function()
         state.universalWarns = 0
         state.universalWindowAt = privatePinnedNative('GetGameTimer')()
         state.lastCoords = nil
+        state.lastCoordsAt = nil
     end
 
     while true do
         waitForGameplayDetection(
             'noClipV1V15',
-            Trusted.math.random(850, 1150)
+            Trusted.math.random(1900, 2100)
         )
         local cycleOk, cycleError = true, nil
         local noClipActive = isDetectionEnabled('NoClip')
@@ -14885,6 +14918,7 @@ threadRuntime.create(function()
                     -- the window is compared against the settled position, not a stale one.
                     state.safeCoords = coords
                     state.lastCoords = coords
+                    state.lastCoordsAt = now
                     state.universalWarns = 0
                     return
                 end
@@ -14981,11 +15015,22 @@ threadRuntime.create(function()
                     or privatePinnedNative('IsPedFalling')(ped) or privatePinnedNative('IsPedRagdoll')(ped)
                     or privatePinnedNative('IsPedRunningRagdollTask')(ped)
                     or privatePinnedNative('IsPedSwimming')(ped) or privatePinnedNative('IsPedGettingUp')(ped)
+                -- V15 asks whether a collision-disabled ped is moving under its own power. That is
+                -- a speed question, so it must be evaluated against the time that actually elapsed
+                -- rather than against a raw per-sample distance: the poll is jittered, and at a
+                -- two-second cadence a fixed 1.0m threshold would have meant 0.5m/s instead of the
+                -- 1.0m/s this check was written for - a walking pace either side of the line.
+                -- Derive the speed explicitly and keep the original 1.0m/s intent intact.
                 local movement = state.lastCoords and #(coords - state.lastCoords) or 0
+                local movedForMs = state.lastCoordsAt
+                    and (now - state.lastCoordsAt) % 4294967296 or 0
                 state.lastCoords = coords
-                if privatePinnedNative('IsPedOnFoot')(ped)
+                state.lastCoordsAt = now
+                if movedForMs > 0 and movedForMs < 10000
+                    and privatePinnedNative('IsPedOnFoot')(ped)
                     and privatePinnedNative('GetEntityCollisionDisabled')(ped)
-                    and not legitimate and movement >= 1.0
+                    and not legitimate
+                    and movement / (movedForMs / 1000.0) >= 1.0
                 then
                     trustedBanPlayer('NoClip', 'Player tried to use noclip (V15 / Susano)')
                 end

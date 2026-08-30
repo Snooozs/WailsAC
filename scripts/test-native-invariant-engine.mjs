@@ -44,7 +44,7 @@ assert.match(client, /connectionGeneration = connectionGeneration/);
 assert.match(client, /policyRevision = detectionConfigRevision/);
 assert.match(client, /for ruleIndex = 1, #rules do\s*\n\s*local rule = rules\[ruleIndex\]/);
 assert.doesNotMatch(client, /local nextRule = 1|nextRule = nextRule % #rules/);
-assert.match(client, /waitForGameplayDetection\('nativeInvariant', Trusted\.math\.random\(1100, 1400\)\)/);
+assert.match(client, /waitForGameplayDetection\('nativeInvariant', Trusted\.math\.random\(1900, 2100\)\)/);
 assert.match(client, /nativeInvariant = \{ pulse = 0, committed = 0 \}/);
 assert.match(client, /catalogNative\('IsPedArmed', '\(ped,7\)', 'boolean'/);
 assert.match(client, /catalogNative\('GetSelectedPedWeapon', '\(ped\)', 'hash'/);
