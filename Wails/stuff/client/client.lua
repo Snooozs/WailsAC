@@ -18,21 +18,15 @@ local trustedChunkEnvironment = _ENV
 
 if not LPH_OBFUSCATED then
 
-    LPH_JIT = function(...) return ... end
+    -- Luraph v15 moved every per-function macro to an LPH_ATTRIBUTES attribute, and it reserves
+    -- the LPH_ prefix: shimming a name that is not a real v15 macro is a hard compiler error, so
+    -- the old v14 list (LPH_JIT*/LPH_NO_VIRTUALIZE/LPH_ENCFUNC/...) must not come back here.
+    LPH_ATTRIBUTES = function() end
+    -- Attribute constructors used in the bodies below. Luraph consumes LPH_ATTRIBUTES at compile
+    -- time and never evaluates these; they exist only so the same source runs unobfuscated.
+    VM = function() end
+    PRESET = function() end
 
-
-    LPH_JIT_MAX = function(...) return ... end
-    LPH_JIT_ULTRA = function(...) return ... end
-
-    LPH_NO_VIRTUALIZE = function(...) return ... end
-    LPH_NO_UPVALUES = function(f) return(function(...) return f(...) end) end
-    LPH_ENCFUNC = function(...) return ... end
-    LPH_FUNCENC = function(...) return ... end
-    LPH_ENCSTR = function(...) return ... end
-    LPH_STRENC = function(...) return ... end
-    LPH_ENCNUM = function(...) return ... end
-    LPH_NUMENC = function(...) return ... end
-    LPH_HOOK_FIX = function(...) return ... end
     LPH_CRASH = function() return print(debug.traceback()) end
 
 end
@@ -294,25 +288,43 @@ do
         -- level, Luraph's own generic interpreter-dispatch closure - its real upvalues are Luraph's
         -- bytecode/constant tables, not this file's local `captured`. debug.getupvalue was therefore
         -- correctly reporting the truth about a virtualized closure; the check just wasn't testing
-        -- what it thought it was testing. LPH_NO_VIRTUALIZE keeps this one closure's real compiled
+        -- what it thought it was testing. The VM(NONE) attribute keeps this one closure's real compiled
         -- form literal even under Luraph (same technique already used for chunkEnvironmentGuard
         -- further below, for the identical reason: debug-introspection semantics need a genuine,
         -- unvirtualized closure to mean anything). This is not a weaker check - debugProbe is
         -- disposable/local-only and never does anything security-relevant itself, so exempting it
         -- from virtualization costs nothing while making the introspection primitives it tests
         -- (debug.getupvalue/debug.getinfo) mean what they're supposed to mean again.
-        local captured = {}
-        local debugProbe = LPH_NO_VIRTUALIZE(function() return captured end)
-        local upvalueName, upvalueValue = debug.getupvalue(debugProbe, 1)
-        if bootstrapType(upvalueName) ~= 'string' or upvalueValue ~= captured then
-            return 'debug.getupvalue'
-        end
-        local debugInfo = debug.getinfo(debugProbe, 'S')
-        if bootstrapType(debugInfo) ~= 'table' then
-            return 'debug.getinfo:not-table:' .. bootstrapType(debugInfo)
-        end
-        if bootstrapType(debugInfo.short_src) ~= 'string' or debugInfo.what ~= 'Lua' then
-            return 'debug.getinfo:what=' .. bootstrapTostring(debugInfo.what)
+        -- The probe and the value it captures MUST live in the same non-virtualized scope. When
+        -- `captured` was a local of this (virtualized) enclosing function, the non-virtualized
+        -- probe captured it across the VM boundary, Luraph marshalled it, and the identity no
+        -- longer matched - rejecting every joiner with exactly the "debug.getupvalue" fault this
+        -- check is supposed to raise only for a genuine runtime defect. Attributes are inherited,
+        -- so the inner closure needs no marker of its own.
+        -- Cells are located by VALUE, never by index: Luraph strips upvalue names, and on an
+        -- unobfuscated build the LPH_ATTRIBUTES call is a real global read that adds an _ENV cell.
+        local debugProbeOk, debugProbeFault = (function() LPH_ATTRIBUTES(VM(NONE))
+            local captured = {}
+            local debugProbe = function() return captured end
+            local capturedFound = false
+            for probeIndex = 1, 8 do
+                local upvalueName, upvalueValue = debug.getupvalue(debugProbe, probeIndex)
+                if upvalueName == nil then break end
+                if bootstrapType(upvalueName) ~= 'string' then return false, 'debug.getupvalue' end
+                if upvalueValue == captured then capturedFound = true end
+            end
+            if not capturedFound then return false, 'debug.getupvalue' end
+            local debugInfo = debug.getinfo(debugProbe, 'S')
+            if bootstrapType(debugInfo) ~= 'table' then
+                return false, 'debug.getinfo:not-table:' .. bootstrapType(debugInfo)
+            end
+            if bootstrapType(debugInfo.short_src) ~= 'string' or debugInfo.what ~= 'Lua' then
+                return false, 'debug.getinfo:what=' .. bootstrapTostring(debugInfo.what)
+            end
+            return true
+        end)()
+        if not debugProbeOk then
+            return debugProbeFault
         end
 
         -- `string.dump` is an independent provenance primitive: it produces a binary chunk for a
@@ -337,14 +349,14 @@ do
         -- true in every real deployment, so trusting it blindly would remove this entire layer for
         -- 100% of production traffic - exactly where it matters most, and exactly the "just disable
         -- the check" shortcut that reopens the hole this file exists to close.
-        -- Same LPH_NO_VIRTUALIZE reasoning as debugProbe above, applied preemptively: string.dump
+        -- Same VM(NONE) reasoning as debugProbe above, applied preemptively: string.dump
         -- extracts a closure's actual compiled bytecode, so if THIS closure were left virtualized,
         -- a successful dump would capture Luraph's interpreter dispatch bytecode instead of a
         -- normal compiled closure - an unrelated, second way for this self-test to misfire under a
         -- real Luraph build that hasn't been observed yet (the getupvalue failure above returned
         -- before ever reaching this code), but there is no reason to wait for a third failed report
         -- to apply a fix that is already known-correct.
-        local dumpOk, dumped = bootstrapPcall(string.dump, LPH_NO_VIRTUALIZE(function() return true end), true)
+        local dumpOk, dumped = bootstrapPcall(string.dump, function() LPH_ATTRIBUTES(VM(NONE)) return true end, true)
         if dumpOk == true then
             if bootstrapType(dumped) == 'string' and string.byte(dumped, 1) == 27 then return nil end
             return 'string.dump-header'
@@ -1064,8 +1076,8 @@ local Trusted = {
         ReturnResultAnyway = nativeSnapshot.Citizen and nativeSnapshot.Citizen.ReturnResultAnyway,
     },
     PublicSurface = {
-        deny = LPH_NO_VIRTUALIZE(function() return nil end),
-        denyLoader = LPH_NO_VIRTUALIZE(function() return nil, 'blocked' end),
+        deny = function() LPH_ATTRIBUTES(VM(NONE)) return nil end,
+        denyLoader = function() LPH_ATTRIBUTES(VM(NONE)) return nil, 'blocked' end,
         globalOverrides = {},
     },
 }
@@ -1085,16 +1097,27 @@ then
 end
 
 -- Validate the ACTUAL post-obfuscation blocker identities before even the temporary public
--- CreateThread slot below can expose one. LPH_NO_VIRTUALIZE is expected to preserve zero Lua
--- upvalues; if a future Luraph build changes that contract, stop the whole fused chunk and emit the
--- unconditional bootstrap-compromise signal instead of publishing an interpreter-state closure.
+-- CreateThread slot below can expose one. VM(NONE) is expected to leave these blockers with no
+-- capturable state; if a future Luraph build changes that contract, stop the whole fused chunk and
+-- emit the unconditional bootstrap-compromise signal instead of publishing an interpreter-state
+-- closure.
 do
+    -- What must never be reachable here is Wails state. An unobfuscated build additionally carries
+    -- an _ENV upvalue, because the LPH_ATTRIBUTES call in these blockers' bodies is an ordinary
+    -- global read until Luraph consumes it - that one cell holds the chunk environment the caller
+    -- already has, so it is the single tolerated exception. Everything else still fails closed.
     local function blockerHasUpvalues(fn)
         if Trusted.type(fn) ~= 'function' or Trusted.type(Trusted.debug.getupvalue) ~= 'function' then
             return true
         end
-        local inspected, upvalueName = Trusted.pcall(Trusted.debug.getupvalue, fn, 1)
-        return not inspected or upvalueName ~= nil
+        for blockerIndex = 1, 8 do
+            local inspected, upvalueName, upvalueValue =
+                Trusted.pcall(Trusted.debug.getupvalue, fn, blockerIndex)
+            if not inspected then return true end
+            if upvalueName == nil then return false end
+            if upvalueValue ~= globalEnvironment then return true end
+        end
+        return true
     end
     if blockerHasUpvalues(Trusted.PublicSurface.deny)
         or blockerHasUpvalues(Trusted.PublicSurface.denyLoader)
@@ -1916,8 +1939,23 @@ local waitForGameplayDetection, commitGameplayDetection = (function()
             end
             local _, ownerThread, ownerCaller, generation, present, intact =
                 tripletReader(ownersA, ownersB, ownersC, workerName)
+            -- The coroutine is the authority here, not the call stack. `ownerCaller` is the genuine
+            -- worker function, handed to declare/bind inside the private scheduler wrapper. The
+            -- fence can only offer what debug.getinfo(2) reports, and under a virtualizing
+            -- obfuscator that is the VM's dispatch closure, never this file's worker function.
+            -- Requiring the two to be equal did not make this stronger, it made it unsatisfiable on
+            -- every obfuscated build (Luraph v15, 2026-08-29) - the same structural mistake as the
+            -- native-provenance check removed on 2026-07-25. Gating it on LPH_OBFUSCATED was
+            -- rejected on purpose: that disables the layer for 100% of production traffic.
+            -- What still holds: a foreign coroutine cannot match ownerThread, the owner slot must
+            -- hold a real registered function, and the fence keeps comparing its OWN caller
+            -- observation across wait/resume (pendingCaller below), so a swap inside the thread
+            -- between those two points stays visible - that comparison uses one mechanism on both
+            -- sides. What is knowingly given up: noticing that a different function inside the
+            -- already-owned coroutine entered the fence at all.
             return present and intact == true and generation == 0
-                and ownerThread == runningThread and ownerCaller == caller
+                and Trusted.type(ownerCaller) == 'function'
+                and ownerThread == runningThread
         end
     end
     local waitOwnerValidator = makeOwnerValidator(
@@ -3112,7 +3150,7 @@ end
 -- is destroyed, the recovery path must not depend on a virtual machine that may consult that same
 -- environment. Every callable used after the comparison is a trusted local captured above.
 local CHUNK_ENVIRONMENT_HOOK_CHECK_INTERVAL_MS = 1000
-local chunkEnvironmentGuard = LPH_NO_VIRTUALIZE(function()
+local chunkEnvironmentGuard = function() LPH_ATTRIBUTES(VM(NONE))
     local hookCheckTicks = 0
     local hookCheckEveryTicks = Trusted.math.floor(CHUNK_ENVIRONMENT_HOOK_CHECK_INTERVAL_MS / 250)
     while true do
@@ -3140,7 +3178,7 @@ local chunkEnvironmentGuard = LPH_NO_VIRTUALIZE(function()
             securityThreadPulses.chunkEnvironment = securityThreadPulses.chunkEnvironment + 1
         end
     end
-end)
+end
 Trusted.pcall(threadRuntime.create, chunkEnvironmentGuard)
 
 local function flushTamperReport()
@@ -4953,42 +4991,45 @@ local function initNativeExecValidation()
                         or Trusted.type(record.registration) ~= 'table'
                         or Trusted.type(record.networked) ~= 'boolean'
                         or Trusted.type(record.hadSafeForNet) ~= 'boolean'
+                        or Trusted.type(record.callbackCells) ~= 'table'
                     then
                         reportTamper('wails-private-state-leak', 'event-canonical-record:'
                             .. Trusted.tostring(recordIndex))
                     elseif recordActive == true then
-                        local callbackCells = 0
-                        for upvalueIndex = 1, 32 do
+                        -- Verify the three callback cells by the POSITIONS bound at registration
+                        -- time, never by upvalue name. Luraph strips upvalue names even from an
+                        -- non-virtualized closure, so the previous name comparison counted
+                        -- zero of three on every real obfuscated build and reported an
+                        -- authenticated hard tamper finding for all 27 protected events on every
+                        -- join - while the unobfuscated build passed. Value identity against
+                        -- innerCallback is the property this audit actually needs; the names were
+                        -- only ever a way to find the cells, and internalAddEventHandler now does
+                        -- that once while the closure is provably pristine.
+                        local callbackCells = record.callbackCells
+                        for cellIndex = 1, #callbackCells do
+                            local upvalueIndex = callbackCells[cellIndex]
                             local readOk, upvalueName, upvalueValue = Trusted.pcall(
                                 trustedDebugReferenceBaseline.getupvalue,
                                 record.callback,
                                 upvalueIndex
                             )
-                            if not readOk or upvalueName == nil then break end
-                            if upvalueName == 'callbackA'
-                                or upvalueName == 'callbackB'
-                                or upvalueName == 'callbackC'
-                            then
-                                callbackCells = callbackCells + 1
-                                if upvalueValue ~= record.innerCallback then
-                                    Trusted.pcall(
-                                        trustedDebugReferenceBaseline.setupvalue,
-                                        record.callback,
-                                        upvalueIndex,
-                                        record.innerCallback
-                                    )
-                                    reportTamper(
-                                        'wails-private-state-leak',
-                                        'event-callback-ledger:' .. record.eventName
-                                    )
-                                end
+                            if not readOk or upvalueName == nil then
+                                reportTamper(
+                                    'wails-private-state-leak',
+                                    'event-callback-shape:' .. record.eventName
+                                )
+                            elseif upvalueValue ~= record.innerCallback then
+                                Trusted.pcall(
+                                    trustedDebugReferenceBaseline.setupvalue,
+                                    record.callback,
+                                    upvalueIndex,
+                                    record.innerCallback
+                                )
+                                reportTamper(
+                                    'wails-private-state-leak',
+                                    'event-callback-ledger:' .. record.eventName
+                                )
                             end
-                        end
-                        if callbackCells ~= 3 then
-                            reportTamper(
-                                'wails-private-state-leak',
-                                'event-callback-shape:' .. record.eventName
-                            )
                         end
                         local expected = expectedByEvent[record.eventName]
                         if not expected then
@@ -5127,6 +5168,7 @@ protectedHandlerLedger = (function()
         local key = Trusted.rawget(record, 'key')
         local callback = Trusted.rawget(record, 'callback')
         local innerCallback = Trusted.rawget(record, 'innerCallback')
+        local callbackCells = Trusted.rawget(record, 'callbackCells')
         local registration = Trusted.rawget(record, 'registration')
         local networked = Trusted.rawget(record, 'networked')
         local hadSafeForNet = Trusted.rawget(record, 'hadSafeForNet')
@@ -5139,6 +5181,7 @@ protectedHandlerLedger = (function()
             readerKey,
             readerCallback,
             readerInnerCallback,
+            readerCallbackCells,
             readerRegistration,
             readerNetworked,
             readerHadSafeForNet,
@@ -5147,12 +5190,12 @@ protectedHandlerLedger = (function()
         )
             return function()
                 return readerEventName, readerEntry, readerHandlers, readerKey, readerCallback,
-                    readerInnerCallback, readerRegistration, readerNetworked, readerHadSafeForNet,
-                    readerSafeForNet, readerRetirable
+                    readerInnerCallback, readerCallbackCells, readerRegistration, readerNetworked,
+                    readerHadSafeForNet, readerSafeForNet, readerRetirable
             end
         end)(
-            eventName, entry, handlers, key, callback, innerCallback, registration, networked,
-            hadSafeForNet, safeForNet, retirable
+            eventName, entry, handlers, key, callback, innerCallback, callbackCells, registration,
+            networked, hadSafeForNet, safeForNet, retirable
         )
         return (function(
             expectedReader,
@@ -5162,6 +5205,7 @@ protectedHandlerLedger = (function()
             expectedKey,
             expectedCallback,
             expectedInnerCallback,
+            expectedCallbackCells,
             expectedRegistration,
             expectedNetworked,
             expectedHadSafeForNet,
@@ -5170,11 +5214,12 @@ protectedHandlerLedger = (function()
         )
             return function()
                 local currentEventName, currentEntry, currentHandlers, currentKey, currentCallback,
-                    currentInnerCallback, currentRegistration, currentNetworked,
-                    currentHadSafeForNet, currentSafeForNet, currentRetirable = reader()
+                    currentInnerCallback, currentCallbackCells, currentRegistration,
+                    currentNetworked, currentHadSafeForNet, currentSafeForNet,
+                    currentRetirable = reader()
                 return currentEventName, currentEntry, currentHandlers, currentKey, currentCallback,
-                    currentInnerCallback, currentRegistration, currentNetworked,
-                    currentHadSafeForNet, currentSafeForNet, currentRetirable,
+                    currentInnerCallback, currentCallbackCells, currentRegistration,
+                    currentNetworked, currentHadSafeForNet, currentSafeForNet, currentRetirable,
                     reader == expectedReader
                     and currentEventName == expectedEventName
                     and currentEntry == expectedEntry
@@ -5182,6 +5227,7 @@ protectedHandlerLedger = (function()
                     and currentKey == expectedKey
                     and currentCallback == expectedCallback
                     and currentInnerCallback == expectedInnerCallback
+                    and currentCallbackCells == expectedCallbackCells
                     and currentRegistration == expectedRegistration
                     and currentNetworked == expectedNetworked
                     and currentHadSafeForNet == expectedHadSafeForNet
@@ -5189,15 +5235,16 @@ protectedHandlerLedger = (function()
                     and currentRetirable == expectedRetirable
             end
         end)(
-            reader, eventName, entry, handlers, key, callback, innerCallback, registration,
-            networked, hadSafeForNet, safeForNet, retirable
+            reader, eventName, entry, handlers, key, callback, innerCallback, callbackCells,
+            registration, networked, hadSafeForNet, safeForNet, retirable
         )
     end
 
     local function readRecordCapsule(capsule)
         if Trusted.type(capsule) ~= 'function' then return nil, false end
-        local ok, eventName, entry, handlers, key, callback, innerCallback, registration,
-            networked, hadSafeForNet, safeForNet, retirable, intact = Trusted.pcall(capsule)
+        local ok, eventName, entry, handlers, key, callback, innerCallback, callbackCells,
+            registration, networked, hadSafeForNet, safeForNet, retirable, intact =
+            Trusted.pcall(capsule)
         if not ok or intact ~= true then return nil, false end
         return {
             eventName = eventName,
@@ -5206,6 +5253,7 @@ protectedHandlerLedger = (function()
             key = key,
             callback = callback,
             innerCallback = innerCallback,
+            callbackCells = callbackCells,
             registration = registration,
             networked = networked,
             hadSafeForNet = hadSafeForNet,
@@ -5488,13 +5536,13 @@ local internalAddEventHandler = function(eventName, callback, retirable, allowLo
     local invokingResourceC = protectedDynamicFunctions.GetInvokingResource
     local invokingResourceD = protectedDynamicFunctions.GetInvokingResource
     local invokingResourceE = protectedDynamicFunctions.GetInvokingResource
-    -- LPH_NO_VIRTUALIZE, for the reason AGENTS.md trap 3 spells out: the canonical-record audit
+    -- VM(NONE), for the reason AGENTS.md trap 3 spells out: the canonical-record audit
     -- reads this closure's own upvalues by name (callbackA/B/C, see the event-callback-shape
     -- check) and Luraph's virtualization replaces them with its interpreter's cells. The audit then
     -- counts zero of three and reports authenticated tamper - a false ban for every joiner on an
     -- obfuscated build, while an unobfuscated one passes. Keeping this one wrapper as real compiled
     -- bytecode is the same trade already made for debugProbe and chunkEnvironmentGuard.
-    local wrappedCallback = LPH_NO_VIRTUALIZE(function(...)
+    local wrappedCallback = function(...) LPH_ATTRIBUTES(VM(NONE))
         local trustedCallback = nil
         if callbackA == callbackB or callbackA == callbackC then
             trustedCallback = callbackA
@@ -5650,7 +5698,7 @@ local internalAddEventHandler = function(eventName, callback, retirable, allowLo
             return
         end
         return Trusted.table.unpack(results, 2, results.n)
-    end)
+    end
     local registrationOk, registration = Trusted.pcall(
         privateInternalApis.AddEventHandler,
         eventName,
@@ -5681,6 +5729,32 @@ local internalAddEventHandler = function(eventName, callback, retirable, allowLo
         return registration
     end
 
+    -- Bind the three callbackA/B/C cells by position, once, while this closure is still exactly
+    -- what this chunk just built. `callback` is a per-registration closure, so no other upvalue of
+    -- wrappedCallback can hold it: identity alone locates the cells without ever reading a name.
+    -- A build whose obfuscator folds or lifts them yields fewer than three and is logged as build
+    -- drift, NOT latched as a finding - a Cfx/Luraph contract change must never ban a whole server,
+    -- and wrappedCallback's own call-time majority vote still repairs and reports a swapped cell.
+    local callbackCells = {}
+    for upvalueIndex = 1, 64 do
+        local readOk, upvalueName, upvalueValue = Trusted.pcall(
+            trustedDebugReferenceBaseline.getupvalue,
+            wrappedCallback,
+            upvalueIndex
+        )
+        if not readOk or upvalueName == nil then break end
+        if upvalueValue == callback then
+            callbackCells[#callbackCells + 1] = upvalueIndex
+        end
+    end
+    if #callbackCells ~= 3 then
+        Trusted.devLog(Trusted.string.format(
+            'event-callback cell binding for %s: %s of 3 - callback-cell auditing degraded for this build',
+            Trusted.tostring(eventName),
+            Trusted.tostring(#callbackCells)
+        ))
+    end
+
     local record = {
         eventName = eventName,
         entry = entry,
@@ -5688,6 +5762,7 @@ local internalAddEventHandler = function(eventName, callback, retirable, allowLo
         key = key,
         callback = wrappedCallback,
         innerCallback = callback,
+        callbackCells = callbackCells,
         registration = registration,
         networked = networked,
         hadSafeForNet = Trusted.rawget(entry, 'safeForNet') ~= nil,
@@ -6175,7 +6250,7 @@ end
 -- addition/removal invalidates and rebuilds the plan, so this changes allocation cost, not the
 -- authenticated integrity semantics.
 Trusted.detectionFingerprintKeyPlans = Trusted.setmetatable({}, { __mode = 'k' })
-local detectionConfigFingerprint = LPH_JIT_MAX(function(config, legacyPolicy)
+local detectionConfigFingerprint = function(config, legacyPolicy) LPH_ATTRIBUTES(PRESET(FAST))
     local hash1, hash2 = 104729, 130363
     local function mix(value)
         hash1 = (hash1 * 131 + value) % 2147483647
@@ -6247,7 +6322,7 @@ local detectionConfigFingerprint = LPH_JIT_MAX(function(config, legacyPolicy)
     end
     if not visit(config) or not visit(legacyPolicy) then return nil end
     return Trusted.tostring(hash1) .. ':' .. Trusted.tostring(hash2)
-end)
+end
 
 local function isValidPolicyRevision(revision)
     return Trusted.type(revision) == 'number'
@@ -7214,13 +7289,13 @@ local function hexToBytes(hex)
     return Trusted.table.concat(parts)
 end
 
-local bytesToHex = LPH_JIT_MAX(function(value)
+local bytesToHex = function(value) LPH_ATTRIBUTES(PRESET(FAST))
     local parts = {}
     for i = 1, #value do
         parts[i] = Trusted.string.format('%02x', Trusted.string.byte(value, i))
     end
     return Trusted.table.concat(parts)
-end)
+end
 
 -- Decodes and validates a JSON array of hex-encoded 32-byte keys (from wails:init or the
 -- authoritative server heartbeat-refill event) - nil (not a partial array) on any malformed entry, matching
@@ -7259,7 +7334,7 @@ local POLY_P_LIMBS = {
 -- Packs up to 17 bytes (LE), optionally with one extra "1" bit appended right after the data (the
 -- per-block padding RFC 8439 §2.5.1 requires), into POLY_NUM_LIMBS limbs, LSB-first. Never holds
 -- more than ~20 bits in the rolling buffer at once.
-local polyBytesToLimbs = LPH_JIT_MAX(function(data, addPadBit)
+local polyBytesToLimbs = function(data, addPadBit) LPH_ATTRIBUTES(PRESET(FAST))
     local limbs = {}
     for i = 1, POLY_NUM_LIMBS do limbs[i] = 0 end
     local bitBuffer, bitCount, limbIndex = 0, 0, 1
@@ -7279,11 +7354,11 @@ local polyBytesToLimbs = LPH_JIT_MAX(function(data, addPadBit)
         limbs[limbIndex] = bitBuffer % POLY_LIMB_SIZE
     end
     return limbs
-end)
+end
 
 -- Inverse of polyBytesToLimbs, fixed at 16 output bytes - only used after the accumulator has
 -- already been reduced to fit in 128 bits.
-local polyLimbsToBytes16 = LPH_JIT_MAX(function(limbs)
+local polyLimbsToBytes16 = function(limbs) LPH_ATTRIBUTES(PRESET(FAST))
     local bytes = {}
     local bitBuffer, bitCount, byteIndex = 0, 0, 1
     for i = 1, POLY_NUM_LIMBS do
@@ -7301,10 +7376,10 @@ local polyLimbsToBytes16 = LPH_JIT_MAX(function(limbs)
         byteIndex = byteIndex + 1
     end
     return Trusted.table.concat(bytes)
-end)
+end
 
 -- RFC 8439 §2.5.1 clamp, applied directly to the raw r bytes before limb-splitting.
-local polyClampR = LPH_JIT_MAX(function(rBytes)
+local polyClampR = function(rBytes) LPH_ATTRIBUTES(PRESET(FAST))
     local b = {}
     for i = 1, 16 do b[i] = Trusted.string.byte(rBytes, i) end
     b[4] = b[4] % 16
@@ -7317,11 +7392,11 @@ local polyClampR = LPH_JIT_MAX(function(rBytes)
     local parts = {}
     for i = 1, 16 do parts[i] = Trusted.string.char(b[i]) end
     return Trusted.table.concat(parts)
-end)
+end
 
 -- h = (h + block) * r mod (2^130 - 5), all in 13-bit limbs. Every intermediate product/sum here
 -- stays comfortably under 2^40 - see the header comment above for why that matters in plain Lua.
-local polyBlock = LPH_JIT_MAX(function(h, blockLimbs, r)
+local polyBlock = function(h, blockLimbs, r) LPH_ATTRIBUTES(PRESET(FAST))
     for i = 1, POLY_NUM_LIMBS do h[i] = h[i] + blockLimbs[i] end
 
     local d = {}
@@ -7359,17 +7434,17 @@ local polyBlock = LPH_JIT_MAX(function(h, blockLimbs, r)
         end
     end
     for i = 1, POLY_NUM_LIMBS do h[i] = out[i] end
-end)
+end
 
-local polyLimbsGE = LPH_JIT_MAX(function(a, b)
+local polyLimbsGE = function(a, b) LPH_ATTRIBUTES(PRESET(FAST))
     for i = POLY_NUM_LIMBS, 1, -1 do
         if a[i] > b[i] then return true end
         if a[i] < b[i] then return false end
     end
     return true
-end)
+end
 
-local polyLimbsSub = LPH_JIT_MAX(function(a, b)
+local polyLimbsSub = function(a, b) LPH_ATTRIBUTES(PRESET(FAST))
     local out = {}
     local borrow = 0
     for i = 1, POLY_NUM_LIMBS do
@@ -7378,9 +7453,9 @@ local polyLimbsSub = LPH_JIT_MAX(function(a, b)
         out[i] = v
     end
     return out
-end)
+end
 
-local poly1305Mac = LPH_JIT_MAX(function(msg, otk)
+local poly1305Mac = function(msg, otk) LPH_ATTRIBUTES(PRESET(FAST))
     local r = polyBytesToLimbs(polyClampR(Trusted.string.sub(otk, 1, 16)), false)
     local s = Trusted.string.sub(otk, 17, 32)
 
@@ -7407,7 +7482,7 @@ local poly1305Mac = LPH_JIT_MAX(function(msg, otk)
         carry = Trusted.math.floor(sum / 256)
     end
     return Trusted.table.concat(mac)
-end)
+end
 
 -- zumserver: the trusted captured TriggerServerEvent reference, not the bare global - same
 -- reasoning as flushTamperReport above, a same-environment wrapper/no-op on the bare global must
@@ -8121,7 +8196,7 @@ if Trusted.registerInstalledActionExport then
             then
                 trustedSessionState.installedNetworkObservationTimes[observationKey] = now
                 if sessionToken and transportSessionId and transportEpoch then
-                    internalTriggerServerEvent(
+                        internalTriggerServerEvent(
                         'wails:installedActionObservation',
                         invokingResource,
                         nativeName,

@@ -1032,8 +1032,30 @@ eine Resource, die gar nicht mehr lädt). Vor jeder Änderung an `client.lua` ge
    generische Interpreter-Dispatch-Closure – `debug.getupvalue`/`debug.getinfo` berichten dann
    wahrheitsgemäß über etwas ganz anderes als die Closure, die man prüfen wollte. Genau das hat
    auf echten Kunden-Builds jeden Joiner über `library-semantics:debug.getupvalue` gebannt. Jede
-   Closure, die sich selbst inspiziert, braucht `LPH_NO_VIRTUALIZE(...)` (so gelöst für
-   `debugProbe`, die `string.dump`-Test-Closure und `chunkEnvironmentGuard`). Ebenfalls beachten:
+   Closure, die sich selbst inspiziert, muss unvirtualisiert bleiben (so gelöst für
+   `debugProbe`, die `string.dump`-Test-Closure und `chunkEnvironmentGuard`).
+   **Seit dem Wechsel auf Luraph v15 ist das ein Attribut, kein Makro:**
+   `function(...) LPH_ATTRIBUTES(VM(NONE)) ... end` statt `LPH_NO_VIRTUALIZE(function(...) ... end)`,
+   und `PRESET(FAST)` statt `LPH_JIT`/`LPH_JIT_MAX`. Das Attribut muss die **erste Anweisung im
+   Funktionskörper** sein und wird an verschachtelte Funktionen vererbt. v15 kennt die alten Makros
+   nicht mehr und bricht mit `Unknown macro` ab; umgekehrt versteht v14 die Attributsyntax nicht.
+   Zwei Folgefallen, beide bereits behoben, aber beim nächsten Umbau wieder relevant: der
+   Attributaufruf ist im **unobfuskierten** Build ein echter Global-Zugriff, die Funktion trägt
+   dadurch ein zusätzliches `_ENV`-Upvalue. `debugProbe` darf deshalb nicht mehr auf Index 1 prüfen
+   (Wert-Identität statt Position), und `blockerHasUpvalues` toleriert genau diese eine
+   `_ENV`-Zelle, sonst schlägt der fail-closed Bootstrap-Check im Dev-Build an.
+   Upvalue-**Namen** werden ohnehin gestrippt – nichts darf Zellen über ihren Namen identifizieren
+   (siehe die positionsgebundene Bindung der `callbackA/B/C`-Zellen in `internalAddEventHandler`).
+   **Und der Call-Stack ist unter Virtualisierung ebenfalls nicht beobachtbar:** `debug.getinfo(2)`
+   liefert Luraphs Dispatcher-Closure, nie die aufrufende Wails-Funktion. Der Gameplay-Cycle-Fence
+   verglich damit die Worker-Identität und wies dadurch auf v15 **jeden** Worker ab; er ist seit
+   2026-08-29 auf die Coroutine als Autorität umgestellt (`ownerThread == runningThread`, Owner-Slot
+   muss weiterhin eine echte registrierte Funktion halten). Bewusst aufgegeben: zu bemerken, dass
+   eine *andere Funktion innerhalb des bereits besessenen Coroutine* den Fence betritt. Ein
+   `if LPH_OBFUSCATED then überspringen` wurde ausdrücklich verworfen – das legt die Schicht für
+   100% des Produktivtraffics still. Vor jedem neuen Stack- oder Closure-Introspektions-Check:
+   dieselbe Frage stellen, sonst ist es der nächste Massen-Fehlalarm.
+   Ebenfalls beachten:
    Luraph deaktiviert `string.dump` funktional – ein Fehlschlag dort ist unter Obfuskation normal
    und darf nur über die Identitätsprüfung der Primitive verziehen werden, nie über ein pauschales
    `if LPH_OBFUSCATED then return true end` (das würde den Check für 100% des Produktionstraffics

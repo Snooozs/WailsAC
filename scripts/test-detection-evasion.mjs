@@ -27,7 +27,11 @@ assert.match(
 assert.doesNotMatch(client, /waitForNoClipActivation/);
 assert.match(client, /gameplayWorkers = \{[\s\S]*resourceLiveness = \{ pulse = 0, committed = 0 \}/);
 assert.match(client, /Trusted\.rawset\(threadRuntime, 'registerGameplayWorkerOwner', registerOwner\)/);
-assert.match(client, /local function makeOwnerValidator\(readerA, readerB, readerC, readerD, readerE\)[\s\S]*ownerThread == runningThread and ownerCaller == caller/);
+// Coroutine-anchored, not stack-anchored: debug.getinfo(2) reports the obfuscator's dispatch
+// closure rather than the worker, so a caller-identity comparison here rejects every legitimate
+// worker on a real build (Luraph v15, 2026-08-29). The owner slot must still hold a real function.
+assert.match(client, /local function makeOwnerValidator\(readerA, readerB, readerC, readerD, readerE\)[\s\S]*Trusted\.type\(ownerCaller\) == 'function'[\s\S]*ownerThread == runningThread/);
+assert.doesNotMatch(client, /ownerCaller == caller/);
 assert.match(client, /local waitOwnerValidator = makeOwnerValidator\([\s\S]*local commitOwnerValidator = makeOwnerValidator\(/);
 assert.match(client, /gameplay-cycle-owner-reference/);
 assert.doesNotMatch(client, /local function verifyOrConsumeCycle\(/);

@@ -273,7 +273,15 @@ stall its first server request and leave clients at "Awaiting scripts".
 
 Steps:
   1. Upload each file above to Luraph's web UI (https://luraph.com) individually.
-  2. Recommended settings: a standard/strong Lua 5.4 preset suitable for FXServer's Lua VM.
+  2. Obfuscation Node: v15. Target Version: FiveM. These sources use the v15 attribute syntax
+     (LPH_ATTRIBUTES) and will NOT compile on v14, which still expects the removed LPH_JIT_MAX /
+     LPH_NO_VIRTUALIZE macros.
+     Leave these OFF, each for a concrete reason:
+       - Static Environment: the client rewrites globals and restores its own _ENV on purpose.
+       - VM Compression: needs load/loadstring at runtime, which the bootstrap denies.
+       - Use Debug Library: the public debug table is replaced by deny wrappers, so a VM that
+         reaches for debug at runtime collides with the resource's own protection.
+       - Intense VM Structure: pure runtime cost, and throughput was never the constraint.
      Verify the obfuscated output still loads under FXServer's fx_version 'cerulean' runtime
      before shipping — sanity-check in a local test server first.
   3. Download the obfuscated output for each file and REPLACE the corresponding verbatim file

@@ -8,21 +8,13 @@
 
 if not LPH_OBFUSCATED then
 
-    LPH_JIT = function(...) return ... end
-
-
-    LPH_JIT_MAX = function(...) return ... end
-    LPH_JIT_ULTRA = function(...) return ... end
-
-    LPH_NO_VIRTUALIZE = function(...) return ... end
-    LPH_NO_UPVALUES = function(f) return(function(...) return f(...) end) end
-    LPH_ENCFUNC = function(...) return ... end
-    LPH_FUNCENC = function(...) return ... end
-    LPH_ENCSTR = function(...) return ... end
-    LPH_STRENC = function(...) return ... end
-    LPH_ENCNUM = function(...) return ... end
-    LPH_NUMENC = function(...) return ... end
-    LPH_HOOK_FIX = function(...) return ... end
+    -- Luraph v15 moved every per-function macro to an LPH_ATTRIBUTES attribute, and it reserves
+    -- the LPH_ prefix: shimming a name that is not a real v15 macro is a hard compiler error, so
+    -- the old v14 list (LPH_JIT*/LPH_NO_VIRTUALIZE/LPH_ENCFUNC/...) must not come back here.
+    LPH_ATTRIBUTES = function() end
+    -- Attribute constructors used in the bodies below. Luraph consumes LPH_ATTRIBUTES at compile
+    -- time and never evaluates these; they exist only so the same source runs unobfuscated.
+    PRESET = function() end
     LPH_CRASH = function() return print(debug.traceback()) end
 
 end
@@ -466,7 +458,7 @@ function WailsSessionSecurityPrivate.validBrowserGeneration(value)
             and value:match('^[0-9a-f]+$') ~= nil)
 end
 WailsSessionSecurityPrivate.detectionFingerprintKeyPlans = setmetatable({}, { __mode = 'k' })
-WailsSessionSecurityPrivate.detectionConfigFingerprint = LPH_JIT_MAX(function(config, legacyPolicy)
+WailsSessionSecurityPrivate.detectionConfigFingerprint = function(config, legacyPolicy) LPH_ATTRIBUTES(PRESET(FAST))
     if type(config) ~= 'table' or type(legacyPolicy) ~= 'table' then return nil end
     local hash1, hash2 = 104729, 130363
     local function mix(value)
@@ -525,7 +517,7 @@ WailsSessionSecurityPrivate.detectionConfigFingerprint = LPH_JIT_MAX(function(co
     end
     if not visit(config) or not visit(legacyPolicy) then return nil end
     return tostring(hash1) .. ':' .. tostring(hash2)
-end)
+end
 function WailsSessionSecurityPrivate.validateDetectionConfiguration(config)
     if type(config) ~= 'table' then return nil end
     local clean = {}
@@ -570,6 +562,10 @@ function WailsSessionSecurityPrivate.validateRuntimeSettings(settings)
         EnableAntiBackdoors = true,
         StopServerWhenDetected = true,
         AutoClientLoader = true,
+        -- Admin-only in the Panel, ordinary booleans on the wire: the trust boundary is the
+        -- authenticated snapshot, so nothing here needs to know who flipped them.
+        DevMode = true,
+        AutoUpdate = true,
     }
     local clean = {}
     local seen = 0
@@ -804,14 +800,14 @@ function WailsSessionSecurityPrivate.resolveDetectionConfig(revision, currentCon
     end
     return nil
 end
-WailsSessionSecurityPrivate.bytesToHex = LPH_JIT_MAX(function(value)
+WailsSessionSecurityPrivate.bytesToHex = function(value) LPH_ATTRIBUTES(PRESET(FAST))
     if type(value) ~= 'string' then return nil end
     local out = {}
     for index = 1, #value do
         out[index] = ('%02x'):format(value:byte(index))
     end
     return table.concat(out)
-end)
+end
 local transportWatch = {} -- [playerSrc] = server-owned encrypted carrier liveness state
 -- Client liveness heartbeat (user-authored; redesigned 2026-07-24 to authenticate-only via Poly1305
 -- instead of ChaCha20-encrypting the counter - see the block near sendClientInit and
@@ -2059,6 +2055,8 @@ function WailsSessionSecurityPrivate.commitPolicySnapshot(snapshot, broadcast)
     detectionConfig = snapshot.configuration
     WailsSessionSecurityPrivate.legacyDetectionPolicy = snapshot.legacyDetectionPolicy
     Wails.RuntimeSettings = snapshot.runtimeSettings
+    -- Before the snapshot dump, so a policy that just turned diagnostics on shows its own arrival.
+    WailsSessionSecurityPrivate.applyRuntimeAdminSettings(snapshot.runtimeSettings)
     WailsSessionSecurityPrivate.logPolicySnapshot(snapshot, 'policy applied')
     gameplayProofEnabled = effectiveGameplayProofEnabled
     WailsSessionSecurityPrivate.controlPlanePolicyRevision = snapshot.policyRevision
@@ -2367,7 +2365,12 @@ end
 -- (pushed to it via wailsSetLogMode at boot), so the whole resource has exactly one switch.
 -- Always ship with DEV = false.
 -- ---------------------------------------------------------------------------
-local DEV = false -- TEMPORARY for native-watch diagnosis, 2026-07-16 — flip back to false before shipping
+-- Boot default only. The authenticated policy snapshot owns this from the first successful
+-- connect onwards (see applyRuntimeAdminSettings below): it is an admin-only entry in
+-- RuntimeLicenseSettings, so staff can turn diagnostics on for one license from the Panel instead
+-- of shipping a build with the flag flipped. Everything before that first snapshot - bootstrap,
+-- auth, a failed connect - stays on this value, which is why it must remain false.
+local DEV = false
 
 -- Auto-update on boot: hardcoded switch (customers only get the pre-built zip, no server.cfg knob).
 -- ON by default. Set to false in code to disable. When on, the resource pulls the latest signed
@@ -2377,6 +2380,17 @@ local DEV = false -- TEMPORARY for native-watch diagnosis, 2026-07-16 — flip b
 -- restarting mid-session is exactly what this must not do right now. Flip back to true only right
 -- before a real customer-facing build, never as a routine edit.
 local AUTO_UPDATE = true
+
+-- Both flags become policy the moment an authenticated snapshot commits. Defined here rather than
+-- at the commit site because these two locals are declared above it; the commit function only ever
+-- runs after the whole chunk loaded, so calling forward through this table is safe.
+-- Deliberately NOT applied to the self-heal path: that runs on a hard auth failure, where no
+-- snapshot exists and the boot default has to decide whether a broken fleet may repair itself.
+WailsSessionSecurityPrivate.applyRuntimeAdminSettings = function(runtimeSettings)
+    if type(runtimeSettings) ~= 'table' then return end
+    DEV = runtimeSettings.DevMode == true
+    AUTO_UPDATE = runtimeSettings.AutoUpdate == true
+end
 
 local WAILS_TAG = '^0[^1Wails^0] '
 
@@ -8712,7 +8726,7 @@ local POLY_P_LIMBS = {
     POLY_LIMB_SIZE - 1, POLY_LIMB_SIZE - 1, POLY_LIMB_SIZE - 1, POLY_LIMB_SIZE - 1, POLY_LIMB_SIZE - 1,
 }
 
-local polyBytesToLimbs = LPH_JIT_MAX(function(data, addPadBit)
+local polyBytesToLimbs = function(data, addPadBit) LPH_ATTRIBUTES(PRESET(FAST))
     local limbs = {}
     for i = 1, POLY_NUM_LIMBS do limbs[i] = 0 end
     local bitBuffer, bitCount, limbIndex = 0, 0, 1
@@ -8732,9 +8746,9 @@ local polyBytesToLimbs = LPH_JIT_MAX(function(data, addPadBit)
         limbs[limbIndex] = bitBuffer % POLY_LIMB_SIZE
     end
     return limbs
-end)
+end
 
-local polyLimbsToBytes16 = LPH_JIT_MAX(function(limbs)
+local polyLimbsToBytes16 = function(limbs) LPH_ATTRIBUTES(PRESET(FAST))
     local bytes = {}
     local bitBuffer, bitCount, byteIndex = 0, 0, 1
     for i = 1, POLY_NUM_LIMBS do
@@ -8752,9 +8766,9 @@ local polyLimbsToBytes16 = LPH_JIT_MAX(function(limbs)
         byteIndex = byteIndex + 1
     end
     return table.concat(bytes)
-end)
+end
 
-local polyClampR = LPH_JIT_MAX(function(rBytes)
+local polyClampR = function(rBytes) LPH_ATTRIBUTES(PRESET(FAST))
     local b = {}
     for i = 1, 16 do b[i] = string.byte(rBytes, i) end
     b[4] = b[4] % 16
@@ -8767,9 +8781,9 @@ local polyClampR = LPH_JIT_MAX(function(rBytes)
     local parts = {}
     for i = 1, 16 do parts[i] = string.char(b[i]) end
     return table.concat(parts)
-end)
+end
 
-local polyBlock = LPH_JIT_MAX(function(h, blockLimbs, r)
+local polyBlock = function(h, blockLimbs, r) LPH_ATTRIBUTES(PRESET(FAST))
     for i = 1, POLY_NUM_LIMBS do h[i] = h[i] + blockLimbs[i] end
 
     local d = {}
@@ -8806,17 +8820,17 @@ local polyBlock = LPH_JIT_MAX(function(h, blockLimbs, r)
         end
     end
     for i = 1, POLY_NUM_LIMBS do h[i] = out[i] end
-end)
+end
 
-local polyLimbsGE = LPH_JIT_MAX(function(a, b)
+local polyLimbsGE = function(a, b) LPH_ATTRIBUTES(PRESET(FAST))
     for i = POLY_NUM_LIMBS, 1, -1 do
         if a[i] > b[i] then return true end
         if a[i] < b[i] then return false end
     end
     return true
-end)
+end
 
-local polyLimbsSub = LPH_JIT_MAX(function(a, b)
+local polyLimbsSub = function(a, b) LPH_ATTRIBUTES(PRESET(FAST))
     local out = {}
     local borrow = 0
     for i = 1, POLY_NUM_LIMBS do
@@ -8825,9 +8839,9 @@ local polyLimbsSub = LPH_JIT_MAX(function(a, b)
         out[i] = v
     end
     return out
-end)
+end
 
-local poly1305Mac = LPH_JIT_MAX(function(msg, otk)
+local poly1305Mac = function(msg, otk) LPH_ATTRIBUTES(PRESET(FAST))
     local r = polyBytesToLimbs(polyClampR(otk:sub(1, 16)), false)
     local s = otk:sub(17, 32)
 
@@ -8854,7 +8868,7 @@ local poly1305Mac = LPH_JIT_MAX(function(msg, otk)
         carry = math.floor(sum / 256)
     end
     return table.concat(mac)
-end)
+end
 
 -- Position-indexed, not FIFO-consumed: any given counter value always maps to the same batch
 -- slot regardless of what happened to messages before or after it, so one ordinary lost heartbeat
@@ -9395,6 +9409,7 @@ local function validateNativeWatchPulse(
     end
     return true
 end
+
 
 RegisterNetEvent('machmaldieseseinedingoderso')
 AddEventHandler('machmaldieseseinedingoderso', function(plaintext, tag)

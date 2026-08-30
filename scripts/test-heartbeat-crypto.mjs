@@ -77,7 +77,9 @@ function hexToBytesJs(hex) {
 
 function macWithLua(polyBlock, otk, message) {
   const script = `
-local LPH_JIT_MAX = function(fn) return fn end
+local function LPH_ATTRIBUTES() end
+local function PRESET() end
+local NONE, FAST
 -- client.lua snapshots these helpers at bootstrap.  The extracted production
 -- Poly1305 block deliberately uses those locals rather than the live libraries,
 -- so supply equivalent immutable bindings in this isolated Lua VM.
@@ -164,7 +166,9 @@ function callHeartbeatKeyForCounter(batchKeysHex, startCounter, counter) {
 local heartbeatKeyBatches = {
     [1] = { startCounter = ${startCounter}, keys = { ${batchKeysHex.map((h) => luaStringLiteral(hexToBytesJs(h))).join(",")} } },
 }
-local LPH_JIT_MAX = function(fn) return fn end
+local function LPH_ATTRIBUTES() end
+local function PRESET() end
+local NONE, FAST
 ${serverPolyAndLookup}
 local key = heartbeatKeyForCounter(1, ${counter})
 if key == nil then return "NIL" end
@@ -226,12 +230,12 @@ console.log("Tamper rejection (flipped plaintext byte changes the tag): PASS");
 
 const clientFingerprintBlock = extract(
   client,
-  "local detectionConfigFingerprint = LPH_JIT_MAX(function(config, legacyPolicy)",
+  "local detectionConfigFingerprint = function(config, legacyPolicy) LPH_ATTRIBUTES(PRESET(FAST))",
   "local function isValidPolicyRevision",
 );
 const serverFingerprintBlock = extract(
   server,
-  "WailsSessionSecurityPrivate.detectionConfigFingerprint = LPH_JIT_MAX(function(config, legacyPolicy)",
+  "WailsSessionSecurityPrivate.detectionConfigFingerprint = function(config, legacyPolicy) LPH_ATTRIBUTES(PRESET(FAST))",
   "function WailsSessionSecurityPrivate.recordDetectionConfigSnapshot",
 );
 const clientV9SerializerBlock = extract(
@@ -271,7 +275,9 @@ local Trusted = {
 }
 Trusted.detectionFingerprintKeyPlans = {}
 local WailsSessionSecurityPrivate = { detectionFingerprintKeyPlans = {} }
-local function LPH_JIT_MAX(fn) return fn end
+local function LPH_ATTRIBUTES() end
+local function PRESET() end
+local NONE, FAST
 ${fingerprintBlock}
 local config = {}
 ${assignments.map(([key, value]) => `config[${luaStringLiteral(Buffer.from(key, "utf8"))}] = ${value ? "true" : "false"}`).join("\n")}
@@ -330,7 +336,9 @@ local Trusted = {
     detectionFingerprintKeyPlans = {},
 }
 local WailsSessionSecurityPrivate = { detectionFingerprintKeyPlans = {} }
-local function LPH_JIT_MAX(fn) return fn end
+local function LPH_ATTRIBUTES() end
+local function PRESET() end
+local NONE, FAST
 ${fingerprintBlock}
 local fingerprint = ${isServer ? "WailsSessionSecurityPrivate.detectionConfigFingerprint" : "detectionConfigFingerprint"}
 local config = { NoClip = true, AntiTamper = false }
@@ -386,7 +394,9 @@ local Trusted = {
     string = { byte = string.byte, format = string.format },
 }
 Trusted.detectionFingerprintKeyPlans = {}
-local function LPH_JIT_MAX(fn) return fn end
+local function LPH_ATTRIBUTES() end
+local function PRESET() end
+local NONE, FAST
 ${clientFingerprintBlock}
 local sessionToken = "0123456789abcdef0123456789abcdef"
 local transportSessionId = "${"b2".repeat(16)}"
@@ -590,12 +600,14 @@ for (const [label, invalidPlaintext] of [
 const serverPolicyHistoryBlock = extract(
   server,
   "function WailsSessionSecurityPrivate.timerDelta",
-  "WailsSessionSecurityPrivate.bytesToHex = LPH_JIT_MAX(function(value)",
+  "WailsSessionSecurityPrivate.bytesToHex = function(value) LPH_ATTRIBUTES(PRESET(FAST))",
 );
 const policyHistoryResult = runLua(`
 local now = 100
 local function GetGameTimer() return now end
-local function LPH_JIT_MAX(fn) return fn end
+local function LPH_ATTRIBUTES() end
+local function PRESET() end
+local NONE, FAST
 local WailsSessionSecurityPrivate = {
     timerModulus = 4294967296,
     timerHalfRange = 2147483648,
