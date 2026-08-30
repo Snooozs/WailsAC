@@ -30,15 +30,15 @@ export type GlobalDiscordWebhook =
   | "admin";
 
 const GLOBAL_WEBHOOK_ENV: Record<GlobalDiscordWebhook, string> = {
-  tickets: "https://discord.com/api/webhooks/1543599003164475442/QhlBL2JtEKjq0hdhSxFmZixgLNBkvjhQ0_bZ6YkiJR8xCJIiXvIsC8-MOrk2ml29oKCc",
-  chat: "https://discord.com/api/webhooks/1543599047703531630/jLVIBJ8i1S-kL9GvtQ30_AUi0yIYyc1V6wNkAMaOQUSl3cqcvL_4MgSZ8PJsc2lp43qB",
-  players: "https://discord.com/api/webhooks/1543599094440927272/9g7M4QH1V2vl-iF_AXsHKsRGe1V9U4kxnqS8nDlKy_C95b4iCHWOg54dAHNBcVfNKn5I",
-  bans: "https://discord.com/api/webhooks/1543599127718264986/RgZ7nQePNFU7pvP0tEuVqAZB4mD23RQ6MaPwKTNFl6CBNANAm93xC3eWlocD63XnOgcM",
-  unbans: "https://discord.com/api/webhooks/1543599174837215383/XCerAlI6zL8uiNbHaNbNtBQ1i9nkPUDE13JFclRxpBSnziPYLZLJy_Z_m3pzIDk_UArM",
-  publicBans: "https://discord.com/api/webhooks/1543599206428844072/Ycui0Yn5kvbMx0QVMDW3fQrBKEouWMi1WVcB-KgaQ0mAQZ9NladIpz81DkHRdlAVwnqW",
-  antiCrack: "https://discord.com/api/webhooks/1543599238251020298/qfQvCrFbUE1Dm5rlSY2Fil0fb2PtBbRzOgHhI_zjmDJdBRHcu4aQL5qiY0CGqUsQd4ku",
-  server: "https://discord.com/api/webhooks/1543599275626463253/yV-YDq9XhHmNIDfWSGM0GI4osqO5Zbn6bDVt7xdEXV81e24OtpgSq8W-OQwQjdQ9K5o4",
-  admin: "https://discord.com/api/webhooks/1543599305234059395/KINZAWmb_5ontAAaLKJDmqRTF7aXeGKhEi1-UyUxg2QlP5rHRnsnd4PtF2Fs5Ar3nz2T",
+  tickets: "DISCORD_WEBHOOK_TICKETS",
+  chat: "DISCORD_WEBHOOK_CHAT",
+  players: "DISCORD_WEBHOOK_PLAYERS",
+  bans: "DISCORD_WEBHOOK_BANS",
+  unbans: "DISCORD_WEBHOOK_UNBANS",
+  publicBans: "DISCORD_WEBHOOK_PUBLIC_BANS",
+  antiCrack: "DISCORD_WEBHOOK_ANTI_CRACK",
+  server: "DISCORD_WEBHOOK_SERVER",
+  admin: "DISCORD_WEBHOOK_ADMIN",
 };
 
 const ALLOWED_DISCORD_HOSTS = new Set([
