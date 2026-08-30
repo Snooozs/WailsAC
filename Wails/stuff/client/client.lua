@@ -3575,6 +3575,12 @@ threadRuntime.create(LPH_JIT_MAX(function()
         end
         Trusted.profilerScopeEnd() -- DEBUG-PROFILERSCOPE
         Trusted.profilerScopeBegin('integrity:dynamicNames') -- DEBUG-PROFILERSCOPE
+        -- Bound once for this sub-tick from the same Trusted slots the literal calls elsewhere
+        -- in this body use, and used only inside the two sliced loops below - together they are
+        -- roughly 350 table indices per sub-tick that were pure lookup. Safe because the body
+        -- never yields: nothing can swap a Trusted slot between binding and use, which is the
+        -- property the literal form exists to guarantee in the first place.
+        local sweepRawget, sweepRawset, sweepNext = Trusted.rawget, Trusted.rawset, Trusted.next
         local dynamicFirst, dynamicLast = integritySlice(#PROTECTED_DYNAMIC_FUNCTION_NAMES, phase)
         for dynamicIndex = dynamicFirst, dynamicLast do
             local name = PROTECTED_DYNAMIC_FUNCTION_NAMES[dynamicIndex]
@@ -3588,8 +3594,8 @@ threadRuntime.create(LPH_JIT_MAX(function()
                 if reportTamper then reportTamper('dynamic-native-slot', 'private:' .. name) end
             end
             local trusted = Trusted.PublicSurface.globalOverrides[name] or privateExpected
-            if trusted and Trusted.rawget(globalEnvironment, name) ~= trusted then
-                Trusted.rawset(globalEnvironment, name, trusted)
+            if trusted and sweepRawget(globalEnvironment, name) ~= trusted then
+                sweepRawset(globalEnvironment, name, trusted)
                 if reportTamper then reportTamper('dynamic-native-slot', name) end
             end
         end
@@ -3616,30 +3622,30 @@ threadRuntime.create(LPH_JIT_MAX(function()
             local backing = frozenTableBackings[tableName]
             local baseline = frozenTableBaselines[tableName]
             local proxy = frozenTableProxies[tableName]
-            if original and Trusted.rawget(globalEnvironment, tableName) ~= original then
-                Trusted.rawset(globalEnvironment, tableName, original)
+            if original and sweepRawget(globalEnvironment, tableName) ~= original then
+                sweepRawset(globalEnvironment, tableName, original)
                 if reportTamper then reportTamper('global-library-slot', tableName) end
             end
             if original and backing and baseline then
-                for member, trustedValue in Trusted.next, baseline do
-                    if Trusted.rawget(original, member) ~= trustedValue then
-                        Trusted.rawset(original, member, trustedValue)
+                for member, trustedValue in sweepNext, baseline do
+                    if sweepRawget(original, member) ~= trustedValue then
+                        sweepRawset(original, member, trustedValue)
                         if reportTamper then reportTamper('global-library-member', tableName .. '.' .. Trusted.tostring(member)) end
                     end
-                    if Trusted.rawget(backing, member) ~= trustedValue then
-                        Trusted.rawset(backing, member, trustedValue)
+                    if sweepRawget(backing, member) ~= trustedValue then
+                        sweepRawset(backing, member, trustedValue)
                         if reportTamper then reportTamper('library-public-backing', tableName .. '.' .. Trusted.tostring(member)) end
                     end
                 end
-                for member in Trusted.next, original do
-                    if Trusted.rawget(baseline, member) == nil then
-                        Trusted.rawset(original, member, nil)
+                for member in sweepNext, original do
+                    if sweepRawget(baseline, member) == nil then
+                        sweepRawset(original, member, nil)
                         if reportTamper then reportTamper('global-library-extra', tableName .. '.' .. Trusted.tostring(member)) end
                     end
                 end
-                for member in Trusted.next, backing do
-                    if Trusted.rawget(baseline, member) == nil then
-                        Trusted.rawset(backing, member, nil)
+                for member in sweepNext, backing do
+                    if sweepRawget(baseline, member) == nil then
+                        sweepRawset(backing, member, nil)
                         if reportTamper then reportTamper('library-public-extra', tableName .. '.' .. Trusted.tostring(member)) end
                     end
                 end
@@ -3651,8 +3657,8 @@ threadRuntime.create(LPH_JIT_MAX(function()
                     frozenTableMetatableFields[tableName],
                     'library-proxy-metatable:' .. tableName
                 )
-                for member in Trusted.next, proxy do
-                    Trusted.rawset(proxy, member, nil)
+                for member in sweepNext, proxy do
+                    sweepRawset(proxy, member, nil)
                     if reportTamper then reportTamper('library-shadow', tableName .. '.' .. Trusted.tostring(member)) end
                 end
             end
@@ -10249,6 +10255,12 @@ Trusted.pcall(function()
     local diagnosticCooldownMs = 30000
 
     threadRuntime.create(function()
+        -- Reused across rules and cycles. Every rule used to be handed a freshly built four-field
+        -- table, so a cycle allocated one per rule for a value none of them keeps: the sample
+        -- functions read ped/playerId/model/vehicle off it and return a separate table, which is
+        -- the one the rule state retains as history. The sampling rate is untouched - it cannot be
+        -- lowered, see the note below - so the allocation is the only thing there was to remove.
+        local ruleContext = { ped = 0, playerId = -1, model = 0, vehicle = 0 }
         while true do
             -- A narrow jitter prevents an executor from reliably restoring a forged native value
             -- between two predictable samples. Rule windows use GetGameTimer(), so this changes
@@ -10279,12 +10291,16 @@ Trusted.pcall(function()
             -- seconds could therefore never reach their threshold. These rules are bounded,
             -- read-only telemetry (eleven catalog entries), so a complete pass is both cheap and
             -- makes the configured confirmation windows meaningful.
+            ruleContext.ped = ped
+            ruleContext.playerId = playerId
+            ruleContext.model = model
+            ruleContext.vehicle = vehicle
             for ruleIndex = 1, #rules do
                 local rule = rules[ruleIndex]
                 local enabled = rule.securityClass == 'integrity'
                     or not rule.detection or isDetectionEnabled(rule.detection)
                 if enabled and ped ~= 0 and playerId >= 0 then
-                    local values = rule.sample({ ped = ped, playerId = playerId, model = model, vehicle = vehicle }) or {}
+                    local values = rule.sample(ruleContext) or {}
                     values.sampleAt = startedAt
                     local state = states[rule.name]
                     if not state then

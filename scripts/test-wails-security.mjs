@@ -2229,11 +2229,25 @@ assert.match(client, /local originalTableIdentities = \{\}/);
 assert.match(client, /local frozenTableBaselines = \{\}/);
 assert.match(client, /originalTableIdentities\[name\] = value/);
 assert.match(client, /frozenTableBaselines\[name\] = baseline/);
-assert.match(client, /Trusted\.rawget\(globalEnvironment, tableName\) ~= original/);
-assert.match(client, /Trusted\.rawget\(original, member\) ~= trustedValue/);
-assert.match(client, /for member, trustedValue in Trusted\.next, baseline do/);
-assert.match(client, /Trusted\.rawget\(backing, member\) ~= trustedValue/);
-assert.match(client, /for member in Trusted\.next, proxy do/);
+assert.match(client, /sweepRawget\(globalEnvironment, tableName\) ~= original/);
+// The two sliced hot loops of the integrity sweep read and write through aliases bound once per
+// sub-tick. What the literal Trusted.* form exists to guarantee is that the sweep restores through
+// the trusted primitive rather than a bare global, so that is asserted directly: the aliases are
+// bound from exactly those slots, and the body they live in never yields, so nothing can swap a
+// Trusted slot between the binding and its use.
+assert.match(
+  client,
+  /local sweepRawget, sweepRawset, sweepNext = Trusted\.rawget, Trusted\.rawset, Trusted\.next/,
+);
+assert.doesNotMatch(client, /local sweepRawget[^\n]*= rawget/);
+assert.match(client, /sweepRawget\(original, member\) ~= trustedValue/);
+assert.match(client, /for member, trustedValue in sweepNext, baseline do/);
+assert.match(client, /sweepRawget\(backing, member\) ~= trustedValue/);
+assert.match(client, /for member in sweepNext, proxy do/);
+// Everything outside those two loops must still use the literal form, so the alias cannot quietly
+// spread into the rest of the watchdog.
+assert.match(client, /Trusted\.rawset\(globalEnvironment, name, trusted\)/);
+assert.match(client, /Trusted\.rawget\(globalEnvironment, '_G'\) ~= globalEnvironment/);
 assert.match(client, /local trustedVersionGlobal = rawget\(globalEnvironment, 'VERSION'\)/);
 assert.match(client, /Trusted\.rawget\(globalEnvironment, 'VERSION'\) ~= trustedVersionGlobal/);
 assert.match(client, /reportTamper\('global-environment-slot', 'VERSION'\)/);
