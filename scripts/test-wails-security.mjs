@@ -6297,7 +6297,11 @@ assert.match(client, /Trusted\.pcall\(zumserver, 'machmaldieseseinedingoderso', 
 // just matching source text like the checks here.
 assert.match(client, /local poly1305Mac = LPH_JIT_MAX\(function\(msg, otk\)/);
 assert.match(server, /local poly1305Mac = LPH_JIT_MAX\(function\(msg, otk\)/);
-assert.match(client, /local detectionConfigFingerprint = LPH_JIT_MAX\(function\(config, legacyPolicy\)/);
+// Client-side this is LPH_NO_VIRTUALIZE, not LPH_JIT_MAX: it measured 7.783ms per heartbeat on a
+// real obfuscated build, 78% of the whole heartbeat, because JIT_MAX keeps the block in Luraph's VM
+// and every one of its ~2780 arithmetic folds was a VM dispatch. The server below stays JIT_MAX -
+// its cost was never measured here and that is a separate decision.
+assert.match(client, /local detectionConfigFingerprint = LPH_NO_VIRTUALIZE\(function\(config, legacyPolicy\)/);
 assert.match(server, /WailsSessionSecurityPrivate\.detectionConfigFingerprint = LPH_JIT_MAX\(function\(config, legacyPolicy\)/);
 assert.match(client, /local bytesToHex = LPH_JIT_MAX\(function\(value\)/);
 assert.match(server, /WailsSessionSecurityPrivate\.bytesToHex = LPH_JIT_MAX\(function\(value\)/);
@@ -8209,7 +8213,7 @@ assert.doesNotMatch(clientHeartbeatThreadBlock, /Trusted\.tostring\(securityThre
 assert.match(clientHeartbeatThreadBlock, /local tag = bytesToHex\(poly1305Mac\(plaintext, key\)\)/);
 const clientPolicyFingerprintBlock = blockBetween(
   client,
-  "local detectionConfigFingerprint = LPH_JIT_MAX(function(config, legacyPolicy)",
+  "local detectionConfigFingerprint = LPH_NO_VIRTUALIZE(function(config, legacyPolicy)",
   "local function isValidPolicyRevision",
 );
 const serverPolicyFingerprintBlock = blockBetween(

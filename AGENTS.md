@@ -1096,6 +1096,17 @@ Resource, die gar nicht mehr lädt, bzw. eine Detection, die lautlos nie wieder 
    Abdeckung für neun Größen in einer echten Lua-VM. **Nicht angefasst und bewusst so:** die
    Detection-**Bodies** bleiben voll virtualisiert und ohne JIT – sie sind das, was ein Angreifer
    am ehesten lesen will.
+   **`LPH_JIT_MAX` reicht bei engen Rechenschleifen nicht** (gemessen 2026-08-30 mit FiveMs
+   Profiler auf einem echten obfuskierten Build): JIT lässt den Block in der VM, also bleibt jede
+   Elementaroperation ein VM-Dispatch. `detectionConfigFingerprint` kostete damit **7,783 ms pro
+   Heartbeat** – 78 % des gesamten Heartbeats und der größte Einzelposten im Client – für rund 2780
+   Folds, also ~2,8 µs pro `h = (h*131 + b) % M`. Zwei clientseitige Funktionen stehen deshalb auf
+   `LPH_NO_VIRTUALIZE`: `detectionConfigFingerprint` und die Ledger-`validateSequence`. Kriterium
+   für diese Ausnahme ist **kein Geheimnis und keine Detection-Semantik** – ein ungeschlüsselter
+   Hash über Policy, die der Server ohnehin selbst hält, bzw. ein struktureller Sequenz-/Seal-Walk.
+   Der geschlüsselte Teil (Poly1305 über das Heartbeat-Plaintext) bleibt virtualisiert, ebenso die
+   Tamper-Entscheidungen in den Aufrufern. Die **Server**-Seite des Fingerprints bleibt bewusst
+   `LPH_JIT_MAX`: dort wurde nie gemessen, und das ist eine eigene Entscheidung.
    Ebenfalls beachten:
    Luraph deaktiviert `string.dump` funktional – ein Fehlschlag dort ist unter Obfuskation normal
    und darf nur über die Identitätsprüfung der Primitive verziehen werden, nie über ein pauschales

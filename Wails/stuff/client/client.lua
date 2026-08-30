@@ -5446,7 +5446,12 @@ protectedHandlerLedger = (function()
         return registration, true
     end
 
-    local function validateSequence(sequence, seal, expectedCount, bidirectional)
+    -- LPH_NO_VIRTUALIZE for the same reason as detectionConfigFingerprint: this runs twice on every
+    -- `count` call, walks both 512-slot journals, and measured 1.638ms per period as
+    -- `nativeExec:ledgerAuthority`. It is a structural sequence/seal walk over integers and table
+    -- keys - it carries no detection semantics and no secret, so the VM dispatch per comparison is
+    -- pure cost. The tamper decisions it feeds stay virtualized in the caller.
+    local validateSequence = LPH_NO_VIRTUALIZE(function(sequence, seal, expectedCount, bidirectional)
         local intact = sequence[seal] == seal
         if not intact then sequence[seal] = seal end
         local reverseByIndex = {}
@@ -5491,7 +5496,7 @@ protectedHandlerLedger = (function()
         end
         if highest ~= expectedCount then intact = false end
         return highest, intact
-    end
+    end)
 
     local function compactRetiredRecords()
         local retained = {}
@@ -6412,7 +6417,19 @@ end
 -- addition/removal invalidates and rebuilds the plan, so this changes allocation cost, not the
 -- authenticated integrity semantics.
 Trusted.detectionFingerprintKeyPlans = Trusted.setmetatable({}, { __mode = 'k' })
-local detectionConfigFingerprint = LPH_JIT_MAX(function(config, legacyPolicy)
+-- LPH_NO_VIRTUALIZE, not LPH_JIT_MAX. A profiler trace of a real obfuscated build put this single
+-- call at 7.783ms average inside every two-second heartbeat - 78% of the whole heartbeat and the
+-- largest single frame contributor in the client. That is roughly 2.8us per elementary operation
+-- for `h = (h * 131 + b) % M`, which is not an algorithmic problem: JIT_MAX keeps a block inside
+-- Luraph's VM and only drops bytecode security passes, so every one of the ~2780 folds this
+-- performs was a VM dispatch. Taking it out of the VM is the only lever that moves it.
+--
+-- Safe to un-virtualize, unlike a detection body: this is an unkeyed hash over policy the server
+-- already holds its own copy of. Reading the algorithm grants nothing - an attacker with client
+-- control can always fingerprint a retained honest table while running a tampered one, and the
+-- keyed part of the heartbeat is the Poly1305 tag over the plaintext, which stays virtualized.
+-- Nothing introspects this closure, so trap 3 in AGENTS.md does not apply in either direction.
+local detectionConfigFingerprint = LPH_NO_VIRTUALIZE(function(config, legacyPolicy)
     local hash1, hash2 = 104729, 130363
     local function mix(value)
         hash1 = (hash1 * 131 + value) % 2147483647

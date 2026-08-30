@@ -228,7 +228,7 @@ console.log("Tamper rejection (flipped plaintext byte changes the tag): PASS");
 
 const clientFingerprintBlock = extract(
   client,
-  "local detectionConfigFingerprint = LPH_JIT_MAX(function(config, legacyPolicy)",
+  "local detectionConfigFingerprint = LPH_NO_VIRTUALIZE(function(config, legacyPolicy)",
   "local function isValidPolicyRevision",
 );
 const serverFingerprintBlock = extract(
