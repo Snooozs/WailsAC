@@ -389,7 +389,7 @@ function optionDescription(key: string) {
     return "Loads compatible Lua client scripts through Wails after protected client initialization.";
   }
   if (key === "AntiPlayerCrasher") {
-    return "The text player crashing methods that is being used by cheaters.";
+    return "Detects major player-crashing methods used by cheaters.";
   }
   if (key.endsWith("WindowMs")) return "Rolling observation window in milliseconds.";
   if (key.endsWith("LimitIn5Seconds")) return "Maximum allowed actions inside the configured window.";
