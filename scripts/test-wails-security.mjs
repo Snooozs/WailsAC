@@ -8283,6 +8283,28 @@ for (const hotWorker of ["antiPlayerCrasher", "aimBot", "executorDetection"]) {
   );
 }
 
+// A worker whose whole body sits behind one policy switch must back off while that switch is off.
+// aimBot did not, so with AimBot disabled in the panel the single most frequent worker in the
+// client still took a full authority-fence pass 9.5 times a second to look at its own gate and do
+// nothing - while its four siblings had all had this backoff for a long time. The asymmetry was
+// invisible because nothing looked at these workers side by side.
+for (const [worker, gate] of [
+  ["aimBot", "aimBotActive"],
+  ["executorDetection", "executorChecksActive"],
+  ["antiPlayerCrasher", "antiPlayerCrasherActive"],
+  ["noClipV1V15", "noClipActive"],
+  ["noClipLegacy", "noClipActive"],
+]) {
+  assert.match(
+    client,
+    new RegExp(
+      String.raw`commitGameplayDetection\('` + worker + String.raw`'[^\n]*\)\s*(?:\n\s*--[^\n]*)*\n\s*`
+        + `if not ${gate}` + String.raw`[^\n]*then Trusted\.Citizen\.Wait\(\d+\) end`,
+    ),
+    `${worker} must stop polling at full rate while its policy switch is off`,
+  );
+}
+
 // aimbot-steady-fov is a TWO-stage confirmation, and the stages multiply. One ledger strike costs
 // `samplesPerStrike` consecutive worker cycles, and the ledger then needs `threshold` strikes
 // inside a window that starts at the FIRST strike - strikeLedger resets on

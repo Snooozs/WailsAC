@@ -14565,7 +14565,8 @@ end)
         while true do
             waitForGameplayDetection('aimBot', Trusted.math.random(75, 135))
             local cycleOk, cycleError = true, nil
-            if isDetectionEnabled('AimBot') then
+            local aimBotActive = isDetectionEnabled('AimBot')
+            if aimBotActive then
                 cycleOk, cycleError = Trusted.pcall(function()
                     local ped = native('PlayerPedId', 0)
                     local playerId = native('PlayerId', -1)
@@ -14666,6 +14667,11 @@ end)
                 suite.states.aimInternalStrikes = 0
             end
             commitGameplayDetection('aimBot', cycleOk, cycleError)
+            -- The same disabled-backoff antiPlayerCrasher, executorSampler, executorDetection and
+            -- both NoClip workers already had. aimBot is the most frequent worker in the client at
+            -- roughly 9.5 cycles a second, and without this it kept paying a full authority-fence
+            -- pass at that rate for a detection the customer had switched off in the panel.
+            if not aimBotActive then Trusted.Citizen.Wait(9000) end
         end
     end, 'aimBot')
 
