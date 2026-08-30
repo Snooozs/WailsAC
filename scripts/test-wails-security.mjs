@@ -8296,7 +8296,7 @@ assert.match(gameplayLeaseBlock, /gameplayDecision = 0/);
 assert.match(gameplayLeaseBlock, /nativeWatch = 0/);
 assert.match(
   gameplayCycleAuthorityBlock,
-  /registerGameplayWorkerOwner[\s\S]*makeOwnerValidator\(readerA, readerB, readerC, readerD, readerE\)[\s\S]*Trusted\.Citizen\.Wait\(duration\)[\s\S]*Trusted\.debug\.getinfo\(2, 'f'\)[\s\S]*majorityFive\(ownerA, ownerB, ownerC, ownerD, ownerE\)[\s\S]*ownerValidator\(workerName, runningThread, caller\)[\s\S]*materializeCycle\(workerName, runningThread, caller, sequence\)/,
+  /registerGameplayWorkerOwner[\s\S]*makeOwnerValidator\(readerA, readerB, readerC, readerD, readerE\)[\s\S]*Trusted\.Citizen\.Wait\(duration\)[\s\S]*Trusted\.debug\.getinfo\(2, 'f'\)[\s\S]*gameplayMajorityFive\(ownerA, ownerB, ownerC, ownerD, ownerE\)[\s\S]*ownerValidator\(workerName, runningThread, caller\)[\s\S]*materializeCycle\(workerName, runningThread, caller, sequence\)/,
 );
 assert.match(
   gameplayCycleAuthorityBlock,
@@ -8305,7 +8305,17 @@ assert.match(
 assert.match(gameplayCycleAuthorityBlock, /local progressA, progressB, progressC = \{\}, \{\}, \{\}/);
 assert.doesNotMatch(gameplayCycleAuthorityBlock, /local function newCapsule/);
 assert.doesNotMatch(gameplayCycleAuthorityBlock, /local function newProgressCapsule/);
-assert.match(gameplayCycleAuthorityBlock, /majorityFive\(\s*progressReaderA, progressReaderB, progressReaderC, progressReaderD, progressReaderE\s*\)/);
+assert.match(gameplayCycleAuthorityBlock, /gameplayMajorityFive\(\s*progressReaderA, progressReaderB, progressReaderC, progressReaderD, progressReaderE\s*\)/);
+// The five-way vote is hoisted out of the per-call body and carries an exact agreement fast path.
+// It ran three times per fence crossing and was rebuilt as a closure each time; `enabled` ran the
+// same tally 59 times in a single legacyMain body. Both fast paths must stay exact - five equal
+// values elect that value with five votes - so a disagreement still reaches the full tally below.
+assert.match(gameplayCycleAuthorityBlock, /if valueA == valueB and valueA == valueC and valueA == valueD and valueA == valueE then\s*\n\s*return valueA, 5/);
+assert.match(
+  client,
+  /if authorityA == authorityB and authorityA == authorityC\s*\n\s*and authorityA == authorityD and authorityA == authorityE\s*\n\s*and isDetectionEnabled == authorityA\s*\n\s*and Trusted\.type\(authorityA\) == 'function'\s*\n\s*then\s*\n\s*return authorityA\(name\)/,
+  "the enabled() gate must keep its exact agreement fast path",
+);
 assert.match(gameplayCycleAuthorityBlock, /local waitOwnerValidator = makeOwnerValidator\([\s\S]*local commitOwnerValidator = makeOwnerValidator\(/);
 // The shared cycle machinery runs at ~35 fence passes per second and carries LPH_JIT_MAX for that
 // reason. JIT keeps the block inside the VM and only relaxes its bytecode passes - it must never
