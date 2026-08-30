@@ -14572,7 +14572,8 @@ end)
                     local now = native('GetGameTimer', 0)
                     local weapon = native('GetSelectedPedWeapon', -1569615261, ped)
                     local rotation = native('GetGameplayCamRot', nil, 2)
-                    if native('IsPlayerFreeAiming', false, playerId) and rotation and state.lastCamRot then
+                    local freeAiming = native('IsPlayerFreeAiming', false, playerId)
+                    if freeAiming and rotation and state.lastCamRot then
                         local yawDelta = Trusted.math.abs((rotation.z - state.lastCamRot.z + 180.0) % 360.0 - 180.0)
                         local pitchDelta = Trusted.math.abs((rotation.x - state.lastCamRot.x + 180.0) % 360.0 - 180.0)
                         local delta = yawDelta + pitchDelta
@@ -14592,7 +14593,7 @@ end)
                                 delta
                             ))
                         end
-                    elseif not native('IsPlayerFreeAiming', false, playerId) then
+                    elseif not freeAiming then
                         state.aimSnap = 0
                         state.lastCamRot = nil
                     end
@@ -14611,10 +14612,9 @@ end)
                         or (now - state.aimLastWeaponChanged) % 4294967296 <= 1000
                         or (now - state.aimLastCollision) % 4294967296 <= 1000
                         or native('IsGameplayCamShaking', false)
-                            and native('IsPedInAnyVehicle', false, ped, false)
-                        or native('IsGameplayCamShaking', false)
-                            and (native('GetFollowPedCamViewMode', 0) ~= 4
-                                or not native('IsPlayerFreeAiming', false, playerId))
+                            and (native('IsPedInAnyVehicle', false, ped, false)
+                                or native('GetFollowPedCamViewMode', 0) ~= 4
+                                or not freeAiming)
                         or not native('IsUsingKeyboard', false, 0)
                         or native('IsEntityInAir', false, ped)
                     then
@@ -14646,7 +14646,7 @@ end)
                     end
                     if state.aimInternalStrikes >= 10 then
                         confirm(
-                            'AimBot', 'aimbot-steady-fov', 5, 5000,
+                            'AimBot', 'aimbot-steady-fov', 5, 8000,
                             'Repeated camera yaw changed without heading or input movement'
                         )
                         state.aimInternalStrikes = 0

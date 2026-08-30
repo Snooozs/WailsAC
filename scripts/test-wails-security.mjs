@@ -8282,6 +8282,56 @@ for (const hotWorker of ["antiPlayerCrasher", "aimBot", "executorDetection"]) {
     `${hotWorker}'s body must not be downgraded to a JIT block without a profile backing it`,
   );
 }
+
+// aimbot-steady-fov is a TWO-stage confirmation, and the stages multiply. One ledger strike costs
+// `samplesPerStrike` consecutive worker cycles, and the ledger then needs `threshold` strikes
+// inside a window that starts at the FIRST strike - strikeLedger resets on
+// `(now - startedAt) > windowMs`, so it is a fixed window, not a rolling one. The real cost to
+// confirm is therefore interval * samplesPerStrike * (threshold - 1), and it has to fit at the
+// SLOW end of the worker's own jitter, not at its mean.
+//
+// It did not. At 135ms the cost is 135*10*4 = 5400ms against a 5000ms window, so the check could
+// not confirm at all whenever the random intervals ran slow, and even the 105ms mean consumed 84%
+// of the window. That is a detection failing on a dice roll, which no amount of testing at one
+// fixed interval would surface - hence deriving it here instead of pinning the numbers.
+{
+  const aimInterval = client.match(
+    /waitForGameplayDetection\('aimBot', Trusted\.math\.random\((\d+), (\d+)\)\)/,
+  );
+  assert.ok(aimInterval, "aimBot's sampling interval must stay readable for this derivation");
+  const samplesPerStrike = client.match(/state\.aimInternalStrikes >= (\d+) then/);
+  assert.ok(samplesPerStrike, "aimbot-steady-fov's per-strike sample count must stay readable");
+  const ledger = client.match(
+    /'AimBot', 'aimbot-steady-fov', (\d+), (\d+),/,
+  );
+  assert.ok(ledger, "aimbot-steady-fov's confirm threshold and window must stay readable");
+
+  const worstCaseIntervalMs = Number(aimInterval[2]);
+  const perStrike = Number(samplesPerStrike[1]);
+  const threshold = Number(ledger[1]);
+  const windowMs = Number(ledger[2]);
+  const worstCaseMs = worstCaseIntervalMs * perStrike * (threshold - 1);
+
+  assert.ok(
+    worstCaseMs <= windowMs,
+    `aimbot-steady-fov cannot confirm at the slow end of its own jitter: ${worstCaseIntervalMs}ms `
+      + `* ${perStrike} samples * ${threshold - 1} further strikes = ${worstCaseMs}ms, `
+      + `window is ${windowMs}ms`,
+  );
+  // And the other direction, so a future violation cannot be "fixed" by widening the window until
+  // unrelated, minutes-apart events accumulate into a ban.
+  assert.ok(
+    windowMs <= worstCaseMs * 3,
+    `aimbot-steady-fov's ${windowMs}ms window is far wider than the ${worstCaseMs}ms it needs, `
+      + "which stops it being a confirmation window at all",
+  );
+  // The derivation above is only valid while the ledger window is anchored at the first strike.
+  assert.match(
+    client,
+    /if startedAt == nil or \(now - startedAt\) % 4294967296 > windowMs then\s+count, startedAt = 0, now/,
+    "strikeLedger must stay a fixed window anchored at the first strike",
+  );
+}
 assert.match(gameplayCycleAuthorityBlock, /gameplay-cycle-owner-reference/);
 assert.match(gameplayCycleAuthorityBlock, /gameplay-progress-reader-reference/);
 assert.doesNotMatch(gameplayCycleAuthorityBlock, /issueCycle|verifyOrConsumeCycle|consumeCycle/);

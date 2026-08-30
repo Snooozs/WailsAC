@@ -74,7 +74,9 @@ assert.match(client, /recentSuspicious >= 3/);
 assert.match(client, /shot\.mouseVelocity or 0\) > 100/);
 assert.match(client, /state\.vehiclePoolBaselineReady/);
 assert.match(client, /yawDelta = Trusted\.math\.abs/);
-assert.match(client, /'AimBot', 'aimbot-steady-fov', 5, 5000/);
+// The window is derived, not chosen: see the two-stage confirmation guard in
+// test-wails-security.mjs. 5000ms could not confirm at the slow end of aimBot's own jitter.
+assert.match(client, /'AimBot', 'aimbot-steady-fov', 5, 8000/);
 for (const weaponNative of [
   "GetWeaponComponentDamageModifier", "GetWeaponComponentAccuracyModifier",
   "GetWeaponComponentRangeDamageModifier", "GetWeaponComponentRangeModifier",
