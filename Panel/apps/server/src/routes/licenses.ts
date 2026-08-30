@@ -17,8 +17,6 @@ import {
   getLicenseForOwnerOrPlatformAdmin,
   getLicenseForPermission,
   getOwnedLicense,
-  isLicenseAdmin,
-  isLicenseAdminTier,
 } from "../lib/license-access.js";
 import { withLicenseConfigurationDefaults } from "../lib/license-configuration.js";
 import { computeHealthStatus } from "../lib/health-status.js";
@@ -80,7 +78,7 @@ licensesRouter.get("/licenses/:id", async (req, res) => {
   if (!license) return res.status(404).json({ error: "not_found" });
   res.json({
     ...serializeLicense(license),
-    viewerIsLicenseAdmin: await isLicenseAdmin(license.id, req.user!),
+    viewerIsPlatformAdmin: req.user!.isAdmin === true,
   });
 });
 
@@ -324,9 +322,10 @@ const settingsSchemaV2 = z
   });
 
 /** Settings that decide whether a live server prints staff diagnostics or rewrites its own files.
- * CONFIGURATION permission is enough to reach this route, so these two are additionally gated on
- * the per-license admin tier - the same tier that already gates ban reasons - rather than on
- * `User.isAdmin`, which is the global Wails-staff role and a different question entirely. */
+ * These are Wails-staff concerns, not customer ones: a license owner must not be able to switch
+ * their server off auto-update or turn diagnostics on. They are therefore gated on `User.isAdmin`,
+ * the global platform-admin role - deliberately NOT the per-license admin tier that gates ban
+ * reasons, which every customer owner holds for their own license. */
 const ADMIN_ONLY_SETTING_KEYS = ["DevMode", "AutoUpdate"] as const;
 
 /** A non-admin may submit the whole settings object (the dashboard sends it wholesale), so the
@@ -335,9 +334,9 @@ const ADMIN_ONLY_SETTING_KEYS = ["DevMode", "AutoUpdate"] as const;
 function preserveAdminOnlySettings(
   incoming: LicenseSettings,
   stored: LicenseSettings,
-  callerIsLicenseAdmin: boolean,
+  callerIsPlatformAdmin: boolean,
 ): LicenseSettings {
-  if (callerIsLicenseAdmin) return incoming;
+  if (callerIsPlatformAdmin) return incoming;
   const preserved = { ...incoming } as LicenseSettings;
   for (const key of ADMIN_ONLY_SETTING_KEYS) {
     // A row written before these keys existed has no stored value; fall back to the shipped
@@ -361,7 +360,7 @@ licensesRouter.patch("/licenses/:id/settings", async (req, res) => {
   const settings = preserveAdminOnlySettings(
     withLicenseSettingsDefaults(parsed.data as LicenseSettings),
     withLicenseSettingsDefaults((license.settings ?? {}) as LicenseSettings),
-    isLicenseAdminTier(license, req.user!.id),
+    req.user!.isAdmin === true,
   );
   const configuration = withLicenseConfigurationDefaults(
     license.configuration as LicenseConfiguration
@@ -423,7 +422,7 @@ licensesRouter.patch("/licenses/:id/policy", async (req, res) => {
   const settings = preserveAdminOnlySettings(
     withLicenseSettingsDefaults(parsed.data.settings as LicenseSettings),
     withLicenseSettingsDefaults((license.settings ?? {}) as LicenseSettings),
-    isLicenseAdminTier(license, req.user!.id),
+    req.user!.isAdmin === true,
   );
   const compatibilityErrors = legacyDetectionPolicyCompatibilityErrors(
     configuration,

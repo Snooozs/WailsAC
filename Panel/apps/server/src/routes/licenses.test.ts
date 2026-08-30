@@ -7,7 +7,6 @@ const {
   getAccessibleLicenseWhereMock,
   getLicenseForPermissionMock,
   getLicenseForOwnerOrPlatformAdminMock,
-  isLicenseAdminTierMock,
   updateLicenseWithPolicyRevisionMock,
   publishLicensePolicySnapshotMock,
   publishDownstreamEventRequiredMock,
@@ -16,7 +15,6 @@ const {
   getAccessibleLicenseWhereMock: vi.fn(),
   getLicenseForPermissionMock: vi.fn(),
   getLicenseForOwnerOrPlatformAdminMock: vi.fn(),
-  isLicenseAdminTierMock: vi.fn(() => false),
   updateLicenseWithPolicyRevisionMock: vi.fn(),
   publishLicensePolicySnapshotMock: vi.fn(),
   publishDownstreamEventRequiredMock: vi.fn(),
@@ -37,8 +35,6 @@ vi.mock("../lib/license-access.js", () => ({
   getOwnedLicense: vi.fn(),
   getLicenseForPermission: getLicenseForPermissionMock,
   getLicenseForOwnerOrPlatformAdmin: getLicenseForOwnerOrPlatformAdminMock,
-  isLicenseAdminTier: isLicenseAdminTierMock,
-  isLicenseAdmin: vi.fn(async () => false),
 }));
 vi.mock("../lib/health-status.js", () => ({ computeHealthStatus: vi.fn() }));
 vi.mock("../lib/discord-webhooks.js", () => ({
@@ -576,14 +572,14 @@ describe("license settings authorization", () => {
   });
 
   it.each([
-    ["a non-admin", false, { DevMode: false, AutoUpdate: true }],
-    ["a license admin", true, { DevMode: true, AutoUpdate: false }],
+    ["a license owner without the platform role", false, { DevMode: false, AutoUpdate: true }],
+    ["a Wails platform admin", true, { DevMode: true, AutoUpdate: false }],
   ])(
     "lets %s change DevMode/AutoUpdate only when entitled",
-    async (_label, callerIsAdmin, expected) => {
-      isLicenseAdminTierMock.mockReturnValue(callerIsAdmin);
-      // Whatever the browser posts, the stored row decides for a caller without the admin tier.
-      // CONFIGURATION permission alone reaches this route, so the check cannot live in the UI.
+    async (_label, callerIsPlatformAdmin, expected) => {
+      // Whatever the browser posts, the stored row decides for a caller without User.isAdmin.
+      // CONFIGURATION permission alone reaches this route, and every customer owner holds the
+      // per-license admin tier for their own license, so neither can gate these two.
       getLicenseForPermissionMock.mockResolvedValue({
         id: "license-1",
         ownerId: "owner-1",
@@ -606,10 +602,10 @@ describe("license settings authorization", () => {
       app.use(express.json());
       app.use((req, _res, next) => {
         req.user = {
-          id: "member-1",
-          username: "member",
-          email: "member@example.test",
-          isAdmin: false,
+          id: "owner-1",
+          username: "owner",
+          email: "owner@example.test",
+          isAdmin: callerIsPlatformAdmin,
         };
         next();
       });

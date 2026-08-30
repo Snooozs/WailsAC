@@ -902,15 +902,16 @@ export default function ConfigurationPage() {
   );
 
   // Server-side enforcement lives in the settings/policy PATCH routes, which restore both keys
-  // from the stored row for a non-admin caller. Hiding the card here is presentation only.
-  const viewerIsLicenseAdmin = license?.viewerIsLicenseAdmin === true;
+  // from the stored row for a caller without the platform-admin role. Hiding the card here is
+  // presentation only.
+  const viewerIsPlatformAdmin = license?.viewerIsPlatformAdmin === true;
 
   const renderAdminSettings = () => {
-    if (!viewerIsLicenseAdmin) return null;
+    if (!viewerIsPlatformAdmin) return null;
     return (
       <SectionCard
-        title="Admin"
-        description="Visible to license admins only. These change how the resource behaves on a live server."
+        title="Wails staff"
+        description="Visible to Wails platform admins only. These change how the resource behaves on a live server."
         icon={ShieldCheck}
       >
         <BooleanOption
