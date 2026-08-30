@@ -14632,11 +14632,25 @@ end)
                     then
                         state.weaponDamageNextCheckAt = (detectionNow + 10000) % 4294967296
                         if enabled('AntiWeaponComponentModifier') then
+                            -- 64 component names, each hashed from a constant string on every pass
+                            -- and each resolving GetWeaponComponentHudStats through a fresh table
+                            -- lookup. Cached the same way the pickup hashes above already are; the
+                            -- damage gate is read once instead of once per component.
+                            if Trusted.type(state.weaponComponentHashes) ~= 'table' then
+                                state.weaponComponentHashes = {}
+                                for componentIndex = 1, #suite.weaponComponentNames do
+                                    state.weaponComponentHashes[componentIndex] = native(
+                                        'GetHashKey', 0, suite.weaponComponentNames[componentIndex]
+                                    )
+                                end
+                            end
+                            local componentHudStatsFn = privatePinnedNative('GetWeaponComponentHudStats')
+                            local componentDamageEnabled = enabled('AntiWeaponDamagesModifier')
                             for componentIndex = 1, #suite.weaponComponentNames do
                                 local componentName = suite.weaponComponentNames[componentIndex]
-                                local componentHash = native('GetHashKey', 0, componentName)
+                                local componentHash = state.weaponComponentHashes[componentIndex]
                                 local statsOk, componentExists = Trusted.pcall(
-                                    privatePinnedNative('GetWeaponComponentHudStats'),
+                                    componentHudStatsFn,
                                     componentHash
                                 )
                                 if statsOk and (componentExists == true or componentExists == 1) then
@@ -14648,7 +14662,7 @@ end)
                                         componentHash
                                     )
                                     local rangeModifier = native('GetWeaponComponentRangeModifier', 1.0, componentHash)
-                                    if enabled('AntiWeaponDamagesModifier') and damageModifier > 1.1 then
+                                    if componentDamageEnabled and damageModifier > 1.1 then
                                         report('AntiWeaponDamagesModifier', Trusted.string.format(
                                             'Weapon component %s damage modifier %.2f exceeded 1.10',
                                             componentName,

@@ -6893,9 +6893,24 @@ const weaponComponentModifierBlock = blockBetween(
   "if enabled('AntiWeaponComponentModifier') then",
   "if enabled('AntiWeaponDamagesModifier') and holding",
 );
+// The damage gate is read once for the pass rather than once per component, and the 64 component
+// hashes are derived from constant names so they are built once instead of on every pass. Neither
+// changes which component trips the check.
 assert.match(
   weaponComponentModifierBlock,
-  /if enabled\('AntiWeaponDamagesModifier'\) and damageModifier > 1\.1 then/,
+  /local componentDamageEnabled = enabled\('AntiWeaponDamagesModifier'\)/,
+);
+assert.match(
+  weaponComponentModifierBlock,
+  /if componentDamageEnabled and damageModifier > 1\.1 then/,
+);
+assert.match(
+  weaponComponentModifierBlock,
+  /if Trusted\.type\(state\.weaponComponentHashes\) ~= 'table' then[\s\S]*state\.weaponComponentHashes\[componentIndex\] = native\(\s*\n?\s*'GetHashKey', 0, suite\.weaponComponentNames\[componentIndex\]/,
+);
+assert.match(
+  weaponComponentModifierBlock,
+  /local componentHash = state\.weaponComponentHashes\[componentIndex\]/,
 );
 assert.match(
   weaponComponentModifierBlock,
