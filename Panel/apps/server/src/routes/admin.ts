@@ -348,6 +348,17 @@ adminRouter.post("/admin/versions", async (req, res) => {
 
 const MAX_RELEASE_SIZE = 100 * 1024 * 1024;
 const MAX_RELEASE_FILES = 250;
+// The binding limit on a release is the resource, not this endpoint. Wails/stuff/server/ingress.js
+// caps the inbound WebSocket frame (MAX_INGRESS_WS_MESSAGE_BYTES) and the bundle's base64 budget
+// (MAX_UPDATE_BUNDLE_BASE64_BYTES); Wails/stuff/server/server.lua caps the decoded bytes
+// (UPDATE_LIMITS). A release published past any of those is undeliverable: every server that pulls
+// it loses its socket inside the boot update preflight and loops on "signed update preflight
+// unavailable", and it cannot self-heal, because the fix can only travel over that same path. So
+// refuse here, at publish time, where it is still one HTTP error instead of a fleet outage. These
+// three numbers mirror the resource-side constants and must be kept equal to them.
+const RESOURCE_MAX_BUNDLE_BASE64_BYTES = 24 * 1024 * 1024;
+const RESOURCE_MAX_BUNDLE_DECODED_BYTES = 18 * 1024 * 1024;
+const RESOURCE_MAX_BUNDLE_FILE_DECODED_BYTES = 12 * 1024 * 1024;
 const REQUIRED_RELEASE_FILES = [
   "fxmanifest.lua",
   "stuff/server/ingress.js",
@@ -473,6 +484,31 @@ async function publishRelease(
   if (files.length === 0) return { ok: false, status: 400, body: { error: "empty_release" } };
   if (files.length > MAX_RELEASE_FILES || totalSize > MAX_RELEASE_SIZE) {
     return { ok: false, status: 413, body: { error: "release_too_large" } };
+  }
+  const encodedSize = files.reduce((total, file) => total + Buffer.byteLength(file.contentBase64, "utf8"), 0);
+  const oversizedFiles = files
+    .filter((file) => Buffer.byteLength(file.contentBase64, "base64") > RESOURCE_MAX_BUNDLE_FILE_DECODED_BYTES)
+    .map((file) => file.path);
+  if (
+    oversizedFiles.length > 0
+    || totalSize > RESOURCE_MAX_BUNDLE_DECODED_BYTES
+    || encodedSize > RESOURCE_MAX_BUNDLE_BASE64_BYTES
+  ) {
+    return {
+      ok: false,
+      status: 413,
+      body: {
+        error: "bundle_exceeds_resource_limits",
+        message:
+          "This bundle is larger than a running Wails resource can receive over the update socket. "
+          + "Publishing it would leave every server unable to complete its boot update preflight.",
+        encodedBytes: encodedSize,
+        encodedLimit: RESOURCE_MAX_BUNDLE_BASE64_BYTES,
+        decodedBytes: totalSize,
+        decodedLimit: RESOURCE_MAX_BUNDLE_DECODED_BYTES,
+        oversizedFiles,
+      },
+    };
   }
 
   const signature = signUpdateBundle(version.version, files);

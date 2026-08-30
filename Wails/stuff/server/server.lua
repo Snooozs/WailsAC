@@ -4632,7 +4632,12 @@ local UPDATE_REQUIRED_FILES = {
 }
 local UPDATE_ALLOWED_FILES = {}
 for _, path in ipairs(UPDATE_REQUIRED_FILES) do UPDATE_ALLOWED_FILES[path] = true end
-local UPDATE_LIMITS = { maxFileBytes = 5 * 1024 * 1024, maxTotalBytes = 12 * 1024 * 1024 }
+-- Decoded (raw) byte budget, the second of the two gates a bundle has to pass; ingress.js's
+-- MAX_UPDATE_BUNDLE_BASE64_BYTES is the encoded expansion of maxTotalBytes and must move with it.
+-- Both were sized before Luraph-obfuscated client.lua/server.lua grew past them, at which point no
+-- signed release could reach a running server at all - keep real headroom over the built artifact
+-- rather than trimming these back to whatever the current release happens to measure.
+local UPDATE_LIMITS = { maxFileBytes = 12 * 1024 * 1024, maxTotalBytes = 18 * 1024 * 1024 }
 
 local function validateUpdateFiles(files)
     if type(files) ~= 'table' then return nil, 'files_not_table' end
@@ -4718,9 +4723,13 @@ WailsSessionSecurityPrivate.rollbackActivatedUpdate = function(originalFiles, at
 end
 
 local function checkForUpdate()
+    -- Outlasts ingress.js's own getUpdate deadlines on purpose: a multi-megabyte signed bundle is
+    -- a transfer, not a round trip, and the layer closest to the socket should be the one that
+    -- decides it has stalled. Timing out here first would report a still-downloading update as
+    -- unavailable and close the protection gate for it.
     local result = callIngress(function(currentVersion, requestId)
         ingress():wailsGetUpdate(currentVersion, requestId)
-    end, 30000, WAILS_VERSION)
+    end, 130000, WAILS_VERSION)
 
     if not result.ok then
         logDev('update check failed: ' .. tostring(result.error or 'unknown error'))

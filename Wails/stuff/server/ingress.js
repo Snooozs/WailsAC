@@ -49,7 +49,13 @@ const AUTH_RATE_LIMIT_DEFAULT_RETRY_MS = 15000;
 const AUTH_RATE_LIMIT_MAX_RETRY_MS = 5 * 60 * 1000;
 const EVIDENCE_UPLOAD_PROTOCOL_HEADER = 'x-wails-evidence-upload';
 const EVIDENCE_UPLOAD_PROTOCOL_ONE_SHOT_V1 = 'one-shot-v1';
-const MAX_INGRESS_WS_MESSAGE_BYTES = 3 * 1024 * 1024;
+// Sized off the largest frame the Panel can legitimately send, which is the signed update bundle
+// ACK - every other inbound frame is orders of magnitude smaller. The whole obfuscated resource
+// travels in that one JSON message, so this has to clear MAX_UPDATE_BUNDLE_BASE64_BYTES plus the
+// envelope or `ws` closes the socket with 1009 before a single byte reaches validUpdateBundle. At
+// 3 MiB it did exactly that: the release outgrew the cap, every boot lost its socket inside the
+// update preflight, and the resource looped "signed update preflight unavailable" forever.
+const MAX_INGRESS_WS_MESSAGE_BYTES = 32 * 1024 * 1024;
 const MAX_DOWNSTREAM_PUSH_BYTES = 128 * 1024;
 const MAX_PENDING_ACKS = 128;
 const RESERVED_CRITICAL_ACKS = 24;
@@ -71,14 +77,23 @@ const EVIDENCE_INCOMPLETE_TTL_MS = 15 * 60 * 1000;
 const EVIDENCE_ORPHAN_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const MAX_EVIDENCE_UPLOAD_REQUEST_BYTES = 6 * 1024 * 1024;
 const MAX_UPDATE_BUNDLE_FILES = 250;
-const MAX_UPDATE_BUNDLE_BASE64_BYTES = 2_700_000;
+// Base64 budget across the whole bundle. Deliberately the exact base64 expansion of server.lua's
+// UPDATE_LIMITS.maxTotalBytes (18 MiB raw * 4/3), so the two gates agree instead of one silently
+// being the real limit. Raising this WITHOUT raising MAX_INGRESS_WS_MESSAGE_BYTES accomplishes
+// nothing - the frame cap fires first.
+const MAX_UPDATE_BUNDLE_BASE64_BYTES = 24 * 1024 * 1024;
 const CRITICAL_ACK_TIMEOUT_MS = Object.freeze({
     heartbeat: 9000,
     ban: 9000,
     unban: 9000,
     getBans: 9000,
     getPolicy: 9000,
-    getUpdate: 14000,
+    // getUpdate is the one ACK that carries the entire obfuscated resource, up to
+    // MAX_UPDATE_BUNDLE_BASE64_BYTES of it. Sized for the transfer, not for a round trip: on a
+    // modest uplink a real bundle needs well over a minute, and a short deadline here fails the
+    // boot preflight with "signed update preflight unavailable" for a download that was simply
+    // still in flight. Boot-only and once per socket, so the long ceiling costs nothing.
+    getUpdate: 120000,
     reportIntegrity: 14000,
     evidenceUpload: 30000,
     blacklist: 9000,
@@ -2919,7 +2934,9 @@ registerPrivateExport('wailsReportIntegrity', (payloadJson, requestId) => {
 // shape rather than safe()'s generic resolve/reject mapping — and the files must never be handed
 // to Lua unless verifyBundle() returned true.
 registerPrivateExport('wailsGetUpdate', (currentVersion, requestId) => {
-    withTimeout(send('getUpdate', { currentVersion }), 15000, 'getUpdate').then(
+    // Stays just above CRITICAL_ACK_TIMEOUT_MS.getUpdate so the ACK deadline is what actually
+    // reports a stalled bundle transfer, rather than this outer guard pre-empting it.
+    withTimeout(send('getUpdate', { currentVersion }), 125000, 'getUpdate').then(
         (ack) => {
             try {
                 const data = ack && ack.data;

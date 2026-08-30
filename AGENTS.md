@@ -1214,6 +1214,22 @@ Resource, die gar nicht mehr lädt, bzw. eine Detection, die lautlos nie wieder 
   `fxmanifest.lua` (und damit die sichtbare Zielversion) wird absichtlich zuletzt geschrieben,
   damit ein Host-Abbruch vor dem Commit beim nächsten Boot erneut ein Update anfordert. Die
   Stage-Dateien sind nicht ausführbar und werden weder committed noch in `dist/` kopiert.
+- **Die Größe des signierten Bundles ist ein Vertrag zwischen vier Stellen.** Das komplette
+  obfuskierte Resource-Set reist in genau einer WebSocket-Nachricht, und drei Resource-Konstanten
+  entscheiden, ob sie ankommt: `MAX_INGRESS_WS_MESSAGE_BYTES` (32 MiB, zugleich `maxPayload` des
+  ws-Clients), `MAX_UPDATE_BUNDLE_BASE64_BYTES` (24 MiB, exakt die Base64-Expansion der nächsten
+  Zahl) und `UPDATE_LIMITS.maxTotalBytes` in `server.lua` (18 MiB dekodiert, 12 MiB pro Datei).
+  Die vierte Stelle ist `publishRelease` in `Panel/apps/server/src/routes/admin.ts`: sie spiegelt
+  dieselben drei Zahlen und lehnt ein zu großes Release mit `bundle_exceeds_resource_limits` ab,
+  **bevor** signiert und gespeichert wird. Das ist die eigentliche Schutzschicht — ein einmal
+  veröffentlichtes Übergroß-Bundle ist nicht mehr reparierbar, weil der Fix nur über denselben
+  Update-Pfad reisen könnte; jede bereits ausgelieferte Installation bräuchte dann eine manuelle
+  Neuinstallation. Die vier Zahlen deshalb nur gemeinsam ändern; `scripts/test-wails-security.mjs`
+  pinnt die Beziehungen und verlangt zusätzlich Faktor-4-Luft über den unobfuskierten Quellen.
+  Ebenso gekoppelt sind die drei Deadlines dieses Transfers, die von innen nach außen wachsen
+  müssen (`CRITICAL_ACK_TIMEOUT_MS.getUpdate` 120s → `wailsGetUpdate`s `withTimeout` 125s →
+  `checkForUpdate`s `callIngress` 130s): ein noch laufender Download darf nicht als
+  „signed update preflight unavailable" enden.
 - Der serverseitige Release-Integritätsbericht umfasst den vollständigen ausführbaren/UI-Pfad:
   `fxmanifest.lua`, die vier Lua-Dateien, `stuff/shared/shared.js`, das bereits gebündelte
   `ingress.js`, `web/ui.js` und `web/ui.html`. Neue geladene Resource-Dateien dürfen nicht

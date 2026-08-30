@@ -26,6 +26,7 @@ const nuiHtml = read("Wails/web/ui.html");
 const nui = read("Wails/web/ui.js");
 const ingressHandlers = read("Panel/apps/ingress-api/src/handlers.ts");
 const ingressWs = read("Panel/apps/ingress-api/src/ws.ts");
+const adminRoutes = read("Panel/apps/server/src/routes/admin.ts");
 const ingressSocketOwnership = read("Panel/apps/ingress-api/src/socket-ownership.ts");
 const ingressBoundedWsSend = read("Panel/apps/ingress-api/src/bounded-ws-send.ts");
 const ingressWsInboundFence = read("Panel/apps/ingress-api/src/ws-inbound-fence.ts");
@@ -3982,6 +3983,127 @@ for (const requiredPath of [
 }
 assert.match(server, /not UPDATE_ALLOWED_FILES\[file\.path\]/);
 assert.match(server, /missing_update_file:/);
+
+// A signed bundle has to physically fit through the update socket, and three constants decide
+// whether it does: ingress.js's inbound frame cap, ingress.js's base64 budget and server.lua's
+// decoded budget. They were sized once and then quietly outgrown by the obfuscated release, at
+// which point every booting server lost its socket inside the update preflight and looped forever
+// on "signed update preflight unavailable" - with no way to self-heal, because the fix itself can
+// only travel over that same path. Pin the relationships between them, not the individual numbers.
+const numericConstant = (source, pattern, label) => {
+  const match = source.match(pattern);
+  assert.ok(match, `could not read ${label}`);
+  return Number(new Function(`return (${match[1].replace(/_/g, "")});`)());
+};
+const updateFrameCap = numericConstant(
+  nodeTransport,
+  /const MAX_INGRESS_WS_MESSAGE_BYTES = ([^;]+);/,
+  "MAX_INGRESS_WS_MESSAGE_BYTES",
+);
+const updateBase64Cap = numericConstant(
+  nodeTransport,
+  /const MAX_UPDATE_BUNDLE_BASE64_BYTES = ([^;]+);/,
+  "MAX_UPDATE_BUNDLE_BASE64_BYTES",
+);
+const updateLimits = server.match(
+  /local UPDATE_LIMITS = \{ maxFileBytes = ([^,]+), maxTotalBytes = ([^}]+)\}/,
+);
+assert.ok(updateLimits, "could not read server.lua's UPDATE_LIMITS");
+const updateFileCap = Number(new Function(`return (${updateLimits[1]});`)());
+const updateTotalCap = Number(new Function(`return (${updateLimits[2]});`)());
+assert.strictEqual(
+  updateBase64Cap,
+  Math.ceil(updateTotalCap / 3) * 4,
+  "ingress.js's base64 budget must be the exact base64 expansion of server.lua's decoded budget, "
+    + "or one of the two gates is silently the real limit",
+);
+assert.ok(
+  updateFrameCap > updateBase64Cap,
+  "the inbound frame cap must clear the whole base64 bundle plus its envelope; below that, `ws` "
+    + "closes the socket with 1009 before validUpdateBundle ever sees a byte",
+);
+assert.ok(
+  updateFileCap <= updateTotalCap,
+  "a single file may never be allowed to exceed the whole-bundle decoded budget",
+);
+
+// The Panel must refuse to publish a release the fleet cannot receive - by the time a running
+// resource rejects one it is already too late to ship a fix through the updater.
+for (const [panelConstant, resourceValue, label] of [
+  ["RESOURCE_MAX_BUNDLE_BASE64_BYTES", updateBase64Cap, "base64 budget"],
+  ["RESOURCE_MAX_BUNDLE_DECODED_BYTES", updateTotalCap, "decoded budget"],
+  ["RESOURCE_MAX_BUNDLE_FILE_DECODED_BYTES", updateFileCap, "per-file decoded budget"],
+]) {
+  assert.strictEqual(
+    numericConstant(adminRoutes, new RegExp(`const ${panelConstant} = ([^;]+);`), panelConstant),
+    resourceValue,
+    `${panelConstant} must mirror the resource-side ${label} exactly`,
+  );
+}
+assert.match(adminRoutes, /error: "bundle_exceeds_resource_limits"/);
+assert.match(adminRoutes, /encodedSize > RESOURCE_MAX_BUNDLE_BASE64_BYTES/);
+assert.ok(
+  adminRoutes.indexOf('"bundle_exceeds_resource_limits"')
+    < adminRoutes.indexOf("const signature = signUpdateBundle("),
+  "the size guard must reject before the bundle is signed and stored",
+);
+
+// Early warning: the caps have to keep real headroom over the built artifact, because Luraph and
+// the bundled `ws` runtime inflate these sources well past their repository size. The 2026-08-30
+// outage was exactly this - the unobfuscated sources alone had already outgrown the base64 budget.
+const RELEASE_SOURCE_PATHS = [
+  "Wails/fxmanifest.lua",
+  "Wails/stuff/server/ingress.js",
+  "Wails/stuff/server/server.lua",
+  "Wails/stuff/client/client.lua",
+  "Wails/stuff/clientloader/clientloader.lua",
+  "Wails/stuff/shared/shared.lua",
+  "Wails/stuff/shared/shared.js",
+  "Wails/web/ui.html",
+  "Wails/web/ui.js",
+];
+const OBFUSCATION_GROWTH_HEADROOM = 4;
+const releaseSourceBytes = RELEASE_SOURCE_PATHS.reduce(
+  (total, relativePath) => total + fs.statSync(path.join(ROOT, relativePath)).size,
+  0,
+);
+assert.ok(
+  Math.ceil(releaseSourceBytes / 3) * 4 * OBFUSCATION_GROWTH_HEADROOM <= updateBase64Cap,
+  `the update caps no longer keep ${OBFUSCATION_GROWTH_HEADROOM}x headroom over the unobfuscated `
+    + `sources (${releaseSourceBytes} bytes) - raise them together with the Panel mirrors before `
+    + "the next release becomes undeliverable",
+);
+
+// The bundle is a transfer, not a round trip. Each layer's deadline has to outlast the one beneath
+// it, so the socket-facing timeout is what declares a stall - otherwise an update that was merely
+// still downloading is reported as unavailable and closes the protection gate behind it.
+const getUpdateAckTimeout = numericConstant(
+  nodeTransport,
+  /getUpdate: (\d+),/,
+  "CRITICAL_ACK_TIMEOUT_MS.getUpdate",
+);
+const getUpdateSendTimeout = numericConstant(
+  nodeTransport,
+  /send\('getUpdate', \{ currentVersion \}\), (\d+), 'getUpdate'\)/,
+  "wailsGetUpdate's withTimeout",
+);
+const getUpdateAwaitTimeout = numericConstant(
+  server,
+  /ingress\(\):wailsGetUpdate\(currentVersion, requestId\)\s*end, (\d+), WAILS_VERSION\)/,
+  "checkForUpdate's callIngress timeout",
+);
+assert.ok(
+  getUpdateAckTimeout >= 60000,
+  "the getUpdate ACK deadline must allow a full bundle download on a modest uplink",
+);
+assert.ok(
+  getUpdateSendTimeout > getUpdateAckTimeout,
+  "the outer withTimeout must not pre-empt the getUpdate ACK deadline",
+);
+assert.ok(
+  getUpdateAwaitTimeout > getUpdateSendTimeout,
+  "Lua must not give up on the update before ingress.js has reported the stall",
+);
 const signedUpdaterBlock = blockBetween(
   server,
   "local UPDATE_REQUIRED_FILES = {",
@@ -10263,7 +10385,7 @@ function createIngressConnectRuntime() {
       const POLICY_SCHEMA_VERSION = 1;
       const internalEventCapability = "unit-capability";
       const websocketSupportsHeaders = true;
-      const MAX_INGRESS_WS_MESSAGE_BYTES = 3 * 1024 * 1024;
+      const MAX_INGRESS_WS_MESSAGE_BYTES = 32 * 1024 * 1024;
       const MAX_CONNECTED_MESSAGE_BYTES = 64 * 1024;
        const MAX_DOWNSTREAM_PUSH_BYTES = 128 * 1024;
        const MAX_SOCKET_BUFFERED_BYTES = 8 * 1024 * 1024;
@@ -10273,10 +10395,10 @@ function createIngressConnectRuntime() {
        const MAX_PENDING_ACKS = 128;
       const RESERVED_CRITICAL_ACKS = 24;
       const MAX_UPDATE_BUNDLE_FILES = 250;
-      const MAX_UPDATE_BUNDLE_BASE64_BYTES = 2_700_000;
+      const MAX_UPDATE_BUNDLE_BASE64_BYTES = 24 * 1024 * 1024;
       const CRITICAL_ACK_TIMEOUT_MS = Object.freeze({
         heartbeat: 9000,
-        getUpdate: 14000,
+        getUpdate: 120000,
         reportIntegrity: 14000,
       });
       const MAX_BUFFERED_PRECOMMIT_PUSHES = 64;

@@ -10,13 +10,18 @@ import {
 } from "./legacy-detection-matrix.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const sharedTypes = fs.readFileSync(path.join(root, "Panel/packages/types/src/index.ts"), "utf8");
-const legacyPolicy = fs.readFileSync(path.join(root, "Panel/packages/types/src/legacy-detection-policy.ts"), "utf8");
-const settings = fs.readFileSync(path.join(root, "Panel/apps/server/src/lib/license-configuration.ts"), "utf8");
-const client = fs.readFileSync(path.join(root, "Wails/stuff/client/client.lua"), "utf8");
-const server = fs.readFileSync(path.join(root, "Wails/stuff/server/server.lua"), "utf8");
-const sharedLua = fs.readFileSync(path.join(root, "Wails/stuff/shared/shared.lua"), "utf8");
-const sharedJs = fs.readFileSync(path.join(root, "Wails/stuff/shared/shared.js"), "utf8");
+// Every source goes through one normaliser. Several assertions below match multi-line string
+// literals that carry a newline escape, and on a CRLF working copy (git autocrlf on Windows) those
+// silently become -1 lookups that fail as if the resource itself had regressed.
+const read = (relativePath) =>
+  fs.readFileSync(path.join(root, relativePath), "utf8").replace(/\r\n?/g, "\n");
+const sharedTypes = read("Panel/packages/types/src/index.ts");
+const legacyPolicy = read("Panel/packages/types/src/legacy-detection-policy.ts");
+const settings = read("Panel/apps/server/src/lib/license-configuration.ts");
+const client = read("Wails/stuff/client/client.lua");
+const server = read("Wails/stuff/server/server.lua");
+const sharedLua = read("Wails/stuff/shared/shared.lua");
+const sharedJs = read("Wails/stuff/shared/shared.js");
 
 const entries = Object.entries(LEGACY_CONFIG_MATRIX);
 assert.equal(LEGACY_PANEL_V2_DEFAULT_KEYS.length, 152, "frozen legacy Panel inventory changed");
