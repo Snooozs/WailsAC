@@ -897,6 +897,21 @@ do
             rawset(globalEnvironment, name, value)
         end
     end
+
+    -- DEBUG-PROFILERSCOPE (temporary, strip with the rest of that instrumentation). Resolved here
+    -- because this is the only moment the lazy native index is reachable: a later `_G.X` from inside
+    -- the hardened chunk returns nil for anything not pinned above, which is why the first attempt
+    -- silently recorded a trace containing no named scopes at all. Deliberately kept out of
+    -- PROTECTED_DYNAMIC_FUNCTION_NAMES and out of nativeSnapshot - these are debug-only and must not
+    -- enter the watched security baseline.
+    for _, debugName in ipairs({ 'ProfilerEnterScope', 'ProfilerExitScope' }) do
+        local resolved = globalEnvironment[debugName]
+        if type(resolved) ~= 'function' and type(lazyNativeIndex) == 'function' then
+            local loadOk, loadedValue = pcall(lazyNativeIndex, globalEnvironment, debugName)
+            if loadOk then resolved = loadedValue end
+        end
+        if type(resolved) == 'function' then Trusted[debugName] = resolved end
+    end
 end
 
 -- The public Wails.Native view must never point at the same table the watchdog treats as its
@@ -1598,9 +1613,15 @@ Trusted.profilerScopeDepth = Trusted.setmetatable({}, { __mode = 'k' })
 Trusted.profilerScopeNatives = nil
 Trusted.resolveProfilerScopeNatives = function()
     if Trusted.profilerScopeNatives ~= nil then return Trusted.profilerScopeNatives end
-    local ok, enter, exit = Trusted.pcall(function()
-        return _G.ProfilerEnterScope, _G.ProfilerExitScope
-    end)
+    -- Bootstrap captures come first. The `_G` fallback exists only for the case where this file is
+    -- loaded without that bootstrap block having run; inside the hardened chunk it resolves nil.
+    local enter, exit = Trusted.ProfilerEnterScope, Trusted.ProfilerExitScope
+    local ok = true
+    if Trusted.type(enter) ~= 'function' or Trusted.type(exit) ~= 'function' then
+        ok, enter, exit = Trusted.pcall(function()
+            return _G.ProfilerEnterScope, _G.ProfilerExitScope
+        end)
+    end
     if ok and Trusted.type(enter) == 'function' and Trusted.type(exit) == 'function' then
         Trusted.profilerScopeNatives = { enter = enter, exit = exit }
     else
