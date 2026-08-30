@@ -14674,6 +14674,7 @@ end)
                     then
                         state.weaponDamageNextCheckAt = (detectionNow + 10000) % 4294967296
                         if enabled('AntiWeaponComponentModifier') then
+                            Trusted.profilerScopeBegin('legacy:weaponComponents') -- DEBUG-PROFILERSCOPE
                             -- 64 component names, each hashed from a constant string on every pass
                             -- and each resolving GetWeaponComponentHudStats through a fresh table
                             -- lookup. Cached the same way the pickup hashes above already are; the
@@ -14725,6 +14726,7 @@ end)
                                     end
                                 end
                             end
+                            Trusted.profilerScopeEnd() -- DEBUG-PROFILERSCOPE (legacy:weaponComponents)
                         end
 
                         if enabled('AntiWeaponDamagesModifier') and holding
