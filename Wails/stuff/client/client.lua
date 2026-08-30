@@ -12785,10 +12785,19 @@ end)
 
             if enabled('AntiResourceInjection') then
                 local count = native('GetNumResources', 0)
+                -- Both natives resolved once for the scan rather than once per resource; a server
+                -- runs dozens, and each native() call re-looks-up and type-checks before its pcall.
+                local resourceByIndexFn = privatePinnedNative('GetResourceByFindIndex')
+                local resourceStateFn = privatePinnedNative('GetResourceState')
                 for index = 0, count - 1 do
-                    local candidate = native('GetResourceByFindIndex', nil, index)
+                    local candidateOk, candidateValue = Trusted.pcall(resourceByIndexFn, index)
+                    local candidate = candidateOk and candidateValue or nil
+                    local stateOk, stateValue = false, nil
+                    if candidate and candidate ~= '_cfx_internal' then
+                        stateOk, stateValue = Trusted.pcall(resourceStateFn, candidate)
+                    end
                     if candidate and candidate ~= '_cfx_internal'
-                        and native('GetResourceState', 'missing', candidate) == 'started'
+                        and (stateOk and stateValue or 'missing') == 'started'
                         and trustedSessionState.expectedResources[candidate] ~= true
                     then
                         report('AntiResourceInjection', 'Unexpected client resource is running: ' .. candidate)
@@ -12985,12 +12994,29 @@ end)
             local peds = native('GetGamePool', {}, 'CPed')
             local victim, victimDistance = nil, 3.0
             if Trusted.type(peds) == 'table' then
+                -- Runs over the whole ped pool on every registered shot, so the three natives are
+                -- resolved once instead of once per ped: native() looks each one up and type-checks
+                -- it before its pcall, and in a busy area this pool is hundreds of entries. The
+                -- short-circuit order is kept exactly - a candidate that is not a player still never
+                -- reaches the death check, and neither reaches the coordinate read.
+                local isPedAPlayerFn = privatePinnedNative('IsPedAPlayer')
+                local isEntityDeadFn = privatePinnedNative('IsEntityDead')
+                local getEntityCoordsFn = privatePinnedNative('GetEntityCoords')
                 for index = 1, #peds do
                     local candidate = peds[index]
-                    if candidate ~= ped and native('IsPedAPlayer', false, candidate)
-                        and not native('IsEntityDead', false, candidate)
+                    local isPlayerOk, candidateIsPlayer = false, false
+                    if candidate ~= ped then
+                        isPlayerOk, candidateIsPlayer = Trusted.pcall(isPedAPlayerFn, candidate)
+                    end
+                    local isDeadOk, candidateIsDead = false, false
+                    if isPlayerOk and candidateIsPlayer then
+                        isDeadOk, candidateIsDead = Trusted.pcall(isEntityDeadFn, candidate)
+                    end
+                    if isPlayerOk and candidateIsPlayer
+                        and not (isDeadOk and candidateIsDead)
                     then
-                        local candidateCoords = native('GetEntityCoords', nil, candidate)
+                        local coordsOk, coordsValue = Trusted.pcall(getEntityCoordsFn, candidate)
+                        local candidateCoords = coordsOk and coordsValue or nil
                         if candidateCoords then
                             local distance = #(impact - candidateCoords)
                             if distance < victimDistance then
