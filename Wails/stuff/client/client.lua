@@ -11126,25 +11126,18 @@ end)
     -- from private maps and repairs the public mirror before returning. A forged mirror value can
     -- therefore neither authorize an injected weapon nor whitelist a Lua-menu texture.
     local allowedWeaponsAuthority, allowedWeaponsMutation,
-        textureBaselineAuthority, textureBaselineMutation = (function()
+        textureBaselineAuthority, textureBaselineMutation, allowedWeaponsBatch = (function()
         local function createAuthority(mirrorField, mirror, keyKind, permitBootstrap)
             local mapA, mapB, mapC, mapD, mapE = {}, {}, {}, {}, {}
             local mutationCapability = function() end
             local bootstrapOpen = permitBootstrap == true
-            local function access(operation, state, key, providedCapability)
-                if operation ~= 'contains' then
-                    if providedCapability ~= mutationCapability then return false, false end
-                    if operation == 'seal-bootstrap' then
-                        if keyKind ~= 'texture' or bootstrapOpen ~= true then return false, false end
-                        bootstrapOpen = false
-                        return true, true
-                    end
-                    local runningThread = Trusted.coroutine.running and Trusted.coroutine.running() or nil
-                    local ownedContext = runningThread and Trusted.WailsCoroutines[runningThread] == true
-                    if not ownedContext and not (keyKind == 'texture' and bootstrapOpen == true) then
-                        return false, false
-                    end
-                end
+            -- Split into a key-independent half and a per-key half. The weapon inventory pass calls
+            -- this once for every catalog entry the player does NOT own - well over a hundred times
+            -- per scan - and repeated the capability, coroutine-context, container-type and
+            -- mirror-identity checks on every one of them, none of which depend on the key.
+            -- `accessBatch` below pays that half once and still runs the full per-key verification
+            -- for every key, so nothing is checked less often than before.
+            local function verifyContainers(state)
                 local containersIntact = Trusted.type(mapA) == 'table' and Trusted.type(mapB) == 'table'
                     and Trusted.type(mapC) == 'table' and Trusted.type(mapD) == 'table'
                     and Trusted.type(mapE) == 'table'
@@ -11155,7 +11148,21 @@ end)
                 if Trusted.type(mapE) ~= 'table' then mapE = {} end
                 local mirrorIdentityIntact = Trusted.rawget(state, mirrorField) == mirror
                 if not mirrorIdentityIntact then Trusted.rawset(state, mirrorField, mirror) end
+                return containersIntact, mirrorIdentityIntact
+            end
 
+            local function gateOperation(operation, providedCapability)
+                if operation == 'contains' then return true end
+                if providedCapability ~= mutationCapability then return false end
+                local runningThread = Trusted.coroutine.running and Trusted.coroutine.running() or nil
+                local ownedContext = runningThread and Trusted.WailsCoroutines[runningThread] == true
+                if not ownedContext and not (keyKind == 'texture' and bootstrapOpen == true) then
+                    return false
+                end
+                return true
+            end
+
+            local function applyKey(operation, key, containersIntact, mirrorIdentityIntact)
                 local validKey = keyKind == 'weapon' and Trusted.type(key) == 'number'
                     and key == key and key == Trusted.math.floor(key) and key >= 0 and key <= 4294967295
                     or keyKind == 'texture' and Trusted.type(key) == 'string'
@@ -11175,6 +11182,17 @@ end)
                 local privateIntact = rawA == expectedRaw and rawB == expectedRaw
                     and rawC == expectedRaw and rawD == expectedRaw and rawE == expectedRaw
                 local mirrorIntact = Trusted.rawget(mirror, key) == expectedRaw
+                -- Absent-key fast path, exact. When all five cells and the mirror already hold nil,
+                -- expectedRaw is nil, so the normalisation below and a following 'remove' write nil
+                -- over nil twelve times for nothing. That is the overwhelmingly common case in the
+                -- weapon pass: a catalog entry the player has never owned. Any disagreement among
+                -- the cells makes privateIntact or mirrorIntact false and falls through to the
+                -- unchanged path, so a tampered cell is still normalised and still reported.
+                if expectedRaw == nil and privateIntact and mirrorIntact
+                    and (operation == 'remove' or operation == 'contains')
+                then
+                    return operation == 'remove', containersIntact and mirrorIdentityIntact
+                end
                 Trusted.rawset(mapA, key, expectedRaw)
                 Trusted.rawset(mapB, key, expectedRaw)
                 Trusted.rawset(mapC, key, expectedRaw)
@@ -11204,15 +11222,45 @@ end)
                 if operation == 'contains' then return present, intact end
                 return false, false
             end
-            return access, mutationCapability
+
+            local function access(operation, state, key, providedCapability)
+                if operation == 'seal-bootstrap' then
+                    if providedCapability ~= mutationCapability then return false, false end
+                    if keyKind ~= 'texture' or bootstrapOpen ~= true then return false, false end
+                    bootstrapOpen = false
+                    return true, true
+                end
+                if not gateOperation(operation, providedCapability) then return false, false end
+                local containersIntact, mirrorIdentityIntact = verifyContainers(state)
+                return applyKey(operation, key, containersIntact, mirrorIdentityIntact)
+            end
+
+            -- Same gate and the same per-key verification as `access`, with the key-independent
+            -- half paid once for the whole list instead of once per key. `intact` is the
+            -- conjunction over every key, so one tampered cell anywhere in the batch still surfaces.
+            local function accessBatch(operation, state, keys, providedCapability)
+                if Trusted.type(keys) ~= 'table' then return false, false end
+                if not gateOperation(operation, providedCapability) then return false, false end
+                local containersIntact, mirrorIdentityIntact = verifyContainers(state)
+                local batchIntact = true
+                for index = 1, #keys do
+                    local _, keyIntact = applyKey(
+                        operation, keys[index], containersIntact, mirrorIdentityIntact
+                    )
+                    if keyIntact ~= true then batchIntact = false end
+                end
+                return true, batchIntact
+            end
+
+            return access, mutationCapability, accessBatch
         end
-        local allowedAuthority, allowedMutation = createAuthority(
+        local allowedAuthority, allowedMutation, allowedBatch = createAuthority(
             'allowedWeapons', suite.states.allowedWeapons, 'weapon', false
         )
         local textureAuthority, textureMutation = createAuthority(
             'textureBaseline', suite.states.textureBaseline, 'texture', true
         )
-        return allowedAuthority, allowedMutation, textureAuthority, textureMutation
+        return allowedAuthority, allowedMutation, textureAuthority, textureMutation, allowedBatch
     end)()
 
     local function resetStrike(key)
@@ -11853,6 +11901,7 @@ end)
         strikeLedgerMutation = strikeLedgerMutation,
         allowedWeaponsAuthority = allowedWeaponsAuthority,
         allowedWeaponsMutation = allowedWeaponsMutation,
+        allowedWeaponsBatch = allowedWeaponsBatch,
         textureBaselineAuthority = textureBaselineAuthority,
         textureBaselineMutation = textureBaselineMutation,
         normalizedWeaponHash = normalizedWeaponHash,
@@ -11908,6 +11957,7 @@ end)
             local expectedStrikeLedgerMutation = Trusted.rawget(guard, 'strikeLedgerMutation')
             local expectedAllowedWeaponsAuthority = Trusted.rawget(guard, 'allowedWeaponsAuthority')
             local expectedAllowedWeaponsMutation = Trusted.rawget(guard, 'allowedWeaponsMutation')
+            local expectedAllowedWeaponsBatch = Trusted.rawget(guard, 'allowedWeaponsBatch')
             local expectedTextureBaselineAuthority = Trusted.rawget(guard, 'textureBaselineAuthority')
             local expectedTextureBaselineMutation = Trusted.rawget(guard, 'textureBaselineMutation')
             local expectedNormalizedWeaponHash = Trusted.rawget(guard, 'normalizedWeaponHash')
@@ -11956,6 +12006,7 @@ end)
                     strikeLedgerMutation = expectedStrikeLedgerMutation,
                     allowedWeaponsAuthority = expectedAllowedWeaponsAuthority,
                     allowedWeaponsMutation = expectedAllowedWeaponsMutation,
+                    allowedWeaponsBatch = expectedAllowedWeaponsBatch,
                     textureBaselineAuthority = expectedTextureBaselineAuthority,
                     textureBaselineMutation = expectedTextureBaselineMutation,
                     normalizedWeaponHash = expectedNormalizedWeaponHash,
@@ -12051,6 +12102,7 @@ end)
             local expectedStrikeLedgerMutation = resolve('strikeLedgerMutation', 'function')
             local expectedAllowedWeaponsAuthority = resolve('allowedWeaponsAuthority', 'function')
             local expectedAllowedWeaponsMutation = resolve('allowedWeaponsMutation', 'function')
+            local expectedAllowedWeaponsBatch = resolve('allowedWeaponsBatch', 'function')
             local expectedTextureBaselineAuthority = resolve('textureBaselineAuthority', 'function')
             local expectedTextureBaselineMutation = resolve('textureBaselineMutation', 'function')
             local expectedNormalizedWeaponHash = resolve('normalizedWeaponHash', 'function')
@@ -12160,6 +12212,11 @@ end)
                 'allowedWeaponsMutation',
                 allowedWeaponsMutation,
                 expectedAllowedWeaponsMutation
+            )
+            allowedWeaponsBatch = repair(
+                'allowedWeaponsBatch',
+                allowedWeaponsBatch,
+                expectedAllowedWeaponsBatch
             )
             textureBaselineAuthority = repair(
                 'textureBaselineAuthority',
@@ -12403,6 +12460,10 @@ end)
             if allowedWeaponsMutation ~= trustedLegacyLocalGuard.allowedWeaponsMutation then
                 allowedWeaponsMutation = trustedLegacyLocalGuard.allowedWeaponsMutation
                 repairLegacyLocal('allowedWeaponsMutation')
+            end
+            if allowedWeaponsBatch ~= trustedLegacyLocalGuard.allowedWeaponsBatch then
+                allowedWeaponsBatch = trustedLegacyLocalGuard.allowedWeaponsBatch
+                repairLegacyLocal('allowedWeaponsBatch')
             end
             if textureBaselineAuthority ~= trustedLegacyLocalGuard.textureBaselineAuthority then
                 textureBaselineAuthority = trustedLegacyLocalGuard.textureBaselineAuthority
@@ -14321,17 +14382,28 @@ end)
                                 end
                             end
                         end
+                        -- A baseline/grant covers one continuous ownership period. Removing and
+                        -- later reacquiring the weapon requires fresh attribution.
+                        --
+                        -- Collected first, then cleared in one batch. This called the authority once
+                        -- per unowned catalog entry - well over a hundred times per scan, each
+                        -- repeating the same capability, coroutine-context, container-type and
+                        -- mirror-identity checks before it reached the key. The batch pays that half
+                        -- once and still verifies every key individually, so no cell is checked less
+                        -- often than before and a single tampered one still reports.
+                        local unownedWeapons = {}
                         for index = 1, #state.weaponCatalog do
                             local normalized = state.weaponCatalog[index].normalized
                             if normalized ~= nil and observedWeapons[normalized] ~= true then
-                                -- A baseline/grant covers one continuous ownership period. Removing
-                                -- and later reacquiring the weapon requires fresh attribution.
-                                local _, allowedStateIntact = allowedWeaponsAuthority(
-                                    'remove', state, normalized, allowedWeaponsMutation
-                                )
-                                if allowedStateIntact ~= true and reportTamper then
-                                    reportTamper('wails-private-state-leak', 'allowed-weapon-remove')
-                                end
+                                unownedWeapons[#unownedWeapons + 1] = normalized
+                            end
+                        end
+                        if #unownedWeapons > 0 then
+                            local _, allowedStateIntact = allowedWeaponsBatch(
+                                'remove', state, unownedWeapons, allowedWeaponsMutation
+                            )
+                            if allowedStateIntact ~= true and reportTamper then
+                                reportTamper('wails-private-state-leak', 'allowed-weapon-remove')
                             end
                         end
                         local baselineMarked, baselineMarkIntact =

@@ -6970,7 +6970,20 @@ assert.match(weaponInventoryBlock, /local observedWeapons = \{\}/);
 assert.match(weaponInventoryBlock, /observedWeapons\[candidate\.normalized\] = true/);
 assert.match(weaponInventoryBlock, /allowedWeaponsAuthority\(\s*'allow', state, candidate\.normalized, allowedWeaponsMutation/);
 assert.match(weaponInventoryBlock, /allowedWeaponsAuthority\(\s*'contains', state, candidate\.normalized/);
-assert.match(weaponInventoryBlock, /allowedWeaponsAuthority\(\s*'remove', state, normalized, allowedWeaponsMutation/);
+// The unowned-weapon clear is one batch instead of one authority call per catalog entry. Every key
+// still runs the full per-key verification inside the batch; only the key-independent capability,
+// coroutine-context, container-type and mirror-identity half is paid once rather than ~115 times.
+assert.match(weaponInventoryBlock, /allowedWeaponsBatch\(\s*'remove', state, unownedWeapons, allowedWeaponsMutation/);
+assert.match(
+  weaponInventoryBlock,
+  /local unownedWeapons = \{\}[\s\S]*observedWeapons\[normalized\] ~= true then\s*\n\s*unownedWeapons\[#unownedWeapons \+ 1\] = normalized/,
+);
+// The batch must not become a shortcut around the per-key work: it has to reuse the same applyKey
+// the single-key path uses, and its intact result must be the conjunction over every key.
+assert.match(
+  client,
+  /local function accessBatch\(operation, state, keys, providedCapability\)[\s\S]*gateOperation\(operation, providedCapability\)[\s\S]*verifyContainers\(state\)[\s\S]*for index = 1, #keys do[\s\S]*applyKey\(\s*\n?\s*operation, keys\[index\], containersIntact, mirrorIdentityIntact\s*\n?\s*\)[\s\S]*if keyIntact ~= true then batchIntact = false end/,
+);
 assert.doesNotMatch(weaponInventoryBlock, /state\.allowedWeapons\[/);
 assert.match(weaponInventoryBlock, /weaponInventoryBaselineLatch\('read', state\)/);
 assert.match(weaponInventoryBlock, /weaponInventoryBaselineLatch\('mark', state\)/);
@@ -7425,14 +7438,27 @@ const legacyMapAuthorityVector = `
   suite.states.allowedWeapons[123] = nil
   allowed, allowedIntact = allowedWeaponsAuthority('contains', suite.states, 123)
   assert(allowed == true and allowedIntact == false and suite.states.allowedWeapons[123] == true)
-  for upvalueIndex = 1, 30 do
-    local upvalueName, upvalueValue = debug.getupvalue(allowedWeaponsAuthority, upvalueIndex)
-    if not upvalueName then break end
-    if upvalueName == 'mapA' then
-      rawset(upvalueValue, 123, nil)
-      break
+  -- The private maps now hang off the per-key half of the authority rather than off its entry
+  -- point, because the key-independent checks were split out so a batch can pay them once. The
+  -- property under test is unchanged - clearing one private cell must be detected and repaired -
+  -- so the search descends one level into the entry point's function upvalues to reach it.
+  local function clearPrivateWeaponCellAt(fn, depth, targetKey)
+    for upvalueIndex = 1, 30 do
+      local upvalueName, upvalueValue = debug.getupvalue(fn, upvalueIndex)
+      if not upvalueName then break end
+      if upvalueName == 'mapA' and type(upvalueValue) == 'table' then
+        rawset(upvalueValue, targetKey, nil)
+        return true
+      end
+      if type(upvalueValue) == 'function' and depth > 0
+        and clearPrivateWeaponCellAt(upvalueValue, depth - 1, targetKey)
+      then
+        return true
+      end
     end
+    return false
   end
+  assert(clearPrivateWeaponCellAt(allowedWeaponsAuthority, 2, 123) == true)
   allowed, allowedIntact = allowedWeaponsAuthority('contains', suite.states, 123)
   assert(allowed == true and allowedIntact == false)
   suite.states.allowedWeapons[456] = true
@@ -7444,6 +7470,50 @@ const legacyMapAuthorityVector = `
   assert(removed == true and removeIntact == true)
   allowed, allowedIntact = allowedWeaponsAuthority('contains', suite.states, 123)
   assert(allowed == false and allowedIntact == true)
+
+  -- The batch clear must be indistinguishable from calling the single-key path once per key. Both
+  -- halves of the weapon pass depend on that: a batch that skipped work for keys that look absent
+  -- would stop normalising a tampered cell. Run the same key set through each and compare the
+  -- resulting mirror as well as the intact verdict.
+  local batchKeys = { 901, 902, 903, 904 }
+  for index = 1, #batchKeys do
+    allowedWeaponsAuthority('allow', suite.states, batchKeys[index], allowedWeaponsMutation)
+  end
+  local perKeyIntact = true
+  for index = 1, #batchKeys do
+    local _, keyIntact = allowedWeaponsAuthority(
+      'remove', suite.states, batchKeys[index], allowedWeaponsMutation
+    )
+    if keyIntact ~= true then perKeyIntact = false end
+  end
+  local perKeyMirror = {}
+  for index = 1, #batchKeys do
+    perKeyMirror[index] = suite.states.allowedWeapons[batchKeys[index]]
+  end
+
+  for index = 1, #batchKeys do
+    allowedWeaponsAuthority('allow', suite.states, batchKeys[index], allowedWeaponsMutation)
+  end
+  local batchOk, batchIntact = allowedWeaponsBatch(
+    'remove', suite.states, batchKeys, allowedWeaponsMutation
+  )
+  assert(batchOk == true and batchIntact == perKeyIntact)
+  for index = 1, #batchKeys do
+    assert(suite.states.allowedWeapons[batchKeys[index]] == perKeyMirror[index])
+    local stillThere = allowedWeaponsAuthority('contains', suite.states, batchKeys[index])
+    assert(stillThere == false)
+  end
+
+  -- A tampered cell inside a batch must still be reported, not swallowed by the shared prologue.
+  allowedWeaponsAuthority('allow', suite.states, 905, allowedWeaponsMutation)
+  assert(clearPrivateWeaponCellAt(allowedWeaponsAuthority, 2, 905) == true)
+  local _, tamperedBatchIntact = allowedWeaponsBatch(
+    'remove', suite.states, { 905 }, allowedWeaponsMutation
+  )
+  assert(tamperedBatchIntact == false)
+
+  -- The batch keeps the same capability and coroutine-context gate as the single-key path.
+  assert(select(1, allowedWeaponsBatch('remove', suite.states, { 906 }, function() end)) == false)
 
   -- Texture writes are briefly legal during the synchronous bootstrap only. Once sealed, the
   -- extracted capability still cannot mutate from an unleased coroutine/main context.
@@ -13327,6 +13397,7 @@ const inlineLegacyAuthorityVector = `
   local function strikeLedger() return true, true end
   local allowedWeaponsMutation = function() end
   local function allowedWeaponsAuthority() return false, true end
+  local function allowedWeaponsBatch() return true, true end
   local textureBaselineMutation = function() end
   local function textureBaselineAuthority() return false, true end
   local function normalizedWeaponHash(value) return value end
