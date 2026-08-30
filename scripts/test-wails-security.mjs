@@ -2928,10 +2928,12 @@ assert.doesNotMatch(internalAddEventHandlerBlock, /record\.active|protectedHandl
 assert.match(internalAddEventHandlerBlock, /networked = networked/);
 assert.match(internalAddEventHandlerBlock, /event-handler-preexisting:/);
 assert.match(internalAddEventHandlerBlock, /privateInternalApis\.RetireProtectedEventHandler = function\(registration\)/);
+// Ends before the per-period cache/flush gate rather than inside it: that section is now wrapped in
+// `if fullPeriod then`, so extracting up to clearCacheIfOversized would cut the block mid-`if`.
 const protectedHandlerWatchdogBlock = blockBetween(
   nativeExecBlock,
   "local privateApiMetatableOk, privateApiMetatable = Trusted.pcall(",
-  "clearCacheIfOversized(siteValidityCache)",
+  "if fullPeriod then",
 );
 assert.match(client, /local protectedHandlerLedger\s*\n/);
 assert.match(protectedHandlerRegistrationBlock, /local function createRecordCapsule\(record\)/);
@@ -2945,7 +2947,23 @@ assert.match(protectedHandlerRegistrationBlock, /__wailsProtectedHandlerLedger/)
 assert.match(protectedHandlerWatchdogBlock, /event-canonical-count/);
 assert.doesNotMatch(protectedHandlerWatchdogBlock, /local protectedCount = privateInternalApis\.protectedHandlerCount/);
 assert.doesNotMatch(protectedHandlerWatchdogBlock, /trustedDebugReferenceBaseline\.protectedHandler(?:Canonical|Count)|record\.active/);
-assert.match(protectedHandlerWatchdogBlock, /for recordIndex = 1, protectedCount do/);
+// The record audit is sliced across the four sub-ticks the slot sweep already uses, so it walks a
+// range rather than the whole ledger each tick. Coverage is unchanged - one complete pass per
+// NATIVE_SLOT_GUARD_INTERVAL_MS - which is what the accumulator and completion gate below enforce.
+assert.match(protectedHandlerWatchdogBlock, /for recordIndex = auditCursor \+ 1, auditSliceEnd do/);
+// A pass must restart, never resume, when the ledger changes size: mixing two generations into one
+// accumulator would let the cross-check delete a live handler.
+assert.match(
+  protectedHandlerWatchdogBlock,
+  /if auditExpected == nil or auditCount ~= protectedCount then\s*\n\s*auditExpected = \{\}\s*\n\s*auditCursor = 0\s*\n\s*auditCount = protectedCount/,
+);
+// The cross-check deletes anything the records do not account for, so it must see a complete pass.
+assert.match(
+  protectedHandlerWatchdogBlock,
+  /local auditPassComplete = auditCursor >= protectedCount[\s\S]*local crossCheckRecords = auditPassComplete and expectedByEvent or auditEmptySet[\s\S]*local crossCheckMirror = auditPassComplete and protectedMirror or auditEmptySet/,
+);
+assert.match(protectedHandlerWatchdogBlock, /for eventName, expected in Trusted\.next, crossCheckRecords do/);
+assert.match(protectedHandlerWatchdogBlock, /for eventName in Trusted\.next, crossCheckMirror do/);
 assert.match(protectedHandlerWatchdogBlock, /expectedByEvent\[record\.eventName\]/);
 assert.match(protectedHandlerWatchdogBlock, /Trusted\.rawset\(schedulerHandlers, eventName, expected\.entry\)/);
 assert.match(protectedHandlerWatchdogBlock, /Trusted\.rawset\(expected\.handlers, handlerKey, record\.callback\)/);
@@ -12716,6 +12734,14 @@ const handlerSealVector = `
   -- chunk's own fallback at the top of client.lua does. The vector needs it because the registered
   -- callback wrapper is wrapped in it to survive virtualization (AGENTS.md trap 3).
   local function LPH_NO_VIRTUALIZE(...) return ... end local function LPH_JIT_MAX(fn) return fn end
+  -- Sub-tick state the record audit carries between passes in the real worker. SWEEP_PHASES is 1
+  -- here on purpose: the vector drives the watchdog block directly rather than through the worker
+  -- loop, so a single invocation has to complete a whole pass for the cross-check to run at all.
+  local SWEEP_PHASES = 1
+  local auditCursor = 0
+  local auditCount = 0
+  local auditExpected = nil
+  local auditEmptySet = {}
   local eventHandlers = {}
   local eventKey = 10
   local function addEventHandler(eventName, callback)
@@ -13258,7 +13284,13 @@ lua.lua_close(preReadyLatchVm);
 assert.match(client, /threadRuntime\.create\(LPH_JIT_MAX\(function\(\)\s*\n\s*while true do[\s\S]{0,80}?\n\s*Trusted\.Citizen\.Wait\(NATIVE_SLOT_GUARD_INTERVAL_MS\)[\s\S]{0,200}?\n\s*local watchdogContextOk/);
 assert.match(client, /local SWEEP_PHASES = 4/);
 assert.match(client, /Trusted\.next\(wrappedNativeWrappers, sweepCursor\)/);
-assert.match(client, /if sweepPhase < SWEEP_PHASES then return end/);
+// The gate no longer returns: the sections it used to skip measured 0.028ms, 0.018ms, 0.110ms and
+// 0.021ms against a record audit at 2.937ms, so only the audit was ever worth gating. It is sliced
+// instead, and the cheap sections now run every sub-tick - four times as often, not less. The cache
+// trim and tamper flush stay per-period so the outbound report cadence is unchanged.
+assert.match(client, /local fullPeriod = sweepPhase >= SWEEP_PHASES\s*\n\s*if fullPeriod then sweepPhase = 0 end/);
+assert.match(client, /if fullPeriod then\s*\n\s*Trusted\.profilerScopeBegin\('nativeExec:caches'\)[\s\S]{0,220}?flushTamperReport\(\)/);
+assert.doesNotMatch(client, /if sweepPhase < SWEEP_PHASES then return end/);
 const sweepVm = lauxlib.luaL_newstate();
 lualib.luaL_openlibs(sweepVm);
 const sweepVector = `
@@ -13303,6 +13335,90 @@ assert.equal(
   `one sweep period must visit every slot: ${to_jsstring(lua.lua_tostring(sweepVm, -1))}`,
 );
 lua.lua_close(sweepVm);
+
+// The protected-event record audit is sliced across the same four sub-ticks. Two properties have to
+// hold for that to be a spread rather than a weakening: one period must still visit every record
+// exactly once, and the cross-check - which deletes any scheduler/mirror handler no record accounts
+// for - must never run against a partially filled accumulator.
+const auditVm = lauxlib.luaL_newstate();
+lualib.luaL_openlibs(auditVm);
+const auditVector = `
+  local SWEEP_PHASES = 4
+  -- Returns: number of completed passes, how many of those saw an incomplete accumulator, how many
+  -- covered some record more or less than exactly once, and the longest run of ticks without a
+  -- completed pass. The property is per completed pass, not global: a pass that restarts because
+  -- the ledger resized is supposed to discard what it had.
+  local function runPeriod(recordCount, resizeAt, ticks)
+    local auditCursor, auditCount, auditExpected = 0, 0, nil
+    local seen = {}
+    local passes, partialCrossChecks, badCoverage, sinceComplete, worstGap = 0, 0, 0, 0, 0
+    local liveCount = recordCount
+    for tick = 1, ticks do
+      if resizeAt and tick == resizeAt then liveCount = liveCount + 3 end
+      local protectedCount = liveCount
+      if auditExpected == nil or auditCount ~= protectedCount then
+        auditExpected = {}
+        auditCursor = 0
+        auditCount = protectedCount
+        seen = {}
+      end
+      local auditSliceEnd = auditCursor + math.floor(protectedCount / SWEEP_PHASES) + 1
+      if auditSliceEnd > protectedCount then auditSliceEnd = protectedCount end
+      for recordIndex = auditCursor + 1, auditSliceEnd do
+        seen[recordIndex] = (seen[recordIndex] or 0) + 1
+        auditExpected[recordIndex] = true
+      end
+      auditCursor = auditSliceEnd
+      sinceComplete = sinceComplete + 1
+      if auditCursor >= protectedCount then
+        passes = passes + 1
+        local filled = 0
+        for _ in pairs(auditExpected) do filled = filled + 1 end
+        if filled ~= protectedCount then partialCrossChecks = partialCrossChecks + 1 end
+        for index = 1, protectedCount do
+          if seen[index] ~= 1 then badCoverage = badCoverage + 1 end
+        end
+        if sinceComplete > worstGap then worstGap = sinceComplete end
+        sinceComplete = 0
+        seen = {}
+        auditExpected = nil
+      end
+    end
+    return passes, partialCrossChecks, badCoverage, worstGap
+  end
+
+  for _, size in ipairs({ 0, 1, 3, 4, 5, 27, 92, 271, 512 }) do
+    local passes, partial, bad, gap = runPeriod(size, nil, SWEEP_PHASES * 3)
+    if partial ~= 0 then return false, 'cross-check on a partial set at size ' .. size end
+    if bad ~= 0 then return false, bad .. ' records not audited exactly once at size ' .. size end
+    if passes < 3 then return false, 'only ' .. passes .. ' passes completed at size ' .. size end
+    -- A full pass must still fit inside one period, otherwise this is slower, not merely spread.
+    if gap > SWEEP_PHASES then
+      return false, 'a pass took ' .. gap .. ' sub-ticks at size ' .. size
+    end
+  end
+
+  -- A ledger that changes size mid-pass must restart rather than mix two generations.
+  for _, at in ipairs({ 2, 3, 5, 7 }) do
+    local passes, partial, bad = runPeriod(27, at, SWEEP_PHASES * 4)
+    if partial ~= 0 then return false, 'cross-check on a partial set after resize at tick ' .. at end
+    if bad ~= 0 then return false, bad .. ' records not audited exactly once after resize at ' .. at end
+    if passes < 2 then return false, 'resize at ' .. at .. ' left only ' .. passes .. ' passes' end
+  end
+  return true, 'ok'
+`;
+assert.equal(
+  lauxlib.luaL_loadstring(auditVm, to_luastring(auditVector)),
+  lua.LUA_OK,
+  "sliced record-audit vector must compile",
+);
+assert.equal(lua.lua_pcall(auditVm, 0, 2, 0), lua.LUA_OK, "sliced record-audit vector must run");
+assert.equal(
+  lua.lua_toboolean(auditVm, -2),
+  true,
+  `sliced record audit must cover a full period and never cross-check a partial set: ${to_jsstring(lua.lua_tostring(auditVm, -1))}`,
+);
+lua.lua_close(auditVm);
 
 const inlineLegacyAuthorityVm = lauxlib.luaL_newstate();
 lualib.luaL_openlibs(inlineLegacyAuthorityVm);

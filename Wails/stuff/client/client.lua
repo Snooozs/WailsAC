@@ -4960,6 +4960,22 @@ local function initNativeExecValidation()
         sweepBudget = Trusted.math.floor(sweepBudget / SWEEP_PHASES) + 1
         local sweepCursor = nil
         local sweepPhase = 0
+        -- Protected-event audit cursor, carried across sub-ticks. A trace put the record audit at
+        -- 2.48ms in one burst once a second while the four sub-ticks around it did 0.19ms each, so
+        -- it is sliced the same way the slot sweep above already is: a quarter of the ledger per
+        -- sub-tick, one complete pass per NATIVE_SLOT_GUARD_INTERVAL_MS. Coverage and worst-case
+        -- detection latency are unchanged - every record is still visited once per period - only
+        -- the per-frame share drops to a quarter.
+        --
+        -- auditExpected accumulates across the slices because the cross-check that consumes it has
+        -- to see the COMPLETE record set: it deletes scheduler/mirror handlers that no record
+        -- accounts for, so running it against a partial set would remove live handlers. It is
+        -- therefore gated on the pass actually finishing, and any change to the ledger size
+        -- restarts the pass rather than mixing two generations.
+        local auditCursor = 0
+        local auditCount = 0
+        local auditExpected = nil
+        local auditEmptySet = {}
         while true do
             Trusted.profilerScopeEnd() -- DEBUG-PROFILERSCOPE
             Trusted.Citizen.Wait(sweepInterval)
@@ -4981,17 +4997,18 @@ local function initNativeExecValidation()
                 swept = swept + 1
             end
             Trusted.profilerScopeEnd() -- DEBUG-PROFILERSCOPE
-            -- Everything below is the once-per-period part. Running it on every sub-tick would
-            -- quadruple its cost instead of spreading it, so it stays on the original cadence.
+            -- Everything below used to be gated to one sub-tick in four, which put the whole
+            -- remainder of this worker into a single frame. Named sub-scopes then measured that
+            -- remainder: libraries 0.028ms, privateApi 0.018ms, ledgerAuthority 0.110ms and caches
+            -- 0.021ms, against records at 2.937ms. The cheap sections were never worth gating - the
+            -- record audit was the entire reason the gate existed - so they simply run every
+            -- sub-tick now, which also checks them four times as often rather than less.
             --
-            -- DEBUG-PROFILERSCOPE: a trace shows this worker is strongly bimodal - 77 pure sweep
-            -- sub-ticks average 0.188ms while the 33 that reach this point average 5.012ms, so 92%
-            -- of the worker's cost is below this line and the earlier split spread the cheap half.
-            -- The sub-scopes below exist to find which section owns that 5ms before anything here
-            -- is restructured; this is a security audit, not a place to optimise on a guess.
+            -- Only the cache trim and the tamper flush stay per-period, to leave the outbound
+            -- report cadence exactly where it was.
             sweepPhase = sweepPhase + 1
-            if sweepPhase < SWEEP_PHASES then return end
-            sweepPhase = 0
+            local fullPeriod = sweepPhase >= SWEEP_PHASES
+            if fullPeriod then sweepPhase = 0 end
             Trusted.profilerScopeBegin('nativeExec:libraries') -- DEBUG-PROFILERSCOPE
             local citizenTable = nativeSnapshot.Citizen
             if Trusted.type(citizenTable) == 'table' then
@@ -5129,8 +5146,19 @@ local function initNativeExecValidation()
                 end
                 Trusted.profilerScopeEnd() -- DEBUG-PROFILERSCOPE (ledgerAuthority)
                 Trusted.profilerScopeBegin('nativeExec:records') -- DEBUG-PROFILERSCOPE
-                local expectedByEvent = {}
-                for recordIndex = 1, protectedCount do
+                -- Start a fresh pass when the previous one finished, or whenever the ledger changed
+                -- size underneath us. Mixing records from two generations into one accumulator is
+                -- what would let the cross-check below delete a handler that is perfectly live.
+                if auditExpected == nil or auditCount ~= protectedCount then
+                    auditExpected = {}
+                    auditCursor = 0
+                    auditCount = protectedCount
+                end
+                local expectedByEvent = auditExpected
+                local auditSliceEnd = auditCursor
+                    + Trusted.math.floor(protectedCount / SWEEP_PHASES) + 1
+                if auditSliceEnd > protectedCount then auditSliceEnd = protectedCount end
+                for recordIndex = auditCursor + 1, auditSliceEnd do
                     local record, recordIntegrityIntact = trustedLedger('record', recordIndex)
                     if recordIntegrityIntact ~= true then
                         reportTamper('wails-private-state-leak', 'event-canonical-ledger-record:'
@@ -5224,9 +5252,21 @@ local function initNativeExecValidation()
                     end
                 end
 
+                auditCursor = auditSliceEnd
                 Trusted.profilerScopeEnd() -- DEBUG-PROFILERSCOPE (records)
+                -- The cross-check runs only on a complete pass. It removes every scheduler and
+                -- mirror handler that no ledger record accounts for, so against a partial
+                -- accumulator it would delete live handlers rather than find tampered ones.
+                --
+                -- Expressed by feeding both walks an empty set on an incomplete pass rather than by
+                -- returning early: an early return would also skip the tamper flush below, and a
+                -- pass that restarts mid-period would then hold findings back for several periods.
+                local auditPassComplete = auditCursor >= protectedCount
+                if auditPassComplete then auditExpected = nil end
+                local crossCheckRecords = auditPassComplete and expectedByEvent or auditEmptySet
+                local crossCheckMirror = auditPassComplete and protectedMirror or auditEmptySet
                 Trusted.profilerScopeBegin('nativeExec:crossCheck') -- DEBUG-PROFILERSCOPE
-                for eventName, expected in Trusted.next, expectedByEvent do
+                for eventName, expected in Trusted.next, crossCheckRecords do
                     local entry = Trusted.rawget(schedulerHandlers, eventName)
                     if entry ~= expected.entry then
                         Trusted.rawset(schedulerHandlers, eventName, expected.entry)
@@ -5279,7 +5319,7 @@ local function initNativeExecValidation()
                         end
                     end
                 end
-                for eventName in Trusted.next, protectedMirror do
+                for eventName in Trusted.next, crossCheckMirror do
                     if expectedByEvent[eventName] == nil then
                         Trusted.rawset(protectedMirror, eventName, nil)
                         reportTamper('wails-private-state-leak', 'event-mirror-retired:'
@@ -5291,13 +5331,18 @@ local function initNativeExecValidation()
                 -- DEBUG-PROFILERSCOPE: the ledgerAuthority scope is still open on this path,
                 -- because the records/crossCheck scopes that would have closed it are skipped.
                 Trusted.profilerScopeEnd()
+                -- The ledger root is unusable this tick, so any half-finished pass is abandoned
+                -- rather than resumed against whatever the ledger becomes next.
+                auditExpected = nil
                 reportTamper('wails-private-state-leak', 'event-canonical-root')
             end
-            Trusted.profilerScopeBegin('nativeExec:caches') -- DEBUG-PROFILERSCOPE
-            clearCacheIfOversized(siteValidityCache)
-            clearCacheIfOversized(activeLinesCache)
-            flushTamperReport()
-            Trusted.profilerScopeEnd() -- DEBUG-PROFILERSCOPE (caches)
+            if fullPeriod then
+                Trusted.profilerScopeBegin('nativeExec:caches') -- DEBUG-PROFILERSCOPE
+                clearCacheIfOversized(siteValidityCache)
+                clearCacheIfOversized(activeLinesCache)
+                flushTamperReport()
+                Trusted.profilerScopeEnd() -- DEBUG-PROFILERSCOPE (caches)
+            end
             end)
             if not tickOk then
                 -- Restart the sweep rather than resuming from a cursor whose key may no longer be
