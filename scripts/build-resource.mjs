@@ -273,9 +273,12 @@ stall its first server request and leave clients at "Awaiting scripts".
 
 Steps:
   1. Upload each file above to Luraph's web UI (https://luraph.com) individually.
-  2. Obfuscation Node: v15. Target Version: FiveM. These sources use the v15 attribute syntax
-     (LPH_ATTRIBUTES) and will NOT compile on v14, which still expects the removed LPH_JIT_MAX /
-     LPH_NO_VIRTUALIZE macros.
+  2. Obfuscation Node: v14. Target Version: FiveM. These sources use the v14 macro syntax
+     (LPH_NO_VIRTUALIZE / LPH_JIT_MAX) and will NOT compile on v15, which replaced both with the
+     LPH_ATTRIBUTES attribute form. v14 is the measured choice: the same chunks peaked at 0.64ms
+     under v14 against 2.8ms under v15.
+     Turn Disable Line Information ON - it strips line data the client never needs and shrinks the
+     output.
      Leave these OFF, each for a concrete reason:
        - Static Environment: the client rewrites globals and restores its own _ENV on purpose.
        - VM Compression: needs load/loadstring at runtime, which the bootstrap denies.

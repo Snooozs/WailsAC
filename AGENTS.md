@@ -1034,14 +1034,20 @@ eine Resource, die gar nicht mehr lädt). Vor jeder Änderung an `client.lua` ge
    auf echten Kunden-Builds jeden Joiner über `library-semantics:debug.getupvalue` gebannt. Jede
    Closure, die sich selbst inspiziert, muss unvirtualisiert bleiben (so gelöst für
    `debugProbe`, die `string.dump`-Test-Closure und `chunkEnvironmentGuard`).
-   **Seit dem Wechsel auf Luraph v15 ist das ein Attribut, kein Makro:**
-   `function(...) LPH_ATTRIBUTES(VM(NONE)) ... end` statt `LPH_NO_VIRTUALIZE(function(...) ... end)`,
-   und `PRESET(FAST)` statt `LPH_JIT`/`LPH_JIT_MAX`. Das Attribut muss die **erste Anweisung im
-   Funktionskörper** sein und wird an verschachtelte Funktionen vererbt. v15 kennt die alten Makros
-   nicht mehr und bricht mit `Unknown macro` ab; umgekehrt versteht v14 die Attributsyntax nicht.
+   **Das Repo steht auf Luraph v14, und das ist eine gemessene Entscheidung (2026-08-30):**
+   Syntax sind Makros, keine Attribute – `LPH_NO_VIRTUALIZE(function(...) ... end)` und
+   `LPH_JIT_MAX(function(...) ... end)`. v15 hat beide durch
+   `function(...) LPH_ATTRIBUTES(VM(NONE)) ... end` bzw. `PRESET(FAST)` ersetzt; die Nodes sind
+   wechselseitig inkompatibel (v15 bricht mit `Unknown macro` ab, v14 kennt die Attributsyntax
+   nicht). Beim Obfuskieren zusätzlich **Disable Line Information einschalten**.
+   Der Grund für v14 ist Performance: dieselben drei Chunks kosteten unter v15 Spitzen von 2,8ms
+   im resmon, unter v14 0,64ms. Das Gegenargument (v14 hat mehr öffentliche
+   Devirtualizer-/String-Dumper-Abdeckung, und nur v15 lässt sich pro Funktion steuern) wurde
+   gegen den Faktor 4 abgewogen und verworfen. Wer zurück auf v15 will, braucht erst eine neue
+   Messung – nicht umgekehrt.
    Zwei Folgefallen, beide bereits behoben, aber beim nächsten Umbau wieder relevant: der
-   Attributaufruf ist im **unobfuskierten** Build ein echter Global-Zugriff, die Funktion trägt
-   dadurch ein zusätzliches `_ENV`-Upvalue. `debugProbe` darf deshalb nicht mehr auf Index 1 prüfen
+   Makroaufruf ist im **unobfuskierten** Build ein echter Global-Zugriff, die Funktion trägt
+   dadurch ein zusätzliches `_ENV`-Upvalue. `debugProbe` darf deshalb nicht auf Index 1 prüfen
    (Wert-Identität statt Position), und `blockerHasUpvalues` toleriert genau diese eine
    `_ENV`-Zelle, sonst schlägt der fail-closed Bootstrap-Check im Dev-Build an.
    Upvalue-**Namen** werden ohnehin gestrippt – nichts darf Zellen über ihren Namen identifizieren
@@ -1050,37 +1056,27 @@ eine Resource, die gar nicht mehr lädt). Vor jeder Änderung an `client.lua` ge
    liefert Luraphs Dispatcher-Closure, nie die aufrufende Wails-Funktion. Der Gameplay-Cycle-Fence
    verglich damit die Worker-Identität und wies dadurch auf v15 **jeden** Worker ab; er ist seit
    2026-08-29 auf die Coroutine als Autorität umgestellt (`ownerThread == runningThread`, Owner-Slot
-   muss weiterhin eine echte registrierte Funktion halten). Bewusst aufgegeben: zu bemerken, dass
-   eine *andere Funktion innerhalb des bereits besessenen Coroutine* den Fence betritt. Ein
-   `if LPH_OBFUSCATED then überspringen` wurde ausdrücklich verworfen – das legt die Schicht für
-   100% des Produktivtraffics still. Vor jedem neuen Stack- oder Closure-Introspektions-Check:
-   dieselbe Frage stellen, sonst ist es der nächste Massen-Fehlalarm.
-   **Kosten der Virtualisierung (gemessen 2026-08-30):** unobfuskiert ~0,5ms, obfuskiert ~1,0ms
-   Grundlast mit Spitzen bis 5,4ms im resmon – rund 10×. Der Gameplay-Cycle-Fence ist die am
-   häufigsten ausgeführte gemeinsame Maschinerie (~35 Durchläufe/s allein aus `antiPlayerCrasher`
-   50–80ms, `aimBot` und `executorDetection` je 75–135ms) und trägt deshalb `PRESET(FAST)`. Das
-   senkt nur die Bytecode-Security-Passes und lässt den Block in der VM; `VM(NONE)` gehört dort
-   nicht hin. Die Detection-**Bodies** bleiben bewusst auf dem Default-Preset – sie sind das, was
-   ein Angreifer am ehesten lesen will. Ein Rückschritt auf v14 wurde als Performance-Maßnahme
-   verworfen: die ältere VM hat deutlich mehr öffentliche Devirtualizer-/String-Dumper-Abdeckung,
-   und die Kosten kommen ohnehin daher, wie viel Code virtualisiert ist und wie oft er läuft – was
-   sich nur in v15 pro Funktion steuern lässt.
-   **Drei Blöcke tragen `PRESET(FAST)`** (2026-08-30): Gameplay-Cycle-Fence, Native-Exec-Watchdog
+   muss weiterhin eine echte registrierte Funktion halten) und bleibt es auch auf v14 – das ist
+   kein v15-Sonderfall, sondern eine Eigenschaft jeder virtualisierten VM. Bewusst aufgegeben: zu
+   bemerken, dass eine *andere Funktion innerhalb des bereits besessenen Coroutine* den Fence
+   betritt. Ein `if LPH_OBFUSCATED then überspringen` wurde ausdrücklich verworfen – das legt die
+   Schicht für 100% des Produktivtraffics still. Vor jedem neuen Stack- oder
+   Closure-Introspektions-Check: dieselbe Frage stellen, sonst ist es der nächste Massen-Fehlalarm.
+   **Drei Blöcke tragen `LPH_JIT_MAX`** (2026-08-30): Gameplay-Cycle-Fence, Native-Exec-Watchdog
    und der globale Integritäts-Watchdog. Alle drei sind hochfrequente, geteilte
-   Sicherheitsinfrastruktur ohne Detection-Semantik; der letzte ist der größte Sweep im Client
+   Sicherheitsinfrastruktur ohne Detection-Semantik; der Gameplay-Cycle-Fence ist die am häufigsten
+   ausgeführte gemeinsame Maschinerie (~35 Durchläufe/s allein aus `antiPlayerCrasher` 500–1000ms,
+   `aimBot` und `executorDetection` je 75–135ms), der letzte der größte Sweep im Client
    (Public-Native-Baseline/-Backing, 272 `PROTECTED_DYNAMIC_FUNCTION_NAMES`, vier Member-Walks pro
-   tiefgefrorener Stdlib-Tabelle). Der Native-Slot-Sweep läuft zusätzlich über vier Teiltakte
-   à 250ms statt in einem Burst — Abdeckung unverändert (jeder Slot einmal pro
-   `NATIVE_SLOT_GUARD_INTERVAL_MS`), aber die Frame-Spitze fällt auf ein Viertel. Die
+   tiefgefrorener Stdlib-Tabelle). JIT lässt den Block in der VM und senkt nur die
+   Bytecode-Security-Passes; `LPH_NO_VIRTUALIZE` gehört dort nicht hin. Der Native-Slot-Sweep läuft
+   zusätzlich über vier Teiltakte à 250ms statt in einem Burst — Abdeckung unverändert (jeder Slot
+   einmal pro `NATIVE_SLOT_GUARD_INTERVAL_MS`), aber die Frame-Spitze fällt auf ein Viertel. Die
    Cursor-Resumption per `next` ist zulässig, weil `wrappedNativeWrappers` nach dem synchronen
    Bootstrap nie wieder beschrieben wird; `scripts/test-wails-security.mjs` beweist die vollständige
    Abdeckung für neun Größen in einer echten Lua-VM. **Nicht angefasst und bewusst so:** die
-   Detection-Bodies bleiben auf dem Default-Preset.
-   **v14 messen ohne Migration:** `npm run build:v14` schreibt v14-Syntax-Kopien der drei Chunks
-   nach `dist/v14` (Attribute zurück zu Makros, Shim-Block getauscht) — das Repo bleibt auf v15.
-   Gedacht für einen A/B-Vergleich der Performance, damit die Entscheidung auf Messwerten beruht
-   statt auf dem Aufwand, sie zu bekommen. Ein echter Rückbau würde zusätzlich ~15 Test-Pins auf
-   v15-Syntax betreffen und sollte erst nach der Messung passieren.
+   Detection-**Bodies** bleiben voll virtualisiert und ohne JIT – sie sind das, was ein Angreifer
+   am ehesten lesen will.
    Ebenfalls beachten:
    Luraph deaktiviert `string.dump` funktional – ein Fehlschlag dort ist unter Obfuskation normal
    und darf nur über die Identitätsprüfung der Primitive verziehen werden, nie über ein pauschales

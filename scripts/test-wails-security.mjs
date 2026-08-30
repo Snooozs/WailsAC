@@ -1275,13 +1275,12 @@ assert.match(server, /if result\.sessionMode == 'full' then\s*\n\s*pcall\(Delete
 assert.match(server, /WailsSessionSecurityPrivate\.attemptSelfHealUpdate = function\(reason\)\s*\n\s*if not AUTO_UPDATE then return false end/);
 
 // Luraph virtualizes closures, so anything this chunk inspects has to stay real compiled bytecode.
-// AGENTS.md trap 3. Luraph v15 replaced the LPH_NO_VIRTUALIZE macro with the VM(NONE) attribute,
-// which must be the first statement of the function body.
-assert.match(client, /local wrappedCallback = function\(\.\.\.\) LPH_ATTRIBUTES\(VM\(NONE\)\)/);
-// v14's LPH_NO_VIRTUALIZE is not a v15 macro, and Luraph reserves the LPH_ prefix: leaving one
-// behind is a hard compiler error, not a silent no-op.
-assert.doesNotMatch(client, /LPH_NO_VIRTUALIZE\s*\(|LPH_JIT[A-Z_]*\s*\(|LPH_JIT[A-Z_]*\s*=/);
-assert.doesNotMatch(server, /LPH_NO_VIRTUALIZE\s*\(|LPH_JIT[A-Z_]*\s*\(|LPH_JIT[A-Z_]*\s*=/);
+// AGENTS.md trap 3. LPH_NO_VIRTUALIZE wraps the closure so Luraph v14 leaves it as real bytecode.
+assert.match(client, /local wrappedCallback = LPH_NO_VIRTUALIZE\(function\(\.\.\.\)/);
+// v15's attribute form is not a v14 macro: LPH_ATTRIBUTES resolves to nothing on this node, so a
+// leftover attribute silently virtualizes a block that must stay literal.
+assert.doesNotMatch(client, /LPH_ATTRIBUTES\s*\(\s*(VM|PRESET)/);
+assert.doesNotMatch(server, /LPH_ATTRIBUTES\s*\(\s*(VM|PRESET)/);
 // Keeping a closure unvirtualized preserves it but NOT its upvalue names - a real obfuscated build
 // returns "?" for every one of them. Nothing in this chunk may identify the three callback cells
 // by name again: that counted zero of three and reported an authenticated hard tamper finding for
@@ -1849,14 +1848,14 @@ assert.match(client, /local dumpInfoOk, dumpInfo = bootstrapPcall\(debug\.getinf
 assert.match(client, /dumpInfo\.what == 'C'/);
 // The probe must still prove that debug.getupvalue can reach a known captured value, but it may no
 // longer assume a fixed index: Luraph strips upvalue names, and an unobfuscated build carries an
-// extra _ENV cell because LPH_ATTRIBUTES is a real global read until the obfuscator consumes it.
+// extra _ENV cell because LPH_NO_VIRTUALIZE is a real global read until the obfuscator consumes it.
 assert.match(client, /debug\.getupvalue\(debugProbe, probeIndex\)/);
 assert.match(client, /if upvalueValue == captured then capturedFound = true end/);
 // debugProbe must stay literal/unvirtualized under Luraph (2026-07-25, confirmed root cause of the
 // real-build false-ban: a virtualized debugProbe's real upvalues are Luraph's own interpreter
 // state, not this file's `captured`, so debug.getupvalue was truthfully describing a different
-// closure than the one the check meant to test) - without VM(NONE) this regresses silently.
-assert.match(client, /local debugProbeOk, debugProbeFault = \(function\(\) LPH_ATTRIBUTES\(VM\(NONE\)\)/);
+// closure than the one the check meant to test) - without LPH_NO_VIRTUALIZE this regresses silently.
+assert.match(client, /local debugProbeOk, debugProbeFault = \(LPH_NO_VIRTUALIZE\(function\(\)/);
 assert.match(client, /Citizen\.SetEventRoutine/);
 assert.match(client, /Citizen\.SetBoundaryRoutine/);
 // A forwarding Lua wrapper installed before Wails starts must not pass merely because it preserves
@@ -1864,7 +1863,7 @@ assert.match(client, /Citizen\.SetBoundaryRoutine/);
 // standard-library closures, using string.dump and debug.getinfo as independent provenance probes.
 assert.match(client, /local bootstrapStringDump = string and string\.dump/);
 assert.match(client, /local bootstrapDebugGetInfo = debug and debug\.getinfo/);
-assert.match(client, /string\.dump, function\(\) LPH_ATTRIBUTES\(VM\(NONE\)\) return true end, true/);
+assert.match(client, /string\.dump, LPH_NO_VIRTUALIZE\(function\(\) return true end\), true/);
 assert.match(client, /local function isTrustedRuntimePrimitive\(fn\)/);
 assert.match(client, /local dumpOk = bootstrapPcall\(bootstrapStringDump, fn, true\)/);
 assert.match(client, /info\.what == 'C'/);
@@ -1986,7 +1985,7 @@ assert.ok(
 );
 const chunkEnvironmentGuard = blockBetween(
   client,
-  "local chunkEnvironmentGuard = function() LPH_ATTRIBUTES(VM(NONE))",
+  "local chunkEnvironmentGuard = LPH_NO_VIRTUALIZE(function()",
   "Trusted.pcall(threadRuntime.create, chunkEnvironmentGuard)",
 );
 assert.match(chunkEnvironmentGuard, /Trusted\.Citizen\.Wait\(250\)/);
@@ -2139,7 +2138,7 @@ const clientCodeWithoutLineComments = client.replace(/--[^\r\n]*/g, "");
 for (const match of clientCodeWithoutLineComments.matchAll(/(?<![\.:A-Za-z0-9_])([A-Z][A-Za-z0-9_]*)\s*\(/g)) {
   // LPH_* wrappers are consumed by Luraph at build time; their development fallbacks are
   // intentionally inert. They are not FiveM natives that belong in the dynamic-native baseline.
-  if (["TriggerServerEvent", "LPH_ATTRIBUTES", "VM", "PRESET"].includes(match[1])) continue;
+  if (["TriggerServerEvent", "LPH_JIT_MAX", "LPH_NO_VIRTUALIZE", "LPH_NO_UPVALUES"].includes(match[1])) continue;
   assert.ok(protectedDynamicNames.has(match[1]), `bare client native call is not pinned: ${match[1]}`);
 }
 const protectedGlobalsBlock = blockBetween(
@@ -2296,8 +2295,8 @@ assert.match(client, /local publicNativeBaseline = \{\}/);
 assert.match(client, /__index = function\(_, key\) return publicNativeBacking\[key\] end/);
 assert.match(client, /Trusted\.rawget\(publicNativeBacking, name\) ~= expected/);
 assert.match(client, /reportTamper\('public-native-backing', Trusted\.tostring\(name\)\)/);
-assert.match(client, /deny = function\(\) LPH_ATTRIBUTES\(VM\(NONE\)\) return nil end/);
-assert.match(client, /denyLoader = function\(\) LPH_ATTRIBUTES\(VM\(NONE\)\) return nil, 'blocked' end/);
+assert.match(client, /deny = LPH_NO_VIRTUALIZE\(function\(\) return nil end\)/);
+assert.match(client, /denyLoader = LPH_NO_VIRTUALIZE\(function\(\) return nil, 'blocked' end\)/);
 assert.match(client, /local blockedInternalApi = Trusted\.PublicSurface\.deny/);
 assert.match(client, /public-blocker-upvalue/);
 assert.match(client, /'AddEventHandler',\s*'RemoveEventHandler'/);
@@ -2904,7 +2903,7 @@ assert.match(nativeExecCacheBootstrapBlock, /internalAddEventHandler\('onClientR
 assert.match(nativeExecCacheBootstrapBlock, /native-exec-cache-handler-registration/);
 assert.match(
   internalAddEventHandlerBlock,
-  /local callbackA = callback[\s\S]*local callbackB = callback[\s\S]*local callbackC = callback[\s\S]*local wrappedCallback = function\(\.\.\.\) LPH_ATTRIBUTES\(VM\(NONE\)\)[\s\S]*Trusted\.WailsCoroutines\[runningThread\] = true[\s\S]*Trusted\.pcall\(\s*privateInternalApis\.AddEventHandler,\s*eventName,\s*wrappedCallback\s*\)/,
+  /local callbackA = callback[\s\S]*local callbackB = callback[\s\S]*local callbackC = callback[\s\S]*local wrappedCallback = LPH_NO_VIRTUALIZE\(function\(\.\.\.\)[\s\S]*Trusted\.WailsCoroutines\[runningThread\] = true[\s\S]*Trusted\.pcall\(\s*privateInternalApis\.AddEventHandler,\s*eventName,\s*wrappedCallback\s*\)/,
   "only the already-private registered callback wrapper may lease its Cfx scheduler coroutine",
 );
 const protectedHandlerRegistrationBlock = blockBetween(
@@ -3184,7 +3183,7 @@ assert.match(nativeExecBlock, /local blockedFileLoader = Trusted\.PublicSurface\
 for (const loader of ["'loadfile'", "'dofile'"]) assert.match(nativeExecBlock, new RegExp(loader));
 assert.match(
   client,
-  /PublicSurface = \{\s*deny = function\(\) LPH_ATTRIBUTES\(VM\(NONE\)\) return nil end,\s*denyLoader = function\(\) LPH_ATTRIBUTES\(VM\(NONE\)\) return nil, 'blocked' end,\s*globalOverrides = \{\},\s*\}/,
+  /PublicSurface = \{\s*deny = LPH_NO_VIRTUALIZE\(function\(\) return nil end\),\s*denyLoader = LPH_NO_VIRTUALIZE\(function\(\) return nil, 'blocked' end\),\s*globalOverrides = \{\},\s*\}/,
   "public capability blockers must remain literal zero-upvalue functions",
 );
 assert.match(client, /Trusted\.PublicSurface\.globalOverrides\.CreateThread = Trusted\.PublicSurface\.deny/);
@@ -3241,16 +3240,15 @@ assert.doesNotMatch(client, /wrappedDebugMembers\[name\] = privateWrapper/);
 // identity that can be installed into a public capability slot has zero retrievable upvalues.
 const publicBlockerVm = lauxlib.luaL_newstate();
 lualib.luaL_openlibs(publicBlockerVm);
-// Mirrors the production shape exactly, including the unobfuscated cost of the v15 attribute: the
-// LPH_ATTRIBUTES call in the body is an ordinary global read until Luraph consumes it, so the
+// Mirrors the production shape exactly, including the unobfuscated cost of the macro: the
+// LPH_NO_VIRTUALIZE call is an ordinary global read until Luraph consumes it, so the
 // blockers legitimately carry an _ENV cell here. Nothing beyond that single environment upvalue may
 // ever be retrievable, which is the property the runtime guard enforces.
 const publicBlockerProbe = `
-LPH_ATTRIBUTES = function() end
-VM = function() end
+LPH_NO_VIRTUALIZE = function(...) return ... end
 local blockers = {
-  deny = function() LPH_ATTRIBUTES(VM(NONE)) return nil end,
-  denyLoader = function() LPH_ATTRIBUTES(VM(NONE)) return nil, 'blocked' end,
+  deny = LPH_NO_VIRTUALIZE(function() return nil end),
+  denyLoader = LPH_NO_VIRTUALIZE(function() return nil, 'blocked' end),
 }
 for name, fn in pairs(blockers) do
   for index = 1, 8 do
@@ -6217,9 +6215,9 @@ assert.ok(
 // bytecode tables rather than this file's locals - which banned every joining player on a real
 // customer build via library-semantics:debug.getupvalue. AGENTS.md trap 3.
 for (const guarded of [
-  "local debugProbeOk, debugProbeFault = (function() LPH_ATTRIBUTES(VM(NONE))",
-  "local chunkEnvironmentGuard = function() LPH_ATTRIBUTES(VM(NONE))",
-  "local wrappedCallback = function(...) LPH_ATTRIBUTES(VM(NONE))",
+  "local debugProbeOk, debugProbeFault = (LPH_NO_VIRTUALIZE(function()",
+  "local chunkEnvironmentGuard = LPH_NO_VIRTUALIZE(function()",
+  "local wrappedCallback = LPH_NO_VIRTUALIZE(function(...)",
 ]) {
   assert.ok(client.includes(guarded), `self-inspecting closure lost its exemption: ${guarded}`);
 }
@@ -6285,12 +6283,12 @@ assert.match(client, /Trusted\.pcall\(zumserver, 'machmaldieseseinedingoderso', 
 // byte-for-byte between the client and server copies, and explicit tamper-rejection cases - see
 // scripts/test-heartbeat-crypto.mjs, which actually executes this code in a Lua VM rather than
 // just matching source text like the checks here.
-assert.match(client, /local poly1305Mac = function\(msg, otk\) LPH_ATTRIBUTES\(PRESET\(FAST\)\)/);
-assert.match(server, /local poly1305Mac = function\(msg, otk\) LPH_ATTRIBUTES\(PRESET\(FAST\)\)/);
-assert.match(client, /local detectionConfigFingerprint = function\(config, legacyPolicy\) LPH_ATTRIBUTES\(PRESET\(FAST\)\)/);
-assert.match(server, /WailsSessionSecurityPrivate\.detectionConfigFingerprint = function\(config, legacyPolicy\) LPH_ATTRIBUTES\(PRESET\(FAST\)\)/);
-assert.match(client, /local bytesToHex = function\(value\) LPH_ATTRIBUTES\(PRESET\(FAST\)\)/);
-assert.match(server, /WailsSessionSecurityPrivate\.bytesToHex = function\(value\) LPH_ATTRIBUTES\(PRESET\(FAST\)\)/);
+assert.match(client, /local poly1305Mac = LPH_JIT_MAX\(function\(msg, otk\)/);
+assert.match(server, /local poly1305Mac = LPH_JIT_MAX\(function\(msg, otk\)/);
+assert.match(client, /local detectionConfigFingerprint = LPH_JIT_MAX\(function\(config, legacyPolicy\)/);
+assert.match(server, /WailsSessionSecurityPrivate\.detectionConfigFingerprint = LPH_JIT_MAX\(function\(config, legacyPolicy\)/);
+assert.match(client, /local bytesToHex = LPH_JIT_MAX\(function\(value\)/);
+assert.match(server, /WailsSessionSecurityPrivate\.bytesToHex = LPH_JIT_MAX\(function\(value\)/);
 assert.match(server, /local function heartbeatKeyForCounter\(src, counter\)/);
 assert.match(server, /local index = counter - batch\.startCounter/);
 assert.match(server, /or #plaintext > 1024/);
@@ -8177,13 +8175,13 @@ assert.doesNotMatch(clientHeartbeatThreadBlock, /Trusted\.tostring\(securityThre
 assert.match(clientHeartbeatThreadBlock, /local tag = bytesToHex\(poly1305Mac\(plaintext, key\)\)/);
 const clientPolicyFingerprintBlock = blockBetween(
   client,
-  "local detectionConfigFingerprint = function(config, legacyPolicy) LPH_ATTRIBUTES(PRESET(FAST))",
+  "local detectionConfigFingerprint = LPH_JIT_MAX(function(config, legacyPolicy)",
   "local function isValidPolicyRevision",
 );
 const serverPolicyFingerprintBlock = blockBetween(
   server,
-  "WailsSessionSecurityPrivate.detectionConfigFingerprint = function(config, legacyPolicy) LPH_ATTRIBUTES(PRESET(FAST))",
-  "WailsSessionSecurityPrivate.bytesToHex = function(value) LPH_ATTRIBUTES(PRESET(FAST))",
+  "WailsSessionSecurityPrivate.detectionConfigFingerprint = LPH_JIT_MAX(function(config, legacyPolicy)",
+  "WailsSessionSecurityPrivate.bytesToHex = LPH_JIT_MAX(function(value)",
 );
 assert.doesNotMatch(clientPolicyFingerprintBlock, /table\.sort/);
 assert.match(clientPolicyFingerprintBlock, /for index = 2, #keys do/);
@@ -8208,7 +8206,7 @@ const gameplayLeaseBlock = blockBetween(
 );
 const gameplayCycleAuthorityBlock = blockBetween(
   client,
-  "local waitForGameplayDetection, commitGameplayDetection = (function()",
+  "local waitForGameplayDetection, commitGameplayDetection = (LPH_JIT_MAX(function()",
   "-- No internal detection code needs the compatibility-facing Wait function any longer",
 );
 assert.match(gameplayLeaseBlock, /gameplayThread = 0/);
@@ -8227,14 +8225,14 @@ assert.doesNotMatch(gameplayCycleAuthorityBlock, /local function newCapsule/);
 assert.doesNotMatch(gameplayCycleAuthorityBlock, /local function newProgressCapsule/);
 assert.match(gameplayCycleAuthorityBlock, /majorityFive\(\s*progressReaderA, progressReaderB, progressReaderC, progressReaderD, progressReaderE\s*\)/);
 assert.match(gameplayCycleAuthorityBlock, /local waitOwnerValidator = makeOwnerValidator\([\s\S]*local commitOwnerValidator = makeOwnerValidator\(/);
-// The shared cycle machinery runs at ~35 fence passes per second and carries PRESET(FAST) for that
-// reason. FAST lowers bytecode security passes only - it must never become VM(NONE) here, which
-// would lift this block out of the VM entirely.
+// The shared cycle machinery runs at ~35 fence passes per second and carries LPH_JIT_MAX for that
+// reason. JIT keeps the block inside the VM and only relaxes its bytecode passes - it must never
+// become LPH_NO_VIRTUALIZE here, which would lift this block out of the VM entirely.
 assert.match(
   client,
-  /local waitForGameplayDetection, commitGameplayDetection = \(function\(\) LPH_ATTRIBUTES\(PRESET\(FAST\)\)/,
+  /local waitForGameplayDetection, commitGameplayDetection = \(LPH_JIT_MAX\(function\(\)/,
 );
-assert.doesNotMatch(gameplayCycleAuthorityBlock, /VM\(NONE\)/);
+assert.doesNotMatch(gameplayCycleAuthorityBlock, /LPH_NO_VIRTUALIZE/);
 // The concession stops at the shared machinery. Detection bodies are what an attacker most wants
 // to read, so they stay on the default preset until a measurement says otherwise.
 // antiPlayerCrasher's poll interval is coupled to its own sample window, and the coupling is a
@@ -8280,8 +8278,8 @@ assert.doesNotMatch(gameplayCycleAuthorityBlock, /VM\(NONE\)/);
 for (const hotWorker of ["antiPlayerCrasher", "aimBot", "executorDetection"]) {
   assert.doesNotMatch(
     client,
-    new RegExp(`'${hotWorker}'[^\\n]*\\n[\\s\\S]{0,200}?LPH_ATTRIBUTES\\(PRESET`),
-    `${hotWorker}'s body must not be downgraded to a faster preset without a profile backing it`,
+    new RegExp(`'${hotWorker}'[^\\n]*\\n[\\s\\S]{0,200}?LPH_JIT`),
+    `${hotWorker}'s body must not be downgraded to a JIT block without a profile backing it`,
   );
 }
 assert.match(gameplayCycleAuthorityBlock, /gameplay-cycle-owner-reference/);
@@ -11868,7 +11866,7 @@ const onePassChunkEnvironmentGuard = chunkEnvironmentGuard.replace(
   "for __wailsGuardTestIteration = 1, 1 do",
 );
 const environmentVector = `
-  local function LPH_ATTRIBUTES() end local function VM() end local NONE
+  local function LPH_NO_VIRTUALIZE(...) return ... end local function LPH_JIT_MAX(fn) return fn end
   local trustedChunkEnvironment = _ENV
   local reports = {}
   local append = table.insert
@@ -12353,7 +12351,7 @@ const handlerSealVector = `
   -- Luraph injects this at build time; unobfuscated it is the identity, which is exactly what the
   -- chunk's own fallback at the top of client.lua does. The vector needs it because the registered
   -- callback wrapper is wrapped in it to survive virtualization (AGENTS.md trap 3).
-  local function LPH_ATTRIBUTES() end local function VM() end local NONE
+  local function LPH_NO_VIRTUALIZE(...) return ... end local function LPH_JIT_MAX(fn) return fn end
   local eventHandlers = {}
   local eventKey = 10
   local function addEventHandler(eventName, callback)
@@ -12883,9 +12881,10 @@ lua.lua_close(preReadyLatchVm);
 // landing in a single frame. Splitting a security sweep is only acceptable if coverage is
 // provably unchanged, so run the real cursor/budget algorithm in a Lua VM and assert that one
 // full period visits every entry - including the sizes where the count does not divide evenly.
-// The three high-frequency security blocks run at the FAST preset. FAST lowers bytecode security
-// passes only - none of them may ever become VM(NONE), which would lift them out of the VM.
-assert.match(client, /threadRuntime\.create\(function\(\) LPH_ATTRIBUTES\(PRESET\(FAST\)\)\s*\n\s*while true do\s*\n\s*Trusted\.Citizen\.Wait\(NATIVE_SLOT_GUARD_INTERVAL_MS\)\s*\n\s*local watchdogContextOk/);
+// The three high-frequency security blocks run under LPH_JIT_MAX. JIT keeps them inside the VM and
+// only relaxes its bytecode passes - none of them may ever become LPH_NO_VIRTUALIZE, which would
+// lift them out of the VM entirely.
+assert.match(client, /threadRuntime\.create\(LPH_JIT_MAX\(function\(\)\s*\n\s*while true do\s*\n\s*Trusted\.Citizen\.Wait\(NATIVE_SLOT_GUARD_INTERVAL_MS\)\s*\n\s*local watchdogContextOk/);
 assert.match(client, /local SWEEP_PHASES = 4/);
 assert.match(client, /Trusted\.next\(wrappedNativeWrappers, sweepCursor\)/);
 assert.match(client, /if sweepPhase < SWEEP_PHASES then return end/);
@@ -12937,12 +12936,10 @@ lua.lua_close(sweepVm);
 const inlineLegacyAuthorityVm = lauxlib.luaL_newstate();
 lualib.luaL_openlibs(inlineLegacyAuthorityVm);
 const inlineLegacyAuthorityVector = `
-  -- Luraph consumes LPH_ATTRIBUTES at compile time; the extracted block still contains the call,
+  -- Luraph consumes the LPH_ macros at compile time; the extracted block still contains the call,
   -- so the harness needs the same passthrough shims an unobfuscated build defines.
-  local function LPH_ATTRIBUTES() end
-  local function PRESET() end
-  local function VM() end
-  local NONE, FAST
+  local function LPH_NO_VIRTUALIZE(...) return ... end
+  local function LPH_JIT_MAX(fn) return fn end
   local findings = {}
   local scriptErrors = {}
   local function reportTamper(context, key)

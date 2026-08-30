@@ -8,13 +8,14 @@
 
 if not LPH_OBFUSCATED then
 
-    -- Luraph v15 moved every per-function macro to an LPH_ATTRIBUTES attribute, and it reserves
-    -- the LPH_ prefix: shimming a name that is not a real v15 macro is a hard compiler error, so
-    -- the old v14 list (LPH_JIT*/LPH_NO_VIRTUALIZE/LPH_ENCFUNC/...) must not come back here.
-    LPH_ATTRIBUTES = function() end
-    -- Attribute constructors used in the bodies below. Luraph consumes LPH_ATTRIBUTES at compile
-    -- time and never evaluates these; they exist only so the same source runs unobfuscated.
-    PRESET = function() end
+    -- Luraph v14 exposes each per-function directive as a macro, and it reserves the LPH_ prefix:
+    -- shimming a name that is not a real v14 macro is a hard compiler error, so v15's attribute
+    -- names (LPH_ATTRIBUTES/VM/PRESET) must never be shimmed here.
+    LPH_JIT = function(...) return ... end
+    LPH_JIT_MAX = function(...) return ... end
+    LPH_JIT_ULTRA = function(...) return ... end
+    LPH_NO_VIRTUALIZE = function(...) return ... end
+    LPH_NO_UPVALUES = function(f) return(function(...) return f(...) end) end
     LPH_CRASH = function() return print(debug.traceback()) end
 
 end
@@ -458,7 +459,7 @@ function WailsSessionSecurityPrivate.validBrowserGeneration(value)
             and value:match('^[0-9a-f]+$') ~= nil)
 end
 WailsSessionSecurityPrivate.detectionFingerprintKeyPlans = setmetatable({}, { __mode = 'k' })
-WailsSessionSecurityPrivate.detectionConfigFingerprint = function(config, legacyPolicy) LPH_ATTRIBUTES(PRESET(FAST))
+WailsSessionSecurityPrivate.detectionConfigFingerprint = LPH_JIT_MAX(function(config, legacyPolicy)
     if type(config) ~= 'table' or type(legacyPolicy) ~= 'table' then return nil end
     local hash1, hash2 = 104729, 130363
     local function mix(value)
@@ -517,7 +518,7 @@ WailsSessionSecurityPrivate.detectionConfigFingerprint = function(config, legacy
     end
     if not visit(config) or not visit(legacyPolicy) then return nil end
     return tostring(hash1) .. ':' .. tostring(hash2)
-end
+end)
 function WailsSessionSecurityPrivate.validateDetectionConfiguration(config)
     if type(config) ~= 'table' then return nil end
     local clean = {}
@@ -809,14 +810,14 @@ function WailsSessionSecurityPrivate.resolveDetectionConfig(revision, currentCon
     end
     return nil
 end
-WailsSessionSecurityPrivate.bytesToHex = function(value) LPH_ATTRIBUTES(PRESET(FAST))
+WailsSessionSecurityPrivate.bytesToHex = LPH_JIT_MAX(function(value)
     if type(value) ~= 'string' then return nil end
     local out = {}
     for index = 1, #value do
         out[index] = ('%02x'):format(value:byte(index))
     end
     return table.concat(out)
-end
+end)
 local transportWatch = {} -- [playerSrc] = server-owned encrypted carrier liveness state
 -- Client liveness heartbeat (user-authored; redesigned 2026-07-24 to authenticate-only via Poly1305
 -- instead of ChaCha20-encrypting the counter - see the block near sendClientInit and
@@ -8735,7 +8736,7 @@ local POLY_P_LIMBS = {
     POLY_LIMB_SIZE - 1, POLY_LIMB_SIZE - 1, POLY_LIMB_SIZE - 1, POLY_LIMB_SIZE - 1, POLY_LIMB_SIZE - 1,
 }
 
-local polyBytesToLimbs = function(data, addPadBit) LPH_ATTRIBUTES(PRESET(FAST))
+local polyBytesToLimbs = LPH_JIT_MAX(function(data, addPadBit)
     local limbs = {}
     for i = 1, POLY_NUM_LIMBS do limbs[i] = 0 end
     local bitBuffer, bitCount, limbIndex = 0, 0, 1
@@ -8755,9 +8756,9 @@ local polyBytesToLimbs = function(data, addPadBit) LPH_ATTRIBUTES(PRESET(FAST))
         limbs[limbIndex] = bitBuffer % POLY_LIMB_SIZE
     end
     return limbs
-end
+end)
 
-local polyLimbsToBytes16 = function(limbs) LPH_ATTRIBUTES(PRESET(FAST))
+local polyLimbsToBytes16 = LPH_JIT_MAX(function(limbs)
     local bytes = {}
     local bitBuffer, bitCount, byteIndex = 0, 0, 1
     for i = 1, POLY_NUM_LIMBS do
@@ -8775,9 +8776,9 @@ local polyLimbsToBytes16 = function(limbs) LPH_ATTRIBUTES(PRESET(FAST))
         byteIndex = byteIndex + 1
     end
     return table.concat(bytes)
-end
+end)
 
-local polyClampR = function(rBytes) LPH_ATTRIBUTES(PRESET(FAST))
+local polyClampR = LPH_JIT_MAX(function(rBytes)
     local b = {}
     for i = 1, 16 do b[i] = string.byte(rBytes, i) end
     b[4] = b[4] % 16
@@ -8790,9 +8791,9 @@ local polyClampR = function(rBytes) LPH_ATTRIBUTES(PRESET(FAST))
     local parts = {}
     for i = 1, 16 do parts[i] = string.char(b[i]) end
     return table.concat(parts)
-end
+end)
 
-local polyBlock = function(h, blockLimbs, r) LPH_ATTRIBUTES(PRESET(FAST))
+local polyBlock = LPH_JIT_MAX(function(h, blockLimbs, r)
     for i = 1, POLY_NUM_LIMBS do h[i] = h[i] + blockLimbs[i] end
 
     local d = {}
@@ -8829,17 +8830,17 @@ local polyBlock = function(h, blockLimbs, r) LPH_ATTRIBUTES(PRESET(FAST))
         end
     end
     for i = 1, POLY_NUM_LIMBS do h[i] = out[i] end
-end
+end)
 
-local polyLimbsGE = function(a, b) LPH_ATTRIBUTES(PRESET(FAST))
+local polyLimbsGE = LPH_JIT_MAX(function(a, b)
     for i = POLY_NUM_LIMBS, 1, -1 do
         if a[i] > b[i] then return true end
         if a[i] < b[i] then return false end
     end
     return true
-end
+end)
 
-local polyLimbsSub = function(a, b) LPH_ATTRIBUTES(PRESET(FAST))
+local polyLimbsSub = LPH_JIT_MAX(function(a, b)
     local out = {}
     local borrow = 0
     for i = 1, POLY_NUM_LIMBS do
@@ -8848,9 +8849,9 @@ local polyLimbsSub = function(a, b) LPH_ATTRIBUTES(PRESET(FAST))
         out[i] = v
     end
     return out
-end
+end)
 
-local poly1305Mac = function(msg, otk) LPH_ATTRIBUTES(PRESET(FAST))
+local poly1305Mac = LPH_JIT_MAX(function(msg, otk)
     local r = polyBytesToLimbs(polyClampR(otk:sub(1, 16)), false)
     local s = otk:sub(17, 32)
 
@@ -8877,7 +8878,7 @@ local poly1305Mac = function(msg, otk) LPH_ATTRIBUTES(PRESET(FAST))
         carry = math.floor(sum / 256)
     end
     return table.concat(mac)
-end
+end)
 
 -- Position-indexed, not FIFO-consumed: any given counter value always maps to the same batch
 -- slot regardless of what happened to messages before or after it, so one ordinary lost heartbeat
