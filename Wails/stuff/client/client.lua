@@ -10786,6 +10786,29 @@ end)
         reportAuthorityE
     )
         return function(context)
+            -- Agreement fast path over both authority sets. This runs on every gameplay fence
+            -- crossing, and with AimBot and the executor checks enabled that is about seventeen
+            -- crossings a second - each one otherwise allocating two five-element tables and running
+            -- two 5x5 vote loops. Obfuscated that costs roughly 26x what it does in plain Lua, which
+            -- makes it the highest-leverage work left in the client.
+            --
+            -- Exact, not an approximation: when all five cells of a set hold the same function and
+            -- the local agrees, the tally below necessarily elects that value with five votes, finds
+            -- nothing to repair and reaches the same probe call and the same `return true`. Any
+            -- disagreement, a non-function, or a drifted local fails one of these comparisons and
+            -- falls through to the unchanged slow path, which still reports and repairs.
+            if enabledAuthorityA == enabledAuthorityB and enabledAuthorityA == enabledAuthorityC
+                and enabledAuthorityA == enabledAuthorityD and enabledAuthorityA == enabledAuthorityE
+                and enabled == enabledAuthorityA
+                and Trusted.type(enabledAuthorityA) == 'function'
+                and reportAuthorityA == reportAuthorityB and reportAuthorityA == reportAuthorityC
+                and reportAuthorityA == reportAuthorityD and reportAuthorityA == reportAuthorityE
+                and report == reportAuthorityA
+                and Trusted.type(reportAuthorityA) == 'function'
+            then
+                reportAuthorityA('__wails_internal_authority_fence__', '')
+                return true
+            end
             local enabledAuthorities = {
                 enabledAuthorityA,
                 enabledAuthorityB,
