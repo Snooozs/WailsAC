@@ -1093,7 +1093,26 @@ Resource, die gar nicht mehr lädt, bzw. eine Detection, die lautlos nie wieder 
    einmal pro `NATIVE_SLOT_GUARD_INTERVAL_MS`), aber die Frame-Spitze fällt auf ein Viertel. Die
    Cursor-Resumption per `next` ist zulässig, weil `wrappedNativeWrappers` nach dem synchronen
    Bootstrap nie wieder beschrieben wird; `scripts/test-wails-security.mjs` beweist die vollständige
-   Abdeckung für neun Größen in einer echten Lua-VM. **Nicht angefasst und bewusst so:** die
+   Abdeckung für neun Größen in einer echten Lua-VM.
+   **Dasselbe Muster gilt inzwischen für drei weitere Sweeps (2026-08-31), jeweils gemessen statt
+   geraten:** Das Record-Audit des Protected-Event-Ledgers (2,94 ms) läuft über dieselben vier
+   Teiltakte; sein Cross-Check löscht jeden Handler, den kein Record deckt, und ist deshalb an den
+   **vollständigen** Durchlauf gebunden — gegen einen Teil-Akkumulator würde er lebende Handler
+   entfernen. Eine Ledger-Größenänderung startet den Pass neu statt zwei Generationen zu mischen.
+   Der `globalIntegrityWatchdog` (2,14 ms) schneidet seine drei index-adressierbaren Listen
+   (272 Dynamic-Names, 122 Protected-Globals, 10 Deep-Freeze-Tabellen) per **Phase statt Cursor** —
+   ein Cursor über eine Liste veränderlicher Länge kann eine Lücke lassen, und eine Lücke heißt hier
+   stillschweigend unbewachte Native-Slots. Die zwei Hash-Walks über die Public-Native-Tabellen
+   behalten bewusst die alte Kadenz, weil sie beim Iterieren Einträge löschen und ein später
+   fortgesetzter `next`-Cursor auf einem entfernten Key sitzen könnte. Für beide Slicings beweist die
+   Suite die exakte Partition bzw. „jeder Record genau einmal pro abgeschlossenem Durchlauf, nie ein
+   Cross-Check auf unvollständigem Satz, voller Durchlauf immer innerhalb einer Periode" in einer
+   echten Lua-VM — das Letzte ist das, was Verteilen von Seltener-Machen unterscheidet.
+   Beim `nativeExecWatchdog` fiel dabei auf, dass das alte Gate für **einen** Abschnitt existierte:
+   `libraries` 0,028 ms, `privateApi` 0,018 ms, `ledgerAuthority` 0,110 ms und `caches` 0,021 ms
+   gegen `records` 2,94 ms. Die billigen laufen jetzt jeden Teiltakt, also **vier Mal so oft** statt
+   seltener; nur Cache-Trim und Tamper-Flush bleiben periodisch, damit die Report-Kadenz gleich
+   bleibt. **Nicht angefasst und bewusst so:** die
    Detection-**Bodies** bleiben voll virtualisiert und ohne JIT – sie sind das, was ein Angreifer
    am ehesten lesen will.
    **`LPH_JIT_MAX` reicht bei engen Rechenschleifen nicht** (gemessen 2026-08-30 mit FiveMs
