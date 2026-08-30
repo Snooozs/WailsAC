@@ -898,20 +898,6 @@ do
         end
     end
 
-    -- DEBUG-PROFILERSCOPE (temporary, strip with the rest of that instrumentation). Resolved here
-    -- because this is the only moment the lazy native index is reachable: a later `_G.X` from inside
-    -- the hardened chunk returns nil for anything not pinned above, which is why the first attempt
-    -- silently recorded a trace containing no named scopes at all. Deliberately kept out of
-    -- PROTECTED_DYNAMIC_FUNCTION_NAMES and out of nativeSnapshot - these are debug-only and must not
-    -- enter the watched security baseline.
-    for _, debugName in ipairs({ 'ProfilerEnterScope', 'ProfilerExitScope' }) do
-        local resolved = globalEnvironment[debugName]
-        if type(resolved) ~= 'function' and type(lazyNativeIndex) == 'function' then
-            local loadOk, loadedValue = pcall(lazyNativeIndex, globalEnvironment, debugName)
-            if loadOk then resolved = loadedValue end
-        end
-        if type(resolved) == 'function' then Trusted[debugName] = resolved end
-    end
 end
 
 -- The public Wails.Native view must never point at the same table the watchdog treats as its
@@ -1096,6 +1082,18 @@ local Trusted = {
         globalOverrides = {},
     },
 }
+
+-- DEBUG-PROFILERSCOPE (temporary, strip with the rest of that instrumentation). Same requirement as
+-- the block below: resolve while the lazy native loader is still reachable. A later `_G.X` from
+-- inside the sealed chunk returns nil for anything not pinned, which is why an earlier attempt
+-- recorded a 190MB trace containing no named scope at all. Deliberately kept out of
+-- PROTECTED_DYNAMIC_FUNCTION_NAMES and out of nativeSnapshot: debug-only instrumentation has no
+-- business in the watched security baseline. This must sit AFTER the Trusted table exists - placing
+-- it up in the native-pinning loop indexed a nil Trusted and took the whole resource down.
+for _, debugName in Trusted.ipairs({ 'ProfilerEnterScope', 'ProfilerExitScope' }) do
+    local resolveOk, resolved = Trusted.pcall(function() return globalEnvironment[debugName] end)
+    if resolveOk and Trusted.type(resolved) == 'function' then Trusted[debugName] = resolved end
+end
 
 -- These helpers must be raw-resolved before the lazy native loader is sealed. A runtime/artifact
 -- without either capability cannot safely decode or release Cfx function references, so reject the
