@@ -1065,6 +1065,17 @@ eine Resource, die gar nicht mehr lädt). Vor jeder Änderung an `client.lua` ge
    verworfen: die ältere VM hat deutlich mehr öffentliche Devirtualizer-/String-Dumper-Abdeckung,
    und die Kosten kommen ohnehin daher, wie viel Code virtualisiert ist und wie oft er läuft – was
    sich nur in v15 pro Funktion steuern lässt.
+   **Drei Blöcke tragen `PRESET(FAST)`** (2026-08-30): Gameplay-Cycle-Fence, Native-Exec-Watchdog
+   und der globale Integritäts-Watchdog. Alle drei sind hochfrequente, geteilte
+   Sicherheitsinfrastruktur ohne Detection-Semantik; der letzte ist der größte Sweep im Client
+   (Public-Native-Baseline/-Backing, 272 `PROTECTED_DYNAMIC_FUNCTION_NAMES`, vier Member-Walks pro
+   tiefgefrorener Stdlib-Tabelle). Der Native-Slot-Sweep läuft zusätzlich über vier Teiltakte
+   à 250ms statt in einem Burst — Abdeckung unverändert (jeder Slot einmal pro
+   `NATIVE_SLOT_GUARD_INTERVAL_MS`), aber die Frame-Spitze fällt auf ein Viertel. Die
+   Cursor-Resumption per `next` ist zulässig, weil `wrappedNativeWrappers` nach dem synchronen
+   Bootstrap nie wieder beschrieben wird; `scripts/test-wails-security.mjs` beweist die vollständige
+   Abdeckung für neun Größen in einer echten Lua-VM. **Nicht angefasst und bewusst so:** die
+   Detection-Bodies bleiben auf dem Default-Preset.
    Ebenfalls beachten:
    Luraph deaktiviert `string.dump` funktional – ein Fehlschlag dort ist unter Obfuskation normal
    und darf nur über die Identitätsprüfung der Primitive verziehen werden, nie über ein pauschales

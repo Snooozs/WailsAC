@@ -3342,7 +3342,14 @@ local function repairProtectedMetatable(object, expectedMetatable, expectedField
     end
 end
 
-threadRuntime.create(function()
+-- PRESET(FAST), same class as the gameplay cycle fence and the native-exec watchdog: shared
+-- security infrastructure that runs on a fixed cadence, not detection logic. This is the largest
+-- per-tick sweep in the client - the public native baseline and backing, every name in
+-- PROTECTED_DYNAMIC_FUNCTION_NAMES, and four member walks for each deep-frozen stdlib table - so
+-- it pays the VM's per-instruction cost more than anything else here. Everything the sweep does is
+-- identity comparison and restoration; lowering the bytecode security passes changes none of it,
+-- and the block stays virtualized.
+threadRuntime.create(function() LPH_ATTRIBUTES(PRESET(FAST))
     while true do
         Trusted.Citizen.Wait(NATIVE_SLOT_GUARD_INTERVAL_MS)
         local watchdogContextOk = false
@@ -4829,18 +4836,48 @@ local function initNativeExecValidation()
 
     -- Dedicated re-assert loop for these slots (see "own dedicated periodic re-assert loop" in the
     -- block header for why this isn't folded into the invoker watchdog above in this first pass).
-    threadRuntime.create(function()
+    -- PRESET(FAST), same reasoning as the gameplay cycle fence: this is high-frequency shared
+    -- security infrastructure, not detection logic. It stays inside the VM; only the extra
+    -- bytecode security passes come off.
+    threadRuntime.create(function() LPH_ATTRIBUTES(PRESET(FAST))
+        -- The slot sweep walks several hundred entries. Doing that in one burst once a second put
+        -- the whole cost into a single frame, which is what a resmon peak measures. Splitting it
+        -- over four sub-ticks keeps the coverage identical - every slot is still visited once per
+        -- NATIVE_SLOT_GUARD_INTERVAL_MS - while the per-frame share drops to a quarter.
+        --
+        -- Safe to resume with `next` across ticks: wrappedNativeWrappers is fully populated during
+        -- the synchronous bootstrap above and never written again afterwards, so the cursor key
+        -- cannot be removed under us. The cursor is reset whenever a tick fails, so even an
+        -- unexpected mutation degrades to a restarted sweep rather than a repeating error.
+        local SWEEP_PHASES = 4
+        local sweepInterval = Trusted.math.floor(NATIVE_SLOT_GUARD_INTERVAL_MS / SWEEP_PHASES)
+        local sweepBudget = 0
+        for _ in Trusted.pairs(wrappedNativeWrappers) do sweepBudget = sweepBudget + 1 end
+        -- +1 so an entry count that does not divide evenly still completes inside one full period.
+        sweepBudget = Trusted.math.floor(sweepBudget / SWEEP_PHASES) + 1
+        local sweepCursor = nil
+        local sweepPhase = 0
         while true do
-            Trusted.Citizen.Wait(NATIVE_SLOT_GUARD_INTERVAL_MS)
+            Trusted.Citizen.Wait(sweepInterval)
             local executionContextOk = clearCurrentDebugHook('native-exec-watchdog')
                 and verifySecurityCoroutineContext('native-exec-watchdog')
             local tickOk, tickError = Trusted.pcall(function()
-            for name, wrapper in Trusted.pairs(wrappedNativeWrappers) do
+            local swept = 0
+            while swept < sweepBudget do
+                local name, wrapper = Trusted.next(wrappedNativeWrappers, sweepCursor)
+                if name == nil then sweepCursor = nil break end
+                sweepCursor = name
                 if Trusted.rawget(globalEnvironment, name) ~= wrapper then
                     Trusted.rawset(globalEnvironment, name, wrapper)
                     if reportTamper then reportTamper('native-exec-shadow', name) end
                 end
+                swept = swept + 1
             end
+            -- Everything below is the once-per-period part. Running it on every sub-tick would
+            -- quadruple its cost instead of spreading it, so it stays on the original cadence.
+            sweepPhase = sweepPhase + 1
+            if sweepPhase < SWEEP_PHASES then return end
+            sweepPhase = 0
             local citizenTable = nativeSnapshot.Citizen
             if Trusted.type(citizenTable) == 'table' then
                 if Trusted.rawget(globalEnvironment, 'Citizen') ~= citizenTable then
@@ -5134,6 +5171,10 @@ local function initNativeExecValidation()
             flushTamperReport()
             end)
             if not tickOk then
+                -- Restart the sweep rather than resuming from a cursor whose key may no longer be
+                -- in the table; a stale cursor would otherwise fail every following tick too.
+                sweepCursor = nil
+                sweepPhase = 0
                 reportScriptError('native-exec-watchdog', tickError)
             elseif executionContextOk then
                 securityThreadPulses.nativeExecWatchdog = securityThreadPulses.nativeExecWatchdog + 1
@@ -10250,8 +10291,13 @@ end)
     )
 
     local function native(name, fallback, ...)
+        -- privatePinnedNative already returns nil for anything that is not a function, so the
+        -- second type() call was a pure duplicate on the hottest path in the client: every native
+        -- call in every detection body paid an extra table lookup plus call, and under the VM that
+        -- is not free. `fn == nil` is exactly as strict, because nil is the only other value that
+        -- helper can produce.
         local fn = privatePinnedNative(name)
-        if Trusted.type(fn) ~= 'function' then return fallback end
+        if fn == nil then return fallback end
         local ok, value = Trusted.pcall(fn, ...)
         if not ok then return fallback end
         return value

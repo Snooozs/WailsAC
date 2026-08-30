@@ -12816,6 +12816,61 @@ lua.lua_close(preReadyLatchVm);
 // the live enabled/report target, perform an action, and restore it before the next 1.25-second
 // pass. Execute the exact production wrappers and prove that each call repairs both a poisoned
 // authority replica and the live target before consulting either function.
+// The native-slot sweep is spread over four sub-ticks so a several-hundred-entry walk stops
+// landing in a single frame. Splitting a security sweep is only acceptable if coverage is
+// provably unchanged, so run the real cursor/budget algorithm in a Lua VM and assert that one
+// full period visits every entry - including the sizes where the count does not divide evenly.
+// The three high-frequency security blocks run at the FAST preset. FAST lowers bytecode security
+// passes only - none of them may ever become VM(NONE), which would lift them out of the VM.
+assert.match(client, /threadRuntime\.create\(function\(\) LPH_ATTRIBUTES\(PRESET\(FAST\)\)\s*\n\s*while true do\s*\n\s*Trusted\.Citizen\.Wait\(NATIVE_SLOT_GUARD_INTERVAL_MS\)\s*\n\s*local watchdogContextOk/);
+assert.match(client, /local SWEEP_PHASES = 4/);
+assert.match(client, /Trusted\.next\(wrappedNativeWrappers, sweepCursor\)/);
+assert.match(client, /if sweepPhase < SWEEP_PHASES then return end/);
+const sweepVm = lauxlib.luaL_newstate();
+lualib.luaL_openlibs(sweepVm);
+const sweepVector = `
+  local function coversEveryEntry(entryCount)
+    local slots = {}
+    for index = 1, entryCount do slots['slot' .. index] = index end
+    local SWEEP_PHASES = 4
+    local budget = math.floor(entryCount / SWEEP_PHASES) + 1
+    local cursor, seen = nil, {}
+    for _ = 1, SWEEP_PHASES do
+      local swept = 0
+      while swept < budget do
+        local name = next(slots, cursor)
+        if name == nil then cursor = nil break end
+        cursor = name
+        seen[name] = (seen[name] or 0) + 1
+        swept = swept + 1
+      end
+    end
+    local visited = 0
+    for name in pairs(slots) do
+      if not seen[name] then return false, 'missed ' .. name end
+      visited = visited + 1
+    end
+    return visited == entryCount
+  end
+  for _, size in ipairs({ 0, 1, 3, 4, 5, 92, 272, 401, 1000 }) do
+    local ok, why = coversEveryEntry(size)
+    if not ok then return false, tostring(size) .. ': ' .. tostring(why) end
+  end
+  return true, 'ok'
+`;
+assert.equal(
+  lauxlib.luaL_loadstring(sweepVm, to_luastring(sweepVector)),
+  lua.LUA_OK,
+  "sliced native-slot sweep vector must compile",
+);
+assert.equal(lua.lua_pcall(sweepVm, 0, 2, 0), lua.LUA_OK, "sliced sweep vector must run");
+assert.equal(
+  lua.lua_toboolean(sweepVm, -2),
+  true,
+  `one sweep period must visit every slot: ${to_jsstring(lua.lua_tostring(sweepVm, -1))}`,
+);
+lua.lua_close(sweepVm);
+
 const inlineLegacyAuthorityVm = lauxlib.luaL_newstate();
 lualib.luaL_openlibs(inlineLegacyAuthorityVm);
 const inlineLegacyAuthorityVector = `
