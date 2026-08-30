@@ -1201,14 +1201,30 @@ assert.match(
 );
 assert.match(
   server,
-  /if seen < 16 or seen > 19 then return nil end/,
+  /if seen < 16 or seen > 21 then return nil end/,
   "the runtime settings key count must tolerate a Panel with or without the additive keys",
 );
 // An additive runtime setting has to be optional in ingress.js's allowlist too. It validates the
 // auth response before Lua ever sees it, so a key the Panel sends and this list does not know
 // rejects the whole response as malformed and every server fails to authenticate.
-assert.match(nodeTransport, /'ClientLoaderBlacklist',\n\]\);/);
+assert.match(nodeTransport, /'ClientLoaderBlacklist',/);
 assert.match(nodeTransport, /value\.ClientLoaderBlacklist === undefined/);
+// Every key the Panel can emit in runtimeSettings must be in ingress.js's rolling allowlist and in
+// server.lua's validator. This list rejects the whole auth response before Lua sees it, so one
+// missing name is not a tolerated extra - it is "control-plane protocol was malformed" for the
+// entire fleet, which is what shipping DevMode/AutoUpdate Panel-first caused on 2026-08-30.
+for (const additiveRuntimeSetting of ["DevMode", "AutoUpdate"]) {
+  assert.match(
+    nodeTransport,
+    new RegExp(`ROLLING_RUNTIME_SETTING_KEYS = new Set\\(\\[[\\s\\S]*?'${additiveRuntimeSetting}',[\\s\\S]*?\\]\\)`),
+    `${additiveRuntimeSetting} must be optional in ingress.js's rolling runtime-settings allowlist`,
+  );
+  assert.match(
+    server,
+    new RegExp(`if clean\\.${additiveRuntimeSetting} == nil then clean\\.${additiveRuntimeSetting} = `),
+    `${additiveRuntimeSetting} must default instead of failing a snapshot from an older Panel`,
+  );
+}
 
 // A resource that cannot authenticate because it is older than the control plane must still be
 // able to fetch the signed bundle that fixes it, or an outdated fleet stays down until someone

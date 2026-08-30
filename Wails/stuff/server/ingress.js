@@ -147,6 +147,12 @@ const ROLLING_RUNTIME_SETTING_KEYS = new Set([
     ...RUNTIME_SETTING_KEYS,
     'DisableBypassesForAdmins',
     'ClientLoaderBlacklist',
+    // Staff switches, optional here for the reason stated above. Shipping them on the Panel first
+    // took every server's protection gate down on 2026-08-30 with "control-plane protocol was
+    // malformed": this allowlist rejects the whole auth response before Lua ever sees it, so an
+    // unknown key is not a tolerated extra - it is a total auth failure for the entire fleet.
+    'DevMode',
+    'AutoUpdate',
 ]);
 
 function validRuntimeSettings(value) {

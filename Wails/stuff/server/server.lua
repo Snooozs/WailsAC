@@ -640,8 +640,17 @@ function WailsSessionSecurityPrivate.validateRuntimeSettings(settings)
     end
     -- AutoClientLoader was added additively to policy schema v1. Accept one rolling snapshot from
     -- the previous Panel and normalize it to the safe disabled default; unknown keys still fail.
-    if seen < 16 or seen > 19 then return nil end
+    -- The upper bound has to move with every additive key, or a Panel that already sends the new
+    -- field takes the whole fleet's protection gate down with "control-plane protocol was
+    -- malformed" - which is exactly what shipping DevMode/AutoUpdate ahead of this did on
+    -- 2026-08-30. Deploy order must be resource first, Panel second; this range is what makes a
+    -- mistake there survivable instead of fatal.
+    if seen < 16 or seen > 21 then return nil end
     if clean.AutoClientLoader == nil then clean.AutoClientLoader = false end
+    -- Additive staff switches. An older Panel omits them, so they default here rather than failing
+    -- the snapshot: absent means "diagnostics off, updates on", which is the shipped behaviour.
+    if clean.DevMode == nil then clean.DevMode = false end
+    if clean.AutoUpdate == nil then clean.AutoUpdate = true end
     -- Additive like AutoClientLoader before it: one rolling snapshot from the previous Panel may
     -- still omit the key. An absent blacklist means "exclude nothing", which is what the Panel
     -- sends once it is deployed.
