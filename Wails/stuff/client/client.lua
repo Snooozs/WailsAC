@@ -12867,7 +12867,20 @@ end)
         local invalidSince = 0
         local reportLatched = false
         while true do
-            waitForGameplayDetection('antiPlayerCrasher', Trusted.math.random(50, 80))
+            -- This interval and the sample window below are ONE setting, not two. A report needs
+            -- three invalid samples, and the counter resets once the first one is older than the
+            -- window, so the third sample lands at twice the interval and the window has to be
+            -- larger than that with room for scheduler jitter. Raise one without the other and the
+            -- counter resets forever: no error, no finding, the detection simply never fires
+            -- again. scripts/test-wails-security.mjs enforces the relationship.
+            --
+            -- At the original 50-80ms this worker alone drove 15 of the ~35 detection cycles per
+            -- second, and every cycle pays the authority fence twice - roughly a third of the
+            -- client's entire steady-state CPU - to run a body that normally exits after about
+            -- five native calls. Owner-approved trade (2026-08-30): ~5 cycles per second instead
+            -- of 15, at the cost of confirming an invalid rappel task in up to ~2s instead of
+            -- ~0.2s, and three samples counting as one incident across a wider span.
+            waitForGameplayDetection('antiPlayerCrasher', Trusted.math.random(500, 1000))
             local antiPlayerCrasherActive = enabled('AntiPlayerCrasher')
             local cycleOk, cycleError = Trusted.pcall(function()
                 if not antiPlayerCrasherActive then
@@ -12920,8 +12933,11 @@ end)
                 end
 
                 local now = native('GetGameTimer', 0)
+                -- Sample window, coupled to the poll interval above: it must stay comfortably
+                -- larger than twice the slowest poll, or the third sample always arrives after
+                -- the reset and the counter never reaches three.
                 if invalidSamples == 0
-                    or (now - invalidSince) % 4294967296 > 1000
+                    or (now - invalidSince) % 4294967296 > 2500
                 then
                     invalidSamples = 1
                     invalidSince = now

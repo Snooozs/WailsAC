@@ -8214,6 +8214,46 @@ assert.match(
 assert.doesNotMatch(gameplayCycleAuthorityBlock, /VM\(NONE\)/);
 // The concession stops at the shared machinery. Detection bodies are what an attacker most wants
 // to read, so they stay on the default preset until a measurement says otherwise.
+// antiPlayerCrasher's poll interval is coupled to its own sample window, and the coupling is a
+// trap: the counter resets whenever more than 1000ms passed since the first invalid sample, and a
+// report needs three of them. The third sample lands at twice the interval, so an interval above
+// 500ms makes the counter reset forever and silently disables the detection entirely - no error,
+// no finding, just a check that can never fire again. The lower bound matters too: the report also
+// requires at least 100ms between the first and third sample.
+{
+  const crasherInterval = client.match(
+    /waitForGameplayDetection\('antiPlayerCrasher', Trusted\.math\.random\((\d+), (\d+)\)\)/,
+  );
+  assert.ok(crasherInterval, "antiPlayerCrasher must keep a randomized poll interval");
+  const sampleWindow = client.match(
+    /-- Sample window, coupled to the poll interval above[\s\S]*?% 4294967296 > (\d+)/,
+  );
+  assert.ok(sampleWindow, "antiPlayerCrasher must keep its documented sample window");
+  const minInterval = Number(crasherInterval[1]);
+  const maxInterval = Number(crasherInterval[2]);
+  const windowMs = Number(sampleWindow[1]);
+  const minimumAgeMs = 100;
+  assert.ok(minInterval > 0 && minInterval <= maxInterval, "interval bounds must be ordered");
+  // Both values are read from the source so the relationship is checked, not the numbers. The
+  // third sample lands at twice the interval; if that is not comfortably inside the window the
+  // counter resets forever and the detection stops firing without any error or finding.
+  assert.ok(
+    2 * maxInterval < windowMs,
+    `a ${maxInterval}ms poll cannot collect three samples inside a ${windowMs}ms reset window`,
+  );
+  // The meaningful quantity is slack over the worst-case third sample (two full polls), not a
+  // multiple of the interval itself. Half a poll of slack absorbs ordinary Citizen.Wait overshoot,
+  // which lands within a frame or two in steady state; the pathological multi-second scheduler
+  // hitches happen during load, where there is no invalid rappel task to sample anyway.
+  assert.ok(
+    windowMs - 2 * maxInterval >= maxInterval / 2,
+    `only ${windowMs - 2 * maxInterval}ms of slack over the worst-case third sample at ${2 * maxInterval}ms`,
+  );
+  assert.ok(
+    2 * minInterval >= minimumAgeMs,
+    `a ${minInterval}ms poll reaches the third sample before the ${minimumAgeMs}ms minimum age`,
+  );
+}
 for (const hotWorker of ["antiPlayerCrasher", "aimBot", "executorDetection"]) {
   assert.doesNotMatch(
     client,
