@@ -1108,6 +1108,13 @@ Resource, die gar nicht mehr lädt, bzw. eine Detection, die lautlos nie wieder 
    Suite die exakte Partition bzw. „jeder Record genau einmal pro abgeschlossenem Durchlauf, nie ein
    Cross-Check auf unvollständigem Satz, voller Durchlauf immer innerhalb einer Periode" in einer
    echten Lua-VM — das Letzte ist das, was Verteilen von Seltener-Machen unterscheidet.
+   Zwei wiederkehrende Shapes sind mit `npm run bench:shapes` reproduzierbar gegeneinander gemessen
+   (fengari, also nur das Verhältnis aussagekräftig – unter Luraph fällt es eher größer aus, weil
+   genau das Weggefallene virtualisiert am teuersten ist): ein `native()`-Aufruf pro Schleifen-
+   iteration gegen eine einmal gehobene Referenz **3,6×**, und ein Authority-Aufruf pro Key gegen
+   einen Batch über 115 Keys **2,0×**. Beide Muster tauchen im Client mehrfach auf; der Benchmark
+   existiert, damit eine künftige Änderung an diesen Stellen nicht wieder nach Bauchgefühl bewertet
+   wird.
    Beim `nativeExecWatchdog` fiel dabei auf, dass das alte Gate für **einen** Abschnitt existierte:
    `libraries` 0,028 ms, `privateApi` 0,018 ms, `ledgerAuthority` 0,110 ms und `caches` 0,021 ms
    gegen `records` 2,94 ms. Die billigen laufen jetzt jeden Teiltakt, also **vier Mal so oft** statt
