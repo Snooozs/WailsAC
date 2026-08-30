@@ -1734,11 +1734,7 @@ local waitForGameplayDetection, commitGameplayDetection = (function() LPH_ATTRIB
 
     local function readTriplet(tableA, tableB, tableC, workerName)
         local function materializeCycle(nameValue, threadValue, callerValue, generationValue)
-            return (function(storedName, storedThread, storedCaller, storedGeneration)
-                return function()
-                    return storedName, storedThread, storedCaller, storedGeneration
-                end
-            end)(nameValue, threadValue, callerValue, generationValue)
+            return function() return nameValue, threadValue, callerValue, generationValue end
         end
         local capsuleA = Trusted.rawget(tableA, workerName)
         local capsuleB = Trusted.rawget(tableB, workerName)
@@ -1809,9 +1805,7 @@ local waitForGameplayDetection, commitGameplayDetection = (function() LPH_ATTRIB
         -- would itself be a one-cell authority: replacing it once could make every repaired roster
         -- entry agree on attacker-selected progress while all outer function identities stayed clean.
         local function materializeProgress(nameValue, pulseValue, committedValue)
-            return (function(storedName, storedPulse, storedCommitted)
-                return function() return storedName, storedPulse, storedCommitted end
-            end)(nameValue, pulseValue, committedValue)
+            return function() return nameValue, pulseValue, committedValue end
         end
         local capsuleA = Trusted.rawget(progressA, workerName)
         local capsuleB = Trusted.rawget(progressB, workerName)
@@ -1878,16 +1872,10 @@ local waitForGameplayDetection, commitGameplayDetection = (function() LPH_ATTRIB
 
     local function registerOwner(operation, workerName, runningThread, caller)
         local function materializeCycle(nameValue, threadValue, callerValue, generationValue)
-            return (function(storedName, storedThread, storedCaller, storedGeneration)
-                return function()
-                    return storedName, storedThread, storedCaller, storedGeneration
-                end
-            end)(nameValue, threadValue, callerValue, generationValue)
+            return function() return nameValue, threadValue, callerValue, generationValue end
         end
         local function materializeProgress(nameValue, pulseValue, committedValue)
-            return (function(storedName, storedPulse, storedCommitted)
-                return function() return storedName, storedPulse, storedCommitted end
-            end)(nameValue, pulseValue, committedValue)
+            return function() return nameValue, pulseValue, committedValue end
         end
         local knownWorker = workerName == 'nativeInvariant' or workerName == 'vanity'
             or workerName == 'legacyLocalGuard' or workerName == 'executorSampler'
@@ -2050,11 +2038,7 @@ local waitForGameplayDetection, commitGameplayDetection = (function() LPH_ATTRIB
         )
         return function(workerName, duration, resumeOnly)
             local function materializeCycle(nameValue, threadValue, callerValue, generationValue)
-                return (function(storedName, storedThread, storedCaller, storedGeneration)
-                    return function()
-                        return storedName, storedThread, storedCaller, storedGeneration
-                    end
-                end)(nameValue, threadValue, callerValue, generationValue)
+                return function() return nameValue, threadValue, callerValue, generationValue end
             end
             if Trusted.type(duration) ~= 'number' then
                 return Trusted.error('waitForGameplayDetection requires a duration', 2)
@@ -2215,9 +2199,7 @@ local waitForGameplayDetection, commitGameplayDetection = (function() LPH_ATTRIB
                 commitClock.bodyStartedAt = 0
             end
             local function materializeProgress(nameValue, pulseValue, committedValue)
-                return (function(storedName, storedPulse, storedCommitted)
-                    return function() return storedName, storedPulse, storedCommitted end
-                end)(nameValue, pulseValue, committedValue)
+                return function() return nameValue, pulseValue, committedValue end
             end
             local callerInfo = Trusted.debug.getinfo(2, 'f')
             local caller = Trusted.type(callerInfo) == 'table' and callerInfo.func or nil
