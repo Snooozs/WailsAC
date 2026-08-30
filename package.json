@@ -7,13 +7,14 @@
   "scripts": {
     "build:resource": "node scripts/build-resource.mjs",
     "build:resource:dev": "node scripts/build-resource.mjs --dev",
-    "test:security": "node scripts/test-wails-security.mjs && node scripts/test-legacy-detection-coverage.mjs && node scripts/test-shared-installer.mjs && node scripts/test-esx-clientloader-compat.mjs && node scripts/test-worker-permission-repair.mjs && node scripts/test-native-invariant-engine.mjs && node scripts/test-server-authority.mjs && node scripts/test-detection-evasion.mjs && node scripts/test-secure-transport.mjs && node scripts/test-heartbeat-crypto.mjs && node scripts/test-resource-artifact.mjs",
+    "test:security": "node scripts/test-wails-security.mjs && node scripts/test-legacy-detection-coverage.mjs && node scripts/test-shared-installer.mjs && node scripts/test-esx-clientloader-compat.mjs && node scripts/test-worker-permission-repair.mjs && node scripts/test-native-invariant-engine.mjs && node scripts/test-server-authority.mjs && node scripts/test-detection-evasion.mjs && node scripts/test-secure-transport.mjs && node scripts/test-heartbeat-crypto.mjs && node scripts/test-resource-artifact.mjs && node scripts/test-declaration-order.mjs",
     "test:shared-installer": "node scripts/test-shared-installer.mjs",
     "test:worker-permission-repair": "node scripts/test-worker-permission-repair.mjs",
     "test:artifact": "node scripts/test-resource-artifact.mjs",
     "test:transport": "node scripts/test-secure-transport.mjs",
     "test:heartbeat": "node scripts/test-heartbeat-crypto.mjs",
-    "bench:shapes": "node scripts/bench-hot-shapes.mjs"
+    "bench:shapes": "node scripts/bench-hot-shapes.mjs",
+    "test:declaration-order": "node scripts/test-declaration-order.mjs"
   },
   "devDependencies": {
     "esbuild": "0.28.1",
