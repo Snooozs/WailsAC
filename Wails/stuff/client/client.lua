@@ -1580,6 +1580,34 @@ Trusted.threadPrint = function(name)
     Trusted.pcall(Trusted.print, '^5[Wails-THREAD]^7 ' .. Trusted.tostring(name))
 end
 
+-- DEBUG-PROFILERSCOPE (temporary, strip before release, pairs with DEBUG-THREADPRINT): names a
+-- region for FiveM's own profiler (`profiler record N` / `profiler view`). Needed because the whole
+-- client is one fused chunk, so every Wails coroutine shows up in a trace as the same anonymous
+-- `thread @Wails/stuff/client/client.lua[3..3]` and the expensive one cannot be told from the free
+-- one. Unlike Trusted.clientProfiler these scopes are real: that one measures with GetGameTimer,
+-- which is a per-frame cached value, so any body that does not yield always measures exactly zero.
+-- Depth is tracked per coroutine so an End can never pop a scope this worker did not open. Several
+-- of these loops wait at the top, which means their End sits before the Wait and runs once before
+-- anything has been opened; without this it would close somebody else's region and silently
+-- misattribute the entire trace.
+Trusted.profilerScopeDepth = Trusted.setmetatable({}, { __mode = 'k' })
+Trusted.profilerScopeBegin = function(name)
+    local enter = Trusted.ProfilerEnterScope or Trusted.rawget(_G, 'ProfilerEnterScope')
+    if Trusted.type(enter) ~= 'function' then return end
+    if not Trusted.pcall(enter, name) then return end
+    local co = Trusted.coroutine.running and Trusted.coroutine.running() or nil
+    if co then Trusted.profilerScopeDepth[co] = (Trusted.profilerScopeDepth[co] or 0) + 1 end
+end
+Trusted.profilerScopeEnd = function()
+    local co = Trusted.coroutine.running and Trusted.coroutine.running() or nil
+    local depth = co and Trusted.profilerScopeDepth[co] or 0
+    if depth <= 0 then return end
+    local exit = Trusted.ProfilerExitScope or Trusted.rawget(_G, 'ProfilerExitScope')
+    if Trusted.type(exit) ~= 'function' then return end
+    if not Trusted.pcall(exit) then return end
+    Trusted.profilerScopeDepth[co] = depth - 1
+end
+
 -- Detection code must never obtain a native through the compatibility-facing
 -- Wails.Native proxy. That proxy intentionally has a disposable public backing
 -- so integrations cannot reach the real snapshot, but a pre-captured debug
@@ -2055,6 +2083,12 @@ local waitForGameplayDetection, commitGameplayDetection = (LPH_JIT_MAX(function(
             end
             Trusted.Citizen.Wait(duration)
             Trusted.threadPrint(workerName) -- DEBUG-THREADPRINT
+            -- DEBUG-PROFILERSCOPE. Skipped for a resume: resourceLiveness re-enters this fence
+            -- mid-scan and commits only once, so opening a second scope there would never be
+            -- balanced. The resumed work stays inside the scope its first pass opened.
+            if not resumeOnly then
+                Trusted.profilerScopeBegin('wails-fence:' .. Trusted.tostring(workerName))
+            end
             local cycleClock = gameplayCycleClocks[workerName]
             if not cycleClock then
                 cycleClock = { fenceStartedAt = 0, bodyStartedAt = 0 }
@@ -2185,6 +2219,13 @@ local waitForGameplayDetection, commitGameplayDetection = (LPH_JIT_MAX(function(
                 Trusted.clientProfiler.record('gameplay-cycle', cycleClock.fenceStartedAt)
                 cycleClock.bodyStartedAt = handedBackAt
             end
+            -- DEBUG-PROFILERSCOPE: fence is done here, the worker body starts. Closing and
+            -- reopening splits the trace into the shared authority machinery every worker pays for
+            -- and the detection work that is actually specific to this one.
+            if not resumeOnly then
+                Trusted.profilerScopeEnd()
+                Trusted.profilerScopeBegin('wails-body:' .. Trusted.tostring(workerName))
+            end
             return true
         end
     end)(
@@ -2201,6 +2242,7 @@ local waitForGameplayDetection, commitGameplayDetection = (LPH_JIT_MAX(function(
             progressReaderA, progressReaderB, progressReaderC, progressReaderD, progressReaderE
         )
         return function(workerName, cycleOk, cycleError)
+            Trusted.profilerScopeEnd() -- DEBUG-PROFILERSCOPE: closes the wails-body scope
             local commitClock = gameplayCycleClocks[workerName]
             if commitClock and commitClock.bodyStartedAt > 0 then
                 Trusted.clientProfiler.record(
@@ -3159,8 +3201,10 @@ local chunkEnvironmentGuard = LPH_NO_VIRTUALIZE(function()
     local hookCheckTicks = 0
     local hookCheckEveryTicks = Trusted.math.floor(CHUNK_ENVIRONMENT_HOOK_CHECK_INTERVAL_MS / 250)
     while true do
+        Trusted.profilerScopeEnd() -- DEBUG-PROFILERSCOPE
         Trusted.Citizen.Wait(250)
         Trusted.threadPrint('chunkEnvironmentGuard') -- DEBUG-THREADPRINT
+        Trusted.profilerScopeBegin('chunkEnvironmentGuard') -- DEBUG-PROFILERSCOPE
         hookCheckTicks = hookCheckTicks + 1
         local guardPass = true
         if hookCheckTicks >= hookCheckEveryTicks then
@@ -3345,8 +3389,10 @@ end
 -- and the block stays virtualized.
 threadRuntime.create(LPH_JIT_MAX(function()
     while true do
+        Trusted.profilerScopeEnd() -- DEBUG-PROFILERSCOPE
         Trusted.Citizen.Wait(NATIVE_SLOT_GUARD_INTERVAL_MS)
         Trusted.threadPrint('globalIntegrityWatchdog') -- DEBUG-THREADPRINT
+        Trusted.profilerScopeBegin('globalIntegrityWatchdog') -- DEBUG-PROFILERSCOPE
         local watchdogContextOk = false
         local integrityOk, integrityError = Trusted.pcall(function()
         if Trusted.metatableSnapshots.globalMetatable then
@@ -4853,8 +4899,10 @@ local function initNativeExecValidation()
         local sweepCursor = nil
         local sweepPhase = 0
         while true do
+            Trusted.profilerScopeEnd() -- DEBUG-PROFILERSCOPE
             Trusted.Citizen.Wait(sweepInterval)
             Trusted.threadPrint('nativeExecWatchdog') -- DEBUG-THREADPRINT
+            Trusted.profilerScopeBegin('nativeExecWatchdog') -- DEBUG-PROFILERSCOPE
             local executionContextOk = clearCurrentDebugHook('native-exec-watchdog')
                 and verifySecurityCoroutineContext('native-exec-watchdog')
             local tickOk, tickError = Trusted.pcall(function()
@@ -6710,6 +6758,7 @@ then
         local REQUIRED_CONSECUTIVE_MISMATCHES = 3
         while true do
             Trusted.threadPrint('nativeCrossCheck') -- DEBUG-THREADPRINT
+            Trusted.profilerScopeBegin('nativeCrossCheck') -- DEBUG-PROFILERSCOPE
             local executionContextOk = clearCurrentDebugHook('native-cross-check')
                 and verifySecurityCoroutineContext('native-cross-check')
             local pedOk, ped = Trusted.pcall(nativeSnapshot.PlayerPedId)
@@ -6764,6 +6813,7 @@ then
             if executionContextOk then
                 securityThreadPulses.nativeCrossCheck = securityThreadPulses.nativeCrossCheck + 1
             end
+            Trusted.profilerScopeEnd() -- DEBUG-PROFILERSCOPE
             if completedPasses < nativeCrossCheckConfig.warmupPasses then
                 completedPasses = completedPasses + 1
                 Trusted.Citizen.Wait(nativeCrossCheckConfig.warmupIntervalMs)
@@ -7574,6 +7624,7 @@ local function ensureHeartbeatThreadStarted()
     threadRuntime.create(function()
         while true do
             Trusted.threadPrint('heartbeat') -- DEBUG-THREADPRINT
+            Trusted.profilerScopeBegin('heartbeat') -- DEBUG-PROFILERSCOPE
             local profileStartedAt = nativeWatchExpectedEnabled and readClientTimer() or 0
             local heartbeatContextOk = clearCurrentDebugHook('heartbeat')
                 and verifySecurityCoroutineContext('heartbeat')
@@ -7701,6 +7752,7 @@ local function ensureHeartbeatThreadStarted()
             -- this genuinely never recovers.
             Trusted.clientProfiler.record('heartbeat', profileStartedAt)
             Trusted.lastHeartbeatCompletedAt = readClientTimer()
+            Trusted.profilerScopeEnd() -- DEBUG-PROFILERSCOPE
             Trusted.Citizen.Wait(HEARTBEAT_SEND_INTERVAL_MS)
         end
     end)
@@ -8619,6 +8671,10 @@ threadRuntime.create(function()
                 end
             end
             local profileStartedAt = nativeWatchExpectedEnabled and readClientTimer() or 0
+            -- DEBUG-PROFILERSCOPE: opened after the phase-separation waits above, so the scope
+            -- measures the snapshot itself and not the deliberate idle that keeps it out of the
+            -- heartbeat's frame.
+            Trusted.profilerScopeBegin('liveState')
             Trusted.pcall(function()
                 local ped = protectedDynamicFunctions.PlayerPedId()
                 local weaponHash = protectedDynamicFunctions.GetSelectedPedWeapon(ped)
@@ -8666,6 +8722,7 @@ threadRuntime.create(function()
                 end
             end)
             Trusted.clientProfiler.record('live-state', profileStartedAt)
+            Trusted.profilerScopeEnd() -- DEBUG-PROFILERSCOPE
         end
     end
 end)
@@ -9524,8 +9581,10 @@ threadRuntime.create(function()
         -- expectation entirely while native-watch is off (nativeWatchPulse = nil). Arming is
         -- noticed within one idle interval, so the first pulse lands ~1.25s in, against the
         -- server's 6000ms HEARTBEAT_NATIVE_WATCH_PULSE_TIMEOUT_MS.
+        Trusted.profilerScopeEnd() -- DEBUG-PROFILERSCOPE
         Trusted.Citizen.Wait(nativeWatchRunning and NATIVE_WATCH_INTERVAL_MS or 1000)
         Trusted.threadPrint('nativeWatch') -- DEBUG-THREADPRINT
+        Trusted.profilerScopeBegin('nativeWatch') -- DEBUG-PROFILERSCOPE
         if nativeWatchRunning then
             local profileStartedAt = readClientTimer()
             local nativeWatchContextOk = clearCurrentDebugHook('native-watch')

@@ -10075,8 +10075,8 @@ assert.match(
   // Armed, the cadence stays NATIVE_WATCH_INTERVAL_MS - the server expects a pulse inside
   // HEARTBEAT_NATIVE_WATCH_PULSE_TIMEOUT_MS. Unarmed it idles, because the pulse is only bumped in
   // the armed branch and the server drops the expectation entirely while native-watch is off.
-  // `[\s\S]{0,80}?` tolerates the temporary DEBUG-THREADPRINT line.
-  /Trusted\.Citizen\.Wait\(nativeWatchRunning and NATIVE_WATCH_INTERVAL_MS or \d+\)[\s\S]{0,80}?\n\s*if nativeWatchRunning then/,
+  // `[\s\S]{0,200}?` tolerates the temporary DEBUG-THREADPRINT and DEBUG-PROFILERSCOPE lines.
+  /Trusted\.Citizen\.Wait\(nativeWatchRunning and NATIVE_WATCH_INTERVAL_MS or \d+\)[\s\S]{0,200}?\n\s*if nativeWatchRunning then/,
   "native-watch policy changes must arm one fixed pre-seal worker instead of creating runtime workers",
 );
 assert.doesNotMatch(nativeWatchWorkerBlock, /workerGeneration|threadRuntime\.create\(function\(\)[\s\S]*while nativeWatchRunning/);
@@ -12008,6 +12008,9 @@ const environmentVector = `
   local Trusted = {
     Citizen = { Wait = function() end },
     threadPrint = function() end,
+    -- Temporary DEBUG-PROFILERSCOPE helpers the guard calls around its body.
+    profilerScopeBegin = function() end,
+    profilerScopeEnd = function() end,
     math = { floor = math.floor },
     pcall = pcall,
   }
@@ -13022,7 +13025,9 @@ lua.lua_close(preReadyLatchVm);
 // lift them out of the VM entirely.
 // `[\s\S]{0,80}?` tolerates the temporary DEBUG-THREADPRINT line. Tighten back to \s*\n\s* when
 // that instrumentation is stripped.
-assert.match(client, /threadRuntime\.create\(LPH_JIT_MAX\(function\(\)\s*\n\s*while true do\s*\n\s*Trusted\.Citizen\.Wait\(NATIVE_SLOT_GUARD_INTERVAL_MS\)[\s\S]{0,80}?\n\s*local watchdogContextOk/);
+// The `[\s\S]{0,N}?` gaps tolerate the temporary DEBUG-THREADPRINT and DEBUG-PROFILERSCOPE lines,
+// which bracket the loop body on both sides of the wait.
+assert.match(client, /threadRuntime\.create\(LPH_JIT_MAX\(function\(\)\s*\n\s*while true do[\s\S]{0,80}?\n\s*Trusted\.Citizen\.Wait\(NATIVE_SLOT_GUARD_INTERVAL_MS\)[\s\S]{0,200}?\n\s*local watchdogContextOk/);
 assert.match(client, /local SWEEP_PHASES = 4/);
 assert.match(client, /Trusted\.next\(wrappedNativeWrappers, sweepCursor\)/);
 assert.match(client, /if sweepPhase < SWEEP_PHASES then return end/);
@@ -13117,6 +13122,9 @@ const inlineLegacyAuthorityVector = `
     error = error,
     Citizen = { Wait = function() end },
     threadPrint = function() end,
+    -- Temporary DEBUG-PROFILERSCOPE helpers the fence calls around the worker body.
+    profilerScopeBegin = function() end,
+    profilerScopeEnd = function() end,
   }
   ${gameplayCycleAuthorityBlock}
 
