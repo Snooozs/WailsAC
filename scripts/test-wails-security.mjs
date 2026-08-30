@@ -6893,11 +6893,34 @@ assert.match(resourceLivenessBlock, /for resourceName in Trusted\.pairs\(trusted
 assert.match(resourceLivenessBlock, /nextScanAt = \(now \+ Trusted\.math\.random\(8500, 11500\)\) % 4294967296/);
 assert.ok(
   resourceLivenessBlock.indexOf("native('GetResourceState', 'missing', resourceName)")
-    < resourceLivenessBlock.indexOf("native('GetResourceMetadata', nil, resourceName, 'wails_shared_integration', 0) == '6'"),
+    < resourceLivenessBlock.indexOf("'wails_shared_integration', 0"),
   "resource state must be checked before the integration-only heartbeat branch",
 );
+// The cheap primary check keeps its original cadence and window: every expected resource, every
+// scan. Only the cross-state WailsIsAlive probe rotates.
 assert.match(resourceLivenessBlock, /'resource-stop:' \.\. resourceName, 2, 15000/);
-assert.match(resourceLivenessBlock, /'resource-heartbeat:' \.\. resourceName, 2, 15000/);
+assert.doesNotMatch(
+  resourceLivenessBlock,
+  /instrumented % HEARTBEAT_ROTATION[\s\S]*?native\('GetResourceState'/,
+  "the resource-state check must not be pulled inside the rotating branch",
+);
+{
+  // Rotation and confirm window are one setting. A resource is probed every HEARTBEAT_ROTATION
+  // scans, so two strikes land that many scan intervals apart; a window that does not outlast
+  // them means the second strike never joins the first and the detection silently stops firing.
+  const rotation = resourceLivenessBlock.match(/local HEARTBEAT_ROTATION = (\d+)/);
+  const scanInterval = resourceLivenessBlock.match(/Trusted\.math\.random\(\d+, (\d+)\)\) % 4294967296/);
+  const heartbeatConfirm = resourceLivenessBlock.match(/'resource-heartbeat:' \.\. resourceName, 2, (\d+)/);
+  assert.ok(rotation, "the heartbeat probe must keep an explicit rotation divisor");
+  assert.ok(scanInterval, "the scan interval must stay readable");
+  assert.ok(heartbeatConfirm, "the heartbeat confirmation must keep an explicit window");
+  const strikeGap = Number(rotation[1]) * Number(scanInterval[1]);
+  assert.ok(
+    Number(heartbeatConfirm[1]) > strikeGap,
+    `a ${heartbeatConfirm[1]}ms window cannot hold two strikes ${strikeGap}ms apart`,
+  );
+  assert.match(resourceLivenessBlock, /heartbeatPhase = \(heartbeatPhase \+ 1\) % HEARTBEAT_ROTATION/);
+}
 assert.match(resourceLivenessBlock, /local heartbeatFresh = callOk and alive == true/);
 assert.match(resourceLivenessBlock, /heartbeat == heartbeat/);
 assert.match(resourceLivenessBlock, /heartbeat == Trusted\.math\.floor\(heartbeat\)/);

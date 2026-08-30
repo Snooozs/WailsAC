@@ -12322,6 +12322,19 @@ end)
 
     threadRuntime.create(function()
         local nextScanAt = 0
+        -- The per-resource WailsIsAlive call crosses the Lua state boundary and is by far the most
+        -- expensive thing in this scan; on a framework server almost every resource is
+        -- instrumented, so checking all of them in one pass produced a visible client stall every
+        -- scan. The cheap GetResourceState check - the primary "resource stopped" detection - still
+        -- runs for every resource on every scan and keeps its original latency. Only the secondary
+        -- liveness probe rotates, one third of the instrumented resources per scan.
+        --
+        -- HEARTBEAT_ROTATION and the confirm window below are one setting: a resource is probed
+        -- every HEARTBEAT_ROTATION scans, so two strikes are up to that many scan intervals apart
+        -- and the confirm window has to outlast them or the detection silently never fires. The
+        -- security suite enforces the relationship.
+        local HEARTBEAT_ROTATION = 3
+        local heartbeatPhase = 0
         while true do
             waitForGameplayDetection('resourceLiveness', 1000)
             local now = native('GetGameTimer', 0)
@@ -12352,6 +12365,10 @@ end)
 
             if enabled('AntiResourceStop') then
                 local checked = 0
+                -- Counted over instrumented resources only, so the rotation stays balanced no
+                -- matter how many uninstrumented ones sit between them.
+                local instrumented = 0
+                heartbeatPhase = (heartbeatPhase + 1) % HEARTBEAT_ROTATION
                 for resourceName in Trusted.pairs(trustedSessionState.expectedResources) do
                     if resourceName ~= '_cfx_internal' then
                         local state = native('GetResourceState', 'missing', resourceName)
@@ -12362,7 +12379,11 @@ end)
                             )
                             break
                         end
-                        if native('GetResourceMetadata', nil, resourceName, 'wails_shared_integration', 0) == '6' then
+                        local isInstrumented = native(
+                            'GetResourceMetadata', nil, resourceName, 'wails_shared_integration', 0
+                        ) == '6'
+                        if isInstrumented then instrumented = instrumented + 1 end
+                        if isInstrumented and instrumented % HEARTBEAT_ROTATION == heartbeatPhase then
                             local callOk, alive, heartbeat = Trusted.pcall(function()
                                 return nativeSnapshot.exports[resourceName]:WailsIsAlive()
                             end)
@@ -12393,7 +12414,10 @@ end)
                                 resetStrike('resource-heartbeat:' .. resourceName)
                             elseif heartbeatState.armed then
                                 confirm(
-                                    'AntiResourceStop', 'resource-heartbeat:' .. resourceName, 2, 15000,
+                                    -- Widened with HEARTBEAT_ROTATION: a resource is probed every
+                                    -- third scan, so two strikes sit up to three scan intervals
+                                    -- apart and a 15s window would never see both.
+                                    'AntiResourceStop', 'resource-heartbeat:' .. resourceName, 2, 45000,
                                     'Installed client resource heartbeat stopped: ' .. resourceName, 'resource'
                                 )
                                 break
