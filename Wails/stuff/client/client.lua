@@ -1713,7 +1713,19 @@ end)()
 -- the heartbeat pulse. This closes both direct/out-of-band pulse forgery and a non-tail fake-Wait
 -- which calls the genuine helper, installs a one-shot fake decision after it returns, then restores
 -- every visible identity before the old completion fence ran.
-local waitForGameplayDetection, commitGameplayDetection = (function()
+-- PRESET(FAST) for the whole cycle block, inherited by every function defined inside it. This is
+-- the most frequently executed shared machinery in the client: the three hot detections alone put
+-- roughly 35 fence passes per second through it, and each pass does five-way majority votes,
+-- capsule reads across three tables and three freshly materialized capsules on commit. Under the
+-- default preset that measured ~10x the unobfuscated cost (0.5ms -> 5.4ms peak in resmon,
+-- 2026-08-30).
+-- FAST lowers the bytecode security passes, it does NOT disable virtualization - everything here
+-- still runs inside the VM. That is a deliberately small concession compared to the alternative
+-- that was on the table (reverting the whole resource to Luraph v14, whose older VM has far more
+-- public devirtualizer/string-dumper coverage). The detection BODIES are intentionally left at the
+-- default preset: they are what an attacker most wants to read, and no measurement yet shows they
+-- are the bottleneck.
+local waitForGameplayDetection, commitGameplayDetection = (function() LPH_ATTRIBUTES(PRESET(FAST))
     local ownersA, ownersB, ownersC = {}, {}, {}
     local pendingA, pendingB, pendingC = {}, {}, {}
     local progressA, progressB, progressC = {}, {}, {}

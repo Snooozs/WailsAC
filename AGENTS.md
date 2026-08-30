@@ -1055,6 +1055,16 @@ eine Resource, die gar nicht mehr lädt). Vor jeder Änderung an `client.lua` ge
    `if LPH_OBFUSCATED then überspringen` wurde ausdrücklich verworfen – das legt die Schicht für
    100% des Produktivtraffics still. Vor jedem neuen Stack- oder Closure-Introspektions-Check:
    dieselbe Frage stellen, sonst ist es der nächste Massen-Fehlalarm.
+   **Kosten der Virtualisierung (gemessen 2026-08-30):** unobfuskiert ~0,5ms, obfuskiert ~1,0ms
+   Grundlast mit Spitzen bis 5,4ms im resmon – rund 10×. Der Gameplay-Cycle-Fence ist die am
+   häufigsten ausgeführte gemeinsame Maschinerie (~35 Durchläufe/s allein aus `antiPlayerCrasher`
+   50–80ms, `aimBot` und `executorDetection` je 75–135ms) und trägt deshalb `PRESET(FAST)`. Das
+   senkt nur die Bytecode-Security-Passes und lässt den Block in der VM; `VM(NONE)` gehört dort
+   nicht hin. Die Detection-**Bodies** bleiben bewusst auf dem Default-Preset – sie sind das, was
+   ein Angreifer am ehesten lesen will. Ein Rückschritt auf v14 wurde als Performance-Maßnahme
+   verworfen: die ältere VM hat deutlich mehr öffentliche Devirtualizer-/String-Dumper-Abdeckung,
+   und die Kosten kommen ohnehin daher, wie viel Code virtualisiert ist und wie oft er läuft – was
+   sich nur in v15 pro Funktion steuern lässt.
    Ebenfalls beachten:
    Luraph deaktiviert `string.dump` funktional – ein Fehlschlag dort ist unter Obfuskation normal
    und darf nur über die Identitätsprüfung der Primitive verziehen werden, nie über ein pauschales

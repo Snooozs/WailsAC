@@ -8204,6 +8204,23 @@ assert.doesNotMatch(gameplayCycleAuthorityBlock, /local function newCapsule/);
 assert.doesNotMatch(gameplayCycleAuthorityBlock, /local function newProgressCapsule/);
 assert.match(gameplayCycleAuthorityBlock, /majorityFive\(\s*progressReaderA, progressReaderB, progressReaderC, progressReaderD, progressReaderE\s*\)/);
 assert.match(gameplayCycleAuthorityBlock, /local waitOwnerValidator = makeOwnerValidator\([\s\S]*local commitOwnerValidator = makeOwnerValidator\(/);
+// The shared cycle machinery runs at ~35 fence passes per second and carries PRESET(FAST) for that
+// reason. FAST lowers bytecode security passes only - it must never become VM(NONE) here, which
+// would lift this block out of the VM entirely.
+assert.match(
+  client,
+  /local waitForGameplayDetection, commitGameplayDetection = \(function\(\) LPH_ATTRIBUTES\(PRESET\(FAST\)\)/,
+);
+assert.doesNotMatch(gameplayCycleAuthorityBlock, /VM\(NONE\)/);
+// The concession stops at the shared machinery. Detection bodies are what an attacker most wants
+// to read, so they stay on the default preset until a measurement says otherwise.
+for (const hotWorker of ["antiPlayerCrasher", "aimBot", "executorDetection"]) {
+  assert.doesNotMatch(
+    client,
+    new RegExp(`'${hotWorker}'[^\\n]*\\n[\\s\\S]{0,200}?LPH_ATTRIBUTES\\(PRESET`),
+    `${hotWorker}'s body must not be downgraded to a faster preset without a profile backing it`,
+  );
+}
 assert.match(gameplayCycleAuthorityBlock, /gameplay-cycle-owner-reference/);
 assert.match(gameplayCycleAuthorityBlock, /gameplay-progress-reader-reference/);
 assert.doesNotMatch(gameplayCycleAuthorityBlock, /issueCycle|verifyOrConsumeCycle|consumeCycle/);
@@ -12802,6 +12819,12 @@ lua.lua_close(preReadyLatchVm);
 const inlineLegacyAuthorityVm = lauxlib.luaL_newstate();
 lualib.luaL_openlibs(inlineLegacyAuthorityVm);
 const inlineLegacyAuthorityVector = `
+  -- Luraph consumes LPH_ATTRIBUTES at compile time; the extracted block still contains the call,
+  -- so the harness needs the same passthrough shims an unobfuscated build defines.
+  local function LPH_ATTRIBUTES() end
+  local function PRESET() end
+  local function VM() end
+  local NONE, FAST
   local findings = {}
   local scriptErrors = {}
   local function reportTamper(context, key)
