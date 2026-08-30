@@ -1590,11 +1590,34 @@ end
 -- of these loops wait at the top, which means their End sits before the Wait and runs once before
 -- anything has been opened; without this it would close somebody else's region and silently
 -- misattribute the entire trace.
+--
+-- Resolved through a plain `_G` index, never rawget. Game natives are produced on demand by _G's
+-- __index metatable and are invisible to rawget, so the first version of this silently resolved nil
+-- and recorded an entire 190MB trace containing not one named scope.
 Trusted.profilerScopeDepth = Trusted.setmetatable({}, { __mode = 'k' })
+Trusted.profilerScopeNatives = nil
+Trusted.resolveProfilerScopeNatives = function()
+    if Trusted.profilerScopeNatives ~= nil then return Trusted.profilerScopeNatives end
+    local ok, enter, exit = Trusted.pcall(function()
+        return _G.ProfilerEnterScope, _G.ProfilerExitScope
+    end)
+    if ok and Trusted.type(enter) == 'function' and Trusted.type(exit) == 'function' then
+        Trusted.profilerScopeNatives = { enter = enter, exit = exit }
+    else
+        -- Say so loudly instead of no-opping. A silent failure here costs a full record/view/
+        -- download cycle before anyone notices the trace is unusable.
+        Trusted.profilerScopeNatives = false
+        if Trusted.type(Trusted.print) == 'function' then
+            Trusted.pcall(Trusted.print,
+                '^1[Wails-PROFILER]^7 ProfilerEnterScope/ExitScope unavailable - scopes disabled')
+        end
+    end
+    return Trusted.profilerScopeNatives
+end
 Trusted.profilerScopeBegin = function(name)
-    local enter = Trusted.ProfilerEnterScope or Trusted.rawget(_G, 'ProfilerEnterScope')
-    if Trusted.type(enter) ~= 'function' then return end
-    if not Trusted.pcall(enter, name) then return end
+    local natives = Trusted.resolveProfilerScopeNatives()
+    if not natives then return end
+    if not Trusted.pcall(natives.enter, name) then return end
     local co = Trusted.coroutine.running and Trusted.coroutine.running() or nil
     if co then Trusted.profilerScopeDepth[co] = (Trusted.profilerScopeDepth[co] or 0) + 1 end
 end
@@ -1602,9 +1625,9 @@ Trusted.profilerScopeEnd = function()
     local co = Trusted.coroutine.running and Trusted.coroutine.running() or nil
     local depth = co and Trusted.profilerScopeDepth[co] or 0
     if depth <= 0 then return end
-    local exit = Trusted.ProfilerExitScope or Trusted.rawget(_G, 'ProfilerExitScope')
-    if Trusted.type(exit) ~= 'function' then return end
-    if not Trusted.pcall(exit) then return end
+    local natives = Trusted.resolveProfilerScopeNatives()
+    if not natives then return end
+    if not Trusted.pcall(natives.exit) then return end
     Trusted.profilerScopeDepth[co] = depth - 1
 end
 
