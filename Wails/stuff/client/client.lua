@@ -3450,11 +3450,35 @@ end
 -- identity comparison and restoration; lowering the bytecode security passes changes none of it,
 -- and the block stays virtualized.
 threadRuntime.create(LPH_JIT_MAX(function()
+    -- Sliced the same way the native-slot sweep is, and for the same reason: the sweep measured
+    -- 2.141ms in one burst once a second, and its three index-addressable loops - 272 dynamic native
+    -- names, 122 protected globals, ten deep-frozen tables with four member walks each - are about
+    -- three quarters of that. Each sub-tick now walks its own quarter of those, so a full pass still
+    -- completes once per NATIVE_SLOT_GUARD_INTERVAL_MS and every name is still visited exactly once
+    -- per period; only the per-frame share drops.
+    --
+    -- The two hash walks over the public native tables stay on the original cadence instead. They
+    -- delete entries as they go, and carrying a `next` cursor across ticks over a table that removes
+    -- keys is how a sweep starts silently skipping the rest of its own baseline.
+    local INTEGRITY_PHASES = 4
+    local integrityInterval = Trusted.math.floor(NATIVE_SLOT_GUARD_INTERVAL_MS / INTEGRITY_PHASES)
+    local integrityPhase = 0
+    local integrityEmptySet = {}
+    -- Splits a 1..count range into the slice belonging to this phase. Ranges are derived from the
+    -- phase rather than carried in a cursor so a list that changes length cannot leave a gap.
+    local function integritySlice(count, phase)
+        if count <= 0 then return 1, 0 end
+        local first = Trusted.math.floor(count * phase / INTEGRITY_PHASES) + 1
+        local last = Trusted.math.floor(count * (phase + 1) / INTEGRITY_PHASES)
+        return first, last
+    end
     while true do
         Trusted.profilerScopeEnd() -- DEBUG-PROFILERSCOPE
-        Trusted.Citizen.Wait(NATIVE_SLOT_GUARD_INTERVAL_MS)
+        Trusted.Citizen.Wait(integrityInterval)
         -- Trusted.threadPrint('globalIntegrityWatchdog') -- DEBUG-THREADPRINT
         Trusted.profilerScopeBegin('globalIntegrityWatchdog') -- DEBUG-PROFILERSCOPE
+        local phase = integrityPhase
+        integrityPhase = (integrityPhase + 1) % INTEGRITY_PHASES
         local watchdogContextOk = false
         local integrityOk, integrityError = Trusted.pcall(function()
         if Trusted.metatableSnapshots.globalMetatable then
@@ -3500,13 +3524,17 @@ threadRuntime.create(LPH_JIT_MAX(function()
             'native-proxy-metatable'
         )
         Trusted.profilerScopeBegin('integrity:publicNative') -- DEBUG-PROFILERSCOPE
-        for name, expected in Trusted.next, publicNativeBaseline do
+        -- Phase 0 only, via an empty source rather than a wrapping `if`: these two walks remove
+        -- entries while iterating, so they cannot be resumed from a cursor on a later sub-tick.
+        local publicBaselineSweep = phase == 0 and publicNativeBaseline or integrityEmptySet
+        local publicBackingSweep = phase == 0 and publicNativeBacking or integrityEmptySet
+        for name, expected in Trusted.next, publicBaselineSweep do
             if Trusted.rawget(publicNativeBacking, name) ~= expected then
                 Trusted.rawset(publicNativeBacking, name, expected)
                 if reportTamper then reportTamper('public-native-backing', Trusted.tostring(name)) end
             end
         end
-        for name in Trusted.next, publicNativeBacking do
+        for name in Trusted.next, publicBackingSweep do
             if Trusted.rawget(publicNativeBaseline, name) == nil then
                 Trusted.rawset(publicNativeBacking, name, nil)
                 if reportTamper then reportTamper('public-native-extra', Trusted.tostring(name)) end
@@ -3516,7 +3544,9 @@ threadRuntime.create(LPH_JIT_MAX(function()
         -- Lua wrapper cannot selectively spare heartbeat traffic without touching one of these.
         Trusted.profilerScopeEnd() -- DEBUG-PROFILERSCOPE
         Trusted.profilerScopeBegin('integrity:globalFunctions') -- DEBUG-PROFILERSCOPE
-        for _, name in Trusted.ipairs(protectedGlobalFunctions) do
+        local globalFirst, globalLast = integritySlice(#protectedGlobalFunctions, phase)
+        for globalIndex = globalFirst, globalLast do
+            local name = protectedGlobalFunctions[globalIndex]
             local trusted = Trusted.PublicSurface.globalOverrides[name] or nativeSnapshot[name]
             if trusted and Trusted.rawget(globalEnvironment, name) ~= trusted then
                 Trusted.rawset(globalEnvironment, name, trusted)
@@ -3525,7 +3555,9 @@ threadRuntime.create(LPH_JIT_MAX(function()
         end
         Trusted.profilerScopeEnd() -- DEBUG-PROFILERSCOPE
         Trusted.profilerScopeBegin('integrity:dynamicNames') -- DEBUG-PROFILERSCOPE
-        for _, name in Trusted.ipairs(PROTECTED_DYNAMIC_FUNCTION_NAMES) do
+        local dynamicFirst, dynamicLast = integritySlice(#PROTECTED_DYNAMIC_FUNCTION_NAMES, phase)
+        for dynamicIndex = dynamicFirst, dynamicLast do
+            local name = PROTECTED_DYNAMIC_FUNCTION_NAMES[dynamicIndex]
             -- nativeSnapshot is updated together with every legitimate private wrapper install and
             -- is independent from the table every detector reads. Treating the live private table
             -- as its own authority let a retained debug/rawset capability replace a getter forever:
@@ -3546,7 +3578,9 @@ threadRuntime.create(LPH_JIT_MAX(function()
         -- without copying their live proxy contents.
         Trusted.profilerScopeEnd() -- DEBUG-PROFILERSCOPE
         Trusted.profilerScopeBegin('integrity:tableIdentities') -- DEBUG-PROFILERSCOPE
-        for tableName, original in Trusted.next, originalTableIdentities do
+        -- Small and hash-keyed, so it keeps the original cadence rather than being sliced.
+        local tableIdentitySweep = phase == 0 and originalTableIdentities or integrityEmptySet
+        for tableName, original in Trusted.next, tableIdentitySweep do
             if Trusted.rawget(globalEnvironment, tableName) ~= original then
                 Trusted.rawset(globalEnvironment, tableName, original)
                 if reportTamper then reportTamper('global-library-slot', tableName) end
@@ -3554,7 +3588,10 @@ threadRuntime.create(LPH_JIT_MAX(function()
         end
         Trusted.profilerScopeEnd() -- DEBUG-PROFILERSCOPE
         Trusted.profilerScopeBegin('integrity:deepFreeze') -- DEBUG-PROFILERSCOPE
-        for _, tableName in Trusted.ipairs(DEEP_FREEZE_TABLE_NAMES) do
+        -- Sliced by table, which carries the four member walks inside each one with it.
+        local freezeFirst, freezeLast = integritySlice(#DEEP_FREEZE_TABLE_NAMES, phase)
+        for freezeIndex = freezeFirst, freezeLast do
+            local tableName = DEEP_FREEZE_TABLE_NAMES[freezeIndex]
             local original = originalTableIdentities[tableName]
             local backing = frozenTableBackings[tableName]
             local baseline = frozenTableBaselines[tableName]

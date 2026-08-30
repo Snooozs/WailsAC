@@ -13281,7 +13281,23 @@ lua.lua_close(preReadyLatchVm);
 // that instrumentation is stripped.
 // The `[\s\S]{0,N}?` gaps tolerate the temporary DEBUG-THREADPRINT and DEBUG-PROFILERSCOPE lines,
 // which bracket the loop body on both sides of the wait.
-assert.match(client, /threadRuntime\.create\(LPH_JIT_MAX\(function\(\)\s*\n\s*while true do[\s\S]{0,80}?\n\s*Trusted\.Citizen\.Wait\(NATIVE_SLOT_GUARD_INTERVAL_MS\)[\s\S]{0,200}?\n\s*local watchdogContextOk/);
+// The integrity sweep is sliced across four sub-ticks like the native-slot sweep, so it waits for a
+// quarter of NATIVE_SLOT_GUARD_INTERVAL_MS and walks a quarter of each index-addressable list. A
+// full pass still completes once per NATIVE_SLOT_GUARD_INTERVAL_MS, which is what the exact
+// partition asserted below guarantees.
+assert.match(client, /local INTEGRITY_PHASES = 4\s*\n\s*local integrityInterval = Trusted\.math\.floor\(NATIVE_SLOT_GUARD_INTERVAL_MS \/ INTEGRITY_PHASES\)/);
+assert.match(client, /threadRuntime\.create\(LPH_JIT_MAX\(function\(\)[\s\S]{0,1600}?while true do[\s\S]{0,120}?\n\s*Trusted\.Citizen\.Wait\(integrityInterval\)[\s\S]{0,320}?\n\s*local watchdogContextOk/);
+// The two public-native walks delete entries while iterating, so they must stay on the original
+// cadence rather than resume from a cursor that a removed key would invalidate.
+assert.match(client, /local publicBaselineSweep = phase == 0 and publicNativeBaseline or integrityEmptySet/);
+assert.match(client, /local publicBackingSweep = phase == 0 and publicNativeBacking or integrityEmptySet/);
+assert.match(client, /for name, expected in Trusted\.next, publicBaselineSweep do/);
+assert.match(client, /for name in Trusted\.next, publicBackingSweep do/);
+// The sliced loops must be index-addressed, so a list that changes length cannot leave a gap the
+// way a carried `next` cursor would.
+assert.match(client, /local dynamicFirst, dynamicLast = integritySlice\(#PROTECTED_DYNAMIC_FUNCTION_NAMES, phase\)/);
+assert.match(client, /local globalFirst, globalLast = integritySlice\(#protectedGlobalFunctions, phase\)/);
+assert.match(client, /local freezeFirst, freezeLast = integritySlice\(#DEEP_FREEZE_TABLE_NAMES, phase\)/);
 assert.match(client, /local SWEEP_PHASES = 4/);
 assert.match(client, /Trusted\.next\(wrappedNativeWrappers, sweepCursor\)/);
 // The gate no longer returns: the sections it used to skip measured 0.028ms, 0.018ms, 0.110ms and
@@ -13419,6 +13435,52 @@ assert.equal(
   `sliced record audit must cover a full period and never cross-check a partial set: ${to_jsstring(lua.lua_tostring(auditVm, -1))}`,
 );
 lua.lua_close(auditVm);
+
+// integritySlice partitions 1..count across the four sub-ticks. It has to be an exact partition:
+// a gap means the sweep silently stops watching some native names, and an overlap means it is
+// simply doing the work twice. Derived from the phase rather than a carried cursor precisely so a
+// list whose length changes cannot open a hole.
+const sliceVm = lauxlib.luaL_newstate();
+lualib.luaL_openlibs(sliceVm);
+const sliceVector = `
+  local INTEGRITY_PHASES = 4
+  local function integritySlice(count, phase)
+    if count <= 0 then return 1, 0 end
+    local first = math.floor(count * phase / INTEGRITY_PHASES) + 1
+    local last = math.floor(count * (phase + 1) / INTEGRITY_PHASES)
+    return first, last
+  end
+  for _, count in ipairs({ 0, 1, 2, 3, 4, 5, 7, 9, 10, 11, 17, 63, 64, 65, 122, 271, 272, 273, 512 }) do
+    local seen = {}
+    for phase = 0, INTEGRITY_PHASES - 1 do
+      local first, last = integritySlice(count, phase)
+      for index = first, last do seen[index] = (seen[index] or 0) + 1 end
+    end
+    for index = 1, count do
+      if seen[index] ~= 1 then
+        return false, 'count ' .. count .. ': index ' .. index .. ' visited ' .. tostring(seen[index])
+      end
+    end
+    for index in pairs(seen) do
+      if index < 1 or index > count then
+        return false, 'count ' .. count .. ': out-of-range index ' .. index
+      end
+    end
+  end
+  return true, 'ok'
+`;
+assert.equal(
+  lauxlib.luaL_loadstring(sliceVm, to_luastring(sliceVector)),
+  lua.LUA_OK,
+  "integrity slice vector must compile",
+);
+assert.equal(lua.lua_pcall(sliceVm, 0, 2, 0), lua.LUA_OK, "integrity slice vector must run");
+assert.equal(
+  lua.lua_toboolean(sliceVm, -2),
+  true,
+  `integrity slices must partition every list exactly: ${to_jsstring(lua.lua_tostring(sliceVm, -1))}`,
+);
+lua.lua_close(sliceVm);
 
 const inlineLegacyAuthorityVm = lauxlib.luaL_newstate();
 lualib.luaL_openlibs(inlineLegacyAuthorityVm);
