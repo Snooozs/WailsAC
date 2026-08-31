@@ -209,6 +209,25 @@ local WailsSessionSecurityPrivate = {
     clientMovementWitnessTtlMs = 5000,
     clientMovementWitnessBudget = 4,
     clientMovementWitnessWindowMs = 60000,
+    -- Detection types no bypass may ever exempt, whatever a group says. Enforcement already
+    -- refuses them structurally - both report lanes return before the exemption check, the
+    -- heartbeat tamper witness never consults it, and manual bans go straight to the pipeline -
+    -- so this is the second layer, and it earns its place twice over.
+    --
+    -- It stops `allDetections` from meaning more than its label says. The Panel's picker does not
+    -- offer these, so the only way to reach them was the everything switch, and the diagnostic
+    -- duly reported AntiCheatTamper as exempt for a player it would in fact have banned. A
+    -- diagnostic that disagrees with enforcement is worse than none.
+    --
+    -- And it makes the helper safe to call from anywhere: a future self-protection path that
+    -- reaches for hasGameplayBypass cannot silently hand out an exemption it was never meant to.
+    nonExemptibleDetections = {
+        AntiCheatTamper = true,
+        AntiVanity = true,
+        AntiTriggerClientEvent = true,
+        AntiTriggerServerEvent = true,
+        Manuell = true,
+    },
     alwaysOnClientReportTypes = {
         AntiVanity = true,
         AntiTriggerClientEvent = true,
@@ -417,6 +436,12 @@ end
 function WailsSessionSecurityPrivate.hasGameplayBypass(src, detectionType)
     src = tonumber(src)
     if not src or src <= 0 or GetPlayerName(src) == nil then return false end
+    -- Self-protection is not exemptible, so the answer is no before any group is consulted.
+    if type(detectionType) == 'string'
+        and WailsSessionSecurityPrivate.nonExemptibleDetections[detectionType] == true
+    then
+        return false
+    end
     local groups = Wails.RuntimeSettings and Wails.RuntimeSettings.BypassGroups
     if type(groups) ~= 'table' or #groups == 0 then return false end
 

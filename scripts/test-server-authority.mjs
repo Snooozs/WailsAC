@@ -101,6 +101,14 @@ const bypassSource = server.slice(
 assert.ok(bypassSource.length > 0, "missing gameplay bypass helper");
 const bypassVm = lauxlib.luaL_newstate();
 lualib.luaL_openlibs(bypassVm);
+const nonExemptibleBlock = server.slice(server.indexOf("nonExemptibleDetections = {"));
+const nonExemptibleTypes = [
+  ...nonExemptibleBlock.slice(0, nonExemptibleBlock.indexOf("},")).matchAll(/(\w+) = true,/g),
+].map((match) => match[1]);
+assert.ok(
+  nonExemptibleTypes.includes("AntiCheatTamper") && nonExemptibleTypes.length >= 4,
+  "the non-exemptible list must still cover the self-protection detection types",
+);
 const bypassVector = `
   local identifiersBySrc = {
     [1] = { 'license:AAA', 'discord:111' },
@@ -114,6 +122,7 @@ const bypassVector = `
   local Wails = { RuntimeSettings = {} }
   local WailsSessionSecurityPrivate = {
     isPlayerAceAllowed = function(src, object) return aceGrants[tostring(src) .. '|' .. object] == true end,
+    nonExemptibleDetections = { ${nonExemptibleTypes.map((type) => `${type} = true`).join(", ")} },
   }
 ${bypassSource}
 
@@ -174,6 +183,27 @@ ${bypassSource}
   }
   assert(has(2, 'NoClip') == true, 'one malformed group must not disable the others')
 
+
+  -- Self-protection is not exemptible, and allDetections must not quietly mean more than its
+  -- label says. The Panel's picker does not offer these types, so the everything switch was the
+  -- only way to reach them - and the diagnostic duly reported AntiCheatTamper as exempt for a
+  -- player the server would in fact have banned. A diagnostic that disagrees with enforcement is
+  -- worse than none, and a helper that answers yes for any string is a trap for the next caller.
+  Wails.RuntimeSettings.BypassGroups = {
+    { name = 'Everything', enabled = true, allDetections = true,
+      identifiers = { 'license:aaa' }, aceObjects = {}, detections = {} },
+  }
+  assert(has(1, 'NoClip') == true, 'allDetections must still cover a gameplay detection')
+  for protectedType in pairs(WailsSessionSecurityPrivate.nonExemptibleDetections) do
+    assert(has(1, protectedType) == false, 'allDetections must not exempt ' .. protectedType)
+  end
+
+  -- Nor may naming one explicitly get around it.
+  Wails.RuntimeSettings.BypassGroups = {
+    { name = 'Explicit', enabled = true, allDetections = false,
+      identifiers = { 'license:aaa' }, aceObjects = {}, detections = { 'AntiCheatTamper' } },
+  }
+  assert(has(1, 'AntiCheatTamper') == false, 'naming a protected type must not exempt it')
   return true
 `;
 assert.equal(
