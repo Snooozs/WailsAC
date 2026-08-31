@@ -209,6 +209,47 @@
     border-top-width: 2px;
   }
 
+  /* The landing-page Multistream card keeps a restrained neutral border while one narrow red
+     highlight slowly travels around the complete card. The opaque surface sits above the
+     rotating gradient, so the animation is visible only in the one-pixel perimeter and never
+     overlays or recolors the screenshot. */
+  .multistream-showcase-frame {
+    position: relative;
+    isolation: isolate;
+    overflow: hidden;
+    padding: 1px;
+    background: oklch(0.225 0.01 25);
+  }
+
+  .multistream-showcase-frame::before {
+    content: "";
+    position: absolute;
+    inset: -100%;
+    z-index: 0;
+    pointer-events: none;
+    background: conic-gradient(
+      from -90deg,
+      transparent 0deg,
+      transparent 326deg,
+      oklch(0.55 0.24 25 / 0.14) 334deg,
+      oklch(0.66 0.27 25 / 0.96) 344deg,
+      oklch(0.82 0.18 25) 349deg,
+      oklch(0.55 0.24 25 / 0.24) 354deg,
+      transparent 360deg
+    );
+    animation: wails-multistream-border-orbit 10s linear infinite;
+  }
+
+  .multistream-showcase-surface {
+    position: relative;
+    z-index: 1;
+    overflow: hidden;
+    min-width: 0;
+    height: 100%;
+    background: oklch(0.095 0 0);
+    color: white;
+  }
+
   /* Primary buttons get a subtle red bottom-shadow for depth */
   [data-slot="button"].bg-primary,
   [data-slot="button"][class*="bg-primary"] {
@@ -522,6 +563,12 @@
   }
 }
 
+@keyframes wails-multistream-border-orbit {
+  to {
+    transform: rotate(1turn);
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   [data-slot="sidebar-content"]
     :is([data-slot="sidebar-menu-button"], [data-slot="sidebar-menu-sub-button"])[data-active],
@@ -544,5 +591,10 @@
     --wails-shop-featured-progress: 360deg;
     animation: none;
     opacity: 0.38;
+  }
+
+  .multistream-showcase-frame::before {
+    animation: none;
+    transform: rotate(45deg);
   }
 }

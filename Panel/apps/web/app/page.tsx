@@ -70,17 +70,18 @@ export default function LandingPage() {
             </Card>
           ))}
 
-          <div className="overflow-hidden border border-zinc-800 bg-zinc-950 text-white">
-            <div className="grid lg:grid-cols-[minmax(0,1.45fr)_minmax(320px,0.75fr)]">
+          <div className="multistream-showcase-frame">
+            <div className="multistream-showcase-surface grid lg:grid-cols-[minmax(0,1.45fr)_minmax(320px,0.75fr)]">
               <div className="relative min-h-64 overflow-hidden border-b border-zinc-800 bg-black lg:min-h-[430px] lg:border-b-0 lg:border-r">
                 <Image
-                  src="/showcase/multistream-live.png"
+                  src="/showcase/multistream-live-hq.png"
                   alt="Wails Multistream showing a live FiveM player feed with FPS, ping, player information, and moderation controls"
-                  width={1317}
-                  height={711}
+                  width={1686}
+                  height={933}
                   loading="eager"
+                  unoptimized
                   sizes="(min-width: 1024px) 720px, 100vw"
-                  className="h-full w-full object-cover object-left"
+                  className="h-full w-full object-cover object-left [image-rendering:auto]"
                 />
               </div>
 
