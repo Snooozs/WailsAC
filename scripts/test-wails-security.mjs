@@ -857,16 +857,25 @@ assert.match(
   /Removes managed manifest entries for one server boot/,
   "the docs must state that uninstall applies to a single boot",
 );
-// The obfuscation requirement is the one publishing rule with a security consequence: an
-// unobfuscated release hands the detection logic to anyone who downloads it.
-assert.match(
-  docsPage,
-  /genuinely Luraph-obfuscated before publication/,
-  "the docs must state that releases are obfuscated before publication",
-);
+// Release publishing is platform-staff-only. Customer documentation must not expose its workflow;
+// the security boundary lives in the authenticated admin backend and rejects before signing.
+for (const staffOnlyReleaseTerm of [
+  "Releases & updates",
+  "Releases and updates",
+  "Platform administration",
+  "genuinely Luraph-obfuscated before publication",
+]) {
+  assert.ok(
+    !docsPage.includes(staffOnlyReleaseTerm),
+    `public documentation exposes staff-only release detail: ${staffOnlyReleaseTerm}`,
+  );
+}
+assert.match(adminRoutes, /findUnobfuscatedLuaFiles\(files\)/);
+assert.match(adminRoutes, /error: "unobfuscated_lua_files"/);
 assert.ok(
-  docsPage.includes("fxmanifest.lua") && docsPage.includes("left readable"),
-  "the docs must name the one file that stays readable",
+  adminRoutes.indexOf('error: "unobfuscated_lua_files"')
+    < adminRoutes.indexOf("const signature = signUpdateBundle("),
+  "the Lua protection gate must reject before the release is signed",
 );
 for (const action of [
   "movement", "appearance", "protection", "vehicle", "entity", "resource",
