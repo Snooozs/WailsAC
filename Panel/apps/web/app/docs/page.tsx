@@ -3,11 +3,11 @@ import {
   Check,
   Download,
   FileCode2,
-  KeyRound,
   ListChecks,
   RefreshCw,
   Settings,
   ShieldCheck,
+  ShieldOff,
   Terminal,
   TriangleAlert,
   Wrench,
@@ -22,24 +22,23 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 const DOCS_NAV = [
   { id: "quick-start", label: "Quick start" },
   { id: "server-cfg", label: "server.cfg" },
-  { id: "installer", label: "Shared installer" },
+  { id: "installer", label: "Shared integration" },
   { id: "commands", label: "Console commands" },
-  { id: "permissions", label: "ACE permissions" },
+  { id: "bypass", label: "Detection bypass" },
   { id: "configuration", label: "Configuration" },
   { id: "integrations", label: "Script integrations" },
   { id: "releases", label: "Releases & updates" },
   { id: "troubleshooting", label: "Troubleshooting" },
-  { id: "security-boundary", label: "Protection boundary" },
 ] as const;
 
 const COMMANDS = [
-  ["wails", "Shows the same output as wails help."],
-  ["wails help", "Shows every command and the running resource version."],
-  ["wails version", "Prints the running resource version."],
-  ["wails ban <serverId> [reason]", "Manually bans a connected player and returns the Ban ID."],
-  ["wails unban <banId>", "Removes a ban by its Ban ID and refreshes the local ban cache."],
-  ["wails install", "Runs the shared integration installer or updater immediately."],
-  ["wails uninstall", "Removes managed integration entries for one server boot."],
+  ["wails help", "Every command, plus the running resource version. Bare `wails` prints the same."],
+  ["wails version", "The running resource version."],
+  ["wails ban <serverId> [reason]", "Bans a connected player and returns the Ban ID."],
+  ["wails unban <banId>", "Lifts a ban and refreshes the local ban cache immediately."],
+  ["wails bypass", "Who is currently exempt from what, with each player's identifiers."],
+  ["wails install", "Runs the shared integration installer or updater now."],
+  ["wails uninstall", "Removes managed manifest entries for one server boot."],
 ] as const;
 
 const ACTION_GRANTS = [
@@ -132,8 +131,8 @@ export default function DocsPage() {
               From download to a protected FiveM server.
             </h1>
             <p className="mt-5 max-w-2xl text-sm leading-7 text-muted-foreground md:text-base">
-              The operational reference for installing Wails, running the shared integration,
-              assigning ACE permissions, managing bans and publishing safe updates.
+              How to install Wails, let it instrument your other resources, exempt the people who
+              need it, and ship updates safely.
             </p>
             <div className="mt-8 flex flex-wrap gap-3">
               <Button className="rounded-none" nativeButton={false} render={<Link href="#quick-start" />}>
@@ -174,14 +173,14 @@ export default function DocsPage() {
               id="quick-start"
               kicker="01 · Installation"
               title="Quick start"
-              description="Wails selects your license by its public IP. There is no license key, ingress URL or permanent shared secret to paste into server.cfg."
+              description="Wails identifies your server by the public IP it connects from, so the license you pin that IP to in the Panel is the license it uses."
             >
               <div className="grid gap-4 md:grid-cols-2">
                 {[
-                  ["1", "Redeem and bind", "Redeem your license in the Panel, open Server Details and set the exact public IP used by FXServer."],
-                  ["2", "Download", "Download the latest release and extract it once as resources/Wails. Avoid a nested Wails/Wails folder."],
-                  ["3", "Configure", "Add the three mandatory capability lines before ensure Wails in server.cfg."],
-                  ["4", "Start", "Start or fully restart FXServer. Wails authenticates automatically when the saved public server IP matches."],
+                  ["1", "Redeem and pin the IP", "Redeem your license in the Panel, open Server Details and enter the exact public IP your FXServer connects from. This is what matches a running server to its license."],
+                  ["2", "Download", "Download the latest release and extract it once as resources/Wails, so the manifest sits at resources/Wails/fxmanifest.lua."],
+                  ["3", "Configure", "Add the three lines below to server.cfg, above ensure Wails."],
+                  ["4", "Start", "Start FXServer. Wails authenticates on boot and prints its version and connection state to the console."],
                 ].map(([step, title, body]) => (
                   <Card key={step}>
                     <CardHeader className="flex-row items-center gap-3">
@@ -195,8 +194,9 @@ export default function DocsPage() {
                 ))}
               </div>
               <div className="mt-4">
-                <Note title="Resource name matters">
-                  Keep the folder name exactly <code className="font-mono text-foreground">Wails</code>. The managed shared integration references that resource name directly.
+                <Note title="Keep the folder named Wails">
+                  The managed shared integration references the resource by that exact name, so
+                  renaming the folder breaks the entries it writes into your other resources.
                 </Note>
               </div>
             </DocsSection>
@@ -205,22 +205,34 @@ export default function DocsPage() {
               id="server-cfg"
               kicker="02 · Required capabilities"
               title="server.cfg"
-              description="All required permissions must be loaded before Wails starts. They permit the protected command flow and the isolated installer runtime."
+              description="Three lines, all read before Wails starts. Wails verifies each one with a real capability probe at boot and keeps the protection gate shut until all three pass."
             >
               <CodeBlock label="server.cfg">{`add_ace resource.Wails command allow
 add_unsafe_child_process_permission "Wails"
 add_unsafe_worker_permission "Wails"
 
 ensure Wails`}</CodeBlock>
+              <div className="mt-4 grid gap-4 md:grid-cols-3">
+                {[
+                  ["resource.Wails command", "Lets Wails run console commands, which is how it restarts the server after a manifest change and how the wails commands reach it."],
+                  ["Child process permission", "Used by the update path to verify and activate a signed release."],
+                  ["Worker permission", "Runs the shared-integration installer in an isolated worker instead of in the server thread."],
+                ].map(([title, body]) => (
+                  <div key={title} className="border p-4">
+                    <p className="font-mono text-xs font-bold text-foreground">{title}</p>
+                    <p className="mt-2 text-sm leading-6 text-muted-foreground">{body}</p>
+                  </div>
+                ))}
+              </div>
               <div className="mt-4 grid gap-4 md:grid-cols-2">
-                <Note title="No per-resource installer ACE">
-                  Resources instrumented by the managed installer do not need their own ACE entry. The installed hook accepts only Wails&apos; fixed native allowlist and fixed short authorization window.
+                <Note title="Restart fully after changing these" warning>
+                  Capabilities are read when the server process starts, so use a complete FXServer
+                  restart rather than <code className="font-mono text-foreground">restart Wails</code>.
                 </Note>
-                <Note title="Restart after permission changes" warning>
-                  When a required line was missing, update server.cfg and restart the complete FXServer process. Do not rely on only <code className="font-mono text-foreground">restart Wails</code>.
-                </Note>
-                <Note title="Automatic permission migration">
-                  Existing installations that already grant the Wails child-process permission can add the missing worker permission automatically. When txAdmin is active, Wails schedules the required complete FXServer restart automatically.
+                <Note title="Missing worker permission repairs itself">
+                  An installation that already grants the child-process permission can add the
+                  worker line to its own cfg and, with txAdmin running, schedule the required full
+                  restart on its own.
                 </Note>
               </div>
             </DocsSection>
@@ -228,14 +240,14 @@ ensure Wails`}</CodeBlock>
             <DocsSection
               id="installer"
               kicker="03 · Automatic integration"
-              title="Shared installer"
-              description="The installer observes trusted script actions such as vehicle repair, entity creation or scripted teleports so normal resources do not look like cheats. It never gives a resource a permanent player bypass."
+              title="Shared integration"
+              description="Your other resources do things that look exactly like cheating: repairing a car, spawning an entity, teleporting a player to a job marker. The installer adds a small managed block to their manifests so Wails can tell those apart from the real thing."
             >
               <div className="grid gap-4 md:grid-cols-3">
                 {[
-                  [FileCode2, "Automatic", "After a successful authenticated boot, Wails scans eligible resources and adds managed shared.lua/shared.js manifest entries."],
-                  [ShieldCheck, "Bounded", "Hooks authorize only recognized actions or the exact next server event. Action grants last at most five seconds and are consumed once."],
-                  [RefreshCw, "Idempotent", "Running the installer again updates existing managed blocks instead of duplicating them."],
+                  [FileCode2, "Automatic", "After a successful authenticated boot, Wails scans eligible resources and adds managed shared.lua / shared.js manifest entries."],
+                  [ShieldCheck, "Bounded", "An observed action authorizes one category for three seconds and is consumed once. The caller picks neither the category nor the duration."],
+                  [RefreshCw, "Idempotent", "Running it again updates the managed block in place. Your own manifest content is left alone."],
                 ].map(([Icon, title, body]) => {
                   const ItemIcon = Icon as typeof FileCode2;
                   return (
@@ -253,25 +265,41 @@ ensure Wails`}</CodeBlock>
               <div className="mt-5 space-y-4 text-sm leading-6 text-muted-foreground">
                 <div className="grid gap-3 md:grid-cols-2">
                   <div className="border p-4">
-                    <p className="font-semibold text-foreground">Skipped resources</p>
-                    <p className="mt-1">Panel <code className="font-mono text-foreground">IgnoredScripts</code>, resources listed in <code className="font-mono text-foreground">ClientLoaderBlacklist</code>, resources marked <code className="font-mono text-foreground">wails_ignore</code>, protected escrow resources and Wails itself are not modified.</p>
+                    <p className="font-semibold text-foreground">Excluding a resource</p>
+                    <p className="mt-1">
+                      Add it to <code className="font-mono text-foreground">IgnoredScripts</code> on
+                      the Configuration page, or put a <code className="font-mono text-foreground">wails_ignore</code> marker
+                      in the resource. Escrow-protected resources are excluded on their own.
+                    </p>
                   </div>
                   <div className="border p-4">
-                    <p className="font-semibold text-foreground">Safe writes</p>
-                    <p className="mt-1">Manifest changes are written atomically. One manifest error prevents the automatic restart and is printed for the operator.</p>
+                    <p className="font-semibold text-foreground">Atomic writes</p>
+                    <p className="mt-1">
+                      Manifests are written atomically, and a single failure cancels the automatic
+                      restart and names the resource in the console so you can fix it.
+                    </p>
                   </div>
                 </div>
-                <Note title="What happens after changes" warning>
-                  If manifests changed without errors and the txAdmin monitor resource is running, Wails announces a five-second countdown and exits so the monitor can restart FXServer. Without the monitor, restart FXServer manually.
+                <Note title="Restart after manifest changes" warning>
+                  When manifests changed cleanly and the txAdmin monitor is running, Wails announces
+                  a five-second countdown and exits so the monitor restarts FXServer. Without a
+                  monitor it asks you to restart manually.
                 </Note>
-                <Note title="One-time uninstall">
-                  <code className="font-mono text-foreground">wails uninstall</code> removes only Wails-managed manifest entries. The next boot skips automatic installation once; the following boot resumes normal automatic installation.
+                <Note title="Protected network events">
+                  Managed <code className="font-mono text-foreground">RegisterNetEvent</code> /
+                  <code className="font-mono text-foreground"> AddEventHandler</code> and JavaScript
+                  <code className="font-mono text-foreground"> onNet</code> callbacks are protected
+                  both ways: a client→server call needs a short-lived Wails session intent before
+                  your handler runs, and server→client callbacks use Cfx&apos;s authoritative source.
+                  Your resources keep reusing events locally through a private synchronous dispatch
+                  lease, and purely local handlers are untouched.
                 </Note>
-                <Note title="Protected network-event handlers">
-                  Managed Lua <code className="font-mono text-foreground">RegisterNetEvent</code>/<code className="font-mono text-foreground">AddEventHandler</code> and JavaScript <code className="font-mono text-foreground">onNet</code> callbacks are protected in both directions. Client→server calls require a short-lived Wails session intent before the server resource callback runs. Server→client callbacks accept Cfx&apos;s authoritative network source. Existing resources may still reuse events locally: managed <code className="font-mono text-foreground">TriggerEvent</code>/<code className="font-mono text-foreground">emit</code> calls receive a private synchronous dispatch lease. The public <code className="font-mono text-foreground">TriggerEventInternal</code>, <code className="font-mono text-foreground">TriggerServerEventInternal</code> and latent Internal bridges require that same lease, so direct executor calls are dropped. Purely local handlers and local server events with <code className="font-mono text-foreground">source = 0</code> remain unchanged. This gate is permanent and ignores <code className="font-mono text-foreground">Wails.Bypass</code>.
-                </Note>
-                <Note title="Coverage fingerprint and rollout review" warning>
-                  Every installer pass records source hashes plus literal event and framework-callback callsites. Ignored, escrowed, failed, dynamic or truncated paths appear on the Configuration page. A changed risky fingerprint must be reviewed and acknowledged before a policy snapshot can be saved. Callsite identity is defense in depth; economy, inventory, job, admin, ownership and target decisions still require server-authoritative validation inside the destination resource.
+                <Note title="Review the coverage fingerprint" warning>
+                  Each pass records source hashes and literal event callsites. When that fingerprint
+                  changes in a risky way, the Configuration page asks you to review and acknowledge
+                  it before a new policy snapshot can be saved. Treat callsite identity as one layer:
+                  economy, inventory, job and ownership decisions still need server-side validation
+                  inside your own resource.
                 </Note>
               </div>
             </DocsSection>
@@ -279,76 +307,119 @@ ensure Wails`}</CodeBlock>
             <DocsSection
               id="commands"
               kicker="04 · Operations"
-              title="Live console commands"
-              description="These commands are intended for the FXServer live console. Player chat and client scripts cannot use them."
+              title="Console commands"
+              description="Run these in the FXServer live console. They are console-only, so a player cannot reach them from chat or from a script."
             >
               <div className="divide-y border">
                 {COMMANDS.map(([command, description]) => (
-                  <div key={command} className="grid gap-2 p-4 md:grid-cols-[minmax(240px,0.8fr)_1.2fr] md:items-center">
+                  <div key={command} className="grid gap-2 p-4 md:grid-cols-[minmax(260px,0.8fr)_1.2fr] md:items-center">
                     <code className="font-mono text-xs text-foreground">{command}</code>
                     <p className="text-sm leading-6 text-muted-foreground">{description}</p>
                   </div>
                 ))}
               </div>
               <p className="mt-3 text-xs leading-5 text-muted-foreground">
-                The legacy console alias <code className="font-mono text-foreground">wailsban &lt;serverId&gt; [reason]</code> remains available for existing operational scripts.
+                Command output also appears in the Panel&apos;s live console as{" "}
+                <code className="font-mono text-foreground">Wails Command</code>. The alias{" "}
+                <code className="font-mono text-foreground">wailsban &lt;serverId&gt; [reason]</code>{" "}
+                stays available for existing operational scripts.
               </p>
             </DocsSection>
 
             <DocsSection
-              id="permissions"
-              kicker="05 · Authorization"
-              title="ACE permissions"
-              description="Runtime player exemptions are controlled only by FXServer ACE. License ownership and Panel administrator roles never create an anticheat bypass."
+              id="bypass"
+              kicker="05 · Exemptions"
+              title="Detection bypass"
+              description="Admins and testers need to fly through a map without collecting a ban. The Bypass page in your server's sidebar lists who is exempt from which detections, and takes effect on a running server within seconds."
             >
               <div className="space-y-5">
                 <Card>
                   <CardHeader>
-                    <KeyRound className="size-5 text-primary" />
-                    <CardTitle>Wails.Bypass</CardTitle>
+                    <ShieldOff className="size-5 text-primary" />
+                    <CardTitle>How an entry works</CardTitle>
                   </CardHeader>
                   <CardContent className="space-y-4 text-sm leading-6 text-muted-foreground">
                     <p>
-                      Grants a full exemption from configurable gameplay detections such as NoClip, movement checks and server-side gameplay-event enforcement. It is evaluated live on the server.
+                      Add a <strong className="text-foreground">player</strong> for a single
+                      identifier, or a <strong className="text-foreground">group</strong> for a
+                      named list of them. For each entry you pick the detections it covers, or
+                      switch on every gameplay detection at once. An entry starts disabled, so
+                      nothing changes until you enable it and save.
                     </p>
-                    <CodeBlock label="Direct identifier">{`add_ace identifier.license:YOUR_LICENSE_IDENTIFIER Wails.Bypass allow`}</CodeBlock>
-                    <CodeBlock label="Recommended group">{`add_ace group.wails_bypass Wails.Bypass allow
-add_principal identifier.license:YOUR_LICENSE_IDENTIFIER group.wails_bypass`}</CodeBlock>
                     <p>
-                      It does <strong className="text-foreground">not</strong> bypass heartbeat/liveness, Anti-Tamper, Anti-Vanity, Anti-Bypass, transport/auth/replay checks, policy or artifact integrity, the protection gate, manual bans or authorized bans from another server resource.
+                      Membership is matched on the identifiers a player actually presents —{" "}
+                      <code className="font-mono text-foreground">license:</code>,{" "}
+                      <code className="font-mono text-foreground">discord:</code>,{" "}
+                      <code className="font-mono text-foreground">steam:</code> and so on. Run{" "}
+                      <code className="font-mono text-foreground">wails bypass</code> in the console
+                      to print them for everyone connected, ready to paste.
                     </p>
+                    <CodeBlock label="FXServer console">{`wails bypass
+
+[Wails] Bypass diagnostic - membership comes from the Panel policy snapshot.
+[Wails]   group "Staff": enabled, 3 identifier(s), 0 ace object(s) - every gameplay detection
+[Wails]   [1] Gurke - exempt from anything: YES
+[Wails]       NoClip           exempt
+[Wails]       AimBot           exempt
+[Wails]       AntiCheatTamper  enforced
+[Wails]       identifier license:ed5e0224f5b77c6eaa71800587e076315365abb0`}</CodeBlock>
                   </CardContent>
                 </Card>
 
                 <div className="grid gap-4 md:grid-cols-2">
                   <div className="border p-4">
-                    <p className="font-mono text-xs font-bold text-foreground">Wails.MenuPerms</p>
+                    <p className="text-sm font-semibold">Scoped per detection</p>
                     <p className="mt-2 text-sm leading-6 text-muted-foreground">
-                      Reserved for a future ingame admin menu. It currently has no runtime check and grants nothing.
+                      An entry covering NoClip changes nothing about aimbot detection for the same
+                      person. Exempt exactly what the work needs.
                     </p>
                   </div>
                   <div className="border p-4">
-                    <p className="font-mono text-xs font-bold text-foreground">Panel roles</p>
+                    <p className="text-sm font-semibold">Self-protection always runs</p>
                     <p className="mt-2 text-sm leading-6 text-muted-foreground">
-                      Owner, platform admin, invited member and the Panel&apos;s ALL permission control dashboard access only. None maps to Wails.Bypass.
+                      Anti-tamper, heartbeat, transport and integrity checks apply to everyone,
+                      including exempt players. That is what keeps an exemption from becoming a way
+                      in — and it is why <code className="font-mono text-foreground">AntiCheatTamper</code>{" "}
+                      reads <code className="font-mono text-foreground">enforced</code> above.
+                    </p>
+                  </div>
+                  <div className="border p-4">
+                    <p className="text-sm font-semibold">Live, without a restart</p>
+                    <p className="mt-2 text-sm leading-6 text-muted-foreground">
+                      Saving bumps the policy revision and every connected server picks it up on its
+                      next heartbeat. Disabling an entry takes effect just as quickly.
+                    </p>
+                  </div>
+                  <div className="border p-4">
+                    <p className="text-sm font-semibold">Optional ACE objects</p>
+                    <p className="mt-2 text-sm leading-6 text-muted-foreground">
+                      An entry can also name FXServer ACE objects, and anyone passing{" "}
+                      <code className="font-mono text-foreground">IsPlayerAceAllowed</code> for one
+                      counts as a member. Useful when your roles already live in server.cfg.
                     </p>
                   </div>
                 </div>
+
+                <Note title="Dashboard roles and exemptions are separate">
+                  Owner, platform admin and invited members control what someone can do in the
+                  Panel. Who is exempt in game is decided only by the entries on the Bypass page, so
+                  giving somebody dashboard access never changes what the anticheat does to them.
+                </Note>
               </div>
             </DocsSection>
 
             <DocsSection
               id="configuration"
               kicker="06 · Policy"
-              title="Configuration rules"
-              description="Every gameplay detection is controlled by its own switch. Wails validates the complete configuration before distributing one consistent policy snapshot to the resource."
+              title="Configuration"
+              description="Every gameplay detection has its own switch. Wails validates the whole configuration before it becomes one consistent, versioned policy snapshot that the resource either accepts completely or not at all."
             >
               <div className="grid gap-4 md:grid-cols-2">
                 {[
-                  [Settings, "Independent switches", "There is no legacy master switch. Enabling or disabling one detection does not silently change unrelated detections."],
-                  [ListChecks, "Lists must be real", "An enabled blacklist or whitelist must contain at least one valid entry. Empty placeholders are rejected."],
-                  [ShieldCheck, "Core protection is fixed", "Heartbeat, transport, anti-tamper, anti-bypass and integrity controls are not customer configuration and have no Panel switch."],
-                  [Check, "Safe publication", "Values, limits and lists are validated before save and again when the resource accepts a new policy revision."],
+                  [Settings, "Independent switches", "Each detection is controlled on its own, so turning one off leaves the rest exactly as they were."],
+                  [ListChecks, "Lists carry entries", "A blacklist or whitelist you enable needs at least one valid entry, which keeps an empty placeholder from looking active."],
+                  [ShieldCheck, "Versioned snapshots", "Each save increments the policy revision. A server applies a whole revision at once, so it never runs half of one policy and half of another."],
+                  [Check, "Validated twice", "Values, limits and lists are checked when you save and again when the resource accepts the revision."],
                 ].map(([Icon, title, body]) => {
                   const ItemIcon = Icon as typeof Settings;
                   return (
@@ -367,18 +438,18 @@ add_principal identifier.license:YOUR_LICENSE_IDENTIFIER group.wails_bypass`}</C
             <DocsSection
               id="integrations"
               kicker="07 · Trusted scripts"
-              title="Server-resource integrations"
-              description="The automatic installer covers supported native calls. Use the explicit server export only for a trusted scripted action that needs a custom authorization window."
+              title="Script integrations"
+              description="The shared integration already covers the native calls your resources make. Use these exports when a scripted action needs an authorization window of its own, or when your resource should be able to ban and log through Wails."
             >
               <div className="space-y-5">
                 <CodeBlock label="server.cfg">{`add_ace resource.my_resource wails.integration.grace allow`}</CodeBlock>
-                <CodeBlock label="server-side Lua">{`-- Call immediately before the trusted scripted action.
+                <CodeBlock label="server-side Lua">{`-- Call immediately before the scripted action.
 local ok, errorCode = exports.Wails:GrantPlayerAction(source, 'movement', 3000)
 if not ok then
     print(('Wails action grant failed: %s'):format(errorCode))
 end`}</CodeBlock>
                 <div>
-                  <p className="mb-2 text-sm font-semibold">Available action categories</p>
+                  <p className="mb-2 text-sm font-semibold">Action categories</p>
                   <div className="flex flex-wrap gap-2">
                     {ACTION_GRANTS.map((action) => (
                       <code key={action} className="border bg-muted/30 px-2 py-1 font-mono text-[11px] text-muted-foreground">
@@ -387,7 +458,9 @@ end`}</CodeBlock>
                     ))}
                   </div>
                   <p className="mt-3 text-xs leading-5 text-muted-foreground">
-                    The target must be connected, the call must come from the ACE-authorized server resource and the duration must be between 0 and 5,000 ms. There is no client request event.
+                    The target must be connected, the call has to come from the ACE-authorized
+                    server resource, and the window is between 0 and 5,000 ms. Grants are
+                    server-side, so a client cannot ask for one.
                   </p>
                 </div>
 
@@ -395,13 +468,17 @@ end`}</CodeBlock>
                   <div className="border p-4">
                     <p className="font-mono text-xs font-bold">wails.integration.ban</p>
                     <p className="mt-2 text-sm leading-6 text-muted-foreground">
-                      Authorizes <code className="font-mono text-foreground">exports.Wails:BanPlayer(serverId, reason)</code>. The normal evidence, Ban ID and durable ban pipeline remain centralized.
+                      Authorizes <code className="font-mono text-foreground">exports.Wails:BanPlayer(serverId, reason)</code>.
+                      The ban runs through the same evidence, Ban ID and durable pipeline as every
+                      other ban, so it appears in the Panel like the rest.
                     </p>
                   </div>
                   <div className="border p-4">
                     <p className="font-mono text-xs font-bold">wails.integration.log</p>
                     <p className="mt-2 text-sm leading-6 text-muted-foreground">
-                      Authorizes <code className="font-mono text-foreground">exports.Wails:WailsLog(...)</code> for bounded server-resource logs.
+                      Authorizes <code className="font-mono text-foreground">exports.Wails:WailsLog(...)</code>,
+                      which writes bounded entries from your resource into the Panel&apos;s live
+                      console.
                     </p>
                   </div>
                 </div>
@@ -412,14 +489,14 @@ end`}</CodeBlock>
               id="releases"
               kicker="08 · Platform administration"
               title="Releases and updates"
-              description="Customer servers download signed releases from the Panel and can install later signed updates automatically. Release publication itself is restricted to platform administrators."
+              description="Servers download signed releases from the Panel and can install later signed builds on their own. Publishing a release is a platform-administrator action."
             >
               <div className="space-y-4">
                 <div className="grid gap-4 md:grid-cols-3">
                   {[
                     ["First release", "Upload the complete deployment-ready Wails folder."],
-                    ["Later release", "Create a draft or push only changed files as a hotfix."],
-                    ["Published release", "Immutable after signing; publish another version instead of editing it in place."],
+                    ["Later release", "Create a draft, or push only the changed files as a hotfix."],
+                    ["Published release", "Immutable once signed. Publish a new version instead of editing one in place."],
                   ].map(([title, body]) => (
                     <div key={title} className="border p-4">
                       <p className="text-sm font-semibold">{title}</p>
@@ -427,12 +504,13 @@ end`}</CodeBlock>
                     </div>
                   ))}
                 </div>
-                <Note title="Lua obfuscation is mandatory" warning>
-                  Every <code className="font-mono text-foreground">.lua</code> file must be genuinely Luraph-obfuscated before publication. Only the root <code className="font-mono text-foreground">fxmanifest.lua</code> may remain readable. Both browser and backend block invalid uploads.
+                <Note title="Publish obfuscated builds only" warning>
+                  Every <code className="font-mono text-foreground">.lua</code> file must be
+                  genuinely Luraph-obfuscated before publication, with only the root{" "}
+                  <code className="font-mono text-foreground">fxmanifest.lua</code> left readable,
+                  and the resource JavaScript must come from the production build. Browser and
+                  backend both reject an upload that is not.
                 </Note>
-                <p className="text-sm leading-6 text-muted-foreground">
-                  Production resource JavaScript must also come from the production build. A readable development build is for local testing only and must not be published as a finished release.
-                </p>
               </div>
             </DocsSection>
 
@@ -440,17 +518,18 @@ end`}</CodeBlock>
               id="troubleshooting"
               kicker="09 · Recovery"
               title="Troubleshooting"
-              description="Start with the first Wails message in the FXServer console. Later reconnect or rate-limit messages are often consequences of the original startup problem."
+              description="Start with the first Wails line in the FXServer console. Reconnect and rate-limit messages further down are usually consequences of that first one."
             >
               <div className="divide-y border">
                 {[
-                  ["No license for this IP", "Set the caller IP printed by Wails on the correct license in Server Details. The first request never auto-binds a license."],
-                  ["Protocol or policy upgrade required", "Install the latest signed Wails resource. An older resource receives only a strictly newer signed update and cannot use normal control-plane operations until the upgrade succeeds."],
-                  ["License server unavailable", "Verify outbound HTTPS/WebSocket connectivity and wait for recovery. Do not repeatedly restart Wails, because repeated authentication attempts can reach the rate limit."],
-                  ["Required permission missing", "Place both required lines before ensure Wails and perform a full FXServer restart."],
-                  ["Installer changed manifests", "Let the txAdmin monitor restart FXServer, or restart it manually when Wails says no monitor is available."],
-                  ["Installer reports manifest errors", "Fix the first listed resource or add it to IgnoredScripts when it must not be instrumented, then run wails install again."],
-                  ["Blacklist or whitelist cannot be saved", "Add at least one valid entry or disable that individual detection. Empty lists are intentionally rejected."],
+                  ["No license for this IP", "Put the caller IP that Wails printed on the right license under Server Details. A first request never binds itself to a license automatically."],
+                  ["Protocol or policy upgrade required", "Install the latest signed release. Until the upgrade succeeds the server receives only a strictly newer signed update."],
+                  ["License server unavailable", "Check outbound HTTPS and WebSocket connectivity and give it a moment. Repeated restarts run into the authentication rate limit and slow the recovery down."],
+                  ["Required permission missing", "Put all three capability lines above ensure Wails and restart the whole FXServer process."],
+                  ["Installer changed manifests", "Let the txAdmin monitor restart FXServer, or restart it yourself when Wails reports that no monitor is available."],
+                  ["Installer reports manifest errors", "Fix the first resource it names, or add it to IgnoredScripts if it should not be instrumented, then run wails install again."],
+                  ["A list cannot be saved", "Add at least one entry to the blacklist or whitelist you enabled, or switch that detection off."],
+                  ["Someone is still being detected", "Run wails bypass. It shows the exemption each connected player actually has, and the identifiers to add if one is missing."],
                 ].map(([title, body]) => (
                   <div key={title} className="grid gap-2 p-4 md:grid-cols-[220px_1fr]">
                     <p className="text-sm font-semibold">{title}</p>
@@ -458,29 +537,7 @@ end`}</CodeBlock>
                   </div>
                 ))}
               </div>
-            </DocsSection>
-
-            <DocsSection
-              id="security-boundary"
-              kicker="10 · Always on"
-              title="What cannot be bypassed"
-              description="Wails separates gameplay policy from the mechanisms that keep the anticheat itself trustworthy."
-            >
-              <div className="border border-primary/30 bg-primary/5 p-5">
-                <div className="flex gap-3">
-                  <ShieldCheck className="mt-0.5 size-5 shrink-0 text-primary" />
-                  <div>
-                    <p className="font-semibold">Internal protection stays active for everyone.</p>
-                    <p className="mt-2 text-sm leading-6 text-muted-foreground">
-                      Heartbeat and liveness, anti-tamper, anti-bypass, Anti-Vanity, secure transport, authentication, replay protection, policy and artifact integrity, the protection gate and ban-pipeline hardening have no customer switch and ignore Wails.Bypass.
-                    </p>
-                    <p className="mt-2 text-sm leading-6 text-muted-foreground">
-                      Product decision: Wails currently remains pure Lua/JavaScript. It can harden the resource VM and correlate independent OneSync state, but it cannot prove that the GTA process, native dispatcher, injected DLLs or the operating-system kernel are clean. Native-invariant findings start as bounded telemetry, and heartbeat is a liveness/correlation signal rather than process attestation.
-                    </p>
-                  </div>
-                </div>
-              </div>
-              <div className="mt-5 flex flex-wrap items-center justify-between gap-4 border-t pt-5">
+              <div className="mt-6 flex flex-wrap items-center justify-between gap-4 border-t pt-5">
                 <div>
                   <p className="text-sm font-semibold">Need help with a server-specific error?</p>
                   <p className="mt-1 text-xs text-muted-foreground">Open a support ticket and include the first relevant FXServer log lines.</p>
