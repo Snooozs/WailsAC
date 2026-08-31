@@ -489,7 +489,7 @@ assert.match(browserTransport, /function announceBrowserReady\(attempt = 0\)/);
 assert.match(browserTransport, /if \(attempt >= 240\)/);
 assert.match(browserTransport, /setTimeout\(\(\) => announceBrowserReady\(attempt \+ 1\), 250\)/);
 
-assert.match(manifest, /version\s+['"]0\.2\.42['"]/, "resource version must be 0.2.42");
+assert.match(manifest, /version\s+['"]0\.2\.43['"]/, "resource version must be 0.2.43");
 assert.match(manifest, /stuff\/server\/ingress\.js/);
 assert.doesNotMatch(manifest, /stuff\/server\/transport\.js/);
 assert.doesNotMatch(manifest, /web\/secure-transport\.js/, "secure-transport.js was merged into ui.js and no longer ships as its own file");
@@ -6471,19 +6471,41 @@ assert.match(server, /Heartbeat could not start \(2\)/);
 assert.match(server, /Client protection did not become ready/);
 assert.match(server, /BOOTSTRAP_ISOLATION_REASSERT_MS = 2000/);
 // Dev mode is server-owned state the client only mirrors, carried inside the MAC'd heartbeat so an
-// overwritten local is provable rather than suspected. DEV is a boot constant and no heartbeat
-// exists before wails:init has been applied, so a mismatch cannot be drift or a rollout race - it
-// is a tampered private slot, and unlike a stalled pulse it is durable ban evidence.
+// overwritten local is provable rather than suspected. It is NOT a boot constant: it is an
+// admin-only RuntimeLicenseSettings entry, so a Panel toggle changes it under connected players.
+// It therefore has to travel with the policy revision it was committed in, and may only be
+// compared against a client that already reports that revision - the unconditional comparison
+// against a durable AntiCheatTamper ban banned everyone who was online when staff flipped it.
 assert.match(server, /local clientDevMode = devModePart == '1'/);
 assert.match(
   server,
-  /if clientDevMode ~= DEV then[\s\S]*?reportAndBanPlayer\([\s\S]*?'AntiCheatTamper',[\s\S]*?Tried to overwrite the dev-mode local/,
+  /WailsSessionSecurityPrivate\.devMode = DEV/,
+  "the DEV local must be mirrored where the policy push helpers can read it",
 );
-// It must be checked on the authenticated payload, before the pulse gate that only reconnects.
+assert.match(
+  server,
+  /pushDetectionConfig\(target\)[\s\S]*?WailsSessionSecurityPrivate\.legacyDetectionPolicy,[\s\S]*?WailsSessionSecurityPrivate\.devMode == true/,
+  "a policy push must carry dev mode, or a lagging client can never converge on the new value",
+);
+assert.match(
+  client,
+  /AUTHORITATIVE_CLIENT_EVENTS\.detectionConfigUpdate, function\([\s\S]*?legacyPolicy,\s*\n\s*devMode\s*\n\s*\)/,
+  "the client must accept dev mode on the same event that carries the config revision",
+);
+assert.match(
+  client,
+  /if Trusted\.type\(devMode\) == 'boolean' then clientDevMode = devMode end/,
+);
+// Gated on revision equality and reconnect-only, exactly like the config fingerprint and the
+// evidence/native-watch witnesses beside it. A durable ban must never come back here.
+assert.match(
+  server,
+  /if configRevision == WailsSessionSecurityPrivate\.detectionConfigRevision\s*\n\s*and clientDevMode ~= DEV\s*\n\s*then\s*\n\s*return WailsSessionSecurityPrivate\.disconnectClientSession\(/,
+);
+assert.doesNotMatch(server, /Tried to overwrite the dev-mode local/);
 assert.ok(
-  server.indexOf("if clientDevMode ~= DEV then")
-    < server.indexOf("local pulseOk, pulseFailure, pulseLabel, securityPulsesReady"),
-  "the dev-mode witness must be evaluated before the reconnect-only pulse gate",
+  !/clientDevMode ~= DEV[\s\S]{0,400}?reportAndBanPlayer\(/.test(server),
+  "a dev-mode disagreement must never reach the ban pipeline",
 );
 // The four block-level virtualization exemptions are gone (2026-08-29). What must never come back
 // is the marker on a closure that inspects ITSELF: under Luraph such a closure is the generic

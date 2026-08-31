@@ -8121,7 +8121,8 @@ internalAddEventHandler(AUTHORITATIVE_CLIENT_EVENTS.detectionConfigUpdate, funct
     token,
     revision,
     configuration,
-    legacyPolicy
+    legacyPolicy,
+    devMode
 )
     if not isAuthoritativeServerEvent('detection-config-update') or token ~= sessionToken then return end
     if not isValidPolicyRevision(revision) then
@@ -8154,6 +8155,11 @@ internalAddEventHandler(AUTHORITATIVE_CLIENT_EVENTS.detectionConfigUpdate, funct
     updateDetectionConfigBaseline(detectionConfig)
     detectionConfigRevision = revision
     trustedDetectionConfigRevision = revision
+    -- Mirrors the server-owned diagnostics switch in the same revision that changed it, so a live
+    -- Panel toggle cannot leave this local disagreeing with the value the heartbeat witness is
+    -- checked against. Strictly a boolean, like the wails:init envelope: anything else leaves the
+    -- previous value in place rather than silently turning diagnostics off.
+    if Trusted.type(devMode) == 'boolean' then clientDevMode = devMode end
     trustedWailsTable.DetectionConfig = makeReadonlyConfigView(detectionConfig)
     trustedDetectionConfigView = trustedWailsTable.DetectionConfig
 end)

@@ -121,6 +121,10 @@ local WailsSessionSecurityPrivate = {
     resourceBootId = nil,
     detectionConfigRevision = 1,
     gameplayProofRevision = 1,
+    -- Mirror of the DEV local declared much further down. pushDetectionConfig is defined above
+    -- that declaration and cannot see it, and the value has to travel with the policy revision it
+    -- was committed in. applyRuntimeAdminSettings is the only writer of both.
+    devMode = false,
     detectionConfigHistory = {},
     detectionConfigHistoryTtlMs = 120000,
     legacyDetectionPolicy = {},
@@ -944,7 +948,11 @@ function WailsSessionSecurityPrivate.pushDetectionConfig(target)
         sessionTokens[target],
         WailsSessionSecurityPrivate.detectionConfigRevision,
         detectionConfig,
-        WailsSessionSecurityPrivate.legacyDetectionPolicy
+        WailsSessionSecurityPrivate.legacyDetectionPolicy,
+        -- Dev mode rides the revision it was committed in. Without it a live Panel toggle moved
+        -- the server value while every connected client kept the one from wails:init, and the
+        -- heartbeat witness read that disagreement as a tampered client local.
+        WailsSessionSecurityPrivate.devMode == true
     )
 end
 function WailsSessionSecurityPrivate.pushGameplayProof(target)
@@ -2436,6 +2444,9 @@ local AUTO_UPDATE = true
 WailsSessionSecurityPrivate.applyRuntimeAdminSettings = function(runtimeSettings)
     if type(runtimeSettings) ~= 'table' then return end
     DEV = runtimeSettings.DevMode == true
+    -- Same value, reachable from the push helpers defined above this declaration. Assigned here so
+    -- the two can never disagree: this is the only place either is written after boot.
+    WailsSessionSecurityPrivate.devMode = DEV
     AUTO_UPDATE = runtimeSettings.AutoUpdate == true
 end
 
@@ -9834,21 +9845,22 @@ AddEventHandler('machmaldieseseinedingoderso', function(plaintext, tag)
     end
 
     -- Dev mode is server-owned: the client receives it in the authenticated wails:init envelope and
-    -- does nothing but mirror it. A mismatch here therefore cannot be drift, a race or a rollout
-    -- skew - DEV is a boot constant that never changes at runtime, and no heartbeat exists before
-    -- init has been applied, since the session token this packet is MAC'd with comes from it. The
-    -- only way the two disagree is that the local was overwritten in the client VM, which is the
-    -- same class of finding as any other tampered private slot.
-    if clientDevMode ~= DEV then
-        reportAndBanPlayer(
+    -- in every wails:detection-config:update, and does nothing but mirror it. It is NOT a boot
+    -- constant - it is an admin-only RuntimeLicenseSettings entry, so staff flipping it in the
+    -- Panel changes it underneath already-connected players. Compare it only against a client that
+    -- reports the current policy revision, exactly like the config fingerprint and the evidence /
+    -- native-watch witnesses beside it: a lagging client is sent the new value and isolated by the
+    -- policy-lag block further down, and converges on its next heartbeat. Enforcing this
+    -- unconditionally against a durable ban made one Panel toggle ban every player who happened to
+    -- be online, which is why a disagreement here reconnects rather than banning - a valid MAC
+    -- proves the packet belongs to this session, never why the two values differ.
+    if configRevision == WailsSessionSecurityPrivate.detectionConfigRevision
+        and clientDevMode ~= DEV
+    then
+        return WailsSessionSecurityPrivate.disconnectClientSession(
             src,
-            'AntiCheatTamper',
-            ('Tried to overwrite the dev-mode local (server=%s, client=%s)'):format(
-                DEV and 'on' or 'off',
-                clientDevMode and 'on' or 'off'
-            )
+            '[WailsAC]\nClient diagnostics policy mismatched.\nPlease reconnect.'
         )
-        return
     end
 
     local pulseOk, pulseFailure, pulseLabel, securityPulsesReady = validateHeartbeatSecurityPulses(src, acceptedTimer, {
