@@ -2972,23 +2972,45 @@ assert.match(protectedHandlerRegistrationBlock, /__wailsProtectedHandlerLedger/)
 assert.match(protectedHandlerWatchdogBlock, /event-canonical-count/);
 assert.doesNotMatch(protectedHandlerWatchdogBlock, /local protectedCount = privateInternalApis\.protectedHandlerCount/);
 assert.doesNotMatch(protectedHandlerWatchdogBlock, /trustedDebugReferenceBaseline\.protectedHandler(?:Canonical|Count)|record\.active/);
-// The record audit is sliced across the four sub-ticks the slot sweep already uses, so it walks a
-// range rather than the whole ledger each tick. Coverage is unchanged - one complete pass per
-// NATIVE_SLOT_GUARD_INTERVAL_MS - which is what the accumulator and completion gate below enforce.
-assert.match(protectedHandlerWatchdogBlock, /for recordIndex = auditCursor \+ 1, auditSliceEnd do/);
+// The record pass and the cross-check no longer share a sub-tick. The pass runs on phases 0-1, the
+// cross-check on phases 2-3 against the set phase 1 froze, so no single sub-tick carries a record
+// slice AND the whole cross-check - that combination was the 6-14ms outlier in a profile of the
+// shipping build. The period and the detection latency are unchanged: the pass still completes and
+// is still cross-checked inside one NATIVE_SLOT_GUARD_INTERVAL_MS.
+assert.match(
+  client,
+  /local auditPhase = fullPeriod and \(SWEEP_PHASES - 1\) or \(sweepPhase - 1\)/,
+);
+assert.match(protectedHandlerWatchdogBlock, /if auditPhase <= 1 and auditExpected ~= nil then/);
+assert.match(protectedHandlerWatchdogBlock, /for recordIndex = recordFirst, recordLast do/);
 // A pass must restart, never resume, when the ledger changes size: mixing two generations into one
 // accumulator would let the cross-check delete a live handler.
 assert.match(
   protectedHandlerWatchdogBlock,
-  /if auditExpected == nil or auditCount ~= protectedCount then\s*\n\s*auditExpected = \{\}\s*\n\s*auditCursor = 0\s*\n\s*auditCount = protectedCount/,
+  /if auditPhase == 0 then\s*\n\s*auditExpected = \{\}\s*\n\s*auditCount = protectedCount\s*\n\s*elseif auditExpected ~= nil and auditCount ~= protectedCount then\s*\n\s*auditExpected = nil/,
 );
-// The cross-check deletes anything the records do not account for, so it must see a complete pass.
+// The cross-check deletes anything the records do not account for, so it may only ever see a set
+// that is both COMPLETE and still current. Both are re-checked on every half, not once at freeze.
 assert.match(
   protectedHandlerWatchdogBlock,
-  /local auditPassComplete = auditCursor >= protectedCount[\s\S]*local crossCheckRecords = auditPassComplete and expectedByEvent or auditEmptySet[\s\S]*local crossCheckMirror = auditPassComplete and protectedMirror or auditEmptySet/,
+  /local crossCheckUsable = auditPhase >= 2\s*\n\s*and auditPending ~= nil\s*\n\s*and auditPendingCount == protectedCount/,
 );
-assert.match(protectedHandlerWatchdogBlock, /for eventName, expected in Trusted\.next, crossCheckRecords do/);
-assert.match(protectedHandlerWatchdogBlock, /for eventName in Trusted\.next, crossCheckMirror do/);
+assert.match(
+  protectedHandlerWatchdogBlock,
+  /if auditPhase == 1 and auditExpected ~= nil and auditCount == protectedCount then\s*\n\s*auditPending = auditExpected/,
+);
+// Frozen by key snapshot, for the same reason as the integrity walks: the mirror half deletes
+// entries from the very table it walks.
+assert.match(protectedHandlerWatchdogBlock, /for eventName in Trusted\.next, auditPending do/);
+assert.match(protectedHandlerWatchdogBlock, /for eventName in Trusted\.next, protectedMirror do/);
+assert.match(protectedHandlerWatchdogBlock, /for keyIndex = crossCheckFirst, crossCheckLast do/);
+assert.match(protectedHandlerWatchdogBlock, /for keyIndex = mirrorFirst, mirrorLast do/);
+// An unusable ledger root abandons the frozen set too - it was built from a root that is no longer
+// trustworthy, and the cross-check deletes on the strength of that set.
+assert.match(
+  protectedHandlerWatchdogBlock,
+  /auditExpected = nil\s*\n(?:\s*--[^\n]*\n)*\s*auditPending = nil\s*\n\s*reportTamper\('wails-private-state-leak', 'event-canonical-root'\)/,
+);
 assert.match(protectedHandlerWatchdogBlock, /expectedByEvent\[record\.eventName\]/);
 assert.match(protectedHandlerWatchdogBlock, /Trusted\.rawset\(schedulerHandlers, eventName, expected\.entry\)/);
 assert.match(protectedHandlerWatchdogBlock, /Trusted\.rawset\(expected\.handlers, handlerKey, record\.callback\)/);
@@ -13162,14 +13184,25 @@ const handlerSealVector = `
   -- chunk's own fallback at the top of client.lua does. The vector needs it because the registered
   -- callback wrapper is wrapped in it to survive virtualization (AGENTS.md trap 3).
   local function LPH_NO_VIRTUALIZE(...) return ... end local function LPH_JIT_MAX(fn) return fn end
-  -- Sub-tick state the record audit carries between passes in the real worker. SWEEP_PHASES is 1
-  -- here on purpose: the vector drives the watchdog block directly rather than through the worker
-  -- loop, so a single invocation has to complete a whole pass for the cross-check to run at all.
-  local SWEEP_PHASES = 1
-  local auditCursor = 0
+  -- Sub-tick state the record audit carries between passes in the real worker. The vector drives
+  -- the watchdog block directly rather than through the worker loop, and since the record pass now
+  -- runs on phases 0-1 and the cross-check on phases 2-3, a single invocation can no longer do
+  -- both - so every point that used to inline the block once now runs a whole period through it.
+  local SWEEP_PHASES = 4
+  local sweepPhase, fullPeriod, auditPhase = 0, false, 0
+  local function advancePhase()
+    sweepPhase = sweepPhase + 1
+    fullPeriod = sweepPhase >= SWEEP_PHASES
+    if fullPeriod then sweepPhase = 0 end
+    auditPhase = fullPeriod and (SWEEP_PHASES - 1) or (sweepPhase - 1)
+  end
   local auditCount = 0
   local auditExpected = nil
   local auditEmptySet = {}
+  local auditPending = nil
+  local auditPendingCount = 0
+  local auditRecordKeys, auditRecordKeyCount = {}, 0
+  local auditMirrorKeys, auditMirrorKeyCount = {}, 0
   local eventHandlers = {}
   local eventKey = 10
   local function addEventHandler(eventName, callback)
@@ -13339,7 +13372,9 @@ const handlerSealVector = `
   assert(ledgerCountPoisoned == true)
   setmetatable(privateInternalApis, { __index = function() return nil end })
 
+  for _ = 1, SWEEP_PHASES do advancePhase()
   ${protectedHandlerWatchdogBlock}
+  end
 
   assert(eventHandlers['wails:net'].handlers[netRegistration.key] == expectedNet)
   assert(eventHandlers['wails:local'].handlers[localRegistrationA.key] == expectedLocalA)
@@ -13360,7 +13395,9 @@ const handlerSealVector = `
   local genuineProtectedHandlerLedger = protectedHandlerLedger
   protectedHandlerLedger = function() return 0, true end
   local findingsBeforeLedgerAuthorityRepair = #findings
+  for _ = 1, SWEEP_PHASES do advancePhase()
   ${protectedHandlerWatchdogBlock}
+  end
   assert(protectedHandlerLedger == genuineProtectedHandlerLedger)
   assert(#findings > findingsBeforeLedgerAuthorityRepair)
 
@@ -13394,7 +13431,9 @@ const handlerSealVector = `
   end
   assert(poisonedCallbackCells == 2)
   local findingsBeforeLedgerCallbackRepair = #findings
+  for _ = 1, SWEEP_PHASES do advancePhase()
   ${protectedHandlerWatchdogBlock}
+  end
   expectedLocalB()
   assert(callbackRuns == 6)
   assert(#findings > findingsBeforeLedgerCallbackRepair)
@@ -13408,7 +13447,9 @@ const handlerSealVector = `
   recordView.registration = netRegistration
   eventHandlers['wails:local'].handlers[localRegistrationA.key] = forgedCallback
   Trusted.protectedNetEventHandlers['wails:local'][localRegistrationA.key] = forgedCallback
+  for _ = 1, SWEEP_PHASES do advancePhase()
   ${protectedHandlerWatchdogBlock}
+  end
   assert(eventHandlers['wails:local'].handlers[localRegistrationA.key] == expectedLocalA)
   assert(Trusted.protectedNetEventHandlers['wails:local'][localRegistrationA.key] == expectedLocalA)
 
@@ -13417,13 +13458,17 @@ const handlerSealVector = `
   -- the still-active callback.
   Trusted.protectedNetEventHandlers['wails:local'][localRegistrationA.key] = { active = false }
   eventHandlers['wails:local'].handlers[localRegistrationA.key] = nil
+  for _ = 1, SWEEP_PHASES do advancePhase()
   ${protectedHandlerWatchdogBlock}
+  end
   assert(eventHandlers['wails:local'].handlers[localRegistrationA.key] == expectedLocalA)
   assert(Trusted.protectedNetEventHandlers['wails:local'][localRegistrationA.key] == expectedLocalA)
 
   assert(privateInternalApis.RetireProtectedEventHandler(netRegistration) == true)
   removeEventHandler(netRegistration)
+  for _ = 1, SWEEP_PHASES do advancePhase()
   ${protectedHandlerWatchdogBlock}
+  end
   assert(eventHandlers['wails:net'].handlers[netRegistration.key] == nil)
   assert(Trusted.protectedNetEventHandlers['wails:net'] == nil)
 
@@ -13444,7 +13489,9 @@ const handlerSealVector = `
   eventHandlers['wails:local'].handlers[localRegistrationA.key] = nil
   Trusted.protectedNetEventHandlers['wails:local'][localRegistrationA.key] = nil
   local findingsBeforeRetirementRepair = #findings
+  for _ = 1, SWEEP_PHASES do advancePhase()
   ${protectedHandlerWatchdogBlock}
+  end
   assert(eventHandlers['wails:local'].handlers[localRegistrationA.key] == expectedLocalA)
   assert(Trusted.protectedNetEventHandlers['wails:local'][localRegistrationA.key] == expectedLocalA)
   assert(#findings > findingsBeforeRetirementRepair)
@@ -13464,7 +13511,9 @@ const handlerSealVector = `
   local compactedCount, compactedIntact = protectedHandlerLedger('count')
   assert(compactedIntact == true and compactedCount < 100)
   assert(privateInternalApis.protectedHandlerCount == compactedCount)
+  for _ = 1, SWEEP_PHASES do advancePhase()
   ${protectedHandlerWatchdogBlock}
+  end
   assert(eventHandlers['wails:local'].handlers[localRegistrationA.key] == expectedLocalA)
   return true
 `;
@@ -13878,53 +13927,104 @@ const auditVm = lauxlib.luaL_newstate();
 lualib.luaL_openlibs(auditVm);
 const auditVector = `
   local SWEEP_PHASES = 4
-  -- Returns: number of completed passes, how many of those saw an incomplete accumulator, how many
-  -- covered some record more or less than exactly once, and the longest run of ticks without a
-  -- completed pass. The property is per completed pass, not global: a pass that restarts because
-  -- the ledger resized is supposed to discard what it had.
+  -- Models the sub-tick schedule the watchdog actually runs: the record pass on phases 0-1, the
+  -- cross-check on phases 2-3 against the set phase 1 froze. Nothing here is about speed - it is
+  -- about the two things the split could break.
+  --
+  --   Coverage: every record still audited exactly once per completed pass, and a pass still fits
+  --   inside one period, or this is slower rather than merely spread.
+  --
+  --   Safety: the cross-check deletes scheduler and mirror handlers that no record accounts for,
+  --   so it must never see a set that is incomplete OR stale. A ledger resize between the freeze
+  --   and either cross-check half has to skip the cross-check rather than run on what it has.
+  --
+  -- Returns: completed passes, cross-checks that ran on an incomplete set, cross-checks that ran
+  -- on a stale set, records covered other than exactly once, cross-check keys covered other than
+  -- exactly once, and the longest run of ticks without a completed pass.
   local function runPeriod(recordCount, resizeAt, ticks)
-    local auditCursor, auditCount, auditExpected = 0, 0, nil
-    local seen = {}
-    local passes, partialCrossChecks, badCoverage, sinceComplete, worstGap = 0, 0, 0, 0, 0
+    local auditCount, auditExpected = 0, nil
+    local auditPending, auditPendingCount = nil, 0
+    local frozenKeyCount = 0
+    local seen, crossSeen = {}, {}
+    local passes, incompleteCross, staleCross, badCoverage, badCross, sinceComplete, worstGap =
+      0, 0, 0, 0, 0, 0, 0
     local liveCount = recordCount
+    local sweepPhase, fullPeriod = 0, false
+
     for tick = 1, ticks do
       if resizeAt and tick == resizeAt then liveCount = liveCount + 3 end
       local protectedCount = liveCount
-      if auditExpected == nil or auditCount ~= protectedCount then
+      sweepPhase = sweepPhase + 1
+      fullPeriod = sweepPhase >= SWEEP_PHASES
+      if fullPeriod then sweepPhase = 0 end
+      local auditPhase = fullPeriod and (SWEEP_PHASES - 1) or (sweepPhase - 1)
+      sinceComplete = sinceComplete + 1
+
+      if auditPhase == 0 then
         auditExpected = {}
-        auditCursor = 0
         auditCount = protectedCount
         seen = {}
+      elseif auditExpected ~= nil and auditCount ~= protectedCount then
+        auditExpected = nil
       end
-      local auditSliceEnd = auditCursor + math.floor(protectedCount / SWEEP_PHASES) + 1
-      if auditSliceEnd > protectedCount then auditSliceEnd = protectedCount end
-      for recordIndex = auditCursor + 1, auditSliceEnd do
-        seen[recordIndex] = (seen[recordIndex] or 0) + 1
-        auditExpected[recordIndex] = true
+
+      if auditPhase <= 1 and auditExpected ~= nil then
+        local first = math.floor(protectedCount * auditPhase / 2) + 1
+        local last = math.floor(protectedCount * (auditPhase + 1) / 2)
+        for index = first, last do
+          seen[index] = (seen[index] or 0) + 1
+          auditExpected[index] = true
+        end
       end
-      auditCursor = auditSliceEnd
-      sinceComplete = sinceComplete + 1
-      if auditCursor >= protectedCount then
+
+      if auditPhase == 1 and auditExpected ~= nil and auditCount == protectedCount then
+        -- Freeze. Everything the cross-check will act on is fixed right here.
+        auditPending = auditExpected
+        auditPendingCount = auditCount
+        frozenKeyCount = 0
+        for _ in pairs(auditPending) do frozenKeyCount = frozenKeyCount + 1 end
+        crossSeen = {}
         passes = passes + 1
-        local filled = 0
-        for _ in pairs(auditExpected) do filled = filled + 1 end
-        if filled ~= protectedCount then partialCrossChecks = partialCrossChecks + 1 end
+        if frozenKeyCount ~= protectedCount then incompleteCross = incompleteCross + 1 end
         for index = 1, protectedCount do
           if seen[index] ~= 1 then badCoverage = badCoverage + 1 end
         end
         if sinceComplete > worstGap then worstGap = sinceComplete end
         sinceComplete = 0
-        seen = {}
-        auditExpected = nil
       end
+      if auditPhase == 1 then auditExpected = nil end
+
+      -- What the cross-check would do with no staleness guard at all, next to what it does
+      -- with one. The difference is the number of times the guard stopped a half from
+      -- deleting against a set the ledger has moved out from under.
+      local wouldRun = auditPhase >= 2 and auditPending ~= nil
+      local crossCheckUsable = wouldRun and auditPendingCount == protectedCount
+      if wouldRun and not crossCheckUsable then staleCross = staleCross + 1 end
+      if crossCheckUsable then
+        local half = auditPhase - 2
+        local first = math.floor(frozenKeyCount * half / 2) + 1
+        local last = math.floor(frozenKeyCount * (half + 1) / 2)
+        for index = first, last do crossSeen[index] = (crossSeen[index] or 0) + 1 end
+        if auditPhase == 3 then
+          for index = 1, frozenKeyCount do
+            if crossSeen[index] ~= 1 then badCross = badCross + 1 end
+          end
+        end
+      end
+      if auditPhase == 3 then auditPending = nil end
     end
-    return passes, partialCrossChecks, badCoverage, worstGap
+    return passes, incompleteCross, staleCross, badCoverage, badCross, worstGap
   end
 
   for _, size in ipairs({ 0, 1, 3, 4, 5, 27, 92, 271, 512 }) do
-    local passes, partial, bad, gap = runPeriod(size, nil, SWEEP_PHASES * 3)
-    if partial ~= 0 then return false, 'cross-check on a partial set at size ' .. size end
+    local passes, incomplete, stale, bad, badCross, gap = runPeriod(size, nil, SWEEP_PHASES * 3)
+    if incomplete ~= 0 then return false, 'cross-check on a partial set at size ' .. size end
+    -- Nothing resizes here, so the guard must never be reached.
+    if stale ~= 0 then return false, 'guard fired without a resize at size ' .. size end
     if bad ~= 0 then return false, bad .. ' records not audited exactly once at size ' .. size end
+    if badCross ~= 0 then
+      return false, badCross .. ' cross-check keys not visited exactly once at size ' .. size
+    end
     if passes < 3 then return false, 'only ' .. passes .. ' passes completed at size ' .. size end
     -- A full pass must still fit inside one period, otherwise this is slower, not merely spread.
     if gap > SWEEP_PHASES then
@@ -13932,12 +14032,25 @@ const auditVector = `
     end
   end
 
-  -- A ledger that changes size mid-pass must restart rather than mix two generations.
-  for _, at in ipairs({ 2, 3, 5, 7 }) do
-    local passes, partial, bad = runPeriod(27, at, SWEEP_PHASES * 4)
-    if partial ~= 0 then return false, 'cross-check on a partial set after resize at tick ' .. at end
+  -- A ledger that changes size must restart the pass rather than mix two generations, and must
+  -- never let a cross-check half run against the set frozen before the change.
+  local guardFirings = 0
+  for _, at in ipairs({ 1, 2, 3, 4, 5, 6, 7, 8 }) do
+    local passes, incomplete, stale, bad, badCross = runPeriod(27, at, SWEEP_PHASES * 4)
+    if incomplete ~= 0 then return false, 'partial cross-check after resize at tick ' .. at end
+    -- The opposite direction: a resize that lands between the freeze and a cross-check half
+    -- MUST reach the guard. If it never did, this whole scenario is unreachable and the
+    -- assertions above are vacuous.
+    guardFirings = guardFirings + stale
     if bad ~= 0 then return false, bad .. ' records not audited exactly once after resize at ' .. at end
+    if badCross ~= 0 then return false, badCross .. ' cross-check keys off after resize at ' .. at end
     if passes < 2 then return false, 'resize at ' .. at .. ' left only ' .. passes .. ' passes' end
+  end
+  -- The other direction, and the one that makes every assertion above non-vacuous: a resize
+  -- landing between the freeze and a cross-check half MUST reach the guard. If it never does,
+  -- the stale-set scenario is unreachable and nothing here tested it.
+  if guardFirings == 0 then
+    return false, 'the staleness guard never fired, so nothing above tested it'
   end
   return true, 'ok'
 `;

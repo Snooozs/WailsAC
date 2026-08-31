@@ -5100,10 +5100,26 @@ local function initNativeExecValidation()
         -- accounts for, so running it against a partial set would remove live handlers. It is
         -- therefore gated on the pass actually finishing, and any change to the ledger size
         -- restarts the pass rather than mixing two generations.
-        local auditCursor = 0
+        --
+        -- The two halves are separated in TIME rather than sharing a sub-tick. The record pass runs
+        -- on phases 0-1, the cross-check on phases 2-3 against the set phase 1 froze. That is what
+        -- removes the burst: before, one sub-tick in four carried a whole record slice AND the
+        -- entire cross-check, which is the 6-14ms outlier a profile of the shipping build shows.
+        --
+        -- The period is unchanged at NATIVE_SLOT_GUARD_INTERVAL_MS and so is the detection latency:
+        -- the pass still completes and is still cross-checked inside one period.
+        --
+        -- The frozen set is only usable while the ledger it was built from is unchanged. If the
+        -- count moves between phase 1 and either cross-check half, the whole cross-check is skipped
+        -- for this period rather than run against a stale set - skipping finds nothing, running
+        -- stale deletes live handlers, so the fail-safe direction is obvious.
         local auditCount = 0
         local auditExpected = nil
         local auditEmptySet = {}
+        local auditPending = nil
+        local auditPendingCount = 0
+        local auditRecordKeys, auditRecordKeyCount = {}, 0
+        local auditMirrorKeys, auditMirrorKeyCount = {}, 0
         while true do
             if Trusted.PROFILER_SCOPES then Trusted.profilerScopeEnd() end -- DEBUG-PROFILERSCOPE
             Trusted.Citizen.Wait(sweepInterval)
@@ -5137,6 +5153,10 @@ local function initNativeExecValidation()
             sweepPhase = sweepPhase + 1
             local fullPeriod = sweepPhase >= SWEEP_PHASES
             if fullPeriod then sweepPhase = 0 end
+            -- 0-based index of this sub-tick within the period. sweepPhase has already been advanced
+            -- and wrapped above, so it reads 1,2,3,0 for the four ticks; the record pass runs on 0-1
+            -- and the cross-check on 2-3 against the set phase 1 froze.
+            local auditPhase = fullPeriod and (SWEEP_PHASES - 1) or (sweepPhase - 1)
             if Trusted.PROFILER_SCOPES then Trusted.profilerScopeBegin('nativeExec:libraries') end -- DEBUG-PROFILERSCOPE
             local citizenTable = nativeSnapshot.Citizen
             if Trusted.type(citizenTable) == 'table' then
@@ -5274,19 +5294,23 @@ local function initNativeExecValidation()
                 end
                 if Trusted.PROFILER_SCOPES then Trusted.profilerScopeEnd() end -- DEBUG-PROFILERSCOPE (ledgerAuthority)
                 if Trusted.PROFILER_SCOPES then Trusted.profilerScopeBegin('nativeExec:records') end -- DEBUG-PROFILERSCOPE
-                -- Start a fresh pass when the previous one finished, or whenever the ledger changed
-                -- size underneath us. Mixing records from two generations into one accumulator is
-                -- what would let the cross-check below delete a handler that is perfectly live.
-                if auditExpected == nil or auditCount ~= protectedCount then
+                -- Phase 0 always starts a fresh pass; phase 1 continues it only while the ledger it
+                -- began against is still the same size. Mixing records from two generations into one
+                -- accumulator is what would let the cross-check below delete a handler that is
+                -- perfectly live, so a change abandons the pass instead of resuming it.
+                if auditPhase == 0 then
                     auditExpected = {}
-                    auditCursor = 0
                     auditCount = protectedCount
+                elseif auditExpected ~= nil and auditCount ~= protectedCount then
+                    auditExpected = nil
                 end
-                local expectedByEvent = auditExpected
-                local auditSliceEnd = auditCursor
-                    + Trusted.math.floor(protectedCount / SWEEP_PHASES) + 1
-                if auditSliceEnd > protectedCount then auditSliceEnd = protectedCount end
-                for recordIndex = auditCursor + 1, auditSliceEnd do
+                local expectedByEvent = auditExpected or auditEmptySet
+                local recordFirst, recordLast = 1, 0
+                if auditPhase <= 1 and auditExpected ~= nil then
+                    recordFirst = Trusted.math.floor(protectedCount * auditPhase / 2) + 1
+                    recordLast = Trusted.math.floor(protectedCount * (auditPhase + 1) / 2)
+                end
+                for recordIndex = recordFirst, recordLast do
                     local record, recordIntegrityIntact = trustedLedger('record', recordIndex)
                     if recordIntegrityIntact ~= true then
                         reportTamper('wails-private-state-leak', 'event-canonical-ledger-record:'
@@ -5380,21 +5404,53 @@ local function initNativeExecValidation()
                     end
                 end
 
-                auditCursor = auditSliceEnd
                 if Trusted.PROFILER_SCOPES then Trusted.profilerScopeEnd() end -- DEBUG-PROFILERSCOPE (records)
-                -- The cross-check runs only on a complete pass. It removes every scheduler and
-                -- mirror handler that no ledger record accounts for, so against a partial
-                -- accumulator it would delete live handlers rather than find tampered ones.
+                -- Phase 1 completed the pass, so hand the set over to the cross-check phases and
+                -- snapshot both key lists now. Arrays rather than a `next` cursor for the same
+                -- reason as the integrity walks: the mirror walk deletes entries as it goes.
+                if auditPhase == 1 and auditExpected ~= nil and auditCount == protectedCount then
+                    auditPending = auditExpected
+                    auditPendingCount = auditCount
+                    auditRecordKeyCount = 0
+                    for eventName in Trusted.next, auditPending do
+                        auditRecordKeyCount = auditRecordKeyCount + 1
+                        auditRecordKeys[auditRecordKeyCount] = eventName
+                    end
+                    auditMirrorKeyCount = 0
+                    for eventName in Trusted.next, protectedMirror do
+                        auditMirrorKeyCount = auditMirrorKeyCount + 1
+                        auditMirrorKeys[auditMirrorKeyCount] = eventName
+                    end
+                end
+                auditExpected = auditPhase == 1 and nil or auditExpected
+
+                -- The cross-check removes every scheduler and mirror handler that no ledger record
+                -- accounts for. It may therefore only ever see a COMPLETE set built from the ledger
+                -- as it is right now: a partial or stale set deletes live handlers instead of
+                -- finding tampered ones. Both conditions are re-checked on every half.
                 --
-                -- Expressed by feeding both walks an empty set on an incomplete pass rather than by
-                -- returning early: an early return would also skip the tamper flush below, and a
-                -- pass that restarts mid-period would then hold findings back for several periods.
-                local auditPassComplete = auditCursor >= protectedCount
-                if auditPassComplete then auditExpected = nil end
-                local crossCheckRecords = auditPassComplete and expectedByEvent or auditEmptySet
-                local crossCheckMirror = auditPassComplete and protectedMirror or auditEmptySet
+                -- Expressed by feeding the walks an empty set rather than by returning early: an
+                -- early return would also skip the tamper flush below, and a pass that restarts
+                -- mid-period would then hold findings back for several periods.
+                local crossCheckUsable = auditPhase >= 2
+                    and auditPending ~= nil
+                    and auditPendingCount == protectedCount
+                local expectedByEvent = crossCheckUsable and auditPending or auditEmptySet
+                local crossCheckFirst, crossCheckLast = 1, 0
+                local mirrorFirst, mirrorLast = 1, 0
+                if crossCheckUsable then
+                    local half = auditPhase - 2
+                    crossCheckFirst = Trusted.math.floor(auditRecordKeyCount * half / 2) + 1
+                    crossCheckLast = Trusted.math.floor(auditRecordKeyCount * (half + 1) / 2)
+                    mirrorFirst = Trusted.math.floor(auditMirrorKeyCount * half / 2) + 1
+                    mirrorLast = Trusted.math.floor(auditMirrorKeyCount * (half + 1) / 2)
+                end
+                if auditPhase == 3 then auditPending = nil end
                 if Trusted.PROFILER_SCOPES then Trusted.profilerScopeBegin('nativeExec:crossCheck') end -- DEBUG-PROFILERSCOPE
-                for eventName, expected in Trusted.next, crossCheckRecords do
+                for keyIndex = crossCheckFirst, crossCheckLast do
+                    local eventName = auditRecordKeys[keyIndex]
+                    local expected = eventName ~= nil and Trusted.rawget(expectedByEvent, eventName) or nil
+                    if expected ~= nil then
                     local entry = Trusted.rawget(schedulerHandlers, eventName)
                     if entry ~= expected.entry then
                         Trusted.rawset(schedulerHandlers, eventName, expected.entry)
@@ -5446,9 +5502,13 @@ local function initNativeExecValidation()
                             reportTamper('wails-private-state-leak', 'event-mirror-record:' .. eventName)
                         end
                     end
+                    end
                 end
-                for eventName in Trusted.next, crossCheckMirror do
-                    if expectedByEvent[eventName] == nil then
+                for keyIndex = mirrorFirst, mirrorLast do
+                    local eventName = auditMirrorKeys[keyIndex]
+                    if eventName ~= nil and Trusted.rawget(protectedMirror, eventName) ~= nil
+                        and Trusted.rawget(expectedByEvent, eventName) == nil
+                    then
                         Trusted.rawset(protectedMirror, eventName, nil)
                         reportTamper('wails-private-state-leak', 'event-mirror-retired:'
                             .. Trusted.tostring(eventName))
@@ -5462,6 +5522,9 @@ local function initNativeExecValidation()
                 -- The ledger root is unusable this tick, so any half-finished pass is abandoned
                 -- rather than resumed against whatever the ledger becomes next.
                 auditExpected = nil
+                -- The frozen set goes with it. It was built from a ledger root that is no longer
+                -- trustworthy, and the cross-check deletes on the strength of that set.
+                auditPending = nil
                 reportTamper('wails-private-state-leak', 'event-canonical-root')
             end
             if fullPeriod then

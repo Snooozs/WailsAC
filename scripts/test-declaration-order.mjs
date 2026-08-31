@@ -72,7 +72,7 @@ const symbols = [
   "integritySlice", "integrityEmptySet", "INTEGRITY_PHASES", "integrityInterval", "integrityPhase",
   "sweepRawget", "sweepRawset", "sweepNext",
   // Native-exec record audit slicing
-  "auditCursor", "auditCount", "auditExpected", "auditEmptySet",
+  "auditCount", "auditExpected", "auditPending", "auditPendingCount", "auditRecordKeys", "auditMirrorKeys", "auditEmptySet",
   // Hoisted references in hot loops
   "fingerprintStringByte", "ruleContext",
   "hasPedGotWeaponFn", "getAmmoInClipFn", "componentHudStatsFn", "componentDamageEnabled",
