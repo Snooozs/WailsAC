@@ -575,9 +575,49 @@ assert.doesNotMatch(gameplayBypassHelper, /ownerId|Member|isAdmin|state\[/);
 assert.doesNotMatch(antiTamperReportBlock, /hasGameplayBypass/);
 assert.equal(
   (server.match(/hasGameplayBypass\(/g) ?? []).length,
-  6,
-  "ACE checks must stay confined to the helper, moderation notifier, admission policy, two report lanes and legacy gameplay suite",
+  7,
+  "ACE checks must stay confined to the helper, moderation notifier, admission policy, two report "
+    + "lanes, the legacy gameplay suite and the read-only console diagnostic",
 );
+const bypassDiagnostic = blockBetween(
+  server,
+  "WailsSessionSecurityPrivate.printBypassDiagnostic = function()",
+  "WailsSessionSecurityPrivate.printCommandHelp = function()",
+);
+// It reports what hasGameplayBypass sees, through the same helper - a diagnostic that asked the
+// native directly could disagree with enforcement and send someone chasing the wrong thing.
+assert.match(bypassDiagnostic, /WailsSessionSecurityPrivate\.hasGameplayBypass\(src\)/);
+assert.doesNotMatch(
+  bypassDiagnostic,
+  /isPlayerAceAllowed/,
+  "the diagnostic must go through the same helper enforcement uses, not its own ACE call",
+);
+// Read-only: it may not ban, kick, isolate or grant.
+assert.doesNotMatch(
+  bypassDiagnostic,
+  /reportAndBanPlayer|DropPlayer|grantPlayerAction|SetPlayerRoutingBucket/,
+  "the bypass diagnostic must stay read-only",
+);
+// Identifiers go to the FXServer console only. writeCommandOutput publishes to the Panel live
+// console, and the copy-pasteable identifier lines have no business there.
+{
+  const publish = bypassDiagnostic.indexOf("writeCommandOutput");
+  const identifiers = bypassDiagnostic.indexOf("GetPlayerIdentifiers");
+  assert.ok(identifiers >= 0, "the diagnostic must print the identifiers an ACE would pin");
+  assert.ok(publish < 0 || identifiers < publish, "identifiers must not reach writeCommandOutput");
+  assert.doesNotMatch(
+    bypassDiagnostic,
+    /writeCommandOutput\(\{[\s\S]*GetPlayerIdentifiers/,
+    "identifiers must not be published to the Panel console",
+  );
+  assert.match(
+    bypassDiagnostic,
+    /not value:match\('\^ip:'\)/,
+    "the diagnostic must not print IP identifiers",
+  );
+}
+// Console-only, like every other wails subcommand.
+assert.match(server, /RegisterCommand\('wails', function\(source, args\)\s*\n\s*if source ~= 0 then return end/);
 const sharedBanPipeline = blockBetween(
   server,
   "local function reportAndBanPlayer",

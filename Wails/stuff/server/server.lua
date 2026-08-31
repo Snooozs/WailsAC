@@ -11663,6 +11663,65 @@ WailsSessionSecurityPrivate.writeCommandOutput = function(lines, severity)
     return true
 end
 
+-- `wails bypass` answers the one question the ACE cannot answer for you: does FXServer actually
+-- resolve Wails.Bypass for the player sitting in front of you right now.
+--
+-- It exists because every enforcement path already consults the ACE correctly, so when a holder is
+-- still banned the fault is in what the server resolves, not in what Wails checks - and there was
+-- no way to see that from the outside. This prints exactly what hasGameplayBypass sees, through the
+-- same captured native, so a "yes" here means the bypass is live and a "no" is the actual bug.
+--
+-- The per-player identifier lines go to the FXServer console only, never through
+-- writeCommandOutput: that publishes to the Panel live console, and the whole point of the output
+-- is a copy-pasteable identifier. The command is already console-only (`source ~= 0` returns
+-- above), so the operator is the only reader.
+WailsSessionSecurityPrivate.printBypassDiagnostic = function()
+    local players = GetPlayers()
+    local holders, missing = 0, 0
+    print('[Wails] Wails.Bypass diagnostic - this is the exact check every enforcement path makes.')
+    for _, playerId in ipairs(players) do
+        local src = tonumber(playerId)
+        if src then
+            local allowed = WailsSessionSecurityPrivate.hasGameplayBypass(src)
+            if allowed then holders = holders + 1 else missing = missing + 1 end
+            print(('[Wails]   [%s] %s - bypass: %s'):format(
+                tostring(src),
+                tostring(GetPlayerName(src) or 'unknown'),
+                allowed and 'YES' or 'no'
+            ))
+            if not allowed then
+                -- The grant is per identifier, so print the identifiers this player actually
+                -- presents. A mismatch between one of these and the server.cfg line is by far the
+                -- most common reason a bypass silently does nothing.
+                local identifiers = GetPlayerIdentifiers(src)
+                for index = 1, #identifiers do
+                    local value = identifiers[index]
+                    -- Never print the IP: it is an identifier FiveM returns, but it is not one
+                    -- anybody should be pinning an ACE to, and it does not belong in a log.
+                    if type(value) == 'string' and not value:match('^ip:') then
+                        print(('[Wails]       add_ace identifier.%s Wails.Bypass allow'):format(value))
+                    end
+                end
+            end
+        end
+    end
+    if #players == 0 then
+        print('[Wails]   no players connected - reconnect and run this again.')
+    end
+    -- Broad grants are a finding of their own: they make the bypass look like it works while
+    -- exempting everybody.
+    for _, principal in ipairs({ 'builtin.everyone', 'group.admin' }) do
+        if trustedIsPrincipalAceAllowed(principal, 'Wails.Bypass') then
+            print(('[Wails]   WARNING: %s holds Wails.Bypass - every member of it is exempt.')
+                :format(principal))
+        end
+    end
+    return WailsSessionSecurityPrivate.writeCommandOutput({
+        ('Wails.Bypass: %d of %d connected player(s) exempt.'):format(holders, #players),
+        'Per-player identifiers were printed to the FXServer console.',
+    })
+end
+
 WailsSessionSecurityPrivate.printCommandHelp = function()
     return WailsSessionSecurityPrivate.writeCommandOutput({
         ('Wails Anticheat v%s'):format(WAILS_VERSION),
@@ -11670,6 +11729,7 @@ WailsSessionSecurityPrivate.printCommandHelp = function()
         'wails version',
         'wails ban <serverId> [reason]',
         'wails unban <banId>',
+        'wails bypass',
         'wails install',
         'wails uninstall',
     })
@@ -11744,6 +11804,10 @@ RegisterCommand('wails', function(source, args)
     end
     if command == 'version' then
         WailsSessionSecurityPrivate.writeCommandOutput(('Wails Anticheat v%s'):format(WAILS_VERSION))
+        return
+    end
+    if command == 'bypass' then
+        WailsSessionSecurityPrivate.printBypassDiagnostic()
         return
     end
     if command == 'ban' then
