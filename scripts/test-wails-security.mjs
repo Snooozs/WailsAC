@@ -148,7 +148,7 @@ assert.doesNotMatch(noCombatDamagesDetection, /\b(?:explosionProof|fireProof|col
 // resolves its native functions and ban callback through local captured references only.
 const privateDetectionBridge = blockBetween(
   client,
-  "local function privatePinnedNative(name)",
+  "local privatePinnedNative = LPH_JIT_MAX(function(name)",
   "local MAX_LATCHED_TAMPER_FINDINGS",
 );
 assert.match(privateDetectionBridge, /local fn = protectedDynamicFunctions\[name\]/);
@@ -165,7 +165,7 @@ const legacyClientDetectionSuite = blockBetween(
 const legacyEnabledAuthorityBlock = blockBetween(
   legacyClientDetectionSuite,
   "local enabled = (function(authorityA, authorityB, authorityC, authorityD, authorityE)",
-  "local function native(name, fallback, ...)",
+  "local native = LPH_JIT_MAX(function(name, fallback, ...)",
 );
 const legacyReportAuthorityBlock = blockBetween(
   legacyClientDetectionSuite,
@@ -8859,6 +8859,31 @@ for (const factory of ["materializeCycle", "materializeProgress"]) {
     factory + " must still be constructed inside the body that uses it",
   );
 }
+
+// The profiler instrumentation ships off, and every call site stays behind the switch. Shipping it
+// on is silent - the scopes cost about ten virtualized operations plus a native transition roughly
+// two hundred times a second and produce nothing unless someone is recording - so it is exactly the
+// kind of thing that gets left enabled after a measuring build.
+assert.match(
+  client,
+  /\nTrusted\.PROFILER_SCOPES = false\n/,
+  "the profiler instrumentation must ship disabled",
+);
+{
+  const ungated = client
+    .split("\n")
+    .map((line, index) => [index + 1, line])
+    .filter(([, line]) => /^\s*Trusted\.profilerScope(Begin|End)\(/.test(line));
+  assert.deepEqual(
+    ungated.map(([lineNumber]) => lineNumber),
+    [],
+    "every profiler scope call must sit behind `if Trusted.PROFILER_SCOPES then`",
+  );
+  assert.ok(
+    client.split("if Trusted.PROFILER_SCOPES then").length - 1 >= 40,
+    "the gated profiler scopes went missing rather than being gated",
+  );
+}
 }
 assert.match(gameplayCycleAuthorityBlock, /gameplay-cycle-owner-reference/);
 assert.match(gameplayCycleAuthorityBlock, /gameplay-progress-reader-reference/);
@@ -13513,7 +13538,7 @@ assert.match(client, /Trusted\.next\(wrappedNativeWrappers, sweepCursor\)/);
 // instead, and the cheap sections now run every sub-tick - four times as often, not less. The cache
 // trim and tamper flush stay per-period so the outbound report cadence is unchanged.
 assert.match(client, /local fullPeriod = sweepPhase >= SWEEP_PHASES\s*\n\s*if fullPeriod then sweepPhase = 0 end/);
-assert.match(client, /if fullPeriod then\s*\n\s*Trusted\.profilerScopeBegin\('nativeExec:caches'\)[\s\S]{0,220}?flushTamperReport\(\)/);
+assert.match(client, /if fullPeriod then\s*\n\s*if Trusted\.PROFILER_SCOPES then Trusted\.profilerScopeBegin\('nativeExec:caches'\)[\s\S]{0,260}?flushTamperReport\(\)/);
 assert.doesNotMatch(client, /if sweepPhase < SWEEP_PHASES then return end/);
 const sweepVm = lauxlib.luaL_newstate();
 lualib.luaL_openlibs(sweepVm);
