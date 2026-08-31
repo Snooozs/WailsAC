@@ -447,8 +447,8 @@ export type LicenseConfiguration = Record<string, boolean>;
 
 export const DETECTION_GROUPS = [
   {
-    title: "Executor / NUI (Legacy)",
-    items: ["E1", "E2", "E3", "E4", "E5", "E6", "AntiDevTools"],
+    title: "NUI (Legacy)",
+    items: ["AntiDevTools"],
   },
   {
     title: "Main",
@@ -554,12 +554,6 @@ export const DETECTION_GROUPS = [
 ] as const;
 
 export const BETA_DETECTION_TYPES = new Set<string>([
-  "E1",
-  "E2",
-  "E3",
-  "E4",
-  "E5",
-  "E6",
   "AntiDevTools",
   "SilentAim",
   "Magneto",
@@ -590,12 +584,6 @@ export const DEFAULT_LICENSE_CONFIGURATION: Readonly<LicenseConfiguration> = Obj
   SilentAim: false,
   Magneto: false,
   "Anti-Invincible V2": false,
-  E1: false,
-  E2: false,
-  E3: false,
-  E4: false,
-  E5: false,
-  E6: false,
   AntiDevTools: false,
   AntiLuaMenu: false,
   AntiFreeCam: false,

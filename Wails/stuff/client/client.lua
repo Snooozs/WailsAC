@@ -1730,7 +1730,6 @@ local securityThreadPulses = {
         vanity = { pulse = 0, committed = 0 },
         legacyLocalGuard = { pulse = 0, committed = 0 },
         executorSampler = { pulse = 0, committed = 0 },
-        executorDetection = { pulse = 0, committed = 0 },
         legacyMain = { pulse = 0, committed = 0 },
         aimBot = { pulse = 0, committed = 0 },
         luaMenu = { pulse = 0, committed = 0 },
@@ -1982,7 +1981,7 @@ local waitForGameplayDetection, commitGameplayDetection = (LPH_JIT_MAX(function(
         end
         local knownWorker = workerName == 'nativeInvariant' or workerName == 'vanity'
             or workerName == 'legacyLocalGuard' or workerName == 'executorSampler'
-            or workerName == 'executorDetection' or workerName == 'legacyMain'
+            or workerName == 'legacyMain'
             or workerName == 'aimBot' or workerName == 'luaMenu'
             or workerName == 'noClipV1V15' or workerName == 'noClipLegacy'
             or workerName == 'antiPlayerCrasher'
@@ -2514,7 +2513,6 @@ local waitForGameplayDetection, commitGameplayDetection = (LPH_JIT_MAX(function(
             captureProgress('vanity')
             captureProgress('legacyLocalGuard')
             captureProgress('executorSampler')
-            captureProgress('executorDetection')
             captureProgress('legacyMain')
             captureProgress('aimBot')
             captureProgress('luaMenu')
@@ -2553,7 +2551,6 @@ local waitForGameplayDetection, commitGameplayDetection = (LPH_JIT_MAX(function(
                 commitProgress('vanity')
                 commitProgress('legacyLocalGuard')
                 commitProgress('executorSampler')
-                commitProgress('executorDetection')
                 commitProgress('legacyMain')
                 commitProgress('aimBot')
                 commitProgress('luaMenu')
@@ -7505,7 +7502,7 @@ do
             -- whether its detection is switched on or off; the per-worker lanes are the bodies.
             'gameplay-cycle',
             'gameplay:nativeInvariant', 'gameplay:vanity', 'gameplay:legacyLocalGuard',
-            'gameplay:executorSampler', 'gameplay:executorDetection', 'gameplay:legacyMain',
+            'gameplay:executorSampler', 'gameplay:legacyMain',
             'gameplay:aimBot', 'gameplay:luaMenu', 'gameplay:noClipV1V15',
             'gameplay:noClipLegacy', 'gameplay:antiPlayerCrasher', 'gameplay:resourceLiveness',
         },
@@ -10486,14 +10483,6 @@ end)
             aimLastWeaponChanged = 0,
             aimLastWeapon = -1569615261,
             lastCamRot = nil,
-            executorFlags = {},
-            executorLastMouseX = 0,
-            executorLastMouseY = 0,
-            executorLastMouseMove = 0,
-            executorLastInsert = 0,
-            executorLastPageUp = 0,
-            executorLastPageDown = 0,
-            executorLastCamCoords = nil,
             lastVehicleHijackEvent = 0,
             vehicleHijackStrikes = 0,
             vehicleHijackStrikeStarted = 0,
@@ -11975,14 +11964,6 @@ end)
         state.aimSnap = 0
         state.silentAim = 0
         state.lastCamRot = nil
-        state.executorFlags = {}
-        state.executorLastMouseX = 0
-        state.executorLastMouseY = 0
-        state.executorLastMouseMove = 0
-        state.executorLastInsert = 0
-        state.executorLastPageUp = 0
-        state.executorLastPageDown = 0
-        state.executorLastCamCoords = nil
         state.lastVehicleHijackEvent = 0
         state.vehicleHijackStrikes = 0
         state.vehicleHijackStrikeStarted = 0
@@ -13489,37 +13470,6 @@ end)
         end
     end, 'executorSampler')
 
-    local function anyLegacyExecutorCheckEnabled()
-        return enabled('E1') or enabled('E2') or enabled('E3')
-            or enabled('E4') or enabled('E5') or enabled('E6')
-    end
-
-    local function resetOtherExecutorFlags(keep)
-        for flag in Trusted.pairs(suite.states.executorFlags) do
-            if flag ~= keep then suite.states.executorFlags[flag] = nil end
-        end
-    end
-
-    local function legacyExecutorFlag(flag)
-        -- Keep the security mapping scalar-only. A mutable lookup table was an unnecessary
-        -- authority surface which could redirect or disable one executor family in place.
-        local toggle = flag == '1' and 'E1'
-            or flag == '2' and 'E2'
-            or flag == 'HX' and 'E3'
-            or flag == '4' and 'E4'
-            or flag == 'EULEN' and 'E5'
-            or flag == '6' and 'E6'
-            or nil
-        if not toggle or not enabled(toggle) then return end
-        resetOtherExecutorFlags(flag)
-        local count = (suite.states.executorFlags[flag] or 0) + 1
-        suite.states.executorFlags[flag] = count
-        if count >= 3 then
-            suite.states.executorFlags[flag] = 0
-            report(toggle, 'Legacy executor/overlay cursor heuristic repeated three times (' .. flag .. ')')
-        end
-    end
-
     -- These helpers are declared after the initial legacy authority snapshot. Chain a second
     -- five-vote fence before the corresponding thread starts; the sealed event wrapper resolves
     -- this newest fence dynamically, so GunShot/Impact handlers are covered as well. Each captured
@@ -13527,10 +13477,7 @@ end)
     privateInternalApis.LegacyDetectionAuthorityFence = (function(
         baseA, baseB, baseC, baseD, baseE,
         gameEventA, gameEventB, gameEventC, gameEventD, gameEventE,
-        destroyedVehicleA, destroyedVehicleB, destroyedVehicleC, destroyedVehicleD, destroyedVehicleE,
-        anyExecutorA, anyExecutorB, anyExecutorC, anyExecutorD, anyExecutorE,
-        resetExecutorA, resetExecutorB, resetExecutorC, resetExecutorD, resetExecutorE,
-        executorFlagA, executorFlagB, executorFlagC, executorFlagD, executorFlagE
+        destroyedVehicleA, destroyedVehicleB, destroyedVehicleC, destroyedVehicleD, destroyedVehicleE
     )
         return function(context)
             local function gameplayMajorityFive(valueA, valueB, valueC, valueD, valueE)
@@ -13611,65 +13558,6 @@ end)
                 if reportTamper then reportTamper('wails-private-state-leak', 'late-legacy-local:deleteOwnedDestroyedVehicle') end
             end
 
-            local expectedAnyExecutor, anyExecutorVotes = gameplayMajorityFive(
-                anyExecutorA, anyExecutorB, anyExecutorC, anyExecutorD, anyExecutorE
-            )
-            if anyExecutorVotes < 3 or Trusted.type(expectedAnyExecutor) ~= 'function' then
-                return fail('anyLegacyExecutorCheckEnabled')
-            end
-            if anyExecutorA ~= expectedAnyExecutor or anyExecutorB ~= expectedAnyExecutor
-                or anyExecutorC ~= expectedAnyExecutor or anyExecutorD ~= expectedAnyExecutor
-                or anyExecutorE ~= expectedAnyExecutor
-            then
-                anyExecutorA, anyExecutorB, anyExecutorC, anyExecutorD, anyExecutorE =
-                    expectedAnyExecutor, expectedAnyExecutor, expectedAnyExecutor,
-                    expectedAnyExecutor, expectedAnyExecutor
-                if reportTamper then reportTamper('wails-private-state-leak', 'late-legacy-reader:anyLegacyExecutorCheckEnabled') end
-            end
-            if anyLegacyExecutorCheckEnabled ~= expectedAnyExecutor then
-                anyLegacyExecutorCheckEnabled = expectedAnyExecutor
-                if reportTamper then reportTamper('wails-private-state-leak', 'late-legacy-local:anyLegacyExecutorCheckEnabled') end
-            end
-
-            local expectedResetExecutor, resetExecutorVotes = gameplayMajorityFive(
-                resetExecutorA, resetExecutorB, resetExecutorC, resetExecutorD, resetExecutorE
-            )
-            if resetExecutorVotes < 3 or Trusted.type(expectedResetExecutor) ~= 'function' then
-                return fail('resetOtherExecutorFlags')
-            end
-            if resetExecutorA ~= expectedResetExecutor or resetExecutorB ~= expectedResetExecutor
-                or resetExecutorC ~= expectedResetExecutor or resetExecutorD ~= expectedResetExecutor
-                or resetExecutorE ~= expectedResetExecutor
-            then
-                resetExecutorA, resetExecutorB, resetExecutorC, resetExecutorD, resetExecutorE =
-                    expectedResetExecutor, expectedResetExecutor, expectedResetExecutor,
-                    expectedResetExecutor, expectedResetExecutor
-                if reportTamper then reportTamper('wails-private-state-leak', 'late-legacy-reader:resetOtherExecutorFlags') end
-            end
-            if resetOtherExecutorFlags ~= expectedResetExecutor then
-                resetOtherExecutorFlags = expectedResetExecutor
-                if reportTamper then reportTamper('wails-private-state-leak', 'late-legacy-local:resetOtherExecutorFlags') end
-            end
-
-            local expectedExecutorFlag, executorFlagVotes = gameplayMajorityFive(
-                executorFlagA, executorFlagB, executorFlagC, executorFlagD, executorFlagE
-            )
-            if executorFlagVotes < 3 or Trusted.type(expectedExecutorFlag) ~= 'function' then
-                return fail('legacyExecutorFlag')
-            end
-            if executorFlagA ~= expectedExecutorFlag or executorFlagB ~= expectedExecutorFlag
-                or executorFlagC ~= expectedExecutorFlag or executorFlagD ~= expectedExecutorFlag
-                or executorFlagE ~= expectedExecutorFlag
-            then
-                executorFlagA, executorFlagB, executorFlagC, executorFlagD, executorFlagE =
-                    expectedExecutorFlag, expectedExecutorFlag, expectedExecutorFlag,
-                    expectedExecutorFlag, expectedExecutorFlag
-                if reportTamper then reportTamper('wails-private-state-leak', 'late-legacy-reader:legacyExecutorFlag') end
-            end
-            if legacyExecutorFlag ~= expectedExecutorFlag then
-                legacyExecutorFlag = expectedExecutorFlag
-                if reportTamper then reportTamper('wails-private-state-leak', 'late-legacy-local:legacyExecutorFlag') end
-            end
             return true
         end
     end)(
@@ -13681,170 +13569,13 @@ end)
         handleLegacyGameEvent, handleLegacyGameEvent, handleLegacyGameEvent,
         handleLegacyGameEvent, handleLegacyGameEvent,
         deleteOwnedDestroyedVehicle, deleteOwnedDestroyedVehicle, deleteOwnedDestroyedVehicle,
-        deleteOwnedDestroyedVehicle, deleteOwnedDestroyedVehicle,
-        anyLegacyExecutorCheckEnabled, anyLegacyExecutorCheckEnabled,
-        anyLegacyExecutorCheckEnabled, anyLegacyExecutorCheckEnabled,
-        anyLegacyExecutorCheckEnabled,
-        resetOtherExecutorFlags, resetOtherExecutorFlags, resetOtherExecutorFlags,
-        resetOtherExecutorFlags, resetOtherExecutorFlags,
-        legacyExecutorFlag, legacyExecutorFlag, legacyExecutorFlag,
-        legacyExecutorFlag, legacyExecutorFlag
+        deleteOwnedDestroyedVehicle, deleteOwnedDestroyedVehicle
     )
     trustedDebugReferenceBaseline.legacyDetectionAuthorityFence =
         privateInternalApis.LegacyDetectionAuthorityFence
     nativeSnapshot.__wailsLegacyDetectionAuthorityFence =
         privateInternalApis.LegacyDetectionAuthorityFence
 
-    -- LPH_JIT_MAX on the worker BODY, not just the shared fence it crosses. This is the one place
-    -- the doc line 'detection bodies stay fully virtualized and without JIT' gets narrowed, and
-    -- only in the half its own reasoning supports: the stated reason is that a body is what an
-    -- attacker most wants to READ, which argues against LPH_NO_VIRTUALIZE. JIT does not
-    -- devirtualize - the block stays inside the VM and stays unreadable - it only drops the
-    -- per-opcode bytecode security passes.
-    --
-    -- Applied to exactly the two workers that were measured as the joint-largest cost in the
-    -- client, and to no others, because how much JIT_MAX saves over full virtualization has never
-    -- been measured in this repo - only NO_VIRTUALIZE over JIT_MAX (13-15x). Keep it revertible on
-    -- its own if an obfuscated profile says it does not pay.
-    threadRuntime.create(LPH_JIT_MAX(function()
-        while true do
-            waitForGameplayDetection('executorDetection', Trusted.math.random(75, 135))
-            local cycleOk, cycleError = true, nil
-            local executorChecksActive = anyLegacyExecutorCheckEnabled()
-            if not executorChecksActive then
-                suite.states.executorFlags = {}
-            else
-                cycleOk, cycleError = Trusted.pcall(function()
-                    local state = suite.states
-                    local now = native('GetGameTimer', 0)
-                    -- The screen resolution cannot change nine and a half times a second, but it
-                    -- was read that often. Re-read it every two seconds instead: a stale value can
-                    -- only survive that long after an actual resolution change, and it feeds bounds
-                    -- checks and the screen centre rather than a ban decision of its own.
-                    if state.executorScreenAt == nil
-                        or (now - state.executorScreenAt) % 4294967296 > 2000
-                    then
-                        local readOk, readX, readY =
-                            Trusted.pcall(privatePinnedNative('GetActiveScreenResolution'))
-                        if readOk and Trusted.type(readX) == 'number' and Trusted.type(readY) == 'number'
-                            and readX > 0 and readY > 0
-                        then
-                            state.executorScreenX, state.executorScreenY = readX, readY
-                        else
-                            state.executorScreenX, state.executorScreenY = nil, nil
-                        end
-                        state.executorScreenAt = now
-                    end
-                    local screenX, screenY = state.executorScreenX, state.executorScreenY
-
-                    local cursorOk, beforeX, beforeY = Trusted.pcall(privatePinnedNative('GetNuiCursorPosition'))
-                    if not cursorOk or screenX == nil or screenY == nil
-                        or Trusted.type(beforeX) ~= 'number' or Trusted.type(beforeY) ~= 'number'
-                    then
-                        resetOtherExecutorFlags(nil)
-                        return
-                    end
-
-                    -- Both axes were read into locals and only ever used for this one test, so
-                    -- the `or` could not short-circuit. Inlining lets the second axis be skipped
-                    -- whenever the first already answers the question.
-                    local gameMouseMoving = native('GetControlNormal', 0, 0, 1) ~= 0
-                        or native('GetControlNormal', 0, 0, 2) ~= 0
-                    local camCoords = native('GetGameplayCamCoord', nil)
-                    local mouseDx = beforeX - state.executorLastMouseX
-                    local mouseDy = beforeY - state.executorLastMouseY
-                    local mouseDistance = Trusted.math.sqrt(mouseDx * mouseDx + mouseDy * mouseDy)
-
-                    if gameMouseMoving then state.executorLastMouseMove = now end
-                    if native('GetControlNormal', 0, 0, 121) ~= 0 then state.executorLastInsert = now end
-                    if native('GetControlNormal', 0, 0, 10) ~= 0 then state.executorLastPageUp = now end
-                    if native('GetControlNormal', 0, 0, 11) ~= 0 then state.executorLastPageDown = now end
-
-                        local situationValid = beforeX > 0 and beforeY > 0 and beforeX < screenX and beforeY < screenY
-                            and mouseDistance >= 10
-                            and not native('IsNuiFocused', false)
-                            and not hasGrant('ui')
-                            and not hasGrant('camera')
-                            and not native('IsPauseMenuActive', false)
-                        and not native('IsHudComponentActive', false, 19)
-                        and not native('IsHudComponentActive', false, 16)
-                        and not native('IsDisabledControlPressed', false, 0, 106)
-                        and not native('IsWarningMessageActive', false)
-                        and native('GetControlNormal', 0, 2, 239) ~= 0.5
-                        and native('GetControlNormal', 0, 2, 240) ~= 0.5
-                        and native('IsPlayerControlOn', true, native('PlayerId', -1))
-                        and native('IsUsingKeyboard', true, 0)
-                        and native('UpdateOnscreenKeyboard', 1) ~= 0
-
-                    local cameraStill = false
-                    if camCoords and state.executorLastCamCoords then
-                        cameraStill = #(camCoords - state.executorLastCamCoords) < 0.001
-                    end
-
-                    if situationValid then
-                        -- Read only here. `situationValid` already short-circuits on cheap locals
-                        -- long before any of this runs, so hoisting this native out of the hot
-                        -- path removes one call from every tick that never reaches a decision -
-                        -- the overwhelming majority of them. No semantics change: the value was
-                        -- never consulted outside this branch.
-                        local timeSinceInput = native('GetTimeSinceLastInput', 1000)
-                        native('SetCursorLocation', nil, 0.5, 0.5)
-                        local movedOk, afterX, afterY = Trusted.pcall(privatePinnedNative('GetNuiCursorPosition'))
-                        native('SetCursorLocation', nil, beforeX / screenX, beforeY / screenY)
-                        if movedOk and Trusted.type(afterX) == 'number' and Trusted.type(afterY) == 'number' then
-                            local centerDx = afterX - (screenX / 2)
-                            local centerDy = afterY - (screenY / 2)
-                            local middleDistance = Trusted.math.sqrt(centerDx * centerDx + centerDy * centerDy)
-                            local mouseStillFor = (now - state.executorLastMouseMove) % 4294967296
-
-                            if not gameMouseMoving and timeSinceInput < 50 then
-                                if middleDistance > 100 then
-                                    -- WaveShield V4 deliberately left this old E1 branch disabled.
-                                elseif middleDistance == 0 and mouseStillFor > 1000 and cameraStill then
-                                    if state.executorLastPageUp > now - 10000 then
-                                        legacyExecutorFlag('HX')
-                                    elseif state.executorLastInsert > now - 10000
-                                        or state.executorLastPageDown > now - 10000
-                                    then
-                                        legacyExecutorFlag('2')
-                                    end
-                                else
-                                    resetOtherExecutorFlags(nil)
-                                end
-                            elseif not gameMouseMoving and timeSinceInput > 500 and cameraStill then
-                                if middleDistance == 0 and mouseStillFor > 1000 then
-                                    if state.executorLastPageUp > now - 5000 then
-                                        legacyExecutorFlag('HX')
-                                    elseif state.executorLastInsert > now - 5000 then
-                                        legacyExecutorFlag('4')
-                                    end
-                                elseif middleDistance > 100 and mouseStillFor > 1000
-                                    and state.executorLastInsert > now - 5000
-                                then
-                                    -- WaveShield V4 deliberately left this old E5/EULEN branch disabled.
-                                end
-                            elseif gameMouseMoving and timeSinceInput < 50
-                                and middleDistance == 0 and not cameraStill
-                                and state.executorLastInsert > now - 2500
-                            then
-                                legacyExecutorFlag('6')
-                            else
-                                resetOtherExecutorFlags(nil)
-                            end
-                        end
-                    else
-                        resetOtherExecutorFlags(nil)
-                    end
-
-                    state.executorLastMouseX = beforeX
-                    state.executorLastMouseY = beforeY
-                    state.executorLastCamCoords = camCoords
-                end)
-            end
-            commitGameplayDetection('executorDetection', cycleOk, cycleError)
-            if not executorChecksActive then Trusted.Citizen.Wait(9900) end
-        end
-    end), 'executorDetection')
 
     threadRuntime.create(function()
         while true do
@@ -15266,7 +14997,7 @@ end)
                 suite.states.aimInternalStrikes = 0
             end
             commitGameplayDetection('aimBot', cycleOk, cycleError)
-            -- The same disabled-backoff antiPlayerCrasher, executorSampler, executorDetection and
+            -- The same disabled-backoff antiPlayerCrasher, executorSampler and
             -- both NoClip workers already had. aimBot is the most frequent worker in the client at
             -- roughly 9.5 cycles a second, and without this it kept paying a full authority-fence
             -- pass at that rate for a detection the customer had switched off in the panel.

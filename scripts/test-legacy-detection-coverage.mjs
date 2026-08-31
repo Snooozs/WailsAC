@@ -164,8 +164,6 @@ assert.match(server, /local toggle = type\(detail\) == 'table' and detail\.toggl
 assert.doesNotMatch(client, /trustedSessionState\.lastInstalledCamEaseAt/);
 assert.doesNotMatch(client, /trustedSessionState\.lastInstalledTeleportAt/);
 assert.match(server, /if \(isPed or isVehicle\) and isAmbientAi and not isNonNeededEntity then return end/);
-assert.doesNotMatch(client, /legacyExecutorFlag\('1'\)/);
-assert.doesNotMatch(client, /legacyExecutorFlag\('EULEN'\)/);
 const stateBagStart = client.indexOf("local addStateBagChangeHandler = privatePinnedNative('AddStateBagChangeHandler')");
 assert.ok(stateBagStart >= 0, "missing protected lib:progressProps statebag handler");
 const stateBagEnd = client.indexOf("threadRuntime.create(function()", stateBagStart);

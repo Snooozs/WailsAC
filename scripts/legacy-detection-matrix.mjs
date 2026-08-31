@@ -62,8 +62,15 @@ export const LEGACY_RUNTIME_SUPPLEMENTAL_KEYS = Object.freeze([
 ]);
 
 export const LEGACY_CONFIG_MATRIX = Object.freeze({
-  E1: retired("commented WaveShield V4 cursor branch"), E2: detection("E2"), E3: detection("E3"),
-  E4: detection("E4"), E5: retired("commented WaveShield V4 EULEN cursor branch"), E6: detection("E6"),
+  // The E1-E6 cursor-warp family was removed entirely (2026-08-31, owner decision). E1 and E5 had
+  // already been dead branches inherited from WaveShield V4; the four live ones are gone with them,
+  // so the whole family is retired rather than mapped to a detection.
+  E1: retired("E1-E6 executor cursor family removed"),
+  E2: retired("E1-E6 executor cursor family removed"),
+  E3: retired("E1-E6 executor cursor family removed"),
+  E4: retired("E1-E6 executor cursor family removed"),
+  E5: retired("E1-E6 executor cursor family removed"),
+  E6: retired("E1-E6 executor cursor family removed"),
   AntiRedEngine: replaced("SuspiciousDropReason poppedRuntime disconnect marker"),
   AntiLuaMenu: detection("AntiLuaMenu"), AntiTeleport: detection("Teleport"),
   AntiNoClip: detection("NoClip"), AntiFreeCam: detection("AntiFreeCam"),

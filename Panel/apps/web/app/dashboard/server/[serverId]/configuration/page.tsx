@@ -148,7 +148,7 @@ const CONFIGURATION_SECTIONS: ReadonlyArray<ConfigurationSection> = [
     category: "Main",
     title: "Executors Detections",
     description: "Detect and block cheat executors and exploits",
-    detections: ["E1", "E2", "E3", "E4", "E5", "E6", "AntiDevTools"],
+    detections: ["AntiDevTools"],
   },
   {
     category: "Main",
@@ -360,12 +360,6 @@ function humanize(value: string) {
 }
 
 const DETECTION_LABELS: Readonly<Record<string, string>> = Object.freeze({
-  E1: "V1",
-  E2: "V2",
-  E3: "V3",
-  E4: "V4",
-  E5: "V5",
-  E6: "V6",
   NoClip: "NoClip",
   AntiFreeCam: "Anti FreeCam",
   SpeedHack: "Anti SpeedHack",

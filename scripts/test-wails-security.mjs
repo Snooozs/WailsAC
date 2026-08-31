@@ -8677,7 +8677,7 @@ assert.doesNotMatch(gameplayCycleAuthorityBlock, /LPH_NO_VIRTUALIZE/);
     `a ${minInterval}ms poll reaches the third sample before the ${minimumAgeMs}ms minimum age`,
   );
 }
-for (const hotWorker of ["antiPlayerCrasher", "aimBot", "executorDetection"]) {
+for (const hotWorker of ["antiPlayerCrasher", "aimBot"]) {
   assert.doesNotMatch(
     client,
     new RegExp(`'${hotWorker}'[^\\n]*\\n[\\s\\S]{0,200}?LPH_JIT`),
@@ -8692,7 +8692,6 @@ for (const hotWorker of ["antiPlayerCrasher", "aimBot", "executorDetection"]) {
 // invisible because nothing looked at these workers side by side.
 for (const [worker, gate] of [
   ["aimBot", "aimBotActive"],
-  ["executorDetection", "executorChecksActive"],
   ["antiPlayerCrasher", "antiPlayerCrasherActive"],
   ["noClipV1V15", "noClipActive"],
   ["noClipLegacy", "noClipActive"],
@@ -8992,11 +8991,34 @@ assert.match(
   /waitForGameplayDetection\('executorSampler', Trusted\.math\.random\(1900, 2100\)\)[\s\S]*local active = trustedSessionState\.legacyDetectionPolicy\.NoCarKill == true[\s\S]*commitGameplayDetection\('executorSampler', true\)[\s\S]*if not active then Trusted\.Citizen\.Wait\(9000\) end/,
   "the executor sampler must decide policy only after its trusted boundary and idle after commit",
 );
-assert.match(
-  client,
-  /waitForGameplayDetection\('executorDetection', Trusted\.math\.random\(75, 135\)\)[\s\S]*local executorChecksActive = anyLegacyExecutorCheckEnabled\(\)[\s\S]*commitGameplayDetection\('executorDetection', cycleOk, cycleError\)[\s\S]*if not executorChecksActive then Trusted\.Citizen\.Wait\(9900\) end/,
-  "executor detections must cross a trusted cycle boundary before policy decisions",
-);
+// The E1-E6 executor cursor-warp family was removed entirely (2026-08-31, owner decision), so its
+// worker, its three helpers, its state and its five-vote authority entries must all be gone rather
+// than merely disabled. Pinned because a partial removal is the dangerous shape: a surviving fence
+// entry for a worker that never runs would fail the authority vote, and a surviving state field
+// would be reset forever by a detector nobody can enable.
+for (const removed of [
+  "executorDetection",
+  "anyLegacyExecutorCheckEnabled",
+  "resetOtherExecutorFlags",
+  "legacyExecutorFlag",
+  "executorFlags",
+  "executorLastMouseMove",
+  "executorScreenAt",
+]) {
+  assert.doesNotMatch(
+    client,
+    new RegExp(`\b${removed}\b`),
+    `${removed} is left over from the removed E1-E6 family`,
+  );
+}
+// The toggles themselves must not come back through the panel either.
+for (const toggle of ["E1", "E2", "E3", "E4", "E5", "E6"]) {
+  assert.doesNotMatch(
+    client,
+    new RegExp(`enabled\('${toggle}'\)`),
+    `${toggle} is still read by the client`,
+  );
+}
 assert.match(
   client,
   /waitForGameplayDetection\(\s*\n\s*'aimBot',\s*\n\s*aimIntervalFast and Trusted\.math\.random/,
@@ -13851,7 +13873,6 @@ const inlineLegacyAuthorityVector = `
     vanity = { pulse = 0, committed = 0 },
     legacyLocalGuard = { pulse = 0, committed = 0 },
     executorSampler = { pulse = 0, committed = 0 },
-    executorDetection = { pulse = 0, committed = 0 },
     legacyMain = { pulse = 0, committed = 0 },
     aimBot = { pulse = 0, committed = 0 },
     luaMenu = { pulse = 0, committed = 0 },
@@ -14005,7 +14026,6 @@ const inlineLegacyAuthorityVector = `
   registerWorker('vanity', passiveWorker('vanity'))
   registerWorker('legacyLocalGuard', passiveWorker('legacyLocalGuard'))
   registerWorker('executorSampler', passiveWorker('executorSampler'))
-  registerWorker('executorDetection', passiveWorker('executorDetection'))
   registerWorker('legacyMain', enabledWorker)
   registerWorker('aimBot', twoCellWorker)
   registerWorker('luaMenu', reportWorker)
@@ -14075,7 +14095,7 @@ const inlineLegacyAuthorityVector = `
   assert(#findings > findingsBeforeRosterSwap)
   for _, requiredWorker in ipairs({
     'nativeInvariant', 'vanity', 'legacyLocalGuard', 'executorSampler',
-    'executorDetection', 'legacyMain', 'aimBot', 'luaMenu',
+    'legacyMain', 'aimBot', 'luaMenu',
     'noClipV1V15', 'noClipLegacy', 'antiPlayerCrasher', 'resourceLiveness',
   }) do
     assert(type(securityThreadPulses.gameplayWorkers[requiredWorker]) == 'table')
@@ -14282,7 +14302,7 @@ const detectionGroupsBlock = blockBetween(
 );
 const legacyDetectionItems = [...detectionGroupsBlock.matchAll(/items:\s*\[([\s\S]*?)\]/g)]
   .flatMap((match) => [...match[1].matchAll(/"([^"]+)"/g)].map((item) => item[1]));
-assert.equal(legacyDetectionItems.length, 90, "legacy/current detection catalog unexpectedly changed");
+assert.equal(legacyDetectionItems.length, 84, "legacy/current detection catalog unexpectedly changed");
 assert.equal(new Set(legacyDetectionItems).size, legacyDetectionItems.length, "duplicate detection catalog item");
 const defaultDetectionBlock = blockBetween(
   sharedTypes,
