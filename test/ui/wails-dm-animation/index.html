@@ -1,0 +1,302 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Wails DM animation preview</title>
+  <style>
+    @font-face {
+      font-family: "Gilroy";
+      src: url("./assets/Gilroy-Bold.ttf") format("truetype");
+      font-style: normal;
+      font-weight: 700;
+      font-display: swap;
+    }
+
+    :root {
+      --preview-scale: 1;
+      color-scheme: dark;
+      font-family: "Gilroy", Arial, sans-serif;
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    html,
+    body {
+      width: 100%;
+      height: 100%;
+      margin: 0;
+      overflow: hidden;
+      background: #090809;
+    }
+
+    body {
+      position: relative;
+    }
+
+    .scene {
+      position: absolute;
+      top: 50%;
+      left: 50%;
+      width: 1920px;
+      height: 1080px;
+      overflow: hidden;
+      transform: translate(-50%, -50%) scale(var(--preview-scale));
+      transform-origin: center;
+      background: #d9c0b5 url("./assets/game-background.png") center / cover no-repeat;
+    }
+
+    .scene::after {
+      content: "";
+      position: absolute;
+      inset: 0;
+      pointer-events: none;
+      background:
+        linear-gradient(180deg, rgba(24, 4, 5, 0.04), transparent 22%),
+        radial-gradient(circle at 50% 0%, rgba(255, 230, 218, 0.08), transparent 48%);
+    }
+
+    .notification {
+      position: absolute;
+      z-index: 2;
+      top: 33px;
+      left: 807px;
+      width: 305px;
+      height: 112px;
+      opacity: 0;
+      transform: translateY(-178px) scale(0.985);
+      transform-origin: 50% 0;
+      will-change: transform, opacity, filter;
+    }
+
+    .notification__surface {
+      position: absolute;
+      inset: 0;
+      overflow: hidden;
+      border: 1px solid rgba(255, 96, 96, 0.035);
+      border-radius: 6px;
+      background: radial-gradient(
+        closest-side at 50% 47%,
+        rgba(1, 0, 0, 0.98) 0%,
+        rgba(14, 0, 0, 0.985) 58%,
+        rgba(42, 0, 0, 0.99) 100%
+      );
+      box-shadow:
+        0 9px 24px rgba(16, 0, 0, 0.24),
+        inset 0 1px 0 rgba(255, 255, 255, 0.018);
+    }
+
+    .notification__logo {
+      position: absolute;
+      z-index: 1;
+      top: -18px;
+      left: 79px;
+      width: 146px;
+      height: 146px;
+      object-fit: contain;
+      opacity: 0.27;
+      filter: saturate(0.85) brightness(0.72);
+      pointer-events: none;
+    }
+
+    .notification__title,
+    .notification__sender,
+    .notification__message,
+    .notification__disclaimer {
+      position: absolute;
+      z-index: 2;
+      margin: 0;
+      font-weight: 700;
+      line-height: 1;
+      white-space: nowrap;
+      text-rendering: geometricPrecision;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    .notification__title {
+      top: 6px;
+      left: 0;
+      width: 100%;
+      color: rgba(156, 0, 0, 0.8);
+      font-size: 12px;
+      text-align: center;
+    }
+
+    .notification__sender {
+      top: 30px;
+      left: 0;
+      width: 100%;
+      color: #999;
+      font-size: 12px;
+      text-align: center;
+    }
+
+    .notification__message {
+      top: 69px;
+      left: 0;
+      width: 100%;
+      color: #999;
+      font-size: 12px;
+      text-align: center;
+    }
+
+    .notification__disclaimer {
+      top: 97px;
+      left: 0;
+      width: 100%;
+      color: rgba(81, 81, 81, 0.3);
+      font-size: 8px;
+      text-align: center;
+    }
+
+    .notification.is-entering {
+      animation: notification-enter 700ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+    }
+
+    .notification.is-visible {
+      opacity: 1;
+      transform: translateY(0) scale(1);
+      filter: none;
+    }
+
+    .notification.is-leaving {
+      animation: notification-exit 520ms cubic-bezier(0.4, 0, 0.8, 0.2) forwards;
+    }
+
+    @keyframes notification-enter {
+      0% {
+        opacity: 0;
+        transform: translateY(-178px) scale(0.985);
+        filter: blur(1.5px);
+      }
+      72% {
+        opacity: 1;
+        transform: translateY(4px) scale(1);
+        filter: blur(0);
+      }
+      100% {
+        opacity: 1;
+        transform: translateY(0) scale(1);
+        filter: blur(0);
+      }
+    }
+
+    @keyframes notification-exit {
+      0% {
+        opacity: 1;
+        transform: translateY(0) scale(1);
+        filter: blur(0);
+      }
+      100% {
+        opacity: 0;
+        transform: translateY(-178px) scale(0.985);
+        filter: blur(1px);
+      }
+    }
+
+    .preview-control {
+      position: fixed;
+      right: 16px;
+      bottom: 16px;
+      z-index: 10;
+      border: 1px solid rgba(255, 255, 255, 0.16);
+      border-radius: 4px;
+      padding: 9px 12px;
+      color: rgba(255, 255, 255, 0.82);
+      background: rgba(8, 8, 9, 0.72);
+      font: 700 12px/1 "Gilroy", Arial, sans-serif;
+      letter-spacing: 0.02em;
+      cursor: pointer;
+      backdrop-filter: blur(8px);
+      transition: border-color 150ms ease, background 150ms ease;
+    }
+
+    .preview-control:hover {
+      border-color: rgba(186, 12, 12, 0.8);
+      background: rgba(25, 4, 5, 0.88);
+    }
+
+    .preview-control:focus-visible {
+      outline: 2px solid #a40000;
+      outline-offset: 2px;
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      .notification.is-entering,
+      .notification.is-leaving {
+        animation-duration: 1ms;
+      }
+    }
+  </style>
+</head>
+<body>
+  <main class="scene" aria-label="Wails direct-message animation preview">
+    <section
+      id="wails-notification"
+      class="notification"
+      aria-live="polite"
+      aria-label="Message from Server Admin"
+    >
+      <div class="notification__surface"></div>
+      <img class="notification__logo" src="./assets/wails-logo.png" alt="">
+      <p class="notification__title">WAILS ANTICHEAT</p>
+      <p class="notification__sender">Server Admin (LongName..) has sent you a Message</p>
+      <p class="notification__message">“Hey this is a test Message!”</p>
+      <p class="notification__disclaimer">This Message has not been sent by Wails</p>
+    </section>
+  </main>
+
+  <button id="replay" class="preview-control" type="button">Replay animation</button>
+
+  <script>
+    const DESIGN_WIDTH = 1920;
+    const DESIGN_HEIGHT = 1080;
+    const ENTER_MS = 700;
+    const VISIBLE_MS = 3000;
+    const EXIT_MS = 520;
+    const notification = document.getElementById("wails-notification");
+    const replayButton = document.getElementById("replay");
+    let timers = [];
+
+    function fitScene() {
+      const scale = Math.min(window.innerWidth / DESIGN_WIDTH, window.innerHeight / DESIGN_HEIGHT);
+      document.documentElement.style.setProperty("--preview-scale", String(scale));
+    }
+
+    function clearAnimationTimers() {
+      for (const timer of timers) window.clearTimeout(timer);
+      timers = [];
+    }
+
+    function replayAnimation() {
+      clearAnimationTimers();
+      notification.className = "notification";
+      void notification.offsetWidth;
+      notification.classList.add("is-entering");
+
+      timers.push(window.setTimeout(() => {
+        notification.className = "notification is-visible";
+      }, ENTER_MS));
+
+      timers.push(window.setTimeout(() => {
+        notification.className = "notification is-leaving";
+      }, ENTER_MS + VISIBLE_MS));
+
+      timers.push(window.setTimeout(() => {
+        notification.className = "notification";
+      }, ENTER_MS + VISIBLE_MS + EXIT_MS));
+    }
+
+    window.addEventListener("resize", fitScene);
+    replayButton.addEventListener("click", replayAnimation);
+    document.addEventListener("keydown", (event) => {
+      if (event.key.toLowerCase() === "r") replayAnimation();
+    });
+
+    fitScene();
+    window.setTimeout(replayAnimation, 180);
+  </script>
+</body>
+</html>
