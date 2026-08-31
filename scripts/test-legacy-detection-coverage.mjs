@@ -225,6 +225,7 @@ for (const disabledByDefault of [
   "AntiRequestControl", "AntiSpawnIsolatedVehicles", "AntiAttachVehicles", "AntiSpeedModifier",
   "AntiHandlingModifier", "AntiVoiceExploits", "ChatCrashPayload", "StateBagCrashPayload",
   "AntiPlayerCrasher",
+  "AntiSoloSession",
 ]) {
   assert.match(
     sharedTypes,

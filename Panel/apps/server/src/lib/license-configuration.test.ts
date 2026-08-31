@@ -17,6 +17,12 @@ import {
 } from "./license-configuration.js";
 
 describe("license settings", () => {
+  it("keeps Anti-Solo Session disabled by default and accepts its explicit toggle", () => {
+    expect(defaultLicenseConfiguration()).toMatchObject({ AntiSoloSession: false });
+    expect(withLicenseConfigurationDefaults({ AntiSoloSession: true }))
+      .toMatchObject({ AntiSoloSession: true });
+  });
+
   it("strips non-configurable self-protection keys from customer policy", () => {
     expect(defaultLicenseConfiguration()).not.toHaveProperty("AntiVanity");
     const normalized = withLicenseConfigurationDefaults({

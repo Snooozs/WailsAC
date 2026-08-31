@@ -147,7 +147,7 @@ model License {
   // unknown keys AND on key count, so any additive field there would make every already-deployed
   // resource reject the whole snapshot and close its protection gate.
   eventRoutesRevision Int       @default(1)
-  configuration     Json        @default("{\"Teleport\":false,\"NoClip\":false,\"SpeedHack\":false,\"Invisible\":false,\"GiveWeapon\":false,\"InfiniteAmmo\":false,\"AimBot\":false,\"ExplosiveBullets\":false,\"SpawnVehicle\":false,\"SpawnPed\":false,\"SpawnObject\":false,\"SpawnExplosion\":false,\"InvisibleExplosion\":false,\"SpawnParticle\":false,\"AttachedParticle\":false,\"SilentAim\":false,\"Magneto\":false,\"Anti-Invincible V2\":false}") // detection toggles, see /dashboard/server/[id]/configuration
+  configuration     Json        @default("{\"Teleport\":false,\"NoClip\":false,\"SpeedHack\":false,\"Invisible\":false,\"GiveWeapon\":false,\"InfiniteAmmo\":false,\"AimBot\":false,\"ExplosiveBullets\":false,\"SpawnVehicle\":false,\"SpawnPed\":false,\"SpawnObject\":false,\"SpawnExplosion\":false,\"InvisibleExplosion\":false,\"SpawnParticle\":false,\"AttachedParticle\":false,\"SilentAim\":false,\"Magneto\":false,\"Anti-Invincible V2\":false,\"AntiSoloSession\":false}") // detection toggles, see /dashboard/server/[id]/configuration
   settings          Json        @default("{}") // non-detection configuration fields
   ownerId           String
   createdAt         DateTime    @default(now())

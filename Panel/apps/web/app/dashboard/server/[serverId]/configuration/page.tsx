@@ -158,6 +158,7 @@ const CONFIGURATION_SECTIONS: ReadonlyArray<ConfigurationSection> = [
       "AntiLuaMenu", "Teleport", "NoClip", "AntiFreeCam", "SpeedHack", "AntiNoRagdoll",
       "AntiSpectate", "Invisible", "AntiSuperJump", "AntiInfiniteStamina",
       "AntiPedModelChange", "AntiNightVisions", "AntiAFKBypass", "AntiInputBox",
+      "AntiSoloSession",
     ],
   },
   {
@@ -370,6 +371,7 @@ const DETECTION_LABELS: Readonly<Record<string, string>> = Object.freeze({
   SpeedHack: "Anti SpeedHack",
   AimBot: "Aimbot",
   AntiPlayerCrasher: "Anti-Player Crasher",
+  AntiSoloSession: "Anti-Solo Session",
 });
 
 function detectionLabel(value: string) {
@@ -388,6 +390,9 @@ function optionDescription(key: string) {
   }
   if (key === "AntiPlayerCrasher") {
     return "Detects major player-crashing methods used by cheaters.";
+  }
+  if (key === "AntiSoloSession") {
+    return "Checks whether a protected player is in the same dimension as the other ready players.";
   }
   if (key.endsWith("WindowMs")) return "Rolling observation window in milliseconds.";
   if (key.endsWith("LimitIn5Seconds")) return "Maximum allowed actions inside the configured window.";

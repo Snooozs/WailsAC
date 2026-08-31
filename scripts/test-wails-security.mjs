@@ -47,6 +47,9 @@ const databaseSchema = read("Panel/packages/database/prisma/schema.prisma");
 const disableNoClipMigration = read(
   "Panel/packages/database/prisma/migrations/20260814120000_disable_noclip_pending_live_validation/migration.sql",
 );
+const antiSoloSessionMigration = read(
+  "Panel/packages/database/prisma/migrations/20260831100500_add_anti_solo_session_configuration/migration.sql",
+);
 const sharedTypes = read("Panel/packages/types/src/index.ts");
 const legacyPolicyTypes = read("Panel/packages/types/src/legacy-detection-policy.ts");
 const configurationPage = read("Panel/apps/web/app/dashboard/server/[serverId]/configuration/page.tsx");
@@ -14170,7 +14173,7 @@ const detectionGroupsBlock = blockBetween(
 );
 const legacyDetectionItems = [...detectionGroupsBlock.matchAll(/items:\s*\[([\s\S]*?)\]/g)]
   .flatMap((match) => [...match[1].matchAll(/"([^"]+)"/g)].map((item) => item[1]));
-assert.equal(legacyDetectionItems.length, 89, "legacy/current detection catalog unexpectedly changed");
+assert.equal(legacyDetectionItems.length, 90, "legacy/current detection catalog unexpectedly changed");
 assert.equal(new Set(legacyDetectionItems).size, legacyDetectionItems.length, "duplicate detection catalog item");
 const defaultDetectionBlock = blockBetween(
   sharedTypes,
@@ -14178,7 +14181,12 @@ const defaultDetectionBlock = blockBetween(
   "/** Non-detection server settings",
 );
 assert.match(defaultDetectionBlock, /NoClip:\s*false,/);
+assert.match(defaultDetectionBlock, /AntiSoloSession:\s*false,/);
 assert.match(databaseSchema, /\\"NoClip\\":false/);
+assert.match(databaseSchema, /\\"AntiSoloSession\\":false/);
+assert.match(antiSoloSessionMigration, /jsonb_set\([\s\S]*'\{AntiSoloSession\}'[\s\S]*'false'::jsonb/);
+assert.match(antiSoloSessionMigration, /"policyRevision" = "policyRevision" \+ 1/);
+assert.match(antiSoloSessionMigration, /"updatedAt" = CURRENT_TIMESTAMP/);
 assert.match(disableNoClipMigration, /jsonb_set\([\s\S]*'\{NoClip\}'[\s\S]*'false'::jsonb/);
 assert.match(disableNoClipMigration, /"policyRevision" = "policyRevision" \+ 1/);
 assert.match(disableNoClipMigration, /"updatedAt" = CURRENT_TIMESTAMP/);
@@ -14221,6 +14229,12 @@ const configurationSectionsBlock = blockBetween(
   "const CONFIGURATION_SECTIONS",
   "const CONFIGURATION_CATEGORY_ICONS",
 );
+assert.match(
+  configurationSectionsBlock,
+  /"AntiInputBox",\s*\n\s*"AntiSoloSession"/,
+  "Anti-Solo Session must appear directly below Anti-Input Box in Main configuration",
+);
+assert.match(configurationPage, /AntiSoloSession:\s*"Anti-Solo Session"/);
 for (const protectionKey of nonConfigurableProtectionKeys) {
   assert.doesNotMatch(defaultDetectionBlock, new RegExp(`${protectionKey}:`));
   assert.doesNotMatch(detectionGroupsBlock, new RegExp(`"${protectionKey}"`));

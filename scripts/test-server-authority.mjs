@@ -44,6 +44,59 @@ for (const contract of [
   assert.match(ingressHandlers, contract);
 }
 
+const antiSoloSessionBlock = server.slice(
+  server.indexOf("local ANTI_SOLO_SESSION_CHECK_INTERVAL_MS"),
+  server.indexOf("local function exceedsRate", server.indexOf("local ANTI_SOLO_SESSION_CHECK_INTERVAL_MS")),
+);
+assert.ok(antiSoloSessionBlock.length > 0, "missing Anti-Solo Session server worker");
+assert.match(antiSoloSessionBlock, /if enabled\('AntiSoloSession'\)/);
+assert.match(antiSoloSessionBlock, /liveness\.clientReadyConfirmed == true/);
+assert.match(antiSoloSessionBlock, /WailsSessionSecurityPrivate\.isolations\[src\] == nil/);
+assert.match(antiSoloSessionBlock, /pcall\(GetPlayerRoutingBucket, src\)/);
+assert.match(antiSoloSessionBlock, /ban\(\s*candidate\.src,\s*'AntiSoloSession'/s);
+assert.doesNotMatch(antiSoloSessionBlock, /GetEntityCoords|GetEntitySpeed/);
+
+const antiSoloSelectorStart = server.indexOf("local function selectAntiSoloSessionOutliers");
+const antiSoloSelectorEnd = server.indexOf("local function collectAntiSoloSessionCandidates", antiSoloSelectorStart);
+assert.ok(antiSoloSelectorStart >= 0 && antiSoloSelectorEnd > antiSoloSelectorStart);
+const antiSoloSelectorSource = server.slice(antiSoloSelectorStart, antiSoloSelectorEnd);
+const antiSoloVm = lauxlib.luaL_newstate();
+lualib.luaL_openlibs(antiSoloVm);
+const antiSoloVector = `
+${antiSoloSelectorSource}
+  local outliers, reference = selectAntiSoloSessionOutliers({
+    { src = 1, bucket = 0 },
+    { src = 2, bucket = 0 },
+    { src = 3, bucket = 81 },
+  })
+  assert(reference == 0 and #outliers == 1 and outliers[1].src == 3)
+
+  outliers, reference = selectAntiSoloSessionOutliers({
+    { src = 1, bucket = 0 },
+    { src = 2, bucket = 81 },
+  })
+  assert(reference == nil and #outliers == 0, 'a 1:1 split is not attributable')
+
+  outliers, reference = selectAntiSoloSessionOutliers({
+    { src = 1, bucket = 12 },
+    { src = 2, bucket = 12 },
+    { src = 3, bucket = 12 },
+  })
+  assert(reference == 12 and #outliers == 0, 'one shared dimension must stay clean')
+
+  outliers, reference = selectAntiSoloSessionOutliers({
+    { src = 1, bucket = 0 },
+  })
+  assert(reference == nil and #outliers == 0, 'one player cannot establish a peer dimension')
+`;
+assert.equal(lauxlib.luaL_loadstring(antiSoloVm, to_luastring(antiSoloVector)), 0);
+assert.equal(
+  lua.lua_pcall(antiSoloVm, 0, 0, 0),
+  0,
+  `Anti-Solo Session consensus vector failed: ${lua.lua_tojsstring(antiSoloVm, -1)}`,
+);
+lua.lua_close(antiSoloVm);
+
 // A whitelist is only one parameter check. Aggregate abuse and attribution gates must execute
 // before a listed model/event can reach the allowlist branch.
 function assertOrdered(haystack, earlier, later) {
