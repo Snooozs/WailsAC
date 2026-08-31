@@ -26,6 +26,13 @@ const MULTISTREAM_FEATURES = [
   "Ban or kick directly from the active stream",
 ];
 
+const BAN_EVIDENCE_FEATURES = [
+  "Match a short video clip with the captured screenshot",
+  "Review the exact detection, reason, date, and evidence receipt",
+  "Keep the relevant ban context together for reliable decisions",
+  "Unban directly from the same evidence view",
+];
+
 export default function LandingPage() {
   return (
     <div className="flex min-h-screen flex-col">
@@ -57,21 +64,9 @@ export default function LandingPage() {
       </section>
 
       <section className="mx-auto max-w-6xl px-4 pb-24 md:px-6">
-        <div className="grid gap-4">
-          {FEATURES.slice(0, 1).map((feature) => (
-            <Card key={feature.title}>
-              <CardHeader>
-                <feature.icon className="size-6 text-primary" />
-                <CardTitle className="text-base">{feature.title}</CardTitle>
-              </CardHeader>
-              <CardContent>
-                <p className="text-sm text-muted-foreground">{feature.description}</p>
-              </CardContent>
-            </Card>
-          ))}
-
-          <div className="multistream-showcase-frame">
-            <div className="multistream-showcase-surface grid lg:grid-cols-[minmax(0,1.45fr)_minmax(320px,0.75fr)]">
+        <div className="grid gap-6">
+          <div className="landing-showcase-frame">
+            <div className="landing-showcase-surface grid lg:grid-cols-[minmax(0,1.45fr)_minmax(320px,0.75fr)]">
               <div className="relative min-h-64 overflow-hidden border-b border-zinc-800 bg-black lg:min-h-[430px] lg:border-b-0 lg:border-r">
                 <Image
                   src="/showcase/multistream-live-hq.png"
@@ -122,17 +117,70 @@ export default function LandingPage() {
             </div>
           </div>
 
-          {FEATURES.slice(1).map((feature) => (
-            <Card key={feature.title}>
-              <CardHeader>
-                <feature.icon className="size-6 text-primary" />
-                <CardTitle className="text-base">{feature.title}</CardTitle>
-              </CardHeader>
-              <CardContent>
-                <p className="text-sm text-muted-foreground">{feature.description}</p>
-              </CardContent>
-            </Card>
-          ))}
+          <div className="landing-showcase-frame landing-showcase-frame-delayed">
+            <div className="landing-showcase-surface grid lg:grid-cols-[minmax(320px,1fr)_400px]">
+              <div className="flex flex-col justify-center p-6 sm:p-8 lg:p-10">
+                <p className="text-[10px] font-bold uppercase tracking-[0.16em] text-primary">
+                  Ban evidence
+                </p>
+                <h2 className="mt-3 text-2xl font-black tracking-tight sm:text-3xl">
+                  Every ban comes with context.
+                </h2>
+                <p className="mt-4 text-sm leading-6 text-zinc-400">
+                  Open a complete automated ban receipt and review the exact evidence behind a detection before taking the next action.
+                </p>
+
+                <ul className="mt-6 space-y-3">
+                  {BAN_EVIDENCE_FEATURES.map((feature) => (
+                    <li key={feature} className="flex items-start gap-3 text-sm text-zinc-300">
+                      <span className="mt-1.5 size-1.5 shrink-0 bg-primary" aria-hidden="true" />
+                      <span>{feature}</span>
+                    </li>
+                  ))}
+                </ul>
+
+                <div className="mt-8 flex flex-wrap gap-3">
+                  <Button className="rounded-none" nativeButton={false} render={<Link href="/register" />}>
+                    Get started <ArrowRight className="size-4" />
+                  </Button>
+                  <Button
+                    variant="outline"
+                    className="rounded-none border-zinc-700 bg-transparent text-white"
+                    nativeButton={false}
+                    render={<Link href="/transparency" />}
+                  >
+                    How evidence works
+                  </Button>
+                </div>
+              </div>
+
+              <div className="relative flex min-h-[560px] items-center justify-center overflow-hidden border-t border-zinc-800 bg-black px-4 py-5 lg:min-h-[720px] lg:border-l lg:border-t-0 lg:px-6">
+                <Image
+                  src="/showcase/ban-evidence-review-hq.png"
+                  alt="Wails automated ban receipt with the detection reason, video evidence, screenshot, and unban action"
+                  width={770}
+                  height={2041}
+                  unoptimized
+                  sizes="(min-width: 1024px) 360px, 90vw"
+                  className="max-h-[680px] w-auto max-w-full object-contain [image-rendering:auto]"
+                />
+              </div>
+            </div>
+          </div>
+
+          <div className="grid gap-4 md:grid-cols-2">
+            {FEATURES.map((feature) => (
+              <Card key={feature.title} className="h-full">
+                <CardHeader>
+                  <feature.icon className="size-6 text-primary" />
+                  <CardTitle className="text-base">{feature.title}</CardTitle>
+                </CardHeader>
+                <CardContent>
+                  <p className="text-sm text-muted-foreground">{feature.description}</p>
+                </CardContent>
+              </Card>
+            ))}
+          </div>
         </div>
       </section>
 

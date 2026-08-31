@@ -209,11 +209,11 @@
     border-top-width: 2px;
   }
 
-  /* The landing-page Multistream card keeps a restrained neutral border while one narrow red
+  /* Landing-page product showcases keep a restrained neutral border while one narrow red
      highlight slowly travels around the complete card. The opaque surface sits above the
      rotating gradient, so the animation is visible only in the one-pixel perimeter and never
-     overlays or recolors the screenshot. */
-  .multistream-showcase-frame {
+     overlays or recolors the screenshots. */
+  .landing-showcase-frame {
     position: relative;
     isolation: isolate;
     overflow: hidden;
@@ -221,7 +221,7 @@
     background: oklch(0.225 0.01 25);
   }
 
-  .multistream-showcase-frame::before {
+  .landing-showcase-frame::before {
     content: "";
     position: absolute;
     inset: -100%;
@@ -237,10 +237,14 @@
       oklch(0.55 0.24 25 / 0.24) 354deg,
       transparent 360deg
     );
-    animation: wails-multistream-border-orbit 10s linear infinite;
+    animation: wails-showcase-border-orbit 10s linear infinite;
   }
 
-  .multistream-showcase-surface {
+  .landing-showcase-frame-delayed::before {
+    animation-delay: -5s;
+  }
+
+  .landing-showcase-surface {
     position: relative;
     z-index: 1;
     overflow: hidden;
@@ -563,7 +567,7 @@
   }
 }
 
-@keyframes wails-multistream-border-orbit {
+@keyframes wails-showcase-border-orbit {
   to {
     transform: rotate(1turn);
   }
@@ -593,7 +597,7 @@
     opacity: 0.38;
   }
 
-  .multistream-showcase-frame::before {
+  .landing-showcase-frame::before {
     animation: none;
     transform: rotate(45deg);
   }
