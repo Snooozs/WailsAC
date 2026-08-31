@@ -110,6 +110,96 @@ return bytesToHexOut(poly1305Mac(${luaStringLiteral(message)}, ${luaStringLitera
 
 // --- Part 1: client poly1305Mac vs the RFC 8439 §2.5.2 published test vector -----------------
 
+// ---------------------------------------------------------------------------
+// hexToBytes: the shipped gsub form must decode exactly what the per-byte loop it replaced did.
+//
+// This one is worth proving rather than reviewing. A wails:init and every key refill decode a batch
+// of 320 hex-encoded 32-byte keys, and the old shape spent two library calls and a table append per
+// byte - about 150k virtualized operations inside one frame, per batch, on the client, and once per
+// PLAYER on the server. The replacement hands the whole key to string.gsub with a 1024-entry pair
+// table, so the loop disappears into one C call.
+//
+// The risk in that swap is not speed, it is acceptance: gsub scans for matches anywhere, while the
+// loop stepped over ALIGNED pairs. They coincide only because matches are non-overlapping and
+// left-to-right, so exactly #hex/2 two-character matches must tile the string with no gaps. That
+// argument is the whole correctness case, so it is checked against the real reference here rather
+// than asserted in a comment - both shipped copies, over inputs chosen to break the tiling.
+// ---------------------------------------------------------------------------
+{
+  const clientHex = extract(
+    client,
+    "local hexToBytes = (function()",
+    "-- Decodes and validates a JSON array",
+  );
+  const serverHex = extract(
+    server,
+    "local hexToBytesServer = (function()",
+    "-- ingress.js hands back a JSON array",
+  );
+
+  const adversarial = [
+    "", "a", "abc", "zz", "0g", "g0", "000g", "zz00", "00zz", "0 0",
+    "00", "ff", "FF", "aB", "Ab", "deadBEEF", "0123456789abcdefABCDEF",
+    crypto.randomBytes(32).toString("hex"),
+    crypto.randomBytes(32).toString("hex").toUpperCase(),
+    "0".repeat(512),
+  ];
+  // Every single byte in all four case spellings, so no pair is missing from the map.
+  for (let byte = 0; byte < 256; byte++) {
+    adversarial.push(byte.toString(16).padStart(2, "0"));
+    adversarial.push(byte.toString(16).padStart(2, "0").toUpperCase());
+  }
+
+  const caseList = adversarial
+    .map((value) => `'${value.replace(/\\/g, "\\\\\\\\").replace(/'/g, "\\'")}'`)
+    .join(", ");
+
+  for (const [label, block, name] of [
+    ["client", clientHex, "hexToBytes"],
+    ["server", serverHex, "hexToBytesServer"],
+  ]) {
+    const script = `
+      local Trusted = {
+        type = type, string = string, table = table, tonumber = tonumber,
+      }
+      local LPH_NO_VIRTUALIZE = function(...) return ... end
+      local LPH_JIT_MAX = function(...) return ... end
+      ${block}
+
+      -- The implementation this replaced, verbatim.
+      local function reference(hex)
+        if type(hex) ~= 'string' or #hex == 0 or #hex % 2 ~= 0 then return nil end
+        local parts = {}
+        for i = 1, #hex, 2 do
+          local byte = tonumber(string.sub(hex, i, i + 1), 16)
+          if not byte then return nil end
+          parts[#parts + 1] = string.char(byte)
+        end
+        return table.concat(parts)
+      end
+
+      local cases = { ${caseList} }
+      local checked = 0
+      for index = 1, #cases do
+        local expected = reference(cases[index])
+        local actual = ${name}(cases[index])
+        if expected ~= actual then
+          error('case ' .. index .. ' (' .. string.format('%q', cases[index]) .. '): expected '
+            .. tostring(expected and #expected) .. ' bytes, got ' .. tostring(actual and #actual))
+        end
+        checked = checked + 1
+      end
+      return 'checked=' .. checked
+    `;
+    const result = runLua(script);
+    assert.equal(result, `checked=${adversarial.length}`, `${label} hexToBytes equivalence`);
+  }
+  console.log(
+    `hexToBytes gsub rewrite matches the per-byte reference: PASS `
+      + `(client + server, ${adversarial.length} inputs each)`,
+  );
+}
+
 const rfcKey = Buffer.from([
   0x85, 0xd6, 0xbe, 0x78, 0x57, 0x55, 0x6d, 0x33, 0x7f, 0x44, 0x52, 0xfe, 0x42, 0xd5, 0x06, 0xa8,
   0x01, 0x03, 0x80, 0x8a, 0xfb, 0x0d, 0xb2, 0xfd, 0x4a, 0xbf, 0xf6, 0xaf, 0x41, 0x49, 0xf5, 0x1b,

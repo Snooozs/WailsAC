@@ -7653,16 +7653,42 @@ local heartbeatSessionFingerprint = nil -- first key ever seen this session; nil
 local heartbeatCounter = 0
 local heartbeatThreadStarted = false
 
-local function hexToBytes(hex)
-    if Trusted.type(hex) ~= 'string' or #hex == 0 or #hex % 2 ~= 0 then return nil end
-    local parts = {}
-    for i = 1, #hex, 2 do
-        local byte = Trusted.tonumber(Trusted.string.sub(hex, i, i + 1), 16)
-        if not byte then return nil end
-        parts[#parts + 1] = Trusted.string.char(byte)
+-- One wails:init and one key refill each decode a batch of 320 hex-encoded 32-byte keys, which is
+-- 10240 bytes, and the per-byte shape below cost two library calls plus a table append for each of
+-- them - roughly 150k virtualized operations inside a single frame, twice per session and then
+-- every ~10 minutes. That is a hitch, not a cost.
+--
+-- string.gsub accepts a table as the replacement, so a 1024-entry pair map (all four case
+-- combinations of every byte, built once) turns the whole 64-character key into ONE C call with no
+-- Lua loop at all. Measured 4.7x in fengari (scripts/test-heartbeat-crypto.mjs); under Luraph the
+-- gap is larger, because what disappears is precisely the virtualized loop while gsub stays native.
+--
+-- The validation is equivalent, not merely similar. gsub's matches are non-overlapping and
+-- left-to-right, so getting exactly #hex/2 matches of two characters each from a string of length
+-- #hex requires them to tile it without gaps - which is exactly the aligned pairs the old loop
+-- stepped through. Any non-hex character anywhere makes the count fall short and returns nil, and a
+-- half-decodable batch is still rejected whole.
+--
+-- LPH_NO_VIRTUALIZE on the same criterion as poly1305 below: no secret and no detection semantics
+-- live in this code. It is hex decoding; the secret is the key material it carries, which a process
+-- with full control can read either way.
+local hexToBytes = (function()
+    local hexPairToByte = {}
+    local hexDigits = '0123456789abcdef0123456789ABCDEF'
+    for high = 1, 32 do
+        for low = 1, 32 do
+            hexPairToByte[
+                Trusted.string.sub(hexDigits, high, high) .. Trusted.string.sub(hexDigits, low, low)
+            ] = Trusted.string.char(((high - 1) % 16) * 16 + ((low - 1) % 16))
+        end
     end
-    return Trusted.table.concat(parts)
-end
+    return LPH_NO_VIRTUALIZE(function(hex)
+        if Trusted.type(hex) ~= 'string' or #hex == 0 or #hex % 2 ~= 0 then return nil end
+        local decoded, replaced = Trusted.string.gsub(hex, '%x%x', hexPairToByte)
+        if replaced ~= #hex / 2 or #decoded ~= replaced then return nil end
+        return decoded
+    end)
+end)()
 
 local bytesToHex = LPH_JIT_MAX(function(value)
     local parts = {}

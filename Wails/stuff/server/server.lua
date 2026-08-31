@@ -7230,16 +7230,30 @@ WailsSessionSecurityPrivate.reassertBootstrapIsolation = function(src, state, no
     return WailsSessionSecurityPrivate.applyIsolationTarget(src, isolationState, targetBucket)
 end
 
-local function hexToBytesServer(hex)
-    if type(hex) ~= 'string' or #hex == 0 or #hex % 2 ~= 0 then return nil end
-    local parts = {}
-    for i = 1, #hex, 2 do
-        local byte = tonumber(hex:sub(i, i + 1), 16)
-        if not byte then return nil end
-        parts[#parts + 1] = string.char(byte)
+-- Same rewrite as the client's hexToBytes, and it matters more here: the server decodes a 320-key
+-- batch PER PLAYER, at join and again on every refill, so a busy server pays this 10240-byte
+-- per-byte loop once per slot. gsub with a table replacement turns each key into one C call.
+--
+-- Validation is equivalent, not merely similar - gsub's matches are non-overlapping and
+-- left-to-right, so exactly #hex/2 two-character matches can only tile the string as the aligned
+-- pairs the old loop stepped through. LPH_NO_VIRTUALIZE for the same reason as the seven poly1305
+-- functions below: no secret and no decision live in this code.
+local hexToBytesServer = (function()
+    local hexPairToByte = {}
+    local hexDigits = '0123456789abcdef0123456789ABCDEF'
+    for high = 1, 32 do
+        for low = 1, 32 do
+            hexPairToByte[hexDigits:sub(high, high) .. hexDigits:sub(low, low)] =
+                string.char(((high - 1) % 16) * 16 + ((low - 1) % 16))
+        end
     end
-    return table.concat(parts)
-end
+    return LPH_NO_VIRTUALIZE(function(hex)
+        if type(hex) ~= 'string' or #hex == 0 or #hex % 2 ~= 0 then return nil end
+        local decoded, replaced = hex:gsub('%x%x', hexPairToByte)
+        if replaced ~= #hex / 2 or #decoded ~= replaced then return nil end
+        return decoded
+    end)
+end)()
 
 -- ingress.js hands back a JSON array of HEX strings (session.heartbeatKeyBatch.map(k =>
 -- k.toString('hex'))) - each must be decoded to its raw 32-byte key before use, same reasoning as

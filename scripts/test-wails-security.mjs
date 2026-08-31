@@ -8235,7 +8235,7 @@ assert.match(newTransportWatchStateBlock, /Client protection isolation failed/);
 const bootstrapIsolationReassertBlock = blockBetween(
   server,
   "WailsSessionSecurityPrivate.reassertBootstrapIsolation = function(src, state, now)",
-  "local function hexToBytesServer",
+  "local hexToBytesServer = (function()",
 );
 assert.match(server, /WailsSessionSecurityPrivate\.BOOTSTRAP_ISOLATION_REASSERT_MS = 2000/);
 assert.match(server, /WailsSessionSecurityPrivate\.BOOTSTRAP_ISOLATION_ROTATE_EVERY_CHECKS = 3/);
