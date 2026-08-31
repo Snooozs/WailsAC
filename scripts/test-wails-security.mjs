@@ -9013,14 +9013,32 @@ for (const factory of ["materializeCycle", "materializeProgress"]) {
   );
 }
 
-// The profiler instrumentation ships off, and every call site stays behind the switch. Shipping it
-// on is silent - the scopes cost about ten virtualized operations plus a native transition roughly
-// two hundred times a second and produce nothing unless someone is recording - so it is exactly the
-// kind of thing that gets left enabled after a measuring build.
+// The profiler instrumentation ships off, and every call site stays behind a switch. Shipping it
+// on is silent - the scopes cost about ten virtualized operations plus a native transition
+// roughly two hundred times a second and produce nothing unless someone is recording - so it is
+// exactly the kind of thing that gets left enabled after a measuring build.
 assert.match(
   client,
-  /\nTrusted\.PROFILER_SCOPES = false\n/,
+  /\nTrusted\.PROFILER_SCOPES_BUILD = false\n/,
   "the profiler instrumentation must ship disabled",
+);
+// DevMode turns the scopes on without a rebuild, from the authenticated envelope and from the
+// policy snapshot - both places clientDevMode is assigned, or a live Panel toggle would leave
+// the two disagreeing.
+assert.equal(
+  (client.match(/Trusted\.PROFILER_SCOPES = Trusted\.PROFILER_SCOPES_BUILD or clientDevMode == true/g) || []).length,
+  2,
+  "both clientDevMode assignments must re-derive the profiler scope state",
+);
+// Begin and End are gated on DIFFERENT flags on purpose. Several workers hold a scope open across
+// their Citizen.Wait, so gating both on the live switch would skip an End for a Begin that already
+// happened and leave that coroutine's nesting wrong for the rest of the session. The End latch is
+// set when a scope actually opens and never cleared.
+assert.match(client, /Trusted\.PROFILER_SCOPES_ANY = true/);
+assert.match(
+  client,
+  /if not Trusted\.pcall\(natives\.enter, name\) then return end\s*\n(?:\s*--[^\n]*\n)*\s*Trusted\.PROFILER_SCOPES_ANY = true/,
+  "the End gate must latch only once a scope has actually opened",
 );
 {
   const ungated = client
@@ -9030,11 +9048,15 @@ assert.match(
   assert.deepEqual(
     ungated.map(([lineNumber]) => lineNumber),
     [],
-    "every profiler scope call must sit behind `if Trusted.PROFILER_SCOPES then`",
+    "every profiler scope call must sit behind its gate",
   );
-  assert.ok(
-    client.split("if Trusted.PROFILER_SCOPES then").length - 1 >= 40,
-    "the gated profiler scopes went missing rather than being gated",
+  const begins = (client.match(/if Trusted\.PROFILER_SCOPES then Trusted\.profilerScopeBegin/g) || []).length;
+  const ends = (client.match(/if Trusted\.PROFILER_SCOPES_ANY then Trusted\.profilerScopeEnd/g) || []).length;
+  assert.ok(begins >= 20 && ends >= 20, "the gated profiler scopes went missing rather than being gated");
+  assert.equal(
+    (client.match(/if Trusted\.PROFILER_SCOPES then Trusted\.profilerScopeEnd/g) || []).length,
+    0,
+    "an End gated on the live switch can be skipped for a Begin that already ran",
   );
 }
 }

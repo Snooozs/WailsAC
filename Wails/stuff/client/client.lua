@@ -1595,20 +1595,34 @@ end
 --     Trusted.pcall(Trusted.print, '^5[Wails-THREAD]^7 ' .. Trusted.tostring(name))
 -- end
 
--- Build switch for the profiler instrumentation below. Ship at false; flip to true, obfuscate, and
--- the named scopes come back for one measuring build.
+-- Build switch for the profiler instrumentation below, and the DevMode coupling.
 --
--- It exists because the instrumentation is not free when nobody is recording. Every scope call was
--- a function call into resolveProfilerScopeNatives, a Trusted index, a pcall into the native, a
--- coroutine.running() and a weak-table read plus write - and, for the fence, a label lookup on top.
--- That is roughly ten virtualized operations plus a native transition, about two hundred times a
--- second, permanently, to record nothing. Under Luraph those operations are the expensive kind.
+-- Ship at false. Flip PROFILER_SCOPES_BUILD to true for a measuring build; separately, a license
+-- with DevMode set in the Panel turns the scopes on by itself, so a staff install is profilable
+-- without rebuilding. DevMode is read from the authenticated init envelope and from the policy
+-- snapshot, never guessed locally.
+--
+-- It is a switch at all because the instrumentation is not free when nobody is recording. Every
+-- scope call was a function call into resolveProfilerScopeNatives, a Trusted index, a pcall into
+-- the native, a coroutine.running() and a weak-table read plus write - and, for the fence, a label
+-- lookup on top. That is roughly ten virtualized operations plus a native transition, about two
+-- hundred times a second, permanently, to record nothing. Under Luraph those are the expensive kind.
+--
+-- Two flags, not one, and the asymmetry is the point. Several workers hold a scope open ACROSS
+-- their Citizen.Wait - the loop closes the previous iteration's scope at the top - so a switch that
+-- gated both halves would, on a live DevMode toggle, skip an End for a Begin that already happened
+-- and leave that coroutine's nesting wrong for the rest of the session. Ends are therefore gated on
+-- a latch that is set the first time any scope actually opens and never cleared: once anything has
+-- been opened, Ends always run and drain correctly, and profilerScopeEnd is a no-op at depth zero.
+-- Until then an End site is a single field read.
 --
 -- A chunk-level local would have been one operation cheaper, but the main function is already at
--- its 200-local ceiling (trap 1 in AGENTS.md), so this lives on Trusted. It is still just an
+-- its 200-local ceiling (trap 1 in AGENTS.md), so these live on Trusted. Reads are still just an
 -- upvalue read plus a field read, and the arguments - including gameplayCycleLabel's string
 -- lookups - are not evaluated at all.
-Trusted.PROFILER_SCOPES = false
+Trusted.PROFILER_SCOPES_BUILD = false
+Trusted.PROFILER_SCOPES = Trusted.PROFILER_SCOPES_BUILD
+Trusted.PROFILER_SCOPES_ANY = Trusted.PROFILER_SCOPES_BUILD
 
 -- DEBUG-PROFILERSCOPE (temporary, strip before release, pairs with DEBUG-THREADPRINT): names a
 -- region for FiveM's own profiler (`profiler record N` / `profiler view`). Needed because the whole
@@ -1654,6 +1668,9 @@ Trusted.profilerScopeBegin = function(name)
     local natives = Trusted.resolveProfilerScopeNatives()
     if not natives then return end
     if not Trusted.pcall(natives.enter, name) then return end
+    -- Latch the End gate only once a scope has actually opened, so Ends can drain a Begin that
+    -- happened before the switch was turned back off.
+    Trusted.PROFILER_SCOPES_ANY = true
     local co = Trusted.coroutine.running and Trusted.coroutine.running() or nil
     if co then Trusted.profilerScopeDepth[co] = (Trusted.profilerScopeDepth[co] or 0) + 1 end
 end
@@ -2326,7 +2343,7 @@ local waitForGameplayDetection, commitGameplayDetection = (LPH_JIT_MAX(function(
             -- reopening splits the trace into the shared authority machinery every worker pays for
             -- and the detection work that is actually specific to this one.
             if not resumeOnly then
-                if Trusted.PROFILER_SCOPES then Trusted.profilerScopeEnd() end
+                if Trusted.PROFILER_SCOPES_ANY then Trusted.profilerScopeEnd() end
                 if Trusted.PROFILER_SCOPES then Trusted.profilerScopeBegin(gameplayCycleLabel(workerName, 'wails-body:')) end
             end
             return true
@@ -2345,7 +2362,7 @@ local waitForGameplayDetection, commitGameplayDetection = (LPH_JIT_MAX(function(
             progressReaderA, progressReaderB, progressReaderC, progressReaderD, progressReaderE
         )
         return function(workerName, cycleOk, cycleError)
-            if Trusted.PROFILER_SCOPES then Trusted.profilerScopeEnd() end -- DEBUG-PROFILERSCOPE: closes the wails-body scope
+            if Trusted.PROFILER_SCOPES_ANY then Trusted.profilerScopeEnd() end -- DEBUG-PROFILERSCOPE: closes the wails-body scope
             local commitClock = gameplayCycleClocks[workerName]
             if commitClock and commitClock.bodyStartedAt > 0 then
                 Trusted.clientProfiler.record(
@@ -3306,7 +3323,7 @@ local chunkEnvironmentGuard = LPH_NO_VIRTUALIZE(function()
     local hookCheckTicks = 0
     local hookCheckEveryTicks = Trusted.math.floor(CHUNK_ENVIRONMENT_HOOK_CHECK_INTERVAL_MS / 250)
     while true do
-        if Trusted.PROFILER_SCOPES then Trusted.profilerScopeEnd() end -- DEBUG-PROFILERSCOPE
+        if Trusted.PROFILER_SCOPES_ANY then Trusted.profilerScopeEnd() end -- DEBUG-PROFILERSCOPE
         Trusted.Citizen.Wait(250)
         -- Trusted.threadPrint('chunkEnvironmentGuard') -- DEBUG-THREADPRINT
         if Trusted.PROFILER_SCOPES then Trusted.profilerScopeBegin('chunkEnvironmentGuard') end -- DEBUG-PROFILERSCOPE
@@ -3520,7 +3537,7 @@ threadRuntime.create(LPH_JIT_MAX(function()
         return first, last
     end
     while true do
-        if Trusted.PROFILER_SCOPES then Trusted.profilerScopeEnd() end -- DEBUG-PROFILERSCOPE
+        if Trusted.PROFILER_SCOPES_ANY then Trusted.profilerScopeEnd() end -- DEBUG-PROFILERSCOPE
         Trusted.Citizen.Wait(integrityInterval)
         -- Trusted.threadPrint('globalIntegrityWatchdog') -- DEBUG-THREADPRINT
         if Trusted.PROFILER_SCOPES then Trusted.profilerScopeBegin('globalIntegrityWatchdog') end -- DEBUG-PROFILERSCOPE
@@ -3617,7 +3634,7 @@ threadRuntime.create(LPH_JIT_MAX(function()
         end
         -- Restore every framework/stdlib function the encrypted transport depends on. A simple
         -- Lua wrapper cannot selectively spare heartbeat traffic without touching one of these.
-        if Trusted.PROFILER_SCOPES then Trusted.profilerScopeEnd() end -- DEBUG-PROFILERSCOPE
+        if Trusted.PROFILER_SCOPES_ANY then Trusted.profilerScopeEnd() end -- DEBUG-PROFILERSCOPE
         if Trusted.PROFILER_SCOPES then Trusted.profilerScopeBegin('integrity:globalFunctions') end -- DEBUG-PROFILERSCOPE
         local globalFirst, globalLast = integritySlice(#protectedGlobalFunctions, phase)
         for globalIndex = globalFirst, globalLast do
@@ -3628,7 +3645,7 @@ threadRuntime.create(LPH_JIT_MAX(function()
                 if reportTamper then reportTamper('global-native-slot', name) end
             end
         end
-        if Trusted.PROFILER_SCOPES then Trusted.profilerScopeEnd() end -- DEBUG-PROFILERSCOPE
+        if Trusted.PROFILER_SCOPES_ANY then Trusted.profilerScopeEnd() end -- DEBUG-PROFILERSCOPE
         if Trusted.PROFILER_SCOPES then Trusted.profilerScopeBegin('integrity:dynamicNames') end -- DEBUG-PROFILERSCOPE
         -- Bound once for this sub-tick from the same Trusted slots the literal calls elsewhere
         -- in this body use, and used only inside the two sliced loops below - together they are
@@ -3657,7 +3674,7 @@ threadRuntime.create(LPH_JIT_MAX(function()
         -- Non-static framework tables are not deep-frozen, but their public global identity is
         -- still part of the baseline. This covers Citizen/Entity/Player/new artifact tables
         -- without copying their live proxy contents.
-        if Trusted.PROFILER_SCOPES then Trusted.profilerScopeEnd() end -- DEBUG-PROFILERSCOPE
+        if Trusted.PROFILER_SCOPES_ANY then Trusted.profilerScopeEnd() end -- DEBUG-PROFILERSCOPE
         if Trusted.PROFILER_SCOPES then Trusted.profilerScopeBegin('integrity:tableIdentities') end -- DEBUG-PROFILERSCOPE
         -- Small and hash-keyed, so it keeps the original cadence rather than being sliced.
         local tableIdentitySweep = phase == 0 and originalTableIdentities or integrityEmptySet
@@ -3667,7 +3684,7 @@ threadRuntime.create(LPH_JIT_MAX(function()
                 if reportTamper then reportTamper('global-library-slot', tableName) end
             end
         end
-        if Trusted.PROFILER_SCOPES then Trusted.profilerScopeEnd() end -- DEBUG-PROFILERSCOPE
+        if Trusted.PROFILER_SCOPES_ANY then Trusted.profilerScopeEnd() end -- DEBUG-PROFILERSCOPE
         if Trusted.PROFILER_SCOPES then Trusted.profilerScopeBegin('integrity:deepFreeze') end -- DEBUG-PROFILERSCOPE
         -- Sliced by table, which carries the four member walks inside each one with it.
         local freezeFirst, freezeLast = integritySlice(#DEEP_FREEZE_TABLE_NAMES, phase)
@@ -3739,7 +3756,7 @@ threadRuntime.create(LPH_JIT_MAX(function()
             Trusted.rawset(Native, name, nil)
             if reportTamper then reportTamper('native-shadow', Trusted.tostring(name)) end
         end
-        if Trusted.PROFILER_SCOPES then Trusted.profilerScopeEnd() end -- DEBUG-PROFILERSCOPE
+        if Trusted.PROFILER_SCOPES_ANY then Trusted.profilerScopeEnd() end -- DEBUG-PROFILERSCOPE
         local expectedBanPlayer = trustedBanPlayer
         if trustedDebugReferenceBaseline.banPlayerAuthorityA ~= nil then
             local authorities = {
@@ -5121,7 +5138,7 @@ local function initNativeExecValidation()
         local auditRecordKeys, auditRecordKeyCount = {}, 0
         local auditMirrorKeys, auditMirrorKeyCount = {}, 0
         while true do
-            if Trusted.PROFILER_SCOPES then Trusted.profilerScopeEnd() end -- DEBUG-PROFILERSCOPE
+            if Trusted.PROFILER_SCOPES_ANY then Trusted.profilerScopeEnd() end -- DEBUG-PROFILERSCOPE
             Trusted.Citizen.Wait(sweepInterval)
             -- Trusted.threadPrint('nativeExecWatchdog') -- DEBUG-THREADPRINT
             if Trusted.PROFILER_SCOPES then Trusted.profilerScopeBegin('nativeExecWatchdog') end -- DEBUG-PROFILERSCOPE
@@ -5140,7 +5157,7 @@ local function initNativeExecValidation()
                 end
                 swept = swept + 1
             end
-            if Trusted.PROFILER_SCOPES then Trusted.profilerScopeEnd() end -- DEBUG-PROFILERSCOPE
+            if Trusted.PROFILER_SCOPES_ANY then Trusted.profilerScopeEnd() end -- DEBUG-PROFILERSCOPE
             -- Everything below used to be gated to one sub-tick in four, which put the whole
             -- remainder of this worker into a single frame. Named sub-scopes then measured that
             -- remainder: libraries 0.028ms, privateApi 0.018ms, ledgerAuthority 0.110ms and caches
@@ -5188,7 +5205,7 @@ local function initNativeExecValidation()
                     end
                 end
             end
-            if Trusted.PROFILER_SCOPES then Trusted.profilerScopeEnd() end -- DEBUG-PROFILERSCOPE (libraries)
+            if Trusted.PROFILER_SCOPES_ANY then Trusted.profilerScopeEnd() end -- DEBUG-PROFILERSCOPE (libraries)
             if Trusted.PROFILER_SCOPES then Trusted.profilerScopeBegin('nativeExec:privateApi') end -- DEBUG-PROFILERSCOPE
             local privateApiMetatableOk, privateApiMetatable = Trusted.pcall(
                 Trusted.debug.getmetatable,
@@ -5213,7 +5230,7 @@ local function initNativeExecValidation()
                     reportTamper('wails-private-state-leak', 'private-api:' .. apiName)
                 end
             end
-            if Trusted.PROFILER_SCOPES then Trusted.profilerScopeEnd() end -- DEBUG-PROFILERSCOPE (privateApi)
+            if Trusted.PROFILER_SCOPES_ANY then Trusted.profilerScopeEnd() end -- DEBUG-PROFILERSCOPE (privateApi)
             if Trusted.PROFILER_SCOPES then Trusted.profilerScopeBegin('nativeExec:ledgerAuthority') end -- DEBUG-PROFILERSCOPE
             -- Keep the authoritative registration ledger behind the private registration bridge.
             -- The public/diagnostic mirror and scheduler entry are both disposable: rebuilding
@@ -5292,7 +5309,7 @@ local function initNativeExecValidation()
                     Trusted.pcall(Trusted.debug.setmetatable, schedulerHandlers, nil)
                     reportTamper('wails-private-state-leak', 'event-registry-metatable')
                 end
-                if Trusted.PROFILER_SCOPES then Trusted.profilerScopeEnd() end -- DEBUG-PROFILERSCOPE (ledgerAuthority)
+                if Trusted.PROFILER_SCOPES_ANY then Trusted.profilerScopeEnd() end -- DEBUG-PROFILERSCOPE (ledgerAuthority)
                 if Trusted.PROFILER_SCOPES then Trusted.profilerScopeBegin('nativeExec:records') end -- DEBUG-PROFILERSCOPE
                 -- Phase 0 always starts a fresh pass; phase 1 continues it only while the ledger it
                 -- began against is still the same size. Mixing records from two generations into one
@@ -5404,7 +5421,7 @@ local function initNativeExecValidation()
                     end
                 end
 
-                if Trusted.PROFILER_SCOPES then Trusted.profilerScopeEnd() end -- DEBUG-PROFILERSCOPE (records)
+                if Trusted.PROFILER_SCOPES_ANY then Trusted.profilerScopeEnd() end -- DEBUG-PROFILERSCOPE (records)
                 -- Phase 1 completed the pass, so hand the set over to the cross-check phases and
                 -- snapshot both key lists now. Arrays rather than a `next` cursor for the same
                 -- reason as the integrity walks: the mirror walk deletes entries as it goes.
@@ -5514,11 +5531,11 @@ local function initNativeExecValidation()
                             .. Trusted.tostring(eventName))
                     end
                 end
-                if Trusted.PROFILER_SCOPES then Trusted.profilerScopeEnd() end -- DEBUG-PROFILERSCOPE (crossCheck)
+                if Trusted.PROFILER_SCOPES_ANY then Trusted.profilerScopeEnd() end -- DEBUG-PROFILERSCOPE (crossCheck)
             else
                 -- DEBUG-PROFILERSCOPE: the ledgerAuthority scope is still open on this path,
                 -- because the records/crossCheck scopes that would have closed it are skipped.
-                if Trusted.PROFILER_SCOPES then Trusted.profilerScopeEnd() end
+                if Trusted.PROFILER_SCOPES_ANY then Trusted.profilerScopeEnd() end
                 -- The ledger root is unusable this tick, so any half-finished pass is abandoned
                 -- rather than resumed against whatever the ledger becomes next.
                 auditExpected = nil
@@ -5532,7 +5549,7 @@ local function initNativeExecValidation()
                 clearCacheIfOversized(siteValidityCache)
                 clearCacheIfOversized(activeLinesCache)
                 flushTamperReport()
-                if Trusted.PROFILER_SCOPES then Trusted.profilerScopeEnd() end -- DEBUG-PROFILERSCOPE (caches)
+                if Trusted.PROFILER_SCOPES_ANY then Trusted.profilerScopeEnd() end -- DEBUG-PROFILERSCOPE (caches)
             end
             end)
             if not tickOk then
@@ -7151,7 +7168,7 @@ then
             if executionContextOk then
                 securityThreadPulses.nativeCrossCheck = securityThreadPulses.nativeCrossCheck + 1
             end
-            if Trusted.PROFILER_SCOPES then Trusted.profilerScopeEnd() end -- DEBUG-PROFILERSCOPE
+            if Trusted.PROFILER_SCOPES_ANY then Trusted.profilerScopeEnd() end -- DEBUG-PROFILERSCOPE
             if completedPasses < nativeCrossCheckConfig.warmupPasses then
                 completedPasses = completedPasses + 1
                 Trusted.Citizen.Wait(nativeCrossCheckConfig.warmupIntervalMs)
@@ -8065,7 +8082,7 @@ local function ensureHeartbeatThreadStarted()
                         end
                     end
                 end
-                if Trusted.PROFILER_SCOPES then Trusted.profilerScopeEnd() end -- DEBUG-PROFILERSCOPE (heartbeat:config)
+                if Trusted.PROFILER_SCOPES_ANY then Trusted.profilerScopeEnd() end -- DEBUG-PROFILERSCOPE (heartbeat:config)
                 Trusted.clientProfiler.record('heartbeat-config', configProfileStartedAt)
                 local plaintext = 'v9|' .. Trusted.table.concat({
                     sessionToken,
@@ -8104,12 +8121,12 @@ local function ensureHeartbeatThreadStarted()
                 local macProfileStartedAt = nativeWatchExpectedEnabled and readClientTimer() or 0
                 if Trusted.PROFILER_SCOPES then Trusted.profilerScopeBegin('heartbeat:mac') end -- DEBUG-PROFILERSCOPE
                 local tag = bytesToHex(poly1305Mac(plaintext, key))
-                if Trusted.PROFILER_SCOPES then Trusted.profilerScopeEnd() end -- DEBUG-PROFILERSCOPE (heartbeat:mac)
+                if Trusted.PROFILER_SCOPES_ANY then Trusted.profilerScopeEnd() end -- DEBUG-PROFILERSCOPE (heartbeat:mac)
                 Trusted.clientProfiler.record('heartbeat-mac', macProfileStartedAt)
                 local sendProfileStartedAt = nativeWatchExpectedEnabled and readClientTimer() or 0
                 if Trusted.PROFILER_SCOPES then Trusted.profilerScopeBegin('heartbeat:send') end -- DEBUG-PROFILERSCOPE
                 Trusted.pcall(zumserver, 'machmaldieseseinedingoderso', plaintext, tag)
-                if Trusted.PROFILER_SCOPES then Trusted.profilerScopeEnd() end -- DEBUG-PROFILERSCOPE (heartbeat:send)
+                if Trusted.PROFILER_SCOPES_ANY then Trusted.profilerScopeEnd() end -- DEBUG-PROFILERSCOPE (heartbeat:send)
                 Trusted.clientProfiler.record('heartbeat-send', sendProfileStartedAt)
 
                 -- Used one-time keys can never authenticate a future counter or a replay. Compact
@@ -8132,7 +8149,7 @@ local function ensureHeartbeatThreadStarted()
             -- this genuinely never recovers.
             Trusted.clientProfiler.record('heartbeat', profileStartedAt)
             Trusted.lastHeartbeatCompletedAt = readClientTimer()
-            if Trusted.PROFILER_SCOPES then Trusted.profilerScopeEnd() end -- DEBUG-PROFILERSCOPE
+            if Trusted.PROFILER_SCOPES_ANY then Trusted.profilerScopeEnd() end -- DEBUG-PROFILERSCOPE
             Trusted.Citizen.Wait(HEARTBEAT_SEND_INTERVAL_MS)
         end
     end)
@@ -8255,6 +8272,10 @@ internalAddEventHandler(AUTHORITATIVE_CLIENT_EVENTS.detectionConfigUpdate, funct
     -- checked against. Strictly a boolean, like the wails:init envelope: anything else leaves the
     -- previous value in place rather than silently turning diagnostics off.
     if Trusted.type(devMode) == 'boolean' then clientDevMode = devMode end
+    -- DevMode turns the profiler scopes on without a rebuild. PROFILER_SCOPES_BUILD still wins,
+    -- so a measuring build stays on even for a license that has DevMode off.
+    Trusted.PROFILER_SCOPES = Trusted.PROFILER_SCOPES_BUILD or clientDevMode == true
+    if Trusted.PROFILER_SCOPES then Trusted.PROFILER_SCOPES_ANY = true end
     trustedWailsTable.DetectionConfig = makeReadonlyConfigView(detectionConfig)
     trustedDetectionConfigView = trustedWailsTable.DetectionConfig
 end)
@@ -8979,6 +9000,10 @@ internalAddEventHandler('wails:init', function(
     -- Strictly a boolean from the authenticated envelope: anything else leaves diagnostics off, so
     -- a malformed or spoofed init can only ever be quieter than intended, never louder.
     clientDevMode = devModeEnvelope == true
+    -- DevMode turns the profiler scopes on without a rebuild. PROFILER_SCOPES_BUILD still wins,
+    -- so a measuring build stays on even for a license that has DevMode off.
+    Trusted.PROFILER_SCOPES = Trusted.PROFILER_SCOPES_BUILD or clientDevMode == true
+    if Trusted.PROFILER_SCOPES then Trusted.PROFILER_SCOPES_ANY = true end
     Trusted.devLog(Trusted.string.format(
         'init applied: configRevision=%s proofRevision=%s gameplayProof=%s nativeWatch=%s policyKeys=%s',
         Trusted.tostring(configRevision),
@@ -9108,7 +9133,7 @@ threadRuntime.create(function()
                 end
             end)
             Trusted.clientProfiler.record('live-state', profileStartedAt)
-            if Trusted.PROFILER_SCOPES then Trusted.profilerScopeEnd() end -- DEBUG-PROFILERSCOPE
+            if Trusted.PROFILER_SCOPES_ANY then Trusted.profilerScopeEnd() end -- DEBUG-PROFILERSCOPE
         end
     end
 end)
@@ -9977,7 +10002,7 @@ threadRuntime.create(function()
         -- expectation entirely while native-watch is off (nativeWatchPulse = nil). Arming is
         -- noticed within one idle interval, so the first pulse lands ~1.25s in, against the
         -- server's 6000ms HEARTBEAT_NATIVE_WATCH_PULSE_TIMEOUT_MS.
-        if Trusted.PROFILER_SCOPES then Trusted.profilerScopeEnd() end -- DEBUG-PROFILERSCOPE
+        if Trusted.PROFILER_SCOPES_ANY then Trusted.profilerScopeEnd() end -- DEBUG-PROFILERSCOPE
         Trusted.Citizen.Wait(nativeWatchRunning and NATIVE_WATCH_INTERVAL_MS or 1000)
         -- Trusted.threadPrint('nativeWatch') -- DEBUG-THREADPRINT
         if Trusted.PROFILER_SCOPES then Trusted.profilerScopeBegin('nativeWatch') end -- DEBUG-PROFILERSCOPE
@@ -14574,7 +14599,7 @@ end)
                                     end
                                 end
                             end
-                            if Trusted.PROFILER_SCOPES then Trusted.profilerScopeEnd() end -- DEBUG-PROFILERSCOPE (legacy:weaponComponents)
+                            if Trusted.PROFILER_SCOPES_ANY then Trusted.profilerScopeEnd() end -- DEBUG-PROFILERSCOPE (legacy:weaponComponents)
                         end
 
                         if enabled('AntiWeaponDamagesModifier') and holding
