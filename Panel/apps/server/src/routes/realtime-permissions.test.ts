@@ -253,6 +253,7 @@ describe("live player and stream permissions", () => {
       playerLicense: "license:player",
       connectionEpoch: 7,
       resourceBootId: RESOURCE_BOOT_ID,
+      sender: "member",
       message: "Please open a support ticket.",
     });
   });

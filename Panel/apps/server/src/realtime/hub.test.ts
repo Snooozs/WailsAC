@@ -77,6 +77,7 @@ describe("required downstream publishing", () => {
       publishDownstreamEventRequired("license-1", {
         type: "player:message",
         serverId: 42,
+        sender: "member",
         message: "Hello",
       })
     ).rejects.toThrow("no_downstream_subscriber:license-1");

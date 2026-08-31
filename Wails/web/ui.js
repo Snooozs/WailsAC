@@ -581,6 +581,229 @@
 
 // === WAILS SECURE TRANSPORT (browser) END ===
 
+// === WAILS PRIVATE ADMIN MESSAGE (browser) START ===
+// A Multistream message is already bound to one exact live connection by the Panel and FXServer.
+// This final local-only layer renders the supplied Figma card in that player's NUI. Messages are
+// queued with a hard cap so repeated staff actions cannot create an unbounded browser backlog.
+(function () {
+  'use strict';
+
+  const DESIGN_WIDTH = 1920;
+  const ENTER_MS = 700;
+  const DISPLAY_MS = 3000;
+  const EXIT_MS = 520;
+  const MAX_QUEUE = 8;
+  const MESSAGE_CSS = `
+@keyframes wam-enter {
+  0% { opacity: 0; transform: translateY(-178px) scale(.985); filter: blur(1.5px); }
+  72% { opacity: 1; transform: translateY(4px) scale(1); filter: blur(0); }
+  100% { opacity: 1; transform: translateY(0) scale(1); filter: blur(0); }
+}
+@keyframes wam-exit {
+  0% { opacity: 1; transform: translateY(0) scale(1); filter: blur(0); }
+  100% { opacity: 0; transform: translateY(-178px) scale(.985); filter: blur(1px); }
+}
+
+#wails-admin-message-stage {
+  position: fixed; left: 0; top: 0; width: 1920px; height: 220px;
+  pointer-events: none; z-index: 2147483001; transform-origin: 0 0;
+}
+#wails-admin-message-stage * { box-sizing: border-box; }
+
+.wam {
+  position: absolute; top: 33px; left: 0; right: 0; margin: 0 auto;
+  width: 305px; height: 112px; opacity: 0;
+  transform: translateY(-178px) scale(.985); transform-origin: 50% 0;
+  will-change: transform, opacity, filter;
+  font-family: "Gilroy", "Segoe UI Semibold", "Segoe UI", Tahoma, Arial, sans-serif;
+  font-weight: 700; text-rendering: geometricPrecision; -webkit-font-smoothing: antialiased;
+}
+.wam--entering { animation: wam-enter 700ms cubic-bezier(.16, 1, .3, 1) forwards; }
+.wam--visible { opacity: 1; transform: translateY(0) scale(1); filter: none; }
+.wam--leaving { animation: wam-exit 520ms cubic-bezier(.4, 0, .8, .2) forwards; }
+
+.wam__surface {
+  position: absolute; inset: 0; overflow: hidden; border-radius: 6px;
+  border: 1px solid rgba(255, 96, 96, .035);
+  background: radial-gradient(closest-side at 50% 47%,
+    rgba(1, 0, 0, .98) 0%, rgba(14, 0, 0, .985) 58%, rgba(42, 0, 0, .99) 100%);
+  box-shadow: 0 9px 24px rgba(16, 0, 0, .24), inset 0 1px 0 rgba(255, 255, 255, .018);
+}
+.wam__logo {
+  position: absolute; z-index: 1; top: -18px; left: 79px; width: 146px; height: 146px;
+  object-fit: contain; opacity: .82;
+  filter: saturate(1.12) brightness(1.25) contrast(1.08);
+}
+.wam__title, .wam__sender, .wam__message, .wam__disclaimer {
+  position: absolute; z-index: 2; margin: 0; width: 100%; text-align: center;
+}
+.wam__title {
+  top: 6px; color: rgba(156, 0, 0, .8); font-size: 12px; line-height: 12px;
+}
+.wam__sender {
+  top: 30px; padding: 0 6px; overflow: hidden; color: #999; font-size: 12px;
+  line-height: 13px; white-space: nowrap; text-overflow: ellipsis;
+}
+.wam__message {
+  top: 62px; left: 14px; width: 277px; height: 30px; overflow: hidden;
+  display: flex; align-items: center; justify-content: center; color: #999;
+  font-size: 12px; line-height: 13px; overflow-wrap: anywhere;
+}
+.wam__message[data-long="1"] { font-size: 10px; line-height: 10px; }
+.wam__disclaimer {
+  top: 97px; color: rgba(81, 81, 81, .3); font-size: 8px; line-height: 8px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .wam--entering, .wam--leaving { animation-duration: 1ms; }
+}
+`;
+
+  let stage = null;
+  let card = null;
+  let logoEl = null;
+  let senderEl = null;
+  let messageEl = null;
+  let playing = false;
+  const queue = [];
+
+  function wait(ms) {
+    return new Promise((resolve) => {
+      const startedAt = performance.now();
+      (function frame(now) {
+        if (now - startedAt >= ms) resolve();
+        else requestAnimationFrame(frame);
+      })(startedAt);
+    });
+  }
+
+  function applyScale() {
+    if (!stage) return;
+    let scale = (window.innerWidth || DESIGN_WIDTH) / DESIGN_WIDTH;
+    if (!isFinite(scale) || scale <= 0) scale = 1;
+    stage.style.zoom = String(scale);
+  }
+
+  function build() {
+    if (stage || !document.body) return;
+    try {
+      const sheet = new CSSStyleSheet();
+      sheet.replaceSync(MESSAGE_CSS);
+      document.adoptedStyleSheets = document.adoptedStyleSheets.concat([sheet]);
+    } catch (err) {
+      return;
+    }
+
+    stage = document.createElement('div');
+    stage.id = 'wails-admin-message-stage';
+    stage.setAttribute('aria-live', 'polite');
+
+    card = document.createElement('section');
+    card.className = 'wam';
+
+    const surface = document.createElement('div');
+    surface.className = 'wam__surface';
+
+    logoEl = document.createElement('img');
+    logoEl.className = 'wam__logo';
+    logoEl.alt = '';
+    const sessionLogo = document.querySelector('.wst__logo');
+    if (sessionLogo && typeof sessionLogo.src === 'string') logoEl.src = sessionLogo.src;
+
+    const title = document.createElement('p');
+    title.className = 'wam__title';
+    title.textContent = 'WAILS ANTICHEAT';
+
+    senderEl = document.createElement('p');
+    senderEl.className = 'wam__sender';
+
+    messageEl = document.createElement('p');
+    messageEl.className = 'wam__message';
+
+    const disclaimer = document.createElement('p');
+    disclaimer.className = 'wam__disclaimer';
+    disclaimer.textContent = 'This Message has not been sent by Wails';
+
+    card.appendChild(surface);
+    card.appendChild(logoEl);
+    card.appendChild(title);
+    card.appendChild(senderEl);
+    card.appendChild(messageEl);
+    card.appendChild(disclaimer);
+    stage.appendChild(card);
+    document.body.appendChild(stage);
+
+    applyScale();
+    window.addEventListener('resize', applyScale);
+    // Other DOMContentLoaded listeners in this same bundled file build the join toast/logo after
+    // this block. One frame of deferral lets an unusually early queued message reuse that logo.
+    requestAnimationFrame(showNext);
+  }
+
+  function normalizedSender(value) {
+    const trimmed = value.trim();
+    if (trimmed.length <= 12) return trimmed;
+    return trimmed.slice(0, 10) + '..';
+  }
+
+  async function showNext() {
+    if (playing || !card || queue.length === 0) return;
+    playing = true;
+    const next = queue.shift();
+
+    // The join toast owns the bundled/optionally remote-themed logo. Resolve it only when a
+    // message is shown because this block is intentionally loaded before the join-toast block.
+    const sessionLogo = document.querySelector('.wst__logo');
+    if (logoEl && sessionLogo && typeof sessionLogo.src === 'string') {
+      logoEl.src = sessionLogo.src;
+    }
+
+    senderEl.textContent = `Server Admin (${normalizedSender(next.sender)}) has sent you a Message`;
+    messageEl.textContent = `\u201c${next.message}\u201d`;
+    messageEl.dataset.long = next.message.length > 56 ? '1' : '0';
+
+    card.className = 'wam';
+    void card.offsetWidth;
+    card.className = 'wam wam--entering';
+    await wait(ENTER_MS);
+    card.className = 'wam wam--visible';
+    await wait(DISPLAY_MS);
+    card.className = 'wam wam--leaving';
+    await wait(EXIT_MS);
+    card.className = 'wam';
+    playing = false;
+    showNext();
+  }
+
+  function enqueue(sender, text) {
+    const cleanSender = sender.trim();
+    const cleanText = text.trim();
+    if (!cleanSender || !cleanText || cleanSender.length > 64 || cleanText.length > 300) return;
+    if (/[\u0000-\u001f\u007f]/.test(cleanSender) || /[\u0000-\u001f\u007f]/.test(cleanText)) return;
+    if (queue.length >= MAX_QUEUE) queue.shift();
+    queue.push({ sender: cleanSender, message: cleanText });
+    showNext();
+  }
+
+  function boot() {
+    build();
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', boot);
+  } else {
+    boot();
+  }
+
+  window.addEventListener('message', (event) => {
+    const message = event.data;
+    if (!message || message.type !== 'wails_admin_message') return;
+    if (typeof message.sender !== 'string' || typeof message.message !== 'string') return;
+    enqueue(message.sender, message.message);
+  });
+})();
+// === WAILS PRIVATE ADMIN MESSAGE (browser) END ===
+
 // FiveM NUI page (the in-game CEF browser overlay, loaded via fxmanifest.lua's ui_page) —
 // this is the actual video SOURCE + WebRTC answer side for multistream/live spectate.
 //

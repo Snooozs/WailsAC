@@ -13663,8 +13663,9 @@ AddEventHandler('wails:push:player:kick', function(capability, payloadJson)
     DropPlayer(serverId, '[WailsAC]\nYou were kicked by a server administrator.')
 end)
 
--- Panel-initiated private chat messages use the same connection-bound target identity as live
--- moderation actions. `chat:addMessage` is targeted at one server id, never broadcast with -1.
+-- Panel-initiated private messages use the same connection-bound target identity as live
+-- moderation actions. Delivery then enters this player's encrypted server-to-client control
+-- session and the client mirrors it into the existing NUI page; there is no broadcast event.
 AddEventHandler('wails:push:player:message', function(capability, payloadJson)
     if not guardInternalEvent(capability, 'wails:push:player:message') then return end
     local data = decodeJsonTable(payloadJson)
@@ -13686,13 +13687,21 @@ AddEventHandler('wails:push:player:message', function(capability, payloadJson)
         return
     end
 
-    local sent, sendError = pcall(TriggerClientEvent, 'chat:addMessage', serverId, {
-        color = { 239, 68, 68 },
-        multiline = true,
-        args = { 'Wails Admin', data.message },
-    })
-    if not sent then
-        logDev('player:message delivery failed: ' .. tostring(sendError))
+    if type(data.sender) ~= 'string'
+        or #data.sender < 1
+        or #data.sender > 64
+        or data.sender:find('[%c]')
+        or data.sender:find('%S') == nil
+    then
+        logDev('player:message rejected malformed sender')
+        return
+    end
+
+    if not sendSecureControl(serverId, 'admin_message', {
+        sender = data.sender,
+        message = data.message,
+    }) then
+        logDev('player:message encrypted NUI delivery failed')
     end
 end)
 

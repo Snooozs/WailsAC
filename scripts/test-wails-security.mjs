@@ -4033,8 +4033,12 @@ for (const eventName of [
 const privateMessageHandlerStart = server.indexOf("AddEventHandler('wails:push:player:message'");
 const privateMessageHandler = server.slice(privateMessageHandlerStart, privateMessageHandlerStart + 1800);
 assert.match(privateMessageHandler, /resolveBoundPlayerTarget\(data, 'serverId'\)/);
-assert.match(privateMessageHandler, /TriggerClientEvent, 'chat:addMessage', serverId/);
-assert.doesNotMatch(privateMessageHandler, /TriggerClientEvent, 'chat:addMessage', -1/);
+assert.match(privateMessageHandler, /sendSecureControl\(serverId, 'admin_message'/);
+assert.doesNotMatch(privateMessageHandler, /chat:addMessage/);
+assert.match(client, /secureControlHandlers\.admin_message\s*=\s*function/);
+assert.match(client, /type\s*=\s*'wails_admin_message'/);
+assert.match(nui, /message\.type\s*!==\s*'wails_admin_message'/);
+assert.match(nui, /const DISPLAY_MS = 3000/);
 
 // Signed update data is revalidated at the Lua write boundary; only the complete current resource
 // set may reach SaveResourceFile. ui.html is part of both local and Panel integrity boundaries.

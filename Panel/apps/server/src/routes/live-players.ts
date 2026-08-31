@@ -300,6 +300,7 @@ livePlayersRouter.post("/licenses/:id/live-players/:serverId/message", async (re
       playerLicense: target.playerLicense,
       connectionEpoch: target.connectionEpoch,
       resourceBootId: target.resourceBootId,
+      sender: req.user!.username,
       message: parsed.data.message,
     });
   } catch (error) {

@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Wails production DM preview</title>
+  <style>
+    * { box-sizing: border-box; }
+    html, body { width: 100%; height: 100%; margin: 0; overflow: hidden; }
+    body {
+      background: #d9c0b5 url("./assets/game-background.png") center / cover no-repeat;
+    }
+    iframe { position: fixed; inset: 0; width: 100%; height: 100%; border: 0; }
+    button {
+      position: fixed; right: 16px; bottom: 16px; z-index: 2;
+      border: 1px solid rgba(255, 255, 255, .16); border-radius: 4px;
+      padding: 9px 12px; color: rgba(255, 255, 255, .82);
+      background: rgba(8, 8, 9, .72); font: 700 12px/1 Arial, sans-serif;
+      cursor: pointer;
+    }
+  </style>
+</head>
+<body>
+  <iframe id="nui" title="Wails production NUI"></iframe>
+  <button id="replay" type="button">Replay production message</button>
+  <script>
+    const frame = document.getElementById("nui");
+    const payload = {
+      type: "wails_admin_message",
+      sender: "LongNameAdministrator",
+      message: "Hey this is a test Message!",
+    };
+    function replay() {
+      frame.contentWindow.postMessage(payload, "*");
+    }
+    frame.addEventListener("load", () => window.setTimeout(replay, 250));
+    document.getElementById("replay").addEventListener("click", replay);
+    frame.srcdoc = `<!doctype html><html><head><meta charset="utf-8"></head><body>
+      <script>window.GetParentResourceName = () => "Wails";<\/script>
+      <script src="/Wails/web/ui.js"><\/script>
+    </body></html>`;
+  </script>
+</body>
+</html>

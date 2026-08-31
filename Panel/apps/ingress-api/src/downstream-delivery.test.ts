@@ -76,6 +76,7 @@ describe("downstream delivery protocol", () => {
       playerLicense: "license:player",
       connectionEpoch: 7,
       resourceBootId: "b".repeat(64),
+      sender: "member",
       message: "Hello from the administration team.",
     };
 

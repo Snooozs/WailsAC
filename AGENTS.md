@@ -329,7 +329,10 @@ wiederverwendet, keine Änderung an `ingress-api`/`ingress.js` nötig.
 Identität `(serverId, playerLicense, connectionEpoch, resourceBootId)` erneut an den aktuellen
 Spieler, bevor `server.lua` handelt; eine alte Browserkarte kann nach Wiederverwendung derselben
 numerischen FiveM-ID kein neues Ziel treffen. `player:message` liefert höchstens 300 Zeichen über
-`chat:addMessage` ausschließlich an die aufgelöste Spieler-ID und verwendet nie `-1`/Broadcast.
+die verschlüsselte, spielergebundene S2C-Control-Session an genau diesen Client. `client.lua`
+validiert Absender und Text erneut und reicht beides ausschließlich an die lokale NUI weiter;
+`web/ui.js` zeigt die Figma-basierte Wails-Nachrichtenkarte drei Sekunden lang an. Es gibt weder
+`chat:addMessage` noch einen `-1`-/Server-Broadcast.
 
 **Wails-Konsolenbefehle und Ban-IDs (2026-08-02):** `wails` ohne Argument ist identisch zu
 `wails help` und zeigt Resource-Version sowie `ban`, `unban`, `install` und `uninstall`. Die

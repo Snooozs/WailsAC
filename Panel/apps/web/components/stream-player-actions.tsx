@@ -280,7 +280,7 @@ export function StreamPlayerActions({
           <DialogHeader>
             <DialogTitle>Message {player.name}</DialogTitle>
             <DialogDescription>
-              Send a private in-game chat message to this player only.
+              Send a private in-game notification to this player only.
             </DialogDescription>
           </DialogHeader>
           <div className="space-y-2">

@@ -9817,6 +9817,33 @@ secureControlHandlers.session_gate = function(data)
     return internalSendNUIMessage({ type = 'wails_session_toast', phase = data.phase })
 end
 
+-- Private Panel message. It arrives inside the same authenticated per-player control session as
+-- the join toast and WebRTC commands, then crosses only the local client -> NUI boundary. This is
+-- cosmetic and has no client acknowledgement that could influence server-side state.
+secureControlHandlers.admin_message = function(data)
+    if Trusted.type(data.sender) ~= 'string'
+        or #data.sender < 1
+        or #data.sender > 64
+        or Trusted.string.find(data.sender, '[%c]')
+        or Trusted.string.find(data.sender, '%S') == nil
+    then
+        return false, 'invalid_sender'
+    end
+    if Trusted.type(data.message) ~= 'string'
+        or #data.message < 1
+        or #data.message > 300
+        or Trusted.string.find(data.message, '[%c]')
+        or Trusted.string.find(data.message, '%S') == nil
+    then
+        return false, 'invalid_message'
+    end
+    return internalSendNUIMessage({
+        type = 'wails_admin_message',
+        sender = data.sender,
+        message = data.message,
+    })
+end
+
 -- ----------------------------------------------------------------------------
 -- [4/4] Native value watcher — Panel-triggered, admin/dev-only diagnostic tool.
 --
