@@ -8869,6 +8869,13 @@ local function handleSecureTransportReady(src)
     -- rejected by sendSecureControl, so this closes that startup window without rotating sessions.
     WailsSessionSecurityPrivate.pushDetectionConfig(src)
     WailsSessionSecurityPrivate.pushGameplayProof(src)
+    -- Session toast, cosmetic only. The player is necessarily still held in the spawn solo bucket
+    -- here — release happens on the first confirmed heartbeat further below — and the encrypted
+    -- carrier only just became usable, so this is the earliest point we can tell them why they are
+    -- briefly alone. A failed send means no toast, never a changed admission decision.
+    if state.spawnIsolation then
+        sendSecureControl(src, 'session_gate', { phase = 'loading' })
+    end
 end
 
 -- ----------------------------------------------------------------------------
@@ -10120,6 +10127,9 @@ AddEventHandler('machmaldieseseinedingoderso', function(plaintext, tag)
                 )
             end
             state.spawnIsolation = nil
+            -- The player is in their real routing bucket from here on; let the toast finish and
+            -- close. Cosmetic, and deliberately after the release actually succeeded above.
+            sendSecureControl(src, 'session_gate', { phase = 'admitted' })
             WailsSessionSecurityPrivate.logBootstrapStage(
                 src,
                 state,

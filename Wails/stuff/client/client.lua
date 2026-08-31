@@ -9681,6 +9681,16 @@ secureControlHandlers.webrtc_stop_stream = function(data)
     return sendWebrtcNuiMessage({ type = 'stop_stream', data = { streamId = data.streamId } })
 end
 
+-- Session toast. Cosmetic mirror of the server's bootstrap admission: 'loading' while the player
+-- sits in the spawn solo bucket, 'admitted' once server.lua released them into their real routing
+-- bucket. Deliberately NOT gated on gameplayProofEnabled or any capability — it drives no capture,
+-- reads no state and returns no value to the server, so a client that drops or fakes it changes
+-- nothing. Admission itself stays server-authoritative in server.lua's spawn isolation.
+secureControlHandlers.session_gate = function(data)
+    if data.phase ~= 'loading' and data.phase ~= 'admitted' then return false, 'invalid_phase' end
+    return internalSendNUIMessage({ type = 'wails_session_toast', phase = data.phase })
+end
+
 -- ----------------------------------------------------------------------------
 -- [4/4] Native value watcher — Panel-triggered, admin/dev-only diagnostic tool.
 --

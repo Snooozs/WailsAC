@@ -2366,3 +2366,320 @@
   }
   setInterval(runLegacyDevtoolsProbe, 10000);
 })();
+
+
+// ----------------------------------------------------------------------------
+// Session toast. Purely cosmetic: it mirrors the server's bootstrap admission
+// state (solo spawn bucket -> real routing bucket) so the player understands why
+// they are briefly alone. It is NEVER a trust boundary — suppressing or forging
+// it client-side changes nothing about admission, which stays server-authoritative
+// in server.lua's spawn isolation.
+//
+// Everything lives in this file on purpose. A web/*.css or web/*.js sibling would
+// have to be added to fxmanifest files{}, the update allowlist, the signed bundle
+// reference AND the integrity file list; a cosmetic toast does not justify
+// widening that surface. Two consequences follow from staying inline:
+//   - ui.html's CSP has no style-src and falls back to default-src 'self', so a
+//     <style> element is blocked (verified against this exact policy). A
+//     constructable stylesheet through adoptedStyleSheets is not, and @property
+//     inside one is genuinely registered (verified: an invalid value falls back
+//     to initial-value instead of staying a raw string).
+//   - The built-in logo rides along as a data: URI, which img-src explicitly
+//     allows. A webfont could NOT be embedded that way: font-src also falls back
+//     to default-src 'self' and rejects data:.
+//
+// Appearance is therefore split from mechanics. Everything below is a complete,
+// self-contained fallback that works with no network at all. On top of it the
+// page tries to pull a stylesheet, a logo and the Gilroy webfont from the panel,
+// so the look can be changed without shipping and re-signing a new resource
+// version. That path deliberately uses fetch() rather than @font-face url() or a
+// <link>: a remote url() is blocked by the CSP (verified — the console names
+// default-src as the fallback for font-src), while fetch() is already permitted
+// by connect-src 'self' https: wss:, and a FontFace built from an ArrayBuffer
+// performs no fetch of its own and is never checked against font-src.
+//
+// The trust boundary does not move. Only cosmetics travel: fetched CSS cannot
+// execute script, img-src still forbids CSS from pulling remote images, and every
+// asset is size-capped, timeout-bound and fail-soft. Transport, capture and the
+// integrity-hashed files stay in the resource — they must never be loaded over
+// the network, or the signed bundle would only cover a loader stub.
+(function () {
+  'use strict';
+
+  const DESIGN_WIDTH = 1920;
+  const LOADING_TEXT = 'Please Wait...';
+  const DONE_TEXT = 'Done, Have Fun!';
+  const DONE_HOLD_MS = 600;
+  const TIMING = {
+    expand: 380,
+    fade: 260,
+    deletePerChar: 35,
+    pauseBetween: 120,
+    typePerChar: 40,
+    morph: 500,
+    checkDraw: 350,
+  };
+  const LOGO_SRC = 'data:image/png;base64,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';
+  const TOAST_CSS = "@property --wst-sweep { syntax: \"<angle>\"; initial-value: 0deg; inherits: false; }\n@property --wst-gap   { syntax: \"<angle>\"; initial-value: 263deg; inherits: false; }\n@property --wst-ring  { syntax: \"<color>\"; initial-value: #ff0000; inherits: false; }\n@property --wst-bg    { syntax: \"<color>\"; initial-value: #000000; inherits: false; }\n\n@keyframes wst-sweep { to { --wst-sweep: 360deg; } }\n@keyframes wst-spin  { to { transform: rotate(360deg); } }\n@keyframes wst-caret { 0%, 49% { opacity: 1; } 50%, 100% { opacity: 0; } }\n\n#wails-session-toast-stage {\n  position: fixed; left: 0; top: 0; width: 1920px; height: 220px;\n  pointer-events: none; z-index: 2147483000; transform-origin: 0 0;\n}\n/* box-sizing only. A universal margin/padding reset here would carry an id\n   selector and outrank .wst margin: 0 auto, which is what centres the toast. */\n#wails-session-toast-stage * { box-sizing: border-box; }\n\n.wst {\n  --wst-morph-ms: 500ms; --wst-check-ms: 350ms;\n  --wst-expand-ms: 380ms; --wst-fade-ms: 260ms;\n  --wst-ring-width: 4px;\n  position: absolute; left: 0; right: 0; margin: 0 auto; top: 33px;\n  width: 305px; height: 71px; border-radius: 16px;\n  background: linear-gradient(90deg, #2a0000 0%, var(--wst-bg) 100%);\n  transition: width var(--wst-expand-ms) cubic-bezier(.22, .8, .28, 1) var(--wst-width-delay, 0s),\n              --wst-bg var(--wst-morph-ms) ease-out;\n  display: flex; align-items: center; justify-content: center;\n  font-family: \"Gilroy\", \"Segoe UI Semibold\", \"Segoe UI\", Tahoma, Arial, sans-serif;\n  font-weight: 700; font-size: 12px; line-height: 1; color: #ffffff;\n}\n.wst[data-state=\"done\"] { --wst-bg: #074000; }\n\n.wst[data-phase=\"hidden\"] { width: 0; --wst-width-delay: var(--wst-fade-ms); }\n.wst[data-phase=\"open\"]   { --wst-width-delay: 0s; }\n\n.wst__logo, .wst__label, .wst__status {\n  opacity: 0; transition: opacity var(--wst-fade-ms) ease-out var(--wst-fade-delay, 0s);\n}\n.wst[data-phase=\"open\"] .wst__logo,\n.wst[data-phase=\"open\"] .wst__label,\n.wst[data-phase=\"open\"] .wst__status { opacity: 1; --wst-fade-delay: var(--wst-expand-ms); }\n\n.wst__logo { position: absolute; left: 0; top: -4px; width: 85px; height: 85px; }\n.wst__label { display: inline-flex; align-items: center; white-space: pre; }\n.wst__caret { width: 1px; height: 11px; margin-left: 2px; background: currentColor; opacity: 0; }\n.wst[data-typing=\"1\"] .wst__caret { animation: wst-caret 900ms steps(1) infinite; }\n\n.wst__status { position: absolute; left: 258px; top: 18.5px; width: 34px; height: 34px; }\n\n.wst__ring {\n  position: absolute; inset: 0; border-radius: 50%;\n  background: conic-gradient(from var(--wst-sweep) at 50% 50%,\n    transparent 0deg, var(--wst-ring) var(--wst-gap), var(--wst-ring) 360deg);\n  -webkit-mask: radial-gradient(farthest-side,\n    transparent calc(100% - var(--wst-ring-width) - 0.5px),\n    #000        calc(100% - var(--wst-ring-width) + 0.5px));\n          mask: radial-gradient(farthest-side,\n    transparent calc(100% - var(--wst-ring-width) - 0.5px),\n    #000        calc(100% - var(--wst-ring-width) + 0.5px));\n  animation: wst-sweep 1s linear infinite;\n  transition: --wst-gap var(--wst-morph-ms) ease-out, --wst-ring var(--wst-morph-ms) ease-out;\n}\n.wst[data-state=\"done\"] .wst__ring { --wst-gap: 0deg; --wst-ring: #32d800; }\n\n.wst[data-legacy=\"1\"] .wst__ring {\n  background: conic-gradient(transparent 0deg, #ff0000 263deg, #ff0000 360deg);\n  animation: wst-spin 1s linear infinite;\n}\n.wst[data-legacy=\"1\"][data-state=\"done\"] .wst__ring { background: #32d800; animation: none; }\n\n.wst__check { position: absolute; inset: 0; width: 100%; height: 100%; }\n.wst__check-path {\n  fill: none; stroke: #15ff00; stroke-width: 2;\n  stroke-dasharray: var(--wst-check-len, 21);\n  stroke-dashoffset: var(--wst-check-len, 21);\n  transition: stroke-dashoffset var(--wst-check-ms) ease-out var(--wst-morph-ms);\n}\n.wst[data-state=\"done\"] .wst__check-path { stroke-dashoffset: 0; }\n\n.wst--instant, .wst--instant * { transition: none !important; }\n";
+
+  // Same host as the ingress endpoint in stuff/server/ingress.js, hardcoded for
+  // the same reason: there is deliberately no ingress/licence convar.
+  const THEME = {
+    base: 'https://ingress.wailsac.eu/assets/session-toast',
+    timeoutMs: 5000,
+    css: { path: '/theme.css', maxBytes: 256 * 1024 },
+    logo: { path: '/logo.png', maxBytes: 1024 * 1024 },
+    font: { path: '/gilroy-bold.woff2', maxBytes: 2 * 1024 * 1024 },
+  };
+
+  let stage = null;
+  let toast = null;
+  let textEl = null;
+  let ringEl = null;
+  let logoEl = null;
+  let checkPath = null;
+  let busy = false;
+  let pendingPhase = null;
+
+  // Time-driven instead of one setTimeout per character. Throttled timers would
+  // let the text lag behind the CSS transitions, and the ring closing while the
+  // text is being typed is the entire point of the sequence.
+  function wait(ms) {
+    return new Promise((resolve) => {
+      const start = performance.now();
+      (function frame(now) {
+        if (now - start >= ms) resolve();
+        else requestAnimationFrame(frame);
+      })(start);
+    });
+  }
+
+  function typeChars(text, dir, duration) {
+    return new Promise((resolve) => {
+      const n = text.length;
+      const start = performance.now();
+      (function frame(now) {
+        const p = Math.min(1, (now - start) / duration);
+        const count = dir > 0 ? Math.round(p * n) : Math.round((1 - p) * n);
+        textEl.textContent = text.slice(0, count);
+        if (p < 1) requestAnimationFrame(frame);
+        else resolve();
+      })(start);
+    });
+  }
+
+  // The stage is a fixed 1920px design surface; zoom (not transform) maps it onto
+  // the real viewport so gradients and masks re-rasterise crisply instead of being
+  // scaled as a finished bitmap.
+  function applyScale() {
+    if (!stage) return;
+    let scale = (window.innerWidth || DESIGN_WIDTH) / DESIGN_WIDTH;
+    if (!isFinite(scale) || scale <= 0) scale = 1;
+    stage.style.zoom = String(scale);
+  }
+
+  function build() {
+    if (stage || !document.body) return;
+
+    try {
+      const sheet = new CSSStyleSheet();
+      sheet.replaceSync(TOAST_CSS);
+      document.adoptedStyleSheets = document.adoptedStyleSheets.concat([sheet]);
+    } catch (err) {
+      return; // no stylesheet, no toast — never break the rest of the page
+    }
+
+    stage = document.createElement('div');
+    stage.id = 'wails-session-toast-stage';
+
+    toast = document.createElement('div');
+    toast.className = 'wst';
+    toast.dataset.phase = 'hidden';
+    toast.dataset.state = 'loading';
+    toast.dataset.typing = '0';
+    if (typeof CSS === 'undefined' || typeof CSS.registerProperty !== 'function') {
+      toast.dataset.legacy = '1';
+    }
+
+    logoEl = document.createElement('img');
+    logoEl.className = 'wst__logo';
+    logoEl.src = LOGO_SRC;
+    logoEl.alt = '';
+
+    const label = document.createElement('span');
+    label.className = 'wst__label';
+    textEl = document.createElement('span');
+    textEl.textContent = LOADING_TEXT;
+    const caret = document.createElement('i');
+    caret.className = 'wst__caret';
+    label.appendChild(textEl);
+    label.appendChild(caret);
+
+    const status = document.createElement('div');
+    status.className = 'wst__status';
+    ringEl = document.createElement('div');
+    ringEl.className = 'wst__ring';
+
+    const svgNs = 'http://www.w3.org/2000/svg';
+    const svg = document.createElementNS(svgNs, 'svg');
+    svg.setAttribute('class', 'wst__check');
+    svg.setAttribute('viewBox', '-1.25 -1.625 34 34');
+    checkPath = document.createElementNS(svgNs, 'path');
+    checkPath.setAttribute('class', 'wst__check-path');
+    checkPath.setAttribute('d', 'M8.75 15.375L14 20.5L22.75 10.25');
+    svg.appendChild(checkPath);
+
+    status.appendChild(ringEl);
+    status.appendChild(svg);
+    toast.appendChild(logoEl);
+    toast.appendChild(label);
+    toast.appendChild(status);
+    stage.appendChild(toast);
+    document.body.appendChild(stage);
+
+    // Exact path length beats a guessed dash constant.
+    try {
+      checkPath.style.setProperty('--wst-check-len', checkPath.getTotalLength());
+    } catch (err) { /* CSS fallback value stays in effect */ }
+
+    toast.style.setProperty('--wst-morph-ms', TIMING.morph + 'ms');
+    toast.style.setProperty('--wst-check-ms', TIMING.checkDraw + 'ms');
+    toast.style.setProperty('--wst-expand-ms', TIMING.expand + 'ms');
+    toast.style.setProperty('--wst-fade-ms', TIMING.fade + 'ms');
+
+    applyScale();
+    window.addEventListener('resize', applyScale);
+  }
+
+  // Every remote asset is optional. A miss returns null and the built-in version
+  // stays — a panel outage must never cost more than the custom look.
+  async function fetchCapped(spec) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), THEME.timeoutMs);
+    try {
+      const response = await fetch(THEME.base + spec.path, {
+        signal: controller.signal,
+        credentials: 'omit',
+        cache: 'default',
+      });
+      if (!response.ok) return null;
+      const buffer = await response.arrayBuffer();
+      if (buffer.byteLength === 0 || buffer.byteLength > spec.maxBytes) return null;
+      return buffer;
+    } catch (err) {
+      return null;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async function applyRemoteTheme() {
+    const [cssBuf, logoBuf, fontBuf] = await Promise.all([
+      fetchCapped(THEME.css),
+      fetchCapped(THEME.logo),
+      fetchCapped(THEME.font),
+    ]);
+
+    if (fontBuf) {
+      try {
+        // Built from bytes, so the font engine performs no fetch and font-src —
+        // which falls back to default-src 'self' — never rejects it.
+        const face = new FontFace('Gilroy', fontBuf);
+        await face.load();
+        document.fonts.add(face);
+      } catch (err) { /* fallback stack stays in effect */ }
+    }
+
+    if (logoBuf && logoEl) {
+      try {
+        logoEl.src = URL.createObjectURL(new Blob([logoBuf], { type: 'image/png' }));
+      } catch (err) { /* built-in data: URI stays */ }
+    }
+
+    if (cssBuf) {
+      try {
+        // Appended after the built-in sheet, so remote rules simply cascade over it.
+        const sheet = new CSSStyleSheet();
+        sheet.replaceSync(new TextDecoder('utf-8').decode(cssBuf));
+        document.adoptedStyleSheets = document.adoptedStyleSheets.concat([sheet]);
+      } catch (err) { /* built-in appearance stays */ }
+    }
+  }
+
+  function reset() {
+    busy = false;
+    toast.classList.add('wst--instant');
+    toast.dataset.phase = 'hidden';
+    toast.dataset.state = 'loading';
+    toast.dataset.typing = '0';
+    textEl.textContent = LOADING_TEXT;
+    ringEl.style.animation = '';
+    void toast.offsetWidth;
+    toast.classList.remove('wst--instant');
+  }
+
+  async function showLoading() {
+    if (busy) return;
+    if (toast.dataset.state === 'done' || toast.dataset.phase === 'open') reset();
+    toast.dataset.phase = 'open';
+    await wait(TIMING.expand + TIMING.fade);
+  }
+
+  async function finishAndClose() {
+    if (busy) return;
+    busy = true;
+    if (toast.dataset.phase !== 'open') {
+      toast.dataset.phase = 'open';
+      await wait(TIMING.expand + TIMING.fade);
+    }
+    if (toast.dataset.state !== 'done') {
+      toast.dataset.typing = '1';
+      await typeChars(LOADING_TEXT, -1, LOADING_TEXT.length * TIMING.deletePerChar);
+      await wait(TIMING.pauseBetween);
+      toast.dataset.state = 'done';
+      await typeChars(DONE_TEXT, 1, DONE_TEXT.length * TIMING.typePerChar);
+      toast.dataset.typing = '0';
+      const remaining = TIMING.morph + TIMING.checkDraw - DONE_TEXT.length * TIMING.typePerChar;
+      if (remaining > 0) await wait(remaining);
+      // Closed ring: the sweep is invisible from here on but would still repaint
+      // every frame for the rest of the session.
+      ringEl.style.animation = 'none';
+    }
+    await wait(DONE_HOLD_MS);
+    toast.dataset.phase = 'hidden';
+    await wait(TIMING.fade + TIMING.expand);
+    busy = false;
+  }
+
+  function apply(phase) {
+    if (!toast) { pendingPhase = phase; return; }
+    if (phase === 'loading') showLoading();
+    else if (phase === 'admitted') finishAndClose();
+  }
+
+  function boot() {
+    build();
+    // Not awaited: the toast must be usable immediately, the theme just swaps in
+    // whenever it arrives. It starts at DOMContentLoaded, long before the server
+    // sends 'loading' at transport_ready, so in practice it is there in time.
+    if (stage) applyRemoteTheme();
+    if (pendingPhase) {
+      const phase = pendingPhase;
+      pendingPhase = null;
+      apply(phase);
+    }
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', boot);
+  } else {
+    boot();
+  }
+
+  window.addEventListener('message', (event) => {
+    const message = event.data;
+    if (!message || message.type !== 'wails_session_toast') return;
+    if (message.phase !== 'loading' && message.phase !== 'admitted') return;
+    apply(message.phase);
+  });
+})();
