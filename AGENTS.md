@@ -201,6 +201,10 @@ Panel/
   Validatoren tolerieren unbekannte Felder bewusst — die Antwort kommt per Definition von einem
   neueren Panel, und ein strikter Key-Check wäre genau der Fehler, den dieser Pfad heilt.
   Vertrauensgrenze bleibt die Signatur des Bundles, nicht die Session. Zwei Bremsen: ein Versuch
+  **Die Selbstheilung rettet einen additiven Settings-Schlüssel nicht.** Ist das Panel voraus und
+  existiert kein neueres signiertes Bundle, endet sie mit `protocol_upgrade_required` und das Gate
+  bleibt zu — genau der Verlauf am 2026-08-30 und 2026-08-31. Der Schutz dagegen ist die
+  Allowlist-Invariante im Bypass-Abschnitt weiter unten, nicht dieser Pfad.
   pro Boot (`selfHealAttempted`) und **ein Neustart pro Zielversion**, persistiert in Resource-KVP
   (`wails:selfheal:version`), gelöscht erst nach einer erfolgreichen vollen Session. Ohne die
   zweite Bremse würde ein defektes Bundle die gesamte Flotte in eine Update-Neustart-Schleife
@@ -842,6 +846,9 @@ deployed/getestet.
   Panel-Member und deren `ALL`-Dashboardrecht erhalten nie automatisch einen Runtime-Bypass.
   Zuweisung erfolgt im Panel unter „Bypass"; die frühere FXServer-ACE `Wails.Bypass` ist
   entfernt, weil sie nachweislich unzuverlässig war — Details im eigenen Abschnitt weiter unten.
+  Der Ausschluss ist nicht nur strukturell: `hasGameplayBypass` führt eine Deny-Liste und lehnt
+  diese Typen ab, bevor überhaupt eine Gruppe gelesen wird — `allDetections` bedeutet damit genau
+  das, was das Label sagt.
 - Listenabhängige Legacy-Toggles dürfen nicht mit leerer zugehöriger Liste als
   Policy gespeichert oder von der Resource akzeptiert werden. Disruptive Verhaltensoptionen
   (`DeleteVehicleOnDestroy`, `NoCarKill`, `CancelAllExplosions`, `CancelAllFires`) starten aus.
@@ -1050,7 +1057,7 @@ Nicht teilweise entfernen: der Worker hielt drei Einträge in der Legacy-Authori
 übrig gebliebener Eintrag für einen Worker, der nie läuft, lässt dessen eigene Abstimmung
 fehlschlagen. Die Suite pinnt, dass keiner der Namen zurückkommt.
 
-### Gameplay-Bypass kommt aus dem Panel, nicht aus einer ACE (Stand 2026-08-31)
+### Gameplay-Bypass kommt aus dem Panel, nicht aus einer ACE (Stand 2026-09-01)
 
 `Wails.Bypass` als FXServer-ACE ist **entfernt** — kein Objektname mehr im Code, keine
 Startwarnung. Grund ist kein Geschmacksurteil: Auf einem realen Kundenserver antwortete
@@ -1065,26 +1072,66 @@ WaveShield V4, das laut Owner funktionierte, hing ebenfalls nicht daran: `doesPl
 prüft zuerst `Player(src).state["WS:isBypass"]` aus der `/checkPlayer`-Antwort des Backends und
 fällt erst danach auf `IsPlayerAceAllowed` zurück.
 
-Mitgliedschaft steht jetzt in `RuntimeLicenseSettings.BypassGroups` und reist im authentifizierten
-Policy-Snapshot. Live-Aktualisierung war dadurch geschenkt: `policyRevision` steigt bei jeder
-Änderung, jeder Heartbeat trägt den DB-Stand — Gruppe ändern wirkt ohne Neustart und ohne
-`server.cfg`. Eine Gruppe hat Name, Enabled-Flag, Identifier, optionale ACE-Objekte und entweder
-eine Detection-Liste oder `allDetections`.
+Mitgliedschaft steht in `RuntimeLicenseSettings.BypassGroups` und reist im authentifizierten
+Policy-Snapshot. Live-Aktualisierung ist dadurch geschenkt: `policyRevision` steigt bei jeder
+Änderung, jeder Heartbeat trägt den DB-Stand — eine Gruppe zu ändern wirkt ohne Neustart und ohne
+`server.cfg`. Gepflegt wird sie auf der eigenen Panel-Seite **Bypass** (Sidebar, über „Admins"),
+nicht in der Konfigurationsseite: eine Ausnahmeliste ist das eine Stück Konfiguration, bei dem
+niemand an zwanzig fremden Schaltern vorbeiscrollen sollte, um zu sehen, wer wovon befreit ist.
 
-Vier Eigenschaften sind im Laufzeit-Vektor festgehalten und dürfen nicht aufgeweicht werden:
-Scope wird **vor** Mitgliedschaft geprüft (eine NoClip-Gruppe macht keinen AimBot-Report still);
-eine deaktivierte Gruppe behält ihre Mitglieder und nimmt niemanden aus; eine Gruppe **ohne** Scope
-nimmt gar nichts aus, auch nicht bei der schwachen „von irgendwas ausgenommen"-Frage
-(`detectionType == nil`), die Connection-Policy und Moderations-Benachrichtigung stellen; eine
-kaputte Gruppe reißt die übrigen nicht mit. Selbstschutz bleibt wie eh und je nicht ausnehmbar.
+Ein Eintrag hat Name, Enabled-Flag, Identifier, optionale ACE-Objekte und entweder eine
+Detection-Liste oder `allDetections`. Dazu ein reines Panel-Feld `kind` (`player`/`group`), das nur
+festhält, ob der Eintrag als eine Person oder als benannte Gruppe angelegt wurde; es wird
+**vor dem Policy-Snapshot entfernt**, weil die Resource beides identisch behandelt und alles
+Unerwartete auf der Leitung ablehnt (siehe Rollout unten).
 
-**Rollout-Reihenfolge ist zwingend.** `validateRuntimeSettings` verwirft bei einem unbekannten
-Schlüssel den **gesamten** Policy-Snapshot und schickt die Installation auf den
-`policy_schema_upgrade_required`-Pfad; mit `AutoUpdate = false` hängt sie dort bis zu einem
-manuellen Update. Die Resource muss `BypassGroups` also akzeptieren, **bevor** im Panel die erste
-Gruppe entsteht. Aus demselben Grund spiegeln die Zod-Grenzen in `routes/licenses.ts` exakt die
-Lua-Grenzen — was das Panel speichert, die Resource aber ablehnt, kostet einen Server seine ganze
-Policy, nicht nur eine Gruppe.
+Fünf Eigenschaften sind im Laufzeit-Vektor festgehalten und dürfen nicht aufgeweicht werden:
+
+1. **Selbstschutz ist nie ausnehmbar.** `hasGameplayBypass` lehnt `AntiCheatTamper`, `AntiVanity`,
+   `AntiTriggerClientEvent`, `AntiTriggerServerEvent` und `Manuell` ab, **bevor** eine Gruppe
+   angeschaut wird. Die Durchsetzung war auch vorher strukturell sicher — beide Report-Lanes kehren
+   bei `AntiCheatTamper` vor dem Gate zurück —, aber der Helfer sagte für jeden String „ja", den
+   eine Gruppe abdeckte, und `allDetections` deckt alles ab. Das machte die Diagnose zur Lüge
+   (`AntiCheatTamper exempt` für einen Spieler, der gebannt worden wäre) und den Helfer zur Falle
+   für den nächsten Aufrufer. Der Test liest die Liste **aus der Quelle**, nicht als zweite Kopie:
+   die stille Fehlerrichtung ist ein Typ, der die Liste verlässt und ausnehmbar wird, ohne dass
+   etwas fehlschlägt.
+2. **Scope vor Mitgliedschaft.** Eine NoClip-Gruppe macht keinen AimBot-Report still.
+3. **Deaktiviert behält die Mitglieder** und nimmt niemanden aus — so lässt sich eine Gruppe zum
+   Testen parken, ohne die Liste zu verlieren.
+4. **Ohne Scope nimmt eine Gruppe gar nichts aus**, auch nicht bei der schwachen „von irgendwas
+   ausgenommen"-Frage (`detectionType == nil`), die Connection-Policy und Moderations-
+   Benachrichtigung stellen. Ein halb ausgefülltes Formular darf niemanden freistellen.
+5. **Eine kaputte Gruppe reißt die übrigen nicht mit.**
+
+**Ein additiver Settings-Schlüssel ist ein Vier-Stellen-Vertrag, und drei davon lehnen fail-closed
+ab.** Das ist die teuerste Lektion dieses Features und hat das Protection-Gate eines Kundenservers
+geschlossen:
+
+- `ROLLING_RUNTIME_SETTING_KEYS` in **`ingress.js`** ist die erste und wichtigste Stelle.
+  `validRuntimeSettings` verwirft dort jeden unbekannten Schlüssel, `validPolicySnapshot` fällt
+  darauf, der `connected`-Frame wird als `auth_protocol_malformed` abgelehnt — **bevor Lua den
+  Snapshot je sieht**. Ein unbekannter Schlüssel ist hier kein tolerierter Extrawert, sondern
+  totaler Auth-Ausfall. Genau das passierte am 2026-08-30 mit `DevMode`/`AutoUpdate` und am
+  2026-08-31 mit `BypassGroups`, als nur der Lua-Validator angepasst wurde.
+- `validateRuntimeSettings` in **`server.lua`** verwirft bei unbekanntem Schlüssel den gesamten
+  Policy-Snapshot und schickt die Installation auf den `policy_schema_upgrade_required`-Pfad; mit
+  `AutoUpdate = false` hängt sie dort bis zu einem manuellen Update.
+- Die Zod-Grenzen in **`routes/licenses.ts`** müssen die Lua-Grenzen exakt spiegeln — was das Panel
+  speichert, die Resource aber ablehnt, kostet einen Server seine ganze Policy, nicht nur eine
+  Gruppe.
+- `SETTINGS_DEFAULTS` in **`license-configuration.ts`** ist die *Storage*-Registry (Schreib-
+  Allowlist **und** Lesefilter) und erbt `RUNTIME_LICENSE_SETTINGS_DEFAULTS` per Spread. Die beiden
+  wollen Gegensätzliches: `BypassGroups` fehlt bewusst in den Runtime-Defaults, damit eine leere
+  Liste nie auf die Leitung geht — es aus der einen zu nehmen hat es still aus der anderen
+  mitgenommen, und jede gespeicherte Gruppe wurde beim Schreiben und beim Lesen verworfen. Der
+  Schlüssel muss für Storage **explizit** deklariert sein.
+
+`scripts/test-secure-transport.mjs` hält die Invariante jetzt dateiübergreifend: es liest den
+Settings-Vertrag des Panels und die Allowlists aus `ingress.js` und schlägt fehl, sobald das Panel
+etwas senden kann, das `ingress.js` ablehnen würde. **Das Weglassen bei leerer Liste ist keine
+Absicherung, sondern eine Verzögerung** — der Schlüssel erscheint erst, wenn jemand die erste
+Gruppe anlegt, also im Produktivbetrieb statt beim Deploy.
 
 `wails bypass` (Serverkonsole, nur `source == 0`) zeigt die Gruppen des aktiven Snapshots, pro
 Spieler die Antwort für `NoClip`/`AimBot`/`AntiCheatTamper` und dessen Identifier. Es druckt
