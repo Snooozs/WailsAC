@@ -570,7 +570,28 @@ const gameplayBypassHelper = blockBetween(
   "function WailsSessionSecurityPrivate.hasGameplayBypass(src)",
   "function WailsSessionSecurityPrivate.resolveBoundPlayerTarget",
 );
-assert.match(gameplayBypassHelper, /trustedPcall\(\s*WailsSessionSecurityPrivate\.isPlayerAceAllowed,\s*src,\s*WailsSessionSecurityPrivate\.gameplayBypassAce/);
+// The source must reach IsPlayerAceAllowed as a STRING. The native declares playerSrc as char*,
+// and passing the number relied on the runtime coercing it - when it does not, the call simply
+// returns false and the exemption is dead for every holder with nothing logged anywhere.
+assert.match(
+  gameplayBypassHelper,
+  /trustedPcall\(\s*WailsSessionSecurityPrivate\.isPlayerAceAllowed,\s*tostring\(src\),\s*ace/,
+  "the player source must be passed to IsPlayerAceAllowed as a string",
+);
+// And the grant is checked directly as a fallback. `add_ace identifier.<id> Wails.Bypass allow`
+// is the documented way to hand this out, so asking IsPrincipalAceAllowed about that exact
+// principal honours that exact grant without depending on how FXServer links identifiers to a
+// player's own principal set. It widens nothing: only what server.cfg named can match.
+assert.match(
+  gameplayBypassHelper,
+  /trustedIsPrincipalAceAllowed,\s*'identifier\.' \.\. value,\s*ace/,
+  "a correct add_ace identifier grant must be honoured directly",
+);
+assert.doesNotMatch(
+  gameplayBypassHelper,
+  /group\.|builtin\.everyone/,
+  "the bypass must never resolve through a broad principal of its own accord",
+);
 assert.doesNotMatch(gameplayBypassHelper, /ownerId|Member|isAdmin|state\[/);
 assert.doesNotMatch(antiTamperReportBlock, /hasGameplayBypass/);
 assert.equal(
@@ -587,10 +608,24 @@ const bypassDiagnostic = blockBetween(
 // It reports what hasGameplayBypass sees, through the same helper - a diagnostic that asked the
 // native directly could disagree with enforcement and send someone chasing the wrong thing.
 assert.match(bypassDiagnostic, /WailsSessionSecurityPrivate\.hasGameplayBypass\(src\)/);
-assert.doesNotMatch(
+// It probes IsPlayerAceAllowed directly on purpose - showing the number and string argument
+// shapes side by side is what distinguishes "the grant never took" from "the grant is there but
+// the call shape is wrong", and those need opposite fixes. What it must NOT do is invent its own
+// verdict: the line an operator reads has to be what enforcement would decide.
+assert.match(
   bypassDiagnostic,
-  /isPlayerAceAllowed/,
-  "the diagnostic must go through the same helper enforcement uses, not its own ACE call",
+  /local effective = WailsSessionSecurityPrivate\.hasGameplayBypass\(src\)/,
+  "the reported verdict must come from the same helper enforcement uses",
+);
+assert.match(
+  bypassDiagnostic,
+  /ask\(WailsSessionSecurityPrivate\.isPlayerAceAllowed, src\)[\s\S]{0,120}?ask\(WailsSessionSecurityPrivate\.isPlayerAceAllowed, tostring\(src\)\)/,
+  "both argument shapes must be shown, or the failure they cause stays invisible",
+);
+assert.match(
+  bypassDiagnostic,
+  /ask\(trustedIsPrincipalAceAllowed, 'identifier\.' \.\. value\)/,
+  "each identifier must be shown with whether its grant actually resolves",
 );
 // Read-only: it may not ban, kick, isolate or grant.
 assert.doesNotMatch(

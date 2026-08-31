@@ -399,16 +399,48 @@ function WailsSessionSecurityPrivate.ensureConnectionEpoch(src)
     WailsSessionSecurityPrivate.connectionEpochs[src] = epoch
     return epoch
 end
+-- Answers one question: may this player be exempted from gameplay detections right now.
+--
+-- It asks twice, because the first form was silently answering "no" for everybody. IsPlayerAceAllowed
+-- declares playerSrc as a string; passing the numeric source relied on the runtime coercing it, and a
+-- native that does not coerce simply returns false. Nothing logs that. The symptom is a bypass that
+-- has never worked for anyone, which is exactly what was reported - and it is worth noting that the
+-- ONLY other ACE calls in this chunk use IsPrincipalAceAllowed and demonstrably do work.
+--
+-- The second form is not a widening. `add_ace identifier.<id> Wails.Bypass allow` is the documented
+-- way to hand out this exemption, and asking IsPrincipalAceAllowed about that exact principal checks
+-- that exact grant. Nothing becomes exempt that server.cfg did not name; the difference is only that
+-- it no longer depends on FXServer having linked the identifier into the player's own principal set.
+--
+-- Not a hot path: admission, a detection report, a confirmed ban and the moderation notifier. It is
+-- never called per movement sample, so walking the identifiers here costs nothing measurable.
 function WailsSessionSecurityPrivate.hasGameplayBypass(src)
     src = tonumber(src)
     if not src or src <= 0 or GetPlayerName(src) == nil then return false end
+    local ace = WailsSessionSecurityPrivate.gameplayBypassAce
     local ok, allowed = trustedPcall(
         WailsSessionSecurityPrivate.isPlayerAceAllowed,
-        src,
-        WailsSessionSecurityPrivate.gameplayBypassAce
+        tostring(src),
+        ace
     )
-    return ok and allowed == true
+    if ok and allowed == true then return true end
+
+    local identifiersOk, identifiers = trustedPcall(GetPlayerIdentifiers, src)
+    if not identifiersOk or type(identifiers) ~= 'table' then return false end
+    for index = 1, #identifiers do
+        local value = identifiers[index]
+        if type(value) == 'string' and #value > 0 then
+            local principalOk, principalAllowed = trustedPcall(
+                trustedIsPrincipalAceAllowed,
+                'identifier.' .. value,
+                ace
+            )
+            if principalOk and principalAllowed == true then return true end
+        end
+    end
+    return false
 end
+
 function WailsSessionSecurityPrivate.resolveBoundPlayerTarget(data, idField)
     if type(data) ~= 'table' or type(idField) ~= 'string' then
         return nil, 'invalid target envelope'
@@ -11666,10 +11698,14 @@ end
 -- `wails bypass` answers the one question the ACE cannot answer for you: does FXServer actually
 -- resolve Wails.Bypass for the player sitting in front of you right now.
 --
--- It exists because every enforcement path already consults the ACE correctly, so when a holder is
--- still banned the fault is in what the server resolves, not in what Wails checks - and there was
--- no way to see that from the outside. This prints exactly what hasGameplayBypass sees, through the
--- same captured native, so a "yes" here means the bypass is live and a "no" is the actual bug.
+-- It prints every form separately on purpose. When the bypass was silently failing for everybody,
+-- no single answer could distinguish "the grant never took" from "the grant is there but the player
+-- is not linked to it" - and those need opposite fixes. Now:
+--
+--   player(number) / player(string) - IsPlayerAceAllowed as the two argument shapes. A difference
+--     between these two IS the bug that made this exemption dead for every holder.
+--   identifier.<id>  - IsPrincipalAceAllowed against the exact principal server.cfg grants. True
+--     here means the add_ace line is live and correct, whatever the player forms say.
 --
 -- The per-player identifier lines go to the FXServer console only, never through
 -- writeCommandOutput: that publishes to the Panel live console, and the whole point of the output
@@ -11677,29 +11713,42 @@ end
 -- above), so the operator is the only reader.
 WailsSessionSecurityPrivate.printBypassDiagnostic = function()
     local players = GetPlayers()
+    local ace = WailsSessionSecurityPrivate.gameplayBypassAce
     local holders, missing = 0, 0
+    local function ask(fn, principal)
+        local ok, allowed = trustedPcall(fn, principal, ace)
+        if not ok then return 'ERROR' end
+        return allowed == true and 'YES' or 'no'
+    end
     print('[Wails] Wails.Bypass diagnostic - this is the exact check every enforcement path makes.')
     for _, playerId in ipairs(players) do
         local src = tonumber(playerId)
         if src then
-            local allowed = WailsSessionSecurityPrivate.hasGameplayBypass(src)
-            if allowed then holders = holders + 1 else missing = missing + 1 end
+            local effective = WailsSessionSecurityPrivate.hasGameplayBypass(src)
+            if effective then holders = holders + 1 else missing = missing + 1 end
             print(('[Wails]   [%s] %s - bypass: %s'):format(
                 tostring(src),
                 tostring(GetPlayerName(src) or 'unknown'),
-                allowed and 'YES' or 'no'
+                effective and 'YES' or 'no'
             ))
-            if not allowed then
-                -- The grant is per identifier, so print the identifiers this player actually
-                -- presents. A mismatch between one of these and the server.cfg line is by far the
-                -- most common reason a bypass silently does nothing.
-                local identifiers = GetPlayerIdentifiers(src)
+            print(('[Wails]       IsPlayerAceAllowed(number)=%s  IsPlayerAceAllowed(string)=%s'):format(
+                ask(WailsSessionSecurityPrivate.isPlayerAceAllowed, src),
+                ask(WailsSessionSecurityPrivate.isPlayerAceAllowed, tostring(src))
+            ))
+            -- The grant is per identifier, so print the identifiers this player actually presents
+            -- next to whether that exact principal resolves. A line reading `no` here means the
+            -- add_ace for it is missing or misspelled; `YES` means the grant is fine.
+            local identifiersOk, identifiers = trustedPcall(GetPlayerIdentifiers, src)
+            if identifiersOk and type(identifiers) == 'table' then
                 for index = 1, #identifiers do
                     local value = identifiers[index]
                     -- Never print the IP: it is an identifier FiveM returns, but it is not one
                     -- anybody should be pinning an ACE to, and it does not belong in a log.
                     if type(value) == 'string' and not value:match('^ip:') then
-                        print(('[Wails]       add_ace identifier.%s Wails.Bypass allow'):format(value))
+                        print(('[Wails]       %-4s identifier.%s'):format(
+                            ask(trustedIsPrincipalAceAllowed, 'identifier.' .. value),
+                            value
+                        ))
                     end
                 end
             end
@@ -11711,7 +11760,7 @@ WailsSessionSecurityPrivate.printBypassDiagnostic = function()
     -- Broad grants are a finding of their own: they make the bypass look like it works while
     -- exempting everybody.
     for _, principal in ipairs({ 'builtin.everyone', 'group.admin' }) do
-        if trustedIsPrincipalAceAllowed(principal, 'Wails.Bypass') then
+        if trustedIsPrincipalAceAllowed(principal, ace) then
             print(('[Wails]   WARNING: %s holds Wails.Bypass - every member of it is exempt.')
                 :format(principal))
         end
