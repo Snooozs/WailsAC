@@ -118,19 +118,19 @@ export default function LandingPage() {
           </div>
 
           <div className="landing-showcase-frame landing-showcase-frame-delayed">
-            <div className="landing-showcase-surface grid lg:grid-cols-[minmax(320px,1fr)_400px]">
-              <div className="flex flex-col justify-center p-6 sm:p-8 lg:p-10">
+            <div className="landing-showcase-surface grid lg:grid-cols-[minmax(320px,1fr)_320px]">
+              <div className="flex flex-col justify-center p-6 sm:p-8">
                 <p className="text-[10px] font-bold uppercase tracking-[0.16em] text-primary">
                   Ban evidence
                 </p>
                 <h2 className="mt-3 text-2xl font-black tracking-tight sm:text-3xl">
                   Every ban comes with context.
                 </h2>
-                <p className="mt-4 text-sm leading-6 text-zinc-400">
+                <p className="mt-4 max-w-2xl text-sm leading-6 text-zinc-400">
                   Open a complete automated ban receipt and review the exact evidence behind a detection before taking the next action.
                 </p>
 
-                <ul className="mt-6 space-y-3">
+                <ul className="mt-6 grid gap-x-6 gap-y-3 sm:grid-cols-2">
                   {BAN_EVIDENCE_FEATURES.map((feature) => (
                     <li key={feature} className="flex items-start gap-3 text-sm text-zinc-300">
                       <span className="mt-1.5 size-1.5 shrink-0 bg-primary" aria-hidden="true" />
@@ -154,15 +154,14 @@ export default function LandingPage() {
                 </div>
               </div>
 
-              <div className="relative flex min-h-[560px] items-center justify-center overflow-hidden border-t border-zinc-800 bg-black px-4 py-5 lg:min-h-[720px] lg:border-l lg:border-t-0 lg:px-6">
+              <div className="relative h-[520px] overflow-hidden border-t border-zinc-800 bg-black sm:h-[560px] lg:border-l lg:border-t-0">
                 <Image
                   src="/showcase/ban-evidence-review-hq.png"
                   alt="Wails automated ban receipt with the detection reason, video evidence, screenshot, and unban action"
-                  width={770}
-                  height={2041}
+                  fill
                   unoptimized
-                  sizes="(min-width: 1024px) 360px, 90vw"
-                  className="max-h-[680px] w-auto max-w-full object-contain [image-rendering:auto]"
+                  sizes="(min-width: 1024px) 320px, 100vw"
+                  className="object-cover object-[center_58%] [image-rendering:auto]"
                 />
               </div>
             </div>
