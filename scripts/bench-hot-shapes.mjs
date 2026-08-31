@@ -131,6 +131,36 @@ local batchClear = function(n)
   for _ = 1, n do accessBatch('remove', state, weaponKeys, capability) end
 end
 
+
+----------------------------------------------------------------
+-- 3. Capsule constructor declared per call vs shared, the fence's
+--    materializeCycle. One crossing declares it once and calls it three
+--    times, so that is what a single unit of work here is.
+----------------------------------------------------------------
+local sinkA, sinkB, sinkC = {}, {}, {}
+
+local sharedMaterialize = function(nameValue, threadValue, callerValue, generationValue)
+  return function() return nameValue, threadValue, callerValue, generationValue end
+end
+
+local function crossingShared(n)
+  for i = 1, n do
+    sinkA[1] = sharedMaterialize('aimBot', false, crossingShared, i)
+    sinkB[1] = sharedMaterialize('aimBot', false, crossingShared, i)
+    sinkC[1] = sharedMaterialize('aimBot', false, crossingShared, i)
+  end
+end
+
+local function crossingPerCall(n)
+  for i = 1, n do
+    local materialize = function(nameValue, threadValue, callerValue, generationValue)
+      return function() return nameValue, threadValue, callerValue, generationValue end
+    end
+    sinkA[1] = materialize('aimBot', false, crossingPerCall, i)
+    sinkB[1] = materialize('aimBot', false, crossingPerCall, i)
+    sinkC[1] = materialize('aimBot', false, crossingPerCall, i)
+  end
+end
 ----------------------------------------------------------------
 local results = {}
 local function report(label, slow, fast, iterations)
@@ -142,6 +172,7 @@ end
 
 report('native() per iteration -> hoisted (200k)', perIteration, hoisted, 200000)
 report('authority per key -> one batch (115 keys x2k)', perKeyClear, batchClear, 2000)
+report('capsule per call -> shared (3x per crossing, 200k)', crossingPerCall, crossingShared, 200000)
 return table.concat(results, '\n')
 `;
 

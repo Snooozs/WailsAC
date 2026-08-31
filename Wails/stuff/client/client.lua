@@ -2113,20 +2113,6 @@ local waitForGameplayDetection, commitGameplayDetection = (LPH_JIT_MAX(function(
     -- stale entry simply produces no sample.
     local gameplayCycleClocks = {}
 
-    -- Hoisted out of the per-call body and given an agreement fast path. It used to be rebuilt as a
-    -- fresh closure on every fence crossing and then run three times per crossing (fence, owner,
-    -- pending reader), which is a closure allocation plus ~75 virtualized operations before any
-    -- worker does anything - measured at ~0.8ms per crossing across twelve workers.
-    --
-    -- The fast path is exact, not an approximation: five equal values necessarily elect that value
-    -- with five votes in the loop below. Anything else falls through to the unchanged tally, so a
-    -- genuine disagreement is counted and reported exactly as before.
-    -- Hoisted for the same reason as the vote below: it is a pure factory over its four arguments
-    -- and captures nothing from a crossing, but it was defined afresh on every one of them.
-    local function materializeCycle(nameValue, threadValue, callerValue, generationValue)
-        return function() return nameValue, threadValue, callerValue, generationValue end
-    end
-
     -- Every crossing built three strings from the worker name: the fence's own witness label and,
     -- while the temporary profiler instrumentation is in place, one scope name per half. There are
     -- about a dozen distinct worker names for the life of the client, so they are built once each.
@@ -2147,6 +2133,14 @@ local waitForGameplayDetection, commitGameplayDetection = (LPH_JIT_MAX(function(
         return label
     end
 
+    -- Hoisted out of the per-call body and given an agreement fast path. It used to be rebuilt as a
+    -- fresh closure on every fence crossing and then run three times per crossing (fence, owner,
+    -- pending reader), which is a closure allocation plus ~75 virtualized operations before any
+    -- worker does anything - measured at ~0.8ms per crossing across twelve workers.
+    --
+    -- The fast path is exact, not an approximation: five equal values necessarily elect that value
+    -- with five votes in the loop below. Anything else falls through to the unchanged tally, so a
+    -- genuine disagreement is counted and reported exactly as before.
     local function gameplayMajorityFive(valueA, valueB, valueC, valueD, valueE)
         if valueA == valueB and valueA == valueC and valueA == valueD and valueA == valueE then
             return valueA, 5
@@ -2269,6 +2263,17 @@ local waitForGameplayDetection, commitGameplayDetection = (LPH_JIT_MAX(function(
                         sequence = sequence + 1
                         if sequence > 2147483646 then sequence = 1 end
                         sequenceA, sequenceB, sequenceC = sequence, sequence, sequence
+                        -- Constructed here rather than shared across crossings, for the reason
+                        -- readProgress states: a persistent shared constructor is itself a
+                        -- one-cell authority. Poisoning a per-call local needs a hook active
+                        -- inside this non-yielding body on every single crossing; poisoning a
+                        -- shared upvalue needs one write and then holds forever, and these three
+                        -- capsules ARE the pending-cycle authority. Measured at 1.01x
+                        -- (npm run bench:shapes) - the three inner closures below dominate either
+                        -- way, so sharing this one bought nothing worth that difference.
+                        local function materializeCycle(nameValue, threadValue, callerValue, generationValue)
+                            return function() return nameValue, threadValue, callerValue, generationValue end
+                        end
                         Trusted.rawset(
                             pendingA, workerName,
                             materializeCycle(workerName, runningThread, caller, sequence)

@@ -8840,6 +8840,25 @@ console.log("aimBot adaptive cadence (real Lua VM): PASS");
     /if startedAt == nil or \(now - startedAt\) % 4294967296 > windowMs then\s+count, startedAt = 0, now/,
     "strikeLedger must stay a fixed window anchored at the first strike",
   );
+
+// The capsule constructors stay inside the non-yielding body that uses them. A shared one is a
+// one-cell authority: poisoning a per-call local needs a hook active inside that body on every
+// crossing, poisoning a shared upvalue needs one write and then holds forever - and these capsules
+// ARE the pending-cycle and roster authority. Hoisting one measured 1.01x (npm run bench:shapes),
+// so there is no performance case to weigh against that. Four spaces of indent is the fence IIFE's
+// own top level; anything declared there is shared across every crossing.
+for (const factory of ["materializeCycle", "materializeProgress"]) {
+  assert.doesNotMatch(
+    client,
+    new RegExp(String.raw`\n {4}local function ` + factory + String.raw`\b`),
+    factory + " must not be hoisted to the fence's shared scope - see readProgress's own comment",
+  );
+  assert.match(
+    client,
+    new RegExp(String.raw`\n {8,}local function ` + factory + String.raw`\b`),
+    factory + " must still be constructed inside the body that uses it",
+  );
+}
 }
 assert.match(gameplayCycleAuthorityBlock, /gameplay-cycle-owner-reference/);
 assert.match(gameplayCycleAuthorityBlock, /gameplay-progress-reader-reference/);
