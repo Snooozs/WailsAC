@@ -4,6 +4,14 @@ The production stack runs from `/srv/wails-panel/current/Panel` and uses
 `docker-compose.prod.yml` together with the protected `.env.production` file.
 Apache terminates TLS and proxies the three public hosts to loopback-only ports.
 
+Every release must contain `Panel/.docker-data` as a symlink to
+`/srv/wails-panel/shared/.docker-data`. The production Compose file uses paths relative to the
+release directory; allowing Compose to create a real `.docker-data` directory there would pin
+Postgres or Redis to a disposable release and can silently split the two services across
+different releases during a partial rollout. Before any Compose command in a staged release,
+verify both that the path is a symlink and that `readlink -f Panel/.docker-data` resolves to the
+shared directory.
+
 ## Public endpoints
 
 - Web: `https://wailsac.eu/`
@@ -48,7 +56,10 @@ logs, tickets, source control, or screenshots.
 ## Update checklist
 
 1. Create a MariaDB/Postgres backup and preserve `.env.production` separately.
-2. Stage the new release in a new directory below `/srv/wails-panel/releases`.
+2. Stage the new release in a new directory below `/srv/wails-panel/releases`, copy the protected
+   `.env.production`, and create `Panel/.docker-data` as a symlink to
+   `/srv/wails-panel/shared/.docker-data`. Stop if that shared directory is missing; never let
+   Compose create a fresh per-release data directory.
 3. Apply Prisma migrations before replacing application containers - and rebuild the `migrate`
    image first. It is a separate image, so a partial deploy leaves it on an older layer where
    `prisma migrate deploy` reports "No pending migrations" from a stale migrations directory and
@@ -60,8 +71,10 @@ logs, tickets, source control, or screenshots.
 
 ## Release retention
 
-A deploy leaves a full copy of `Panel/` (~324 MB) in `/srv/wails-panel/releases`, and nothing used
-to remove them: 49 directories had grown to 16 GB of a 79 GB disk by 2026-08-26.
+A deploy leaves a full copy of `Panel/` (~324 MB) in `/srv/wails-panel/releases`, while persistent
+Postgres and Redis data stays outside those releases under `/srv/wails-panel/shared/.docker-data`.
+Nothing originally removed old release copies: 49 directories had grown to 16 GB of a 79 GB disk
+by 2026-08-26.
 
 `scripts/prune-releases.sh` keeps the active release plus the two most recent previous ones and
 deletes the rest. It is installed at `/usr/local/sbin/wails-prune-releases.sh` and runs daily via

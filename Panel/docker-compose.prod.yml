@@ -11,6 +11,8 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
       POSTGRES_DB: wails_panel
     volumes:
+      # Panel/.docker-data must be the shared-data symlink documented in PRODUCTION.md. A real
+      # per-release directory would make a later release switch look like an empty database.
       - ./.docker-data/postgres:/var/lib/postgresql/data
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U wails -d wails_panel"]
@@ -23,6 +25,7 @@ services:
     image: redis:7-alpine
     restart: unless-stopped
     volumes:
+      # Keep Redis on the same shared-data symlink as Postgres across release switches.
       - ./.docker-data/redis:/data
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
