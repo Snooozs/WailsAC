@@ -489,7 +489,7 @@ assert.match(browserTransport, /function announceBrowserReady\(attempt = 0\)/);
 assert.match(browserTransport, /if \(attempt >= 240\)/);
 assert.match(browserTransport, /setTimeout\(\(\) => announceBrowserReady\(attempt \+ 1\), 250\)/);
 
-assert.match(manifest, /version\s+['"]0\.2\.30['"]/, "resource version must be 0.2.30");
+assert.match(manifest, /version\s+['"]0\.2\.42['"]/, "resource version must be 0.2.42");
 assert.match(manifest, /stuff\/server\/ingress\.js/);
 assert.doesNotMatch(manifest, /stuff\/server\/transport\.js/);
 assert.doesNotMatch(manifest, /web\/secure-transport\.js/, "secure-transport.js was merged into ui.js and no longer ships as its own file");
@@ -14331,9 +14331,10 @@ assert.equal(lua.lua_toboolean(tamperClassifierVm, -2), false);
 assert.equal(lua.lua_toboolean(tamperClassifierVm, -1), false);
 lua.lua_close(tamperClassifierVm);
 
-// The legacy port has one shared, reviewable catalog. Keep every UI item unique, defaulted and
-// backed by an implementation reference so a later Panel-only rename cannot silently de-arm a
-// client/server check. Every catalog entry is controlled only by its own switch.
+// The legacy port has one shared, reviewable catalog. Keep every UI item unique and defaulted.
+// Implemented entries must retain a resource reference so a later Panel-only rename cannot
+// silently de-arm a client/server check. Explicit placeholders stay visible for a future rewrite
+// but must have no old runtime implementation.
 const detectionGroupsBlock = blockBetween(
   sharedTypes,
   "export const DETECTION_GROUPS = [",
@@ -14361,6 +14362,7 @@ assert.match(antiSoloSessionMigration, /"updatedAt" = CURRENT_TIMESTAMP/);
 assert.match(disableNoClipMigration, /jsonb_set\([\s\S]*'\{NoClip\}'[\s\S]*'false'::jsonb/);
 assert.match(disableNoClipMigration, /"policyRevision" = "policyRevision" \+ 1/);
 assert.match(disableNoClipMigration, /"updatedAt" = CURRENT_TIMESTAMP/);
+const panelOnlyDetectionPlaceholders = new Set(["AntiSoloSession"]);
 for (const item of legacyDetectionItems) {
   const escaped = item.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   assert.match(
@@ -14368,11 +14370,13 @@ for (const item of legacyDetectionItems) {
     new RegExp(`(?:^|\\n)\\s*(?:${escaped}|"${escaped}"):\\s*(?:true|false),`, "m"),
     `missing default for detection catalog item: ${item}`,
   );
-  assert.ok(
-    client.includes(`'${item}'`) || client.includes(`"${item}"`)
-      || server.includes(`'${item}'`) || server.includes(`"${item}"`),
-    `missing client/server implementation reference for detection catalog item: ${item}`,
-  );
+  const hasRuntimeReference = client.includes(`'${item}'`) || client.includes(`"${item}"`)
+    || server.includes(`'${item}'`) || server.includes(`"${item}"`);
+  if (panelOnlyDetectionPlaceholders.has(item)) {
+    assert.equal(hasRuntimeReference, false, `Panel-only placeholder leaked into the resource: ${item}`);
+  } else {
+    assert.equal(hasRuntimeReference, true, `missing client/server implementation reference for detection catalog item: ${item}`);
+  }
   assert.ok(configurationPage.includes(`"${item}"`), `missing editable Panel control for detection: ${item}`);
 }
 for (const category of ["Main", "Weapons", "Entities", "Explosions", "Premium", "Beta", "Settings"]) {
