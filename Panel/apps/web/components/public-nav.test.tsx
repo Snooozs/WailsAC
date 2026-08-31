@@ -38,6 +38,8 @@ describe("PublicNav session actions", () => {
     expect(screen.getByRole("button", { name: "Login" })).toHaveAttribute("href", "/login");
     expect(screen.getByRole("button", { name: "Register" })).toHaveAttribute("href", "/register");
     expect(screen.queryByRole("button", { name: /dashboard/i })).not.toBeInTheDocument();
+    expect(screen.queryByText(/fight chat control/i)).not.toBeInTheDocument();
+    expect(screen.queryByLabelText(/recommended privacy tools/i)).not.toBeInTheDocument();
   });
 
   it("does not flash guest actions while the existing session is loading", () => {

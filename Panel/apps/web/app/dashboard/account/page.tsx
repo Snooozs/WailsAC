@@ -5,7 +5,6 @@ import { toast } from "sonner";
 import QRCode from "qrcode";
 
 import { PageHeader } from "@/components/page-header";
-import { showPrivacyToolsBanner } from "@/components/privacy-tools-banner";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import {
@@ -193,30 +192,6 @@ function DisableTwoFactorDialog() {
   );
 }
 
-function PrivacyBannerSettings() {
-  const showBanner = () => {
-    showPrivacyToolsBanner();
-    toast.success("The privacy banner is visible again");
-  };
-
-  return (
-    <Card className="md:col-span-2">
-      <CardHeader>
-        <CardTitle>Privacy banner</CardTitle>
-        <CardDescription>Recommended privacy tools and the digital-freedom message.</CardDescription>
-      </CardHeader>
-      <CardContent className="flex flex-wrap items-center justify-between gap-3">
-        <p className="max-w-xl text-sm text-muted-foreground">
-          If you dismissed the banner, you can show it again here at any time.
-        </p>
-        <Button variant="outline" size="sm" className="rounded-none" onClick={showBanner}>
-          Show again
-        </Button>
-      </CardContent>
-    </Card>
-  );
-}
-
 export default function AccountPage() {
   const { data: session } = useSession();
   const [usernameOverride, setUsernameOverride] = useState<string | null>(null);
@@ -271,7 +246,6 @@ export default function AccountPage() {
             </div>
           </CardContent>
         </Card>
-        <PrivacyBannerSettings />
       </div>
     </div>
   );
