@@ -27,7 +27,6 @@ const DOCS_NAV = [
   { id: "bypass", label: "Detection bypass" },
   { id: "configuration", label: "Configuration" },
   { id: "integrations", label: "Script integrations" },
-  { id: "releases", label: "Releases & updates" },
   { id: "troubleshooting", label: "Troubleshooting" },
 ] as const;
 
@@ -486,37 +485,8 @@ end`}</CodeBlock>
             </DocsSection>
 
             <DocsSection
-              id="releases"
-              kicker="08 · Platform administration"
-              title="Releases and updates"
-              description="Servers download signed releases from the Panel and can install later signed builds on their own. Publishing a release is a platform-administrator action."
-            >
-              <div className="space-y-4">
-                <div className="grid gap-4 md:grid-cols-3">
-                  {[
-                    ["First release", "Upload the complete deployment-ready Wails folder."],
-                    ["Later release", "Create a draft, or push only the changed files as a hotfix."],
-                    ["Published release", "Immutable once signed. Publish a new version instead of editing one in place."],
-                  ].map(([title, body]) => (
-                    <div key={title} className="border p-4">
-                      <p className="text-sm font-semibold">{title}</p>
-                      <p className="mt-2 text-sm leading-6 text-muted-foreground">{body}</p>
-                    </div>
-                  ))}
-                </div>
-                <Note title="Publish obfuscated builds only" warning>
-                  Every <code className="font-mono text-foreground">.lua</code> file must be
-                  genuinely Luraph-obfuscated before publication, with only the root{" "}
-                  <code className="font-mono text-foreground">fxmanifest.lua</code> left readable,
-                  and the resource JavaScript must come from the production build. Browser and
-                  backend both reject an upload that is not.
-                </Note>
-              </div>
-            </DocsSection>
-
-            <DocsSection
               id="troubleshooting"
-              kicker="09 · Recovery"
+              kicker="08 · Recovery"
               title="Troubleshooting"
               description="Start with the first Wails line in the FXServer console. Reconnect and rate-limit messages further down are usually consequences of that first one."
             >
