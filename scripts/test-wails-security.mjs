@@ -785,32 +785,89 @@ assert.match(
   docsPage,
   /add_ace resource\.Wails command allow\nadd_unsafe_child_process_permission \"Wails\"\nadd_unsafe_worker_permission \"Wails\"\n\nensure Wails/,
 );
-for (const command of [
-  "wails help",
-  "wails version",
-  "wails ban <serverId> [reason]",
-  "wails unban <banId>",
-  "wails install",
-  "wails uninstall",
-]) {
-  assert.ok(docsPage.includes(command), `documentation is missing command: ${command}`);
+// Derived from the resource's own help output rather than restated here. A restated list goes
+// stale silently, which is how `wails bypass` shipped undocumented: it was added to the resource
+// and to the help text, and the page simply never learned about it.
+{
+  const helpBlock = server.slice(
+    server.indexOf("WailsSessionSecurityPrivate.printCommandHelp = function()"),
+    server.indexOf("WailsSessionSecurityPrivate.manualBanReasonPreview"),
+  );
+  const commands = [...helpBlock.matchAll(/'(wails [^']+)'/g)].map((match) => match[1]);
+  assert.ok(commands.length >= 6, "could not read the resource's own command help");
+  for (const command of commands) {
+    assert.ok(docsPage.includes(command), `documentation is missing command: ${command}`);
+  }
 }
-assert.match(docsPage, /add_ace identifier\.license:YOUR_LICENSE_IDENTIFIER Wails\.Bypass allow/);
-assert.match(docsPage, /License ownership and Panel administrator roles never create an anticheat bypass/);
-for (const protection of [
-  "heartbeat/liveness",
-  "Anti-Tamper",
-  "Anti-Vanity",
-  "Anti-Bypass",
-  "transport/auth/replay",
-  "manual bans",
-]) {
-  assert.ok(docsPage.includes(protection), `documentation is missing Wails.Bypass exclusion: ${protection}`);
+// The gameplay exemption moved out of FXServer ACE and into the Panel, so the page must not send
+// anybody back to an add_ace line that no longer does anything. It did exactly that until
+// 2026-09-01, which is a documentation defect with an operational cost: a customer follows it,
+// configures something inert, and concludes the anticheat is broken.
+assert.doesNotMatch(
+  docsPage,
+  /Wails\.Bypass/,
+  "the docs must not document the removed bypass ACE",
+);
+assert.doesNotMatch(
+  docsPage,
+  /Wails\.MenuPerms/,
+  "the docs must not document an ACE the resource never mentions",
+);
+// What replaced it, and the two claims that carry security weight: an exemption is scoped to the
+// detections you pick, and self-protection still applies to an exempt player.
+assert.match(docsPage, /Detection bypass/);
+assert.match(docsPage, /Self-protection always runs/);
+assert.match(
+  docsPage,
+  /giving somebody dashboard access never changes what the anticheat does to them/,
+  "the docs must keep dashboard roles and in-game exemptions separate",
+);
+for (const protection of ["Anti-tamper", "heartbeat", "transport"]) {
+  assert.ok(
+    docsPage.includes(protection),
+    `documentation is missing an always-on protection: ${protection}`,
+  );
 }
-assert.match(docsPage, /Wails\.MenuPerms[\s\S]*currently has no runtime check and grants nothing/);
-assert.match(docsPage, /do not need their own ACE entry/);
-assert.match(docsPage, /next boot skips automatic installation once; the following boot resumes normal automatic installation/);
-assert.match(docsPage, /Only the root[\s\S]*fxmanifest\.lua[\s\S]*may remain readable/);
+// Every add_ace the docs show has to be one Wails actually honours. This is the pin that would
+// have caught the page telling customers to grant a bypass ACE that had been removed - and the
+// failure mode it guards against is worse than a typo, because the reader configures something
+// inert and concludes the anticheat is broken.
+{
+  const documentedAces = docsPage
+    .split("\n")
+    .filter((line) => line.includes("add_ace "))
+    .map((line) => line.slice(line.indexOf("add_ace ")))
+    .map((line) => line.split("`")[0].trim());
+  const permitted = [
+    "add_ace resource.Wails command allow",
+    "add_ace resource.my_resource wails.integration.grace allow",
+  ];
+  assert.ok(documentedAces.length > 0, "the docs must still show how to grant the required ACEs");
+  for (const ace of documentedAces) {
+    assert.ok(
+      permitted.includes(ace),
+      `the docs show an ACE Wails does not honour: ${ace}`,
+    );
+  }
+}
+// wails uninstall skips installation for exactly one boot and then resumes, which is the part an
+// operator has to know before running it.
+assert.match(
+  docsPage,
+  /Removes managed manifest entries for one server boot/,
+  "the docs must state that uninstall applies to a single boot",
+);
+// The obfuscation requirement is the one publishing rule with a security consequence: an
+// unobfuscated release hands the detection logic to anyone who downloads it.
+assert.match(
+  docsPage,
+  /genuinely Luraph-obfuscated before publication/,
+  "the docs must state that releases are obfuscated before publication",
+);
+assert.ok(
+  docsPage.includes("fxmanifest.lua") && docsPage.includes("left readable"),
+  "the docs must name the one file that stays readable",
+);
 for (const action of [
   "movement", "appearance", "protection", "vehicle", "entity", "resource",
   "weapon", "camera", "stamina", "ui", "voice",
