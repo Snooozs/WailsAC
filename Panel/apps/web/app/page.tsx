@@ -2,6 +2,7 @@ import { ArrowRight, Ban, BookOpen, EyeOff, Zap } from "lucide-react";
 import Image from "next/image";
 import Link from "next/link";
 
+import { LandingParticleField } from "@/components/landing-particle-field";
 import { PublicNav } from "@/components/public-nav";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -35,9 +36,11 @@ const BAN_EVIDENCE_FEATURES = [
 
 export default function LandingPage() {
   return (
-    <div className="flex min-h-screen flex-col">
-      <PublicNav />
-      <section className="mx-auto max-w-6xl px-4 py-24 text-center md:px-6">
+    <div className="relative isolate min-h-screen overflow-hidden bg-black">
+      <LandingParticleField />
+      <div className="relative z-10 flex min-h-screen flex-col">
+        <PublicNav />
+        <section className="mx-auto max-w-6xl px-4 py-24 text-center md:px-6">
         <p className="mx-auto mb-5 w-fit border border-zinc-700 bg-zinc-950 px-3 py-1 text-[10px] font-bold uppercase tracking-[0.16em] text-zinc-300">
           Privacy by default · no ads · no trackers
         </p>
@@ -61,9 +64,9 @@ export default function LandingPage() {
             Read docs <BookOpen className="size-4" />
           </Button>
         </div>
-      </section>
+        </section>
 
-      <section className="mx-auto max-w-6xl px-4 pb-24 md:px-6">
+        <section className="mx-auto max-w-6xl px-4 pb-24 md:px-6">
         <div className="grid gap-6">
           <div className="landing-showcase-frame">
             <div className="landing-showcase-surface grid lg:grid-cols-[minmax(0,1.45fr)_minmax(320px,0.75fr)]">
@@ -181,9 +184,9 @@ export default function LandingPage() {
             ))}
           </div>
         </div>
-      </section>
+        </section>
 
-      <section className="border-y border-zinc-800 bg-zinc-950 text-white">
+        <section className="border-y border-zinc-800 bg-zinc-950 text-white">
         <div className="mx-auto grid max-w-6xl gap-8 px-4 py-16 md:grid-cols-2 md:px-6">
           <div>
             <p className="text-[10px] font-bold uppercase tracking-[0.16em] text-zinc-500">Privacy manifesto</p>
@@ -210,7 +213,8 @@ export default function LandingPage() {
             </CardContent>
           </Card>
         </div>
-      </section>
+        </section>
+      </div>
     </div>
   );
 }
