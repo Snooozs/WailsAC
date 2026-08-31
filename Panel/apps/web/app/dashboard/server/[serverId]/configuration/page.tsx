@@ -13,6 +13,7 @@ import {
   Settings,
   Shield,
   ShieldAlert,
+  ShieldOff,
   ShieldCheck,
   X,
   type LucideIcon,
@@ -33,6 +34,7 @@ import {
   AlertDialogMedia,
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
+import { BypassGroupsEditor } from "@/components/bypass-groups-editor";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -57,6 +59,7 @@ import {
   useUpdatePolicy,
 } from "@/lib/queries";
 import {
+  type BypassGroup,
   BETA_DETECTION_TYPES,
   DEFAULT_LEGACY_DETECTION_POLICY,
   DEFAULT_LICENSE_CONFIGURATION,
@@ -132,6 +135,7 @@ const CONFIG_TABS: ReadonlyArray<{
   { value: "Explosions", label: "Explosions", icon: ShieldAlert },
   { value: "Premium", label: "Premium", icon: ShieldCheck },
   { value: "Beta", label: "Beta", icon: FileWarning },
+  { value: "Bypass", label: "Bypass", icon: ShieldOff },
   { value: "Settings", label: "Settings", icon: Settings },
 ];
 
@@ -619,6 +623,14 @@ export default function ConfigurationPage() {
     if (type === "number") next = value === "" ? 0 : Number(value);
     if (type === "list") next = String(value).split(",").map((item) => item.trim()).filter(Boolean);
     setSettingsDraft((current) => ({ ...current, [key]: next }));
+  };
+
+  // Structured, so it does not go through setSetting's string/number/list coercion.
+  const bypassGroups = Array.isArray(mergedSettings.BypassGroups)
+    ? (mergedSettings.BypassGroups as BypassGroup[])
+    : [];
+  const setBypassGroups = (next: BypassGroup[]) => {
+    setSettingsDraft((current) => ({ ...current, BypassGroups: next }));
   };
 
   const setAutoClientLoader = (checked: boolean) => {
@@ -1135,6 +1147,13 @@ export default function ConfigurationPage() {
                 {value === "Settings" ? renderServerSettings() : null}
                 {value === "Settings" ? renderAdminSettings() : null}
               </div>
+              {value === "Bypass" ? (
+                <BypassGroupsEditor
+                  groups={bypassGroups}
+                  onChange={setBypassGroups}
+                  disabled={isSaving}
+                />
+              ) : null}
             </TabsContent>
           ))}
         </Tabs>

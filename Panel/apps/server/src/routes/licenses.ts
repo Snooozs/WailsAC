@@ -7,6 +7,7 @@ import {
   isLegacyDetectionPolicy,
   legacyDetectionPolicyCompatibilityErrors,
   latestWailsVersion,
+  BYPASS_GROUP_LIMITS,
   RUNTIME_LICENSE_SETTINGS_DEFAULTS,
   type LicenseConfiguration,
   type LicenseSettings,
@@ -304,12 +305,34 @@ licensesRouter.get("/licenses/:id/configuration", async (req, res) => {
   res.json(withLicenseConfigurationDefaults(license.configuration as LicenseConfiguration));
 });
 
+/** The one structured setting value. Bounds match the resource-side validator deliberately: that
+ * validator discards the entire policy snapshot on anything it will not accept, so a group this
+ * API stores but the resource rejects would cost a server its whole policy rather than one
+ * group. Strict, for the same reason - an unknown field would travel all the way to the wire. */
+const bypassGroupSchema = z
+  .object({
+    name: z.string().min(1).max(BYPASS_GROUP_LIMITS.nameLength),
+    enabled: z.boolean(),
+    identifiers: z
+      .array(z.string().min(1).max(BYPASS_GROUP_LIMITS.entryLength))
+      .max(BYPASS_GROUP_LIMITS.identifiersPerGroup),
+    aceObjects: z
+      .array(z.string().min(1).max(BYPASS_GROUP_LIMITS.entryLength))
+      .max(BYPASS_GROUP_LIMITS.aceObjectsPerGroup),
+    detections: z
+      .array(z.string().min(1).max(BYPASS_GROUP_LIMITS.entryLength))
+      .max(BYPASS_GROUP_LIMITS.detectionsPerGroup),
+    allDetections: z.boolean(),
+  })
+  .strict();
+
 const settingValueSchema = z.union([
   z.boolean(),
   z.number().finite(),
   z.string().max(2048),
   z.array(z.string().max(256)).max(256),
   z.custom((value) => isLegacyDetectionPolicy(value), "invalid_legacy_detection_policy"),
+  z.array(bypassGroupSchema).max(BYPASS_GROUP_LIMITS.groups),
   z.null(),
 ]);
 /** A dashboard bundle can legitimately be one deploy behind this API: a browser keeps its cached
