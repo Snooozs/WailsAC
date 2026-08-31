@@ -197,6 +197,24 @@ const playerUpsertSchema = z.object({
   // Accepted during rolling upgrades from older resources, but never trusted for accounting.
   playTimeMinutes: z.number().int().min(0).max(100_000_000).optional(),
 }).strict();
+/**
+ * `invalid_body` is the only thing a rejected resource ever learns, and deliberately so - the
+ * error code is matched on by server.lua and a richer one on the wire would be a schema of its
+ * own. But it also meant nobody could tell WHICH field a payload got wrong: a server logging
+ * `player identifier sync failed: invalid_body` on every join, while the ban carrying the same
+ * identifier list went through fine, left no way to narrow it down at all.
+ *
+ * So the code on the wire stays exactly the same and the reason is logged here instead. Paths
+ * and Zod's own messages only - never the submitted values, which are player identifiers.
+ */
+function logRejectedBody(handler: string, licenseId: string, error: z.ZodError): void {
+  const detail = error.issues
+    .slice(0, 8)
+    .map((issue) => `${issue.path.join(".") || "<root>"}: ${issue.message}`)
+    .join("; ");
+  console.warn(`[ingress] ${handler} rejected payload from license ${licenseId}: ${detail}`);
+}
+
 const playersBatchSchema = z.object({
   players: z.array(playerUpsertSchema).max(32),
 }).strict();
@@ -258,7 +276,10 @@ async function findActiveBanIdentifierMatch(
 
 export async function handlePlayers(license: License, payload: unknown): Promise<HandlerResult> {
   const parsed = playersBatchSchema.safeParse(payload);
-  if (!parsed.success) return { ok: false, error: "invalid_body" };
+  if (!parsed.success) {
+    logRejectedBody("players", license.id, parsed.error);
+    return { ok: false, error: "invalid_body" };
+  }
 
   let banMatch: Awaited<ReturnType<typeof findActiveBanIdentifierMatch>> = null;
   for (const p of parsed.data.players) {
@@ -596,7 +617,10 @@ async function findExistingBanReceipt(
 
 export async function handleBan(license: License, payload: unknown): Promise<HandlerResult> {
   const parsed = reportBanSchema.safeParse(payload);
-  if (!parsed.success) return { ok: false, error: "invalid_body" };
+  if (!parsed.success) {
+    logRejectedBody("ban", license.id, parsed.error);
+    return { ok: false, error: "invalid_body" };
+  }
   const data = parsed.data;
   const existingReceipt = await findExistingBanReceipt(license, data);
   if (existingReceipt) return existingReceipt;
