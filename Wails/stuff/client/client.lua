@@ -13695,7 +13695,18 @@ end)
     nativeSnapshot.__wailsLegacyDetectionAuthorityFence =
         privateInternalApis.LegacyDetectionAuthorityFence
 
-    threadRuntime.create(function()
+    -- LPH_JIT_MAX on the worker BODY, not just the shared fence it crosses. This is the one place
+    -- the doc line 'detection bodies stay fully virtualized and without JIT' gets narrowed, and
+    -- only in the half its own reasoning supports: the stated reason is that a body is what an
+    -- attacker most wants to READ, which argues against LPH_NO_VIRTUALIZE. JIT does not
+    -- devirtualize - the block stays inside the VM and stays unreadable - it only drops the
+    -- per-opcode bytecode security passes.
+    --
+    -- Applied to exactly the two workers that were measured as the joint-largest cost in the
+    -- client, and to no others, because how much JIT_MAX saves over full virtualization has never
+    -- been measured in this repo - only NO_VIRTUALIZE over JIT_MAX (13-15x). Keep it revertible on
+    -- its own if an obfuscated profile says it does not pay.
+    threadRuntime.create(LPH_JIT_MAX(function()
         while true do
             waitForGameplayDetection('executorDetection', Trusted.math.random(75, 135))
             local cycleOk, cycleError = true, nil
@@ -13833,7 +13844,7 @@ end)
             commitGameplayDetection('executorDetection', cycleOk, cycleError)
             if not executorChecksActive then Trusted.Citizen.Wait(9900) end
         end
-    end, 'executorDetection')
+    end), 'executorDetection')
 
     threadRuntime.create(function()
         while true do
@@ -15102,7 +15113,18 @@ end)
     -- longest of those guards) of uninterrupted fast sampling.
     local aimPollFast = true
     local aimFastSince = 0
-    threadRuntime.create(function()
+    -- LPH_JIT_MAX on the worker BODY, not just the shared fence it crosses. This is the one place
+    -- the doc line 'detection bodies stay fully virtualized and without JIT' gets narrowed, and
+    -- only in the half its own reasoning supports: the stated reason is that a body is what an
+    -- attacker most wants to READ, which argues against LPH_NO_VIRTUALIZE. JIT does not
+    -- devirtualize - the block stays inside the VM and stays unreadable - it only drops the
+    -- per-opcode bytecode security passes.
+    --
+    -- Applied to exactly the two workers that were measured as the joint-largest cost in the
+    -- client, and to no others, because how much JIT_MAX saves over full virtualization has never
+    -- been measured in this repo - only NO_VIRTUALIZE over JIT_MAX (13-15x). Keep it revertible on
+    -- its own if an obfuscated profile says it does not pay.
+    threadRuntime.create(LPH_JIT_MAX(function()
         while true do
             local aimIntervalFast = aimPollFast
             waitForGameplayDetection(
@@ -15250,7 +15272,7 @@ end)
             -- pass at that rate for a detection the customer had switched off in the panel.
             if not aimBotActive then Trusted.Citizen.Wait(9000) end
         end
-    end, 'aimBot')
+    end), 'aimBot')
 
     threadRuntime.create(function()
         while true do
