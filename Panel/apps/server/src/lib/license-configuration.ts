@@ -47,6 +47,12 @@ const SETTINGS_DEFAULTS: Readonly<LicenseSettings> = Object.freeze({
   LogUnbansToDiscord: false,
   LogConnectionsToDiscord: false,
   ...RUNTIME_LICENSE_SETTINGS_DEFAULTS,
+  // Storage, not wire. RUNTIME_LICENSE_SETTINGS_DEFAULTS deliberately omits this so an empty
+  // list never travels to a resource that predates the field - but this registry is what decides
+  // whether the key may be written and read back at all, so it has to be here. Without it the
+  // groups were dropped by the write allowlist and again by the read filter, and the page looked
+  // like it had saved nothing.
+  BypassGroups: [],
   LegacyDetectionPolicy: defaultLegacyDetectionPolicy(),
 });
 

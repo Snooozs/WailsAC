@@ -54,6 +54,7 @@ import { licensesRouter } from "./licenses.js";
 import {
   defaultLicenseSettings,
   withLicenseConfigurationDefaults,
+  licenseSettingKeys,
   withLicenseSettingsDefaults,
 } from "../lib/license-configuration.js";
 
@@ -963,5 +964,38 @@ describe("license settings authorization", () => {
     expect(updateLicenseWithPolicyRevisionMock).toHaveBeenCalledOnce();
     const data = updateLicenseWithPolicyRevisionMock.mock.calls[0]?.[1] as Record<string, unknown> | undefined;
     expect(data?.serverIpChangedAt).toBeUndefined();
+  });
+});
+
+
+describe("BypassGroups storage", () => {
+  // The two registries want opposite things and are easy to confuse.
+  //
+  // RUNTIME_LICENSE_SETTINGS_DEFAULTS is the WIRE contract, and BypassGroups is deliberately
+  // absent from it so an empty list never reaches a resource that would reject the key.
+  // SETTINGS_DEFAULTS is the STORAGE registry, and it inherits the runtime defaults by spread -
+  // so taking the key out of one silently took it out of the other. The write allowlist then
+  // stripped every group on save and the read filter stripped them again, and the page looked
+  // like saving did nothing at all. That is what these two assertions are for.
+  it("keeps BypassGroups writable", () => {
+    expect(licenseSettingKeys.has("BypassGroups")).toBe(true);
+  });
+
+  it("returns stored groups instead of filtering them away", () => {
+    const group = {
+      kind: "player" as const,
+      name: "license:abc",
+      enabled: true,
+      identifiers: ["license:abc"],
+      aceObjects: [],
+      detections: ["NoClip"],
+      allDetections: false,
+    };
+    const stored = withLicenseSettingsDefaults({ BypassGroups: [group] });
+    expect(stored.BypassGroups).toEqual([group]);
+  });
+
+  it("defaults to no groups rather than to undefined", () => {
+    expect(withLicenseSettingsDefaults({}).BypassGroups).toEqual([]);
   });
 });

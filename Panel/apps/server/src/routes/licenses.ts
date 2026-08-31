@@ -311,6 +311,8 @@ licensesRouter.get("/licenses/:id/configuration", async (req, res) => {
  * group. Strict, for the same reason - an unknown field would travel all the way to the wire. */
 const bypassGroupSchema = z
   .object({
+    // Panel-only, and optional so an entry written before this field still saves.
+    kind: z.enum(["player", "group"]).optional(),
     name: z.string().min(1).max(BYPASS_GROUP_LIMITS.nameLength),
     enabled: z.boolean(),
     identifiers: z

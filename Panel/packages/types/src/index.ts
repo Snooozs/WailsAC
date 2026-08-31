@@ -684,6 +684,11 @@ export type LicenseSettings = Record<string, LicenseSettingValue>;
  * heartbeat, transport, policy integrity and anti-crack have no switch here and never will.
  */
 export type BypassGroup = {
+  /** Panel-only presentation choice: whether this entry was created as one player or as a named
+   * group. Stored so the page reopens the way it was left, and stripped before the policy
+   * snapshot - the resource treats both identically, so telling it which is which would be
+   * noise on a wire that rejects anything it does not expect. */
+  kind?: "player" | "group";
   /** Panel-only label. Never transported anywhere it could be mistaken for an identity. */
   name: string;
   /** Off keeps the group and its membership but exempts nobody - the reversible way to test. */
