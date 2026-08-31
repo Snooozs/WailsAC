@@ -1243,6 +1243,44 @@ Resource, die gar nicht mehr lädt, bzw. eine Detection, die lautlos nie wieder 
       gemessen wurde** (gemessen ist nur NO_VIRTUALIZE gegen JIT_MAX mit 13–15×). Zahlt es sich im
       obfuskierten Profil nicht aus, ist der Commit einzeln revertierbar.
 
+   **Der verbleibende Spike waren die zwei Watchdogs (Stand 2026-08-31, obfuskiert gemessen).**
+   `tick (Wails)` lag bei 38,1 ms/s, aber ungleich verteilt: über 15,6s und 365 Thread-Resumes
+   kosteten **1,73 Resumes pro Sekunde je 6–14ms und trugen 35% der gesamten Wails-Zeit**. Die
+   Zuordnung läuft über die Raten, nicht über den Namen — Luraph legt den Chunk auf drei Zeilen,
+   deshalb bleibt es auch mit eingeschalteter Line Information `client.lua[3..3]` (die kostet
+   übrigens: 38,1 → 67,1 ms/s). Beide Watchdogs takten 4×/s mit einem teuren Teiltakt von vier, das
+   ergibt 6/s billig + 2/s teuer — beobachtet 6,60/s und 1,73/s. Zusammen 27,5 der 38 ms/s.
+   Das Falten der schweren Läufe modulo 250/500/1000/2000ms clustert **nicht**, weil FiveMs
+   Thread-Aufwachzeiten driften; die Ableitung stützt sich also auf die Raten.
+
+   Beide Bursts sind zerlegt, ohne Abdeckung oder Latenz zu ändern:
+   - **Integritäts-Watchdog:** die zwei Hash-Walks über die Public-Native-Tabellen liefen ganz in
+     Phase 0. Ein `next`-Cursor ging nicht, weil der zweite Walk beim Iterieren löscht. Jetzt
+     Key-**Snapshot** in Phase 0, danach per Phase indiziert — ein Array-Index kann durch eine
+     spätere Löschung nicht ungültig werden.
+   - **`nativeExecWatchdog`:** Record-Pass und Cross-Check teilten sich einen Teiltakt. Jetzt Pass
+     auf Phase 0–1, Cross-Check auf Phase 2–3 gegen den in Phase 1 eingefrorenen Satz. Periode und
+     Erkennungslatenz unverändert.
+
+   **Die Regel dahinter:** der Cross-Check löscht Handler, die kein Record deckt. Er darf deshalb
+   nur einen Satz sehen, der **vollständig UND aktuell** ist. Die eingefrorene Menge wird bei
+   *jeder* Hälfte erneut gegen den Ledger-Stand geprüft, nicht einmal beim Einfrieren, und ein
+   unbrauchbarer Ledger-Root verwirft sie mit. Überspringen findet nichts, ein veralteter Lauf
+   löscht lebende Handler — die Fail-Safe-Richtung ist damit keine Ermessensfrage.
+   Der zugehörige Vektor prüft zusätzlich, dass die Stale-Absicherung von den Resize-Fällen
+   **erreicht** wird. Die erste Fassung dieser Messung war eine Tautologie hinter genau der
+   Bedingung, die sie testen sollte, und bestand auch ohne Absicherung. Eine unerreichbare
+   Absicherung macht jede andere Zusicherung darüber wertlos.
+
+   **Profiler-Scopes hängen an DevMode (2026-08-31).** `Trusted.PROFILER_SCOPES_BUILD` bleibt der
+   Build-Schalter (ausgeliefert `false`), zusätzlich schaltet eine Lizenz mit DevMode die Scopes
+   selbst ein — aus dem authentifizierten Envelope und dem Policy-Snapshot, an **beiden**
+   `clientDevMode`-Zuweisungen. Zwei Flaggen, nicht eine: mehrere Worker halten einen Scope über
+   ihr `Citizen.Wait` offen, ein gemeinsamer Schalter würde beim Live-Umschalten ein `End` zu einem
+   bereits erfolgten `Begin` verschlucken und die Verschachtelung für den Rest der Sitzung
+   zerstören — also genau dann, wenn jemand DevMode zum Hinschauen eingeschaltet hat.
+   `PROFILER_SCOPES_ANY` wird beim ersten tatsächlich geöffneten Scope gesetzt und nie gelöscht.
+
    **Konstruktoren für Autoritäts-Capsules bleiben per Call.** `readProgress`' Kommentar dagegen
    („a persistent shared constructor would itself be a one-cell authority") hat recht und gilt
    genauso für `materializeCycle`: ein Per-Call-Local ist ein Stack-Slot und braucht zum Vergiften
