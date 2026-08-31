@@ -643,6 +643,67 @@ assert.ok(ownedBuffers.every((buffer) => buffer.every((value) => value === 0)));
 assert.equal(transport.destroySession(91), true);
 assert.equal(transport.destroySession(92), true);
 
+
+// ---------------------------------------------------------------------------
+// Every runtime setting the Panel can send must be in ingress.js's rolling allowlist.
+//
+// This is a cross-repository invariant with no type system behind it, and breaking it is not a
+// degraded feature - it is a total auth failure for every server that receives the key.
+// validRuntimeSettings rejects unknown keys, validPolicySnapshot rejects on that, the connected
+// frame is refused as auth_protocol_malformed, and the protection gate closes. It has now happened
+// twice: DevMode/AutoUpdate on 2026-08-30, and BypassGroups today, where the Lua validator was
+// taught the key but this list was not - and this list is checked first, so Lua never saw it.
+//
+// The Panel's own omit-when-empty behaviour is a delay, not a defence: the key stays off the wire
+// until somebody creates a group, and then appears for that license alone. That is exactly the
+// shape of failure that reaches production rather than being caught in testing.
+// ---------------------------------------------------------------------------
+{
+  const ingress = fs.readFileSync(transportFile, "utf8");
+  const typesPath = path.join(ROOT, "Panel/packages/types/src/index.ts");
+  if (fs.existsSync(typesPath)) {
+    const types = fs.readFileSync(typesPath, "utf8");
+
+    const rollingBlock = ingress.slice(
+      ingress.indexOf("const ROLLING_RUNTIME_SETTING_KEYS = new Set(["),
+      ingress.indexOf("]);", ingress.indexOf("const ROLLING_RUNTIME_SETTING_KEYS = new Set([")),
+    );
+    const booleanBlock = ingress.slice(
+      ingress.indexOf("const RUNTIME_BOOLEAN_SETTING_KEYS = new Set(["),
+      ingress.indexOf("]);", ingress.indexOf("const RUNTIME_BOOLEAN_SETTING_KEYS = new Set([")),
+    );
+    const baseBlock = ingress.slice(
+      ingress.indexOf("const RUNTIME_SETTING_KEYS = new Set(["),
+      ingress.indexOf("]);", ingress.indexOf("const RUNTIME_SETTING_KEYS = new Set([")),
+    );
+    const accepted = new Set(
+      [rollingBlock, booleanBlock, baseBlock]
+        .flatMap((block) => [...block.matchAll(/'([A-Za-z][A-Za-z0-9]*)'/g)].map((m) => m[1])),
+    );
+    assert.ok(accepted.size > 10, "could not read ingress.js's runtime setting allowlists");
+
+    // What the Panel actually puts on the wire: the runtime defaults, plus any key its sanitiser
+    // sets explicitly outside that object.
+    const defaultsBlock = types.slice(
+      types.indexOf("export const RUNTIME_LICENSE_SETTINGS_DEFAULTS"),
+      types.indexOf("});", types.indexOf("export const RUNTIME_LICENSE_SETTINGS_DEFAULTS")),
+    );
+    const panelKeys = new Set(
+      [...defaultsBlock.matchAll(/^\s{2}([A-Za-z][A-Za-z0-9]*):/gm)].map((m) => m[1]),
+    );
+    for (const [, key] of types.matchAll(/result\.([A-Za-z][A-Za-z0-9]*) = /g)) panelKeys.add(key);
+    assert.ok(panelKeys.size > 10, "could not read the Panel's runtime settings contract");
+
+    const missing = [...panelKeys].filter((key) => !accepted.has(key)).sort();
+    assert.deepEqual(
+      missing,
+      [],
+      "ingress.js would reject the whole auth response for these Panel settings keys, closing the "
+        + `protection gate on every server that receives them: ${missing.join(", ")}`,
+    );
+  }
+}
+
 console.log(
   `Wails secure transport source/runtime vectors: PASS (${path.relative(ROOT, transportFile)}, ${path.relative(ROOT, browserTransportFile)})`,
 );

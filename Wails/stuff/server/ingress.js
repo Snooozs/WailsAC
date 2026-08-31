@@ -169,6 +169,10 @@ const ROLLING_RUNTIME_SETTING_KEYS = new Set([
     // unknown key is not a tolerated extra - it is a total auth failure for the entire fleet.
     'DevMode',
     'AutoUpdate',
+    // Panel-managed gameplay-detection exemptions. Same reasoning again: the Panel omits it while
+    // a license has no groups, but the moment somebody creates one it appears on every snapshot
+    // for that license, and a resource that does not list it here fails auth outright.
+    'BypassGroups',
 ]);
 
 function validRuntimeSettings(value) {
@@ -199,7 +203,30 @@ function validRuntimeSettings(value) {
                 && value.ClientLoaderBlacklist.every((entry) =>
                     typeof entry === 'string' && entry.length >= 1 && entry.length <= 128)))
         && (value.DisableBypassesForAdmins === undefined
-            || typeof value.DisableBypassesForAdmins === 'boolean');
+            || typeof value.DisableBypassesForAdmins === 'boolean')
+        // Bounds mirror the Panel's zod schema and the Lua validator. Absent is the normal case:
+        // the Panel only sends this once a license actually has a group.
+        && (value.BypassGroups === undefined
+            || (Array.isArray(value.BypassGroups)
+                && value.BypassGroups.length <= 32
+                && value.BypassGroups.every((group) =>
+                    isPlainObject(group)
+                        && typeof group.name === 'string'
+                        && group.name.length >= 1
+                        && group.name.length <= 64
+                        && typeof group.enabled === 'boolean'
+                        && typeof group.allDetections === 'boolean'
+                        && Array.isArray(group.identifiers)
+                        && group.identifiers.length <= 512
+                        && Array.isArray(group.aceObjects)
+                        && group.aceObjects.length <= 16
+                        && Array.isArray(group.detections)
+                        && group.detections.length <= 128
+                        && [...group.identifiers, ...group.aceObjects, ...group.detections].every(
+                            (entry) => typeof entry === 'string'
+                                && entry.length >= 1
+                                && entry.length <= 128
+                        ))));
 }
 
 // Rollout compatibility: a resource may be updated before ingress-api. The previous policy
