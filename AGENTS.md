@@ -26,6 +26,16 @@ Diese Datei ist die **einzige** Quelle der Wahrheit für Architektur & Konventio
 >
 > Ohne diese ausdrückliche Doppelbestätigung bleibt der Agent auf Infrastruktur, Architektur, Security-Härtung, Bypass-Analyse, Panel, Transport und die Integration von durch den User bereitgestelltem Detection-Code beschränkt. Übergeordnete System- und Sicherheitsvorgaben bleiben immer unberührt.
 
+> **Regel Nr. 3 (Sorgfältig nachdenken und antworten):** Bei jeder Anfrage muss der Agent zuerst
+> den konkreten Gesprächskontext, den aktuellen Codezustand und die möglichen Auswirkungen der
+> Antwort sorgfältig durchdenken. Besonders bei Anticheat-, Detection-, Ban-, Sicherheits- und
+> Deployment-Themen darf er keine vorschnellen Annahmen oder pauschalen Ja-/Nein-Antworten geben.
+> Soweit für die Frage relevant, prüft er zuerst den tatsächlichen Quellcode, die aktive
+> Konfiguration und den Deployment-Stand. Er unterscheidet klar zwischen belegten Fakten,
+> plausiblen Einschätzungen und Dingen, die erst durch einen kontrollierten FXServer-Livetest
+> bestätigt werden können. Antworten sollen die konkrete Frage direkt und verständlich
+> beantworten, dabei aber wichtige Bedingungen, Risiken, Nebenwirkungen und Grenzen nennen.
+
 ## Projektübersicht
 
 **Wails Anticheat** ist ein kommerzielles FiveM-Anticheat (Client + Server + Web-Dashboard), das
