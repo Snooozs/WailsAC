@@ -312,12 +312,29 @@ const settingValueSchema = z.union([
   z.custom((value) => isLegacyDetectionPolicy(value), "invalid_legacy_detection_policy"),
   z.null(),
 ]);
-const settingsSchemaV2 = z
+/** A dashboard bundle can legitimately be one deploy behind this API: a browser keeps its cached
+ * chunks, and a rolling deploy updates web and server at different moments. The configuration page
+ * merges its own shipped defaults into every save, so an older bundle keeps submitting a detection
+ * or setting this build has since retired. Rejecting the whole request turned that ordinary skew
+ * into a total "Could not save configuration" outage, for a value that was never persistable in
+ * the first place: withLicenseConfigurationDefaults and withLicenseSettingsDefaults already drop
+ * everything outside the shipped registry before it reaches Postgres. Strip the unknown keys
+ * instead, keep them visible in the log, and let the response re-sync the caller. */
+function stripUnknownKeys(known: ReadonlySet<string>, kind: string) {
+  return (value: unknown): unknown => {
+    if (typeof value !== "object" || value === null || Array.isArray(value)) return value;
+    const entries = Object.entries(value as Record<string, unknown>);
+    const retired = entries.filter(([key]) => !known.has(key)).map(([key]) => key);
+    if (retired.length === 0) return value;
+    console.warn(
+      `Ignoring unknown ${kind} key(s) from an outdated dashboard bundle: ${retired.join(", ")}`
+    );
+    return Object.fromEntries(entries.filter(([key]) => known.has(key)));
+  };
+}
+
+const settingsRecordSchema = z
   .record(z.string().min(1).max(64), settingValueSchema)
-  .refine(
-    (settings) => Object.keys(settings).every((key) => licenseSettingKeys.has(key)),
-    { message: "unknown_setting" }
-  )
   .superRefine((settings, ctx) => {
     for (const [key, value] of Object.entries(settings)) {
       if (!isLicenseWebhookSetting(key)) continue;
@@ -330,6 +347,11 @@ const settingsSchemaV2 = z
       }
     }
   });
+
+const settingsSchemaV2 = z.preprocess(
+  stripUnknownKeys(licenseSettingKeys, "license setting"),
+  settingsRecordSchema
+);
 
 /** Settings that decide whether a live server prints staff diagnostics or rewrites its own files.
  * These are Wails-staff concerns, not customer ones: a license owner must not be able to switch
@@ -397,12 +419,10 @@ licensesRouter.patch("/licenses/:id/settings", async (req, res) => {
 });
 
 const configurationKeys = new Set(Object.keys(DEFAULT_LICENSE_CONFIGURATION));
-const configurationSchema = z
-  .record(z.string().min(1).max(64), z.boolean())
-  .refine(
-    (configuration) => Object.keys(configuration).every((key) => configurationKeys.has(key)),
-    { message: "unknown_detection" }
-  );
+const configurationSchema = z.preprocess(
+  stripUnknownKeys(configurationKeys, "detection"),
+  z.record(z.string().min(1).max(64), z.boolean())
+);
 
 const policyUpdateSchema = z.object({
   configuration: configurationSchema,

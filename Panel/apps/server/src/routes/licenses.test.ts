@@ -571,6 +571,65 @@ describe("license settings authorization", () => {
     expect(publishLicensePolicySnapshotMock).toHaveBeenCalledOnce();
   });
 
+  // A dashboard bundle one deploy behind this API keeps posting a detection or setting that has
+  // since been retired, because the configuration page merges its own shipped defaults into every
+  // save. That skew must not fail the save: the retired key is stripped before Postgres either way.
+  it("saves a policy from an outdated bundle that still posts retired keys", async () => {
+    const settings = { ...defaultLicenseSettings(), E1Webhook: "https://retired.example/hook" };
+    const configuration = { ...withLicenseConfigurationDefaults({}), E1: true, E6: false };
+    const storedConfiguration = withLicenseConfigurationDefaults({});
+    const storedSettings = withLicenseSettingsDefaults(defaultLicenseSettings());
+    updateLicenseWithPolicyRevisionMock.mockResolvedValue({
+      id: "license-1",
+      policyRevision: 6,
+      configuration: storedConfiguration,
+      settings: storedSettings,
+    });
+    publishLicensePolicySnapshotMock.mockResolvedValue(1);
+    const consoleWarn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+
+    const app = express();
+    app.use(express.json());
+    app.use((req, _res, next) => {
+      req.user = {
+        id: "owner-1",
+        username: "owner",
+        email: "owner@example.test",
+        isAdmin: false,
+      };
+      next();
+    });
+    app.use(licensesRouter);
+    await new Promise<void>((resolve, reject) => {
+      httpServer = app.listen(0, "127.0.0.1", (error?: Error) => {
+        if (error) reject(error);
+        else resolve();
+      });
+    });
+    const address = httpServer!.address();
+    if (!address || typeof address === "string") throw new Error("missing_test_address");
+
+    const response = await fetch(
+      `http://127.0.0.1:${address.port}/licenses/license-1/policy`,
+      {
+        method: "PATCH",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ configuration, settings }),
+      }
+    );
+
+    expect(response.status).toBe(200);
+    const persisted = updateLicenseWithPolicyRevisionMock.mock.calls[0]?.[1] as {
+      configuration: Record<string, unknown>;
+      settings: Record<string, unknown>;
+    };
+    expect(persisted.configuration).not.toHaveProperty("E1");
+    expect(persisted.configuration).not.toHaveProperty("E6");
+    expect(persisted.settings).not.toHaveProperty("E1Webhook");
+    expect(consoleWarn).toHaveBeenCalledWith(expect.stringContaining("E1"));
+    consoleWarn.mockRestore();
+  });
+
   it("keeps an already-committed policy save successful while immediate delivery is offline", async () => {
     const settings = defaultLicenseSettings();
     settings.EnableDiscordLogs = true;
