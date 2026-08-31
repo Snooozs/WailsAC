@@ -1181,6 +1181,25 @@ Resource, die gar nicht mehr lädt, bzw. eine Detection, die lautlos nie wieder 
    `windowMs` und rohen Distanzvergleichen absuchen und die Kopplung im Test als **Beziehung**
    festhalten, nicht als zweite Magic-Number.
 
+   **Adaptive Taktrate ist der einzige zulässige Weg, einen Worker seltener laufen zu lassen
+   (Stand 2026-08-31, `aimBot`).** Wenn ein Worker nur in einem beobachtbaren Zustand überhaupt
+   etwas finden kann, darf er außerhalb dieses Zustands langsam takten – aber drei Dinge gehören
+   untrennbar dazu, sonst ist die Sparmaßnahme ein Erkennungsloch: (1) ein Sample nach einem
+   langsamen Wait wird **nie** bewertet, weil jede Per-Sample-Differenz (`delta > 12.0`) über das
+   längere Intervall etwas anderes bedeutet; (2) die Bewertung setzt erst nach einem vollen
+   Suppression-Fenster ununterbrochen schnellen Taktens wieder ein, weil die Suppression-Evidenz
+   (Rückstoß-Task, Kollisionsnormale, Waffenwechsel) **vom Worker selbst** erhoben wird und eine
+   in der langsamen Phase verpasste Transiente nachträglich nichts mehr unterdrücken kann;
+   (3) alle Streak-Akkumulatoren werden über die Lücke gelöscht. Die Suppression-Zeitstempel selbst
+   laufen in beiden Taktraten weiter. Im Test wird die Beziehung `Aufwärmzeit >= breitestes
+   Suppression-Fenster` festgehalten, nicht die beiden Zahlen einzeln.
+
+   **`executorDetection` lässt sich so ausdrücklich nicht behandeln** und bleibt bei 75–135ms:
+   jeder seiner Flag-Zweige verlangt Insert/PageUp/PageDown innerhalb der letzten 2,5–10s, und
+   diese Zeitstempel entstehen aus `GetControlNormal` – also aus dem *momentanen* Tastenzustand.
+   Ein Tastendruck von 80–200ms wird bei 500ms Takt regelmäßig verpasst. Das wäre eine messbare
+   Verschlechterung, keine Optimierung.
+
 ## Coding-Konventionen (aus dem Altprojekt übernommen, weiterhin gültig)
 
 - Minimale Kommentare – Code soll durch Naming selbsterklärend sein
