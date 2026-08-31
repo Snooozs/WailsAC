@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Wails production ban notification preview</title>
+  <style>
+    * { box-sizing: border-box; }
+    html, body { width: 100%; height: 100%; margin: 0; overflow: hidden; }
+    body {
+      background: #171719 url("../wails-dm-animation/assets/game-background.png") center / cover no-repeat;
+    }
+    iframe { position: fixed; inset: 0; width: 100%; height: 100%; border: 0; }
+    .controls {
+      position: fixed; left: 16px; bottom: 16px; z-index: 2; display: flex; gap: 8px;
+    }
+    button {
+      border: 1px solid rgba(255, 255, 255, .16); border-radius: 4px;
+      padding: 9px 12px; color: rgba(255, 255, 255, .82);
+      background: rgba(8, 8, 9, .72); font: 700 12px/1 Arial, sans-serif;
+      cursor: pointer;
+    }
+  </style>
+</head>
+<body>
+  <iframe id="nui" title="Wails production NUI"></iframe>
+  <div class="controls">
+    <button id="ban" type="button">Test production ban</button>
+    <button id="kick" type="button">Test production kick</button>
+  </div>
+  <script>
+    const frame = document.getElementById("nui");
+
+    function replay(action) {
+      frame.contentWindow.postMessage({
+        type: "wails_ban_notify",
+        action,
+        player: "Test",
+        reason: action === "kick" ? "Admin Kick" : "AntiNoclip",
+        occurredAt: Math.floor(Date.now() / 1000),
+      }, "*");
+    }
+
+    frame.addEventListener("load", () => window.setTimeout(() => replay("ban"), 250));
+    document.getElementById("ban").addEventListener("click", () => replay("ban"));
+    document.getElementById("kick").addEventListener("click", () => replay("kick"));
+    frame.srcdoc = `<!doctype html><html><head><meta charset="utf-8"></head><body>
+      <script>window.GetParentResourceName = () => "Wails";<\/script>
+      <script src="/Wails/web/ui.js"><\/script>
+    </body></html>`;
+  </script>
+</body>
+</html>

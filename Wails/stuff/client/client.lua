@@ -9844,6 +9844,43 @@ secureControlHandlers.admin_message = function(data)
     })
 end
 
+-- Ban/kick overlay for trusted staff. Recipient selection happens exclusively on the FXServer via
+-- the live Wails.Bypass ACE; this client only validates the authenticated control payload and
+-- mirrors it into its own NUI. No acknowledgement can influence the enforcement that already ran.
+secureControlHandlers.ban_notify = function(data)
+    if data.action ~= 'ban' and data.action ~= 'kick' then return false, 'invalid_action' end
+    if Trusted.type(data.player) ~= 'string'
+        or #data.player < 1
+        or #data.player > 256
+        or Trusted.string.find(data.player, '[%c]')
+        or Trusted.string.find(data.player, '%S') == nil
+    then
+        return false, 'invalid_player'
+    end
+    if Trusted.type(data.reason) ~= 'string'
+        or #data.reason < 1
+        or #data.reason > 256
+        or Trusted.string.find(data.reason, '[%c]')
+        or Trusted.string.find(data.reason, '%S') == nil
+    then
+        return false, 'invalid_reason'
+    end
+    if Trusted.type(data.occurredAt) ~= 'number'
+        or data.occurredAt ~= Trusted.math.floor(data.occurredAt)
+        or data.occurredAt < 0
+        or data.occurredAt > 4102444800
+    then
+        return false, 'invalid_occurred_at'
+    end
+    return internalSendNUIMessage({
+        type = 'wails_ban_notify',
+        action = data.action,
+        player = data.player,
+        reason = data.reason,
+        occurredAt = data.occurredAt,
+    })
+end
+
 -- ----------------------------------------------------------------------------
 -- [4/4] Native value watcher — Panel-triggered, admin/dev-only diagnostic tool.
 --

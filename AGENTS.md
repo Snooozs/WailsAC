@@ -334,6 +334,15 @@ validiert Absender und Text erneut und reicht beides ausschließlich an die loka
 `web/ui.js` zeigt die Figma-basierte Wails-Nachrichtenkarte drei Sekunden lang an. Es gibt weder
 `chat:addMessage` noch einen `-1`-/Server-Broadcast.
 
+**Ban-/Kick-Notify für ACE-Admins:** Jeder durch `reportAndBanPlayer` tatsächlich vollzogene Ban,
+jeder Kick-only-Fallback dieses Pfads und der verbindungsgebundene Panel-Kick erzeugen eine lokale
+NUI-Karte für alle aktuell verbundenen Spieler, deren serverseitige Live-ACE-Prüfung
+`Wails.Bypass` erlaubt. Dashboard-Rollen spielen dabei keine Rolle. Die Empfängerliste wird nur im
+FXServer gebildet; die Karte reist pro Empfänger als `ban_notify` über dessen verschlüsselte
+Server→Client-Control-Session und wird lokal als `wails_ban_notify` gerendert. Technische Drops wie
+Bootstrap-/Heartbeat-Fehler erzeugen bewusst keine Moderationskarte. Die UI sitzt unten rechts,
+fährt seitlich ein, bleibt drei Sekunden sichtbar und nutzt eine auf acht Einträge begrenzte Queue.
+
 **Wails-Konsolenbefehle und Ban-IDs (2026-08-02):** `wails` ohne Argument ist identisch zu
 `wails help` und zeigt Resource-Version sowie `ban`, `unban`, `install` und `uninstall`. Die
 Antworten werden sowohl in die FXServer-Konsole geschrieben als auch über den authentifizierten

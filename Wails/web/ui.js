@@ -804,6 +804,230 @@
 })();
 // === WAILS PRIVATE ADMIN MESSAGE (browser) END ===
 
+// === WAILS BAN/KICK NOTIFY (browser) START ===
+// FXServer already selected this local player through the live Wails.Bypass ACE before the
+// encrypted control payload reached the client. This final layer is cosmetic only and keeps a
+// bounded queue so simultaneous enforcement actions cannot grow browser memory without limit.
+(function () {
+  'use strict';
+
+  const DESIGN_WIDTH = 1920;
+  const DESIGN_HEIGHT = 1080;
+  const ENTER_MS = 620;
+  const DISPLAY_MS = 3000;
+  const EXIT_MS = 460;
+  const MAX_QUEUE = 8;
+  const NOTIFY_CSS = `
+@keyframes wbn-enter {
+  0% { opacity: 0; transform: translateX(410px) scale(.985); filter: blur(1.5px); }
+  76% { opacity: 1; transform: translateX(-5px) scale(1); filter: blur(0); }
+  100% { opacity: 1; transform: translateX(0) scale(1); filter: blur(0); }
+}
+@keyframes wbn-exit {
+  0% { opacity: 1; transform: translateX(0) scale(1); filter: blur(0); }
+  100% { opacity: 0; transform: translateX(410px) scale(.985); filter: blur(1px); }
+}
+
+#wails-ban-notify-stage {
+  position: fixed; right: 0; bottom: 0; width: 1920px; height: 1080px;
+  pointer-events: none; z-index: 2147483002; transform-origin: 100% 100%;
+}
+#wails-ban-notify-stage * { box-sizing: border-box; }
+
+.wbn {
+  position: absolute; top: 899px; left: 1554px; width: 349px; height: 123px;
+  opacity: 0; transform: translateX(410px) scale(.985); transform-origin: 100% 50%;
+  will-change: transform, opacity, filter;
+  font-family: "Gilroy", "Segoe UI Semibold", "Segoe UI", Tahoma, Arial, sans-serif;
+  font-weight: 700; text-rendering: geometricPrecision; -webkit-font-smoothing: antialiased;
+}
+.wbn--entering { animation: wbn-enter 620ms cubic-bezier(.16, 1, .3, 1) forwards; }
+.wbn--visible { opacity: 1; transform: translateX(0) scale(1); filter: none; }
+.wbn--leaving { animation: wbn-exit 460ms cubic-bezier(.4, 0, .8, .2) forwards; }
+
+.wbn__surface {
+  position: absolute; top: 17px; left: 11px; width: 338px; height: 89px;
+  overflow: hidden; border: 1px solid rgba(255, 84, 84, .025); border-radius: 3px;
+  background: radial-gradient(closest-side at 52% 52%,
+    rgba(20, 0, 0, .99) 0%, rgba(25, 0, 0, .99) 52%, rgba(32, 0, 0, .995) 100%);
+  box-shadow: 0 8px 20px rgba(8, 0, 0, .22), inset 0 1px 0 rgba(255, 255, 255, .012);
+}
+.wbn__logo {
+  position: absolute; z-index: 1; top: 0; left: 0; width: 123px; height: 123px;
+  object-fit: contain;
+}
+.wbn__title, .wbn__event, .wbn__reason, .wbn__date {
+  position: absolute; z-index: 2; margin: 0; line-height: 1; white-space: nowrap;
+}
+.wbn__title {
+  top: 26px; left: 124px; width: 120px; color: rgba(156, 0, 0, .72);
+  font-size: 14px; text-align: left;
+}
+.wbn__event {
+  top: 67px; left: 15px; width: 330px; overflow: hidden;
+  color: rgba(255, 255, 255, .82); font-size: 12px; text-align: center;
+  text-overflow: ellipsis;
+}
+.wbn__reason {
+  top: 83px; left: 15px; width: 330px; overflow: hidden;
+  color: rgba(186, 186, 186, .82); font-size: 12px; text-align: center;
+  text-overflow: ellipsis;
+}
+.wbn__date {
+  top: 94px; right: 3px; width: 118px; color: rgba(186, 186, 186, .82);
+  font-size: 10px; text-align: right;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .wbn--entering, .wbn--leaving { animation-duration: 1ms; }
+}
+`;
+
+  let stage = null;
+  let card = null;
+  let logoEl = null;
+  let eventEl = null;
+  let reasonEl = null;
+  let dateEl = null;
+  let playing = false;
+  const queue = [];
+
+  function wait(ms) {
+    return new Promise((resolve) => {
+      const startedAt = performance.now();
+      (function frame(now) {
+        if (now - startedAt >= ms) resolve();
+        else requestAnimationFrame(frame);
+      })(startedAt);
+    });
+  }
+
+  function applyScale() {
+    if (!stage) return;
+    const widthScale = (window.innerWidth || DESIGN_WIDTH) / DESIGN_WIDTH;
+    const heightScale = (window.innerHeight || DESIGN_HEIGHT) / DESIGN_HEIGHT;
+    let scale = Math.min(widthScale, heightScale);
+    if (!isFinite(scale) || scale <= 0) scale = 1;
+    stage.style.transform = `scale(${scale})`;
+  }
+
+  function build() {
+    if (stage || !document.body) return;
+    try {
+      const sheet = new CSSStyleSheet();
+      sheet.replaceSync(NOTIFY_CSS);
+      document.adoptedStyleSheets = document.adoptedStyleSheets.concat([sheet]);
+    } catch (err) {
+      return;
+    }
+
+    stage = document.createElement('div');
+    stage.id = 'wails-ban-notify-stage';
+    stage.setAttribute('aria-live', 'polite');
+
+    card = document.createElement('section');
+    card.className = 'wbn';
+
+    const surface = document.createElement('div');
+    surface.className = 'wbn__surface';
+
+    logoEl = document.createElement('img');
+    logoEl.className = 'wbn__logo';
+    logoEl.alt = '';
+    const sessionLogo = document.querySelector('.wst__logo');
+    if (sessionLogo && typeof sessionLogo.src === 'string') logoEl.src = sessionLogo.src;
+
+    const title = document.createElement('p');
+    title.className = 'wbn__title';
+    title.textContent = 'WAILS ANTICHEAT';
+
+    eventEl = document.createElement('p');
+    eventEl.className = 'wbn__event';
+
+    reasonEl = document.createElement('p');
+    reasonEl.className = 'wbn__reason';
+
+    dateEl = document.createElement('time');
+    dateEl.className = 'wbn__date';
+
+    card.appendChild(surface);
+    card.appendChild(logoEl);
+    card.appendChild(title);
+    card.appendChild(eventEl);
+    card.appendChild(reasonEl);
+    card.appendChild(dateEl);
+    stage.appendChild(card);
+    document.body.appendChild(stage);
+
+    applyScale();
+    window.addEventListener('resize', applyScale);
+    requestAnimationFrame(showNext);
+  }
+
+  function formatDate(unixSeconds) {
+    const date = new Date(unixSeconds * 1000);
+    const twoDigits = (value) => String(value).padStart(2, '0');
+    return `${twoDigits(date.getDate())}.${twoDigits(date.getMonth() + 1)}.${date.getFullYear()} | ${twoDigits(date.getHours())}:${twoDigits(date.getMinutes())}`;
+  }
+
+  async function showNext() {
+    if (playing || !card || queue.length === 0) return;
+    playing = true;
+    const next = queue.shift();
+
+    const sessionLogo = document.querySelector('.wst__logo');
+    if (logoEl && sessionLogo && typeof sessionLogo.src === 'string') {
+      logoEl.src = sessionLogo.src;
+    }
+
+    eventEl.textContent = `Player \u201c${next.player}\u201d was ${next.action === 'kick' ? 'kicked' : 'banned'}!`;
+    reasonEl.textContent = `Reason: ${next.reason}`;
+    dateEl.textContent = formatDate(next.occurredAt);
+
+    card.className = 'wbn';
+    void card.offsetWidth;
+    card.className = 'wbn wbn--entering';
+    await wait(ENTER_MS);
+    card.className = 'wbn wbn--visible';
+    await wait(DISPLAY_MS);
+    card.className = 'wbn wbn--leaving';
+    await wait(EXIT_MS);
+    card.className = 'wbn';
+    playing = false;
+    showNext();
+  }
+
+  function enqueue(action, player, reason, occurredAt) {
+    const cleanPlayer = player.trim();
+    const cleanReason = reason.trim();
+    if ((action !== 'ban' && action !== 'kick') || !cleanPlayer || !cleanReason) return;
+    if (cleanPlayer.length > 256 || cleanReason.length > 256) return;
+    if (!Number.isInteger(occurredAt) || occurredAt < 0 || occurredAt > 4102444800) return;
+    if (/[\u0000-\u001f\u007f]/.test(cleanPlayer) || /[\u0000-\u001f\u007f]/.test(cleanReason)) return;
+    if (queue.length >= MAX_QUEUE) queue.shift();
+    queue.push({ action, player: cleanPlayer, reason: cleanReason, occurredAt });
+    showNext();
+  }
+
+  function boot() {
+    build();
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', boot);
+  } else {
+    boot();
+  }
+
+  window.addEventListener('message', (event) => {
+    const message = event.data;
+    if (!message || message.type !== 'wails_ban_notify') return;
+    if (typeof message.player !== 'string' || typeof message.reason !== 'string') return;
+    enqueue(message.action, message.player, message.reason, message.occurredAt);
+  });
+})();
+// === WAILS BAN/KICK NOTIFY (browser) END ===
+
 // FiveM NUI page (the in-game CEF browser overlay, loaded via fxmanifest.lua's ui_page) —
 // this is the actual video SOURCE + WebRTC answer side for multistream/live spectate.
 //

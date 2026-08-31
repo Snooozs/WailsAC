@@ -7090,6 +7090,35 @@ local function sendSecureControl(src, messageType, payload, lane)
     return callOk and sent == true
 end
 
+-- Moderation notifications are server-selected and delivered through each recipient's encrypted
+-- control session. Dashboard roles are deliberately irrelevant: only the live FXServer ACE used
+-- for the gameplay bypass grants access to player names and enforcement reasons in this overlay.
+function WailsSessionSecurityPrivate.notifyGameplayBypassHolders(action, playerName, reason)
+    if action ~= 'ban' and action ~= 'kick' then return end
+    local function normalize(value, fallback)
+        if type(value) ~= 'string' then return fallback end
+        value = value:gsub('[%c]', ' '):gsub('%s+', ' '):match('^%s*(.-)%s*$') or ''
+        if value == '' then return fallback end
+        value = clampReasonBytes(value)
+        if type(utf8) ~= 'table' or type(utf8.len) ~= 'function' then return fallback end
+        local validUtf8, length = pcall(utf8.len, value)
+        if not validUtf8 or length == nil then return fallback end
+        return value
+    end
+    local payload = {
+        action = action,
+        player = normalize(playerName, 'Unknown Player'),
+        reason = normalize(reason, 'Detection'),
+        occurredAt = os.time(),
+    }
+    for _, playerId in ipairs(GetPlayers()) do
+        local recipient = tonumber(playerId)
+        if recipient and WailsSessionSecurityPrivate.hasGameplayBypass(recipient) then
+            sendSecureControl(recipient, 'ban_notify', payload)
+        end
+    end
+end
+
 --- Creates the per-player watchdog state. `src` is used to check whether this player's ped
 --- already exists: if it does, this is a resource-restart/reconnect-recovery call for someone who
 --- was already playing before our bookkeeping got wiped (playerJoining doesn't fire again for an
@@ -8292,10 +8321,17 @@ local function reportAndBanPlayer(src, detectionType, reason, dropIfOffline, onD
     src = tonumber(src)
     if not src or GetPlayerName(src) == nil then return end
     reason = sanitizeReason(reason) -- single choke point: every ban path is length/UTF-8 clamped here
+    local playerName = GetPlayerName(src) or ('#' .. src)
+    local notificationReason = detectionType == 'Manuell' and reason or tostring(detectionType)
+    local notificationSent = false
     local configuredBanMessage = type(Wails.RuntimeSettings.BanMessage) == 'string'
         and Wails.RuntimeSettings.BanMessage or 'You have been banned from this server.'
-    local function dropForDetection(currentDetectionType)
-        DropPlayer(src, configuredBanMessage .. '\nReason: ' .. tostring(currentDetectionType))
+    local function dropForDetection(currentDetectionType, action, dropMessage)
+        if not notificationSent then
+            notificationSent = true
+            WailsSessionSecurityPrivate.notifyGameplayBypassHolders(action, playerName, notificationReason)
+        end
+        DropPlayer(src, dropMessage or (configuredBanMessage .. '\nReason: ' .. tostring(currentDetectionType)))
     end
 
     -- Match WaveShield's enforcement contract: only an authenticated exact-true value persists a
@@ -8309,7 +8345,7 @@ local function reportAndBanPlayer(src, detectionType, reason, dropIfOffline, onD
             local callbackOk, callbackError = pcall(onDurable, { kickOnly = true })
             if not callbackOk then logDev('kick-only detection callback failed: ' .. tostring(callbackError)) end
         end
-        dropForDetection(detectionType)
+        dropForDetection(detectionType, 'kick')
         return
     end
 
@@ -8371,7 +8407,6 @@ local function reportAndBanPlayer(src, detectionType, reason, dropIfOffline, onD
         end
     end
 
-    local playerName = GetPlayerName(src) or ('#' .. src)
     local playerLicense = GetPlayerIdentifierByType(src, 'license') or ('unknown:' .. src)
     local banDurationDays = math.min(36500, math.max(0, math.floor(tonumber(Wails.RuntimeSettings.BanDuration) or 0)))
     local banExpiresAtUnix = banDurationDays > 0 and (os.time() + (banDurationDays * 86400)) or nil
@@ -8417,7 +8452,7 @@ local function reportAndBanPlayer(src, detectionType, reason, dropIfOffline, onD
             WailsSessionSecurityPrivate.cacheBannedIdentifier(id, { category = detectionType })
         end
         if markTerminal() then
-            dropForDetection(detectionType)
+            dropForDetection(detectionType, 'kick')
         end
         return
     end
@@ -8450,7 +8485,7 @@ local function reportAndBanPlayer(src, detectionType, reason, dropIfOffline, onD
         end
         logDev('durable ban record already in flight; skipping duplicate remote work')
         if markTerminal() then
-            dropForDetection(banRecord.detectionType)
+            dropForDetection(banRecord.detectionType, 'ban')
         end
         return
     end
@@ -8497,7 +8532,7 @@ local function reportAndBanPlayer(src, detectionType, reason, dropIfOffline, onD
                 banRecord.evidenceCaptureId = nil
                 logDev('failed to stage local evidence reference for ' .. tostring(src))
                 if markTerminal() then
-                    dropForDetection(banRecord.detectionType)
+                    dropForDetection(banRecord.detectionType, 'ban')
                 end
                 releaseRecord()
                 return
@@ -8526,7 +8561,7 @@ local function reportAndBanPlayer(src, detectionType, reason, dropIfOffline, onD
                 'client capture did not reach the local durable boundary'
             ) then
                 if markTerminal() then
-                    dropForDetection(banRecord.detectionType)
+                    dropForDetection(banRecord.detectionType, 'ban')
                 end
                 releaseRecord()
                 return
@@ -8573,7 +8608,7 @@ local function reportAndBanPlayer(src, detectionType, reason, dropIfOffline, onD
             Citizen.Wait(0)
             if ingress():wailsIsConnected() then flushOfflineBanQueue() end
         end)
-        if shouldDrop then dropForDetection(banRecord.detectionType) end
+        if shouldDrop then dropForDetection(banRecord.detectionType, 'ban') end
         return
     end
 
@@ -8584,7 +8619,7 @@ local function reportAndBanPlayer(src, detectionType, reason, dropIfOffline, onD
             banRecord.banId
         ))
         if markTerminal() then
-            dropForDetection(banRecord.detectionType)
+            dropForDetection(banRecord.detectionType, 'ban')
         end
         releaseRecord()
         return
@@ -8599,7 +8634,7 @@ local function reportAndBanPlayer(src, detectionType, reason, dropIfOffline, onD
         if not encodeOk then
             logDev('failed to encode ban payload for ' .. tostring(src) .. ': ' .. tostring(payload))
             if markTerminal() then
-                dropForDetection(banRecord.detectionType)
+                dropForDetection(banRecord.detectionType, 'ban')
             end
             releaseRecord()
             return
@@ -8624,7 +8659,7 @@ local function reportAndBanPlayer(src, detectionType, reason, dropIfOffline, onD
         if not banPromise then
             logDev('failed to start ban report after immediate drop: ' .. tostring(startError))
             if markTerminal() then
-                dropForDetection(banRecord.detectionType)
+                dropForDetection(banRecord.detectionType, 'ban')
             end
             releaseRecord()
             return
@@ -8678,7 +8713,11 @@ local function reportAndBanPlayer(src, detectionType, reason, dropIfOffline, onD
             releaseRecord()
         end)
         if markTerminal() then
-            DropPlayer(src, ('Wails Anticheat: %s'):format(banRecord.detectionType))
+            dropForDetection(
+                banRecord.detectionType,
+                'ban',
+                ('Wails Anticheat: %s'):format(banRecord.detectionType)
+            )
         end
         return
     end
@@ -13660,6 +13699,11 @@ AddEventHandler('wails:push:player:kick', function(capability, payloadJson)
         return
     end
 
+    WailsSessionSecurityPrivate.notifyGameplayBypassHolders(
+        'kick',
+        GetPlayerName(serverId) or ('#' .. serverId),
+        'Admin Kick'
+    )
     DropPlayer(serverId, '[WailsAC]\nYou were kicked by a server administrator.')
 end)
 

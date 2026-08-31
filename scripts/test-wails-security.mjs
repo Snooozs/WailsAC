@@ -561,8 +561,8 @@ assert.match(server, /function WailsSessionSecurityPrivate\.recordDetectionConfi
 assert.match(server, /function WailsSessionSecurityPrivate\.resolveDetectionConfig\(revision, currentConfig\)/);
 
 // Wails.Bypass is a live server-owned ACE decision, never a Panel role or client-supplied state.
-// It exempts only policy-admitted gameplay detections; internal protection branches remain ahead
-// of the bypass and never consult it.
+// It exempts only policy-admitted gameplay detections and separately selects recipients for the
+// cosmetic moderation overlay; internal protection branches remain ahead of it.
 assert.match(server, /isPlayerAceAllowed = IsPlayerAceAllowed/);
 assert.match(server, /gameplayBypassAce = 'Wails\.Bypass'/);
 const gameplayBypassHelper = blockBetween(
@@ -575,8 +575,8 @@ assert.doesNotMatch(gameplayBypassHelper, /ownerId|Member|isAdmin|state\[/);
 assert.doesNotMatch(antiTamperReportBlock, /hasGameplayBypass/);
 assert.equal(
   (server.match(/hasGameplayBypass\(/g) ?? []).length,
-  5,
-  "ACE bypass checks must stay confined to the helper, admission policy, two report lanes and legacy gameplay suite",
+  6,
+  "ACE checks must stay confined to the helper, moderation notifier, admission policy, two report lanes and legacy gameplay suite",
 );
 const sharedBanPipeline = blockBetween(
   server,
@@ -4040,6 +4040,37 @@ assert.match(client, /type\s*=\s*'wails_admin_message'/);
 assert.match(nui, /message\.type\s*!==\s*'wails_admin_message'/);
 assert.match(nui, /const DISPLAY_MS = 3000/);
 
+// Ban/kick overlays are server-filtered through the canonical live Wails.Bypass decision, then
+// travel only through each accepted recipient's encrypted control session. The ban choke point
+// distinguishes durable bans from kick-only fallback, while the Panel kick notifies before drop.
+const moderationNotifyHelper = blockBetween(
+  server,
+  "function WailsSessionSecurityPrivate.notifyGameplayBypassHolders",
+  "--- Creates the per-player watchdog state",
+);
+assert.match(moderationNotifyHelper, /WailsSessionSecurityPrivate\.hasGameplayBypass\(recipient\)/);
+assert.match(moderationNotifyHelper, /sendSecureControl\(recipient, 'ban_notify', payload\)/);
+assert.doesNotMatch(moderationNotifyHelper, /TriggerClientEvent|TriggerClientEventInternal/);
+const centralBanPipeline = blockBetween(
+  server,
+  "local function reportAndBanPlayer",
+  "-- Disconnect detections run after FXServer",
+);
+assert.match(centralBanPipeline, /dropForDetection\(detectionType, 'kick'\)/);
+assert.match(centralBanPipeline, /dropForDetection\(banRecord\.detectionType, 'ban'/);
+const liveKickHandlerStart = server.indexOf("AddEventHandler('wails:push:player:kick'");
+const liveKickHandler = server.slice(liveKickHandlerStart, liveKickHandlerStart + 1200);
+assert.match(liveKickHandler, /notifyGameplayBypassHolders\([\s\S]*'kick'/);
+assert.ok(
+  liveKickHandler.indexOf('notifyGameplayBypassHolders(') < liveKickHandler.indexOf('DropPlayer(serverId'),
+  "the staff overlay must be queued before the kicked connection is removed",
+);
+assert.match(client, /secureControlHandlers\.ban_notify\s*=\s*function/);
+assert.match(client, /type\s*=\s*'wails_ban_notify'/);
+assert.match(nui, /message\.type\s*!==\s*'wails_ban_notify'/);
+assert.match(nui, /#wails-ban-notify-stage/);
+assert.match(nui, /const DISPLAY_MS = 3000/);
+
 // Signed update data is revalidated at the Lua write boundary; only the complete current resource
 // set may reach SaveResourceFile. ui.html is part of both local and Panel integrity boundaries.
 assert.match(server, /local UPDATE_REQUIRED_FILES = \{/);
@@ -4492,7 +4523,7 @@ const liveBanPipeline = blockBetween(
 );
 assert.match(
   liveBanPipeline,
-  /if not ingress\(\):wailsIsConnected\(\) then[\s\S]*dropForDetection\(banRecord\.detectionType\)[\s\S]*releaseRecord\(\)[\s\S]*return/,
+  /if not ingress\(\):wailsIsConnected\(\) then[\s\S]*dropForDetection\(banRecord\.detectionType, 'ban'\)[\s\S]*releaseRecord\(\)[\s\S]*return/,
 );
 assert.doesNotMatch(liveBanPipeline, /ingressOfflineAtDurableBoundary/);
 const nodeEvidenceAckValidationBlock = blockBetween(
@@ -5265,7 +5296,7 @@ assert.match(
 );
 assert.match(
   banPipeline,
-  /local evidence = requestBanEvidence\(src, banRecord, captureId\)[\s\S]*if not enforcedImmediately then[\s\S]*releaseRecord\(\)[\s\S]*CreateThread\(function\(\)[\s\S]*flushOfflineBanQueue\(\)[\s\S]*dropForDetection\(banRecord\.detectionType\)/,
+  /local evidence = requestBanEvidence\(src, banRecord, captureId\)[\s\S]*if not enforcedImmediately then[\s\S]*releaseRecord\(\)[\s\S]*CreateThread\(function\(\)[\s\S]*flushOfflineBanQueue\(\)[\s\S]*dropForDetection\(banRecord\.detectionType, 'ban'\)/,
   "normal bans must drop immediately after the local capture boundary and replay remotely in the background",
 );
 assert.match(
@@ -5355,7 +5386,7 @@ assert.match(banPipeline, /local enforcedImmediately = not gameplayProofEnabled/
 assert.match(banPipeline, /or detectionType == 'AntiCheatTamper'/);
 assert.match(
   banPipeline,
-  /if enforcedImmediately then[\s\S]*wailsReportBan\(payload, requestId\)[\s\S]*DropPlayer\(src,[\s\S]*return/,
+  /if enforcedImmediately then[\s\S]*wailsReportBan\(payload, requestId\)[\s\S]*CreateThread\(function\(\)[\s\S]*end\)[\s\S]*if markTerminal\(\) then[\s\S]*dropForDetection\([\s\S]*return/,
   "evidence-disabled and guaranteed tamper bans must start their report and drop in the same tick",
 );
 // Offline mode (2026-07-23): a transient connectivity loss during an already-open session gets a
@@ -5836,10 +5867,10 @@ assert.ok(
 );
 assert.match(
   offlineBanBlock,
-  /dropForDetection\(banRecord\.detectionType\)/,
+  /dropForDetection\(banRecord\.detectionType, 'ban'\)/,
 );
 assert.match(banPipeline, /local configuredBanMessage = type\(Wails\.RuntimeSettings\.BanMessage\) == 'string'/);
-assert.match(banPipeline, /DropPlayer\(src, configuredBanMessage \.\. '\\nReason: ' \.\. tostring\(currentDetectionType\)\)/);
+assert.match(banPipeline, /DropPlayer\(src, dropMessage or \(configuredBanMessage \.\. '\\nReason: ' \.\. tostring\(currentDetectionType\)\)\)/);
 assert.ok(
   !/if dropIfOffline then/.test(offlineBanBlock),
   "offline enforcement must be unconditional, not gated behind dropIfOffline (that flag only matters once ingress is reachable)",

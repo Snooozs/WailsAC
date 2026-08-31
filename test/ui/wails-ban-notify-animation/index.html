@@ -1,0 +1,335 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Wails ban notification preview</title>
+  <style>
+    @font-face {
+      font-family: "Gilroy";
+      src: url("../wails-dm-animation/assets/Gilroy-Bold.ttf") format("truetype");
+      font-style: normal;
+      font-weight: 700;
+      font-display: swap;
+    }
+
+    :root {
+      --preview-scale: 1;
+      color-scheme: dark;
+      font-family: "Gilroy", Arial, sans-serif;
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    html,
+    body {
+      width: 100%;
+      height: 100%;
+      margin: 0;
+      overflow: hidden;
+      background: #080808;
+    }
+
+    body {
+      position: relative;
+    }
+
+    .scene {
+      position: absolute;
+      top: 50%;
+      left: 50%;
+      width: 1920px;
+      height: 1080px;
+      overflow: hidden;
+      transform: translate(-50%, -50%) scale(var(--preview-scale));
+      transform-origin: center;
+      background: #171719 url("../wails-dm-animation/assets/game-background.png") center / cover no-repeat;
+    }
+
+    .scene::after {
+      content: "";
+      position: absolute;
+      inset: 0;
+      pointer-events: none;
+      background:
+        linear-gradient(180deg, rgba(0, 0, 0, 0.06), transparent 28%),
+        radial-gradient(circle at 86% 88%, rgba(74, 7, 7, 0.05), transparent 28%);
+    }
+
+    .notification {
+      position: absolute;
+      z-index: 2;
+      top: 899px;
+      left: 1554px;
+      width: 349px;
+      height: 123px;
+      opacity: 0;
+      transform: translateX(410px) scale(0.985);
+      transform-origin: 100% 50%;
+      will-change: transform, opacity, filter;
+    }
+
+    .notification__surface {
+      position: absolute;
+      top: 17px;
+      left: 11px;
+      width: 338px;
+      height: 89px;
+      overflow: hidden;
+      border: 1px solid rgba(255, 84, 84, 0.025);
+      border-radius: 3px;
+      background: radial-gradient(
+        closest-side at 52% 52%,
+        rgba(20, 0, 0, 0.99) 0%,
+        rgba(25, 0, 0, 0.99) 52%,
+        rgba(32, 0, 0, 0.995) 100%
+      );
+      box-shadow:
+        0 8px 20px rgba(8, 0, 0, 0.22),
+        inset 0 1px 0 rgba(255, 255, 255, 0.012);
+    }
+
+    .notification__logo {
+      position: absolute;
+      z-index: 1;
+      top: 0;
+      left: 0;
+      width: 123px;
+      height: 123px;
+      object-fit: contain;
+      pointer-events: none;
+    }
+
+    .notification__title,
+    .notification__event,
+    .notification__reason,
+    .notification__date {
+      position: absolute;
+      z-index: 2;
+      margin: 0;
+      font-weight: 700;
+      line-height: 1;
+      white-space: nowrap;
+      text-rendering: geometricPrecision;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    .notification__title {
+      top: 26px;
+      left: 124px;
+      width: 120px;
+      color: rgba(156, 0, 0, 0.72);
+      font-size: 14px;
+      text-align: left;
+    }
+
+    .notification__event {
+      top: 67px;
+      left: 15px;
+      width: 330px;
+      overflow: hidden;
+      color: rgba(255, 255, 255, 0.82);
+      font-size: 12px;
+      text-align: center;
+      text-overflow: ellipsis;
+    }
+
+    .notification__reason {
+      top: 83px;
+      left: 15px;
+      width: 330px;
+      overflow: hidden;
+      color: rgba(186, 186, 186, 0.82);
+      font-size: 12px;
+      text-align: center;
+      text-overflow: ellipsis;
+    }
+
+    .notification__date {
+      top: 94px;
+      right: 3px;
+      width: 118px;
+      color: rgba(186, 186, 186, 0.82);
+      font-size: 10px;
+      text-align: right;
+    }
+
+    .notification.is-entering {
+      animation: notification-enter 620ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+    }
+
+    .notification.is-visible {
+      opacity: 1;
+      transform: translateX(0) scale(1);
+      filter: none;
+    }
+
+    .notification.is-leaving {
+      animation: notification-exit 460ms cubic-bezier(0.4, 0, 0.8, 0.2) forwards;
+    }
+
+    @keyframes notification-enter {
+      0% {
+        opacity: 0;
+        transform: translateX(410px) scale(0.985);
+        filter: blur(1.5px);
+      }
+      76% {
+        opacity: 1;
+        transform: translateX(-5px) scale(1);
+        filter: blur(0);
+      }
+      100% {
+        opacity: 1;
+        transform: translateX(0) scale(1);
+        filter: blur(0);
+      }
+    }
+
+    @keyframes notification-exit {
+      0% {
+        opacity: 1;
+        transform: translateX(0) scale(1);
+        filter: blur(0);
+      }
+      100% {
+        opacity: 0;
+        transform: translateX(410px) scale(0.985);
+        filter: blur(1px);
+      }
+    }
+
+    .preview-controls {
+      position: fixed;
+      right: 16px;
+      bottom: 16px;
+      z-index: 10;
+      display: flex;
+      gap: 8px;
+    }
+
+    .preview-control {
+      border: 1px solid rgba(255, 255, 255, 0.16);
+      border-radius: 4px;
+      padding: 9px 12px;
+      color: rgba(255, 255, 255, 0.84);
+      background: rgba(8, 8, 9, 0.78);
+      font: 700 12px/1 "Gilroy", Arial, sans-serif;
+      letter-spacing: 0.02em;
+      cursor: pointer;
+      backdrop-filter: blur(8px);
+      transition: border-color 150ms ease, background 150ms ease;
+    }
+
+    .preview-control:hover {
+      border-color: rgba(186, 12, 12, 0.8);
+      background: rgba(25, 4, 5, 0.9);
+    }
+
+    .preview-control:focus-visible {
+      outline: 2px solid #a40000;
+      outline-offset: 2px;
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      .notification.is-entering,
+      .notification.is-leaving {
+        animation-duration: 1ms;
+      }
+    }
+  </style>
+</head>
+<body>
+  <main class="scene" aria-label="Wails ban and kick notification animation preview">
+    <section
+      id="wails-notification"
+      class="notification"
+      aria-live="polite"
+      aria-label="Wails ban notification"
+    >
+      <div class="notification__surface"></div>
+      <img
+        class="notification__logo"
+        alt=""
+        src="data:image/png;base64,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"
+      >
+      <p class="notification__title">WAILS ANTICHEAT</p>
+      <p id="event-text" class="notification__event">Player “Test” was banned!</p>
+      <p id="reason-text" class="notification__reason">Reason: AntiNoclip</p>
+      <time id="event-date" class="notification__date">31.08.2026 | 18:22</time>
+    </section>
+  </main>
+
+  <div class="preview-controls" aria-label="Preview controls">
+    <button id="preview-ban" class="preview-control" type="button">Test ban</button>
+    <button id="preview-kick" class="preview-control" type="button">Test kick</button>
+  </div>
+
+  <script>
+    const DESIGN_WIDTH = 1920;
+    const DESIGN_HEIGHT = 1080;
+    const ENTER_MS = 620;
+    const VISIBLE_MS = 3000;
+    const EXIT_MS = 460;
+
+    const notification = document.getElementById("wails-notification");
+    const eventText = document.getElementById("event-text");
+    const reasonText = document.getElementById("reason-text");
+    const eventDate = document.getElementById("event-date");
+    let timers = [];
+
+    function fitScene() {
+      const scale = Math.min(window.innerWidth / DESIGN_WIDTH, window.innerHeight / DESIGN_HEIGHT);
+      document.documentElement.style.setProperty("--preview-scale", String(scale));
+    }
+
+    function formatDate(date) {
+      const twoDigits = (value) => String(value).padStart(2, "0");
+      return `${twoDigits(date.getDate())}.${twoDigits(date.getMonth() + 1)}.${date.getFullYear()} | ${twoDigits(date.getHours())}:${twoDigits(date.getMinutes())}`;
+    }
+
+    function clearAnimationTimers() {
+      for (const timer of timers) window.clearTimeout(timer);
+      timers = [];
+    }
+
+    function replayNotification(type) {
+      const isKick = type === "kick";
+      clearAnimationTimers();
+
+      eventText.textContent = `Player “Test” was ${isKick ? "kicked" : "banned"}!`;
+      reasonText.textContent = `Reason: ${isKick ? "Admin Kick" : "AntiNoclip"}`;
+      eventDate.textContent = formatDate(new Date());
+      notification.setAttribute("aria-label", `Wails ${isKick ? "kick" : "ban"} notification`);
+      notification.className = "notification";
+      void notification.offsetWidth;
+      notification.classList.add("is-entering");
+
+      timers.push(window.setTimeout(() => {
+        notification.className = "notification is-visible";
+      }, ENTER_MS));
+
+      timers.push(window.setTimeout(() => {
+        notification.className = "notification is-leaving";
+      }, ENTER_MS + VISIBLE_MS));
+
+      timers.push(window.setTimeout(() => {
+        notification.className = "notification";
+      }, ENTER_MS + VISIBLE_MS + EXIT_MS));
+    }
+
+    window.addEventListener("resize", fitScene);
+    document.getElementById("preview-ban").addEventListener("click", () => replayNotification("ban"));
+    document.getElementById("preview-kick").addEventListener("click", () => replayNotification("kick"));
+    document.addEventListener("keydown", (event) => {
+      if (event.key.toLowerCase() === "b") replayNotification("ban");
+      if (event.key.toLowerCase() === "k") replayNotification("kick");
+    });
+
+    fitScene();
+    window.setTimeout(() => replayNotification("ban"), 180);
+  </script>
+</body>
+</html>

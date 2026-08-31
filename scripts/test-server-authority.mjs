@@ -82,6 +82,45 @@ for (const aceObject of [
 assert.match(server, /builtin\.everyone has broad ACE/);
 assert.match(server, /group\.admin has Wails\.Bypass/);
 
+const moderationNotifySource = server.slice(
+  server.indexOf("function WailsSessionSecurityPrivate.notifyGameplayBypassHolders"),
+  server.indexOf("--- Creates the per-player watchdog state"),
+);
+assert.ok(moderationNotifySource.length > 0, "missing moderation notify helper");
+const moderationNotifyVm = lauxlib.luaL_newstate();
+lualib.luaL_openlibs(moderationNotifyVm);
+const moderationNotifyVector = `
+  local deliveries = {}
+  WailsSessionSecurityPrivate = {
+    hasGameplayBypass = function(src) return src == 1 or src == 3 end,
+  }
+  function GetPlayers() return { '1', '2', '3' } end
+  function clampReasonBytes(value) return value end
+  local function sendSecureControl(src, messageType, payload)
+    deliveries[#deliveries + 1] = { src = src, messageType = messageType, payload = payload }
+    return true
+  end
+${moderationNotifySource}
+  local P = WailsSessionSecurityPrivate
+  P.notifyGameplayBypassHolders('ban', 'Test\\nPlayer', 'AntiNoclip')
+  assert(#deliveries == 2, 'only bypass holders may receive moderation overlays')
+  assert(deliveries[1].src == 1 and deliveries[2].src == 3)
+  assert(deliveries[1].messageType == 'ban_notify')
+  assert(deliveries[1].payload.action == 'ban')
+  assert(deliveries[1].payload.player == 'Test Player')
+  assert(deliveries[1].payload.reason == 'AntiNoclip')
+  assert(type(deliveries[1].payload.occurredAt) == 'number')
+  P.notifyGameplayBypassHolders('invalid', 'Test', 'Reason')
+  assert(#deliveries == 2, 'invalid actions must not be delivered')
+`;
+assert.equal(lauxlib.luaL_loadstring(moderationNotifyVm, to_luastring(moderationNotifyVector)), 0);
+assert.equal(
+  lua.lua_pcall(moderationNotifyVm, 0, 0, 0),
+  0,
+  `moderation notify ACE vector failed: ${lua.lua_tojsstring(moderationNotifyVm, -1)}`,
+);
+lua.lua_close(moderationNotifyVm);
+
 function validateIdentifiers(identifiers) {
   if (!Array.isArray(identifiers) || identifiers.length < 1 || identifiers.length > 64) return false;
   let license = null;
