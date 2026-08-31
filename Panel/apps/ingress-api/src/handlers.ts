@@ -58,7 +58,7 @@ export function livePlayersKey(licenseId: string): string {
  * unbanning in the panel cannot help because there is no ban there to revoke - the player is
  * locked out permanently, across restarts.
  */
-const MAX_PLAYER_IDENTIFIERS = 64;
+export const MAX_PLAYER_IDENTIFIERS = 64;
 
 const identifierSchema = z.object({
   type: z.enum(["STEAM", "DISCORD", "LICENSE", "LICENSE2", "FIVEM", "HWID", "IP", "XBL", "LIVE", "OTHER"]),

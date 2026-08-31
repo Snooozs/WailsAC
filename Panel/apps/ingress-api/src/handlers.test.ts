@@ -110,6 +110,7 @@ import {
   handleEvidenceUpload,
   createEvidenceScreenshotScheduler,
   setGameplayProofEnabled,
+  MAX_PLAYER_IDENTIFIERS,
 } from "./handlers.js";
 import { canonicalBundleBytes, signBundle, verifyBundleSignature } from "@wails/crypto";
 import { createHash, generateKeyPairSync } from "node:crypto";
@@ -602,10 +603,19 @@ describe("schema validation rejects malformed payloads before any DB/Redis call"
   });
 
   it("enforces finite per-type collection and string bounds before doing work", async () => {
-    const tooManyIdentifiers = Array.from({ length: 33 }, (_, index) => ({
-      type: "OTHER",
-      value: `identifier-${index}`,
-    }));
+    // Derived from the shipped constant, not a literal. This bound is one number in three places -
+    // here, server.lua's MAX_PLAYER_IDENTIFIERS, and the length validateAdmissionIdentifiers
+    // admits - and having them drift apart is not a schema nitpick: a player over the wire limit
+    // but under the admission limit joins fine and then fails every payload about themselves with
+    // invalid_body, their ban included, which leaves them locally blocked by an overlay no
+    // snapshot can clear and no panel unban can reach.
+    const identifiersOfLength = (count: number) =>
+      Array.from({ length: count }, (_, index) => ({
+        type: "OTHER",
+        value: `identifier-${index}`,
+      }));
+    const tooManyIdentifiers = identifiersOfLength(MAX_PLAYER_IDENTIFIERS + 1);
+
 
     expect(await handlePlayers(fakeLicense, {
       players: [{
@@ -648,6 +658,41 @@ describe("schema validation rejects malformed payloads before any DB/Redis call"
     expect(dbMock.$transaction).not.toHaveBeenCalled();
     expect(dbMock.serverInfo.upsert).not.toHaveBeenCalled();
     expect(dbMock.devLogBatch.create).not.toHaveBeenCalled();
+  });
+});
+
+describe("MAX_PLAYER_IDENTIFIERS — the wire limit for one player's identifier list", () => {
+  // This bound is one number in three places: here, WailsSessionSecurityPrivate
+  // .MAX_PLAYER_IDENTIFIERS in server.lua, and the length validateAdmissionIdentifiers admits.
+  // Letting them drift apart is not a schema nitpick. A player over the wire limit but under the
+  // admission limit joins normally and then fails every payload about themselves with
+  // invalid_body - their ban included - so the ban never reaches the panel while the resource
+  // still enforces it locally through an overlay that only clears once an authoritative snapshot
+  // contains the identifier. It never does, and no panel unban can reach it, because there is no
+  // ban there to revoke. That is a permanent, invisible lockout, and it is what happened.
+  //
+  // So both sides of the boundary are checked, against the constant rather than a literal.
+  const identifiersOfLength = (count: number) =>
+    Array.from({ length: count }, (_, index) => ({
+      type: "OTHER",
+      value: `identifier-${index}`,
+    }));
+
+  it("accepts a list of exactly the limit", async () => {
+    expect(await handlePlayers(fakeLicense, {
+      players: [{
+        playerLicense: "license:at-the-limit",
+        playerName: "At The Limit",
+        identifiers: identifiersOfLength(MAX_PLAYER_IDENTIFIERS),
+      }],
+    })).toEqual({ ok: true });
+  });
+
+  it("stays at least as permissive as what the resource admits", () => {
+    // A real player carries up to 8 account identifiers, one hwid per reported hardware token,
+    // and 3 client fingerprints. The token count varies per client, which is why the old 32 hit
+    // only some players and looked intermittent.
+    expect(MAX_PLAYER_IDENTIFIERS).toBeGreaterThanOrEqual(64);
   });
 });
 
