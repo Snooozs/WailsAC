@@ -35,7 +35,7 @@ function seededRandom(seed: number) {
 
 function createParticles(width: number, height: number): Particle[] {
   const random = seededRandom(0x5741494c ^ Math.round(width) ^ (Math.round(height) << 8));
-  const count = Math.min(84, Math.max(52, Math.round((width * height) / 12500)));
+  const count = Math.min(100, Math.max(62, Math.round((width * height) / 10000)));
 
   return Array.from({ length: count }, () => {
     const centeredX = (random() + random() + random()) / 3;
