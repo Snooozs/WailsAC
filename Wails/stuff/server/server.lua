@@ -436,6 +436,16 @@ function WailsSessionSecurityPrivate.hasGameplayBypass(src)
                 ace
             )
             if principalOk and principalAllowed == true then return true end
+            -- FiveM writes its own ace objects in lowercase, and the grant an operator typed may
+            -- well be normalised that way. Accepting that spelling honours the SAME grant written
+            -- the way the platform writes it; it still cannot match anything server.cfg did not
+            -- name, and it still cannot resolve through a group or builtin principal.
+            principalOk, principalAllowed = trustedPcall(
+                trustedIsPrincipalAceAllowed,
+                'identifier.' .. value,
+                ace:lower()
+            )
+            if principalOk and principalAllowed == true then return true end
         end
     end
     return false
@@ -11698,14 +11708,19 @@ end
 -- `wails bypass` answers the one question the ACE cannot answer for you: does FXServer actually
 -- resolve Wails.Bypass for the player sitting in front of you right now.
 --
--- It prints every form separately on purpose. When the bypass was silently failing for everybody,
--- no single answer could distinguish "the grant never took" from "the grant is there but the player
--- is not linked to it" - and those need opposite fixes. Now:
+-- It prints several forms separately on purpose, because a single "no" cannot distinguish causes
+-- that need opposite fixes. A run showed every form answering no - including IsPrincipalAceAllowed
+-- against the exact principal an `add_ace identifier.<id> Wails.Bypass allow` had just granted -
+-- which means the grant itself was not resolving, not that the player was unlinked from it.
 --
---   player(number) / player(string) - IsPlayerAceAllowed as the two argument shapes. A difference
---     between these two IS the bug that made this exemption dead for every holder.
---   identifier.<id>  - IsPrincipalAceAllowed against the exact principal server.cfg grants. True
---     here means the add_ace line is live and correct, whatever the player forms say.
+--   control          - a principal/object pair this resource already proved at boot. If this is
+--                      not YES, the ACE lookup itself is broken and nothing else here means
+--                      anything.
+--   player(number)   - IsPlayerAceAllowed with the two argument shapes. The native declares
+--   player(string)     playerSrc as char*, so a difference between these two is its own bug.
+--   identifier.<id>  - IsPrincipalAceAllowed against the exact principal server.cfg grants, in the
+--                      configured spelling and in lowercase. FiveM's own convention is lowercase
+--                      ace objects; a difference between the columns is a case-sensitivity answer.
 --
 -- The per-player identifier lines go to the FXServer console only, never through
 -- writeCommandOutput: that publishes to the Panel live console, and the whole point of the output
@@ -11714,18 +11729,23 @@ end
 WailsSessionSecurityPrivate.printBypassDiagnostic = function()
     local players = GetPlayers()
     local ace = WailsSessionSecurityPrivate.gameplayBypassAce
-    local holders, missing = 0, 0
-    local function ask(fn, principal)
-        local ok, allowed = trustedPcall(fn, principal, ace)
-        if not ok then return 'ERROR' end
+    local aceLower = ace:lower()
+    local holders = 0
+    local function ask(fn, principal, object)
+        local ok, allowed = trustedPcall(fn, principal, object or ace)
+        if not ok then return 'ERR' end
         return allowed == true and 'YES' or 'no'
     end
     print('[Wails] Wails.Bypass diagnostic - this is the exact check every enforcement path makes.')
+    -- Control. This resource refuses to start without it, so it must read YES; if it does not, the
+    -- problem is the ACE lookup itself and every line below is meaningless.
+    print(('[Wails]   control: IsPrincipalAceAllowed(resource.Wails, command) = %s  (must be YES)')
+        :format(ask(trustedIsPrincipalAceAllowed, 'resource.Wails', 'command')))
     for _, playerId in ipairs(players) do
         local src = tonumber(playerId)
         if src then
             local effective = WailsSessionSecurityPrivate.hasGameplayBypass(src)
-            if effective then holders = holders + 1 else missing = missing + 1 end
+            if effective then holders = holders + 1 end
             print(('[Wails]   [%s] %s - bypass: %s'):format(
                 tostring(src),
                 tostring(GetPlayerName(src) or 'unknown'),
@@ -11735,9 +11755,7 @@ WailsSessionSecurityPrivate.printBypassDiagnostic = function()
                 ask(WailsSessionSecurityPrivate.isPlayerAceAllowed, src),
                 ask(WailsSessionSecurityPrivate.isPlayerAceAllowed, tostring(src))
             ))
-            -- The grant is per identifier, so print the identifiers this player actually presents
-            -- next to whether that exact principal resolves. A line reading `no` here means the
-            -- add_ace for it is missing or misspelled; `YES` means the grant is fine.
+            print(('[Wails]       %-9s %-9s identifier'):format(ace, aceLower))
             local identifiersOk, identifiers = trustedPcall(GetPlayerIdentifiers, src)
             if identifiersOk and type(identifiers) == 'table' then
                 for index = 1, #identifiers do
@@ -11745,8 +11763,9 @@ WailsSessionSecurityPrivate.printBypassDiagnostic = function()
                     -- Never print the IP: it is an identifier FiveM returns, but it is not one
                     -- anybody should be pinning an ACE to, and it does not belong in a log.
                     if type(value) == 'string' and not value:match('^ip:') then
-                        print(('[Wails]       %-4s identifier.%s'):format(
-                            ask(trustedIsPrincipalAceAllowed, 'identifier.' .. value),
+                        print(('[Wails]       %-9s %-9s identifier.%s'):format(
+                            ask(trustedIsPrincipalAceAllowed, 'identifier.' .. value, ace),
+                            ask(trustedIsPrincipalAceAllowed, 'identifier.' .. value, aceLower),
                             value
                         ))
                     end

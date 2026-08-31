@@ -624,8 +624,23 @@ assert.match(
 );
 assert.match(
   bypassDiagnostic,
-  /ask\(trustedIsPrincipalAceAllowed, 'identifier\.' \.\. value\)/,
+  /ask\(trustedIsPrincipalAceAllowed, 'identifier\.' \.\. value, ace\)/,
   "each identifier must be shown with whether its grant actually resolves",
+);
+// Both spellings side by side. FiveM writes its own ace objects in lowercase, so a difference
+// between these two columns is a case-sensitivity answer - and without both, it is invisible.
+assert.match(
+  bypassDiagnostic,
+  /ask\(trustedIsPrincipalAceAllowed, 'identifier\.' \.\. value, aceLower\)/,
+  "the lowercase spelling must be probed next to the configured one",
+);
+// A control this resource already proved at boot. Without it, a run where every line reads no
+// cannot distinguish a missing grant from an ACE lookup that is broken outright - and that
+// distinction is the whole reason this command exists.
+assert.match(
+  bypassDiagnostic,
+  /ask\(trustedIsPrincipalAceAllowed, 'resource\.Wails', 'command'\)/,
+  "the diagnostic must include a known-good control probe",
 );
 // Read-only: it may not ban, kick, isolate or grant.
 assert.doesNotMatch(
