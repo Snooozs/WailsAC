@@ -5828,10 +5828,78 @@ assert.doesNotMatch(
   /OFFLINE_STATE\.mergeReconciliationOverlay\(bannedIdentifiers,/,
   "reconciliation must not mutate the published ban cache before the final generation fence",
 );
+
+// ---------------------------------------------------------------------------
+// One player's identifier list is a contract across three places, and they were not equal.
+//
+// server.lua admitted up to 64 while the panel's schemas accepted 32, so a player whose client
+// reports enough hardware tokens (up to 8 account identifiers + one hwid per token + 3 client
+// fingerprints, so anything past 21 tokens) joined normally and then failed EVERY payload about
+// themselves with invalid_body - the reported symptom. That is not cosmetic: handleBan is rejected
+// the same way, so the ban never reaches the panel while server.lua still enforces it locally
+// through a reconciliation overlay that clears only when an authoritative snapshot contains the
+// identifier. It never does, unbanning in the panel cannot help because there is no ban there, and
+// the spool survives restarts. The player is locked out permanently.
+//
+// So the numbers are checked against each other rather than each being pinned to a literal.
+// ---------------------------------------------------------------------------
+{
+  const resourceLimit = Number(
+    /WailsSessionSecurityPrivate\.MAX_PLAYER_IDENTIFIERS = (\d+)/.exec(server)?.[1],
+  );
+  assert.ok(resourceLimit > 0, "server.lua must declare MAX_PLAYER_IDENTIFIERS");
+
+  // Admission and the produced list must both use it, never a second literal.
+  assert.match(
+    server,
+    /#identifiers > WailsSessionSecurityPrivate\.MAX_PLAYER_IDENTIFIERS/,
+    "admission must reject exactly the list length the wire accepts",
+  );
+  assert.match(
+    server,
+    /if #identifiers >= WailsSessionSecurityPrivate\.MAX_PLAYER_IDENTIFIERS then break end/,
+    "GetPlayerSecurityIdentifiers must cap the list it produces",
+  );
+  // Hardware tokens are the numerous, least identifying entries, so they are the ones that get
+  // truncated - never the license the ban is keyed on. Sorted, so the same player yields the same
+  // set every session and an offline replay of one ban cannot become a ban_id_conflict.
+  assert.match(
+    server,
+    /table\.sort\(tokenIdentifiers\)\s*\n\s*for index = 1, #tokenIdentifiers do/,
+    "hardware tokens must be the truncated tail, in a stable order",
+  );
+
+  const handlersPath = path.join(ROOT, "Panel/apps/ingress-api/src/handlers.ts");
+  if (fs.existsSync(handlersPath)) {
+    const handlers = fs.readFileSync(handlersPath, "utf8");
+    const panelLimit = Number(
+      /const MAX_PLAYER_IDENTIFIERS = (\d+);/.exec(handlers)?.[1],
+    );
+    assert.equal(
+      panelLimit,
+      resourceLimit,
+      `the panel accepts ${panelLimit} identifiers per player while the resource produces and `
+        + `admits up to ${resourceLimit} - every payload about a player in between is rejected `
+        + "with invalid_body, including their ban",
+    );
+    assert.equal(
+      (handlers.match(/identifierSchema\)\.min\(1\)\.max\(MAX_PLAYER_IDENTIFIERS\)/g) || []).length,
+      3,
+      "playerUpsertSchema.identifiers, reportBanSchema.identifiers and .banIdentifiers must all "
+        + "use the shared constant",
+    );
+    assert.doesNotMatch(
+      handlers,
+      /identifierSchema\)\.min\(1\)\.max\(\d+\)/,
+      "no identifier array may carry its own literal cap",
+    );
+  }
+}
+
 assert.match(server, /OFFLINE_STATE\.markRecordUploaded = function\(record\)/);
 assert.match(
   server,
-  /OFFLINE_STATE\.reconcileIdentifiers\[value\] = \{\s*cacheEntry = cacheEntry,\s*pending = true,\s*\}/,
+  /OFFLINE_STATE\.reconcileIdentifiers\[value\] = \{\s*cacheEntry = cacheEntry,\s*pending = true,\s*startedAt = GetGameTimer\(\),\s*\}/,
 );
 assert.match(
   server,
@@ -11645,17 +11713,29 @@ const overlayFunctionBlock = blockBetween(
   "OFFLINE_STATE.cacheRecordForReconciliation = function(record)",
   "OFFLINE_STATE.recordKey = function(record)",
 );
+const pendingOverlayMaxMs = Number(
+  /OFFLINE_STATE\.PENDING_OVERLAY_MAX_MS = (\d+)/.exec(server)[1],
+);
+assert.ok(
+  pendingOverlayMaxMs >= 3_600_000 && pendingOverlayMaxMs <= 86_400_000,
+  "the pending-overlay backstop must stay far longer than any real outage and still be finite",
+);
 const overlayVm = lauxlib.luaL_newstate();
 lualib.luaL_openlibs(overlayVm);
 const overlayVector = `
   local now = 100
   local function GetGameTimer() return now end
+  local warnings = {}
+  local function logWarn(message) warnings[#warnings + 1] = message end
   local WailsSessionSecurityPrivate = {
     timerReached = function(current, deadline) return current >= deadline end,
+    timerElapsed = function(current, since) return current - since end,
   }
   local OFFLINE_STATE = {
     reconcileIdentifiers = {},
     validBanId = function(value) return type(value) == "string" end,
+    -- Read out of the shipped source, so the bound exercised below is the real one.
+    PENDING_OVERLAY_MAX_MS = ${pendingOverlayMaxMs},
   }
   ${overlayFunctionBlock}
 
@@ -11697,6 +11777,35 @@ const overlayVector = `
   rawSnapshot["license:queued"] = { category = "AntiCheatTamper", banId = "remote" }
   assert(OFFLINE_STATE.mergeReconciliationOverlay({}, rawSnapshot))
   assert(OFFLINE_STATE.reconcileIdentifiers["license:queued"] == nil)
+
+  -- The backstop. A pending overlay has no expiry on purpose - "we have not managed to ask the
+  -- panel yet" must not let a cheater back in - but that is only correct while the upload can
+  -- still succeed. Without an upper bound, a record the panel will never accept keeps its
+  -- identifiers blocked forever, across restarts, with no ban in the panel to unban. That is how a
+  -- legitimate player becomes permanently unable to join, which is the failure this pairs with.
+  -- A fresh empty snapshot: the panel has no record of this ban and never will.
+  local neverConfirmed = {}
+  OFFLINE_STATE.reconcileIdentifiers = {}
+  warnings = {}
+  now = 500
+  OFFLINE_STATE.cacheRecordForReconciliation(queued)
+  assert(OFFLINE_STATE.reconcileIdentifiers["license:queued"].startedAt == 500)
+
+  -- Still enforced right up to the bound, including far past the acknowledged-ban window.
+  now = 500 + OFFLINE_STATE.PENDING_OVERLAY_MAX_MS - 1
+  local stillBlocked = {}
+  assert(OFFLINE_STATE.mergeReconciliationOverlay(stillBlocked, neverConfirmed))
+  assert(stillBlocked["license:queued"] ~= nil, "a pending overlay must hold until its bound")
+  assert(OFFLINE_STATE.reconcileIdentifiers["license:queued"] ~= nil)
+  assert(#warnings == 0)
+
+  now = 500 + OFFLINE_STATE.PENDING_OVERLAY_MAX_MS
+  local released = {}
+  assert(OFFLINE_STATE.mergeReconciliationOverlay(released, neverConfirmed))
+  assert(released["license:queued"] == nil, "the bound must stop enforcing the overlay")
+  assert(OFFLINE_STATE.reconcileIdentifiers["license:queued"] == nil)
+  assert(OFFLINE_STATE.reconcileIdentifiers["discord:queued"] == nil)
+  assert(#warnings > 0, "dropping a ban must be loud, never silent")
   return true
 `;
 assert.equal(

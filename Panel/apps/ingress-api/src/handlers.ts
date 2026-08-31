@@ -44,6 +44,22 @@ export function livePlayersKey(licenseId: string): string {
   return `license:${licenseId}:live-players`;
 }
 
+/**
+ * The wire limit for one player's identifier list. It MUST NOT be lowered below what
+ * server.lua's validateAdmissionIdentifiers accepts (64), and the resource caps its own list at
+ * the same number - the three values are one contract.
+ *
+ * They were not. Admission accepted 64 while these schemas accepted 32, so a player whose client
+ * reports enough hardware tokens (up to 8 account identifiers + N tokens + 3 client fingerprints,
+ * so anything past N=21) joined normally and then failed EVERY payload about themselves with
+ * invalid_body. That is not cosmetic: handleBan is rejected the same way, so their ban never
+ * reaches the panel, while server.lua still enforces it locally through a reconciliation overlay
+ * that only clears once an authoritative snapshot contains the identifier. It never does, and
+ * unbanning in the panel cannot help because there is no ban there to revoke - the player is
+ * locked out permanently, across restarts.
+ */
+const MAX_PLAYER_IDENTIFIERS = 64;
+
 const identifierSchema = z.object({
   type: z.enum(["STEAM", "DISCORD", "LICENSE", "LICENSE2", "FIVEM", "HWID", "IP", "XBL", "LIVE", "OTHER"]),
   value: z.string().min(1).max(512),
@@ -177,7 +193,7 @@ export async function handleHealthReport(license: License, payload: unknown): Pr
 const playerUpsertSchema = z.object({
   playerLicense: z.string().min(1).max(256),
   playerName: z.string().min(1).max(128),
-  identifiers: z.array(identifierSchema).min(1).max(32),
+  identifiers: z.array(identifierSchema).min(1).max(MAX_PLAYER_IDENTIFIERS),
   // Accepted during rolling upgrades from older resources, but never trusted for accounting.
   playTimeMinutes: z.number().int().min(0).max(100_000_000).optional(),
 }).strict();
@@ -526,11 +542,11 @@ const reportBanSchema = z.object({
   banId: z.string().uuid().optional(),
   playerLicense: z.string().min(1).max(256),
   playerName: z.string().min(1).max(128),
-  identifiers: z.array(identifierSchema).min(1).max(32),
+  identifiers: z.array(identifierSchema).min(1).max(MAX_PLAYER_IDENTIFIERS),
   // New resources send the enforcement receipt separately so e.g. BanIpAddress=false can omit
   // IP without losing that identifier from the player's historical profile. Older resources
   // fall back to the full identifier list during a rolling upgrade.
-  banIdentifiers: z.array(identifierSchema).min(1).max(32).optional(),
+  banIdentifiers: z.array(identifierSchema).min(1).max(MAX_PLAYER_IDENTIFIERS).optional(),
   reason: z.string().min(1).max(512),
   detectionType: z.string().min(1).max(128),
   evidenceUrl: z.string().url().max(2_048).optional(),

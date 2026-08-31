@@ -2654,6 +2654,12 @@ local function sanitizeReason(reason)
     return reason
 end
 
+-- One player's identifier list may never exceed this. The same number is enforced in two other
+-- places and the three are a single contract: validateAdmissionIdentifiers rejects a longer list
+-- at the door, and MAX_PLAYER_IDENTIFIERS in the panel's handlers.ts rejects a longer payload on
+-- the wire. Raising it here alone silently breaks every panel upload for the affected player.
+WailsSessionSecurityPrivate.MAX_PLAYER_IDENTIFIERS = 64
+
 local IDENTIFIER_TYPE_MAP = {
     steam = 'STEAM',
     discord = 'DISCORD',
@@ -2683,24 +2689,44 @@ function Wails.GetPlayerSecurityIdentifiers(src, includeClientFingerprints)
         identifiers[#identifiers + 1] = { type = identifierType, value = value }
     end
 
+    -- Account identifiers and the three client fingerprints first, hardware tokens last, and the
+    -- whole list capped at MAX_PLAYER_IDENTIFIERS. Order is what makes the cap safe: if anything
+    -- has to be dropped it must be the most numerous and least identifying entries, never the
+    -- license the ban is keyed on.
+    --
+    -- The cap exists because this list is a contract with two other places that both enforce 64 -
+    -- validateAdmissionIdentifiers below, and MAX_PLAYER_IDENTIFIERS in the panel's handlers.ts.
+    -- Producing more than that used to be silently possible (8 account identifiers + one hwid per
+    -- reported token + 3 fingerprints), and the panel then rejected every payload about that
+    -- player with invalid_body - including their ban, which left them locally blocked by an
+    -- overlay no snapshot could ever clear.
+    local tokenIdentifiers = {}
     for _, value in ipairs(GetPlayerIdentifiers(src)) do
         local identifierType = value:match('^([^:]+):')
         identifierType = identifierType and identifierType:lower() or nil
         append((identifierType and IDENTIFIER_TYPE_MAP[identifierType]) or 'OTHER', value)
     end
 
-    local tokenCount = GetNumPlayerTokens(src)
-    for index = 0, tokenCount - 1 do
-        local token = GetPlayerToken(src, index)
-        if type(token) == 'string' and #token > 0 then
-            append('HWID', 'hwid:' .. token)
-        end
-    end
-
     if includeClientFingerprints and clientLiveState[src] and type(clientLiveState[src].extraIdentifiers) == 'table' then
         for _, identifier in ipairs(clientLiveState[src].extraIdentifiers) do
             append(identifier.type, identifier.value)
         end
+    end
+
+    -- Collected separately and sorted so the same player yields the same set every session: the
+    -- ban receipt comparison in the panel is by set membership, and an unstable truncation would
+    -- turn an offline replay of the same ban into a ban_id_conflict.
+    local tokenCount = GetNumPlayerTokens(src)
+    for index = 0, tokenCount - 1 do
+        local token = GetPlayerToken(src, index)
+        if type(token) == 'string' and #token > 0 and not seen['hwid:' .. token] then
+            tokenIdentifiers[#tokenIdentifiers + 1] = 'hwid:' .. token
+        end
+    end
+    table.sort(tokenIdentifiers)
+    for index = 1, #tokenIdentifiers do
+        if #identifiers >= WailsSessionSecurityPrivate.MAX_PLAYER_IDENTIFIERS then break end
+        append('HWID', tokenIdentifiers[index])
     end
 
     return identifiers
@@ -3600,6 +3626,29 @@ OFFLINE_STATE.loadSpool = function()
     return true
 end
 
+-- A queued ban blocks its identifiers locally through reconcileIdentifiers until an authoritative
+-- snapshot confirms it, and a `pending` overlay has no expiry at all - that is deliberate, because
+-- "we have not been able to ask the panel yet" must not let a cheater back in.
+--
+-- It is only correct while the upload can still succeed. These two bounds cover the cases where it
+-- cannot, both of which used to leave a player locally banned forever with no way out: the panel
+-- has no record to unban, and the spool survives restarts.
+--
+--   * A definitive rejection is not a connectivity problem. If the panel answered and the answer
+--     was that this payload is invalid, retrying an identical payload forever cannot change it.
+--     The panel is the authority on bans, so a record it refuses must not keep enforcing itself
+--     locally where the operator can neither see nor revoke it. Unknown errors stay retryable, so
+--     the fail-safe direction is to keep enforcing.
+--   * The backstop covers everything else, including a permanent transport fault. Six hours is far
+--     longer than any real outage - the offline grace window is two minutes - so reaching it means
+--     something is broken rather than merely down, and continuing to block silently is worse than
+--     surfacing it. Both paths log loudly, to the FXServer console and to the panel.
+OFFLINE_STATE.PERMANENT_UPLOAD_ERRORS = {
+    invalid_body = true,
+    ban_id_conflict = true,
+}
+OFFLINE_STATE.PENDING_OVERLAY_MAX_MS = 21600000
+
 OFFLINE_STATE.cacheRecordForReconciliation = function(record)
     if type(record) ~= 'table' then return end
     local cacheEntry = {
@@ -3613,6 +3662,7 @@ OFFLINE_STATE.cacheRecordForReconciliation = function(record)
             OFFLINE_STATE.reconcileIdentifiers[value] = {
                 cacheEntry = cacheEntry,
                 pending = true,
+                startedAt = GetGameTimer(),
             }
         end
     end
@@ -3623,6 +3673,7 @@ OFFLINE_STATE.cacheRecordForReconciliation = function(record)
         OFFLINE_STATE.reconcileIdentifiers[record.playerLicense] = {
             cacheEntry = cacheEntry,
             pending = true,
+            startedAt = GetGameTimer(),
         }
     end
 end
@@ -3668,6 +3719,19 @@ OFFLINE_STATE.mergeReconciliationOverlay = function(target, authoritativeSnapsho
             -- snapshot ever observes it. Keep the local block for a bounded reconciliation window,
             -- then honor the authoritative absence instead of banning that identity forever.
             OFFLINE_STATE.reconcileIdentifiers[identifier] = nil
+        elseif overlay.pending == true
+            and type(overlay.startedAt) == 'number'
+            and WailsSessionSecurityPrivate.timerElapsed(GetGameTimer(), overlay.startedAt)
+                >= OFFLINE_STATE.PENDING_OVERLAY_MAX_MS
+        then
+            -- The backstop. A pending overlay normally has no expiry on purpose, but six hours
+            -- without the panel ever accepting this ban is a broken upload, not an outage, and
+            -- silently keeping the identity blocked hides it from the operator completely - the
+            -- panel has no ban to show, and no unban there can lift this.
+            OFFLINE_STATE.reconcileIdentifiers[identifier] = nil
+            logWarn(('A queued ban could not be delivered to the panel for %d hours and is no '
+                .. 'longer being enforced locally. Check the panel connection and re-ban if '
+                .. 'needed.'):format(OFFLINE_STATE.PENDING_OVERLAY_MAX_MS / 3600000))
         else
             target[identifier] = overlay.cacheEntry
         end
@@ -3994,6 +4058,28 @@ end
 -- Replays every queued offline ban through the same single-ban ingress path a live ban already
 -- uses - no new ingress-api endpoint needed. The durable queue keeps a record in place until its
 -- individual ingress acknowledgement has arrived and the shortened spool was written successfully.
+-- The panel answered, and the answer was that this record is not acceptable. Retrying an identical
+-- payload cannot change that, so the record stops being a queued upload and stops enforcing itself
+-- locally: the panel is the authority on bans, and a ban it refuses is one the operator can
+-- neither see in the dashboard nor revoke there. Keeping it would be an invisible permanent block,
+-- which is exactly the failure this path was added for.
+--
+-- Loud on both channels on purpose. This means a ban was lost, and losing one silently is worse
+-- than the block it replaces.
+OFFLINE_STATE.abandonRejectedRecord = function(record, resultError)
+    local label = ('%s | %s'):format(
+        tostring(record.playerName),
+        tostring(record.detectionType or 'Banned')
+    )
+    logWarn(('The panel rejected a queued ban (%s) as invalid: %s. It has been dropped and is no '
+        .. 'longer enforced locally. This is a bug, not a connection problem - please report it.')
+        :format(label, tostring(resultError)))
+    -- Reuse the acknowledged-ban window rather than clearing immediately, so an admin who is
+    -- looking at this right now still sees consistent behaviour for a few minutes.
+    OFFLINE_STATE.markRecordUploaded(record)
+    OFFLINE_STATE.removeDurableRecord(record)
+end
+
 local function flushOneOfflineBan(record)
     local owner = {}
     if not OFFLINE_STATE.claimRecord(record, owner) then
@@ -4034,6 +4120,10 @@ local function flushOneOfflineBan(record)
         logDev('malformed ingress acknowledgement for queued offline ban; keeping it queued')
     else
         local resultError = type(result) == 'table' and result.error or 'unknown error'
+        if OFFLINE_STATE.PERMANENT_UPLOAD_ERRORS[resultError] == true then
+            OFFLINE_STATE.abandonRejectedRecord(record, resultError)
+            return false
+        end
         logDev('failed to upload queued offline ban, keeping it queued: ' .. tostring(resultError))
     end
     return false
@@ -7625,7 +7715,9 @@ end
 -- deferral, but the connection is only actually finalized/rejected once done() runs with the
 -- fallbackText, which is also what a client that can't render Adaptive Cards falls back to.
 WailsSessionSecurityPrivate.validateAdmissionIdentifiers = function(identifiers)
-    if type(identifiers) ~= 'table' or #identifiers < 1 or #identifiers > 64 then
+    if type(identifiers) ~= 'table' or #identifiers < 1
+        or #identifiers > WailsSessionSecurityPrivate.MAX_PLAYER_IDENTIFIERS
+    then
         return false, 'missing-identifiers'
     end
     local primaryLicense = nil
@@ -8551,6 +8643,12 @@ local function reportAndBanPlayer(src, detectionType, reason, dropIfOffline, onD
             else
                 local resultError = type(result) == 'table' and result.error or 'unknown error'
                 logDev('failed to report immediate ban to ingress-api: ' .. tostring(resultError))
+                -- Same reasoning as flushOneOfflineBan: a definitive rejection leaves the record queued and
+                -- its identifiers locally blocked forever, because no later snapshot can ever confirm a ban
+                -- the panel refused to create.
+                if OFFLINE_STATE.PERMANENT_UPLOAD_ERRORS[resultError] == true then
+                    OFFLINE_STATE.abandonRejectedRecord(banRecord, resultError)
+                end
             end
             releaseRecord()
         end)
