@@ -113,6 +113,7 @@ import {
   MAX_PLAYER_IDENTIFIERS,
 } from "./handlers.js";
 import { canonicalBundleBytes, signBundle, verifyBundleSignature } from "@wails/crypto";
+import { toRuntimeLicenseSettings } from "@wails/types";
 import { createHash, generateKeyPairSync } from "node:crypto";
 
 const fakeLicense = { id: "lic-1", appealDiscordUrl: "https://discord.gg/wails-test" } as unknown as License;
@@ -658,6 +659,64 @@ describe("schema validation rejects malformed payloads before any DB/Redis call"
     expect(dbMock.$transaction).not.toHaveBeenCalled();
     expect(dbMock.serverInfo.upsert).not.toHaveBeenCalled();
     expect(dbMock.devLogBatch.create).not.toHaveBeenCalled();
+  });
+});
+
+describe("BypassGroups on the wire", () => {
+  // An empty group list must not put the key on the wire at all.
+  //
+  // validateRuntimeSettings in the resource rejects unknown keys by discarding the WHOLE policy
+  // snapshot, which sends that installation down the policy_schema_upgrade_required path. With
+  // AutoUpdate off - a supported setting, and the one the reporting server uses - it stays there
+  // until somebody updates it by hand. So shipping this field would have broken every deployed
+  // resource that predates it, for a value that says nothing.
+  it("omits the key entirely when no groups are configured", () => {
+    const wire = toRuntimeLicenseSettings({});
+    expect(Object.prototype.hasOwnProperty.call(wire, "BypassGroups")).toBe(false);
+  });
+
+  it("omits it for a license whose groups were all removed", () => {
+    const wire = toRuntimeLicenseSettings({ BypassGroups: [] });
+    expect(Object.prototype.hasOwnProperty.call(wire, "BypassGroups")).toBe(false);
+  });
+
+  it("sends configured groups", () => {
+    const wire = toRuntimeLicenseSettings({
+      BypassGroups: [{
+        name: "Staff",
+        enabled: true,
+        identifiers: ["license:abc"],
+        aceObjects: [],
+        detections: ["NoClip"],
+        allDetections: false,
+      }],
+    });
+    expect(wire.BypassGroups).toEqual([{
+      name: "Staff",
+      enabled: true,
+      identifiers: ["license:abc"],
+      aceObjects: [],
+      detections: ["NoClip"],
+      allDetections: false,
+    }]);
+  });
+
+  it("clamps a hostile blob instead of rejecting the whole snapshot", () => {
+    // This runs on the auth path, so one malformed group must not cost a server its policy.
+    const wire = toRuntimeLicenseSettings({
+      BypassGroups: [
+        "not an object",
+        { name: 42, enabled: "yes", identifiers: "nope", detections: [1, 2] },
+      ],
+    });
+    expect(wire.BypassGroups).toHaveLength(1);
+    expect(wire.BypassGroups?.[0]).toMatchObject({
+      name: "Unnamed group",
+      enabled: false,
+      identifiers: [],
+      detections: [],
+      allDetections: false,
+    });
   });
 });
 

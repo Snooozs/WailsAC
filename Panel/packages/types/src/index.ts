@@ -742,7 +742,13 @@ export type RuntimeLicenseSettings = {
   ClientLoaderBlacklist: string[];
   /** Panel-managed gameplay-detection exemptions. Replaces the hardcoded Wails.Bypass ACE, which
    * could not be relied on - see BypassGroup. Empty means nobody is exempt. */
-  BypassGroups: BypassGroup[];
+  /** Omitted entirely when empty, which is not cosmetic. validateRuntimeSettings in the resource
+   * rejects unknown keys by discarding the WHOLE policy snapshot, so sending `BypassGroups: []`
+   * to an installation that predates this field would put it on the
+   * policy_schema_upgrade_required path - and with AutoUpdate off, a supported setting, it stays
+   * there until someone updates by hand. An empty list and an absent key mean the same thing to
+   * every reader, so absence is the safe way to say it. */
+  BypassGroups?: BypassGroup[];
 };
 
 /** One indivisible, versioned runtime-policy snapshot. Partial updates are deliberately not part
@@ -777,7 +783,6 @@ export const RUNTIME_LICENSE_SETTINGS_DEFAULTS: Readonly<RuntimeLicenseSettings>
   CommandPrefix: "!",
   IgnoredScripts: [],
   ClientLoaderBlacklist: [],
-  BypassGroups: [],
 });
 
 /** Bounded, order-preserving normalisation of one license's bypass groups. Everything here is
@@ -828,7 +833,15 @@ export function toRuntimeLicenseSettings(settings: unknown): RuntimeLicenseSetti
   const result = { ...RUNTIME_LICENSE_SETTINGS_DEFAULTS } as Record<string, unknown>;
   // Ahead of the primitive loop below: that loop's Array branch coerces every element to a
   // string, which would flatten these objects into nothing.
-  result.BypassGroups = toBypassGroups(input.BypassGroups);
+  //
+  // Deleted rather than set to [] when empty, so an older resource never sees a key it would
+  // reject - see the field's own comment. Every reader treats absence as "no groups".
+  const bypassGroups = toBypassGroups(input.BypassGroups);
+  if (bypassGroups.length > 0) {
+    result.BypassGroups = bypassGroups;
+  } else {
+    delete result.BypassGroups;
+  }
 
   for (const [key, defaultValue] of Object.entries(RUNTIME_LICENSE_SETTINGS_DEFAULTS)) {
     if (key === "BypassGroups") continue;
