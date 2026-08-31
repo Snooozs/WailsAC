@@ -173,7 +173,7 @@ describe("Discord webhook delivery", () => {
     expect(fetchMock.mock.calls.map(([url]) => String(url))).toEqual([`${antiCrackUrl}?wait=true`]);
   });
 
-  it("suppresses one transient ban-list startup sample but reports a repeated failure", async () => {
+  it("reports a ban-list health failure immediately", async () => {
     const fetchMock = successfulFetch();
     vi.stubGlobal("fetch", fetchMock);
     process.env.DISCORD_WEBHOOK_SERVER = globalBanUrl;
@@ -192,22 +192,6 @@ describe("Discord webhook delivery", () => {
         reportedAt: "2026-08-31T13:05:00.000Z",
       },
     };
-
-    await observeLicenseDiscordEvent("license-ban-list-health-test", failedReport);
-    await flushDiscordWebhookQueue();
-    expect(fetchMock).not.toHaveBeenCalled();
-
-    // A healthy sample proves the first failure was only the boot race and resets confirmation.
-    await observeLicenseDiscordEvent("license-ban-list-health-test", {
-      ...failedReport,
-      data: {
-        ...failedReport.data,
-        checks: { configLoaded: true, banListReady: true },
-      },
-    });
-    await observeLicenseDiscordEvent("license-ban-list-health-test", failedReport);
-    await flushDiscordWebhookQueue();
-    expect(fetchMock).not.toHaveBeenCalled();
 
     await observeLicenseDiscordEvent("license-ban-list-health-test", failedReport);
     await flushDiscordWebhookQueue();

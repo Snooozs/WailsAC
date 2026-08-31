@@ -92,7 +92,6 @@ const warnedInvalidSources = new Set<string>();
 const licenseCache = new Map<string, { expiresAt: number; value: LicenseWebhookContext }>();
 const serverOnlineState = new Map<string, boolean>();
 const serverHealthState = new Map<string, string>();
-const pendingBanListHealthFailures = new Map<string, string>();
 let queueDrain: Promise<void> | null = null;
 
 export function isDiscordWebhookUrl(value: string): boolean {
@@ -582,31 +581,10 @@ async function dispatchHealth(licenseId: string, data: Record<string, unknown>) 
   const checks = record(data.checks);
   if (!checks) return;
   const signature = JSON.stringify(checks);
-  const failed = Object.entries(checks).filter(([, passed]) => passed !== true);
-  if (failed.length === 0) {
-    pendingBanListHealthFailures.delete(licenseId);
-    serverHealthState.set(licenseId, signature);
-    return;
-  }
-
-  // The resource sends its first health sample five seconds after boot, while the initial ban
-  // snapshot is allowed a 12-second ingress round-trip and may additionally reconcile a durable
-  // offline queue. A single `banListReady=false` sample is therefore an expected boot race, not a
-  // failed server. Require the same isolated failure in two consecutive minute samples. Any
-  // other failed check still alerts immediately, and a healthy sample clears the pending state.
-  const isBanListStartupFailure = failed.length === 1 && failed[0]?.[0] === "banListReady";
-  if (isBanListStartupFailure && serverHealthState.get(licenseId) !== signature) {
-    if (pendingBanListHealthFailures.get(licenseId) !== signature) {
-      pendingBanListHealthFailures.set(licenseId, signature);
-      return;
-    }
-    pendingBanListHealthFailures.delete(licenseId);
-  } else {
-    pendingBanListHealthFailures.delete(licenseId);
-  }
-
   if (serverHealthState.get(licenseId) === signature) return;
   serverHealthState.set(licenseId, signature);
+  const failed = Object.entries(checks).filter(([, passed]) => passed !== true);
+  if (failed.length === 0) return;
   const context = await licenseContext(licenseId);
   if (!context) return;
   const message: DiscordLogMessage = {

@@ -6200,6 +6200,37 @@ assert.equal(
   "all refresh call sites must go through the fail-closed pcall wrapper",
 );
 
+// The first health report must follow the actual initial ban-list attempt, not a guessed timeout.
+// A failed attempt still settles the barrier so banListReady=false is reported immediately rather
+// than hidden. This guards the startup race that previously emitted a false failure after 5s while
+// getBans was still allowed to run for up to 12s.
+assert.match(server, /initialBanListRefreshSettled = false,/);
+assert.match(
+  safeBanRefreshBlock,
+  /WailsSessionSecurityPrivate\.banRefreshInFlight = false\s+WailsSessionSecurityPrivate\.initialBanListRefreshSettled = true\s+if not refreshOk then/,
+  "the initialization barrier must settle for both successful and failed refresh attempts",
+);
+const healthTelemetryBlock = blockBetween(
+  server,
+  "-- Health / compliance telemetry.",
+  "-- Per-player bootstrap/session marker.",
+);
+assert.doesNotMatch(
+  healthTelemetryBlock,
+  /Wait\(5000\).*first ban refresh settle/,
+  "health readiness must never be inferred from a fixed startup delay",
+);
+assert.match(
+  healthTelemetryBlock,
+  /while not WailsSessionSecurityPrivate\.initialBanListRefreshSettled do\s+Wait\(250\)\s+end\s+while not sendHealthReport\(\) do/,
+  "the initial health report must wait for the real ban-list attempt to complete",
+);
+assert.match(
+  healthTelemetryBlock,
+  /if not ingress\(\):wailsIsConnected\(\) then return false end[\s\S]*if not result\.ok then[\s\S]*return false\s+end\s+return true/,
+  "initial health delivery must retry transport failures without swallowing a real failed check",
+);
+
 // Execute the exact ban snapshot + single-flight wrapper. The simulated yield boundaries mutate
 // the committed socket epoch or append a real local ban while the snapshot is in flight. Every
 // stale attempt must preserve the cache that existed at that moment; only a subsequent fresh retry

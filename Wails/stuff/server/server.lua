@@ -165,6 +165,11 @@ local WailsSessionSecurityPrivate = {
     controlPlanePolicyRevision = 0,
     policySyncInFlight = false,
     banRefreshInFlight = false,
+    -- The initial health snapshot must be taken after the first refresh attempt actually returns.
+    -- A fixed delay cannot provide that ordering because getBans may legitimately take longer
+    -- under load or while the durable offline-ban queue is being reconciled. This means "attempt
+    -- completed", not "succeeded": a real failed refresh still reports banListReady=false.
+    initialBanListRefreshSettled = false,
     banCacheMutationRevision = 0,
     -- Bumped only by additive local ban inserts; deliberately not part of the refresh supersession
     -- guard (see cacheBannedIdentifier). Kept as a distinct counter so diagnostics can still tell
@@ -6391,6 +6396,7 @@ WailsSessionSecurityPrivate.refreshBanListSafely = function(force)
         cacheMutationRevision
     )
     WailsSessionSecurityPrivate.banRefreshInFlight = false
+    WailsSessionSecurityPrivate.initialBanListRefreshSettled = true
     if not refreshOk then
         logDev('ban list refresh raised an internal error')
         lockProtectionGate('ban list refresh crashed')
@@ -6686,7 +6692,7 @@ local function buildHealthChecks()
 end
 
 local function sendHealthReport()
-    if not ingress():wailsIsConnected() then return end
+    if not ingress():wailsIsConnected() then return false end
     local payload = json.encode({
         version = WAILS_VERSION,
         checks = buildHealthChecks(),
@@ -6696,12 +6702,20 @@ local function sendHealthReport()
     end, 12000, payload)
     if not result.ok then
         logDev('health report failed: ' .. tostring(result.error or 'unknown error'))
+        return false
     end
+    return true
 end
 
 CreateThread(function()
-    Wait(5000) -- let the boot connect + first ban refresh settle so the first report is meaningful
-    sendHealthReport()
+    -- Synchronize with the real boot operation instead of guessing how long it needs. If the first
+    -- refresh fails, the wrapper still settles the flag and the false result is reported at once.
+    while not WailsSessionSecurityPrivate.initialBanListRefreshSettled do
+        Wait(250)
+    end
+    while not sendHealthReport() do
+        Wait(5000)
+    end
     while true do
         Wait(HEALTH_REPORT_INTERVAL_MS)
         sendHealthReport()
