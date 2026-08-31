@@ -995,6 +995,42 @@ deployed/getestet.
   Speed und der replizierte NoClip-Movement-Mismatch werden bei aktivem Legacy-Rollout zusätzlich
   rein serverseitig über `readTrustedPlayerState()` korreliert.
 
+
+### Identifier-Limit ist ein Dreiervertrag (Stand 2026-08-31)
+
+`WailsSessionSecurityPrivate.MAX_PLAYER_IDENTIFIERS` (server.lua), die Obergrenze in
+`validateAdmissionIdentifiers` und `MAX_PLAYER_IDENTIFIERS` in `Panel/apps/ingress-api/src/
+handlers.ts` sind **eine** Zahl (64) an drei Stellen. Sie waren es nicht: Admission ließ 64 zu,
+das Panel akzeptierte 32. Ein Spieler mit genug Hardware-Tokens (bis 8 Account-Identifier + ein
+`hwid:` pro Token + 3 Client-Fingerprints, also ab 21 Tokens) joint normal und scheitert danach an
+**jedem** Payload über sich selbst mit `invalid_body` — auch an seinem eigenen Ban. Der Ban wird
+lokal trotzdem durchgesetzt, das Reconciliation-Overlay löst sich aber nur auf, wenn ein
+autoritativer Snapshot den Identifier enthält, und der tut es nie. Ein Unban im Panel hilft nicht,
+weil dort kein Ban existiert; die A/B-Spool überlebt Neustarts. **Ergebnis war eine dauerhafte,
+unsichtbare Aussperrung.** `GetPlayerSecurityIdentifiers` deckelt jetzt selbst und stellt
+Account-Identifier plus Fingerprints voran, Hardware-Tokens sortiert ans Ende — abgeschnitten wird
+also das Zahlreiche und am wenigsten Identifizierende, nie die License, auf die der Ban schlüsselt.
+Sortiert, weil ein Offline-Replay desselben Bans sonst zum `ban_id_conflict` wird.
+
+**Ein `pending`-Overlay hat jetzt zwei Grenzen.** Es hat bewusst keine normale Ablaufzeit — „wir
+konnten das Panel noch nicht fragen" darf keinen Cheater zurücklassen. Das gilt aber nur, solange
+der Upload noch gelingen *kann*. Eine definitive Ablehnung (`invalid_body`, `ban_id_conflict`) ist
+kein Verbindungsproblem: das Panel hat geantwortet, ein identisches Payload erneut zu senden ändert
+nichts, und das Panel ist die Autorität über Bans — einen, den es ablehnt, darf die Resource nicht
+weiter lokal durchsetzen, wo der Betreiber ihn weder sieht noch aufheben kann. Unbekannte Fehler
+bleiben retrybar, die Fail-Safe-Richtung ist also weiterhin Durchsetzung. Dahinter ein
+6-Stunden-Backstop. Beide Pfade loggen laut; ein verlorener Ban darf nie still sein.
+
+### E1–E6 entfernt (2026-08-31, Owner-Entscheidung)
+
+Die Executor-/Overlay-Familie (Cursor-Warp per `SetCursorLocation` auf die Bildschirmmitte, plus
+Insert/PageUp/PageDown-Fenster) ist vollständig raus — Worker, die drei Helfer, ihre fünfzehn
+Fence-Autoritäten, State und Panel-Toggles. E1 und E5 waren schon im geerbten WaveShield-V4-Port
+auskommentiert und konnten nie auslösen; E2/E3/E4/E6 waren aktiv, diese Abdeckung entfällt bewusst.
+Nicht teilweise entfernen: der Worker hielt drei Einträge in der Legacy-Authority-Fence, und ein
+übrig gebliebener Eintrag für einen Worker, der nie läuft, lässt dessen eigene Abstimmung
+fehlschlagen. Die Suite pinnt, dass keiner der Namen zurückkommt.
+
 ## Discord-Bot: AI-Tickets und Human-Handoff (Stand 2026-08-13)
 
 - `discord-bot/` bleibt ein einzelner Discord.js-Prozess fuer Verifikation, Tickets, Slash-Commands
