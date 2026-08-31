@@ -336,8 +336,8 @@ validiert Absender und Text erneut und reicht beides ausschließlich an die loka
 
 **Ban-/Kick-Notify für ACE-Admins:** Jeder durch `reportAndBanPlayer` tatsächlich vollzogene Ban,
 jeder Kick-only-Fallback dieses Pfads und der verbindungsgebundene Panel-Kick erzeugen eine lokale
-NUI-Karte für alle aktuell verbundenen Spieler, deren serverseitige Live-ACE-Prüfung
-`Wails.Bypass` erlaubt. Dashboard-Rollen spielen dabei keine Rolle. Die Empfängerliste wird nur im
+NUI-Karte für alle aktuell verbundenen Spieler, die im aktiven Policy-Snapshot von
+mindestens einer Detection ausgenommen sind (siehe Bypass-Gruppen unten). Dashboard-Rollen spielen dabei keine Rolle. Die Empfängerliste wird nur im
 FXServer gebildet; die Karte reist pro Empfänger als `ban_notify` über dessen verschlüsselte
 Server→Client-Control-Session und wird lokal als `wails_ban_notify` gerendert. Technische Drops wie
 Bootstrap-/Heartbeat-Fehler erzeugen bewusst keine Moderationskarte. Die UI sitzt unten rechts,
@@ -833,15 +833,15 @@ deployed/getestet.
   `AntiVanity` ist ebenfalls permanent aktiv und wird nicht einmal als erzwungenes `true` im
   Policy-Snapshot transportiert. Alte/gefälschte Config-Schlüssel für diese Schutzpfade werden
   beim Normalisieren verworfen.
-- `Wails.Bypass` ist die einzige vollständige Gameplay-Detection-Ausnahme. Sie wird live und
-  ausschließlich serverseitig über `IsPlayerAceAllowed(source, 'Wails.Bypass')` geprüft. Sie
-  verhindert Client-Report-Bans, serverautoritative Gameplay-Detection-Bans und zugehörige
+- Die Gameplay-Detection-Ausnahme kommt aus `RuntimeLicenseSettings.BypassGroups` im
+  authentifizierten Policy-Snapshot und wird pro Detection ausgewertet. Sie verhindert
+  Client-Report-Bans, serverautoritative Gameplay-Detection-Bans und zugehörige
   `CancelEvent()`-Eingriffe, gilt aber ausdrücklich **nicht** für Heartbeat/Liveness, Anti-Tamper,
   Anti-Vanity, Anti-Bypass, Transport/Auth/Replay, Policy-/Artefakt-Integrität, Protection-Gate,
   manuelle Bans oder autorisierte Bans anderer Server-Resources. Lizenz-Owner, Plattform-Admins,
   Panel-Member und deren `ALL`-Dashboardrecht erhalten nie automatisch einen Runtime-Bypass.
-  Zuweisung erfolgt nur in der FXServer-ACE-Konfiguration, zum Beispiel mit
-  `add_ace identifier.license:<identifier> Wails.Bypass allow`.
+  Zuweisung erfolgt im Panel unter „Bypass"; die frühere FXServer-ACE `Wails.Bypass` ist
+  entfernt, weil sie nachweislich unzuverlässig war — Details im eigenen Abschnitt weiter unten.
 - Listenabhängige Legacy-Toggles dürfen nicht mit leerer zugehöriger Liste als
   Policy gespeichert oder von der Resource akzeptiert werden. Disruptive Verhaltensoptionen
   (`DeleteVehicleOnDestroy`, `NoCarKill`, `CancelAllExplosions`, `CancelAllFires`) starten aus.
@@ -1049,6 +1049,50 @@ auskommentiert und konnten nie auslösen; E2/E3/E4/E6 waren aktiv, diese Abdecku
 Nicht teilweise entfernen: der Worker hielt drei Einträge in der Legacy-Authority-Fence, und ein
 übrig gebliebener Eintrag für einen Worker, der nie läuft, lässt dessen eigene Abstimmung
 fehlschlagen. Die Suite pinnt, dass keiner der Namen zurückkommt.
+
+### Gameplay-Bypass kommt aus dem Panel, nicht aus einer ACE (Stand 2026-08-31)
+
+`Wails.Bypass` als FXServer-ACE ist **entfernt** — kein Objektname mehr im Code, keine
+Startwarnung. Grund ist kein Geschmacksurteil: Auf einem realen Kundenserver antwortete
+`IsPrincipalAceAllowed` zur Laufzeit `no` auf `resource.Wails`/`command` — genau die ACE, die
+`server.lua` beim Boot prüft und ohne die es sich sofort stoppt. Sie war also Minuten vorher
+nachweislich `true`. Alle anderen Formen (Spieler-ACE numerisch und als String, Direktabfrage des
+Principals nach einem gerade gesetzten `add_ace`) sagten ebenfalls `no`. Ein Grant, der beim Boot
+gilt und später nicht mehr, kann keine Enforcement-Ausnahme tragen; innerhalb von Wails ist das
+nicht reparierbar. **Nicht erneut auf ACEs umstellen**, ohne diesen Befund zu widerlegen.
+
+WaveShield V4, das laut Owner funktionierte, hing ebenfalls nicht daran: `doesPlayerHavePerms`
+prüft zuerst `Player(src).state["WS:isBypass"]` aus der `/checkPlayer`-Antwort des Backends und
+fällt erst danach auf `IsPlayerAceAllowed` zurück.
+
+Mitgliedschaft steht jetzt in `RuntimeLicenseSettings.BypassGroups` und reist im authentifizierten
+Policy-Snapshot. Live-Aktualisierung war dadurch geschenkt: `policyRevision` steigt bei jeder
+Änderung, jeder Heartbeat trägt den DB-Stand — Gruppe ändern wirkt ohne Neustart und ohne
+`server.cfg`. Eine Gruppe hat Name, Enabled-Flag, Identifier, optionale ACE-Objekte und entweder
+eine Detection-Liste oder `allDetections`.
+
+Vier Eigenschaften sind im Laufzeit-Vektor festgehalten und dürfen nicht aufgeweicht werden:
+Scope wird **vor** Mitgliedschaft geprüft (eine NoClip-Gruppe macht keinen AimBot-Report still);
+eine deaktivierte Gruppe behält ihre Mitglieder und nimmt niemanden aus; eine Gruppe **ohne** Scope
+nimmt gar nichts aus, auch nicht bei der schwachen „von irgendwas ausgenommen"-Frage
+(`detectionType == nil`), die Connection-Policy und Moderations-Benachrichtigung stellen; eine
+kaputte Gruppe reißt die übrigen nicht mit. Selbstschutz bleibt wie eh und je nicht ausnehmbar.
+
+**Rollout-Reihenfolge ist zwingend.** `validateRuntimeSettings` verwirft bei einem unbekannten
+Schlüssel den **gesamten** Policy-Snapshot und schickt die Installation auf den
+`policy_schema_upgrade_required`-Pfad; mit `AutoUpdate = false` hängt sie dort bis zu einem
+manuellen Update. Die Resource muss `BypassGroups` also akzeptieren, **bevor** im Panel die erste
+Gruppe entsteht. Aus demselben Grund spiegeln die Zod-Grenzen in `routes/licenses.ts` exakt die
+Lua-Grenzen — was das Panel speichert, die Resource aber ablehnt, kostet einen Server seine ganze
+Policy, nicht nur eine Gruppe.
+
+`wails bypass` (Serverkonsole, nur `source == 0`) zeigt die Gruppen des aktiven Snapshots, pro
+Spieler die Antwort für `NoClip`/`AimBot`/`AntiCheatTamper` und dessen Identifier. Es druckt
+niemals IPs und schickt Identifier nie über `writeCommandOutput` in die Panel-Konsole.
+`wails.integration.grace` + `GrantPlayerAction` bleiben davon unberührt: das ist der Weg für ein
+**Script**, das gleich etwas tut, das wie ein Cheat aussieht — der Bypass ist für einen Menschen.
+`add_ace resource.<name> Wails.Bypass allow` war immer wirkungslos, weil dort ein Spieler geprüft
+wird und nie die aufrufende Resource.
 
 ## Discord-Bot: AI-Tickets und Human-Handoff (Stand 2026-08-13)
 
