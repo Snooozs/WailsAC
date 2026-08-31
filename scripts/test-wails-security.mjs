@@ -13714,13 +13714,103 @@ lua.lua_close(preReadyLatchVm);
 // full pass still completes once per NATIVE_SLOT_GUARD_INTERVAL_MS, which is what the exact
 // partition asserted below guarantees.
 assert.match(client, /local INTEGRITY_PHASES = 4\s*\n\s*local integrityInterval = Trusted\.math\.floor\(NATIVE_SLOT_GUARD_INTERVAL_MS \/ INTEGRITY_PHASES\)/);
-assert.match(client, /threadRuntime\.create\(LPH_JIT_MAX\(function\(\)[\s\S]{0,1600}?while true do[\s\S]{0,120}?\n\s*Trusted\.Citizen\.Wait\(integrityInterval\)[\s\S]{0,320}?\n\s*local watchdogContextOk/);
+assert.match(client, /threadRuntime\.create\(LPH_JIT_MAX\(function\(\)[\s\S]{0,2200}?while true do[\s\S]{0,120}?\n\s*Trusted\.Citizen\.Wait\(integrityInterval\)[\s\S]{0,320}?\n\s*local watchdogContextOk/);
 // The two public-native walks delete entries while iterating, so they must stay on the original
 // cadence rather than resume from a cursor that a removed key would invalidate.
-assert.match(client, /local publicBaselineSweep = phase == 0 and publicNativeBaseline or integrityEmptySet/);
-assert.match(client, /local publicBackingSweep = phase == 0 and publicNativeBacking or integrityEmptySet/);
-assert.match(client, /for name, expected in Trusted\.next, publicBaselineSweep do/);
-assert.match(client, /for name in Trusted\.next, publicBackingSweep do/);
+// The two public-native walks are sliced by a key SNAPSHOT, not by a carried cursor. The second
+// removes entries as it goes, and resuming a `next` cursor on a removed key is how a sweep starts
+// silently skipping the rest of its own baseline - so the keys are recorded once on phase 0 and
+// indexed by phase after that, because an array index cannot be invalidated by a later deletion.
+assert.match(client, /if phase == 0 then\s*\n\s*publicBaselineKeyCount = 0\s*\n\s*for name in Trusted\.next, publicNativeBaseline do/);
+assert.match(client, /for name in Trusted\.next, publicNativeBacking do/);
+assert.match(client, /local baselineFirst, baselineLast = integritySlice\(publicBaselineKeyCount, phase\)/);
+assert.match(client, /local backingFirst, backingLast = integritySlice\(publicBackingKeyCount, phase\)/);
+
+// ---------------------------------------------------------------------------
+// The public-native walks, sliced by key snapshot, in a real Lua VM.
+//
+// This is the property the comment claims and the reason a cursor was refused: the second walk
+// removes entries while it runs, so a `next` cursor resumed on a removed key silently abandons the
+// rest of the baseline. An array index cannot be invalidated that way - but only if phase 0 is the
+// sole writer and the phases partition the recorded count, which is what is checked here, with
+// deletions happening mid-period exactly as they do in production.
+// ---------------------------------------------------------------------------
+{
+  const vm = lauxlib.luaL_newstate();
+  lualib.luaL_openlibs(vm);
+  const vector = `
+    local INTEGRITY_PHASES = 4
+    local function integritySlice(count, phase)
+      if count <= 0 then return 1, 0 end
+      return math.floor(count * phase / INTEGRITY_PHASES) + 1,
+             math.floor(count * (phase + 1) / INTEGRITY_PHASES)
+    end
+
+    for _, size in ipairs({ 0, 1, 2, 3, 4, 5, 7, 16, 63, 122, 272, 519 }) do
+      local backing = {}
+      for i = 1, size do backing['native' .. i] = i end
+
+      local keys, count = {}, 0
+      local visits = {}
+      -- Whatever is deleted, it is deleted DURING the period, after the snapshot was taken.
+      local deleteAt = size > 4 and math.floor(size / 3) or 0
+
+      for phase = 0, INTEGRITY_PHASES - 1 do
+        if phase == 0 then
+          count = 0
+          for name in next, backing do count = count + 1; keys[count] = name end
+        end
+        local first, last = integritySlice(count, phase)
+        for index = first, last do
+          local name = keys[index]
+          visits[name] = (visits[name] or 0) + 1
+          -- Production removes an entry from the very table being walked, mid-period.
+          if deleteAt > 0 and index == deleteAt then
+            backing['native' .. size] = nil
+          end
+        end
+      end
+
+      -- Every key recorded by the snapshot is visited exactly once per completed period. That is
+      -- the whole contract: the same coverage as the single unsliced walk, spread over four ticks.
+      assert(count == size, 'snapshot recorded ' .. count .. ' of ' .. size)
+      local seen = 0
+      for index = 1, count do
+        local name = keys[index]
+        assert(visits[name] == 1,
+          'size ' .. size .. ': ' .. name .. ' visited ' .. tostring(visits[name]) .. ' times')
+        seen = seen + 1
+      end
+      assert(seen == size, 'size ' .. size .. ': covered ' .. seen)
+
+      -- And no phase may exceed its share, or one sub-tick is still carrying the whole burst.
+      local widest = 0
+      for phase = 0, INTEGRITY_PHASES - 1 do
+        local first, last = integritySlice(size, phase)
+        local width = last - first + 1
+        if width > widest then widest = width end
+      end
+      assert(widest <= math.ceil(size / INTEGRITY_PHASES),
+        'size ' .. size .. ': widest slice ' .. widest .. ' is not a quarter')
+    end
+    return true
+  `;
+  assert.equal(
+    lauxlib.luaL_loadstring(vm, to_luastring(vector)),
+    lua.LUA_OK,
+    "public-native walk slicing vector must compile",
+  );
+  assert.equal(lua.lua_pcall(vm, 0, 1, 0), lua.LUA_OK, "public-native walk slicing vector must run");
+  assert.equal(lua.lua_toboolean(vm, -1), true);
+  lua.lua_close(vm);
+  console.log("public-native walk slicing (real Lua VM): PASS (12 sizes, deletions mid-period)");
+}
+// Only phase 0 may write the snapshots; a later phase rebuilding them mid-period would let a name
+// be visited twice and another not at all.
+assert.doesNotMatch(client, /publicBaselineKeys\[[^\]]+\] = name[\s\S]{0,200}?publicBaselineKeyCount = 0/);
+// A name dropped from the baseline between snapshot and processing is absence, not tampering.
+assert.match(client, /local expected = name ~= nil and Trusted\.rawget\(publicNativeBaseline, name\) or nil/);
+assert.match(client, /if expected ~= nil and Trusted\.rawget\(publicNativeBacking, name\) ~= expected then/);
 // The sliced loops must be index-addressed, so a list that changes length cannot leave a gap the
 // way a carried `next` cursor would.
 assert.match(client, /local dynamicFirst, dynamicLast = integritySlice\(#PROTECTED_DYNAMIC_FUNCTION_NAMES, phase\)/);

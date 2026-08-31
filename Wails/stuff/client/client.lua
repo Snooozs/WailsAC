@@ -3500,13 +3500,17 @@ threadRuntime.create(LPH_JIT_MAX(function()
     -- completes once per NATIVE_SLOT_GUARD_INTERVAL_MS and every name is still visited exactly once
     -- per period; only the per-frame share drops.
     --
-    -- The two hash walks over the public native tables stay on the original cadence instead. They
-    -- delete entries as they go, and carrying a `next` cursor across ticks over a table that removes
-    -- keys is how a sweep starts silently skipping the rest of its own baseline.
+    -- The two hash walks over the public native tables are sliced too, but by a key snapshot
+    -- rather than a carried cursor: the second one removes entries as it goes, and resuming a
+    -- `next` cursor on a removed key is how a sweep starts silently skipping its own baseline.
     local INTEGRITY_PHASES = 4
     local integrityInterval = Trusted.math.floor(NATIVE_SLOT_GUARD_INTERVAL_MS / INTEGRITY_PHASES)
     local integrityPhase = 0
     local integrityEmptySet = {}
+    -- Reused across periods so a sweep does not allocate two arrays every second. Only phase 0
+    -- writes them; the other three phases read a fixed prefix of what phase 0 recorded.
+    local publicBaselineKeys, publicBaselineKeyCount = {}, 0
+    local publicBackingKeys, publicBackingKeyCount = {}, 0
     -- Splits a 1..count range into the slice belonging to this phase. Ranges are derived from the
     -- phase rather than carried in a cursor so a list that changes length cannot leave a gap.
     local function integritySlice(count, phase)
@@ -3567,18 +3571,46 @@ threadRuntime.create(LPH_JIT_MAX(function()
             'native-proxy-metatable'
         )
         if Trusted.PROFILER_SCOPES then Trusted.profilerScopeBegin('integrity:publicNative') end -- DEBUG-PROFILERSCOPE
-        -- Phase 0 only, via an empty source rather than a wrapping `if`: these two walks remove
-        -- entries while iterating, so they cannot be resumed from a cursor on a later sub-tick.
-        local publicBaselineSweep = phase == 0 and publicNativeBaseline or integrityEmptySet
-        local publicBackingSweep = phase == 0 and publicNativeBacking or integrityEmptySet
-        for name, expected in Trusted.next, publicBaselineSweep do
-            if Trusted.rawget(publicNativeBacking, name) ~= expected then
+        -- These two walks used to run whole on phase 0, which is what made one sub-tick in four
+        -- cost several times the others - the visible spike. They could not carry a `next` cursor
+        -- across sub-ticks because the second one removes entries as it goes, and resuming a cursor
+        -- on a removed key is how a sweep starts silently skipping the rest of its own baseline.
+        --
+        -- So the cursor is not carried: the key sets are snapshotted into arrays on phase 0 and
+        -- indexed by phase after that. An array index cannot be invalidated by a later deletion,
+        -- and every name is still visited exactly once per NATIVE_SLOT_GUARD_INTERVAL_MS.
+        --
+        -- A name that appears mid-period is picked up in the next one, which is exactly what
+        -- already happened to anything added after phase 0's walk had passed it.
+        if phase == 0 then
+            publicBaselineKeyCount = 0
+            for name in Trusted.next, publicNativeBaseline do
+                publicBaselineKeyCount = publicBaselineKeyCount + 1
+                publicBaselineKeys[publicBaselineKeyCount] = name
+            end
+            publicBackingKeyCount = 0
+            for name in Trusted.next, publicNativeBacking do
+                publicBackingKeyCount = publicBackingKeyCount + 1
+                publicBackingKeys[publicBackingKeyCount] = name
+            end
+        end
+        local baselineFirst, baselineLast = integritySlice(publicBaselineKeyCount, phase)
+        for keyIndex = baselineFirst, baselineLast do
+            local name = publicBaselineKeys[keyIndex]
+            local expected = name ~= nil and Trusted.rawget(publicNativeBaseline, name) or nil
+            -- A name dropped from the baseline since the snapshot is not a finding, it is simply
+            -- gone; the second walk is what removes its backing entry.
+            if expected ~= nil and Trusted.rawget(publicNativeBacking, name) ~= expected then
                 Trusted.rawset(publicNativeBacking, name, expected)
                 if reportTamper then reportTamper('public-native-backing', Trusted.tostring(name)) end
             end
         end
-        for name in Trusted.next, publicBackingSweep do
-            if Trusted.rawget(publicNativeBaseline, name) == nil then
+        local backingFirst, backingLast = integritySlice(publicBackingKeyCount, phase)
+        for keyIndex = backingFirst, backingLast do
+            local name = publicBackingKeys[keyIndex]
+            if name ~= nil and Trusted.rawget(publicNativeBacking, name) ~= nil
+                and Trusted.rawget(publicNativeBaseline, name) == nil
+            then
                 Trusted.rawset(publicNativeBacking, name, nil)
                 if reportTamper then reportTamper('public-native-extra', Trusted.tostring(name)) end
             end
