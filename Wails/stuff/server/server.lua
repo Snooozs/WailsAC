@@ -13663,6 +13663,39 @@ AddEventHandler('wails:push:player:kick', function(capability, payloadJson)
     DropPlayer(serverId, '[WailsAC]\nYou were kicked by a server administrator.')
 end)
 
+-- Panel-initiated private chat messages use the same connection-bound target identity as live
+-- moderation actions. `chat:addMessage` is targeted at one server id, never broadcast with -1.
+AddEventHandler('wails:push:player:message', function(capability, payloadJson)
+    if not guardInternalEvent(capability, 'wails:push:player:message') then return end
+    local data = decodeJsonTable(payloadJson)
+    if not data then return end
+
+    local serverId, targetError = WailsSessionSecurityPrivate.resolveBoundPlayerTarget(data, 'serverId')
+    if not serverId then
+        logDev('player:message rejected stale target: ' .. tostring(targetError))
+        return
+    end
+
+    if type(data.message) ~= 'string'
+        or #data.message < 1
+        or #data.message > 300
+        or data.message:find('[%c]')
+        or data.message:find('%S') == nil
+    then
+        logDev('player:message rejected malformed message')
+        return
+    end
+
+    local sent, sendError = pcall(TriggerClientEvent, 'chat:addMessage', serverId, {
+        color = { 239, 68, 68 },
+        multiline = true,
+        args = { 'Wails Admin', data.message },
+    })
+    if not sent then
+        logDev('player:message delivery failed: ' .. tostring(sendError))
+    end
+end)
+
 -- ===========================================================================
 -- Native value watcher — Panel-triggered, admin/dev-only diagnostic tool.
 --

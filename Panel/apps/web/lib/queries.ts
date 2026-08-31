@@ -186,6 +186,18 @@ export function useKickLivePlayer(licenseId: string) {
   });
 }
 
+export function useSendLivePlayerMessage(licenseId: string) {
+  return useMutation({
+    mutationFn: (input: {
+      serverId: number;
+      playerLicense: string;
+      connectionEpoch: number;
+      resourceBootId: string;
+      message: string;
+    }) => api.sendLivePlayerMessage({ licenseId, ...input }),
+  });
+}
+
 // Wails-staff-only diagnostic toggle (native value watcher) — see api.toggleNativeWatch. No
 // success toast: the UI reacts by visibly starting/stopping the live feed, a toast would be
 // redundant. Errors do need one since the toggle button gives no other feedback on failure.

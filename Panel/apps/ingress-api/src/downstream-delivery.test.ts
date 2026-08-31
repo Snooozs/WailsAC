@@ -69,6 +69,28 @@ describe("downstream delivery protocol", () => {
     expect(decodeDownstreamMessage(JSON.stringify(event))).toBeNull();
   });
 
+  it("accepts a connection-bound live-player message only through strict delivery", () => {
+    const event = {
+      type: "player:message",
+      serverId: 42,
+      playerLicense: "license:player",
+      connectionEpoch: 7,
+      resourceBootId: "b".repeat(64),
+      message: "Hello from the administration team.",
+    };
+
+    expect(decodeDownstreamMessage(wrapped(event))).toEqual({
+      event,
+      forwardMessage: JSON.stringify(event),
+      delivery: {
+        id: DELIVERY_ID,
+        ackChannel: ACK_CHANNEL,
+      },
+      target: TARGET,
+    });
+    expect(decodeDownstreamMessage(JSON.stringify(event))).toBeNull();
+  });
+
   it("keeps configuration updates on the unacknowledged wake-up path", () => {
     expect(decodeDownstreamMessage(JSON.stringify({
       type: "configuration:update",

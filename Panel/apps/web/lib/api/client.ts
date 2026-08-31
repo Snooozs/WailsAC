@@ -280,6 +280,28 @@ export async function kickLivePlayer(input: {
   });
 }
 
+// Sends a private in-game chat message to only the selected live connection. The complete
+// identity prevents a stale Multistream card from messaging a different player after FiveM
+// reuses the same numeric server id.
+export async function sendLivePlayerMessage(input: {
+  licenseId: string;
+  serverId: number;
+  playerLicense: string;
+  connectionEpoch: number;
+  resourceBootId: string;
+  message: string;
+}): Promise<void> {
+  await request(`/licenses/${input.licenseId}/live-players/${input.serverId}/message`, {
+    method: "POST",
+    body: JSON.stringify({
+      playerLicense: input.playerLicense,
+      connectionEpoch: input.connectionEpoch,
+      resourceBootId: input.resourceBootId,
+      message: input.message,
+    }),
+  });
+}
+
 // Wails-staff-only diagnostic toggle (native value watcher, see Wails/CLAUDE.md) — works on ANY
 // license, not just ones the caller owns (backed by apps/server's requireAdmin chain, not the
 // per-license ownership check other /licenses/:id routes use). Live changes arrive over the

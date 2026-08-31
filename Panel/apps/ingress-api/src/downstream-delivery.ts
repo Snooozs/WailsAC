@@ -14,6 +14,7 @@ const ALLOWED_DOWNSTREAM_TYPES = new Set([
   "webrtc:stop_stream",
   "player:ban",
   "player:kick",
+  "player:message",
   "player:watchNatives",
   "console:execute",
 ]);
@@ -28,6 +29,7 @@ const ACKNOWLEDGEABLE_DOWNSTREAM_TYPES = new Set([
   "webrtc:stop_stream",
   "player:ban",
   "player:kick",
+  "player:message",
   "player:watchNatives",
   "console:execute",
 ]);

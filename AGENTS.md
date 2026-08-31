@@ -324,6 +324,13 @@ Output-Capture möglich, dokumentierte Einschränkung). Nutzt denselben generisc
 `license:{id}:downstream`-Push-Kanal, der ursprünglich für Multistream gebaut wurde – unverändert
 wiederverwendet, keine Änderung an `ingress-api`/`ingress.js` nötig.
 
+**Multistream-Live-Aktionen:** Ban, Kick und private Spielernachricht laufen aus der Stream-Karte
+über den bestätigten `license:{id}:downstream`-Pfad. Alle drei binden die vollständige Live-
+Identität `(serverId, playerLicense, connectionEpoch, resourceBootId)` erneut an den aktuellen
+Spieler, bevor `server.lua` handelt; eine alte Browserkarte kann nach Wiederverwendung derselben
+numerischen FiveM-ID kein neues Ziel treffen. `player:message` liefert höchstens 300 Zeichen über
+`chat:addMessage` ausschließlich an die aufgelöste Spieler-ID und verwendet nie `-1`/Broadcast.
+
 **Wails-Konsolenbefehle und Ban-IDs (2026-08-02):** `wails` ohne Argument ist identisch zu
 `wails help` und zeigt Resource-Version sowie `ban`, `unban`, `install` und `uninstall`. Die
 Antworten werden sowohl in die FXServer-Konsole geschrieben als auch über den authentifizierten

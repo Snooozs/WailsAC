@@ -1,6 +1,6 @@
 "use client";
 
-import { DoorOpen, ShieldBan } from "lucide-react";
+import { DoorOpen, MessageSquare, ShieldBan } from "lucide-react";
 import { useState } from "react";
 import { toast } from "sonner";
 
@@ -25,9 +25,14 @@ import {
   DialogTitle,
   DialogTrigger,
 } from "@/components/ui/dialog";
+import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
-import { useBanLivePlayer, useKickLivePlayer } from "@/lib/queries";
+import {
+  useBanLivePlayer,
+  useKickLivePlayer,
+  useSendLivePlayerMessage,
+} from "@/lib/queries";
 
 type StreamPlayerTarget = {
   id: number;
@@ -46,10 +51,14 @@ export function StreamPlayerActions({
 }) {
   const banLivePlayer = useBanLivePlayer(licenseId);
   const kickLivePlayer = useKickLivePlayer(licenseId);
+  const sendLivePlayerMessage = useSendLivePlayerMessage(licenseId);
   const [banOpen, setBanOpen] = useState(false);
   const [kickOpen, setKickOpen] = useState(false);
+  const [messageOpen, setMessageOpen] = useState(false);
   const [reason, setReason] = useState("");
   const [reasonError, setReasonError] = useState<string | null>(null);
+  const [message, setMessage] = useState("");
+  const [messageError, setMessageError] = useState<string | null>(null);
 
   const target = {
     serverId: player.id,
@@ -98,11 +107,41 @@ export function StreamPlayerActions({
     });
   }
 
+  function closeMessageDialog() {
+    setMessageOpen(false);
+    setMessage("");
+    setMessageError(null);
+  }
+
+  function sendMessage() {
+    const normalizedMessage = message.trim();
+    if (!normalizedMessage) {
+      setMessageError("A message is required");
+      return;
+    }
+    if (normalizedMessage.length > 300) {
+      setMessageError("Maximum 300 characters");
+      return;
+    }
+
+    setMessageError(null);
+    sendLivePlayerMessage.mutate(
+      { ...target, message: normalizedMessage },
+      {
+        onSuccess: () => {
+          toast.success(`Message sent to ${player.name}`);
+          closeMessageDialog();
+        },
+        onError: () => toast.error("Message failed"),
+      }
+    );
+  }
+
   return (
     <div
       role="group"
       aria-label={`Moderate ${player.name}`}
-      className="absolute bottom-2 right-2 z-20 flex max-w-[calc(100%_-_1rem)] items-center gap-1 rounded-none border border-white/10 bg-black/55 p-1 shadow-sm backdrop-blur-sm"
+      className="absolute bottom-2 right-3 z-20 flex max-w-[calc(100%_-_1rem)] items-center gap-1 rounded-none border border-white/10 bg-black/55 p-1 shadow-sm backdrop-blur-sm"
     >
       <Dialog
         open={banOpen}
@@ -210,6 +249,74 @@ export function StreamPlayerActions({
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>
+
+      <span aria-hidden="true" className="h-4 w-px bg-white/15" />
+
+      <Dialog
+        open={messageOpen}
+        onOpenChange={(open) => {
+          setMessageOpen(open);
+          if (!open) {
+            setMessage("");
+            setMessageError(null);
+          }
+        }}
+      >
+        <DialogTrigger
+          render={
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon-sm"
+              className="rounded-none text-sky-400 hover:bg-sky-500/15 hover:text-sky-300"
+              aria-label={`Message ${player.name}`}
+              title={`Message ${player.name}`}
+            />
+          }
+        >
+          <MessageSquare className="size-4" />
+        </DialogTrigger>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>Message {player.name}</DialogTitle>
+            <DialogDescription>
+              Send a private in-game chat message to this player only.
+            </DialogDescription>
+          </DialogHeader>
+          <div className="space-y-2">
+            <Label htmlFor={`stream-player-message-${player.id}`}>Message</Label>
+            <Input
+              id={`stream-player-message-${player.id}`}
+              value={message}
+              maxLength={300}
+              autoFocus
+              onChange={(event) => setMessage(event.target.value)}
+              placeholder="Type a message for this player…"
+              className="rounded-none"
+            />
+            {messageError ? <p className="text-xs text-destructive">{messageError}</p> : null}
+          </div>
+          <DialogFooter>
+            <Button
+              type="button"
+              variant="outline"
+              className="rounded-none"
+              disabled={sendLivePlayerMessage.isPending}
+              onClick={closeMessageDialog}
+            >
+              Cancel
+            </Button>
+            <Button
+              type="button"
+              className="rounded-none"
+              disabled={sendLivePlayerMessage.isPending}
+              onClick={sendMessage}
+            >
+              {sendLivePlayerMessage.isPending ? "Sending…" : "Send message"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }

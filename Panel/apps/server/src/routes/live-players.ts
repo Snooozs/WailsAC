@@ -38,6 +38,12 @@ const banLivePlayerSchema = z.object({
 }).strict();
 
 const kickLivePlayerSchema = banLivePlayerSchema.omit({ reason: true });
+const messageLivePlayerSchema = kickLivePlayerSchema.extend({
+  message: z.string().trim().min(1).max(300).refine(
+    (value) => !/[\u0000-\u001F\u007F]/.test(value),
+    { message: "control_characters_not_allowed" },
+  ),
+}).strict();
 const livePlayerStatsQuerySchema = z.object({
   playerLicense: z.string().min(1).max(256),
   connectionEpoch: z.coerce.number().int().min(1).max(Number.MAX_SAFE_INTEGER),
@@ -254,6 +260,50 @@ livePlayersRouter.post("/licenses/:id/live-players/:serverId/kick", async (req, 
     });
   } catch (error) {
     console.error(`Failed to dispatch live kick for ${license.id}/${target.playerId}`, error);
+    return res.status(503).json({ error: "downstream_unavailable" });
+  }
+  res.json({ ok: true });
+});
+
+/** Sends a private in-game chat message to the exact live connection selected in Multistream.
+ * The FXServer delivers it only to this player; it is never published as a server-wide chat
+ * message. */
+livePlayersRouter.post("/licenses/:id/live-players/:serverId/message", async (req, res) => {
+  const license = await getLicenseForPermission(req.params.id, req.user!, "MANAGE_BANS");
+  if (!license) return res.status(404).json({ error: "not_found" });
+
+  const serverId = Number(req.params.serverId);
+  if (!Number.isInteger(serverId) || serverId < 1 || serverId > 65_535) {
+    return res.status(400).json({ error: "invalid_server_id" });
+  }
+
+  const parsed = messageLivePlayerSchema.safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error: "invalid_body" });
+
+  const target = await resolveLivePlayerTarget(license.id, serverId);
+  if (
+    !target
+    || !matchesLivePlayerTarget(target, {
+      playerId: serverId,
+      playerLicense: parsed.data.playerLicense,
+      connectionEpoch: parsed.data.connectionEpoch,
+      resourceBootId: parsed.data.resourceBootId,
+    })
+  ) {
+    return res.status(409).json({ error: "stale_player_target" });
+  }
+
+  try {
+    await publishDownstreamEventRequired(license.id, {
+      type: "player:message",
+      serverId: target.playerId,
+      playerLicense: target.playerLicense,
+      connectionEpoch: target.connectionEpoch,
+      resourceBootId: target.resourceBootId,
+      message: parsed.data.message,
+    });
+  } catch (error) {
+    console.error(`Failed to dispatch live message for ${license.id}/${target.playerId}`, error);
     return res.status(503).json({ error: "downstream_unavailable" });
   }
   res.json({ ok: true });

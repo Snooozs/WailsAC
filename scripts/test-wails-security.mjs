@@ -4017,6 +4017,7 @@ for (const eventName of [
   "wails:push:webrtc:start_stream_request",
   "wails:push:player:ban",
   "wails:push:player:kick",
+  "wails:push:player:message",
   "wails:push:player:watchNatives",
   "wails:push:console:execute",
 ]) {
@@ -4028,6 +4029,12 @@ for (const eventName of [
     `internal handler lacks capability/origin guard: ${eventName}`,
   );
 }
+
+const privateMessageHandlerStart = server.indexOf("AddEventHandler('wails:push:player:message'");
+const privateMessageHandler = server.slice(privateMessageHandlerStart, privateMessageHandlerStart + 1800);
+assert.match(privateMessageHandler, /resolveBoundPlayerTarget\(data, 'serverId'\)/);
+assert.match(privateMessageHandler, /TriggerClientEvent, 'chat:addMessage', serverId/);
+assert.doesNotMatch(privateMessageHandler, /TriggerClientEvent, 'chat:addMessage', -1/);
 
 // Signed update data is revalidated at the Lua write boundary; only the complete current resource
 // set may reach SaveResourceFile. ui.html is part of both local and Panel integrity boundaries.

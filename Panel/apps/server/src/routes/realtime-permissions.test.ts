@@ -224,6 +224,60 @@ describe("live player and stream permissions", () => {
     });
   });
 
+  it("sends a private player message through the exact current connection", async () => {
+    getLicenseForPermissionMock.mockResolvedValue({ id: "license-1" });
+    const baseUrl = await startServer();
+    const response = await fetch(
+      `${baseUrl}/licenses/license-1/live-players/42/message`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          playerLicense: "license:player",
+          connectionEpoch: 7,
+          resourceBootId: RESOURCE_BOOT_ID,
+          message: "Please open a support ticket.",
+        }),
+      }
+    );
+
+    expect(response.status).toBe(200);
+    expect(getLicenseForPermissionMock).toHaveBeenCalledWith(
+      "license-1",
+      expect.objectContaining({ id: "member-1" }),
+      "MANAGE_BANS"
+    );
+    expect(publishDownstreamEventRequiredMock).toHaveBeenCalledWith("license-1", {
+      type: "player:message",
+      serverId: 42,
+      playerLicense: "license:player",
+      connectionEpoch: 7,
+      resourceBootId: RESOURCE_BOOT_ID,
+      message: "Please open a support ticket.",
+    });
+  });
+
+  it("rejects control characters in a private player message", async () => {
+    getLicenseForPermissionMock.mockResolvedValue({ id: "license-1" });
+    const baseUrl = await startServer();
+    const response = await fetch(
+      `${baseUrl}/licenses/license-1/live-players/42/message`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          playerLicense: "license:player",
+          connectionEpoch: 7,
+          resourceBootId: RESOURCE_BOOT_ID,
+          message: "line one\nline two",
+        }),
+      }
+    );
+
+    expect(response.status).toBe(400);
+    expect(publishDownstreamEventRequiredMock).not.toHaveBeenCalled();
+  });
+
   it("returns 503 instead of reporting a kick when no ingress socket accepts it", async () => {
     getLicenseForPermissionMock.mockResolvedValue({ id: "license-1" });
     publishDownstreamEventRequiredMock.mockRejectedValueOnce(

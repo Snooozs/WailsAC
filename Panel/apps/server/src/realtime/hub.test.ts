@@ -71,6 +71,17 @@ describe("required downstream publishing", () => {
     ).rejects.toThrow("no_downstream_subscriber:license-1");
   });
 
+  it("allows private player messages only on the required acknowledgement path", async () => {
+    redisMock.eval.mockResolvedValue([0, ownerValue]);
+    await expect(
+      publishDownstreamEventRequired("license-1", {
+        type: "player:message",
+        serverId: 42,
+        message: "Hello",
+      })
+    ).rejects.toThrow("no_downstream_subscriber:license-1");
+  });
+
   it("resolves only after an exact ingress socket acknowledgement", async () => {
     redisMock.eval.mockImplementation(async (
       _script: string,

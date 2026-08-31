@@ -66,6 +66,7 @@ const REQUIRED_DOWNSTREAM_TYPES = new Set([
   "webrtc:stop_stream",
   "player:ban",
   "player:kick",
+  "player:message",
   "player:watchNatives",
   "console:execute",
 ]);
