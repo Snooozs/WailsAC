@@ -8648,10 +8648,17 @@ for (const [worker, gate] of [
 // of the window. That is a detection failing on a dice roll, which no amount of testing at one
 // fixed interval would surface - hence deriving it here instead of pinning the numbers.
 {
+  // aimBot polls adaptively: the fast bound applies while the player is aiming, which is the only
+  // state either half of this detection can fire in, and so the only state a sample is judged in.
+  // The derivation below therefore uses the FAST upper bound - a slow sample is never evaluated.
   const aimInterval = client.match(
-    /waitForGameplayDetection\('aimBot', Trusted\.math\.random\((\d+), (\d+)\)\)/,
+    /aimIntervalFast and Trusted\.math\.random\((\d+), (\d+)\) or Trusted\.math\.random\((\d+), (\d+)\)/,
   );
   assert.ok(aimInterval, "aimBot's sampling interval must stay readable for this derivation");
+  assert.ok(
+    Number(aimInterval[3]) > Number(aimInterval[2]),
+    "aimBot's slow bound must actually be slower than its fast one",
+  );
   const samplesPerStrike = client.match(/state\.aimInternalStrikes >= (\d+) then/);
   assert.ok(samplesPerStrike, "aimbot-steady-fov's per-strike sample count must stay readable");
   const ledger = client.match(
@@ -8678,6 +8685,155 @@ for (const [worker, gate] of [
     `aimbot-steady-fov's ${windowMs}ms window is far wider than the ${worstCaseMs}ms it needs, `
       + "which stops it being a confirmation window at all",
   );
+  // The fast bound above is the only interval that matters, and that is true only while the three
+  // guards below hold. Without them the slow phase is a detection hole rather than a saved fence
+  // crossing:
+  //   1. A slow sample is never judged. `delta > 12.0` is the camera movement BETWEEN two samples,
+  //      so across half a second it describes an ordinary fast turn rather than a snap.
+  //   2. Judging resumes only after a full suppression window of uninterrupted fast sampling. The
+  //      suppression evidence (recoil task 299, a collision normal, a weapon change) is recorded by
+  //      this worker itself, so a transient that fell inside the slow phase was never seen and
+  //      could not suppress the aim that follows it.
+  //   3. Both accumulators are cleared across the gap, so a streak measured before it cannot be
+  //      completed after it.
+  assert.match(
+    client,
+    /local aimMayJudge = aimIntervalFast and aimFastSince ~= 0\s*\n\s*and \(now - aimFastSince\) % 4294967296 >= \d+/,
+    "aimBot must gate judgement on a fast sample that has already run for a settling window",
+  );
+  const aimWarmupMs = Number(
+    client.match(/and \(now - aimFastSince\) % 4294967296 >= (\d+)/)[1],
+  );
+  const aimSuppressionWindows = [
+    ...client.matchAll(/\(now - state\.aimLast\w+\) % 4294967296 <= (\d+)/g),
+  ].map((m) => Number(m[1]));
+  assert.ok(aimSuppressionWindows.length >= 3, "aimBot's suppression windows must stay readable");
+  assert.ok(
+    aimWarmupMs >= Math.max(...aimSuppressionWindows),
+    "aimBot's " + aimWarmupMs + "ms warm-up is shorter than its widest "
+      + Math.max(...aimSuppressionWindows) + "ms suppression window, so a transient missed while "
+      + "polling slowly could still produce a finding it should have suppressed",
+  );
+  assert.match(
+    client,
+    /elseif not aimMayJudge then\s*\n(?:\s*--[^\n]*\n)*\s*state\.aimSnap = 0/,
+    "aimBot must drop the snap streak across a cadence gap it never measured over",
+  );
+  assert.match(
+    client,
+    /if not aimMayJudge then\s*\n\s*state\.aimSteadyFrames = 0\s*\n\s*state\.aimLastFov = 0\s*\n\s*return/,
+    "aimBot must clear the steady-FOV accumulators across a cadence gap and skip that path",
+  );
+  // The suppression timestamps themselves must keep updating on every cycle, fast or slow - that
+  // is what lets a resuming fast phase trust evidence gathered during the slow one.
+  assert.ok(
+    client.indexOf("state.aimLastWeapon = weapon")
+      < client.search(/if not aimMayJudge then\s*\n\s*state\.aimSteadyFrames = 0/),
+    "aimBot's suppression timestamps must be refreshed before the not-judging early return",
+  );
+
+// The regex pins above describe the adaptive cadence; this runs it. The state machine is lifted
+// verbatim out of the worker and driven through the transitions that decide whether the slow phase
+// is a saved fence crossing or a detection hole: aiming starts, aiming stops, aiming resumes, and
+// a suppression transient that lands inside the slow phase.
+//
+// What has to hold is one property: between the instant aiming begins and the first sample that is
+// judged, at least one full suppression window of fast samples must have elapsed. Everything the
+// detection suppresses on - recoil, a collision, a weapon change - is recorded by this worker, so
+// that window is exactly how long it takes for its evidence to be trustworthy again.
+const aimCadenceMachine = blockBetween(
+  client,
+  "local aimingNow = freeAiming == true",
+  "if freeAiming and rotation",
+);
+const aimCadenceVm = lauxlib.luaL_newstate();
+lualib.luaL_openlibs(aimCadenceVm);
+const aimCadenceVector = `
+  local FAST_MAX, SLOW_MIN = ${Number(/random\((\d+), (\d+)\) or/.exec(client)[2])}, 400
+  local aimPollFast, aimFastSince = true, 0
+
+  -- One worker cycle, driven with the cadence the machine itself selected on the previous one.
+  local function step(now, freeAiming, camActive)
+    local aimIntervalFast = aimPollFast
+    local native = function(name) if name == 'IsAimCamActive' then return camActive end end
+${aimCadenceMachine.split("\n").map((l) => `    ${l.replace(/^\s{20}/, "")}`).join("\n")}
+    return aimMayJudge, aimIntervalFast
+  end
+
+  -- Not aiming: never judged, and the cadence drops to slow immediately.
+  local now = 0
+  for _ = 1, 20 do
+    now = now + FAST_MAX
+    local judged = step(now, false, false)
+    assert(judged == false, 'a sample taken while not aiming must never be judged')
+  end
+  assert(aimPollFast == false, 'the cadence must be slow while nobody is aiming')
+
+  -- Aiming begins. The first sample after it still followed a SLOW wait, so it cannot be judged -
+  -- its camera delta spans that whole slow interval and would read as a snap.
+  now = now + SLOW_MIN
+  local judged, wasFast = step(now, true, false)
+  assert(wasFast == false and judged == false, 'the transition sample must not be judged')
+
+  -- From here on the wait is fast. Count how long until judging is allowed.
+  local startedAimingAt = now
+  local firstJudgedAt = nil
+  for _ = 1, 60 do
+    now = now + FAST_MAX
+    local ok = step(now, true, false)
+    if ok and not firstJudgedAt then firstJudgedAt = now end
+  end
+  assert(firstJudgedAt, 'judging must resume while the player keeps aiming')
+
+  -- The property. WIDEST_SUPPRESSION is the longest window this detection suppresses over, so a
+  -- transient that landed in the slow phase can no longer be relevant by the time judging resumes.
+  local WIDEST_SUPPRESSION = ${Math.max(
+    ...[...client.matchAll(/\(now - state\.aimLast\w+\) % 4294967296 <= (\d+)/g)].map((m) => Number(m[1])),
+  )}
+  assert(
+    firstJudgedAt - startedAimingAt >= WIDEST_SUPPRESSION,
+    'judging resumed only ' .. (firstJudgedAt - startedAimingAt)
+      .. 'ms after aiming began, inside the ' .. WIDEST_SUPPRESSION .. 'ms suppression window'
+  )
+
+  -- Aiming stops for a single sample and resumes: the warm-up must be paid again, not skipped
+  -- because the fast cadence had been running moments earlier.
+  now = now + FAST_MAX
+  step(now, false, false)
+  now = now + SLOW_MIN
+  step(now, true, false)
+  local resumedAt, secondJudgedAt = now, nil
+  for _ = 1, 60 do
+    now = now + FAST_MAX
+    local ok = step(now, true, false)
+    if ok and not secondJudgedAt then secondJudgedAt = now end
+  end
+  assert(secondJudgedAt, 'judging must resume after a break in aiming')
+  assert(
+    secondJudgedAt - resumedAt >= WIDEST_SUPPRESSION,
+    'a resumed aim skipped its warm-up'
+  )
+
+  -- Aim-camera-only counts as aiming: the steady-FOV half of this detection runs on IsAimCamActive,
+  -- so treating it as idle would leave that half polling at the slow rate while it can fire.
+  now = now + FAST_MAX * 40
+  step(now, false, false)
+  assert(aimPollFast == false)
+  now = now + SLOW_MIN
+  step(now, false, true)
+  assert(aimPollFast == true, 'the aim camera alone must raise the cadence')
+`;
+const aimCadenceStatus = lauxlib.luaL_dostring(aimCadenceVm, to_luastring(aimCadenceVector));
+const aimCadenceError = aimCadenceStatus === lua.LUA_OK
+  ? ""
+  : to_jsstring(lua.lua_tostring(aimCadenceVm, -1));
+lua.lua_close(aimCadenceVm);
+assert.equal(
+  aimCadenceStatus,
+  lua.LUA_OK,
+  `aimBot adaptive cadence regression failed: ${aimCadenceError}`,
+);
+console.log("aimBot adaptive cadence (real Lua VM): PASS");
   // The derivation above is only valid while the ledger window is anchored at the first strike.
   assert.match(
     client,
@@ -8726,7 +8882,11 @@ assert.match(
   /waitForGameplayDetection\('executorDetection', Trusted\.math\.random\(75, 135\)\)[\s\S]*local executorChecksActive = anyLegacyExecutorCheckEnabled\(\)[\s\S]*commitGameplayDetection\('executorDetection', cycleOk, cycleError\)[\s\S]*if not executorChecksActive then Trusted\.Citizen\.Wait\(9900\) end/,
   "executor detections must cross a trusted cycle boundary before policy decisions",
 );
-assert.match(client, /waitForGameplayDetection\('aimBot', Trusted\.math\.random\(75, 135\)\)/);
+assert.match(
+  client,
+  /waitForGameplayDetection\(\s*\n\s*'aimBot',\s*\n\s*aimIntervalFast and Trusted\.math\.random/,
+  "aimBot must still cross the trusted cycle boundary on every sample, at either cadence",
+);
 assert.match(client, /local nextLiveStateCounter = liveStateCounter \+ 1/);
 assert.match(client, /luaCounter = Trusted\.tostring\(nextLiveStateCounter\)/);
 assert.match(client, /local getFrameTime = protectedDynamicFunctions\.GetFrameTime/);

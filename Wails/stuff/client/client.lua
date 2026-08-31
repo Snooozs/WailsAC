@@ -15027,9 +15027,30 @@ end)
         end
     end, 'legacyMain')
 
+    -- Adaptive poll rate. Both halves of this detection require the player to be aiming - the snap
+    -- path needs IsPlayerFreeAiming, the steady-FOV path needs IsAimCamActive plus config flag 78 -
+    -- so a sample taken while nobody is aiming can never detect anything, and at 75-135ms this
+    -- worker was the joint-largest cost in the client purely through fence crossings.
+    --
+    -- While aiming the cadence is untouched, so nothing about the detection changes where it can
+    -- actually fire. While not aiming it polls slowly and only refreshes baselines.
+    --
+    -- Two guards make that safe rather than merely cheaper. A slow sample must never be evaluated:
+    -- `delta > 12.0` is the camera movement BETWEEN samples, so over half a second it is an ordinary
+    -- fast turn rather than a snap. And the suppression evidence this detection relies on -
+    -- recoil task 299, a collision normal, a weapon change - is itself only recorded when the worker
+    -- runs, so a transient missed during the slow phase would otherwise leave the following aim
+    -- unsuppressed. Evaluation therefore resumes only after a full suppression window (1000ms, the
+    -- longest of those guards) of uninterrupted fast sampling.
+    local aimPollFast = true
+    local aimFastSince = 0
     threadRuntime.create(function()
         while true do
-            waitForGameplayDetection('aimBot', Trusted.math.random(75, 135))
+            local aimIntervalFast = aimPollFast
+            waitForGameplayDetection(
+                'aimBot',
+                aimIntervalFast and Trusted.math.random(75, 135) or Trusted.math.random(400, 600)
+            )
             local cycleOk, cycleError = true, nil
             local aimBotActive = isDetectionEnabled('AimBot')
             if aimBotActive then
@@ -15042,7 +15063,25 @@ end)
                     local weapon = native('GetSelectedPedWeapon', -1569615261, ped)
                     local rotation = native('GetGameplayCamRot', nil, 2)
                     local freeAiming = native('IsPlayerFreeAiming', false, playerId)
-                    if freeAiming and rotation and state.lastCamRot then
+                    -- Cadence decision for the NEXT cycle, plus whether this sample may be judged.
+                    -- Both detection paths need one of these two, so neither being true means this
+                    -- sample could not have produced a finding anyway.
+                    local aimingNow = freeAiming == true or native('IsAimCamActive', false) == true
+                    if not aimingNow then
+                        aimPollFast = false
+                        aimFastSince = 0
+                    else
+                        if not aimPollFast or aimFastSince == 0 then aimFastSince = now end
+                        aimPollFast = true
+                    end
+                    -- Judged only on a sample that followed a fast wait, and only once the fast
+                    -- phase has lasted a full suppression window. Both conditions are required: the
+                    -- first because the snap threshold is a per-sample delta, the second because a
+                    -- recoil, collision or weapon change during the slow phase was never recorded
+                    -- and so could not suppress the aim that follows it.
+                    local aimMayJudge = aimIntervalFast and aimFastSince ~= 0
+                        and (now - aimFastSince) % 4294967296 >= 1000
+                    if freeAiming and rotation and state.lastCamRot and aimMayJudge then
                         local yawDelta = Trusted.math.abs((rotation.z - state.lastCamRot.z + 180.0) % 360.0 - 180.0)
                         local pitchDelta = Trusted.math.abs((rotation.x - state.lastCamRot.x + 180.0) % 360.0 - 180.0)
                         local delta = yawDelta + pitchDelta
@@ -15065,6 +15104,10 @@ end)
                     elseif not freeAiming then
                         state.aimSnap = 0
                         state.lastCamRot = nil
+                    elseif not aimMayJudge then
+                        -- Aiming, but this sample is not comparable. Drop the streak rather than
+                        -- carry it across a gap it was never measured over.
+                        state.aimSnap = 0
                     end
                     if rotation then state.lastCamRot = rotation end
 
@@ -15073,6 +15116,16 @@ end)
                     if collisionNormal and #collisionNormal > 0 then state.aimLastCollision = now end
                     if state.aimLastWeapon ~= weapon then state.aimLastWeaponChanged = now end
                     state.aimLastWeapon = weapon
+
+                    -- The suppression timestamps above are refreshed on every cycle, fast or slow,
+                    -- so they stay usable. The steady-FOV path below is not evaluated on a sample
+                    -- that may not be judged, and its accumulators are cleared so a streak measured
+                    -- before the gap cannot be completed after it.
+                    if not aimMayJudge then
+                        state.aimSteadyFrames = 0
+                        state.aimLastFov = 0
+                        return
+                    end
 
                     if not native('IsAimCamActive', false)
                         or not native('GetPedConfigFlag', false, ped, 78, true)
