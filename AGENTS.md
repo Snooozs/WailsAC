@@ -1167,6 +1167,57 @@ Resource, die gar nicht mehr lädt, bzw. eine Detection, die lautlos nie wieder 
    und darf nur über die Identitätsprüfung der Primitive verziehen werden, nie über ein pauschales
    `if LPH_OBFUSCATED then return true end` (das würde den Check für 100% des Produktionstraffics
    stilllegen).
+
+   **Obfuskierte Performance ist ein eigenes Problem (Stand 2026-08-31).** Der Owner hat gemeldet,
+   dass derselbe Client unobfuskiert gut läuft und obfuskiert nicht akzeptabel ist. Daraus folgt
+   die Reihenfolge, in der optimiert wird: nicht Algorithmen, sondern **wie viele virtualisierte
+   Operationen überhaupt ausgeführt werden** und welche davon die volle Behandlung brauchen.
+   Vier Hebel, in absteigender Wirkung:
+
+   1. **Lua-Schleifen über Strings durch einen C-Aufruf ersetzen.** Das ist der größte Einzelhebel,
+      weil unter Luraph der Schleifenkörper virtualisiert ist, die C-Funktion aber nicht. Konkreter
+      Fund: `hexToBytes` dekodierte den 320-Schlüssel-Batch (10240 Byte) Byte für Byte mit
+      `string.sub`+`tonumber`+`string.char`+Table-Append — ~150k virtualisierte Operationen **in
+      einem Frame**, bei `wails:init` und danach alle ~10 Minuten, serverseitig zusätzlich **pro
+      Spieler**. Jetzt `string.gsub` mit einer 1024-Einträge-Paartabelle als Ersetzung: ein C-Aufruf
+      pro Schlüssel, gar keine Lua-Schleife mehr (4,7× in fengari, unter Luraph mehr).
+      Die Validierung ist **äquivalent, nicht ähnlich**: `gsub`-Treffer sind überlappungsfrei und
+      von links, also können exakt `#hex/2` Zwei-Zeichen-Treffer den String nur lückenlos kacheln —
+      das sind genau die ausgerichteten Paare der alten Schleife. Deshalb prüft der Code die
+      Trefferzahl, und `test-heartbeat-crypto.mjs` fährt **beide ausgelieferten Kopien** gegen die
+      ersetzte Implementierung über 532 Eingaben. Ohne die Zählprüfung akzeptiert der Dekoder `"zz"`.
+   2. **`LPH_JIT_MAX` auf hochfrequente geteilte Infrastruktur.** Neu dazugekommen:
+      `privatePinnedNative` (114 direkte Aufrufstellen plus jeder `native()`-Aufruf) und `native`
+      (337 Aufrufstellen). Beide entscheiden nichts, sie lösen einen Namen auf und `pcall`en ihn.
+      **Ausdrücklich nicht `LPH_NO_VIRTUALIZE`:** ein devirtualisierter Native-Dispatcher ist das
+      Wertvollste im Chunk zum Auffinden und Stubben, ein Patch dort legt alle Detections auf
+      einmal still.
+   3. **Temporäre Instrumentierung darf nicht mitlaufen.** Die 51 Profiler-Scopes hängen jetzt an
+      `Trusted.PROFILER_SCOPES` (ausgeliefert `false`). Vorher kostete jeder Scope einen Aufruf in
+      `resolveProfilerScopeNatives`, einen `Trusted`-Index, einen `pcall` in die Native, ein
+      `coroutine.running()` und einen Weak-Table-Zugriff — rund 200×/s, dauerhaft, um nichts
+      aufzuzeichnen. Für einen Messbuild die Flagge auf `true` setzen, obfuskieren, profilen,
+      zurücksetzen. Beides ist gepinnt (Flagge muss `false` ausliefern, kein Scope-Aufruf darf
+      außerhalb des Gates stehen).
+   4. **Offen und noch nicht gemessen: `LPH_JIT_MAX` auf Detection-Bodies.** Der Satz „Bodies
+      bleiben voll virtualisiert und ohne JIT" wurde für `executorDetection` und `aimBot` in der
+      Hälfte aufgeweicht, die seine eigene Begründung trägt — der genannte Grund ist, dass ein Body
+      das ist, was ein Angreifer am ehesten *lesen* will, und JIT devirtualisiert nicht. Bewusst
+      nur diese zwei, weil **das Verhältnis JIT_MAX zu voller Virtualisierung in diesem Repo nie
+      gemessen wurde** (gemessen ist nur NO_VIRTUALIZE gegen JIT_MAX mit 13–15×). Zahlt es sich im
+      obfuskierten Profil nicht aus, ist der Commit einzeln revertierbar.
+
+   **Konstruktoren für Autoritäts-Capsules bleiben per Call.** `readProgress`' Kommentar dagegen
+   („a persistent shared constructor would itself be a one-cell authority") hat recht und gilt
+   genauso für `materializeCycle`: ein Per-Call-Local ist ein Stack-Slot und braucht zum Vergiften
+   einen Hook, der bei **jedem** Übergang im nicht-yieldenden Body aktiv ist; ein geteiltes Upvalue
+   braucht einen Schreibzugriff und hält dann dauerhaft. `debug.setupvalue` und
+   `debug.setlocal`/`sethook` stehen zwar beide auf `PROTECTED_DEBUG_FUNCTIONS`, aber gegen ein
+   vorab gesichertes echtes Primitiv sind die zwei Formen nicht gleichwertig. Der Hoist brachte
+   gemessen **1,01×** (`npm run bench:shapes`) — es gab also nichts abzuwägen. Der Fünf-Wege-Vote
+   bleibt gehoben: er ist ein reiner Vergleich über Werte, die der Aufrufer schon hält, kein
+   Konstruktor für etwas, dem der Fence vertraut.
+
 4. **fengari ist nicht bitgenau Lua 5.4.** Als Test-Orakel meldet es für nativ implementierte
    Funktionen `debug.getinfo(fn,'S').what == 'J'` statt `'C'`. Runtime-Tests deshalb gegen
    `~= 'Lua'` schreiben, nicht gegen exakt `== 'C'`.
