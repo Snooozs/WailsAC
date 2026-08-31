@@ -1,4 +1,5 @@
 import { ArrowRight, Ban, BookOpen, EyeOff, Zap } from "lucide-react";
+import Image from "next/image";
 import Link from "next/link";
 
 import { PublicNav } from "@/components/public-nav";
@@ -16,6 +17,13 @@ const FEATURES = [
     title: "Centralized ban management",
     description: "All bans, evidence, and player identifiers in one place — across any number of servers.",
   },
+];
+
+const MULTISTREAM_FEATURES = [
+  "Watch up to 16 player streams at the same time",
+  "See live FPS and ping for every player",
+  "Review playtime, Wails ban history, and player status",
+  "Ban or kick directly from the active stream",
 ];
 
 export default function LandingPage() {
@@ -49,8 +57,71 @@ export default function LandingPage() {
       </section>
 
       <section className="mx-auto max-w-6xl px-4 pb-24 md:px-6">
-        <div className="grid gap-4 sm:grid-cols-2">
-          {FEATURES.map((feature) => (
+        <div className="grid gap-4">
+          {FEATURES.slice(0, 1).map((feature) => (
+            <Card key={feature.title}>
+              <CardHeader>
+                <feature.icon className="size-6 text-primary" />
+                <CardTitle className="text-base">{feature.title}</CardTitle>
+              </CardHeader>
+              <CardContent>
+                <p className="text-sm text-muted-foreground">{feature.description}</p>
+              </CardContent>
+            </Card>
+          ))}
+
+          <div className="overflow-hidden border border-zinc-800 bg-zinc-950 text-white">
+            <div className="grid lg:grid-cols-[minmax(0,1.45fr)_minmax(320px,0.75fr)]">
+              <div className="relative min-h-64 overflow-hidden border-b border-zinc-800 bg-black lg:min-h-[430px] lg:border-b-0 lg:border-r">
+                <Image
+                  src="/showcase/multistream-live.png"
+                  alt="Wails Multistream showing a live FiveM player feed with FPS, ping, player information, and moderation controls"
+                  width={1317}
+                  height={711}
+                  loading="eager"
+                  sizes="(min-width: 1024px) 720px, 100vw"
+                  className="h-full w-full object-cover object-left"
+                />
+              </div>
+
+              <div className="flex flex-col justify-center p-6 sm:p-8 lg:p-10">
+                <p className="text-[10px] font-bold uppercase tracking-[0.16em] text-primary">
+                  Live multistream
+                </p>
+                <h2 className="mt-3 text-2xl font-black tracking-tight sm:text-3xl">
+                  See the full picture while it unfolds.
+                </h2>
+                <p className="mt-4 text-sm leading-6 text-zinc-400">
+                  Keep live player feeds, essential connection data, and moderation actions together in one responsive view.
+                </p>
+
+                <ul className="mt-6 space-y-3">
+                  {MULTISTREAM_FEATURES.map((feature) => (
+                    <li key={feature} className="flex items-start gap-3 text-sm text-zinc-300">
+                      <span className="mt-1.5 size-1.5 shrink-0 bg-primary" aria-hidden="true" />
+                      <span>{feature}</span>
+                    </li>
+                  ))}
+                </ul>
+
+                <div className="mt-8 flex flex-wrap gap-3">
+                  <Button className="rounded-none" nativeButton={false} render={<Link href="/register" />}>
+                    Get started <ArrowRight className="size-4" />
+                  </Button>
+                  <Button
+                    variant="outline"
+                    className="rounded-none border-zinc-700 bg-transparent text-white"
+                    nativeButton={false}
+                    render={<Link href="/shop" />}
+                  >
+                    View pricing
+                  </Button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          {FEATURES.slice(1).map((feature) => (
             <Card key={feature.title}>
               <CardHeader>
                 <feature.icon className="size-6 text-primary" />
