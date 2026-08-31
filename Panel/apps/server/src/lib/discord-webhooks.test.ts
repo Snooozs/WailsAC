@@ -173,6 +173,74 @@ describe("Discord webhook delivery", () => {
     expect(fetchMock.mock.calls.map(([url]) => String(url))).toEqual([`${antiCrackUrl}?wait=true`]);
   });
 
+  it("suppresses one transient ban-list startup sample but reports a repeated failure", async () => {
+    const fetchMock = successfulFetch();
+    vi.stubGlobal("fetch", fetchMock);
+    process.env.DISCORD_WEBHOOK_SERVER = globalBanUrl;
+    dbMock.license.findUnique.mockResolvedValue({
+      id: "license-ban-list-health-test",
+      serverName: "Wails Test",
+      serverIp: "203.0.113.10",
+      settings: { EnableDiscordLogs: false },
+    });
+
+    const failedReport = {
+      type: "server:health",
+      data: {
+        version: "0.2.29",
+        checks: { configLoaded: true, banListReady: false },
+        reportedAt: "2026-08-31T13:05:00.000Z",
+      },
+    };
+
+    await observeLicenseDiscordEvent("license-ban-list-health-test", failedReport);
+    await flushDiscordWebhookQueue();
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    // A healthy sample proves the first failure was only the boot race and resets confirmation.
+    await observeLicenseDiscordEvent("license-ban-list-health-test", {
+      ...failedReport,
+      data: {
+        ...failedReport.data,
+        checks: { configLoaded: true, banListReady: true },
+      },
+    });
+    await observeLicenseDiscordEvent("license-ban-list-health-test", failedReport);
+    await flushDiscordWebhookQueue();
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    await observeLicenseDiscordEvent("license-ban-list-health-test", failedReport);
+    await flushDiscordWebhookQueue();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const payload = JSON.parse(String(fetchMock.mock.calls[0]![1].body));
+    expect(payload.embeds[0].title).toBe("Server health check failed");
+    expect(JSON.stringify(payload.embeds[0].fields)).toContain("banListReady");
+  });
+
+  it("reports non-ban-list health failures immediately", async () => {
+    const fetchMock = successfulFetch();
+    vi.stubGlobal("fetch", fetchMock);
+    process.env.DISCORD_WEBHOOK_SERVER = globalBanUrl;
+    dbMock.license.findUnique.mockResolvedValue({
+      id: "license-immediate-health-test",
+      serverName: "Wails Test",
+      serverIp: "203.0.113.10",
+      settings: { EnableDiscordLogs: false },
+    });
+
+    await observeLicenseDiscordEvent("license-immediate-health-test", {
+      type: "server:health",
+      data: {
+        version: "0.2.29",
+        checks: { configLoaded: false, banListReady: true },
+        reportedAt: "2026-08-31T13:05:00.000Z",
+      },
+    });
+    await flushDiscordWebhookQueue();
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
   it("fans a ban out to global, public, and configured per-license webhooks with all identifiers", async () => {
     const fetchMock = successfulFetch();
     vi.stubGlobal("fetch", fetchMock);
