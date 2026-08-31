@@ -71,8 +71,11 @@ assert.match(client, /sourcePlayer ~= native\('PlayerId', -2\)/);
 assert.doesNotMatch(server, /AddStateBagChangeHandler/);
 assert.doesNotMatch(server, /GlobalState\s*\[/);
 
+// Wails.Bypass is deliberately absent from this list now. The resource no longer honours any
+// ACE object of its own choosing for the gameplay exemption - membership comes from the
+// authenticated policy snapshot - so warning an operator about a grant that does nothing would
+// point them at the wrong lever. The integration ACEs below are unchanged and still audited.
 for (const aceObject of [
-  "Wails.Bypass",
   "wails.integration.grace",
   "wails.integration.ban",
   "wails.integration.log",
@@ -80,7 +83,108 @@ for (const aceObject of [
   assert.ok(server.includes(`'${aceObject}'`), `missing ACE audit for ${aceObject}`);
 }
 assert.match(server, /builtin\.everyone has broad ACE/);
-assert.match(server, /group\.admin has Wails\.Bypass/);
+
+
+// ---------------------------------------------------------------------------
+// The panel-managed gameplay exemption, running the production helper.
+//
+// It replaced an FXServer ACE that could not be relied on: on a real server IsPrincipalAceAllowed
+// answered no at runtime for resource.Wails/command, a grant this resource verifies at boot and
+// refuses to start without. So the properties that matter are not "does the native work" any more,
+// they are about scope - an exemption that is wider than the operator configured is the failure
+// mode worth testing for.
+// ---------------------------------------------------------------------------
+const bypassSource = server.slice(
+  server.indexOf("function WailsSessionSecurityPrivate.hasGameplayBypass(src, detectionType)"),
+  server.indexOf("function WailsSessionSecurityPrivate.resolveBoundPlayerTarget"),
+);
+assert.ok(bypassSource.length > 0, "missing gameplay bypass helper");
+const bypassVm = lauxlib.luaL_newstate();
+lualib.luaL_openlibs(bypassVm);
+const bypassVector = `
+  local identifiersBySrc = {
+    [1] = { 'license:AAA', 'discord:111' },
+    [2] = { 'license:bbb' },
+    [3] = { 'license:ccc' },
+  }
+  local aceGrants = { ['3|staff.ace'] = true }
+  local function GetPlayerName(src) return identifiersBySrc[src] and ('player' .. src) or nil end
+  local function GetPlayerIdentifiers(src) return identifiersBySrc[src] or {} end
+  local function trustedPcall(...) return pcall(...) end
+  local Wails = { RuntimeSettings = {} }
+  local WailsSessionSecurityPrivate = {
+    isPlayerAceAllowed = function(src, object) return aceGrants[tostring(src) .. '|' .. object] == true end,
+  }
+${bypassSource}
+
+  local has = WailsSessionSecurityPrivate.hasGameplayBypass
+
+  -- No groups at all: nobody is exempt. The empty default must never be permissive.
+  assert(has(1, 'NoClip') == false, 'an empty policy must exempt nobody')
+  assert(has(1) == false)
+
+  Wails.RuntimeSettings.BypassGroups = {
+    {
+      name = 'Staff', enabled = true, allDetections = false,
+      identifiers = { 'license:aaa' }, aceObjects = {}, detections = { 'NoClip' },
+    },
+  }
+  -- Identifier matching is case-insensitive: FiveM's casing is not something an operator pasting
+  -- a license into a form should have to get right.
+  assert(has(1, 'NoClip') == true, 'a listed identifier must be exempt from its listed detection')
+  -- ...and scoped. This is the whole point of per-detection groups: a NoClip exemption must not
+  -- silence an aimbot report for the same person.
+  assert(has(1, 'AimBot') == false, 'a scoped group must not exempt an unlisted detection')
+  assert(has(2, 'NoClip') == false, 'an unlisted player must not be exempt')
+  -- The scopeless question used by the connection policy and the moderation notifier.
+  assert(has(1) == true and has(2) == false)
+
+  -- Disabled keeps the membership and exempts nobody, so a group can be parked while testing.
+  Wails.RuntimeSettings.BypassGroups[1].enabled = false
+  assert(has(1, 'NoClip') == false, 'a disabled group must exempt nobody')
+  Wails.RuntimeSettings.BypassGroups[1].enabled = true
+
+  -- allDetections is the blunt instrument and must cover a detection no list mentions.
+  Wails.RuntimeSettings.BypassGroups[1].allDetections = true
+  assert(has(1, 'AimBot') == true, 'allDetections must cover an unlisted detection')
+  Wails.RuntimeSettings.BypassGroups[1].allDetections = false
+
+  -- A group with no scope at all exempts nothing, including the scopeless question. Otherwise a
+  -- half-filled form in the panel would silently exempt someone from everything.
+  Wails.RuntimeSettings.BypassGroups = {
+    { name = 'Empty', enabled = true, allDetections = false,
+      identifiers = { 'license:aaa' }, aceObjects = {}, detections = {} },
+  }
+  assert(has(1, 'NoClip') == false and has(1) == false, 'a scopeless group must exempt nothing')
+
+  -- The optional ACE objects still work for servers where that mechanism is healthy, and only for
+  -- the player the grant actually names.
+  Wails.RuntimeSettings.BypassGroups = {
+    { name = 'AceBacked', enabled = true, allDetections = true,
+      identifiers = {}, aceObjects = { 'staff.ace' }, detections = {} },
+  }
+  assert(has(3, 'NoClip') == true, 'a granted ace object must still work')
+  assert(has(2, 'NoClip') == false, 'an ace object must not exempt everyone')
+
+  -- A malformed group must not take the rest of the list down with it.
+  Wails.RuntimeSettings.BypassGroups = {
+    'not a table',
+    { name = 'Good', enabled = true, allDetections = true,
+      identifiers = { 'license:bbb' }, aceObjects = {}, detections = {} },
+  }
+  assert(has(2, 'NoClip') == true, 'one malformed group must not disable the others')
+
+  return true
+`;
+assert.equal(
+  lauxlib.luaL_loadstring(bypassVm, to_luastring(bypassVector)),
+  lua.LUA_OK,
+  "panel bypass vector must compile",
+);
+assert.equal(lua.lua_pcall(bypassVm, 0, 1, 0), lua.LUA_OK, "panel bypass vector must run");
+assert.equal(lua.lua_toboolean(bypassVm, -1), true);
+lua.lua_close(bypassVm);
+console.log("panel-managed bypass groups (real Lua VM): PASS");
 
 const moderationNotifySource = server.slice(
   server.indexOf("function WailsSessionSecurityPrivate.notifyGameplayBypassHolders"),

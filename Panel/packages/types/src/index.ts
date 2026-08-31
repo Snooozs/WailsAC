@@ -655,12 +655,61 @@ export const DEFAULT_LICENSE_CONFIGURATION: Readonly<LicenseConfiguration> = Obj
 /** Non-detection server settings edited from the Configuration tab. These are deliberately
  * separate from LicenseConfiguration: the FiveM client accepts boolean detection toggles only,
  * while webhook URLs, limits, prefixes and lists must never enter that init payload. */
-export type LicenseSettingValue = boolean | number | string | string[] | LegacyDetectionPolicy | null;
+// BypassGroup[] joins this union because the stored settings blob carries the panel-managed
+// exemption groups alongside the flat settings. It is the one structured value here; everything
+// else stayed primitive on purpose, and this is the exception rather than an invitation.
+export type LicenseSettingValue =
+  | boolean | number | string | string[] | LegacyDetectionPolicy | BypassGroup[] | null;
 export type LicenseSettings = Record<string, LicenseSettingValue>;
 
 /** Validated, non-secret settings that the FXServer resource is allowed to receive. Webhook URLs
  * and Panel-only delivery flags deliberately stay out of this contract. Detection toggles remain
  * in `LicenseConfiguration`; this object only carries infrastructure and connection policy. */
+/**
+ * One panel-managed bypass group.
+ *
+ * This exists because the FXServer ACE it replaces could not be relied on. On the reporting
+ * server, IsPrincipalAceAllowed answered `no` at runtime for `resource.Wails`/`command` - a grant
+ * the resource itself had verified at boot, and without which it refuses to start at all. A grant
+ * that is true at boot and false ten minutes later cannot carry an enforcement exemption, and no
+ * amount of correctness inside Wails changes that.
+ *
+ * Membership is by exact identifier as FiveM reports it (`license:abc`, `discord:123`). An
+ * optional list of ACE objects is still honoured for servers where that mechanism does work, but
+ * nothing depends on it any more: leave it empty and the group is entirely panel-managed.
+ *
+ * Exemption is per detection on purpose. `allDetections` is the blunt instrument; a list lets an
+ * admin exempt exactly NoClip for a session of map work without also turning off, say, aimbot
+ * detection for the same person. Self-protection is never exemptible either way - tamper,
+ * heartbeat, transport, policy integrity and anti-crack have no switch here and never will.
+ */
+export type BypassGroup = {
+  /** Panel-only label. Never transported anywhere it could be mistaken for an identity. */
+  name: string;
+  /** Off keeps the group and its membership but exempts nobody - the reversible way to test. */
+  enabled: boolean;
+  /** Exact identifier strings, e.g. `license:abc123`. Matched case-insensitively. */
+  identifiers: string[];
+  /** Optional FXServer ACE objects; a player passing IsPlayerAceAllowed for one is a member. */
+  aceObjects: string[];
+  /** Detection types this group is exempt from when `allDetections` is false. */
+  detections: string[];
+  /** Exempt from every gameplay detection. Self-protection paths are unaffected. */
+  allDetections: boolean;
+};
+
+/** Bounds for one license's bypass configuration. Generous enough for real staff lists, small
+ * enough that a malformed or hostile settings blob cannot turn the policy snapshot into a
+ * denial-of-service against the resource that has to parse it every heartbeat. */
+export const BYPASS_GROUP_LIMITS = Object.freeze({
+  groups: 32,
+  identifiersPerGroup: 512,
+  aceObjectsPerGroup: 16,
+  detectionsPerGroup: 128,
+  nameLength: 64,
+  entryLength: 128,
+});
+
 export type RuntimeLicenseSettings = {
   EnableBans: boolean;
   BanDuration: number;
@@ -691,6 +740,9 @@ export type RuntimeLicenseSettings = {
    * converted; structural exclusions (monitor, the Cfx bootstrap chain, resources with their own
    * clientloader metadata) apply regardless and are not listed here. */
   ClientLoaderBlacklist: string[];
+  /** Panel-managed gameplay-detection exemptions. Replaces the hardcoded Wails.Bypass ACE, which
+   * could not be relied on - see BypassGroup. Empty means nobody is exempt. */
+  BypassGroups: BypassGroup[];
 };
 
 /** One indivisible, versioned runtime-policy snapshot. Partial updates are deliberately not part
@@ -725,7 +777,45 @@ export const RUNTIME_LICENSE_SETTINGS_DEFAULTS: Readonly<RuntimeLicenseSettings>
   CommandPrefix: "!",
   IgnoredScripts: [],
   ClientLoaderBlacklist: [],
+  BypassGroups: [],
 });
+
+/** Bounded, order-preserving normalisation of one license's bypass groups. Everything here is
+ * clamped rather than rejected: this runs on the auth/hot-update path, and a single malformed
+ * group must not cost a server its entire policy snapshot. A group that ends up with no members
+ * or no exempted detection is kept - it is visible in the panel and exempts nobody, which is
+ * exactly what an operator who half-filled a form should see. */
+function toBypassGroups(value: unknown): BypassGroup[] {
+  if (!Array.isArray(value)) return [];
+  const strings = (input: unknown, max: number): string[] => {
+    if (!Array.isArray(input)) return [];
+    const seen = new Set<string>();
+    for (const entry of input) {
+      if (typeof entry !== "string") continue;
+      const bounded = entry.trim().slice(0, BYPASS_GROUP_LIMITS.entryLength);
+      if (bounded) seen.add(bounded);
+      if (seen.size >= max) break;
+    }
+    return [...seen];
+  };
+  const groups: BypassGroup[] = [];
+  for (const entry of value) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+    const group = entry as Record<string, unknown>;
+    groups.push({
+      name: typeof group.name === "string"
+        ? group.name.trim().slice(0, BYPASS_GROUP_LIMITS.nameLength) || "Unnamed group"
+        : "Unnamed group",
+      enabled: group.enabled === true,
+      identifiers: strings(group.identifiers, BYPASS_GROUP_LIMITS.identifiersPerGroup),
+      aceObjects: strings(group.aceObjects, BYPASS_GROUP_LIMITS.aceObjectsPerGroup),
+      detections: strings(group.detections, BYPASS_GROUP_LIMITS.detectionsPerGroup),
+      allDetections: group.allDetections === true,
+    });
+    if (groups.length >= BYPASS_GROUP_LIMITS.groups) break;
+  }
+  return groups;
+}
 
 /** Converts untrusted Prisma JSON into the bounded runtime contract. This is the only path used
  * by auth and hot updates, so adding a Panel setting never accidentally exposes a webhook URL or
@@ -736,8 +826,12 @@ export function toRuntimeLicenseSettings(settings: unknown): RuntimeLicenseSetti
       ? settings as Record<string, unknown>
       : {};
   const result = { ...RUNTIME_LICENSE_SETTINGS_DEFAULTS } as Record<string, unknown>;
+  // Ahead of the primitive loop below: that loop's Array branch coerces every element to a
+  // string, which would flatten these objects into nothing.
+  result.BypassGroups = toBypassGroups(input.BypassGroups);
 
   for (const [key, defaultValue] of Object.entries(RUNTIME_LICENSE_SETTINGS_DEFAULTS)) {
+    if (key === "BypassGroups") continue;
     const value = input[key];
     if (typeof defaultValue === "boolean") {
       if (typeof value === "boolean") result[key] = value;

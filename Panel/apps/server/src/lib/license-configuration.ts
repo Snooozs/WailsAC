@@ -3,6 +3,7 @@ import {
   defaultLegacyDetectionPolicy,
   isLegacyDetectionPolicy,
   RUNTIME_LICENSE_SETTINGS_DEFAULTS,
+  type BypassGroup,
   type LicenseConfiguration,
   type LicenseSettings,
 } from "@wails/types";
@@ -70,10 +71,17 @@ export function withLicenseSettingsDefaults(settings: LicenseSettings): LicenseS
     ...SETTINGS_DEFAULTS,
     ...supportedSettings,
     IgnoredScripts: Array.isArray(supportedSettings.IgnoredScripts)
-      ? [...supportedSettings.IgnoredScripts]
+      ? supportedSettings.IgnoredScripts.filter((entry): entry is string => typeof entry === "string")
       : [],
     ClientLoaderBlacklist: Array.isArray(supportedSettings.ClientLoaderBlacklist)
-      ? [...supportedSettings.ClientLoaderBlacklist]
+      ? supportedSettings.ClientLoaderBlacklist.filter((entry): entry is string => typeof entry === "string")
+      : [],
+    // Structured, so it cannot ride the spread untouched: a malformed stored value has to become
+    // the empty default here rather than reaching a resource that will reject the whole snapshot.
+    BypassGroups: Array.isArray(supportedSettings.BypassGroups)
+      ? supportedSettings.BypassGroups.filter(
+          (entry): entry is BypassGroup => !!entry && typeof entry === "object" && !Array.isArray(entry),
+        )
       : [],
     LegacyDetectionPolicy: isLegacyDetectionPolicy(supportedSettings.LegacyDetectionPolicy)
       ? supportedSettings.LegacyDetectionPolicy

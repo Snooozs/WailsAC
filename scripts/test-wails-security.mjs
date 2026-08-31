@@ -532,7 +532,7 @@ const normalReportTypeGateStart = reportHandler.indexOf(
   "if not alwaysOnReport and reportConfig[detectionType] ~= true then",
 );
 const normalReportBypassStart = reportHandler.indexOf(
-  "if not alwaysOnReport and WailsSessionSecurityPrivate.hasGameplayBypass(src) then",
+  "if not alwaysOnReport and WailsSessionSecurityPrivate.hasGameplayBypass(src, detectionType) then",
 );
 assert.ok(
   normalReportReadyGateStart < detectionRateGateStart
@@ -541,7 +541,7 @@ assert.ok(
     && normalReportTypeGateStart < normalReportBypassStart
     && normalReportBypassStart < normalReportPersistStart
     && normalReportPersistStart < normalReportDurableAckStart,
-  "normal reports must pass readiness, rate and policy validation before ACE bypass or persistence",
+  "normal reports must pass readiness, rate and policy validation before any exemption or persistence",
 );
 assert.match(
   reportHandler.slice(normalReportBypassStart, normalReportPersistStart),
@@ -560,88 +560,89 @@ assert.match(server, /detectionConfigHistoryMax = 32/);
 assert.match(server, /function WailsSessionSecurityPrivate\.recordDetectionConfigSnapshot\(config, revision\)/);
 assert.match(server, /function WailsSessionSecurityPrivate\.resolveDetectionConfig\(revision, currentConfig\)/);
 
-// Wails.Bypass is a live server-owned ACE decision, never a Panel role or client-supplied state.
-// It exempts only policy-admitted gameplay detections and separately selects recipients for the
-// cosmetic moderation overlay; internal protection branches remain ahead of it.
-assert.match(server, /isPlayerAceAllowed = IsPlayerAceAllowed/);
-assert.match(server, /gameplayBypassAce = 'Wails\.Bypass'/);
+// The gameplay exemption is a decision made from the authenticated policy snapshot, never from a
+// Panel role, a client-supplied state bag, or - since the ACE mechanism proved unreliable on a
+// real server - an FXServer grant this resource picked the name of. It exempts only
+// policy-admitted gameplay detections; internal protection branches stay ahead of it.
 const gameplayBypassHelper = blockBetween(
   server,
-  "function WailsSessionSecurityPrivate.hasGameplayBypass(src)",
+  "function WailsSessionSecurityPrivate.hasGameplayBypass(src, detectionType)",
   "function WailsSessionSecurityPrivate.resolveBoundPlayerTarget",
 );
-// The source must reach IsPlayerAceAllowed as a STRING. The native declares playerSrc as char*,
-// and passing the number relied on the runtime coercing it - when it does not, the call simply
-// returns false and the exemption is dead for every holder with nothing logged anywhere.
+// Membership comes from the snapshot, and from nothing else by default.
 assert.match(
   gameplayBypassHelper,
-  /trustedPcall\(\s*WailsSessionSecurityPrivate\.isPlayerAceAllowed,\s*tostring\(src\),\s*ace/,
-  "the player source must be passed to IsPlayerAceAllowed as a string",
+  /local groups = Wails\.RuntimeSettings and Wails\.RuntimeSettings\.BypassGroups/,
+  "bypass membership must come from the authenticated policy snapshot",
 );
-// And the grant is checked directly as a fallback. `add_ace identifier.<id> Wails.Bypass allow`
-// is the documented way to hand this out, so asking IsPrincipalAceAllowed about that exact
-// principal honours that exact grant without depending on how FXServer links identifiers to a
-// player's own principal set. It widens nothing: only what server.cfg named can match.
+// A disabled group keeps its membership and exempts nobody - that is what makes it safe to
+// leave a configured group in place while testing whether it is the cause of something.
+assert.match(gameplayBypassHelper, /group\.enabled == true/);
+// Scope is checked BEFORE membership. A group that does not cover this detection cannot exempt
+// it, so a NoClip-only group must never silence an aimbot report.
+{
+  const scopeAt = gameplayBypassHelper.indexOf("local covers = group.allDetections == true");
+  const memberAt = gameplayBypassHelper.indexOf("group.identifiers[index]");
+  assert.ok(scopeAt > 0 && memberAt > scopeAt, "detection scope must gate membership resolution");
+}
+// An absent detection type asks the weaker "exempt from anything" question, which the connection
+// policy and the moderation notifier want. It must never be able to answer yes for a group that
+// exempts nothing at all.
 assert.match(
   gameplayBypassHelper,
-  /trustedIsPrincipalAceAllowed,\s*'identifier\.' \.\. value,\s*ace/,
-  "a correct add_ace identifier grant must be honoured directly",
+  /if not covers and detectionType == nil then\s*\n\s*covers = type\(group\.detections\) == 'table' and #group\.detections > 0/,
+  "a scopeless group must not answer the exempt-from-anything question",
+);
+// The optional ACE objects are a per-group opt-in from the panel, tried last. Nothing is
+// hardcoded any more: no object name in the source, and still no broad principal.
+assert.match(gameplayBypassHelper, /group\.aceObjects\[index\]/);
+assert.doesNotMatch(
+  server,
+  /gameplayBypassAce/,
+  "the hardcoded Wails.Bypass ace object must be gone, not merely unused",
 );
 assert.doesNotMatch(
   gameplayBypassHelper,
-  /group\.|builtin\.everyone/,
-  "the bypass must never resolve through a broad principal of its own accord",
+  /group\.admin|builtin\.everyone/,
+  "the exemption must never resolve through a broad principal of its own accord",
 );
 assert.doesNotMatch(gameplayBypassHelper, /ownerId|Member|isAdmin|state\[/);
 assert.doesNotMatch(antiTamperReportBlock, /hasGameplayBypass/);
 assert.equal(
   (server.match(/hasGameplayBypass\(/g) ?? []).length,
-  7,
-  "ACE checks must stay confined to the helper, moderation notifier, admission policy, two report "
-    + "lanes, the legacy gameplay suite and the read-only console diagnostic",
+  8,
+  "exemption checks must stay confined to the helper, moderation notifier, admission policy, two "
+    + "report lanes, the legacy gameplay suite and the read-only console diagnostic",
 );
+// Every enforcement site must carry the detection type in, or a group scoped to one detection
+// silences all of them. The two report lanes are pinned by the ordering assertions above; this
+// is the server-authoritative gameplay lane, which resolves it through its own helper.
+assert.match(
+  server,
+  /local function bypassed\(src, detectionType\)/,
+  "the gameplay lane's bypass helper must take the detection type",
+);
+assert.match(
+  server,
+  /if not src or bypassed\(src, detectionType\) or not enabled\(detectionType\) then return false end/,
+  "the gameplay lane's ban helper must forward the detection type",
+);
+
 const bypassDiagnostic = blockBetween(
   server,
   "WailsSessionSecurityPrivate.printBypassDiagnostic = function()",
   "WailsSessionSecurityPrivate.printCommandHelp = function()",
 );
-// It reports what hasGameplayBypass sees, through the same helper - a diagnostic that asked the
-// native directly could disagree with enforcement and send someone chasing the wrong thing.
+// The verdict an operator reads has to be what enforcement decides, not a second opinion.
 assert.match(bypassDiagnostic, /WailsSessionSecurityPrivate\.hasGameplayBypass\(src\)/);
-// It probes IsPlayerAceAllowed directly on purpose - showing the number and string argument
-// shapes side by side is what distinguishes "the grant never took" from "the grant is there but
-// the call shape is wrong", and those need opposite fixes. What it must NOT do is invent its own
-// verdict: the line an operator reads has to be what enforcement would decide.
 assert.match(
   bypassDiagnostic,
-  /local effective = WailsSessionSecurityPrivate\.hasGameplayBypass\(src\)/,
-  "the reported verdict must come from the same helper enforcement uses",
+  /WailsSessionSecurityPrivate\.hasGameplayBypass\(src, detectionType\)/,
+  "the diagnostic must show the per-detection answer, not only the summary",
 );
-assert.match(
-  bypassDiagnostic,
-  /ask\(WailsSessionSecurityPrivate\.isPlayerAceAllowed, src\)[\s\S]{0,120}?ask\(WailsSessionSecurityPrivate\.isPlayerAceAllowed, tostring\(src\)\)/,
-  "both argument shapes must be shown, or the failure they cause stays invisible",
-);
-assert.match(
-  bypassDiagnostic,
-  /ask\(trustedIsPrincipalAceAllowed, 'identifier\.' \.\. value, ace\)/,
-  "each identifier must be shown with whether its grant actually resolves",
-);
-// Both spellings side by side. FiveM writes its own ace objects in lowercase, so a difference
-// between these two columns is a case-sensitivity answer - and without both, it is invisible.
-assert.match(
-  bypassDiagnostic,
-  /ask\(trustedIsPrincipalAceAllowed, 'identifier\.' \.\. value, aceLower\)/,
-  "the lowercase spelling must be probed next to the configured one",
-);
-// A control this resource already proved at boot. Without it, a run where every line reads no
-// cannot distinguish a missing grant from an ACE lookup that is broken outright - and that
-// distinction is the whole reason this command exists.
-assert.match(
-  bypassDiagnostic,
-  /ask\(trustedIsPrincipalAceAllowed, 'resource\.Wails', 'command'\)/,
-  "the diagnostic must include a known-good control probe",
-);
+// It must name a detection that is never exemptible, so the difference is visible rather than
+// something an operator has to take on trust.
+assert.match(bypassDiagnostic, /'AntiCheatTamper'/);
 // Read-only: it may not ban, kick, isolate or grant.
 assert.doesNotMatch(
   bypassDiagnostic,
@@ -649,17 +650,12 @@ assert.doesNotMatch(
   "the bypass diagnostic must stay read-only",
 );
 // Identifiers go to the FXServer console only. writeCommandOutput publishes to the Panel live
-// console, and the copy-pasteable identifier lines have no business there.
+// console, and these are the values an operator copies into a group.
 {
   const publish = bypassDiagnostic.indexOf("writeCommandOutput");
   const identifiers = bypassDiagnostic.indexOf("GetPlayerIdentifiers");
-  assert.ok(identifiers >= 0, "the diagnostic must print the identifiers an ACE would pin");
+  assert.ok(identifiers >= 0, "the diagnostic must print the identifiers a group would list");
   assert.ok(publish < 0 || identifiers < publish, "identifiers must not reach writeCommandOutput");
-  assert.doesNotMatch(
-    bypassDiagnostic,
-    /writeCommandOutput\(\{[\s\S]*GetPlayerIdentifiers/,
-    "identifiers must not be published to the Panel console",
-  );
   assert.match(
     bypassDiagnostic,
     /not value:match\('\^ip:'\)/,
@@ -686,7 +682,7 @@ const heartbeatReportWitness = blockBetween(
 );
 const heartbeatTamperGate = heartbeatReportWitness.indexOf("if detectionType == 'AntiCheatTamper' then");
 const heartbeatTypeGate = heartbeatReportWitness.indexOf("or (not alwaysOnReport and reportConfig[detectionType] ~= true)");
-const heartbeatBypassGate = heartbeatReportWitness.indexOf("if not alwaysOnReport and WailsSessionSecurityPrivate.hasGameplayBypass(src) then");
+const heartbeatBypassGate = heartbeatReportWitness.indexOf("if not alwaysOnReport and WailsSessionSecurityPrivate.hasGameplayBypass(src, detectionType) then");
 const heartbeatGameplayBan = heartbeatReportWitness.lastIndexOf("reportAndBanPlayer(");
 assert.ok(
   heartbeatTamperGate !== -1
@@ -728,7 +724,7 @@ assert.match(
 );
 assert.match(
   legacyDetectionSuite,
-  /local function ban\(src, detectionType, reason\)[\s\S]*if not src or bypassed\(src\) or not enabled\(detectionType\) then return false end/,
+  /local function ban\(src, detectionType, reason\)[\s\S]*if not src or bypassed\(src, detectionType\) or not enabled\(detectionType\) then return false end/,
 );
 assert.match(legacyDetectionSuite, /local ped = src and not isBypassed and GetPlayerPed\(src\) or 0/);
 assert.match(

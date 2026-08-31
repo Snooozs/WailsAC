@@ -68,7 +68,6 @@ if not trustedIsPrincipalAceAllowed('resource.Wails', 'command') then
 end
 
 for _, aceObject in ipairs({
-    'Wails.Bypass',
     'wails.integration.grace',
     'wails.integration.ban',
     'wails.integration.log',
@@ -77,9 +76,6 @@ for _, aceObject in ipairs({
     if trustedIsPrincipalAceAllowed('builtin.everyone', aceObject) then
         print(('[Wails] Security warning: builtin.everyone has broad ACE "%s"; remove that grant.'):format(aceObject))
     end
-end
-if trustedIsPrincipalAceAllowed('group.admin', 'Wails.Bypass') then
-    print('[Wails] Security warning: group.admin has Wails.Bypass; only explicitly trusted players should receive it.')
 end
 
 local WAILS_VERSION = GetResourceMetadata(resourceName, 'version', 0) -- single source of truth: fxmanifest.lua's version field, not a separate config
@@ -135,7 +131,6 @@ local WailsSessionSecurityPrivate = {
     -- roles are deliberately unrelated, and this trusted server native is never exposed to the
     -- client or copied into the policy snapshot.
     isPlayerAceAllowed = IsPlayerAceAllowed,
-    gameplayBypassAce = 'Wails.Bypass',
     requiredServerPermissionsReady = false,
     authConfigurationReady = false,
     policySynchronized = false,
@@ -399,53 +394,83 @@ function WailsSessionSecurityPrivate.ensureConnectionEpoch(src)
     WailsSessionSecurityPrivate.connectionEpochs[src] = epoch
     return epoch
 end
--- Answers one question: may this player be exempted from gameplay detections right now.
+-- Answers one question: may this player be exempted from this detection right now.
 --
--- It asks twice, because the first form was silently answering "no" for everybody. IsPlayerAceAllowed
--- declares playerSrc as a string; passing the numeric source relied on the runtime coercing it, and a
--- native that does not coerce simply returns false. Nothing logs that. The symptom is a bypass that
--- has never worked for anyone, which is exactly what was reported - and it is worth noting that the
--- ONLY other ACE calls in this chunk use IsPrincipalAceAllowed and demonstrably do work.
+-- Membership comes from the authenticated policy snapshot, not from server.cfg. The hardcoded
+-- Wails.Bypass ACE this replaces could not be relied on: on the reporting server,
+-- IsPrincipalAceAllowed answered `no` at runtime for `resource.Wails`/`command` - a grant this
+-- resource verifies at boot and refuses to start without. A grant that is true at boot and false
+-- ten minutes later cannot carry an enforcement exemption, and no amount of correctness here fixes
+-- that. A group may still name ACE objects for servers where that mechanism does work, but nothing
+-- depends on it any more.
 --
--- The second form is not a widening. `add_ace identifier.<id> Wails.Bypass allow` is the documented
--- way to hand out this exemption, and asking IsPrincipalAceAllowed about that exact principal checks
--- that exact grant. Nothing becomes exempt that server.cfg did not name; the difference is only that
--- it no longer depends on FXServer having linked the identifier into the player's own principal set.
+-- `detectionType` is required for a gameplay exemption. Passing nil asks the weaker question "is
+-- this player exempt from anything at all", which is what the connection-policy checks and the
+-- moderation notifier want; it must never be used to skip a detection, because a group scoped to
+-- NoClip alone would then exempt everything.
 --
--- Not a hot path: admission, a detection report, a confirmed ban and the moderation notifier. It is
--- never called per movement sample, so walking the identifiers here costs nothing measurable.
-function WailsSessionSecurityPrivate.hasGameplayBypass(src)
+-- Self-protection is not exemptible and never consults this: tamper, heartbeat, transport, policy
+-- and artifact integrity, protection gate and anti-crack have no switch here.
+--
+-- Not a hot path - admission, a detection report, a confirmed ban, the moderation notifier - so
+-- walking a bounded group list costs nothing measurable.
+function WailsSessionSecurityPrivate.hasGameplayBypass(src, detectionType)
     src = tonumber(src)
     if not src or src <= 0 or GetPlayerName(src) == nil then return false end
-    local ace = WailsSessionSecurityPrivate.gameplayBypassAce
-    local ok, allowed = trustedPcall(
-        WailsSessionSecurityPrivate.isPlayerAceAllowed,
-        tostring(src),
-        ace
-    )
-    if ok and allowed == true then return true end
+    local groups = Wails.RuntimeSettings and Wails.RuntimeSettings.BypassGroups
+    if type(groups) ~= 'table' or #groups == 0 then return false end
 
-    local identifiersOk, identifiers = trustedPcall(GetPlayerIdentifiers, src)
-    if not identifiersOk or type(identifiers) ~= 'table' then return false end
-    for index = 1, #identifiers do
-        local value = identifiers[index]
-        if type(value) == 'string' and #value > 0 then
-            local principalOk, principalAllowed = trustedPcall(
-                trustedIsPrincipalAceAllowed,
-                'identifier.' .. value,
-                ace
-            )
-            if principalOk and principalAllowed == true then return true end
-            -- FiveM writes its own ace objects in lowercase, and the grant an operator typed may
-            -- well be normalised that way. Accepting that spelling honours the SAME grant written
-            -- the way the platform writes it; it still cannot match anything server.cfg did not
-            -- name, and it still cannot resolve through a group or builtin principal.
-            principalOk, principalAllowed = trustedPcall(
-                trustedIsPrincipalAceAllowed,
-                'identifier.' .. value,
-                ace:lower()
-            )
-            if principalOk and principalAllowed == true then return true end
+    local identifierSet = nil
+    for groupIndex = 1, #groups do
+        local group = groups[groupIndex]
+        if type(group) == 'table' and group.enabled == true then
+            -- Scope first: a group that does not cover this detection cannot exempt it, so its
+            -- membership never even needs resolving.
+            local covers = group.allDetections == true
+            if not covers and type(detectionType) == 'string' and type(group.detections) == 'table' then
+                for index = 1, #group.detections do
+                    if group.detections[index] == detectionType then covers = true break end
+                end
+            end
+            -- nil detectionType asks "exempt from anything", so any live scope counts.
+            if not covers and detectionType == nil then
+                covers = type(group.detections) == 'table' and #group.detections > 0
+            end
+            if covers then
+                if identifierSet == nil then
+                    identifierSet = {}
+                    local ok, identifiers = trustedPcall(GetPlayerIdentifiers, src)
+                    if ok and type(identifiers) == 'table' then
+                        for index = 1, #identifiers do
+                            local value = identifiers[index]
+                            if type(value) == 'string' then identifierSet[value:lower()] = true end
+                        end
+                    end
+                end
+                if type(group.identifiers) == 'table' then
+                    for index = 1, #group.identifiers do
+                        local wanted = group.identifiers[index]
+                        if type(wanted) == 'string' and identifierSet[wanted:lower()] then
+                            return true
+                        end
+                    end
+                end
+                -- Optional and off by default. Only a server whose owner typed an ACE object into
+                -- the panel reaches this, and it is the last thing tried rather than the first.
+                if type(group.aceObjects) == 'table' then
+                    for index = 1, #group.aceObjects do
+                        local object = group.aceObjects[index]
+                        if type(object) == 'string' and #object > 0 then
+                            local aceOk, allowed = trustedPcall(
+                                WailsSessionSecurityPrivate.isPlayerAceAllowed,
+                                tostring(src),
+                                object
+                            )
+                            if aceOk and allowed == true then return true end
+                        end
+                    end
+                end
+            end
         end
     end
     return false
@@ -693,6 +718,65 @@ function WailsSessionSecurityPrivate.validateRuntimeSettings(settings)
             end
             if entries ~= #value then return nil end
             clean[key] = copied
+        elseif key == 'BypassGroups' then
+            -- Panel-managed gameplay-detection exemptions. Strict like every other branch here:
+            -- a malformed group rejects the snapshot rather than being silently dropped, because
+            -- an exemption list that is quietly shorter than the operator configured is worse
+            -- than one that visibly fails to apply.
+            if type(value) ~= 'table' or #value > 32 then return nil end
+            local groups = {}
+            local groupCount = 0
+            for index, group in pairs(value) do
+                if type(index) ~= 'number'
+                    or index ~= math.floor(index)
+                    or index < 1
+                    or index > #value
+                    or type(group) ~= 'table'
+                    or type(group.name) ~= 'string'
+                    or #group.name < 1
+                    or #group.name > 64
+                    or type(group.enabled) ~= 'boolean'
+                    or type(group.allDetections) ~= 'boolean'
+                then
+                    return nil
+                end
+                local lists = {}
+                for _, listName in ipairs({ 'identifiers', 'aceObjects', 'detections' }) do
+                    local list = group[listName]
+                    local limit = listName == 'identifiers' and 512
+                        or (listName == 'aceObjects' and 16 or 128)
+                    if type(list) ~= 'table' or #list > limit then return nil end
+                    local copied = {}
+                    local entries = 0
+                    for listIndex, entry in pairs(list) do
+                        if type(listIndex) ~= 'number'
+                            or listIndex ~= math.floor(listIndex)
+                            or listIndex < 1
+                            or listIndex > #list
+                            or type(entry) ~= 'string'
+                            or #entry < 1
+                            or #entry > 128
+                        then
+                            return nil
+                        end
+                        entries = entries + 1
+                        copied[listIndex] = entry
+                    end
+                    if entries ~= #list then return nil end
+                    lists[listName] = copied
+                end
+                groupCount = groupCount + 1
+                groups[index] = {
+                    name = group.name,
+                    enabled = group.enabled,
+                    allDetections = group.allDetections,
+                    identifiers = lists.identifiers,
+                    aceObjects = lists.aceObjects,
+                    detections = lists.detections,
+                }
+            end
+            if groupCount ~= #value then return nil end
+            clean[key] = groups
         elseif key == 'ClientLoaderBlacklist' then
             if type(value) ~= 'table' or #value > 256 then return nil end
             local copied = {}
@@ -9485,7 +9569,7 @@ local function handleHeartbeatDetectionReportWitness(src, reportWitness)
     -- ACE bypass is an enforcement exemption for admitted gameplay detections only. The report
     -- still had to cross the authenticated heartbeat carrier and match an enabled policy revision.
     -- Always-on self-protection reports intentionally never reach this branch.
-    if not alwaysOnReport and WailsSessionSecurityPrivate.hasGameplayBypass(src) then
+    if not alwaysOnReport and WailsSessionSecurityPrivate.hasGameplayBypass(src, detectionType) then
         acknowledgeDurableDetectionReport(src, reportId)
         return true
     end
@@ -11507,7 +11591,7 @@ local function handleSecureDetectionReport(src, body)
 
     -- Keep transport, readiness, rate-limit and policy validation authoritative even for ACE
     -- holders. Only the final gameplay enforcement is bypassed; self-protection remains always-on.
-    if not alwaysOnReport and WailsSessionSecurityPrivate.hasGameplayBypass(src) then
+    if not alwaysOnReport and WailsSessionSecurityPrivate.hasGameplayBypass(src, detectionType) then
         acknowledgeDurableDetectionReport(src, reportId)
         return
     end
@@ -11705,69 +11789,69 @@ WailsSessionSecurityPrivate.writeCommandOutput = function(lines, severity)
     return true
 end
 
--- `wails bypass` answers the one question the ACE cannot answer for you: does FXServer actually
--- resolve Wails.Bypass for the player sitting in front of you right now.
+-- `wails bypass` shows what the resource actually resolves for the players in front of you.
 --
--- It prints several forms separately on purpose, because a single "no" cannot distinguish causes
--- that need opposite fixes. A run showed every form answering no - including IsPrincipalAceAllowed
--- against the exact principal an `add_ace identifier.<id> Wails.Bypass allow` had just granted -
--- which means the grant itself was not resolving, not that the player was unlinked from it.
+-- It exists because the mechanism this replaced could fail invisibly. The ACE version answered
+-- "no" for everybody, and there was no way from the outside to tell a missing grant from a broken
+-- lookup - the run that settled it showed `resource.Wails`/`command` reading no at runtime, a grant
+-- this resource verifies at boot and refuses to start without. Membership now comes from the
+-- authenticated policy snapshot instead, so this prints what that snapshot says and which group a
+-- player matched, which is a question with an answer.
 --
---   control          - a principal/object pair this resource already proved at boot. If this is
---                      not YES, the ACE lookup itself is broken and nothing else here means
---                      anything.
---   player(number)   - IsPlayerAceAllowed with the two argument shapes. The native declares
---   player(string)     playerSrc as char*, so a difference between these two is its own bug.
---   identifier.<id>  - IsPrincipalAceAllowed against the exact principal server.cfg grants, in the
---                      configured spelling and in lowercase. FiveM's own convention is lowercase
---                      ace objects; a difference between the columns is a case-sensitivity answer.
---
--- The per-player identifier lines go to the FXServer console only, never through
--- writeCommandOutput: that publishes to the Panel live console, and the whole point of the output
--- is a copy-pasteable identifier. The command is already console-only (`source ~= 0` returns
--- above), so the operator is the only reader.
+-- Identifier lines go to the FXServer console only, never through writeCommandOutput: that
+-- publishes to the Panel live console, and these are the values an operator copies into a group.
+-- The command is already console-only (`source ~= 0` returns above).
 WailsSessionSecurityPrivate.printBypassDiagnostic = function()
     local players = GetPlayers()
-    local ace = WailsSessionSecurityPrivate.gameplayBypassAce
-    local aceLower = ace:lower()
+    local groups = Wails.RuntimeSettings and Wails.RuntimeSettings.BypassGroups
+    groups = type(groups) == 'table' and groups or {}
     local holders = 0
-    local function ask(fn, principal, object)
-        local ok, allowed = trustedPcall(fn, principal, object or ace)
-        if not ok then return 'ERR' end
-        return allowed == true and 'YES' or 'no'
+    print('[Wails] Bypass diagnostic - membership comes from the Panel policy snapshot.')
+    if #groups == 0 then
+        print('[Wails]   no bypass groups configured for this license.')
     end
-    print('[Wails] Wails.Bypass diagnostic - this is the exact check every enforcement path makes.')
-    -- Control. This resource refuses to start without it, so it must read YES; if it does not, the
-    -- problem is the ACE lookup itself and every line below is meaningless.
-    print(('[Wails]   control: IsPrincipalAceAllowed(resource.Wails, command) = %s  (must be YES)')
-        :format(ask(trustedIsPrincipalAceAllowed, 'resource.Wails', 'command')))
+    for index = 1, #groups do
+        local group = groups[index]
+        if type(group) == 'table' then
+            local scope = group.allDetections == true and 'every gameplay detection'
+                or ((type(group.detections) == 'table' and #group.detections or 0) .. ' detection(s)')
+            print(('[Wails]   group "%s": %s, %d identifier(s), %d ace object(s) - %s'):format(
+                tostring(group.name),
+                group.enabled == true and 'enabled' or 'DISABLED',
+                type(group.identifiers) == 'table' and #group.identifiers or 0,
+                type(group.aceObjects) == 'table' and #group.aceObjects or 0,
+                scope
+            ))
+        end
+    end
     for _, playerId in ipairs(players) do
         local src = tonumber(playerId)
         if src then
-            local effective = WailsSessionSecurityPrivate.hasGameplayBypass(src)
-            if effective then holders = holders + 1 end
-            print(('[Wails]   [%s] %s - bypass: %s'):format(
+            -- nil asks "exempt from anything at all", which is the honest summary for a list that
+            -- may be scoped per detection. The per-detection answer is shown underneath.
+            local anyExemption = WailsSessionSecurityPrivate.hasGameplayBypass(src)
+            if anyExemption then holders = holders + 1 end
+            print(('[Wails]   [%s] %s - exempt from anything: %s'):format(
                 tostring(src),
                 tostring(GetPlayerName(src) or 'unknown'),
-                effective and 'YES' or 'no'
+                anyExemption and 'YES' or 'no'
             ))
-            print(('[Wails]       IsPlayerAceAllowed(number)=%s  IsPlayerAceAllowed(string)=%s'):format(
-                ask(WailsSessionSecurityPrivate.isPlayerAceAllowed, src),
-                ask(WailsSessionSecurityPrivate.isPlayerAceAllowed, tostring(src))
-            ))
-            print(('[Wails]       %-9s %-9s identifier'):format(ace, aceLower))
+            -- Two detections worth naming: the one this whole investigation started with, and one
+            -- that is deliberately never exemptible, so the difference is visible.
+            for _, detectionType in ipairs({ 'NoClip', 'AimBot', 'AntiCheatTamper' }) do
+                print(('[Wails]       %-16s %s'):format(
+                    detectionType,
+                    WailsSessionSecurityPrivate.hasGameplayBypass(src, detectionType) and 'exempt' or 'enforced'
+                ))
+            end
             local identifiersOk, identifiers = trustedPcall(GetPlayerIdentifiers, src)
             if identifiersOk and type(identifiers) == 'table' then
                 for index = 1, #identifiers do
                     local value = identifiers[index]
-                    -- Never print the IP: it is an identifier FiveM returns, but it is not one
-                    -- anybody should be pinning an ACE to, and it does not belong in a log.
+                    -- Never print the IP: FiveM returns it, but it is not something to pin an
+                    -- exemption to and it does not belong in a log.
                     if type(value) == 'string' and not value:match('^ip:') then
-                        print(('[Wails]       %-9s %-9s identifier.%s'):format(
-                            ask(trustedIsPrincipalAceAllowed, 'identifier.' .. value, ace),
-                            ask(trustedIsPrincipalAceAllowed, 'identifier.' .. value, aceLower),
-                            value
-                        ))
+                        print(('[Wails]       identifier %s'):format(value))
                     end
                 end
             end
@@ -11776,17 +11860,10 @@ WailsSessionSecurityPrivate.printBypassDiagnostic = function()
     if #players == 0 then
         print('[Wails]   no players connected - reconnect and run this again.')
     end
-    -- Broad grants are a finding of their own: they make the bypass look like it works while
-    -- exempting everybody.
-    for _, principal in ipairs({ 'builtin.everyone', 'group.admin' }) do
-        if trustedIsPrincipalAceAllowed(principal, ace) then
-            print(('[Wails]   WARNING: %s holds Wails.Bypass - every member of it is exempt.')
-                :format(principal))
-        end
-    end
     return WailsSessionSecurityPrivate.writeCommandOutput({
-        ('Wails.Bypass: %d of %d connected player(s) exempt.'):format(holders, #players),
-        'Per-player identifiers were printed to the FXServer console.',
+        ('Bypass: %d of %d connected player(s) exempt from at least one detection.')
+            :format(holders, #players),
+        ('%d group(s) in the active policy snapshot.'):format(#groups),
     })
 end
 
@@ -14390,9 +14467,11 @@ end)
         return src and src > 0 and GetPlayerName(src) ~= nil and src or nil
     end
 
-    local function bypassed(src)
+    -- Scoped to the detection being enforced, so a group exempted from NoClip alone does not
+    -- also silence Teleport or SpeedHack coming out of this same lane.
+    local function bypassed(src, detectionType)
         src = validPlayer(src)
-        return src ~= nil and WailsSessionSecurityPrivate.hasGameplayBypass(src)
+        return src ~= nil and WailsSessionSecurityPrivate.hasGameplayBypass(src, detectionType)
     end
 
     local function policyNumber(name)
@@ -14423,7 +14502,7 @@ end)
 
     local function ban(src, detectionType, reason)
         src = validPlayer(src)
-        if not src or bypassed(src) or not enabled(detectionType) then return false end
+        if not src or bypassed(src, detectionType) or not enabled(detectionType) then return false end
         reportAndBanPlayer(src, detectionType, reason, false)
         return true
     end
