@@ -752,14 +752,22 @@ assert.match(
   /publishDownstreamWakeupRequired\(license\.id, \{\s*type: "configuration:update",\s*\.\.\.snapshot,\s*\}\)/,
   "configuration changes are DB-authoritative wake-ups, not socket-delivery commands",
 );
+const committedPolicyPublisher = blockBetween(
+  licenseRoutes,
+  "async function publishCommittedPolicySnapshot(",
+  'licensesRouter.patch("/licenses/:id",',
+);
+assert.match(committedPolicyPublisher, /await publishLicensePolicySnapshot\(license\)/);
+assert.match(committedPolicyPublisher, /was committed; immediate delivery is deferred/);
 const configurationRouteStart = licenseRoutes.indexOf('licensesRouter.patch("/licenses/:id/configuration"');
 assert.notEqual(configurationRouteStart, -1, "missing license configuration update route");
 const configurationRoute = licenseRoutes.slice(configurationRouteStart);
 assert.match(configurationRoute, /updateLicenseWithPolicyRevision\(\s*license\.id,\s*\{ configuration \},\s*true\s*\)/);
 assert.match(
   configurationRoute,
-  /publishLicensePolicySnapshot\(updated\)/,
+  /publishCommittedPolicySnapshot\(updated\)/,
 );
+assert.match(configurationRoute, /x-wails-policy-delivery", "deferred/);
 const runtimeSettingsRoute = blockBetween(
   licenseRoutes,
   'licensesRouter.patch("/licenses/:id/settings"',
@@ -769,7 +777,7 @@ assert.match(
   runtimeSettingsRoute,
   /updateLicenseWithPolicyRevision\(\s*license\.id,\s*\{ settings \},\s*true\s*\)/,
 );
-assert.match(runtimeSettingsRoute, /publishLicensePolicySnapshot\(updated\)/);
+assert.match(runtimeSettingsRoute, /publishCommittedPolicySnapshot\(updated\)/);
 const licenseSettingsRoute = blockBetween(
   licenseRoutes,
   'licensesRouter.patch("/licenses/:id",',
@@ -777,7 +785,7 @@ const licenseSettingsRoute = blockBetween(
 );
 assert.match(licenseSettingsRoute, /const policyChanged = parsed\.data\.gameplayProofEnabled !== undefined/);
 assert.match(licenseSettingsRoute, /updateLicenseWithPolicyRevision\(/);
-assert.match(licenseSettingsRoute, /publishLicensePolicySnapshot\(updated\)/);
+assert.match(licenseSettingsRoute, /publishCommittedPolicySnapshot\(updated\)/);
 assert.match(ingressPolicy, /db\.license\.findUnique\(\{[\s\S]*policyRevision: true/);
 assert.match(ingressPolicy, /configuration: true/);
 assert.match(ingressPolicy, /settings: true/);

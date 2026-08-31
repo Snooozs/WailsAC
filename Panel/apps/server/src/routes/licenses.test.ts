@@ -571,6 +571,64 @@ describe("license settings authorization", () => {
     expect(publishLicensePolicySnapshotMock).toHaveBeenCalledOnce();
   });
 
+  it("keeps an already-committed policy save successful while immediate delivery is offline", async () => {
+    const settings = defaultLicenseSettings();
+    settings.EnableDiscordLogs = true;
+    const configuration = withLicenseConfigurationDefaults({});
+    const normalizedSettings = withLicenseSettingsDefaults(settings);
+    updateLicenseWithPolicyRevisionMock.mockResolvedValue({
+      id: "license-1",
+      policyRevision: 5,
+      configuration,
+      settings: normalizedSettings,
+    });
+    publishLicensePolicySnapshotMock.mockRejectedValue(
+      new Error("no_downstream_subscriber:license-1")
+    );
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => undefined);
+
+    const app = express();
+    app.use(express.json());
+    app.use((req, _res, next) => {
+      req.user = {
+        id: "owner-1",
+        username: "owner",
+        email: "owner@example.test",
+        isAdmin: false,
+      };
+      next();
+    });
+    app.use(licensesRouter);
+    await new Promise<void>((resolve, reject) => {
+      httpServer = app.listen(0, "127.0.0.1", (error?: Error) => {
+        if (error) reject(error);
+        else resolve();
+      });
+    });
+    const address = httpServer!.address();
+    if (!address || typeof address === "string") throw new Error("missing_test_address");
+
+    const response = await fetch(
+      `http://127.0.0.1:${address.port}/licenses/license-1/policy`,
+      {
+        method: "PATCH",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ configuration, settings }),
+      }
+    );
+
+    expect(response.status).toBe(200);
+    expect(response.headers.get("x-wails-policy-delivery")).toBe("deferred");
+    await expect(response.json()).resolves.toMatchObject({
+      settings: { EnableDiscordLogs: true },
+    });
+    expect(consoleError).toHaveBeenCalledWith(
+      expect.stringContaining("was committed; immediate delivery is deferred"),
+      expect.any(Error)
+    );
+    consoleError.mockRestore();
+  });
+
   it.each([
     ["a license owner without the platform role", false, { DevMode: false, AutoUpdate: true }],
     ["a Wails platform admin", true, { DevMode: true, AutoUpdate: false }],

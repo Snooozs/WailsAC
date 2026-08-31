@@ -177,6 +177,26 @@ function isMissingActiveDownstreamOwner(error: unknown, licenseId: string): bool
     && error.message === `no_active_downstream_owner:${licenseId}`;
 }
 
+/** Policy writes are durable in Postgres before this low-latency wake-up runs. An offline
+ * ingress/resource therefore cannot turn an already-committed save into an HTTP failure: doing
+ * so makes the dashboard invite a retry that merely creates another revision. The resource
+ * reconciles the latest revision on its heartbeat/getPolicy path. Keep the missed immediate
+ * delivery observable in both logs and the response header without misreporting the save. */
+async function publishCommittedPolicySnapshot(
+  license: Parameters<typeof publishLicensePolicySnapshot>[0]
+): Promise<boolean> {
+  try {
+    await publishLicensePolicySnapshot(license);
+    return true;
+  } catch (error) {
+    console.error(
+      `Policy revision ${license.policyRevision} for ${license.id} was committed; immediate delivery is deferred`,
+      error
+    );
+    return false;
+  }
+}
+
 licensesRouter.patch("/licenses/:id", async (req, res) => {
   const license = await getLicenseForPermission(req.params.id, req.user!, "CONFIGURATION");
   if (!license) return res.status(404).json({ error: "not_found" });
@@ -266,18 +286,8 @@ licensesRouter.patch("/licenses/:id", async (req, res) => {
       }
     }
     if (policyChanged) {
-      try {
-        await publishLicensePolicySnapshot(updated);
-      } catch (error) {
-        // The database commit is authoritative and heartbeat/getPolicy reconciliation will still
-        // converge. Report the failed low-latency wake-up so the caller never mistakes it for a
-        // fully delivered live update.
-        console.error(`Failed to publish policy revision ${updated.policyRevision} for ${license.id}`, error);
-        return res.status(503).json({
-          error: "policy_publish_failed",
-          policyRevision: updated.policyRevision,
-        });
-      }
+      const delivered = await publishCommittedPolicySnapshot(updated);
+      if (!delivered) res.setHeader("x-wails-policy-delivery", "deferred");
     }
     res.json(serializeLicense(updated));
   } catch (err) {
@@ -381,15 +391,8 @@ licensesRouter.patch("/licenses/:id/settings", async (req, res) => {
     true
   );
   invalidateLicenseWebhookCache(license.id);
-  try {
-    await publishLicensePolicySnapshot(updated);
-  } catch (error) {
-    console.error(`Failed to publish policy revision ${updated.policyRevision} for ${license.id}`, error);
-    return res.status(503).json({
-      error: "policy_publish_failed",
-      policyRevision: updated.policyRevision,
-    });
-  }
+  const delivered = await publishCommittedPolicySnapshot(updated);
+  if (!delivered) res.setHeader("x-wails-policy-delivery", "deferred");
   res.json(withLicenseSettingsDefaults((updated.settings ?? {}) as LicenseSettings));
 });
 
@@ -441,15 +444,8 @@ licensesRouter.patch("/licenses/:id/policy", async (req, res) => {
     true
   );
   invalidateLicenseWebhookCache(license.id);
-  try {
-    await publishLicensePolicySnapshot(updated);
-  } catch (error) {
-    console.error(`Failed to publish policy revision ${updated.policyRevision} for ${license.id}`, error);
-    return res.status(503).json({
-      error: "policy_publish_failed",
-      policyRevision: updated.policyRevision,
-    });
-  }
+  const delivered = await publishCommittedPolicySnapshot(updated);
+  if (!delivered) res.setHeader("x-wails-policy-delivery", "deferred");
   res.json({
     configuration: withLicenseConfigurationDefaults(updated.configuration as LicenseConfiguration),
     settings: withLicenseSettingsDefaults((updated.settings ?? {}) as LicenseSettings),
@@ -480,14 +476,7 @@ licensesRouter.patch("/licenses/:id/configuration", async (req, res) => {
     { configuration },
     true
   );
-  try {
-    await publishLicensePolicySnapshot(updated);
-  } catch (error) {
-    console.error(`Failed to publish policy revision ${updated.policyRevision} for ${license.id}`, error);
-    return res.status(503).json({
-      error: "policy_publish_failed",
-      policyRevision: updated.policyRevision,
-    });
-  }
+  const delivered = await publishCommittedPolicySnapshot(updated);
+  if (!delivered) res.setHeader("x-wails-policy-delivery", "deferred");
   res.json(configuration);
 });
