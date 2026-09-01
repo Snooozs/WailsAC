@@ -77,6 +77,31 @@ assert.match(client, /trajectoryDeviation > 3\.0/);
 assert.match(client, /screenDeviation > 210/);
 assert.match(client, /recentSuspicious >= 3/);
 assert.match(client, /shot\.mouseVelocity or 0\) > 100/);
+
+// The bullet-existence corroborator is sampled at fire time, never in the impact branch: after a
+// frame the projectile has always left the 5m radius, so an impact-branch answer would be noise.
+assert.match(client, /privatePinnedNative\('IsBulletInArea'\)/);
+// Ordering against the branch marker, not against shotData: the impact branch sits EARLIER in the
+// file, so a "probe before shotData" check would still pass with the probe moved into it.
+assert.ok(
+  client.indexOf("privatePinnedNative('IsBulletInArea')")
+    > client.indexOf("if eventName ~= 'CEventGunShot' then return end"),
+  "IsBulletInArea must be probed inside the CEventGunShot branch, i.e. at fire time"
+);
+assert.match(client, /bulletNearby = bulletNearby,/);
+// Fail-safe direction, and the single line most likely to rot in a refactor: only an explicitly
+// sampled false escalates. A nil probe (native missing, pcall failed) must still earn the three
+// strikes - rewriting this as `not shot.bulletNearby` turns a MISSING signal into instant bans.
+assert.match(client, /if shot\.bulletNearby == false then/);
+assert.ok(
+  !/if not shot\.bulletNearby then/.test(client),
+  "an unsampled bullet probe must never escalate"
+);
+assert.ok(
+  client.includes("Impact deviated from camera ray with no bullet near the shooter")
+    && client.includes("'SilentAim', 'silent-aim-dot', 3, 30000"),
+  "the escalation must sit alongside the strike path, not replace it"
+);
 assert.match(client, /state\.vehiclePoolBaselineReady/);
 assert.match(client, /yawDelta = Trusted\.math\.abs/);
 // The window is derived, not chosen: see the two-stage confirmation guard in

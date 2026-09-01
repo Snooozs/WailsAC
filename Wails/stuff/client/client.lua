@@ -806,7 +806,7 @@ local PROTECTED_DYNAMIC_FUNCTION_NAMES = {
     'GetCurrentPedWeapon', 'GetBestPedWeapon', 'GetWeaponObjectFromPed',
     'GetWeaponRecoilShakeAmplitude', 'GetAmmoInClip', 'GetMaxAmmo',
     'GetEntityPlayerIsFreeAimingAt', 'NetworkGetPlayerIndexFromPed', 'IsEntityAPed',
-    'IsPedAPlayer', 'IsPlayerFreeAiming', 'GetPedLastWeaponImpactCoord',
+    'IsPedAPlayer', 'IsPlayerFreeAiming', 'GetPedLastWeaponImpactCoord', 'IsBulletInArea',
     'GetWeapontypeGroup', 'GetDisabledControlNormal', 'GetGameplayCamRelativeHeading',
     'GetGameplayCamFov', 'GetCollisionNormalOfLastHitForEntity', 'IsUsingKeyboard',
     'IsGameplayCamShaking', 'IsPedInCover', 'GetModelDimensions', 'HasModelLoaded',
@@ -13317,10 +13317,21 @@ end)
                         + cameraDeltaY * shot.cameraDirection.y
                         + cameraDeltaZ * shot.cameraDirection.z) / cameraMagnitude
                     if dot < 0.82 then
-                        confirm(
-                            'SilentAim', 'silent-aim-dot', 3, 30000,
-                            Trusted.string.format('Repeated impact deviation from camera ray (dot %.3f)', dot)
-                        )
+                        -- Owner-authorised single-sample escalation: an impact off the camera ray
+                        -- with no bullet near the shooter at fire time reports immediately instead
+                        -- of waiting out the strike series. Strict false only - an unsampled or
+                        -- failed probe is nil and still has to earn the three strikes below.
+                        if shot.bulletNearby == false then
+                            report('SilentAim', Trusted.string.format(
+                                'Impact deviated from camera ray with no bullet near the shooter (dot %.3f)',
+                                dot
+                            ))
+                        else
+                            confirm(
+                                'SilentAim', 'silent-aim-dot', 3, 30000,
+                                Trusted.string.format('Repeated impact deviation from camera ray (dot %.3f)', dot)
+                            )
+                        end
                     end
                 end
             end
@@ -13436,6 +13447,27 @@ end)
                 local pitch = rotation.x * 0.017453292519943
                 local yaw = rotation.z * 0.017453292519943
                 local cosine = Trusted.math.abs(Trusted.math.cos(pitch))
+                -- Sampled here and not in the impact branch on purpose: by the time
+                -- CEventGunShotBulletImpact runs the projectile has always left a 5m radius, so the
+                -- answer would be worthless there. Tri-state - nil means the probe produced no
+                -- usable answer and must never escalate, only an explicit false does.
+                local bulletNearby = nil
+                do
+                    local shooterCoords = native('GetEntityCoords', nil, ped)
+                    if shooterCoords then
+                        local bulletOk, bulletFound = Trusted.pcall(
+                            privatePinnedNative('IsBulletInArea'),
+                            shooterCoords.x, shooterCoords.y, shooterCoords.z, 5.0, true
+                        )
+                        if bulletOk then
+                            if bulletFound == true or bulletFound == 1 then
+                                bulletNearby = true
+                            elseif bulletFound == false or bulletFound == 0 then
+                                bulletNearby = false
+                            end
+                        end
+                    end
+                end
                 state.shotData = {
                     cameraCoords = camera,
                     cameraDirection = {
@@ -13444,6 +13476,7 @@ end)
                         z = Trusted.math.sin(pitch),
                     },
                     mouseVelocity = state.mouseVelocity,
+                    bulletNearby = bulletNearby,
                 }
                 state.lastShotTime = shotAt
                 state.shotFired = true
