@@ -124,6 +124,56 @@ local WailsSessionSecurityPrivate = {
     detectionConfigHistory = {},
     detectionConfigHistoryTtlMs = 120000,
     legacyDetectionPolicy = {},
+    -- WaveShield applied these FXServer protections unconditionally. Wails binds each one to the
+    -- matching authenticated detection switch instead: a disabled/default policy changes no
+    -- gameplay, while an enabled policy closes event classes that stock FXServer does not expose
+    -- completely to Lua (most importantly REQUEST_CONTROL_EVENT). These filters are server-wide;
+    -- player-specific bypasses and one-shot action grants continue to govern the observable Lua
+    -- handlers, but cannot override an engine routing decision.
+    fxServerDetectionProtections = {
+        {
+            detection = 'AntiRequestControl',
+            convar = 'sv_filterRequestControl',
+            enabledValue = '4',
+            defaultValue = '0',
+            setter = SetConvar,
+        },
+        {
+            detection = 'AntiRequestControl',
+            convar = 'sv_enableNetworkedScriptEntityStates',
+            enabledValue = 'false',
+            defaultValue = 'true',
+            setter = SetConvar,
+        },
+        {
+            detection = 'AntiSoundExploits',
+            convar = 'sv_enableNetworkedSounds',
+            enabledValue = 'false',
+            defaultValue = 'true',
+            setter = SetConvar,
+        },
+        {
+            detection = 'AntiBombVehicles',
+            convar = 'sv_enableNetworkedPhoneExplosions',
+            enabledValue = 'false',
+            defaultValue = 'false',
+            setter = SetConvar,
+        },
+        {
+            detection = 'AntiRagdollExploit',
+            convar = 'game_sanitizeRagdollEvents',
+            enabledValue = 'true',
+            defaultValue = 'true',
+            setter = SetConvarReplicated,
+            forceWriteWhenEnabled = true,
+        },
+    },
+    fxServerDetectionProtectionRetryScheduled = false,
+    fxServerDetectionProtectionRetryConfiguration = {},
+    -- Admission must not open while an authenticated policy expects an engine-level protection
+    -- that has not yet been read back successfully. A bounded retry may repair it, but until then
+    -- the effective FXServer state and the policy snapshot disagree.
+    fxServerDetectionProtectionsReady = true,
     detectionConfigHistoryMax = 32,
     protectionHardLockReason = nil,
     controlPlaneSessionMode = nil,
@@ -162,6 +212,11 @@ local WailsSessionSecurityPrivate = {
     controlPlaneResyncGeneration = 0,
     controlPlaneConnectionEpoch = 0,
     controlPlanePolicyRevision = 0,
+    -- Local generation for runtime decisions derived from the authenticated policy. Unlike the
+    -- Panel revision this advances on every accepted commit, including the initial non-broadcast
+    -- commit and a same-revision reconnect, so no cached bypass answer can survive a replacement
+    -- of RuntimeSettings.BypassGroups.
+    gameplayBypassPolicyGeneration = 0,
     policySyncInFlight = false,
     banRefreshInFlight = false,
     -- The initial health snapshot must be taken after the first refresh attempt actually returns.
@@ -383,6 +438,165 @@ local WailsSessionSecurityPrivate = {
     webrtcSignalingTtlMs = 300000,
     webrtcClosingTtlMs = 15000,
 }
+function WailsSessionSecurityPrivate.readFxServerDetectionProtection(rule)
+    local missingMarker = '__wails_unset__:' .. rule.convar
+    local ok, value = pcall(GetConvar, rule.convar, missingMarker)
+    if not ok or type(value) ~= 'string' then return false, nil, false end
+    local explicitlySet = value ~= missingMarker
+    if not explicitlySet then value = rule.defaultValue end
+    return true, value, explicitlySet
+end
+function WailsSessionSecurityPrivate.captureFxServerDetectionProtectionBaselines()
+    for _, rule in ipairs(WailsSessionSecurityPrivate.fxServerDetectionProtections) do
+        local ok, value, explicitlySet =
+            WailsSessionSecurityPrivate.readFxServerDetectionProtection(rule)
+        rule.baselineKnown = ok == true
+        rule.baselineValue = ok and value or nil
+        rule.baselineExplicitlySet = ok and explicitlySet == true
+        rule.managed = false
+    end
+end
+function WailsSessionSecurityPrivate.writeFxServerDetectionProtection(rule, value, requireExplicit)
+    local setOk = pcall(rule.setter, rule.convar, value)
+    local readOk, actualValue, explicitlySet =
+        WailsSessionSecurityPrivate.readFxServerDetectionProtection(rule)
+    return setOk and readOk and actualValue == value
+        and (requireExplicit ~= true or explicitlySet == true)
+end
+function WailsSessionSecurityPrivate.reconcileFxServerDetectionProtections(configuration, allowRetry)
+    configuration = type(configuration) == 'table' and configuration or {}
+    local retryConfiguration = {}
+    for _, rule in ipairs(WailsSessionSecurityPrivate.fxServerDetectionProtections) do
+        retryConfiguration[rule.detection] = configuration[rule.detection] == true
+    end
+    WailsSessionSecurityPrivate.fxServerDetectionProtectionRetryConfiguration = retryConfiguration
+
+    local allApplied = true
+    for _, rule in ipairs(WailsSessionSecurityPrivate.fxServerDetectionProtections) do
+        local shouldProtect = retryConfiguration[rule.detection] == true
+        local readOk, currentValue, explicitlySet =
+            WailsSessionSecurityPrivate.readFxServerDetectionProtection(rule)
+        -- Capture the current value whenever Wails is about to (re-)enter an enabled policy from
+        -- an unmanaged state. This also repairs an unknown startup baseline. More importantly, if
+        -- an administrator changed a previously Wails-owned value and Wails deliberately yielded
+        -- ownership, that admin value becomes the next restore baseline instead of the stale boot
+        -- value. An already-enabled admin-owned target remains unmanaged and is simply preserved.
+        if shouldProtect and rule.managed ~= true and readOk then
+            rule.baselineKnown = true
+            rule.baselineValue = currentValue
+            rule.baselineExplicitlySet = explicitlySet == true
+        end
+        if not readOk then
+            if shouldProtect or rule.managed == true then
+                allApplied = false
+                print(('[Wails] Could not read FXServer protection convar %s.'):format(rule.convar))
+            end
+        elseif shouldProtect and rule.baselineKnown ~= true then
+            allApplied = false
+            print(('[Wails] Could not capture FXServer protection baseline %s.'):format(rule.convar))
+        elseif shouldProtect then
+            local requiresWrite = currentValue ~= rule.enabledValue
+                or (rule.forceWriteWhenEnabled == true and not explicitlySet)
+            if requiresWrite then
+                -- Ownership begins with the setter attempt, not with its readback. The setter may
+                -- have changed the engine successfully while only the verification read failed;
+                -- keeping managed=true makes the retry and a later disable restore the baseline.
+                rule.managed = true
+                local applied = WailsSessionSecurityPrivate.writeFxServerDetectionProtection(
+                    rule,
+                    rule.enabledValue,
+                    rule.forceWriteWhenEnabled == true
+                )
+                if not applied then
+                    allApplied = false
+                    print(('[Wails] Could not verify FXServer protection convar %s.'):format(rule.convar))
+                end
+            end
+        elseif rule.managed == true then
+            -- Do not overwrite a value changed by an administrator/another resource while Wails
+            -- was active. Restore only the exact value Wails itself still owns.
+            if currentValue ~= rule.enabledValue or currentValue == rule.baselineValue then
+                rule.managed = false
+            else
+                local restored = WailsSessionSecurityPrivate.writeFxServerDetectionProtection(
+                    rule,
+                    rule.baselineValue,
+                    rule.baselineExplicitlySet == true
+                )
+                if restored then
+                    rule.managed = false
+                else
+                    allApplied = false
+                    print(('[Wails] Could not verify restored FXServer convar %s.'):format(rule.convar))
+                end
+            end
+        end
+    end
+    WailsSessionSecurityPrivate.fxServerDetectionProtectionsReady = allApplied
+    if not allApplied and allowRetry ~= false then
+        WailsSessionSecurityPrivate.scheduleFxServerDetectionProtectionRetry()
+    end
+    return allApplied
+end
+function WailsSessionSecurityPrivate.failFxServerDetectionProtection(reason)
+    WailsSessionSecurityPrivate.fxServerDetectionProtectionRetryScheduled = false
+    WailsSessionSecurityPrivate.fxServerDetectionProtectionsReady = false
+    print('[Wails] ' .. tostring(reason))
+    local lock = WailsSessionSecurityPrivate.lockProtectionGate
+    if type(lock) == 'function' then
+        lock('FXServer detection protection could not be applied consistently', true)
+    end
+end
+function WailsSessionSecurityPrivate.scheduleFxServerDetectionProtectionRetry()
+    if WailsSessionSecurityPrivate.fxServerDetectionProtectionRetryScheduled then return end
+    WailsSessionSecurityPrivate.fxServerDetectionProtectionRetryScheduled = true
+    local started = pcall(CreateThread, function()
+        local workerOk, applied = pcall(function()
+            for attempt = 1, 3 do
+                Wait(attempt * 500)
+                local retryConfiguration =
+                    WailsSessionSecurityPrivate.fxServerDetectionProtectionRetryConfiguration
+                if WailsSessionSecurityPrivate.reconcileFxServerDetectionProtections(
+                    retryConfiguration,
+                    false
+                ) then
+                    return true
+                end
+            end
+            return false
+        end)
+        if workerOk and applied == true then
+            WailsSessionSecurityPrivate.fxServerDetectionProtectionRetryScheduled = false
+            local open = WailsSessionSecurityPrivate.openProtectionGate
+            if type(open) == 'function' then open() end
+            return
+        end
+        WailsSessionSecurityPrivate.failFxServerDetectionProtection(
+            workerOk
+                and 'FXServer detection protection could not be verified after three retries.'
+                or 'FXServer detection protection retry worker crashed.'
+        )
+    end)
+    if not started then
+        WailsSessionSecurityPrivate.failFxServerDetectionProtection(
+            'Could not start FXServer detection protection retry worker.'
+        )
+    end
+end
+function WailsSessionSecurityPrivate.restoreFxServerDetectionProtectionBaselines()
+    -- A resource-stop handler cannot yield safely. Retry synchronously so a transient readback or
+    -- one ignored setter call does not leave Wails' engine target behind as the next start's fake
+    -- baseline. Full FXServer shutdown makes a remaining process-local value irrelevant, while a
+    -- resource restart/deploy benefits from these bounded attempts.
+    for _ = 1, 3 do
+        if WailsSessionSecurityPrivate.reconcileFxServerDetectionProtections({}, false) then
+            return true
+        end
+    end
+    print('[Wails] Could not restore every FXServer detection protection before resource stop.')
+    return false
+end
+WailsSessionSecurityPrivate.captureFxServerDetectionProtectionBaselines()
 function WailsSessionSecurityPrivate.enableFxServerNetworkEventObservation()
     -- This convar only exposes the server-side net-game-event callbacks consumed below. It does
     -- not filter or cancel gameplay by itself. Every cancellation remains behind the exact
@@ -390,6 +604,11 @@ function WailsSessionSecurityPrivate.enableFxServerNetworkEventObservation()
     SetConvar('sv_experimentalNetGameEventHandler', 'true')
 end
 WailsSessionSecurityPrivate.enableFxServerNetworkEventObservation()
+AddEventHandler('onResourceStop', function(stoppedResource)
+    if stoppedResource == resourceName then
+        WailsSessionSecurityPrivate.restoreFxServerDetectionProtectionBaselines()
+    end
+end)
 function WailsSessionSecurityPrivate.timerDelta(later, earlier)
     local delta = ((later % WailsSessionSecurityPrivate.timerModulus) - (earlier % WailsSessionSecurityPrivate.timerModulus))
         % WailsSessionSecurityPrivate.timerModulus
@@ -2261,8 +2480,11 @@ function WailsSessionSecurityPrivate.commitPolicySnapshot(snapshot, broadcast)
     detectionConfig = snapshot.configuration
     WailsSessionSecurityPrivate.legacyDetectionPolicy = snapshot.legacyDetectionPolicy
     Wails.RuntimeSettings = snapshot.runtimeSettings
+    WailsSessionSecurityPrivate.gameplayBypassPolicyGeneration =
+        WailsSessionSecurityPrivate.gameplayBypassPolicyGeneration + 1
     -- Before the snapshot dump, so a policy that just turned diagnostics on shows its own arrival.
     WailsSessionSecurityPrivate.applyRuntimeAdminSettings(snapshot.runtimeSettings)
+    WailsSessionSecurityPrivate.reconcileFxServerDetectionProtections(detectionConfig)
     WailsSessionSecurityPrivate.logPolicySnapshot(snapshot, 'policy applied')
     gameplayProofEnabled = effectiveGameplayProofEnabled
     WailsSessionSecurityPrivate.controlPlanePolicyRevision = snapshot.policyRevision
@@ -4553,6 +4775,8 @@ end
 WailsSessionSecurityPrivate.isProtectionReadyForAdmission = function(requireOpenGate)
     if (requireOpenGate ~= false and not protectionGateOpen)
         or WailsSessionSecurityPrivate.protectionHardLockReason
+        or WailsSessionSecurityPrivate.fxServerDetectionProtectionsReady ~= true
+        or WailsSessionSecurityPrivate.fxServerDetectionProtectionRetryScheduled
         or not WailsSessionSecurityPrivate.requiredServerPermissionsReady
         or not WailsSessionSecurityPrivate.authConfigurationReady
         or not WailsSessionSecurityPrivate.policySynchronized
@@ -4582,6 +4806,7 @@ local function openProtectionGate()
     logOk('Anticheat started successfully.')
     return true
 end
+WailsSessionSecurityPrivate.openProtectionGate = openProtectionGate
 
 -- ---------------------------------------------------------------------------
 -- Auth handshake + WebSocket session (see stuff/server/ingress.js) — reconnects
@@ -14408,6 +14633,7 @@ end)
     local serverMovementStrikes = {}
     local dropSnapshots = {}
     local soundDedup = {}
+    local bypassScopeCache = {}
     local observedConfigRevision = WailsSessionSecurityPrivate.detectionConfigRevision
 
     local projectileExplosionTypes = {
@@ -14493,10 +14719,38 @@ end)
     end
 
     -- Scoped to the detection being enforced, so a group exempted from NoClip alone does not
-    -- also silence Teleport or SpeedHack coming out of this same lane.
+    -- also silence Teleport or SpeedHack coming out of this same lane. Entity/movement hot paths
+    -- ask about several scopes per player, so cache each answer for at most one second. Policy
+    -- revision and connection-epoch changes invalidate it immediately; the short TTL preserves
+    -- live ACE changes without repeating identifier/group scans for every network event.
     local function bypassed(src, detectionType)
+        if type(detectionType) ~= 'string' or detectionType == '' then return false end
         src = validPlayer(src)
-        return src ~= nil and WailsSessionSecurityPrivate.hasGameplayBypass(src, detectionType)
+        if src == nil then return false end
+        local now = GetGameTimer()
+        local revision = WailsSessionSecurityPrivate.gameplayBypassPolicyGeneration
+        local connectionEpoch = WailsSessionSecurityPrivate.connectionEpochs[src] or 0
+        local cached = bypassScopeCache[src]
+        if not cached or cached.revision ~= revision or cached.connectionEpoch ~= connectionEpoch
+            or WailsSessionSecurityPrivate.timerElapsed(now, cached.checkedAt) > 1000
+        then
+            cached = {
+                revision = revision,
+                connectionEpoch = connectionEpoch,
+                checkedAt = now,
+                scopes = {},
+            }
+            bypassScopeCache[src] = cached
+        end
+        local cachedResult = cached.scopes[detectionType]
+        if cachedResult ~= nil then return cachedResult end
+        local result = WailsSessionSecurityPrivate.hasGameplayBypass(src, detectionType)
+        cached.scopes[detectionType] = result == true
+        return result == true
+    end
+
+    local function activeFor(src, detectionType)
+        return enabled(detectionType) and not bypassed(src, detectionType)
     end
 
     local function policyNumber(name)
@@ -14553,7 +14807,7 @@ end)
     -- Long-window aggregate guard for distributed low-and-slow abuse. It never bans by itself;
     -- generous limits only cancel the excess operation and write one bounded player devlog. The
     -- category-specific detections below still own all enforcement decisions and their switches.
-    local function aggregateRateExceeded(src, family, familyLimit)
+    local function aggregateRateExceeded(src, family, familyLimit, includeGlobalTotal)
         src = validPlayer(src)
         if not src then return false, 0 end
         local now = GetGameTimer()
@@ -14562,9 +14816,10 @@ end)
             state = { startedAt = now, total = 0, families = {}, logged = {} }
             aggregateRateWindows[src] = state
         end
-        state.total = state.total + 1
+        if includeGlobalTotal ~= false then state.total = state.total + 1 end
         state.families[family] = (state.families[family] or 0) + 1
-        local exceeded = state.total > 360 or state.families[family] > familyLimit
+        local exceeded = (includeGlobalTotal ~= false and state.total > 360)
+            or state.families[family] > familyLimit
         if exceeded and state.logged[family] ~= true then
             state.logged[family] = true
             logPlayerDev(src, ('cancelled aggregate low-rate %s spam family=%d total=%d/60s'):format(
@@ -14587,6 +14842,7 @@ end)
         trustedMovement[src] = nil
         serverMovementStrikes[src] = nil
         soundDedup[src] = nil
+        bypassScopeCache[src] = nil
         WailsSessionSecurityPrivate.clientMovementWitnesses[src] = nil
     end
 
@@ -14618,7 +14874,7 @@ end)
             playerName = GetPlayerName(src),
             identifiers = Wails.GetPlayerSecurityIdentifiers(src, true),
             connectionEpoch = WailsSessionSecurityPrivate.ensureConnectionEpoch(src),
-            gameplayBypass = bypassed(src),
+            suspiciousDropBypass = bypassed(src, 'SuspiciousDropReason'),
         }
     end
 
@@ -14644,6 +14900,7 @@ end)
                 trustedMovement = {}
                 serverMovementStrikes = {}
                 soundDedup = {}
+                bypassScopeCache = {}
                 observedConfigRevision = revision
             end
             local now = GetGameTimer()
@@ -14654,13 +14911,13 @@ end)
                 end
                 for _, playerId in ipairs(GetPlayers()) do
                     local src = tonumber(playerId)
-                    local isBypassed = src and bypassed(src) or false
                     if src and dropSnapshots[src] then
-                        dropSnapshots[src].gameplayBypass = isBypassed
+                        dropSnapshots[src].suspiciousDropBypass =
+                            bypassed(src, 'SuspiciousDropReason')
                     end
-                    local ped = src and not isBypassed and GetPlayerPed(src) or 0
+                    local ped = src and GetPlayerPed(src) or 0
                     if src and ped and ped ~= 0 and DoesEntityExist(ped) then
-                        if enabled('AntiSpoofedBullets') then
+                        if activeFor(src, 'AntiSpoofedBullets') then
                             local selected = GetSelectedPedWeapon(ped)
                             local history = weaponHistory[src]
                             if not history or history.current ~= selected then
@@ -14672,7 +14929,10 @@ end)
                                 }
                             end
                         end
-                        if sampleMovement and (enabled('Teleport') or enabled('SpeedHack') or enabled('NoClip')) then
+                        local teleportActive = activeFor(src, 'Teleport')
+                        local speedHackActive = activeFor(src, 'SpeedHack')
+                        local noClipActive = activeFor(src, 'NoClip')
+                        if sampleMovement and (teleportActive or speedHackActive or noClipActive) then
                             local current = readTrustedPlayerState(src)
                             local previous = trustedMovement[src]
                             if not current or current.status ~= 'ON_FOOT'
@@ -14728,9 +14988,9 @@ end)
                                     50.0,
                                     math.min(replicatedSpeed, 90.0) * math.min(elapsed, 2.0) + 25.0
                                 )
-                                local teleportCandidate = enabled('Teleport')
+                                local teleportCandidate = teleportActive
                                     and distance > teleportAllowedDistance
-                                local speedCandidate = enabled('SpeedHack') and type(current.speed) == 'number'
+                                local speedCandidate = speedHackActive and type(current.speed) == 'number'
                                     and current.speed > 15 and movementRate > 12
                                 local descending = dz < -1.5
                                 local fallVelocityObserved = descending
@@ -14739,10 +14999,10 @@ end)
                                         or (type(previous.verticalVelocity) == 'number'
                                             and previous.verticalVelocity < -1.5))
                                 local descentVelocityInconclusive = descending and not fallVelocityObserved
-                                local verticalNoClipCandidate = enabled('NoClip') and noClipStableOnFoot
+                                local verticalNoClipCandidate = noClipActive and noClipStableOnFoot
                                     and type(current.speed) == 'number'
                                     and movementRate > 8 and current.speed < 1.5 and dz > 1.5
-                                local horizontalNoClipCandidate = enabled('NoClip') and noClipStableOnFoot
+                                local horizontalNoClipCandidate = noClipActive and noClipStableOnFoot
                                     and type(current.speed) == 'number'
                                     and distance > 10 and movementRate > 12 and current.speed < 1.5
                                     and math.abs(dz) <= 1.5
@@ -14829,9 +15089,9 @@ end)
     end
 
     AddEventHandler('clearPedTasksEvent', function(sender, data)
-        if not enabled('AntiClearTasks') or type(data) ~= 'table' then return end
+        if type(data) ~= 'table' then return end
         sender = validPlayer(sender)
-        if not sender or bypassed(sender) then return end
+        if not sender or not activeFor(sender, 'AntiClearTasks') then return end
         local owner = foreignPlayerPed(sender, data.pedId)
         if not owner then return end
         CancelEvent()
@@ -14840,16 +15100,16 @@ end)
 
     AddEventHandler('giveWeaponEvent', function(sender, data)
         sender = validPlayer(sender)
-        if not sender or bypassed(sender) or type(data) ~= 'table' then return end
+        if not sender or type(data) ~= 'table' then return end
         local ped = type(data.pedId) == 'number' and NetworkGetEntityFromNetworkId(data.pedId) or 0
         local owner = ped ~= 0 and DoesEntityExist(ped) and IsPedAPlayer(ped)
             and NetworkGetEntityOwner(ped) or nil
         if owner and WailsSessionSecurityPrivate.hasActionGrant(owner, 'weapon') then return end
-        if owner == tonumber(sender) and enabled('AntiWeaponSpawner') then
+        if owner == tonumber(sender) and activeFor(sender, 'AntiWeaponSpawner') then
             CancelEvent()
             return ban(sender, 'AntiWeaponSpawner', 'Attempted to give a weapon to the sender ped: ' .. tostring(data.weaponType))
         end
-        if not enabled('GiveWeapon') then return end
+        if not activeFor(sender, 'GiveWeapon') then return end
         owner = foreignPlayerPed(sender, data.pedId)
         if not owner then return end
         CancelEvent()
@@ -14859,9 +15119,9 @@ end)
     end)
 
     local function handleRemoveWeapon(sender, data)
-        if not enabled('AntiRemoveWeapons') or type(data) ~= 'table' then return end
+        if type(data) ~= 'table' then return end
         sender = validPlayer(sender)
-        if not sender or bypassed(sender) then return end
+        if not sender or not activeFor(sender, 'AntiRemoveWeapons') then return end
         local owner = foreignPlayerPed(sender, data.pedId)
         if not owner then return end
         CancelEvent()
@@ -14872,8 +15132,10 @@ end)
 
     AddEventHandler('startProjectileEvent', function(sender, data)
         sender = validPlayer(sender)
-        if not sender or bypassed(sender) or type(data) ~= 'table' then return end
-        if (enabled('ProjectileWhitelist') or enabled('ProjectileLimiter'))
+        if not sender or type(data) ~= 'table' then return end
+        local projectileWhitelistActive = activeFor(sender, 'ProjectileWhitelist')
+        local projectileLimiterActive = activeFor(sender, 'ProjectileLimiter')
+        if (projectileWhitelistActive or projectileLimiterActive)
             and aggregateRateExceeded(sender, 'projectile', 72)
         then
             CancelEvent()
@@ -14881,11 +15143,11 @@ end)
         end
         local weaponHash = data.weaponHash
         local projectileAllowed = policyHashContains('WhiteListedProjectiles', weaponHash)
-        if enabled('ProjectileWhitelist') and not projectileAllowed then
+        if projectileWhitelistActive and not projectileAllowed then
             CancelEvent()
             return ban(sender, 'ProjectileWhitelist', 'Projectile weapon was not allowlisted: ' .. tostring(weaponHash))
         end
-        if enabled('ProjectileLimiter') then
+        if projectileLimiterActive then
             local exceeded, count = exceedsRate(
                 sender,
                 'projectile',
@@ -14904,12 +15166,31 @@ end)
 
     AddEventHandler('explosionEvent', function(sender, data)
         sender = validPlayer(sender)
-        if not sender or bypassed(sender) or type(data) ~= 'table' then return end
-        if WailsSessionSecurityPrivate.legacyDetectionPolicy.CancelAllExplosions == true then CancelEvent() end
+        if not sender or type(data) ~= 'table' then return end
+        if WailsSessionSecurityPrivate.legacyDetectionPolicy.CancelAllExplosions == true
+            and not bypassed(sender, 'CancelAllExplosions')
+        then
+            CancelEvent()
+        end
+        local explosionBlacklistActive = activeFor(sender, 'ExplosionBlacklist')
+        local invisibleExplosionActive = activeFor(sender, 'InvisibleExplosion')
+        local inaudibleExplosionActive = activeFor(sender, 'InaudibleExplosion')
+        local explosionLimiterActive = activeFor(sender, 'ExplosionLimiter')
+        local spawnExplosionActive = activeFor(sender, 'SpawnExplosion')
         local explosionType = tonumber(data.explosionType)
         if not explosionType then return end
-        local hasExplosionProvenance = WailsSessionSecurityPrivate.hasActionGrant(sender, 'entity')
-            or WailsSessionSecurityPrivate.consumeInstalledEntityIntent(sender, 'explosion', explosionType)
+        -- These one-shot capabilities only authorize SpawnExplosion. A bypassed/disabled spawn
+        -- rule, or a different explosion rule such as blacklist/limiter, must not consume a grant
+        -- intended for the next legitimate vehicle/object spawn. Consume both provenance sources
+        -- independently when this exact lane is active so neither one leaks to a later event.
+        local hasExplosionActionGrant = false
+        local hasInstalledExplosionIntent = false
+        if spawnExplosionActive then
+            hasExplosionActionGrant = WailsSessionSecurityPrivate.hasActionGrant(sender, 'entity')
+            hasInstalledExplosionIntent =
+                WailsSessionSecurityPrivate.consumeInstalledEntityIntent(sender, 'explosion', explosionType)
+        end
+        local hasExplosionProvenance = hasExplosionActionGrant or hasInstalledExplosionIntent
         if tonumber(data.damageScale or 0) <= 0
             or tonumber(data.f210 or 0) ~= 0
             or data.f190 == true
@@ -14921,27 +15202,27 @@ end)
         then
             return
         end
-        if (enabled('ExplosionBlacklist') or enabled('InvisibleExplosion') or enabled('InaudibleExplosion')
-            or enabled('ExplosionLimiter') or enabled('SpawnExplosion'))
+        if (explosionBlacklistActive or invisibleExplosionActive or inaudibleExplosionActive
+            or explosionLimiterActive or spawnExplosionActive)
             and aggregateRateExceeded(sender, 'explosion', 60)
         then
             CancelEvent()
             return
         end
         local blacklistedExplosion = policyListContains('BlackListedExplosions', explosionType)
-        if enabled('ExplosionBlacklist') and blacklistedExplosion then
+        if explosionBlacklistActive and blacklistedExplosion then
             CancelEvent()
             return ban(sender, 'ExplosionBlacklist', 'Blacklisted explosion type: ' .. tostring(explosionType))
         end
-        if enabled('InvisibleExplosion') and data.isInvisible == true then
+        if invisibleExplosionActive and data.isInvisible == true then
             CancelEvent()
             return ban(sender, 'InvisibleExplosion', 'Invisible explosion type: ' .. tostring(explosionType))
         end
-        if enabled('InaudibleExplosion') and data.isAudible == false then
+        if inaudibleExplosionActive and data.isAudible == false then
             CancelEvent()
             return ban(sender, 'InaudibleExplosion', 'Inaudible explosion type: ' .. tostring(explosionType))
         end
-        if enabled('ExplosionLimiter') then
+        if explosionLimiterActive then
             local exceeded, count = exceedsRate(
                 sender,
                 'explosion',
@@ -14955,7 +15236,7 @@ end)
         end
         local weaponHash = tonumber(data.f164) or 0
         if weaponHash < 0 then weaponHash = weaponHash + 4294967296 end
-        if enabled('SpawnExplosion')
+        if spawnExplosionActive
             and not hasExplosionProvenance
             and explosionType ~= 34
             and ignoredExplosionWeaponHashes[weaponHash] ~= true
@@ -14974,28 +15255,40 @@ end)
             return
         end
         sender = validPlayer(sender)
-        if sender and not bypassed(sender) then CancelEvent() end
+        if sender and not bypassed(sender, 'CancelAllFires') then CancelEvent() end
     end)
 
     AddEventHandler('ptFxEvent', function(sender, data)
         sender = validPlayer(sender)
-        if not sender or bypassed(sender) or type(data) ~= 'table' then return end
-        local hasParticleProvenance = WailsSessionSecurityPrivate.hasActionGrant(sender, 'entity')
-            or WailsSessionSecurityPrivate.consumeInstalledEntityIntent(sender, 'particle', data.effectHash)
-        if (enabled('ParticleWhitelist') or enabled('AttachedParticle') or enabled('ParticleScale')
-            or enabled('SpawnParticle')) and aggregateRateExceeded(sender, 'particle', 90)
+        if not sender or type(data) ~= 'table' then return end
+        local particleWhitelistActive = activeFor(sender, 'ParticleWhitelist')
+        local attachedParticleActive = activeFor(sender, 'AttachedParticle')
+        local particleScaleActive = activeFor(sender, 'ParticleScale')
+        local spawnParticleActive = activeFor(sender, 'SpawnParticle')
+        -- As above, only SpawnParticle consumes spawn provenance. Exact bypasses for that lane must
+        -- not spend a shared entity grant while another particle rule merely observes this event.
+        local hasParticleActionGrant = false
+        local hasInstalledParticleIntent = false
+        if spawnParticleActive then
+            hasParticleActionGrant = WailsSessionSecurityPrivate.hasActionGrant(sender, 'entity')
+            hasInstalledParticleIntent =
+                WailsSessionSecurityPrivate.consumeInstalledEntityIntent(sender, 'particle', data.effectHash)
+        end
+        local hasParticleProvenance = hasParticleActionGrant or hasInstalledParticleIntent
+        if (particleWhitelistActive or attachedParticleActive or particleScaleActive
+            or spawnParticleActive) and aggregateRateExceeded(sender, 'particle', 90)
         then
             CancelEvent()
             return
         end
         local particleAllowed = policyHashContains('WhiteListedParticles', data.effectHash)
-        if enabled('ParticleWhitelist') and data.effectHash ~= nil and data.assetHash ~= nil
+        if particleWhitelistActive and data.effectHash ~= nil and data.assetHash ~= nil
             and not particleAllowed
         then
             CancelEvent()
             return ban(sender, 'ParticleWhitelist', 'Particle was not allowlisted: ' .. tostring(data.effectHash))
         end
-        if enabled('AttachedParticle') and type(data.entityNetId) == 'number' and data.entityNetId ~= 0 then
+        if attachedParticleActive and type(data.entityNetId) == 'number' and data.entityNetId ~= 0 then
             local entity = NetworkGetEntityFromNetworkId(data.entityNetId)
             if entity and entity ~= 0 and DoesEntityExist(entity)
                 and NetworkGetEntityOwner(entity) ~= sender
@@ -15005,11 +15298,11 @@ end)
             end
         end
         local scale = tonumber(data.scale)
-        if enabled('ParticleScale') and scale and scale > policyNumber('MaxParticleScale') then
+        if particleScaleActive and scale and scale > policyNumber('MaxParticleScale') then
             CancelEvent()
             return ban(sender, 'ParticleScale', ('Particle scale exceeded limit: %.2f'):format(scale))
         end
-        if enabled('SpawnParticle') and not hasParticleProvenance and not particleAllowed then
+        if spawnParticleActive and not hasParticleProvenance and not particleAllowed then
             CancelEvent()
             return ban(sender, 'SpawnParticle', 'Created an unattributed particle: ' .. tostring(data.effectHash))
         end
@@ -15020,9 +15313,14 @@ end)
 
     AddEventHandler('weaponDamageEvent', function(sender, data)
         sender = validPlayer(sender)
-        if not sender or bypassed(sender) or type(data) ~= 'table' then return end
-        if (enabled('AntiKill') or enabled('AntiSuperPunch') or enabled('AntiSpoofedBullets')
-            or enabled('Anti-Invincible V2')) and aggregateRateExceeded(sender, 'damage', 300)
+        if not sender or type(data) ~= 'table' then return end
+        local antiKillActive = activeFor(sender, 'AntiKill')
+        local antiSuperPunchActive = activeFor(sender, 'AntiSuperPunch')
+        local antiSpoofedBulletsActive = activeFor(sender, 'AntiSpoofedBullets')
+        local senderDamageAggregateCounted = antiKillActive or antiSuperPunchActive
+            or antiSpoofedBulletsActive
+        if senderDamageAggregateCounted
+            and aggregateRateExceeded(sender, 'damage', 300)
         then
             CancelEvent()
             return
@@ -15037,15 +15335,17 @@ end)
         local damageTime = tonumber(data.damageTime) or 0
         local fists = weaponType == 2725352035
         if (weaponType == 539292904
-                and WailsSessionSecurityPrivate.legacyDetectionPolicy.CancelAllExplosions == true)
+                and WailsSessionSecurityPrivate.legacyDetectionPolicy.CancelAllExplosions == true
+                and not bypassed(sender, 'CancelAllExplosions'))
             or (weaponType == 3750660587
-                and WailsSessionSecurityPrivate.legacyDetectionPolicy.CancelAllFires == true)
+                and WailsSessionSecurityPrivate.legacyDetectionPolicy.CancelAllFires == true
+                and not bypassed(sender, 'CancelAllFires'))
         then
             CancelEvent()
             return
         end
 
-        if enabled('AntiKill') and (
+        if antiKillActive and (
             (data.silenced and damage == 0 and (fists or weaponType == 3452007600))
             or (data.silenced and weaponType == 849905853 and damage == 0 and (flags == 513 or flags == 1))
             or (data.silenced and weaponType == 1003267566 and flags == 1581104)
@@ -15069,7 +15369,7 @@ end)
             ))
         end
 
-        if enabled('AntiKill') and fists and flags == 454 and damage == 0
+        if antiKillActive and fists and flags == 454 and damage == 0
             and hitComponent == 20 and damageType == 3
         then
             local exceeded = exceedsRate(sender, 'anti-kill:stealth', 3, 5000)
@@ -15096,7 +15396,7 @@ end)
                 victims[#victims + 1] = { at = os.time(), target = targetOwner }
             end
         end
-        if enabled('AntiKill') and fists and flags == 522 and hitEntity ~= 0
+        if antiKillActive and fists and flags == 522 and hitEntity ~= 0
             and DoesEntityExist(hitEntity) and senderPed ~= 0
             and #(GetEntityCoords(senderPed) - GetEntityCoords(hitEntity)) > 5.0
         then
@@ -15106,7 +15406,7 @@ end)
                 return ban(sender, 'AntiKill', 'Repeated impossible-distance unarmed hits')
             end
         end
-        if enabled('AntiSuperPunch') and fists then
+        if antiSuperPunchActive and fists then
             local impossiblePlayerPunch = parentGlobalId == 0 and damageType == 3 and damage > 500
             local impossibleVehiclePunch = data.hasImpactDir == true and damageType == 1 and damage > 400
                 and hitEntity ~= 0 and DoesEntityExist(hitEntity) and GetEntityType(hitEntity) == 2
@@ -15122,7 +15422,7 @@ end)
         local spoofCandidate = parentGlobalId == 0 and (damageType == 3 or damageType == 10)
             and (flags == 513 or flags == 1 or normalizedPayload == 911657153)
             and data.f133 ~= true and ignoredSpoofedBulletWeapons[normalizedPayload] ~= true
-        if enabled('AntiSpoofedBullets') and spoofCandidate and selectedWeapon ~= 0
+        if antiSpoofedBulletsActive and spoofCandidate and selectedWeapon ~= 0
             and not WailsSessionSecurityPrivate.hasActionGrant(sender, 'weapon')
         then
             local history = weaponHistory[sender]
@@ -15177,9 +15477,21 @@ end)
             local target = targetPed and targetPed ~= 0 and DoesEntityExist(targetPed)
                 and IsPedAPlayer(targetPed) and validPlayer(NetworkGetEntityOwner(targetPed)) or nil
             if target and target ~= sender and not IsEntityDead(targetPed)
-                and not bypassed(target)
+                and activeFor(target, 'Anti-Invincible V2')
                 and not WailsSessionSecurityPrivate.hasActionGrant(target, 'protection')
             then
+                -- This detection belongs to the target, not the attacker. Keep its thread budget
+                -- behind the target's exact bypass/grant checks. Count the global total here only
+                -- when no active sender-side damage lane already counted this same event.
+                if aggregateRateExceeded(
+                    sender,
+                    'damage:invincible',
+                    300,
+                    not senderDamageAggregateCounted
+                ) then
+                    CancelEvent()
+                    return
+                end
                 local before = GetEntityHealth(targetPed) + GetPedArmour(targetPed)
                 local targetEpoch = WailsSessionSecurityPrivate.connectionEpochs[target]
                 local state = invincibleShots[target]
@@ -15198,12 +15510,11 @@ end)
                 local sequence = state.sequence
                 CreateThread(function()
                     Wait(800)
-                    if not enabled('Anti-Invincible V2')
+                    if not activeFor(target, 'Anti-Invincible V2')
                         or WailsSessionSecurityPrivate.connectionEpochs[target] ~= targetEpoch
                         or GetPlayerName(target) == nil
                         or not DoesEntityExist(targetPed)
                         or IsEntityDead(targetPed)
-                        or bypassed(target)
                         or WailsSessionSecurityPrivate.hasActionGrant(target, 'protection')
                     then
                         return
@@ -15266,31 +15577,31 @@ end)
         return false, count
     end
 
-    local function entityFamilyEnabled(entityType)
+    -- Player/script population (types 6/7) has a different trust model from ambient AI
+    -- population (type 5). Keep the normal entity families free of the AIv2 switches so an
+    -- independently enabled AI rule cannot sanitize a script entity or consume its one-shot
+    -- integration provenance before the dedicated Type-5 branch has even been selected.
+    local function playerScriptEntityFamilyActiveFor(sender, entityType)
         if entityType == 2 then
-            return enabled('SpawnVehicle')
-                or enabled('SpawnVehicleAI')
-                or enabled('VehicleBlacklist')
-                or enabled('VehicleWhitelist')
-                or enabled('VehicleLimiter')
-                or enabled('AntiThrowVehicles')
-                or WailsSessionSecurityPrivate.legacyDetectionPolicy.DisableNPCPopulation == true
+            return activeFor(sender, 'SpawnVehicle')
+                or activeFor(sender, 'VehicleBlacklist')
+                or activeFor(sender, 'VehicleWhitelist')
+                or activeFor(sender, 'VehicleLimiter')
+                or activeFor(sender, 'AntiThrowVehicles')
         end
         if entityType == 1 then
-            return enabled('SpawnPed')
-                or enabled('SpawnPedAI')
-                or enabled('PedBlacklist')
-                or enabled('PedWhitelist')
-                or enabled('PedLimiter')
-                or WailsSessionSecurityPrivate.legacyDetectionPolicy.DisableNPCPopulation == true
+            return activeFor(sender, 'SpawnPed')
+                or activeFor(sender, 'PedBlacklist')
+                or activeFor(sender, 'PedWhitelist')
+                or activeFor(sender, 'PedLimiter')
         end
         if entityType == 3 then
-            return enabled('SpawnObject')
-                or enabled('ObjectBlacklist')
-                or enabled('ObjectWhitelist')
-                or enabled('ObjectLimiter')
+            return activeFor(sender, 'SpawnObject')
+                or activeFor(sender, 'ObjectBlacklist')
+                or activeFor(sender, 'ObjectWhitelist')
+                or activeFor(sender, 'ObjectLimiter')
         end
-        return entityType == 0 and enabled('AntiPickupSpawn')
+        return entityType == 0 and activeFor(sender, 'AntiPickupSpawn')
     end
 
     -- A driven or occupied vehicle is never an AntiThrowVehicles candidate. Re-check every seat
@@ -15305,20 +15616,58 @@ end)
         return false
     end
 
-    -- Network ownership can migrate after creation. Only keep sampling while both the original
-    -- creator and the current OneSync owner still identify the same connected player; an
-    -- incomplete or changed attribution is not sufficient evidence for AntiThrowVehicles.
-    local function vehicleRemainsAttributedToPlayer(vehicle, sender)
-        local currentReadOk, currentOwner = pcall(NetworkGetEntityOwner, vehicle)
-        local firstReadOk, firstOwner = pcall(NetworkGetFirstEntityOwner, vehicle)
+    -- Network ownership can migrate after creation. Both AIv2 prevention and AntiThrowVehicles
+    -- require current and first owner to remain bound to the same connected player. A failed or
+    -- incomplete read is inconclusive and must not cancel an entity.
+    local function entityRemainsAttributedToPlayer(entity, sender)
+        local currentReadOk, currentOwner = pcall(NetworkGetEntityOwner, entity)
+        local firstReadOk, firstOwner = pcall(NetworkGetFirstEntityOwner, entity)
         return currentReadOk and firstReadOk
             and validPlayer(currentOwner) == sender
             and currentOwner == sender
             and firstOwner == sender
     end
 
-    local function readAntiThrowVehicleSpeed(vehicle, sender)
-        if not enabled('AntiThrowVehicles') or not DoesEntityExist(vehicle)
+    local function vehicleRemainsAttributedToPlayer(vehicle, sender)
+        return entityRemainsAttributedToPlayer(vehicle, sender)
+    end
+
+    local function nativeResultIsTrue(value)
+        return value == true or value == 1
+    end
+
+    -- WaveShield's AIv2 vehicle path does not treat population type 5 by itself as malicious. It
+    -- additionally requires the entity to have been released by a script and to have been
+    -- player-owned. Preserve that stronger shape, add stable owner attribution and fail open
+    -- whenever a build-specific native is unavailable. WaveShield's alternative `train` condition
+    -- is deliberately omitted because an ordinary ambient train can satisfy it. This remains
+    -- prevention-only: replicated flags are not permanent-ban attribution.
+    local function hasVehicleAiV2Evidence(vehicle, sender)
+        if not vehicleRemainsAttributedToPlayer(vehicle, sender) then return false end
+        local markedReadOk, markedNoLongerNeeded = pcall(HasEntityBeenMarkedAsNoLongerNeeded, vehicle)
+        if not markedReadOk or not nativeResultIsTrue(markedNoLongerNeeded) then return false end
+
+        local ownedReadOk, ownedByPlayer = pcall(HasVehicleBeenOwnedByPlayer, vehicle)
+        if not ownedReadOk then return false end
+        if nativeResultIsTrue(ownedByPlayer) then return true, 'released-player-owned' end
+        return false
+    end
+
+    -- WaveShield's ped task branch contains expressly noisy fallbacks, waits inside entityCreating
+    -- and even documents that it sometimes deletes legitimate peds. Wails therefore uses only the
+    -- stable-owner + released marker here; the handler adds a bounded six-in-one-second threshold
+    -- before cancelling. Native failure remains untouched and this branch never bans.
+    local function hasPedAiV2Evidence(ped, sender)
+        if not entityRemainsAttributedToPlayer(ped, sender) then return false end
+        local playerReadOk, playerPed = pcall(IsPedAPlayer, ped)
+        if not playerReadOk or nativeResultIsTrue(playerPed) then return false end
+        local markedReadOk, markedNoLongerNeeded = pcall(HasEntityBeenMarkedAsNoLongerNeeded, ped)
+        return markedReadOk and nativeResultIsTrue(markedNoLongerNeeded)
+    end
+
+    local function readAntiThrowVehicleSpeed(vehicle, sender, expectedConnectionEpoch)
+        if WailsSessionSecurityPrivate.connectionEpochs[sender] ~= expectedConnectionEpoch
+            or not activeFor(sender, 'AntiThrowVehicles') or not DoesEntityExist(vehicle)
             or not vehicleRemainsAttributedToPlayer(vehicle, sender)
             or vehicleHasAnyOccupant(vehicle)
         then
@@ -15340,24 +15689,72 @@ end)
     AddEventHandler('entityCreating', function(entity)
         if not entity or entity == 0 or not DoesEntityExist(entity) then return end
         local sender = validPlayer(NetworkGetEntityOwner(entity))
-        if not sender or bypassed(sender) then return end
+        if not sender then return end
         local entityType = GetEntityType(entity)
-        if not entityFamilyEnabled(entityType) then return end
-        local populationType = GetEntityPopulationType(entity)
         local isPed = entityType == 1
         local isVehicle = entityType == 2
+        local spawnVehicleAiActive = isVehicle and activeFor(sender, 'SpawnVehicleAI')
+        local spawnPedAiActive = isPed and activeFor(sender, 'SpawnPedAI')
+        local disableNpcPopulation = (isPed or isVehicle)
+            and WailsSessionSecurityPrivate.legacyDetectionPolicy.DisableNPCPopulation == true
+            and not bypassed(sender, 'DisableNPCPopulation')
+        local playerScriptFamilyActive = playerScriptEntityFamilyActiveFor(sender, entityType)
+        if not playerScriptFamilyActive and not spawnVehicleAiActive and not spawnPedAiActive
+            and not disableNpcPopulation
+        then
+            return
+        end
+        local populationType = GetEntityPopulationType(entity)
         -- OneSync can briefly assign ambient population to a nearby player or expose an incomplete
-        -- population value while entityCreating is running. When Wails' authenticated policy
-        -- leaves NPC population enabled, population types 1-5 are gameplay population and must
-        -- never enter owner attribution or any Ped/Vehicle detection. Unknown/out-of-range state
-        -- for either family is likewise inconclusive and therefore left untouched.
+        -- population value while entityCreating is running. Types 1-4 are ordinary gameplay
+        -- population and never enter player-spawn attribution. Type 5 is isolated below for the
+        -- dedicated AIv2 switches before model reads or provenance consumption; it must not leak
+        -- into blacklist/whitelist/limiter decisions. Unknown/out-of-range state is inconclusive.
         if isPed or isVehicle then
             if type(populationType) ~= 'number' or populationType < 1 or populationType > 7 then return end
-            if populationType <= 5
-                and WailsSessionSecurityPrivate.legacyDetectionPolicy.DisableNPCPopulation ~= true
-            then
+            if populationType <= 4 then
+                if disableNpcPopulation then CancelEvent() end
                 return
             end
+            if populationType == 5 then
+                if disableNpcPopulation then
+                    CancelEvent()
+                    return
+                end
+
+                local aiActive = isVehicle and spawnVehicleAiActive or spawnPedAiActive
+                if not aiActive then return end
+                local hasAiEvidence, evidenceKind
+                if isVehicle then
+                    hasAiEvidence, evidenceKind = hasVehicleAiV2Evidence(entity, sender)
+                else
+                    hasAiEvidence = hasPedAiV2Evidence(entity, sender)
+                    -- Do not let a migrated/inconclusive sample advance the sender's burst bucket.
+                    if hasAiEvidence and entityRemainsAttributedToPlayer(entity, sender) then
+                        local exceeded, count = exceedsRate(sender, 'entity:ai-ped-marked', 6, 1000)
+                        hasAiEvidence = exceeded
+                        evidenceKind = ('released-burst-%d'):format(count)
+                    else
+                        hasAiEvidence = false
+                    end
+                end
+                -- Rebind immediately before cancellation: although this handler does not yield,
+                -- native reads are an external boundary and ownership may migrate independently.
+                if hasAiEvidence and DoesEntityExist(entity)
+                    and entityRemainsAttributedToPlayer(entity, sender)
+                then
+                    CancelEvent()
+                    logPlayerDev(sender, ('blocked %s Type-5 AIv2 signature from source=%s evidence=%s'):format(
+                        isVehicle and 'vehicle' or 'ped',
+                        tostring(sender),
+                        tostring(evidenceKind)
+                    ))
+                end
+                return
+            end
+            -- AIv2 is Type-5-only. With no normal player/script family active, types 6/7 must
+            -- return before model sanitization and before either one-shot provenance source.
+            if not playerScriptFamilyActive then return end
         end
         local firstOwner = NetworkGetFirstEntityOwner(entity)
         if firstOwner ~= sender then
@@ -15365,15 +15762,9 @@ end)
             CancelEvent()
             return
         end
+        if isPed and IsPedAPlayer(entity) then return end
 
         local isPlayerOrScriptVehicle = isVehicle and (populationType == 6 or populationType == 7)
-        local isAmbientAi = (((isVehicle and populationType ~= 4) or isPed)
-            and populationType ~= 6 and populationType ~= 7)
-        local isNonNeededEntity = (isVehicle or isPed) and populationType == 5
-        -- Preserve WaveShield's ambient-population boundary exactly. Type 5 entities remain in
-        -- scope for the dedicated AI checks below; ordinary ambient peds/vehicles never enter the
-        -- player-spawn blacklist, whitelist, limiter or attribution paths.
-        if (isPed or isVehicle) and isAmbientAi and not isNonNeededEntity then return end
         local model = GetEntityModel(entity)
         if model == 0 and entityType ~= 0 then
             CancelEvent()
@@ -15387,49 +15778,37 @@ end)
         local hasInstalledEntityIntent =
             WailsSessionSecurityPrivate.consumeInstalledEntityIntent(sender, entityType, model)
         local hasEntityProvenance = hasEntityActionGrant or hasInstalledEntityIntent
-        local vehicleLimiterApplies = enabled('VehicleLimiter') and isPlayerOrScriptVehicle
-        if (vehicleLimiterApplies or enabled('VehicleBlacklist') or enabled('VehicleWhitelist')
-            or enabled('PedLimiter') or enabled('PedBlacklist') or enabled('PedWhitelist')
-            or enabled('ObjectLimiter') or enabled('ObjectBlacklist') or enabled('ObjectWhitelist')
-            or enabled('SpawnVehicle') or enabled('SpawnPed') or enabled('SpawnObject'))
+        local vehicleLimiterApplies = activeFor(sender, 'VehicleLimiter') and isPlayerOrScriptVehicle
+        if (vehicleLimiterApplies or activeFor(sender, 'VehicleBlacklist')
+            or activeFor(sender, 'VehicleWhitelist') or activeFor(sender, 'PedLimiter')
+            or activeFor(sender, 'PedBlacklist') or activeFor(sender, 'PedWhitelist')
+            or activeFor(sender, 'ObjectLimiter') or activeFor(sender, 'ObjectBlacklist')
+            or activeFor(sender, 'ObjectWhitelist') or activeFor(sender, 'SpawnVehicle')
+            or activeFor(sender, 'SpawnPed') or activeFor(sender, 'SpawnObject'))
             and aggregateRateExceeded(sender, 'entity', 240)
         then
             CancelEvent()
             return
         end
 
-        if entityType == 0 and enabled('AntiPickupSpawn') then
+        if entityType == 0 and activeFor(sender, 'AntiPickupSpawn') then
             CancelEvent()
             return ban(sender, 'AntiPickupSpawn', 'Requested a network pickup: ' .. tostring(model))
         end
 
         if entityType == 2 then
-            -- Match WaveShield's AI-population boundary: this detection only has meaning after the
-            -- authenticated policy has disabled NPC population, and only Type 5 (no-longer-needed)
-            -- vehicles remain in scope. Types 6/7 are script/player owned; normal ambient AI is
-            -- intentionally never counted here.
-            if enabled('SpawnVehicleAI')
-                and WailsSessionSecurityPrivate.legacyDetectionPolicy.DisableNPCPopulation == true
-                and populationType == 5
-            then
-                local exceeded, count = exceedsRate(sender, 'entity:ai-vehicle', 6, 1000)
-                if exceeded then
-                    CancelEvent()
-                    return ban(sender, 'SpawnVehicleAI', ('Created %d non-script vehicles in one second'):format(count))
-                end
-            end
             local vehicleBlacklisted, blacklistedVehicle = policyHashContains('BlackListedVehicles', model)
             local vehicleAllowed = policyHashContains('WhiteListedVehicles', model)
             -- A population vehicle can be network-owned by a nearby player without that player
             -- having created it. Network ownership alone is therefore not ban attribution.
             -- Only population types 6/7 enter the player/script-created blacklist path; ambient
             -- types 1-5 remain untouched by VehicleBlacklist even when their model is listed.
-            if enabled('VehicleBlacklist') and vehicleBlacklisted and isPlayerOrScriptVehicle then
+            if activeFor(sender, 'VehicleBlacklist') and vehicleBlacklisted and isPlayerOrScriptVehicle then
                 CancelEvent()
                 if hasInstalledEntityIntent then return end
                 return ban(sender, 'VehicleBlacklist', 'Blacklisted vehicle: ' .. tostring(blacklistedVehicle))
             end
-            if enabled('VehicleWhitelist') and not vehicleAllowed then
+            if activeFor(sender, 'VehicleWhitelist') and not vehicleAllowed then
                 CancelEvent()
                 return ban(sender, 'VehicleWhitelist', 'Vehicle was not present in the legacy whitelist: ' .. tostring(model))
             end
@@ -15448,41 +15827,55 @@ end)
                     return ban(sender, 'VehicleLimiter', ('Created %d vehicles in five seconds'):format(count))
                 end
             end
-            if enabled('AntiThrowVehicles') and vehicleRemainsAttributedToPlayer(entity, sender)
+            if activeFor(sender, 'AntiThrowVehicles') and vehicleRemainsAttributedToPlayer(entity, sender)
                 and not vehicleHasAnyOccupant(entity)
             then
-                CreateThread(function()
-                    local speeds = {}
-                    for sample = 1, 4 do
-                        local speed = readAntiThrowVehicleSpeed(entity, sender)
-                        if speed == nil then return end
-                        speeds[sample] = speed
-                        if sample < 4 then Wait(200) end
-                    end
+                local senderConnectionEpoch = WailsSessionSecurityPrivate.connectionEpochs[sender]
+                if type(senderConnectionEpoch) == 'number' then
+                    CreateThread(function()
+                        local speeds = {}
+                        for sample = 1, 4 do
+                            local speed = readAntiThrowVehicleSpeed(
+                                entity,
+                                sender,
+                                senderConnectionEpoch
+                            )
+                            if speed == nil then return end
+                            speeds[sample] = speed
+                            if sample < 4 then Wait(200) end
+                        end
 
-                    local firstGain = speeds[2] - speeds[1]
-                    local secondGain = speeds[3] - speeds[2]
-                    local thirdGain = speeds[4] - speeds[3]
-                    -- Ordinary momentum after a player exits is safe. A clear slowdown at any
-                    -- point disproves sustained acceleration, while small positive corrections
-                    -- remain below the repeated-gain threshold.
-                    if firstGain <= -3.0 or secondGain <= -3.0 or thirdGain <= -3.0 then return end
-                    local repeatedSignificantAcceleration =
-                        (firstGain >= 4.0 and secondGain >= 4.0)
-                        or (secondGain >= 4.0 and thirdGain >= 4.0)
-                    local totalGain = speeds[4] - speeds[1]
-                    if repeatedSignificantAcceleration and totalGain >= 10.0 and speeds[4] >= 24.0 then
-                        DeleteEntity(entity)
-                        ban(sender, 'AntiThrowVehicles', (
-                            'Empty attributed vehicle repeatedly accelerated %.2fm/s -> %.2fm/s'
-                        ):format(
-                            speeds[1],
-                            speeds[4]
-                        ))
-                    end
-                end)
+                        local firstGain = speeds[2] - speeds[1]
+                        local secondGain = speeds[3] - speeds[2]
+                        local thirdGain = speeds[4] - speeds[3]
+                        -- Ordinary momentum after a player exits is safe. A clear slowdown at any
+                        -- point disproves sustained acceleration, while small positive corrections
+                        -- remain below the repeated-gain threshold.
+                        if firstGain <= -3.0 or secondGain <= -3.0 or thirdGain <= -3.0 then return end
+                        local repeatedSignificantAcceleration =
+                            (firstGain >= 4.0 and secondGain >= 4.0)
+                            or (secondGain >= 4.0 and thirdGain >= 4.0)
+                        local totalGain = speeds[4] - speeds[1]
+                        if repeatedSignificantAcceleration and totalGain >= 10.0 and speeds[4] >= 24.0
+                            and WailsSessionSecurityPrivate.connectionEpochs[sender]
+                                == senderConnectionEpoch
+                            and activeFor(sender, 'AntiThrowVehicles')
+                            and DoesEntityExist(entity)
+                            and vehicleRemainsAttributedToPlayer(entity, sender)
+                            and not vehicleHasAnyOccupant(entity)
+                        then
+                            DeleteEntity(entity)
+                            ban(sender, 'AntiThrowVehicles', (
+                                'Empty attributed vehicle repeatedly accelerated %.2fm/s -> %.2fm/s'
+                            ):format(
+                                speeds[1],
+                                speeds[4]
+                            ))
+                        end
+                    end)
+                end
             end
-            if enabled('SpawnVehicle') and (populationType == 6 or populationType == 7)
+            if activeFor(sender, 'SpawnVehicle') and (populationType == 6 or populationType == 7)
                 and not hasEntityProvenance
             then
                 CancelEvent()
@@ -15492,31 +15885,17 @@ end)
                 logDev(('legacy vehicle model=%s source=%s'):format(tostring(model), tostring(sender)))
             end
         elseif entityType == 1 then
-            if IsPedAPlayer(entity) then return end
-            if WailsSessionSecurityPrivate.legacyDetectionPolicy.DisableNPCPopulation == true
-                and populationType ~= 6 and populationType ~= 7
-            then
-                if enabled('SpawnPedAI') then
-                    local exceeded, count = exceedsRate(sender, 'entity:ai-ped', 6, 1000)
-                    if exceeded then
-                        CancelEvent()
-                        return ban(sender, 'SpawnPedAI', ('Created %d non-script peds in one second'):format(count))
-                    end
-                end
-                CancelEvent()
-                return
-            end
             local pedBlacklisted, blacklistedPed = policyHashContains('BlackListedPeds', model)
             local pedAllowed = policyHashContains('WhiteListedPeds', model)
-            if enabled('PedBlacklist') and pedBlacklisted and not pedAllowed then
+            if activeFor(sender, 'PedBlacklist') and pedBlacklisted and not pedAllowed then
                 CancelEvent()
                 return ban(sender, 'PedBlacklist', 'Blacklisted ped: ' .. tostring(blacklistedPed))
             end
-            if enabled('PedWhitelist') and not pedAllowed then
+            if activeFor(sender, 'PedWhitelist') and not pedAllowed then
                 CancelEvent()
                 return ban(sender, 'PedWhitelist', 'Ped was not present in the legacy whitelist: ' .. tostring(model))
             end
-            if enabled('PedLimiter') then
+            if activeFor(sender, 'PedLimiter') then
                 local exceeded, count = entityRateExceeded(
                     sender,
                     'ped',
@@ -15529,7 +15908,7 @@ end)
                     return ban(sender, 'PedLimiter', ('Created %d peds in five seconds'):format(count))
                 end
             end
-            if enabled('SpawnPed') and (populationType == 6 or populationType == 7)
+            if activeFor(sender, 'SpawnPed') and (populationType == 6 or populationType == 7)
                 and not hasEntityProvenance
             then
                 CancelEvent()
@@ -15541,15 +15920,15 @@ end)
         elseif entityType == 3 then
             local objectBlacklisted, blacklistedObject = policyHashContains('BlackListedObjects', model)
             local objectAllowed = policyHashContains('WhiteListedObjects', model)
-            if enabled('ObjectBlacklist') and objectBlacklisted and not objectAllowed then
+            if activeFor(sender, 'ObjectBlacklist') and objectBlacklisted and not objectAllowed then
                 CancelEvent()
                 return ban(sender, 'ObjectBlacklist', 'Blacklisted object: ' .. tostring(blacklistedObject))
             end
-            if enabled('ObjectWhitelist') and not objectAllowed then
+            if activeFor(sender, 'ObjectWhitelist') and not objectAllowed then
                 CancelEvent()
                 return ban(sender, 'ObjectWhitelist', 'Object was not present in the legacy whitelist: ' .. tostring(model))
             end
-            if enabled('ObjectLimiter') then
+            if activeFor(sender, 'ObjectLimiter') then
                 local exceeded, count = entityRateExceeded(
                     sender,
                     'object',
@@ -15562,7 +15941,7 @@ end)
                     return ban(sender, 'ObjectLimiter', ('Created %d objects in five seconds'):format(count))
                 end
             end
-            if enabled('SpawnObject') and not hasEntityProvenance then
+            if activeFor(sender, 'SpawnObject') and not hasEntityProvenance then
                 CancelEvent()
                 return ban(sender, 'SpawnObject', ('Created an unattributed player-owned object: %s'):format(
                     tostring(model)
@@ -15575,16 +15954,17 @@ end)
     end)
 
     AddEventHandler('startNetworkSyncedSceneEvent', function(sender, data)
-        if not enabled('AntiRequestControl') or type(data) ~= 'table' then return end
+        if type(data) ~= 'table' then return end
         sender = validPlayer(sender)
-        if not sender or bypassed(sender) then return end
+        if not sender or not activeFor(sender, 'AntiRequestControl') then return end
+        local pedEntities = data.pedEntities
+        if type(pedEntities) ~= 'table' or #pedEntities ~= 1 then return end
+        local firstPed = pedEntities[1]
+        if type(firstPed) ~= 'table' then return end
         if aggregateRateExceeded(sender, 'control-request', 60) then
             CancelEvent()
             return
         end
-        local pedEntities = data.pedEntities
-        local firstPed = type(pedEntities) == 'table' and pedEntities[1] or nil
-        if type(firstPed) ~= 'table' then return end
         local animation = tonumber(firstPed.animPartialHash) or 0
         local camera = tonumber(data.cameraAnimHash) or 0
         local exactBlacklistedAnimation = requestControlAnimHashes[animation] == true
@@ -15615,19 +15995,24 @@ end)
         if objectId then
             local entity = NetworkGetEntityFromNetworkId(objectId)
             if entity and entity ~= 0 and DoesEntityExist(entity) and NetworkGetEntityOwner(entity) ~= sender then
+                local entityType = GetEntityType(entity)
+                if entityType ~= 1 and entityType ~= 2 then return end
                 local exceeded, count = exceedsRate(sender, 'request-control', 3, 5000)
                 if exceeded then
                     CancelEvent()
-                    return ban(sender, 'AntiRequestControl', ('Requested foreign entity control %d times'):format(count))
+                    -- Current network ownership can migrate during legitimate synchronized
+                    -- scenes. It is sufficient to prevent and diagnose repeated foreign-control
+                    -- requests, but it is not creator/malice evidence for a permanent ban.
+                    logPlayerDev(sender, ('blocked %d repeated foreign-owner synced-scene requests'):format(count))
+                    return
                 end
             end
         end
     end)
 
     local function handleSoundExploit(sender, data)
-        if not enabled('AntiSoundExploits') then return end
         sender = validPlayer(sender)
-        if not sender or bypassed(sender) or type(data) ~= 'table' then return end
+        if not sender or not activeFor(sender, 'AntiSoundExploits') or type(data) ~= 'table' then return end
         if aggregateRateExceeded(sender, 'sound', 180) then
             CancelEvent()
             return
@@ -15656,9 +16041,8 @@ end)
     AddEventHandler('playSoundEvent', handleSoundExploit)
 
     local function handleBombVehicle(sender, data)
-        if not enabled('AntiBombVehicles') then return end
         sender = validPlayer(sender)
-        if not sender or bypassed(sender) then return end
+        if not sender or not activeFor(sender, 'AntiBombVehicles') then return end
         if WailsSessionSecurityPrivate.hasActionGrant(sender, 'entity') then return end
         CancelEvent()
         local exceeded, count = exceedsRate(sender, 'bomb-vehicle', 2, 5000)
@@ -15670,9 +16054,8 @@ end)
     AddEventHandler('WS_wails_requestPhoneExplosionEvent', handleBombVehicle)
 
     local function handleRagdollExploit(sender, data)
-        if not enabled('AntiRagdollExploit') then return end
         sender = validPlayer(sender)
-        if not sender or bypassed(sender) then return end
+        if not sender or not activeFor(sender, 'AntiRagdollExploit') then return end
         if WailsSessionSecurityPrivate.hasActionGrant(sender, 'entity') then return end
         CancelEvent()
         local exceeded, count = exceedsRate(sender, 'ragdoll-request', 2, 5000)
@@ -15684,13 +16067,12 @@ end)
     AddEventHandler('WS_wails_ragdollRequestEvent', handleRagdollExploit)
 
     local function handleEntityStateChange(sender, data)
-        if not enabled('AntiRequestControl') or type(data) ~= 'table'
-            or data.stateChangeName ~= 'SetExclusiveDriver'
+        if type(data) ~= 'table' or data.stateChangeName ~= 'SetExclusiveDriver'
         then
             return
         end
         sender = validPlayer(sender)
-        if not sender or bypassed(sender) then return end
+        if not sender or not activeFor(sender, 'AntiRequestControl') then return end
         if WailsSessionSecurityPrivate.hasActionGrant(sender, 'entity') then return end
         CancelEvent()
         local exceeded, count = exceedsRate(sender, 'exclusive-driver', 2, 5000)
@@ -15702,9 +16084,9 @@ end)
     AddEventHandler('WS_wails_scriptEntityStateChangeEvent', handleEntityStateChange)
 
     local function checkChatCrashPayload(sender, message)
-        if not enabled('ChatCrashPayload') or type(message) ~= 'string' then return end
+        if type(message) ~= 'string' then return end
         sender = validPlayer(sender)
-        if not sender or bypassed(sender) then return end
+        if not sender or not activeFor(sender, 'ChatCrashPayload') then return end
         local lowered = string.lower(message)
         local fragments = WailsSessionSecurityPrivate.legacyDetectionPolicy.ChatPayloadFragments
         if type(fragments) ~= 'table' or #fragments == 0 then fragments = { '<', 'img', 'src' } end
@@ -15741,7 +16123,7 @@ end)
                     end
                 end
             end
-            if suspicious and snapshot and snapshot.gameplayBypass ~= true then
+            if suspicious and snapshot and snapshot.suspiciousDropBypass ~= true then
                 WailsSessionSecurityPrivate.stageDisconnectedBan(
                     snapshot,
                     'SuspiciousDropReason',

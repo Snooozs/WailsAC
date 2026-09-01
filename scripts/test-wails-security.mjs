@@ -268,19 +268,76 @@ for (const toggle of ["Teleport", "SpeedHack", "Invisible", "InfiniteAmmo", "Exp
   assert.match(sharedTypes, new RegExp(`${toggle}: false`), `${toggle} must default to disabled`);
 }
 
-// SpawnVehicleAI is only meaningful once the authenticated policy has disabled ambient NPC
-// population. Mirror WaveShield's narrow Type-5 boundary so ordinary traffic never enters this
-// seven-vehicles-per-second ban counter.
-const spawnVehicleAiDetection = blockBetween(
+// WaveShield's AIv2 switches are independent from DisableNPCPopulation, but population type 5 is
+// ordinary ambient state and cannot be a ban verdict by itself. Keep normal script population in a
+// separate family, then let the dedicated Type-5 branch cancel only stronger released-entity
+// evidence. Type 5 and AI-only Type 6/7 must return before model reads or one-shot provenance.
+const playerScriptEntityActivation = blockBetween(
   server,
-  "-- Match WaveShield's AI-population boundary",
-  "local vehicleBlacklisted",
+  "local function playerScriptEntityFamilyActiveFor(sender, entityType)",
+  "-- A driven or occupied vehicle is never an AntiThrowVehicles candidate.",
+);
+assert.doesNotMatch(
+  playerScriptEntityActivation,
+  /SpawnVehicleAI|SpawnPedAI|DisableNPCPopulation/,
+  "AI-only and ambient-population policy must not activate the Type-6/7 script family",
+);
+const aiEvidenceHelpers = blockBetween(
+  server,
+  "local function entityRemainsAttributedToPlayer(entity, sender)",
+  "local function readAntiThrowVehicleSpeed(vehicle, sender, expectedConnectionEpoch)",
+);
+assert.match(aiEvidenceHelpers, /pcall\(HasEntityBeenMarkedAsNoLongerNeeded, vehicle\)/);
+assert.match(aiEvidenceHelpers, /pcall\(HasVehicleBeenOwnedByPlayer, vehicle\)/);
+assert.match(aiEvidenceHelpers, /pcall\(HasEntityBeenMarkedAsNoLongerNeeded, ped\)/);
+assert.doesNotMatch(
+  aiEvidenceHelpers,
+  /GetVehicleType|GetPedSpecificTaskType|GetCurrentPedWeapon/,
+  "known-noisy WaveShield train/task fallbacks must not become Wails enforcement evidence",
+);
+const aiPopulationDetection = blockBetween(
+  server,
+  "local spawnVehicleAiActive = isVehicle and activeFor(sender, 'SpawnVehicleAI')",
+  "local vehicleLimiterApplies",
 );
 assert.match(
-  spawnVehicleAiDetection,
-  /enabled\('SpawnVehicleAI'\)\s*\n\s*and WailsSessionSecurityPrivate\.legacyDetectionPolicy\.DisableNPCPopulation == true\s*\n\s*and populationType == 5/,
+  aiPopulationDetection,
+  /local spawnPedAiActive = isPed and activeFor\(sender, 'SpawnPedAI'\)/,
 );
-assert.doesNotMatch(spawnVehicleAiDetection, /enabled\('SpawnVehicleAI'\)[\s\S]*populationType ~= 6/);
+assert.match(
+  aiPopulationDetection,
+  /local playerScriptFamilyActive = playerScriptEntityFamilyActiveFor\(sender, entityType\)[\s\S]*not playerScriptFamilyActive and not spawnVehicleAiActive and not spawnPedAiActive/,
+);
+const type5AiBranch = blockBetween(
+  aiPopulationDetection,
+  "if populationType == 5 then",
+  "-- AIv2 is Type-5-only.",
+);
+assert.match(
+  type5AiBranch,
+  /if disableNpcPopulation then[\s\S]*CancelEvent\(\)[\s\S]*hasVehicleAiV2Evidence\(entity, sender\)[\s\S]*hasPedAiV2Evidence\(entity, sender\)[\s\S]*exceedsRate\(sender, 'entity:ai-ped-marked', 6, 1000\)[\s\S]*entityRemainsAttributedToPlayer\(entity, sender\)[\s\S]*CancelEvent\(\)/,
+);
+assert.doesNotMatch(
+  type5AiBranch,
+  /hasActionGrant|consumeInstalledEntityIntent|GetEntityModel|\bban\(|reportAndBanPlayer/,
+  "Type-5 ambient handling must neither consume script provenance nor issue a ban",
+);
+const type5OwnerRebinds = [...type5AiBranch.matchAll(/entityRemainsAttributedToPlayer\(entity, sender\)/g)]
+  .map((match) => match.index);
+const pedMarkedRate = type5AiBranch.indexOf("exceedsRate(sender, 'entity:ai-ped-marked', 6, 1000)");
+const type5Cancellation = type5AiBranch.lastIndexOf("CancelEvent()");
+assert.ok(
+  type5OwnerRebinds.length >= 2
+    && type5OwnerRebinds[0] < pedMarkedRate
+    && pedMarkedRate < type5OwnerRebinds[1]
+    && type5OwnerRebinds[1] < type5Cancellation,
+  "only a pre-rate stable Ped sample may count, and ownership must be rebound again before cancellation",
+);
+assert.match(
+  aiPopulationDetection,
+  /if not playerScriptFamilyActive then return end[\s\S]*local firstOwner = NetworkGetFirstEntityOwner\(entity\)[\s\S]*local model = GetEntityModel\(entity\)[\s\S]*hasActionGrant\(sender, 'entity'\)[\s\S]*consumeInstalledEntityIntent\(sender, entityType, model\)/,
+  "AI-only Type 6/7 must return before the normal model/provenance path",
+);
 
 const npcPopulationPolicy = blockBetween(
   client,
@@ -697,13 +754,339 @@ assert.match(
 );
 
 const legacyDetectionSuite = server.slice(server.indexOf("-- Legacy server-authoritative detection suite"));
-assert.doesNotMatch(server, /sv_filterRequestControl|sv_enableNetworkedPhoneExplosions/);
-assert.doesNotMatch(server, /sv_enableNetworkedSounds|sv_enableNetworkedScriptEntityStates/);
-assert.doesNotMatch(server, /game_sanitizeRagdollEvents|block_net_game_event/);
+const fxServerDetectionProtections = blockBetween(
+  server,
+  "fxServerDetectionProtections = {",
+  "detectionConfigHistoryMax = 32",
+);
+const expectedFxServerProtectionRules = [
+  ["AntiRequestControl", "sv_filterRequestControl", "4"],
+  ["AntiRequestControl", "sv_enableNetworkedScriptEntityStates", "false"],
+  ["AntiSoundExploits", "sv_enableNetworkedSounds", "false"],
+  ["AntiBombVehicles", "sv_enableNetworkedPhoneExplosions", "false"],
+  ["AntiRagdollExploit", "game_sanitizeRagdollEvents", "true"],
+];
+for (const [detection, convar, enabledValue] of expectedFxServerProtectionRules) {
+  assert.match(
+    fxServerDetectionProtections,
+    new RegExp(
+      `\\{[^{}]*detection = '${detection}'[^{}]*convar = '${convar}'[^{}]*enabledValue = '${enabledValue}'[^{}]*\\}`,
+    ),
+    `${convar} must be bound to the authenticated ${detection} switch`,
+  );
+}
+assert.deepEqual(
+  [...fxServerDetectionProtections.matchAll(
+    /\{\s*detection = '([^']+)',\s*convar = '([^']+)',\s*enabledValue = '([^']+)'/g,
+  )].map((match) => match.slice(1)),
+  expectedFxServerProtectionRules,
+  "the runtime rule table must contain exactly the reviewed detection/convar mappings",
+);
+assert.match(
+  fxServerDetectionProtections,
+  /\{[^{}]*convar = 'game_sanitizeRagdollEvents'[^{}]*enabledValue = 'true'[^{}]*defaultValue = 'true'[^{}]*forceWriteWhenEnabled = true[^{}]*\}/,
+  "the ragdoll sanitizer must preserve Cfx's secure default and still force server replication",
+);
+assert.doesNotMatch(server, /block_net_game_event/);
+const fxServerProtectionReconcile = blockBetween(
+  server,
+  "function WailsSessionSecurityPrivate.reconcileFxServerDetectionProtections(configuration, allowRetry)",
+  "function WailsSessionSecurityPrivate.scheduleFxServerDetectionProtectionRetry()",
+);
+const fxServerProtectionFunctions = blockBetween(
+  server,
+  "function WailsSessionSecurityPrivate.readFxServerDetectionProtection(rule)",
+  "function WailsSessionSecurityPrivate.enableFxServerNetworkEventObservation()",
+);
+assert.match(fxServerProtectionReconcile, /configuration\[rule\.detection\] == true/);
+assert.match(fxServerProtectionFunctions, /missingMarker = '__wails_unset__:' \.\. rule\.convar/);
+assert.match(fxServerProtectionFunctions, /rule\.baselineKnown = ok == true/);
+assert.match(
+  fxServerProtectionReconcile,
+  /shouldProtect and rule\.managed ~= true and readOk[\s\S]*?rule\.baselineValue = currentValue/,
+  "every unmanaged re-acquisition must adopt the current administrator value as its restore baseline",
+);
+assert.match(fxServerProtectionReconcile, /elseif rule\.managed == true/);
+assert.match(fxServerProtectionFunctions, /actualValue == value/);
+assert.match(fxServerProtectionFunctions, /for attempt = 1, 3 do/);
+assert.match(fxServerProtectionFunctions, /lock\('FXServer detection protection could not be applied consistently', true\)/);
+assert.match(fxServerProtectionReconcile, /fxServerDetectionProtectionsReady = allApplied/);
+assert.match(
+  fxServerProtectionFunctions,
+  /if workerOk and applied == true then[\s\S]*?fxServerDetectionProtectionRetryScheduled = false[\s\S]*?openProtectionGate/,
+  "a verified retry must clear pending state and retry opening the admission gate",
+);
+assert.match(
+  fxServerProtectionFunctions,
+  /function WailsSessionSecurityPrivate\.restoreFxServerDetectionProtectionBaselines\(\)[\s\S]*for _ = 1, 3 do[\s\S]*reconcileFxServerDetectionProtections\(\{\}, false\)/,
+);
+assert.match(
+  server,
+  /detectionConfig = snapshot\.configuration[\s\S]*Wails\.RuntimeSettings = snapshot\.runtimeSettings[\s\S]*WailsSessionSecurityPrivate\.reconcileFxServerDetectionProtections\(detectionConfig\)/,
+  "engine protections must change only when an authenticated policy snapshot commits",
+);
+assert.match(
+  server,
+  /AddEventHandler\('onResourceStop'[\s\S]*restoreFxServerDetectionProtectionBaselines\(\)/,
+  "Wails-owned engine protections must restore the pre-resource baseline on stop",
+);
+const protectionVm = lauxlib.luaL_newstate();
+lualib.luaL_openlibs(protectionVm);
+const protectionVector = `
+  local values = {}
+  local writes = {}
+  local failNext = {}
+  local failReadNext = {}
+  local failReadAfterWrite = {}
+  local noOpNext = {}
+  local noOpAlways = {}
+  local pendingRetry = nil
+  local locks = 0
+  local gateOpenAttempts = 0
+  local function GetConvar(name, fallback)
+    if failReadNext[name] == true then
+      failReadNext[name] = nil
+      error("simulated read failure")
+    end
+    return values[name] == nil and fallback or values[name]
+  end
+  local function write(name, value, replicated)
+    if failNext[name] == true then
+      failNext[name] = nil
+      error("simulated setter failure")
+    end
+    writes[#writes + 1] = { name = name, value = value, replicated = replicated == true }
+    if noOpAlways[name] == true then return end
+    if noOpNext[name] == true then
+      noOpNext[name] = nil
+      return
+    end
+    values[name] = value
+    if failReadAfterWrite[name] == true then
+      failReadAfterWrite[name] = nil
+      failReadNext[name] = true
+    end
+  end
+  local function SetConvar(name, value) write(name, value, false) end
+  local function SetConvarReplicated(name, value) write(name, value, true) end
+  local function CreateThread(callback) pendingRetry = callback end
+  local function Wait() end
+  local normalCreateThread = CreateThread
+  local normalWait = Wait
+  local function print() end
+  local WailsSessionSecurityPrivate = {
+    ${fxServerDetectionProtections}
+  }
+  WailsSessionSecurityPrivate.lockProtectionGate = function(reason, hard)
+    assert(type(reason) == "string" and hard == true)
+    locks = locks + 1
+  end
+  WailsSessionSecurityPrivate.openProtectionGate = function()
+    gateOpenAttempts = gateOpenAttempts + 1
+  end
+  ${fxServerProtectionFunctions}
+
+  local function reset()
+    values = {
+      sv_filterRequestControl = "1",
+      sv_enableNetworkedScriptEntityStates = "true",
+      sv_enableNetworkedSounds = "true",
+      -- Deliberately non-default so the AntiBombVehicles mapping has an observable write.
+      sv_enableNetworkedPhoneExplosions = "true",
+      -- game_sanitizeRagdollEvents is deliberately absent: the effective client default is true,
+      -- but enabling the detection must still create a replicated server-side value.
+    }
+    writes = {}
+    failNext = {}
+    failReadNext = {}
+    failReadAfterWrite = {}
+    noOpNext = {}
+    noOpAlways = {}
+    pendingRetry = nil
+    locks = 0
+    gateOpenAttempts = 0
+    CreateThread = normalCreateThread
+    Wait = normalWait
+    WailsSessionSecurityPrivate.fxServerDetectionProtectionRetryScheduled = false
+    WailsSessionSecurityPrivate.fxServerDetectionProtectionRetryConfiguration = {}
+    WailsSessionSecurityPrivate.fxServerDetectionProtectionsReady = true
+    WailsSessionSecurityPrivate.captureFxServerDetectionProtectionBaselines()
+  end
+
+  -- Each switch is exercised alone so a swapped/misbound rule cannot hide behind the final state
+  -- produced by enabling every detection at once.
+  reset()
+  assert(WailsSessionSecurityPrivate.reconcileFxServerDetectionProtections({ AntiRequestControl = true }))
+  assert(#writes == 2)
+  assert(writes[1].name == "sv_filterRequestControl")
+  assert(writes[2].name == "sv_enableNetworkedScriptEntityStates")
+
+  reset()
+  assert(WailsSessionSecurityPrivate.reconcileFxServerDetectionProtections({ AntiSoundExploits = true }))
+  assert(#writes == 1 and writes[1].name == "sv_enableNetworkedSounds")
+
+  reset()
+  assert(WailsSessionSecurityPrivate.reconcileFxServerDetectionProtections({ AntiBombVehicles = true }))
+  assert(#writes == 1 and writes[1].name == "sv_enableNetworkedPhoneExplosions")
+
+  reset()
+  assert(WailsSessionSecurityPrivate.reconcileFxServerDetectionProtections({ AntiRagdollExploit = true }))
+  assert(#writes == 1 and writes[1].name == "game_sanitizeRagdollEvents")
+  assert(writes[1].replicated == true and values.game_sanitizeRagdollEvents == "true")
+
+  reset()
+  WailsSessionSecurityPrivate.reconcileFxServerDetectionProtections({})
+  assert(#writes == 0)
+  assert(WailsSessionSecurityPrivate.reconcileFxServerDetectionProtections({
+    AntiRequestControl = true,
+    AntiSoundExploits = true,
+    AntiBombVehicles = true,
+    AntiRagdollExploit = true,
+  }))
+  assert(values.sv_filterRequestControl == "4")
+  assert(values.sv_enableNetworkedScriptEntityStates == "false")
+  assert(values.sv_enableNetworkedSounds == "false")
+  assert(values.sv_enableNetworkedPhoneExplosions == "false")
+  assert(values.game_sanitizeRagdollEvents == "true")
+  assert(#writes == 5)
+  assert(writes[5].replicated == true)
+
+  -- An administrator changing a Wails-owned value wins; disabling the toggle must not overwrite it.
+  values.sv_filterRequestControl = "2"
+  failNext.sv_enableNetworkedSounds = true
+  assert(not WailsSessionSecurityPrivate.reconcileFxServerDetectionProtections({}))
+  assert(values.sv_filterRequestControl == "2")
+  assert(values.sv_enableNetworkedScriptEntityStates == "true")
+  assert(values.sv_enableNetworkedSounds == "false")
+  assert(values.sv_enableNetworkedPhoneExplosions == "true")
+  assert(values.game_sanitizeRagdollEvents == "true")
+  assert(#writes == 7)
+  assert(type(pendingRetry) == "function")
+  assert(WailsSessionSecurityPrivate.fxServerDetectionProtectionsReady == false)
+  assert(WailsSessionSecurityPrivate.fxServerDetectionProtectionRetryScheduled == true)
+  pendingRetry()
+  assert(values.sv_enableNetworkedSounds == "true")
+  assert(#writes == 8)
+  assert(locks == 0)
+  assert(WailsSessionSecurityPrivate.fxServerDetectionProtectionsReady == true)
+  assert(WailsSessionSecurityPrivate.fxServerDetectionProtectionRetryScheduled == false)
+  assert(gateOpenAttempts == 1)
+
+  -- A later enable takes ownership again from the administrator's current value. That value is
+  -- the new restore baseline; the stale resource-start value must never overwrite it.
+  assert(WailsSessionSecurityPrivate.reconcileFxServerDetectionProtections({ AntiRequestControl = true }))
+  assert(WailsSessionSecurityPrivate.fxServerDetectionProtections[1].baselineValue == "2")
+  assert(values.sv_filterRequestControl == "4")
+  assert(values.sv_enableNetworkedScriptEntityStates == "false")
+  assert(WailsSessionSecurityPrivate.reconcileFxServerDetectionProtections({}))
+  assert(values.sv_filterRequestControl == "2")
+  assert(values.sv_enableNetworkedScriptEntityStates == "true")
+
+  -- If an unmanaged administrator value already equals the protection target, Wails neither
+  -- writes nor claims it, and disabling the policy leaves it exactly as-is.
+  reset()
+  values.sv_filterRequestControl = "4"
+  assert(WailsSessionSecurityPrivate.reconcileFxServerDetectionProtections({ AntiRequestControl = true }))
+  assert(WailsSessionSecurityPrivate.fxServerDetectionProtections[1].baselineValue == "4")
+  assert(WailsSessionSecurityPrivate.fxServerDetectionProtections[1].managed == false)
+  assert(WailsSessionSecurityPrivate.reconcileFxServerDetectionProtections({}))
+  assert(values.sv_filterRequestControl == "4")
+
+  -- A non-throwing setter no-op is still a failure because production reads the value back. The
+  -- bounded worker retries it and repairs the effective engine state.
+  reset()
+  assert(WailsSessionSecurityPrivate.reconcileFxServerDetectionProtections({ AntiSoundExploits = true }))
+  noOpNext.sv_enableNetworkedSounds = true
+  assert(not WailsSessionSecurityPrivate.reconcileFxServerDetectionProtections({}))
+  assert(values.sv_enableNetworkedSounds == "false")
+  assert(type(pendingRetry) == "function")
+  assert(WailsSessionSecurityPrivate.fxServerDetectionProtectionsReady == false)
+  pendingRetry()
+  assert(values.sv_enableNetworkedSounds == "true")
+  assert(locks == 0)
+  assert(WailsSessionSecurityPrivate.fxServerDetectionProtectionsReady == true)
+  assert(gateOpenAttempts == 1)
+
+  -- The setter may succeed while only its immediate verification read fails. Ownership must
+  -- survive that split outcome so a later disable still restores the original baseline.
+  reset()
+  failReadAfterWrite.sv_enableNetworkedSounds = true
+  assert(not WailsSessionSecurityPrivate.reconcileFxServerDetectionProtections({ AntiSoundExploits = true }))
+  assert(values.sv_enableNetworkedSounds == "false")
+  assert(WailsSessionSecurityPrivate.fxServerDetectionProtections[3].managed == true)
+  assert(type(pendingRetry) == "function")
+  pendingRetry()
+  assert(WailsSessionSecurityPrivate.fxServerDetectionProtections[3].managed == true)
+  assert(WailsSessionSecurityPrivate.reconcileFxServerDetectionProtections({}))
+  assert(values.sv_enableNetworkedSounds == "true")
+
+  -- Resource stop cannot yield, so it performs bounded synchronous restore attempts. Both an
+  -- ignored setter call and a transient read failure must be repaired before a resource restart.
+  reset()
+  assert(WailsSessionSecurityPrivate.reconcileFxServerDetectionProtections({ AntiSoundExploits = true }))
+  noOpNext.sv_enableNetworkedSounds = true
+  assert(WailsSessionSecurityPrivate.restoreFxServerDetectionProtectionBaselines())
+  assert(values.sv_enableNetworkedSounds == "true")
+
+  reset()
+  assert(WailsSessionSecurityPrivate.reconcileFxServerDetectionProtections({ AntiSoundExploits = true }))
+  failReadNext.sv_enableNetworkedSounds = true
+  assert(WailsSessionSecurityPrivate.restoreFxServerDetectionProtectionBaselines())
+  assert(values.sv_enableNetworkedSounds == "true")
+
+  -- A failed startup read stays unknown. The first successful read becomes the real baseline and
+  -- is what Wails restores, rather than an invented default.
+  reset()
+  failReadNext.sv_filterRequestControl = true
+  WailsSessionSecurityPrivate.captureFxServerDetectionProtectionBaselines()
+  assert(WailsSessionSecurityPrivate.fxServerDetectionProtections[1].baselineKnown == false)
+  values.sv_filterRequestControl = "2"
+  assert(WailsSessionSecurityPrivate.reconcileFxServerDetectionProtections({ AntiRequestControl = true }))
+  assert(WailsSessionSecurityPrivate.fxServerDetectionProtections[1].baselineValue == "2")
+  assert(WailsSessionSecurityPrivate.reconcileFxServerDetectionProtections({}))
+  assert(values.sv_filterRequestControl == "2")
+
+  -- Permanent write failure must not leave the authenticated policy appearing healthy forever.
+  reset()
+  noOpAlways.sv_enableNetworkedSounds = true
+  assert(not WailsSessionSecurityPrivate.reconcileFxServerDetectionProtections({ AntiSoundExploits = true }))
+  assert(type(pendingRetry) == "function")
+  pendingRetry()
+  assert(locks == 1)
+  assert(WailsSessionSecurityPrivate.fxServerDetectionProtectionRetryScheduled == false)
+  assert(WailsSessionSecurityPrivate.fxServerDetectionProtectionsReady == false)
+  assert(gateOpenAttempts == 0)
+
+  -- Failure to start the worker, or a crash inside it, follows the same fail-closed outcome.
+  reset()
+  CreateThread = function() error("simulated worker start failure") end
+  noOpAlways.sv_enableNetworkedSounds = true
+  assert(not WailsSessionSecurityPrivate.reconcileFxServerDetectionProtections({ AntiSoundExploits = true }))
+  assert(locks == 1)
+  assert(WailsSessionSecurityPrivate.fxServerDetectionProtectionRetryScheduled == false)
+  assert(WailsSessionSecurityPrivate.fxServerDetectionProtectionsReady == false)
+  assert(gateOpenAttempts == 0)
+
+  reset()
+  noOpAlways.sv_enableNetworkedSounds = true
+  assert(not WailsSessionSecurityPrivate.reconcileFxServerDetectionProtections({ AntiSoundExploits = true }))
+  assert(type(pendingRetry) == "function")
+  Wait = function() error("simulated worker crash") end
+  pendingRetry()
+  assert(locks == 1)
+  assert(WailsSessionSecurityPrivate.fxServerDetectionProtectionRetryScheduled == false)
+  assert(WailsSessionSecurityPrivate.fxServerDetectionProtectionsReady == false)
+  assert(gateOpenAttempts == 0)
+  return true
+`;
+assert.equal(lauxlib.luaL_loadstring(protectionVm, to_luastring(protectionVector)), lua.LUA_OK);
+assert.equal(lua.lua_pcall(protectionVm, 0, 1, 0), lua.LUA_OK);
+assert.equal(lua.lua_toboolean(protectionVm, -1), true);
+lua.lua_close(protectionVm);
 assert.match(
   server,
   /function WailsSessionSecurityPrivate\.enableFxServerNetworkEventObservation\(\)[\s\S]*SetConvar\('sv_experimentalNetGameEventHandler', 'true'\)/,
-  "FXServer event observation may remain always-on, but global gameplay blocking must not",
+  "FXServer event observation must remain available for the Lua-side evidence handlers",
 );
 assert.match(
   server,
@@ -726,35 +1109,210 @@ assert.match(
   legacyDetectionSuite,
   /local function ban\(src, detectionType, reason\)[\s\S]*if not src or bypassed\(src, detectionType\) or not enabled\(detectionType\) then return false end/,
 );
-assert.match(legacyDetectionSuite, /local ped = src and not isBypassed and GetPlayerPed\(src\) or 0/);
 assert.match(
   legacyDetectionSuite,
-  /AddEventHandler\('fireEvent'[\s\S]*if sender and not bypassed\(sender\) then CancelEvent\(\) end/,
+  /local function bypassed\(src, detectionType\)[\s\S]*type\(detectionType\) ~= 'string'[\s\S]*hasGameplayBypass\(src, detectionType\)/,
 );
-for (const eventBlockStart of [
-  "AddEventHandler('clearPedTasksEvent'",
-  "AddEventHandler('giveWeaponEvent'",
-  "local function handleRemoveWeapon",
-  "AddEventHandler('startProjectileEvent'",
-  "AddEventHandler('explosionEvent'",
-  "AddEventHandler('ptFxEvent'",
-  "AddEventHandler('weaponDamageEvent'",
-  "AddEventHandler('entityCreating'",
+assert.match(
+  legacyDetectionSuite,
+  /local bypassScopeCache = \{\}[\s\S]*local revision = WailsSessionSecurityPrivate\.gameplayBypassPolicyGeneration[\s\S]*cached\.revision ~= revision[\s\S]*cached\.connectionEpoch ~= connectionEpoch[\s\S]*timerElapsed\(now, cached\.checkedAt\) > 1000/,
+  "hot detection paths must not resolve identifiers and bypass groups again on every event",
+);
+assert.match(
+  server,
+  /Wails\.RuntimeSettings = snapshot\.runtimeSettings[\s\S]*gameplayBypassPolicyGeneration =\s*WailsSessionSecurityPrivate\.gameplayBypassPolicyGeneration \+ 1/,
+  "every accepted policy replacement must immediately invalidate cached bypass scopes",
+);
+const bypassedFunction = blockBetween(
+  legacyDetectionSuite,
+  "local function bypassed(src, detectionType)",
+  "local function activeFor(src, detectionType)",
+);
+const bypassCacheVm = lauxlib.luaL_newstate();
+lualib.luaL_openlibs(bypassCacheVm);
+const bypassCacheVector = `
+  local now = 100
+  local currentBypass = false
+  local bypassResolutions = 0
+  local bypassScopeCache = {}
+  local WailsSessionSecurityPrivate = {
+    gameplayBypassPolicyGeneration = 0,
+    connectionEpochs = { [7] = 1 },
+    timerElapsed = function(current, previous) return current - previous end,
+    hasGameplayBypass = function(src, detectionType)
+      assert(src == 7 and detectionType == "NoClip")
+      bypassResolutions = bypassResolutions + 1
+      return currentBypass
+    end,
+  }
+  local function GetGameTimer() return now end
+  local function GetPlayerName(src) return src == 7 and "tester" or nil end
+  local function validPlayer(src)
+    src = tonumber(src)
+    return src and src > 0 and GetPlayerName(src) ~= nil and src or nil
+  end
+  ${bypassedFunction}
+
+  assert(not bypassed(7, "NoClip"))
+  currentBypass = true
+  assert(not bypassed(7, "NoClip"))
+  assert(bypassResolutions == 1)
+  WailsSessionSecurityPrivate.gameplayBypassPolicyGeneration = 1
+  assert(bypassed(7, "NoClip"))
+  assert(bypassResolutions == 2)
+  return true
+`;
+assert.equal(lauxlib.luaL_loadstring(bypassCacheVm, to_luastring(bypassCacheVector)), lua.LUA_OK);
+assert.equal(lua.lua_pcall(bypassCacheVm, 0, 1, 0), lua.LUA_OK);
+assert.equal(lua.lua_toboolean(bypassCacheVm, -1), true);
+lua.lua_close(bypassCacheVm);
+assert.doesNotMatch(
+  legacyDetectionSuite,
+  /bypassed\(\s*(?:src|sender|target)\s*\)/,
+  "a detection path must never treat an exemption for any unrelated scope as a global bypass",
+);
+assert.match(legacyDetectionSuite, /local ped = src and GetPlayerPed\(src\) or 0/);
+for (const detection of ["AntiSpoofedBullets", "Teleport", "SpeedHack", "NoClip"]) {
+  assert.match(
+    legacyDetectionSuite,
+    new RegExp(`activeFor\\(src, '${detection}'\\)`),
+    `${detection} server sampling must use its own exemption scope`,
+  );
+}
+assert.match(
+  legacyDetectionSuite,
+  /AddEventHandler\('fireEvent'[\s\S]*not bypassed\(sender, 'CancelAllFires'\)[\s\S]*CancelEvent\(\)/,
+);
+for (const [blockStart, detection] of [
+  ["AddEventHandler('clearPedTasksEvent'", "AntiClearTasks"],
+  ["local function handleRemoveWeapon", "AntiRemoveWeapons"],
+  ["AddEventHandler('startNetworkSyncedSceneEvent'", "AntiRequestControl"],
+  ["local function handleSoundExploit", "AntiSoundExploits"],
+  ["local function handleBombVehicle", "AntiBombVehicles"],
+  ["local function handleRagdollExploit", "AntiRagdollExploit"],
+  ["local function handleEntityStateChange", "AntiRequestControl"],
+  ["local function checkChatCrashPayload", "ChatCrashPayload"],
+]) {
+  assert.match(
+    legacyDetectionSuite.slice(legacyDetectionSuite.indexOf(blockStart)),
+    new RegExp(`activeFor\\(sender, '${detection}'\\)[\\s\\S]*?CancelEvent\\(\\)`),
+    `${blockStart} must check the exact ${detection} scope before cancellation`,
+  );
+}
+assert.match(legacyDetectionSuite, /target and target ~= sender[\s\S]*activeFor\(target, 'Anti-Invincible V2'\)/);
+assert.match(
+  legacyDetectionSuite,
+  /local senderDamageAggregateCounted = antiKillActive or antiSuperPunchActive[\s\S]*if senderDamageAggregateCounted[\s\S]*aggregateRateExceeded\(sender, 'damage', 300\)/,
+  "sender-side damage lanes must record whether this event already entered the global aggregate",
+);
+assert.match(
+  legacyDetectionSuite,
+  /activeFor\(target, 'Anti-Invincible V2'\)[\s\S]*aggregateRateExceeded\(\s*sender,\s*'damage:invincible',\s*300,\s*not senderDamageAggregateCounted\s*\)[\s\S]*local before = GetEntityHealth/,
+  "Anti-Invincible V2 must keep its async thread budget behind the target-specific scope",
+);
+const aggregateRateFunction = blockBetween(
+  legacyDetectionSuite,
+  "local function aggregateRateExceeded(src, family, familyLimit, includeGlobalTotal)",
+  "local function clearPlayerState(src)",
+);
+const aggregateRateVm = lauxlib.luaL_newstate();
+lualib.luaL_openlibs(aggregateRateVm);
+const aggregateRateVector = `
+  local now = 100
+  local aggregateRateWindows = {}
+  local function GetGameTimer() return now end
+  local function validPlayer(src) return tonumber(src) == 7 and 7 or nil end
+  local function logPlayerWarn() end
+  ${aggregateRateFunction}
+
+  -- A sender-side damage lane counted the event first; the target-scoped family must not count
+  -- that same event in the global total a second time.
+  assert(not aggregateRateExceeded(7, "damage", 300))
+  assert(not aggregateRateExceeded(7, "damage:invincible", 300, false))
+  assert(aggregateRateWindows[7].total == 1)
+  assert(aggregateRateWindows[7].families.damage == 1)
+  assert(aggregateRateWindows[7].families["damage:invincible"] == 1)
+
+  -- With only Anti-Invincible active, its family owns the one global count itself.
+  aggregateRateWindows = {}
+  assert(not aggregateRateExceeded(7, "damage:invincible", 300, true))
+  assert(aggregateRateWindows[7].total == 1)
+  assert(aggregateRateWindows[7].families["damage:invincible"] == 1)
+  return true
+`;
+assert.equal(lauxlib.luaL_loadstring(aggregateRateVm, to_luastring(aggregateRateVector)), lua.LUA_OK);
+assert.equal(lua.lua_pcall(aggregateRateVm, 0, 1, 0), lua.LUA_OK);
+assert.equal(lua.lua_toboolean(aggregateRateVm, -1), true);
+lua.lua_close(aggregateRateVm);
+assert.match(legacyDetectionSuite, /snapshot and snapshot\.suspiciousDropBypass ~= true/);
+const requestControlBlock = blockBetween(
+  legacyDetectionSuite,
   "AddEventHandler('startNetworkSyncedSceneEvent'",
   "local function handleSoundExploit",
-  "local function handleBombVehicle",
-  "local function handleRagdollExploit",
-  "local function handleEntityStateChange",
-  "local function checkChatCrashPayload",
-]) {
-  const blockStart = legacyDetectionSuite.indexOf(eventBlockStart);
-  assert.notEqual(blockStart, -1, `missing legacy event block: ${eventBlockStart}`);
-  const cancelAt = legacyDetectionSuite.indexOf("CancelEvent()", blockStart);
-  const bypassAt = legacyDetectionSuite.indexOf("bypassed(sender)", blockStart);
-  assert.ok(bypassAt !== -1 && bypassAt < cancelAt, `${eventBlockStart} must bypass before cancellation`);
+);
+assert.match(
+  requestControlBlock,
+  /type\(pedEntities\) ~= 'table' or #pedEntities ~= 1 then return end/,
+  "only the single-ped scene shape used by the reference signature is attributable",
+);
+assert.ok(
+  requestControlBlock.indexOf("#pedEntities ~= 1 then return end")
+    < requestControlBlock.indexOf("aggregateRateExceeded(sender, 'control-request'"),
+  "multi-ped scenes must be ignored before they can consume the AntiRequestControl aggregate budget",
+);
+assert.match(
+  requestControlBlock,
+  /local entityType = GetEntityType\(entity\)[\s\S]*entityType ~= 1 and entityType ~= 2 then return end/,
+  "foreign request-control prevention must remain limited to peds and vehicles",
+);
+const foreignRequestControlBlock = requestControlBlock.slice(
+  requestControlBlock.indexOf("local objectId = tonumber(firstPed.objectId)"),
+);
+assert.ok(
+  foreignRequestControlBlock.indexOf("exceedsRate(sender, 'request-control', 3, 5000)")
+    < foreignRequestControlBlock.indexOf("CancelEvent()"),
+  "foreign-entity scene cancellation must retain the repeated-evidence threshold",
+);
+assert.doesNotMatch(
+  foreignRequestControlBlock,
+  /ban\(sender, 'AntiRequestControl'/,
+  "migrating current network ownership alone must never produce a permanent AntiRequestControl ban",
+);
+assert.match(
+  foreignRequestControlBlock,
+  /exceedsRate\(sender, 'request-control', 3, 5000\)[\s\S]*?CancelEvent\(\)[\s\S]*?logPlayerDev\([\s\S]*?return/,
+  "repeated foreign-owner scenes remain cancel-and-diagnose prevention only",
+);
+
+function requestControlOwnershipDecision({
+  sameOwner = false,
+  entityType = 1,
+  occurrence = 1,
+}) {
+  if (sameOwner || (entityType !== 1 && entityType !== 2)) return { cancelled: false, bans: 0 };
+  if (occurrence < 3) return { cancelled: false, bans: 0 };
+  return { cancelled: true, bans: 0 };
 }
-assert.match(legacyDetectionSuite, /target and target ~= sender[\s\S]*and not bypassed\(target\)/);
-assert.match(legacyDetectionSuite, /snapshot and snapshot\.gameplayBypass ~= true/);
+assert.deepEqual(
+  requestControlOwnershipDecision({ entityType: 1, occurrence: 3 }),
+  { cancelled: true, bans: 0 },
+  "the third foreign ped scene is prevented without banning",
+);
+assert.deepEqual(
+  requestControlOwnershipDecision({ entityType: 2, occurrence: 4 }),
+  { cancelled: true, bans: 0 },
+  "later foreign vehicle scenes remain prevention-only",
+);
+assert.deepEqual(
+  requestControlOwnershipDecision({ sameOwner: true, occurrence: 9 }),
+  { cancelled: false, bans: 0 },
+  "the sender's own entity never enters foreign-owner prevention",
+);
+assert.deepEqual(
+  requestControlOwnershipDecision({ entityType: 3, occurrence: 9 }),
+  { cancelled: false, bans: 0 },
+  "objects do not enter the foreign ped/vehicle ownership lane",
+);
 
 // An invited dashboard member must never turn a normal permission into control of the FXServer or
 // mint a stronger member role. Both operations are owner/platform-admin-only trust boundaries.
@@ -6150,6 +6708,9 @@ assert.match(admissionReadiness, /or not WailsSessionSecurityPrivate\.authConfig
 assert.match(admissionReadiness, /or not WailsSessionSecurityPrivate\.integrityAccepted/);
 assert.match(admissionReadiness, /or not WailsSessionSecurityPrivate\.bootPreflightComplete/);
 assert.match(admissionReadiness, /or WailsSessionSecurityPrivate\.protectionHardLockReason/);
+assert.match(admissionReadiness, /or WailsSessionSecurityPrivate\.fxServerDetectionProtectionsReady ~= true/);
+assert.match(admissionReadiness, /or WailsSessionSecurityPrivate\.fxServerDetectionProtectionRetryScheduled/);
+assert.match(server, /WailsSessionSecurityPrivate\.openProtectionGate = openProtectionGate/);
 assert.equal(
   server.split("WailsSessionSecurityPrivate.isProtectionReadyForAdmission(true)").length - 1,
   3,
@@ -8080,7 +8641,7 @@ assert.doesNotMatch(
 );
 const serverMovementMirror = blockBetween(
   server,
-  "if sampleMovement and (enabled('Teleport') or enabled('SpeedHack') or enabled('NoClip')) then",
+  "if sampleMovement and (teleportActive or speedHackActive or noClipActive) then",
   "local function foreignPlayerPed(sender, networkId)",
 );
 assert.match(
@@ -8092,13 +8653,13 @@ assert.match(serverMovementMirror, /math\.min\(replicatedSpeed, 90\.0\) \* math\
 assert.match(serverMovementMirror, /local teleportAllowedDistance = math\.max\(\s*50\.0,/);
 assert.match(
   serverMovementMirror,
-  /local teleportCandidate = enabled\('Teleport'\)\s*and distance > teleportAllowedDistance/,
+  /local teleportCandidate = teleportActive\s*and distance > teleportAllowedDistance/,
   "free fall keeps status ON_FOOT, so the teleport rule needs a velocity/time envelope",
 );
 assert.match(serverMovementMirror, /local movementCandidate = teleportCandidate or speedCandidate[\s\S]*local granted = movementCandidate[\s\S]*hasActionGrant\(src, 'movement'\)/);
 assert.match(serverMovementMirror, /current\.noClipOnFootStableSince =[\s\S]*noClipStableOnFoot =[\s\S]*>= 3000/);
-assert.match(serverMovementMirror, /verticalNoClipCandidate = enabled\('NoClip'\) and noClipStableOnFoot/);
-assert.match(serverMovementMirror, /horizontalNoClipCandidate = enabled\('NoClip'\) and noClipStableOnFoot/);
+assert.match(serverMovementMirror, /verticalNoClipCandidate = noClipActive and noClipStableOnFoot/);
+assert.match(serverMovementMirror, /horizontalNoClipCandidate = noClipActive and noClipStableOnFoot/);
 assert.match(serverMovementMirror, /local descending = dz < -1\.5/);
 assert.match(serverMovementMirror, /local fallVelocityObserved = descending[\s\S]*current\.verticalVelocity < -1\.5/);
 assert.match(serverMovementMirror, /local descentVelocityInconclusive = descending and not fallVelocityObserved/);
@@ -9927,28 +10488,97 @@ assert.match(server, /installedActionNativeCategories\[nativeName\]/);
 assert.match(server, /recordInstalledEntityIntent\(\s*0,/);
 assert.match(server, /consumeInstalledEntityIntent\(sender, entityType, model\)/);
 assert.match(server, /consumeInstalledEntityIntent\(sender, 'particle', data\.effectHash\)/);
+const explosionEventHandler = blockBetween(
+  server,
+  "AddEventHandler('explosionEvent'",
+  "AddEventHandler('fireEvent'",
+);
+const explosionProvenance = blockBetween(
+  explosionEventHandler,
+  "local hasExplosionActionGrant = false",
+  "local hasExplosionProvenance",
+);
+assert.match(
+  explosionProvenance,
+  /if spawnExplosionActive then[\s\S]*?hasActionGrant\(sender, 'entity'\)[\s\S]*?consumeInstalledEntityIntent\(sender, 'explosion', explosionType\)[\s\S]*?end/,
+  "only the exact active SpawnExplosion lane may consume either one-shot provenance source",
+);
+const particleEventHandler = blockBetween(
+  server,
+  "AddEventHandler('ptFxEvent'",
+  "AddEventHandler('weaponDamageEvent'",
+);
+const particleProvenance = blockBetween(
+  particleEventHandler,
+  "local hasParticleActionGrant = false",
+  "local hasParticleProvenance",
+);
+assert.match(
+  particleProvenance,
+  /if spawnParticleActive then[\s\S]*?hasActionGrant\(sender, 'entity'\)[\s\S]*?consumeInstalledEntityIntent\(sender, 'particle', data\.effectHash\)[\s\S]*?end/,
+  "only the exact active SpawnParticle lane may consume either one-shot provenance source",
+);
+
+function exactSpawnProvenanceDecision(active, actionGranted, intentGranted) {
+  let actionGrantReads = 0;
+  let installedIntentReads = 0;
+  let hasActionGrant = false;
+  let hasInstalledIntent = false;
+  if (active) {
+    actionGrantReads += 1;
+    hasActionGrant = actionGranted;
+    installedIntentReads += 1;
+    hasInstalledIntent = intentGranted;
+  }
+  return {
+    actionGrantReads,
+    installedIntentReads,
+    authorized: hasActionGrant || hasInstalledIntent,
+  };
+}
+assert.deepEqual(
+  exactSpawnProvenanceDecision(false, true, true),
+  { actionGrantReads: 0, installedIntentReads: 0, authorized: false },
+  "a disabled or exactly bypassed spawn lane must not steal provenance from the next event",
+);
+assert.deepEqual(
+  exactSpawnProvenanceDecision(true, true, true),
+  { actionGrantReads: 1, installedIntentReads: 1, authorized: true },
+  "both one-shot sources must be consumed independently even when the first one authorizes",
+);
 const entityCreatingHandler = blockBetween(
   server,
   "AddEventHandler('entityCreating'",
   "AddEventHandler('startNetworkSyncedSceneEvent'",
 );
-const entityFamilyGate = entityCreatingHandler.indexOf("if not entityFamilyEnabled(entityType) then return end");
+const playerScriptFamilyRead = entityCreatingHandler.indexOf(
+  "local playerScriptFamilyActive = playerScriptEntityFamilyActiveFor(sender, entityType)",
+);
 const populationRead = entityCreatingHandler.indexOf("local populationType = GetEntityPopulationType(entity)");
-const ambientPopulationBypass = entityCreatingHandler.indexOf("if populationType <= 5");
+const ambientPopulationBypass = entityCreatingHandler.indexOf("if populationType <= 4 then");
+const type5AiBranchStart = entityCreatingHandler.indexOf("if populationType == 5 then");
+const aiOnlyScriptReturn = entityCreatingHandler.indexOf("if not playerScriptFamilyActive then return end");
 const firstOwnerCancellation = entityCreatingHandler.indexOf("if firstOwner ~= sender then");
 const modelZeroCancellation = entityCreatingHandler.indexOf("if model == 0 and entityType ~= 0 then");
+const entityGrantConsumption = entityCreatingHandler.indexOf(
+  "WailsSessionSecurityPrivate.hasActionGrant(sender, 'entity')",
+);
 assert.ok(
-  entityFamilyGate !== -1
-    && entityFamilyGate < populationRead
+  playerScriptFamilyRead !== -1
+    && playerScriptFamilyRead < populationRead
     && populationRead < ambientPopulationBypass
+    && ambientPopulationBypass < type5AiBranchStart
+    && type5AiBranchStart < aiOnlyScriptReturn
+    && aiOnlyScriptReturn < firstOwnerCancellation
     && ambientPopulationBypass < firstOwnerCancellation
-    && firstOwnerCancellation < modelZeroCancellation,
-  "ambient Ped/Vehicle classification must happen before owner/entity cancellation",
+    && firstOwnerCancellation < modelZeroCancellation
+    && modelZeroCancellation < entityGrantConsumption,
+  "Type-5 and AI-only Type-6/7 isolation must happen before model/provenance enforcement",
 );
 assert.match(
   entityCreatingHandler,
-  /if isPed or isVehicle then[\s\S]*populationType < 1 or populationType > 7 then return end[\s\S]*populationType <= 5[\s\S]*DisableNPCPopulation ~= true[\s\S]*return/,
-  "NPC population types 1-5 must bypass every server Ped/Vehicle detection while suppression is disabled",
+  /if isPed or isVehicle then[\s\S]*populationType < 1 or populationType > 7 then return end[\s\S]*populationType <= 4 then[\s\S]*if disableNpcPopulation then CancelEvent\(\) end[\s\S]*if populationType == 5 then[\s\S]*if disableNpcPopulation then[\s\S]*CancelEvent\(\)[\s\S]*return/,
+  "ordinary population must stay isolated while Type-5 AIv2 remains independently reachable",
 );
 assert.match(
   entityCreatingHandler,
@@ -9961,82 +10591,180 @@ assert.doesNotMatch(
   "unknown vehicle population must remain untouched instead of being cancelled",
 );
 
-function pedPopulationDecision({ populationType, disableNpcPopulation, currentOwner, firstOwner }) {
+function entityPopulationDecision({
+  kind, populationType, disableNpcPopulation = false, currentOwner = 7, firstOwner = 7,
+  normalFamilyActive = false, spawnAiActive = false, marked = false, ownedByPlayer = false,
+  markedBurstCount = 0, playerPed = false,
+}) {
   if (currentOwner == null) return "untouched";
   if (!Number.isInteger(populationType) || populationType < 1 || populationType > 7) return "untouched";
-  if (populationType <= 5 && !disableNpcPopulation) return "untouched";
-  if (firstOwner !== currentOwner) return "untouched";
-  if (populationType <= 4) return "ambient";
-  if (disableNpcPopulation && populationType <= 5) return "suppressed";
+  if (populationType <= 4) return disableNpcPopulation ? "suppressed" : "untouched";
+  if (populationType === 5) {
+    if (disableNpcPopulation) return "suppressed";
+    if (!spawnAiActive || firstOwner !== currentOwner || playerPed || !marked) return "untouched";
+    if (kind === "vehicle") return ownedByPlayer ? "blocked" : "untouched";
+    return markedBurstCount >= 6 ? "blocked" : "untouched";
+  }
+  if (!normalFamilyActive || firstOwner !== currentOwner || playerPed) return "untouched";
   return "player_or_script_detection_path";
 }
-for (let populationType = 1; populationType <= 5; populationType += 1) {
-  assert.equal(
-    pedPopulationDecision({ populationType, disableNpcPopulation: false, currentOwner: 7, firstOwner: 7 }),
-    "untouched",
-    `NPC population type ${populationType} must remain untouched while Panel suppression is false`,
-  );
+
+for (const kind of ["ped", "vehicle"]) {
+  for (let populationType = 1; populationType <= 5; populationType += 1) {
+    assert.equal(
+      entityPopulationDecision({ kind, populationType }),
+      "untouched",
+      `${kind} population type ${populationType} must remain untouched without an explicit policy`,
+    );
+    assert.equal(
+      entityPopulationDecision({ kind, populationType, disableNpcPopulation: true }),
+      "suppressed",
+      `DisableNPCPopulation must suppress ${kind} population type ${populationType} without banning`,
+    );
+  }
+  for (const populationType of [0, -1, 8]) {
+    assert.equal(entityPopulationDecision({ kind, populationType }), "untouched");
+  }
+  for (const populationType of [6, 7]) {
+    assert.equal(
+      entityPopulationDecision({ kind, populationType, spawnAiActive: true }),
+      "untouched",
+      `AI-only ${kind} type ${populationType} must not reach model or provenance handling`,
+    );
+    assert.equal(
+      entityPopulationDecision({ kind, populationType, normalFamilyActive: true }),
+      "player_or_script_detection_path",
+      `normal ${kind} detections must retain type-${populationType} enforcement`,
+    );
+  }
 }
-for (const populationType of [0, -1, 8]) {
+for (let markedBurstCount = 1; markedBurstCount <= 5; markedBurstCount += 1) {
   assert.equal(
-    pedPopulationDecision({ populationType, disableNpcPopulation: false, currentOwner: 7, firstOwner: 7 }),
+    entityPopulationDecision({
+      kind: "ped", populationType: 5, spawnAiActive: true, marked: true, markedBurstCount,
+    }),
     "untouched",
-    `inconclusive ped population type ${populationType} must remain untouched`,
-  );
-}
-for (const populationType of [6, 7]) {
-  assert.equal(
-    pedPopulationDecision({ populationType, disableNpcPopulation: false, currentOwner: 7, firstOwner: 7 }),
-    "player_or_script_detection_path",
-    `player/script ped population type ${populationType} must retain existing detections`,
+    "a single/short released-ped sequence must remain untouched",
   );
 }
 assert.equal(
-  pedPopulationDecision({ populationType: 7, disableNpcPopulation: false, currentOwner: 7, firstOwner: 8 }),
+  entityPopulationDecision({
+    kind: "ped", populationType: 5, spawnAiActive: true, marked: true, markedBurstCount: 6,
+  }),
+  "blocked",
+  "SpawnPedAI must cancel the sixth strongly marked Type-5 ped without requiring population disable",
+);
+assert.equal(
+  entityPopulationDecision({
+    kind: "vehicle", populationType: 5, spawnAiActive: true, marked: true, ownedByPlayer: true,
+  }),
+  "blocked",
+  "SpawnVehicleAI must cancel released, player-owned Type-5 vehicle evidence",
+);
+assert.equal(
+  entityPopulationDecision({
+    kind: "vehicle", populationType: 5, spawnAiActive: true, marked: true, ownedByPlayer: false,
+  }),
   "untouched",
-  "a ped with ambiguous owner attribution must not be cancelled or enforced",
+  "an ordinary released ambient vehicle, including a train, is not enforcement proof",
+);
+assert.equal(
+  entityPopulationDecision({
+    kind: "vehicle", populationType: 5, disableNpcPopulation: true,
+    spawnAiActive: true, marked: true, ownedByPlayer: true,
+  }),
+  "suppressed",
+  "population disable remains prevention-only even when AI evidence also matches",
+);
+assert.equal(
+  entityPopulationDecision({
+    kind: "ped", populationType: 5, spawnAiActive: true, marked: true,
+    markedBurstCount: 6, firstOwner: 8,
+  }),
+  "untouched",
+  "ambiguous owner attribution must never cancel an AI entity",
 );
 
-function vehiclePopulationDecision({ populationType, disableNpcPopulation, currentOwner, firstOwner }) {
-  if (currentOwner == null) return "untouched";
-  if (!Number.isInteger(populationType) || populationType < 1 || populationType > 7) return "untouched";
-  if (populationType <= 5 && !disableNpcPopulation) return "untouched";
-  if (firstOwner !== currentOwner) return "untouched";
-  if (populationType <= 4) return "ambient";
-  if (disableNpcPopulation && populationType === 5) return "suppression_path";
-  return "player_or_script_detection_path";
-}
-for (let populationType = 1; populationType <= 5; populationType += 1) {
-  assert.equal(
-    vehiclePopulationDecision({ populationType, disableNpcPopulation: false, currentOwner: 7, firstOwner: 7 }),
-    "untouched",
-    `NPC vehicle population type ${populationType} must bypass all enforcement while Panel suppression is false`,
-  );
-}
-for (const populationType of [0, -1, 8]) {
-  assert.equal(
-    vehiclePopulationDecision({ populationType, disableNpcPopulation: false, currentOwner: 7, firstOwner: 7 }),
-    "untouched",
-    `inconclusive vehicle population type ${populationType} must remain untouched`,
-  );
-}
-for (const populationType of [6, 7]) {
-  assert.equal(
-    vehiclePopulationDecision({ populationType, disableNpcPopulation: false, currentOwner: 7, firstOwner: 7 }),
-    "player_or_script_detection_path",
-    `player/script vehicle population type ${populationType} must retain existing detections`,
-  );
-}
-assert.equal(
-  vehiclePopulationDecision({ populationType: 7, disableNpcPopulation: false, currentOwner: 7, firstOwner: 8 }),
-  "untouched",
-  "a vehicle with ambiguous owner attribution must not be cancelled or enforced",
-);
-assert.equal(
-  vehiclePopulationDecision({ populationType: 5, disableNpcPopulation: true, currentOwner: 7, firstOwner: 7 }),
-  "suppression_path",
-  "the existing NPC vehicle suppression path must remain active when the Panel switch is true",
-);
+const aiEvidenceVm = lauxlib.luaL_newstate();
+lualib.luaL_openlibs(aiEvidenceVm);
+const aiEvidenceVector = `
+local currentOwner = 7
+local firstOwner = 7
+local marked = true
+local owned = true
+local playerPed = false
+local markedCalls = 0
+local ownedCalls = 0
+
+local function validPlayer(value)
+    if value == 7 then return 7 end
+    return nil
+end
+
+function NetworkGetEntityOwner()
+    return currentOwner
+end
+
+function NetworkGetFirstEntityOwner()
+    return firstOwner
+end
+
+function HasEntityBeenMarkedAsNoLongerNeeded()
+    markedCalls = markedCalls + 1
+    if marked == 'error' then error('marked unavailable') end
+    return marked
+end
+
+function HasVehicleBeenOwnedByPlayer()
+    ownedCalls = ownedCalls + 1
+    if owned == 'error' then error('owned unavailable') end
+    return owned
+end
+
+function IsPedAPlayer()
+    return playerPed
+end
+
+${aiEvidenceHelpers}
+
+local vehicleMatch, vehicleReason = hasVehicleAiV2Evidence(101, 7)
+assert(vehicleMatch == true and vehicleReason == 'released-player-owned')
+owned = false
+assert(hasVehicleAiV2Evidence(101, 7) == false)
+marked = false
+assert(hasVehicleAiV2Evidence(101, 7) == false)
+marked = true
+owned = 'error'
+assert(hasVehicleAiV2Evidence(101, 7) == false)
+owned = true
+currentOwner = 8
+markedCalls = 0
+ownedCalls = 0
+assert(hasVehicleAiV2Evidence(101, 7) == false)
+assert(markedCalls == 0 and ownedCalls == 0)
+
+currentOwner = 7
+firstOwner = 7
+playerPed = false
+marked = true
+assert(hasPedAiV2Evidence(202, 7) == true)
+playerPed = true
+assert(hasPedAiV2Evidence(202, 7) == false)
+playerPed = false
+marked = 'error'
+assert(hasPedAiV2Evidence(202, 7) == false)
+marked = true
+firstOwner = 8
+markedCalls = 0
+assert(hasPedAiV2Evidence(202, 7) == false)
+assert(markedCalls == 0)
+return 'ok'
+`;
+assert.equal(lauxlib.luaL_loadstring(aiEvidenceVm, to_luastring(aiEvidenceVector)), lua.LUA_OK);
+assert.equal(lua.lua_pcall(aiEvidenceVm, 0, 1, 0), lua.LUA_OK);
+assert.equal(to_jsstring(lua.lua_tostring(aiEvidenceVm, -1)), "ok");
+lua.lua_close(aiEvidenceVm);
+
 assert.match(
   entityCreatingHandler,
   /local hasEntityActionGrant = WailsSessionSecurityPrivate\.hasActionGrant\(sender, 'entity'\)[\s\S]*local hasInstalledEntityIntent =[\s\S]*consumeInstalledEntityIntent\(sender, entityType, model\)[\s\S]*local hasEntityProvenance = hasEntityActionGrant or hasInstalledEntityIntent/,
@@ -10044,12 +10772,12 @@ assert.match(
 );
 const vehicleBlacklistHandler = blockBetween(
   entityCreatingHandler,
-  "if enabled('VehicleBlacklist') and vehicleBlacklisted and isPlayerOrScriptVehicle then",
-  "if enabled('VehicleWhitelist') and not vehicleAllowed then",
+  "if activeFor(sender, 'VehicleBlacklist') and vehicleBlacklisted and isPlayerOrScriptVehicle then",
+  "if activeFor(sender, 'VehicleWhitelist') and not vehicleAllowed then",
 );
 assert.match(
   entityCreatingHandler,
-  /local isPlayerOrScriptVehicle = isVehicle and \(populationType == 6 or populationType == 7\)[\s\S]*local vehicleBlacklisted, blacklistedVehicle = policyHashContains\('BlackListedVehicles', model\)[\s\S]*if enabled\('VehicleBlacklist'\) and vehicleBlacklisted and isPlayerOrScriptVehicle then/,
+  /local isPlayerOrScriptVehicle = isVehicle and \(populationType == 6 or populationType == 7\)[\s\S]*local vehicleBlacklisted, blacklistedVehicle = policyHashContains\('BlackListedVehicles', model\)[\s\S]*if activeFor\(sender, 'VehicleBlacklist'\) and vehicleBlacklisted and isPlayerOrScriptVehicle then/,
   "the authenticated Panel blacklist must enforce only explicitly player/script-created population types",
 );
 assert.match(
@@ -10148,11 +10876,11 @@ assert.deepEqual(
 const vehicleLimiterHandler = blockBetween(
   entityCreatingHandler,
   "-- VehicleLimiter is a player/script spawn-rate rule.",
-  "if enabled('AntiThrowVehicles')",
+  "if activeFor(sender, 'AntiThrowVehicles')",
 );
 assert.match(
   entityCreatingHandler,
-  /local isPlayerOrScriptVehicle = isVehicle and \(populationType == 6 or populationType == 7\)[\s\S]*?local vehicleLimiterApplies = enabled\('VehicleLimiter'\) and isPlayerOrScriptVehicle/,
+  /local isPlayerOrScriptVehicle = isVehicle and \(populationType == 6 or populationType == 7\)[\s\S]*?local vehicleLimiterApplies = activeFor\(sender, 'VehicleLimiter'\) and isPlayerOrScriptVehicle/,
   "VehicleLimiter applicability must require an explicitly player/script-created population type",
 );
 assert.match(
@@ -10213,28 +10941,33 @@ assert.match(
 );
 assert.match(
   antiThrowOccupantGuard,
-  /local function vehicleRemainsAttributedToPlayer\(vehicle, sender\)[\s\S]*?pcall\(NetworkGetEntityOwner, vehicle\)[\s\S]*?pcall\(NetworkGetFirstEntityOwner, vehicle\)[\s\S]*?currentOwner == sender[\s\S]*?firstOwner == sender/,
+  /local function entityRemainsAttributedToPlayer\(entity, sender\)[\s\S]*?pcall\(NetworkGetEntityOwner, entity\)[\s\S]*?pcall\(NetworkGetFirstEntityOwner, entity\)[\s\S]*?currentOwner == sender[\s\S]*?firstOwner == sender[\s\S]*?local function vehicleRemainsAttributedToPlayer\(vehicle, sender\)[\s\S]*?entityRemainsAttributedToPlayer\(vehicle, sender\)/,
   "AntiThrowVehicles must retain exact current/first-owner attribution throughout sampling",
 );
 assert.match(
   antiThrowOccupantGuard,
-  /local function readAntiThrowVehicleSpeed\(vehicle, sender\)[\s\S]*?vehicleRemainsAttributedToPlayer\(vehicle, sender\)[\s\S]*?vehicleHasAnyOccupant\(vehicle\)/,
-  "each AntiThrowVehicles speed sample must fail closed on ambiguous ownership or occupancy",
+  /local function readAntiThrowVehicleSpeed\(vehicle, sender, expectedConnectionEpoch\)[\s\S]*?connectionEpochs\[sender\] ~= expectedConnectionEpoch[\s\S]*?vehicleRemainsAttributedToPlayer\(vehicle, sender\)[\s\S]*?vehicleHasAnyOccupant\(vehicle\)/,
+  "each AntiThrowVehicles speed sample must fail closed on source reuse, ambiguous ownership or occupancy",
 );
 const antiThrowVehicleHandler = blockBetween(
   entityCreatingHandler,
-  "if enabled('AntiThrowVehicles')",
-  "if enabled('SpawnVehicle')",
+  "if activeFor(sender, 'AntiThrowVehicles')",
+  "if activeFor(sender, 'SpawnVehicle')",
 );
 assert.match(
   antiThrowVehicleHandler,
-  /if enabled\('AntiThrowVehicles'\) and vehicleRemainsAttributedToPlayer\(entity, sender\)[\s\S]*?and not vehicleHasAnyOccupant\(entity\)/,
+  /if activeFor\(sender, 'AntiThrowVehicles'\) and vehicleRemainsAttributedToPlayer\(entity, sender\)[\s\S]*?and not vehicleHasAnyOccupant\(entity\)/,
   "occupied or ambiguously attributed vehicles must be excluded before sampling",
 );
 assert.match(
   antiThrowVehicleHandler,
-  /for sample = 1, 4 do[\s\S]*?readAntiThrowVehicleSpeed\(entity, sender\)[\s\S]*?Wait\(200\)/,
+  /local senderConnectionEpoch = WailsSessionSecurityPrivate\.connectionEpochs\[sender\][\s\S]*?for sample = 1, 4 do[\s\S]*?readAntiThrowVehicleSpeed\([\s\S]*?entity,[\s\S]*?sender,[\s\S]*?senderConnectionEpoch[\s\S]*?Wait\(200\)/,
   "AntiThrowVehicles must collect four independently guarded speed samples",
+);
+assert.match(
+  antiThrowVehicleHandler,
+  /connectionEpochs\[sender\][\s\S]*?== senderConnectionEpoch[\s\S]*?vehicleRemainsAttributedToPlayer\(entity, sender\)[\s\S]*?not vehicleHasAnyOccupant\(entity\)[\s\S]*?DeleteEntity\(entity\)/,
+  "AntiThrowVehicles must rebind source generation, owners and seats immediately before enforcement",
 );
 assert.doesNotMatch(
   antiThrowVehicleHandler,
@@ -10252,9 +10985,27 @@ assert.match(
   "AntiThrowVehicles must require repeated significant acceleration, total gain, and minimum final speed",
 );
 
-function antiThrowVehicleDecision({ sender = 7, currentOwners, firstOwners, occupied, speeds }) {
+function antiThrowVehicleDecision({
+  sender = 7,
+  currentOwners,
+  firstOwners,
+  occupied,
+  speeds,
+  connectionEpochs,
+  expectedConnectionEpoch = 1,
+  finalConnectionEpoch,
+}) {
+  const observedEpochs = connectionEpochs ?? [
+    expectedConnectionEpoch,
+    expectedConnectionEpoch,
+    expectedConnectionEpoch,
+    expectedConnectionEpoch,
+  ];
   for (let sample = 0; sample < 4; sample += 1) {
-    if (currentOwners[sample] !== sender || firstOwners[sample] !== sender || occupied[sample]) {
+    if (observedEpochs[sample] !== expectedConnectionEpoch
+      || currentOwners[sample] !== sender
+      || firstOwners[sample] !== sender
+      || occupied[sample]) {
       return "skip";
     }
   }
@@ -10263,6 +11014,7 @@ function antiThrowVehicleDecision({ sender = 7, currentOwners, firstOwners, occu
   const repeatedSignificantAcceleration =
     (gains[0] >= 4 && gains[1] >= 4) || (gains[1] >= 4 && gains[2] >= 4);
   if (repeatedSignificantAcceleration && speeds[3] - speeds[0] >= 10 && speeds[3] >= 24) {
+    if ((finalConnectionEpoch ?? expectedConnectionEpoch) !== expectedConnectionEpoch) return "skip";
     return "ban_acceleration";
   }
   return "clean";
@@ -10285,6 +11037,22 @@ assert.equal(antiThrowVehicleDecision({
   occupied: emptySeats,
   speeds: [0, 8, 16, 25],
 }), "skip", "owner migration must make delayed AntiThrowVehicles evidence inconclusive");
+assert.equal(antiThrowVehicleDecision({
+  currentOwners: stableOwners,
+  firstOwners: stableOwners,
+  occupied: emptySeats,
+  speeds: [0, 8, 16, 25],
+  connectionEpochs: [1, 1, 2, 2],
+  expectedConnectionEpoch: 1,
+}), "skip", "source-ID reuse during sampling must not transfer AntiThrowVehicles evidence");
+assert.equal(antiThrowVehicleDecision({
+  currentOwners: stableOwners,
+  firstOwners: stableOwners,
+  occupied: emptySeats,
+  speeds: [0, 8, 16, 25],
+  expectedConnectionEpoch: 1,
+  finalConnectionEpoch: 2,
+}), "skip", "source-ID reuse immediately before enforcement must suppress AntiThrowVehicles");
 assert.equal(antiThrowVehicleDecision({
   currentOwners: stableOwners,
   firstOwners: stableOwners,
@@ -10317,7 +11085,7 @@ assert.equal(antiThrowVehicleDecision({
 }), "ban_acceleration", "repeated significant acceleration of an empty attributed spawn must enforce AntiThrowVehicles");
 const spawnObjectHandler = blockBetween(
   entityCreatingHandler,
-  "if enabled('SpawnObject') and not hasEntityProvenance then",
+  "if activeFor(sender, 'SpawnObject') and not hasEntityProvenance then",
   "if WailsSessionSecurityPrivate.legacyDetectionPolicy.LogObjectSpawnsToConsole",
 );
 assert.doesNotMatch(
@@ -11826,11 +12594,13 @@ const policyVector = `
   local broadcasts = 0
   local resyncs = {}
   local gateOpens = 0
+  local protectionReconciles = 0
   local Wails = {
     RuntimeSettings = { valid = true, label = "initial" },
   }
   local WailsSessionSecurityPrivate = {
     controlPlanePolicyRevision = 1,
+    gameplayBypassPolicyGeneration = 0,
     detectionConfigRevision = 10,
     gameplayProofRevision = 20,
     policySynchronized = true,
@@ -11851,6 +12621,10 @@ const policyVector = `
   function WailsSessionSecurityPrivate.applyRuntimeAdminSettings(runtimeSettings)
     assert(type(runtimeSettings) == "table")
     appliedAdminSettings = appliedAdminSettings + 1
+  end
+  function WailsSessionSecurityPrivate.reconcileFxServerDetectionProtections(configuration)
+    assert(type(configuration) == "table")
+    protectionReconciles = protectionReconciles + 1
   end
   function WailsSessionSecurityPrivate.validateDetectionConfiguration(value)
     if type(value) ~= "table" then return nil end
@@ -11908,6 +12682,21 @@ const policyVector = `
   assert(normalizedOldIngressPolicy.legacyDetectionPolicy.label == "disabled-fallback")
   oldIngressPolicy.configuration.VehicleWhitelist = true
   assert(WailsSessionSecurityPrivate.validatePolicySnapshot(oldIngressPolicy) == nil)
+
+  -- Initial/reconnect commits can intentionally replace a snapshot without broadcasting or
+  -- advancing the Panel revision. The local bypass generation must still advance immediately.
+  local reconnectRevision1 = {
+    policyRevision = 1,
+    configuration = { Reconnected = true },
+    runtimeSettings = { valid = true, label = "revision-1-reconnect" },
+    gameplayProofEnabled = false,
+    legacyDetectionPolicy = { label = "revision-1-reconnect" },
+  }
+  assert(WailsSessionSecurityPrivate.commitPolicySnapshot(reconnectRevision1, false))
+  assert(WailsSessionSecurityPrivate.controlPlanePolicyRevision == 1)
+  assert(WailsSessionSecurityPrivate.gameplayBypassPolicyGeneration == 1)
+  assert(detectionConfig.Reconnected == true and detectionConfig.Initial == nil)
+  assert(#history == 0 and broadcasts == 0)
 
   local revision2 = {
     policyRevision = 2,
@@ -12008,9 +12797,11 @@ const policyVector = `
   assert(#history == 3 and broadcasts == 3)
   assert(#resyncs == 2)
   assert(gateOpens >= 3)
+  assert(WailsSessionSecurityPrivate.gameplayBypassPolicyGeneration == 4)
   -- One dump per ACCEPTED snapshot: the rejected malformed revision must not report itself as
   -- applied policy, or the console would show a state the server never adopted.
-  assert(policyDumps == #history)
+  assert(policyDumps == #history + 1)
+  assert(protectionReconciles == policyDumps)
   return true
 `;
 assert.equal(

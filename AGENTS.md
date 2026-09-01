@@ -968,12 +968,63 @@ deployed/getestet.
   seine Pool-Konfiguration lesen, ohne die gesamte Resource dauerhaft fuer SQL-Secrets zu whitelisten.
 - Anti-Backdoor-Interception ist nur nach einem authentifizierten Policy-Snapshot und nur bei
   `EnableAntiBackdoors == true` aktiv; der leere Bootstrap-Stand darf nie als aktiviert gelten.
-  Ebenso setzt Wails keine pauschalen FXServer-Gameplay-Blocker (`sv_filterRequestControl`,
-  deaktivierte Network-Sounds/Phone-Explosions/Script-Entity-States, Ragdoll-Sanitizer oder
-  `block_net_game_event`) mehr. Nur die reine Net-Game-Event-Beobachtung bleibt an; jede
-  Cancellation sitzt im zugehoerigen Handler hinter dem exakten Detection-/Legacy-Schalter.
-  Die allgemeinen `entityCreating`-Sanitizer greifen ebenfalls erst, wenn mindestens eine
-  Schutzoption fuer den konkreten Entity-Typ (oder bewusst `DisableNPCPopulation`) aktiv ist.
+  Die reine Net-Game-Event-Beobachtung bleibt immer an; `block_net_game_event` wird weiterhin nie
+  gesetzt. Die FXServer-Schutzschalter sind seit dem WaveShield-Abgleich dagegen **exakt an den
+  authentifizierten Detection-Schalter gebunden**: `AntiRequestControl` verwaltet
+  `sv_filterRequestControl=4` und deaktiviert Network-Script-Entity-States,
+  `AntiSoundExploits` deaktiviert Network-Sounds, `AntiBombVehicles` Network-Phone-Explosions und
+  `AntiRagdollExploit` aktiviert den Ragdoll-Sanitizer. Alle Detections bleiben standardmaessig
+  aus; vor dem ersten gueltigen Snapshot wird nichts davon veraendert. Wails merkt sich die beim
+  Resource-Start wirksamen Werte und stellt nur selbst verwaltete Werte beim Abschalten/Stop wieder
+  her, ohne spaetere **abweichende** Admin-Aenderungen zu ueberschreiben. Hat Wails wegen einer
+  solchen Aenderung die Ownership abgegeben, wird der aktuelle Admin-Wert bei einer spaeteren
+  erneuten Uebernahme zur neuen Restore-Basis; der alte Boot-Wert darf danach nicht zurueckkehren.
+  Jeder Schreibvorgang wird
+  zurueckgelesen und bei einem voruebergehenden Fehler begrenzt wiederholt; bleibt der Engine-Zustand
+  widerspruechlich, schliesst das Protection-Gate fail-closed. Solange ein solcher Retry aussteht,
+  bleiben Erststart, neue Admissions und erneute Client-Initialisierung gesperrt; ein nachweislich
+  erfolgreicher Readback versucht das Gate erneut zu oeffnen. Bereits verbundene Spieler werden bei
+  einem bloss voruebergehenden Hot-Policy-Fehler nicht sofort getrennt, der endgueltig fehlgeschlagene
+  Retry setzt dagegen weiterhin den harten Lock. Ein identisches erneutes Schreiben
+  desselben Zielwerts durch eine andere Resource ist ueber die FXServer-Convar-API nicht als eigener
+  Besitzerwechsel beobachtbar. Diese Engine-Filter gelten technisch
+  serverweit und koennen deshalb keine spielerbezogenen Bypass-Gruppen oder One-Shot-Grants kennen;
+  die beobachtbaren Lua-Handler bleiben dagegen strikt am exakten Detection-Scope ausnehmbar.
+  Gemeinsame Entity-Grants und installierte Entity-Intents werden bei `explosionEvent` bzw.
+  `ptFxEvent` nur verbraucht, wenn fuer genau diesen Sender auch `SpawnExplosion` bzw.
+  `SpawnParticle` aktiv ist. Beide One-Shot-Quellen werden dann unabhaengig konsumiert; ein
+  deaktivierter/ausgenommener Spawn-Pfad oder eine andere Explosion-/Partikel-Regel darf die
+  Freigabe des naechsten legitimen Entity-Spawns nicht stehlen.
+  Beim Lua-Zusatzpfad von `AntiRequestControl` bleibt eine bekannte Animation-/Kamera-Signatur
+  bannbar. Abweichende aktuelle Network-Ownership eines Ped/Vehicle ist wegen legitimer Migration
+  dagegen auch nach Wiederholung keine Creator-/Malice-Evidenz: drei Treffer in fuenf Sekunden
+  werden nur gecancelt und im DEV-Log sichtbar gemacht, niemals allein permanent gebannt.
+  `AntiThrowVehicles` bindet seine verzoegerten vier Speed-Samples und die letzte Enforcement-
+  Pruefung zusaetzlich an die `connectionEpoch` des Senders. Eine inzwischen neu belegte numerische
+  FiveM-Source-ID darf weder das alte Entity loeschen noch den neuen Spieler mit alter Evidenz bannen.
+  Die policyweiten Alt-Schalter `CancelAllExplosions`, `CancelAllFires` und
+  `DisableNPCPopulation` verwenden interne Scope-Namen; nur eine bewusste `allDetections`-Gruppe
+  nimmt sie aus, eine Freigabe fuer irgendeine einzelne Detection dagegen nie.
+  Die allgemeinen `entityCreating`-Sanitizer greifen ebenfalls erst, wenn mindestens eine fuer den
+  Sender aktive Schutzoption des konkreten Entity-Typs (oder bewusst `DisableNPCPopulation`) gilt.
+  `SpawnVehicleAI` und `SpawnPedAI` sind wie WaveShields AIv2-Schalter **nicht** von
+  `DisableNPCPopulation` abhaengig, aber Population-Type 5 allein ist niemals Cheat-Evidenz. Der
+  eigenstaendige Prevention-Pfad verlangt stabile aktuelle/erste Owner-Bindung sowie ein erfolgreich
+  gelesenes `HasEntityBeenMarkedAsNoLongerNeeded`. Fahrzeuge brauchen zusaetzlich
+  `HasVehicleBeenOwnedByPlayer`; WaveShields alternativer `train`-Fallback wird wegen normaler
+  Ambient-Zuege bewusst nicht uebernommen. Bei Peds muss der Marker sechsmal innerhalb einer
+  Sekunde fuer denselben stabil gebundenen Spieler auftreten. WaveShields Task-Fallback entfaellt
+  komplett: 531 ist dokumentiert auch "kein/ungueltiger Task", und WaveShield selbst markiert den
+  weiteren 221/Weapon-Zweig als noisy. Fehlende/fehlernde Natives lassen das Entity unangetastet.
+  Unmittelbar vor jeder Cancellation wird der Owner nochmals gebunden. Auch ein Treffer cancelt nur
+  und erzeugt aus diesen mehrdeutigen replizierten Flags **keinen permanenten Ban**.
+  `DisableNPCPopulation` bleibt eine getrennte, ausdrueckliche Sperre: Clientseitig werden normale
+  Ambient-Erzeugung/Dichte abgeschaltet, serverseitig werden einem gueltigen Player-Owner
+  zugerechnete Population-Types 1-5 gecancelt. Ownerlose oder rein servererzeugte Entities werden
+  bewusst nicht pauschal geloescht. Type 5 kehrt in jedem Fall vor Model-Sanitizer, Grants und
+  exakten Entity-Intents zurueck; mit ausschliesslich aktivem AIv2-Schalter tun das auch Type 6/7.
+  Dadurch darf Ambient-AI weder Blacklist/Whitelist/Limiter erreichen noch die Freigabe eines
+  folgenden legitimen Script-Spawns verbrauchen.
   Persistente Bans und IP-Aufnahme verlangen ebenfalls den exakten Wert `true`; ein fehlender
   Bootstrap-Wert darf weder einen Ban erzeugen noch eine IP in dessen Identifier aufnehmen.
 - Das Panel zeigt keine wirkungslosen Evidence-/Command-Prefix-Schalter. Evidence bleibt an der

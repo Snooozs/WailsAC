@@ -138,6 +138,17 @@ assert.doesNotMatch(client, /Trusted\.pcall\(privatePinnedNative\('ToggleUsePick
 assert.match(client, /report\('AntiVehiclePlateChanger', Trusted\.string\.format/);
 assert.match(server, /exactBlacklistedAnimation or broadAnimationRange/);
 assert.match(server, /attachBone == 24 or attachBone == 28/);
+assert.match(
+  server,
+  /detection = 'AntiRequestControl'[\s\S]*convar = 'sv_filterRequestControl'[\s\S]*enabledValue = '4'/,
+);
+assert.match(server, /activeFor\(sender, 'AntiRequestControl'\)/);
+assert.doesNotMatch(server, /bypassed\(\s*(?:src|sender|target)\s*\)/);
+assert.match(server, /type\(pedEntities\) ~= 'table' or #pedEntities ~= 1 then return end/);
+assert.match(
+  server,
+  /NetworkGetEntityOwner\(entity\) ~= sender then[\s\S]*entityType ~= 1 and entityType ~= 2 then return end[\s\S]*exceedsRate\(sender, 'request-control'[\s\S]*if exceeded then[\s\S]*CancelEvent\(\)/,
+);
 assert.match(server, /consumeInstalledEntityIntent\(sender, 'explosion', explosionType\)/);
 assert.match(server, /mode == 'weapon-modifier'/);
 assert.match(server, /mode == 'voice-range'/);
@@ -163,7 +174,19 @@ assert.match(sharedJs, /RenderScriptCams".*toggle: render, ease, easeTime/s);
 assert.match(server, /local toggle = type\(detail\) == 'table' and detail\.toggle or detail/);
 assert.doesNotMatch(client, /trustedSessionState\.lastInstalledCamEaseAt/);
 assert.doesNotMatch(client, /trustedSessionState\.lastInstalledTeleportAt/);
-assert.match(server, /if \(isPed or isVehicle\) and isAmbientAi and not isNonNeededEntity then return end/);
+assert.match(server, /if populationType <= 4 then[\s\S]*if disableNpcPopulation then CancelEvent\(\) end[\s\S]*return/);
+assert.match(
+  server,
+  /if populationType == 5 then[\s\S]*hasVehicleAiV2Evidence\(entity, sender\)[\s\S]*hasPedAiV2Evidence\(entity, sender\)[\s\S]*exceedsRate\(sender, 'entity:ai-ped-marked', 6, 1000\)/,
+);
+assert.match(
+  server,
+  /if not playerScriptFamilyActive then return end[\s\S]*local model = GetEntityModel\(entity\)[\s\S]*consumeInstalledEntityIntent\(sender, entityType, model\)/,
+);
+assert.doesNotMatch(
+  server,
+  /local function hasVehicleAiV2Evidence[\s\S]*GetVehicleType[\s\S]*local function readAntiThrowVehicleSpeed/,
+);
 const stateBagStart = client.indexOf("local addStateBagChangeHandler = privatePinnedNative('AddStateBagChangeHandler')");
 assert.ok(stateBagStart >= 0, "missing protected lib:progressProps statebag handler");
 const stateBagEnd = client.indexOf("threadRuntime.create(function()", stateBagStart);
