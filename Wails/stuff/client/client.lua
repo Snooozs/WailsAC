@@ -807,6 +807,8 @@ local PROTECTED_DYNAMIC_FUNCTION_NAMES = {
     'GetWeaponRecoilShakeAmplitude', 'GetAmmoInClip', 'GetMaxAmmo',
     'GetEntityPlayerIsFreeAimingAt', 'NetworkGetPlayerIndexFromPed', 'IsEntityAPed',
     'IsPedAPlayer', 'IsPlayerFreeAiming', 'GetPedLastWeaponImpactCoord', 'IsBulletInArea',
+    'GetVehicleEngineHealth', 'GetVehicleFuelLevel', 'IsVehicleParachuteActive',
+    'GetVehicleTyresCanBurst', 'GetVehicleCustomPrimaryColour', 'ClearPedTasks',
     'GetWeapontypeGroup', 'GetDisabledControlNormal', 'GetGameplayCamRelativeHeading',
     'GetGameplayCamFov', 'GetCollisionNormalOfLastHitForEntity', 'IsUsingKeyboard',
     'IsGameplayCamShaking', 'IsPedInCover', 'GetModelDimensions', 'HasModelLoaded',
@@ -10684,6 +10686,15 @@ end)
             aimLastWeapon = -1569615261,
             lastCamRot = nil,
             lastVehicleHijackEvent = 0,
+            lastVehicleEngineHealth = nil,
+            lastVehicleColour = nil,
+            vehicleColourChanges = 0,
+            vehicleColourWindowAt = 0,
+            lastArmourValue = nil,
+            lastAmmoTotal = nil,
+            lastOnFootCoords = nil,
+            lastOnFootAt = 0,
+            wasInVehicleSample = false,
             vehicleHijackStrikes = 0,
             vehicleHijackStrikeStarted = 0,
             currentPed = 0,
@@ -12144,6 +12155,15 @@ end)
         state.freecamNextCheckAt = 0
         state.freecamLastRotation = nil
         state.teleportInVehicle = false
+        state.lastVehicleEngineHealth = nil
+        state.lastVehicleColour = nil
+        state.vehicleColourChanges = 0
+        state.vehicleColourWindowAt = 0
+        state.lastArmourValue = nil
+        state.lastAmmoTotal = nil
+        state.lastOnFootCoords = nil
+        state.lastOnFootAt = 0
+        state.wasInVehicleSample = false
         state.speedNextCheckAt = 0
         state.invisibleNextCheckAt = 0
         state.ragdollNextCheckAt = 0
@@ -13870,6 +13890,47 @@ end)
 
                     local vehicle = inVehicle and native('GetVehiclePedIsIn', 0, ped, false) or 0
                     local vehicleSpeed = vehicle ~= 0 and native('GetEntitySpeed', 0.0, vehicle) or 0.0
+
+                    -- Second AntiTeleportInVehicle signal, taken from the predecessor's idea but not
+                    -- its mechanism. It watched CTaskEnterVehicle (163) and reported when a player
+                    -- was seated without it; at this worker's 1900-2100ms cadence a normal entry
+                    -- animation frequently finishes between two samples, so that transient would
+                    -- have banned honest players for ordinary driving. Distance is a state rather
+                    -- than a transient and survives any poll rate: a player who did not walk to the
+                    -- car did not walk to the car, whichever sample observes it.
+                    if enabled('AntiTeleportInVehicle') and not hasGrant('movement')
+                        and inVehicle and not state.wasInVehicleSample and vehicle ~= 0
+                        and state.lastOnFootCoords
+                    then
+                        local elapsed = (detectionNow - state.lastOnFootAt) % 4294967296
+                        -- Falling and parachuting cover ground far faster than any gait, and the
+                        -- player is still on foot throughout. Same reason the OneSync teleport lane
+                        -- carries a velocity envelope instead of a fixed distance.
+                        local airborne = native('GetPedParachuteState', 0, ped) > 0
+                            or native('IsPedFalling', false, ped) == true
+                        if elapsed > 0 and elapsed <= 5000 and not airborne then
+                            local walked = #(native('GetEntityCoords', nil, vehicle) - state.lastOnFootCoords)
+                            -- 12 m/s is generous for a sprinting ped; the 30m floor absorbs one
+                            -- missed sample so a single scheduler hiccup cannot create evidence.
+                            local reachable = Trusted.math.max(30.0, elapsed / 1000.0 * 12.0)
+                            if walked > reachable then
+                                confirm(
+                                    'AntiTeleportInVehicle', 'vehicle-entry-distance', 2, 15000,
+                                    Trusted.string.format(
+                                        'Entered a vehicle %.1fm away after standing there %.1fs ago (reachable %.1fm)',
+                                        walked, elapsed / 1000.0, reachable
+                                    ),
+                                    'movement'
+                                )
+                            end
+                        end
+                    end
+                    if not inVehicle then
+                        state.lastOnFootCoords = coords
+                        state.lastOnFootAt = detectionNow
+                    end
+                    state.wasInVehicleSample = inVehicle
+
                     local attachedTo = native('GetEntityAttachedTo', 0, ped)
                     local attachedToPlayer = attachedTo ~= 0 and native('IsPedAPlayer', false, attachedTo)
                     local movementNow = readClientTimer()
@@ -14231,6 +14292,88 @@ end)
                     else
                         state.lastHealth = native('GetEntityHealth', 0, ped)
                     end
+
+                    -- Armour has no delta lane of its own: AntiOverrideHealthStats only judges the
+                    -- absolute ceiling (armour > 100) and AntiInfiniteRefill only tracks health, so
+                    -- a cheat that repeatedly refills 0 -> 100 stayed inside both. Mirrors the
+                    -- health lane exactly, including its protection grant.
+                    if enabled('AntiInfiniteRefill') and not hasGrant('protection') and not dead then
+                        local armourValue = native('GetPedArmour', 0, ped)
+                        if Trusted.type(armourValue) == 'number'
+                            and Trusted.type(state.lastArmourValue) == 'number'
+                            and armourValue - state.lastArmourValue >= 40
+                        then
+                            confirm(
+                                'AntiInfiniteRefill', 'armour-refill', 2, 8000,
+                                Trusted.string.format(
+                                    'Repeated armour increase by %d in one second',
+                                    armourValue - state.lastArmourValue
+                                ),
+                                'protection'
+                            )
+                        end
+                        state.lastArmourValue =
+                            Trusted.type(armourValue) == 'number' and armourValue or nil
+                    else
+                        state.lastArmourValue = native('GetPedArmour', 0, ped)
+                    end
+
+                    -- Reserve ammo rising without an instrumented giver. A reload moves rounds from
+                    -- the reserve into the clip and leaves the total flat, so only an actual grant
+                    -- of ammo reaches this branch. Ammunation, pickups and job scripts run through
+                    -- the installed AddAmmoToPed/SetPedAmmo natives and hold the weapon grant.
+                    if enabled('AntiAmmoGive') and not hasGrant('weapon') and not dead then
+                        local currentWeapon = native('GetSelectedPedWeapon', 0, ped)
+                        local ammoTotal = native('GetAmmoInPedWeapon', -1, ped, currentWeapon)
+                        local previousAmmo = state.lastAmmoTotal
+                        if Trusted.type(ammoTotal) == 'number' and ammoTotal >= 0
+                            and Trusted.type(previousAmmo) == 'table'
+                            and previousAmmo.weapon == currentWeapon
+                            and Trusted.type(previousAmmo.total) == 'number'
+                            and ammoTotal - previousAmmo.total >= 60
+                        then
+                            confirm(
+                                'AntiAmmoGive', 'ammo-given', 2, 10000,
+                                Trusted.string.format(
+                                    'Reserve ammo rose by %d without an instrumented giver',
+                                    ammoTotal - previousAmmo.total
+                                ),
+                                'weapon'
+                            )
+                        end
+                        state.lastAmmoTotal = Trusted.type(ammoTotal) == 'number'
+                            and { weapon = currentWeapon, total = ammoTotal } or nil
+                    else
+                        state.lastAmmoTotal = nil
+                    end
+
+                    -- Mitigation, never a ban. Which client started an animation is not observable
+                    -- from Lua, so the player carrying a blacklisted clip is as likely to be the
+                    -- victim of a forced animation as its author. Clearing the task on our own ped
+                    -- ends the grief without attributing it to anybody.
+                    if enabled('ForcedAnimationBlock') and not dead then
+                        local blacklist = trustedSessionState.legacyDetectionPolicy.BlackListedAnimations
+                        if Trusted.type(blacklist) == 'table' then
+                            for index = 1, #blacklist do
+                                local entry = blacklist[index]
+                                if Trusted.type(entry) == 'string' then
+                                    local separator = Trusted.string.find(entry, '|', 1, true)
+                                    local dictionary = separator and Trusted.string.sub(entry, 1, separator - 1)
+                                    local clip = separator and Trusted.string.sub(entry, separator + 1)
+                                    if dictionary and clip and #dictionary > 0 and #clip > 0
+                                        and native('IsEntityPlayingAnim', false, ped, dictionary, clip, 3) == true
+                                    then
+                                        native('ClearPedTasks', nil, ped)
+                                        Trusted.devLog(Trusted.string.format(
+                                            'ForcedAnimationBlock cleared blacklisted animation %s', entry
+                                        ))
+                                        break
+                                    end
+                                end
+                            end
+                        end
+                    end
+
 
                     if enabled('AntiNoCombatDamages') and (state.combatProofNextCheckAt == 0
                         or (detectionNow - state.combatProofNextCheckAt) % 4294967296 < 2147483648)
@@ -14863,6 +15006,129 @@ end)
                                     ))
                                 end
                             end
+                        end
+
+                        -- New vehicle detections share this sampler instead of each spawning their
+                        -- own thread: the obfuscated client is thread-cost sensitive, and vehicle,
+                        -- vehicleCoords and previousVehicle are already resolved here.
+                        if vehicle == previousVehicle then
+                            do
+                                local driver = native('GetPedInVehicleSeat', 0, vehicle, -1) == ped
+                                local engineHealth = native('GetVehicleEngineHealth', -1.0, vehicle)
+
+                                if enabled('AntiVehicleRepair') and driver and not hasGrant('vehicle')
+                                    and Trusted.type(engineHealth) == 'number'
+                                    and Trusted.type(state.lastVehicleEngineHealth) == 'number'
+                                    and engineHealth - state.lastVehicleEngineHealth >= 150.0
+                                then
+                                    confirm(
+                                        'AntiVehicleRepair', 'vehicle-repair', 2, 8000,
+                                        Trusted.string.format(
+                                            'Occupied vehicle engine health rose by %.1f without an instrumented repair',
+                                            engineHealth - state.lastVehicleEngineHealth
+                                        ), 'vehicle'
+                                    )
+                                end
+
+                                -- Passive only. The predecessor probe wrote SetVehicleEngineHealth
+                                -- twice a second to see whether the write stuck; that races every
+                                -- legitimate damage script, replicates to other players, and never
+                                -- restores the true value. Read the damage flag instead, and let the
+                                -- server confirm it over OneSync before this can ever ban.
+                                if enabled('AntiVehicleGodmode') and driver
+                                    and not hasGrant('vehicle') and not hasGrant('protection')
+                                    and native('GetEntityCanBeDamaged', true, vehicle) == false
+                                then
+                                    confirm(
+                                        'AntiVehicleGodmode', 'vehicle-godmode', 3, 10000,
+                                        'Occupied vehicle was repeatedly flagged as undamageable', 'vehicle'
+                                    )
+                                end
+
+                                if enabled('AntiVehicleFuel') and driver and not hasGrant('vehicle') then
+                                    local fuel = native('GetVehicleFuelLevel', -1.0, vehicle)
+                                    -- Servers running a statebag fuel script never write this native
+                                    -- at all, in which case it reads 0 and the branch is inert.
+                                    if Trusted.type(fuel) == 'number' and fuel > 150.0 then
+                                        confirm(
+                                            'AntiVehicleFuel', 'vehicle-fuel', 2, 8000,
+                                            Trusted.string.format('Occupied vehicle fuel level was %.1f', fuel),
+                                            'vehicle'
+                                        )
+                                    end
+                                end
+
+                                if enabled('AntiVehicleParachute') and driver and not hasGrant('vehicle')
+                                    and native('IsVehicleParachuteActive', false, vehicle) == true
+                                    -- The Ruiner 2000 ships with a deployable parachute, so an
+                                    -- active one is not evidence there. This exemption is stock
+                                    -- knowledge and deliberately narrow: a server running addon
+                                    -- vehicles that carry the parachute flag has to extend it, or
+                                    -- their drivers collect strikes for using the car as intended.
+                                    and native('GetEntityModel', 0, vehicle) ~= native('GetHashKey', 0, 'ruiner2')
+                                then
+                                    confirm(
+                                        'AntiVehicleParachute', 'vehicle-parachute', 2, 10000,
+                                        'Occupied vehicle repeatedly had an active parachute', 'vehicle'
+                                    )
+                                end
+
+                                if enabled('AntiBulletproofTires') and driver and not hasGrant('vehicle') then
+                                    local class = native('GetVehicleClass', -1, vehicle)
+                                    -- Classes whose wheels legitimately do not burst, or have none.
+                                    -- The predecessor returned out of its while loop for these,
+                                    -- which terminated the whole detection thread for the session.
+                                    if class ~= 10 and class ~= 11 and class ~= 13 and class ~= 14
+                                        and class ~= 15 and class ~= 16 and class ~= 19 and class ~= 21
+                                        and native('GetVehicleTyresCanBurst', true, vehicle) == false
+                                    then
+                                        confirm(
+                                            'AntiBulletproofTires', 'vehicle-tyres', 3, 30000,
+                                            Trusted.string.format(
+                                                'Occupied vehicle tyres stayed unburstable (class %d)', class
+                                            ), 'vehicle'
+                                        )
+                                    end
+                                end
+
+                                if enabled('AntiRainbowVehicle') and not hasGrant('vehicle')
+                                    and not hasGrant('appearance')
+                                then
+                                    local colourOk, red, green, blue = Trusted.pcall(
+                                        privatePinnedNative('GetVehicleCustomPrimaryColour'), vehicle
+                                    )
+                                    if colourOk and Trusted.type(red) == 'number'
+                                        and Trusted.type(green) == 'number' and Trusted.type(blue) == 'number'
+                                    then
+                                        -- Count transitions rather than compare three fixed samples:
+                                        -- a cycle that repeats one channel between two samples
+                                        -- defeats the latter, and a vehicle without a custom colour
+                                        -- reads a constant 0,0,0 and therefore never counts at all.
+                                        local packed = red * 65536 + green * 256 + blue
+                                        if (detectionNow - state.vehicleColourWindowAt) % 4294967296 > 10000 then
+                                            state.vehicleColourWindowAt = detectionNow
+                                            state.vehicleColourChanges = 0
+                                        end
+                                        if state.lastVehicleColour and packed ~= state.lastVehicleColour then
+                                            state.vehicleColourChanges = state.vehicleColourChanges + 1
+                                            if state.vehicleColourChanges >= 5 then
+                                                state.vehicleColourChanges = 0
+                                                report('AntiRainbowVehicle',
+                                                    'Occupied vehicle custom colour changed five times within 10s')
+                                            end
+                                        end
+                                        state.lastVehicleColour = packed
+                                    end
+                                end
+
+                                state.lastVehicleEngineHealth =
+                                    Trusted.type(engineHealth) == 'number' and engineHealth or nil
+                            end
+                        else
+                            state.lastVehicleEngineHealth = nil
+                            state.lastVehicleColour = nil
+                            state.vehicleColourChanges = 0
+                            state.vehicleColourWindowAt = detectionNow
                         end
 
                         if enabled('AntiVehiclePlateChanger') then

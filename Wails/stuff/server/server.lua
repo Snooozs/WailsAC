@@ -358,6 +358,11 @@ local WailsSessionSecurityPrivate = {
         AntiWeaponDamagesModifier = { weapon = true }, AntiWeaponComponentModifier = { weapon = true },
         AntiWeaponSpawner = { weapon = true }, AntiSpoofedBullets = { weapon = true },
         AntiSpeedModifier = { vehicle = true }, AntiHandlingModifier = { vehicle = true },
+        AntiVehicleRepair = { vehicle = true }, AntiVehicleFuel = { vehicle = true },
+        AntiVehicleParachute = { vehicle = true }, AntiBulletproofTires = { vehicle = true },
+        AntiRainbowVehicle = { vehicle = true, appearance = true },
+        AntiVehicleGodmode = { vehicle = true, protection = true },
+        AntiAmmoGive = { weapon = true },
         AntiAttachVehicles = { entity = true }, Magneto = { entity = true },
         AntiSpawnIsolatedVehicles = { entity = true },
     },
@@ -1164,6 +1169,7 @@ function WailsSessionSecurityPrivate.validateLegacyDetectionPolicy(policy)
         LogExplosionSpawnsToConsole = 'boolean', WhiteListedParticles = 'stringList',
         MaxParticleScale = 'number', LogParticleSpawnsToConsole = 'boolean',
         SuspiciousDropReasons = 'stringList', ChatPayloadFragments = 'stringList',
+        BlackListedAnimations = 'stringList',
     }
     local clean, seen = {}, 0
     for key, value in pairs(policy) do
@@ -1219,6 +1225,7 @@ function WailsSessionSecurityPrivate.legacyDetectionPolicyCompatible(config, pol
         ObjectWhitelist = 'WhiteListedObjects',
         ExplosionBlacklist = 'BlackListedExplosions',
         ParticleWhitelist = 'WhiteListedParticles',
+        ForcedAnimationBlock = 'BlackListedAnimations',
     }
     for toggle, listKey in pairs(requirements) do
         if config[toggle] == true then
@@ -1247,6 +1254,7 @@ function WailsSessionSecurityPrivate.disabledLegacyDetectionPolicyFallback()
         ExplosionWindowMs = 5000, CancelAllExplosions = false, CancelAllFires = false,
         LogExplosionSpawnsToConsole = false, WhiteListedParticles = {}, MaxParticleScale = 10,
         LogParticleSpawnsToConsole = false, SuspiciousDropReasons = {}, ChatPayloadFragments = {},
+        BlackListedAnimations = {},
     }
 end
 function WailsSessionSecurityPrivate.recordDetectionConfigSnapshot(config, revision)
@@ -11939,6 +11947,48 @@ local function handleSecureDetectionReport(src, body)
         )
         acknowledgeDurableDetectionReport(src, reportId)
         return
+    end
+
+    -- Vehicle godmode is reported from a client-side damage flag, which a hooked native can lie
+    -- about in either direction. Corroborate it over OneSync before it can ever become a ban: the
+    -- server reads the occupied vehicle's own health, and a vehicle that has visibly taken damage
+    -- contradicts the claim that it cannot be damaged. Same shape as the Teleport branch above -
+    -- the client witness stays visible in dev logs and its durable record is acknowledged either
+    -- way, but only a server-observed state may persist a record.
+    if detectionType == 'AntiVehicleGodmode' then
+        local corroborated = false
+        local observedEngine, observedBody = nil, nil
+        local pedOk, ped = trustedPcall(GetPlayerPed, src)
+        if pedOk and type(ped) == 'number' and ped ~= 0 then
+            local vehicleOk, vehicle = trustedPcall(GetVehiclePedIsIn, ped, false)
+            if vehicleOk and type(vehicle) == 'number' and vehicle ~= 0 then
+                local engineOk, engine = trustedPcall(GetVehicleEngineHealth, vehicle)
+                local bodyOk, body = trustedPcall(GetVehicleBodyHealth, vehicle)
+                if engineOk and type(engine) == 'number' and engine == engine
+                    and bodyOk and type(body) == 'number' and body == body
+                then
+                    observedEngine, observedBody = engine, body
+                    -- Undamaged in the server's own view. A godmode vehicle stays pinned at full
+                    -- health through collisions; a genuinely driven one does not.
+                    corroborated = engine >= 999.0 and body >= 999.0
+                end
+            end
+        end
+        if not corroborated then
+            logPlayerDev(
+                src,
+                ('client AntiVehicleGodmode candidate without OneSync corroboration (engine %s, body %s): %s'):format(
+                    tostring(observedEngine),
+                    tostring(observedBody),
+                    WailsSessionSecurityPrivate.boundedPublicDiagnostic(reason, 160)
+                )
+            )
+            acknowledgeDurableDetectionReport(src, reportId)
+            return
+        end
+        reason = ('%s (server-observed engine %.1f, body %.1f)'):format(
+            reason, observedEngine, observedBody
+        )
     end
 
     -- AntiCheatTamper returned through the unconditional containment branch above. The shared

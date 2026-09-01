@@ -183,7 +183,9 @@ const CONFIGURATION_SECTIONS: ReadonlyArray<ConfigurationSection> = [
     description: "Resource, task and voice protection",
     detections: [
       "AntiResourceStop", "AntiResourceInjection", "AntiClearTasks", "AntiVoiceExploits",
+      "ForcedAnimationBlock",
     ],
+    policy: ["BlackListedAnimations"],
   },
   {
     category: "Weapons",
@@ -201,7 +203,7 @@ const CONFIGURATION_SECTIONS: ReadonlyArray<ConfigurationSection> = [
     description: "Prevent weapon property and combat manipulation",
     detections: [
       "AimBot", "AntiWeaponComponentModifier", "AntiWeaponDamagesModifier",
-      "AntiAmmoCheating", "InfiniteAmmo", "AntiNoReload", "ExplosiveBullets",
+      "AntiAmmoCheating", "AntiAmmoGive", "InfiniteAmmo", "AntiNoReload", "ExplosiveBullets",
       "AntiSuperPunch", "AntiHitboxModifier", "AntiNoRecoil",
     ],
   },
@@ -223,6 +225,8 @@ const CONFIGURATION_SECTIONS: ReadonlyArray<ConfigurationSection> = [
       "SpawnVehicle", "SpawnVehicleAI", "AntiSpawnIsolatedVehicles", "VehicleBlacklist",
       "VehicleWhitelist", "VehicleLimiter", "AntiThrowVehicles", "AntiTeleportInVehicle",
       "AntiSpeedModifier", "AntiHandlingModifier", "AntiVehiclePlateChanger",
+      "AntiVehicleRepair", "AntiVehicleGodmode", "AntiVehicleFuel",
+      "AntiVehicleParachute", "AntiBulletproofTires", "AntiRainbowVehicle",
     ],
     policy: [
       "BlackListedVehicles", "WhiteListedVehicles", "VehiclesLimitIn5Seconds",

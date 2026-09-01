@@ -313,4 +313,99 @@ for (let index = 0; index < 4; index += 1) {
 }
 assert.equal(exceedsConfiguredRate(5), true, "the configured limit must trigger the rate window");
 
+
+// --- Batch of vehicle/weapon/animation detections ported from the predecessor project ---
+// Every one of them is gated on its own panel toggle and ships disabled by default.
+for (const toggle of [
+  "AntiVehicleRepair",
+  "AntiVehicleGodmode",
+  "AntiVehicleFuel",
+  "AntiVehicleParachute",
+  "AntiBulletproofTires",
+  "AntiRainbowVehicle",
+  "AntiAmmoGive",
+  "ForcedAnimationBlock",
+]) {
+  assert.ok(
+    client.includes("enabled('" + toggle + "')"),
+    toggle + " must be gated on its own policy toggle in the client",
+  );
+  assert.match(
+    sharedTypes,
+    new RegExp("^  " + toggle + ": false,$", "m"),
+    toggle + " must ship disabled by default",
+  );
+}
+
+// ForcedAnimationBlock is mitigation, never enforcement. Which client started an animation is not
+// observable from Lua, so a player carrying a blacklisted clip is as likely to be the victim of a
+// forced animation as its author. The predecessor banned on this and would have banned the victim.
+assert.ok(
+  !/report\(\s*'ForcedAnimationBlock'/.test(client)
+    && !/confirm\(\s*\n?\s*'ForcedAnimationBlock'/.test(client),
+  "ForcedAnimationBlock must never report or confirm - it clears the task and logs",
+);
+assert.match(client, /native\('ClearPedTasks', nil, ped\)/);
+// It is also disarmed by an empty list, like every other list-dependent toggle.
+assert.match(server, /ForcedAnimationBlock = 'BlackListedAnimations',/);
+
+// The new policy key is key-exact in both directions, so all three Lua touchpoints must carry it
+// or the whole snapshot is rejected and the protection gate closes.
+assert.match(server, /BlackListedAnimations = 'stringList',/);
+assert.match(server, /BlackListedAnimations = \{\},/);
+
+// AntiVehicleGodmode may not ban on the client witness alone: the flag it reads is exactly what a
+// hooked native can lie about. The server re-reads the occupied vehicle over OneSync first, and an
+// uncorroborated report must acknowledge and return before it can reach reportAndBanPlayer.
+const godmodeBranch = server.indexOf("if detectionType == 'AntiVehicleGodmode' then");
+assert.ok(godmodeBranch > -1, "AntiVehicleGodmode needs a server corroboration branch");
+const godmodeBody = server.slice(godmodeBranch, godmodeBranch + 2200);
+assert.match(godmodeBody, /trustedPcall\(GetVehicleEngineHealth, vehicle\)/);
+assert.match(godmodeBody, /if not corroborated then/);
+assert.ok(
+  godmodeBody.indexOf("acknowledgeDurableDetectionReport(src, reportId)")
+    < godmodeBody.indexOf("reason = ("),
+  "the uncorroborated path must return before the reason is decorated and the ban proceeds",
+);
+// The client half stays passive. The predecessor wrote SetVehicleEngineHealth twice a second to
+// see whether the write stuck, which races every legitimate repair script and replicates.
+// Matches a call, not a mention: the name legitimately appears in the installer native list
+// and in the action-category map, and describing the rejected design in a comment is not a call.
+assert.ok(
+  !client.includes("native('SetVehicleEngineHealth'")
+    && !client.includes("privatePinnedNative('SetVehicleEngineHealth')("),
+  "the godmode probe must never write vehicle health - AGENTS.md forbids state-changing probes",
+);
+
+// The second AntiTeleportInVehicle signal must be a state, not a transient. legacyMain samples at
+// 1900-2100ms and a normal entry animation regularly finishes between two samples, so keying on
+// CTaskEnterVehicle (163) would have reported honest players for ordinary driving.
+assert.ok(
+  !/GetIsTaskActive', false, ped, 163/.test(client),
+  "vehicle entry must not be judged from the transient enter-vehicle task at this cadence",
+);
+assert.match(client, /'AntiTeleportInVehicle', 'vehicle-entry-distance', 2, 15000,/);
+assert.match(client, /local reachable = Trusted\.math\.max\(30\.0, elapsed \/ 1000\.0 \* 12\.0\)/);
+// Falling and parachuting cover ground faster than any gait while the ped is still on foot.
+assert.match(client, /local airborne = native\('GetPedParachuteState', 0, ped\) > 0/);
+
+// Armour had no delta lane: AntiOverrideHealthStats only judged the absolute ceiling and
+// AntiInfiniteRefill only tracked health, so a repeated 0 -> 100 refill sat inside both.
+assert.match(client, /'AntiInfiniteRefill', 'armour-refill', 2, 8000,/);
+assert.match(client, /'AntiInfiniteRefill', 'health-refill', 2, 8000,/);
+
+// Bulletproof tyres: the predecessor returned out of its while loop for exempt vehicle classes,
+// which terminated the detection thread for the rest of the session. This one folds into the
+// existing sampler, so an exempt class must simply not match rather than end anything.
+const tyreBranch = client.indexOf("enabled('AntiBulletproofTires')");
+assert.ok(tyreBranch > -1);
+const tyreBody = client.slice(tyreBranch, tyreBranch + 900);
+assert.ok(!/\breturn\b/.test(tyreBody), "the tyre branch must not return out of the sampler");
+for (const exemptClass of [10, 11, 13, 14, 15, 16, 19, 21]) {
+  assert.ok(
+    tyreBody.includes("class ~= " + exemptClass),
+    "vehicle class " + exemptClass + " must stay exempt from the burstable-tyre check",
+  );
+}
+
 console.log("Legacy detection Alt->Neu coverage matrix: PASS");

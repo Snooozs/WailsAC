@@ -39,6 +39,7 @@ export type LegacyDetectionPolicy = {
   LogParticleSpawnsToConsole: boolean;
   SuspiciousDropReasons: string[];
   ChatPayloadFragments: string[];
+  BlackListedAnimations: string[];
 };
 
 export const DEFAULT_LEGACY_DETECTION_POLICY: Readonly<LegacyDetectionPolicy> = Object.freeze({
@@ -194,6 +195,10 @@ export const DEFAULT_LEGACY_DETECTION_POLICY: Readonly<LegacyDetectionPolicy> = 
   LogParticleSpawnsToConsole: true,
   SuspiciousDropReasons: ["kekhack", "poppedRuntime == runtime"],
   ChatPayloadFragments: ["<", "img", "src"],
+  // "dict|clip" pairs. Empty by default, which disarms ForcedAnimationBlock via
+  // LEGACY_LIST_REQUIREMENTS - the owner curates what counts as a forced animation on their
+  // server, because every framework ships its own legitimate emote and task dictionaries.
+  BlackListedAnimations: [],
 });
 
 export const LEGACY_POLICY_GROUPS = [
@@ -205,6 +210,7 @@ export const LEGACY_POLICY_GROUPS = [
   { title: "Legacy explosions", fields: ["BlackListedExplosions", "ExplosionsLimitIn5Seconds", "ExplosionWindowMs", "CancelAllExplosions", "CancelAllFires", "LogExplosionSpawnsToConsole"] },
   { title: "Legacy particles", fields: ["WhiteListedParticles", "MaxParticleScale", "LogParticleSpawnsToConsole"] },
   { title: "Legacy special paths", fields: ["SuspiciousDropReasons", "ChatPayloadFragments"] },
+  { title: "Forced animations", fields: ["BlackListedAnimations"] },
 ] as const satisfies ReadonlyArray<{ title: string; fields: ReadonlyArray<keyof LegacyDetectionPolicy> }>;
 
 const OWN = Object.prototype.hasOwnProperty;
@@ -273,6 +279,7 @@ export const LEGACY_LIST_REQUIREMENTS = [
   ["ObjectWhitelist", "WhiteListedObjects"],
   ["ExplosionBlacklist", "BlackListedExplosions"],
   ["ParticleWhitelist", "WhiteListedParticles"],
+  ["ForcedAnimationBlock", "BlackListedAnimations"],
 ] as const satisfies ReadonlyArray<readonly [string, keyof LegacyDetectionPolicy]>;
 
 export type LegacyDetectionPolicyCompatibilityIssue = {
