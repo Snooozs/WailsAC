@@ -250,7 +250,7 @@ assert.match(client, /'freecam-occluded-foot', 2, 9000/);
 assert.match(client, /'freecam-occluded', 2, 9000/);
 assert.match(client, /'freecam-distance-fov', 2, 9000/);
 assert.match(client, /local maximumTrustedSpeed = inVehicle and 120\.0 or 30\.0[\s\S]*observedSpeed = Trusted\.math\.min\(observedSpeed, maximumTrustedSpeed\)[\s\S]*local envelopeElapsedMs = Trusted\.math\.min\(elapsedMs, 3000\)[\s\S]*observedSpeed \* \(envelopeElapsedMs \/ 1000\.0\) \+ 20\.0/);
-assert.match(client, /'speed-hack:' \.\. action, 2, 5000/);
+assert.match(client, /'speed-hack:' \.\. action, 3, 12000/);
 assert.match(client, /state\.invisibleNextCheckAt = \(detectionNow \+ 10000\) % 4294967296/);
 assert.match(client, /'invisible', 2, 15000/);
 assert.match(client, /state\.ragdollNextCheckAt = \(detectionNow \+ 5000\) % 4294967296/);

@@ -13170,6 +13170,45 @@ end)
             return
         end
 
+        if eventName == 'CEventNetworkEntityDamage' then
+            if not enabled('AntiKill') or Trusted.type(eventData) ~= 'table' then return end
+            local ped = native('PlayerPedId', 0)
+            local victim, attacker, weaponHash = eventData[1], eventData[2], eventData[7]
+            if ped == 0 or attacker ~= ped or victim == ped
+                or Trusted.type(victim) ~= 'number' or Trusted.type(weaponHash) ~= 'number'
+            then
+                return
+            end
+            if native('DoesEntityExist', false, victim) ~= true
+                or native('IsPedAPlayer', false, victim) ~= true
+            then
+                return
+            end
+            -- Melee, rams and explosions never emit a gunshot event, so they can never satisfy a
+            -- "recent shot" test. The predecessor put this check last in an elseif chain with no
+            -- such filter, which made every punch and every vehicle collision report as a spoofed
+            -- shot. Restrict it to bullet damage dealt on foot, where a preceding CEventGunShot is
+            -- the norm rather than the exception.
+            if native('GetWeaponDamageType', 0, weaponHash) ~= 3
+                or native('IsPedInAnyVehicle', false, ped, false) == true
+            then
+                return
+            end
+            local damageNow = native('GetGameTimer', 0)
+            local lastShot = suite.states.lastShotAt or 0
+            if lastShot ~= 0 and (damageNow - lastShot) % 4294967296 <= 3000 then return end
+            -- Client witness, not a trust root: a hook that keeps its own shot timestamp fresh
+            -- defeats this outright. It costs a cheat one more thing to get right and catches the
+            -- ones that only forge the damage event, which is why it needs a strike series and
+            -- the weapon grant rather than reporting on a single event.
+            confirm(
+                'AntiKill', 'damage-without-shot', 3, 20000,
+                'Bullet damage attributed to this player without a preceding gunshot event',
+                'weapon'
+            )
+            return
+        end
+
         if eventName == 'CEventGunShotBulletImpact' then
             if not enabled('SilentAim') then return end
             local ped = native('PlayerPedId', 0)
@@ -14057,7 +14096,11 @@ end)
                             and not native('NetworkIsInSpectatorMode', false)
                         ) or climbing
                         if validSpeedState and not hasGrant('movement') then
-                            local maxSpeed, action = 14.0, 'Default'
+                            -- 9.5 m/s, not 14.0: a GTA sprint tops out near 7 m/s, so the old
+                            -- ceiling left a wide band in which a moderate speed hack simply did
+                            -- not register. The strike series below absorbs the margin the old
+                            -- ceiling was carrying.
+                            local maxSpeed, action = 9.5, 'Default'
                             if native('IsEntityInAir', false, ped) then
                                 if native('IsPedFalling', false, ped)
                                     or native('IsPedInParachuteFreeFall', false, ped)
@@ -14074,7 +14117,7 @@ end)
                             end
                             if speed > maxSpeed then
                                 confirm(
-                                    'SpeedHack', 'speed-hack:' .. action, 2, 5000,
+                                    'SpeedHack', 'speed-hack:' .. action, 3, 12000,
                                     Trusted.string.format('Speed %.2fm/s exceeded %s limit %.2fm/s', speed, action, maxSpeed),
                                     'movement'
                                 )

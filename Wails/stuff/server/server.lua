@@ -362,7 +362,7 @@ local WailsSessionSecurityPrivate = {
         AntiVehicleParachute = { vehicle = true }, AntiBulletproofTires = { vehicle = true },
         AntiRainbowVehicle = { vehicle = true, appearance = true },
         AntiVehicleGodmode = { vehicle = true, protection = true },
-        AntiAmmoGive = { weapon = true },
+        AntiAmmoGive = { weapon = true }, AntiKill = { weapon = true },
         AntiAttachVehicles = { entity = true }, Magneto = { entity = true },
         AntiSpawnIsolatedVehicles = { entity = true },
     },

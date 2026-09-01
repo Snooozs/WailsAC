@@ -408,4 +408,53 @@ for (const exemptClass of [10, 11, 13, 14, 15, 16, 19, 21]) {
   );
 }
 
+
+// The on-foot speed ceiling sits at 9.5 m/s. A GTA sprint tops out near 7, so the previous 14.0
+// left a band in which a moderate speed hack never registered at all.
+assert.match(client, /local maxSpeed, action = 9\.5, 'Default'/);
+// Falling and swimming keep their own envelopes; lowering the default must not touch them.
+assert.match(client, /maxSpeed, action = 60\.0, 'Falling'/);
+assert.match(client, /maxSpeed, action = 18\.0, 'Swimming'/);
+
+// Threshold and window are one decision, not two numbers. The lane gates itself on a 2000ms timer
+// inside a worker that ticks every 1900-2100ms, so two consecutive checks can be a full extra tick
+// apart. A window that cannot span (threshold - 1) of those worst-case gaps makes the detection
+// unreachable rather than stricter - the exact failure mode AGENTS.md records for antiPlayerCrasher.
+const speedStrike = client.match(/'SpeedHack', 'speed-hack:' \.\. action, (\d+), (\d+),/);
+assert.ok(speedStrike, "the SpeedHack confirm call must remain greppable");
+{
+  const threshold = Number(speedStrike[1]);
+  const windowMs = Number(speedStrike[2]);
+  const workerTickMaxMs = 2100;
+  const gateMs = 2000;
+  // A check happens on the first tick at or after the gate expires, so the worst case is the gate
+  // plus a whole tick.
+  const worstCaseGapMs = gateMs + workerTickMaxMs;
+  assert.ok(
+    windowMs > (threshold - 1) * worstCaseGapMs,
+    `SpeedHack needs ${threshold} strikes but its ${windowMs}ms window cannot span ` +
+      `${threshold - 1} gaps of up to ${worstCaseGapMs}ms - the detection would be unreachable`,
+  );
+}
+
+// Damage without a preceding gunshot. The predecessor placed this last in an elseif chain with no
+// damage-type filter, so it fired on every punch and every vehicle ram - a guaranteed mass false
+// ban. Both exclusions are load-bearing and must stay ahead of the verdict.
+const damageBranch = client.indexOf("if eventName == 'CEventNetworkEntityDamage' then");
+assert.ok(damageBranch > -1, "the damage witness needs its own event branch");
+{
+  const body = client.slice(damageBranch, damageBranch + 2200);
+  assert.match(body, /GetWeaponDamageType', 0, weaponHash\) ~= 3/);
+  assert.match(body, /IsPedInAnyVehicle', false, ped, false\) == true/);
+  assert.ok(
+    body.indexOf("GetWeaponDamageType") < body.indexOf("'damage-without-shot'"),
+    "melee and vehicle damage must be excluded before the verdict, not after it",
+  );
+  assert.match(body, /'AntiKill', 'damage-without-shot', 3, 20000,/);
+  // It only ever judges damage this player dealt to somebody else.
+  assert.match(body, /attacker ~= ped or victim == ped/);
+}
+// A client report needs a server-side grant scope or the weapon grant passed to confirm is inert.
+assert.match(server, /AntiKill = \{ weapon = true \}/);
+
 console.log("Legacy detection Alt->Neu coverage matrix: PASS");
