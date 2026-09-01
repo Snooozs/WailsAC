@@ -84,7 +84,12 @@ echo "backup: $BACKUP ($(du -h "$BACKUP" | cut -f1))"
 # that were never created - so it is rebuilt and run before anything else is replaced.
 say "Rebuilding migrate image and applying migrations"
 $DC build migrate
-$DC run --rm --no-deps migrate
+# </dev/null is load-bearing: this whole script is piped into `bash -s` over ssh, so fd 0 is
+# still the tail of the script being read. `docker compose run` attaches stdin by default, and
+# without this it races the outer bash for the remaining bytes of THIS FILE - silently truncating
+# everything after this line while still exiting 0. Reproduced live on 2026-09-01: deploy stopped
+# right after "No pending migrations to apply." and returned success with nothing after it run.
+$DC run --rm --no-deps migrate < /dev/null
 
 # --------------------------------------------------------------------- application containers
 say "Building application images"
