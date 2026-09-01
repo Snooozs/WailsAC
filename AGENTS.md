@@ -1102,9 +1102,22 @@ deployed/getestet.
     Modell eigener Wahl - deshalb ist das keine neue Vertrauensgrenze. Nur Allowlists duerfen
     geseedet werden: einen Blacklist-Seed haette die blosse Anwesenheit einer fremden Resource
     verbreitert, also in die falsche Richtung. WaveShields eigenes `WaveAdmin` ist nicht uebernommen.
-  - **Was WaveShield hier auch nicht hat:** der Seed ist praktisch reine Props-Liste (1866 Props, 3
-    Peds, 3 Particles, **null Vehicles**). `VehicleWhitelist` ist bei WaveShield genauso unbrauchbar
-    wie bei uns. Wer das schliessen will, muss die Daten selbst erheben - es gibt keine Vorlage.
+  - **Die Whitelists sind auch bei WaveShield leer - das ist geprueft, nicht geschlossen.**
+    `WaveShieldV4` enthaelt ueberhaupt keine Default-Config: `initializer.lua` setzt
+    `WaveShield.Config` vollstaendig aus `API.GetServerConfig()`
+    (`GET /api/license/<key>/config`), und `autoWhiteList.lua` ist nur der Aufsatz darauf. Die
+    Antwort auf die Frage liegt deshalb in den Panel-Repos, nicht im Resource-Repo:
+    `waveshield-v3/packages/config/src/defaultConfig.ts` und
+    `WaveShield_Panel_API_v2/src/defaultConfig.json`. Beide Generationen stimmen ueberein und
+    erklaeren zugleich, woher unsere eigenen Defaults stammen - sie sind 1:1 von dort:
+    `BlackListedWeapons` 18, `WhiteListedProjectiles` 3, `BlackListedVehicles` 146,
+    `BlackListedExplosions` 59, und `WhiteListedVehicles`/`WhiteListedPeds`/`WhiteListedObjects`/
+    `WhiteListedParticles`/`BlackListedPeds`/`BlackListedObjects` jeweils **leer**.
+    `VehicleWhitelist`, `PedWhitelist` und `ParticleWhitelist` sind dort also genauso unbenutzbar
+    wie hier, und `BlackListedObjects` deckt WaveShield ausschliesslich ueber den immer-an
+    `PreBlackListedObjects`-Pfad ab - genau die 212 Props oben. Wer die Whitelists schliessen will,
+    muss die Daten selbst erheben; es gibt keine Vorlage. **Nicht aus `WaveShieldV4` allein
+    schliessen**, was WaveShield an Listen mitbringt - dort steht davon nichts.
 - **`policyHashContains` haelt memoisierte Hash-Sets.** Vorher lief `GetHashKey` pro Eintrag und pro
   Aufruf; mit 212 Default-Objekten plus 146 Default-Fahrzeugen waeren das hunderte Native-Calls pro
   Entity-Creation gewesen. Der Cache haengt an der **Tabellen-Identitaet** von
