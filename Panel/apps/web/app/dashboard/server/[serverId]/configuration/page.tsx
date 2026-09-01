@@ -427,8 +427,14 @@ function optionDescription(key: string) {
   }
   if (key.endsWith("WindowMs")) return "Rolling observation window in milliseconds.";
   if (key.endsWith("LimitIn5Seconds")) return "Maximum allowed actions inside the configured window.";
-  if (key.startsWith("BlackListed")) return "Configured values that are rejected by the matching detection.";
-  if (key.startsWith("WhiteListed")) return "Configured values accepted by the matching detection.";
+  if (key === "WhiteListedVehicles" || key === "WhiteListedPeds"
+    || key === "WhiteListedObjects" || key === "WhiteListedParticles") {
+    // These ship empty and cannot realistically be written by hand, so point at the tool that
+    // produces them instead of leaving the owner in front of an empty box.
+    return "Accepted models. Ships empty because only your own server knows what it legitimately spawns: run `wails models start` in the server console, leave it for a few days, then `wails models vehicle` (or ped/object/particle) and paste the result here. Model names and raw hashes both work.";
+  }
+  if (key.startsWith("BlackListed")) return "Configured values that are rejected by the matching detection. Model names and raw hashes both work.";
+  if (key.startsWith("WhiteListed")) return "Configured values accepted by the matching detection. Model names and raw hashes both work.";
   return `Controls ${humanize(key).toLowerCase()}.`;
 }
 
@@ -593,7 +599,7 @@ function ListOptionEditor({
             onChange={(event) => setNewItem(event.target.value)}
             onPaste={handlePaste}
             onKeyDown={handleKeyDown}
-            placeholder="Add item or paste comma/newline separated items..."
+            placeholder="Add a model name or hash, or paste a comma/newline separated list..."
             className="flex-1"
           />
           <Button type="button" variant="outline" size="sm" onClick={() => addItems([newItem])}>Add</Button>

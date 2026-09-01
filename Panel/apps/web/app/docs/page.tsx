@@ -36,6 +36,7 @@ const COMMANDS = [
   ["wails ban <serverId> [reason]", "Bans a connected player and returns the Ban ID."],
   ["wails unban <banId>", "Lifts a ban and refreshes the local ban cache immediately."],
   ["wails bypass", "Who is currently exempt from what, with each player's identifiers."],
+  ["wails models [start|stop|reset|<family>]", "Collects the models your server actually spawns, so you can fill a whitelist from real traffic instead of guessing. Run start, leave it for a few days, then pass vehicle, ped, object or particle to print the list."],
   ["wails install", "Runs the shared integration installer or updater now."],
   ["wails uninstall", "Removes managed manifest entries for one server boot."],
 ] as const;
