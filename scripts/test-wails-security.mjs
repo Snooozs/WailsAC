@@ -8061,7 +8061,7 @@ assert.match(weaponInventoryBlock, /allowedWeaponsAuthority\(\s*'contains', stat
 // The unowned-weapon clear is one batch instead of one authority call per catalog entry. Every key
 // still runs the full per-key verification inside the batch; only the key-independent capability,
 // coroutine-context, container-type and mirror-identity half is paid once rather than ~115 times.
-assert.match(weaponInventoryBlock, /allowedWeaponsBatch\(\s*'remove', state, unownedWeapons, allowedWeaponsMutation/);
+assert.match(weaponInventoryBlock, /allowedWeaponsBatch\(\s*'remove', state, evictableWeapons, allowedWeaponsMutation/);
 assert.match(
   weaponInventoryBlock,
   /local unownedWeapons = \{\}[\s\S]*observedWeapons\[normalized\] ~= true then\s*\n\s*unownedWeapons\[#unownedWeapons \+ 1\] = normalized/,

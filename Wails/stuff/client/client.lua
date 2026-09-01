@@ -808,6 +808,7 @@ local PROTECTED_DYNAMIC_FUNCTION_NAMES = {
     'GetEntityPlayerIsFreeAimingAt', 'NetworkGetPlayerIndexFromPed', 'IsEntityAPed',
     'IsPedAPlayer', 'IsPlayerFreeAiming', 'GetPedLastWeaponImpactCoord', 'IsBulletInArea',
     'GetVehicleEngineHealth', 'GetVehicleFuelLevel', 'IsVehicleParachuteActive',
+    'IsScreenFadedOut', 'IsScreenFadingIn',
     'GetVehicleTyresCanBurst', 'GetVehicleCustomPrimaryColour', 'ClearPedTasks',
     'GetWeapontypeGroup', 'GetDisabledControlNormal', 'GetGameplayCamRelativeHeading',
     'GetGameplayCamFov', 'GetCollisionNormalOfLastHitForEntity', 'IsUsingKeyboard',
@@ -10693,6 +10694,8 @@ end)
             lastArmourValue = nil,
             lastAmmoTotal = nil,
             lastOnFootCoords = nil,
+            transitionSettleUntil = 0,
+            weaponMissStreak = {},
             lastOnFootAt = 0,
             wasInVehicleSample = false,
             vehicleHijackStrikes = 0,
@@ -12162,6 +12165,8 @@ end)
         state.lastArmourValue = nil
         state.lastAmmoTotal = nil
         state.lastOnFootCoords = nil
+        state.transitionSettleUntil = 0
+        state.weaponMissStreak = {}
         state.lastOnFootAt = 0
         state.wasInVehicleSample = false
         state.speedNextCheckAt = 0
@@ -13925,6 +13930,33 @@ end)
                     end
                     local coords = native('GetEntityCoords', nil, ped)
                     local speed = native('GetEntitySpeed', 0, ped)
+
+                    -- Loading, respawn, character switch and cutscenes all pass through states that
+                    -- several lanes below cannot distinguish from cheat evidence: a framework
+                    -- places the spawning ped with ragdoll disabled, and the weapon inventory reads
+                    -- empty for a sample before the loadout is restored. Both produced real bans on
+                    -- a live server (AntiNoRagdoll on load, AntiWeaponSpawner on a legitimately
+                    -- owned WEAPON_PISTOL). Same remedy the NoClip lane already documents: arm a
+                    -- settle window on every transition and let the affected lanes skip it, instead
+                    -- of weakening their individual predicates.
+                    if previousPed ~= ped or previousDead ~= dead
+                        or native('IsPlayerSwitchInProgress', false) == true
+                        or native('IsCutscenePlaying', false) == true
+                        or native('IsScreenFadedOut', false) == true
+                        or native('IsScreenFadingIn', false) == true
+                    then
+                        state.transitionSettleUntil = (native('GetGameTimer', 0) + 8000) % 4294967296
+                    end
+                    local transitionSettling = false
+                    if state.transitionSettleUntil ~= 0 then
+                        local remaining = (state.transitionSettleUntil - native('GetGameTimer', 0)) % 4294967296
+                        if remaining > 0 and remaining < 2147483648 then
+                            transitionSettling = true
+                        else
+                            state.transitionSettleUntil = 0
+                        end
+                    end
+
                     local inVehicle = native('IsPedInAnyVehicle', false, ped, false) == true
 
                     local vehicle = inVehicle and native('GetVehiclePedIsIn', 0, ped, false) or 0
@@ -13937,38 +13969,46 @@ end)
                     -- have banned honest players for ordinary driving. Distance is a state rather
                     -- than a transient and survives any poll rate: a player who did not walk to the
                     -- car did not walk to the car, whichever sample observes it.
-                    if enabled('AntiTeleportInVehicle') and not hasGrant('movement')
-                        and inVehicle and not state.wasInVehicleSample and vehicle ~= 0
-                        and state.lastOnFootCoords
-                    then
-                        local elapsed = (detectionNow - state.lastOnFootAt) % 4294967296
-                        -- Falling and parachuting cover ground far faster than any gait, and the
-                        -- player is still on foot throughout. Same reason the OneSync teleport lane
-                        -- carries a velocity envelope instead of a fixed distance.
-                        local airborne = native('GetPedParachuteState', 0, ped) > 0
-                            or native('IsPedFalling', false, ped) == true
-                        if elapsed > 0 and elapsed <= 5000 and not airborne then
-                            local walked = #(native('GetEntityCoords', nil, vehicle) - state.lastOnFootCoords)
-                            -- 12 m/s is generous for a sprinting ped; the 30m floor absorbs one
-                            -- missed sample so a single scheduler hiccup cannot create evidence.
-                            local reachable = Trusted.math.max(30.0, elapsed / 1000.0 * 12.0)
-                            if walked > reachable then
-                                confirm(
-                                    'AntiTeleportInVehicle', 'vehicle-entry-distance', 2, 15000,
-                                    Trusted.string.format(
-                                        'Entered a vehicle %.1fm away after standing there %.1fs ago (reachable %.1fm)',
-                                        walked, elapsed / 1000.0, reachable
-                                    ),
-                                    'movement'
-                                )
+                    --
+                    -- The timer is read here rather than reusing detectionNow: that local is only
+                    -- declared further down this same function, so referencing it from here
+                    -- resolved to a nil global and made every on-foot sample store a nil timestamp.
+                    do
+                        local entryNow = native('GetGameTimer', 0)
+                        if enabled('AntiTeleportInVehicle') and not hasGrant('movement')
+                            and inVehicle and not state.wasInVehicleSample and vehicle ~= 0
+                            and state.lastOnFootCoords
+                            and Trusted.type(state.lastOnFootAt) == 'number'
+                        then
+                            local elapsed = (entryNow - state.lastOnFootAt) % 4294967296
+                            -- Falling and parachuting cover ground far faster than any gait, and
+                            -- the player is still on foot throughout. Same reason the OneSync
+                            -- teleport lane carries a velocity envelope instead of a fixed distance.
+                            local airborne = native('GetPedParachuteState', 0, ped) > 0
+                                or native('IsPedFalling', false, ped) == true
+                            if elapsed > 0 and elapsed <= 5000 and not airborne then
+                                local walked = #(native('GetEntityCoords', nil, vehicle) - state.lastOnFootCoords)
+                                -- 12 m/s is generous for a sprinting ped; the 30m floor absorbs one
+                                -- missed sample so a single scheduler hiccup cannot create evidence.
+                                local reachable = Trusted.math.max(30.0, elapsed / 1000.0 * 12.0)
+                                if walked > reachable then
+                                    confirm(
+                                        'AntiTeleportInVehicle', 'vehicle-entry-distance', 2, 15000,
+                                        Trusted.string.format(
+                                            'Entered a vehicle %.1fm away after standing there %.1fs ago (reachable %.1fm)',
+                                            walked, elapsed / 1000.0, reachable
+                                        ),
+                                        'movement'
+                                    )
+                                end
                             end
                         end
+                        if not inVehicle then
+                            state.lastOnFootCoords = coords
+                            state.lastOnFootAt = entryNow
+                        end
+                        state.wasInVehicleSample = inVehicle
                     end
-                    if not inVehicle then
-                        state.lastOnFootCoords = coords
-                        state.lastOnFootAt = detectionNow
-                    end
-                    state.wasInVehicleSample = inVehicle
 
                     local attachedTo = native('GetEntityAttachedTo', 0, ped)
                     local attachedToPlayer = attachedTo ~= 0 and native('IsPedAPlayer', false, attachedTo)
@@ -14452,7 +14492,11 @@ end)
                         or (detectionNow - state.ragdollNextCheckAt) % 4294967296 < 2147483648)
                     then
                         state.ragdollNextCheckAt = (detectionNow + 5000) % 4294967296
+                    -- transitionSettling is load-bearing here, not defensive padding: a
+                    -- framework places the spawning ped with ragdoll disabled, and this lane
+                    -- banned real players on load for exactly that.
                     if not hasGrant('appearance') and not dead and not inVehicle
+                        and not transitionSettling
                         and native('IsPlayerFreeForAmbientTask', false, playerId)
                         and not native('IsPedJumpingOutOfVehicle', false, ped)
                         and not native('IsPedJacking', false, ped)
@@ -14674,7 +14718,7 @@ end)
                                         if allowedStateIntact ~= true and reportTamper then
                                             reportTamper('wails-private-state-leak', 'allowed-weapon-baseline')
                                         end
-                                    elseif enabled('AntiWeaponSpawner') then
+                                    elseif enabled('AntiWeaponSpawner') and not transitionSettling then
                                         local locallyAllowed, allowedStateIntact = allowedWeaponsAuthority(
                                             'contains', state, candidate.normalized
                                         )
@@ -14708,9 +14752,46 @@ end)
                                 unownedWeapons[#unownedWeapons + 1] = normalized
                             end
                         end
-                        if #unownedWeapons > 0 then
+                        -- Eviction, not detection, is what produced the AntiWeaponSpawner false
+                        -- ban. A weapon that is legitimately owned but momentarily unobserved (the
+                        -- ped is being replaced, the player is dead, the loadout is mid-restore)
+                        -- lost its baseline entry here, and the next scan saw the restored weapon
+                        -- as newly appeared with no installer attribution to fall back on - the
+                        -- attribution only exists if some instrumented resource called
+                        -- GiveWeaponToPed on the client, which is not how a server-side or
+                        -- pre-existing loadout arrives.
+                        --
+                        -- Two guards, both only on the removal path. Adding a weapon still reports
+                        -- immediately, so this opens no window in which a spawned weapon goes
+                        -- unnoticed: a cheater who drops and re-takes a weapon buys one extra scan
+                        -- of grace, which is worth trading for a class of ban on honest players.
+                        local missStreak = state.weaponMissStreak
+                        if Trusted.type(missStreak) ~= 'table' then
+                            missStreak = {}
+                            state.weaponMissStreak = missStreak
+                        end
+                        for index = 1, #state.weaponCatalog do
+                            local normalized = state.weaponCatalog[index].normalized
+                            if normalized ~= nil and observedWeapons[normalized] == true then
+                                missStreak[normalized] = nil
+                            end
+                        end
+                        local evictableWeapons = {}
+                        if not transitionSettling and not dead then
+                            for index = 1, #unownedWeapons do
+                                local normalized = unownedWeapons[index]
+                                local misses = (missStreak[normalized] or 0) + 1
+                                missStreak[normalized] = misses
+                                -- A genuine removal stays absent, so it still loses attribution on
+                                -- the following scan. A single missed observation does not.
+                                if misses >= 2 then
+                                    evictableWeapons[#evictableWeapons + 1] = normalized
+                                end
+                            end
+                        end
+                        if #evictableWeapons > 0 then
                             local _, allowedStateIntact = allowedWeaponsBatch(
-                                'remove', state, unownedWeapons, allowedWeaponsMutation
+                                'remove', state, evictableWeapons, allowedWeaponsMutation
                             )
                             if allowedStateIntact ~= true and reportTamper then
                                 reportTamper('wails-private-state-leak', 'allowed-weapon-remove')

@@ -457,4 +457,62 @@ assert.ok(damageBranch > -1, "the damage witness needs its own event branch");
 // A client report needs a server-side grant scope or the weapon grant passed to confirm is inert.
 assert.match(server, /AntiKill = \{ weapon = true \}/);
 
+
+// --- False bans observed on a live server, 2026-09-01 ---
+// Loading, respawn, character switch and cutscenes pass through states that these two lanes could
+// not tell apart from cheat evidence. The remedy is the one the NoClip lane already documents:
+// exclude the transition, do not weaken the predicate.
+assert.match(client, /state\.transitionSettleUntil = \(native\('GetGameTimer', 0\) \+ 8000\) % 4294967296/);
+assert.match(client, /native\('IsPlayerSwitchInProgress', false\) == true/);
+assert.match(client, /native\('IsScreenFadedOut', false\) == true/);
+
+// AntiNoRagdoll banned players during the spawn a framework performs with ragdoll disabled.
+{
+  const branch = client.indexOf("if not hasGrant('appearance') and not dead and not inVehicle");
+  assert.ok(branch > -1, "the AntiNoRagdoll guard chain must stay greppable");
+  const guards = client.slice(branch, client.indexOf("'no-ragdoll'", branch));
+  assert.ok(
+    guards.includes("not transitionSettling"),
+    "AntiNoRagdoll must not evaluate during a spawn/respawn/switch transition",
+  );
+}
+
+// AntiWeaponSpawner banned a legitimately owned WEAPON_PISTOL. The cause was eviction, not
+// detection: a momentarily unobserved weapon lost its baseline entry, and the restored weapon then
+// had no installer attribution to fall back on, because that attribution only exists when an
+// instrumented resource called GiveWeaponToPed on the client - not for a server-side or
+// pre-existing loadout.
+{
+  const start = client.indexOf("local missStreak = state.weaponMissStreak");
+  assert.ok(start > -1, "the weapon eviction hysteresis must exist");
+  const body = client.slice(start, start + 2000);
+  // Both guards sit on the removal path only.
+  assert.match(body, /if not transitionSettling and not dead then/);
+  assert.match(body, /if misses >= 2 then/);
+  assert.ok(
+    body.indexOf("if not transitionSettling and not dead then") < body.indexOf("evictableWeapons[#evictableWeapons + 1]"),
+    "eviction must be gated before a weapon is queued for removal",
+  );
+}
+// Adding a weapon must still report immediately - the fix may not open a window in which a spawned
+// weapon goes unnoticed. Only the report path skips transitions, and only because the weapon stays
+// owned and unattributed, so the very next scan after the window reports it anyway.
+assert.match(client, /elseif enabled\('AntiWeaponSpawner'\) and not transitionSettling then/);
+assert.match(client, /report\('AntiWeaponSpawner', 'Unattributed weapon appeared: ' \.\. candidate\.name\)/);
+
+// Regression from the batch this fix follows: the vehicle-entry witness referenced detectionNow,
+// which is only declared further down the same function, so it resolved to a nil global and stored
+// a nil timestamp on every on-foot sample. Every use of that local must follow its declaration.
+{
+  const declaration = client.indexOf("local detectionNow = native('GetGameTimer', 0)");
+  assert.ok(declaration > -1, "detectionNow must still be declared in the sampler");
+  const before = client.slice(0, declaration);
+  const stray = before.split("\n").filter((line) =>
+    line.includes("detectionNow") && !line.trim().startsWith("--"));
+  assert.deepEqual(
+    stray, [],
+    "detectionNow is used before its declaration and would resolve to nil: " + stray.join(" | "),
+  );
+}
+
 console.log("Legacy detection Alt->Neu coverage matrix: PASS");
