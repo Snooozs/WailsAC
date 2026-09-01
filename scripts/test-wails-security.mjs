@@ -15941,4 +15941,159 @@ assert.match(server, /local function guardInternalEvent\(/); // AntiTriggerClien
 assert.match(ingressHandlers, /clientMatchCount >= 2/); // AntiSpoofer client-fingerprint corroboration
 assert.match(server, /BLOCKED BAN EVASION/); // AntiSpoofer enforcement
 
+// ---------------------------------------------------------------------------
+// Seeded model allowlists and the memoized policy hash sets.
+//
+// The seed exists because an owner enabling an allowlist should not have to enumerate another
+// script's props by hand; the memoization exists because the previous lookup hashed every entry on
+// every call, and shipping 212 default blacklisted objects would have made that hundreds of native
+// calls per entity creation.
+// ---------------------------------------------------------------------------
+const policyHashSetSource = blockBetween(
+  server,
+  "local policyHashSetCache = { policy = nil, resourceGeneration = nil, sets = {} }",
+  "local function ban(src, detectionType, reason)",
+);
+// The seed is resource-side on purpose: two of its sets exceed the 512-entry wire cap on their own,
+// so they could never travel inside an authenticated policy snapshot.
+const seedSource = blockBetween(
+  server,
+  "local RESOURCE_MODEL_ALLOWLIST_SEED = {",
+  "local policyHashSetCache",
+);
+const seedSets = [...seedSource.matchAll(/\['([\w\-.]+)'\] = \{([\s\S]*?)\n            \},/g)]
+  .map(([, resource, body]) => [resource, (body.match(/'[^']+'/g) ?? []).length]);
+assert.ok(seedSets.length >= 10, "expected the ported per-resource seed sets");
+assert.ok(
+  seedSets.some(([, count]) => count > 512),
+  "if no seed set exceeded the wire cap this data could have lived in the policy instead",
+);
+assert.ok(
+  seedSets.every(([resource]) => resource !== "WaveAdmin"),
+  "WaveShield's own admin resource must not be seeded into a Wails allowlist",
+);
+// Only allowlists may be seeded. Seeding a blacklist would let the mere presence of a third-party
+// resource widen what Wails bans, which is the opposite of the trust direction here.
+assert.deepEqual(
+  [...seedSource.matchAll(/^        (\w+) = \{/gm)].map((match) => match[1]).sort(),
+  ["WhiteListedObjects", "WhiteListedParticles", "WhiteListedPeds"],
+  "only allowlists may carry a resource seed",
+);
+
+const policyHashVm = lauxlib.luaL_newstate();
+lualib.luaL_openlibs(policyHashVm);
+const policyHashVector = `
+local hashCalls = 0
+local resourceStates = { ox_inventory = 'started', rcore_casino = 'stopped' }
+
+function GetHashKey(name)
+    hashCalls = hashCalls + 1
+    -- A deliberately signed result for one model, so the unsigned normalisation is exercised.
+    if name == 'signed_model' then return -2000000000 end
+    local hash = 0
+    for index = 1, #name do hash = (hash * 31 + string.byte(name, index)) % 4294967296 end
+    return hash
+end
+
+function GetResourceState(name)
+    return resourceStates[name] or 'missing'
+end
+
+local RESOURCE_MODEL_ALLOWLIST_SEED = {
+    WhiteListedObjects = {
+        ['default'] = { 'always_seeded' },
+        ['ox_inventory'] = { 'started_seeded' },
+        ['rcore_casino'] = { 'stopped_seeded' },
+    },
+}
+
+local WailsSessionSecurityPrivate = {
+    legacyDetectionPolicy = {
+        WhiteListedObjects = { 'owner_model', 'signed_model' },
+        BlackListedObjects = { 'crasher_prop' },
+    },
+    startedResourceGeneration = 0,
+}
+
+${policyHashSetSource}
+
+local function hashOf(name) return GetHashKey(name) % 4294967296 end
+
+-- An owner entry matches and reports its own name back for the ban reason.
+local ownerHit, ownerName = policyHashContains('WhiteListedObjects', hashOf('owner_model'))
+assert(ownerHit == true and ownerName == 'owner_model')
+
+-- A negative candidate is the same model: FiveM hands out signed hashes in places.
+assert(policyHashContains('WhiteListedObjects', -2000000000) == true)
+assert(policyHashContains('WhiteListedObjects', -2000000000 + 4294967296) == true)
+
+-- 'default' is always merged; a started resource is merged; a stopped one is not.
+assert(policyHashContains('WhiteListedObjects', hashOf('always_seeded')) == true)
+assert(policyHashContains('WhiteListedObjects', hashOf('started_seeded')) == true)
+assert(policyHashContains('WhiteListedObjects', hashOf('stopped_seeded')) == false)
+
+-- A blacklist has no seed, so only the owner's own entries can ever match it.
+assert(policyHashContains('BlackListedObjects', hashOf('crasher_prop')) == true)
+assert(policyHashContains('BlackListedObjects', hashOf('always_seeded')) == false)
+
+-- Memoized: repeating those lookups must not hash any policy entry again.
+local callsAfterBuild = hashCalls
+for _ = 1, 25 do
+    policyHashContains('WhiteListedObjects', hashOf('owner_model'))
+    policyHashContains('BlackListedObjects', hashOf('crasher_prop'))
+end
+assert(hashCalls == callsAfterBuild + 50, 'only the test helper may hash on a warm lookup')
+
+-- A resource starting invalidates the cache, and the newly started set is merged.
+resourceStates.rcore_casino = 'started'
+assert(policyHashContains('WhiteListedObjects', hashOf('stopped_seeded')) == false)
+WailsSessionSecurityPrivate.startedResourceGeneration = 1
+assert(policyHashContains('WhiteListedObjects', hashOf('stopped_seeded')) == true)
+
+-- Replacing the policy table invalidates it too, even with no revision number involved.
+WailsSessionSecurityPrivate.legacyDetectionPolicy = {
+    WhiteListedObjects = { 'replacement_model' },
+    BlackListedObjects = {},
+}
+assert(policyHashContains('WhiteListedObjects', hashOf('owner_model')) == false)
+assert(policyHashContains('WhiteListedObjects', hashOf('replacement_model')) == true)
+assert(policyHashContains('BlackListedObjects', hashOf('crasher_prop')) == false)
+
+-- A missing or malformed list is simply empty, never an error.
+assert(policyHashContains('WhiteListedPeds', hashOf('anything')) == false)
+assert(policyHashContains('WhiteListedObjects', nil) == false)
+assert(policyHashContains('WhiteListedObjects', 'not-a-number') == false)
+return 'ok'
+`;
+assert.equal(
+  lauxlib.luaL_loadstring(policyHashVm, to_luastring(policyHashVector)),
+  lua.LUA_OK,
+  "policy hash set vector must compile",
+);
+assert.equal(
+  lua.lua_pcall(policyHashVm, 0, 1, 0),
+  lua.LUA_OK,
+  "policy hash set vector must run",
+);
+assert.equal(to_jsstring(lua.lua_tostring(policyHashVm, -1)), "ok");
+lua.lua_close(policyHashVm);
+
+// The curated crasher props have to actually ship, and have to stay inside the same cap that
+// validateLegacyDetectionPolicy enforces on the resource side.
+const legacyPolicyDefaults = read("Panel/packages/types/src/legacy-detection-policy.ts");
+const listCap = Number(server.match(/type\(value\) ~= 'table' or #value > (\d+)/)?.[1]);
+assert.ok(Number.isFinite(listCap) && listCap > 0, "missing the resource-side list cap");
+for (const [key, minimum] of [["BlackListedObjects", 200], ["BlackListedVehicles", 100]]) {
+  const listBody = legacyPolicyDefaults.match(new RegExp(`${key}: \\[([\\s\\S]*?)\\],\\n`));
+  const entries = listBody ? listBody[1].match(/"[^"]+"/g) ?? [] : [];
+  assert.ok(
+    entries.length >= minimum,
+    `${key} must ship a usable default: an empty list cannot even be enabled`,
+  );
+  assert.ok(
+    entries.length <= listCap,
+    `${key} default (${entries.length}) exceeds the ${listCap}-entry cap the resource enforces`,
+  );
+}
+
 console.log("Wails security regression contracts: PASS");

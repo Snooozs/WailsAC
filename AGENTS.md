@@ -1086,6 +1086,33 @@ deployed/getestet.
   exakte Zuordnung verhindern soll. `entityCreating` nutzt dafuer einen memoisierten
   `resolveEntityProvenance()`; die Blacklist braucht den Intent wirklich und kann deshalb nicht
   einfach ueber den Guard wandern, der Resolver loest beides zugleich.
+- **Modell-Listen: kuratierte Defaults resource-seitig geseedet.** WaveShields `autoWhiteList.lua`
+  stand in keiner Migrations-Matrix und war die letzte echte Luecke. Zwei getrennte Sachen:
+  - `autoBlackListTable` (212 bekannte Crasher-/Griefing-Props) ist jetzt der **Default** von
+    `BlackListedObjects`. WaveShield prueft diese Liste als `PreBlackListedObjects` unconditional,
+    also am eigenen Schalter vorbei. Wails macht das bewusst **nicht**: jede Gameplay-Detection
+    haengt hier an genau einem Panel-Schalter, und ein unbedingter Ban-Pfad waere die eine
+    Ausnahme davon. Als Default ist die Wirkung fuer eine frische Lizenz dieselbe, der Owner kann
+    sie weiter kuratieren - und ohne sie liesse sich `ObjectBlacklist` gar nicht erst einschalten,
+    weil eine leere Liste den Schalter per `LEGACY_LIST_REQUIREMENTS` entwaffnet.
+  - `autoWhiteListTable` liegt als `RESOURCE_MODEL_ALLOWLIST_SEED` in `server.lua`, **nicht** in der
+    Policy: `ox_inventory` (612) und `rcore_casino` (646) sprengen die 512-Eintraege-Wire-Grenze aus
+    `validateLegacyDetectionPolicy` jeweils allein. Ein Set wird nur gemerged, solange genau diese
+    Resource `started` ist; die Resource steuert also ausschliesslich ihre Anwesenheit bei, nie ein
+    Modell eigener Wahl - deshalb ist das keine neue Vertrauensgrenze. Nur Allowlists duerfen
+    geseedet werden: einen Blacklist-Seed haette die blosse Anwesenheit einer fremden Resource
+    verbreitert, also in die falsche Richtung. WaveShields eigenes `WaveAdmin` ist nicht uebernommen.
+  - **Was WaveShield hier auch nicht hat:** der Seed ist praktisch reine Props-Liste (1866 Props, 3
+    Peds, 3 Particles, **null Vehicles**). `VehicleWhitelist` ist bei WaveShield genauso unbrauchbar
+    wie bei uns. Wer das schliessen will, muss die Daten selbst erheben - es gibt keine Vorlage.
+- **`policyHashContains` haelt memoisierte Hash-Sets.** Vorher lief `GetHashKey` pro Eintrag und pro
+  Aufruf; mit 212 Default-Objekten plus 146 Default-Fahrzeugen waeren das hunderte Native-Calls pro
+  Entity-Creation gewesen. Der Cache haengt an der **Tabellen-Identitaet** von
+  `legacyDetectionPolicy` (nicht an einer Revisionsnummer - `applyPolicySnapshot` ersetzt die
+  Tabelle auch bei Commits, die keine Revision hochzaehlen) und an
+  `startedResourceGeneration`, das `onResourceStart`/`onResourceStop` hochzaehlen. Beim Aufbau
+  gewinnt der erste Schreiber, damit ein Owner-Eintrag seinen Namen in der Ban-Reason behaelt, auch
+  wenn ein Seed dasselbe Modell fuehrt.
 - Das Panel zeigt keine wirkungslosen Evidence-/Command-Prefix-Schalter. Evidence bleibt an der
   Resource-Grenze bewusst hart deaktiviert, bis sie durch eine spaetere Source-Aenderung wieder
   freigegeben wird. `ShowIpAddress` steuert dagegen wirklich sowohl die Server-IP als auch
