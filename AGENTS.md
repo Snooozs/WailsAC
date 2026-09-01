@@ -1122,29 +1122,7 @@ deployed/getestet.
   unterscheidet das wie WaveShields `transformTableValuesInHashKeys`. Vorher lief jeder Eintrag
   durch `GetHashKey`, ein eingetragener Hash wurde also ein zweites Mal gehasht und matchte
   lautlos nichts - obwohl beide Panel-Generationen dem Owner ausdruecklich sagen, er koenne Hashes
-  einsetzen. Serverseitig ist das zugleich Voraussetzung fuer alles Weitere: aus einem Modellhash
-  laesst sich der Name nicht zurueckgewinnen, gesammelte Daten koennen also nur Hashes sein.
-- **`wails models` erzeugt die Allowlist-Daten, die kein Panel mitbringt.**
-  `WhiteListedVehicles`/`Peds`/`Objects`/`Particles` sind hier und in beiden WaveShield-Panels
-  leer, und von Hand sind sie nicht schreibbar. Der Sammler beobachtet deshalb, was der Server
-  tatsaechlich spawnt: `wails models start`, ein paar Tage laufen lassen, dann
-  `wails models vehicle|ped|object|particle` gibt die Liste in die FXServer-Konsole (nicht ueber
-  `writeCommandOutput` - hunderte Zeilen gehoeren nicht in die Panel-Live-Konsole), haeufigste
-  zuerst. `stop` und `reset` gibt es ebenfalls; alles nur von `source == 0`.
-  Vier Eigenschaften sind gepinnt und duerfen nicht aufgeweicht werden:
-  1. **Der Beobachter haengt an keinem Detection-Schalter.** Sein Zweck ist, eine Whitelist zu
-     fuellen, *bevor* sie eingeschaltet wird - hinter `activeFor()` waere er nutzlos. Er ist
-     deshalb ein eigener `entityCreating`-Handler und kein Zweig im Enforcement-Handler.
-  2. **Er urteilt nie.** Kein `CancelEvent`, kein Ban, kein `DeleteEntity`. Nur beobachten.
-  3. **Er spiegelt das Population-Gate des Enforcement-Handlers** (Vehicle/Ped nur Type 6/7,
-     Objects ohne Gate). Ambient-Population erreicht dort nie ein Whitelist-Urteil; sie
-     mitzusammeln wuerde die Liste mit Modellen fuellen, die der Check nie sieht.
-  4. **Standardmaessig aus**, und ausgeschaltet kostet er einen Boolean-Read pro Entity-Creation.
-  Der Stand liegt in Resource-KVP (`wails:models:v1`) und ueberlebt Neustarts - bei einer
-  Sammeldauer von Tagen ist das der ganze Punkt. Geschrieben wird nur auf einem 30s-Takt und nur
-  wenn schmutzig, plus einmal beim Resource-Stop. Das Distinct-Limit (4096) gilt **pro Familie**,
-  damit eine volle Familie die anderen nicht stilllegt; ein bereits bekanntes Modell zaehlt auch
-  ueber dem Limit weiter hoch.
+  einsetzen, und unser Listenfeld dasselbe anbietet.
 - **`policyHashContains` haelt memoisierte Hash-Sets.** Vorher lief `GetHashKey` pro Eintrag und pro
   Aufruf; mit 212 Default-Objekten plus 146 Default-Fahrzeugen waeren das hunderte Native-Calls pro
   Entity-Creation gewesen. Der Cache haengt an der **Tabellen-Identitaet** von

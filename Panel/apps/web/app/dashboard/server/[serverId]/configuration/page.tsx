@@ -429,9 +429,9 @@ function optionDescription(key: string) {
   if (key.endsWith("LimitIn5Seconds")) return "Maximum allowed actions inside the configured window.";
   if (key === "WhiteListedVehicles" || key === "WhiteListedPeds"
     || key === "WhiteListedObjects" || key === "WhiteListedParticles") {
-    // These ship empty and cannot realistically be written by hand, so point at the tool that
-    // produces them instead of leaving the owner in front of an empty box.
-    return "Accepted models. Ships empty because only your own server knows what it legitimately spawns: run `wails models start` in the server console, leave it for a few days, then `wails models vehicle` (or ped/object/particle) and paste the result here. Model names and raw hashes both work.";
+    // Ships empty on purpose: only this server knows which models it legitimately spawns, and
+    // guessing on the owner's behalf would turn the switch into a false-ban generator.
+    return "Accepted models. Ships empty because only your own server knows what it legitimately spawns, so fill it with the models your scripts actually use before turning the matching detection on. Model names and raw hashes both work.";
   }
   if (key.startsWith("BlackListed")) return "Configured values that are rejected by the matching detection. Model names and raw hashes both work.";
   if (key.startsWith("WhiteListed")) return "Configured values accepted by the matching detection. Model names and raw hashes both work.";

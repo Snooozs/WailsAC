@@ -199,24 +199,6 @@ local WailsSessionSecurityPrivate = {
     -- Bumped whenever a resource starts or stops. The seeded model allowlists are merged only for
     -- started resources, so their cached hash sets have to be rebuilt when that set changes.
     startedResourceGeneration = 0,
-    -- Model collection for populating an allowlist. WhiteListedVehicles/Peds/Objects/Particles
-    -- ship empty here and in both WaveShield panel generations, so an owner who wants one has to
-    -- produce the list from their own server. Collecting is off by default, costs nothing while
-    -- off, is driven only from the server console, and never influences a verdict: it observes.
-    -- Entries are hashes because a model name cannot be recovered from one server-side, which is
-    -- why the policy lists accept a numeric entry as a raw hash.
-    modelObservation = {
-        active = false,
-        startedAt = nil,
-        dirty = false,
-        families = { vehicle = {}, ped = {}, object = {}, particle = {} },
-        distinct = { vehicle = 0, ped = 0, object = 0, particle = 0 },
-        dropped = { vehicle = 0, ped = 0, object = 0, particle = 0 },
-    },
-    -- One family full must not stop the others from collecting, so the cap is per family. 4096
-    -- distinct models is far past any real server and bounds both memory and the KVP blob.
-    modelObservationMaxDistinct = 4096,
-    modelObservationKvpKey = 'wails:models:v1',
     blockedNetGameEventRestartAnnounced = {},
     detectionConfigHistoryMax = 32,
     protectionHardLockReason = nil,
@@ -626,81 +608,6 @@ function WailsSessionSecurityPrivate.scheduleFxServerDetectionProtectionRetry()
             'Could not start FXServer detection protection retry worker.'
         )
     end
-end
-function WailsSessionSecurityPrivate.modelObservationFamilies()
-    return { 'vehicle', 'ped', 'object', 'particle' }
-end
-function WailsSessionSecurityPrivate.loadModelObservation()
-    local readOk, raw = pcall(GetResourceKvpString, WailsSessionSecurityPrivate.modelObservationKvpKey)
-    if not readOk or type(raw) ~= 'string' or #raw < 1 then return false end
-    local decodeOk, stored = pcall(json.decode, raw)
-    if not decodeOk or type(stored) ~= 'table' then return false end
-    local observation = WailsSessionSecurityPrivate.modelObservation
-    observation.active = stored.active == true
-    observation.startedAt = type(stored.startedAt) == 'number' and stored.startedAt or nil
-    for _, family in ipairs(WailsSessionSecurityPrivate.modelObservationFamilies()) do
-        local counts, distinct = {}, 0
-        local storedFamily = type(stored.families) == 'table' and stored.families[family] or nil
-        if type(storedFamily) == 'table' then
-            for hash, count in pairs(storedFamily) do
-                -- JSON object keys come back as strings; the hash is the key, not the value.
-                local numericHash = tonumber(hash)
-                if numericHash and numericHash == math.floor(numericHash)
-                    and numericHash >= 0 and numericHash <= 4294967295
-                    and type(count) == 'number' and count > 0
-                    and distinct < WailsSessionSecurityPrivate.modelObservationMaxDistinct
-                then
-                    counts[numericHash] = math.floor(count)
-                    distinct = distinct + 1
-                end
-            end
-        end
-        observation.families[family] = counts
-        observation.distinct[family] = distinct
-        observation.dropped[family] = 0
-    end
-    return true
-end
-function WailsSessionSecurityPrivate.saveModelObservation(force)
-    local observation = WailsSessionSecurityPrivate.modelObservation
-    if force ~= true and not observation.dirty then return true end
-    local payload = { active = observation.active, startedAt = observation.startedAt, families = {} }
-    for _, family in ipairs(WailsSessionSecurityPrivate.modelObservationFamilies()) do
-        local encoded = {}
-        for hash, count in pairs(observation.families[family]) do
-            encoded[tostring(hash)] = count
-        end
-        payload.families[family] = encoded
-    end
-    local encodeOk, raw = pcall(json.encode, payload)
-    if not encodeOk or type(raw) ~= 'string' then return false end
-    local writeOk = pcall(
-        SetResourceKvp,
-        WailsSessionSecurityPrivate.modelObservationKvpKey,
-        raw
-    )
-    if writeOk then observation.dirty = false end
-    return writeOk
-end
-function WailsSessionSecurityPrivate.recordObservedModel(family, model)
-    local observation = WailsSessionSecurityPrivate.modelObservation
-    if not observation.active then return end
-    local counts = observation.families[family]
-    if not counts or type(model) ~= 'number' or model ~= math.floor(model) then return end
-    if model < 0 then model = model + 4294967296 end
-    if model <= 0 or model > 4294967295 then return end
-    local existing = counts[model]
-    if existing == nil then
-        if observation.distinct[family] >= WailsSessionSecurityPrivate.modelObservationMaxDistinct then
-            observation.dropped[family] = observation.dropped[family] + 1
-            return
-        end
-        observation.distinct[family] = observation.distinct[family] + 1
-        counts[model] = 1
-    else
-        counts[model] = existing + 1
-    end
-    observation.dirty = true
 end
 function WailsSessionSecurityPrivate.readFxServerBuild()
     local ok, version = pcall(GetConvar, 'version', '')
@@ -8159,23 +8066,6 @@ function WailsSessionSecurityPrivate.noteResourceLifecycleChange()
 end
 AddEventHandler('onResourceStart', WailsSessionSecurityPrivate.scheduleResourceCatalogBroadcast)
 AddEventHandler('onResourceStop', WailsSessionSecurityPrivate.scheduleResourceCatalogBroadcast)
--- Collected models survive a restart: the point is to run this for days, and losing the set to a
--- routine restart would defeat that. Flushed on a slow timer only while dirty, so an idle or
--- inactive collector writes nothing at all.
-CreateThread(function()
-    WailsSessionSecurityPrivate.loadModelObservation()
-    while true do
-        Wait(30000)
-        if WailsSessionSecurityPrivate.modelObservation.dirty then
-            WailsSessionSecurityPrivate.saveModelObservation()
-        end
-    end
-end)
-AddEventHandler('onResourceStop', function(stoppedResource)
-    if stoppedResource == resourceName then
-        WailsSessionSecurityPrivate.saveModelObservation()
-    end
-end)
 AddEventHandler('onResourceStart', WailsSessionSecurityPrivate.noteResourceLifecycleChange)
 AddEventHandler('onResourceStop', WailsSessionSecurityPrivate.noteResourceLifecycleChange)
 
@@ -12298,115 +12188,6 @@ WailsSessionSecurityPrivate.printBypassDiagnostic = function()
     })
 end
 
--- `wails models` builds the data for an allowlist that ships empty and cannot be written by hand:
--- WhiteListedVehicles/Peds/Objects/Particles are empty in Wails and in both WaveShield panel
--- generations, so the only honest source is the server's own traffic. Output is hashes because a
--- model name is not recoverable from one server-side; the policy lists accept a numeric entry as a
--- raw hash for exactly this reason.
-WailsSessionSecurityPrivate.modelObservationFamilyLabel = {
-    vehicle = 'WhiteListedVehicles',
-    ped = 'WhiteListedPeds',
-    object = 'WhiteListedObjects',
-    particle = 'WhiteListedParticles',
-}
-
-WailsSessionSecurityPrivate.printModelObservationStatus = function()
-    local observation = WailsSessionSecurityPrivate.modelObservation
-    local lines = {
-        observation.active and 'Model collection: RUNNING' or 'Model collection: stopped',
-    }
-    if type(observation.startedAt) == 'number' then
-        lines[#lines + 1] = ('Started at: %s (server time)'):format(os.date('%Y-%m-%d %H:%M:%S', observation.startedAt))
-    end
-    for _, family in ipairs(WailsSessionSecurityPrivate.modelObservationFamilies()) do
-        local dropped = observation.dropped[family]
-        lines[#lines + 1] = ('%-8s %5d distinct -> %s%s'):format(
-            family,
-            observation.distinct[family],
-            WailsSessionSecurityPrivate.modelObservationFamilyLabel[family],
-            dropped > 0 and (' (%d dropped, cap reached)'):format(dropped) or ''
-        )
-    end
-    lines[#lines + 1] = 'Print a list with: wails models <vehicle|ped|object|particle>'
-    return WailsSessionSecurityPrivate.writeCommandOutput(lines)
-end
-
--- Printed straight to the FXServer console rather than through writeCommandOutput: a full list is
--- hundreds of lines and belongs in a terminal the owner can copy from, not in the Panel's live log.
-WailsSessionSecurityPrivate.printModelObservationList = function(family)
-    local observation = WailsSessionSecurityPrivate.modelObservation
-    local counts = observation.families[family]
-    if not counts then return end
-    local ordered = {}
-    for hash, count in pairs(counts) do ordered[#ordered + 1] = { hash = hash, count = count } end
-    -- Most frequent first: the head of the list is what the server actually runs on, and an owner
-    -- reviewing a long tail wants the rare, surprising entries at the bottom where they stand out.
-    table.sort(ordered, function(left, right)
-        if left.count ~= right.count then return left.count > right.count end
-        return left.hash < right.hash
-    end)
-    if #ordered == 0 then
-        print(('[Wails] No %s models collected yet.'):format(family))
-        return
-    end
-    print(('[Wails] %d distinct %s models for %s, most frequent first:'):format(
-        #ordered, family, WailsSessionSecurityPrivate.modelObservationFamilyLabel[family]
-    ))
-    local chunk = {}
-    for index = 1, #ordered do
-        chunk[#chunk + 1] = tostring(ordered[index].hash)
-        if #chunk == 12 or index == #ordered then
-            print(table.concat(chunk, ', ') .. (index == #ordered and '' or ','))
-            chunk = {}
-        end
-    end
-    print(('[Wails] Paste these into %s in the dashboard.'):format(
-        WailsSessionSecurityPrivate.modelObservationFamilyLabel[family]
-    ))
-end
-
-WailsSessionSecurityPrivate.runModelObservationCommand = function(argument)
-    local observation = WailsSessionSecurityPrivate.modelObservation
-    if argument == nil or argument == '' then
-        return WailsSessionSecurityPrivate.printModelObservationStatus()
-    end
-    if argument == 'start' then
-        if not observation.active then
-            observation.active = true
-            observation.startedAt = os.time()
-            observation.dirty = true
-            WailsSessionSecurityPrivate.saveModelObservation(true)
-        end
-        return WailsSessionSecurityPrivate.printModelObservationStatus()
-    end
-    if argument == 'stop' then
-        if observation.active then
-            observation.active = false
-            observation.dirty = true
-            WailsSessionSecurityPrivate.saveModelObservation(true)
-        end
-        return WailsSessionSecurityPrivate.printModelObservationStatus()
-    end
-    if argument == 'reset' then
-        for _, family in ipairs(WailsSessionSecurityPrivate.modelObservationFamilies()) do
-            observation.families[family] = {}
-            observation.distinct[family] = 0
-            observation.dropped[family] = 0
-        end
-        observation.startedAt = observation.active and os.time() or nil
-        observation.dirty = true
-        WailsSessionSecurityPrivate.saveModelObservation(true)
-        return WailsSessionSecurityPrivate.printModelObservationStatus()
-    end
-    if observation.families[argument] then
-        return WailsSessionSecurityPrivate.printModelObservationList(argument)
-    end
-    return WailsSessionSecurityPrivate.writeCommandOutput(
-        'Usage: wails models [start|stop|reset|vehicle|ped|object|particle]',
-        'warning'
-    )
-end
-
 WailsSessionSecurityPrivate.printCommandHelp = function()
     return WailsSessionSecurityPrivate.writeCommandOutput({
         ('Wails Anticheat v%s'):format(WAILS_VERSION),
@@ -12415,7 +12196,6 @@ WailsSessionSecurityPrivate.printCommandHelp = function()
         'wails ban <serverId> [reason]',
         'wails unban <banId>',
         'wails bypass',
-        'wails models [start|stop|reset|<family>]',
         'wails install',
         'wails uninstall',
     })
@@ -12494,11 +12274,6 @@ RegisterCommand('wails', function(source, args)
     end
     if command == 'bypass' then
         WailsSessionSecurityPrivate.printBypassDiagnostic()
-        return
-    end
-    if command == 'models' then
-        local argument = type(args[2]) == 'string' and args[2]:lower() or nil
-        WailsSessionSecurityPrivate.runModelObservationCommand(argument)
         return
     end
     if command == 'ban' then
@@ -16779,38 +16554,6 @@ end)
             ))
         end
     end
-
-    -- Collecting is deliberately its own handler and runs independently of every detection
-    -- switch: the whole point is to build an allowlist BEFORE turning that allowlist on, so it
-    -- cannot sit behind the enforcement handler's family gates. It never cancels and never bans.
-    --
-    -- It mirrors the enforcement handler's population gate on purpose. Ambient types never reach a
-    -- whitelist verdict there, so recording them would fill the list with models the check will
-    -- never see and make it useless. Objects carry no population gate in either place.
-    AddEventHandler('entityCreating', function(entity)
-        if not WailsSessionSecurityPrivate.modelObservation.active then return end
-        if not entity or entity == 0 then return end
-        local existsOk, exists = pcall(DoesEntityExist, entity)
-        if not existsOk or not exists then return end
-        local typeOk, entityType = pcall(GetEntityType, entity)
-        if not typeOk then return end
-        local family = entityType == 2 and 'vehicle'
-            or (entityType == 1 and 'ped' or (entityType == 3 and 'object' or nil))
-        if not family then return end
-        if family ~= 'object' then
-            local populationOk, populationType = pcall(GetEntityPopulationType, entity)
-            if not populationOk or (populationType ~= 6 and populationType ~= 7) then return end
-        end
-        local modelOk, model = pcall(GetEntityModel, entity)
-        if not modelOk then return end
-        WailsSessionSecurityPrivate.recordObservedModel(family, model)
-    end)
-
-    AddEventHandler('ptFxEvent', function(_, data)
-        if not WailsSessionSecurityPrivate.modelObservation.active then return end
-        if type(data) ~= 'table' then return end
-        WailsSessionSecurityPrivate.recordObservedModel('particle', tonumber(data.effectHash))
-    end)
 
     AddEventHandler('entityCreating', function(entity)
         if not entity or entity == 0 or not DoesEntityExist(entity) then return end
