@@ -49,16 +49,55 @@ for (const contract of [
 assert.doesNotMatch(server, /AntiSoloSession/);
 assert.doesNotMatch(client, /AntiSoloSession/);
 
-// A whitelist is only one parameter check. Aggregate abuse and attribution gates must execute
-// before a listed model/event can reach the allowlist branch.
 function assertOrdered(haystack, earlier, later) {
   const first = haystack.indexOf(earlier);
   const second = haystack.indexOf(later, first + 1);
   assert.ok(first >= 0 && second > first, `${earlier} must precede ${later}`);
 }
-assertOrdered(server, "aggregateRateExceeded(sender, 'projectile', 72)", "policyHashContains('WhiteListedProjectiles'");
-assertOrdered(server, "aggregateRateExceeded(sender, 'particle', 90)", "policyHashContains('WhiteListedParticles'");
+
+// The long-window aggregate guard bounds work under a flood; it is not a verdict. Where it ran
+// first, filling the bucket with entirely benign traffic bought immunity for the rest of the
+// window: every later event, cheat payload included, was only cancelled and never judged. So a
+// constant-time allowlist verdict now precedes the guard, and the guard precedes the stateful and
+// native work it exists to bound.
+assertOrdered(server, "policyHashContains('WhiteListedProjectiles'", "aggregateRateExceeded(sender, 'projectile', 72)");
+assertOrdered(server, "policyHashContains('WhiteListedParticles'", "aggregateRateExceeded(sender, 'particle', 90)");
+assertOrdered(server, "aggregateRateExceeded(sender, 'projectile', 72)", "exceedsRate(\n");
+
+// entityCreating is deliberately the exception: its guard still runs before the model verdicts.
+// Reaching 240 entity creations in one minute is not something benign traffic does, and doing it
+// while the per-family limiters are active produces a ban of its own long before the bucket fills.
+// What must hold here instead is that a rate-cancelled entity does not spend the one-shot spawn
+// provenance belonging to the next legitimate creation, which is why it is resolved lazily.
 assertOrdered(server, "aggregateRateExceeded(sender, 'entity', 240)", "policyHashContains('WhiteListedVehicles'");
+assert.match(
+  server,
+  /local function resolveEntityProvenance\(\)[\s\S]*?if entityProvenanceState == nil then[\s\S]*?consumeInstalledEntityIntent\([\s\S]*?return entityProvenanceState/,
+  "entity spawn provenance must be resolved at most once, on demand",
+);
+// With a lazy resolver the lexical position of the definition says nothing; what matters is that
+// no call site can run before the guard. Assert that against the call sites, not the definition,
+// and assert there is exactly one consumption in the handler so a future edit cannot reintroduce
+// an eager second one next to it.
+const entityCreatingSource = server.slice(
+  server.indexOf("AddEventHandler('entityCreating'"),
+  server.indexOf("AddEventHandler('startNetworkSyncedSceneEvent'"),
+);
+const entityGuardIndex = entityCreatingSource.indexOf("aggregateRateExceeded(sender, 'entity', 240)");
+assert.ok(entityGuardIndex > 0, "missing entity aggregate guard");
+const entityProvenanceCallSites = [...entityCreatingSource.matchAll(
+  /(?<!function )\bhas(?:Entity|InstalledEntity)(?:Provenance|Intent)\(\)/g,
+)].map((match) => match.index);
+assert.ok(entityProvenanceCallSites.length >= 4, "expected every spawn lane to ask for provenance");
+assert.ok(
+  entityProvenanceCallSites.every((index) => index > entityGuardIndex),
+  "a rate-cancelled entity must not spend the next legitimate spawn's one-shot provenance",
+);
+assert.equal(
+  [...entityCreatingSource.matchAll(/consumeInstalledEntityIntent\(/g)].length,
+  1,
+  "the installed spawn intent must have exactly one consumption point in entityCreating",
+);
 
 // State-bag inventory: Wails pins writes for identity protection. The sole read is a disabled-by-
 // default crash-payload witness restricted to the local player's replicated bag; it never grants

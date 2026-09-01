@@ -275,7 +275,10 @@ const CONFIGURATION_SECTIONS: ReadonlyArray<ConfigurationSection> = [
     category: "Premium",
     title: "Premium Features",
     description: "Advanced protection features",
-    detections: ["AntiRequestControl", "AntiSoundExploits", "AntiRagdollExploit", "AntiBombVehicles"],
+    detections: [
+      "AntiRequestControl", "AntiSoundExploits", "AntiRagdollExploit", "AntiBombVehicles",
+      "AntiNetEventAbuse",
+    ],
   },
   {
     category: "Beta",
@@ -372,7 +375,41 @@ function detectionLabel(value: string) {
   return DETECTION_LABELS[value] ?? humanize(value);
 }
 
+/**
+ * A few detections do not only decide whether one player is banned: they reconfigure the FXServer
+ * itself, for everyone, and two of them cannot be undone without a restart. Those consequences are
+ * not discoverable from the toggle name, so they are stated on the row instead of hidden in a hint.
+ */
+const DETECTION_WARNINGS: Readonly<Record<string, string>> = Object.freeze({
+  AntiRequestControl:
+    "Sets sv_filterRequestControl=4 and disables networked script entity states for the whole server. Scripts that replicate entity state bags (Entity(x).state:set(..., true)) or hand control of an entity between clients will stop working. Test on a staging server first.",
+  AntiSoundExploits: "Disables networked sounds for the whole server.",
+  AntiBombVehicles: "Disables networked phone explosions for the whole server.",
+  AntiRagdollExploit:
+    "Enables the ragdoll event sanitizer and permanently blocks RAGDOLL_REQUEST_EVENT for this server run. FXServer has no unblock command, so turning this off only takes effect after a restart.",
+  AntiPickupSpawn:
+    "Also blocks GIVE_PICKUP_REWARDS_EVENT and NETWORK_GIVE_PICKUP_REWARDS_EVENT for this server run. FXServer has no unblock command, so turning this off only takes effect after a restart.",
+  AntiNetEventAbuse:
+    "Blocks PLAYER_TAUNT_EVENT, NETWORK_PLAY_AIRDEFENSE_FIRE_EVENT, BLOCK_WEAPON_SELECTION and NETWORK_SPECIAL_FIRE_EQUIPPED_WEAPON engine-side for everyone. FXServer has no unblock command, so turning this off only takes effect after a restart.",
+});
+
+function detectionWarning(key: string) {
+  return DETECTION_WARNINGS[key];
+}
+
 function optionDescription(key: string) {
+  if (key === "AntiNetEventAbuse") {
+    return "Blocks four net game events that no legitimate client sends: taunt spam, air-defense fire, forced weapon-selection blocking and special-fire equipped weapon. Requires FXServer build 16276 or newer.";
+  }
+  if (key === "SpawnVehicleAI" || key === "SpawnPedAI") {
+    return "Cancels released (population type 5) entities that carry a menu-spawn signature. Prevention only: the evidence is replicated engine state, so this path never issues a permanent ban.";
+  }
+  if (key === "AntiThrowVehicles") {
+    return "Bans a player whose empty, attributed vehicle accelerates impossibly over four samples, or is created already travelling at an impossible speed.";
+  }
+  if (key === "VehicleBlacklist") {
+    return "Rejects blacklisted vehicle models, including a vehicle that is released immediately after creation to step around the check.";
+  }
   if (key === "DevMode") {
     return "Prints the resource's full diagnostic output to the server console and forwards it to the staff log stream. Leave off for normal operation.";
   }
@@ -446,6 +483,7 @@ function BooleanOption({
   description,
   checked,
   beta = false,
+  warning,
   onCheckedChange,
 }: {
   id: string;
@@ -453,16 +491,32 @@ function BooleanOption({
   description: string;
   checked: boolean;
   beta?: boolean;
+  /**
+   * Rendered inline rather than inside the InfoHint. These are the switches that change the whole
+   * FXServer rather than one player's enforcement, so the consequence has to be readable without
+   * hovering anything.
+   */
+  warning?: string;
   onCheckedChange: (checked: boolean) => void;
 }) {
   return (
     <div className="flex items-center justify-between gap-4 border-b border-border/70 px-3 py-2 last:border-b-0 hover:bg-muted/30">
-      <div className="flex min-w-0 items-center gap-2">
-        <Label htmlFor={id} className="truncate font-medium">
-          {label}
-        </Label>
-        {beta ? <Badge variant="secondary" className="text-[10px]">Beta</Badge> : null}
-        <InfoHint label={label} description={description} />
+      <div className="flex min-w-0 flex-col gap-1">
+        <div className="flex min-w-0 items-center gap-2">
+          <Label htmlFor={id} className="truncate font-medium">
+            {label}
+          </Label>
+          {beta ? <Badge variant="secondary" className="text-[10px]">Beta</Badge> : null}
+          {warning ? (
+            <Badge variant="outline" className="border-amber-500/50 text-[10px] text-amber-500">
+              Server-wide
+            </Badge>
+          ) : null}
+          <InfoHint label={label} description={description} />
+        </div>
+        {warning ? (
+          <p className="text-xs leading-snug text-amber-500/90">{warning}</p>
+        ) : null}
       </div>
       <Switch id={id} checked={checked} onCheckedChange={onCheckedChange} />
     </div>
@@ -814,6 +868,7 @@ export default function ConfigurationPage() {
             label={detectionLabel(item)}
             description={optionDescription(item)}
             beta={BETA_DETECTION_TYPES.has(item)}
+            warning={detectionWarning(item)}
             checked={state[item] ?? false}
             onCheckedChange={(checked) => setDetection(item, checked)}
           />

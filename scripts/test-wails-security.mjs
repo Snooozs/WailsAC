@@ -295,6 +295,40 @@ assert.doesNotMatch(
   /GetVehicleType|GetPedSpecificTaskType|GetCurrentPedWeapon/,
   "known-noisy WaveShield train/task fallbacks must not become Wails enforcement evidence",
 );
+// WaveShield's second AIv2 vehicle branch: released, never player-owned, standing still with the
+// engine off and unlocked doors, inside arm's reach of the spawner. Each condition is load-bearing
+// -- dropping any one of them turns a menu-spawn signature into "an ambient car appeared nearby".
+assert.match(
+  aiEvidenceHelpers,
+  /local function hasStagedVehicleSpawnEvidence\(vehicle, sender\)[\s\S]*pcall\(HasVehicleBeenOwnedByPlayer, vehicle\)[\s\S]*pcall\(GetEntitySpeed, vehicle\)[\s\S]*pcall\(GetIsVehicleEngineRunning, vehicle\)[\s\S]*pcall\(GetVehicleDoorLockStatus, vehicle\)[\s\S]*releasedVehicleLimits\.stagedSpawnRadius[\s\S]*'released-staged-at-spawner'/,
+);
+// The two AntiThrowVehicles lanes measure the same thing with different amounts of evidence, so
+// the single-sample creation bar has to stay above the four-sample sustained one. Pin the
+// relation, never the numbers: either may be retuned, but not past each other.
+const releasedVehicleLimitsBlock = blockBetween(
+  server,
+  "local releasedVehicleLimits = {",
+  "-- WaveShield's AIv2 vehicle path does not treat population type 5",
+);
+const sustainedThrowMps = Number(releasedVehicleLimitsBlock.match(/sustainedThrowMps = ([\d.]+)/)?.[1]);
+const creationThrowMps = Number(releasedVehicleLimitsBlock.match(/creationThrowMps = ([\d.]+)/)?.[1]);
+const stagedSpawnRadius = Number(releasedVehicleLimitsBlock.match(/stagedSpawnRadius = ([\d.]+)/)?.[1]);
+assert.ok(
+  Number.isFinite(sustainedThrowMps) && Number.isFinite(creationThrowMps)
+    && creationThrowMps > sustainedThrowMps,
+  "the single-sample creation throw bar must stay above the four-sample sustained bar",
+);
+assert.ok(
+  Number.isFinite(stagedSpawnRadius) && stagedSpawnRadius > 0 && stagedSpawnRadius <= 5,
+  "the staged-spawn radius must stay within arm's reach of the spawner",
+);
+// If the delayed lane kept its own literal, the relation above would be pinning a number nothing
+// reads. Both lanes must resolve through the shared table.
+assert.doesNotMatch(
+  blockBetween(server, "local speeds = {}", "AntiThrowVehicles', ("),
+  /speeds\[4\] >= \d/,
+  "the delayed throw lane must read its bar from releasedVehicleLimits, not a second literal",
+);
 const aiPopulationDetection = blockBetween(
   server,
   "local spawnVehicleAiActive = isVehicle and activeFor(sender, 'SpawnVehicleAI')",
@@ -315,12 +349,12 @@ const type5AiBranch = blockBetween(
 );
 assert.match(
   type5AiBranch,
-  /if disableNpcPopulation then[\s\S]*CancelEvent\(\)[\s\S]*hasVehicleAiV2Evidence\(entity, sender\)[\s\S]*hasPedAiV2Evidence\(entity, sender\)[\s\S]*exceedsRate\(sender, 'entity:ai-ped-marked', 6, 1000\)[\s\S]*entityRemainsAttributedToPlayer\(entity, sender\)[\s\S]*CancelEvent\(\)/,
+  /if disableNpcPopulation then[\s\S]*CancelEvent\(\)[\s\S]*if isVehicle then[\s\S]*return handleReleasedVehicleCreation\(entity, sender, spawnVehicleAiActive\)[\s\S]*if not spawnPedAiActive then return end[\s\S]*hasPedAiV2Evidence\(entity, sender\)[\s\S]*exceedsRate\(sender, 'entity:ai-ped-marked', 6, 1000\)[\s\S]*entityRemainsAttributedToPlayer\(entity, sender\)[\s\S]*CancelEvent\(\)/,
 );
 assert.doesNotMatch(
   type5AiBranch,
   /hasActionGrant|consumeInstalledEntityIntent|GetEntityModel|\bban\(|reportAndBanPlayer/,
-  "Type-5 ambient handling must neither consume script provenance nor issue a ban",
+  "the Type-5 branch itself must neither consume script provenance nor issue a ban",
 );
 const type5OwnerRebinds = [...type5AiBranch.matchAll(/entityRemainsAttributedToPlayer\(entity, sender\)/g)]
   .map((match) => match.index);
@@ -333,9 +367,52 @@ assert.ok(
     && type5OwnerRebinds[1] < type5Cancellation,
   "only a pre-rate stable Ped sample may count, and ownership must be rebound again before cancellation",
 );
+
+// A released (population type 5) vehicle is the standard way to walk a blacklisted model past a
+// check that only looks at types 6/7, so this lane exists and is allowed to ban -- but only for
+// the two owner-curated, non-heuristic verdicts. The AIv2 shapes stay prevention-only.
+const releasedVehicleHandler = blockBetween(
+  server,
+  "local function handleReleasedVehicleCreation(vehicle, sender, aiV2Active)",
+  "AddEventHandler('entityCreating', function(entity)",
+);
+const releasedVehicleBans = [...releasedVehicleHandler.matchAll(/\bban\(sender, '([^']+)'/g)]
+  .map((match) => match[1])
+  .sort();
+assert.deepEqual(
+  releasedVehicleBans,
+  ["AntiThrowVehicles", "VehicleBlacklist"],
+  "only the curated blacklist and the impossible-creation-speed reading may ban on the released lane",
+);
+assert.doesNotMatch(
+  releasedVehicleHandler,
+  /hasActionGrant|consumeInstalledEntityIntent/,
+  "the released lane must not spend one-shot provenance belonging to a later script spawn",
+);
+// Both AIv2 verdicts here are replicated engine state, so they may cancel and log but never ban.
+for (const evidence of ["releasedOwnedKind", "stagedKind"]) {
+  const aiV2Verdict = releasedVehicleHandler.slice(
+    releasedVehicleHandler.indexOf(`tostring(sender), tostring(${evidence})`) - 400,
+    releasedVehicleHandler.indexOf(`tostring(sender), tostring(${evidence})`),
+  );
+  assert.match(aiV2Verdict, /CancelEvent\(\)[\s\S]*logPlayerDev/);
+  assert.doesNotMatch(aiV2Verdict, /\bban\(/, `${evidence} must stay prevention-only`);
+}
+// The creation-speed ban is a single sample, so it carries the delayed lane's own guards: the
+// vehicle must still be empty and still bound to this sender at the moment of the verdict.
+const creationThrowVerdict = blockBetween(
+  releasedVehicleHandler,
+  "if throwActive then",
+  "if aiV2Active and DoesEntityExist(vehicle)",
+);
+assert.match(
+  creationThrowVerdict,
+  /releasedVehicleLimits\.creationThrowMps[\s\S]*not vehicleHasAnyOccupant\(vehicle\)[\s\S]*vehicleRemainsAttributedToPlayer\(vehicle, sender\)[\s\S]*ban\(sender, 'AntiThrowVehicles'/,
+  "the creation-speed ban must re-check occupancy and stable attribution before it fires",
+);
 assert.match(
   aiPopulationDetection,
-  /if not playerScriptFamilyActive then return end[\s\S]*local firstOwner = NetworkGetFirstEntityOwner\(entity\)[\s\S]*local model = GetEntityModel\(entity\)[\s\S]*hasActionGrant\(sender, 'entity'\)[\s\S]*consumeInstalledEntityIntent\(sender, entityType, model\)/,
+  /if not playerScriptFamilyActive then return end[\s\S]*local firstOwner = NetworkGetFirstEntityOwner\(entity\)[\s\S]*local model = GetEntityModel\(entity\)[\s\S]*hasActionGrant\(sender, 'entity'\)[\s\S]*consumeInstalledEntityIntent\(\s*sender, entityType, model\s*\)/,
   "AI-only Type 6/7 must return before the normal model/provenance path",
 );
 
@@ -757,7 +834,7 @@ const legacyDetectionSuite = server.slice(server.indexOf("-- Legacy server-autho
 const fxServerDetectionProtections = blockBetween(
   server,
   "fxServerDetectionProtections = {",
-  "detectionConfigHistoryMax = 32",
+  "fxServerDetectionProtectionRetryScheduled = false,",
 );
 const expectedFxServerProtectionRules = [
   ["AntiRequestControl", "sv_filterRequestControl", "4"],
@@ -787,7 +864,62 @@ assert.match(
   /\{[^{}]*convar = 'game_sanitizeRagdollEvents'[^{}]*enabledValue = 'true'[^{}]*defaultValue = 'true'[^{}]*forceWriteWhenEnabled = true[^{}]*\}/,
   "the ragdoll sanitizer must preserve Cfx's secure default and still force server replication",
 );
-assert.doesNotMatch(server, /block_net_game_event/);
+// block_net_game_event is the one FXServer protection that cannot be reconciled: there is no
+// unblock command and no way to read the current block set back. It therefore lives outside
+// fxServerDetectionProtections, which exists precisely to capture, verify and restore.
+assert.doesNotMatch(
+  fxServerDetectionProtections,
+  /block_net_game_event/,
+  "a one-way block must not enter the table whose whole contract is restore-on-disable",
+);
+const blockedNetGameEvents = blockBetween(
+  server,
+  "blockedNetGameEvents = {",
+  "blockedNetGameEventsApplied = {},",
+);
+assert.deepEqual(
+  [...blockedNetGameEvents.matchAll(
+    /\{\s*detection = '([^']+)',\s*hash = (\d+),\s*name = '([^']+)'\s*\}/g,
+  )].map((match) => match.slice(1)),
+  [
+    ["AntiRagdollExploit", "935852904", "RAGDOLL_REQUEST_EVENT"],
+    ["AntiPickupSpawn", "3002107268", "NETWORK_GIVE_PICKUP_REWARDS_EVENT"],
+    ["AntiPickupSpawn", "1167173304", "GIVE_PICKUP_REWARDS_EVENT"],
+    ["AntiNetEventAbuse", "1537535389", "PLAYER_TAUNT_EVENT"],
+    ["AntiNetEventAbuse", "2639765290", "NETWORK_PLAY_AIRDEFENSE_FIRE_EVENT"],
+    ["AntiNetEventAbuse", "1992295566", "BLOCK_WEAPON_SELECTION"],
+    ["AntiNetEventAbuse", "2654380799", "NETWORK_SPECIAL_FIRE_EQUIPPED_WEAPON"],
+  ],
+  "every blocked net game event must stay bound to exactly the reviewed detection switch",
+);
+const blockedNetGameEventApply = blockBetween(
+  server,
+  "function WailsSessionSecurityPrivate.applyBlockedNetGameEvents(configuration)",
+  "function WailsSessionSecurityPrivate.restoreFxServerDetectionProtectionBaselines()",
+);
+assert.match(
+  blockedNetGameEventApply,
+  /local wanted = configuration\[rule\.detection\] == true/,
+  "nothing may be blocked without an authenticated policy asking for it",
+);
+assert.match(
+  blockedNetGameEventApply,
+  /if wanted and not applied then[\s\S]*blockedNetGameEventsApplied\[rule\.name\] = true/,
+  "each event may be issued at most once per boot",
+);
+// The command does not exist before 16276 and changed its argument form at 16563. Getting either
+// wrong means the block silently never happens, which is the failure mode with no symptom.
+assert.match(blockedNetGameEventApply, /build < 16276 then return end/);
+assert.match(blockedNetGameEventApply, /local useNames = build >= 16563/);
+assert.match(
+  blockedNetGameEventApply,
+  /local token = useNames and rule\.name or tostring\(rule\.hash\)/,
+);
+assert.doesNotMatch(
+  blockedNetGameEventApply,
+  /lockProtectionGate|protectionHardLockReason|fxServerDetectionProtectionsReady/,
+  "an unverifiable one-way layer cannot fail closed meaningfully, so it must not gate admission",
+);
 const fxServerProtectionReconcile = blockBetween(
   server,
   "function WailsSessionSecurityPrivate.reconcileFxServerDetectionProtections(configuration, allowRetry)",
@@ -10486,37 +10618,55 @@ assert.match(server, /exports\('ObserveInstalledAction'/);
 assert.match(server, /isInstalledIntegrationResource\(invokingResource\)/);
 assert.match(server, /installedActionNativeCategories\[nativeName\]/);
 assert.match(server, /recordInstalledEntityIntent\(\s*0,/);
-assert.match(server, /consumeInstalledEntityIntent\(sender, entityType, model\)/);
+assert.match(server, /consumeInstalledEntityIntent\(\s*sender, entityType, model\s*\)/);
 assert.match(server, /consumeInstalledEntityIntent\(sender, 'particle', data\.effectHash\)/);
 const explosionEventHandler = blockBetween(
   server,
   "AddEventHandler('explosionEvent'",
   "AddEventHandler('fireEvent'",
 );
-const explosionProvenance = blockBetween(
-  explosionEventHandler,
-  "local hasExplosionActionGrant = false",
-  "local hasExplosionProvenance",
-);
 assert.match(
-  explosionProvenance,
-  /if spawnExplosionActive then[\s\S]*?hasActionGrant\(sender, 'entity'\)[\s\S]*?consumeInstalledEntityIntent\(sender, 'explosion', explosionType\)[\s\S]*?end/,
+  explosionEventHandler,
+  /if spawnExplosionActive[\s\S]*?explosionType ~= 34[\s\S]*?ignoredExplosionWeaponHashes\[weaponHash\] ~= true[\s\S]*?hasActionGrant\(sender, 'entity'\)[\s\S]*?consumeInstalledEntityIntent\(sender, 'explosion', explosionType\)[\s\S]*?ban\(sender, 'SpawnExplosion'/,
   "only the exact active SpawnExplosion lane may consume either one-shot provenance source",
+);
+// Being inside the SpawnExplosion lane is not enough on its own: resolving provenance before the
+// benign early returns spends the intent belonging to the next legitimate spawn on an event this
+// handler was never going to judge. The consumption has to sit after every one of those returns.
+const explosionBenignReturn = explosionEventHandler.indexOf("if tonumber(data.damageScale or 0) <= 0");
+const explosionIntentConsumptions = [...explosionEventHandler.matchAll(
+  /consumeInstalledEntityIntent\(sender, 'explosion', explosionType\)/g,
+)].map((match) => match.index);
+assert.equal(explosionIntentConsumptions.length, 1);
+assert.ok(
+  explosionBenignReturn !== -1 && explosionIntentConsumptions[0] > explosionBenignReturn,
+  "explosion provenance must not be consumed before the benign payload returns",
 );
 const particleEventHandler = blockBetween(
   server,
   "AddEventHandler('ptFxEvent'",
   "AddEventHandler('weaponDamageEvent'",
 );
-const particleProvenance = blockBetween(
-  particleEventHandler,
-  "local hasParticleActionGrant = false",
-  "local hasParticleProvenance",
-);
 assert.match(
-  particleProvenance,
-  /if spawnParticleActive then[\s\S]*?hasActionGrant\(sender, 'entity'\)[\s\S]*?consumeInstalledEntityIntent\(sender, 'particle', data\.effectHash\)[\s\S]*?end/,
+  particleEventHandler,
+  /if spawnParticleActive and not particleAllowed then[\s\S]*?hasActionGrant\(sender, 'entity'\)[\s\S]*?consumeInstalledEntityIntent\(sender, 'particle', data\.effectHash\)[\s\S]*?ban\(sender, 'SpawnParticle'/,
   "only the exact active SpawnParticle lane may consume either one-shot provenance source",
+);
+// Same ordering rule as explosions, with one more case: an allowlisted particle is never judged
+// by this lane, so it must not spend the intent either.
+const particleAllowlistRead = particleEventHandler.indexOf(
+  "local particleAllowed = policyHashContains('WhiteListedParticles', data.effectHash)",
+);
+const particleAggregateGuard = particleEventHandler.indexOf("aggregateRateExceeded(sender, 'particle', 90)");
+const particleIntentConsumptions = [...particleEventHandler.matchAll(
+  /consumeInstalledEntityIntent\(sender, 'particle', data\.effectHash\)/g,
+)].map((match) => match.index);
+assert.equal(particleIntentConsumptions.length, 1);
+assert.ok(
+  particleAllowlistRead !== -1 && particleAggregateGuard !== -1
+    && particleIntentConsumptions[0] > particleAllowlistRead
+    && particleIntentConsumptions[0] > particleAggregateGuard,
+  "particle provenance must not be consumed before the allowlist verdict or the rate guard",
 );
 
 function exactSpawnProvenanceDecision(active, actionGranted, intentGranted) {
@@ -10695,6 +10845,10 @@ local owned = true
 local playerPed = false
 local markedCalls = 0
 local ownedCalls = 0
+local vehicleSpeed = 0.0
+local engineRunning = false
+local lockStatus = 0
+local vehicleX = 0.5
 
 local function validPlayer(value)
     if value == 7 then return 7 end
@@ -10725,23 +10879,92 @@ function IsPedAPlayer()
     return playerPed
 end
 
+function GetEntitySpeed()
+    if vehicleSpeed == 'error' then error('speed unavailable') end
+    return vehicleSpeed
+end
+
+function GetIsVehicleEngineRunning()
+    if engineRunning == 'error' then error('engine unavailable') end
+    return engineRunning
+end
+
+function GetVehicleDoorLockStatus()
+    if lockStatus == 'error' then error('lock unavailable') end
+    return lockStatus
+end
+
+function GetPlayerPed()
+    return 909
+end
+
+-- fengari has no CFX vector3, so model just enough of it that #(a - b) means distance.
+local vectorMeta = {}
+vectorMeta.__index = vectorMeta
+vectorMeta.__sub = function(a, b)
+    return setmetatable({ x = a.x - b.x, y = a.y - b.y, z = a.z - b.z }, vectorMeta)
+end
+vectorMeta.__len = function(v)
+    return math.sqrt(v.x * v.x + v.y * v.y + v.z * v.z)
+end
+local function makeVector(x, y, z)
+    return setmetatable({ x = x, y = y, z = z }, vectorMeta)
+end
+
+function GetEntityCoords(entity)
+    if entity == 909 then return makeVector(0.0, 0.0, 0.0) end
+    return makeVector(vehicleX, 0.0, 0.0)
+end
+
 ${aiEvidenceHelpers}
 
-local vehicleMatch, vehicleReason = hasVehicleAiV2Evidence(101, 7)
+local vehicleMatch, vehicleReason = hasReleasedPlayerOwnedVehicle(101, 7)
 assert(vehicleMatch == true and vehicleReason == 'released-player-owned')
 owned = false
-assert(hasVehicleAiV2Evidence(101, 7) == false)
+assert(hasReleasedPlayerOwnedVehicle(101, 7) == false)
 marked = false
-assert(hasVehicleAiV2Evidence(101, 7) == false)
+assert(hasReleasedPlayerOwnedVehicle(101, 7) == false)
 marked = true
 owned = 'error'
-assert(hasVehicleAiV2Evidence(101, 7) == false)
+assert(hasReleasedPlayerOwnedVehicle(101, 7) == false)
 owned = true
 currentOwner = 8
 markedCalls = 0
 ownedCalls = 0
-assert(hasVehicleAiV2Evidence(101, 7) == false)
+assert(hasReleasedPlayerOwnedVehicle(101, 7) == false)
 assert(markedCalls == 0 and ownedCalls == 0)
+
+-- Staged menu spawn: released, never player-owned, stationary, engine off, unlocked, at the
+-- spawner's feet. Each condition is then broken one at a time; every one of them alone has to be
+-- enough to withdraw the evidence, otherwise an ordinary nearby car satisfies the signature.
+currentOwner = 7
+firstOwner = 7
+marked = true
+owned = false
+local stagedMatch, stagedReason = hasStagedVehicleSpawnEvidence(101, 7)
+assert(stagedMatch == true and stagedReason == 'released-staged-at-spawner')
+owned = true
+assert(hasStagedVehicleSpawnEvidence(101, 7) == false)
+owned = false
+vehicleSpeed = 0.4
+assert(hasStagedVehicleSpawnEvidence(101, 7) == false)
+vehicleSpeed = 0.0
+engineRunning = true
+assert(hasStagedVehicleSpawnEvidence(101, 7) == false)
+engineRunning = false
+lockStatus = 2
+assert(hasStagedVehicleSpawnEvidence(101, 7) == false)
+lockStatus = 0
+vehicleX = 9.0
+assert(hasStagedVehicleSpawnEvidence(101, 7) == false)
+vehicleX = 0.5
+assert(hasStagedVehicleSpawnEvidence(101, 7) == true)
+-- A build without one of these natives must produce no evidence rather than a wrong verdict.
+lockStatus = 'error'
+assert(hasStagedVehicleSpawnEvidence(101, 7) == false)
+lockStatus = 0
+owned = true
+marked = true
 
 currentOwner = 7
 firstOwner = 7
@@ -10767,7 +10990,7 @@ lua.lua_close(aiEvidenceVm);
 
 assert.match(
   entityCreatingHandler,
-  /local hasEntityActionGrant = WailsSessionSecurityPrivate\.hasActionGrant\(sender, 'entity'\)[\s\S]*local hasInstalledEntityIntent =[\s\S]*consumeInstalledEntityIntent\(sender, entityType, model\)[\s\S]*local hasEntityProvenance = hasEntityActionGrant or hasInstalledEntityIntent/,
+  /actionGrant = WailsSessionSecurityPrivate\.hasActionGrant\(sender, 'entity'\) == true,[\s\S]*installedIntent = WailsSessionSecurityPrivate\.consumeInstalledEntityIntent\(\s*sender, entityType, model\s*\) == true,[\s\S]*local function hasInstalledEntityIntent\(\)[\s\S]*return resolveEntityProvenance\(\)\.installedIntent[\s\S]*local function hasEntityProvenance\(\)[\s\S]*return resolved\.actionGrant or resolved\.installedIntent/,
   "generic entity grace and exact installed spawn provenance must remain distinct",
 );
 const vehicleBlacklistHandler = blockBetween(
@@ -10782,7 +11005,7 @@ assert.match(
 );
 assert.match(
   vehicleBlacklistHandler,
-  /CancelEvent\(\)[\s\S]*if hasInstalledEntityIntent then return end[\s\S]*ban\(sender, 'VehicleBlacklist'/,
+  /CancelEvent\(\)[\s\S]*if hasInstalledEntityIntent\(\) then return end[\s\S]*ban\(sender, 'VehicleBlacklist'/,
   "an exact installed resource intent must block the vehicle without banning its assigned player",
 );
 assert.doesNotMatch(
@@ -10981,7 +11204,7 @@ assert.match(
 );
 assert.match(
   antiThrowVehicleHandler,
-  /firstGain >= 4\.0 and secondGain >= 4\.0[\s\S]*?secondGain >= 4\.0 and thirdGain >= 4\.0[\s\S]*?totalGain >= 10\.0 and speeds\[4\] >= 24\.0/,
+  /firstGain >= 4\.0 and secondGain >= 4\.0[\s\S]*?secondGain >= 4\.0 and thirdGain >= 4\.0[\s\S]*?totalGain >= 10\.0[\s\S]*?speeds\[4\] >= releasedVehicleLimits\.sustainedThrowMps/,
   "AntiThrowVehicles must require repeated significant acceleration, total gain, and minimum final speed",
 );
 
@@ -11085,7 +11308,7 @@ assert.equal(antiThrowVehicleDecision({
 }), "ban_acceleration", "repeated significant acceleration of an empty attributed spawn must enforce AntiThrowVehicles");
 const spawnObjectHandler = blockBetween(
   entityCreatingHandler,
-  "if activeFor(sender, 'SpawnObject') and not hasEntityProvenance then",
+  "if activeFor(sender, 'SpawnObject') and not hasEntityProvenance() then",
   "if WailsSessionSecurityPrivate.legacyDetectionPolicy.LogObjectSpawnsToConsole",
 );
 assert.doesNotMatch(
@@ -12595,6 +12818,7 @@ const policyVector = `
   local resyncs = {}
   local gateOpens = 0
   local protectionReconciles = 0
+  local netEventBlockPasses = 0
   local Wails = {
     RuntimeSettings = { valid = true, label = "initial" },
   }
@@ -12625,6 +12849,10 @@ const policyVector = `
   function WailsSessionSecurityPrivate.reconcileFxServerDetectionProtections(configuration)
     assert(type(configuration) == "table")
     protectionReconciles = protectionReconciles + 1
+  end
+  function WailsSessionSecurityPrivate.applyBlockedNetGameEvents(configuration)
+    assert(type(configuration) == "table")
+    netEventBlockPasses = netEventBlockPasses + 1
   end
   function WailsSessionSecurityPrivate.validateDetectionConfiguration(value)
     if type(value) ~= "table" then return nil end
@@ -12802,6 +13030,9 @@ const policyVector = `
   -- applied policy, or the console would show a state the server never adopted.
   assert(policyDumps == #history + 1)
   assert(protectionReconciles == policyDumps)
+  -- The one-way net-event blocks are idempotent per boot, but they still have to be re-evaluated
+  -- on every accepted snapshot: a switch turned on in a later revision must still take effect.
+  assert(netEventBlockPasses == policyDumps)
   return true
 `;
 assert.equal(
@@ -15574,7 +15805,7 @@ const detectionGroupsBlock = blockBetween(
 );
 const legacyDetectionItems = [...detectionGroupsBlock.matchAll(/items:\s*\[([\s\S]*?)\]/g)]
   .flatMap((match) => [...match[1].matchAll(/"([^"]+)"/g)].map((item) => item[1]));
-assert.equal(legacyDetectionItems.length, 84, "legacy/current detection catalog unexpectedly changed");
+assert.equal(legacyDetectionItems.length, 85, "legacy/current detection catalog unexpectedly changed");
 assert.equal(new Set(legacyDetectionItems).size, legacyDetectionItems.length, "duplicate detection catalog item");
 const defaultDetectionBlock = blockBetween(
   sharedTypes,

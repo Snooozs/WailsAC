@@ -968,8 +968,7 @@ deployed/getestet.
   seine Pool-Konfiguration lesen, ohne die gesamte Resource dauerhaft fuer SQL-Secrets zu whitelisten.
 - Anti-Backdoor-Interception ist nur nach einem authentifizierten Policy-Snapshot und nur bei
   `EnableAntiBackdoors == true` aktiv; der leere Bootstrap-Stand darf nie als aktiviert gelten.
-  Die reine Net-Game-Event-Beobachtung bleibt immer an; `block_net_game_event` wird weiterhin nie
-  gesetzt. Die FXServer-Schutzschalter sind seit dem WaveShield-Abgleich dagegen **exakt an den
+  Die reine Net-Game-Event-Beobachtung bleibt immer an. Die FXServer-Schutzschalter sind seit dem WaveShield-Abgleich dagegen **exakt an den
   authentifizierten Detection-Schalter gebunden**: `AntiRequestControl` verwaltet
   `sv_filterRequestControl=4` und deaktiviert Network-Script-Entity-States,
   `AntiSoundExploits` deaktiviert Network-Sounds, `AntiBombVehicles` Network-Phone-Explosions und
@@ -1012,7 +1011,11 @@ deployed/getestet.
   eigenstaendige Prevention-Pfad verlangt stabile aktuelle/erste Owner-Bindung sowie ein erfolgreich
   gelesenes `HasEntityBeenMarkedAsNoLongerNeeded`. Fahrzeuge brauchen zusaetzlich
   `HasVehicleBeenOwnedByPlayer`; WaveShields alternativer `train`-Fallback wird wegen normaler
-  Ambient-Zuege bewusst nicht uebernommen. Bei Peds muss der Marker sechsmal innerhalb einer
+  Ambient-Zuege bewusst nicht uebernommen. WaveShields **zweiter** AIv2-Fahrzeugzweig ist dagegen
+  portiert (`hasStagedVehicleSpawnEvidence`): released, nie player-owned, Speed 0, Motor aus,
+  `DoorLockStatus == 0` und innerhalb von `releasedVehicleLimits.stagedSpawnRadius` um den
+  Spawner-Ped. Jede dieser Bedingungen ist tragend - faellt eine weg, erfuellt ein normal
+  danebenstehendes Auto die Signatur. Bei Peds muss der Marker sechsmal innerhalb einer
   Sekunde fuer denselben stabil gebundenen Spieler auftreten. WaveShields Task-Fallback entfaellt
   komplett: 531 ist dokumentiert auch "kein/ungueltiger Task", und WaveShield selbst markiert den
   weiteren 221/Weapon-Zweig als noisy. Fehlende/fehlernde Natives lassen das Entity unangetastet.
@@ -1021,12 +1024,68 @@ deployed/getestet.
   `DisableNPCPopulation` bleibt eine getrennte, ausdrueckliche Sperre: Clientseitig werden normale
   Ambient-Erzeugung/Dichte abgeschaltet, serverseitig werden einem gueltigen Player-Owner
   zugerechnete Population-Types 1-5 gecancelt. Ownerlose oder rein servererzeugte Entities werden
-  bewusst nicht pauschal geloescht. Type 5 kehrt in jedem Fall vor Model-Sanitizer, Grants und
-  exakten Entity-Intents zurueck; mit ausschliesslich aktivem AIv2-Schalter tun das auch Type 6/7.
-  Dadurch darf Ambient-AI weder Blacklist/Whitelist/Limiter erreichen noch die Freigabe eines
+  bewusst nicht pauschal geloescht. Type 5 laeuft nicht in den allgemeinen Model-Sanitizer, die
+  Grants oder die exakten Entity-Intents; mit ausschliesslich aktivem AIv2-Schalter tun das auch
+  Type 6/7 nicht. Dadurch darf Ambient-AI weder Whitelist/Limiter erreichen noch die Freigabe eines
   folgenden legitimen Script-Spawns verbrauchen.
+  **Ein released Fahrzeug (Type 5) hat aber seine eigene Lane** (`handleReleasedVehicleCreation`),
+  weil WaveShield dort drei Dinge beurteilt und nicht nur den AIv2-Schalter. Spawnen und sofort
+  `SetEntityAsNoLongerNeeded` ist der Standardweg, ein gelistetes Modell an einer Pruefung
+  vorbeizubekommen, die nur Type 6/7 ansieht - also erreicht `VehicleBlacklist` diese Lane, und
+  `AntiThrowVehicles` bekommt hier seine Einzelprobe fuer ein Fahrzeug, das schon bei der Erzeugung
+  unmoeglich schnell ist. Nur diese beiden owner-kuratierten, nicht-heuristischen Urteile duerfen
+  auf der Lane bannen; die beiden AIv2-Signaturen bleiben Cancel plus DEV-Log. Der Einzelproben-Ban
+  traegt dieselben Guards wie die verzoegerte Lane (leer, stabil zugeordnet) und seine Schwelle
+  liegt ueber der Vier-Sample-Schwelle - `releasedVehicleLimits` haelt beide zusammen, damit die
+  Beziehung nicht driftet. Der Test pinnt die Beziehung, nicht die Zahlen.
   Persistente Bans und IP-Aufnahme verlangen ebenfalls den exakten Wert `true`; ein fehlender
   Bootstrap-Wert darf weder einen Ban erzeugen noch eine IP in dessen Identifier aufnehmen.
+- **`block_net_game_event` ist die eine Einweg-Schicht.** WaveShields sieben Events werden ebenfalls
+  geblockt, aber je an einen Detection-Schalter gebunden: `AntiRagdollExploit` ->
+  `RAGDOLL_REQUEST_EVENT`, `AntiPickupSpawn` -> die beiden Pickup-Reward-Events, und der neue
+  Schalter `AntiNetEventAbuse` -> `PLAYER_TAUNT_EVENT`, `NETWORK_PLAY_AIRDEFENSE_FIRE_EVENT`,
+  `BLOCK_WEAPON_SELECTION`, `NETWORK_SPECIAL_FIRE_EQUIPPED_WEAPON`. Fuer diese vier hat Wails
+  ueberhaupt keinen Lua-Handler, ohne den Block gibt es also gar keine Abdeckung. Bewusst **nicht**
+  in `fxServerDetectionProtections`: FXServer hat kein Unblock-Kommando und keinen Weg, das aktuelle
+  Block-Set zurueckzulesen. Nichts davon laesst sich also reconcilen, beim Resource-Stop
+  restaurieren oder per Readback verifizieren. Daraus folgt beides: pro Boot wird jedes Event
+  hoechstens einmal ausgestellt, und ein Fehlschlag darf das Protection-Gate **nicht** schliessen -
+  eine unverifizierbare Schicht kann nicht sinnvoll fail-closed sein und loggt stattdessen laut.
+  Wird ein solcher Schalter spaeter ausgeschaltet, bleibt das Event bis zum naechsten Serverstart
+  geblockt; das Panel sagt das an der Schaltflaeche, der Server pro Event in der Konsole.
+  Versionsabhaengig: unter FXServer-Build 16276 existiert das Kommando nicht, ab 16563 erwartet es
+  den Event-**Namen** statt des Hashes. Beides falsch zu treffen heisst, dass der Block still nie
+  passiert - die Fehlerart ohne Symptom.
+  Zu `RAGDOLL_REQUEST_EVENT`: Wails' `WS_wails_ragdollRequestEvent`-Handler feuert nur auf einem
+  Custom-FXServer-Build (WaveShield gated sein Gegenstueck hinter
+  `GlobalState.WaveShieldCustomServerBuild`). Auf Stock-Builds ist dieser Block die einzige
+  Ragdoll-Abdeckung, die es gibt; auf einem Custom-Build tauscht er dessen Ban gegen Prevention.
+  Dasselbe gilt fuer `WS_wails_requestPhoneExplosionEvent` und
+  `WS_wails_scriptEntityStateChangeEvent` - auch die sind auf Stock-Builds tote Handler, und ihre
+  Abdeckung kommt dort allein aus den Convars.
+- **Die serverweiten Nebenwirkungen stehen sichtbar am Panel-Schalter, nicht im Tooltip.**
+  `AntiRequestControl` schaltet `sv_enableNetworkedScriptEntityStates` ab und trifft damit jedes
+  Script, das Entity-Statebags repliziert; das ist aus dem Schalternamen nicht ableitbar. Solche
+  Schalter tragen deshalb ein `Server-wide`-Badge und eine sichtbare Warnzeile
+  (`DETECTION_WARNINGS` in der Konfigurationsseite). Wer einen neuen Schalter mit Convar- oder
+  Engine-Wirkung hinzufuegt, traegt ihn dort ein.
+- **Der Aggregat-Guard ist eine Arbeitsgrenze, kein Urteil - und darf deshalb kein Urteil
+  ueberholen.** `aggregateRateExceeded` lief in `startProjectileEvent`, `ptFxEvent`,
+  `explosionEvent`, `weaponDamageEvent` und `startNetworkSyncedSceneEvent` vor der jeweiligen
+  Signatur-/Allowlist-Entscheidung. Wer den Bucket mit voellig harmlosem Traffic fuellte, bekam den
+  Rest des Fensters fuer **jedes** spaetere Event nur noch ein `CancelEvent()` - auch fuer das
+  eigene Cheat-Payload. Reihenfolge jetzt: konstantzeitige Payload-/Allowlist-Urteile zuerst, danach
+  der Guard, danach die zustandsbehaftete und Native-lesende Arbeit, die er begrenzen soll.
+  `entityCreating` ist die bewusste Ausnahme (Guard vor den Modellurteilen): 240 Entity-Creations
+  pro Minute sind kein harmloser Traffic, und mit aktiven Family-Limitern bannt das den Spieler
+  laengst, bevor der Bucket voll ist.
+- **One-Shot-Provenance wird erst dort aufgeloest, wo sie tatsaechlich entscheidet.**
+  `hasActionGrant` und `consumeInstalledEntityIntent` liefen in `explosionEvent`/`ptFxEvent` vor den
+  harmlosen Early-Returns und in `entityCreating` vor dem Rate-Guard. Ein Event, das nie beurteilt
+  wurde, verbrauchte damit den Intent des naechsten legitimen Spawns - genau der Diebstahl, den die
+  exakte Zuordnung verhindern soll. `entityCreating` nutzt dafuer einen memoisierten
+  `resolveEntityProvenance()`; die Blacklist braucht den Intent wirklich und kann deshalb nicht
+  einfach ueber den Guard wandern, der Resolver loest beides zugleich.
 - Das Panel zeigt keine wirkungslosen Evidence-/Command-Prefix-Schalter. Evidence bleibt an der
   Resource-Grenze bewusst hart deaktiviert, bis sie durch eine spaetere Source-Aenderung wieder
   freigegeben wird. `ShowIpAddress` steuert dagegen wirklich sowohl die Server-IP als auch

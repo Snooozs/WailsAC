@@ -174,6 +174,29 @@ local WailsSessionSecurityPrivate = {
     -- that has not yet been read back successfully. A bounded retry may repair it, but until then
     -- the effective FXServer state and the policy snapshot disagree.
     fxServerDetectionProtectionsReady = true,
+    -- WaveShield additionally blocks seven net game events outright. Wails has no Lua handler for
+    -- four of them, so without this there is no coverage at all; the other three map onto existing
+    -- switches. Deliberately NOT part of fxServerDetectionProtections: `block_net_game_event` is
+    -- one-way. FXServer has no unblock counterpart and no way to read the current block set back,
+    -- so this can neither be reconciled, restored on resource stop, nor verified by readback. That
+    -- also means a failure here must not close the protection gate -- an unverifiable layer cannot
+    -- fail closed in a meaningful way, so it logs loudly instead.
+    --
+    -- RAGDOLL_REQUEST_EVENT note: Wails' `WS_wails_ragdollRequestEvent` handler only ever fires on
+    -- a custom FXServer build (WaveShield gates its twin behind GlobalState.WaveShieldCustomServerBuild).
+    -- On stock builds this block is the only ragdoll coverage that exists; on a custom build it
+    -- trades that build's ban for prevention. Prevention is kept in both cases.
+    blockedNetGameEvents = {
+        { detection = 'AntiRagdollExploit', hash = 935852904, name = 'RAGDOLL_REQUEST_EVENT' },
+        { detection = 'AntiPickupSpawn', hash = 3002107268, name = 'NETWORK_GIVE_PICKUP_REWARDS_EVENT' },
+        { detection = 'AntiPickupSpawn', hash = 1167173304, name = 'GIVE_PICKUP_REWARDS_EVENT' },
+        { detection = 'AntiNetEventAbuse', hash = 1537535389, name = 'PLAYER_TAUNT_EVENT' },
+        { detection = 'AntiNetEventAbuse', hash = 2639765290, name = 'NETWORK_PLAY_AIRDEFENSE_FIRE_EVENT' },
+        { detection = 'AntiNetEventAbuse', hash = 1992295566, name = 'BLOCK_WEAPON_SELECTION' },
+        { detection = 'AntiNetEventAbuse', hash = 2654380799, name = 'NETWORK_SPECIAL_FIRE_EQUIPPED_WEAPON' },
+    },
+    blockedNetGameEventsApplied = {},
+    blockedNetGameEventRestartAnnounced = {},
     detectionConfigHistoryMax = 32,
     protectionHardLockReason = nil,
     controlPlaneSessionMode = nil,
@@ -581,6 +604,44 @@ function WailsSessionSecurityPrivate.scheduleFxServerDetectionProtectionRetry()
         WailsSessionSecurityPrivate.failFxServerDetectionProtection(
             'Could not start FXServer detection protection retry worker.'
         )
+    end
+end
+function WailsSessionSecurityPrivate.readFxServerBuild()
+    local ok, version = pcall(GetConvar, 'version', '')
+    if not ok or type(version) ~= 'string' then return nil end
+    local build = tonumber(string.match(string.lower(version), 'v1%.0%.0%.(%d+)') or '')
+    if type(build) ~= 'number' then return nil end
+    return build
+end
+function WailsSessionSecurityPrivate.applyBlockedNetGameEvents(configuration)
+    configuration = type(configuration) == 'table' and configuration or {}
+    local build = WailsSessionSecurityPrivate.readFxServerBuild()
+    -- The command does not exist below this build; issuing it would only print an engine error.
+    if type(build) ~= 'number' or build < 16276 then return end
+    -- 16563 switched the argument from the event hash to its name. Both forms are rejected by the
+    -- other build, so the version gate is the whole correctness condition here.
+    local useNames = build >= 16563
+    for _, rule in ipairs(WailsSessionSecurityPrivate.blockedNetGameEvents) do
+        local wanted = configuration[rule.detection] == true
+        local applied = WailsSessionSecurityPrivate.blockedNetGameEventsApplied[rule.name] == true
+        if wanted and not applied then
+            local token = useNames and rule.name or tostring(rule.hash)
+            if pcall(ExecuteCommand, 'block_net_game_event ' .. token) then
+                WailsSessionSecurityPrivate.blockedNetGameEventsApplied[rule.name] = true
+                print(('[Wails] Blocked net game event %s for %s.'):format(rule.name, rule.detection))
+            else
+                print(('[Wails] Could not block net game event %s for %s.'):format(rule.name, rule.detection))
+            end
+        elseif not wanted and applied
+            and WailsSessionSecurityPrivate.blockedNetGameEventRestartAnnounced[rule.name] ~= true
+        then
+            -- Announce once per event rather than once globally: an owner who turns off one switch
+            -- needs to know which event stays blocked, not that "something" does.
+            WailsSessionSecurityPrivate.blockedNetGameEventRestartAnnounced[rule.name] = true
+            print((
+                '[Wails] %s was disabled, but FXServer cannot unblock %s. Restart the server to restore it.'
+            ):format(rule.detection, rule.name))
+        end
     end
 end
 function WailsSessionSecurityPrivate.restoreFxServerDetectionProtectionBaselines()
@@ -2485,6 +2546,7 @@ function WailsSessionSecurityPrivate.commitPolicySnapshot(snapshot, broadcast)
     -- Before the snapshot dump, so a policy that just turned diagnostics on shows its own arrival.
     WailsSessionSecurityPrivate.applyRuntimeAdminSettings(snapshot.runtimeSettings)
     WailsSessionSecurityPrivate.reconcileFxServerDetectionProtections(detectionConfig)
+    WailsSessionSecurityPrivate.applyBlockedNetGameEvents(detectionConfig)
     WailsSessionSecurityPrivate.logPolicySnapshot(snapshot, 'policy applied')
     gameplayProofEnabled = effectiveGameplayProofEnabled
     WailsSessionSecurityPrivate.controlPlanePolicyRevision = snapshot.policyRevision
@@ -15135,17 +15197,19 @@ end)
         if not sender or type(data) ~= 'table' then return end
         local projectileWhitelistActive = activeFor(sender, 'ProjectileWhitelist')
         local projectileLimiterActive = activeFor(sender, 'ProjectileLimiter')
-        if (projectileWhitelistActive or projectileLimiterActive)
-            and aggregateRateExceeded(sender, 'projectile', 72)
-        then
-            CancelEvent()
-            return
-        end
         local weaponHash = data.weaponHash
         local projectileAllowed = policyHashContains('WhiteListedProjectiles', weaponHash)
         if projectileWhitelistActive and not projectileAllowed then
             CancelEvent()
             return ban(sender, 'ProjectileWhitelist', 'Projectile weapon was not allowlisted: ' .. tostring(weaponHash))
+        end
+        -- Constant-time allowlist verdict first, guard second: a burst of allowlisted projectiles
+        -- must not silence the ban for a non-allowlisted one later in the same window.
+        if (projectileWhitelistActive or projectileLimiterActive)
+            and aggregateRateExceeded(sender, 'projectile', 72)
+        then
+            CancelEvent()
+            return
         end
         if projectileLimiterActive then
             local exceeded, count = exceedsRate(
@@ -15179,18 +15243,6 @@ end)
         local spawnExplosionActive = activeFor(sender, 'SpawnExplosion')
         local explosionType = tonumber(data.explosionType)
         if not explosionType then return end
-        -- These one-shot capabilities only authorize SpawnExplosion. A bypassed/disabled spawn
-        -- rule, or a different explosion rule such as blacklist/limiter, must not consume a grant
-        -- intended for the next legitimate vehicle/object spawn. Consume both provenance sources
-        -- independently when this exact lane is active so neither one leaks to a later event.
-        local hasExplosionActionGrant = false
-        local hasInstalledExplosionIntent = false
-        if spawnExplosionActive then
-            hasExplosionActionGrant = WailsSessionSecurityPrivate.hasActionGrant(sender, 'entity')
-            hasInstalledExplosionIntent =
-                WailsSessionSecurityPrivate.consumeInstalledEntityIntent(sender, 'explosion', explosionType)
-        end
-        local hasExplosionProvenance = hasExplosionActionGrant or hasInstalledExplosionIntent
         if tonumber(data.damageScale or 0) <= 0
             or tonumber(data.f210 or 0) ~= 0
             or data.f190 == true
@@ -15200,13 +15252,6 @@ end)
             or data.f243 == true
             or explosionType == 11
         then
-            return
-        end
-        if (explosionBlacklistActive or invisibleExplosionActive or inaudibleExplosionActive
-            or explosionLimiterActive or spawnExplosionActive)
-            and aggregateRateExceeded(sender, 'explosion', 60)
-        then
-            CancelEvent()
             return
         end
         local blacklistedExplosion = policyListContains('BlackListedExplosions', explosionType)
@@ -15221,6 +15266,17 @@ end)
         if inaudibleExplosionActive and data.isAudible == false then
             CancelEvent()
             return ban(sender, 'InaudibleExplosion', 'Inaudible explosion type: ' .. tostring(explosionType))
+        end
+        -- After the three constant-time payload judgements, never before them: a burst of benign
+        -- explosions must not buy immunity from the blacklist for the rest of the window. The
+        -- stateful limiter and the provenance-consuming spawn lane below stay behind the guard,
+        -- which is what it was built to bound.
+        if (explosionBlacklistActive or invisibleExplosionActive or inaudibleExplosionActive
+            or explosionLimiterActive or spawnExplosionActive)
+            and aggregateRateExceeded(sender, 'explosion', 60)
+        then
+            CancelEvent()
+            return
         end
         if explosionLimiterActive then
             local exceeded, count = exceedsRate(
@@ -15237,13 +15293,23 @@ end)
         local weaponHash = tonumber(data.f164) or 0
         if weaponHash < 0 then weaponHash = weaponHash + 4294967296 end
         if spawnExplosionActive
-            and not hasExplosionProvenance
             and explosionType ~= 34
             and ignoredExplosionWeaponHashes[weaponHash] ~= true
             and (not projectileExplosionTypes[explosionType] or data.f240 ~= true)
         then
-            CancelEvent()
-            return ban(sender, 'SpawnExplosion', 'Created an unattributed explosion: ' .. tostring(explosionType))
+            -- These one-shot capabilities only authorize SpawnExplosion, and only for an event
+            -- this lane is actually about to judge. Resolving them any earlier spends the intent
+            -- that belongs to the next legitimate spawn on an event that returns benignly
+            -- (damageScale, type 11, the ignored weapon hashes) or that a different explosion rule
+            -- merely observes. Both sources are consumed together so a stale intent cannot survive
+            -- past an event the action grant already authorized.
+            local hasExplosionActionGrant = WailsSessionSecurityPrivate.hasActionGrant(sender, 'entity')
+            local hasInstalledExplosionIntent =
+                WailsSessionSecurityPrivate.consumeInstalledEntityIntent(sender, 'explosion', explosionType)
+            if not hasExplosionActionGrant and not hasInstalledExplosionIntent then
+                CancelEvent()
+                return ban(sender, 'SpawnExplosion', 'Created an unattributed explosion: ' .. tostring(explosionType))
+            end
         end
         if WailsSessionSecurityPrivate.legacyDetectionPolicy.LogExplosionSpawnsToConsole == true then
             logDev(('legacy explosion type=%s source=%s'):format(tostring(explosionType), tostring(sender)))
@@ -15265,28 +15331,21 @@ end)
         local attachedParticleActive = activeFor(sender, 'AttachedParticle')
         local particleScaleActive = activeFor(sender, 'ParticleScale')
         local spawnParticleActive = activeFor(sender, 'SpawnParticle')
-        -- As above, only SpawnParticle consumes spawn provenance. Exact bypasses for that lane must
-        -- not spend a shared entity grant while another particle rule merely observes this event.
-        local hasParticleActionGrant = false
-        local hasInstalledParticleIntent = false
-        if spawnParticleActive then
-            hasParticleActionGrant = WailsSessionSecurityPrivate.hasActionGrant(sender, 'entity')
-            hasInstalledParticleIntent =
-                WailsSessionSecurityPrivate.consumeInstalledEntityIntent(sender, 'particle', data.effectHash)
-        end
-        local hasParticleProvenance = hasParticleActionGrant or hasInstalledParticleIntent
-        if (particleWhitelistActive or attachedParticleActive or particleScaleActive
-            or spawnParticleActive) and aggregateRateExceeded(sender, 'particle', 90)
-        then
-            CancelEvent()
-            return
-        end
         local particleAllowed = policyHashContains('WhiteListedParticles', data.effectHash)
         if particleWhitelistActive and data.effectHash ~= nil and data.assetHash ~= nil
             and not particleAllowed
         then
             CancelEvent()
             return ban(sender, 'ParticleWhitelist', 'Particle was not allowlisted: ' .. tostring(data.effectHash))
+        end
+        -- The allowlist verdict is a constant-time hash lookup and now precedes the guard, so a
+        -- burst of allowlisted particles cannot buy immunity from it. The paths below read network
+        -- entities or consume provenance, which is exactly the work the guard exists to bound.
+        if (particleWhitelistActive or attachedParticleActive or particleScaleActive
+            or spawnParticleActive) and aggregateRateExceeded(sender, 'particle', 90)
+        then
+            CancelEvent()
+            return
         end
         if attachedParticleActive and type(data.entityNetId) == 'number' and data.entityNetId ~= 0 then
             local entity = NetworkGetEntityFromNetworkId(data.entityNetId)
@@ -15302,9 +15361,17 @@ end)
             CancelEvent()
             return ban(sender, 'ParticleScale', ('Particle scale exceeded limit: %.2f'):format(scale))
         end
-        if spawnParticleActive and not hasParticleProvenance and not particleAllowed then
-            CancelEvent()
-            return ban(sender, 'SpawnParticle', 'Created an unattributed particle: ' .. tostring(data.effectHash))
+        if spawnParticleActive and not particleAllowed then
+            -- As in explosionEvent: resolve provenance only where this lane actually judges. An
+            -- allowlisted particle, a rate-cancelled burst or a foreign particle rule must never
+            -- spend the one-shot intent belonging to the next legitimate spawn.
+            local hasParticleActionGrant = WailsSessionSecurityPrivate.hasActionGrant(sender, 'entity')
+            local hasInstalledParticleIntent =
+                WailsSessionSecurityPrivate.consumeInstalledEntityIntent(sender, 'particle', data.effectHash)
+            if not hasParticleActionGrant and not hasInstalledParticleIntent then
+                CancelEvent()
+                return ban(sender, 'SpawnParticle', 'Created an unattributed particle: ' .. tostring(data.effectHash))
+            end
         end
         if WailsSessionSecurityPrivate.legacyDetectionPolicy.LogParticleSpawnsToConsole == true then
             logDev(('legacy particle hash=%s source=%s'):format(tostring(data.effectHash), tostring(sender)))
@@ -15319,12 +15386,6 @@ end)
         local antiSpoofedBulletsActive = activeFor(sender, 'AntiSpoofedBullets')
         local senderDamageAggregateCounted = antiKillActive or antiSuperPunchActive
             or antiSpoofedBulletsActive
-        if senderDamageAggregateCounted
-            and aggregateRateExceeded(sender, 'damage', 300)
-        then
-            CancelEvent()
-            return
-        end
         local weaponType = tonumber(data.weaponType) or 0
         local damage = tonumber(data.weaponDamage) or 0
         local flags = tonumber(data.damageFlags) or 0
@@ -15367,6 +15428,17 @@ end)
             return ban(sender, 'AntiKill', ('Illegal damage payload weapon=%s damage=%s flags=%s'):format(
                 tostring(weaponType), tostring(damage), tostring(flags)
             ))
+        end
+
+        -- The payload signature block above is pure field comparison, so it runs before the guard.
+        -- A cheat that first floods 300 ordinary damage events would otherwise be cancel-only for
+        -- the rest of the window and never reach its own AntiKill verdict. Everything below this
+        -- point reads peds, entities or rate state, which is the work the guard bounds.
+        if senderDamageAggregateCounted
+            and aggregateRateExceeded(sender, 'damage', 300)
+        then
+            CancelEvent()
+            return
         end
 
         if antiKillActive and fists and flags == 454 and damage == 0
@@ -15636,13 +15708,25 @@ end)
         return value == true or value == 1
     end
 
+    -- AntiThrowVehicles has two lanes carrying one meaning: an empty, player-attributed vehicle
+    -- moving in a way a freshly created vehicle cannot. The delayed lane proves it across four
+    -- 200ms samples and can therefore use the lower sustained bar; the creation lane sees exactly
+    -- one reading and must stay clearly above it. They live in one table so the instant bar can
+    -- never silently drift below the sustained one -- scripts/test-wails-security.mjs pins the
+    -- relation between them, not the individual numbers.
+    local releasedVehicleLimits = {
+        sustainedThrowMps = 24.0,
+        creationThrowMps = 50.0,
+        -- WaveShield's staged-spawn radius, measured from the spawning player's own ped.
+        stagedSpawnRadius = 3.0,
+    }
+
     -- WaveShield's AIv2 vehicle path does not treat population type 5 by itself as malicious. It
     -- additionally requires the entity to have been released by a script and to have been
     -- player-owned. Preserve that stronger shape, add stable owner attribution and fail open
     -- whenever a build-specific native is unavailable. WaveShield's alternative `train` condition
-    -- is deliberately omitted because an ordinary ambient train can satisfy it. This remains
-    -- prevention-only: replicated flags are not permanent-ban attribution.
-    local function hasVehicleAiV2Evidence(vehicle, sender)
+    -- is deliberately omitted because an ordinary ambient train can satisfy it.
+    local function hasReleasedPlayerOwnedVehicle(vehicle, sender)
         if not vehicleRemainsAttributedToPlayer(vehicle, sender) then return false end
         local markedReadOk, markedNoLongerNeeded = pcall(HasEntityBeenMarkedAsNoLongerNeeded, vehicle)
         if not markedReadOk or not nativeResultIsTrue(markedNoLongerNeeded) then return false end
@@ -15651,6 +15735,37 @@ end)
         if not ownedReadOk then return false end
         if nativeResultIsTrue(ownedByPlayer) then return true, 'released-player-owned' end
         return false
+    end
+
+    -- WaveShield's second AIv2 vehicle branch, which the first port left out entirely: a released
+    -- vehicle the player never owned, standing still with the engine off and unlocked doors,
+    -- materializing within arm's reach of the spawner. That is the classic menu-spawn shape and is
+    -- a genuinely different signature from the released-player-owned one above, which is why
+    -- WaveShield keeps both. Every native read fails open, so a build missing one of them simply
+    -- produces no evidence rather than a wrong verdict. Prevention-only, like its sibling.
+    local function hasStagedVehicleSpawnEvidence(vehicle, sender)
+        if not vehicleRemainsAttributedToPlayer(vehicle, sender) then return false end
+        local markedReadOk, markedNoLongerNeeded = pcall(HasEntityBeenMarkedAsNoLongerNeeded, vehicle)
+        if not markedReadOk or not nativeResultIsTrue(markedNoLongerNeeded) then return false end
+        local ownedReadOk, ownedByPlayer = pcall(HasVehicleBeenOwnedByPlayer, vehicle)
+        if not ownedReadOk or nativeResultIsTrue(ownedByPlayer) then return false end
+
+        local speedOk, speed = pcall(GetEntitySpeed, vehicle)
+        if not speedOk or type(speed) ~= 'number' or speed > 0.0 then return false end
+        local engineOk, engineRunning = pcall(GetIsVehicleEngineRunning, vehicle)
+        if not engineOk or nativeResultIsTrue(engineRunning) then return false end
+        local lockOk, lockStatus = pcall(GetVehicleDoorLockStatus, vehicle)
+        if not lockOk or lockStatus ~= 0 then return false end
+
+        local senderPedOk, senderPed = pcall(GetPlayerPed, sender)
+        if not senderPedOk or not senderPed or senderPed == 0 then return false end
+        local vehicleCoordsOk, vehicleCoords = pcall(GetEntityCoords, vehicle)
+        local senderCoordsOk, senderCoords = pcall(GetEntityCoords, senderPed)
+        if not vehicleCoordsOk or not senderCoordsOk then return false end
+        local distanceOk, distance = pcall(function() return #(vehicleCoords - senderCoords) end)
+        if not distanceOk or type(distance) ~= 'number' then return false end
+        if distance >= releasedVehicleLimits.stagedSpawnRadius then return false end
+        return true, 'released-staged-at-spawner'
     end
 
     -- WaveShield's ped task branch contains expressly noisy fallbacks, waits inside entityCreating
@@ -15684,6 +15799,72 @@ end)
             return nil
         end
         return speed
+    end
+
+    -- Population type 5 is a vehicle a script has released. WaveShield does not treat that alone
+    -- as malicious, but it keeps three separate judgements on this lane and the first port
+    -- returned before all of them: the curated model blacklist, an instant AntiThrowVehicles
+    -- reading, and the two AIv2 shapes. The blacklist matters most -- spawning a vehicle and
+    -- immediately marking it as no longer needed is the standard way to walk a blacklisted model
+    -- past a check that only looks at population types 6/7.
+    local function handleReleasedVehicleCreation(vehicle, sender, aiV2Active)
+        local blacklistActive = activeFor(sender, 'VehicleBlacklist')
+        local throwActive = activeFor(sender, 'AntiThrowVehicles')
+        if not blacklistActive and not throwActive and not aiV2Active then return end
+
+        local releasedOwned, releasedOwnedKind = hasReleasedPlayerOwnedVehicle(vehicle, sender)
+        if releasedOwned then
+            local modelReadOk, model = pcall(GetEntityModel, vehicle)
+            if blacklistActive and modelReadOk and type(model) == 'number' and model ~= 0 then
+                local blacklisted, blacklistedName = policyHashContains('BlackListedVehicles', model)
+                if blacklisted then
+                    CancelEvent()
+                    return ban(sender, 'VehicleBlacklist', (
+                        'Blacklisted vehicle released immediately after creation: %s'
+                    ):format(tostring(blacklistedName)))
+                end
+            end
+            -- Single-sample lane, so it carries the higher bar and the same attribution and
+            -- occupancy guards as the delayed one. An empty vehicle cannot be created already
+            -- travelling at this speed without something driving it from outside the game.
+            if throwActive then
+                local speedReadOk, speed = pcall(GetEntitySpeed, vehicle)
+                if speedReadOk and type(speed) == 'number' and speed == speed
+                    and speed >= releasedVehicleLimits.creationThrowMps
+                    and speed < math.huge
+                    and not vehicleHasAnyOccupant(vehicle)
+                    and vehicleRemainsAttributedToPlayer(vehicle, sender)
+                then
+                    CancelEvent()
+                    pcall(DeleteEntity, vehicle)
+                    return ban(sender, 'AntiThrowVehicles', (
+                        'Vehicle was created empty and already moving at %.2fm/s'
+                    ):format(speed))
+                end
+            end
+            if aiV2Active and DoesEntityExist(vehicle)
+                and entityRemainsAttributedToPlayer(vehicle, sender)
+            then
+                CancelEvent()
+                logPlayerDev(sender, ('blocked vehicle Type-5 AIv2 signature from source=%s evidence=%s'):format(
+                    tostring(sender), tostring(releasedOwnedKind)
+                ))
+            end
+            return
+        end
+
+        if not aiV2Active then return end
+        local staged, stagedKind = hasStagedVehicleSpawnEvidence(vehicle, sender)
+        -- Rebind immediately before cancellation: the reads above are an external boundary and
+        -- ownership may migrate independently of this handler.
+        if staged and DoesEntityExist(vehicle)
+            and entityRemainsAttributedToPlayer(vehicle, sender)
+        then
+            CancelEvent()
+            logPlayerDev(sender, ('blocked vehicle Type-5 AIv2 signature from source=%s evidence=%s'):format(
+                tostring(sender), tostring(stagedKind)
+            ))
+        end
     end
 
     AddEventHandler('entityCreating', function(entity)
@@ -15722,21 +15903,23 @@ end)
                     return
                 end
 
-                local aiActive = isVehicle and spawnVehicleAiActive or spawnPedAiActive
-                if not aiActive then return end
-                local hasAiEvidence, evidenceKind
+                -- Vehicles keep their own released-lane handler because, unlike peds, WaveShield
+                -- judges more than the AIv2 switch here: a released vehicle still has to face the
+                -- curated model blacklist and the instant AntiThrowVehicles reading.
                 if isVehicle then
-                    hasAiEvidence, evidenceKind = hasVehicleAiV2Evidence(entity, sender)
+                    return handleReleasedVehicleCreation(entity, sender, spawnVehicleAiActive)
+                end
+
+                if not spawnPedAiActive then return end
+                local hasAiEvidence = hasPedAiV2Evidence(entity, sender)
+                local evidenceKind
+                -- Do not let a migrated/inconclusive sample advance the sender's burst bucket.
+                if hasAiEvidence and entityRemainsAttributedToPlayer(entity, sender) then
+                    local exceeded, count = exceedsRate(sender, 'entity:ai-ped-marked', 6, 1000)
+                    hasAiEvidence = exceeded
+                    evidenceKind = ('released-burst-%d'):format(count)
                 else
-                    hasAiEvidence = hasPedAiV2Evidence(entity, sender)
-                    -- Do not let a migrated/inconclusive sample advance the sender's burst bucket.
-                    if hasAiEvidence and entityRemainsAttributedToPlayer(entity, sender) then
-                        local exceeded, count = exceedsRate(sender, 'entity:ai-ped-marked', 6, 1000)
-                        hasAiEvidence = exceeded
-                        evidenceKind = ('released-burst-%d'):format(count)
-                    else
-                        hasAiEvidence = false
-                    end
+                    hasAiEvidence = false
                 end
                 -- Rebind immediately before cancellation: although this handler does not yield,
                 -- native reads are an external boundary and ownership may migrate independently.
@@ -15744,8 +15927,7 @@ end)
                     and entityRemainsAttributedToPlayer(entity, sender)
                 then
                     CancelEvent()
-                    logPlayerDev(sender, ('blocked %s Type-5 AIv2 signature from source=%s evidence=%s'):format(
-                        isVehicle and 'vehicle' or 'ped',
+                    logPlayerDev(sender, ('blocked ped Type-5 AIv2 signature from source=%s evidence=%s'):format(
                         tostring(sender),
                         tostring(evidenceKind)
                     ))
@@ -15774,10 +15956,30 @@ end)
         -- VehicleBlacklist uses only this resource/native/type/model proof; a generic grace cannot
         -- turn into a blacklist bypass. Current and first network owner were already bound to the
         -- same player above, so the intent is also tied to the entity attributed to that player.
-        local hasEntityActionGrant = WailsSessionSecurityPrivate.hasActionGrant(sender, 'entity')
-        local hasInstalledEntityIntent =
-            WailsSessionSecurityPrivate.consumeInstalledEntityIntent(sender, entityType, model)
-        local hasEntityProvenance = hasEntityActionGrant or hasInstalledEntityIntent
+        --
+        -- Resolved lazily and at most once. Two different orderings need that: an entity cancelled
+        -- by the aggregate guard below must not spend the intent belonging to the next legitimate
+        -- spawn, and the blacklist verdict genuinely depends on the intent, so it cannot simply be
+        -- moved above the guard instead. A memoized resolver satisfies both.
+        local entityProvenanceState = nil
+        local function resolveEntityProvenance()
+            if entityProvenanceState == nil then
+                entityProvenanceState = {
+                    actionGrant = WailsSessionSecurityPrivate.hasActionGrant(sender, 'entity') == true,
+                    installedIntent = WailsSessionSecurityPrivate.consumeInstalledEntityIntent(
+                        sender, entityType, model
+                    ) == true,
+                }
+            end
+            return entityProvenanceState
+        end
+        local function hasInstalledEntityIntent()
+            return resolveEntityProvenance().installedIntent
+        end
+        local function hasEntityProvenance()
+            local resolved = resolveEntityProvenance()
+            return resolved.actionGrant or resolved.installedIntent
+        end
         local vehicleLimiterApplies = activeFor(sender, 'VehicleLimiter') and isPlayerOrScriptVehicle
         if (vehicleLimiterApplies or activeFor(sender, 'VehicleBlacklist')
             or activeFor(sender, 'VehicleWhitelist') or activeFor(sender, 'PedLimiter')
@@ -15805,7 +16007,7 @@ end)
             -- types 1-5 remain untouched by VehicleBlacklist even when their model is listed.
             if activeFor(sender, 'VehicleBlacklist') and vehicleBlacklisted and isPlayerOrScriptVehicle then
                 CancelEvent()
-                if hasInstalledEntityIntent then return end
+                if hasInstalledEntityIntent() then return end
                 return ban(sender, 'VehicleBlacklist', 'Blacklisted vehicle: ' .. tostring(blacklistedVehicle))
             end
             if activeFor(sender, 'VehicleWhitelist') and not vehicleAllowed then
@@ -15856,7 +16058,8 @@ end)
                             (firstGain >= 4.0 and secondGain >= 4.0)
                             or (secondGain >= 4.0 and thirdGain >= 4.0)
                         local totalGain = speeds[4] - speeds[1]
-                        if repeatedSignificantAcceleration and totalGain >= 10.0 and speeds[4] >= 24.0
+                        if repeatedSignificantAcceleration and totalGain >= 10.0
+                            and speeds[4] >= releasedVehicleLimits.sustainedThrowMps
                             and WailsSessionSecurityPrivate.connectionEpochs[sender]
                                 == senderConnectionEpoch
                             and activeFor(sender, 'AntiThrowVehicles')
@@ -15876,7 +16079,7 @@ end)
                 end
             end
             if activeFor(sender, 'SpawnVehicle') and (populationType == 6 or populationType == 7)
-                and not hasEntityProvenance
+                and not hasEntityProvenance()
             then
                 CancelEvent()
                 return ban(sender, 'SpawnVehicle', 'Created an unattributed player-owned vehicle: ' .. tostring(model))
@@ -15909,7 +16112,7 @@ end)
                 end
             end
             if activeFor(sender, 'SpawnPed') and (populationType == 6 or populationType == 7)
-                and not hasEntityProvenance
+                and not hasEntityProvenance()
             then
                 CancelEvent()
                 return ban(sender, 'SpawnPed', 'Created an unattributed player-owned ped: ' .. tostring(model))
@@ -15941,7 +16144,7 @@ end)
                     return ban(sender, 'ObjectLimiter', ('Created %d objects in five seconds'):format(count))
                 end
             end
-            if activeFor(sender, 'SpawnObject') and not hasEntityProvenance then
+            if activeFor(sender, 'SpawnObject') and not hasEntityProvenance() then
                 CancelEvent()
                 return ban(sender, 'SpawnObject', ('Created an unattributed player-owned object: %s'):format(
                     tostring(model)
@@ -15961,10 +16164,6 @@ end)
         if type(pedEntities) ~= 'table' or #pedEntities ~= 1 then return end
         local firstPed = pedEntities[1]
         if type(firstPed) ~= 'table' then return end
-        if aggregateRateExceeded(sender, 'control-request', 60) then
-            CancelEvent()
-            return
-        end
         local animation = tonumber(firstPed.animPartialHash) or 0
         local camera = tonumber(data.cameraAnimHash) or 0
         local exactBlacklistedAnimation = requestControlAnimHashes[animation] == true
@@ -15987,6 +16186,17 @@ end)
         if rate >= 1 and data.hasAttachEntity == true and (attachBone == 24 or attachBone == 28)
             and camera > 0
         then
+            CancelEvent()
+            return
+        end
+
+        -- The aggregate guard bounds work under a flood, so it must never run before the two
+        -- deterministic signature judgements above. Filling this bucket with benign synced scenes
+        -- would otherwise buy permanent immunity from the blacklisted-animation ban for the rest
+        -- of the window: every later event, cheat signature included, would only be cancelled.
+        -- Both checks above are constant-time table lookups and range compares, so evaluating
+        -- them first costs nothing even while a flood is in progress.
+        if aggregateRateExceeded(sender, 'control-request', 60) then
             CancelEvent()
             return
         end

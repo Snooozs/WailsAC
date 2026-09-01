@@ -177,16 +177,40 @@ assert.doesNotMatch(client, /trustedSessionState\.lastInstalledTeleportAt/);
 assert.match(server, /if populationType <= 4 then[\s\S]*if disableNpcPopulation then CancelEvent\(\) end[\s\S]*return/);
 assert.match(
   server,
-  /if populationType == 5 then[\s\S]*hasVehicleAiV2Evidence\(entity, sender\)[\s\S]*hasPedAiV2Evidence\(entity, sender\)[\s\S]*exceedsRate\(sender, 'entity:ai-ped-marked', 6, 1000\)/,
+  /if populationType == 5 then[\s\S]*handleReleasedVehicleCreation\(entity, sender, spawnVehicleAiActive\)[\s\S]*hasPedAiV2Evidence\(entity, sender\)[\s\S]*exceedsRate\(sender, 'entity:ai-ped-marked', 6, 1000\)/,
+);
+// WaveShield judges three things on a released vehicle, not one. The blacklist is the reason this
+// lane has to exist at all: spawning a vehicle and immediately marking it as no longer needed is
+// the standard way to walk a blacklisted model past a check that only sees types 6/7.
+assert.match(
+  server,
+  /local function handleReleasedVehicleCreation[\s\S]*hasReleasedPlayerOwnedVehicle\(vehicle, sender\)[\s\S]*policyHashContains\('BlackListedVehicles', model\)[\s\S]*ban\(sender, 'VehicleBlacklist'[\s\S]*releasedVehicleLimits\.creationThrowMps[\s\S]*ban\(sender, 'AntiThrowVehicles'[\s\S]*hasStagedVehicleSpawnEvidence\(vehicle, sender\)/,
 );
 assert.match(
   server,
-  /if not playerScriptFamilyActive then return end[\s\S]*local model = GetEntityModel\(entity\)[\s\S]*consumeInstalledEntityIntent\(sender, entityType, model\)/,
+  /if not playerScriptFamilyActive then return end[\s\S]*local model = GetEntityModel\(entity\)[\s\S]*consumeInstalledEntityIntent\(\s*sender, entityType, model\s*\)/,
 );
 assert.doesNotMatch(
   server,
-  /local function hasVehicleAiV2Evidence[\s\S]*GetVehicleType[\s\S]*local function readAntiThrowVehicleSpeed/,
+  /local function hasReleasedPlayerOwnedVehicle[\s\S]*GetVehicleType[\s\S]*local function readAntiThrowVehicleSpeed/,
 );
+// The seven net game events WaveShield blocks outright. Four of them have no Lua handler in Wails
+// at all, so without this table there is simply no coverage for them.
+for (const [detection, eventName] of [
+  ["AntiRagdollExploit", "RAGDOLL_REQUEST_EVENT"],
+  ["AntiPickupSpawn", "NETWORK_GIVE_PICKUP_REWARDS_EVENT"],
+  ["AntiPickupSpawn", "GIVE_PICKUP_REWARDS_EVENT"],
+  ["AntiNetEventAbuse", "PLAYER_TAUNT_EVENT"],
+  ["AntiNetEventAbuse", "NETWORK_PLAY_AIRDEFENSE_FIRE_EVENT"],
+  ["AntiNetEventAbuse", "BLOCK_WEAPON_SELECTION"],
+  ["AntiNetEventAbuse", "NETWORK_SPECIAL_FIRE_EQUIPPED_WEAPON"],
+]) {
+  assert.match(
+    server,
+    new RegExp(`detection = '${detection}',[^\n]*name = '${eventName}'`),
+    `${eventName} must stay bound to the ${detection} switch`,
+  );
+}
 const stateBagStart = client.indexOf("local addStateBagChangeHandler = privatePinnedNative('AddStateBagChangeHandler')");
 assert.ok(stateBagStart >= 0, "missing protected lib:progressProps statebag handler");
 const stateBagEnd = client.indexOf("threadRuntime.create(function()", stateBagStart);

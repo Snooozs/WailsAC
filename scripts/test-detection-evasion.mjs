@@ -264,8 +264,28 @@ function assertOrdered(earlier, later) {
   const second = server.indexOf(later, first + 1);
   assert.ok(first >= 0 && second > first, `${earlier} must precede ${later}`);
 }
-assertOrdered("aggregateRateExceeded(sender, 'projectile', 72)", "policyHashContains('WhiteListedProjectiles'");
-assertOrdered("aggregateRateExceeded(sender, 'particle', 90)", "policyHashContains('WhiteListedParticles'");
+// This ordering used to be the other way round, and that itself was an evasion: the aggregate
+// guard is a work bound, not a verdict, so a player who first sent enough benign projectiles or
+// particles to fill the bucket got every later event -- including a non-allowlisted one -- merely
+// cancelled instead of judged. The allowlist verdict is a constant-time hash lookup, so running it
+// first costs nothing even mid-flood. entityCreating keeps the old order on purpose: 240 creations
+// in a minute is not benign traffic, and doing it with the per-family limiters on bans the player
+// well before the bucket fills.
+assertOrdered("policyHashContains('WhiteListedProjectiles'", "aggregateRateExceeded(sender, 'projectile', 72)");
+assertOrdered("policyHashContains('WhiteListedParticles'", "aggregateRateExceeded(sender, 'particle', 90)");
 assertOrdered("aggregateRateExceeded(sender, 'entity', 240)", "policyHashContains('WhiteListedVehicles'");
+
+// Same shape in the two handlers that judge a payload signature rather than a list. A flood must
+// not be able to disarm them either.
+for (const [signature, guard] of [
+  ["ban(sender, 'ExplosionBlacklist'", "aggregateRateExceeded(sender, 'explosion', 60)"],
+  ["ban(sender, 'AntiKill'", "aggregateRateExceeded(sender, 'damage', 300)"],
+  [
+    "ban(sender, 'AntiRequestControl', ('Blacklisted synced scene",
+    "aggregateRateExceeded(sender, 'control-request', 60)",
+  ],
+]) {
+  assertOrdered(signature, guard);
+}
 
 console.log("detection evasion, jitter, whitelist and low-and-slow vectors: PASS");

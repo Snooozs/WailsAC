@@ -2859,7 +2859,7 @@ assert.deepEqual(compatibilityHelperResults, [1, 0, 0, 0, 0, 0],
 assert.match(serverLua, /installedRpcDestinationVerified/);
 assert.match(serverLua, /intent\.rpcName == rpcName/);
 assert.match(serverLua, /installedActionNativeCategories\[nativeName\]/);
-assert.match(serverLua, /consumeInstalledEntityIntent\(sender, entityType, model\)/);
+assert.match(serverLua, /consumeInstalledEntityIntent\(\s*sender, entityType, model\s*\)/);
 assert.match(serverLua, /consumeInstalledEntityIntent\(sender, 'particle', data\.effectHash\)/);
 const bootInstallerStart = serverLua.indexOf(
   "if connected and WailsSessionSecurityPrivate.completeBootPreflight()",
