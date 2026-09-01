@@ -515,4 +515,26 @@ assert.match(client, /report\('AntiWeaponSpawner', 'Unattributed weapon appeared
   );
 }
 
+
+// AntiFreeCam banned players in an ESX death cam. The rendering-camera branch treated "a script
+// camera is active" as freecam evidence, which every death cam, clothing shop, vehicle shop,
+// housing preview and menu camera satisfies. The camera grant that was supposed to excuse them
+// cannot fire for any of them: grants only come from a server-side ObserveInstalledAction, and all
+// of those cameras are created client-side, so the branch was a deterministic ban rather than an
+// occasional one.
+{
+  const branch = client.indexOf("elseif common and renderingCam ~= -1");
+  assert.ok(branch > -1, "the rendering-camera branch must stay greppable");
+  const body = client.slice(branch, client.indexOf("'freecam-rendering-camera'", branch));
+  assert.ok(
+    body.includes("not distanceIsLegit"),
+    "an active script camera alone must not be freecam evidence - it has to be away from the ped",
+  );
+}
+// distanceIsLegit must stay fail-safe: an unreadable camera coordinate yields distance 0.0, which
+// reads as legitimate. Inverting that default would turn a failed native read into a ban.
+assert.match(client, /local distanceFromCam = camera and #\(camera - coords\) or 0\.0/);
+// All three AntiFreeCam branches skip spawn, respawn, switch and fade transitions.
+assert.match(client, /local common = not hasGrant\('camera'\) and not dead\s*\n\s*and not transitionSettling/);
+
 console.log("Legacy detection Alt->Neu coverage matrix: PASS");

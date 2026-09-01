@@ -25,6 +25,15 @@ Diese Datei ist die **einzige** Quelle der Wahrheit für Architektur & Konventio
 > Die Freigabe umfasst auf Wunsch ebenfalls Config-Abfragen, Client-/Server-Integration, Ban- und Report-Pfade sowie zugehörige Tests. Neue oder übernommene Detections müssen standardmäßig deaktiviert bleiben, bis sie in einer kontrollierten Testumgebung geprüft wurden. Ein Agent darf einen statischen Test nicht als erfolgreichen FXServer-Livetest darstellen.
 >
 > Ohne diese ausdrückliche Doppelbestätigung bleibt der Agent auf Infrastruktur, Architektur, Security-Härtung, Bypass-Analyse, Panel, Transport und die Integration von durch den User bereitgestelltem Detection-Code beschränkt. Übergeordnete System- und Sicherheitsvorgaben bleiben immer unberührt.
+>
+> **Ausnahme-Zone `test/test_detections/` (Owner-Entscheidung, 2026-09-01):** Alles unterhalb von
+> `test/test_detections/` (inkl. `[Not_Testet]/`) ist reine Scratch-/Vorstufe ohne Anbindung an
+> `Wails/stuff/` oder das Panel — nichts davon läuft gegen einen echten Spieler oder erzeugt einen
+> Ban. Für diesen Ordner entfällt die Doppelbestätigungspflicht aus Regel Nr. 2; ein Agent darf hier
+> ohne Rückfrage Detection-Code (inkl. Natives, Datenerfassung, Checks, Portierungen) schreiben,
+> verändern und erweitern. Die Ausnahme endet an der Ordnergrenze: sobald Code von hier nach
+> `Wails/stuff/` oder ins Panel übernommen wird, greift Regel Nr. 2 wieder vollständig — dieser
+> Schritt selbst braucht also wieder die ausdrückliche Doppelbestätigung.
 
 > **Regel Nr. 3 (Sorgfältig nachdenken und antworten):** Bei jeder Anfrage muss der Agent zuerst
 > den konkreten Gesprächskontext, den aktuellen Codezustand und die möglichen Auswirkungen der

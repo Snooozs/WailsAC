@@ -14207,6 +14207,7 @@ end)
                             and camRotation.x == previousRotation.x and camRotation.y == previousRotation.y
                             and camRotation.z == previousRotation.z
                         local common = not hasGrant('camera') and not dead
+                            and not transitionSettling
                             and not native('NetworkIsInSpectatorMode', true)
                             and not native('IsPlayerSwitchInProgress', true)
                             and not native('IsNuiFocused', true)
@@ -14216,7 +14217,18 @@ end)
                             and onScreen and occluded
                         then
                             report('AntiFreeCam', 'FreeCam Phaze screen/occlusion contradiction')
+                        -- A rendering camera on its own is not freecam evidence. Death cams,
+                        -- clothing and vehicle shops, housing previews and menu cameras all
+                        -- render script cams for far longer than the 3000ms check interval,
+                        -- and the camera grant that was meant to excuse them cannot fire for
+                        -- any of them: grants only come from a server-side ObserveInstalledAction
+                        -- and every one of those cameras is created client-side. That made this
+                        -- branch a deterministic ban on ESX death cams rather than an occasional
+                        -- one. Require the camera to be somewhere the ped is not; distanceFromCam
+                        -- falls back to 0.0 when the camera coordinate cannot be read, so a
+                        -- failed read counts as legitimate rather than as evidence.
                         elseif common and renderingCam ~= -1
+                            and not distanceIsLegit
                             and not native('IsCinematicCamRendering', true)
                             and not native('IsCinematicIdleCamRendering', true)
                         then
