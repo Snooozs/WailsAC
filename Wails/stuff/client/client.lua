@@ -6534,7 +6534,13 @@ Trusted.sanitizeLegacyDetectionPolicy = function(policy)
         LogExplosionSpawnsToConsole = 'boolean', WhiteListedParticles = 'stringList',
         MaxParticleScale = 'number', LogParticleSpawnsToConsole = 'boolean',
         SuspiciousDropReasons = 'stringList', ChatPayloadFragments = 'stringList',
+        BlackListedAnimations = 'stringList',
     }
+    -- Keep the browser/bootstrap side compatible with the immediately previous Panel contract.
+    -- Only the newly additive animation list may be absent, and absence means the mitigation is
+    -- disabled. Every unknown key and every other missing field still rejects the init envelope.
+    local previousSchemaWithoutAnimationList =
+        Trusted.rawget(policy, 'BlackListedAnimations') == nil
     local clean, seen = {}, 0
     for key, value in Trusted.next, policy do
         local expected = schema[key]
@@ -6578,9 +6584,12 @@ Trusted.sanitizeLegacyDetectionPolicy = function(policy)
     local expectedCount = 0
     for key in Trusted.next, schema do
         expectedCount = expectedCount + 1
-        if clean[key] == nil then return nil end
+        if clean[key] == nil and key ~= 'BlackListedAnimations' then return nil end
     end
-    return seen == expectedCount and clean or nil
+    if clean.BlackListedAnimations == nil then clean.BlackListedAnimations = {} end
+    local exactCurrentSchema = seen == expectedCount
+    local exactPreviousSchema = previousSchemaWithoutAnimationList and seen == expectedCount - 1
+    return (exactCurrentSchema or exactPreviousSchema) and clean or nil
 end
 
 Trusted.legacyDetectionPolicyCompatible = function(config, policy)

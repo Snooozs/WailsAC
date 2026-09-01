@@ -1171,6 +1171,11 @@ function WailsSessionSecurityPrivate.validateLegacyDetectionPolicy(policy)
         SuspiciousDropReasons = 'stringList', ChatPayloadFragments = 'stringList',
         BlackListedAnimations = 'stringList',
     }
+    -- BlackListedAnimations was the first additive key in this otherwise exact contract. During
+    -- its rollout the newer Resource received one snapshot from the previous Panel: that snapshot
+    -- still carried every established field, but not this one. Treat exactly that omission as the
+    -- safe disabled value. Unknown keys and every other missing field remain fail-closed.
+    local previousSchemaWithoutAnimationList = rawget(policy, 'BlackListedAnimations') == nil
     local clean, seen = {}, 0
     for key, value in pairs(policy) do
         local expected = schema[key]
@@ -1208,9 +1213,12 @@ function WailsSessionSecurityPrivate.validateLegacyDetectionPolicy(policy)
     local expectedCount = 0
     for key in pairs(schema) do
         expectedCount = expectedCount + 1
-        if clean[key] == nil then return nil end
+        if clean[key] == nil and key ~= 'BlackListedAnimations' then return nil end
     end
-    return seen == expectedCount and clean or nil
+    if clean.BlackListedAnimations == nil then clean.BlackListedAnimations = {} end
+    local exactCurrentSchema = seen == expectedCount
+    local exactPreviousSchema = previousSchemaWithoutAnimationList and seen == expectedCount - 1
+    return (exactCurrentSchema or exactPreviousSchema) and clean or nil
 end
 function WailsSessionSecurityPrivate.legacyDetectionPolicyCompatible(config, policy)
     if type(config) ~= 'table' or type(policy) ~= 'table' then return false end

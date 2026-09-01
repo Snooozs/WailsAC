@@ -349,10 +349,32 @@ assert.match(client, /native\('ClearPedTasks', nil, ped\)/);
 // It is also disarmed by an empty list, like every other list-dependent toggle.
 assert.match(server, /ForcedAnimationBlock = 'BlackListedAnimations',/);
 
-// The new policy key is key-exact in both directions, so all three Lua touchpoints must carry it
-// or the whole snapshot is rejected and the protection gate closes.
+// The new policy key must exist in both Lua validators and in the server's safe rollout fallback.
+// Missing the client copy makes every current init envelope fail before the NUI transport starts.
+// The immediately previous schema may omit only this additive key; both sides normalize that one
+// omission to the disabled empty list while retaining exact rejection for every other drift.
 assert.match(server, /BlackListedAnimations = 'stringList',/);
 assert.match(server, /BlackListedAnimations = \{\},/);
+assert.match(client, /BlackListedAnimations = 'stringList',/);
+assert.match(server, /if clean\.BlackListedAnimations == nil then clean\.BlackListedAnimations = \{\} end/);
+assert.match(client, /if clean\.BlackListedAnimations == nil then clean\.BlackListedAnimations = \{\} end/);
+
+const legacyValidatorSchemaKeys = (source, marker) => {
+  const markerAt = source.indexOf(marker);
+  assert.notEqual(markerAt, -1, `missing ${marker}`);
+  const schemaAt = source.indexOf("local schema = {", markerAt);
+  const schemaEnd = source.indexOf("\n    }", schemaAt);
+  assert.ok(schemaAt > markerAt && schemaEnd > schemaAt, `missing schema block after ${marker}`);
+  const keys = [...source.slice(schemaAt, schemaEnd).matchAll(/\b([A-Za-z][A-Za-z0-9_]*)\s*=\s*'(?:boolean|number|string|stringList|numberList)'/g)]
+    .map((match) => match[1]);
+  assert.equal(new Set(keys).size, keys.length, `${marker} contains a duplicate schema key`);
+  return keys.sort();
+};
+assert.deepEqual(
+  legacyValidatorSchemaKeys(client, "Trusted.sanitizeLegacyDetectionPolicy = function(policy)"),
+  legacyValidatorSchemaKeys(server, "function WailsSessionSecurityPrivate.validateLegacyDetectionPolicy(policy)"),
+  "client and server legacy-policy validators must recognize exactly the same fields",
+);
 
 // AntiVehicleGodmode may not ban on the client witness alone: the flag it reads is exactly what a
 // hooked native can lie about. The server re-reads the occupied vehicle over OneSync first, and an
