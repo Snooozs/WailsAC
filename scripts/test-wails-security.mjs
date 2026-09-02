@@ -2153,7 +2153,7 @@ assert.match(callbackCellBinding, /if #callbackCells ~= 3 then\s*\n\s*Trusted\.d
 assert.doesNotMatch(callbackCellBinding, /reportTamper/);
 // The audit verifies exactly the bound positions, by value against innerCallback.
 assert.match(client, /local callbackCells = record\.callbackCells/);
-assert.match(client, /Trusted\.type\(record\.callbackCells\) ~= 'table'/);
+assert.match(client, /(?:Trusted\.type|tickType)\(record\.callbackCells\) ~= 'table'/);
 assert.match(policyValidationBlock, /type\(snapshot\.gameplayProofEnabled\) ~= 'boolean'/);
 assert.doesNotMatch(policyValidationBlock, /LegacyDetectionSuite/);
 assert.match(
@@ -2668,15 +2668,15 @@ assert.match(
 // Post-bootstrap wrappers and raw proxy shadows are restored and reported through the captured
 // TriggerServerEvent reference, not through the public slot being inspected.
 assert.match(client, /global-native-slot/);
-assert.match(client, /Trusted\.rawset\(globalEnvironment, name, trusted\)/);
+assert.match(client, /(?:Trusted\.rawset|sweepRawset|tickRawset)\(globalEnvironment, name, trusted\)/);
 assert.match(client, /native-shadow/);
 assert.match(client, /Trusted\.pcall\(trustedTriggerServerEvent, 'wails:nativeTampered'/);
 assert.match(client, /local trustedWailsTable = Wails/);
-assert.match(client, /Trusted\.rawset\(globalEnvironment, '_G', globalEnvironment\)/);
+assert.match(client, /(?:Trusted\.rawset|sweepRawset|tickRawset)\(globalEnvironment, '_G', globalEnvironment\)/);
 assert.match(client, /local Wails = \{\}/);
 assert.match(client, /rawset\(globalEnvironment, 'Wails', nil\)/);
-assert.match(client, /Trusted\.rawget\(globalEnvironment, 'Wails'\) ~= nil/);
-assert.match(client, /Trusted\.rawset\(globalEnvironment, 'Wails', nil\)/);
+assert.match(client, /(?:Trusted\.rawget|sweepRawget|tickRawget)\(globalEnvironment, 'Wails'\) ~= nil/);
+assert.match(client, /(?:Trusted\.rawset|sweepRawset|tickRawset)\(globalEnvironment, 'Wails', nil\)/);
 assert.doesNotMatch(client, /rawset\(globalEnvironment, 'Wails', Wails\)/);
 assert.match(client, /reportTamper\('global-environment-slot', '_G'\)/);
 assert.match(client, /reportTamper\('global-environment-slot', 'Wails'\)/);
@@ -3083,26 +3083,62 @@ assert.match(client, /local frozenTableBaselines = \{\}/);
 assert.match(client, /originalTableIdentities\[name\] = value/);
 assert.match(client, /frozenTableBaselines\[name\] = baseline/);
 assert.match(client, /sweepRawget\(globalEnvironment, tableName\) ~= original/);
-// The two sliced hot loops of the integrity sweep read and write through aliases bound once per
-// sub-tick. What the literal Trusted.* form exists to guarantee is that the sweep restores through
-// the trusted primitive rather than a bare global, so that is asserted directly: the aliases are
-// bound from exactly those slots, and the body they live in never yields, so nothing can swap a
-// Trusted slot between the binding and its use.
+// Both watchdog bodies read and write through aliases bound once per sub-tick. What the literal
+// Trusted.* form exists to guarantee is that the sweep restores through the trusted primitive
+// rather than a bare global, so that is asserted directly: the aliases are bound from exactly
+// those slots, and the body they live in never yields, so nothing can swap a Trusted slot between
+// the binding and its use.
+//
+// This used to also pin that the alias stayed confined to two loops. That confinement was only a
+// proxy for the property above, and the weaker of the two - it said nothing about staleness, and
+// it would have passed just as happily for an alias bound across a yield inside those two loops.
+// The staleness invariant is pinned directly below instead, for both bodies.
 assert.match(
   client,
   /local sweepRawget, sweepRawset, sweepNext = Trusted\.rawget, Trusted\.rawset, Trusted\.next/,
 );
+assert.match(client, /local sweepTostring = Trusted\.tostring/);
+assert.match(client, /local sweepGlobalOverrides = Trusted\.PublicSurface\.globalOverrides/);
 assert.doesNotMatch(client, /local sweepRawget[^\n]*= rawget/);
+assert.doesNotMatch(client, /local sweepTostring[^\n]*= tostring/);
 assert.match(client, /sweepRawget\(original, member\) ~= trustedValue/);
 assert.match(client, /for member, trustedValue in sweepNext, baseline do/);
 assert.match(client, /sweepRawget\(backing, member\) ~= trustedValue/);
 assert.match(client, /for member in sweepNext, proxy do/);
-// Everything outside those two loops must still use the literal form, so the alias cannot quietly
-// spread into the rest of the watchdog.
-assert.match(client, /Trusted\.rawset\(globalEnvironment, name, trusted\)/);
-assert.match(client, /Trusted\.rawget\(globalEnvironment, '_G'\) ~= globalEnvironment/);
+assert.match(
+  client,
+  /local tickRawget, tickRawset, tickNext = Trusted\.rawget, Trusted\.rawset, Trusted\.next/,
+);
+assert.match(client, /local tickType, tickTostring = Trusted\.type, Trusted\.tostring/);
+assert.match(client, /local tickFloor = Trusted\.math\.floor/);
+assert.doesNotMatch(client, /local tickRawget[^\n]*= rawget/);
+assert.doesNotMatch(client, /local tickType[^\n]*= type,/);
+
+// The staleness invariant, asserted for both per-tick alias bindings: no yield may occur between
+// the binding and the end of the body it is live for. If one could, a Trusted slot swapped in that
+// gap would leave the alias restoring the pre-swap value for the rest of the tick - exactly the
+// failure the literal form exists to prevent. A binding that spans a yield is NOT equivalent,
+// which is why these must stay inside the per-tick body and never move to chunk scope.
+for (const [label, bindAnchor] of [
+  ["globalIntegrityWatchdog", "local sweepRawget, sweepRawset, sweepNext = Trusted.rawget"],
+  ["nativeExecWatchdog", "local tickRawget, tickRawset, tickNext = Trusted.rawget"],
+]) {
+  const bindIndex = client.indexOf(bindAnchor);
+  assert.ok(bindIndex > 0, `${label}: per-tick Trusted alias binding not found`);
+  const bodyTail = client.slice(bindIndex);
+  const bodyEnd = bodyTail.search(/\n {8,12}end\)\n/);
+  assert.ok(bodyEnd > 0, `${label}: could not delimit the per-tick body`);
+  const liveRegion = bodyTail.slice(0, bodyEnd);
+  assert.doesNotMatch(
+    liveRegion,
+    /Citizen\.Wait|coroutine\.yield|Citizen\.Await/,
+    `${label}: the per-tick Trusted alias must not stay live across a yield`,
+  );
+}
+assert.match(client, /(?:Trusted\.rawset|sweepRawset|tickRawset)\(globalEnvironment, name, trusted\)/);
+assert.match(client, /(?:Trusted\.rawget|sweepRawget|tickRawget)\(globalEnvironment, '_G'\) ~= globalEnvironment/);
 assert.match(client, /local trustedVersionGlobal = rawget\(globalEnvironment, 'VERSION'\)/);
-assert.match(client, /Trusted\.rawget\(globalEnvironment, 'VERSION'\) ~= trustedVersionGlobal/);
+assert.match(client, /(?:Trusted\.rawget|sweepRawget|tickRawget)\(globalEnvironment, 'VERSION'\) ~= trustedVersionGlobal/);
 assert.match(client, /reportTamper\('global-environment-slot', 'VERSION'\)/);
 assert.doesNotMatch(client, /Trusted\.rawget\(globalEnvironment, 'json'\) ~= nativeSnapshot\.json/);
 assert.match(client, /DEEP_FREEZE_TABLE_NAMES = \{[^\n]*'io'[^\n]*'package'/);
@@ -3161,8 +3197,8 @@ assert.match(
 assert.match(client, /local publicNativeBacking = \{\}/);
 assert.match(client, /local publicNativeBaseline = \{\}/);
 assert.match(client, /__index = function\(_, key\) return publicNativeBacking\[key\] end/);
-assert.match(client, /Trusted\.rawget\(publicNativeBacking, name\) ~= expected/);
-assert.match(client, /reportTamper\('public-native-backing', Trusted\.tostring\(name\)\)/);
+assert.match(client, /(?:Trusted\.rawget|sweepRawget|tickRawget)\(publicNativeBacking, name\) ~= expected/);
+assert.match(client, /reportTamper\('public-native-backing', (?:Trusted\.tostring|sweepTostring|tickTostring)\(name\)\)/);
 assert.match(client, /deny = LPH_NO_VIRTUALIZE\(function\(\) return nil end\)/);
 assert.match(client, /denyLoader = LPH_NO_VIRTUALIZE\(function\(\) return nil, 'blocked' end\)/);
 assert.match(client, /local blockedInternalApi = Trusted\.PublicSurface\.deny/);
@@ -3171,9 +3207,9 @@ assert.match(client, /'AddEventHandler',\s*'RemoveEventHandler'/);
 const nativeProxyBlock = blockBetween(client, "local nativeProxyMetatable = {", "local trustedNativeProxyMetatableFields");
 assert.doesNotMatch(nativeProxyBlock.replace(/--[^\r\n]*/g, ""), /nativeSnapshot|Trusted|reportTamper/);
 assert.doesNotMatch(client, /__pairs\s*=\s*function\(\)\s*return\s+next,\s*(?:backing|source|nativeSnapshot)/);
-assert.match(client, /for name in Trusted\.next, Native do/);
-assert.match(client, /reportTamper\('native-shadow', Trusted\.tostring\(name\)\)/);
-assert.match(client, /for key in Trusted\.next, trustedDetectionConfigView do/);
+assert.match(client, /for name in (?:Trusted\.next|sweepNext|tickNext), Native do/);
+assert.match(client, /reportTamper\('native-shadow', (?:Trusted\.tostring|sweepTostring|tickTostring)\(name\)\)/);
+assert.match(client, /for key in (?:Trusted\.next|sweepNext|tickNext), trustedDetectionConfigView do/);
 assert.match(client, /detection-config-shadow/);
 assert.match(client, /local trustedDetectionConfigPublicBacking = nil/);
 assert.match(client, /__index = publicBacking/);
@@ -3843,8 +3879,8 @@ assert.match(
 );
 // Frozen by key snapshot, for the same reason as the integrity walks: the mirror half deletes
 // entries from the very table it walks.
-assert.match(protectedHandlerWatchdogBlock, /for eventName in Trusted\.next, auditPending do/);
-assert.match(protectedHandlerWatchdogBlock, /for eventName in Trusted\.next, protectedMirror do/);
+assert.match(protectedHandlerWatchdogBlock, /for eventName in (?:Trusted\.next|tickNext), auditPending do/);
+assert.match(protectedHandlerWatchdogBlock, /for eventName in (?:Trusted\.next|tickNext), protectedMirror do/);
 assert.match(protectedHandlerWatchdogBlock, /for keyIndex = crossCheckFirst, crossCheckLast do/);
 assert.match(protectedHandlerWatchdogBlock, /for keyIndex = mirrorFirst, mirrorLast do/);
 // An unusable ledger root abandons the frozen set too - it was built from a root that is no longer
@@ -3854,8 +3890,8 @@ assert.match(
   /auditExpected = nil\s*\n(?:\s*--[^\n]*\n)*\s*auditPending = nil\s*\n\s*reportTamper\('wails-private-state-leak', 'event-canonical-root'\)/,
 );
 assert.match(protectedHandlerWatchdogBlock, /expectedByEvent\[record\.eventName\]/);
-assert.match(protectedHandlerWatchdogBlock, /Trusted\.rawset\(schedulerHandlers, eventName, expected\.entry\)/);
-assert.match(protectedHandlerWatchdogBlock, /Trusted\.rawset\(expected\.handlers, handlerKey, record\.callback\)/);
+assert.match(protectedHandlerWatchdogBlock, /(?:Trusted\.rawset|tickRawset)\(schedulerHandlers, eventName, expected\.entry\)/);
+assert.match(protectedHandlerWatchdogBlock, /(?:Trusted\.rawset|tickRawset)\(expected\.handlers, handlerKey, record\.callback\)/);
 assert.match(protectedHandlerWatchdogBlock, /event-handler-extra:/);
 assert.match(protectedHandlerWatchdogBlock, /event-mirror-record:/);
 assert.match(protectedHandlerWatchdogBlock, /private-api-metatable/);
@@ -4072,7 +4108,7 @@ for (const name of [
   assert.match(protectedDebugTable, new RegExp(`'${name}'`), `dangerous debug.${name} must remain wrapped`);
 }
 assert.match(nativeExecBlock, /local wrappedCitizenMembers = \{\}/);
-assert.match(nativeExecBlock, /Trusted\.rawget\(globalEnvironment, 'Citizen'\) ~= citizenTable/);
+assert.match(nativeExecBlock, /(?:Trusted\.rawget|tickRawget)\(globalEnvironment, 'Citizen'\) ~= citizenTable/);
 assert.match(nativeExecBlock, /reportTamper\('citizen-member-shadow', name\)/);
 assert.match(nativeExecBlock, /reportTamper\('debug-member-shadow', name\)/);
 assert.doesNotMatch(client, /GetFunctionSource\s*=\s*function/);
@@ -4099,11 +4135,11 @@ assert.match(client, /Trusted\.rawset\(globalEnvironment, 'CreateThread', Truste
 assert.match(client, /Trusted\.rawset\(nativeSnapshot\.Citizen, 'CreateThread', Trusted\.PublicSurface\.deny\)/);
 assert.match(
   client,
-  /local trusted = Trusted\.PublicSurface\.globalOverrides\[name\] or nativeSnapshot\[name\]/,
+  /local trusted = (?:Trusted\.PublicSurface\.globalOverrides|sweepGlobalOverrides)\[name\] or nativeSnapshot\[name\]/,
 );
 assert.match(
   client,
-  /local privateExpected = nativeSnapshot\[name\][\s\S]*protectedDynamicFunctions\[name\] ~= privateExpected[\s\S]*protectedDynamicFunctions\[name\] = privateExpected[\s\S]*local trusted = Trusted\.PublicSurface\.globalOverrides\[name\] or privateExpected/,
+  /local privateExpected = nativeSnapshot\[name\][\s\S]*protectedDynamicFunctions\[name\] ~= privateExpected[\s\S]*protectedDynamicFunctions\[name\] = privateExpected[\s\S]*local trusted = (?:Trusted\.PublicSurface\.globalOverrides|sweepGlobalOverrides)\[name\] or privateExpected/,
   "the mutable private detection table must be repaired from an independent pinned baseline",
 );
 const publicDynamicDenyBlock = blockBetween(
@@ -4250,8 +4286,8 @@ assert.match(
   /local trustedSessionState = \{\s*\n\s*token = nil,\s*\n\s*transportSessionId = nil,\s*\n\s*transportEpoch = nil,/,
 );
 assert.doesNotMatch(client, /trustedWailsTable\.SessionToken\s*=/);
-assert.match(client, /Trusted\.rawget\(trustedWailsTable, 'SessionToken'\) ~= nil/);
-assert.match(client, /Trusted\.rawset\(trustedWailsTable, 'SessionToken', nil\)/);
+assert.match(client, /(?:Trusted\.rawget|sweepRawget|tickRawget)\(trustedWailsTable, 'SessionToken'\) ~= nil/);
+assert.match(client, /(?:Trusted\.rawset|sweepRawset|tickRawset)\(trustedWailsTable, 'SessionToken', nil\)/);
 assert.match(client, /local trustedSecureSend = secureSend/);
 assert.match(client, /local trustedDetectionConfigSnapshot = \{\}/);
 assert.match(client, /updateDetectionConfigBaseline\(detectionConfig\)/);
@@ -14495,6 +14531,14 @@ const handlerSealVector = `
     schedulerEventHandlers = eventHandlers,
     protectedNetEventHandlers = {},
   }
+  -- Per-tick Trusted aliases. The production worker binds these once at the top of its non-yielding
+  -- tick body and the spliced block below reads through them, so the vector has to reproduce that
+  -- part of the sub-tick state exactly like it already reproduces sweepPhase/auditPhase. They are
+  -- bound from the same Trusted slots the production body binds them from - a different binding
+  -- here would make this vector test something the client does not do.
+  local tickRawget, tickRawset, tickNext = Trusted.rawget, Trusted.rawset, Trusted.next
+  local tickType, tickTostring = Trusted.type, Trusted.tostring
+  local tickFloor = Trusted.math.floor
   local trustedDebugReferenceBaseline = {
     getupvalue = debug.getupvalue,
     setupvalue = debug.setupvalue,
@@ -15008,8 +15052,8 @@ assert.match(client, /threadRuntime\.create\(LPH_JIT_MAX\(function\(\)[\s\S]{0,2
 // removes entries as it goes, and resuming a `next` cursor on a removed key is how a sweep starts
 // silently skipping the rest of its own baseline - so the keys are recorded once on phase 0 and
 // indexed by phase after that, because an array index cannot be invalidated by a later deletion.
-assert.match(client, /if phase == 0 then\s*\n\s*publicBaselineKeyCount = 0\s*\n\s*for name in Trusted\.next, publicNativeBaseline do/);
-assert.match(client, /for name in Trusted\.next, publicNativeBacking do/);
+assert.match(client, /if phase == 0 then\s*\n\s*publicBaselineKeyCount = 0\s*\n\s*for name in (?:Trusted\.next|sweepNext|tickNext), publicNativeBaseline do/);
+assert.match(client, /for name in (?:Trusted\.next|sweepNext|tickNext), publicNativeBacking do/);
 assert.match(client, /local baselineFirst, baselineLast = integritySlice\(publicBaselineKeyCount, phase\)/);
 assert.match(client, /local backingFirst, backingLast = integritySlice\(publicBackingKeyCount, phase\)/);
 
@@ -15096,15 +15140,15 @@ assert.match(client, /local backingFirst, backingLast = integritySlice\(publicBa
 // be visited twice and another not at all.
 assert.doesNotMatch(client, /publicBaselineKeys\[[^\]]+\] = name[\s\S]{0,200}?publicBaselineKeyCount = 0/);
 // A name dropped from the baseline between snapshot and processing is absence, not tampering.
-assert.match(client, /local expected = name ~= nil and Trusted\.rawget\(publicNativeBaseline, name\) or nil/);
-assert.match(client, /if expected ~= nil and Trusted\.rawget\(publicNativeBacking, name\) ~= expected then/);
+assert.match(client, /local expected = name ~= nil and (?:Trusted\.rawget|sweepRawget|tickRawget)\(publicNativeBaseline, name\) or nil/);
+assert.match(client, /if expected ~= nil and (?:Trusted\.rawget|sweepRawget|tickRawget)\(publicNativeBacking, name\) ~= expected then/);
 // The sliced loops must be index-addressed, so a list that changes length cannot leave a gap the
 // way a carried `next` cursor would.
 assert.match(client, /local dynamicFirst, dynamicLast = integritySlice\(#PROTECTED_DYNAMIC_FUNCTION_NAMES, phase\)/);
 assert.match(client, /local globalFirst, globalLast = integritySlice\(#protectedGlobalFunctions, phase\)/);
 assert.match(client, /local freezeFirst, freezeLast = integritySlice\(#DEEP_FREEZE_TABLE_NAMES, phase\)/);
 assert.match(client, /local SWEEP_PHASES = 4/);
-assert.match(client, /Trusted\.next\(wrappedNativeWrappers, sweepCursor\)/);
+assert.match(client, /(?:Trusted\.next|sweepNext|tickNext)\(wrappedNativeWrappers, sweepCursor\)/);
 // The gate no longer returns: the sections it used to skip measured 0.028ms, 0.018ms, 0.110ms and
 // 0.021ms against a record audit at 2.937ms, so only the audit was ever worth gating. It is sliced
 // instead, and the cheap sections now run every sub-tick - four times as often, not less. The cache

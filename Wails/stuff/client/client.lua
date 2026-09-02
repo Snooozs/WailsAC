@@ -2032,23 +2032,51 @@ local waitForGameplayDetection, commitGameplayDetection = (LPH_JIT_MAX(function(
     end
     Trusted.rawset(threadRuntime, 'registerGameplayWorkerOwner', registerOwner)
 
+    -- Hoisted out of the per-call body and given an agreement fast path. It used to be rebuilt as a
+    -- fresh closure on every fence crossing and then run three times per crossing (fence, owner,
+    -- pending reader), which is a closure allocation plus ~75 virtualized operations before any
+    -- worker does anything - measured at ~0.8ms per crossing across twelve workers.
+    --
+    -- The fast path is exact, not an approximation: five equal values necessarily elect that value
+    -- with five votes in the tally below. Anything else falls through to the unchanged tally, so a
+    -- genuine disagreement is counted and reported exactly as before.
+    --
+    -- Declared here rather than next to waitFn because makeOwnerValidator below is now its first
+    -- lexical user: the validator used to carry its own private copy of this vote as a per-call
+    -- table plus a 5x5 nested loop, which is the same shape this helper already replaced once.
+    local function gameplayMajorityFive(valueA, valueB, valueC, valueD, valueE)
+        if valueA == valueB and valueA == valueC and valueA == valueD and valueA == valueE then
+            return valueA, 5
+        end
+        local candidate, balance = valueA, 1
+        if valueB == candidate then balance = balance + 1 else balance = balance - 1 end
+        if balance == 0 then candidate, balance = valueB, 1 end
+        if valueC == candidate then balance = balance + 1 else balance = balance - 1 end
+        if balance == 0 then candidate, balance = valueC, 1 end
+        if valueD == candidate then balance = balance + 1 else balance = balance - 1 end
+        if balance == 0 then candidate, balance = valueD, 1 end
+        if valueE == candidate then balance = balance + 1 else balance = balance - 1 end
+        local votes = (valueA == candidate and 1 or 0) + (valueB == candidate and 1 or 0)
+            + (valueC == candidate and 1 or 0) + (valueD == candidate and 1 or 0)
+            + (valueE == candidate and 1 or 0)
+        return candidate, votes
+    end
+
     local function makeOwnerValidator(readerA, readerB, readerC, readerD, readerE)
         -- The boundary captures this validator five times, while the validator itself keeps five
         -- independently repairable reader references. This closes both levels of the former
         -- single-cell authority: the caller cannot replace the validator, nor can it replace the
         -- triplet reader used by an otherwise genuine validator, without losing the majority.
         return function(workerName, runningThread, caller)
-            local readers = { readerA, readerB, readerC, readerD, readerE }
-            local tripletReader, readerVotes = readers[1], 0
-            for candidateIndex = 1, 5 do
-                local votes = 0
-                for comparisonIndex = 1, 5 do
-                    if readers[comparisonIndex] == readers[candidateIndex] then votes = votes + 1 end
-                end
-                if votes > readerVotes then
-                    tripletReader, readerVotes = readers[candidateIndex], votes
-                end
-            end
+            -- Same election as the per-call table plus 5x5 nested loop this replaced, without the
+            -- allocation and without 25 table indices: gameplayMajorityFive returns the value with
+            -- the most votes, and the gate below only ever accepts three or more. A value holding
+            -- three of five votes IS the unique majority, so both forms elect exactly the same
+            -- reader whenever the gate passes and both reject whenever it does not - which also
+            -- means the repair branch and its tamper report fire on exactly the same inputs.
+            local tripletReader, readerVotes = gameplayMajorityFive(
+                readerA, readerB, readerC, readerD, readerE
+            )
             if readerVotes < 3 or Trusted.type(tripletReader) ~= 'function' then return false end
             if readerA ~= tripletReader or readerB ~= tripletReader or readerC ~= tripletReader
                 or readerD ~= tripletReader or readerE ~= tripletReader
@@ -2153,6 +2181,25 @@ local waitForGameplayDetection, commitGameplayDetection = (LPH_JIT_MAX(function(
     -- stale entry simply produces no sample.
     local gameplayCycleClocks = {}
 
+    -- Roster snapshot slots, keyed by worker name and reused across commits. The commit path used
+    -- to build a fresh eleven-entry table plus eleven { pulse, committed } tables on every single
+    -- crossing, and aimBot alone crosses roughly nine times a second.
+    --
+    -- Reuse is safe because a slot is never read unless it was written by the same commit: a worker
+    -- whose progress could not be captured clears rosterComplete, and that path returns an error
+    -- before commitProgress reads anything. These slots also stay private to the capture step - the
+    -- public workerMirrors entries are still built fresh, so nothing that outlives the commit can
+    -- alias a slot a later commit will overwrite.
+    local gameplayRosterSnapshots = {}
+    local function gameplayRosterSlot(name)
+        local slot = gameplayRosterSnapshots[name]
+        if slot == nil then
+            slot = { pulse = 0, committed = 0 }
+            gameplayRosterSnapshots[name] = slot
+        end
+        return slot
+    end
+
     -- Every crossing built three strings from the worker name: the fence's own witness label and,
     -- while the temporary profiler instrumentation is in place, one scope name per half. There are
     -- about a dozen distinct worker names for the life of the client, so they are built once each.
@@ -2171,32 +2218,6 @@ local waitForGameplayDetection, commitGameplayDetection = (LPH_JIT_MAX(function(
             byPrefix[workerName] = label
         end
         return label
-    end
-
-    -- Hoisted out of the per-call body and given an agreement fast path. It used to be rebuilt as a
-    -- fresh closure on every fence crossing and then run three times per crossing (fence, owner,
-    -- pending reader), which is a closure allocation plus ~75 virtualized operations before any
-    -- worker does anything - measured at ~0.8ms per crossing across twelve workers.
-    --
-    -- The fast path is exact, not an approximation: five equal values necessarily elect that value
-    -- with five votes in the loop below. Anything else falls through to the unchanged tally, so a
-    -- genuine disagreement is counted and reported exactly as before.
-    local function gameplayMajorityFive(valueA, valueB, valueC, valueD, valueE)
-        if valueA == valueB and valueA == valueC and valueA == valueD and valueA == valueE then
-            return valueA, 5
-        end
-        local candidate, balance = valueA, 1
-        if valueB == candidate then balance = balance + 1 else balance = balance - 1 end
-        if balance == 0 then candidate, balance = valueB, 1 end
-        if valueC == candidate then balance = balance + 1 else balance = balance - 1 end
-        if balance == 0 then candidate, balance = valueC, 1 end
-        if valueD == candidate then balance = balance + 1 else balance = balance - 1 end
-        if balance == 0 then candidate, balance = valueD, 1 end
-        if valueE == candidate then balance = balance + 1 else balance = balance - 1 end
-        local votes = (valueA == candidate and 1 or 0) + (valueB == candidate and 1 or 0)
-            + (valueC == candidate and 1 or 0) + (valueD == candidate and 1 or 0)
-            + (valueE == candidate and 1 or 0)
-        return candidate, votes
     end
 
     local waitFn = (function(
@@ -2380,24 +2401,9 @@ local waitForGameplayDetection, commitGameplayDetection = (LPH_JIT_MAX(function(
             local callerInfo = Trusted.debug.getinfo(2, 'f')
             local caller = Trusted.type(callerInfo) == 'table' and callerInfo.func or nil
             local runningThread = Trusted.coroutine.running and Trusted.coroutine.running() or nil
-            local function gameplayMajorityFive(valueA, valueB, valueC, valueD, valueE)
-                -- Exact agreement fast path: five equal values elect that value with five votes below.
-                if valueA == valueB and valueA == valueC and valueA == valueD and valueA == valueE then
-                    return valueA, 5
-                end
-                local candidate, balance = valueA, 1
-                if valueB == candidate then balance = balance + 1 else balance = balance - 1 end
-                if balance == 0 then candidate, balance = valueB, 1 end
-                if valueC == candidate then balance = balance + 1 else balance = balance - 1 end
-                if balance == 0 then candidate, balance = valueC, 1 end
-                if valueD == candidate then balance = balance + 1 else balance = balance - 1 end
-                if balance == 0 then candidate, balance = valueD, 1 end
-                if valueE == candidate then balance = balance + 1 else balance = balance - 1 end
-                local votes = (valueA == candidate and 1 or 0) + (valueB == candidate and 1 or 0)
-                    + (valueC == candidate and 1 or 0) + (valueD == candidate and 1 or 0)
-                    + (valueE == candidate and 1 or 0)
-                return candidate, votes
-            end
+            -- Uses the single enclosing gameplayMajorityFive rather than the byte-identical private
+            -- copy this body used to declare on every commit. waitFn already called the shared one;
+            -- only this half still paid a closure per crossing for the same function.
             local ownerValidator, ownerVotes = gameplayMajorityFive(ownerA, ownerB, ownerC, ownerD, ownerE)
             local pendingReader, pendingReaderVotes = gameplayMajorityFive(
                 pendingReaderA, pendingReaderB, pendingReaderC, pendingReaderD, pendingReaderE
@@ -2513,7 +2519,6 @@ local waitForGameplayDetection, commitGameplayDetection = (LPH_JIT_MAX(function(
             -- The public heartbeat table is only a disposable compatibility mirror. Evaluate the
             -- exact fixed roster from three private progress capsules; replacing the live table with
             -- a one-worker subset can no longer shrink the liveness quorum.
-            local snapshots = {}
             local allAdvanced = true
             local rosterComplete = true
             local progressDrift = false
@@ -2526,7 +2531,8 @@ local waitForGameplayDetection, commitGameplayDetection = (LPH_JIT_MAX(function(
                     return
                 end
                 if canonicalIntact ~= true or mirrorIntact ~= true then progressDrift = true end
-                snapshots[name] = { pulse = currentPulse, committed = currentCommitted }
+                local slot = gameplayRosterSlot(name)
+                slot.pulse, slot.committed = currentPulse, currentCommitted
                 if currentPulse <= currentCommitted then allAdvanced = false end
             end
             captureProgress('nativeInvariant')
@@ -2549,7 +2555,7 @@ local waitForGameplayDetection, commitGameplayDetection = (LPH_JIT_MAX(function(
             end
             if allAdvanced then
                 local function commitProgress(name)
-                    local snapshot = snapshots[name]
+                    local snapshot = gameplayRosterSnapshots[name]
                     Trusted.rawset(
                         progressA, name,
                         materializeProgress(name, snapshot.pulse, snapshot.pulse)
@@ -3548,40 +3554,56 @@ threadRuntime.create(LPH_JIT_MAX(function()
         integrityPhase = (integrityPhase + 1) % INTEGRITY_PHASES
         local watchdogContextOk = false
         local integrityOk, integrityError = Trusted.pcall(function()
-        if Trusted.metatableSnapshots.globalMetatable then
+        -- Bound once for this sub-tick from the same Trusted slots the literal calls used to read
+        -- per iteration. The dynamic-name sweep further down already did exactly this for three
+        -- slots and states the reason; the rest of the body simply never got the same treatment,
+        -- and its loops walk the public-native baseline, the protected globals and every
+        -- deep-frozen member, so they were paying several hundred pure lookups per sub-tick.
+        --
+        -- Same safety argument, unchanged: this body never yields, so no Trusted slot can be
+        -- swapped between binding and use - which is the single property the literal form exists
+        -- to guarantee. Binding that spans a yield would NOT be equivalent, which is why these
+        -- stay inside the per-tick body and are not hoisted to chunk scope.
+        local sweepRawget, sweepRawset, sweepNext = Trusted.rawget, Trusted.rawset, Trusted.next
+        local sweepTostring = Trusted.tostring
+        local sweepGlobalOverrides = Trusted.PublicSurface.globalOverrides
+        local sweepMetatableSnapshots = Trusted.metatableSnapshots
+        local sweepGlobalMetatable = sweepMetatableSnapshots.globalMetatable
+        if sweepGlobalMetatable then
+            local sweepGlobalFields = sweepMetatableSnapshots.globalFields
             local globalMtOk, currentGlobalMetatable = Trusted.pcall(Trusted.debug.getmetatable, globalEnvironment)
-            if not globalMtOk or currentGlobalMetatable ~= Trusted.metatableSnapshots.globalMetatable then
-                Trusted.pcall(Trusted.debug.setmetatable, globalEnvironment, Trusted.metatableSnapshots.globalMetatable)
+            if not globalMtOk or currentGlobalMetatable ~= sweepGlobalMetatable then
+                Trusted.pcall(Trusted.debug.setmetatable, globalEnvironment, sweepGlobalMetatable)
                 if reportTamper then reportTamper('global-environment-metatable', 'identity') end
             else
-                for key in Trusted.next, Trusted.metatableSnapshots.globalMetatable do
-                    if Trusted.metatableSnapshots.globalFields[key] == nil then
-                        Trusted.rawset(Trusted.metatableSnapshots.globalMetatable, key, nil)
-                        if reportTamper then reportTamper('global-environment-metatable', Trusted.tostring(key)) end
+                for key in sweepNext, sweepGlobalMetatable do
+                    if sweepGlobalFields[key] == nil then
+                        sweepRawset(sweepGlobalMetatable, key, nil)
+                        if reportTamper then reportTamper('global-environment-metatable', sweepTostring(key)) end
                     end
                 end
-                for key, expected in Trusted.next, Trusted.metatableSnapshots.globalFields do
-                    if Trusted.rawget(Trusted.metatableSnapshots.globalMetatable, key) ~= expected then
-                        Trusted.rawset(Trusted.metatableSnapshots.globalMetatable, key, expected)
-                        if reportTamper then reportTamper('global-environment-metatable', Trusted.tostring(key)) end
+                for key, expected in sweepNext, sweepGlobalFields do
+                    if sweepRawget(sweepGlobalMetatable, key) ~= expected then
+                        sweepRawset(sweepGlobalMetatable, key, expected)
+                        if reportTamper then reportTamper('global-environment-metatable', sweepTostring(key)) end
                     end
                 end
             end
         end
-        if Trusted.rawget(globalEnvironment, '_G') ~= globalEnvironment then
-            Trusted.rawset(globalEnvironment, '_G', globalEnvironment)
+        if sweepRawget(globalEnvironment, '_G') ~= globalEnvironment then
+            sweepRawset(globalEnvironment, '_G', globalEnvironment)
             if reportTamper then reportTamper('global-environment-slot', '_G') end
         end
-        if Trusted.rawget(globalEnvironment, 'VERSION') ~= trustedVersionGlobal then
-            Trusted.rawset(globalEnvironment, 'VERSION', trustedVersionGlobal)
+        if sweepRawget(globalEnvironment, 'VERSION') ~= trustedVersionGlobal then
+            sweepRawset(globalEnvironment, 'VERSION', trustedVersionGlobal)
             if reportTamper then reportTamper('global-environment-slot', 'VERSION') end
         end
-        if Trusted.rawget(globalEnvironment, 'Wails') ~= nil then
-            Trusted.rawset(globalEnvironment, 'Wails', nil)
+        if sweepRawget(globalEnvironment, 'Wails') ~= nil then
+            sweepRawset(globalEnvironment, 'Wails', nil)
             if reportTamper then reportTamper('global-environment-slot', 'Wails') end
         end
-        if Trusted.rawget(trustedWailsTable, 'SessionToken') ~= nil then
-            Trusted.rawset(trustedWailsTable, 'SessionToken', nil)
+        if sweepRawget(trustedWailsTable, 'SessionToken') ~= nil then
+            sweepRawset(trustedWailsTable, 'SessionToken', nil)
             if reportTamper then reportTamper('wails-private-state-leak', 'SessionToken') end
         end
         repairProtectedMetatable(
@@ -3604,12 +3626,12 @@ threadRuntime.create(LPH_JIT_MAX(function()
         -- already happened to anything added after phase 0's walk had passed it.
         if phase == 0 then
             publicBaselineKeyCount = 0
-            for name in Trusted.next, publicNativeBaseline do
+            for name in sweepNext, publicNativeBaseline do
                 publicBaselineKeyCount = publicBaselineKeyCount + 1
                 publicBaselineKeys[publicBaselineKeyCount] = name
             end
             publicBackingKeyCount = 0
-            for name in Trusted.next, publicNativeBacking do
+            for name in sweepNext, publicNativeBacking do
                 publicBackingKeyCount = publicBackingKeyCount + 1
                 publicBackingKeys[publicBackingKeyCount] = name
             end
@@ -3617,22 +3639,22 @@ threadRuntime.create(LPH_JIT_MAX(function()
         local baselineFirst, baselineLast = integritySlice(publicBaselineKeyCount, phase)
         for keyIndex = baselineFirst, baselineLast do
             local name = publicBaselineKeys[keyIndex]
-            local expected = name ~= nil and Trusted.rawget(publicNativeBaseline, name) or nil
+            local expected = name ~= nil and sweepRawget(publicNativeBaseline, name) or nil
             -- A name dropped from the baseline since the snapshot is not a finding, it is simply
             -- gone; the second walk is what removes its backing entry.
-            if expected ~= nil and Trusted.rawget(publicNativeBacking, name) ~= expected then
-                Trusted.rawset(publicNativeBacking, name, expected)
-                if reportTamper then reportTamper('public-native-backing', Trusted.tostring(name)) end
+            if expected ~= nil and sweepRawget(publicNativeBacking, name) ~= expected then
+                sweepRawset(publicNativeBacking, name, expected)
+                if reportTamper then reportTamper('public-native-backing', sweepTostring(name)) end
             end
         end
         local backingFirst, backingLast = integritySlice(publicBackingKeyCount, phase)
         for keyIndex = backingFirst, backingLast do
             local name = publicBackingKeys[keyIndex]
-            if name ~= nil and Trusted.rawget(publicNativeBacking, name) ~= nil
-                and Trusted.rawget(publicNativeBaseline, name) == nil
+            if name ~= nil and sweepRawget(publicNativeBacking, name) ~= nil
+                and sweepRawget(publicNativeBaseline, name) == nil
             then
-                Trusted.rawset(publicNativeBacking, name, nil)
-                if reportTamper then reportTamper('public-native-extra', Trusted.tostring(name)) end
+                sweepRawset(publicNativeBacking, name, nil)
+                if reportTamper then reportTamper('public-native-extra', sweepTostring(name)) end
             end
         end
         -- Restore every framework/stdlib function the encrypted transport depends on. A simple
@@ -3642,20 +3664,14 @@ threadRuntime.create(LPH_JIT_MAX(function()
         local globalFirst, globalLast = integritySlice(#protectedGlobalFunctions, phase)
         for globalIndex = globalFirst, globalLast do
             local name = protectedGlobalFunctions[globalIndex]
-            local trusted = Trusted.PublicSurface.globalOverrides[name] or nativeSnapshot[name]
-            if trusted and Trusted.rawget(globalEnvironment, name) ~= trusted then
-                Trusted.rawset(globalEnvironment, name, trusted)
+            local trusted = sweepGlobalOverrides[name] or nativeSnapshot[name]
+            if trusted and sweepRawget(globalEnvironment, name) ~= trusted then
+                sweepRawset(globalEnvironment, name, trusted)
                 if reportTamper then reportTamper('global-native-slot', name) end
             end
         end
         if Trusted.PROFILER_SCOPES_ANY then Trusted.profilerScopeEnd() end -- DEBUG-PROFILERSCOPE
         if Trusted.PROFILER_SCOPES then Trusted.profilerScopeBegin('integrity:dynamicNames') end -- DEBUG-PROFILERSCOPE
-        -- Bound once for this sub-tick from the same Trusted slots the literal calls elsewhere
-        -- in this body use, and used only inside the two sliced loops below - together they are
-        -- roughly 350 table indices per sub-tick that were pure lookup. Safe because the body
-        -- never yields: nothing can swap a Trusted slot between binding and use, which is the
-        -- property the literal form exists to guarantee in the first place.
-        local sweepRawget, sweepRawset, sweepNext = Trusted.rawget, Trusted.rawset, Trusted.next
         local dynamicFirst, dynamicLast = integritySlice(#PROTECTED_DYNAMIC_FUNCTION_NAMES, phase)
         for dynamicIndex = dynamicFirst, dynamicLast do
             local name = PROTECTED_DYNAMIC_FUNCTION_NAMES[dynamicIndex]
@@ -3668,7 +3684,7 @@ threadRuntime.create(LPH_JIT_MAX(function()
                 protectedDynamicFunctions[name] = privateExpected
                 if reportTamper then reportTamper('dynamic-native-slot', 'private:' .. name) end
             end
-            local trusted = Trusted.PublicSurface.globalOverrides[name] or privateExpected
+            local trusted = sweepGlobalOverrides[name] or privateExpected
             if trusted and sweepRawget(globalEnvironment, name) ~= trusted then
                 sweepRawset(globalEnvironment, name, trusted)
                 if reportTamper then reportTamper('dynamic-native-slot', name) end
@@ -3681,9 +3697,9 @@ threadRuntime.create(LPH_JIT_MAX(function()
         if Trusted.PROFILER_SCOPES then Trusted.profilerScopeBegin('integrity:tableIdentities') end -- DEBUG-PROFILERSCOPE
         -- Small and hash-keyed, so it keeps the original cadence rather than being sliced.
         local tableIdentitySweep = phase == 0 and originalTableIdentities or integrityEmptySet
-        for tableName, original in Trusted.next, tableIdentitySweep do
-            if Trusted.rawget(globalEnvironment, tableName) ~= original then
-                Trusted.rawset(globalEnvironment, tableName, original)
+        for tableName, original in sweepNext, tableIdentitySweep do
+            if sweepRawget(globalEnvironment, tableName) ~= original then
+                sweepRawset(globalEnvironment, tableName, original)
                 if reportTamper then reportTamper('global-library-slot', tableName) end
             end
         end
@@ -3705,23 +3721,23 @@ threadRuntime.create(LPH_JIT_MAX(function()
                 for member, trustedValue in sweepNext, baseline do
                     if sweepRawget(original, member) ~= trustedValue then
                         sweepRawset(original, member, trustedValue)
-                        if reportTamper then reportTamper('global-library-member', tableName .. '.' .. Trusted.tostring(member)) end
+                        if reportTamper then reportTamper('global-library-member', tableName .. '.' .. sweepTostring(member)) end
                     end
                     if sweepRawget(backing, member) ~= trustedValue then
                         sweepRawset(backing, member, trustedValue)
-                        if reportTamper then reportTamper('library-public-backing', tableName .. '.' .. Trusted.tostring(member)) end
+                        if reportTamper then reportTamper('library-public-backing', tableName .. '.' .. sweepTostring(member)) end
                     end
                 end
                 for member in sweepNext, original do
                     if sweepRawget(baseline, member) == nil then
                         sweepRawset(original, member, nil)
-                        if reportTamper then reportTamper('global-library-extra', tableName .. '.' .. Trusted.tostring(member)) end
+                        if reportTamper then reportTamper('global-library-extra', tableName .. '.' .. sweepTostring(member)) end
                     end
                 end
                 for member in sweepNext, backing do
                     if sweepRawget(baseline, member) == nil then
                         sweepRawset(backing, member, nil)
-                        if reportTamper then reportTamper('library-public-extra', tableName .. '.' .. Trusted.tostring(member)) end
+                        if reportTamper then reportTamper('library-public-extra', tableName .. '.' .. sweepTostring(member)) end
                     end
                 end
             end
@@ -3734,7 +3750,7 @@ threadRuntime.create(LPH_JIT_MAX(function()
                 )
                 for member in sweepNext, proxy do
                     sweepRawset(proxy, member, nil)
-                    if reportTamper then reportTamper('library-shadow', tableName .. '.' .. Trusted.tostring(member)) end
+                    if reportTamper then reportTamper('library-shadow', tableName .. '.' .. sweepTostring(member)) end
                 end
             end
         end
@@ -3749,15 +3765,15 @@ threadRuntime.create(LPH_JIT_MAX(function()
                 'string-metatable'
             )
         end
-        if Trusted.rawget(trustedWailsTable, 'Native') ~= Native then
-            Trusted.rawset(trustedWailsTable, 'Native', Native)
+        if sweepRawget(trustedWailsTable, 'Native') ~= Native then
+            sweepRawset(trustedWailsTable, 'Native', Native)
             if reportTamper then reportTamper('wails-native-slot', 'Native') end
         end
         -- The legitimate proxy owns no raw keys at all. A curated purge list is structurally
         -- incomplete (json/debug/Citizen/new artifact names used to survive); remove every shadow.
-        for name in Trusted.next, Native do
-            Trusted.rawset(Native, name, nil)
-            if reportTamper then reportTamper('native-shadow', Trusted.tostring(name)) end
+        for name in sweepNext, Native do
+            sweepRawset(Native, name, nil)
+            if reportTamper then reportTamper('native-shadow', sweepTostring(name)) end
         end
         if Trusted.PROFILER_SCOPES_ANY then Trusted.profilerScopeEnd() end -- DEBUG-PROFILERSCOPE
         local expectedBanPlayer = trustedBanPlayer
@@ -3804,17 +3820,17 @@ threadRuntime.create(LPH_JIT_MAX(function()
             end
         end
         if expectedBanPlayer
-            and Trusted.rawget(trustedWailsTable, 'BanPlayer') ~= expectedBanPlayer
+            and sweepRawget(trustedWailsTable, 'BanPlayer') ~= expectedBanPlayer
         then
-            Trusted.rawset(trustedWailsTable, 'BanPlayer', expectedBanPlayer)
+            sweepRawset(trustedWailsTable, 'BanPlayer', expectedBanPlayer)
             if reportTamper then reportTamper('wails-api-slot', 'BanPlayer') end
         end
-        if trustedTransport and Trusted.rawget(trustedWailsTable, 'Transport') ~= trustedTransport then
-            Trusted.rawset(trustedWailsTable, 'Transport', trustedTransport)
+        if trustedTransport and sweepRawget(trustedWailsTable, 'Transport') ~= trustedTransport then
+            sweepRawset(trustedWailsTable, 'Transport', trustedTransport)
             if reportTamper then reportTamper('wails-api-slot', 'Transport') end
         end
-        if trustedTransport and Trusted.rawget(trustedTransport, 'Send') ~= nil then
-            Trusted.rawset(trustedTransport, 'Send', nil)
+        if trustedTransport and sweepRawget(trustedTransport, 'Send') ~= nil then
+            sweepRawset(trustedTransport, 'Send', nil)
             if reportTamper then reportTamper('transport-shadow', 'Send') end
         end
         if trustedTransport then
@@ -3825,25 +3841,25 @@ threadRuntime.create(LPH_JIT_MAX(function()
                 'transport-proxy-metatable'
             )
         end
-        if trustedIsEnabled and Trusted.rawget(trustedWailsTable, 'IsEnabled') ~= trustedIsEnabled then
-            Trusted.rawset(trustedWailsTable, 'IsEnabled', trustedIsEnabled)
+        if trustedIsEnabled and sweepRawget(trustedWailsTable, 'IsEnabled') ~= trustedIsEnabled then
+            sweepRawset(trustedWailsTable, 'IsEnabled', trustedIsEnabled)
             if reportTamper then reportTamper('wails-api-slot', 'IsEnabled') end
         end
-        if trustedFunctions and Trusted.rawget(trustedWailsTable, 'Functions') ~= trustedFunctions then
-            Trusted.rawset(trustedWailsTable, 'Functions', trustedFunctions)
+        if trustedFunctions and sweepRawget(trustedWailsTable, 'Functions') ~= trustedFunctions then
+            sweepRawset(trustedWailsTable, 'Functions', trustedFunctions)
             if reportTamper then reportTamper('wails-api-slot', 'Functions') end
         end
         if trustedFunctions then
-            for key in Trusted.next, trustedFunctions do
-                Trusted.rawset(trustedFunctions, key, nil)
-                if reportTamper then reportTamper('wails-functions-shadow', Trusted.tostring(key)) end
+            for key in sweepNext, trustedFunctions do
+                sweepRawset(trustedFunctions, key, nil)
+                if reportTamper then reportTamper('wails-functions-shadow', sweepTostring(key)) end
             end
         end
         -- DetectionConfig isn't in protectedWailsSlots (see its declaration above), so this is the
         -- ONLY defense against both a hostile Wails.DetectionConfig = fake AND a rawset bypass -
         -- restoring the last legitimately-issued readonly view, same as Transport just above.
-        if trustedDetectionConfigView and Trusted.rawget(trustedWailsTable, 'DetectionConfig') ~= trustedDetectionConfigView then
-            Trusted.rawset(trustedWailsTable, 'DetectionConfig', trustedDetectionConfigView)
+        if trustedDetectionConfigView and sweepRawget(trustedWailsTable, 'DetectionConfig') ~= trustedDetectionConfigView then
+            sweepRawset(trustedWailsTable, 'DetectionConfig', trustedDetectionConfigView)
             if reportTamper then reportTamper('wails-api-slot', 'DetectionConfig') end
         end
         if trustedDetectionConfigView then
@@ -3853,22 +3869,22 @@ threadRuntime.create(LPH_JIT_MAX(function()
                 trustedDetectionConfigMetatableFields,
                 'detection-config-metatable'
             )
-            for key in Trusted.next, trustedDetectionConfigView do
-                Trusted.rawset(trustedDetectionConfigView, key, nil)
-                if reportTamper then reportTamper('detection-config-shadow', Trusted.tostring(key)) end
+            for key in sweepNext, trustedDetectionConfigView do
+                sweepRawset(trustedDetectionConfigView, key, nil)
+                if reportTamper then reportTamper('detection-config-shadow', sweepTostring(key)) end
             end
         end
         if trustedDetectionConfigPublicBacking and trustedDetectionConfigPublicBaseline then
-            for key, expected in Trusted.next, trustedDetectionConfigPublicBaseline do
-                if Trusted.rawget(trustedDetectionConfigPublicBacking, key) ~= expected then
-                    Trusted.rawset(trustedDetectionConfigPublicBacking, key, expected)
-                    if reportTamper then reportTamper('detection-config-public-backing', Trusted.tostring(key)) end
+            for key, expected in sweepNext, trustedDetectionConfigPublicBaseline do
+                if sweepRawget(trustedDetectionConfigPublicBacking, key) ~= expected then
+                    sweepRawset(trustedDetectionConfigPublicBacking, key, expected)
+                    if reportTamper then reportTamper('detection-config-public-backing', sweepTostring(key)) end
                 end
             end
-            for key in Trusted.next, trustedDetectionConfigPublicBacking do
-                if Trusted.rawget(trustedDetectionConfigPublicBaseline, key) == nil then
-                    Trusted.rawset(trustedDetectionConfigPublicBacking, key, nil)
-                    if reportTamper then reportTamper('detection-config-public-extra', Trusted.tostring(key)) end
+            for key in sweepNext, trustedDetectionConfigPublicBacking do
+                if sweepRawget(trustedDetectionConfigPublicBaseline, key) == nil then
+                    sweepRawset(trustedDetectionConfigPublicBacking, key, nil)
+                    if reportTamper then reportTamper('detection-config-public-extra', sweepTostring(key)) end
                 end
             end
         end
@@ -3882,15 +3898,15 @@ threadRuntime.create(LPH_JIT_MAX(function()
                 reportTamper('wails-metatable', repaired and 'identity' or 'repair-failed')
             end
         else
-            for key in Trusted.next, wailsMetatable do
+            for key in sweepNext, wailsMetatable do
                 if trustedWailsMetatableFields[key] == nil then
-                    Trusted.rawset(wailsMetatable, key, nil)
-                    if reportTamper then reportTamper('wails-metatable-field', Trusted.tostring(key)) end
+                    sweepRawset(wailsMetatable, key, nil)
+                    if reportTamper then reportTamper('wails-metatable-field', sweepTostring(key)) end
                 end
             end
-            for key, expected in Trusted.next, trustedWailsMetatableFields do
-                if Trusted.rawget(wailsMetatable, key) ~= expected then
-                    Trusted.rawset(wailsMetatable, key, expected)
+            for key, expected in sweepNext, trustedWailsMetatableFields do
+                if sweepRawget(wailsMetatable, key) ~= expected then
+                    sweepRawset(wailsMetatable, key, expected)
                     if reportTamper then reportTamper('wails-metatable-field', key) end
                 end
             end
@@ -5148,14 +5164,25 @@ local function initNativeExecValidation()
             local executionContextOk = clearCurrentDebugHook('native-exec-watchdog')
                 and verifySecurityCoroutineContext('native-exec-watchdog')
             local tickOk, tickError = Trusted.pcall(function()
+            -- Bound once for this sub-tick, exactly as the sibling globalIntegrityWatchdog body
+            -- does and for the same reason: the slot sweep walks a quarter of several hundred
+            -- wrappers and the record audit runs about fourteen type checks per record, all of
+            -- which were plain table lookups on every iteration.
+            --
+            -- Same safety argument: this body never yields, so nothing can swap a Trusted slot
+            -- between binding and use. A binding that spanned a yield would not be equivalent,
+            -- which is why these stay per-tick rather than moving to chunk scope.
+            local tickRawget, tickRawset, tickNext = Trusted.rawget, Trusted.rawset, Trusted.next
+            local tickType, tickTostring = Trusted.type, Trusted.tostring
+            local tickFloor = Trusted.math.floor
             if Trusted.PROFILER_SCOPES then Trusted.profilerScopeBegin('nativeExec:slotSweep') end -- DEBUG-PROFILERSCOPE
             local swept = 0
             while swept < sweepBudget do
-                local name, wrapper = Trusted.next(wrappedNativeWrappers, sweepCursor)
+                local name, wrapper = tickNext(wrappedNativeWrappers, sweepCursor)
                 if name == nil then sweepCursor = nil break end
                 sweepCursor = name
-                if Trusted.rawget(globalEnvironment, name) ~= wrapper then
-                    Trusted.rawset(globalEnvironment, name, wrapper)
+                if tickRawget(globalEnvironment, name) ~= wrapper then
+                    tickRawset(globalEnvironment, name, wrapper)
                     if reportTamper then reportTamper('native-exec-shadow', name) end
                 end
                 swept = swept + 1
@@ -5179,9 +5206,9 @@ local function initNativeExecValidation()
             local auditPhase = fullPeriod and (SWEEP_PHASES - 1) or (sweepPhase - 1)
             if Trusted.PROFILER_SCOPES then Trusted.profilerScopeBegin('nativeExec:libraries') end -- DEBUG-PROFILERSCOPE
             local citizenTable = nativeSnapshot.Citizen
-            if Trusted.type(citizenTable) == 'table' then
-                if Trusted.rawget(globalEnvironment, 'Citizen') ~= citizenTable then
-                    Trusted.rawset(globalEnvironment, 'Citizen', citizenTable)
+            if tickType(citizenTable) == 'table' then
+                if tickRawget(globalEnvironment, 'Citizen') ~= citizenTable then
+                    tickRawset(globalEnvironment, 'Citizen', citizenTable)
                     if reportTamper then reportTamper('global-library-slot', 'Citizen') end
                 end
                 if Trusted.metatableSnapshots.citizenMetatable then
@@ -5193,17 +5220,17 @@ local function initNativeExecValidation()
                     )
                 end
                 for name, wrapper in Trusted.pairs(wrappedCitizenMembers) do
-                    if Trusted.rawget(citizenTable, name) ~= wrapper then
-                        Trusted.rawset(citizenTable, name, wrapper)
+                    if tickRawget(citizenTable, name) ~= wrapper then
+                        tickRawset(citizenTable, name, wrapper)
                         if reportTamper then reportTamper('citizen-member-shadow', name) end
                     end
                 end
             end
             local debugTable = originalTableIdentities.debug
-            if Trusted.type(debugTable) == 'table' then
+            if tickType(debugTable) == 'table' then
                 for name, wrapper in Trusted.pairs(wrappedDebugMembers) do
-                    if Trusted.rawget(debugTable, name) ~= wrapper then
-                        Trusted.rawset(debugTable, name, wrapper)
+                    if tickRawget(debugTable, name) ~= wrapper then
+                        tickRawset(debugTable, name, wrapper)
                         if reportTamper then reportTamper('debug-member-shadow', name) end
                     end
                 end
@@ -5227,9 +5254,9 @@ local function initNativeExecValidation()
                     trustedDebugReferenceBaseline.privateRegisterResourceAsEventHandler,
                 RetireProtectedEventHandler = trustedDebugReferenceBaseline.retireProtectedEventHandler,
             }
-            for apiName, expectedApi in Trusted.next, privateApiBaselines do
-                if Trusted.rawget(privateInternalApis, apiName) ~= expectedApi then
-                    Trusted.rawset(privateInternalApis, apiName, expectedApi)
+            for apiName, expectedApi in tickNext, privateApiBaselines do
+                if tickRawget(privateInternalApis, apiName) ~= expectedApi then
+                    tickRawset(privateInternalApis, apiName, expectedApi)
                     reportTamper('wails-private-state-leak', 'private-api:' .. apiName)
                 end
             end
@@ -5241,25 +5268,25 @@ local function initNativeExecValidation()
             -- and remove an init, honeypot, NUI or gameplay handler without a watchdog finding.
             local schedulerHandlers = trustedDebugReferenceBaseline.schedulerEventHandlers
             local protectedMirror = trustedDebugReferenceBaseline.protectedHandlerMirror
-            local ledgerA = Trusted.rawget(privateInternalApis, 'ProtectedHandlerLedger')
-            local ledgerB = Trusted.rawget(trustedDebugReferenceBaseline, 'protectedHandlerLedger')
-            local ledgerC = Trusted.rawget(nativeSnapshot, '__wailsProtectedHandlerLedger')
+            local ledgerA = tickRawget(privateInternalApis, 'ProtectedHandlerLedger')
+            local ledgerB = tickRawget(trustedDebugReferenceBaseline, 'protectedHandlerLedger')
+            local ledgerC = tickRawget(nativeSnapshot, '__wailsProtectedHandlerLedger')
             local trustedLedger = nil
             if ledgerA == ledgerB or ledgerA == ledgerC then
                 trustedLedger = ledgerA
             elseif ledgerB == ledgerC then
                 trustedLedger = ledgerB
             end
-            if Trusted.type(trustedLedger) ~= 'function' then
+            if tickType(trustedLedger) ~= 'function' then
                 reportTamper('wails-private-state-leak', 'event-ledger-authority-majority')
             else
                 if protectedHandlerLedger ~= trustedLedger or ledgerA ~= trustedLedger
                     or ledgerB ~= trustedLedger or ledgerC ~= trustedLedger
                 then
                     protectedHandlerLedger = trustedLedger
-                    Trusted.rawset(privateInternalApis, 'ProtectedHandlerLedger', trustedLedger)
-                    Trusted.rawset(trustedDebugReferenceBaseline, 'protectedHandlerLedger', trustedLedger)
-                    Trusted.rawset(nativeSnapshot, '__wailsProtectedHandlerLedger', trustedLedger)
+                    tickRawset(privateInternalApis, 'ProtectedHandlerLedger', trustedLedger)
+                    tickRawset(trustedDebugReferenceBaseline, 'protectedHandlerLedger', trustedLedger)
+                    tickRawset(nativeSnapshot, '__wailsProtectedHandlerLedger', trustedLedger)
                     reportTamper('wails-private-state-leak', 'event-ledger-authority-reference')
                 end
             end
@@ -5267,17 +5294,17 @@ local function initNativeExecValidation()
             if trustedLedger then
                 protectedCount, protectedLedgerIntact = trustedLedger('count')
             end
-            if Trusted.type(schedulerHandlers) == 'table'
-                and Trusted.type(protectedMirror) == 'table'
-                and Trusted.type(protectedCount) == 'number'
-                and protectedCount == Trusted.math.floor(protectedCount)
+            if tickType(schedulerHandlers) == 'table'
+                and tickType(protectedMirror) == 'table'
+                and tickType(protectedCount) == 'number'
+                and protectedCount == tickFloor(protectedCount)
                 and protectedCount >= 0 and protectedCount <= 512
             then
                 if protectedLedgerIntact ~= true then
                     reportTamper('wails-private-state-leak', 'event-canonical-ledger')
                 end
                 if privateInternalApis.protectedHandlerCount ~= protectedCount then
-                    Trusted.rawset(privateInternalApis, 'protectedHandlerCount', protectedCount)
+                    tickRawset(privateInternalApis, 'protectedHandlerCount', protectedCount)
                     reportTamper('wails-private-state-leak', 'event-canonical-count')
                 end
                 if privateInternalApis.schedulerEventHandlers ~= schedulerHandlers then
@@ -5327,18 +5354,18 @@ local function initNativeExecValidation()
                 local expectedByEvent = auditExpected or auditEmptySet
                 local recordFirst, recordLast = 1, 0
                 if auditPhase <= 1 and auditExpected ~= nil then
-                    recordFirst = Trusted.math.floor(protectedCount * auditPhase / 2) + 1
-                    recordLast = Trusted.math.floor(protectedCount * (auditPhase + 1) / 2)
+                    recordFirst = tickFloor(protectedCount * auditPhase / 2) + 1
+                    recordLast = tickFloor(protectedCount * (auditPhase + 1) / 2)
                 end
                 for recordIndex = recordFirst, recordLast do
                     local record, recordIntegrityIntact = trustedLedger('record', recordIndex)
                     if recordIntegrityIntact ~= true then
                         reportTamper('wails-private-state-leak', 'event-canonical-ledger-record:'
-                            .. Trusted.tostring(recordIndex))
+                            .. tickTostring(recordIndex))
                     end
                     local recordActive, retirementIntegrityIntact
-                    if Trusted.type(record) == 'table'
-                        and Trusted.type(record.registration) == 'table'
+                    if tickType(record) == 'table'
+                        and tickType(record.registration) == 'table'
                     then
                         recordActive, retirementIntegrityIntact = trustedLedger(
                             'active',
@@ -5346,25 +5373,25 @@ local function initNativeExecValidation()
                         )
                         if retirementIntegrityIntact ~= true then
                             reportTamper('wails-private-state-leak', 'event-canonical-retirement:'
-                                .. Trusted.tostring(recordIndex))
+                                .. tickTostring(recordIndex))
                         end
                     end
-                    if Trusted.type(record) ~= 'table'
-                        or Trusted.type(record.eventName) ~= 'string'
-                        or Trusted.type(record.key) ~= 'number'
-                        or record.key ~= Trusted.math.floor(record.key)
+                    if tickType(record) ~= 'table'
+                        or tickType(record.eventName) ~= 'string'
+                        or tickType(record.key) ~= 'number'
+                        or record.key ~= tickFloor(record.key)
                         or record.key < 0
-                        or Trusted.type(record.entry) ~= 'table'
-                        or Trusted.type(record.handlers) ~= 'table'
-                        or Trusted.type(record.callback) ~= 'function'
-                        or Trusted.type(record.innerCallback) ~= 'function'
-                        or Trusted.type(record.registration) ~= 'table'
-                        or Trusted.type(record.networked) ~= 'boolean'
-                        or Trusted.type(record.hadSafeForNet) ~= 'boolean'
-                        or Trusted.type(record.callbackCells) ~= 'table'
+                        or tickType(record.entry) ~= 'table'
+                        or tickType(record.handlers) ~= 'table'
+                        or tickType(record.callback) ~= 'function'
+                        or tickType(record.innerCallback) ~= 'function'
+                        or tickType(record.registration) ~= 'table'
+                        or tickType(record.networked) ~= 'boolean'
+                        or tickType(record.hadSafeForNet) ~= 'boolean'
+                        or tickType(record.callbackCells) ~= 'table'
                     then
                         reportTamper('wails-private-state-leak', 'event-canonical-record:'
-                            .. Trusted.tostring(recordIndex))
+                            .. tickTostring(recordIndex))
                     elseif recordActive == true then
                         -- Verify the three callback cells by the POSITIONS bound at registration
                         -- time, never by upvalue name. Luraph strips upvalue names even from an
@@ -5432,12 +5459,12 @@ local function initNativeExecValidation()
                     auditPending = auditExpected
                     auditPendingCount = auditCount
                     auditRecordKeyCount = 0
-                    for eventName in Trusted.next, auditPending do
+                    for eventName in tickNext, auditPending do
                         auditRecordKeyCount = auditRecordKeyCount + 1
                         auditRecordKeys[auditRecordKeyCount] = eventName
                     end
                     auditMirrorKeyCount = 0
-                    for eventName in Trusted.next, protectedMirror do
+                    for eventName in tickNext, protectedMirror do
                         auditMirrorKeyCount = auditMirrorKeyCount + 1
                         auditMirrorKeys[auditMirrorKeyCount] = eventName
                     end
@@ -5460,65 +5487,65 @@ local function initNativeExecValidation()
                 local mirrorFirst, mirrorLast = 1, 0
                 if crossCheckUsable then
                     local half = auditPhase - 2
-                    crossCheckFirst = Trusted.math.floor(auditRecordKeyCount * half / 2) + 1
-                    crossCheckLast = Trusted.math.floor(auditRecordKeyCount * (half + 1) / 2)
-                    mirrorFirst = Trusted.math.floor(auditMirrorKeyCount * half / 2) + 1
-                    mirrorLast = Trusted.math.floor(auditMirrorKeyCount * (half + 1) / 2)
+                    crossCheckFirst = tickFloor(auditRecordKeyCount * half / 2) + 1
+                    crossCheckLast = tickFloor(auditRecordKeyCount * (half + 1) / 2)
+                    mirrorFirst = tickFloor(auditMirrorKeyCount * half / 2) + 1
+                    mirrorLast = tickFloor(auditMirrorKeyCount * (half + 1) / 2)
                 end
                 if auditPhase == 3 then auditPending = nil end
                 if Trusted.PROFILER_SCOPES then Trusted.profilerScopeBegin('nativeExec:crossCheck') end -- DEBUG-PROFILERSCOPE
                 for keyIndex = crossCheckFirst, crossCheckLast do
                     local eventName = auditRecordKeys[keyIndex]
-                    local expected = eventName ~= nil and Trusted.rawget(expectedByEvent, eventName) or nil
+                    local expected = eventName ~= nil and tickRawget(expectedByEvent, eventName) or nil
                     if expected ~= nil then
-                    local entry = Trusted.rawget(schedulerHandlers, eventName)
+                    local entry = tickRawget(schedulerHandlers, eventName)
                     if entry ~= expected.entry then
-                        Trusted.rawset(schedulerHandlers, eventName, expected.entry)
+                        tickRawset(schedulerHandlers, eventName, expected.entry)
                         entry = expected.entry
                         reportTamper('wails-private-state-leak', 'event-entry:' .. eventName)
                     end
-                    if Trusted.rawget(entry, 'handlers') ~= expected.handlers then
-                        Trusted.rawset(entry, 'handlers', expected.handlers)
+                    if tickRawget(entry, 'handlers') ~= expected.handlers then
+                        tickRawset(entry, 'handlers', expected.handlers)
                         reportTamper('wails-private-state-leak', 'event-handlers:' .. eventName)
                     end
-                    local currentSafeForNet = Trusted.rawget(entry, 'safeForNet')
+                    local currentSafeForNet = tickRawget(entry, 'safeForNet')
                     if currentSafeForNet ~= expected.safeForNet
                         or (currentSafeForNet ~= nil) ~= expected.hadSafeForNet
                     then
-                        Trusted.rawset(entry, 'safeForNet', expected.hadSafeForNet
+                        tickRawset(entry, 'safeForNet', expected.hadSafeForNet
                             and expected.safeForNet or nil)
                         reportTamper('wails-private-state-leak', 'event-safe:' .. eventName)
                     end
-                    for handlerKey, handler in Trusted.next, expected.handlers do
+                    for handlerKey, handler in tickNext, expected.handlers do
                         local expectedRecord = expected.records[handlerKey]
                         if not expectedRecord or handler ~= expectedRecord.callback then
-                            Trusted.rawset(expected.handlers, handlerKey, nil)
+                            tickRawset(expected.handlers, handlerKey, nil)
                             reportTamper('wails-private-state-leak', 'event-handler-extra:' .. eventName)
                         end
                     end
-                    for handlerKey, record in Trusted.next, expected.records do
-                        if Trusted.rawget(expected.handlers, handlerKey) ~= record.callback then
-                            Trusted.rawset(expected.handlers, handlerKey, record.callback)
+                    for handlerKey, record in tickNext, expected.records do
+                        if tickRawget(expected.handlers, handlerKey) ~= record.callback then
+                            tickRawset(expected.handlers, handlerKey, record.callback)
                             reportTamper('wails-private-state-leak', 'event-handler:' .. eventName)
                         end
                     end
 
-                    local mirrorRecords = Trusted.rawget(protectedMirror, eventName)
-                    if Trusted.type(mirrorRecords) ~= 'table' then
+                    local mirrorRecords = tickRawget(protectedMirror, eventName)
+                    if tickType(mirrorRecords) ~= 'table' then
                         mirrorRecords = {}
-                        Trusted.rawset(protectedMirror, eventName, mirrorRecords)
+                        tickRawset(protectedMirror, eventName, mirrorRecords)
                         reportTamper('wails-private-state-leak', 'event-mirror:' .. eventName)
                     end
-                    for handlerKey, record in Trusted.next, mirrorRecords do
+                    for handlerKey, record in tickNext, mirrorRecords do
                         local expectedRecord = expected.records[handlerKey]
                         if not expectedRecord or record ~= expectedRecord.callback then
-                            Trusted.rawset(mirrorRecords, handlerKey, nil)
+                            tickRawset(mirrorRecords, handlerKey, nil)
                             reportTamper('wails-private-state-leak', 'event-mirror-extra:' .. eventName)
                         end
                     end
-                    for handlerKey, record in Trusted.next, expected.records do
-                        if Trusted.rawget(mirrorRecords, handlerKey) ~= record.callback then
-                            Trusted.rawset(mirrorRecords, handlerKey, record.callback)
+                    for handlerKey, record in tickNext, expected.records do
+                        if tickRawget(mirrorRecords, handlerKey) ~= record.callback then
+                            tickRawset(mirrorRecords, handlerKey, record.callback)
                             reportTamper('wails-private-state-leak', 'event-mirror-record:' .. eventName)
                         end
                     end
@@ -5526,12 +5553,12 @@ local function initNativeExecValidation()
                 end
                 for keyIndex = mirrorFirst, mirrorLast do
                     local eventName = auditMirrorKeys[keyIndex]
-                    if eventName ~= nil and Trusted.rawget(protectedMirror, eventName) ~= nil
-                        and Trusted.rawget(expectedByEvent, eventName) == nil
+                    if eventName ~= nil and tickRawget(protectedMirror, eventName) ~= nil
+                        and tickRawget(expectedByEvent, eventName) == nil
                     then
-                        Trusted.rawset(protectedMirror, eventName, nil)
+                        tickRawset(protectedMirror, eventName, nil)
                         reportTamper('wails-private-state-leak', 'event-mirror-retired:'
-                            .. Trusted.tostring(eventName))
+                            .. tickTostring(eventName))
                     end
                 end
                 if Trusted.PROFILER_SCOPES_ANY then Trusted.profilerScopeEnd() end -- DEBUG-PROFILERSCOPE (crossCheck)
