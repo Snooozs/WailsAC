@@ -58,7 +58,7 @@ export function StreamPlayerStats({
             type="button"
             variant="ghost"
             size="icon-sm"
-            className="rounded-none border border-white/10 bg-black/55 font-mono text-xs text-foreground shadow-sm backdrop-blur-sm hover:bg-white/10"
+            className="rounded-none border border-white/10 bg-black/35 font-mono text-xs text-foreground shadow-sm backdrop-blur-md hover:bg-white/10"
             aria-label={`View stats for ${player.name}`}
             title={`View stats for ${player.name}`}
           />
@@ -70,7 +70,7 @@ export function StreamPlayerStats({
         side="bottom"
         align="end"
         sideOffset={6}
-        className="w-[30rem] max-w-[calc(100vw_-_2rem)] rounded-none border-border bg-background/95 p-3 backdrop-blur-sm"
+        className="w-[30rem] max-w-[calc(100vw_-_2rem)] rounded-none border-border bg-background/80 p-3 backdrop-blur-md"
       >
         <PopoverHeader>
           <PopoverTitle className="truncate">{player.name}</PopoverTitle>

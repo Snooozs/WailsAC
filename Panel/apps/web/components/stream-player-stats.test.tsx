@@ -42,10 +42,15 @@ describe("StreamPlayerStats", () => {
     render(<StreamPlayerStats licenseId="license-1" player={player} />);
 
     const trigger = screen.getByRole("button", { name: "View stats for Test Player" });
-    expect(trigger).toHaveClass("rounded-none", "border", "bg-black/55");
+    expect(trigger).toHaveClass("rounded-none", "border", "bg-black/35", "backdrop-blur-md");
     fireEvent.click(trigger);
 
-    expect(screen.getByText("Player stats")).toBeInTheDocument();
+    const description = screen.getByText("Player stats");
+    expect(description).toBeInTheDocument();
+    expect(description.closest('[data-slot="popover-content"]')).toHaveClass(
+      "bg-background/80",
+      "backdrop-blur-md"
+    );
     expect(screen.getByText("Global Wails bans")).toBeInTheDocument();
     expect(screen.getByText("2", { selector: "p" })).toHaveClass("border", "tabular-nums");
     expect(screen.getByText("2h 5m")).toHaveClass("border", "tabular-nums");
