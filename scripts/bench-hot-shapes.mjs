@@ -162,6 +162,185 @@ local function crossingPerCall(n)
   end
 end
 ----------------------------------------------------------------
+-- 4. The owner validator's five-way vote: a per-call table plus a 5x5 nested
+--    loop against the allocation-free restatement. Two of these run per fence
+--    crossing, and aimBot alone crosses about nine times a second.
+----------------------------------------------------------------
+local voteA = function() end
+local voteB, voteC, voteD, voteE = voteA, voteA, voteA, voteA
+
+local function voteTableLoop(n)
+  local acc = 0
+  for _ = 1, n do
+    local readers = { voteA, voteB, voteC, voteD, voteE }
+    local tripletReader, readerVotes = readers[1], 0
+    for candidateIndex = 1, 5 do
+      local votes = 0
+      for comparisonIndex = 1, 5 do
+        if readers[comparisonIndex] == readers[candidateIndex] then votes = votes + 1 end
+      end
+      if votes > readerVotes then
+        tripletReader, readerVotes = readers[candidateIndex], votes
+      end
+    end
+    if readerVotes >= 3 then acc = acc + 1 end
+  end
+  return acc
+end
+
+local function ownerMajorityFive(valueA, valueB, valueC, valueD, valueE)
+  if valueA == valueB and valueA == valueC and valueA == valueD and valueA == valueE then
+    return valueA, 5
+  end
+  local votesA = (valueA == valueA and 1 or 0) + (valueB == valueA and 1 or 0)
+    + (valueC == valueA and 1 or 0) + (valueD == valueA and 1 or 0) + (valueE == valueA and 1 or 0)
+  local votesB = (valueA == valueB and 1 or 0) + (valueB == valueB and 1 or 0)
+    + (valueC == valueB and 1 or 0) + (valueD == valueB and 1 or 0) + (valueE == valueB and 1 or 0)
+  local votesC = (valueA == valueC and 1 or 0) + (valueB == valueC and 1 or 0)
+    + (valueC == valueC and 1 or 0) + (valueD == valueC and 1 or 0) + (valueE == valueC and 1 or 0)
+  local votesD = (valueA == valueD and 1 or 0) + (valueB == valueD and 1 or 0)
+    + (valueC == valueD and 1 or 0) + (valueD == valueD and 1 or 0) + (valueE == valueD and 1 or 0)
+  local votesE = (valueA == valueE and 1 or 0) + (valueB == valueE and 1 or 0)
+    + (valueC == valueE and 1 or 0) + (valueD == valueE and 1 or 0) + (valueE == valueE and 1 or 0)
+  local value, votes = valueA, votesA
+  if votesB > votes then value, votes = valueB, votesB end
+  if votesC > votes then value, votes = valueC, votesC end
+  if votesD > votes then value, votes = valueD, votesD end
+  if votesE > votes then value, votes = valueE, votesE end
+  return value, votes
+end
+
+local function voteAllocationFree(n)
+  local acc = 0
+  for _ = 1, n do
+    local _, readerVotes = ownerMajorityFive(voteA, voteB, voteC, voteD, voteE)
+    if readerVotes >= 3 then acc = acc + 1 end
+  end
+  return acc
+end
+
+----------------------------------------------------------------
+-- 5. The commit path's roster capture: a fresh snapshot table per worker per
+--    commit against reusing one slot per worker name.
+----------------------------------------------------------------
+local rosterNames = {
+  'nativeInvariant', 'vanity', 'legacyLocalGuard', 'executorSampler', 'legacyMain',
+  'aimBot', 'luaMenu', 'noClipV1V15', 'noClipLegacy', 'antiPlayerCrasher', 'resourceLiveness',
+}
+local function rosterFresh(n)
+  for _ = 1, n do
+    local snapshots = {}
+    for i = 1, #rosterNames do
+      snapshots[rosterNames[i]] = { pulse = i, committed = i }
+    end
+  end
+end
+local rosterPool = {}
+for i = 1, #rosterNames do rosterPool[rosterNames[i]] = { pulse = 0, committed = 0 } end
+local function rosterPooled(n)
+  for _ = 1, n do
+    for i = 1, #rosterNames do
+      local slot = rosterPool[rosterNames[i]]
+      slot.pulse, slot.committed = i, i
+    end
+  end
+end
+
+----------------------------------------------------------------
+-- 6. bytesToHex: the per-byte string.format loop against one gsub through a
+--    256-entry pair table. The encoding half of the hexToBytes rewrite.
+----------------------------------------------------------------
+local hexInput = string.rep('\91', 16)
+local function hexPerByte(n)
+  for _ = 1, n do
+    local parts = {}
+    for i = 1, #hexInput do
+      parts[i] = string.format('%02x', string.byte(hexInput, i))
+    end
+    local _ = table.concat(parts)
+  end
+end
+local byteToHexPair = {}
+for byteValue = 0, 255 do
+  byteToHexPair[string.char(byteValue)] = string.format('%02x', byteValue)
+end
+local function hexGsub(n)
+  for _ = 1, n do
+    local encoded, replaced = string.gsub(hexInput, '.', byteToHexPair)
+    if replaced ~= #hexInput then error('short pass') end
+    local _ = encoded
+  end
+end
+
+----------------------------------------------------------------
+-- 7. polyBytesToLimbs: the push closure declared and called once per byte
+--    against the inlined packing. One unit is one padded 16-byte block, the
+--    Poly1305 inner loop.
+----------------------------------------------------------------
+local POLY_LIMB_BITS, POLY_NUM_LIMBS = 13, 10
+local POLY_LIMB_SIZE = 2 ^ POLY_LIMB_BITS
+local polyInput = string.rep('\170', 16)
+
+local function limbsClosure(data, addPadBit)
+  local limbs = {}
+  for i = 1, POLY_NUM_LIMBS do limbs[i] = 0 end
+  local bitBuffer, bitCount, limbIndex = 0, 0, 1
+  local function push(value, nbits)
+    bitBuffer = bitBuffer + value * (2 ^ bitCount)
+    bitCount = bitCount + nbits
+    while bitCount >= POLY_LIMB_BITS and limbIndex <= POLY_NUM_LIMBS do
+      limbs[limbIndex] = bitBuffer % POLY_LIMB_SIZE
+      bitBuffer = math.floor(bitBuffer / POLY_LIMB_SIZE)
+      bitCount = bitCount - POLY_LIMB_BITS
+      limbIndex = limbIndex + 1
+    end
+  end
+  for i = 1, #data do push(string.byte(data, i), 8) end
+  if addPadBit then push(1, 1) end
+  if bitCount > 0 and limbIndex <= POLY_NUM_LIMBS then
+    limbs[limbIndex] = bitBuffer % POLY_LIMB_SIZE
+  end
+  return limbs
+end
+
+local reusableLimbs = {}
+local function limbsInline(limbs, data, first, last, addPadBit)
+  local floor, byte = math.floor, string.byte
+  local limbSize, limbBits, numLimbs = POLY_LIMB_SIZE, POLY_LIMB_BITS, POLY_NUM_LIMBS
+  for i = 1, numLimbs do limbs[i] = 0 end
+  local bitBuffer, bitCount, limbIndex = 0, 0, 1
+  for i = first, last do
+    bitBuffer = bitBuffer + byte(data, i) * (2 ^ bitCount)
+    bitCount = bitCount + 8
+    while bitCount >= limbBits and limbIndex <= numLimbs do
+      limbs[limbIndex] = bitBuffer % limbSize
+      bitBuffer = floor(bitBuffer / limbSize)
+      bitCount = bitCount - limbBits
+      limbIndex = limbIndex + 1
+    end
+  end
+  if addPadBit then
+    bitBuffer = bitBuffer + (2 ^ bitCount)
+    bitCount = bitCount + 1
+    while bitCount >= limbBits and limbIndex <= numLimbs do
+      limbs[limbIndex] = bitBuffer % limbSize
+      bitBuffer = floor(bitBuffer / limbSize)
+      bitCount = bitCount - limbBits
+      limbIndex = limbIndex + 1
+    end
+  end
+  if bitCount > 0 and limbIndex <= numLimbs then
+    limbs[limbIndex] = bitBuffer % limbSize
+  end
+  return limbs
+end
+
+local function limbsClosureBench(n) for _ = 1, n do limbsClosure(polyInput, true) end end
+local function limbsInlineBench(n)
+  for _ = 1, n do limbsInline(reusableLimbs, polyInput, 1, 16, true) end
+end
+
+----------------------------------------------------------------
 local results = {}
 local function report(label, slow, fast, iterations)
   local a = bench(slow, iterations)
@@ -173,6 +352,10 @@ end
 report('native() per iteration -> hoisted (200k)', perIteration, hoisted, 200000)
 report('authority per key -> one batch (115 keys x2k)', perKeyClear, batchClear, 2000)
 report('capsule per call -> shared (3x per crossing, 200k)', crossingPerCall, crossingShared, 200000)
+report('owner vote: table+5x5 -> allocation free (200k)', voteTableLoop, voteAllocationFree, 200000)
+report('roster capture: fresh -> pooled (11 x 100k)', rosterFresh, rosterPooled, 100000)
+report('bytesToHex 16B: per-byte loop -> gsub (200k)', hexPerByte, hexGsub, 200000)
+report('polyBytesToLimbs: push closure -> inline (200k blk)', limbsClosureBench, limbsInlineBench, 200000)
 return table.concat(results, '\n')
 `;
 

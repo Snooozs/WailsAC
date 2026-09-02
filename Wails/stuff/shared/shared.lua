@@ -1335,7 +1335,16 @@ local function observe(action, nativeName, target, detail)
         then
             return
         end
-        lastObservation[observationKey] = { at = now, detail = detailKey }
+        -- Overwrite the existing entry rather than replacing it. lastObservation grows with
+        -- natives x player slots and every accepted observation used to allocate a fresh
+        -- two-field table for a key that almost always already had one. The entry is private to
+        -- this throttle and is only ever read through the comparison above, so rewriting the two
+        -- fields is indistinguishable from swapping the table.
+        if originalType(previous) == 'table' then
+            previous.at, previous.detail = now, detailKey
+        else
+            lastObservation[observationKey] = { at = now, detail = detailKey }
+        end
     end
     if isServer then
         if action == 'entity' then

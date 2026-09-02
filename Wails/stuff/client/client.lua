@@ -2040,10 +2040,6 @@ local waitForGameplayDetection, commitGameplayDetection = (LPH_JIT_MAX(function(
     -- The fast path is exact, not an approximation: five equal values necessarily elect that value
     -- with five votes in the tally below. Anything else falls through to the unchanged tally, so a
     -- genuine disagreement is counted and reported exactly as before.
-    --
-    -- Declared here rather than next to waitFn because makeOwnerValidator below is now its first
-    -- lexical user: the validator used to carry its own private copy of this vote as a per-call
-    -- table plus a 5x5 nested loop, which is the same shape this helper already replaced once.
     local function gameplayMajorityFive(valueA, valueB, valueC, valueD, valueE)
         if valueA == valueB and valueA == valueC and valueA == valueD and valueA == valueE then
             return valueA, 5
@@ -2062,19 +2058,59 @@ local waitForGameplayDetection, commitGameplayDetection = (LPH_JIT_MAX(function(
         return candidate, votes
     end
 
+    -- The owner validator's own vote, kept separate from gameplayMajorityFive above on purpose.
+    --
+    -- This is an exact, allocation-free restatement of the per-call table plus 5x5 nested loop the
+    -- validator used to run: tally each of the five candidates by scanning all five, keep the
+    -- highest tally, first index wins a tie. Same 25 comparisons, none of the 50 table indices and
+    -- none of the per-call table.
+    --
+    -- It is NOT gameplayMajorityFive, and that is deliberate. The two do not agree: that one's
+    -- balance/candidate walk assigns the CURRENT element when the balance hits zero where
+    -- Boyer-Moore assigns the NEXT one, so it misses a genuine 3-of-5 majority in the arrangements
+    -- GGXXG, GXGXG and GXXGG (it elects the 2-vote value, its exact recount then returns 2, and
+    -- the >=3 gate fails). That is fail-closed - the recount means it can never hand back a
+    -- minority value as if it had a majority, so a 3-of-5 tampered set reports tamper and errors
+    -- the fence instead of repairing and continuing - but it is not what the validator did before,
+    -- and making the two agree would change what happens under tampering rather than how fast it
+    -- happens. Left alone here; see the note handed to the owner.
+    local function ownerMajorityFive(valueA, valueB, valueC, valueD, valueE)
+        if valueA == valueB and valueA == valueC and valueA == valueD and valueA == valueE then
+            return valueA, 5
+        end
+        local votesA = (valueA == valueA and 1 or 0) + (valueB == valueA and 1 or 0)
+            + (valueC == valueA and 1 or 0) + (valueD == valueA and 1 or 0)
+            + (valueE == valueA and 1 or 0)
+        local votesB = (valueA == valueB and 1 or 0) + (valueB == valueB and 1 or 0)
+            + (valueC == valueB and 1 or 0) + (valueD == valueB and 1 or 0)
+            + (valueE == valueB and 1 or 0)
+        local votesC = (valueA == valueC and 1 or 0) + (valueB == valueC and 1 or 0)
+            + (valueC == valueC and 1 or 0) + (valueD == valueC and 1 or 0)
+            + (valueE == valueC and 1 or 0)
+        local votesD = (valueA == valueD and 1 or 0) + (valueB == valueD and 1 or 0)
+            + (valueC == valueD and 1 or 0) + (valueD == valueD and 1 or 0)
+            + (valueE == valueD and 1 or 0)
+        local votesE = (valueA == valueE and 1 or 0) + (valueB == valueE and 1 or 0)
+            + (valueC == valueE and 1 or 0) + (valueD == valueE and 1 or 0)
+            + (valueE == valueE and 1 or 0)
+        local value, votes = valueA, votesA
+        if votesB > votes then value, votes = valueB, votesB end
+        if votesC > votes then value, votes = valueC, votesC end
+        if votesD > votes then value, votes = valueD, votesD end
+        if votesE > votes then value, votes = valueE, votesE end
+        return value, votes
+    end
+
     local function makeOwnerValidator(readerA, readerB, readerC, readerD, readerE)
         -- The boundary captures this validator five times, while the validator itself keeps five
         -- independently repairable reader references. This closes both levels of the former
         -- single-cell authority: the caller cannot replace the validator, nor can it replace the
         -- triplet reader used by an otherwise genuine validator, without losing the majority.
         return function(workerName, runningThread, caller)
-            -- Same election as the per-call table plus 5x5 nested loop this replaced, without the
-            -- allocation and without 25 table indices: gameplayMajorityFive returns the value with
-            -- the most votes, and the gate below only ever accepts three or more. A value holding
-            -- three of five votes IS the unique majority, so both forms elect exactly the same
-            -- reader whenever the gate passes and both reject whenever it does not - which also
-            -- means the repair branch and its tamper report fire on exactly the same inputs.
-            local tripletReader, readerVotes = gameplayMajorityFive(
+            -- Exhaustively verified against the loop it replaces over all 3125 five-slot patterns
+            -- (scripts/test-wails-security.mjs): same gate outcome, same elected reader whenever
+            -- the gate passes, same repair/tamper-report branch.
+            local tripletReader, readerVotes = ownerMajorityFive(
                 readerA, readerB, readerC, readerD, readerE
             )
             if readerVotes < 3 or Trusted.type(tripletReader) ~= 'function' then return false end

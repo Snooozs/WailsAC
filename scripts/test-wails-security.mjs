@@ -9930,6 +9930,104 @@ assert.equal(
   `aimBot adaptive cadence regression failed: ${aimCadenceError}`,
 );
 console.log("aimBot adaptive cadence (real Lua VM): PASS");
+
+// The gameplay fence's owner validator used to run its own five-way vote as a per-call table plus a
+// 5x5 nested loop; it now calls the shared gameplayMajorityFive. That is only safe if the two elect
+// the same reader wherever the >=3 gate passes and both reject wherever it does not.
+//
+// Exhaustive rather than sampled: every way five slots can agree or disagree over a small alphabet
+// is 5^5 = 3125 patterns, which is small enough to just enumerate. nil is in the alphabet on
+// purpose - an emptied slot is the realistic tamper shape, and the old form read it back out of a
+// table constructor where a trailing nil changes the table's length but not the indexed reads.
+const ownerMajorityBlock = blockBetween(
+  client,
+  "local function ownerMajorityFive(valueA, valueB, valueC, valueD, valueE)",
+  "local function makeOwnerValidator(",
+);
+const voteVm = lauxlib.luaL_newstate();
+lualib.luaL_openlibs(voteVm);
+const voteVector = `
+  ${ownerMajorityBlock}
+
+  -- The replaced implementation, verbatim from the pre-change makeOwnerValidator.
+  local function legacyVote(readerA, readerB, readerC, readerD, readerE)
+    local readers = { readerA, readerB, readerC, readerD, readerE }
+    local tripletReader, readerVotes = readers[1], 0
+    for candidateIndex = 1, 5 do
+      local votes = 0
+      for comparisonIndex = 1, 5 do
+        if readers[comparisonIndex] == readers[candidateIndex] then votes = votes + 1 end
+      end
+      if votes > readerVotes then
+        tripletReader, readerVotes = readers[candidateIndex], votes
+      end
+    end
+    return tripletReader, readerVotes
+  end
+
+  local alphabet = { function() end, function() end, function() end, 'not-a-function', nil }
+  local checked, accepted, rejected = 0, 0, 0
+  for a = 1, 5 do for b = 1, 5 do for c = 1, 5 do for d = 1, 5 do for e = 1, 5 do
+    local va, vb, vc, vd, ve =
+      alphabet[a], alphabet[b], alphabet[c], alphabet[d], alphabet[e]
+    local legacyValue, legacyVotes = legacyVote(va, vb, vc, vd, ve)
+    local sharedValue, sharedVotes = ownerMajorityFive(va, vb, vc, vd, ve)
+
+    -- The gate the validator actually applies, on both results.
+    local legacyOk = legacyVotes >= 3 and type(legacyValue) == 'function'
+    local sharedOk = sharedVotes >= 3 and type(sharedValue) == 'function'
+    if legacyOk ~= sharedOk then
+      error('gate disagreed at ' .. a .. b .. c .. d .. e)
+    end
+    -- Where the gate passes, the elected reader must be the same object, or the validator would
+    -- read the triplet through a different function than before.
+    if legacyOk and legacyValue ~= sharedValue then
+      error('elected a different reader at ' .. a .. b .. c .. d .. e)
+    end
+    -- And the repair branch must fire on the same patterns: it is driven by whether all five
+    -- already equal the elected value.
+    if legacyOk then
+      local legacyRepairs = not (va == legacyValue and vb == legacyValue and vc == legacyValue
+        and vd == legacyValue and ve == legacyValue)
+      local sharedRepairs = not (va == sharedValue and vb == sharedValue and vc == sharedValue
+        and vd == sharedValue and ve == sharedValue)
+      if legacyRepairs ~= sharedRepairs then
+        error('repair/tamper-report branch disagreed at ' .. a .. b .. c .. d .. e)
+      end
+      accepted = accepted + 1
+    else
+      rejected = rejected + 1
+    end
+    checked = checked + 1
+  end end end end end
+
+  -- Guard against a vacuous pass: the enumeration has to exercise both sides of the gate.
+  assert(checked == 3125, 'expected 3125 patterns, got ' .. checked)
+  assert(accepted > 0 and rejected > 0,
+    'enumeration never exercised both gate outcomes: ' .. accepted .. '/' .. rejected)
+`;
+const voteStatus = lauxlib.luaL_dostring(voteVm, to_luastring(voteVector));
+const voteError = voteStatus === lua.LUA_OK ? "" : to_jsstring(lua.lua_tostring(voteVm, -1));
+lua.lua_close(voteVm);
+assert.equal(
+  voteStatus,
+  lua.LUA_OK,
+  `gameplay owner vote equivalence failed: ${voteError}`,
+);
+// And the shape it replaced must not come back: a second private copy of this vote is how the two
+// halves of the fence drifted apart in the first place.
+assert.doesNotMatch(client, /local readers = \{ readerA, readerB, readerC, readerD, readerE \}/);
+assert.equal(
+  client.match(/local function gameplayMajorityFive\(/g).length,
+  3,
+  "gameplayMajorityFive must exist once in the fence plus the two legacy authority fences",
+);
+assert.equal(
+  client.match(/local function ownerMajorityFive\(/g).length,
+  1,
+  "ownerMajorityFive must exist exactly once",
+);
+console.log("gameplay owner vote equivalence (real Lua VM): PASS (3125 patterns, exhaustive)");
   // The derivation above is only valid while the ledger window is anchored at the first strike.
   assert.match(
     client,
