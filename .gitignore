@@ -21,3 +21,6 @@
 
 # Local FiveM test MCP registration: machine-specific paths and the bridge token.
 .mcp.json
+
+# local scratch tooling
+scripts/.*.tmp.mjs
