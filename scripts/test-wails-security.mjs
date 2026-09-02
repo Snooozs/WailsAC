@@ -7553,8 +7553,28 @@ assert.match(
   "the heartbeat handler must use the cached fingerprint, not a fresh walk per player",
 );
 assert.match(server, /WailsSessionSecurityPrivate\.detectionConfigFingerprint = LPH_JIT_MAX\(function\(config, legacyPolicy\)/);
-assert.match(client, /local bytesToHex = LPH_JIT_MAX\(function\(value\)/);
-assert.match(server, /WailsSessionSecurityPrivate\.bytesToHex = LPH_JIT_MAX\(function\(value\)/);
+// bytesToHex now closes over a 256-entry pair table, so the directive sits on the returned encoder
+// rather than on the outer expression. It must still be LPH_JIT_MAX and must NOT have drifted to
+// LPH_NO_VIRTUALIZE: unlike poly1305 this one has no published-algorithm argument for coming out
+// of the VM, and it is on the heartbeat's authenticated path.
+assert.match(
+  client,
+  /local bytesToHex = \(function\(\)[\s\S]{0,400}?return LPH_JIT_MAX\(function\(value\)/,
+);
+assert.match(
+  server,
+  /WailsSessionSecurityPrivate\.bytesToHex = \(function\(\)[\s\S]{0,400}?return LPH_JIT_MAX\(function\(value\)/,
+);
+assert.doesNotMatch(client, /local bytesToHex = \(function\(\)[\s\S]{0,400}?LPH_NO_VIRTUALIZE/);
+assert.doesNotMatch(
+  server,
+  /WailsSessionSecurityPrivate\.bytesToHex = \(function\(\)[\s\S]{0,400}?LPH_NO_VIRTUALIZE/,
+);
+// The gsub rewrite must keep its replacement-count check: without it the pair table silently
+// accepts a partial pass and returns a short hex string, which on the heartbeat path is a tag that
+// cannot match rather than a loud failure.
+assert.match(client, /if replaced ~= #value or #encoded ~= replaced \* 2 then return nil end/);
+assert.match(server, /if replaced ~= #value or #encoded ~= replaced \* 2 then return nil end/);
 assert.match(server, /local function heartbeatKeyForCounter\(src, counter\)/);
 assert.match(server, /local index = counter - batch\.startCounter/);
 assert.match(server, /or #plaintext > 1024/);
@@ -9554,7 +9574,7 @@ const clientPolicyFingerprintBlock = blockBetween(
 const serverPolicyFingerprintBlock = blockBetween(
   server,
   "WailsSessionSecurityPrivate.detectionConfigFingerprint = LPH_JIT_MAX(function(config, legacyPolicy)",
-  "WailsSessionSecurityPrivate.bytesToHex = LPH_JIT_MAX(function(value)",
+  "WailsSessionSecurityPrivate.bytesToHex = (function()",
 );
 assert.doesNotMatch(clientPolicyFingerprintBlock, /table\.sort/);
 assert.match(clientPolicyFingerprintBlock, /for index = 2, #keys do/);

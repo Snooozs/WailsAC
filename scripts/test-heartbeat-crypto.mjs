@@ -245,6 +245,68 @@ for (let i = 0; i < 25; i++) {
 
 console.log(`Client and server poly1305Mac agree byte-for-byte: PASS (${checked} cases)`);
 
+// --- Part 2b: independent oracle ---------------------------------------------------------------
+//
+// The cross-check above only proves the two Lua ports agree with each other, and they are ports of
+// each other - a shared mistake passes it. The RFC vector is a real external oracle but it is one
+// 34-byte message, so it exercises three full blocks and one partial and nothing else.
+//
+// This is a second implementation written straight from RFC 8439 §2.5.1 in BigInt: no limbs, no
+// carry chain, no packing tricks, so it shares no machinery with the code under test and cannot
+// share its bugs. It runs over every length across the block boundaries the offset-addressed
+// accumulator now has to get right on its own, plus the sizes a real heartbeat produces.
+const POLY_P = (1n << 130n) - 5n;
+function poly1305Reference(message, otk) {
+  let r = 0n;
+  for (let i = 15; i >= 0; i--) r = (r << 8n) | BigInt(otk[i]);
+  r &= 0x0ffffffc0ffffffc0ffffffc0fffffffn;
+  let s = 0n;
+  for (let i = 31; i >= 16; i--) s = (s << 8n) | BigInt(otk[i]);
+  let accumulator = 0n;
+  for (let offset = 0; offset < message.length; offset += 16) {
+    const chunk = message.subarray(offset, Math.min(offset + 16, message.length));
+    let n = 0n;
+    for (let i = chunk.length - 1; i >= 0; i--) n = (n << 8n) | BigInt(chunk[i]);
+    n |= 1n << BigInt(8 * chunk.length);
+    accumulator = ((accumulator + n) * r) % POLY_P;
+  }
+  accumulator = (accumulator + s) & ((1n << 128n) - 1n);
+  const tag = Buffer.alloc(16);
+  for (let i = 0; i < 16; i++) tag[i] = Number((accumulator >> BigInt(8 * i)) & 0xffn);
+  return tag;
+}
+// Sanity-check the oracle itself against the published vector before trusting it as one.
+assert.equal(
+  poly1305Reference(rfcMessage, rfcKey).toString("hex"),
+  rfcExpectedTag.toString("hex"),
+  "BigInt Poly1305 oracle does not reproduce the RFC 8439 §2.5.2 vector",
+);
+
+const oracleLengths = new Set();
+for (let length = 0; length <= 80; length++) oracleLengths.add(length);
+for (const length of [127, 128, 129, 255, 256, 257, 400, 450, 512, 513]) oracleLengths.add(length);
+let oracleChecked = 0;
+for (const length of oracleLengths) {
+  const otk = crypto.randomBytes(32);
+  const message = crypto.randomBytes(length);
+  const expected = poly1305Reference(message, otk).toString("hex");
+  assert.equal(
+    macWithLua(clientPolyBlock, otk, message).toString("hex"),
+    expected,
+    `client poly1305Mac disagrees with the RFC oracle at ${length} bytes`,
+  );
+  assert.equal(
+    macWithLua(serverPolyAndLookup, otk, message).toString("hex"),
+    expected,
+    `server poly1305Mac disagrees with the RFC oracle at ${length} bytes`,
+  );
+  oracleChecked++;
+}
+console.log(
+  `Client and server poly1305Mac match an independent BigInt RFC 8439 oracle: `
+    + `PASS (${oracleChecked} lengths x2, every block boundary 0-80 plus heartbeat sizes)`,
+);
+
 // --- Part 3: heartbeatKeyForCounter position-based indexing (server.lua, new logic) ----------
 
 function callHeartbeatKeyForCounter(batchKeysHex, startCounter, counter) {
@@ -688,7 +750,7 @@ for (const [label, invalidPlaintext] of [
 const serverPolicyHistoryBlock = extract(
   server,
   "function WailsSessionSecurityPrivate.timerDelta",
-  "WailsSessionSecurityPrivate.bytesToHex = LPH_JIT_MAX(function(value)",
+  "WailsSessionSecurityPrivate.bytesToHex = (function()",
 );
 const policyHistoryResult = runLua(`
 local now = 100

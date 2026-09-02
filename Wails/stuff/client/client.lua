@@ -7838,13 +7838,23 @@ local hexToBytes = (function()
     end)
 end)()
 
-local bytesToHex = LPH_JIT_MAX(function(value)
-    local parts = {}
-    for i = 1, #value do
-        parts[i] = Trusted.string.format('%02x', Trusted.string.byte(value, i))
+-- The encoding direction of the hexToBytes rewrite above, and the same reasoning: a Lua loop over
+-- a string is the shape that virtualizes worst, so it becomes one gsub through a 256-entry table
+-- and no Lua loop at all. `.` matches every byte including NUL, which a raw Poly1305 tag routinely
+-- contains, and the replacement count is checked so a partial pass can never return a short string.
+local bytesToHex = (function()
+    local byteToHexPair = {}
+    for byteValue = 0, 255 do
+        byteToHexPair[Trusted.string.char(byteValue)] =
+            Trusted.string.format('%02x', byteValue)
     end
-    return Trusted.table.concat(parts)
-end)
+    return LPH_JIT_MAX(function(value)
+        if Trusted.type(value) ~= 'string' then return nil end
+        local encoded, replaced = Trusted.string.gsub(value, '.', byteToHexPair)
+        if replaced ~= #value or #encoded ~= replaced * 2 then return nil end
+        return encoded
+    end)
+end)()
 
 -- Decodes and validates a JSON array of hex-encoded 32-byte keys (from wails:init or the
 -- authoritative server heartbeat-refill event) - nil (not a partial array) on any malformed entry, matching
@@ -7893,24 +7903,40 @@ local POLY_P_LIMBS = {
 -- not in this code. Un-virtualizing reveals an algorithm anyone can read in the RFC and no key.
 -- What stays virtualized is everything that decides something: the heartbeat's tamper witnesses,
 -- the enforcement paths and the detection bodies.
-local polyBytesToLimbs = LPH_NO_VIRTUALIZE(function(data, addPadBit)
-    local limbs = {}
-    for i = 1, POLY_NUM_LIMBS do limbs[i] = 0 end
+-- Writes into a caller-owned limbs table and reads the block straight out of `data` between
+-- `first` and `last`. Two allocations per 16-byte block are gone with it: the closure this used to
+-- declare and call once per byte, and the substring poly1305Mac used to cut for every block.
+-- Mirrors the server's polyBytesToLimbs exactly; the two must keep producing identical tags.
+--
+-- The arithmetic is byte-identical to the closure form - the pad bit is the same `push(1, 1)`
+-- written out, and the same trailing partial limb is flushed afterwards.
+local polyBytesToLimbs = LPH_NO_VIRTUALIZE(function(limbs, data, first, last, addPadBit)
+    local floor, byte = Trusted.math.floor, Trusted.string.byte
+    local limbSize, limbBits, numLimbs = POLY_LIMB_SIZE, POLY_LIMB_BITS, POLY_NUM_LIMBS
+    for i = 1, numLimbs do limbs[i] = 0 end
     local bitBuffer, bitCount, limbIndex = 0, 0, 1
-    local function push(value, nbits)
-        bitBuffer = bitBuffer + value * (2 ^ bitCount)
-        bitCount = bitCount + nbits
-        while bitCount >= POLY_LIMB_BITS and limbIndex <= POLY_NUM_LIMBS do
-            limbs[limbIndex] = bitBuffer % POLY_LIMB_SIZE
-            bitBuffer = Trusted.math.floor(bitBuffer / POLY_LIMB_SIZE)
-            bitCount = bitCount - POLY_LIMB_BITS
+    for i = first, last do
+        bitBuffer = bitBuffer + byte(data, i) * (2 ^ bitCount)
+        bitCount = bitCount + 8
+        while bitCount >= limbBits and limbIndex <= numLimbs do
+            limbs[limbIndex] = bitBuffer % limbSize
+            bitBuffer = floor(bitBuffer / limbSize)
+            bitCount = bitCount - limbBits
             limbIndex = limbIndex + 1
         end
     end
-    for i = 1, #data do push(Trusted.string.byte(data, i), 8) end
-    if addPadBit then push(1, 1) end
-    if bitCount > 0 and limbIndex <= POLY_NUM_LIMBS then
-        limbs[limbIndex] = bitBuffer % POLY_LIMB_SIZE
+    if addPadBit then
+        bitBuffer = bitBuffer + (2 ^ bitCount)
+        bitCount = bitCount + 1
+        while bitCount >= limbBits and limbIndex <= numLimbs do
+            limbs[limbIndex] = bitBuffer % limbSize
+            bitBuffer = floor(bitBuffer / limbSize)
+            bitCount = bitCount - limbBits
+            limbIndex = limbIndex + 1
+        end
+    end
+    if bitCount > 0 and limbIndex <= numLimbs then
+        limbs[limbIndex] = bitBuffer % limbSize
     end
     return limbs
 end)
@@ -7938,61 +7964,77 @@ local polyLimbsToBytes16 = LPH_NO_VIRTUALIZE(function(limbs)
 end)
 
 -- RFC 8439 §2.5.1 clamp, applied directly to the raw r bytes before limb-splitting.
+-- Same clamp, two C calls instead of thirty-four: one multi-return string.byte in, one
+-- sixteen-argument string.char out. The masked positions and their masks are unchanged.
 local polyClampR = LPH_NO_VIRTUALIZE(function(rBytes)
-    local b = {}
-    for i = 1, 16 do b[i] = Trusted.string.byte(rBytes, i) end
-    b[4] = b[4] % 16
-    b[8] = b[8] % 16
-    b[12] = b[12] % 16
-    b[16] = b[16] % 16
-    b[5] = b[5] - (b[5] % 4)
-    b[9] = b[9] - (b[9] % 4)
-    b[13] = b[13] - (b[13] % 4)
-    local parts = {}
-    for i = 1, 16 do parts[i] = Trusted.string.char(b[i]) end
-    return Trusted.table.concat(parts)
+    local b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15, b16 =
+        Trusted.string.byte(rBytes, 1, 16)
+    b4 = b4 % 16
+    b8 = b8 % 16
+    b12 = b12 % 16
+    b16 = b16 % 16
+    b5 = b5 - (b5 % 4)
+    b9 = b9 - (b9 % 4)
+    b13 = b13 - (b13 % 4)
+    return Trusted.string.char(
+        b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15, b16
+    )
 end)
 
 -- h = (h + block) * r mod (2^130 - 5), all in 13-bit limbs. Every intermediate product/sum here
 -- stays comfortably under 2^40 - see the header comment above for why that matters in plain Lua.
-local polyBlock = LPH_NO_VIRTUALIZE(function(h, blockLimbs, r)
-    for i = 1, POLY_NUM_LIMBS do h[i] = h[i] + blockLimbs[i] end
+-- `d` and `out` are supplied by the caller and reused for every block of one MAC rather than
+-- allocated per block, and r arrives already unpacked into ten arguments so the multiply-accumulate
+-- loop stops indexing it a hundred times per block. Per-call scratch, not shared upvalues: it
+-- measured the same and leaves no cross-call state in a crypto primitive.
+--
+-- The reduction, the carry chain and the final fold are untouched.
+local polyBlock = LPH_NO_VIRTUALIZE(function(h, blockLimbs, d, out,
+                                             r1, r2, r3, r4, r5, r6, r7, r8, r9, r10)
+    local floor = Trusted.math.floor
+    local limbSize, numLimbs = POLY_LIMB_SIZE, POLY_NUM_LIMBS
+    for i = 1, numLimbs do h[i] = h[i] + blockLimbs[i] end
 
-    local d = {}
-    for k = 0, 2 * POLY_NUM_LIMBS - 2 do d[k] = 0 end
-    for i = 0, POLY_NUM_LIMBS - 1 do
+    for k = 0, 2 * numLimbs - 2 do d[k] = 0 end
+    for i = 0, numLimbs - 1 do
         local hi = h[i + 1]
         if hi ~= 0 then
-            for j = 0, POLY_NUM_LIMBS - 1 do
-                d[i + j] = d[i + j] + hi * r[j + 1]
-            end
+            d[i]     = d[i]     + hi * r1
+            d[i + 1] = d[i + 1] + hi * r2
+            d[i + 2] = d[i + 2] + hi * r3
+            d[i + 3] = d[i + 3] + hi * r4
+            d[i + 4] = d[i + 4] + hi * r5
+            d[i + 5] = d[i + 5] + hi * r6
+            d[i + 6] = d[i + 6] + hi * r7
+            d[i + 7] = d[i + 7] + hi * r8
+            d[i + 8] = d[i + 8] + hi * r9
+            d[i + 9] = d[i + 9] + hi * r10
         end
     end
     -- 2^130 ≡ 5 (mod p): fold every limb at or beyond position POLY_NUM_LIMBS back down, scaled by 5.
-    for k = 2 * POLY_NUM_LIMBS - 2, POLY_NUM_LIMBS, -1 do
-        d[k - POLY_NUM_LIMBS] = d[k - POLY_NUM_LIMBS] + d[k] * 5
+    for k = 2 * numLimbs - 2, numLimbs, -1 do
+        d[k - numLimbs] = d[k - numLimbs] + d[k] * 5
     end
 
     local carry = 0
-    local out = {}
-    for i = 0, POLY_NUM_LIMBS - 1 do
+    for i = 0, numLimbs - 1 do
         local v = d[i] + carry
-        out[i + 1] = v % POLY_LIMB_SIZE
-        carry = Trusted.math.floor(v / POLY_LIMB_SIZE)
+        out[i + 1] = v % limbSize
+        carry = floor(v / limbSize)
     end
     while carry > 0 do
         local v = out[1] + carry * 5
-        out[1] = v % POLY_LIMB_SIZE
-        carry = Trusted.math.floor(v / POLY_LIMB_SIZE)
+        out[1] = v % limbSize
+        carry = floor(v / limbSize)
         local idx = 2
-        while carry > 0 and idx <= POLY_NUM_LIMBS do
+        while carry > 0 and idx <= numLimbs do
             local v2 = out[idx] + carry
-            out[idx] = v2 % POLY_LIMB_SIZE
-    carry = Trusted.math.floor(v2 / POLY_LIMB_SIZE)
+            out[idx] = v2 % limbSize
+            carry = floor(v2 / limbSize)
             idx = idx + 1
         end
     end
-    for i = 1, POLY_NUM_LIMBS do h[i] = out[i] end
+    for i = 1, numLimbs do h[i] = out[i] end
 end)
 
 local polyLimbsGE = LPH_NO_VIRTUALIZE(function(a, b)
@@ -8015,32 +8057,59 @@ local polyLimbsSub = LPH_NO_VIRTUALIZE(function(a, b)
 end)
 
 local poly1305Mac = LPH_NO_VIRTUALIZE(function(msg, otk)
-    local r = polyBytesToLimbs(polyClampR(Trusted.string.sub(otk, 1, 16)), false)
+    local floor, byte, char = Trusted.math.floor, Trusted.string.byte, Trusted.string.char
+    -- Scratch owned by this call and reused across every block below. Per-call rather than shared
+    -- upvalues on purpose: it measured the same either way, and a crypto primitive that keeps no
+    -- state between calls cannot be made to leak one call's intermediates into the next.
+    local rLimbs, blockLimbs = {}, {}
+    local scratchD, scratchOut = {}, {}
+    polyBytesToLimbs(rLimbs, polyClampR(Trusted.string.sub(otk, 1, 16)), 1, 16, false)
+    local r1, r2, r3, r4, r5 = rLimbs[1], rLimbs[2], rLimbs[3], rLimbs[4], rLimbs[5]
+    local r6, r7, r8, r9, r10 = rLimbs[6], rLimbs[7], rLimbs[8], rLimbs[9], rLimbs[10]
     local s = Trusted.string.sub(otk, 17, 32)
 
     local h = {}
     for i = 1, POLY_NUM_LIMBS do h[i] = 0 end
 
+    -- Blocks are addressed by offset instead of being cut out of msg, so a 450-byte heartbeat no
+    -- longer allocates twenty-nine substrings on its way through the accumulator.
     local pos, n = 1, #msg
     while pos <= n do
-        local take = Trusted.math.min(16, n - pos + 1)
-        local block = Trusted.string.sub(msg, pos, pos + take - 1)
-        polyBlock(h, polyBytesToLimbs(block, true), r)
-        pos = pos + take
+        local last = pos + Trusted.math.min(16, n - pos + 1) - 1
+        polyBytesToLimbs(blockLimbs, msg, pos, last, true)
+        polyBlock(h, blockLimbs, scratchD, scratchOut,
+            r1, r2, r3, r4, r5, r6, r7, r8, r9, r10)
+        pos = last + 1
     end
 
     if polyLimbsGE(h, POLY_P_LIMBS) then h = polyLimbsSub(h, POLY_P_LIMBS) end
     h[POLY_NUM_LIMBS] = h[POLY_NUM_LIMBS] % 2048 -- keep only the low 11 bits of the top limb -> h mod 2^128
 
     local hBytes = polyLimbsToBytes16(h)
-    local mac = {}
-    local carry = 0
-    for i = 1, 16 do
-        local sum = Trusted.string.byte(hBytes, i) + Trusted.string.byte(s, i) + carry
-        mac[i] = Trusted.string.char(sum % 256)
-        carry = Trusted.math.floor(sum / 256)
-    end
-    return Trusted.table.concat(mac)
+    -- Same little-endian add of s with the same carry chain, written out so the tail costs two C
+    -- calls instead of sixteen string.chars plus a concat.
+    local h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, h12, h13, h14, h15, h16 =
+        byte(hBytes, 1, 16)
+    local s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12, s13, s14, s15, s16 =
+        byte(s, 1, 16)
+    local sum, carry
+    sum = h1 + s1;           local m1 = sum % 256;  carry = floor(sum / 256)
+    sum = h2 + s2 + carry;   local m2 = sum % 256;  carry = floor(sum / 256)
+    sum = h3 + s3 + carry;   local m3 = sum % 256;  carry = floor(sum / 256)
+    sum = h4 + s4 + carry;   local m4 = sum % 256;  carry = floor(sum / 256)
+    sum = h5 + s5 + carry;   local m5 = sum % 256;  carry = floor(sum / 256)
+    sum = h6 + s6 + carry;   local m6 = sum % 256;  carry = floor(sum / 256)
+    sum = h7 + s7 + carry;   local m7 = sum % 256;  carry = floor(sum / 256)
+    sum = h8 + s8 + carry;   local m8 = sum % 256;  carry = floor(sum / 256)
+    sum = h9 + s9 + carry;   local m9 = sum % 256;  carry = floor(sum / 256)
+    sum = h10 + s10 + carry; local m10 = sum % 256; carry = floor(sum / 256)
+    sum = h11 + s11 + carry; local m11 = sum % 256; carry = floor(sum / 256)
+    sum = h12 + s12 + carry; local m12 = sum % 256; carry = floor(sum / 256)
+    sum = h13 + s13 + carry; local m13 = sum % 256; carry = floor(sum / 256)
+    sum = h14 + s14 + carry; local m14 = sum % 256; carry = floor(sum / 256)
+    sum = h15 + s15 + carry; local m15 = sum % 256; carry = floor(sum / 256)
+    sum = h16 + s16 + carry; local m16 = sum % 256
+    return char(m1, m2, m3, m4, m5, m6, m7, m8, m9, m10, m11, m12, m13, m14, m15, m16)
 end)
 
 -- zumserver: the trusted captured TriggerServerEvent reference, not the bare global - same
