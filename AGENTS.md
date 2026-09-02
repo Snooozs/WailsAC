@@ -317,6 +317,12 @@ Panel/
   begrenzt. Nur `tsc --noEmit`/`eslint` geprüft, kein lokaler Dev-Stack verfügbar für echten
   Browser-Test.
 
+  Sichtbare Multistream-Karten bleiben bis zum ersten decodierten Videoframe im Ladezustand;
+  ein SDP-Track oder eine verbundene PeerConnection allein beendet den zwölfsekündigen
+  Verbindungsversuch nicht. Versteckte Heartbeat-Probes behalten ihren Transport-only-Vertrag.
+  Der letzte NUI-Viewer plant eine serialisierte Idle-Freigabe mit erneuter Prüfung der aktiven
+  und anlaufenden Streams, statt die Capture-Quelle unnötig auf 720p umzubauen.
+
 **Payments (Heleket, nicht Stripe):** Shop (`/dashboard/shop`) und API-Key-Upgrades laufen über
 Heleket, einen Krypto-only-Payment-Gateway – bewusste Entscheidung gegen Stripe/generische
 Anbieter (alte Vorgabe des Nutzers). `apps/server/src/lib/heleket.ts` übernimmt Signing

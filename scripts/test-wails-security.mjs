@@ -623,7 +623,7 @@ assert.match(browserTransport, /function announceBrowserReady\(attempt = 0\)/);
 assert.match(browserTransport, /if \(attempt >= 240\)/);
 assert.match(browserTransport, /setTimeout\(\(\) => announceBrowserReady\(attempt \+ 1\), 250\)/);
 
-assert.match(manifest, /version\s+['"]0\.2\.43['"]/, "resource version must be 0.2.43");
+assert.match(manifest, /version\s+['"]0\.2\.44['"]/, "resource version must be 0.2.44");
 assert.match(manifest, /stuff\/server\/ingress\.js/);
 assert.doesNotMatch(manifest, /stuff\/server\/transport\.js/);
 assert.doesNotMatch(manifest, /web\/secure-transport\.js/, "secure-transport.js was merged into ui.js and no longer ships as its own file");
@@ -10541,6 +10541,77 @@ assert.match(
   /if \(requestedStreams\.size > 0 \|\| activeConnections\.size > 0 \|\| capturingPromise[\s\S]*evidenceRecorder && evidenceRecorder\.state !== 'inactive'/,
   "idle teardown must preserve only an active multistream or on-demand evidence recorder",
 );
+const nuiIdleCaptureRelease = blockBetween(
+  nui,
+  "function releaseMultistreamCaptureWhenIdle(",
+  "// =========================================================================\n  // WebRTC:",
+);
+assert.match(
+  nuiIdleCaptureRelease,
+  /captureQualityTransition[\s\S]*\.then\(\(\) => \{[\s\S]*requestedStreams\.size > 0 \|\| activeConnections\.size > 0[\s\S]*teardownCapture\(\)/,
+  "idle release must re-check replacement streams after earlier capture work settles",
+);
+assert.doesNotMatch(nuiIdleCaptureRelease, /setCaptureQuality\(false\)|ensureCapturing\(\)/);
+const createIdleReleaseForTest = Function(
+  "teardownCapture",
+  "evidenceCaptureActive",
+  `let captureQualityTransition = Promise.resolve();
+   let pendingCaptureBoosted = null;
+   let captureBoosted = true;
+   let captureWidth = 1920, captureHeight = 1080, captureFps = 30;
+   const NORMAL_CAPTURE_WIDTH = 1280, NORMAL_CAPTURE_HEIGHT = 720, NORMAL_CAPTURE_FPS = 40;
+   ${nuiIdleCaptureRelease}
+   return { releaseMultistreamCaptureWhenIdle, state: () => ({ captureBoosted, captureWidth, pendingCaptureBoosted }) };`,
+);
+let idleCaptureTeardowns = 0;
+const idleRelease = createIdleReleaseForTest(() => { idleCaptureTeardowns += 1; }, false);
+const idleRequestedStreams = new Set();
+const idleActiveConnections = new Map();
+const queuedIdleRelease = idleRelease.releaseMultistreamCaptureWhenIdle(idleRequestedStreams, idleActiveConnections);
+idleRequestedStreams.add("replacement-started-before-release-executes");
+await queuedIdleRelease;
+assert.equal(idleCaptureTeardowns, 0, "a stop followed by an immediate start must preserve the warm capture");
+assert.equal(idleRelease.state().captureBoosted, true);
+idleRequestedStreams.clear();
+await idleRelease.releaseMultistreamCaptureWhenIdle(idleRequestedStreams, idleActiveConnections);
+assert.equal(idleCaptureTeardowns, 1, "a genuinely idle capture is released once without a baseline rebuild");
+assert.equal(idleRelease.state().captureBoosted, false);
+assert.equal(idleRelease.state().captureWidth, 1280);
+const evidenceOwnedRelease = createIdleReleaseForTest(() => { throw new Error("evidence capture was torn down"); }, true);
+await evidenceOwnedRelease.releaseMultistreamCaptureWhenIdle(new Set(), new Map());
+assert.equal(evidenceOwnedRelease.state().pendingCaptureBoosted, false);
+
+const nuiFrameWait = blockBetween(nui, "async function waitForGameViewFrame(", "function startHealthCheck(");
+const createFrameWaitForTest = Function(
+  "captureCanvas", "gameView", "Date", "sleep", "checkGameViewHealth",
+  `const captureGeneration = 1;
+   const CAPTURE_FRAME_READY_TIMEOUT_MS = 3000, CAPTURE_FRAME_READY_POLL_MS = 100;
+   ${nuiFrameWait}
+   return waitForGameViewFrame;`,
+);
+const frameWaitCanvas = {};
+const frameWaitView = { isAlive: () => true };
+let frameWaitNow = 0;
+let frameWaitChecks = 0;
+const waitForReadyFrame = createFrameWaitForTest(
+  frameWaitCanvas, frameWaitView, { now: () => frameWaitNow },
+  async (delay) => { frameWaitNow += delay; },
+  (_canvas, reportWarnings) => {
+    assert.equal(reportWarnings, false);
+    frameWaitChecks += 1;
+    return frameWaitChecks >= 3;
+  },
+);
+await waitForReadyFrame(frameWaitCanvas, frameWaitView, 1);
+assert.equal(frameWaitChecks, 3, "capture readiness must wait beyond a merely allocated canvas");
+await assert.rejects(waitForReadyFrame({}, frameWaitView, 1), /capture_setup_superseded/);
+frameWaitNow = 0;
+const waitForMissingFrame = createFrameWaitForTest(
+  frameWaitCanvas, frameWaitView, { now: () => frameWaitNow },
+  async (delay) => { frameWaitNow += delay; }, () => false,
+);
+assert.equal(await waitForMissingFrame(frameWaitCanvas, frameWaitView, 1), false);
+assert.equal(frameWaitNow, 3000, "a flat game scene must not block negotiation beyond the bounded warmup");
 const nuiWebrtcLifecycle = blockBetween(
   nui,
   "const activeConnections = new Map();",
@@ -10559,6 +10630,11 @@ assert.match(
 );
 assert.match(
   nuiWebrtcLifecycle,
+  /if \(!heartbeatProbeStreams\.has\(streamId\)\) \{[\s\S]*await waitForGameViewFrame/,
+  "pixel readiness must apply only to visible streams, never to hidden heartbeat probes",
+);
+assert.match(
+  nuiWebrtcLifecycle,
   /async function handleIceCandidate[\s\S]*if \(!requestedStreams\.has\(streamId\)\) return/,
   "late ICE candidates must not recreate pending state for a stopped stream",
 );
@@ -10573,6 +10649,7 @@ const createNuiWebrtcLifecycleForTest = Function(
   "webrtcBrowserCapability",
   "setCaptureQuality",
   "stopCapturingIfIdle",
+  "releaseMultistreamCaptureWhenIdle",
   '"use strict";\n' + nuiWebrtcLifecycle +
     "\nreturn { activeConnections, requestedStreams, pendingRemoteIceCandidates, handleStartStream, handleOffer, handleIceCandidate, stopStream };",
 );
@@ -10590,6 +10667,7 @@ const stoppedWarmupLifecycle = createNuiWebrtcLifecycleForTest(
     ? new Promise((resolve) => { releaseStoppedWarmup = () => resolve(testCaptureStream); })
     : Promise.resolve(testCaptureStream),
   () => {},
+  () => Promise.resolve(),
 );
 const stoppedWarmup = stoppedWarmupLifecycle.handleStartStream("stopped-during-warmup", [], undefined);
 await Promise.resolve();
@@ -10618,6 +10696,7 @@ const replacementLifecycle = createNuiWebrtcLifecycleForTest(
     return testCaptureStream;
   },
   () => {},
+  () => Promise.resolve(),
 );
 const supersededStart = replacementLifecycle.handleStartStream("superseded", [], undefined);
 const replacementStart = replacementLifecycle.handleStartStream("replacement", [], undefined);

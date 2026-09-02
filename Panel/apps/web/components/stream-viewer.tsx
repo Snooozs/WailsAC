@@ -69,7 +69,7 @@ export function StreamViewer({
    *  fixed 16:9 grid cell. */
   large?: boolean;
 }) {
-  const { stream, status } = useStreamViewer(
+  const { stream, status, markVideoFrameReady } = useStreamViewer(
     licenseId,
     { playerId, playerLicense, connectionEpoch, resourceBootId },
     true
@@ -79,7 +79,11 @@ export function StreamViewer({
   const latestPingRef = useRef(displayablePing(ping));
   const [displayedFps, setDisplayedFps] = useState<number | null>(() => displayableFps(fps));
   const [displayedPing, setDisplayedPing] = useState(() => displayablePing(ping));
-  const shouldShowVideo = Boolean(stream && status !== "disconnected" && status !== "error");
+  const [renderedStream, setRenderedStream] = useState<MediaStream | null>(null);
+  const streamUnavailable = status === "disconnected" || status === "error";
+  const shouldMountVideo = Boolean(stream && !streamUnavailable);
+  const videoHasRenderedFrame = Boolean(stream && renderedStream === stream && !streamUnavailable);
+  const displayedStatus = status === "connected" && !videoHasRenderedFrame ? "connecting" : status;
 
   useEffect(() => {
     latestFpsRef.current = displayableFps(fps);
@@ -98,10 +102,38 @@ export function StreamViewer({
       video.play().catch((err) => console.warn("[Wails/stream-viewer] video.play() failed:", err));
     }
 
+    let cancelled = false;
+    let frameCallbackId: number | null = null;
+    const confirmFirstFrame = () => {
+      if (cancelled || !stream || video.srcObject !== stream) return;
+      setRenderedStream(stream);
+      markVideoFrameReady(stream);
+    };
+    const confirmLoadedFrame = () => {
+      if (
+        video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA
+        && video.videoWidth > 0
+        && video.videoHeight > 0
+      ) confirmFirstFrame();
+    };
+    video.addEventListener("loadeddata", confirmLoadedFrame);
+    video.addEventListener("playing", confirmLoadedFrame);
+    if (stream && typeof video.requestVideoFrameCallback === "function") {
+      frameCallbackId = video.requestVideoFrameCallback(() => confirmFirstFrame());
+    } else {
+      confirmLoadedFrame();
+    }
+
     return () => {
+      cancelled = true;
+      video.removeEventListener("loadeddata", confirmLoadedFrame);
+      video.removeEventListener("playing", confirmLoadedFrame);
+      if (frameCallbackId !== null && typeof video.cancelVideoFrameCallback === "function") {
+        video.cancelVideoFrameCallback(frameCallbackId);
+      }
       video.srcObject = null;
     };
-  }, [stream, status]);
+  }, [stream, markVideoFrameReady]);
 
   useEffect(() => {
     const metricTimer = window.setInterval(() => {
@@ -120,13 +152,23 @@ export function StreamViewer({
           (large ? "h-[70vh] min-h-80 w-full" : "aspect-video")
         }
       >
-        {shouldShowVideo ? (
-          <video ref={videoRef} autoPlay playsInline muted className="h-full w-full object-cover" />
-        ) : status === "connecting" ? (
+        {shouldMountVideo ? (
+          <video
+            ref={videoRef}
+            autoPlay
+            playsInline
+            muted
+            className={
+              "absolute inset-0 h-full w-full object-cover "
+              + (videoHasRenderedFrame ? "opacity-100" : "opacity-0")
+            }
+          />
+        ) : null}
+        {!videoHasRenderedFrame && !streamUnavailable ? (
           <StreamConnectingPlaceholder />
-        ) : (
+        ) : !videoHasRenderedFrame ? (
           <VideoOff className="size-6 text-muted-foreground/40" />
-        )}
+        ) : null}
         <div className="absolute left-2 top-2 z-10 flex items-center gap-2 rounded-none border border-white/10 bg-black/55 px-2.5 py-1 text-[11px] font-semibold tabular-nums shadow-sm backdrop-blur-sm">
           <span className="text-emerald-400">FPS {displayedFps ?? "—"}</span>
           <span aria-hidden="true" className="h-3 w-px bg-white/15" />
@@ -157,10 +199,10 @@ export function StreamViewer({
             variant="outline"
             className={
               "rounded-none bg-black/55 backdrop-blur-sm " +
-              (status === "connected" ? "border-primary/50 text-primary" : "border-muted-foreground/30 text-muted-foreground")
+              (displayedStatus === "connected" ? "border-primary/50 text-primary" : "border-muted-foreground/30 text-muted-foreground")
             }
           >
-            {status === "connected" ? "● LIVE" : status === "connecting" ? "Connecting…" : status === "error" ? "Error" : "Disconnected"}
+            {displayedStatus === "connected" ? "● LIVE" : displayedStatus === "connecting" ? "Connecting…" : displayedStatus === "error" ? "Error" : "Disconnected"}
           </Badge>
         </div>
         <span className="absolute bottom-2 left-2 z-10 max-w-[calc(100%_-_7rem)] truncate rounded-none border border-white/10 bg-black/55 px-2.5 py-1 text-[11px] font-medium shadow-sm backdrop-blur-sm">

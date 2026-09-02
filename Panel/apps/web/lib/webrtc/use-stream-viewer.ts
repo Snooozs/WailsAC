@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import * as api from "@/lib/api/client";
 import { waitForLiveChannelConnected, webrtcEvents } from "@/lib/use-live-channel";
 
@@ -117,8 +117,16 @@ export function useStreamViewer(
   const status = statusState.key === connectionKey ? statusState.status : "connecting";
   const pcRef = useRef<RTCPeerConnection | null>(null);
   const streamIdRef = useRef<string | null>(null);
+  const receivedStreamRef = useRef<MediaStream | null>(null);
+  const renderedStreamRef = useRef<MediaStream | null>(null);
+  const confirmConnectedRef = useRef<() => void>(() => {});
   const automaticRetriesRef = useRef(0);
   const [attempt, setAttempt] = useState(0);
+  const markVideoFrameReady = useCallback((renderedStream: MediaStream) => {
+    if (receivedStreamRef.current !== renderedStream) return;
+    renderedStreamRef.current = renderedStream;
+    confirmConnectedRef.current();
+  }, []);
 
   useEffect(() => {
     if (!enabled) return;
@@ -153,6 +161,21 @@ export function useStreamViewer(
       disconnectTimer = null;
       connectTimer = null;
     };
+    const confirmConnected = () => {
+      const pc = pcRef.current;
+      if (cancelled || !pc || pc.connectionState !== "connected") return;
+      // Hidden heartbeat probes deliberately have no <video>; their transport-level connection is
+      // the proof. A visible Multistream card is only live after its exact MediaStream has produced
+      // a decoded browser frame. Merely receiving ontrack can still mean a black/no-frame source.
+      if (
+        !preauthorizedStream
+        && (!receivedStream || renderedStreamRef.current !== receivedStream)
+      ) return;
+      clearConnectionTimers();
+      automaticRetriesRef.current = 0;
+      setCurrentStatus("connected");
+    };
+    confirmConnectedRef.current = confirmConnected;
     const retryOrFail = (reason: string) => {
       if (cancelled || retryRequested) return;
       if (preauthorizedStream || automaticRetriesRef.current >= MAX_AUTOMATIC_RETRIES) {
@@ -275,7 +298,9 @@ export function useStreamViewer(
         pc.ontrack = (event) => {
           log("ontrack fired, streams:", event.streams.length, "track readyState:", event.track.readyState);
           if (!cancelled && pcRef.current === pc) {
-            receivedStream = event.streams[0] ?? null;
+            receivedStream = event.streams[0] ?? new MediaStream([event.track]);
+            receivedStreamRef.current = receivedStream;
+            renderedStreamRef.current = null;
             setCurrentStream(receivedStream);
           }
         };
@@ -285,9 +310,7 @@ export function useStreamViewer(
           log("connection state ->", pc.connectionState);
           if (cancelled) return;
           if (pc.connectionState === "connected") {
-            clearConnectionTimers();
-            automaticRetriesRef.current = 0;
-            setCurrentStatus("connected");
+            confirmConnected();
           } else if (pc.connectionState === "disconnected") {
             // WebRTC commonly reports a transient disconnect while ICE changes route. Do not tear
             // down a healthy stream unless it stays disconnected beyond the recovery window.
@@ -375,6 +398,11 @@ export function useStreamViewer(
       pcRef.current?.close();
       pcRef.current = null;
       streamIdRef.current = null;
+      if (receivedStreamRef.current === receivedStream) receivedStreamRef.current = null;
+      if (renderedStreamRef.current === receivedStream) renderedStreamRef.current = null;
+      if (confirmConnectedRef.current === confirmConnected) {
+        confirmConnectedRef.current = () => {};
+      }
       setCurrentStream(null);
     };
   }, [
@@ -389,5 +417,5 @@ export function useStreamViewer(
     attempt,
   ]);
 
-  return { stream, status };
+  return { stream, status, markVideoFrameReady };
 }

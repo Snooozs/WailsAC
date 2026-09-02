@@ -112,6 +112,7 @@ describe("useStreamViewer restart lifecycle", () => {
   });
 
   afterEach(() => {
+    vi.useRealTimers();
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
   });
@@ -206,6 +207,66 @@ describe("useStreamViewer restart lifecycle", () => {
     await waitFor(() => expect(api.stopStream).toHaveBeenCalledWith("license-1", FIRST_STREAM_ID));
     await waitFor(() => expect(api.requestStream).toHaveBeenCalledTimes(2));
     await waitFor(() => expect(api.sendStreamOffer).toHaveBeenCalledTimes(2));
+    viewer.unmount();
+  });
+
+  it("does not mark a visible stream live until the exact stream has rendered a frame", async () => {
+    vi.spyOn(api, "requestStream").mockResolvedValue({ streamId: FIRST_STREAM_ID, iceServers: [] });
+    vi.spyOn(api, "stopStream").mockResolvedValue();
+    const viewer = renderHook(() => useStreamViewer("license-1", TARGET, true));
+    await waitFor(() => expect(api.sendStreamOffer).toHaveBeenCalledTimes(1));
+    const pc = FakePeerConnection.instances[0];
+    const stream = { getTracks: () => [] } as unknown as MediaStream;
+
+    act(() => {
+      pc.ontrack?.({ streams: [stream], track: { readyState: "live" } } as unknown as RTCTrackEvent);
+      pc.connectionState = "connected";
+      pc.onconnectionstatechange?.();
+    });
+    expect(viewer.result.current.stream).toBe(stream);
+    expect(viewer.result.current.status).toBe("connecting");
+
+    act(() => viewer.result.current.markVideoFrameReady({} as MediaStream));
+    expect(viewer.result.current.status).toBe("connecting");
+    act(() => viewer.result.current.markVideoFrameReady(stream));
+    expect(viewer.result.current.status).toBe("connected");
+    viewer.unmount();
+  });
+
+  it("retries a connected peer that never produces a decoded video frame", async () => {
+    vi.useFakeTimers();
+    vi.spyOn(api, "requestStream")
+      .mockResolvedValueOnce({ streamId: FIRST_STREAM_ID, iceServers: [] })
+      .mockResolvedValueOnce({ streamId: SECOND_STREAM_ID, iceServers: [] });
+    vi.spyOn(api, "stopStream").mockResolvedValue();
+    const viewer = renderHook(() => useStreamViewer("license-1", TARGET, true));
+    await act(async () => {
+      for (let index = 0; index < 10; index += 1) await Promise.resolve();
+    });
+    const pc = FakePeerConnection.instances[0];
+    act(() => {
+      pc.connectionState = "connected";
+      pc.onconnectionstatechange?.();
+    });
+    await act(async () => vi.advanceTimersByTimeAsync(12_000));
+
+    expect(api.stopStream).toHaveBeenCalledWith("license-1", FIRST_STREAM_ID);
+    expect(api.requestStream).toHaveBeenCalledTimes(2);
+    expect(viewer.result.current.status).toBe("connecting");
+    viewer.unmount();
+  });
+
+  it("preserves the transport-only contract of hidden heartbeat probes", async () => {
+    vi.spyOn(api, "stopStream").mockResolvedValue();
+    const probe = { streamId: FIRST_STREAM_ID, iceServers: [] };
+    const viewer = renderHook(() => useStreamViewer("license-1", TARGET, true, probe));
+    await waitFor(() => expect(api.sendStreamOffer).toHaveBeenCalledTimes(1));
+    const pc = FakePeerConnection.instances[0];
+    act(() => {
+      pc.connectionState = "connected";
+      pc.onconnectionstatechange?.();
+    });
+    expect(viewer.result.current.status).toBe("connected");
     viewer.unmount();
   });
 });

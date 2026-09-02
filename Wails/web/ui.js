@@ -1281,6 +1281,8 @@
   // consecutive checks - it doesn't self-recover - so only escalate to the loud error after several
   // failures in a row instead of on the first one.
   const HEALTH_CHECK_FAIL_THRESHOLD = 3;
+  const CAPTURE_FRAME_READY_TIMEOUT_MS = 3000;
+  const CAPTURE_FRAME_READY_POLL_MS = 100;
   let healthCheckConsecutiveFailures = 0;
 
   function sampleRegionHealth(canvas, ctx, xFraction, yFraction) {
@@ -1306,7 +1308,7 @@
   /** Checks whether the canvas actually contains game content (not just a black/blue image).
    * Only reports unhealthy if every sampled point looks flat/placeholder at once - see
    * HEALTH_CHECK_SAMPLE_POINTS above for why a single point isn't enough evidence on its own. */
-  function checkGameViewHealth(canvas) {
+  function checkGameViewHealth(canvas, reportWarnings = true) {
     try {
       if (!healthCheckCanvas) {
         healthCheckCanvas = document.createElement('canvas');
@@ -1323,21 +1325,39 @@
       // (unless the game happens to show a completely solid-color scene at every sampled point at
       // once, which is unlikely).
       if (samples.every((sample) => sample.uniform)) {
-        console.warn('[Wails] GameView health check: canvas appears static at every sampled point (all pixels same)');
+        if (reportWarnings) {
+          console.warn('[Wails] GameView health check: canvas appears static at every sampled point (all pixels same)');
+        }
         return false;
       }
 
       // Predominantly blue (the placeholder color) at every sampled point suggests a hook failure.
       if (samples.every((sample) => sample.mostlyBlue)) {
-        console.warn('[Wails] GameView health check: too much blue (placeholder color) at every sampled point');
+        if (reportWarnings) {
+          console.warn('[Wails] GameView health check: too much blue (placeholder color) at every sampled point');
+        }
         return false;
       }
 
       return true;
     } catch (e) {
-      console.error('[Wails] GameView health check failed:', e);
+      if (reportWarnings) console.error('[Wails] GameView health check failed:', e);
       return false;
     }
+  }
+
+  async function waitForGameViewFrame(canvas, view, setupGeneration) {
+    const deadline = Date.now() + CAPTURE_FRAME_READY_TIMEOUT_MS;
+    while (Date.now() < deadline) {
+      if (captureGeneration !== setupGeneration || captureCanvas !== canvas || gameView !== view) {
+        throw new Error('capture_setup_superseded');
+      }
+      if (view && view.isAlive() && checkGameViewHealth(canvas, false)) return true;
+      await sleep(CAPTURE_FRAME_READY_POLL_MS);
+    }
+    // A legitimate game fade can be uniformly black too. Pixel content is only a warmup hint,
+    // never a reason to reject a valid peer; the Panel still waits for an actual decoded frame.
+    return false;
   }
 
   function startHealthCheck(canvas) {
@@ -2384,6 +2404,29 @@
     teardownCapture();
   }
 
+  /** Last-viewer cleanup runs behind any capture transition already in progress and re-checks the
+   * live stream sets when it actually executes. A stop followed immediately by a new start used
+   * to queue a 1080p -> 720p rebuild that tore the GameView source down during the replacement
+   * negotiation. Idle Multistream capture needs no 720p replacement, so release it directly. */
+  function releaseMultistreamCaptureWhenIdle(requestedStreams, activeConnections) {
+    const release = captureQualityTransition
+      .catch(() => {})
+      .then(() => {
+        if (requestedStreams.size > 0 || activeConnections.size > 0) return;
+        if (evidenceCaptureActive) {
+          pendingCaptureBoosted = false;
+          return;
+        }
+        captureBoosted = false;
+        captureWidth = NORMAL_CAPTURE_WIDTH;
+        captureHeight = NORMAL_CAPTURE_HEIGHT;
+        captureFps = NORMAL_CAPTURE_FPS;
+        teardownCapture();
+      });
+    captureQualityTransition = release.then(() => undefined, () => undefined);
+    return release;
+  }
+
   // =========================================================================
   // WebRTC: one RTCPeerConnection per streamId (one per active spectator). Connection config
   // and the bitrate/framerate encoding caps are carried over from the prior project's proven
@@ -2572,6 +2615,13 @@
       if (!requestedStreams.has(streamId)) return;
       const stream = await setCaptureQuality(true);
       if (!requestedStreams.has(streamId)) return;
+      // A live canvas track can still contain only its initial black frame. Visible Multistreams
+      // wait for actual GameView pixels before negotiating it. Hidden heartbeat probes intentionally
+      // keep their transport-only contract and must not depend on the current scene's pixel colors.
+      if (!heartbeatProbeStreams.has(streamId)) {
+        await waitForGameViewFrame(captureCanvas, gameView, captureGeneration);
+        if (!requestedStreams.has(streamId)) return;
+      }
       log('capture ready, video tracks on stream:', stream.getVideoTracks().length);
 
       if (activeConnections.has(streamId)) {
@@ -2671,12 +2721,11 @@
       reason: reason || 'stopped',
     });
 
-    // Last viewer gone - drop back to the normal, always-on quality rather than keep paying for
-    // the boosted resolution/framerate with nobody watching.
+    // Last viewer gone: queue one cancellation-aware release. If a replacement start arrives
+    // before it executes, requestedStreams makes the release a no-op and the warm capture survives.
     if (requestedStreams.size === 0 && activeConnections.size === 0) {
-      setCaptureQuality(false)
-        .catch((err) => console.error('[Wails] Failed to restore normal capture quality:', err))
-        .finally(() => stopCapturingIfIdle());
+      releaseMultistreamCaptureWhenIdle(requestedStreams, activeConnections)
+        .catch((err) => console.error('[Wails] Failed to release idle multistream capture:', err));
       return;
     }
     stopCapturingIfIdle();
