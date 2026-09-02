@@ -10538,8 +10538,113 @@ assert.match(
 );
 assert.match(
   nui,
-  /if \(activeConnections\.size > 0 \|\| capturingPromise[\s\S]*evidenceRecorder && evidenceRecorder\.state !== 'inactive'/,
+  /if \(requestedStreams\.size > 0 \|\| activeConnections\.size > 0 \|\| capturingPromise[\s\S]*evidenceRecorder && evidenceRecorder\.state !== 'inactive'/,
   "idle teardown must preserve only an active multistream or on-demand evidence recorder",
+);
+const nuiWebrtcLifecycle = blockBetween(
+  nui,
+  "const activeConnections = new Map();",
+  "// =========================================================================\n  // NUI message dispatch",
+);
+assert.match(nuiWebrtcLifecycle, /const requestedStreams = new Set\(\)/);
+assert.match(
+  nuiWebrtcLifecycle,
+  /async function handleStartStream[\s\S]*requestedStreams\.add\(streamId\)[\s\S]*await setCaptureQuality\(true\)[\s\S]*if \(!requestedStreams\.has\(streamId\)\) return/,
+  "a stopped stream must not resume after its asynchronous capture warmup",
+);
+assert.match(
+  nuiWebrtcLifecycle,
+  /async function handleOffer[\s\S]*if \(!requestedStreams\.has\(streamId\)\) return;[\s\S]*await setCaptureQuality\(true\)[\s\S]*if \(!requestedStreams\.has\(streamId\)\) return/,
+  "late offers must not recreate a stream that was already stopped",
+);
+assert.match(
+  nuiWebrtcLifecycle,
+  /async function handleIceCandidate[\s\S]*if \(!requestedStreams\.has\(streamId\)\) return/,
+  "late ICE candidates must not recreate pending state for a stopped stream",
+);
+assert.match(
+  nuiWebrtcLifecycle,
+  /function stopStream[\s\S]*requestedStreams\.delete\(streamId\)[\s\S]*if \(requestedStreams\.size === 0 && activeConnections\.size === 0\)/,
+  "stopping an old stream must not downgrade capture while a replacement is starting",
+);
+const createNuiWebrtcLifecycleForTest = Function(
+  "fetch",
+  "GetParentResourceName",
+  "webrtcBrowserCapability",
+  "setCaptureQuality",
+  "stopCapturingIfIdle",
+  '"use strict";\n' + nuiWebrtcLifecycle +
+    "\nreturn { activeConnections, requestedStreams, pendingRemoteIceCandidates, handleStartStream, handleOffer, handleIceCandidate, stopStream };",
+);
+const testCaptureStream = { getVideoTracks: () => [] };
+let releaseStoppedWarmup;
+const stoppedWarmupMessages = [];
+const stoppedWarmupLifecycle = createNuiWebrtcLifecycleForTest(
+  async (_url, init) => {
+    stoppedWarmupMessages.push(JSON.parse(init.body));
+    return { status: 204 };
+  },
+  () => "Wails",
+  "test-capability",
+  (boosted) => boosted
+    ? new Promise((resolve) => { releaseStoppedWarmup = () => resolve(testCaptureStream); })
+    : Promise.resolve(testCaptureStream),
+  () => {},
+);
+const stoppedWarmup = stoppedWarmupLifecycle.handleStartStream("stopped-during-warmup", [], undefined);
+await Promise.resolve();
+stoppedWarmupLifecycle.stopStream("stopped-during-warmup", "requested");
+await stoppedWarmupLifecycle.handleIceCandidate({}, "stopped-during-warmup");
+releaseStoppedWarmup();
+await stoppedWarmup;
+assert.equal(stoppedWarmupLifecycle.pendingRemoteIceCandidates.size, 0);
+assert.equal(
+  stoppedWarmupMessages.some(({ eventType }) => eventType === "stream_started"),
+  false,
+  "a stream stopped during capture warmup must not come back to life",
+);
+
+const replacementQualityRequests = [];
+const replacementMessages = [];
+const replacementLifecycle = createNuiWebrtcLifecycleForTest(
+  async (_url, init) => {
+    replacementMessages.push(JSON.parse(init.body));
+    return { status: 204 };
+  },
+  () => "Wails",
+  "test-capability",
+  async (boosted) => {
+    replacementQualityRequests.push(boosted);
+    return testCaptureStream;
+  },
+  () => {},
+);
+const supersededStart = replacementLifecycle.handleStartStream("superseded", [], undefined);
+const replacementStart = replacementLifecycle.handleStartStream("replacement", [], undefined);
+replacementLifecycle.stopStream("superseded", "requested");
+await Promise.all([supersededStart, replacementStart]);
+await replacementLifecycle.handleOffer({}, "superseded");
+await replacementLifecycle.handleIceCandidate({}, "superseded");
+assert.deepEqual(
+  replacementQualityRequests,
+  [true, true],
+  "an old stop must not queue a capture downgrade behind a replacement start",
+);
+assert.deepEqual([...replacementLifecycle.requestedStreams], ["replacement"]);
+assert.equal(replacementLifecycle.pendingRemoteIceCandidates.has("superseded"), false);
+assert.equal(
+  replacementMessages.some(
+    ({ eventType, data }) => eventType === "stream_started" && data.streamId === "superseded",
+  ),
+  false,
+  "a superseded start must not report itself as live",
+);
+assert.equal(
+  replacementMessages.some(
+    ({ eventType, data }) => eventType === "stream_started" && data.streamId === "replacement",
+  ),
+  true,
+  "the replacement stream must continue starting without a page refresh",
 );
 assert.doesNotMatch(
   blockBetween(nui, "function stopCapturingIfIdle()", "// =========================================================================\n  // WebRTC:"),

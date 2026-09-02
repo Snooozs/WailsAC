@@ -57,8 +57,8 @@ export function StreamPlayerStats({
           <Button
             type="button"
             variant="ghost"
-            size="icon-sm"
-            className="rounded-none border border-white/10 bg-black/35 font-mono text-xs text-foreground shadow-sm backdrop-blur-md hover:bg-white/10"
+            size="icon-xs"
+            className="size-5 rounded-none border border-white/10 bg-black/35 font-mono text-xs text-foreground shadow-sm backdrop-blur-md hover:bg-white/10"
             aria-label={`View stats for ${player.name}`}
             title={`View stats for ${player.name}`}
           />

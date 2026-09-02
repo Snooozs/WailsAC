@@ -42,7 +42,7 @@ describe("StreamPlayerStats", () => {
     render(<StreamPlayerStats licenseId="license-1" player={player} />);
 
     const trigger = screen.getByRole("button", { name: "View stats for Test Player" });
-    expect(trigger).toHaveClass("rounded-none", "border", "bg-black/35", "backdrop-blur-md");
+    expect(trigger).toHaveClass("size-5", "rounded-none", "border", "bg-black/35", "backdrop-blur-md");
     fireEvent.click(trigger);
 
     const description = screen.getByText("Player stats");

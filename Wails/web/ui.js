@@ -2379,7 +2379,7 @@
   }
 
   function stopCapturingIfIdle() {
-    if (activeConnections.size > 0 || capturingPromise
+    if (requestedStreams.size > 0 || activeConnections.size > 0 || capturingPromise
       || (evidenceRecorder && evidenceRecorder.state !== 'inactive')) return;
     teardownCapture();
   }
@@ -2391,6 +2391,7 @@
   // =========================================================================
 
   const activeConnections = new Map(); // streamId -> RTCPeerConnection
+  const requestedStreams = new Set(); // stream ids that are starting or actively watched
   const streamIceServers = new Map(); // streamId -> RTCIceServer[]
   const pendingRemoteIceCandidates = new Map(); // streamId -> RTCIceCandidateInit[]
   const connectionDisconnectTimers = new Map(); // streamId -> timeout
@@ -2537,6 +2538,7 @@
   }
 
   async function handleStartStream(streamId, iceServers, probeId) {
+    requestedStreams.add(streamId);
     if (iceServers && iceServers.length) streamIceServers.set(streamId, iceServers);
     if (!pendingRemoteIceCandidates.has(streamId)) pendingRemoteIceCandidates.set(streamId, []);
     if (typeof probeId === 'string' && probeId.length > 0 && probeId.length <= 128) {
@@ -2548,12 +2550,15 @@
 
     try {
       await setCaptureQuality(true);
+      if (!requestedStreams.has(streamId)) return;
     } catch (err) {
+      if (!requestedStreams.has(streamId)) return;
       console.error('[Wails] Failed to warm up capture for start_stream:', err);
       sendToClientScript('stream_error', {
         streamId,
         error: 'capture_setup_failed: ' + err.message,
       });
+      stopStream(streamId, 'capture_setup_failed');
       return;
     }
 
@@ -2564,7 +2569,9 @@
     log('webrtc_offer received for', streamId, 'sdp type:', offer && offer.type);
 
     try {
+      if (!requestedStreams.has(streamId)) return;
       const stream = await setCaptureQuality(true);
+      if (!requestedStreams.has(streamId)) return;
       log('capture ready, video tracks on stream:', stream.getVideoTracks().length);
 
       if (activeConnections.has(streamId)) {
@@ -2579,6 +2586,7 @@
       activeConnections.set(streamId, pc);
 
       await pc.setRemoteDescription(offer);
+      if (!requestedStreams.has(streamId) || activeConnections.get(streamId) !== pc) return;
       log('remote description (offer) set for', streamId);
 
       // Browser ICE requests are independent HTTP calls and can overtake the offer. Apply every
@@ -2598,7 +2606,9 @@
         offerToReceiveVideo: false,
         offerToReceiveAudio: false,
       });
+      if (!requestedStreams.has(streamId) || activeConnections.get(streamId) !== pc) return;
       await pc.setLocalDescription(answer);
+      if (!requestedStreams.has(streamId) || activeConnections.get(streamId) !== pc) return;
       log('local description (answer) set for', streamId);
 
       sendToClientScript('answer', {
@@ -2606,6 +2616,7 @@
         streamId,
       });
     } catch (err) {
+      if (!requestedStreams.has(streamId)) return;
       console.error('[Wails] Failed to handle WebRTC offer:', err);
       sendToClientScript('stream_error', {
         streamId,
@@ -2616,6 +2627,7 @@
   }
 
   async function handleIceCandidate(candidate, streamId) {
+    if (!requestedStreams.has(streamId)) return;
     const pc = activeConnections.get(streamId);
     if (!pc || !pc.remoteDescription) {
       const queued = pendingRemoteIceCandidates.get(streamId) || [];
@@ -2637,6 +2649,7 @@
   function stopStream(streamId, reason) {
     log('stopping stream', streamId, 'reason:', reason);
 
+    requestedStreams.delete(streamId);
     const disconnectTimer = connectionDisconnectTimers.get(streamId);
     if (disconnectTimer) clearTimeout(disconnectTimer);
     connectionDisconnectTimers.delete(streamId);
@@ -2660,7 +2673,7 @@
 
     // Last viewer gone - drop back to the normal, always-on quality rather than keep paying for
     // the boosted resolution/framerate with nobody watching.
-    if (activeConnections.size === 0) {
+    if (requestedStreams.size === 0 && activeConnections.size === 0) {
       setCaptureQuality(false)
         .catch((err) => console.error('[Wails] Failed to restore normal capture quality:', err))
         .finally(() => stopCapturingIfIdle());
