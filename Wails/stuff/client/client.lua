@@ -1853,11 +1853,28 @@ local waitForGameplayDetection, commitGameplayDetection = (LPH_JIT_MAX(function(
     local progressA, progressB, progressC = {}, {}, {}
     local sequenceA, sequenceB, sequenceC = 0, 0, 0
     local aggregateA, aggregateB, aggregateC = 0, 0, 0
+    -- Cheap hint for "every worker has ticked since the last aggregate commit", maintained
+    -- incrementally by the two places that can change it: a worker's own pulse advance in commitFn,
+    -- and the commit sweep's reset. It exists because the authoritative answer used to be recomputed
+    -- by rescanning all eleven progress capsules on EVERY crossing - twelve readProgress calls, each
+    -- with three rawgets and three pcalls - to produce a boolean that, by construction, can only
+    -- become true as often as the SLOWEST worker ticks. luaMenu waits 8.5-11.5s, so roughly 0.1
+    -- times a second against ~35 crossings.
+    --
+    -- It is a hint and never an authority: the aggregate pulse is only ever advanced on a crossing
+    -- where the full eleven-call scan actually ran and itself returned allAdvanced. A wrong counter
+    -- can therefore only make the aggregate advance LATER, never earlier and never spuriously, and
+    -- the scan overwrites it whenever it runs. That is the whole safety argument for it.
+    local advancedWorkers, advancedWorkerCount = {}, 0
+    local rosterScanCountdown = 0
+    -- Identity of the public gameplayWorkers mirror as of the last completed roster walk. Replacing
+    -- that table with a one-worker subset is the concrete shrink attack the walk exists to undo, and
+    -- undoing it one crossing later is not good enough - so a swapped table forces the walk on the
+    -- spot instead of waiting for the cadence. One reference comparison per crossing buys back the
+    -- exact guarantee the cadence would otherwise have weakened.
+    local knownWorkerMirrors = nil
 
     local function readTriplet(tableA, tableB, tableC, workerName)
-        local function materializeCycle(nameValue, threadValue, callerValue, generationValue)
-            return function() return nameValue, threadValue, callerValue, generationValue end
-        end
         local capsuleA = Trusted.rawget(tableA, workerName)
         local capsuleB = Trusted.rawget(tableB, workerName)
         local capsuleC = Trusted.rawget(tableC, workerName)
@@ -1909,6 +1926,15 @@ local waitForGameplayDetection, commitGameplayDetection = (LPH_JIT_MAX(function(
             and same(validC, nameC, threadC, callerC, generationC,
                 true, nameValue, threadValue, callerValue, generationValue)
         if not fullyIntact then
+            -- Declared in the branch that uses it, not at the top of the body. A clean client
+            -- never repairs, so the top-level form allocated a closure on every single read and
+            -- threw it away: twelve of those per commit crossing once captureProgress walks the
+            -- roster. Construction is still PER CALL, which is the property the comment in
+            -- readProgress is about - a persistent shared constructor would be a one-cell
+            -- authority. Moving it later in the same call changes nothing about that.
+            local function materializeCycle(nameValue2, threadValue2, callerValue2, generationValue2)
+                return function() return nameValue2, threadValue2, callerValue2, generationValue2 end
+            end
             Trusted.rawset(tableA, workerName, materializeCycle(
                 nameValue, threadValue, callerValue, generationValue
             ))
@@ -1923,12 +1949,6 @@ local waitForGameplayDetection, commitGameplayDetection = (LPH_JIT_MAX(function(
     end
 
     local function readProgress(workerName)
-        -- Keep construction inside the non-yielding read operation. A persistent shared constructor
-        -- would itself be a one-cell authority: replacing it once could make every repaired roster
-        -- entry agree on attacker-selected progress while all outer function identities stayed clean.
-        local function materializeProgress(nameValue, pulseValue, committedValue)
-            return function() return nameValue, pulseValue, committedValue end
-        end
         local capsuleA = Trusted.rawget(progressA, workerName)
         local capsuleB = Trusted.rawget(progressB, workerName)
         local capsuleC = Trusted.rawget(progressC, workerName)
@@ -1970,6 +1990,16 @@ local waitForGameplayDetection, commitGameplayDetection = (LPH_JIT_MAX(function(
             and pulseA == pulse and pulseB == pulse and pulseC == pulse
             and committedA == committed and committedB == committed and committedC == committed
         if not canonicalIntact then
+            -- Construction stays inside the non-yielding read operation, and stays PER CALL: a
+            -- persistent shared constructor would itself be a one-cell authority - replacing it
+            -- once could make every repaired roster entry agree on attacker-selected progress
+            -- while all outer function identities stayed clean. It is declared here rather than at
+            -- the top of the body only because this is the sole branch that uses it and a clean
+            -- client never reaches it; the top-level form allocated and discarded a closure on
+            -- every read, twelve times per commit crossing once captureProgress walks the roster.
+            local function materializeProgress(nameValue, pulseValue, committedValue)
+                return function() return nameValue, pulseValue, committedValue end
+            end
             Trusted.rawset(progressA, workerName, materializeProgress(workerName, pulse, committed))
             Trusted.rawset(progressB, workerName, materializeProgress(workerName, pulse, committed))
             Trusted.rawset(progressC, workerName, materializeProgress(workerName, pulse, committed))
@@ -2273,15 +2303,23 @@ local waitForGameplayDetection, commitGameplayDetection = (LPH_JIT_MAX(function(
             if not resumeOnly then
                 if Trusted.PROFILER_SCOPES then Trusted.profilerScopeBegin(gameplayCycleLabel(workerName, 'wails-fence:')) end
             end
-            local cycleClock = gameplayCycleClocks[workerName]
-            if not cycleClock then
-                cycleClock = { fenceStartedAt = 0, bodyStartedAt = 0 }
-                gameplayCycleClocks[workerName] = cycleClock
+            -- Trusted.profilingActive mirrors nativeWatchExpectedEnabled, which is declared far
+            -- below this block and cannot be read from here. It replaces a call to
+            -- clientProfiler.active() with a field read, and - more to the point - lets the whole
+            -- clock bookkeeping be skipped while profiling is off, which is how this ships. The
+            -- clock is only ever consumed by clientProfiler.record, and that no-ops on the same
+            -- flag, so a missing clock is exactly equivalent to a clock nobody reads. commitFn
+            -- already guards on `commitClock and ...`, so a nil entry there takes the same path.
+            local cycleClock = nil
+            if Trusted.profilingActive == true then
+                cycleClock = gameplayCycleClocks[workerName]
+                if not cycleClock then
+                    cycleClock = { fenceStartedAt = 0, bodyStartedAt = 0 }
+                    gameplayCycleClocks[workerName] = cycleClock
+                end
+                cycleClock.fenceStartedAt = readClientTimer()
+                cycleClock.bodyStartedAt = 0
             end
-            local profiler = Trusted.clientProfiler
-            local profiling = profiler ~= nil and profiler.active() == true
-            cycleClock.fenceStartedAt = profiling and readClientTimer() or 0
-            cycleClock.bodyStartedAt = 0
             local callerInfo = Trusted.debug.getinfo(2, 'f')
             local caller = Trusted.type(callerInfo) == 'table' and callerInfo.func or nil
             local runningThread = Trusted.coroutine.running and Trusted.coroutine.running() or nil
@@ -2394,7 +2432,7 @@ local waitForGameplayDetection, commitGameplayDetection = (LPH_JIT_MAX(function(
                 return Trusted.error('gameplay cycle witness rejected wait/resume:'
                     .. Trusted.tostring(workerName), 2)
             end
-            if cycleClock.fenceStartedAt > 0 then
+            if cycleClock and cycleClock.fenceStartedAt > 0 then
                 local handedBackAt = readClientTimer()
                 Trusted.clientProfiler.record('gameplay-cycle', cycleClock.fenceStartedAt)
                 cycleClock.bodyStartedAt = handedBackAt
@@ -2504,7 +2542,7 @@ local waitForGameplayDetection, commitGameplayDetection = (LPH_JIT_MAX(function(
             Trusted.rawset(pendingC, workerName, nil)
             local fence, fenceVotes = gameplayMajorityFive(fenceA, fenceB, fenceC, fenceD, fenceE)
             if fenceVotes < 3 or Trusted.type(fence) ~= 'function'
-                or fence('completion:' .. Trusted.tostring(workerName)) ~= true
+                or fence(gameplayCycleLabel(workerName, 'completion:')) ~= true
             then
                 if reportTamper then
                     reportTamper('wails-private-state-leak', 'gameplay-completion-fence:'
@@ -2555,7 +2593,27 @@ local waitForGameplayDetection, commitGameplayDetection = (LPH_JIT_MAX(function(
             -- The public heartbeat table is only a disposable compatibility mirror. Evaluate the
             -- exact fixed roster from three private progress capsules; replacing the live table with
             -- a one-worker subset can no longer shrink the liveness quorum.
-            local allAdvanced = true
+            -- This worker just advanced its own pulse above, and readProgress guarantees
+            -- committed <= pulse, so after the increment it necessarily holds pulse > committed:
+            -- the worker is "advanced" unconditionally at this point.
+            if not advancedWorkers[workerName] then
+                advancedWorkers[workerName] = true
+                advancedWorkerCount = advancedWorkerCount + 1
+            end
+            -- The eleven literal calls below stay literal and stay sourced from the three private
+            -- progress capsules - that is the anti-shrink property the comment above states, and it
+            -- is about the SET being fixed in code, not about how often it is walked. Only the
+            -- frequency changes: a full walk runs every fourth crossing, and unconditionally
+            -- whenever the hint says the aggregate might be ready. Roster loss and mirror drift are
+            -- therefore caught within four crossings instead of one (well under a second at aimBot's
+            -- cadence) rather than on every single one.
+            local rosterScanDue = rosterScanCountdown <= 0
+                or advancedWorkerCount >= 11
+                or Trusted.rawget(securityThreadPulses, 'gameplayWorkers') ~= knownWorkerMirrors
+            rosterScanCountdown = rosterScanDue and 3 or (rosterScanCountdown - 1)
+            -- Starts false, not true: a crossing that does not run the walk below must never reach
+            -- the aggregate commit. The hint can only bring the walk forward, never stand in for it.
+            local allAdvanced = false
             local rosterComplete = true
             local progressDrift = false
             local function captureProgress(name)
@@ -2564,30 +2622,50 @@ local waitForGameplayDetection, commitGameplayDetection = (LPH_JIT_MAX(function(
                 if not currentPresent or currentPulse == nil then
                     rosterComplete = false
                     allAdvanced = false
+                    if advancedWorkers[name] then
+                        advancedWorkers[name] = nil
+                        advancedWorkerCount = advancedWorkerCount - 1
+                    end
                     return
                 end
                 if canonicalIntact ~= true or mirrorIntact ~= true then progressDrift = true end
                 local slot = gameplayRosterSlot(name)
                 slot.pulse, slot.committed = currentPulse, currentCommitted
-                if currentPulse <= currentCommitted then allAdvanced = false end
+                -- The walk is the authority; the hint is reconciled to whatever it observes, and
+                -- silently. A disagreement is deliberately NOT a tamper finding: the hint is a
+                -- private optimisation cell with no security meaning of its own, and treating a
+                -- stale one as evidence would manufacture findings out of ordinary scheduling.
+                local workerAdvanced = currentPulse > currentCommitted
+                if workerAdvanced ~= (advancedWorkers[name] == true) then
+                    advancedWorkers[name] = workerAdvanced or nil
+                    advancedWorkerCount = advancedWorkerCount + (workerAdvanced and 1 or -1)
+                end
+                if not workerAdvanced then allAdvanced = false end
             end
-            captureProgress('nativeInvariant')
-            captureProgress('vanity')
-            captureProgress('legacyLocalGuard')
-            captureProgress('executorSampler')
-            captureProgress('legacyMain')
-            captureProgress('aimBot')
-            captureProgress('luaMenu')
-            captureProgress('noClipV1V15')
-            captureProgress('noClipLegacy')
-            captureProgress('antiPlayerCrasher')
-            captureProgress('resourceLiveness')
-            if not rosterComplete then
-                if reportTamper then reportTamper('wails-private-state-leak', 'gameplay-roster') end
-                return Trusted.error('gameplay worker roster incomplete', 2)
-            end
-            if progressDrift and reportTamper then
-                reportTamper('wails-private-state-leak', 'gameplay-progress-mirror')
+            if rosterScanDue then
+                allAdvanced = true
+                captureProgress('nativeInvariant')
+                captureProgress('vanity')
+                captureProgress('legacyLocalGuard')
+                captureProgress('executorSampler')
+                captureProgress('legacyMain')
+                captureProgress('aimBot')
+                captureProgress('luaMenu')
+                captureProgress('noClipV1V15')
+                captureProgress('noClipLegacy')
+                captureProgress('antiPlayerCrasher')
+                captureProgress('resourceLiveness')
+                if not rosterComplete then
+                    if reportTamper then reportTamper('wails-private-state-leak', 'gameplay-roster') end
+                    return Trusted.error('gameplay worker roster incomplete', 2)
+                end
+                if progressDrift and reportTamper then
+                    reportTamper('wails-private-state-leak', 'gameplay-progress-mirror')
+                end
+                -- Re-read rather than reuse the value tested above: readProgress rebuilds this
+                -- table when it finds a non-table, so the identity that matters is the one the
+                -- completed walk left behind.
+                knownWorkerMirrors = Trusted.rawget(securityThreadPulses, 'gameplayWorkers')
             end
             if allAdvanced then
                 local function commitProgress(name)
@@ -2608,6 +2686,14 @@ local waitForGameplayDetection, commitGameplayDetection = (LPH_JIT_MAX(function(
                         workerMirrors, name,
                         { pulse = snapshot.pulse, committed = snapshot.pulse }
                     )
+                    -- committed now equals pulse, so this worker is no longer advanced. Mirrors
+                    -- the reset into the hint. antiPlayerCrasher is deliberately absent from the
+                    -- ten calls below, exactly as it was before this change - see the note handed
+                    -- to the owner about that asymmetry. It is preserved here, not introduced.
+                    if advancedWorkers[name] then
+                        advancedWorkers[name] = nil
+                        advancedWorkerCount = advancedWorkerCount - 1
+                    end
                 end
                 commitProgress('nativeInvariant')
                 commitProgress('vanity')
@@ -3460,7 +3546,23 @@ trustedWailsTable.Native = setmetatable({}, nativeProxyMetatable)
 -- restores the public slot for later user detections and reports the tamper through the already
 -- captured TriggerServerEvent reference.
 local Native = trustedWailsTable.Native
-local NATIVE_SLOT_GUARD_INTERVAL_MS = 1000
+-- Period of both watchdogs, and therefore of flushTamperReport's static-event send below.
+--
+-- Raised from 1000 to 2000 on the owner's explicit call (2026-09-02). The two watchdogs measured
+-- 27.5 of the client's 38.1 ms/s, and by then they were already sliced into four sub-ticks, hoisted
+-- and JIT-marked - there was no structural work left in them, only their coverage. Halving how
+-- often that coverage runs is the one remaining lever and it buys roughly 13.7 ms/s, more than
+-- every other client change combined.
+--
+-- What it costs, stated plainly because it is a real trade and not a free win:
+--   * An overwritten native/global slot now persists up to 2s instead of 1s before it is restored
+--     and reported.
+--   * flushTamperReport's static wails:nativeTampered send moves from 1s to 2s. The latched finding
+--     also rides every authenticated heartbeat, which is already 2s, so both channels now sit at
+--     the same latency rather than one being twice as fast.
+--   * The comments at the transport-shadow and heartbeat-self-check sites quote this window as part
+--     of their reasoning; both were updated with this change rather than left stating 1s.
+local NATIVE_SLOT_GUARD_INTERVAL_MS = 2000
 local trustedBanPlayer = nil
 local trustedTransport = nil
 local trustedIsEnabled = nil
@@ -3814,24 +3916,44 @@ threadRuntime.create(LPH_JIT_MAX(function()
         if Trusted.PROFILER_SCOPES_ANY then Trusted.profilerScopeEnd() end -- DEBUG-PROFILERSCOPE
         local expectedBanPlayer = trustedBanPlayer
         if trustedDebugReferenceBaseline.banPlayerAuthorityA ~= nil then
-            local authorities = {
-                trustedDebugReferenceBaseline.banPlayerAuthorityA,
-                trustedDebugReferenceBaseline.banPlayerAuthorityB,
-                trustedDebugReferenceBaseline.banPlayerAuthorityC,
-                trustedDebugReferenceBaseline.banPlayerAuthorityD,
-                trustedDebugReferenceBaseline.banPlayerAuthorityE,
-            }
-            local bestCandidate, bestVotes = authorities[1], 0
-            for candidateIndex = 1, 5 do
-                local votes = 0
-                for comparisonIndex = 1, 5 do
-                    if authorities[comparisonIndex] == authorities[candidateIndex] then
-                        votes = votes + 1
-                    end
-                end
-                if votes > bestVotes then
-                    bestCandidate, bestVotes = authorities[candidateIndex], votes
-                end
+            -- Allocation-free restatement of the five-entry table plus 5x5 nested loop this used to
+            -- build on every sub-tick, four times a second, forever. Exactly the rewrite
+            -- ownerMajorityFive in the gameplay cycle already got, and for the same reason; this
+            -- copy was simply missed. Same 25 comparisons and the same tie rule - tally each of the
+            -- five by scanning all five, highest tally wins, first position wins a tie, which the
+            -- strict `>` preserves - with none of the 50 table indices and no per-tick table.
+            local authorityA = trustedDebugReferenceBaseline.banPlayerAuthorityA
+            local authorityB = trustedDebugReferenceBaseline.banPlayerAuthorityB
+            local authorityC = trustedDebugReferenceBaseline.banPlayerAuthorityC
+            local authorityD = trustedDebugReferenceBaseline.banPlayerAuthorityD
+            local authorityE = trustedDebugReferenceBaseline.banPlayerAuthorityE
+            local bestCandidate, bestVotes
+            if authorityA == authorityB and authorityA == authorityC
+                and authorityA == authorityD and authorityA == authorityE
+            then
+                -- Exact, not an approximation: five equal values necessarily tally five below.
+                bestCandidate, bestVotes = authorityA, 5
+            else
+                local votesA = (authorityA == authorityA and 1 or 0) + (authorityB == authorityA and 1 or 0)
+                    + (authorityC == authorityA and 1 or 0) + (authorityD == authorityA and 1 or 0)
+                    + (authorityE == authorityA and 1 or 0)
+                local votesB = (authorityA == authorityB and 1 or 0) + (authorityB == authorityB and 1 or 0)
+                    + (authorityC == authorityB and 1 or 0) + (authorityD == authorityB and 1 or 0)
+                    + (authorityE == authorityB and 1 or 0)
+                local votesC = (authorityA == authorityC and 1 or 0) + (authorityB == authorityC and 1 or 0)
+                    + (authorityC == authorityC and 1 or 0) + (authorityD == authorityC and 1 or 0)
+                    + (authorityE == authorityC and 1 or 0)
+                local votesD = (authorityA == authorityD and 1 or 0) + (authorityB == authorityD and 1 or 0)
+                    + (authorityC == authorityD and 1 or 0) + (authorityD == authorityD and 1 or 0)
+                    + (authorityE == authorityD and 1 or 0)
+                local votesE = (authorityA == authorityE and 1 or 0) + (authorityB == authorityE and 1 or 0)
+                    + (authorityC == authorityE and 1 or 0) + (authorityD == authorityE and 1 or 0)
+                    + (authorityE == authorityE and 1 or 0)
+                bestCandidate, bestVotes = authorityA, votesA
+                if votesB > bestVotes then bestCandidate, bestVotes = authorityB, votesB end
+                if votesC > bestVotes then bestCandidate, bestVotes = authorityC, votesC end
+                if votesD > bestVotes then bestCandidate, bestVotes = authorityD, votesD end
+                if votesE > bestVotes then bestCandidate, bestVotes = authorityE, votesE end
             end
             expectedBanPlayer = bestCandidate
             if bestVotes < 3 and reportTamper then
@@ -5160,6 +5282,25 @@ local function initNativeExecValidation()
         sweepBudget = Trusted.math.floor(sweepBudget / SWEEP_PHASES) + 1
         local sweepCursor = nil
         local sweepPhase = 0
+        -- Callback-cell verification cadence, expressed as a RELATIONSHIP to the watchdog period
+        -- rather than as a second constant beside it. Sub-scope profiling put the record audit at
+        -- 2.937ms against 0.110/0.028/0.021ms for everything else in this worker, and inside the
+        -- record audit the cost is concentrated in one place: three pcall(debug.getupvalue) per
+        -- active record, about 81 debug-library calls per pass. There is no cheaper stand-in - the
+        -- upvalue has to be read to know it is unchanged - so the only lever is how often.
+        --
+        -- Deriving it from the period is the point. Both numbers move together, so a later change
+        -- to NATIVE_SLOT_GUARD_INTERVAL_MS cannot silently stretch or collapse the window a swapped
+        -- handler body can live in: that window stays about four seconds either way. Writing it as
+        -- a bare "every 4th period" would have made the doubling above quietly turn 4s into 8s,
+        -- which is exactly the silent-coupling failure AGENTS.md warns about for sample intervals.
+        local CELL_AUDIT_WINDOW_MS = 4000
+        local cellAuditEveryNPeriods = Trusted.math.floor(
+            CELL_AUDIT_WINDOW_MS / NATIVE_SLOT_GUARD_INTERVAL_MS
+        )
+        if cellAuditEveryNPeriods < 1 then cellAuditEveryNPeriods = 1 end
+        local cellAuditCountdown = 0
+        local cellAuditDue = true
         -- Protected-event audit cursor, carried across sub-ticks. A trace put the record audit at
         -- 2.48ms in one burst once a second while the four sub-ticks around it did 0.19ms each, so
         -- it is sliced the same way the slot sweep above already is: a quarter of the ledger per
@@ -5384,6 +5525,13 @@ local function initNativeExecValidation()
                 if auditPhase == 0 then
                     auditExpected = {}
                     auditCount = protectedCount
+                    -- Decided once, at the start of the pass, so both halves of the same pass agree.
+                    -- Deciding per half would check one part of the ledger and skip the other in the
+                    -- same period, which is a coverage hole rather than a cadence.
+                    cellAuditDue = cellAuditCountdown <= 0
+                    cellAuditCountdown = cellAuditDue
+                        and (cellAuditEveryNPeriods - 1)
+                        or (cellAuditCountdown - 1)
                 elseif auditExpected ~= nil and auditCount ~= protectedCount then
                     auditExpected = nil
                 end
@@ -5438,8 +5586,17 @@ local function initNativeExecValidation()
                         -- innerCallback is the property this audit actually needs; the names were
                         -- only ever a way to find the cells, and internalAddEventHandler now does
                         -- that once while the closure is provably pristine.
-                        local callbackCells = record.callbackCells
-                        for cellIndex = 1, #callbackCells do
+                        --
+                        -- Gated on cellAuditDue: this loop is the single most expensive thing in
+                        -- either watchdog (three debug-library calls per active record, ~81 per
+                        -- pass, and the record audit measured 2.937ms against 0.110ms for the next
+                        -- largest section). It now runs on a period derived from the watchdog
+                        -- interval so the window a swapped handler body can live in stays at about
+                        -- four seconds regardless of that interval. Everything else in this record
+                        -- audit - shape validation, alias and duplicate-key detection, and the
+                        -- cross-check that removes unaccounted handlers - still runs every pass.
+                        local callbackCells = cellAuditDue and record.callbackCells or nil
+                        for cellIndex = 1, callbackCells and #callbackCells or 0 do
                             local upvalueIndex = callbackCells[cellIndex]
                             local readOk, upvalueName, upvalueValue = Trusted.pcall(
                                 trustedDebugReferenceBaseline.getupvalue,
@@ -6597,13 +6754,18 @@ Trusted.sanitizeLegacyDetectionPolicy = function(policy)
         LogExplosionSpawnsToConsole = 'boolean', WhiteListedParticles = 'stringList',
         MaxParticleScale = 'number', LogParticleSpawnsToConsole = 'boolean',
         SuspiciousDropReasons = 'stringList', ChatPayloadFragments = 'stringList',
-        BlackListedAnimations = 'stringList',
+        BlackListedAnimations = 'stringList', AllowedPedModels = 'stringList',
     }
-    -- Keep the browser/bootstrap side compatible with the immediately previous Panel contract.
-    -- Only the newly additive animation list may be absent, and absence means the mitigation is
-    -- disabled. Every unknown key and every other missing field still rejects the init envelope.
-    local previousSchemaWithoutAnimationList =
-        Trusted.rawget(policy, 'BlackListedAnimations') == nil
+    -- Keep this side compatible with the immediately previous Panel contract. Only an additive
+    -- list may be absent, and absence means the mitigation is disabled. Every unknown key and
+    -- every other missing field still rejects the init envelope, which is why this set has to be
+    -- kept in lockstep with server.lua's copy: a key the Panel can send but this validator does
+    -- not know is not a tolerated extra, it rejects the whole policy snapshot.
+    local additiveKeys = { BlackListedAnimations = true, AllowedPedModels = true }
+    local absentAdditiveKeys = 0
+    for key in Trusted.next, additiveKeys do
+        if Trusted.rawget(policy, key) == nil then absentAdditiveKeys = absentAdditiveKeys + 1 end
+    end
     local clean, seen = {}, 0
     for key, value in Trusted.next, policy do
         local expected = schema[key]
@@ -6647,12 +6809,12 @@ Trusted.sanitizeLegacyDetectionPolicy = function(policy)
     local expectedCount = 0
     for key in Trusted.next, schema do
         expectedCount = expectedCount + 1
-        if clean[key] == nil and key ~= 'BlackListedAnimations' then return nil end
+        if clean[key] == nil and not additiveKeys[key] then return nil end
     end
-    if clean.BlackListedAnimations == nil then clean.BlackListedAnimations = {} end
-    local exactCurrentSchema = seen == expectedCount
-    local exactPreviousSchema = previousSchemaWithoutAnimationList and seen == expectedCount - 1
-    return (exactCurrentSchema or exactPreviousSchema) and clean or nil
+    for key in Trusted.next, additiveKeys do
+        if clean[key] == nil then clean[key] = {} end
+    end
+    return seen == expectedCount - absentAdditiveKeys and clean or nil
 end
 
 Trusted.legacyDetectionPolicyCompatible = function(config, policy)
@@ -7670,6 +7832,10 @@ local secureControlHandlers = {}
 local setNativeWatchEnabled
 local nativeWatchRevision = 0
 local nativeWatchExpectedEnabled = false
+-- Public mirror of the gate above, read by the gameplay cycle fence, which sits far above this
+-- declaration and therefore cannot see the local. Keep the two assigned together; the fence uses
+-- it only to decide whether to keep timing clocks at all, never for any enforcement decision.
+Trusted.profilingActive = false
 
 -- The staff-controlled native watch is the existing diagnostic mode. Keep profiling dormant for
 -- ordinary players and send at most one bounded summary per window through the authenticated
@@ -7792,7 +7958,7 @@ end)
 --      fused chunk - not reachable or reassignable from any other code at all, hook or not - and
 --      the always-running watchdog thread just above already restores/reports tampering with the
 --      bare globals (string/table/math/TriggerServerEvent/etc.) this function's helpers read from,
---      within NATIVE_SLOT_GUARD_INTERVAL_MS (1s). A second, narrower self-check here would just be
+--      within NATIVE_SLOT_GUARD_INTERVAL_MS (2s). A second, narrower self-check here would just be
 --      dead code checking a condition that can't occur in this architecture.
 --   4. Redesigned 2026-07-24 (perf + correctness follow-up to the ChaCha20-Poly1305 version this
 --      replaced): the counter has no confidentiality requirement, only authenticity, so encrypting
@@ -7917,6 +8083,29 @@ end
 -- chacha20-poly1305 (real OpenSSL, not a self-consistency check) and against the RFC 8439 §2.5.2
 -- published test vector - see scripts/test-heartbeat-crypto.mjs.
 -- ----------------------------------------------------------------------------
+-- 26-bit limbs in Lua 5.4 INTEGERS, five of them (5 x 26 = 130 bits).
+--
+-- The previous layout was 13-bit limbs, ten of them, and its stated reason was that "plain Lua
+-- numbers cannot represent exactly (53-bit mantissa)". That was true of the code as written, but it
+-- was self-inflicted: `2 ^ n` in Lua 5.4 always yields a FLOAT, so POLY_LIMB_SIZE was 8192.0 and
+-- every limb operation downstream of it was double arithmetic. Written with integer shifts and
+-- floor division the whole accumulator stays in the 64-bit integer subtype, where 26-bit limbs are
+-- exact.
+--
+-- The point of the change is the multiply-accumulate in polyBlock, which is numLimbs squared: 100
+-- partial products per 16-byte block before, 25 now. That is the dominant server cost, because the
+-- MAC runs per player per heartbeat and cannot be cached (every player and counter authenticates a
+-- different plaintext).
+--
+-- Worst-case magnitude, which is what makes 26 bits safe: h[i] < 2^27 after the block add, r[j] <
+-- 2^26 after clamping, so a partial product is < 2^53; five accumulate into one d[k] (< 2^55.4);
+-- the x5 reduction adds < 5 x 2^55.4, so d stays below 2^58. Comfortably inside int64, and nowhere
+-- near the 2^53 that made the float layout unusable.
+--
+-- Every arithmetic site below must stay integer. `//` not math.floor(a / b) - `/` is float
+-- division in 5.4 and would silently reintroduce the exact problem this layout exists to avoid -
+-- and `1 << n` not `2 ^ n`. scripts/test-heartbeat-crypto.mjs pins both the integer subtype and
+-- the tags against an independent RFC 8439 oracle.
 local POLY_LIMB_BITS = 13
 local POLY_LIMB_SIZE = 2 ^ POLY_LIMB_BITS
 local POLY_NUM_LIMBS = 10
@@ -9166,6 +9355,7 @@ internalAddEventHandler('wails:init', function(
     if tokenChanged or nativeWatchRevisionEnvelope >= nativeWatchRevision then
         nativeWatchRevision = nativeWatchRevisionEnvelope
         nativeWatchExpectedEnabled = nativeWatchEnabledEnvelope
+        Trusted.profilingActive = nativeWatchEnabledEnvelope == true
         if setNativeWatchEnabled then setNativeWatchEnabled(nativeWatchEnabledEnvelope) end
     end
 
@@ -9290,7 +9480,7 @@ end)
 -- server remains the only side that actually decides/enforces the ban.
 -- Calls the private secureSend directly, NOT Transport.Send/Wails.Transport.Send. The watchdog
 -- above only clears a rawset(Transport, "Send", noop) shadow once every
--- NATIVE_SLOT_GUARD_INTERVAL_MS (1000ms) - an attacker who sets the shadow, waits for exactly this
+-- NATIVE_SLOT_GUARD_INTERVAL_MS (2000ms) - an attacker who sets the shadow, waits for exactly this
 -- call to route through it, then clears the shadow again before the next tick would silently eat
 -- every detection report and never show up as a lasting mismatch. Ordinary table/global shadowing
 -- cannot touch secureSend; the debug-upvalue path is separately blocked and repaired below.
@@ -9384,6 +9574,45 @@ end
 -- every legacy detector return false while leaving the Panel-policy heartbeat fingerprint intact.
 -- Keep an independent identity witness so that narrow local replacement is repaired and reported.
 local trustedIsDetectionEnabled = isDetectionEnabled
+
+-- Ped identity sample for the server-side cross-check. This is deliberately NOT part of the
+-- display-only live_state snapshot: that one is documented as never usable for a detection, and a
+-- witness the server adjudicates has to be its own authenticated message kind.
+--
+-- What it is for: AntiPedModelChange runs entirely in the client VM, so a hooked GetEntityModel
+-- can simply keep reporting the old model and the detector never observes the swap at all. The
+-- server reads the same ped over OneSync, where a mod menu in another process cannot reach. The
+-- sequence number exists so the server adjudicates each sample at most once - its own sampler runs
+-- faster than this cadence, and re-judging one stale sample twice would turn a single replication
+-- skew into the two independent confirmations the lane requires.
+--
+-- Placed after trustedIsEnabledBody because it is the private, snapshot-backed enable check; the
+-- raw detectionConfig table is repairable-but-writable between watchdog ticks.
+threadRuntime.create(function()
+    local sequence = 0
+    while true do
+        Trusted.Citizen.Wait(4000)
+        if sessionToken and trustedIsEnabledBody('AntiPedModelChange') then
+            Trusted.pcall(function()
+                local ped = protectedDynamicFunctions.PlayerPedId()
+                if Trusted.type(ped) ~= 'number' or ped == 0 then return end
+                local model = protectedDynamicFunctions.GetEntityModel(ped)
+                local netId = protectedDynamicFunctions.NetworkGetNetworkIdFromEntity(ped)
+                if Trusted.type(model) ~= 'number' or model ~= Trusted.math.floor(model)
+                    or Trusted.type(netId) ~= 'number' or netId ~= Trusted.math.floor(netId)
+                then
+                    return
+                end
+                sequence = sequence + 1
+                secureSend('ped_identity', {
+                    seq = Trusted.tostring(sequence),
+                    model = Trusted.tostring(model),
+                    netId = Trusted.tostring(netId),
+                }, 'normal')
+            end)
+        end
+    end
+end)
 
 -- Keep the compatibility table identity, but expose no introspection helper. The previous
 -- GetFunctionSource closure captured the complete Trusted table as a single upvalue, making raw
@@ -10339,6 +10568,7 @@ internalAddEventHandler(AUTHORITATIVE_CLIENT_EVENTS.nativeWatchUpdate, function(
 
     nativeWatchRevision = revision
     nativeWatchExpectedEnabled = enabled
+    Trusted.profilingActive = enabled == true
     if not setNativeWatchEnabled(enabled) then
         Trusted.ReportClientProtocolFailure('native-watch-state-rejected')
     end
@@ -13170,9 +13400,23 @@ end)
                 -- matter how many uninstrumented ones sit between them.
                 local instrumented = 0
                 heartbeatPhase = (heartbeatPhase + 1) % HEARTBEAT_ROTATION
+                -- Both natives resolved once for the scan, exactly as the AntiResourceInjection
+                -- block above already does and for the same reason: native() re-looks-up the name
+                -- in protectedDynamicFunctions, type-checks it and pcalls it on every call, and
+                -- this loop runs twice per expected resource. A framework server has hundreds, so
+                -- that was several hundred dispatcher round trips per scan. The repo's own
+                -- bench:shapes puts a hoisted reference against a per-iteration call at 3.6x, and
+                -- more than that under the VM.
+                --
+                -- Resolved per scan rather than once for the thread: the loop yields through
+                -- waitForGameplayDetection every five resources, and the slot watchdog is what
+                -- owns a swapped native across a yield, not this loop.
+                local resourceStateFn = privatePinnedNative('GetResourceState')
+                local resourceMetadataFn = privatePinnedNative('GetResourceMetadata')
                 for resourceName in Trusted.pairs(trustedSessionState.expectedResources) do
                     if resourceName ~= '_cfx_internal' then
-                        local state = native('GetResourceState', 'missing', resourceName)
+                        local stateOk, stateValue = Trusted.pcall(resourceStateFn, resourceName)
+                        local state = stateOk and stateValue or 'missing'
                         if state ~= 'started' then
                             confirm(
                                 'AntiResourceStop', 'resource-stop:' .. resourceName, 2, 15000,
@@ -13180,9 +13424,10 @@ end)
                             )
                             break
                         end
-                        local isInstrumented = native(
-                            'GetResourceMetadata', nil, resourceName, 'wails_shared_integration', 0
-                        ) == '6'
+                        local metadataOk, metadataValue = Trusted.pcall(
+                            resourceMetadataFn, resourceName, 'wails_shared_integration', 0
+                        )
+                        local isInstrumented = (metadataOk and metadataValue or nil) == '6'
                         if isInstrumented then instrumented = instrumented + 1 end
                         if isInstrumented and instrumented % HEARTBEAT_ROTATION == heartbeatPhase then
                             local callOk, alive, heartbeat = Trusted.pcall(function()

@@ -290,6 +290,25 @@ local WailsSessionSecurityPrivate = {
     clientMovementWitnessTtlMs = 5000,
     clientMovementWitnessBudget = 4,
     clientMovementWitnessWindowMs = 60000,
+    -- Client-observed appearance witnesses. Same construction and the same reasoning as the
+    -- movement witness above, for the same structural reason: `SetPlayerModel` is a client-only
+    -- native, so the server-side wrapper in shared.lua can never see it and no `appearance` action
+    -- window can ever exist for a skin change. AntiPedModelChange's grant category was therefore
+    -- unreachable in practice and every framework character load - the mp_f_freemode_01 ->
+    -- mp_m_freemode_01 pair a spawn/multicharacter flow produces - reached enforcement ungranted.
+    -- Bounds are deliberately tighter than the movement witness: only the AntiPedModelChange lane
+    -- may consume one, three per rolling minute is far above any legitimate skin flow, and the TTL
+    -- covers the detector's own two-sample confirmation (a transition is observed, then re-checked
+    -- up to 5s later) without leaving a standing exemption.
+    clientAppearanceWitnesses = {},
+    clientAppearanceWitnessTtlMs = 9000,
+    clientAppearanceWitnessBudget = 3,
+    clientAppearanceWitnessWindowMs = 60000,
+    -- Latest authenticated client ped identity sample per player, for the OneSync cross-check.
+    -- Client-authored by definition: that is the point, the lane compares this claim against the
+    -- server's own replicated read. It is never used as a positive assertion about anything.
+    pedIdentitySamples = {},
+    pedIdentitySampleFreshnessMs = 9000,
     -- Detection types no bypass may ever exempt, whatever a group says. Enforcement already
     -- refuses them structurally - both report lanes return before the exemption check, the
     -- heartbeat tamper witness never consults it, and manual bans go straight to the pipeline -
@@ -1169,13 +1188,19 @@ function WailsSessionSecurityPrivate.validateLegacyDetectionPolicy(policy)
         LogExplosionSpawnsToConsole = 'boolean', WhiteListedParticles = 'stringList',
         MaxParticleScale = 'number', LogParticleSpawnsToConsole = 'boolean',
         SuspiciousDropReasons = 'stringList', ChatPayloadFragments = 'stringList',
-        BlackListedAnimations = 'stringList',
+        BlackListedAnimations = 'stringList', AllowedPedModels = 'stringList',
     }
-    -- BlackListedAnimations was the first additive key in this otherwise exact contract. During
-    -- its rollout the newer Resource received one snapshot from the previous Panel: that snapshot
-    -- still carried every established field, but not this one. Treat exactly that omission as the
-    -- safe disabled value. Unknown keys and every other missing field remain fail-closed.
-    local previousSchemaWithoutAnimationList = rawget(policy, 'BlackListedAnimations') == nil
+    -- Additive keys. This contract is otherwise exact, and during the rollout of an additive field
+    -- a newer Resource routinely receives one snapshot from the previous Panel: it carries every
+    -- established field but not the new one. Treat exactly that omission as the safe disabled
+    -- value. Unknown keys and every other missing field remain fail-closed. BlackListedAnimations
+    -- was the first; the set exists because hardcoding a single name meant the second one could
+    -- not be added without breaking the first server that was mid-rollout.
+    local additiveKeys = { BlackListedAnimations = true, AllowedPedModels = true }
+    local absentAdditiveKeys = 0
+    for key in pairs(additiveKeys) do
+        if rawget(policy, key) == nil then absentAdditiveKeys = absentAdditiveKeys + 1 end
+    end
     local clean, seen = {}, 0
     for key, value in pairs(policy) do
         local expected = schema[key]
@@ -1213,12 +1238,12 @@ function WailsSessionSecurityPrivate.validateLegacyDetectionPolicy(policy)
     local expectedCount = 0
     for key in pairs(schema) do
         expectedCount = expectedCount + 1
-        if clean[key] == nil and key ~= 'BlackListedAnimations' then return nil end
+        if clean[key] == nil and not additiveKeys[key] then return nil end
     end
-    if clean.BlackListedAnimations == nil then clean.BlackListedAnimations = {} end
-    local exactCurrentSchema = seen == expectedCount
-    local exactPreviousSchema = previousSchemaWithoutAnimationList and seen == expectedCount - 1
-    return (exactCurrentSchema or exactPreviousSchema) and clean or nil
+    for key in pairs(additiveKeys) do
+        if clean[key] == nil then clean[key] = {} end
+    end
+    return seen == expectedCount - absentAdditiveKeys and clean or nil
 end
 function WailsSessionSecurityPrivate.legacyDetectionPolicyCompatible(config, policy)
     if type(config) ~= 'table' or type(policy) ~= 'table' then return false end
@@ -1262,7 +1287,7 @@ function WailsSessionSecurityPrivate.disabledLegacyDetectionPolicyFallback()
         ExplosionWindowMs = 5000, CancelAllExplosions = false, CancelAllFires = false,
         LogExplosionSpawnsToConsole = false, WhiteListedParticles = {}, MaxParticleScale = 10,
         LogParticleSpawnsToConsole = false, SuspiciousDropReasons = {}, ChatPayloadFragments = {},
-        BlackListedAnimations = {},
+        BlackListedAnimations = {}, AllowedPedModels = {},
     }
 end
 function WailsSessionSecurityPrivate.recordDetectionConfigSnapshot(config, revision)
@@ -1636,6 +1661,75 @@ function WailsSessionSecurityPrivate.hasClientReportActionWindow(target, detecti
     end
     return false
 end
+-- Owner-curated ped models that must never be adjudicated as a model swap. Memoised on the
+-- policy table's identity, the same key applyPolicySnapshot already replaces on every accepted
+-- commit including the ones that do not advance a revision. A numeric entry is a raw hash and is
+-- not hashed a second time, matching policyHashSet's rule for every other model list.
+WailsSessionSecurityPrivate.allowedPedModelCache = { policy = nil, set = {} }
+function WailsSessionSecurityPrivate.isAllowedPedModel(hash)
+    if type(hash) ~= 'number' or hash ~= math.floor(hash) then return false, nil end
+    local policy = WailsSessionSecurityPrivate.legacyDetectionPolicy
+    local cache = WailsSessionSecurityPrivate.allowedPedModelCache
+    if cache.policy ~= policy then
+        local set = {}
+        local values = type(policy) == 'table' and policy.AllowedPedModels or nil
+        if type(values) == 'table' then
+            for index = 1, #values do
+                local entry = values[index]
+                local resolved = nil
+                if type(entry) == 'number' then
+                    resolved = entry
+                elseif type(entry) == 'string' and #entry > 0 then
+                    local numeric = tonumber(entry)
+                    if numeric and numeric == math.floor(numeric)
+                        and numeric >= -2147483648 and numeric <= 4294967295
+                    then
+                        resolved = numeric
+                    else
+                        local hashOk, hashed = pcall(GetHashKey, entry)
+                        if hashOk and type(hashed) == 'number' then resolved = hashed end
+                    end
+                end
+                if type(resolved) == 'number' and resolved == math.floor(resolved) then
+                    if resolved < 0 then resolved = resolved + 4294967296 end
+                    if resolved >= 0 and resolved <= 4294967295 and set[resolved] == nil then
+                        set[resolved] = entry
+                    end
+                end
+            end
+        end
+        cache = { policy = policy, set = set }
+        WailsSessionSecurityPrivate.allowedPedModelCache = cache
+    end
+    local normalized = hash
+    if normalized < 0 then normalized = normalized + 4294967296 end
+    local matched = cache.set[normalized]
+    return matched ~= nil, matched
+end
+-- AntiPedModelChange is the one client report whose grant category is structurally unreachable:
+-- SetPlayerModel exists only in the client VM, so shared.lua's server-side wrapper never sees it
+-- and no `appearance` action window can be issued. Both escapes below are therefore evaluated for
+-- this detection alone, in order of strength: the server's own OneSync read of what the player
+-- actually is, then the bounded client witness. Neither is reachable from any other detection.
+function WailsSessionSecurityPrivate.pedModelReportSuppressed(target)
+    local pedOk, ped = trustedPcall(GetPlayerPed, target)
+    if pedOk and type(ped) == 'number' and ped ~= 0 then
+        local modelOk, model = trustedPcall(GetEntityModel, ped)
+        if modelOk and type(model) == 'number' and model ~= 0 then
+            local allowed, entry = WailsSessionSecurityPrivate.isAllowedPedModel(model)
+            if allowed then
+                return true, ('server-observed model %s is allowlisted (%s)'):format(
+                    tostring(model),
+                    tostring(entry)
+                )
+            end
+        end
+    end
+    if WailsSessionSecurityPrivate.consumeClientAppearanceWitness(target) then
+        return true, 'an instrumented resource announced SetPlayerModel'
+    end
+    return false, nil
+end
 -- Record one client-observed movement witness. Every caller-supplied value has already been bound
 -- to the unforgeable `source` plus the live token/transport/connection identity before this point;
 -- the resource name was verified against the live installer marker. The only thing this adds is a
@@ -1711,6 +1805,73 @@ function WailsSessionSecurityPrivate.consumeClientMovementWitness(target)
     logPlayerDev(target, ('movement witness consumed (%d/%d in window, from %s)'):format(
         state.spent,
         WailsSessionSecurityPrivate.clientMovementWitnessBudget,
+        tostring(state.resource or 'unknown')
+    ))
+    return true
+end
+-- Appearance counterpart of the two functions above. Kept as its own pair rather than a shared
+-- parameterised helper on purpose: the two categories must not be able to spend each other's
+-- budget, and a future change to one must not silently widen the other.
+function WailsSessionSecurityPrivate.recordClientAppearanceWitness(target, originResource)
+    local epoch = WailsSessionSecurityPrivate.connectionEpochs[target]
+    if epoch == nil then return false end
+    local now = GetGameTimer()
+    local state = WailsSessionSecurityPrivate.clientAppearanceWitnesses[target]
+    if type(state) ~= 'table' or state.connectionEpoch ~= epoch
+        or WailsSessionSecurityPrivate.timerElapsed(now, state.windowStartedAt)
+            >= WailsSessionSecurityPrivate.clientAppearanceWitnessWindowMs
+    then
+        state = { connectionEpoch = epoch, windowStartedAt = now, spent = 0 }
+        WailsSessionSecurityPrivate.clientAppearanceWitnesses[target] = state
+    end
+    state.expiresAt = (now + WailsSessionSecurityPrivate.clientAppearanceWitnessTtlMs)
+        % WailsSessionSecurityPrivate.timerModulus
+    state.resource = type(originResource) == 'string' and originResource:sub(1, 128) or nil
+    return true
+end
+function WailsSessionSecurityPrivate.consumeClientAppearanceWitness(target)
+    local function refuse(reason)
+        logPlayerDev(target, 'appearance witness refused: ' .. reason)
+        return false
+    end
+    local state = WailsSessionSecurityPrivate.clientAppearanceWitnesses[target]
+    if type(state) ~= 'table'
+        or state.connectionEpoch ~= WailsSessionSecurityPrivate.connectionEpochs[target]
+        or type(state.expiresAt) ~= 'number'
+    then
+        return refuse('none recorded (the resource changing the ped model is not shared-instrumented)')
+    end
+    local now = GetGameTimer()
+    if WailsSessionSecurityPrivate.timerReached(now, state.expiresAt) then
+        state.expiresAt = nil
+        return refuse(('expired after %dms TTL'):format(
+            WailsSessionSecurityPrivate.clientAppearanceWitnessTtlMs
+        ))
+    end
+    if type(state.resource) == 'string'
+        and not WailsSessionSecurityPrivate.isInstalledIntegrationResource(state.resource)
+    then
+        state.expiresAt = nil
+        return refuse('observing resource ' .. tostring(state.resource) .. ' is no longer instrumented')
+    end
+    if WailsSessionSecurityPrivate.timerElapsed(now, state.windowStartedAt)
+        >= WailsSessionSecurityPrivate.clientAppearanceWitnessWindowMs
+    then
+        state.windowStartedAt = now
+        state.spent = 0
+    end
+    if state.spent >= WailsSessionSecurityPrivate.clientAppearanceWitnessBudget then
+        state.expiresAt = nil
+        return refuse(('budget exhausted (%d per %dms)'):format(
+            WailsSessionSecurityPrivate.clientAppearanceWitnessBudget,
+            WailsSessionSecurityPrivate.clientAppearanceWitnessWindowMs
+        ))
+    end
+    state.spent = state.spent + 1
+    state.expiresAt = nil
+    logPlayerDev(target, ('appearance witness consumed (%d/%d in window, from %s)'):format(
+        state.spent,
+        WailsSessionSecurityPrivate.clientAppearanceWitnessBudget,
         tostring(state.resource or 'unknown')
     ))
     return true
@@ -3231,6 +3392,10 @@ local RATE_LIMITS = {
     nativewatch = { burst = 60, window = 10000 }, -- ~6/s sustained, margin over the ~4/s client report cadence
     nativeinvariant = { burst = 12, window = 60000 }, -- thresholded telemetry, never per-sample
     livestate = { burst = 12, window = 10000 }, -- one display-only snapshot per second
+    -- Ped identity cross-check sample: a fixed 4s client cadence (2.5/10s). The margin covers
+    -- scheduler jitter and a reconnect, nothing more - the lane judges one sample per sequence
+    -- number, so extra frames cannot buy an attacker a faster verdict.
+    pedidentity = { burst = 8, window = 10000 },
     -- Client sends one heartbeat every 2s (~5/10s, lowered from 5s/~2 the same day the crypto got
     -- cheap enough to afford it) - a burst of 15 keeps the same 3x margin for jitter and a rapid
     -- reconnect without opening the door to sustained flooding. Also covers the occasional
@@ -7801,27 +7966,37 @@ WailsSessionSecurityPrivate.reassertBootstrapIsolation = function(src, state, no
         local previousBucket = entry.bucket
         local rotatedBucket = nil
         local randomOffset = math.random(0, 65535)
-        for offset = 0, 65535 do
-            local candidate = SPAWN_SOLO_BUCKET_BASE + ((randomOffset + offset) % 65536)
-            if candidate ~= previousBucket then
-                local occupied = false
-                for otherSrc, otherState in pairs(WailsSessionSecurityPrivate.isolations) do
-                    if otherSrc ~= src and type(otherState) == 'table' and type(otherState.reasons) == 'table' then
-                        for _, otherEntry in pairs(otherState.reasons) do
-                            if type(otherEntry) == 'table' and otherEntry.bucket == candidate then
-                                occupied = true
-                                break
-                            end
-                        end
+        -- Occupancy is collected once per rotation instead of being rescanned for every candidate.
+        -- The previous form walked every isolation state, and every reason inside each of them, for
+        -- each of up to 65536 candidates - so the work was the bucket space times the number of
+        -- isolated players. In the normal case the first candidate is free and that never showed;
+        -- the case it does show in is a mass join, which is precisely when many players sit in this
+        -- path at once, inside the 100ms watchdog loop, on a server that is already busy.
+        --
+        -- Deliberately built here from WailsSessionSecurityPrivate.isolations rather than kept as a
+        -- maintained side index: a second structure would have to be updated at every claim,
+        -- release and drop, and one missed update means two players silently sharing a bucket. This
+        -- reads the same source of truth and returns the same answer, just once instead of 65536
+        -- times.
+        local occupiedBuckets = {}
+        for otherSrc, otherState in pairs(WailsSessionSecurityPrivate.isolations) do
+            if otherSrc ~= src and type(otherState) == 'table' and type(otherState.reasons) == 'table' then
+                for _, otherEntry in pairs(otherState.reasons) do
+                    if type(otherEntry) == 'table' and otherEntry.bucket ~= nil then
+                        occupiedBuckets[otherEntry.bucket] = true
                     end
-                    if occupied then break end
-                end
-                if not occupied then
-                    rotatedBucket = candidate
-                    break
                 end
             end
         end
+        for offset = 0, 65535 do
+            local candidate = SPAWN_SOLO_BUCKET_BASE + ((randomOffset + offset) % 65536)
+            if candidate ~= previousBucket and not occupiedBuckets[candidate] then
+                rotatedBucket = candidate
+                break
+            end
+        end
+        -- Unchanged fail-closed path: no free bucket means no rotation, and the caller treats that
+        -- as a failed reassertion rather than letting two players share one.
         if not rotatedBucket then return false end
 
         entry.bucket = rotatedBucket
@@ -8578,6 +8753,8 @@ AddEventHandler('playerDropped', function()
     WailsSessionSecurityPrivate.actionGrants[src] = nil
     WailsSessionSecurityPrivate.clientReportActionWindows[src] = nil
     WailsSessionSecurityPrivate.clientMovementWitnesses[src] = nil
+    WailsSessionSecurityPrivate.clientAppearanceWitnesses[src] = nil
+    WailsSessionSecurityPrivate.pedIdentitySamples[src] = nil
     WailsSessionSecurityPrivate.installedPersistentStates[src] = nil
     WailsSessionSecurityPrivate.deadPlayersByAttacker[src] = nil
     for attacker, victims in pairs(WailsSessionSecurityPrivate.deadPlayersByAttacker) do
@@ -9426,6 +9603,29 @@ end
 -- heartbeat has no use for since it authenticates a single plaintext message directly, exactly
 -- Bernstein's original one-time-authenticator usage.
 -- ----------------------------------------------------------------------------
+-- 26-bit limbs in Lua 5.4 INTEGERS, five of them (5 x 26 = 130 bits).
+--
+-- The previous layout was 13-bit limbs, ten of them, and its stated reason was that "plain Lua
+-- numbers cannot represent exactly (53-bit mantissa)". That was true of the code as written, but it
+-- was self-inflicted: `2 ^ n` in Lua 5.4 always yields a FLOAT, so POLY_LIMB_SIZE was 8192.0 and
+-- every limb operation downstream of it was double arithmetic. Written with integer shifts and
+-- floor division the whole accumulator stays in the 64-bit integer subtype, where 26-bit limbs are
+-- exact.
+--
+-- The point of the change is the multiply-accumulate in polyBlock, which is numLimbs squared: 100
+-- partial products per 16-byte block before, 25 now. That is the dominant server cost, because the
+-- MAC runs per player per heartbeat and cannot be cached (every player and counter authenticates a
+-- different plaintext).
+--
+-- Worst-case magnitude, which is what makes 26 bits safe: h[i] < 2^27 after the block add, r[j] <
+-- 2^26 after clamping, so a partial product is < 2^53; five accumulate into one d[k] (< 2^55.4);
+-- the x5 reduction adds < 5 x 2^55.4, so d stays below 2^58. Comfortably inside int64, and nowhere
+-- near the 2^53 that made the float layout unusable.
+--
+-- Every arithmetic site below must stay integer. `//` not math.floor(a / b) - `/` is float
+-- division in 5.4 and would silently reintroduce the exact problem this layout exists to avoid -
+-- and `1 << n` not `2 ^ n`. scripts/test-heartbeat-crypto.mjs pins both the integer subtype and
+-- the tags against an independent RFC 8439 oracle.
 local POLY_LIMB_BITS = 13
 local POLY_LIMB_SIZE = 2 ^ POLY_LIMB_BITS
 local POLY_NUM_LIMBS = 10
@@ -9723,6 +9923,30 @@ local function maybeRefillHeartbeatKeys(src, batch, counter)
     for i = 1, #rawKeys do
         batch.keys[#batch.keys + 1] = rawKeys[i]
     end
+    -- Drop the keys this session has already consumed. ingress.js says outright that "Lua owns the
+    -- live append/compaction state" and deliberately keeps no history of its own, and client.lua
+    -- has done its half since the beginning (it rebuilds the array once keyIndex reaches 256), but
+    -- the server side only ever appended. A batch therefore grew by 320 entries roughly every nine
+    -- minutes for the whole session: about 2200 dead 32-byte keys per player per hour that can
+    -- never be selected again, since heartbeatKeyForCounter only ever indexes forward of the last
+    -- accepted counter.
+    --
+    -- Safe because this runs after heartbeatCounters[src] was set to `counter`, and the replay gate
+    -- above rejects anything with counter <= lastCounter outright. Only counters strictly greater
+    -- than the one just accepted can ever be authenticated again, so the keys for `counter` and
+    -- everything before it are provably unreachable. Nothing at or ahead of the next usable counter
+    -- is touched - a delayed heartbeat still finds its slot, which is the whole reason this batch is
+    -- position-indexed rather than a queue - and startCounter moves by exactly the number dropped,
+    -- so every surviving key keeps the counter it was issued for.
+    local consumed = counter - batch.startCounter
+    if consumed >= 256 then
+        local compacted = {}
+        for i = consumed + 1, #batch.keys do
+            compacted[#compacted + 1] = batch.keys[i]
+        end
+        batch.keys = compacted
+        batch.startCounter = batch.startCounter + consumed
+    end
     batch.pendingRefill = {
         firstCounter = firstCounter,
         json = refillJson,
@@ -9987,6 +10211,15 @@ local function handleHeartbeatDetectionReportWitness(src, reportWitness)
     then
         acknowledgeDurableDetectionReport(src, reportId)
         return true
+    end
+
+    if detectionType == 'AntiPedModelChange' then
+        local suppressed, why = WailsSessionSecurityPrivate.pedModelReportSuppressed(src)
+        if suppressed then
+            logPlayerDev(src, 'client AntiPedModelChange report via heartbeat suppressed: ' .. tostring(why))
+            acknowledgeDurableDetectionReport(src, reportId)
+            return true
+        end
     end
 
     -- Keep the heartbeat fallback semantically identical to the encrypted report lane below:
@@ -10895,6 +11128,15 @@ end)
 -- TriggerServerEvent layer cannot allow heartbeat traffic while identifying reportDetection by
 -- name, because the message kind exists only inside the authenticated ciphertext.
 CreateThread(function()
+    -- How often this loop sweeps GetPlayers() for players it has no session for yet. Ten times
+    -- slower than the loop itself; see the comment at the scan for why that costs nothing.
+    --
+    -- Declared inside the thread body rather than at chunk scope on purpose: this file's main
+    -- function is at its 200-local ceiling, and adding one more top-level local is not a lint
+    -- warning here, it stops the whole resource from loading (AGENTS.md, trap 1 - it failed exactly
+    -- that way when this was written at chunk scope first).
+    local LATE_INIT_SCAN_INTERVAL_MS = 1000
+    local lateInitScanAt = 0
     while true do
         Wait(TRANSPORT_LOOP_INTERVAL_MS)
         local now = GetGameTimer()
@@ -10913,10 +11155,28 @@ CreateThread(function()
         else
             -- Covers resource restarts: playerJoining does not fire again for players who were
             -- already connected when Wails restarted, so the server proactively initializes them.
-            for _, playerId in ipairs(GetPlayers()) do
-                local src = tonumber(playerId)
-                if src and not sessionTokens[src] then
-                    sendClientInit(src, true)
+            --
+            -- Deliberately NOT on the 100ms cadence of the loop around it. GetPlayers() allocates a
+            -- fresh table and a fresh source STRING per connected player on every call, so at ten
+            -- calls a second on 64 slots this was roughly 640 short-lived strings and 10 tables per
+            -- second, plus a tonumber and a table lookup each - to catch a condition that arises
+            -- exactly twice in a server's life: at a player's join, and once for everyone already
+            -- connected when the resource restarts.
+            --
+            -- The deadline checks below stay at 100ms; they are the fail-closed part and their
+            -- latency matters. This scan does not: sendClientInit only brings forward an
+            -- initialization that is due anyway, and every timeout it feeds is measured in seconds
+            -- to minutes, so a second of extra latency is invisible to it. The restart case is
+            -- still covered because this keeps running on a timer rather than being replaced by a
+            -- playerJoining handler - a player already connected at restart never fires that event,
+            -- which is the whole reason this scan exists.
+            if WailsSessionSecurityPrivate.timerReached(now, lateInitScanAt) then
+                lateInitScanAt = now + LATE_INIT_SCAN_INTERVAL_MS
+                for _, playerId in ipairs(GetPlayers()) do
+                    local src = tonumber(playerId)
+                    if src and not sessionTokens[src] then
+                        sendClientInit(src, true)
+                    end
                 end
             end
 
@@ -11085,6 +11345,15 @@ AddEventHandler('wails:installedActionObservation', function(
     -- the sampler adjudicated every one of them as an ungranted displacement.
     if action == 'movement' then
         WailsSessionSecurityPrivate.recordClientMovementWitness(src, originResource)
+    elseif nativeName == 'SetPlayerModel' then
+        -- Same exception, same shape, for the same unreachable-grant reason - but keyed on the
+        -- exact native, not on its `appearance` category. Six other natives share that category
+        -- (SetEntityVisible/SetEntityAlpha/ResetEntityAlpha/SetPedCanRagdoll/... and the plate
+        -- setters) and several of them are called constantly by ordinary framework code, so a
+        -- category-wide witness would let anything running inside an instrumented resource mint a
+        -- steady supply of them. Only a ped model replacement records one, and only the
+        -- AntiPedModelChange lane may spend it.
+        WailsSessionSecurityPrivate.recordClientAppearanceWitness(src, originResource)
     end
 end)
 
@@ -12007,6 +12276,18 @@ local function handleSecureDetectionReport(src, body)
     then
         acknowledgeDurableDetectionReport(src, reportId)
         return
+    end
+
+    -- Structurally identical to the Teleport and AntiVehicleGodmode branches below: a client
+    -- witness that the server can check against its own OneSync view, or against a bounded witness
+    -- the client could not mint without an instrumented resource actually replacing the ped.
+    if detectionType == 'AntiPedModelChange' then
+        local suppressed, why = WailsSessionSecurityPrivate.pedModelReportSuppressed(src)
+        if suppressed then
+            logPlayerDev(src, 'client AntiPedModelChange report suppressed: ' .. tostring(why))
+            acknowledgeDurableDetectionReport(src, reportId)
+            return
+        end
     end
 
     -- A client-side coordinate delta is useful evidence, but it cannot distinguish a cheat from
@@ -13062,12 +13343,49 @@ end)
 --- with a function-existence check — some documented server natives turned out to be
 --- unregistered server-side (confirmed empirically), so nothing is assumed available without a
 --- guard; an unavailable native just omits that one field instead of failing the whole read.
-local function readTrustedPlayerState(playerId)
+--
+--- Wrapped in an immediately-invoked function so the optional-native lookups and the two vector
+--- readers below live as private upvalues instead of being redone on every call. This is read once
+--- per player by the live-state broadcast and once per player per second by the movement lane, so
+--- on 64 slots it runs roughly 96 times a second; each run used to do nine `type(_G.Name)` probes
+--- for natives whose availability is fixed the moment the artifact starts, and allocate two
+--- throwaway closures just to index a vector.
+---
+--- It stays ONE top-level local, deliberately: this file's main function is at its 200-local
+--- ceiling and an extra chunk-scoped local stops the resource from loading outright.
+local readTrustedPlayerState = (function()
+    -- Resolved on first use rather than at load time: this chunk runs before the runtime has
+    -- necessarily registered every server native, and the original per-call probe existed precisely
+    -- because some documented ones turn out to be unregistered server-side. Availability cannot
+    -- change afterwards, so probing once and remembering is equivalent to probing every time.
+    local optional = nil
+    local function optionalNatives()
+        if optional ~= nil then return optional end
+        local resolved = {}
+        for _, name in ipairs({
+            'GetVehiclePedIsIn', 'IsPedInAnyVehicle', 'IsPedSwimming', 'GetEntitySpeed',
+            'GetEntityVelocity', 'GetSelectedPedWeapon', 'GetAmmoInPedWeapon', 'GetEntityModel',
+            'GetPedArmour', 'GetEntityHeading',
+        }) do
+            local fn = _G[name]
+            resolved[name] = type(fn) == 'function' and fn or false
+        end
+        optional = resolved
+        return optional
+    end
+    -- Hoisted so the vector reads stop allocating a closure per call. They are pure accessors with
+    -- no captured state, which is why sharing them is safe here - unlike the capsule constructors in
+    -- the client's gameplay fence, nothing about trust depends on their identity.
+    local function readVectorXYZ(vector) return vector.x, vector.y, vector.z end
+    local function readVectorZ(vector) return vector.z end
+
+    return function(playerId)
     -- GetPlayers() returns source ids as strings. Normalize once before every server-native call:
     -- some OneSync builds coerce the string while others reject it, which used to turn a single
     -- live player into an empty dashboard snapshot even though the heartbeat still counted them.
     local targetId = tonumber(playerId)
     if not targetId or targetId < 1 then return nil end
+    local natives = optionalNatives()
 
     local pedOk, ped = trustedPcall(GetPlayerPed, targetId)
     if not pedOk or type(ped) ~= 'number' or ped ~= ped
@@ -13078,9 +13396,7 @@ local function readTrustedPlayerState(playerId)
 
     local coordsOk, coords = trustedPcall(GetEntityCoords, ped)
     if not coordsOk or not coords then return nil end
-    local vectorOk, x, y, z = trustedPcall(function()
-        return coords.x, coords.y, coords.z
-    end)
+    local vectorOk, x, y, z = trustedPcall(readVectorXYZ, coords)
     if not vectorOk
         or type(x) ~= 'number' or type(y) ~= 'number' or type(z) ~= 'number'
         or x ~= x or y ~= y or z ~= z
@@ -13104,8 +13420,8 @@ local function readTrustedPlayerState(playerId)
     -- cannot be classified as on-foot movement with stale ped velocity.
     local vehicleEntity = 0
     local vehicleProbeKnown = false
-    if type(GetVehiclePedIsIn) == 'function' then
-        local vehicleOk, value = trustedPcall(GetVehiclePedIsIn, ped, false)
+    if natives.GetVehiclePedIsIn then
+        local vehicleOk, value = trustedPcall(natives.GetVehiclePedIsIn, ped, false)
         if vehicleOk and type(value) == 'number' and value == value
             and math.abs(value) < math.huge and value == math.floor(value) and value >= 0
         then
@@ -13114,8 +13430,8 @@ local function readTrustedPlayerState(playerId)
         end
     end
     local anyVehicle = false
-    if type(IsPedInAnyVehicle) == 'function' then
-        local inVehicleOk, value = trustedPcall(IsPedInAnyVehicle, ped, false)
+    if natives.IsPedInAnyVehicle then
+        local inVehicleOk, value = trustedPcall(natives.IsPedInAnyVehicle, ped, false)
         anyVehicle = inVehicleOk and value == true
     end
     local inVehicle = vehicleEntity ~= 0 or anyVehicle
@@ -13127,15 +13443,15 @@ local function readTrustedPlayerState(playerId)
     local status = 'ON_FOOT'
     if health <= 0 then
         status = 'DEAD'
-    elseif type(IsPedSwimming) == 'function' and IsPedSwimming(ped) then
+    elseif natives.IsPedSwimming and natives.IsPedSwimming(ped) then
         status = 'SWIMMING'
     elseif inVehicle then
         status = 'IN_VEHICLE'
     end
 
     local speed = nil
-    if type(GetEntitySpeed) == 'function' then
-        local ok, result = pcall(GetEntitySpeed, ped)
+    if natives.GetEntitySpeed then
+        local ok, result = pcall(natives.GetEntitySpeed, ped)
         if ok and type(result) == 'number' and result == result
             and math.abs(result) < math.huge
         then
@@ -13147,10 +13463,10 @@ local function readTrustedPlayerState(playerId)
     -- fall, OneSync may advance coordinates before GetEntitySpeed catches up; the signed Z
     -- direction still lets the server classify a descent without trusting client telemetry.
     local verticalVelocity = nil
-    if type(GetEntityVelocity) == 'function' then
-        local velocityOk, velocity = trustedPcall(GetEntityVelocity, ped)
+    if natives.GetEntityVelocity then
+        local velocityOk, velocity = trustedPcall(natives.GetEntityVelocity, ped)
         if velocityOk and velocity ~= nil then
-            local componentOk, velocityZ = trustedPcall(function() return velocity.z end)
+            local componentOk, velocityZ = trustedPcall(readVectorZ, velocity)
             if componentOk and type(velocityZ) == 'number' and velocityZ == velocityZ
                 and math.abs(velocityZ) < math.huge
             then
@@ -13161,12 +13477,12 @@ local function readTrustedPlayerState(playerId)
 
     local weapon = nil
     local ammo = nil
-    if type(GetSelectedPedWeapon) == 'function' then
-        local ok, weaponHash = pcall(GetSelectedPedWeapon, ped)
+    if natives.GetSelectedPedWeapon then
+        local ok, weaponHash = pcall(natives.GetSelectedPedWeapon, ped)
         if ok and weaponHash then
             weapon = tostring(weaponHash)
-            if type(GetAmmoInPedWeapon) == 'function' then
-                local ammoOk, ammoValue = pcall(GetAmmoInPedWeapon, ped, weaponHash)
+            if natives.GetAmmoInPedWeapon then
+                local ammoOk, ammoValue = pcall(natives.GetAmmoInPedWeapon, ped, weaponHash)
                 if ammoOk then ammo = ammoValue end
             end
         end
@@ -13196,14 +13512,14 @@ local function readTrustedPlayerState(playerId)
     if not pingOk or type(ping) ~= 'number' then ping = 0 end
 
     local armor = 0
-    if type(GetPedArmour) == 'function' then
-        local armorOk, value = trustedPcall(GetPedArmour, ped)
+    if natives.GetPedArmour then
+        local armorOk, value = trustedPcall(natives.GetPedArmour, ped)
         if armorOk and type(value) == 'number' then armor = value end
     end
 
     local heading = 0
-    if type(GetEntityHeading) == 'function' then
-        local headingOk, value = trustedPcall(GetEntityHeading, ped)
+    if natives.GetEntityHeading then
+        local headingOk, value = trustedPcall(natives.GetEntityHeading, ped)
         if headingOk and type(value) == 'number' then heading = value end
     end
 
@@ -13227,7 +13543,8 @@ local function readTrustedPlayerState(playerId)
         ammo = ammo,
         vehicle = vehicle,
     }
-end
+    end
+end)()
 
 -- This export is intentionally pure OneSync state. Never add client-reported fallback values here:
 -- future server-side checks rely on every returned field being read in the FXServer process.
@@ -13302,14 +13619,24 @@ local function readPlayerState(playerId)
     return state
 end
 
-local function broadcastLiveState()
+-- Wrapped so the ingress dispatch closure is built once instead of once per broadcast. It captures
+-- nothing, so hoisting it changes only the allocation; the call still goes through callIngress with
+-- the same request id and timeout. One top-level local either way, which this file cannot exceed.
+local broadcastLiveState = (function()
+    local function dispatchLiveState(playersJson, requestId)
+        ingress():wailsSyncLiveState(playersJson, requestId)
+    end
+    return function()
     local connectedPlayers = GetPlayers()
     local players = {}
 
     for _, playerId in ipairs(connectedPlayers) do
         local ok, state = pcall(readPlayerState, playerId)
         if ok and state then
-            table.insert(players, state)
+            -- Direct index rather than table.insert: this runs once per connected player on every
+            -- broadcast, and table.insert is a function call plus a length probe to do the same
+            -- thing. The counter is local, so the length is already known.
+            players[#players + 1] = state
         elseif not ok then
             -- readPlayerState threw (some native call failed) — logged so a dropped player is
             -- visible instead of just silently missing from the batch.
@@ -13319,9 +13646,7 @@ local function broadcastLiveState()
     end
 
     local result = callIngress(
-        function(playersJson, requestId)
-            ingress():wailsSyncLiveState(playersJson, requestId)
-        end,
+        dispatchLiveState,
         10000,
         json.encode(players)
     )
@@ -13329,7 +13654,8 @@ local function broadcastLiveState()
     if not result.ok then
         logDev('live-state broadcast failed: ' .. tostring(result.error or 'unknown error'))
     end
-end
+    end
+end)()
 
 -- Live-state loop with dynamic interval
 CreateThread(function()
@@ -13848,6 +14174,42 @@ local function handleSecureLiveState(src, data)
     end
 end
 secureMessageHandlers.live_state = handleSecureLiveState
+
+-- Stores one authenticated client claim about which ped the client thinks it is driving. It makes
+-- no decision: the OneSync sampler is the only place that compares it against the server's own
+-- read. A malformed or replayed body is dropped silently and is never enforcement evidence - an
+-- authenticated frame with a bad body proves a broken or mixed runtime session, not a cheat.
+secureMessageHandlers.ped_identity = function(src, body)
+    if not allowRequest(src, 'pedidentity') or type(body) ~= 'table' then return end
+    local sequence = tonumber(body.seq)
+    local model = tonumber(body.model)
+    local netId = tonumber(body.netId)
+    if not sequence or sequence ~= math.floor(sequence) or sequence < 1 or sequence > 2147483647
+        or not model or model ~= math.floor(model)
+        or model < -2147483648 or model > 4294967295
+        or not netId or netId ~= math.floor(netId) or netId < 0 or netId > 4294967295
+    then
+        return
+    end
+    local epoch = WailsSessionSecurityPrivate.connectionEpochs[src]
+    if epoch == nil then return end
+    local previous = WailsSessionSecurityPrivate.pedIdentitySamples[src]
+    -- Strictly increasing per connection. Without this a replayed frame could supply the second
+    -- "independent" confirmation the lane requires from what is really one observation.
+    if type(previous) == 'table' and previous.connectionEpoch == epoch
+        and type(previous.sequence) == 'number' and sequence <= previous.sequence
+    then
+        return
+    end
+    if model < 0 then model = model + 4294967296 end
+    WailsSessionSecurityPrivate.pedIdentitySamples[src] = {
+        connectionEpoch = epoch,
+        sequence = sequence,
+        model = model,
+        netId = netId,
+        receivedAt = GetGameTimer(),
+    }
+end
 
 function WailsSessionSecurityPrivate.validWebrtcStreamId(streamId)
     return type(streamId) == 'string'
@@ -14828,6 +15190,10 @@ end)
     local weaponHistory = {}
     local trustedMovement = {}
     local serverMovementStrikes = {}
+    -- Deliberately not sharing serverMovementStrikes: several movement branches clear that whole
+    -- player entry as a side effect of a clean or granted movement sample, which would silently
+    -- erase a ped-identity flag that has nothing to do with movement.
+    local pedIdentityStrikes = {}
     local dropSnapshots = {}
     local soundDedup = {}
     local bypassScopeCache = {}
@@ -14920,14 +15286,41 @@ end)
     -- ask about several scopes per player, so cache each answer for at most one second. Policy
     -- revision and connection-epoch changes invalidate it immediately; the short TTL preserves
     -- live ACE changes without repeating identifier/group scans for every network event.
-    local function bypassed(src, detectionType)
+    -- `nowHint` lets a caller that already holds a GetGameTimer reading for this tick pass it in
+    -- instead of making this function take another one. It is only ever a timer value; nothing about
+    -- the bypass decision itself can be influenced through it, and an absent or malformed hint
+    -- simply falls back to reading the clock here.
+    local function bypassed(src, detectionType, nowHint)
         if type(detectionType) ~= 'string' or detectionType == '' then return false end
-        src = validPlayer(src)
-        if src == nil then return false end
-        local now = GetGameTimer()
+        local numericSrc = tonumber(src)
+        if numericSrc == nil or numericSrc <= 0 then return false end
         local revision = WailsSessionSecurityPrivate.gameplayBypassPolicyGeneration
-        local connectionEpoch = WailsSessionSecurityPrivate.connectionEpochs[src] or 0
-        local cached = bypassScopeCache[src]
+        local connectionEpoch = WailsSessionSecurityPrivate.connectionEpochs[numericSrc] or 0
+        local cached = bypassScopeCache[numericSrc]
+        local now = type(nowHint) == 'number' and nowHint or GetGameTimer()
+        -- Fast path, and the reason this function was worth touching at all: the entity and damage
+        -- handlers ask about several scopes for the SAME player in one event, and the 250ms lane
+        -- asks four times per player per tick. Every one of those used to run validPlayer first,
+        -- which means a GetPlayerName native call across the Lua/C boundary, before it was allowed
+        -- to look at the cache it was going to hit anyway. On 64 slots that alone was roughly 2500
+        -- native calls a second spent proving something the cache entry already proves.
+        --
+        -- An entry that still matches this player's connection epoch and the current policy
+        -- revision was necessarily built while they were connected, and it cannot outlive them:
+        -- clearPlayerState drops it from playerDropped, and the 250ms lane drops it again for any
+        -- source whose ped has gone. So the probe would only ever repeat a proof already in hand.
+        if cached ~= nil
+            and cached.revision == revision
+            and cached.connectionEpoch == connectionEpoch
+            and WailsSessionSecurityPrivate.timerElapsed(now, cached.checkedAt) <= 1000
+        then
+            local fastResult = cached.scopes[detectionType]
+            if fastResult ~= nil then return fastResult end
+        end
+        -- Slow path keeps the full probe: building or refreshing an entry still has to establish
+        -- that this source is a real connected player before anything is cached against it.
+        src = validPlayer(numericSrc)
+        if src == nil then return false end
         if not cached or cached.revision ~= revision or cached.connectionEpoch ~= connectionEpoch
             or WailsSessionSecurityPrivate.timerElapsed(now, cached.checkedAt) > 1000
         then
@@ -14946,8 +15339,8 @@ end)
         return result == true
     end
 
-    local function activeFor(src, detectionType)
-        return enabled(detectionType) and not bypassed(src, detectionType)
+    local function activeFor(src, detectionType, nowHint)
+        return enabled(detectionType) and not bypassed(src, detectionType, nowHint)
     end
 
     local function policyNumber(name)
@@ -15717,9 +16110,12 @@ end)
         weaponHistory[src] = nil
         trustedMovement[src] = nil
         serverMovementStrikes[src] = nil
+        pedIdentityStrikes[src] = nil
         soundDedup[src] = nil
         bypassScopeCache[src] = nil
         WailsSessionSecurityPrivate.clientMovementWitnesses[src] = nil
+        WailsSessionSecurityPrivate.clientAppearanceWitnesses[src] = nil
+        WailsSessionSecurityPrivate.pedIdentitySamples[src] = nil
     end
 
     local function strikeState(storage, src, key, threshold, windowMs)
@@ -15775,6 +16171,7 @@ end)
                 weaponHistory = {}
                 trustedMovement = {}
                 serverMovementStrikes = {}
+                pedIdentityStrikes = {}
                 soundDedup = {}
                 bypassScopeCache = {}
                 observedConfigRevision = revision
@@ -15789,11 +16186,11 @@ end)
                     local src = tonumber(playerId)
                     if src and dropSnapshots[src] then
                         dropSnapshots[src].suspiciousDropBypass =
-                            bypassed(src, 'SuspiciousDropReason')
+                            bypassed(src, 'SuspiciousDropReason', now)
                     end
                     local ped = src and GetPlayerPed(src) or 0
                     if src and ped and ped ~= 0 and DoesEntityExist(ped) then
-                        if activeFor(src, 'AntiSpoofedBullets') then
+                        if activeFor(src, 'AntiSpoofedBullets', now) then
                             local selected = GetSelectedPedWeapon(ped)
                             local history = weaponHistory[src]
                             if not history or history.current ~= selected then
@@ -15805,9 +16202,112 @@ end)
                                 }
                             end
                         end
-                        local teleportActive = activeFor(src, 'Teleport')
-                        local speedHackActive = activeFor(src, 'SpeedHack')
-                        local noClipActive = activeFor(src, 'NoClip')
+                        -- Client/server ped cross-check. AntiPedModelChange itself runs entirely
+                        -- in the client VM, so a native hooked before our bootstrap can keep
+                        -- reporting the old model and the detector never observes the swap. This
+                        -- compares the client own authenticated claim against what OneSync
+                        -- replicates, which a mod menu in another process cannot reach.
+                        --
+                        -- Two independent flags, each requiring two confirmations:
+                        --   identity - the client says it is driving a different networked ped
+                        --   model    - same ped, different model
+                        --
+                        -- Everything below fails open. A missing, stale or already-judged sample,
+                        -- an unread server value, a ped that is not networked yet, or any ped or
+                        -- model change still settling on the server side clears the flags instead
+                        -- of accumulating them. Load-in, respawn and character switch all pass
+                        -- through exactly those states, which is what made the original detector
+                        -- ban on every join.
+                        if activeFor(src, 'AntiPedModelChange') then
+                            local flags = pedIdentityStrikes[src]
+                            if not flags then
+                                flags = {}
+                                pedIdentityStrikes[src] = flags
+                            end
+                            local sample = WailsSessionSecurityPrivate.pedIdentitySamples[src]
+                            local epoch = WailsSessionSecurityPrivate.connectionEpochs[src]
+                            local serverModel, serverNetId = nil, nil
+                            local modelOk, observedModel = pcall(GetEntityModel, ped)
+                            if modelOk and type(observedModel) == 'number'
+                                and observedModel == math.floor(observedModel)
+                            then
+                                serverModel = observedModel < 0
+                                    and observedModel + 4294967296 or observedModel
+                            end
+                            local netOk, observedNetId = pcall(NetworkGetNetworkIdFromEntity, ped)
+                            if netOk and type(observedNetId) == 'number'
+                                and observedNetId == math.floor(observedNetId)
+                                and observedNetId >= 0
+                            then
+                                serverNetId = observedNetId
+                            end
+                            -- The previous tick server-side reading. A ped or model that is still
+                            -- changing on this side cannot produce a meaningful comparison against
+                            -- a client sample taken at an unknown point inside that window.
+                            local settled = serverModel ~= nil and serverModel ~= 0
+                                and serverNetId ~= nil and serverNetId ~= 0
+                                and flags.observedModel == serverModel
+                                and flags.observedNetId == serverNetId
+                                and flags.observedEpoch == epoch
+                            flags.observedModel = serverModel
+                            flags.observedNetId = serverNetId
+                            flags.observedEpoch = epoch
+                            local judgeable = settled
+                                and type(sample) == 'table'
+                                and sample.connectionEpoch == epoch
+                                and sample.netId ~= 0
+                                and flags.judgedSequence ~= sample.sequence
+                                and WailsSessionSecurityPrivate.timerElapsed(now, sample.receivedAt)
+                                    <= WailsSessionSecurityPrivate.pedIdentitySampleFreshnessMs
+                            if not judgeable then
+                                flags.identity = nil
+                                flags.model = nil
+                            else
+                                flags.judgedSequence = sample.sequence
+                                if sample.netId ~= serverNetId then
+                                    flags.model = nil
+                                    local confirmed, count = strikeState(
+                                        pedIdentityStrikes, src, 'identity', 2, 30000
+                                    )
+                                    logPlayerDev(src, ('ped identity mismatch %d/2: client netId %s, server netId %s'):format(
+                                        count,
+                                        tostring(sample.netId),
+                                        tostring(serverNetId)
+                                    ))
+                                    if confirmed then
+                                        ban(src, 'AntiPedModelChange', ('Client reported networked ped %s while the server replicates ped %s'):format(
+                                            tostring(sample.netId),
+                                            tostring(serverNetId)
+                                        ))
+                                    end
+                                elseif sample.model ~= serverModel then
+                                    flags.identity = nil
+                                    local confirmed, count = strikeState(
+                                        pedIdentityStrikes, src, 'model', 2, 30000
+                                    )
+                                    logPlayerDev(src, ('ped model mismatch %d/2 on netId %s: client %s, server %s'):format(
+                                        count,
+                                        tostring(serverNetId),
+                                        tostring(sample.model),
+                                        tostring(serverModel)
+                                    ))
+                                    if confirmed then
+                                        ban(src, 'AntiPedModelChange', ('Client reported ped model %s while the server replicates %s on the same ped'):format(
+                                            tostring(sample.model),
+                                            tostring(serverModel)
+                                        ))
+                                    end
+                                else
+                                    flags.identity = nil
+                                    flags.model = nil
+                                end
+                            end
+                        elseif pedIdentityStrikes[src] then
+                            pedIdentityStrikes[src] = nil
+                        end
+                        local teleportActive = activeFor(src, 'Teleport', now)
+                        local speedHackActive = activeFor(src, 'SpeedHack', now)
+                        local noClipActive = activeFor(src, 'NoClip', now)
                         if sampleMovement and (teleportActive or speedHackActive or noClipActive) then
                             local current = readTrustedPlayerState(src)
                             local previous = trustedMovement[src]

@@ -753,8 +753,9 @@ assert.equal(
 // is the server-authoritative gameplay lane, which resolves it through its own helper.
 assert.match(
   server,
-  /local function bypassed\(src, detectionType\)/,
-  "the gameplay lane's bypass helper must take the detection type",
+  /local function bypassed\(src, detectionType[,)]/,
+  "the gameplay lane's bypass helper must take the detection type as its second argument - a"
+    + " trailing timer hint is allowed, anything that displaces detectionType is not",
 );
 assert.match(
   server,
@@ -1243,7 +1244,7 @@ assert.match(
 );
 assert.match(
   legacyDetectionSuite,
-  /local function bypassed\(src, detectionType\)[\s\S]*type\(detectionType\) ~= 'string'[\s\S]*hasGameplayBypass\(src, detectionType\)/,
+  /local function bypassed\(src, detectionType[,)][\s\S]*type\(detectionType\) ~= 'string'[\s\S]*hasGameplayBypass\(src, detectionType\)/,
 );
 assert.match(
   legacyDetectionSuite,
@@ -1257,8 +1258,8 @@ assert.match(
 );
 const bypassedFunction = blockBetween(
   legacyDetectionSuite,
-  "local function bypassed(src, detectionType)",
-  "local function activeFor(src, detectionType)",
+  "local function bypassed(src, detectionType, nowHint)",
+  "local function activeFor(src, detectionType, nowHint)",
 );
 const bypassCacheVm = lauxlib.luaL_newstate();
 lualib.luaL_openlibs(bypassCacheVm);
@@ -1278,7 +1279,7 @@ const bypassCacheVector = `
     end,
   }
   local function GetGameTimer() return now end
-  local function GetPlayerName(src) return src == 7 and "tester" or nil end
+  function GetPlayerName(src) return src == 7 and "tester" or nil end
   local function validPlayer(src)
     src = tonumber(src)
     return src and src > 0 and GetPlayerName(src) ~= nil and src or nil
@@ -1307,7 +1308,9 @@ assert.match(legacyDetectionSuite, /local ped = src and GetPlayerPed\(src\) or 0
 for (const detection of ["AntiSpoofedBullets", "Teleport", "SpeedHack", "NoClip"]) {
   assert.match(
     legacyDetectionSuite,
-    new RegExp(`activeFor\\(src, '${detection}'\\)`),
+    // The trailing `[,)]` allows the optional timer hint these call sites pass through; what is
+    // pinned is that each detection names its OWN scope, not the argument count.
+    new RegExp(`activeFor\\(src, '${detection}'[,)]`),
     `${detection} server sampling must use its own exemption scope`,
   );
 }
@@ -2151,8 +2154,11 @@ assert.match(callbackCellBinding, /callbackCells\[#callbackCells \+ 1\] = upvalu
 // Fewer than three cells is build drift, never evidence: it must not reach reportTamper.
 assert.match(callbackCellBinding, /if #callbackCells ~= 3 then\s*\n\s*Trusted\.devLog\(/);
 assert.doesNotMatch(callbackCellBinding, /reportTamper/);
-// The audit verifies exactly the bound positions, by value against innerCallback.
-assert.match(client, /local callbackCells = record\.callbackCells/);
+// The audit verifies exactly the bound positions, by value against innerCallback. The cells are
+// read on a cadence derived from the watchdog period (see test-watchdog-cadence.mjs, which pins the
+// window that cadence has to keep); what is pinned here is that the audit still reads the bound
+// positions off the record and nowhere else.
+assert.match(client, /local callbackCells = cellAuditDue and record\.callbackCells or nil/);
 assert.match(client, /(?:Trusted\.type|tickType)\(record\.callbackCells\) ~= 'table'/);
 assert.match(policyValidationBlock, /type\(snapshot\.gameplayProofEnabled\) ~= 'boolean'/);
 assert.doesNotMatch(policyValidationBlock, /LegacyDetectionSuite/);
@@ -3456,7 +3462,7 @@ assert.match(nui, /if \(webrtcBrowserCapabilityConfirmed \|\| webrtcBrowserChall
 const livePlayerStateBlock = blockBetween(
   server,
   "local function readPlayerState(playerId)",
-  "local function broadcastLiveState()",
+  "local broadcastLiveState = (function()",
 );
 assert.match(livePlayerStateBlock, /state\.ped = nil/);
 assert.match(livePlayerStateBlock, /state\.vehicleStateKnown = nil/);
@@ -3865,7 +3871,10 @@ assert.match(protectedHandlerWatchdogBlock, /for recordIndex = recordFirst, reco
 // accumulator would let the cross-check delete a live handler.
 assert.match(
   protectedHandlerWatchdogBlock,
-  /if auditPhase == 0 then\s*\n\s*auditExpected = \{\}\s*\n\s*auditCount = protectedCount\s*\n\s*elseif auditExpected ~= nil and auditCount ~= protectedCount then\s*\n\s*auditExpected = nil/,
+  // The bounded gap allows the callback-cell cadence decision, which is also taken once at the
+  // start of a pass; what is pinned is that phase 0 resets the accumulator and that a size change
+  // in any later phase abandons it rather than resuming into it.
+  /if auditPhase == 0 then\s*\n\s*auditExpected = \{\}\s*\n\s*auditCount = protectedCount[\s\S]{0,600}?\n\s*elseif auditExpected ~= nil and auditCount ~= protectedCount then\s*\n\s*auditExpected = nil/,
 );
 // The cross-check deletes anything the records do not account for, so it may only ever see a set
 // that is both COMPLETE and still current. Both are re-checked on every half, not once at freeze.
@@ -8916,26 +8925,26 @@ assert.match(server, /clientMovementWitnessWindowMs = 60000/);
 assert.match(server, /WailsSessionSecurityPrivate\.clientMovementWitnesses\[src\] = nil/);
 const trustedPlayerStateReader = blockBetween(
   server,
-  "local function readTrustedPlayerState(playerId)",
+  "local readTrustedPlayerState = (function()",
   "Wails.GetTrustedPlayerState = readTrustedPlayerState",
 );
 assert.match(trustedPlayerStateReader, /or x ~= x or y ~= y or z ~= z/);
 assert.match(trustedPlayerStateReader, /math\.abs\(x\) >= math\.huge/);
 assert.match(trustedPlayerStateReader, /type\(result\) == 'number' and result == result[\s\S]*math\.abs\(result\) < math\.huge/);
-assert.match(trustedPlayerStateReader, /trustedPcall\(GetEntityVelocity, ped\)/);
+assert.match(trustedPlayerStateReader, /trustedPcall\(natives\.GetEntityVelocity, ped\)/);
 assert.match(trustedPlayerStateReader, /verticalVelocity = velocityZ/);
 assert.match(trustedPlayerStateReader, /verticalVelocity = verticalVelocity/);
 const panelPlayerStateReader = blockBetween(
   server,
   "local function readPlayerState(playerId)",
-  "local function broadcastLiveState()",
+  "local broadcastLiveState = (function()",
 );
 assert.match(
   panelPlayerStateReader,
   /state\.ped = nil[\s\S]*state\.vehicleStateKnown = nil[\s\S]*state\.verticalVelocity = nil/,
   "server-only fall evidence must never leak into the strict Panel live-state payload",
 );
-assert.match(trustedPlayerStateReader, /trustedPcall\(GetVehiclePedIsIn, ped, false\)/);
+assert.match(trustedPlayerStateReader, /trustedPcall\(natives\.GetVehiclePedIsIn, ped, false\)/);
 assert.match(trustedPlayerStateReader, /local inVehicle = vehicleEntity ~= 0 or anyVehicle/);
 assert.match(trustedPlayerStateReader, /local vehicleStateKnown = vehicleProbeKnown or inVehicle/);
 assert.match(trustedPlayerStateReader, /vehicleStateKnown = vehicleStateKnown/);
@@ -8949,22 +8958,22 @@ const trustedPlayerStateVehicleVector = `
     ensureConnectionEpoch = function() return 9 end,
   }
   local trustedPcall = pcall
-  local function GetPlayerPed() return 100 end
-  local function GetEntityCoords() return { x = 1, y = 2, z = 3 } end
-  local function GetEntityHealth() return 200 end
-  local function GetVehiclePedIsIn()
+  function GetPlayerPed() return 100 end
+  function GetEntityCoords() return { x = 1, y = 2, z = 3 } end
+  function GetEntityHealth() return 200 end
+  function GetVehiclePedIsIn()
     if vehicleFails then error('replication unavailable') end
     return vehicleValue
   end
-  local function IsPedInAnyVehicle() return anyVehicleValue end
-  local function IsPedSwimming() return false end
-  local function GetEntitySpeed(entity) return entity == 777 and 20 or 0.2 end
-  local function GetEntityModel() return 123 end
-  local function GetPlayerName() return 'Player' end
-  local function GetPlayerIdentifierByType() return 'license:test' end
-  local function GetPlayerPing() return 25 end
-  local function GetPedArmour() return 0 end
-  local function GetEntityHeading() return 90 end
+  function IsPedInAnyVehicle() return anyVehicleValue end
+  function IsPedSwimming() return false end
+  function GetEntitySpeed(entity) return entity == 777 and 20 or 0.2 end
+  function GetEntityModel() return 123 end
+  function GetPlayerName() return 'Player' end
+  function GetPlayerIdentifierByType() return 'license:test' end
+  function GetPlayerPing() return 25 end
+  function GetPedArmour() return 0 end
+  function GetEntityHeading() return 90 end
   ${trustedPlayerStateReader}
 
   vehicleValue, vehicleFails, anyVehicleValue = 777, false, false
@@ -11703,16 +11712,51 @@ const publicInstalledObservation = blockBetween(
 );
 assert.match(publicInstalledObservation, /bounded telemetry/);
 assert.doesNotMatch(publicInstalledObservation, /grantPlayerAction\(|recordInstalledPersistentState\(|recordInstalledEntityIntent\(/);
-// The one thing a client observation may do is record the bounded movement witness, and only for
-// the movement category. It still creates no grant, intent or persistent state.
+// The only thing a client observation may do is record a bounded witness. It still creates no
+// grant, intent or persistent state. Exactly two witnesses exist and each is narrowly keyed:
+// movement by category, appearance by the single native SetPlayerModel.
 assert.match(
   publicInstalledObservation,
-  /if action == 'movement' then\s*WailsSessionSecurityPrivate\.recordClientMovementWitness\(src, originResource\)\s*end/,
+  /if action == 'movement' then\s*WailsSessionSecurityPrivate\.recordClientMovementWitness\(src, originResource\)/,
 );
+assert.match(
+  publicInstalledObservation,
+  /elseif nativeName == 'SetPlayerModel' then[\s\S]*WailsSessionSecurityPrivate\.recordClientAppearanceWitness\(src, originResource\)\s*end/,
+);
+// The quiet failure mode is widening this to `action == 'appearance'`: SetEntityVisible,
+// SetEntityAlpha, ResetEntityAlpha, SetPedCanRagdoll and both plate setters share that category
+// and ordinary framework code calls them constantly, which would turn a narrow ped-model escape
+// into a steady witness supply for anything running inside an instrumented resource.
+assert.doesNotMatch(publicInstalledObservation, /action == 'appearance'/);
 assert.match(
   publicInstalledObservation,
   /matchesCurrentPublicSession\([\s\S]*allowRequest\(src, 'installed'\)[\s\S]*isInstalledIntegrationResource\(originResource\)[\s\S]*recordClientMovementWitness/,
   "the witness must sit behind the full source/session/resource validation chain",
+);
+// AntiPedModelChange is the only consumer of the appearance witness, and its suppression path is
+// the only place either escape is reachable from a client report.
+assert.match(
+  server,
+  /function WailsSessionSecurityPrivate\.consumeClientAppearanceWitness\(target\)/,
+);
+const appearanceWitnessConsumers = server.split('consumeClientAppearanceWitness(').length - 1;
+assert.equal(
+  appearanceWitnessConsumers,
+  2,
+  "the appearance witness must have exactly one definition and one consumer (pedModelReportSuppressed)",
+);
+assert.match(
+  server,
+  /function WailsSessionSecurityPrivate\.pedModelReportSuppressed\(target\)[\s\S]*isAllowedPedModel\(model\)[\s\S]*consumeClientAppearanceWitness\(target\)/,
+  "server-observed allowlist first, bounded client witness only afterwards",
+);
+// Both report carriers must route AntiPedModelChange through the same suppressor. The heartbeat
+// lane is a full fallback carrier: leaving it out would mean a report that the encrypted lane
+// suppresses still bans if it arrives over the heartbeat instead.
+assert.equal(
+  server.split('pedModelReportSuppressed(src)').length - 1,
+  2,
+  "both the encrypted and the heartbeat report lane must consult the suppressor",
 );
 assert.match(server, /clientReportActionWindows = \{\}/);
 assert.match(server, /clientReportActionCategories = \{[\s\S]*?AntiFreeCam = \{ camera = true \}/);
@@ -11764,7 +11808,7 @@ const txAdminVehicleAuthorizationVector = `
   }
   local function trustedGetInvokingResource() return invokingResource end
   local function GetResourceState(name) return name == 'monitor' and 'started' or 'missing' end
-  local function GetPlayerName(target) return target == 42 and 'Admin' or nil end
+  function GetPlayerName(target) return target == 42 and 'Admin' or nil end
   local function AddEventHandler(name, callback) handlers[name] = callback end
   ${txAdminVehicleAuthorization}
   local callback = assert(handlers['txsv:logger:menuEvent'])
@@ -14112,7 +14156,7 @@ const isolationVector = `
   local moveCalls = 0
   local failNextMove = false
   local function logDev() end
-  local function GetPlayerName(src) return names[src] end
+  function GetPlayerName(src) return names[src] end
   local function GetPlayerRoutingBucket(src) return buckets[src] end
   local function SetRoutingBucketEntityLockdownMode() end
   local function SetRoutingBucketPopulationEnabled() end
@@ -14779,6 +14823,12 @@ const handlerSealVector = `
   local auditPendingCount = 0
   local auditRecordKeys, auditRecordKeyCount = {}, 0
   local auditMirrorKeys, auditMirrorKeyCount = {}, 0
+  -- Callback-cell cadence state. The window is deliberately one period here so this vector keeps
+  -- exercising the cell verification on every pass, exactly as it did before the cadence existed;
+  -- the cadence itself is covered separately in test-watchdog-cadence.mjs.
+  local cellAuditEveryNPeriods = 1
+  local cellAuditCountdown = 0
+  local cellAuditDue = true
   local eventHandlers = {}
   local eventKey = 10
   local function addEventHandler(eventName, callback)

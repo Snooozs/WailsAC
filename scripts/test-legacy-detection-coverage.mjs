@@ -349,15 +349,48 @@ assert.match(client, /native\('ClearPedTasks', nil, ped\)/);
 // It is also disarmed by an empty list, like every other list-dependent toggle.
 assert.match(server, /ForcedAnimationBlock = 'BlackListedAnimations',/);
 
-// The new policy key must exist in both Lua validators and in the server's safe rollout fallback.
-// Missing the client copy makes every current init envelope fail before the NUI transport starts.
-// The immediately previous schema may omit only this additive key; both sides normalize that one
+// An additive policy key must exist in both Lua validators and in the server's safe rollout
+// fallback. Missing the client copy makes every current init envelope fail before the NUI
+// transport starts. A previous Panel schema may omit an additive key; both sides normalize that
 // omission to the disabled empty list while retaining exact rejection for every other drift.
-assert.match(server, /BlackListedAnimations = 'stringList',/);
-assert.match(server, /BlackListedAnimations = \{\},/);
-assert.match(client, /BlackListedAnimations = 'stringList',/);
-assert.match(server, /if clean\.BlackListedAnimations == nil then clean\.BlackListedAnimations = \{\} end/);
-assert.match(client, /if clean\.BlackListedAnimations == nil then clean\.BlackListedAnimations = \{\} end/);
+//
+// Read the set out of each validator rather than restating it: a key that gets added to one side
+// and forgotten on the other is the failure this pins, and a second hardcoded copy here would be
+// a third place to forget.
+const additiveKeySet = (source, marker) => {
+  const markerAt = source.indexOf(marker);
+  assert.notEqual(markerAt, -1, `missing ${marker}`);
+  const setAt = source.indexOf("local additiveKeys = {", markerAt);
+  const setEnd = source.indexOf("}", setAt);
+  assert.ok(setAt > markerAt && setEnd > setAt, `missing additiveKeys set after ${marker}`);
+  return [...source.slice(setAt, setEnd).matchAll(/\b([A-Za-z][A-Za-z0-9_]*)\s*=\s*true/g)]
+    .map((match) => match[1])
+    .sort();
+};
+const serverAdditiveKeys = additiveKeySet(
+  server,
+  "function WailsSessionSecurityPrivate.validateLegacyDetectionPolicy(policy)",
+);
+assert.deepEqual(
+  additiveKeySet(client, "Trusted.sanitizeLegacyDetectionPolicy = function(policy)"),
+  serverAdditiveKeys,
+  "client and server must tolerate exactly the same absent additive policy keys",
+);
+assert.deepEqual(serverAdditiveKeys, ["AllowedPedModels", "BlackListedAnimations"]);
+for (const key of serverAdditiveKeys) {
+  assert.match(server, new RegExp(`${key} = 'stringList',`));
+  assert.match(client, new RegExp(`${key} = 'stringList',`));
+  // The disabled-rollout fallback has to carry it too, or a resource that is newer than its
+  // ingress-api fails the exact key count instead of running with the mitigation off.
+  assert.match(server, new RegExp(`${key} = \\{\\},`));
+}
+// Absence is normalized per key and the acceptance count follows the number actually absent.
+// The earlier single-key form (`seen == expectedCount - 1`) silently rejected a snapshot that
+// omitted two of them, which is exactly what a two-step Panel rollout produces.
+for (const source of [server, client]) {
+  assert.match(source, /if clean\[key\] == nil then clean\[key\] = \{\} end/);
+  assert.match(source, /seen == expectedCount - absentAdditiveKeys and clean or nil/);
+}
 
 const legacyValidatorSchemaKeys = (source, marker) => {
   const markerAt = source.indexOf(marker);

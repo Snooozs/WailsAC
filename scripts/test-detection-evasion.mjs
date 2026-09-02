@@ -55,11 +55,11 @@ assert.match(client, /trustedBanPlayer\('NoClip', 'Player tried to use noclip \(
 assert.match(client, /local function legacyNcEnabled\(\)[\s\S]*isDetectionEnabled\('NoClip'\)/);
 assert.match(server, /'noclip-horizontal', 3, 10000/);
 assert.match(server, /distance > 10 and movementRate > 12 and current\.speed < 1\.5/);
-assert.match(server, /trustedPcall\(GetVehiclePedIsIn, ped, false\)/);
+assert.match(server, /trustedPcall\(natives\.GetVehiclePedIsIn, ped, false\)/);
 assert.match(server, /local inVehicle = vehicleEntity ~= 0 or anyVehicle/);
 assert.match(server, /local noClipStableOnFoot =[^]*>= 3000/);
 assert.match(server, /noClipActive and noClipStableOnFoot/);
-assert.match(server, /trustedPcall\(GetEntityVelocity, ped\)/);
+assert.match(server, /trustedPcall\(natives\.GetEntityVelocity, ped\)/);
 assert.match(server, /local descending = dz < -1\.5/);
 assert.match(server, /local fallVelocityObserved = descending/);
 assert.match(server, /local descentVelocityInconclusive = descending and not fallVelocityObserved/);

@@ -1575,6 +1575,27 @@ Resource, die gar nicht mehr lädt, bzw. eine Detection, die lautlos nie wieder 
 4. **fengari ist nicht bitgenau Lua 5.4.** Als Test-Orakel meldet es für nativ implementierte
    Funktionen `debug.getinfo(fn,'S').what == 'J'` statt `'C'`. Runtime-Tests deshalb gegen
    `~= 'Lua'` schreiben, nicht gegen exakt `== 'C'`.
+
+   **fengari hat keinen echten 64-Bit-Integer-Subtyp — und das begrenzt, was in Lua-Krypto
+   überhaupt shippbar ist (gemessen 2026-09-02).** `local a = 11783960160246919` ergibt dort
+   `math.type(a) == 'float'`; alles über 2⁵³ verliert still Präzision. Konkreter Anlass: Poly1305
+   auf 26-Bit-Limbs in Lua-5.4-Integern umzustellen (5 statt 10 Limbs, **25 statt 100
+   Teilprodukten pro Block**, also Faktor 4 auf dem größten Serverposten, weil der MAC pro Spieler
+   pro Heartbeat läuft und nicht cachebar ist). Die Umstellung wurde gebaut und gegen eine
+   BigInt-RFC-8439-Referenz als **rechnerisch korrekt bewiesen** — und trotzdem zurückgerollt:
+   `polyBlock`s gefalteter Akkumulator erreicht ~2⁵³·⁴, und genau dort kippt fengari auf Double.
+   Das Repo könnte die Client/Server-Übereinstimmung also nicht mehr prüfen, und ein Fehler dort
+   bricht jeden Heartbeat der gesamten Flotte gleichzeitig.
+
+   Daraus folgt die allgemeine Regel: **die 13-Bit-Float-Limbs bleiben, und die Begründung in
+   ihrem Kommentar ist zu präzisieren** — nicht „Lua kann das nicht" (Lua 5.4 kann es), sondern
+   „das Orakel kann es nicht nachrechnen". Wer den Faktor 4 haben will, braucht zuerst ein
+   zweites, integer-exaktes Lua-Orakel; ohne das nicht erneut versuchen. Dieselbe Grenze gilt für
+   den ebenfalls verworfenen Closed-Form-Fold in `detectionConfigFingerprint`: der ließe sich mit
+   einer aufgespaltenen `mulmod` unter 2⁵³ halten und wäre damit prüfbar, wurde aber gegen seinen
+   Ertrag verworfen — nach dem `LPH_NO_VIRTUALIZE`-Fix kostet die Funktion noch 0,589 ms pro
+   Heartbeat, also ~0,3 ms/s von ~38 ms/s, und dafür lohnt das Risiko einer Fingerprint-Abweichung
+   („fingerprint mismatched" trennt jede Sitzung) nicht.
 5. **Ein Sample-Intervall ist nie allein änderbar.** Mehrere Worker koppeln stillschweigend
    Schwellen und Fenster an ihre Poll-Rate, und beide Fehlerrichtungen sind lautlos: ein Fenster,
    das kleiner wird als zwei Polls, macht die Detection **unerreichbar** (`antiPlayerCrasher`s

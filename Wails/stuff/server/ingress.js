@@ -3032,6 +3032,10 @@ const WailsTransportV2 = (() => {
         evidence_upload: Object.freeze({ maxBytes: 64 * 1024, burst: 4, evidenceBurst: 72 }),
         native_watch: Object.freeze({ maxBytes: 64 * 1024, burst: 60 }),
         native_invariant: Object.freeze({ maxBytes: 16 * 1024, burst: 12 }),
+        // Three short strings every 4s. The burst is small on purpose: this kind feeds a lane that
+        // adjudicates one sample per sequence number, so flooding it buys an attacker nothing and
+        // a client sending far more than the fixed cadence is already wrong.
+        ped_identity: Object.freeze({ maxBytes: 2 * 1024, burst: 8 }),
     });
     const MAX_UINT64 = (1n << 64n) - 1n;
     // Keep carrier names within conservative lengths while retaining distinct lanes for selective
