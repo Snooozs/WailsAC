@@ -524,9 +524,10 @@ Gegencheck.
    2026-07-17): neue Detections landen im selben Client-Chunk; der frühere
    `stuff/client/detections/`-Ordner und sein fxmanifest-Glob bleiben entfernt. Seit 2026-09-02
    bekommt trotzdem jede Detection eine eigene Quelldatei unter `Wails/main/client/` bzw.
-   `Wails/main/server/` — der Split endet vor dem Manifest, das ausgelieferte Chunk bleibt eines. Ausnahme 2 (Stand
-   2026-07-15): Der Anticheat-Kern selbst ist zu `client.lua`/`server.lua` fusioniert, weil die
-   Lade-Reihenfolge (Invoker zuerst) sicherheitskritisch ist und ein einziges Chunk sie garantiert.
+   `Wails/main/server/` — der Split endet vor dem Manifest, das ausgelieferte Chunk bleibt eines.
+   Ausnahme 2 (Stand 2026-07-15): Der Anticheat-Kern selbst ist zu `client.lua`/`server.lua`
+   fusioniert, weil die Lade-Reihenfolge (Invoker zuerst) sicherheitskritisch ist und ein einziges
+   Chunk sie garantiert.
    Neue Funktionalität, die keine Detection ist, bekommt weiterhin eine begründete Entscheidung,
    ob sie in den Kern gehört oder eine eigene Datei rechtfertigt.
 3. **Sicherheitskritische Pfade zentral dokumentieren, nicht nur im Code verstreuen.** Auth-Flow,
