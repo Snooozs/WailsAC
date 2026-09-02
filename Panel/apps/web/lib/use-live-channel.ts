@@ -54,6 +54,46 @@ function setLiveChannelConnected(licenseId: string, connected: boolean) {
   for (const listener of liveChannelListeners.get(licenseId) ?? []) listener();
 }
 
+/** WebRTC answers and ICE candidates return through this authenticated socket. Starting a new
+ * negotiation while it is between reconnect attempts loses transient signaling events, leaving
+ * the viewer stuck on "Connecting…" until the whole page is refreshed. */
+export function waitForLiveChannelConnected(
+  licenseId: string,
+  signal?: AbortSignal,
+  timeoutMs = 5_000
+): Promise<void> {
+  if (liveChannelStatus.get(licenseId) === true) return Promise.resolve();
+
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const listeners = liveChannelListeners.get(licenseId) ?? new Set<() => void>();
+    const finish = (error?: Error) => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+      listeners.delete(onStatusChange);
+      if (listeners.size === 0) liveChannelListeners.delete(licenseId);
+      if (error) reject(error);
+      else resolve();
+    };
+    const onStatusChange = () => {
+      if (liveChannelStatus.get(licenseId) === true) finish();
+    };
+    const onAbort = () => finish(new DOMException("Aborted", "AbortError"));
+    const timer = window.setTimeout(
+      () => finish(new Error("live_channel_connection_timeout")),
+      timeoutMs
+    );
+
+    listeners.add(onStatusChange);
+    liveChannelListeners.set(licenseId, listeners);
+    signal?.addEventListener("abort", onAbort, { once: true });
+    if (signal?.aborted) onAbort();
+    else onStatusChange();
+  });
+}
+
 export function useLiveChannelConnected(licenseId: string): boolean {
   const subscribe = useCallback((listener: () => void) => {
     const listeners = liveChannelListeners.get(licenseId) ?? new Set<() => void>();

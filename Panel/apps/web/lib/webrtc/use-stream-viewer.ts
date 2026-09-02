@@ -2,7 +2,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import * as api from "@/lib/api/client";
-import { webrtcEvents } from "@/lib/use-live-channel";
+import { waitForLiveChannelConnected, webrtcEvents } from "@/lib/use-live-channel";
 
 export type StreamStatus = "connecting" | "connected" | "disconnected" | "error";
 type PreauthorizedStream = {
@@ -23,7 +23,22 @@ const STUN_SERVERS: RTCIceServer[] = [
 ];
 
 const WEBRTC_DISCONNECT_GRACE_MS = 8_000;
+const WEBRTC_CONNECT_TIMEOUT_MS = 12_000;
+const MAX_AUTOMATIC_RETRIES = 2;
 const MAX_PENDING_ICE_CANDIDATES = 64;
+
+// Unchecking a player unmounts its viewer. The stop request used to be fire-and-forget, so a fast
+// re-check could start the replacement while the previous NUI peer was still closing. Keep the
+// small, target-bound promise outside the component so the replacement mount waits for it.
+const pendingStops = new Map<string, Promise<void>>();
+
+function trackPendingStop(connectionKey: string, operation: Promise<unknown>): Promise<void> {
+  const tracked = operation.catch(() => undefined).then(() => undefined).finally(() => {
+    if (pendingStops.get(connectionKey) === tracked) pendingStops.delete(connectionKey);
+  });
+  pendingStops.set(connectionKey, tracked);
+  return tracked;
+}
 
 /** Trickle ICE is delivered independently from the SDP answer. Browsers reject addIceCandidate
  * before setRemoteDescription, so retain a small bounded queue and flush it in arrival order once
@@ -102,13 +117,28 @@ export function useStreamViewer(
   const status = statusState.key === connectionKey ? statusState.status : "connecting";
   const pcRef = useRef<RTCPeerConnection | null>(null);
   const streamIdRef = useRef<string | null>(null);
+  const automaticRetriesRef = useRef(0);
+  const [attempt, setAttempt] = useState(0);
 
   useEffect(() => {
     if (!enabled) return;
 
     let cancelled = false;
+    let retryRequested = false;
     let disconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    let connectTimer: ReturnType<typeof setTimeout> | null = null;
     let offerPublished = false;
+    let receivedStream: MediaStream | null = null;
+    let requestedStreamId: string | null = null;
+    let settleStartup!: () => void;
+    let startupSettled = false;
+    const startupBarrier = new Promise<void>((resolve) => {
+      settleStartup = () => {
+        if (startupSettled) return;
+        startupSettled = true;
+        resolve();
+      };
+    });
     const pendingLocalCandidates: RTCIceCandidateInit[] = [];
     const remoteCandidates = new RemoteIceCandidateQueue();
     const setCurrentStatus = (nextStatus: StreamStatus) => {
@@ -116,6 +146,24 @@ export function useStreamViewer(
     };
     const setCurrentStream = (nextStream: MediaStream | null) => {
       setStreamState({ key: connectionKey, stream: nextStream });
+    };
+    const clearConnectionTimers = () => {
+      if (disconnectTimer !== null) clearTimeout(disconnectTimer);
+      if (connectTimer !== null) clearTimeout(connectTimer);
+      disconnectTimer = null;
+      connectTimer = null;
+    };
+    const retryOrFail = (reason: string) => {
+      if (cancelled || retryRequested) return;
+      if (preauthorizedStream || automaticRetriesRef.current >= MAX_AUTOMATIC_RETRIES) {
+        console.warn("[Wails/stream-viewer] Stream negotiation failed:", reason);
+        setCurrentStatus("error");
+        return;
+      }
+      retryRequested = true;
+      automaticRetriesRef.current += 1;
+      setCurrentStatus("connecting");
+      setAttempt((current) => current + 1);
     };
 
     function onAnswer(event: Event) {
@@ -136,7 +184,10 @@ export function useStreamViewer(
             }
           });
         })
-        .catch((err) => console.error("[Wails/stream-viewer] Failed to accept remote answer:", err));
+        .catch((err) => {
+          console.error("[Wails/stream-viewer] Failed to accept remote answer:", err);
+          if (!cancelled && pcRef.current === pc) retryOrFail("remote_answer_failed");
+        });
     }
 
     function onIceCandidate(event: Event) {
@@ -160,14 +211,34 @@ export function useStreamViewer(
       if (detail.data.streamId !== streamIdRef.current) return;
       log("stream stopped, reason:", detail.data.reason);
       setCurrentStatus("disconnected");
+      retryOrFail("remote_stream_stopped");
+    }
+
+    function onStreamError(event: Event) {
+      const detail = (event as CustomEvent).detail;
+      if (detail.data.streamId !== streamIdRef.current) return;
+      console.warn("[Wails/stream-viewer] FiveM stream failed:", detail.data.error);
+      retryOrFail("remote_stream_error");
     }
 
     webrtcEvents.addEventListener("webrtc:answer", onAnswer);
     webrtcEvents.addEventListener("webrtc:ice_candidate", onIceCandidate);
     webrtcEvents.addEventListener("webrtc:stream_stopped", onStreamStopped);
+    webrtcEvents.addEventListener("webrtc:stream_error", onStreamError);
 
     async function start() {
       try {
+        const previousStop = pendingStops.get(connectionKey);
+        if (previousStop) await previousStop;
+        if (cancelled) {
+          settleStartup();
+          return;
+        }
+        await waitForLiveChannelConnected(licenseId, abortController.signal);
+        if (cancelled) {
+          settleStartup();
+          return;
+        }
         // Normal multistream cards request their own stream. The heartbeat-recovery component has
         // already atomically claimed a server-issued probe, so it must use exactly that stream id
         // rather than issuing a second unrelated request.
@@ -178,12 +249,17 @@ export function useStreamViewer(
             connectionEpoch,
             resourceBootId,
           }));
-        if (cancelled) {
-          api.stopStream(licenseId, streamId).catch(() => {});
-          return;
-        }
+        requestedStreamId = streamId;
+        settleStartup();
+        if (cancelled) return;
         streamIdRef.current = streamId;
         log("requested stream", streamId, "iceServers:", iceServers);
+
+        connectTimer = setTimeout(() => {
+          if (!cancelled && streamIdRef.current === streamId) {
+            retryOrFail("connection_timeout");
+          }
+        }, WEBRTC_CONNECT_TIMEOUT_MS);
 
         const pc = new RTCPeerConnection({
           iceServers: [...STUN_SERVERS, ...iceServers],
@@ -198,7 +274,10 @@ export function useStreamViewer(
 
         pc.ontrack = (event) => {
           log("ontrack fired, streams:", event.streams.length, "track readyState:", event.track.readyState);
-          if (!cancelled) setCurrentStream(event.streams[0] ?? null);
+          if (!cancelled && pcRef.current === pc) {
+            receivedStream = event.streams[0] ?? null;
+            setCurrentStream(receivedStream);
+          }
         };
         pc.oniceconnectionstatechange = () => log("ICE connection state ->", pc.iceConnectionState);
         pc.onsignalingstatechange = () => log("signaling state ->", pc.signalingState);
@@ -206,8 +285,8 @@ export function useStreamViewer(
           log("connection state ->", pc.connectionState);
           if (cancelled) return;
           if (pc.connectionState === "connected") {
-            if (disconnectTimer !== null) clearTimeout(disconnectTimer);
-            disconnectTimer = null;
+            clearConnectionTimers();
+            automaticRetriesRef.current = 0;
             setCurrentStatus("connected");
           } else if (pc.connectionState === "disconnected") {
             // WebRTC commonly reports a transient disconnect while ICE changes route. Do not tear
@@ -222,9 +301,8 @@ export function useStreamViewer(
               }, WEBRTC_DISCONNECT_GRACE_MS);
             }
           } else if (["failed", "closed"].includes(pc.connectionState)) {
-            if (disconnectTimer !== null) clearTimeout(disconnectTimer);
-            disconnectTimer = null;
-            setCurrentStatus("disconnected");
+            clearConnectionTimers();
+            retryOrFail(`connection_${pc.connectionState}`);
           }
         };
         pc.onicecandidate = (event) => {
@@ -248,8 +326,14 @@ export function useStreamViewer(
 
         const offer = await pc.createOffer();
         await pc.setLocalDescription(offer);
+        if (cancelled || pcRef.current !== pc || streamIdRef.current !== streamId) return;
         log("local description (offer) set, sending to FiveM");
-        await api.sendStreamOffer(licenseId, streamId, { type: offer.type, sdp: offer.sdp! });
+        const localDescription = pc.localDescription ?? offer;
+        await api.sendStreamOffer(licenseId, streamId, {
+          type: "offer",
+          sdp: localDescription.sdp!,
+        });
+        if (cancelled || pcRef.current !== pc || streamIdRef.current !== streamId) return;
         offerPublished = true;
         for (const candidate of pendingLocalCandidates.splice(0)) {
           if (cancelled) break;
@@ -260,26 +344,34 @@ export function useStreamViewer(
           }
         }
       } catch (err) {
+        settleStartup();
+        if (cancelled || (err instanceof DOMException && err.name === "AbortError")) return;
         console.error("[Wails/stream-viewer] Failed to start stream:", err);
-        if (!cancelled) setCurrentStatus("error");
+        retryOrFail("start_failed");
       }
     }
 
+    const abortController = new AbortController();
     start();
 
     return () => {
       cancelled = true;
-      if (disconnectTimer !== null) clearTimeout(disconnectTimer);
-      disconnectTimer = null;
+      abortController.abort();
+      clearConnectionTimers();
       remoteCandidates.clear();
       pendingLocalCandidates.length = 0;
       webrtcEvents.removeEventListener("webrtc:answer", onAnswer);
       webrtcEvents.removeEventListener("webrtc:ice_candidate", onIceCandidate);
       webrtcEvents.removeEventListener("webrtc:stream_stopped", onStreamStopped);
+      webrtcEvents.removeEventListener("webrtc:stream_error", onStreamError);
 
-      if (streamIdRef.current) {
-        api.stopStream(licenseId, streamIdRef.current).catch(() => {});
-      }
+      const streamAtCleanup = streamIdRef.current;
+      trackPendingStop(connectionKey, startupBarrier.then(() => {
+        const streamId = requestedStreamId ?? streamAtCleanup;
+        return streamId ? api.stopStream(licenseId, streamId) : undefined;
+      }));
+      receivedStream?.getTracks().forEach((track) => track.stop());
+      pcRef.current?.getReceivers().forEach((receiver) => receiver.track?.stop());
       pcRef.current?.close();
       pcRef.current = null;
       streamIdRef.current = null;
@@ -294,6 +386,7 @@ export function useStreamViewer(
     enabled,
     connectionKey,
     preauthorizedStream,
+    attempt,
   ]);
 
   return { stream, status };

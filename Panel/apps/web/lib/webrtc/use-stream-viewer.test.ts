@@ -1,6 +1,62 @@
-import { describe, expect, it, vi } from "vitest";
+import { act, renderHook, waitFor } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import * as api from "@/lib/api/client";
+import * as liveChannel from "@/lib/use-live-channel";
 import { RemoteIceCandidateQueue } from "./use-stream-viewer";
+import { useStreamViewer } from "./use-stream-viewer";
+
+const TARGET = {
+  playerId: 17,
+  playerLicense: "license:test-player",
+  connectionEpoch: 42,
+  resourceBootId: "a".repeat(64),
+};
+const FIRST_STREAM_ID = "11111111-1111-4111-8111-111111111111";
+const SECOND_STREAM_ID = "22222222-2222-4222-8222-222222222222";
+
+class FakePeerConnection {
+  static instances: FakePeerConnection[] = [];
+
+  connectionState: RTCPeerConnectionState = "new";
+  iceConnectionState: RTCIceConnectionState = "new";
+  signalingState: RTCSignalingState = "stable";
+  localDescription: RTCSessionDescription | null = null;
+  remoteDescription: RTCSessionDescription | null = null;
+  ontrack: ((event: RTCTrackEvent) => void) | null = null;
+  onicecandidate: ((event: RTCPeerConnectionIceEvent) => void) | null = null;
+  oniceconnectionstatechange: (() => void) | null = null;
+  onsignalingstatechange: (() => void) | null = null;
+  onconnectionstatechange: (() => void) | null = null;
+
+  constructor() {
+    FakePeerConnection.instances.push(this);
+  }
+
+  addTransceiver() {}
+
+  async createOffer(): Promise<RTCSessionDescriptionInit> {
+    return { type: "offer", sdp: "browser-offer" };
+  }
+
+  async setLocalDescription(description: RTCSessionDescriptionInit): Promise<void> {
+    this.localDescription = description as RTCSessionDescription;
+  }
+
+  async setRemoteDescription(description: RTCSessionDescriptionInit): Promise<void> {
+    this.remoteDescription = description as RTCSessionDescription;
+  }
+
+  async addIceCandidate() {}
+
+  getReceivers(): RTCRtpReceiver[] {
+    return [];
+  }
+
+  close() {
+    this.connectionState = "closed";
+  }
+}
 
 function candidate(value: string): RTCIceCandidateInit {
   return { candidate: value, sdpMid: "0", sdpMLineIndex: 0 };
@@ -40,5 +96,116 @@ describe("RemoteIceCandidateQueue", () => {
     expect(added).toHaveLength(64);
     expect(added[0]).toBe("6");
     expect(added.at(-1)).toBe("69");
+  });
+});
+
+describe("useStreamViewer restart lifecycle", () => {
+  beforeEach(() => {
+    FakePeerConnection.instances = [];
+    vi.stubGlobal("RTCPeerConnection", FakePeerConnection);
+    vi.spyOn(console, "log").mockImplementation(() => {});
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    vi.spyOn(liveChannel, "waitForLiveChannelConnected").mockResolvedValue();
+    vi.spyOn(api, "sendStreamOffer").mockResolvedValue();
+    vi.spyOn(api, "sendStreamIceCandidate").mockResolvedValue();
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  it("waits for the realtime return channel before requesting a stream", async () => {
+    vi.spyOn(api, "requestStream").mockResolvedValue({ streamId: FIRST_STREAM_ID, iceServers: [] });
+    vi.spyOn(api, "stopStream").mockResolvedValue();
+
+    const viewer = renderHook(() => useStreamViewer("license-1", TARGET, true));
+
+    await waitFor(() => expect(api.sendStreamOffer).toHaveBeenCalledTimes(1));
+    expect(liveChannel.waitForLiveChannelConnected).toHaveBeenCalledWith(
+      "license-1",
+      expect.any(AbortSignal)
+    );
+    expect(vi.mocked(liveChannel.waitForLiveChannelConnected).mock.invocationCallOrder[0])
+      .toBeLessThan(vi.mocked(api.requestStream).mock.invocationCallOrder[0]);
+    viewer.unmount();
+  });
+
+  it("does not start a replacement until the previous stop has settled", async () => {
+    let releaseFirstStop!: () => void;
+    vi.spyOn(api, "requestStream")
+      .mockResolvedValueOnce({ streamId: FIRST_STREAM_ID, iceServers: [] })
+      .mockResolvedValueOnce({ streamId: SECOND_STREAM_ID, iceServers: [] });
+    vi.spyOn(api, "stopStream")
+      .mockImplementationOnce(() => new Promise<void>((resolve) => {
+        releaseFirstStop = resolve;
+      }))
+      .mockResolvedValue();
+
+    const firstViewer = renderHook(() => useStreamViewer("license-1", TARGET, true));
+    await waitFor(() => expect(api.sendStreamOffer).toHaveBeenCalledTimes(1));
+    firstViewer.unmount();
+
+    const replacementViewer = renderHook(() => useStreamViewer("license-1", TARGET, true));
+    await Promise.resolve();
+    expect(api.requestStream).toHaveBeenCalledTimes(1);
+
+    releaseFirstStop();
+    await waitFor(() => expect(api.requestStream).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(api.sendStreamOffer).toHaveBeenCalledTimes(2));
+    replacementViewer.unmount();
+  });
+
+  it("also serializes a replacement when the first request was still pending at unmount", async () => {
+    let releaseFirstRequest!: (value: api.StreamRequest) => void;
+    let releaseFirstStop!: () => void;
+    vi.spyOn(api, "requestStream")
+      .mockImplementationOnce(() => new Promise((resolve) => {
+        releaseFirstRequest = resolve;
+      }))
+      .mockResolvedValueOnce({ streamId: SECOND_STREAM_ID, iceServers: [] });
+    vi.spyOn(api, "stopStream")
+      .mockImplementationOnce(() => new Promise<void>((resolve) => {
+        releaseFirstStop = resolve;
+      }))
+      .mockResolvedValue();
+
+    const firstViewer = renderHook(() => useStreamViewer("license-1", TARGET, true));
+    await waitFor(() => expect(api.requestStream).toHaveBeenCalledTimes(1));
+    firstViewer.unmount();
+
+    const replacementViewer = renderHook(() => useStreamViewer("license-1", TARGET, true));
+    await Promise.resolve();
+    expect(api.requestStream).toHaveBeenCalledTimes(1);
+
+    releaseFirstRequest({ streamId: FIRST_STREAM_ID, iceServers: [] });
+    await waitFor(() => expect(api.stopStream).toHaveBeenCalledWith("license-1", FIRST_STREAM_ID));
+    expect(api.requestStream).toHaveBeenCalledTimes(1);
+
+    releaseFirstStop();
+    await waitFor(() => expect(api.requestStream).toHaveBeenCalledTimes(2));
+    replacementViewer.unmount();
+  });
+
+  it("automatically replaces a failed negotiation instead of staying on Connecting", async () => {
+    vi.spyOn(api, "requestStream")
+      .mockResolvedValueOnce({ streamId: FIRST_STREAM_ID, iceServers: [] })
+      .mockResolvedValueOnce({ streamId: SECOND_STREAM_ID, iceServers: [] });
+    vi.spyOn(api, "stopStream").mockResolvedValue();
+
+    const viewer = renderHook(() => useStreamViewer("license-1", TARGET, true));
+    await waitFor(() => expect(api.sendStreamOffer).toHaveBeenCalledTimes(1));
+
+    act(() => {
+      liveChannel.webrtcEvents.dispatchEvent(new CustomEvent("webrtc:stream_error", {
+        detail: { data: { streamId: FIRST_STREAM_ID, error: "offer_failed" } },
+      }));
+    });
+
+    await waitFor(() => expect(api.stopStream).toHaveBeenCalledWith("license-1", FIRST_STREAM_ID));
+    await waitFor(() => expect(api.requestStream).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(api.sendStreamOffer).toHaveBeenCalledTimes(2));
+    viewer.unmount();
   });
 });
