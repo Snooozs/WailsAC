@@ -59,6 +59,30 @@ describe("StreamViewer metrics", () => {
     expect(screen.getByText("FPS —")).toBeInTheDocument();
   });
 
+  it("shows a red loading circle while connecting and suggests refreshing after ten seconds", () => {
+    vi.useFakeTimers();
+    vi.mocked(useStreamViewer).mockReturnValue({ stream: null, status: "connecting" });
+
+    render(<StreamViewer {...viewerProps} />);
+
+    const connectionStatus = screen.getByRole("status");
+    expect(connectionStatus).toHaveTextContent("Connecting, please wait");
+    expect(connectionStatus.firstElementChild).toHaveClass(
+      "size-12",
+      "animate-spin",
+      "rounded-full",
+      "border-red-500/20",
+      "border-t-red-500"
+    );
+    expect(connectionStatus.querySelector("svg")).toBeNull();
+    expect(screen.queryByText("Please refresh the panel.")).not.toBeInTheDocument();
+
+    act(() => vi.advanceTimersByTime(10_000));
+
+    expect(connectionStatus).toHaveTextContent("Please refresh the panel.");
+    expect(screen.queryByText("Connecting, please wait")).not.toBeInTheDocument();
+  });
+
   it("groups the stats trigger directly left of the status at the top right", () => {
     vi.mocked(useStreamViewer).mockReturnValue({ stream: null, status: "connected" });
 

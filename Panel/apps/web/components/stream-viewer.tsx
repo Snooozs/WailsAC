@@ -9,6 +9,32 @@ import { StreamPlayerStats } from "@/components/stream-player-stats";
 import { useStreamViewer } from "@/lib/webrtc/use-stream-viewer";
 
 const STREAM_METRIC_REFRESH_MS = 3_000;
+const STREAM_REFRESH_HINT_DELAY_MS = 10_000;
+
+function StreamConnectingPlaceholder() {
+  const [showRefreshHint, setShowRefreshHint] = useState(false);
+
+  useEffect(() => {
+    const hintTimer = window.setTimeout(
+      () => setShowRefreshHint(true),
+      STREAM_REFRESH_HINT_DELAY_MS
+    );
+
+    return () => window.clearTimeout(hintTimer);
+  }, []);
+
+  return (
+    <div className="flex flex-col items-center gap-3" role="status" aria-live="polite">
+      <span
+        aria-hidden="true"
+        className="size-12 animate-spin rounded-full border-[3px] border-red-500/20 border-t-red-500"
+      />
+      <span className="text-sm font-medium text-white/70">
+        {showRefreshHint ? "Please refresh the panel." : "Connecting, please wait"}
+      </span>
+    </div>
+  );
+}
 
 function displayableFps(fps: number | undefined): number | null {
   return typeof fps === "number" && Number.isFinite(fps)
@@ -96,6 +122,8 @@ export function StreamViewer({
       >
         {shouldShowVideo ? (
           <video ref={videoRef} autoPlay playsInline muted className="h-full w-full object-cover" />
+        ) : status === "connecting" ? (
+          <StreamConnectingPlaceholder />
         ) : (
           <VideoOff className="size-6 text-muted-foreground/40" />
         )}
