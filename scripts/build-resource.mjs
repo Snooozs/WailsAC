@@ -70,13 +70,22 @@ const RUNTIME_STATE_RELS = new Set([
 const RUNTIME_STATE_DIR_RELS = [
   path.normalize(path.join("stuff", "server", ".evidence-spool")),
 ];
+// Wails/main/ holds the split Lua sources that scripts/build-lua-sources.mjs concatenates into
+// stuff/client/client.lua and stuff/server/server.lua. Those parts are the same code the Luraph
+// step is meant to protect, so shipping them beside the obfuscated output would hand every
+// customer the plaintext anticheat. They are also absent from the integrity file list and the
+// signed bundle, so an artifact carrying them would not match its own manifest.
+const SOURCE_ONLY_DIR_RELS = [
+  path.normalize("main"),
+];
 
 function shouldCopyResourceEntry(sourcePath) {
   const relativePath = path.normalize(path.relative(SRC_DIR, sourcePath));
+  const withinDirectory = (directory) =>
+    relativePath === directory || relativePath.startsWith(`${directory}${path.sep}`);
   return !RUNTIME_STATE_RELS.has(relativePath)
-    && !RUNTIME_STATE_DIR_RELS.some((runtimeDirectory) =>
-      relativePath === runtimeDirectory
-      || relativePath.startsWith(`${runtimeDirectory}${path.sep}`))
+    && !RUNTIME_STATE_DIR_RELS.some(withinDirectory)
+    && !SOURCE_ONLY_DIR_RELS.some(withinDirectory)
     && !relativePath.endsWith(".wails-update-stage");
 }
 
