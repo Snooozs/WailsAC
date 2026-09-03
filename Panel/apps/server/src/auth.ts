@@ -63,6 +63,7 @@ export const auth = betterAuth({
     discord: {
       clientId: discordClientId,
       clientSecret: discordClientSecret,
+      overrideUserInfoOnSignIn: true,
       mapProfileToUser: (profile) => ({
         name: profile.global_name ?? profile.username ?? "Discord User",
         username: discordUsername(profile),

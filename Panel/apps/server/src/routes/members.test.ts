@@ -138,12 +138,29 @@ describe("Discord member lookup scope", () => {
     expect(lookupDiscordUserMock).not.toHaveBeenCalled();
   });
 
-  it("reports an invalid bot token instead of claiming the user does not exist", async () => {
+  it("keeps an exact Discord ID addable when its profile lookup fails", async () => {
     getLicenseMock.mockResolvedValue({ id: "license-1", ownerId: "owner-1" });
     lookupDiscordUserMock.mockRejectedValue(new Error("discord_api_401"));
 
     const response = await fetch(
       `${await startServer()}/licenses/license-1/discord/lookup?query=1263091979307454496`,
+    );
+
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({
+      id: "1263091979307454496",
+      username: "1263091979307454496",
+      displayName: "Discord user 1263091979307454496",
+      avatar: null,
+    });
+  });
+
+  it("reports invalid bot authentication for username lookups", async () => {
+    getLicenseMock.mockResolvedValue({ id: "license-1", ownerId: "owner-1" });
+    lookupDiscordGuildUserMock.mockRejectedValue(new Error("discord_api_401"));
+
+    const response = await fetch(
+      `${await startServer()}/licenses/license-1/discord/lookup?query=target`,
     );
 
     expect(response.status).toBe(503);

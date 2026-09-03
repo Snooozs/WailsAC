@@ -91,11 +91,20 @@ async function handleDiscordLookup(req: Request<{ id: string }>, res: Response, 
 
   try {
     // Linked Wails accounts are authoritative enough for dashboard membership and keep working
-    // during a Discord outage or bot-token rotation. Unknown users still require Discord itself.
+    // during a Discord outage or bot-token rotation. Unknown usernames still require Discord;
+    // an exact numeric ID is already the authorization boundary and only needs a cosmetic lookup.
     const linkedUser = await lookupLinkedDiscordUser(query);
-    const user = linkedUser ?? (DISCORD_ID_REGEX.test(query)
-      ? await lookupDiscordUser(query)
-      : await lookupDiscordGuildUser(query));
+    let user = linkedUser;
+    if (!user && DISCORD_ID_REGEX.test(query)) {
+      try {
+        user = await lookupDiscordUser(query);
+      } catch (error) {
+        console.warn("Discord ID profile lookup failed; accepting the exact ID:", error);
+      }
+      user ??= { id: query, username: query, displayName: `Discord user ${query}`, avatar: null };
+    } else if (!user) {
+      user = await lookupDiscordGuildUser(query);
+    }
     if (!user) {
       res.status(404).json({ error: "discord_user_not_found" });
       return;

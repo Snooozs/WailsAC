@@ -1747,6 +1747,14 @@ Resource, die gar nicht mehr lädt, bzw. eine Detection, die lautlos nie wieder 
   Entscheidung, damit Seed-Skript und Server dieselbe, selbst kontrollierte Hash-Logik nutzen.
 - **better-auth-Handler vor `express.json()` mounten** (`apps/server/src/index.ts`) – better-auth
   braucht den rohen Request-Body, `express.json()` würde ihn vorher konsumieren.
+- **Discord-Profil-Sync und Admin-ID-Fallback nicht entfernen.** Der Discord-Provider muss mit
+  `overrideUserInfoOnSignIn: true` bei jedem neuen OAuth-Login Name, Handle und Profilbild aus dem
+  frischen Discord-Profil übernehmen. Beim Hinzufügen eines Server-Admins ist eine syntaktisch
+  gültige Discord-ID selbst die Berechtigungsgrenze und muss auch dann hinzufügbar bleiben, wenn
+  der rein kosmetische Profil-Lookup bei Discord ausfällt; nur die Username-Suche braucht einen
+  verifizierten Discord-/Guild-Treffer. Diese Regeln nicht wieder auf CDN-Erreichbarkeit bzw. einen
+  zwingenden Bot-Lookup zurückbauen. `CLAUDE.md` importiert diesen Eintrag über `@AGENTS.md` und
+  bekommt weiterhin keinen duplizierten Inhalt.
 - **IP-Pinning bleibt strikt (kein Auto-Bind).** `apps/ingress-api` blockt Auth-Requests, solange
   keine `License` mit passender `serverIp` existiert, statt die erstbeste anfragende IP
   automatisch an irgendeine Lizenz zu binden. Bewusste Entscheidung gegen Auto-Bind (Hijack-Risiko).

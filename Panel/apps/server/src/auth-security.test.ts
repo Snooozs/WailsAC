@@ -1,5 +1,11 @@
-import { describe, expect, it } from "vitest";
+import { afterAll, describe, expect, it, vi } from "vitest";
 import { parseUserInput } from "better-auth/db";
+
+vi.hoisted(() => {
+  vi.stubEnv("DISCORD_CLIENT_ID", "test-client-id");
+  vi.stubEnv("DISCORD_CLIENT_SECRET", "test-client-secret");
+});
+
 import {
   auth,
   discordUsername,
@@ -7,6 +13,8 @@ import {
   redactBrowserSession,
   stripPrivilegedAuthUserUpdate,
 } from "./auth.js";
+
+afterAll(() => vi.unstubAllEnvs());
 
 describe("Better Auth privileged user fields", () => {
   it("marks admin and ban state as server-only input", () => {
@@ -51,6 +59,10 @@ describe("Better Auth privileged user fields", () => {
   it("uses the Discord handle without appending numeric account data", () => {
     expect(discordUsername({ username: "Snoozs_" })).toBe("snoozs_");
     expect(discordUsername({ username: "name.with.dots" })).toBe("name.with.dots");
+  });
+
+  it("refreshes the stored Discord profile on every OAuth sign-in", () => {
+    expect(auth.options.socialProviders?.discord?.overrideUserInfoOnSignIn).toBe(true);
   });
 
   it("never serializes bearer tokens or user linkage in browser session metadata", () => {
