@@ -1660,14 +1660,22 @@ Resource, die gar nicht mehr lädt, bzw. eine Detection, die lautlos nie wieder 
   Entscheidung, damit Seed-Skript und Server dieselbe, selbst kontrollierte Hash-Logik nutzen.
 - **better-auth-Handler vor `express.json()` mounten** (`apps/server/src/index.ts`) – better-auth
   braucht den rohen Request-Body, `express.json()` würde ihn vorher konsumieren.
-- **Discord-Profil-Sync und Admin-ID-Fallback nicht entfernen.** Der Discord-Provider muss mit
+- **Discord-Profilbild-Pfad nicht mehr anfassen.** Das Profilbild unten links in der Sidebar und
+  alle weiteren Discord-Profilbilder müssen unverändert über den gemeinsamen `UserAvatar` aus
+  `session.user.image` kommen. Keine lokale Upload-Quelle, statische URL, separate Kopie oder
+  zusätzliche Cache-Schicht dazwischenschalten. Der Discord-Provider muss mit
   `overrideUserInfoOnSignIn: true` bei jedem neuen OAuth-Login Name, Handle und Profilbild aus dem
-  frischen Discord-Profil übernehmen. Beim Hinzufügen eines Server-Admins ist eine syntaktisch
+  frischen Discord-Profil übernehmen. Diese gesamte Invariante nur nach einer neuen, ausdrücklichen
+  Anweisung des Users ändern.
+- **Admin-ID-Fallback nicht entfernen.** Beim Hinzufügen eines Server-Admins ist eine syntaktisch
   gültige Discord-ID selbst die Berechtigungsgrenze und muss auch dann hinzufügbar bleiben, wenn
   der rein kosmetische Profil-Lookup bei Discord ausfällt; nur die Username-Suche braucht einen
-  verifizierten Discord-/Guild-Treffer. Diese Regeln nicht wieder auf CDN-Erreichbarkeit bzw. einen
-  zwingenden Bot-Lookup zurückbauen. `CLAUDE.md` importiert diesen Eintrag über `@AGENTS.md` und
-  bekommt weiterhin keinen duplizierten Inhalt.
+  verifizierten Discord-/Guild-Treffer. Plattform-Admins, die bereits ausdrücklich als Mitglied
+  mit mindestens einer Berechtigung auf einem Server eingetragen sind, dürfen dessen Mitglieder
+  verwalten; der globale Adminstatus allein bleibt weiterhin unzureichend. Diese Regeln nicht
+  wieder auf CDN-Erreichbarkeit, einen zwingenden Bot-Lookup oder unbeschränkten Plattform-Admin-
+  Zugriff zurückbauen. `CLAUDE.md` importiert diese Einträge über `@AGENTS.md` und bekommt weiterhin
+  keinen duplizierten Inhalt.
 - **IP-Pinning bleibt strikt (kein Auto-Bind).** `apps/ingress-api` blockt Auth-Requests, solange
   keine `License` mit passender `serverIp` existiert, statt die erstbeste anfragende IP
   automatisch an irgendeine Lizenz zu binden. Bewusste Entscheidung gegen Auto-Bind (Hijack-Risiko).

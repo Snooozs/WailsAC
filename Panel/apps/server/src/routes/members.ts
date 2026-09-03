@@ -1,7 +1,7 @@
 import { Router, type Request, type Response } from "express";
 import { z } from "zod";
 import { db, type Permission as DbPermission } from "@wails/database";
-import { getLicenseForOwnerOrPlatformAdmin } from "../lib/license-access.js";
+import { getLicenseForOwnerOrPlatformAdmin, getLicenseForPermission } from "../lib/license-access.js";
 import { lookupDiscordGuildUser, lookupDiscordUser, type DiscordUserPreview } from "../lib/discord.js";
 import { serializeMember } from "../serialize.js";
 
@@ -50,6 +50,16 @@ async function lookupLinkedDiscordUser(query: string): Promise<DiscordUserPrevie
   };
 }
 
+async function getLicenseForMembershipManagement(
+  licenseId: string,
+  user: NonNullable<Request["user"]>,
+) {
+  // Platform staff still need explicit server access: either a membership with at least one
+  // permission or a temporary access window. Admin status alone never exposes a customer server.
+  if (user.isAdmin) return getLicenseForPermission(licenseId, user, "ANY");
+  return getLicenseForOwnerOrPlatformAdmin(licenseId, user);
+}
+
 function discordLookupFailure(res: Response, error: unknown): void {
   const code = error instanceof Error ? error.message : "";
   if (code === "discord_not_configured") {
@@ -77,7 +87,7 @@ function discordLookupFailure(res: Response, error: unknown): void {
 }
 
 async function handleDiscordLookup(req: Request<{ id: string }>, res: Response, rawQuery: unknown): Promise<void> {
-  const license = await getLicenseForOwnerOrPlatformAdmin(req.params.id, req.user!);
+  const license = await getLicenseForMembershipManagement(req.params.id, req.user!);
   if (!license) {
     res.status(404).json({ error: "not_found" });
     return;
@@ -125,9 +135,10 @@ membersRouter.get("/licenses/:id/discord/lookup/:discordId", async (req, res) =>
 });
 
 // Membership changes define the authorization boundary itself. They are therefore restricted to
-// the license owner or platform staff; delegated members may never mint stronger permissions.
+// the license owner or platform staff with explicit server access; ordinary delegated members may
+// never mint stronger permissions.
 membersRouter.get("/licenses/:id/members", async (req, res) => {
-  const license = await getLicenseForOwnerOrPlatformAdmin(req.params.id, req.user!);
+  const license = await getLicenseForMembershipManagement(req.params.id, req.user!);
   if (!license) return res.status(404).json({ error: "not_found" });
   const members = await db.member.findMany({ where: { licenseId: license.id }, orderBy: { addedAt: "asc" } });
   res.json(members.map(serializeMember));
@@ -140,7 +151,7 @@ const addMemberSchema = z.object({
 });
 
 membersRouter.post("/licenses/:id/members", async (req, res) => {
-  const license = await getLicenseForOwnerOrPlatformAdmin(req.params.id, req.user!);
+  const license = await getLicenseForMembershipManagement(req.params.id, req.user!);
   if (!license) return res.status(404).json({ error: "not_found" });
 
   const parsed = addMemberSchema.safeParse(req.body);
@@ -180,7 +191,7 @@ const updateMemberPermissionsSchema = z.object({ permissions: permissionsSchema 
 membersRouter.patch("/members/:id", async (req, res) => {
   const member = await db.member.findUnique({ where: { id: req.params.id } });
   if (!member) return res.status(404).json({ error: "not_found" });
-  const license = await getLicenseForOwnerOrPlatformAdmin(member.licenseId, req.user!);
+  const license = await getLicenseForMembershipManagement(member.licenseId, req.user!);
   if (!license) return res.status(404).json({ error: "not_found" });
 
   const parsed = updateMemberPermissionsSchema.safeParse(req.body);
@@ -196,7 +207,7 @@ membersRouter.patch("/members/:id", async (req, res) => {
 membersRouter.delete("/members/:id", async (req, res) => {
   const member = await db.member.findUnique({ where: { id: req.params.id } });
   if (!member) return res.status(404).json({ error: "not_found" });
-  const license = await getLicenseForOwnerOrPlatformAdmin(member.licenseId, req.user!);
+  const license = await getLicenseForMembershipManagement(member.licenseId, req.user!);
   if (!license) return res.status(404).json({ error: "not_found" });
   await db.member.delete({ where: { id: member.id } });
   res.status(204).end();

@@ -2,7 +2,7 @@ import type { Server } from "node:http";
 import express from "express";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-const { dbMock, getLicenseMock, lookupDiscordGuildUserMock, lookupDiscordUserMock } = vi.hoisted(() => ({
+const { dbMock, getLicenseMock, getLicenseForPermissionMock, lookupDiscordGuildUserMock, lookupDiscordUserMock } = vi.hoisted(() => ({
   dbMock: {
     member: {
       findMany: vi.fn(),
@@ -15,12 +15,14 @@ const { dbMock, getLicenseMock, lookupDiscordGuildUserMock, lookupDiscordUserMoc
     account: { findFirst: vi.fn() },
   },
   getLicenseMock: vi.fn(),
+  getLicenseForPermissionMock: vi.fn(),
   lookupDiscordGuildUserMock: vi.fn(),
   lookupDiscordUserMock: vi.fn(),
 }));
 
 vi.mock("../lib/license-access.js", () => ({
   getLicenseForOwnerOrPlatformAdmin: getLicenseMock,
+  getLicenseForPermission: getLicenseForPermissionMock,
 }));
 vi.mock("../lib/discord.js", () => ({
   lookupDiscordGuildUser: lookupDiscordGuildUserMock,
@@ -37,11 +39,11 @@ afterEach(async () => {
   server = null;
 });
 
-async function startServer(): Promise<string> {
+async function startServer(isAdmin = false): Promise<string> {
   const app = express();
   app.use(express.json());
   app.use((req, _res, next) => {
-    req.user = { id: "user-1", username: "user", email: "user@example.test", isAdmin: false };
+    req.user = { id: "user-1", username: "user", email: "user@example.test", isAdmin };
     next();
   });
   app.use(membersRouter);
@@ -83,6 +85,22 @@ describe("Discord member lookup scope", () => {
     const response = await fetch(`${await startServer()}/licenses/license-1/discord/lookup/1263091979307454496`);
     expect(response.status).toBe(404);
     expect(lookupDiscordUserMock).not.toHaveBeenCalled();
+  });
+
+  it("lets platform staff with explicit server permissions use the lookup", async () => {
+    getLicenseForPermissionMock.mockResolvedValue({ id: "license-1", ownerId: "owner-1" });
+
+    const response = await fetch(
+      `${await startServer(true)}/licenses/license-1/discord/lookup?query=1263091979307454496`,
+    );
+
+    expect(response.status).toBe(200);
+    expect(getLicenseForPermissionMock).toHaveBeenCalledWith(
+      "license-1",
+      expect.objectContaining({ id: "user-1", isAdmin: true }),
+      "ANY",
+    );
+    expect(getLicenseMock).not.toHaveBeenCalled();
   });
 
   it("looks up a linked Wails account locally before calling Discord", async () => {
