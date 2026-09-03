@@ -67,6 +67,10 @@ assert.match(server, /local descentVelocityInconclusive = descending and not fal
 assert.match(server, /current\.speed < 1\.5 and dz > 1\.5/);
 assert.match(server, /math\.min\(replicatedSpeed, 90\.0\) \* math\.min\(elapsed, 2\.0\) \+ 25\.0/);
 assert.match(server, /distance > teleportAllowedDistance/);
+assert.match(
+  server,
+  /current\.speed > \(\(fallVelocityObserved[^]*or descentVelocityInconclusive\) and 60 or 15\)/,
+);
 
 function movementFindings(sample) {
   if (sample.granted || sample.status !== "ON_FOOT" || sample.health <= 0 || !sample.sameGeneration) {
@@ -80,7 +84,8 @@ function movementFindings(sample) {
     Math.min(replicatedSpeed, 90) * Math.min(sample.elapsedSeconds, 2) + 25,
   );
   if (sample.distance > teleportAllowedDistance) findings.push("teleport");
-  if (sample.speed > 15 && movementRate > 12) findings.push("speed");
+  const speedCeiling = classifyVerticalDescent(sample) === "not-descending" ? 15 : 60;
+  if (sample.speed > speedCeiling && movementRate > 12) findings.push("speed");
   const noClipEligible = sample.vehicleStateKnown === true && sample.stableOnFootMs >= 3000;
   if (noClipEligible && movementRate > 8 && sample.speed < 1.5 && sample.dz > 1.5) {
     findings.push("noclip");
@@ -130,10 +135,32 @@ assert.equal(
   false,
   "a parachute/free-fall descent must not register as a teleport candidate",
 );
-// NOT pinned as desired behaviour: the server SpeedHack lane still has no falling exception, so the
-// same descent remains a speed candidate. The client detector does exempt falling (maxSpeed 60.0),
-// the OneSync lane does not. Tracked separately; fixing it is a SpeedHack change, not a Teleport one.
-assert.equal(movementFindings(freeFallSample).includes("speed"), true);
+// The same descent must not become a speed candidate either. Four consecutive samples confirm the
+// SpeedHack lane, and a parachute jump produces them in under five seconds, so the missing falling
+// exception was a live false ban rather than a theoretical one.
+assert.equal(
+  movementFindings(freeFallSample).includes("speed"),
+  false,
+  "a parachute/free-fall descent must not register as a speed candidate",
+);
+// Raised ceiling, not an exemption: gravity cannot carry an on-foot ped past the client detector's
+// own 60m/s Falling limit, so a descent above it stays adjudicated.
+assert.deepEqual(
+  movementFindings({
+    ...freeFallSample, distance: 70, dz: -70, speed: 70, previousSpeed: 70,
+    verticalVelocity: -70, previousVerticalVelocity: -70,
+  }),
+  ["speed"],
+  "a descent faster than terminal velocity must remain a speed candidate",
+);
+// A descent with stale replicated velocity is inconclusive, so it fails safe into the raised ceiling
+// exactly like the vertical NoClip path does.
+assert.equal(
+  movementFindings({ ...freeFallSample, verticalVelocity: 0, previousVerticalVelocity: 0 })
+    .includes("speed"),
+  false,
+  "an inconclusive descent must fail safe instead of banning as SpeedHack",
+);
 // A spoofed replicated speed cannot stretch the envelope without entering the SpeedHack lane.
 assert.deepEqual(
   movementFindings({ ...base, distance: 100, dz: 0, speed: 90, previousSpeed: 90 }),

@@ -1054,9 +1054,18 @@ deployed/getestet.
   Distanz.** Ein fallender Ped behält Status `ON_FOOT` und legt pro Sekunden-Sample 50–60 m zurück;
   die alte `distance > 50`-Regel stufte damit jeden Fallschirmsprung als Teleport ein. Die Hülle
   wird ausschließlich aus replizierter OneSync-Geschwindigkeit gebildet (auf 90 m/s und 2 s
-  gedeckelt, Untergrenze 50 m), nie aus Client-Telemetrie. Die SpeedHack-Lane hat weiterhin **keine**
-  Fall-Ausnahme, obwohl der Client-Detektor eine hat — offener Fehlban, siehe
-  `scripts/test-detection-evasion.mjs`.
+  gedeckelt, Untergrenze 50 m), nie aus Client-Telemetrie. **Die SpeedHack-Lane hat dieselbe
+  Fall-Behandlung, aber als angehobene Decke statt als Ausnahme:** bei beobachtetem oder unklarem
+  Sinkflug (dieselben `fallVelocityObserved`/`descentVelocityInconclusive` wie der NoClip-Zweig
+  darunter) steigt die Skalar-Grenze von 15 auf 60 m/s — exakt das `maxSpeed`, das der
+  Client-Detektor für `Falling`/`Parachute` schon führt. Serverseitig existieren `IsPedFalling` und
+  `GetPedParachuteState` nicht, replizierte Velocity ist also das einzige verfügbare Signal, und ein
+  Gleitflug unter der Kappe ist daraus nicht von einem Bergab-Speedhack zu trennen. Bewusst
+  akzeptierter Restwert: on-foot zwischen 15 und 60 m/s bei `dz < -1.5` urteilt serverseitig
+  niemand mehr, nur noch der Client-Detektor. Oberhalb von 60 m/s greift die Lane weiter — das
+  pinnt `scripts/test-detection-evasion.mjs` als Beziehung, damit aus der Decke kein Skip wird.
+  **Noch nicht auf einem echten FXServer verifiziert** (Heli-Absprung, Gleitflug, Sturz, danach ein
+  echter Speedhack-Gegentest).
 - Der Anti-Backdoor-Wrapper gibt `mysql_connection_string` nicht pauschal fuer Framework-Namen
   frei. Der Installer inventarisiert stattdessen bytegenau bekannte, eingebettete oxmysql-Builds.
   Zur Bootstrap-Zeit verifiziert der isolierte Node-Layer denselben SHA-256 erneut, verlangt den

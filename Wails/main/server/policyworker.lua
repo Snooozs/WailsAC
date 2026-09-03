@@ -212,8 +212,6 @@
                                 )
                                 local teleportCandidate = teleportActive
                                     and distance > teleportAllowedDistance
-                                local speedCandidate = speedHackActive and type(current.speed) == 'number'
-                                    and current.speed > 15 and movementRate > 12
                                 local descending = dz < -1.5
                                 local fallVelocityObserved = descending
                                     and ((type(current.verticalVelocity) == 'number'
@@ -221,6 +219,18 @@
                                         or (type(previous.verticalVelocity) == 'number'
                                             and previous.verticalVelocity < -1.5))
                                 local descentVelocityInconclusive = descending and not fallVelocityObserved
+                                -- Gravity inflates scalar speed with no hack involved: a falling ped
+                                -- keeps status ON_FOOT and reaches terminal velocity, so every sample
+                                -- of a parachute jump cleared the on-foot ceiling and the four strike
+                                -- series banned it. IsPedFalling and GetPedParachuteState do not exist
+                                -- server side, so the descent is established from replicated velocity
+                                -- exactly like the NoClip branch below. The ceiling is raised, never
+                                -- skipped: 60m/s is the same Falling limit the client detector already
+                                -- ships, and gravity does not carry an on-foot ped past it.
+                                local speedCandidate = speedHackActive and type(current.speed) == 'number'
+                                    and current.speed > ((fallVelocityObserved
+                                        or descentVelocityInconclusive) and 60 or 15)
+                                    and movementRate > 12
                                 local verticalNoClipCandidate = noClipActive and noClipStableOnFoot
                                     and type(current.speed) == 'number'
                                     and movementRate > 8 and current.speed < 1.5 and dz > 1.5

@@ -22,6 +22,7 @@
 // rather than a silently reordered chunk.
 import fs from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { lua, lauxlib, to_luastring, to_jsstring } from "fengari";
 import { REPO, ASSEMBLED_DIR, assembledPathFor } from "./lua-chunk-paths.mjs";
 
@@ -128,4 +129,4 @@ function main() {
   process.exit(failed ? 1 : 0);
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(new URL(import.meta.url).pathname)) main();
+if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url))) main();

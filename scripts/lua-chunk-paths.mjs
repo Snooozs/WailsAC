@@ -12,8 +12,9 @@
 // into dist/Wails at their real artifact paths as an explicit build step.
 import fs from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 
-export const REPO = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
+export const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 export const ASSEMBLED_DIR = path.join(REPO, "dist", "lua");
 
 // artifactRel is the path inside the shipped resource. It is fixed by server.lua's own integrity
