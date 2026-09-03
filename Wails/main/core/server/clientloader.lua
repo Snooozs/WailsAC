@@ -47,6 +47,15 @@ AddEventHandler('wails:installedActionObservation', function(
         -- steady supply of them. Only a ped model replacement records one, and only the
         -- AntiPedModelChange lane may spend it.
         WailsSessionSecurityPrivate.recordClientAppearanceWitness(src, originResource)
+    elseif nativeName == 'SetNuiFocus' then
+        -- Third instance, same shape, keyed on the exact native rather than its `ui` category for
+        -- the same reason as SetPlayerModel: eleven other natives share `ui` and several of them
+        -- (ShowCursorThisFrame, DisableControlAction, DrawSprite) run every frame in ordinary
+        -- framework code, so a category-wide witness would let anything inside an instrumented
+        -- resource mint an unlimited supply. Only a call that actually takes focus reaches here -
+        -- shared.lua's predicate drops the release call - and only the AntiNuiFocus lane may spend
+        -- one.
+        WailsSessionSecurityPrivate.recordClientNuiFocusWitness(src, originResource)
     end
 end)
 

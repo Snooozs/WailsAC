@@ -158,7 +158,7 @@ const CONFIGURATION_SECTIONS: ReadonlyArray<ConfigurationSection> = [
       "AntiLuaMenu", "Teleport", "NoClip", "AntiFreeCam", "SpeedHack", "AntiNoRagdoll",
       "AntiSpectate", "Invisible", "AntiSuperJump", "AntiInfiniteStamina",
       "AntiPedModelChange", "AntiNightVisions", "AntiAFKBypass", "AntiInputBox",
-      "AntiSoloSession",
+      "AntiSoloSession", "AntiNuiFocus",
     ],
   },
   {
@@ -373,6 +373,7 @@ const DETECTION_LABELS: Readonly<Record<string, string>> = Object.freeze({
   AimBot: "Aimbot",
   AntiPlayerCrasher: "Anti-Player Crasher",
   AntiSoloSession: "Anti-Solo Session",
+  AntiNuiFocus: "Anti NUI Focus",
 });
 
 function detectionLabel(value: string) {
@@ -381,8 +382,9 @@ function detectionLabel(value: string) {
 
 /**
  * A few detections do not only decide whether one player is banned: they reconfigure the FXServer
- * itself, for everyone, and two of them cannot be undone without a restart. Those consequences are
- * not discoverable from the toggle name, so they are stated on the row instead of hidden in a hint.
+ * itself, for everyone, and two of them cannot be undone without a restart. One more depends on
+ * how completely the shared installer covered this server. Those consequences are not discoverable
+ * from the toggle name, so they are stated on the row instead of hidden in a hint.
  */
 const DETECTION_WARNINGS: Readonly<Record<string, string>> = Object.freeze({
   AntiRequestControl:
@@ -393,6 +395,8 @@ const DETECTION_WARNINGS: Readonly<Record<string, string>> = Object.freeze({
     "Enables the ragdoll event sanitizer and permanently blocks RAGDOLL_REQUEST_EVENT for this server run. FXServer has no unblock command, so turning this off only takes effect after a restart.",
   AntiPickupSpawn:
     "Also blocks GIVE_PICKUP_REWARDS_EVENT and NETWORK_GIVE_PICKUP_REWARDS_EVENT for this server run. FXServer has no unblock command, so turning this off only takes effect after a restart.",
+  AntiNuiFocus:
+    "Only reliable once the shared installer covers every resource that opens a menu. A resource on IgnoredScripts, one carrying wails_ignore, or an encrypted .fxap resource takes NUI focus without announcing it and its menu will be treated as a cheat menu. Verify your installer report before enabling this.",
   AntiNetEventAbuse:
     "Blocks PLAYER_TAUNT_EVENT, NETWORK_PLAY_AIRDEFENSE_FIRE_EVENT, BLOCK_WEAPON_SELECTION and NETWORK_SPECIAL_FIRE_EQUIPPED_WEAPON engine-side for everyone. FXServer has no unblock command, so turning this off only takes effect after a restart.",
 });

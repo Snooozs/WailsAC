@@ -778,6 +778,19 @@ local function handleHeartbeatDetectionReportWitness(src, reportWitness)
         return true
     end
 
+    -- Same unreachable-grant problem as AntiPedModelChange below, one category over: SetNuiFocus
+    -- is client-only, so `hasGrant('ui')` can never be true for a menu and every legitimate one
+    -- would otherwise be a ban. The witness is the only escape and it is bounded; a focus taken by
+    -- something the installer never instrumented still reports, which is the whole point of the
+    -- detection, so this stays fail-open only for resources Wails can actually see.
+    if detectionType == 'AntiNuiFocus'
+        and WailsSessionSecurityPrivate.consumeClientNuiFocusWitness(src)
+    then
+        logPlayerDev(src, 'client AntiNuiFocus report suppressed: an instrumented resource announced SetNuiFocus')
+        acknowledgeDurableDetectionReport(src, reportId)
+        return true
+    end
+
     if detectionType == 'AntiPedModelChange' then
         local suppressed, why = WailsSessionSecurityPrivate.pedModelReportSuppressed(src)
         if suppressed then

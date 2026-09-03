@@ -325,6 +325,8 @@
         state.nightVisionNextCheckAt = 0
         state.pedModelNextCheckAt = 0
         state.afkNextCheckAt = 0
+        state.nuiFocusHeld = nil
+        state.nuiFocusCandidate = false
         state.protectionNextCheckAt = 0
         state.combatProofNextCheckAt = 0
         state.speed = 0

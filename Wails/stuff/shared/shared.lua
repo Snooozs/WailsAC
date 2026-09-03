@@ -1565,6 +1565,13 @@ if not isServer then
     }) do
         installHook(nativeName, 'ui')
     end
+    -- Only a call that TAKES focus announces itself. Releasing focus is not an action any
+    -- detection needs excused, and letting it observe would hand every menu two witness credits
+    -- per open/close cycle instead of one.
+    installHook('SetNuiFocus', 'ui', function(hasFocus)
+        if hasFocus and hasFocus ~= 0 then return true end
+        return nil
+    end)
     installHook('RequestStreamedTextureDict', 'ui', nil, function(textureDict) return textureDict end)
     installHook('DrawSprite', 'ui', nil, function(textureDict) return textureDict end)
     installHook('CreateRuntimeTxd', 'ui', nil, function(textureDict) return textureDict end)

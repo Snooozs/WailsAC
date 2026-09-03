@@ -11716,21 +11716,37 @@ const publicInstalledObservation = blockBetween(
 assert.match(publicInstalledObservation, /bounded telemetry/);
 assert.doesNotMatch(publicInstalledObservation, /grantPlayerAction\(|recordInstalledPersistentState\(|recordInstalledEntityIntent\(/);
 // The only thing a client observation may do is record a bounded witness. It still creates no
-// grant, intent or persistent state. Exactly two witnesses exist and each is narrowly keyed:
-// movement by category, appearance by the single native SetPlayerModel.
+// grant, intent or persistent state. Exactly three witnesses exist and each is narrowly keyed:
+// movement by category, appearance by the single native SetPlayerModel, NUI focus by the single
+// native SetNuiFocus.
 assert.match(
   publicInstalledObservation,
   /if action == 'movement' then\s*WailsSessionSecurityPrivate\.recordClientMovementWitness\(src, originResource\)/,
 );
 assert.match(
   publicInstalledObservation,
-  /elseif nativeName == 'SetPlayerModel' then[\s\S]*WailsSessionSecurityPrivate\.recordClientAppearanceWitness\(src, originResource\)\s*end/,
+  /elseif nativeName == 'SetPlayerModel' then[\s\S]*WailsSessionSecurityPrivate\.recordClientAppearanceWitness\(src, originResource\)/,
+);
+assert.match(
+  publicInstalledObservation,
+  /elseif nativeName == 'SetNuiFocus' then[\s\S]*WailsSessionSecurityPrivate\.recordClientNuiFocusWitness\(src, originResource\)\s*end/,
+);
+// No fourth branch may be appended without coming through this block. Anchoring the last witness
+// on the closing `end` is what makes the count above a count rather than a list of three examples.
+assert.equal(
+  publicInstalledObservation.split('WailsSessionSecurityPrivate.record').length - 1,
+  3,
+  'a client observation may record exactly the three narrowly keyed witnesses and nothing else',
 );
 // The quiet failure mode is widening this to `action == 'appearance'`: SetEntityVisible,
 // SetEntityAlpha, ResetEntityAlpha, SetPedCanRagdoll and both plate setters share that category
 // and ordinary framework code calls them constantly, which would turn a narrow ped-model escape
 // into a steady witness supply for anything running inside an instrumented resource.
 assert.doesNotMatch(publicInstalledObservation, /action == 'appearance'/);
+// Same failure mode one category over, and a wider one: eleven natives share `ui` and
+// ShowCursorThisFrame/DisableControlAction/DrawSprite run every frame in ordinary framework code,
+// so `action == 'ui'` would be an unlimited witness supply rather than a bounded escape.
+assert.doesNotMatch(publicInstalledObservation, /action == 'ui'/);
 assert.match(
   publicInstalledObservation,
   /matchesCurrentPublicSession\([\s\S]*allowRequest\(src, 'installed'\)[\s\S]*isInstalledIntegrationResource\(originResource\)[\s\S]*recordClientMovementWitness/,
@@ -11752,6 +11768,47 @@ assert.match(
   server,
   /function WailsSessionSecurityPrivate\.pedModelReportSuppressed\(target\)[\s\S]*isAllowedPedModel\(model\)[\s\S]*consumeClientAppearanceWitness\(target\)/,
   "server-observed allowlist first, bounded client witness only afterwards",
+);
+// The NUI focus witness is the third instance and carries the same three obligations: exactly one
+// definition, consumers only in the two report carriers, and no server-side native to fall back on.
+// Unlike the ped model there is no OneSync counterpart - the server cannot observe NUI focus at all
+// - so the witness is the only escape and its bounds are the entire safety argument.
+assert.match(
+  server,
+  /function WailsSessionSecurityPrivate\.consumeClientNuiFocusWitness\(target\)/,
+);
+assert.equal(
+  server.split('consumeClientNuiFocusWitness(').length - 1,
+  3,
+  'the NUI focus witness must have exactly one definition and one consumer per report carrier',
+);
+assert.equal(
+  server.split("detectionType == 'AntiNuiFocus'").length - 1,
+  2,
+  'both report carriers must route AntiNuiFocus through the witness, or the heartbeat lane bans what the encrypted lane suppresses',
+);
+// A release call must not mint a credit: shared.lua's predicate is what makes the budget count one
+// witness per menu opened rather than two per open/close cycle.
+assert.match(
+  sharedLua,
+  /installHook\('SetNuiFocus', 'ui', function\(hasFocus\)[\s\S]*?if hasFocus and hasFocus ~= 0 then return true end/,
+);
+// Only the rising edge is judged, and only after a second confirming sample. Focus already held
+// when the detector starts - every spawn and multicharacter screen - establishes the baseline
+// instead of being adjudicated, which is the difference between this detection and a join ban.
+// A settle window must DROP the baseline, not merely skip the sample: carrying a stale `false`
+// across a respawn turns the framework's own menu into a rising edge the moment settling ends.
+assert.match(
+  client,
+  /if not enabled\('AntiNuiFocus'\) or transitionSettling then\s*state\.nuiFocusHeld = nil\s*state\.nuiFocusCandidate = false/,
+);
+assert.match(
+  client,
+  /elseif state\.nuiFocusHeld == false then\s*state\.nuiFocusCandidate = true\s*end\s*state\.nuiFocusHeld = focused/,
+);
+assert.match(
+  client,
+  /elseif state\.nuiFocusCandidate then[\s\S]*?report\(\s*'AntiNuiFocus'/,
 );
 // Both report carriers must route AntiPedModelChange through the same suppressor. The heartbeat
 // lane is a full fallback carrier: leaving it out would mean a report that the encrypted lane
@@ -16204,7 +16261,7 @@ const detectionGroupsBlock = blockBetween(
 );
 const legacyDetectionItems = [...detectionGroupsBlock.matchAll(/items:\s*\[([\s\S]*?)\]/g)]
   .flatMap((match) => [...match[1].matchAll(/"([^"]+)"/g)].map((item) => item[1]));
-assert.equal(legacyDetectionItems.length, 93, "legacy/current detection catalog unexpectedly changed");
+assert.equal(legacyDetectionItems.length, 94, "legacy/current detection catalog unexpectedly changed");
 assert.equal(new Set(legacyDetectionItems).size, legacyDetectionItems.length, "duplicate detection catalog item");
 const defaultDetectionBlock = blockBetween(
   sharedTypes,
