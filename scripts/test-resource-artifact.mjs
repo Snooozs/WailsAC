@@ -10,7 +10,6 @@ import { spawnSync } from "node:child_process";
 import { builtinModules, createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import { lua, lauxlib, lualib, to_jsstring, to_luastring } from "fengari";
-import { readServerChunk, LUA_CHUNKS, assembledPathFor } from "./lua-chunk-paths.mjs";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const read = (relativePath) => fs.readFileSync(path.join(repoRoot, relativePath), "utf8");
@@ -23,7 +22,7 @@ function blockBetween(source, startMarker, endMarker) {
   return source.slice(start, end);
 }
 
-const server = readServerChunk();
+const server = read("Wails/stuff/server/server.lua");
 const ingress = read("Wails/stuff/server/ingress.js");
 const manifest = read("Wails/fxmanifest.lua");
 const buildScript = read("scripts/build-resource.mjs");
@@ -85,20 +84,10 @@ assert.match(buildScript, /"process\.env\.WS_NO_UTF_8_VALIDATE": "true"/);
 assert.match(buildScript, /Unsigned external server runtime dependency remained/);
 assert.doesNotMatch(buildScript, /fs\.cpSync\(WS_PACKAGE_DIR/);
 assert.match(buildScript, /path\.join\("stuff", "server", "\.evidence-spool"\)/);
-// Directory exclusions must match a path exactly or as a `dir + sep` prefix. A bare startsWith
-// would also swallow a sibling like `.evidence-spool-old`, and a bare equality would ship the
-// directory's contents.
 assert.match(
   buildScript,
-  /relativePath === directory \|\| relativePath\.startsWith\(`\$\{directory\}\$\{path\.sep\}`\)/,
+  /relativePath === runtimeDirectory[\s\S]*relativePath\.startsWith\(`\$\{runtimeDirectory\}\$\{path\.sep\}`\)/,
 );
-assert.match(buildScript, /RUNTIME_STATE_DIR_RELS\.some\(withinDirectory\)/);
-
-// Wails/main holds the split Lua sources that assemble into client.lua/server.lua. Copying them
-// into the artifact would ship the plaintext anticheat past Luraph and add files that appear in no
-// integrity list and in no signed bundle.
-assert.match(buildScript, /SOURCE_ONLY_DIR_RELS\s*=\s*\[[^\]]*path\.normalize\("main"\)/s);
-assert.match(buildScript, /SOURCE_ONLY_DIR_RELS\.some\(withinDirectory\)/);
 
 // Exercise the exact Lua updater implementation with an in-memory SaveResourceFile/
 // LoadResourceFile pair. This proves staging failure leaves active bytes untouched and an
@@ -336,20 +325,11 @@ assert.match(
   /lastProgressAt = GetGameTimer\(\)[\s\S]*while not loaded and not failed do/,
   "clientloader request loop must set lastProgressAt before its first request",
 );
-// client.lua and server.lua are generated into dist/lua/ and are absent from the source tree;
-// shared.lua is hand-maintained and still ships straight from Wails/. Resolve each to wherever it
-// actually comes from, so the "the build copies Lua verbatim" contract below still measures the
-// real input rather than a path that happens to exist.
-const luraphSourcePath = (relativePath) => (
-  LUA_CHUNKS.some((chunk) => chunk.key === relativePath)
-    ? assembledPathFor(relativePath)
-    : path.join(repoRoot, "Wails", relativePath)
-);
 const sourceLuaHashes = () => Object.fromEntries(
   luraphPaths.map((relativePath) => [
     relativePath,
     crypto.createHash("sha256")
-      .update(fs.readFileSync(luraphSourcePath(relativePath)))
+      .update(fs.readFileSync(path.join(repoRoot, "Wails", relativePath)))
       .digest("hex"),
   ]),
 );

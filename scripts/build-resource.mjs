@@ -38,7 +38,6 @@ import fs from "node:fs";
 import { builtinModules } from "node:module";
 import { build as esbuild } from "esbuild";
 import JsConfuser from "js-confuser";
-import { LUA_CHUNKS, assembledPathFor } from "./lua-chunk-paths.mjs";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -71,40 +70,14 @@ const RUNTIME_STATE_RELS = new Set([
 const RUNTIME_STATE_DIR_RELS = [
   path.normalize(path.join("stuff", "server", ".evidence-spool")),
 ];
-// Wails/main/ holds the split Lua sources that scripts/build-lua-sources.mjs concatenates into
-// stuff/client/client.lua and stuff/server/server.lua. Those parts are the same code the Luraph
-// step is meant to protect, so shipping them beside the obfuscated output would hand every
-// customer the plaintext anticheat. They are also absent from the integrity file list and the
-// signed bundle, so an artifact carrying them would not match its own manifest.
-const SOURCE_ONLY_DIR_RELS = [
-  path.normalize("main"),
-];
 
 function shouldCopyResourceEntry(sourcePath) {
   const relativePath = path.normalize(path.relative(SRC_DIR, sourcePath));
-  const withinDirectory = (directory) =>
-    relativePath === directory || relativePath.startsWith(`${directory}${path.sep}`);
   return !RUNTIME_STATE_RELS.has(relativePath)
-    && !RUNTIME_STATE_DIR_RELS.some(withinDirectory)
-    && !SOURCE_ONLY_DIR_RELS.some(withinDirectory)
+    && !RUNTIME_STATE_DIR_RELS.some((runtimeDirectory) =>
+      relativePath === runtimeDirectory
+      || relativePath.startsWith(`${runtimeDirectory}${path.sep}`))
     && !relativePath.endsWith(".wails-update-stage");
-}
-
-// Shipping a resource whose two Lua chunks are missing would produce an artifact that fails its own
-// integrity check on the customer's server. Refuse the build instead.
-function placeAssembledLuaChunks() {
-  for (const chunk of LUA_CHUNKS) {
-    const source = assembledPathFor(chunk.key);
-    if (!fs.existsSync(source)) {
-      throw new Error(
-        `${chunk.key} has not been assembled. It is generated from Wails/main/** and is not `
-        + "committed. Run: npm run build:lua",
-      );
-    }
-    const target = path.join(OUT_DIR, chunk.artifactRel);
-    fs.mkdirSync(path.dirname(target), { recursive: true });
-    fs.copyFileSync(source, target);
-  }
 }
 
 function parseMode(argv) {
@@ -337,10 +310,6 @@ async function main() {
   // Runtime ban/evidence spool state belongs to one concrete FXServer installation. Never bake a
   // pending-ban queue, fault marker or raw player video into a distributable resource bundle.
   fs.cpSync(SRC_DIR, OUT_DIR, { recursive: true, filter: shouldCopyResourceEntry });
-  // client.lua and server.lua are generated from Wails/main/** into dist/lua/ and are deliberately
-  // absent from the source tree, so the copy above cannot have brought them. Place them at the
-  // exact artifact paths the integrity list, the update allowlist and the signed bundle expect.
-  placeAssembledLuaChunks();
   // The WebSocket implementation must execute before Lua can ask the Panel for an integrity
   // verdict. Therefore it cannot remain a separately mutable node_modules tree. Embed the exact
   // lockfile-resolved ws implementation into the single ingress.js artifact in every build mode.

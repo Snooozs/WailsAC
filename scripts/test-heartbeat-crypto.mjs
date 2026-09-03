@@ -28,14 +28,13 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { lua, lauxlib, lualib } from "fengari";
-import { readClientChunk, readServerChunk } from "./lua-chunk-paths.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(HERE, "..");
 const read = (relativePath) => fs.readFileSync(path.join(ROOT, relativePath), "utf8");
 
-const client = readClientChunk();
-const server = readServerChunk();
+const client = read("Wails/stuff/client/client.lua");
+const server = read("Wails/stuff/server/server.lua");
 
 function extract(source, startMarker, endMarker) {
   const start = source.indexOf(startMarker);

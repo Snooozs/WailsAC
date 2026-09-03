@@ -88,11 +88,11 @@ Wails/
 ├── fxmanifest.lua       – Resource-Manifest (version-Feld = single source of truth der Version)
 ├── web/                 – NUI-Page: ui.js (Multistream + secure-transport/WebCrypto, seit
 │                           2026-07-22 eine Datei — vorher zwei separate <script>-Tags)
-├── main/                – QUELLE der beiden fusionierten Lua-Chunks (siehe eigener Abschnitt
-│                           unten). Wird NICHT ausgeliefert.
-└── stuff/                – NUR handgepflegte Dateien. client.lua und server.lua liegen hier
-    │                       bewusst NICHT: sie werden nach dist/lua/ generiert und erst vom
-    │                       Build an ihre Artefakt-Pfade unter dist/Wails/stuff/ kopiert.
+└── stuff/
+    ├── client/
+    │   └── client.lua        – gebündelter Client: [1] Native-Invoker (lädt zuerst) + [2] main
+    │                           (Session-Token/Config/Report) + [3] WebRTC-NUI-Glue + [4] alle
+    │                           vom USER geschriebenen Detections (Regel Nr. 2)
     ├── clientloader/
     │   └── clientloader.lua  – installierbarer Beta-Lua-Loader; wartet auf geschützte Wails-
     │                           Initialisierung und lädt Ziel-Resource-Skripte in deren Kontext
@@ -101,10 +101,9 @@ Wails/
     │   │                       Script-Aktionen (Client-Beobachtung/Server-Grant)
     │   └── shared.js         – gleichwertige JS-Instrumentierung + isolierter Installer-Worker
     └── server/
-        └── ingress.js        – einziger Server-JS-Layer: Auth/Ingress + AES-GCM/HKDF-Transport
-dist/lua/             – GENERIERT: client.lua + server.lua, aus Wails/main/ zusammengesetzt.
-                        Nicht im Git, kein Resource-Ordner (kein fxmanifest).
-dist/Wails/           – das fertige Artefakt; hier landen die beiden Chunks unter stuff/
+        ├── ingress.js        – einziger Server-JS-Layer: Auth/Ingress + AES-GCM/HKDF-Transport
+        └── server.lua        – gebündelter Server: main (Auth/Heartbeat/Ban) + live-state
+                                (OneSync-Trusted-Reads) + WebRTC-Relay + Remote-Konsole
 Panel/                – Web-Dashboard + Backend, voll funktionsfähiges Monorepo (siehe unten)
 ```
 
@@ -116,87 +115,11 @@ Panel/                – Web-Dashboard + Backend, voll funktionsfähiges Monore
 > unumstößlich statt von der fxmanifest-Script-Reihenfolge abhängig). Die Verantwortungs-Blöcke
 > bleiben innerhalb der Datei klar getrennt (`[1/3]`/`[2/3]`/... Header).
 >
-> **Kein per fxmanifest geladener Detections-Ordner (Nutzer-Entscheidung, 2026-07-17):**
-> Ursprünglich sollten neue, vom User geschriebene Detections als eigene Dateien in einen separaten
-> `stuff/client/detections/`-Ordner, geladen per fxmanifest-Glob. Der Nutzer hat das bewusst
-> verworfen. Den Ordner oder den fxmanifest-Glob nicht ohne Rückfrage wieder einführen — die
-> Ladereihenfolge wäre dann wieder von der Manifest-Reihenfolge abhängig, genau das, was die Fusion
-> oben verhindert. Der Quell-Split unter `Wails/main/` (nächster Abschnitt) ist ausdrücklich etwas
-> anderes: er endet vor dem Manifest, FXServer sieht weiterhin genau ein Client- und ein
-> Server-Chunk.
-
-### `Wails/main/` — Quell-Split der beiden Chunks (Stand 2026-09-02)
-
-`stuff/client/client.lua` und `stuff/server/server.lua` sind **generierte Dateien und liegen nicht
-im Repo**. Bearbeitet wird ausschließlich `Wails/main/**`; `npm run build:lua` (oder
-`dist/build-wails-lua.bat`) setzt sie in der Reihenfolge aus `Wails/main/order.json` nach
-`dist/lua/{client,server}.lua` zusammen. `scripts/build-resource.mjs` kopiert sie von dort an ihre
-echten Artefakt-Pfade unter `dist/Wails/stuff/` und bricht ab, falls sie fehlen.
-
-**Warum `dist/lua/` und nicht zurück nach `Wails/stuff/` (Stand 2026-09-03):** eine committete Kopie
-ließ jeden Einzeiler an einer Detection den Diff doppelt tragen — einmal im Teil und einmal im
-943-KB-Chunk. Genau das, wofür der Split da ist. Der Nebeneffekt ist eine echte Härtung: `client.lua`
-existiert im Quellbaum nicht mehr, kann also auch nicht mehr versehentlich von Hand editiert werden
-statt der Quelle.
-
-**Warum `dist/lua/` und nicht `dist/Wails/`:** ein Testlauf assembliert die Chunks. Schriebe er sie
-in ein bereits fertiges `dist/Wails`, stünde frisch zusammengesetztes Lua neben der **alten**
-obfuskierten JS aus dem vorherigen Build — ein Mischartefakt, das weiterhin deploybar aussieht.
-`dist/lua/` ist flach, hat keine `fxmanifest.lua` und kann deshalb nie für einen Resource-Ordner
-gehalten werden.
-
-**Folge:** `Wails/` allein ist kein lauffähiger Resource-Ordner mehr. Was auf einen Testserver geht,
-ist `dist/Wails` — wie vor jedem Deploy ohnehin, weil dort erst die Obfuskation stattfindet.
-
-```
-Wails/main/
-├── order.json            – die einzige Autorität über die Concat-Reihenfolge (Ziel: dist/lua/)
-├── core/client/          – invoker, execguard, main, webrtc, nativewatch, seal
-├── core/server/          – session, input, ingressbridge, offlinespool, auth, envcheck,
-│                           integrity, reverify, playersession, ban, heartbeat, clientloader,
-│                           reports, commands, exports, livestate, evidence, webrtc
-├── client/               – Client-Detections (vanity, legacylocalguard, resourceliveness,
-│                           legacyevents, antiplayercrasher, executorsampler, legacymain,
-│                           aimbot, luamenu, noclip_v1v15, noclip_legacy, nativeinvariant)
-└── server/               – Server-Detections (modellists, ratelimits, policyworker, weapons,
-                            projectiles, explosions, particles, weapondamage, entities,
-                            scenes, wsevents)
-```
-
-**Warum nur ein Quell-Split und keine echten Dateien im Artefakt:** die Pfade
-`stuff/client/client.lua` und `stuff/server/server.lua` stecken fest in `server.lua`s eigener
-Integritätsliste, der Update-Allowlist, `ALLOWED_CLIENT_SCRIPTS`, `publishRelease` im Panel,
-ingress-apis Anti-Crack-Prüfung und der Signatur über das `VersionBundle`. Das Artefakt-Layout ist
-damit nicht verhandelbar; der Split kann nur davor stattfinden.
-
-**Die Invariante:** Concat der Teile == die ausgelieferte Datei, **byte-genau**. Zwischen den Teilen
-wird nichts eingefügt — keine Header, keine Trenner. Genau diese Gleichheit ist das
-Sicherheitsargument des Splits: sie beweist, dass keine Detection-Semantik verschoben wurde.
-`scripts/test-lua-sources.mjs` prüft sie (inkl. Negativkontrollen) und hängt in `test:security`.
-Alle Test- und Build-Skripte lesen die Chunks über `scripts/lua-chunk-paths.mjs`; wer einen neuen
-Leser schreibt, nimmt `readClientChunk()`/`readServerChunk()` statt eines eigenen Pfads.
-
-**Zwei Dinge, die man wissen muss, bevor man hier arbeitet:**
-
-1. **Die Teile in `client/` und `server/` sind Fragmente, keine eigenständigen Lua-Dateien.** Beide
-   Detection-Blöcke sind je eine große IIFE mit gemeinsamem State (`suite` bzw. die Modell-Listen).
-   `vanity.lua` allein parst nicht. Das ist kein Versehen: `suite` nach Top-Level zu heben ist
-   unmöglich, weil beide Chunks **exakt auf 200 Top-Level-Locals** liegen — Lua's hartem Limit
-   (Falle 1). Ausnahmen sind `nativeinvariant.lua`, `noclip_v1v15.lua`, `noclip_legacy.lua` und die
-   `core/`-Teile: das sind vollständige Statements. Geprüft wird deshalb immer das **Ergebnis** —
-   der Assembler kompiliert den zusammengesetzten Chunk in einer echten Lua-VM.
-2. **`order.json` ist sicherheitskritisch.** Der Invoker muss der erste Teil des Client-Chunks sein
-   und `core/client/seal.lua` der letzte. Eine Datei, die auf der Platte liegt aber nicht im
-   Manifest steht, ist ein harter Fehler statt eines still nie geladenen Detectors — und umgekehrt.
-
-`Wails/main/` wird über `SOURCE_ONLY_DIR_RELS` in `scripts/build-resource.mjs` vom Kopieren
-ausgeschlossen. Das ist nicht optional: `Wails/` wird rekursiv nach `dist/Wails` kopiert, ein
-mitgelieferter `main/`-Ordner würde den kompletten unobfuskierten Anticheat an Luraph vorbei
-ausliefern und Dateien tragen, die in keiner Integritätsliste stehen.
-
-`scripts/split-lua-sources.mjs` hat den Split einmalig erzeugt (Schnitte über den echten Lua-AST,
-nie über geratene Zeilennummern) und ist nicht Teil des Builds; es liegt bei, damit der Schnitt
-nachvollziehbar bleibt.
+> **Kein `stuff/client/detections/`-Ordner mehr (Nutzer-Entscheidung, 2026-07-17):** Ursprünglich
+> sollten neue, vom User geschriebene Detections als eigene Dateien in einen separaten
+> `stuff/client/detections/`-Ordner (per fxmanifest-Glob geladen). Der Nutzer hat das bewusst
+> verworfen – alle Detections kommen jetzt direkt in `client.lua` hinein. Den Ordner oder den
+> fxmanifest-Glob nicht ohne Rückfrage wieder einführen.
 
 ### Panel – Monorepo-Struktur (entschieden, implementiert)
 
@@ -536,13 +459,10 @@ Gegencheck.
 1. **Client/Server-Trennung strikt einhalten.** Der Client detektiert und meldet, der Server
    validiert und bestraft. Niemals eine Bann-Entscheidung allein auf Client-Aussage treffen.
 2. **Ein Modul, eine Datei, eine Verantwortung – mit zwei bewussten Ausnahmen.** Ausnahme 1 (Stand
-   2026-07-17): neue Detections landen im selben Client-Chunk; der frühere
-   `stuff/client/detections/`-Ordner und sein fxmanifest-Glob bleiben entfernt. Seit 2026-09-02
-   bekommt trotzdem jede Detection eine eigene Quelldatei unter `Wails/main/client/` bzw.
-   `Wails/main/server/` — der Split endet vor dem Manifest, das ausgelieferte Chunk bleibt eines.
-   Ausnahme 2 (Stand 2026-07-15): Der Anticheat-Kern selbst ist zu `client.lua`/`server.lua`
-   fusioniert, weil die Lade-Reihenfolge (Invoker zuerst) sicherheitskritisch ist und ein einziges
-   Chunk sie garantiert.
+   2026-07-17): neue Detections kommen direkt in `stuff/client/client.lua`; der frühere
+   `stuff/client/detections/`-Ordner und sein fxmanifest-Glob bleiben entfernt. Ausnahme 2 (Stand
+   2026-07-15): Der Anticheat-Kern selbst ist zu `client.lua`/`server.lua` fusioniert, weil die
+   Lade-Reihenfolge (Invoker zuerst) sicherheitskritisch ist und ein einziges Chunk sie garantiert.
    Neue Funktionalität, die keine Detection ist, bekommt weiterhin eine begründete Entscheidung,
    ob sie in den Kern gehört oder eine eigene Datei rechtfertigt.
 3. **Sicherheitskritische Pfade zentral dokumentieren, nicht nur im Code verstreuen.** Auth-Flow,
@@ -793,14 +713,11 @@ KEINE Vertrauensgrenze – der Client kennt sein eigenes Token). Die Härtung si
   danebenstehende Provenance-Check (`debug.getinfo(fn).what == 'C'`) wurde ersatzlos entfernt:
   auf FXServer ist **jede** benannte Native eine generierte Lua-Funktion, der Check konnte
   strukturell nie einen True Positive haben.
-- **Regressionstests:** `npm run test:security` baut zuerst die Chunks aus `Wails/main/` zusammen
-  (`build-lua-sources`, `test-lua-sources` — schlägt fehl, sobald Quelle und ausgelieferte Datei
-  auseinanderlaufen) und fährt danach die Teilskripte aus `scripts/`
+- **Regressionstests:** `npm run test:security` fährt inzwischen elf Teilskripte aus `scripts/`
   (`test-wails-security`, `test-legacy-detection-coverage`, `test-shared-installer`,
   `test-esx-clientloader-compat`, `test-worker-permission-repair`, `test-native-invariant-engine`,
   `test-server-authority`, `test-detection-evasion`, `test-secure-transport`,
-  `test-heartbeat-crypto`, `test-resource-artifact`, `test-declaration-order`,
-  `test-gameplay-roster-cadence`, `test-watchdog-cadence`), parst die drei geschützten Lua-Chunks
+  `test-heartbeat-crypto`, `test-resource-artifact`), parst die drei geschützten Lua-Chunks
   (`client.lua`, `server.lua`, `stuff/shared/shared.lua`) und fixiert die Security-Verträge;
   einzeln erreichbar über `test:shared-installer`, `test:worker-permission-repair`, `test:artifact`,
   `test:heartbeat`. `npm run test:transport` prüft echte WebCrypto↔Node-AES-GCM-Roundtrips,
@@ -1441,10 +1358,6 @@ wird und nie die aufrufende Resource.
 
 ## Arbeiten an `client.lua`: fünf bestätigte Fallen
 
-Editiert wird `Wails/main/**`, nicht `stuff/client/client.lua` — die Datei ist generiert. Die Fallen
-gelten unverändert: sie betreffen das zusammengesetzte Chunk, und genau das ist weiterhin eine
-einzige Main Function.
-
 Diese haben jeweils schon einmal echten Schaden angerichtet (False-Bans auf jedem Join, eine
 Resource, die gar nicht mehr lädt, bzw. eine Detection, die lautlos nie wieder auslöst). Vor jeder
 Änderung an `client.lua` gegenprüfen:
@@ -1776,10 +1689,6 @@ Resource, die gar nicht mehr lädt, bzw. eine Detection, die lautlos nie wieder 
 
 - Lua wird mit **Luraph** obfuskiert, JS mit **js-confuser** – beides immer vor Deploy/Test
   anwenden.
-- **Vor jedem Build steht der Quell-Zusammenbau.** `client.lua`/`server.lua` sind generiert und
-  liegen nicht im Repo (siehe `Wails/main/`); `build:resource`, `build:resource:dev` und
-  `test:security` rufen `scripts/build-lua-sources.mjs --write` selbst auf, `build-resource.mjs`
-  bricht zusätzlich ab, falls `dist/lua/` fehlt. Deployt wird `dist/Wails`, nie `Wails/`.
 - `npm run build:resource` bettet zuerst die exakt gelockte Pure-JS-Implementierung von `ws`
   per esbuild direkt in `ingress.js` ein und obfuskiert danach alle drei JS-Runtimes (`ingress.js`,
   `stuff/shared/shared.js` und `ui.js` – enthält seit 2026-07-22 auch den Secure-Transport-

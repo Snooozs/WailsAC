@@ -5,15 +5,14 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { lua, lauxlib, lualib, to_luastring } from "fengari";
-import { readClientChunk, readServerChunk } from "./lua-chunk-paths.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 // Source assertions below match on line boundaries. A Windows checkout with core.autocrlf=true
 // delivers these files with CRLF, which would make every such match silently fail rather than
 // report a real ordering problem, so normalise once here instead of per assertion.
 const toLf = (text) => text.split("\r\n").join("\n");
-const server = toLf(readServerChunk());
-const client = toLf(readClientChunk());
+const server = toLf(fs.readFileSync(path.join(root, "Wails", "stuff", "server", "server.lua"), "utf8"));
+const client = toLf(fs.readFileSync(path.join(root, "Wails", "stuff", "client", "client.lua"), "utf8"));
 const ingressHandlers = toLf(fs.readFileSync(path.join(root, "Panel", "apps", "ingress-api", "src", "handlers.ts"), "utf8"));
 
 for (const contract of [

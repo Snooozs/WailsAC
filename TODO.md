@@ -12,14 +12,8 @@
       Achtung bei DEV: Client-`devLog` spiegelt seit 2026-08-29 zusätzlich in die F8-Konsole jedes
       Spielers — mit echten Spielern auf dem Server ist DEV also sichtbar und sollte im Panel
       entsprechend beschriftet werden.
-- [x] `client.lua`/`server.lua` in einzelne Quelldateien aufteilen, die per Build-Schritt zu einem
-      Chunk zusammengefügt werden (Invoker-zuerst-Garantie bleibt, Datei bleibt aber wartbar) —
-      umgesetzt 2026-09-02: Quellen unter `Wails/main/**` (52 Teile), `npm run build:lua` bzw.
-      `dist/build-wails-lua.bat` setzt sie nach `Wails/main/order.json` zusammen. Concat ist
-      byte-identisch zur ausgelieferten Datei und wird in `test:security` erzwungen; die
-      Invoker-zuerst- und Seal-zuletzt-Garantie hängt an `order.json`. `legacyMain` blieb bewusst
-      eine Datei (Owner-Entscheidung): seine ~28 Checks sind `confirm()`-Aufrufe in einem
-      gemeinsamen Schleifenkörper, sie zu trennen wäre Detection-Umbau nach Regel Nr. 2.
+- [ ] `client.lua`/`server.lua` in einzelne Quelldateien aufteilen, die per Build-Schritt zu einem
+      Chunk zusammengefügt werden (Invoker-zuerst-Garantie bleibt, Datei bleibt aber wartbar).
 - [x] Vitest-Tests für `Panel/apps/web` (`lib/format.ts`, `lib/map/coordinate-utils.ts`) — erster
       Schritt, läuft automatisch in CI mit.
 - [x] Playwright-E2E für `apps/web` (Session, Bans, Config-Save, Redeem gegen echten Stack mit
